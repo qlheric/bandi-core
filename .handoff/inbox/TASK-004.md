@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-05 脑验收：全量 140 绿（134+6，含真跑 headless）；drift 0；R6：`stderr`/`returncode` 在 `v2/worker/` 零命中；新文件无 key 泄漏。实测坑已写进注释：prompt 走 stdin、`.cmd` 用 `cmd /c call`） |
 | _Boundary:_ | 只许**新建/修改**：`G:\Agentwork_v2\v2\worker\__init__.py`（新建）、`G:\Agentwork_v2\v2\worker\headless.py`（新建）、`G:\Agentwork_v2\tests\integration\test_worker_headless.py`（新建）、`G:\Agentwork_v2\.handoff\outbox\RESULT-004.md` |
 | _Depends:_ | T3a（V2 `d7ee1c5`…T3a 提交；`v2/chain.py` 真 HTTP 通）· 交接件 §三.3（`dsh --profile headless --json` 已验：exit 0 / 3.4s / 含 `sessionId`+`final.text`+`usage`） |
 | 依据 | 交接件 §五 T3「含 headless worker 适配层」；§三.3 Agent 接入方式 |
