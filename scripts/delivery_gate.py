@@ -77,11 +77,26 @@ STEP_ORDER: tuple[str, ...] = CHECK_STEPS + ("verdict",)
 #: 便宜步（`--resume` 时真重跑以「重新确认」）；昂贵步沿用上次结果。
 CHEAP_STEPS = frozenset({"scope", "contract", "secrets", "docs", "rollback"})
 
-#: 范围豁免前缀：这两处的越界由别的步管，不在本步重复判红。
-#: * `vendor/` —— 冻结契约的越界由第 2 步 drift 精确判定（谁能改、怎么改，
+#: 范围豁免**前缀**：这些目录下的文件越界由别的步管，不在本步重复判红。
+#:
+#: 理由（三条都是同一句话：**制度文件与单据不由 TASK 卡边界定义**）：
+#: * `vendor/` —— 冻结契约的越界由第 2 步 drift **精确**判定（谁能改、怎么改，
 #:   `scripts/pull_contract.ps1` 是唯一合法入口），在 scope 里重复判没有信息量。
-#: * `.handoff/inbox/` —— TASK 卡是**脑**写的，不是手的产物。
-EXEMPT_PREFIXES: tuple[str, ...] = ("vendor/", ".handoff/inbox/")
+#: * `.handoff/` —— 手脑交接**单据**（TASK 卡 / 回执 / verdict 单据）是**脑**写的，
+#:   不是手的产物；卡的 `_Boundary:_` 描述的是「手允许动的**业务**文件」，
+#:   管不到脑自己写的单据。
+EXEMPT_PREFIXES: tuple[str, ...] = ("vendor/", ".handoff/")
+
+#: 范围豁免**文件名**（仓根级，制度文件）：
+#: * `.gitignore` —— 入库白名单制度（「先全排除，再白名单」），是仓的**制度**不是业务文件；
+#:   它由仓纪律（README / `.gitignore` 自身的注释）定义，不由单张 TASK 卡定义。
+#: * `.gitattributes` —— 同理（换行归一化规则 / 冻结件 `-text` 规则）。
+#:
+#: 按**文件名**匹配（任意层级都算制度文件），因为子目录里也可能有各自的 `.gitignore`。
+EXEMPT_FILE_NAMES: tuple[str, ...] = (".gitignore", ".gitattributes")
+
+#: 豁免项在 detail 里的统一标签（**不静默吞** —— 豁免也要让人看见）。
+EXEMPT_LABEL = "已豁免（制度/单据）"
 
 #: 跨仓默认值（可用环境变量覆盖）。
 DEFAULT_M1_REPO = r"G:\Agentwork_mvp\m1-agent-run-control-plane"
@@ -247,9 +262,27 @@ def path_allowed(rel: str, boundary: list[str], root: Path) -> bool:
 
 
 def is_exempt(rel: str) -> bool:
-    """豁免前缀（见 `EXEMPT_PREFIXES` 的说明）。"""
+    """这个文件是不是「制度文件 / 单据」（不该由 `scope` 步判越界）。
+
+    判据两张：
+    * **前缀**（`EXEMPT_PREFIXES`）：`vendor/`（漂移步精确管）、`.handoff/`（脑的单据）；
+    * **文件名**（`EXEMPT_FILE_NAMES`）：`.gitignore` / `.gitattributes`（仓的制度文件）。
+
+    理由：**制度文件与单据不由 TASK 卡边界定义**（见常量块的注释）。
+    """
     low = rel.replace("\\", "/").lower()
-    return any(low.startswith(prefix) for prefix in EXEMPT_PREFIXES)
+    if any(low.startswith(prefix) for prefix in EXEMPT_PREFIXES):
+        return True
+    return low.rsplit("/", 1)[-1] in EXEMPT_FILE_NAMES
+
+
+def _exempt_note(exempted: list[str]) -> str:
+    """把豁免文件写进 detail（**不静默吞**：豁免也要让人看见）。"""
+    if not exempted:
+        return ""
+    shown = "、".join(exempted[:20])
+    more = f"（共 {len(exempted)} 个，仅列前 20）" if len(exempted) > 20 else ""
+    return f"；{EXEMPT_LABEL} {len(exempted)} 个：{shown}{more}"
 
 
 # ────────────────────────────── TASK 卡 ──────────────────────────────
@@ -269,7 +302,9 @@ def card_key(path: Path) -> tuple[int, str]:
 def card_number(path: Path) -> str:
     """卡号（用于找对应回执）：`TASK-006a.md` ⇒ ``006a``。"""
     match = re.search(r"TASK-(\d+)([a-z]*)", path.stem)
-    return f"{int(match.group(1)):03d}{match.group(2)}" if match else path.stem
+    if not match:
+        return path.stem
+    return f"{int(match.group(1)):03d}{match.group(2)}"
 
 
 def list_cards(root: Path) -> list[Path]:
@@ -311,18 +346,41 @@ def result_path(root: Path, number: str) -> Path:
 
 
 def step_scope(ctx: Ctx) -> tuple[bool, str]:
-    """第 1 步：变更范围 vs 单据边界。"""
+    """第 1 步：变更范围 vs 单据边界。
+
+    越界 = 既不在 `_Boundary:_` 内、又不是**制度文件 / 单据**（见 `is_exempt`）。
+    豁免的文件**要在 detail 里列出来**（不静默吞）——门禁要让人看见「哪些没判」，
+    否则「没报越界」和「漏看了」就分不开了。
+    """
     changed = read_changed(ctx.root, ctx.base)
     if not ctx.boundary:
         ctx.notes.append("scope：最新 TASK 卡没有 _Boundary:_，本步跳过范围判定")
         return True, "边界为空（最新 TASK 卡未写 _Boundary:_）⇒ 跳过范围判定"
 
-    violations = [p for p in changed if not is_exempt(p) and not path_allowed(p, ctx.boundary, ctx.root)]
+    violations: list[str] = []
+    exempted: list[str] = []
+    allowed = 0
+    for path in changed:
+        if is_exempt(path):
+            exempted.append(path)
+        elif path_allowed(path, ctx.boundary, ctx.root):
+            allowed += 1
+        else:
+            violations.append(path)
+
     if violations:
         shown = "、".join(violations[:20])
         more = f"（共 {len(violations)} 个，仅列前 20）" if len(violations) > 20 else ""
-        return False, f"越界 {len(violations)} 个文件，不在 {ctx.card_id} 的 _Boundary:_ 内{more}：{shown}"
-    return True, f"{len(changed)} 个变更文件全部落在 {ctx.card_id} 的 _Boundary:_ 内"
+        return (
+            False,
+            f"越界 {len(violations)} 个文件，不在 {ctx.card_id} 的 _Boundary:_ 内{more}：{shown}"
+            + _exempt_note(exempted),
+        )
+    return (
+        True,
+        f"{len(changed)} 个变更文件：{allowed} 个落在 {ctx.card_id} 的 _Boundary:_ 内"
+        + _exempt_note(exempted),
+    )
 
 
 def step_contract(ctx: Ctx) -> tuple[bool, str]:

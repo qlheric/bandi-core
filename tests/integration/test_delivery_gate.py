@@ -1,11 +1,11 @@
-"""交付门禁的集成测试（TASK-009）。
+"""交付门禁的集成测试（TASK-009 建，TASK-010 改封闭）。
 
 ## 为什么要这么测
 
 门禁本身是「判定真假」的东西 ⇒ 它自己必须有**能红的**测试。
 本文件按 TASK-009 §4 的六条判据逐条落地，另加一条 `--resume` 的语义用例：
 
-1. 全过场景 —— `--only scope,contract,secrets,docs` 在当前仓上 exit 0；
+1. 全过场景 —— `--only scope,contract,secrets,docs` 在**临时 git 仓**上 exit 0；
 2. `scope` 越界 —— 造一个越界文件 ⇒ 该步 fail、exit 2、detail 含文件名；
 3. `secrets` 命中 —— 造一个假 token ⇒ fail，detail 只含路径不含内容；
 4. `contract` 漂移 —— monkeypatch 让 drift 返回 exit 2 ⇒ fail；
@@ -13,10 +13,22 @@
 6. **fail-fast** —— 前一步失败 ⇒ 后面的步**未被记录**；
 7. **可续** —— `--resume` 从上次 verdict 的失败步继续。
 
+## TASK-010 改了什么（为什么要改）
+
+**用例必须封闭**：门禁在脏树上红是**正确行为**，坏的是**用例依赖真仓当前状态**。
+原先第 1、5 条直接在**真仓**上跑 ⇒ 真仓 HEAD 一变（脑侧提交了 `.gitignore` 等
+超出单据 `_Boundary:_` 的文件），`scope` 步就红 ⇒ 用例跟着红 —— 用例把
+「真仓现在的样子」当成了假设。
+
+现在这两条改成：**在 pytest 的 `tmp_path` 里建一个最小可跑的临时 git 仓**
+（`git init` + 初始提交 + 业务提交 + 最小 TASK 卡 + 自带 vendor 冻结件），
+用 `--root` 指过去跑 ⇒ 断言与真仓状态**无关**。
+
 ## 纪律
 
 * **不许改真仓的 TASK 卡**（那是脑的单据）⇒ 越界用**临时 git 仓**造。
-* **不许动真 vendor**（冻结件）⇒ 漂移用 monkeypatch 模拟。
+* **不许动真 vendor**（冻结件）⇒ 漂移用 monkeypatch 模拟；
+  临时仓里的 vendor 副本由**临时仓自己**生成 FREEZE 指纹，不借真仓的。
 * 假 token 必须是**明显的假**（`sk-` + 30 个 `0`），且断言 detail **不含内容**。
 * 本文件只跑 `--only` 的便宜步 ⇒ 门禁内部再跑 `pytest tests` 时不会无限套娃。
   （`tests` 步本身的幂等由 `test_pytest_summary_strips_timing` 单独锁住。）
@@ -38,6 +50,7 @@ import pytest
 #: 仓根（脚本的上上级）。
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GATE_SCRIPT = REPO_ROOT / "scripts" / "delivery_gate.py"
+DRIFT_SCRIPT = REPO_ROOT / "scripts" / "check_contract_drift.py"
 
 #: 门禁脚本可以被直接 import：`scripts/` 没有 `__init__.py`，
 #: 但 pyproject 的 `pythonpath = ["."]` 让仓根在 sys.path 上 ⇒ 命名空间包照常可 import。
@@ -103,15 +116,112 @@ def make_ctx(gate, root: Path, selected: list[str]):
     )
 
 
+# ─────────────────────── 临时仓夹具（TASK-010 引入） ───────────────────────
+
+
+def _git(repo: Path, *args: str) -> None:
+    """在临时仓里跑一条 git 命令（失败即抛 ⇒ 测试立刻红，不吞错误）。"""
+    subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        env=_child_env(),
+    )
+
+
+def make_temp_repo(tmp_path: Path) -> Path:
+    """在 `tmp_path` 里造一个**最小可跑门禁**的临时 git 仓。
+
+    这个仓**自带全部依赖**，与真仓状态无关：
+
+    * `.gitignore`（内容只有 `var/`）—— verdict 落盘目录不入库，
+      否则第二次跑会被 `scope` 当成越界文件（幂等用例就废了）；
+    * `scripts/check_contract_drift.py`（从真仓拷一份）+ 一份自造的 vendor 冻结件，
+      FREEZE 指纹由**临时仓自己**生成 ⇒ 不借真 vendor、真仓也不用动；
+    * 两张 TASK 卡：`TASK-899`（已完成）+ `TASK-900`（待执行，边界 `allowed/**`），
+      以及对应回执 ⇒ `docs` 步有硬判可过；
+    * 两次提交：初始提交 + 一个**落在边界内**的业务提交
+      ⇒ `scope` 步有真实的正例可判（base = `HEAD~1`）。
+
+    返回临时仓根。
+    """
+    repo = tmp_path / "repo"
+    (repo / ".handoff" / "inbox").mkdir(parents=True)
+    (repo / ".handoff" / "outbox").mkdir(parents=True)
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "allowed").mkdir(parents=True)
+    (repo / "vendor" / "demo-contract").mkdir(parents=True)
+
+    (repo / ".gitignore").write_text("var/\n", encoding="utf-8", newline="\n")
+
+    # 漂移脚本 + 一份自造的冻结契约（FREEZE 在临时仓里生成，不借真 vendor）。
+    shutil.copy2(DRIFT_SCRIPT, repo / "scripts" / "check_contract_drift.py")
+    (repo / "vendor" / "demo-contract" / "a.json").write_text(
+        '{"contract": "demo"}\n', encoding="utf-8", newline="\n"
+    )
+    freeze = subprocess.run(
+        [sys.executable, str(repo / "scripts" / "check_contract_drift.py"), "--write"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_child_env(),
+        timeout=300,
+    )
+    assert freeze.returncode == 0, f"临时仓 FREEZE 生成失败：{freeze.stdout}\n{freeze.stderr}"
+
+    # 两张卡 + 两份回执（docs 步要「已完成卡 + 其回执」才过硬判）。
+    (repo / ".handoff" / "inbox" / "TASK-899.md").write_text(
+        "| 项 | 值 |\n|---|---|\n"
+        "| 状态 | **已完成** |\n"
+        "| _Boundary:_ | 只许改：`allowed/**` |\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / ".handoff" / "inbox" / "TASK-900.md").write_text(
+        "| 项 | 值 |\n|---|---|\n"
+        "| 状态 | 待执行 |\n"
+        "| _Boundary:_ | 只许改：`allowed/**` |\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / ".handoff" / "outbox" / "RESULT-899.md").write_text("占位\n", encoding="utf-8", newline="\n")
+    (repo / ".handoff" / "outbox" / "RESULT-900.md").write_text("占位\n", encoding="utf-8", newline="\n")
+
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "gate@test.local")
+    _git(repo, "config", "user.name", "gate")
+    _git(repo, "config", "commit.gpgsign", "false")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "init")
+
+    # 第二个提交：一个**落在边界内**的业务文件 ⇒ scope 步有真实正例。
+    (repo / "allowed" / "app.py").write_text("VALUE = 1\n", encoding="utf-8", newline="\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "feature")
+
+    return repo
+
+
 # ────────────────────────────── 1. 全过场景 ──────────────────────────────
 
 
-def test_all_pass_subset_exits_zero_and_writes_verdict():
-    """判据 1：全过子集 ⇒ exit 0，verdict 生成且 status=success。"""
-    proc = run_gate(["--only", "scope,contract,secrets,docs"])
+def test_all_pass_subset_exits_zero_and_writes_verdict(tmp_path):
+    """判据 1：全过子集 ⇒ exit 0，verdict 生成且 status=success。
+
+    **跑在临时 git 仓里**（TASK-010 改封闭）：断言与真仓当前状态无关。
+    """
+    repo = make_temp_repo(tmp_path)
+
+    proc = run_gate(
+        ["--only", "scope,contract,secrets,docs", "--root", str(repo), "--base", "HEAD~1"],
+        cwd=repo,
+    )
     assert proc.returncode == 0, f"期望 exit 0，实际 {proc.returncode}\n{proc.stdout}\n{proc.stderr}"
 
-    verdict = read_verdict(REPO_ROOT)
+    verdict = read_verdict(repo)
     assert verdict["status"] == "success"
     assert verdict["sha"], "verdict 必须记下 sha"
     assert verdict["when"], "verdict 必须记下时间"
@@ -121,6 +231,11 @@ def test_all_pass_subset_exits_zero_and_writes_verdict():
         assert expected in ids, f"verdict 少了 {expected} 步：{ids}"
     for step_id in ("scope", "contract", "secrets", "docs"):
         assert step_of(verdict, step_id)["ok"] is True
+
+    # 证据：判的是**临时仓**（卡号来自临时仓的 TASK-900，不是真仓的最新卡）。
+    scope_detail = step_of(verdict, "scope")["detail"]
+    assert "TASK-900" in scope_detail, f"scope 判的不是临时仓的卡：{scope_detail}"
+    assert "1 个变更文件" in scope_detail, f"scope 没看到临时仓的业务变更：{scope_detail}"
 
 
 # ────────────────────────────── 2. scope 越界 ──────────────────────────────
@@ -197,6 +312,66 @@ def test_scope_fails_on_untracked_file_outside_boundary():
         assert "rogue.txt" in scope_step["detail"], f"detail 缺文件名：{scope_step['detail']}"
 
 
+def test_is_exempt_covers_institution_files_and_ledger():
+    """判据 2（补 · 单元层）：`is_exempt` 认得**制度文件**与**单据**。
+
+    * 豁免：`.gitignore`、`.gitattributes`（制度文件）、`vendor/**`（漂移步管）、
+      `.handoff/**`（脑的单据）；
+    * **不豁免**：普通业务文件（`rogue.py`、落在边界内的 `allowed/app.py`）。
+
+    这条把「豁免表」钉死：谁往 `EXEMPT_*` 里加/减都立刻被这条抓住。
+    """
+    gate = _gate_module()
+    for rel in (
+        ".gitignore",
+        ".gitattributes",
+        "sub/dir/.gitignore",  # 子目录里的制度文件同样豁免
+        "vendor/demo/a.json",
+        ".handoff/inbox/TASK-900.md",
+        ".handoff/outbox/RESULT-900.md",
+    ):
+        assert gate.is_exempt(rel) is True, f"应豁免：{rel}"
+    for rel in ("rogue.py", "allowed/app.py", "scripts/delivery_gate.py", "docs/x.md"):
+        assert gate.is_exempt(rel) is False, f"不该豁免：{rel}"
+
+
+def test_scope_exempts_institution_files_but_still_flags_business_files(tmp_path):
+    """判据 2（补 · 集成层）：**制度文件 / 单据**不判越界，但**业务文件**照判。
+
+    三个变更同时在场：
+    * `.gitignore`（改）、`.gitattributes`（新建）—— 制度文件 ⇒ 放行，且 detail 里**列出来**；
+    * `.handoff/outbox/RESULT-900.md`（改）—— 脑的单据 ⇒ 放行，且 detail 里**列出来**；
+    * `rogue.py`（新建）—— 越界业务文件 ⇒ **判红**（豁免不是"什么都放行"）。
+    """
+    repo = make_temp_repo(tmp_path)
+
+    # 制造变更：两个制度文件 + 一个单据 + 一个越界业务文件。
+    (repo / ".gitignore").write_text("var/\n*.tmp\n", encoding="utf-8", newline="\n")
+    (repo / ".gitattributes").write_text("* text=auto eol=lf\n", encoding="utf-8", newline="\n")
+    (repo / ".handoff" / "outbox" / "RESULT-900.md").write_text("改过了\n", encoding="utf-8", newline="\n")
+    (repo / "rogue.py").write_text("VALUE = 2\n", encoding="utf-8", newline="\n")
+
+    proc = run_gate(
+        ["--only", "scope", "--root", str(repo), "--base", "HEAD~1"],
+        cwd=repo,
+    )
+    assert proc.returncode == 2, f"越界业务文件必须判红，实际 exit {proc.returncode}\n{proc.stdout}\n{proc.stderr}"
+
+    verdict = read_verdict(repo)
+    scope = step_of(verdict, "scope")
+    assert scope["ok"] is False
+    detail = scope["detail"]
+    assert "rogue.py" in detail, f"detail 缺越界文件名：{detail}"
+
+    # 豁免项**要在 detail 里列出来**（不静默吞）：标签之后能找到这三个文件。
+    label = "已豁免"
+    assert label in detail, f"缺豁免标签：{detail}"
+    head, _, tail = detail.partition(label)
+    for rel in (".gitignore", ".gitattributes", ".handoff/outbox/RESULT-900.md"):
+        assert rel in tail, f"豁免的文件没列出来：{rel}（detail={detail}）"
+        assert rel not in head, f"豁免的文件却进了越界列表：{rel}（detail={detail}）"
+
+
 # ────────────────────────────── 3. secrets 命中 ──────────────────────────────
 
 
@@ -243,15 +418,20 @@ def test_contract_step_fails_when_drift_returns_exit_2(monkeypatch):
 # ────────────────────────────── 5. 幂等 ──────────────────────────────
 
 
-def test_same_head_twice_is_idempotent():
-    """判据 5：同一 HEAD 连跑两次 ⇒ `steps[].ok` 与 `status` 一致。"""
-    proc1 = run_gate(["--only", "scope,docs"])
-    assert proc1.returncode == 0, f"第一次 exit {proc1.returncode}\n{proc1.stdout}"
-    first = read_verdict(REPO_ROOT)
+def test_same_head_twice_is_idempotent(tmp_path):
+    """判据 5：同一 HEAD 连跑两次 ⇒ `steps[].ok` 与 `status` 一致。
 
-    proc2 = run_gate(["--only", "scope,docs"])
-    assert proc2.returncode == 0, f"第二次 exit {proc2.returncode}\n{proc2.stdout}"
-    second = read_verdict(REPO_ROOT)
+    **跑在临时 git 仓里**（TASK-010 改封闭）：真仓变脏/变干净都不影响本用例。
+    """
+    repo = make_temp_repo(tmp_path)
+
+    proc1 = run_gate(["--only", "scope,docs", "--root", str(repo), "--base", "HEAD~1"], cwd=repo)
+    assert proc1.returncode == 0, f"第一次 exit {proc1.returncode}\n{proc1.stdout}\n{proc1.stderr}"
+    first = read_verdict(repo)
+
+    proc2 = run_gate(["--only", "scope,docs", "--root", str(repo), "--base", "HEAD~1"], cwd=repo)
+    assert proc2.returncode == 0, f"第二次 exit {proc2.returncode}\n{proc2.stdout}\n{proc2.stderr}"
+    second = read_verdict(repo)
 
     assert first["sha"] == second["sha"], "两次跑的不是同一个 HEAD"
     assert first["status"] == second["status"] == "success"

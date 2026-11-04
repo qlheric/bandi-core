@@ -66,14 +66,12 @@ autoloop 的 `plugins/delivery/delivery.ts` 语义是「**每步读回真状态�
 
 ## 几个刻意的设计取舍
 
-### 1. `scope` 不判 `vendor/` 与 `.handoff/inbox/`
+### 1. `scope` 的豁免清单（制度/单据，不由 TASK 卡边界定义）
 
-这两处的越界**由别的步管**：
+豁免分两类，且**被豁免的文件会在该步 detail 里列出来**，不静默吞：
 
-* `vendor/` 是冻结契约，改它的合法路径只有 `scripts/pull_contract.ps1`（显式升级）；
-  越界与否由第 2 步 drift **精确**判定（有 sha256 指纹）。在 scope 里重复判没有信息量，
-  只会让每次契约升级都把 scope 判红。
-* `.handoff/inbox/` 的 TASK 卡是**脑**写的，不是手的产物 ⇒ 手不该因为它被改而判红。
+* **目录前缀**：`vendor/`（冻结契约，由第 2 步 drift 精确判定）、`.handoff/`（脑侧单据：TASK 卡、回执、verdict）。
+* **文件名**（任意层级）：`.gitignore`、`.gitattributes` —— 仓库制度文件，改动属脑侧制度变更，不是业务交付物。
 
 其余路径一律严格按 `_Boundary:_` 判定，**越界就 fail 并列出文件名**。
 
@@ -128,5 +126,6 @@ U+FFFD 替换字符（看着像中文乱码，实则是编码不匹配）。脚�
   门禁不该有副作用）；实际回滚命令写在 verdict 的 `rollback_cmd`。
 * `m1` 步会真跑 maven 并写 M1 仓的 `target/`（M1 自己 gitignore，不产生越界），
   但**不跑真 headless worker**（那会烧 token / 需要 key）。
-* `docs/` 目录当前**不在** `.gitignore` 白名单里 ⇒ `docs/delivery-gate.md`
-  不会被 git 跟踪。需要入库的话要往 `.gitignore` 加一行 `!docs/**`（本单越界，未做）。
+* `docs/` 已在 `.gitignore` 白名单里（`!docs/**`，2026-11-05 加），`docs/delivery-gate.md` 正常入库。
+* `scope` 只看得见 **git 跟踪面**：被 `.gitignore` 挡住的越界文件（仓根普通文件）门禁抓不到——
+  这是「先全排除 + 白名单」制度的固有盲区，已知并记录；需要时用 `git status --ignored` 单独探。
