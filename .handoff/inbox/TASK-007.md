@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-05 03:55 脑验收：210 绿；6 条真 M1 用例逐条过；R2 零命中；口径见 `T4b-2a-verdict.md`） |
 | _Boundary:_ | 只许改：`v2\bridge\client.py`（加 `resume_run`）、`v2\chain.py`（加审批闸）、`tests\integration\test_approval_chain.py`（新建）、`.handoff\outbox\RESULT-007.md` |
 | _Depends:_ | T4b-1a/1b（`204` 测试绿）· T4a（M1 `fe2fe94`：`POST /runs/{id}/resume` 已可用） |
 | 依据 | `v2/approval/*` 已就位；M1 resume 契约（approve/deny、409/404/400） |

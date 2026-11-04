@@ -1,6 +1,6 @@
 """一条 dispatch 的**最小端到端链**：派单 ⇒ 事件 ⇒ 起 M1 run ⇒（可选）worker 真跑 ⇒ 落本地事实日志。
 
-本模块是 T3a 的「一条链真跑」+ T3c 的「把 worker 接进链」：
+本模块是 T3a 的「一条链真跑」+ T3c 的「把 worker 接进链」+ T4b-2a 的「审批闸接进链」：
 
     dispatch（派单 frontmatter）
       → Event（T1 的 `event_from_dispatch` 适配器）
@@ -16,13 +16,16 @@
   `run_id` 与 `created`。同键重跑命中同一个 run，是 **M1** 的行为，不是 V2 的。
   （本模块连那个键的**字段名**都不写死 —— 键由 `mapping` 产出、由 `client` 取用。）
 * **R1**：本模块**不是** run 状态机 —— 它不推进任何状态、不解释 `status`。
+  审批后的状态推进**也是 M1 的活**（`POST /runs/{id}/resume`）——
+  V2 只把决策原样送过去，然后**如实收下** M1 回的快照。
 * **R6**：本模块**不**用「进程有没有往错误流写东西」判成败 ——
   成败只看 M1 的 HTTP 响应（`created` 与 `run_id`）与 **worker 自述的 `reason_kind`**。
 
-**关于 M1 状态（本模块刻意不做的事）**：
-M1 目前**没有完成 / resume 端点**（那要等 T4）⇒ 本模块**不写回任何 M1 状态**、
-**不假装 run 已经完成**。它只把 worker 的结果**如实记进本地事实日志**。
-run 在 M1 那边处于什么状态，**只有 M1 知道**。
+**关于 M1 状态**：`POST /runs/{id}/resume` 端点（M1 侧 `fe2fe94`）已就位，
+所以本模块**可以**通过它把「人工决定」送进 M1 ⇒ 由 M1 推进状态
+（`waiting_approval → running` 或 `→ failed(approval_denied)`）。
+但**推进规则本身仍是 M1 的**：本模块**不解释** `status`、不判转移合法性、
+不吞 M1 的 409/404/400（异常原样透出，调用方自己决定怎么办）。
 
 **为什么事实日志在 V2 本地**：M1 侧有 run 生命周期、预算、审计三本账（那是 M1 的）；
 V2 侧只需要一条**自己的**事实流水（「这张派单在什么时候被映射成了哪个 run」、
@@ -34,8 +37,11 @@ from __future__ import annotations
 import datetime as _dt
 import json
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
+from .approval.ask import build_ask
+from .approval.context import ContextStore
+from .approval.interception import needs_ask
 from .bridge import mapping
 from .bridge.client import M1Client
 from .domain.event import event_from_dispatch
@@ -63,6 +69,23 @@ WORKER_FACT_FIELDS = (
 
 #: worker 结果行里 `terminal` 的取值（**固定**字面量，不是枚举推断）。
 TERMINAL_WORKER_RESULT = "worker_result"
+
+#: ask 卡片的**缺省选项**（`build_ask` 要求 2–5 个；审批就俩：继续 / 取消）。
+DEFAULT_ASK_OPTIONS: tuple[str, ...] = ("继续", "取消")
+
+#: 双库里 `card` 字段的缺省卡片号。
+#:
+#: **为什么先用 1**：契约只要求 `card >= 1`（整数），**卡片 ID 体系**（一个事项
+#: 里的第几张卡、怎么分配）由 T4b-2b 定 —— 那是另一个单的事。
+#: 本单先统一用 1，**不许**在这里自己发明一套编号规则。
+DEFAULT_CARD_ID = 1
+
+#: `approve` / `deny` 在 ask 选项里的下标（`DEFAULT_ASK_OPTIONS` 的口径）。
+#:
+#: `choice` 是**选项下标**（整数，契约 `$defs/context-answer` 的 `choice`），
+#: `decided.choice` 是**决策字符串**（`"approve"` / `"deny"`）—— 两者不是一回事，
+#: 故意分开记：前者答的是「点了第几个」，后者答的是「批还是不批」。
+CHOICE_INDEX: dict[str, int] = {"approve": 0, "deny": 1}
 
 
 def _now_iso() -> str:
@@ -155,8 +178,8 @@ def run_dispatch(
     **同键重跑**：第二次调用时 M1 会回**同一个** `run_id` 且 `created=false`
     —— 那是 M1 的判定，V2 这边**不查表、不判重**（R2）。
 
-    **不写 M1 状态**：M1 目前**没有完成 / resume 端点**（T4 才做）⇒ 本函数
-    **不写回**任何 run 状态、**不假装** run 已经完成。它只如实记事实。
+    **不写 M1 状态**：本函数**不写回**任何 run 状态、**不假装** run 已经完成。
+    它只如实记事实。（要推进状态走 T4b-2a 的 `run_dispatch_guarded` / `resolve_approval`。）
 
     **失败不吞**：worker 跑失败（`success=false`）**不抛异常** —— 结果如实返回，
     事实日志也如实写 `success=false`。成败判据**只有** worker 自述的
@@ -233,3 +256,254 @@ def run_dispatch(
         "events": worker_result.events,
     }
     return outcome
+
+
+# ─── 审批闸（T4b-2a）──────────────────────────────────────────────────────
+
+
+def _ask_title(dispatch: Mapping[str, Any], hit: str) -> str:
+    """审批问句的标题（短、给人看）。
+
+    优先用派单自己的标题（`title` / `summary`）⇒ 问句与派单对得上；
+    都没有 ⇒ 用命中词兜底（至少让人知道「为什么被拦下来了」）。
+    """
+    for key in ("title", "summary"):
+        value = dispatch.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return f"需要审批：命中拦截词「{hit}」"
+
+
+def run_dispatch_guarded(
+    dispatch: Mapping[str, Any],
+    *,
+    dispatch_id: str,
+    client: M1Client,
+    fact_log: Path | None = None,
+    worker: Callable[[str], WorkerResult] | None = None,
+    prompt: str | None = None,
+    context_store: ContextStore | None = None,
+    ask_options: Sequence[str] | None = None,
+    item_id: str | None = None,
+) -> dict[str, Any]:
+    """**带审批闸**地跑一条派单（向后兼容：没命中 ⇒ 与 `run_dispatch` 完全一致）。
+
+    流程：
+
+    1. 定 prompt（`_resolve_prompt`：显式参数 → `dispatch["prompt"]` → `dispatch["title"]`；
+       三处都没有 ⇒ `ValueError`）；
+    2. `hit = needs_ask(prompt)` —— **拦截判定的唯一入口**（本函数**不**自己写字表）；
+    3. **命中** ⇒
+       - 用 `client.start_run(..., require_approval=True)` 建 run
+         （M1 侧把它建成初始态 `waiting_approval` —— 状态推进是 M1 的活，R1/R2）；
+       - `ask = build_ask(title=…, text=…, options=ask_options or ["继续","取消"], key=item_id)`；
+       - `context_store` 非空 ⇒ `append_event(item_id, {"text", "hit", "run_id"}, at)`；
+       - **不跑 worker**（人工还没决定 ⇒ 没资格开跑）；
+       - 返回 `{"needs_approval": True, "ask", "run_id", "item_id", "hit"}`；
+    4. **未命中** ⇒ 与 `run_dispatch` **完全一致**（含 worker 行为与事实日志），
+       返回值额外带一个 `"needs_approval": False`。
+
+    **原 `run_dispatch` 一个字都没改**（T3a/T3c 的行为与断言一字不差）——
+    本函数是**独立的**新入口。
+
+    :param dispatch: 派单 frontmatter（dict）。
+    :param dispatch_id: 派单文件 id。
+    :param client: M1 客户端（真 HTTP 模式才有真审批闸；stub 模式下
+        `require_approval` 不会真的建出 `waiting_approval` 的 run —— stub 是假快照）。
+    :param fact_log: 事实日志路径；缺省 `var/chain.jsonl`。
+    :param worker: 「跑一条 prompt」的函数；命中拦截时**不会**被调用。
+    :param prompt: 显式 prompt；缺省则从 `dispatch["prompt"]` / `dispatch["title"]` 取。
+    :param context_store: 事项级双库（`v2.approval.context.ContextStore`）；
+        给了就记一条 event（**只给 `item_id` 时**才有意义）。
+    :param ask_options: ask 的选项；缺省 `["继续", "取消"]`。
+    :param item_id: 事项 id（双库用）；也会作为 ask 的 `key`。
+    """
+    text = _resolve_prompt(dispatch, prompt)
+
+    # 拦截判定的**唯一入口**（不许在这里自己抄一份词表）。
+    hit = needs_ask(text)
+    if hit is None:
+        # 未命中 ⇒ 与原 `run_dispatch` 一字不差（只是多带一个 needs_approval=False）。
+        outcome = run_dispatch(
+            dispatch,
+            dispatch_id=dispatch_id,
+            client=client,
+            fact_log=fact_log,
+            worker=worker,
+            prompt=text,
+        )
+        outcome["needs_approval"] = False
+        return outcome
+
+    # ─── 命中 ⇒ 先问一句，不跑 worker ──────────────────────────────────────
+    event = event_from_dispatch(dispatch, dispatch_id=dispatch_id)
+    request = mapping.provisional_run_request(
+        dispatch,
+        dispatch_id=dispatch_id,
+        dedup_key=event.dedup_key,
+    )
+    result = client.start_run(request, require_approval=True)
+    run_id = result["run_id"]
+    created = bool(result.get("created", False))
+
+    # 事实日志：run **确实建了** ⇒ 这是事实，照记（与未命中路径同一套字段）。
+    log_path = Path(fact_log) if fact_log is not None else DEFAULT_FACT_LOG
+    append_fact(
+        log_path,
+        {
+            "dispatch_id": dispatch_id,
+            "run_id": run_id,
+            "created": created,
+            "event_id": event.id,
+            "dedup_key": event.dedup_key,
+        },
+    )
+
+    options = list(ask_options) if ask_options is not None else list(DEFAULT_ASK_OPTIONS)
+    ask = build_ask(
+        title=_ask_title(dispatch, hit),
+        text=text,
+        options=options,
+        key=item_id,
+    )
+
+    if context_store is not None and item_id:
+        context_store.append_event(
+            item_id,
+            {"text": text, "hit": hit, "run_id": run_id},
+            _now_iso(),
+        )
+
+    # **不跑 worker** —— 人工还没决定。
+    return {
+        "needs_approval": True,
+        "ask": ask,
+        "run_id": run_id,
+        "item_id": item_id,
+        "hit": hit,
+    }
+
+
+def resolve_approval(
+    decision: str,
+    *,
+    client: M1Client,
+    run_id: str,
+    item_id: str,
+    context_store: ContextStore,
+    worker: Callable[[str], WorkerResult] | None = None,
+    prompt: str | None = None,
+    title: str | None = None,
+    about: str | None = None,
+    ask_options: Sequence[str] | None = None,
+    by: str | None = None,
+    card: int = DEFAULT_CARD_ID,
+    dispatch_id: str | None = None,
+    fact_log: Path | None = None,
+) -> dict[str, Any]:
+    """把**人工决定**接上去：调 M1 `resume` + 记双库 + （approve 时）跑 worker。
+
+    步骤：
+
+    1. `snap = client.resume_run(run_id, decision)` ——
+       **M1 推进状态**（approve ⇒ `running`；deny ⇒ `failed(approval_denied)`）。
+       M1 回 409/404/400 ⇒ `M1ClientError` **原样透出，不吞**。
+    2. `context_store.append_answer(item_id, card=…, title=…, options=…, choice=…,
+       text=None, about=…, by=…, at=…)` —— 答的是「点了第几个」；
+    3. `context_store.append_decided(item_id, card=…, title=…, choice=decision, at=…)`
+       —— 定的是「批还是不批」（**决策字符串**，与上面的下标不是一回事）；
+    4. `decision == "approve"` 且 `worker` 非空 ⇒ 跑 worker（prompt 用传入的 `prompt`）；
+       `deny` ⇒ **不跑** worker；
+    5. 返回 `{"decision", "run_status", "worker"}`（deny 时 `worker` 为 `None`）。
+
+    **顺序有意义**：先 resume（拿到 M1 的真实结论）再落双库 ⇒ 双库里记的
+    `decided` 一定对应 M1 那边**已经生效**的决定。
+
+    :param decision: `"approve"` 或 `"deny"`（别的值 ⇒ 本地 `ValueError`）。
+    :param client: M1 客户端（真 HTTP 模式）。
+    :param run_id: 要续跑的 run。
+    :param item_id: 事项 id（双库用）。
+    :param context_store: 事项级双库。
+    :param worker: 「跑一条 prompt」的函数；deny 时不调用。
+    :param prompt: 交给 worker 的 prompt（**必填语义**：approve 时没 prompt
+        就跑不了 worker ⇒ `ValueError`，不许编）。
+    :param title: ask/answer 的标题；缺省用 `prompt`。
+    :param about: answer 的 `about`；缺省用 `prompt`。
+    :param ask_options: answer 记的选项；缺省 `["继续", "取消"]`。
+    :param by: 谁批的（契约允许 `null` ⇒ 缺省 `None`，**不编**）。
+    :param card: 卡片号（缺省 1；**卡片 ID 体系由 T4b-2b 定**，本单不发明）。
+    :param dispatch_id / fact_log: 给了就把 worker 那步也落进事实日志
+        （缺省 ⇒ **不落**：本函数不知道 dispatch 上下文，宁可不猜）。
+    """
+    if decision not in CHOICE_INDEX:
+        raise ValueError(
+            f"decision 只能是 {' / '.join(CHOICE_INDEX)}，实际 {decision!r}"
+        )
+
+    # ① M1 推进状态（失败原样透出）。
+    snapshot = client.resume_run(run_id, decision)
+    run_status = snapshot.get("status")
+
+    options = list(ask_options) if ask_options is not None else list(DEFAULT_ASK_OPTIONS)
+    card_title = title if (isinstance(title, str) and title.strip()) else (prompt or "")
+    if not card_title.strip():
+        raise ValueError("记双库要有标题：给 title 或 prompt（不许记一条没标题的答案）")
+    card_about = about if isinstance(about, str) and about.strip() else (prompt or card_title)
+
+    at = _now_iso()
+    # ② 答：choice 是**选项下标**（0=继续 / 1=取消）。
+    context_store.append_answer(
+        item_id,
+        card=card,
+        title=card_title,
+        options=options,
+        choice=CHOICE_INDEX[decision],
+        text=None,
+        about=card_about,
+        by=by,
+        at=at,
+    )
+    # ③ 定：choice 是**决策字符串**。
+    context_store.append_decided(
+        item_id,
+        card=card,
+        title=card_title,
+        choice=decision,
+        at=at,
+    )
+
+    worker_outcome: dict[str, Any] | None = None
+    # ④ approve 且有 worker ⇒ 真跑一遍。
+    if decision == "approve" and worker is not None:
+        if prompt is None or not str(prompt).strip():
+            raise ValueError("approve 之后要跑 worker 就必须有 prompt（不许编）")
+        worker_result = worker(str(prompt))
+        worker_outcome = {
+            "success": bool(worker_result.success),
+            "reason_kind": worker_result.reason_kind,
+            "session_id": worker_result.session_id,
+            "text_len": len(worker_result.text or ""),
+            "events": worker_result.events,
+        }
+        if dispatch_id is not None:
+            log_path = Path(fact_log) if fact_log is not None else DEFAULT_FACT_LOG
+            append_fact(
+                log_path,
+                {
+                    "dispatch_id": dispatch_id,
+                    "run_id": run_id,
+                    "terminal": TERMINAL_WORKER_RESULT,
+                    "success": bool(worker_result.success),
+                    "reason_kind": worker_result.reason_kind,
+                    "session_id": worker_result.session_id,
+                    "events": worker_result.events,
+                },
+                fields=WORKER_FACT_FIELDS,
+            )
+
+    # ⑤ 结论。
+    return {
+        "decision": decision,
+        "run_status": run_status,
+        "worker": worker_outcome,
+    }
