@@ -11,6 +11,8 @@
   * `access` / `tell` 越界 ⇒ 报错；
   * `skill` 与 `prompt` 都没有 ⇒ 报错；
   * 保留来源名 `schedule` 被占用 ⇒ 报错。
+* **时区兜底**（TASK-002）：Git 的 IANA 库候选路径必须覆盖两种 `git.exe` 落位；
+  `cron_never_comes` 在 tzdata 可用时真算。
 
 **判据要求「错误信息指出位置」** ⇒ 断言里直接查错误文案含位置前缀
 （如「来源的编号」、`规则「xxx」`）。
@@ -27,15 +29,21 @@ from v2.domain.rules import (
     ASK_FIRST,
     SCHEDULE,
     RulesError,
+    cron_never_comes,
     parse_cron,
     parse_rules,
 )
+from v2.domain.tz import _candidate_tzpaths
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RECIPES = REPO_ROOT / "vendor" / "autoloop-contract" / "examples" / "recipes"
 
 NOW = 1_762_000_000.0  # 固定时间戳 ⇒ 用例可复现
 DEFAULT_TZ = "Asia/Shanghai"
+
+# Git for Windows 的两种 `git.exe` 落位（真身见 `_candidate_tzpaths` 的推导）。
+GIT_CMD_LAYOUT = "C:/fake/Git/cmd/git.exe"  # cmd 批处理入口
+GIT_MINGW64_LAYOUT = "C:/fake/Git/mingw64/bin/git.exe"  # mingw64 下的真 git
 
 
 def load_json(path: Path):
@@ -356,3 +364,79 @@ def test_bad_cron_rejected() -> None:
     with pytest.raises(RulesError) as exc:
         parse_text(payload)
     assert any("不是有效的 cron" in issue for issue in exc.value.issues)
+
+
+# ─── cron「永远不会到来」判定（TASK-002）────────────────────────────────
+#
+# 上游口径：这条 cron 算不出任何将来会到来的时刻 ⇒ 报「定时永远不会到来」。
+# Python 侧需要 IANA 时区库（tzdata 或 Git 自带库）才能算偏移；算不出时
+# **宁可少报、不误杀**（返回 False）。
+
+
+def _never_comes(text: str, *, now: float = NOW, timezone: str = DEFAULT_TZ) -> bool:
+    """跑一遍「这条 cron 永远不会到来」判定。"""
+    cron = parse_cron(text)
+    assert cron is not None, f"cron 表达式 {text!r} 解析失败"
+    return cron_never_comes(cron, now=now, timezone=timezone)
+
+
+def test_cron_daily_nine_is_not_never() -> None:
+    """每天 9 点 ⇒ 将来一定会到来 ⇒ **False**（不得误杀合法规则）。"""
+    assert _never_comes("0 9 * * *") is False
+
+
+def test_cron_feb_thirty_never_comes() -> None:
+    """2 月 30 日不存在 ⇒ 永远不会到来 ⇒ **True**。"""
+    assert _never_comes("0 0 30 2 *") is True
+
+
+def test_cron_never_comes_false_when_timezone_invalid() -> None:
+    """时区非法 ⇒ 算不出偏移 ⇒ 宁可少报 ⇒ **False**（不误杀）。"""
+    assert _never_comes("0 0 30 2 *", timezone="Not/AZone") is False
+
+
+# ─── 时区库兜底候选路径（TASK-002）────────────────────────────────────────
+#
+# Git for Windows 自带的 IANA 库在 `<root>\mingw64\share\zoneinfo`，而 `git.exe`
+# 有两种落位（`cmd\git.exe` 与 `mingw64\bin\git.exe`）。候选路径推导必须两种都覆盖，
+# 否则换台没装 tzdata 的机器就会误判时区。
+
+MINGW64_ZONEINFO_SUFFIX = str(Path("mingw64") / "share" / "zoneinfo")
+
+
+def _fake_git_layout(monkeypatch, git_exe: str) -> None:
+    """把 `shutil.which("git")` 指向指定落位，并清掉 `GIT_EXEC_PATH`。
+
+    清 `GIT_EXEC_PATH` 是为了让用例只考察「从 `git.exe` 路径推导」这一条分支，
+    不受环境变量干扰（否则在装了 Git 的机器上永远蒙对，测不出 bug）。
+    """
+    monkeypatch.delenv("GIT_EXEC_PATH", raising=False)
+    monkeypatch.setattr("shutil.which", lambda name: git_exe if name == "git" else None)
+
+
+@pytest.mark.parametrize(
+    "git_exe",
+    [GIT_CMD_LAYOUT, GIT_MINGW64_LAYOUT],
+    ids=["cmd-git", "mingw64-bin-git"],
+)
+def test_tz_candidates_include_mingw64_share_zoneinfo(monkeypatch, git_exe: str) -> None:
+    """两种 `git.exe` 落位都必须能推出 `mingw64\\share\\zoneinfo`。
+
+    **不能只测 `available_timezones()`**：本机 tzdata 已装，主路径会先命中，
+    测不出兜底路径推导对不对。
+    """
+    _fake_git_layout(monkeypatch, git_exe)
+    candidates = _candidate_tzpaths()
+    assert candidates, "候选路径为空"
+    assert any(c.endswith(MINGW64_ZONEINFO_SUFFIX) for c in candidates), (
+        f"{git_exe} 推出的候选里没有以 {MINGW64_ZONEINFO_SUFFIX} 结尾的项：{candidates}"
+    )
+
+
+def test_tz_candidates_on_real_machine_include_mingw64_share_zoneinfo() -> None:
+    """本机实际环境推出来的候选里也必须含 `mingw64\\share\\zoneinfo`。"""
+    candidates = _candidate_tzpaths()
+    assert candidates, "候选路径为空"
+    assert any(c.endswith(MINGW64_ZONEINFO_SUFFIX) for c in candidates), (
+        f"本机候选路径里没有以 {MINGW64_ZONEINFO_SUFFIX} 结尾的项：{candidates}"
+    )

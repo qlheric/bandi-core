@@ -27,30 +27,42 @@ class ZoneUnavailable(RuntimeError):
     """本机没有可用的 IANA 时区库 —— cron 语义无法计算（fail closed）。"""
 
 
+def _expansions(base: Path) -> list[str]:
+    """给定一个基准目录，列出它及其上溯目录可能承载 IANA 库的位置。
+
+    **为什么这样枚举**：Git for Windows 的 `git.exe` 有两种常见落位 ——
+    `<root>\\cmd\\git.exe` 与 `<root>\\mingw64\\bin\\git.exe`，而时区库恒定在
+    `<root>\\mingw64\\share\\zoneinfo`。若只按固定层级拼（`parent.parent/share`），
+    在 `cmd\\git.exe` 布局下会推出 `<root>\\share\\zoneinfo`（不存在）⇒
+    **换台没装 tzdata 的机器就会误判时区**。所以这里从基准目录往上扫若干层，
+    每层都试 `share/zoneinfo`、`mingw64/share/zoneinfo`、`usr/share/zoneinfo`。
+    """
+    out: list[str] = []
+    # 上溯 4 层足够覆盖 mingw64\bin、cmd、libexec\git-core 等各种落位。
+    for ancestor in (base, *list(base.parents)[:4]):
+        out.append(str(ancestor / "share" / "zoneinfo"))
+        out.append(str(ancestor / "mingw64" / "share" / "zoneinfo"))
+        out.append(str(ancestor / "usr" / "share" / "zoneinfo"))
+    return out
+
+
 def _candidate_tzpaths() -> list[str]:
     """候选时区库目录（按优先级，去重）。
 
-    **路径推导的坑**：Git for Windows 的 `git.exe` 在 `<root>\\mingw64\\bin\\` 下，
-    而时区库在 `<root>\\mingw64\\share\\zoneinfo` ⇒ 从 `git.exe` 往上数两级
-    得到的是 `<root>\\mingw64`，**再拼 `mingw64/share` 会变成
-    `<root>\\mingw64\\mingw64\\share`（不存在）**。所以这里对「上一级目录」
-    **两种拼法都试**。
+    覆盖 Git for Windows 的两种 `git.exe` 落位（`cmd\\git.exe` 与
+    `mingw64\\bin\\git.exe`）以及 `GIT_EXEC_PATH` 分支；详见 `_expansions`。
     """
     candidates: list[str] = []
 
-    # GIT_EXEC_PATH 指向 Git 的 mingw64 子目录 ⇒ 其 share/zoneinfo 就是 IANA 库。
+    # GIT_EXEC_PATH 指向 Git 的 mingw64 子目录（如 .../mingw64/libexec/git-core）
+    # ⇒ 其上溯目录里的 share/zoneinfo 就是 IANA 库。
     git_exec = os.environ.get("GIT_EXEC_PATH")
     if git_exec:
-        base = Path(git_exec)
-        candidates.append(str(base / "share" / "zoneinfo"))
-        candidates.append(str(base.parent / "share" / "zoneinfo"))
+        candidates.extend(_expansions(Path(git_exec)))
 
     git_bin = shutil.which("git")
     if git_bin:
-        git_root = Path(git_bin).resolve().parent.parent  # <root>\mingw64
-        candidates.append(str(git_root / "share" / "zoneinfo"))
-        candidates.append(str(git_root / "usr" / "share" / "zoneinfo"))
-        candidates.append(str(git_root.parent / "usr" / "share" / "zoneinfo"))
+        candidates.extend(_expansions(Path(git_bin).resolve().parent))
 
     seen: set[str] = set()
     unique: list[str] = []
