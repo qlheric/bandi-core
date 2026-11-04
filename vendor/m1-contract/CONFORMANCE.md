@@ -74,6 +74,9 @@ mvnw -q exec:java -Dexec.args="--digest contract/fixtures/valid/step_full.json"
 >
 > 即：**stdout 用 `mvnw exec:java` 对拍即可；退出码必须用直连形态**；两种形态的输出必须一致。
 
+> **状态转移表**：唯一权威 = `contract/status-transitions.json`（口径见 `README.md`）。
+> `schema.json` 只有形状；`fixtures/*.json` 的 `x-status-transitions` 是场景样例，**不得当权威**。
+
 ### 3.2 必须实现的四件事
 
 | # | 事项 | 验收方式 |

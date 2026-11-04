@@ -4,8 +4,8 @@
 |---|---|
 | 源仓 | `G:\Agentwork_mvp\m1-agent-run-control-plane` |
 | 源目录 | `contract\` |
-| 源仓 commit | `57965cb`（2026-11-05；= T2a 之后补 CONFORMANCE §3.1「退出码纪律」的提交） |
-| 文件数 | 17（`README.md` / `CONFORMANCE.md` / `run_semantics.schema.json` + 14 个 fixture） |
+| 源仓 commit | `440c906`（2026-11-05；新增权威转移表 `status-transitions.json`，契约 17→18 文件） |
+| 文件数 | 18（`README.md` / `CONFORMANCE.md` / `status-transitions.json` / `run_semantics.schema.json` + 14 个 fixture） |
 | 拷贝时间 | 2026-11-04 首次 / 2026-11-05 随 `57965cb` 重新 vendor |
 | 升级入口 | `scripts/pull_contract.ps1 -Which m1` |
 | 指纹 | `vendor/FREEZE.sha256` |

@@ -29,6 +29,10 @@
 > 理由：**args 是自由 JSON 载荷**，字段名不可枚举，禁掉就没法表达任意工具参数。
 > 这条豁免只在 args 载荷容器上生效，别处一律 `additionalProperties: false`。
 
+**权威状态转移表 = `status-transitions.json`**（v0.1，机器可读，9 状态全覆盖 + 每条边）。
+`schema.json` 只定**形状**（`status_targets`），不承载边；`fixtures/*.json` 根级的 `x-status-transitions` 只是**场景样例**（9 份互不相同），**任何消费方都不得拿某份 fixture 当权威**。
+M1 控制面启动时读本文件并用 `run.status` 枚举自检；契约修订时只改这一处。
+
 ## 1. 十八项必进字段
 
 | # | 字段 | 类型 | 必填 | 一句话语义 | 版本 |
