@@ -63,6 +63,17 @@ mvnw -q exec:java -Dexec.args="--digest contract/fixtures/valid/step_full.json"
 （TASK-001 若选了别的形态（例如独立 `contract-check` 模块或 main class），
 **必须在本文更新命令形态**并让两端输出保持一致；本文与实现不一致时以本文为准修实现。）
 
+> **退出码纪律（2026-11-05 补 · 实测）**：`mvnw -q exec:java` 的**进程退出码会被 Maven 折叠**
+> （wrapper 在 `ERRORLEVEL ≥ 1` 时统一 `exit 1`）⇒ **`invalid/` 期望的 `exit 2` 拿不到**，而 stdout 仍逐字节一致。
+> 需要对拍退出码的命令，用**直连 JVM 形态**（实现侧提供；当前为）：
+>
+> ```bash
+> python java/control-plane/contract_check.py --all
+> python java/control-plane/contract_check.py --digest contract/fixtures/invalid/float_amount.json   # 期望 exit 2
+> ```
+>
+> 即：**stdout 用 `mvnw exec:java` 对拍即可；退出码必须用直连形态**；两种形态的输出必须一致。
+
 ### 3.2 必须实现的四件事
 
 | # | 事项 | 验收方式 |
@@ -167,3 +178,4 @@ mvnw -q exec:java -Dexec.args="--digest contract/fixtures/valid/step_full.json"
 |---|---|---|
 | v0.1 | 2026-11-02 | 首版（随 TASK-000 落盘）：协议、fixtures 清单、拒绝路径、CI 清单、已知边界 |
 | v0.1 (TASK-000b) | 2026-11-02 | `capability_tier` 从 `spec` 归位到 `run.policy`（三值 `read`/`write`/`destructive`）；`x-status-transitions` 从 `run` 移到文档根；`--fields` 改为 4 键（新增 `contract`）。**5 条 invalid 的期望拒绝路径不变**，`--digest` 结果不变 |
+| v0.1 (T2a 补) | 2026-11-05 | §3.1 补「**退出码纪律**」：`mvnw exec:java` 会把 ≥1 的退出码折叠成 1 ⇒ invalid 的 `exit 2` 拿不到；退出码敏感对拍改用直连 JVM 形态 `python java/control-plane/contract_check.py …`。**协议、fixtures、5 条期望路径与 `--digest` 结果均未改** |

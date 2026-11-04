@@ -4,11 +4,18 @@
 |---|---|
 | 源仓 | `G:\Agentwork_mvp\m1-agent-run-control-plane` |
 | 源目录 | `contract\` |
-| 源仓 commit | `6bf11ea`（2026-11-02；`contract/` 内容自 `88cd530` 起未变） |
+| 源仓 commit | `57965cb`（2026-11-05；= T2a 之后补 CONFORMANCE §3.1「退出码纪律」的提交） |
 | 文件数 | 17（`README.md` / `CONFORMANCE.md` / `run_semantics.schema.json` + 14 个 fixture） |
-| 拷贝时间 | 2026-11-04（Asia/Shanghai） |
+| 拷贝时间 | 2026-11-04 首次 / 2026-11-05 随 `57965cb` 重新 vendor |
 | 升级入口 | `scripts/pull_contract.ps1 -Which m1` |
 | 指纹 | `vendor/FREEZE.sha256` |
+
+## 版本沿革（只记有用的）
+
+- `8c1d607` = TASK-000；`88cd530` = TASK-000b 修正（契约在此定稿）；`6bf11ea` = docs。
+- **`57965cb`（2026-11-05）** = `contract/CONFORMANCE.md` 追加 §3.1「退出码纪律」：
+  `mvnw exec:java` 会把 ≥1 退出码折叠成 1 ⇒ invalid fixture 的 `exit 2` 只能靠直连 JVM 形态
+  （`python java/control-plane/contract_check.py …`）对拍。**协议/fixtures/期望路径/digest 均未改。** |
 
 ## ⚠️ sha 口径纠错（别照抄交接件的 `8c1d607`）
 
