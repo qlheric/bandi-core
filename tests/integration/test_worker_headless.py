@@ -96,12 +96,15 @@ def live_run(live_env: dict[str, str]) -> WorkerResult:
 
 
 def test_live_run_completes(live_run: WorkerResult) -> None:
-    """真跑一次：成功、reason.kind 是 completed、文本含 OK、有 session id、有事件。"""
+    """真跑一次：成功、reason.kind 是 completed、文本含 ok（**大小写不敏感**）、有 session id、有事件。
+
+    2026-11-05：模型对小写 prompt 偶尔回 `ok` 而非 `OK` ⇒ 断言改大小写不敏感（原断言实测 flaky，非产品缺陷）。
+    """
     assert live_run.success is True, (
         f"真跑应成功，但 success={live_run.success} reason_kind={live_run.reason_kind!r}"
     )
     assert live_run.reason_kind == "completed"
-    assert "OK" in live_run.text, f"最终文本应含 'OK'，实际 {live_run.text!r}"
+    assert "ok" in live_run.text.lower(), f"最终文本应含 ok（不区分大小写），实际 {live_run.text!r}"
     assert live_run.session_id, "session_id 应非空"
     assert live_run.events > 0, "应至少收到一条事件"
 

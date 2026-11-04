@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-05 脑验收：全量 **146 绿**；drift 0；端到端真跑 `run_5454ac98-…`/`created=True`/`success=True`/`reason_kind=completed`、事实日志 2 行；chain 内 `stderr`/`returncode` 零命中；`worker=None` 向后兼容由既有用例锁住） |
 | _Boundary:_ | 只许**新建/修改**：`G:\Agentwork_v2\v2\chain.py`、`G:\Agentwork_v2\tests\integration\test_chain_worker.py`（新建）、`G:\Agentwork_v2\.handoff\outbox\RESULT-005.md` |
 | _Depends:_ | T3a（chain 真 HTTP 通，`da0b2bb`）· T3b（worker 适配层，待提交；140 测试绿） |
 | 依据 | 交接件 §五 T3「端到端最小链（一条规则跑通，含 headless worker 适配层）」 |
