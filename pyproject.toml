@@ -3,8 +3,9 @@ name = "agentwork-v2"
 version = "0.1.0"
 description = "dispatch（点将台）⇄ run（M1）的翻译层"
 requires-python = ">=3.12"
-# 只依赖一个校验库：契约校验用 jsonschema，不引 agent 框架（见交接件 §二「不要造」）
-dependencies = ["jsonschema>=4.20"]
+# 只依赖两个库：契约用 jsonschema 校验；tzdata 让 Windows 上的 zoneinfo 可用
+# （本机 venv 无 tzdata 时 rules 的时区校验会随调用方 PATH 漂移 —— 2026-11-04 实测踩过）
+dependencies = ["jsonschema>=4.20", "tzdata>=2024.1"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
