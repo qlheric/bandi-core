@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-05 03:10 脑验收：全量 180 绿；我独立造 11 组样例 5 合法全过契约 / 6 非法全被拒；vendor 零改动；口径见 `T4b-1a-verdict.md`） |
 | _Boundary:_ | 只许**新建**：`v2\approval\__init__.py`、`v2\approval\ask.py`、`v2\approval\card.py`、`tests\conformance\test_approval_contract.py`、`.handoff\outbox\RESULT-006a.md` |
 | _Depends:_ | T3（146 测试绿）· `vendor/autoloop-contract/schema.json` 只读 |
 | 依据 | `$defs/ask` / `$defs/card`（下方 §2 已把要点抄全，**不必通读 vendor 大文件**） |
