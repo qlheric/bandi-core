@@ -15,6 +15,8 @@
 3. V2 自带 stub：`M1Client.get_run()` 的快照必须仍然符合契约 `$defs/run`，
    否则 T2 换真 HTTP 时会拿一份"形状就不对"的假数据当基准。
 4. `v2.bridge.mapping` 的状态映射表必须整体落在契约枚举内（契约改了要立刻红）。
+5. 点将台 `dispatch.schema.json`：V2 三键已**收编进契约**（2026-11-04）——
+   正样本必须过；坏类型 / 坏 pattern 必须被拒（否则「收编」只是写在文档里）。
 
 跑法::
 
@@ -172,3 +174,55 @@ def test_idempotency_key_is_stable_and_not_random() -> None:
 
     assert idempotency_key_for("dispatch-0001") == idempotency_key_for("dispatch-0001")
     assert idempotency_key_for("dispatch-0001", "run-abc") == "djt:run-abc"
+
+
+# ─── 5. 点将台 dispatch 契约：V2 三键已收编（2026-11-04）─────────────────────
+
+DISPATCH_SCHEMA_PATH = VENDOR / "djt-contract" / "dispatch.schema.json"
+
+#: 一张合法派单的 frontmatter（pending ⇒ 契约要求必须有 due）
+DISPATCH_SAMPLE = {
+    "to": "coding-bot",
+    "type": "dispatch",
+    "status": "pending",
+    "due": "2026-11-05 12:00",
+    "window": "2026-11-04 21:00 ~ 2026-11-05 12:00",
+    "dedup_key": "run-import-20261104",
+    "group_key": "import-batch",
+    "m1_run_id": "run_created_003",
+}
+
+
+@lru_cache(maxsize=1)
+def dispatch_validator() -> Draft202012Validator:
+    return Draft202012Validator(load_json(DISPATCH_SCHEMA_PATH))
+
+
+def test_dispatch_contract_declares_v2_extension_keys() -> None:
+    """三键必须是**契约自己声明的可选字段**，不再靠 `additionalProperties` 放行。"""
+    from v2.bridge.mapping import EXTENSION_KEYS
+
+    schema = load_json(DISPATCH_SCHEMA_PATH)
+    declared = set(schema["properties"])
+    missing = sorted(set(EXTENSION_KEYS) - declared)
+    assert not missing, f"契约未声明扩展键：{missing}（点将台契约被回退了？）"
+    required = set(schema.get("required", []))
+    assert set(EXTENSION_KEYS).isdisjoint(required), "三键必须是**可选**字段，不能进 required"
+
+
+def test_dispatch_with_extension_keys_accepted() -> None:
+    errors = list(dispatch_validator().iter_errors(dict(DISPATCH_SAMPLE)))
+    assert not errors, f"带三键的派单本应合法，却被拒：\n{format_errors(errors)}"
+
+
+def test_dispatch_bad_extension_key_rejected() -> None:
+    """阴性对照：三键的契约约束必须真的生效（不然「收编」只是一句文档话术）。"""
+    bad_type = dict(DISPATCH_SAMPLE, dedup_key=123)
+    assert list(dispatch_validator().iter_errors(bad_type)), (
+        "dedup_key 传整数竟通过 —— 契约的 type: string 失效"
+    )
+
+    bad_pattern = dict(DISPATCH_SAMPLE, m1_run_id="run 001")
+    assert list(dispatch_validator().iter_errors(bad_pattern)), (
+        "m1_run_id 含空格竟通过 —— 契约的 pattern 失效"
+    )

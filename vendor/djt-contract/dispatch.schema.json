@@ -3,6 +3,7 @@
   "$id": "https://dianjiangtai.local/schemas/dispatch-v0.1.json",
   "title": "点将台派单 · frontmatter",
   "description": "派单文件（03-派单总线/Dispatch-Queue/*.md）的 frontmatter 契约。任何实现（我们的脚本、未来 UI、客户的自动化、自带模型 agent）都应产出符合本契约的派单。",
+  "$comment": "schema v0.2（2026-11-04 · 派单规范 v0.5.0 起）：新增 dedup_key / group_key / m1_run_id 三个【可选】字段（向后兼容，旧单照旧合法）；$id 仍为 dispatch-v0.1.json 以免破坏已有引用。\n原因：V2（dispatch ⇄ run 翻译层）需要「一单 ↔ 一 run」的稳定锚点 —— 老大 2026-11-04 拍「点将台收编进来」。",
   "type": "object",
   "required": ["to", "type", "status"],
   "additionalProperties": true,
@@ -94,6 +95,23 @@
       "enum": ["yes", "no"],
       "default": "no",
       "description": "【录屏意愿】yes = 本次跑通同意录屏（供件 18「老板跑通录屏 v0」用）；no / 缺省 = 不录。测试者在**自己派单**的 frontmatter 写。可选字段 ⇒ 不进退单与字段完整率判据。判据来源：件 13 本体 §五 件 18 接口 · 老大 2026-09-17 拍「进」。"
+    },
+    "dedup_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "【去重键】同一 dedup_key = 同一事项：同键的重复投递不产生第二单（跨通道 / 跨重投的幂等）。V2 用它派生 M1 run 幂等键 djt:<dedup_key>；不写 ⇒ 以单文件 id 兜底。"
+    },
+    "group_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100,
+      "description": "【分组键】同组共用一个并发池 / 优先级 / 归属（跨单聚合，如「一批单只能同时跑 2 个」）。不写 = 不分组，各自独立调度。"
+    },
+    "m1_run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+      "description": "【M1 run 回填】本单对应的 M1 run id：一个单 ↔ 一个 run 的对齐锚点（审计对齐 / 防重复扣费）。只由 V2 拿到 M1 响应后回填一次；员工与将不许手写。"
     }
   },
   "allOf": [

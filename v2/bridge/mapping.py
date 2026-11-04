@@ -46,8 +46,15 @@ def contract_enums() -> dict[str, frozenset[str]]:
 RUN_STATUS = contract_enums()["run.status"]
 DISPATCH_STATUS = contract_enums()["dispatch.status"]
 
-#: 点将台 dispatch 契约**还没有**这三个键（T1 补上）。因为 `dispatch.schema.json` 是
-#: `additionalProperties: true`，V2 侧可以先带着它们走，**不改点将台契约**（P7：V2 不定义第六份契约）。
+
+@lru_cache(maxsize=1)
+def _dispatch_schema() -> dict[str, Any]:
+    """点将台 dispatch 契约原文（用于校验扩展键是否仍被契约声明）。"""
+    return _load_json(DISPATCH_SCHEMA_PATH)
+
+#: V2 依赖的三个扩展键。**2026-11-04 已收编进点将台契约**（派单规范 v0.5.0 / schema v0.2；
+#: 老大拍「点将台收编进来」）—— 旧版曾靠 `additionalProperties: true` 由 V2 私挂，现在由契约声明。
+#: `_assert_tables_within_contract()` 会硬校验它们仍在契约 `properties` 里，被别人删掉就 import 失败。
 EXTENSION_KEYS = ("dedup_key", "group_key", "m1_run_id")
 
 #: dispatch.status → run.status  【暂定】T4 用 autoloop 的 ask/card 定稿
@@ -94,6 +101,12 @@ def _assert_tables_within_contract() -> None:
         )
     if unknown := set(RUN_TO_DISPATCH_STATUS.values()) - set(DISPATCH_STATUS):
         bad.append(f"RUN_TO_DISPATCH_STATUS 有值不在契约 dispatch.status 内：{sorted(unknown)}")
+    declared = set(_dispatch_schema().get("properties", {}))
+    if missing := [key for key in EXTENSION_KEYS if key not in declared]:
+        bad.append(
+            f"契约 dispatch.schema.json 未声明扩展键 {missing}"
+            "（2026-11-04 起三键应由点将台契约收编；被删就说明契约回退了）"
+        )
     if bad:
         raise RuntimeError("mapping 表与契约枚举不一致（契约升级了？）：" + "；".join(bad))
 
