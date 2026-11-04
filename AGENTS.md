@@ -38,6 +38,15 @@ TASK 简报里的「范围（只许动这些）」指的是**你要写的业务�
 - **验收必查边界违规**：`git diff --name-only <基线sha>..HEAD` 的集合 ⊆ `_Boundary:_`，越界即打回（哪怕代码对）。
 - **续做不靠记忆**：每单记 `_Status:_` 与 `_Commit:_`；接手者先查未完成 TASK ＋ 活跃会话。
 
+## 执行侧通道（2026-11-04 起：手 = Claude Code 子智能体）
+
+- **手 = `subagent_claude_code`**：DSH 插件 `@deepseek-ai/dsh-subagent-claude-code@0.2.1-rc.5`（web profile 已装已配）。
+- **线路/模型 = cc14opus5.5**：与 `cc 14` **同一条**（LLMAPI Pro · `claude-opus-5-5`），
+  钉在 profile `cordis.patch.yml` 的 `subagent-claude-code` 行（`model` + `env`）。
+- **一次性执行**：该工具一次调用只跑一轮，**不接受追问、不能续跑** ⇒ 简报必须**自包含**（目标/范围/判据/禁区/回滚 + 需要的上下文全文）。
+- **分工不变**：脑（DSH）出 TASK / 判据 / 验收 / 提交；手只写代码、跑命令、交回执。
+- **验收仍由脑亲跑**：完成通知只等于"它说做完了"，不等于证据（回执四项 + 脑侧复跑才算）。
+
 ## V2 项目专属纪律
 
 - **五份契约只读**（`vendor/**`）。要升级：跑 `scripts/pull_contract.ps1` 显式升级 + 重生成 `FREEZE.sha256`，
