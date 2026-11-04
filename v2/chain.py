@@ -1,6 +1,7 @@
 """一条 dispatch 的**最小端到端链**：派单 ⇒ 事件 ⇒ 起 M1 run ⇒（可选）worker 真跑 ⇒ 落本地事实日志。
 
-本模块是 T3a 的「一条链真跑」+ T3c 的「把 worker 接进链」+ T4b-2a 的「审批闸接进链」：
+本模块是 T3a 的「一条链真跑」+ T3c 的「把 worker 接进链」+ T4b-2a 的「审批闸接进链」
++ T4b-2b 的「审批闭环用真实卡片 ID」：
 
     dispatch（派单 frontmatter）
       → Event（T1 的 `event_from_dispatch` 适配器）
@@ -73,11 +74,17 @@ TERMINAL_WORKER_RESULT = "worker_result"
 #: ask 卡片的**缺省选项**（`build_ask` 要求 2–5 个；审批就俩：继续 / 取消）。
 DEFAULT_ASK_OPTIONS: tuple[str, ...] = ("继续", "取消")
 
-#: 双库里 `card` 字段的缺省卡片号。
+#: 双库里 `card` 字段的**缺省**卡片号。
 #:
-#: **为什么先用 1**：契约只要求 `card >= 1`（整数），**卡片 ID 体系**（一个事项
-#: 里的第几张卡、怎么分配）由 T4b-2b 定 —— 那是另一个单的事。
-#: 本单先统一用 1，**不许**在这里自己发明一套编号规则。
+#: **为什么是 1**：契约只要求 `card >= 1`（整数），且卡片编号从 1 起
+#: （`$defs/context-answer` 的 `card` 是 `integer, minimum: 1`）。
+#:
+#: **没有双库 / 没有事项 id 时**（`context_store` 为 `None` 或 `item_id` 为空）
+#: ⇒ 没有「这个事项已经发过几张卡」的事实可查 ⇒ 退回 `1`
+#: （与 T4b-2a 的行为**一字不差**，向后兼容）。
+#:
+#: 有双库时 ⇒ 走 `ContextStore.next_card_id(item_id)`：**已出现的最大卡号 + 1**
+#: ⇒ 同一个事项反复拦截 ⇒ 卡号**递增**（第 1 张、第 2 张……）。
 DEFAULT_CARD_ID = 1
 
 #: `approve` / `deny` 在 ask 选项里的下标（`DEFAULT_ASK_OPTIONS` 的口径）。
@@ -148,6 +155,22 @@ def _resolve_prompt(dispatch: Mapping[str, Any], prompt: str | None) -> str:
         "这条派单没有 prompt：显式参数、dispatch['prompt']、dispatch['title'] 都没有。"
         "（不许编一个空 prompt 去跑 worker）"
     )
+
+
+def _next_card_id(
+    context_store: ContextStore | None,
+    item_id: str | None,
+) -> int:
+    """这个事项**下一张卡**的编号（没有双库 ⇒ 退回 `1`）。
+
+    * 有 `context_store` 且有 `item_id` ⇒ `context_store.next_card_id(item_id)`
+      （**只读**：已出现的最大卡号 + 1；一件卡都没有 ⇒ 1）；
+    * 否则 ⇒ `DEFAULT_CARD_ID`（`1`）—— **向后兼容**：
+      没有双库就没有「发过几张卡」的事实可查。
+    """
+    if context_store is None or not item_id:
+        return DEFAULT_CARD_ID
+    return context_store.next_card_id(item_id)
 
 
 def run_dispatch(
@@ -296,12 +319,19 @@ def run_dispatch_guarded(
     3. **命中** ⇒
        - 用 `client.start_run(..., require_approval=True)` 建 run
          （M1 侧把它建成初始态 `waiting_approval` —— 状态推进是 M1 的活，R1/R2）；
+       - **分配卡片号** `card_id = _next_card_id(context_store, item_id)`
+         （有双库 ⇒ 该事项已出现的最大卡号 + 1；没有 ⇒ 退回 `1`）；
        - `ask = build_ask(title=…, text=…, options=ask_options or ["继续","取消"], key=item_id)`；
-       - `context_store` 非空 ⇒ `append_event(item_id, {"text", "hit", "run_id"}, at)`；
+       - `context_store` 非空 ⇒ `append_event(item_id, {"text","hit","run_id","card"}, at)`；
        - **不跑 worker**（人工还没决定 ⇒ 没资格开跑）；
-       - 返回 `{"needs_approval": True, "ask", "run_id", "item_id", "hit"}`；
+       - 返回 `{"needs_approval": True, "ask", "card_id", "run_id", "item_id", "hit"}`；
     4. **未命中** ⇒ 与 `run_dispatch` **完全一致**（含 worker 行为与事实日志），
        返回值额外带一个 `"needs_approval": False`。
+
+    **关于 `card_id` 放在返回体的哪一层**：放在**返回体的顶层**（`result["card_id"]`），
+    **不放进 `ask` 里** —— `ask` 的形状是契约 `$defs/ask`
+    （`additionalProperties: false` ⇒ 多一个 `card_id` 就**不合契约**）。
+    卡片号属于「V2 这一层的编排信息」，不是 ask 卡片自身的字段。
 
     **原 `run_dispatch` 一个字都没改**（T3a/T3c 的行为与断言一字不差）——
     本函数是**独立的**新入口。
@@ -359,6 +389,10 @@ def run_dispatch_guarded(
         },
     )
 
+    # 卡片号：**在写 event 之前**分配（`next_card_id` 只读双库 ⇒ 顺序无关，
+    # 但先算出来才能把它一起写进 event）。
+    card_id = _next_card_id(context_store, item_id)
+
     options = list(ask_options) if ask_options is not None else list(DEFAULT_ASK_OPTIONS)
     ask = build_ask(
         title=_ask_title(dispatch, hit),
@@ -370,7 +404,7 @@ def run_dispatch_guarded(
     if context_store is not None and item_id:
         context_store.append_event(
             item_id,
-            {"text": text, "hit": hit, "run_id": run_id},
+            {"text": text, "hit": hit, "run_id": run_id, "card": card_id},
             _now_iso(),
         )
 
@@ -378,6 +412,7 @@ def run_dispatch_guarded(
     return {
         "needs_approval": True,
         "ask": ask,
+        "card_id": card_id,
         "run_id": run_id,
         "item_id": item_id,
         "hit": hit,
@@ -397,7 +432,7 @@ def resolve_approval(
     about: str | None = None,
     ask_options: Sequence[str] | None = None,
     by: str | None = None,
-    card: int = DEFAULT_CARD_ID,
+    card_id: int = DEFAULT_CARD_ID,
     dispatch_id: str | None = None,
     fact_log: Path | None = None,
 ) -> dict[str, Any]:
@@ -408,9 +443,9 @@ def resolve_approval(
     1. `snap = client.resume_run(run_id, decision)` ——
        **M1 推进状态**（approve ⇒ `running`；deny ⇒ `failed(approval_denied)`）。
        M1 回 409/404/400 ⇒ `M1ClientError` **原样透出，不吞**。
-    2. `context_store.append_answer(item_id, card=…, title=…, options=…, choice=…,
+    2. `context_store.append_answer(item_id, card=card_id, title=…, options=…, choice=…,
        text=None, about=…, by=…, at=…)` —— 答的是「点了第几个」；
-    3. `context_store.append_decided(item_id, card=…, title=…, choice=decision, at=…)`
+    3. `context_store.append_decided(item_id, card=card_id, title=…, choice=decision, at=…)`
        —— 定的是「批还是不批」（**决策字符串**，与上面的下标不是一回事）；
     4. `decision == "approve"` 且 `worker` 非空 ⇒ 跑 worker（prompt 用传入的 `prompt`）；
        `deny` ⇒ **不跑** worker；
@@ -418,6 +453,10 @@ def resolve_approval(
 
     **顺序有意义**：先 resume（拿到 M1 的真实结论）再落双库 ⇒ 双库里记的
     `decided` 一定对应 M1 那边**已经生效**的决定。
+
+    **卡片号 `card_id`**：写入 `answer` / `decided` 两行的 `card` 字段。
+    缺省 `DEFAULT_CARD_ID`（`1`）—— **向后兼容**（不传 = 现在的行为）。
+    想让第 N 张卡就传第 N 张（`run_dispatch_guarded` 返回的 `card_id`）。
 
     :param decision: `"approve"` 或 `"deny"`（别的值 ⇒ 本地 `ValueError`）。
     :param client: M1 客户端（真 HTTP 模式）。
@@ -431,7 +470,7 @@ def resolve_approval(
     :param about: answer 的 `about`；缺省用 `prompt`。
     :param ask_options: answer 记的选项；缺省 `["继续", "取消"]`。
     :param by: 谁批的（契约允许 `null` ⇒ 缺省 `None`，**不编**）。
-    :param card: 卡片号（缺省 1；**卡片 ID 体系由 T4b-2b 定**，本单不发明）。
+    :param card_id: 卡片号（缺省 `1`）；写进 `answer` / `decided` 的 `card`。
     :param dispatch_id / fact_log: 给了就把 worker 那步也落进事实日志
         （缺省 ⇒ **不落**：本函数不知道 dispatch 上下文，宁可不猜）。
     """
@@ -454,7 +493,7 @@ def resolve_approval(
     # ② 答：choice 是**选项下标**（0=继续 / 1=取消）。
     context_store.append_answer(
         item_id,
-        card=card,
+        card=card_id,
         title=card_title,
         options=options,
         choice=CHOICE_INDEX[decision],
@@ -466,7 +505,7 @@ def resolve_approval(
     # ③ 定：choice 是**决策字符串**。
     context_store.append_decided(
         item_id,
-        card=card,
+        card=card_id,
         title=card_title,
         choice=decision,
         at=at,

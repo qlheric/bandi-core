@@ -139,6 +139,7 @@ class ContextStore:
                             at="2026-11-05T10:01:00Z")
         store.append_decided("item-1", card=1, title="删数据？", choice="删",
                              at="2026-11-05T10:02:00Z")
+        store.next_card_id("item-1")   # 2（已有第 1 张卡 ⇒ 下一张是 2）
         store.load("item-1")   # 三条，按写入顺序
     """
 
@@ -255,6 +256,36 @@ class ContextStore:
         return self._append(item_id, record)
 
     # ─── 读 ────────────────────────────────────────────────────────────
+
+    def next_card_id(self, item_id: str) -> int:
+        """这个事项**下一张卡**的编号（**只读，绝不写**）。
+
+        规则：**已出现过的最大 `card` + 1**；一件卡都没有 ⇒ `1`
+        （契约 `$defs/context-answer` 的 `card` 是 `integer, minimum: 1`
+        ⇒ 编号从 1 起）。
+
+        * **只看 `answer` / `decided` 两类行** —— `event` 行没有 `card` 字段
+          （它记的是「发生了什么」，不是「哪张卡」）；
+        * **只看能用的 `card`**：必须是 `>=1` 的整数（`bool` 不算整数 ——
+          `True` 是 `int` 的子类，但当卡片号没有意义）；
+        * **只读** —— 本方法不改文件、不写盘（它只调 `load`）。
+
+        用途：一个事项先后要问几次，每次问的卡号要**递增**，
+        好让「第一张卡 / 第二张卡」对得上（审批闭环的可追溯性）。
+        """
+        highest = 0
+        for record in self.load(item_id):
+            if record.get("kind") not in ("answer", "decided"):
+                continue
+            card = record.get("card")
+            if (
+                isinstance(card, int)
+                and not isinstance(card, bool)
+                and card >= 1
+                and card > highest
+            ):
+                highest = card
+        return highest + 1
 
     def load(self, item_id: str) -> list[dict]:
         """读事项的**全部**记录（按写入顺序的混合序列）。

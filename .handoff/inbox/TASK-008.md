@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-05 04:30 脑验收：213 绿；3 条真 M1+真 headless 用例逐条过；card_id 1→2 递增；见 `T4b-2b-verdict.md`） |
 | _Boundary:_ | 只许改：`v2\chain.py`（加卡片 ID 分配）、`v2\approval\context.py`（加 `next_card_id`）、`tests\integration\test_approval_headless.py`（新建）、`.handoff\outbox\RESULT-008.md` |
 | _Depends:_ | T4b-2a（`210` 测试绿）· T3b（`v2/worker/headless.py` 真跑可用）· T4a（M1 resume 可用） |
 | 依据 | 审批闭环 = 拦截 → ask → 人工决定 → M1 resume → worker → 落账 |

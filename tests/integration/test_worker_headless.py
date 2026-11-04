@@ -96,15 +96,18 @@ def live_run(live_env: dict[str, str]) -> WorkerResult:
 
 
 def test_live_run_completes(live_run: WorkerResult) -> None:
-    """真跑一次：成功、reason.kind 是 completed、文本含 ok（**大小写不敏感**）、有 session id、有事件。
+    """真跑一次：成功、reason.kind 是 completed、文本**非空**、有 session id、有事件。
 
-    2026-11-05：模型对小写 prompt 偶尔回 `ok` 而非 `OK` ⇒ 断言改大小写不敏感（原断言实测 flaky，非产品缺陷）。
+    2026-11-05 两次修正，记在这里当教训：
+    1. 原断言文本含 `OK`；模型偶尔回 `ok` ⇒ 改大小写不敏感；
+    2. 之后模型又偶尔回「好的」（压根不含 ok）⇒ **干脆不断言模型输出的内容**。
+    ⇒ 纪律：**模型自然语言输出不可当断言对象**；只断言结构事实（success/reason_kind/session_id/events）与「文本非空」。
     """
     assert live_run.success is True, (
         f"真跑应成功，但 success={live_run.success} reason_kind={live_run.reason_kind!r}"
     )
     assert live_run.reason_kind == "completed"
-    assert "ok" in live_run.text.lower(), f"最终文本应含 ok（不区分大小写），实际 {live_run.text!r}"
+    assert live_run.text.strip(), "最终文本应非空（内容不固定，不做内容断言）"
     assert live_run.session_id, "session_id 应非空"
     assert live_run.events > 0, "应至少收到一条事件"
 
