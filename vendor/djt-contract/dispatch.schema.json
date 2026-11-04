@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dianjiangtai.local/schemas/dispatch-v0.1.json",
+  "title": "点将台派单 · frontmatter",
+  "description": "派单文件（03-派单总线/Dispatch-Queue/*.md）的 frontmatter 契约。任何实现（我们的脚本、未来 UI、客户的自动化、自带模型 agent）都应产出符合本契约的派单。",
+  "type": "object",
+  "required": ["to", "type", "status"],
+  "additionalProperties": true,
+  "properties": {
+    "to": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9][a-z0-9_-]*$",
+      "description": "员工 id（小写字母/数字/连字符/下划线，首字符为字母或数字）"
+    },
+    "type": {
+      "const": "dispatch",
+      "description": "固定为 dispatch"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["pending", "acknowledged", "done", "verified", "rejected", "dead"],
+      "description": "状态机：pending → acknowledged → done → verified；打回走 done/acknowledged → pending（同 id，记 rework）；dead = 死信（终止性失败，文件被移入 _死信/，不自动重试）"
+    },
+    "window": {
+      "type": "string",
+      "pattern": "^.+\\s*[~至]\\s*.+$",
+      "description": "【允许区间】「最早 ~ 最晚」，由需求定义而非全局默认（P1：AI 速度不是瓶颈，固定死线是错误形状）。缺省时以 due 为右端"
+    },
+    "precheck": {
+      "type": "string",
+      "description": "【前置条件】唤醒时先验的一句话。机械形式：file:<路径> 必须存在 / file-not:<路径> 必须不存在；其他内容视为需人工确认（不猜）"
+    },
+    "needs_human": {
+      "type": "string",
+      "description": "【需人工判断】的标记（如「窗口过期」）。不新增状态，避免破坏状态机；出现在的统帅视图 ② 区"
+    },
+    "rework": {
+      "type": "string",
+      "pattern": "^\\d+$",
+      "description": "【已弃用·旧字段名】被打回次数。2026-09-14 起字段名统一为 rework_count（派单规范 §Y.3）；保留本条只为读旧单，新单不再写它"
+    },
+    "rework_count": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "description": "【打回次数】状态机自动维护：`djt-dispatch.ps1 -Action trans -To pending -Reason 打回` 每次 +1（派单规范 §Y.3）。老板可在每个派单文件直接看到；doc-lint 检查 15 据此算打回率（≤ 20% 绿 / 20-30% 黄 / > 30% 红）。打回 = 制度没说清，不是老板的错"
+    },
+    "mix": {
+      "type": "string",
+      "enum": ["70-30", "50-50", "30-70"],
+      "description": "【活划分比重】70-30 = 70% 机械 + 30% 判断（派员工）；30-70 = 70% 判断（DSH 做）；50-50 = DSH 默认接管。判据来源：判断手册 §19.5 §⑤（老大 2026-09-14 拍板 · D7 闭环）"
+    },
+    "submitter": {
+      "type": "string",
+      "description": "需求提交人（可能是通道，如产品经理）"
+    },
+    "approver": {
+      "type": "string",
+      "description": "需求拍板人（**可能是另一个人**——「提交人 ≠ 拍板人」时，钉子必须由拍板人确认）"
+    },
+    "due": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}$",
+      "description": "最迟护栏（不是可拖到那时）：YYYY-MM-DD HH:MM"
+    },
+    "effort": {
+      "type": "string",
+      "enum": ["low", "mid", "high"],
+      "description": "工作量档，供成本路由与排期参考"
+    },
+    "priority": {
+      "type": "string",
+      "enum": ["low", "normal", "high"],
+      "description": "优先级（可选）"
+    },
+    "project": {
+      "type": "string",
+      "minLength": 1,
+      "description": "所属项目（可选；用于 OS 级队列的多项目区分）"
+    },
+    "ack_at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}([+-]\\d{2}:\\d{2}|Z)$",
+      "description": "接收时间戳（ISO 8601；任何已开工的单必须有）"
+    },
+    "boss_visible": {
+      "type": "boolean",
+      "default": true,
+      "description": "【老板可见】true（默认）= 老板可在统帅视图.md 看到该单的中间态。false = 隐藏（老板画像/隐私 / 第三方敏感 / DSH 自判）。详见派单规范 §X。"
+    },
+    "record": {
+      "type": "string",
+      "enum": ["yes", "no"],
+      "default": "no",
+      "description": "【录屏意愿】yes = 本次跑通同意录屏（供件 18「老板跑通录屏 v0」用）；no / 缺省 = 不录。测试者在**自己派单**的 frontmatter 写。可选字段 ⇒ 不进退单与字段完整率判据。判据来源：件 13 本体 §五 件 18 接口 · 老大 2026-09-17 拍「进」。"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "status": { "enum": ["acknowledged", "done", "verified"] } },
+        "required": ["status"]
+      },
+      "then": {
+        "required": ["ack_at"],
+        "description": "已开工/已完成的单必须带 ack_at（否则无法审计到底有没有开工）"
+      }
+    },
+    {
+      "if": {
+        "properties": { "status": { "const": "pending" } },
+        "required": ["status"]
+      },
+      "then": {
+        "required": ["due"],
+        "description": "待办的单必须有 due（护栏）。**v2 起推荐写 window（允许区间）+ due = 区间右端**：due 单独存在时视为「要么早做完、要么失效」的死线语义，window 才是 P1 的正式形状（校验器不支持 anyOf，故仍要求 due 作为兜底右端）"
+      }
+    }
+  ]
+}

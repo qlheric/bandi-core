@@ -1,0 +1,18 @@
+# 默认：文本走 LF 归一（跨 Win/Linux 一致）
+* text=auto eol=lf
+
+# Windows 脚本保留 CRLF（老大本机双击执行 / PS 5.1 兼容）
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# 二进制
+*.png binary
+*.jpg binary
+*.jar binary
+
+# ⚠️ 契约冻结件：**禁止换行归一化**
+# 理由：vendor/FREEZE.sha256 按原始字节算 sha256；若 git 把源仓的 CRLF 归一成 LF，
+# 新克隆出来的字节就和指纹对不上，check_contract_drift.py 会误报 exit 2。
+# 契约是"外部只读件"，不是我们的源码 ⇒ 原样保存。
+vendor/** -text

@@ -1,0 +1,27 @@
+# 来源：M1 run 语义契约（只读）
+
+| 项 | 值 |
+|---|---|
+| 源仓 | `G:\Agentwork_mvp\m1-agent-run-control-plane` |
+| 源目录 | `contract\` |
+| 源仓 commit | `6bf11ea`（2026-11-02；`contract/` 内容自 `88cd530` 起未变） |
+| 文件数 | 17（`README.md` / `CONFORMANCE.md` / `run_semantics.schema.json` + 14 个 fixture） |
+| 拷贝时间 | 2026-11-04（Asia/Shanghai） |
+| 升级入口 | `scripts/pull_contract.ps1 -Which m1` |
+| 指纹 | `vendor/FREEZE.sha256` |
+
+## ⚠️ sha 口径纠错（别照抄交接件的 `8c1d607`）
+
+- `8c1d607` = **TASK-000** 的交付提交（2026-11-02 19:24）。
+- `88cd530` = **TASK-000b** 的修正（`capability_tier` 归 `run.policy`、状态转移表移文档根），
+  **契约是在这之后才定稿的**。
+- `6bf11ea` = 之后的 docs 提交，`contract/` 未变。
+
+⇒ 本 vendor 取的是 `6bf11ea` 工作树内容，与 `88cd530` 的 `contract/` 逐字节一致。
+证据：`git -C <M1仓> diff --stat 8c1d607..HEAD -- contract` 显示 17 个文件有改动；
+`TASK-000b` 状态为「已完成」（2026-11-02 脑验收，7 条判据亲跑通过）。
+
+## 没 vendor 的东西
+
+- `../tools/contract_check.py`（26843 B）：**M1 自己的校验器**，属 M1 工具链。
+  V2 不复用它、也不搬它 —— V2 用 `tests/conformance/` 里的 jsonschema 校验（`jsonschema` 已在本机）。
