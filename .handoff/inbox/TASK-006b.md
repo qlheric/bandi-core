@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-05 03:35 脑验收：204 绿；我独立 20 条断言全过（7 词拦截/双库契约/目录穿越/冒号往返）；口径见 `T4b-1b-verdict.md`） |
 | _Boundary:_ | 只许**新建**：`v2\approval\interception.py`、`v2\approval\context.py`、`tests\conformance\test_context_contract.py`、`.handoff\outbox\RESULT-006b.md`；允许改 `v2\approval\__init__.py`（追加导出） |
 | _Depends:_ | T4b-1a（`180` 测试绿；`Card`/`ask` 已就位） |
 | 依据 | `vendor/autoloop-contract/schema.json` 的 `$defs/context-answer` / `$defs/context-decided`；`rules.ts` 默认 `ASK_FIRST` |
