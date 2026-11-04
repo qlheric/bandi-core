@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-05 05:15 脑验收：221 绿；secrets 阴性对照真红且不回显；干净树上门禁 exit 0；见 `T5a-verdict.md`） |
 | _Boundary:_ | 只许**新建**：`scripts\delivery_gate.py`、`docs\delivery-gate.md`、`tests\integration\test_delivery_gate.py`、`.handoff\outbox\RESULT-009.md` |
 | _Depends:_ | T4（213 测试绿）· `scripts\check_contract_drift.py`（已有）· M1 `java/control-plane`（已有 42 测试） |
 | 依据 | autoloop `plugins/delivery/delivery.ts` 的语义（**每步读回真状态、不信上一步响应、失败可续、幂等重跑**）；交接件 §四「② CI 门禁 · 八步」 |

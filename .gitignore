@@ -23,6 +23,7 @@
 !scripts/**
 !v2/**
 !tests/**
+!docs/**
 
 # 手脑交接单据（没落库 = 没发生）
 !.handoff/**
