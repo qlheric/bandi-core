@@ -12,7 +12,7 @@
 
 ## 1. 改了哪些文件
 
-`git ls-files` = **54** 个文件，全部落在 `G:\Agentwork_v2\**`（新建仓）。
+`git ls-files` = **55** 个文件（含本回执；基线提交 `fcbb3b9` 时 54），全部落在 `G:\Agentwork_v2\**`（新建仓）。
 
 | 组 | 文件数 | 内容 |
 |---|---|---|
@@ -27,6 +27,7 @@
 | 脚本 | 4 | `check_contract_drift.py` / `pull_contract.ps1` / `dev_up.ps1` / `verify.py` |
 | V2 包 | 7 | `v2/{__init__,bridge/{__init__,client,mapping},store/{__init__,db}}.py` |
 | 测试 | 2 | `tests/__init__.py` / `tests/conformance/test_mapping.py`（20 个用例） |
+| 本回执 | 1 | `.handoff/outbox/RESULT-000.md` |
 
 **与 §4.3 目录树的两处偏差（都是判据逼出来的，请审）**
 

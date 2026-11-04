@@ -30,8 +30,9 @@ TASK 里「范围（只许动这些）」指**业务文件**。`__pycache__/`、
 ## 本机环境（照此跑，别自创）
 
 - 工作目录：`G:\Agentwork_v2`（git 仓，基线提交见 `git log`）。
-- Python：3.14.7（全局 `python` 已装 `jsonschema` 4.26.0；**本仓 `.venv` 装 pytest/jsonschema**，`pip` 只许装这里）。
-- 跑测试：`.\.venv\Scripts\python.exe -m pytest tests/conformance -q`（`.venv` 里没有 `pytest.exe` 也能这么跑）。
+- Python：3.14.7（全局 `python` 已装 `jsonschema`；**本仓 `.venv`** 装 pytest/jsonschema —— `pip` 只许装这里）。
+  *以上版本实测于 2026-11-04；过期了就按 `python -V` / `pip show` 校正，别照抄。*
+- 跑测试：`.\.venv\Scripts\python.exe -m pytest tests/conformance -q`（`.\.venv\Scripts\pytest.exe` 也在，等价）。
 - git：2.55.0；`user.name=qlheric`。契约 bytes 敏感：`vendor/**` 是 `-text`，**别对它跑格式化/换行转换**。
 - shell：Git Bash（命令用 bash 语法）或 PowerShell 均可；**判据命令单独跑，别套多层 shell**。
 - **不联网跑 LLM**（T0–T2）；T3 才接 `dsh --profile headless`，接入方式见交接件 §三.3。
