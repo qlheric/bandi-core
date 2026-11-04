@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已拆单**（改为 `TASK-006a`（ask+card）+ `TASK-006b`（interception+context）；原因：首派 70 分钟零产出卡死） |
 | _Boundary:_ | 只许**新建**：`G:\Agentwork_v2\v2\approval\__init__.py`、`v2\approval\ask.py`、`v2\approval\card.py`、`v2\approval\interception.py`、`v2\approval\context.py`、`tests\conformance\test_approval_contract.py`、`.handoff\outbox\RESULT-006.md` |
 | _Depends:_ | T3（146 测试绿）· `vendor/autoloop-contract/`（只读；`vendor/FREEZE.sha256` 有指纹，**一个字都不许改**） |
 | 依据 | `vendor/autoloop-contract/schema.json` 的 `$defs/ask` / `$defs/card` / `$defs/context-answer` / `$defs/context-decided`；`rules.ts` 的 `ASK_FIRST` 默认值；交接件 §五 T4 |
