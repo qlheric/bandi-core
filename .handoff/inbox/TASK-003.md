@@ -2,8 +2,8 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
-| _Boundary:_ | 只许**新建/修改**：`G:\Agentwork_v2\v2\bridge\client.py`、`G:\Agentwork_v2\v2\chain.py`（新建）、`G:\Agentwork_v2\tests\integration\**`（新建）、`G:\Agentwork_v2\scripts\dev_up.ps1`、`G:\Agentwork_v2\.handoff\outbox\RESULT-003.md` |
+| 状态 | **已完成**（2026-11-05 脑验收：全量 134 绿（118 基线不变红 + 16 集成真起 M1 JVM）；drift 0；R1/R2/R6 grep 干净；dev_up 两分支亲验（-CheckOnly ⇒ NOT READY/exit1；真启动 ⇒ `/healthz` 200）；回执 `RESULT-003a.md`） |
+| _Boundary:_ | 只许**新建/修改**：`G:\Agentwork_v2\v2\bridge\client.py`、`G:\Agentwork_v2\v2\chain.py`（新建）、`G:\Agentwork_v2\tests\integration\**`（新建）、`G:\Agentwork_v2\scripts\dev_up.ps1`、`G:\Agentwork_v2\.handoff\outbox\RESULT-003a.md` |
 | _Depends:_ | T1（`d7ee1c5`，118 测试绿）· T2（M1 `9a8ebc7`，23 测试绿；HTTP API 脑侧真跑 10/10） |
 | 依据 | 交接件 §五 T3；`vendor/m1-contract/` 的 run 语义；M1 `java/control-plane` 的 HTTP 契约（见 M1 `RESULT-002b.md`） |
 
