@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""治理状态机 CLI（薄壳）：总开关 / 墙钟 / 死人开关。
+"""治理 CLI（薄壳）：总开关 / 墙钟 / 死人开关 / 用量与打回率。
 
 ## 用法
 
@@ -10,6 +10,8 @@ python scripts/governance.py switch off --reason "事故停手"
 python scripts/governance.py switch read_only --reason "只查不改"
 python scripts/governance.py heartbeat                     # 记一次心跳（活人信号）
 python scripts/governance.py tick --run run-a --seconds 12  # 记一次墙钟
+python scripts/governance.py metrics                       # 用量 + 打回率（一行 JSON）
+python scripts/governance.py metrics --context-file ctx.jsonl   # 带审批双库算打回率
 ```
 
 `--dir`（状态目录）在**顶层**和**每个子命令**后面都能写，两种位置都好用：
@@ -24,15 +26,18 @@ python scripts/governance.py status --dir /tmp/gov
 | 码 | 含义 |
 |---|---|
 | 0 | 成功 |
-| 1 | 参数错 / 用法错（非法子命令、非法开关值、非法秒数） |
-| 2 | 墙钟超限（`WallclockExceeded`） |
+| 1 | 参数错 / 用法错（非法子命令、非法开关值、非法秒数、上下文文件路径不对） |
+| 2 | 数据坏 / 闸门拦住（墙钟超限；**上下文 JSONL 有坏行**） |
 
 > argparse 默认对用法错返回 **2**，与「墙钟超限」的 2 撞了 ⇒ 这里覆写 `error()`
 > 把所有用法错统一成 **1**，好让调用方能一眼分出「参数写错了」和「闸门拦住了」。
+>
+> `metrics` 的「数据坏」也走 **2**：坏行**不许静默跳过**（账目对不上时没人知道哪条丢了）。
 
 ## 数据目录
 
 默认 `var/governance`（相对仓根），可用 `--dir` 覆盖（测试用临时目录）。
+用量账记在同一目录下的 `usage.jsonl`（append-only）。
 
 **只用标准库**。
 """
@@ -49,7 +54,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.governance.state import (  # noqa: E402  （必须在 sys.path 调整之后 import）
+from v2.governance.metrics import (  # noqa: E402  （必须在 sys.path 调整之后 import）
+    metrics_snapshot,
+    read_jsonl_rows,
+)
+from v2.governance.state import (  # noqa: E402
     Governor,
     Switch,
     WallclockExceeded,
@@ -61,8 +70,8 @@ DEFAULT_DIR = REPO_ROOT / "var" / "governance"
 #: 用法错的退出码。
 EXIT_USAGE = 1
 
-#: 墙钟超限的退出码。
-EXIT_WALLCLOCK = 2
+#: 数据坏 / 闸门拦住的退出码。
+EXIT_BLOCKED = 2
 
 
 class _Parser(argparse.ArgumentParser):
@@ -82,7 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
     """
     parser = _Parser(
         prog="governance.py",
-        description="治理状态机 CLI：总开关 / 墙钟 / 死人开关",
+        description="治理 CLI：总开关 / 墙钟 / 死人开关 / 用量与打回率",
     )
     parser.add_argument(
         "--dir",
@@ -113,13 +122,61 @@ def build_parser() -> argparse.ArgumentParser:
     tick_parser.add_argument("--seconds", required=True, type=float, help="本次用掉的秒数")
     tick_parser.add_argument("--dir", default=argparse.SUPPRESS, help=dir_help)
 
+    metrics_parser = sub.add_parser("metrics", help="打印用量与打回率（一行 JSON）")
+    metrics_parser.add_argument(
+        "--context-file",
+        default=None,
+        help="审批双库 JSONL（每行一条记录）；给了才算打回率",
+    )
+    metrics_parser.add_argument("--dir", default=argparse.SUPPRESS, help=dir_help)
+
     return parser
+
+
+def _run_metrics(args: argparse.Namespace) -> int:
+    """跑 `metrics` 子命令。
+
+    * `--context-file` 给了就把它读成 rows 传给 `rejection_rate`；
+      **文件不存在 ⇒ 退出码 1**（路径写错了 = 参数错），
+      **文件里有坏行 ⇒ 退出码 2**（数据坏，不许静默跳过）。
+    """
+    rows: list[dict] = []
+    if args.context_file:
+        context_path = Path(args.context_file)
+        if not context_path.is_file():
+            print(
+                f"ERROR: 上下文文件不存在：{context_path}",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        try:
+            rows = read_jsonl_rows(context_path)
+        except ValueError as exc:
+            print(f"ERROR: 上下文文件坏了：{exc}", file=sys.stderr)
+            return EXIT_BLOCKED
+
+    try:
+        snapshot = metrics_snapshot(Path(args.dir), rows=rows)
+    except ValueError as exc:
+        # 用量账里有坏行 —— 数据坏 ⇒ 退出码 2。
+        print(f"ERROR: 用量账坏了：{exc}", file=sys.stderr)
+        return EXIT_BLOCKED
+    except OSError as exc:
+        print(f"ERROR: 读不了用量账：{exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    print(json.dumps(snapshot, ensure_ascii=False, sort_keys=True))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     """入口。返回退出码。"""
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    # `metrics` 只读，不需要状态机 ⇒ 单独走一条路（不建 Governor、不建目录）。
+    if args.command == "metrics":
+        return _run_metrics(args)
 
     try:
         gov = Governor(Path(args.dir))
@@ -147,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
     except WallclockExceeded as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return EXIT_WALLCLOCK
+        return EXIT_BLOCKED
     except OSError as exc:
         print(f"ERROR: 落盘失败：{exc}", file=sys.stderr)
         return EXIT_USAGE

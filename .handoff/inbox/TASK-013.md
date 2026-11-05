@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-05 12:05 脑验收：306 绿；我独立 13 条断言全过（缺键不补0/禁浮点/未知键报/坏 JSONL exit 2/打回率）；见 `T6b-1-verdict.md`） |
 | _Boundary:_ | 只许**新建/修改**：`v2\governance\metrics.py`（新建）、`scripts\governance.py`（加 `metrics` 子命令）、`tests\conformance\test_governance_metrics.py`（新建）、`.handoff\outbox\RESULT-013.md` |
 | _Depends:_ | T6a（259 测试绿；`Governor` 已就位）· `v2/approval/context.py`（双库，只读复用） |
 | 依据 | 交接件 §三.3 L139「usage 记账 = `step_end.usage` 的 5 字段（**input/output/cacheRead/cacheWrite/total**）」；M1 现为 `price_snapshot_id=stub` ⇒ **无价格源** |
