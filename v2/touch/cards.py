@@ -1,0 +1,305 @@
+"""飞书消息卡片 JSON 构造 —— **纯函数**，零网络 / 零文件 IO / 零凭据。
+
+做的是「飞书 classic 交互卡」的结构：
+
+```json
+{"config": {"wide_screen_mode": true},
+ "header": {"title": {"tag": "plain_text", "content": "..."}, "template": "blue"},
+ "elements": [...]}
+```
+
+本模块只管**卡片长什么样**，不管「什么时候发」「发给谁」「发失败怎么办」
+（那是 T11b 的 `feishu_api.py` / `gateway.py` 的事）。
+
+硬规则（`docs/feishu-touch.md` 与 TASK-020 §2.1）：
+
+1. **审批卡按钮**：`value` 必须是 **JSON 字符串**（飞书要求 string），
+   形如 `{"action":"approval","card_id":3,"item_id":"...","choice":"继续"}`；
+   按钮类型：第一个（继续）`primary`、取消类 `danger`、其余 `default`；
+2. **`cost_micro_usd is None` ⇒ 不出现金额字段** —— 无价格源不许造数
+   （与治理口径一致：没有价目表就不许瞎写钱）；
+3. **文本截断**：`summary` ≤ 200 字、`text` ≤ 800 字、单条 evidence ≤ 200 字，
+   超出用 `…` 截断；
+4. **不含凭据/密钥字段** —— `validate_card` 会查；
+5. **纯函数**：不读文件 / 环境 / 网络，不打印。
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Mapping, Sequence
+
+# ── 截断上限（字）──
+SUMMARY_MAX = 200
+TEXT_MAX = 800
+EVIDENCE_MAX = 200
+
+#: 审批卡的**标准两个选项**（与 `v2.chain.resolve_approval` 的 ask_options 一致）。
+APPROVAL_OPTIONS: tuple[str, ...] = ("继续", "取消")
+
+#: 按钮 `value` 里必须带的动作名（`validate_card` 查它）。
+ACTION_APPROVAL = "approval"
+
+#: `validate_card` 禁止出现的键名（凭据/密钥类，**不查字符串内容**）。
+_FORBIDDEN_KEYS = frozenset(
+    {
+        "token",
+        "access_token",
+        "tenant_access_token",
+        "secret",
+        "app_secret",
+        "password",
+        "credential",
+        "credentials",
+    }
+)
+
+
+def _trunc(text: str, limit: int) -> str:
+    """把 `text` 截到 ≤ `limit` 字；超了用 `…` 收尾（**长度算 `…`**）。
+
+    截断后总长**正好** `limit`（`limit-1` 个正文字 + 1 个省略号），
+    这样「≤ 上限」的断言在任何 limit 下都成立。
+    """
+    text = "" if text is None else str(text)
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return "…"
+    return text[: limit - 1] + "…"
+
+
+def _micro_to_usd(micro: int) -> str:
+    """micro-USD → 人读的美元串（保留 6 位小数，最小单位不丢）。"""
+    return f"${micro / 1_000_000:.6f}"
+
+
+def _is_cancel_like(label: str) -> bool:
+    """这个选项是不是「取消类」（⇒ 按钮用 `danger` 红色）。"""
+    return any(word in label for word in ("取消", "中止", "驳回", "拒绝", "cancel", "abort"))
+
+
+def _button(label: str, value: str, button_type: str) -> dict[str, Any]:
+    """一个按钮 element（`value` 已是 JSON 字符串）。"""
+    return {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": label},
+        "type": button_type,
+        "value": value,
+    }
+
+
+def _div(content: str) -> dict[str, Any]:
+    """一个 markdown 文本 element。"""
+    return {"tag": "div", "text": {"tag": "lark_md", "content": content}}
+
+
+def _note(content: str) -> dict[str, Any]:
+    """一个小灰字 note element。"""
+    return {
+        "tag": "note",
+        "elements": [{"tag": "plain_text", "content": content}],
+    }
+
+
+def _card(title: str, elements: Sequence[Mapping[str, Any]], template: str = "blue") -> dict[str, Any]:
+    """卡片骨架（classic 交互卡）。"""
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {"title": {"tag": "plain_text", "content": title}, "template": template},
+        "elements": [dict(element) for element in elements],
+    }
+
+
+def build_dispatch_ack(
+    *,
+    dispatch_id: str,
+    run_id: str,
+    to: str,
+    summary: str,
+    eta: str | None = None,
+) -> dict[str, Any]:
+    """派活确认卡 —— 「接到了、派给谁、预计多久、run_id」。
+
+    只有一个 element（一条摘要），标题里带 `dispatch_id` 与 `run_id`
+    （老板一眼能看到是哪个活、对应哪个 run）。
+    """
+    body = _trunc(summary, SUMMARY_MAX)
+    lines = [body if body else "（无摘要）", f"派给：{to}"]
+    if eta:
+        lines.append(f"预计：{eta}")
+    return _card(
+        f"已接单 {dispatch_id} · run {run_id}",
+        [_div("\n".join(lines))],
+        template="green",
+    )
+
+
+def build_approval_card(
+    *,
+    card_id: int,
+    item_id: str,
+    run_id: str,
+    title: str,
+    text: str,
+    options: Sequence[str],
+) -> dict[str, Any]:
+    """审批卡 —— 「要动生产库，继续/取消」+ 事项上下文。
+
+    **每个 option 一个 button**；`value` 是 JSON 字符串
+    `{"action":"approval","card_id":…,"item_id":"…","choice":"…"}`。
+
+    按钮配色：取消类 ⇒ `danger`；其余第一个 ⇒ `primary`；再其余 ⇒ `default`。
+    """
+    labels = [str(option) for option in options]
+    buttons: list[dict[str, Any]] = []
+    for index, label in enumerate(labels):
+        value = json.dumps(
+            {
+                "action": ACTION_APPROVAL,
+                "card_id": int(card_id),
+                "item_id": str(item_id),
+                "choice": label,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        if _is_cancel_like(label):
+            button_type = "danger"
+        elif index == 0:
+            button_type = "primary"
+        else:
+            button_type = "default"
+        buttons.append(_button(label, value, button_type))
+
+    elements: list[dict[str, Any]] = [_div(_trunc(text, TEXT_MAX))]
+    if buttons:
+        elements.append({"tag": "action", "actions": buttons})
+    return _card(
+        f"待审批：{_trunc(str(title), SUMMARY_MAX)} · run {run_id}",
+        elements,
+        template="orange",
+    )
+
+
+def build_result_card(
+    *,
+    run_id: str,
+    status: str,
+    summary: str,
+    evidence: Sequence[str],
+    cost_micro_usd: int | None,
+) -> dict[str, Any]:
+    """结果卡 —— 一段人话 + 证据（改了啥 / 跑了啥测试 / 花了多少）。
+
+    **`cost_micro_usd is None` ⇒ 卡片里不出现任何金额字段**
+    （没有价格源就不许造数）。
+    """
+    elements: list[dict[str, Any]] = [_div(_trunc(summary, SUMMARY_MAX))]
+    items = list(evidence)
+    if items:
+        lines = "\n".join(f"· {_trunc(str(item), EVIDENCE_MAX)}" for item in items)
+        elements.append(_div(lines))
+    if cost_micro_usd is not None:
+        # 键名刻意避开 "cost" —— 无金额时整个 JSON 里就不该出现金额相关字样
+        elements.append(_div(f"金额：{_micro_to_usd(int(cost_micro_usd))}"))
+    return _card(
+        f"完成 {run_id} · {status}",
+        elements,
+        template="green" if str(status) in ("succeeded", "success", "done") else "red",
+    )
+
+
+def build_daily_card(
+    *,
+    date: str,
+    runs_total: int,
+    succeeded: int,
+    failed: int,
+    denied: int,
+    cost_micro_usd: int | None,
+    pending_approvals: int,
+    notes: Sequence[str],
+) -> dict[str, Any]:
+    """日报卡 —— 昨天干了什么 / 花了多少 / 今天要你拍几件。
+
+    同样遵守「`cost_micro_usd is None` ⇒ 不出现金额字段」。
+    """
+    lines = [
+        f"总派单：{runs_total}",
+        f"成功：{succeeded} · 失败：{failed} · 被拒：{denied}",
+        f"待你拍板：{pending_approvals}",
+    ]
+    elements: list[dict[str, Any]] = [_div("\n".join(lines))]
+    if cost_micro_usd is not None:
+        elements.append(_div(f"金额：{_micro_to_usd(int(cost_micro_usd))}"))
+    note_items = [str(note) for note in notes]
+    if note_items:
+        elements.append(_note("\n".join(_trunc(note, SUMMARY_MAX) for note in note_items)))
+    return _card(f"日报 {date}", elements, template="blue")
+
+
+def _iter_buttons(card: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """找出卡片里所有 button（走 `elements[].actions[]` 这条唯一路径）。"""
+    buttons: list[Mapping[str, Any]] = []
+    for element in card.get("elements") or []:
+        if not isinstance(element, Mapping):
+            continue
+        for action in element.get("actions") or []:
+            if isinstance(action, Mapping) and action.get("tag") == "button":
+                buttons.append(action)
+    return buttons
+
+
+def _walk_keys(node: Any):
+    """深度遍历所有 dict 键（用来查凭据类字段）。"""
+    if isinstance(node, Mapping):
+        for key, value in node.items():
+            yield key
+            yield from _walk_keys(value)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            yield from _walk_keys(item)
+
+
+def validate_card(card: Mapping[str, Any]) -> None:
+    """校一张卡片；**不合法抛 `ValueError`**（带中文原因）。
+
+    查三件事（外加一条凭据红线）：
+
+    1. 有 `header.title.content`（非空字符串）；
+    2. `elements` 非空（列表且非空）；
+    3. 所有 button 的 `value` 能 `json.loads` 且含 `action` 键；
+    4. 不含凭据/密钥类键名。
+    """
+    if not isinstance(card, Mapping):
+        raise ValueError(f"卡片必须是 Mapping，实际 {type(card).__name__}")
+
+    header = card.get("header")
+    if not isinstance(header, Mapping):
+        raise ValueError("卡片缺少 header")
+    title = header.get("title")
+    if not isinstance(title, Mapping):
+        raise ValueError("卡片缺少 header.title")
+    content = title.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("卡片缺少 header.title.content（或为空）")
+
+    elements = card.get("elements")
+    if not isinstance(elements, list) or not elements:
+        raise ValueError("卡片的 elements 必须是非空列表")
+
+    for button in _iter_buttons(card):
+        raw = button.get("value")
+        if not isinstance(raw, str):
+            raise ValueError(f"按钮 value 必须是字符串，实际 {type(raw).__name__}")
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"按钮 value 不是合法 JSON：{raw!r}（{exc}）") from exc
+        if not isinstance(parsed, Mapping) or "action" not in parsed:
+            raise ValueError(f"按钮 value 解析后必须含 action 键：{raw!r}")
+
+    for key in _walk_keys(card):
+        if isinstance(key, str) and key.lower() in _FORBIDDEN_KEYS:
+            raise ValueError(f"卡片里出现凭据类字段：{key!r}（凭据绝不进卡片）")

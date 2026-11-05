@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-06 02:15 脑验收：17 新测 + 381 全绿；无网络/无 IO 自检空；pyproject 未动；飞书真事件字段已验证 chat_id/message_type/content/open_id 全对；卡片回调待实测） |
 | _Boundary:_ | 只许**新建**：`v2\touch\__init__.py`、`v2\touch\cards.py`、`v2\touch\events.py`、`tests\unit\test_touch_cards.py`、`tests\unit\test_touch_events.py`、`.handoff\outbox\RESULT-020.md`（**不改任何既有文件**） |
 | _Depends:_ | 设计稿 `docs/feishu-touch.md`（已定）；审批语义见 `v2/chain.py::resolve_approval`；治理闸 `v2/governance/state.py` |
 | 依据 | 老板 2026-11-06 拍「IM 触达层选飞书」 |
