@@ -1,6 +1,6 @@
 """飞书网关 + 发送抽象（`v2.touch.gateway` / `v2.touch.feishu_api`）—— 纯单测，零网络。
 
-判据对应 TASK-021 §2.3 的 12 条。
+判据对应 TASK-021 §2.3 的 12 条 + **TASK-023 §2.4 的 6 条**（引导期「认领即用」）。
 所有对外动作都靠**注入的假函数**（假 api / 假 runner / 假 resolver / 假 transport），
 **绝不连真飞书**。
 """
@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from v2.touch import events, feishu_api, gateway
+from v2.touch import config as touch_config, events, feishu_api, gateway
 
 
 # ────────────────────────── 测试替身 ──────────────────────────
@@ -120,6 +120,358 @@ def _click(
         choice=choice,
         approved=choice == "继续",
     )
+
+
+# ══════════════ T11b-3：引导期「认领即用」（TASK-023 §2.4）══════════════
+
+#: 引导会话 id（测试里固定）。
+BOOT_CHAT = "oc_bootstrap"
+#: 老板的 open_id（测试里固定）。
+BOSS_OPEN_ID = "ou_boss_real"
+
+
+def _make_bootstrap_gateway(
+    tmp_path: Path,
+    *,
+    owners: tuple[str, ...] = (),
+    bootstrap_chat: str | None = BOOT_CHAT,
+):
+    """造一个**引导期**网关（owner 名单可空；引导会话文件写在 tmp_path 里）。
+
+    * `owners=()` ⇒ 引导期开着（owner 空）；
+    * `bootstrap_chat=None` ⇒ **不写**引导会话文件 ⇒ 引导期没开会话。
+    """
+    if bootstrap_chat is not None:
+        (tmp_path / touch_config.BOOTSTRAP_CHAT_FILENAME).write_text(
+            f"{bootstrap_chat}\n", encoding="utf-8"
+        )
+    api = FakeApi()
+    runner = FakeRunner()
+    resolver = FakeResolver()
+    config = gateway.GatewayConfig(
+        owner_open_ids=frozenset(owners),
+        dedupe_path=tmp_path / "feishu-events.jsonl",
+    )
+    gw = gateway.Gateway(api, runner=runner, resolver=resolver, config=config)
+    return gw, api, runner, resolver
+
+
+def _first_sender_payload(tmp_path: Path) -> dict:
+    """读首个发送者记录文件（测试用）。"""
+    return json.loads(
+        (tmp_path / touch_config.FIRST_SENDER_FILENAME).read_text(encoding="utf-8")
+    )
+
+
+# ── 判据 1：owner 空 + bootstrap chat ⇒ 接受 + 派单 + 记 first-sender ──
+
+
+def test_bootstrap_message_is_accepted_and_records_first_sender(tmp_path):
+    """判据 1：owner 空 + 引导会话 ⇒ 消息被接受、runner 调 1 次、first-sender 写入。
+
+    （这是 T11b-3 的**核心** —— 老板第一条消息不该被「无权限」挡住。）
+    """
+    gw, api, runner, _ = _make_bootstrap_gateway(tmp_path)
+
+    result = gw.handle_message(
+        _msg(chat_id=BOOT_CHAT, open_id=BOSS_OPEN_ID, event_id="evt-b1", message_id="om-b1")
+    )
+
+    assert result is not None
+    assert result["status"] == "dispatched"
+    assert result["bootstrap_claimed"] is True
+    assert len(runner.calls) == 1
+    # first-sender 写进去了
+    payload = _first_sender_payload(tmp_path)
+    assert payload["open_id"] == BOSS_OPEN_ID
+    assert payload["chat_id"] == BOOT_CHAT
+    # 「已认领」提示发了一次
+    assert len(api.texts) == 1
+    assert "已认领" in api.texts[0][1]
+    # 派活确认卡也发了
+    assert len(api.cards) == 1
+
+
+# ── 判据 2：owner 空 + 非 bootstrap chat ⇒ 仍「无权限」、runner 0 次 ──
+
+
+def test_non_bootstrap_chat_is_still_rejected(tmp_path):
+    """判据 2：owner 空 + **非**引导会话 ⇒ 仍「无权限」、runner 0 次。"""
+    gw, api, runner, _ = _make_bootstrap_gateway(tmp_path)
+
+    result = gw.handle_message(
+        _msg(chat_id="oc_someone_else", open_id=BOSS_OPEN_ID, event_id="evt-b2", message_id="om-b2")
+    )
+
+    assert result is not None
+    assert result["status"] == "rejected"
+    assert result["reason"] == "not_owner"
+    assert len(runner.calls) == 0
+    assert api.cards == []
+    assert len(api.texts) == 1
+    assert "无权限" in api.texts[0][1]
+    # **没被认领**（不该留下记录）
+    assert not (tmp_path / touch_config.FIRST_SENDER_FILENAME).exists()
+
+
+# ── 判据 3：第二条 bootstrap 消息 ⇒ 不重写、不再提示、仍正常派单 ──
+
+
+def test_second_bootstrap_message_does_not_repeat_claim_notice(tmp_path):
+    """判据 3：第二条 bootstrap 消息 ⇒ 不重复写 first-sender、不再发「已认领」、仍派单。
+
+    （「每条都发」会刷屏 ⇒ 只发一次。）
+    """
+    gw, api, runner, _ = _make_bootstrap_gateway(tmp_path)
+
+    first = gw.handle_message(
+        _msg(chat_id=BOOT_CHAT, open_id=BOSS_OPEN_ID, event_id="evt-b3a", message_id="om-b3a")
+    )
+    assert first["status"] == "dispatched"
+    payload_after_first = _first_sender_payload(tmp_path)
+
+    second = gw.handle_message(
+        _msg(chat_id=BOOT_CHAT, open_id=BOSS_OPEN_ID, event_id="evt-b3b", message_id="om-b3b")
+    )
+
+    assert second["status"] == "dispatched"
+    assert second["bootstrap_claimed"] is True
+    # **不重复写** first-sender（内容一模一样）
+    assert _first_sender_payload(tmp_path) == payload_after_first
+    # **不再**发「已认领」（只发一次）
+    assert len(api.texts) == 1
+    assert "已认领" in api.texts[0][1]
+    # 仍正常派单（两条消息 ⇒ 两个 run）
+    assert len(runner.calls) == 2
+    assert len(api.cards) == 2
+
+
+# ── 判据 4：owner 非空 + bootstrap chat + 不含该 sender ⇒ 拒绝（锁死生效）──
+
+
+def test_locked_allowlist_blocks_bootstrap_chat(tmp_path):
+    """判据 4：owner 非空（已锁死）+ 引导会话 + sender 不在名单 ⇒ **拒绝**。
+
+    （`scripts/feishu_allow.py --confirm` 之后，引导通道自动关闭。）
+    """
+    gw, api, runner, _ = _make_bootstrap_gateway(tmp_path, owners=("ou_someone_else",))
+
+    result = gw.handle_message(
+        _msg(chat_id=BOOT_CHAT, open_id=BOSS_OPEN_ID, event_id="evt-b4", message_id="om-b4")
+    )
+
+    assert result is not None
+    assert result["status"] == "rejected"
+    assert len(runner.calls) == 0
+    assert api.cards == []
+    assert len(api.texts) == 1
+    assert "无权限" in api.texts[0][1]
+
+
+# ── 判据 5：卡片点击 ──
+
+
+def test_card_action_in_bootstrap_calls_resolver(tmp_path):
+    """判据 5（引导期）：owner 空 + 引导会话 ⇒ 点击**被接受**（resolver 被调）。"""
+    gw, _api, _runner, resolver = _make_bootstrap_gateway(tmp_path)
+
+    toast = gw.handle_card_action(_click(open_id=BOSS_OPEN_ID))
+
+    assert toast["type"] == "success"
+    assert len(resolver.calls) == 1
+    # 顺带记了 first-sender
+    assert _first_sender_payload(tmp_path)["open_id"] == BOSS_OPEN_ID
+
+
+def test_card_action_without_bootstrap_chat_is_toast_error(tmp_path):
+    """判据 5（非引导期）：没有引导会话 ⇒ 点击 ⇒ toast error、resolver 不被调。"""
+    gw, _api, _runner, resolver = _make_bootstrap_gateway(tmp_path, bootstrap_chat=None)
+
+    toast = gw.handle_card_action(_click(open_id=BOSS_OPEN_ID))
+
+    assert toast["type"] == "error"
+    assert "无权限" in toast["content"]
+    assert resolver.calls == []
+
+
+def test_card_action_locked_allowlist_is_toast_error(tmp_path):
+    """判据 5（续）：owner 非空（已锁死）⇒ 点击 ⇒ toast error、resolver 不被调。"""
+    gw, _api, _runner, resolver = _make_bootstrap_gateway(tmp_path, owners=("ou_other",))
+
+    toast = gw.handle_card_action(_click(open_id=BOSS_OPEN_ID))
+
+    assert toast["type"] == "error"
+    assert resolver.calls == []
+
+
+# ── 判据 6：`record_first_sender` 遇到**不同** open_id ⇒ 追加 others，不覆盖 ──
+
+
+def test_record_first_sender_appends_other_open_id_without_overwriting(tmp_path):
+    """判据 6：另一个 open_id ⇒ 追加到 `others[]`，**原主人不被覆盖**（并打警告）。"""
+    cfg = touch_config.FeishuConfig(
+        app_id="cli_fake",
+        app_secret="fake",
+        data_dir=tmp_path,
+    )
+
+    first = cfg.record_first_sender(BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:00:00")
+    assert first.is_new is True
+
+    second = cfg.record_first_sender("ou_stranger", chat_id=BOOT_CHAT, at="2026-11-06T10:05:00")
+
+    assert second.is_owner is False
+    assert second.added_other is True
+    payload = _first_sender_payload(tmp_path)
+    # **原主人一个字节都没动**
+    assert payload["open_id"] == BOSS_OPEN_ID
+    assert payload["chat_id"] == BOOT_CHAT
+    # 陌生人在 `others[]` 里
+    assert payload["others"] == ["ou_stranger"]
+
+
+def test_record_first_sender_is_idempotent_for_same_open_id(tmp_path):
+    """判据 6（续）：同一个 open_id ⇒ 幂等（不重写、不进 others）。"""
+    cfg = touch_config.FeishuConfig(
+        app_id="cli_fake",
+        app_secret="fake",
+        data_dir=tmp_path,
+    )
+
+    cfg.record_first_sender(BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:00:00")
+    again = cfg.record_first_sender(BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:09:00")
+
+    assert again.is_owner is True
+    assert again.added_other is False
+    payload = _first_sender_payload(tmp_path)
+    assert payload["open_id"] == BOSS_OPEN_ID
+    assert "others" not in payload
+    assert payload["at"] == "2026-11-06T10:00:00"  # 没被后来的调用顶掉
+
+
+# ── 补充：认领提示只发一次（跨进程 ⇒ 靠 `notice_sent_at` 标记）──
+
+
+def test_claim_notice_is_sent_only_once_even_when_file_already_exists(tmp_path):
+    """补充：记录文件**已经存在**（入站闸先记过）⇒ 首次进网关**仍要**发一次提示。
+
+    （不能用「文件是不是刚建」判断首次 —— 入站闸已经先记过了。）
+    """
+    # 先模拟入站闸：文件已经存在
+    (tmp_path / touch_config.FIRST_SENDER_FILENAME).write_text(
+        json.dumps(
+            {"open_id": BOSS_OPEN_ID, "chat_id": BOOT_CHAT, "at": "2026-11-06T10:00:00"},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    gw, api, _runner, _ = _make_bootstrap_gateway(tmp_path)
+    gw.handle_message(
+        _msg(chat_id=BOOT_CHAT, open_id=BOSS_OPEN_ID, event_id="evt-b7", message_id="om-b7")
+    )
+
+    assert len(api.texts) == 1
+    assert "已认领" in api.texts[0][1]
+
+
+def test_owner_in_allowlist_gets_no_claim_notice(tmp_path):
+    """补充：owner 名单内的人发消息 ⇒ **不发**「已认领」（引导期不适用）。"""
+    gw, api, runner, _ = _make_bootstrap_gateway(tmp_path, owners=(BOSS_OPEN_ID,))
+
+    result = gw.handle_message(
+        _msg(chat_id=BOOT_CHAT, open_id=BOSS_OPEN_ID, event_id="evt-b8", message_id="om-b8")
+    )
+
+    assert result["status"] == "dispatched"
+    assert result["bootstrap_claimed"] is False
+    assert api.texts == []
+    assert len(runner.calls) == 1
+
+
+def test_gateway_bootstrap_dedupe_still_applies(tmp_path):
+    """补充：引导期也**照样去重**（同一 event_id 两次 ⇒ 只派一次单）。"""
+    gw, _api, runner, _ = _make_bootstrap_gateway(tmp_path)
+
+    first = gw.handle_message(
+        _msg(chat_id=BOOT_CHAT, open_id=BOSS_OPEN_ID, event_id="evt-b9", message_id="om-b9")
+    )
+    second = gw.handle_message(
+        _msg(chat_id=BOOT_CHAT, open_id=BOSS_OPEN_ID, event_id="evt-b9", message_id="om-b9")
+    )
+
+    assert first["status"] == "dispatched"
+    assert second["status"] == "duplicate"
+    assert len(runner.calls) == 1
+
+
+def test_bootstrap_claim_survives_write_failure(tmp_path):
+    """补充：写盘炸了 ⇒ **照样派单**（认领失败不许拖垮业务）。"""
+    gw, api, runner, _ = _make_bootstrap_gateway(tmp_path)
+    # 把记录文件所在目录换成**只读** ⇒ 写盘失败
+    (tmp_path / touch_config.FIRST_SENDER_FILENAME).write_text("{}", encoding="utf-8")
+
+    def _boom(*_args, **_kwargs):
+        raise OSError("磁盘满了")
+
+    original = touch_config.record_first_sender
+    try:
+        touch_config.record_first_sender = _boom  # type: ignore[assignment]
+        result = gw.handle_message(
+            _msg(chat_id=BOOT_CHAT, open_id=BOSS_OPEN_ID, event_id="evt-ba", message_id="om-ba")
+        )
+    finally:
+        touch_config.record_first_sender = original  # type: ignore[assignment]
+
+    assert result is not None
+    assert result["status"] == "dispatched"
+    assert len(runner.calls) == 1
+
+
+# ── 补充：卡片点击**不许**白吃「已认领」提示标记 ──
+
+
+def test_card_action_does_not_consume_claim_notice_marker(tmp_path):
+    """补充：卡片点击（**没有 chat_id**）⇒ **不许**吃 `notice_sent_at` 标记。
+
+    （否则老板第一条消息就永远看不到「已认领」提示 —— 真机顺序不确定。）
+    """
+    gw, api, _runner, _resolver = _make_bootstrap_gateway(tmp_path)
+
+    # 先点卡片（引导期放行）
+    toast = gw.handle_card_action(_click(open_id=BOSS_OPEN_ID))
+    assert toast["type"] == "success"
+
+    payload = _first_sender_payload(tmp_path)
+    # 卡片路径**不许**把提示标记吃掉
+    assert "notice_sent_at" not in payload
+    assert api.texts == []  # 卡片路径发不出提示（没 chat_id）
+
+    # 再发消息 ⇒ **仍然要**收到「已认领」提示
+    gw.handle_message(
+        _msg(chat_id=BOOT_CHAT, open_id=BOSS_OPEN_ID, event_id="evt-bc", message_id="om-bc")
+    )
+    assert len(api.texts) == 1
+    assert "已认领" in api.texts[0][1]
+
+
+def test_card_action_first_then_message_keeps_same_sender(tmp_path):
+    """补充：卡片点击先到 ⇒ 老板的消息**不该**被当成「别人」。
+
+    （卡片没有 chat_id ⇒ 记录里 chat_id 是空的 ⇒ 消息到来时**补上** chat_id，
+    主人不变、不进 `others[]`。）
+    """
+    gw, _api, _runner, _resolver = _make_bootstrap_gateway(tmp_path)
+
+    gw.handle_card_action(_click(open_id=BOSS_OPEN_ID))
+    gw.handle_message(
+        _msg(chat_id=BOOT_CHAT, open_id=BOSS_OPEN_ID, event_id="evt-bd", message_id="om-bd")
+    )
+
+    payload = _first_sender_payload(tmp_path)
+    assert payload["open_id"] == BOSS_OPEN_ID
+    assert payload["chat_id"] == BOOT_CHAT
+    assert "others" not in payload
 
 
 # ────────────────────────── 1. 白名单内消息 ⇒ 派单 ──────────────────────────

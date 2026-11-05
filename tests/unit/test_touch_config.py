@@ -1,6 +1,8 @@
 """飞书网关的**配置层**与**长连接适配层**（`v2.touch.config` / `v2.touch.ws`）—— 单测。
 
-* **配置部分**（`v2.touch.config`）：判据对应 TASK-022 §2.4 的 5 条；
+* **配置部分**（`v2.touch.config`）：判据对应 TASK-022 §2.4 的 5 条
+  + **TASK-023 §2.1**（引导期判定 `is_bootstrap` / `record_first_sender` 幂等与
+  `others[]` 追加 / `claim_bootstrap` 一次性标记）；
 * **适配部分**（`v2.touch.ws`）：判据对应 TASK-022 §2.2 的「事件适配」与
   「回调必须返回值」。
 
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -450,6 +453,229 @@ def test_allow_file_wrong_shape_raises(tmp_path):
         touch_config.read_allow_file(allow)
 
     assert "owner_open_ids" in str(excinfo.value)
+
+
+# ═══════════════ 六、引导期「认领即用」（TASK-023 §2.1）═══════════════
+
+
+#: 引导会话 id（测试里固定）。
+BOOT_CHAT = "oc_bootstrap"
+#: 老板的 open_id（测试里固定）。
+BOSS_OPEN_ID = "ou_boss_real"
+
+
+def _bootstrap_config(
+    tmp_path: Path,
+    *,
+    owners: tuple[str, ...] = (),
+    bootstrap_chat: str | None = BOOT_CHAT,
+) -> touch_config.FeishuConfig:
+    """造一份**引导期**配置（owner 可空；引导会话文件写在 `tmp_path` 里）。"""
+    if bootstrap_chat is not None:
+        (tmp_path / touch_config.BOOTSTRAP_CHAT_FILENAME).write_text(
+            f"{bootstrap_chat}\n", encoding="utf-8"
+        )
+    return touch_config.FeishuConfig(
+        app_id=FAKE_APP_ID,
+        app_secret=FAKE_APP_SECRET,
+        owner_open_ids=frozenset(owners),
+        data_dir=tmp_path,
+    )
+
+
+# ── 判据 A：`is_bootstrap`（owner 空 + 引导会话命中）──
+
+
+def test_is_bootstrap_true_when_owner_empty_and_chat_matches(tmp_path):
+    """判据 A：owner 空 + chat_id 命中引导会话 ⇒ `is_bootstrap` 为真。"""
+    cfg = _bootstrap_config(tmp_path)
+
+    assert cfg.is_bootstrap(BOOT_CHAT) is True
+    # 模块级纯函数同一口径
+    assert touch_config.is_bootstrap(cfg, BOOT_CHAT) is True
+
+
+def test_is_bootstrap_false_for_other_chat(tmp_path):
+    """判据 A（续）：不是引导会话 ⇒ `is_bootstrap` 为假。"""
+    cfg = _bootstrap_config(tmp_path)
+
+    assert cfg.is_bootstrap("oc_someone_else") is False
+
+
+def test_is_bootstrap_false_when_owner_allowlist_is_not_empty(tmp_path):
+    """判据 A（续）：owner 名单**非空**（已锁死）⇒ 引导通道**关闭**。"""
+    cfg = _bootstrap_config(tmp_path, owners=("ou_boss",))
+
+    assert cfg.is_bootstrap(BOOT_CHAT) is False
+
+
+def test_is_bootstrap_false_without_bootstrap_chat_file(tmp_path):
+    """判据 A（续）：没有引导会话文件 ⇒ `is_bootstrap` 为假。"""
+    cfg = _bootstrap_config(tmp_path, bootstrap_chat=None)
+
+    assert cfg.is_bootstrap(BOOT_CHAT) is False
+
+
+# ── 判据 B：`record_first_sender` 幂等 + 不覆盖 ──
+
+
+def test_record_first_sender_same_open_id_is_idempotent(tmp_path):
+    """判据 B：同一个 open_id 再记一次 ⇒ **不重写**（幂等）。"""
+    cfg = _bootstrap_config(tmp_path)
+    cfg.record_first_sender(BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:00:00")
+
+    again = cfg.record_first_sender(BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:09:00")
+
+    assert again.is_new is False
+    assert again.is_owner is True
+    payload = json.loads(cfg.first_sender_path.read_text(encoding="utf-8"))
+    assert payload["open_id"] == BOSS_OPEN_ID
+    assert payload["at"] == "2026-11-06T10:00:00"  # 没被后来的调用顶掉
+    assert "others" not in payload
+
+
+def test_record_first_sender_different_open_id_appends_to_others(tmp_path):
+    """判据 B（续）：**不同** open_id ⇒ 追加到 `others[]`，**原主人不被覆盖**。"""
+    cfg = _bootstrap_config(tmp_path)
+    cfg.record_first_sender(BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:00:00")
+
+    other = cfg.record_first_sender("ou_stranger", chat_id=BOOT_CHAT, at="2026-11-06T10:05:00")
+
+    assert other.is_owner is False
+    assert other.added_other is True
+    payload = json.loads(cfg.first_sender_path.read_text(encoding="utf-8"))
+    assert payload["open_id"] == BOSS_OPEN_ID
+    assert payload["chat_id"] == BOOT_CHAT
+    assert payload["others"] == ["ou_stranger"]
+
+
+def test_record_first_sender_other_is_not_duplicated(tmp_path):
+    """判据 B（续）：同一个陌生人再发一次 ⇒ `others[]` 里**不重复**。"""
+    cfg = _bootstrap_config(tmp_path)
+    cfg.record_first_sender(BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:00:00")
+    cfg.record_first_sender("ou_stranger", chat_id=BOOT_CHAT, at="2026-11-06T10:05:00")
+
+    again = cfg.record_first_sender("ou_stranger", chat_id=BOOT_CHAT, at="2026-11-06T10:06:00")
+
+    assert again.added_other is False
+    payload = json.loads(cfg.first_sender_path.read_text(encoding="utf-8"))
+    assert payload["others"] == ["ou_stranger"]
+
+
+def test_record_first_sender_backfills_missing_chat_id(tmp_path):
+    """判据 B（续）：记录的 `chat_id` 是**空**的（卡片点击先到）⇒ 这次**补上**。
+
+    （否则老板的消息会被当成「别人」进 `others[]` —— 真机顺序不确定。）
+    """
+    cfg = _bootstrap_config(tmp_path)
+    # 模拟卡片点击先到：没有 chat_id
+    cfg.record_first_sender(BOSS_OPEN_ID, chat_id="", at="2026-11-06T10:00:00")
+
+    cfg.record_first_sender(BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:05:00")
+
+    payload = json.loads(cfg.first_sender_path.read_text(encoding="utf-8"))
+    assert payload["open_id"] == BOSS_OPEN_ID
+    assert payload["chat_id"] == BOOT_CHAT
+    assert "others" not in payload
+
+
+def test_record_first_sender_return_value_is_path_compatible(tmp_path):
+    """判据 B（续）：返回值**兼容旧的 `path.exists()` 用法**。
+
+    （`scripts/feishu_gateway.py` 的入站闸就是这么用的 —— 不能改它。）
+    """
+    cfg = _bootstrap_config(tmp_path)
+
+    result = cfg.record_first_sender(BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:00:00")
+
+    assert result.exists() is True
+    assert str(result) == str(cfg.first_sender_path)
+    assert Path(result).name == touch_config.FIRST_SENDER_FILENAME
+
+
+# ── 判据 C：`claim_bootstrap` 的一次性标记 ──
+
+
+def test_claim_bootstrap_notice_only_once(tmp_path):
+    """判据 C：「已认领」提示**只发一次** ⇒ `notice` 第二次为假。"""
+    cfg = _bootstrap_config(tmp_path)
+
+    first = cfg.claim_bootstrap(
+        BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:00:00", with_notice=True
+    )
+    second = cfg.claim_bootstrap(
+        BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:05:00", with_notice=True
+    )
+
+    assert first.notice is True
+    assert second.notice is False
+    payload = json.loads(cfg.first_sender_path.read_text(encoding="utf-8"))
+    assert payload["notice_sent_at"] == "2026-11-06T10:00:00"
+    assert payload["claimed_by"] == BOSS_OPEN_ID
+
+
+def test_claim_bootstrap_notice_still_sent_when_file_already_existed(tmp_path):
+    """判据 C（续）：记录文件**早就存在**（入站闸先记过）⇒ 首次仍**要**发提示。
+
+    （不能用「文件是不是刚建」判断首次 —— 那样老板永远看不到提示。）
+    """
+    cfg = _bootstrap_config(tmp_path)
+    # 模拟入站闸：文件已存在（**没有** `notice_sent_at`）
+    cfg.record_first_sender(BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:00:00")
+
+    claim = cfg.claim_bootstrap(
+        BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:05:00", with_notice=True
+    )
+
+    assert claim.notice is True
+    assert claim.record.is_new is False
+
+
+def test_claim_bootstrap_without_notice_does_not_consume_marker(tmp_path):
+    """判据 C（续）：`with_notice=False`（发不出提示的调用方）⇒ **不许**吃标记。"""
+    cfg = _bootstrap_config(tmp_path)
+
+    first = cfg.claim_bootstrap(
+        BOSS_OPEN_ID, chat_id="", at="2026-11-06T10:00:00", with_notice=False
+    )
+    assert first.notice is False
+    payload = json.loads(cfg.first_sender_path.read_text(encoding="utf-8"))
+    assert "notice_sent_at" not in payload
+
+    # 之后真的能发提示了 ⇒ **仍然要**发
+    second = cfg.claim_bootstrap(
+        BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:05:00", with_notice=True
+    )
+    assert second.notice is True
+
+
+def test_claim_bootstrap_does_not_chown_first_sender(tmp_path):
+    """判据 C（续）：`claimed_by` 是**第一个**认领的人（后来者顶不掉）。"""
+    cfg = _bootstrap_config(tmp_path)
+
+    cfg.claim_bootstrap(BOSS_OPEN_ID, chat_id=BOOT_CHAT, at="2026-11-06T10:00:00")
+    later = cfg.claim_bootstrap("ou_stranger", chat_id=BOOT_CHAT, at="2026-11-06T10:05:00")
+
+    assert later.claimed_by == BOSS_OPEN_ID
+
+
+# ── 判据 D：脱敏工具不泄密 ──
+
+
+def test_mask_open_id_shows_only_prefix():
+    """判据 D：`mask_open_id` **只显示前 8 位**（完整 open_id 不进日志）。"""
+    masked = touch_config.mask_open_id("ou_abcdefghijklmnop")
+
+    # 前 8 位原样保留
+    assert masked.startswith("ou_abcde")
+    # 后面的字符**一个都不许**露出来
+    assert "fghijklmnop" not in masked
+    assert len(masked) <= 9  # 8 位 + 省略号
+
+
+def test_mask_open_id_keeps_short_value():
+    """判据 D（续）：短于 8 位 ⇒ 原样返回（不截成空）。"""
+    assert touch_config.mask_open_id("ou_ab") == "ou_ab"
 
 
 # ═══════════════════════ 二、长连接适配层（TASK-022 §2.2）═════════════════════

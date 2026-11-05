@@ -295,7 +295,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     logger.info("  app_id：%s", summary["app_id"])
     logger.info("  app_secret：%s（已脱敏）", summary["app_secret"])
     logger.info("  chat 白名单：%s", summary["allowed_chat_ids"] or "（空 ⇒ 引导期）")
-    logger.info("  owner 白名单：%s", summary["owner_open_ids"] or "（空 ⇒ 谁都发不了指令）")
+    logger.info("  owner 白名单：%s", summary["owner_open_ids"] or "（空 ⇒ 仅引导会话可用）")
     logger.info("  引导会话：%s", summary["bootstrap_chat_id"] or "（未设）")
     logger.info("  M1_BASE_URL：%s", summary["m1_base_url"])
     logger.info("  数据目录：%s", summary["data_dir"])
@@ -303,12 +303,21 @@ def cmd_start(args: argparse.Namespace) -> int:
     logger.info("  治理闸：%s", "开" if args.governor else "关")
 
     if not config.owner_open_ids:
-        logger.warning(
-            "owner 白名单是空的 ⇒ 任何人的消息都会被「无权限」挡住。"
-            "引导期第一条消息会把发送者的 open_id 记到 %s，老大确认后填进 "
-            "var/feishu-allow.json 的 owner_open_ids 即可。",
-            config.first_sender_path,
-        )
+        bootstrap = config.bootstrap_chat_id
+        if bootstrap:
+            logger.warning(
+                "引导期：owner 白名单为空 ⇒ **只放行引导会话 %s 的消息**（认领即用）；"
+                "其他会话仍会被「无权限」拒绝。首个发送者的 open_id 会记到 %s，"
+                "确认是本人后跑 `python scripts/feishu_allow.py --confirm` 锁死。",
+                bootstrap,
+                config.first_sender_path,
+            )
+        else:
+            logger.warning(
+                "owner 白名单为空且**未设引导会话** ⇒ 所有入站都会被「无权限」拒绝；"
+                "请在 %s 写入引导会话 chat_id，或直接配置 var/feishu-allow.json。",
+                config.data_dir / "feishu-bootstrap-chat.txt",
+            )
 
     # ── SIGINT 优雅退出 ──
     from v2.touch.ws import run_long_connection
