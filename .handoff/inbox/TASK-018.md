@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 已完成（提案稿就绪，**待外部回应**） |
+| 状态 | 已完成（**已发布**：公开仓 + review issue #1，CI 绿；待 ≥2 家外部回应） |
 | _Boundary:_ | `README.md`、`docs/contract-proposal.md`、`.handoff/inbox/TASK-018.md`、`.handoff/outbox/RESULT-018.md` |
 | 执行者 | **脑侧自执行**（文档/提案，非代码派单） |
 | 依据 | 交接件 §五 T10「＋ M1 契约对外提案（合并：提案不能免，V2 同作者不算外部采纳）」；用户 10-03 令「README 每次更新必须重构」 |

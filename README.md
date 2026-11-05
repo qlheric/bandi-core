@@ -97,9 +97,12 @@ tests/                 364 条（conformance + integration，真起 M1/真起 he
 
 | 项 | 状态 |
 |---|---|
-| 提案稿 | [`docs/contract-proposal.md`](docs/contract-proposal.md)（v0.1，2026-11-05） |
+| 提案稿 | [`docs/contract-proposal.md`](docs/contract-proposal.md)（内部稿 v0.1，2026-11-05） |
+| **公开仓（对外版）** | **https://github.com/qlheric/agent-run-semantics-contract**（契约件 + Python 参考校验器 + CI，**CI 已绿**） |
+| 回应入口 | https://github.com/qlheric/agent-run-semantics-contract/issues/1 |
 | 已获外部技术回应 | **0 家**（等待中；目标 ≥2 家） |
 | 已知分歧/未验项 | 见提案稿 §7（README grep 依据、OTel/JCS/Spring 支持矩阵未核等） |
+| 同步入口 | `scripts/sync_public_contract.ps1`（契约件/校验器单源；推送前自动跑 conformance） |
 
 > 回应会逐条列名并写清采纳/不采纳理由；**V2 同作者不算外部采纳**。
 

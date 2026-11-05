@@ -1,9 +1,12 @@
 # 提案：Agent Run 语义契约 v0.1（M1 run semantics contract）
 
-> **状态（2026-11-05）**：提案稿完成，**等待至少 2 位独立实现者/维护者的技术回应**。
-> 本文不是"我们的实现说明"，而是一份**请外部审阅的契约提案**：请直接指出错误、缺失、已有等价实现或不兼容之处。
-> 回应方式：在本仓 GitHub Discussion / Issue 留言，或把意见发给我们（见 §7）。
-> 收到 ≥2 家外部技术回应后，本文件头部会更新为「已获外部回应」并列出回应方与已知分歧。
+> **状态（2026-11-05）**：**已发布到公开仓**，等待至少 2 位独立实现者/维护者的技术回应。
+> - 公开仓：https://github.com/qlheric/agent-run-semantics-contract（含契约件 + Python 参考校验器 + CI，CI 已绿）
+> - 回应入口：https://github.com/qlheric/agent-run-semantics-contract/issues/1
+> - 同步入口：`scripts/sync_public_contract.ps1`（契约件/校验器单源同步；PROPOSAL.md 为公开仓自有文风，人工维护）
+>
+> 本文是**内部工作稿**（含内部路径与验收口径）；对外版以公开仓 `PROPOSAL.md` 为准，两者口径必须一致。
+> 收到 ≥2 家外部技术回应后，更新本文头部与 README「提案状态」表。
 
 ---
 
