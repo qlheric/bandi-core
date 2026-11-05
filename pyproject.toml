@@ -1,3 +1,8 @@
+[build-system]
+# 显式声明构建后端：干净 venv 里 `pip install -e .` 才不会退化到 legacy 行为
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "agentwork-v2"
 version = "0.1.0"
@@ -9,6 +14,12 @@ dependencies = ["jsonschema>=4.20", "tzdata>=2024.1"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+# 只把 v2 当包；vendor/ 与 tests/ 不是包（否则 setuptools 扁平布局发现多个顶层
+# 包会直接拒绝构建 —— 2026-11-06 在备用机包的一次性验收里实测踩到）
+include = ["v2*"]
+exclude = ["tests*", "vendor*"]
 
 [tool.pytest.ini_options]
 # 让 `pytest tests/conformance -q` 在仓根直接跑，不需要 pip install -e .
