@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-06 02:30 脑验收：19 新测 + 400 全绿；两组阴性对照真红；两个落差已并入 TASK-022 §3.0） |
 | _Boundary:_ | 只许**新建/修改**：`v2\touch\feishu_api.py`（新建）、`v2\touch\gateway.py`（新建）、`tests\unit\test_touch_gateway.py`（新建）、`.handoff\outbox\RESULT-021.md`；**不改** `cards.py`/`events.py`/既有测试 |
 | _Depends:_ | T11a（`cards.py`/`events.py`，381 绿）；真机已验证：长连接、收发消息、卡片、按钮回传全部 OK |
 | 依据 | `docs/feishu-touch.md`；真机事实：按钮 `value` 为对象、回调经 event 帧到达、处理器必须**返回** toast/卡片否则按钮转圈 |
