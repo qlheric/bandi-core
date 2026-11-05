@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-05 11:40 脑验收：259 绿；我独立 13 条断言全过（fail-closed/三态/墙钟/重启/原子写/CLI）；见 `T6a-verdict.md`） |
 | _Boundary:_ | 只许**新建**：`v2\governance\__init__.py`、`v2\governance\state.py`、`scripts\governance.py`、`tests\conformance\test_governance_state.py`、`.handoff\outbox\RESULT-012.md` |
 | _Depends:_ | T5（223 测试绿） |
 | 依据 | 交接件 §五 T6「治理：总开关/墙钟/死人开关」· §六 纪律「触线必须当场处置」 |
