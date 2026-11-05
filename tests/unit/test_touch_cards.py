@@ -46,7 +46,9 @@ def test_approval_card_button_count_and_values():
         if action.get("tag") == "button"
     ]
     assert len(buttons) == len(options)
-    parsed = [json.loads(button["value"]) for button in buttons]
+    # 飞书新版卡片回调要求 value 为对象（dict）
+    parsed = [button["value"] for button in buttons]
+    assert all(isinstance(item, dict) for item in parsed), parsed
     assert [item["choice"] for item in parsed] == options
     for item in parsed:
         assert item["action"] == "approval"

@@ -146,7 +146,8 @@ def build_approval_card(
 ) -> dict[str, Any]:
     """审批卡 —— 「要动生产库，继续/取消」+ 事项上下文。
 
-    **每个 option 一个 button**；`value` 是 JSON 字符串
+    **每个 option 一个 button**；`value` 是**对象**（飞书新版卡片回调
+    `card.action.trigger` 的 SDK 模型要求 `value` 为 dict）
     `{"action":"approval","card_id":…,"item_id":"…","choice":"…"}`。
 
     按钮配色：取消类 ⇒ `danger`；其余第一个 ⇒ `primary`；再其余 ⇒ `default`。
@@ -154,16 +155,12 @@ def build_approval_card(
     labels = [str(option) for option in options]
     buttons: list[dict[str, Any]] = []
     for index, label in enumerate(labels):
-        value = json.dumps(
-            {
-                "action": ACTION_APPROVAL,
-                "card_id": int(card_id),
-                "item_id": str(item_id),
-                "choice": label,
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-        )
+        value = {
+            "action": ACTION_APPROVAL,
+            "card_id": int(card_id),
+            "item_id": str(item_id),
+            "choice": label,
+        }
         if _is_cancel_like(label):
             button_type = "danger"
         elif index == 0:
@@ -291,14 +288,14 @@ def validate_card(card: Mapping[str, Any]) -> None:
 
     for button in _iter_buttons(card):
         raw = button.get("value")
-        if not isinstance(raw, str):
-            raise ValueError(f"按钮 value 必须是字符串，实际 {type(raw).__name__}")
-        try:
-            parsed = json.loads(raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"按钮 value 不是合法 JSON：{raw!r}（{exc}）") from exc
-        if not isinstance(parsed, Mapping) or "action" not in parsed:
-            raise ValueError(f"按钮 value 解析后必须含 action 键：{raw!r}")
+        # 飞书新版卡片回调要求 value 是对象（SDK 模型 Dict）；为兼容旧卡片也接受 JSON 字符串。
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"按钮 value 不是合法 JSON：{raw!r}（{exc}）") from exc
+        if not isinstance(raw, Mapping) or "action" not in raw:
+            raise ValueError(f"按钮 value 必须是含 action 键的对象：{raw!r}")
 
     for key in _walk_keys(card):
         if isinstance(key, str) and key.lower() in _FORBIDDEN_KEYS:
