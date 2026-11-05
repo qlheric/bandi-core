@@ -35,12 +35,21 @@ def run_validator() -> Draft202012Validator:
 
 
 def test_healthz_reports_ok(base_url: str) -> None:
-    """M1 起来了（`/healthz` ⇒ 200 {"ok":true}）。"""
+    """M1 起来了（`/healthz` ⇒ 200 且 `ok=true`）。
+
+    2026-11-05 修正：M1 在 T7c/T8c/T8d 之后 `/healthz` 会多返回
+    `degraded` / `reconciled` / `side_effect_unknowns`；
+    原断言「精确等于 `{"ok": true}`」属**跨仓过严耦合**（M1 一加字段 V2 就红）。
+    改成：**断言 ok 语义 + 降级字段存在**，不锁全量键集。
+    """
     import urllib.request
 
     with urllib.request.urlopen(f"{base_url}/healthz", timeout=10) as resp:
         assert resp.status == 200
-        assert json.loads(resp.read().decode("utf-8")) == {"ok": True}
+        body = json.loads(resp.read().decode("utf-8"))
+        assert body.get("ok") is True, body
+        # 降级出口（T7c 起）：字段必须在，值应为 false（干净服务）
+        assert body.get("degraded") is False, body
 
 
 def test_start_run_returns_run_id_and_created(java_client) -> None:

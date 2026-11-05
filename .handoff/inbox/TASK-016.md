@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-05 20:50 脑验收：touchstone 真仓 0 命中 / verify policy 5/5 / all exit 3；跨仓 healthz 过严断言已由脑侧修正；见 `T10a-1-verdict.md`） |
 | _Boundary:_ | 只许**新建/修改**：`scripts\touchstone.py`（新建）、`scripts\verify.py`（填制度层）、`tests\conformance\test_packaging.py`（新建）、`.handoff\outbox\RESULT-016.md` |
 | _Depends:_ | T5（`delivery_gate.py` 已在用）、T9（182/323 测试绿） |
 | 依据 | 交接件 §六 T10 交付物：「`touchstone.py`（扫凭据）」+「`verify.py`（两级：运行层+制度层）」；备用机判据含「`touchstone.py` 零凭据」 |

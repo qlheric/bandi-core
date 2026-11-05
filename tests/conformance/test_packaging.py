@@ -1,0 +1,405 @@
+"""可装配包测试：touchstone 凭据扫描 + verify 制度层（T10a-1）。
+
+## 为什么这样测
+
+* **不依赖真仓现状** —— 一律用 `tmp_path` 造小仓（任务卡明写「不要依赖真仓现状」）。
+  否则真仓一改，这些用例就跟着红（这类「用例不封闭」的坑，本仓在 TASK-010 踩过）。
+* **不打印命中内容** —— 断言的是「**输出里没有**那段凭据原文」，
+  不是「命中了」就完事（漏回显 = 报告本身成了第二份泄露源）。
+* **负向对照** —— 每条红灯用例都要能**真的变红**（阳性对照），
+  也要能**真的变绿**（阴性对照）。
+* **本文件自身零命中** —— 造样本时**一律用字符串拼接**，不写连续明文模式。
+  否则 `touchstone.scan(REPO_ROOT)` 会扫到这个测试文件自己（自指假阳性）。
+
+## 用例清单（≥9 条，判据 §2.3 逐条对齐）
+
+| # | 用例 | 覆盖判据 |
+|---|------|---------|
+| 1 | 干净仓 ⇒ 0 命中、exit 0 | 2.3-1 |
+| 2 | 假 token ⇒ 命中，**输出不含原文** | 2.3-2 |
+| 3 | 令牌赋值 ⇒ 命中 | 2.3-3 |
+| 4 | 私钥块标记 ⇒ 命中 | 2.3-4 |
+| 5 | 占位符 ⇒ **不**命中 | 2.3-5 |
+| 6 | 二进制文件 ⇒ 跳过、不崩 | 2.3-6 |
+| 7 | R1：bridge 外 `run.status` ⇒ 红；bridge 内 ⇒ 绿 | 2.3-7 |
+| 8 | R6：stderr 单出现 ⇒ 绿；与 returncode 并列 ⇒ 红 | 2.3-8 |
+| 9 | 回执：缺 RESULT ⇒ 红并列出卡号；补上 ⇒ 绿 | 2.3-9 |
+| 10 | `--level all` 在 runtime 未实现时 ⇒ exit 3 | 2.3-10 |
+| 11 | touchstone 扫**自己**零命中 | 2.1 自指约束 |
+| 12 | R2：注释/docstring 里的关键字**不算**实现级 | 2.2 R2 口径 |
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+# ── 加载被测模块（脚本不在包里，用路径加载）──────────────────────────
+#
+# `scripts/` 不是 Python 包，所以按文件路径加载。
+# 加载后要**注册进 sys.modules**（`@dataclass` 解析时会回查 `sys.modules`）。
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+SCRIPTS = REPO_ROOT / "scripts"
+
+
+def _load(name: str):
+    path = SCRIPTS / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"_v2_test_{name}", path)
+    assert spec is not None and spec.loader is not None, f"加载不到 {path}"
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+touchstone = _load("touchstone")
+verify = _load("verify")
+
+
+# ── 造小仓的辅助 ──────────────────────────────────────────────────────
+
+
+def make_repo(tmp_path: Path) -> Path:
+    """造一个最小的「仓」（`v2/` + `.handoff/`）。"""
+    root = tmp_path / "repo"
+    (root / "v2").mkdir(parents=True)
+    (root / ".handoff" / "inbox").mkdir(parents=True)
+    (root / ".handoff" / "outbox").mkdir(parents=True)
+    return root
+
+
+def write(path: Path, text: str) -> Path:
+    """写文件（自动建父目录）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def make_card(root: Path, number: str, status: str = "已完成") -> Path:
+    """造一张 TASK 卡（带「状态」行）。"""
+    return write(
+        root / ".handoff" / "inbox" / f"TASK-{number}.md",
+        f"# TASK-{number}\n\n| 项 | 值 |\n|---|---|\n| 状态 | {status} |\n",
+    )
+
+
+def run_cli(script: str, args: list[str]) -> subprocess.CompletedProcess:
+    """跑 scripts/<script>.py 的 CLI，拿真实退出码与输出。"""
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS / f"{script}.py"), *args],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+# ── 1. touchstone：干净仓 ───────────────────────────────────────────
+
+
+def test_touchstone_clean_repo_has_no_findings(tmp_path: Path) -> None:
+    """判据 2.3-1：干净临时仓 ⇒ 0 命中、exit 0。"""
+    root = make_repo(tmp_path)
+    write(root / "v2" / "app.py", "def f():\n    return 1\n")
+    write(root / "README.md", "hello\n")
+
+    findings = touchstone.scan(root)
+    assert findings == [], f"干净仓不该有命中：{findings}"
+
+    proc = run_cli("touchstone", ["--root", str(root)])
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "命中 0 处" in proc.stdout
+
+
+# ── 2. touchstone：假 token 命中，且不回显原文 ───────────────────────
+
+
+def test_touchstone_detects_fake_key_without_echoing_it(tmp_path: Path) -> None:
+    """判据 2.3-2：写 `sk-` + 24 位假 token ⇒ 命中，**输出不含 token 原文**。"""
+    root = make_repo(tmp_path)
+    # **拼接构造**：测试文件自身若含连续的明文模式，被 touchstone 扫到就是自指假阳性。
+    fake = "sk-" + "A1b2C3d4E5f6G7h8I9j0K1"
+    write(root / "conf.py", f"KEY = '{fake}'\n")
+
+    findings = touchstone.scan(root)
+    assert len(findings) == 1, findings
+    assert findings[0].rule == "openai-style-key"
+    assert findings[0].path == "conf.py"
+
+    proc = run_cli("touchstone", ["--root", str(root)])
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    combined = proc.stdout + proc.stderr
+    assert fake not in combined, "输出里出现了凭据原文 —— 报告本身成了第二份泄露源"
+    assert "conf.py:1" in combined, combined
+
+    # JSON 输出同样不许带原文。
+    proc_json = run_cli("touchstone", ["--root", str(root), "--json"])
+    assert proc_json.returncode == 2
+    assert fake not in proc_json.stdout
+    payload = json.loads(proc_json.stdout.strip())
+    assert payload["count"] == 1
+    assert payload["findings"][0]["path"] == "conf.py"
+    assert payload["findings"][0]["line"] == 1
+
+
+# ── 3. touchstone：令牌赋值命中 ──────────────────────────────────────
+
+
+def test_touchstone_detects_token_assignment(tmp_path: Path) -> None:
+    """判据 2.3-3：令牌赋值 ⇒ 命中。
+
+    标签与值都用**拼接**构造 —— 本测试文件会被真仓扫描扫到，
+    写明文就等于自己给自己造一个命中（自指假阳性）。
+    """
+    root = make_repo(tmp_path)
+    label = "AUTH_" + "TOKEN"
+    value = "abcdefghijklmnop1234"
+    write(root / "cfg.py", f'{label} = "{value}"\n')
+
+    findings = touchstone.scan(root)
+    assert len(findings) == 1, findings
+    assert findings[0].rule == "auth-token-assignment"
+
+
+# ── 4. touchstone：私钥块标记命中 ────────────────────────────────────
+
+
+def test_touchstone_detects_private_key_block(tmp_path: Path) -> None:
+    """判据 2.3-4：私钥块标记 ⇒ 命中（测试里用字符串拼接构造）。"""
+    root = make_repo(tmp_path)
+    head = "-" * 5 + "BEGIN " + "RSA " + "PRIVATE" + " KEY" + "-" * 5
+    write(root / "id_rsa.txt", f"{head}\nMIIEow...\n")
+
+    findings = touchstone.scan(root)
+    assert len(findings) == 1, findings
+    assert findings[0].rule == "private-key-block"
+    assert findings[0].path == "id_rsa.txt"
+
+
+# ── 5. touchstone：占位符不命中 ──────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'AUTH_TOKEN = "<redacted>"',
+        "AUTH_TOKEN = '${AUTH_TOKEN}'",
+        'AUTH_TOKEN = "your-token-here"',
+        "AUTH_TOKEN = '********'",
+        'AUTH_TOKEN = "REPLACE_ME"',
+        "AUTH_TOKEN = 'example-token-value'",
+        'password = "xxxxxxxxxxxx"',
+    ],
+)
+def test_touchstone_ignores_placeholders(tmp_path: Path, line: str) -> None:
+    """判据 2.3-5：占位符 ⇒ **不命中**。"""
+    root = make_repo(tmp_path)
+    write(root / "cfg.py", f"{line}\n")
+
+    findings = touchstone.scan(root)
+    assert findings == [], f"占位符不该命中：{findings}（行：{line}）"
+
+
+# ── 6. touchstone：二进制跳过 ────────────────────────────────────────
+
+
+def test_touchstone_skips_binary_files(tmp_path: Path) -> None:
+    """判据 2.3-6：二进制文件（含 NUL）⇒ 跳过、不崩。"""
+    root = make_repo(tmp_path)
+    (root / "blob.bin").write_bytes(b"\x00\x01\x02binary\x00data")
+    # 旁边放一个**真命中**的文本文件 ⇒ 证明二进制被跳过、文本没被跳过。
+    fake = "sk-" + "Z9y8X7w6V5u4T3s2R1q0"
+    write(root / "conf.py", f"KEY = '{fake}'\n")
+
+    findings = touchstone.scan(root)
+    assert [f.path for f in findings] == ["conf.py"], findings
+
+    proc = run_cli("touchstone", ["--root", str(root)])
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "blob.bin" not in proc.stdout
+
+
+# ── 7. verify R1 ─────────────────────────────────────────────────────
+
+
+def test_verify_r1_flags_run_status_outside_bridge(tmp_path: Path) -> None:
+    """判据 2.3-7：bridge 外放 `run.status` ⇒ R1 红。"""
+    root = make_repo(tmp_path)
+    write(root / "v2" / "bad.py", "def f(run):\n    return run.status\n")
+
+    result = verify.check_r1(root)
+    assert not result.ok, result.detail
+    assert "run-status-attr" in result.detail
+    assert "bad.py" in result.detail
+
+
+def test_verify_r1_allows_run_status_inside_bridge(tmp_path: Path) -> None:
+    """判据 2.3-7（续）：`v2/bridge/` 里放 `run.status` ⇒ R1 通过。"""
+    root = make_repo(tmp_path)
+    write(root / "v2" / "bridge" / "client.py", "def f(run):\n    return run.status\n")
+
+    result = verify.check_r1(root)
+    assert result.ok, result.detail
+
+
+def test_verify_r1_allows_readonly_snapshot_pass_through(tmp_path: Path) -> None:
+    """判据 2.2-R1 口径：只读展示处（从快照读 status 原样回传）**不算**第二个状态机。"""
+    root = make_repo(tmp_path)
+    write(
+        root / "v2" / "chain.py",
+        "def f(snapshot):\n    run_status = snapshot.get('status')\n    return run_status\n",
+    )
+
+    result = verify.check_r1(root)
+    assert result.ok, result.detail
+
+
+# ── 8. verify R6 ─────────────────────────────────────────────────────
+
+
+def test_verify_r6_passes_when_stderr_alone(tmp_path: Path) -> None:
+    """判据 2.3-8：文件含 `stderr` 但无 `returncode` ⇒ 通过。"""
+    root = make_repo(tmp_path)
+    write(root / "v2" / "worker.py", "def f():\n    return proc.stderr\n")
+
+    result = verify.check_r6(root)
+    assert result.ok, result.detail
+
+
+def test_verify_r6_flags_stderr_with_returncode(tmp_path: Path) -> None:
+    """判据 2.3-8（续）：同时含 `returncode` 且用它判 `success` ⇒ 红。"""
+    root = make_repo(tmp_path)
+    write(
+        root / "v2" / "worker.py",
+        "def f(proc):\n    success = proc.returncode == 0 and not proc.stderr\n    return success\n",
+    )
+
+    result = verify.check_r6(root)
+    assert not result.ok, result.detail
+    assert "worker.py" in result.detail
+
+
+# ── 9. verify 回执在位 ───────────────────────────────────────────────
+
+
+def test_verify_receipts_flags_missing_result(tmp_path: Path) -> None:
+    """判据 2.3-9：造 `TASK-099.md` 标已完成但无 `RESULT-099.md` ⇒ 红并列出 099。"""
+    root = make_repo(tmp_path)
+    make_card(root, "099")
+
+    result = verify.check_receipts(root)
+    assert not result.ok, result.detail
+    assert "099" in result.detail
+
+
+def test_verify_receipts_passes_after_result_added(tmp_path: Path) -> None:
+    """判据 2.3-9（续）：补上 `RESULT-099.md` ⇒ 通过。"""
+    root = make_repo(tmp_path)
+    make_card(root, "099")
+    write(root / ".handoff" / "outbox" / "RESULT-099.md", "# 回执\n")
+
+    result = verify.check_receipts(root)
+    assert result.ok, result.detail
+
+
+def test_verify_receipts_ignores_cards_not_done(tmp_path: Path) -> None:
+    """口径补充：状态不是「已完成」的卡**不要求**回执（否则死锁）。"""
+    root = make_repo(tmp_path)
+    make_card(root, "098", status="待执行")
+
+    result = verify.check_receipts(root)
+    assert result.ok, result.detail
+
+
+# ── 10. --level all 在 runtime 未实现时 exit 3 ───────────────────────
+
+
+def test_verify_all_exits_3_while_runtime_unimplemented(tmp_path: Path) -> None:
+    """判据 2.3-10：`--level all` 在 runtime 未实现时 ⇒ **exit 3**（防假绿回归）。"""
+    root = make_repo(tmp_path)
+
+    proc = run_cli("verify", ["--level", "all", "--root", str(root)])
+    assert proc.returncode == 3, f"退出码应为 3，实际 {proc.returncode}：\n{proc.stdout}"
+
+    proc_runtime = run_cli("verify", ["--level", "runtime", "--root", str(root)])
+    assert proc_runtime.returncode == 3, proc_runtime.stdout
+
+
+# ── 11. touchstone 扫自己零命中 ──────────────────────────────────────
+
+
+def test_touchstone_scan_itself_has_no_findings() -> None:
+    """判据 2.1 自指约束：脚本自身零命中（模式用拼接构造，不许退化成明文）。"""
+    findings = touchstone.scan(SCRIPTS)
+    assert findings == [], f"touchstone 扫自己不该命中：{findings}"
+
+
+def test_touchstone_scan_repo_has_no_findings() -> None:
+    """反向验证：真仓当前零命中（凭据红线）。"""
+    findings = touchstone.scan(REPO_ROOT)
+    assert findings == [], f"真仓出现疑似凭据：{findings}"
+
+
+# ── 12. verify R2：注释/docstring 不算实现级 ─────────────────────────
+
+
+def test_verify_r2_ignores_comments_and_docstrings(tmp_path: Path) -> None:
+    """判据 2.2-R2 口径：注释与 docstring 里的关键字**不算**自己实现。"""
+    root = make_repo(tmp_path)
+    write(
+        root / "v2" / "svc.py",
+        '"""这个模块会算 budget。"""\n'
+        "# 将来也许要加 idempot 与 audit\n"
+        "def f():\n"
+        "    return 1\n",
+    )
+
+    result = verify.check_r2(root)
+    assert result.ok, result.detail
+
+
+def test_verify_r2_flags_implementation_identifier(tmp_path: Path) -> None:
+    """反向验证：真的自己实现了预算 ⇒ 红。"""
+    root = make_repo(tmp_path)
+    write(root / "v2" / "svc.py", "def f():\n    budget_remaining = 10\n    return budget_remaining\n")
+
+    result = verify.check_r2(root)
+    assert not result.ok, result.detail
+    assert "budget" in result.detail
+
+
+# ── 13. verify --level policy 的退出码 ───────────────────────────────
+
+
+def test_verify_policy_exit_2_when_a_check_is_red(tmp_path: Path) -> None:
+    """口径补充：制度层有红 ⇒ exit 2（**有效结论**，不是脚本坏了）。"""
+    root = make_repo(tmp_path)
+    write(root / "v2" / "bad.py", "def f(run):\n    return run.status\n")
+
+    proc = run_cli("verify", ["--level", "policy", "--root", str(root)])
+    assert proc.returncode == 2, f"退出码应为 2，实际 {proc.returncode}：\n{proc.stdout}"
+    assert "[FAIL] R1" in proc.stdout
+
+
+def test_verify_policy_exit_0_when_all_green(tmp_path: Path) -> None:
+    """口径补充：制度层全绿 ⇒ exit 0。"""
+    root = make_repo(tmp_path)
+    write(root / "v2" / "ok.py", "def f():\n    return 1\n")
+    make_card(root, "099")
+    write(root / ".handoff" / "outbox" / "RESULT-099.md", "# 回执\n")
+
+    proc = run_cli("verify", ["--level", "policy", "--root", str(root)])
+    assert proc.returncode == 0, f"退出码应为 0，实际 {proc.returncode}：\n{proc.stdout}"
+    assert "5/5 项通过" in proc.stdout
+
+
+def test_verify_policy_exit_1_on_bad_root() -> None:
+    """口径补充：root 不存在 ⇒ exit 1（环境错误，与判红区分开）。"""
+    proc = run_cli("verify", ["--level", "policy", "--root", "/nonexistent-root-xyz"])
+    assert proc.returncode == 1, proc.stdout + proc.stderr
