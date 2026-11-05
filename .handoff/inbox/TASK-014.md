@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-05 12:35 脑验收：317 绿；11 条治理链用例逐条过；拦截在建 run 之前；见 `T6b-2-verdict.md`） |
 | _Boundary:_ | 只许改：`v2\chain.py`、`tests\integration\test_governance_chain.py`（新建）、`.handoff\outbox\RESULT-014.md` |
 | _Depends:_ | T6a（`Governor`）· T6b-1（`metrics.record_usage`）· 全量 306 绿 |
 | 依据 | T6a 结论「`read_only` 只是闸门，真正拦写路径要消费方查 `can_start_run()`」 |

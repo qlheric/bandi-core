@@ -1,7 +1,7 @@
 """一条 dispatch 的**最小端到端链**：派单 ⇒ 事件 ⇒ 起 M1 run ⇒（可选）worker 真跑 ⇒ 落本地事实日志。
 
 本模块是 T3a 的「一条链真跑」+ T3c 的「把 worker 接进链」+ T4b-2a 的「审批闸接进链」
-+ T4b-2b 的「审批闭环用真实卡片 ID」：
++ T4b-2b 的「审批闭环用真实卡片 ID」+ T6b-2 的「治理接进链」：
 
     dispatch（派单 frontmatter）
       → Event（T1 的 `event_from_dispatch` 适配器）
@@ -31,12 +31,26 @@
 **为什么事实日志在 V2 本地**：M1 侧有 run 生命周期、预算、审计三本账（那是 M1 的）；
 V2 侧只需要一条**自己的**事实流水（「这张派单在什么时候被映射成了哪个 run」、
 「worker 跑完报了什么」），用来对账与复盘。它是**追加式**的，只记事实，不做判定。
+
+**治理接进链（T6b-2）**：本模块的**受控入口**是 `run_dispatch_guarded`
+（多两个可选参数 `governor` / `governance_dir`）：
+
+1. **起跑闸** —— `governor` 给了且 `can_start_run()` 为假 ⇒ 抛 `GovernanceBlocked`
+   （**在建 run 之前**抛：不许先建 run 再拦）；
+2. **墙钟** —— worker 真跑前后用 `time.monotonic()` 计时 ⇒ `governor.tick_run(...)`
+   ⇒ 超限抛 `WallclockExceeded`（**原样透出，不吞**）；
+3. **用量** —— `governance_dir` 给了且 worker 报了 usage ⇒ `metrics.record_usage(...)`
+   （空 usage **不记**，不造假数）。
+
+**不传 `governor` / `governance_dir` ⇒ 行为与原来一字不差**（返回值键集、
+事实日志行数与字段、异常类型，全都不变）。
 """
 
 from __future__ import annotations
 
 import datetime as _dt
 import json
+import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -46,6 +60,8 @@ from .approval.interception import needs_ask
 from .bridge import mapping
 from .bridge.client import M1Client
 from .domain.event import event_from_dispatch
+from .governance import metrics
+from .governance.state import Governor, Switch
 from .worker.headless import WorkerResult
 
 #: 事实日志的默认位置。`var/` 在本仓 `.gitignore` 里（运行产物，不入库）。
@@ -94,10 +110,62 @@ DEFAULT_CARD_ID = 1
 #: 故意分开记：前者答的是「点了第几个」，后者答的是「批还是不批」。
 CHOICE_INDEX: dict[str, int] = {"approve": 0, "deny": 1}
 
+#: worker 上报的 usage 键名 → 治理账目的 5 键（**显式改名**，不靠猜）。
+#:
+#: **为什么要改名**：dsh headless 报的是 `inputTokens / outputTokens /
+#: cacheReadTokens / cacheWriteTokens / totalTokens`（见 RESULT-004 §3 的实测输出），
+#: 而治理账目的口径是 `input / output / cacheRead / cacheWrite / total`
+#: （`v2/governance/metrics.py` 的 `USAGE_KEYS`）。
+#: 不改名的后果：`parse_usage` 会把 5 个键全当「未知键」丢掉 ⇒ 账本里只剩空壳。
+USAGE_KEY_ALIASES: dict[str, str] = {
+    "inputTokens": "input",
+    "outputTokens": "output",
+    "cacheReadTokens": "cacheRead",
+    "cacheWriteTokens": "cacheWrite",
+    "totalTokens": "total",
+}
+
+
+class GovernanceBlocked(RuntimeError):
+    """治理闸门拦下了这次起跑（**fail-closed**：状态不明一律不放行）。
+
+    带两个属性，事后一眼能看出「为什么没跑起来」：
+
+    * `switch` —— 当时的总开关值（`on` / `read_only` / `off`；拿不到时 `None`）；
+    * `deadman_ok` —— 死人开关（心跳 TTL）是否通过（拿不到时 `None`）。
+
+    **抛在起 run 之前** —— 不许先建 run 再拦（那会留下一个没人跑、
+    也没人管的孤儿 run）。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        switch: str | None = None,
+        deadman_ok: bool | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.switch = switch
+        self.deadman_ok = deadman_ok
+
 
 def _now_iso() -> str:
     """当前时刻（秒级 ISO 8601，本地时区）。"""
     return _dt.datetime.now().isoformat(timespec="seconds")
+
+
+def _now_iso_utc() -> str:
+    """当前时刻（秒级 ISO 8601，**UTC**，带 `Z` 后缀）。
+
+    **为什么用 UTC 而不是本地的 `_now_iso()`**：用量账是跨机器对账的
+    （本地时区会随机器变，账就对不上了）⇒ 统一记 UTC，尾巴上带 `Z` 标死。
+    """
+    return (
+        _dt.datetime.now(_dt.timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
 
 
 def append_fact(
@@ -173,7 +241,91 @@ def _next_card_id(
     return context_store.next_card_id(item_id)
 
 
-def run_dispatch(
+# ─── 治理（T6b-2）────────────────────────────────────────────────────────
+
+
+def _switch_value(governor: Governor) -> str:
+    """取治理开关的**值**（`on` / `read_only` / `off`；非枚举就取它的 str）。"""
+    switch = governor.switch()
+    if isinstance(switch, Switch):
+        return switch.value
+    return str(switch)
+
+
+def _governance_block_reason(governor: Governor) -> str:
+    """闸门为什么不放行 —— **人话**，写进 `GovernanceBlocked` 的消息里。
+
+    分三种情形说清楚（事后看日志不用猜）：
+
+    * 总开关不是 `on`（`read_only` / `off`）⇒ 说清是哪个值；
+    * 开关是 `on` 但**死人开关没通过**（没心跳 / 心跳超时）⇒ 说清是没心跳；
+    * 其它（理论上不该到这）⇒ 说「状态不明」。
+
+    **注意 `read_only` 也拦**：只读态连「开跑」都不给（T6a 的口径）。
+    """
+    value = _switch_value(governor)
+    deadman_ok = bool(governor.deadman_ok())
+
+    if value != Switch.ON.value:
+        return f"总开关是 {value!r}（只有 {Switch.ON.value!r} 才许开跑）"
+    if not deadman_ok:
+        return "死人开关没通过（没有心跳，或心跳已超时）"
+    return "治理状态不明（fail-closed：一律不放行）"
+
+
+def _normalize_usage(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """把 worker 上报的 usage **改名**成治理账目的 5 键口径。
+
+    * 别名（`inputTokens` 等）先填，规范键（`input` 等）**优先**（同名不冲突）；
+    * 5 键口径之外的键**丢掉**（账本只认 5 键；丢了也不编数）；
+    * **不补 0**（上游没报的键就是没这个键 —— 见 `metrics.parse_usage` 的规矩）。
+    """
+    out: dict[str, Any] = {}
+    for key, value in raw.items():
+        target = USAGE_KEY_ALIASES.get(key)
+        if target is not None:
+            out.setdefault(target, value)
+    for key, value in raw.items():
+        if key in metrics.USAGE_KEYS:
+            out[key] = value
+    return out
+
+
+def _record_usage_if_any(
+    governance_dir: Path | str | None,
+    run_id: str,
+    worker_result: Any,
+    *,
+    at: str,
+) -> None:
+    """worker 报了 usage 就记账（**没报就不记** —— 不造假数）。
+
+    * `governance_dir` 没给 / 是空串 ⇒ **不记**（没给账本目录就不记账）；
+    * worker 没报 usage（`None` / `{}`）⇒ **不记**；
+    * 改名后一个键都不剩（只报了 5 键之外的键）⇒ **不记**（不写空壳记录）；
+    * usage **不合法**（浮点 / 负数 / `bool`）⇒ `metrics.record_usage` 抛
+      `ValueError`，**原样透出**（账本宁可不写，也不能写错 —— 坏数据不许静默吞）。
+    """
+    if governance_dir is None or not str(governance_dir).strip():
+        return
+
+    raw = getattr(worker_result, "usage", None)
+    if not raw:
+        return
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"worker 上报的 usage 必须是映射，实际是 {type(raw).__name__}")
+
+    usage = _normalize_usage(raw)
+    if not usage:
+        return
+
+    metrics.record_usage(Path(governance_dir), run_id, usage, at)
+
+
+# ─── 一条链的核心（治理可选）──────────────────────────────────────────────
+
+
+def _run_dispatch_core(
     dispatch: Mapping[str, Any],
     *,
     dispatch_id: str,
@@ -181,40 +333,26 @@ def run_dispatch(
     fact_log: Path | None = None,
     worker: Callable[[str], WorkerResult] | None = None,
     prompt: str | None = None,
+    governor: Governor | None = None,
+    governance_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """跑一条派单：起一个 run（可选地让 worker 真跑一遍）并把结果落进事实日志。
+    """起 run ⇒（可选）跑 worker ⇒ 落事实日志 ⇒（可选）治理记账。
 
-    步骤（T3a + T3c）：
+    `run_dispatch` 与 `run_dispatch_guarded`（未命中拦截那条路）**共用**这个核心 ——
+    治理逻辑只写一份，两条路不会走偏。
 
-    1. `event_from_dispatch(dispatch, dispatch_id=…)` ⇒ `Event`（复用 T1 的适配器）；
-    2. `mapping.provisional_run_request(dispatch, dispatch_id=…, dedup_key=…)`
-       ⇒ run 请求 —— 其中那个键就是**唯一的**幂等键；
-    3. `client.start_run(...)` ⇒ `run_id` 与 `created`；
-    4. 往事实日志**追加第一行** `{ts, dispatch_id, run_id, created, event_id, dedup_key}`；
-    5. **若给了 `worker`**：定出 prompt（见 `_resolve_prompt`）⇒ `worker(prompt)` ⇒
-       往事实日志**追加第二行** `{ts, dispatch_id, run_id, terminal, success, reason_kind,
-       session_id, events}`；
-    6. 返回 `{"run_id", "created", "dispatch_id", "event_id"}`；
-       **若跑了 worker**，再**加一个** `"worker"` 键
-       （`{success, reason_kind, session_id, text_len, events}`）。
+    **治理三件事**（`governor` / `governance_dir` 都没给 ⇒ 本函数**一字不多做**）：
 
-    **同键重跑**：第二次调用时 M1 会回**同一个** `run_id` 且 `created=false`
-    —— 那是 M1 的判定，V2 这边**不查表、不判重**（R2）。
+    1. **墙钟**：worker 真跑前后 `time.monotonic()` 计时 ⇒ `governor.tick_run(run_id, elapsed)`
+       ⇒ 超限抛 `WallclockExceeded`（**原样透出，不吞**）；
+    2. **用量**：worker 报了 usage ⇒ `metrics.record_usage(...)`。
 
-    **不写 M1 状态**：本函数**不写回**任何 run 状态、**不假装** run 已经完成。
-    它只如实记事实。（要推进状态走 T4b-2a 的 `run_dispatch_guarded` / `resolve_approval`。）
+    **顺序有讲究**（为什么先记账后结算墙钟）：
 
-    **失败不吞**：worker 跑失败（`success=false`）**不抛异常** —— 结果如实返回，
-    事实日志也如实写 `success=false`。成败判据**只有** worker 自述的
-    `turn_end.reason.kind`（R6；本模块**不**看错误输出流、**不**看进程退出码）。
-
-    :param dispatch: 派单 frontmatter（dict）。
-    :param dispatch_id: 派单文件 id（事件 id 与键的兜底来源）。
-    :param client: M1 客户端（真 HTTP 模式 ⇒ `M1Client(url, stub=False)`）。
-    :param fact_log: 事实日志路径；缺省 `var/chain.jsonl`。
-    :param worker: 「跑一条 prompt」的函数（如 `v2.worker.headless.run_headless`）。
-        **缺省 `None` ⇒ 行为与 T3a 完全一致**（不起 worker、只落第一行事实）。
-    :param prompt: 显式 prompt；缺省则从 `dispatch["prompt"]` / `dispatch["title"]` 取。
+    * worker 的事实行**先落**：worker 确实跑了，这是事实，不因后面报错就抹掉；
+    * **用量先记**：token 已经花掉了 —— 墙钟超限不让账本少记这一笔；
+    * **墙钟后结算**：超限 ⇒ 抛 `WallclockExceeded`（这次 tick 按 `Governor` 的规矩
+      **不落账**，只记事件日志）。
     """
     event = event_from_dispatch(dispatch, dispatch_id=dispatch_id)
     request = mapping.provisional_run_request(
@@ -255,7 +393,9 @@ def run_dispatch(
     text = _resolve_prompt(dispatch, prompt)
     # R6：成败**只**由 worker 自述的 reason.kind 决定（worker 自己判好了）。
     # 本模块**不**读错误输出流、**不**拿进程退出码参与判成败。
+    started = time.monotonic()
     worker_result = worker(text)
+    elapsed_s = time.monotonic() - started
 
     append_fact(
         log_path,
@@ -278,7 +418,71 @@ def run_dispatch(
         "text_len": len(worker_result.text or ""),
         "events": worker_result.events,
     }
+
+    # ─── 治理：用量记账 + 墙钟结算 ────────────────────────────────────────
+    _record_usage_if_any(governance_dir, run_id, worker_result, at=_now_iso_utc())
+    if governor is not None:
+        # 超限 ⇒ WallclockExceeded **原样透出**（不许吞、不许改成别的异常）。
+        governor.tick_run(run_id, elapsed_s)
+
     return outcome
+
+
+def run_dispatch(
+    dispatch: Mapping[str, Any],
+    *,
+    dispatch_id: str,
+    client: M1Client,
+    fact_log: Path | None = None,
+    worker: Callable[[str], WorkerResult] | None = None,
+    prompt: str | None = None,
+) -> dict[str, Any]:
+    """跑一条派单：起一个 run（可选地让 worker 真跑一遍）并把结果落进事实日志。
+
+    步骤（T3a + T3c）：
+
+    1. `event_from_dispatch(dispatch, dispatch_id=…)` ⇒ `Event`（复用 T1 的适配器）；
+    2. `mapping.provisional_run_request(dispatch, dispatch_id=…, dedup_key=…)`
+       ⇒ run 请求 —— 其中那个键就是**唯一的**幂等键；
+    3. `client.start_run(...)` ⇒ `run_id` 与 `created`；
+    4. 往事实日志**追加第一行** `{ts, dispatch_id, run_id, created, event_id, dedup_key}`；
+    5. **若给了 `worker`**：定出 prompt（见 `_resolve_prompt`）⇒ `worker(prompt)` ⇒
+       往事实日志**追加第二行** `{ts, dispatch_id, run_id, terminal, success, reason_kind,
+       session_id, events}`；
+    6. 返回 `{"run_id", "created", "dispatch_id", "event_id"}`；
+       **若跑了 worker**，再**加一个** `"worker"` 键
+       （`{success, reason_kind, session_id, text_len, events}`）。
+
+    **同键重跑**：第二次调用时 M1 会回**同一个** `run_id` 且 `created=false`
+    —— 那是 M1 的判定，V2 这边**不查表、不判重**（R2）。
+
+    **不写 M1 状态**：本函数**不写回**任何 run 状态、**不假装** run 已经完成。
+    它只如实记事实。（要推进状态走 T4b-2a 的 `run_dispatch_guarded` / `resolve_approval`。）
+
+    **失败不吞**：worker 跑失败（`success=false`）**不抛异常** —— 结果如实返回，
+    事实日志也如实写 `success=false`。成败判据**只有** worker 自述的
+    `turn_end.reason.kind`（R6；本模块**不**看错误输出流、**不**看进程退出码）。
+
+    **治理不在这个入口上**（T6b-2）：要起跑闸 / 墙钟 / 用量记账，走
+    `run_dispatch_guarded`（多传 `governor` / `governance_dir`）——
+    本函数**一个字都没改**（行为、返回值键集、异常类型全都不变）。
+
+    :param dispatch: 派单 frontmatter（dict）。
+    :param dispatch_id: 派单文件 id（事件 id 与键的兜底来源）。
+    :param client: M1 客户端（真 HTTP 模式 ⇒ `M1Client(url, stub=False)`）。
+    :param fact_log: 事实日志路径；缺省 `var/chain.jsonl`。
+    :param worker: 「跑一条 prompt」的函数（如 `v2.worker.headless.run_headless`）。
+        **缺省 `None` ⇒ 行为与 T3a 完全一致**（不起 worker、只落第一行事实）。
+    :param prompt: 显式 prompt；缺省则从 `dispatch["prompt"]` / `dispatch["title"]` 取。
+    """
+    return _run_dispatch_core(
+        dispatch,
+        dispatch_id=dispatch_id,
+        client=client,
+        fact_log=fact_log,
+        worker=worker,
+        prompt=prompt,
+    )
 
 
 # ─── 审批闸（T4b-2a）──────────────────────────────────────────────────────
@@ -308,11 +512,16 @@ def run_dispatch_guarded(
     context_store: ContextStore | None = None,
     ask_options: Sequence[str] | None = None,
     item_id: str | None = None,
+    governor: Governor | None = None,
+    governance_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """**带审批闸**地跑一条派单（向后兼容：没命中 ⇒ 与 `run_dispatch` 完全一致）。
+    """**带审批闸 + 治理闸**地跑一条派单（向后兼容：没命中 ⇒ 与 `run_dispatch` 完全一致）。
 
     流程：
 
+    0. **起跑闸（T6b-2）**：`governor` 给了且 `governor.can_start_run()` 为假
+       ⇒ 抛 `GovernanceBlocked`（消息说清是开关值还是没心跳）。
+       **在建 run 之前抛** —— 不许先建 run 再拦；
     1. 定 prompt（`_resolve_prompt`：显式参数 → `dispatch["prompt"]` → `dispatch["title"]`；
        三处都没有 ⇒ `ValueError`）；
     2. `hit = needs_ask(prompt)` —— **拦截判定的唯一入口**（本函数**不**自己写字表）；
@@ -327,6 +536,16 @@ def run_dispatch_guarded(
        - 返回 `{"needs_approval": True, "ask", "card_id", "run_id", "item_id", "hit"}`；
     4. **未命中** ⇒ 与 `run_dispatch` **完全一致**（含 worker 行为与事实日志），
        返回值额外带一个 `"needs_approval": False`。
+
+    **治理三件事（T6b-2）**：
+
+    * **墙钟**：worker 真跑前后 `time.monotonic()` 计时 ⇒ `governor.tick_run(run_id, elapsed)`
+      ⇒ 超限抛 `WallclockExceeded`（**原样透出，不吞**）；
+    * **用量**：`governance_dir` 给了且 worker 报了 usage ⇒ 记进
+      `governance_dir/usage.jsonl`（空 usage **不记**）。
+
+    **向后兼容**：`governor` 与 `governance_dir` **都没给** ⇒ 返回值键集、
+    事实日志、异常类型与 T4b-2a **一字不差**（治理的返回值**不加任何键**）。
 
     **关于 `card_id` 放在返回体的哪一层**：放在**返回体的顶层**（`result["card_id"]`），
     **不放进 `ask` 里** —— `ask` 的形状是契约 `$defs/ask`
@@ -347,20 +566,35 @@ def run_dispatch_guarded(
         给了就记一条 event（**只给 `item_id` 时**才有意义）。
     :param ask_options: ask 的选项；缺省 `["继续", "取消"]`。
     :param item_id: 事项 id（双库用）；也会作为 ask 的 `key`。
+    :param governor: 治理状态机（`v2.governance.state.Governor`）；
+        给了才做起跑闸与墙钟结算，**没给 ⇒ 一律不放行也不拦**（旧行为）。
+    :param governance_dir: 治理目录（用量账落在这里）；给了且 worker 报了 usage
+        ⇒ 记一条 `usage.jsonl`；**没给 ⇒ 不记**。
     """
+    # 0. 起跑闸：**先问能不能跑** —— 不许先建 run 再拦。
+    if governor is not None and not governor.can_start_run():
+        reason = _governance_block_reason(governor)
+        raise GovernanceBlocked(
+            f"治理闸门拦下了这条派单（{dispatch_id}）：{reason}。不许开跑。",
+            switch=_switch_value(governor),
+            deadman_ok=bool(governor.deadman_ok()),
+        )
+
     text = _resolve_prompt(dispatch, prompt)
 
     # 拦截判定的**唯一入口**（不许在这里自己抄一份词表）。
     hit = needs_ask(text)
     if hit is None:
         # 未命中 ⇒ 与原 `run_dispatch` 一字不差（只是多带一个 needs_approval=False）。
-        outcome = run_dispatch(
+        outcome = _run_dispatch_core(
             dispatch,
             dispatch_id=dispatch_id,
             client=client,
             fact_log=fact_log,
             worker=worker,
             prompt=text,
+            governor=governor,
+            governance_dir=governance_dir,
         )
         outcome["needs_approval"] = False
         return outcome
@@ -487,7 +721,7 @@ def resolve_approval(
     card_title = title if (isinstance(title, str) and title.strip()) else (prompt or "")
     if not card_title.strip():
         raise ValueError("记双库要有标题：给 title 或 prompt（不许记一条没标题的答案）")
-    card_about = about if isinstance(about, str) and about.strip() else (prompt or card_title)
+    card_about = about if (isinstance(about, str) and about.strip()) else (prompt or card_title)
 
     at = _now_iso()
     # ② 答：choice 是**选项下标**（0=继续 / 1=取消）。
