@@ -1,4 +1,4 @@
-"""可装配包测试：touchstone 凭据扫描 + verify 制度层（T10a-1）。
+"""可装配包测试：touchstone 凭据扫描 + verify 两层验收（T10a-1 / T10a-2）。
 
 ## 为什么这样测
 
@@ -11,7 +11,7 @@
 * **本文件自身零命中** —— 造样本时**一律用字符串拼接**，不写连续明文模式。
   否则 `touchstone.scan(REPO_ROOT)` 会扫到这个测试文件自己（自指假阳性）。
 
-## 用例清单（≥9 条，判据 §2.3 逐条对齐）
+## 用例清单（判据 §2.5 逐条对齐）
 
 | # | 用例 | 覆盖判据 |
 |---|------|---------|
@@ -24,9 +24,16 @@
 | 7 | R1：bridge 外 `run.status` ⇒ 红；bridge 内 ⇒ 绿 | 2.3-7 |
 | 8 | R6：stderr 单出现 ⇒ 绿；与 returncode 并列 ⇒ 红 | 2.3-8 |
 | 9 | 回执：缺 RESULT ⇒ 红并列出卡号；补上 ⇒ 绿 | 2.3-9 |
-| 10 | `--level all` 在 runtime 未实现时 ⇒ exit 3 | 2.3-10 |
+| 10 | `--level all` 在 runtime 未实现时 ⇒ exit 3（T10a-2 后**已作废**，见用例 10b） | 2.3-10 |
+| 10b | 运行层已实现 ⇒ **不再有 exit 3**（M1 不在 ⇒ exit 2 且 m1 项 FAIL） | T10a-2 |
 | 11 | touchstone 扫**自己**零命中 | 2.1 自指约束 |
 | 12 | R2：注释/docstring 里的关键字**不算**实现级 | 2.2 R2 口径 |
+| 13 | `--include-handoff`：`.handoff/` 里的假 token ⇒ 带 flag 命中、**不带不命中** | T10a-2 §2.2 |
+| 14 | verify 运行层 `m1` 项：本地 `http.server` 桩 ⇒ OK；桩回 500 ⇒ FAIL | T10a-2 §2.5-2 |
+| 15 | verify 运行层：M1 不可达 ⇒ `m1` 项 FAIL 且整体 exit 2（**不许 SKIP 假绿**） | T10a-2 §2.5-3 |
+| 16 | `copier.yml`：存在且含 `_subdirectory` / `_exclude` / 三个问题键（**文本断言**，不新增依赖） | T10a-2 §2.5-4 |
+| 17 | 装配步骤文档存在且覆盖关键动作 | T10a-2 §2.5-5（顺带） |
+| 18 | `copier.yml` 没有裸 `*` 通配（会让 YAML 解析器炸） | T10a-2 §2.3 |
 """
 
 from __future__ import annotations
@@ -35,6 +42,8 @@ import importlib.util
 import json
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -45,6 +54,9 @@ import pytest
 # 加载后要**注册进 sys.modules**（`@dataclass` 解析时会回查 `sys.modules`）。
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPTS = REPO_ROOT / "scripts"
+
+#: 一个**故意连不上**的 M1 地址（端口 1 = tcpmux 保留端口）。
+DEAD_M1_URL = "http://127.0.0.1:1"
 
 
 def _load(name: str):
@@ -98,6 +110,60 @@ def run_cli(script: str, args: list[str]) -> subprocess.CompletedProcess:
         encoding="utf-8",
         errors="replace",
     )
+
+
+def run_verify_cli(args: list[str]) -> subprocess.CompletedProcess:
+    """跑 `scripts/verify.py` 的 CLI（cwd = 真仓根，让它能找到 `v2/`）。"""
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS / "verify.py"), *args],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+# ── HTTP 桩（验运行层的 `m1` 项用）───────────────────────────────────
+
+
+class _StubHandler(BaseHTTPRequestHandler):
+    """回固定状态的 `/healthz` 桩。
+
+    * `stub_status` = 200 ⇒ 回 `{"ok": true, "degraded": false}`；
+    * `stub_status` = 500 ⇒ 回 500 + 错误正文。
+
+    **为什么用标准库 `http.server`**：不新增依赖（任务卡纪律：纯标准库）。
+    """
+
+    stub_status = 200
+    stub_body = b'{"ok":true,"degraded":false}'
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 的命名
+        self.send_response(self.stub_status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(self.stub_body)))
+        self.end_headers()
+        self.wfile.write(self.stub_body)
+
+    def log_message(self, *args) -> None:  # noqa: A003 - 静音 stderr
+        """**别打访问日志** —— 会污染 pytest 的输出。"""
+
+
+@pytest.fixture
+def stub_m1():
+    """起一个本地 HTTP 桩，yield `(base_url, handler类)`；用完必关。"""
+    handler = type("_Handler", (_StubHandler,), {"stub_status": 200})
+    server = HTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[0], server.server_address[1]
+    try:
+        yield f"http://{host}:{port}", handler
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 # ── 1. touchstone：干净仓 ───────────────────────────────────────────
@@ -317,18 +383,58 @@ def test_verify_receipts_ignores_cards_not_done(tmp_path: Path) -> None:
     assert result.ok, result.detail
 
 
-# ── 10. --level all 在 runtime 未实现时 exit 3 ───────────────────────
+# ── 10. 运行层已实现 ⇒ 不再有 exit 3（T10a-2）────────────────────────
 
 
-def test_verify_all_exits_3_while_runtime_unimplemented(tmp_path: Path) -> None:
-    """判据 2.3-10：`--level all` 在 runtime 未实现时 ⇒ **exit 3**（防假绿回归）。"""
+def test_verify_runtime_no_longer_exits_3(tmp_path: Path) -> None:
+    """T10a-2：运行层**已实现** ⇒ 不再能 exit 3。
+
+    **为什么有这条**：T10a-1 时期 `--level all` 故意 exit 3（防假绿）。
+    运行层填成真的以后，3 这个码**必须消失** —— 留在那儿会让
+    「跑不动」（环境问题，该是 1）和「跑红了」（该是 2）分不清。
+
+    这里用「M1 不可达」制造红灯 ⇒ 期望 **exit 2**（判红），**不是 3**。
+    """
     root = make_repo(tmp_path)
 
-    proc = run_cli("verify", ["--level", "all", "--root", str(root)])
-    assert proc.returncode == 3, f"退出码应为 3，实际 {proc.returncode}：\n{proc.stdout}"
+    proc = run_verify_cli(
+        ["--level", "runtime", "--root", str(root), "--checks", "m1",
+         "--m1-base-url", DEAD_M1_URL]
+    )
+    assert proc.returncode == 2, (
+        f"运行层已实现 ⇒ 应为 2（判红），实际 {proc.returncode}：\n{proc.stdout}"
+    )
+    assert proc.returncode != 3, "exit 3 已作废（运行层不再未实现）"
 
-    proc_runtime = run_cli("verify", ["--level", "runtime", "--root", str(root)])
-    assert proc_runtime.returncode == 3, proc_runtime.stdout
+    proc_all = run_verify_cli(["--level", "all", "--root", str(root)])
+    assert proc_all.returncode != 3, (
+        f"`--level all` 也不该再是 3，实际 {proc_all.returncode}：\n{proc_all.stdout}"
+    )
+    assert proc_all.returncode in (1, 2), proc_all.stdout
+
+
+def test_verify_runtime_reports_exit_1_on_bad_root() -> None:
+    """口径补充：root 不存在 ⇒ exit 1（环境错误，与判红 2 分开）。"""
+    proc = run_verify_cli(["--level", "runtime", "--root", "/nonexistent-root-xyz"])
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+
+
+def test_verify_runtime_exits_1_when_venv_missing(tmp_path: Path) -> None:
+    """口径补充：选了 `contract`/`conformance` 而 venv 不在 ⇒ **exit 1**（环境错误）。
+
+    **为什么要分清 1 与 2**：venv 不在 ⇒「环境没准备好」（1）；
+    契约测试真的红 ⇒「契约坏了」（2）。混成一个码，人就不知道该修环境还是该修代码。
+    """
+    root = make_repo(tmp_path)
+    (root / "tests" / "conformance").mkdir(parents=True)
+
+    proc = run_verify_cli(
+        ["--level", "runtime", "--root", str(root), "--checks", "conformance"]
+    )
+    assert proc.returncode == 1, (
+        f"venv 不在 ⇒ 应为 1（环境错误），实际 {proc.returncode}：\n{proc.stdout}"
+    )
+    assert "venv" in (proc.stdout + proc.stderr)
 
 
 # ── 11. touchstone 扫自己零命中 ──────────────────────────────────────
@@ -382,7 +488,7 @@ def test_verify_policy_exit_2_when_a_check_is_red(tmp_path: Path) -> None:
     root = make_repo(tmp_path)
     write(root / "v2" / "bad.py", "def f(run):\n    return run.status\n")
 
-    proc = run_cli("verify", ["--level", "policy", "--root", str(root)])
+    proc = run_verify_cli(["--level", "policy", "--root", str(root)])
     assert proc.returncode == 2, f"退出码应为 2，实际 {proc.returncode}：\n{proc.stdout}"
     assert "[FAIL] R1" in proc.stdout
 
@@ -394,12 +500,200 @@ def test_verify_policy_exit_0_when_all_green(tmp_path: Path) -> None:
     make_card(root, "099")
     write(root / ".handoff" / "outbox" / "RESULT-099.md", "# 回执\n")
 
-    proc = run_cli("verify", ["--level", "policy", "--root", str(root)])
+    proc = run_verify_cli(["--level", "policy", "--root", str(root)])
     assert proc.returncode == 0, f"退出码应为 0，实际 {proc.returncode}：\n{proc.stdout}"
     assert "5/5 项通过" in proc.stdout
 
 
 def test_verify_policy_exit_1_on_bad_root() -> None:
     """口径补充：root 不存在 ⇒ exit 1（环境错误，与判红区分开）。"""
-    proc = run_cli("verify", ["--level", "policy", "--root", "/nonexistent-root-xyz"])
+    proc = run_verify_cli(["--level", "policy", "--root", "/nonexistent-root-xyz"])
     assert proc.returncode == 1, proc.stdout + proc.stderr
+
+
+# ══════════════════════ T10a-2 追加用例 ══════════════════════
+
+
+# ── 14. touchstone --include-handoff ────────────────────────────────
+
+
+def test_touchstone_include_handoff_scans_handoff_dir(tmp_path: Path) -> None:
+    """T10a-2 §2.2：`--include-handoff` ⇒ `.handoff/` 里的假 token **命中**。
+
+    **不带**该 flag ⇒ **不命中**（默认跳过单据：单据里天然有「规则示例」，
+    扫它就是自我指涉假阳性）。
+    """
+    root = make_repo(tmp_path)
+    fake = "sk-" + "Q1w2E3r4T5y6U7i8O9p0A1"
+    write(root / ".handoff" / "inbox" / "TASK-099.md", f"# 卡\n\nKEY = '{fake}'\n")
+
+    # ① 默认（不带 flag）⇒ 不命中。
+    assert touchstone.scan(root) == [], "默认不该扫 .handoff/（单据里有规则示例）"
+
+    proc = run_cli("touchstone", ["--root", str(root)])
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "命中 0 处" in proc.stdout
+
+    # ② 带 flag ⇒ 命中，且**仍不回显原文**。
+    findings = touchstone.scan(root, include_handoff=True)
+    assert len(findings) == 1, findings
+    assert findings[0].rule == "openai-style-key"
+    assert findings[0].path == ".handoff/inbox/TASK-099.md"
+
+    proc = run_cli("touchstone", ["--root", str(root), "--include-handoff"])
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    combined = proc.stdout + proc.stderr
+    assert fake not in combined, "输出里出现了凭据原文 —— 报告本身成了第二份泄露源"
+    assert ".handoff/inbox/TASK-099.md:3" in combined, combined
+
+    # ③ 语义不变：JSON 模式也照旧（count + 位置，无原文）。
+    proc_json = run_cli("touchstone", ["--root", str(root), "--include-handoff", "--json"])
+    assert proc_json.returncode == 2
+    payload = json.loads(proc_json.stdout.strip())
+    assert payload["count"] == 1
+    assert payload["findings"][0]["path"] == ".handoff/inbox/TASK-099.md"
+
+
+def test_touchstone_include_handoff_still_ignores_other_skip_dirs(tmp_path: Path) -> None:
+    """口径补充：`--include-handoff` **只**放开 `.handoff/`；`.git/` / `.venv/` 照跳。"""
+    root = make_repo(tmp_path)
+    fake = "sk-" + "V2u3I4o5P6a7S8d9F0g1H2"
+    write(root / ".git" / "config.py", f"KEY = '{fake}'\n")
+    write(root / ".venv" / "lib.py", f"KEY = '{fake}'\n")
+
+    findings = touchstone.scan(root, include_handoff=True)
+    assert findings == [], f".git/.venv 照该跳：{findings}"
+
+
+# ── 15. verify 运行层 `m1` 项（HTTP 桩）──────────────────────────────
+
+
+def test_verify_runtime_m1_check_passes_with_healthy_stub(stub_m1) -> None:
+    """T10a-2 §2.5-2：本地 `http.server` 桩回 `{"ok":true,"degraded":false}` ⇒ `m1` 项 OK。"""
+    base_url, _handler = stub_m1
+
+    result = verify.check_m1(base_url)
+    assert result.ok, result.detail
+    assert "[OK] m1" in result.as_text()
+
+
+def test_verify_runtime_m1_check_fails_on_http_500(stub_m1) -> None:
+    """T10a-2 §2.5-2（续）：桩回 **500** ⇒ `m1` 项 **FAIL**（不是 SKIP）。"""
+    base_url, handler = stub_m1
+    handler.stub_status = 500
+    handler.stub_body = b'{"error":"boom"}'
+
+    result = verify.check_m1(base_url)
+    assert not result.ok, result.detail
+    assert "[FAIL] m1" in result.as_text()
+
+
+def test_verify_runtime_m1_check_fails_on_degraded(stub_m1) -> None:
+    """口径补充：`degraded=true` ⇒ **FAIL**（降级态不算健康）。"""
+    base_url, handler = stub_m1
+    handler.stub_status = 200
+    handler.stub_body = b'{"ok":true,"degraded":true}'
+
+    result = verify.check_m1(base_url)
+    assert not result.ok, result.detail
+    assert "degraded" in result.detail
+
+
+def test_verify_runtime_m1_check_fails_when_unreachable() -> None:
+    """口径补充：M1 不可达 ⇒ **FAIL** + 提示「先起 M1」（**不许 SKIP 假装绿**）。"""
+    result = verify.check_m1(DEAD_M1_URL, timeout_s=2.0)
+    assert not result.ok, result.detail
+    assert not result.skipped, "不许 SKIP —— M1 没起就是没起"
+    assert "先起 M1" in result.detail
+
+
+def test_verify_runtime_rejects_invalid_m1_base_url() -> None:
+    """口径补充：M1 地址非法 ⇒ `EnvError`（**环境错误 ⇒ exit 1**，不是判红）。"""
+    for bad in ("", "not-a-url", "ftp://127.0.0.1:18085", "http://"):
+        with pytest.raises(verify.EnvError):
+            verify.validate_m1_base_url(bad)
+
+
+# ── 16. verify 运行层：M1 不可达 ⇒ exit 2 且 `m1` 项 FAIL ────────────
+
+
+def test_verify_runtime_exits_2_when_m1_unreachable(tmp_path: Path) -> None:
+    """T10a-2 §2.5-3：M1 不可达 ⇒ `m1` 项 **FAIL** 且整体 **exit 2**。
+
+    **这是可测的真实行为**（不需要真 M1）：把 M1 指向一个连不上的地址，
+    跑运行层 ⇒ 必须「红」而不是「跳过」。
+    """
+    root = make_repo(tmp_path)
+
+    proc = run_verify_cli(
+        ["--level", "runtime", "--root", str(root), "--checks", "m1",
+         "--m1-base-url", DEAD_M1_URL]
+    )
+    assert proc.returncode == 2, f"应为 exit 2，实际 {proc.returncode}：\n{proc.stdout}"
+    assert "[FAIL] m1" in proc.stdout, proc.stdout
+    assert "[SKIP] m1" not in proc.stdout, "M1 不可达不许 SKIP（那是假绿）"
+    assert "先起 M1" in proc.stdout, proc.stdout
+
+
+# ── 17. copier.yml（**文本断言**，不新增依赖）────────────────────────
+
+
+def test_copier_yml_exists_and_has_required_keys() -> None:
+    """T10a-2 §2.5-4：`copier.yml` 存在且含关键键名。
+
+    **为什么是文本断言而不是 YAML 解析**：`pyyaml` **不在**本仓依赖里，
+    而任务卡明令「不许为此新增依赖」⇒ 用文本断言（存在 + 含关键键名）。
+    """
+    path = REPO_ROOT / "copier.yml"
+    assert path.is_file(), f"缺 {path}"
+    text = path.read_text(encoding="utf-8")
+
+    for key in ("_subdirectory:", "_exclude:", "_tasks:"):
+        assert key in text, f"copier.yml 缺 {key}"
+    for key in ("project_name:", "m1_repo:", "m1_base_url:"):
+        assert key in text, f"copier.yml 缺问题键 {key}"
+    # `vendor/` **必须保留**（冻结契约的只读真源）⇒ 不许出现在 _exclude 里。
+    exclude_block = text.split("_exclude:", 1)[1].split("_tasks:", 1)[0]
+    assert "vendor/" not in exclude_block, "vendor/ 是契约冻结件，必须随包走"
+
+
+def test_copier_yml_has_no_bare_star_glob() -> None:
+    """T10a-2 §2.3：`copier.yml` 里**不许有裸 `*` 开头的列表项**。
+
+    **这个坑是真的**（2026-11-05 实测）：`_exclude` 里裸写 `*.pyc`
+    ⇒ YAML 把 `*` 当**锚点引用**（alias）⇒ 解析器直接报
+    `ScannerError: expected alphabetic or numeric character` ⇒ **copier 用不了这份配置**。
+
+    **为什么用文本断言而不是 YAML 解析**：本仓**没有** `pyyaml`，
+    任务卡也明令不许为此新增依赖 ⇒ 只断言「没有裸 `*`」这一条真风险
+    （YAML 解析器已在本单用临时装的 pyyaml 单独验过：`_subdirectory` /
+    `_exclude` / 三个问题键 / `_tasks` 全部解析正常）。
+    """
+    path = REPO_ROOT / "copier.yml"
+    assert path.is_file(), f"缺 {path}"
+
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = raw.strip()
+        if not stripped.startswith("- "):
+            continue
+        value = stripped[2:].strip()
+        if value.startswith("*") and not value.startswith(('"', "'")):
+            raise AssertionError(
+                f"copier.yml:{lineno} 裸 `*` 开头的列表项会让 YAML 解析器炸"
+                f"（`*` 被当成锚点引用）—— 请加引号：{stripped!r}"
+            )
+
+
+def test_docs_assembly_guide_exists_and_covers_steps() -> None:
+    """T10a-2 §2.5-5（顺带）：装配步骤文档存在且覆盖八步的关键动作。"""
+    path = REPO_ROOT / "docs" / "备用机装配步骤.md"
+    assert path.is_file(), f"缺 {path}"
+    text = path.read_text(encoding="utf-8")
+    for needle in (
+        "python -m venv .venv",
+        "dev_up.ps1",
+        "verify.py --level all",
+        "touchstone.py",
+        "18085",
+    ):
+        assert needle in text, f"装配步骤缺 {needle}"

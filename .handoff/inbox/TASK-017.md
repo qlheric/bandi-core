@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-05 22:05 脑验收：364 绿；真起 M1 后 runtime 4/4、event-e2e 0.14s、all 9/9 exit 0；M1 不在时 exit 2 无 SKIP；见 `T10a-2-verdict.md`） |
 | _Boundary:_ | 只许**新建/修改**：`scripts\verify.py`（填运行层）、`scripts\touchstone.py`（加 `--include-handoff`）、`copier.yml`（新建）、`docs\备用机装配步骤.md`（新建）、`tests\conformance\test_packaging.py`（追加）、`.handoff\outbox\RESULT-017.md` |
 | _Depends:_ | T10a-1（`9664138`：touchstone + 制度层 5/5） |
 | 依据 | 交接件 §六 T10：「`copier.yml` + `verify.py`（两级：运行层+制度层）+ `touchstone.py` + 一页『备用机装配步骤』」；备用机判据：`copier copy` → `verify.py` 两级全绿 → `touchstone` 零凭据 → 起得来 → 投一个事件 → **30 秒内跑完** |

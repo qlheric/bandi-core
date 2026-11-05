@@ -11,10 +11,13 @@
 # ── 白名单（只放这些进仓）──────────────────────────────────────
 !.gitignore
 !.gitattributes
+!.gitmodules
 !AGENTS.md
 !CLAUDE.md
 !README.md
 !pyproject.toml
+# copier 模板配置（T10a 可装配包：`copier copy <本仓> <目标>`）
+!copier.yml
 
 # 冻结契约（只读真源 + 指纹）
 !vendor/**

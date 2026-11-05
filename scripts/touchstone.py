@@ -13,6 +13,7 @@
 python scripts/touchstone.py                # 扫仓根
 python scripts/touchstone.py --root DIR     # 扫别的目录
 python scripts/touchstone.py --json         # 单行 JSON（给机器读）
+python scripts/touchstone.py --include-handoff   # 连 .handoff/ 一起扫（人工审计用）
 ```
 
 退出码：**0** 无命中 · **2** 有命中 · **1** 环境错误（root 不存在 / 不可读）。
@@ -20,8 +21,8 @@ python scripts/touchstone.py --json         # 单行 JSON（给机器读）
 ## 口径（判据与实现一一对应）
 
 * **扫描范围**：`--root` 下**所有文本文件**；跳过目录 `.git`、`.venv`、`vendor/`、
-  `var/`、`__pycache__`、`.pytest_cache`、`.handoff`；含 NUL 字节的文件判为
-  **二进制**跳过（读前 8000 字节判定）；单文件超过 8 MB 跳过（防把大文件拖进内存）。
+  `var/`、`__pycache__`、`.pytest_cache`、`.handoff`（**除非** `--include-handoff`）；
+  含 NUL 字节的文件判为**二进制**跳过（读前 8000 字节判定）；单文件超过 8 MB 跳过（防把大文件拖进内存）。
 * **命中规则**：四条，规则名见输出里的 `[规则名]`（`_RULES`）。
 * **占位符白名单**：命中片段里出现下列任一标记 ⇒ **不算命中**
   （`<...>` / `***` / `${...}` / 连续 4 个以上 `x` / `your-` / `example` /
@@ -40,7 +41,20 @@ python scripts/touchstone.py --json         # 单行 JSON（给机器读）
 先例：仓里既有的 `scripts/delivery_gate.py` 把 `.handoff/` 与 `vendor/` 一起列进
 `EXEMPT_PREFIXES`（理由：单据由脑维护，不归代码仓的边界管），本脚本沿用同一制度。
 
-**要改口径**：把 `SKIP_DIRS` 里的 `".handoff"` 删掉即可（一个常量）。
+**要改口径**：把 `SKIP_DIRS` 里的 `".handoff"` 删掉即可（一个常量）；
+或者用 `--include-handoff`（**只影响这一次扫描**，不改全局口径）。
+
+## `--include-handoff`：连单据一起扫（**人工审计用**）
+
+默认跳过 `.handoff/`（上面的理由）。但「这个仓能不能拷到备用机上」这个问题，
+**单据里也可能有真凭据**（有人把 key 贴进卡里/回执里）⇒ 人工审计时
+要能连单据一起扫。
+
+* `--include-handoff` ⇒ **这一次**扫描把 `.handoff/` 也扫进去。
+* **不传** ⇒ 行为与从前**一字不差**（`.handoff/` 照旧跳过）。
+* **输出与退出码语义不变**（0 无命中 / 2 有命中 / 1 环境错误）。
+* **它不是默认**：默认扫单据会把「规则示例」判成泄露 ⇒ **满屏假红**，
+  人就不看了 —— 那比不扫还糟。要扫就**显式**要。
 """
 
 from __future__ import annotations
@@ -85,9 +99,13 @@ _PLACEHOLDERS: tuple[re.Pattern[str], ...] = (
 #: 跳过的目录名（任意层级都跳；遍历时直接剪枝，不进去）。
 #:
 #: `.handoff` 的理由见模块 docstring「关于 `.handoff/` 为什么跳过」。
+#: `--include-handoff` 会把它**从跳过集里去掉**（只影响这一次扫描）。
 SKIP_DIRS: frozenset[str] = frozenset(
     {".git", ".venv", "vendor", "var", "__pycache__", ".pytest_cache", ".handoff"}
 )
+
+#: `--include-handoff` 时**从跳过集里拿掉**的目录（单据目录）。
+HANDOFF_DIRNAME = ".handoff"
 
 #: 二进制判定：前 N 字节里有 NUL 就当二进制。
 BINARY_SNIFF_BYTES = 8000
@@ -130,14 +148,25 @@ def _is_binary(data: bytes) -> bool:
     return b"\x00" in data[:BINARY_SNIFF_BYTES]
 
 
-def iter_text_files(root: Path):
+def skip_dirs(*, include_handoff: bool = False) -> frozenset[str]:
+    """这一次扫描要跳过的目录名集合。
+
+    :param include_handoff: True ⇒ **不跳** `.handoff/`（连单据一起扫）。
+    """
+    if include_handoff:
+        return frozenset(d for d in SKIP_DIRS if d != HANDOFF_DIRNAME)
+    return SKIP_DIRS
+
+
+def iter_text_files(root: Path, *, include_handoff: bool = False):
     """产出 root 下所有「要扫的」文本文件（已跳目录 / 二进制 / 超大文件）。
 
     用 `os.walk` **剪枝**：跳过目录根本不进去（`.venv` / `vendor` 很大，
     进去遍历就是白烧时间）。
     """
+    skip = skip_dirs(include_handoff=include_handoff)
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        dirnames[:] = sorted(d for d in dirnames if d not in skip)
         for name in sorted(filenames):
             yield Path(dirpath) / name
 
@@ -165,14 +194,17 @@ def scan_file(path: Path, rel: str) -> list[Finding]:
     return findings
 
 
-def scan(root: Path) -> list[Finding]:
-    """扫整个 root，返回全部命中（按路径 + 行号排序）。"""
+def scan(root: Path, *, include_handoff: bool = False) -> list[Finding]:
+    """扫整个 root，返回全部命中（按路径 + 行号排序）。
+
+    :param include_handoff: True ⇒ 连 `.handoff/` 一起扫（人工审计用）。
+    """
     if not root.exists():
         raise EnvError(f"root 不存在：{root}")
     if not root.is_dir():
         raise EnvError(f"root 不是目录：{root}")
     findings: list[Finding] = []
-    for path in iter_text_files(root):
+    for path in iter_text_files(root, include_handoff=include_handoff):
         rel = path.relative_to(root).as_posix()
         findings.extend(scan_file(path, rel))
     findings.sort(key=lambda f: (f.path, f.line, f.rule))
@@ -210,12 +242,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--root", default=None, help="扫描根目录（默认：仓根）")
     parser.add_argument("--json", action="store_true", help="输出单行 JSON")
+    parser.add_argument(
+        "--include-handoff",
+        action="store_true",
+        help="连 .handoff/ 单据一起扫（人工审计用；默认跳过，见模块 docstring）",
+    )
     args = parser.parse_args(argv)
 
     root = Path(args.root).resolve() if args.root else default_root()
 
     try:
-        findings = scan(root)
+        findings = scan(root, include_handoff=args.include_handoff)
     except EnvError as exc:
         print(f"touchstone: {exc}", file=sys.stderr)
         return 1

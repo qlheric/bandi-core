@@ -1,0 +1,81 @@
+# copier 模板配置 —— 把本仓**装配**到备用机上。
+#
+# ── 怎么用 ────────────────────────────────────────────────────────────
+#
+#   # 1) 装 copier（本机若没有）
+#   uvx copier --version                 # 推荐：uv 跑，不污染本机环境
+#   # 或：pip install copier
+#
+#   # 2) 拷一份到目标机（不带交互提问 ⇒ 用这里的缺省值）
+#   uvx copier copy G:\Agentwork_v2 G:\Agentwork_v2-backup --defaults
+#
+#   # 3) 拷一份并**回答问题**（交互式；问题与缺省值见下）
+#   uvx copier copy G:\Agentwork_v2 G:\Agentwork_v2-backup
+#
+#   # 4) 更新已拷贝的那份（模板更新后重跑）
+#   uvx copier copy --update G:\Agentwork_v2-backup
+#
+# ── 本模板的纪律（为什么这么写）────────────────────────────────────────
+#
+# * **`_tasks` 留空**：copier 的 `_tasks` 是「拷完自动执行的命令」。
+#   本仓的装配动作（建 venv、起 M1、跑验收）**必须由人看着做** ——
+#   拷贝 ≠ 装好；让 copier 偷偷跑命令 ⇒ 「拷贝返回 0」被误读成「装好了」。
+#   装配动作写在 `docs/备用机装配步骤.md`，照着点。
+# * **`vendor/` 保留**（不在 `_exclude` 里）：`vendor/` 是**冻结契约**的只读真源
+#   （`vendor/FREEZE.sha256` 记着逐文件指纹）。契约不随包 ⇒ 装出来的机器
+#   跑不了 `check_contract_drift.py` ⇒ 验收第一步就红。
+# * **`.git/` 排除**：拷贝的是「一份能跑的树」，不是「一份带历史的仓」。
+#   要历史就 `git clone`（见装配步骤第 2 步）。
+# * **`.venv/` 排除**：本机 venv 里有绝对路径与平台相关的二进制，
+#   拷到别的机器上必然坏 ⇒ 在目标机重建（装配步骤第 3 步）。
+# * **没有 `_templated`**：本仓的代码里**没有** Jinja 占位符（`{{ }}` / `{% %}`）
+#   ⇒ 一个都不该被模板化。加 `_templated` 只会平白多一份「哪些文件被改过」
+#   的心智负担。
+#
+# ── 问题（copier 拷贝时会逐个问；`--defaults` 用缺省值）─────────────────
+#
+#   project_name   新工程的名字（进 `pyproject.toml` 的 name 字段）
+#   m1_repo        M1 仓在本机的路径（**只读**，不拷）
+#   m1_base_url    M1 的服务地址（端口 18085）
+
+_subdirectory: .
+
+# ── 拷的时候不要的东西 ─────────────────────────────────────────────────
+#
+# **注意**：`*.pyc` 这类通配写成 `*.py[co]` —— YAML 里 `*` 开头会被当成
+# **锚点引用**（alias），裸写 `*.pyc` 直接让 YAML 解析器报错
+# （2026-11-05 实测踩到：`ScannerError: expected alphabetic or numeric character`）。
+# 想真的写单个通配，用引号包起来；这里用 `*.py[co]` 一个顶俩。
+_exclude:
+  - .git/
+  - .venv/
+  - var/
+  - __pycache__/
+  - .pytest_cache/
+  - "*.py[cod]"
+  - "*.pyo"
+  - "*.log"
+  - review-receipts/
+
+# ── 三个问题（缺省值 = 本机现状）────────────────────────────────────────
+project_name:
+  type: str
+  default: agentwork-v2
+  help: 新工程的名字（写进 pyproject.toml 的 name）
+
+m1_repo:
+  type: str
+  default: G:\Agentwork_mvp\m1-agent-run-control-plane
+  help: M1 仓在本机的路径（只读引用，不拷贝）
+
+m1_base_url:
+  type: str
+  default: http://127.0.0.1:18085
+  help: M1 的服务地址（端口 18085；18080 在本机被别的项目占用）
+
+# ── 装配动作：留空 ─────────────────────────────────────────────────────
+#
+# 刻意留空：装配是「人看着做」的事（见 docs/备用机装配步骤.md）。
+# 让 copier 偷偷执行命令 ⇒ 「拷贝返回 0」会被误读成「装好了」——
+# 那是最坏的一种绿。
+_tasks: []
