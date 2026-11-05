@@ -44,6 +44,21 @@ V2 侧只需要一条**自己的**事实流水（「这张派单在什么时候�
 
 **不传 `governor` / `governance_dir` ⇒ 行为与原来一字不差**（返回值键集、
 事实日志行数与字段、异常类型，全都不变）。
+
+**治理接进审批放行（TASK-015）**：`resolve_approval` 也多两个可选参数
+`governor` / `governance_dir`：
+
+1. **起手闸** —— `decision == "approve"` 且 `worker` 非空 且 `governor` 给了且
+   `can_start_run()` 为假 ⇒ 抛 `GovernanceBlocked`
+   （**必须在调 `client.resume_run` 之前** —— 治理关停时连 resume 都不该发，
+   run 的状态必须**仍然停在 `waiting_approval`**）；
+2. **墙钟** —— worker 真跑前后 `time.monotonic()` 计时 ⇒ `governor.tick_run(...)`
+   ⇒ 超限抛 `WallclockExceeded`（**原样透出**）；
+3. **用量** —— `governance_dir` 给了且 worker 报了 usage ⇒ `metrics.record_usage(...)`
+   （空 usage **不记**）。
+
+**不传 `governor` / `governance_dir` ⇒ `resolve_approval` 的行为与原来一字不差**
+（返回值键集、双库三条记录、异常类型，全都不变）。
 """
 
 from __future__ import annotations
@@ -669,6 +684,8 @@ def resolve_approval(
     card_id: int = DEFAULT_CARD_ID,
     dispatch_id: str | None = None,
     fact_log: Path | None = None,
+    governor: Governor | None = None,
+    governance_dir: Path | None = None,
 ) -> dict[str, Any]:
     """把**人工决定**接上去：调 M1 `resume` + 记双库 + （approve 时）跑 worker。
 
@@ -707,11 +724,46 @@ def resolve_approval(
     :param card_id: 卡片号（缺省 `1`）；写进 `answer` / `decided` 的 `card`。
     :param dispatch_id / fact_log: 给了就把 worker 那步也落进事实日志
         （缺省 ⇒ **不落**：本函数不知道 dispatch 上下文，宁可不猜）。
+    :param governor: 治理状态机（`v2.governance.state.Governor`）；
+        给了才做起跑闸与墙钟结算，**没给 ⇒ 一律不放行也不拦**（旧行为）。
+    :param governance_dir: 治理目录（用量账落在这里）；给了且 worker 报了 usage
+        ⇒ 记一条 `usage.jsonl`；**没给 ⇒ 不记**。
+
+    **治理三件事（TASK-015）**：
+
+    * **起手闸**：`decision == "approve"` 且 `worker` 非空 且 `governor` 给了且
+      `can_start_run()` 为假 ⇒ 抛 `GovernanceBlocked`
+      —— **抛在 `client.resume_run` 之前**：治理关停时连 resume 都不发，
+      run 的状态**仍然停在 `waiting_approval`**（不会被放行）。
+      `deny` 不跑 worker ⇒ **不设闸**（没有要开跑的东西）。
+    * **墙钟**：worker 真跑前后 `time.monotonic()` 计时 ⇒ `governor.tick_run(...)`
+      ⇒ 超限抛 `WallclockExceeded`（**原样透出，不吞**）。
+    * **用量**：`governance_dir` 给了且 worker 报了 usage ⇒ `metrics.record_usage(...)`
+      （空 usage **不记**，不造假数）。
+
+    **向后兼容**：两个参数**都没给** ⇒ 返回值键集、双库三条记录、异常类型
+    与原来**一字不差**（治理**不加任何返回键**）。
     """
     if decision not in CHOICE_INDEX:
         raise ValueError(
             f"decision 只能是 {' / '.join(CHOICE_INDEX)}，实际 {decision!r}"
         )
+
+    # ⓪ 起手闸（TASK-015）：**先问能不能跑**，再谈放行。
+    #
+    # 只有「approve + 有 worker」这条路真的要开跑 ⇒ 只有它才设闸。
+    # （deny 不跑 worker ⇒ 没东西要拦；没有 worker ⇒ 也不开跑。）
+    #
+    # **必须抛在 `client.resume_run` 之前** —— 治理关停时连 resume 都不该发：
+    # 一旦发了，M1 就把 run 推进到 `running` 了，闸门拦了个寂寞。
+    if decision == "approve" and worker is not None and governor is not None:
+        if not governor.can_start_run():
+            reason = _governance_block_reason(governor)
+            raise GovernanceBlocked(
+                f"治理闸门拦下了这次审批放行（run {run_id}）：{reason}。不许开跑。",
+                switch=_switch_value(governor),
+                deadman_ok=bool(governor.deadman_ok()),
+            )
 
     # ① M1 推进状态（失败原样透出）。
     snapshot = client.resume_run(run_id, decision)
@@ -750,7 +802,10 @@ def resolve_approval(
     if decision == "approve" and worker is not None:
         if prompt is None or not str(prompt).strip():
             raise ValueError("approve 之后要跑 worker 就必须有 prompt（不许编）")
+        # 墙钟计时：只量 worker 那段（与 `run_dispatch_guarded` 同一口径）。
+        started = time.monotonic()
         worker_result = worker(str(prompt))
+        elapsed_s = time.monotonic() - started
         worker_outcome = {
             "success": bool(worker_result.success),
             "reason_kind": worker_result.reason_kind,
@@ -773,6 +828,12 @@ def resolve_approval(
                 },
                 fields=WORKER_FACT_FIELDS,
             )
+
+        # 治理：用量先记（token 已经花掉了），墙钟后结算（超限原样透出）。
+        _record_usage_if_any(governance_dir, run_id, worker_result, at=_now_iso_utc())
+        if governor is not None:
+            # 超限 ⇒ WallclockExceeded **原样透出**（不许吞、不许改成别的异常）。
+            governor.tick_run(run_id, elapsed_s)
 
     # ⑤ 结论。
     return {

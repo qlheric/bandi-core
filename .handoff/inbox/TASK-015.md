@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-05 15:20 脑验收：323 绿；6 条逐条过；手在写回执前被误杀中断，脑侧代跑收尾，见 `TASK-014b-verdict.md`） |
 | _Boundary:_ | 只许改：`v2\chain.py`、`tests\integration\test_governance_approval.py`（新建）、`.handoff\outbox\RESULT-015.md` |
 | _Depends:_ | T6b-2（`2c4e705`，317 绿；`run_dispatch_guarded` 已接治理） |
 | 依据 | `T6b-2-verdict.md` §三.1「`resolve_approval` 侧尚未接治理，记为待补」 |
