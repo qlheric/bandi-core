@@ -50,7 +50,13 @@ class InboundMessage:
 
 @dataclass(frozen=True)
 class ApprovalClick:
-    """一次卡片按钮点击（`approved` 已由 `choice` 推出，**不代表已生效**）。"""
+    """一次卡片按钮点击（`approved` 已由 `choice` 推出，**不代表已生效**）。
+
+    **`run_id`**（TASK-022 §3.0）：真审批入口 `v2.chain.resolve_approval` 要的是
+    `run_id`（**不收 `card_id`**）⇒ 它必须跟着按钮一起回到点击回调里
+    ⇒ 发卡时写进按钮 `value`，点击时从 `value` 取。
+    **带缺省值 `""`** ⇒ 旧构造方式（不传 run_id）依然合法，不破坏既有行为。
+    """
 
     event_id: str
     open_id: str
@@ -58,6 +64,7 @@ class ApprovalClick:
     item_id: str
     choice: str
     approved: bool
+    run_id: str = ""
 
 
 def _default_due() -> str:
@@ -213,6 +220,9 @@ def parse_card_action_event(
     * `choice` 不在 `{"继续","取消"}` 内；
     * 缺 `card_id` / `item_id`；
     * `operator.operator_id.open_id` 与 `bot_open_id` 相同（机器人自己点的按钮）。
+
+    **`run_id`**（TASK-022 §3.0）：从按钮 `value` 里取（发卡时写进去的）。
+    缺了 ⇒ `""`（不报错 —— 旧卡片没这个键）。
     """
     if not isinstance(payload, Mapping):
         return None
@@ -251,6 +261,9 @@ def parse_card_action_event(
     if bot_open_id and open_id == bot_open_id:
         return None
 
+    run_id = value.get("run_id")
+    run_id = str(run_id) if isinstance(run_id, str) else ""
+
     return ApprovalClick(
         event_id=event_id,
         open_id=open_id,
@@ -258,6 +271,7 @@ def parse_card_action_event(
         item_id=item_id,
         choice=choice,
         approved=choice == CHOICE_CONTINUE,
+        run_id=run_id,
     )
 
 

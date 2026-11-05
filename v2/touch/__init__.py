@@ -5,8 +5,12 @@
 * `v2.touch.cards`  —— 飞书卡片 JSON 构造（**纯函数**，零网络）
 * `v2.touch.events` —— 飞书事件 → 派单/审批决定的**纯映射**（零网络）
 
-**T11a 只交付这两层**：纯逻辑 + 测试，不碰网络、不碰凭据。
-T11b 才接 API 与长连接（`feishu_api.py` / `ws.py` / `gateway.py`）。
+T11b 起还有传输层：
+
+* `v2.touch.feishu_api` —— 发送端（token 内存缓存 + 发消息，传输可注入）
+* `v2.touch.gateway`   —— 网关逻辑（鉴权 / 去重 / 派单 / 审批回传，全注入）
+* `v2.touch.config`    —— 配置与凭据解析（**不打印 secret**）
+* `v2.touch.ws`        —— 长连接（**唯一** import `lark_oapi` 的地方）
 
 红线（详见 `docs/feishu-touch.md`）：
   * **R1** 本层**不存 run 状态** —— 一切状态读 M1 `GET /runs/{id}`；
@@ -19,4 +23,4 @@ T11b 才接 API 与长连接（`feishu_api.py` / `ws.py` / `gateway.py`）。
 
 from __future__ import annotations
 
-__all__ = ["cards", "events"]
+__all__ = ["cards", "config", "events", "feishu_api", "gateway", "ws"]

@@ -22,6 +22,19 @@
 
 **去重表**：`config.dedupe_path`（JSONL，每行 `{"key":…}`），
 写入用**追加 + `os.fsync`**（防崩溃丢记录）；读的时候**坏行跳过**（不许因一行脏数据崩掉）。
+
+**T11b-2 的小改（只加不减，不改已验收行为）**
+
+真审批入口 `v2.chain.resolve_approval(decision, *, client, run_id, item_id, …)`
+**不收 `card_id`** —— 它要的是 `run_id`。而按钮点击回调只带 `value`
+（T11b-2 已把 `run_id` 写进按钮 `value`，见 `v2.touch.cards.build_approval_card`）。
+
+于是本模块多了一个**可选**注入点 `resolver_with_run_id`：
+
+* **不给**（缺省）⇒ 走老的 `resolver(card_id, item_id, approved)` **三参**路径 ——
+  **已验收行为一字不变**（T11b-1 的 19 条测试原样通过）；
+* **给了** ⇒ 走 `resolver_with_run_id(card_id, item_id, approved, run_id)` **四参**路径 ——
+  `run_id` 从 `click.run_id` 取（`ApprovalClick` 的新字段，缺省 `""`）。
 """
 
 from __future__ import annotations
@@ -65,6 +78,10 @@ class Gateway:
     :param runner: 建派单的函数 `(dispatch, event_id) -> dict`。
     :param resolver: 落地审批决定的函数 `(card_id, item_id, approved) -> dict`。
     :param config: 网关配置。
+    :param resolver_with_run_id: **可选**的审批落地函数
+        `(card_id, item_id, approved, run_id) -> dict`。
+        给了就走它（真审批需要 `run_id`）；**没给就走 `resolver` 三参路径**
+        （老行为，一字不变）。
     """
 
     def __init__(
@@ -74,11 +91,13 @@ class Gateway:
         runner: Callable[[dict, str], dict],
         resolver: Callable[[int, str, bool], dict],
         config: GatewayConfig,
+        resolver_with_run_id: Callable[[int, str, bool, str], dict] | None = None,
     ) -> None:
         self._api = api
         self._runner = runner
         self._resolver = resolver
         self._config = config
+        self._resolver_with_run_id = resolver_with_run_id
 
     # ── 对外属性 ──
     @property
@@ -157,7 +176,8 @@ class Gateway:
         """处理一次卡片点击 ⇒ **必须返回 toast dict**（真机：返回 None ⇒ 按钮转圈）。
 
         * 不在白名单 ⇒ `{"type":"error","content":"无权限"}`（**不调 resolver**）；
-        * 在白名单 ⇒ 调 `resolver(card_id, item_id, approved)`，
+        * 在白名单 ⇒ 调 `resolver(card_id, item_id, approved)`
+          （给了 `resolver_with_run_id` 就调它，多带 `run_id`），
           成功 ⇒ `{"type":"success","content":"已收到：继续/取消"}`；
           失败 ⇒ `{"type":"error","content":"失败原因"}`。
         """
@@ -166,7 +186,12 @@ class Gateway:
 
         choice = events.CHOICE_CONTINUE if click.approved else events.CHOICE_CANCEL
         try:
-            result = self._resolver(click.card_id, click.item_id, click.approved)
+            if self._resolver_with_run_id is not None:
+                result = self._resolver_with_run_id(
+                    click.card_id, click.item_id, click.approved, click.run_id
+                )
+            else:
+                result = self._resolver(click.card_id, click.item_id, click.approved)
         except Exception as exc:  # noqa: BLE001 - 点错了不许把网关搞崩
             return {"type": TOAST_ERROR, "content": f"失败：{exc}"}
 

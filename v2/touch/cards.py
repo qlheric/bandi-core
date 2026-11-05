@@ -148,7 +148,13 @@ def build_approval_card(
 
     **每个 option 一个 button**；`value` 是**对象**（飞书新版卡片回调
     `card.action.trigger` 的 SDK 模型要求 `value` 为 dict）
-    `{"action":"approval","card_id":…,"item_id":"…","choice":"…"}`。
+    `{"action":"approval","card_id":…,"item_id":"…","run_id":…,"choice":"…"}`。
+
+    **为什么 `value` 里带 `run_id`**（TASK-022 §3.0）：真审批入口
+    `v2.chain.resolve_approval(decision, *, client, run_id, item_id, …)`
+    **不收 `card_id` 作入参** —— 它要的是 `run_id`。
+    按钮点击回调只带 `value` ⇒ `run_id` 必须在**发卡时**就写进 `value`，
+    否则点了按钮也不知道该续哪个 run（卡片回调的上下文里没有 run_id）。
 
     按钮配色：取消类 ⇒ `danger`；其余第一个 ⇒ `primary`；再其余 ⇒ `default`。
     """
@@ -159,6 +165,7 @@ def build_approval_card(
             "action": ACTION_APPROVAL,
             "card_id": int(card_id),
             "item_id": str(item_id),
+            "run_id": str(run_id),
             "choice": label,
         }
         if _is_cancel_like(label):

@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成（代码层）**（2026-11-06 05:15 脑验收：432 绿；网关+M1 真在跑；长连接/出站/去重真机验过；入站判据转 T11b-3 引导期认领；两处越界已确认授权内） |
 | _Boundary:_ | 只许**新建/修改**：`v2\touch\ws.py`（新建）、`v2\touch\config.py`（新建）、`scripts\feishu_gateway.py`（新建）、`v2\touch\gateway.py`（**仅可小改**：把可注入点接到真实现，不改已验收行为）、`pyproject.toml`（加 `lark-oapi` 依赖）、`tests\unit\test_touch_config.py`（新建）、`.handoff\outbox\RESULT-022.md` |
 | _Depends:_ | T11b-1（`feishu_api.py`/`gateway.py` 逻辑，真机已验：长连接/收发/卡片/按钮全通） |
 | 依据 | `docs/feishu-touch.md` §3/§4；真机事实见 TASK-021 回执与本单 §5 |

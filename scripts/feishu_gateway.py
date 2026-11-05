@@ -1,0 +1,460 @@
+"""飞书网关 CLI —— 一条命令把网关跑起来。
+
+```bash
+python scripts/feishu_gateway.py start            # 常驻（长连接）
+python scripts/feishu_gateway.py send-test "hi"   # 给引导 chat 发一条文本（自检）
+python scripts/feishu_gateway.py show-owner       # 打印已记录的 first sender / allow 配置（不含 secret）
+```
+
+**`start` 干了什么**
+
+1. 读配置（凭据文件 + 环境变量 + 白名单文件）⇒ `FeishuConfig`；
+2. 构造 `FeishuApi`（发消息）、`M1Client`（真 HTTP，`stub=False`）、
+   `Gateway`（业务网关）；
+3. **真链**：`runner` = `run_dispatch_guarded(dispatch, dispatch_id=event_id, client=…, …)`；
+4. **真审批**：`resolver_with_run_id` = `resolve_approval(decision, *, client, run_id, item_id, …)`
+   —— `decision` 由 `approved` 推（`True` ⇒ `approve`）；
+5. 起长连接（`v2.touch.ws.run_long_connection`）⇒ 收消息、派单、回卡；
+6. 打印启动摘要（**不回显 secret**）；SIGINT 优雅退出。
+
+**入站闸（`admit_message`）** —— 在调网关**之前**跑：
+
+* **会话白名单** —— `allowed_chat_ids` 非空 ⇒ 只收名单内的；
+  为空 ⇒ **引导期**，只收 `var/feishu-bootstrap-chat.txt` 里那一个会话；
+* **首个发送者记录** —— 引导期第一条消息到达时，把发送者的**完整 open_id**
+  记到 `var/feishu-first-sender.json`（供老大确认后写进 `owner_open_ids` 锁死）。
+
+**红线**
+
+* **凭据只在内存** —— 不落盘、不打印（`repr` 也不含 secret）；
+* **去重表用绝对路径** —— `Path(__file__).resolve().parents[1] / "var" / …`
+  （相对路径会因为换 cwd 另起一张表 ⇒ 去重失效，RESULT-021 §6.3 已警告）；
+* **真链不吞异常** —— M1 报错原样透出，由 `Gateway` 兜住并回一句失败文本；
+* **Windows 终端是 GBK** —— 本模块的 `print` 走 **UTF-8 包装的 stdout**
+  （否则一个 `⇒` 就能让 CLI 崩掉 —— 2026-11-06 真机实测踩到）。
+
+**worker**：`--worker` 开关（默认**不跑**）。接 worker 需要 `dsh` 凭据与环境，
+留给 T11b-3。
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import logging
+import signal
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+#: 仓根（本文件在 `scripts/` 下 ⇒ 上一级就是仓根）。
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+#: 运行产物目录（**绝对路径** —— 见模块 docstring 的红线）。
+VAR_DIR = REPO_ROOT / "var"
+
+#: 凭据文件的缺省位置（与 `docs/feishu-touch.md` §5 一致）。
+DEFAULT_CREDENTIALS = Path(r"G:\DSH-Home\.credentials.yaml")
+
+#: 日志格式（简洁 + 中文）。
+LOG_FORMAT = "%(asctime)s %(levelname)-5s %(name)s：%(message)s"
+
+
+def _force_utf8_stdout() -> None:
+    """把 stdout/stderr 换成 **UTF-8**（Windows 终端默认 GBK ⇒ 汉字会崩）。
+
+    本机实测（2026-11-06）：`print("… ⇒ …")` 在 GBK 控制台上抛
+    `UnicodeEncodeError` ⇒ CLI 直接挂掉。
+    """
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is None:
+            continue
+        buffer = getattr(stream, "buffer", None)
+        if buffer is None:
+            continue
+        try:
+            setattr(
+                sys,
+                stream_name,
+                io.TextIOWrapper(buffer, encoding="utf-8", errors="replace", line_buffering=True),
+            )
+        except (ValueError, OSError):  # pragma: no cover - 极端环境兜底
+            pass
+
+
+def _setup_logging(level: str = "INFO") -> None:
+    """配好日志（**不打印凭据**）。"""
+    logging.basicConfig(
+        level=getattr(logging, str(level).upper(), logging.INFO),
+        format=LOG_FORMAT,
+    )
+
+
+def _ensure_repo_on_path() -> None:
+    """把仓根塞进 `sys.path`（直接 `python scripts/feishu_gateway.py` 时用）。"""
+    root = str(REPO_ROOT)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+
+
+def _load_config(args: argparse.Namespace) -> Any:
+    """读配置（凭据文件 / 白名单文件 / 环境变量）。"""
+    _ensure_repo_on_path()
+    from v2.touch.config import load_config_with_dir
+
+    return load_config_with_dir(
+        data_dir=VAR_DIR,
+        credentials=Path(args.credentials),
+        allow_file=Path(args.allow) if args.allow else None,
+    )
+
+
+def _build_api(config: Any) -> Any:
+    """构造 `FeishuApi`（发送端）。"""
+    _ensure_repo_on_path()
+    from v2.touch.feishu_api import FeishuApi
+
+    return FeishuApi(config.app_id, config.app_secret)
+
+
+def _build_m1_client(config: Any) -> Any:
+    """构造 M1 客户端（**真 HTTP** —— `stub=False`）。"""
+    _ensure_repo_on_path()
+    from v2.bridge.client import M1Client
+
+    return M1Client(config.m1_base_url, stub=False)
+
+
+def _build_governor(governance_dir: Path) -> Any:
+    """构造治理闸（**fail-closed** —— 没有心跳就不许开跑）。"""
+    _ensure_repo_on_path()
+    from v2.governance.state import Governor
+
+    return Governor(governance_dir)
+
+
+def _build_admit_hook(config: Any, logger: logging.Logger) -> Any:
+    """造**入站闸**：会话白名单 + 引导期记录首个发送者。
+
+    * 会话不在白名单 ⇒ 拒收（**不进门**，不占去重表）；
+    * 引导期第一条消息 ⇒ 记下发送者的完整 open_id（供老大确认后锁死）。
+
+    **注意**：鉴权（owner 白名单）是**网关层**的事（`Gateway.handle_message`）；
+    本闸只管**会话**（哪个群/单聊能收）。
+    """
+
+    def _admit(msg: Any) -> bool:
+        if not config.is_chat_allowed(msg.chat_id):
+            logger.info(
+                "会话不在白名单 ⇒ 拒收：chat_id=%s open_id=%s",
+                msg.chat_id,
+                msg.open_id,
+            )
+            return False
+        # 引导期 ⇒ 记下首个发送者（**只记第一回**）
+        try:
+            path = config.record_first_sender(
+                msg.open_id,
+                chat_id=msg.chat_id,
+                at=datetime.now().isoformat(timespec="seconds"),
+            )
+            if path.exists():
+                logger.info(
+                    "首个发送者已记录：%s（老大确认后写进 var/feishu-allow.json 的 owner_open_ids）",
+                    path,
+                )
+        except OSError as exc:
+            logger.warning("记首个发送者失败（不影响业务）：%s", exc)
+        return True
+
+    return _admit
+
+
+def _build_gateway(
+    *,
+    config: Any,
+    api: Any,
+    client: Any,
+    runner_worker: Any = None,
+    governance_dir: Path | None = None,
+) -> Any:
+    """把 `Gateway` 的三个注入点接到**真实现**上。
+
+    * `runner` —— `run_dispatch_guarded`（真链）；
+    * `resolver_with_run_id` —— `resolve_approval`（真审批）；
+    * `resolver` —— 保留三参版（**没有 run_id 上下文 ⇒ 明确报错**，
+      不许猜一个 run_id 去续跑）。
+    """
+    _ensure_repo_on_path()
+    from v2.approval.context import ContextStore
+    from v2.chain import resolve_approval, run_dispatch_guarded
+    from v2.touch.gateway import Gateway, GatewayConfig
+
+    context_store = ContextStore(config.data_dir / "context")
+    governor = _build_governor(governance_dir) if governance_dir else None
+
+    def _runner(dispatch: dict, event_id: str) -> dict:
+        """**真链**：起 run（可能命中审批闸 ⇒ 建 `waiting_approval` 的 run）。"""
+        return run_dispatch_guarded(
+            dispatch,
+            dispatch_id=event_id,
+            client=client,
+            fact_log=config.data_dir / "feishu-chain.jsonl",
+            worker=runner_worker,
+            context_store=context_store,
+            item_id=event_id,
+            governor=governor,
+            governance_dir=governance_dir,
+        )
+
+    def _resolver_with_run_id(
+        card_id: int,
+        item_id: str,
+        approved: bool,
+        run_id: str,
+    ) -> dict:
+        """**真审批**：`resolve_approval(decision, *, client, run_id, item_id, …)`。
+
+        **`run_id` 必须有** —— 没有它就不知道该续哪个 run ⇒ 明确报错，
+        **不许猜**（TASK-022 §3.0 的硬要求）。
+        """
+        if not run_id:
+            raise ValueError(
+                "审批没有 run_id：按钮 value 里没带 run_id"
+                "（卡片是旧版发的？请重发一张审批卡）"
+            )
+        decision = "approve" if approved else "deny"
+        return resolve_approval(
+            decision,
+            client=client,
+            run_id=run_id,
+            item_id=item_id,
+            context_store=context_store,
+            card_id=card_id,
+            governor=governor,
+            governance_dir=governance_dir,
+        )
+
+    def _resolver(card_id: int, item_id: str, approved: bool) -> dict:
+        """三参版 resolver —— **没有 run_id 上下文** ⇒ 明确报错（不猜）。"""
+        raise ValueError(
+            "三参 resolver 没有 run_id 上下文：请用 resolver_with_run_id"
+        )
+
+    gateway_config = GatewayConfig(
+        owner_open_ids=config.owner_open_ids,
+        dedupe_path=config.data_dir / "feishu-events.jsonl",
+    )
+    return Gateway(
+        api,
+        runner=_runner,
+        resolver=_resolver,
+        resolver_with_run_id=_resolver_with_run_id,
+        config=gateway_config,
+    )
+
+
+def _make_worker() -> Any:
+    """造 worker（`dsh headless` 真跑）—— **默认不装**（留给 T11b-3）。"""
+    _ensure_repo_on_path()
+    from v2.worker.headless import run_headless
+
+    def _worker(prompt: str) -> Any:
+        return run_headless(prompt)
+
+    return _worker
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    """`start` —— 起网关（常驻）。"""
+    _force_utf8_stdout()
+    _setup_logging(args.log_level)
+    _ensure_repo_on_path()
+    logger = logging.getLogger("feishu_gateway")
+
+    config = _load_config(args)
+    api = _build_api(config)
+    client = _build_m1_client(config)
+
+    worker = _make_worker() if args.worker else None
+    gateway = _build_gateway(
+        config=config,
+        api=api,
+        client=client,
+        runner_worker=worker,
+        governance_dir=VAR_DIR / "governance" if args.governor else None,
+    )
+
+    # ── 启动摘要（**不回显 secret**）──
+    from v2.touch.config import describe_config
+
+    summary = describe_config(config)
+    logger.info("── 启动摘要 ──")
+    logger.info("  app_id：%s", summary["app_id"])
+    logger.info("  app_secret：%s（已脱敏）", summary["app_secret"])
+    logger.info("  chat 白名单：%s", summary["allowed_chat_ids"] or "（空 ⇒ 引导期）")
+    logger.info("  owner 白名单：%s", summary["owner_open_ids"] or "（空 ⇒ 谁都发不了指令）")
+    logger.info("  引导会话：%s", summary["bootstrap_chat_id"] or "（未设）")
+    logger.info("  M1_BASE_URL：%s", summary["m1_base_url"])
+    logger.info("  数据目录：%s", summary["data_dir"])
+    logger.info("  worker：%s", "开（dsh headless）" if worker else "关（只建 run + 回确认卡）")
+    logger.info("  治理闸：%s", "开" if args.governor else "关")
+
+    if not config.owner_open_ids:
+        logger.warning(
+            "owner 白名单是空的 ⇒ 任何人的消息都会被「无权限」挡住。"
+            "引导期第一条消息会把发送者的 open_id 记到 %s，老大确认后填进 "
+            "var/feishu-allow.json 的 owner_open_ids 即可。",
+            config.first_sender_path,
+        )
+
+    # ── SIGINT 优雅退出 ──
+    from v2.touch.ws import run_long_connection
+
+    def _on_sigint(signum: int, frame: Any) -> None:
+        logger.info("收到 SIGINT ⇒ 退出（SIGTERM 同理）")
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, _on_sigint)
+    try:
+        signal.signal(signal.SIGTERM, _on_sigint)
+    except (AttributeError, ValueError):
+        # Windows 上 SIGTERM 可能不可用 ⇒ 不许因此起不来。
+        pass
+
+    logger.info("起长连接…")
+    try:
+        run_long_connection(
+            config=config,
+            gateway=gateway,
+            log_level=args.log_level,
+            admit_message=_build_admit_hook(config, logger),
+        )
+    except KeyboardInterrupt:
+        logger.info("已退出。")
+        return 0
+    except Exception as exc:  # noqa: BLE001 - 起连接失败要说得清
+        logger.error("长连接起不来：%s: %s", type(exc).__name__, exc)
+        return 1
+    return 0
+
+
+def cmd_send_test(args: argparse.Namespace) -> int:
+    """`send-test` —— 给引导会话发一条文本（自检出站）。"""
+    _force_utf8_stdout()
+    _setup_logging(args.log_level)
+    _ensure_repo_on_path()
+    logger = logging.getLogger("feishu_gateway")
+
+    config = _load_config(args)
+    api = _build_api(config)
+
+    chat_id = args.chat_id or config.bootstrap_chat_id
+    if not chat_id:
+        logger.error(
+            "不知道发给哪个会话：没有 %s 文件，也没给 --chat-id",
+            "var/feishu-bootstrap-chat.txt",
+        )
+        return 1
+
+    text = args.text or "（自检）网关已上线。"
+    try:
+        message_id = api.send_text(chat_id, text)
+    except Exception as exc:  # noqa: BLE001 - 自检失败要说清
+        logger.error("发送失败：%s: %s", type(exc).__name__, exc)
+        return 1
+    logger.info("已发给 %s：message_id=%s", chat_id, message_id)
+    return 0
+
+
+def cmd_show_owner(args: argparse.Namespace) -> int:
+    """`show-owner` —— 打印 first sender / 白名单（**不含 secret**）。"""
+    _force_utf8_stdout()
+    _setup_logging(args.log_level)
+    _ensure_repo_on_path()
+
+    config = _load_config(args)
+    from v2.touch.config import describe_config
+
+    summary = describe_config(config)
+
+    print("── 白名单配置（不含 secret）──")
+    print(f"  app_id：{summary['app_id']}")
+    print(f"  app_secret：{summary['app_secret']}（已脱敏）")
+    print(f"  owner_open_ids：{summary['owner_open_ids'] or '（空）'}")
+    print(f"  allowed_chat_ids：{summary['allowed_chat_ids'] or '（空 ⇒ 引导期）'}")
+    print(f"  引导会话：{summary['bootstrap_chat_id'] or '（未设）'}")
+    print(f"  M1_BASE_URL：{summary['m1_base_url']}")
+    print(f"  数据目录：{summary['data_dir']}")
+
+    first_sender = config.first_sender_path
+    print("── 首个发送者记录 ──")
+    if first_sender.exists():
+        print(f"  文件：{first_sender}")
+        print(f"  内容：{first_sender.read_text(encoding='utf-8').strip()}")
+        print("  ⇒ 老大确认后，把它写进 var/feishu-allow.json 的 owner_open_ids 里锁死。")
+    else:
+        print(f"  还没有记录（文件 {first_sender} 不存在）")
+        print("  ⇒ 引导期第一条消息到达后会自动记录。")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """造参数解析器。"""
+    parser = argparse.ArgumentParser(
+        prog="feishu_gateway.py",
+        description="飞书网关：收消息 ⇒ 派单 ⇒ 回卡；点按钮 ⇒ 落地审批",
+    )
+    parser.add_argument(
+        "--credentials",
+        default=str(DEFAULT_CREDENTIALS),
+        help=f"凭据文件（缺省 {DEFAULT_CREDENTIALS}）",
+    )
+    parser.add_argument(
+        "--allow",
+        default="",
+        help="白名单文件（缺省 <仓根>/var/feishu-allow.json）",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        help="日志级别（INFO / DEBUG / …）",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_start = sub.add_parser("start", help="起网关（常驻，长连接）")
+    p_start.add_argument(
+        "--worker",
+        action="store_true",
+        help="顺带跑 worker（dsh headless）—— 需要凭据环境；默认不跑",
+    )
+    p_start.add_argument(
+        "--governor",
+        action="store_true",
+        help="接治理闸（fail-closed）—— 默认不接",
+    )
+    p_start.set_defaults(func=cmd_start)
+
+    p_send = sub.add_parser("send-test", help="给引导会话发一条文本（自检）")
+    p_send.add_argument("text", nargs="?", default="", help="要发的文本")
+    p_send.add_argument("--chat-id", default="", help="目标会话 id（缺省用引导会话）")
+    p_send.set_defaults(func=cmd_send_test)
+
+    p_show = sub.add_parser("show-owner", help="打印 first sender / 白名单")
+    p_show.set_defaults(func=cmd_show_owner)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """入口。"""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
