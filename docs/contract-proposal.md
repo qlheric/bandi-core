@@ -1,8 +1,10 @@
-# 提案：Agent Run 语义契约 v0.1（M1 run semantics contract）
+# 提案：Agent Run 语义契约 v0.2（M1 run semantics contract）
 
-> **状态（2026-11-05）**：**已发布到公开仓**，等待至少 2 位独立实现者/维护者的技术回应。
+> **状态（2026-11-06 20:20）**：**v0.2 已发布**，等待至少 2 位独立实现者/维护者的技术回应。
 > - 公开仓：https://github.com/qlheric/agent-run-semantics-contract（含契约件 + Python 参考校验器 + CI，CI 已绿）
 > - 回应入口：https://github.com/qlheric/agent-run-semantics-contract/issues/1
+> - **对外主动征询（v0.2 新增）**：A2A 官方 Discussions 已发 scope 问题 —— https://github.com/a2aproject/A2A/discussions/2429
+> - **v0.2 关键变化**：新增「Related work & differences」——正面对比 A2A v1.0.0、MCP Tasks 扩展（`2026-07-28`）、OTel GenAI 语义约定、以及 "ambiguous outcomes" 技术笔记（Oswald/Once，DOI [10.5281/zenodo.22969881](https://doi.org/10.5281/zenodo.22969881)），**承认重叠**并把问题改成「该做 A2A profile / MCP extension，还是独立 schema？」；另加「10 分钟审阅路径」。
 > - 同步入口：`scripts/sync_public_contract.ps1`（契约件/校验器单源同步；PROPOSAL.md 为公开仓自有文风，人工维护）
 >
 > 本文是**内部工作稿**（含内部路径与验收口径）；对外版以公开仓 `PROPOSAL.md` 为准，两者口径必须一致。
