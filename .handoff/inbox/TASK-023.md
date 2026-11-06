@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | **已完成**（2026-11-06 05:50 脑验收：462 绿；网关以新代码 05:45:14 真机起服、引导会话已识别；入站真机判据待老大发消息） |
+| 状态 | **已完成（真机全过）**（2026-11-06 08:50：老板飞书两句话 → 认领 open_id `ou_e0aa1377…` → run `run_adf26322` 真建 → 白名单锁定 → 网关重启生效 → 第二句 `run_0e4ba345` 真建 + 接单卡真回到飞书） |
 | _Boundary:_ | 只许改：`v2\touch\gateway.py`、`v2\touch\config.py`、`scripts\feishu_allow.py`、`tests\unit\test_touch_config.py`、`tests\unit\test_touch_gateway.py`、`.handoff\outbox\RESULT-023.md` |
 | _Depends:_ | T11b-2（432 绿；网关与 M1 真在跑）；`T11b-2-verdict.md` 的两处拍板 |
 | 依据 | T11b-2 实测：`owner_open_ids` 空 ⇒ 一切入站「无权限」；但老板第一次发消息不该被拒 |
