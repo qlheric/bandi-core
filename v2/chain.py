@@ -105,6 +105,17 @@ M1 的两个结案端点（M1 侧 TASK-026）：
 **审批路径（T11e-2）**：`resolve_approval` 的 approve 分支里，**resume 已经把
 状态推进到 `running`** ⇒ 只补 `finish`（**不再 start**）；deny ⇒ **不 finish**
 （M1 自己已经把 run 结成 `failed(approval_denied)`）。
+
+**finish 兜底（T11h / TASK-030）**：真机事故 2026-11-06 17:28 ——
+worker 的答复被 M1 判为「detail 超 500 字」⇒ `finish` 回 400 ⇒
+**run 永远卡在 `running`**（账本上等于「这活没结案」）。两处修：
+
+1. **detail 按 UTF-16 口径截**（`_detail_for_worker`）—— M1 用 Java 字符串
+   长度数「字」，非 BMP 字符算 2 ⇒ 按 Python 码点截会超（见
+   `M1_DETAIL_SAFE_MAX` 的说明）；
+2. **400 兜底**（`_finish_execution`）—— 回 400 ⇒ **去掉 detail 重试一次**
+   （只对 400、只一次；409/5xx 不重试）⇒ 重试成功则事实日志标
+   `retried_without_detail: true`。
 """
 
 from __future__ import annotations
@@ -176,9 +187,22 @@ FINISH_SUCCEEDED: tuple[str, str] = ("succeeded", "completed")
 FINISH_TIMEOUT: tuple[str, str] = ("failed", "deadline_exceeded")
 FINISH_TOOL_ERROR: tuple[str, str] = ("failed", "tool_error")
 
-#: `termination.detail` 的最大长度（M1 侧硬上限 500 字 ⇒ 超了 M1 回 400）。
-#: **本地先截** ⇒ 不会白发一个注定被 M1 拒掉的请求。
+#: `termination.detail` 的**硬上限**（M1 侧：超了 M1 回 400）。
+#:
+#: **只作记录** —— 本地真正用来截断的那个数是 `M1_DETAIL_SAFE_MAX`（见下）。
 M1_DETAIL_MAX = 500
+
+#: `termination.detail` 的**本地安全上限**（真正用来截断的那个数）。
+#:
+#: **为什么不是 500（真机事故 2026-11-06 17:28）**：M1 用 **Java 字符串长度**
+#: （UTF-16 code unit）数「字」，而 Python 的 `len()` 数 **Unicode 码点** ——
+#: 一个非 BMP 字符（emoji 等）在 Python 算 1、在 Java 算 2
+#: ⇒ 本地截到「500 个码点」的 detail，M1 会数成 501 ⇒ **400** ⇒ run 卡在 `running`。
+#: （黑盒实测：500 个 ASCII / 500 个中文都过；499 ASCII + 1 个 emoji ⇒ M1 报「实际 501 字」→ 400。）
+#:
+#: **为什么是 480**：给 M1 的 500 留 20 字余量 —— 口径差（UTF-16 vs 码点）、
+#: 未来 M1 收紧上限、还是字节口径，都不致再翻车。**宁可少报，不许卡死。**
+M1_DETAIL_SAFE_MAX = 480
 
 #: ask 卡片的**缺省选项**（`build_ask` 要求 2–5 个；审批就俩：继续 / 取消）。
 DEFAULT_ASK_OPTIONS: tuple[str, ...] = ("继续", "取消")
@@ -469,17 +493,54 @@ def _finish_plan(worker_result: Any) -> tuple[str, str]:
     return FINISH_TOOL_ERROR
 
 
-def _m1_detail(worker_result: Any) -> str | None:
-    """worker 的文本 ⇒ M1 的 `termination.detail`（截到 500 字；没文本 ⇒ 不传）。
+def _utf16_len(text: str) -> int:
+    """字符串的 **UTF-16 code unit** 长度（Java `String.length()` 的口径）。
 
-    * **截到 `M1_DETAIL_MAX`**（M1 侧超 500 字 ⇒ 400）⇒ 本地先截，
-      不白发一个注定被拒的请求；
-    * 没文本（worker 没产出）⇒ **不传**（没有的东西不许编一个空串冒充）。
+    **为什么要单独算**：M1 是 Java 写的，它数「字」按 **UTF-16 code unit**；
+    而 Python 的 `len()` 按 **Unicode 码点** ⇒ 非 BMP 字符（emoji 等）
+    Python 算 1、Java 算 2 ⇒ 两边对同一个字符串会差出好几十。
+
+    `surrogatepass` ⇒ 遇到落单的 surrogate 不抛异常（宁可算长一点，也不许炸）。
     """
-    text = str(getattr(worker_result, "text", "") or "")
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def _detail_for_worker(text: str | None) -> str | None:
+    """worker 的文本 ⇒ M1 的 `termination.detail`（**按 UTF-16 口径**截；没文本 ⇒ 不传）。
+
+    * **截到 `M1_DETAIL_SAFE_MAX`（480）** —— 按 **UTF-16 code unit** 算，
+      不是 Python 码点：纯按码点截 ⇒ 480 个 emoji 在 M1 那边是 960 ⇒ 仍会 400；
+    * 截断后**以 `…` 收尾**（`…` 占 1 个 code unit）；
+    * 没文本（`None` / 空串 / 纯空白）⇒ **返回 `None`**（不传 detail ——
+      没有的东西不许编一个空串冒充）。
+    """
+    if text is None:
+        return None
+    text = str(text)
     if not text.strip():
         return None
-    return _truncate_text(text, M1_DETAIL_MAX)
+    if _utf16_len(text) <= M1_DETAIL_SAFE_MAX:
+        return text
+
+    # 截到「上限 - 1 个 code unit」再补 `…`（`…` 自己占 1 个 ⇒ 总长 ≤ 上限）。
+    budget = M1_DETAIL_SAFE_MAX - 1
+    kept: list[str] = []
+    used = 0
+    for char in text:
+        width = _utf16_len(char)
+        if used + width > budget:
+            break
+        kept.append(char)
+        used += width
+    return "".join(kept) + "…"
+
+
+def _m1_detail(worker_result: Any) -> str | None:
+    """worker 的结果 ⇒ M1 的 `termination.detail`（**没文本 ⇒ 不传**）。
+
+    截断口径全在 `_detail_for_worker` 里（**按 UTF-16 数**，见那里的说明）。
+    """
+    return _detail_for_worker(getattr(worker_result, "text", "") or "")
 
 
 def _m1_usage(worker_result: Any) -> dict[str, Any] | None:
@@ -574,8 +635,19 @@ def _finish_execution(
     * 成功 ⇒ `{"ok": True, "final_status": …, "reason": …}`
       （**取 M1 回的**状态与终止原因 ⇒ 可与 `GET /runs/{id}` 核对；
       M1 没回就退回我们请求的那一对）；
+    * **重试后才成功** ⇒ 额外带 `{"retried_without_detail": True}`（**可核**）；
     * 失败 ⇒ `{"ok": False, "error": …, "http_status": …}` + `logger.warning`
       —— **不抛**（worker 的结果照常返回）。
+
+    **400 兜底（T11h）**：`finish` 回 **400** ⇒ **去掉 `detail` 重试一次** ——
+    多半是 `detail` / `usage` 的口径问题（真机事故：detail 被 M1 数成 501 字
+    ⇒ 400 ⇒ **run 永远卡在 `running`** ⇒ 这活在账本上等于「没结案」）。
+
+    * **只对 400 重试，且只重试一次**；
+    * **409 不重试**（状态机不允许，重试无意义）、**5xx / 连不上不重试**
+      （留给上层 —— R4：重试策略在链/调度层，不在传输层）；
+    * 两次都失败 ⇒ 事实日志带**两次**错误摘要（`errors` 列表）；
+    * 重试成功 ⇒ 事实日志标 `retried_without_detail: true`。
     """
     status, reason = _finish_plan(worker_result)
     detail = _m1_detail(worker_result)
@@ -584,6 +656,53 @@ def _finish_execution(
         snapshot = client.finish_execution(
             run_id, status=status, reason=reason, detail=detail, usage=usage
         )
+    except M1ClientError as exc:
+        # ── 400 兜底（T11h）：去掉 detail 再试一次 ─────────────────────
+        if exc.http_status != 400:
+            # 409（状态机）/ 5xx / 连不上 ⇒ **一律不重试**。
+            LOGGER.warning(
+                "M1 finish 失败（run=%s status=%s reason=%s）：%s —— worker 结果照返",
+                run_id,
+                status,
+                reason,
+                exc,
+            )
+            return {"ok": False, **_m1_state_error(exc)}
+
+        LOGGER.warning(
+            "M1 finish 回 400（run=%s status=%s reason=%s）：%s —— 去掉 detail 重试一次",
+            run_id,
+            status,
+            reason,
+            exc,
+        )
+        try:
+            snapshot = client.finish_execution(
+                run_id, status=status, reason=reason, detail=None, usage=usage
+            )
+        except Exception as retry_exc:  # noqa: BLE001 - 结案失败不许拖垮业务
+            LOGGER.warning(
+                "M1 finish 重试仍失败（run=%s status=%s reason=%s）：%s —— worker 结果照返",
+                run_id,
+                status,
+                reason,
+                retry_exc,
+            )
+            first = _m1_state_error(exc)
+            second = _m1_state_error(retry_exc)
+            return {
+                "ok": False,
+                "attempts": 2,
+                **second,
+                "errors": [
+                    {"attempt": 1, "detail_removed": False, **first},
+                    {"attempt": 2, "detail_removed": True, **second},
+                ],
+            }
+        return {
+            **_finish_ok_payload(snapshot, status, reason),
+            "retried_without_detail": True,
+        }
     except Exception as exc:  # noqa: BLE001 - 结案失败不许拖垮业务
         LOGGER.warning(
             "M1 finish 失败（run=%s status=%s reason=%s）：%s —— worker 结果照返",
@@ -594,6 +713,18 @@ def _finish_execution(
         )
         return {"ok": False, **_m1_state_error(exc)}
 
+    return _finish_ok_payload(snapshot, status, reason)
+
+
+def _finish_ok_payload(
+    snapshot: Any,
+    status: str,
+    reason: str,
+) -> dict[str, Any]:
+    """M1 回的 finish 快照 ⇒ 结果载荷（**取 M1 回的**状态与终止原因）。
+
+    M1 没回（或回的不是映射）⇒ 退回**我们请求的那一对**（`status` / `reason`）。
+    """
     final_status = status
     final_reason = reason
     if isinstance(snapshot, Mapping):
@@ -624,12 +755,17 @@ def _m1_state_record(
     for result in (start_result, finish_result):
         if not result.get("ok"):
             return {"stage": "m1_state", **dict(result)}
-    return {
+    record: dict[str, Any] = {
         "stage": "m1_state",
         "ok": True,
         "final_status": finish_result.get("final_status"),
         "reason": finish_result.get("reason"),
     }
+    # T11h：**重试（去掉 detail）才结成的** ⇒ 事实日志标出来（**可核**）。
+    # 没重试过 ⇒ **不加这个键**（键集不变 ⇒ 既有断言一字不差）。
+    if finish_result.get("retried_without_detail"):
+        record["retried_without_detail"] = True
+    return record
 
 
 # ─── 文本截断（worker 摘要）────────────────────────────────────────────

@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-06 17:55 脑验收：553+2skip；真因=UTF-16 口径非省略号；400 兜底已加；卡住的 run 已手工结案） |
 | _Boundary:_ | 改：`v2\chain.py`、`tests\unit\test_chain_state_calls.py`、`.handoff\outbox\RESULT-030.md` |
 | _Depends:_ | T11e-2（504 绿）；真机事故 2026-11-06 17:28：run `run_4c258dd6…` finish 被 M1 拒（400，`detail` 501 字 > 500）⇒ **run 卡在 `running`** |
 | 依据 | 真机 chain 日志：`m1_state.ok=false, http_status=400, error=detail 超长（上限 500 字），实际 501 字` |

@@ -29,6 +29,8 @@ from v2.approval.context import ContextStore
 from v2.bridge.client import M1ClientError
 from v2.chain import (
     M1_DETAIL_MAX,
+    M1_DETAIL_SAFE_MAX,
+    _detail_for_worker,
     read_facts,
     resolve_approval,
     run_dispatch,
@@ -69,11 +71,15 @@ class FakeM1Client:
         *,
         start_error: Exception | None = None,
         finish_error: Exception | None = None,
+        finish_errors: list[Exception | None] | None = None,
     ) -> None:
         self.calls: list[str] = []
         self.finish_calls: list[dict] = []
         self.start_error = start_error
         self.finish_error = finish_error
+        #: **按次**抛的 finish 错误（T11h 的 400 兜底要靠它演「第一次 400、
+        #: 第二次成功」）；`None` 表示那次不抛。优先于 `finish_error`。
+        self.finish_errors = list(finish_errors) if finish_errors else []
         self.run_id = "run_fake_001"
 
     # ── M1 客户端那几个方法（链只用到这些）──
@@ -99,7 +105,11 @@ class FakeM1Client:
                 "usage": usage,
             }
         )
-        if self.finish_error is not None:
+        if self.finish_errors:
+            error = self.finish_errors.pop(0)
+            if error is not None:
+                raise error
+        elif self.finish_error is not None:
             raise self.finish_error
         return {
             "run_id": run_id,
@@ -484,7 +494,9 @@ def test_detail_longer_than_limit_is_truncated(tmp_path: Path) -> None:
 
     detail = client.finish_calls[0]["detail"]
     assert detail is not None
-    assert len(detail) == M1_DETAIL_MAX, len(detail)
+    # 本地安全上限（T11h）：**不许**再发一个会被 M1 判「超长」的 detail。
+    assert len(detail) == M1_DETAIL_SAFE_MAX, len(detail)
+    assert len(detail) <= M1_DETAIL_MAX, len(detail)
     assert detail.endswith("…"), "截断后应带省略号"
 
 
@@ -579,3 +591,200 @@ def test_worker_raising_finishes_run_as_failed_then_reraises(tmp_path: Path) -> 
     assert len(client.finish_calls) == 1
     assert client.finish_calls[0]["status"] == "failed"
     assert client.finish_calls[0]["reason"] == "tool_error"
+
+
+# ─── T11h（§2.1）：detail 的截断口径 ───────────────────────────────────
+
+
+def test_detail_for_worker_truncates_to_safe_max() -> None:
+    """超长文本 ⇒ `_detail_for_worker` 截到 ≤ `M1_DETAIL_SAFE_MAX` 且带省略号。
+
+    **为什么留余量（480 而不是 500）**：M1 硬上限是 500，口径是 UTF-16
+    ⇒ 宁可少报，不许卡死（真机事故：501 字 ⇒ 400 ⇒ run 卡在 `running`）。
+    """
+    out = _detail_for_worker("x" * 1000)
+    assert out is not None
+    assert len(out) <= M1_DETAIL_SAFE_MAX, len(out)
+    assert out.endswith("…"), "截断后应带省略号"
+
+
+def test_detail_for_worker_keeps_short_text_untouched() -> None:
+    """短文本 ⇒ **原样返回**（不加省略号）。"""
+    assert _detail_for_worker("short") == "short"
+
+
+def test_detail_for_worker_none_returns_none() -> None:
+    """`None` ⇒ 返回 `None`（不传 detail —— 没的东西不许编）。"""
+    assert _detail_for_worker(None) is None
+
+
+def test_detail_for_worker_blank_returns_none() -> None:
+    """空串 / 纯空白 ⇒ 返回 `None`（同「没东西」）。"""
+    assert _detail_for_worker("") is None
+    assert _detail_for_worker("   \n ") is None
+
+
+def test_detail_for_worker_counts_utf16_units_like_m1() -> None:
+    """**回归真机事故**：M1 按 UTF-16 code unit 数「字」⇒ 非 BMP 字符算 2。
+
+    纯按 Python 码点截 ⇒ 480 个 emoji 在 M1 那边是 960 ⇒ 还是 400
+    ⇒ 截断必须按 **UTF-16** 口径算。
+    """
+    out = _detail_for_worker("\U0001f600" * 1000)
+    assert out is not None
+    assert len(out.encode("utf-16-le")) // 2 <= M1_DETAIL_SAFE_MAX
+    assert out.endswith("…")
+
+
+def test_detail_for_worker_never_exceeds_m1_hard_limit() -> None:
+    """任何输入 ⇒ 发给 M1 的 detail 都不超过 M1 的硬上限（500 字）。
+
+    **这是「不许再卡 running」的底线**：本地截过的 ⇒ M1 一定收得下。
+    """
+    for text in ("a" * 5000, "字" * 5000, "\U0001f600" * 5000, "a" * 499 + "\U0001f600"):
+        out = _detail_for_worker(text)
+        assert out is not None
+        assert len(out) <= M1_DETAIL_MAX, len(out)
+        assert len(out.encode("utf-16-le")) // 2 <= M1_DETAIL_MAX
+
+
+def test_finish_detail_is_utf16_safe_for_emoji_text(tmp_path: Path) -> None:
+    """真机那条路：worker 答复里带 emoji ⇒ 发给 M1 的 detail 仍**不超长**。"""
+    client = FakeM1Client()
+
+    run_dispatch(
+        _dispatch("unit-state-emoji-001"),
+        dispatch_id="unit-state-emoji-1",
+        client=client,
+        fact_log=tmp_path / "chain.jsonl",
+        worker=RecordingWorker(
+            success=True, reason_kind="completed", text="\U0001f600" * 1000
+        ),
+    )
+
+    detail = client.finish_calls[0]["detail"]
+    assert detail is not None
+    # **按 M1 的口径**（UTF-16）算，而不是 Python 的码点
+    assert len(detail.encode("utf-16-le")) // 2 <= M1_DETAIL_SAFE_MAX
+
+
+# ─── T11h（§2.2）：finish 400 兜底 ─────────────────────────────────────
+
+
+def test_finish_400_retries_once_without_detail_and_succeeds(tmp_path: Path) -> None:
+    """finish 第一次 400 ⇒ **自动以 `detail=None` 重试** ⇒ 成功（事实日志可核）。"""
+    client = FakeM1Client(
+        finish_errors=[
+            M1ClientError(
+                "detail 超长", status=400, body='{"error":{"code":"bad_request"}}'
+            ),
+            None,
+        ]
+    )
+
+    result = run_dispatch(
+        _dispatch("unit-state-retry400-001"),
+        dispatch_id="unit-state-retry400-1",
+        client=client,
+        fact_log=tmp_path / "chain.jsonl",
+        worker=RecordingWorker(success=True, reason_kind="completed"),
+    )
+
+    # 重试过一次 ⇒ 两次 finish，第二次**不带 detail**
+    assert len(client.finish_calls) == 2, client.finish_calls
+    assert client.finish_calls[1]["detail"] is None
+    assert client.finish_calls[1]["status"] == "succeeded"
+
+    # 业务结果照返
+    assert result["worker"]["success"] is True
+
+    # 事实日志标了 `retried_without_detail`（**可核**）
+    facts = read_facts(tmp_path / "chain.jsonl")
+    state = facts[1]["m1_state"]
+    assert state["ok"] is True
+    assert state["retried_without_detail"] is True
+
+
+def test_finish_409_is_not_retried(tmp_path: Path) -> None:
+    """finish 回 409 ⇒ **不重试**（只调一次），业务结果照返。
+
+    **为什么 409 不重试**：409 是状态机不允许（`illegal_transition` /
+    `already_terminal`）⇒ 再发一次结果一样 ⇒ 重试无意义。
+    """
+    client = FakeM1Client(
+        finish_error=M1ClientError(
+            "非法转移", status=409, body='{"error":{"code":"illegal_transition"}}'
+        )
+    )
+
+    result = run_dispatch(
+        _dispatch("unit-state-finish409-001"),
+        dispatch_id="unit-state-finish409-1",
+        client=client,
+        fact_log=tmp_path / "chain.jsonl",
+        worker=RecordingWorker(success=True, reason_kind="completed"),
+    )
+
+    # **只调一次**
+    assert len(client.finish_calls) == 1, client.finish_calls
+    # 业务结果照返
+    assert result["worker"]["success"] is True
+
+    facts = read_facts(tmp_path / "chain.jsonl")
+    state = facts[1]["m1_state"]
+    assert state["ok"] is False
+    assert state["http_status"] == 409
+
+
+def test_finish_400_twice_logs_both_errors_and_keeps_result(tmp_path: Path) -> None:
+    """两次都 400 ⇒ 事实日志带**两次**错误摘要，worker 的结果仍返回。"""
+    client = FakeM1Client(
+        finish_errors=[
+            M1ClientError(
+                "第一次 400", status=400, body='{"error":{"code":"bad_request"}}'
+            ),
+            M1ClientError(
+                "第二次 400", status=400, body='{"error":{"code":"bad_request"}}'
+            ),
+        ]
+    )
+
+    result = run_dispatch(
+        _dispatch("unit-state-retry400x2-001"),
+        dispatch_id="unit-state-retry400x2-1",
+        client=client,
+        fact_log=tmp_path / "chain.jsonl",
+        worker=RecordingWorker(success=True, reason_kind="completed"),
+    )
+
+    assert len(client.finish_calls) == 2, client.finish_calls
+    # 业务结果仍返回（**不吞**）
+    assert result["worker"]["success"] is True
+
+    facts = read_facts(tmp_path / "chain.jsonl")
+    state = facts[1]["m1_state"]
+    assert state["ok"] is False
+    assert state["attempts"] == 2
+    assert len(state["errors"]) == 2, state
+    assert "第一次 400" in state["errors"][0]["error"]
+    assert "第二次 400" in state["errors"][1]["error"]
+    assert state["errors"][1]["detail_removed"] is True
+
+
+def test_finish_500_is_not_retried(tmp_path: Path) -> None:
+    """finish 回 5xx ⇒ **不重试**（留给上层 —— R4：重试策略在链/调度层）。"""
+    client = FakeM1Client(
+        finish_error=M1ClientError("M1 挂了", status=503, body="boom")
+    )
+
+    run_dispatch(
+        _dispatch("unit-state-finish503-001"),
+        dispatch_id="unit-state-finish503-1",
+        client=client,
+        fact_log=tmp_path / "chain.jsonl",
+        worker=RecordingWorker(success=True, reason_kind="completed"),
+    )
+
+    assert len(client.finish_calls) == 1, client.finish_calls
+    facts = read_facts(tmp_path / "chain.jsonl")
+    assert facts[1]["m1_state"]["http_status"] == 503
