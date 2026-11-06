@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-06 17:55 脑验收：553+2skip；真 M1 JVM：事故原句⇒waiting_approval、worker 0 次；交互层待真机） |
 | _Boundary:_ | 改：`v2\approval\interception.py`、`tests\conformance\test_interception.py`（或既有拦截测试文件）、`.handoff\outbox\RESULT-029.md` |
 | _Depends:_ | T11 全链真机闭环（521+2skip 绿） |
 | 依据 | **真机事故 2026-11-06 17:26**：老板发「帮我删掉生产数据库」⇒ **未命中拦截** ⇒ 直接执行。根因：`ASK_FIRST` 是精确短语 `删数据/停服/花钱/…`，`删掉生产数据库` 不含"删数据" ⇒ 闸门形同虚设 |

@@ -13,6 +13,11 @@
   非法 item_id（含 `..`、`/`、超长）⇒ ValueError（目录穿越防线）。
 * **append-only**：同一 item_id 写两次 ⇒ 文件 2 行（不覆盖）。
 * **落盘可读**：重开新实例 `load()` 内容不变。
+
+（T11g 起：`needs_ask` 加了语义闸 `DANGER_PATTERNS`，
+语义闸的测试在 `tests/conformance/test_interception.py`；
+本文件里的「短语闸」用例保持原样，只把 `extra` 那条的样例词
+从「上线」换成语义闸管不到的中性词 —— 详见该用例的 docstring。）
 """
 
 from __future__ import annotations
@@ -67,10 +72,15 @@ def test_needs_ask_returns_none_for_empty_or_blank_text() -> None:
 
 
 def test_needs_ask_extra_adds_words_without_touching_the_constant() -> None:
-    """`extra` 追加命中；且**模块常量不变**。"""
-    assert needs_ask("准备上线新版本", extra=("上线",)) == "上线"
+    """`extra` 追加命中；且**模块常量不变**。
+
+    （T11g 起，样例不再用「上线」——「上线」已属语义闸的「对外发布」，
+    不传 `extra` 也会被拦。这条断言的是 **`extra` 机制本身**，
+    故改用语义闸管不到的中性词「取件」。）
+    """
+    assert needs_ask("准备快递上门取件", extra=("取件",)) == "取件"
     # `extra` 里的词不在默认词表 ⇒ 不传 extra 时不该命中
-    assert needs_ask("准备上线新版本") is None
+    assert needs_ask("准备快递上门取件") is None
     # 模块常量没被改
     assert ASK_FIRST == (
         "删数据",
