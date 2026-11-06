@@ -4,6 +4,9 @@ T0 阶段是 **stub**：返回形状正确的假 run 快照，**不发 HTTP**。
 T3a 起真 HTTP 已落地 —— `M1Client(base_url=..., stub=False)` 走
 标准库 `urllib.request` 打 M1 的 `POST /runs` / `GET /runs/{id}`。
 T4b-2a 起 `POST /runs/{id}/resume` 也接上了（M1 侧 `fe2fe94` 已有该端点）。
+T11e-2 起 `POST /runs/{id}/start` 与 `POST /runs/{id}/finish` 也接上了
+（M1 侧 TASK-026 `e01c446` 已有这两个端点）—— 执行链靠它们把 run
+从 `created` 推到 `running` 再推到终态（`succeeded` / `failed`）。
 
 红线归属（R2）：**幂等、预算扣减、审计链、状态推进全部由 M1 负责**。
 本文件不许出现这类逻辑，只在注释里说明「这一步该调 M1 的哪个能力」。
@@ -17,7 +20,9 @@ T4b-2a 起 `POST /runs/{id}/resume` 也接上了（M1 侧 `fe2fe94` 已有该端
 **异常的分工**（别混）：
 
 * `M1ClientError` —— **与 M1 交互失败**（HTTP 4xx/5xx / 连不上 / 响应不是 JSON）。
-  带 `status`（连接失败为 `None`）与 `body`（对端原始响应体，逐字）。
+  带 `status`（连接失败为 `None`）与 `body`（对端原始响应体，逐字），
+  外加 `error_code`（M1 的业务错误码，如 `illegal_transition` / `already_terminal`；
+  能从响应体里解出来才有，解不出就是 `None`）。
 * `ValueError` —— **V2 侧入参不合法**（还没发请求就没了）⇒ 不混进 `M1ClientError`，
   否则调用方会把「自己拼错了」误当成「M1 出事了」。
 * `NotImplementedError` —— **这条路径没接线**（stub 模式、或没给决策就想续跑）。
@@ -44,9 +49,27 @@ STUB_PRICE_SNAPSHOT = "stub/not-connected"
 #:                           -> 200 {"run_id": "...", "created": true|false}
 #:   GET  /runs/{id}         -> 200 契约形状快照（`$defs/run`）
 #:   POST /runs/{id}/resume  {"decision": "approve"|"deny"} -> 200 最新快照
+#:   POST /runs/{id}/start   {} -> 200 最新快照（T11e-2：`created → running`）
+#:   POST /runs/{id}/finish  {"status": ..., "reason": ..., "detail": ..., "usage": ...}
+#:                           -> 200 最新快照（T11e-2：`running/degraded → 终态`）
 #: 缺 `idempotency_key` ⇒ 400；未知 run ⇒ 404；预算浮点 ⇒ 400（整数 micro-USD）。
 #: resume：非法状态转移 ⇒ 409；未知 run ⇒ 404；body 非法 ⇒ 400。
+#: start：非法转移（含 `waiting_approval`）⇒ 409；已是 `running` ⇒ 幂等 200（不重复审计）。
+#: finish：body 非法 / reason 与 status 不匹配 / detail 超 500 字 ⇒ 400；
+#:          非法转移 ⇒ 409（`illegal_transition`）；已终态 ⇒ 409（`already_terminal`）。
 RUNS_PATH = "/runs"
+
+#: `finish` 允许的**目标终态**（M1 契约 `run.status` 的终态三件套）。
+#:
+#: **本地先校**（与 `DECISIONS` 同一套路）：拼错了就别去打扰 M1
+#: —— 那是 V2 侧的入参错 ⇒ `ValueError`，与「M1 出事」的 `M1ClientError` 分开。
+FINISH_STATUSES: frozenset[str] = frozenset({"succeeded", "failed", "cancelled"})
+
+#: `termination.detail` 的最大长度（M1 侧硬上限：超了 ⇒ 400）。
+#:
+#: **本地先校**：V2 侧自己截断到这个上限（见 `v2.chain` 的 `M1_DETAIL_MAX`）
+#: ⇒ 不会白发一个注定被 M1 拒掉的请求。
+MAX_DETAIL_CHARS = 500
 
 #: run 请求里那个键的名字（M1 契约字段；**唯一真源在 `vendor/`**，这里只做存取）。
 _KEY_FIELD = "idempotency_key"
@@ -67,7 +90,12 @@ DECISIONS: tuple[str, ...] = ("approve", "deny")
 class M1ClientError(RuntimeError):
     """M1 调用失败。
 
-    带 `status`（HTTP 状态码；连接失败为 `None`）与 `body`（对端原始响应体，逐字）。
+    带 `status`（HTTP 状态码；连接失败为 `None`）与 `body`（对端原始响应体，逐字），
+    外加 `error_code`（M1 的业务错误码，如 `illegal_transition` / `already_terminal`）。
+
+    `http_status` 是 `status` 的**别名**（T11e-2 起事实日志里那行叫 `http_status`，
+    两处叫法统一，免得读日志的人来回对）。
+
     **重试与否由调用方判定**（R4：`outcome_unknown` 禁自动重试）—— 本类不做重试决策。
     """
 
@@ -77,10 +105,50 @@ class M1ClientError(RuntimeError):
         *,
         status: int | None = None,
         body: str | None = None,
+        error_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.body = body
+        self._error_code = error_code
+
+    @property
+    def error_code(self) -> str | None:
+        """M1 的**业务错误码**（`illegal_transition` / `already_terminal` / …）。
+
+        没显式给 ⇒ **从响应体里解**（`{"error":{"code":"…"}}`）⇒
+        不用每个抛异常的地方都记得填（忘了填 ⇒ 事实日志里就少一个码）。
+        解不出来 ⇒ `None`（**不编一个码出来**）。
+        """
+        if self._error_code:
+            return self._error_code
+        return _extract_error_code(self.body)
+
+    @property
+    def http_status(self) -> int | None:
+        """`status` 的别名（T11e-2：事实日志里那行的键名就叫 `http_status`）。"""
+        return self.status
+
+
+def _extract_error_code(body: str | None) -> str | None:
+    """从 M1 的错误响应体里取出**业务错误码**（`{"error":{"code":"…"}}`）。
+
+    * 解不出来（不是 JSON / 没这个键 / 不是对象）⇒ `None`
+      （**不编一个码出来** —— 事实日志里没有码比编一个假码强）。
+    """
+    if not body:
+        return None
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return None
+    code = error.get("code")
+    return code if isinstance(code, str) and code else None
 
 
 def _key_of(spec: Mapping[str, Any]) -> str:
@@ -283,6 +351,109 @@ class M1Client:
             )
         return payload
 
+    def start_execution(self, run_id: str) -> dict[str, Any]:
+        """把 run 从 `created` 推进到 `running`（`POST /runs/{id}/start`）。
+
+        * **真 HTTP**：200 ⇒ 返回**最新**契约快照 dict（`$defs/run` 形状）。
+          已是 `running` ⇒ **幂等 200**（M1 侧保证不重复审计）；
+          非法转移（`waiting_approval` / 终态 / `paused`…）⇒ 409
+          （`error.code=illegal_transition`）；未知 run ⇒ 404
+          ⇒ 全部落成 `M1ClientError`（带 `status` / 逐字 `body` / `error_code`）。
+        * **stub 模式** ⇒ `NotImplementedError`（stub 没有 M1 可谈 ⇒ 不许假装成功；
+          与 `resume_run` 同一口径 —— 这条路径**没接线**，不是「M1 出事」）。
+
+        **状态推进是 M1 的活**（R1/R2）：本方法只发请求，然后如实收下 M1 回的快照。
+        本方法**不重试**（R4：重试策略在链/调度层，不在传输层）。
+
+        :param run_id: 要启动的 run。
+        """
+        if self._stub:
+            raise NotImplementedError(
+                "stub 模式不支持 start（start 是 M1 的端点；"
+                "要真跑请用 M1Client(base_url, stub=False)）"
+            )
+
+        path = f"{RUNS_PATH}/{urllib.parse.quote(str(run_id), safe='')}/start"
+        _, payload = self._request("POST", path, payload={})
+        if not isinstance(payload, dict):
+            raise M1ClientError(
+                f"POST {path} 的响应不是 JSON 对象：{payload!r}",
+                body=json.dumps(payload, ensure_ascii=False),
+            )
+        return payload
+
+    def finish_execution(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        reason: str,
+        detail: str | None = None,
+        usage: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """把 run 结案到终态（`POST /runs/{id}/finish`）。
+
+        * **真 HTTP**：200 ⇒ 返回**最新**契约快照 dict（`$defs/run` 形状）。
+          非法转移（如 `created` 直接 finish）⇒ 409（`illegal_transition`）；
+          已终态又 finish ⇒ 409（`already_terminal`）；
+          reason 与 status 不匹配 / detail 超 500 字 / body 非法 ⇒ 400；
+          未知 run ⇒ 404 ⇒ 全部落成 `M1ClientError`（带 `status` / `body` /
+          `error_code`）—— **异常透出，不吞**。
+        * **stub 模式** ⇒ `NotImplementedError`（与 `resume_run` 同一口径）。
+
+        **只发 M1 明确接受的字段**：`status` / `reason` 必发；
+        `detail`（≤ `MAX_DETAIL_CHARS`）与 `usage` **有才发**（没有就不传 ——
+        M1 侧缺省是「没上报」，不许拿空对象冒充「上报了 0」）。
+
+        **status 在本地先校**（`FINISH_STATUSES`）：拼错了 ⇒ `ValueError`
+        （V2 侧入参错），不去打扰 M1。
+        **reason 不在本地校**：它与 status 的匹配关系是 M1 的**语义前置条件**
+        （M1 判不匹配 ⇒ 400 `bad_request`）⇒ 本方法只如实送过去、如实报错。
+
+        **不重试**（R4：重试策略在链/调度层，本层只报错）。
+
+        :param run_id: 要结案的 run。
+        :param status: 目标终态（`succeeded` / `failed` / `cancelled`）。
+        :param reason: 终止原因（契约 `termination.reason` 枚举之一）。
+        :param detail: 终止说明（可省；超 `MAX_DETAIL_CHARS` ⇒ `ValueError`）。
+        :param usage: 执行方自报的用量（可省；形状见 M1 的 `parseUsage`）。
+        """
+        if self._stub:
+            raise NotImplementedError(
+                "stub 模式不支持 finish（finish 是 M1 的端点；"
+                "要真跑请用 M1Client(base_url, stub=False)）"
+            )
+        if status not in FINISH_STATUSES:
+            raise ValueError(
+                f"status 只能是 {' / '.join(sorted(FINISH_STATUSES))}，实际 {status!r}"
+            )
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("finish 需要 reason（契约 termination.reason 枚举之一）")
+        if detail is not None:
+            if not isinstance(detail, str):
+                raise ValueError("detail 必须是字符串")
+            if len(detail) > MAX_DETAIL_CHARS:
+                raise ValueError(
+                    f"detail 超长（上限 {MAX_DETAIL_CHARS} 字），实际 {len(detail)} 字"
+                )
+
+        body: dict[str, Any] = {"status": status, "reason": reason}
+        if detail is not None:
+            body["detail"] = detail
+        if usage is not None:
+            if not isinstance(usage, Mapping):
+                raise ValueError("usage 必须是映射")
+            body["usage"] = dict(usage)
+
+        path = f"{RUNS_PATH}/{urllib.parse.quote(str(run_id), safe='')}/finish"
+        _, payload = self._request("POST", path, payload=body)
+        if not isinstance(payload, dict):
+            raise M1ClientError(
+                f"POST {path} 的响应不是 JSON 对象：{payload!r}",
+                body=json.dumps(payload, ensure_ascii=False),
+            )
+        return payload
+
     # ─── HTTP 底座 ────────────────────────────────────────────────────────
 
     def _request(
@@ -295,7 +466,7 @@ class M1Client:
         """发一个 HTTP 请求 ⇒ `(status, 解析后的 JSON)`。
 
         失败一律抛 `M1ClientError`：
-        * 4xx/5xx ⇒ 带 `status` 与**逐字**的 `body`；
+        * 4xx/5xx ⇒ 带 `status`、**逐字**的 `body` 与（能解出来的）`error_code`；
         * 连不上 / 超时 ⇒ `status=None`，`body=None`（**可重试语义留给调用方**）。
         """
         url = f"{self.base_url}{path}"

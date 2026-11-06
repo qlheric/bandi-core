@@ -4,12 +4,20 @@
 
 1. 命中拦截词 ⇒ `needs_approval=True`，M1 里该 run `status=waiting_approval`，
    **worker 未被调用**；
-2. `resolve_approval("approve")` ⇒ run `running`，worker 被调用 1 次，
-   双库里 `event`/`answer`/`decided` 各 1 条；
+2. `resolve_approval("approve")` ⇒ run 结案（**T11e-2 起是 `succeeded`**），
+   worker 被调用 1 次，双库里 `event`/`answer`/`decided` 各 1 条；
 3. `resolve_approval("deny")` ⇒ run `failed` + `termination.reason=approval_denied`，
    worker **未**调用，双库里 `decided.choice=deny`；
 4. 未命中拦截的 dispatch ⇒ `needs_approval=False` 且行为与旧 `run_dispatch` 一致；
 5. 已终态的 run 再 `resolve_approval` ⇒ `M1ClientError(409)`（异常透出，不吞）。
+
+**T11e-2 的改动（2026-11-06）**：approve 之后，执行链会**补一次 `finish`**
+（resume 已经把状态推到 `running` ⇒ 只补 finish、不再 start）⇒
+M1 那边 run 的终态从 `running` 变成 `succeeded`（+ `termination.reason=completed`）。
+
+**为什么这是「预期变化」而不是回归**：T11e-2 要修的真机事故就是
+「worker 跑完了、飞书卡说成功，但 M1 的 run 还停在 `created`/running`」
+⇒ 账本与卡片对不上。approve 路径同样要结案 ⇒ 断言跟着更新。
 
 **不许 mock M1** —— 这里的 M1 是真 JVM 进程（见 `conftest.py` 的 `java_client` 夹具）。
 **worker 是假函数**（任务明许）：worker 那一段要验的是「**调没调、调了几次**」，
@@ -137,7 +145,8 @@ def test_hit_creates_waiting_approval_run_and_skips_worker(
 def test_resolve_approve_runs_worker_and_records_three_kinds(
     java_client, store: ContextStore, tmp_path: Path
 ) -> None:
-    """`approve` ⇒ run `running`、worker 调 1 次、双库 event/answer/decided 各 1 条。"""
+    """`approve` ⇒ run **结案成 `succeeded`**（T11e-2）、worker 调 1 次、
+    双库 event/answer/decided 各 1 条。"""
     guarded = run_dispatch_guarded(
         _dispatch("it-approval-approve-001", prompt=HIT_PROMPT),
         dispatch_id="it-approval-approve-1",
@@ -162,12 +171,16 @@ def test_resolve_approve_runs_worker_and_records_three_kinds(
     )
 
     assert result["decision"] == "approve"
+    # `run_status` 是 **resume 那一刻** M1 回的状态（approve ⇒ `running`）
+    # ⇒ 这一条**一字未改**（返回体口径没动）。
     assert result["run_status"] == "running"
     assert result["worker"]["success"] is True
 
-    # M1 那边：run 真的推进到 running 了
+    # M1 那边：run **结案了**（T11e-2：approve 后补 `finish`）
+    # —— 之前这里是 `running`（那正是本单要修的「账本没结案」）。
     snapshot = java_client.get_run(guarded["run_id"])
-    assert snapshot["status"] == "running"
+    assert snapshot["status"] == "succeeded"
+    assert snapshot["termination"]["reason"] == "completed"
 
     # worker 被调用 **1 次**，喂的是那条 prompt
     assert worker.calls == [HIT_PROMPT]

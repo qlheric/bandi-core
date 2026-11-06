@@ -5,6 +5,14 @@
 1. **端到端一条链**：dispatch ⇒ 起真 run ⇒ worker 真跑 prompt ⇒ 事实日志**两行**；
 2. **失败不吞**：worker 真失败 ⇒ `success=false` **如实返回**，chain **不抛异常**。
 
+**T11e-2 追加**：执行链把 M1 的状态也推进了（worker 前 `start`、worker 后 `finish`）
+⇒ 本文件多验三条**真 M1** 的账本事实：
+
+3. worker 成功 ⇒ M1 那边 run 真的落到 `succeeded` + `termination.reason=completed`
+   （这正是 T11e-2 要修的「飞书卡说成功、M1 账本没结案」）；
+4. worker 真失败 ⇒ M1 那边 run 落到 `failed` + `termination.reason=tool_error`；
+5. M1 的**审计链**里有 `run_started` + `run_finished` 两条（判据 2 的原文要求）。
+
 **不许 mock 的理由**：仓规「真跑才算数；mock 不算」。
 M1 是真 JVM 进程（`conftest.py` 的 `java_client` 夹具），headless 是真调一次模型。
 
@@ -19,8 +27,10 @@ M1 是真 JVM 进程（`conftest.py` 的 `java_client` 夹具），headless 是�
 from __future__ import annotations
 
 import functools
+import json
 import os
 import re
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -162,6 +172,9 @@ def test_chain_runs_worker_end_to_end(java_client, live_worker, tmp_path: Path) 
         "reason_kind",
         "session_id",
         "events",
+        # T11e-2 起多这一段：M1 状态推进的结果（**挂在 worker 行上**，
+        # 不另起一行 ⇒ 「行数 = 2」这个既有约定不变）。
+        "m1_state",
     }
     assert worker_row["terminal"] == "worker_result"
     assert worker_row["success"] is True
@@ -169,6 +182,100 @@ def test_chain_runs_worker_end_to_end(java_client, live_worker, tmp_path: Path) 
     assert worker_row["run_id"] == result["run_id"], "两行应是同一个 run"
     assert worker_row["dispatch_id"] == "t3c-1"
     assert worker_row["session_id"] == worker["session_id"]
+
+    # T11e-2：M1 状态推进的结果（**可核** —— 能对着 M1 的快照核）
+    assert worker_row["m1_state"] == {
+        "stage": "m1_state",
+        "ok": True,
+        "final_status": "succeeded",
+        "reason": "completed",
+    }
+
+
+# ─── 1b. T11e-2：M1 的账本真的结案了（真 M1）─────────────────────────────
+
+
+def test_m1_run_reaches_succeeded_after_worker(java_client, live_worker) -> None:
+    """**T11e-2 的正例**：worker 跑完 ⇒ M1 那边 run 真的落到 `succeeded`。
+
+    **这就是本单要修的真机事故**：worker 跑完了、飞书卡说「成功」，
+    但 M1 的 run 还停在 `created` ⇒ 账本与卡片对不上。
+
+    **真 M1 断言**（不是 mock）：跑完直接 `GET /runs/{id}` 看账本。
+    """
+    result = run_dispatch(
+        _dispatch("it-chain-worker-finish-001"),
+        dispatch_id="t11e2-succeeded-1",
+        client=java_client,
+        fact_log=Path("var") / "t11e2-succeeded-chain.jsonl",
+        worker=live_worker,
+    )
+
+    snapshot = java_client.get_run(result["run_id"])
+    assert snapshot["status"] == "succeeded", (
+        f"worker 跑完 ⇒ M1 的 run 该是 succeeded，实际 {snapshot['status']!r}"
+    )
+    assert snapshot["termination"]["reason"] == "completed"
+
+
+def test_m1_run_reaches_failed_on_worker_failure(java_client, live_env) -> None:
+    """**T11e-2 的反例**：worker 真失败 ⇒ M1 那边 run 落到 `failed/tool_error`。
+
+    **失败也要结案** —— 不许让 run 永远停在 `running`（那是个没人管的孤儿 run）。
+    """
+    failing_worker = functools.partial(
+        run_headless,
+        profile="headless-does-not-exist",
+        timeout_s=120.0,
+        env_extra=live_env,
+    )
+
+    result = run_dispatch(
+        _dispatch("it-chain-worker-failfinish-001"),
+        dispatch_id="t11e2-failed-1",
+        client=java_client,
+        fact_log=Path("var") / "t11e2-failed-chain.jsonl",
+        worker=failing_worker,
+    )
+
+    snapshot = java_client.get_run(result["run_id"])
+    assert snapshot["status"] == "failed", (
+        f"worker 失败 ⇒ M1 的 run 该是 failed，实际 {snapshot['status']!r}"
+    )
+    assert snapshot["termination"]["reason"] == "tool_error"
+
+
+def test_m1_audit_contains_run_started_and_run_finished(
+    java_client, live_worker, tmp_path: Path
+) -> None:
+    """**T11e-2 判据 2**：M1 的审计链里有 `run_started` + `run_finished` 两条。
+
+    **为什么单独验审计**：状态快照能说「现在是 succeeded」，但**说不了
+    「是怎么走过去的」** ⇒ 审计链才是那条「可读出的推进轨迹」
+    （契约语义 6：状态推进要可读出）。
+
+    **真 M1 断言**（不是 mock）：直接读 `GET /runs/{id}/audit`。
+    """
+    result = run_dispatch(
+        _dispatch("it-chain-worker-audit-001"),
+        dispatch_id="t11e2-audit-1",
+        client=java_client,
+        fact_log=tmp_path / "chain.jsonl",
+        worker=live_worker,
+    )
+    run_id = result["run_id"]
+
+    with urllib.request.urlopen(
+        f"{java_client.base_url}/runs/{run_id}/audit", timeout=10
+    ) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+
+    types = [entry["type"] for entry in body["entries"]]
+    assert "run_created" in types, types
+    assert "run_started" in types, f"审计里该有 run_started：{types}"
+    assert "run_finished" in types, f"审计里该有 run_finished：{types}"
+    # 审计链本身还是好的（能验 ⇒ 没被写坏）
+    assert body["verify"]["ok"] is True, body["verify"]
 
 
 # ─── 2. 失败不吞（真失败，不 mock）──────────────────────────────────────
@@ -206,6 +313,11 @@ def test_worker_failure_is_reported_and_not_raised(java_client, live_env, tmp_pa
     assert facts[1]["terminal"] == "worker_result"
     assert facts[1]["success"] is False
     assert facts[1]["reason_kind"] == ""
+
+    # T11e-2：M1 那边也结案了（failed/tool_error），不是停在 running
+    assert facts[1]["m1_state"]["ok"] is True
+    assert facts[1]["m1_state"]["final_status"] == "failed"
+    assert facts[1]["m1_state"]["reason"] == "tool_error"
 
 
 # ─── 3. 向后兼容 & prompt 取值（便宜，不烧 token）───────────────────────

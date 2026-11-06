@@ -7,9 +7,16 @@
    `run_dispatch_guarded` 最不一样的地方：那条路是「不许建 run」，这条是
    「不许放行已有的 run」）；
 2. **switch=off ⇒ 同样拦下**，run 状态**仍然 `waiting_approval`**；
-3. **心跳 + on ⇒ 放行**：run 变 `running`、worker 调 1 次、
-   `usage.jsonl` 出现该 run（`cost_micro_usd` 为 `null`）；
+3. **心跳 + on ⇒ 放行**：run 放行后**结案成 `succeeded`**（**T11e-2 起**）、
+   worker 调 1 次、`usage.jsonl` 出现该 run（`cost_micro_usd` 为 `null`）；
 4. **缺省 governor ⇒ 与旧行为一致**（返回值键集、双库三条记录、run 状态）。
+
+**T11e-2 的改动（2026-11-06）**：approve 之后执行链会**补一次 `finish`**
+（resume 已把状态推到 `running` ⇒ 只补 finish、不再 start）⇒
+M1 那边 run 的终态从 `running` 变成 `succeeded`（+ `termination.reason=completed`）。
+
+**为什么这是「预期变化」而不是回归**：T11e-2 要修的真机事故就是
+「worker 跑完了、飞书卡说成功，但 M1 的 run 没结案」⇒ approve 路径同样要结案。
 
 **不许 mock M1** —— 这里的 M1 是真 JVM 进程（见 `conftest.py` 的 `java_client` 夹具）。
 **worker 是假函数**（任务明许）：worker 那段要验的是「**记没记账、拦没拦住**」，
@@ -224,13 +231,14 @@ def test_switch_off_blocks_approval_and_run_stays_waiting_approval(
     assert [record["kind"] for record in records] == ["event"]
 
 
-# ─── 3. 心跳 + on ⇒ 放行：run 变 running、worker 调 1 次、记 usage ──────
+# ─── 3. 心跳 + on ⇒ 放行：run 结案、worker 调 1 次、记 usage ───────────
 
 
 def test_heartbeat_and_on_approves_runs_worker_and_records_usage(
     java_client, store: ContextStore, tmp_path: Path
 ) -> None:
-    """心跳 + `on` ⇒ 放行；run 变 `running`、worker 调 1 次、`usage.jsonl` 有该 run。"""
+    """心跳 + `on` ⇒ 放行；run **结案成 `succeeded`**（T11e-2）、worker 调 1 次、
+    `usage.jsonl` 有该 run。"""
     gov_dir = tmp_path / "governance"
     guarded = _ask_and_wait(
         java_client,
@@ -260,11 +268,16 @@ def test_heartbeat_and_on_approves_runs_worker_and_records_usage(
     )
 
     assert result["decision"] == "approve"
+    # `run_status` 是 **resume 那一刻** M1 回的状态（approve ⇒ `running`）
+    # ⇒ 这一条**一字未改**（返回体口径没动）。
     assert result["run_status"] == "running"
     assert result["worker"]["success"] is True
 
-    # M1 那边：run 真的推进到 running 了
-    assert java_client.get_run(run_id)["status"] == "running"
+    # M1 那边：run **结案了**（T11e-2：approve 后补 `finish`）
+    # —— 之前这里是 `running`（那正是本单要修的「账本没结案」）。
+    snapshot = java_client.get_run(run_id)
+    assert snapshot["status"] == "succeeded"
+    assert snapshot["termination"]["reason"] == "completed"
 
     # worker 被调用 **1 次**
     assert worker.calls == [HIT_PROMPT]
@@ -367,10 +380,14 @@ def test_no_governor_keeps_existing_behavior(
     # 返回值键集与旧行为一字不差（治理**不加任何返回键**）
     assert set(result) == {"decision", "run_status", "worker"}
     assert result["decision"] == "approve"
+    # `run_status` 是 resume 那一刻的状态（approve ⇒ `running`）—— 一字未改
     assert result["run_status"] == "running"
 
-    # run 推进到 running（没有治理 ⇒ 一路放行）
-    assert java_client.get_run(run_id)["status"] == "running"
+    # run **结案了**（T11e-2：approve 后补 `finish`）
+    # —— 之前这里是 `running`（那正是本单要修的「账本没结案」）。
+    snapshot = java_client.get_run(run_id)
+    assert snapshot["status"] == "succeeded"
+    assert snapshot["termination"]["reason"] == "completed"
 
     # worker 调 1 次
     assert worker.calls == [HIT_PROMPT]

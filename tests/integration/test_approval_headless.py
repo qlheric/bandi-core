@@ -3,12 +3,20 @@
 覆盖 TASK-008 §2.3 的 3 条：
 
 1. **完整闭环**：命中拦截 ⇒ `needs_approval=True` + `card_id==1` + M1 `waiting_approval`
-   + **worker 没跑**；`resolve_approval("approve", worker=run_headless)` ⇒ M1 `running`
-   + worker `success=True` / `reason_kind=="completed"` + 双库 `event/answer/decided`
-   各 1 条且 `answer.card == decided.card == 1`；
+   + **worker 没跑**；`resolve_approval("approve", worker=run_headless)` ⇒ M1
+   **结案成 `succeeded`**（**T11e-2 起**；之前是 `running`）+ worker `success=True` /
+   `reason_kind=="completed"` + 双库 `event/answer/decided` 各 1 条且
+   `answer.card == decided.card == 1`；
 2. **第二张卡**：同一个事项再走一次拦截（新派单）⇒ `card_id==2`（**递增**）；
 3. **deny 不跑 worker**：deny ⇒ M1 `failed` + worker **没被调用** + 双库
    `decided.choice == "deny"`。
+
+**T11e-2 的改动（2026-11-06）**：approve 之后执行链会**补一次 `finish`**
+（resume 已把状态推到 `running` ⇒ 只补 finish、不再 start）⇒
+M1 那边 run 的终态从 `running` 变成 `succeeded`（+ `termination.reason=completed`）。
+
+**为什么这是「预期变化」而不是回归**：T11e-2 要修的真机事故就是
+「worker 跑完了、飞书卡说成功，但 M1 的 run 没结案」⇒ approve 路径同样要结案。
 
 ## 两条硬纪律
 
@@ -180,7 +188,8 @@ def live_worker(live_env: dict[str, str]) -> Callable[[str], WorkerResult]:
 def test_full_approval_loop_with_real_headless_worker(
     java_client, store: ContextStore, tmp_path: Path, live_worker
 ) -> None:
-    """命中 ⇒ 停下来问（卡号 1）；approve ⇒ M1 `running` + **真 worker** 跑成功 + 双库三行齐。"""
+    """命中 ⇒ 停下来问（卡号 1）；approve ⇒ M1 **结案成 `succeeded`**（T11e-2）
+    + **真 worker** 跑成功 + 双库三行齐。"""
     item_id = "it-t4b2b-item"
     worker_calls: list[str] = []
     worker_result: WorkerResult | None = None
@@ -234,11 +243,15 @@ def test_full_approval_loop_with_real_headless_worker(
     )
 
     assert result["decision"] == "approve"
+    # `run_status` 是 **resume 那一刻** M1 回的状态（approve ⇒ `running`）
+    # ⇒ 这一条**一字未改**（返回体口径没动）。
     assert result["run_status"] == "running"
 
-    # M1 那边：run 真的推进到 running
+    # M1 那边：run **结案了**（T11e-2：approve 后补 `finish`）
+    # —— 之前这里是 `running`（那正是本单要修的「账本没结案」）。
     snapshot = java_client.get_run(guarded["run_id"])
-    assert snapshot["status"] == "running"
+    assert snapshot["status"] == "succeeded"
+    assert snapshot["termination"]["reason"] == "completed"
 
     # 真 worker：跑过了、成功、判据是 reason.kind（R6）
     assert worker_calls == [WORKER_PROMPT], "approve => worker 真被调了 1 次"

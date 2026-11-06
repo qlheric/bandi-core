@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-06 14:10 脑验收：504 绿；真机探针 status=succeeded/审计三条/usage 透传；4 处旧断言按契约更新已确认；gateway 14:02:54 以新链重连） |
 | _Boundary:_ | 改：`v2\bridge\client.py`、`v2\chain.py`、`tests\integration\test_chain_worker.py`、`tests\unit\test_chain_state_calls.py`（新建）、`.handoff\outbox\RESULT-027.md` |
 | _Depends:_ | M1 `TASK-026`（`e01c446`）：`POST /runs/{id}/start`、`/finish`，198 测试；脑侧真机探针已过 |
 | 依据 | 真机事故：worker 跑完，M1 run 停在 `created`；飞书卡说成功但账本没结案 |

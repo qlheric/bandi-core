@@ -1,7 +1,8 @@
 """一条 dispatch 的**最小端到端链**：派单 ⇒ 事件 ⇒ 起 M1 run ⇒（可选）worker 真跑 ⇒ 落本地事实日志。
 
 本模块是 T3a 的「一条链真跑」+ T3c 的「把 worker 接进链」+ T4b-2a 的「审批闸接进链」
-+ T4b-2b 的「审批闭环用真实卡片 ID」+ T6b-2 的「治理接进链」：
++ T4b-2b 的「审批闭环用真实卡片 ID」+ T6b-2 的「治理接进链」
++ T11d 的「接单卡前置」+ T11e-2 的「M1 状态推进（start/finish）」：
 
     dispatch（派单 frontmatter）
       → Event（T1 的 `event_from_dispatch` 适配器）
@@ -30,7 +31,8 @@
 
 **为什么事实日志在 V2 本地**：M1 侧有 run 生命周期、预算、审计三本账（那是 M1 的）；
 V2 侧只需要一条**自己的**事实流水（「这张派单在什么时候被映射成了哪个 run」、
-「worker 跑完报了什么」），用来对账与复盘。它是**追加式**的，只记事实，不做判定。
+「worker 跑完报了什么」、「M1 的状态推进成没成」），用来对账与复盘。
+它是**追加式**的，只记事实，不做判定。
 
 **治理接进链（T6b-2）**：本模块的**受控入口**是 `run_dispatch_guarded`
 （多两个可选参数 `governor` / `governance_dir`）：
@@ -73,6 +75,36 @@ V2 侧只需要一条**自己的**事实流水（「这张派单在什么时候�
 
 **不传 `on_dispatched` ⇒ 行为与原来一字不差**（返回值键集、事实日志、异常类型，
 全都不变）。
+
+**M1 状态推进（T11e-2 / TASK-027）**：worker 跑完，M1 的 run 却还停在 `created`
+—— 飞书卡说「成功」，M1 账本却没结案（真机事故）。本模块因此把执行链接上
+M1 的两个结案端点（M1 侧 TASK-026）：
+
+1. **worker 之前** ⇒ `client.start_execution(run_id)`（`created → running`）；
+2. **worker 之后** ⇒ `client.finish_execution(...)`（`running → 终态`），
+   按 worker 的**自述**映射（见 `_finish_plan`）：
+   | worker 结果 | finish |
+   |---|---|
+   | `success=True`（`reason_kind=="completed"`） | `succeeded` / `completed` |
+   | `reason_kind` 含 `timeout` | `failed` / `deadline_exceeded` |
+   | 其余失败 | `failed` / `tool_error` |
+3. **无 worker（只建 run）⇒ 不 start、不 finish**（行为不变）；
+4. **start / finish 失败不许吞掉业务结果** ⇒ 捕获 ⇒ 记 `logger.warning`
+   + 在事实日志的 worker 结果行里挂一段 `m1_state` 载荷
+   （`{"stage":"m1_state","ok":false,"error":…,"http_status":…}`），
+   **worker 的结果照常返回**（业务结果不丢）；
+5. **成功 ⇒ 也挂一段 `m1_state`**（`{"stage":"m1_state","ok":true,
+   "final_status":…,"reason":…}`）—— **可核**（能对着 M1 的 `GET /runs/{id}` 核对）。
+
+**为什么 `m1_state` 挂在 worker 结果行里**（而不是另起一行）：
+事实日志的**行数**是既有对外约定（一行「建 run」+ 一行「worker 结果」，
+`tests/integration/test_chain_worker.py` 等按行数断言）⇒ 另起一行会把
+「行数 = 2」变成 3 ⇒ 既有断言变红。挂在 worker 结果行里 ⇒
+**行数不变、形状只多一个键** ⇒ 老消费方（按 `terminal` 分流）不受影响。
+
+**审批路径（T11e-2）**：`resolve_approval` 的 approve 分支里，**resume 已经把
+状态推进到 `running`** ⇒ 只补 `finish`（**不再 start**）；deny ⇒ **不 finish**
+（M1 自己已经把 run 结成 `failed(approval_denied)`）。
 """
 
 from __future__ import annotations
@@ -88,7 +120,7 @@ from .approval.ask import build_ask
 from .approval.context import ContextStore
 from .approval.interception import needs_ask
 from .bridge import mapping
-from .bridge.client import M1Client
+from .bridge.client import M1Client, M1ClientError
 from .domain.event import event_from_dispatch
 from .governance import metrics
 from .governance.state import Governor, Switch
@@ -112,6 +144,10 @@ WORKER_TEXT_MAX = 2000
 #: 事实日志的**第二行**（worker 跑完那一步）的字段。
 #:
 #: 与第一行**形状不同** ⇒ 单独一套字段名；`terminal` 标明这行是哪个阶段的事实。
+#:
+#: `m1_state`（T11e-2 起的第三段）：M1 状态推进的结果 ——
+#: `{"stage":"m1_state","ok":true|false,…}`。**挂在这一行**（而不是另起一行）
+#: 是为了**保住「行数 = 2」这个既有约定**（见模块 docstring 的说明）。
 WORKER_FACT_FIELDS = (
     "ts",
     "dispatch_id",
@@ -121,10 +157,28 @@ WORKER_FACT_FIELDS = (
     "reason_kind",
     "session_id",
     "events",
+    "m1_state",
 )
 
 #: worker 结果行里 `terminal` 的取值（**固定**字面量，不是枚举推断）。
 TERMINAL_WORKER_RESULT = "worker_result"
+
+#: worker 结果行里「M1 状态推进」那段的键名（T11e-2）。
+M1_STATE_FIELD = "m1_state"
+
+#: M1 结案（`finish`）的三档口径 —— `(目标状态, 终止原因)`。
+#:
+#: **为什么 timeout 单独一档**：超时的 run 不是「工具坏了」——
+#: M1 的 `termination.reason` 里 `deadline_exceeded` 与 `tool_error` 是两回事
+#: （前者对应 `error.code=deadline_exceeded`，后者对应 `tool_failed`）
+#: ⇒ 混报会让 M1 的错误码说谎。
+FINISH_SUCCEEDED: tuple[str, str] = ("succeeded", "completed")
+FINISH_TIMEOUT: tuple[str, str] = ("failed", "deadline_exceeded")
+FINISH_TOOL_ERROR: tuple[str, str] = ("failed", "tool_error")
+
+#: `termination.detail` 的最大长度（M1 侧硬上限 500 字 ⇒ 超了 M1 回 400）。
+#: **本地先截** ⇒ 不会白发一个注定被 M1 拒掉的请求。
+M1_DETAIL_MAX = 500
 
 #: ask 卡片的**缺省选项**（`build_ask` 要求 2–5 个；审批就俩：继续 / 取消）。
 DEFAULT_ASK_OPTIONS: tuple[str, ...] = ("继续", "取消")
@@ -386,6 +440,198 @@ def _record_usage_if_any(
     metrics.record_usage(Path(governance_dir), run_id, usage, at)
 
 
+# ─── M1 状态推进（T11e-2）──────────────────────────────────────────────
+
+
+def _finish_plan(worker_result: Any) -> tuple[str, str]:
+    """worker 的结果 ⇒ M1 结案要报的 `(目标状态, 终止原因)`。
+
+    | worker 结果 | finish |
+    |---|---|
+    | `success=True`（`reason_kind=="completed"`） | `succeeded` / `completed` |
+    | `reason_kind` 含 `timeout` | `failed` / `deadline_exceeded` |
+    | 其余失败 | `failed` / `tool_error` |
+
+    **只认 worker 的自述**（R6）：`success` 与 `reason_kind` 都是 worker 自己报的
+    （见 `v2/worker/headless.py` 的 `WorkerResult`）。
+
+    **为什么 timeout 要单独一档**：超时的 run 不是「工具坏了」——
+    M1 的 `termination.reason` 里 `deadline_exceeded` 与 `tool_error` 是两回事
+    （前者对应 `error.code=deadline_exceeded`，后者对应 `tool_failed`）
+    ⇒ 混报会让 M1 的错误码说谎。
+    """
+    reason_kind = str(getattr(worker_result, "reason_kind", "") or "").lower()
+    success = bool(getattr(worker_result, "success", False))
+    if success and reason_kind == "completed":
+        return FINISH_SUCCEEDED
+    if "timeout" in reason_kind:
+        return FINISH_TIMEOUT
+    return FINISH_TOOL_ERROR
+
+
+def _m1_detail(worker_result: Any) -> str | None:
+    """worker 的文本 ⇒ M1 的 `termination.detail`（截到 500 字；没文本 ⇒ 不传）。
+
+    * **截到 `M1_DETAIL_MAX`**（M1 侧超 500 字 ⇒ 400）⇒ 本地先截，
+      不白发一个注定被拒的请求；
+    * 没文本（worker 没产出）⇒ **不传**（没有的东西不许编一个空串冒充）。
+    """
+    text = str(getattr(worker_result, "text", "") or "")
+    if not text.strip():
+        return None
+    return _truncate_text(text, M1_DETAIL_MAX)
+
+
+def _m1_usage(worker_result: Any) -> dict[str, Any] | None:
+    """worker 的 usage ⇒ M1 的四维口径（**只报真知道的**；没有 ⇒ 不传）。
+
+    M1 侧的 `usage` 是 `{steps, tool_calls, tokens, cost_micro_usd}`（一律整数），
+    而 dsh headless 报的是 `inputTokens / outputTokens / …` ⇒ **必须显式改名**：
+    直接透传 ⇒ M1 一个键都读不到（缺省 0）⇒ 等于「上报了 0」= 造假数。
+
+    * `tokens` ← `total`（没有 `total` 就 `input + output`）；
+    * `steps` / `tool_calls` / `cost_micro_usd` —— worker **报了才带**
+      （没报 ⇒ 不带 ⇒ M1 侧按 0 记，**不拿上报值去覆盖账本**）。
+    """
+    raw = getattr(worker_result, "usage", None)
+    if not raw or not isinstance(raw, Mapping):
+        return None
+
+    norm = _normalize_usage(raw)
+    out: dict[str, Any] = {}
+
+    total = norm.get("total")
+    if _is_count(total):
+        out["tokens"] = total
+    else:
+        inp = norm.get("input")
+        oup = norm.get("output")
+        if _is_count(inp) and _is_count(oup):
+            out["tokens"] = inp + oup
+
+    for key in ("steps", "tool_calls", "cost_micro_usd"):
+        value = raw.get(key)
+        if _is_count(value):
+            out[key] = value
+
+    return out or None
+
+
+def _is_count(value: Any) -> bool:
+    """这个值是不是一个**非负整数**的计数（`bool` 不算 —— `True` 是 `int` 的子类）。
+
+    **为什么要专门判 `bool`**：`True` 在 Python 里是 `1` ⇒ 直接当整数用会把
+    「上报了一个布尔」当成「上报了 1 次调用」。
+    """
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and value >= 0
+    )
+
+
+def _m1_state_error(exc: Exception) -> dict[str, Any]:
+    """把一次 M1 状态调用的失败落成事实载荷（**不编数据**）。
+
+    * `M1ClientError` ⇒ 带 `http_status`（连接失败为 `None`）与 M1 的错误码
+      （解不出来就不带 —— **不编一个码出来**）；
+    * 其它异常（如 stub 模式的 `NotImplementedError`）⇒ `http_status=None`。
+    """
+    payload: dict[str, Any] = {"error": str(exc), "http_status": None}
+    if isinstance(exc, M1ClientError):
+        payload["http_status"] = exc.status
+        if exc.error_code:
+            payload["error_code"] = exc.error_code
+    return payload
+
+
+def _start_execution(client: M1Client, run_id: str) -> dict[str, Any]:
+    """调 M1 `start`（`created → running`）⇒ 返回结果载荷。
+
+    * 成功 ⇒ `{"ok": True}`；
+    * 失败 ⇒ `{"ok": False, "error": …, "http_status": …}` + `logger.warning`
+      —— **不抛**（状态推进失败**不许**吞掉业务结果：worker 照跑、结果照返）。
+    """
+    try:
+        client.start_execution(run_id)
+    except Exception as exc:  # noqa: BLE001 - 状态推进失败不许拖垮业务
+        LOGGER.warning(
+            "M1 start 失败（run=%s）：%s —— 继续跑 worker，结果照返",
+            run_id,
+            exc,
+        )
+        return {"ok": False, **_m1_state_error(exc)}
+    return {"ok": True}
+
+
+def _finish_execution(
+    client: M1Client,
+    run_id: str,
+    worker_result: Any,
+) -> dict[str, Any]:
+    """调 M1 `finish`（`running → 终态`）⇒ 返回结果载荷。
+
+    * 成功 ⇒ `{"ok": True, "final_status": …, "reason": …}`
+      （**取 M1 回的**状态与终止原因 ⇒ 可与 `GET /runs/{id}` 核对；
+      M1 没回就退回我们请求的那一对）；
+    * 失败 ⇒ `{"ok": False, "error": …, "http_status": …}` + `logger.warning`
+      —— **不抛**（worker 的结果照常返回）。
+    """
+    status, reason = _finish_plan(worker_result)
+    detail = _m1_detail(worker_result)
+    usage = _m1_usage(worker_result)
+    try:
+        snapshot = client.finish_execution(
+            run_id, status=status, reason=reason, detail=detail, usage=usage
+        )
+    except Exception as exc:  # noqa: BLE001 - 结案失败不许拖垮业务
+        LOGGER.warning(
+            "M1 finish 失败（run=%s status=%s reason=%s）：%s —— worker 结果照返",
+            run_id,
+            status,
+            reason,
+            exc,
+        )
+        return {"ok": False, **_m1_state_error(exc)}
+
+    final_status = status
+    final_reason = reason
+    if isinstance(snapshot, Mapping):
+        got_status = snapshot.get("status")
+        if isinstance(got_status, str) and got_status:
+            final_status = got_status
+        termination = snapshot.get("termination")
+        if isinstance(termination, Mapping):
+            got_reason = termination.get("reason")
+            if isinstance(got_reason, str) and got_reason:
+                final_reason = got_reason
+    return {"ok": True, "final_status": final_status, "reason": final_reason}
+
+
+def _m1_state_record(
+    start_result: Mapping[str, Any],
+    finish_result: Mapping[str, Any],
+) -> dict[str, Any]:
+    """把 start + finish 两步的结果落成**一条**事实载荷。
+
+    * 都成功 ⇒ `{"stage":"m1_state","ok":true,"final_status":…,"reason":…}`；
+    * 任一步失败 ⇒ `{"stage":"m1_state","ok":false,"error":…,"http_status":…}`
+      （**先报先出的那一步**：start 失败就报 start 的错 ——
+      start 没过，finish 本来也结不了）。
+
+    **只报事实，不做判定**：这一段不参与任何成败判断（R6）。
+    """
+    for result in (start_result, finish_result):
+        if not result.get("ok"):
+            return {"stage": "m1_state", **dict(result)}
+    return {
+        "stage": "m1_state",
+        "ok": True,
+        "final_status": finish_result.get("final_status"),
+        "reason": finish_result.get("reason"),
+    }
+
+
 # ─── 文本截断（worker 摘要）────────────────────────────────────────────
 
 
@@ -439,6 +685,10 @@ def _run_dispatch_core(
 
     **接单卡前置（T11d）**：建 run 成功 ⇒ 立刻 `on_dispatched` 通知上层
     （**在跑 worker 之前**）⇒ 上层可以马上回「已接单」。
+
+    **M1 状态推进（T11e-2）**：有 worker 时 ⇒ 跑 worker 前 `start`、跑完后 `finish`
+    （详见模块 docstring）。**start 放在 `on_dispatched` 之后** ——
+    接单卡已经秒回了（真机事故：42 秒无任何回复）⇒ M1 慢/挂**不许**再拖慢接单卡。
     """
     event = event_from_dispatch(dispatch, dispatch_id=dispatch_id)
     request = mapping.provisional_run_request(
@@ -488,14 +738,32 @@ def _run_dispatch_core(
     # ─── worker 那一步（可选）──────────────────────────────────────────────
     if worker is None:
         # 缺省 ⇒ 与 T3a **一字不差**的行为（不返回 `worker` 键）。
+        # **也不 start、不 finish**（T11e-2：没 worker 就没人要跑 ⇒ run 停在
+        # `created` 是**如实**的，不是漏结案）。
         return outcome
 
     text = _resolve_prompt(dispatch, prompt)
+
+    # ─── M1 状态推进（T11e-2）：worker 之前先 `start` ───────────────────
+    # `created → running`。失败**不抛**（业务结果不许丢）⇒ 记 warning，
+    # 失败详情进事实日志的 `m1_state` 段。
+    start_result = _start_execution(client, run_id)
+
     # R6：成败**只**由 worker 自述的 reason.kind 决定（worker 自己判好了）。
     # 本模块**不**读错误输出流、**不**拿进程退出码参与判成败。
     started = time.monotonic()
-    worker_result = worker(text)
+    try:
+        worker_result = worker(text)
+    except Exception:
+        # worker 自己炸了（没返回结果）⇒ run 不能停在 `running`（孤儿 run）
+        # ⇒ 先结案成 `failed/tool_error`，再把异常**原样**抛出去。
+        _finish_execution(client, run_id, WorkerResult(success=False, reason_kind="error"))
+        raise
     elapsed_s = time.monotonic() - started
+
+    # ─── M1 状态推进（T11e-2）：worker 之后补 `finish` ───────────────────
+    # `running → 终态`。失败**不抛** ⇒ worker 的结果照常返回。
+    finish_result = _finish_execution(client, run_id, worker_result)
 
     append_fact(
         log_path,
@@ -507,6 +775,7 @@ def _run_dispatch_core(
             "reason_kind": worker_result.reason_kind,
             "session_id": worker_result.session_id,
             "events": worker_result.events,
+            M1_STATE_FIELD: _m1_state_record(start_result, finish_result),
         },
         fields=WORKER_FACT_FIELDS,
     )
@@ -547,7 +816,7 @@ def run_dispatch(
 ) -> dict[str, Any]:
     """跑一条派单：起一个 run（可选地让 worker 真跑一遍）并把结果落进事实日志。
 
-    步骤（T3a + T3c）：
+    步骤（T3a + T3c + T11e-2）：
 
     1. `event_from_dispatch(dispatch, dispatch_id=…)` ⇒ `Event`（复用 T1 的适配器）；
     2. `mapping.provisional_run_request(dispatch, dispatch_id=…, dedup_key=…)`
@@ -556,7 +825,7 @@ def run_dispatch(
     4. 往事实日志**追加第一行** `{ts, dispatch_id, run_id, created, event_id, dedup_key}`；
     5. **若给了 `worker`**：定出 prompt（见 `_resolve_prompt`）⇒ `worker(prompt)` ⇒
        往事实日志**追加第二行** `{ts, dispatch_id, run_id, terminal, success, reason_kind,
-       session_id, events}`；
+       session_id, events, m1_state}`（`m1_state` 是 T11e-2 起的 M1 状态推进结果）；
     6. 返回 `{"run_id", "created", "dispatch_id", "event_id"}`；
        **若跑了 worker**，再**加一个** `"worker"` 键
        （`{success, reason_kind, session_id, text_len, events}`）。
@@ -564,8 +833,10 @@ def run_dispatch(
     **同键重跑**：第二次调用时 M1 会回**同一个** `run_id` 且 `created=false`
     —— 那是 M1 的判定，V2 这边**不查表、不判重**（R2）。
 
-    **不写 M1 状态**：本函数**不写回**任何 run 状态、**不假装** run 已经完成。
-    它只如实记事实。（要推进状态走 T4b-2a 的 `run_dispatch_guarded` / `resolve_approval`。）
+    **M1 状态推进（T11e-2）**：有 worker 时 ⇒ 跑 worker 前 `client.start_execution`、
+    跑完后 `client.finish_execution`（口径见模块 docstring）。
+    两步失败**不抛**（业务结果不许丢）⇒ 只记 warning + 事实日志的 `m1_state` 段。
+    **无 worker ⇒ 不 start、不 finish**（行为与 T3a 一字不差）。
 
     **失败不吞**：worker 跑失败（`success=false`）**不抛异常** —— 结果如实返回，
     事实日志也如实写 `success=false`。成败判据**只有** worker 自述的
@@ -671,6 +942,10 @@ def run_dispatch_guarded(
       ⇒ 上层据此**不发**接单卡（只发审批卡）。
 
     回调抛异常 ⇒ **吞掉并记日志**（不许中断派单）。
+
+    **M1 状态推进（T11e-2）**：未命中那条路 ⇒ 与 `run_dispatch` 一致
+    （跑 worker 前 `start`、跑完后 `finish`）；命中那条路 ⇒ **不 start、不 finish**
+    （run 停在 `waiting_approval`，等人工决定 —— 那是**如实**的）。
 
     **关于 `card_id` 放在返回体的哪一层**：放在**返回体的顶层**（`result["card_id"]`），
     **不放进 `ask` 里** —— `ask` 的形状是契约 `$defs/ask`
@@ -786,6 +1061,7 @@ def run_dispatch_guarded(
         )
 
     # **不跑 worker** —— 人工还没决定。
+    # （也不 start、不 finish：run 停在 `waiting_approval` 才是**如实**的。）
     return {
         "needs_approval": True,
         "ask": ask,
@@ -834,6 +1110,13 @@ def resolve_approval(
     **顺序有意义**：先 resume（拿到 M1 的真实结论）再落双库 ⇒ 双库里记的
     `decided` 一定对应 M1 那边**已经生效**的决定。
 
+    **M1 状态推进（T11e-2）**：approve 之后 **resume 已经把状态推进到 `running`**
+    ⇒ 只补 `finish`（**不再 start** —— start 只允许从 `created` 发起，
+    此时已是 `running`，再 start 是非法转移）。
+    `deny` ⇒ **不 finish**（M1 自己已经把 run 结成 `failed(approval_denied)`）。
+    `finish` 失败**不抛**（worker 的结果照常返回）⇒ 只记 warning +
+    事实日志的 `m1_state` 段。
+
     **卡片号 `card_id`**：写入 `answer` / `decided` 两行的 `card` 字段。
     缺省 `DEFAULT_CARD_ID`（`1`）—— **向后兼容**（不传 = 现在的行为）。
     想让第 N 张卡就传第 N 张（`run_dispatch_guarded` 返回的 `card_id`）。
@@ -865,7 +1148,7 @@ def resolve_approval(
       —— **抛在 `client.resume_run` 之前**：治理关停时连 resume 都不发，
       run 的状态**仍然停在 `waiting_approval`**（不会被放行）。
       `deny` 不跑 worker ⇒ **不设闸**（没有要开跑的东西）。
-    * **墙钟**：worker 真跑前后 `time.monotonic()` 计时 ⇒ `governor.tick_run(run_id, elapsed)`
+    * **墙钟**：worker 真跑前后 `time.monotonic()` 计时 ⇒ `governor.tick_run(...)`
       ⇒ 超限抛 `WallclockExceeded`（**原样透出，不吞**）。
     * **用量**：`governance_dir` 给了且 worker 报了 usage ⇒ 记一条 `usage.jsonl`
       （空 usage **不记**，不造假数）。
@@ -933,8 +1216,21 @@ def resolve_approval(
             raise ValueError("approve 之后要跑 worker 就必须有 prompt（不许编）")
         # 墙钟计时：只量 worker 那段（与 `run_dispatch_guarded` 同一口径）。
         started = time.monotonic()
-        worker_result = worker(str(prompt))
+        try:
+            worker_result = worker(str(prompt))
+        except Exception:
+            # worker 自己炸了 ⇒ run 不能停在 `running`（孤儿 run）
+            # ⇒ 先结案成 `failed/tool_error`，再把异常**原样**抛出去。
+            _finish_execution(
+                client, run_id, WorkerResult(success=False, reason_kind="error")
+            )
+            raise
         elapsed_s = time.monotonic() - started
+
+        # M1 状态推进（T11e-2）：resume 已经把 run 推到 `running`
+        # ⇒ **只补 finish**（不再 start）。
+        finish_result = _finish_execution(client, run_id, worker_result)
+
         worker_outcome = {
             "success": bool(worker_result.success),
             "reason_kind": worker_result.reason_kind,
@@ -960,6 +1256,7 @@ def resolve_approval(
                     "reason_kind": worker_result.reason_kind,
                     "session_id": worker_result.session_id,
                     "events": worker_result.events,
+                    M1_STATE_FIELD: _m1_state_record({"ok": True}, finish_result),
                 },
                 fields=WORKER_FACT_FIELDS,
             )
