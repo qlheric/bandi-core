@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-07 04:45 脑验收：24 测试；真浏览器截图确认；修复单线程饿死真 bug；R2 词名误伤已改） |
 | _Boundary:_ | 新建：`v2\console\__init__.py`、`v2\console\server.py`、`v2\console\index.html`、`scripts\console.py`、`tests\unit\test_console_server.py`、`.handoff\outbox\RESULT-042.md` |
 | _Depends:_ | `M1Client.list_runs`（TASK-041，已就绪，接口未落地时返回 None）；M1 `GET /runs/{id}`、`/audit`（已有） |
 | 依据 | 老板要"偶尔打开看全局"的控制台；**本机没有 Rust/cargo（Tauri 需另装工具链）**，先用零安装的浏览器版 MVP，Tauri 作为后续可选壳 |

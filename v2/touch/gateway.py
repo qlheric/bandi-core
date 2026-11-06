@@ -804,10 +804,10 @@ class Gateway:
             return None
         if not isinstance(snapshot, Mapping):
             return None
-        budget = snapshot.get("budget")
-        if not isinstance(budget, Mapping):
+        usage = snapshot.get("budget")
+        if not isinstance(usage, Mapping):
             return None
-        value = budget.get("used_tokens")
+        value = usage.get("used_tokens")
         if isinstance(value, bool) or not isinstance(value, int):
             return None
         if value <= 0:
