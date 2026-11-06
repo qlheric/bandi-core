@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-07 05:40 脑验收：conformance 357/0；全量 753+4skip；vendor 零改动；手被 429 中断，回执脑侧补录） |
 | _Boundary:_ | 改：`v2\bridge\**`、`v2\chain.py`（仅快照字段映射）、`tests\conformance\**`、`tests\unit\**`、`.handoff\outbox\RESULT-044.md`；**不许改** `vendor/**`（只读，已由 pull_contract 升级到 v0.4.0）、`v2\touch\**` |
 | _Depends:_ | vendor 已升级到 M1 `e3b1f9a` 契约（v0.4.0；30 文件；FREEZE 46 文件一致） |
 | 依据 | 脑侧亲跑 `pytest tests/conformance -q` ⇒ **6 failed / 327 passed**：4 条新 invalid fixture 未纳入硬编码期望、`tier_privilege_escalation` 路径期望、`test_stub_run_snapshot_conforms_to_contract` 快照仍是旧形状（`step` 单对象 / `ts` / 无 reservations / 无 side_effect_unknown 等） |

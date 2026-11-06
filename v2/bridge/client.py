@@ -10,6 +10,9 @@ T11e-2 起 `POST /runs/{id}/start` 与 `POST /runs/{id}/finish` 也接上了
 TASK-041 起 `GET /runs`（**列表**接口）也接上了 —— M1 侧该端点**尚未落地**，
 所以本客户端在端点不存在时**明确返回 `None`**（⇒ 调用方退回旧口径），
 而不是返回一个会骗人的空列表。
+TASK-044 起 stub 快照按 **契约 v0.4.0** 造（`error: null` /
+`side_effect_unknown` / `reservations[]` 等新增必填字段）—— 造法搬到了
+`v2/bridge/snapshot.py`，那里还有**旧→新字段映射表**。
 
 红线归属（R2）：**幂等、预算扣减、审计链、状态推进全部由 M1 负责**。
 本文件不许出现这类逻辑，只在注释里说明「这一步该调 M1 的哪个能力」。
@@ -41,11 +44,15 @@ import urllib.parse
 import urllib.request
 from typing import Any, Mapping
 
+from . import snapshot
+
 #: stub 快照的 id 前缀。真 HTTP 接上后，连同 `_stub_run` 一起删掉。
 STUB_PREFIX = "stub-"
 
 #: 暂定假数据里的价格快照 id —— 一眼能看出「这是没接线的数据」，不会被误读成真实成本口径。
-STUB_PRICE_SNAPSHOT = "stub/not-connected"
+#: （TASK-044 起，快照的**构造**搬到 `v2/bridge/snapshot.py` —— 那里才有完整的
+#: **旧→新字段映射表**；本模块只留一个别名，**不许**再抄一份。）
+STUB_PRICE_SNAPSHOT = snapshot.STUB_PRICE_SNAPSHOT
 
 #: M1 HTTP 契约（本文件只发 M1 明确接受的字段）：
 #:   POST /runs              {"idempotency_key": "...", "require_approval": true|false}
@@ -210,38 +217,15 @@ def _key_of(spec: Mapping[str, Any]) -> str:
 def _stub_run(run_id: str, *, idempotency_key: str = "") -> dict[str, Any]:
     """按 `run_semantics.schema.json` 的 `$defs/run` 造一份**合法**快照。
 
+    **构造本身在 `v2/bridge/snapshot.py`**（TASK-044 起搬过去的）——
+    那里才有完整的**旧→新字段映射表**与契约 v0.4.0 的新增必填字段
+    （`error: null` / `side_effect_unknown` / `reservations[]`）。
+
     字段不是我们发明的：取 `fixtures/valid/run_created.json` 的**最小合法子集**，
     并由 `tests/conformance/test_mapping.py::test_stub_run_snapshot_conforms_to_contract`
     对着契约验 —— 契约改字段时那个测试立刻红，stub 不会悄悄变成第二真源。
     """
-    return {
-        "run_id": run_id,
-        "status": "created",
-        "clock": "wall",
-        "idempotency_key": idempotency_key or f"{STUB_PREFIX}{run_id}",
-        "policy": {
-            "capability_tier": "read",
-            "max_attempts": 1,
-            "retry_profile": {
-                "name": "model_only",
-                "max_attempts": 1,
-                "backoff_ms": 0,
-                "retryable_tools": [],
-            },
-        },
-        "budget": {
-            "max_steps": 0,
-            "max_tool_calls": 0,
-            "max_tokens": 0,
-            "max_cost_usd": 0,
-            "currency": "USD",
-            "price_snapshot_id": STUB_PRICE_SNAPSHOT,
-        },
-        "termination": {"reason": "completed"},
-        "error": {"code": "none"},
-        "audit": [],
-        "tools": [],
-    }
+    return snapshot.stub_run_snapshot(run_id, idempotency_key=idempotency_key)
 
 
 class M1Client:

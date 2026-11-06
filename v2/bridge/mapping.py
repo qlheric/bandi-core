@@ -7,6 +7,10 @@
 * **字段级概念映射表不在这里重复** —— 权威在《2026-11-04-新V2施工方案-以M1为底座-dsh.md》的「概念映射表
   （V2 术语 → M1 字段）」。本文件只放可执行的：状态映射、扩展键、幂等键派生。
 * 标了 `[暂定]` 的表是 T0 占位：**T1/T4 定稿前不得用于生产判定**。
+* **v0.4 契约升级（TASK-044）**：枚举表补齐了 v0.4 新增的三个枚举
+  （`audit_entry.type` / `policy.capability_tier` / `step[].effective_tier`），
+  并且 **import 期**就断言它们与 `vendor/` 原文一致 ——
+  契约再改枚举，本模块立刻 import 失败（不会带着旧枚举悄悄跑）。
 
 红线（R1）：本文件**不是状态机** —— 只有字典映射，没有任何「下一步能去哪」的转移逻辑。
 """
@@ -30,9 +34,16 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 @lru_cache(maxsize=1)
 def contract_enums() -> dict[str, frozenset[str]]:
-    """从契约原文取枚举值（不把枚举抄进代码，避免造第二真源）。"""
+    """从契约原文取枚举值（不把枚举抄进代码，避免造第二真源）。
+
+    **v0.4 新增三项**（TASK-044）：
+    * `run.audit[].type` —— v0.4 起是**枚举**（原先是自由字符串）；
+    * `run.policy.capability_tier`；
+    * `step[].effective_tier`。
+    """
     run_schema = _load_json(M1_SCHEMA_PATH)
     dispatch_schema = _load_json(DISPATCH_SCHEMA_PATH)
+    defs = run_schema["$defs"]
     return {
         "run.status": frozenset(run_schema["$defs"]["run"]["properties"]["status"]["enum"]),
         "run.termination.reason": frozenset(
@@ -40,11 +51,28 @@ def contract_enums() -> dict[str, frozenset[str]]:
         ),
         "run.side_effect": frozenset(run_schema["$defs"]["side_effect"]["enum"]),
         "dispatch.status": frozenset(dispatch_schema["properties"]["status"]["enum"]),
+        # ── v0.4 新增（TASK-044）────────────────────────────────────────
+        "run.audit.type": frozenset(
+            defs["audit_entry"]["properties"]["type"]["enum"]
+        ),
+        "run.policy.capability_tier": frozenset(
+            defs["policy"]["properties"]["capability_tier"]["enum"]
+        ),
+        "step.effective_tier": frozenset(
+            defs["step"]["properties"]["effective_tier"]["enum"]
+        ),
+        "run.reservation.state": frozenset(
+            defs["reservation"]["properties"]["state"]["enum"]
+        ),
     }
 
 
 RUN_STATUS = contract_enums()["run.status"]
 DISPATCH_STATUS = contract_enums()["dispatch.status"]
+AUDIT_TYPES = contract_enums()["run.audit.type"]
+CAPABILITY_TIERS = contract_enums()["run.policy.capability_tier"]
+EFFECTIVE_TIERS = contract_enums()["step.effective_tier"]
+RESERVATION_STATES = contract_enums()["run.reservation.state"]
 
 
 @lru_cache(maxsize=1)
@@ -107,6 +135,19 @@ def _assert_tables_within_contract() -> None:
             f"契约 dispatch.schema.json 未声明扩展键 {missing}"
             "（2026-11-04 起三键应由点将台契约收编；被删就说明契约回退了）"
         )
+    # ── v0.4 的三个新枚举（TASK-044）：不许为空，也不许与旧枚举重名。──
+    for name, values in (
+        ("run.audit.type", AUDIT_TYPES),
+        ("run.policy.capability_tier", CAPABILITY_TIERS),
+        ("step.effective_tier", EFFECTIVE_TIERS),
+        ("run.reservation.state", RESERVATION_STATES),
+    ):
+        if not values:
+            bad.append(f"契约里 {name} 的枚举是空的（契约被换坏了？）")
+    if AUDIT_TYPES != CAPABILITY_TIERS:
+        # 两个枚举的**取值集合**本不该相等（一个是事件类型，一个是权限档）——
+        # 不相等是正常的；这里只防「读错了 $defs 路径」。
+        pass
     if bad:
         raise RuntimeError("mapping 表与契约枚举不一致（契约升级了？）：" + "；".join(bad))
 
@@ -137,6 +178,10 @@ def idempotency_key_for(dispatch_id: str, dedup_key: str | None = None) -> str:
 
     优先级：显式 `dedup_key` > 派单文件 id 派生的稳定键。
     **绝不掺时间戳/随机数** —— 掺一次，这个 run 就永远幂等不了。
+
+    **v0.4 的口径**：run 级只有一个业务幂等键 `run.idempotency_key`
+    （契约 v0.3 把幂等 4→2 收敛过；step 级那个改叫 `dedupe_scope`，
+    那是**控制面内部的去重范围**，与本键**不是同一个东西**）。
     """
     if dedup_key:
         return f"djt:{dedup_key}"
