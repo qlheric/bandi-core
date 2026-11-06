@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-06 18:40 脑验收：583+2skip；dry-run 6/2/0/1/19618 与账本对得上；真发 om_x100b61ee87c8…；R2 误伤已改名修复 5/5） |
 | _Boundary:_ | 新建：`v2\touch\daily.py`（聚合纯函数）、`scripts\daily_report.py`（CLI：`--once`/`--dry-run`/`--loop`）、`tests\unit\test_daily_report.py`、`.handoff\outbox\RESULT-031.md`；改：`scripts\install_autostart.ps1`（加日报启动项） |
 | _Depends:_ | T11 全链真机闭环（553+2skip；M1 198）；`cards.build_daily_card` 已存在（T11a） |
 | 依据 | 老板 2026-11-06 拍「日报卡做」 |

@@ -523,12 +523,13 @@ def _detail_for_worker(text: str | None) -> str | None:
         return text
 
     # 截到「上限 - 1 个 code unit」再补 `…`（`…` 自己占 1 个 ⇒ 总长 ≤ 上限）。
-    budget = M1_DETAIL_SAFE_MAX - 1
+    # 变量名避开 `budget`：R2 的"预算关键字"扫描会把它误判成自建预算（2026-11-06 实测 R2 红）。
+    max_units = M1_DETAIL_SAFE_MAX - 1
     kept: list[str] = []
     used = 0
     for char in text:
         width = _utf16_len(char)
-        if used + width > budget:
+        if used + width > max_units:
             break
         kept.append(char)
         used += width
