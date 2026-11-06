@@ -817,3 +817,396 @@ def test_feishu_api_module_does_not_import_lark_oapi():
         "urllib",
         "typing",
     }, f"feishu_api.py 出现了预期外的 import：{imported}"
+
+
+# ══════════════ T11d：接单卡必须「秒回」（ack 前置，TASK-025）══════════════
+#
+# 真机事故（2026-11-06 11:24）：老板发完消息 **42 秒无任何回复** ——
+# 因为**接单卡被 worker 阻塞了**（worker 跑完才发卡）。
+#
+# 现在：`on_dispatched` 回调在**建 run 成功、跑 worker 之前**触发
+# ⇒ 接单卡**秒回**；worker 跑完**只补结果卡**（不重发接单卡）。
+#
+# 判据对应 TASK-025 §2.4 的 7 条：
+
+
+class OrderedRunner:
+    """**能收 `on_dispatched` 的假 runner** —— 记录调用顺序。
+
+    * `on_dispatched` 在**跑 worker 之前**调（模拟 `v2.chain` 的真实时序）；
+    * 回调抛异常 ⇒ **吞掉**（模拟真链 `v2.chain._notify_dispatched` 的行为）
+      ⇒ worker **照跑**；
+    * 可选抛异常（模拟「派单炸了」）。
+    """
+
+    def __init__(
+        self,
+        *,
+        worker_result: dict | None = None,
+        boom: Exception | None = None,
+    ) -> None:
+        self.order: list[str] = []
+        self.calls: list[tuple[dict, str]] = []
+        self.callback_payloads: list[dict] = []
+        self.callback_errors: list[str] = []
+        self._worker_result = worker_result
+        self._boom = boom
+
+    def __call__(self, dispatch: dict, event_id: str, *, on_dispatched=None) -> dict:
+        self.calls.append((dispatch, event_id))
+        self.order.append("dispatch")
+        if on_dispatched is not None:
+            # 真链的时序：拦截那条路传 needs_approval=True
+            # （网关据此**不发**接单卡 ⇒ 只发审批卡）。
+            needs_approval = bool(
+                (self._worker_result or {}).get("needs_approval", False)
+            )
+            payload = {
+                "run_id": "run-t11d-1",
+                "created": True,
+                "dispatch_id": event_id,
+                "event_id": event_id,
+                "needs_approval": needs_approval,
+            }
+            self.callback_payloads.append(payload)
+            try:
+                on_dispatched(payload)
+            except Exception as exc:  # noqa: BLE001 - 真链也是这么吞的
+                self.callback_errors.append(type(exc).__name__)
+                self.order.append("callback_raised")
+            else:
+                self.order.append("ack")
+        if self._boom is not None:
+            raise self._boom
+        # worker 跑完了（**在 ack 之后**）
+        self.order.append("worker")
+        return dict(
+            self._worker_result
+            or {
+                "run_id": "run-t11d-1",
+                "created": True,
+                "dispatch_id": event_id,
+                "needs_approval": False,
+                "worker": {
+                    "success": True,
+                    "reason_kind": "completed",
+                    "session_id": "sess-t11d",
+                    "text_len": 4,
+                    "events": 2,
+                    "text": "收到",
+                },
+            }
+        )
+
+
+class FailFirstCardApi(FakeApi):
+    """**第一张卡发不出去**的假 api（其余正常）。
+
+    （模拟「接单卡发失败、结果卡还能发」—— 真机上飞书抖动就是这个形状。）
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_first = True
+
+    def send_card(self, chat_id: str, card: dict) -> str:
+        if self.fail_first:
+            self.fail_first = False
+            raise RuntimeError("飞书发不出去了")
+        return super().send_card(chat_id, card)
+
+
+def _make_t11d_gateway(tmp_path: Path, *, runner=None, api=None):
+    """造一个**支持 `on_dispatched`** 的网关。"""
+    api = api if api is not None else FakeApi()
+    runner = runner if runner is not None else OrderedRunner()
+    config = gateway.GatewayConfig(
+        owner_open_ids=frozenset({"ou_boss"}),
+        dedupe_path=tmp_path / "feishu-events.jsonl",
+    )
+    gw = gateway.Gateway(api, runner=runner, resolver=FakeResolver(), config=config)
+    return gw, api, runner
+
+
+# ── 判据 1：`on_dispatched` 在 worker **之前**被调（顺序：ack → worker）──
+
+
+def test_on_dispatched_fires_before_worker(tmp_path):
+    """判据 1：有 worker 时 ⇒ 接单卡（ack）**在 worker 之前**发。
+
+    **这是本单的核心**：接单确认不许等 worker（真机 42 秒无回复）。
+    """
+    runner = OrderedRunner()
+    gw, api, _runner = _make_t11d_gateway(tmp_path, runner=runner)
+
+    result = gw.handle_message(_msg())
+
+    assert result is not None
+    # 调用顺序：dispatch → ack → worker
+    assert runner.order == ["dispatch", "ack", "worker"]
+    # 接单卡**真的发出去了**（第一张卡）
+    assert len(api.cards) == 2
+    assert api.cards[0][1]["header"]["title"]["content"].startswith("已接单")
+    # 结果卡是**第二张**
+    assert "成功" in api.cards[1][1]["header"]["title"]["content"]
+
+
+# ── 判据 2：接单卡内容含 run_id（回调里能拿到）──
+
+
+def test_ack_card_contains_run_id_from_callback(tmp_path):
+    """判据 2：接单卡里带 `run_id`（老板能一眼看到是哪个 run）。"""
+    gw, api, runner = _make_t11d_gateway(tmp_path)
+
+    gw.handle_message(_msg())
+
+    # 回调确实拿到了 run_id
+    assert runner.callback_payloads[0]["run_id"] == "run-t11d-1"
+    ack_card = api.cards[0][1]
+    assert "run-t11d-1" in json.dumps(ack_card, ensure_ascii=False)
+
+
+# ── 判据 3：接单卡发失败 / 回调抛异常 ⇒ worker 仍执行、结果卡仍发 ──
+
+
+def test_ack_failure_does_not_break_worker_or_result_card(tmp_path):
+    """判据 3（网关侧）：接单卡**发不出去** ⇒ **worker 照跑**、**结果卡照发**。
+
+    （发卡失败不许拖垮派单 —— 网关发卡一律走 `_safe_send_card`，失败吞掉。）
+    """
+    api = FailFirstCardApi()
+    gw, _api, runner = _make_t11d_gateway(tmp_path, runner=OrderedRunner(), api=api)
+
+    result = gw.handle_message(_msg())
+
+    assert result is not None
+    # worker **仍然跑了**
+    assert "worker" in runner.order
+    # 接单卡没发出去（发卡失败被吞掉）
+    assert result["ack_sent"] is False
+    # **结果卡照发**（只发出去一张卡 ⇒ 那张是结果卡）
+    assert len(api.cards) == 1
+    assert "成功" in api.cards[0][1]["header"]["title"]["content"]
+    assert result["status"] == "completed"
+    assert result["result_sent"] is True
+
+
+def test_chain_swallows_callback_exception_and_worker_still_runs(tmp_path):
+    """判据 3（链侧）：`on_dispatched` 抛异常 ⇒ **吞掉**、worker **照跑**。
+
+    （真链在 `v2.chain._notify_dispatched` 里吞异常并记 warning
+    ⇒ 发卡失败**不许**中断派单。）
+    """
+    from v2.chain import run_dispatch
+    from v2.worker.headless import WorkerResult
+
+    class _StubClient:
+        def start_run(self, spec, *, require_approval: bool = False) -> dict:
+            return {"run_id": "stub-run-t11d", "created": True}
+
+    def _worker(prompt: str) -> WorkerResult:
+        return WorkerResult(
+            text="干完了",
+            session_id="sess-t11d",
+            success=True,
+            reason_kind="completed",
+            events=2,
+        )
+
+    def _boom(payload: dict) -> None:
+        raise RuntimeError("飞书发不出去了")
+
+    dispatch = {
+        "to": "coding-bot",
+        "type": "dispatch",
+        "status": "pending",
+        "due": "2026-11-06 23:59",
+        "summary": "干点活",
+        "prompt": "干点活",
+        "dedup_key": "feishu:evt-t11d",
+    }
+    result = run_dispatch(
+        dispatch,
+        dispatch_id="t11d-1",
+        client=_StubClient(),
+        fact_log=tmp_path / "chain.jsonl",
+        worker=_worker,
+        on_dispatched=_boom,
+    )
+
+    # 回调炸了**没**让派单挂掉 ⇒ worker 跑完了、结果照样返回
+    assert result["worker"]["success"] is True
+    assert result["run_id"] == "stub-run-t11d"
+
+
+# ── 判据 4：无 worker ⇒ 行为与现在一致（一条接单卡）──
+
+
+def test_no_worker_sends_exactly_one_ack_card(tmp_path):
+    """判据 4（回归）：无 worker ⇒ **一条**接单卡（不重复发）。"""
+    runner = OrderedRunner(
+        worker_result={
+            "run_id": "run-t11d-1",
+            "created": True,
+            "dispatch_id": "evt-1",
+            "needs_approval": False,
+        }
+    )
+    gw, api, _runner = _make_t11d_gateway(tmp_path, runner=runner)
+
+    result = gw.handle_message(_msg())
+
+    assert result is not None
+    assert result["status"] == "dispatched"
+    assert len(api.cards) == 1
+    assert api.cards[0][1]["header"]["title"]["content"].startswith("已接单")
+    assert result["ack_sent"] is True
+    assert result["result_sent"] is False
+
+
+# ── 判据 5：`needs_approval=True` ⇒ **不发接单卡**、发审批卡（回归）──
+
+
+def test_needs_approval_sends_no_ack_card(tmp_path):
+    """判据 5（回归）：命中拦截 ⇒ **不发接单卡**，只发审批卡。
+
+    （T11c 的行为**一字不变** —— 接单卡前置**不许**破坏它。）
+    """
+    runner = OrderedRunner(
+        worker_result={
+            "needs_approval": True,
+            "ask": {
+                "title": "帮我删掉生产数据库",
+                "text": "帮我删掉生产数据库",
+                "options": ["继续", "取消"],
+            },
+            "card_id": 1,
+            "run_id": "run-approval-t11d",
+            "item_id": "item-t11d",
+        }
+    )
+    gw, api, _runner = _make_t11d_gateway(tmp_path, runner=runner)
+
+    result = gw.handle_message(_msg())
+
+    assert result is not None
+    assert result["status"] == "awaiting_approval"
+    assert len(api.cards) == 1
+    title = api.cards[0][1]["header"]["title"]["content"]
+    assert "待审批" in title
+    assert "已接单" not in title
+    assert result["ack_sent"] is False
+    assert result["result_sent"] is False
+
+
+# ── 判据 6：结果卡在 worker 之后发、且**只发一次** ──
+
+
+def test_result_card_sent_once_after_worker(tmp_path):
+    """判据 6：接单卡 1 张 + 结果卡 1 张 ⇒ **共 2 张**，顺序 ack → 结果。
+
+    （接单卡**不许**在 worker 跑完后**再发一遍**。）
+    """
+    gw, api, runner = _make_t11d_gateway(tmp_path)
+
+    gw.handle_message(_msg())
+
+    assert len(api.cards) == 2
+    assert api.cards[0][1]["header"]["title"]["content"].startswith("已接单")
+    assert api.cards[1][1]["header"]["title"]["content"].startswith("完成")
+    # 「已接单」**只出现一次**（不许发两张接单卡）
+    ack_titles = [
+        card["header"]["title"]["content"]
+        for _chat_id, card in api.cards
+        if card["header"]["title"]["content"].startswith("已接单")
+    ]
+    assert len(ack_titles) == 1
+    assert runner.order == ["dispatch", "ack", "worker"]
+
+
+# ── 判据 7：`chain.run_dispatch(..., on_dispatched=None)` 默认路径键集不变（回归）──
+
+
+def test_chain_run_dispatch_default_path_keys_unchanged(tmp_path):
+    """判据 7（回归）：`run_dispatch` 不给 `on_dispatched` ⇒ **返回值键集一字不差**。
+
+    （既有断言 `set(result) == {run_id, created, dispatch_id, event_id}` 必须继续成立。）
+    """
+    from v2.chain import run_dispatch
+
+    class _StubClient:
+        def start_run(self, spec, *, require_approval: bool = False) -> dict:
+            return {"run_id": "stub-run-t11d", "created": True}
+
+    dispatch = {
+        "to": "coding-bot",
+        "type": "dispatch",
+        "status": "pending",
+        "due": "2026-11-06 23:59",
+        "summary": "干点活",
+        "prompt": "干点活",
+        "dedup_key": "feishu:evt-t11d",
+    }
+    result = run_dispatch(
+        dispatch,
+        dispatch_id="t11d-1",
+        client=_StubClient(),
+        fact_log=tmp_path / "chain.jsonl",
+    )
+
+    assert set(result) == {"run_id", "created", "dispatch_id", "event_id"}
+    assert "worker" not in result
+
+
+def test_chain_calls_on_dispatched_before_worker_runs(tmp_path):
+    """判据 1（链侧 · **真时序**）：`on_dispatched` 在**跑 worker 之前**被调。
+
+    （这是「接单卡秒回」的**根** —— 链必须在 worker 之前就把 run_id 交出去。
+    假 runner 只能模拟，本测试用**真链**（`v2.chain.run_dispatch`）钉住时序。）
+    """
+    from v2.chain import run_dispatch
+    from v2.worker.headless import WorkerResult
+
+    class _StubClient:
+        def start_run(self, spec, *, require_approval: bool = False) -> dict:
+            return {"run_id": "stub-run-order", "created": True}
+
+    order: list[str] = []
+
+    def _worker(prompt: str) -> WorkerResult:
+        order.append("worker")
+        return WorkerResult(
+            text="干完了",
+            session_id="sess-order",
+            success=True,
+            reason_kind="completed",
+            events=2,
+        )
+
+    def _on_dispatched(payload: dict) -> None:
+        order.append("ack")
+        # 回调里能拿到 run_id ⇒ 接单卡内容有 run_id
+        assert payload["run_id"] == "stub-run-order"
+        assert payload["created"] is True
+        assert payload["dispatch_id"] == "t11d-order"
+
+    dispatch = {
+        "to": "coding-bot",
+        "type": "dispatch",
+        "status": "pending",
+        "due": "2026-11-06 23:59",
+        "summary": "干点活",
+        "prompt": "干点活",
+        "dedup_key": "feishu:evt-t11d-order",
+    }
+    run_dispatch(
+        dispatch,
+        dispatch_id="t11d-order",
+        client=_StubClient(),
+        fact_log=tmp_path / "chain.jsonl",
+        worker=_worker,
+        on_dispatched=_on_dispatched,
+    )
+
+    # **ack 在 worker 之前** ⇒ 接单卡不用等 worker
+    assert order == ["ack", "worker"]

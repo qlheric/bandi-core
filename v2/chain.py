@@ -59,12 +59,27 @@ V2 侧只需要一条**自己的**事实流水（「这张派单在什么时候�
 
 **不传 `governor` / `governance_dir` ⇒ `resolve_approval` 的行为与原来一字不差**
 （返回值键集、双库三条记录、异常类型，全都不变）。
+
+**接单卡前置（T11d / TASK-025）**：`run_dispatch` 与 `run_dispatch_guarded`
+各多一个**可选**参数 `on_dispatched`（回调）：
+
+1. **在「建 run 成功之后、跑 worker 之前」调用一次** ——
+   上层（飞书网关）据此**立刻**发「已接单」卡，**不必等 worker 跑完**
+   （真机事故：2026-11-06 11:24 老板发消息后 **42 秒无任何回复**
+   —— 接单确认被 worker 阻塞了）；
+2. 回调参数 = `{"run_id", "created", "dispatch_id", "event_id", "needs_approval"}`；
+3. 回调**抛异常 ⇒ 吞掉并记 warning** ——
+   发卡失败**不许**中断派单（worker 还得跑，结果卡还得发）。
+
+**不传 `on_dispatched` ⇒ 行为与原来一字不差**（返回值键集、事实日志、异常类型，
+全都不变）。
 """
 
 from __future__ import annotations
 
 import datetime as _dt
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -78,6 +93,9 @@ from .domain.event import event_from_dispatch
 from .governance import metrics
 from .governance.state import Governor, Switch
 from .worker.headless import WorkerResult
+
+#: 本模块的日志器（**不打印 secret**）。
+LOGGER = logging.getLogger("v2.chain")
 
 #: 事实日志的默认位置。`var/` 在本仓 `.gitignore` 里（运行产物，不入库）。
 DEFAULT_FACT_LOG = Path("var") / "chain.jsonl"
@@ -155,7 +173,7 @@ class GovernanceBlocked(RuntimeError):
     * `switch` —— 当时的总开关值（`on` / `read_only` / `off`；拿不到时 `None`）；
     * `deadman_ok` —— 死人开关（心跳 TTL）是否通过（拿不到时 `None`）。
 
-    **抛在起 run 之前** —— 不许先建 run 再拦（那会留下一个没人跑、
+    **抛在起跑之前** —— 不许先建 run 再拦（那会留下一个没人跑、
     也没人管的孤儿 run）。
     """
 
@@ -222,6 +240,31 @@ def read_facts(fact_log: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _notify_dispatched(
+    on_dispatched: Callable[[dict[str, Any]], None] | None,
+    payload: Mapping[str, Any],
+) -> None:
+    """通知上层「**run 已建好**」（T11d）—— 用来**立刻**发接单卡。
+
+    * **没给回调** ⇒ 什么都不做（老路径**一字不变**）；
+    * 回调**抛异常 ⇒ 吞掉并记 warning** ——
+      发卡失败**不许**中断派单（worker 还得跑、结果卡还得发）。
+
+    **为什么必须吞**：回调是上层的「发卡」动作（网络调用）⇒ 网络抖动、
+    卡片模板出错都不该让整条链挂掉（真机：接单卡发不出去时，worker 照样跑）。
+    """
+    if on_dispatched is None:
+        return
+    try:
+        on_dispatched(dict(payload))
+    except Exception as exc:  # noqa: BLE001 - 发卡失败不许拖垮派单
+        LOGGER.warning(
+            "on_dispatched 回调抛异常（已吞掉，不影响派单）：%s: %s",
+            type(exc).__name__,
+            exc,
+        )
+
+
 def _resolve_prompt(dispatch: Mapping[str, Any], prompt: str | None) -> str:
     """定出这条派单要交给 worker 的 prompt 文本。
 
@@ -279,7 +322,7 @@ def _governance_block_reason(governor: Governor) -> str:
     分三种情形说清楚（事后看日志不用猜）：
 
     * 总开关不是 `on`（`read_only` / `off`）⇒ 说清是哪个值；
-    * 开关是 `on` 但**死人开关没通过**（没心跳 / 心跳超时）⇒ 说清是没心跳；
+    * 开关是 `on` 但**死人开关没通过**（没心跳 / 心跳已超时）⇒ 说清是没心跳；
     * 其它（理论上不该到这）⇒ 说「状态不明」。
 
     **注意 `read_only` 也拦**：只读态连「开跑」都不给（T6a 的口径）。
@@ -374,6 +417,7 @@ def _run_dispatch_core(
     governor: Governor | None = None,
     governance_dir: Path | None = None,
     include_text: bool = False,
+    on_dispatched: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """起 run ⇒（可选）跑 worker ⇒ 落事实日志 ⇒（可选）治理记账。
 
@@ -392,6 +436,9 @@ def _run_dispatch_core(
     * **用量先记**：token 已经花掉了 —— 墙钟超限不让账本少记这一笔；
     * **墙钟后结算**：超限 ⇒ 抛 `WallclockExceeded`（这次 tick 按 `Governor` 的规矩
       **不落账**，只记事件日志）。
+
+    **接单卡前置（T11d）**：建 run 成功 ⇒ 立刻 `on_dispatched` 通知上层
+    （**在跑 worker 之前**）⇒ 上层可以马上回「已接单」。
     """
     event = event_from_dispatch(dispatch, dispatch_id=dispatch_id)
     request = mapping.provisional_run_request(
@@ -423,6 +470,20 @@ def _run_dispatch_core(
         "dispatch_id": dispatch_id,
         "event_id": event.id,
     }
+
+    # ─── 接单卡前置（T11d）：**建 run 成功 ⇒ 立刻通知上层** ─────────────
+    # 在**跑 worker 之前** ⇒ 上层（飞书网关）不用等 worker 跑完就能回「已接单」
+    # （真机事故：42 秒无任何回复 ⇒ 接单确认被 worker 阻塞了）。
+    _notify_dispatched(
+        on_dispatched,
+        {
+            "run_id": run_id,
+            "created": created,
+            "dispatch_id": dispatch_id,
+            "event_id": event.id,
+            "needs_approval": False,
+        },
+    )
 
     # ─── worker 那一步（可选）──────────────────────────────────────────────
     if worker is None:
@@ -482,6 +543,7 @@ def run_dispatch(
     worker: Callable[[str], WorkerResult] | None = None,
     prompt: str | None = None,
     include_text: bool = False,
+    on_dispatched: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """跑一条派单：起一个 run（可选地让 worker 真跑一遍）并把结果落进事实日志。
 
@@ -520,6 +582,10 @@ def run_dispatch(
     :param worker: 「跑一条 prompt」的函数（如 `v2.worker.headless.run_headless`）。
         **缺省 `None` ⇒ 行为与 T3a 完全一致**（不起 worker、只落第一行事实）。
     :param prompt: 显式 prompt；缺省则从 `dispatch["prompt"]` / `dispatch["title"]` 取。
+    :param on_dispatched: **可选**回调 —— **建 run 成功之后、跑 worker 之前**调一次
+        （参数含 `run_id` / `created` / `dispatch_id` / `event_id` / `needs_approval`）。
+        回调抛异常 ⇒ **吞掉并记日志**（不许中断派单）。
+        **不给 ⇒ 行为与原来一字不差**。
     """
     return _run_dispatch_core(
         dispatch,
@@ -529,6 +595,7 @@ def run_dispatch(
         worker=worker,
         prompt=prompt,
         include_text=include_text,
+        on_dispatched=on_dispatched,
     )
 
 
@@ -562,6 +629,7 @@ def run_dispatch_guarded(
     governor: Governor | None = None,
     governance_dir: Path | None = None,
     include_text: bool = False,
+    on_dispatched: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """**带审批闸 + 治理闸**地跑一条派单（向后兼容：没命中 ⇒ 与 `run_dispatch` 完全一致）。
 
@@ -595,6 +663,15 @@ def run_dispatch_guarded(
     **向后兼容**：`governor` 与 `governance_dir` **都没给** ⇒ 返回值键集、
     事实日志、异常类型与 T4b-2a **一字不差**（治理的返回值**不加任何键**）。
 
+    **接单卡前置（T11d）**：给了 `on_dispatched` ⇒ **建 run 成功之后**调一次：
+
+    * 未命中那条路 ⇒ 在**跑 worker 之前**调（参数 `needs_approval=False`）
+      ⇒ 上层可以**立刻**发「已接单」卡；
+    * 命中那条路 ⇒ 也调一次（参数 `needs_approval=True`）
+      ⇒ 上层据此**不发**接单卡（只发审批卡）。
+
+    回调抛异常 ⇒ **吞掉并记日志**（不许中断派单）。
+
     **关于 `card_id` 放在返回体的哪一层**：放在**返回体的顶层**（`result["card_id"]`），
     **不放进 `ask` 里** —— `ask` 的形状是契约 `$defs/ask`
     （`additionalProperties: false` ⇒ 多一个 `card_id` 就**不合契约**）。
@@ -618,6 +695,9 @@ def run_dispatch_guarded(
         给了才做起跑闸与墙钟结算，**没给 ⇒ 一律不放行也不拦**（旧行为）。
     :param governance_dir: 治理目录（用量账落在这里）；给了且 worker 报了 usage
         ⇒ 记一条 `usage.jsonl`；**没给 ⇒ 不记**。
+    :param on_dispatched: **可选**回调 —— **建 run 成功之后、跑 worker 之前**调一次
+        （参数含 `run_id` / `created` / `dispatch_id` / `event_id` / `needs_approval`）。
+        回调抛异常 ⇒ **吞掉并记日志**。**不给 ⇒ 行为与原来一字不差**。
     """
     # 0. 起跑闸：**先问能不能跑** —— 不许先建 run 再拦。
     if governor is not None and not governor.can_start_run():
@@ -644,6 +724,7 @@ def run_dispatch_guarded(
             governor=governor,
             governance_dir=governance_dir,
             include_text=include_text,
+            on_dispatched=on_dispatched,
         )
         outcome["needs_approval"] = False
         return outcome
@@ -669,6 +750,19 @@ def run_dispatch_guarded(
             "created": created,
             "event_id": event.id,
             "dedup_key": event.dedup_key,
+        },
+    )
+
+    # 接单卡前置（T11d）：**run 建好了** ⇒ 通知上层
+    # （`needs_approval=True` ⇒ 上层**不发**接单卡，只发审批卡）。
+    _notify_dispatched(
+        on_dispatched,
+        {
+            "run_id": run_id,
+            "created": created,
+            "dispatch_id": dispatch_id,
+            "event_id": event.id,
+            "needs_approval": True,
         },
     )
 
@@ -722,7 +816,7 @@ def resolve_approval(
     governance_dir: Path | None = None,
     include_text: bool = False,
 ) -> dict[str, Any]:
-    """把**人工决定**接上去：调 M1 `resume` + 记双库 + （approve 时）跑 worker。
+    """把**人工决定**接上去：调 M1 `resume` + 记双库 +（approve 时）跑 worker。
 
     步骤：
 
@@ -771,9 +865,9 @@ def resolve_approval(
       —— **抛在 `client.resume_run` 之前**：治理关停时连 resume 都不发，
       run 的状态**仍然停在 `waiting_approval`**（不会被放行）。
       `deny` 不跑 worker ⇒ **不设闸**（没有要开跑的东西）。
-    * **墙钟**：worker 真跑前后 `time.monotonic()` 计时 ⇒ `governor.tick_run(...)`
+    * **墙钟**：worker 真跑前后 `time.monotonic()` 计时 ⇒ `governor.tick_run(run_id, elapsed)`
       ⇒ 超限抛 `WallclockExceeded`（**原样透出，不吞**）。
-    * **用量**：`governance_dir` 给了且 worker 报了 usage ⇒ `metrics.record_usage(...)`
+    * **用量**：`governance_dir` 给了且 worker 报了 usage ⇒ 记一条 `usage.jsonl`
       （空 usage **不记**，不造假数）。
 
     **向后兼容**：两个参数**都没给** ⇒ 返回值键集、双库三条记录、异常类型

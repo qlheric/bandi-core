@@ -88,10 +88,32 @@
 ⇒ 父目录就是 `data_dir` ⇒ 引导会话文件 `<data_dir>/feishu-bootstrap-chat.txt`
 与记录文件 `<data_dir>/feishu-first-sender.json` 都在同一个 `data_dir` 里
 （⇒ **不需要改 `scripts/feishu_gateway.py`**）。
+
+**T11d 的小改（接单卡必须「秒回」）**
+
+真机事故（2026-11-06 11:24）：老板发完消息 **42 秒没有任何回复** ——
+因为**接单卡被 worker 阻塞了**（worker 跑完才发卡）。
+
+现在改成：
+
+1. `handle_message` 调 runner 时**带上 `on_dispatched` 回调**
+   （**只有 runner 支持这个关键字时才带** —— 见 `_takes_keyword`；
+   不支持的 runner ⇒ 老路径**一字不变**）；
+2. runner 在**建 run 成功之后、跑 worker 之前**调这个回调
+   ⇒ 回调里**立刻发接单卡** ⇒ 老板 2 秒内看到「已接单」；
+3. worker 跑完后：**不再重发接单卡**，只发**结果卡**；
+4. `needs_approval=True` ⇒ **不发接单卡**（只发审批卡 —— 回归不变）。
+
+**为什么回调抛异常不许中断派单**（真机：发卡失败也得让 worker 跑完）：
+回调异常由 `v2.chain` 吞掉并记日志（`logger.warning`）⇒ 网关侧**不必**兜。
+
+**返回体多了两个键**：`ack_sent`（接单卡有没有发出去）与 `result_sent`
+（结果卡有没有发出去）—— 便于真机日志一眼看出「接单秒回有没有成功」。
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -137,6 +159,30 @@ BOOTSTRAP_CLAIM_TEXT = (
     "已认领：这个会话已绑定为老板的指令入口"
     "（后续可用 scripts/feishu_allow.py --confirm 锁死）"
 )
+
+
+def _takes_keyword(func: Any, name: str) -> bool:
+    """这个可调用对象**接不接受**某个关键字参数。
+
+    **为什么需要它（T11d）**：接单卡前置靠 `runner(..., on_dispatched=…)` ——
+    但**老的 runner 替身**（测试里的假 runner）**只收两个位置参数** ⇒
+    直接传关键字会让它们炸 ⇒ 先问一句再传。
+
+    * 显式声明了这个参数 ⇒ `True`；
+    * 有 `**kwargs` ⇒ `True`；
+    * 看不出来（`inspect` 失败）⇒ `False`（**宁可走老路**，不冒险）。
+    """
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):  # pragma: no cover - 极端的内建对象
+        return False
+    parameters = signature.parameters
+    if name in parameters:
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
 
 
 @dataclass(frozen=True)
@@ -200,7 +246,8 @@ class Gateway:
     """飞书网关（全部依赖注入 ⇒ 可纯单测）。
 
     :param api: 有 `send_text` / `send_card` 的对象。
-    :param runner: 建派单的函数 `(dispatch, event_id) -> dict`。
+    :param runner: 建派单的函数 `(dispatch, event_id) -> dict`
+        （**可选**支持 `on_dispatched=` 关键字 ⇒ 接单卡前置，T11d）。
     :param resolver: 落地审批决定的函数 `(card_id, item_id, approved) -> dict`。
     :param config: 网关配置。
     :param resolver_with_run_id: **可选**的审批落地函数
@@ -213,7 +260,7 @@ class Gateway:
         self,
         api: Any,
         *,
-        runner: Callable[[dict, str], dict],
+        runner: Callable[..., dict],
         resolver: Callable[[int, str, bool], dict],
         config: GatewayConfig,
         resolver_with_run_id: Callable[[int, str, bool, str], dict] | None = None,
@@ -223,6 +270,9 @@ class Gateway:
         self._resolver = resolver
         self._config = config
         self._resolver_with_run_id = resolver_with_run_id
+        # T11d：runner **接不接受** `on_dispatched` 关键字 ⇒ 决定接单卡能不能前置。
+        # 不接受 ⇒ 老路径一字不变（不传这个关键字）。
+        self._runner_takes_on_dispatched = _takes_keyword(runner, "on_dispatched")
 
     # ── 对外属性 ──
     @property
@@ -249,6 +299,9 @@ class Gateway:
         **引导期**（owner 空 + 引导会话）：非白名单的发送者**也会被放行**，
         并记下 first-sender + 发一次「已认领」提示 ⇒ 返回里带
         `bootstrap_claimed=True`。
+
+        **T11d**：接单卡**前置**（runner 建 run 成功后立刻发，不等 worker）；
+        返回里带 `ack_sent`（接单卡有没有发出去）与 `result_sent`（结果卡有没有发出去）。
         """
         # 1. 鉴权（**在最前**：不认识的人连去重表都不该占位）
         #    引导期例外：owner 空 + 引导会话 ⇒ 放行并**认领**（T11b-3）。
@@ -278,22 +331,55 @@ class Gateway:
         dispatch = events.message_to_dispatch(msg, to=self._config.default_to)
 
         # 4. 派单（runner 抛异常 ⇒ 不向飞书抛）
+        #
+        # **T11d**：接单卡**前置** —— runner 在**建 run 成功后、跑 worker 之前**
+        # 调 `on_dispatched` ⇒ 老板 2 秒内就能看到「已接单」（不等 worker）。
+        # `ack_state` 记住接单卡发没发 ⇒ worker 跑完**不再重发**接单卡。
+        ack_state = {"attempted": False, "sent": False}
+
+        def _on_dispatched(payload: Mapping[str, Any]) -> None:
+            """runner 回调：**run 已建好** ⇒ 立刻发接单卡。
+
+            * `needs_approval=True` ⇒ **不发接单卡**（命中拦截 ⇒ 只发审批卡）；
+            * 发不出去 ⇒ 记 `sent=False`（**不抛** —— 链那边也会兜住）。
+            """
+            if bool(payload.get("needs_approval")):
+                LOGGER.info(
+                    "命中拦截 ⇒ 不发接单卡（只发审批卡）：run=%s",
+                    payload.get("run_id") or "",
+                )
+                return
+            card = self._build_ack_card(dispatch, payload, msg.event_id)
+            ack_state["attempted"] = True
+            ack_state["sent"] = self._safe_send_card(msg.chat_id, card)
+            if ack_state["sent"]:
+                LOGGER.info("已发接单卡：run=%s", payload.get("run_id") or "")
+
         try:
-            result = self._runner(dispatch, msg.event_id)
+            if self._runner_takes_on_dispatched:
+                result = self._runner(
+                    dispatch, msg.event_id, on_dispatched=_on_dispatched
+                )
+            else:
+                # 老 runner（只收两个位置参数）⇒ **一字不变**地走老路。
+                result = self._runner(dispatch, msg.event_id)
         except Exception as exc:  # noqa: BLE001 - 网关不许因一条消息崩
+            # 接单卡已发 ⇒ **只补一条失败文本**（**不发**「失败」卡）。
             self._safe_send_text(msg.chat_id, f"失败：{exc}（已记录）")
             return {
                 "status": "failed",
                 "reason": type(exc).__name__,
                 "error": str(exc),
+                "ack_sent": bool(ack_state["sent"]),
+                "result_sent": False,
             }
 
         result = result if isinstance(result, Mapping) else {}
 
         # ── 5. 三支分派（**只发一张卡**）───────────────────────────────
         # ① 命中拦截 ⇒ 发**审批卡**（不发接单卡）；
-        # ② 有 worker 结果 ⇒ 发**结果卡**；
-        # ③ 都没有 ⇒ 发**接单卡**（现状，行为一字不变）。
+        # ② 有 worker 结果 ⇒ 发**结果卡**（接单卡**已经**在回调里发过了 ⇒ 不重发）；
+        # ③ 都没有 ⇒ 发**接单卡**（**行为一字不变**）。
         needs_approval = bool(result.get("needs_approval", False))
         worker = result.get("worker")
         worker_map = worker if isinstance(worker, Mapping) else None
@@ -326,40 +412,47 @@ class Gateway:
                 "run_id": str(result.get("run_id") or ""),
                 "needs_approval": True,
                 "card_sent": card_sent,
+                "ack_sent": bool(ack_state["sent"]),
+                "result_sent": False,
                 "bootstrap_claimed": bootstrap_claimed,
             }
 
         # ② 结果卡（有 worker 结果 ⇒ 老板能直接看到干完了什么）
+        #
+        # **接单卡不重发** —— 它在 `on_dispatched` 回调里已经发过了（T11d）。
+        # （老 runner 不支持回调 ⇒ 这条路**只发结果卡** ⇒ 与 T11c 一字不差。）
         if worker_map is not None:
             run_id = str(result.get("run_id") or "")
             result_card = self._build_result_card(run_id, worker_map)
-            card_sent = self._safe_send_card(msg.chat_id, result_card)
+            result_sent = self._safe_send_card(msg.chat_id, result_card)
+            if result_sent:
+                LOGGER.info("已发结果卡：run=%s", run_id)
             return {
                 "status": "completed",
                 "dispatch": dict(dispatch),
                 "run_id": run_id,
                 "needs_approval": False,
-                "card_sent": card_sent,
+                "card_sent": result_sent,
+                "ack_sent": bool(ack_state["sent"]),
+                "result_sent": result_sent,
                 "bootstrap_claimed": bootstrap_claimed,
                 "worker": dict(worker_map),
             }
 
         # ③ 接单卡（**行为一字不变** —— 没有 worker 的老路径）
-        ack = cards.build_dispatch_ack(
-            dispatch_id=str(result.get("dispatch_id") or msg.event_id),
-            run_id=str(result.get("run_id") or ""),
-            to=str(dispatch.get("to") or self._config.default_to),
-            summary=str(dispatch.get("summary") or ""),
-            eta=str(result["eta"]) if result.get("eta") else None,
-        )
-        ack_sent = self._safe_send_card(msg.chat_id, ack)
+        if not ack_state["attempted"]:
+            ack_state["attempted"] = True
+            ack_state["sent"] = self._safe_send_card(
+                msg.chat_id, self._build_ack_card(dispatch, result, msg.event_id)
+            )
 
         return {
             "status": "dispatched",
             "dispatch": dict(dispatch),
             "run_id": str(result.get("run_id") or ""),
             "needs_approval": False,
-            "ack_sent": ack_sent,
+            "ack_sent": bool(ack_state["sent"]),
+            "result_sent": False,
             "bootstrap_claimed": bootstrap_claimed,
         }
 
@@ -417,6 +510,31 @@ class Gateway:
         if click.approved:
             return {"type": TOAST_SUCCESS, "content": "已继续，正在执行"}
         return {"type": TOAST_SUCCESS, "content": "已取消"}
+
+    # ── 内部：接单卡（T11d 前置）────────────────────────────────────────
+
+    @staticmethod
+    def _build_ack_card(
+        dispatch: Mapping[str, Any],
+        payload: Mapping[str, Any],
+        fallback_dispatch_id: str = "",
+    ) -> dict[str, Any]:
+        """造**接单卡**（`cards.build_dispatch_ack`）。
+
+        `payload` 可以是 runner 回调给的 `on_dispatched` 参数
+        （含 `run_id` / `dispatch_id`），也可以是 runner 的返回值
+        （老路径，含 `eta`）⇒ **同一张卡，两种来源**。
+
+        `dispatch_id` 的兜底顺序：`payload` 里的 → `fallback_dispatch_id`
+        （消息的 `event_id`）⇒ **绝不**出现空串（卡片标题要能认）。
+        """
+        return cards.build_dispatch_ack(
+            dispatch_id=str(payload.get("dispatch_id") or fallback_dispatch_id or ""),
+            run_id=str(payload.get("run_id") or ""),
+            to=str(dispatch.get("to") or ""),
+            summary=str(dispatch.get("summary") or ""),
+            eta=str(payload["eta"]) if payload.get("eta") else None,
+        )
 
     # ── 内部：结果卡（T11c）──────────────────────────────────────────
 

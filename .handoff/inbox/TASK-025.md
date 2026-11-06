@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-06 12:00 脑验收：484 绿；两组阴性对照真红；**脑侧重启时抓修启动级 bug `timeout`→`timeout_s`**；真机待一次用户消息） |
 | _Boundary:_ | 改：`v2\chain.py`（**只加可选回调参数，默认行为不变**）、`v2\touch\gateway.py`、`scripts\feishu_gateway.py`（仅日志/接线）、`tests\unit\test_touch_gateway.py`、`.handoff\outbox\RESULT-025.md` |
 | _Depends:_ | T11c（475 绿）；真机事故：2026-11-06 11:24 老板发消息后 **42 秒无任何回复** |
 | 依据 | 真机日志：11:24:00 收到 → 11:24:40 worker 成功 → 11:24:42 才发卡。**接单卡被 worker 阻塞** |

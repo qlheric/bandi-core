@@ -41,6 +41,19 @@ python scripts/feishu_gateway.py show-owner       # 打印已记录的 first sen
 * **结果卡** —— runner 用 `run_dispatch_guarded(..., include_text=True)`
   ⇒ worker 跑完的文本摘要能进结果卡；
 * **启动摘要** —— `worker：开` 时打印 `profile` / `timeout` / **凭据来源（名称，不含值）**。
+
+**T11d：接单卡必须「秒回」（ack 前置）**
+
+真机事故（2026-11-06 11:24）：老板发完消息 **42 秒没有任何回复** ——
+**接单卡被 worker 阻塞了**（worker 跑完才发卡）。
+
+现在：
+
+* `runner` **多收一个 `on_dispatched` 关键字**（`v2.chain` 在**建 run 成功、
+  跑 worker 之前**调它）⇒ 网关**立刻**回「已接单」卡 ⇒ **不等 worker**；
+* **四步日志**（每步一行、带时间 —— 下次事故一眼定位）：
+  ① 收到消息 → ② 已发接单卡（run=…）→ ③ worker 开始 → ④ worker 完成
+  （success/reason/耗时）→ ⑤ 已发结果卡。
 """
 
 from __future__ import annotations
@@ -51,6 +64,7 @@ import logging
 import os
 import signal
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -153,6 +167,13 @@ def _build_admit_hook(config: Any, logger: logging.Logger) -> Any:
     """
 
     def _admit(msg: Any) -> bool:
+        # ── 四步日志之①：收到消息（带时间）──
+        logger.info(
+            "① 收到消息：event_id=%s chat_id=%s message_id=%s",
+            getattr(msg, "event_id", ""),
+            getattr(msg, "chat_id", ""),
+            getattr(msg, "message_id", ""),
+        )
         if not config.is_chat_allowed(msg.chat_id):
             logger.info(
                 "会话不在白名单 ⇒ 拒收：chat_id=%s open_id=%s",
@@ -186,10 +207,11 @@ def _build_gateway(
     client: Any,
     runner_worker: Any = None,
     governance_dir: Path | None = None,
+    logger: logging.Logger | None = None,
 ) -> Any:
     """把 `Gateway` 的三个注入点接到**真实现**上。
 
-    * `runner` —— `run_dispatch_guarded`（真链）；
+    * `runner` —— `run_dispatch_guarded`（真链，**T11d 起支持 `on_dispatched`**）；
     * `resolver_with_run_id` —— `resolve_approval`（真审批）；
     * `resolver` —— 保留三参版（**没有 run_id 上下文 ⇒ 明确报错**，
       不许猜一个 run_id 去续跑）。
@@ -199,14 +221,24 @@ def _build_gateway(
     from v2.chain import resolve_approval, run_dispatch_guarded
     from v2.touch.gateway import Gateway, GatewayConfig
 
+    log = logger if logger is not None else logging.getLogger("feishu_gateway")
     context_store = ContextStore(config.data_dir / "context")
     governor = _build_governor(governance_dir) if governance_dir else None
 
-    def _runner(dispatch: dict, event_id: str) -> dict:
+    def _runner(
+        dispatch: dict,
+        event_id: str,
+        *,
+        on_dispatched: Any = None,
+    ) -> dict:
         """**真链**：起 run（可能命中审批闸 ⇒ 建 `waiting_approval` 的 run）。
 
         `include_text=True` ⇒ worker 跑完的**文本摘要**随结果一起回来
         ⇒ 网关能把它放进**结果卡**（T11c）。
+
+        **`on_dispatched`**（T11d）：`v2.chain` 在**建 run 成功、跑 worker 之前**
+        调它 ⇒ 网关**立刻**回「已接单」卡 ⇒ **不等 worker**
+        （真机事故：42 秒无任何回复）。
         """
         return run_dispatch_guarded(
             dispatch,
@@ -219,6 +251,7 @@ def _build_gateway(
             governor=governor,
             governance_dir=governance_dir,
             include_text=True,
+            on_dispatched=on_dispatched,
         )
 
     def _prompt_for_item(item_id: str) -> str:
@@ -340,10 +373,13 @@ def _make_worker(
     **凭据注入**：key 只进子进程的 `env_extra` —— **不打印、不落盘**。
     读不到 key ⇒ **打警告并继续**（dsh 可能用它自己的配置，不该因此起不来）。
 
+    **T11d 日志**：worker 跑之前打「③ worker 开始」，跑完打
+    「④ worker 完成（success / reason / 耗时）」—— 四步日志的中间两步。
+
     :param credentials: 凭据文件路径；缺省用 `DEFAULT_CREDENTIALS`。
     :param profile: dsh profile 名（缺省 `headless`）。
     :param timeout_s: 单次跑的超时（秒）。
-    :param logger: 打警告用的日志器（缺省用模块级 `logging.getLogger`）。
+    :param logger: 打日志用的日志器（缺省用模块级 `logging.getLogger`）。
     """
     _ensure_repo_on_path()
     from v2.worker.headless import run_headless
@@ -363,9 +399,21 @@ def _make_worker(
         )
 
     def _worker(prompt: str) -> Any:
-        return run_headless(
+        # ── 四步日志之③：worker 开始（带时间）──
+        log.info("③ worker 开始（profile=%s timeout=%ss）…", profile, timeout_s)
+        started = time.monotonic()
+        result = run_headless(
             prompt, profile=profile, timeout_s=timeout_s, env_extra=env_extra
         )
+        elapsed = time.monotonic() - started
+        # ── 四步日志之④：worker 完成（成败只看 worker 自述 —— R6）──
+        log.info(
+            "④ worker 完成：success=%s reason_kind=%s 耗时=%.1fs",
+            getattr(result, "success", None),
+            getattr(result, "reason_kind", "") or "（空）",
+            elapsed,
+        )
+        return result
 
     info = {
         "profile": profile,
@@ -403,6 +451,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         client=client,
         runner_worker=worker,
         governance_dir=VAR_DIR / "governance" if args.governor else None,
+        logger=logger,
     )
 
     # ── 启动摘要（**不回显 secret**）──
@@ -426,6 +475,9 @@ def cmd_start(args: argparse.Namespace) -> int:
     else:
         logger.info("  worker：关（只建 run + 回确认卡）")
     logger.info("  治理闸：%s", "开" if args.governor else "关")
+    logger.info(
+        "  接单卡：秒回（建 run 后立刻发，不等 worker —— T11d）"
+    )
 
     if not config.owner_open_ids:
         bootstrap = config.bootstrap_chat_id
