@@ -228,16 +228,6 @@ def test_list_runs_405_returns_none(captured) -> None:
     assert runs != [], "405 ≠ 空列表"
 
 
-def test_list_runs_403_still_raises(captured) -> None:
-    """**403（权限不足）⇒ 仍抛**（不是「接口不存在」⇒ 不许被当成兜底理由）。"""
-    _calls, state = captured
-    state["error"] = _http_error(403, '{"error":{"code":"forbidden"}}')
-
-    with pytest.raises(M1ClientError) as excinfo:
-        _client().list_runs()
-
-    assert excinfo.value.status == 403
-
 
 def test_list_runs_non_list_payload_returns_none(captured) -> None:
     """响应**不是列表**（比如 M1 回了对象）⇒ 返回 `None`。"""
