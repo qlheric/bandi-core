@@ -62,6 +62,27 @@
   时传 `with_notice=False` ⇒ **不许**白白吃掉 `notice_sent_at`
   （否则老板第一条消息就永远看不到提示）。
 
+**T11c 的小改（三支分派 + 结果卡）**
+
+`handle_message` 在 runner 返回后**分三支**（**只发一张卡**）：
+
+1. `needs_approval=True` ⇒ 发**审批卡**（`cards.build_approval_card`），
+   **不发接单卡** ⇒ 返回 `status="awaiting_approval"`；
+2. 有 `result["worker"]` ⇒ 发**结果卡**（`cards.build_result_card`）
+   ⇒ 返回 `status="completed"`；
+3. 都没有 ⇒ 发**接单卡**（**行为一字不变**）⇒ 返回 `status="dispatched"`。
+
+**结果卡的判据只有 worker 的自述**（R6）：`worker["success"]` /
+`worker["reason_kind"]` —— **绝不看 stderr**（成功跑也常有 stderr 输出）。
+**`cost_micro_usd` 传 `None`** —— worker 没有成本数据 ⇒ **不造数**。
+
+`handle_card_action`：resolver 成功后若返回里带 worker 结果 ⇒ 同样发**结果卡**
+（点「继续」后能看到执行结果）；toast 文案区分「已继续，正在执行」/「已取消」。
+
+**为什么审批后的结果卡发得出去**：`ApprovalClick` **不带 chat_id** ⇒
+派单发审批卡时把「事项 → 会话」记进 `data_dir/feishu-item-chats.json`
+⇒ 点击时用 `click.item_id` 反查会话（见 `_chat_for_item`）。
+
 **为什么引导会话 / 首个发送者文件的位置能从 `dedupe_path` 反推**：
 `scripts/feishu_gateway.py` 把 `dedupe_path` 设成 `<data_dir>/feishu-events.jsonl`
 ⇒ 父目录就是 `data_dir` ⇒ 引导会话文件 `<data_dir>/feishu-bootstrap-chat.txt`
@@ -91,6 +112,25 @@ MESSAGE_KEY_PREFIX = "message:"
 #: 卡片点击回执里用的两个 toast 类型。
 TOAST_SUCCESS = "success"
 TOAST_ERROR = "error"
+
+#: 结果卡的**状态文案**（**只看 worker 自述** —— R6；**绝不看 stderr**）。
+#:
+#: **为什么只有两档**：成败判据**只有** worker 的 `success` / `reason_kind`
+#: （R6：判 Agent 成败只看 `turn_end.reason.kind`）—— 没有第三档。
+RESULT_STATUS_SUCCESS = "成功"
+RESULT_STATUS_FAILURE = "失败"
+
+#: worker 没有文本摘要时的占位文案（**不编内容** —— 只说「没有摘要」）。
+NO_TEXT_SUMMARY = "已完成（无文本摘要）"
+
+#: 「事项 → 会话」映射文件的文件名（审批后要把结果卡发回原来的会话）。
+#:
+#: **为什么需要它**：`events.ApprovalClick` **不带 chat_id** ⇒ 点「继续」之后
+#: 网关不知道该把结果卡发给谁 ⇒ 派单时先把这个事项在哪个会话**记下来**。
+ITEM_CHAT_FILENAME = "feishu-item-chats.json"
+
+#: 「事项 → 会话」映射最多留多少条（防文件无限长）。
+ITEM_CHAT_LIMIT = 200
 
 #: 引导期「已认领」提示文本（**只发一次** —— 每条 bootstrap 消息都发会刷屏）。
 BOOTSTRAP_CLAIM_TEXT = (
@@ -202,6 +242,8 @@ class Gateway:
         * `"rejected"` —— 不在白名单，**没建 run**；
         * `"duplicate"` —— 去重表命中，**没派单**；
         * `"dispatched"` —— 已派单（`ack_sent` 说明确认卡有没有发出去）；
+        * `"awaiting_approval"` —— 命中拦截，已发**审批卡**（等老板拍板）；
+        * `"completed"` —— worker 真跑完了，已发**结果卡**；
         * `"failed"` —— runner 抛异常（失败文本已发给对方）。
 
         **引导期**（owner 空 + 引导会话）：非白名单的发送者**也会被放行**，
@@ -248,7 +290,61 @@ class Gateway:
 
         result = result if isinstance(result, Mapping) else {}
 
-        # 5. 回**派活确认卡**
+        # ── 5. 三支分派（**只发一张卡**）───────────────────────────────
+        # ① 命中拦截 ⇒ 发**审批卡**（不发接单卡）；
+        # ② 有 worker 结果 ⇒ 发**结果卡**；
+        # ③ 都没有 ⇒ 发**接单卡**（现状，行为一字不变）。
+        needs_approval = bool(result.get("needs_approval", False))
+        worker = result.get("worker")
+        worker_map = worker if isinstance(worker, Mapping) else None
+
+        # ① 审批卡（命中拦截 ⇒ **不发接单卡**）
+        if needs_approval:
+            ask = result.get("ask")
+            ask_map = ask if isinstance(ask, Mapping) else {}
+            item_id = str(result.get("item_id") or msg.event_id)
+            approval_card = cards.build_approval_card(
+                card_id=int(result.get("card_id") or 1),
+                item_id=item_id,
+                run_id=str(result.get("run_id") or ""),
+                title=str(ask_map.get("title") or dispatch.get("summary") or "需要审批"),
+                text=str(
+                    ask_map.get("text")
+                    or dispatch.get("prompt")
+                    or dispatch.get("summary")
+                    or "（无正文）"
+                ),
+                options=list(ask_map.get("options") or ["继续", "取消"]),
+            )
+            card_sent = self._safe_send_card(msg.chat_id, approval_card)
+            # 记下这个事项在哪个会话 ⇒ 审批放行后的结果卡知道发给谁
+            # （`ApprovalClick` 不带 chat_id）。
+            self._remember_item_chat(item_id, msg.chat_id)
+            return {
+                "status": "awaiting_approval",
+                "dispatch": dict(dispatch),
+                "run_id": str(result.get("run_id") or ""),
+                "needs_approval": True,
+                "card_sent": card_sent,
+                "bootstrap_claimed": bootstrap_claimed,
+            }
+
+        # ② 结果卡（有 worker 结果 ⇒ 老板能直接看到干完了什么）
+        if worker_map is not None:
+            run_id = str(result.get("run_id") or "")
+            result_card = self._build_result_card(run_id, worker_map)
+            card_sent = self._safe_send_card(msg.chat_id, result_card)
+            return {
+                "status": "completed",
+                "dispatch": dict(dispatch),
+                "run_id": run_id,
+                "needs_approval": False,
+                "card_sent": card_sent,
+                "bootstrap_claimed": bootstrap_claimed,
+                "worker": dict(worker_map),
+            }
+
+        # ③ 接单卡（**行为一字不变** —— 没有 worker 的老路径）
         ack = cards.build_dispatch_ack(
             dispatch_id=str(result.get("dispatch_id") or msg.event_id),
             run_id=str(result.get("run_id") or ""),
@@ -262,7 +358,7 @@ class Gateway:
             "status": "dispatched",
             "dispatch": dict(dispatch),
             "run_id": str(result.get("run_id") or ""),
-            "needs_approval": bool(result.get("needs_approval", False)),
+            "needs_approval": False,
             "ack_sent": ack_sent,
             "bootstrap_claimed": bootstrap_claimed,
         }
@@ -274,8 +370,12 @@ class Gateway:
         * 不在白名单 ⇒ `{"type":"error","content":"无权限"}`（**不调 resolver**）；
         * 在白名单 ⇒ 调 `resolver(card_id, item_id, approved)`
           （给了 `resolver_with_run_id` 就调它，多带 `run_id`），
-          成功 ⇒ `{"type":"success","content":"已收到：继续/取消"}`；
+          成功 ⇒ `{"type":"success","content":"已继续，正在执行"}`
+          （点了「取消」⇒ `已取消`）；
           失败 ⇒ `{"type":"error","content":"失败原因"}`。
+
+        **resolver 返回里带 worker 结果 ⇒ 另发一张结果卡**
+        （点「继续」后老板要能看到执行结果）。
 
         **引导期**（owner 空 + 引导会话已配置）⇒ 放行（并记 first-sender）。
         **注意**：`ApprovalClick` **不带 chat_id** ⇒ 点击只能按「引导期开着」
@@ -307,7 +407,75 @@ class Gateway:
             if result.get("ok") is False:
                 return {"type": TOAST_ERROR, "content": "失败：审批未生效"}
 
-        return {"type": TOAST_SUCCESS, "content": f"已收到：{choice}"}
+            # resolver 成功 ⇒ 若它带了 worker 结果 ⇒ 发**结果卡**
+            # （点「继续」后老板要能看到执行结果）。
+            worker = result.get("worker")
+            if isinstance(worker, Mapping) and worker:
+                self._send_result_after_approval(click, worker)
+
+        # toast 文案**区分**「已继续，正在执行」/「已取消」。
+        if click.approved:
+            return {"type": TOAST_SUCCESS, "content": "已继续，正在执行"}
+        return {"type": TOAST_SUCCESS, "content": "已取消"}
+
+    # ── 内部：结果卡（T11c）──────────────────────────────────────────
+
+    @staticmethod
+    def _build_result_card(run_id: str, worker: Mapping[str, Any]) -> dict[str, Any]:
+        """按 worker 的**自述**造一张结果卡。
+
+        **判据只有 worker 自己说的**（R6）：`success` / `reason_kind` ——
+        **绝不看 stderr**（dsh 成功跑时 stderr 里也有插件告警 ⇒ 拿它判会全红）。
+
+        * `summary` —— 有文本就展示（卡片自己会截断），没有 ⇒ 「无文本摘要」；
+        * `evidence` —— run_id / reason_kind / 事件条数 / 文本长度；
+        * `cost_micro_usd` —— **传 `None`**（worker 没有成本数据 ⇒ **不造数**）。
+        """
+        success = bool(worker.get("success"))
+        status = RESULT_STATUS_SUCCESS if success else RESULT_STATUS_FAILURE
+        text = str(worker.get("text") or "").strip()
+        summary = text if text else NO_TEXT_SUMMARY
+        evidence = [
+            f"run_id：{run_id}",
+            f"reason_kind：{worker.get('reason_kind') or ''}",
+            f"事件条数：{worker.get('events')}",
+            f"文本长度：{worker.get('text_len')}",
+        ]
+        card = cards.build_result_card(
+            run_id=run_id,
+            status=status,
+            summary=summary,
+            evidence=evidence,
+            cost_micro_usd=None,
+        )
+        # 模板颜色**显式修正**：`v2.touch.cards.build_result_card` 按**英文**
+        # status（`succeeded`/`success`/`done`）挑模板 ⇒ 我们传的是中文
+        # 「成功 / 失败」⇒ 它会一律给 `red`（成功也显示成红色，误导老板）。
+        # `cards.py` **不在本单边界内** ⇒ 不改它，在这里纠正。
+        card["header"]["template"] = "green" if success else "red"
+        return card
+
+    def _send_result_after_approval(
+        self,
+        click: events.ApprovalClick,
+        worker: Mapping[str, Any],
+    ) -> bool:
+        """审批放行后把 worker 的结果发成**结果卡**（发不出去也不许崩）。
+
+        **会话从哪来**：`ApprovalClick` **不带 chat_id** ⇒ 用 `click.item_id`
+        去「事项 → 会话」映射里反查（派单发审批卡时记下的）。
+        查不到 ⇒ **不发**（宁可不发，也不发错会话）+ 打警告。
+        """
+        chat_id = self._chat_for_item(click.item_id)
+        if not chat_id:
+            LOGGER.warning(
+                "审批后的结果卡发不出去：不知道事项 %s 在哪个会话"
+                "（派单时没记下 ⇒ 跳过；不许乱发）",
+                click.item_id,
+            )
+            return False
+        card = self._build_result_card(click.run_id or "", worker)
+        return self._safe_send_card(chat_id, card)
 
     # ── 内部：引导期认领 ──
     def _claim_bootstrap(self, chat_id: str, open_id: str, *, with_notice: bool) -> None:
@@ -387,6 +555,57 @@ class Gateway:
                 )
             handle.flush()
             os.fsync(handle.fileno())
+
+    # ── 内部：事项 → 会话 映射（T11c）────────────────────────────────
+
+    def _item_chat_path(self) -> Path:
+        """「事项 → 会话」映射文件的位置（`data_dir/feishu-item-chats.json`）。"""
+        return self._config.effective_data_dir / ITEM_CHAT_FILENAME
+
+    def _remember_item_chat(self, item_id: str, chat_id: str) -> None:
+        """记住「这个事项在哪个会话」（⇒ 审批后的结果卡知道发给谁）。
+
+        * 写盘失败 ⇒ **只打警告，不影响业务**（网关不许因一条消息崩）；
+        * 只留**最近** `ITEM_CHAT_LIMIT` 条（防文件无限长）。
+        """
+        if not item_id or not chat_id:
+            return
+        path = self._item_chat_path()
+        try:
+            data = self._read_item_chats()
+            data[item_id] = {
+                "chat_id": str(chat_id),
+                "at": datetime.now().isoformat(timespec="seconds"),
+            }
+            if len(data) > ITEM_CHAT_LIMIT:
+                keep = list(data.items())[-ITEM_CHAT_LIMIT:]
+                data = dict(keep)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError as exc:
+            LOGGER.warning("记事项会话失败（不影响业务）：%s", exc)
+
+    def _read_item_chats(self) -> dict[str, Any]:
+        """读「事项 → 会话」映射（**坏文件当空的**，不许崩）。"""
+        path = self._item_chat_path()
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except (FileNotFoundError, NotADirectoryError, OSError):
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _chat_for_item(self, item_id: str) -> str:
+        """查「这个事项在哪个会话」（查不到 ⇒ 空串 ⇒ 不发）。"""
+        record = self._read_item_chats().get(str(item_id))
+        if not isinstance(record, Mapping):
+            return ""
+        return str(record.get("chat_id") or "")
 
     # ── 内部：发送（发不出去也不许崩）──
     def _safe_send_text(self, chat_id: str, text: str) -> bool:

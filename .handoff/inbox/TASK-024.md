@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成（代码层真跑预检通过）**（2026-11-06 09:35 脑验收：475 绿；真 worker 预检 success/completed/43.8s/text=收到；真机结果卡待一次用户消息） |
 | _Boundary:_ | 改：`v2\touch\gateway.py`、`scripts\feishu_gateway.py`、`v2\chain.py`（**只加可选参数，不改默认行为**）、`tests\unit\test_touch_gateway.py`、`.handoff\outbox\RESULT-024.md`；可新建 `tests\unit\test_touch_result_card.py` |
 | _Depends:_ | T11a/b1/b2/b3（462 绿）；真机已通：接单卡、去重、白名单锁定；当前 `worker：关` |
 | 依据 | 老板 2026-11-06 真机两句话验证通过后拍「开始吧」 |

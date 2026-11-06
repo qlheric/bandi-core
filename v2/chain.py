@@ -85,6 +85,12 @@ DEFAULT_FACT_LOG = Path("var") / "chain.jsonl"
 #: 事实日志的**第一行**（起 run 那一步）的字段（**追加式**，只记事实）。
 FACT_FIELDS = ("ts", "dispatch_id", "run_id", "created", "event_id", "dedup_key")
 
+#: worker 文本摘要的**最大长度**（`include_text=True` 时随 worker 段一起返回）。
+#:
+#: **为什么截断**：worker 的答复可能有几万字 ⇒ 飞书卡片放不下 ⇒ 截到 2000 字。
+#: 截断后总长**正好** `WORKER_TEXT_MAX`（与 `v2.touch.cards._trunc` 同一口径）。
+WORKER_TEXT_MAX = 2000
+
 #: 事实日志的**第二行**（worker 跑完那一步）的字段。
 #:
 #: 与第一行**形状不同** ⇒ 单独一套字段名；`terminal` 标明这行是哪个阶段的事实。
@@ -337,6 +343,23 @@ def _record_usage_if_any(
     metrics.record_usage(Path(governance_dir), run_id, usage, at)
 
 
+# ─── 文本截断（worker 摘要）────────────────────────────────────────────
+
+
+def _truncate_text(text: str, limit: int) -> str:
+    """把文本截到 ≤ `limit` 字；超了用 `…` 收尾（**长度算 `…`**）。
+
+    截断后总长**正好** `limit`（`limit-1` 个正文字 + 1 个省略号）——
+    这样「≤ 上限」的断言在任何 limit 下都成立。
+    """
+    text = "" if text is None else str(text)
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return "…"
+    return text[: limit - 1] + "…"
+
+
 # ─── 一条链的核心（治理可选）──────────────────────────────────────────────
 
 
@@ -350,6 +373,7 @@ def _run_dispatch_core(
     prompt: str | None = None,
     governor: Governor | None = None,
     governance_dir: Path | None = None,
+    include_text: bool = False,
 ) -> dict[str, Any]:
     """起 run ⇒（可选）跑 worker ⇒ 落事实日志 ⇒（可选）治理记账。
 
@@ -433,6 +457,12 @@ def _run_dispatch_core(
         "text_len": len(worker_result.text or ""),
         "events": worker_result.events,
     }
+    # `include_text=True` ⇒ **额外**带一个 `text` 键（截断到 WORKER_TEXT_MAX）。
+    # 缺省 `False` ⇒ worker 段的键集**与原来一字不差**（既有断言不许红）。
+    if include_text:
+        outcome["worker"]["text"] = _truncate_text(
+            worker_result.text or "", WORKER_TEXT_MAX
+        )
 
     # ─── 治理：用量记账 + 墙钟结算 ────────────────────────────────────────
     _record_usage_if_any(governance_dir, run_id, worker_result, at=_now_iso_utc())
@@ -451,6 +481,7 @@ def run_dispatch(
     fact_log: Path | None = None,
     worker: Callable[[str], WorkerResult] | None = None,
     prompt: str | None = None,
+    include_text: bool = False,
 ) -> dict[str, Any]:
     """跑一条派单：起一个 run（可选地让 worker 真跑一遍）并把结果落进事实日志。
 
@@ -497,6 +528,7 @@ def run_dispatch(
         fact_log=fact_log,
         worker=worker,
         prompt=prompt,
+        include_text=include_text,
     )
 
 
@@ -529,6 +561,7 @@ def run_dispatch_guarded(
     item_id: str | None = None,
     governor: Governor | None = None,
     governance_dir: Path | None = None,
+    include_text: bool = False,
 ) -> dict[str, Any]:
     """**带审批闸 + 治理闸**地跑一条派单（向后兼容：没命中 ⇒ 与 `run_dispatch` 完全一致）。
 
@@ -610,6 +643,7 @@ def run_dispatch_guarded(
             prompt=text,
             governor=governor,
             governance_dir=governance_dir,
+            include_text=include_text,
         )
         outcome["needs_approval"] = False
         return outcome
@@ -686,6 +720,7 @@ def resolve_approval(
     fact_log: Path | None = None,
     governor: Governor | None = None,
     governance_dir: Path | None = None,
+    include_text: bool = False,
 ) -> dict[str, Any]:
     """把**人工决定**接上去：调 M1 `resume` + 记双库 + （approve 时）跑 worker。
 
@@ -813,6 +848,12 @@ def resolve_approval(
             "text_len": len(worker_result.text or ""),
             "events": worker_result.events,
         }
+        # `include_text=True` ⇒ 额外带 `text`（截断到 WORKER_TEXT_MAX）。
+        # 缺省 `False` ⇒ 键集与原来**一字不差**。
+        if include_text:
+            worker_outcome["text"] = _truncate_text(
+                worker_result.text or "", WORKER_TEXT_MAX
+            )
         if dispatch_id is not None:
             log_path = Path(fact_log) if fact_log is not None else DEFAULT_FACT_LOG
             append_fact(

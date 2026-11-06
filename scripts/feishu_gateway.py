@@ -33,8 +33,14 @@ python scripts/feishu_gateway.py show-owner       # 打印已记录的 first sen
 * **Windows 终端是 GBK** —— 本模块的 `print` 走 **UTF-8 包装的 stdout**
   （否则一个 `⇒` 就能让 CLI 崩掉 —— 2026-11-06 真机实测踩到）。
 
-**worker**：`--worker` 开关（默认**不跑**）。接 worker 需要 `dsh` 凭据与环境，
-留给 T11b-3。
+**worker**：`--worker` 开关（默认**不跑**）。T11c 起接上了：
+
+* **凭据注入** —— 从 `G:\\DSH-Home\\.credentials.yaml` 的 `DEEPSEEK_API_KEY`
+  （或环境变量 `DEEPSEEK_API_KEY`）读出 key，塞进子进程的 `env_extra`；
+  **只进内存，不打印、不落盘**；读不到 ⇒ **打警告并继续**（dsh 可能用它自己的配置）；
+* **结果卡** —— runner 用 `run_dispatch_guarded(..., include_text=True)`
+  ⇒ worker 跑完的文本摘要能进结果卡；
+* **启动摘要** —— `worker：开` 时打印 `profile` / `timeout` / **凭据来源（名称，不含值）**。
 """
 
 from __future__ import annotations
@@ -42,6 +48,7 @@ from __future__ import annotations
 import argparse
 import io
 import logging
+import os
 import signal
 import sys
 from datetime import datetime
@@ -196,7 +203,11 @@ def _build_gateway(
     governor = _build_governor(governance_dir) if governance_dir else None
 
     def _runner(dispatch: dict, event_id: str) -> dict:
-        """**真链**：起 run（可能命中审批闸 ⇒ 建 `waiting_approval` 的 run）。"""
+        """**真链**：起 run（可能命中审批闸 ⇒ 建 `waiting_approval` 的 run）。
+
+        `include_text=True` ⇒ worker 跑完的**文本摘要**随结果一起回来
+        ⇒ 网关能把它放进**结果卡**（T11c）。
+        """
         return run_dispatch_guarded(
             dispatch,
             dispatch_id=event_id,
@@ -207,7 +218,31 @@ def _build_gateway(
             item_id=event_id,
             governor=governor,
             governance_dir=governance_dir,
+            include_text=True,
         )
+
+    def _prompt_for_item(item_id: str) -> str:
+        """从**双库**里取这个事项的正文（审批放行后要交给 worker 的 prompt）。
+
+        双库里派单时就记过 `{"text": …}`（见 `run_dispatch_guarded` 的
+        `context_store.append_event`）⇒ **不用**另存一份，也不猜。
+
+        取不到 ⇒ 空串（调用方据此**不跑 worker** —— 不许编一个 prompt）。
+        """
+        try:
+            records = context_store.load(item_id)
+        except (OSError, ValueError):
+            return ""
+        for record in records:
+            if record.get("kind") != "event":
+                continue
+            payload = record.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            text = str(payload.get("text") or "")
+            if text.strip():
+                return text
+        return ""
 
     def _resolver_with_run_id(
         card_id: int,
@@ -219,6 +254,10 @@ def _build_gateway(
 
         **`run_id` 必须有** —— 没有它就不知道该续哪个 run ⇒ 明确报错，
         **不许猜**（TASK-022 §3.0 的硬要求）。
+
+        **T11c**：approve 且有 worker ⇒ 跑 worker 并把**文本摘要**带回来
+        ⇒ 网关据此发**结果卡**（点「继续」后老板能看到执行结果）。
+        取不到正文 ⇒ **不跑 worker**（不许编 prompt）。
         """
         if not run_id:
             raise ValueError(
@@ -226,6 +265,9 @@ def _build_gateway(
                 "（卡片是旧版发的？请重发一张审批卡）"
             )
         decision = "approve" if approved else "deny"
+        prompt = _prompt_for_item(item_id)
+        # 有正文才跑 worker（没正文 ⇒ 不许编一个 prompt 出来）。
+        worker = runner_worker if (prompt and approved) else None
         return resolve_approval(
             decision,
             client=client,
@@ -233,8 +275,12 @@ def _build_gateway(
             item_id=item_id,
             context_store=context_store,
             card_id=card_id,
+            worker=worker,
+            prompt=prompt or None,
+            title=prompt or "（双库里没有这个事项的正文）",
             governor=governor,
             governance_dir=governance_dir,
+            include_text=True,
         )
 
     def _resolver(card_id: int, item_id: str, approved: bool) -> dict:
@@ -256,15 +302,79 @@ def _build_gateway(
     )
 
 
-def _make_worker() -> Any:
-    """造 worker（`dsh headless` 真跑）—— **默认不装**（留给 T11b-3）。"""
+def _read_deepseek_key(credentials: Path) -> tuple[str, str]:
+    """读 `DEEPSEEK_API_KEY` ⇒ 返回 `(key, 来源名称)`。
+
+    **来源名称**只说「从哪儿来的」（如「环境变量 DEEPSEEK_API_KEY」/「凭据文件」），
+    **绝不含值** —— 启动摘要会打它。
+
+    优先级：**环境变量** > **凭据文件**（环境变量是本机临时覆盖，更近）。
+    两处都没有 ⇒ 返回 `("", "（无）")`。
+    """
+    env_value = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if env_value:
+        return env_value, "环境变量 DEEPSEEK_API_KEY"
+
+    _ensure_repo_on_path()
+    from v2.touch.config import read_credentials_file
+
+    try:
+        creds = read_credentials_file(Path(credentials))
+    except Exception:  # noqa: BLE001 - 读不到凭据不该起不来
+        return "", "（无）"
+    value = str(creds.get("DEEPSEEK_API_KEY", "")).strip()
+    if value:
+        return value, f"凭据文件 {credentials}"
+    return "", "（无）"
+
+
+def _make_worker(
+    *,
+    credentials: Path | None = None,
+    profile: str = "headless",
+    timeout_s: float = 300.0,
+    logger: logging.Logger | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """造 worker（`dsh headless` 真跑）⇒ 返回 `(worker 函数, 摘要信息)`。
+
+    **凭据注入**：key 只进子进程的 `env_extra` —— **不打印、不落盘**。
+    读不到 key ⇒ **打警告并继续**（dsh 可能用它自己的配置，不该因此起不来）。
+
+    :param credentials: 凭据文件路径；缺省用 `DEFAULT_CREDENTIALS`。
+    :param profile: dsh profile 名（缺省 `headless`）。
+    :param timeout_s: 单次跑的超时（秒）。
+    :param logger: 打警告用的日志器（缺省用模块级 `logging.getLogger`）。
+    """
     _ensure_repo_on_path()
     from v2.worker.headless import run_headless
 
-    def _worker(prompt: str) -> Any:
-        return run_headless(prompt)
+    log = logger if logger is not None else logging.getLogger("feishu_gateway")
+    creds_path = Path(credentials) if credentials is not None else DEFAULT_CREDENTIALS
+    key, source = _read_deepseek_key(creds_path)
 
-    return _worker
+    if key:
+        env_extra = {"DEEPSEEK_API_KEY": key}
+    else:
+        env_extra = {}
+        log.warning(
+            "取不到 DEEPSEEK_API_KEY（环境变量与凭据文件 %s 都没有）⇒ "
+            "**照常继续**：dsh 可能用它自己的配置。",
+            creds_path,
+        )
+
+    def _worker(prompt: str) -> Any:
+        return run_headless(
+            prompt, profile=profile, timeout_s=timeout_s, env_extra=env_extra
+        )
+
+    info = {
+        "profile": profile,
+        "timeout_s": timeout_s,
+        "credential_source": source,
+        "has_key": bool(key),
+        "dsh_cli": os.environ.get("DSH_CLI", "(用内置默认路径)"),
+    }
+    return _worker, info
 
 
 def cmd_start(args: argparse.Namespace) -> int:
@@ -278,7 +388,15 @@ def cmd_start(args: argparse.Namespace) -> int:
     api = _build_api(config)
     client = _build_m1_client(config)
 
-    worker = _make_worker() if args.worker else None
+    worker_info: dict[str, Any] = {}
+    worker = None
+    if args.worker:
+        worker, worker_info = _make_worker(
+            credentials=Path(args.credentials),
+            profile=args.worker_profile,
+            timeout_s=args.worker_timeout,
+            logger=logger,
+        )
     gateway = _build_gateway(
         config=config,
         api=api,
@@ -299,7 +417,14 @@ def cmd_start(args: argparse.Namespace) -> int:
     logger.info("  引导会话：%s", summary["bootstrap_chat_id"] or "（未设）")
     logger.info("  M1_BASE_URL：%s", summary["m1_base_url"])
     logger.info("  数据目录：%s", summary["data_dir"])
-    logger.info("  worker：%s", "开（dsh headless）" if worker else "关（只建 run + 回确认卡）")
+    if worker:
+        logger.info("  worker：开（dsh headless）")
+        logger.info("    profile：%s", worker_info.get("profile"))
+        logger.info("    timeout：%ss", worker_info.get("timeout_s"))
+        logger.info("    凭据来源：%s", worker_info.get("credential_source"))
+        logger.info("    dsh CLI：%s", worker_info.get("dsh_cli"))
+    else:
+        logger.info("  worker：关（只建 run + 回确认卡）")
     logger.info("  治理闸：%s", "开" if args.governor else "关")
 
     if not config.owner_open_ids:
@@ -444,6 +569,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--governor",
         action="store_true",
         help="接治理闸（fail-closed）—— 默认不接",
+    )
+    p_start.add_argument(
+        "--worker-profile",
+        default="headless",
+        help="dsh profile 名（--worker 时用）—— 缺省 headless",
+    )
+    p_start.add_argument(
+        "--worker-timeout",
+        type=float,
+        default=300.0,
+        help="worker 单次跑的超时秒数（--worker 时用）—— 缺省 300",
     )
     p_start.set_defaults(func=cmd_start)
 
