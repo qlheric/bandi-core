@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-06 19:40 脑验收：604+3skip；真杀真愈 5.2s；兼容规则接受） |
 | _Boundary:_ | 改：`scripts\install_autostart.ps1`、`scripts\feishu_gateway.py`（**不许改**，仅当需要复用 logger 时）；新建：`scripts\daily_watchdog.cmd`（模板）；改测试：`tests\unit\test_gateway_log_rotate.py`（或新建 `tests\unit\test_daily_watchdog.py`）、`.handoff\outbox\RESULT-032.md` |
 | _Depends:_ | T12a（583+2skip；日报 loop 已真跑：下一次 2026-11-07T09:00） |
 | 依据 | 现状缺陷：Startup 的 `bandi-daily-report.vbs` 直接跑 `daily_report.py --loop`，**崩了没人拉**；网关有 watchdog，日报没有 ⇒ 明天 09:00 可能静默缺席 |
