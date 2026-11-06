@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-07 02:35 脑验收：真机 install 三项启动项；真杀真愈约 4 秒；619+4skip；手进程 exit=1 未留回执，脑侧补录 RESULT-037） |
 | _Boundary:_ | 新建：`scripts\m1_serve.ps1`、`scripts\m1_watchdog.cmd`；改：`scripts\install_autostart.ps1`；新建测试：`tests\unit\test_m1_watchdog.py`；`.handoff\outbox\RESULT-037.md` |
 | _Depends:_ | T12b（网关+日报已由 Startup 自愈）；**事故 2026-11-07 00:31 重启：网关/日报自动回来了，M1 没有**（18085 拒绝连接） |
 | 依据 | 交接件 2026-11-07 00:35 行；本轮恢复只能手工 `java -cp … RunApiServer --port=18085 --data-dir=var/m1-r2` |
