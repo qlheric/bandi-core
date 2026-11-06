@@ -7,6 +7,9 @@ T4b-2a 起 `POST /runs/{id}/resume` 也接上了（M1 侧 `fe2fe94` 已有该端
 T11e-2 起 `POST /runs/{id}/start` 与 `POST /runs/{id}/finish` 也接上了
 （M1 侧 TASK-026 `e01c446` 已有这两个端点）—— 执行链靠它们把 run
 从 `created` 推到 `running` 再推到终态（`succeeded` / `failed`）。
+TASK-041 起 `GET /runs`（**列表**接口）也接上了 —— M1 侧该端点**尚未落地**，
+所以本客户端在端点不存在时**明确返回 `None`**（⇒ 调用方退回旧口径），
+而不是返回一个会骗人的空列表。
 
 红线归属（R2）：**幂等、预算扣减、审计链、状态推进全部由 M1 负责**。
 本文件不许出现这类逻辑，只在注释里说明「这一步该调 M1 的哪个能力」。
@@ -48,6 +51,7 @@ STUB_PRICE_SNAPSHOT = "stub/not-connected"
 #:   POST /runs              {"idempotency_key": "...", "require_approval": true|false}
 #:                           -> 200 {"run_id": "...", "created": true|false}
 #:   GET  /runs/{id}         -> 200 契约形状快照（`$defs/run`）
+#:   GET  /runs?limit=&since= -> 200 run 快照**列表**（TASK-041；端点未落地时回 404）
 #:   POST /runs/{id}/resume  {"decision": "approve"|"deny"} -> 200 最新快照
 #:   POST /runs/{id}/start   {} -> 200 最新快照（T11e-2：`created → running`）
 #:   POST /runs/{id}/finish  {"status": ..., "reason": ..., "detail": ..., "usage": ...}
@@ -58,6 +62,21 @@ STUB_PRICE_SNAPSHOT = "stub/not-connected"
 #: finish：body 非法 / reason 与 status 不匹配 / detail 超 500 字 ⇒ 400；
 #:          非法转移 ⇒ 409（`illegal_transition`）；已终态 ⇒ 409（`already_terminal`）。
 RUNS_PATH = "/runs"
+
+#: `list_runs` 视作「**接口不可用**」的 HTTP 状态码（TASK-041）。
+#:
+#: * **404** —— 路径不存在；
+#: * **405** —— 路径在、但这个方法不支持（**真 M1 的现状**：`GET /runs` 回
+#:   `method_not_allowed`，提示「请使用 GET /runs/{run_id}」）。
+#:
+#: 两者对调用方的意义**完全一样**：「这个列表接口在这儿用不了」⇒ 退回 chain 日志。
+#: **别的 4xx（如 403）仍是错误** ⇒ 照旧抛 `M1ClientError`。
+LIST_RUNS_UNAVAILABLE_STATUSES: frozenset[int] = frozenset({404, 405})
+
+#: `list_runs` 的**缺省条数上限**（TASK-041）。
+#:
+#: 日报要的是「一整天」⇒ 几百条量级 ⇒ 缺省给 200，调用方（日报）自己给 500。
+LIST_RUNS_DEFAULT_LIMIT = 200
 
 #: `finish` 允许的**目标终态**（M1 契约 `run.status` 的终态三件套）。
 #:
@@ -78,12 +97,12 @@ _BUDGET_FIELD = "budget"
 #: run 请求里可选的「要不要先审批」布尔（M1 接受；`true` ⇒ 初始态 `waiting_approval`）。
 #:
 #: **为什么 M1 收这个开关**：契约里 `waiting_approval` **没有任何入边**
-#: ⇒ 它只能是**初始态** ⇒ 「这条 run 要等人批」必须在建 run 时就说明，
+#: ⇒ 它**只能是初始态** ⇒ 「这条 run 要等人批」必须在建 run 时就说明，
 #: 事后补不上（V2 侧也不许自己推进状态 —— 那是 M1 的活，R1/R2）。
 _REQUIRE_APPROVAL_FIELD = "require_approval"
 
 #: resume 允许的决策值（M1 契约：`approve` / `deny`）。
-#: **本地先校**：拼错了就别去打扰 M1（那是 V2 侧的入参错 ⇒ `ValueError`）。
+#: **本地先校**：拼错了就别去打扰 M1（V2 侧入参错 ⇒ `ValueError`）。
 DECISIONS: tuple[str, ...] = ("approve", "deny")
 
 
@@ -151,10 +170,32 @@ def _extract_error_code(body: str | None) -> str | None:
     return code if isinstance(code, str) and code else None
 
 
+def _extract_run_list(payload: Any) -> list[dict[str, Any]] | None:
+    """从 `GET /runs` 的响应里取出**run 快照列表**。
+
+    **形状不合 ⇒ 返回 `None`**（⇒ 「这个列表接口不可用」）：
+
+    * 响应不是列表 ⇒ `None`；
+    * 列表里**有元素不是 JSON 对象** ⇒ `None`
+      （**不许把半截数据当完整列表用** —— 那会让日报少算一半却装作查全了）。
+
+    合规时返回 `[dict, …]`（**可以为空列表** —— 那表示「这个窗口一条都没有」，
+    与「接口不可用」是两件事，**不许混**）。
+    """
+    if not isinstance(payload, list):
+        return None
+    runs: list[dict[str, Any]] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            return None
+        runs.append(item)
+    return runs
+
+
 def _key_of(spec: Mapping[str, Any]) -> str:
     """从 run 请求里取出**派生好的幂等键**。
 
-    键的**派生规则**归 `mapping`（唯一真源）；本模块只负责把它**原样送给 M1** ——
+    键的**派生规则**归 `mapping`（唯一真源）；本模块只把它**原样送给 M1** ——
     不自己派生、不自己判重（R2）。
     """
     key = spec.get(_KEY_FIELD)
@@ -307,6 +348,56 @@ class M1Client:
             )
         return payload
 
+    def list_runs(
+        self,
+        *,
+        since_ms: int | None = None,
+        limit: int = LIST_RUNS_DEFAULT_LIMIT,
+    ) -> list[dict[str, Any]] | None:
+        """列出 run 快照（`GET /runs?limit=…&since=…`）—— **TASK-041**。
+
+        **返回 `None` 与返回空列表，含义完全不同**（这条是核心语义）：
+
+        * `None` ⇒ **这个列表接口不可用**（404 / 405 端点不可用 / 响应形状不对）
+          ⇒ 调用方**必须**退回到别的取数口径（日报退 chain 日志）；
+        * `[]` ⇒ **接口可用，但这个窗口里一条都没有** ⇒ 「昨天没干活」是合法结论。
+
+        **为什么必须这么分**：空列表会被误读成「昨天没干活」，
+        而事实是「压根没查成」⇒ **绝不能用空列表冒充「查到了 0 条」**。
+
+        * **404 / 405 ⇒ 返回 `None`**（接口还没落地 ⇒ 兜底；
+          405 = 真 M1 的现状，见 `LIST_RUNS_UNAVAILABLE_STATUSES`）；
+        * **响应形状不符 ⇒ 返回 `None`**（不是列表 / 元素不是 JSON 对象）；
+        * **其它错误（5xx / 403 / 连不上）⇒ 抛 `M1ClientError`**（异常透出，不吞）；
+        * **stub 模式 ⇒ 返回 `None`**（stub 没有真账本 ⇒ 明确「没有列表接口」）。
+
+        :param since_ms: 只取这个时刻（epoch **毫秒**）之后创建的 run；`None` ⇒ 不带该参数。
+        :param limit: 最多取几条；`<= 0` ⇒ **不带该参数**（由 M1 自己定缺省）。
+        """
+        if self._stub:
+            # stub 没有账本 ⇒ 明确「列表接口不可用」（不许造一批假 run 出来）。
+            return None
+
+        query: list[tuple[str, str]] = []
+        if since_ms is not None:
+            query.append(("since", str(int(since_ms))))
+        if limit is not None and int(limit) > 0:
+            query.append(("limit", str(int(limit))))
+        path = RUNS_PATH
+        if query:
+            path = f"{RUNS_PATH}?{urllib.parse.urlencode(query)}"
+
+        try:
+            _, payload = self._request("GET", path)
+        except M1ClientError as exc:
+            if exc.status in LIST_RUNS_UNAVAILABLE_STATUSES:
+                # **端点不存在（404）或方法不支持（405）** ⇒ 明确说「不可用」
+                # （**不是「一条都没有」**）⇒ 调用方退回 chain 日志。
+                return None
+            raise
+
+        return _extract_run_list(payload)
+
     def resume_run(self, run_id: str, decision: str | None = None) -> dict[str, Any]:
         """审批续跑（`POST /runs/{id}/resume`）。
 
@@ -405,8 +496,9 @@ class M1Client:
         `detail`（≤ `MAX_DETAIL_CHARS`）与 `usage` **有才发**（没有就不传 ——
         M1 侧缺省是「没上报」，不许拿空对象冒充「上报了 0」）。
 
-        **status 在本地先校**（`FINISH_STATUSES`）：拼错了 ⇒ `ValueError`
-        （V2 侧入参错），不去打扰 M1。
+        **status 在本地先校**（`FINISH_STATUSES`）：拼错了 ⇒ `ValueError`，
+        不去打扰 M1。
+
         **reason 不在本地校**：它与 status 的匹配关系是 M1 的**语义前置条件**
         （M1 判不匹配 ⇒ 400 `bad_request`）⇒ 本方法只如实送过去、如实报错。
 

@@ -4,18 +4,35 @@
 python scripts/daily_report.py --dry-run                 # 只打印 stats + 卡片 JSON，不发
 python scripts/daily_report.py --once                    # 聚合 + 真发一张到 owner chat
 python scripts/daily_report.py --once --date 2026-11-05  # 补发指定那一天
+python scripts/daily_report.py --once --source m1        # 强制走 M1 列表接口（失败则报错）
 python scripts/daily_report.py --loop                    # 常驻：每天 09:00 发（睡到点，非轮询）
 ```
 
-**数据来源（TASK-031 §2，写死的口径）**
+**数据来源（TASK-031 §2 + TASK-041 改造）**
 
-1. **哪几个 run** —— 事实日志 `var/feishu-chain.jsonl` 里**目标日期窗口内**
-   带 `created` 字段的行 ⇒ 取出 `run_id`（去重、保序）；
-2. **每个 run 的状态** —— M1 `GET /runs/{id}`（**逐个**查，事实源是 M1 账本，
-   不是本地缓存）；
-3. **算成数** —— `v2.touch.daily.aggregate`（纯函数）；
-4. **发出去** —— `v2.touch.feishu_api.FeishuApi.send_card`（复用 T11b），
-   会话取 `var/feishu-allow.json` 的 `allowed_chat_ids[0]`。
+日报有**两档数据源**（`--source` 选）：
+
+| source | 含义 | 怎么拿数据 |
+|---|---|---|
+| `m1_list`（**优先**） | M1 账本的**列表**接口（**一次**调用拿全部） | `GET /runs?since=当天00:00&limit=500` |
+| `chain_log`（**兜底**） | chain 事实日志 + 逐 run GET（旧口径） | `var/feishu-chain.jsonl` → `GET /runs/{id}` |
+
+* `--source auto`（**缺省**）⇒ **先 M1 列表，接口不存在/形状不对 ⇒ 自动退回 chain 日志**；
+* `--source m1` ⇒ 只走列表接口（**接口不存在时仍退回 chain**，但 M1 **出错**时不退）；
+* `--source chain` ⇒ 压根不调列表接口（走旧口径）。
+
+**为什么要有这层抽象**（2026-11-07 真机事故）：
+只靠 chain 日志 + 逐 run GET ⇒ ① M1 重启后老 run 404（「3 条 run 查不到」）；
+② 逐条 GET 又慢。M1 侧 `GET /runs` 列表接口**尚未落地** ⇒ 本单先把
+**客户端与兜底**做掉 ⇒ **接口落地后自动启用**（不用改 V2）。
+
+**核心语义（钉死）**：
+
+* **404 ≠ 空列表** —— 列表接口**不存在**时 `list_runs` 返回 `None`，
+  **绝不用空列表冒充「查到了 0 条」**（那会被误读成「昨天没干活」）；
+* 走了兜底 ⇒ **卡片备注追加一行**`（本日数据取自任务日志，M1 账本不可用）`
+  ⇒ 老板知道这份数是从哪来的；
+* 日志 JSON 带 `source` 字段（`m1_list` / `chain_log`）。
 
 **红线**
 
@@ -77,6 +94,21 @@ LOGGER = logging.getLogger("daily_report")
 #: （`TextIOWrapper` 被回收时会**关掉底层 buffer** ⇒ pytest 的捕获临时文件
 #: 会因此提前关闭 ⇒ 后续写入报 "I/O operation on closed file"）。
 _STDOUT_WRAPPERS: list[Any] = []
+
+
+def __getattr__(name: str) -> Any:
+    """**懒加载** `M1Unreachable`（定义在 `v2.touch.daily` 里 —— 单一真源）。
+
+    为什么用 `__getattr__`：本文件被 `python scripts/daily_report.py` 直接跑时，
+    **仓根不在 `sys.path` 上**（只有 `scripts/` 在）⇒ 模块级 `import v2.…` 会炸。
+    平时大家写的是 `from v2.touch import daily`（在函数体内）⇒ 那里就能 import。
+    """
+    if name == "M1Unreachable":
+        _ensure_repo_on_path()
+        from v2.touch.daily import M1Unreachable
+
+        return M1Unreachable
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _force_utf8_stdout() -> None:
@@ -156,19 +188,13 @@ def next_9am(now: datetime) -> datetime:
 def _date_of_ts(ts: str, tz: Any) -> str | None:
     """事实日志的 `ts` ⇒ **Asia/Shanghai 的日期串**（解析不了 ⇒ `None`）。
 
-    事实日志里的 `ts` 是 `datetime.now().isoformat()`（**naive 本地时间**）⇒
-    这里把它当作 `tz` 的本地时间解释 ⇒ 再取日期。
+    **实现已下沉到 `v2.touch.daily.date_of_ts`**（单一真源）；本函数保留为薄壳
+    （既有调用方与测试都按这个名字用）。
     """
-    text = str(ts or "").strip()
-    if not text:
-        return None
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=tz)
-    return parsed.astimezone(tz).date().isoformat()
+    _ensure_repo_on_path()
+    from v2.touch import daily
+
+    return daily.date_of_ts(ts, tz)
 
 
 # ═══════════════════════ 事实日志 → run_id ═══════════════════════
@@ -177,56 +203,16 @@ def _date_of_ts(ts: str, tz: Any) -> str | None:
 def read_run_ids(fact_log: Path, *, date: str, tz: Any) -> list[str]:
     """从事实日志里取出**这一天**派出去的 `run_id`（**去重 + 保序**）。
 
-    * 只取**带 `created` 字段**的行（那是 chain 记的「建 run」事实行）；
-      `created` 的值**不筛** —— `created=false` 是 M1 的**幂等命中**
-      （同键重跑），那条 run 照样是当天派出去的；
-    * **坏行跳过**（一行脏数据不该让整张日报出不来）；
-    * 事实日志不存在 ⇒ 空列表（**不是错误** ⇒「昨天没干活」是合法结论）。
+    **实现已下沉到 `v2.touch.daily.chain_run_ids`**（TASK-041 取数层），
+    本函数保留为薄壳（既有调用方与测试都按这个名字用）。
     """
-    path = Path(fact_log)
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except (FileNotFoundError, NotADirectoryError, OSError):
-        return []
+    _ensure_repo_on_path()
+    from v2.touch import daily
 
-    run_ids: list[str] = []
-    seen: set[str] = set()
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except (TypeError, ValueError):
-            continue  # 坏行 —— 跳过，不崩
-        if not isinstance(record, Mapping):
-            continue
-        if "created" not in record:
-            continue  # 不是「建 run」事实行
-        if _date_of_ts(record.get("ts", ""), tz) != str(date):
-            continue
-        run_id = record.get("run_id")
-        if not isinstance(run_id, str) or not run_id or run_id in seen:
-            continue
-        seen.add(run_id)
-        run_ids.append(run_id)
-    return run_ids
+    return daily.chain_run_ids(Path(fact_log), date=date, tz=tz)
 
 
 # ═══════════════════════ 拉取 run 快照 ═══════════════════════
-
-
-class M1Unreachable(RuntimeError):
-    """M1 **连不上**（⇒ 整张日报不发 —— 绝不发一张"全是 0"的假日报）。"""
-
-
-def _is_unreachable(exc: BaseException) -> bool:
-    """这个异常是不是「M1 连不上」（⇒ 整卡不发）。
-
-    判据：**没有 HTTP 状态码**就是连不上（`M1ClientError` 只在连不上/超时时
-    不带 `status`；4xx/5xx 一定带 `status`）。
-    """
-    return getattr(exc, "status", None) is None
 
 
 def fetch_runs(
@@ -237,25 +223,16 @@ def fetch_runs(
 ) -> list[dict[str, Any]]:
     """逐个 `GET /runs/{id}` ⇒ 快照列表。
 
+    **实现已下沉到 `v2.touch.daily.fetch_runs_by_id`**（TASK-041 取数层），
+    本函数保留为薄壳（既有调用方与测试都按这个名字用）。
+
     **连不上 M1 ⇒ 抛 `M1Unreachable`**（整卡不发）。
-    **单个 run 出错（404 / 坏 JSON…）⇒ 跳过那条并回调 `on_error`**
-    （一个 run 查不到，不该让一整天的日报出不来）。
+    **单个 run 出错（404 / 坏 JSON…）⇒ 跳过那条并回调 `on_error`**。
     """
-    snapshots: list[dict[str, Any]] = []
-    for run_id in run_ids:
-        try:
-            snapshot = client.get_run(run_id)
-        except Exception as exc:  # noqa: BLE001 - 逐个判「M1 挂了」还是「这条查不到」
-            if _is_unreachable(exc):
-                raise M1Unreachable(f"M1 连不上：{exc}") from exc
-            if on_error is not None:
-                on_error(run_id, f"{type(exc).__name__}: {exc}")
-            continue
-        if isinstance(snapshot, Mapping):
-            snapshots.append(dict(snapshot))
-        elif on_error is not None:
-            on_error(run_id, "响应不是 JSON 对象")
-    return snapshots
+    _ensure_repo_on_path()
+    from v2.touch import daily
+
+    return daily.fetch_runs_by_id(client, run_ids, on_error=on_error)
 
 
 # ═══════════════════════ 会话 ═══════════════════════
@@ -293,6 +270,42 @@ def _log_line(payload: Mapping[str, Any]) -> None:
     print(json.dumps(dict(payload), ensure_ascii=False), flush=True)
 
 
+def _skip_line(
+    *,
+    ts: str,
+    date: str,
+    reason: str,
+    source: str,
+    stats: Any = None,
+) -> None:
+    """「**没发出去**」时的那行日志（口径与成功那行**同字段** ⇒ 好对账）。"""
+    payload: dict[str, Any] = {
+        "ts": ts,
+        "date": date,
+        "sent": False,
+        "total": 0,
+        "succeeded": 0,
+        "failed": 0,
+        "denied": 0,
+        "pending": 0,
+        "tokens": 0,
+        "source": str(source),
+        "reason": reason,
+    }
+    if stats is not None:
+        payload.update(
+            {
+                "total": stats.total,
+                "succeeded": stats.succeeded,
+                "failed": stats.failed,
+                "denied": stats.denied,
+                "pending": stats.pending,
+                "tokens": stats.tokens,
+            }
+        )
+    _log_line(payload)
+
+
 # ═══════════════════════ 主流程 ═══════════════════════
 
 
@@ -306,17 +319,19 @@ def run_once(
     tz: Any,
     now: datetime,
     dry_run: bool = False,
+    source: str = "auto",
 ) -> int:
     """跑**一次**日报 ⇒ 返回退出码（0 = 成功）。
 
     * `--dry-run` ⇒ **只打印** stats + 卡片 JSON，**一个字节都不发**；
     * M1 不可达 ⇒ 打印带 `report_skipped_m1_unreachable` 的日志行并返回**非 0**。
+
+    **取数**走 `v2.touch.daily.load_runs`（TASK-041）⇒ 有数据源优先级与兜底。
     """
     _ensure_repo_on_path()
     from v2.touch import daily
 
     ts = now.isoformat(timespec="seconds")
-    run_ids = read_run_ids(fact_log, date=date, tz=tz)
 
     errors: list[str] = []
 
@@ -324,29 +339,54 @@ def run_once(
         errors.append(f"run {run_id} 取不到：{detail}")
 
     try:
-        snapshots = fetch_runs(client, run_ids, on_error=_on_error)
-    except M1Unreachable as exc:
+        snapshots, source_used = daily.load_runs(
+            date=date,
+            m1_client=client,
+            fact_log=Path(fact_log),
+            tz=tz,
+            source=source,
+            on_error=_on_error,
+        )
+    except daily.M1Unreachable as exc:
         # **不发** —— 宁可今天没有日报，也不发一张"全是 0"的假日报。
         LOGGER.error("%s：M1 不可达 ⇒ 不发日报：%s", SKIPPED_M1_UNREACHABLE, exc)
-        _log_line(
-            {
-                "ts": ts,
-                "date": date,
-                "sent": False,
-                "total": 0,
-                "succeeded": 0,
-                "failed": 0,
-                "denied": 0,
-                "pending": 0,
-                "tokens": 0,
-                "reason": SKIPPED_M1_UNREACHABLE,
-            }
+        _skip_line(
+            ts=ts,
+            date=date,
+            reason=SKIPPED_M1_UNREACHABLE,
+            source=str(source),
         )
+        return 2
+    except daily.M1ListError as exc:
+        # **m1 模式下 M1 列表接口出错** ⇒ 不兜底、不发（别拿残缺的数当日报）。
+        LOGGER.error("M1 列表接口出错 ⇒ 不发日报：%s", exc)
+        _skip_line(
+            ts=ts,
+            date=date,
+            reason="m1_list_error",
+            source=str(source),
+        )
+        return 2
+    except ValueError as exc:
+        # **入参不对**（比如 `--date` 写错格式）⇒ 明确报错，不发。
+        LOGGER.error("日报参数不对 ⇒ 不发：%s", exc)
+        _skip_line(ts=ts, date=date, reason="bad_argument", source=str(source))
         return 2
 
     # **取不到的**（M1 重启后老 run 404）⇒ 算进「总派单」，只进 notes。
-    unresolved = len(run_ids) - len(snapshots)
-    stats = daily.aggregate(snapshots, date=date, unresolved=unresolved)
+    # 兜底口径（chain 日志）下「派出去几件」以事实日志为准；
+    # 列表口径下 M1 自己就是账本 ⇒ 没查到的就是没派的。
+    unresolved = 0
+    if source_used == daily.SOURCE_CHAIN_LOG:
+        dispatched = daily.chain_run_ids(Path(fact_log), date=date, tz=tz)
+        unresolved = max(len(dispatched) - len(snapshots), 0)
+
+    stats = daily.aggregate(
+        snapshots,
+        date=date,
+        unresolved=unresolved,
+        source=source_used,
+    )
     if errors:
         stats = dataclasses.replace(stats, notes=stats.notes + tuple(errors[:5]))
     card = daily.render_card(stats)
@@ -369,19 +409,8 @@ def run_once(
             "不知道发给哪个会话（%s 里没有 allowed_chat_ids）⇒ 不发",
             DEFAULT_ALLOW_FILE,
         )
-        _log_line(
-            {
-                "ts": ts,
-                "date": date,
-                "sent": False,
-                "total": stats.total,
-                "succeeded": stats.succeeded,
-                "failed": stats.failed,
-                "denied": stats.denied,
-                "pending": stats.pending,
-                "tokens": stats.tokens,
-                "reason": "no_chat_id",
-            }
+        _skip_line(
+            ts=ts, date=date, reason="no_chat_id", source=source_used, stats=stats
         )
         return 3
 
@@ -393,19 +422,12 @@ def run_once(
         message_id = api.send_card(chat_id, card)
     except Exception as exc:  # noqa: BLE001 - 发失败**不重试**（日报晚 1 分钟不如发错）
         LOGGER.error("日报发不出去（**不重试**）：%s: %s", type(exc).__name__, exc)
-        _log_line(
-            {
-                "ts": ts,
-                "date": date,
-                "sent": False,
-                "total": stats.total,
-                "succeeded": stats.succeeded,
-                "failed": stats.failed,
-                "denied": stats.denied,
-                "pending": stats.pending,
-                "tokens": stats.tokens,
-                "reason": f"send_failed:{type(exc).__name__}",
-            }
+        _skip_line(
+            ts=ts,
+            date=date,
+            reason=f"send_failed:{type(exc).__name__}",
+            source=source_used,
+            stats=stats,
         )
         return 4
 
@@ -424,6 +446,7 @@ def run_loop(
     now_factory: Callable[[], datetime],
     sleep: Callable[[float], None] = time.sleep,
     max_iterations: int | None = None,
+    source: str = "auto",
 ) -> int:
     """常驻：每天 09:00 发一张（**睡到点，非轮询**）。
 
@@ -461,6 +484,7 @@ def run_loop(
                     fact_log=fact_log,
                     tz=tz,
                     now=now_factory(),
+                    source=source,
                 )
             except Exception as exc:  # noqa: BLE001 - 一轮失败不许拖垮常驻进程
                 LOGGER.error(
@@ -500,6 +524,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--log-level",
         default="INFO",
         help="日志级别（INFO / DEBUG / …）",
+    )
+    parser.add_argument(
+        "--source",
+        default="auto",
+        choices=["auto", "m1", "chain"],
+        help="取数模式：auto=先 M1 账本列表、不可用则退回任务日志（缺省）；"
+             "m1=优先 M1 列表接口（接口不存在时仍退回任务日志）；"
+             "chain=只用任务日志（旧口径）",
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
@@ -611,6 +643,7 @@ def main(
             fact_log=fact_log,
             tz=tz,
             now_factory=_clock,
+            source=str(args.source),
         )
 
     report_date = str(args.date) if args.date else yesterday_date(_clock())
@@ -635,6 +668,7 @@ def main(
         tz=tz,
         now=_clock(),
         dry_run=bool(args.dry_run),
+        source=str(args.source),
     )
 
 

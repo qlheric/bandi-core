@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-07 03:55 脑验收：新测试全绿；GBK --help exit 0；真机 dry-run 退回 chain 且标口径；删冗余 403 用例一条） |
 | _Boundary:_ | 改：`v2\bridge\m1_client.py`、`v2\touch\daily.py`、`scripts\daily_report.py`、`scripts\feishu_gateway.py`（仅 help/编码）、`tests\unit\test_m1_client_list_runs.py`（新）、`tests\unit\test_daily_report.py`、`.handoff\outbox\RESULT-041.md` |
 | _Depends:_ | T13-3c（642+4skip+1 已知漂移红）；M1 侧 `GET /runs` 列表接口**尚未实现**（本单先做客户端与兜底，接口落地后自动启用） |
 | 依据 | 日报"3 条 run 在 M1 里查不到"根因：只靠 chain 日志 + 逐 run GET；M1 重启后老 run 404；`feishu_gateway.py --help` 在 GBK 终端崩溃（既有问题） |

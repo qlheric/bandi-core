@@ -46,6 +46,19 @@ def _load_daily_report():
 dr = _load_daily_report()
 
 
+@pytest.fixture()
+def captured_daily(capsys):
+    """把 `v2.touch.daily` / `dr` / `capsys` 打包给 TASK-041 的用例。"""
+    from v2.touch import daily as _daily
+
+    # **别把函数塞进类属性**（函数是描述符 ⇒ 会变成绑定方法 ⇒ `self` 被自动塞进去）。
+    return type(
+        "_Captured",
+        (),
+        {"dr": dr, "daily": _daily, "capsys": capsys},
+    )()
+
+
 # ══════════════════════ 替身 ══════════════════════
 
 
@@ -800,6 +813,429 @@ def test_cli_requires_exactly_one_mode():
         dr.main([])
     with pytest.raises(SystemExit):
         dr.main(["--dry-run", "--once"])
+
+
+# ══════════════════════════ 10. TASK-041：数据源（M1 列表优先 / chain 兜底）════════════
+
+
+class ListM1(FakeM1):
+    """假 M1 客户端 —— **带** `list_runs`（M1 侧列表接口的替身）。
+
+    * `listed` —— `list_runs` 的返回；`None` ⇒ 模拟「接口不存在（404）」；
+    * `list_error` —— 抛的异常（模拟 5xx / 连不上）。
+    * `list_calls` —— 记 `list_runs` 被调了几次、带了什么参数。
+    """
+
+    def __init__(
+        self,
+        snapshots: dict | None = None,
+        *,
+        raise_for: dict | None = None,
+        listed: list | None = None,
+        list_error: BaseException | None = None,
+        has_list: bool = True,
+    ) -> None:
+        super().__init__(snapshots, raise_for=raise_for)
+        self.listed = listed
+        self.list_error = list_error
+        self.has_list = has_list
+        self.list_calls: list[dict] = []
+
+    def list_runs(self, *, since_ms=None, limit=200):
+        self.list_calls.append({"since_ms": since_ms, "limit": limit})
+        if self.list_error is not None:
+            raise self.list_error
+        if not self.has_list:
+            raise AttributeError("这个客户端没有 list_runs")
+        return self.listed
+
+
+def _listed_run(run_id: str, status: str = "succeeded", **extra) -> dict:
+    """造一条 M1 列表接口返回的 run（**带 `ts`** —— 落窗口要用）。"""
+    run = {
+        "run_id": run_id,
+        "status": status,
+        "ts": "2026-11-05T10:00:00",
+        "termination": {"reason": "completed"},
+        "budget": {"used_tokens": 11},
+    }
+    run.update(extra)
+    return run
+
+
+def test_load_runs_prefers_m1_list(captured_daily, tmp_path: Path) -> None:
+    """**优先 M1 列表接口**：拿到列表 ⇒ `source == "m1_list"`，**压根不逐 run GET**。"""
+    client = ListM1(listed=[_listed_run("run-a"), _listed_run("run-b", "failed")])
+
+    runs, source = captured_daily.daily.load_runs(
+        date="2026-11-05",
+        m1_client=client,
+        fact_log=tmp_path / "chain.jsonl",
+        tz=captured_daily.dr._shanghai(),
+    )
+
+    assert source == "m1_list", source
+    assert len(runs) == 2, runs
+    # **没逐 run GET**（这才是改造的意义）。
+    assert client.calls == [], client.calls
+    # 列表接口**带了 since 与 limit**。
+    call = client.list_calls[0]
+    assert call["since_ms"] and call["since_ms"] > 0, call
+    assert call["limit"] == 500, call
+
+
+def test_load_runs_falls_back_to_chain_log_when_list_unavailable(
+    captured_daily, tmp_path: Path
+) -> None:
+    """**判据 3**：列表接口**不存在**（`None`）⇒ **退回 chain 日志**（`source == "chain_log"`）。"""
+    fact_log = tmp_path / "chain.jsonl"
+    fact_log.write_text(_fact_line("2026-11-05T10:00:00", "run-a") + "\n", encoding="utf-8")
+
+    client = ListM1(listed=None, snapshots={"run-a": _run("succeeded", tokens=42)})
+
+    runs, source = captured_daily.daily.load_runs(
+        date="2026-11-05",
+        m1_client=client,
+        fact_log=fact_log,
+        tz=captured_daily.dr._shanghai(),
+    )
+
+    assert source == "chain_log", source
+    assert len(runs) == 1, runs
+    assert client.calls == ["run-a"], client.calls
+
+
+def test_load_runs_falls_back_when_client_has_no_list_method(
+    captured_daily, tmp_path: Path
+) -> None:
+    """客户端**压根没有** `list_runs` ⇒ 同样退回 chain 日志（不是「0 条」）。"""
+    fact_log = tmp_path / "chain.jsonl"
+    fact_log.write_text(_fact_line("2026-11-05T10:00:00", "run-a") + "\n", encoding="utf-8")
+
+    client = FakeM1({"run-a": _run("succeeded")})
+
+    runs, source = captured_daily.daily.load_runs(
+        date="2026-11-05",
+        m1_client=client,
+        fact_log=fact_log,
+        tz=captured_daily.dr._shanghai(),
+    )
+
+    assert source == "chain_log", source
+    assert len(runs) == 1, runs
+
+
+def test_load_runs_empty_list_is_a_real_answer(captured_daily, tmp_path: Path) -> None:
+    """**阴性对照**：列表接口**能用但返回空** ⇒ `source == "m1_list"`、runs 为空。
+
+    **不许退回 chain 日志** —— 空列表是**合法结论**（「昨天没干活」）。
+    """
+    client = ListM1(listed=[])
+
+    runs, source = captured_daily.daily.load_runs(
+        date="2026-11-05",
+        m1_client=client,
+        fact_log=tmp_path / "chain.jsonl",
+        tz=captured_daily.dr._shanghai(),
+    )
+
+    assert source == "m1_list", source
+    assert runs == [], runs
+
+
+def test_load_runs_filters_by_date(captured_daily, tmp_path: Path) -> None:
+    """列表里**别的日期**的 run ⇒ **丢掉**（只留目标那天）。"""
+    client = ListM1(
+        listed=[
+            _listed_run("run-a"),
+            _listed_run("run-old", ts="2026-11-04T10:00:00"),
+            _listed_run("run-new", ts="2026-11-06T10:00:00"),
+        ]
+    )
+
+    runs, source = captured_daily.daily.load_runs(
+        date="2026-11-05",
+        m1_client=client,
+        fact_log=tmp_path / "chain.jsonl",
+        tz=captured_daily.dr._shanghai(),
+    )
+
+    assert source == "m1_list", source
+    assert [r["run_id"] for r in runs] == ["run-a"], runs
+
+
+def test_load_runs_keeps_runs_without_timestamp(captured_daily, tmp_path: Path) -> None:
+    """**没有时间戳**的 run ⇒ **保留**（服务端已按 `since` 过滤 ⇒ 客户端不许再扔）。"""
+    client = ListM1(listed=[{"run_id": "run-x", "status": "succeeded"}])
+
+    runs, source = captured_daily.daily.load_runs(
+        date="2026-11-05",
+        m1_client=client,
+        fact_log=tmp_path / "chain.jsonl",
+        tz=captured_daily.dr._shanghai(),
+    )
+
+    assert source == "m1_list", source
+    assert len(runs) == 1, runs
+
+
+def test_load_runs_chain_mode_never_calls_list(captured_daily, tmp_path: Path) -> None:
+    """`--source chain` ⇒ **压根不调**列表接口（走旧口径）。"""
+    fact_log = tmp_path / "chain.jsonl"
+    fact_log.write_text(_fact_line("2026-11-05T10:00:00", "run-a") + "\n", encoding="utf-8")
+
+    client = ListM1(listed=[_listed_run("run-z")], snapshots={"run-a": _run("succeeded")})
+
+    runs, source = captured_daily.daily.load_runs(
+        date="2026-11-05",
+        m1_client=client,
+        fact_log=fact_log,
+        tz=captured_daily.dr._shanghai(),
+        source="chain",
+    )
+
+    assert source == "chain_log", source
+    assert client.list_calls == [], client.list_calls
+    # 走的是**逐 run GET**（`get_run("run-a")`），不是列表接口。
+    assert client.calls == ["run-a"], client.calls
+    assert len(runs) == 1, runs
+
+
+def test_load_runs_raises_when_m1_unreachable(captured_daily, tmp_path: Path) -> None:
+    """M1 **连不上** ⇒ 抛 `M1Unreachable`（**绝不当成空列表**）。"""
+    client = ListM1(list_error=FakeM1Error("连不上 M1", status=None))
+
+    with pytest.raises(captured_daily.daily.M1Unreachable):
+        captured_daily.daily.load_runs(
+            date="2026-11-05",
+            m1_client=client,
+            fact_log=tmp_path / "chain.jsonl",
+            tz=captured_daily.dr._shanghai(),
+        )
+
+
+def test_load_runs_m1_mode_raises_on_list_error(captured_daily, tmp_path: Path) -> None:
+    """`--source m1` + M1 列表**出错**（5xx）⇒ **不兜底** ⇒ 抛 `M1ListError`。
+
+    **为什么**：接口**不存在**（⇒ 换条路走）与 M1 **出了事**（⇒ 数据可能残缺）
+    是两回事 —— 后者兜底会拿一份缺件的数去当日报。
+    """
+    client = ListM1(list_error=FakeM1Error("M1 炸了", status=500))
+
+    with pytest.raises(captured_daily.daily.M1ListError):
+        captured_daily.daily.load_runs(
+            date="2026-11-05",
+            m1_client=client,
+            fact_log=tmp_path / "chain.jsonl",
+            tz=captured_daily.dr._shanghai(),
+            source="m1",
+        )
+
+
+def test_load_runs_auto_mode_falls_back_on_list_error(captured_daily, tmp_path: Path) -> None:
+    """`auto` 模式 + M1 列表**出错** ⇒ **兜底**到 chain 日志（日报照发）。"""
+    fact_log = tmp_path / "chain.jsonl"
+    fact_log.write_text(_fact_line("2026-11-05T10:00:00", "run-a") + "\n", encoding="utf-8")
+
+    client = ListM1(list_error=FakeM1Error("M1 炸了", status=500), snapshots={"run-a": _run("succeeded")})
+
+    runs, source = captured_daily.daily.load_runs(
+        date="2026-11-05",
+        m1_client=client,
+        fact_log=fact_log,
+        tz=captured_daily.dr._shanghai(),
+        source="auto",
+    )
+
+    assert source == "chain_log", source
+    assert len(runs) == 1, runs
+
+
+def test_load_runs_rejects_unknown_source(captured_daily, tmp_path: Path) -> None:
+    """**非法 `--source`** ⇒ `ValueError`（不许默默当成 auto）。"""
+    with pytest.raises(ValueError):
+        captured_daily.daily.load_runs(
+            date="2026-11-05",
+            m1_client=ListM1(listed=[]),
+            fact_log=tmp_path / "chain.jsonl",
+            tz=captured_daily.dr._shanghai(),
+            source="whatever",
+        )
+
+
+# ══════════════════════════ 11. 卡片口径行 ══════════════════════════
+
+
+def test_card_note_says_data_source_when_chain_log(captured_daily) -> None:
+    """**兜底到 chain 日志** ⇒ 卡片备注**追加一行**口径说明（让人知道数从哪来）。"""
+    stats = captured_daily.daily.aggregate(
+        [_run("succeeded")], date="2026-11-05", source="chain_log"
+    )
+    card = captured_daily.daily.render_card(stats)
+
+    lines = _note_lines(card)
+    assert any("任务日志" in line for line in lines), lines
+    assert any("M1 账本不可用" in line for line in lines), lines
+
+
+def test_card_note_has_no_source_line_when_m1_list(captured_daily) -> None:
+    """走 M1 列表 ⇒ **不加**那行说明（口径是默认的，不必啰嗦）。"""
+    stats = captured_daily.daily.aggregate(
+        [_run("succeeded")], date="2026-11-05", source="m1_list"
+    )
+    card = captured_daily.daily.render_card(stats)
+
+    lines = _note_lines(card)
+    assert not any("任务日志" in line for line in lines), lines
+
+
+def test_stats_payload_carries_source(captured_daily) -> None:
+    """日志 JSON 带 `source` 字段（事后一眼看出数从哪来）。"""
+    stats = captured_daily.daily.aggregate(
+        [_run("succeeded")], date="2026-11-05", source="chain_log"
+    )
+    payload = captured_daily.daily.stats_payload(stats, ts="2026-11-06T09:00:00", sent=True)
+
+    assert payload["source"] == "chain_log", payload
+
+
+# ══════════════════════════ 12. CLI：--source ══════════════════════════
+
+
+def test_cli_source_m1_falls_back_to_chain_log(captured_daily, tmp_path: Path) -> None:
+    """**判据 3**：`--source m1` 在接口不存在时 ⇒ **自动退回 chain** 且日志 `source="chain_log"`。
+
+    **日报照发不假** —— 数字来自任务日志，卡上也写明了口径。
+    """
+    fact_log = tmp_path / "chain.jsonl"
+    fact_log.write_text(_fact_line("2026-11-05T10:00:00", "run-x") + "\n", encoding="utf-8")
+
+    api = FakeApi()
+    client = ListM1(listed=None, snapshots={"run-x": _run("succeeded", tokens=42)})
+
+    code = captured_daily.dr.main(
+        [
+            "--once",
+            "--date",
+            "2026-11-05",
+            "--fact-log",
+            str(fact_log),
+            "--source",
+            "m1",
+        ],
+        client=client,
+        api=api,
+        chat_id="oc_owner",
+        now=datetime(2026, 11, 6, 9, 0, 0),
+    )
+
+    assert code == 0, "退回 chain 后日报照发"
+    assert len(api.cards) == 1, api.cards
+    # 日志 JSON 里 source 必须是 chain_log。
+    out = captured_daily.capsys.readouterr().out
+    assert '"source": "chain_log"' in out, out
+    # 卡上写明口径。
+    assert any("任务日志" in line for line in _note_lines(api.cards[0][1]))
+
+
+def test_cli_source_chain_uses_chain_log(captured_daily, tmp_path: Path) -> None:
+    """`--source chain` ⇒ 走旧口径（压根不调列表接口）。"""
+    fact_log = tmp_path / "chain.jsonl"
+    fact_log.write_text(_fact_line("2026-11-05T10:00:00", "run-x") + "\n", encoding="utf-8")
+
+    api = FakeApi()
+    client = ListM1(listed=[_listed_run("run-z")], snapshots={"run-x": _run("succeeded")})
+
+    code = captured_daily.dr.main(
+        [
+            "--once",
+            "--date",
+            "2026-11-05",
+            "--fact-log",
+            str(fact_log),
+            "--source",
+            "chain",
+        ],
+        client=client,
+        api=api,
+        chat_id="oc_owner",
+        now=datetime(2026, 11, 6, 9, 0, 0),
+    )
+
+    assert code == 0
+    assert client.list_calls == [], client.list_calls
+    assert len(api.cards) == 1
+
+
+def test_cli_source_auto_uses_m1_list(captured_daily, tmp_path: Path) -> None:
+    """**缺省 `auto`** ⇒ 走 M1 列表（日志 `source="m1_list"`）。"""
+    api = FakeApi()
+    client = ListM1(listed=[_listed_run("run-z", tokens=7)])
+
+    code = captured_daily.dr.main(
+        [
+            "--once",
+            "--date",
+            "2026-11-05",
+            "--fact-log",
+            str(tmp_path / "chain.jsonl"),
+        ],
+        client=client,
+        api=api,
+        chat_id="oc_owner",
+        now=datetime(2026, 11, 6, 9, 0, 0),
+    )
+
+    assert code == 0
+    out = captured_daily.capsys.readouterr().out
+    assert '"source": "m1_list"' in out, out
+    assert len(client.list_calls) == 1, client.list_calls
+
+
+def test_cli_rejects_invalid_source(captured_daily) -> None:
+    """**非法 `--source`** ⇒ argparse 直接报错退出（不静默兜底）。"""
+    with pytest.raises(SystemExit):
+        captured_daily.dr.main(["--dry-run", "--source", "nope"])
+
+
+# ══════════════════════════ 13. --help 编码（GBK 终端）═════════════════════════
+
+
+def _run_help_with_encoding(script: str, encoding: str) -> subprocess.CompletedProcess:
+    """用指定 stdout 编码跑 `<script> --help`（**真子进程** ⇒ 真终端行为）。"""
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = encoding
+    env["PYTHONUTF8"] = "0"
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS / script), "--help"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+    )
+
+
+def test_feishu_gateway_help_survives_gbk_console() -> None:
+    """**判据 4**：`PYTHONIOENCODING=gbk` 跑 `feishu_gateway.py --help` ⇒ **exit 0**。
+
+    **回归根因**：argparse 打印 help 时用的是**当前 stdout 的编码** ⇒
+    GBK 终端上遇到 `⇒`（U+21D2，GBK 里没有）⇒ `UnicodeEncodeError` ⇒ CLI 直接崩。
+    """
+    proc = _run_help_with_encoding("feishu_gateway.py", "gbk")
+
+    assert proc.returncode == 0, (
+        "GBK 终端下 --help 崩了："
+        + proc.stderr.decode("utf-8", errors="replace")[-600:]
+    )
+    assert b"UnicodeEncodeError" not in proc.stderr, proc.stderr[-600:]
+    assert b"feishu_gateway.py" in proc.stdout, proc.stdout[:200]
+
+
+def test_daily_report_help_survives_gbk_console() -> None:
+    """日报 CLI 的 `--help` 同样不许在 GBK 终端上崩。"""
+    proc = _run_help_with_encoding("daily_report.py", "gbk")
+
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")[-600:]
+    assert b"UnicodeEncodeError" not in proc.stderr
 
 
 # ══════════════════ 10. 安装脚本：日报启动项 ══════════════════

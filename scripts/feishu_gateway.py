@@ -110,28 +110,54 @@ LOG_BACKUP_COUNT = 1
 #: 审批卡超时提醒的**缺省阈值（分钟）**（T13-3c §1.3）。
 DEFAULT_APPROVAL_REMIND_MINUTES = 15
 
+#: 被替换掉的 stdout/stderr 包装器 —— **全局持有**，不许让它被 GC
+#: （`TextIOWrapper` 被回收时会**关掉底层 buffer** ⇒ pytest 的捕获临时文件
+#: 会因此提前关闭 ⇒ 后续写入报 "I/O operation on closed file"）。
+_STDOUT_WRAPPERS: list[Any] = []
+
 
 def _force_utf8_stdout() -> None:
-    """把 stdout/stderr 换成 **UTF-8**（Windows 终端默认 GBK ⇒ 汉字会崩）。
+    """把 stdout/stderr 弄成 **UTF-8 且 errors="replace"**（Windows GBK 终端不再崩）。
 
-    本机实测（2026-11-06）：`print("… ⇒ …")` 在 GBK 控制台上抛
-    `UnicodeEncodeError` ⇒ CLI 直接挂掉。
+    **为什么必须有这层**（TASK-041）：
+    ① GBK 控制台上 `print("… ⇒ …")` 会抛 `UnicodeEncodeError`（2026-11-06 实测）；
+    ② **argparse 打印 help 时用的是当前 stdout 的编码** ⇒ 只要终端是 GBK，
+    `--help` 里那个 `⇒`（U+21D2，GBK 里没有）就会让 CLI **直接崩掉**
+    （2026-11-07 实测：`UnicodeEncodeError: 'gbk' codec can't encode character '\u21d2'`）。
+
+    **做法**：
+    * **优先用 `reconfigure`**（Python 3.7+）—— 原地改编码，**不换对象**
+      ⇒ 不碰底层 buffer ⇒ 不会把 pytest 的捕获临时文件提前关掉；
+    * **没有 `reconfigure` 才退回 `TextIOWrapper`**（并把包装器**全局持有**，
+      防 GC 关掉底层 buffer）。
+
+    **已经是 UTF-8 的流不动**（pytest 的捕获流就是 UTF-8）。
     """
     for stream_name in ("stdout", "stderr"):
         stream = getattr(sys, stream_name, None)
         if stream is None:
             continue
+        encoding = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
+        if encoding in ("utf8", "utf_8"):
+            continue  # 已经是 UTF-8 ⇒ 不动
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+                continue
+            except (ValueError, OSError, io.UnsupportedOperation):
+                pass  # 这个流不支持 reconfigure ⇒ 走下面的包装器
         buffer = getattr(stream, "buffer", None)
         if buffer is None:
             continue
         try:
-            setattr(
-                sys,
-                stream_name,
-                io.TextIOWrapper(buffer, encoding="utf-8", errors="replace", line_buffering=True),
+            wrapper = io.TextIOWrapper(
+                buffer, encoding="utf-8", errors="replace", line_buffering=True
             )
         except (ValueError, OSError):  # pragma: no cover - 极端环境兜底
-            pass
+            continue
+        _STDOUT_WRAPPERS.append(wrapper)
+        setattr(sys, stream_name, wrapper)
 
 
 def _rotate_if_needed(path: Path, max_bytes: int) -> bool:
@@ -874,7 +900,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """入口。"""
+    """入口。
+
+    **先修 stdout/stderr 编码，再造解析器**（TASK-041）：
+    `argparse` 打印 help（`--help` / 出错用法）时用的是**当前 stdout 的编码**
+    ⇒ GBK 终端上遇到 `⇒`（U+21D2）就崩 ⇒ **必须先**把流弄成 UTF-8。
+    """
+    _force_utf8_stdout()
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))
