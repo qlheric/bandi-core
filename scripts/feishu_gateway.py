@@ -42,6 +42,15 @@ python scripts/feishu_gateway.py show-owner       # 打印已记录的 first sen
   ⇒ worker 跑完的文本摘要能进结果卡；
 * **启动摘要** —— `worker：开` 时打印 `profile` / `timeout` / **凭据来源（名称，不含值）**。
 
+**T11f：开机常驻 + 日志轮转（免管理员）**
+
+* `--log-file PATH` —— 给了就**把日志写进文件**（`start` 子命令上）；
+  不给 ⇒ **保持原来的 stdout 行为**（既有日志内容一个字都不许变）；
+* `--log-max-bytes N` —— 轮转阈值（**缺省 5 MB**）；
+  超阈值 ⇒ 旧的进 `<日志>.1`（**只留一份** ⇒ 再超就覆盖 `.1`）；
+* SDK 那行 `connected to wss://…`（`lark_oapi` 自己的 logger `"Lark"`）
+  也**一起进文件**（否则真机核对「重连」时抓不到那行）。
+
 **T11d：接单卡必须「秒回」（ack 前置）**
 
 真机事故（2026-11-06 11:24）：老板发完消息 **42 秒没有任何回复** ——
@@ -61,6 +70,7 @@ from __future__ import annotations
 import argparse
 import io
 import logging
+import logging.handlers
 import os
 import signal
 import sys
@@ -80,6 +90,12 @@ DEFAULT_CREDENTIALS = Path(r"G:\DSH-Home\.credentials.yaml")
 
 #: 日志格式（简洁 + 中文）。
 LOG_FORMAT = "%(asctime)s %(levelname)-5s %(name)s：%(message)s"
+
+#: 日志轮转阈值（**缺省 5 MB** —— TASK-028 §2.3）。
+DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
+
+#: 轮转后保留的备份份数（**只留一份 `.1`** —— TASK-028 §2.2）。
+LOG_BACKUP_COUNT = 1
 
 
 def _force_utf8_stdout() -> None:
@@ -105,12 +121,127 @@ def _force_utf8_stdout() -> None:
             pass
 
 
-def _setup_logging(level: str = "INFO") -> None:
-    """配好日志（**不打印凭据**）。"""
-    logging.basicConfig(
-        level=getattr(logging, str(level).upper(), logging.INFO),
-        format=LOG_FORMAT,
+def _rotate_if_needed(path: Path, max_bytes: int) -> bool:
+    """日志超过阈值 ⇒ 轮转（**只留一份 `.1`**）；没超 ⇒ 什么都不做。
+
+    * 返回 `True` 表示**这次真的轮转了**（便于调用方/测试断言）；
+    * `.1` 已存在 ⇒ **覆盖**它（只保一份，不留 `.2`、`.3`…）；
+    * 轮转后**原文件被清空**（保留同一个路径 ⇒ 看门狗的 `>>` 重定向不用改）。
+
+    **为什么不直接用 `RotatingFileHandler`**：它按「写入时」判断，
+    单条日志就能把文件顶过阈值；这里要的是「启动前检查一次」的语义
+    （TASK-028 §2.2 的 `:rotate`），**纯文件级、可单测、不依赖 handler 状态**。
+    """
+    if max_bytes <= 0:
+        return False
+    try:
+        if not path.exists():
+            return False
+        size = path.stat().st_size
+    except OSError:
+        return False
+    if size <= max_bytes:
+        return False
+
+    backup = path.with_name(path.name + ".1")
+    try:
+        # **复制**而不是 `rename`：Windows 上文件被打开（logger 句柄）时
+        # `rename` 会直接失败 ⇒ 轮转会永远不生效 ⇒ 用「读出来写进 .1 + 原文件截断」
+        # （原路径仍是同一个文件 ⇒ 看门狗的 `>>` 重定向不用改）。
+        backup.write_bytes(path.read_bytes())
+        # 原文件**清空**（不是删掉）⇒ 看门狗的 `>>` 重定向照样能用。
+        with path.open("wb"):
+            pass
+    except OSError:
+        return False
+    return True
+
+
+def _setup_logging(level: str = "INFO", log_file: str | Path | None = None,
+                   log_max_bytes: int = DEFAULT_LOG_MAX_BYTES) -> None:
+    """配好日志（**不打印凭据**）。
+
+    * `log_file` 给了 ⇒ 日志**写文件**（并按 `log_max_bytes` 轮转）；
+      不给 ⇒ **保持原来的 stdout 行为**（不许改既有日志内容）。
+
+    **为什么连 SDK 的 `Lark` logger 一起收编**：`lark_oapi` 的
+    `connected to wss://…` 那行是 SDK 用自己的 logger（`"Lark"`）打的
+    ⇒ 只配 root handler 的话，那行**不会**进我们的日志文件 ⇒ 判据 3
+    「重连那一行」就抓不到。
+    """
+    root = logging.getLogger()
+    root.setLevel(getattr(logging, str(level).upper(), logging.INFO))
+
+    if not log_file:
+        # 缺省：**保持既有行为**（basicConfig ⇒ stdout）。
+        # ⚠️ 这里**不动** SDK 的 logger —— 既有 stdout 行为一个字都不许变。
+        logging.basicConfig(
+            level=getattr(logging, str(level).upper(), logging.INFO),
+            format=LOG_FORMAT,
+        )
+        return
+
+    path = Path(log_file)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    # 启动前先轮转一次（超阈值 ⇒ 旧的进 `.1`）。
+    _rotate_if_needed(path, log_max_bytes)
+
+    # `maxBytes=0` ⇒ **禁用**轮转（RotatingFileHandler 的约定）。
+    # 负数没有意义 ⇒ 归一成 0（禁用），不许当成「每条都滚」的怪阈值。
+    max_bytes = int(log_max_bytes)
+    if max_bytes < 0:
+        max_bytes = 0
+    handler = logging.handlers.RotatingFileHandler(
+        path,
+        maxBytes=max_bytes,
+        backupCount=LOG_BACKUP_COUNT,
+        encoding="utf-8",
     )
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    root.handlers = [handler]
+    root.setLevel(getattr(logging, str(level).upper(), logging.INFO))
+
+    # 只有「落文件」这一路才收编 SDK 的 logger（stdout 那一路不许动）。
+    _adopt_sdk_logger()
+
+
+def _adopt_sdk_logger() -> None:
+    """把 SDK 的 logger（`"Lark"`）收进 root ⇒ 它的日志也进我们的日志文件。
+
+    **为什么要收编**：`lark_oapi` 的 `connected to wss://…` 那行是 SDK 用
+    自己的 logger 打的 ⇒ 只配 root handler 的话，那行**不会**进日志文件
+    ⇒ 判据「重启后重新连上」就抓不到那行。
+
+    **为什么要先 import**：SDK 是在 `import lark_oapi` 时给 `"Lark"` 挂上
+    自己的 stdout handler 的 ⇒ 不先 import 就清，清的是**空的**（等于没清）
+    ⇒ 那行会**同时**进 stdout 和文件（看门狗的 `>>` 会让它在文件里出现两次）。
+
+    **为什么清 handler 而不是只设 propagate**：SDK 那个 handler 是
+    `StreamHandler(sys.stdout)` ⇒ 不清 ⇒ 日志会跑到 stdout ⇒ 落不进文件。
+    """
+    try:
+        import lark_oapi  # noqa: F401 - 只为触发 SDK 的 logger 初始化
+    except Exception:  # noqa: BLE001 - SDK 没装也不该因此起不来
+        pass
+    sdk_logger = logging.getLogger("Lark")
+    sdk_logger.handlers = []
+    sdk_logger.propagate = True
+
+
+def build_logger(level: str = "INFO", log_file: str | Path | None = None,
+                 log_max_bytes: int = DEFAULT_LOG_MAX_BYTES) -> logging.Logger:
+    """**公共入口**：配好日志并返回网关的 logger。
+
+    * `log_file` 给了 ⇒ 日志**写文件**（按 `log_max_bytes` 轮转，**只留 `.1`**）；
+      不给 ⇒ **保持原来的 stdout 行为**（既有日志内容一个字都不许变）。
+
+    返回的是 `logging.getLogger("feishu_gateway")` —— 业务代码照旧用它打日志。
+    """
+    _setup_logging(level, log_file, log_max_bytes)
+    return logging.getLogger("feishu_gateway")
 
 
 def _ensure_repo_on_path() -> None:
@@ -428,9 +559,14 @@ def _make_worker(
 def cmd_start(args: argparse.Namespace) -> int:
     """`start` —— 起网关（常驻）。"""
     _force_utf8_stdout()
-    _setup_logging(args.log_level)
+    # `--log-file` 给了 ⇒ 日志落文件（按 `--log-max-bytes` 轮转）；
+    # 不给 ⇒ **保持既有 stdout 行为**（一个字的日志内容都不许变）。
+    logger = build_logger(
+        args.log_level,
+        getattr(args, "log_file", "") or None,
+        getattr(args, "log_max_bytes", DEFAULT_LOG_MAX_BYTES),
+    )
     _ensure_repo_on_path()
-    logger = logging.getLogger("feishu_gateway")
 
     config = _load_config(args)
     api = _build_api(config)
@@ -475,6 +611,10 @@ def cmd_start(args: argparse.Namespace) -> int:
     else:
         logger.info("  worker：关（只建 run + 回确认卡）")
     logger.info("  治理闸：%s", "开" if args.governor else "关")
+    logger.info(
+        "  日志：%s",
+        getattr(args, "log_file", "") or "（stdout）",
+    )
     logger.info(
         "  接单卡：秒回（建 run 后立刻发，不等 worker —— T11d）"
     )
@@ -612,6 +752,19 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_start = sub.add_parser("start", help="起网关（常驻，长连接）")
+    p_start.add_argument(
+        "--log-file",
+        default="",
+        help="日志文件路径 —— 给了就**写文件**（按 --log-max-bytes 轮转）；"
+             "不给 ⇒ 保持 stdout 行为",
+    )
+    p_start.add_argument(
+        "--log-max-bytes",
+        type=int,
+        default=DEFAULT_LOG_MAX_BYTES,
+        help=f"日志轮转阈值（字节）—— 缺省 {DEFAULT_LOG_MAX_BYTES}（5MB）；"
+             "0 ⇒ 不轮转",
+    )
     p_start.add_argument(
         "--worker",
         action="store_true",

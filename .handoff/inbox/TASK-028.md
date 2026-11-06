@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-06 15:40 脑验收：521 passed + 2 skipped；真机安装 Startup vbs；真杀真愈 3s 起进程/10s 重连；轮转真验；两处测试脆弱已修） |
 | _Boundary:_ | 改：`scripts\feishu_gateway.py`（加 `--log-file`/轮转 helper，仅此）；新建：`scripts\install_autostart.ps1`、`scripts\feishu_watchdog.cmd`（模板，由安装脚本生成到 Startup 文件夹）、`tests\unit\test_gateway_log_rotate.py`、`.handoff\outbox\RESULT-028.md` |
 | _Depends:_ | T11e-2（504 绿；gateway 14:02:54 带新链在跑） |
 | 依据 | 真机：网关现在挂在 DSH 终端会话，DSH 重启就掉；`schtasks /Create ONLOGON` 需要管理员（实测 Access denied） |
