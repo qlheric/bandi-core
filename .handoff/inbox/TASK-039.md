@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-07 03:10 脑验收：24 新测试；全量 642+4skip+1 已知漂移红（T13-3 修）；缺值不显示已确认） |
 | _Boundary:_ | 改：`v2\touch\cards.py`（仅 `build_result_card` 及新增 helper）、`v2\touch\gateway.py`、`scripts\feishu_gateway.py`（新增配置项）、`tests\unit\test_touch_cards.py`、`tests\unit\test_feishu_gateway.py`（或对应既有测试）、`.handoff\outbox\RESULT-039.md` |
 | _Depends:_ | T11 全链真机（604+3skip 基线，当前 V2 619+4skip）；T13-2b（三常驻） |
 | 依据 | 老板体验：结果卡只回文字，看不到"花了多久/多少 token"；审批卡点开后如果忘了点，**没有任何再提醒** |

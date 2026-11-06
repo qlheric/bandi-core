@@ -24,11 +24,21 @@
 5. **纯函数**：不读文件 / 环境 / 网络，不打印。
 
 **日报卡的额外红线（TASK-033 §2.2）**
-
 日报卡是**老板看的东西** ⇒ 备注区（note 灰字）里**不许出现技术细节**：
 URL、异常类名、JSON、run_id 长串一律不许上卡（明细只进日志文件）。
 本模块只负责**排版上限**（最多 3 行、每行 ≤ 80 字），
 **把人话化的责任在 `v2.touch.daily.humanize_notes`**。
+
+**结果卡的额外红线（TASK-039 §1.1）**
+结果卡补「耗时 + 用量」一行 ⇒ **取不到就不显示，绝不造数**：
+
+* `tokens=None` / `duration_s=None` ⇒ 对应的那半行**不出现**；
+* `tokens=0` ⇒ 视为「没有用量」⇒ **不显示**（显示「用量 0 tokens」会被老板
+  误读成「真花了 0 个 token」，而它其实意味着 M1 那边没记上）；
+* 有值时格式固定：`耗时 37.4s · 用量 19,618 tokens`（千分位 + 一位小数）。
+
+**提醒卡（TASK-039 §1.2）**
+审批卡超时提醒**不带按钮** —— 点提醒卡不该误触发审批（老板要点的是**原审批卡**）。
 """
 
 from __future__ import annotations
@@ -124,6 +134,39 @@ def _card(title: str, elements: Sequence[Mapping[str, Any]], template: str = "bl
     }
 
 
+def _metrics_line(duration_s: float | None, tokens: int | None) -> str | None:
+    """结果卡的「耗时 / 用量」那一行（**取不到就不显示** ⇒ 返回 `None`）。
+
+    * `duration_s` —— 网关侧实测的耗时（秒）⇒ `耗时 37.4s`（一位小数）；
+    * `tokens` —— M1 记的 `budget.used_tokens` ⇒ `用量 19,618 tokens`（千分位）。
+
+    **两个值都没有 ⇒ 整行不出现**（卡片里连「耗时」两个字都不许有）。
+    **`tokens=0` 当「没有用量」** ⇒ 不显示（不许显示「用量 0 tokens」——
+    那会被老板误读成「真花了 0 个 token」，其实只是 M1 没记上）。
+    """
+    parts: list[str] = []
+
+    if duration_s is not None:
+        try:
+            seconds = float(duration_s)
+        except (TypeError, ValueError):
+            seconds = None
+        if seconds is not None and seconds >= 0:
+            parts.append(f"耗时 {seconds:.1f}s")
+
+    if tokens is not None:
+        try:
+            count = int(tokens)
+        except (TypeError, ValueError):
+            count = 0
+        if count > 0:
+            parts.append(f"用量 {count:,} tokens")
+
+    if not parts:
+        return None
+    return " · ".join(parts)
+
+
 def build_dispatch_ack(
     *,
     dispatch_id: str,
@@ -195,6 +238,36 @@ def build_approval_card(
     )
 
 
+def build_approval_reminder_card(
+    *,
+    card_id: int,
+    item_id: str,
+    run_id: str,
+    title: str,
+    waited_minutes: int,
+) -> dict[str, Any]:
+    """审批卡超时提醒卡（TASK-039 §1.2）—— 「原审批卡还在等你」。
+
+    **不带任何按钮** —— 提醒卡只是「戳一下」，点了它**不该**触发审批
+    （老板要拍板得点**原审批卡**）。
+
+    * `waited_minutes` —— 已经等了多久（分钟）⇒ 老板一眼看出「等太久了」；
+    * `title` —— 原审批卡的标题（提醒卡里复述，让人认得出是哪件事）。
+    """
+    body = "\n".join(
+        [
+            f"这件事已经等了 {int(waited_minutes)} 分钟，还没有拍板。",
+            "原审批卡还在等你 —— 请回到**原审批卡**点「继续」或「取消」。",
+            f"事项：{_trunc(str(item_id), SUMMARY_MAX)}",
+        ]
+    )
+    return _card(
+        f"⏰ 审批提醒 · 第 {int(card_id)} 张卡还在等你",
+        [_div(body)],
+        template="orange",
+    )
+
+
 def build_result_card(
     *,
     run_id: str,
@@ -202,13 +275,24 @@ def build_result_card(
     summary: str,
     evidence: Sequence[str],
     cost_micro_usd: int | None,
+    tokens: int | None = None,
+    duration_s: float | None = None,
 ) -> dict[str, Any]:
     """结果卡 —— 一段人话 + 证据（改了啥 / 跑了啥测试 / 花了多少）。
 
     **`cost_micro_usd is None` ⇒ 卡片里不出现任何金额字段**
     （没有价格源就不许造数）。
+
+    **TASK-039 §1.1**：多一行「耗时 / 用量」——
+    * `duration_s` 有值 ⇒ `耗时 37.4s`（一位小数）；
+    * `tokens` 有值 ⇒ `用量 19,618 tokens`（千分位）；
+    * **两个都没有 ⇒ 整行不出现**；`tokens=0` 也当「没有」⇒ **不显示**
+      （不许出现「0 tokens」）。
     """
     elements: list[dict[str, Any]] = [_div(_trunc(summary, SUMMARY_MAX))]
+    metrics = _metrics_line(duration_s, tokens)
+    if metrics is not None:
+        elements.append(_div(metrics))
     items = list(evidence)
     if items:
         lines = "\n".join(f"· {_trunc(str(item), EVIDENCE_MAX)}" for item in items)

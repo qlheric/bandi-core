@@ -109,6 +109,18 @@
 
 **返回体多了两个键**：`ack_sent`（接单卡有没有发出去）与 `result_sent`
 （结果卡有没有发出去）—— 便于真机日志一眼看出「接单秒回有没有成功」。
+
+**T13-3c 的小改（结果卡补「耗时 + 用量」+ 审批卡超时提醒）**
+
+1. **结果卡多一行「耗时 / 用量」**（`cards.build_result_card` 加两个可选参数）：
+   * `duration_s` —— **网关侧实测**（run 开始 → worker 结束）；
+   * `tokens` —— **best-effort** `GET M1 /runs/{run_id}` 的 `budget.used_tokens`；
+   * **取不到就传 `None`** ⇒ 卡片不显示那一半（**绝不填 0**）。
+   两个时钟都**可注入**（`monotonic_fn` / `now_fn`）⇒ 测得到、不用真等。
+2. **审批卡超时提醒**（`ApprovalReminder`）：网关内后台线程（daemon）每 60s 扫
+   `var/feishu-approvals.jsonl` 里 `pending` 且**创建超过阈值**的卡 ⇒ 发一张
+   **无按钮**的提醒卡 ⇒ 记 `reminded_at`（**每张卡最多提醒 1 次**）。
+   已 approved / rejected / expired 的**不提醒**；线程崩了**不许拖垮网关**。
 """
 
 from __future__ import annotations
@@ -117,8 +129,10 @@ import inspect
 import json
 import logging
 import os
+import threading
+import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -160,6 +174,35 @@ BOOTSTRAP_CLAIM_TEXT = (
     "（后续可用 scripts/feishu_allow.py --confirm 锁死）"
 )
 
+# ─── T13-3c：审批状态账 + 超时提醒 ──────────────────────────────────────
+
+#: 审批状态账的文件名（**JSONL，只追加**）—— 记「哪张审批卡、什么时候发的、
+#: 后来拍板了没有、提醒过没有」。
+#:
+#: **为什么要它**：审批卡是**发出去就没了**的东西 —— 老板忘了点，
+#: V2 这边**没有任何地方**记着「还有一张卡在等他」⇒ 超时提醒无从谈起。
+APPROVAL_STATE_FILENAME = "feishu-approvals.jsonl"
+
+#: 审批卡**超时**的默认阈值（分钟）—— 超过这个时长还没拍板 ⇒ 提醒一次。
+DEFAULT_APPROVAL_REMIND_MINUTES = 15
+
+#: 提醒扫描的间隔（秒）—— 后台线程每 60s 扫一次。
+APPROVAL_REMIND_SCAN_INTERVAL_S = 60.0
+
+#: 审批卡**最长挂着**多久（分钟）—— 超过 ⇒ 记 `expired`（**不再提醒**）。
+#:
+#: **为什么要有上限**：老板可能一周后才想起来 ⇒ 那时候提醒已无意义。
+DEFAULT_APPROVAL_EXPIRE_MINUTES = 24 * 60
+
+#: 审批状态账里的几类记录（`kind` 字段的取值）。
+APPROVAL_KIND_PENDING = "approval_pending"
+APPROVAL_KIND_DECIDED = "approval_decided"
+APPROVAL_KIND_REMINDER = "approval_reminder"
+APPROVAL_KIND_EXPIRED = "approval_expired"
+
+#: 审批卡的**终态**（这些状态**不提醒**）。
+APPROVAL_TERMINAL_STATUSES = ("approved", "rejected", "expired")
+
 
 def _takes_keyword(func: Any, name: str) -> bool:
     """这个可调用对象**接不接受**某个关键字参数。
@@ -183,6 +226,60 @@ def _takes_keyword(func: Any, name: str) -> bool:
         parameter.kind is inspect.Parameter.VAR_KEYWORD
         for parameter in parameters.values()
     )
+
+
+def _epoch_to_iso(epoch: float) -> str:
+    """epoch 秒 → ISO 字符串（**带时区** ⇒ 解析回来不会丢偏移）。"""
+    return datetime.fromtimestamp(float(epoch), tz=timezone.utc).isoformat()
+
+
+def _iso_to_epoch(text: str) -> float | None:
+    """ISO 字符串 → epoch 秒（解析不了 ⇒ `None`，**不猜**）。"""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _append_jsonl(path: Path, record: Mapping[str, Any]) -> None:
+    """往 JSONL **追加**一行并 `fsync`（防崩溃丢记录）。
+
+    * 写盘失败 ⇒ **吞掉并记日志**（审批提醒是**尽力而为**，不许拖垮网关）；
+    * **只追加不覆盖** ⇒ 历史记录永远在。
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(dict(record), ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        LOGGER.warning("写审批状态账失败（不影响业务）：%s", exc)
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    """读 JSONL（**坏行跳过**，文件不存在 ⇒ 空列表）。"""
+    records: list[dict[str, Any]] = []
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError, OSError):
+        return records
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            parsed = json.loads(line)
+        except (TypeError, ValueError):
+            continue  # 坏行 —— 跳过，不崩。
+        if isinstance(parsed, Mapping):
+            records.append(dict(parsed))
+    return records
 
 
 @dataclass(frozen=True)
@@ -254,6 +351,11 @@ class Gateway:
         `(card_id, item_id, approved, run_id) -> dict`。
         给了就走它（真审批需要 `run_id`）；**没给就走 `resolver` 三参路径**
         （老行为，一字不变）。
+    :param m1_client: **可选**的 M1 客户端（要 `get_run(run_id)`）——
+        用来 best-effort 取 `budget.used_tokens`（T13-3c）。
+        **不给 ⇒ 结果卡不显示「用量」**（绝不造数）。
+    :param monotonic_fn: **可选**的单调钟（默认 `time.monotonic`）—— 测耗时用。
+    :param now_fn: **可选**的墙钟（默认 `time.time`）—— 记审批状态账用。
     """
 
     def __init__(
@@ -264,12 +366,20 @@ class Gateway:
         resolver: Callable[[int, str, bool], dict],
         config: GatewayConfig,
         resolver_with_run_id: Callable[[int, str, bool, str], dict] | None = None,
+        m1_client: Any | None = None,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+        now_fn: Callable[[], float] = time.time,
     ) -> None:
         self._api = api
         self._runner = runner
         self._resolver = resolver
         self._config = config
         self._resolver_with_run_id = resolver_with_run_id
+        # T13-3c：M1 客户端（**可选**）—— 只用来 best-effort 取 tokens。
+        self._m1_client = m1_client
+        # 两个时钟都**可注入** ⇒ 测试不靠真等。
+        self._monotonic = monotonic_fn
+        self._now = now_fn
         # T11d：runner **接不接受** `on_dispatched` 关键字 ⇒ 决定接单卡能不能前置。
         # 不接受 ⇒ 老路径一字不变（不传这个关键字）。
         self._runner_takes_on_dispatched = _takes_keyword(runner, "on_dispatched")
@@ -282,6 +392,11 @@ class Gateway:
     @property
     def api(self) -> Any:
         return self._api
+
+    @property
+    def data_dir(self) -> Path:
+        """运行产物目录（审批状态账也落在这儿）。"""
+        return self._config.effective_data_dir
 
     # ── 入口 1：一条入站消息 ──
     def handle_message(self, msg: events.InboundMessage) -> dict[str, Any] | None:
@@ -337,12 +452,18 @@ class Gateway:
         # `ack_state` 记住接单卡发没发 ⇒ worker 跑完**不再重发**接单卡。
         ack_state = {"attempted": False, "sent": False}
 
+        # T13-3c：**耗时**从「run 开始」量到「worker 结束」。
+        # 起点：runner 建 run 成功（`on_dispatched` 回调）⇒ 那一刻 run 才真的存在；
+        # **回调没来过**（老 runner）⇒ 退回「收到消息」那一刻。
+        timing = {"started_at": self._monotonic()}
+
         def _on_dispatched(payload: Mapping[str, Any]) -> None:
             """runner 回调：**run 已建好** ⇒ 立刻发接单卡。
 
             * `needs_approval=True` ⇒ **不发接单卡**（命中拦截 ⇒ 只发审批卡）；
             * 发不出去 ⇒ 记 `sent=False`（**不抛** —— 链那边也会兜住）。
             """
+            timing["started_at"] = self._monotonic()
             if bool(payload.get("needs_approval")):
                 LOGGER.info(
                     "命中拦截 ⇒ 不发接单卡（只发审批卡）：run=%s",
@@ -389,11 +510,14 @@ class Gateway:
             ask = result.get("ask")
             ask_map = ask if isinstance(ask, Mapping) else {}
             item_id = str(result.get("item_id") or msg.event_id)
+            card_id = int(result.get("card_id") or 1)
+            run_id = str(result.get("run_id") or "")
+            title = str(ask_map.get("title") or dispatch.get("summary") or "需要审批")
             approval_card = cards.build_approval_card(
-                card_id=int(result.get("card_id") or 1),
+                card_id=card_id,
                 item_id=item_id,
-                run_id=str(result.get("run_id") or ""),
-                title=str(ask_map.get("title") or dispatch.get("summary") or "需要审批"),
+                run_id=run_id,
+                title=title,
                 text=str(
                     ask_map.get("text")
                     or dispatch.get("prompt")
@@ -406,10 +530,19 @@ class Gateway:
             # 记下这个事项在哪个会话 ⇒ 审批放行后的结果卡知道发给谁
             # （`ApprovalClick` 不带 chat_id）。
             self._remember_item_chat(item_id, msg.chat_id)
+            # T13-3c：把「这张审批卡还在等他」**记进审批状态账**
+            # ⇒ 超时提醒线程才知道该提醒谁、提醒到哪个会话。
+            self._record_approval_pending(
+                card_id=card_id,
+                item_id=item_id,
+                run_id=run_id,
+                chat_id=msg.chat_id,
+                title=title,
+            )
             return {
                 "status": "awaiting_approval",
                 "dispatch": dict(dispatch),
-                "run_id": str(result.get("run_id") or ""),
+                "run_id": run_id,
                 "needs_approval": True,
                 "card_sent": card_sent,
                 "ack_sent": bool(ack_state["sent"]),
@@ -423,7 +556,11 @@ class Gateway:
         # （老 runner 不支持回调 ⇒ 这条路**只发结果卡** ⇒ 与 T11c 一字不差。）
         if worker_map is not None:
             run_id = str(result.get("run_id") or "")
-            result_card = self._build_result_card(run_id, worker_map)
+            duration_s = self._elapsed_since(timing["started_at"])
+            tokens = self._fetch_used_tokens(run_id)
+            result_card = self._build_result_card(
+                run_id, worker_map, tokens=tokens, duration_s=duration_s
+            )
             result_sent = self._safe_send_card(msg.chat_id, result_card)
             if result_sent:
                 LOGGER.info("已发结果卡：run=%s", run_id)
@@ -437,6 +574,8 @@ class Gateway:
                 "result_sent": result_sent,
                 "bootstrap_claimed": bootstrap_claimed,
                 "worker": dict(worker_map),
+                "duration_s": duration_s,
+                "tokens": tokens,
             }
 
         # ③ 接单卡（**行为一字不变** —— 没有 worker 的老路径）
@@ -474,6 +613,9 @@ class Gateway:
         **注意**：`ApprovalClick` **不带 chat_id** ⇒ 点击只能按「引导期开着」
         这个粗口径放行，不做会话级校验；也**发不出**「已认领」提示
         ⇒ `with_notice=False`（不许白吃 `notice_sent_at` 标记）。
+
+        **T13-3c**：点完就把审批状态账里那张卡标成**已拍板**
+        （approved / rejected）⇒ 超时提醒线程**不再**提醒它。
         """
         if click.open_id not in self._config.owner_open_ids:
             if not self._config.bootstrap_open:
@@ -483,6 +625,8 @@ class Gateway:
             self._claim_bootstrap("", click.open_id, with_notice=False)
 
         choice = events.CHOICE_CONTINUE if click.approved else events.CHOICE_CANCEL
+        # T13-3c：审批放行后 worker 才跑 ⇒ **耗时**从这里量起。
+        started_at = self._monotonic()
         try:
             if self._resolver_with_run_id is not None:
                 result = self._resolver_with_run_id(
@@ -492,6 +636,13 @@ class Gateway:
                 result = self._resolver(click.card_id, click.item_id, click.approved)
         except Exception as exc:  # noqa: BLE001 - 点错了不许把网关搞崩
             return {"type": TOAST_ERROR, "content": f"失败：{exc}"}
+
+        # T13-3c：**拍板了** ⇒ 记进审批状态账（提醒线程据此不再提醒这张卡）。
+        self._record_approval_decided(
+            card_id=click.card_id,
+            item_id=click.item_id,
+            status="approved" if click.approved else "rejected",
+        )
 
         if isinstance(result, Mapping):
             error = result.get("error")
@@ -504,7 +655,11 @@ class Gateway:
             # （点「继续」后老板要能看到执行结果）。
             worker = result.get("worker")
             if isinstance(worker, Mapping) and worker:
-                self._send_result_after_approval(click, worker)
+                self._send_result_after_approval(
+                    click,
+                    worker,
+                    duration_s=self._elapsed_since(started_at),
+                )
 
         # toast 文案**区分**「已继续，正在执行」/「已取消」。
         if click.approved:
@@ -536,10 +691,16 @@ class Gateway:
             eta=str(payload["eta"]) if payload.get("eta") else None,
         )
 
-    # ── 内部：结果卡（T11c）──────────────────────────────────────────
+    # ── 内部：结果卡（T11c / T13-3c）────────────────────────────────────
 
     @staticmethod
-    def _build_result_card(run_id: str, worker: Mapping[str, Any]) -> dict[str, Any]:
+    def _build_result_card(
+        run_id: str,
+        worker: Mapping[str, Any],
+        *,
+        tokens: int | None = None,
+        duration_s: float | None = None,
+    ) -> dict[str, Any]:
         """按 worker 的**自述**造一张结果卡。
 
         **判据只有 worker 自己说的**（R6）：`success` / `reason_kind` ——
@@ -547,7 +708,9 @@ class Gateway:
 
         * `summary` —— 有文本就展示（卡片自己会截断），没有 ⇒ 「无文本摘要」；
         * `evidence` —— run_id / reason_kind / 事件条数 / 文本长度；
-        * `cost_micro_usd` —— **传 `None`**（worker 没有成本数据 ⇒ **不造数**）。
+        * `cost_micro_usd` —— **传 `None`**（worker 没有成本数据 ⇒ **不造数**）；
+        * `duration_s` / `tokens` —— T13-3c 的两项（**取不到就是 `None`**
+          ⇒ 卡片不显示那一半）。
         """
         success = bool(worker.get("success"))
         status = RESULT_STATUS_SUCCESS if success else RESULT_STATUS_FAILURE
@@ -565,6 +728,8 @@ class Gateway:
             summary=summary,
             evidence=evidence,
             cost_micro_usd=None,
+            tokens=tokens,
+            duration_s=duration_s,
         )
         # 模板颜色**显式修正**：`v2.touch.cards.build_result_card` 按**英文**
         # status（`succeeded`/`success`/`done`）挑模板 ⇒ 我们传的是中文
@@ -577,6 +742,8 @@ class Gateway:
         self,
         click: events.ApprovalClick,
         worker: Mapping[str, Any],
+        *,
+        duration_s: float | None = None,
     ) -> bool:
         """审批放行后把 worker 的结果发成**结果卡**（发不出去也不许崩）。
 
@@ -592,8 +759,108 @@ class Gateway:
                 click.item_id,
             )
             return False
-        card = self._build_result_card(click.run_id or "", worker)
+        tokens = self._fetch_used_tokens(click.run_id or "")
+        card = self._build_result_card(
+            click.run_id or "", worker, tokens=tokens, duration_s=duration_s
+        )
         return self._safe_send_card(chat_id, card)
+
+    # ── 内部：耗时 / 用量（T13-3c）──────────────────────────────────────
+
+    def _elapsed_since(self, started_at: float) -> float | None:
+        """从 `started_at` 到现在过了几秒（**量不出来就 `None`**）。
+
+        * 单调钟回退（`started_at` 更大）⇒ `None`（**不许显示负数**）；
+        * 结果**保留三位小数**（卡片自己会四舍五入成一位）。
+        """
+        try:
+            now = float(self._monotonic())
+            started = float(started_at)
+        except (TypeError, ValueError):
+            return None
+        elapsed = now - started
+        if elapsed < 0:
+            return None
+        return round(elapsed, 3)
+
+    def _fetch_used_tokens(self, run_id: str) -> int | None:
+        """best-effort 取这条 run 的 `budget.used_tokens`（**取不到 ⇒ `None`**）。
+
+        * 没有 `m1_client` / 没有 `run_id` ⇒ `None`；
+        * M1 不可达（异常）⇒ `None`（**绝不填 0**）；
+        * 字段缺失 / 不是整数 ⇒ `None`；
+        * `used_tokens <= 0` ⇒ `None`（**0 等于「没记上」**，
+          显示「用量 0 tokens」会误导老板）。
+        """
+        if self._m1_client is None or not run_id:
+            return None
+        getter = getattr(self._m1_client, "get_run", None)
+        if getter is None:
+            return None
+        try:
+            snapshot = getter(run_id)
+        except Exception as exc:  # noqa: BLE001 - 取不到就不显示，不许崩
+            LOGGER.info("取 run 用量失败（结果卡不显示用量）：run=%s %s", run_id, exc)
+            return None
+        if not isinstance(snapshot, Mapping):
+            return None
+        budget = snapshot.get("budget")
+        if not isinstance(budget, Mapping):
+            return None
+        value = budget.get("used_tokens")
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        if value <= 0:
+            return None
+        return value
+
+    # ── 内部：审批状态账（T13-3c）───────────────────────────────────────
+
+    def _approval_state_path(self) -> Path:
+        """审批状态账的位置（`data_dir/feishu-approvals.jsonl`）。"""
+        return self.data_dir / APPROVAL_STATE_FILENAME
+
+    def _record_approval_pending(
+        self,
+        *,
+        card_id: int,
+        item_id: str,
+        run_id: str,
+        chat_id: str,
+        title: str,
+    ) -> None:
+        """记一条「这张审批卡还在等老板」（**追加**）。
+
+        写盘失败 ⇒ **只打警告**（网关不许因一条账崩）。
+        """
+        created = float(self._now())
+        _append_jsonl(
+            self._approval_state_path(),
+            {
+                "kind": APPROVAL_KIND_PENDING,
+                "card_id": int(card_id),
+                "item_id": str(item_id),
+                "run_id": str(run_id),
+                "chat_id": str(chat_id),
+                "title": str(title),
+                "status": "pending",
+                "created_at": _epoch_to_iso(created),
+                "created_epoch": created,
+            },
+        )
+
+    def _record_approval_decided(self, *, card_id: int, item_id: str, status: str) -> None:
+        """记一条「这张卡已经拍板了」（`approved` / `rejected`）。"""
+        _append_jsonl(
+            self._approval_state_path(),
+            {
+                "kind": APPROVAL_KIND_DECIDED,
+                "card_id": int(card_id),
+                "item_id": str(item_id),
+                "status": str(status),
+                "decided_at": _epoch_to_iso(float(self._now())),
+            },
+        )
 
     # ── 内部：引导期认领 ──
     def _claim_bootstrap(self, chat_id: str, open_id: str, *, with_notice: bool) -> None:
@@ -741,3 +1008,208 @@ class Gateway:
         except Exception:  # noqa: BLE001
             return False
         return True
+
+
+class ApprovalReminder:
+    """审批卡**超时提醒器**（T13-3c §1.2）—— 后台线程，每 60s 扫一次。
+
+    **做什么**：扫 `data_dir/feishu-approvals.jsonl` ⇒ 找出
+    `pending` **且**创建超过 `remind_minutes` 的审批卡 ⇒ 发一张
+    **无按钮**的提醒卡（「原审批卡还在等你」）⇒ 记 `reminded_at`。
+
+    **每张卡最多提醒 1 次**：幂等键 = `(card_id, item_id)` + 已有 `reminded_at`
+    ⇒ 第二次扫描**不再**提醒。
+
+    **已拍板的（approved / rejected / expired）不提醒**。
+
+    **线程崩了不许拖垮网关**：扫描体整个包在 `try/except` 里 ⇒
+    异常只记日志，线程继续下一轮。
+
+    **时间源可注入**（`now_fn`）⇒ 测试用假时钟，**不真等**。
+    """
+
+    def __init__(
+        self,
+        api: Any,
+        *,
+        data_dir: Path,
+        remind_minutes: int = DEFAULT_APPROVAL_REMIND_MINUTES,
+        expire_minutes: int = DEFAULT_APPROVAL_EXPIRE_MINUTES,
+        interval_s: float = APPROVAL_REMIND_SCAN_INTERVAL_S,
+        now_fn: Callable[[], float] = time.time,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self._api = api
+        self._data_dir = Path(data_dir)
+        self._remind_minutes = max(int(remind_minutes), 0)
+        self._expire_minutes = max(int(expire_minutes), 0)
+        self._interval_s = float(interval_s)
+        self._now = now_fn
+        self._log = logger if logger is not None else LOGGER
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    # ── 对外属性 ──
+    @property
+    def state_path(self) -> Path:
+        """审批状态账的位置（`data_dir/feishu-approvals.jsonl`）。"""
+        return self._data_dir / APPROVAL_STATE_FILENAME
+
+    @property
+    def enabled(self) -> bool:
+        """阈值 `0` ⇒ **关闭**（不提醒）。"""
+        return self._remind_minutes > 0
+
+    # ── 启动 / 停止 ──
+    def start(self) -> bool:
+        """起后台线程（daemon ⇒ 随网关进程一起退出）。
+
+        * `remind_minutes == 0` ⇒ **不启动**（关闭提醒）⇒ 返回 `False`；
+        * 已在跑 ⇒ 不重复起 ⇒ 返回 `False`。
+        """
+        if not self.enabled:
+            return False
+        if self._thread is not None and self._thread.is_alive():
+            return False
+        self._stop_event.clear()
+        thread = threading.Thread(
+            target=self._loop, name="feishu-approval-reminder", daemon=True
+        )
+        self._thread = thread
+        thread.start()
+        return True
+
+    def stop(self, timeout: float = 1.0) -> None:
+        """让线程停下（测试用；网关正常退出时进程自己带走它）。"""
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        self._thread = None
+
+    def _loop(self) -> None:
+        """线程主体：每 `interval_s` 扫一次，**异常不许拖垮网关**。"""
+        while not self._stop_event.is_set():
+            try:
+                self.scan_once()
+            except Exception as exc:  # noqa: BLE001 - 线程崩了不许拖垮网关
+                self._log.warning("审批提醒扫描出错（已忽略）：%s", exc)
+            self._stop_event.wait(self._interval_s)
+
+    # ── 扫描（纯逻辑，可单测）──
+    def scan_once(self) -> list[dict[str, Any]]:
+        """扫一遍 ⇒ 返回**这次提醒了哪些卡**（列表，便于测试断言）。
+
+        * 只看 `pending` 且**没拍板**、**没提醒过**的卡；
+        * 超过 `remind_minutes` ⇒ 提醒一次；
+        * 超过 `expire_minutes` ⇒ 记 `expired`（**不再提醒**）；
+        * 提醒卡**发不出去** ⇒ **不记** `reminded_at`（下轮再试）
+          —— 已送达的**最多一次**。
+        """
+        if not self.enabled:
+            return []
+
+        now = float(self._now())
+        reminded: list[dict[str, Any]] = []
+        for entry in self._pending_entries():
+            created = entry.get("created_epoch")
+            if not isinstance(created, (int, float)) or isinstance(created, bool):
+                continue
+            age_minutes = (now - float(created)) / 60.0
+
+            if self._expire_minutes and age_minutes > self._expire_minutes:
+                self._mark_expired(entry)
+                continue
+            if age_minutes < self._remind_minutes:
+                continue
+
+            waited = int(age_minutes)
+            card = cards.build_approval_reminder_card(
+                card_id=int(entry.get("card_id") or 1),
+                item_id=str(entry.get("item_id") or ""),
+                run_id=str(entry.get("run_id") or ""),
+                title=str(entry.get("title") or ""),
+                waited_minutes=waited,
+            )
+            chat_id = str(entry.get("chat_id") or "")
+            if not chat_id:
+                continue
+            try:
+                self._api.send_card(chat_id, card)
+            except Exception as exc:  # noqa: BLE001 - 发不出去下轮再试
+                self._log.warning("审批提醒发不出去（不记已提醒）：%s", exc)
+                continue
+            _append_jsonl(
+                self.state_path,
+                {
+                    "kind": APPROVAL_KIND_REMINDER,
+                    "card_id": int(entry.get("card_id") or 1),
+                    "item_id": str(entry.get("item_id") or ""),
+                    "reminded_at": _epoch_to_iso(now),
+                },
+            )
+            reminded.append(dict(entry))
+            self._log.info(
+                "审批提醒已发：card_id=%s item=%s（等了 %s 分钟）",
+                entry.get("card_id"),
+                entry.get("item_id"),
+                waited,
+            )
+        return reminded
+
+    # ── 内部：读状态账 ──
+    def _pending_entries(self) -> list[dict[str, Any]]:
+        """从审批状态账里挑出「还在等、还没提醒过」的卡。
+
+        * 状态按 `(card_id, item_id)` 归并 —— **后写的记录覆盖先写的**
+          （拍板 / 提醒 / 过期都算后写）；
+        * `decided` / `expired` / 已提醒 ⇒ **不返回**。
+        """
+        records = _read_jsonl(self.state_path)
+        latest: dict[tuple[int, str], dict[str, Any]] = {}
+        order: list[tuple[int, str]] = []
+        for record in records:
+            kind = str(record.get("kind") or "")
+            if kind != APPROVAL_KIND_PENDING:
+                continue
+            key = (int(record.get("card_id") or 0), str(record.get("item_id") or ""))
+            if key not in latest:
+                order.append(key)
+            latest[key] = record
+
+        # 后写的终态记录（decided / expired / reminder）把 pending 顶掉。
+        decided: set[tuple[int, str]] = set()
+        reminded: set[tuple[int, str]] = set()
+        for record in records:
+            kind = str(record.get("kind") or "")
+            key = (int(record.get("card_id") or 0), str(record.get("item_id") or ""))
+            if kind == APPROVAL_KIND_DECIDED:
+                decided.add(key)
+            elif kind == APPROVAL_KIND_EXPIRED:
+                decided.add(key)
+            elif kind == APPROVAL_KIND_REMINDER:
+                reminded.add(key)
+
+        result: list[dict[str, Any]] = []
+        for key in order:
+            if key in decided or key in reminded:
+                continue
+            result.append(latest[key])
+        return result
+
+    def _mark_expired(self, entry: Mapping[str, Any]) -> None:
+        """把这张卡记成 `expired`（**不再提醒**）。"""
+        _append_jsonl(
+            self.state_path,
+            {
+                "kind": APPROVAL_KIND_EXPIRED,
+                "card_id": int(entry.get("card_id") or 1),
+                "item_id": str(entry.get("item_id") or ""),
+                "expired_at": _epoch_to_iso(float(self._now())),
+            },
+        )
+        self._log.info(
+            "审批卡过期（不再提醒）：card_id=%s item=%s",
+            entry.get("card_id"),
+            entry.get("item_id"),
+        )

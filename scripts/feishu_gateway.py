@@ -63,6 +63,16 @@ python scripts/feishu_gateway.py show-owner       # 打印已记录的 first sen
 * **四步日志**（每步一行、带时间 —— 下次事故一眼定位）：
   ① 收到消息 → ② 已发接单卡（run=…）→ ③ worker 开始 → ④ worker 完成
   （success/reason/耗时）→ ⑤ 已发结果卡。
+
+**T13-3c：结果卡补「耗时 + 用量」+ 审批卡超时提醒**
+
+* **结果卡**：网关把 **M1 客户端**注入 `Gateway` ⇒ worker 跑完后
+  best-effort `GET /runs/{run_id}` 取 `budget.used_tokens`（**取不到就不显示**）；
+  耗时由网关侧实测（run 开始 → worker 结束）。
+* **审批卡超时提醒**：`--approval-remind-minutes`（**缺省 15 分钟**，`0` ⇒ 关闭）
+  ⇒ 起一个 **daemon 后台线程**（`v2.touch.gateway.ApprovalReminder`），
+  每 60s 扫 `var/feishu-approvals.jsonl` ⇒ 给「创建超过阈值还没拍板」的卡
+  发一张**无按钮**提醒卡 ⇒ **每张卡最多提醒 1 次**。
 """
 
 from __future__ import annotations
@@ -96,6 +106,9 @@ DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
 
 #: 轮转后保留的备份份数（**只留一份 `.1`** —— TASK-028 §2.2）。
 LOG_BACKUP_COUNT = 1
+
+#: 审批卡超时提醒的**缺省阈值（分钟）**（T13-3c §1.3）。
+DEFAULT_APPROVAL_REMIND_MINUTES = 15
 
 
 def _force_utf8_stdout() -> None:
@@ -164,10 +177,10 @@ def _setup_logging(level: str = "INFO", log_file: str | Path | None = None,
     * `log_file` 给了 ⇒ 日志**写文件**（并按 `log_max_bytes` 轮转）；
       不给 ⇒ **保持原来的 stdout 行为**（不许改既有日志内容）。
 
-    **为什么连 SDK 的 `Lark` logger 一起收编**：`lark_oapi` 的
-    `connected to wss://…` 那行是 SDK 用自己的 logger（`"Lark"`）打的
-    ⇒ 只配 root handler 的话，那行**不会**进我们的日志文件 ⇒ 判据 3
-    「重连那一行」就抓不到。
+    **为什么连 SDK 的 `Lark` logger 一起收编**：`lark_oapi`
+    的 `connected to wss://…` 那行是 SDK 用自己的 logger
+    （`"Lark"`）打的 ⇒ 只配 root handler 的话，那行**不会**进我们的日志文件
+    ⇒ 判据 3「重连那一行」就抓不到。
     """
     root = logging.getLogger()
     root.setLevel(getattr(logging, str(level).upper(), logging.INFO))
@@ -345,7 +358,9 @@ def _build_gateway(
     * `runner` —— `run_dispatch_guarded`（真链，**T11d 起支持 `on_dispatched`**）；
     * `resolver_with_run_id` —— `resolve_approval`（真审批）；
     * `resolver` —— 保留三参版（**没有 run_id 上下文 ⇒ 明确报错**，
-      不许猜一个 run_id 去续跑）。
+      不许猜一个 run_id 去续跑）；
+    * `m1_client` —— **T13-3c**：注入 M1 客户端 ⇒ 结果卡能 best-effort
+      取 `budget.used_tokens`（**取不到就不显示，绝不造数**）。
     """
     _ensure_repo_on_path()
     from v2.approval.context import ContextStore
@@ -463,6 +478,8 @@ def _build_gateway(
         resolver=_resolver,
         resolver_with_run_id=_resolver_with_run_id,
         config=gateway_config,
+        # T13-3c：注入 M1 客户端 ⇒ 结果卡能 best-effort 取 tokens。
+        m1_client=client,
     )
 
 
@@ -486,7 +503,7 @@ def _read_deepseek_key(credentials: Path) -> tuple[str, str]:
         creds = read_credentials_file(Path(credentials))
     except Exception:  # noqa: BLE001 - 读不到凭据不该起不来
         return "", "（无）"
-    value = str(creds.get("DEEPSEEK_API_KEY", "")).strip()
+    value = str(creds.get("DEEPSEEK_API_KEY", "") or "").strip()
     if value:
         return value, f"凭据文件 {credentials}"
     return "", "（无）"
@@ -556,6 +573,31 @@ def _make_worker(
     return _worker, info
 
 
+def _build_reminder(
+    *,
+    api: Any,
+    data_dir: Path,
+    remind_minutes: int,
+    logger: logging.Logger | None = None,
+) -> Any:
+    """造**审批卡超时提醒器**（T13-3c §1.2）。
+
+    * 阈值 `0` ⇒ **关闭**（不提醒）⇒ 返回 `None`；
+    * 线程是 **daemon** ⇒ 随网关进程退出（不许挂住网关）。
+    """
+    _ensure_repo_on_path()
+    from v2.touch.gateway import ApprovalReminder
+
+    if int(remind_minutes) <= 0:
+        return None
+    return ApprovalReminder(
+        api,
+        data_dir=Path(data_dir),
+        remind_minutes=int(remind_minutes),
+        logger=logger,
+    )
+
+
 def cmd_start(args: argparse.Namespace) -> int:
     """`start` —— 起网关（常驻）。"""
     _force_utf8_stdout()
@@ -618,6 +660,28 @@ def cmd_start(args: argparse.Namespace) -> int:
     logger.info(
         "  接单卡：秒回（建 run 后立刻发，不等 worker —— T11d）"
     )
+    logger.info(
+        "  结果卡：补耗时/用量（用量取不到就不显示 —— T13-3c）"
+    )
+    remind_minutes = int(getattr(args, "approval_remind_minutes", 0))
+    logger.info(
+        "  审批提醒：%s",
+        (
+            f"开（超过 {remind_minutes} 分钟没拍板 ⇒ 提醒一次）"
+            if remind_minutes > 0
+            else "关"
+        ),
+    )
+
+    # ── 审批卡超时提醒线程（daemon ⇒ 随网关退出）──
+    reminder = _build_reminder(
+        api=api,
+        data_dir=config.data_dir,
+        remind_minutes=remind_minutes,
+        logger=logger,
+    )
+    if reminder is not None and reminder.start():
+        logger.info("  审批提醒线程：已起（每 60s 扫一次）")
 
     if not config.owner_open_ids:
         bootstrap = config.bootstrap_chat_id
@@ -664,6 +728,9 @@ def cmd_start(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001 - 起连接失败要说得清
         logger.error("长连接起不来：%s: %s", type(exc).__name__, exc)
         return 1
+    finally:
+        if reminder is not None:
+            reminder.stop()
     return 0
 
 
@@ -785,6 +852,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=300.0,
         help="worker 单次跑的超时秒数（--worker 时用）—— 缺省 300",
+    )
+    p_start.add_argument(
+        "--approval-remind-minutes",
+        type=int,
+        default=DEFAULT_APPROVAL_REMIND_MINUTES,
+        help=f"审批卡超时提醒阈值（分钟）—— 缺省 {DEFAULT_APPROVAL_REMIND_MINUTES}；"
+             "0 ⇒ 关闭提醒",
     )
     p_start.set_defaults(func=cmd_start)
 
