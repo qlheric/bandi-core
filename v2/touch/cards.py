@@ -22,6 +22,13 @@
    超出用 `…` 截断；
 4. **不含凭据/密钥字段** —— `validate_card` 会查；
 5. **纯函数**：不读文件 / 环境 / 网络，不打印。
+
+**日报卡的额外红线（TASK-033 §2.2）**
+
+日报卡是**老板看的东西** ⇒ 备注区（note 灰字）里**不许出现技术细节**：
+URL、异常类名、JSON、run_id 长串一律不许上卡（明细只进日志文件）。
+本模块只负责**排版上限**（最多 3 行、每行 ≤ 80 字），
+**把人话化的责任在 `v2.touch.daily.humanize_notes`**。
 """
 
 from __future__ import annotations
@@ -33,6 +40,12 @@ from typing import Any, Mapping, Sequence
 SUMMARY_MAX = 200
 TEXT_MAX = 800
 EVIDENCE_MAX = 200
+
+#: 日报卡备注区：**每行**最多这么多字（TASK-033 §2.2：≤ 80 字）。
+NOTES_LINE_MAX = 80
+
+#: 日报卡备注区：**最多**这么多行（TASK-033 §2.2：≤ 3 行）。
+NOTES_MAX_LINES = 3
 
 #: 审批卡的**标准两个选项**（与 `v2.chain.resolve_approval` 的 ask_options 一致）。
 APPROVAL_OPTIONS: tuple[str, ...] = ("继续", "取消")
@@ -148,11 +161,7 @@ def build_approval_card(
 
     **每个 option 一个 button**；`value` 是**对象**（飞书新版卡片回调
     `card.action.trigger` 的 SDK 模型要求 `value` 为 dict）
-    `{"action":"approval","card_id":…,"item_id":"…","run_id":…,"choice":"…"}`。
-
-    **为什么 `value` 里带 `run_id`**（TASK-022 §3.0）：真审批入口
-    `v2.chain.resolve_approval(decision, *, client, run_id, item_id, …)`
-    **不收 `card_id` 作入参** —— 它要的是 `run_id`。
+    `{"action":"approval","card_id":…,"item_id":"…","run_id":"…","choice":"…"}`。
     按钮点击回调只带 `value` ⇒ `run_id` 必须在**发卡时**就写进 `value`，
     否则点了按钮也不知道该续哪个 run（卡片回调的上下文里没有 run_id）。
 
@@ -224,23 +233,35 @@ def build_daily_card(
     cost_micro_usd: int | None,
     pending_approvals: int,
     notes: Sequence[str],
+    tokens: int | None = None,
 ) -> dict[str, Any]:
-    """日报卡 —— 昨天干了什么 / 花了多少 / 今天要你拍几件。
+    """日报卡 —— **老板视角**：昨天共派几件、成了几件、今天要他拍几件。
 
-    同样遵守「`cost_micro_usd is None` ⇒ 不出现金额字段」。
+    **口径（TASK-033 §2.2）**
+
+    * 正文固定三行短句（老板一眼看完）+ 可选的「用量」行；
+    * `tokens` 给了 ⇒ 多一行 `用量：19,618 tokens`（**千分位**）；
+      `tokens=None` ⇒ **不出现 "tokens" 字样**；
+    * `cost_micro_usd is None` ⇒ **不出现金额字段**（无价格源不造数）；
+    * `notes` 走 note 灰字 —— **最多 `NOTES_MAX_LINES` 行、每行 ≤ `NOTES_LINE_MAX` 字**
+      （**技术细节不许上卡** ⇒ 人话化在 `v2.touch.daily.humanize_notes` 做）。
     """
     lines = [
-        f"总派单：{runs_total}",
-        f"成功：{succeeded} · 失败：{failed} · 被拒：{denied}",
+        f"昨天共派：{runs_total} 件",
+        f"成功 {succeeded} · 失败 {failed} · 你否掉 {denied}",
         f"待你拍板：{pending_approvals}",
     ]
+    if tokens is not None:
+        lines.append(f"用量：{int(tokens):,} tokens")
     elements: list[dict[str, Any]] = [_div("\n".join(lines))]
     if cost_micro_usd is not None:
         elements.append(_div(f"金额：{_micro_to_usd(int(cost_micro_usd))}"))
-    note_items = [str(note) for note in notes]
+    note_items = [str(note) for note in notes][:NOTES_MAX_LINES]
     if note_items:
-        elements.append(_note("\n".join(_trunc(note, SUMMARY_MAX) for note in note_items)))
-    return _card(f"日报 {date}", elements, template="blue")
+        elements.append(
+            _note("\n".join(_trunc(note, NOTES_LINE_MAX) for note in note_items))
+        )
+    return _card(f"班底日报 · {date}", elements, template="blue")
 
 
 def _iter_buttons(card: Mapping[str, Any]) -> list[Mapping[str, Any]]:

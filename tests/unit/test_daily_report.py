@@ -1,4 +1,4 @@
-"""每日日报（TASK-031 / T12a）—— 聚合口径 + CLI 行为 + 开机自启。
+"""每日日报（TASK-031 / T12a ⇒ TASK-033 / T12c）—— 聚合口径 + CLI 行为 + 开机自启。
 
 **测什么**
 
@@ -7,7 +7,8 @@
 3. `render_card` 与 `cards.build_daily_card` **同构**；
 4. CLI：**`--dry-run` 不发卡**、**M1 不可达 ⇒ 不发卡 + 非 0 退出**；
 5. `next_9am` 的**纯函数**行为；
-6. `install_autostart.ps1` 的**日报启动项**（VBS + cmd + 幂等 + 卸载）。
+6. `install_autostart.ps1` 的**日报启动项**（VBS + cmd + 幂等 + 卸载）；
+7. **TASK-033 备注区红线**：卡上只许出现人话（无 URL / 异常类名 / JSON / run_id）。
 
 **零网络、零飞书、零真 M1** —— 全部注入假对象 / 临时目录。
 """
@@ -113,7 +114,28 @@ def _fact_line(ts: str, run_id: str) -> str:
     )
 
 
-# ══════════════════ 1. aggregate：口径 ══════════════════
+def _note_lines(card: dict) -> list[str]:
+    """取卡片里 **note element** 的每一行（备注区灰字）。
+
+    **没有 note element ⇒ 空列表**（TASK-033 判据 8）。
+    """
+    lines: list[str] = []
+    for element in card.get("elements") or []:
+        if not isinstance(element, dict) or element.get("tag") != "note":
+            continue
+        for item in element.get("elements") or []:
+            content = item.get("content") if isinstance(item, dict) else None
+            if isinstance(content, str):
+                lines.extend(content.split("\n"))
+    return lines
+
+
+def _card_text(card: dict) -> str:
+    """整张卡的可读文本（正文 + 备注），用来断言「有没有出现某样东西」。"""
+    return json.dumps(card, ensure_ascii=False)
+
+
+# ══════════════════════ 1. aggregate：口径 ══════════════════════
 
 
 def test_aggregate_counts_all_succeeded():
@@ -225,7 +247,7 @@ def test_aggregate_skips_non_mapping_entries_without_crashing():
     assert stats.notes
 
 
-def test_aggregate_counts_unresolved_in_total_but_not_in_buckets():
+def test_aggregate_with_unresolved_in_total_but_not_in_buckets():
     """**取不到 M1 的** run ⇒ 算进「总派单」，**不进任何分项**，并记进 notes。
 
     **为什么**：M1 重启后老 run 会 404。若总数只数取到的那些 ⇒
@@ -242,7 +264,7 @@ def test_aggregate_counts_unresolved_in_total_but_not_in_buckets():
     assert any("查不到" in note for note in stats.notes), stats.notes
 
 
-# ══════════════════ 2. render_card ══════════════════
+# ══════════════════════ 2. render_card ══════════════════════
 
 
 def test_render_card_matches_build_daily_card_shape():
@@ -259,6 +281,7 @@ def test_render_card_matches_build_daily_card_shape():
         cost_micro_usd=None,
         pending_approvals=0,
         notes=(),
+        tokens=3,
     )
 
     assert card["header"]["title"]["content"] == expected["header"]["title"]["content"]
@@ -273,14 +296,165 @@ def test_render_card_matches_build_daily_card_shape():
 def test_render_card_has_no_amount_field():
     """**无价格源 ⇒ 卡片里不许出现金额字段**。"""
     stats = daily.aggregate([_run("succeeded", tokens=3)], date="2026-11-05")
-    blob = json.dumps(daily.render_card(stats), ensure_ascii=False)
+    blob = _card_text(daily.render_card(stats))
 
     assert "金额" not in blob
     assert "$" not in blob
     assert "cost" not in blob
 
 
-# ══════════════════ 3. CLI：--dry-run 不发 ══════════════════
+# ══════════════════ 3. TASK-033：备注区只许出现人话 ══════════════════
+
+
+def test_three_404_notes_become_one_human_sentence():
+    """判据 1：3 条 404 ⇒ **备注恰好 1 条**、含「3 条」、**不含**技术细节。
+
+    **为什么**：老板 2026-11-06 18:55 截图 —— 备注区印的是
+    `M1ClientError: GET http://… ⇒ HTTP 404: {"error":…}`
+    ⇒ 那不是汇报，是日志。**技术细节一律不许上卡**。
+    """
+    details = [
+        "run_aaa 取不到：M1ClientError: GET http://127.0.0.1:18085/runs/run_aaa"
+        ' ⇒ HTTP 404: {"error":{"code":"not_found"}}'
+        for _ in range(3)
+    ]
+    stats = daily.aggregate(
+        [_run("succeeded")],
+        date="2026-11-06",
+        unresolved=3,
+        unresolved_details=details,
+    )
+    card = daily.render_card(stats)
+
+    lines = _note_lines(card)
+    assert len(lines) == 1, lines
+    assert "3 条" in lines[0], lines
+    for banned in ("http", "M1ClientError", '{"', "run_"):
+        assert banned not in lines[0], lines
+
+
+def test_connection_error_note_says_cannot_reach_without_raw_exception():
+    """判据 2：1 条连接错误 ⇒ 备注含「连不上」，且**不含异常原文**。"""
+    detail = (
+        "run_bbb 取不到：M1ClientError: GET http://127.0.0.1:18085/runs/run_bbb"
+        " ⇒ Connection refused"
+    )
+    stats = daily.aggregate(
+        [_run("succeeded")],
+        date="2026-11-06",
+        unresolved=1,
+        unresolved_details=[detail],
+    )
+    card = daily.render_card(stats)
+
+    lines = _note_lines(card)
+    assert len(lines) == 1, lines
+    assert "连不上" in lines[0], lines
+    for banned in ("http", "M1ClientError", "Connection refused", "run_"):
+        assert banned not in lines[0], lines
+
+
+def test_notes_are_at_most_three_lines_and_eighty_chars():
+    """判据 3：备注**总数 ≤ 3 行**、**每行 ≤ 80 字**。"""
+    notes = [
+        "一条很长的说明" * 20,
+        "第二条也很长的说明" * 20,
+        "第三条",
+        "第四条（该被砍掉）",
+    ]
+    stats = daily.aggregate(
+        [_run("succeeded")], date="2026-11-06", unresolved=0
+    )
+    card = cards.build_daily_card(
+        date="2026-11-06",
+        runs_total=1,
+        succeeded=1,
+        failed=0,
+        denied=0,
+        cost_micro_usd=None,
+        pending_approvals=0,
+        notes=notes,
+    )
+
+    lines = _note_lines(card)
+    assert len(lines) <= 3, lines
+    assert all(len(line) <= 80 for line in lines), lines
+
+
+def test_technical_details_are_kept_in_log_payload_not_on_card():
+    """**明细只进日志**：`stats_payload["details"]` 有原文，卡上没有。"""
+    detail = (
+        "run_ccc 取不到：M1ClientError: GET http://127.0.0.1:18085/runs/run_ccc"
+        ' ⇒ HTTP 404: {"error":{"code":"not_found"}}'
+    )
+    stats = daily.aggregate(
+        [_run("succeeded")],
+        date="2026-11-06",
+        unresolved=1,
+        unresolved_details=[detail],
+    )
+
+    payload = daily.stats_payload(stats, ts="2026-11-06T09:00:00", sent=True)
+    assert any("run_ccc" in item for item in payload["details"]), payload
+
+    blob = _card_text(daily.render_card(stats))
+    assert "run_ccc" not in blob, blob
+    assert "http://" not in blob, blob
+
+
+def test_humanize_notes_never_leaks_url_or_exception_class():
+    """**红线总闸**：任何形状的技术细节都不许出现在人话句里。"""
+    nasty = [
+        "M1ClientError: GET http://127.0.0.1:18085/runs/x ⇒ HTTP 404: {\"error\":1}",
+        "Traceback (most recent call last): ...",
+        "run_deadbeef-0000-1111-2222-333344445555 取不到",
+        "requests.exceptions.ConnectionError",
+    ]
+    human, details = daily.humanize_notes(nasty, unresolved=4)
+
+    assert len(details) == 4, details
+    for line in human:
+        for banned in (
+            "http://",
+            "M1ClientError",
+            '{"',
+            "run_",
+            "Traceback",
+            "127.0.0.1",
+        ):
+            assert banned not in line, line
+
+
+def test_humanize_notes_counts_are_not_undercounted():
+    """**计数不许少报**：明细被截断时，差出来的条数归「其它」类。"""
+    human, _details = daily.humanize_notes([], unresolved=3)
+    assert len(human) == 1, human
+    assert "3 条" in human[0], human
+
+
+def test_card_title_is_boss_facing():
+    """判据 6：标题是「班底日报 · 日期」（**不再是「日报 日期」**）。"""
+    stats = daily.aggregate([_run("succeeded")], date="2026-11-06")
+    title = daily.render_card(stats)["header"]["title"]["content"]
+
+    assert "班底日报" in title, title
+    assert "2026-11-06" in title, title
+
+
+def test_card_body_is_three_plain_sentences():
+    """正文是老板视角的三行短句（不再有「总派单：」这种工程口径词）。"""
+    stats = daily.aggregate(
+        [_run("succeeded"), _run("failed", reason="tool_error"), _run("failed", reason="approval_denied")],
+        date="2026-11-06",
+    )
+    body = daily.render_card(stats)["elements"][0]["text"]["content"]
+
+    assert "昨天共派：3 件" in body, body
+    assert "成功 1 · 失败 1 · 你否掉 1" in body, body
+    assert "待你拍板：0" in body, body
+
+
+# ══════════════════ 4. CLI：--dry-run 不发 ══════════════════
 
 
 def test_dry_run_does_not_send_any_card(tmp_path: Path, capsys):
@@ -308,9 +482,9 @@ def test_dry_run_does_not_send_any_card(tmp_path: Path, capsys):
     assert code == 0
     assert api.cards == [], f"dry-run **不许**发卡，实际发了 {len(api.cards)} 张"
     out = capsys.readouterr().out
-    assert "总派单：1" in out, out
+    assert "昨天共派：1 件" in out, out
     assert '"tokens": 42' in out, out
-    assert "日报 2026-11-05" in out, out
+    assert "班底日报 · 2026-11-05" in out, out
 
 
 def test_once_sends_exactly_one_card_to_the_given_chat(tmp_path: Path):
@@ -360,11 +534,11 @@ def test_once_sends_exactly_one_card_to_the_given_chat(tmp_path: Path):
     assert len(api.cards) == 1, api.cards
     chat_id, card = api.cards[0]
     assert chat_id == "oc_owner"
-    assert "总派单：2" in card["elements"][0]["text"]["content"]
+    assert "昨天共派：2 件" in card["elements"][0]["text"]["content"]
     assert sorted(client.calls) == ["run-a", "run-b"], client.calls
 
 
-# ══════════════════ 4. CLI：M1 不可达 ⇒ 不发 ══════════════════
+# ══════════════════ 5. CLI：M1 不可达 ⇒ 不发 ══════════════════
 
 
 def test_m1_unreachable_skips_the_report_and_returns_nonzero(
@@ -400,7 +574,10 @@ def test_m1_unreachable_skips_the_report_and_returns_nonzero(
 
 
 def test_single_run_404_does_not_block_the_whole_report(tmp_path: Path):
-    """**单个** run 查不到（404）⇒ 跳过那条，其余照常统计（日报仍发出）。"""
+    """**单个** run 查不到（404）⇒ 跳过那条，其余照常统计（日报仍发出）。
+
+    **且卡上只有人话**（TASK-033）—— 404 的技术细节**不许上卡**。
+    """
     fact_log = tmp_path / "chain.jsonl"
     fact_log.write_text(
         "\n".join(
@@ -438,12 +615,15 @@ def test_single_run_404_does_not_block_the_whole_report(tmp_path: Path):
     card = api.cards[0][1]
     body = card["elements"][0]["text"]["content"]
     # **总派单按"派出去"算**（2 件，含取不到的那 1 件）—— 否则数字骗人。
-    assert "总派单：2" in body, body
+    assert "昨天共派：2 件" in body, body
     # 分项只算取到的那 1 条。
-    assert "成功：1" in body, body
-    # 取不到的那条进了 notes（老板看得见「有 1 条没取到」）。
-    note_text = json.dumps(card, ensure_ascii=False)
-    assert "run-gone" in note_text, note_text
+    assert "成功 1" in body, body
+    # **TASK-033**：取不到的那条 ⇒ 卡上只留人话句，**不许出现 run_id / 异常原文**。
+    note_text = "\n".join(_note_lines(card))
+    assert "1 条" in note_text, note_text
+    assert "run-gone" not in note_text, note_text
+    assert "M1ClientError" not in note_text, note_text
+    assert "http://" not in note_text, note_text
 
 
 def test_send_failure_is_not_retried(tmp_path: Path):
@@ -482,7 +662,7 @@ def test_send_failure_is_not_retried(tmp_path: Path):
     assert api.attempts == 1, f"日报发失败**不许重试**，实际试了 {api.attempts} 次"
 
 
-# ══════════════════ 5. next_9am（纯函数） ══════════════════
+# ══════════════════ 6. next_9am（纯函数） ══════════════════
 
 
 def test_next_9am_before_nine_is_today():
@@ -515,7 +695,7 @@ def test_yesterday_date_is_the_previous_day():
     assert dr.yesterday_date(now) == "2026-11-05"
 
 
-# ══════════════════ 6. 事实日志读取 ══════════════════
+# ══════════════════ 7. 事实日志读取 ══════════════════
 
 
 def test_read_run_ids_ignores_bad_lines_and_dedupes(tmp_path: Path):
@@ -571,7 +751,7 @@ def test_read_owner_chat_missing_file_returns_empty(tmp_path: Path):
     assert dr.read_owner_chat(tmp_path / "nope.json") == ""
 
 
-# ══════════════════ 7. --loop：睡到点（非轮询） ══════════════════
+# ══════════════════ 8. --loop：睡到点（非轮询） ══════════════════
 
 
 def test_loop_sleeps_until_nine_then_sends_once(tmp_path: Path):
@@ -608,10 +788,10 @@ def test_loop_sleeps_until_nine_then_sends_once(tmp_path: Path):
     assert slept and slept[0] == 3600.0, f"该睡到 09:00（3600 秒），实际睡了 {slept}"
     assert len(api.cards) == 1, api.cards
     # 统计的是**昨天**（11-05）。
-    assert "日报 2026-11-05" in api.cards[0][1]["header"]["title"]["content"]
+    assert "班底日报 · 2026-11-05" in api.cards[0][1]["header"]["title"]["content"]
 
 
-# ══════════════════ 8. CLI 参数 ══════════════════
+# ══════════════════ 9. CLI 参数 ══════════════════
 
 
 def test_cli_requires_exactly_one_mode():
@@ -622,7 +802,7 @@ def test_cli_requires_exactly_one_mode():
         dr.main(["--dry-run", "--once"])
 
 
-# ══════════════════ 9. 安装脚本：日报启动项 ══════════════════
+# ══════════════════ 10. 安装脚本：日报启动项 ══════════════════
 
 
 def _pwsh() -> str:
