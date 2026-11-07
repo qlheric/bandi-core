@@ -1,0 +1,58 @@
+# 2026-11 月度能力报告 · Java/Spring 开发底座（首版）
+
+> 汇报人：DSH（大脑侧）｜生成时间：2026-11-08 03:05｜对象：老大
+> 机制：自本月起，每月 1 日 09:00 自动增量更新并出本报告；失败必须写「未完成 + 原因 + 时间」，不许编。
+
+## 一句话
+
+老大要的「看原型图/需求文档就知道用什么实现」已经落成技能 `stack-decider`，并把 123 个 Java/AI 第三方技能收进技能库、把 JDK21 + Maven 装到本机；下月起自动每月增量更新。
+
+## 本月交付
+
+| 项 | 结果 | 验收 |
+|---|---|---|
+| 需求→技术选型技能 `stack-decider` | 自研：SKILL.md + 5 份 references（决策矩阵/版本矩阵/AI 栈/交付栈/产物模板）+ 2 个 worked example | skill 工具可加载；见 DSH 记录 |
+| Java/AI 技能包入仓 | decebals Java 18、Dancan254 Spring 17、developer-kit 45、Redis 官方 14、LangChain 官方 22、prd-writer | 技能库 508 个；常驻 82 / 停放 426 |
+| 注入预算 | 19,745 字符（≤20,000） | `build-catalog.py --measure` |
+| 工具链 | Temurin JDK 21.0.13 + Maven 3.9.16，写用户环境变量 | 新进程 `java -version` / `mvn -v` 亲验通过 |
+| 一致性 | 真源与各 agent 目录一致 | `check-drift.py` exit 0 |
+| 落库 | AgentSkills commit e4f80db / 606ae2e / a41b90a | git log 可查 |
+
+## 版本基线（本月核对）
+
+| 组件 | 基线 | 备注 |
+|---|---|---|
+| Spring Boot | **4.1.2**（2026-10-22） | ⚠️ 3.5 开源支持 2026-06-30 已结束 |
+| JDK | 25 LTS（21 LTS 保守） | Boot 3.5 支持 17–25 |
+| Spring Cloud / SCA | 2025.1 / 2025.1.x | Nacos 3.2.4、Sentinel 1.8.10、Seata 2.5.0 |
+| Spring AI | **2.0.2**（Boot4）/ 1.1.8（Boot3.5） | 坐标按 BOM 解析，2.0 工具执行移到 ToolCallingAdvisor |
+| LangChain4j | 1.23.0（boot4 starter 1.23.0-beta33） | 声明式 AiServices |
+| MCP Java SDK | 2.0.1 | spec 2025-11-25 |
+| MySQL / PostgreSQL | 8.4 LTS / 18 | MySQL 8.0 已 EOL（2026-04） |
+| Redis | 8.2（Valkey 9.1.3 备选） | Redisson 3.52 |
+| Maven / Gradle | 3.9.16 / 9.9 | Maven 4 仍 RC，不用 |
+| Testcontainers | 2.0.x（模块/包改名） | 需 Docker |
+| springdoc | 3.1.1（Boot4）/ 2.9.1（Boot3） | Knife4j 4.5 无 Boot4 starter |
+
+## 缺口与待办（需要老大或环境支持）
+
+1. **Redis**：Memurai 安装因非管理员失败（MSI exit 1603），需 UAC 或 Docker；当前无 6379。
+2. **Docker Desktop**：未装（Testcontainers 集成测试与容器化部署的前提），需管理员/UAC。
+3. **jdtls**：未装，`dsh-lsp-java` 装了才有用。
+4. **DSH Java 插件**：`dsh-lsp-java`、`dsh-dep-vuln-scan`、`dsh-refactor-insight`、`dsh-leak-guard`、`dsh-spring-boot-launcher`、`dsh-ide-database` —— 等老大放行后按「先审后装」四步走。
+5. **Boot 4 适配**：Dancan254 技能包按 Spring Boot 4 写；Boot 3.5 项目须按 `stack-decider/references/version-matrix.md` 降级（已在每个迁入技能头部标注）。
+
+## 下月（2026-12）增量动作
+
+1. 版本矩阵刷新：Spring Boot / Spring AI / LangChain4j / MCP SDK / Nacos / Redis / MySQL / Testcontainers，只采官方 release notes，逐条附出处。
+2. 决策矩阵按本月真实使用反馈补条目（例如实际用到的 MyBatis-Plus / JPA 取舍案例）。
+3. 技能包维护：跟踪上游更新（decebals / Dancan254 / developer-kit / redis / langchain），有新版则重放并 diff；过期条目移到停放池。
+4. 环境推进：Redis/Docker/jdtls 就绪后，补跑「Spring Boot + MySQL + Redis + Spring AI 最小项目全链路验收」。
+5. 若本月新增 DSH 插件安装，记录插件清单与权限审计结论。
+
+## 月度机制（钉死）
+
+- **时间**：每月 1 日 09:00（Asia/Shanghai），由 DSH 定时任务执行。
+- **报告路径**：`G:\Agentwork_v2\docs\reports\java-capability-YYYY-MM.md`，同时在 `docs/reports/README.md` 追加索引行。
+- **纪律**：查不到官方出处的版本写「未核到」，不许编；失败写「未完成 + 原因 + 时间」。
+- **验收**：`build-catalog.py --measure` ≤20,000、`check-drift.py` exit 0、AgentSkills 有 commit；报告里附这三个数。
