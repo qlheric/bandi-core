@@ -55,6 +55,7 @@
 - 样例工程：`G:\workagent2\_acceptance\java-demo`（订单管理后台：分页/创建/支付状态机 + ProblemDetail 错误码 + Flyway 迁移 + Dockerfile/compose）。
 - `mvn -B -ntp test` → **10 测试通过、0 失败、2 跳过**（第二轮：全上下文 H2+JPA+RedisConnectionFactory+Spring AI ChatModel 装配通过；2 个真实 MySQL 集成测试按设计在无 Docker 时跳过），`package` 出 **164 MB** Boot 4 fat jar。
 - 依赖审计（OSV API 实查）：Boot 4.1.2 / Spring AI 2.0.2 / Lettuce 7.5.2 / mysql-connector-j 9.7.0 / Flyway 12.4.0 —— **已知漏洞 0**（OSV 公开库口径）。
+- 第三轮：`springdoc-openapi 3.1.1`（Boot 4 线）接入并验证 `/v3/api-docs` 返回订单契约 → 测试数 **11**（0 失败/2 跳过）；产出可复用审计流水线 `tools/java-upkeep/audit-java-project.ps1`（mvn verify → 依赖清单 → OSV → 凭据扫描 → 报告），对样例实测通过。workagent2 commit `ce26dce`。
 - 实测依赖：Boot 4.1.2（`spring-boot-starter-webmvc`）、Spring AI 2.0.2、Lettuce 7.5.2、Flyway、MySQL 驱动。
 - 实测踩坑并已写回 version-matrix：**Boot 4 的 `@WebMvcTest` 换包**（`org.springframework.boot.webmvc.test.autoconfigure`）。
 - 未验：Redis 实例（Memurai 需管理员）、Docker/Testcontainers、真实 LLM 调用（无 key）。
