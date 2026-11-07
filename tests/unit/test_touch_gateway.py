@@ -1210,3 +1210,85 @@ def test_chain_calls_on_dispatched_before_worker_runs(tmp_path):
 
     # **ack 在 worker 之前** ⇒ 接单卡不用等 worker
     assert order == ["ack", "worker"]
+
+
+# ────────────────── 审查修复（2026-11-08）：审批点击授权 / 失败不记拍板 ──────────────────
+
+
+def test_card_action_bootstrap_stranger_click_denied(tmp_path):
+    """审查修复：引导期**只认已认领的发送者**点审批卡。
+
+    原实现只看 `bootstrap_open` ⇒ 群里任何看见卡片的人都能点「继续」批准一个
+    危险动作。修复后：`first-sender` 已记录为 A 时，B 的点击必须被拒，
+    且 resolver **不被调用**。
+    """
+    (tmp_path / "feishu-bootstrap-chat.txt").write_text("oc_boot", encoding="utf-8")
+    touch_config.record_first_sender(tmp_path, "ou_first", chat_id="oc_boot", at="2026-11-08T00:00:00")
+    config = gateway.GatewayConfig(
+        owner_open_ids=frozenset(),
+        dedupe_path=tmp_path / "feishu-events.jsonl",
+    )
+    api = FakeApi()
+    resolver = FakeResolver()
+    gw = gateway.Gateway(api, runner=FakeRunner(), resolver=resolver, config=config)
+
+    toast = gw.handle_card_action(_click(open_id="ou_stranger"))
+
+    assert toast["type"] == "error"
+    assert "不属于你" in toast["content"]
+    assert resolver.calls == [], "越权点击不许触达 resolver"
+
+
+def test_card_action_bootstrap_claimed_owner_can_click(tmp_path):
+    """引导期：已认领的发送者**可以**点（不许把正常路径也堵死）。"""
+    (tmp_path / "feishu-bootstrap-chat.txt").write_text("oc_boot", encoding="utf-8")
+    touch_config.record_first_sender(tmp_path, "ou_first", chat_id="oc_boot", at="2026-11-08T00:00:00")
+    config = gateway.GatewayConfig(
+        owner_open_ids=frozenset(),
+        dedupe_path=tmp_path / "feishu-events.jsonl",
+    )
+    resolver = FakeResolver()
+    gw = gateway.Gateway(FakeApi(), runner=FakeRunner(), resolver=resolver, config=config)
+
+    toast = gw.handle_card_action(_click(open_id="ou_first"))
+
+    assert toast["type"] == "success"
+    assert resolver.calls == [(3, "item-9", True)]
+
+
+def test_card_action_resolver_error_does_not_mark_decided(tmp_path, monkeypatch):
+    """审查修复：resolver 失败（`{"error":…}`）时**不记「已拍板」**。
+
+    原实现先记拍板再看结果 ⇒ M1 里那张卡仍是 pending，但提醒线程以为已处理
+    ⇒ 老板永远不会再收到提醒（审批被静默遗忘）。
+    """
+    gw, _api, _runner, _resolver = _make_gateway(
+        tmp_path, resolver=FakeResolver(result={"error": "M1 连不上"})
+    )
+    marked: list[dict] = []
+    monkeypatch.setattr(gw, "_record_approval_decided", lambda **kw: marked.append(kw))
+
+    toast = gw.handle_card_action(_click())
+
+    assert toast["type"] == "error"
+    assert marked == [], "resolver 失败不许标记为已拍板（否则提醒线程闭嘴）"
+
+
+def test_card_action_resolver_ok_marks_decided(tmp_path, monkeypatch):
+    """对照：resolver 成功 ⇒ 记拍板（提醒线程据此停止提醒）。"""
+    gw, _api, _runner, _resolver = _make_gateway(tmp_path)
+    marked: list[dict] = []
+    monkeypatch.setattr(gw, "_record_approval_decided", lambda **kw: marked.append(kw))
+
+    toast = gw.handle_card_action(_click())
+
+    assert toast["type"] == "success"
+    assert marked == [{"card_id": 3, "item_id": "item-9", "status": "approved"}]
+
+
+def test_read_first_sender_open_id_reads_claimed_owner(tmp_path):
+    """`read_first_sender_open_id` 只读、不写；没有文件 ⇒ None。"""
+    assert touch_config.read_first_sender_open_id(tmp_path) is None
+    touch_config.record_first_sender(tmp_path, "ou_claimed", chat_id="oc_1", at="t0")
+    assert touch_config.read_first_sender_open_id(tmp_path) == "ou_claimed"
+

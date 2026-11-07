@@ -263,6 +263,24 @@ def record_first_sender(
     )
 
 
+def read_first_sender_open_id(data_dir: Path) -> str | None:
+    """读**已认领**的首个发送者 open_id（只读，不写盘）。
+
+    **为什么要它**（2026-11-08 审查发现）：引导期「owner 白名单为空」时，
+    `handle_card_action` 原先只看 `bootstrap_open` 就放行**任何人的点击** ——
+    群里任何能看见审批卡的人都能批一个危险动作。审批的点击方必须收敛到
+    「已认领的那个发送者」。
+
+    :return: 已记录的 open_id；文件不存在/坏行/字段缺失 ⇒ `None`
+    """
+    path = first_sender_file(Path(data_dir))
+    payload = _read_first_sender_payload(path)
+    value = payload.get("open_id")
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
 def claim_bootstrap(
     data_dir: Path,
     open_id: str,

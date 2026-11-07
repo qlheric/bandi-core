@@ -620,6 +620,17 @@ class Gateway:
         if click.open_id not in self._config.owner_open_ids:
             if not self._config.bootstrap_open:
                 return {"type": TOAST_ERROR, "content": "无权限"}
+            # 引导期：**只认已认领的那个发送者**（2026-11-08 审查修复）。
+            # 原实现只看 `bootstrap_open` ⇒ 群里任何看见卡片的人都能点「继续」批掉
+            # 一个危险动作。审批的点击权必须收敛到「已认领的 owner 候选」。
+            claimed = touch_config.read_first_sender_open_id(
+                self._config.effective_data_dir
+            )
+            if claimed is not None and claimed != click.open_id:
+                return {
+                    "type": TOAST_ERROR,
+                    "content": "无权限：这张审批卡不属于你",
+                }
             # 引导期 ⇒ 记 first-sender（认领）；**不发**「已认领」提示
             # （点击没有 chat_id ⇒ 提示发不出去 ⇒ 不能吃 `notice_sent_at`）
             self._claim_bootstrap("", click.open_id, with_notice=False)
@@ -637,7 +648,16 @@ class Gateway:
         except Exception as exc:  # noqa: BLE001 - 点错了不许把网关搞崩
             return {"type": TOAST_ERROR, "content": f"失败：{exc}"}
 
-        # T13-3c：**拍板了** ⇒ 记进审批状态账（提醒线程据此不再提醒这张卡）。
+        if isinstance(result, Mapping):
+            error = result.get("error")
+            if error:
+                # **不记「已拍板」**：resolver 都没成功，M1 里那张卡还是 pending
+                # ⇒ 记了会让超时提醒线程永远闭嘴（2026-11-08 审查修复）。
+                return {"type": TOAST_ERROR, "content": f"失败：{error}"}
+            if result.get("ok") is False:
+                return {"type": TOAST_ERROR, "content": "失败：审批未生效"}
+
+        # T13-3c：**真的拍板了** ⇒ 记进审批状态账（提醒线程据此不再提醒这张卡）。
         self._record_approval_decided(
             card_id=click.card_id,
             item_id=click.item_id,
@@ -645,12 +665,6 @@ class Gateway:
         )
 
         if isinstance(result, Mapping):
-            error = result.get("error")
-            if error:
-                return {"type": TOAST_ERROR, "content": f"失败：{error}"}
-            if result.get("ok") is False:
-                return {"type": TOAST_ERROR, "content": "失败：审批未生效"}
-
             # resolver 成功 ⇒ 若它带了 worker 结果 ⇒ 发**结果卡**
             # （点「继续」后老板要能看到执行结果）。
             worker = result.get("worker")
