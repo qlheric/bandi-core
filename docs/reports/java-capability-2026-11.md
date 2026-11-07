@@ -73,3 +73,4 @@
 - **纪律**：查不到官方出处的版本写「未核到」，不许编；失败写「未完成 + 原因 + 时间」。
 - **验收**：`build-catalog.py --measure` ≤20,000、`check-drift.py` exit 0、AgentSkills 有 commit；报告里附这三个数。
 - 第八轮补：两个安装脚本首版 UTF-8 无 BOM + 中文导致 cmd 按 GBK 解码乱码；已改为「纯 ASCII .cmd 包装 + UTF-8 BOM .ps1（中文/错误处理/-DryRun 自检）」，`-DryRun` 端到端亲验通过，workagent2 commit `3105a35`。
+- 第九轮（Redis 通）：Memurai 已装并 `PING=PONG`；缓存联调通过——首次查询写 `java-demo:orderPage::...`（TTL=59s）、二次查询命中、创建订单后 `@CacheEvict` 清空、`/actuator/health` UP；测试 15（0 失败/2 跳过）。Docker Desktop 已装但引擎不可达：**WSL2 未安装**（需管理员 `wsl --install` + 重启），已备 `install-wsl2.cmd` 双击脚本；Testcontainers/compose 待此。workagent2 `07ab77e`。
