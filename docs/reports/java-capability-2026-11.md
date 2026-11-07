@@ -60,9 +60,10 @@
 - 第五轮：交付检查单自动化 `tools/java-upkeep/check-java-delivery.ps1`（17 项检查全过）、校验错误统一 ProblemDetail+VALIDATION_ERROR、生产配置 application-prod.yml；workagent2 commit `7ba24c7`。
 - 第六轮：**真实 MySQL 端到端验证通过**——独立临时 MySQL 8.0.34（3307，无需管理员）上跑 prod：Flyway 迁移成功 → `/actuator/health` UP → 创建/分页/支付接口 → 直连 MySQL 核对落库 → `/v3/api-docs` OpenAPI 3.1；实测出 Boot 4 断崖「Flyway 必须用 `spring-boot-starter-flyway`」，已回写 version-matrix。workagent2 `58d1df1`、AgentSkills `b923ffa`。剩：Redis 实例（需管理员/Docker）、真实 LLM 调用（无 key）、容器部署。
 - 第七轮：**真实 LLM 链路打通**——Spring AI 2.0.2 接本机 Ollama（qwen3.5:0.8b），`/api/v1/assistant/chat` 实测返回真实回答；测试增至 **15**（0 失败/2 跳过）；提供双击安装脚本 `install-redis-memurai.cmd` / `install-docker-desktop.cmd`（需 UAC）。workagent2 `3db07fc`、AgentSkills `22e59ea`。剩：Redis 实例与 Docker 部署（脚本已备好，等单击）。
+- 第八轮（阻塞确认）：本机无法无管理员安装 Redis/Docker——Memurai MSI `exit 1603`、`winget --scope user` 报「无适用安装器」、当前进程非管理员；另 3 个低风险只读 DSH 插件待拍板。**目标在此阻塞**；解阻塞仅需：双击两个安装脚本 + 回一句「插件装」。
 - 实测依赖：Boot 4.1.2（`spring-boot-starter-webmvc`）、Spring AI 2.0.2、Lettuce 7.5.2、Flyway、MySQL 驱动。
-- 实测踩坑并已写回 version-matrix：**Boot 4 的 `@WebMvcTest` 换包**（`org.springframework.boot.webmvc.test.autoconfigure`）。
-- 未验：Redis 实例（Memurai 需管理员）、Docker/Testcontainers、真实 LLM 调用（无 key）。
+- 实测踩坑并已写回 version-matrix：**Boot 4 的 `@WebMvcTest` 换包**（`org.springframework.boot.webmvc.test.autoconfigure`）；**Flyway 必须 `spring-boot-starter-flyway`**。
+- 未验：Redis 实例（需管理员）、Docker/Testcontainers（需管理员）；真实 LLM 已用本机 Ollama 验证通过。
 - 插件审查：6 个 Java 相关社区插件已出报告（`G:\workagent2\docs\plugin-audit-java-2026-11.md`），3 个低风险只读件待老大拍板后安装。
 
 ## 月度机制（钉死）
