@@ -72,3 +72,4 @@
 - **报告路径**：`G:\Agentwork_v2\docs\reports\java-capability-YYYY-MM.md`，同时在 `docs/reports/README.md` 追加索引行。
 - **纪律**：查不到官方出处的版本写「未核到」，不许编；失败写「未完成 + 原因 + 时间」。
 - **验收**：`build-catalog.py --measure` ≤20,000、`check-drift.py` exit 0、AgentSkills 有 commit；报告里附这三个数。
+- 第八轮补：两个安装脚本首版 UTF-8 无 BOM + 中文导致 cmd 按 GBK 解码乱码；已改为「纯 ASCII .cmd 包装 + UTF-8 BOM .ps1（中文/错误处理/-DryRun 自检）」，`-DryRun` 端到端亲验通过，workagent2 commit `3105a35`。
