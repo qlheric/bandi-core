@@ -50,6 +50,15 @@
 4. 环境推进：Redis/Docker/jdtls 就绪后，补跑「Spring Boot + MySQL + Redis + Spring AI 最小项目全链路验收」。
 5. 若本月新增 DSH 插件安装，记录插件清单与权限审计结论。
 
+## 11-08 追加：验收样例跑通（P0 证据）
+
+- 样例工程：`G:\workagent2\_acceptance\java-demo`（订单管理后台：分页/创建/支付状态机 + ProblemDetail 错误码 + Flyway 迁移 + Dockerfile/compose）。
+- `mvn -B -ntp test` → **7 测试全绿**（4 契约 + 3 领域），`BUILD SUCCESS`；`package` 出 **164 MB** Boot 4 fat jar。
+- 实测依赖：Boot 4.1.2（`spring-boot-starter-webmvc`）、Spring AI 2.0.2、Lettuce 7.5.2、Flyway、MySQL 驱动。
+- 实测踩坑并已写回 version-matrix：**Boot 4 的 `@WebMvcTest` 换包**（`org.springframework.boot.webmvc.test.autoconfigure`）。
+- 未验：Redis 实例（Memurai 需管理员）、Docker/Testcontainers、真实 LLM 调用（无 key）。
+- 插件审查：6 个 Java 相关社区插件已出报告（`G:\workagent2\docs\plugin-audit-java-2026-11.md`），3 个低风险只读件待老大拍板后安装。
+
 ## 月度机制（钉死）
 
 - **时间**：每月 1 日 09:00（Asia/Shanghai），由 DSH 定时任务执行。
