@@ -58,6 +58,7 @@
 - 第三轮：`springdoc-openapi 3.1.1`（Boot 4 线）接入并验证 `/v3/api-docs` 返回订单契约 → 测试数 **11**（0 失败/2 跳过）；产出可复用审计流水线 `tools/java-upkeep/audit-java-project.ps1`（mvn verify → 依赖清单 → OSV → 凭据扫描 → 报告），对样例实测通过。workagent2 commit `ce26dce`。
 - 第四轮：交付 Runbook 落库 `docs/java-delivery-runbook.md`（需求→选型→计划→TDD→审查→审计→部署→上线检查单的固定动作与判据）；按审查建议加分页上限 + actuator 健康检查，测试增至 **13**（0 失败/2 跳过），审计脚本复跑 exit 0；workagent2 commit `0e9fc2a`。
 - 第五轮：交付检查单自动化 `tools/java-upkeep/check-java-delivery.ps1`（17 项检查全过）、校验错误统一 ProblemDetail+VALIDATION_ERROR、生产配置 application-prod.yml；workagent2 commit `7ba24c7`。
+- 第六轮：**真实 MySQL 端到端验证通过**——独立临时 MySQL 8.0.34（3307，无需管理员）上跑 prod：Flyway 迁移成功 → `/actuator/health` UP → 创建/分页/支付接口 → 直连 MySQL 核对落库 → `/v3/api-docs` OpenAPI 3.1；实测出 Boot 4 断崖「Flyway 必须用 `spring-boot-starter-flyway`」，已回写 version-matrix。workagent2 `58d1df1`、AgentSkills `b923ffa`。剩：Redis 实例（需管理员/Docker）、真实 LLM 调用（无 key）、容器部署。
 - 实测依赖：Boot 4.1.2（`spring-boot-starter-webmvc`）、Spring AI 2.0.2、Lettuce 7.5.2、Flyway、MySQL 驱动。
 - 实测踩坑并已写回 version-matrix：**Boot 4 的 `@WebMvcTest` 换包**（`org.springframework.boot.webmvc.test.autoconfigure`）。
 - 未验：Redis 实例（Memurai 需管理员）、Docker/Testcontainers、真实 LLM 调用（无 key）。
