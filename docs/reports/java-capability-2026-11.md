@@ -74,3 +74,4 @@
 - **验收**：`build-catalog.py --measure` ≤20,000、`check-drift.py` exit 0、AgentSkills 有 commit；报告里附这三个数。
 - 第八轮补：两个安装脚本首版 UTF-8 无 BOM + 中文导致 cmd 按 GBK 解码乱码；已改为「纯 ASCII .cmd 包装 + UTF-8 BOM .ps1（中文/错误处理/-DryRun 自检）」，`-DryRun` 端到端亲验通过，workagent2 commit `3105a35`。
 - 第九轮（Redis 通）：Memurai 已装并 `PING=PONG`；缓存联调通过——首次查询写 `java-demo:orderPage::...`（TTL=59s）、二次查询命中、创建订单后 `@CacheEvict` 清空、`/actuator/health` UP；测试 15（0 失败/2 跳过）。Docker Desktop 已装但引擎不可达：**WSL2 未安装**（需管理员 `wsl --install` + 重启），已备 `install-wsl2.cmd` 双击脚本；Testcontainers/compose 待此。workagent2 `07ab77e`。
+- 第十轮（WSL2 根因）：`wsl --install` 没装上的真实原因 = Windows 功能 `Microsoft-Windows-Subsystem-Linux` 与 `VirtualMachinePlatform` 均为未启用（Win32_OptionalFeature InstallState=1），自动安装没启用功能；已把安装器改成提权后 **DISM 启用两个功能 + `wsl --update` + `wsl --set-default-version 2`**，日志落 `tools/java-upkeep/logs/wsl-install-*.log`，装完重启即可；新增 `check-java-env.cmd` 自检（JDK/Maven/Redis/MySQL/Docker/WSL/重启状态）。workagent2 `53aba55`。
