@@ -11,7 +11,8 @@
 - **验收三个数**（必须写进报告）：`build-catalog.py --measure` 字符数（≤20,000）、`check-drift.py` exit 0、AgentSkills commit sha。
 - **失败处理**：定时任务若拿不到数据/推不出去，必须在报告里写「未完成 + 原因 + 时间」，并在会话里明说；**不许静默、不许编数字**。
 - **撤销**：删除该 schedule 即可（`schedule_edit action=delete`）。
+- **报告形态（2026-11-08 老大拍板）**：月报只留**综合**（一句话 / 本月交付 / 版本基线 / 缺口 / 下月 / 验收）；**逐轮施工流水另存** `changelog-YYYY-MM.md`，月报末尾链过去。
 
-| 月份 | 报告 | 一句话 |
-|---|---|---|
-| 2026-11 | [java-capability-2026-11.md](java-capability-2026-11.md) | 首版 Java/Spring 能力底座交付（stack-decider + 123 技能 + JDK21/Maven），并定下月度增量机制 |
+| 月份 | 月度报告（综合） | 施工记录（流水） | 一句话 |
+|---|---|---|---|
+| 2026-11 | [java-capability-2026-11.md](java-capability-2026-11.md) | [changelog-2026-11.md](changelog-2026-11.md) | 首版 Java/Spring 能力底座交付（stack-decider + 123 技能 + JDK21/Maven），并定下月度增量机制 |
