@@ -27,6 +27,8 @@
 !v2/**
 !tests/**
 !docs/**
+# Tauri 本地控制台壳（T16b；源码入库，构建产物/依赖不入库——见下方硬排除）
+!console/**
 
 # 手脑交接单据（没落库 = 没发生）
 !.handoff/**
@@ -43,6 +45,8 @@ __pycache__/
 .venv/
 var/
 *.log
+console/**/node_modules/
+console/**/target/
 
 # ── 说明 ─────────────────────────────────────────────────────
 # .venv/ __pycache__/ .pytest_cache/ var/ 日志 等运行产物一律不入库。

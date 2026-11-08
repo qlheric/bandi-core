@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>班底 · 控制台</title>
+  <style>
+    html,body{margin:0;height:100%;background:#0b0e14;color:#d7dce5;
+      font-family:"Segoe UI","Microsoft YaHei",sans-serif;display:flex;
+      align-items:center;justify-content:center}
+    .box{max-width:520px;padding:28px 32px;border:1px solid #252b38;border-radius:14px;background:#11151d}
+    h1{font-size:18px;margin:0 0 10px;color:#e8edf5}
+    code{background:#1a2130;padding:2px 6px;border-radius:6px;color:#9fd0ff}
+    p{line-height:1.7;font-size:14px;color:#9aa4b5}
+    a{color:#7cc2ff}
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h1>班底 · 本地控制台</h1>
+    <p>控制台服务没有运行（或还没启动完成）。请先在班底工作区执行：</p>
+    <p><code>python scripts\console.py</code></p>
+    <p>它会启动本机服务并自动打开浏览器；本窗口会自动重连 <code>http://127.0.0.1:18086</code>。</p>
+    <p><button onclick="location.href='http://127.0.0.1:18086'">重试连接</button></p>
+  </div>
+  <script>setTimeout(function(){location.href='http://127.0.0.1:18086';}, 1500);</script>
+</body>
+</html>

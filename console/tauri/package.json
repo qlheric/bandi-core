@@ -1,0 +1,13 @@
+{
+  "name": "bandi-console-tauri",
+  "private": true,
+  "version": "0.1.0",
+  "description": "班底 · 本地控制台 Tauri 只读壳（指向 127.0.0.1:18086）",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build --no-bundle"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}
