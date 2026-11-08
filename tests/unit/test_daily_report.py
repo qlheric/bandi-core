@@ -1389,3 +1389,79 @@ def test_daily_cmd_is_pure_ascii(tmp_path: Path):
     raw = daily_cmd.read_bytes()
     non_ascii = [b for b in raw if b > 127]
     assert not non_ascii, f"日报 cmd 含非 ASCII 字节：{non_ascii[:20]}"
+
+
+# ══════════════════ 7. 启动补跑（2026-11-08 事故修复） ══════════════════
+
+
+def _loop_kwargs(tmp_path, monkeypatch, *, clock, marker=None, run_code=0):
+    """构造 run_loop 的公共参数；`run_once` 被打桩成记录日期。"""
+    fact_log = tmp_path / "chain.jsonl"
+    if marker is not None:
+        (tmp_path / "daily-report.last-sent.txt").write_text(marker + "\n", encoding="utf-8")
+    calls: list[str] = []
+
+    def _fake_run_once(**kwargs):
+        calls.append(kwargs["date"])
+        return run_code
+
+    monkeypatch.setattr(dr, "run_once", _fake_run_once)
+
+    def _now_factory():
+        return clock["now"]
+
+    def _sleep(seconds: float) -> None:
+        clock["now"] = clock["now"] + timedelta(seconds=seconds)
+
+    return dict(
+        client_factory=lambda: object(),
+        api_factory=lambda: object(),
+        chat_id="oc_owner",
+        fact_log=fact_log,
+        tz=dr._shanghai(),
+        now_factory=_now_factory,
+        sleep=_sleep,
+        max_iterations=1,
+    ), calls
+
+
+def test_loop_catchup_sends_when_marker_stale(tmp_path, monkeypatch):
+    """09:00 之后启动、且昨日日报没有成功记录 ⇒ 立刻补发一次（不许静默消失）。"""
+    clock = {"now": datetime(2026, 11, 7, 9, 30)}
+    kwargs, calls = _loop_kwargs(tmp_path, monkeypatch, clock=clock, marker="2026-11-05")
+    code = dr.run_loop(**kwargs)
+    assert code == 0
+    assert calls == ["2026-11-06"], f"应补发 11-06，实际 {calls}"
+    marker = (tmp_path / "daily-report.last-sent.txt").read_text(encoding="utf-8").strip()
+    assert marker == "2026-11-06"
+
+
+def test_loop_catchup_skipped_when_already_sent(tmp_path, monkeypatch):
+    """昨日已发（标记=昨日）⇒ 不补发；随后按点发一张（不重复）。"""
+    clock = {"now": datetime(2026, 11, 7, 9, 30)}
+    kwargs, calls = _loop_kwargs(tmp_path, monkeypatch, clock=clock, marker="2026-11-06")
+    code = dr.run_loop(**kwargs)
+    assert code == 0
+    # 09:30 已过当天 09:00 ⇒ 下一轮是明天 09:00，发的是「那时侯的昨天」= 11-07
+    assert calls == ["2026-11-07"], f"只该有定时那一次，实际 {calls}"
+    assert clock["now"] == datetime(2026, 11, 8, 9, 0), clock["now"]
+
+
+def test_loop_no_catchup_after_noon(tmp_path, monkeypatch):
+    """12:00 之后才启动 ⇒ 不补跑（按既定口径只补当天窗口）。"""
+    clock = {"now": datetime(2026, 11, 7, 12, 30)}
+    kwargs, calls = _loop_kwargs(tmp_path, monkeypatch, clock=clock, marker="2026-11-05")
+    code = dr.run_loop(**kwargs)
+    assert code == 0
+    assert calls == ["2026-11-07"], f"只该有下一次定时那一次，实际 {calls}"
+
+
+def test_loop_catchup_failure_does_not_mark_sent(tmp_path, monkeypatch):
+    """补跑失败（run_once 返回非 0）⇒ 不写已发标记（下一轮还会补）。"""
+    clock = {"now": datetime(2026, 11, 7, 10, 0)}
+    kwargs, calls = _loop_kwargs(tmp_path, monkeypatch, clock=clock, marker="2026-11-05", run_code=1)
+    code = dr.run_loop(**kwargs)
+    assert code == 0
+    assert calls == ["2026-11-06"]
+    marker = (tmp_path / "daily-report.last-sent.txt").read_text(encoding="utf-8").strip()
+    assert marker == "2026-11-05", "失败不许改标记"

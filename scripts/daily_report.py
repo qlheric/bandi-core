@@ -450,9 +450,73 @@ def run_loop(
 ) -> int:
     """常驻：每天 09:00 发一张（**睡到点，非轮询**）。
 
+    **启动补跑**（2026-11-08 事故修复）：进程若在 09:00 之后才起来（重启/断网），
+    只要还没到 12:00 且当天应发的日报**没有成功记录** ⇒ 立刻补发一次，
+    绝不让 09:00 的日报静默消失。成功一次写 `daily-report.last-sent.txt`。
+
     `max_iterations` 只给测试用（免得单测里真等到明天）；生产路径是 `None`（永远跑）。
     """
+    last_sent_path = Path(fact_log).parent / "daily-report.last-sent.txt"
+
+    def _last_sent() -> str:
+        try:
+            return last_sent_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    def _attempt(report_date: str, label: str) -> int:
+        client = None
+        api = None
+        try:
+            client = client_factory()
+            api = api_factory()
+        except Exception as exc:  # noqa: BLE001 - 建不出客户端就跳这一轮
+            LOGGER.error("%s：建不出客户端（跳过）：%s: %s", label, type(exc).__name__, exc)
+            return 1
+        if client is None:
+            return 1
+        try:
+            code = run_once(
+                date=report_date,
+                client=client,
+                api=api,
+                chat_id=chat_id,
+                fact_log=fact_log,
+                tz=tz,
+                now=now_factory(),
+                source=source,
+            )
+        except Exception as exc:  # noqa: BLE001 - 一轮失败不许拖垮常驻进程
+            LOGGER.error("%s：这一轮失败（继续等明天）：%s: %s", label, type(exc).__name__, exc)
+            return 1
+        if code == 0:
+            try:
+                last_sent_path.parent.mkdir(parents=True, exist_ok=True)
+                last_sent_path.write_text(report_date + "\n", encoding="utf-8")
+            except OSError as exc:
+                LOGGER.warning("写已发标记失败（不影响已发出的日报）：%s", exc)
+            LOGGER.info("%s：%s 已发（标记=%s）", label, report_date, last_sent_path.name)
+        else:
+            LOGGER.warning("%s：%s 未发出（exit=%s）", label, report_date, code)
+        return code
+
     iterations = 0
+
+    # ── 启动补跑：今天 09:00 已过、未到 12:00、且应发的日报没成功记录 ──
+    boot = now_factory()
+    catchup_date = yesterday_date(boot)
+    nine = boot.replace(hour=9, minute=0, second=0, microsecond=0)
+    if boot >= nine and boot.hour < 12 and _last_sent() != catchup_date:
+        LOGGER.warning(
+            "启动补跑：%s 的日报没有成功记录（last=%r）⇒ 现在补发",
+            catchup_date,
+            _last_sent(),
+        )
+        _attempt(catchup_date, "补跑")
+        iterations += 1
+        if max_iterations is not None and iterations >= max_iterations:
+            return 0
+
     while True:
         now = now_factory()
         target = next_9am(now)
@@ -466,31 +530,7 @@ def run_loop(
             LOGGER.warning("睡不到点（%s: %s）⇒ 继续", type(exc).__name__, exc)
 
         report_date = yesterday_date(now_factory())
-        client = None
-        api = None
-        try:
-            client = client_factory()
-            api = api_factory()
-        except Exception as exc:  # noqa: BLE001 - 建不出客户端就跳这一轮
-            LOGGER.error("这一轮建不出客户端（跳过）：%s: %s", type(exc).__name__, exc)
-
-        if client is not None:
-            try:
-                run_once(
-                    date=report_date,
-                    client=client,
-                    api=api,
-                    chat_id=chat_id,
-                    fact_log=fact_log,
-                    tz=tz,
-                    now=now_factory(),
-                    source=source,
-                )
-            except Exception as exc:  # noqa: BLE001 - 一轮失败不许拖垮常驻进程
-                LOGGER.error(
-                    "这一轮日报失败（继续等明天）：%s: %s", type(exc).__name__, exc
-                )
-
+        _attempt(report_date, "定时")
         iterations += 1
         if max_iterations is not None and iterations >= max_iterations:
             return 0
