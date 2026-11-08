@@ -96,13 +96,12 @@ total == succeeded + failed + denied + pending + other + skipped + unresolved
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from datetime import datetime, time as _time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from v2.touch import cards
+from v2.touch import cards, rotation
 
 # ── 状态常量（对齐 M1 契约 `run_semantics.schema.json` 的 `status` 闭集）──
 
@@ -736,25 +735,22 @@ def chain_run_ids(fact_log: Path, *, date: str, tz: Any) -> list[str]:
       （同键重跑），那条 run 照样是当天派出去的；
     * **坏行跳过**（一行脏数据不该让整张日报出不来）；
     * 事实日志不存在 ⇒ 空列表（**不是错误** ⇒「昨天没干活」是合法结论）。
+
+    **T17b（TASK-048）**：读的是**当前文件 + 近 7 天的轮转备份**
+    （`rotation.read_fact_log_lines`）⇒ 事实日志轮转后**历史不丢**
+    （否则日报会少算「昨天派了几件」—— **数字骗人**）。
     """
     path = Path(fact_log)
     try:
-        raw = path.read_text(encoding="utf-8")
-    except (FileNotFoundError, NotADirectoryError, OSError):
-        return []
+        records = rotation.read_fact_log_lines(
+            path, keep_days=rotation.DEFAULT_KEEP_DAYS
+        )
+    except rotation.FactLogUnavailable:
+        return []  # 读不出来 ⇒ 当「没有事实」处理（**不崩**）
 
     run_ids: list[str] = []
     seen: set[str] = set()
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except (TypeError, ValueError):
-            continue  # 坏行 —— 跳过，不崩
-        if not isinstance(record, Mapping):
-            continue
+    for record in records:
         if "created" not in record:
             continue  # 不是「建 run」事实行
         if date_of_ts(record.get("ts", ""), tz) != str(date):

@@ -70,6 +70,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from v2.touch import rotation
+
 #: 仓根（本文件在 `<仓根>/v2/console/` 下 ⇒ 上两级）。
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -306,26 +308,25 @@ def read_chain_runs(chain_log: Path, *, limit: int = DEFAULT_LIMIT) -> list[dict
     **去重**：chain 日志同一个 run 有多行（派单行 + 收工行）⇒ 按 run_id 去重，
     保留首行的 ts，并把后续行的终态事实合并进 `detail`。
 
+    **T17b（TASK-048）**：读的是**当前文件 + 近 7 天的轮转备份**
+    （`rotation.read_fact_log_lines`）⇒ 事实日志轮转后**老 run 仍在列表里**
+    （否则轮转一次，控制台就只剩「今天之后的」）。
+
     :raises ChainLogUnavailable: 日志文件不存在或读不了。
     """
     path = Path(chain_log)
+    if not path.exists():
+        raise ChainLogUnavailable(f"读不到 chain 事实日志：{path}")
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
-    except (FileNotFoundError, NotADirectoryError, IsADirectoryError, OSError) as exc:
+        rows = rotation.read_fact_log_lines(
+            path, keep_days=rotation.DEFAULT_KEEP_DAYS
+        )
+    except rotation.FactLogUnavailable as exc:
         raise ChainLogUnavailable(f"读不到 chain 事实日志：{path}") from exc
 
     order: list[str] = []
     seen: dict[str, dict[str, Any]] = {}
-    for line in raw.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            row = json.loads(stripped)
-        except (TypeError, ValueError):
-            continue  # 坏行跳过，不崩（**不假装**它是有效数据）
-        if not isinstance(row, Mapping):
-            continue
+    for row in rows:
         run_id = str(row.get("run_id") or "").strip()
         if not run_id:
             continue

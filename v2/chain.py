@@ -135,6 +135,7 @@ from .bridge.client import M1Client, M1ClientError
 from .domain.event import event_from_dispatch
 from .governance import metrics
 from .governance.state import Governor, Switch
+from .touch import rotation
 from .worker.headless import WorkerResult
 
 #: 本模块的日志器（**不打印 secret**）。
@@ -142,6 +143,24 @@ LOGGER = logging.getLogger("v2.chain")
 
 #: 事实日志的默认位置。`var/` 在本仓 `.gitignore` 里（运行产物，不入库）。
 DEFAULT_FACT_LOG = Path("var") / "chain.jsonl"
+
+# ─── T17b（TASK-048）：chain 事实日志的轮转参数 ───────────────────────
+
+#: chain 事实日志的轮转阈值（**16 MB**）—— 超了就改名存档。
+#:
+#: **为什么是 16 MB**（比去重表的 8 MB 大）：chain 事实日志是**审计流水**
+#: —— 一行里带 `m1_state`（含错误原文），**行更大** ⇒ 同样的行数占的字节更多；
+#: 而它是**读侧兜底口径的源头**（日报「昨天派了几件」、控制台 run 列表都从它来）
+#: ⇒ 阈值太小 ⇒ 轮转太频繁 ⇒ 备份文件多、读侧拼装变慢。
+#: 16 MB ≈ 几万行 ⇒ 一天几百件的量级下**轮转不频繁**（几天一次），
+#: 同时**单文件读起来仍然很快**（内存里一次性读完不用分片）。
+FACT_LOG_ROTATE_MAX_BYTES = 16 * 1024 * 1024
+
+#: 轮转出来的备份**保留几天**（**7 天**）—— 超期的备份自动删掉。
+#:
+#: **为什么是 7 天**：日报只关心「昨天」（1 天内），控制台列表是**近况视图**
+#: ⇒ 7 天足够覆盖「老板回看一周」；再长就白占磁盘（TASK-047 已用同一口径）。
+FACT_LOG_ROTATE_KEEP_DAYS = 7
 
 #: 事实日志的**第一行**（起 run 那一步）的字段（**追加式**，只记事实）。
 FACT_FIELDS = ("ts", "dispatch_id", "run_id", "created", "event_id", "dedup_key")
@@ -290,6 +309,9 @@ def append_fact(
     record: Mapping[str, Any],
     *,
     fields: tuple[str, ...] = FACT_FIELDS,
+    rotate_max_bytes: int = FACT_LOG_ROTATE_MAX_BYTES,
+    rotate_keep_days: int = FACT_LOG_ROTATE_KEEP_DAYS,
+    now: float | None = None,
 ) -> dict[str, Any]:
     """往事实日志**追加**一行（JSONL，UTF-8，追加模式）。
 
@@ -298,24 +320,42 @@ def append_fact(
     * `fields` 缺省是**起 run 那行**的字段（`FACT_FIELDS`）；worker 那行用
       `WORKER_FACT_FIELDS` ⇒ 两行形状不同、互不污染；
     * 返回落盘的那一行（含 `ts`）。
+
+    **T17b（TASK-048）：追加前先轮转** —— 超过 `rotate_max_bytes`（默认 16MB）
+    就把现有内容改名成 `<原名>.YYYY-MM-DD.<n>.bak`，然后在新的空文件里接着写。
+
+    **轮转失败不许丢当条记录**：`rotate_if_needed` 内部已兜住异常，
+    失败时**原文件原封不动** ⇒ 这里**继续往原文件写**（账本不许因轮转停摆）。
     """
     row: dict[str, Any] = {"ts": _now_iso()}
     row.update({key: record.get(key) for key in fields if key != "ts"})
     fact_log.parent.mkdir(parents=True, exist_ok=True)
+
+    # 轮转（超限才动）⇒ **失败也不抛**（`rotate_if_needed` 内部兜住）。
+    try:
+        rotation.rotate_if_needed(
+            fact_log,
+            max_bytes=int(rotate_max_bytes),
+            keep_days=int(rotate_keep_days),
+            now=time.time() if now is None else float(now),
+        )
+    except Exception as exc:  # noqa: BLE001 - 轮转失败**不许**丢掉当条记录
+        LOGGER.warning("事实日志轮转失败（继续写原文件）：%s（%s）", fact_log, exc)
+
     with fact_log.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row, ensure_ascii=False) + "\n")
     return row
 
 
 def read_facts(fact_log: Path) -> list[dict[str, Any]]:
-    """读回事实日志（每行一个 JSON 对象；空行跳过）。"""
-    if not fact_log.exists():
-        return []
-    rows: list[dict[str, Any]] = []
-    for line in fact_log.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            rows.append(json.loads(line))
-    return rows
+    """读回事实日志（每行一个 JSON 对象；空行跳过）。
+
+    **T17b（TASK-048）**：**含轮转出来的备份**（近 7 天）⇒
+    轮转后**历史不会丢**（拼装顺序：备份旧→新，当前文件最后）。
+
+    **坏行跳过**（一行脏数据不该让整份历史读不出来）。
+    """
+    return rotation.read_fact_log_lines(fact_log, keep_days=FACT_LOG_ROTATE_KEEP_DAYS)
 
 
 def _notify_dispatched(

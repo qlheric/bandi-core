@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-08 22:50 脑验收：805+4skip；跨备份读 7 条 vs 老读法 0 条；17 新测试；.bak 启动加载另开 TASK-051） |
 | _Boundary:_ | 改：`v2\chain.py`（写者）、`v2\touch\daily.py`（读者：chain_log 兜底）、`v2\console\server.py`（读者：列表兜底）、`tests\unit\test_fact_log_rotation.py`（新）、`tests\unit\test_daily_report.py`、`tests\unit\test_console_server.py`、`.handoff\outbox\RESULT-048.md` |
 | _Depends:_ | TASK-047（`v2\touch\rotation.py` 已提供 `rotate_if_needed`） |
 | 依据 | 审查待办 3：chain 事实日志只追加、整体读取；长跑线性变慢 |

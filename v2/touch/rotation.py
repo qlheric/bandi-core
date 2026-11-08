@@ -31,16 +31,30 @@
 * `max_bytes <= 0` ⇒ **关闭轮转**（只清理旧备份）；
 * `keep_days <= 0` ⇒ **不清理任何备份**（明确关闭清理）——
   与「保留 0 天」这种读法冲突时，**以「关掉」为准**（更安全 ⇒ 不误删）。
+
+## 读侧（T17b / TASK-048）：**轮转了也读得到历史**
+
+轮转把内容搬进了 `.bak` ⇒ 只读当前文件的读者**会漏掉历史**。
+本模块因此提供 `read_fact_log_lines`：**当前文件 + 窗口内的备份**一起读，
+按「文件日期（旧→新）+ 行序」拼回一条时间线 ⇒
+日报兜底（`v2.touch.daily`）与控制台兜底（`v2.console.server`）都改用它。
+
+**日期过滤口径与清理口径一致**（同 `prune_old_backups`）：
+日期 `< 今天 - keep_days` 的备份**既不读也不留**；`keep_days <= 0` ⇒
+**不做日期过滤**（与「关闭清理」对齐 ⇒ 不误丢）。
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 #: 本模块的日志器（**不打印内容**，只记文件名）。
 LOGGER = logging.getLogger("v2.touch.rotation")
@@ -56,6 +70,9 @@ BACKUP_PATTERN = re.compile(
 #: 备份文件的扩展名。
 BACKUP_SUFFIX = ".bak"
 
+#: 读事实日志时**默认**保留几天的备份（与写侧 `keep_days` 同口径）。
+DEFAULT_KEEP_DAYS = 7
+
 
 @dataclass(frozen=True)
 class RotateResult:
@@ -69,6 +86,14 @@ class RotateResult:
     rotated: bool = False
     backup: Path | None = None
     pruned: list[Path] = field(default_factory=list)
+
+
+class FactLogUnavailable(RuntimeError):
+    """事实日志**读不出来**（文件在，但读它出错）—— 读方据此决定兜底。
+
+    **与「文件不存在」分开**：不存在是**合法状态**（还没写过 ⇒ 空列表），
+    读失败是**故障**（⇒ 控制台该回 503，不该回空列表冒充「查到了 0 条」）。
+    """
 
 
 def _backup_dir_and_prefix(path: Path) -> tuple[Path, str]:
@@ -207,3 +232,117 @@ def rotate_if_needed(
 
     LOGGER.info("已轮转：%s ⇒ %s", target.name, backup.name)
     return RotateResult(rotated=True, backup=backup, pruned=pruned)
+
+
+# ─── 读侧（T17b / TASK-048）────────────────────────────────────────────
+
+
+def _backup_sort_key(path: Path) -> tuple[str, int]:
+    """备份的排序键 —— `(日期串, 序号)`。
+
+    **为什么不按文件名排**：同一天的多个备份（`.1.bak` / `.10.bak`）按字符串排
+    会得到 `1, 10, 2` 的**错序** ⇒ 序号要按**数字**比。
+    """
+    match = BACKUP_PATTERN.match(path.name)
+    if match is None:
+        return ("", 0)
+    try:
+        seq = int(match.group("seq"))
+    except (TypeError, ValueError):  # pragma: no cover - 正则已保证是数字
+        seq = 0
+    return (match.group("date"), seq)
+
+
+def _read_one(path: Path) -> list[dict[str, Any]]:
+    """读一个 JSONL 文件 ⇒ 里面的对象列表（**坏行跳过**）。
+
+    * 读不到 ⇒ 抛 `OSError`（**由调用方决定怎么处理**）；
+    * **坏行跳过**（一行脏数据不该让整份历史读不出来）；
+    * 不是 JSON 对象的行也跳过（不假装它是有效数据）。
+    """
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    rows: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            record = json.loads(stripped)
+        except (TypeError, ValueError):
+            continue  # 坏行 —— 跳过，不崩
+        if isinstance(record, dict):
+            rows.append(record)
+    return rows
+
+
+def read_fact_log_lines(
+    path: Path,
+    *,
+    keep_days: int = DEFAULT_KEEP_DAYS,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """读事实日志（**当前文件 + 窗口内的轮转备份**）⇒ 一串 JSON 对象。
+
+    **为什么读侧也要改**：轮转把旧内容搬进了 `.bak` ⇒ 只读当前文件的读者
+    **会漏掉历史**（日报会少算「昨天派了几件」、控制台列表会少显示老 run）。
+
+    **拼装顺序**：备份按 `(日期, 序号)` **旧→新**，**当前文件排最后**（最新）
+    ⇒ 拼出来的时间线与「只追加」的原始顺序一致。
+
+    **日期过滤**：备份日期 `< 今天 - keep_days` 的**不读**
+    （与 `prune_old_backups` 的清理口径**一致** ⇒ 读到的与留下的同口径）；
+    `keep_days <= 0` ⇒ **不做日期过滤**（与「关闭清理」对齐 ⇒ 不误丢）。
+
+    **坏行跳过**（一行脏数据不该让整份历史读不出来）。
+
+    :param path: 事实日志路径（**不存在 ⇒ 返回空列表**，不是错误）。
+    :param keep_days: 备份保留天数（**读窗口**）。
+    :param now: 当前时间（epoch 秒）—— **可注入** ⇒ 测得到；不给 ⇒ 用本机时间。
+    :raises FactLogUnavailable: 文件**在**，但**一个都读不出来**（⇒ 故障，
+        不是「空」）。**文件不存在不算故障**（还没写过 ⇒ 空列表）。
+    """
+    target = Path(path)
+    stamp = time.time() if now is None else float(now)
+    cutoff: Any = None
+    if keep_days > 0:
+        cutoff = datetime.fromtimestamp(stamp).date() - timedelta(days=int(keep_days))
+
+    # ── 备份：窗口内的，按 (日期, 序号) 旧→新 ──────────────────────────
+    backups: list[tuple[tuple[str, int], Path]] = []
+    for backup in _existing_backups(target):
+        day = _backup_date(backup)
+        if day is None:
+            continue
+        parsed = _parse_day(day)
+        if parsed is None:
+            continue
+        if cutoff is not None and parsed.date() < cutoff:
+            continue  # 超出读窗口 ⇒ 不读
+        backups.append((_backup_sort_key(backup), backup))
+    backups.sort(key=lambda item: item[0])
+
+    rows: list[dict[str, Any]] = []
+    failed = 0
+    read_ok = 0
+    for _key, backup in backups:
+        try:
+            rows.extend(_read_one(backup))
+        except OSError as exc:
+            failed += 1
+            LOGGER.warning("读不到备份（跳过）：%s（%s）", backup.name, exc)
+            continue
+        read_ok += 1
+
+    # ── 当前文件（最新 ⇒ 排最后）──────────────────────────────────────
+    if target.exists():
+        try:
+            rows.extend(_read_one(target))
+            read_ok += 1
+        except OSError as exc:
+            failed += 1
+            LOGGER.warning("读不到事实日志（跳过）：%s（%s）", target.name, exc)
+
+    if failed and not read_ok:
+        # **一个都读不出来** ⇒ 故障（不是「空」）⇒ 交给调用方兜底。
+        raise FactLogUnavailable(f"读不到事实日志：{target}")
+    return rows
