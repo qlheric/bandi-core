@@ -571,3 +571,173 @@ def test_runs_rejects_bad_limit(serve) -> None:
         status, raw, payload = fetch(base, "/api/runs?limit=abc")
     assert status == 400, raw
     assert payload is not None and "error" in payload
+
+
+# ══════════════ T17a：进程探测 30 秒缓存 ══════════════
+
+
+def test_probe_cache_second_call_does_not_probe_again() -> None:
+    """**判据（缓存）**：TTL 内第二次调用 ⇒ **不探测**（不起 PowerShell）。"""
+    calls = {"n": 0}
+
+    def fake_probe() -> dict[str, dict[str, Any]]:
+        calls["n"] += 1
+        return {
+            "gateway": {"running": True, "detail": "在跑"},
+            "daily": {"running": False, "detail": "没在跑"},
+        }
+
+    clock = {"t": 1000.0}
+    cache = console.ProcessProbeCache(
+        ttl_s=30.0, now_fn=lambda: clock["t"], probe=fake_probe
+    )
+
+    first, cached1, _age = cache.get()
+    second, cached2, age2 = cache.get()
+
+    assert calls["n"] == 1, f"TTL 内不该重复探测（探了 {calls['n']} 次）"
+    assert cached1 is False, "第一次是现探的 ⇒ 不是缓存"
+    assert cached2 is True, "第二次必须命中缓存"
+    assert age2 >= 0.0
+    assert first == second, "缓存里的内容必须与第一次一致"
+
+
+def test_probe_cache_reprobes_after_ttl() -> None:
+    """**判据（过期）**：超过 TTL ⇒ **重新探测**（缓存不万能）。"""
+    calls = {"n": 0}
+
+    def fake_probe() -> dict[str, dict[str, Any]]:
+        calls["n"] += 1
+        return {
+            "gateway": {"running": True, "detail": "在跑"},
+            "daily": {"running": False, "detail": "没在跑"},
+        }
+
+    clock = {"t": 1000.0}
+    cache = console.ProcessProbeCache(
+        ttl_s=30.0, now_fn=lambda: clock["t"], probe=fake_probe
+    )
+
+    cache.get()
+    clock["t"] += 29.0
+    _payload, cached, _age = cache.get()
+    assert cached is True, "29 秒时还该命中"
+    assert calls["n"] == 1
+
+    clock["t"] += 2.0  # 共 31 秒 ⇒ 过期
+    _payload, cached, _age = cache.get()
+    assert cached is False, "31 秒时必须重新探测"
+    assert calls["n"] == 2
+
+
+def test_probe_cache_caches_failures_too() -> None:
+    """**判据（失败也缓存）**：探测失败 ⇒ **照样缓存**（别每 10 秒重试打爆本机）。"""
+    calls = {"n": 0}
+
+    def failing_probe() -> dict[str, dict[str, Any]]:
+        calls["n"] += 1
+        raise RuntimeError("PowerShell 抽风")
+
+    clock = {"t": 1000.0}
+    cache = console.ProcessProbeCache(
+        ttl_s=30.0, now_fn=lambda: clock["t"], probe=failing_probe
+    )
+
+    first, cached1, _ = cache.get()
+    second, cached2, _ = cache.get()
+
+    assert calls["n"] == 1, "探测失败也只探一次（失败结果被缓存）"
+    assert cached1 is False and cached2 is True
+    assert first["gateway"]["running"] is None, "探测失败 ⇒ 说「不知道」"
+    assert second == first
+
+
+def test_probe_cache_cleared_forces_new_probe() -> None:
+    """**判据（清缓存）**：`clear()` ⇒ 下次重新探（运维/测试用）。"""
+    calls = {"n": 0}
+
+    def fake_probe() -> dict[str, dict[str, Any]]:
+        calls["n"] += 1
+        return {
+            "gateway": {"running": True, "detail": "在跑"},
+            "daily": {"running": False, "detail": "没在跑"},
+        }
+
+    cache = console.ProcessProbeCache(ttl_s=30.0, probe=fake_probe)
+    cache.get()
+    cache.get()
+    assert calls["n"] == 1
+    cache.clear()
+    cache.get()
+    assert calls["n"] == 2
+
+
+def test_health_endpoint_reports_cached_flag_and_age(serve, monkeypatch) -> None:
+    """**判据（响应形状）**：`/api/health` 带 `cached` 与 `age_s`。"""
+    calls = {"n": 0}
+
+    def fake_probe() -> dict[str, dict[str, Any]]:
+        calls["n"] += 1
+        return {
+            "gateway": {"running": True, "detail": "在跑"},
+            "daily": {"running": False, "detail": "没在跑"},
+        }
+
+    monkeypatch.setattr(console, "probe_processes", fake_probe)
+
+    with serve(FakeM1()) as base:
+        status, raw, first = fetch(base, "/api/health")
+        assert status == 200, raw
+        assert first["cached"] is False, "第一次是现探的"
+        assert first["age_s"] == 0.0
+
+        _status, _raw, second = fetch(base, "/api/health")
+        assert second["cached"] is True, "第二次必须命中缓存"
+        assert second["age_s"] >= 0.0
+
+    assert calls["n"] == 1, f"两次 health 只该探 1 次（探了 {calls['n']} 次）"
+
+
+def test_health_page_polling_three_times_probes_once(serve, monkeypatch) -> None:
+    """**判据（页面轮询）**：页面 10 秒轮询 3 次 ⇒ **只探测 1 次**。
+
+    页面（`index.html`）每 10 秒自动刷一次 ⇒ 3 次轮询落在 30 秒缓存内
+    ⇒ 只起 **1** 个 PowerShell（原来每 10 秒起一个）。
+    """
+    calls = {"n": 0}
+
+    def fake_probe() -> dict[str, dict[str, Any]]:
+        calls["n"] += 1
+        return {
+            "gateway": {"running": True, "detail": "在跑"},
+            "daily": {"running": False, "detail": "没在跑"},
+        }
+
+    monkeypatch.setattr(console, "probe_processes", fake_probe)
+
+    with serve(FakeM1()) as base:
+        for _ in range(3):
+            status, raw, _payload = fetch(base, "/api/health")
+            assert status == 200, raw
+
+    assert calls["n"] == 1, f"轮询 3 次只该探 1 次（探了 {calls['n']} 次）"
+
+
+def test_health_probe_cache_is_shared_between_requests(serve, monkeypatch) -> None:
+    """**判据（缓存挂在 app 上）**：缓存**跨请求共享**（不是每个请求一份）。"""
+    calls = {"n": 0}
+
+    def fake_probe() -> dict[str, dict[str, Any]]:
+        calls["n"] += 1
+        return {
+            "gateway": {"running": True, "detail": "在跑"},
+            "daily": {"running": False, "detail": "没在跑"},
+        }
+
+    monkeypatch.setattr(console, "probe_processes", fake_probe)
+
+    with serve(FakeM1()) as base:
+        for _ in range(5):
+            fetch(base, "/api/health")
+
+    assert calls["n"] == 1, f"5 次请求只该探 1 次（探了 {calls['n']} 次）"

@@ -136,7 +136,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from v2.touch import cards, config as touch_config, events
+from v2.touch import cards, config as touch_config, events, rotation
 
 #: 本模块的日志器（**不打印 secret**，open_id 只打前 8 位）。
 LOGGER = logging.getLogger("v2.touch.gateway")
@@ -202,6 +202,17 @@ APPROVAL_KIND_EXPIRED = "approval_expired"
 
 #: 审批卡的**终态**（这些状态**不提醒**）。
 APPROVAL_TERMINAL_STATUSES = ("approved", "rejected", "expired")
+
+# ─── T17a：运行账轮转参数 ──────────────────────────────────────
+
+#: 去重表的轮转阈值（**8 MB**）—— 超了就改名存档。
+DEDUPE_ROTATE_MAX_BYTES = 8 * 1024 * 1024
+
+#: 审批状态账的轮转阈值（**2 MB**）—— 超了就改名存档。
+APPROVAL_ROTATE_MAX_BYTES = 2 * 1024 * 1024
+
+#: 轮转出来的备份**保留几天**（T17a）—— 超期的备份自动删掉。
+ROTATE_KEEP_DAYS = 7
 
 
 def _takes_keyword(func: Any, name: str) -> bool:
@@ -356,6 +367,11 @@ class Gateway:
         **不给 ⇒ 结果卡不显示「用量」**（绝不造数）。
     :param monotonic_fn: **可选**的单调钟（默认 `time.monotonic`）—— 测耗时用。
     :param now_fn: **可选**的墙钟（默认 `time.time`）—— 记审批状态账用。
+    :param dedupe_rotate_max_bytes: **可选**的去重表轮转阈值（默认 8MB）。
+    :param approval_rotate_max_bytes: **可选**的审批账轮转阈值（默认 2MB）。
+    :param rotate_keep_days: **可选**的轮转备份保留天数（默认 7 天）。
+
+    **T17a**：去重键**进程内缓存**（`_seen`）+ 运行账**按大小轮转**。
     """
 
     def __init__(
@@ -369,6 +385,9 @@ class Gateway:
         m1_client: Any | None = None,
         monotonic_fn: Callable[[], float] = time.monotonic,
         now_fn: Callable[[], float] = time.time,
+        dedupe_rotate_max_bytes: int = DEDUPE_ROTATE_MAX_BYTES,
+        approval_rotate_max_bytes: int = APPROVAL_ROTATE_MAX_BYTES,
+        rotate_keep_days: int = ROTATE_KEEP_DAYS,
     ) -> None:
         self._api = api
         self._runner = runner
@@ -380,6 +399,13 @@ class Gateway:
         # 两个时钟都**可注入** ⇒ 测试不靠真等。
         self._monotonic = monotonic_fn
         self._now = now_fn
+        # T17a：去重键的**进程内集合**（首次判重时一次性加载 ⇒ 之后 O(1)）。
+        # `None` = 还没加载（**懒加载** ⇒ 没跑过判重就不占内存）。
+        self._seen: set[str] | None = None
+        # T17a：三个轮转参数（**可注入** ⇒ 单测能用小阈值触发轮转）。
+        self._dedupe_rotate_max_bytes = int(dedupe_rotate_max_bytes)
+        self._approval_rotate_max_bytes = int(approval_rotate_max_bytes)
+        self._rotate_keep_days = int(rotate_keep_days)
         # T11d：runner **接不接受** `on_dispatched` 关键字 ⇒ 决定接单卡能不能前置。
         # 不接受 ⇒ 老路径一字不变（不传这个关键字）。
         self._runner_takes_on_dispatched = _takes_keyword(runner, "on_dispatched")
@@ -834,6 +860,18 @@ class Gateway:
         """审批状态账的位置（`data_dir/feishu-approvals.jsonl`）。"""
         return self.data_dir / APPROVAL_STATE_FILENAME
 
+    def _rotate_approval_state(self) -> None:
+        """审批状态账**轮转**（T17a）—— 超 2MB 就改名存档，旧备份留 7 天。
+
+        **失败不崩**：轮转内部已兜住异常 ⇒ 这里只调不处理。
+        """
+        rotation.rotate_if_needed(
+            self._approval_state_path(),
+            max_bytes=self._approval_rotate_max_bytes,
+            keep_days=self._rotate_keep_days,
+            now=float(self._now()),
+        )
+
     def _record_approval_pending(
         self,
         *,
@@ -848,6 +886,7 @@ class Gateway:
         写盘失败 ⇒ **只打警告**（网关不许因一条账崩）。
         """
         created = float(self._now())
+        self._rotate_approval_state()
         _append_jsonl(
             self._approval_state_path(),
             {
@@ -865,6 +904,7 @@ class Gateway:
 
     def _record_approval_decided(self, *, card_id: int, item_id: str, status: str) -> None:
         """记一条「这张卡已经拍板了」（`approved` / `rejected`）。"""
+        self._rotate_approval_state()
         _append_jsonl(
             self._approval_state_path(),
             {
@@ -918,14 +958,32 @@ class Gateway:
         return tuple(keys)
 
     def _seen_keys(self) -> set[str]:
-        """读去重表 ⇒ 已见过的键集合（**坏行跳过**，文件不存在 ⇒ 空集）。"""
+        """已见过的键集合（**T17a：内存化** ⇒ O(1) 查询，不每条消息读盘）。
+
+        **行为一字不变**：还是「读去重表 ⇒ 键集合」，但——
+        * **第一次**调用 ⇒ 把整个 JSONL **一次性**读进内存（坏行跳过，不崩）；
+        * 之后 ⇒ **直接返回内存集合**（**不再读盘**）；
+        * `_append_keys` 追加后 ⇒ **同步更新内存集合**（新键立即生效）。
+
+        **为什么内存化**：原实现每条消息都 `read_text` 整个文件 ⇒ O(n) 读盘，
+        消息一多就越来越慢（T17a 审查待办 1/3）。
+
+        **轮转后的口径**（**必须在 README 注明**）：
+        轮转把旧内容挪进 `.bak`，**旧键仍在内存集合里**（本进程内不丢）；
+        但**进程重启后只加载当前文件** ⇒ `.bak` 里的旧键**不再参与判重**。
+        """
+        if self._seen is not None:
+            return self._seen
         path = Path(self._config.dedupe_path)
         seen: set[str] = set()
         try:
             raw = path.read_text(encoding="utf-8")
         except (FileNotFoundError, NotADirectoryError):
+            # 文件不存在 ⇒ 空集（**照样缓存**：本进程内追加的键会同步进来）。
+            self._seen = seen
             return seen
         except OSError:
+            self._seen = seen
             return seen
         for line in raw.splitlines():
             line = line.strip()
@@ -940,12 +998,26 @@ class Gateway:
                 key = record.get("key")
                 if isinstance(key, str) and key:
                     seen.add(key)
+        self._seen = seen
         return seen
 
     def _append_keys(self, keys: tuple[str, ...]) -> None:
-        """把去重键**追加**写进去并 `fsync`（防崩溃丢记录）。"""
+        """把去重键**追加**写进去并 `fsync`（防崩溃丢记录）。
+
+        **T17a 两处改动**（**业务语义不变**）：
+        1. 追加前**先轮转**（`max_bytes=8MB` / `keep_days=7`）⇒ 去重表不会无限长；
+        2. 写完**同步更新内存集合**（`self._seen`）⇒ 新键**立即**能判重
+           （不必等下次进程启动）。
+        """
         path = Path(self._config.dedupe_path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        # 轮转失败**不许**影响业务（`rotate_if_needed` 内部已经兜住异常）。
+        rotation.rotate_if_needed(
+            path,
+            max_bytes=self._dedupe_rotate_max_bytes,
+            keep_days=self._rotate_keep_days,
+            now=float(self._now()),
+        )
         at = datetime.now().isoformat(timespec="seconds")
         with path.open("a", encoding="utf-8") as handle:
             for key in keys:
@@ -954,6 +1026,10 @@ class Gateway:
                 )
             handle.flush()
             os.fsync(handle.fileno())
+        # 同步内存集合（**新键立即生效**）—— 内存集合还没建 ⇒ 先建一个空的。
+        if self._seen is None:
+            self._seen = set()
+        self._seen.update(keys)
 
     # ── 内部：事项 → 会话 映射（T11c）────────────────────────────────
 
@@ -1040,6 +1116,8 @@ class ApprovalReminder:
     异常只记日志，线程继续下一轮。
 
     **时间源可注入**（`now_fn`）⇒ 测试用假时钟，**不真等**。
+
+    **T17a**：提醒线程写的审批账**同样轮转**（与网关写的是同一个文件）。
     """
 
     def __init__(
@@ -1052,6 +1130,8 @@ class ApprovalReminder:
         interval_s: float = APPROVAL_REMIND_SCAN_INTERVAL_S,
         now_fn: Callable[[], float] = time.time,
         logger: logging.Logger | None = None,
+        state_rotate_max_bytes: int = APPROVAL_ROTATE_MAX_BYTES,
+        rotate_keep_days: int = ROTATE_KEEP_DAYS,
     ) -> None:
         self._api = api
         self._data_dir = Path(data_dir)
@@ -1059,6 +1139,9 @@ class ApprovalReminder:
         self._expire_minutes = max(int(expire_minutes), 0)
         self._interval_s = float(interval_s)
         self._now = now_fn
+        # T17a：审批账的轮转参数（**提醒线程写的也是同一个账** ⇒ 也要轮转）。
+        self._state_rotate_max_bytes = int(state_rotate_max_bytes)
+        self._rotate_keep_days = int(rotate_keep_days)
         self._log = logger if logger is not None else LOGGER
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -1153,6 +1236,7 @@ class ApprovalReminder:
             except Exception as exc:  # noqa: BLE001 - 发不出去下轮再试
                 self._log.warning("审批提醒发不出去（不记已提醒）：%s", exc)
                 continue
+            self._rotate_state()
             _append_jsonl(
                 self.state_path,
                 {
@@ -1211,8 +1295,21 @@ class ApprovalReminder:
             result.append(latest[key])
         return result
 
+    def _rotate_state(self) -> None:
+        """审批状态账**轮转**（T17a）—— 提醒线程写的部分也归它管。
+
+        **失败不崩**：轮转内部已兜住异常 ⇒ 这里只调不处理。
+        """
+        rotation.rotate_if_needed(
+            self.state_path,
+            max_bytes=self._state_rotate_max_bytes,
+            keep_days=self._rotate_keep_days,
+            now=float(self._now()),
+        )
+
     def _mark_expired(self, entry: Mapping[str, Any]) -> None:
         """把这张卡记成 `expired`（**不再提醒**）。"""
+        self._rotate_state()
         _append_jsonl(
             self.state_path,
             {

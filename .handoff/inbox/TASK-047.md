@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-08 22:20 脑验收：788+4skip；10k 键 26ms/0 次读盘；缓存 3 次只探 1 次；.bak 重启加载并入 TASK-048） |
 | _Boundary:_ | 改：`v2\touch\gateway.py`（去重/审批账读写）、`v2\console\server.py`（健康探测缓存）、新增 `v2\touch\rotation.py`（轮转工具）、`scripts\feishu_gateway.py`（可加 `--keep-days` 配置）、测试 `tests\unit\test_touch_gateway.py`、`tests\unit\test_touch_rotation.py`（新）、`tests\unit\test_console_server.py`、`.handoff\outbox\RESULT-047.md` |
 | _Depends:_ | T13-3c（审批账）、T16a（控制台）、代码审查 2026-11-08 待办 2/3 |
 | 依据 | 审查待办：`_seen_keys()` 每条消息读全文件（O(n)）；去重表/审批账只追加无轮转；控制台每 10s 起一次 PowerShell 探进程（~10s） |

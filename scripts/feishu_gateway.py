@@ -110,6 +110,9 @@ LOG_BACKUP_COUNT = 1
 #: 审批卡超时提醒的**缺省阈值（分钟）**（T13-3c §1.3）。
 DEFAULT_APPROVAL_REMIND_MINUTES = 15
 
+#: 运行账（去重表 / 审批账）轮转备份的**缺省保留天数**（T17a）。
+DEFAULT_ROTATE_KEEP_DAYS = 7
+
 #: 被替换掉的 stdout/stderr 包装器 —— **全局持有**，不许让它被 GC
 #: （`TextIOWrapper` 被回收时会**关掉底层 buffer** ⇒ pytest 的捕获临时文件
 #: 会因此提前关闭 ⇒ 后续写入报 "I/O operation on closed file"）。
@@ -378,6 +381,7 @@ def _build_gateway(
     runner_worker: Any = None,
     governance_dir: Path | None = None,
     logger: logging.Logger | None = None,
+    rotate_keep_days: int = DEFAULT_ROTATE_KEEP_DAYS,
 ) -> Any:
     """把 `Gateway` 的三个注入点接到**真实现**上。
 
@@ -387,6 +391,7 @@ def _build_gateway(
       不许猜一个 run_id 去续跑）；
     * `m1_client` —— **T13-3c**：注入 M1 客户端 ⇒ 结果卡能 best-effort
       取 `budget.used_tokens`（**取不到就不显示，绝不造数**）。
+    * `rotate_keep_days` —— **T17a**：运行账轮转备份的保留天数。
     """
     _ensure_repo_on_path()
     from v2.approval.context import ContextStore
@@ -506,6 +511,8 @@ def _build_gateway(
         config=gateway_config,
         # T13-3c：注入 M1 客户端 ⇒ 结果卡能 best-effort 取 tokens。
         m1_client=client,
+        # T17a：运行账轮转（去重表 / 审批账超限就改名存档）。
+        rotate_keep_days=rotate_keep_days,
     )
 
 
@@ -649,6 +656,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             timeout_s=args.worker_timeout,
             logger=logger,
         )
+    keep_days = int(getattr(args, "keep_days", DEFAULT_ROTATE_KEEP_DAYS))
     gateway = _build_gateway(
         config=config,
         api=api,
@@ -656,6 +664,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         runner_worker=worker,
         governance_dir=VAR_DIR / "governance" if args.governor else None,
         logger=logger,
+        rotate_keep_days=keep_days,
     )
 
     # ── 启动摘要（**不回显 secret**）──
@@ -688,6 +697,10 @@ def cmd_start(args: argparse.Namespace) -> int:
     )
     logger.info(
         "  结果卡：补耗时/用量（用量取不到就不显示 —— T13-3c）"
+    )
+    logger.info(
+        "  运行账：按大小轮转（去重表 8MB / 审批账 2MB），备份留 %s 天 —— T17a",
+        keep_days,
     )
     remind_minutes = int(getattr(args, "approval_remind_minutes", 0))
     logger.info(
@@ -878,6 +891,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=300.0,
         help="worker 单次跑的超时秒数（--worker 时用）—— 缺省 300",
+    )
+    p_start.add_argument(
+        "--keep-days",
+        type=int,
+        default=DEFAULT_ROTATE_KEEP_DAYS,
+        help=f"运行账（去重表 / 审批账）轮转备份的保留天数 —— 缺省 "
+             f"{DEFAULT_ROTATE_KEEP_DAYS}；0 ⇒ 不删旧备份",
     )
     p_start.add_argument(
         "--approval-remind-minutes",

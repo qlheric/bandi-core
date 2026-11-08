@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -1292,3 +1293,253 @@ def test_read_first_sender_open_id_reads_claimed_owner(tmp_path):
     touch_config.record_first_sender(tmp_path, "ou_claimed", chat_id="oc_1", at="t0")
     assert touch_config.read_first_sender_open_id(tmp_path) == "ou_claimed"
 
+
+# ══════════════ T17a：去重表内存化 + 运行账轮转 ══════════════
+
+
+def _count_dedupe_reads(monkeypatch) -> list[int]:
+    """把 `Path.read_text` 打成计数版（**只数去重表**这个路径）。
+
+    **为什么要数**：内存化的判据就是「**判重时不读盘**」⇒
+    必须**证明**第二次以后 `read_text` 没被调用（口头说没用）。
+    """
+    counter = {"n": 0}
+    original = Path.read_text
+
+    def counted(self, *args, **kwargs):
+        if self.name == "feishu-events.jsonl":
+            counter["n"] += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counted)
+    return counter
+
+
+def test_dedupe_second_lookup_does_not_read_disk(tmp_path, monkeypatch) -> None:
+    """**判据（内存化）**：第一次判重读一次盘，**第二次起不再读盘**。
+
+    原实现每条消息都 `read_text` 整个去重表 ⇒ O(n) 读盘（越跑越慢）。
+    """
+    gw, _api, _runner, _resolver = _make_gateway(tmp_path)
+    counter = _count_dedupe_reads(monkeypatch)
+
+    gw.handle_message(_msg(event_id="evt-a", message_id="om-a"))
+    first = counter["n"]
+    assert first == 1, "首次判重应当读一次盘"
+
+    gw.handle_message(_msg(event_id="evt-b", message_id="om-b"))
+    gw.handle_message(_msg(event_id="evt-c", message_id="om-c"))
+
+    assert counter["n"] == first, (
+        f"内存化后判重不该再读盘（读了 {counter['n'] - first} 次）"
+    )
+
+
+def test_new_key_is_deduped_immediately(tmp_path) -> None:
+    """**判据（内存同步）**：新追加的键**立即**能判重（不必重启进程）。"""
+    gw, _api, runner, _resolver = _make_gateway(tmp_path)
+
+    first = gw.handle_message(_msg(event_id="evt-x", message_id="om-x"))
+    assert first["status"] == "dispatched"
+    assert len(runner.calls) == 1
+
+    again = gw.handle_message(_msg(event_id="evt-x", message_id="om-x"))
+    assert again["status"] == "duplicate"
+    assert len(runner.calls) == 1, "重复消息不许再派单"
+
+
+def test_dedupe_memory_keeps_working_after_rotation(tmp_path) -> None:
+    """**判据（轮转 + 内存）**：轮转后**旧键仍能判重**（本进程内不丢）。
+
+    轮转把旧内容挪进 `.bak` ⇒ 当前文件是空的；
+    但内存集合里旧键还在 ⇒ 重复消息照样被拦下。
+    """
+    config = gateway.GatewayConfig(
+        owner_open_ids=frozenset({"ou_boss"}),
+        dedupe_path=tmp_path / "feishu-events.jsonl",
+    )
+    gw = gateway.Gateway(
+        FakeApi(),
+        runner=FakeRunner(),
+        resolver=FakeResolver(),
+        config=config,
+        dedupe_rotate_max_bytes=200,  # 小阈值 ⇒ 很容易触发轮转
+        rotate_keep_days=7,
+    )
+
+    gw.handle_message(_msg(event_id="evt-rot", message_id="om-rot"))
+    # 再灌一点数据，把文件撑过阈值。
+    for i in range(20):
+        gw.handle_message(_msg(event_id=f"evt-fill-{i}", message_id=f"om-fill-{i}"))
+
+    backups = list(tmp_path.glob("feishu-events.jsonl.*.bak"))
+    assert backups, "文件超阈值 ⇒ 必须产生备份"
+
+    dup = gw.handle_message(_msg(event_id="evt-rot", message_id="om-rot"))
+    assert dup["status"] == "duplicate", "轮转后旧键不许丢（内存集合里还有）"
+
+
+def test_dedupe_file_is_rotated_before_append(tmp_path) -> None:
+    """**判据（轮转）**：去重表超限 ⇒ **追加前**就改名存档。"""
+    config = gateway.GatewayConfig(
+        owner_open_ids=frozenset({"ou_boss"}),
+        dedupe_path=tmp_path / "feishu-events.jsonl",
+    )
+    gw = gateway.Gateway(
+        FakeApi(),
+        runner=FakeRunner(),
+        resolver=FakeResolver(),
+        config=config,
+        dedupe_rotate_max_bytes=10,
+        rotate_keep_days=7,
+    )
+
+    # 第一条：文件**还不存在** ⇒ 不会轮转（只是建了个空文件）。
+    gw.handle_message(_msg(event_id="evt-1", message_id="om-1"))
+    assert list(tmp_path.glob("feishu-events.jsonl.*.bak")) == [], "文件还不存在时不轮转"
+
+    # 第二条：文件已超过 10 字节 ⇒ **追加前**改名存档。
+    gw.handle_message(_msg(event_id="evt-2", message_id="om-2"))
+
+    backups = list(tmp_path.glob("feishu-events.jsonl.*.bak"))
+    assert len(backups) == 1, "超限必须产生且只产生一个备份"
+    assert "event:evt-1" in backups[0].read_text(encoding="utf-8")
+    # 当前文件只剩**这一笔**（轮转后的新文件）。
+    current = (tmp_path / "feishu-events.jsonl").read_text(encoding="utf-8")
+    assert current.count("\n") == 2, "轮转后当前文件只有本次追加的两个键"
+    assert "event:evt-2" in current and "event:evt-1" not in current
+
+
+def test_approval_state_ledger_is_rotated(tmp_path) -> None:
+    """**判据（审批账轮转）**：审批状态账超限 ⇒ 追加前改名存档。"""
+    config = gateway.GatewayConfig(
+        owner_open_ids=frozenset({"ou_boss"}),
+        dedupe_path=tmp_path / "feishu-events.jsonl",
+    )
+    gw = gateway.Gateway(
+        FakeApi(),
+        runner=FakeRunner(),
+        resolver=FakeResolver(),
+        config=config,
+        approval_rotate_max_bytes=10,
+        rotate_keep_days=7,
+    )
+
+    gw._record_approval_pending(
+        card_id=1, item_id="item-1", run_id="run-1", chat_id="oc-1", title="干活"
+    )
+    gw._record_approval_pending(
+        card_id=2, item_id="item-2", run_id="run-2", chat_id="oc-1", title="干活"
+    )
+
+    backups = list(tmp_path.glob("feishu-approvals.jsonl.*.bak"))
+    assert backups, "审批账超限必须轮转"
+    assert "item-1" in backups[0].read_text(encoding="utf-8")
+
+
+def test_dedupe_bad_lines_are_skipped_and_still_deduped(tmp_path) -> None:
+    """**判据（坏行不崩）**：去重表有坏行 ⇒ 跳过它，仍能判重已有键。"""
+    dedupe = tmp_path / "feishu-events.jsonl"
+    dedupe.write_text(
+        "\n".join(
+            [
+                "{not json",
+                '{"key": "event:evt-known"}',
+                "[1, 2, 3]",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    gw, _api, runner, _resolver = _make_gateway(tmp_path)
+
+    dup = gw.handle_message(_msg(event_id="evt-known", message_id="om-other"))
+    assert dup["status"] == "duplicate"
+    assert len(runner.calls) == 0
+
+    fresh = gw.handle_message(_msg(event_id="evt-fresh", message_id="om-fresh"))
+    assert fresh["status"] == "dispatched"
+    assert len(runner.calls) == 1
+
+
+def test_dedupe_ten_thousand_keys_lookup_is_in_memory_and_fast(
+    tmp_path, monkeypatch
+) -> None:
+    """**判据（量级）**：1 万条键 ⇒ 加载后判重**不读盘**，总耗时 **< 100ms**。"""
+    dedupe = tmp_path / "feishu-events.jsonl"
+    dedupe.write_text(
+        "\n".join(f'{{"key": "event:e{i}"}}' for i in range(10_000)),
+        encoding="utf-8",
+    )
+    gw, _api, _runner, _resolver = _make_gateway(tmp_path)
+    counter = _count_dedupe_reads(monkeypatch)
+
+    started = time.perf_counter()
+    seen = gw._seen_keys()
+    for i in range(10_000):
+        assert f"event:e{i}" in seen
+    elapsed = time.perf_counter() - started
+
+    assert len(seen) == 10_000
+    assert counter["n"] == 1, f"加载后判重不该再读盘（读了 {counter['n']} 次）"
+    assert elapsed < 0.1, f"1 万次判重花了 {elapsed * 1000:.1f}ms —— 超过 100ms"
+
+
+def test_dedupe_memory_cache_is_populated_once(tmp_path, monkeypatch) -> None:
+    """**判据（懒加载）**：内存集合**只在第一次**判重时加载。"""
+    gw, _api, _runner, _resolver = _make_gateway(tmp_path)
+    counter = _count_dedupe_reads(monkeypatch)
+
+    assert gw._seen is None, "还没判重 ⇒ 不许预先读盘"
+    gw._seen_keys()
+    assert gw._seen is not None
+    assert counter["n"] == 1
+
+
+def test_reminder_ledger_rotation_is_applied(tmp_path) -> None:
+    """**判据（提醒线程也轮转）**：提醒线程写的审批账**同样超限就轮转**。
+
+    审批状态账是**一个文件** —— 网关写 pending/decided，提醒线程写
+    reminder/expired ⇒ 只给网关加轮转的话，提醒线程那部分**不受控**。
+
+    **怎么测**：网关用**大阈值**（不轮转）写一条 pending ⇒ 账本被撑大；
+    提醒线程用**小阈值** ⇒ 它写 reminder 记录前**自己**轮转。
+    """
+    api = FakeApi()
+    base = 1_000_000.0
+    gw = gateway.Gateway(
+        api,
+        runner=FakeRunner(),
+        resolver=FakeResolver(),
+        config=gateway.GatewayConfig(
+            owner_open_ids=frozenset({"ou_boss"}),
+            dedupe_path=tmp_path / "feishu-events.jsonl",
+        ),
+        now_fn=lambda: base,  # 写入时刻
+        approval_rotate_max_bytes=1024 * 1024,  # 网关这边**不轮转**
+    )
+    gw._record_approval_pending(
+        card_id=1, item_id="item-1", run_id="run-1", chat_id="oc-1", title="干活"
+    )
+    ledger = tmp_path / "feishu-approvals.jsonl"
+    assert ledger.stat().st_size > 10, "先把账撑过 10 字节阈值"
+    assert list(tmp_path.glob("feishu-approvals.jsonl.*.bak")) == [], "网关不该轮转"
+
+    # 提醒线程：阈值 10 字节 ⇒ 写 reminder 记录前**自己**轮转。
+    reminder = gateway.ApprovalReminder(
+        api,
+        data_dir=tmp_path,
+        remind_minutes=1,
+        expire_minutes=0,
+        now_fn=lambda: base + 120,  # 过了提醒阈值
+        state_rotate_max_bytes=10,
+        rotate_keep_days=7,
+    )
+
+    reminded = reminder.scan_once()
+
+    assert len(reminded) == 1, "该提醒一次"
+    backups = list(tmp_path.glob("feishu-approvals.jsonl.*.bak"))
+    assert backups, "提醒线程写的账也必须轮转"
+    assert "item-1" in backups[0].read_text(encoding="utf-8")
+    assert "approval_reminder" in ledger.read_text(encoding="utf-8")

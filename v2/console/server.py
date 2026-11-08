@@ -59,6 +59,8 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -66,7 +68,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 #: 仓根（本文件在 `<仓根>/v2/console/` 下 ⇒ 上两级）。
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -104,6 +106,13 @@ DAILY_MARK = "daily_report.py"
 
 #: 进程探测命令的超时（秒）—— 探测不许把控制台卡住。
 PROBE_TIMEOUT_S = 10.0
+
+#: 进程探测结果的**缓存时长**（秒）—— T17a。
+#:
+#: **为什么**：探测要起一个 PowerShell 进程（**约 10 秒**），
+#: 而页面**每 10 秒**自动刷一次 ⇒ 不缓存的话，一半的请求都在起 PowerShell。
+#: 30 秒 ⇒ 连续 3 次轮询**只探 1 次**，页面还是活的（进程状态 30 秒内不变）。
+PROBE_CACHE_TTL_S = 30.0
 
 #: 账链的路由后缀（**路由名** —— 不是实现级标识符，R2 不管）。
 TRACE_SUFFIX = "audit"
@@ -203,6 +212,80 @@ def probe_processes() -> dict[str, dict[str, Any]]:
     out["gateway"]["detail"] = "在跑" if out["gateway"]["running"] else "没在跑"
     out["daily"]["detail"] = "在跑" if out["daily"]["running"] else "没在跑"
     return out
+
+
+class ProcessProbeCache:
+    """进程探测结果的**短缓存**（T17a）—— 30 秒内复用同一份结果。
+
+    **为什么需要**：探测要起 PowerShell（**约 10 秒**），页面**每 10 秒**轮询一次
+    ⇒ 不缓存 ⇒ 一半请求在起进程，控制台被拖得半死。
+
+    **口径**：
+    * `get()` ⇒ `(结果, 是否命中缓存, 缓存年龄秒)`；
+    * **命中** ⇒ **不起 PowerShell**（`cached=True`）；
+    * **超时/出错** ⇒ **重新探测**（`cached=False`）；
+    * **探测失败也缓存**（结果本身就是「不知道」）⇒ 免得每 10 秒重试打爆本机。
+
+    **时间源可注入**（`now_fn`）⇒ 单测用假时钟，**不真等 30 秒**。
+    """
+
+    def __init__(
+        self,
+        *,
+        ttl_s: float = PROBE_CACHE_TTL_S,
+        now_fn: Callable[[], float] = time.monotonic,
+        probe: Callable[[], dict[str, dict[str, Any]]] | None = None,
+    ) -> None:
+        self._ttl_s = float(ttl_s)
+        self._now = now_fn
+        # `None` ⇒ 用模块级 `probe_processes`（**调用时才找** ⇒ 单测 monkeypatch 有效）。
+        self._probe = probe
+        self._lock = threading.Lock()
+        # 缓存项 = `(结果, 探测时刻)`。
+        self._entry: tuple[dict[str, dict[str, Any]], float] | None = None
+
+    @property
+    def ttl_s(self) -> float:
+        """缓存时长（秒）。"""
+        return self._ttl_s
+
+    def _run_probe(self) -> dict[str, dict[str, Any]]:
+        """真的探一次（**探测函数在调用时才解析** ⇒ 便于 monkeypatch）。"""
+        probe = self._probe if self._probe is not None else probe_processes
+        try:
+            result = probe()
+        except Exception:  # noqa: BLE001 - 探测崩了 ⇒ 当「不知道」，不许带崩控制台
+            return {
+                "gateway": {"running": None, "detail": "探测不可用：内部异常"},
+                "daily": {"running": None, "detail": "探测不可用：内部异常"},
+            }
+        return result if isinstance(result, dict) else {}
+
+    def get(self) -> tuple[dict[str, dict[str, Any]], bool, float]:
+        """拿一份探测结果 ⇒ `(结果, 是否命中缓存, 缓存年龄秒)`。
+
+        * 命中（年龄 `< ttl_s`）⇒ **不起 PowerShell**；
+        * 没命中 ⇒ 探一次并**记进缓存**（**失败也缓存** ⇒ 不反复打爆本机）。
+        """
+        now = float(self._now())
+        with self._lock:
+            entry = self._entry
+            if entry is not None:
+                payload, at = entry
+                age = now - at
+                if 0 <= age < self._ttl_s:
+                    return dict(payload), True, age
+
+        # 探测在锁**外**做（慢）⇒ 别把并发请求全堵在这儿。
+        payload = self._run_probe()
+        with self._lock:
+            self._entry = (dict(payload), float(self._now()))
+        return dict(payload), False, 0.0
+
+    def clear(self) -> None:
+        """丢掉缓存（下次 `get()` 重新探测）—— 测试用。"""
+        with self._lock:
+            self._entry = None
 
 
 # ═══════════════════════════ chain 日志派生 ═══════════════════════════
@@ -322,6 +405,21 @@ class ConsoleApp:
     index_html: Path = field(default_factory=lambda: INDEX_HTML)
     client: Any = None
     m1_timeout_s: float = 5.0
+    #: 进程探测的**短缓存**（T17a）—— `None` ⇒ 现造一个 30 秒的。
+    probe_cache: Any = None
+    #: 探测缓存的时长（秒）—— 可注入（单测用小值）。
+    probe_cache_ttl_s: float = PROBE_CACHE_TTL_S
+    #: 探测缓存的**时间源**（可注入 ⇒ 单测不用真等）。
+    probe_cache_now_fn: Callable[[], float] = time.monotonic
+
+    def get_probe_cache(self) -> ProcessProbeCache:
+        """拿进程探测缓存（**没有就现造一个** ⇒ 依赖都从这里进，好测）。"""
+        if self.probe_cache is None:
+            self.probe_cache = ProcessProbeCache(
+                ttl_s=self.probe_cache_ttl_s,
+                now_fn=self.probe_cache_now_fn,
+            )
+        return self.probe_cache
 
     def get_client(self) -> Any:
         """拿 M1 客户端（**没注入就现造一个真 HTTP 的**）。
@@ -438,12 +536,19 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     # ── 各路由的具体行为 ──────────────────────────────────────────
 
     def _serve_health(self) -> None:
-        """`GET /api/health` —— 三条常驻健康。"""
+        """`GET /api/health` —— 三条常驻健康。
+
+        **T17a**：进程探测走 **30 秒缓存** ⇒ 命中时**不起 PowerShell**。
+        响应里带 `cached`（这次是不是复用的缓存）与 `age_s`（缓存有多旧）。
+        """
         payload: dict[str, Any] = {
             "m1": self._probe_m1(),
             "ts": datetime.now().isoformat(timespec="seconds"),
         }
-        payload.update(probe_processes())
+        probes, cached, age_s = self.app.get_probe_cache().get()
+        payload.update(probes)
+        payload["cached"] = bool(cached)
+        payload["age_s"] = round(float(age_s), 3)
         self._send_json(200, payload)
 
     def _probe_m1(self) -> dict[str, Any]:
