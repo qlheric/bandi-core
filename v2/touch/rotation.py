@@ -42,6 +42,15 @@
 **日期过滤口径与清理口径一致**（同 `prune_old_backups`）：
 日期 `< 今天 - keep_days` 的备份**既不读也不留**；`keep_days <= 0` ⇒
 **不做日期过滤**（与「关闭清理」对齐 ⇒ 不误丢）。
+
+## 读侧（T17c / TASK-051）：**轮转了也判得重**（`.bak` 启动加载）
+
+去重表存在的**唯一理由**就是「同一件事不许派两次单」。
+轮转把旧键挪进了 `.bak` ⇒ 只读当前文件的网关**重启后会忘掉旧键**
+⇒ 同一事件重投**可能多派一次单**（脑侧复核 TASK-047 时发现的真口子）。
+
+本模块因此再提供 `read_jsonl_with_backups`：**当前文件 + 窗口内的备份**一起读，
+并按**去重键**合并（**后写覆盖前写**）⇒ 网关启动时一次加载就**不丢旧键**。
 """
 
 from __future__ import annotations
@@ -51,6 +60,7 @@ import logging
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -346,3 +356,122 @@ def read_fact_log_lines(
         # **一个都读不出来** ⇒ 故障（不是「空」）⇒ 交给调用方兜底。
         raise FactLogUnavailable(f"读不到事实日志：{target}")
     return rows
+
+
+# ─── 读侧（T17c / TASK-051）：跨备份合并（`.bak` 启动加载）─────────────────
+
+#: 「这条记录没有去重键」的**哨兵**（配一个自增序号 ⇒ 每条都独立，不被合并）。
+_NO_KEY = object()
+
+
+def _default_key_fn(record: dict[str, Any]) -> Any:
+    """默认的去重键 —— `record["key"]`（**没有就是没有** ⇒ 不合并）。"""
+    return record.get("key")
+
+
+def _merge_by_key(
+    rows: list[dict[str, Any]],
+    key_fn: Callable[[dict[str, Any]], Any],
+) -> list[dict[str, Any]]:
+    """按去重键合并记录（**后写覆盖前写** ⇒ 同 key 只留最新一条）。
+
+    * 有键的记录 ⇒ 同键**只留最后那条**（保留它第一次出现的位置）；
+    * **没有键**的记录 ⇒ **各自独立**（不许被合并掉 ⇒ 不丢记录）；
+    * 键**不可哈希** ⇒ 当成没键（不许因为一条坏记录把整份账读崩）。
+    """
+    merged: dict[Any, dict[str, Any]] = {}
+    anonymous = 0
+    for record in rows:
+        try:
+            key = key_fn(record)
+        except Exception:  # noqa: BLE001 - 自定义 key_fn 抛异常也不许崩
+            key = None
+        if key is None or (isinstance(key, str) and not key):
+            key = (_NO_KEY, anonymous)
+            anonymous += 1
+        try:
+            merged[key] = record
+        except TypeError:
+            # 键不可哈希 ⇒ 当成匿名记录（不许因此丢掉一条）。
+            merged[(_NO_KEY, anonymous)] = record
+            anonymous += 1
+    return list(merged.values())
+
+
+def read_jsonl_with_backups(
+    path: Path,
+    *,
+    keep_days: int = DEFAULT_KEEP_DAYS,
+    now: float | None = None,
+    key_fn: Callable[[dict[str, Any]], Any] | None = None,
+) -> list[dict[str, Any]]:
+    """读 JSONL（**当前文件 + 窗口内的轮转备份**）⇒ **按去重键合并**的记录。
+
+    **为什么要它（T17c / TASK-051）**：轮转把旧键挪进了 `.bak` ⇒
+    只读当前文件的网关**重启后会忘掉旧键** ⇒ 同一事件重投**可能多派一次单**。
+    去重表存在的唯一理由就是防这个 ⇒ **启动时必须把 `.bak` 也读进来**。
+
+    **拼装顺序**：备份按 `(日期, 序号)` **旧→新**，**当前文件排最后**（最新）
+    ⇒ 合并时**后写覆盖前写**（当前文件里的键赢）。
+
+    **日期过滤**：备份日期 `< 今天 - keep_days` 的**不读**
+    （与 `prune_old_backups` 的清理口径**一致**）；
+    `keep_days <= 0` ⇒ **不做日期过滤**（与「关闭清理」对齐 ⇒ 不误丢）。
+
+    **坏行跳过**（一行脏数据不该让整份历史读不出来）。
+
+    :param path: 账本路径（**不存在 ⇒ 返回空列表**，不是错误）。
+    :param keep_days: 备份保留天数（**读窗口**）。
+    :param now: 当前时间（epoch 秒）—— **可注入** ⇒ 测得到；不给 ⇒ 用本机时间。
+    :param key_fn: 去重键的取法（缺省 `record.get("key")`）。
+        **没有键的记录各自独立**（不会被合并掉）。
+    :raises FactLogUnavailable: 文件**在**，但**一个都读不出来**（⇒ 故障，
+        不是「空」）。**文件不存在不算故障**（还没写过 ⇒ 空列表）。
+    """
+    target = Path(path)
+    stamp = time.time() if now is None else float(now)
+    cutoff: Any = None
+    if keep_days > 0:
+        cutoff = datetime.fromtimestamp(stamp).date() - timedelta(days=int(keep_days))
+
+    # ── 备份：窗口内的，按 (日期, 序号) 旧→新 ──────────────────────────
+    backups: list[tuple[tuple[str, int], Path]] = []
+    for backup in _existing_backups(target):
+        day = _backup_date(backup)
+        if day is None:
+            continue
+        parsed = _parse_day(day)
+        if parsed is None:
+            continue
+        if cutoff is not None and parsed.date() < cutoff:
+            continue  # 超出读窗口 ⇒ 不读
+        backups.append((_backup_sort_key(backup), backup))
+    backups.sort(key=lambda item: item[0])
+
+    rows: list[dict[str, Any]] = []
+    failed = 0
+    read_ok = 0
+    for _key, backup in backups:
+        try:
+            rows.extend(_read_one(backup))
+        except OSError as exc:
+            failed += 1
+            LOGGER.warning("读不到备份（跳过）：%s（%s）", backup.name, exc)
+            continue
+        read_ok += 1
+
+    # ── 当前文件（最新 ⇒ 排最后）──────────────────────────────────────
+    if target.exists():
+        try:
+            rows.extend(_read_one(target))
+            read_ok += 1
+        except OSError as exc:
+            failed += 1
+            LOGGER.warning("读不到账本（跳过）：%s（%s）", target.name, exc)
+
+    if failed and not read_ok:
+        # **一个都读不出来** ⇒ 故障（不是「空」）⇒ 交给调用方兜底。
+        raise FactLogUnavailable(f"读不到账本：{target}")
+
+    resolver = key_fn if key_fn is not None else _default_key_fn
+    return _merge_by_key(rows, resolver)
