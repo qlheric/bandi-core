@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import ast
 import json
+import subprocess
+import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -1543,3 +1546,186 @@ def test_reminder_ledger_rotation_is_applied(tmp_path) -> None:
     assert backups, "提醒线程写的账也必须轮转"
     assert "item-1" in backups[0].read_text(encoding="utf-8")
     assert "approval_reminder" in ledger.read_text(encoding="utf-8")
+
+
+# ══════════════ T17c（TASK-051）：`.bak` 启动加载 + 轮转阈值可配 ══════════════
+
+#: 一个**固定**的墙钟（2026-11-08 12:00:00 **本地时间**）⇒ 读窗口可预测。
+BAK_NOW = datetime(2026, 11, 8, 12, 0, 0).timestamp()
+
+
+def _bak_gateway(tmp_path: Path, **kwargs):
+    """造一个**测试用**网关（去重表与审批账都落在 `tmp_path` 里）。"""
+    config = gateway.GatewayConfig(
+        owner_open_ids=frozenset({"ou_boss"}),
+        dedupe_path=tmp_path / "feishu-events.jsonl",
+        data_dir=tmp_path,
+    )
+    kwargs.setdefault("now_fn", lambda: BAK_NOW)
+    return gateway.Gateway(
+        FakeApi(),
+        runner=FakeRunner(),
+        resolver=FakeResolver(),
+        config=config,
+        **kwargs,
+    )
+
+
+def test_old_key_is_deduped_in_a_new_gateway_instance(tmp_path: Path) -> None:
+    """**判据 1（核心口子）**：轮转后 **新 `Gateway` 实例** ⇒ 旧键**仍判重命中**。
+
+    **这是 T17c 的存在理由**：去重表轮转后，旧键躺在 `.bak` 里。
+    老口径只读当前文件 ⇒ **进程重启后旧键被忘掉** ⇒ 同一事件重投
+    **会多派一次单**（去重表存在的唯一理由被架空）。
+
+    **模拟重启**：造**第二个** `Gateway` 实例（它的内存集合是空的
+    ⇒ 只能靠**读盘**拿到旧键）。
+    """
+    gw1 = _bak_gateway(tmp_path, dedupe_max_bytes=200, keep_days=7)
+    gw1.handle_message(_msg(event_id="evt-rot", message_id="om-rot"))
+    # 再灌一点数据，把去重表撑过阈值 ⇒ 触发轮转。
+    for i in range(20):
+        gw1.handle_message(_msg(event_id=f"evt-fill-{i}", message_id=f"om-fill-{i}"))
+
+    backups = list(tmp_path.glob("feishu-events.jsonl.*.bak"))
+    assert backups, "文件超阈值 ⇒ 必须产生备份（否则本用例没测到东西）"
+    assert "event:evt-rot" in backups[0].read_text(encoding="utf-8"), (
+        "旧键必须被挪进 .bak（否则轮转没生效）"
+    )
+
+    # ── **新进程**：第二个网关实例（内存里什么都没）──
+    gw2 = _bak_gateway(tmp_path, dedupe_max_bytes=200, keep_days=7)
+    again = gw2.handle_message(_msg(event_id="evt-rot", message_id="om-rot"))
+
+    assert again["status"] == "duplicate", (
+        "重启后旧键必须仍然判重（.bak 里的键也要加载）"
+    )
+    assert len(gw2._runner.calls) == 0, "判重命中 ⇒ 不许再派单"
+
+
+def test_backup_and_current_keys_are_both_deduped(tmp_path: Path) -> None:
+    """**判据 2**：`.bak` 里的旧键 **+** 当前文件里的新键 ⇒ **都**判重命中。"""
+    gw = _bak_gateway(tmp_path, dedupe_max_bytes=10_000_000, keep_days=7)
+    gw.handle_message(_msg(event_id="evt-cur", message_id="om-cur"))
+
+    # 手工造一个「轮转过的旧键」在 `.bak` 里。
+    backup = tmp_path / "feishu-events.jsonl.2026-11-07.1.bak"
+    backup.write_text('{"key": "event:evt-old"}\n', encoding="utf-8")
+
+    gw2 = _bak_gateway(tmp_path, dedupe_max_bytes=10_000_000, keep_days=7)
+
+    old = gw2.handle_message(_msg(event_id="evt-old", message_id="om-old"))
+    assert old["status"] == "duplicate", ".bak 里的旧键必须判重命中"
+    cur = gw2.handle_message(_msg(event_id="evt-cur", message_id="om-cur"))
+    assert cur["status"] == "duplicate", "当前文件里的键也必须判重命中"
+
+
+def test_backup_outside_keep_days_window_is_not_deduped(tmp_path: Path) -> None:
+    """**判据 3（读窗口）**：超出 `keep_days` 的备份 ⇒ **不参与**判重。
+
+    窗口与**清理**窗口同口径 ⇒ 读到的与留下的同口径（不误读已删的东西）。
+    """
+    backup = tmp_path / "feishu-events.jsonl.2020-01-01.1.bak"
+    backup.write_text('{"key": "event:evt-ancient"}\n', encoding="utf-8")
+
+    gw = _bak_gateway(tmp_path, keep_days=7)
+
+    result = gw.handle_message(_msg(event_id="evt-ancient", message_id="om-ancient"))
+    assert result["status"] == "dispatched", (
+        "超出保留窗口的旧键不该参与判重（它已经被清理了）"
+    )
+
+
+def test_new_rotation_parameter_names_are_effective(tmp_path: Path) -> None:
+    """**判据 4（新名）**：`keep_days` / `dedupe_max_bytes` / `approval_max_bytes` 生效。"""
+    gw = _bak_gateway(
+        tmp_path,
+        keep_days=3,
+        dedupe_max_bytes=123,
+        approval_max_bytes=456,
+    )
+
+    assert gw._keep_days == 3
+    assert gw._dedupe_max_bytes == 123
+    assert gw._approval_max_bytes == 456
+
+
+def test_legacy_rotation_parameter_names_still_work(tmp_path: Path) -> None:
+    """**判据 5（旧名兼容）**：T17a 的参数名 **仍生效**（不许打断既有调用方）。"""
+    gw = _bak_gateway(
+        tmp_path,
+        rotate_keep_days=9,
+        dedupe_rotate_max_bytes=111,
+        approval_rotate_max_bytes=222,
+    )
+
+    assert gw._keep_days == 9
+    assert gw._dedupe_max_bytes == 111
+    assert gw._approval_max_bytes == 222
+
+
+def test_default_rotation_parameters_are_unchanged(tmp_path: Path) -> None:
+    """**判据 6（缺省不变）**：不传参数 ⇒ 仍是 **7 天 / 8MB / 2MB**。"""
+    gw = _bak_gateway(tmp_path)
+
+    assert gw._keep_days == 7
+    assert gw._dedupe_max_bytes == 8 * 1024 * 1024
+    assert gw._approval_max_bytes == 2 * 1024 * 1024
+
+
+def test_pending_scan_reads_across_backups(tmp_path: Path) -> None:
+    """**判据 7（审批账）**：轮转过的「还在等拍板」的记录 ⇒ **不漏提醒**。
+
+    审批账的记录**没有 `key` 字段** ⇒ 跨备份读取时**一条都不许被合并掉**
+    （合并掉 ⇒ 少读一条 ⇒ 漏提醒）。
+    """
+    ledger = tmp_path / "feishu-approvals.jsonl"
+    backup = tmp_path / "feishu-approvals.jsonl.2026-11-07.1.bak"
+    backup.write_text(
+        '{"kind": "approval_pending", "card_id": 1, "item_id": "item-1", '
+        '"chat_id": "oc-1", "title": "干活", "status": "pending", '
+        f'"created_epoch": {BAK_NOW}}}\n',
+        encoding="utf-8",
+    )
+    ledger.write_text(
+        '{"kind": "approval_pending", "card_id": 2, "item_id": "item-2", '
+        '"chat_id": "oc-1", "title": "干活", "status": "pending", '
+        f'"created_epoch": {BAK_NOW}}}\n',
+        encoding="utf-8",
+    )
+
+    api = FakeApi()
+    reminder = gateway.ApprovalReminder(
+        api,
+        data_dir=tmp_path,
+        remind_minutes=1,
+        expire_minutes=0,
+        now_fn=lambda: BAK_NOW + 120,
+        rotate_keep_days=7,
+    )
+
+    reminded = reminder.scan_once()
+
+    assert len(reminded) == 2, (
+        "轮转过的 pending 也要提醒（漏了就等于审批卡永远没人管）"
+        f"—— 实际 {len(reminded)} 条"
+    )
+    assert len(api.cards) == 2
+
+
+def test_cli_start_help_has_the_three_new_parameters() -> None:
+    """**判据 8（CLI）**：`start --help` 含 `--keep-days` / `--dedupe-max-mb`
+    / `--approval-max-mb` 三个开关。"""
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    script = repo_root / "scripts" / "feishu_gateway.py"
+
+    proc = subprocess.run(
+        [sys.executable, str(script), "start", "--help"],
+        cwd=str(repo_root),
+        capture_output=True,
+    )
+
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")[-600:]
+    out = proc.stdout.decode("utf-8", errors="replace")
+    for flag in ("--keep-days", "--dedupe-max-mb", "--approval-max-mb"):
+        assert flag in out, f"{flag} 必须出现在 start --help 里"

@@ -113,6 +113,12 @@ DEFAULT_APPROVAL_REMIND_MINUTES = 15
 #: 运行账（去重表 / 审批账）轮转备份的**缺省保留天数**（T17a）。
 DEFAULT_ROTATE_KEEP_DAYS = 7
 
+#: 去重表的**缺省轮转阈值（MB）**（T17c 起 CLI 可配）。
+DEFAULT_DEDUPE_MAX_MB = 8
+
+#: 审批状态账的**缺省轮转阈值（MB）**（T17c 起 CLI 可配）。
+DEFAULT_APPROVAL_MAX_MB = 2
+
 #: 被替换掉的 stdout/stderr 包装器 —— **全局持有**，不许让它被 GC
 #: （`TextIOWrapper` 被回收时会**关掉底层 buffer** ⇒ pytest 的捕获临时文件
 #: 会因此提前关闭 ⇒ 后续写入报 "I/O operation on closed file"）。
@@ -382,6 +388,8 @@ def _build_gateway(
     governance_dir: Path | None = None,
     logger: logging.Logger | None = None,
     rotate_keep_days: int = DEFAULT_ROTATE_KEEP_DAYS,
+    dedupe_max_bytes: int = DEFAULT_DEDUPE_MAX_MB * 1024 * 1024,
+    approval_max_bytes: int = DEFAULT_APPROVAL_MAX_MB * 1024 * 1024,
 ) -> Any:
     """把 `Gateway` 的三个注入点接到**真实现**上。
 
@@ -391,7 +399,9 @@ def _build_gateway(
       不许猜一个 run_id 去续跑）；
     * `m1_client` —— **T13-3c**：注入 M1 客户端 ⇒ 结果卡能 best-effort
       取 `budget.used_tokens`（**取不到就不显示，绝不造数**）。
-    * `rotate_keep_days` —— **T17a**：运行账轮转备份的保留天数。
+    * `rotate_keep_days` —— **T17a**：运行账轮转备份的保留天数
+      （**T17c**：同时是 `.bak` 的读窗口 ⇒ 留几天就读几天的备份）。
+    * `dedupe_max_bytes` / `approval_max_bytes` —— **T17c**：轮转阈值（字节）。
     """
     _ensure_repo_on_path()
     from v2.approval.context import ContextStore
@@ -512,7 +522,10 @@ def _build_gateway(
         # T13-3c：注入 M1 客户端 ⇒ 结果卡能 best-effort 取 tokens。
         m1_client=client,
         # T17a：运行账轮转（去重表 / 审批账超限就改名存档）。
-        rotate_keep_days=rotate_keep_days,
+        # T17c：阈值与保留天数**可配**（CLI 开关）。
+        keep_days=int(rotate_keep_days),
+        dedupe_max_bytes=int(dedupe_max_bytes),
+        approval_max_bytes=int(approval_max_bytes),
     )
 
 
@@ -612,11 +625,14 @@ def _build_reminder(
     data_dir: Path,
     remind_minutes: int,
     logger: logging.Logger | None = None,
+    rotate_keep_days: int = DEFAULT_ROTATE_KEEP_DAYS,
 ) -> Any:
     """造**审批卡超时提醒器**（T13-3c §1.2）。
 
     * 阈值 `0` ⇒ **关闭**（不提醒）⇒ 返回 `None`；
     * 线程是 **daemon** ⇒ 随网关进程退出（不许挂住网关）。
+    * `rotate_keep_days` —— **T17c**：审批账备份的保留天数
+      （**同时是 pending 扫描的读窗口** ⇒ 轮转过的卡**不会漏提醒**）。
     """
     _ensure_repo_on_path()
     from v2.touch.gateway import ApprovalReminder
@@ -628,6 +644,7 @@ def _build_reminder(
         data_dir=Path(data_dir),
         remind_minutes=int(remind_minutes),
         logger=logger,
+        rotate_keep_days=int(rotate_keep_days),
     )
 
 
@@ -657,6 +674,8 @@ def cmd_start(args: argparse.Namespace) -> int:
             logger=logger,
         )
     keep_days = int(getattr(args, "keep_days", DEFAULT_ROTATE_KEEP_DAYS))
+    dedupe_max_mb = int(getattr(args, "dedupe_max_mb", DEFAULT_DEDUPE_MAX_MB))
+    approval_max_mb = int(getattr(args, "approval_max_mb", DEFAULT_APPROVAL_MAX_MB))
     gateway = _build_gateway(
         config=config,
         api=api,
@@ -665,6 +684,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         governance_dir=VAR_DIR / "governance" if args.governor else None,
         logger=logger,
         rotate_keep_days=keep_days,
+        dedupe_max_bytes=dedupe_max_mb * 1024 * 1024,
+        approval_max_bytes=approval_max_mb * 1024 * 1024,
     )
 
     # ── 启动摘要（**不回显 secret**）──
@@ -699,8 +720,16 @@ def cmd_start(args: argparse.Namespace) -> int:
         "  结果卡：补耗时/用量（用量取不到就不显示 —— T13-3c）"
     )
     logger.info(
-        "  运行账：按大小轮转（去重表 8MB / 审批账 2MB），备份留 %s 天 —— T17a",
+        "  运行账 · 备份保留：%s 天（.bak 读窗口同口径 ⇒ 重启后旧键仍判重 —— T17c）",
         keep_days,
+    )
+    logger.info(
+        "  运行账 · 去重表轮转阈值：%s MB（超限就改名存档 —— T17c）",
+        dedupe_max_mb,
+    )
+    logger.info(
+        "  运行账 · 审批账轮转阈值：%s MB（超限就改名存档 —— T17c）",
+        approval_max_mb,
     )
     remind_minutes = int(getattr(args, "approval_remind_minutes", 0))
     logger.info(
@@ -718,6 +747,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         data_dir=config.data_dir,
         remind_minutes=remind_minutes,
         logger=logger,
+        rotate_keep_days=keep_days,
     )
     if reminder is not None and reminder.start():
         logger.info("  审批提醒线程：已起（每 60s 扫一次）")
@@ -898,6 +928,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ROTATE_KEEP_DAYS,
         help=f"运行账（去重表 / 审批账）轮转备份的保留天数 —— 缺省 "
              f"{DEFAULT_ROTATE_KEEP_DAYS}；0 ⇒ 不删旧备份",
+    )
+    p_start.add_argument(
+        "--dedupe-max-mb",
+        type=int,
+        default=DEFAULT_DEDUPE_MAX_MB,
+        help=f"去重表轮转阈值（MB）—— 缺省 {DEFAULT_DEDUPE_MAX_MB}（8MB）；"
+             "0 ⇒ 不轮转",
+    )
+    p_start.add_argument(
+        "--approval-max-mb",
+        type=int,
+        default=DEFAULT_APPROVAL_MAX_MB,
+        help=f"审批状态账轮转阈值（MB）—— 缺省 {DEFAULT_APPROVAL_MAX_MB}（2MB）；"
+             "0 ⇒ 不轮转",
     )
     p_start.add_argument(
         "--approval-remind-minutes",

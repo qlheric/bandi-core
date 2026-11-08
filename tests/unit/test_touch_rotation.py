@@ -252,3 +252,194 @@ def test_rotation_is_fast_enough_for_10k_lines(tmp_path: Path) -> None:
     elapsed = time.perf_counter() - started
 
     assert elapsed < 1.0, f"轮转 1 万行花了 {elapsed:.3f}s —— 太慢"
+
+
+# ══════════════ T17c（TASK-051）：跨备份合并（`.bak` 启动加载）══════════════
+
+
+def _write_jsonl(path: Path, records: list[dict]) -> Path:
+    """写一个 JSONL 文件（**一行一个对象**）。"""
+    import json as _json
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "\n".join(_json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_read_jsonl_with_backups_merges_across_backup_and_current(
+    tmp_path: Path,
+) -> None:
+    """**判据 1（跨备份合并）**：`.bak` 里的键 **+** 当前文件里的键 ⇒ 都在。"""
+    target = tmp_path / "feishu-events.jsonl"
+    _write_jsonl(
+        tmp_path / "feishu-events.jsonl.2026-11-07.1.bak",
+        [{"key": "event:old"}, {"key": "event:mid"}],
+    )
+    _write_jsonl(target, [{"key": "event:new"}])
+
+    rows = rotation.read_jsonl_with_backups(target, keep_days=7, now=FIXED_NOW)
+
+    keys = {r.get("key") for r in rows}
+    assert keys == {"event:old", "event:mid", "event:new"}, rows
+
+
+def test_read_jsonl_with_backups_ignores_backups_outside_window(
+    tmp_path: Path,
+) -> None:
+    """**判据 2（窗口过滤）**：超出 `keep_days` 的备份 **不读**。"""
+    target = tmp_path / "feishu-events.jsonl"
+    _write_jsonl(
+        tmp_path / "feishu-events.jsonl.2026-01-01.1.bak",
+        [{"key": "event:ancient"}],
+    )
+    _write_jsonl(target, [{"key": "event:fresh"}])
+
+    rows = rotation.read_jsonl_with_backups(target, keep_days=7, now=FIXED_NOW)
+
+    keys = {r.get("key") for r in rows}
+    assert keys == {"event:fresh"}, rows
+
+
+def test_read_jsonl_with_backups_keep_days_zero_reads_everything(
+    tmp_path: Path,
+) -> None:
+    """**判据 3（`keep_days=0`）**：**不做日期过滤**（与「关闭清理」对齐）。"""
+    target = tmp_path / "feishu-events.jsonl"
+    _write_jsonl(
+        tmp_path / "feishu-events.jsonl.2020-01-01.1.bak",
+        [{"key": "event:ancient"}],
+    )
+
+    rows = rotation.read_jsonl_with_backups(target, keep_days=0, now=FIXED_NOW)
+
+    keys = {r.get("key") for r in rows}
+    assert keys == {"event:ancient"}, rows
+
+
+def test_read_jsonl_with_backups_skips_bad_lines(tmp_path: Path) -> None:
+    """**判据 4（坏行）**：坏行 **跳过**，其它键照样读得到。"""
+    target = tmp_path / "feishu-events.jsonl"
+    (tmp_path / "feishu-events.jsonl.2026-11-07.1.bak").write_text(
+        "{not json\n" + '{"key": "event:good"}\n',
+        encoding="utf-8",
+    )
+    target.write_text(
+        "[1, 2, 3]\n" + '{"key": "event:good2"}\n' + "\n",
+        encoding="utf-8",
+    )
+
+    rows = rotation.read_jsonl_with_backups(target, keep_days=7, now=FIXED_NOW)
+
+    keys = {r.get("key") for r in rows}
+    assert keys == {"event:good", "event:good2"}, rows
+
+
+def test_read_jsonl_with_backups_same_key_later_wins(tmp_path: Path) -> None:
+    """**判据 5（同 key 后者胜）**：同键 **只留最新一条**（当前文件里的赢）。"""
+    target = tmp_path / "feishu-events.jsonl"
+    _write_jsonl(
+        tmp_path / "feishu-events.jsonl.2026-11-07.1.bak",
+        [{"key": "event:dup", "at": "old"}],
+    )
+    _write_jsonl(target, [{"key": "event:dup", "at": "new"}])
+
+    rows = rotation.read_jsonl_with_backups(target, keep_days=7, now=FIXED_NOW)
+
+    same = [r for r in rows if r.get("key") == "event:dup"]
+    assert len(same) == 1, f"同键只该留一条，实际 {len(same)} 条"
+    assert same[0].get("at") == "new", "后写的（当前文件里的）必须赢"
+
+
+def test_read_jsonl_with_backups_missing_file_returns_empty(
+    tmp_path: Path,
+) -> None:
+    """**判据 6（文件不存在）**：返回 **空列表**（不是错误，不是崩溃）。"""
+    rows = rotation.read_jsonl_with_backups(
+        tmp_path / "根本没有.jsonl", keep_days=7, now=FIXED_NOW
+    )
+    assert rows == []
+
+
+def test_read_jsonl_with_backups_custom_key_fn(tmp_path: Path) -> None:
+    """**判据 7（自定义 `key_fn`）**：按给定的取键方式合并。"""
+    target = tmp_path / "feishu-events.jsonl"
+    _write_jsonl(
+        tmp_path / "feishu-events.jsonl.2026-11-07.1.bak",
+        [{"id": "a"}, {"id": "b"}],
+    )
+    _write_jsonl(target, [{"id": "b"}, {"id": "c"}])
+
+    rows = rotation.read_jsonl_with_backups(
+        target, keep_days=7, now=FIXED_NOW, key_fn=lambda r: r.get("id")
+    )
+
+    ids = [r.get("id") for r in rows]
+    assert sorted(ids) == ["a", "b", "c"], rows
+    dup = [r for r in rows if r.get("id") == "b"]
+    assert len(dup) == 1, "同 id 只留一条"
+
+
+def test_read_jsonl_with_backups_records_without_key_are_not_merged(
+    tmp_path: Path,
+) -> None:
+    """**判据 8（没键的记录）**：**各自独立**（一条都不许被合并掉）。
+
+    审批状态账的记录**没有 `key` 字段** ⇒ 若被合并 ⇒ 少读一条 ⇒ 漏提醒。
+    """
+    target = tmp_path / "feishu-approvals.jsonl"
+    _write_jsonl(
+        tmp_path / "feishu-approvals.jsonl.2026-11-07.1.bak",
+        [{"kind": "approval_pending", "card_id": 1}],
+    )
+    _write_jsonl(
+        target,
+        [
+            {"kind": "approval_pending", "card_id": 2},
+            {"kind": "approval_decided", "card_id": 3},
+        ],
+    )
+
+    rows = rotation.read_jsonl_with_backups(target, keep_days=7, now=FIXED_NOW)
+
+    assert len(rows) == 3, f"没键的记录不许被合并，实际只剩 {len(rows)} 条"
+
+
+def test_read_jsonl_with_backups_raises_when_nothing_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**判据 9（故障 ≠ 空）**：账本在、但**一个都读不出来** ⇒ 抛异常。"""
+    target = tmp_path / "feishu-events.jsonl"
+    target.write_text('{"key": "event:x"}\n', encoding="utf-8")
+
+    original = Path.read_text
+
+    def boom(self, *args, **kwargs):
+        if self.name == "feishu-events.jsonl":
+            raise OSError("读不出来")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", boom)
+
+    with pytest.raises(rotation.FactLogUnavailable):
+        rotation.read_jsonl_with_backups(target, keep_days=7, now=FIXED_NOW)
+
+
+def test_read_jsonl_with_backups_orders_old_to_new(tmp_path: Path) -> None:
+    """**判据 10（顺序）**：备份 **旧→新**，当前文件 **最后** ⇒ 后写覆盖前写。"""
+    target = tmp_path / "feishu-events.jsonl"
+    _write_jsonl(
+        tmp_path / "feishu-events.jsonl.2026-11-06.1.bak",
+        [{"key": "event:a"}],
+    )
+    _write_jsonl(
+        tmp_path / "feishu-events.jsonl.2026-11-07.1.bak",
+        [{"key": "event:b"}],
+    )
+    _write_jsonl(target, [{"key": "event:c"}])
+
+    rows = rotation.read_jsonl_with_backups(target, keep_days=7, now=FIXED_NOW)
+
+    assert [r.get("key") for r in rows] == ["event:a", "event:b", "event:c"], rows

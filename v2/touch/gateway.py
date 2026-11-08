@@ -121,6 +121,25 @@
    `var/feishu-approvals.jsonl` 里 `pending` 且**创建超过阈值**的卡 ⇒ 发一张
    **无按钮**的提醒卡 ⇒ 记 `reminded_at`（**每张卡最多提醒 1 次**）。
    已 approved / rejected / expired 的**不提醒**；线程崩了**不许拖垮网关**。
+
+**T17c（TASK-051）的小改：`.bak` 启动加载（封掉「重启后重复派单」的口子）**
+
+去重表存在的**唯一理由**就是「同一件事不许派两次单」。
+T17a 加了轮转 ⇒ 旧键被挪进 `.bak` ⇒ **只读当前文件的网关重启后会忘掉旧键**
+⇒ 同一事件重投**可能多派一次单**（脑侧复核 TASK-047 时发现的真口子）。
+
+现在：
+
+1. `_seen_keys()` **第一次**加载时走 `rotation.read_jsonl_with_backups`
+   ⇒ **当前文件 + 窗口内的 `.bak`** 一起读（坏行跳过，坏行不影响其它键）；
+2. 审批提醒的「pending 扫描」**同样跨备份**读
+   ⇒ 轮转过的「还在等拍板」的卡**不会漏提醒**；
+3. 轮转阈值与保留天数**可配**（构造参数 + CLI 开关）：
+   `keep_days`（默认 7）/ `dedupe_max_bytes`（默认 8MB）/
+   `approval_max_bytes`（默认 2MB）。
+
+**去重/审批语义一个字没改** —— 只是「读哪儿」从「只读当前文件」变成
+「当前文件 + 窗口内的备份」。
 """
 
 from __future__ import annotations
@@ -215,6 +234,23 @@ APPROVAL_ROTATE_MAX_BYTES = 2 * 1024 * 1024
 ROTATE_KEEP_DAYS = 7
 
 
+def _pick_int(new: int | None, legacy: int | None, default: int) -> int:
+    """挑一个整数（**新名优先** ⇒ 旧名兼容 ⇒ 都不给 ⇒ 缺省）。
+
+    **为什么用 `None` 当「没给」的哨兵**：缺省值本身就是合法取值
+    （7 天 / 8MB / 2MB）⇒ 不能拿缺省值当哨兵 ⇒ 只能用 `None`。
+
+    **为什么要有旧名**：T17a 的构造参数名（`rotate_keep_days` /
+    `dedupe_rotate_max_bytes` / `approval_rotate_max_bytes`）**已经在用**
+    ⇒ 不许悄悄改名打断既有调用方 ⇒ 保留为**别名**。
+    """
+    if new is not None:
+        return int(new)
+    if legacy is not None:
+        return int(legacy)
+    return int(default)
+
+
 def _takes_keyword(func: Any, name: str) -> bool:
     """这个可调用对象**接不接受**某个关键字参数。
 
@@ -273,24 +309,15 @@ def _append_jsonl(path: Path, record: Mapping[str, Any]) -> None:
         LOGGER.warning("写审批状态账失败（不影响业务）：%s", exc)
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    """读 JSONL（**坏行跳过**，文件不存在 ⇒ 空列表）。"""
-    records: list[dict[str, Any]] = []
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except (FileNotFoundError, NotADirectoryError, OSError):
-        return records
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            parsed = json.loads(line)
-        except (TypeError, ValueError):
-            continue  # 坏行 —— 跳过，不崩。
-        if isinstance(parsed, Mapping):
-            records.append(dict(parsed))
-    return records
+def _no_merge_key(record: dict[str, Any]) -> Any:
+    """「永远不合并」的取键函数 —— 审批状态账用它。
+
+    **为什么**：审批账的记录**没有 `key` 字段**（它们按 `card_id`/`item_id`
+    归并，那套逻辑在 `_pending_entries` 里）⇒ 若按 `key` 合并，两条**没有 key**
+    的记录会被当成同一条 ⇒ **少读一条** ⇒ 漏提醒。
+    返回 `None` ⇒ 每条记录各自独立（**一条都不丢**）。
+    """
+    return None
 
 
 @dataclass(frozen=True)
@@ -367,11 +394,17 @@ class Gateway:
         **不给 ⇒ 结果卡不显示「用量」**（绝不造数）。
     :param monotonic_fn: **可选**的单调钟（默认 `time.monotonic`）—— 测耗时用。
     :param now_fn: **可选**的墙钟（默认 `time.time`）—— 记审批状态账用。
-    :param dedupe_rotate_max_bytes: **可选**的去重表轮转阈值（默认 8MB）。
-    :param approval_rotate_max_bytes: **可选**的审批账轮转阈值（默认 2MB）。
-    :param rotate_keep_days: **可选**的轮转备份保留天数（默认 7 天）。
+    :param keep_days: **可选**的轮转备份保留天数（默认 7 天，T17c）。
+        **同时是 `.bak` 的读窗口** ⇒ 保留几天就读几天的备份。
+    :param dedupe_max_bytes: **可选**的去重表轮转阈值（默认 8MB，T17c）。
+    :param approval_max_bytes: **可选**的审批账轮转阈值（默认 2MB，T17c）。
+    :param rotate_keep_days: **可选**的旧名（等价于 `keep_days`）—— 兼容保留。
+    :param dedupe_rotate_max_bytes: **可选**的旧名（等价于 `dedupe_max_bytes`）。
+    :param approval_rotate_max_bytes: **可选**的旧名（等价于 `approval_max_bytes`）。
 
     **T17a**：去重键**进程内缓存**（`_seen`）+ 运行账**按大小轮转**。
+    **T17c**：启动时**跨 `.bak` 加载去重键** ⇒ **进程重启后旧键仍在**
+    （否则同一事件重投**可能多派一次单**）。
     """
 
     def __init__(
@@ -385,9 +418,14 @@ class Gateway:
         m1_client: Any | None = None,
         monotonic_fn: Callable[[], float] = time.monotonic,
         now_fn: Callable[[], float] = time.time,
-        dedupe_rotate_max_bytes: int = DEDUPE_ROTATE_MAX_BYTES,
-        approval_rotate_max_bytes: int = APPROVAL_ROTATE_MAX_BYTES,
-        rotate_keep_days: int = ROTATE_KEEP_DAYS,
+        # ── T17c：轮转阈值与保留天数（**可配**；`None` ⇒ 没给）──
+        keep_days: int | None = None,
+        dedupe_max_bytes: int | None = None,
+        approval_max_bytes: int | None = None,
+        # ── T17a 的旧名（**别名**：给了就生效；新名优先）──
+        rotate_keep_days: int | None = None,
+        dedupe_rotate_max_bytes: int | None = None,
+        approval_rotate_max_bytes: int | None = None,
     ) -> None:
         self._api = api
         self._runner = runner
@@ -402,10 +440,17 @@ class Gateway:
         # T17a：去重键的**进程内集合**（首次判重时一次性加载 ⇒ 之后 O(1)）。
         # `None` = 还没加载（**懒加载** ⇒ 没跑过判重就不占内存）。
         self._seen: set[str] | None = None
-        # T17a：三个轮转参数（**可注入** ⇒ 单测能用小阈值触发轮转）。
-        self._dedupe_rotate_max_bytes = int(dedupe_rotate_max_bytes)
-        self._approval_rotate_max_bytes = int(approval_rotate_max_bytes)
-        self._rotate_keep_days = int(rotate_keep_days)
+        # T17c：三个轮转参数（**可注入** ⇒ 单测能用小阈值触发轮转；
+        # 新名优先，旧名当别名 ⇒ 既有调用方一字不改也能用）。
+        self._keep_days = _pick_int(
+            keep_days, rotate_keep_days, ROTATE_KEEP_DAYS
+        )
+        self._dedupe_max_bytes = _pick_int(
+            dedupe_max_bytes, dedupe_rotate_max_bytes, DEDUPE_ROTATE_MAX_BYTES
+        )
+        self._approval_max_bytes = _pick_int(
+            approval_max_bytes, approval_rotate_max_bytes, APPROVAL_ROTATE_MAX_BYTES
+        )
         # T11d：runner **接不接受** `on_dispatched` 关键字 ⇒ 决定接单卡能不能前置。
         # 不接受 ⇒ 老路径一字不变（不传这个关键字）。
         self._runner_takes_on_dispatched = _takes_keyword(runner, "on_dispatched")
@@ -867,8 +912,8 @@ class Gateway:
         """
         rotation.rotate_if_needed(
             self._approval_state_path(),
-            max_bytes=self._approval_rotate_max_bytes,
-            keep_days=self._rotate_keep_days,
+            max_bytes=self._approval_max_bytes,
+            keep_days=self._keep_days,
             now=float(self._now()),
         )
 
@@ -968,36 +1013,37 @@ class Gateway:
         **为什么内存化**：原实现每条消息都 `read_text` 整个文件 ⇒ O(n) 读盘，
         消息一多就越来越慢（T17a 审查待办 1/3）。
 
-        **轮转后的口径**（**必须在 README 注明**）：
-        轮转把旧内容挪进 `.bak`，**旧键仍在内存集合里**（本进程内不丢）；
-        但**进程重启后只加载当前文件** ⇒ `.bak` 里的旧键**不再参与判重**。
+        **T17c：跨 `.bak` 加载（封掉「重启后重复派单」）**
+
+        轮转把旧键挪进 `.bak` ⇒ **只读当前文件的话，进程重启后旧键就忘了**
+        ⇒ 同一事件重投**可能多派一次单**（去重表存在的唯一理由被架空）。
+
+        所以第一次加载走 `rotation.read_jsonl_with_backups`：
+        **当前文件 + 窗口内的 `.bak`** 一起读（坏行跳过）⇒ **重启后旧键仍在**。
+
+        * 读窗口 = `keep_days`（与**清理**窗口同口径 ⇒ 读到的与留下的同口径）；
+        * 账本在、但**一个都读不出来** ⇒ 记警告 + 当作空集
+          （**网关不许因为账本读不出来而崩**）。
         """
         if self._seen is not None:
             return self._seen
         path = Path(self._config.dedupe_path)
         seen: set[str] = set()
         try:
-            raw = path.read_text(encoding="utf-8")
-        except (FileNotFoundError, NotADirectoryError):
-            # 文件不存在 ⇒ 空集（**照样缓存**：本进程内追加的键会同步进来）。
-            self._seen = seen
-            return seen
-        except OSError:
-            self._seen = seen
-            return seen
-        for line in raw.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                record = json.loads(line)
-            except (TypeError, ValueError):
-                # 坏行 —— 跳过，不崩（判据：去重文件坏行 ⇒ 不崩仍能判重）。
-                continue
-            if isinstance(record, Mapping):
-                key = record.get("key")
-                if isinstance(key, str) and key:
-                    seen.add(key)
+            records = rotation.read_jsonl_with_backups(
+                path,
+                keep_days=self._keep_days,
+                now=float(self._now()),
+            )
+        except rotation.FactLogUnavailable as exc:
+            # 账本在、但**一个都读不出来** ⇒ 故障（不是「空」）⇒ 网关不许崩。
+            LOGGER.warning("去重表读不出来（当作空集）：%s", exc)
+            records = []
+        for record in records:
+            key = record.get("key")
+            if isinstance(key, str) and key:
+                seen.add(key)
+        # **照样缓存**（哪怕文件不存在）：本进程内追加的键会同步进来。
         self._seen = seen
         return seen
 
@@ -1005,7 +1051,8 @@ class Gateway:
         """把去重键**追加**写进去并 `fsync`（防崩溃丢记录）。
 
         **T17a 两处改动**（**业务语义不变**）：
-        1. 追加前**先轮转**（`max_bytes=8MB` / `keep_days=7`）⇒ 去重表不会无限长；
+        1. 追加前**先轮转**（`max_bytes=8MB` / `keep_days=7`，**T17c 起可配**）
+           ⇒ 去重表不会无限长；
         2. 写完**同步更新内存集合**（`self._seen`）⇒ 新键**立即**能判重
            （不必等下次进程启动）。
         """
@@ -1014,8 +1061,8 @@ class Gateway:
         # 轮转失败**不许**影响业务（`rotate_if_needed` 内部已经兜住异常）。
         rotation.rotate_if_needed(
             path,
-            max_bytes=self._dedupe_rotate_max_bytes,
-            keep_days=self._rotate_keep_days,
+            max_bytes=self._dedupe_max_bytes,
+            keep_days=self._keep_days,
             now=float(self._now()),
         )
         at = datetime.now().isoformat(timespec="seconds")
@@ -1118,6 +1165,9 @@ class ApprovalReminder:
     **时间源可注入**（`now_fn`）⇒ 测试用假时钟，**不真等**。
 
     **T17a**：提醒线程写的审批账**同样轮转**（与网关写的是同一个文件）。
+
+    **T17c**：pending 扫描**跨 `.bak`** 读 —— 轮转把「还在等拍板」的记录挪进
+    `.bak` 了 ⇒ 只读当前文件就会**漏提醒** ⇒ 必须一起读。
     """
 
     def __init__(
@@ -1262,8 +1312,10 @@ class ApprovalReminder:
         * 状态按 `(card_id, item_id)` 归并 —— **后写的记录覆盖先写的**
           （拍板 / 提醒 / 过期都算后写）；
         * `decided` / `expired` / 已提醒 ⇒ **不返回**。
+
+        **T17c**：读的是**当前文件 + 窗口内的 `.bak`**（见 `_read_state_records`）。
         """
-        records = _read_jsonl(self.state_path)
+        records = self._read_state_records()
         latest: dict[tuple[int, str], dict[str, Any]] = {}
         order: list[tuple[int, str]] = []
         for record in records:
@@ -1294,6 +1346,28 @@ class ApprovalReminder:
                 continue
             result.append(latest[key])
         return result
+
+    def _read_state_records(self) -> list[dict[str, Any]]:
+        """读审批状态账（**当前文件 + 窗口内的 `.bak`**）⇒ 全部记录。
+
+        **T17c：为什么必须跨备份**：轮转把旧记录挪进 `.bak` ⇒ 只读当前文件
+        就**忘掉**「这张卡还 pending」⇒ 提醒会漏 ⇒ 必须一起读。
+
+        * 审批账的记录**没有 `key` 字段** ⇒ `key_fn` 返回 `None`
+          ⇒ **每条记录各自独立**（**一条都不许被合并掉**）；
+        * 账本在、但**一个都读不出来** ⇒ 记警告 + 当作空账
+          （**提醒线程不许因为账读不出来而崩**）。
+        """
+        try:
+            return rotation.read_jsonl_with_backups(
+                self.state_path,
+                keep_days=self._rotate_keep_days,
+                now=float(self._now()),
+                key_fn=_no_merge_key,
+            )
+        except rotation.FactLogUnavailable as exc:
+            self._log.warning("审批状态账读不出来（当作空账）：%s", exc)
+            return []
 
     def _rotate_state(self) -> None:
         """审批状态账**轮转**（T17a）—— 提醒线程写的部分也归它管。

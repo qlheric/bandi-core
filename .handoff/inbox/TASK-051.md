@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-09 00:15 脑验收：89 定向测试绿；`start --help` 三参数；`_seen_keys` 走 `read_jsonl_with_backups`；全量待跑） |
 | _Boundary:_ | 改：`v2\touch\rotation.py`（读侧辅助）、`v2\touch\gateway.py`（启动加载 + 轮转参数）、`scripts\feishu_gateway.py`（CLI 开关）、`tests\unit\test_touch_rotation.py`、`tests\unit\test_touch_gateway.py`、`.handoff\outbox\RESULT-051.md` |
 | _Depends:_ | TASK-047（内存化+轮转）、TASK-048（chain 轮转 + `read_fact_log_lines`） |
 | 依据 | 脑侧复核 TASK-047 判定：轮转后重启只读当前文件 ⇒ `.bak` 旧键不参与判重 ⇒ 同一事件重投**可能多派一次单**；去重表存在的唯一理由就是防这个 |

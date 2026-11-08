@@ -461,13 +461,19 @@ def read_jsonl_with_backups(
         read_ok += 1
 
     # ── 当前文件（最新 ⇒ 排最后）──────────────────────────────────────
-    if target.exists():
-        try:
-            rows.extend(_read_one(target))
-            read_ok += 1
-        except OSError as exc:
-            failed += 1
-            LOGGER.warning("读不到账本（跳过）：%s（%s）", target.name, exc)
+    #
+    # **为什么不用 `exists()` 先探**：老口径（`Gateway._seen_keys`）是
+    # **无条件 `read_text` 一次**（不存在 ⇒ 抛 `FileNotFoundError` ⇒ 当空集）
+    # ⇒ 「首次判重读一次盘」这个口径**不能变**（既有单测按它断言）
+    # ⇒ 这里也**无条件读一次**，只把「文件不在」当成**合法状态**。
+    try:
+        rows.extend(_read_one(target))
+        read_ok += 1
+    except (FileNotFoundError, NotADirectoryError):
+        pass  # 文件不存在 ⇒ **合法状态**（还没写过 ⇒ 空列表，不是故障）。
+    except OSError as exc:
+        failed += 1
+        LOGGER.warning("读不到账本（跳过）：%s（%s）", target.name, exc)
 
     if failed and not read_ok:
         # **一个都读不出来** ⇒ 故障（不是「空」）⇒ 交给调用方兜底。
