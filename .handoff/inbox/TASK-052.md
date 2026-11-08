@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-09 01:12 脑验收：conformance 361 绿；全量 856+4skip；vendor 零改动；result_digest 归属按契约原文裁决，M1 侧 schema pattern 已覆盖） |
 | _Boundary:_ | 改：`v2\bridge\contract_check.py`、`v2\bridge\snapshot.py`、`v2\bridge\mapping.py`、`tests\conformance\test_mapping.py`、`tests\unit\test_snapshot_migration.py`、`.handoff\outbox\RESULT-052.md`；**不许改** `vendor/**`（只读） |
 | _Depends:_ | vendor 已升级到 M1 契约 **v0.5.0**（48 文件 FREEZE 一致）；M1 `--all` = valid 14/14 + invalid 14/14 |
 | 依据 | 脑侧亲跑 `pytest tests/conformance -q` ⇒ **2 failed / 359 passed**：`invalid_tool_annotations_mismatch` 在 V2 侧"本应被拒却通过"——V2 的 `contract_check.py` 还没实现 v0.5 的两条新纪律 |

@@ -1,4 +1,4 @@
-"""契约校验（V2 侧读 `vendor/m1-contract/` 的 v0.4.0 判据）。
+"""契约校验（V2 侧读 `vendor/m1-contract/` 的 v0.5.0 判据）。
 
 ## 为什么 V2 侧要有一份
 
@@ -15,19 +15,35 @@ V2 侧留一份**只读**的判据实现，是为了回答一个本仓天天要�
 
 | 纪律 | 判据 | 违反时的 RFC 6901 路径 |
 |---|---|---|
-| ① | schema 形状 | 见 §2.2 的路径推导规则 |
+| ① | schema 形状（含 v0.5 的 `result_digest` 的 `pattern`） | 见 §2.2 的路径推导规则 |
 | ⑤ | 审计链：genesis / 链式 / 重算 | `/run/audit/<i>/hash`（重算不符） |
 | ④ | 文档内嵌转移表 == 权威表 | `/x-status-transitions/<state>` |
 | ⑥ | `effective_tier == min(policy.capability_tier, tool.tier)` | `/step/<i>/effective_tier` |
 | ⑦ | `side_effect_unknown` 与 `run.status` 一致 | `/run/side_effect_unknown` |
 | ⑧ | replay 五条判据（状态转移重放） | `/run/audit/<i>/payload…` |
+| ⑨ | **v0.5**：工具注解与 `tier`/`side_effect` 一致 | `/run/tools/<i>/annotations` |
 
-**检查顺序是写死的**（CONFORMANCE §3.7.3）：
-`schema → 审计链（⑤）→ 转移表（④）→ 权限档（⑥）→ 副作用标志（⑦）→ replay（⑧）`
+**检查顺序是写死的**（CONFORMANCE §3.7.3 + §3.8.4）：
+`schema → 审计链（⑤）→ 转移表（④）→ 权限档（⑥）→ 副作用标志（⑦）→ replay（⑧）
+→ 工具注解一致性（⑨）`
 ⇒ 两端（M1 的校验器与本模块）的结论顺序一致。
+
+> ⚠️ **v0.5 的 `result_digest`（§3.9）不是一条独立纪律** ——
+> 契约 §3.9.1 明写：「格式非法（不是 64 位小写 hex）⇒ **schema `pattern` 拒**
+> ⇒ 路径 `/run/audit/<i>/payload/result_digest`」。
+> ⇒ 它由 **schema 那一层**负责，**不在 `CHECK_ORDER` 里另判一遍**
+> （另判会多报一条 ⇒ 两端输出分叉）。
+> 本模块另提供 `check_result_digest()` 作**独立可测的读侧判据**（不接进主链）。
 
 **一条文档只报第一条错误**（同 §2.2 末尾）：
 多条命中时按「路径层级深 → 浅、同一层按字段名字母序」排序后取第一条。
+
+## 两套 canonical 口径（**别混用**，契约 README §3 末尾点名过）
+
+| 口径 | 排序 | 用在哪 |
+|---|---|---|
+| **JCS（纪律⑤）** | UTF-16 码元序（RFC 8785 §3.2.3） | 审计链哈希 |
+| **args canonical（§3.9 / `args_digest`）** | **码位序** + NFC + null 键剔除 | `args_digest` / `result_digest` |
 
 ## 两种入参形态
 
@@ -46,12 +62,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from jsonschema import Draft202012Validator
+
+from .mapping import side_effect_for_annotations, tier_for_annotations
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 M1_CONTRACT_DIR = REPO_ROOT / "vendor" / "m1-contract"
@@ -67,6 +86,9 @@ GENESIS_HASH = "0" * 64
 #: jsonschema 报错消息里引用的字段名（`'x' was unexpected` / `'x' is a required property`）。
 _QUOTED_RE = re.compile(r"'([^']+)'")
 
+#: `result_digest` 的形状（契约 §3.9.1：`^[0-9a-f]{64}$`）。
+RESULT_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+
 
 @dataclass(frozen=True)
 class Violation:
@@ -75,7 +97,8 @@ class Violation:
     :param path: RFC 6901 路径（如 `/run/audit/1/hash`）。
     :param reason: 人话理由（**只报事实，不编**）。
     :param criterion: 触发的判据（`schema` / `chain` / `transitions` /
-        `effective_tier` / `side_effect_unknown` / `replay`）。
+        `effective_tier` / `side_effect_unknown` / `replay` /
+        `tool_annotations` / `result_digest`）。
     """
 
     path: str
@@ -256,6 +279,67 @@ def canonical_json(value: Any) -> str:
     return _canonical(value)
 
 
+# ─────────────────── args canonical（§3.9 / `args_digest` 口径）───────────────────
+#
+# ⚠️ **与上面的 JCS 不是一套**：这里的键按**码位序**排、字符串走 **NFC**、
+# **null 值的键剔除**（契约 README §3 写死；JCS 那套是 UTF-16 码元序、不剔除 null）。
+# 契约 §3.9.2 明确写「`result_digest` 与 `args_digest` 同一套 canonical
+# ⇒ 复用现成实现，**不另写一套**」—— 这里就是那套。
+
+
+def _nfc(text: str) -> str:
+    """字符串 NFC 归一化（契约 README §3 第 2 条）。"""
+    return unicodedata.normalize("NFC", text)
+
+
+def canonicalize_args(value: Any) -> Any:
+    """args canonical 口径的**值规范化**（码位序 + NFC + null 键剔除）。
+
+    * 对象：键先 NFC 归一再按**码位序**排（Python `str` 比较即码位序）；
+    * 对象里**值为 null 的键剔除**（未传 ≠ 传 null）—— 数组里的 null **保留**
+      （数组有序，null 是一个元素不是一个「没传的键」）；
+    * 字符串（键与值）一律 NFC 归一化。
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return _nfc(value)
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [canonicalize_args(item) for item in value]
+    if isinstance(value, Mapping):
+        normalized: dict[str, Any] = {}
+        for key, item in value.items():
+            if item is None:
+                continue  # null 值的键剔除
+            normalized[_nfc(str(key))] = canonicalize_args(item)
+        return {key: normalized[key] for key in sorted(normalized)}
+    raise TypeError(f"args canonical 不支持这种类型：{type(value).__name__}")
+
+
+def canonical_args_json(value: Any) -> str:
+    """args canonical 口径的**紧凑 JSON**（非 ASCII 原样输出，UTF-8 字节）。"""
+    return _canonical(canonicalize_args(value))
+
+
+def args_digest(value: Any) -> str:
+    """`args_digest`（契约 README §3）：sha256(args canonical bytes) 的小写 hex。"""
+    return hashlib.sha256(canonical_args_json(value).encode("utf-8")).hexdigest()
+
+
+def result_digest(value: Any) -> str:
+    """`result_digest`（契约 §3.9.2）：**与 `args_digest` 同一套 canonical**。
+
+    ```
+    result_digest = sha256( canonical_json(canonicalize(result_value)).encode("utf-8") ).hexdigest()
+    ```
+
+    **不另写一套**（契约明令：两套算法迟早分叉）⇒ 直接复用 `args_digest`。
+    """
+    return args_digest(value)
+
+
 def audit_hash(entry: Mapping[str, Any]) -> str:
     """按纪律⑤ 的公式重算一条审计条目的哈希。
 
@@ -386,7 +470,7 @@ def check_embedded_transitions(document: Mapping[str, Any]) -> Violation | None:
             return Violation(
                 path=f"/x-status-transitions/{state}",
                 reason=(
-                    f"内嵌表与权威表不等：内嵌 {sorted(got)}，权威 {sorted(targets)}"
+                    f"内嵌表与权威表不等：内嵌 {sorted(got)}，权威 {sorted(tuple(targets))}"
                 ),
                 criterion="transitions",
             )
@@ -452,7 +536,7 @@ def check_effective_tier(document: Mapping[str, Any]) -> Violation | None:
 
 
 def check_side_effect_unknown(container: Mapping[str, Any]) -> Violation | None:
-    """纪律⑦：`status == outcome_unknown` ⇔ `side_effect_unknown == true`。"""
+    """纪律⑦：`status == outcome_unknown` ⇔ `side_effect_unknown == true`."""
     run = _run_of(container)
     prefix = _prefix_of(container)
     status = run.get("status")
@@ -469,6 +553,110 @@ def check_side_effect_unknown(container: Mapping[str, Any]) -> Violation | None:
             ),
             criterion="side_effect_unknown",
         )
+    return None
+
+
+# ─────────────────────── 工具注解一致性（纪律⑨ / 契约 v0.5 §3.8）───────────────────────
+
+
+def check_tool_annotations(container: Mapping[str, Any]) -> Violation | None:
+    """纪律⑨：`tools[].annotations` 与 `tier` / `side_effect` 必须一致 ⇒ 第一条违反。
+
+    **推导规则（契约 §3.8.2，两端写死）**：
+
+    | 推导项 | 规则 |
+    |---|---|
+    | `tier` | `destructive if destructiveHint else (read if readOnlyHint else write)` |
+    | `side_effect` | `none if readOnlyHint else (idempotent if idempotentHint else non_idempotent)` |
+
+    * 拒绝路径是 **`/run/tools/<i>/annotations`**（**不是** `/run/tools/<i>/tier`）：
+      事实来源是**注解**，`tier`/`side_effect` 只是被推导出来的那一端；
+    * **形状不对（缺 hint / hint 不是布尔）⇒ 这里不报错**，交给 schema 报
+      （契约 §3.8.3：同一处问题报两遍 ⇒ 双端路径不一致 ⇒ 输出分叉）；
+    * `openWorldHint` **不入推导链**（它是 `outcome_unknown` 的预测变量）⇒ 自由取值。
+    """
+    run = _run_of(container)
+    prefix = _prefix_of(container)
+    tools = run.get("tools")
+    if not isinstance(tools, list):
+        return None
+
+    for index, item in enumerate(tools):
+        if not isinstance(item, Mapping):
+            continue
+        annotations = item.get("annotations")
+        if not isinstance(annotations, Mapping):
+            continue  # 形状问题 ⇒ schema 管
+        tier = item.get("tier")
+        side_effect = item.get("side_effect")
+        if not isinstance(tier, str) or not isinstance(side_effect, str):
+            continue  # 形状问题 ⇒ schema 管
+        expected_tier = tier_for_annotations(annotations)
+        expected_side = side_effect_for_annotations(annotations)
+        if tier == expected_tier and side_effect == expected_side:
+            continue
+        return Violation(
+            path=f"{prefix}/tools/{index}/annotations",
+            reason=(
+                f"工具注解与 tier/side_effect 不一致：注解推出 "
+                f"tier={expected_tier!r} / side_effect={expected_side!r}，"
+                f"实际 tier={tier!r} / side_effect={side_effect!r}"
+                f"（annotations={dict(annotations)!r}）"
+            ),
+            criterion="tool_annotations",
+        )
+    return None
+
+
+# ─────────────────────────── 审计结果摘要（契约 v0.5 §3.9）───────────────────────────
+#
+# ⚠️ **本函数不接进 `CHECK_ORDER`**（契约 §3.9.1：`result_digest` 的格式由
+# **schema 的 `pattern`** 负责；另判一遍会多报一条 ⇒ 双端输出分叉）。
+# 它是**独立可测的读侧判据**（控制台 / 日报想知道「这份快照的结果摘要合不合法」时用）。
+
+def check_result_digest(container: Mapping[str, Any]) -> Violation | None:
+    """§3.9（**独立判据**，不在主链）：审计载荷的结果必须以 `result_digest` 表达。
+
+    * `result_digest` 必须是 **64 位小写 hex**（schema 的 `pattern` 也会拒，
+      这里再查一遍是把**拒绝路径**钉死在 `/run/audit/<i>/payload/result_digest`）；
+    * **旧字段 `result`（自由字符串）已删除** —— 再出现 ⇒ 判红
+      （自由文本参与哈希 ⇒ 同一份结果换个措辞哈希就变、不可复现）；
+    * **载荷里没有 `result_digest` 不算错** —— 契约的 `audit_payload` 没有 `required`
+      （不是每条审计载荷都带工具结果）⇒ **不猜、不编**。
+    """
+    run = _run_of(container)
+    prefix = _prefix_of(container)
+    audit = run.get("audit")
+    if not isinstance(audit, list):
+        return None
+
+    for index, entry in enumerate(audit):
+        if not isinstance(entry, Mapping):
+            continue
+        payload = entry.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        if "result" in payload:
+            return Violation(
+                path=_audit_path(prefix, index, "payload/result_digest"),
+                reason=(
+                    "v0.5 已删自由文本 result；结果必须以 result_digest"
+                    "（64 位小写 hex）表达，原文走 extra 逃生舱（不参与哈希）"
+                ),
+                criterion="result_digest",
+            )
+        digest = payload.get("result_digest")
+        if digest is None:
+            continue
+        if not isinstance(digest, str) or not RESULT_DIGEST_RE.match(digest):
+            return Violation(
+                path=_audit_path(prefix, index, "payload/result_digest"),
+                reason=(
+                    f"result_digest 格式非法：{digest!r}"
+                    "（必须是 64 位小写 hex：^[0-9a-f]{64}$）"
+                ),
+                criterion="result_digest",
+            )
     return None
 
 
@@ -607,7 +795,12 @@ def check_replay(container: Mapping[str, Any]) -> Violation | None:
 
 # ────────────────────────────── 总入口 ──────────────────────────────
 
-#: 总检查的**顺序**（CONFORMANCE §3.7.3 写死；不许改）。
+#: 总检查的**顺序**（CONFORMANCE §3.7.3 + §3.8.4 写死；不许改）。
+#:
+#: ⚠️ **§3.9（`result_digest`）不在这个列表里** —— 它**不是一条独立纪律**，
+#: 而是 **schema 的 `pattern` 判据**（契约 §3.9.1 明写：
+#: 「格式非法 ⇒ schema `pattern` 拒 ⇒ 路径 `/run/audit/<i>/payload/result_digest`」）。
+#: ⇒ 放这里会**多判一遍**（schema 已经拒过了）⇒ 两端输出会分叉。
 CHECK_ORDER: tuple[str, ...] = (
     "schema",
     "chain",
@@ -615,11 +808,12 @@ CHECK_ORDER: tuple[str, ...] = (
     "effective_tier",
     "side_effect_unknown",
     "replay",
+    "tool_annotations",
 )
 
 
 def _stages(container: Mapping[str, Any]) -> Violation | None:
-    """纪律⑤/④/⑥/⑦/⑧ 依次走（**⑥ 需要 `step` 数组**，由调用方决定跑不跑）。"""
+    """纪律⑤/④/⑥/⑦/⑧/⑨ 依次走（**⑥ 需要 `step` 数组**，由调用方决定跑不跑）。"""
     for stage in CHECK_ORDER[1:]:
         if stage == "chain":
             violation = check_audit_chain(container)
@@ -629,6 +823,8 @@ def _stages(container: Mapping[str, Any]) -> Violation | None:
             violation = check_effective_tier(container)
         elif stage == "side_effect_unknown":
             violation = check_side_effect_unknown(container)
+        elif stage == "tool_annotations":
+            violation = check_tool_annotations(container)
         else:
             violation = check_replay(container)
         if violation is not None:
@@ -666,6 +862,8 @@ def check_run_snapshot(snapshot: Mapping[str, Any]) -> Violation | None:
             violation = check_embedded_transitions(snapshot)
         elif stage == "side_effect_unknown":
             violation = check_side_effect_unknown(snapshot)
+        elif stage == "tool_annotations":
+            violation = check_tool_annotations(snapshot)
         else:
             violation = check_replay(snapshot)
         if violation is not None:

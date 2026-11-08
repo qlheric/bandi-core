@@ -4,31 +4,21 @@
 |---|---|
 | 源仓 | `G:\Agentwork_mvp\m1-agent-run-control-plane` |
 | 源目录 | `contract\` |
-| 源仓 commit | `440c906`（2026-11-05；新增权威转移表 `status-transitions.json`，契约 17→18 文件） |
-| 文件数 | 18（`README.md` / `CONFORMANCE.md` / `status-transitions.json` / `run_semantics.schema.json` + 14 个 fixture） |
-| 拷贝时间 | 2026-11-04 首次 / 2026-11-05 随 `57965cb` 重新 vendor |
+| **源仓 commit** | **`7443ec5`（2026-11-09；契约 v0.5.0：MCP ToolAnnotations 折叠 + audit result→result_digest）** |
+| 文件数 | **33**（`README.md` / `CONFORMANCE.md` / `status-transitions.json` / `run_semantics.schema.json` + **28 个 fixture**：valid 14 / invalid 14） |
+| 拷贝时间 | 2026-11-04 首次；2026-11-05 `57965cb`；2026-11-07 v0.3.0；2026-11-07 v0.4.0；**2026-11-09 v0.5.0** |
 | 升级入口 | `scripts/pull_contract.ps1 -Which m1` |
-| 指纹 | `vendor/FREEZE.sha256` |
+| 指纹 | `vendor/FREEZE.sha256`（48 文件） |
 
 ## 版本沿革（只记有用的）
 
-- `8c1d607` = TASK-000；`88cd530` = TASK-000b 修正（契约在此定稿）；`6bf11ea` = docs。
-- **`57965cb`（2026-11-05）** = `contract/CONFORMANCE.md` 追加 §3.1「退出码纪律」：
-  `mvnw exec:java` 会把 ≥1 退出码折叠成 1 ⇒ invalid fixture 的 `exit 2` 只能靠直连 JVM 形态
-  （`python java/control-plane/contract_check.py …`）对拍。**协议/fixtures/期望路径/digest 均未改。** |
+- v0.2.0 → v0.3.0：`step[]`、`reservations`、`ts_ms`、版本集合与可解析 `$id`、JCS（RFC 8785）哈希。
+- v0.3.0 → v0.4.0：补边/删 `outcome_unknown → running` 并入 `forbidden`、`state_transition` 审计类型、`--replay` 五判据。
+- **v0.4.0 → v0.5.0（本次）**：
+  - `tool_entry.annotations` 四键必填，映射 **MCP ToolAnnotations**（`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`），校验器强制与 `tier`/`side_effect` 一致（路径 `/run/tools/<i>/annotations`）；
+  - `audit_payload.result`（自由文本、参与哈希）→ **`result_digest`**（`^[0-9a-f]{64}$`，sha256 of canonical bytes）；
+  - fixtures 28（14 valid / 14 invalid）；golden 由 Java 实现生成 **35 项**（7 命令 + 28 digest），Python 实现逐字节一致。
 
 ## ⚠️ sha 口径纠错（别照抄交接件的 `8c1d607`）
 
-- `8c1d607` = **TASK-000** 的交付提交（2026-11-02 19:24）。
-- `88cd530` = **TASK-000b** 的修正（`capability_tier` 归 `run.policy`、状态转移表移文档根），
-  **契约是在这之后才定稿的**。
-- `6bf11ea` = 之后的 docs 提交，`contract/` 未变。
-
-⇒ 本 vendor 取的是 `6bf11ea` 工作树内容，与 `88cd530` 的 `contract/` 逐字节一致。
-证据：`git -C <M1仓> diff --stat 8c1d607..HEAD -- contract` 显示 17 个文件有改动；
-`TASK-000b` 状态为「已完成」（2026-11-02 脑验收，7 条判据亲跑通过）。
-
-## 没 vendor 的东西
-
-- `../tools/contract_check.py`（26843 B）：**M1 自己的校验器**，属 M1 工具链。
-  V2 不复用它、也不搬它 —— V2 用 `tests/conformance/` 里的 jsonschema 校验（`jsonschema` 已在本机）。
+以本文件顶部「源仓 commit」为准；每次 `pull_contract.ps1 -Which m1` 后必须更新此行 + 重生成 `FREEZE.sha256` + 跑 conformance。

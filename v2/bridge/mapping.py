@@ -11,6 +11,11 @@
   （`audit_entry.type` / `policy.capability_tier` / `step[].effective_tier`），
   并且 **import 期**就断言它们与 `vendor/` 原文一致 ——
   契约再改枚举，本模块立刻 import 失败（不会带着旧枚举悄悄跑）。
+* **v0.5 契约升级（TASK-052）**：新增**工具注解映射表**
+  （`tools[].annotations` ⇄ `tools[].tier` / `tools[].side_effect`，
+  契约 CONFORMANCE §3.8 写死的两条推导规则）——
+  **正向推导**（annotations ⇒ tier/side_effect）与**反向推导**
+  （tier/side_effect ⇒ annotations）都在本文件，**不写第二份**。
 
 红线（R1）：本文件**不是状态机** —— 只有字典映射，没有任何「下一步能去哪」的转移逻辑。
 """
@@ -40,6 +45,9 @@ def contract_enums() -> dict[str, frozenset[str]]:
     * `run.audit[].type` —— v0.4 起是**枚举**（原先是自由字符串）；
     * `run.policy.capability_tier`；
     * `step[].effective_tier`。
+
+    **v0.5 新增一项**（TASK-052）：
+    * `run.tools[].annotations` 的四个 hint 键名（从契约 `$defs/tool_annotations.required` 读）。
     """
     run_schema = _load_json(M1_SCHEMA_PATH)
     dispatch_schema = _load_json(DISPATCH_SCHEMA_PATH)
@@ -63,6 +71,10 @@ def contract_enums() -> dict[str, frozenset[str]]:
         ),
         "run.reservation.state": frozenset(
             defs["reservation"]["properties"]["state"]["enum"]
+        ),
+        # ── v0.5 新增（TASK-052）────────────────────────────────────────
+        "run.tool.annotations.hints": frozenset(
+            defs["tool_annotations"]["required"]
         ),
     }
 
@@ -148,8 +160,149 @@ def _assert_tables_within_contract() -> None:
         # 两个枚举的**取值集合**本不该相等（一个是事件类型，一个是权限档）——
         # 不相等是正常的；这里只防「读错了 $defs 路径」。
         pass
+    # ── v0.5 的注解 hint 键名（TASK-052）：必须与契约原文逐字相同。──
+    hints = contract_enums()["run.tool.annotations.hints"]
+    if not hints:
+        bad.append("契约里 tool_annotations.required 是空的（契约被换坏了？）")
+    elif hints != set(ANNOTATION_HINTS):
+        bad.append(
+            f"契约 tool_annotations.required = {sorted(hints)}，"
+            f"与本模块的 ANNOTATION_HINTS = {sorted(ANNOTATION_HINTS)} 不一致"
+            "（契约改了 hint 键名？⇒ 映射表必须同步）"
+        )
+    # ── v0.5 的 tier ⇒ 默认 side_effect（TASK-052）：值必须落在契约枚举内。──
+    bad.extend(
+        f"side_effect_for_tier({tier!r}) = {value!r} 不在契约 run.side_effect 内"
+        for tier, value in SIDE_EFFECT_BY_TIER.items()
+        if value not in contract_enums()["run.side_effect"]
+    )
     if bad:
         raise RuntimeError("mapping 表与契约枚举不一致（契约升级了？）：" + "；".join(bad))
+
+
+# ────────────────────────────── 工具注解映射（契约 v0.5 §3.8）──────────────────────────────
+#
+# 契约把 MCP 的 `ToolAnnotations`（四个 hint）折叠进 `tools[].annotations`，
+# 并把 `tier` / `side_effect` **规定为推导出来的那一端**：
+#
+# | 推导项 | 规则（CONFORMANCE §3.8.2，两端写死） |
+# |---|---|
+# | `tier` | `destructive if destructiveHint else (read if readOnlyHint else write)` |
+# | `side_effect` | `none if readOnlyHint else (idempotent if idempotentHint else non_idempotent)` |
+#
+# **两条规则只写这一份** —— 正向（校验器用）与反向（快照构造用）都在本文件，
+# 免得「校验用一套、造数据用另一套 ⇒ 自己造的数据自己判红」。
+
+#: 四个 hint 的键名（契约 `$defs/tool_annotations.required`，import 期断言与契约一致）。
+ANNOTATION_HINTS: tuple[str, ...] = (
+    "readOnlyHint",
+    "destructiveHint",
+    "idempotentHint",
+    "openWorldHint",
+)
+
+#: `tier` ⇒ **一个自洽的默认** `side_effect`（反推注解时用）。
+#:
+#: **为什么需要**：契约只写了「annotations ⇒ tier/side_effect」的**正向**规则；
+#: 反过来从 tier 推 side_effect 有**多解**（write 既可 idempotent 也可 non_idempotent）
+#: ⇒ 反推时必须**挑一个**自洽默认值，否则造出来的注解会自相矛盾。
+#:
+#: 契约 §3.8.2 的推论给了唯一解的那一档：
+#: `readOnlyHint=true` ⇒ tier=read **且** side_effect=none
+#: ⇒ tier=read 的默认只能是 none；destructive ⇒ non_idempotent（最保守）。
+SIDE_EFFECT_BY_TIER: dict[str, str] = {
+    "read": "none",
+    "write": "idempotent",
+    "destructive": "non_idempotent",
+}
+
+
+def tier_for_annotations(annotations: Mapping[str, Any]) -> str:
+    """**正向推导**：annotations ⇒ `tier`（契约 §3.8.2 第一条）。
+
+    * `destructiveHint=true` ⇒ `destructive`（**优先级最高**）；
+    * 否则 `readOnlyHint=true` ⇒ `read`；
+    * 否则 `write`。
+
+    **形状不对不在这儿判**：hint 缺了 / 不是布尔 ⇒ 由 schema 报错
+    （契约 §3.8.3：形状问题**不重复报错**，否则两端输出会分叉）。
+    """
+    if annotations.get("destructiveHint") is True:
+        return "destructive"
+    if annotations.get("readOnlyHint") is True:
+        return "read"
+    return "write"
+
+
+def side_effect_for_annotations(annotations: Mapping[str, Any]) -> str:
+    """**正向推导**：annotations ⇒ `side_effect`（契约 §3.8.2 第二条）。
+
+    * `readOnlyHint=true` ⇒ `none`；
+    * 否则 `idempotentHint=true` ⇒ `idempotent`；
+    * 否则 `non_idempotent`。
+
+    **`openWorldHint` 不在推导链里** —— 它是 `outcome_unknown` 的**预测变量**，
+    不是权限/副作用的函数 ⇒ 自由取值。
+    """
+    if annotations.get("readOnlyHint") is True:
+        return "none"
+    if annotations.get("idempotentHint") is True:
+        return "idempotent"
+    return "non_idempotent"
+
+
+def side_effect_for_tier(tier: str) -> str:
+    """`tier` ⇒ **一个自洽的默认** `side_effect`（反推注解时用）。
+
+    见 `SIDE_EFFECT_BY_TIER` 的说明：契约只定义正向规则，
+    反推有多解 ⇒ 这里给一个**默认**，调用方要精确控制就显式传 `side_effect`。
+    """
+    try:
+        return SIDE_EFFECT_BY_TIER[tier]
+    except KeyError:
+        raise ValueError(f"tier 不在契约枚举内：{tier!r}") from None
+
+
+def annotations_for_tier_side_effect(
+    tier: str,
+    side_effect: str,
+    *,
+    open_world: bool = True,
+) -> dict[str, bool]:
+    """**反向推导**：`tier` + `side_effect` ⇒ 四个 hint（与上面两条**互逆**）。
+
+    **只对自洽组合成立** —— `tier=read` 必然 `side_effect=none`
+    （正向规则里 `readOnlyHint=true` ⇒ 两者同时定），
+    反过来 `side_effect=none` 也必然意味着 `readOnlyHint=true`。
+    不自洽的组合 ⇒ `ValueError`（**不许猜一个能凑过去的注解**）。
+
+    `open_world` 自由取值（不入推导链）⇒ 走参数，默认 `True`。
+    """
+    if tier not in ("read", "write", "destructive"):
+        raise ValueError(f"tier 不在契约枚举内：{tier!r}")
+    if side_effect not in ("none", "idempotent", "non_idempotent"):
+        raise ValueError(f"side_effect 不在契约枚举内：{side_effect!r}")
+
+    annotations = {
+        "readOnlyHint": tier == "read" or side_effect == "none",
+        "destructiveHint": tier == "destructive",
+        "idempotentHint": side_effect == "idempotent",
+        "openWorldHint": bool(open_world),
+    }
+    # 互逆性自检：反推出来的注解，正推回去必须还是原来那两项。
+    if tier_for_annotations(annotations) != tier:
+        raise ValueError(
+            f"tier={tier!r} 与 side_effect={side_effect!r} 不是自洽组合"
+            f"（反推注解 {annotations} 正推回去是 "
+            f"{tier_for_annotations(annotations)!r}）"
+        )
+    if side_effect_for_annotations(annotations) != side_effect:
+        raise ValueError(
+            f"tier={tier!r} 与 side_effect={side_effect!r} 不是自洽组合"
+            f"（反推注解 {annotations} 正推回去是 "
+            f"{side_effect_for_annotations(annotations)!r}）"
+        )
+    return annotations
 
 
 _assert_tables_within_contract()
