@@ -33,6 +33,12 @@
 # 手脑交接单据（没落库 = 没发生）
 !.handoff/**
 
+# 运维脚本：AI 简报（只入脚本与配置，不入存档/日志/锁）
+!var/ai-briefs/brief.py
+!var/ai-briefs/loop.ps1
+!var/ai-briefs/loop.cmd
+!var/ai-briefs/run_brief.cmd
+
 # ── 白名单之后仍要「硬排除」的 ────────────────────────────────
 # 坑：`!tests/**` 这类白名单会把 tests/ 下的 `__pycache__/*.pyc` 一起放进来。
 # git 的规则是「最后匹配的那条赢」⇒ 硬排除必须写在白名单**之后**。
