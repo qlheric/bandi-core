@@ -1,4 +1,4 @@
-"""本地控制台的测试（TASK-042 / T16a）。
+"""本地控制台的测试（TASK-042 / T16a + TASK-053 / T16c）。
 
 ## 用例清单（判据 §2.4 逐条对齐）
 
@@ -17,6 +17,18 @@
 | 11 | M1 列表返回 `None` 与 `[]` **不是一回事** | §2.1 语义 |
 | 12 | chain 兜底口径**不编造 M1 状态** | §2.1 语义 |
 | 13 | 服务器是**多线程**的（慢 health 不饿死列表） | 真机 bug 回归 |
+| 14 | **`/api/artifacts`** 返回四类产物 | T16c §2.1 |
+| 15 | **`/api/artifacts`** 非法 kind ⇒ 400 | T16c §2.1 |
+| 16 | **`/api/artifacts`** 非法 limit ⇒ 400 | T16c §2.1 |
+| 17 | **`/api/artifacts/content`** 白名单内 ⇒ 200 + content | T16c §2.2 |
+| 18 | **`/api/artifacts/content`** 逃逸 ⇒ 400 | T16c §2.2 |
+| 19 | **`/api/artifacts/content`** 超大 ⇒ 413 | T16c §2.2 |
+| 20 | **`/api/artifacts/content`** 不存在 ⇒ 404 | T16c §2.2 |
+| 21 | **`/api/executors`** 三个执行器 + 无凭据泄漏 | T16c §2.3 |
+| 22 | **`/api/executors`** 30 秒缓存（第二次不重探） | T16c §2.3 |
+| 23 | **`/api/schedules`** 返回列表 + errors | T16c §2.4 |
+| 24 | **Phase 1 只读**：写方法 ⇒ 501 | T16c §1 |
+| 25 | 页面：四页签都在 + 浅色主题 | T16c §3 |
 
 ## 测试纪律
 
@@ -137,7 +149,48 @@ def chain_log(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def serve(tmp_path: Path, chain_log: Path):
+def artifact_repo(tmp_path: Path) -> Path:
+    """造一个**假仓根**（产物中心 / 内容预览用）。"""
+    root = tmp_path / "artifact-repo"
+
+    daily = root / "var" / "daily-report.log"
+    daily.parent.mkdir(parents=True, exist_ok=True)
+    daily.write_text(
+        json.dumps(
+            {
+                "ts": "2026-11-09T08:59:59+08:00",
+                "date": "2026-11-08",
+                "total": 1,
+                "succeeded": 1,
+                "failed": 0,
+                "source": "m1_list",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    briefs = root / "var" / "ai-briefs"
+    briefs.mkdir(parents=True, exist_ok=True)
+    (briefs / "2026-11-09.md").write_text(
+        "# 班底 AI 简报 · 2026-11-09\n\n今天的一句话。\n", encoding="utf-8"
+    )
+
+    reports = root / "docs" / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    (reports / "java-capability-2026-11.md").write_text(
+        "# 2026-11 月度能力报告\n\n本期基线。\n", encoding="utf-8"
+    )
+
+    outbox = root / ".handoff" / "outbox"
+    outbox.mkdir(parents=True, exist_ok=True)
+    (outbox / "RESULT-001.md").write_text("# 回执一\n\n改了什么。\n", encoding="utf-8")
+
+    return root
+
+
+@pytest.fixture
+def serve(tmp_path: Path, chain_log: Path, artifact_repo: Path):
     """起一个控制台（**真 HTTP，但绑回环、随机端口**）。
 
     用法：`with serve(client) as base:` ⇒ 拿到 base_url。
@@ -147,11 +200,12 @@ def serve(tmp_path: Path, chain_log: Path):
     servers: list[Any] = []
 
     @contextlib.contextmanager
-    def _serve(client: Any, *, index: Path | None = None):
+    def _serve(client: Any, *, index: Path | None = None, repo_root: Path | None = None):
         app = console.ConsoleApp(
             client=client,
             chain_log=chain_log,
             index_html=index if index is not None else console.INDEX_HTML,
+            repo_root=repo_root if repo_root is not None else artifact_repo,
         )
         httpd = console.make_server(app, host="127.0.0.1", port=0)
         servers.append(httpd)
@@ -168,10 +222,11 @@ def serve(tmp_path: Path, chain_log: Path):
     yield _serve
 
 
-def fetch(base: str, path: str) -> tuple[int, str, Any]:
-    """发一个 GET ⇒ `(状态码, 原始文本, 解析后的 JSON 或 None)`。"""
+def fetch(base: str, path: str, method: str = "GET") -> tuple[int, str, Any]:
+    """发一个请求 ⇒ `(状态码, 原始文本, 解析后的 JSON 或 None)`。"""
+    request = urllib.request.Request(base + path, method=method)
     try:
-        with urllib.request.urlopen(base + path, timeout=10) as resp:
+        with urllib.request.urlopen(request, timeout=10) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             status = int(resp.status)
     except urllib.error.HTTPError as exc:
@@ -506,7 +561,7 @@ def test_probe_processes_never_claims_true_without_evidence(monkeypatch) -> None
     assert out["daily"]["running"] is None
 
 
-# ══════════════════════════ 9. 多线程（真机 bug 回归）══════════════════════════
+# ══════════════════════════ 9. 多线程（真机 bug 回归）══════════════════
 
 
 def test_server_is_threading_so_slow_health_does_not_starve_runs(serve, monkeypatch) -> None:
@@ -573,7 +628,7 @@ def test_runs_rejects_bad_limit(serve) -> None:
     assert payload is not None and "error" in payload
 
 
-# ══════════════ T17a：进程探测 30 秒缓存 ══════════════
+# ══════════════════════════ T17a：进程探测 30 秒缓存 ══════════════════════
 
 
 def test_probe_cache_second_call_does_not_probe_again() -> None:
@@ -741,3 +796,243 @@ def test_health_probe_cache_is_shared_between_requests(serve, monkeypatch) -> No
             fetch(base, "/api/health")
 
     assert calls["n"] == 1, f"5 次请求只该探 1 次（探了 {calls['n']} 次）"
+
+
+# ══════════════════════════ T16c：产物中心 ══════════════════════════
+
+
+def test_artifacts_returns_four_kinds(serve) -> None:
+    """T16c §2.1：`/api/artifacts` 返回 daily/brief/report/handoff 四类。"""
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(base, "/api/artifacts")
+    assert status == 200, raw
+    assert set(payload) >= {"items", "source", "truncated"}
+    kinds = {item["kind"] for item in payload["items"]}
+    assert kinds == {"daily", "brief", "report", "handoff"}
+    for item in payload["items"]:
+        for key in (
+            "kind",
+            "date",
+            "title",
+            "summary",
+            "path",
+            "size",
+            "mtime",
+            "available",
+        ):
+            assert key in item, f"缺字段 {key}"
+
+
+def test_artifacts_rejects_unknown_kind(serve) -> None:
+    """T16c §2.1：不认识的 kind ⇒ 400。"""
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(base, "/api/artifacts?kind=nope")
+    assert status == 400, raw
+    assert payload is not None and "error" in payload
+
+
+def test_artifacts_rejects_bad_limit(serve) -> None:
+    """T16c §2.1：limit 不是数字 ⇒ 400。"""
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(base, "/api/artifacts?limit=abc")
+    assert status == 400, raw
+    assert payload is not None and "error" in payload
+
+
+def test_artifacts_content_reads_whitelisted_file(serve) -> None:
+    """T16c §2.2：白名单内的文件可读。"""
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(
+            base, "/api/artifacts/content?path=" + "var%2Fai-briefs%2F2026-11-09.md"
+        )
+    assert status == 200, raw
+    assert "班底 AI 简报" in payload["content"]
+    assert payload["path"] == "var/ai-briefs/2026-11-09.md"
+
+
+def test_artifacts_content_rejects_escape(serve) -> None:
+    """T16c §2.2：`..` 逃逸 ⇒ 400（**不许读到白名单外**）。"""
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(
+            base, "/api/artifacts/content?path=" + "..%2F..%2F..%2Fetc%2Fpasswd"
+        )
+    assert status == 400, raw
+    assert payload is not None and "error" in payload
+
+
+def test_artifacts_content_returns_413_for_oversize(serve, tmp_path: Path) -> None:
+    """T16c §2.2：超 256KB ⇒ 413。"""
+    from v2.console import artifacts as art
+
+    big = tmp_path / "artifact-repo" / "docs" / "reports" / "big.md"
+    big.parent.mkdir(parents=True, exist_ok=True)
+    big.write_text("x" * (art.CONTENT_MAX_BYTES + 1), encoding="utf-8")
+
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(
+            base, "/api/artifacts/content?path=" + "docs%2Freports%2Fbig.md"
+        )
+    assert status == 413, raw
+    assert payload is not None and "error" in payload
+
+
+def test_artifacts_content_returns_404_for_missing(serve) -> None:
+    """T16c §2.2：文件不存在 ⇒ 404。"""
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(
+            base, "/api/artifacts/content?path=" + "var%2Fai-briefs%2F2099-01-01.md"
+        )
+    assert status == 404, raw
+    assert payload is not None and "error" in payload
+
+
+def test_artifacts_content_rejects_empty_path(serve) -> None:
+    """T16c §2.2：空 path ⇒ 400。"""
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(base, "/api/artifacts/content?path=")
+    assert status == 400, raw
+    assert payload is not None and "error" in payload
+
+
+# ══════════════════════════ T16c：执行器 ══════════════════════════
+
+
+def test_executors_returns_three_and_no_secret(serve, monkeypatch) -> None:
+    """T16c §2.3：三个执行器 + **响应全文扫不到凭据**。"""
+    from v2.console import executors as ex
+
+    monkeypatch.setattr(
+        ex,
+        "_claude_hand_model",
+        lambda: (
+            "claude-opus-5-5",
+            "fake-profile.json（base_url 主机 llmapi.pro）",
+            "fake.json",
+            "",
+        ),
+    )
+    monkeypatch.setattr(ex, "_dsh_session_model", lambda _home: ("m1", "src", ""))
+    monkeypatch.setattr(
+        ex, "_feishu_worker_model", lambda _home: ("m2", "src", "headless", "")
+    )
+
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(base, "/api/executors")
+    assert status == 200, raw
+    ids = [item["id"] for item in payload["executors"]]
+    assert ids == ["dsh-session", "claude-hand", "feishu-worker"]
+    for needle in ("sk-", "AUTH_TOKEN", "apiKey", "secret="):
+        assert needle.lower() not in raw.lower(), f"响应里出现了 {needle!r}"
+
+
+def test_executors_uses_cache(serve, monkeypatch) -> None:
+    """T16c §2.3：30 秒缓存 ⇒ 第二次请求**不重探**。
+
+    ⚠️ 执行器视图**复用共享的进程探测缓存**（`ConsoleApp.get_probe_cache`）
+    ⇒ 这里该数的是**模块级** `console.probe_processes` 的调用次数。
+    """
+    calls = {"n": 0}
+
+    def counting_probe() -> dict[str, dict[str, Any]]:
+        calls["n"] += 1
+        return {
+            "gateway": {"running": True, "detail": "假"},
+            "daily": {"running": True, "detail": "假"},
+            "claude": {"running": True, "detail": "假"},
+            "dsh": {"running": True, "detail": "假"},
+        }
+
+    monkeypatch.setattr(console, "probe_processes", counting_probe)
+
+    with serve(FakeM1()) as base:
+        first_status, _raw, first = fetch(base, "/api/executors")
+        second_status, _raw, second = fetch(base, "/api/executors")
+
+    assert first_status == 200 and second_status == 200
+    assert first["cached"] is False
+    assert second["cached"] is True
+    assert calls["n"] == 1, f"两次请求只该探 1 次（探了 {calls['n']} 次）"
+
+
+# ══════════════════════════ T16c：调度 ══════════════════════════
+
+
+def test_schedules_returns_list_and_errors(serve, monkeypatch) -> None:
+    """T16c §2.4：`/api/schedules` 返回列表 + errors。"""
+    from v2.console import schedules as sch
+
+    monkeypatch.setattr(
+        sch,
+        "collect",
+        lambda **_kwargs: sch.ScheduleSnapshot(
+            items=[
+                sch.ScheduleItem(
+                    id="cron_1",
+                    source="cron",
+                    title="巡检",
+                    expression="38 8 * * 1-5",
+                    timezone="Asia/Shanghai",
+                    status="active",
+                    last_run_at=None,
+                    next_run_at=None,
+                )
+            ],
+            errors=[],
+        ),
+    )
+
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(base, "/api/schedules")
+    assert status == 200, raw
+    assert set(payload) == {"schedules", "errors"}
+    assert payload["schedules"][0]["id"] == "cron_1"
+
+
+# ══════════════════════════ T16c：Phase 1 只读 ══════════════════════════
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH"])
+def test_write_methods_are_rejected(serve, method: str) -> None:
+    """T16c §1：**Phase 1 一律只读** ⇒ 写方法回 501。
+
+    **为什么**：控制台是驾驶舱，不该有写入口；有写入口就得配审计。
+    """
+    with serve(FakeM1()) as base:
+        status, _raw, _payload = fetch(base, "/api/runs", method=method)
+    assert status == 501, f"{method} 不该被接受（Phase 1 只读）"
+
+
+# ══════════════════════════ T16c：页面 ══════════════════════════
+
+
+def test_page_has_four_tabs_and_light_theme() -> None:
+    """T16c §3：页面有**四个页签** + **浅色**主题 + 字号不小于 13.5px。"""
+    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    for label in ("驾驶舱", "产物中心", "执行器", "调度"):
+        assert label in text, f"页面缺页签 {label}"
+    # 浅色：米白底 + 白卡片。
+    assert "#f7f8fa" in text, "底色不是米白"
+    assert "#ffffff" in text, "卡片不是白的"
+    # 强调色是靛蓝。
+    assert "#3b5bdb" in text
+    # 字号下限（正文 16–17px、辅助 ≥13.5px）—— 不许再把字做小。
+    assert "16.5px" in text
+    assert "13.5px" in text
+
+
+def test_page_has_no_write_buttons() -> None:
+    """T16c §1：页面**没有**切换/启停/审批按钮。"""
+    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    for word in ("切换执行器\"", "启停\"", "审批\"", "派活\""):
+        assert word not in text, f"页面出现了写操作按钮 {word!r}"
+    # 只发 GET。
+    assert 'method: "POST"' not in text
+    assert 'method: "PUT"' not in text
+    assert 'method: "DELETE"' not in text
+
+
+def test_page_refreshes_current_tab_every_15s() -> None:
+    """T16c §3：页面**每 15s** 刷新**当前页签**数据。"""
+    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    assert "15000" in text
+    assert "refreshCurrent" in text

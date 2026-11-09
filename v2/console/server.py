@@ -1,7 +1,10 @@
-"""本地控制台的 HTTP 服务 —— **纯标准库**（`http.server`），零第三方依赖。
+r"""本地控制台的 HTTP 服务 —— **纯标准库**（`http.server`），零第三方依赖。
 
 TASK-042 / T16a：一条命令起本地控制台，浏览器打开就能看
 **run 列表 → 详情 → 账链校验**，全离线。
+
+TASK-053 / T16c：Phase 1 **只读**驾驶舱 —— 追加三个只读 API
+（产物中心 / 执行器 / 调度）与一个四页签页面。
 
 ## 路由（全部 JSON，除 `/` 返回 HTML）
 
@@ -13,6 +16,13 @@ TASK-042 / T16a：一条命令起本地控制台，浏览器打开就能看
 | `GET /api/runs/{id}` | 透传 M1 快照；未知 run ⇒ 404 JSON |
 | `GET /api/runs/{id}/audit` | 透传 M1 的账链（entries + 校验结论） |
 | `GET /api/runs/{id}/audit/verify` | 校验结论 ⇒ `{ok, entries, reason}` |
+| `GET /api/artifacts?kind=all\|daily\|brief\|report\|handoff&limit=50` | 产物中心列表；任一来源坏掉 ⇒ 该来源不产出 + `errors`（**不 500**） |
+| `GET /api/artifacts/content?path=<相对仓根>` | 产物内容预览（**白名单根** + 后缀闸门 + 256KB 闸门） |
+| `GET /api/executors` | 三个执行器只读视图（**绝不回显凭据**）；30 秒缓存 |
+| `GET /api/schedules` | DSH 内置调度 + cron 任务（**只读**） |
+
+**Phase 1 一律只读** —— 本文件**没有任何**写接口（`do_POST` / `do_PUT` / `do_DELETE`
+都不存在 ⇒ 那些方法会回 501）。
 
 ## 红线（本文件怎么守住）
 
@@ -70,6 +80,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from v2.console import artifacts as artifacts_mod
+from v2.console import executors as executors_mod
+from v2.console import schedules as schedules_mod
 from v2.touch import rotation
 
 #: 仓根（本文件在 `<仓根>/v2/console/` 下 ⇒ 上两级）。
@@ -105,6 +118,10 @@ SOURCE_CHAIN_LOG = "chain_log"
 #: 进程探测用的关键字（**只匹配命令行里出现的脚本名**，不读任何配置）。
 GATEWAY_MARK = "feishu_gateway.py"
 DAILY_MARK = "daily_report.py"
+#: Claude Code 手的进程标记（命令行里出现 claude-code 的可执行路径）。
+CLAUDE_MARK = "claude-code"
+#: DSH 桌面端（Electron 壳）的进程标记。
+DSH_MARK = "DeepSeek Harness.exe"
 
 #: 进程探测命令的超时（秒）—— 探测不许把控制台卡住。
 PROBE_TIMEOUT_S = 10.0
@@ -153,28 +170,33 @@ def validate_port(port: int) -> int:
 
 
 def probe_processes() -> dict[str, dict[str, Any]]:
-    """探「网关 / 日报」两个常驻进程在不在跑。
+    """探四个常驻进程在不在跑（网关 / 日报 / Claude 手 / DSH 桌面端）。
 
     **口径（不许假装）**：
 
     * 探测命令跑不通（PowerShell 不在 / 超时 / 报错）⇒ `running = None`
       ⇒ **不知道**，不是「没跑」；
-    * 探测跑通但命令行里没有对应脚本 ⇒ `running = False`（**确实没跑**）；
+    * 探测跑通但命令行里没有对应标记 ⇒ `running = False`（**确实没跑**）；
     * 探测跑通且命中 ⇒ `running = True`。
 
     **实现**：本机**没有 psutil**、也**没有 wmic**（`tasklist` 只给镜像名、
     给不出命令行）⇒ 用 `subprocess` 调 PowerShell 的
     `Get-CimInstance Win32_Process`（与 `scripts/install_autostart.ps1` 同一口径）。
 
+    **一趟查全**（T16c）：四个标记**共用同一次** PowerShell 调用 ——
+    实测约 0.7 秒；执行器面板因此**不必**另起探测。
+
     **R6**：本函数**不**用子进程的退出码判成败 ——
     只看**输出里有没有命中**（退出码在这类探测里既不稳也不准）。
 
-    **代价**：这个探测**约 10 秒**（要起一个 PowerShell 进程）。
+    **代价**：这个探测要起一个 PowerShell 进程（**慢机器上可能 10 秒**）。
     ⇒ 调用方**必须**用多线程服务器（见模块 docstring「为什么用多线程服务器」）。
     """
     out: dict[str, dict[str, Any]] = {
         "gateway": {"running": None, "detail": ""},
         "daily": {"running": None, "detail": ""},
+        "claude": {"running": None, "detail": ""},
+        "dsh": {"running": None, "detail": ""},
     }
 
     shell = shutil.which("powershell") or shutil.which("pwsh")
@@ -184,8 +206,10 @@ def probe_processes() -> dict[str, dict[str, Any]]:
         return out
 
     script = (
-        "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" "
-        "| ForEach-Object { $_.CommandLine }"
+        "Get-CimInstance Win32_Process "
+        "-Filter \"Name='python.exe' or Name='node.exe' or Name='claude.exe' "
+        "or Name='DeepSeek Harness.exe'\" "
+        "| ForEach-Object { $_.Name + ' :: ' + $_.CommandLine }"
     )
     try:
         proc = subprocess.run(
@@ -209,10 +233,15 @@ def probe_processes() -> dict[str, dict[str, Any]]:
         return out
 
     joined = "\n".join(lines)
-    out["gateway"]["running"] = GATEWAY_MARK in joined
-    out["daily"]["running"] = DAILY_MARK in joined
-    out["gateway"]["detail"] = "在跑" if out["gateway"]["running"] else "没在跑"
-    out["daily"]["detail"] = "在跑" if out["daily"]["running"] else "没在跑"
+    marks = {
+        "gateway": GATEWAY_MARK,
+        "daily": DAILY_MARK,
+        "claude": CLAUDE_MARK,
+        "dsh": DSH_MARK,
+    }
+    for key, mark in marks.items():
+        out[key]["running"] = mark in joined
+        out[key]["detail"] = "在跑" if out[key]["running"] else "没在跑"
     return out
 
 
@@ -398,7 +427,8 @@ class ConsoleApp:
     * `client` —— M1 客户端（**注入点**：单测传假客户端，
       不发真 HTTP；生产用 `M1Client(base_url, stub=False)`）；
     * `chain_log` —— 兜底数据源（chain 事实日志）；
-    * `index_html` —— 页面文件。
+    * `index_html` —— 页面文件；
+    * `repo_root` —— 仓根（产物中心 / 执行器 / 调度都从这里找文件）。
     """
 
     m1_base_url: str = DEFAULT_M1_BASE_URL
@@ -406,12 +436,16 @@ class ConsoleApp:
     index_html: Path = field(default_factory=lambda: INDEX_HTML)
     client: Any = None
     m1_timeout_s: float = 5.0
+    #: 仓根（产物 / 执行器 / 调度的文件都从这里找）。
+    repo_root: Path = field(default_factory=lambda: REPO_ROOT)
     #: 进程探测的**短缓存**（T17a）—— `None` ⇒ 现造一个 30 秒的。
     probe_cache: Any = None
     #: 探测缓存的时长（秒）—— 可注入（单测用小值）。
     probe_cache_ttl_s: float = PROBE_CACHE_TTL_S
     #: 探测缓存的**时间源**（可注入 ⇒ 单测不用真等）。
     probe_cache_now_fn: Callable[[], float] = time.monotonic
+    #: 执行器视图的**短缓存**（T16c）—— `None` ⇒ 现造一个 30 秒的。
+    executor_cache: Any = None
 
     def get_probe_cache(self) -> ProcessProbeCache:
         """拿进程探测缓存（**没有就现造一个** ⇒ 依赖都从这里进，好测）。"""
@@ -421,6 +455,19 @@ class ConsoleApp:
                 now_fn=self.probe_cache_now_fn,
             )
         return self.probe_cache
+
+    def get_executor_cache(self) -> Any:
+        """拿执行器视图缓存（**没有就现造一个** ⇒ 依赖都从这里进，好测）。
+
+        **关键**：执行器视图的进程探测**复用共享的 `ProcessProbeCache`**
+        ⇒ 页面同时刷 `/api/health` 与 `/api/executors` 时**只起一个** PowerShell
+        （**不新增**进程探测调用）。
+        """
+        if self.executor_cache is None:
+            self.executor_cache = executors_mod.ExecutorCache(
+                probe=lambda: self.get_probe_cache().get()[0]
+            )
+        return self.executor_cache
 
     def get_client(self) -> Any:
         """拿 M1 客户端（**没注入就现造一个真 HTTP 的**）。
@@ -446,7 +493,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     路由分派见模块 docstring 的路由表。
     """
 
-    server_version = "V2Console/0.1"
+    server_version = "V2Console/0.2"
     protocol_version = "HTTP/1.1"
 
     # ── 工具 ──────────────────────────────────────────────────────
@@ -532,6 +579,18 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if tail == list(TRACE_VERIFY_SUFFIX):
                 self._serve_trace_verify(run_id)
                 return
+        if parts == ["artifacts"]:
+            self._serve_artifacts(query)
+            return
+        if parts == ["artifacts", "content"]:
+            self._serve_artifact_content(query)
+            return
+        if parts == ["executors"]:
+            self._serve_executors()
+            return
+        if parts == ["schedules"]:
+            self._serve_schedules()
+            return
         self._send_error(404, f"没有这个路由：/api/{'/'.join(parts)}")
 
     # ── 各路由的具体行为 ──────────────────────────────────────────
@@ -727,6 +786,80 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if not isinstance(payload, Mapping):
             return (502, "M1 返回的账链不是 JSON 对象")
         return dict(payload)
+
+    # ── T16c：产物中心 ────────────────────────────────────────────
+
+    def _serve_artifacts(self, query: Mapping[str, list[str]]) -> None:
+        """`GET /api/artifacts?kind=&limit=` —— 产物中心列表。
+
+        **口径**：
+        * 任一来源读不到 ⇒ **该来源不产出条目**，`errors` 里写明原因
+          （**不许整体 500，也不许编**）；
+        * `limit` 缺省 50、上限 200；`truncated` 说明被截断了。
+        """
+        kind = (query.get("kind") or [artifacts_mod.KIND_ALL])[0].strip() or artifacts_mod.KIND_ALL
+        limit = artifacts_mod.DEFAULT_LIMIT
+        raw_limit = (query.get("limit") or [""])[0]
+        if raw_limit:
+            try:
+                limit = int(raw_limit)
+            except (TypeError, ValueError):
+                self._send_error(400, f"limit 不合法：{raw_limit!r}")
+                return
+
+        try:
+            collection = artifacts_mod.collect(
+                Path(self.app.repo_root), kind=kind, limit=limit
+            )
+        except ValueError as exc:
+            self._send_error(400, str(exc))
+            return
+        self._send_json(200, collection.as_dict())
+
+    def _serve_artifact_content(self, query: Mapping[str, list[str]]) -> None:
+        """`GET /api/artifacts/content?path=` —— 产物内容预览。
+
+        **白名单**：`docs/reports` / `.handoff/outbox` / `var/ai-briefs` /
+        `var/daily-report.log`（单文件）⇒ `Path.resolve()` 后校验仍在白名单内
+        （防 `..` 逃逸）。
+        """
+        raw_path = (query.get("path") or [""])[0]
+        if not raw_path.strip():
+            self._send_error(400, "path 不能为空")
+            return
+        try:
+            payload = artifacts_mod.read_content(Path(self.app.repo_root), raw_path)
+        except artifacts_mod.ContentTooLarge as exc:
+            self._send_error(413, str(exc))
+            return
+        except artifacts_mod.ContentNotFound as exc:
+            self._send_error(404, str(exc))
+            return
+        except artifacts_mod.ContentForbidden as exc:
+            self._send_error(400, str(exc))
+            return
+        self._send_json(200, payload)
+
+    # ── T16c：执行器（只读）────────────────────────────────────────
+
+    def _serve_executors(self) -> None:
+        """`GET /api/executors` —— 三个执行器的只读视图。
+
+        **30 秒缓存** ⇒ 页面每 15 秒轮询也**只探一次**进程。
+        """
+        cache = self.app.get_executor_cache()
+        payload, cached, age_s = cache.get(Path(self.app.repo_root))
+        body = dict(payload)
+        body["cached"] = bool(cached)
+        body["age_s"] = round(float(age_s), 3)
+        self._send_json(200, body)
+
+    # ── T16c：调度（只读）─────────────────────────────────────────
+
+    def _serve_schedules(self) -> None:
+        """`GET /api/schedules` —— DSH 内置调度 + cron 任务（**只读**）。"""
+        snapshot = schedules_mod.collect()
+        self._send_json(200, snapshot.as_dict())
 
 
 # ═══════════════════════════ 服务器 ═══════════════════════════

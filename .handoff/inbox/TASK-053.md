@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-10 01:45 脑验收：924+4skip；四 API 12/12 验收；Playwright 截图无 JS 报错；只读 16 组合 501） |
 | _Boundary:_ | 改：`v2\console\server.py`、`v2\console\index.html`、新增 `v2\console\artifacts.py`、`v2\console\executors.py`、`v2\console\schedules.py`、测试 `tests\unit\test_console_artifacts.py`（新）、`tests\unit\test_console_executors.py`（新）、`tests\unit\test_console_schedules.py`（新）、`tests\unit\test_console_server.py`、`.handoff\outbox\RESULT-053.md` |
 | _Depends:_ | 控制台 MVP（T16a）与 `/runs` 摘要（T15b）；**只读**，不引入任何写操作 |
 | 依据 | 老大 2026-11-10 拍板「选 A」：驾驶舱 + 产物中心 + 执行器只读，2 天内可用；计划见 `docs/console-ui-plan-v0.1.md` |
