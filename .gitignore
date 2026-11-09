@@ -57,6 +57,7 @@ console/**/target/
 
 # ── 白名单补遗（必须放最后：git 规则「最后匹配的赢」）──────────
 # 运维脚本：AI 简报（只入脚本，不入存档/日志/锁/原始抓取）
+!var/ai-briefs/
 !var/ai-briefs/brief.py
 !var/ai-briefs/loop.ps1
 !var/ai-briefs/loop.cmd
