@@ -639,6 +639,101 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
   gap: 10px;
 }
 
+/* ── 派活（Phase 2D）───────────────────────────────────────── */
+
+.dispatch {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.dispatch__prompt {
+  font-family: var(--font-ui);
+  font-size: 16.5px;
+  line-height: 1.8;
+  padding: 12px 14px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--ink);
+  min-height: 92px;
+  resize: vertical;
+}
+.dispatch__prompt:focus {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 1px;
+}
+
+.dispatch__row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.dispatch__note {
+  font-size: 13.5px;
+  color: var(--ink-faint);
+  line-height: 1.7;
+}
+
+.jobs {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.job {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  padding: 11px 14px;
+}
+
+.job__top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.job__id {
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  color: var(--ink);
+}
+
+.job__exec {
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  color: var(--ink-dim);
+}
+
+.job__meta {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+  color: var(--ink-faint);
+  margin-top: 6px;
+}
+
+.job__summary {
+  font-size: 14.5px;
+  color: var(--ink-dim);
+  line-height: 1.8;
+  margin-top: 7px;
+  word-break: break-word;
+}
+
+.job__error {
+  font-size: 13.5px;
+  color: var(--bad);
+  line-height: 1.7;
+  margin-top: 6px;
+  word-break: break-word;
+}
+
 /* ── 空态 / 说明 ──────────────────────────────────────────── */
 
 .empty {
@@ -788,6 +883,30 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
           <span class="card__note">明说，不藏</span>
         </div>
         <div id="issues"></div>
+      </div>
+
+      <div class="card" style="margin-top:18px">
+        <div class="card__head">
+          <span class="card__title">派活</span>
+          <span class="card__note" id="dispatch-note">—</span>
+        </div>
+        <p class="readonly-note">只派 <b>worker</b>（飞书 worker profile）——
+          <b>手派单走脑侧 TASK 卡</b>，控制台不派手。同一时刻只允许跑一条活。</p>
+        <div class="dispatch">
+          <textarea class="dispatch__prompt" id="dispatch-prompt"
+                    placeholder="一句话说清要做什么"></textarea>
+          <div class="dispatch__row">
+            <select class="sel" id="dispatch-executor"></select>
+            <button class="btn" id="btn-dispatch">提交这条活</button>
+            <span class="dispatch__note" id="dispatch-result">—</span>
+          </div>
+        </div>
+
+        <div class="card__head" style="margin-top:18px">
+          <span class="card__title" style="font-size:17px">最近派活</span>
+          <span class="card__note" id="jobs-note">—</span>
+        </div>
+        <div id="jobs"></div>
       </div>
     </section>
 
@@ -1147,6 +1266,106 @@ async function decideApproval(action, btn) {
   }
   loadApprovals();
   if (currentTab === "schedules") { loadWriteLog(); }
+}
+
+/* ── 派活（Phase 2D）───────────────────────────────────────── */
+
+/** 任务状态 → 徽标颜色。 */
+const JOB_STATES = {
+  queued: "idle", running: "warn", ok: "ok", failed: "bad", timeout: "bad"
+};
+
+/** 任务状态 → 中文名。 */
+const JOB_LABELS = {
+  queued: "排队中", running: "跑着呢", ok: "完成", failed: "失败", timeout: "超时"
+};
+
+/** 填执行器下拉框（**只列 worker:*** —— 手派单走脑侧 TASK 卡）。 */
+function renderDispatchExecutors() {
+  const sel = $("dispatch-executor");
+  const options = (executorSettings && executorSettings.options) || {};
+  const profiles = options.worker_profiles || [];
+  const current = (executorSettings && executorSettings.current) || {};
+  const def = current.default_worker_profile || "";
+  if (!profiles.length) {
+    sel.innerHTML = '<option value="">(没读到可用的 worker profile)</option>';
+    return;
+  }
+  sel.innerHTML = profiles.map(function (p) {
+    return '<option value="worker:' + esc(p) + '"'
+      + (p === def ? " selected" : "") + ">worker:" + esc(p) + "</option>";
+  }).join("");
+}
+
+/** 提交一条活 —— **先二次确认**，再 POST（401 复用 token 框）。 */
+async function submitDispatch() {
+  const box = $("dispatch-prompt");
+  const sel = $("dispatch-executor");
+  const note = $("dispatch-result");
+  const prompt = box.value.trim();
+  if (!prompt) {
+    note.textContent = "先写一句要做什么。";
+    return;
+  }
+  if (!window.confirm("派这条活给 " + (sel.value || "(默认 worker)") + "？\n\n"
+    + prompt)) {
+    return;
+  }
+  const body = { prompt: prompt };
+  if (sel.value) { body.executor = sel.value; }
+  $("btn-dispatch").disabled = true;
+  const res = await postJSON("/api/dispatch", body);
+  $("btn-dispatch").disabled = false;
+  if (!res.ok) {
+    const code = errCode(res);
+    note.textContent = "没成：" + errText(res) + (code ? ("（" + code + "）") : "");
+    return;
+  }
+  const payload = res.payload || {};
+  note.textContent = "已排队 · job_id " + (payload.job_id || "—");
+  box.value = "";
+  loadJobs();
+}
+
+/** 拉最近的派活任务并渲染（**状态徽标 / 耗时 / 结果摘要 / 真错误**）。 */
+async function loadJobs() {
+  const res = await getJSON("/api/jobs?limit=20");
+  const box = $("jobs");
+  const note = $("jobs-note");
+  if (!res.ok || !res.payload) {
+    note.textContent = "取不到";
+    box.innerHTML = '<div class="empty">取不到派活任务列表：<b>'
+      + esc(errText(res)) + "</b></div>";
+    return;
+  }
+  const items = res.payload.items || [];
+  note.textContent = items.length + " 条 · 新的在前";
+  if (!items.length) {
+    box.innerHTML = '<div class="empty">还没有派过活（不是读不到，是真的没有）。</div>';
+    return;
+  }
+  box.innerHTML = '<div class="jobs">' + items.map(function (job) {
+    const st = String(job.status || "");
+    const dur = (typeof job.duration_ms === "number") ? (job.duration_ms + " ms") : "—";
+    let html = '<div class="job">'
+      + '<div class="job__top">'
+      + badge(JOB_STATES[st] || "idle", JOB_LABELS[st] || st)
+      + '<span class="job__id">' + esc(job.job_id || "—") + "</span>"
+      + '<span class="job__exec">' + esc(job.executor || "—") + "</span>"
+      + "</div>"
+      + '<div class="job__meta">'
+      + "<span>建 " + esc(shortTime(job.created_at)) + "</span>"
+      + "<span>耗时 " + esc(dur) + "</span>"
+      + "</div>"
+      + '<div class="job__summary">' + esc(job.prompt_preview || "") + "</div>";
+    if (job.result_summary) {
+      html += '<div class="job__summary">' + esc(job.result_summary) + "</div>";
+    }
+    if (job.error) {
+      html += '<div class="job__error">' + esc(job.error) + "</div>";
+    }
+    return html + "</div>";
+  }).join("") + "</div>";
 }
 
 /* ── 驾驶舱 ───────────────────────────────────────────── */
@@ -1637,7 +1856,14 @@ async function loadWriteLog() {
 /* ── 刷新节奏 ─────────────────────────────────────────── */
 
 async function refreshCurrent() {
-  if (currentTab === "cockpit") { await loadCockpit(); await loadApprovals(); return; }
+  if (currentTab === "cockpit") {
+    await loadCockpit();
+    await loadApprovals();
+    await refreshExecutorSettings();
+    renderDispatchExecutors();
+    await loadJobs();
+    return;
+  }
   if (currentTab === "artifacts") { await loadArtifacts(); return; }
   if (currentTab === "executors") {
     await refreshExecutorSettings();
@@ -1660,6 +1886,7 @@ function setAuto(on) {
 }
 
 $("btn-refresh").addEventListener("click", function () { refreshCurrent(); });
+$("btn-dispatch").addEventListener("click", function () { submitDispatch(); });
 $("btn-auto").addEventListener("click", function () { setAuto(!autoOn); });
 
 /* ── token 框 ── */

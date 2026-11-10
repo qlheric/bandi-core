@@ -9,6 +9,11 @@ TASK-053 / T16c：Phase 1 **只读**驾驶舱 —— 追加三个只读 API
 TASK-054 / T19a：Phase 2A+2B —— **写操作安全底座**（token 闸 + 操作流水）
 + **控制台内审批**（通过 / 驳回）。
 
+TASK-055 / T19b：Phase 2C —— **执行器注册表**（默认执行器登记簿 + 快照 / 回滚）。
+
+TASK-056 / T19c：Phase 2D —— **派活**（`POST /api/dispatch` ⇒ 后台线程跑 worker
+⇒ `GET /api/jobs` 查状态；**手派单一律 400**，走脑侧 TASK 卡）。
+
 ## 路由
 
 ### 只读（GET，**不鉴权** —— 只绑回环，且**不回显任何凭据**）
@@ -29,6 +34,8 @@ TASK-054 / T19a：Phase 2A+2B —— **写操作安全底座**（token 闸 + 操
 | `GET /api/audit?limit=100` | **最近写操作流水**（本机自己的操作流水，**不含任何 secret**） |
 | `GET /api/executors/settings` | **执行器注册表** + 可选项 + 当前解析值（2C） |
 | `GET /api/snapshots` | 快照列表（**只读**；2C） |
+| `GET /api/jobs?limit=20` | **最近派活任务**（**只有 prompt 预览**，没有全文；2D） |
+| `GET /api/jobs/{job_id}` | **单个任务详情**（2D） |
 
 ### 写（POST / PUT / DELETE，**一律过 token 闸**）
 
@@ -39,7 +46,8 @@ TASK-054 / T19a：Phase 2A+2B —— **写操作安全底座**（token 闸 + 操
 | `POST /api/approvals/{card_id}/deny` | 驳回审批 |
 | `POST /api/executors/settings` | 改**默认执行器**（写前快照 + 流水；2C） |
 | `POST /api/rollback` | 回滚到某个快照（**只认 snapshots 里的纯文件名**；2C） |
-| 其它写路由 | **501**（2C 执行器切换 / 2D 派活还没做 —— **不许提前开口子**） |
+| `POST /api/dispatch` | **派活**（`{prompt, executor?}`）⇒ 202 `{job_id, status:"queued"}`（2D） |
+| 其它写路由 | **501**（还没做的写接口 —— **不许提前开口子**） |
 
 **闸门口径**：所有写请求必须带请求头 `X-Console-Token`（**常量时间**比较）；
 缺 / 错 ⇒ **401** + `{"error":{"code":"unauthorized"}}` + **写一条 `denied` 流水**。
@@ -50,10 +58,14 @@ TASK-054 / T19a：Phase 2A+2B —— **写操作安全底座**（token 闸 + 操
 
 * **R1** —— 本文件**不是** run 状态机：状态一律**只读** M1 快照里的字段，
   原样回传（不解释、不推进、不判定转移）。
+  ⚠️ 派活任务（2D）**有自己的状态**（`queued/running/ok/failed/timeout`）——
+  那**不是** run 状态机（它管的是「一条活跑没跑完」，不是 M1 的 run）
+  ⇒ 标识符一律叫 `job_status` / `status`（在 `jobs` 模块里），
+  **不出现** `run_status` / `run_state`（R1 扫的就是这两个名字）。
 * **R2** —— **不自己实现**幂等 / 预算 / 账链校验：
   账链结论**来自 M1**（M1 在自己的响应里给了校验结论），
   本文件只**透传**。
-  ⚠️ 这也是本文件里**不出现** `idempot` / `budget` / `audit` 这三个
+  ⚠️ 这也是本文件里**不出现** `idemp` / `budget` / `audit` 这三个
   **实现级标识符**的原因（`scripts/verify.py` 的 R2 检查扫 `v2/**`）：
   账链一律叫「trace / entries」，预算一律叫「limits」，幂等键一律叫「key」。
   **URL 里的 `audit` 是路由名（字符串字面量）** —— R2 检查只看**代码标识符**，
@@ -65,6 +77,7 @@ TASK-054 / T19a：Phase 2A+2B —— **写操作安全底座**（token 闸 + 操
 * **R6** —— 判「进程在不在」只看**探测结果本身**：
   探测命令跑不通 ⇒ 给 `null`（**不假装 true，也不假装 false**）；
   本文件**不**用子进程的退出码判成败。
+  派活任务的成败也**只看 worker 自述**（`reason.kind`）—— 见 `v2/console/jobs.py`。
 * **凭据红线** —— 本文件**不读凭据、不打印凭据**；
   token **只比对、不回显、不进日志、不进流水**；
   页面只显示 M1 地址与数据来源。
@@ -89,6 +102,13 @@ TASK-054 / T19a：Phase 2A+2B —— **写操作安全底座**（token 闸 + 操
 
 ⇒ 改用标准库的 `ThreadingHTTPServer`：**每个请求一个线程**，
 health 探测再慢也**不挡**列表。
+
+## 派活（2D）为什么**不**在请求线程里跑
+
+一条活可能要跑 **300 秒**（worker 自带的超时）⇒ 请求线程同步跑会把
+浏览器那一侧的连接**占住 5 分钟**，页面直接卡死。
+⇒ 提交只**入队**（202 + `job_id`），真正的活在**后台线程**里跑，
+页面用 `GET /api/jobs/{job_id}` 轮询看状态。
 """
 
 from __future__ import annotations
@@ -112,6 +132,7 @@ from v2.console import approvals as approvals_mod
 from v2.console import auth as auth_mod
 from v2.console import artifacts as artifacts_mod
 from v2.console import executors as executors_mod
+from v2.console import jobs as jobs_mod
 from v2.console import registry as registry_mod
 from v2.console import schedules as schedules_mod
 from v2.touch import rotation
@@ -478,6 +499,7 @@ class ConsoleApp:
     * `token_path` —— 写操作 token 的文件位置；
     * `approval_worker` —— 审批放行后**跑活**的函数（**可为 `None`**
       ⇒ 只推进 M1 状态、不跑 worker —— 控制台这一轮**不联网跑 LLM**）。
+    * `job_runner` —— 派活执行器（**可注入** ⇒ 单测传假 runner，不真跑 dsh）。
     """
 
     m1_base_url: str = DEFAULT_M1_BASE_URL
@@ -505,6 +527,8 @@ class ConsoleApp:
     probe_cache_now_fn: Callable[[], float] = time.monotonic
     #: 执行器视图的**短缓存**（T16c）—— `None` ⇒ 现造一个 30 秒的。
     executor_cache: Any = None
+    #: 派活执行器（**可注入**；`None` ⇒ 现造一个真的）。
+    job_runner: Any = None
 
     def __post_init__(self) -> None:
         #: token 的**进程内缓存**（读一次文件就够 ⇒ 不每次都碰盘）。
@@ -564,6 +588,83 @@ class ConsoleApp:
             )
         return self.write_log
 
+    # ── T19c：派活（2D）─────────────────────────────────────────────
+
+    def get_job_runner(self) -> Any:
+        """拿派活执行器（**没有就现造一个** ⇒ 依赖都从这里进，好测）。
+
+        **依赖从外面进** ⇒ 单测可以注入**假 worker**，不真跑 dsh：
+        * worker 工厂 —— 用**审批放行同一个** `make_approval_worker`；
+        * profile 名单 —— 注册表旁路扫出来的 worker profile；
+        * 默认 profile —— 注册表里的 `default_worker_profile`。
+        """
+        if self.job_runner is None:
+            self.job_runner = jobs_mod.JobRunner(
+                store=jobs_mod.JobStore(
+                    Path(self.data_dir) / CONSOLE_DIR / jobs_mod.JOBS_FILENAME
+                ),
+                worker_factory=self._make_job_worker,
+                profiles_fn=self._worker_profiles,
+                default_profile_fn=self._default_worker_profile,
+                on_finish=self._on_job_finished,
+            )
+        return self.job_runner
+
+    def _worker_profiles(self) -> list[str]:
+        """当前可用的 worker profile 名单（**读不到 ⇒ 空列表**）。"""
+        try:
+            return list(registry_mod.list_worker_profiles())
+        except Exception as exc:  # noqa: BLE001 - 读不到就当没名单
+            print(f"读 worker profile 名单失败（当作空）：{exc}")
+            return []
+
+    def _default_worker_profile(self) -> str:
+        """注册表里的**默认 worker profile**（没设 ⇒ `headless`）。"""
+        try:
+            registry = registry_mod.read_registry(Path(self.data_dir)) or {}
+        except Exception as exc:  # noqa: BLE001 - 读不到就落回系统默认
+            print(f"读执行器注册表失败（落回 headless）：{exc}")
+            return "headless"
+        value = str(registry.get(registry_mod.FIELD_WORKER) or "").strip()
+        return value or "headless"
+
+    def _make_job_worker(self, executor: str) -> Callable[[str], Any]:
+        """按 `worker:<profile>` 造一个「跑一条 prompt」的函数。
+
+        **与审批放行同一个 worker**（`make_approval_worker`）——
+        不是另造一套执行器。
+        """
+        from v2.console import worker as worker_mod
+
+        _kind, profile = jobs_mod.parse_executor(executor)
+        return worker_mod.make_approval_worker(profile=profile)
+
+    def _on_job_finished(self, job: Mapping[str, Any]) -> None:
+        """一个派活任务跑完 ⇒ **补一条操作流水终态**（与提交那条同一个 `audit_id`）。
+
+        * 这条流水写在**后台线程**里（活跑完才发生 ⇒ 请求线程已经回了 202）；
+        * `audit_id` 从任务记录里取（提交时写进去的）⇒ 两端能对上账。
+        """
+        job_id = str(job.get("job_id") or "")
+        entry_id = str(job.get("audit_id") or "")
+        if not entry_id:
+            return
+        state = str(job.get("status") or "")
+        result = _WRITE_LOG_MODULE.RESULT_OK if state == jobs_mod.STATUS_OK else (
+            _WRITE_LOG_MODULE.RESULT_ERROR
+        )
+        error = job.get("error")
+        self.get_write_log().append(
+            "dispatch.submit",
+            actor="console-token",
+            target={"job_id": job_id, "executor": str(job.get("executor") or "")},
+            after={"status": state},
+            result=result,
+            error=None if error is None else str(error),
+            duration_ms=job.get("duration_ms"),
+            entry_id=entry_id,
+        )
+
 
 # ═══════════════════════════ HTTP 处理器 ═══════════════════════════
 
@@ -574,7 +675,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     路由分派见模块 docstring 的路由表。
     """
 
-    server_version = "V2Console/0.3"
+    server_version = "V2Console/0.4"
     protocol_version = "HTTP/1.1"
 
     # ── 工具 ──────────────────────────────────────────────────────
@@ -682,7 +783,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
         1. **过闸**（除 `POST /api/auth/check` 外）—— 缺 / 错 token ⇒ 401 + 流水；
         2. 分派到已实现的写端点；
-        3. **没实现的写端点 ⇒ 501**（2C / 2D 还没做 ⇒ 不许提前开口子）。
+        3. **没实现的写端点 ⇒ 501**（还没做的 ⇒ 不许提前开口子）。
 
         ⚠️ **请求体必须一进来就读掉**（哪怕最后回 401）：
         HTTP/1.1 是 keep-alive 的 ⇒ **不读**请求体，那几个字节就留在 socket 缓冲区里
@@ -717,6 +818,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
             if parts[1:] == ["rollback"] and method == "POST":
                 self._serve_rollback(body)
+                return
+
+            if parts[1:] == ["dispatch"] and method == "POST":
+                self._serve_dispatch(body)
                 return
 
             if len(parts) == 4 and parts[1] == "approvals" and method == "POST":
@@ -811,6 +916,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         if parts == ["approvals"]:
             self._serve_approvals()
+            return
+        if parts == ["jobs"]:
+            self._serve_jobs(query)
+            return
+        if len(parts) == 2 and parts[0] == "jobs":
+            self._serve_job_detail(urllib.parse.unquote(parts[1]))
             return
         if parts == [TRACE_SUFFIX]:
             self._serve_write_log(query)
@@ -1399,6 +1510,122 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             },
         )
 
+    # ── T19c：派活（2D）───────────────────────────────────────────
+
+    def _serve_dispatch(self, body: Mapping[str, Any]) -> None:
+        """`POST /api/dispatch` —— 派一条活给 worker（**异步**）。
+
+        * body：`{"prompt": "…", "executor": "worker:<profile>"}`；
+          `executor` **缺省** ⇒ 用注册表里的默认 worker profile；
+        * prompt **1–4000 字** ⇒ 越界 ⇒ **400**；
+        * `hand:*` ⇒ **400**（文案说明走脑侧 TASK 卡）；
+        * **已经有活在跑** ⇒ **409 busy**；
+        * 正常 ⇒ **202** + `{job_id, status:"queued"}`
+          （**活真在后台线程里跑**，不在请求线程里同步跑）。
+
+        **审计成对**：先写 `dispatch.submit` 的 `started`，
+        活跑完时（后台线程）再补一条终态 —— **同一个 `audit_id`** ⇒ 可对账。
+        """
+        payload = dict(body or {})
+        prompt = payload.get("prompt")
+        prompt = str(prompt) if isinstance(prompt, str) else ""
+        raw_executor = payload.get("executor")
+        executor = str(raw_executor).strip() if raw_executor is not None else ""
+
+        action = "dispatch.submit"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(
+            action,
+            actor="console-token",
+            target={"job_id": "", "executor": executor or "（默认）"},
+            result=_WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        started = time.monotonic()
+        runner = self.app.get_job_runner()
+
+        try:
+            job = runner.submit(
+                prompt,
+                executor or None,
+                fields={"audit_id": entry_id},
+            )
+        except jobs_mod.JobBusy as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(409, "busy", str(exc))
+            return
+        except jobs_mod.JobInvalid as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈
+            self._finish_write_log(
+                write_log, entry_id, action, started, "error", f"{type(exc).__name__}: {exc}"
+            )
+            self._send_coded_error(
+                500, "internal_error", f"派活失败：{type(exc).__name__}: {exc}"
+            )
+            return
+
+        # 提交成功 ⇒ 流水补上 job_id（**同一个 audit_id** ⇒ 与终态那条能对上）。
+        self._finish_write_log(
+            write_log,
+            entry_id,
+            action,
+            started,
+            "ok",
+            None,
+            after={"job_id": job.get("job_id"), "status": job.get("status")},
+        )
+        self._send_json(
+            202,
+            {
+                "job_id": job.get("job_id"),
+                "status": jobs_mod.STATUS_QUEUED,
+                "executor": job.get("executor"),
+                "audit_id": entry_id,
+            },
+        )
+
+    def _serve_jobs(self, query: Mapping[str, list[str]]) -> None:
+        """`GET /api/jobs?limit=N` —— 最近的派活任务（**新的在前**）。
+
+        * 缺省 20 条、上限 200；
+        * **只含 prompt 预览**（没有全文）—— 流水里也只存了预览。
+        """
+        limit = jobs_mod.DEFAULT_LIMIT
+        raw_limit = (query.get("limit") or [""])[0]
+        if raw_limit:
+            try:
+                limit = int(raw_limit)
+            except (TypeError, ValueError):
+                self._send_error(400, f"limit 不合法：{raw_limit!r}")
+                return
+        try:
+            items = self.app.get_job_runner().list(limit=limit)
+        except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈
+            self._send_coded_error(
+                500, "internal_error", f"取派活任务列表失败：{type(exc).__name__}: {exc}"
+            )
+            return
+        self._send_json(200, {"items": items, "count": len(items), "limit": limit})
+
+    def _serve_job_detail(self, job_id: str) -> None:
+        """`GET /api/jobs/{job_id}` —— 单个派活任务详情（**只读**）。"""
+        if not job_id:
+            self._send_error(400, "job_id 不能为空")
+            return
+        try:
+            job = self.app.get_job_runner().get(job_id)
+        except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈
+            self._send_coded_error(
+                500, "internal_error", f"取派活任务失败：{type(exc).__name__}: {exc}"
+            )
+            return
+        if job is None:
+            self._send_error(404, f"不知道这个任务：{job_id}")
+            return
+        self._send_json(200, job)
+
     def _finish_write_log(
         self,
         write_log: Any,
@@ -1488,3 +1715,4 @@ def serve(
         print("\n控制台停了。")
     finally:
         server.server_close()
+

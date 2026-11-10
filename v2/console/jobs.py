@@ -1,0 +1,627 @@
+"""控制台的**派活任务**（TASK-056 / T19c · Phase 2D）。
+
+## 这一层负责什么
+
+把「老大在控制台里写一句话 ⇒ 交给 worker 跑 ⇒ 跑完能查」这条链**落地**：
+
+| 文件 | 作用 |
+|---|---|
+| `var/console/jobs.jsonl` | 任务流水（**追加式**，每次状态变化追加一行） |
+
+## 铁律（这一层的口径）
+
+* **不落完整 prompt** —— 流水里只存 **前 200 字预览** + **sha256**
+  （长文写进流水会把流水撑爆，也让流水变成一份「谁说了什么」的账）。
+* **同一时刻只允许 1 个 job** —— 忙的时候再提交 ⇒ **409 busy**
+  （控制台是给一个人用的，跑两遍会互相踩）。
+* **不许在请求线程里同步跑长活** —— 提交只入队（202），
+  干活在**后台线程**里（`threading.Thread` + 一个容量为 1 的队列）。
+* **手派单不走这里** —— `hand:*` 一律 400 并说明「手派单走脑侧 TASK 卡」
+  （手（Claude Code）由大脑派单，见 `.handoff/inbox/TASK-xxx.md`）。
+* **成败只由 worker 自述**（R6）—— 不拿子进程退出码判成败；
+  `exit` 字段记的是 worker 报上来的 `reason.kind` 原文。
+
+## 命名纪律
+
+本模块**不碰** M1 的账链、**不判幂等**、**不算预算**
+⇒ 代码标识符里避开那三个词（`scripts/verify.py` 的 R2 检查扫 `v2/**`）。
+流水文件里的 `audit_id` 字段名是**字符串字面量**（那是任务卡点名的字段名），
+不是标识符 ⇒ R2 依然是绿的。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import queue
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from v2.touch import rotation
+
+#: 本模块的日志器（**不打印任何凭据**）。
+LOGGER = logging.getLogger("v2.console.jobs")
+
+#: 任务流水的文件名（放在 `var/console/` 下面）。
+JOBS_FILENAME = "jobs.jsonl"
+
+#: 流水缺省位置（相对当前工作目录 ⇒ 生产上是仓根的 `var/console/`）。
+DEFAULT_LOG_PATH = Path("var") / "console" / JOBS_FILENAME
+
+#: 流水轮转阈值（字节）与保留天数（与控制台操作流水同口径）。
+MAX_BYTES = 8 * 1024 * 1024
+KEEP_DAYS = rotation.DEFAULT_KEEP_DAYS
+
+# ── 任务状态（**闭集**，页面按这几值上色）──────────────────────────
+STATUS_QUEUED = "queued"
+STATUS_RUNNING = "running"
+STATUS_OK = "ok"
+STATUS_FAILED = "failed"
+STATUS_TIMEOUT = "timeout"
+
+#: 终态（跑完了的状态集合）。
+TERMINAL_STATUSES: frozenset[str] = frozenset(
+    {STATUS_OK, STATUS_FAILED, STATUS_TIMEOUT}
+)
+
+# ── prompt 的边界 ────────────────────────────────────────────────
+#: prompt 的**最短**长度（1 字）。
+PROMPT_MIN_LEN = 1
+#: prompt 的**最长**长度（4000 字）。
+PROMPT_MAX_LEN = 4000
+#: 流水里存的**预览**长度（前 200 字）。
+PREVIEW_MAX_CHARS = 200
+#: 结果摘要的最大长度（200 字）。
+SUMMARY_MAX_CHARS = 200
+
+# ── 执行器的形状 ──────────────────────────────────────────────────
+#: worker 执行器的前缀（`worker:<profile>`）。
+EXECUTOR_WORKER = "worker"
+#: 手执行器的前缀（`hand:<profile>`）—— **本层一律拒**。
+EXECUTOR_HAND = "hand"
+
+#: 手派活被拒时的**固定文案**（页面直接显示这句话）。
+HAND_REJECTION = (
+    "手派单走脑侧 TASK 卡（.handoff/inbox/TASK-xxx.md）—— 控制台只派 worker，不派手。"
+)
+
+# ── 超时与列表 ────────────────────────────────────────────────────
+#: worker 自带的超时是 300 秒；任务超过这个数还没完 ⇒ 判 `timeout`。
+DEFAULT_TIMEOUT_S = 360.0
+#: 列表接口的缺省条数 / 上限。
+DEFAULT_LIMIT = 20
+MAX_LIMIT = 200
+
+
+class JobInvalid(ValueError):
+    """派活参数**不合法**（prompt 越界 / 执行器不认识 / profile 不在可选项里）。
+
+    ⇒ HTTP **400**。
+    """
+
+
+class JobBusy(RuntimeError):
+    """现在**已经有活正在跑** ⇒ 同一时刻只允许 1 个 job。
+
+    ⇒ HTTP **409**。
+    """
+
+
+# ═══════════════════════════ 小工具 ═══════════════════════════
+
+
+def now_iso() -> str:
+    """当前时刻（秒级 ISO 8601，带时区 ⇒ 解析回来不丢偏移）。"""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def prompt_sha256(prompt: str) -> str:
+    """prompt 的 sha256（十六进制）—— **用来认「是不是同一条 prompt」，不还原内容**。"""
+    return hashlib.sha256(str(prompt).encode("utf-8")).hexdigest()
+
+
+def prompt_preview(prompt: str, *, limit: int = PREVIEW_MAX_CHARS) -> str:
+    """prompt 的**预览**（前 N 字）—— 流水里**只有它**，没有全文。"""
+    text = str(prompt or "")
+    if len(text) <= limit:
+        return text
+    return text[:limit]
+
+
+def parse_executor(
+    executor: str,
+    *,
+    allowed_profiles: list[str] | None = None,
+) -> tuple[str, str]:
+    """把执行器串拆成 `(种类, profile)` ⇒ **不合法就抛 `JobInvalid`**。
+
+    * `worker:<profile>` —— **唯一支持的形状**；
+    * `hand:<profile>` —— **一律拒**（文案说明走脑侧 TASK 卡）；
+    * 别的形状 —— 拒；
+    * `allowed_profiles` **给了且非空** ⇒ profile 必须在里面
+      （写了没法用的 profile 等于让老大自己去修 ⇒ 不接受）。
+
+    :param allowed_profiles: 允许的 worker profile 名单；
+        `None` 或**空列表** ⇒ **不校验成员**（可选项读不到时不冤枉老大）。
+    :raises JobInvalid: 形状不合法 / profile 不在可选项里。
+    """
+    text = str(executor or "").strip()
+    if not text:
+        raise JobInvalid("executor 不能为空（缺省用注册表里的默认 worker）。")
+
+    kind, sep, profile = text.partition(":")
+    kind = kind.strip()
+    profile = profile.strip()
+
+    if kind == EXECUTOR_HAND:
+        raise JobInvalid(HAND_REJECTION)
+    if not sep or kind != EXECUTOR_WORKER:
+        raise JobInvalid(
+            f"执行器不认识：{text!r} —— 只支持 worker:<profile>（手派单走脑侧 TASK 卡）。"
+        )
+    if not profile:
+        raise JobInvalid(f"worker 执行器必须带 profile：{text!r}。")
+
+    if allowed_profiles:
+        if profile not in allowed_profiles:
+            raise JobInvalid(
+                f"worker profile {profile!r} 不在可选项里"
+                f"（可选：{'、'.join(allowed_profiles)}）。"
+            )
+    return EXECUTOR_WORKER, profile
+
+
+def summarize_result(result: Any) -> tuple[bool, str, str]:
+    """把 worker 的返回值压成 `(成没成, reason.kind, 摘要)`。
+
+    * 支持 `WorkerResult`（`v2/worker/headless.py` 的归一结果）
+      与**字典**（单测的假 worker）两种形状；
+    * **成败只由 worker 自述**（R6）—— 不看子进程退出码；
+    * 摘要取前 200 字。
+    """
+    ok = False
+    reason = ""
+    text = ""
+
+    if result is None:
+        return False, "", ""
+    if isinstance(result, Mapping):
+        ok = bool(result.get("success"))
+        reason = str(result.get("reason_kind") or "")
+        text = str(result.get("text") or "")
+    else:
+        ok = bool(getattr(result, "success", False))
+        reason = str(getattr(result, "reason_kind", "") or "")
+        text = str(getattr(result, "text", "") or "")
+
+    return ok, reason, text[:SUMMARY_MAX_CHARS]
+
+
+# ═══════════════════════════ 任务流水 ═══════════════════════════
+
+
+class JobStore:
+    """任务流水（**追加式** JSONL）。
+
+    * 每次**状态变化**追加一行（同一个 `job_id` 会有多行）；
+    * 读的时候**按 `job_id` 归并**，**最后一条**就是当前状态；
+    * **写盘失败只记 warning**（记不上账不该拦住干活 —— 账可以补，动作不能重来）。
+    """
+
+    def __init__(self, path: Path | str | None = None) -> None:
+        self.path = Path(path) if path is not None else DEFAULT_LOG_PATH
+        #: 进程内锁（同进程多线程写同一文件时不打架）。
+        self._lock = threading.Lock()
+
+    # ─── 写 ──────────────────────────────────────────────────────────
+
+    def append(self, job: Mapping[str, Any]) -> None:
+        """追加一条任务状态记录（**失败不抛**）。"""
+        line = json.dumps(dict(job), ensure_ascii=False) + "\n"
+        try:
+            # 轮转（超 8MB 就改名存档）—— 与控制台操作流水同一口径。
+            try:
+                rotation.rotate_if_needed(
+                    self.path, max_bytes=MAX_BYTES, keep_days=KEEP_DAYS, now=time.time()
+                )
+            except Exception:  # noqa: BLE001 - 轮转失败不许拖垮派活
+                pass
+            with self._lock:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with self.path.open("a", encoding="utf-8") as handle:
+                    handle.write(line)
+                    handle.flush()
+                    try:
+                        os.fsync(handle.fileno())
+                    except OSError:
+                        pass
+        except OSError as exc:
+            LOGGER.warning("写任务流水失败（已放弃这一条）：%s（%s）", self.path, exc)
+
+    # ─── 读 ──────────────────────────────────────────────────────────
+
+    def read_rows(self) -> list[dict[str, Any]]:
+        """读流水里的**全部**记录（**当前文件 + 近 7 天的轮转备份**，旧的在前）。
+
+        * 文件不存在 ⇒ `[]`（还没派过活，不是错）；
+        * **坏行跳过**（一行脏数据不该让整份历史读不出来）。
+        """
+        try:
+            rows = rotation.read_fact_log_lines(
+                self.path, keep_days=rotation.DEFAULT_KEEP_DAYS
+            )
+        except rotation.FactLogUnavailable as exc:
+            LOGGER.warning("读不到任务流水（当作空）：%s（%s）", self.path, exc)
+            return []
+        except OSError as exc:
+            LOGGER.warning("读不到任务流水（当作空）：%s（%s）", self.path, exc)
+            return []
+        return [dict(row) for row in rows if isinstance(row, Mapping)]
+
+    def read_latest(self) -> list[dict[str, Any]]:
+        """读流水并**按 `job_id` 归并** ⇒ 每个 job 的**最新一条**。
+
+        * 顺序按**首次出现**（流水是追加式 ⇒ 早期的在前）。
+        """
+        order: list[str] = []
+        merged: dict[str, dict[str, Any]] = {}
+        for row in self.read_rows():
+            job_id = str(row.get("job_id") or "")
+            if not job_id:
+                continue
+            if job_id not in merged:
+                order.append(job_id)
+            merged[job_id] = row
+        return [merged[job_id] for job_id in order]
+
+
+# ═══════════════════════════ 派活执行器 ═══════════════════════════
+
+
+class JobRunner:
+    """派活的**执行器**：提交入队，后台单线程干活。
+
+    ## 线程模型
+
+    * 一个**容量为 1 的队列**（`queue.Queue(maxsize=1)`）；
+    * 一个**后台线程**（按需启动，跑完最后一个就退出，下次提交再起）——
+      ⇒ 「同一时刻只允许 1 个 job」这条规矩由**「忙」标志**保证，
+      队列容量只当第二道保险；
+    * **请求线程绝不跑长活** —— 提交只入队并立刻回 202。
+
+    ## 「忙」为什么不能只看队列
+
+    后台线程**立刻**就把队列取空了 ⇒ 队列空着**不代表**「没有活在跑」
+    ⇒ 只看队列的话，第二条会插队跑起来（老大以为串行，其实并发）。
+    ⇒ 「忙」由 `_busy` 标志说了算：**入队即置位**，活跑完才清。
+
+    ## 依赖都从这里进（⇒ 单测可以注入假 worker，不真跑 dsh）
+
+    * `worker_factory` —— `(executor 串) ⇒ 跑一条 prompt 的函数`；
+    * `profiles_fn` —— 当前可用的 worker profile 名单；
+    * `default_profile_fn` —— 注册表里的默认 worker profile；
+    * `on_finish` —— 一个 job 跑完后的回调（server 用它记流水终态）。
+    """
+
+    def __init__(
+        self,
+        *,
+        store: JobStore | None = None,
+        worker_factory: Callable[[str], Callable[[str], Any]] | None = None,
+        profiles_fn: Callable[[], list[str]] | None = None,
+        default_profile_fn: Callable[[], str] | None = None,
+        on_finish: Callable[[Mapping[str, Any]], None] | None = None,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+    ) -> None:
+        self.store = store if store is not None else JobStore()
+        self._worker_factory = worker_factory
+        self._profiles_fn = profiles_fn
+        self._default_profile_fn = default_profile_fn
+        self._on_finish = on_finish
+        self.timeout_s = float(timeout_s)
+        #: 容量为 1 的队列 —— **满了就是忙**（第二道保险）。
+        self._queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+        self._thread: threading.Thread | None = None
+        self._thread_lock = threading.Lock()
+        #: 「现在有活」标志（**入队即置位**，跑完才清）。
+        self._busy = False
+        self._busy_lock = threading.Lock()
+
+    # ── 依赖解析 ────────────────────────────────────────────────────
+
+    def profiles(self) -> list[str]:
+        """当前可用的 worker profile 名单（**读不到 ⇒ 空列表**）。"""
+        if self._profiles_fn is None:
+            return []
+        try:
+            return list(self._profiles_fn() or [])
+        except Exception as exc:  # noqa: BLE001 - 读不到就当没名单
+            LOGGER.warning("读 worker profile 名单失败（当作空）：%s", exc)
+            return []
+
+    def default_profile(self) -> str:
+        """注册表里的默认 worker profile（**没设 ⇒ `headless`**）。"""
+        if self._default_profile_fn is None:
+            return "headless"
+        try:
+            value = str(self._default_profile_fn() or "").strip()
+        except Exception as exc:  # noqa: BLE001 - 读不到就落回系统默认
+            LOGGER.warning("读默认 worker profile 失败（落回 headless）：%s", exc)
+            return "headless"
+        return value or "headless"
+
+    def resolve_executor(self, executor: str | None) -> tuple[str, str]:
+        """把「页面传来的 executor（可空）」解析成 `(种类, profile)`。
+
+        * 空 ⇒ 用注册表的默认 worker profile；
+        * 非空 ⇒ 照 `parse_executor` 的口径校验。
+
+        :raises JobInvalid: 参数不合法。
+        """
+        allowed = self.profiles()
+        if executor is None or not str(executor).strip():
+            profile = self.default_profile()
+            return parse_executor(
+                f"{EXECUTOR_WORKER}:{profile}", allowed_profiles=allowed
+            )
+        return parse_executor(str(executor), allowed_profiles=allowed)
+
+    # ── 提交 ────────────────────────────────────────────────────────
+
+    def submit(
+        self,
+        prompt: str,
+        executor: str | None = None,
+        *,
+        fields: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """提交一条活 ⇒ 返回**入队后**的任务记录（`status="queued"`）。
+
+        :raises JobInvalid: prompt 越界 / 执行器不合法。
+        :raises JobBusy: 已经有活在跑（**「忙」标志已置位**）。
+        """
+        text = str(prompt or "")
+        if len(text) < PROMPT_MIN_LEN:
+            raise JobInvalid("prompt 不能为空。")
+        if len(text) > PROMPT_MAX_LEN:
+            raise JobInvalid(
+                f"prompt 超长（{len(text)} 字）—— 上限 {PROMPT_MAX_LEN} 字。"
+            )
+
+        kind, profile = self.resolve_executor(executor)
+
+        # 「忙」的判定与占位**在同一个锁里** ⇒ 两条并发提交不可能都过。
+        with self._busy_lock:
+            if self._busy:
+                raise JobBusy(
+                    "现在有活正在跑（同一时刻只允许一个 job）—— 等它跑完再提交。"
+                )
+            self._busy = True
+
+        job: dict[str, Any] = {
+            "job_id": uuid.uuid4().hex[:12],
+            "created_at": now_iso(),
+            "started_at": None,
+            "finished_at": None,
+            "executor": f"{kind}:{profile}",
+            "prompt_sha256": prompt_sha256(text),
+            "prompt_preview": prompt_preview(text),
+            "status": STATUS_QUEUED,
+            "exit": None,
+            "error": None,
+            "duration_ms": None,
+            "result_summary": "",
+        }
+        # `fields` 里可以带额外字段（如流水里的 `audit_id`）。
+        for key, value in dict(fields or {}).items():
+            job[str(key)] = value
+
+        try:
+            self._queue.put_nowait({"job": job, "prompt": text})
+        except queue.Full:
+            # 队列也满了（理论上是「忙」的另一道保险）⇒ **把标志还回去**。
+            with self._busy_lock:
+                self._busy = False
+            raise JobBusy(
+                "现在有活正在跑（同一时刻只允许一个 job）—— 等它跑完再提交。"
+            ) from None
+
+        self.store.append(job)
+        self._ensure_worker()
+        return dict(job)
+
+    # ── 后台线程 ────────────────────────────────────────────────────
+
+    def _ensure_worker(self) -> None:
+        """确保后台线程在跑（**没有就起一个**）。"""
+        with self._thread_lock:
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._loop, name="console-job-runner", daemon=True
+            )
+            self._thread = thread
+            thread.start()
+
+    def _loop(self) -> None:
+        """后台线程的主循环 —— 队列空了就**退出**（下次提交再起）。"""
+        while True:
+            try:
+                payload = self._queue.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self._run_one(payload)
+            except Exception as exc:  # noqa: BLE001 - 一个 job 崩了不许带死线程
+                LOGGER.warning("跑 job 时内部异常：%s", exc)
+            finally:
+                self._queue.task_done()
+                # 活干完了（**或崩了**）⇒ 「忙」标志清掉
+                # （下一条可以提交了）。
+                #
+                # **为什么放这里而不是 `_run_one` 里**：`_run_one` 内部
+                # 若抛异常，标志就永远清不掉 ⇒ 控制台从此「永远忙」
+                # ⇒ 派活彻底瘫掉。
+                with self._busy_lock:
+                    self._busy = False
+
+    def _run_one(self, payload: Mapping[str, Any]) -> None:
+        """真跑一条活（**在后台线程里**）。
+
+        * 跑之前先记一条 `running`；
+        * 跑完记一条终态（`ok` / `failed` / `timeout`）；
+        * **成败只看 worker 自述**（R6）—— 不拿退出码判成败。
+        """
+        job = dict(payload.get("job") or {})
+        prompt = str(payload.get("prompt") or "")
+
+        job["status"] = STATUS_RUNNING
+        job["started_at"] = now_iso()
+        self.store.append(job)
+
+        started = time.monotonic()
+        ok = False
+        reason = ""
+        summary = ""
+        error: str | None = None
+        try:
+            worker = self._make_worker(str(job.get("executor") or ""))
+            result = worker(prompt)
+            ok, reason, summary = summarize_result(result)
+            if not ok:
+                error = f"worker 没干完（reason.kind={reason or '（没有 turn_end 事件）'}）。"
+        except Exception as exc:  # noqa: BLE001 - 执行器炸了 ⇒ 记失败，不带崩线程
+            error = f"{type(exc).__name__}: {exc}"
+
+        duration_ms = int((time.monotonic() - started) * 1000)
+
+        if duration_ms > self.timeout_s * 1000:
+            status = STATUS_TIMEOUT
+            error = error or f"超过 {int(self.timeout_s)} 秒还没结束（按看门狗判超时）。"
+        elif ok:
+            status = STATUS_OK
+        else:
+            status = STATUS_FAILED
+
+        # **先清「忙」标志，再写终态流水**（顺序有意义）。
+        #
+        # **为什么**：worker 已经返回了（**真的跑完了**，没有活在跑）
+        # ⇒ 放下一条进来是安全的；而若「写完流水才清标志」，
+        # 客户端一旦从流水里读到 `ok`，标志**可能还没清**
+        # ⇒ 紧接着提交第二条会撞上**假 409**（真竞态）。
+        with self._busy_lock:
+            self._busy = False
+
+        job["status"] = status
+        job["finished_at"] = now_iso()
+        job["exit"] = reason or None
+        job["error"] = error
+        job["duration_ms"] = duration_ms
+        job["result_summary"] = summary
+        self.store.append(job)
+
+        if self._on_finish is not None:
+            try:
+                self._on_finish(dict(job))
+            except Exception as exc:  # noqa: BLE001 - 回调炸了不许改 job 的结论
+                LOGGER.warning("job 终态回调失败：%s", exc)
+
+
+    def _make_worker(self, executor: str) -> Callable[[str], Any]:
+        """造一个「跑一条 prompt」的函数（**依赖从外面进** ⇒ 单测可注入）。"""
+        if self._worker_factory is None:
+            raise JobInvalid("没配 worker 执行器（控制台派活跑不起来）。")
+        return self._worker_factory(executor)
+
+    # ── 查询 ────────────────────────────────────────────────────────
+
+    def get(self, job_id: str) -> dict[str, Any] | None:
+        """查一个 job（**查不到 ⇒ `None`**）。"""
+        wanted = str(job_id or "").strip()
+        if not wanted:
+            return None
+        for row in self.store.read_latest():
+            if str(row.get("job_id") or "") == wanted:
+                return self._effective(row)
+        return None
+
+    def list(self, limit: int = DEFAULT_LIMIT) -> list[dict[str, Any]]:
+        """列最近的 job（**新的在前**）。"""
+        try:
+            count = int(limit)
+        except (TypeError, ValueError):
+            count = DEFAULT_LIMIT
+        count = max(0, min(count, MAX_LIMIT))
+        rows = self.store.read_latest()
+        rows.reverse()  # 追加式流水 ⇒ 末尾最新 ⇒ 倒序就是「新的在前」
+        return [self._effective(row) for row in rows[:count]]
+
+    def _effective(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        """把一条流水记录变成「现在看到的样子」。
+
+        **惰性超时判定**：还在 `running`、但已经超过看门狗时限
+        ⇒ 显示成 `timeout`（**不等后台线程自己醒**）。
+        """
+        job = dict(row)
+        if str(job.get("status") or "") == STATUS_RUNNING:
+            started = job.get("started_at")
+            elapsed = self._elapsed_s(started)
+            if elapsed is not None and elapsed > self.timeout_s:
+                job["status"] = STATUS_TIMEOUT
+                job["error"] = job.get("error") or (
+                    f"超过 {int(self.timeout_s)} 秒还没结束（按看门狗判超时）。"
+                )
+        return job
+
+    def _elapsed_s(self, started_at: Any) -> float | None:
+        """从 `started_at` 到现在过了多少秒（**算不出来 ⇒ `None`**）。"""
+        text = str(started_at or "").strip()
+        if not text:
+            return None
+        try:
+            stamp = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - stamp).total_seconds()
+
+
+__all__ = [
+    "DEFAULT_LIMIT",
+    "DEFAULT_LOG_PATH",
+    "DEFAULT_TIMEOUT_S",
+    "EXECUTOR_HAND",
+    "EXECUTOR_WORKER",
+    "HAND_REJECTION",
+    "JOBS_FILENAME",
+    "KEEP_DAYS",
+    "MAX_BYTES",
+    "MAX_LIMIT",
+    "PREVIEW_MAX_CHARS",
+    "PROMPT_MAX_LEN",
+    "PROMPT_MIN_LEN",
+    "STATUS_FAILED",
+    "STATUS_OK",
+    "STATUS_QUEUED",
+    "STATUS_RUNNING",
+    "STATUS_TIMEOUT",
+    "SUMMARY_MAX_CHARS",
+    "TERMINAL_STATUSES",
+    "JobBusy",
+    "JobInvalid",
+    "JobRunner",
+    "JobStore",
+    "now_iso",
+    "parse_executor",
+    "prompt_preview",
+    "prompt_sha256",
+    "summarize_result",
+]

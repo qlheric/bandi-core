@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-11 02:50 脑验收：真机派活 37.2s 得“7”；浏览器回归通过；1068+4skip） |
 | _Boundary:_ | 改：`v2\console\server.py`、`v2\console\index.html`；新增 `v2\console\jobs.py`；测试 `tests\unit\test_console_jobs.py`（新）、`test_console_server.py`；`.handoff\outbox\RESULT-056.md` |
 | _Depends:_ | 2A（token/审计）、2C（注册表）；设计见 `docs/console-ui-plan-v0.2-phase2.md` §六 |
 | 依据 | 老大 2026-11-10 批准 Phase 2；2A/2B 上线（`3897557`）、2C 上线（待本卡后提交） |
