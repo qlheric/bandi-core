@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-11 01:40 脑验收：1033+4skip；真机 401/400/快照/回滚；worker 选项收敛到 headless） |
 | _Boundary:_ | 改：`v2\console\server.py`、`v2\console\index.html`、`v2\console\executors.py`；新增 `v2\console\registry.py`（或并入 executors）、测试 `tests\unit\test_console_registry.py`（新）、`test_console_server.py`；`.handoff\outbox\RESULT-055.md` |
 | _Depends:_ | TASK-054（token/审计/审批）；设计见 `docs/console-ui-plan-v0.2-phase2.md` §五 |
 | 依据 | 老大 2026-11-10 批准 Phase 2；2A/2B 已上线（V2 `3897557`） |

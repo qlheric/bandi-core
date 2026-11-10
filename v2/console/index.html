@@ -534,6 +534,75 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
 .kv dd { margin: 0; color: var(--ink); word-break: break-all; }
 .kv dd.mono { font-family: var(--font-mono); font-size: 13.5px; }
 
+/* ── 默认执行器（Phase 2C）────────────────────────────────── */
+
+.exec__default {
+  margin-top: 14px;
+  padding-top: 13px;
+  border-top: 1px dashed var(--rule);
+}
+
+.exec__default-title {
+  font-size: 13.5px;
+  color: var(--ink-faint);
+  margin-bottom: 8px;
+}
+
+.exec__default-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.sel {
+  font-family: var(--font-ui);
+  font-size: 14.5px;
+  padding: 6px 10px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--ink);
+  min-width: 160px;
+}
+
+.exec__default-note {
+  font-size: 13.5px;
+  color: var(--ink-faint);
+  line-height: 1.7;
+  margin-top: 7px;
+}
+
+.snapshots {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.snapshot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  padding: 11px 14px;
+}
+
+.snapshot__name {
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  color: var(--ink);
+  word-break: break-all;
+}
+
+.snapshot__meta {
+  font-size: 13.5px;
+  color: var(--ink-faint);
+}
+
 /* ── 待审批卡（Phase 2B）──────────────────────────────────── */
 
 .approvals {
@@ -745,9 +814,18 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
 
     <!-- ── ③ 执行器 ── -->
     <section class="pane" id="pane-executors">
-      <p class="readonly-note">只读面板 —— 切换执行器 / 改模型是 Phase 2C 的事，这里没有任何写按钮。</p>
+      <p class="readonly-note">执行器面板 —— 上半部分是<b>只读</b>现状；下半部分是 Phase 2C 的<b>默认执行器登记簿</b>
+        （只写控制台自己的登记簿 <b>var/console/executors.json</b>，<b>不改</b> DSH / Claude 的原配置）。</p>
       <div id="exec-errors"></div>
       <div class="execs" id="execs"></div>
+
+      <div class="card" style="margin-top:18px">
+        <div class="card__head">
+          <span class="card__title">快照与回滚</span>
+          <span class="card__note" id="snapshots-note">—</span>
+        </div>
+        <div id="snapshots"></div>
+      </div>
     </section>
 
     <!-- ── ④ 调度 ── -->
@@ -1273,7 +1351,16 @@ async function loadArtifactContent(path) {
   body.textContent = res.payload.content;
 }
 
-/* ── 执行器 ───────────────────────────────────────────── */
+/* ── 执行器（只读现状 + Phase 2C 默认执行器）───────────────── */
+
+/** 执行器 id → 注册表里的字段名（**口径一处**）。 */
+const DEFAULT_FIELD = {
+  "claude-hand": "default_hand_profile",
+  "feishu-worker": "default_worker_profile"
+};
+
+/** 当前注册表设置（页面内的一份副本，供渲染下拉框用）。 */
+let executorSettings = null;
 
 async function loadExecutors() {
   const res = await getJSON("/api/executors");
@@ -1304,10 +1391,165 @@ async function loadExecutors() {
         + "<dt>状态</dt><dd>" + badge(statusState, statusLabel) + "</dd>"
         + "<dt>最近活动</dt><dd>" + esc(ex.last_seen || "—") + "</dd>"
         + "<dt>备注</dt><dd>" + esc(ex.note || "—") + "</dd>"
-        + "</dl></div>";
+        + "</dl>"
+        + defaultExecutorHTML(ex)
+        + "</div>";
     }).join("");
   }
   box.innerHTML = html;
+  bindDefaultExecutorButtons(box);
+}
+
+/** 每张执行器卡下方的「默认执行器」控件（**只有手与 worker 可改**）。 */
+function defaultExecutorHTML(ex) {
+  const field = DEFAULT_FIELD[ex.id];
+  if (!field) {
+    // 会话模型（脑）⇒ **只读展示**（改它属于动 DSH 的运行时）。
+    return '<div class="exec__default">'
+      + '<div class="exec__default-title">默认执行器</div>'
+      + '<div class="exec__default-row"><span class="badge" data-s="idle">只读</span></div>'
+      + '<div class="exec__default-note">由 DSH 运行时决定，控制台不改。</div>'
+      + "</div>";
+  }
+
+  const options = (executorSettings && executorSettings.options) || {};
+  const values = (ex.id === "claude-hand")
+    ? (options.hand_profiles || [])
+    : (options.worker_profiles || []);
+  const current = (executorSettings && executorSettings.current) || {};
+  const picked = current[field] || "";
+
+  let select = '<select class="sel" id="sel-' + esc(ex.id) + '">';
+  select += '<option value="">（未设置，用系统默认）</option>';
+  values.forEach(function (v) {
+    select += '<option value="' + esc(v) + '"' + (v === picked ? " selected" : "") + ">"
+      + esc(v) + "</option>";
+  });
+  select += "</select>";
+
+  return '<div class="exec__default">'
+    + '<div class="exec__default-title">默认执行器</div>'
+    + '<div class="exec__default-row">'
+    + select
+    + '<button class="btn" data-save-default="' + esc(ex.id) + '">保存为默认</button>'
+    + "</div>"
+    + '<div class="exec__default-note">当前：<b>'
+    + esc(picked || "（未设置，用系统默认）")
+    + "</b> —— 保存会先写快照（可回滚）。</div>"
+    + "</div>";
+}
+
+/** 把「保存为默认」按钮绑上事件。 */
+function bindDefaultExecutorButtons(box) {
+  for (const btn of box.querySelectorAll("button[data-save-default]")) {
+    btn.addEventListener("click", function () { saveDefaultExecutor(btn); });
+  }
+}
+
+/** 保存默认执行器 —— **先 confirm 二次确认**，再发请求。 */
+async function saveDefaultExecutor(btn) {
+  const exId = btn.dataset.saveDefault;
+  const field = DEFAULT_FIELD[exId];
+  const sel = $("sel-" + exId);
+  if (!field || !sel) { return; }
+
+  const value = sel.value;
+  const current = (executorSettings && executorSettings.current) || {};
+  const oldValue = current[field] || "（未设置，用系统默认）";
+  const newValue = value || "（未设置，用系统默认）";
+
+  if (value === "") {
+    alert("本轮 2C 只支持「选一个默认值」—— 取消设置（置空）还没做。");
+    return;
+  }
+  if (!window.confirm("把默认执行器从「" + oldValue + "」改为「" + newValue + "」？\n\n"
+    + "会写一份快照（可回滚），只改控制台自己的登记簿。")) {
+    return;
+  }
+
+  const body = {};
+  body[field] = value;
+  btn.disabled = true;
+  const res = await postJSON("/api/executors/settings", body);
+  btn.disabled = false;
+
+  if (!res.ok) {
+    const code = errCode(res);
+    alert("没成：" + errText(res) + (code ? "\n（错误码：" + code + "）" : ""));
+    return;
+  }
+  const payload = res.payload || {};
+  alert("已保存为默认：" + newValue
+    + (payload.snapshot ? ("\n快照：" + payload.snapshot) : ""));
+  await refreshExecutorSettings();
+  loadExecutors();
+  loadSnapshots();
+}
+
+/* ── 执行器注册表设置（Phase 2C）────────────────────────── */
+
+async function refreshExecutorSettings() {
+  const res = await getJSON("/api/executors/settings");
+  if (!res.ok || !res.payload) {
+    executorSettings = null;
+    return;
+  }
+  executorSettings = res.payload;
+}
+
+/* ── 快照与回滚（Phase 2C）──────────────────────────────── */
+
+async function loadSnapshots() {
+  const res = await getJSON("/api/snapshots");
+  const box = $("snapshots");
+  const note = $("snapshots-note");
+  if (!res.ok || !res.payload) {
+    note.textContent = "取不到";
+    box.innerHTML = '<div class="empty">取不到快照列表：<b>' + esc(errText(res)) + "</b></div>";
+    return;
+  }
+  const items = res.payload.snapshots || [];
+  note.textContent = items.length + " 份 · 新的在前";
+  if (!items.length) {
+    box.innerHTML = '<div class="empty">还没有快照（不是读不到，是真的没有）。<br>'
+      + "改一次默认执行器就会自动留一份。</div>";
+    return;
+  }
+  box.innerHTML = '<div class="snapshots">' + items.map(function (item) {
+    return '<div class="snapshot">'
+      + '<div><div class="snapshot__name">' + esc(item.name) + "</div>"
+      + '<div class="snapshot__meta">' + esc(item.created_at || "—") + " · "
+      + esc(bytes(item.size)) + "</div></div>"
+      + '<button class="btn btn--bad" data-rollback="' + esc(item.name)
+      + '">回滚到此版本</button>'
+      + "</div>";
+  }).join("") + "</div>";
+
+  for (const btn of box.querySelectorAll("button[data-rollback]")) {
+    btn.addEventListener("click", function () { doRollback(btn); });
+  }
+}
+
+/** 回滚 —— **二次确认**（回滚会覆盖当前注册表）。 */
+async function doRollback(btn) {
+  const name = btn.dataset.rollback;
+  if (!window.confirm("回滚到快照「" + name + "」？\n\n当前注册表会被覆盖成快照里的内容"
+    + "（覆盖前也会先留一份快照，撤得回来）。")) {
+    return;
+  }
+  btn.disabled = true;
+  const res = await postJSON("/api/rollback", { snapshot: name });
+  btn.disabled = false;
+
+  if (!res.ok) {
+    const code = errCode(res);
+    alert("没成：" + errText(res) + (code ? "\n（错误码：" + code + "）" : ""));
+    return;
+  }
+  alert("已回滚到：" + name);
+  await refreshExecutorSettings();
+  loadSnapshots();
+  loadExecutors();
 }
 
 /* ── 调度 ─────────────────────────────────────────────── */
@@ -1397,7 +1639,12 @@ async function loadWriteLog() {
 async function refreshCurrent() {
   if (currentTab === "cockpit") { await loadCockpit(); await loadApprovals(); return; }
   if (currentTab === "artifacts") { await loadArtifacts(); return; }
-  if (currentTab === "executors") { await loadExecutors(); return; }
+  if (currentTab === "executors") {
+    await refreshExecutorSettings();
+    await loadExecutors();
+    await loadSnapshots();
+    return;
+  }
   if (currentTab === "schedules") { await loadSchedules(); await loadWriteLog(); return; }
 }
 

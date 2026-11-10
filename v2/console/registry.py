@@ -1,0 +1,531 @@
+r"""控制台的**执行器注册表**（TASK-055 / T19b · Phase 2C）。
+
+## 这一层负责什么
+
+把「**派活默认执行器**」这件事**登记**下来，并管住它的**快照与回滚**：
+
+| 文件 | 作用 |
+|---|---|
+| `var/console/executors.json` | 注册表本身（console 自己的登记簿） |
+| `var/console/snapshots/<ts>-executors.json` | 写前快照（**逐字节**拷贝旧文件） |
+
+## 铁律（这一层的口径）
+
+* **不改 DSH / Claude 的原配置** —— 注册表是 console **自己**的登记簿；
+  将来要让切换真正影响派单，由 dispatcher 去读它（**2D 才做**）。
+* **不自动写文件** —— 注册表不存在时，GET **只返回**可选项与
+  「（未设置，用系统默认）」，**绝不**擅自造一个文件出来。
+* **写前必快照** —— 改注册表**先**把旧文件逐字节拷进 `snapshots/`，
+  再写新的 ⇒ 任何时候都能回滚。
+* **会话模型只读** —— `default_session_model` 由 **DSH 运行时**决定，
+  2C **不许改**（改它属于动 DSH 的运行时 ⇒ UI 置灰）。
+* **回滚防逃逸** —— 只接受**纯文件名**（不含分隔符、不含 `..`），
+  且必须落在 `snapshots/` 目录里。
+
+## 可选项从哪来（**只读扫描**，不写任何东西）
+
+* **Claude 手 profile** —— `G:\CodexData\claude-profiles\allow-*.json`
+  的**文件名**（去掉 `.json`）；
+* **飞书 worker profile** —— DSH home 下 `profiles/*/` 的**目录名**，
+  **只保留**含 `cordis.patch.yml` 或 `cordis.yml` 的目录
+  （⇒ 天然排除 `node_modules` 这种依赖目录）；
+* **DSH 会话模型** —— 从 `v2/console/executors.py` 的解析器取
+  （**只展示**，不可选）。
+
+## 命名纪律
+
+本模块**只做文件读写与选项扫描**；
+**写操作的流水（审计）由 `v2/console/server.py` 统一记**
+（本模块**不碰**那条流水 ⇒ 也就不必在标识符里出现那些词）。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Mapping
+
+from v2.console import executors as executors_mod
+
+#: 注册表文件名（放在 console 目录下）。
+REGISTRY_FILENAME = "executors.json"
+
+#: 快照目录名（放在 console 目录下）。
+SNAPSHOT_DIR_NAME = "snapshots"
+
+#: 快照文件名的固定后缀（`<时间戳>-executors.json`）。
+SNAPSHOT_SUFFIX = "-executors.json"
+
+#: 「这个默认值还没设」的**固定文案**（页面直接显示这句话）。
+NOT_SET_TEXT = "（未设置，用系统默认）"
+
+#: 注册表里三个字段名。
+FIELD_HAND = "default_hand_profile"
+FIELD_WORKER = "default_worker_profile"
+FIELD_SESSION = "default_session_model"
+FIELD_UPDATED = "updated_at"
+
+#: Claude 手 profile 的文件名通配（**只取 `allow-*`** —— 别的文件不是手线路）。
+HAND_PROFILE_GLOB = "allow-*.json"
+
+#: worker profile 目录里**必须有的**标记文件（**任选其一**就算 worker profile）。
+#:
+#: **为什么写死**：DSH home 的 `profiles/` 下还躺着 `node_modules` 这种
+#: 依赖目录 ⇒ 光看目录名会把它们当成可选执行器 ⇒ 只认这两个配置文件。
+WORKER_PROFILE_MARKS: tuple[str, ...] = ("cordis.patch.yml", "cordis.yml")
+
+#: worker profile 的**排除名单**（**写死并注释**：非 worker 的目录）。
+#:
+#: * `node_modules` —— npm 依赖目录（不是 profile，只是恰好没标记文件）；
+#: * `desktop` —— **DSH 桌面端（脑）**的 profile，不是 worker；
+#: * `agentteam-web` —— agentteam 的 Web 前端壳（不是派活执行器）；
+#: * `web` / `agentteam` —— DSH 的 Web/团队壳，不是派活执行器；
+#: * `holguardtest` —— 实验/测试 profile（不是生产 worker）。
+WORKER_PROFILE_EXCLUDE: frozenset[str] = frozenset(
+    {"node_modules", "desktop", "agentteam-web", "web", "agentteam", "holguardtest"}
+)
+
+#: 快照文件名的**安全形状**（纯文件名，不含分隔符与 `..`）。
+#:
+#: **为什么这么严**：回滚接口吃的是老大（页面）传回来的字符串
+#: ⇒ 任何带路径分隔符或 `..` 的输入都可能在**目录外**读写文件。
+_SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+class RegistryError(ValueError):
+    """注册表操作**参数不合法**（值不在可选项里 / 名字不合法）。
+
+    ⇒ HTTP **400**。
+    """
+
+
+class SnapshotNotFound(LookupError):
+    """要回滚的快照**不存在**。
+
+    ⇒ HTTP **404**。
+    """
+
+
+# ═══════════════════════════ 路径 ═══════════════════════════
+
+
+def console_dir(data_dir: Path | str) -> Path:
+    """控制台自己的目录（`var/console`）。"""
+    return Path(data_dir) / "console"
+
+
+def registry_file(data_dir: Path | str) -> Path:
+    """注册表文件的位置（`var/console/executors.json`）。"""
+    return console_dir(data_dir) / REGISTRY_FILENAME
+
+
+def snapshot_dir(data_dir: Path | str) -> Path:
+    """快照目录的位置（`var/console/snapshots`）。"""
+    return console_dir(data_dir) / SNAPSHOT_DIR_NAME
+
+
+# ═══════════════════════════ 读注册表 ═══════════════════════════
+
+
+def read_registry(data_dir: Path | str) -> dict[str, Any] | None:
+    """读注册表 ⇒ `dict`；**文件不存在 ⇒ `None`**（不是空字典）。
+
+    **为什么不返回空字典**：空字典与「还没设过」在语义上不同 ——
+    前者说「设过但没值」，后者说「压根没这个文件」。
+    文件坏了（不是 JSON / 不是对象）⇒ 也当 `None`（并在 `errors` 里说明）。
+    """
+    path = registry_file(data_dir)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    return {str(k): v for k, v in parsed.items()}
+
+
+def read_registry_bytes(data_dir: Path | str) -> bytes | None:
+    """读注册表的**原始字节**（回滚/快照要的逐字节内容）。"""
+    try:
+        return registry_file(data_dir).read_bytes()
+    except OSError:
+        return None
+
+
+# ═══════════════════════════ 可选项扫描 ═══════════════════════════
+
+
+def list_hand_profiles(profiles_dir: Path | str | None = None) -> list[str]:
+    """可用的 **Claude 手 profile** 名（`allow-*` 文件名，去掉 `.json`）。
+
+    * 目录取不到 ⇒ `[]`（**不编**名字）；
+    * 结果**按字典序**排（页面下拉框稳定）。
+    """
+    folder = Path(profiles_dir) if profiles_dir is not None else executors_mod.CLAUDE_PROFILES_DIR
+    try:
+        paths = sorted(folder.glob(HAND_PROFILE_GLOB))
+    except OSError:
+        return []
+    return [path.stem for path in paths if path.is_file()]
+
+
+def list_worker_profiles(dsh_home: Path | str | None = None) -> list[str]:
+    """可用的 **飞书 worker profile** 名（DSH home 下 `profiles/*/` 的目录名）。
+
+    **筛选规则（写死）**：
+
+    1. 目录里**含** `cordis.patch.yml` 或 `cordis.yml` ⇒ 才是 profile；
+    2. 命中排除名单（`node_modules` / `desktop` / `agentteam-web`）⇒ 去掉；
+    3. 结果**按字典序**排。
+
+    ⚠️ DSH home 找不着 ⇒ `[]`（**不猜**有哪些 worker）。
+    """
+    home = Path(dsh_home) if dsh_home is not None else executors_mod.dsh_home()
+    if home is None:
+        return []
+    root = home / "profiles"
+    try:
+        children = sorted(root.iterdir())
+    except OSError:
+        return []
+
+    names: list[str] = []
+    for child in children:
+        try:
+            if not child.is_dir():
+                continue
+        except OSError:
+            continue
+        if child.name in WORKER_PROFILE_EXCLUDE:
+            continue
+        if not any((child / mark).exists() for mark in WORKER_PROFILE_MARKS):
+            continue
+        names.append(child.name)
+    return names
+
+
+def session_model() -> tuple[str, str]:
+    """DSH 会话模型（**只展示**）⇒ `(模型, 来源)`。
+
+    * 解析不到 ⇒ 用 `executors` 模块的固定文案（**不猜模型名**）。
+    """
+    model, source, _note = executors_mod.session_model()
+    return model, source
+
+
+def collect_options() -> dict[str, Any]:
+    """把三类可选项扫出来 ⇒ 页面下拉框的数据源。
+
+    ```python
+    {"hand_profiles": ["allow-14"], "worker_profiles": ["headless"],
+     "session_model": {"value": "...", "source": "...", "editable": False}}
+    ```
+    """
+    model, source = session_model()
+    return {
+        "hand_profiles": list_hand_profiles(),
+        "worker_profiles": list_worker_profiles(),
+        "session_model": {
+            "value": model,
+            "source": source,
+            # 2C **不许**改会话模型（那是 DSH 运行时的事）⇒ 页面据此置灰。
+            "editable": False,
+        },
+    }
+
+
+# ═══════════════════════════ 解析当前值 ═══════════════════════════
+
+
+def resolve_settings(data_dir: Path | str) -> dict[str, Any]:
+    """当前解析值 ⇒ 页面直接显示。
+
+    * 注册表里没这个字段 / 文件不存在 ⇒ 该项显示「（未设置，用系统默认）」；
+    * 会话模型**始终**取 DSH 运行时的真值（**不看注册表里的镜像**）。
+    """
+    registry = read_registry(data_dir)
+    model, source = session_model()
+
+    def _value(field: str) -> str:
+        if not registry:
+            return NOT_SET_TEXT
+        raw = registry.get(field)
+        text = str(raw).strip() if raw is not None else ""
+        return text or NOT_SET_TEXT
+
+    return {
+        FIELD_HAND: _value(FIELD_HAND),
+        FIELD_WORKER: _value(FIELD_WORKER),
+        # 会话模型是**只读**的 ⇒ 永远显示 DSH 那边解析出来的真值。
+        FIELD_SESSION: model or NOT_SET_TEXT,
+        FIELD_UPDATED: (str(registry.get(FIELD_UPDATED)) if registry else NOT_SET_TEXT),
+        "session_model_source": source,
+        "registry_exists": registry is not None,
+    }
+
+
+def settings_payload(data_dir: Path | str) -> dict[str, Any]:
+    """`GET /api/executors/settings` 的**完整响应体**。
+
+    形状：`{registry, registry_path, options, current, errors}`。
+    """
+    registry = read_registry(data_dir)
+    options = collect_options()
+    errors: list[str] = []
+
+    if not list_hand_profiles():
+        errors.append("读不到 Claude 手 profile 目录（可选项为空）。")
+    if not list_worker_profiles():
+        errors.append("读不到 DSH worker profile 目录（可选项为空）。")
+
+    return {
+        "registry": registry,
+        "registry_path": str(registry_file(data_dir)),
+        "options": options,
+        "current": resolve_settings(data_dir),
+        "errors": errors,
+    }
+
+
+# ═══════════════════════════ 写注册表 ═══════════════════════════
+
+
+def validate_choice(field: str, value: str, options: Mapping[str, Any]) -> None:
+    """校验一个默认值**在不在可选项里** ⇒ 不在就抛 `RegistryError`。
+
+    **不许**接受可选项之外的值（写了也没法用 ⇒ 还要老大自己去修）。
+    """
+    if field == FIELD_HAND:
+        allowed = list(options.get("hand_profiles") or [])
+    elif field == FIELD_WORKER:
+        allowed = list(options.get("worker_profiles") or [])
+    else:
+        # 会话模型不在可改字段里 ⇒ 直接拒（**不许静默忽略**）。
+        raise RegistryError(f"{field} 不能在控制台改（会话模型由 DSH 运行时决定）。")
+
+    if value not in allowed:
+        raise RegistryError(
+            f"{field} 的值 {value!r} 不在可选项里（可选：{'、'.join(allowed) if allowed else '（无）'}）。"
+        )
+
+
+def _next_snapshot_name(folder: Path, *, stamp: str) -> str:
+    """造一个**不撞名**的快照文件名（`<时间戳>-executors.json`）。"""
+    base = f"{stamp}{SNAPSHOT_SUFFIX}"
+    candidate = folder / base
+    index = 2
+    while candidate.exists():
+        candidate = folder / f"{stamp}-{index}{SNAPSHOT_SUFFIX}"
+        index += 1
+    return candidate.name
+
+
+def write_snapshot(
+    data_dir: Path | str,
+    source: Path | str,
+    *,
+    stamp: str | None = None,
+) -> str:
+    """把 `source` **逐字节**拷进快照目录 ⇒ 返回快照文件名。
+
+    * `source` 不存在 ⇒ **不造快照**（返回空串）—— 没有旧值可留；
+    * 快照目录会自动创建。
+
+    :raises OSError: 拷不动（磁盘满 / 权限）⇒ 由调用方记流水并回错。
+    """
+    src = Path(source)
+    try:
+        if not src.is_file():
+            return ""
+    except OSError:
+        return ""
+    folder = snapshot_dir(data_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    if stamp is None:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    name = _next_snapshot_name(folder, stamp=stamp)
+    shutil.copyfile(src, folder / name)
+    return name
+
+
+def update_settings(
+    data_dir: Path | str,
+    changes: Mapping[str, Any],
+    *,
+    stamp: str | None = None,
+) -> dict[str, Any]:
+    """改注册表 ⇒ 返回 `{"registry", "snapshot", "before"}`。
+
+    顺序（**写前必快照**）：
+
+    1. **校验**每个值在可选项里（不在 ⇒ `RegistryError`，**不写文件、不造快照**）；
+    2. **快照**旧文件（逐字节）；
+    3. **写**新文件。
+
+    :raises RegistryError: 值不合法（**此时文件与快照都没被动过**）。
+    :raises OSError: 落盘失败。
+    """
+    options = collect_options()
+    cleaned: dict[str, str] = {}
+    for field, value in changes.items():
+        text = str(value).strip()
+        validate_choice(field, text, options)
+        cleaned[field] = text
+
+    path = registry_file(data_dir)
+    before = read_registry(data_dir)
+    before_bytes = read_registry_bytes(data_dir)
+
+    snapshot = ""
+    if before_bytes is not None:
+        snapshot = write_snapshot(data_dir, path, stamp=stamp)
+
+    merged: dict[str, Any] = dict(before or {})
+    merged.update(cleaned)
+    merged[FIELD_SESSION] = session_model()[0]
+    merged[FIELD_UPDATED] = datetime.now().isoformat(timespec="seconds")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(merged, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    path.write_text(text, encoding="utf-8")
+
+    return {"registry": merged, "snapshot": snapshot, "before": before}
+
+
+# ═══════════════════════════ 快照列表与回滚 ═══════════════════════════
+
+
+def list_snapshots(data_dir: Path | str) -> list[dict[str, Any]]:
+    """列快照 ⇒ `[{name, size, created_at, path}]`（**新的在前**）。
+
+    * 目录不存在 ⇒ `[]`（不是错）；
+    * 只认 `*-executors.json`（别的文件不是快照）。
+    """
+    folder = snapshot_dir(data_dir)
+    items: list[dict[str, Any]] = []
+    try:
+        children = sorted(folder.iterdir())
+    except OSError:
+        return []
+    for child in children:
+        try:
+            if not child.is_file() or not child.name.endswith(SNAPSHOT_SUFFIX):
+                continue
+            stat = child.stat()
+        except OSError:
+            continue
+        items.append(
+            {
+                "name": child.name,
+                "size": int(stat.st_size),
+                "created_at": datetime.fromtimestamp(stat.st_mtime).isoformat(
+                    timespec="seconds"
+                ),
+                "path": str(child),
+            }
+        )
+    # 新的在前（文件名带时间戳 ⇒ 倒序排即可）。
+    items.sort(key=lambda item: item["name"], reverse=True)
+    return items
+
+
+def is_safe_snapshot_name(name: str) -> bool:
+    """快照名**安全**吗（纯文件名、不含路径分隔符、不含 `..`）？
+
+    **这是回滚接口的闸** —— 名字带 `../` 就能读写 `snapshots/` 之外的文件。
+    """
+    text = str(name or "").strip()
+    if not text:
+        return False
+    if text != Path(text).name:      # 含目录分隔符 ⇒ 拒
+        return False
+    if ".." in text:                 # 含上级目录 ⇒ 拒
+        return False
+    if not _SAFE_NAME.match(text):  # 只允许字母数字点横线 ⇒ 拒
+        return False
+    if not text.endswith(SNAPSHOT_SUFFIX):  # 不是快照文件 ⇒ 拒
+        return False
+    return True
+
+
+def rollback(data_dir: Path | str, name: str) -> dict[str, Any]:
+    """回滚到某个快照 ⇒ 恢复注册表文件（**逐字节**）。
+
+    顺序：
+
+    1. **验名字**（防逃逸）—— 不安全 ⇒ `RegistryError`（**什么都不动**）；
+    2. 快照不存在 ⇒ `SnapshotNotFound`；
+    3. **先给当前文件也留一份快照**（回滚本身也能撤）；
+    4. **逐字节**覆盖注册表。
+
+    :raises RegistryError: 名字不合法（⇒ HTTP 400）。
+    :raises SnapshotNotFound: 快照不存在（⇒ HTTP 404）。
+    :raises OSError: 落盘失败。
+    """
+    if not is_safe_snapshot_name(name):
+        raise RegistryError(f"快照名不合法：{name!r}（只接受 snapshots 目录里的纯文件名）。")
+
+    source = snapshot_dir(data_dir) / name
+    try:
+        if not source.is_file():
+            raise SnapshotNotFound(f"没有这个快照：{name}")
+    except OSError as exc:  # pragma: no cover - 目录读不动
+        raise SnapshotNotFound(f"读不到快照目录：{exc}") from exc
+
+    # 回滚前先留一份当前状态（**回滚也能撤**）。
+    guard = write_snapshot(data_dir, registry_file(data_dir))
+
+    payload = source.read_bytes()
+    target = registry_file(data_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(payload)
+
+    return {
+        "snapshot": name,
+        "guard_snapshot": guard,
+        "registry": read_registry(data_dir),
+        "bytes": len(payload),
+    }
+
+
+__all__ = [
+    "FIELD_HAND",
+    "FIELD_SESSION",
+    "FIELD_UPDATED",
+    "FIELD_WORKER",
+    "HAND_PROFILE_GLOB",
+    "NOT_SET_TEXT",
+    "REGISTRY_FILENAME",
+    "SNAPSHOT_DIR_NAME",
+    "SNAPSHOT_SUFFIX",
+    "WORKER_PROFILE_EXCLUDE",
+    "WORKER_PROFILE_MARKS",
+    "RegistryError",
+    "SnapshotNotFound",
+    "collect_options",
+    "console_dir",
+    "is_safe_snapshot_name",
+    "list_hand_profiles",
+    "list_snapshots",
+    "list_worker_profiles",
+    "read_registry",
+    "read_registry_bytes",
+    "registry_file",
+    "resolve_settings",
+    "rollback",
+    "session_model",
+    "settings_payload",
+    "snapshot_dir",
+    "update_settings",
+    "validate_choice",
+    "write_snapshot",
+]

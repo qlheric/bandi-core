@@ -27,6 +27,8 @@ TASK-054 / T19a：Phase 2A+2B —— **写操作安全底座**（token 闸 + 操
 | `GET /api/schedules` | DSH 内置调度 + cron 任务（**只读**） |
 | `GET /api/approvals` | **待审批**列表（`{items, errors}`）—— 本地账 ∪ M1 的 `waiting_approval` |
 | `GET /api/audit?limit=100` | **最近写操作流水**（本机自己的操作流水，**不含任何 secret**） |
+| `GET /api/executors/settings` | **执行器注册表** + 可选项 + 当前解析值（2C） |
+| `GET /api/snapshots` | 快照列表（**只读**；2C） |
 
 ### 写（POST / PUT / DELETE，**一律过 token 闸**）
 
@@ -35,6 +37,8 @@ TASK-054 / T19a：Phase 2A+2B —— **写操作安全底座**（token 闸 + 操
 | `POST /api/auth/check` | **只校验 token** ⇒ `{ok:true}` / 401（页面首次输入 token 时用） |
 | `POST /api/approvals/{card_id}/approve` | 通过审批（同飞书点按那条路） |
 | `POST /api/approvals/{card_id}/deny` | 驳回审批 |
+| `POST /api/executors/settings` | 改**默认执行器**（写前快照 + 流水；2C） |
+| `POST /api/rollback` | 回滚到某个快照（**只认 snapshots 里的纯文件名**；2C） |
 | 其它写路由 | **501**（2C 执行器切换 / 2D 派活还没做 —— **不许提前开口子**） |
 
 **闸门口径**：所有写请求必须带请求头 `X-Console-Token`（**常量时间**比较）；
@@ -108,6 +112,7 @@ from v2.console import approvals as approvals_mod
 from v2.console import auth as auth_mod
 from v2.console import artifacts as artifacts_mod
 from v2.console import executors as executors_mod
+from v2.console import registry as registry_mod
 from v2.console import schedules as schedules_mod
 from v2.touch import rotation
 
@@ -706,6 +711,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._send_coded_error(501, "not_implemented", "还没有这个写接口。")
                 return
 
+            if parts[1:] == ["executors", "settings"] and method == "POST":
+                self._serve_executor_settings_update(body)
+                return
+
+            if parts[1:] == ["rollback"] and method == "POST":
+                self._serve_rollback(body)
+                return
+
             if len(parts) == 4 and parts[1] == "approvals" and method == "POST":
                 decision = {"approve": "approve", "deny": "deny"}.get(parts[3])
                 if decision is None:
@@ -786,6 +799,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         if parts == ["executors"]:
             self._serve_executors()
+            return
+        if parts == ["executors", "settings"]:
+            self._serve_executor_settings()
+            return
+        if parts == ["snapshots"]:
+            self._serve_snapshots()
             return
         if parts == ["schedules"]:
             self._serve_schedules()
@@ -1211,6 +1230,175 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         body_out["audit_id"] = entry_id
         self._send_json(200, body_out)
 
+    # ── T19b：执行器注册表（2C）────────────────────────────────────
+
+    def _serve_executor_settings(self) -> None:
+        """`GET /api/executors/settings` —— 注册表 + 可选项 + 当前解析值。
+
+        * **只读，不鉴权**（只绑回环；**不回显任何凭据**）；
+        * **注册表不存在 ⇒ 不自动写文件**，只返回可选项与「（未设置，用系统默认）」。
+        """
+        try:
+            payload = registry_mod.settings_payload(Path(self.app.data_dir))
+        except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈
+            self._send_coded_error(
+                500, "internal_error", f"取执行器设置失败：{type(exc).__name__}: {exc}"
+            )
+            return
+        self._send_json(200, payload)
+
+    def _serve_snapshots(self) -> None:
+        """`GET /api/snapshots` —— 快照列表（**只读**）。
+
+        * 目录不存在 ⇒ `{"snapshots": []}`（不是错）；
+        * 每条含 `name` / `size` / `created_at`（**新的在前**）。
+        """
+        try:
+            items = registry_mod.list_snapshots(Path(self.app.data_dir))
+        except Exception as exc:  # noqa: BLE001
+            self._send_coded_error(
+                500, "internal_error", f"取快照列表失败：{type(exc).__name__}: {exc}"
+            )
+            return
+        self._send_json(200, {"snapshots": items, "count": len(items)})
+
+    def _serve_executor_settings_update(self, body: Mapping[str, Any]) -> None:
+        """`POST /api/executors/settings` —— 改默认执行器。
+
+        * body：`{"default_hand_profile"?, "default_worker_profile"?}`；
+        * **值不在可选项里 ⇒ 400**，且**不产生快照、不改文件**；
+        * 正常写 ⇒ **写前快照** + 流水（`started` / `ok` **同一个 `audit_id`**）。
+        """
+        action = "executors.update"
+        payload = dict(body or {})
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(
+            action,
+            actor="console-token",
+            target={"fields": sorted(str(k) for k in payload)},
+            result=_WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        started = time.monotonic()
+
+        try:
+            outcome = registry_mod.update_settings(Path(self.app.data_dir), payload)
+        except registry_mod.RegistryError as exc:
+            # **校验没过 ⇒ 什么都不动**（没有快照、文件没变）。
+            self._finish_write_log(
+                write_log, entry_id, action, started, "error", str(exc)
+            )
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        except OSError as exc:
+            self._finish_write_log(
+                write_log, entry_id, action, started, "error", f"写注册表失败：{exc}"
+            )
+            self._send_coded_error(500, "io_error", f"写注册表失败：{exc}")
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._finish_write_log(
+                write_log, entry_id, action, started, "error", f"{type(exc).__name__}: {exc}"
+            )
+            self._send_coded_error(
+                500, "internal_error", f"改默认执行器失败：{type(exc).__name__}: {exc}"
+            )
+            return
+
+        self._finish_write_log(
+            write_log,
+            entry_id,
+            action,
+            started,
+            "ok",
+            None,
+            before=outcome.get("before") or {},
+            after=outcome.get("registry") or {},
+        )
+        self._send_json(
+            200,
+            {
+                "registry": outcome.get("registry"),
+                "snapshot": outcome.get("snapshot"),
+                "before": outcome.get("before"),
+                "audit_id": entry_id,
+            },
+        )
+
+    def _serve_rollback(self, body: Mapping[str, Any]) -> None:
+        """`POST /api/rollback` —— 回滚到某个快照。
+
+        * body：`{"snapshot": "<文件名>"}`；
+        * **名字不合法（`../x` / 带分隔符 / 不是快照）⇒ 400**，
+          且**什么都不动**；
+        * 快照不存在 ⇒ 404；
+        * 成功 ⇒ 注册表文件**逐字节**等于快照 + 流水（`executors.rollback`）。
+        """
+        action = "executors.rollback"
+        payload = dict(body or {})
+        name = str(payload.get("snapshot") or "").strip()
+
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(
+            action,
+            actor="console-token",
+            target={"snapshot": name},
+            result=_WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        started = time.monotonic()
+
+        # 回滚**前**的注册表内容（记进流水 ⇒ 撤得回来也看得见）。
+        before_registry = registry_mod.read_registry(Path(self.app.data_dir)) or {}
+
+        try:
+            outcome = registry_mod.rollback(Path(self.app.data_dir), name)
+        except registry_mod.RegistryError as exc:
+            self._finish_write_log(
+                write_log, entry_id, action, started, "error", str(exc)
+            )
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        except registry_mod.SnapshotNotFound as exc:
+            self._finish_write_log(
+                write_log, entry_id, action, started, "error", str(exc)
+            )
+            self._send_coded_error(404, "not_found", str(exc))
+            return
+        except OSError as exc:
+            self._finish_write_log(
+                write_log, entry_id, action, started, "error", f"回滚失败：{exc}"
+            )
+            self._send_coded_error(500, "io_error", f"回滚失败：{exc}")
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._finish_write_log(
+                write_log, entry_id, action, started, "error", f"{type(exc).__name__}: {exc}"
+            )
+            self._send_coded_error(
+                500, "internal_error", f"回滚失败：{type(exc).__name__}: {exc}"
+            )
+            return
+
+        self._finish_write_log(
+            write_log,
+            entry_id,
+            action,
+            started,
+            "ok",
+            None,
+            before=before_registry,
+            after=outcome.get("registry") or {},
+        )
+        self._send_json(
+            200,
+            {
+                "snapshot": outcome.get("snapshot"),
+                "guard_snapshot": outcome.get("guard_snapshot"),
+                "registry": outcome.get("registry"),
+                "bytes": outcome.get("bytes"),
+                "audit_id": entry_id,
+            },
+        )
+
     def _finish_write_log(
         self,
         write_log: Any,
@@ -1220,14 +1408,19 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         result: str,
         error: str | None,
         *,
+        before: Mapping[str, Any] | None = None,
         after: Mapping[str, Any] | None = None,
     ) -> None:
-        """写操作的**终态**流水（**同一个 `audit_id`** ⇒ 与「开始」那条成对）。"""
+        """写操作的**终态**流水（**同一个 `audit_id`** ⇒ 与「开始」那条成对）。
+
+        * `before` / `after` —— 前后状态（**只放业务字段，不放任何凭据**）。
+        """
         duration_ms = int((time.monotonic() - started) * 1000)
         write_log.append(
             action,
             actor="console-token",
             target={},
+            before=before,
             after=after,
             result=result,
             error=error,

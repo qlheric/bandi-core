@@ -133,6 +133,28 @@ def _dsh_home() -> Path | None:
     return None
 
 
+def dsh_home() -> Path | None:
+    """DSH home 在哪（**公开**入口 —— Phase 2C 的注册表要扫 worker profile）。
+
+    * 找得到 ⇒ 返回那个目录；
+    * 找不到 ⇒ `None`（**不猜**）。
+
+    **为什么公开**：原来只有私有的 `_dsh_home()`，
+    而 Phase 2C（`v2/console/registry.py`）**要读 worker profile 目录**
+    ⇒ 不复制一份探测逻辑（**口径一处**）。
+    """
+    return _dsh_home()
+
+
+def session_model() -> tuple[str, str, str]:
+    """DSH 会话（脑）的模型 ⇒ `(model, model_source, note)`（**公开**入口）。
+
+    Phase 2C 拿它**只读展示**「当前会话模型」（控制台**不许改**它
+    —— 改会话模型属于动 DSH 的运行时）。
+    """
+    return _dsh_session_model(_dsh_home())
+
+
 def _host_of(base_url: str) -> str:
     """从 URL 里取**主机名**（**不带凭据、不带路径**）。
 
