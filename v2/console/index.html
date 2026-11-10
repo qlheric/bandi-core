@@ -5,13 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>班底控制台 · 点将台 V2</title>
 <!--
-  本地控制台页面（TASK-053 / T16c · Phase 1 只读驾驶舱）
+  本地控制台页面（TASK-053 / T16c · Phase 1 只读驾驶舱；TASK-054 / T19a · Phase 2A+2B）
 
   纪律：
   * **单文件** —— CSS/JS 全内联，**不引任何 CDN**（全离线可用）；
   * **无框架** —— 纯原生 JS；
   * **不显示任何凭据** —— 页面只显示 M1 地址与数据来源；
-  * **只读** —— 页面**没有任何写操作按钮**（切换/启停/审批是 Phase 2）。
+  * **写操作一律带 token** —— 首次写操作若 401 ⇒ 弹框要 token
+    （localStorage 存 `bandi.console.token`），**token 不进 URL、不进日志**。
 -->
 <style>
 /* ══════════════════════════════════════════════════════════════
@@ -147,6 +148,12 @@ h1, h2, h3 {
 }
 .btn:hover { border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft); }
 .btn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.btn--ok { color: var(--ok); border-color: #bfe0c9; background: var(--ok-bg); }
+.btn--ok:hover { border-color: var(--ok); background: var(--ok-bg); color: var(--ok); }
+.btn--bad { color: var(--bad); border-color: #f0c4bf; background: var(--bad-bg); }
+.btn--bad:hover { border-color: var(--bad); background: var(--bad-bg); color: var(--bad); }
 
 /* ══════════════════════════ 页签 ══════════════════════════ */
 
@@ -275,8 +282,6 @@ h1, h2, h3 {
 .stat[data-s="bad"]  .stat__v { color: var(--bad); }
 .stat[data-s="warn"] .stat__v { color: var(--warn); }
 
-/* ── 徽标 ─────────────────────────────────────────────────── */
-
 .badge {
   display: inline-block;
   font-size: 13px;
@@ -291,7 +296,7 @@ h1, h2, h3 {
 .badge[data-s="ok"]   { background: var(--ok-bg);   border-color: #bfe0c9; color: var(--ok); }
 .badge[data-s="bad"]  { background: var(--bad-bg);  border-color: #f0c4bf; color: var(--bad); }
 .badge[data-s="warn"] { background: var(--warn-bg); border-color: #efd8a8; color: var(--warn); }
-.badge[data-s="idle"] { background: var(--idle-bg); border-color: var(--rule); color: var(--idle); }
+.badge[data-s="idle"] { background: var(--idle-bg); border-color: var(--rule); color: var(--ink-dim); }
 
 /* ── 异常区 ───────────────────────────────────────────────── */
 
@@ -529,6 +534,42 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
 .kv dd { margin: 0; color: var(--ink); word-break: break-all; }
 .kv dd.mono { font-family: var(--font-mono); font-size: 13.5px; }
 
+/* ── 待审批卡（Phase 2B）──────────────────────────────────── */
+
+.approvals {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.approval {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  padding: 14px 16px;
+}
+
+.approval__title {
+  font-size: 16px;
+  color: var(--ink);
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.approval__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 13.5px;
+  color: var(--ink-faint);
+  margin-bottom: 10px;
+}
+
+.approval__actions {
+  display: flex;
+  gap: 10px;
+}
+
 /* ── 空态 / 说明 ──────────────────────────────────────────── */
 
 .empty {
@@ -546,6 +587,65 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
   font-size: 13.5px;
   color: var(--ink-faint);
   margin: 0 0 14px;
+}
+
+/* ── token 输入框（Phase 2A）─────────────────────────────── */
+
+.tokenbox {
+  position: fixed;
+  inset: 0;
+  background: rgba(28, 32, 36, 0.42);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+.tokenbox.is-open { display: flex; }
+
+.tokenbox__panel {
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  padding: 22px 24px;
+  width: min(520px, 92vw);
+  box-shadow: 0 12px 40px rgba(28, 32, 36, 0.18);
+}
+
+.tokenbox__title {
+  font-family: var(--font-title);
+  font-size: 20px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.tokenbox__note {
+  font-size: 14px;
+  color: var(--ink-dim);
+  margin-bottom: 14px;
+}
+
+.tokenbox__input {
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: 15px;
+  padding: 9px 12px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--ink);
+}
+
+.tokenbox__actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.tokenbox__err {
+  margin-top: 12px;
+  font-size: 14px;
+  color: var(--bad);
+  min-height: 20px;
 }
 
 /* ── 窄屏 ─────────────────────────────────────────────────── */
@@ -573,10 +673,11 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
   <header class="topbar">
     <div class="brand">
       <span class="brand__name">班底控制台</span>
-      <span class="brand__sub">点将台 V2 · 本地 · 只读</span>
+      <span class="brand__sub">点将台 V2 · 本地 · 写操作已加闸</span>
     </div>
     <div class="topbar__spacer"></div>
     <span class="src-chip">数据源 <b id="src">—</b></span>
+    <span class="src-chip" id="token-chip" hidden>写闸 <b>已带 token</b></span>
     <button class="btn" id="btn-auto" aria-pressed="true">自动 15s</button>
     <button class="btn" id="btn-refresh">刷新</button>
   </header>
@@ -597,6 +698,14 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
       <div class="statgrid" id="stats"></div>
 
       <div class="card" style="margin-top:18px">
+        <div class="card__head">
+          <span class="card__title">待审批</span>
+          <span class="card__note" id="approvals-note">—</span>
+        </div>
+        <div id="approvals"></div>
+      </div>
+
+      <div class="card">
         <div class="card__head">
           <span class="card__title">今日运行</span>
           <span class="card__note" id="runs-note">—</span>
@@ -636,7 +745,7 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
 
     <!-- ── ③ 执行器 ── -->
     <section class="pane" id="pane-executors">
-      <p class="readonly-note">只读面板 —— 切换执行器 / 改模型是 Phase 2 的事，这里没有任何写按钮。</p>
+      <p class="readonly-note">只读面板 —— 切换执行器 / 改模型是 Phase 2C 的事，这里没有任何写按钮。</p>
       <div id="exec-errors"></div>
       <div class="execs" id="execs"></div>
     </section>
@@ -645,8 +754,34 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
     <section class="pane" id="pane-schedules">
       <p class="readonly-note">只读列表 —— 启停定时器是 Phase 2 的事。</p>
       <div id="schedules"></div>
+
+      <div class="card" style="margin-top:18px">
+        <div class="card__head">
+          <span class="card__title">最近写操作</span>
+          <span class="card__note" id="writelog-note">—</span>
+        </div>
+        <div id="writelog"></div>
+      </div>
     </section>
 
+  </div>
+</div>
+
+<!-- ══════════════ token 输入框（Phase 2A）══════════════ -->
+<div class="tokenbox" id="tokenbox">
+  <div class="tokenbox__panel">
+    <div class="tokenbox__title">写操作要 token</div>
+    <div class="tokenbox__note">
+      token 在控制台目录下的 <b>token</b> 文件里（<b>var/console/token</b>）——
+      打开那个文件复制内容贴进来。**页面不会显示、也不会上传它**（只存在本机浏览器里）。
+    </div>
+    <input class="tokenbox__input" id="token-input" type="password" autocomplete="off"
+           placeholder="粘 32 位 token">
+    <div class="tokenbox__err" id="token-err"></div>
+    <div class="tokenbox__actions">
+      <button class="btn" id="token-save">保存并重试</button>
+      <button class="btn" id="token-cancel">取消</button>
+    </div>
   </div>
 </div>
 
@@ -657,9 +792,10 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
    本地控制台的页面逻辑（**原生 JS，无框架**）
 
    纪律：
-   * **只读** —— 页面只发 GET，不发任何写请求；
+   * **只读接口不带凭据**；**写接口一律带 `X-Console-Token`**；
    * **不假装** —— 空数据要显示具体原因，不留空白框；
-   * **每 15 秒**只刷**当前页签**的数据（不是全刷 ⇒ 不打爆本机）。
+   * **每 15 秒**只刷**当前页签**的数据（不是全刷 ⇒ 不打爆本机）；
+   * **token 不进 URL、不进日志、不进 localStorage 以外的地方**。
    ══════════════════════════════════════════════════════════════ */
 
 /** 当前页签。 */
@@ -674,6 +810,13 @@ let artifactKind = "all";
 let selectedPath = "";
 /** 最近一次 run 列表的来源（m1 / chain_log）。 */
 let source = "";
+/** 写操作 token（**只存在浏览器里**；**不进 URL、不打日志**）。 */
+let consoleToken = "";
+/** 401 之后「等老大输 token」的 Promise 求解器（`null` = 现在没有人在等）。 */
+let tokenRetryResolve = null;
+
+/** token 在 localStorage 里的键名。 */
+const TOKEN_STORE_KEY = "bandi.console.token";
 
 /** 取元素（省事）。 */
 function $(id) { return document.getElementById(id); }
@@ -714,7 +857,7 @@ function badge(state, label) {
   return '<span class="badge" data-s="' + esc(key) + '">' + esc(label) + "</span>";
 }
 
-/** 取数据。 */
+/** 取数据（**只读** ⇒ 不带 token）。 */
 async function getJSON(path) {
   const resp = await fetch(path, { headers: { "Accept": "application/json" } });
   let payload = null;
@@ -722,10 +865,105 @@ async function getJSON(path) {
   return { status: resp.status, ok: resp.ok, payload: payload };
 }
 
-/** 错误说明（从响应体里挖）。 */
+/** 错误说明（从响应体里挖 —— Phase 2 的错误体是 `{error:{code,message}}`）。 */
 function errText(res, fallback) {
-  if (res.payload && res.payload.error) { return String(res.payload.error); }
-  return fallback || ("HTTP " + res.status);
+  const payload = res && res.payload;
+  if (payload) {
+    if (payload.error) {
+      if (typeof payload.error === "object") {
+        return String(payload.error.message || payload.error.code || "写操作失败");
+      }
+      return String(payload.error);
+    }
+    if (payload.errors && payload.errors.length) { return String(payload.errors[0]); }
+  }
+  return fallback || ("HTTP " + (res ? res.status : "?"));
+}
+
+/** 错误码（Phase 2 的错误体带 `code`）。 */
+function errCode(res) {
+  const payload = res && res.payload;
+  if (payload && payload.error && typeof payload.error === "object") {
+    return String(payload.error.code || "");
+  }
+  return "";
+}
+
+/* ── token ─────────────────────────────────────────────── */
+
+/** 从 localStorage 读 token（**读不到就是没有**）。 */
+function loadToken() {
+  try {
+    consoleToken = window.localStorage.getItem(TOKEN_STORE_KEY) || "";
+  } catch (err) {
+    consoleToken = "";
+  }
+  const chip = $("token-chip");
+  if (chip) { chip.hidden = !consoleToken; }
+}
+
+/** 存 token（**只进 localStorage**）。 */
+function saveToken(value) {
+  consoleToken = String(value || "").trim();
+  try {
+    if (consoleToken) {
+      window.localStorage.setItem(TOKEN_STORE_KEY, consoleToken);
+    } else {
+      window.localStorage.removeItem(TOKEN_STORE_KEY);
+    }
+  } catch (err) {
+    /* localStorage 不可用 ⇒ 只是这次会话里有 */
+  }
+  const chip = $("token-chip");
+  if (chip) { chip.hidden = !consoleToken; }
+}
+
+/** 打开 token 输入框 ⇒ 返回一个 Promise（老大输完 ⇒ 解析成 `true`；取消 ⇒ `false`）。
+
+**为什么用 Promise 而不是「传一个回调」**：
+调用方（`postJSON`）要**等**老大输完 token 才知道**最终**的结果
+⇒ 回调式写法会让「重试的结果」与「第一次的结果」打架
+（真机实测：审批成功了，页面却还挂着「没成」的提示，列表也不刷新）。
+*/
+function requestToken() {
+  return new Promise(function (resolve) {
+    tokenRetryResolve = resolve;
+    $("token-err").textContent = "";
+    $("token-input").value = consoleToken || "";
+    $("tokenbox").classList.add("is-open");
+    $("token-input").focus();
+  });
+}
+
+/** 关掉 token 输入框（**不**结算 Promise —— 由调用方决定）。 */
+function closeTokenBox() {
+  $("tokenbox").classList.remove("is-open");
+}
+
+/** 发写请求（**一律带 token**）。
+
+ * 401 ⇒ 弹 token 框（输好后自动重试这次动作）；
+ * 其它错误 ⇒ 原样把**真错误**（含 M1 的 code）带出去。 */
+async function postJSON(path, body, retried) {
+  const headers = { "Accept": "application/json", "Content-Type": "application/json" };
+  if (consoleToken) { headers["X-Console-Token"] = consoleToken; }
+  const resp = await fetch(path, {
+    method: "POST",
+    headers: headers,
+    body: JSON.stringify(body || {})
+  });
+  let payload = null;
+  try { payload = await resp.json(); } catch (err) { payload = null; }
+  const res = { status: resp.status, ok: resp.ok, payload: payload };
+
+  if (resp.status !== 401) { return res; }
+
+  // 401 ⇒ 要 token。**已经重试过一次还 401** ⇒ 如实报 401（**不许死循环**）。
+  if (retried) { return res; }
+
+  const gave = await requestToken();
+  if (!gave) { return res; }        // 老大取消了 ⇒ 如实把 401 带回去
+  return postJSON(path, body, true);  // 带 token 重试**一次**
 }
 
 /* ── 页签 ─────────────────────────────────────────────── */
@@ -743,6 +981,94 @@ function showTab(name) {
 
 for (const tab of document.querySelectorAll(".tab")) {
   tab.addEventListener("click", function () { showTab(tab.dataset.tab); });
+}
+
+/* ── 待审批（Phase 2B）───────────────────────────────── */
+
+async function loadApprovals() {
+  const res = await getJSON("/api/approvals");
+  const box = $("approvals");
+  const note = $("approvals-note");
+
+  if (!res.ok || !res.payload) {
+    note.textContent = "取不到";
+    box.innerHTML = '<div class="empty">取不到待审批列表：<b>' + esc(errText(res)) + "</b></div>";
+    return;
+  }
+
+  const items = res.payload.items || [];
+  const errors = res.payload.errors || [];
+  note.textContent = items.length + " 条在等" + (errors.length ? "（有来源读不到）" : "");
+
+  let html = "";
+  if (errors.length) {
+    html += errors.map(function (e) {
+      return '<div class="alert" data-s="warn">' + esc(e) + "</div>";
+    }).join("");
+  }
+  if (!items.length) {
+    html += '<div class="empty">现在<b>没有待审批</b>的活。</div>';
+  } else {
+    html += '<div class="approvals">' + items.map(function (item) {
+      const cardId = item.card_id || 0;
+      const source = item.source === "m1_only" ? "无本地审批卡" : "本地审批卡";
+      const wait = (typeof item.age_s === "number") ? Math.round(item.age_s) + " 秒" : "—";
+      const title = item.title ? String(item.title) : "（无标题）";
+      const buttons = cardId
+        ? '<button class="btn btn--ok" data-act="approve" data-card="' + esc(cardId)
+          + '" data-title="' + esc(title) + '">通过</button>'
+          + '<button class="btn btn--bad" data-act="deny" data-card="' + esc(cardId)
+          + '" data-title="' + esc(title) + '">驳回</button>'
+        : '<span class="badge" data-s="idle">没有本地审批卡 —— 不能在这里拍板</span>';
+      return '<div class="approval">'
+        + '<div class="approval__title">' + esc(title) + "</div>"
+        + '<div class="approval__meta">'
+        + "<span>卡号 " + esc(cardId) + "</span>"
+        + "<span>run " + esc(item.run_id || "—") + "</span>"
+        + "<span>等了 " + esc(wait) + "</span>"
+        + "<span>" + esc(source) + "</span>"
+        + "<span>" + (item.prompt_available ? "有正文" : "无正文（放行不跑 worker）") + "</span>"
+        + "</div>"
+        + '<div class="approval__actions">' + buttons + "</div>"
+        + "</div>";
+    }).join("") + "</div>";
+  }
+  box.innerHTML = html;
+
+  for (const btn of box.querySelectorAll("button[data-act]")) {
+    btn.addEventListener("click", function () { decideApproval(btn.dataset.act, btn); });
+  }
+}
+
+/** 拍板（通过 / 驳回）—— **先 confirm 二次确认**，再发请求。 */
+async function decideApproval(action, btn) {
+  const cardId = btn.dataset.card;
+  const title = btn.dataset.title || "";
+  const word = action === "approve" ? "通过" : "驳回";
+  if (!window.confirm("确定" + word + "这张审批卡？\n\n标题：" + title + "\n卡号：" + cardId)) {
+    return;
+  }
+  btn.disabled = true;
+  const res = await postJSON(
+    "/api/approvals/" + encodeURIComponent(cardId) + "/" + action, {}
+  );
+  btn.disabled = false;
+
+  if (!res.ok) {
+    const code = errCode(res);
+    alert("没成：" + errText(res) + (code ? "\n（错误码：" + code + "）" : ""));
+    return;
+  }
+  const payload = res.payload || {};
+  if (payload.already) {
+    alert("这张卡**已经拍过板**了 —— 本次没有重复执行。");
+  } else if (payload.prompt_missing) {
+    alert("已" + word + "，但**双库里没有这个事项的正文** ⇒ 没有跑 worker（不编正文）。");
+  } else {
+    alert("已" + word + "。M1 那边 run 状态：" + (payload.run_status || "—"));
+  }
+  loadApprovals();
+  if (currentTab === "schedules") { loadWriteLog(); }
 }
 
 /* ── 驾驶舱 ───────────────────────────────────────────── */
@@ -998,7 +1324,7 @@ async function loadSchedules() {
   let html = "";
   if (errors.length) {
     html += errors.map(function (e) {
-      return '<div class="alert" data-s="warn">这个来源读不到：' + esc(e) + "</div>";
+      return '<div class="alert" data-s="warn">' + esc(e) + "</div>";
     }).join("");
   }
   if (!list.length) {
@@ -1024,13 +1350,55 @@ async function loadSchedules() {
   box.innerHTML = html;
 }
 
+/* ── 最近写操作（Phase 2A）───────────────────────────── */
+
+const RESULT_STATES = {
+  started: "warn", ok: "ok", error: "bad", denied: "bad"
+};
+
+async function loadWriteLog() {
+  const res = await getJSON("/api/audit?limit=20");
+  const box = $("writelog");
+  const note = $("writelog-note");
+  if (!res.ok || !res.payload) {
+    note.textContent = "取不到";
+    box.innerHTML = '<div class="empty">取不到写操作流水：<b>' + esc(errText(res)) + "</b></div>";
+    return;
+  }
+  const entries = res.payload.entries || [];
+  note.textContent = entries.length + " 条 · 新的在前";
+  if (!entries.length) {
+    box.innerHTML = '<div class="empty">还没有写操作记录（不是读不到，是真的没有）。</div>';
+    return;
+  }
+  box.innerHTML = '<div class="table-wrap"><table class="grid"><thead><tr>'
+    + "<th>时间</th><th>动作</th><th>对象</th><th>结果</th><th>耗时</th>"
+    + "</tr></thead><tbody>"
+    + entries.map(function (e) {
+      const target = e.target || {};
+      const targetText = target.card_id !== undefined && target.card_id !== null
+        ? ("卡 " + target.card_id + (target.run_id ? (" · " + target.run_id) : ""))
+        : (target.method ? (target.method + " " + (target.path || "")) : "—");
+      const state = RESULT_STATES[e.result] || "idle";
+      const dur = (typeof e.duration_ms === "number") ? (e.duration_ms + " ms") : "—";
+      return "<tr>"
+        + '<td class="num">' + esc(shortTime(e.ts)) + "</td>"
+        + '<td class="mono">' + esc(e.action || "—") + "</td>"
+        + '<td class="mono">' + esc(targetText) + "</td>"
+        + "<td>" + badge(state, e.result || "—") + "</td>"
+        + '<td class="num">' + esc(dur) + "</td>"
+        + "</tr>";
+    }).join("")
+    + "</tbody></table></div>";
+}
+
 /* ── 刷新节奏 ─────────────────────────────────────────── */
 
 async function refreshCurrent() {
-  if (currentTab === "cockpit") { await loadCockpit(); return; }
+  if (currentTab === "cockpit") { await loadCockpit(); await loadApprovals(); return; }
   if (currentTab === "artifacts") { await loadArtifacts(); return; }
   if (currentTab === "executors") { await loadExecutors(); return; }
-  if (currentTab === "schedules") { await loadSchedules(); return; }
+  if (currentTab === "schedules") { await loadSchedules(); await loadWriteLog(); return; }
 }
 
 function setAuto(on) {
@@ -1047,7 +1415,35 @@ function setAuto(on) {
 $("btn-refresh").addEventListener("click", function () { refreshCurrent(); });
 $("btn-auto").addEventListener("click", function () { setAuto(!autoOn); });
 
+/* ── token 框 ── */
+
+$("token-save").addEventListener("click", function () {
+  const value = $("token-input").value.trim();
+  if (!value) {
+    $("token-err").textContent = "token 不能是空的。";
+    return;
+  }
+  saveToken(value);
+  const resolve = tokenRetryResolve;
+  tokenRetryResolve = null;
+  closeTokenBox();
+  $("token-err").textContent = "";
+  if (resolve) { resolve(true); }   // 放行等待中的那次写请求
+});
+
+$("token-cancel").addEventListener("click", function () {
+  const resolve = tokenRetryResolve;
+  tokenRetryResolve = null;
+  closeTokenBox();
+  if (resolve) { resolve(false); }  // 老大取消 ⇒ 如实把 401 带回去
+});
+
+$("token-input").addEventListener("keydown", function (event) {
+  if (event.key === "Enter") { $("token-save").click(); }
+});
+
 /* 首屏 */
+loadToken();
 renderFilters();
 setAuto(true);
 showTab("cockpit");

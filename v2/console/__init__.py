@@ -22,4 +22,4 @@ Tauri 作为后续可选壳（数据层不变，只是换壳）。
 
 from __future__ import annotations
 
-__all__ = ["server"]
+__all__ = ["approvals", "artifacts", "audit", "auth", "executors", "schedules", "server"]

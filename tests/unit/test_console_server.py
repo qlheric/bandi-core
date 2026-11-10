@@ -200,12 +200,29 @@ def serve(tmp_path: Path, chain_log: Path, artifact_repo: Path):
     servers: list[Any] = []
 
     @contextlib.contextmanager
-    def _serve(client: Any, *, index: Path | None = None, repo_root: Path | None = None):
+    def _serve(
+        client: Any,
+        *,
+        index: Path | None = None,
+        repo_root: Path | None = None,
+        token_path: Path | None = None,
+        data_dir: Path | None = None,
+        write_log: Any = None,
+        approval_worker: Any = None,
+    ):
         app = console.ConsoleApp(
             client=client,
             chain_log=chain_log,
             index_html=index if index is not None else console.INDEX_HTML,
             repo_root=repo_root if repo_root is not None else artifact_repo,
+            # Phase 2：token 与运行产物目录都指到 tmp
+            # （**不许在真仓 var/ 里生成 token 文件** —— 测试不许留产物）。
+            token_path=(
+                token_path if token_path is not None else tmp_path / "console" / "token"
+            ),
+            data_dir=data_dir if data_dir is not None else tmp_path / "var",
+            write_log=write_log,
+            approval_worker=approval_worker,
         )
         httpd = console.make_server(app, host="127.0.0.1", port=0)
         servers.append(httpd)
@@ -222,9 +239,25 @@ def serve(tmp_path: Path, chain_log: Path, artifact_repo: Path):
     yield _serve
 
 
-def fetch(base: str, path: str, method: str = "GET") -> tuple[int, str, Any]:
-    """发一个请求 ⇒ `(状态码, 原始文本, 解析后的 JSON 或 None)`。"""
-    request = urllib.request.Request(base + path, method=method)
+def fetch(
+    base: str,
+    path: str,
+    method: str = "GET",
+    *,
+    headers: dict[str, str] | None = None,
+    body: Any = None,
+) -> tuple[int, str, Any]:
+    """发一个请求 ⇒ `(状态码, 原始文本, 解析后的 JSON 或 None)`。
+
+    **Phase 2（TASK-054）**：多了 `headers`（写接口要带 `X-Console-Token`）
+    与 `body`（JSON 请求体）。
+    """
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(
+        base + path, method=method, data=data, headers=headers or {}
+    )
     try:
         with urllib.request.urlopen(request, timeout=10) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
@@ -237,6 +270,17 @@ def fetch(base: str, path: str, method: str = "GET") -> tuple[int, str, Any]:
     except (TypeError, ValueError):
         payload = None
     return status, raw, payload
+
+
+def _read_token(tmp_path: Path) -> str:
+    """读（或生成）tmp 里的写操作 token —— **测试专用**。
+
+    **为什么要有它**：控制台第一次要 token 时才生成文件
+    ⇒ 测试得自己先拿到那个值，才好带上 `X-Console-Token` 发写请求。
+    """
+    from v2.console import auth
+
+    return auth.load_or_create_token(tmp_path / "console" / "token")
 
 
 # ══════════════════════════ 1. 首页 ══════════════════════════
@@ -992,14 +1036,301 @@ def test_schedules_returns_list_and_errors(serve, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH"])
-def test_write_methods_are_rejected(serve, method: str) -> None:
-    """T16c §1：**Phase 1 一律只读** ⇒ 写方法回 501。
+def test_write_without_token_is_401(serve, method: str) -> None:
+    """T19a §2.3：**没有 token 的写请求一律 401**（Phase 1 是 501，现在有闸了）。
 
-    **为什么**：控制台是驾驶舱，不该有写入口；有写入口就得配审计。
+    **为什么**：控制台只绑回环，但同机任何进程都能打这个端口
+    ⇒ 写操作必须有「知道 token 才许写」的闸。
     """
     with serve(FakeM1()) as base:
-        status, _raw, _payload = fetch(base, "/api/runs", method=method)
-    assert status == 501, f"{method} 不该被接受（Phase 1 只读）"
+        status, raw, payload = fetch(base, "/api/runs", method=method)
+    assert status == 401, f"{method} 没带 token 不该放行：{raw}"
+    assert payload is not None
+    assert payload["error"]["code"] == "unauthorized"
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH"])
+def test_write_with_wrong_token_is_401(serve, method: str) -> None:
+    """T19a §2.3：**token 错了也是 401**（**不许放行**）。"""
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(
+            base,
+            "/api/runs",
+            method=method,
+            headers={"X-Console-Token": "not-the-right-token"},
+        )
+    assert status == 401, raw
+    assert payload is not None
+    assert payload["error"]["code"] == "unauthorized"
+
+
+def test_write_with_valid_token_on_unbuilt_route_is_501(serve, tmp_path: Path) -> None:
+    """T19a §1：**2C / 2D 的写接口继续 501**（不许提前开口子）。"""
+    with serve(FakeM1()) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "x"},
+        )
+    assert status == 501, raw
+    assert payload is not None
+    assert payload["error"]["code"] == "not_implemented"
+
+
+# ══════════════════════════ T19a：写接口（Phase 2A+2B）═════════════════════
+
+
+class FakeM1Approval(FakeM1):
+    """假 M1 客户端（**带 resume_run**）—— 审批要真调它。"""
+
+    def __init__(self, *, listed=None, resume_status="running") -> None:
+        super().__init__(listed=listed)
+        self.resume_status = resume_status
+        self.resumed: list[tuple[str, str]] = []
+
+    def resume_run(self, run_id: str, decision: str | None = None) -> dict[str, Any]:
+        self.resumed.append((run_id, str(decision)))
+        return {"run_id": run_id, "status": self.resume_status}
+
+
+def _write_pending(data_dir: Path, *, card_id: int = 1, item_id: str = "item-1") -> None:
+    """往审批账里写一条 pending（**与网关同 schema**）。"""
+    from v2.console import approvals as approvals_mod
+
+    path = approvals_mod.approval_state_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {
+        "kind": approvals_mod.KIND_PENDING,
+        "card_id": card_id,
+        "item_id": item_id,
+        "run_id": "run_x",
+        "chat_id": "oc_x",
+        "title": "要审批的活",
+        "status": "pending",
+        "created_at": "2026-11-10T10:00:00+00:00",
+        "created_epoch": 1000000.0,
+    }
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def test_get_approvals_needs_no_token(serve, tmp_path: Path) -> None:
+    """判据 1：`GET /api/approvals` **不受 token 影响**（只读接口不鉴权）。"""
+    data_dir = tmp_path / "var"
+    _write_pending(data_dir)
+    with serve(FakeM1Approval(listed=[]), data_dir=data_dir) as base:
+        status, raw, payload = fetch(base, "/api/approvals")
+    assert status == 200, raw
+    assert payload["items"][0]["card_id"] == 1
+
+
+def test_write_without_token_returns_401_and_logs_denied(serve, tmp_path: Path) -> None:
+    """判据 1：**没带 token ⇒ 401**，且审计里**有 denied 记录**。"""
+    from v2.console import audit as audit_mod
+
+    data_dir = tmp_path / "var"
+    _write_pending(data_dir)
+    with serve(FakeM1Approval(listed=[]), data_dir=data_dir) as base:
+        status, raw, payload = fetch(
+            base, "/api/approvals/1/approve", method="POST", body={}
+        )
+        assert status == 401, raw
+        assert payload["error"]["code"] == "unauthorized"
+        # 审计里有一条 denied。
+        log_status, log_raw, log_payload = fetch(base, "/api/audit")
+    assert log_status == 200, log_raw
+    results = [entry["result"] for entry in log_payload["entries"]]
+    assert "denied" in results, log_payload
+
+
+def test_approve_with_token_succeeds_and_logs_pair(serve, tmp_path: Path) -> None:
+    """判据 5：**一次写操作有 started + ok 两条**（同 `audit_id`）。"""
+    data_dir = tmp_path / "var"
+    _write_pending(data_dir)
+    client = FakeM1Approval(listed=[])
+    with serve(client, data_dir=data_dir) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/approvals/1/approve",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={},
+        )
+        assert status == 200, raw
+        assert payload["already"] is False
+        log_status, log_raw, log_payload = fetch(base, "/api/audit")
+    assert log_status == 200, log_raw
+    entries = log_payload["entries"]
+    assert len(entries) == 2, entries
+    assert {entry["result"] for entry in entries} == {"started", "ok"}
+    assert entries[0]["audit_id"] == entries[1]["audit_id"]
+    # M1 真被调了。
+    assert client.resumed == [("run_x", "approve")]
+
+
+def test_approve_twice_is_idempotent_over_http(serve, tmp_path: Path) -> None:
+    """判据 2：同卡连点两次 ⇒ 第二次 `already=true`，**M1 只 resume 一次**。"""
+    data_dir = tmp_path / "var"
+    _write_pending(data_dir)
+    client = FakeM1Approval(listed=[])
+    with serve(client, data_dir=data_dir) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token}
+        status1, raw1, payload1 = fetch(
+            base, "/api/approvals/1/approve", method="POST", headers=headers, body={}
+        )
+        status2, raw2, payload2 = fetch(
+            base, "/api/approvals/1/approve", method="POST", headers=headers, body={}
+        )
+    assert status1 == 200, raw1
+    assert status2 == 200, raw2
+    assert payload1["already"] is False
+    assert payload2["already"] is True
+    assert len(client.resumed) == 1, "M1 被 resume 了不止一次"
+
+
+def test_deny_over_http_never_runs_worker(serve, tmp_path: Path) -> None:
+    """判据 4：deny ⇒ **worker 计数 0**。"""
+    data_dir = tmp_path / "var"
+    _write_pending(data_dir)
+    calls: list[str] = []
+
+    def _worker(prompt: str) -> Any:
+        calls.append(prompt)
+        return None
+
+    client = FakeM1Approval(listed=[])
+    with serve(client, data_dir=data_dir, approval_worker=_worker) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/approvals/1/deny",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={},
+        )
+    assert status == 200, raw
+    assert calls == [], "deny 却跑了 worker"
+    assert client.resumed == [("run_x", "deny")]
+
+
+def test_approve_without_prompt_reports_prompt_missing(serve, tmp_path: Path) -> None:
+    """判据 3：**无正文 ⇒ `prompt_missing=true`** 且 worker 没被调用。"""
+    data_dir = tmp_path / "var"
+    _write_pending(data_dir)
+    calls: list[str] = []
+
+    def _worker(prompt: str) -> Any:
+        calls.append(prompt)
+        return None
+
+    with serve(
+        FakeM1Approval(listed=[]), data_dir=data_dir, approval_worker=_worker
+    ) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/approvals/1/approve",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={},
+        )
+    assert status == 200, raw
+    assert payload["prompt_missing"] is True
+    assert calls == [], "没有正文却跑了 worker"
+
+
+def test_401_does_not_poison_the_next_request_on_same_connection(
+    serve, tmp_path: Path
+) -> None:
+    """回归：401 **不许**污染同一连接上的**下一个**请求。
+
+    **bug 形状**：写请求被闸拦下时没读请求体 ⇒ 残留字节留在 socket 里
+    ⇒ keep-alive 的下一个请求行变成 `{}GET /api/audit` ⇒ 501 / 解析失败。
+
+    **怎么验**：用 `http.client.HTTPConnection`（**同一连接连发两次**）。
+    """
+    import http.client
+
+    with serve(FakeM1Approval(listed=[])) as base:
+        host = base.split("//", 1)[1].split(":", 1)[0]
+        port = int(base.rsplit(":", 1)[1])
+        conn = http.client.HTTPConnection(host, port, timeout=10)
+        try:
+            # ① 带 body 的写请求（被闸拦下 ⇒ 401）。
+            conn.request(
+                "POST",
+                "/api/approvals/1/approve",
+                body=json.dumps({"run_id": "run_x"}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(json.dumps({"run_id": "run_x"}))),
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 401
+
+            # ② **同一个连接**上的下一个请求（**不许**被污染）。
+            conn.request("GET", "/api/audit")
+            resp2 = conn.getresponse()
+            raw2 = resp2.read().decode("utf-8", errors="replace")
+            assert resp2.status == 200, raw2
+            assert "entries" in raw2
+        finally:
+            conn.close()
+
+
+def test_unknown_approval_returns_404(serve, tmp_path: Path) -> None:
+    """判据 §3.2：查不到这张卡 ⇒ **404**（原样透出，不吞）。"""
+    with serve(FakeM1Approval(listed=[]), data_dir=tmp_path / "var") as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/approvals/99/approve",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={},
+        )
+    assert status == 404, raw
+    assert payload["error"]["code"] == "not_found"
+
+
+def test_auth_check_endpoint(serve, tmp_path: Path) -> None:
+    """判据 §2.3：`POST /api/auth/check` ⇒ 对了 `{ok:true}`，错了 401。"""
+    with serve(FakeM1Approval(listed=[])) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base, "/api/auth/check", method="POST", headers={"X-Console-Token": token}
+        )
+        assert status == 200, raw
+        assert payload["ok"] is True
+
+        status2, raw2, payload2 = fetch(
+            base, "/api/auth/check", method="POST", headers={"X-Console-Token": "wrong"}
+        )
+    assert status2 == 401, raw2
+    assert payload2["error"]["code"] == "unauthorized"
+
+
+def test_audit_endpoint_never_leaks_token(serve, tmp_path: Path) -> None:
+    """判据 5：审计流水里**没有 token 值**。"""
+    with serve(FakeM1Approval(listed=[])) as base:
+        token = _read_token(tmp_path)
+        fetch(
+            base,
+            "/api/approvals/1/approve",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={},
+        )
+        status, raw, payload = fetch(base, "/api/audit")
+    assert status == 200, raw
+    assert token not in raw, "审计里出现了 token 值"
 
 
 # ══════════════════════════ T16c：页面 ══════════════════════════
@@ -1020,15 +1351,28 @@ def test_page_has_four_tabs_and_light_theme() -> None:
     assert "13.5px" in text
 
 
-def test_page_has_no_write_buttons() -> None:
-    """T16c §1：页面**没有**切换/启停/审批按钮。"""
+def test_page_has_no_phase2c_write_buttons() -> None:
+    """T19a §3.3：页面**没有**执行器切换 / 派活按钮（2C、2D 还没做）。
+
+    **Phase 2 只加了「审批」这一个写入口** —— 别的写入口不许提前开口子。
+    """
     text = console.INDEX_HTML.read_text(encoding="utf-8")
-    for word in ("切换执行器\"", "启停\"", "审批\"", "派活\""):
-        assert word not in text, f"页面出现了写操作按钮 {word!r}"
-    # 只发 GET。
-    assert 'method: "POST"' not in text
+    for word in ("切换执行器\"", "派活\"", "rollback\""):
+        assert word not in text, f"页面出现了还没做的写按钮 {word!r}"
+    # PUT / DELETE 依旧没有（只有审批用的 POST）。
     assert 'method: "PUT"' not in text
     assert 'method: "DELETE"' not in text
+
+
+def test_page_has_approval_panel_and_token_dialog() -> None:
+    """T19a §3.3：页面有「待审批」区 + token 输入框 + 写请求带 token 头。"""
+    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    assert "待审批" in text
+    assert "tokenbox" in text
+    assert "X-Console-Token" in text
+    assert "bandi.console.token" in text
+    # 动作前二次确认。
+    assert "confirm(" in text
 
 
 def test_page_refreshes_current_tab_every_15s() -> None:

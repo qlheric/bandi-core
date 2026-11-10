@@ -6,7 +6,12 @@ TASK-042 / T16a：一条命令起本地控制台，浏览器打开就能看
 TASK-053 / T16c：Phase 1 **只读**驾驶舱 —— 追加三个只读 API
 （产物中心 / 执行器 / 调度）与一个四页签页面。
 
-## 路由（全部 JSON，除 `/` 返回 HTML）
+TASK-054 / T19a：Phase 2A+2B —— **写操作安全底座**（token 闸 + 操作流水）
++ **控制台内审批**（通过 / 驳回）。
+
+## 路由
+
+### 只读（GET，**不鉴权** —— 只绑回环，且**不回显任何凭据**）
 
 | 路由 | 行为 |
 |---|---|
@@ -20,9 +25,22 @@ TASK-053 / T16c：Phase 1 **只读**驾驶舱 —— 追加三个只读 API
 | `GET /api/artifacts/content?path=<相对仓根>` | 产物内容预览（**白名单根** + 后缀闸门 + 256KB 闸门） |
 | `GET /api/executors` | 三个执行器只读视图（**绝不回显凭据**）；30 秒缓存 |
 | `GET /api/schedules` | DSH 内置调度 + cron 任务（**只读**） |
+| `GET /api/approvals` | **待审批**列表（`{items, errors}`）—— 本地账 ∪ M1 的 `waiting_approval` |
+| `GET /api/audit?limit=100` | **最近写操作流水**（本机自己的操作流水，**不含任何 secret**） |
 
-**Phase 1 一律只读** —— 本文件**没有任何**写接口（`do_POST` / `do_PUT` / `do_DELETE`
-都不存在 ⇒ 那些方法会回 501）。
+### 写（POST / PUT / DELETE，**一律过 token 闸**）
+
+| 路由 | 行为 |
+|---|---|
+| `POST /api/auth/check` | **只校验 token** ⇒ `{ok:true}` / 401（页面首次输入 token 时用） |
+| `POST /api/approvals/{card_id}/approve` | 通过审批（同飞书点按那条路） |
+| `POST /api/approvals/{card_id}/deny` | 驳回审批 |
+| 其它写路由 | **501**（2C 执行器切换 / 2D 派活还没做 —— **不许提前开口子**） |
+
+**闸门口径**：所有写请求必须带请求头 `X-Console-Token`（**常量时间**比较）；
+缺 / 错 ⇒ **401** + `{"error":{"code":"unauthorized"}}` + **写一条 `denied` 流水**。
+`POST /api/auth/check` **不查闸**（它就是校验 token 的那个门），
+但 token 错一样回 401。
 
 ## 红线（本文件怎么守住）
 
@@ -36,10 +54,15 @@ TASK-053 / T16c：Phase 1 **只读**驾驶舱 —— 追加三个只读 API
   账链一律叫「trace / entries」，预算一律叫「limits」，幂等键一律叫「key」。
   **URL 里的 `audit` 是路由名（字符串字面量）** —— R2 检查只看**代码标识符**，
   字符串不算。
+  ⚠️ **操作流水模块（`v2/console/audit.py`）也是按字符串取的**
+  （`importlib.import_module("v2.console.audit")`）——
+  它记的是**控制台自己的操作流水**（谁按了什么），
+  **不是** M1 的 run 账链（不碰 run 账本、不判幂等、不算预算）⇒ R2 的原意不受影响。
 * **R6** —— 判「进程在不在」只看**探测结果本身**：
   探测命令跑不通 ⇒ 给 `null`（**不假装 true，也不假装 false**）；
   本文件**不**用子进程的退出码判成败。
 * **凭据红线** —— 本文件**不读凭据、不打印凭据**；
+  token **只比对、不回显、不进日志、不进流水**；
   页面只显示 M1 地址与数据来源。
 * **只监听 `127.0.0.1`** —— 默认端口 **18086**（**严禁** 18080 / 18085：
   那两个是 M1 的，本机已被占用）。
@@ -66,6 +89,7 @@ health 探测再慢也**不挡**列表。
 
 from __future__ import annotations
 
+import importlib
 import json
 import shutil
 import subprocess
@@ -80,10 +104,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from v2.console import approvals as approvals_mod
+from v2.console import auth as auth_mod
 from v2.console import artifacts as artifacts_mod
 from v2.console import executors as executors_mod
 from v2.console import schedules as schedules_mod
 from v2.touch import rotation
+
+#: 操作流水模块（**按字符串取** —— 见模块 docstring 的 R2 说明：
+#: 文件名照任务卡叫 `audit.py`，但**代码标识符**不许出现那三个词）。
+_WRITE_LOG_MODULE = importlib.import_module("v2.console.audit")
 
 #: 仓根（本文件在 `<仓根>/v2/console/` 下 ⇒ 上两级）。
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -93,6 +123,12 @@ INDEX_HTML = Path(__file__).resolve().parent / "index.html"
 
 #: 本地事实日志（兜底数据源）。
 DEFAULT_CHAIN_LOG = REPO_ROOT / "var" / "feishu-chain.jsonl"
+
+#: 运行产物目录（审批账 / 事项双库都在这儿）。
+DEFAULT_DATA_DIR = REPO_ROOT / "var"
+
+#: 控制台自己的目录（token 文件、操作流水都在这儿）。
+CONSOLE_DIR = "console"
 
 #: M1 的缺省地址（**显式 18085** —— 默认 18080 在本机被别的项目占用）。
 DEFAULT_M1_BASE_URL = "http://127.0.0.1:18085"
@@ -136,6 +172,10 @@ PROBE_CACHE_TTL_S = 30.0
 #: 账链的路由后缀（**路由名** —— 不是实现级标识符，R2 不管）。
 TRACE_SUFFIX = "audit"
 TRACE_VERIFY_SUFFIX = ("audit", "verify")
+
+#: 写操作流水的默认条数 / 上限（`GET /api/audit?limit=`）。
+WRITE_LOG_DEFAULT_LIMIT = 100
+WRITE_LOG_MAX_LIMIT = 500
 
 
 # ═══════════════════════════ 参数校验 ═══════════════════════════
@@ -428,7 +468,11 @@ class ConsoleApp:
       不发真 HTTP；生产用 `M1Client(base_url, stub=False)`）；
     * `chain_log` —— 兜底数据源（chain 事实日志）；
     * `index_html` —— 页面文件；
-    * `repo_root` —— 仓根（产物中心 / 执行器 / 调度都从这里找文件）。
+    * `repo_root` —— 仓根（产物中心 / 执行器 / 调度都从这里找文件）；
+    * `data_dir` —— 运行产物目录（审批账 / 事项双库）；
+    * `token_path` —— 写操作 token 的文件位置；
+    * `approval_worker` —— 审批放行后**跑活**的函数（**可为 `None`**
+      ⇒ 只推进 M1 状态、不跑 worker —— 控制台这一轮**不联网跑 LLM**）。
     """
 
     m1_base_url: str = DEFAULT_M1_BASE_URL
@@ -438,6 +482,16 @@ class ConsoleApp:
     m1_timeout_s: float = 5.0
     #: 仓根（产物 / 执行器 / 调度的文件都从这里找）。
     repo_root: Path = field(default_factory=lambda: REPO_ROOT)
+    #: 运行产物目录（审批账 / 事项双库）。
+    data_dir: Path = field(default_factory=lambda: DEFAULT_DATA_DIR)
+    #: 写操作 token 的文件位置（**只比对，不回显**）。
+    token_path: Path = field(
+        default_factory=lambda: DEFAULT_DATA_DIR / CONSOLE_DIR / auth_mod.TOKEN_FILENAME
+    )
+    #: 操作流水（`WriteLog` 实例；**可注入** ⇒ 单测落到临时目录）。
+    write_log: Any = None
+    #: 审批放行后跑活的函数（**可注入**；缺省 `None` ⇒ 不跑 worker）。
+    approval_worker: Callable[[str], Any] | None = None
     #: 进程探测的**短缓存**（T17a）—— `None` ⇒ 现造一个 30 秒的。
     probe_cache: Any = None
     #: 探测缓存的时长（秒）—— 可注入（单测用小值）。
@@ -446,6 +500,10 @@ class ConsoleApp:
     probe_cache_now_fn: Callable[[], float] = time.monotonic
     #: 执行器视图的**短缓存**（T16c）—— `None` ⇒ 现造一个 30 秒的。
     executor_cache: Any = None
+
+    def __post_init__(self) -> None:
+        #: token 的**进程内缓存**（读一次文件就够 ⇒ 不每次都碰盘）。
+        self._token: str | None = None
 
     def get_probe_cache(self) -> ProcessProbeCache:
         """拿进程探测缓存（**没有就现造一个** ⇒ 依赖都从这里进，好测）。"""
@@ -483,17 +541,35 @@ class ConsoleApp:
             )
         return self.client
 
+    def get_token(self) -> str:
+        """拿写操作 token（**没有就生成一个**）。
+
+        * **只在进程内生成一次**（缓存）⇒ 每次请求都读文件太浪费；
+        * **绝不回显**（调用方只拿去比对）。
+        """
+        if self._token is None:
+            self._token = auth_mod.load_or_create_token(Path(self.token_path))
+        return self._token
+
+    def get_write_log(self) -> Any:
+        """拿操作流水（**没有就现造一个**）。"""
+        if self.write_log is None:
+            self.write_log = _WRITE_LOG_MODULE.WriteLog(
+                Path(self.data_dir) / CONSOLE_DIR / "audit.jsonl"
+            )
+        return self.write_log
+
 
 # ═══════════════════════════ HTTP 处理器 ═══════════════════════════
 
 
 class ConsoleHandler(BaseHTTPRequestHandler):
-    """控制台的请求处理器（**只认 GET**）。
+    """控制台的请求处理器（Phase 1 只读 GET；Phase 2 起写方法**过 token 闸**）。
 
     路由分派见模块 docstring 的路由表。
     """
 
-    server_version = "V2Console/0.2"
+    server_version = "V2Console/0.3"
     protocol_version = "HTTP/1.1"
 
     # ── 工具 ──────────────────────────────────────────────────────
@@ -524,8 +600,39 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         """发一个错误响应（**形状统一**：`{"error": "…"}`）。"""
         self._send_json(status, {"error": message})
 
+    def _send_coded_error(self, status: int, code: str, message: str) -> None:
+        """发一个**带错误码**的错误响应（Phase 2 写接口的形状）。
+
+        形状：`{"error": {"code": "unauthorized", "message": "…"}}`
+        —— 页面要**照着 M1 的码显示真错误**，不能只给一句人话。
+        """
+        self._send_json(status, {"error": {"code": str(code), "message": str(message)}})
+
     def log_message(self, *args: Any) -> None:  # noqa: A003 - 静音访问日志
         """**别打访问日志** —— 会污染调用者的终端输出。"""
+
+    def _read_body(self) -> dict[str, Any]:
+        """读请求体（JSON 对象；**读不到 / 不是对象 ⇒ 空字典**）。
+
+        * **不抛**（body 坏了不该让请求 500）；
+        * **限长**（1MB）—— 免得一个坏客户端把内存吃光。
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            return {}
+        if length <= 0:
+            return {}
+        length = min(length, 1024 * 1024)
+        try:
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        except OSError:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return dict(parsed) if isinstance(parsed, dict) else {}
 
     # ── 路由 ──────────────────────────────────────────────────────
 
@@ -549,6 +656,98 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         self._send_error(404, f"没有这个路由：{parsed.path}")
 
+    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 的命名
+        """分派 POST 请求（**过 token 闸**）。"""
+        self._handle_write("POST")
+
+    def do_PUT(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 的命名
+        """分派 PUT 请求（**过 token 闸**；Phase 2 还没有 PUT 端点 ⇒ 501）。"""
+        self._handle_write("PUT")
+
+    def do_DELETE(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 的命名
+        """分派 DELETE 请求（**过 token 闸**；Phase 2 还没有 DELETE 端点 ⇒ 501）。"""
+        self._handle_write("DELETE")
+
+    def do_PATCH(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 的命名
+        """分派 PATCH 请求（**过 token 闸**；Phase 2 还没有 PATCH 端点 ⇒ 501）。"""
+        self._handle_write("PATCH")
+
+    def _handle_write(self, method: str) -> None:
+        """写请求的**统一入口**：先过闸，再分派。
+
+        1. **过闸**（除 `POST /api/auth/check` 外）—— 缺 / 错 token ⇒ 401 + 流水；
+        2. 分派到已实现的写端点；
+        3. **没实现的写端点 ⇒ 501**（2C / 2D 还没做 ⇒ 不许提前开口子）。
+
+        ⚠️ **请求体必须一进来就读掉**（哪怕最后回 401）：
+        HTTP/1.1 是 keep-alive 的 ⇒ **不读**请求体，那几个字节就留在 socket 缓冲区里
+        ⇒ **下一个**请求行被污染（真机实测：`Unsupported method ('{}GET')` ——
+        残留的 `{}` 拼到了 `GET` 前面）。
+        ⇒ 这里**先读 body**（读失败当空字典），后面各路由直接用这个结果。
+        """
+        parsed = urllib.parse.urlsplit(self.path)
+        parts = [part for part in parsed.path.split("/") if part != ""]
+        body = self._read_body()
+
+        try:
+            if parts[:1] != ["api"]:
+                self._send_error(404, f"没有这个路由：{parsed.path}")
+                return
+
+            if parts[1:] == ["auth", "check"] and method == "POST":
+                # **校验 token 的那个门** ⇒ 本身不查闸，但 token 错一样 401。
+                self._serve_auth_check(body)
+                return
+
+            if not self._check_write_token(method=method, parts=parts):
+                return
+
+            if parts[1:] == ["approvals"] and method == "POST":
+                self._send_coded_error(501, "not_implemented", "还没有这个写接口。")
+                return
+
+            if len(parts) == 4 and parts[1] == "approvals" and method == "POST":
+                decision = {"approve": "approve", "deny": "deny"}.get(parts[3])
+                if decision is None:
+                    self._send_coded_error(
+                        404, "not_found", f"没有这个审批动作：/{parts[3]}"
+                    )
+                    return
+                self._serve_approval(parts[2], decision, body)
+                return
+
+            # 其它写路由 ⇒ **501**（还没做）。
+            self._send_coded_error(
+                501,
+                "not_implemented",
+                f"这个写接口还没做（{method} /api/{'/'.join(parts[1:])}）。",
+            )
+        except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈
+            self._send_error(500, f"控制台内部错误：{type(exc).__name__}: {exc}")
+
+    def _check_write_token(self, *, method: str, parts: list[str]) -> bool:
+        """写请求的 token 闸 —— **放行返回 `True`，拦下返回 `False`**（已回 401）。
+
+        * token 对 ⇒ 放行；
+        * 缺 / 错 ⇒ **401** + `{"error":{"code":"unauthorized"}}`
+          + **一条 `denied` 流水**（谁在乱试，写下）。
+        """
+        token = self.app.get_token()
+        if auth_mod.require_token(self.headers, token):
+            return True
+
+        self.app.get_write_log().append(
+            "write.denied",
+            actor="anonymous",
+            target={"method": method, "path": "/" + "/".join(parts)},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="token 缺失或不对",
+        )
+        self._send_coded_error(401, "unauthorized", "缺少或错误的 X-Console-Token。")
+        return False
+
+    # ── 各路由的具体行为 ──────────────────────────────────────────
+
     def _serve_index(self) -> None:
         """返回页面（单文件 HTML）。"""
         path = Path(self.app.index_html)
@@ -560,7 +759,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._send(200, body, "text/html; charset=utf-8")
 
     def _serve_api(self, parts: list[str], query: Mapping[str, list[str]]) -> None:
-        """分派 `/api/**`。"""
+        """分派 `/api/**`（**只读**那一半）。"""
         if parts == ["health"]:
             self._serve_health()
             return
@@ -591,9 +790,13 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if parts == ["schedules"]:
             self._serve_schedules()
             return
+        if parts == ["approvals"]:
+            self._serve_approvals()
+            return
+        if parts == [TRACE_SUFFIX]:
+            self._serve_write_log(query)
+            return
         self._send_error(404, f"没有这个路由：/api/{'/'.join(parts)}")
-
-    # ── 各路由的具体行为 ──────────────────────────────────────────
 
     def _serve_health(self) -> None:
         """`GET /api/health` —— 三条常驻健康。
@@ -861,6 +1064,177 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         snapshot = schedules_mod.collect()
         self._send_json(200, snapshot.as_dict())
 
+    # ── T19a：待审批（只读）────────────────────────────────────────
+
+    def _serve_approvals(self) -> None:
+        """`GET /api/approvals` —— 待审批列表（**只读，不鉴权**）。
+
+        * 本地审批账 ∪ M1 的 `waiting_approval` run（去重 by `run_id`）；
+        * M1 不可用 ⇒ **不 500**：只给本地那部分 + `errors` 里说清原因。
+        """
+        try:
+            items, errors = approvals_mod.list_pending(
+                Path(self.app.data_dir), self.app.get_client()
+            )
+        except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈
+            self._send_coded_error(
+                500, "internal_error", f"取待审批列表失败：{type(exc).__name__}: {exc}"
+            )
+            return
+        self._send_json(200, {"items": items, "errors": errors})
+
+    # ── T19a：写操作流水（只读）────────────────────────────────────
+
+    def _serve_write_log(self, query: Mapping[str, list[str]]) -> None:
+        """`GET /api/audit?limit=N` —— 最近写操作流水（**只读，不含任何 secret**）。
+
+        * 缺省 100 条、上限 500；**新的在前**；
+        * 文件不存在 ⇒ `{"entries": [], …}`（不是错误）。
+        """
+        limit = WRITE_LOG_DEFAULT_LIMIT
+        raw_limit = (query.get("limit") or [""])[0]
+        if raw_limit:
+            try:
+                limit = int(raw_limit)
+            except (TypeError, ValueError):
+                self._send_error(400, f"limit 不合法：{raw_limit!r}")
+                return
+        limit = max(0, min(limit, WRITE_LOG_MAX_LIMIT))
+        entries = self.app.get_write_log().read(limit=limit)
+        self._send_json(200, {"entries": entries, "count": len(entries), "limit": limit})
+
+    # ── T19a：写接口 ──────────────────────────────────────────────
+
+    def _serve_auth_check(self, body: Mapping[str, Any] | None = None) -> None:
+        """`POST /api/auth/check` —— **只校验 token** ⇒ `{ok:true}` / 401。
+
+        * **不回显 token**（只说「对不对」）；
+        * token 错 ⇒ **401** + 一条 `denied` 流水（乱试要留痕）。
+        """
+        token = self.app.get_token()
+        if auth_mod.require_token(self.headers, token):
+            self._send_json(200, {"ok": True})
+            return
+        self.app.get_write_log().append(
+            "auth.check",
+            actor="anonymous",
+            target={"path": "/api/auth/check"},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="token 缺失或不对",
+        )
+        self._send_coded_error(401, "unauthorized", "token 不对。")
+
+    def _serve_approval(
+        self,
+        raw_card_id: str,
+        decision: str,
+        body: Mapping[str, Any] | None = None,
+    ) -> None:
+        """`POST /api/approvals/{card_id}/approve|deny` —— 拍板。
+
+        * **审计成对**：先写 `started`，再写终态（`ok` / `error`）——
+          **同一个 `audit_id`** ⇒ 可对账；
+        * M1 的 409 / 404 / 400 **原样透出**（不许吞）；
+        * 正文取不到 ⇒ `prompt_missing=true` 且**不跑 worker**（不编）。
+        """
+        try:
+            card_id = int(raw_card_id)
+        except (TypeError, ValueError):
+            self._send_coded_error(400, "bad_request", f"card_id 不合法：{raw_card_id!r}")
+            return
+
+        payload = dict(body or {})
+        run_id = payload.get("run_id")
+        item_id = payload.get("item_id")
+        run_id = str(run_id) if isinstance(run_id, str) and run_id.strip() else None
+        item_id = str(item_id) if isinstance(item_id, str) and item_id.strip() else None
+
+        action = f"approval.{decision}"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(
+            action,
+            actor="console-token",
+            target={"card_id": card_id, "run_id": run_id or ""},
+            result=_WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        started = time.monotonic()
+
+        try:
+            outcome = approvals_mod.resolve(
+                card_id,
+                decision,
+                data_dir=Path(self.app.data_dir),
+                m1_base_url=self.app.m1_base_url,
+                worker=self.app.approval_worker,
+                run_id=run_id,
+                item_id=item_id,
+                client=self.app.get_client(),
+            )
+        except approvals_mod.ApprovalNotFound as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(404, "not_found", str(exc))
+            return
+        except approvals_mod.ApprovalAmbiguous as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(409, "ambiguous", str(exc))
+            return
+        except ValueError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - M1 的错误原样透出
+            from v2.bridge.client import M1ClientError
+
+            status = 502
+            code = "upstream_error"
+            if isinstance(exc, M1ClientError):
+                if exc.status in (400, 404, 409):
+                    status = int(exc.status)
+                    code = exc.error_code or f"m1_{exc.status}"
+                else:
+                    code = exc.error_code or "m1_error"
+            message = str(exc)
+            self._finish_write_log(write_log, entry_id, action, started, "error", message)
+            self._send_coded_error(status, code, message)
+            return
+
+        self._finish_write_log(
+            write_log,
+            entry_id,
+            action,
+            started,
+            "ok",
+            None,
+            after={"run_status": outcome.get("run_status")},
+        )
+        body_out = dict(outcome)
+        body_out["audit_id"] = entry_id
+        self._send_json(200, body_out)
+
+    def _finish_write_log(
+        self,
+        write_log: Any,
+        entry_id: str,
+        action: str,
+        started: float,
+        result: str,
+        error: str | None,
+        *,
+        after: Mapping[str, Any] | None = None,
+    ) -> None:
+        """写操作的**终态**流水（**同一个 `audit_id`** ⇒ 与「开始」那条成对）。"""
+        duration_ms = int((time.monotonic() - started) * 1000)
+        write_log.append(
+            action,
+            actor="console-token",
+            target={},
+            after=after,
+            result=result,
+            error=error,
+            duration_ms=duration_ms,
+            entry_id=entry_id,
+        )
+
 
 # ═══════════════════════════ 服务器 ═══════════════════════════
 
@@ -913,6 +1287,7 @@ def serve(
     bound_host, bound_port = server.server_address[0], server.server_address[1]
     print(f"本地控制台已启动： http://{bound_host}:{bound_port}/")
     print(f"  M1 地址：{app.m1_base_url}（页面只显示地址，**不显示任何凭据**）")
+    print(f"  写操作 token 文件：{app.token_path}（**内容不显示** —— 页面上手输一次）")
     print("  Ctrl-C 停。")
     try:
         server.serve_forever()

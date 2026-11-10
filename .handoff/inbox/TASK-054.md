@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-11 00:30 脑验收：1000+4skip；401 硬；审批与飞书同路；worker 已接回；审计轮转已补） |
 | _Boundary:_ | 改：`v2\console\server.py`、`v2\console\index.html`；新增 `v2\console\auth.py`、`v2\console\audit.py`、`v2\console\approvals.py`；测试 `tests\unit\test_console_auth.py`（新）、`test_console_audit.py`（新）、`test_console_approvals.py`（新）、`test_console_server.py`；`.handoff\outbox\RESULT-054.md` |
 | _Depends:_ | Phase 1 控制台（TASK-053，已上线）；M1 `/runs/{id}/resume`；`v2.chain.resolve_approval`；`v2.approval.context.ContextStore` |
 | 依据 | 老大 2026-11-10 批准 Phase 2；设计与安全口径见 `docs/console-ui-plan-v0.2-phase2.md`（**先读它**） |

@@ -119,7 +119,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"端口不对：{exc}", file=sys.stderr)
         return 1
 
-    app = console_server.ConsoleApp(m1_base_url=m1_base_url)
+    # 审批放行后的“跑活”与飞书同一个 worker（headless）；控制台不再只推进状态
+    try:
+        from v2.console.worker import make_approval_worker
+
+        approval_worker = make_approval_worker()
+    except Exception as exc:  # noqa: BLE001 - 建不出 worker 也不许起不来
+        logging.getLogger("v2.console").warning("建审批 worker 失败（审批只推进状态）：%s", exc)
+        approval_worker = None
+    app = console_server.ConsoleApp(
+        m1_base_url=m1_base_url, approval_worker=approval_worker
+    )
 
     try:
         httpd = console_server.make_server(app, host=args.host, port=port)
