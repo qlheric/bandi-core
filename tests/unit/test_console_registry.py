@@ -110,6 +110,24 @@ def fake_options(monkeypatch, fake_home: Path) -> None:
     )
 
 
+def _fake_job_runner(tmp_path: Path) -> Any:
+    """造一个**假**派活执行器（**不真跑 dsh** —— 单测不许烧 token）。"""
+    from v2.console import jobs as jobs_mod
+
+    class _Result:
+        success = True
+        reason_kind = "completed"
+        text = "干完了"
+
+    return jobs_mod.JobRunner(
+        store=jobs_mod.JobStore(tmp_path / "console" / "jobs.jsonl"),
+        worker_factory=lambda executor: (lambda prompt: _Result()),
+        profiles_fn=lambda: ["headless", "web"],
+        default_profile_fn=lambda: "headless",
+        timeout_s=360.0,
+    )
+
+
 # ══════════════════════════ 服务夹具 ══════════════════════════
 
 
@@ -121,7 +139,7 @@ def serve(tmp_path: Path, data_dir: Path):
     servers: list[Any] = []
 
     @contextlib.contextmanager
-    def _serve():
+    def _serve(job_runner: Any = None):
         app = console.ConsoleApp(
             client=None,
             chain_log=tmp_path / "chain.jsonl",
@@ -129,6 +147,13 @@ def serve(tmp_path: Path, data_dir: Path):
             repo_root=tmp_path,
             token_path=tmp_path / "console" / "token",
             data_dir=data_dir,
+            # Phase 2D：派活执行器**默认注入假的**
+            # （**不许在单测里真跑 dsh** —— 真烧 token）。
+            job_runner=(
+                job_runner
+                if job_runner is not None
+                else _fake_job_runner(tmp_path)
+            ),
         )
         httpd = console.make_server(app, host="127.0.0.1", port=0)
         servers.append(httpd)
@@ -653,8 +678,15 @@ def test_write_log_contains_no_credentials(
     assert token not in raw, "流水里出现了 token 值"
 
 
-def test_dispatch_stays_501(serve, data_dir: Path, fake_options) -> None:
-    """§6：**2D 的 `POST /api/dispatch` 继续 501**（不许提前开口子）。"""
+def test_dispatch_is_implemented_since_2d(serve, data_dir: Path, fake_options) -> None:
+    """**2D 落地后**：`POST /api/dispatch` **不再是 501**（⇒ 202 + job_id）。
+
+    ⚠️ 这条用例原来断言「2D 继续 501」—— 那是 **2C 时代**的口径
+    （2C 只做登记簿，不派活）。
+    **2D（`fbb83d3` 之后）落地后它必然变红** ⇒ 改成断言 202。
+
+    ⇒ **用的是假 job runner**（`serve` 夹具默认注入）⇒ **不真跑 dsh**。
+    """
     with serve() as base:
         token = _read_token(Path(data_dir).parent)
         status, raw, payload = fetch(
@@ -664,8 +696,9 @@ def test_dispatch_stays_501(serve, data_dir: Path, fake_options) -> None:
             headers={"X-Console-Token": token},
             body={"prompt": "x"},
         )
-    assert status == 501, raw
-    assert payload["error"]["code"] == "not_implemented"
+    assert status == 202, raw
+    assert payload["job_id"]
+    assert payload["status"] == "queued"
 
 
 def test_update_settings_keeps_other_fields(data_dir: Path, fake_options) -> None:

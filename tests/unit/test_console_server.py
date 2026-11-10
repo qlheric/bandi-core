@@ -209,6 +209,7 @@ def serve(tmp_path: Path, chain_log: Path, artifact_repo: Path):
         data_dir: Path | None = None,
         write_log: Any = None,
         approval_worker: Any = None,
+        job_runner: Any = None,
     ):
         app = console.ConsoleApp(
             client=client,
@@ -223,6 +224,8 @@ def serve(tmp_path: Path, chain_log: Path, artifact_repo: Path):
             data_dir=data_dir if data_dir is not None else tmp_path / "var",
             write_log=write_log,
             approval_worker=approval_worker,
+            # Phase 2D：派活执行器**可注入** ⇒ 单测用假 worker，不真跑 dsh。
+            job_runner=job_runner,
         )
         httpd = console.make_server(app, host="127.0.0.1", port=0)
         servers.append(httpd)
@@ -1065,12 +1068,18 @@ def test_write_with_wrong_token_is_401(serve, method: str) -> None:
 
 
 def test_write_with_valid_token_on_unbuilt_route_is_501(serve, tmp_path: Path) -> None:
-    """T19a §1：**2C / 2D 的写接口继续 501**（不许提前开口子）。"""
-    with serve(FakeM1()) as base:
+    """T19a §1：**还没做的写接口继续 501**（不许提前开口子）。
+
+    ⚠️ 这条用例原来拿 `/api/dispatch` 当样本 —— 2D 落地后它**已经实现**
+    （⇒ 202），再拿它当样本会让单测**真跑一次 dsh**（真烧 token）。
+    ⇒ 改用一条**至今仍未实现**的写路由。
+    """
+    runner = _make_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
         token = _read_token(tmp_path)
         status, raw, payload = fetch(
             base,
-            "/api/dispatch",
+            "/api/whatever",
             method="POST",
             headers={"X-Console-Token": token},
             body={"prompt": "x"},
@@ -1331,6 +1340,248 @@ def test_audit_endpoint_never_leaks_token(serve, tmp_path: Path) -> None:
         status, raw, payload = fetch(base, "/api/audit")
     assert status == 200, raw
     assert token not in raw, "审计里出现了 token 值"
+
+
+# ══════════════════════════ T19c：派活（Phase 2D）══════════════════════
+
+
+class FakeJobResult:
+    """假 worker 结果（**形状与 `WorkerResult` 一致**）。"""
+
+    def __init__(
+        self,
+        *,
+        success: bool = True,
+        reason_kind: str = "completed",
+        text: str = "干完了。",
+    ) -> None:
+        self.success = success
+        self.reason_kind = reason_kind
+        self.text = text
+
+
+def _make_job_runner(tmp_path: Path, *, worker: Any = None, gate: Any = None):
+    """造一个**假**派活执行器（**不真跑 dsh**）。
+
+    * `worker` —— 假 worker 函数（`prompt ⇒ 结果`）；
+    * `gate` —— `threading.Event`（**卡住 worker**，用来验「忙」）。
+    """
+    from v2.console import jobs as jobs_mod
+
+    def _default_worker(prompt: str) -> Any:
+        if gate is not None:
+            gate.wait(5.0)
+        return FakeJobResult(success=True, text="干完了")
+
+    def _factory(executor: str) -> Any:
+        return worker if worker is not None else _default_worker
+
+    return jobs_mod.JobRunner(
+        store=jobs_mod.JobStore(tmp_path / "console" / "jobs.jsonl"),
+        worker_factory=_factory,
+        profiles_fn=lambda: ["headless"],
+        default_profile_fn=lambda: "headless",
+        timeout_s=360.0,
+    )
+
+
+def test_dispatch_without_token_returns_401_and_logs_denied(serve, tmp_path: Path) -> None:
+    """判据 1：**没带 token ⇒ 401**，且流水里**有 denied 记录**。"""
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(
+            base, "/api/dispatch", method="POST", body={"prompt": "干点活"}
+        )
+        assert status == 401, raw
+        assert payload["error"]["code"] == "unauthorized"
+        log_status, log_raw, log_payload = fetch(base, "/api/audit")
+    assert log_status == 200, log_raw
+    assert "denied" in [entry["result"] for entry in log_payload["entries"]]
+
+
+def test_dispatch_with_wrong_token_returns_401(serve, tmp_path: Path) -> None:
+    """判据 1：token 错了 ⇒ 401（**不许放行**）。"""
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": "not-the-right-token"},
+            body={"prompt": "干点活"},
+        )
+    assert status == 401, raw
+    assert payload["error"]["code"] == "unauthorized"
+
+
+def test_dispatch_hand_executor_returns_400_with_handoff_message(
+    serve, tmp_path: Path
+) -> None:
+    """判据 1：`hand:allow-14` ⇒ **400**（文案说明走脑侧 TASK 卡）。"""
+    runner = _make_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "executor": "hand:allow-14"},
+        )
+    assert status == 400, raw
+    assert payload["error"]["code"] == "bad_request"
+    assert "TASK" in payload["error"]["message"]
+
+
+def test_dispatch_prompt_over_4000_chars_returns_400(serve, tmp_path: Path) -> None:
+    """判据 1：提示词超 4000 字 ⇒ **400**。"""
+    runner = _make_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "字" * 4001},
+        )
+    assert status == 400, raw
+    assert payload["error"]["code"] == "bad_request"
+
+
+def test_dispatch_returns_202_and_job_appears_in_list(serve, tmp_path: Path) -> None:
+    """判据 2：正常提交 ⇒ **202** + job 出现在 `/api/jobs` 里。"""
+    runner = _make_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活"},
+        )
+        assert status == 202, raw
+        assert payload["status"] == "queued"
+        job_id = payload["job_id"]
+        assert job_id
+        list_status, list_raw, list_payload = fetch(base, "/api/jobs?limit=20")
+        assert list_status == 200, list_raw
+        ids = [item["job_id"] for item in list_payload["items"]]
+        assert job_id in ids, list_payload
+        detail_status, detail_raw, detail = fetch(base, "/api/jobs/" + job_id)
+        assert detail_status == 200, detail_raw
+        assert detail["job_id"] == job_id
+
+
+def test_dispatch_logs_started_and_ok_pair(serve, tmp_path: Path) -> None:
+    """判据 5（审计闭环）：派活有 **started + ok 两条**（同 `audit_id`）。
+
+    * `started` 是提交时写的；
+    * `ok` 是**活跑完**时补的（后台线程）⇒ 要等一下。
+    """
+    runner = _make_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活"},
+        )
+        assert status == 202, raw
+        deadline = time.monotonic() + 5.0
+        entries: list[dict[str, Any]] = []
+        while time.monotonic() < deadline:
+            _s, _r, log_payload = fetch(base, "/api/audit")
+            entries = log_payload["entries"]
+            if any(e["result"] == "ok" for e in entries):
+                break
+            time.sleep(0.05)
+    dispatch_entries = [e for e in entries if e["action"] == "dispatch.submit"]
+    assert len(dispatch_entries) == 2, dispatch_entries
+    assert {e["result"] for e in dispatch_entries} == {"started", "ok"}
+    assert dispatch_entries[0]["audit_id"] == dispatch_entries[1]["audit_id"]
+
+
+def test_dispatch_second_while_busy_returns_409(serve, tmp_path: Path) -> None:
+    """判据 3：**忙时第二个 ⇒ 409**（`code="busy"`）。"""
+    gate = threading.Event()
+    runner = _make_job_runner(tmp_path, gate=gate)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "第一条"},
+        )
+        assert status == 202, raw
+        busy_status, busy_raw, busy_payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "第二条"},
+        )
+        gate.set()
+    assert busy_status == 409, busy_raw
+    assert busy_payload["error"]["code"] == "busy"
+
+
+def test_jobs_endpoint_needs_no_token(serve, tmp_path: Path) -> None:
+    """口径补充：`GET /api/jobs` **不受 token 影响**（只读接口不鉴权）。"""
+    runner = _make_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        status, raw, payload = fetch(base, "/api/jobs")
+    assert status == 200, raw
+    assert payload["items"] == []
+
+
+def test_job_detail_unknown_id_returns_404(serve, tmp_path: Path) -> None:
+    """口径补充：查不到的任务 ⇒ **404**（不编一个出来）。"""
+    runner = _make_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        status, raw, payload = fetch(base, "/api/jobs/nope")
+    assert status == 404, raw
+    assert "error" in payload
+
+
+def test_jobs_list_does_not_leak_full_prompt(serve, tmp_path: Path) -> None:
+    """判据 4：`/api/jobs` **只回预览**，没有完整 prompt。"""
+    secret = "这一段绝不能进响应"
+    runner = _make_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, _payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "长内容" * 80 + secret},
+        )
+        assert status == 202, raw
+        time.sleep(0.3)
+        list_status, list_raw, list_payload = fetch(base, "/api/jobs")
+    assert list_status == 200, list_raw
+    assert secret not in list_raw, "完整 prompt 进了响应"
+    for item in list_payload["items"]:
+        assert "prompt" not in item, item
+        assert item["prompt_preview"]
+        assert item["prompt_sha256"]
+
+
+def test_page_has_dispatch_panel(serve) -> None:
+    """判据 §4：页面有「派活」卡片（textarea + 执行器下拉 + 提交按钮）。"""
+    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    assert "派活" in text
+    assert "一句话说清要做什么" in text
+    assert "/api/dispatch" in text
+    assert "/api/jobs" in text
+    assert "dispatch-executor" in text
+    assert "btn-dispatch" in text
+    # 只列 worker（手派单走脑侧 TASK 卡）。
+    assert "手派单走脑侧 TASK 卡" in text
 
 
 # ══════════════════════════ T16c：页面 ══════════════════════════
