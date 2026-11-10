@@ -56,6 +56,7 @@ import argparse
 import dataclasses
 import io
 import json
+import os
 import logging
 import sys
 import time
@@ -457,6 +458,7 @@ def run_loop(
     `max_iterations` 只给测试用（免得单测里真等到明天）；生产路径是 `None`（永远跑）。
     """
     last_sent_path = Path(fact_log).parent / "daily-report.last-sent.txt"
+    lock_path = Path(fact_log).parent / "daily-report.lock"
 
     def _last_sent() -> str:
         try:
@@ -469,6 +471,40 @@ def run_loop(
         if not force and _last_sent() == report_date:
             LOGGER.info("%s：%s 今天已发过（标记=%s）⇒ 跳过，不重复发送", label, report_date, last_sent_path.name)
             return 0
+        # 单实例锁（第二道防线）：万一有两个循环实例同时醒来，也只有一个能发
+        lock_fd = None
+        try:
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(lock_fd, str(os.getpid()).encode())
+        except FileExistsError:
+            try:
+                age_s = time.time() - lock_path.stat().st_mtime
+            except OSError:
+                age_s = 0.0
+            if age_s < 600:
+                LOGGER.warning("%s：另一个日报实例正在发（锁 %.0fs）⇒ 跳过，避免重复", label, age_s)
+                return 0
+            try:
+                lock_path.unlink()
+                lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(lock_fd, str(os.getpid()).encode())
+            except OSError:
+                LOGGER.warning("%s：清残留锁失败 ⇒ 跳过，避免重复", label)
+                return 0
+        try:
+            return _attempt_locked(report_date, label)
+        finally:
+            if lock_fd is not None:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
+
+    def _attempt_locked(report_date: str, label: str) -> int:
         client = None
         api = None
         try:

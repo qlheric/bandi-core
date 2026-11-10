@@ -1532,3 +1532,32 @@ def test_loop_skips_today_when_marker_matches(tmp_path, monkeypatch):
     )
     assert code == 0
     assert calls == [], f"今天已发过就不该再发，实际 {calls}"
+
+def test_loop_skips_when_another_instance_holds_lock(tmp_path, monkeypatch):
+    """另一个实例拿着锁 ⇒ 本次跳过（并发也只有一个能发）。"""
+    fact_log = tmp_path / "chain.jsonl"
+    (tmp_path / "daily-report.lock").write_text("99999", encoding="utf-8")
+    calls: list[str] = []
+
+    def _fake_run_once(**kwargs):
+        calls.append(kwargs["date"])
+        return 0
+
+    monkeypatch.setattr(dr, "run_once", _fake_run_once)
+    clock = {"now": datetime(2026, 11, 10, 9, 0, 30)}
+
+    def _sleep(seconds: float) -> None:
+        clock["now"] = clock["now"] + timedelta(seconds=seconds)
+
+    code = dr.run_loop(
+        client_factory=lambda: object(),
+        api_factory=lambda: object(),
+        chat_id="oc_owner",
+        fact_log=fact_log,
+        tz=dr._shanghai(),
+        now_factory=lambda: clock["now"],
+        sleep=_sleep,
+        max_iterations=1,
+    )
+    assert code == 0
+    assert calls == [], f"锁被占时不该发送，实际 {calls}"
