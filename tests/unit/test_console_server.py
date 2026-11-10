@@ -1351,17 +1351,37 @@ def test_page_has_four_tabs_and_light_theme() -> None:
     assert "13.5px" in text
 
 
-def test_page_has_no_phase2c_write_buttons() -> None:
-    """T19a §3.3：页面**没有**执行器切换 / 派活按钮（2C、2D 还没做）。
+def test_page_has_no_dispatch_button() -> None:
+    """T19b §6：**2D 的派活按钮仍不许出现**（2C 只做执行器登记簿）。
 
-    **Phase 2 只加了「审批」这一个写入口** —— 别的写入口不许提前开口子。
+    **2C 加了「保存默认执行器 / 回滚」两个写入口**，
+    但**派活**（`POST /api/dispatch`）还是 501 ⇒ 页面不许有那个按钮。
     """
     text = console.INDEX_HTML.read_text(encoding="utf-8")
-    for word in ("切换执行器\"", "派活\"", "rollback\""):
-        assert word not in text, f"页面出现了还没做的写按钮 {word!r}"
-    # PUT / DELETE 依旧没有（只有审批用的 POST）。
+    assert "派活\"" not in text
+    # PUT / DELETE 依旧没有（只有 POST）。
     assert 'method: "PUT"' not in text
     assert 'method: "DELETE"' not in text
+
+
+def test_page_has_phase2c_executor_controls() -> None:
+    """T19b §4：页面有「默认执行器」选择 + 「快照与回滚」区。
+
+    * 三个可改/只读的字段名都在；
+    * 会话模型那一路**置灰**（只读）；
+    * 快照列表 + 回滚按钮都在；
+    * 保存与回滚**都有二次确认**。
+    """
+    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    assert "default_hand_profile" in text
+    assert "default_worker_profile" in text
+    assert "default_session_model" not in text, "会话模型不可改 ⇒ 页面不该提交它"
+    assert "快照与回滚" in text
+    assert "保存为默认" in text
+    assert "回滚到此版本" in text
+    assert "由 DSH 运行时决定，控制台不改" in text
+    # 二次确认（保存 + 回滚各一次）。
+    assert text.count("window.confirm(") >= 2
 
 
 def test_page_has_approval_panel_and_token_dialog() -> None:
