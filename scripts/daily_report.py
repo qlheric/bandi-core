@@ -464,7 +464,11 @@ def run_loop(
         except OSError:
             return ""
 
-    def _attempt(report_date: str, label: str) -> int:
+    def _attempt(report_date: str, label: str, *, force: bool = False) -> int:
+        # 同日已发 ⇒ 绝不再发（2026-11-10 事故：睡醒早 1 秒，同一班次跑了两次）
+        if not force and _last_sent() == report_date:
+            LOGGER.info("%s：%s 今天已发过（标记=%s）⇒ 跳过，不重复发送", label, report_date, last_sent_path.name)
+            return 0
         client = None
         api = None
         try:
@@ -528,6 +532,13 @@ def run_loop(
             sleep(wait_s)
         except Exception as exc:  # noqa: BLE001 - 睡不好也不许把常驻进程搞崩
             LOGGER.warning("睡不到点（%s: %s）⇒ 继续", type(exc).__name__, exc)
+
+        # 睡醒可能**略早**（实测提前约 1 秒）⇒ 补睡到点，否则会把同一班次跑两次
+        for _ in range(120):
+            remain = (target - now_factory()).total_seconds()
+            if remain <= 0:
+                break
+            sleep(min(remain, 1.0))
 
         report_date = yesterday_date(now_factory())
         _attempt(report_date, "定时")

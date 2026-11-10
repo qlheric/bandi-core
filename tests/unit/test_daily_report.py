@@ -1465,3 +1465,70 @@ def test_loop_catchup_failure_does_not_mark_sent(tmp_path, monkeypatch):
     assert calls == ["2026-11-06"]
     marker = (tmp_path / "daily-report.last-sent.txt").read_text(encoding="utf-8").strip()
     assert marker == "2026-11-05", "失败不许改标记"
+
+# ══════════════════ 8. 同日去重（2026-11-10 两次日报事故） ══════════════════
+
+
+def test_loop_does_not_double_send_when_waking_early(tmp_path, monkeypatch):
+    """睡醒比 09:00 早 1 秒：补睡到点，**只发一次**（旧实现会连发两次）。"""
+    fact_log = tmp_path / "chain.jsonl"
+    calls: list[str] = []
+
+    def _fake_run_once(**kwargs):
+        calls.append(kwargs["date"])
+        return 0
+
+    monkeypatch.setattr(dr, "run_once", _fake_run_once)
+    clock = {"now": datetime(2026, 11, 10, 8, 59, 0)}
+    fired = {"first": False}
+
+    def _sleep(seconds: float) -> None:
+        if not fired["first"]:
+            fired["first"] = True
+            # 模拟"提前 1 秒醒来"：大睡只推进到 08:59:59
+            clock["now"] = datetime(2026, 11, 10, 8, 59, 59)
+        else:
+            clock["now"] = clock["now"] + timedelta(seconds=seconds)
+
+    code = dr.run_loop(
+        client_factory=lambda: object(),
+        api_factory=lambda: object(),
+        chat_id="oc_owner",
+        fact_log=fact_log,
+        tz=dr._shanghai(),
+        now_factory=lambda: clock["now"],
+        sleep=_sleep,
+        max_iterations=2,
+    )
+    assert code == 0
+    assert calls == ["2026-11-09"], f"同一班次不该发两次，实际 {calls}"
+
+
+def test_loop_skips_today_when_marker_matches(tmp_path, monkeypatch):
+    """标记说今天已发（例如手动补过）⇒ 到点也不重复发。"""
+    fact_log = tmp_path / "chain.jsonl"
+    (tmp_path / "daily-report.last-sent.txt").write_text("2026-11-09\n", encoding="utf-8")
+    calls: list[str] = []
+
+    def _fake_run_once(**kwargs):
+        calls.append(kwargs["date"])
+        return 0
+
+    monkeypatch.setattr(dr, "run_once", _fake_run_once)
+    clock = {"now": datetime(2026, 11, 10, 8, 59, 0)}
+
+    def _sleep(seconds: float) -> None:
+        clock["now"] = clock["now"] + timedelta(seconds=seconds)
+
+    code = dr.run_loop(
+        client_factory=lambda: object(),
+        api_factory=lambda: object(),
+        chat_id="oc_owner",
+        fact_log=fact_log,
+        tz=dr._shanghai(),
+        now_factory=lambda: clock["now"],
+        sleep=_sleep,
+        max_iterations=1,
+    )
+    assert code == 0
+    assert calls == [], f"今天已发过就不该再发，实际 {calls}"
