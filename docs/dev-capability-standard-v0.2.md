@@ -124,16 +124,18 @@ RESULT（附）：门 verdict JSON 路径 + L2 报告（file:line）+ 未覆盖�
 | 门 | 结果 | 说明 |
 |---|---|---|
 | ①需求 | ✅ 绿 | `docs/requirements-map.json`（5 条最小映射，100% 覆盖） |
-| ②边界 | ❌ 红（待处置） | 4 条 EC-01 **路径字符串误报**（`var/gates/...` 被当除法）+ 1 条 EC-05 已修（catch 加 warning） |
+| ②边界 | ✅ 绿（2026-11-12 修复） | 门 0.1.1：Python `Path / name` 路径拼接、`#` 注释/字符串不再误报；EC-05 catch 加说明降级；changed 范围全绿 |
 | ③安全 | ✅ 绿 | tracked/changed 均零命中 |
 | ⑥测试 | ✅ 绿 | changed 范围零命中（全量 tracked 曾 50 条 AT-01 疑误报，见 §5） |
 | ⑦回滚 | ✅ 绿 | 新增 `docs/runbook.md` + `scripts/rollback.ps1`（`--help` 可跑）+ `docs/alerts.yml` |
 | ⑧签字 | ✅ 绿 | `docs/signoff.json`（**DSH 代签，明确标注待老大确认**，scope=bandi-core/repo） |
 
-### 8.3 待处置（一条）
-- **②边界门的 4 条 EC-01 都是把路径里的 `/` 当除法**（证据：`scripts/dev_gate.py:111/118/274` 的 `var/gates/...` 字符串、`scripts/rollback.ps1:8` 的路径注释）。
-- 这是**门侧误报**，按规范**不许改门掩盖**；两条路：**A 修门**（路径字符串/正则排除）或 **B 老大批准 waiver**（记录在 `docs/gate-waivers.json`，附证据，仍计入"已披露风险"）。
-- 在处置前：②门保持红，八步门整体判红 ⇒ 开发任务按规矩不得合并（本仓自己的门账也是账）。
+### 8.3 门侧修复（已完成，2026-11-12）
+- 老大授权 **A：改门**。门升级 **0.1.1**：
+  - **EC-01**：新增 `stripHashCommentsAndStringsDetailed`（按扩展名剥 Python/PowerShell 的 `#` 注释、字符串、Python 三引号）；并对 `pathlib` 的 `Path / name` 路径拼接做确定性跳过（仅当文件 import pathlib 且该行形如 `x = a / b`）。
+  - **AT-01**：强断言补 Python `assert cond`、`assert(...)`、`pytest.raises(...)`、`self.assertRaises(...)`；弱断言 `self.assertTrue` 仍计弱。
+- 证据：插件 `npm test` **161 pass / 0 fail**；六门 `--self-test` **6/6 exit 2**（门仍能红）；本仓 **changed 范围八步门全绿**（①→⑧ 全 0）。
+- **全仓 tracked 审计仍有存量红**（历史代码的 EC-01/EC-05，属技术债），按 P1 逐条治理，不影响本次变更门账。
 
 ### 8.4 门自身健康（每次必查）
 - 六门 `--self-test` 必须 exit 2（本次 6/6）；否则按"门故障"转人工，**不许当绿**。

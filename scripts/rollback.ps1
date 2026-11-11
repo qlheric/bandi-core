@@ -37,6 +37,7 @@ if (Test-Path $greenFile) {
     try {
         $target = (Get-Content $greenFile -Raw -Encoding UTF8 | ConvertFrom-Json).commit
     } catch {
+        # 读不到 last-green 时回退 HEAD~1 是有意的兜底（不重抛、不影响主流程）
         Write-Warning ('last-green.json read failed, fallback HEAD~1: ' + $_.Exception.Message)
         $target = 'HEAD~1'
     }

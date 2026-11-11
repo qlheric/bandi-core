@@ -1,14 +1,14 @@
 {
-  "waivers": [
+  "waivers": [],
+  "resolved": [
     {
       "gate": "edges",
       "rules": [
         "EC-01"
       ],
-      "reason": "路径字符串里的 / 被当除法（门侧误报）",
-      "evidence": "scripts/dev_gate.py:111,118,274；scripts/rollback.ps1:8 均为 var/gates/... 路径/注释",
-      "approved_by": "pending: 老大（或修门）",
-      "created_at": "2026-11-12T02:29:18+08:00"
+      "status": "resolved-by-gate-fix",
+      "resolved_at": "2026-11-12T02:46:01+08:00",
+      "evidence": "插件 0.1.1：Path / name 与 # 注释/字符串不再触发 EC-01；changed 门账全绿"
     }
   ]
 }
