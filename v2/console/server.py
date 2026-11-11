@@ -51,7 +51,7 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `POST /api/approvals/{card_id}/deny` | 驳回审批 |
 | `POST /api/executors/settings` | 改**默认执行器**（写前快照 + 流水；2C） |
 | `POST /api/rollback` | 回滚到某个快照（**只认 snapshots 里的纯文件名**；2C） |
-| `POST /api/dispatch` | **派活**（`{prompt, executor?}`）⇒ 202 `{job_id, status:"queued", position:N}`（2D；**排队，不 409**） |
+| `POST /api/dispatch` | **派活**（`{prompt, executor?}`）⇒ 202 `{job_id, status:"queued", position:N}`（2D；**排队，不 409**；`executor` 可为 `worker:<profile>` 或 `claude:<model>` / `kimi:<model>` / `ollama:<model>`，TASK-058） |
 | `POST /api/jobs/{job_id}/cancel` | **取消排队中的活**（只能取消 `queued`）⇒ 200 / 404 / 409（2D+） |
 | 其它写路由 | **501**（还没做的写接口 —— **不许提前开口子**） |
 
@@ -109,6 +109,20 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 ⇒ 改用标准库的 `ThreadingHTTPServer`：**每个请求一个线程**，
 health 探测再慢也**不挡**列表。
 
+## 分析型执行器（TASK-058）—— **只分析，不改代码**
+
+控制台的派活除 `worker` 外，还支持三个**分析型**执行器：
+
+| executor | 底层 | 写权限隔离 |
+|---|---|---|
+| `claude:<model>` | Claude Code CLI（`--model` 注入模型） | 临时 settings `deny` 写死 `Write/Edit/NotebookEdit/Bash` + `permission-mode=plan`；**凭据只走环境变量**（临时 settings 里没有 token） |
+| `kimi:<model>` | Kimi CLI（`-m` 注入模型） | `--agent-file` 给**只读 agent 定义**（`tools: Read, Glob, Grep`）⇒ 没有写工具 |
+| `ollama:<model>` | Ollama 本地 HTTP（body `model`） | 纯生成接口，**根本没有工具** |
+
+* **模型白名单外 ⇒ 400**（白名单来自 `registry.list_available_models()`）；
+* 每条 job 记 `executor` / `model` / `capability="advisory"`；
+* **代码改动仍走脑侧 TASK 卡** —— 控制台不派改代码的活。
+
 ## 派活（2D）为什么**不**在请求线程里跑
 
 一条活可能要跑 **300 秒**（worker 自带的超时）⇒ 请求线程同步跑会把
@@ -146,6 +160,7 @@ from v2.console import approvals as approvals_mod
 from v2.console import auth as auth_mod
 from v2.console import artifacts as artifacts_mod
 from v2.console import executors as executors_mod
+from v2.console import executors_adapters as adapters_mod
 from v2.console import jobs as jobs_mod
 from v2.console import registry as registry_mod
 from v2.console import schedules as schedules_mod
@@ -631,7 +646,9 @@ class ConsoleApp:
                     Path(self.data_dir) / CONSOLE_DIR / jobs_mod.JOBS_FILENAME
                 ),
                 worker_factory=self._make_job_worker,
+                analytic_factory=self._make_analytic_job_worker,
                 profiles_fn=self._worker_profiles,
+                models_fn=self._available_models,
                 default_profile_fn=self._default_worker_profile,
                 on_finish=self._on_job_finished,
             )
@@ -672,6 +689,37 @@ class ConsoleApp:
         except Exception as exc:  # noqa: BLE001 - 读不到就当没名单
             print(f"读 worker profile 名单失败（当作空）：{exc}")
             return []
+
+    def _available_models(self) -> dict[str, list[str]]:
+        """当前可用的**分析型执行器模型白名单** ⇒ `{claude: […], kimi: […], ollama: […]}`。
+
+        * 读不到 ⇒ `{}`（**不猜**模型名 ⇒ 白名单校验不生效）。
+        """
+        try:
+            return dict(registry_mod.list_available_models())
+        except Exception as exc:  # noqa: BLE001 - 读不到就当没白名单
+            print(f"读模型白名单失败（当作空）：{exc}")
+            return {}
+
+    def _make_analytic_job_worker(self, executor: str) -> Callable[[str], Any]:
+        """按 `claude:<model>` / `kimi:<model>` / `ollama:<model>` 造一个「跑一条 prompt」的函数。
+
+        * **只分析、不改文件**（三个适配器各自做写权限隔离）；
+        * 模型由 `executor` 串携带 ⇒ **每次派活都注入那个模型**；
+        * 结果形状统一成 `AdapterResult` ⇒ `jobs.summarize_result` 认得。
+        """
+        kind, model = jobs_mod.parse_executor(executor)
+        adapter = adapters_mod.make_adapter(kind)
+
+        def _worker(prompt: str) -> Any:
+            return adapter.run(
+                prompt,
+                model=model,
+                timeout_s=adapter.timeout_s,
+                cwd=Path(self.repo_root),
+            )
+
+        return _worker
 
     def _default_worker_profile(self) -> str:
         """注册表里的**默认 worker profile**（没设 ⇒ `headless`）。"""
@@ -1581,6 +1629,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
           `executor` **缺省** ⇒ 用注册表里的默认 worker profile；
         * prompt **1–4000 字** ⇒ 越界 ⇒ **400**；
         * `hand:*` ⇒ **400**（文案说明走脑侧 TASK 卡）；
+        * `claude:<model>` / `kimi:<model>` / `ollama:<model>` ⇒ **分析型**
+          （**只分析、不改文件**；模型白名单外 ⇒ **400**）；
         * **排队**（TASK-057）⇒ 提交**直接入队**，**不再 409**；
         * **队列满了**（`MAX_QUEUE` 条，**含正在跑的那条**）⇒ **429 `queue_full`**；
         * 正常 ⇒ **202** + `{job_id, status:"queued", position:N}`
@@ -1647,6 +1697,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 "job_id": job.get("job_id"),
                 "status": jobs_mod.STATUS_QUEUED,
                 "executor": job.get("executor"),
+                "model": job.get("model"),
+                "capability": job.get("capability"),
                 "position": job.get("position"),
                 "queue_limit": jobs_mod.MAX_QUEUE,
                 "audit_id": entry_id,

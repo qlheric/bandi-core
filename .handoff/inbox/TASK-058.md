@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-11 16:00 脑验收：真机 claude→31 / kimi→32 / ollama→33 串行；非法模型 400；1131+4skip） |
 | _Boundary:_ | 改：`v2\console\jobs.py`、`v2\console\registry.py`、`v2\console\server.py`、`v2\console\index.html`；新增 `v2\console\executors_adapters.py`；测试 `tests\unit\test_console_adapters.py`（新）、`test_console_jobs.py`、`test_console_server.py`；`.handoff\outbox\RESULT-058.md` |
 | _Depends:_ | TASK-057 排队（已上线）；TASK-054 2A 闸门 |
 | 依据 | 老大 2026-11-11 要求"统一选择模型"；实测：Claude Code 可切 llmapi 40 模型、Kimi CLI 可切 moonshot 模型、Ollama 本地可跑（见 `docs/executor-routing-v0.1.md`） |

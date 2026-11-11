@@ -32,6 +32,22 @@ r"""控制台的**执行器注册表**（TASK-055 / T19b · Phase 2C）。
 * **DSH 会话模型** —— 从 `v2/console/executors.py` 的解析器取
   （**只展示**，不可选）。
 
+## 分析型执行器的**模型白名单**（TASK-058 / T20b）
+
+控制台的派活支持 `worker` 之外的三种**分析型**执行器
+（`claude:<model>` / `kimi:<model>` / `ollama:<model>`）⇒
+派活时要校验模型**在不在白名单里**（不在 ⇒ **400**）。
+
+| 执行器 | 白名单来源 | 口径 |
+|---|---|---|
+| `claude` | llmapi 线路的 `/v1/models`（实测 40 个） | **只取精选清单**（不全塞进下拉） |
+| `kimi` | `~/.kimi-code/config.toml` 的 `[models.*]` 段 | **全收**（配置里有的就是可用的） |
+| `ollama` | `GET /api/tags` | **只收能生成的**（排除纯 embedding 模型） |
+
+* **白名单外 ⇒ 400**（判定在 `v2/console/jobs.py` 的 `parse_executor`）；
+* **读不到来源 ⇒ 空列表**（**不猜**模型名）⇒ 白名单校验**不生效**
+  （口径与 `worker` profile 一致：**可选项读不到时不冤枉老大**）。
+
 ## 命名纪律
 
 本模块**只做文件读写与选项扫描**；
@@ -49,6 +65,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from v2.console import executors as executors_mod
+from v2.console import executors_adapters as adapters_mod
 
 #: 注册表文件名（放在 console 目录下）。
 REGISTRY_FILENAME = "executors.json"
@@ -222,6 +239,56 @@ def session_model() -> tuple[str, str]:
     return model, source
 
 
+# ═══════════════════════ 分析型执行器的模型白名单 ═══════════════════════
+
+
+#: Claude 侧**精选**模型清单（**不全塞进下拉** —— llmapi 实测 40 个）。
+#:
+#: **为什么是精选**：模型质量差异大 ⇒ 下拉只放「认得出的几个」，
+#: 其余的**不猜**（老大要别的模型 ⇒ 走 TASK 卡改这份常量）。
+CLAUDE_FEATURED_MODELS: tuple[str, ...] = (
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "gpt-6-astra",
+)
+
+
+def claude_models() -> list[str]:
+    """Claude 侧可选模型（**精选清单 ∩ 线路真有的**）。
+
+    * 线路读不到 ⇒ `[]`（**不猜**）；
+    * 精选清单里的模型线路上没有 ⇒ **剔掉**（写了没法用）。
+    """
+    available = set(adapters_mod.llmapi_models())
+    if not available:
+        return []
+    return [name for name in CLAUDE_FEATURED_MODELS if name in available]
+
+
+def kimi_models() -> list[str]:
+    """Kimi 侧可选模型（`~/.kimi-code/config.toml` 的 `[models.*]` 全收）。"""
+    return list(adapters_mod.kimi_models())
+
+
+def ollama_models() -> list[str]:
+    """Ollama 侧可选模型（`/api/tags` 里**能生成**的那些）。"""
+    return list(adapters_mod.ollama_models())
+
+
+def list_available_models() -> dict[str, list[str]]:
+    """三个分析型执行器的**模型白名单** ⇒ `{claude: […], kimi: […], ollama: […]}`。
+
+    * 读不到来源 ⇒ 那一类给 `[]`（**不猜**模型名）；
+    * 结果**按字典序**排（页面下拉框稳定）。
+    """
+    return {
+        adapters_mod.KIND_CLAUDE: claude_models(),
+        adapters_mod.KIND_KIMI: kimi_models(),
+        adapters_mod.KIND_OLLAMA: ollama_models(),
+    }
+
+
 def collect_options() -> dict[str, Any]:
     """把三类可选项扫出来 ⇒ 页面下拉框的数据源。
 
@@ -234,6 +301,8 @@ def collect_options() -> dict[str, Any]:
     return {
         "hand_profiles": list_hand_profiles(),
         "worker_profiles": list_worker_profiles(),
+        # **分析型执行器的模型白名单**（TASK-058）—— 派活时用它校验模型。
+        "models": list_available_models(),
         "session_model": {
             "value": model,
             "source": source,
@@ -498,6 +567,7 @@ def rollback(data_dir: Path | str, name: str) -> dict[str, Any]:
 
 
 __all__ = [
+    "CLAUDE_FEATURED_MODELS",
     "FIELD_HAND",
     "FIELD_SESSION",
     "FIELD_UPDATED",
@@ -511,13 +581,17 @@ __all__ = [
     "WORKER_PROFILE_MARKS",
     "RegistryError",
     "SnapshotNotFound",
+    "claude_models",
     "collect_options",
     "console_dir",
     "is_safe_snapshot_name",
+    "list_available_models",
     "list_hand_profiles",
     "list_snapshots",
     "list_worker_profiles",
     "read_registry",
+    "kimi_models",
+    "ollama_models",
     "read_registry_bytes",
     "registry_file",
     "resolve_settings",

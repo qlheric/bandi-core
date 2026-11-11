@@ -19,6 +19,12 @@
   干活在**后台线程**里（`threading.Thread` + 一个 FIFO 队列）。
 * **手派单不走这里** —— `hand:*` 一律 400 并说明「手派单走脑侧 TASK 卡」
   （手（Claude Code）由大脑派单，见 `.handoff/inbox/TASK-xxx.md`）。
+* **分析型执行器（TASK-058 / T20b）** —— `claude:<model>` / `kimi:<model>` /
+  `ollama:<model>` **只分析、不改文件**（`capability = "advisory"`）；
+  **代码改动仍走脑侧 TASK 卡**，不进控制台。
+  * **模型在白名单外 ⇒ 400**（白名单来自 `v2/console/registry.py`）；
+  * 白名单**读不到** ⇒ **不校验**（口径与 worker profile 一致：
+    **可选项读不到时不冤枉老大**）。
 * **成败只由 worker 自述**（R6）—— 不拿子进程退出码判成败；
   `exit` 字段记的是 worker 报上来的 `reason.kind` 原文。
 * **重启不自动重跑** —— 服务重启后遗留的 `queued` 一律标
@@ -113,6 +119,19 @@ EXECUTOR_WORKER = "worker"
 #: 手执行器的前缀（`hand:<profile>`）—— **本层一律拒**。
 EXECUTOR_HAND = "hand"
 
+# ── 分析型执行器（TASK-058）────────────────────────────────────
+#: 三个**分析型**执行器的前缀（`claude:<model>` / `kimi:<model>` / `ollama:<model>`）。
+#:
+#: **口径**：这三个都**只分析、不改文件**（`capability = "advisory"`）；
+#: 代码改动**仍走脑侧 TASK 卡**。
+ANALYTIC_EXECUTORS: tuple[str, ...] = ("claude", "kimi", "ollama")
+
+#: 分析型执行器统一的能力口径（**只分析**）。
+CAPABILITY_ADVISORY = "advisory"
+
+#: worker 执行器的能力口径（**会跑活**，与分析型不同）。
+CAPABILITY_WORKER = "worker"
+
 #: 手派活被拒时的**固定文案**（页面直接显示这句话）。
 HAND_REJECTION = (
     "手派单走脑侧 TASK 卡（.handoff/inbox/TASK-xxx.md）—— 控制台只派 worker，不派手。"
@@ -173,18 +192,25 @@ def parse_executor(
     executor: str,
     *,
     allowed_profiles: list[str] | None = None,
+    allowed_models: Mapping[str, list[str]] | None = None,
 ) -> tuple[str, str]:
-    """把执行器串拆成 `(种类, profile)` ⇒ **不合法就抛 `JobInvalid`**。
+    """把执行器串拆成 `(种类, profile|模型)` ⇒ **不合法就抛 `JobInvalid`**。
 
-    * `worker:<profile>` —— **唯一支持的形状**；
+    * `worker:<profile>` —— 跑活的 worker（**会执行任务**）；
+    * `claude:<model>` / `kimi:<model>` / `ollama:<model>` —— **分析型**
+      （**只分析、不改文件**；代码改动走脑侧 TASK 卡）；
     * `hand:<profile>` —— **一律拒**（文案说明走脑侧 TASK 卡）；
     * 别的形状 —— 拒；
     * `allowed_profiles` **给了且非空** ⇒ profile 必须在里面
-      （写了没法用的 profile 等于让老大自己去修 ⇒ 不接受）。
+      （写了没法用的 profile 等于让老大自己去修 ⇒ 不接受）；
+    * `allowed_models` **给了且某类非空** ⇒ 该类模型必须在里面
+      （**白名单外 ⇒ 400**）。
 
     :param allowed_profiles: 允许的 worker profile 名单；
         `None` 或**空列表** ⇒ **不校验成员**（可选项读不到时不冤枉老大）。
-    :raises JobInvalid: 形状不合法 / profile 不在可选项里。
+    :param allowed_models: `{claude: […], kimi: […], ollama: […]}` 的模型白名单；
+        某一类**空列表或缺键** ⇒ 该类**不校验**（白名单读不到时不冤枉老大）。
+    :raises JobInvalid: 形状不合法 / profile 或模型不在可选项里。
     """
     text = str(executor or "").strip()
     if not text:
@@ -196,9 +222,26 @@ def parse_executor(
 
     if kind == EXECUTOR_HAND:
         raise JobInvalid(HAND_REJECTION)
+
+    # ── 分析型执行器（claude / kimi / ollama）—— 只分析，不改文件 ──
+    if kind in ANALYTIC_EXECUTORS:
+        if not sep or not profile:
+            raise JobInvalid(
+                f"分析型执行器必须带模型：{text!r}"
+                f"（可选：{kind}:<模型>）。"
+            )
+        allowed = list((allowed_models or {}).get(kind) or [])
+        if allowed and profile not in allowed:
+            raise JobInvalid(
+                f"{kind} 模型 {profile!r} 不在可选项里"
+                f"（可选：{'、'.join(allowed)}）。"
+            )
+        return kind, profile
+
     if not sep or kind != EXECUTOR_WORKER:
         raise JobInvalid(
-            f"执行器不认识：{text!r} —— 只支持 worker:<profile>（手派单走脑侧 TASK 卡）。"
+            f"执行器不认识：{text!r} —— 只支持 worker:<profile> 或"
+            " claude:<model> / kimi:<model> / ollama:<model>（手派单走脑侧 TASK 卡）。"
         )
     if not profile:
         raise JobInvalid(f"worker 执行器必须带 profile：{text!r}。")
@@ -220,6 +263,10 @@ def summarize_result(result: Any) -> tuple[bool, str, str]:
     * **成败只由 worker 自述**（R6）—— 不看子进程退出码；
     * 摘要取前 200 字。
     """
+    # **延迟 import**（适配器模块不 import 本模块 => 不会成环；
+    #   延迟是为了不拖慢本模块的加载）。
+    from v2.console import executors_adapters as adapters_mod
+
     ok = False
     reason = ""
     text = ""
@@ -230,6 +277,14 @@ def summarize_result(result: Any) -> tuple[bool, str, str]:
         ok = bool(result.get("success"))
         reason = str(result.get("reason_kind") or "")
         text = str(result.get("text") or "")
+    elif isinstance(result, adapters_mod.AdapterResult):
+        # **分析型适配器结果**（`AdapterResult`）——
+        # `ok` 是适配器自己认定的；`reason` 用它的 `error`（失败时的真原因）。
+        # WARNING: **显式判类**（不用 `hasattr` 鸭子类型）——
+        #   否则将来某个带 `ok` 字段的结果对象会被误判成适配器结果。
+        ok = bool(result.ok)
+        reason = str(result.error or "")
+        text = str(result.text or "")
     else:
         ok = bool(getattr(result, "success", False))
         reason = str(getattr(result, "reason_kind", "") or "")
@@ -347,6 +402,7 @@ class JobRunner:
     ## 依赖都从这里进（⇒ 单测可以注入假 worker，不真跑 dsh）
 
     * `worker_factory` —— `(executor 串) ⇒ 跑一条 prompt 的函数`；
+    * `analytic_factory` —— 分析型执行器的同一个形状（**只分析，不改文件**）；
     * `profiles_fn` —— 当前可用的 worker profile 名单；
     * `default_profile_fn` —— 注册表里的默认 worker profile；
     * `on_finish` —— 一个 job 跑完后的回调（server 用它记流水终态）。
@@ -357,7 +413,9 @@ class JobRunner:
         *,
         store: JobStore | None = None,
         worker_factory: Callable[[str], Callable[[str], Any]] | None = None,
+        analytic_factory: Callable[[str], Callable[[str], Any]] | None = None,
         profiles_fn: Callable[[], list[str]] | None = None,
+        models_fn: Callable[[], Mapping[str, list[str]]] | None = None,
         default_profile_fn: Callable[[], str] | None = None,
         on_finish: Callable[[Mapping[str, Any]], None] | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
@@ -365,7 +423,9 @@ class JobRunner:
     ) -> None:
         self.store = store if store is not None else JobStore()
         self._worker_factory = worker_factory
+        self._analytic_factory = analytic_factory
         self._profiles_fn = profiles_fn
+        self._models_fn = models_fn
         self._default_profile_fn = default_profile_fn
         self._on_finish = on_finish
         self.timeout_s = float(timeout_s)
@@ -392,6 +452,23 @@ class JobRunner:
             LOGGER.warning("读 worker profile 名单失败（当作空）：%s", exc)
             return []
 
+    def models(self) -> dict[str, list[str]]:
+        """当前可用的**分析型执行器模型白名单** ⇒ `{claude: […], …}`。
+
+        * 读不到 ⇒ `{}`（**不校验模型**，口径与 profile 一致）。
+        """
+        if self._models_fn is None:
+            return {}
+        try:
+            raw = self._models_fn() or {}
+        except Exception as exc:  # noqa: BLE001 - 读不到就当没白名单
+            LOGGER.warning("读模型白名单失败（当作空）：%s", exc)
+            return {}
+        return {
+            str(kind): list(items or [])
+            for kind, items in dict(raw).items()
+        }
+
     def default_profile(self) -> str:
         """注册表里的默认 worker profile（**没设 ⇒ `headless`**）。"""
         if self._default_profile_fn is None:
@@ -412,12 +489,17 @@ class JobRunner:
         :raises JobInvalid: 参数不合法。
         """
         allowed = self.profiles()
+        models = self.models()
         if executor is None or not str(executor).strip():
             profile = self.default_profile()
             return parse_executor(
-                f"{EXECUTOR_WORKER}:{profile}", allowed_profiles=allowed
+                f"{EXECUTOR_WORKER}:{profile}",
+                allowed_profiles=allowed,
+                allowed_models=models,
             )
-        return parse_executor(str(executor), allowed_profiles=allowed)
+        return parse_executor(
+            str(executor), allowed_profiles=allowed, allowed_models=models
+        )
 
     # ── 提交 ────────────────────────────────────────────────────────
 
@@ -449,6 +531,12 @@ class JobRunner:
             "started_at": None,
             "finished_at": None,
             "executor": f"{kind}:{profile}",
+            # **实际用的模型**（分析型执行器 ⇒ 就是模型名；worker ⇒ 空）。
+            "model": profile if kind in ANALYTIC_EXECUTORS else "",
+            # **能力口径**：分析型 = advisory（只分析）；worker = worker。
+            "capability": (
+                CAPABILITY_ADVISORY if kind in ANALYTIC_EXECUTORS else CAPABILITY_WORKER
+            ),
             "prompt_sha256": prompt_sha256(text),
             "prompt_preview": prompt_preview(text),
             "status": STATUS_QUEUED,
@@ -604,7 +692,10 @@ class JobRunner:
             result = worker(prompt)
             ok, reason, summary = summarize_result(result)
             if not ok:
-                error = f"worker 没干完（reason.kind={reason or '（没有 turn_end 事件）'}）。"
+                error = (
+                    reason
+                    or "worker 没干完（reason.kind=（没有 turn_end 事件））。"
+                )
         except Exception as exc:  # noqa: BLE001 - 执行器炸了 ⇒ 记失败，不带崩线程
             error = f"{type(exc).__name__}: {exc}"
 
@@ -634,7 +725,21 @@ class JobRunner:
                 LOGGER.warning("job 终态回调失败：%s", exc)
 
     def _make_worker(self, executor: str) -> Callable[[str], Any]:
-        """造一个「跑一条 prompt」的函数（**依赖从外面进** ⇒ 单测可注入）。"""
+        """造一个「跑一条 prompt」的函数（**依赖从外面进** ⇒ 单测可注入）。
+
+        * `worker:<profile>` ⇒ 交给 `worker_factory`（**会跑活**）；
+        * `claude:<model>` / `kimi:<model>` / `ollama:<model>` ⇒
+          交给 `analytic_factory`（**只分析**，见 `v2/console/executors_adapters.py`）。
+        """
+        kind, _profile = parse_executor(
+            executor, allowed_models=self.models()
+        )
+        if kind in ANALYTIC_EXECUTORS:
+            if self._analytic_factory is None:
+                raise JobInvalid(
+                    "没配分析型执行器（控制台派活跑不起来）。"
+                )
+            return self._analytic_factory(executor)
         if self._worker_factory is None:
             raise JobInvalid("没配 worker 执行器（控制台派活跑不起来）。")
         return self._worker_factory(executor)
@@ -769,6 +874,9 @@ class JobRunner:
 
 
 __all__ = [
+    "ANALYTIC_EXECUTORS",
+    "CAPABILITY_ADVISORY",
+    "CAPABILITY_WORKER",
     "CANCEL_REASON",
     "DEFAULT_LIMIT",
     "DEFAULT_LOG_PATH",
