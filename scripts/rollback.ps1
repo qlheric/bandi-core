@@ -37,7 +37,7 @@ if (Test-Path $greenFile) {
     try {
         $target = (Get-Content $greenFile -Raw -Encoding UTF8 | ConvertFrom-Json).commit
     } catch {
-        Write-Warning ('last-green.json 读取失败，回退到 HEAD~1：' + $_.Exception.Message)
+        Write-Warning ('last-green.json read failed, fallback HEAD~1: ' + $_.Exception.Message)
         $target = 'HEAD~1'
     }
 }
@@ -64,4 +64,5 @@ foreach ($p in $paths) {
 
 Write-Host 'done. restart M1/console, then run: python scripts\verify.py --level all'
 exit 0
+
 

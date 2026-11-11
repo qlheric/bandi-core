@@ -25,11 +25,20 @@
 from __future__ import annotations
 
 import argparse
+import io
+import sys as _sys
+
+# Windows 控制台默认 GBK：输出 ⇒/中文/✗ 会 UnicodeEncodeError ⇒ 统一 UTF-8
+try:
+    _sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    _sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:  # noqa: BLE001
+    pass
+
 import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
