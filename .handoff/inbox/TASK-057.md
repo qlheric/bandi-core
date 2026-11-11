@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-11 14:10 脑验收：连派 3 条位次 1/2/3 串行完成（2/4/6）；全量 1087+4skip；浏览器回归过） |
 | _Boundary:_ | 改：`v2\console\jobs.py`、`v2\console\server.py`、`v2\console\index.html`；测试 `tests\unit\test_console_jobs.py`、`test_console_server.py`；`.handoff\outbox\RESULT-057.md` |
 | _Depends:_ | 2D 派活（TASK-056 已上线） |
 | 依据 | 老大 2026-11-11 要求"派活排队"；设计见 `docs/executor-routing-v0.1.md` §四 |

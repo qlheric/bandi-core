@@ -1360,7 +1360,13 @@ class FakeJobResult:
         self.text = text
 
 
-def _make_job_runner(tmp_path: Path, *, worker: Any = None, gate: Any = None):
+def _make_job_runner(
+    tmp_path: Path,
+    *,
+    worker: Any = None,
+    gate: Any = None,
+    max_queue: int = 20,
+):
     """造一个**假**派活执行器（**不真跑 dsh**）。
 
     * `worker` —— 假 worker 函数（`prompt ⇒ 结果`）；
@@ -1382,6 +1388,7 @@ def _make_job_runner(tmp_path: Path, *, worker: Any = None, gate: Any = None):
         profiles_fn=lambda: ["headless"],
         default_profile_fn=lambda: "headless",
         timeout_s=360.0,
+        max_queue=max_queue,
     )
 
 
@@ -1503,10 +1510,213 @@ def test_dispatch_logs_started_and_ok_pair(serve, tmp_path: Path) -> None:
     assert dispatch_entries[0]["audit_id"] == dispatch_entries[1]["audit_id"]
 
 
-def test_dispatch_second_while_busy_returns_409(serve, tmp_path: Path) -> None:
-    """判据 3：**忙时第二个 ⇒ 409**（`code="busy"`）。"""
+def test_dispatch_three_times_returns_202_with_positions(
+    serve, tmp_path: Path
+) -> None:
+    """判据 1：**连派 3 条 ⇒ 全部 202**，位次 **1 / 2 / 3**（**不再 409**）。
+
+    * worker 卡住 ⇒ 三条都还在队列里 ⇒ 位次不会跳；
+    * **没有一条被拒**（这是 2D+ 的核心变化）。
+    """
     gate = threading.Event()
     runner = _make_job_runner(tmp_path, gate=gate)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        positions = []
+        for n in (1, 2, 3):
+            status, raw, payload = fetch(
+                base,
+                "/api/dispatch",
+                method="POST",
+                headers={"X-Console-Token": token},
+                body={"prompt": f"第{n}条"},
+            )
+            assert status == 202, raw
+            assert payload["status"] == "queued", payload
+            positions.append(payload["position"])
+        gate.set()
+    assert positions == [1, 2, 3], positions
+
+
+def test_dispatch_queue_full_returns_429(serve, tmp_path: Path) -> None:
+    """判据 2：**队列满 ⇒ 429 `queue_full`**（**前 20 条不丢**）。
+
+    * 上限用**小队列**（3 条）来测（真上限 20 在单测里太慢）；
+    * 第 4 条被拒 ⇒ **前 3 条还在队列里**。
+    """
+    from v2.console import jobs as jobs_mod
+
+    gate = threading.Event()
+    runner = _make_job_runner(tmp_path, gate=gate, max_queue=3)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        for n in (1, 2, 3):
+            status, raw, _payload = fetch(
+                base,
+                "/api/dispatch",
+                method="POST",
+                headers={"X-Console-Token": token},
+                body={"prompt": f"第{n}条"},
+            )
+            assert status == 202, raw
+        full_status, full_raw, full_payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "第4条"},
+        )
+        list_status, list_raw, list_payload = fetch(base, "/api/jobs?limit=50")
+        gate.set()
+    assert full_status == 429, full_raw
+    assert full_payload["error"]["code"] == "queue_full"
+    assert list_status == 200, list_raw
+    assert len(list_payload["items"]) == 3, list_payload
+    assert jobs_mod.MAX_QUEUE == 20, "队列上限应当是 20"
+
+
+def test_dispatch_cancel_queued_job(serve, tmp_path: Path) -> None:
+    """判据 §2（可选项，做了）：**取消排队中的活** ⇒ 200 + 列表里变 `failed`。"""
+    gate = threading.Event()
+    runner = _make_job_runner(tmp_path, gate=gate)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        _s, _r, first = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "第一条"},
+        )
+        _s, _r, second = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "第二条"},
+        )
+        status, raw, payload = fetch(
+            base,
+            f"/api/jobs/{second['job_id']}/cancel",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={},
+        )
+        assert status == 200, raw
+        assert payload["status"] == "failed", payload
+        _s, _r, detail = fetch(base, "/api/jobs/" + second["job_id"])
+        assert detail["error"] == "canceled_by_user", detail
+        gate.set()
+
+
+def test_dispatch_cancel_running_job_returns_409(serve, tmp_path: Path) -> None:
+    """判据 §2（可选项）：**正在跑的取消不了** ⇒ 409 `not_cancellable`。"""
+    gate = threading.Event()
+    runner = _make_job_runner(tmp_path, gate=gate)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        _s, _r, first = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "第一条"},
+        )
+        # 等它真的开跑（流水里状态变 `running`）。
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            _s, _r, detail = fetch(base, "/api/jobs/" + first["job_id"])
+            if detail.get("status") == "running":
+                break
+            time.sleep(0.05)
+        status, raw, payload = fetch(
+            base,
+            f"/api/jobs/{first['job_id']}/cancel",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={},
+        )
+        gate.set()
+    assert status == 409, raw
+    assert payload["error"]["code"] == "not_cancellable"
+
+
+def test_dispatch_cancel_unknown_job_returns_404(serve, tmp_path: Path) -> None:
+    """判据 §2（可选项）：取消**压根没有**的 job ⇒ 404 `not_found`。"""
+    runner = _make_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/jobs/nope/cancel",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={},
+        )
+    assert status == 404, raw
+    assert payload["error"]["code"] == "not_found"
+
+
+def test_dispatch_cancel_without_token_returns_401(serve, tmp_path: Path) -> None:
+    """判据 4：**取消也要过 token 闸**（缺 token ⇒ 401）。"""
+    runner = _make_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        status, raw, payload = fetch(
+            base, "/api/jobs/whatever/cancel", method="POST", body={}
+        )
+    assert status == 401, raw
+    assert payload["error"]["code"] == "unauthorized"
+
+
+def test_restart_marks_orphan_queued_jobs_failed_and_logs(
+    serve, tmp_path: Path
+) -> None:
+    """判据 3：**服务重启** ⇒ 遗留的 `queued` 变 `failed(queue_lost_on_restart)`。
+
+    * **恢复发生在「服务启动那一刻」**（不是等第一次派活）；
+    * **审计有记录** —— 写操作流水里有一条 `job.recovered`；
+    * **不静默丢** —— 流水里那条 job 看得见（状态 `failed`）。
+    """
+    from v2.console import jobs as jobs_mod
+
+    # 造一份「上次进程留下的」流水（一条还排着队的）。
+    data_dir = tmp_path / "var"
+    (data_dir / "console").mkdir(parents=True, exist_ok=True)
+    store = jobs_mod.JobStore(data_dir / "console" / jobs_mod.JOBS_FILENAME)
+    store.append(
+        {
+            "job_id": "leftover01",
+            "created_at": "2026-11-11T00:00:00+00:00",
+            "status": jobs_mod.STATUS_QUEUED,
+            "prompt_preview": "上次留下的活",
+        }
+    )
+
+    # **不起服务**（只造 app）⇒ 模拟「进程起来了」。
+    app = console.ConsoleApp(
+        client=FakeM1(),
+        chain_log=tmp_path / "chain.jsonl",
+        index_html=console.INDEX_HTML,
+        repo_root=tmp_path,
+        token_path=tmp_path / "console" / "token",
+        data_dir=data_dir,
+    )
+    runner = app.get_job_runner()
+    seen = runner.get("leftover01")
+    assert seen is not None, "遗留的 job 不见了（被静默丢了？）"
+    assert seen["status"] == jobs_mod.STATUS_FAILED, seen
+    assert seen["error"] == jobs_mod.RESTART_LOST_REASON, seen
+
+    # **审计有记录**。
+    entries = app.get_write_log().read(limit=50)
+    recovered = [e for e in entries if e["action"] == "job.recovered"]
+    assert len(recovered) == 1, entries
+    assert recovered[0]["target"]["job_id"] == "leftover01", recovered
+
+
+def test_dispatch_hand_executor_still_returns_400(serve, tmp_path: Path) -> None:
+    """判据 4：**`hand:*` ⇒ 400**（保持 —— 排队不改变这条口径）。"""
+    runner = _make_job_runner(tmp_path)
     with serve(FakeM1(), job_runner=runner) as base:
         token = _read_token(tmp_path)
         status, raw, payload = fetch(
@@ -1514,19 +1724,10 @@ def test_dispatch_second_while_busy_returns_409(serve, tmp_path: Path) -> None:
             "/api/dispatch",
             method="POST",
             headers={"X-Console-Token": token},
-            body={"prompt": "第一条"},
+            body={"prompt": "干点活", "executor": "hand:allow-14"},
         )
-        assert status == 202, raw
-        busy_status, busy_raw, busy_payload = fetch(
-            base,
-            "/api/dispatch",
-            method="POST",
-            headers={"X-Console-Token": token},
-            body={"prompt": "第二条"},
-        )
-        gate.set()
-    assert busy_status == 409, busy_raw
-    assert busy_payload["error"]["code"] == "busy"
+    assert status == 400, raw
+    assert payload["error"]["code"] == "bad_request"
 
 
 def test_jobs_endpoint_needs_no_token(serve, tmp_path: Path) -> None:

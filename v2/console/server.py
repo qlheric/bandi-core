@@ -14,6 +14,11 @@ TASK-055 / T19b：Phase 2C —— **执行器注册表**（默认执行器登记
 TASK-056 / T19c：Phase 2D —— **派活**（`POST /api/dispatch` ⇒ 后台线程跑 worker
 ⇒ `GET /api/jobs` 查状态；**手派单一律 400**，走脑侧 TASK 卡）。
 
+TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 409**）：
+提交即入队（202 + `position`），后台**单线程**按提交顺序跑；
+队列满（20 条，**含正在跑的那条**）才拒绝 ⇒ **429 `queue_full`**；
+服务重启后遗留的 `queued` 标 `failed(queue_lost_on_restart)`（**不静默丢**）。
+
 ## 路由
 
 ### 只读（GET，**不鉴权** —— 只绑回环，且**不回显任何凭据**）
@@ -34,7 +39,7 @@ TASK-056 / T19c：Phase 2D —— **派活**（`POST /api/dispatch` ⇒ 后台�
 | `GET /api/audit?limit=100` | **最近写操作流水**（本机自己的操作流水，**不含任何 secret**） |
 | `GET /api/executors/settings` | **执行器注册表** + 可选项 + 当前解析值（2C） |
 | `GET /api/snapshots` | 快照列表（**只读**；2C） |
-| `GET /api/jobs?limit=20` | **最近派活任务**（**只有 prompt 预览**，没有全文；2D） |
+| `GET /api/jobs?limit=20` | **最近派活任务**（**只有 prompt 预览**，没有全文；每条带 `position`；2D） |
 | `GET /api/jobs/{job_id}` | **单个任务详情**（2D） |
 
 ### 写（POST / PUT / DELETE，**一律过 token 闸**）
@@ -46,7 +51,8 @@ TASK-056 / T19c：Phase 2D —— **派活**（`POST /api/dispatch` ⇒ 后台�
 | `POST /api/approvals/{card_id}/deny` | 驳回审批 |
 | `POST /api/executors/settings` | 改**默认执行器**（写前快照 + 流水；2C） |
 | `POST /api/rollback` | 回滚到某个快照（**只认 snapshots 里的纯文件名**；2C） |
-| `POST /api/dispatch` | **派活**（`{prompt, executor?}`）⇒ 202 `{job_id, status:"queued"}`（2D） |
+| `POST /api/dispatch` | **派活**（`{prompt, executor?}`）⇒ 202 `{job_id, status:"queued", position:N}`（2D；**排队，不 409**） |
+| `POST /api/jobs/{job_id}/cancel` | **取消排队中的活**（只能取消 `queued`）⇒ 200 / 404 / 409（2D+） |
 | 其它写路由 | **501**（还没做的写接口 —— **不许提前开口子**） |
 
 **闸门口径**：所有写请求必须带请求头 `X-Console-Token`（**常量时间**比较）；
@@ -107,8 +113,16 @@ health 探测再慢也**不挡**列表。
 
 一条活可能要跑 **300 秒**（worker 自带的超时）⇒ 请求线程同步跑会把
 浏览器那一侧的连接**占住 5 分钟**，页面直接卡死。
-⇒ 提交只**入队**（202 + `job_id`），真正的活在**后台线程**里跑，
+⇒ 提交只**入队**（202 + `job_id` + `position`），真正的活在**后台线程**里跑，
 页面用 `GET /api/jobs/{job_id}` 轮询看状态。
+
+## 排队（TASK-057）：为什么**不再 409 busy**
+
+* 老大要连派三条活 ⇒ **前一条跑完前，后两条先排队**（FIFO）
+  ⇒ 提交**一律 202**（带 `position`），**不再**因为「忙」被拒；
+* 只有**队列满**（`MAX_QUEUE = 20` 条，**含正在跑的那条**）才拒绝
+  ⇒ **429 `queue_full`**（**这是「拒绝」，不是静默丢**）；
+* 队列**满**这件事是**看得见的** ⇒ 页面显示「已入队，第 N 位」。
 """
 
 from __future__ import annotations
@@ -533,6 +547,19 @@ class ConsoleApp:
     def __post_init__(self) -> None:
         #: token 的**进程内缓存**（读一次文件就够 ⇒ 不每次都碰盘）。
         self._token: str | None = None
+        # **服务启动那一刻**就把派活执行器造出来 ⇒ 顺带把**遗留的排队任务**
+        # 标成 `failed(queue_lost_on_restart)`（TASK-057 判据 3）。
+        #
+        # **为什么不能等懒加载**：判据 3 要的是「**服务重启** ⇒ 遗留的 `queued`
+        # 变 `failed(queue_lost_on_restart)`」——
+        # 若挂在「第一次派活才触发」的那条路上 ⇒
+        # **服务刚起来还没派活时，遗留的 queued 还挂着** ⇒ 不合判据。
+        #
+        # **恢复只跑一次** —— 就在 `get_job_runner()` **建 runner** 的那一下。
+        #
+        # **注入的 runner（单测）⇒ 不动**（单测自己管自己的口径）。
+        if self.job_runner is None:
+            self.get_job_runner()
 
     def get_probe_cache(self) -> ProcessProbeCache:
         """拿进程探测缓存（**没有就现造一个** ⇒ 依赖都从这里进，好测）。"""
@@ -608,7 +635,35 @@ class ConsoleApp:
                 default_profile_fn=self._default_worker_profile,
                 on_finish=self._on_job_finished,
             )
+            self._recover_orphan_jobs(self.job_runner)
         return self.job_runner
+
+    def _recover_orphan_jobs(self, runner: Any) -> None:
+        """**服务启动时**：把遗留的 `queued` 标成 `failed(queue_lost_on_restart)`。
+
+        * **不自动重跑**（避免重启风暴 —— 一重启就把老活全放出去）；
+        * **不静默丢** —— 每条都写一条终态流水（`jobs.jsonl`）
+          + 一条**写操作流水**（`audit.jsonl`，动作 `job.recovered`）⇒ 可对账。
+        """
+        try:
+            recovered = runner.recover_orphans()
+        except Exception as exc:  # noqa: BLE001 - 恢复失败不许起不来
+            print(f"恢复遗留派活任务失败（不挡启动）：{type(exc).__name__}: {exc}")
+            return
+        for job in recovered:
+            job_id = str(job.get("job_id") or "")
+            self.get_write_log().append(
+                "job.recovered",
+                actor="console-startup",
+                target={"job_id": job_id},
+                after={"status": job.get("status"), "error": job.get("error")},
+                result=_WRITE_LOG_MODULE.RESULT_ERROR,
+                error=str(job.get("error") or ""),
+            )
+            print(
+                f"遗留的排队任务已标失败（不重跑）：{job_id} "
+                f"—— {job.get('error') or ''}"
+            )
 
     def _worker_profiles(self) -> list[str]:
         """当前可用的 worker profile 名单（**读不到 ⇒ 空列表**）。"""
@@ -823,6 +878,13 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if parts[1:] == ["dispatch"] and method == "POST":
                 self._serve_dispatch(body)
                 return
+
+            # **取消排队中的活**（TASK-057）：`POST /api/jobs/{id}/cancel`
+            # ⇒ 只许取消 `queued` 的（正在跑的 / 已结束的 ⇒ 409）。
+            if len(parts) == 4 and parts[1] == "jobs" and parts[3] == "cancel":
+                if method == "POST":
+                    self._serve_job_cancel(urllib.parse.unquote(parts[2]))
+                    return
 
             if len(parts) == 4 and parts[1] == "approvals" and method == "POST":
                 decision = {"approve": "approve", "deny": "deny"}.get(parts[3])
@@ -1519,8 +1581,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
           `executor` **缺省** ⇒ 用注册表里的默认 worker profile；
         * prompt **1–4000 字** ⇒ 越界 ⇒ **400**；
         * `hand:*` ⇒ **400**（文案说明走脑侧 TASK 卡）；
-        * **已经有活在跑** ⇒ **409 busy**；
-        * 正常 ⇒ **202** + `{job_id, status:"queued"}`
+        * **排队**（TASK-057）⇒ 提交**直接入队**，**不再 409**；
+        * **队列满了**（`MAX_QUEUE` 条，**含正在跑的那条**）⇒ **429 `queue_full`**；
+        * 正常 ⇒ **202** + `{job_id, status:"queued", position:N}`
+          （`position` = **刚入队那一刻的位次**：前面还有几条没跑完）
           （**活真在后台线程里跑**，不在请求线程里同步跑）。
 
         **审计成对**：先写 `dispatch.submit` 的 `started`，
@@ -1549,9 +1613,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 executor or None,
                 fields={"audit_id": entry_id},
             )
-        except jobs_mod.JobBusy as exc:
+        except jobs_mod.JobQueueFull as exc:
+            # **队列满** ⇒ 429（**拒绝，不是静默丢** —— 老大看得见、也改得了）。
             self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(409, "busy", str(exc))
+            self._send_coded_error(429, "queue_full", str(exc))
             return
         except jobs_mod.JobInvalid as exc:
             self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
@@ -1582,6 +1647,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 "job_id": job.get("job_id"),
                 "status": jobs_mod.STATUS_QUEUED,
                 "executor": job.get("executor"),
+                "position": job.get("position"),
+                "queue_limit": jobs_mod.MAX_QUEUE,
                 "audit_id": entry_id,
             },
         )
@@ -1625,6 +1692,56 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._send_error(404, f"不知道这个任务：{job_id}")
             return
         self._send_json(200, job)
+
+    def _serve_job_cancel(self, job_id: str) -> None:
+        """`POST /api/jobs/{job_id}/cancel` —— **取消排队中的活**（TASK-057）。
+
+        * **只许取消 `queued` 的** —— 正在跑的 / 已结束的 ⇒ **409**；
+        * 压根没这条 ⇒ **404**；
+        * 取消成功 ⇒ 状态记 `failed` + `error=canceled_by_user`，**写审计**。
+        """
+        action = "job.cancel"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(
+            action,
+            actor="console-token",
+            target={"job_id": job_id},
+            result=_WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        started = time.monotonic()
+        try:
+            job = self.app.get_job_runner().cancel(job_id)
+        except jobs_mod.JobNotFound as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(404, "not_found", str(exc))
+            return
+        except jobs_mod.JobNotCancellable as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(409, "not_cancellable", str(exc))
+            return
+        except jobs_mod.JobInvalid as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈
+            self._finish_write_log(
+                write_log, entry_id, action, started, "error", f"{type(exc).__name__}: {exc}"
+            )
+            self._send_coded_error(
+                500, "internal_error", f"取消派活任务失败：{type(exc).__name__}: {exc}"
+            )
+            return
+
+        self._finish_write_log(
+            write_log,
+            entry_id,
+            action,
+            started,
+            "ok",
+            None,
+            after={"job_id": job.get("job_id"), "status": job.get("status")},
+        )
+        self._send_json(200, {"job_id": job.get("job_id"), "status": job.get("status")})
 
     def _finish_write_log(
         self,

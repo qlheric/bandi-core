@@ -734,6 +734,13 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
   word-break: break-word;
 }
 
+/* 取消排队中的那条活（TASK-057）。 */
+.job__cancel {
+  margin-top: 8px;
+  padding: 4px 10px;
+  font-size: 13.5px;
+}
+
 /* ── 空态 / 说明 ──────────────────────────────────────────── */
 
 .empty {
@@ -891,7 +898,9 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
           <span class="card__note" id="dispatch-note">—</span>
         </div>
         <p class="readonly-note">只派 <b>worker</b>（飞书 worker profile）——
-          <b>手派单走脑侧 TASK 卡</b>，控制台不派手。同一时刻只允许跑一条活。</p>
+          <b>手派单走脑侧 TASK 卡</b>，控制台不派手。
+          提交<b>直接入队</b>，按先来后到<b>排队</b>跑（一次跑一条）——
+          队列上限 <b>20</b> 条，满了才拒（429）。</p>
         <div class="dispatch">
           <textarea class="dispatch__prompt" id="dispatch-prompt"
                     placeholder="一句话说清要做什么"></textarea>
@@ -1318,11 +1327,22 @@ async function submitDispatch() {
   $("btn-dispatch").disabled = false;
   if (!res.ok) {
     const code = errCode(res);
+    // **429 = 队列满了**（TASK-057）⇒ 给一句能直接照着做的说明。
+    if (res.status === 429 || code === "queue_full") {
+      // **后端那句本身就是一句完整的话**
+      // （「队列满了（上限 N 条，含正在跑的那条）—— 等前面的跑完再提交。」）
+      // ⇒ **原样显示**，别再套前缀（套一层就重复了）。
+      const why = (res.payload && res.payload.error && res.payload.error.message) || "";
+      note.textContent = why || "队列满了 —— 等前面的跑完再提交。";
+      return;
+    }
     note.textContent = "没成：" + errText(res) + (code ? ("（" + code + "）") : "");
     return;
   }
   const payload = res.payload || {};
-  note.textContent = "已排队 · job_id " + (payload.job_id || "—");
+  const pos = Number(payload.position || 0);
+  note.textContent = (pos > 0 ? ("已入队，第 " + pos + " 位 · ") : "已入队 · ")
+    + "job_id " + (payload.job_id || "—");
   box.value = "";
   loadJobs();
 }
@@ -1347,9 +1367,13 @@ async function loadJobs() {
   box.innerHTML = '<div class="jobs">' + items.map(function (job) {
     const st = String(job.status || "");
     const dur = (typeof job.duration_ms === "number") ? (job.duration_ms + " ms") : "—";
+    const pos = Number(job.position || 0);
+    // **排队中的活带位次**（第 N 位）—— 正在跑 / 已结束的没有位次。
+    const label = (st === "queued" && pos > 0)
+      ? (JOB_LABELS[st] + "（第 " + pos + " 位）") : (JOB_LABELS[st] || st);
     let html = '<div class="job">'
       + '<div class="job__top">'
-      + badge(JOB_STATES[st] || "idle", JOB_LABELS[st] || st)
+      + badge(JOB_STATES[st] || "idle", label)
       + '<span class="job__id">' + esc(job.job_id || "—") + "</span>"
       + '<span class="job__exec">' + esc(job.executor || "—") + "</span>"
       + "</div>"
@@ -1364,8 +1388,29 @@ async function loadJobs() {
     if (job.error) {
       html += '<div class="job__error">' + esc(job.error) + "</div>";
     }
+    // **只有排队中的能取消**（正在跑的取消不了 —— 后端也会拦）。
+    if (st === "queued") {
+      html += '<div><button class="btn job__cancel" data-cancel-job="'
+        + esc(job.job_id || "") + '">取消这条</button></div>';
+    }
     return html + "</div>";
   }).join("") + "</div>";
+}
+
+/** 取消一条**排队中**的活（TASK-057）⇒ `POST /api/jobs/{id}/cancel`。 */
+async function cancelJob(jobId) {
+  if (!jobId) { return; }
+  if (!window.confirm("取消排队中的这条活？\n\njob_id " + jobId)) { return; }
+  const res = await postJSON("/api/jobs/" + encodeURIComponent(jobId) + "/cancel", {});
+  if (!res.ok) {
+    const code = errCode(res);
+    $("jobs-note").textContent = "没取消成：" + errText(res)
+      + (code ? ("（" + code + "）") : "");
+    loadJobs();
+    return;
+  }
+  $("jobs-note").textContent = "已取消 · job_id " + jobId;
+  loadJobs();
 }
 
 /* ── 驾驶舱 ───────────────────────────────────────────── */
@@ -1887,6 +1932,13 @@ function setAuto(on) {
 
 $("btn-refresh").addEventListener("click", function () { refreshCurrent(); });
 $("btn-dispatch").addEventListener("click", function () { submitDispatch(); });
+
+// **取消排队中的活**（TASK-057）—— 用事件委托（列表每次重绘 ⇒ 不逐个绑按钮）。
+$("jobs").addEventListener("click", function (event) {
+  const button = event.target.closest("[data-cancel-job]");
+  if (!button) { return; }
+  cancelJob(button.getAttribute("data-cancel-job"));
+});
 $("btn-auto").addEventListener("click", function () { setAuto(!autoOn); });
 
 /* ── token 框 ── */

@@ -1,4 +1,4 @@
-"""控制台**派活**（TASK-056 / T19c · Phase 2D）的测试。
+"""控制台**派活**（TASK-056 / T19c · Phase 2D）与**派活排队**（TASK-057 / T20a）的测试。
 
 ## 用例清单（判据 §5 逐条对齐）
 
@@ -14,12 +14,19 @@
 | 8 | 后台线程真跑 ⇒ 状态流转 queued→running→ok | 2 |
 | 9 | worker 失败 ⇒ `failed` + 真错误（不编） | 2 |
 | 10 | 执行器抛异常 ⇒ `failed` + 真实异常信息 | 2 |
-| 11 | 忙时再提交 ⇒ 409 busy | 3 |
-| 12 | 活跑完后可以再提交（忙标志会清） | 3 |
-| 13 | `jobs.jsonl` **不含完整 prompt**（只有预览 + sha256） | 4 |
-| 14 | 流水不落完整 prompt 的 sha256 也对得上 | 4 |
-| 15 | 任务列表按 job_id 归并（一个 job 只有一条最新状态） | 2 |
-| 16 | 惰性超时判定（running 超过看门狗 ⇒ 显示 timeout） | 2 |
+| 11 | 连派 3 条 ⇒ 位次 1/2/3（**不再 409**） | 1 |
+| 12 | 实际按 FIFO 顺序执行（并发恒为 1） | 1 |
+| 13 | 队列满 ⇒ 拒绝（`JobQueueFull` ⇒ 429），前面的不丢 | 2 |
+| 14 | 活跑完 ⇒ 队列腾出位置 ⇒ 又能提交 | 2 |
+| 15 | 列表里排队中的位次从 1 数起（正在跑的 ⇒ 0） | 1 |
+| 16 | 取消排队中的活 ⇒ `failed(canceled_by_user)` | §2 |
+| 17 | 取消未知 / 正在跑 / 已结束的 ⇒ 对应异常 | §2 |
+| 18 | 重启 ⇒ 遗留 `queued` 变 `failed(queue_lost_on_restart)` | 3 |
+| 19 | 重启恢复**幂等**（跑两次只写一次终态） | 3 |
+| 20 | `jobs.jsonl` **不含完整 prompt**（只有预览 + sha256） | 4 |
+| 21 | 流水不落完整 prompt 的 sha256 也对得上 | 4 |
+| 22 | 任务列表按 job_id 归并（一个 job 只有一条最新状态） | 2 |
+| 23 | 惰性超时判定（running 超过看门狗 ⇒ 显示 timeout） | 2 |
 
 ## 测试纪律
 
@@ -74,6 +81,7 @@ def make_runner(
     default_profile: str = "headless",
     timeout_s: float = 360.0,
     on_finish: Any = None,
+    max_queue: int = jobs_mod.MAX_QUEUE,
 ) -> jobs_mod.JobRunner:
     """造一个派活执行器（**假 worker** ⇒ 不真跑 dsh）。
 
@@ -98,6 +106,7 @@ def make_runner(
         default_profile_fn=lambda: default_profile,
         on_finish=on_finish,
         timeout_s=timeout_s,
+        max_queue=max_queue,
     )
 
 
@@ -256,11 +265,15 @@ def test_jobs_are_merged_by_job_id(tmp_path: Path) -> None:
     assert ids.count(job["job_id"]) == 1, listed
 
 
-# ══════════════════════════ 3. 并发（忙）══════════════════════════
+# ══════════════════════════ 3. 排队（FIFO，替代 409 busy）════════════
 
 
-def test_second_submit_while_busy_raises_job_busy(tmp_path: Path) -> None:
-    """判据 3：**忙时第二个 ⇒ 409**（同一个时刻只允许 1 个 job）。"""
+def test_three_submits_get_positions_1_2_3(tmp_path: Path) -> None:
+    """判据 1：**连续提交 3 条 ⇒ 位次 1 / 2 / 3**（**不再 409**）。
+
+    * worker 卡住 ⇒ 三条都还**没跑完** ⇒ 位次不会因为「前面开跑」而变；
+    * **每条都是 `queued`**（没有一条被拒）。
+    """
     gate = threading.Event()
 
     def _worker(prompt: str) -> Any:
@@ -268,23 +281,279 @@ def test_second_submit_while_busy_raises_job_busy(tmp_path: Path) -> None:
         return FakeWorkerResult(success=True)
 
     runner = make_runner(tmp_path, worker=_worker)
-    runner.submit("第一条")
-    wait_for_status(runner, runner.list(limit=1)[0]["job_id"], {jobs_mod.STATUS_RUNNING})
-    with pytest.raises(jobs_mod.JobBusy):
-        runner.submit("第二条")
+    jobs = [runner.submit(f"第{n}条") for n in (1, 2, 3)]
+    assert [job["position"] for job in jobs] == [1, 2, 3], jobs
+    assert all(job["status"] == jobs_mod.STATUS_QUEUED for job in jobs)
+    gate.set()
+
+
+def test_queue_runs_in_fifo_order(tmp_path: Path) -> None:
+    """判据 1：**实际按提交顺序执行**（job 完成顺序 = 提交顺序）。
+
+    * worker 把跑过的 prompt 记下来；
+    * **同一时刻只有 1 个在跑**（并发计数器断言）⇒ 不互踩。
+    """
+    order: list[str] = []
+    live = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def _worker(prompt: str) -> Any:
+        nonlocal live, peak
+        with lock:
+            live += 1
+            peak = max(peak, live)
+        try:
+            time.sleep(0.02)
+            order.append(prompt)
+            return FakeWorkerResult(success=True)
+        finally:
+            with lock:
+                live -= 1
+
+    runner = make_runner(tmp_path, worker=_worker)
+    jobs = [runner.submit(f"第{n}条") for n in (1, 2, 3)]
+    for job in jobs:
+        wait_for_status(runner, job["job_id"], {jobs_mod.STATUS_OK})
+    assert order == ["第1条", "第2条", "第3条"], order
+    assert peak == 1, f"并发跑了 {peak} 条（应当是 1）"
+
+
+def test_queue_full_raises_queue_full_when_limit_reached(tmp_path: Path) -> None:
+    """判据 2：**队列满 ⇒ 拒绝**（`JobQueueFull` ⇒ HTTP 429）。
+
+    * 上限 `max_queue` 条（**含正在跑的那条**）；
+    * 第 `max_queue + 1` 条被拒 ⇒ **前面的不丢**。
+    """
+    gate = threading.Event()
+
+    def _worker(prompt: str) -> Any:
+        gate.wait(3.0)
+        return FakeWorkerResult(success=True)
+
+    runner = make_runner(tmp_path, worker=_worker, max_queue=3)
+    accepted = [runner.submit(f"第{n}条") for n in (1, 2, 3)]
+    with pytest.raises(jobs_mod.JobQueueFull):
+        runner.submit("第4条")
+    # 前 3 条**一条都没丢**。
+    assert len(runner.list(limit=10)) == 3, runner.list(limit=10)
+    assert {job["job_id"] for job in accepted} == {
+        item["job_id"] for item in runner.list(limit=10)
+    }
     gate.set()
 
 
 def test_runner_accepts_new_job_after_previous_finished(tmp_path: Path) -> None:
-    """判据 3（补）：活跑完 ⇒ **可以再提交**（「忙」标志会清）。
+    """判据 2（补）：活跑完 ⇒ **队列腾出位置** ⇒ 又能提交。
 
-    **反向验证**：标志没清的话，控制台从此「永远忙」⇒ 派活彻底瘫掉。
+    **反向验证**：出队没做的话，队列只进不出 ⇒ 迟早永远满。
     """
     runner = make_runner(tmp_path)
     first = runner.submit("第一条")
     wait_for_status(runner, first["job_id"], {jobs_mod.STATUS_OK})
-    second = runner.submit("第二条")  # 不抛 ⇒ 标志清干净了
+    second = runner.submit("第二条")  # 不抛 ⇒ 队列腾干净了
     assert second["job_id"] != first["job_id"]
+
+
+def test_finished_job_frees_a_queue_slot(tmp_path: Path) -> None:
+    """判据 2（补，**这条才是「出队」的真守卫**）：**跑完一条 ⇒ 队列腾一个位置**。
+
+    **为什么另起一条**：上一条只提交 2 条（上限 20）⇒ **队列根本没满**
+    ⇒ 「出队没做」它也绿 ⇒ 守不住。
+
+    **怎么写得确定**：
+    * 每条 prompt **各自的闸**（第一条 / 第二条分别卡）⇒
+      「队列是满的」这件事**不依赖时序**；
+    * **出队用轮询判定** —— 因为终态是**先写流水、后出队**
+      ⇒ 看到 `ok` 的那一刻位置**可能还没腾出来**（真竞态）。
+    """
+    gate_a = threading.Event()
+    gate_b = threading.Event()
+
+    def _worker(prompt: str) -> Any:
+        if prompt == "第一条":
+            gate_a.wait(5.0)
+        else:
+            gate_b.wait(5.0)
+        return FakeWorkerResult(success=True)
+
+    runner = make_runner(tmp_path, worker=_worker, max_queue=2)
+    first = runner.submit("第一条")
+    runner.submit("第二条")
+    # **两条都在队列里**（含正在跑的那条）⇒ 满了。
+    with pytest.raises(jobs_mod.JobQueueFull):
+        runner.submit("塞不进来的第三条")
+
+    # **放第一条跑完** ⇒ 它出队 ⇒ 位置腾出来。
+    gate_a.set()
+    wait_for_status(runner, first["job_id"], {jobs_mod.STATUS_OK})
+
+    third = None
+    deadline = time.monotonic() + 5.0
+    while third is None and time.monotonic() < deadline:
+        try:
+            third = runner.submit("第三条")
+        except jobs_mod.JobQueueFull:
+            time.sleep(0.02)
+    assert third is not None, "跑完一条之后队列位置没腾出来（出队没做？）"
+    gate_b.set()
+
+
+def test_queued_position_in_list_counts_only_waiting_jobs(tmp_path: Path) -> None:
+    """判据 1（补）：**列表里**排队中的位次按「排队中这一组」从 1 数起。
+
+    * **正在跑的那条不在排队序列里** ⇒ 它的 `position` 是 0；
+    * 排在它后面的第一条 ⇒ 第 1 位。
+    """
+    gate = threading.Event()
+
+    def _worker(prompt: str) -> Any:
+        gate.wait(3.0)
+        return FakeWorkerResult(success=True)
+
+    runner = make_runner(tmp_path, worker=_worker)
+    first = runner.submit("第一条")
+    wait_for_status(runner, first["job_id"], {jobs_mod.STATUS_RUNNING})
+    second = runner.submit("第二条")
+    third = runner.submit("第三条")
+
+    positions = {job["job_id"]: job["position"] for job in runner.list(limit=10)}
+    assert positions[first["job_id"]] == 0, positions  # 正在跑的 ⇒ 不占位次
+    assert positions[second["job_id"]] == 1, positions
+    assert positions[third["job_id"]] == 2, positions
+    gate.set()
+
+
+def test_finished_job_has_zero_position(tmp_path: Path) -> None:
+    """判据 1（补）：**已结束**的 job 位次是 0（不在排队序列里）。"""
+    runner = make_runner(tmp_path)
+    job = runner.submit("一条活")
+    wait_for_status(runner, job["job_id"], {jobs_mod.STATUS_OK})
+    assert runner.get(job["job_id"])["position"] == 0
+
+
+# ══════════════════════════ 3b. 取消 ══════════════════════════
+
+
+def test_cancel_queued_job_marks_it_failed_and_removes_from_queue(
+    tmp_path: Path,
+) -> None:
+    """判据 §2（可选项，做了）：**取消排队中的活** ⇒ `failed` + 移出队列。
+
+    * 后台线程**不会**再去跑它（worker 没被调过）；
+    * 流水里有 `canceled_by_user`。
+    """
+    gate = threading.Event()
+    calls: list[str] = []
+
+    def _worker(prompt: str) -> Any:
+        calls.append(prompt)
+        gate.wait(3.0)
+        return FakeWorkerResult(success=True)
+
+    runner = make_runner(tmp_path, worker=_worker)
+    runner.submit("第一条")
+    wait_for_status(runner, runner.list(limit=1)[0]["job_id"], {jobs_mod.STATUS_RUNNING})
+    second = runner.submit("第二条")
+
+    canceled = runner.cancel(second["job_id"])
+    assert canceled["status"] == jobs_mod.STATUS_FAILED
+    assert canceled["error"] == jobs_mod.CANCEL_REASON
+    assert "第二条" not in calls, "被取消的活还是跑了"
+    gate.set()
+
+
+def test_cancel_unknown_job_raises_not_found(tmp_path: Path) -> None:
+    """判据 §2（可选项）：取消**压根没有**的 job ⇒ `JobNotFound`（⇒ 404）。"""
+    runner = make_runner(tmp_path)
+    with pytest.raises(jobs_mod.JobNotFound):
+        runner.cancel("没有这个job")
+
+
+def test_cancel_running_job_is_rejected(tmp_path: Path) -> None:
+    """判据 §2（可选项）：**正在跑的取消不了** ⇒ `JobNotCancellable`（⇒ 409）。"""
+    gate = threading.Event()
+
+    def _worker(prompt: str) -> Any:
+        gate.wait(3.0)
+        return FakeWorkerResult(success=True)
+
+    runner = make_runner(tmp_path, worker=_worker)
+    job = runner.submit("正在跑")
+    wait_for_status(runner, job["job_id"], {jobs_mod.STATUS_RUNNING})
+    with pytest.raises(jobs_mod.JobNotCancellable):
+        runner.cancel(job["job_id"])
+    gate.set()
+
+
+def test_cancel_finished_job_is_rejected(tmp_path: Path) -> None:
+    """判据 §2（可选项）：**已结束的取消不了** ⇒ `JobNotCancellable`（⇒ 409）。"""
+    runner = make_runner(tmp_path)
+    job = runner.submit("跑完了")
+    wait_for_status(runner, job["job_id"], {jobs_mod.STATUS_OK})
+    with pytest.raises(jobs_mod.JobNotCancellable):
+        runner.cancel(job["job_id"])
+
+
+# ══════════════════════════ 3c. 重启恢复 ══════════════════════════
+
+
+def test_recover_orphans_marks_queued_jobs_failed(tmp_path: Path) -> None:
+    """判据 3：**服务重启** ⇒ 遗留的 `queued` 变 `failed(queue_lost_on_restart)`。
+
+    * **不自动重跑**（避免重启风暴）—— 恢复后 worker **一次都没被调**；
+    * **不静默丢** —— 流水里有终态行。
+    """
+    calls: list[str] = []
+
+    def _worker(prompt: str) -> Any:
+        calls.append(prompt)
+        return FakeWorkerResult(success=True)
+
+    runner = make_runner(tmp_path, worker=_worker)
+    # 造一条**遗留的 queued**（直接往流水里写，模拟「上次进程留下的」）。
+    store = jobs_mod.JobStore(tmp_path / "console" / "jobs.jsonl")
+    store.append(
+        {
+            "job_id": "leftover01",
+            "created_at": "2026-11-11T00:00:00+00:00",
+            "status": jobs_mod.STATUS_QUEUED,
+            "prompt_preview": "上次留下的活",
+        }
+    )
+
+    fresh = make_runner(tmp_path, worker=_worker)
+    recovered = fresh.recover_orphans()
+
+    assert [job["job_id"] for job in recovered] == ["leftover01"], recovered
+    assert recovered[0]["status"] == jobs_mod.STATUS_FAILED
+    assert recovered[0]["error"] == jobs_mod.RESTART_LOST_REASON
+
+    seen = fresh.get("leftover01")
+    assert seen is not None
+    assert seen["status"] == jobs_mod.STATUS_FAILED
+    assert seen["error"] == jobs_mod.RESTART_LOST_REASON
+    assert calls == [], "重启后不该自动重跑"
+
+
+def test_recover_orphans_is_idempotent(tmp_path: Path) -> None:
+    """判据 3（补）：**恢复跑两次** ⇒ 第二次没有遗留（幂等 ⇒ 不重复写终态）。"""
+    store = jobs_mod.JobStore(tmp_path / "console" / "jobs.jsonl")
+    store.append({"job_id": "leftover01", "status": jobs_mod.STATUS_QUEUED})
+
+    runner = make_runner(tmp_path)
+    assert len(runner.recover_orphans()) == 1
+    assert runner.recover_orphans() == []
+
+
+def test_recover_orphans_ignores_finished_jobs(tmp_path: Path) -> None:
+    """判据 3（补）：**已结束的** job 不算遗留（别把它改成失败）。"""
+    store = jobs_mod.JobStore(tmp_path / "console" / "jobs.jsonl")
+    store.append({"job_id": "done000001", "status": jobs_mod.STATUS_OK})
+
+    runner = make_runner(tmp_path)
+    assert runner.recover_orphans() == []
+    assert runner.get("done000001")["status"] == jobs_mod.STATUS_OK
 
 
 # ══════════════════════════ 4. 流水不含完整 prompt ══════════════════

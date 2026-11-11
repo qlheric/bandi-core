@@ -1,4 +1,4 @@
-"""控制台的**派活任务**（TASK-056 / T19c · Phase 2D）。
+"""控制台的**派活任务**（TASK-056 / T19c · Phase 2D；TASK-057 / T20a · 排队）。
 
 ## 这一层负责什么
 
@@ -12,14 +12,31 @@
 
 * **不落完整 prompt** —— 流水里只存 **前 200 字预览** + **sha256**
   （长文写进流水会把流水撑爆，也让流水变成一份「谁说了什么」的账）。
-* **同一时刻只允许 1 个 job** —— 忙的时候再提交 ⇒ **409 busy**
-  （控制台是给一个人用的，跑两遍会互相踩）。
+* **FIFO 队列（不是 409 busy）** —— 提交**直接入队**（`queued`），
+  后台**单线程**按提交顺序**一条接一条**跑（不并发 ⇒ 不互踩额度 / 进程）。
+  队列**满了**（上限 `MAX_QUEUE`，**含正在跑的那条**）才拒绝 ⇒ **429 `queue_full`**。
 * **不许在请求线程里同步跑长活** —— 提交只入队（202），
-  干活在**后台线程**里（`threading.Thread` + 一个容量为 1 的队列）。
+  干活在**后台线程**里（`threading.Thread` + 一个 FIFO 队列）。
 * **手派单不走这里** —— `hand:*` 一律 400 并说明「手派单走脑侧 TASK 卡」
   （手（Claude Code）由大脑派单，见 `.handoff/inbox/TASK-xxx.md`）。
 * **成败只由 worker 自述**（R6）—— 不拿子进程退出码判成败；
   `exit` 字段记的是 worker 报上来的 `reason.kind` 原文。
+* **重启不自动重跑** —— 服务重启后遗留的 `queued` 一律标
+  `failed(queue_lost_on_restart)`（**不静默丢**）。
+
+## `position`（位次）的口径 —— **两种口径，别混**
+
+| 在哪儿看 | `position` 是什么 |
+|---|---|
+| **提交响应**（202） | 你**刚入队那一刻**的位次：**前面还没跑完的条数 + 1**（含正在跑的那条） |
+| **列表 / 详情**（`/api/jobs`） | 你**当前**在「排队中」这一组里的序号（**1 起**）；不在排队的（正在跑 / 已结束）⇒ **0** |
+
+* 为什么提交响应用「含正在跑的那条」的口径：
+  **连续提交 3 条 ⇒ 位次是 1 / 2 / 3**（判据 1）——
+  若不算正在跑的那条，第 1 条一开跑，第 2、3 条就都变成「第 1 位」了。
+* 为什么列表用「排队中这一组」的序号：**正在跑的**那条**不在排队序列里**
+  ⇒ 排在最前面的那条**永远是第 1 位**（老大看着不别扭）。
+* 位次会**随队列前进而变化**（前面跑完了，你的位次就往前挪）—— 这是活队列的常态。
 
 ## 命名纪律
 
@@ -35,10 +52,10 @@ import hashlib
 import json
 import logging
 import os
-import queue
 import threading
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -69,6 +86,16 @@ STATUS_TIMEOUT = "timeout"
 TERMINAL_STATUSES: frozenset[str] = frozenset(
     {STATUS_OK, STATUS_FAILED, STATUS_TIMEOUT}
 )
+
+# ── 队列 ───────────────────────────────────────────────────────────
+#: 队列上限（**含正在跑的那条**）—— 满了 ⇒ **429 `queue_full`**。
+MAX_QUEUE = 20
+
+#: 服务重启后，遗留的 `queued` 任务被标成失败时的**原因码**。
+RESTART_LOST_REASON = "queue_lost_on_restart"
+
+#: 手动取消排队中任务时的**原因码**（写进 job 的 `error` 字段）。
+CANCEL_REASON = "canceled_by_user"
 
 # ── prompt 的边界 ────────────────────────────────────────────────
 #: prompt 的**最短**长度（1 字）。
@@ -106,11 +133,19 @@ class JobInvalid(ValueError):
     """
 
 
-class JobBusy(RuntimeError):
-    """现在**已经有活正在跑** ⇒ 同一时刻只允许 1 个 job。
+class JobQueueFull(RuntimeError):
+    """队列**满了**（上限 `MAX_QUEUE` 条，**含正在跑的那条**）。
 
-    ⇒ HTTP **409**。
+    ⇒ HTTP **429** `queue_full`（**这是「拒绝」，不是静默丢**）。
     """
+
+
+class JobNotFound(LookupError):
+    """找不到这个 job ⇒ HTTP **404**。"""
+
+
+class JobNotCancellable(RuntimeError):
+    """这条**取消不了**（正在跑 / 已经结束了）⇒ HTTP **409**。"""
 
 
 # ═══════════════════════════ 小工具 ═══════════════════════════
@@ -285,21 +320,29 @@ class JobStore:
 
 
 class JobRunner:
-    """派活的**执行器**：提交入队，后台单线程干活。
+    """派活的**执行器**：提交入队，后台单线程**按 FIFO** 干活。
 
     ## 线程模型
 
-    * 一个**容量为 1 的队列**（`queue.Queue(maxsize=1)`）；
+    * 一个 **FIFO 队列**（`collections.deque`）；
     * 一个**后台线程**（按需启动，跑完最后一个就退出，下次提交再起）——
-      ⇒ 「同一时刻只允许 1 个 job」这条规矩由**「忙」标志**保证，
-      队列容量只当第二道保险；
+      ⇒ 「同一时刻只允许 1 个 job」这条规矩由**单线程**保证；
     * **请求线程绝不跑长活** —— 提交只入队并立刻回 202。
 
-    ## 「忙」为什么不能只看队列
+    ## 队头与「正在跑」的那条
 
-    后台线程**立刻**就把队列取空了 ⇒ 队列空着**不代表**「没有活在跑」
-    ⇒ 只看队列的话，第二条会插队跑起来（老大以为串行，其实并发）。
-    ⇒ 「忙」由 `_busy` 标志说了算：**入队即置位**，活跑完才清。
+    * **队头那条正在跑的时候，它仍留在队列里**（跑完才出队）——
+      ⇒ 「队列里有几条」= 「还没跑完的有几条」，**含正在跑的那条**
+      （这正是队列上限 `MAX_QUEUE` 的口径）；
+    * 也因为它还在队里，**入队时的位次**（`position`）不会因为「前面开跑了」而乱跳。
+
+    ## 「谁在跑」从哪儿知道 —— **从流水，不从内存标志位**
+
+    * 流水里每条 job 的**最新一行**就是它的当前状态 ⇒ 「谁在跑」直接读它；
+    * **不用内存标志位算位次** ⇒ 标志位与流水会有**一瞬间的不一致**
+      （线程刚醒、还没写 `running` 那一下）⇒ 位次会算歪。
+    * 内存标志位（`self._running_job_id`）只留一个用途：**取消时**判断
+      「队头是不是正在跑」。
 
     ## 依赖都从这里进（⇒ 单测可以注入假 worker，不真跑 dsh）
 
@@ -318,6 +361,7 @@ class JobRunner:
         default_profile_fn: Callable[[], str] | None = None,
         on_finish: Callable[[Mapping[str, Any]], None] | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        max_queue: int = MAX_QUEUE,
     ) -> None:
         self.store = store if store is not None else JobStore()
         self._worker_factory = worker_factory
@@ -325,13 +369,16 @@ class JobRunner:
         self._default_profile_fn = default_profile_fn
         self._on_finish = on_finish
         self.timeout_s = float(timeout_s)
-        #: 容量为 1 的队列 —— **满了就是忙**（第二道保险）。
-        self._queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+        #: 队列上限（**含正在跑的那条**）。
+        self.max_queue = max(1, int(max_queue))
+        #: 排队中的活（**FIFO**；**队头正在跑时仍留在队列里**）。
+        self._pending: deque[dict[str, Any]] = deque()
+        #: 队列锁（**入队 / 出队 / 位次计算**都在它里面 ⇒ 位次不会算串）。
+        self._lock = threading.Lock()
+        #: 现在正在跑的那条 job 的 id（**空串** ⇒ 现在没人跑）。
+        self._running_job_id = ""
+        #: 后台线程（`None` ⇒ 当前没有线程在跑）。
         self._thread: threading.Thread | None = None
-        self._thread_lock = threading.Lock()
-        #: 「现在有活」标志（**入队即置位**，跑完才清）。
-        self._busy = False
-        self._busy_lock = threading.Lock()
 
     # ── 依赖解析 ────────────────────────────────────────────────────
 
@@ -384,7 +431,7 @@ class JobRunner:
         """提交一条活 ⇒ 返回**入队后**的任务记录（`status="queued"`）。
 
         :raises JobInvalid: prompt 越界 / 执行器不合法。
-        :raises JobBusy: 已经有活在跑（**「忙」标志已置位**）。
+        :raises JobQueueFull: 队列满了（上限 `max_queue` 条，**含正在跑的那条**）。
         """
         text = str(prompt or "")
         if len(text) < PROMPT_MIN_LEN:
@@ -395,14 +442,6 @@ class JobRunner:
             )
 
         kind, profile = self.resolve_executor(executor)
-
-        # 「忙」的判定与占位**在同一个锁里** ⇒ 两条并发提交不可能都过。
-        with self._busy_lock:
-            if self._busy:
-                raise JobBusy(
-                    "现在有活正在跑（同一时刻只允许一个 job）—— 等它跑完再提交。"
-                )
-            self._busy = True
 
         job: dict[str, Any] = {
             "job_id": uuid.uuid4().hex[:12],
@@ -422,55 +461,123 @@ class JobRunner:
         for key, value in dict(fields or {}).items():
             job[str(key)] = value
 
-        try:
-            self._queue.put_nowait({"job": job, "prompt": text})
-        except queue.Full:
-            # 队列也满了（理论上是「忙」的另一道保险）⇒ **把标志还回去**。
-            with self._busy_lock:
-                self._busy = False
-            raise JobBusy(
-                "现在有活正在跑（同一时刻只允许一个 job）—— 等它跑完再提交。"
-            ) from None
+        # **判容量 + 落盘 + 入队都在同一个锁里** ⇒
+        #   ① 两条并发提交不可能都挤过上限；
+        #   ② 流水里**先 queued 后 running**（顺序乱了，列表会一直显示 queued）。
+        with self._lock:
+            if len(self._pending) >= self.max_queue:
+                raise JobQueueFull(
+                    f"队列满了（上限 {self.max_queue} 条，含正在跑的那条）"
+                    "—— 等前面的跑完再提交。"
+                )
+            # **位次**（刚入队那一刻：前面还没跑完的条数 + 1，**含正在跑的那条**）。
+            job["position"] = len(self._pending) + 1
+            self.store.append(job)
+            self._pending.append({"job": job, "prompt": text})
+            self._ensure_worker_locked()
+        return dict(job)
+
+    # ── 取消 ────────────────────────────────────────────────────────
+
+    def cancel(self, job_id: str) -> dict[str, Any]:
+        """取消一条**排队中**的活（**正在跑的 / 已结束的取消不了**）。
+
+        * 取消 ⇒ 状态记成 `failed`，`error` 写 `canceled_by_user`；
+        * **真的把它从队列里拿走** ⇒ 后台线程不会再去跑它；
+        * 判据只看**流水里的最新状态** ⇒ 只有 `queued` 的能取消。
+
+        :raises JobInvalid: `job_id` 为空。
+        :raises JobNotFound: 流水里根本没有这个 job。
+        :raises JobNotCancellable: 正在跑 / 已经结束了。
+        """
+        wanted = str(job_id or "").strip()
+        if not wanted:
+            raise JobInvalid("job_id 不能为空。")
+
+        with self._lock:
+            known = self._latest_by_id().get(wanted)
+            if known is None:
+                raise JobNotFound(f"不知道这个任务：{wanted}")
+            state = str(known.get("status") or "")
+            if state != STATUS_QUEUED:
+                raise JobNotCancellable(
+                    f"这条现在不是排队中（{state or '未知'}），取消不了。"
+                )
+            if wanted == self._running_job_id:
+                # **正在跑** ⇒ 取消不了（否则 worker 与流水会各写一个终态）。
+                raise JobNotCancellable("这条已经在跑了，取消不了。")
+
+            index: int | None = None
+            for offset, payload in enumerate(self._pending):
+                if str((payload.get("job") or {}).get("job_id") or "") == wanted:
+                    index = offset
+                    break
+            if index is None:
+                # 流水说它是 `queued`，但**不在队里** ⇒ 已经被线程领走了。
+                raise JobNotCancellable("这条已经在跑了，取消不了。")
+
+            payload = self._pending[index]
+            del self._pending[index]
+            job = dict(payload.get("job") or {})
+            job["status"] = STATUS_FAILED
+            job["finished_at"] = now_iso()
+            job["exit"] = None
+            job["error"] = CANCEL_REASON
+            job["duration_ms"] = None
+            job["result_summary"] = ""
+            job["position"] = 0
 
         self.store.append(job)
-        self._ensure_worker()
+        if self._on_finish is not None:
+            try:
+                self._on_finish(dict(job))
+            except Exception as exc:  # noqa: BLE001 - 回调炸了不许改 job 的结论
+                LOGGER.warning("job 终态回调失败：%s", exc)
         return dict(job)
 
     # ── 后台线程 ────────────────────────────────────────────────────
 
-    def _ensure_worker(self) -> None:
-        """确保后台线程在跑（**没有就起一个**）。"""
-        with self._thread_lock:
-            thread = self._thread
-            if thread is not None and thread.is_alive():
-                return
-            thread = threading.Thread(
-                target=self._loop, name="console-job-runner", daemon=True
-            )
-            self._thread = thread
-            thread.start()
+    def _ensure_worker_locked(self) -> None:
+        """确保后台线程在跑（**没有就起一个**）—— **必须持锁调用**。
+
+        * 线程退出时会在锁里把 `self._thread` 置 `None`
+          ⇒ 「提交时线程刚好退出」不会把活**丢在队里没人跑**。
+        """
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            return
+        thread = threading.Thread(
+            target=self._loop, name="console-job-runner", daemon=True
+        )
+        self._thread = thread
+        thread.start()
 
     def _loop(self) -> None:
-        """后台线程的主循环 —— 队列空了就**退出**（下次提交再起）。"""
+        """后台线程的主循环 —— **队头跑完一条再取下一条**（严格 FIFO）。
+
+        * 队列空了 ⇒ **退出线程**（下次提交再起）；
+        * 一个 job 崩了不许带死线程 ⇒ 异常只记 warning。
+        """
         while True:
-            try:
-                payload = self._queue.get_nowait()
-            except queue.Empty:
-                return
+            with self._lock:
+                if not self._pending:
+                    self._thread = None
+                    self._running_job_id = ""
+                    return
+                payload = self._pending[0]
+                self._running_job_id = str(
+                    (payload.get("job") or {}).get("job_id") or ""
+                )
             try:
                 self._run_one(payload)
             except Exception as exc:  # noqa: BLE001 - 一个 job 崩了不许带死线程
                 LOGGER.warning("跑 job 时内部异常：%s", exc)
             finally:
-                self._queue.task_done()
-                # 活干完了（**或崩了**）⇒ 「忙」标志清掉
-                # （下一条可以提交了）。
-                #
-                # **为什么放这里而不是 `_run_one` 里**：`_run_one` 内部
-                # 若抛异常，标志就永远清不掉 ⇒ 控制台从此「永远忙」
-                # ⇒ 派活彻底瘫掉。
-                with self._busy_lock:
-                    self._busy = False
+                with self._lock:
+                    # 队头那条跑完 ⇒ **出队**（下一条顶上来）。
+                    if self._pending and self._pending[0] is payload:
+                        self._pending.popleft()
+                    self._running_job_id = ""
 
     def _run_one(self, payload: Mapping[str, Any]) -> None:
         """真跑一条活（**在后台线程里**）。
@@ -484,6 +591,7 @@ class JobRunner:
 
         job["status"] = STATUS_RUNNING
         job["started_at"] = now_iso()
+        job["position"] = 0
         self.store.append(job)
 
         started = time.monotonic()
@@ -510,21 +618,13 @@ class JobRunner:
         else:
             status = STATUS_FAILED
 
-        # **先清「忙」标志，再写终态流水**（顺序有意义）。
-        #
-        # **为什么**：worker 已经返回了（**真的跑完了**，没有活在跑）
-        # ⇒ 放下一条进来是安全的；而若「写完流水才清标志」，
-        # 客户端一旦从流水里读到 `ok`，标志**可能还没清**
-        # ⇒ 紧接着提交第二条会撞上**假 409**（真竞态）。
-        with self._busy_lock:
-            self._busy = False
-
         job["status"] = status
         job["finished_at"] = now_iso()
         job["exit"] = reason or None
         job["error"] = error
         job["duration_ms"] = duration_ms
         job["result_summary"] = summary
+        job["position"] = 0
         self.store.append(job)
 
         if self._on_finish is not None:
@@ -533,12 +633,36 @@ class JobRunner:
             except Exception as exc:  # noqa: BLE001 - 回调炸了不许改 job 的结论
                 LOGGER.warning("job 终态回调失败：%s", exc)
 
-
     def _make_worker(self, executor: str) -> Callable[[str], Any]:
         """造一个「跑一条 prompt」的函数（**依赖从外面进** ⇒ 单测可注入）。"""
         if self._worker_factory is None:
             raise JobInvalid("没配 worker 执行器（控制台派活跑不起来）。")
         return self._worker_factory(executor)
+
+    # ── 重启恢复 ────────────────────────────────────────────────────
+
+    def recover_orphans(self) -> list[dict[str, Any]]:
+        """服务重启后：把遗留的 `queued` 标成 `failed(queue_lost_on_restart)`。
+
+        * **不自动重跑**（避免重启风暴 —— 一重启就把老活全放出去）；
+        * **不静默丢** —— 每条都写一条终态流水（调用方再补一条审计）。
+
+        :returns: 被恢复的 job 记录（**空的列表** ⇒ 没有遗留）。
+        """
+        recovered: list[dict[str, Any]] = []
+        for row in self.store.read_latest():
+            if str(row.get("status") or "") != STATUS_QUEUED:
+                continue
+            job = dict(row)
+            job["status"] = STATUS_FAILED
+            job["finished_at"] = now_iso()
+            job["exit"] = None
+            job["error"] = RESTART_LOST_REASON
+            job["duration_ms"] = None
+            job["position"] = 0
+            self.store.append(job)
+            recovered.append(job)
+        return recovered
 
     # ── 查询 ────────────────────────────────────────────────────────
 
@@ -547,9 +671,11 @@ class JobRunner:
         wanted = str(job_id or "").strip()
         if not wanted:
             return None
-        for row in self.store.read_latest():
+        rows = self.store.read_latest()
+        positions = self._positions(rows)
+        for row in rows:
             if str(row.get("job_id") or "") == wanted:
-                return self._effective(row)
+                return self._effective(row, positions)
         return None
 
     def list(self, limit: int = DEFAULT_LIMIT) -> list[dict[str, Any]]:
@@ -560,17 +686,64 @@ class JobRunner:
             count = DEFAULT_LIMIT
         count = max(0, min(count, MAX_LIMIT))
         rows = self.store.read_latest()
+        positions = self._positions(rows)
         rows.reverse()  # 追加式流水 ⇒ 末尾最新 ⇒ 倒序就是「新的在前」
-        return [self._effective(row) for row in rows[:count]]
+        return [self._effective(row, positions) for row in rows[:count]]
 
-    def _effective(self, row: Mapping[str, Any]) -> dict[str, Any]:
+    def positions(self) -> dict[str, int]:
+        """当前排队中的 job ⇒ **排队序号（1 起）**（对外的只读视图）。"""
+        return self._positions(self.store.read_latest())
+
+    def _latest_by_id(self) -> dict[str, dict[str, Any]]:
+        """流水里每个 job 的**最新一条**（按 `job_id` 索引）。"""
+        out: dict[str, dict[str, Any]] = {}
+        for row in self.store.read_latest():
+            job_id = str(row.get("job_id") or "")
+            if job_id:
+                out[job_id] = row
+        return out
+
+    def _positions(self, rows: list[dict[str, Any]]) -> dict[str, int]:
+        """排队中的 job ⇒ **排队序号（1 起）**；不在排队的 ⇒ 0。
+
+        * **正在跑的那条不在排队序列里** ⇒ 它的序号是 0；
+        * 剩下的排队中的活按 FIFO 顺序从 1 开始排；
+        * 「谁在跑」**看流水里的最新状态**（`status == running`）
+          ⇒ 不会算歪（内存标志位与流水有一瞬间的不一致）。
+        """
+        statuses = {
+            str(row.get("job_id") or ""): str(row.get("status") or "")
+            for row in rows
+        }
+        with self._lock:
+            items = list(self._pending)
+        out: dict[str, int] = {}
+        rank = 0
+        for payload in items:
+            job_id = str((payload.get("job") or {}).get("job_id") or "")
+            if statuses.get(job_id) == STATUS_RUNNING:
+                out[job_id] = 0
+                continue
+            rank += 1
+            out[job_id] = rank
+        return out
+
+    def _effective(
+        self, row: Mapping[str, Any], positions: Mapping[str, int]
+    ) -> dict[str, Any]:
         """把一条流水记录变成「现在看到的样子」。
 
-        **惰性超时判定**：还在 `running`、但已经超过看门狗时限
-        ⇒ 显示成 `timeout`（**不等后台线程自己醒**）。
+        * **位次**：排队中的按**当前排队序号**（1 起）；其它（正在跑 / 已结束）⇒ **0**；
+        * **惰性超时判定**：还在 `running`、但已经超过看门狗时限
+          ⇒ 显示成 `timeout`（**不等后台线程自己醒**）。
         """
         job = dict(row)
-        if str(job.get("status") or "") == STATUS_RUNNING:
+        status = str(job.get("status") or "")
+        if status == STATUS_QUEUED:
+            job["position"] = int(positions.get(str(job.get("job_id") or ""), 0))
+        else:
+            job["position"] = 0
+        if status == STATUS_RUNNING:
             started = job.get("started_at")
             elapsed = self._elapsed_s(started)
             if elapsed is not None and elapsed > self.timeout_s:
@@ -578,6 +751,7 @@ class JobRunner:
                 job["error"] = job.get("error") or (
                     f"超过 {int(self.timeout_s)} 秒还没结束（按看门狗判超时）。"
                 )
+                job["position"] = 0
         return job
 
     def _elapsed_s(self, started_at: Any) -> float | None:
@@ -595,6 +769,7 @@ class JobRunner:
 
 
 __all__ = [
+    "CANCEL_REASON",
     "DEFAULT_LIMIT",
     "DEFAULT_LOG_PATH",
     "DEFAULT_TIMEOUT_S",
@@ -605,9 +780,11 @@ __all__ = [
     "KEEP_DAYS",
     "MAX_BYTES",
     "MAX_LIMIT",
+    "MAX_QUEUE",
     "PREVIEW_MAX_CHARS",
     "PROMPT_MAX_LEN",
     "PROMPT_MIN_LEN",
+    "RESTART_LOST_REASON",
     "STATUS_FAILED",
     "STATUS_OK",
     "STATUS_QUEUED",
@@ -615,8 +792,10 @@ __all__ = [
     "STATUS_TIMEOUT",
     "SUMMARY_MAX_CHARS",
     "TERMINAL_STATUSES",
-    "JobBusy",
     "JobInvalid",
+    "JobNotCancellable",
+    "JobNotFound",
+    "JobQueueFull",
     "JobRunner",
     "JobStore",
     "now_iso",
