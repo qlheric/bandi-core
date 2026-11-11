@@ -89,11 +89,20 @@ def git_files(repo: Path) -> list[str]:
     return [p for p in out.split("\x00") if p]
 
 
-def prepare_scope(repo: Path, scope: str, max_files: int = 4000, max_bytes: int = 2_000_000) -> tuple[Path, str]:
+def prepare_scope(repo: Path, scope: str, base_ref: str | None = None, max_files: int = 4000, max_bytes: int = 2_000_000) -> tuple[Path, str]:
     """把被审范围铺到一个临时目录（避免工作区里的 var/ 夹具/日志被误审）。"""
     if scope == "root":
         return repo, "root(工作区原样)"
-    files = git_files(repo)
+    if scope == "changed":
+        ref = base_ref or "HEAD~1"
+        code, out = run(["git", "-C", str(repo), "diff", "--name-only", ref])
+        if code != 0:
+            raise SystemExit(f"--scope changed 需要可用的 --base（{ref}）：{out.strip()[:160]}")
+        files = [p.strip() for p in out.splitlines() if p.strip()]
+        if not files:
+            return repo, f"changed(空：{ref} 无改动)  —— 本门未评估任何文件"
+    else:
+        files = git_files(repo)
     if not files:
         raise SystemExit("--scope tracked 需要 git 仓库；取不到 tracked 文件")
     tmp = Path(tempfile.mkdtemp(prefix="dev-gate-scope-"))
@@ -112,7 +121,22 @@ def prepare_scope(repo: Path, scope: str, max_files: int = 4000, max_bytes: int 
             copied += 1
         except OSError:
             skipped += 1
-    return tmp, f"tracked({copied} 文件，跳过 {skipped})"
+    return tmp, f"{scope}({copied} 文件，跳过 {skipped})"
+
+
+def rel_path(value: str | None, root: Path) -> str | None:
+    """把路径转成**相对 root 的 POSIX 路径**（八步门 CLI 只认这种口径）。
+
+    绝对路径传进去会被门当成"找不到"（实测 OR-01/OR-02/OR-03/SG-01 全红）；
+    相对 POSIX 路径才是正确输入。目标不在 root 内 ⇒ 原样返回（由门报错，不掩盖）。
+    """
+    if not value:
+        return None
+    p = Path(value)
+    try:
+        return p.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return str(p)
 
 
 def gate_cmd(gid: str, esg: Path, root: Path, args: argparse.Namespace, changed: list[str]) -> list[str]:
@@ -120,24 +144,24 @@ def gate_cmd(gid: str, esg: Path, root: Path, args: argparse.Namespace, changed:
     if gid == "requirements":
         if not args.map:
             return []
-        return base + ["--map", str(Path(args.map).resolve())] + (["--json"] if args.json else [])
+        return base + ["--map", str(rel_path(args.map, root))] + (["--json"] if args.json else [])
     if gid == "assertions":
         extra = []
         if changed:
             extra += ["--changed", ",".join(changed)]
         if args.baseline:
-            extra += ["--baseline", str(Path(args.baseline).resolve())]
+            extra += ["--baseline", str(rel_path(args.baseline, root))]
         return base + extra + (["--json"] if args.json else [])
     if gid == "observability":
         extra = []
         for flag, val in (("--runbook", args.runbook), ("--rollback", args.rollback), ("--alert", args.alert)):
             if val:
-                extra += [flag, str(Path(val).resolve())]
+                extra += [flag, str(rel_path(val, root))]
         return base + extra + (["--json"] if args.json else [])
     if gid == "signoff":
         extra = []
         if args.signoff:
-            extra += ["--signoff", str(Path(args.signoff).resolve())]
+            extra += ["--signoff", str(rel_path(args.signoff, root))]
         if args.subject:
             extra += ["--subject", args.subject]
         if args.max_age_hours:
@@ -149,7 +173,8 @@ def gate_cmd(gid: str, esg: Path, root: Path, args: argparse.Namespace, changed:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="班底开发任务八步门编排器（只读）")
     ap.add_argument("--root", default=str(REPO))
-    ap.add_argument("--scope", choices=["tracked", "root"], default="tracked")
+    ap.add_argument("--scope", choices=["tracked", "changed", "root"], default="tracked",
+                    help="tracked=全部入库文件；changed=改动文件（配合 --base）；root=工作区原样")
     ap.add_argument("--map", help="第①步需求映射表 JSON；不给 ⇒ 该门判转人工")
     ap.add_argument("--base", help="git base（用于 --changed-from-diff）")
     ap.add_argument("--changed", help="逗号分隔的改动文件（给第⑥步）")
@@ -192,11 +217,19 @@ def main(argv: list[str] | None = None) -> int:
     h = health(esg)
     healthy = all(v["healthy"] for v in h.values() if v is not None)
 
-    scope_dir, scope_desc = prepare_scope(root, args.scope)
+    scope_dir, scope_desc = prepare_scope(root, args.scope, args.base)
+    full_dir = scope_dir
+    full_desc = scope_desc
     try:
         results: dict[str, Any] = {}
         for gid in selected:
-            cmd = gate_cmd(gid, esg, scope_dir, args, changed)
+            use_dir, use_desc = scope_dir, scope_desc
+            if args.scope == "changed" and gid in ("requirements", "observability", "signoff"):
+                # 这些门要读映射表/产物（不在改动集里）⇒ 一律用全量 tracked 范围
+                if full_desc.startswith("changed"):
+                    full_dir, full_desc = prepare_scope(root, "tracked")
+                use_dir, use_desc = full_dir, full_desc
+            cmd = gate_cmd(gid, esg, use_dir, args, changed)
             if not cmd:
                 results[gid] = {"exit": 3, "meaning": "manual", "reason": "缺输入（例如第①步没给 --map）"}
                 continue
@@ -211,8 +244,9 @@ def main(argv: list[str] | None = None) -> int:
             for line in out.strip().splitlines()[-8:]:
                 print("   " + line)
     finally:
-        if scope_dir != root:
-            shutil.rmtree(scope_dir, ignore_errors=True)
+        for d in {scope_dir, full_dir}:
+            if d != root:
+                shutil.rmtree(d, ignore_errors=True)
 
     any_red = any(r["exit"] == 2 for r in results.values())
     any_broken = (not healthy) or any(r["exit"] not in (0, 2, 3) for r in results.values())
