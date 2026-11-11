@@ -10,10 +10,15 @@
 | **DSH 脑（我）** | 本会话 | `deepseek-flash`（harness 当前会话） | 正在干活 | 拆单、验收、决策、跨仓编排、契约/文档、发布 |
 | **Claude Code 手** | `cc-with-allow.ps1 -Pick 14` | `claude-opus-5-5` @ llmapi.pro | ✅ 探针：**34.1 s** 返回 `3` | 业务代码、复杂重构、多文件改动 |
 | **Claude Code 手（换模型）** | 同上，`ANTHROPIC_MODEL` 覆盖 | **`gpt-6-astra`**（llmapi 中转） | ✅ 探针：**37.2 s** 返回 `6` | 用同一套手跑不同模型（**统一选择模型的关键证据**） |
-| **Codex CLI** | `codex exec` | `gpt-6-astra`（官方 ChatGPT 线，`~/.codex/config.toml`） | ⚠️ **未验证**：`codex --version` 正常（0.156.1），但 `codex exec` 10 分钟无输出，被我停掉（疑似登录/代理） | 第二意见、交叉审查（待打通） |
+
 | **DSH headless worker** | `dsh --profile headless`（网关/控制台派活） | 未钉死；默认走 deepseek 路由 | ✅ 控制台 2D 派活：**37.2 s** 返回 `7`；⚠️ 直接 CLI 不注入 `DEEPSEEK_API_KEY` 会报 `no API key`（生产由 worker 工厂注入） | 轻任务、查询、单步执行、飞书接单、控制台派活 |
 | **Ollama 本地** | `ollama run qwen3.5:0.8b` | `qwen3.5:0.8b`（1.0 GB） | ✅ 探针：**13.3 s** 返回 `5` | 免费/离线/隐私敏感的小分类、摘要 |
 | **Ollama embedding** | REST `/api/embeddings` | `qwen3-embedding:0.6b`（639 MB） | 未调用（仅列模型） | 检索/向量化 |
+| **Kimi CLI** | `kimi -p "<prompt>" [-m <model>]` | 默认 `kimi-k2.7-code-highspeed`；可选 `kimi-k3.1-pro`（1M 上下文）、`kimi-k3`、`kimi-k2.6` 等（均 moonshot 直连） | ✅ 探针：默认 **31.1 s** 返回 `8`；`kimi-k3.1-pro` **38.1 s** 返回 `9` | 长上下文代码/文档、国产线路、与 Claude 交叉 |
+| **OpenCode CLI** | `G:\opencode\resources\opencode-cli.exe --prompt …` | 未配置模型（v2.2.1，需要 provider 登录） | ⚠️ **未验证**：非交互 prompt 5 分钟无输出，已停止（疑似需登录/网络） | 备选，暂不接 |
+| **Cursor（GUI）** | `cursor` 只能开文件/合并，无 headless agent | 自带 agent（GUI 内） | ❌ 不可脚本化（GUI 手工） | 人工 IDE 使用 |
+| **豆包 / 豆包工作（GUI）** | 无 CLI | 豆包模型（GUI 内） | ❌ 不可脚本化（GUI 手工） | 人工使用 |
+| **Codex CLI** | `codex exec` | `gpt-6-astra`（官方线） | ⚠️ 老大明确"太慢"，**不接入自动化**（仅保留安装） | 不再评估 |
 | CB-Worker | — | — | ❌ 本机无 `cb-worker` 二进制 | （历史方案，未装） |
 
 **llmapi.pro 可用模型：40 个**（实查 `/v1/models`），含 `claude-opus-5-5 / claude-sonnet-5-5 / claude-haiku-5-5 / gpt-6.1-sol / gpt-6-astra / gpt-5.6-codex / gemini-4-argon / grok-4.7` 等。
@@ -27,14 +32,15 @@
 1. **Claude Code 手 = 通用执行器**：同一个 `claude`，靠 `ANTHROPIC_MODEL` 切换模型（llmapi 中转）；模型清单从 `/v1/models` 拉，人工筛成"精选清单"（不建议把 40 个全塞进下拉）。
 2. **注册表 = 唯一开关**：`var/console/executors.json` 扩成 `executors: [{id, kind, model, profile, enabled}]`，控制台按执行器选模型；**派活时把 model 写进环境变量**，不靠改全局配置。
 
-### 精选模型清单（建议先上 5 个）
-| 档 | 模型 | 用途 |
+### 精选模型清单（建议先上 6 个，双线路）
+| 档 | 执行器:模型 | 用途 |
 |---|---|---|
-| 重活 | `claude-opus-5-5` | 主代码、复杂重构（默认） |
-| 均衡 | `claude-sonnet-5-5` | 日常改动、批量任务（降本） |
-| 轻快 | `claude-haiku-5-5` | 小修、文案、低风险批量 |
-| GPT 线 | `gpt-6-astra` | 第二意见/交叉审查（已验证可跑） |
-| 本地 | `qwen3.5:0.8b`（Ollama） | 离线/免费/隐私小任务 |
+| 重活 | `claude:claude-opus-5-5` | 主代码、复杂重构（默认） |
+| 均衡 | `claude:claude-sonnet-5-5` | 日常改动、批量（降本） |
+| 长上下文 | `kimi:kimi-k3.1-pro`（1M ctx） | 大仓/长文档/契约审查 |
+| 快速代码 | `kimi:kimi-k2.7-code-highspeed` | 国产线、日常改码（默认 Kimi 模型） |
+| 轻任务 | `worker`（deepseek） | 查询、单步、飞书/控制台派活 |
+| 本地 | `ollama:qwen3.5:0.8b` | 离线/免费/隐私小任务 |
 
 ### 风险与闸
 - 模型质量差异大 ⇒ 派活必须**记录实际模型**（jobs.jsonl / audit 里写 model）；
@@ -80,3 +86,4 @@
 2. 模型可切：同一 prompt 分别用 opus / gpt-6-astra / qwen 本地跑，jobs.jsonl 记录真实模型与耗时（贴 3 行）。
 3. 分工明确：路由规则表进代码（可测），乱指定（hand 给 worker 任务）要能拦住或提示。
 4. 自动化验收：job 带判据字段；不满足判据 ⇒ 状态 failed 且原因可读，不许报 ok。
+
