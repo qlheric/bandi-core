@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | **已完成**（2026-11-12 01:20 脑验收：1208+4skip；kind=fast 真跑 71；显式优先；UI 5 类型+6 模型；0 JS 报错） |
 | _Boundary:_ | 改：`v2\console\router.py`（新）、`v2\console\jobs.py`、`v2\console\server.py`、`v2\console\index.html`；测试 `tests\unit\test_console_router.py`（新）、`test_console_jobs.py`、`test_console_server.py`（**含补回 T20b 丢失的 server 用例**）；`.handoff\outbox\RESULT-060.md` |
 | _Depends:_ | TASK-059（6 档 curated 清单已上线） |
 | 依据 | 老大 2026-11-11 要求"分工明确 + 自动化流程"；设计见 `docs/executor-routing-v0.1.md` §三/§四 |

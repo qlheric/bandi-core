@@ -210,6 +210,8 @@ def serve(tmp_path: Path, chain_log: Path, artifact_repo: Path):
         write_log: Any = None,
         approval_worker: Any = None,
         job_runner: Any = None,
+        job_worker_factory: Any = None,
+        job_analytic_factory: Any = None,
     ):
         app = console.ConsoleApp(
             client=client,
@@ -226,6 +228,9 @@ def serve(tmp_path: Path, chain_log: Path, artifact_repo: Path):
             approval_worker=approval_worker,
             # Phase 2D：派活执行器**可注入** ⇒ 单测用假 worker，不真跑 dsh。
             job_runner=job_runner,
+            # T20d：**假 worker 从这里进**（runner 仍由 app 造 ⇒ 审计钩子接得上）。
+            job_worker_factory=job_worker_factory,
+            job_analytic_factory=job_analytic_factory,
         )
         httpd = console.make_server(app, host="127.0.0.1", port=0)
         servers.append(httpd)
@@ -1852,3 +1857,442 @@ def test_page_refreshes_current_tab_every_15s() -> None:
     text = console.INDEX_HTML.read_text(encoding="utf-8")
     assert "15000" in text
     assert "refreshCurrent" in text
+
+
+# ══════════════════════════ T20b 补回：server 层派活用例 ══════════════════════════
+#
+# ## 为什么要补回
+#
+# TASK-058（T20b）那单**改了 `jobs.py` / `server.py` / `registry.py`**，
+# 但 **server 层的用例没进提交**（`git show ea5d954 --stat` 里
+# **没有** `tests/unit/test_console_server.py`）⇒ 那些用例**丢了**。
+# TASK-060 §3 要求补回（**用假 runner，不真烧额度**）。
+#
+# ## 用例清单
+#
+# | # | 用例 | 覆盖判据 |
+# |---|------|---------|
+# | 1 | `claude:<model>` 派活 ⇒ job 的 executor / model 正确 | T20b §3 |
+# | 2 | `deepseek:<model>` 派活 ⇒ job 的 executor / model 正确 | T20b §3 |
+# | 3 | `kimi:<model>` 派活 ⇒ job 的 executor / model 正确 | T20b §3 |
+# | 4 | `ollama:*` ⇒ **400**（已从派活里移除） | T20b §3 |
+# | 5 | `deepseek:deepseek-v4.1-flash` ⇒ **400**（本机不可用） | T20b §3 |
+# | 6 | 白名单外的模型 ⇒ **400** | T20b §3 |
+# | 7 | 分析型 job 的 `capability` = `advisory` | T20b §3 |
+# | 8 | worker job 的 `capability` = `worker` | T20b §3 |
+#
+# ## 纪律
+#
+# * **用假 runner**（`analytic_factory` 注入）⇒ **不真跑任何 CLI、不烧额度**。
+
+
+class RouteFakeJobResult:
+    """假分析型执行器结果（T20b 补回用）。"""
+
+    def __init__(
+        self,
+        *,
+        success: bool = True,
+        reason_kind: str = "completed",
+        text: str = "干完了。",
+    ) -> None:
+        self.success = success
+        self.reason_kind = reason_kind
+        self.text = text
+
+
+def _make_analytic_job_runner(tmp_path: Path, *, worker: Any = None):
+    """造一个**假**派活执行器（**带分析型工厂** ⇒ 能接 `claude:` / `kimi:` / `deepseek:`）。
+
+    * `worker` —— 假分析型执行器（`prompt ⇒ 结果`）。
+    """
+    from v2.console import jobs as jobs_mod
+    from v2.console import registry as registry_mod
+
+    allowed = registry_mod.list_available_models()
+
+    def _default_worker(prompt: str) -> Any:
+        return RouteFakeJobResult(success=True, text="干完了")
+
+    def _factory(executor: str) -> Any:
+        if worker is None:
+            return _default_worker
+        return worker
+
+    return jobs_mod.JobRunner(
+        store=jobs_mod.JobStore(tmp_path / "console" / "jobs.jsonl"),
+        worker_factory=_factory,
+        analytic_factory=_factory,
+        models_fn=lambda: dict(allowed),
+        profiles_fn=lambda: ["headless"],
+        default_profile_fn=lambda: "headless",
+        timeout_s=360.0,
+    )
+
+
+def test_dispatch_claude_model_sets_executor_and_model(serve, tmp_path: Path) -> None:
+    """T20b §3：`claude:<model>` 派活 ⇒ job 的 **executor / model 正确**。"""
+    runner = _make_analytic_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "executor": "claude:claude-opus-5-5"},
+        )
+        assert status == 202, raw
+        assert payload["executor"] == "claude:claude-opus-5-5", payload
+        assert payload["model"] == "claude-opus-5-5", payload
+        assert payload["capability"] == "advisory", payload
+
+
+def test_dispatch_deepseek_model_sets_executor_and_model(serve, tmp_path: Path) -> None:
+    """T20b §3：`deepseek:<model>` 派活 ⇒ job 的 **executor / model 正确**。"""
+    runner = _make_analytic_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "executor": "deepseek:deepseek-flash"},
+        )
+        assert status == 202, raw
+        assert payload["executor"] == "deepseek:deepseek-flash", payload
+        assert payload["model"] == "deepseek-flash", payload
+
+
+def test_dispatch_kimi_model_sets_executor_and_model(serve, tmp_path: Path) -> None:
+    """T20b §3：`kimi:<model>` 派活 ⇒ job 的 **executor / model 正确**。"""
+    runner = _make_analytic_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "executor": "kimi:moonshot-cn/kimi-k3.1-pro"},
+        )
+        assert status == 202, raw
+        assert payload["executor"] == "kimi:moonshot-cn/kimi-k3.1-pro", payload
+        assert payload["model"] == "moonshot-cn/kimi-k3.1-pro", payload
+
+
+def test_dispatch_ollama_executor_returns_400(serve, tmp_path: Path) -> None:
+    """T20b §3：`ollama:*` ⇒ **400**（老大 2026-11-11 拍板「收敛、不要 ollama」）。"""
+    runner = _make_analytic_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "executor": "ollama:qwen3.5:0.8b"},
+        )
+    assert status == 400, raw
+    assert payload["error"]["code"] == "bad_request"
+    assert "ollama" in payload["error"]["message"]
+
+
+def test_dispatch_unavailable_deepseek_model_returns_400(serve, tmp_path: Path) -> None:
+    """T20b §3：`deepseek:deepseek-v4.1-flash` ⇒ **400**（本机不可用）。
+
+    * 文案要写「**本机不可用，请用哪个**」—— 不是「不在清单里」。
+    """
+    runner = _make_analytic_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "executor": "deepseek:deepseek-v4.1-flash"},
+        )
+    assert status == 400, raw
+    assert payload["error"]["code"] == "bad_request"
+    assert "本机不可用" in payload["error"]["message"]
+    assert "deepseek-flash" in payload["error"]["message"]
+
+
+def test_dispatch_model_outside_whitelist_returns_400(serve, tmp_path: Path) -> None:
+    """T20b §3：白名单外的模型 ⇒ **400**（下拉只放 6 档 ⇒ 不许乱填）。"""
+    runner = _make_analytic_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "executor": "claude:gpt-5.6-codex"},
+        )
+    assert status == 400, raw
+    assert payload["error"]["code"] == "bad_request"
+    assert "不在可选项里" in payload["error"]["message"]
+
+
+def test_dispatch_worker_executor_capability_is_worker(serve, tmp_path: Path) -> None:
+    """T20b §3：worker job 的 `capability` = `worker`（**与分析型不同**）。"""
+    runner = _make_analytic_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "executor": "worker:headless"},
+        )
+    assert status == 202, raw
+    assert payload["capability"] == "worker", payload
+
+
+def test_dispatch_analysis_job_records_the_real_model(serve, tmp_path: Path) -> None:
+    """T20b §3：分析型 job 的 **model 落在流水里**（真实模型可查）。"""
+    runner = _make_analytic_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "executor": "claude:claude-fable-5-2"},
+        )
+        assert status == 202, raw
+        job_id = payload["job_id"]
+        detail_status, detail_raw, detail = fetch(base, "/api/jobs/" + job_id)
+    assert detail_status == 200, detail_raw
+    assert detail["model"] == "claude-fable-5-2", detail
+    assert detail["executor"] == "claude:claude-fable-5-2", detail
+
+
+# ══════════════════════════ T20d：自动路由 + 回退（API 层）══════════════════════════
+#
+# ## 用例清单
+#
+# | # | 用例 | 覆盖判据 |
+# |---|------|---------|
+# | 9 | `GET /api/routing` ⇒ **5 条规则齐全** | 判据 1 |
+# | 10 | `GET /api/routing` 不需要 token（只读） | 口径 |
+# | 11 | `kind=fast` 派活 ⇒ 用 `deepseek:deepseek-flash` | 判据 2 |
+# | 12 | `kind` 不认识 ⇒ **400** | 判据 1 |
+# | 13 | 显式 `executor` + `kind` ⇒ 用显式的、**不回退** | 判据 4 |
+# | 14 | 第一项失败 ⇒ **自动出第二项** job | 判据 3 |
+# | 15 | 回退 ⇒ 审计里有 **`job.fallback`** | 判据 3 |
+# | 16 | **最多回退 2 次**（不多试） | 判据 3 |
+
+
+def test_routing_endpoint_returns_five_rules(serve) -> None:
+    """判据 1：`GET /api/routing` ⇒ **5 条规则齐全**（`code`/`review`/`long`/`fast`/`default`）。"""
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(base, "/api/routing")
+    assert status == 200, raw
+    kinds = [item["kind"] for item in payload["routes"]]
+    assert kinds == ["code", "review", "long", "fast", "default"], payload
+    assert payload["max_attempts"] == 3
+    assert payload["max_fallbacks"] == 2
+
+
+def test_routing_endpoint_needs_no_token(serve) -> None:
+    """`GET /api/routing` 是**只读** ⇒ 不需要 token。"""
+    with serve(FakeM1()) as base:
+        status, raw, _payload = fetch(base, "/api/routing")
+    assert status == 200, raw
+
+
+def test_routing_endpoint_chains_match_the_table(serve) -> None:
+    """判据 1：路由链与任务卡一致（`fast` ⇒ DeepSeek Flash → Fable 5.2）。"""
+    with serve(FakeM1()) as base:
+        _status, _raw, payload = fetch(base, "/api/routing")
+    routes = {item["kind"]: item for item in payload["routes"]}
+    assert routes["fast"]["chain"] == [
+        "deepseek:deepseek-flash",
+        "claude:claude-fable-5-2",
+    ], routes["fast"]
+    assert routes["code"]["chain"][0] == "claude:claude-opus-5-5", routes["code"]
+
+
+def test_dispatch_with_kind_fast_uses_deepseek_flash(serve, tmp_path: Path) -> None:
+    """判据 2：`kind=fast` 派一条 ⇒ 用 **`deepseek:deepseek-flash`**。"""
+    runner = _make_analytic_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "kind": "fast"},
+        )
+        assert status == 202, raw
+        assert payload["executor"] == "deepseek:deepseek-flash", payload
+        assert payload["kind"] == "fast", payload
+        assert payload["route"][0] == "deepseek:deepseek-flash", payload
+        assert payload["attempt"] == 1, payload
+
+
+def test_dispatch_with_unknown_kind_returns_400(serve, tmp_path: Path) -> None:
+    """判据 1：不认识的任务类型 ⇒ **400**。"""
+    runner = _make_analytic_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "kind": "没有这个类型"},
+        )
+    assert status == 400, raw
+    assert payload["error"]["code"] == "bad_request"
+
+
+def test_dispatch_with_explicit_executor_and_kind_does_not_fallback(
+    serve, tmp_path: Path
+) -> None:
+    """判据 4：**显式 `executor` + `kind`** ⇒ 用显式的，**不回退**。"""
+    fake = lambda prompt: RouteFakeJobResult(success=False, reason_kind="boom")
+    with serve(
+        FakeM1(),
+        job_worker_factory=lambda executor: fake,
+        job_analytic_factory=lambda executor: fake,
+    ) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={
+                "prompt": "干点活",
+                "executor": "claude:claude-opus-5-5",
+                "kind": "code",
+            },
+        )
+        assert status == 202, raw
+        assert payload["executor"] == "claude:claude-opus-5-5", payload
+        assert payload["kind"] == "code", payload
+        # **等一会儿** ⇒ 确认**没有**回退 job 冒出来。
+        time.sleep(0.5)
+        _list_status, _list_raw, listing = fetch(base, "/api/jobs?limit=20")
+    assert len(listing["items"]) == 1, listing["items"]
+    assert not listing["items"][0].get("fallback_of")
+
+
+def test_dispatch_failure_creates_a_fallback_job(serve, tmp_path: Path) -> None:
+    """判据 3：第一项失败 ⇒ **自动出第二项** job（`fallback_of` 指父）。"""
+    # **假 worker 从注入点进** ⇒ runner 仍由 app 造 ⇒ `job.fallback` 审计接得上。
+    fake = lambda prompt: RouteFakeJobResult(success=False, reason_kind="boom")
+    with serve(
+        FakeM1(),
+        job_worker_factory=lambda executor: fake,
+        job_analytic_factory=lambda executor: fake,
+    ) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "kind": "code"},
+        )
+        assert status == 202, raw
+        parent_id = payload["job_id"]
+        deadline = time.monotonic() + 5.0
+        items: list[dict[str, Any]] = []
+        while time.monotonic() < deadline:
+            _s, _r, listing = fetch(base, "/api/jobs?limit=20")
+            items = listing["items"]
+            if any(item.get("fallback_of") == parent_id for item in items):
+                break
+            time.sleep(0.05)
+    child = next(item for item in items if item.get("fallback_of") == parent_id)
+    assert child["executor"] == "claude:claude-fable-5-2", child
+    assert child["attempt"] == 2, child
+
+
+def test_dispatch_fallback_is_written_to_the_audit_log(serve, tmp_path: Path) -> None:
+    """判据 3：**回退也要审计** ⇒ 流水里有 `job.fallback`。"""
+    fake = lambda prompt: RouteFakeJobResult(success=False, reason_kind="boom")
+    with serve(
+        FakeM1(),
+        job_worker_factory=lambda executor: fake,
+        job_analytic_factory=lambda executor: fake,
+    ) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "kind": "code"},
+        )
+        assert status == 202, raw
+        parent_id = payload["job_id"]
+        deadline = time.monotonic() + 5.0
+        entries: list[dict[str, Any]] = []
+        while time.monotonic() < deadline:
+            _s, _r, log_payload = fetch(base, "/api/audit")
+            entries = log_payload["entries"]
+            # ⚠️ **等两对都写完**（链跑满时有**两次**回退事件，
+            #    每次两行 ⇒ 共 4 行）—— 只等「出现任一行」会读到**半对**。
+            if len([e for e in entries if e["action"] == "job.fallback"]) >= 4:
+                break
+            time.sleep(0.05)
+    fallbacks = [e for e in entries if e["action"] == "job.fallback"]
+    assert fallbacks, entries
+    # **按父 job 挑出那一对**（链跑满时有**两对** ⇒ 不能只拿 `fallbacks[0]`）。
+    pair = [e for e in fallbacks if e["target"].get("fallback_of") == parent_id]
+    assert len(pair) == 2, pair
+    # **成对**（started + ok，同一个 audit_id）⇒ 可对账。
+    assert {e["result"] for e in pair} == {"started", "ok"}, pair
+    assert pair[0]["audit_id"] == pair[1]["audit_id"]
+
+
+def test_dispatch_fallback_stops_after_two_fallbacks(serve, tmp_path: Path) -> None:
+    """判据 3：**最多回退 2 次** ⇒ 总共 3 条 job（**不许无限重试**）。"""
+    fake = lambda prompt: RouteFakeJobResult(success=False, reason_kind="boom")
+    with serve(
+        FakeM1(),
+        job_worker_factory=lambda executor: fake,
+        job_analytic_factory=lambda executor: fake,
+    ) as base:
+        token = _read_token(tmp_path)
+        status, raw, _payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "kind": "code"},
+        )
+        assert status == 202, raw
+        deadline = time.monotonic() + 5.0
+        items: list[dict[str, Any]] = []
+        while time.monotonic() < deadline:
+            _s, _r, listing = fetch(base, "/api/jobs?limit=20")
+            items = listing["items"]
+            if len(items) >= 3:
+                break
+            time.sleep(0.05)
+        time.sleep(0.5)
+        _s, _r, listing = fetch(base, "/api/jobs?limit=20")
+        items = listing["items"]
+    assert len(items) == 3, items
+    assert sorted(item["attempt"] for item in items) == [1, 2, 3], items
+
+
+def test_page_has_task_kind_selector_and_chain_display() -> None:
+    """判据 §2：页面有「任务类型」下拉 + **链路显示**。"""
+    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    assert "dispatch-kind" in text
+    assert "dispatch-chain" in text
+    assert "/api/routing" in text
+    assert "任务类型" in text
+    assert "回退" in text

@@ -40,6 +40,7 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/executors/settings` | **执行器注册表** + 可选项 + 当前解析值（2C） |
 | `GET /api/snapshots` | 快照列表（**只读**；2C） |
 | `GET /api/jobs?limit=20` | **最近派活任务**（**只有 prompt 预览**，没有全文；每条带 `position`；2D） |
+| `GET /api/routing` | **自动路由表**（`kind` ⇒ 链路；**只读**；TASK-060 / T20d） |
 | `GET /api/jobs/{job_id}` | **单个任务详情**（2D） |
 
 ### 写（POST / PUT / DELETE，**一律过 token 闸**）
@@ -51,7 +52,7 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `POST /api/approvals/{card_id}/deny` | 驳回审批 |
 | `POST /api/executors/settings` | 改**默认执行器**（写前快照 + 流水；2C） |
 | `POST /api/rollback` | 回滚到某个快照（**只认 snapshots 里的纯文件名**；2C） |
-| `POST /api/dispatch` | **派活**（`{prompt, executor?}`）⇒ 202 `{job_id, status:"queued", position:N}`（2D；**排队，不 409**；`executor` 可为 `worker:<profile>` 或 `claude:<model>` / `kimi:<model>` / `ollama:<model>`，TASK-058） |
+| `POST /api/dispatch` | **派活**（`{prompt, executor?, kind?}`；`kind` = 任务类型 ⇒ 走自动路由链；TASK-060）⇒ 202 `{job_id, status:"queued", position:N}`（2D；**排队，不 409**；`executor` 可为 `worker:<profile>` 或 `claude:<model>` / `kimi:<model>` / `ollama:<model>`，TASK-058） |
 | `POST /api/jobs/{job_id}/cancel` | **取消排队中的活**（只能取消 `queued`）⇒ 200 / 404 / 409（2D+） |
 | 其它写路由 | **501**（还没做的写接口 —— **不许提前开口子**） |
 
@@ -130,6 +131,16 @@ health 探测再慢也**不挡**列表。
 ⇒ 提交只**入队**（202 + `job_id` + `position`），真正的活在**后台线程**里跑，
 页面用 `GET /api/jobs/{job_id}` 轮询看状态。
 
+## 自动路由 + 失败回退链（TASK-060 / T20d）
+
+* 派活可以带一个**任务类型**（`kind`：`code` / `review` / `long` / `fast` / `default`）
+  ⇒ **路由表写死**在 `v2/console/router.py`（老大 2026-11-11 拍板）。
+* **给了 `executor`** ⇒ 按**显式**执行（`kind` **只做记录**，**不回退**）；
+* **只给 `kind`** ⇒ 用链路的**第一项**，失败/超时**自动入队下一项**
+  （**最多回退 2 次**，总尝试 ≤ **3** ⇒ **不许无限重试**）；
+* **回退也要审计** ⇒ 动作 `job.fallback`（父 job → 子 job、用的哪一项、第几次）；
+* **队列语义不变**（FIFO、上限 20）⇒ **回退 job 排到队尾**。
+
 ## 排队（TASK-057）：为什么**不再 409 busy**
 
 * 老大要连派三条活 ⇒ **前一条跑完前，后两条先排队**（FIFO）
@@ -163,6 +174,7 @@ from v2.console import executors as executors_mod
 from v2.console import executors_adapters as adapters_mod
 from v2.console import jobs as jobs_mod
 from v2.console import registry as registry_mod
+from v2.console import router as router_mod
 from v2.console import schedules as schedules_mod
 from v2.touch import rotation
 
@@ -558,6 +570,15 @@ class ConsoleApp:
     executor_cache: Any = None
     #: 派活执行器（**可注入**；`None` ⇒ 现造一个真的）。
     job_runner: Any = None
+    #: **派活 worker 工厂**（**可注入**；`None` ⇒ 用真 worker）。
+    #:
+    #: **为什么要有这个注入点**（TASK-060）：单测若**自己**造 `JobRunner` 注入
+    #: ⇒ `ConsoleApp._on_job_fallback`（回退审计）**接不上**
+    #: ⇒ `job.fallback` 那条流水**写不出来**。
+    #: ⇒ 让**假 worker 从这里进**、**runner 仍由 app 造** ⇒ 审计钩子照常接上。
+    job_worker_factory: Any = None
+    #: **派活分析型执行器工厂**（**可注入**；`None` ⇒ 用真适配器）。
+    job_analytic_factory: Any = None
 
     def __post_init__(self) -> None:
         #: token 的**进程内缓存**（读一次文件就够 ⇒ 不每次都碰盘）。
@@ -645,12 +666,15 @@ class ConsoleApp:
                 store=jobs_mod.JobStore(
                     Path(self.data_dir) / CONSOLE_DIR / jobs_mod.JOBS_FILENAME
                 ),
-                worker_factory=self._make_job_worker,
-                analytic_factory=self._make_analytic_job_worker,
+                worker_factory=self.job_worker_factory or self._make_job_worker,
+                analytic_factory=(
+                    self.job_analytic_factory or self._make_analytic_job_worker
+                ),
                 profiles_fn=self._worker_profiles,
                 models_fn=self._available_models,
                 default_profile_fn=self._default_worker_profile,
                 on_finish=self._on_job_finished,
+                on_fallback=self._on_job_fallback,
             )
             self._recover_orphan_jobs(self.job_runner)
         return self.job_runner
@@ -741,6 +765,53 @@ class ConsoleApp:
 
         _kind, profile = jobs_mod.parse_executor(executor)
         return worker_mod.make_approval_worker(profile=profile)
+
+    def _on_job_fallback(
+        self, parent: Mapping[str, Any], child: Mapping[str, Any]
+    ) -> None:
+        """**回退入队**时写审计（TASK-060 / T20d）⇒ 动作 `job.fallback`。
+
+        * **成对**（`started` + `ok`，**同一个 `audit_id`**）⇒ 可对账；
+        * 子 job **自己的一对 `dispatch.submit`** 也在这里起头
+          ⇒ 子 job 跑完时 `_on_job_finished` 补终态（**不沿用父的 id**，
+          沿用会串账）；
+        * **只写业务字段**（执行器、第几次、链路）——**不落任何凭据**。
+        """
+        parent_id = str(parent.get("job_id") or "")
+        child_id = str(child.get("job_id") or "")
+        executor = str(child.get("executor") or "")
+        attempt = child.get(jobs_mod.FIELD_ATTEMPT)
+        route = list(child.get(jobs_mod.FIELD_ROUTE) or [])
+
+        write_log = self.get_write_log()
+        # ① `job.fallback` 这一对（**回退这件事本身**的流水）。
+        fallback_id = write_log.append(
+            "job.fallback",
+            actor="console-token",
+            target={"job_id": child_id, "fallback_of": parent_id},
+            after={"executor": executor, "attempt": attempt, "route": route},
+            result=_WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        write_log.append(
+            "job.fallback",
+            actor="console-token",
+            target={"job_id": child_id, "fallback_of": parent_id},
+            after={"executor": executor, "attempt": attempt, "route": route},
+            result=_WRITE_LOG_MODULE.RESULT_OK,
+            entry_id=fallback_id,
+        )
+        # ② 子 job **自己的一对 `dispatch.submit`**（跑完时补终态）。
+        child_entry_id = write_log.append(
+            "dispatch.submit",
+            actor="console-token",
+            target={"job_id": child_id, "executor": executor},
+            after={"kind": child.get(jobs_mod.FIELD_KIND), "attempt": attempt},
+            result=_WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        # 把子 job 的流水 id 写回 job 记录（**跑完时要用它补终态**）。
+        # ⚠️ `child` 是**同一个 dict 对象**（jobs.py 排进队列时用的就是它）
+        # ⇒ 这里改它 ⇒ 队列里那条也带着这个 id。
+        child["audit_id"] = child_entry_id
 
     def _on_job_finished(self, job: Mapping[str, Any]) -> None:
         """一个派活任务跑完 ⇒ **补一条操作流水终态**（与提交那条同一个 `audit_id`）。
@@ -1029,6 +1100,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         if parts == ["jobs"]:
             self._serve_jobs(query)
+            return
+        if parts == ["routing"]:
+            self._serve_routing()
             return
         if len(parts) == 2 and parts[0] == "jobs":
             self._serve_job_detail(urllib.parse.unquote(parts[1]))
@@ -1645,6 +1719,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         prompt = str(prompt) if isinstance(prompt, str) else ""
         raw_executor = payload.get("executor")
         executor = str(raw_executor).strip() if raw_executor is not None else ""
+        # **任务类型**（TASK-060 / T20d）—— 可选：
+        # * 给了 `executor` ⇒ `kind` **只做记录**，**不回退**；
+        # * 只给 `kind` ⇒ 走**路由链路**的第一项，失败**自动回退**。
+        raw_kind = payload.get("kind")
+        kind = str(raw_kind).strip() if raw_kind is not None else ""
 
         action = "dispatch.submit"
         write_log = self.app.get_write_log()
@@ -1661,6 +1740,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             job = runner.submit(
                 prompt,
                 executor or None,
+                kind=kind or None,
                 fields={"audit_id": entry_id},
             )
         except jobs_mod.JobQueueFull as exc:
@@ -1699,6 +1779,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 "executor": job.get("executor"),
                 "model": job.get("model"),
                 "capability": job.get("capability"),
+                # **自动路由字段**（TASK-060）—— 老大看得见「这条活走哪条链路」。
+                "kind": job.get(jobs_mod.FIELD_KIND),
+                "route": job.get(jobs_mod.FIELD_ROUTE),
+                "attempt": job.get(jobs_mod.FIELD_ATTEMPT),
                 "position": job.get("position"),
                 "queue_limit": jobs_mod.MAX_QUEUE,
                 "audit_id": entry_id,
@@ -1727,6 +1811,22 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             )
             return
         self._send_json(200, {"items": items, "count": len(items), "limit": limit})
+
+    def _serve_routing(self) -> None:
+        """`GET /api/routing` —— **自动路由表**（**只读**，TASK-060 / T20d）。
+
+        * 返回 `kind` ⇒ 链路（**第一项优先**，后面的是回退顺序）；
+        * **只读** —— 不改任何状态、不排任何活；
+        * 路由表是**写死的常量** ⇒ 页面拿到的链路与实际跑的链路**永远一致**。
+        """
+        try:
+            payload = router_mod.routing_payload()
+        except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈
+            self._send_coded_error(
+                500, "internal_error", f"取路由表失败：{type(exc).__name__}: {exc}"
+            )
+            return
+        self._send_json(200, payload)
 
     def _serve_job_detail(self, job_id: str) -> None:
         """`GET /api/jobs/{job_id}` —— 单个派活任务详情（**只读**）。"""

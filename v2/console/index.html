@@ -693,6 +693,26 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
   padding-left: 10px;
 }
 
+/* 任务类型的**链路**（TASK-060：选了什么类型 ⇒ 会怎么走，一眼看明白）。 */
+.dispatch__chain {
+  font-size: 14px;
+  color: var(--ink);
+  line-height: 1.8;
+  background: var(--panel-2);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  padding: 9px 12px;
+  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+}
+
+/* 任务类型下拉（TASK-060）。 */
+.dispatch__kind {
+  min-width: 150px;
+  max-width: 200px;
+  font-family: var(--font-ui);
+  font-size: 16.5px;
+}
+
 .jobs {
   display: flex;
   flex-direction: column;
@@ -920,15 +940,20 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
           <b>代码改动走脑侧 TASK 卡</b>，控制台不派改代码的活。
           <b>手派单走脑侧 TASK 卡</b>，控制台不派手。
           提交<b>直接入队</b>，按先来后到<b>排队</b>跑（一次跑一条）——
-          队列上限 <b>20</b> 条，满了才拒（429）。</p>
+          队列上限 <b>20</b> 条，满了才拒（429）。
+          <b>任务类型</b>决定走哪条<b>自动路由链</b>（选完就能看见链路）；
+          失败会自动<b>回退到链路的下一项</b>（最多回退 2 次，总共不超过 3 次尝试）——
+          <b>显式指定模型</b>则<b>不回退</b>。</p>
         <div class="dispatch">
           <textarea class="dispatch__prompt" id="dispatch-prompt"
                     placeholder="一句话说清要做什么"></textarea>
           <div class="dispatch__row">
+            <select class="sel dispatch__kind" id="dispatch-kind"></select>
             <select class="sel dispatch__model" id="dispatch-executor"></select>
             <button class="btn" id="btn-dispatch">提交这条活</button>
             <span class="dispatch__note" id="dispatch-result">—</span>
           </div>
+          <div class="dispatch__chain" id="dispatch-chain">—</div>
           <div class="dispatch__advise" id="dispatch-advise">—</div>
         </div>
 
@@ -1325,6 +1350,75 @@ const ANALYTIC_ADVICE = {
 /** 派活下拉旁的固定说明（TASK-059 · 6 档口径）。 */
 const DISPATCH_NOTE = "分析型（只读）；DeepSeek 档为 deepseek-flash（v4.1-flash 本机不可用，见 note）";
 
+/** 自动路由表（TASK-060）—— 从 `GET /api/routing` 拉（**只读**）。 */
+let routingTable = null;
+
+/** 任务类型下拉里的「按任务类型自动选」那一项的值（**空串**）。 */
+const AUTO_ROUTE_VALUE = "";
+
+/**
+ * 拉自动路由表（TASK-060）⇒ `GET /api/routing`（**只读**，不要 token）。
+ *
+ * * 路由表是**后端写死的常量** ⇒ 页面拿到的链路与实际跑的链路**永远一致**；
+ * * 拉不到 ⇒ `routingTable = null`（页面退回到「没读到路由表」，**不编**）。
+ */
+async function loadRouting() {
+  const res = await getJSON("/api/routing");
+  routingTable = (res.ok && res.payload) ? res.payload : null;
+  renderDispatchKinds();
+  renderDispatchChain();
+}
+
+/**
+ * 填「任务类型」下拉（TASK-060）。
+ *
+ * * 数据源：`/api/routing` 的 `kinds`（**后端写死** ⇒ 5 条规则永远齐）；
+ * * 顺序就是路由表的顺序（**自动（默认）/ 代码 / 审查 / 长文 / 快速**）；
+ * * 拉不到 ⇒ 只有一个「（没读到路由表）」选项（**不编**）。
+ */
+function renderDispatchKinds() {
+  const sel = $("dispatch-kind");
+  const kinds = (routingTable && routingTable.kinds) || [];
+  if (!kinds.length) {
+    sel.innerHTML = '<option value="">（没读到路由表）</option>';
+    sel.disabled = true;
+    return;
+  }
+  sel.disabled = false;
+  sel.innerHTML = kinds.map(function (item) {
+    return '<option value="' + esc(item.kind || "") + '"'
+      + ">" + esc(item.label || item.kind || "") + "</option>";
+  }).join("");
+}
+
+/** 当前选中的任务类型（`""` = 没选）。 */
+function currentDispatchKind() {
+  return $("dispatch-kind").value || "";
+}
+
+/**
+ * 画「这条活会怎么走」（TASK-060）。
+ *
+ * * 形状：`code → Opus 5.5 → Fable 5.2 → Kimi K3.1 Pro`；
+ * * 后面附**回退上限**（最多尝试 N 次）⇒ 老大看得见**不会无限重试**。
+ */
+function renderDispatchChain() {
+  const box = $("dispatch-chain");
+  if (!box) { return; }
+  const kind = currentDispatchKind();
+  const routes = (routingTable && routingTable.routes) || [];
+  const route = routes.find(function (item) { return item.kind === kind; });
+  if (!route) {
+    box.textContent = "—";
+    return;
+  }
+  const labels = (route.steps || []).map(function (step) { return step.label; });
+  const attempts = (routingTable && routingTable.max_attempts) || 3;
+  const fallbacks = (routingTable && routingTable.max_fallbacks) || 2;
+  box.textContent = route.kind + " → " + labels.join(" → ")
+    + " · 最多尝试 " + attempts + " 次（回退 " + fallbacks + " 次）";
+}
+
 /** 当前选中的执行器串 ⇒ `{kind, value}`（kind 为 claude / kimi / deepseek）。 */
 function currentDispatchExecutor() {
   const raw = $("dispatch-executor").value || "";
@@ -1355,7 +1449,12 @@ function renderDispatchExecutors() {
     return;
   }
   sel.disabled = false;
-  sel.innerHTML = list.map(function (item) {
+  // **第一项是「按任务类型自动选」**（TASK-060）——
+  // 选了它 ⇒ **不提交 executor** ⇒ 走任务类型的**自动路由链**（失败会自动回退）；
+  // 显式挑了某一档 ⇒ 提交 `executor` ⇒ **按你指定的跑，不回退**。
+  sel.innerHTML = '<option value="' + AUTO_ROUTE_VALUE + '"'
+    + ' data-kind="" data-note="按任务类型自动选（失败会自动回退）"'
+    + ">按任务类型自动选</option>" + list.map(function (item) {
     const value = String(item.executor || "") + ":" + String(item.model || "");
     return '<option value="' + esc(value) + '"'
       + ' data-kind="' + esc(item.executor || "") + '"'
@@ -1377,7 +1476,8 @@ function renderDispatchModels() {
   const picked = currentDispatchExecutor();
 
   if (!picked.kind) {
-    advise.textContent = DISPATCH_NOTE;
+    advise.textContent = "按任务类型自动选（路由链第一项）—— "
+      + "失败会自动回退到下一项；" + DISPATCH_NOTE;
     return;
   }
   const option = sel.options[sel.selectedIndex];
@@ -1401,16 +1501,22 @@ async function submitDispatch() {
     return;
   }
   const executor = dispatchExecutorValue();
-  if (!executor) {
-    note.textContent = "先选一个模型（6 档里的一个）。";
+  const kind = currentDispatchKind();
+  if (!kind && !executor) {
+    note.textContent = "先选一个任务类型，或显式选一个模型（6 档里的一个）。";
     return;
   }
-  if (!window.confirm("派这条活给 " + executor + "？\n\n"
+  // **谁说了算**（TASK-060）：
+  // * 选了模型 ⇒ 显式执行（**不回退**）；
+  // * 没选模型 ⇒ 走**任务类型的路由链**（失败**自动回退**）。
+  const who = executor || (kind + " 路由链");
+  if (!window.confirm("派这条活给 " + who + "？\n\n"
     + prompt)) {
     return;
   }
   const body = { prompt: prompt };
-  body.executor = executor;
+  if (kind) { body.kind = kind; }
+  if (executor) { body.executor = executor; }
   $("btn-dispatch").disabled = true;
   const res = await postJSON("/api/dispatch", body);
   $("btn-dispatch").disabled = false;
@@ -1467,6 +1573,12 @@ async function loadJobs() {
       + '<span class="job__exec">' + esc(job.executor || "—") + "</span>"
       + ((job.model && job.model !== job.executor)
         ? '<span class="job__exec">模型 ' + esc(job.model) + "</span>" : "")
+      + ((job.kind)
+        ? '<span class="job__exec">类型 ' + esc(job.kind) + "</span>" : "")
+      + ((Number(job.attempt || 1) > 1)
+        ? '<span class="job__exec">第 ' + esc(job.attempt) + " 次</span>" : "")
+      + ((job.fallback_of)
+        ? '<span class="job__exec">回退自 ' + esc(job.fallback_of) + "</span>" : "")
       + "</div>"
       + '<div class="job__meta">'
       + "<span>建 " + esc(shortTime(job.created_at)) + "</span>"
@@ -1997,6 +2109,7 @@ async function refreshCurrent() {
     await loadApprovals();
     await refreshExecutorSettings();
     renderDispatchExecutors();
+    await loadRouting();
     await loadJobs();
     return;
   }
@@ -2024,6 +2137,8 @@ function setAuto(on) {
 $("btn-refresh").addEventListener("click", function () { refreshCurrent(); });
 $("btn-dispatch").addEventListener("click", function () { submitDispatch(); });
 $("dispatch-executor").addEventListener("change", function () { renderDispatchModels(); });
+// **任务类型**（TASK-060）—— 换类型 ⇒ 立刻显示**将走的链路**。
+$("dispatch-kind").addEventListener("change", function () { renderDispatchChain(); });
 
 // **取消排队中的活**（TASK-057）—— 用事件委托（列表每次重绘 ⇒ 不逐个绑按钮）。
 $("jobs").addEventListener("click", function (event) {

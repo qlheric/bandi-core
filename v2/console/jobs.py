@@ -1,4 +1,5 @@
-"""控制台的**派活任务**（TASK-056 / T19c · Phase 2D；TASK-057 / T20a · 排队）。
+"""控制台的**派活任务**（TASK-056 / T19c · Phase 2D；TASK-057 / T20a · 排队；
+TASK-060 / T20d · 自动路由 + 失败回退链）。
 
 ## 这一层负责什么
 
@@ -19,6 +20,16 @@
   干活在**后台线程**里（`threading.Thread` + 一个 FIFO 队列）。
 * **手派单不走这里** —— `hand:*` 一律 400 并说明「手派单走脑侧 TASK 卡」
   （手（Claude Code）由大脑派单，见 `.handoff/inbox/TASK-xxx.md`）。
+* **自动路由 + 失败回退链（TASK-060 / T20d）** ——
+  派活可以带一个**任务类型**（`kind`：`code` / `review` / `long` / `fast` / `default`），
+  **路由表写死**在 `v2/console/router.py`（老大 2026-11-11 拍板）。
+  * **给了 `executor`** ⇒ 按**显式**执行（`kind` **只做记录**，**不回退**）；
+  * **只给 `kind`** ⇒ 用链路的**第一项**（其余是**回退顺序**）；
+  * **失败 / 超时**且这条活**来自 kind** ⇒ **自动入队下一项**
+    （**最多回退 2 次**，总尝试 ≤ **3** ⇒ **不许无限重试**），
+    新 job 记 `fallback_of`（父 job 的 id）/ `attempt` / `route`；
+  * **回退也要审计**（动作 `job.fallback`，写在 `audit.jsonl`）；
+  * **队列语义不变**（FIFO、上限 20）⇒ **回退 job 排到队尾**。
 * **分析型执行器（TASK-058 / T20b；TASK-059 / T20c 收敛）** ——
   `claude:<model>` / `kimi:<model>` / `deepseek:<model>`
   **只分析、不改文件**（`capability = "advisory"`）；
@@ -50,6 +61,19 @@
   ⇒ 排在最前面的那条**永远是第 1 位**（老大看着不别扭）。
 * 位次会**随队列前进而变化**（前面跑完了，你的位次就往前挪）—— 这是活队列的常态。
 
+## 任务类型（`kind`）与**路由链**的口径 —— **别混**
+
+| 情况 | 用的执行器 | 失败会不会回退 |
+|---|---|---|
+| 只给 `executor` | 就是它 | **不会**（没有链路 ⇒ 无下一项） |
+| 只给 `kind` | 链路的**第一项** | **会**（下一项自动入队，最多 2 次） |
+| `executor` **和** `kind` 都给 | **显式的那个**（`kind` 只做记录） | **不会** |
+| **两个都不给** | 注册表里的默认 worker profile（**TASK-057 的老口径，不变**） | **不会** |
+
+* `kind=default` **显式给了** ⇒ 链路是 `deepseek:deepseek-flash`（路由表口径）；
+  **两个都不给** ⇒ 仍是**默认 worker profile**（**不是** deepseek）
+  —— 这一条是**故意保留**的老口径（派活默认走 worker 链路）。
+
 ## 命名纪律
 
 本模块**不碰** M1 的账链、**不判幂等**、**不算预算**
@@ -72,6 +96,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from v2.console import router as router_mod
 from v2.touch import rotation
 
 #: 本模块的日志器（**不打印任何凭据**）。
@@ -156,6 +181,16 @@ CAPABILITY_WORKER = "worker"
 HAND_REJECTION = (
     "手派单走脑侧 TASK 卡（.handoff/inbox/TASK-xxx.md）—— 控制台只派 worker，不派手。"
 )
+
+# ── 自动路由字段（TASK-060 / T20d）────────────────────────────────
+#: job 记录里的**任务类型**字段名（`code` / `review` / `long` / `fast` / `default`）。
+FIELD_KIND = "kind"
+#: job 记录里的**路由链**字段名（执行器串的序列，**第一项优先**）。
+FIELD_ROUTE = "route"
+#: job 记录里的**第几次尝试**字段名（**1 起**）。
+FIELD_ATTEMPT = "attempt"
+#: job 记录里的**父 job id**字段名（**空串 / None** ⇒ 不是回退出来的）。
+FIELD_FALLBACK_OF = "fallback_of"
 
 # ── 超时与列表 ────────────────────────────────────────────────────
 #: worker 自带的超时是 300 秒；任务超过这个数还没完 ⇒ 判 `timeout`。
@@ -450,13 +485,24 @@ class JobRunner:
     * 内存标志位（`self._running_job_id`）只留一个用途：**取消时**判断
       「队头是不是正在跑」。
 
+    ## 自动路由 + 回退（TASK-060 / T20d）
+
+    * 提交时可以带一个**任务类型**（`kind`）⇒ 路由表（`v2/console/router.py`）
+      给出**链路**（第一项优先，其余是回退顺序）；
+    * **只给 `kind`** ⇒ 这条活**来自链路** ⇒ 失败/超时**自动入队下一项**
+      （`fallback_of` 记父 job、`attempt` 记第几次、`route` 记链路）；
+    * **给了 `executor`** ⇒ 链路**只有一项** ⇒ **没有下一项 ⇒ 不会回退**；
+    * **回退 job 排到队尾**（队列语义不变：FIFO、上限 20）。
+
     ## 依赖都从这里进（⇒ 单测可以注入假 worker，不真跑 dsh）
 
     * `worker_factory` —— `(executor 串) ⇒ 跑一条 prompt 的函数`；
     * `analytic_factory` —— 分析型执行器的同一个形状（**只分析，不改文件**）；
     * `profiles_fn` —— 当前可用的 worker profile 名单；
     * `default_profile_fn` —— 注册表里的默认 worker profile；
-    * `on_finish` —— 一个 job 跑完后的回调（server 用它记流水终态）。
+    * `on_finish` —— 一个 job 跑完后的回调（server 用它记流水终态）；
+    * `on_fallback` —— **回退入队**时的回调（server 用它写 `job.fallback` 审计
+      + 给子 job 发一对新的流水 id）。
     """
 
     def __init__(
@@ -469,6 +515,7 @@ class JobRunner:
         models_fn: Callable[[], Mapping[str, list[str]]] | None = None,
         default_profile_fn: Callable[[], str] | None = None,
         on_finish: Callable[[Mapping[str, Any]], None] | None = None,
+        on_fallback: Callable[[Mapping[str, Any], dict[str, Any]], None] | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_queue: int = MAX_QUEUE,
     ) -> None:
@@ -479,6 +526,7 @@ class JobRunner:
         self._models_fn = models_fn
         self._default_profile_fn = default_profile_fn
         self._on_finish = on_finish
+        self._on_fallback = on_fallback
         self.timeout_s = float(timeout_s)
         #: 队列上限（**含正在跑的那条**）。
         self.max_queue = max(1, int(max_queue))
@@ -552,6 +600,51 @@ class JobRunner:
             str(executor), allowed_profiles=allowed, allowed_models=models
         )
 
+    # ── 路由（TASK-060 / T20d）──────────────────────────────────────
+
+    @staticmethod
+    def normalize_kind(kind: Any) -> str:
+        """把任务类型**规整**成路由表里的名字（**空 ⇒ 空串**）。"""
+        return router_mod.normalize_kind(kind)
+
+    def chain_for(self, kind: Any) -> tuple[str, ...]:
+        """这个任务类型的**链路**（执行器串序列；**查不到 ⇒ 空元组**）。"""
+        return router_mod.chain_of(kind)
+
+    def _plan_route(
+        self, executor: str | None, kind: str | None
+    ) -> tuple[str, str, list[str]]:
+        """算出「这条活走哪条链路」⇒ `(执行器串, 任务类型, 链路)`。
+
+        * **给了 `executor`** ⇒ 链路**只有它自己**（⇒ **不会回退**）；
+          `kind` **只做记录**；
+        * **只给 `kind`** ⇒ 链路 = 路由表里那条（**第一项优先**）；
+        * **两个都不给** ⇒ 老口径：注册表里的默认 worker profile（**链路也只一项**）。
+
+        :raises JobInvalid: `kind` 不在路由表里 / 链路的执行器不合法。
+        """
+        kind_name = router_mod.normalize_kind(kind)
+        if kind_name and kind_name not in router_mod.KINDS:
+            raise JobInvalid(
+                f"不认识的任务类型：{kind!r}"
+                f"（可选：{'、'.join(router_mod.KINDS)}）。"
+            )
+
+        explicit = str(executor or "").strip()
+        if explicit:
+            kind_id, profile = self.resolve_executor(explicit)
+            return f"{kind_id}:{profile}", kind_name, [f"{kind_id}:{profile}"]
+
+        if kind_name:
+            chain = list(router_mod.chain_of(kind_name))
+            if not chain:
+                raise JobInvalid(f"任务类型 {kind_name!r} 没有路由链路。")
+            kind_id, profile = self.resolve_executor(chain[0])
+            return f"{kind_id}:{profile}", kind_name, chain
+
+        kind_id, profile = self.resolve_executor(None)
+        return f"{kind_id}:{profile}", kind_name, [f"{kind_id}:{profile}"]
+
     # ── 提交 ────────────────────────────────────────────────────────
 
     def submit(
@@ -559,11 +652,15 @@ class JobRunner:
         prompt: str,
         executor: str | None = None,
         *,
+        kind: str | None = None,
         fields: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """提交一条活 ⇒ 返回**入队后**的任务记录（`status="queued"`）。
 
-        :raises JobInvalid: prompt 越界 / 执行器不合法。
+        :param executor: 显式执行器串（**给了就按它执行，不回退**）；
+        :param kind: 任务类型（`code` / `review` / `long` / `fast` / `default`）——
+            **只给 kind** ⇒ 走路由链路的**第一项**，失败**自动回退**；
+        :raises JobInvalid: prompt 越界 / 执行器不合法 / 任务类型不认识。
         :raises JobQueueFull: 队列满了（上限 `max_queue` 条，**含正在跑的那条**）。
         """
         text = str(prompt or "")
@@ -574,19 +671,22 @@ class JobRunner:
                 f"prompt 超长（{len(text)} 字）—— 上限 {PROMPT_MAX_LEN} 字。"
             )
 
-        kind, profile = self.resolve_executor(executor)
+        executor_id, kind_name, route = self._plan_route(executor, kind)
+        kind_id, profile = parse_executor(
+            executor_id, allowed_models=self.models()
+        )
 
         job: dict[str, Any] = {
             "job_id": uuid.uuid4().hex[:12],
             "created_at": now_iso(),
             "started_at": None,
             "finished_at": None,
-            "executor": f"{kind}:{profile}",
+            "executor": executor_id,
             # **实际用的模型**（分析型执行器 ⇒ 就是模型名；worker ⇒ 空）。
-            "model": profile if kind in ANALYTIC_EXECUTORS else "",
+            "model": profile if kind_id in ANALYTIC_EXECUTORS else "",
             # **能力口径**：分析型 = advisory（只分析）；worker = worker。
             "capability": (
-                CAPABILITY_ADVISORY if kind in ANALYTIC_EXECUTORS else CAPABILITY_WORKER
+                CAPABILITY_ADVISORY if kind_id in ANALYTIC_EXECUTORS else CAPABILITY_WORKER
             ),
             "prompt_sha256": prompt_sha256(text),
             "prompt_preview": prompt_preview(text),
@@ -595,6 +695,15 @@ class JobRunner:
             "error": None,
             "duration_ms": None,
             "result_summary": "",
+            # ── 自动路由字段（TASK-060）───────────────────────────────
+            # `kind` —— 任务类型（**没给 ⇒ 空串**）。
+            FIELD_KIND: kind_name,
+            # `route` —— 链路（**第一项优先**；显式执行器 ⇒ **只有一项**）。
+            FIELD_ROUTE: list(route),
+            # `attempt` —— **第几次尝试**（1 起）。
+            FIELD_ATTEMPT: 1,
+            # `fallback_of` —— 父 job 的 id（**空串** ⇒ 不是回退出来的）。
+            FIELD_FALLBACK_OF: "",
         }
         # `fields` 里可以带额外字段（如流水里的 `audit_id`）。
         for key, value in dict(fields or {}).items():
@@ -723,7 +832,8 @@ class JobRunner:
 
         * 跑之前先记一条 `running`；
         * 跑完记一条终态（`ok` / `failed` / `timeout`）；
-        * **成败只看 worker 自述**（R6）—— 不拿退出码判成败。
+        * **成败只看 worker 自述**（R6）—— 不拿退出码判成败；
+        * **失败 / 超时 ⇒ 试一次自动回退**（TASK-060）。
         """
         job = dict(payload.get("job") or {})
         prompt = str(payload.get("prompt") or "")
@@ -774,6 +884,107 @@ class JobRunner:
                 self._on_finish(dict(job))
             except Exception as exc:  # noqa: BLE001 - 回调炸了不许改 job 的结论
                 LOGGER.warning("job 终态回调失败：%s", exc)
+
+        # ── 失败 / 超时 ⇒ **自动回退**（TASK-060 / T20d）────────────
+        if status in (STATUS_FAILED, STATUS_TIMEOUT):
+            self._maybe_fallback(job, prompt)
+
+    # ── 自动回退（TASK-060 / T20d）─────────────────────────────────
+
+    def _maybe_fallback(self, job: Mapping[str, Any], prompt: str) -> None:
+        """这条活失败 / 超时 ⇒ **把链路的下一项排进队**（**最多 2 次**）。
+
+        * 链路**只有一项**（显式执行器 / 默认 worker）⇒ **没有下一项**
+          ⇒ **不回退**（老大显式指定的执行器不该被悄悄换掉）；
+        * `attempt` 已经到上限（`router.MAX_ATTEMPTS`）⇒ **不再回退**
+          ⇒ **不许无限重试**；
+        * 下一项**执行器不合法**（白名单外）⇒ **不回退**（只记 warning）。
+        """
+        route = [str(item) for item in (job.get(FIELD_ROUTE) or [])]
+        attempt = int(job.get(FIELD_ATTEMPT) or 1)
+        if not route:
+            return
+        if attempt >= router_mod.MAX_ATTEMPTS:
+            LOGGER.warning(
+                "job %s 已尝试 %s 次，不再回退（上限 %s 次）",
+                job.get("job_id"),
+                attempt,
+                router_mod.MAX_ATTEMPTS,
+            )
+            return
+        # `attempt` 是 1 起的 ⇒ 下一项的下标就是 `attempt`。
+        next_index = attempt
+        if next_index >= len(route):
+            return
+        next_executor = route[next_index]
+        try:
+            self.resolve_executor(next_executor)
+        except JobInvalid as exc:
+            LOGGER.warning("回退项 %s 不可用（不回退）：%s", next_executor, exc)
+            return
+        self._enqueue_fallback(job, prompt, next_executor, next_index + 1)
+
+    def _enqueue_fallback(
+        self,
+        parent: Mapping[str, Any],
+        prompt: str,
+        next_executor: str,
+        next_attempt: int,
+    ) -> dict[str, Any] | None:
+        """把链路的**下一项**排进队尾 ⇒ 返回新 job（**排不上 ⇒ `None`**）。
+
+        * 新 job 有**新的 `job_id`**，`fallback_of` 指向**父 job**；
+        * `attempt` 记**第几次**（父的 +1），`route` 沿用父的**同一条链路**；
+        * **排到队尾**（队列语义不变：FIFO）；
+        * **队列上限照旧**（父 job 马上出队 ⇒ 允许它占的那个位置）；
+        * **回退也要审计** ⇒ 交给 `on_fallback` 回调（server 写 `job.fallback`）。
+        """
+        kind_id, profile = parse_executor(
+            next_executor, allowed_models=self.models()
+        )
+        child: dict[str, Any] = dict(parent)
+        child["job_id"] = uuid.uuid4().hex[:12]
+        child["created_at"] = now_iso()
+        child["started_at"] = None
+        child["finished_at"] = None
+        child["executor"] = next_executor
+        child["model"] = profile if kind_id in ANALYTIC_EXECUTORS else ""
+        child["capability"] = (
+            CAPABILITY_ADVISORY if kind_id in ANALYTIC_EXECUTORS else CAPABILITY_WORKER
+        )
+        child["status"] = STATUS_QUEUED
+        child["exit"] = None
+        child["error"] = None
+        child["duration_ms"] = None
+        child["result_summary"] = ""
+        child["position"] = 0
+        child[FIELD_ATTEMPT] = int(next_attempt)
+        child[FIELD_FALLBACK_OF] = str(parent.get("job_id") or "")
+        # **子 job 自己的一对流水 id**（不能沿用父的 ⇒ 那会串账）。
+        child["audit_id"] = ""
+
+        # ── 回调先行（server 用它写 `job.fallback` 审计 + 派流水 id）──
+        if self._on_fallback is not None:
+            try:
+                self._on_fallback(dict(parent), child)
+            except Exception as exc:  # noqa: BLE001 - 回调炸了不许拦掉回退
+                LOGGER.warning("回退回调失败（继续回退）：%s", exc)
+
+        with self._lock:
+            # **父 job 还在队里（队头）** ⇒ 它马上出队
+            # ⇒ 允许队列再多占它那个位置（上限口径不变）。
+            if len(self._pending) > self.max_queue:
+                LOGGER.warning(
+                    "回退没排上（队列满了）：job %s 的下一项 %s",
+                    parent.get("job_id"),
+                    next_executor,
+                )
+                return None
+            child["position"] = len(self._pending) + 1
+            self.store.append(child)
+            self._pending.append({"job": child, "prompt": prompt})
+            self._ensure_worker_locked()
+        return dict(child)
 
     def _make_worker(self, executor: str) -> Callable[[str], Any]:
         """造一个「跑一条 prompt」的函数（**依赖从外面进** ⇒ 单测可注入）。
@@ -934,6 +1145,10 @@ __all__ = [
     "DEFAULT_TIMEOUT_S",
     "EXECUTOR_HAND",
     "EXECUTOR_WORKER",
+    "FIELD_ATTEMPT",
+    "FIELD_FALLBACK_OF",
+    "FIELD_KIND",
+    "FIELD_ROUTE",
     "HAND_REJECTION",
     "JOBS_FILENAME",
     "KEEP_DAYS",

@@ -53,6 +53,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from v2.console import jobs as jobs_mod  # noqa: E402
+from v2.console import router as router_mod  # noqa: E402
 
 
 # ══════════════════════════ 假 worker ══════════════════════════
@@ -741,3 +742,329 @@ def test_on_finish_callback_receives_final_job(tmp_path: Path) -> None:
     assert seen, "回调没被调"
     assert seen[0]["status"] == jobs_mod.STATUS_OK
     assert seen[0]["job_id"] == job["job_id"]
+
+
+# ══════════════════════════ T20d：自动路由 + 失败回退链 ══════════════════════════
+#
+# ## 用例清单（TASK-060 / T20d 判据 §4.3 / §4.4）
+# #
+# | # | 用例 | 覆盖判据 |
+# |---|------|---------|
+# | 1 | 只给 `kind` ⇒ 用链路**第一项** | 判据 1 |
+# | 2 | 只给 `kind` ⇒ job 记 `kind` / `route` / `attempt=1` | 判据 1 |
+# | 3 | 第一项失败 ⇒ **自动出第二项** job（`fallback_of` 指父） | 判据 3 |
+# | 4 | 回退 job 的 `attempt` = 2、`executor` = 链路第二项 | 判据 3 |
+# | 5 | **最多回退 2 次**（第三次失败 ⇒ 不再回退） | 判据 3 |
+# | 6 | 成功 ⇒ **不回退** | 判据 3 |
+# | 7 | 显式 `executor` ⇒ **不回退** | 判据 4 |
+# | 8 | 显式 `executor` + `kind` ⇒ 用显式的，**仍不回退** | 判据 4 |
+# | 9 | `kind` 不认识 ⇒ **JobInvalid**（⇒ 400） | 判据 1 |
+# | 10 | 回退 job 走**同一条 prompt**（sha256 对得上） | 判据 3 |
+# | 11 | `on_fallback` 回调被调用（带父 job 与子 job） | 判据 3（审计） |
+# | 12 | 什么都不给 ⇒ 仍是**默认 worker profile**（老口径不变） | 口径 |
+# | 13 | 显式 `kind=default` ⇒ 走 `deepseek:deepseek-flash` | 判据 1 |
+# | 14 | 回退 job **排到队尾**（FIFO 不变） | 队列语义 |
+# | 15 | 队列上限（20）**照旧**管着回退 job | 队列语义 |
+#
+# ## 测试纪律
+#
+# * **不真跑 dsh / 任何 CLI** —— 全部用**假 worker**（`analytic_factory` 注入）。
+
+
+class RouteFakeWorkerResult:
+    """假 worker 结果（T20d 用；**形状与 `WorkerResult` 一致**）。"""
+
+    def __init__(
+        self,
+        *,
+        success: bool = True,
+        reason_kind: str = "completed",
+        text: str = "干完了。",
+    ) -> None:
+        self.success = success
+        self.reason_kind = reason_kind
+        self.text = text
+
+
+def make_route_runner(
+    tmp_path: Path,
+    *,
+    worker: Any = None,
+    models: dict[str, list[str]] | None = None,
+    on_fallback: Any = None,
+    timeout_s: float = 360.0,
+) -> jobs_mod.JobRunner:
+    """造一个派活执行器（T20d 用；**假 worker** ⇒ 不真跑 dsh / 不真跑 CLI）。
+
+    * `worker` —— 假 worker 函数（`prompt ⇒ 结果`）；
+    * `models` —— 模型白名单（**缺省用精选 6 档** ⇒ 路由链能过闸）。
+    """
+    from v2.console import registry as registry_mod
+
+    allowed = models if models is not None else registry_mod.list_available_models()
+
+    def _default_worker(prompt: str) -> Any:
+        return RouteFakeWorkerResult(success=True, text="干完了")
+
+    def _factory(executor: str) -> Any:
+        if worker is None:
+            return _default_worker
+        return worker
+
+    return jobs_mod.JobRunner(
+        store=jobs_mod.JobStore(tmp_path / "console" / "jobs.jsonl"),
+        worker_factory=_factory,
+        analytic_factory=_factory,
+        models_fn=lambda: dict(allowed),
+        profiles_fn=lambda: ["headless"],
+        default_profile_fn=lambda: "headless",
+        on_fallback=on_fallback,
+        timeout_s=timeout_s,
+    )
+
+
+def wait_for_route_status(
+    runner: jobs_mod.JobRunner,
+    job_id: str,
+    wanted: set[str],
+    *,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """等一个 job 变成某个状态（T20d 用；**等不到就失败**）。"""
+    deadline = time.monotonic() + timeout_s
+    last: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        job = runner.get(job_id)
+        if job is not None:
+            last = job
+            if str(job.get("status")) in wanted:
+                return job
+        time.sleep(0.02)
+    raise AssertionError(
+        f"job {job_id} 在 {timeout_s} 秒内没进 {wanted}（最后状态：{last.get('status')!r}）"
+    )
+
+
+def wait_for_route_count(
+    runner: jobs_mod.JobRunner,
+    wanted: int,
+    *,
+    timeout_s: float = 5.0,
+) -> list[dict[str, Any]]:
+    """等流水里出现**至少 `wanted` 条** job（T20d 用；**等不到就失败**）。"""
+    deadline = time.monotonic() + timeout_s
+    items: list[dict[str, Any]] = []
+    while time.monotonic() < deadline:
+        items = runner.list(limit=50)
+        if len(items) >= wanted:
+            return items
+        time.sleep(0.02)
+    raise AssertionError(f"{timeout_s} 秒内只有 {len(items)} 条 job（期望 {wanted} 条）")
+
+
+def test_kind_only_uses_first_step_of_the_chain(tmp_path: Path) -> None:
+    """判据 1：只给 `kind=fast` ⇒ 用**链路第一项** `deepseek:deepseek-flash`。"""
+    runner = make_route_runner(tmp_path)
+    job = runner.submit("干点活", kind="fast")
+    assert job["executor"] == "deepseek:deepseek-flash"
+    assert job["model"] == "deepseek-flash"
+
+
+def test_kind_only_records_kind_route_and_attempt(tmp_path: Path) -> None:
+    """判据 1：job 记 `kind` / `route` / `attempt=1`（**老大看得见**）。"""
+    runner = make_route_runner(tmp_path)
+    job = runner.submit("干点活", kind="code")
+    assert job[jobs_mod.FIELD_KIND] == "code"
+    assert job[jobs_mod.FIELD_ROUTE] == list(router_mod.chain_of("code"))
+    assert job[jobs_mod.FIELD_ATTEMPT] == 1
+    assert job[jobs_mod.FIELD_FALLBACK_OF] == ""
+
+
+def test_unknown_kind_is_rejected(tmp_path: Path) -> None:
+    """判据 1：不认识的任务类型 ⇒ **JobInvalid**（⇒ 400）。"""
+    runner = make_route_runner(tmp_path)
+    with pytest.raises(jobs_mod.JobInvalid):
+        runner.submit("干点活", kind="没有这个类型")
+
+
+def test_explicit_default_kind_uses_deepseek(tmp_path: Path) -> None:
+    """判据 1：**显式** `kind=default` ⇒ 走 `deepseek:deepseek-flash`。
+
+    * 注意与「什么都不给」的区别（那是默认 worker profile —— 见下条）。
+    """
+    runner = make_route_runner(tmp_path)
+    job = runner.submit("干点活", kind="default")
+    assert job["executor"] == "deepseek:deepseek-flash"
+
+
+def test_neither_executor_nor_kind_keeps_the_old_worker_default(tmp_path: Path) -> None:
+    """**老口径不变**：什么都不给 ⇒ 注册表里的**默认 worker profile**。"""
+    runner = make_route_runner(tmp_path)
+    job = runner.submit("干点活")
+    assert job["executor"] == "worker:headless"
+    assert job[jobs_mod.FIELD_KIND] == ""
+
+
+def test_failure_produces_a_second_job_pointing_at_the_parent(tmp_path: Path) -> None:
+    """判据 3：第一项失败 ⇒ **自动出第二项** job（`fallback_of` 指父）。"""
+    runner = make_route_runner(
+        tmp_path,
+        worker=lambda prompt: RouteFakeWorkerResult(success=False, reason_kind="boom"),
+    )
+    first = runner.submit("干点活", kind="code")
+    wait_for_route_status(runner, first["job_id"], {jobs_mod.STATUS_FAILED})
+
+    items = wait_for_route_count(runner, 2)
+    # **按 `fallback_of` 找子 job**（列表是「新的在前」⇒ 第一个未必是它）。
+    child = next(
+        item
+        for item in items
+        if item.get(jobs_mod.FIELD_FALLBACK_OF) == first["job_id"]
+    )
+    assert child["job_id"] != first["job_id"]
+    assert child[jobs_mod.FIELD_ATTEMPT] == 2
+    assert child["executor"] == "claude:claude-fable-5-2"
+
+
+def test_fallback_job_carries_the_same_prompt(tmp_path: Path) -> None:
+    """判据 3：回退 job 走**同一条 prompt**（sha256 对得上）。"""
+    runner = make_route_runner(
+        tmp_path,
+        worker=lambda prompt: RouteFakeWorkerResult(success=False, reason_kind="boom"),
+    )
+    first = runner.submit("干点活", kind="code")
+    wait_for_route_status(runner, first["job_id"], {jobs_mod.STATUS_FAILED})
+    items = wait_for_route_count(runner, 2)
+    child = next(
+        item
+        for item in items
+        if item.get(jobs_mod.FIELD_FALLBACK_OF) == first["job_id"]
+    )
+    assert child["prompt_sha256"] == first["prompt_sha256"]
+    assert child["prompt_preview"] == first["prompt_preview"]
+
+
+def test_fallback_stops_after_two_fallbacks(tmp_path: Path) -> None:
+    """判据 3：**最多回退 2 次** ⇒ 总共 3 条 job（**不许无限重试**）。"""
+    runner = make_route_runner(
+        tmp_path,
+        worker=lambda prompt: RouteFakeWorkerResult(success=False, reason_kind="boom"),
+    )
+    first = runner.submit("干点活", kind="code")
+    wait_for_route_status(runner, first["job_id"], {jobs_mod.STATUS_FAILED})
+    items = wait_for_route_count(runner, 3)
+    # **等一会儿** ⇒ 确认**没有**第四条冒出来。
+    time.sleep(0.3)
+    assert len(runner.list(limit=50)) == 3, runner.list(limit=50)
+    attempts = sorted(item[jobs_mod.FIELD_ATTEMPT] for item in items)
+    assert attempts == [1, 2, 3], attempts
+
+
+def test_success_does_not_fallback(tmp_path: Path) -> None:
+    """判据 3：成功 ⇒ **不回退**（只有一条 job）。"""
+    runner = make_route_runner(tmp_path)
+    first = runner.submit("干点活", kind="code")
+    wait_for_route_status(runner, first["job_id"], {jobs_mod.STATUS_OK})
+    time.sleep(0.2)
+    assert len(runner.list(limit=50)) == 1
+
+
+def test_on_fallback_callback_receives_parent_and_child(tmp_path: Path) -> None:
+    """判据 3（审计）：`on_fallback` 被调用（带父 job 与子 job）。"""
+    seen: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    runner = make_route_runner(
+        tmp_path,
+        worker=lambda prompt: RouteFakeWorkerResult(success=False, reason_kind="boom"),
+        on_fallback=lambda parent, child: seen.append((dict(parent), dict(child))),
+    )
+    first = runner.submit("干点活", kind="code")
+    wait_for_route_status(runner, first["job_id"], {jobs_mod.STATUS_FAILED})
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not seen:
+        time.sleep(0.02)
+    assert seen, "on_fallback 没被调用"
+    parent, child = seen[0]
+    assert parent["job_id"] == first["job_id"]
+    assert child[jobs_mod.FIELD_FALLBACK_OF] == first["job_id"]
+    assert child["executor"] == "claude:claude-fable-5-2"
+
+
+def test_explicit_executor_does_not_fallback(tmp_path: Path) -> None:
+    """判据 4：显式 `executor` ⇒ **不回退**（老大指定的不许被悄悄换掉）。"""
+    runner = make_route_runner(
+        tmp_path,
+        worker=lambda prompt: RouteFakeWorkerResult(success=False, reason_kind="boom"),
+    )
+    job = runner.submit("干点活", "claude:claude-opus-5-5")
+    wait_for_route_status(runner, job["job_id"], {jobs_mod.STATUS_FAILED})
+    time.sleep(0.3)
+    assert len(runner.list(limit=50)) == 1
+    assert runner.list(limit=50)[0][jobs_mod.FIELD_ROUTE] == ["claude:claude-opus-5-5"]
+
+
+def test_explicit_executor_with_kind_still_does_not_fallback(tmp_path: Path) -> None:
+    """判据 4：**显式 `executor` + `kind`** ⇒ 用显式的，**仍不回退**。"""
+    runner = make_route_runner(
+        tmp_path,
+        worker=lambda prompt: RouteFakeWorkerResult(success=False, reason_kind="boom"),
+    )
+    job = runner.submit("干点活", "claude:gpt-6-astra", kind="code")
+    assert job["executor"] == "claude:gpt-6-astra"
+    assert job[jobs_mod.FIELD_KIND] == "code"
+    wait_for_route_status(runner, job["job_id"], {jobs_mod.STATUS_FAILED})
+    time.sleep(0.3)
+    assert len(runner.list(limit=50)) == 1
+
+
+def test_explicit_executor_with_kind_records_the_kind(tmp_path: Path) -> None:
+    """判据 4：`kind` 在显式执行时**只做记录**（不改执行器）。"""
+    runner = make_route_runner(tmp_path)
+    job = runner.submit("干点活", "deepseek:deepseek-flash", kind="fast")
+    assert job["executor"] == "deepseek:deepseek-flash"
+    assert job[jobs_mod.FIELD_KIND] == "fast"
+    assert job[jobs_mod.FIELD_ROUTE] == ["deepseek:deepseek-flash"]
+
+
+def test_fallback_job_is_queued_at_the_tail(tmp_path: Path) -> None:
+    """**队列语义不变**（FIFO）：回退 job **排到队尾**（不是插队）。"""
+    gate = threading.Event()
+    calls: list[str] = []
+
+    def _worker(prompt: str) -> Any:
+        calls.append(prompt)
+        if len(calls) == 1:
+            # 第一条卡住 ⇒ 后面的排队
+            gate.wait(2.0)
+            return RouteFakeWorkerResult(success=False, reason_kind="boom")
+        return RouteFakeWorkerResult(success=True, text="干完了")
+
+    runner = make_route_runner(tmp_path, worker=_worker)
+    first = runner.submit("第一条", kind="code")
+    second = runner.submit("第二条", kind="code")
+    wait_for_route_status(runner, first["job_id"], {jobs_mod.STATUS_FAILED})
+    items = wait_for_route_count(runner, 3)
+    fallback = next(item for item in items if item[jobs_mod.FIELD_FALLBACK_OF])
+    # 回退 job 在**最后入队** ⇒ 流水里**晚于**第二条。
+    order = [item["job_id"] for item in reversed(items)]
+    assert order.index(fallback["job_id"]) > order.index(second["job_id"]), order
+    gate.set()
+
+
+def test_queue_limit_still_applies_to_fallback_jobs(tmp_path: Path) -> None:
+    """**队列上限不变**（20 条）—— 回退 job 也占队列位置。
+
+    * **卡住 worker**（`gate`）⇒ 队列真的堵住 ⇒ 第 21 条被拒
+      （worker 秒跑完的话队列永远不满，测不到上限）。
+    """
+    gate = threading.Event()
+
+    def _worker(prompt: str) -> Any:
+        gate.wait(3.0)
+        return RouteFakeWorkerResult(success=True)
+
+    runner = make_route_runner(tmp_path, worker=_worker)
+    for index in range(20):
+        runner.submit(f"活 {index}", kind="fast")
+    with pytest.raises(jobs_mod.JobQueueFull):
+        runner.submit("再多一条", kind="fast")
+    gate.set()
