@@ -19,12 +19,18 @@
   干活在**后台线程**里（`threading.Thread` + 一个 FIFO 队列）。
 * **手派单不走这里** —— `hand:*` 一律 400 并说明「手派单走脑侧 TASK 卡」
   （手（Claude Code）由大脑派单，见 `.handoff/inbox/TASK-xxx.md`）。
-* **分析型执行器（TASK-058 / T20b）** —— `claude:<model>` / `kimi:<model>` /
-  `ollama:<model>` **只分析、不改文件**（`capability = "advisory"`）；
+* **分析型执行器（TASK-058 / T20b；TASK-059 / T20c 收敛）** ——
+  `claude:<model>` / `kimi:<model>` / `deepseek:<model>`
+  **只分析、不改文件**（`capability = "advisory"`）；
   **代码改动仍走脑侧 TASK 卡**，不进控制台。
-  * **模型在白名单外 ⇒ 400**（白名单来自 `v2/console/registry.py`）；
+  * **模型在白名单外 ⇒ 400**（白名单来自 `v2/console/registry.py`
+    = **老大钦定的 6 档**，**写死的常量** ⇒ 派活校验既快又确定）；
   * 白名单**读不到** ⇒ **不校验**（口径与 worker profile 一致：
     **可选项读不到时不冤枉老大**）。
+  * **ollama 已从派活里移除**（老大 2026-11-11 拍板「收敛、不要 ollama」）
+    ⇒ `ollama:*` 一律 **400**（文案说清为什么）。
+  * **本机不可用的模型**（如 `deepseek:deepseek-v4.1-flash`）⇒ **400**，
+    且文案要写「**本机不可用，请用哪个**」（不是「不在清单里」）。
 * **成败只由 worker 自述**（R6）—— 不拿子进程退出码判成败；
   `exit` 字段记的是 worker 报上来的 `reason.kind` 原文。
 * **重启不自动重跑** —— 服务重启后遗留的 `queued` 一律标
@@ -119,12 +125,26 @@ EXECUTOR_WORKER = "worker"
 #: 手执行器的前缀（`hand:<profile>`）—— **本层一律拒**。
 EXECUTOR_HAND = "hand"
 
-# ── 分析型执行器（TASK-058）────────────────────────────────────
-#: 三个**分析型**执行器的前缀（`claude:<model>` / `kimi:<model>` / `ollama:<model>`）。
+# ── 分析型执行器（TASK-058；TASK-059 收敛）───────────────────────
+#: **分析型**执行器的前缀（`claude:<model>` / `kimi:<model>` / `deepseek:<model>`）。
 #:
 #: **口径**：这三个都**只分析、不改文件**（`capability = "advisory"`）；
 #: 代码改动**仍走脑侧 TASK 卡**。
-ANALYTIC_EXECUTORS: tuple[str, ...] = ("claude", "kimi", "ollama")
+#:
+#: ⚠️ **`ollama` 不在里面**（老大 2026-11-11 拍板「收敛、不要 ollama」）
+#: ⇒ `ollama:*` 一律 **400**（见 `RETIRED_EXECUTORS`）。
+ANALYTIC_EXECUTORS: tuple[str, ...] = ("claude", "kimi", "deepseek")
+
+#: **已从派活里移除**的执行器 ⇒ 给一句**说清为什么**的文案（**400**）。
+#:
+#: **为什么写死**：老大 2026-11-11 20:52 拍板「**收敛、不要 ollama**」。
+#: 适配器代码**留着**（诊断还能用）⇒ 但**派活这一层不再认它**。
+RETIRED_EXECUTORS: dict[str, str] = {
+    "ollama": (
+        "Ollama 已从派活里移除（老大 2026-11-11 拍板「收敛、不要 ollama」）"
+        "—— 派活下拉只留精选 6 档。"
+    ),
+}
 
 #: 分析型执行器统一的能力口径（**只分析**）。
 CAPABILITY_ADVISORY = "advisory"
@@ -188,6 +208,24 @@ def prompt_preview(prompt: str, *, limit: int = PREVIEW_MAX_CHARS) -> str:
     return text[:limit]
 
 
+def _unavailable_note(executor: str) -> str:
+    """这个执行器串**在本机不可用**吗 ⇒ 说明文案（**空串 = 可用**）。
+
+    * 口径在 `v2/console/registry.py` 的 `UNAVAILABLE_MODELS`（**唯一真相源**）；
+    * **延迟 import** —— 注册表模块 import 适配器模块 ⇒ 这里别在模块头 import
+      （避免加载顺序上的环）。
+
+    **为什么要单独一张表**：命中它时，文案**不能**是「不在清单里」
+    （老大会以为是自己写错了）⇒ 要说清「**本机不可用，请用哪个**」。
+    """
+    try:
+        from v2.console import registry as registry_mod
+
+        return str(registry_mod.unavailable_model_note(executor) or "")
+    except Exception:  # noqa: BLE001 - 读不到说明不该拦住派活（后面还有白名单闸）
+        return ""
+
+
 def parse_executor(
     executor: str,
     *,
@@ -197,14 +235,17 @@ def parse_executor(
     """把执行器串拆成 `(种类, profile|模型)` ⇒ **不合法就抛 `JobInvalid`**。
 
     * `worker:<profile>` —— 跑活的 worker（**会执行任务**）；
-    * `claude:<model>` / `kimi:<model>` / `ollama:<model>` —— **分析型**
+    * `claude:<model>` / `kimi:<model>` / `deepseek:<model>` —— **分析型**
       （**只分析、不改文件**；代码改动走脑侧 TASK 卡）；
     * `hand:<profile>` —— **一律拒**（文案说明走脑侧 TASK 卡）；
+    * `ollama:*` —— **已从派活里移除** ⇒ **拒**（文案说清为什么）；
     * 别的形状 —— 拒；
     * `allowed_profiles` **给了且非空** ⇒ profile 必须在里面
       （写了没法用的 profile 等于让老大自己去修 ⇒ 不接受）；
     * `allowed_models` **给了且某类非空** ⇒ 该类模型必须在里面
-      （**白名单外 ⇒ 400**）。
+      （**白名单外 ⇒ 400**）；
+    * **本机不可用的模型**（如 `deepseek:deepseek-v4.1-flash`）⇒ **400**，
+      且文案是「**本机不可用，请用哪个**」（**不是**「不在清单里」）。
 
     :param allowed_profiles: 允许的 worker profile 名单；
         `None` 或**空列表** ⇒ **不校验成员**（可选项读不到时不冤枉老大）。
@@ -223,13 +264,22 @@ def parse_executor(
     if kind == EXECUTOR_HAND:
         raise JobInvalid(HAND_REJECTION)
 
-    # ── 分析型执行器（claude / kimi / ollama）—— 只分析，不改文件 ──
+    # ── 已从派活里移除的执行器（ollama）—— 拒，并说清为什么 ──
+    if kind in RETIRED_EXECUTORS:
+        raise JobInvalid(f"执行器 {kind!r} 已从派活里移除：{RETIRED_EXECUTORS[kind]}")
+
+    # ── 分析型执行器（claude / kimi / deepseek）—— 只分析，不改文件 ──
     if kind in ANALYTIC_EXECUTORS:
         if not sep or not profile:
             raise JobInvalid(
                 f"分析型执行器必须带模型：{text!r}"
                 f"（可选：{kind}:<模型>）。"
             )
+        # **本机不可用的模型** ⇒ 先说「本机不可用，请用哪个」
+        # （比「不在清单里」有用得多 —— 老大能照着改）。
+        unavailable = _unavailable_note(text)
+        if unavailable:
+            raise JobInvalid(unavailable)
         allowed = list((allowed_models or {}).get(kind) or [])
         if allowed and profile not in allowed:
             raise JobInvalid(
@@ -241,7 +291,8 @@ def parse_executor(
     if not sep or kind != EXECUTOR_WORKER:
         raise JobInvalid(
             f"执行器不认识：{text!r} —— 只支持 worker:<profile> 或"
-            " claude:<model> / kimi:<model> / ollama:<model>（手派单走脑侧 TASK 卡）。"
+            " claude:<model> / kimi:<model> / deepseek:<model>"
+            "（手派单走脑侧 TASK 卡）。"
         )
     if not profile:
         raise JobInvalid(f"worker 执行器必须带 profile：{text!r}。")
@@ -728,7 +779,7 @@ class JobRunner:
         """造一个「跑一条 prompt」的函数（**依赖从外面进** ⇒ 单测可注入）。
 
         * `worker:<profile>` ⇒ 交给 `worker_factory`（**会跑活**）；
-        * `claude:<model>` / `kimi:<model>` / `ollama:<model>` ⇒
+        * `claude:<model>` / `kimi:<model>` / `deepseek:<model>` ⇒
           交给 `analytic_factory`（**只分析**，见 `v2/console/executors_adapters.py`）。
         """
         kind, _profile = parse_executor(
@@ -893,6 +944,7 @@ __all__ = [
     "PROMPT_MAX_LEN",
     "PROMPT_MIN_LEN",
     "RESTART_LOST_REASON",
+    "RETIRED_EXECUTORS",
     "STATUS_FAILED",
     "STATUS_OK",
     "STATUS_QUEUED",

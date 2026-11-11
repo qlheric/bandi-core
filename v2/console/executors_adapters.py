@@ -14,6 +14,10 @@ run(prompt, *, model, timeout_s, cwd) -> AdapterResult{ok, exit, text, duration_
 | `claude:<model>` | Claude Code CLI（`claude --settings <临时> --model <model> -p`） | `--model` 参数（llmapi 线路 40 个模型） | 300 s |
 | `kimi:<model>` | Kimi CLI（`kimi -m <model> --agent-file <只读agent> -p`） | `-m` 参数（`~/.kimi-code/config.toml` 的 `[models.*]`） | 300 s |
 | `ollama:<model>` | Ollama HTTP（`POST /api/generate`） | body `model`（`/api/tags` 列表） | 120 s |
+| `deepseek:<model>` | DeepSeek 官方 API（`POST https://api.deepseek.com/v1/chat/completions`） | body `model`（**白名单 2 个**） | 120 s |
+
+> ⚠️ **ollama 已从派活里移除**（老大 2026-11-11 拍板「收敛、不要 ollama」）——
+> 这套适配器**代码留着**（诊断还能用），但**派活下拉不暴露** ⇒ `ollama:*` 一律 **400**。
 
 ## 铁律（这一层的口径）
 
@@ -23,13 +27,16 @@ run(prompt, *, model, timeout_s, cwd) -> AdapterResult{ok, exit, text, duration_
     **凭据只走子进程环境变量**（`ANTHROPIC_AUTH_TOKEN`），**绝不落盘**；
   * **Kimi** —— 用 `--agent-file` 给一份**只读 agent 定义**
     （`tools: Read, Glob, Grep`）⇒ 没有写工具就写不了；
-  * **Ollama** —— 纯 HTTP 生成接口，**根本没有工具** ⇒ 天然只读。
+  * **Ollama** —— 纯 HTTP 生成接口，**根本没有工具** ⇒ 天然只读；
+  * **DeepSeek** —— 官方 API 的 chat 接口，**同样没有工具** ⇒ 天然只读；
+    **凭据只进请求头**（`Authorization: Bearer …`），**不落盘、不回显、不进日志**；
+    **取不到 key ⇒ 明确失败**（**不许假 ok**）。
 * **不改任何既有配置** —— 不碰 `~/.claude/settings.json`、不碰
   `~/.kimi-code/config.toml`、不碰 DSH 的配置；
   临时文件只落在**系统临时目录**（跑完即弃）。
 * **不落完整 prompt** —— 只把 prompt 交给子进程；流水里只留预览（见 `jobs.py`）。
 * **非法模型 ⇒ 400** —— 模型白名单由 `v2/console/registry.py` 提供
-  （`list_available_models()`）⇒ 不在白名单里的**直接拒**，不真跑。
+  （`list_available_models()` = **老大钦定的 6 档**）⇒ 不在白名单里的**直接拒**，不真跑。
 * **不许假装在跑** —— 子进程失败 / 超时 / 返回空 ⇒ `ok=False` + **真错误**。
 * **R6** —— **不拿 stderr 判成败**；成败看**适配器自己认定的成功信号**
   （Claude 的 JSON `is_error`、Kimi 的退出码、Ollama 的 `done`），
@@ -70,21 +77,56 @@ from typing import Any, Callable, Mapping
 
 LOGGER = logging.getLogger("v2.console.executors_adapters")
 
-#: 三个分析型执行器的**种类**。
+#: 分析型执行器的**种类**。
 KIND_CLAUDE = "claude"
 KIND_KIMI = "kimi"
 KIND_OLLAMA = "ollama"
+#: DeepSeek（**官方 API 直连** —— TASK-059 新增）。
+KIND_DEEPSEEK = "deepseek"
 
-#: 三个分析型执行器的**种类**（白名单外的一律拒）。
-ANALYTIC_KINDS: tuple[str, ...] = (KIND_CLAUDE, KIND_KIMI, KIND_OLLAMA)
+#: 分析型执行器的**种类**（白名单外的一律拒）。
+#:
+#: ⚠️ 这里**含 `ollama`** —— 它是「适配器层面还认」的种类；
+#: 但**派活下拉不暴露它**（老大 2026-11-11 拍板）⇒ 派活时 `ollama:*` ⇒ **400**
+#: （判定在 `v2/console/jobs.py` 的 `parse_executor`）。
+ANALYTIC_KINDS: tuple[str, ...] = (
+    KIND_CLAUDE,
+    KIND_KIMI,
+    KIND_DEEPSEEK,
+    KIND_OLLAMA,
+)
 
 #: 分析型执行器统一的能力口径（**只分析，不改文件**）。
 CAPABILITY_ADVISORY = "advisory"
 
-#: 三个执行器的**超时**（秒）。
+#: 各个执行器的**超时**（秒）。
 TIMEOUT_CLAUDE_S = 300.0
 TIMEOUT_KIMI_S = 300.0
 TIMEOUT_OLLAMA_S = 120.0
+#: DeepSeek 官方 API 的超时（秒）—— 任务卡点名 **120 s**。
+TIMEOUT_DEEPSEEK_S = 120.0
+
+#: DeepSeek 官方 API 的 chat 端点。
+DEEPSEEK_CHAT_URL = "https://api.deepseek.com/v1/chat/completions"
+
+#: DeepSeek 的 API key 的**环境变量名**（优先读它）。
+DEEPSEEK_API_KEY_ENV = "DEEPSEEK_API_KEY"
+
+#: DeepSeek 的**凭据文件**（读 `refs.DEEPSEEK_API_KEY`）。
+#:
+#: ⚠️ **只读** —— key 只进请求头，**绝不落盘、绝不回显、绝不进日志**。
+DEEPSEEK_CREDENTIALS_FILE = Path(r"G:\DSH-Home\.credentials.yaml")
+
+#: DeepSeek 官方 API **接受**的模型（**白名单**，写死）。
+#:
+#: **为什么写死**：官方 API 只认这两个（实测 2026-11-11：传别的 ⇒ HTTP 400，
+#: `The supported API model names are deepseek-flash, deepseek-v4-pro`）。
+#: ⚠️ **不含 `deepseek-v4.1-flash`** —— 那一档**本机不可用**
+#: （DSH 2026-11-05 已 auto-disable；官方 API 也不接受）。
+DEEPSEEK_ALLOWED_MODELS: tuple[str, ...] = ("deepseek-flash", "deepseek-v4-pro")
+
+#: DeepSeek 回答的**最大 token 数**（够回答「只回复数字 N」这类活）。
+DEEPSEEK_MAX_TOKENS = 1024
 
 #: Ollama 的本地地址（**只绑回环**）。
 OLLAMA_HOST = "127.0.0.1"
@@ -111,6 +153,22 @@ CLAUDE_ALLOWED_TOOLS: tuple[str, ...] = ("Read", "Grep", "Glob")
 
 #: Claude 临时 settings 的**拒绝工具**（**写与执行一律拒**）。
 CLAUDE_DENIED_TOOLS: tuple[str, ...] = ("Write", "Edit", "NotebookEdit", "Bash")
+
+#: Claude 子进程的**隔离配置目录**的名字（放在临时目录里 ⇒ **空的**）。
+#:
+#: **为什么需要它**（本机实测 2026-11-11，TASK-059 真机冒烟踩的坑）：
+#: `~/.claude/settings.json` 里有 `env` 块（`ANTHROPIC_BASE_URL` 指
+#: `https://api.deepseek.com/anthropic`），而 **settings 的 env 块优先级
+#: 高于进程环境变量** ⇒ 适配器注入的 llmapi 线路被盖掉 ⇒
+#: `gemini-4-argon` 打到 DeepSeek ⇒ **400**（模型不被接受）。
+#:
+#: **修法**：把 `CLAUDE_CONFIG_DIR` 指到一个**空的临时目录**
+#: ⇒ 全局 settings **读不到** ⇒ **进程环境变量说了算**。
+#:
+#: ⚠️ **绝不改 `~/.claude/settings.json`**（老大明令）—— 只做**子进程隔离**。
+#: 顺带好处：全局的 **hooks / plugins / MCP** 也被隔离
+#: ⇒ 分析型任务不会被人本机的 hook 注入噪声（Kimi 那档踩过同一个坑）。
+CLAUDE_ISOLATED_CONFIG_DIRNAME = "config"
 
 #: 传给子进程的环境变量里**要清掉**的键（免得继承了别处的线路）。
 ENV_MODEL_KEYS: tuple[str, ...] = (
@@ -353,11 +411,18 @@ def claude_provider() -> dict[str, Any] | None:
     return None
 
 
-def claude_env(provider: Mapping[str, Any], model: str) -> dict[str, str]:
+def claude_env(
+    provider: Mapping[str, Any],
+    model: str,
+    *,
+    config_dir: Path | str | None = None,
+) -> dict[str, str]:
     """造 Claude 子进程的**环境变量**（**凭据只在这里出现**）。
 
     * 先**清掉**继承来的线路变量（免得用了别的线路）；
-    * 再灌入本线路的 base_url / token / model。
+    * 再灌入本线路的 base_url / token / model；
+    * `config_dir` 给了 ⇒ 设 `CLAUDE_CONFIG_DIR`（**隔离全局 settings**，
+      见 `CLAUDE_ISOLATED_CONFIG_DIRNAME` 的注释）。
     """
     env = dict(os.environ)
     for key in ENV_MODEL_KEYS:
@@ -369,6 +434,8 @@ def claude_env(provider: Mapping[str, Any], model: str) -> dict[str, str]:
     env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
     env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = model
     env.setdefault("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+    if config_dir is not None:
+        env["CLAUDE_CONFIG_DIR"] = str(config_dir)
     return env
 
 
@@ -433,6 +500,9 @@ def run_claude(
     * **模型注入** —— `--model <model>`（llmapi 线路的 40 个模型任选）；
     * **写权限隔离** —— 临时 settings 的 `deny` 写死 `Write/Edit/Bash`；
     * **凭据隔离** —— 只进环境变量（**临时 settings 里没有 token**）；
+    * **线路隔离** —— `CLAUDE_CONFIG_DIR` 指向**空的临时目录**
+      （全局 settings 的 `env` 块会盖掉进程环境变量 ⇒ 必须隔离；
+      见 `CLAUDE_ISOLATED_CONFIG_DIRNAME`）；
     * **成败判定** —— 看 Claude 的 JSON 输出 `is_error` / `subtype`。
 
     :raises AdapterError: 找不到 CLI / 读不到线路。
@@ -450,6 +520,10 @@ def run_claude(
         json.dumps(claude_settings_payload(), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    # **隔离的 config 目录**（空 ⇒ 读不到全局 `~/.claude/settings.json`
+    # ⇒ 进程环境变量说了算 ⇒ 请求真的打到**本线路**）。
+    isolated_config = tmp_dir / CLAUDE_ISOLATED_CONFIG_DIRNAME
+    isolated_config.mkdir(parents=True, exist_ok=True)
 
     cmd = [
         "claude",
@@ -464,7 +538,7 @@ def run_claude(
         "-p",
         str(prompt),
     ]
-    env = claude_env(provider, model)
+    env = claude_env(provider, model, config_dir=isolated_config)
 
     started = time.monotonic()
     code, out, err, timed_out = _run_process(
@@ -789,6 +863,191 @@ def run_ollama(
     )
 
 
+# ═══════════════════════════ DeepSeek 适配器 ═══════════════════════════
+
+
+def deepseek_api_key(credentials: Path | str | None = None) -> str:
+    """读 DeepSeek 的 API key ⇒ 返回 key（**空串 = 没有**）。
+
+    * 优先级：**环境变量** `DEEPSEEK_API_KEY` > **凭据文件**
+      （`G:/DSH-Home/.credentials.yaml` 的 `refs.DEEPSEEK_API_KEY`）；
+    * **返回值只流向请求头** —— 不落盘、不回显、不进日志；
+    * 两处都没有 ⇒ `""`（调用方**明确失败**，**不许假 ok**）。
+
+    ## 为什么复用 `v2.touch.config` 的读法
+
+    凭据文件是**扁平**的 `refs:` 映射 ⇒ 那儿已经有一份正则解析器
+    （`parse_credentials`）⇒ **同一份实现，不复制规则**。
+    """
+    env_value = os.environ.get(DEEPSEEK_API_KEY_ENV, "").strip()
+    if env_value:
+        return env_value
+
+    path = Path(credentials) if credentials is not None else DEEPSEEK_CREDENTIALS_FILE
+    try:
+        from v2.touch.config import read_credentials_file
+
+        creds = read_credentials_file(path)
+    except Exception:  # noqa: BLE001 - 读不到凭据不该起不来（调用方会明确失败）
+        return ""
+    return str(creds.get(DEEPSEEK_API_KEY_ENV) or "").strip()
+
+
+def deepseek_models() -> list[str]:
+    """DeepSeek 官方 API **接受**的模型 ⇒ `["deepseek-flash", "deepseek-v4-pro"]`。
+
+    * **写死的白名单**（官方 API 只认这两个 —— 实测 2026-11-11）；
+    * **不联网**（派活清单是写死的常量 ⇒ 不给线路拖后腿）。
+
+    ⚠️ **不含 `deepseek-v4.1-flash`** —— 那一档**本机不可用**。
+    """
+    return list(DEEPSEEK_ALLOWED_MODELS)
+
+
+def run_deepseek(
+    prompt: str,
+    *,
+    model: str,
+    timeout_s: float = TIMEOUT_DEEPSEEK_S,
+    cwd: Path | str | None = None,
+    api_key: str | None = None,
+) -> AdapterResult:
+    """用 DeepSeek 官方 API 跑一条 prompt（**天然只读：没有工具**）。
+
+    * **模型注入** —— body 的 `model` 字段（**白名单外 ⇒ 明确失败**）；
+    * **凭据隔离** —— 只进请求头（`Authorization: Bearer …`），
+      **不落盘、不回显、不进日志**；
+    * **没 key ⇒ 明确失败**（`ok=False` + 真原因，**不许假 ok**）；
+    * **成败判定** —— 看响应里有没有 `choices[0].message.content`
+      （**不拿错误流判成败** —— R6）。
+
+    :raises AdapterError: 模型不在白名单里（**调用方自己该先校验**）。
+    """
+    name = str(model or "").strip()
+    if name not in DEEPSEEK_ALLOWED_MODELS:
+        raise AdapterError(
+            f"DeepSeek 模型 {name!r} 不在白名单里"
+            f"（可用：{'、'.join(DEEPSEEK_ALLOWED_MODELS)}）。"
+        )
+
+    key = str(api_key).strip() if api_key is not None else deepseek_api_key()
+    if not key:
+        return AdapterResult(
+            ok=False,
+            exit=None,
+            text="",
+            duration_ms=0,
+            error=(
+                f"取不到 {DEEPSEEK_API_KEY_ENV}"
+                f"（环境变量与凭据文件 {DEEPSEEK_CREDENTIALS_FILE} 都没有）"
+                "⇒ 这一档跑不了。"
+            ),
+            model=name,
+            executor=f"{KIND_DEEPSEEK}:{name}",
+        )
+
+    body = json.dumps(
+        {
+            "model": name,
+            "messages": [{"role": "user", "content": str(prompt)}],
+            "stream": False,
+            "max_tokens": DEEPSEEK_MAX_TOKENS,
+        }
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        DEEPSEEK_CHAT_URL,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + key,
+        },
+        method="POST",
+    )
+
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        duration_ms = int((time.monotonic() - started) * 1000)
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        return AdapterResult(
+            ok=False,
+            exit=exc.code,
+            text="",
+            duration_ms=duration_ms,
+            error=f"DeepSeek 拒绝了这次请求（HTTP {exc.code}）：{detail}",
+            model=name,
+            executor=f"{KIND_DEEPSEEK}:{name}",
+        )
+    except (urllib.error.URLError, OSError) as exc:
+        duration_ms = int((time.monotonic() - started) * 1000)
+        return AdapterResult(
+            ok=False,
+            exit=None,
+            text="",
+            duration_ms=duration_ms,
+            error=f"连不上 DeepSeek 官方 API（{DEEPSEEK_CHAT_URL}）：{exc}",
+            model=name,
+            executor=f"{KIND_DEEPSEEK}:{name}",
+        )
+    duration_ms = int((time.monotonic() - started) * 1000)
+
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        return AdapterResult(
+            ok=False,
+            exit=None,
+            text="",
+            duration_ms=duration_ms,
+            error=f"DeepSeek 返回的不是 JSON：{exc}",
+            model=name,
+            executor=f"{KIND_DEEPSEEK}:{name}",
+        )
+    if not isinstance(payload, Mapping):
+        return AdapterResult(
+            ok=False,
+            exit=None,
+            text="",
+            duration_ms=duration_ms,
+            error="DeepSeek 返回的不是对象。",
+            model=name,
+            executor=f"{KIND_DEEPSEEK}:{name}",
+        )
+
+    choices = payload.get("choices")
+    content = ""
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, Mapping):
+            message = first.get("message")
+            if isinstance(message, Mapping):
+                content = str(message.get("content") or "")
+
+    text = _clip(_clean_text(content))
+    if not text:
+        return AdapterResult(
+            ok=False,
+            exit=None,
+            text="",
+            duration_ms=duration_ms,
+            error="DeepSeek 没有给出回答（正文为空）。",
+            model=name,
+            executor=f"{KIND_DEEPSEEK}:{name}",
+        )
+
+    return AdapterResult(
+        ok=True,
+        exit=0,
+        text=text,
+        duration_ms=duration_ms,
+        error="",
+        model=name,
+        executor=f"{KIND_DEEPSEEK}:{name}",
+    )
+
+
 # ═══════════════════════════ 工厂 ═══════════════════════════
 
 
@@ -824,6 +1083,13 @@ def make_adapter(
             timeout_s=TIMEOUT_OLLAMA_S,
             note="Ollama 本地（纯 HTTP 生成，天然无工具）",
         )
+    if name == KIND_DEEPSEEK:
+        return Adapter(
+            kind=name,
+            run=runner if runner is not None else run_deepseek,
+            timeout_s=TIMEOUT_DEEPSEEK_S,
+            note="DeepSeek 官方 API（直连；凭据只进请求头；天然无工具）",
+        )
     raise AdapterError(f"不认识的执行器：{kind!r}")
 
 
@@ -832,16 +1098,23 @@ __all__ = [
     "CAPABILITY_ADVISORY",
     "CLAUDE_DENIED_TOOLS",
     "CLAUDE_PROVIDERS_FILE",
+    "DEEPSEEK_ALLOWED_MODELS",
+    "DEEPSEEK_API_KEY_ENV",
+    "DEEPSEEK_CHAT_URL",
+    "DEEPSEEK_CREDENTIALS_FILE",
+    "DEEPSEEK_MAX_TOKENS",
     "ENV_MODEL_KEYS",
     "KIMI_ADVISOR_TOOLS",
     "KIMI_CONFIG_FILE",
     "KIND_CLAUDE",
+    "KIND_DEEPSEEK",
     "KIND_KIMI",
     "KIND_OLLAMA",
     "MODELS_TIMEOUT_S",
     "OLLAMA_BASE",
     "SUMMARY_MAX_CHARS",
     "TIMEOUT_CLAUDE_S",
+    "TIMEOUT_DEEPSEEK_S",
     "TIMEOUT_KIMI_S",
     "TIMEOUT_OLLAMA_S",
     "Adapter",
@@ -851,12 +1124,15 @@ __all__ = [
     "claude_env",
     "claude_provider",
     "claude_settings_payload",
+    "deepseek_api_key",
+    "deepseek_models",
     "kimi_agent_markdown",
     "kimi_models",
     "llmapi_models",
     "make_adapter",
     "ollama_models",
     "run_claude",
+    "run_deepseek",
     "run_kimi",
     "run_ollama",
 ]

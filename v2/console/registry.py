@@ -32,21 +32,43 @@ r"""控制台的**执行器注册表**（TASK-055 / T19b · Phase 2C）。
 * **DSH 会话模型** —— 从 `v2/console/executors.py` 的解析器取
   （**只展示**，不可选）。
 
-## 分析型执行器的**模型白名单**（TASK-058 / T20b）
+## 派活的**模型清单**（TASK-059 / T20c · 收敛到 6 档）
 
-控制台的派活支持 `worker` 之外的三种**分析型**执行器
-（`claude:<model>` / `kimi:<model>` / `ollama:<model>`）⇒
-派活时要校验模型**在不在白名单里**（不在 ⇒ **400**）。
+派活只认**老大钦定的 6 档**（`CURATED_MODELS`，**写死**）⇒
+派活时要校验 `executor:model` **命中精选清单**（不命中 ⇒ **400**）。
 
-| 执行器 | 白名单来源 | 口径 |
+| # | 显示名 | 执行器:模型 | 状态 |
+|---|---|---|---|
+| 1 | Claude Opus 5.5 | `claude:claude-opus-5-5` | ✅ 已验证（34.1 s） |
+| 2 | Claude Fable 5.2 | `claude:claude-fable-5-2` | ✅ 已验证（36.7 s → 41） |
+| 3 | Kimi K3.1 Pro | `kimi:moonshot-cn/kimi-k3.1-pro` | ✅ 已验证（38.1 s → 9） |
+| 4 | DeepSeek Flash | `deepseek:deepseek-flash` | ⚠️ **替代档**：`deepseek-v4.1-flash` 本机不可用 |
+| 5 | Gemini 4 | `claude:gemini-4-argon` | ✅ 已验证（36.3 s → 42） |
+| 6 | GPT-6 Astra | `claude:gpt-6-astra` | ✅ 已验证（37.2 s → 6） |
+
+* **ollama 从派活选项里彻底移除**（代码可留 —— `executors_adapters` 里那套还在，
+  **不暴露** ⇒ `ollama:xxx` 一律 **400**）；
+* **worker 也不在派活下拉里**（它继续跑飞书 / 控制台审批链路，**不属于「选模型」**）；
+* **三套清单各管一件事（别混）**：
+
+| 函数 | 是什么 | 谁用 |
 |---|---|---|
-| `claude` | llmapi 线路的 `/v1/models`（实测 40 个） | **只取精选清单**（不全塞进下拉） |
-| `kimi` | `~/.kimi-code/config.toml` 的 `[models.*]` 段 | **全收**（配置里有的就是可用的） |
-| `ollama` | `GET /api/tags` | **只收能生成的**（排除纯 embedding 模型） |
+| `list_dispatch_models()` | **精选 6 档**（写死；`{id, label, executor, model, note}`） | 页面下拉 |
+| `list_available_models()` | **派活白名单**（由精选 6 档派生 ⇒ `{kind: [model, …]}`） | **派活校验**（`v2/console/server.py` 的闸） |
+| `claude_models()` / `kimi_models()` / `ollama_models()` | **动态扫来源**（线路真有的模型） | **展示 / 诊断**（**不**管派活口径） |
 
-* **白名单外 ⇒ 400**（判定在 `v2/console/jobs.py` 的 `parse_executor`）；
-* **读不到来源 ⇒ 空列表**（**不猜**模型名）⇒ 白名单校验**不生效**
-  （口径与 `worker` profile 一致：**可选项读不到时不冤枉老大**）。
+> ⚠️ **派活白名单不再联网** —— 精选清单是**写死的常量** ⇒ 派活校验
+> 既**快**又**确定**（旧口径是每次派活去问 llmapi / ollama / kimi 配置）。
+
+## 本机**不可用**的模型（⇒ 派活时给一句**能照着做**的说明）
+
+`UNAVAILABLE_MODELS` 是**写死**的一张表：键 = `执行器:模型`，值 = 给老大看的说明。
+命中 ⇒ **400**，文案**不是**「不在清单里」，而是「**本机不可用，请用 X**」。
+
+* `deepseek:deepseek-v4.1-flash` —— DSH 2026-11-05 已 auto-disabled（"no longer resolves"）；
+  DeepSeek 官方 API 实测只接受 `deepseek-flash` / `deepseek-v4-pro`
+  （传 `deepseek-v4.1-flash` ⇒ **400**，
+  `The supported API model names are deepseek-flash, deepseek-v4-pro`）。
 
 ## 命名纪律
 
@@ -110,6 +132,74 @@ WORKER_PROFILE_EXCLUDE: frozenset[str] = frozenset(
 #: **为什么这么严**：回滚接口吃的是老大（页面）传回来的字符串
 #: ⇒ 任何带路径分隔符或 `..` 的输入都可能在**目录外**读写文件。
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+# ═══════════════════ 派活的精选模型清单（TASK-059 / T20c）═══════════════════
+
+
+#: **老大钦定的 6 档**（派活下拉**只显示这 6 个**）。
+#:
+#: **为什么写死**：模型质量差异大 ⇒ 下拉只放「认得出的几个」；
+#: 老大要换档 ⇒ 改这一张表就行（**不用**去动 DSH / Claude / Kimi 的配置）。
+#:
+#: **字段**：`id`（唯一标识）/ `label`（页面显示名）/ `executor`（执行器种类）/
+#: `model`（该执行器认的模型名）/ `note`（给老大看的备注）。
+CURATED_MODELS: tuple[dict[str, str], ...] = (
+    {
+        "id": "claude-opus-5-5",
+        "label": "Claude Opus 5.5",
+        "executor": "claude",
+        "model": "claude-opus-5-5",
+        "note": "重活默认档（实测 34.1 s）",
+    },
+    {
+        "id": "claude-fable-5-2",
+        "label": "Claude Fable 5.2",
+        "executor": "claude",
+        "model": "claude-fable-5-2",
+        "note": "实测 36.7 s（回复 41）",
+    },
+    {
+        "id": "kimi-k3.1-pro",
+        "label": "Kimi K3.1 Pro",
+        "executor": "kimi",
+        "model": "moonshot-cn/kimi-k3.1-pro",
+        "note": "1M 长上下文；实测 38.1 s（回复 9）",
+    },
+    {
+        "id": "deepseek-flash",
+        "label": "DeepSeek Flash",
+        "executor": "deepseek",
+        "model": "deepseek-flash",
+        "note": "DeepSeek 官方 API 直连；deepseek-v4.1-flash 本机不可用",
+    },
+    {
+        "id": "gemini-4-argon",
+        "label": "Gemini 4",
+        "executor": "claude",
+        "model": "gemini-4-argon",
+        "note": "实测 36.3 s（回复 42）",
+    },
+    {
+        "id": "gpt-6-astra",
+        "label": "GPT-6 Astra",
+        "executor": "claude",
+        "model": "gpt-6-astra",
+        "note": "实测 37.2 s（回复 6）",
+    },
+)
+
+#: 本机**不可用**的模型 ⇒ 派活时给一句**能照着做**的说明（**400**）。
+#:
+#: **为什么单列一张表**：命中它时，文案**不能**是「不在清单里」
+#: （老大会以为是自己写错了）⇒ 要说清「**本机不可用，请用哪个**」。
+UNAVAILABLE_MODELS: dict[str, str] = {
+    "deepseek:deepseek-v4.1-flash": (
+        "deepseek-v4.1-flash 在本机不可用，请用 deepseek-flash"
+        "（DSH 已 auto-disable 该模型；DeepSeek 官方 API 只接受 "
+        "deepseek-flash / deepseek-v4-pro）。"
+    ),
+}
 
 
 class RegistryError(ValueError):
@@ -239,48 +329,55 @@ def session_model() -> tuple[str, str]:
     return model, source
 
 
-# ═══════════════════════ 分析型执行器的模型白名单 ═══════════════════════
+# ═══════════════ 派活的模型清单（TASK-059 / T20c · 6 档）═══════════════
 
 
-#: Claude 侧**精选**模型清单（**不全塞进下拉** —— llmapi 实测 40 个）。
-#:
-#: **为什么是精选**：模型质量差异大 ⇒ 下拉只放「认得出的几个」，
-#: 其余的**不猜**（老大要别的模型 ⇒ 走 TASK 卡改这份常量）。
-CLAUDE_FEATURED_MODELS: tuple[str, ...] = (
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-    "claude-haiku-5-5",
-    "gpt-6-astra",
-)
+def list_dispatch_models() -> list[dict[str, str]]:
+    """派活下拉**只显示这 6 个** ⇒ `[{id, label, executor, model, note}, …]`。
 
-
-def claude_models() -> list[str]:
-    """Claude 侧可选模型（**精选清单 ∩ 线路真有的**）。
-
-    * 线路读不到 ⇒ `[]`（**不猜**）；
-    * 精选清单里的模型线路上没有 ⇒ **剔掉**（写了没法用）。
+    * **顺序就是老大钦定的顺序**（页面照着渲染，不重排）；
+    * 返回**副本**（调用方改不动常量）；
+    * **写死的常量** ⇒ 不联网、不读配置 ⇒ 派活下拉**永远有内容**。
     """
-    available = set(adapters_mod.llmapi_models())
-    if not available:
-        return []
-    return [name for name in CLAUDE_FEATURED_MODELS if name in available]
-
-
-def kimi_models() -> list[str]:
-    """Kimi 侧可选模型（`~/.kimi-code/config.toml` 的 `[models.*]` 全收）。"""
-    return list(adapters_mod.kimi_models())
-
-
-def ollama_models() -> list[str]:
-    """Ollama 侧可选模型（`/api/tags` 里**能生成**的那些）。"""
-    return list(adapters_mod.ollama_models())
+    return [dict(item) for item in CURATED_MODELS]
 
 
 def list_available_models() -> dict[str, list[str]]:
-    """三个分析型执行器的**模型白名单** ⇒ `{claude: […], kimi: […], ollama: […]}`。
+    """派活**白名单** ⇒ `{kind: [model, …]}`（**由精选 6 档派生**）。
 
-    * 读不到来源 ⇒ 那一类给 `[]`（**不猜**模型名）；
-    * 结果**按字典序**排（页面下拉框稳定）。
+    * `ollama` 的键**保留但永远为空** —— 它已从派活里移除
+      （`v2/console/jobs.py` 的 `parse_executor` 直接拒 `ollama:*`）；
+    * **不联网**（精选清单是写死的常量）⇒ 派活校验既快又确定。
+    """
+    allowed: dict[str, list[str]] = {
+        adapters_mod.KIND_CLAUDE: [],
+        adapters_mod.KIND_KIMI: [],
+        adapters_mod.KIND_DEEPSEEK: [],
+        adapters_mod.KIND_OLLAMA: [],
+    }
+    for item in CURATED_MODELS:
+        kind = str(item.get("executor") or "")
+        model = str(item.get("model") or "")
+        if not kind or not model:
+            continue
+        allowed.setdefault(kind, []).append(model)
+    return allowed
+
+
+def unavailable_model_note(executor: str) -> str:
+    """这个 `执行器:模型` 在**本机不可用**吗 ⇒ 说明文案（**空串 = 可用**）。
+
+    * 键 = `执行器:模型`（如 `deepseek:deepseek-v4.1-flash`）。
+    """
+    key = str(executor or "").strip()
+    return str(UNAVAILABLE_MODELS.get(key) or "")
+
+
+def model_sources() -> dict[str, list[str]]:
+    """**动态扫**各来源当前真有的模型 ⇒ `{claude: […], kimi: […], ollama: […]}`。
+
+    * **只用于展示 / 诊断**（**不**管派活口径 —— 派活认的是精选 6 档）；
+    * 读不到来源 ⇒ 那一类给 `[]`（**不猜**模型名）。
     """
     return {
         adapters_mod.KIND_CLAUDE: claude_models(),
@@ -289,11 +386,39 @@ def list_available_models() -> dict[str, list[str]]:
     }
 
 
+def claude_models() -> list[str]:
+    """诊断用：精选清单里**线路真有的**那些 claude 模型。
+
+    * 线路读不到 ⇒ `[]`（**不猜**）；
+    * 精选清单里的模型线路上没有 ⇒ **剔掉**（写了没法用）。
+    """
+    available = set(adapters_mod.llmapi_models())
+    if not available:
+        return []
+    curated = list_available_models().get(adapters_mod.KIND_CLAUDE, [])
+    return [name for name in curated if name in available]
+
+
+def kimi_models() -> list[str]:
+    """诊断用：Kimi 配置里**有的**模型（`~/.kimi-code/config.toml` 的 `[models.*]`）。"""
+    return list(adapters_mod.kimi_models())
+
+
+def ollama_models() -> list[str]:
+    """诊断用：Ollama 侧**能生成**的模型（`/api/tags` 里那些）。
+
+    ⚠️ **已从派活里移除**（老大 2026-11-11 拍板）—— 只留给诊断用。
+    """
+    return list(adapters_mod.ollama_models())
+
+
 def collect_options() -> dict[str, Any]:
     """把三类可选项扫出来 ⇒ 页面下拉框的数据源。
 
     ```python
     {"hand_profiles": ["allow-14"], "worker_profiles": ["headless"],
+     "models": {"claude": [...], …},
+     "dispatch_models": [{"id": …, "label": …}, …],
      "session_model": {"value": "...", "source": "...", "editable": False}}
     ```
     """
@@ -302,7 +427,10 @@ def collect_options() -> dict[str, Any]:
         "hand_profiles": list_hand_profiles(),
         "worker_profiles": list_worker_profiles(),
         # **分析型执行器的模型白名单**（TASK-058）—— 派活时用它校验模型。
+        # ⚠️ TASK-059 起：这张表由**精选 6 档**派生（**不再动态拼**）。
         "models": list_available_models(),
+        # **派活下拉的数据源**（TASK-059）：**恰好 6 个**精选档。
+        "dispatch_models": list_dispatch_models(),
         "session_model": {
             "value": model,
             "source": source,
@@ -345,7 +473,10 @@ def resolve_settings(data_dir: Path | str) -> dict[str, Any]:
 def settings_payload(data_dir: Path | str) -> dict[str, Any]:
     """`GET /api/executors/settings` 的**完整响应体**。
 
-    形状：`{registry, registry_path, options, current, errors}`。
+    形状：`{registry, registry_path, options, current, errors, dispatch_models}`。
+
+    ⚠️ `dispatch_models` **同时**放在**顶层**与 `options` 里 ——
+    顶层给「一眼就看见这 6 档」的人，`options` 给「下拉框的数据源」。
     """
     registry = read_registry(data_dir)
     options = collect_options()
@@ -362,6 +493,8 @@ def settings_payload(data_dir: Path | str) -> dict[str, Any]:
         "options": options,
         "current": resolve_settings(data_dir),
         "errors": errors,
+        # **派活的 6 档**（TASK-059）—— 顺序即老大钦定的顺序。
+        "dispatch_models": list_dispatch_models(),
     }
 
 
@@ -567,7 +700,7 @@ def rollback(data_dir: Path | str, name: str) -> dict[str, Any]:
 
 
 __all__ = [
-    "CLAUDE_FEATURED_MODELS",
+    "CURATED_MODELS",
     "FIELD_HAND",
     "FIELD_SESSION",
     "FIELD_UPDATED",
@@ -577,6 +710,7 @@ __all__ = [
     "REGISTRY_FILENAME",
     "SNAPSHOT_DIR_NAME",
     "SNAPSHOT_SUFFIX",
+    "UNAVAILABLE_MODELS",
     "WORKER_PROFILE_EXCLUDE",
     "WORKER_PROFILE_MARKS",
     "RegistryError",
@@ -585,13 +719,15 @@ __all__ = [
     "collect_options",
     "console_dir",
     "is_safe_snapshot_name",
+    "kimi_models",
     "list_available_models",
+    "list_dispatch_models",
     "list_hand_profiles",
     "list_snapshots",
     "list_worker_profiles",
-    "read_registry",
-    "kimi_models",
+    "model_sources",
     "ollama_models",
+    "read_registry",
     "read_registry_bytes",
     "registry_file",
     "resolve_settings",
@@ -599,6 +735,7 @@ __all__ = [
     "session_model",
     "settings_payload",
     "snapshot_dir",
+    "unavailable_model_note",
     "update_settings",
     "validate_choice",
     "write_snapshot",

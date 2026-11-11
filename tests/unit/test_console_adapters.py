@@ -6,11 +6,11 @@
 |---|------|---------|
 | 1 | `claude:<model>` 解析 ⇒ `(claude, model)` | 1 |
 | 2 | `kimi:<model>` 解析 ⇒ `(kimi, model)` | 2 |
-| 3 | `ollama:<model>` 解析 ⇒ `(ollama, model)` | 2 |
+| 3 | `deepseek:<model>` 解析 ⇒ `(deepseek, model)` | 2 |
 | 4 | 分析型执行器**不带模型** ⇒ 400 | 3 |
 | 5 | `claude:not-a-model`（白名单外）⇒ 400 | 3 |
 | 6 | `kimi:xxx`（白名单外）⇒ 400 | 3 |
-| 7 | `ollama:xxx`（白名单外）⇒ 400 | 3 |
+| 7 | `ollama:xxx`（**已从派活移除**）⇒ 400 | 3 |
 | 8 | `hand:*` ⇒ 仍 400 | 3 |
 | 9 | 白名单**读不到** ⇒ **不校验**（不冤枉老大） | 3 |
 | 10 | job 记 `executor` / `model` / `capability="advisory"` | 1 |
@@ -92,7 +92,7 @@ def make_runner(
         models_fn=lambda: dict(
             models
             if models is not None
-            else {"claude": ["claude-opus-5-5"], "kimi": [], "ollama": []}
+            else registry_mod.list_available_models()
         ),
         default_profile_fn=lambda: "headless",
         timeout_s=timeout_s,
@@ -139,11 +139,25 @@ def test_parse_kimi_executor_returns_kind_and_model() -> None:
     assert model == "moonshot-cn/kimi-k3.1-pro"
 
 
-def test_parse_ollama_executor_returns_kind_and_model() -> None:
-    """判据 2：`ollama:<model>` ⇒ `(ollama, model)`。"""
-    kind, model = jobs_mod.parse_executor("ollama:qwen3.5:0.8b")
-    assert kind == "ollama"
-    assert model == "qwen3.5:0.8b"
+def test_parse_deepseek_executor_returns_kind_and_model() -> None:
+    """判据 2：`deepseek:<model>` ⇒ `(deepseek, model)`。"""
+    kind, model = jobs_mod.parse_executor("deepseek:deepseek-flash")
+    assert kind == "deepseek"
+    assert model == "deepseek-flash"
+
+
+def test_parse_ollama_executor_is_rejected_as_retired() -> None:
+    """判据 3（TASK-059）：`ollama:<model>` ⇒ **400**（老大拍板「不要 ollama」）。
+
+    * **文案要说清为什么**（不是「不认识」）；
+    * ⚠️ **反向验证**：把 `ollama` 放回 `ANALYTIC_EXECUTORS` ⇒ 这条会红。
+    """
+    with pytest.raises(jobs_mod.JobInvalid) as excinfo:
+        jobs_mod.parse_executor("ollama:qwen3.5:0.8b")
+    message = str(excinfo.value)
+    assert "ollama" in message
+    assert "移除" in message
+    assert "ollama" not in jobs_mod.ANALYTIC_EXECUTORS
 
 
 # ══════════════════════════ 2. 白名单（非法模型 ⇒ 400）══════════
@@ -174,13 +188,17 @@ def test_unknown_kimi_model_is_rejected() -> None:
     assert "xxx" in str(excinfo.value)
 
 
-def test_unknown_ollama_model_is_rejected() -> None:
-    """判据 3：`ollama:xxx` ⇒ 400（白名单外）。"""
+def test_ollama_is_rejected_even_when_whitelisted() -> None:
+    """判据 3（TASK-059）：`ollama:xxx` ⇒ **400**，**即使白名单里有 ollama**。
+
+    * **退役的执行器不是「白名单放行」** —— 它整类被拒
+      （否则老大手滑加回去就悄悄复活了）。
+    """
     with pytest.raises(jobs_mod.JobInvalid) as excinfo:
         jobs_mod.parse_executor(
-            "ollama:xxx", allowed_models={"ollama": ["qwen3.5:0.8b"]}
+            "ollama:xxx", allowed_models={"ollama": ["xxx", "qwen3.5:0.8b"]}
         )
-    assert "xxx" in str(excinfo.value)
+    assert "移除" in str(excinfo.value)
 
 
 def test_hand_executor_is_still_rejected() -> None:
@@ -541,6 +559,265 @@ def test_ollama_success_result(monkeypatch) -> None:
     assert result.error == ""
 
 
+# ══════════════════════════ 8. DeepSeek 适配器（TASK-059）════════════════════
+
+
+def _fake_urlopen_payload(payload: dict) -> Any:
+    """造一个假的 `urlopen`（回固定 JSON）。"""
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    def _fake_urlopen(req: Any, timeout: float = 0) -> Any:
+        return _FakeResp(json.dumps(payload).encode("utf-8"))
+
+    return _fake_urlopen
+
+
+def test_deepseek_models_are_the_two_official_ones() -> None:
+    """判据 4（TASK-059）：DeepSeek 白名单 = 官方只认的那两个。
+
+    * ⚠️ **不含 `deepseek-v4.1-flash`**（那一档本机不可用）。
+    """
+    assert adapters_mod.deepseek_models() == ["deepseek-flash", "deepseek-v4-pro"]
+
+
+def test_deepseek_model_outside_whitelist_raises(monkeypatch) -> None:
+    """判据 4（TASK-059）：白名单外的模型 ⇒ **明确失败**（不真发请求）。"""
+    with pytest.raises(adapters_mod.AdapterError) as excinfo:
+        adapters_mod.run_deepseek("问题", model="deepseek-v4.1-flash", timeout_s=5)
+    assert "deepseek-v4.1-flash" in str(excinfo.value)
+    assert "deepseek-flash" in str(excinfo.value)
+
+
+def test_deepseek_without_key_fails_explicitly(monkeypatch) -> None:
+    """判据 2（TASK-059）：**没 key ⇒ 明确失败**（**不许假 ok**）。
+
+    * 环境变量与凭据文件**都当没有**；
+    * 结果是 `ok=False` + **真原因**（不是空字符串的假成功）。
+    """
+    monkeypatch.delenv(adapters_mod.DEEPSEEK_API_KEY_ENV, raising=False)
+    monkeypatch.setattr(adapters_mod, "deepseek_api_key", lambda *a, **k: "")
+    result = adapters_mod.run_deepseek("问题", model="deepseek-flash", timeout_s=5)
+    assert result.ok is False
+    assert result.text == ""
+    assert adapters_mod.DEEPSEEK_API_KEY_ENV in result.error
+
+
+def test_deepseek_success_result(monkeypatch) -> None:
+    """判据 2（TASK-059）：正常 ⇒ `ok=True` + 正文（取 `choices[0].message.content`）。"""
+    payload = {"choices": [{"message": {"role": "assistant", "content": "5"}}]}
+    monkeypatch.setattr(
+        adapters_mod.urllib.request, "urlopen", _fake_urlopen_payload(payload)
+    )
+    result = adapters_mod.run_deepseek(
+        "只回复数字 5", model="deepseek-flash", timeout_s=5, api_key="test-key"
+    )
+    assert result.ok is True, result.error
+    assert result.text == "5"
+    assert result.error == ""
+    assert result.executor == "deepseek:deepseek-flash"
+    assert result.model == "deepseek-flash"
+
+
+def test_deepseek_empty_answer_is_failure(monkeypatch) -> None:
+    """判据 2（TASK-059）：答了空 ⇒ **失败**（**不假 ok**）。"""
+    payload = {"choices": [{"message": {"content": "   "}}]}
+    monkeypatch.setattr(
+        adapters_mod.urllib.request, "urlopen", _fake_urlopen_payload(payload)
+    )
+    result = adapters_mod.run_deepseek(
+        "问题", model="deepseek-flash", timeout_s=5, api_key="test-key"
+    )
+    assert result.ok is False
+    assert "正文为空" in result.error
+
+
+def test_deepseek_choices_missing_is_failure(monkeypatch) -> None:
+    """判据 2（TASK-059）：响应里**没有 choices** ⇒ **失败**（**不假 ok**）。"""
+    monkeypatch.setattr(
+        adapters_mod.urllib.request, "urlopen", _fake_urlopen_payload({"id": "x"})
+    )
+    result = adapters_mod.run_deepseek(
+        "问题", model="deepseek-flash", timeout_s=5, api_key="test-key"
+    )
+    assert result.ok is False
+    assert "正文为空" in result.error
+
+
+def test_deepseek_http_error_is_failure(monkeypatch) -> None:
+    """判据 2（TASK-059）：HTTP 4xx ⇒ **失败** + 真错误（**不假 ok**）。"""
+    import urllib.error
+
+    def _raise(req: Any, timeout: float = 0) -> Any:
+        raise urllib.error.HTTPError(
+            "https://api.deepseek.com/v1/chat/completions",
+            400,
+            "Bad Request",
+            {},
+            __import__("io").BytesIO(b'{"error":{"message":"bad model"}}'),
+        )
+
+    monkeypatch.setattr(adapters_mod.urllib.request, "urlopen", _raise)
+    result = adapters_mod.run_deepseek(
+        "问题", model="deepseek-flash", timeout_s=5, api_key="test-key"
+    )
+    assert result.ok is False
+    assert "400" in result.error
+
+
+def test_deepseek_request_carries_key_only_in_header(monkeypatch) -> None:
+    """口径（TASK-059）：**凭据只进请求头**（不落盘、不进 URL、不进 body）。
+
+    * **反向验证**：把 key 从 header 挪到 body ⇒ 这条会红。
+    """
+    seen: dict[str, Any] = {}
+
+    class _FakeResp:
+        def read(self) -> bytes:
+            return json.dumps({"choices": [{"message": {"content": "5"}}]}).encode("utf-8")
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    def _capture(req: Any, timeout: float = 0) -> Any:
+        seen["url"] = req.full_url
+        seen["headers"] = dict(req.header_items())
+        seen["body"] = req.data.decode("utf-8")
+        return _FakeResp()
+
+    monkeypatch.setattr(adapters_mod.urllib.request, "urlopen", _capture)
+    result = adapters_mod.run_deepseek(
+        "只回复数字 5", model="deepseek-flash", timeout_s=5, api_key="secret-key-xyz"
+    )
+    assert result.ok is True, result.error
+    # **URL 里没有 key**。
+    assert "secret-key-xyz" not in seen["url"], seen["url"]
+    # **body 里没有 key**。
+    assert "secret-key-xyz" not in seen["body"], seen["body"]
+    # **key 在请求头的 Authorization 里**。
+    auth = seen["headers"].get("Authorization") or ""
+    assert auth == "Bearer secret-key-xyz", seen["headers"]
+    # **请求体是任务卡点名的形状**。
+    body = json.loads(seen["body"])
+    assert body["model"] == "deepseek-flash"
+    assert body["stream"] is False
+    assert body["messages"] == [{"role": "user", "content": "只回复数字 5"}]
+
+
+def test_deepseek_api_key_reads_env_first(monkeypatch) -> None:
+    """口径（TASK-059）：**环境变量优先**于凭据文件。"""
+    monkeypatch.setenv(adapters_mod.DEEPSEEK_API_KEY_ENV, "from-env")
+    assert adapters_mod.deepseek_api_key() == "from-env"
+
+
+def test_deepseek_api_key_falls_back_to_credentials_file(monkeypatch) -> None:
+    """口径（TASK-059）：环境变量没有 ⇒ 读**凭据文件**（`refs.DEEPSEEK_API_KEY`）。"""
+    monkeypatch.delenv(adapters_mod.DEEPSEEK_API_KEY_ENV, raising=False)
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as folder:
+        creds = Path(folder) / ".credentials.yaml"
+        creds.write_text(
+            "refs:\n  DEEPSEEK_API_KEY: file-key-456\n", encoding="utf-8"
+        )
+        assert adapters_mod.deepseek_api_key(creds) == "file-key-456"
+
+
+def test_deepseek_api_key_missing_returns_empty(monkeypatch) -> None:
+    """口径（TASK-059）：两处都没有 ⇒ **空串**（调用方**明确失败**）。"""
+    monkeypatch.delenv(adapters_mod.DEEPSEEK_API_KEY_ENV, raising=False)
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as folder:
+        creds = Path(folder) / ".credentials.yaml"
+        creds.write_text("refs:\n  OTHER: x\n", encoding="utf-8")
+        assert adapters_mod.deepseek_api_key(creds) == ""
+
+
+def test_make_adapter_returns_deepseek_adapter() -> None:
+    """判据 2（TASK-059）：DeepSeek 适配器**统一接口** + **超时 120 s**（任务卡点名）。"""
+    adapter = adapters_mod.make_adapter(adapters_mod.KIND_DEEPSEEK)
+    assert adapter.kind == "deepseek"
+    assert callable(adapter.run)
+    assert adapter.timeout_s == 120.0
+
+
+def test_claude_env_sets_isolated_config_dir() -> None:
+    """口径（TASK-059）：子进程**必须带** `CLAUDE_CONFIG_DIR`（线路隔离）。
+
+    * **为什么**：全局 `~/.claude/settings.json` 的 `env` 块
+      （`ANTHROPIC_BASE_URL` 指 DeepSeek）**优先级高于进程环境变量**
+      ⇒ 不隔离 ⇒ 请求打到别的线路 ⇒ `gemini-4-argon` 报 **400**。
+    * **反向验证**：去掉这个参数 ⇒ 这条会红。
+    """
+    provider = {"baseUrl": "https://llmapi.pro", "token": "t"}
+    env = adapters_mod.claude_env(provider, "gemini-4-argon", config_dir="/tmp/x")
+    assert env["CLAUDE_CONFIG_DIR"] == "/tmp/x"
+
+
+def test_claude_env_without_config_dir_leaves_it_unset() -> None:
+    """口径（TASK-059）：**没给隔离目录 ⇒ 不设那个变量**（不硬塞）。"""
+    provider = {"baseUrl": "https://llmapi.pro", "token": "t"}
+    env = adapters_mod.claude_env(provider, "claude-opus-5-5")
+    assert "CLAUDE_CONFIG_DIR" not in env
+
+
+def test_claude_settings_payload_has_no_env_block() -> None:
+    """口径（TASK-059）：临时 settings **不含 `env` 块**（凭据与线路都靠环境变量）。
+
+    * **为什么**：settings 里的 `env` 块**优先级高于进程环境变量**
+      ⇒ 写了反而会把注入的线路盖掉。
+    """
+    payload = adapters_mod.claude_settings_payload()
+    assert "env" not in payload, payload
+
+
+def test_claude_run_passes_isolated_config_dir(monkeypatch) -> None:
+    """口径（TASK-059）：`run_claude` 真的把**隔离目录**传给了子进程。
+
+    * **用假 `_run_process` 截住**（不真跑 CLI）；
+    * 断言环境变量里**有** `CLAUDE_CONFIG_DIR`，且**那个目录是空的**
+      （⇒ 读不到全局 settings）。
+    """
+    captured: dict[str, object] = {}
+
+    def _fake_run(cmd, *, cwd, env, timeout_s):
+        captured["env"] = dict(env or {})
+        captured["cmd"] = list(cmd)
+        return 0, json.dumps({"result": "42"}), "", False
+
+    monkeypatch.setattr(adapters_mod, "_run_process", _fake_run)
+    monkeypatch.setattr(
+        adapters_mod, "claude_provider", lambda: {"baseUrl": "https://llmapi.pro", "token": "t"}
+    )
+    result = adapters_mod.run_claude("问题", model="gemini-4-argon", timeout_s=5)
+    assert result.ok is True, result.error
+
+    env = captured["env"]
+    assert isinstance(env, dict)
+    config_dir = str(env.get("CLAUDE_CONFIG_DIR") or "")
+    assert config_dir, env
+    # **那个目录是空的**（⇒ 没有全局 settings / hooks / plugins）。
+    assert list(Path(config_dir).iterdir()) == [], config_dir
+    # **线路变量仍按注入的来**（base_url / token / model）。
+    assert env["ANTHROPIC_BASE_URL"] == "https://llmapi.pro", env
+    assert env["ANTHROPIC_MODEL"] == "gemini-4-argon", env
+
+
 def test_make_adapter_returns_each_kind() -> None:
     """三个执行器都能造出适配器（**统一接口**）。"""
     for kind in adapters_mod.ANALYTIC_KINDS:
@@ -575,7 +852,7 @@ def test_adapter_timeout_is_failure() -> None:
 def test_three_executors_queue_in_order(tmp_path: Path) -> None:
     """判据 4：**3 条不同执行器**排队 ⇒ 按序执行、**互不覆盖状态**。
 
-    * 顺序按提交顺序（worker → claude → ollama）；
+    * 顺序按提交顺序（worker → claude → deepseek）；
     * 每条 job 的 `executor` / `model` **各自独立**（不串）。
     """
     order: list[str] = []
@@ -615,7 +892,7 @@ def test_three_executors_queue_in_order(tmp_path: Path) -> None:
     jobs = [
         runner.submit("第一条"),
         runner.submit("第二条", "claude:claude-opus-5-5"),
-        runner.submit("第三条", "ollama:qwen3.5:0.8b"),
+        runner.submit("第三条", "deepseek:deepseek-flash"),
     ]
     assert [job["position"] for job in jobs] == [1, 2, 3], jobs
     for job in jobs:
@@ -628,24 +905,83 @@ def test_three_executors_queue_in_order(tmp_path: Path) -> None:
     assert listed[jobs[0]["job_id"]]["executor"] == "worker:headless"
     assert listed[jobs[1]["job_id"]]["executor"] == "claude:claude-opus-5-5"
     assert listed[jobs[1]["job_id"]]["model"] == "claude-opus-5-5"
-    assert listed[jobs[2]["job_id"]]["executor"] == "ollama:qwen3.5:0.8b"
-    assert listed[jobs[2]["job_id"]]["model"] == "qwen3.5:0.8b"
+    assert listed[jobs[2]["job_id"]]["executor"] == "deepseek:deepseek-flash"
+    assert listed[jobs[2]["job_id"]]["model"] == "deepseek-flash"
 
 
 def test_registry_lists_available_models_shape() -> None:
-    """白名单：`list_available_models()` ⇒ 三个键都在（**读不到就空列表**）。"""
+    """白名单：`list_available_models()` ⇒ 四个键都在（**读不到就空列表**）。"""
     models = registry_mod.list_available_models()
     for kind in adapters_mod.ANALYTIC_KINDS:
         assert kind in models, models
         assert isinstance(models[kind], list), models
 
 
-def test_registry_claude_featured_models_are_subset_of_line() -> None:
-    """白名单：Claude 精选清单 ⊆ 线路真有的模型（**不写不存在的模型**）。"""
+def test_registry_dispatch_models_are_exactly_six() -> None:
+    """判据 1（TASK-059）：派活清单**恰好 6 档**，**顺序**与钦定一致。
+
+    * **不多不少**（6 个）；
+    * **顺序**照抄（页面照着渲染 ⇒ 老大看到的就是钦定顺序）；
+    * **没有 ollama**（已移除）。
+    """
+    items = registry_mod.list_dispatch_models()
+    assert len(items) == 6, items
+    assert [item["id"] for item in items] == [
+        "claude-opus-5-5",
+        "claude-fable-5-2",
+        "kimi-k3.1-pro",
+        "deepseek-flash",
+        "gemini-4-argon",
+        "gpt-6-astra",
+    ], items
+    for item in items:
+        assert item["label"], item
+        assert item["executor"], item
+        assert item["model"], item
+        assert item["note"], item
+    # **没有 ollama**（老大拍板「不要 ollama」）。
+    assert all(item["executor"] != "ollama" for item in items), items
+
+
+def test_registry_dispatch_models_are_copies() -> None:
+    """口径：`list_dispatch_models()` 返回**副本**（改不动常量）。"""
+    items = registry_mod.list_dispatch_models()
+    items[0]["label"] = "被人改了"
+    assert registry_mod.list_dispatch_models()[0]["label"] == "Claude Opus 5.5"
+
+
+def test_registry_available_models_derive_from_curated() -> None:
+    """口径：派活白名单**由精选 6 档派生**（不另搞一套）。"""
+    allowed = registry_mod.list_available_models()
+    for item in registry_mod.list_dispatch_models():
+        assert item["model"] in allowed[item["executor"]], (item, allowed)
+    # **ollama 的键保留但永远为空**（整类已移除）。
+    assert allowed["ollama"] == [], allowed
+
+
+def test_registry_unavailable_model_note_for_deepseek_v41_flash() -> None:
+    """判据 4（TASK-059）：`deepseek-v4.1-flash` 的说明写清「请用 deepseek-flash」。"""
+    note = registry_mod.unavailable_model_note("deepseek:deepseek-v4.1-flash")
+    assert "本机不可用" in note, note
+    assert "deepseek-flash" in note, note
+    # **可用的那档没有说明**（空串）。
+    assert registry_mod.unavailable_model_note("deepseek:deepseek-flash") == ""
+
+
+def test_registry_claude_models_are_subset_of_line() -> None:
+    """诊断：Claude 精选清单 ∩ 线路真有的模型（**不写不存在的模型**）。
+
+    * ⚠️ 这条是**诊断**口径（`claude_models()`），**不管派活** ——
+      派活认的是**写死的 6 档**（`list_dispatch_models()`）。
+    """
     available = set(adapters_mod.llmapi_models())
     if not available:
         pytest.skip("llmapi 线路读不到（离线）")
     listed = registry_mod.claude_models()
-    assert listed, listed
+    curated = {
+        item["model"]
+        for item in registry_mod.list_dispatch_models()
+        if item["executor"] == "claude"
+    }
     assert set(listed) <= available, listed
-    assert set(listed) <= set(registry_mod.CLAUDE_FEATURED_MODELS), listed
+    assert set(listed) <= curated, listed

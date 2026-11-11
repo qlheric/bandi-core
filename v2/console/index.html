@@ -677,11 +677,12 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
   line-height: 1.7;
 }
 
-/* 模型下拉（**级联**：跟着执行器走）—— 比执行器框窄一点，视觉上从属。 */
+/* 派活下拉（TASK-059：显示的是**显示名**，如「Claude Fable 5.2」）。 */
 .dispatch__model {
-  max-width: 260px;
-  font-family: var(--font-mono);
-  font-size: 13.5px;
+  min-width: 260px;
+  max-width: 360px;
+  font-family: var(--font-ui);
+  font-size: 16.5px;
 }
 
 .dispatch__advise {
@@ -912,9 +913,9 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
           <span class="card__title">派活</span>
           <span class="card__note" id="dispatch-note">—</span>
         </div>
-        <p class="readonly-note">执行器分两类：<b>worker</b>（飞书 worker profile，
-          <b>会跑活</b>）与 <b>分析型执行器</b>
-          （<code>claude</code> / <code>kimi</code> / <code>ollama</code> + 选模型）。
+        <p class="readonly-note">下拉里<b>只有 6 个精选模型</b>（老大钦定）：
+          <b>Claude Opus 5.5</b> / <b>Claude Fable 5.2</b> / <b>Kimi K3.1 Pro</b> /
+          <b>DeepSeek Flash</b> / <b>Gemini 4</b> / <b>GPT-6 Astra</b>。
           <b>分析型执行器只分析、只回答，不改任何文件</b>——
           <b>代码改动走脑侧 TASK 卡</b>，控制台不派改代码的活。
           <b>手派单走脑侧 TASK 卡</b>，控制台不派手。
@@ -924,8 +925,7 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
           <textarea class="dispatch__prompt" id="dispatch-prompt"
                     placeholder="一句话说清要做什么"></textarea>
           <div class="dispatch__row">
-            <select class="sel" id="dispatch-executor"></select>
-            <select class="sel dispatch__model" id="dispatch-model"></select>
+            <select class="sel dispatch__model" id="dispatch-executor"></select>
             <button class="btn" id="btn-dispatch">提交这条活</button>
             <span class="dispatch__note" id="dispatch-result">—</span>
           </div>
@@ -1310,14 +1310,22 @@ const JOB_LABELS = {
   queued: "排队中", running: "跑着呢", ok: "完成", failed: "失败", timeout: "超时"
 };
 
-/** 分析型执行器的说明（**只分析，不改文件**）。 */
+/**
+ * 派活下拉的说明（**只分析，不改文件**）。
+ *
+ * **TASK-059 起只有 6 档**（老大钦定）⇒ 下面这张表按**执行器**给说明，
+ * 选中哪一档就把那一档的 `note` 显示在下拉旁边。
+ */
 const ANALYTIC_ADVICE = {
   claude: "Claude Code 分析执行器 —— 只读（临时配置禁写文件与命令），只回答、不改代码。",
   kimi: "Kimi 分析执行器 —— 只读（只读 agent 定义，无写工具），只回答、不改代码。",
-  ollama: "Ollama 本地分析执行器 —— 纯生成接口（没有工具），只回答、不改代码。"
+  deepseek: "DeepSeek 官方 API 直连 —— 纯 chat 接口（没有工具），只回答、不改代码。"
 };
 
-/** 当前选中的执行器串 ⇒ `{kind, value}`（kind 为 worker / claude / kimi / ollama）。 */
+/** 派活下拉旁的固定说明（TASK-059 · 6 档口径）。 */
+const DISPATCH_NOTE = "分析型（只读）；DeepSeek 档为 deepseek-flash（v4.1-flash 本机不可用，见 note）";
+
+/** 当前选中的执行器串 ⇒ `{kind, value}`（kind 为 claude / kimi / deepseek）。 */
 function currentDispatchExecutor() {
   const raw = $("dispatch-executor").value || "";
   const idx = raw.indexOf(":");
@@ -1325,80 +1333,62 @@ function currentDispatchExecutor() {
   return { kind: raw.slice(0, idx), value: raw.slice(idx + 1) };
 }
 
-/** 填执行器下拉框（**分组**：worker 一组，三个分析型各一组）。 */
+/**
+ * 填派活下拉框（TASK-059 · **只有 6 个精选模型**）。
+ *
+ * * 下拉的**显示名**是 `label`（如「Claude Fable 5.2」），
+ *   **value** 是 `执行器:模型`（如 `claude:claude-fable-5-2`）；
+ * * **worker / ollama 都不在这个下拉里** —— worker 跑飞书与审批链路，
+ *   ollama 已被老大拍板移除 ⇒ 这里只放**分析型**的 6 档；
+ * * 数据源：`/api/executors/settings` 的 `options.dispatch_models`
+ *   （**写死的 6 档** ⇒ 永远有内容，不依赖线路）。
+ */
 function renderDispatchExecutors() {
   const sel = $("dispatch-executor");
   const options = (executorSettings && executorSettings.options) || {};
-  const profiles = options.worker_profiles || [];
-  const models = options.models || {};
-  const current = (executorSettings && executorSettings.current) || {};
-  const def = current.default_worker_profile || "";
+  const list = options.dispatch_models || [];
 
-  let html = "";
-  if (profiles.length) {
-    html += '<optgroup label="worker（会跑活）">'
-      + profiles.map(function (p) {
-        return '<option value="worker:' + esc(p) + '"'
-          + (p === def ? " selected" : "") + ">worker:" + esc(p) + "</option>";
-      }).join("")
-      + "</optgroup>";
-  }
-  ["claude", "kimi", "ollama"].forEach(function (kind) {
-    const list = models[kind] || [];
-    if (!list.length) { return; }
-    html += '<optgroup label="' + esc(kind) + '（只分析）">'
-      + list.map(function (m) {
-        return '<option value="' + esc(kind + ":" + m) + '">' + esc(m) + "</option>";
-      }).join("")
-      + "</optgroup>";
-  });
-
-  if (!html) {
-    sel.innerHTML = '<option value="">(没读到可用的执行器)</option>';
+  if (!list.length) {
+    sel.innerHTML = '<option value="">(没读到可用的模型)</option>';
+    sel.disabled = true;
     renderDispatchModels();
     return;
   }
-  sel.innerHTML = html;
+  sel.disabled = false;
+  sel.innerHTML = list.map(function (item) {
+    const value = String(item.executor || "") + ":" + String(item.model || "");
+    return '<option value="' + esc(value) + '"'
+      + ' data-kind="' + esc(item.executor || "") + '"'
+      + ' data-note="' + esc(item.note || "") + '"'
+      + ">" + esc(item.label || value) + "</option>";
+  }).join("");
   renderDispatchModels();
 }
 
-/** 填模型下拉框（**级联**：跟着执行器走；worker 没模型 ⇒ 置灰）。 */
+/**
+ * 填下拉旁的说明（**跟着选中的那一档走**）。
+ *
+ * * 选中哪一档就显示那一档的 `note` + 执行器的只读说明；
+ * * 末尾固定附一句 6 档口径说明（**DeepSeek 档是 deepseek-flash**）。
+ */
 function renderDispatchModels() {
-  const modelSel = $("dispatch-model");
+  const sel = $("dispatch-executor");
   const advise = $("dispatch-advise");
   const picked = currentDispatchExecutor();
-  const options = (executorSettings && executorSettings.options) || {};
-  const models = options.models || {};
 
-  if (picked.kind === "worker" || !picked.kind) {
-    modelSel.innerHTML = '<option value="">（worker 不选模型）</option>';
-    modelSel.disabled = true;
-    advise.textContent = picked.kind === "worker"
-      ? "worker 会真的执行任务（飞书 worker profile）—— 派活前想清楚。"
-      : "先选一个执行器。";
+  if (!picked.kind) {
+    advise.textContent = DISPATCH_NOTE;
     return;
   }
-  const list = models[picked.kind] || [];
-  if (!list.length) {
-    modelSel.innerHTML = '<option value="">(没读到可用模型)</option>';
-    modelSel.disabled = true;
-    advise.textContent = ANALYTIC_ADVICE[picked.kind] || "";
-    return;
-  }
-  modelSel.disabled = false;
-  modelSel.innerHTML = list.map(function (m) {
-    return '<option value="' + esc(m) + '">' + esc(m) + "</option>";
-  }).join("");
-  advise.textContent = ANALYTIC_ADVICE[picked.kind] || "";
+  const option = sel.options[sel.selectedIndex];
+  const note = (option && option.getAttribute("data-note")) || "";
+  const kindNote = ANALYTIC_ADVICE[picked.kind] || "";
+  advise.textContent = (note ? note + " —— " : "") + kindNote + " " + DISPATCH_NOTE;
 }
 
-/** 提交时用的执行器串（**kind:model**；worker 没模型 ⇒ 只有 kind:profile）。 */
+/** 提交时用的执行器串（**执行器:模型** —— 下拉的 value 就是它）。 */
 function dispatchExecutorValue() {
-  const raw = $("dispatch-executor").value || "";
-  const picked = currentDispatchExecutor();
-  if (picked.kind === "worker") { return raw; }
-  const model = $("dispatch-model").value || "";
-  return model ? (picked.kind + ":" + model) : "";
+  return $("dispatch-executor").value || "";
 }
 
 /** 提交一条活 —— **先二次确认**，再 POST（401 复用 token 框）。 */
@@ -1412,7 +1402,7 @@ async function submitDispatch() {
   }
   const executor = dispatchExecutorValue();
   if (!executor) {
-    note.textContent = "先选一个执行器（分析型执行器还要选模型）。";
+    note.textContent = "先选一个模型（6 档里的一个）。";
     return;
   }
   if (!window.confirm("派这条活给 " + executor + "？\n\n"

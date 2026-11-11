@@ -732,3 +732,206 @@ def test_update_settings_rejects_bad_value_without_side_effects(
 
     assert path.read_bytes() == before
     assert reg.list_snapshots(data_dir) == []
+
+
+# ══════════════════════════ T20c：模型收敛到 6 档（TASK-059）══════════════════
+
+
+def _fake_analytic_runner(tmp_path: Path):
+    """造一个**带分析型执行器**的派活执行器（**假适配器** ⇒ 不真跑任何 CLI）。
+
+    * 派活白名单用**真口径**（`reg.list_available_models()` = 老大钦定的 6 档）
+      ⇒ 这条链验的是**真白名单**（不是注入的假名单）。
+    """
+
+    from v2.console import executors_adapters as adapters_mod
+    from v2.console import jobs as jobs_mod
+
+    class _Result:
+        success = True
+        reason_kind = "completed"
+        text = "干完了"
+
+    return jobs_mod.JobRunner(
+        store=jobs_mod.JobStore(tmp_path / "console" / "jobs.jsonl"),
+        worker_factory=lambda executor: (lambda prompt: _Result()),
+        analytic_factory=lambda executor: (lambda prompt: adapters_mod.AdapterResult(
+            ok=True, exit=0, text="分析完了。", duration_ms=1
+        )),
+        profiles_fn=lambda: ["headless", "web"],
+        models_fn=lambda: reg.list_available_models(),
+        default_profile_fn=lambda: "headless",
+        timeout_s=360.0,
+    )
+
+
+def test_dispatch_ollama_model_returns_400_as_retired(
+    serve, tmp_path: Path, fake_options
+) -> None:
+    """判据 3（TASK-059）：`ollama:xxx` ⇒ **400**（**已从派活里移除**）。
+
+    * **文案要说清为什么**（老大拍板「收敛、不要 ollama」）。
+    * **反向验证**：把 `ollama` 放回 `ANALYTIC_EXECUTORS` ⇒ 这条会红。
+    """
+    with serve(job_runner=_fake_analytic_runner(tmp_path)) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "executor": "ollama:xxx"},
+        )
+    assert status == 400, raw
+    assert payload["error"]["code"] == "bad_request"
+    assert "移除" in payload["error"]["message"], payload
+
+
+def test_dispatch_deepseek_v41_flash_returns_400_with_hint(
+    serve, tmp_path: Path, fake_options
+) -> None:
+    """判据 4（TASK-059）：`deepseek-v4.1-flash` ⇒ **400**，文案说「请用 deepseek-flash」。
+
+    * **不是**「不在清单里」（老大会以为是自己写错了）。
+    """
+    with serve(job_runner=_fake_analytic_runner(tmp_path)) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "executor": "deepseek:deepseek-v4.1-flash"},
+        )
+    assert status == 400, raw
+    assert payload["error"]["code"] == "bad_request"
+    message = payload["error"]["message"]
+    assert "本机不可用" in message, message
+    assert "deepseek-flash" in message, message
+
+
+def test_dispatch_deepseek_flash_returns_202(
+    serve, tmp_path: Path, fake_options
+) -> None:
+    """判据 2（TASK-059）：`deepseek:deepseek-flash` ⇒ **202**（钦定档位）。"""
+    with serve(job_runner=_fake_analytic_runner(tmp_path)) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "只回复数字 5", "executor": "deepseek:deepseek-flash"},
+        )
+    assert status == 202, raw
+    assert payload["executor"] == "deepseek:deepseek-flash"
+    assert payload["model"] == "deepseek-flash"
+    assert payload["capability"] == "advisory"
+
+
+def test_dispatch_unknown_claude_model_returns_400(
+    serve, tmp_path: Path, fake_options
+) -> None:
+    """判据 3（TASK-059）：`claude:not-a-model` ⇒ **400**（白名单外）。"""
+    with serve(job_runner=_fake_analytic_runner(tmp_path)) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base,
+            "/api/dispatch",
+            method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "干点活", "executor": "claude:not-a-model"},
+        )
+    assert status == 400, raw
+    assert payload["error"]["code"] == "bad_request"
+    assert "not-a-model" in payload["error"]["message"], payload
+
+
+def test_executors_settings_dispatch_models_are_exactly_six(
+    serve, data_dir: Path, fake_options
+) -> None:
+    """判据 1（TASK-059）：`/api/executors/settings` ⇒ `dispatch_models` **恰好 6 项**。
+
+    * **顺序**与老大钦定的一致；
+    * **无 ollama**；
+    * **显示名**是给人看的（`label`），**value** 是 `执行器:模型`。
+    """
+    with serve() as base:
+        status, raw, payload = fetch(base, "/api/executors/settings")
+    assert status == 200, raw
+    items = payload["dispatch_models"]
+    assert len(items) == 6, items
+    assert [item["label"] for item in items] == [
+        "Claude Opus 5.5",
+        "Claude Fable 5.2",
+        "Kimi K3.1 Pro",
+        "DeepSeek Flash",
+        "Gemini 4",
+        "GPT-6 Astra",
+    ], items
+    assert [f"{item['executor']}:{item['model']}" for item in items] == [
+        "claude:claude-opus-5-5",
+        "claude:claude-fable-5-2",
+        "kimi:moonshot-cn/kimi-k3.1-pro",
+        "deepseek:deepseek-flash",
+        "claude:gemini-4-argon",
+        "claude:gpt-6-astra",
+    ], items
+    assert all(item["executor"] != "ollama" for item in items), items
+    # **options 里也有同一份**（下拉框的数据源）。
+    assert payload["options"]["dispatch_models"] == items
+
+
+def test_executors_settings_model_whitelist_shape(
+    serve, data_dir: Path, fake_options
+) -> None:
+    """判据 §3（TASK-059）：`options.models` ⇒ 四个键都在（**ollama 为空**）。
+
+    * 派活白名单**由 6 档派生**（不是动态拼的）；
+    * **ollama 的键保留但永远为空**（整类已移除）。
+    """
+    with serve() as base:
+        status, raw, payload = fetch(base, "/api/executors/settings")
+    assert status == 200, raw
+    models = payload["options"]["models"]
+    for kind in ("claude", "kimi", "deepseek", "ollama"):
+        assert kind in models, models
+        assert isinstance(models[kind], list), models
+    assert models["ollama"] == [], models
+    assert models["deepseek"] == ["deepseek-flash"], models
+
+
+def test_page_dispatch_dropdown_shows_six_curated_labels() -> None:
+    """判据 1（TASK-059）：派活下拉**只有 6 个精选模型**（显示名 + `执行器:模型`）。
+
+    * **显示名**是给人看的（`label`）；
+    * **下拉旁的固定说明**要写清 DeepSeek 档是 `deepseek-flash`；
+    * **页面里不再有 worker / ollama 的下拉项**（只留 6 档）。
+    """
+    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    # **下拉的数据源是 `dispatch_models`**（后端给的 6 档）。
+    assert "options.dispatch_models" in text
+    # **固定说明**（任务卡点名的那句）。
+    assert "DeepSeek 档为 deepseek-flash" in text
+    # **value 是 `执行器:模型`**，label 是显示名。
+    assert "item.executor" in text and "item.model" in text
+    # **旧的分组下拉没了**（worker / claude / kimi / ollama 各一组）。
+    assert "worker（会跑活）" not in text
+    assert '["claude", "kimi", "ollama"]' not in text
+    # **worker 不在这个下拉里**（它继续跑飞书 / 审批链路）。
+    dispatch_block = text.split("function renderDispatchExecutors")[1].split(
+        "function dispatchExecutorValue"
+    )[0]
+    assert "worker_profiles" not in dispatch_block, dispatch_block
+
+
+def test_page_has_no_dispatch_model_cascade_select() -> None:
+    """判据 1（TASK-059）：**模型级联下拉已合并**（6 档一个下拉 ⇒ 不用再选模型）。
+
+    * 旧的 `dispatch-model` 那个 `<select>` **不存在了**；
+    * 派活行**只留一个**下拉（`dispatch-executor`）。
+    """
+    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    assert 'id="dispatch-model"' not in text
+    assert '$("dispatch-model")' not in text
+    assert 'id="dispatch-executor"' in text
