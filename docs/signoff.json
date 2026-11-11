@@ -1,0 +1,10 @@
+{
+  "signoffs": [
+    {
+      "signer": "DSH（代签，标准 v0.1 允许小改代签）",
+      "scope": "bandi-core/repo",
+      "timestamp": "2026-11-12T02:27:34+08:00",
+      "note": "本次变更仅新增规范文档与编排脚本（docs/ + scripts/dev_gate.py + scripts/rollback.ps1），无运行时行为变更；代签待老大确认。"
+    }
+  ]
+}

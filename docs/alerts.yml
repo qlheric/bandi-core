@@ -1,0 +1,24 @@
+groups:
+  - name: bandi-core
+    rules:
+      - alert: BandiM1Degraded
+        expr: probe_success{job="m1-healthz"} == 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "班底 M1 控制面降级或不可用"
+      - alert: BandiConsoleDown
+        expr: probe_success{job="console-health"} == 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "班底控制台不可用"
+      - alert: BandiDailyMissing
+        expr: time() - bandi_daily_last_success_timestamp > 93600
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "班底日报超过 26 小时没有成功"
