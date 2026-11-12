@@ -7,15 +7,18 @@
 
 ## 三条路
 
+**2026-11-13 起：脑可直接执行 `/review`、`/code-review`** —— DSH 插件 `@qlheric/dsh-review-command`
+注册了工具 `run_review_command`（白名单两条命令，走 `ctx.commands.execute`）。
+命令返回结算结果；审查报告会由命令异步 followup 回会话，脑把报告落盘后仍用本收集器记账。
+
 | 件 | 怎么跑 | 入口 |
 |---|---|---|
 | L2-1 `7d-code-reviewer` | 脑加载 skill 后按 SKILL.md 审，产出 md/html | `--seven-d <报告>` |
-| L2-2 `@michengai/dsh-code-review` | **老大在 DSH 会话发 `/review`**，把输出存文件 | `--review <文件>` |
-| L2-3 `dsh-command-code-review` | **老大在 DSH 会话发 `/code-review`**，把输出存文件 | `--code-review <文件>` |
+| L2-2 `@michengai/dsh-code-review` | 脑调 `run_review_command(name=review, input=...)`；报告 followup 回会话后落盘 | `--review <文件>` |
+| L2-3 `dsh-command-code-review` | 脑调 `run_review_command(name=code-review, input=...)`；报告 followup 回会话后落盘 | `--code-review <文件>` |
 
-> 为什么 L2-2/L2-3 要人工发：它们是 **DSH 交互命令**（`commands` 服务注册），
-> agent 工具面没有执行命令的 API；`dsh headless` 只把文本当任务，不路由斜杠命令。
-> 本入口负责“收 + 校验 + 记账”，不假装执行。
+> 命令执行已打通（`run_review_command` → `commands.execute`）；本收集器仍只负责“收 + 校验 + 记账”，不冒充执行。
+> 若插件未装/被禁用，回退：老大在 DSH 会话发命令，输出存文件后指进来。
 
 ## 命令
 

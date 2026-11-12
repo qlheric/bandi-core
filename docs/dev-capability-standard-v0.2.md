@@ -119,8 +119,8 @@ RESULT（附）：门 verdict JSON 路径 + L2 报告（file:line）+ 未覆盖�
 | 件 | 工具面 | 执行方式 | 留痕要求 |
 |---|---|---|---|
 | `7d-code-reviewer` | `skill` 工具 | `skill 7d-code-reviewer` 后按其 SKILL.md 审 | HTML/文本报告路径 + file:line 清单 |
-| `@michengai/dsh-code-review` | **DSH 会话命令** `/review` | 在 DSH 会话里发 `/review`（agent 工具面不可直调） | 会话/时间/报告路径；未执行写"需人工命令"+替代件 |
-| `dsh-command-code-review` | **DSH 会话命令** `/code-review` | 发 `/code-review`（同上） | 同上 |
+| `@michengai/dsh-code-review` | **命令工具** `run_review_command` | 脑调 `run_review_command(name=review, input=…)`（白名单命令入口） | 报告落盘 + 收集器记账 |
+| `dsh-command-code-review` | **命令工具** `run_review_command` | 脑调 `run_review_command(name=code-review, input=…)` | 同上 |
 
 - RESULT 模板 §3.1 三行**缺一不可**；L2 仍是 advisory、不进合并门，但"没有留痕"判验收不合格。
 统一入口：`scripts/l2_review.py`（收报告 + 校验缺件 + 产出 `var/l2/<ts>.json`；命令件未执行时标 `substituted`，不冒充 `executed`）。

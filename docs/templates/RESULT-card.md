@@ -25,8 +25,8 @@
 | # | 件 | 执行方式 | 结果 | 报告/记录（file:line 或路径） | 与生成手不同供应商 |
 |---|---|---|---|---|---|
 | L2-1 | `7d-code-reviewer`（skill） | `skill 7d-code-reviewer` | 已执行/未执行+原因 | <报告路径或 findings> | 是/否 |
-| L2-2 | `@michengai/dsh-code-review`（`/review`） | DSH 会话命令 `/review` | 已执行/未执行+原因 | <记录/报告路径> | 是/否 |
-| L2-3 | `dsh-command-code-review`（`/code-review`） | DSH 会话命令 `/code-review` | 已执行/未执行+原因 | <记录/报告路径> | 是/否 |
+| L2-2 | `@michengai/dsh-code-review`（`/review`） | `run_review_command(name=review)` | 已执行/未执行+原因 | <报告路径> | 是/否 |
+| L2-3 | `dsh-command-code-review`（`/code-review`） | `run_review_command(name=code-review)` | 已执行/未执行+原因 | <报告路径> | 是/否 |
 
 > 规则：**三行缺一不可**；未执行的必须写清"为什么（工具面不可达/会话命令需人工）+ 用了哪件替代（附替代件报告）"。
 > L2 只作 advisory，**不进合并门**；但"没有留痕"本身就是门不合格。
