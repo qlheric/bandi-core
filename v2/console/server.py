@@ -547,7 +547,8 @@ def read_brief_next_run(repo_root: Path) -> dict[str, Any]:
     matches = NEXT_RUN_RE.findall(text)
     if not matches:
         return {"available": False, "next_run_at": None, "source": rel}
-    # `loop.log` 记的是本地时间（naive）⇒ 用本机时区转成带偏移的 ISO
+    # `loop.log` 记的是 Asia/Shanghai 本地墙钟（loop.ps1 用 Get-Date 写）⇒ 固定按上海时区解析；
+    # 不跟随进程 TZ（否则 CI 的 UTC 会把偏移算错）。
     try:
         local = datetime.strptime(matches[-1], "%Y-%m-%d %H:%M").replace(
             tzinfo=zone("Asia/Shanghai")
