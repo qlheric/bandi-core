@@ -429,6 +429,7 @@ try {
         }
     }
 } catch {
+    # 进程枚举失败：状态展示按未运行处理，不中断安装/巡检
     $running = $false
     $dailyRunning = $false
     $dailyProcCount = 0
@@ -442,6 +443,7 @@ try {
         }
     }
 } catch {
+    # 进程枚举失败：按未运行展示，不中断
     $m1Running = $false
     $m1ProcCount = 0
 }
@@ -470,6 +472,7 @@ try {
         $m1Health = "异常（HTTP $($resp.StatusCode)）"
     }
 } catch {
+    # 健康探针失败：按未响应展示，不中断
     $m1Health = '未响应'
 }
 

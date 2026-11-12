@@ -37,7 +37,10 @@ function Test-M1Health([string]$baseUrl) {
     try {
         $resp = Invoke-WebRequest -Uri ($baseUrl.TrimEnd('/') + '/healthz') -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
         return ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300)
-    } catch { return $false }
+    } catch {
+        # 探活失败按未启动处理（仅用于状态判断，不中断启动流程）
+        return $false
+    }
 }
 
 # ── 1) Python / venv ─────────────────────────────────────────────────────
