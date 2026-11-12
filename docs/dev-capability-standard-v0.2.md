@@ -123,6 +123,7 @@ RESULT（附）：门 verdict JSON 路径 + L2 报告（file:line）+ 未覆盖�
 | `dsh-command-code-review` | **DSH 会话命令** `/code-review` | 发 `/code-review`（同上） | 同上 |
 
 - RESULT 模板 §3.1 三行**缺一不可**；L2 仍是 advisory、不进合并门，但"没有留痕"判验收不合格。
+统一入口：`scripts/l2_review.py`（收报告 + 校验缺件 + 产出 `var/l2/<ts>.json`；命令件未执行时标 `substituted`，不冒充 `executed`）。
 - 命令类两件的替代顺序：`dsh_code_review`（原生 Codex 规范）→ `structured-code-review` skill；替代件报告必须带 file:line 且注明"替代 L2-2/L2-3"。
 - **跨家族**：评审模型与生成模型须不同供应商；RESULT 里逐行声明。
 

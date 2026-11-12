@@ -91,6 +91,25 @@
       "testIds": [
         "test_health_includes_brief_and_pending_approvals"
       ]
+    },
+    {
+      "id": "R-L2",
+      "text": "L2 三件留痕有唯一入口：缺件/未执行无原因 ⇒ exit 2；替代件标 substituted 不冒充 executed",
+      "refs": [
+        {
+          "file": "scripts/l2_review.py",
+          "line": 1
+        },
+        {
+          "file": "docs/l2-review-entry.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_strict_missing_details_fails",
+        "test_missing_pieces_need_reason_in_strict",
+        "test_collect_all_pieces_ok"
+      ]
     }
   ]
 }

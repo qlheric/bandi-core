@@ -1,0 +1,46 @@
+# L2 三件留痕 · 入口与用法（TASK-062）
+
+## 是什么
+
+`scripts/l2_review.py` 是 **L2 三件留痕的唯一入口**：收报告、校验缺件、产出机器可读账，
+供 RESULT §3.1 和八步门验收引用。它**只读、不执行命令、不改被审项目**。
+
+## 三条路
+
+| 件 | 怎么跑 | 入口 |
+|---|---|---|
+| L2-1 `7d-code-reviewer` | 脑加载 skill 后按 SKILL.md 审，产出 md/html | `--seven-d <报告>` |
+| L2-2 `@michengai/dsh-code-review` | **老大在 DSH 会话发 `/review`**，把输出存文件 | `--review <文件>` |
+| L2-3 `dsh-command-code-review` | **老大在 DSH 会话发 `/code-review`**，把输出存文件 | `--code-review <文件>` |
+
+> 为什么 L2-2/L2-3 要人工发：它们是 **DSH 交互命令**（`commands` 服务注册），
+> agent 工具面没有执行命令的 API；`dsh headless` 只把文本当任务，不路由斜杠命令。
+> 本入口负责“收 + 校验 + 记账”，不假装执行。
+
+## 命令
+
+```powershell
+# 三件齐全
+python scripts/l2_review.py --base HEAD `
+  --seven-d docs/reviews/2026-11-13-l2-7d.md `
+  --review docs/reviews/2026-11-13-l2-kimi.md `
+  --code-review docs/reviews/2026-11-13-l2-independent.md
+
+# 命令件没跑：用替代件（会标 status=substituted，不再冒充 executed）
+python scripts/l2_review.py --base HEAD `
+  --seven-d docs/reviews/2026-11-13-l2-7d.md `
+  --review-substitute docs/reviews/2026-11-13-l2-kimi.md `
+  --code-review-substitute docs/reviews/2026-11-13-l2-independent.md
+
+# 连替代件都没有：必须写原因，--strict 下缺原因 exit 2
+python scripts/l2_review.py --strict --base HEAD --seven-d ... `
+  --review-reason "DSH 会话命令，本轮未发" `
+  --code-review-reason "DSH 会话命令，本轮未发"
+```
+
+退出码：`0` 账齐；`2` 缺件/未执行无原因（不许当通过）。
+
+## 与 RESULT 的关系
+
+RESULT §3.1 三行**必须**来自这份账（或逐行等价）；账路径写进 RESULT 的 `L2 三件留痕` 字段。
+L2 仍是 advisory、不进合并门；但“没有留痕”本身判验收不合格。
