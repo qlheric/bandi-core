@@ -1663,6 +1663,24 @@ async function loadCockpit() {
       sub: dl.detail || ""
     });
 
+    // T21b：简报调度（下次时间）与待审批数（来自 /api/health 的 brief / approvals）
+    const br = h.brief || {};
+    stats.push({
+      k: "简报调度", v: br.available === true ? (br.stale ? "已过期" : "已排") : "未知",
+      s: br.available === true ? (br.stale ? "warn" : "ok") : "idle",
+      sub: br.next_run_at ? shortTime(br.next_run_at) : (br.source || "loop.log 不可用")
+    });
+    const ap = h.approvals || {};
+    const apCount = (typeof ap.count === "number") ? ap.count : null;
+    stats.push({
+      k: "待审批", v: apCount === null ? "未知" : (apCount + " 条"),
+      s: apCount === null ? "idle" : (apCount > 0 ? "warn" : "ok"),
+      sub: apCount ? "M1 口径；区里可能更多" : ""
+    });
+    if (apCount !== null && apCount > 0) {
+      issues.push({ s: "warn", text: "有 " + apCount + " 条待审批 —— 见驾驶舱待审批区。" });
+    }
+
     if (gw.running === false) { issues.push({ s: "bad", text: "飞书网关没在跑 —— 飞书单子进不来。" }); }
     if (dl.running === false) { issues.push({ s: "bad", text: "日报循环没在跑 —— 今天的日报出不来。" }); }
     if (gw.running === null || dl.running === null) {

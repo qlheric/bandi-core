@@ -17,7 +17,7 @@
 
 ## 3. 判据（贴真实输出）
 1. 八步门 verdict：无红；红/转人工逐条写处置。
-2. L2 advisory：`dsh_code_review` / 7d skill 报告带 file:line（跨家族）。
+2. L2 三件留痕（**必填三行**）：`7d-code-reviewer` skill / `@michengai/dsh-code-review` 的 `/review` / `dsh-command-code-review` 的 `/code-review`；未执行写原因+替代件。
 3. 全量测试绿（基线 <N>）。
 
 ## 4. 纪律

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>代码审查报告 - 班底控制台（TASK-061）</title>
+<style>
+body{font-family:"PingFang SC","Microsoft YaHei",sans-serif;background:#f7f8fa;color:#1f2430;margin:0;padding:32px}
+.wrap{max-width:960px;margin:0 auto;background:#fff;border:1px solid #e3e7ef;border-radius:14px;padding:28px 32px}
+h1{font-size:24px;margin:0 0 6px}
+.meta{color:#6b7280;font-size:13px;margin-bottom:20px}
+.scores{display:flex;gap:12px;flex-wrap:wrap;margin:18px 0}
+.score{background:#eef2ff;border:1px solid #dbe3ff;border-radius:10px;padding:10px 14px;font-size:13px}
+.issue{border:1px solid #e3e7ef;border-radius:10px;padding:14px 16px;margin:12px 0}
+.issue.critical{border-color:#fecaca;background:#fff5f5}
+.issue.medium{border-color:#fde68a;background:#fffbeb}
+.issue.minor{border-color:#bbf7d0;background:#f0fdf4}
+.badge{display:inline-block;font-size:12px;border-radius:999px;padding:2px 10px;margin-right:8px}
+.badge.critical{background:#ef4444;color:#fff}
+.badge.medium{background:#f59e0b;color:#fff}
+.badge.minor{background:#22c55e;color:#fff}
+.loc{color:#6b7280;font-size:12px}
+h3{font-size:16px;margin:6px 0}
+code{background:#f3f4f6;border-radius:4px;padding:1px 5px}
+.good{background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px;padding:12px 16px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>代码审查报告 - 班底控制台（TASK-061）</h1>
+  <div class="meta">7D 模板驱动 · 2026-11-13 00:05 +08:00 · 审查人：7d-code-reviewer（模型：Claude Opus 5.5 / llmapi）</div>
+  <div class="scores">
+    <div class="score">总体 <b>8</b>/10</div>
+    <div class="score">代码质量 <b>8</b>/10</div>
+    <div class="score">安全性 <b>9</b>/10</div>
+    <div class="score">性能 <b>7</b>/10</div>
+    <div class="score">可维护性 <b>8</b>/10</div>
+  </div>
+  <div class="good">
+    <h3>优点</h3>
+    <ul>
+      <li>探不到就写“未知”（<code>count=None</code>、<code>available=False</code>），不把失败伪装成 0。</li>
+      <li>新增 3 条测试：解析最后一条 next run、只数 waiting_approval、health 含两字段。</li>
+      <li>待审批 &gt; 0 同时进状态卡与异常区，老板一眼能看到。</li>
+    </ul>
+  </div>
+  <div class="issue medium">
+    <div><span class="badge medium">中等</span><span class="loc">v2/console/server.py:1163</span></div>
+    <h3>/api/health 每次都拉 M1 列表来数待审批</h3>
+    <div>控制台 15 秒轮询一次 health，每次都发 <code>GET /runs?limit=100</code>，与已有 30 秒进程探测缓存不同步，M1 侧有额外开销。</div>
+    <div><strong>修复建议：</strong>把 approvals 计数并入 30 秒缓存；失败仍返回 None。</div>
+  </div>
+  <div class="issue minor">
+    <div><span class="badge minor">轻微</span><span class="loc">v2/console/server.py:546</span></div>
+    <h3>next_run_at 硬编码 +08:00</h3>
+    <div>loop.log 是本地时间；固定 +08:00 在本机成立，换时区/跨机就错。</div>
+    <div><strong>修复建议：</strong>用本地时区感知的 tzinfo，不写死。</div>
+  </div>
+  <div class="issue minor">
+    <div><span class="badge minor">轻微</span><span class="loc">docs/requirements-map.json（R-DASH）</span></div>
+    <h3>需求映射 refs 行号写 1</h3>
+    <div>能过门（行号在范围内），但定位价值低。</div>
+    <div><strong>修复建议：</strong>收尾时改成真实落点行号。</div>
+  </div>
+  <p style="color:#6b7280;font-size:12px;margin-top:22px">本报告由 7d-code-reviewer skill 生成；L2 仅作 advisory，不进合并门。</p>
+</div>
+</body>
+</html>

@@ -2296,3 +2296,69 @@ def test_page_has_task_kind_selector_and_chain_display() -> None:
     assert "/api/routing" in text
     assert "任务类型" in text
     assert "回退" in text
+
+def test_read_brief_next_run_parses_last_next_line(tmp_path: Path) -> None:
+    """简报下次时间：取 loop.log 最后一条 next run，原样带 +08:00；缺文件 ⇒ available=False。"""
+    log = tmp_path / "var" / "ai-briefs" / "loop.log"
+    log.parent.mkdir(parents=True)
+    log.write_text(
+        "2026-11-11 08:31 next run at 2026-11-12 08:30\n"
+        "2026-11-12 08:31 next run at 2026-11-13 08:30\n",
+        encoding="utf-8",
+    )
+    out = console.read_brief_next_run(tmp_path)
+    assert out["available"] is True
+    assert out["next_run_at"] == "2026-11-13T08:30+08:00"
+    assert out["source"] == "var/ai-briefs/loop.log"
+    assert console.read_brief_next_run(tmp_path / "nope")["available"] is False
+
+    past = tmp_path / "var" / "ai-briefs" / "loop.log"
+    past.write_text("2026-11-12 08:31 next run at 2026-11-12 09:00\n", encoding="utf-8")
+    old = console.read_brief_next_run(tmp_path)
+    assert old["available"] is True and old["stale"] is True
+
+
+def test_count_pending_approvals_counts_only_waiting_approval(tmp_path: Path) -> None:
+    """只数 waiting_approval；探不到 ⇒ count=None（不假 0）。"""
+    class Client:
+        def list_runs(self, limit=100):
+            return [
+                {"run_id": "run_a", "status": "waiting_approval"},
+                {"run_id": "run_b", "status": "running"},
+                {"run_id": "run_c", "status": "waiting_approval"},
+            ]
+
+    assert console.count_pending_approvals(Client(), tmp_path)["count"] == 2
+
+    class Empty:
+        def list_runs(self, limit=100):
+            return []
+
+    assert console.count_pending_approvals(Empty(), tmp_path)["count"] == 0
+
+    class Broken:
+        def list_runs(self, limit=100):
+            raise RuntimeError("boom")
+
+    out = console.count_pending_approvals(Broken(), tmp_path)
+    assert out["count"] is None
+
+    class NoneListed:
+        def list_runs(self, limit=100):
+            return None
+
+    assert console.count_pending_approvals(NoneListed(), tmp_path)["count"] is None
+
+
+def test_health_includes_brief_and_pending_approvals(serve, tmp_path: Path) -> None:
+    """驾驶舱状态条依赖的两个字段：brief（下次简报时间）与 approvals（待审批数）。"""
+    repo_root = tmp_path / "repo"
+    log = repo_root / "var" / "ai-briefs" / "loop.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("2026-11-12 08:31 next run at 2026-11-13 08:30\n", encoding="utf-8")
+    with serve(FakeM1(), repo_root=repo_root) as base:
+        status, raw, payload = fetch(base, "/api/health")
+    assert status == 200, raw
+    assert payload["brief"]["available"] is True
+    assert payload["brief"]["next_run_at"] == "2026-11-13T08:30+08:00"
+    assert "count" in payload["approvals"]

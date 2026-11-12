@@ -114,6 +114,18 @@ RESULT（附）：门 verdict JSON 路径 + L2 报告（file:line）+ 未覆盖�
 6. **签字**：每次合并有 signoff 记录，scope=提交 sha，未过期。
 
 
+## 7.1 L2 三件留痕（2026-11-12 起必填）
+
+| 件 | 工具面 | 执行方式 | 留痕要求 |
+|---|---|---|---|
+| `7d-code-reviewer` | `skill` 工具 | `skill 7d-code-reviewer` 后按其 SKILL.md 审 | HTML/文本报告路径 + file:line 清单 |
+| `@michengai/dsh-code-review` | **DSH 会话命令** `/review` | 在 DSH 会话里发 `/review`（agent 工具面不可直调） | 会话/时间/报告路径；未执行写"需人工命令"+替代件 |
+| `dsh-command-code-review` | **DSH 会话命令** `/code-review` | 发 `/code-review`（同上） | 同上 |
+
+- RESULT 模板 §3.1 三行**缺一不可**；L2 仍是 advisory、不进合并门，但"没有留痕"判验收不合格。
+- 命令类两件的替代顺序：`dsh_code_review`（原生 Codex 规范）→ `structured-code-review` skill；替代件报告必须带 file:line 且注明"替代 L2-2/L2-3"。
+- **跨家族**：评审模型与生成模型须不同供应商；RESULT 里逐行声明。
+
 ## 8. 全量生效与首次门账（2026-11-12）
 
 ### 8.1 拍板

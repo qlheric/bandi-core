@@ -154,6 +154,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import re
 import shutil
 import subprocess
 import threading
@@ -165,6 +166,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from typing import Any, Callable, Mapping
 
 from v2.console import approvals as approvals_mod
@@ -524,6 +526,57 @@ def summarize_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+BRIEF_LOG_REL = Path("var") / "ai-briefs" / "loop.log"
+NEXT_RUN_RE = re.compile(r"next run at (\d{4}-\d{2}-\d{2} \d{2}:\d{2})")
+
+
+def read_brief_next_run(repo_root: Path) -> dict[str, Any]:
+    """从 AI 简报 loop.log 读「下一次运行时间」（**只读，不猜**）。
+
+    * 文件不存在 / 没有 next run 行 ⇒ `available=False`；
+    * 返回 `next_run_at`（本地时间的 ISO 字符串）与来源路径（相对仓根）。
+    """
+    path = Path(repo_root) / BRIEF_LOG_REL
+    rel = BRIEF_LOG_REL.as_posix()
+    if not path.is_file():
+        return {"available": False, "next_run_at": None, "source": rel}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {"available": False, "next_run_at": None, "source": rel}
+    matches = NEXT_RUN_RE.findall(text)
+    if not matches:
+        return {"available": False, "next_run_at": None, "source": rel}
+    # `loop.log` 记的是本地时间（naive）⇒ 用本机时区转成带偏移的 ISO
+    try:
+        local = datetime.strptime(matches[-1], "%Y-%m-%d %H:%M").replace(
+            tzinfo=ZoneInfo("Asia/Shanghai")
+        )
+    except ValueError:
+        return {"available": False, "next_run_at": None, "source": rel}
+    out = {"available": True, "next_run_at": local.isoformat(timespec="minutes"), "source": rel}
+    # 已经过了这个点还没写下一条 ⇒ 循环可能死了；标 stale（页面显示"已过期"）
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    out["stale"] = local < now
+    return out
+
+
+def count_pending_approvals(client: Any, data_dir: Path | None = None) -> dict[str, Any]:
+    """数**待审批**（本地账 ∪ M1，与待审批区同口径；探不到 ⇒ None，不假 0）。"""
+    from v2.console import approvals as approvals_mod
+
+    try:
+        items, errors = approvals_mod.list_pending(Path(data_dir) if data_dir is not None else Path("var"), client)
+    except Exception as exc:  # noqa: BLE001 - 探不到就是探不到
+        return {"count": None, "error": f"{type(exc).__name__}: {exc}"}
+    if not items and errors:
+        return {"count": None, "errors": list(errors)}
+    out: dict[str, Any] = {"count": len(items)}
+    if errors:
+        out["errors"] = list(errors)
+    return out
+
+
 # ═══════════════════════════ 应用状态 ═══════════════════════════
 
 
@@ -594,8 +647,20 @@ class ConsoleApp:
         # **恢复只跑一次** —— 就在 `get_job_runner()` **建 runner** 的那一下。
         #
         # **注入的 runner（单测）⇒ 不动**（单测自己管自己的口径）。
+        # 待审批计数的 30 秒缓存（health 15s 轮询 ⇒ 不每次都拉 M1 并集）
+        self._approvals_cache: tuple[float, dict[str, Any]] | None = None
         if self.job_runner is None:
             self.get_job_runner()
+
+    def approvals_summary(self) -> dict[str, Any]:
+        """待审批计数（30 秒缓存；失败 ⇒ count=None）。"""
+        now = time.monotonic()
+        cached = self._approvals_cache
+        if cached is not None and now - cached[0] < PROBE_CACHE_TTL_S:
+            return cached[1]
+        out = count_pending_approvals(self.get_client(), self.data_dir)
+        self._approvals_cache = (now, out)
+        return out
 
     def get_probe_cache(self) -> ProcessProbeCache:
         """拿进程探测缓存（**没有就现造一个** ⇒ 依赖都从这里进，好测）。"""
@@ -1120,6 +1185,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         """
         payload: dict[str, Any] = {
             "m1": self._probe_m1(),
+            "brief": read_brief_next_run(self.app.repo_root),
+            "approvals": self.app.approvals_summary(),
             "ts": datetime.now().isoformat(timespec="seconds"),
         }
         probes, cached, age_s = self.app.get_probe_cache().get()
