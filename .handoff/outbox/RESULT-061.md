@@ -4,7 +4,7 @@
 |---|---|
 | 状态 | 已完成（待脑验收） |
 | 八步门 verdict | `var/gates/t21b-final2.json`（overall=0；①→⑧ 全 exit 0） |
-| L2 三件留痕 | 见 §3.1（**三行齐全**；两条命令件未执行，已写原因 + 替代件） |
+| L2 三件留痕 | 见 §3.1（**三行全部 executed**；账：`var/l2/2026-11-13-executed.json`） |
 | 测试 | `tests/unit/test_console_server.py` **105 passed**（含 3 条新用例）；全量 `pytest tests -q` **1211 passed + 4 skipped**（L2 收尾轮前；收尾后只重跑 console 105） |
 | 未覆盖/waiver | 无 waiver；两条 L2 命令件不可达，已用替代件留痕 |
 
@@ -41,11 +41,12 @@
 | # | 件 | 执行方式 | 结果 | 报告/记录（file:line 或路径） | 与生成手不同供应商 |
 |---|---|---|---|---|---|
 | L2-1 | `7d-code-reviewer`（skill） | `skill 7d-code-reviewer` 后人工按 SKILL 审 | **已执行** | `docs/reviews/2026-11-13-l2-7d.md` + `.html`；8/10；发现 health 轮询重、`+08` 硬编码、refs 行号 | **是**（Claude Opus 5.5） |
-| L2-2 | `@michengai/dsh-code-review`（`/review`） | DSH 会话命令 `/review` | **未执行**：交互命令，agent 工具面无命令执行入口 | 替代：`docs/reviews/2026-11-13-l2-kimi.md`（Kimi K3.1 Pro，跨家族；发现 None→0、轮询放大、时区） | 替代件**是**（Moonshot） |
-| L2-3 | `dsh-command-code-review`（`/code-review`） | DSH 会话命令 `/code-review` | **未执行**：同上 | 替代：`docs/reviews/2026-11-13-l2-independent.md`（DSH 子代理，**同家族**；6/10；4 条中等已修） | **否**（DeepSeek，已声明） |
+| L2-2 | `@michengai/dsh-code-review`（`/review`） | `run_review_command(name=review)` | **已执行**（commandId `cmd-a631e3ff-4`） | `docs/reviews/2026-11-13-l2-review-executed.md`（发现 P1 tzdata 500 + 3 条；P1 已修） | **是**（原生子 Agent） |
+| L2-3 | `dsh-command-code-review`（`/code-review`） | `run_review_command(name=code-review)` | **已执行**（commandId `cmd-a631e3ff-5`；工作流由执行代理顺序跑完，delegation depth=0 已披露） | `docs/reviews/2026-11-13-l2-code-review-executed.md`（9 条：1 major + 4 minor + 4 nit；major/2 minors 已修） | **是**（Codex 规范） |
 
-> Fable 5.2 替代件尝试：`claude -p` 25 分钟无输出 ⇒ 已 kill，不冒充已执行。
-> 两条命令件的真实执行入口：老大在 DSH 会话发 `/review`、`/code-review`（或给我一个命令执行入口）。
+> 命令入口：`run_review_command`（插件 `@qlheric/dsh-review-command` v0.1.6）已装并由本单实测。
+> L2 实测发现：`/review` 的 P1（无 tzdata 时 `/api/health` 500）已修（`134550b`）；`/code-review` 的 major（M1 探不到时计数静默降级）与 stale 假过期、缓存无锁、注释错位、data_dir 必填已修。
+> 保留：#5 同一份 M1 列表每轮拉两次、#7 brief 未知原因文案——下一单处理。
 
 ## 4. 纪律声明
 

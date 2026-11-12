@@ -1672,7 +1672,7 @@ async function loadCockpit() {
     });
     const ap = h.approvals || {};
     const apCount = (typeof ap.count === "number") ? ap.count : null;
-    const apPartial = Array.isArray(ap.errors) && ap.errors.length > 0;
+    const apPartial = ap.partial === true || (Array.isArray(ap.errors) && ap.errors.length > 0);
     stats.push({
       k: "待审批",
       v: apCount === null ? "未知" : (apPartial ? "≥ " + apCount + " 条" : apCount + " 条"),
