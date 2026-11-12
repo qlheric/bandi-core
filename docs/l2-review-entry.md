@@ -35,13 +35,17 @@ python scripts/l2_review.py --base HEAD `
   --review-substitute docs/reviews/2026-11-13-l2-kimi.md `
   --code-review-substitute docs/reviews/2026-11-13-l2-independent.md
 
-# 连替代件都没有：必须写原因，--strict 下缺原因 exit 2
+# 连替代件都没有：默认允许“写原因 ⇒ not_run”（在账）；不写原因 ⇒ exit 2
+python scripts/l2_review.py --base HEAD --seven-d ... `
+  --review-reason "命令入口不可用，本轮未发" `
+  --code-review-reason "命令入口不可用，本轮未发"
+
+# --strict：每件都必须有报告或替代件（只写原因不够）⇒ 缺件 exit 2
 python scripts/l2_review.py --strict --base HEAD --seven-d ... `
-  --review-reason "DSH 会话命令，本轮未发" `
-  --code-review-reason "DSH 会话命令，本轮未发"
+  --review-substitute ... --code-review-substitute ...
 ```
 
-退出码：`0` 账齐；`2` 缺件/未执行无原因（不许当通过）。
+退出码：`0` 账齐（executed/substituted，或已写原因的 not_run）；`2` 缺件且无原因 / `--strict` 下缺报告或替代件 / `--out` 指向输入报告（不许当通过）。
 
 ## 与 RESULT 的关系
 
