@@ -2366,3 +2366,38 @@ def test_health_includes_brief_and_pending_approvals(serve, tmp_path: Path) -> N
     assert payload["brief"]["next_run_at"] == "2026-11-13T08:30+08:00"
     assert "stale" in payload["brief"]
     assert payload["approvals"]["count"] == 1, payload["approvals"]
+
+def test_brief_unavailable_reason(tmp_path: Path) -> None:
+    """#7：brief 探不到要带 reason（missing / no_line），前端才能显示原因。"""
+    missing = console.read_brief_next_run(tmp_path)
+    assert missing["available"] is False
+    assert missing["reason"] == "missing"
+
+    log = tmp_path / "var" / "ai-briefs" / "loop.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("no schedule line here\n", encoding="utf-8")
+    no_line = console.read_brief_next_run(tmp_path)
+    assert no_line["available"] is False
+    assert no_line["reason"] == "no_line"
+
+
+def test_health_and_approvals_share_pending_cache(serve, tmp_path: Path) -> None:
+    """#5：/api/health 与 /api/approvals 共用同一份 30s 缓存，只拉一次 M1 列表。"""
+    class CountingClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def list_runs(self, limit: int = 100):
+            self.calls += 1
+            return [{"run_id": "run_a", "status": "waiting_approval"}]
+
+    client = CountingClient()
+    with serve(client) as base:
+        s1, r1, p1 = fetch(base, "/api/health")
+        s2, r2, p2 = fetch(base, "/api/approvals")
+        s3, r3, p3 = fetch(base, "/api/approvals")
+    assert s1 == 200 and s2 == 200 and s3 == 200, (r1, r2, r3)
+    assert p1["approvals"]["count"] == 1
+    assert len(p2["items"]) == 1
+    assert len(p3["items"]) == 1
+    assert client.calls == 1, client.calls

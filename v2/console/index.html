@@ -1665,11 +1665,21 @@ async function loadCockpit() {
 
     // T21b：简报调度（下次时间）与待审批数（来自 /api/health 的 brief / approvals）
     const br = h.brief || {};
+    const brReason = {
+      missing: "loop.log 不存在",
+      read_error: "loop.log 读不了",
+      no_line: "没有 next run 行",
+      tz_unavailable: "时区库不可用",
+      bad_line: "next run 行格式不对"
+    }[br.reason] || "";
     stats.push({
       k: "简报调度", v: br.available === true ? (br.stale ? "已过期" : "已排") : "未知",
-      s: br.available === true ? (br.stale ? "warn" : "ok") : "idle",
-      sub: br.next_run_at ? shortTime(br.next_run_at) : (br.source || "loop.log 不可用")
+      s: br.available === true ? (br.stale ? "warn" : "idle") : "warn",
+      sub: br.available === true ? shortTime(br.next_run_at) : (brReason || br.source || "loop.log 不可用")
     });
+    if (br.available !== true) {
+      issues.push({ s: "warn", text: "简报调度探不到：" + (brReason || "loop.log 不可用") + "。" });
+    }
     const ap = h.approvals || {};
     const apCount = (typeof ap.count === "number") ? ap.count : null;
     const apPartial = ap.partial === true || (Array.isArray(ap.errors) && ap.errors.length > 0);

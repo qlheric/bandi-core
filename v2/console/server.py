@@ -539,14 +539,14 @@ def read_brief_next_run(repo_root: Path) -> dict[str, Any]:
     path = Path(repo_root) / BRIEF_LOG_REL
     rel = BRIEF_LOG_REL.as_posix()
     if not path.is_file():
-        return {"available": False, "next_run_at": None, "source": rel}
+        return {"available": False, "next_run_at": None, "source": rel, "reason": "missing"}
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return {"available": False, "next_run_at": None, "source": rel}
+        return {"available": False, "next_run_at": None, "source": rel, "reason": "read_error"}
     matches = NEXT_RUN_RE.findall(text)
     if not matches:
-        return {"available": False, "next_run_at": None, "source": rel}
+        return {"available": False, "next_run_at": None, "source": rel, "reason": "no_line"}
     # `loop.log` 记的是 Asia/Shanghai 本地墙钟（loop.ps1 用 Get-Date 写）⇒ 固定按上海时区解析；
     # 不跟随进程 TZ（否则 CI 的 UTC 会把偏移算错）。
     try:
@@ -554,9 +554,11 @@ def read_brief_next_run(repo_root: Path) -> dict[str, Any]:
             tzinfo=zone("Asia/Shanghai")
         )
         now = datetime.now(zone("Asia/Shanghai"))
-    except (ValueError, ZoneUnavailable):
+    except ZoneUnavailable:
         # 系统没有 IANA 时区库（tzdata 缺失且 Git 兜底也没有）⇒ 当作“探不到”，不要 500
-        return {"available": False, "next_run_at": None, "source": rel, "error": "时区库不可用"}
+        return {"available": False, "next_run_at": None, "source": rel, "reason": "tz_unavailable"}
+    except ValueError:
+        return {"available": False, "next_run_at": None, "source": rel, "reason": "bad_line"}
     out = {"available": True, "next_run_at": local.isoformat(timespec="minutes"), "source": rel}
     # loop.ps1 跑完才写下一条 next run（且跑完还 Start-Sleep 60s）⇒ 给 15 分钟宽限，
     # 否则每天 08:30:00–08:31:13 会假报一次"已过期"。
@@ -654,19 +656,35 @@ class ConsoleApp:
         if self.job_runner is None:
             self.get_job_runner()
         # 待审批计数的 30 秒缓存（health 15s 轮询 ⇒ 不每次都拉 M1 并集）
-        self._approvals_cache: tuple[float, dict[str, Any]] | None = None
+        self._approvals_cache: tuple[float, tuple[list[dict[str, Any]], list[str]]] | None = None
         self._approvals_lock = threading.Lock()
 
-    def approvals_summary(self) -> dict[str, Any]:
-        """待审批计数（30 秒缓存；失败 ⇒ count=None；并发下只打一次 M1）。"""
+    def pending_approvals(self) -> tuple[list[dict[str, Any]], list[str]]:
+        """待审批列表（本地∪M1；30 秒缓存；health 与 /api/approvals 共用同一次抓取）。"""
         with self._approvals_lock:
             now = time.monotonic()
             cached = self._approvals_cache
             if cached is not None and now - cached[0] < PROBE_CACHE_TTL_S:
                 return cached[1]
-            out = count_pending_approvals(self.get_client(), self.data_dir)
-            self._approvals_cache = (now, out)
-            return out
+            items, errors = approvals_mod.list_pending(Path(self.data_dir), self.get_client())
+            self._approvals_cache = (now, (items, errors))
+            return items, errors
+
+    def invalidate_approvals(self) -> None:
+        """拍板/回滚后清缓存（否则最多 30 秒还显示旧条数）。"""
+        with self._approvals_lock:
+            self._approvals_cache = None
+
+    def approvals_summary(self) -> dict[str, Any]:
+        """待审批计数（与 pending_approvals 同一份缓存；失败 ⇒ count=None）。"""
+        items, errors = self.pending_approvals()
+        if not items and errors:
+            return {"count": None, "errors": list(errors)}
+        out: dict[str, Any] = {"count": len(items)}
+        if errors:
+            out["errors"] = list(errors)
+            out["partial"] = True
+        return out
 
     def get_probe_cache(self) -> ProcessProbeCache:
         """拿进程探测缓存（**没有就现造一个** ⇒ 依赖都从这里进，好测）。"""
@@ -1460,9 +1478,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         * M1 不可用 ⇒ **不 500**：只给本地那部分 + `errors` 里说清原因。
         """
         try:
-            items, errors = approvals_mod.list_pending(
-                Path(self.app.data_dir), self.app.get_client()
-            )
+            items, errors = self.app.pending_approvals()
         except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈
             self._send_coded_error(
                 500, "internal_error", f"取待审批列表失败：{type(exc).__name__}: {exc}"
@@ -1557,6 +1573,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 item_id=item_id,
                 client=self.app.get_client(),
             )
+            self.app.invalidate_approvals()
         except approvals_mod.ApprovalNotFound as exc:
             self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
             self._send_coded_error(404, "not_found", str(exc))
