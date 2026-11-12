@@ -1672,11 +1672,16 @@ async function loadCockpit() {
     });
     const ap = h.approvals || {};
     const apCount = (typeof ap.count === "number") ? ap.count : null;
+    const apPartial = Array.isArray(ap.errors) && ap.errors.length > 0;
     stats.push({
-      k: "待审批", v: apCount === null ? "未知" : (apCount + " 条"),
-      s: apCount === null ? "idle" : (apCount > 0 ? "warn" : "ok"),
-      sub: apCount ? "M1 口径；区里可能更多" : ""
+      k: "待审批",
+      v: apCount === null ? "未知" : (apPartial ? "≥ " + apCount + " 条" : apCount + " 条"),
+      s: apPartial ? "warn" : (apCount === null ? "idle" : (apCount > 0 ? "warn" : "ok")),
+      sub: apPartial ? "M1 不可用：仅本地账" : "本地+M1；30 秒缓存"
     });
+    if (apPartial) {
+      issues.push({ s: "warn", text: "待审批数只统计到本地账（M1 探不到），卡片显示为下界。" });
+    }
     if (apCount !== null && apCount > 0) {
       issues.push({ s: "warn", text: "有 " + apCount + " 条待审批 —— 见驾驶舱待审批区。" });
     }

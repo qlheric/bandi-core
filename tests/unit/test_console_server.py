@@ -2356,9 +2356,13 @@ def test_health_includes_brief_and_pending_approvals(serve, tmp_path: Path) -> N
     log = repo_root / "var" / "ai-briefs" / "loop.log"
     log.parent.mkdir(parents=True)
     log.write_text("2026-11-12 08:31 next run at 2026-11-13 08:30\n", encoding="utf-8")
-    with serve(FakeM1(), repo_root=repo_root) as base:
+    with serve(
+        FakeM1(listed=[{"run_id": "run_a", "status": "waiting_approval"}]),
+        repo_root=repo_root,
+    ) as base:
         status, raw, payload = fetch(base, "/api/health")
     assert status == 200, raw
     assert payload["brief"]["available"] is True
     assert payload["brief"]["next_run_at"] == "2026-11-13T08:30+08:00"
-    assert "count" in payload["approvals"]
+    assert "stale" in payload["brief"]
+    assert payload["approvals"]["count"] == 1, payload["approvals"]

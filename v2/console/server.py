@@ -166,7 +166,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from zoneinfo import ZoneInfo
 from typing import Any, Callable, Mapping
 
 from v2.console import approvals as approvals_mod
@@ -178,6 +177,7 @@ from v2.console import jobs as jobs_mod
 from v2.console import registry as registry_mod
 from v2.console import router as router_mod
 from v2.console import schedules as schedules_mod
+from v2.domain.tz import ZoneUnavailable, zone
 from v2.touch import rotation
 
 #: 操作流水模块（**按字符串取** —— 见模块 docstring 的 R2 说明：
@@ -550,23 +550,24 @@ def read_brief_next_run(repo_root: Path) -> dict[str, Any]:
     # `loop.log` 记的是本地时间（naive）⇒ 用本机时区转成带偏移的 ISO
     try:
         local = datetime.strptime(matches[-1], "%Y-%m-%d %H:%M").replace(
-            tzinfo=ZoneInfo("Asia/Shanghai")
+            tzinfo=zone("Asia/Shanghai")
         )
-    except ValueError:
-        return {"available": False, "next_run_at": None, "source": rel}
+        now = datetime.now(zone("Asia/Shanghai"))
+    except (ValueError, ZoneUnavailable):
+        # 系统没有 IANA 时区库（tzdata 缺失且 Git 兜底也没有）⇒ 当作“探不到”，不要 500
+        return {"available": False, "next_run_at": None, "source": rel, "error": "时区库不可用"}
     out = {"available": True, "next_run_at": local.isoformat(timespec="minutes"), "source": rel}
     # 已经过了这个点还没写下一条 ⇒ 循环可能死了；标 stale（页面显示"已过期"）
-    now = datetime.now(ZoneInfo("Asia/Shanghai"))
     out["stale"] = local < now
     return out
 
 
-def count_pending_approvals(client: Any, data_dir: Path | None = None) -> dict[str, Any]:
+def count_pending_approvals(client: Any, data_dir: Path) -> dict[str, Any]:
     """数**待审批**（本地账 ∪ M1，与待审批区同口径；探不到 ⇒ None，不假 0）。"""
     from v2.console import approvals as approvals_mod
 
     try:
-        items, errors = approvals_mod.list_pending(Path(data_dir) if data_dir is not None else Path("var"), client)
+        items, errors = approvals_mod.list_pending(Path(data_dir), client)
     except Exception as exc:  # noqa: BLE001 - 探不到就是探不到
         return {"count": None, "error": f"{type(exc).__name__}: {exc}"}
     if not items and errors:
