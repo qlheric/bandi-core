@@ -1151,6 +1151,275 @@ body {
 .task-form input:focus, .task-form select:focus, .task-form textarea:focus { outline: none; border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft); }
 .drawer__actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 
+
+/* ══════════════════════════════════════════════════════════════
+   2026-11-14 · 纸面作战台（去 AI 味）
+   暖纸 / 墨色 / 朱砂 / 细线 / 衬线标题 / 等宽元数据
+   禁止紫蓝渐变、玻璃 blur、装饰圆环、彩色胶囊堆叠
+   ══════════════════════════════════════════════════════════════ */
+:root {
+  --bg:        #f3efe6;
+  --panel:     #fffdf8;
+  --panel-2:   #f8f4ec;
+  --inset:     #ebe5d9;
+  --ink:       #1b1a17;
+  --ink-dim:   #4a463e;
+  --ink-faint: #7b7468;
+  --rule:      #d9d2c3;
+  --rule-soft: #e9e2d5;
+  --accent:      #a33a2b;
+  --accent-soft: #f3e3dd;
+  --accent-line: #d9a99f;
+  --ok:      #2f6b4f;
+  --ok-bg:   #e8f0ea;
+  --warn:    #9a6a1f;
+  --warn-bg: #f6eddc;
+  --bad:     #8f2f24;
+  --bad-bg:  #f4e1dc;
+  --idle:    #7b7468;
+  --idle-bg: #ece6da;
+  --radius: 3px;
+  --radius-lg: 3px;
+  --shadow-1: none;
+  --shadow-2: 0 2px 0 rgba(27, 26, 23, .08);
+  --font-title: "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "SimSun", serif;
+  --font-ui: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Segoe UI", sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", "Sarasa Mono SC", monospace;
+}
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 16.5px;
+}
+
+/* 侧栏：纸面索引，不做玻璃/胶囊 */
+.sidenav {
+  background: var(--bg);
+  border-right: 1px solid var(--rule);
+  backdrop-filter: none;
+  padding: 22px 14px 16px;
+}
+.sidenav__brand { padding: 0 8px 14px; border-bottom: 2px solid var(--ink); }
+.sidenav__brand .brand__name { font-size: 26px; letter-spacing: .1em; }
+.sidenav__brand .brand__sub { font-family: var(--font-mono); font-size: 10.5px; letter-spacing: .06em; color: var(--ink-faint); }
+.sidenav__nav { gap: 0; margin-top: 6px; }
+.sidenav .tab {
+  gap: 10px;
+  padding: 9px 8px;
+  border-radius: 0;
+  border-left: 3px solid transparent;
+  font-size: 15px;
+  color: var(--ink-dim);
+  transform: none;
+}
+.sidenav .tab:hover { background: transparent; color: var(--ink); transform: none; }
+.sidenav .tab[aria-selected="true"] {
+  background: transparent;
+  color: var(--ink);
+  font-weight: 700;
+  box-shadow: none;
+  border-left-color: var(--accent);
+  padding-left: 5px;
+}
+.nav-icon {
+  width: 22px; height: 22px; border-radius: 2px;
+  background: transparent; border: 1px solid var(--rule);
+  color: var(--ink-faint); font-size: 11px;
+}
+.sidenav .tab[aria-selected="true"] .nav-icon { background: var(--accent); border-color: var(--accent); color: #fff; }
+.nav-badge { background: var(--accent); color: #fffdf8; border-radius: 2px; font-size: 10.5px; }
+.sidenav__foot { border-top: 1px solid var(--rule); }
+.sidenav__hint { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-faint); }
+
+/* 顶栏：报头，不做磨砂 */
+.topbar {
+  background: var(--panel);
+  backdrop-filter: none;
+  border-bottom: 1px solid var(--rule);
+  padding: 12px 28px;
+}
+.topbar__title { font-size: 17px; letter-spacing: .06em; }
+.topbar__sub { font-family: var(--font-mono); font-size: 11px; color: var(--ink-faint); letter-spacing: .02em; }
+.src-chip { border-radius: 2px; background: transparent; border-color: var(--rule); font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-faint); }
+.btn { border-radius: 2px; box-shadow: none; font-size: 13px; padding: 6px 13px; }
+.btn:hover { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); }
+
+/* Hero 改成报头，去掉渐变/光圈/大圆角 */
+.hero {
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid var(--ink);
+  border-radius: 0;
+  box-shadow: none;
+  padding: 4px 0 16px;
+  margin-bottom: 18px;
+  align-items: flex-end;
+}
+.hero::after { display: none; }
+.hero__eyebrow { font-family: var(--font-mono); font-size: 10.5px; letter-spacing: .2em; color: var(--accent); }
+.hero__title { font-size: 44px; line-height: 1.08; letter-spacing: .02em; margin: 6px 0 6px; font-weight: 600; }
+.hero__sub { font-size: 14.5px; color: var(--ink-dim); }
+.hero__signal { padding-right: 4px; }
+.hero__signal-k { font-family: var(--font-mono); font-size: 10.5px; letter-spacing: .08em; }
+.hero__signal-v { font-family: var(--font-mono); font-size: 38px; font-weight: 500; color: var(--accent); }
+
+/* 状态条：像报纸上的指标栏，不做 5 张浮卡 */
+.statgrid {
+  gap: 0;
+  border-top: 1px solid var(--rule);
+  border-bottom: 1px solid var(--rule);
+  margin-bottom: 22px;
+}
+.stat {
+  border: 0;
+  border-right: 1px solid var(--rule);
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+  padding: 11px 16px 12px;
+  min-width: 0;
+}
+.stat:last-child { border-right: 0; }
+.stat:hover { transform: none; box-shadow: none; background: rgba(255, 253, 248, .55); }
+.stat__k { font-family: var(--font-mono); font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--ink-faint); }
+.stat__v { font-size: 17px; margin-top: 3px; }
+.stat__sub { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-faint); }
+
+/* 通用卡片：纸面，细线，几乎直角 */
+.card { border-radius: 3px; box-shadow: none; border: 1px solid var(--rule); background: var(--panel); }
+.card__title { font-size: 17px; letter-spacing: .02em; }
+.card__note, .card__kicker { font-family: var(--font-mono); font-size: 10.5px; letter-spacing: .04em; color: var(--ink-faint); }
+.card__head { border-bottom: 1px solid var(--rule-soft); padding-bottom: 10px; margin-bottom: 10px; }
+
+/* 业务看板：五列纸面，列间竖线，不做圆角浮卡 */
+.board__head { border-bottom: 2px solid var(--ink); padding-bottom: 12px; margin-bottom: 0; }
+.board__eyebrow, .board__head .hero__eyebrow { font-family: var(--font-mono); font-size: 10.5px; letter-spacing: .18em; color: var(--accent); }
+.board__title { font-size: 34px; letter-spacing: .02em; margin: 3px 0 4px; }
+.board__sub { font-size: 13.5px; color: var(--ink-dim); }
+.board__grid { gap: 0; border-top: 1px solid var(--rule); }
+.board__col {
+  border: 0;
+  border-right: 1px solid var(--rule);
+  border-top: 2px solid var(--ink-faint);
+  border-radius: 0;
+  background: transparent;
+  padding: 10px 13px 18px;
+  min-height: 300px;
+}
+.board__col:last-child { border-right: 0; }
+.board__col[data-lane="todo"] { border-top-color: #8a8275; }
+.board__col[data-lane="doing"] { border-top-color: #1f5f8b; }
+.board__col[data-lane="human"] { border-top-color: var(--accent); background: rgba(163, 58, 43, .035); }
+.board__col[data-lane="done"] { border-top-color: var(--ok); }
+.board__col[data-lane="blocked"] { border-top-color: var(--bad); }
+.board__colhead {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--rule);
+  padding-bottom: 6px;
+}
+.board__colhead b { background: none; padding: 0; color: var(--ink-faint); font-size: 10.5px; }
+.board__colhead b.is-over { color: var(--bad); }
+.board__hint { font-family: var(--font-mono); font-size: 10px; letter-spacing: .02em; color: var(--ink-faint); margin: 5px 0 9px; }
+.board__empty {
+  padding: 18px 0;
+  border: 0;
+  border-top: 1px dotted var(--rule);
+  border-radius: 0;
+  color: var(--ink-faint);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: .04em;
+  text-align: left;
+}
+.bcard {
+  padding: 9px 11px 9px 10px;
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--ink-faint);
+  border-radius: 2px;
+  box-shadow: none;
+  background: var(--panel);
+  animation: card-in .28s var(--ease) both;
+  animation-delay: calc(var(--i) * 24ms);
+}
+.bcard:hover { transform: translateY(-1px); box-shadow: 0 1px 0 rgba(27, 26, 23, .12); border-color: var(--ink-faint); }
+.bcard[data-lane="todo"] { border-left-color: #8a8275; }
+.bcard[data-lane="doing"] { border-left-color: #1f5f8b; }
+.bcard[data-lane="human"] { border-left-color: var(--accent); }
+.bcard[data-lane="done"] { border-left-color: var(--ok); }
+.bcard[data-lane="blocked"] { border-left-color: var(--bad); }
+.bcard__top .badge { background: none !important; border: 0 !important; padding: 0 !important; color: var(--ink-faint) !important; font-family: var(--font-mono); font-size: 9.5px; letter-spacing: .06em; text-transform: uppercase; }
+.bcard__agent { font-size: 9.5px; color: var(--ink-faint); max-width: 120px; }
+.bcard__title { font-size: 13.5px; line-height: 1.5; margin: 6px 0 5px; }
+.bcard__meta { font-family: var(--font-mono); font-size: 9.5px; color: var(--ink-faint); }
+.bcard__next { margin-top: 6px; padding-top: 6px; border-top: 1px dotted var(--rule); font-size: 10.5px; color: var(--accent); }
+
+/* 员工/执行器卡：统一纸面语言 */
+.agent { border-radius: 2px; box-shadow: none; border: 1px solid var(--rule); background: var(--panel); }
+.agent:hover { box-shadow: none; transform: translateY(-1px); border-color: var(--ink-faint); }
+.agent__name { font-size: 16px; }
+.agent__badge { border-radius: 2px; font-family: var(--font-mono); font-size: 10px; }
+.agent__badge.ok { background: transparent; color: var(--ok); border: 1px solid var(--ok); }
+.agent__badge.warn { background: transparent; color: var(--warn); border: 1px solid var(--warn); }
+
+/* 抽屉：纸面文件 */
+.drawer { background: var(--panel); border-left: 2px solid var(--ink); box-shadow: -16px 0 40px rgba(27, 26, 23, .16); }
+.drawer__head { border-bottom: 2px solid var(--ink); }
+.drawer__kicker { letter-spacing: .18em; }
+.drawer__title { font-size: 25px; }
+.drawer__close { border-radius: 2px; }
+.drawer__timeline li { border-left-color: var(--rule); }
+.drawer__timeline li::before { background: var(--accent); }
+.drawer__kv b { font-family: var(--font-mono); font-size: 10.5px; letter-spacing: .04em; text-transform: uppercase; }
+.drawer__section h3 { font-family: var(--font-mono); font-size: 10.5px; letter-spacing: .1em; }
+.task-form input, .task-form select, .task-form textarea { border-radius: 2px; background: var(--panel); }
+
+/* 细微进入动效，不做光效/呼吸 */
+.pane.is-active { animation: pane-in .18s ease both; }
+@keyframes pane-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+
+/* 状态不再是彩色胶囊：小方点 + 等宽文字 */
+.badge {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  padding: 0 !important;
+  font-family: var(--font-mono) !important;
+  font-size: 10.5px !important;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+  white-space: nowrap;
+}
+.badge::before {
+  content: "";
+  display: inline-block;
+  width: 6px; height: 6px;
+  margin-right: 6px;
+  vertical-align: 1px;
+  background: currentColor;
+}
+.badge[data-s="ok"] { color: var(--ok); }
+.badge[data-s="warn"] { color: var(--warn); }
+.badge[data-s="bad"] { color: var(--bad); }
+.badge[data-s="idle"] { color: var(--ink-faint); }
+
+/* 看板可读性：元数据不低于 11px */
+.board__colhead { font-size: 12px; }
+.board__hint { font-size: 10.5px; }
+.bcard__title { font-size: 14px; }
+.bcard__meta { font-size: 10.5px; }
+.bcard__agent { font-size: 10px; }
+.bcard__next { font-size: 11px; }
+.hero__sub { font-size: 15px; }
+.stat__sub { font-size: 11px; }
+
 </style>
 </head>
 <body>
@@ -1161,7 +1430,7 @@ body {
   <aside class="sidenav">
     <div class="sidenav__brand">
       <span class="brand__name">班底</span>
-      <span class="brand__sub">AI 员工经营 OS · 本地</span>
+      <span class="brand__sub">业务台 · 本地</span>
     </div>
     <nav class="sidenav__nav" role="tablist">
       <button class="tab" role="tab" data-tab="cockpit" aria-selected="true">
@@ -1193,8 +1462,8 @@ body {
   <!-- ══════════════ 主区 ══════════════ -->
   <div class="main">
     <header class="topbar">
-      <div class="topbar__title">今日工作台</div>
-      <span class="topbar__sub">先处理需要你的事，其余我盯着</span>
+      <div class="topbar__title">业务台</div>
+      <span class="topbar__sub">先拍板 · 再推进 · 全程留痕</span>
       <div class="topbar__spacer"></div>
       <span class="src-chip" id="build-chip" title="页面构建；与服务端不一致会自动刷新">构建 <b>—</b></span>
       <span class="src-chip">数据源 <b id="src">—</b></span>
@@ -1210,9 +1479,9 @@ body {
     <section class="pane is-active" id="pane-cockpit">
       <div class="hero">
         <div class="hero__copy">
-          <div class="hero__eyebrow">TODAY · 只做需要你的事</div>
-          <h1 class="hero__title">今天</h1>
-          <p class="hero__sub">先处理需要你拍板的；其余我推进。要细节，点开任意一条。</p>
+          <div class="hero__eyebrow">班底 · 每日业务台</div>
+          <h1 class="hero__title">今天要处理的事</h1>
+          <p class="hero__sub">先处理需要你拍板的；其余我推进。细节点开看，进度都在账上。</p>
         </div>
         <div class="hero__signal">
           <span class="hero__signal-k">待你处理</span>
@@ -1287,9 +1556,9 @@ body {
     <section class="pane" id="pane-board">
       <div class="board__head">
         <div>
-          <div class="hero__eyebrow">BUSINESS BOARD · 当前业务进度</div>
+          <div class="hero__eyebrow">班底 · 业务台</div>
           <h2 class="board__title">业务看板</h2>
-          <p class="board__sub">从排队到交付，一条业务走到哪、卡在谁那儿，一屏看完。点卡片看详情。</p>
+          <p class="board__sub">从排队到交付，一条业务走到哪、卡在谁那儿，一屏看完。</p>
         </div>
         <div class="board__actions">
           <span class="src-chip" id="board-note">—</span>
@@ -2470,17 +2739,23 @@ async function loadBoard() {
   }
   html += '<div class="board__grid">' + lanes.map(function (lane) {
     const laneCards = cards.filter(function (card) { return card.lane === lane.id; });
+    const caps = {doing: 5, human: 5};
+    const cap = caps[lane.id];
+    const over = cap && laneCards.length > cap;
+    const countLabel = cap ? (laneCards.length + " / " + cap) : String(laneCards.length);
     let col = '<section class="board__col" data-lane="' + esc(lane.id) + '">'
       + '<div class="board__colhead"><span>' + esc(lane.title) + "</span>"
-      + '<b>' + laneCards.length + "</b></div>"
+      + '<b class="' + (over ? "is-over" : "") + '">' + countLabel + "</b></div>"
       + '<div class="board__hint">' + esc(lane.hint) + "</div>"
       + '<div class="board__cards">';
     if (!laneCards.length) {
-      col += '<div class="board__empty">空的</div>';
+      const emptyText = lane.id === "human" ? "没有需要你拍板的"
+        : lane.id === "done" ? "还没有完成项" : "这一列暂时没有";
+      col += '<div class="board__empty">' + emptyText + '</div>';
     } else {
       col += laneCards.map(function (card, index) {
         const st = BOARD_STATE[card.status] || "idle";
-        return '<article class="bcard" data-kind="' + esc(card.kind) + '" '
+        return '<article class="bcard" data-lane="' + esc(card.lane || "") + '" data-kind="' + esc(card.kind) + '" '
           + 'data-detail-id="' + esc(card.detail_id || "") + '" '
           + 'data-card-id="' + esc(card.card_id == null ? "" : card.card_id) + '" '
           + 'style="--i:' + index + '">'

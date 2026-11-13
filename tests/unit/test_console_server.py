@@ -1800,11 +1800,10 @@ def test_page_has_four_tabs_and_light_theme() -> None:
     text = console.INDEX_HTML.read_text(encoding="utf-8")
     for label in ("驾驶舱", "产物中心", "执行器", "调度"):
         assert label in text, f"页面缺页签 {label}"
-    # 浅色：米白底 + 白卡片。
-    assert "#f7f8fa" in text, "底色不是米白"
-    assert "#ffffff" in text, "卡片不是白的"
-    # 强调色是靛蓝。
-    assert "#3b5bdb" in text
+    # 2026-11-14 纸面作战台：暖纸底 + 纸白卡片 + 朱砂强调。
+    assert "#f3efe6" in text, "底色不是暖纸"
+    assert "#fffdf8" in text, "卡片不是纸白"
+    assert "#a33a2b" in text, "强调色不是朱砂"
     # 字号下限（正文 16–17px、辅助 ≥13.5px）—— 不许再把字做小。
     assert "16.5px" in text
     assert "13.5px" in text
