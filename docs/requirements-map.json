@@ -155,6 +155,28 @@
         "test_unverified_agents_are_not_faked_as_ok",
         "test_agents_endpoints"
       ]
+    },
+    {
+      "id": "R-BOARD",
+      "text": "业务看板：job/run/审批聚合成五列进度带（待开始/进行中/等我拍板/已完成/异常），只读、去重、错误不吞",
+      "refs": [
+        {
+          "file": "v2/console/board.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/index.html",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_board_lanes_and_dedup",
+        "test_board_endpoint"
+      ]
     }
   ]
 }

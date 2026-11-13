@@ -2474,3 +2474,10 @@ def test_page_has_attention_workbench_shell() -> None:
     assert 'openRunDrawer' in text
     assert 'id="nav-approvals"' in text
     assert 'id="hero-approvals"' in text
+
+def test_board_endpoint(serve) -> None:
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(base, "/api/board")
+        assert status == 200, raw
+        assert len(payload["lanes"]) == 5
+        assert "cards" in payload and "counts" in payload

@@ -42,6 +42,7 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/executors/settings` | **执行器注册表** + 可选项 + 当前解析值（2C） |
 | `GET /api/snapshots` | 快照列表（**只读**；2C） |
 | `GET /api/jobs?limit=20` | **最近派活任务**（**只有 prompt 预览**，没有全文；每条带 `position`；2D） |
+| `GET /api/board` | **业务看板**（job/run/审批聚合：待开始→进行中→等我拍板→已完成→异常；只读） |
 | `GET /api/routing` | **自动路由表**（`kind` ⇒ 链路；**只读**；TASK-060 / T20d） |
 | `GET /api/jobs/{job_id}` | **单个任务详情**（2D） |
 
@@ -172,6 +173,7 @@ from typing import Any, Callable, Mapping
 
 from v2.console import agenthub as agenthub_mod
 from v2.console import approvals as approvals_mod
+from v2.console import board as board_mod
 from v2.console import auth as auth_mod
 from v2.console import artifacts as artifacts_mod
 from v2.console import executors as executors_mod
@@ -213,7 +215,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-14-workbench"
+CONSOLE_BUILD = "2026-11-14-board"
 
 #: **禁用端口** —— 这两个是 M1 的（18080 是 M1 的历史默认、18085 是本机实际在用）
 #: ⇒ 控制台占了会直接把 M1 顶掉。
@@ -1215,6 +1217,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if parts == ["approvals"]:
             self._serve_approvals()
             return
+        if parts == ["board"]:
+            self._serve_board()
+            return
         if parts == ["jobs"]:
             self._serve_jobs(query)
             return
@@ -1962,6 +1967,38 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 "audit_id": entry_id,
             },
         )
+
+    def _serve_board(self) -> None:
+        """`GET /api/board` —— 业务看板（job/run/审批聚合，**只读**）。"""
+        errors: list[str] = []
+        jobs: list[dict[str, Any]] = []
+        try:
+            jobs = self.app.get_job_runner().list(limit=100)
+        except Exception as exc:  # noqa: BLE001 - 看板不因单源坏掉而 500
+            errors.append(f"取派活任务失败：{type(exc).__name__}: {exc}")
+
+        runs: list[dict[str, Any]] = []
+        client = self.app.get_client()
+        try:
+            listed = client.list_runs(limit=100)
+            if listed is not None:
+                runs = [summarize_snapshot(item) for item in listed if isinstance(item, Mapping)]
+            else:
+                try:
+                    runs = read_chain_runs(self.app.chain_log, limit=100)
+                except ChainLogUnavailable as exc:
+                    errors.append(f"取 M1 run 列表不可用，兜底也失败：{exc}")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"取 M1 run 列表失败：{type(exc).__name__}: {exc}")
+
+        approvals: list[dict[str, Any]] = []
+        try:
+            approvals, a_errors = self.app.pending_approvals()
+            errors.extend(a_errors)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"取待审批失败：{type(exc).__name__}: {exc}")
+
+        self._send_json(200, board_mod.build_board(jobs=jobs, runs=runs, approvals=approvals, errors=errors))
 
     def _serve_jobs(self, query: Mapping[str, list[str]]) -> None:
         """`GET /api/jobs?limit=N` —— 最近的派活任务（**新的在前**）。
