@@ -2766,3 +2766,12 @@ def test_delegate_accepts_depends_on(serve, tmp_path: Path) -> None:
                                  body={"title": "子任务", "depends_on": [first["task"]["id"]]})
         assert status == 201, raw
         assert out["child"]["depends_on"] == [first["task"]["id"]]
+
+
+def test_agent_logo_assets_are_local(serve) -> None:
+    with serve(FakeM1()) as base:
+        status, raw, _ = fetch(base, "/vendor/logos/claude.svg")
+        assert status == 200
+        assert len(raw) > 100
+        status, raw, _ = fetch(base, "/vendor/logos/nope.svg")
+        assert status == 404

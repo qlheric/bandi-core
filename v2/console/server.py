@@ -1183,6 +1183,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if parts == ["vendor", "three.min.js"]:
                 self._serve_three()
                 return
+            if len(parts) == 3 and parts[:2] == ["vendor", "logos"]:
+                self._serve_logo(parts[2])
+                return
             if parts[:1] == ["api"]:
                 self._serve_api(parts[1:], urllib.parse.parse_qs(parsed.query))
                 return
@@ -1329,6 +1332,23 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         return False
 
     # ── 各路由的具体行为 ──────────────────────────────────────────
+
+    def _serve_logo(self, filename: str) -> None:
+        """本地官方标识 SVG（白名单；作战室 Agent 徽章用）。"""
+        name = Path(filename).name
+        if not name.endswith(".svg") or name not in {
+            "claude.svg", "cursor.svg", "kimi.svg", "minimax.svg",
+            "opencode.svg", "deepseek.svg", "openai.svg", "hermes.svg",
+        }:
+            self._send_error(404, "没有这个本地标识")
+            return
+        path = Path(__file__).resolve().parent / "vendor" / "logos" / name
+        try:
+            body = path.read_bytes()
+        except OSError:
+            self._send_error(404, "本地标识未安装")
+            return
+        self._send(200, body, "image/svg+xml; charset=utf-8")
 
     def _serve_three(self) -> None:
         """本地 Three.js（**不引 CDN**；作战室 3D 用）。"""
