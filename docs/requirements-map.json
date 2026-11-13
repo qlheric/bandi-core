@@ -329,6 +329,25 @@
         "test_create_list_remove_worktree",
         "test_concurrent_appends_keep_lines_valid"
       ]
+    },
+    {
+      "id": "R-MERGE",
+      "text": "合并队列：worktree 分支入队、顺序合并、冲突 merge --abort 标记 conflict、脏仓拒绝合并、doctor 预检",
+      "refs": [
+        {
+          "file": "v2/console/merge_queue.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/worktrees.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_enqueue_and_merge_clean",
+        "test_conflict_aborts_and_marks",
+        "test_doctor_ok"
+      ]
     }
   ]
 }
