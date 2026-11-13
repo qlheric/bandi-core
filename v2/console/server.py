@@ -638,6 +638,8 @@ class ConsoleApp:
     job_worker_factory: Any = None
     #: **派活分析型执行器工厂**（**可注入**；`None` ⇒ 用真适配器）。
     job_analytic_factory: Any = None
+    #: DSH home（调度读/写的根；`None` ⇒ 按候选位置探测；单测可注入）。
+    dsh_home: Path | None = None
 
     def __post_init__(self) -> None:
         #: token 的**进程内缓存**（读一次文件就够 ⇒ 不每次都碰盘）。
@@ -1087,6 +1089,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._serve_dispatch(body)
                 return
 
+            # **启停 cron 任务**（Phase 2E）：`POST /api/schedules/{id}/enable|disable`
+            if len(parts) == 4 and parts[1] == "schedules" and method == "POST":
+                desired = {"enable": schedules_mod.CRON_STATUS_ACTIVE,
+                           "disable": schedules_mod.CRON_STATUS_PAUSED}.get(parts[3])
+                if desired is not None:
+                    self._serve_schedule_toggle(urllib.parse.unquote(parts[2]), desired)
+                    return
+
             # **取消排队中的活**（TASK-057）：`POST /api/jobs/{id}/cancel`
             # ⇒ 只许取消 `queued` 的（正在跑的 / 已结束的 ⇒ 409）。
             if len(parts) == 4 and parts[1] == "jobs" and parts[3] == "cancel":
@@ -1466,8 +1476,49 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
     def _serve_schedules(self) -> None:
         """`GET /api/schedules` —— DSH 内置调度 + cron 任务（**只读**）。"""
-        snapshot = schedules_mod.collect()
+        snapshot = schedules_mod.collect(dsh_home=self.app.dsh_home)
         self._send_json(200, snapshot.as_dict())
+
+    def _serve_schedule_toggle(self, task_id: str, status: str) -> None:
+        """`POST /api/schedules/{id}/enable|disable` —— 启停一条 **cron** 任务。
+
+        纪律：token 闸（统一入口已过）→ 写前快照 → 原子写 → 审计 started/ok
+        （失败也留 error）；找不到 404；结构/写盘失败 500/400，**不静默成功**。
+        """
+        action = "schedule.enable" if status == schedules_mod.CRON_STATUS_ACTIVE else "schedule.disable"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(
+            action,
+            actor="console-token",
+            target={"task_id": task_id},
+            result=_WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        started = time.monotonic()
+        try:
+            outcome = schedules_mod.set_cron_status(
+                task_id,
+                status,
+                dsh_home=self.app.dsh_home,
+                data_dir=Path(self.app.data_dir),
+            )
+        except schedules_mod.ScheduleNotFound as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(404, "not_found", str(exc))
+            return
+        except ValueError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        except (schedules_mod.ScheduleError, OSError) as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        self._finish_write_log(
+            write_log, entry_id, action, started, "ok", None,
+            before={"status": outcome.get("old_status")},
+            after={"status": outcome.get("new_status")},
+        )
+        self._send_json(200, outcome)
 
     # ── T19a：待审批（只读）────────────────────────────────────────
 

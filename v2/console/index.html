@@ -639,6 +639,8 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
   gap: 10px;
 }
 
+.btn--sm { padding: 4px 10px; font-size: 13px; }
+
 /* ── 派活（Phase 2D）───────────────────────────────────────── */
 
 .dispatch {
@@ -2073,10 +2075,17 @@ async function loadSchedules() {
     html += '<div class="empty">没有调度记录（不是读不到，是真的没有）。</div>';
   } else {
     html += '<div class="table-wrap"><table class="grid"><thead><tr>'
-      + "<th>来源</th><th>名称</th><th>表达式</th><th>时区</th><th>状态</th><th>上次</th><th>下次</th>"
+      + "<th>来源</th><th>名称</th><th>表达式</th><th>时区</th><th>状态</th><th>上次</th><th>下次</th><th>动作</th>"
       + "</tr></thead><tbody>"
       + list.map(function (s) {
         const state = s.status === "active" ? "ok" : (s.status ? "idle" : "idle");
+        const canToggle = s.source === "cron" && s.id;
+        const want = s.status === "active" ? "disable" : "enable";
+        const label = s.status === "active" ? "停用" : "启用";
+        const actCell = canToggle
+          ? '<button class="btn btn--sm" data-sched="' + esc(s.id) + '" data-act="' + want
+            + '" data-title="' + esc(s.title) + '">' + label + "</button>"
+          : '<span class="empty-inline">—（内置只读）</span>';
         return "<tr>"
           + "<td>" + esc(s.source) + "</td>"
           + "<td>" + esc(s.title) + "</td>"
@@ -2085,11 +2094,40 @@ async function loadSchedules() {
           + "<td>" + badge(state, s.status || "—") + "</td>"
           + '<td class="num">' + esc(shortTime(s.last_run_at)) + "</td>"
           + '<td class="num">' + esc(shortTime(s.next_run_at)) + "</td>"
+          + "<td>" + actCell + "</td>"
           + "</tr>";
       }).join("")
       + "</tbody></table></div>";
   }
   box.innerHTML = html;
+  for (const btn of box.querySelectorAll("button[data-sched]")) {
+    btn.addEventListener("click", function () { toggleSchedule(btn); });
+  }
+}
+
+/** 启停一条 cron 任务（先二次确认，再 POST；401 由 postJSON 统一要 token）。 */
+async function toggleSchedule(btn) {
+  const id = btn.dataset.sched;
+  const action = btn.dataset.act;
+  const title = btn.dataset.title || "";
+  const word = action === "enable" ? "启用" : "停用";
+  if (!window.confirm("确定" + word + "这条定时任务？\n\n" + title + "\n" + id)) {
+    return;
+  }
+  btn.disabled = true;
+  const res = await postJSON("/api/schedules/" + encodeURIComponent(id) + "/" + action, {});
+  btn.disabled = false;
+  if (!res.ok) {
+    const code = errCode(res);
+    alert("没成：" + errText(res) + (code ? "\n（错误码：" + code + "）" : ""));
+    return;
+  }
+  const payload = res.payload || {};
+  alert(payload.changed
+    ? ("已" + word + "：M1 下次调度按 DSH cron 任务库生效。\n快照：" + (payload.snapshot || "—"))
+    : "已经是目标状态，没有重复写。");
+  loadSchedules();
+  loadWriteLog();
 }
 
 /* ── 最近写操作（Phase 2A）───────────────────────────── */

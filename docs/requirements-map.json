@@ -110,6 +110,28 @@
         "test_missing_pieces_need_reason_in_strict",
         "test_collect_all_pieces_ok"
       ]
+    },
+    {
+      "id": "R-SCHED",
+      "text": "调度页可启停单条 cron 任务：token 鉴权 + 写前快照 + 原子写 + 审计 started/ok；DSH 内置只读",
+      "refs": [
+        {
+          "file": "v2/console/schedules.py",
+          "line": 302
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1502
+        },
+        {
+          "file": "v2/console/index.html",
+          "line": 2100
+        }
+      ],
+      "testIds": [
+        "test_set_cron_status_snapshots_and_is_idempotent",
+        "test_schedule_toggle_requires_token_and_pauses"
+      ]
     }
   ]
 }

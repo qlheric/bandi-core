@@ -223,3 +223,23 @@ def test_collect_shape_has_all_contract_fields(dsh_home: Path) -> None:
             "next_run_at",
         ):
             assert key in item, f"缺字段 {key}"
+
+def test_set_cron_status_snapshots_and_is_idempotent(dsh_home: Path, tmp_path: Path) -> None:
+    """启停：写前逐字节快照；同状态不重复写；未知 id/非法状态要报。"""
+    store = dsh_home / "data" / "cron" / "tasks.json"
+    before = store.read_bytes()
+    out = sch.set_cron_status("cron_aaa", "paused", dsh_home=dsh_home, data_dir=tmp_path)
+    assert out["changed"] is True
+    assert out["old_status"] == "active" and out["new_status"] == "paused"
+    snap = tmp_path / "console" / "snapshots" / out["snapshot"]
+    assert snap.is_file() and snap.read_bytes() == before
+    after = json.loads(store.read_text(encoding="utf-8"))
+    assert {t["id"]: t["status"] for t in after["tasks"]}["cron_aaa"] == "paused"
+
+    again = sch.set_cron_status("cron_aaa", "paused", dsh_home=dsh_home, data_dir=tmp_path)
+    assert again["changed"] is False and again["snapshot"] is None
+
+    with pytest.raises(sch.ScheduleNotFound):
+        sch.set_cron_status("nope", "paused", dsh_home=dsh_home, data_dir=tmp_path)
+    with pytest.raises(ValueError):
+        sch.set_cron_status("cron_aaa", "running", dsh_home=dsh_home, data_dir=tmp_path)

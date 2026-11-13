@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -39,6 +40,28 @@ CRON_STORE_REL = "data/cron/tasks.json"
 #: 来源标识。
 SOURCE_DSH = "dsh"
 SOURCE_CRON = "cron"
+
+#: cron 快照文件名后缀（与 registry 的 `-executors.json` 区分，避免被回滚接口误认）。
+CRON_SNAPSHOT_SUFFIX = "-cron-tasks.json"
+
+#: 允许的 cron 状态（DSH 的任务库口径）。
+CRON_STATUS_ACTIVE = "active"
+CRON_STATUS_PAUSED = "paused"
+_ALLOWED_STATUS = (CRON_STATUS_ACTIVE, CRON_STATUS_PAUSED)
+
+_WRITE_LOCK = threading.Lock()
+
+
+class ScheduleError(RuntimeError):
+    """调度读/写失败（不许静默假成功）。"""
+
+
+class ScheduleNotFound(LookupError):
+    """cron 任务库里没有这个 id。"""
+
+
+class ScheduleWriteError(ScheduleError):
+    """写 cron 任务库失败（原文件保持不动）。"""
 
 
 @dataclass
@@ -251,3 +274,112 @@ def collect(
         snapshot.errors.append(f"cron 任务库读不了：{exc}")
 
     return snapshot
+
+
+# ═══════════════════════════ 写：启停 cron 任务 ═══════════════════════════
+
+
+def _cron_store_path(home: Path) -> Path:
+    return home / CRON_STORE_REL
+
+
+def _snapshot_cron_store(
+    raw_text: str, *, data_dir: Path, stamp: str
+) -> str:
+    """把 cron 任务库**逐字节**拷进 `var/console/snapshots/`，返回文件名。"""
+    folder = Path(data_dir) / "console" / "snapshots"
+    folder.mkdir(parents=True, exist_ok=True)
+    base = f"{stamp}{CRON_SNAPSHOT_SUFFIX}"
+    target = folder / base
+    index = 1
+    while target.exists():
+        target = folder / f"{stamp}-{index}{CRON_SNAPSHOT_SUFFIX}"
+        index += 1
+    target.write_text(raw_text, encoding="utf-8")
+    return target.name
+
+
+def set_cron_status(
+    task_id: str,
+    status: str,
+    *,
+    dsh_home: Path | None = None,
+    data_dir: Path,
+    now_fn: Callable[[], datetime] | None = None,
+) -> dict[str, Any]:
+    """启停一条 **cron** 任务（只改 `tasks.json` 里的 `status`）。
+
+    * 写前把原文件逐字节快照到 `var/console/snapshots/<ts>-cron-tasks.json`；
+    * 原子替换（tmp + `os.replace`）；失败 ⇒ 原文件不动；
+    * 已经是目标状态 ⇒ `changed=False`，**不写盘、不生成快照**；
+    * 找不到 id ⇒ `ScheduleNotFound`；状态非法 ⇒ `ValueError`。
+
+    返回：`{task_id, old_status, new_status, changed, snapshot}`。
+    """
+    desired = str(status or "").strip()
+    if desired not in _ALLOWED_STATUS:
+        raise ValueError(f"status 只能是 {_ALLOWED_STATUS}，实际 {status!r}")
+    target_id = str(task_id or "").strip()
+    if not target_id:
+        raise ValueError("task_id 不能为空")
+
+    home = dsh_home if dsh_home is not None else _dsh_home()
+    if home is None:
+        raise ScheduleError("未找到 DSH home —— 无法写 cron 任务库")
+    path = _cron_store_path(Path(home))
+    if not path.is_file():
+        raise ScheduleError(f"cron 任务库不存在：{path}")
+
+    stamp = (now_fn() if now_fn is not None else datetime.now()).strftime("%Y%m%d-%H%M%S")
+    with _WRITE_LOCK:
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+            raw = json.loads(raw_text)
+        except OSError as exc:
+            raise ScheduleError(f"cron 任务库读不了：{exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise ScheduleError(f"cron 任务库不是合法 JSON：{exc}") from exc
+        if not isinstance(raw, Mapping) or not isinstance(raw.get("tasks"), list):
+            raise ScheduleError("cron 任务库结构不对（缺 tasks 数组）")
+
+        target = None
+        for entry in raw["tasks"]:
+            if isinstance(entry, Mapping) and str(entry.get("id") or "") == target_id:
+                target = entry
+                break
+        if target is None:
+            raise ScheduleNotFound(f"cron 任务不存在：{target_id}")
+
+        old_status = target.get("status")
+        if old_status == desired:
+            return {
+                "task_id": target_id,
+                "old_status": old_status,
+                "new_status": desired,
+                "changed": False,
+                "snapshot": None,
+            }
+
+        snapshot = _snapshot_cron_store(raw_text, data_dir=Path(data_dir), stamp=stamp)
+        target["status"] = desired
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            tmp.write_text(
+                json.dumps(raw, ensure_ascii=False, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+        except OSError as exc:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise ScheduleWriteError(f"写 cron 任务库失败（原文件未动）：{exc}") from exc
+
+        return {
+            "task_id": target_id,
+            "old_status": old_status,
+            "new_status": desired,
+            "changed": True,
+            "snapshot": snapshot,
+        }

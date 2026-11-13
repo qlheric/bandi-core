@@ -212,6 +212,7 @@ def serve(tmp_path: Path, chain_log: Path, artifact_repo: Path):
         job_runner: Any = None,
         job_worker_factory: Any = None,
         job_analytic_factory: Any = None,
+        dsh_home: Path | None = None,
     ):
         app = console.ConsoleApp(
             client=client,
@@ -231,6 +232,7 @@ def serve(tmp_path: Path, chain_log: Path, artifact_repo: Path):
             # T20d：**假 worker 从这里进**（runner 仍由 app 造 ⇒ 审计钩子接得上）。
             job_worker_factory=job_worker_factory,
             job_analytic_factory=job_analytic_factory,
+            dsh_home=dsh_home,
         )
         httpd = console.make_server(app, host="127.0.0.1", port=0)
         servers.append(httpd)
@@ -2401,3 +2403,53 @@ def test_health_and_approvals_share_pending_cache(serve, tmp_path: Path) -> None
     assert len(p2["items"]) == 1
     assert len(p3["items"]) == 1
     assert client.calls == 1, client.calls
+
+
+def test_schedule_toggle_requires_token_and_pauses(serve, tmp_path: Path) -> None:
+    """调度启停：无 token 401；有 token 改 status；幂等；未知 id 404；审计成对。"""
+    home = tmp_path / "dsh-home"
+    cron_dir = home / "data" / "cron"
+    cron_dir.mkdir(parents=True)
+    (cron_dir / "tasks.json").write_text(
+        json.dumps({
+            "version": 1,
+            "tasks": [
+                {"id": "cron_x", "title": "X", "schedule": "0 1 * * *", "status": "active"},
+            ],
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    with serve(FakeM1(), dsh_home=home) as base:
+        status, _raw, _payload = fetch(
+            base, "/api/schedules/cron_x/disable", method="POST", body={}
+        )
+        assert status == 401
+
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token}
+        status, raw, payload = fetch(
+            base, "/api/schedules/cron_x/disable", method="POST", headers=headers, body={}
+        )
+        assert status == 200, raw
+        assert payload["changed"] is True and payload["new_status"] == "paused"
+        status2, raw2, payload2 = fetch(
+            base, "/api/schedules/cron_x/disable", method="POST", headers=headers, body={}
+        )
+        assert status2 == 200, raw2
+        assert payload2["changed"] is False
+        status3, raw3, _ = fetch(
+            base, "/api/schedules/cron_x/enable", method="POST", headers=headers, body={}
+        )
+        assert status3 == 200, raw3
+        status4, raw4, _ = fetch(
+            base, "/api/schedules/nope/disable", method="POST", headers=headers, body={}
+        )
+        assert status4 == 404, raw4
+
+        status5, raw5, audit = fetch(base, "/api/audit?limit=20")
+        assert status5 == 200, raw5
+        pairs = {}
+        for entry in audit["entries"]:
+            if entry["action"].startswith("schedule."):
+                pairs.setdefault(entry["audit_id"], set()).add(entry["result"])
+        assert any(results == {"started", "ok"} for results in pairs.values()), pairs
