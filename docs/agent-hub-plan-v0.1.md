@@ -356,3 +356,11 @@
 - 验证：`test_dispatch_syncs_task_ledger` + 全量 169 console/job/task/board tests + 67 gateway tests；八步门绿。
 - **仍缺**：M1 run 外部状态变化（不是经 job 的 run）自动同步；Claude/Hermes 适配器尚未接。
 
+
+**P1 第四版 · M1 run 拉取同步任务账（V2 `1b2e45b`）**
+- `v2/console/run_sync.py`：看板每轮拉 M1 run 后同步 Task。
+- 活动 run（created/running/waiting_approval/paused）无 Task ⇒ 建 `source=m1` 任务（标题只写短 run id，不编业务标题）；已有 Task 按状态回写 assigned/started/needs_human/completed/failed。
+- 同 run 同状态幂等；历史终态无 Task **不追建**（避免历史噪音）；单条失败进 errors。
+- 实测：看板自建 5 个活动 run 的 Task 卡，原 run 卡不再重复；17 条业务、5 张 m1 任务卡；截图 `var/console-board-synced.png`。
+- 验证：run_sync 单测 + board/task 全量 121 tests；八步门绿。
+
