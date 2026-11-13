@@ -340,3 +340,11 @@
 - 验证：任务账单测 + endpoint + board 单测；console 117 tests 绿、八步门绿；截图 `var/console-task-drawer.png`。
 - **未做**：Feishu 网关自动建任务/自动回写事件；job/run 状态变化自动同步到 Task（当前手工/API 推进）。
 
+
+**P1 第二版 · 飞书自动落任务账（V2 `4ac9262`）**
+- Gateway 增可选 `task_recorder`；飞书消息成功派单后自动 `create_task`（source=feishu，幂等键 `feishu:<event_id>`，run_id 关联）。
+- 进度回写：`assigned`（派单/接单）、`needs_human`（审批卡）、`completed/failed`（结果卡）、`answered`（卡片拍板）；账本失败只 warning，不阻塞飞书。
+- `scripts/feishu_gateway.py` 注入真任务账；网关已重启，长连接已建立。
+- 验证：gateway recorder 单测（成功/坏账不阻塞）+ 全量 181 tests；八步门绿。
+- **仍缺**：控制台 dispatch job / M1 run 状态变化自动同步 Task（目前只有飞书入口自动；job/run 卡仍独立）。
+
