@@ -37,6 +37,8 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/agents` | **Agent Hub 注册表**（AgentCard：运行时/能力/模型/权限/是否亲验） |
 | `GET /api/agents/{id}` | 单个 AgentCard；未知 ⇒ 404 |
 | `GET /api/agents/{id}/probe` | Agent CLI 只读探活（版本/可用性） |
+| `GET /api/merge-queue` | 合并队列（只读） |
+| `POST /api/merge-queue/merge` | 合并队头一条（token 闸 + 审计；冲突返回 409） |
 | `GET /api/schedules` | DSH 内置调度 + cron 任务（**只读**） |
 | `GET /api/approvals` | **待审批**列表（`{items, errors}`）—— 本地账 ∪ M1 的 `waiting_approval` |
 | `GET /api/audit?limit=100` | **最近写操作流水**（本机自己的操作流水，**不含任何 secret**） |
@@ -188,6 +190,7 @@ from v2.console import executors as executors_mod
 from v2.console import executors_adapters as adapters_mod
 from v2.console import jobs as jobs_mod
 from v2.console import leases as leases_mod
+from v2.console import merge_queue as merge_queue_mod
 from v2.console import registry as registry_mod
 from v2.console import router as router_mod
 from v2.console import schedules as schedules_mod
@@ -227,7 +230,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-14-task-graph"
+CONSOLE_BUILD = "2026-11-14-board-merge"
 
 #: **禁用端口** —— 这两个是 M1 的（18080 是 M1 的历史默认、18085 是本机实际在用）
 #: ⇒ 控制台占了会直接把 M1 顶掉。
@@ -971,6 +974,7 @@ class ConsoleApp:
             "branch": made["branch"],
             "lease_name": lease["name"],
             "lease_owner": owner,
+            "merge_target": manager.current_branch(),
         }
 
     def _on_job_state(self, job: Mapping[str, Any]) -> None:
@@ -1032,6 +1036,14 @@ class ConsoleApp:
                 )
             except Exception as exc:  # noqa: BLE001 - 释放失败只记录，不改 job 结论
                 print(f"释放 repo lease 失败（{job_id}）：{exc}")
+        if str(job.get("status") or "") == jobs_mod.STATUS_OK and job.get("branch"):
+            try:
+                merge_queue_mod.enqueue(
+                    Path(self.data_dir), job_id, str(job.get("branch")),
+                    target=str(job.get("merge_target") or "main"),
+                )
+            except Exception as exc:  # noqa: BLE001 - 入合并队列失败不改变 job 结论
+                print(f"加入合并队列失败（{job_id}）：{exc}")
         entry_id = str(job.get("audit_id") or "")
         if not entry_id:
             return
@@ -1225,6 +1237,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._serve_task_event(urllib.parse.unquote(parts[2]), body)
                 return
 
+            if parts[1:] == ["merge-queue", "merge"] and method == "POST":
+                self._serve_merge_next()
+                return
+
             if parts[1:] == ["dispatch"] and method == "POST":
                 self._serve_dispatch(body)
                 return
@@ -1356,6 +1372,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         if len(parts) == 2 and parts[0] == "tasks":
             self._serve_task_detail(urllib.parse.unquote(parts[1]))
+            return
+        if parts == ["merge-queue"]:
+            self._serve_merge_queue()
             return
         if parts == ["board"]:
             self._serve_board()
@@ -2360,6 +2379,47 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             print(f"父任务依赖同步失败（child={task_id}）：{type(exc).__name__}: {exc}")
         self._send_json(200, {"task": task, "audit_id": entry_id})
+
+    def _serve_merge_queue(self) -> None:
+        """`GET /api/merge-queue` —— 合并队列（只读）。"""
+        try:
+            items = merge_queue_mod.list_items(Path(self.app.data_dir))
+        except merge_queue_mod.MergeError as exc:
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        self._send_json(200, {"items": items, "count": len(items)})
+
+    def _serve_merge_next(self) -> None:
+        """`POST /api/merge-queue/merge` —— 顺序合并队头；冲突 409。"""
+        action = "merge.next"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(action, actor="console-token", target={}, result=_WRITE_LOG_MODULE.RESULT_STARTED)
+        started = time.monotonic()
+        try:
+            entry = merge_queue_mod.merge_next(Path(self.app.repo_root), Path(self.app.data_dir))
+        except merge_queue_mod.MergeError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(409, "merge_blocked", str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "internal_error", str(exc))
+            return
+        if entry is None:
+            self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+                                   after={"merged": None})
+            self._send_json(200, {"merged": None, "audit_id": entry_id})
+            return
+        result = str(entry.get("status") or "")
+        ok = result == merge_queue_mod.STATUS_MERGED
+        self._finish_write_log(
+            write_log, entry_id, action, started,
+            _WRITE_LOG_MODULE.RESULT_OK if ok else "error",
+            None if ok else str(entry.get("error") or "conflict"),
+            after={"task_id": entry.get("task_id"), "status": result},
+        )
+        status = 200 if ok else 409
+        self._send_json(status, {"entry": entry, "audit_id": entry_id})
 
     def _serve_board(self) -> None:
         """`GET /api/board` —— 业务看板（job/run/审批聚合，**只读**）。"""

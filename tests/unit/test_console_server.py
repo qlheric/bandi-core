@@ -2484,7 +2484,7 @@ def test_board_endpoint(serve) -> None:
     with serve(FakeM1()) as base:
         status, raw, payload = fetch(base, "/api/board")
         assert status == 200, raw
-        assert len(payload["lanes"]) == 5
+        assert len(payload["lanes"]) == 7
         assert "cards" in payload and "counts" in payload
 
 def test_tasks_endpoints(serve, tmp_path: Path) -> None:
@@ -2701,3 +2701,23 @@ def test_test_failure_auto_creates_fix_task(serve, tmp_path: Path) -> None:
         assert fix["parent_id"] == pid
         _s, _r, parent_after = fetch(base, "/api/tasks/" + pid)
         assert parent_after["status"] == "waiting_dependency"
+
+
+def test_merge_queue_endpoints(serve, tmp_path: Path) -> None:
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(base, "/api/merge-queue")
+        assert status == 200, raw
+        assert payload["items"] == []
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base, "/api/merge-queue/merge", method="POST",
+            headers={"X-Console-Token": token}, body={},
+        )
+        assert status == 200, raw
+        assert payload["merged"] is None
+
+def test_page_has_merge_and_verify_controls() -> None:
+    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    assert "merge-note" in text and "btn-merge-next" in text
+    assert 'data-task-event="verified"' in text
+    assert 'data-task-event="signed"' in text

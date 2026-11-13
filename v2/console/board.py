@@ -21,15 +21,19 @@ from typing import Any, Iterable, Mapping
 LANE_TODO = "todo"
 LANE_DOING = "doing"
 LANE_HUMAN = "human"
+LANE_REVIEW = "review"
 LANE_DONE = "done"
 LANE_BLOCKED = "blocked"
+LANE_DEAD = "dead"
 
 LANES: tuple[dict[str, str], ...] = (
     {"id": LANE_TODO, "title": "待开始", "hint": "排队 / 已创建"},
     {"id": LANE_DOING, "title": "进行中", "hint": "正在跑"},
     {"id": LANE_HUMAN, "title": "等我拍板", "hint": "审批 / 需要人"},
+    {"id": LANE_REVIEW, "title": "待验收", "hint": "等独立验证 / 签署"},
     {"id": LANE_DONE, "title": "已完成", "hint": "可验收 / 可下载"},
     {"id": LANE_BLOCKED, "title": "异常", "hint": "失败 / 超时 / 取消"},
+    {"id": LANE_DEAD, "title": "死信", "hint": "重试耗尽 / 拒单"},
 )
 
 _JOB_LANES = {
@@ -45,13 +49,13 @@ _TASK_LANES = {
     "todo": LANE_TODO,
     "doing": LANE_DOING,
     "human": LANE_HUMAN,
-    "review": LANE_HUMAN,
-    "verified": LANE_DONE,
+    "review": LANE_REVIEW,
+    "verified": LANE_REVIEW,
     "done": LANE_DONE,
     "blocked": LANE_BLOCKED,
-    "dead_letter": LANE_BLOCKED,
+    "dead_letter": LANE_DEAD,
     "auth_required": LANE_HUMAN,
-    "rejected": LANE_BLOCKED,
+    "rejected": LANE_DEAD,
     "waiting_dependency": LANE_DOING,
 }
 

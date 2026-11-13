@@ -881,7 +881,7 @@ class JobRunner:
                 prepared = self._workspace_fn(dict(job))
                 if isinstance(prepared, Mapping):
                     workspace = str(prepared.get("path") or "") or None
-                    for key in ("workspace", "branch", "lease_name", "lease_owner"):
+                    for key in ("workspace", "branch", "lease_name", "lease_owner", "merge_target"):
                         if prepared.get(key):
                             job[key] = prepared[key]
                 elif prepared:

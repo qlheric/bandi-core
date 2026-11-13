@@ -74,6 +74,10 @@ class WorktreeManager:
     def branch_for(self, task_id: str) -> str:
         return "task/" + _safe_task_id(task_id)
 
+    def current_branch(self) -> str:
+        """主仓当前分支（合并目标）。"""
+        return self._git("rev-parse", "--abbrev-ref", "HEAD").strip()
+
     def create(self, task_id: str, *, base: str = "HEAD") -> dict[str, Any]:
         safe = _safe_task_id(task_id)
         path = self.path_for(safe)

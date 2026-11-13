@@ -1420,6 +1420,12 @@ body {
 .hero__sub { font-size: 15px; }
 .stat__sub { font-size: 11px; }
 
+
+.board__grid { grid-template-columns: repeat(7, minmax(160px, 1fr)); }
+.board__col { min-height: 280px; padding: 9px 11px 16px; }
+.board__actions { flex-wrap: wrap; justify-content: flex-end; }
+.drawer__section h3 { margin-bottom: 6px; }
+
 </style>
 </head>
 <body>
@@ -1562,6 +1568,8 @@ body {
         </div>
         <div class="board__actions">
           <span class="src-chip" id="board-note">—</span>
+          <span class="src-chip" id="merge-note">待合并 —</span>
+          <button class="btn" id="btn-merge-next">合并下一条</button>
           <button class="btn" id="btn-task-new">＋ 记一条业务</button>
         </div>
       </div>
@@ -2739,7 +2747,7 @@ async function loadBoard() {
   }
   html += '<div class="board__grid">' + lanes.map(function (lane) {
     const laneCards = cards.filter(function (card) { return card.lane === lane.id; });
-    const caps = {doing: 5, human: 5};
+    const caps = {doing: 5, human: 5, review: 5};
     const cap = caps[lane.id];
     const over = cap && laneCards.length > cap;
     const countLabel = cap ? (laneCards.length + " / " + cap) : String(laneCards.length);
@@ -2776,6 +2784,31 @@ async function loadBoard() {
   const active = (payload.counts && (payload.counts.todo + payload.counts.doing + payload.counts.human)) || 0;
   const badgeEl = $("nav-board");
   if (badgeEl) { badgeEl.textContent = active ? String(active) : ""; }
+  loadMergeQueue();
+}
+
+async function loadMergeQueue() {
+  const res = await getJSON("/api/merge-queue");
+  const note = $("merge-note");
+  if (!note) { return; }
+  if (!res.ok || !res.payload) { note.textContent = "合并队列 —"; return; }
+  const items = res.payload.items || [];
+  const queued = items.filter(function (item) { return item.status === "queued"; }).length;
+  note.textContent = "待合并 " + queued + " / " + items.length;
+}
+
+async function mergeNext() {
+  if (!window.confirm("合并队头一条到目标分支？\n\n冲突会停下，不会强推。")) { return; }
+  const res = await postJSON("/api/merge-queue/merge", {});
+  if (!res.ok) {
+    alert("没合并成：" + errText(res));
+    loadMergeQueue();
+    return;
+  }
+  const entry = (res.payload || {}).entry;
+  if (!entry) { alert("队列是空的。"); loadMergeQueue(); return; }
+  alert(entry.status === "merged" ? ("已合并：" + entry.task_id) : ("停下：" + (entry.error || entry.status)));
+  loadBoard();
 }
 
 function focusApprovals() {
@@ -3083,10 +3116,27 @@ async function openTaskDrawer(taskId) {
     }).join("") + "</ul>";
   }
   html += "</div>";
+  if (task.result && Object.keys(task.result).length) {
+    const r = task.result;
+    html += '<div class="drawer__section"><h3>交付回执</h3>'
+      + (r.verdict ? badge(r.verdict === "PASS" ? "ok" : "bad", r.verdict) : "")
+      + '<div class="drawer__kv"><b>summary</b><span>' + esc(r.summary || "—") + "</span></div>"
+      + (Array.isArray(r.commands) && r.commands.length
+        ? '<div class="drawer__kv"><b>commands</b><span>' + r.commands.map(function (c) {
+            return esc((c.cmd || "") + " · exit " + (c.exit == null ? "?" : c.exit));
+          }).join("<br>") + "</span></div>" : "")
+      + (Array.isArray(r.artifacts) && r.artifacts.length
+        ? '<div class="drawer__kv"><b>artifacts</b><span>' + r.artifacts.map(function (a) {
+            return esc((a.path || a.name || "—") + (a.hash ? " · " + a.hash : ""));
+          }).join("<br>") + "</span></div>" : "")
+      + "</div>";
+  }
   html += '<div class="drawer__section"><h3>推进</h3><div class="drawer__actions">'
     + '<button class="btn" data-task-event="started">开始</button>'
     + '<button class="btn" data-task-event="needs_human">等我拍板</button>'
     + '<button class="btn btn--ok" data-task-event="completed">完成</button>'
+    + '<button class="btn" data-task-event="verified">验证通过</button>'
+    + '<button class="btn btn--ok" data-task-event="signed">签署</button>'
     + '<button class="btn btn--bad" data-task-event="failed">失败</button>'
     + "</div></div>";
   $("drawer-body").innerHTML = html;
@@ -3121,7 +3171,19 @@ function openTaskCreate() {
 }
 
 async function taskEvent(taskId, type) {
-  const res = await postJSON("/api/tasks/" + encodeURIComponent(taskId) + "/events", {type: type});
+  const body = {type: type};
+  if (type === "acknowledged") {
+    const evidence = window.prompt("开工证据（命令/产物路径）");
+    if (!evidence) { return; }
+    body.evidence = evidence;
+    body.actor = "worker";
+  }
+  if (type === "verified" || type === "signed") {
+    const actor = window.prompt(type === "verified" ? "验证者是谁？" : "签署者是谁？");
+    if (!actor) { return; }
+    body.actor = actor;
+  }
+  const res = await postJSON("/api/tasks/" + encodeURIComponent(taskId) + "/events", body);
   if (!res.ok) { alert("没记上：" + errText(res)); return; }
   await loadBoard();
   await openTaskDrawer(taskId);
@@ -3198,6 +3260,7 @@ $("dispatch-kind").addEventListener("change", function () { renderDispatchChain(
 
 // **取消排队中的活**（TASK-057）—— 用事件委托（列表每次重绘 ⇒ 不逐个绑按钮）。
 $("btn-task-new").addEventListener("click", openTaskCreate);
+$("btn-merge-next").addEventListener("click", mergeNext);
 $("drawer-body").addEventListener("click", function (event) {
   const btn = event.target.closest("[data-task-event]");
   if (!btn) { return; }

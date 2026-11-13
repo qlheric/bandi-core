@@ -412,6 +412,29 @@
         "test_readonly_requires_capable_adapter",
         "test_job_runner_can_dispatch_agent_executor"
       ]
+    },
+    {
+      "id": "R-T5",
+      "text": "看板 T5：待验收/死信列、WIP、交付回执、验证/签署按钮、MergeQueue 列表与合并下一条",
+      "refs": [
+        {
+          "file": "v2/console/board.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/index.html",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_board_endpoint",
+        "test_merge_queue_endpoints",
+        "test_page_has_merge_and_verify_controls"
+      ]
     }
   ]
 }
