@@ -331,3 +331,12 @@
 - 验证：`tests/unit/test_console_board.py` + endpoint；console 113 tests 绿、八步门绿；截图 `var/console-board.png`。
 - 仍是“聚合视图”，**不是统一 Task 账本**：P1 下一步把 Feishu/cron/GitHub 入口落成同一 Task/Event 记录。
 
+
+**P1 第一版 · 统一任务账（V2 `21e00d6`）**
+- `v2/console/tasks.py`：`var/console/tasks.jsonl` 追加式 Task/Event 账；任务状态 todo/doing/human/done/blocked；幂等键；坏行进 errors。
+- API：`GET /api/tasks`、`GET /api/tasks/{id}`、`POST /api/tasks`、`POST /api/tasks/{id}/events`（写操作 token 闸 + 审计）。
+- 看板：task 卡优先于同 run 的裸 run 卡；任务抽屉显示完整时间线，可“开始/等我拍板/完成/失败”推进。
+- 前端：「＋ 记一条业务」可直接建任务（来源/预览）；任务卡点开看进度。
+- 验证：任务账单测 + endpoint + board 单测；console 117 tests 绿、八步门绿；截图 `var/console-task-drawer.png`。
+- **未做**：Feishu 网关自动建任务/自动回写事件；job/run 状态变化自动同步到 Task（当前手工/API 推进）。
+
