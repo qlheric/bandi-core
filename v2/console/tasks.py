@@ -13,7 +13,7 @@
 
 ## 事件类型
 
-`created / assigned / started / needs_human / answered / completed / failed / note`
+`created / assigned / acknowledged / started / needs_human / answered / submitted / verified / signed / completed / failed / dead_letter / note`
 
 * `created` 只由 `create_task` 写；
 * 其余由 `append_event` 写；状态由事件类型映射，也可显式给 `status`；
@@ -36,10 +36,16 @@ TASKS_FILENAME = "tasks.jsonl"
 STATUS_TODO = "todo"
 STATUS_DOING = "doing"
 STATUS_HUMAN = "human"
+STATUS_REVIEW = "review"
+STATUS_VERIFIED = "verified"
 STATUS_DONE = "done"
 STATUS_BLOCKED = "blocked"
+STATUS_DEAD_LETTER = "dead_letter"
 
-STATUSES = (STATUS_TODO, STATUS_DOING, STATUS_HUMAN, STATUS_DONE, STATUS_BLOCKED)
+STATUSES = (
+    STATUS_TODO, STATUS_DOING, STATUS_HUMAN, STATUS_REVIEW,
+    STATUS_VERIFIED, STATUS_DONE, STATUS_BLOCKED, STATUS_DEAD_LETTER,
+)
 
 EVENT_CREATED = "created"
 EVENT_ASSIGNED = "assigned"
@@ -49,6 +55,11 @@ EVENT_ANSWERED = "answered"
 EVENT_COMPLETED = "completed"
 EVENT_FAILED = "failed"
 EVENT_NOTE = "note"
+EVENT_ACKNOWLEDGED = "acknowledged"
+EVENT_SUBMITTED = "submitted"
+EVENT_VERIFIED = "verified"
+EVENT_SIGNED = "signed"
+EVENT_DEAD_LETTER = "dead_letter"
 
 EVENT_TYPES = (
     EVENT_CREATED,
@@ -59,6 +70,11 @@ EVENT_TYPES = (
     EVENT_COMPLETED,
     EVENT_FAILED,
     EVENT_NOTE,
+    EVENT_ACKNOWLEDGED,
+    EVENT_SUBMITTED,
+    EVENT_VERIFIED,
+    EVENT_SIGNED,
+    EVENT_DEAD_LETTER,
 )
 
 _EVENT_STATUS = {
@@ -69,6 +85,11 @@ _EVENT_STATUS = {
     EVENT_ANSWERED: STATUS_DOING,
     EVENT_COMPLETED: STATUS_DONE,
     EVENT_FAILED: STATUS_BLOCKED,
+    EVENT_ACKNOWLEDGED: STATUS_DOING,
+    EVENT_SUBMITTED: STATUS_REVIEW,
+    EVENT_VERIFIED: STATUS_VERIFIED,
+    EVENT_SIGNED: STATUS_DONE,
+    EVENT_DEAD_LETTER: STATUS_DEAD_LETTER,
 }
 
 SOURCES = ("feishu", "console", "cron", "github", "manual", "m1")
@@ -142,6 +163,16 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 "run_id": "",
                 "job_id": "",
                 "required_capabilities": [],
+                "requested_by": "",
+                "due_at": "",
+                "max_retries": 0,
+                "retries": 0,
+                "risk": "low",
+                "boundary": [],
+                "ack_evidence": "",
+                "artifact_hash": "",
+                "verified_by": "",
+                "signed_by": "",
                 "status": STATUS_TODO,
                 "created_at": str(event.get("at") or ""),
                 "updated_at": str(event.get("at") or ""),
@@ -163,6 +194,25 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             task["job_id"] = str(event["job_id"])
         if isinstance(event.get("required_capabilities"), list):
             task["required_capabilities"] = list(event["required_capabilities"])
+        for key in ("requested_by", "due_at", "risk", "artifact_hash", "ack_evidence"):
+            if event.get(key):
+                task[key] = str(event[key])
+        if event.get("evidence"):
+            task["ack_evidence"] = str(event["evidence"])
+        if isinstance(event.get("boundary"), list):
+            task["boundary"] = list(event["boundary"])
+        for key in ("max_retries", "retries"):
+            if event.get(key) is not None:
+                try:
+                    task[key] = int(event[key])
+                except (TypeError, ValueError):
+                    pass
+        if event_type == EVENT_ACKNOWLEDGED and event.get("actor"):
+            task["acknowledged_by"] = str(event["actor"])
+        if event_type == EVENT_VERIFIED and event.get("actor"):
+            task["verified_by"] = str(event["actor"])
+        if event_type == EVENT_SIGNED and event.get("actor"):
+            task["signed_by"] = str(event["actor"])
     return tasks
 
 
@@ -185,6 +235,11 @@ def create_task(
     run_id: str = "",
     job_id: str = "",
     required_capabilities: list[str] | None = None,
+    requested_by: str = "",
+    due_at: str = "",
+    max_retries: int = 0,
+    risk: str = "low",
+    boundary: list[str] | None = None,
     idempotency_key: str = "",
     now: str | None = None,
 ) -> dict[str, Any]:
@@ -213,6 +268,12 @@ def create_task(
         "run_id": str(run_id or ""),
         "job_id": str(job_id or ""),
         "required_capabilities": list(required_capabilities or []),
+        "requested_by": str(requested_by or ""),
+        "due_at": str(due_at or ""),
+        "max_retries": int(max_retries or 0),
+        "retries": 0,
+        "risk": str(risk or "low"),
+        "boundary": list(boundary or []),
         "at": now or _now(),
         "idempotency_key": idempotency_key,
     }
@@ -227,8 +288,12 @@ def append_event(
     *,
     status: str | None = None,
     agent: str = "",
+    actor: str = "",
     run_id: str = "",
     note: str = "",
+    evidence: str = "",
+    artifact_hash: str = "",
+    retries: int | None = None,
     idempotency_key: str = "",
     now: str | None = None,
 ) -> dict[str, Any]:
@@ -247,14 +312,47 @@ def append_event(
         raise TaskNotFound(f"没有这个任务：{clean_id}")
     if idempotency_key and _find_by_key(events, idempotency_key):
         return tasks[clean_id]
+    task = tasks[clean_id]
+    if retries is not None:
+        event_retries = int(retries)
+    else:
+        event_retries = None
+
+    clean_actor = str(actor or "").strip()
+    clean_evidence = str(evidence or "").strip()
+    if event_type == EVENT_ACKNOWLEDGED:
+        if not clean_actor:
+            raise TaskError("acknowledged 必须带 actor")
+        if not clean_evidence:
+            raise TaskError("acknowledged 必须带开工证据（evidence）")
+    if event_type in (EVENT_VERIFIED, EVENT_SIGNED, EVENT_DEAD_LETTER) and not clean_actor:
+        raise TaskError(f"{event_type} 必须带 actor")
+    executed_by = str(task.get("agent") or "")
+    requested_by = str(task.get("requested_by") or "")
+    if event_type == EVENT_VERIFIED:
+        if clean_actor == executed_by:
+            raise TaskError("四权分离：验证者不能是执行者")
+        if requested_by and clean_actor == requested_by:
+            raise TaskError("四权分离：验证者不能是发起者")
+    if event_type == EVENT_SIGNED:
+        if clean_actor == executed_by:
+            raise TaskError("四权分离：签署者不能是执行者")
+        if clean_actor == str(task.get("verified_by") or ""):
+            raise TaskError("四权分离：签署者不能是验证者")
+        if requested_by and clean_actor == requested_by:
+            raise TaskError("四权分离：签署者不能是发起者")
 
     event = {
         "type": event_type,
         "task_id": clean_id,
         "status": status,
         "agent": str(agent or ""),
+        "actor": clean_actor,
         "run_id": str(run_id or ""),
         "note": str(note or "")[:500],
+        "evidence": clean_evidence[:1000],
+        "artifact_hash": str(artifact_hash or ""),
+        "retries": event_retries,
         "at": now or _now(),
         "idempotency_key": idempotency_key,
     }

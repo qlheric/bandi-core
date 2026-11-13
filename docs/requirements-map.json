@@ -197,7 +197,9 @@
       ],
       "testIds": [
         "test_create_and_fold_status",
-        "test_tasks_endpoints"
+        "test_tasks_endpoints",
+        "test_four_way_separation_and_ack_evidence",
+        "test_tasks_four_way_endpoint"
       ]
     },
     {
@@ -263,6 +265,28 @@
       "testIds": [
         "test_active_run_creates_task_and_terminal_updates",
         "test_terminal_history_without_task_is_not_created"
+      ]
+    },
+    {
+      "id": "R-TASK-CONTRACT",
+      "text": "Task Contract v2：ack 必须带证据；verified_by 不得等于执行者/发起者；signed_by 不得等于执行者/验证者/发起者；review/verified/dead_letter 状态",
+      "refs": [
+        {
+          "file": "v2/console/tasks.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/index.html",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_four_way_separation_and_ack_evidence",
+        "test_tasks_four_way_endpoint"
       ]
     }
   ]

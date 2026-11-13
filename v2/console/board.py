@@ -45,8 +45,11 @@ _TASK_LANES = {
     "todo": LANE_TODO,
     "doing": LANE_DOING,
     "human": LANE_HUMAN,
+    "review": LANE_HUMAN,
+    "verified": LANE_DONE,
     "done": LANE_DONE,
     "blocked": LANE_BLOCKED,
+    "dead_letter": LANE_BLOCKED,
 }
 
 _RUN_LANES = {

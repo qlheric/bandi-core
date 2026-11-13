@@ -47,3 +47,36 @@ def test_idempotency_and_unknown(tmp_path: Path) -> None:
         tasks.create_task(tmp_path, title="  ")
     with pytest.raises(tasks.TaskError):
         tasks.append_event(tmp_path, first["task"]["id"], "created")
+
+def test_four_way_separation_and_ack_evidence(tmp_path: Path) -> None:
+    made = tasks.create_task(
+        tmp_path, title="四权任务", agent="claude-code",
+        requested_by="product", risk="high",
+    )
+    tid = made["task"]["id"]
+
+    with pytest.raises(tasks.TaskError):
+        tasks.append_event(tmp_path, tid, "acknowledged", actor="claude-code")
+    ack = tasks.append_event(
+        tmp_path, tid, "acknowledged", actor="claude-code", evidence="已建分支，首轮产物在 Drafts"
+    )
+    assert ack["status"] == "doing"
+    assert ack["ack_evidence"].startswith("已建分支")
+
+    tasks.append_event(tmp_path, tid, "submitted", actor="claude-code")
+    with pytest.raises(tasks.TaskError):
+        tasks.append_event(tmp_path, tid, "verified", actor="claude-code")
+    verified = tasks.append_event(tmp_path, tid, "verified", actor="kimi-code", artifact_hash="sha256:abc")
+    assert verified["status"] == "verified"
+    assert verified["verified_by"] == "kimi-code"
+
+    with pytest.raises(tasks.TaskError):
+        tasks.append_event(tmp_path, tid, "signed", actor="kimi-code")
+    signed = tasks.append_event(tmp_path, tid, "signed", actor="lead")
+    assert signed["status"] == "done"
+    assert signed["signed_by"] == "lead"
+
+    with pytest.raises(tasks.TaskError):
+        tasks.append_event(tmp_path, tid, "dead_letter")
+    dead = tasks.append_event(tmp_path, tid, "dead_letter", actor="lead", note="重试耗尽")
+    assert dead["status"] == "dead_letter"

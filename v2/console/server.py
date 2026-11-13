@@ -221,7 +221,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-14-run-sync"
+CONSOLE_BUILD = "2026-11-14-task-contract"
 
 #: **禁用端口** —— 这两个是 M1 的（18080 是 M1 的历史默认、18085 是本机实际在用）
 #: ⇒ 控制台占了会直接把 M1 顶掉。
@@ -2082,6 +2082,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 agent=str(body.get("agent") or ""),
                 run_id=str(body.get("run_id") or ""),
                 required_capabilities=list(body.get("required_capabilities") or []),
+                requested_by=str(body.get("requested_by") or ""),
+                due_at=str(body.get("due_at") or ""),
+                max_retries=int(body.get("max_retries") or 0),
+                risk=str(body.get("risk") or "low"),
+                boundary=list(body.get("boundary") or []),
                 idempotency_key=str(body.get("idempotency_key") or ""),
             )
         except tasks_mod.TaskError as exc:
@@ -2110,8 +2115,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 str(body.get("type") or ""),
                 status=(str(body.get("status")) if body.get("status") is not None else None),
                 agent=str(body.get("agent") or ""),
+                actor=str(body.get("actor") or ""),
                 run_id=str(body.get("run_id") or ""),
                 note=str(body.get("note") or ""),
+                evidence=str(body.get("evidence") or ""),
+                artifact_hash=str(body.get("artifact_hash") or ""),
+                retries=(int(body.get("retries")) if body.get("retries") is not None else None),
                 idempotency_key=str(body.get("idempotency_key") or ""),
             )
         except tasks_mod.TaskNotFound as exc:

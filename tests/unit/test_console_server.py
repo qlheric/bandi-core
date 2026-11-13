@@ -2541,3 +2541,38 @@ def test_dispatch_syncs_task_ledger(serve, tmp_path: Path) -> None:
         assert task is not None, "派活没有同步出任务"
         assert task["status"] == "done"
         assert task["source"] == "console"
+
+def test_tasks_four_way_endpoint(serve, tmp_path: Path) -> None:
+    with serve(FakeM1()) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        status, raw, payload = fetch(
+            base, "/api/tasks", method="POST", headers=headers,
+            body={"title": "四权接口", "agent": "claude-code", "requested_by": "product", "risk": "high"},
+        )
+        assert status == 201, raw
+        tid = payload["task"]["id"]
+
+        status, raw, _ = fetch(
+            base, "/api/tasks/" + tid + "/events", method="POST", headers=headers,
+            body={"type": "acknowledged", "actor": "claude-code"},
+        )
+        assert status == 400, raw
+        status, raw, payload = fetch(
+            base, "/api/tasks/" + tid + "/events", method="POST", headers=headers,
+            body={"type": "acknowledged", "actor": "claude-code", "evidence": "分支已建"},
+        )
+        assert status == 200, raw
+        assert payload["task"]["ack_evidence"] == "分支已建"
+
+        status, raw, _ = fetch(
+            base, "/api/tasks/" + tid + "/events", method="POST", headers=headers,
+            body={"type": "verified", "actor": "claude-code"},
+        )
+        assert status == 400, raw
+        status, raw, payload = fetch(
+            base, "/api/tasks/" + tid + "/events", method="POST", headers=headers,
+            body={"type": "verified", "actor": "kimi-code", "artifact_hash": "sha256:abc"},
+        )
+        assert status == 200, raw
+        assert payload["task"]["status"] == "verified"
