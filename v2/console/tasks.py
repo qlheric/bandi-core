@@ -53,11 +53,12 @@ STATUS_BLOCKED = "blocked"
 STATUS_DEAD_LETTER = "dead_letter"
 STATUS_AUTH_REQUIRED = "auth_required"
 STATUS_REJECTED = "rejected"
+STATUS_WAITING_DEPENDENCY = "waiting_dependency"
 
 STATUSES = (
     STATUS_TODO, STATUS_DOING, STATUS_HUMAN, STATUS_REVIEW,
     STATUS_VERIFIED, STATUS_DONE, STATUS_BLOCKED, STATUS_DEAD_LETTER,
-    STATUS_AUTH_REQUIRED, STATUS_REJECTED,
+    STATUS_AUTH_REQUIRED, STATUS_REJECTED, STATUS_WAITING_DEPENDENCY,
 )
 
 EVENT_CREATED = "created"
@@ -76,6 +77,8 @@ EVENT_DEAD_LETTER = "dead_letter"
 EVENT_AUTH_REQUIRED = "auth_required"
 EVENT_REJECTED = "rejected"
 EVENT_ARTIFACT = "artifact"
+EVENT_DEPENDENCY_WAIT = "dependency_wait"
+EVENT_DEPENDENCY_READY = "dependency_ready"
 
 EVENT_TYPES = (
     EVENT_CREATED,
@@ -94,6 +97,8 @@ EVENT_TYPES = (
     EVENT_AUTH_REQUIRED,
     EVENT_REJECTED,
     EVENT_ARTIFACT,
+    EVENT_DEPENDENCY_WAIT,
+    EVENT_DEPENDENCY_READY,
 )
 
 _EVENT_STATUS = {
@@ -111,9 +116,13 @@ _EVENT_STATUS = {
     EVENT_DEAD_LETTER: STATUS_DEAD_LETTER,
     EVENT_AUTH_REQUIRED: STATUS_AUTH_REQUIRED,
     EVENT_REJECTED: STATUS_REJECTED,
+    EVENT_DEPENDENCY_WAIT: STATUS_WAITING_DEPENDENCY,
+    EVENT_DEPENDENCY_READY: STATUS_DOING,
 }
 
 SOURCES = ("feishu", "console", "cron", "github", "manual", "m1")
+TASK_TYPES = ("general", "implement", "test", "fix", "review", "design", "integrate")
+_TERMINAL_FOR_DEPENDENCY = frozenset({STATUS_DONE, STATUS_BLOCKED, STATUS_DEAD_LETTER, STATUS_REJECTED})
 
 #: A2A v1.0 任务状态（对外导出口径；内部仍用 Bandi 状态）。
 A2A_STATES = {
@@ -127,6 +136,7 @@ A2A_STATES = {
     STATUS_BLOCKED: "FAILED",
     STATUS_DEAD_LETTER: "FAILED",
     STATUS_REJECTED: "REJECTED",
+    STATUS_WAITING_DEPENDENCY: "WORKING",
 }
 
 
@@ -228,6 +238,10 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 "required_capabilities": [],
                 "requested_by": "",
                 "context_id": "",
+                "parent_id": "",
+                "depends_on": [],
+                "task_type": "general",
+                "acceptance": [],
                 "artifacts": [],
                 "due_at": "",
                 "max_retries": 0,
@@ -264,6 +278,12 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 task[key] = str(event[key])
         if isinstance(event.get("artifacts"), list):
             task["artifacts"] = list(event["artifacts"])
+        for key in ("parent_id", "task_type"):
+            if event.get(key):
+                task[key] = str(event[key])
+        for key in ("depends_on", "acceptance"):
+            if isinstance(event.get(key), list):
+                task[key] = list(event[key])
         if event.get("evidence"):
             task["ack_evidence"] = str(event["evidence"])
         if isinstance(event.get("boundary"), list):
@@ -306,6 +326,10 @@ def create_task(
     required_capabilities: list[str] | None = None,
     requested_by: str = "",
     context_id: str = "",
+    parent_id: str = "",
+    depends_on: list[str] | None = None,
+    task_type: str = "general",
+    acceptance: list[dict[str, Any]] | None = None,
     artifacts: list[dict[str, Any]] | None = None,
     due_at: str = "",
     max_retries: int = 0,
@@ -320,6 +344,9 @@ def create_task(
         raise TaskError("任务标题不能为空")
     if source not in SOURCES:
         raise TaskError(f"source 只能是 {' / '.join(SOURCES)}，实际 {source!r}")
+    clean_type = str(task_type or "general")
+    if clean_type not in TASK_TYPES:
+        raise TaskError(f"task_type 只能是 {' / '.join(TASK_TYPES)}，实际 {clean_type!r}")
 
     events, _errors = _read_events(data_dir)
     if idempotency_key:
@@ -341,6 +368,10 @@ def create_task(
         "required_capabilities": list(required_capabilities or []),
         "requested_by": str(requested_by or ""),
         "context_id": str(context_id or task_id),
+        "parent_id": str(parent_id or ""),
+        "depends_on": list(depends_on or []),
+        "task_type": clean_type,
+        "acceptance": list(acceptance or []),
         "artifacts": list(artifacts or []),
         "due_at": str(due_at or ""),
         "max_retries": int(max_retries or 0),
@@ -435,6 +466,44 @@ def append_event(
     return _fold(events + [event])[clean_id]
 
 
+def list_children(data_dir: Path, parent_id: str) -> list[dict[str, Any]]:
+    """列出某任务的直接子任务（只读）。"""
+    events, _errors = _read_events(data_dir)
+    return [
+        task for task in _fold(events).values()
+        if str(task.get("parent_id") or "") == str(parent_id or "")
+    ]
+
+
+def sync_parent_dependency(data_dir: Path, child_id: str) -> dict[str, Any] | None:
+    """子任务到终态后，检查父任务依赖是否全部完成；全完成 ⇒ dependency_ready。
+
+    **不递归触发**：只写父任务一条事件，父任务自己的事件由调用方处理。
+    """
+    events, _errors = _read_events(data_dir)
+    tasks = _fold(events)
+    child = tasks.get(str(child_id or ""))
+    if child is None or child.get("status") not in _TERMINAL_FOR_DEPENDENCY:
+        return None
+    parent_id = str(child.get("parent_id") or "")
+    if not parent_id or parent_id not in tasks:
+        return None
+    children = [task for task in tasks.values() if str(task.get("parent_id") or "") == parent_id]
+    if not children or any(task.get("status") not in _TERMINAL_FOR_DEPENDENCY for task in children):
+        return None
+    parent = tasks[parent_id]
+    if parent.get("status") != STATUS_WAITING_DEPENDENCY:
+        return parent
+    try:
+        return append_event(
+            data_dir, parent_id, EVENT_DEPENDENCY_READY,
+            note="all children terminal",
+            idempotency_key="parent:" + parent_id + ":dependency_ready",
+        )
+    except TaskError:
+        return parent
+
+
 def to_a2a(task: Mapping[str, Any]) -> dict[str, Any]:
     """把内部 Task 导出成 A2A v1.0 形状（只读；不实现传输层）。"""
     status = str(task.get("status") or STATUS_TODO)
@@ -499,6 +568,8 @@ __all__ = [
     "find_task_by_run",
     "get_task",
     "to_a2a",
+    "list_children",
     "list_tasks",
+    "sync_parent_dependency",
     "tasks_path",
 ]

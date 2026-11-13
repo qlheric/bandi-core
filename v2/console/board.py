@@ -52,6 +52,7 @@ _TASK_LANES = {
     "dead_letter": LANE_BLOCKED,
     "auth_required": LANE_HUMAN,
     "rejected": LANE_BLOCKED,
+    "waiting_dependency": LANE_DOING,
 }
 
 _RUN_LANES = {

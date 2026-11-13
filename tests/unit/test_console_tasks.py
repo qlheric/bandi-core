@@ -131,3 +131,21 @@ def test_concurrent_appends_keep_lines_valid(tmp_path: Path) -> None:
     assert not errors
     task = tasks.get_task(tmp_path, tid)
     assert task is not None and len(task["events"]) == 21
+
+def test_parent_waits_for_all_children(tmp_path: Path) -> None:
+    parent = tasks.create_task(tmp_path, title="父任务", agent="lead")
+    pid = parent["task"]["id"]
+    c1 = tasks.create_task(tmp_path, title="测试 1", parent_id=pid, task_type="test", agent="qa")
+    c2 = tasks.create_task(tmp_path, title="测试 2", parent_id=pid, task_type="test", agent="qa")
+    tasks.append_event(tmp_path, pid, "dependency_wait", status="waiting_dependency")
+    assert tasks.get_task(tmp_path, pid)["status"] == "waiting_dependency"
+    assert len(tasks.list_children(tmp_path, pid)) == 2
+
+    tasks.append_event(tmp_path, c1["task"]["id"], "completed")
+    assert tasks.sync_parent_dependency(tmp_path, c1["task"]["id"]) is None
+    assert tasks.get_task(tmp_path, pid)["status"] == "waiting_dependency"
+
+    tasks.append_event(tmp_path, c2["task"]["id"], "completed")
+    ready = tasks.sync_parent_dependency(tmp_path, c2["task"]["id"])
+    assert ready is not None and ready["status"] == "doing"
+    assert tasks.get_task(tmp_path, pid)["status"] == "doing"

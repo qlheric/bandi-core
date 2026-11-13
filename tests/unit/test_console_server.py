@@ -2649,3 +2649,33 @@ def test_dispatch_runs_in_task_worktree_and_releases_lease(serve, tmp_path: Path
                 break
             time.sleep(0.02)
         assert leases.inspect(tmp_path / "var", lease_name) is None
+
+def test_task_delegate_endpoint(serve, tmp_path: Path) -> None:
+    with serve(FakeM1()) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        status, raw, parent = fetch(
+            base, "/api/tasks", method="POST", headers=headers,
+            body={"title": "父任务", "agent": "lead"},
+        )
+        assert status == 201, raw
+        pid = parent["task"]["id"]
+        status, raw, out = fetch(
+            base, "/api/tasks/" + pid + "/delegate", method="POST", headers=headers,
+            body={"title": "独立测试", "task_type": "test", "agent": "qa",
+                  "acceptance": [{"id": "AC-1", "then": "测试通过"}]},
+        )
+        assert status == 201, raw
+        assert out["child"]["parent_id"] == pid
+        assert out["child"]["task_type"] == "test"
+        _s, _r, parent_after = fetch(base, "/api/tasks/" + pid)
+        assert parent_after["status"] == "waiting_dependency"
+
+        child_id = out["child"]["id"]
+        status, raw, _ = fetch(
+            base, "/api/tasks/" + child_id + "/events", method="POST", headers=headers,
+            body={"type": "completed", "actor": "qa"},
+        )
+        assert status == 200, raw
+        _s, _r, parent_ready = fetch(base, "/api/tasks/" + pid)
+        assert parent_ready["status"] == "doing"

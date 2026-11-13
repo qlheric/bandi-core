@@ -349,6 +349,28 @@
         "test_conflict_aborts_and_marks",
         "test_doctor_ok"
       ]
+    },
+    {
+      "id": "R-TASK-GRAPH",
+      "text": "任务图：parent_id/task_type/acceptance、委派子任务、父任务 waiting_dependency、子任务终态 dependency_ready",
+      "refs": [
+        {
+          "file": "v2/console/tasks.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/index.html",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_parent_waits_for_all_children",
+        "test_task_delegate_endpoint"
+      ]
     }
   ]
 }

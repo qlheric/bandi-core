@@ -2708,7 +2708,7 @@ async function doRollback(btn) {
 /* ── 业务看板（P1）────────────────────────────────────── */
 
 const BOARD_STATE = {
-  todo: "idle", doing: "ok", human: "warn", review: "warn", verified: "ok", done: "ok", blocked: "bad", dead_letter: "bad", auth_required: "warn", rejected: "bad",
+  todo: "idle", doing: "ok", human: "warn", review: "warn", verified: "ok", done: "ok", blocked: "bad", dead_letter: "bad", auth_required: "warn", rejected: "bad", waiting_dependency: "warn",
   queued: "idle", created: "idle",
   running: "ok", started: "ok",
   waiting_approval: "warn", paused: "warn",
@@ -3065,6 +3065,8 @@ async function openTaskDrawer(taskId) {
       ["来源", task.source || "—"],
       ["执行者", task.agent || "—"],
       ["run_id", task.run_id || "—"],
+      ["父任务", task.parent_id || "—"],
+      ["类型", task.task_type || "—"],
       ["创建", shortTime(task.created_at)],
       ["更新", shortTime(task.updated_at)],
     ])

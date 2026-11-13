@@ -223,7 +223,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-14-a2a"
+CONSOLE_BUILD = "2026-11-14-task-graph"
 
 #: **禁用端口** —— 这两个是 M1 的（18080 是 M1 的历史默认、18085 是本机实际在用）
 #: ⇒ 控制台占了会直接把 M1 顶掉。
@@ -1196,6 +1196,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._serve_task_create(body)
                 return
 
+            if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "delegate" and method == "POST":
+                self._serve_task_delegate(urllib.parse.unquote(parts[2]), body)
+                return
+
             if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "events" and method == "POST":
                 self._serve_task_event(urllib.parse.unquote(parts[2]), body)
                 return
@@ -2124,6 +2128,59 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         self._send_json(200, tasks_mod.to_a2a(task))
 
+    def _serve_task_delegate(self, parent_id: str, body: Mapping[str, Any]) -> None:
+        """`POST /api/tasks/{id}/delegate` —— 建子任务并让父任务等依赖。"""
+        action = "task.delegate"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(
+            action, actor="console-token",
+            target={"parent_id": parent_id, "title": str(body.get("title") or "")[:80]},
+            result=_WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        started = time.monotonic()
+        try:
+            parent = tasks_mod.get_task(Path(self.app.data_dir), parent_id)
+            if parent is None:
+                raise tasks_mod.TaskNotFound(f"没有这个任务：{parent_id}")
+            if parent.get("status") in ("done", "blocked", "dead_letter", "rejected"):
+                raise tasks_mod.TaskError(f"父任务已终态，不能再派子任务：{parent.get('status')}")
+            child = tasks_mod.create_task(
+                Path(self.app.data_dir),
+                title=str(body.get("title") or ""),
+                source=str(parent.get("source") or "console"),
+                prompt_preview=str(body.get("prompt_preview") or ""),
+                agent=str(body.get("agent") or ""),
+                parent_id=parent_id,
+                task_type=str(body.get("task_type") or "test"),
+                acceptance=list(body.get("acceptance") or []),
+                boundary=list(body.get("boundary") or []),
+                required_capabilities=list(body.get("required_capabilities") or []),
+                requested_by=str(body.get("requested_by") or "lead"),
+                due_at=str(body.get("due_at") or ""),
+                risk=str(body.get("risk") or parent.get("risk") or "low"),
+                idempotency_key=str(body.get("idempotency_key") or ""),
+            )
+            tasks_mod.append_event(
+                Path(self.app.data_dir), parent_id, "dependency_wait",
+                note="delegated to " + str(child["task"]["id"]),
+                status="waiting_dependency",
+            )
+        except tasks_mod.TaskNotFound as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(404, "not_found", str(exc))
+            return
+        except tasks_mod.TaskError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        except OSError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+                               before=None, after={"parent_id": parent_id, "child_id": child["task"]["id"]})
+        self._send_json(201, {"parent_id": parent_id, "child": child["task"], "audit_id": entry_id})
+
     def _serve_task_create(self, body: Mapping[str, Any]) -> None:
         """`POST /api/tasks` —— 建任务（token 闸已过；审计成对）。"""
         action = "task.create"
@@ -2141,6 +2198,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 required_capabilities=list(body.get("required_capabilities") or []),
                 requested_by=str(body.get("requested_by") or ""),
                 context_id=str(body.get("context_id") or ""),
+                parent_id=str(body.get("parent_id") or ""),
+                depends_on=list(body.get("depends_on") or []),
+                task_type=str(body.get("task_type") or "general"),
+                acceptance=list(body.get("acceptance") or []),
                 artifacts=list(body.get("artifacts") or []),
                 due_at=str(body.get("due_at") or ""),
                 max_retries=int(body.get("max_retries") or 0),
@@ -2197,6 +2258,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
                                before=None, after={"task_id": task_id, "status": task.get("status")})
+        # 子任务到终态 ⇒ 检查父任务依赖是否全部完成（best-effort，不挡子任务回执）。
+        try:
+            tasks_mod.sync_parent_dependency(Path(self.app.data_dir), task_id)
+        except Exception as exc:  # noqa: BLE001
+            print(f"父任务依赖同步失败（child={task_id}）：{type(exc).__name__}: {exc}")
         self._send_json(200, {"task": task, "audit_id": entry_id})
 
     def _serve_board(self) -> None:
