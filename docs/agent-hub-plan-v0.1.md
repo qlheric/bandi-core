@@ -348,3 +348,11 @@
 - 验证：gateway recorder 单测（成功/坏账不阻塞）+ 全量 181 tests；八步门绿。
 - **仍缺**：控制台 dispatch job / M1 run 状态变化自动同步 Task（目前只有飞书入口自动；job/run 卡仍独立）。
 
+
+**P1 第三版 · 控制台派活自动同步任务账（V2 `2108fe5`）**
+- `JobRunner` 增 `on_state` 回调（queued/running/ok/failed/timeout；注入 runner 也能接上）。
+- 控制台 `POST /api/dispatch` ⇒ 自动建任务（source=console、job_id 关联、幂等 `job:<id>`）+ 回写 `assigned/started/completed/failed`。
+- 看板按 `job_id` 去重：有 task 的 job 不再重复出裸 job 卡。
+- 验证：`test_dispatch_syncs_task_ledger` + 全量 169 console/job/task/board tests + 67 gateway tests；八步门绿。
+- **仍缺**：M1 run 外部状态变化（不是经 job 的 run）自动同步；Claude/Hermes 适配器尚未接。
+
