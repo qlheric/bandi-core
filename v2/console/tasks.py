@@ -264,6 +264,18 @@ def list_tasks(data_dir: Path, *, limit: int = 100) -> tuple[list[dict[str, Any]
     return tasks[: max(1, min(int(limit), 500))], errors
 
 
+def find_task_by_run(data_dir: Path, run_id: str) -> dict[str, Any] | None:
+    """按 M1 run_id 找任务（网关回写事件用）；找不到 ⇒ None。"""
+    wanted = str(run_id or "").strip()
+    if not wanted:
+        return None
+    events, _errors = _read_events(data_dir)
+    for task in _fold(events).values():
+        if str(task.get("run_id") or "") == wanted:
+            return task
+    return None
+
+
 def get_task(data_dir: Path, task_id: str) -> dict[str, Any] | None:
     events, _errors = _read_events(data_dir)
     return _fold(events).get(str(task_id or ""))
@@ -277,6 +289,7 @@ __all__ = [
     "TaskNotFound",
     "append_event",
     "create_task",
+    "find_task_by_run",
     "get_task",
     "list_tasks",
     "tasks_path",

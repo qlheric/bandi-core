@@ -199,6 +199,28 @@
         "test_create_and_fold_status",
         "test_tasks_endpoints"
       ]
+    },
+    {
+      "id": "R-FEISHU-TASK",
+      "text": "飞书消息自动落统一任务账：created + assigned/needs_human/completed/failed/answered 回写；账本失败不阻塞飞书",
+      "refs": [
+        {
+          "file": "v2/touch/gateway.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/feishu_gateway.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/tasks.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_gateway_records_task_created_and_event",
+        "test_gateway_recorder_failure_does_not_break_message"
+      ]
     }
   ]
 }

@@ -406,6 +406,7 @@ def _build_gateway(
     _ensure_repo_on_path()
     from v2.approval.context import ContextStore
     from v2.chain import resolve_approval, run_dispatch_guarded
+    from v2.console import tasks as tasks_mod
     from v2.touch.gateway import Gateway, GatewayConfig
 
     log = logger if logger is not None else logging.getLogger("feishu_gateway")
@@ -509,6 +510,39 @@ def _build_gateway(
             "三参 resolver 没有 run_id 上下文：请用 resolver_with_run_id"
         )
 
+    def _task_recorder(action: str, payload: dict) -> Any:
+        """飞书消息 → 统一任务账（best-effort；账坏了不拖垮消息）。"""
+        data_dir = Path(config.data_dir)
+        try:
+            if action == "created":
+                made = tasks_mod.create_task(
+                    data_dir,
+                    title=str(payload.get("title") or "飞书任务"),
+                    source="feishu",
+                    prompt_preview=str(payload.get("prompt_preview") or ""),
+                    run_id=str(payload.get("run_id") or ""),
+                    idempotency_key="feishu:" + str(payload.get("event_id") or ""),
+                )
+                return made["task"]["id"]
+            if action == "event":
+                run_id = str(payload.get("run_id") or "")
+                if not run_id:
+                    return None
+                task = tasks_mod.find_task_by_run(data_dir, run_id)
+                if task is None:
+                    return None
+                tasks_mod.append_event(
+                    data_dir,
+                    task["id"],
+                    str(payload.get("type") or "note"),
+                    note=str(payload.get("note") or ""),
+                )
+                return task["id"]
+        except Exception as exc:  # noqa: BLE001 - 任务账失败不阻塞飞书
+            log.warning("任务账写入失败（action=%s）：%s", action, exc)
+            return None
+        return None
+
     gateway_config = GatewayConfig(
         owner_open_ids=config.owner_open_ids,
         dedupe_path=config.data_dir / "feishu-events.jsonl",
@@ -526,6 +560,7 @@ def _build_gateway(
         keep_days=int(rotate_keep_days),
         dedupe_max_bytes=int(dedupe_max_bytes),
         approval_max_bytes=int(approval_max_bytes),
+        task_recorder=_task_recorder,
     )
 
 

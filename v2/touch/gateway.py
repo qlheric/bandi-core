@@ -426,6 +426,7 @@ class Gateway:
         rotate_keep_days: int | None = None,
         dedupe_rotate_max_bytes: int | None = None,
         approval_rotate_max_bytes: int | None = None,
+        task_recorder: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> None:
         self._api = api
         self._runner = runner
@@ -434,6 +435,8 @@ class Gateway:
         self._resolver_with_run_id = resolver_with_run_id
         # T13-3c：M1 客户端（**可选**）—— 只用来 best-effort 取 tokens。
         self._m1_client = m1_client
+        # 任务账回调（可选）：`(action, payload) -> Any`，失败**不阻塞**飞书回复。
+        self._task_recorder = task_recorder
         # 两个时钟都**可注入** ⇒ 测试不靠真等。
         self._monotonic = monotonic_fn
         self._now = now_fn
@@ -470,6 +473,16 @@ class Gateway:
         return self._config.effective_data_dir
 
     # ── 入口 1：一条入站消息 ──
+    def _record_task(self, action: str, payload: dict[str, Any]) -> Any:
+        """best-effort 任务账回调：记不上只 warning，**不影响飞书主流程**。"""
+        if self._task_recorder is None:
+            return None
+        try:
+            return self._task_recorder(action, dict(payload))
+        except Exception as exc:  # noqa: BLE001 - 账本坏不许拖垮消息处理
+            LOGGER.warning("任务账写入失败（action=%s）：%s", action, exc)
+            return None
+
     def handle_message(self, msg: events.InboundMessage) -> dict[str, Any] | None:
         """处理一条飞书消息 ⇒ 返回结果 dict（`status` 说明发生了什么）。
 
@@ -567,6 +580,18 @@ class Gateway:
             }
 
         result = result if isinstance(result, Mapping) else {}
+        run_id = str(result.get("run_id") or "")
+        summary = str(dispatch.get("summary") or dispatch.get("prompt") or "").strip()
+        self._record_task(
+            "created",
+            {
+                "event_id": msg.event_id,
+                "run_id": run_id,
+                "title": summary[:160] or "飞书任务",
+                "prompt_preview": summary[:240],
+                "source": "feishu",
+            },
+        )
 
         # ── 5. 三支分派（**只发一张卡**）───────────────────────────────
         # ① 命中拦截 ⇒ 发**审批卡**（不发接单卡）；
@@ -610,6 +635,7 @@ class Gateway:
                 chat_id=msg.chat_id,
                 title=title,
             )
+            self._record_task("event", {"run_id": run_id, "type": "needs_human", "note": title})
             return {
                 "status": "awaiting_approval",
                 "dispatch": dict(dispatch),
@@ -635,6 +661,14 @@ class Gateway:
             result_sent = self._safe_send_card(msg.chat_id, result_card)
             if result_sent:
                 LOGGER.info("已发结果卡：run=%s", run_id)
+            self._record_task(
+                "event",
+                {
+                    "run_id": run_id,
+                    "type": "failed" if worker_map.get("ok") is False else "completed",
+                    "note": "飞书结果卡",
+                },
+            )
             return {
                 "status": "completed",
                 "dispatch": dict(dispatch),
@@ -656,6 +690,7 @@ class Gateway:
                 msg.chat_id, self._build_ack_card(dispatch, result, msg.event_id)
             )
 
+        self._record_task("event", {"run_id": str(result.get("run_id") or ""), "type": "assigned"})
         return {
             "status": "dispatched",
             "dispatch": dict(dispatch),
@@ -745,6 +780,20 @@ class Gateway:
                     worker,
                     duration_s=self._elapsed_since(started_at),
                 )
+
+        # 任务账：审批动作也回写（best-effort；run_id 命不中就不记）。
+        self._record_task(
+            "event",
+            {
+                "run_id": str(click.run_id or ""),
+                "type": "answered",
+                "note": "approve" if click.approved else "deny",
+            },
+        )
+        if not click.approved:
+            self._record_task("event", {"run_id": str(click.run_id or ""), "type": "failed", "note": "approval_denied"})
+        elif isinstance(result, Mapping) and isinstance(result.get("worker"), Mapping) and result["worker"]:
+            self._record_task("event", {"run_id": str(click.run_id or ""), "type": "completed", "note": "approval_worker"})
 
         # toast 文案**区分**「已继续，正在执行」/「已取消」。
         if click.approved:

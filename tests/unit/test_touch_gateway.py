@@ -75,7 +75,7 @@ class FakeResolver:
         return dict(self._result or {"ok": True})
 
 
-def _make_gateway(tmp_path: Path, *, runner=None, resolver=None, api=None, owners=("ou_boss",)):
+def _make_gateway(tmp_path: Path, *, runner=None, resolver=None, api=None, owners=("ou_boss",), task_recorder=None):
     """造一个网关（去重表落在 tmp_path 里）。"""
     api = api if api is not None else FakeApi()
     runner = runner if runner is not None else FakeRunner()
@@ -84,7 +84,7 @@ def _make_gateway(tmp_path: Path, *, runner=None, resolver=None, api=None, owner
         owner_open_ids=frozenset(owners),
         dedupe_path=tmp_path / "feishu-events.jsonl",
     )
-    gw = gateway.Gateway(api, runner=runner, resolver=resolver, config=config)
+    gw = gateway.Gateway(api, runner=runner, resolver=resolver, config=config, task_recorder=task_recorder)
     return gw, api, runner, resolver
 
 
@@ -1729,3 +1729,29 @@ def test_cli_start_help_has_the_three_new_parameters() -> None:
     out = proc.stdout.decode("utf-8", errors="replace")
     for flag in ("--keep-days", "--dedupe-max-mb", "--approval-max-mb"):
         assert flag in out, f"{flag} 必须出现在 start --help 里"
+
+
+def test_gateway_records_task_created_and_event(tmp_path: Path) -> None:
+    """飞书消息 ⇒ 先建任务账，再记一条进度事件（不阻塞主流程）。"""
+    calls: list[tuple[str, dict]] = []
+
+    def recorder(action: str, payload: dict) -> None:
+        calls.append((action, dict(payload)))
+
+    gw, _api, _runner, _resolver = _make_gateway(tmp_path, task_recorder=recorder)
+    result = gw.handle_message(_msg())
+    assert result["status"] == "dispatched"
+    assert calls and calls[0][0] == "created"
+    assert calls[0][1]["run_id"] == "run-1"
+    assert calls[0][1]["source"] == "feishu"
+    assert any(action == "event" and payload.get("type") == "assigned" for action, payload in calls)
+
+
+def test_gateway_recorder_failure_does_not_break_message(tmp_path: Path) -> None:
+    """任务账写入失败 ⇒ 只 warning，飞书消息照常派单。"""
+    def boom(_action: str, _payload: dict) -> None:
+        raise RuntimeError("账本坏了")
+
+    gw, _api, _runner, _resolver = _make_gateway(tmp_path, task_recorder=boom)
+    result = gw.handle_message(_msg())
+    assert result["status"] == "dispatched"
