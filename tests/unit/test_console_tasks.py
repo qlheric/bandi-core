@@ -109,3 +109,25 @@ def test_a2a_export_and_artifact(tmp_path: Path) -> None:
     rejected = tasks.append_event(tmp_path, tid, "rejected", actor="worker")
     assert rejected["status"] == "rejected"
     assert tasks.to_a2a(rejected)["status"]["state"] == "REJECTED"
+
+def test_concurrent_appends_keep_lines_valid(tmp_path: Path) -> None:
+    import threading
+
+    made = tasks.create_task(tmp_path, title="并发写账")
+    tid = made["task"]["id"]
+    errors: list[BaseException] = []
+
+    def worker(index: int) -> None:
+        try:
+            tasks.append_event(tmp_path, tid, "note", note=f"n{index}")
+        except BaseException as exc:  # noqa: BLE001 - 测试收集异常
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(20)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors
+    task = tasks.get_task(tmp_path, tid)
+    assert task is not None and len(task["events"]) == 21

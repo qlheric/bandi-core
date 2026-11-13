@@ -25,11 +25,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
+
+if os.name == "nt":  # pragma: no cover - 平台分支
+    import msvcrt
+else:  # pragma: no cover - 平台分支
+    import fcntl
+
+_APPEND_LOCK = threading.Lock()
 
 TASKS_FILENAME = "tasks.jsonl"
 
@@ -161,12 +171,40 @@ def _read_events(data_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
     return events, errors
 
 
+@contextlib.contextmanager
+def _append_lock(path: Path) -> Iterator[None]:
+    """跨进程追加锁（Windows msvcrt / POSIX flock）；只保护写行。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    with _APPEND_LOCK:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
+        try:
+            if os.name == "nt":
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                    os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
 def _append(data_dir: Path, event: Mapping[str, Any]) -> None:
     path = tasks_path(data_dir)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(dict(event), ensure_ascii=False) + "\n")
+        with _append_lock(path):
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(dict(event), ensure_ascii=False) + "\n")
     except OSError as exc:
         raise TaskError(f"写任务账失败：{exc}") from exc
 

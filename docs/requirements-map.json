@@ -306,6 +306,29 @@
         "test_a2a_export_and_artifact",
         "test_tasks_a2a_endpoint"
       ]
+    },
+    {
+      "id": "R-WORKSPACE",
+      "text": "每任务工作区与租约：git worktree 生命周期、repo lease（TTL/心跳/冲突/过期回收）、任务账 append 跨进程锁",
+      "refs": [
+        {
+          "file": "v2/console/leases.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/worktrees.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/tasks.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_acquire_conflict_heartbeat_release",
+        "test_create_list_remove_worktree",
+        "test_concurrent_appends_keep_lines_valid"
+      ]
     }
   ]
 }
