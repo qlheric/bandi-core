@@ -15,7 +15,7 @@ def test_agent_cards_have_runtime_and_capabilities() -> None:
     cards = agenthub.list_agents()
     assert len(cards) >= 5
     ids = {card["id"] for card in cards}
-    assert {"dsh-lead", "claude-code", "kimi-code", "hermes", "minimax-code"} <= ids
+    assert {"dsh-lead", "claude-code", "kimi-code", "hermes", "minimax-code", "codex-cli", "opencode", "cursor-agent"} <= ids
     for card in cards:
         assert card["runtime"] and card["transport"]
         assert card["capabilities"]
@@ -24,10 +24,12 @@ def test_agent_cards_have_runtime_and_capabilities() -> None:
 
 
 def test_unverified_agents_are_not_faked_as_ok() -> None:
+    cursor = agenthub.get_agent("cursor-agent")
+    assert cursor is not None
+    assert cursor["verified"] is False
+    assert cursor["health"] == "auth_required"
     hermes = agenthub.get_agent("hermes")
-    assert hermes is not None
-    assert hermes["verified"] is False
-    assert hermes["health"] == "unknown"
+    assert hermes is not None and hermes["verified"] is True and hermes["health"] == "degraded"
 
 
 def test_unknown_agent_returns_none() -> None:
