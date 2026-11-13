@@ -22,6 +22,7 @@ Tauri 作为后续可选壳（**数据层不变，只是换壳**）。
 from __future__ import annotations
 
 import argparse
+import atexit
 import io
 import os
 import sys
@@ -127,6 +128,18 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - 建不出 worker 也不许起不来
         logging.getLogger("v2.console").warning("建审批 worker 失败（审批只推进状态）：%s", exc)
         approval_worker = None
+    from v2.console.single_instance import InstanceLock, InstanceLocked
+
+    instance_lock = InstanceLock(
+        console_server.DEFAULT_DATA_DIR / "console" / "console.lock"
+    )
+    try:
+        instance_lock.acquire()
+    except InstanceLocked as exc:
+        print(f"控制台已在跑：{exc}", file=sys.stderr)
+        return 1
+    atexit.register(instance_lock.release)
+
     app = console_server.ConsoleApp(
         m1_base_url=m1_base_url, approval_worker=approval_worker
     )

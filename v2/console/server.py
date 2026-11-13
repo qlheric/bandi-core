@@ -38,6 +38,8 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/agents/{id}` | 单个 AgentCard；未知 ⇒ 404 |
 | `GET /api/agents/{id}/probe` | Agent CLI 只读探活（版本/可用性） |
 | `GET /api/capabilities` | 能力包目录（只读；白名单技能根发现） |
+| `GET /api/metrics` | 协作指标（验收/一次通过/返工/死信/人工介入/四权冲突；可复算） |
+| `GET /api/ops/doctor` | 运维自检（git/任务账/合并队列/目录可写） |
 | `GET /api/merge-queue` | 合并队列（只读） |
 | `POST /api/merge-queue/merge` | 合并队头一条（token 闸 + 审计；冲突返回 409） |
 | `GET /api/schedules` | DSH 内置调度 + cron 任务（**只读**） |
@@ -193,6 +195,8 @@ from v2.console import executors_adapters as adapters_mod
 from v2.console import jobs as jobs_mod
 from v2.console import leases as leases_mod
 from v2.console import merge_queue as merge_queue_mod
+from v2.console import metrics as metrics_mod
+from v2.console import ops as ops_mod
 from v2.console import registry as registry_mod
 from v2.console import router as router_mod
 from v2.console import schedules as schedules_mod
@@ -1393,6 +1397,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if len(parts) == 2 and parts[0] == "tasks":
             self._serve_task_detail(urllib.parse.unquote(parts[1]))
             return
+        if parts == ["ops", "doctor"]:
+            self._serve_doctor()
+            return
+        if parts == ["metrics"]:
+            self._serve_metrics()
+            return
         if parts == ["capabilities"]:
             self._serve_capabilities()
             return
@@ -2405,6 +2415,24 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             print(f"父任务依赖同步失败（child={task_id}）：{type(exc).__name__}: {exc}")
         self._send_json(200, {"task": task, "audit_id": entry_id})
+
+    def _serve_doctor(self) -> None:
+        """`GET /api/ops/doctor` —— 运维自检（只读）。"""
+        try:
+            payload = ops_mod.doctor(Path(self.app.repo_root), Path(self.app.data_dir))
+        except Exception as exc:  # noqa: BLE001
+            self._send_coded_error(500, "io_error", f"自检失败：{type(exc).__name__}: {exc}")
+            return
+        self._send_json(200, payload)
+
+    def _serve_metrics(self) -> None:
+        """`GET /api/metrics` —— 协作指标（只读、可复算）。"""
+        try:
+            payload = metrics_mod.compute(Path(self.app.data_dir))
+        except Exception as exc:  # noqa: BLE001
+            self._send_coded_error(500, "io_error", f"算指标失败：{type(exc).__name__}: {exc}")
+            return
+        self._send_json(200, payload)
 
     def _serve_capabilities(self) -> None:
         """`GET /api/capabilities` —— 能力包目录（只读）。"""

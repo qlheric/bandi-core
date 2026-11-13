@@ -454,6 +454,34 @@
         "test_unknown_and_unsafe_ids",
         "test_capabilities_endpoint"
       ]
+    },
+    {
+      "id": "R-OPS",
+      "text": "T7 运维：单实例锁、指标（验收/一次通过/返工/死信/人工/四权冲突）、doctor 自检、runbook",
+      "refs": [
+        {
+          "file": "v2/console/single_instance.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/metrics.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/ops.py",
+          "line": 1
+        },
+        {
+          "file": "docs/ops-runbook.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_single_instance_lock",
+        "test_metrics_rates",
+        "test_doctor_reports_checks",
+        "test_metrics_and_doctor_endpoints"
+      ]
     }
   ]
 }

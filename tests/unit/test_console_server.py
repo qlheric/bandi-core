@@ -2728,3 +2728,12 @@ def test_capabilities_endpoint(serve) -> None:
         assert status == 200, raw
         assert payload["count"] == len(payload["items"])
         assert all("id" in item and "hash" in item for item in payload["items"][:5])
+
+def test_metrics_and_doctor_endpoints(serve, tmp_path: Path) -> None:
+    with serve(FakeM1()) as base:
+        status, raw, metrics = fetch(base, "/api/metrics")
+        assert status == 200, raw
+        assert "acceptance_rate" in metrics and "four_way_conflicts" in metrics
+        status, raw, report = fetch(base, "/api/ops/doctor")
+        assert status == 200, raw
+        assert "checks" in report
