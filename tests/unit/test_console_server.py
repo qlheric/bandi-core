@@ -2744,6 +2744,7 @@ def test_theater_assets_are_local(serve) -> None:
     assert "data-tab=\"theater\"" in text
     assert "/vendor/three.min.js" in text
     assert "theater-canvas" in text
+    assert "theater-scope" in text and "theater-labels" in text
     with serve(FakeM1()) as base:
         status, raw, _ = fetch(base, "/vendor/three.min.js")
         assert status == 200

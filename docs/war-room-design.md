@@ -1,0 +1,35 @@
+# 作战室 3D：从“炫”到“准”
+
+## 参考（学什么）
+
+- [3D Force-Directed Graph](https://github.com/vasturiano/3d-force-graph)：空间图首先要有明确的**相机/轨道/节点命中**，不是把球堆在屏幕里；OrbitControls 与 auto-orbit 是独立能力，不能默认一直转。
+- [Mission Control design system](https://github.com/Ayush-Mahadik/open-design/blob/main/design-systems/mission-control/DESIGN.md)：深海军蓝底、等宽数据字、单一琥珀警示色；技术感来自**层级与信息密度**，不是彩虹光效。
+- [HTML Overlay Labels via 3D→2D Projection](https://github.com/kryptobaseddev/cleo/blob/main/.cleo/agent-outputs/T670-worker-labels.md)：3D 标签应该用 HTML overlay 投影到屏幕，而不是给每个节点做一张会缩放的贴图。
+- 本机 `bigscreen-frontend` 手册（`G:\workagent1\bigscreen3d`）：**低调、克制、优雅**；动效由数据触发；边框不做移动光源；深底低饱和冷色 + 霓虹点缀；OLED 上辉光收 15%。
+
+## v1 为什么丑
+
+1. 实心高饱和球体：像玩具，不像仪表。
+2. Sprite 标签带黑底、随透视放大：近处巨大、远处糊，重叠严重。
+3. 相机太贴地平线：节点挤在画面底部，上方大空。
+4. 历史失败任务全量入场：红球和裸 run id 把“当前态势”淹了。
+5. 装饰性自转/脉冲没有数据含义。
+
+## v2 的取舍
+
+- **底**：`#02040a` 近黑，冷灰网格 + 同心环，琥珀只做“人/中心”焦点。
+- **形体**：中心线框二十面体；Agent 线框八面体；任务为小光点/环，不再用大球。
+- **光**：Canvas 径向渐变 + additive sprite；没有 bloom 后处理，避免发灰。
+- **标签**：HTML overlay 投影，9px mono、左侧细竖线、无底色；任务名截断。
+- **相机**：高位 3/4 俯视（y≈8.6, z≈18.6），让环展开；拖动旋转、滚轮缩放。
+- **默认只看活跃**：历史需手动切「含历史」；没有活跃任务时明确写“已隐藏 N 条历史”。
+- **动效**：只有活跃任务的环有脉冲；无活跃任务时不自转；`prefers-reduced-motion` 关闭脉冲/自转。
+- **HUD**：窄、半透明、发丝边；悬停读数 + 计数 + 图例。
+
+## 还没做
+
+- 力导向布局（当前是稳定环 + 依赖曲线；节点多了会重叠）。
+- 选中节点的侧栏（现在点击直接开任务抽屉）。
+- SSE 实时状态流（仍是 15s 轮询）。
+- 移动端/触控的轨道手势。
+- 真正的每 Agent 负载/队列深度可视化（需要后端聚合）。

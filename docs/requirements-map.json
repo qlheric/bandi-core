@@ -485,7 +485,7 @@
     },
     {
       "id": "R-WAR",
-      "text": "作战室 3D：本地 Three.js、Agent/Task 空间图、拖动/缩放/点击任务、玻璃 HUD、WebGL 降级",
+      "text": "作战室 3D v2：活跃优先、HTML overlay 标签、线框/光点材质、高角度相机、数据驱动脉冲、reduced-motion",
       "refs": [
         {
           "file": "v2/console/index.html",
@@ -497,6 +497,10 @@
         },
         {
           "file": "v2/console/vendor/three.min.js",
+          "line": 1
+        },
+        {
+          "file": "docs/war-room-design.md",
           "line": 1
         }
       ],
