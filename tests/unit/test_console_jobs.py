@@ -1068,3 +1068,38 @@ def test_queue_limit_still_applies_to_fallback_jobs(tmp_path: Path) -> None:
     with pytest.raises(jobs_mod.JobQueueFull):
         runner.submit("再多一条", kind="fast")
     gate.set()
+
+def test_parse_executor_accepts_agent() -> None:
+    from v2.console import jobs as jobs_mod
+
+    kind, agent_id = jobs_mod.parse_executor("agent:claude-code")
+    assert kind == "agent" and agent_id == "claude-code"
+
+def test_job_runner_can_dispatch_agent_executor(tmp_path: Path) -> None:
+    from v2.console import jobs as jobs_mod
+    from v2.console.executors_adapters import AdapterResult
+
+    seen: list[tuple[str, str | None]] = []
+
+    def factory(agent_id: str, workspace: str | None = None) -> Any:
+        def worker(prompt: str) -> Any:
+            seen.append((agent_id, workspace))
+            return AdapterResult(ok=True, text="agent ok", artifacts=[{"path": "a.txt", "status": "M"}])
+        return worker
+
+    runner = jobs_mod.JobRunner(
+        store=jobs_mod.JobStore(tmp_path / "console" / "jobs.jsonl"),
+        agent_factory=factory,
+        timeout_s=10.0,
+    )
+    job = runner.submit("跑一条", executor="agent:claude-code")
+    deadline = time.monotonic() + 5.0
+    latest = None
+    while time.monotonic() < deadline:
+        latest = runner.get(job["job_id"])
+        if latest and latest.get("status") in jobs_mod.TERMINAL_STATUSES:
+            break
+        time.sleep(0.02)
+    assert latest is not None and latest["status"] == "ok"
+    assert seen and seen[0][0] == "claude-code"
+    assert latest.get("artifacts") == [{"path": "a.txt", "status": "M"}]

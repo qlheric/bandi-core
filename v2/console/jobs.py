@@ -148,6 +148,7 @@ SUMMARY_MAX_CHARS = 200
 # ── 执行器的形状 ──────────────────────────────────────────────────
 #: worker 执行器的前缀（`worker:<profile>`）。
 EXECUTOR_WORKER = "worker"
+EXECUTOR_AGENT = "agent"
 #: 手执行器的前缀（`hand:<profile>`）—— **本层一律拒**。
 EXECUTOR_HAND = "hand"
 
@@ -300,6 +301,11 @@ def parse_executor(
     if kind == EXECUTOR_HAND:
         raise JobInvalid(HAND_REJECTION)
 
+    if kind == EXECUTOR_AGENT:
+        if not sep or not profile:
+            raise JobInvalid(f"agent 执行器必须带 AgentCard id：{text!r}")
+        return EXECUTOR_AGENT, profile
+
     # ── 已从派活里移除的执行器（ollama）—— 拒，并说清为什么 ──
     if kind in RETIRED_EXECUTORS:
         raise JobInvalid(f"执行器 {kind!r} 已从派活里移除：{RETIRED_EXECUTORS[kind]}")
@@ -326,7 +332,7 @@ def parse_executor(
 
     if not sep or kind != EXECUTOR_WORKER:
         raise JobInvalid(
-            f"执行器不认识：{text!r} —— 只支持 worker:<profile> 或"
+            f"执行器不认识：{text!r} —— 只支持 agent:<id>、worker:<profile> 或"
             " claude:<model> / kimi:<model> / deepseek:<model>"
             "（手派单走脑侧 TASK 卡）。"
         )
@@ -527,6 +533,7 @@ class JobRunner:
         on_finish: Callable[[Mapping[str, Any]], None] | None = None,
         on_fallback: Callable[[Mapping[str, Any], dict[str, Any]], None] | None = None,
         on_state: Callable[[Mapping[str, Any]], None] | None = None,
+        agent_factory: Callable[..., Callable[[str], Any]] | None = None,
         workspace_fn: Callable[[Mapping[str, Any]], Mapping[str, Any] | str | None] | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_queue: int = MAX_QUEUE,
@@ -540,6 +547,7 @@ class JobRunner:
         self._on_finish = on_finish
         self._on_fallback = on_fallback
         self._on_state = on_state
+        self._agent_factory = agent_factory
         self._workspace_fn = workspace_fn
         self.timeout_s = float(timeout_s)
         #: 队列上限（**含正在跑的那条**）。
@@ -905,6 +913,7 @@ class JobRunner:
         reason = ""
         summary = ""
         error: str | None = None
+        result: Any = None
         try:
             worker = self._make_worker(str(job.get("executor") or ""), workspace)
             result = worker(prompt)
@@ -927,6 +936,11 @@ class JobRunner:
         else:
             status = STATUS_FAILED
 
+        artifacts = getattr(result, "artifacts", None)
+        if artifacts is None and isinstance(result, Mapping):
+            artifacts = result.get("artifacts")
+        if isinstance(artifacts, list):
+            job["artifacts"] = artifacts
         job["status"] = status
         job["finished_at"] = now_iso()
         job["exit"] = reason or None
@@ -1055,6 +1069,12 @@ class JobRunner:
         kind, _profile = parse_executor(
             executor, allowed_models=self.models()
         )
+        if kind == EXECUTOR_AGENT:
+            if self._agent_factory is None:
+                raise JobInvalid("没配 Agent 执行器（控制台派活跑不起来）。")
+            if workspace is not None and _takes_keyword(self._agent_factory, "workspace"):
+                return self._agent_factory(str(_profile), workspace=workspace)
+            return self._agent_factory(str(_profile))
         if kind in ANALYTIC_EXECUTORS:
             if self._analytic_factory is None:
                 raise JobInvalid(

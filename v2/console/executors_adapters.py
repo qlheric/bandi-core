@@ -212,6 +212,7 @@ class AdapterResult:
     error: str = ""
     model: str = ""
     executor: str = ""
+    artifacts: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         """转成 API / 流水能用的字典。"""
@@ -221,6 +222,7 @@ class AdapterResult:
             "text": self.text,
             "duration_ms": self.duration_ms,
             "error": self.error,
+            "artifacts": list(self.artifacts),
             "model": self.model,
             "executor": self.executor,
         }

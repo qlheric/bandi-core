@@ -389,6 +389,29 @@
         "test_result_envelope_validation_and_status",
         "test_test_failure_auto_creates_fix_task"
       ]
+    },
+    {
+      "id": "R-AGENT-EXEC",
+      "text": "Agent 适配器执行：probe/run/readonly 拒绝/artifact 收集；agent:<id> 执行器；job 产物落账",
+      "refs": [
+        {
+          "file": "v2/console/agent_adapters.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/jobs.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_adapters_registered",
+        "test_readonly_requires_capable_adapter",
+        "test_job_runner_can_dispatch_agent_executor"
+      ]
     }
   ]
 }

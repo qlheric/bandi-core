@@ -36,6 +36,7 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/executors` | 三个执行器只读视图（**绝不回显凭据**）；30 秒缓存 |
 | `GET /api/agents` | **Agent Hub 注册表**（AgentCard：运行时/能力/模型/权限/是否亲验） |
 | `GET /api/agents/{id}` | 单个 AgentCard；未知 ⇒ 404 |
+| `GET /api/agents/{id}/probe` | Agent CLI 只读探活（版本/可用性） |
 | `GET /api/schedules` | DSH 内置调度 + cron 任务（**只读**） |
 | `GET /api/approvals` | **待审批**列表（`{items, errors}`）—— 本地账 ∪ M1 的 `waiting_approval` |
 | `GET /api/audit?limit=100` | **最近写操作流水**（本机自己的操作流水，**不含任何 secret**） |
@@ -47,6 +48,8 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/tasks/{id}` | 单条任务 + 完整事件时间线；未知 ⇒ 404 |
 | `POST /api/tasks` | 建一条任务（token 闸 + 审计；幂等键可选） |
 | `POST /api/tasks/{id}/events` | 追加进度事件（token 闸 + 审计；`started/completed/failed/needs_human/...`） |
+| `POST /api/tasks/{id}/delegate` | 建子任务（父子/依赖；父任务 waiting_dependency） |
+| `POST /api/tasks/{id}/result` | 记录 Result Envelope；test FAIL/UNKNOWN 自动开 fix |
 | `GET /api/routing` | **自动路由表**（`kind` ⇒ 链路；**只读**；TASK-060 / T20d） |
 | `GET /api/jobs/{job_id}` | **单个任务详情**（2D） |
 
@@ -176,6 +179,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from v2.console import agenthub as agenthub_mod
+from v2.console import agent_adapters as agent_adapters_mod
 from v2.console import approvals as approvals_mod
 from v2.console import board as board_mod
 from v2.console import auth as auth_mod
@@ -655,6 +659,8 @@ class ConsoleApp:
     job_worker_factory: Any = None
     #: **派活分析型执行器工厂**（**可注入**；`None` ⇒ 用真适配器）。
     job_analytic_factory: Any = None
+    #: **AgentCard 执行器工厂**（可注入；`None` ⇒ 真 CLI）。
+    agent_factory: Any = None
     #: **工作区准备函数**（可注入；`None` ⇒ 真 worktree+lease；单测可 no-op）。
     workspace_fn: Any = None
     #: DSH home（调度读/写的根；`None` ⇒ 按候选位置探测；单测可注入）。
@@ -786,6 +792,7 @@ class ConsoleApp:
                 on_finish=self._on_job_finished,
                 on_fallback=self._on_job_fallback,
                 on_state=self._on_job_state,
+                agent_factory=self.agent_factory or self._make_agent_job_worker,
                 workspace_fn=self.workspace_fn or self._job_workspace,
             )
             self._recover_orphan_jobs(self.job_runner)
@@ -839,6 +846,16 @@ class ConsoleApp:
         except Exception as exc:  # noqa: BLE001 - 读不到就当没白名单
             print(f"读模型白名单失败（当作空）：{exc}")
             return {}
+
+    def _make_agent_job_worker(self, agent_id: str, workspace: str | None = None) -> Callable[[str], Any]:
+        """按 AgentCard id 造一个真 CLI worker（T4）。"""
+        def _worker(prompt: str) -> Any:
+            return agent_adapters_mod.run_agent(
+                agent_id, prompt,
+                cwd=Path(workspace) if workspace else Path(self.repo_root),
+                timeout_s=300.0,
+            )
+        return _worker
 
     def _make_analytic_job_worker(self, executor: str, workspace: str | None = None) -> Callable[[str], Any]:
         """按 `claude:<model>` / `kimi:<model>` / `ollama:<model>` 造一个「跑一条 prompt」的函数。
@@ -1322,6 +1339,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if parts == ["agents"]:
             self._serve_agents()
             return
+        if len(parts) == 3 and parts[0] == "agents" and parts[2] == "probe":
+            self._serve_agent_probe(urllib.parse.unquote(parts[1]))
+            return
         if len(parts) == 2 and parts[0] == "agents":
             self._serve_agent(urllib.parse.unquote(parts[1]))
             return
@@ -1669,6 +1689,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     def _serve_agents(self) -> None:
         """`GET /api/agents` —— AgentCard 注册表（只读）。"""
         self._send_json(200, {"agents": agenthub_mod.list_agents()})
+
+    def _serve_agent_probe(self, agent_id: str) -> None:
+        """`GET /api/agents/{id}/probe` —— 只读探活（版本/命令）。"""
+        try:
+            payload = agent_adapters_mod.probe_agent(agent_id)
+        except agent_adapters_mod.AgentAdapterError as exc:
+            self._send_coded_error(404, "not_found", str(exc))
+            return
+        self._send_json(200, payload)
 
     def _serve_agent(self, agent_id: str) -> None:
         """`GET /api/agents/{id}` —— 单张 AgentCard；未知 404。"""
