@@ -2575,3 +2575,20 @@ def test_tasks_four_way_endpoint(serve, tmp_path: Path) -> None:
         )
         assert status == 200, raw
         assert payload["task"]["status"] == "verified"
+
+def test_tasks_a2a_endpoint(serve, tmp_path: Path) -> None:
+    with serve(FakeM1()) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        status, raw, payload = fetch(
+            base, "/api/tasks", method="POST", headers=headers,
+            body={"title": "A2A 接口", "context_id": "ctx-9",
+                  "artifacts": [{"name": "spec", "mime": "text/plain", "hash": "sha256:1"}]},
+        )
+        assert status == 201, raw
+        tid = payload["task"]["id"]
+        status, raw, out = fetch(base, "/api/tasks/" + tid + "/a2a")
+        assert status == 200, raw
+        assert out["contextId"] == "ctx-9"
+        assert out["status"]["state"] == "SUBMITTED"
+        assert out["artifacts"][0]["name"] == "spec"

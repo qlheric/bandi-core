@@ -221,7 +221,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-14-task-contract"
+CONSOLE_BUILD = "2026-11-14-a2a"
 
 #: **禁用端口** —— 这两个是 M1 的（18080 是 M1 的历史默认、18085 是本机实际在用）
 #: ⇒ 控制台占了会直接把 M1 顶掉。
@@ -1281,6 +1281,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if parts == ["tasks"]:
             self._serve_tasks(query)
             return
+        if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "a2a":
+            self._serve_task_a2a(urllib.parse.unquote(parts[1]))
+            return
         if len(parts) == 2 and parts[0] == "tasks":
             self._serve_task_detail(urllib.parse.unquote(parts[1]))
             return
@@ -2067,6 +2070,18 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         self._send_json(200, task)
 
+    def _serve_task_a2a(self, task_id: str) -> None:
+        """`GET /api/tasks/{id}/a2a` —— 导出 A2A v1.0 形状（只读）。"""
+        try:
+            task = tasks_mod.get_task(Path(self.app.data_dir), task_id)
+        except tasks_mod.TaskError as exc:
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        if task is None:
+            self._send_coded_error(404, "not_found", f"没有这个任务：{task_id}")
+            return
+        self._send_json(200, tasks_mod.to_a2a(task))
+
     def _serve_task_create(self, body: Mapping[str, Any]) -> None:
         """`POST /api/tasks` —— 建任务（token 闸已过；审计成对）。"""
         action = "task.create"
@@ -2083,6 +2098,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 run_id=str(body.get("run_id") or ""),
                 required_capabilities=list(body.get("required_capabilities") or []),
                 requested_by=str(body.get("requested_by") or ""),
+                context_id=str(body.get("context_id") or ""),
+                artifacts=list(body.get("artifacts") or []),
                 due_at=str(body.get("due_at") or ""),
                 max_retries=int(body.get("max_retries") or 0),
                 risk=str(body.get("risk") or "low"),
@@ -2120,6 +2137,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 note=str(body.get("note") or ""),
                 evidence=str(body.get("evidence") or ""),
                 artifact_hash=str(body.get("artifact_hash") or ""),
+                artifact=(body.get("artifact") if isinstance(body.get("artifact"), dict) else None),
                 retries=(int(body.get("retries")) if body.get("retries") is not None else None),
                 idempotency_key=str(body.get("idempotency_key") or ""),
             )

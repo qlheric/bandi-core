@@ -288,6 +288,24 @@
         "test_four_way_separation_and_ack_evidence",
         "test_tasks_four_way_endpoint"
       ]
+    },
+    {
+      "id": "R-A2A",
+      "text": "A2A v1.0 兼容导出：状态映射（SUBMITTED/WORKING/INPUT_REQUIRED/AUTH_REQUIRED/COMPLETED/FAILED/REJECTED）、contextId、artifacts、history",
+      "refs": [
+        {
+          "file": "v2/console/tasks.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_a2a_export_and_artifact",
+        "test_tasks_a2a_endpoint"
+      ]
     }
   ]
 }

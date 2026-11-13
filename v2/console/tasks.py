@@ -41,10 +41,13 @@ STATUS_VERIFIED = "verified"
 STATUS_DONE = "done"
 STATUS_BLOCKED = "blocked"
 STATUS_DEAD_LETTER = "dead_letter"
+STATUS_AUTH_REQUIRED = "auth_required"
+STATUS_REJECTED = "rejected"
 
 STATUSES = (
     STATUS_TODO, STATUS_DOING, STATUS_HUMAN, STATUS_REVIEW,
     STATUS_VERIFIED, STATUS_DONE, STATUS_BLOCKED, STATUS_DEAD_LETTER,
+    STATUS_AUTH_REQUIRED, STATUS_REJECTED,
 )
 
 EVENT_CREATED = "created"
@@ -60,6 +63,9 @@ EVENT_SUBMITTED = "submitted"
 EVENT_VERIFIED = "verified"
 EVENT_SIGNED = "signed"
 EVENT_DEAD_LETTER = "dead_letter"
+EVENT_AUTH_REQUIRED = "auth_required"
+EVENT_REJECTED = "rejected"
+EVENT_ARTIFACT = "artifact"
 
 EVENT_TYPES = (
     EVENT_CREATED,
@@ -75,6 +81,9 @@ EVENT_TYPES = (
     EVENT_VERIFIED,
     EVENT_SIGNED,
     EVENT_DEAD_LETTER,
+    EVENT_AUTH_REQUIRED,
+    EVENT_REJECTED,
+    EVENT_ARTIFACT,
 )
 
 _EVENT_STATUS = {
@@ -90,9 +99,25 @@ _EVENT_STATUS = {
     EVENT_VERIFIED: STATUS_VERIFIED,
     EVENT_SIGNED: STATUS_DONE,
     EVENT_DEAD_LETTER: STATUS_DEAD_LETTER,
+    EVENT_AUTH_REQUIRED: STATUS_AUTH_REQUIRED,
+    EVENT_REJECTED: STATUS_REJECTED,
 }
 
 SOURCES = ("feishu", "console", "cron", "github", "manual", "m1")
+
+#: A2A v1.0 任务状态（对外导出口径；内部仍用 Bandi 状态）。
+A2A_STATES = {
+    STATUS_TODO: "SUBMITTED",
+    STATUS_DOING: "WORKING",
+    STATUS_HUMAN: "INPUT_REQUIRED",
+    STATUS_REVIEW: "INPUT_REQUIRED",
+    STATUS_AUTH_REQUIRED: "AUTH_REQUIRED",
+    STATUS_VERIFIED: "WORKING",
+    STATUS_DONE: "COMPLETED",
+    STATUS_BLOCKED: "FAILED",
+    STATUS_DEAD_LETTER: "FAILED",
+    STATUS_REJECTED: "REJECTED",
+}
 
 
 class TaskError(RuntimeError):
@@ -164,6 +189,8 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 "job_id": "",
                 "required_capabilities": [],
                 "requested_by": "",
+                "context_id": "",
+                "artifacts": [],
                 "due_at": "",
                 "max_retries": 0,
                 "retries": 0,
@@ -194,9 +221,11 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             task["job_id"] = str(event["job_id"])
         if isinstance(event.get("required_capabilities"), list):
             task["required_capabilities"] = list(event["required_capabilities"])
-        for key in ("requested_by", "due_at", "risk", "artifact_hash", "ack_evidence"):
+        for key in ("requested_by", "context_id", "due_at", "risk", "artifact_hash", "ack_evidence"):
             if event.get(key):
                 task[key] = str(event[key])
+        if isinstance(event.get("artifacts"), list):
+            task["artifacts"] = list(event["artifacts"])
         if event.get("evidence"):
             task["ack_evidence"] = str(event["evidence"])
         if isinstance(event.get("boundary"), list):
@@ -213,6 +242,8 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             task["verified_by"] = str(event["actor"])
         if event_type == EVENT_SIGNED and event.get("actor"):
             task["signed_by"] = str(event["actor"])
+        if event_type == EVENT_ARTIFACT and isinstance(event.get("artifact"), dict):
+            task["artifacts"] = list(task.get("artifacts") or []) + [dict(event["artifact"])]
     return tasks
 
 
@@ -236,6 +267,8 @@ def create_task(
     job_id: str = "",
     required_capabilities: list[str] | None = None,
     requested_by: str = "",
+    context_id: str = "",
+    artifacts: list[dict[str, Any]] | None = None,
     due_at: str = "",
     max_retries: int = 0,
     risk: str = "low",
@@ -269,6 +302,8 @@ def create_task(
         "job_id": str(job_id or ""),
         "required_capabilities": list(required_capabilities or []),
         "requested_by": str(requested_by or ""),
+        "context_id": str(context_id or task_id),
+        "artifacts": list(artifacts or []),
         "due_at": str(due_at or ""),
         "max_retries": int(max_retries or 0),
         "retries": 0,
@@ -293,6 +328,7 @@ def append_event(
     note: str = "",
     evidence: str = "",
     artifact_hash: str = "",
+    artifact: Mapping[str, Any] | None = None,
     retries: int | None = None,
     idempotency_key: str = "",
     now: str | None = None,
@@ -325,7 +361,7 @@ def append_event(
             raise TaskError("acknowledged 必须带 actor")
         if not clean_evidence:
             raise TaskError("acknowledged 必须带开工证据（evidence）")
-    if event_type in (EVENT_VERIFIED, EVENT_SIGNED, EVENT_DEAD_LETTER) and not clean_actor:
+    if event_type in (EVENT_VERIFIED, EVENT_SIGNED, EVENT_DEAD_LETTER, EVENT_AUTH_REQUIRED, EVENT_REJECTED) and not clean_actor:
         raise TaskError(f"{event_type} 必须带 actor")
     executed_by = str(task.get("agent") or "")
     requested_by = str(task.get("requested_by") or "")
@@ -352,12 +388,29 @@ def append_event(
         "note": str(note or "")[:500],
         "evidence": clean_evidence[:1000],
         "artifact_hash": str(artifact_hash or ""),
+        "artifact": dict(artifact or {}) if isinstance(artifact, Mapping) else {},
         "retries": event_retries,
         "at": now or _now(),
         "idempotency_key": idempotency_key,
     }
     _append(data_dir, event)
     return _fold(events + [event])[clean_id]
+
+
+def to_a2a(task: Mapping[str, Any]) -> dict[str, Any]:
+    """把内部 Task 导出成 A2A v1.0 形状（只读；不实现传输层）。"""
+    status = str(task.get("status") or STATUS_TODO)
+    events = list(task.get("events") or [])
+    return {
+        "id": str(task.get("id") or ""),
+        "contextId": str(task.get("context_id") or task.get("id") or ""),
+        "status": {"state": A2A_STATES.get(status, "UNSPECIFIED")},
+        "artifacts": list(task.get("artifacts") or []),
+        "history": [
+            {"event": str(e.get("type") or ""), "at": str(e.get("at") or ""), "note": str(e.get("note") or "")}
+            for e in events
+        ],
+    }
 
 
 def list_tasks(data_dir: Path, *, limit: int = 100) -> tuple[list[dict[str, Any]], list[str]]:
@@ -407,6 +460,7 @@ __all__ = [
     "find_task_by_job",
     "find_task_by_run",
     "get_task",
+    "to_a2a",
     "list_tasks",
     "tasks_path",
 ]

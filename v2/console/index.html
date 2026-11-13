@@ -2708,7 +2708,7 @@ async function doRollback(btn) {
 /* ── 业务看板（P1）────────────────────────────────────── */
 
 const BOARD_STATE = {
-  todo: "idle", doing: "ok", human: "warn", review: "warn", verified: "ok", done: "ok", blocked: "bad", dead_letter: "bad",
+  todo: "idle", doing: "ok", human: "warn", review: "warn", verified: "ok", done: "ok", blocked: "bad", dead_letter: "bad", auth_required: "warn", rejected: "bad",
   queued: "idle", created: "idle",
   running: "ok", started: "ok",
   waiting_approval: "warn", paused: "warn",

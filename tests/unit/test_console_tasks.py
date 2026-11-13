@@ -80,3 +80,32 @@ def test_four_way_separation_and_ack_evidence(tmp_path: Path) -> None:
         tasks.append_event(tmp_path, tid, "dead_letter")
     dead = tasks.append_event(tmp_path, tid, "dead_letter", actor="lead", note="重试耗尽")
     assert dead["status"] == "dead_letter"
+
+def test_a2a_export_and_artifact(tmp_path: Path) -> None:
+    made = tasks.create_task(
+        tmp_path, title="A2A 任务", context_id="ctx-1",
+        artifacts=[{"name": "spec", "mime": "text/markdown", "hash": "sha256:1"}],
+    )
+    tid = made["task"]["id"]
+    out = tasks.to_a2a(made["task"])
+    assert out["contextId"] == "ctx-1"
+    assert out["status"]["state"] == "SUBMITTED"
+    assert out["artifacts"][0]["name"] == "spec"
+
+    tasks.append_event(tmp_path, tid, "started")
+    task = tasks.get_task(tmp_path, tid)
+    assert tasks.to_a2a(task)["status"]["state"] == "WORKING"
+    tasks.append_event(tmp_path, tid, "needs_human")
+    task = tasks.get_task(tmp_path, tid)
+    assert tasks.to_a2a(task)["status"]["state"] == "INPUT_REQUIRED"
+
+    tasks.append_event(
+        tmp_path, tid, "artifact",
+        artifact={"name": "report", "mime": "text/html", "hash": "sha256:2"},
+    )
+    task = tasks.get_task(tmp_path, tid)
+    assert [a["name"] for a in task["artifacts"]] == ["spec", "report"]
+
+    rejected = tasks.append_event(tmp_path, tid, "rejected", actor="worker")
+    assert rejected["status"] == "rejected"
+    assert tasks.to_a2a(rejected)["status"]["state"] == "REJECTED"
