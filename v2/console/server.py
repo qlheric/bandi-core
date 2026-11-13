@@ -40,6 +40,12 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/capabilities` | 能力包目录（只读；白名单技能根发现） |
 | `GET /api/metrics` | 协作指标（验收/一次通过/返工/死信/人工介入/四权冲突；可复算） |
 | `GET /api/events` | SSE 状态流：任务/流水变化即推送，前端收到后刷新 |
+| `GET /api/memory/entries` | 记忆列表/候选（repo/global） |
+| `GET /api/memory/search` | 记忆检索（LIKE，CJK 安全） |
+| `GET /api/memory/brief` | 编译任务 Context Brief |
+| `POST /api/memory/entries` | 记一条候选/主动记忆（token 闸） |
+| `POST /api/memory/entries/{id}/promote` | 晋升候选到仓库/全局（需 actor） |
+| `POST /api/memory/consolidate` | 项目结束整理为全局候选（需 actor） |
 | `GET /api/ops/doctor` | 运维自检（git/任务账/合并队列/目录可写） |
 | `GET /api/merge-queue` | 合并队列（只读） |
 | `POST /api/merge-queue/merge` | 合并队头一条（token 闸 + 审计；冲突返回 409） |
@@ -198,6 +204,7 @@ from v2.console import jobs as jobs_mod
 from v2.console import leases as leases_mod
 from v2.console import merge_queue as merge_queue_mod
 from v2.console import metrics as metrics_mod
+from v2.memory import store as memory_store_mod
 from v2.console import ops as ops_mod
 from v2.console import registry as registry_mod
 from v2.console import router as router_mod
@@ -982,6 +989,16 @@ class ConsoleApp:
                 except Exception as cleanup_exc:  # noqa: BLE001
                     print(f"回收 worktree 失败（{job_id}）：{cleanup_exc}")
                 raise
+        context_pack = ""
+        try:
+            mem_store = memory_store_mod.default_store(Path(self.data_dir), Path(self.repo_root))
+            pack = memory_store_mod.write_context_pack(
+                Path(made["path"]),
+                mem_store.brief(repo_id=mem_store.repo_id),
+            )
+            context_pack = str(pack.get("path") or "")
+        except Exception as exc:  # noqa: BLE001 - 记忆不可用不挡干活
+            print(f"写 Context Pack 失败（{job_id}）：{type(exc).__name__}: {exc}")
         lease_name = "repo:" + (Path(self.repo_root).name or "workspace")
         owner = "job:" + job_id
         try:
@@ -1002,6 +1019,7 @@ class ConsoleApp:
             "lease_name": lease["name"],
             "lease_owner": owner,
             "merge_target": manager.current_branch(),
+            "context_pack": context_pack,
         }
 
     def _on_job_state(self, job: Mapping[str, Any]) -> None:
@@ -1278,6 +1296,18 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._serve_merge_next()
                 return
 
+            if parts[1:] == ["memory", "entries"] and method == "POST":
+                self._serve_memory_create(body)
+                return
+
+            if len(parts) == 5 and parts[1:3] == ["memory", "entries"] and parts[4] == "promote" and method == "POST":
+                self._serve_memory_promote(urllib.parse.unquote(parts[3]), body)
+                return
+
+            if parts[1:] == ["memory", "consolidate"] and method == "POST":
+                self._serve_memory_consolidate(body)
+                return
+
             if parts[1:] == ["dispatch"] and method == "POST":
                 self._serve_dispatch(body)
                 return
@@ -1439,6 +1469,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         if parts == ["ops", "doctor"]:
             self._serve_doctor()
+            return
+        if parts[:1] == ["memory"]:
+            self._serve_memory(parts[1:], query)
             return
         if parts == ["events"]:
             self._serve_events()
@@ -2319,6 +2352,29 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 Path(self.app.data_dir), task_id, result, actor=actor,
                 idempotency_key=str(body.get("idempotency_key") or ""),
             )
+            try:
+                mem_store = memory_store_mod.default_store(Path(self.app.data_dir), Path(self.app.repo_root))
+                summary_text = str((task.get("result") or {}).get("summary") or "")
+                commands = (task.get("result") or {}).get("commands") or []
+                body_text = summary_text
+                if commands:
+                    body_text += "\n\ncommands:\n" + "\n".join(
+                        str(c.get("cmd") or "") + " -> " + str(c.get("exit")) for c in commands if isinstance(c, dict)
+                    )
+                mem_store.remember(
+                    title="结果：" + str(task.get("title") or task_id),
+                    body=body_text or "任务完成，无摘要",
+                    kind="episodic",
+                    space_id=memory_store_mod.repo_space(mem_store.repo_id),
+                    repo_id=mem_store.repo_id,
+                    project_id=str(body.get("project_id") or ""),
+                    source="agent",
+                    provenance={"task_id": task_id, "audit_id": entry_id},
+                    tags=["task_result"],
+                    status="candidate",
+                )
+            except Exception as exc:  # noqa: BLE001 - 记忆候选失败不回滚任务结果
+                print(f"写结果候选记忆失败（{task_id}）：{type(exc).__name__}: {exc}")
             verdict = str((task.get("result") or {}).get("verdict") or "").upper()
             if task.get("task_type") == "test" and verdict in ("FAIL", "UNKNOWN"):
                 parent_id = str(task.get("parent_id") or task_id)
@@ -2518,6 +2574,137 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             except OSError:
                 parts.append(f"{name}:0:0")
         return "|".join(parts)
+
+    def _memory_store(self) -> memory_store_mod.MemoryStore:
+        return memory_store_mod.default_store(Path(self.app.data_dir), Path(self.app.repo_root))
+
+    def _memory_space(self, scope: str, repo_id: str) -> str:
+        if scope == "global":
+            return memory_store_mod.SPACE_GLOBAL
+        return memory_store_mod.repo_space(repo_id)
+
+    def _serve_memory(self, parts: list[str], query: Mapping[str, list[str]]) -> None:
+        """`GET /api/memory/*` —— 记忆检索/列表/Brief（只读）。"""
+        store = self._memory_store()
+        repo_id = store.repo_id
+        scope = str((query.get("scope") or ["repo"])[0]).strip()
+        status = str((query.get("status") or ["active"])[0]).strip()
+        kind = str((query.get("kind") or [""])[0]).strip() or None
+        if parts in ([], ["entries"]):
+            if scope == "global":
+                items = store.list_entries(space_id=memory_store_mod.SPACE_GLOBAL, status=status, kind=kind, limit=200)
+            elif scope == "all":
+                items = store.list_entries(repo_id=repo_id, status=status, kind=kind, limit=200)
+                items += store.list_entries(space_id=memory_store_mod.SPACE_GLOBAL, status=status, kind=kind, limit=200)
+            else:
+                items = store.list_entries(space_id=memory_store_mod.repo_space(repo_id), status=status, kind=kind, limit=200)
+            self._send_json(200, {"items": items, "count": len(items), "repo_id": repo_id, "scope": scope})
+            return
+        if parts == ["search"]:
+            q = str((query.get("q") or [""])[0]).strip()
+            if scope == "global":
+                items = store.search(q, repo_id=None, include_global=True, status=status, kind=kind, limit=100)
+            else:
+                items = store.search(q, repo_id=repo_id, include_global=True, status=status, kind=kind, limit=100)
+            self._send_json(200, {"items": items, "count": len(items), "repo_id": repo_id, "query": q})
+            return
+        if len(parts) == 2 and parts[0] == "entries":
+            entry = store.get(urllib.parse.unquote(parts[1]))
+            if entry is None:
+                self._send_coded_error(404, "not_found", "没有这条记忆")
+                return
+            self._send_json(200, entry)
+            return
+        if parts == ["brief"]:
+            task_id = str((query.get("task_id") or [""])[0]).strip()
+            task = tasks_mod.get_task(Path(self.app.data_dir), task_id) if task_id else None
+            if task_id and task is None:
+                self._send_coded_error(404, "not_found", f"没有这个任务：{task_id}")
+                return
+            brief = store.brief(repo_id=repo_id, task=task, token_budget=int((query.get("budget") or ["2500"])[0] or 2500))
+            self._send_json(200, brief)
+            return
+        self._send_coded_error(404, "not_found", "记忆路由不存在")
+
+    def _serve_memory_create(self, body: Mapping[str, Any]) -> None:
+        action = "memory.remember"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(action, actor="console-token", target={"title": str(body.get("title") or "")[:80]},
+                                    result=_WRITE_LOG_MODULE.RESULT_STARTED)
+        started = time.monotonic()
+        try:
+            store = self._memory_store()
+            scope = str(body.get("scope") or "repo")
+            kind = str(body.get("kind") or "fact")
+            status = str(body.get("status") or "candidate")
+            if scope == "global":
+                space_id, repo_id, source = memory_store_mod.SPACE_GLOBAL, "", str(body.get("source") or "agent")
+            else:
+                space_id, repo_id, source = memory_store_mod.repo_space(store.repo_id), store.repo_id, str(body.get("source") or "agent")
+            entry = store.remember(
+                title=str(body.get("title") or ""), body=str(body.get("body") or ""),
+                kind=kind, space_id=space_id, repo_id=repo_id,
+                project_id=str(body.get("project_id") or ""),
+                source=source, provenance={"created_by": "console"}, tags=list(body.get("tags") or []),
+                confidence=float(body.get("confidence") or 0.5), status=status,
+            )
+        except (memory_store_mod.MemoryError, ValueError) as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        except OSError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+                               after={"memory_id": entry["id"], "created": entry.get("created")})
+        self._send_json(201, {"entry": entry, "audit_id": entry_id})
+
+    def _serve_memory_promote(self, entry_id: str, body: Mapping[str, Any]) -> None:
+        action = "memory.promote"
+        write_log = self.app.get_write_log()
+        audit_id = write_log.append(action, actor="console-token", target={"entry_id": entry_id},
+                                    result=_WRITE_LOG_MODULE.RESULT_STARTED)
+        started = time.monotonic()
+        try:
+            actor = str(body.get("actor") or "")
+            if not actor:
+                raise memory_store_mod.MemoryError("晋升必须写 actor")
+            store = self._memory_store()
+            target = str(body.get("target") or "global")
+            if target == "repo":
+                entry = store.activate(entry_id, actor=actor)
+            else:
+                entry = store.promote(entry_id, target_space=memory_store_mod.SPACE_GLOBAL, actor=actor,
+                                      note=str(body.get("note") or ""))
+        except memory_store_mod.MemoryError as exc:
+            self._finish_write_log(write_log, audit_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        self._finish_write_log(write_log, audit_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+                               after={"memory_id": entry_id, "target": target})
+        self._send_json(200, {"entry": entry, "audit_id": audit_id})
+
+    def _serve_memory_consolidate(self, body: Mapping[str, Any]) -> None:
+        action = "memory.consolidate"
+        write_log = self.app.get_write_log()
+        audit_id = write_log.append(action, actor="console-token", target={"project_id": str(body.get("project_id") or "")},
+                                    result=_WRITE_LOG_MODULE.RESULT_STARTED)
+        started = time.monotonic()
+        try:
+            store = self._memory_store()
+            actor = str(body.get("actor") or "")
+            project_id = str(body.get("project_id") or "")
+            if not project_id:
+                raise memory_store_mod.MemoryError("project_id 不能为空")
+            result = store.consolidate_project(store.repo_id, project_id, actor=actor)
+        except memory_store_mod.MemoryError as exc:
+            self._finish_write_log(write_log, audit_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        self._finish_write_log(write_log, audit_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+                               after={"project_id": project_id, "count": result.get("count")})
+        self._send_json(200, {"result": result, "audit_id": audit_id})
 
     def _serve_events(self) -> None:
         """`GET /api/events` —— SSE；有变化推 state，无变化 2s 心跳。"""

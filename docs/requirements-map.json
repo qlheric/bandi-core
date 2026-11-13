@@ -553,6 +553,43 @@
       "testIds": [
         "test_sse_events_stream"
       ]
+    },
+    {
+      "id": "R-MEM",
+      "text": "跨 Agent 共享记忆 M0：repo/global 作用域、候选/晋升、Brief、CLI/HTTP/MCP、Context Pack、项目整理、记忆页",
+      "refs": [
+        {
+          "file": "v2/memory/store.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/memory.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/memory_mcp.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/index.html",
+          "line": 1
+        },
+        {
+          "file": "docs/shared-memory.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_repo_scope_search_and_brief",
+        "test_memory_api_flow",
+        "test_cli_remember_and_search",
+        "test_mcp_tools",
+        "test_sse_events_stream"
+      ]
     }
   ]
 }

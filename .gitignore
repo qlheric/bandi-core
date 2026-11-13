@@ -62,3 +62,5 @@ console/**/target/
 !var/ai-briefs/loop.ps1
 !var/ai-briefs/loop.cmd
 !var/ai-briefs/run_brief.cmd
+.bandi/context/
+.bandi/memory/

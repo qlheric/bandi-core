@@ -881,7 +881,7 @@ class JobRunner:
                 prepared = self._workspace_fn(dict(job))
                 if isinstance(prepared, Mapping):
                     workspace = str(prepared.get("path") or "") or None
-                    for key in ("workspace", "branch", "lease_name", "lease_owner", "merge_target"):
+                    for key in ("workspace", "branch", "lease_name", "lease_owner", "merge_target", "context_pack"):
                         if prepared.get(key):
                             job[key] = prepared[key]
                 elif prepared:
@@ -916,7 +916,15 @@ class JobRunner:
         result: Any = None
         try:
             worker = self._make_worker(str(job.get("executor") or ""), workspace)
-            result = worker(prompt)
+            worker_prompt = prompt
+            if workspace:
+                context_file = Path(str(workspace)) / ".bandi" / "context" / "context.md"
+                if context_file.is_file():
+                    worker_prompt = (
+                        prompt + "\n\n[BANDI CONTEXT] 先读 .bandi/context/context.md；"
+                        "只取与本任务相关的约束/决策/playbook，不要重读全量历史。"
+                    )
+            result = worker(worker_prompt)
             ok, reason, summary = summarize_result(result)
             if not ok:
                 error = (

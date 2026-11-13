@@ -2641,6 +2641,7 @@ def test_dispatch_runs_in_task_worktree_and_releases_lease(serve, tmp_path: Path
         assert seen and seen[0], "worker 没有拿到 workspace"
         assert "workspaces" in str(seen[0]) and Path(seen[0]).is_dir()
         assert Path(seen[0]).resolve() != repo.resolve()
+        assert (Path(seen[0]) / ".bandi" / "context" / "context.md").is_file()
         from v2.console import leases
         lease_name = "repo:" + repo.name
         lease_deadline = time.monotonic() + 5.0
@@ -2808,3 +2809,27 @@ def test_sse_events_stream(serve) -> None:
         first = response.fp.readline().decode("utf-8", "replace")
         assert first.startswith("event: state")
         conn.close()
+
+def test_memory_api_flow(serve, tmp_path: Path) -> None:
+    with serve(FakeM1()) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        status, raw, created = fetch(base, "/api/memory/entries", method="POST", headers=headers, body={
+            "title": "共享记忆测试", "body": "所有 Agent 先读 Brief。",
+            "kind": "decision", "scope": "repo", "project_id": "p1",
+        })
+        assert status == 201, raw
+        entry_id = created["entry"]["id"]
+        status, raw, listing = fetch(base, "/api/memory/entries?scope=repo&status=candidate")
+        assert status == 200 and any(item["id"] == entry_id for item in listing["items"]), raw
+        status, raw, promoted = fetch(base, f"/api/memory/entries/{entry_id}/promote",
+                                      method="POST", headers=headers,
+                                      body={"target": "global", "actor": "lead"})
+        assert status == 200, raw
+        assert promoted["entry"]["space_id"] == "global"
+        status, raw, brief = fetch(base, "/api/memory/brief?budget=800")
+        assert status == 200 and "共享记忆测试" in brief["markdown"], raw
+        status, raw, result = fetch(base, "/api/memory/consolidate", method="POST", headers=headers,
+                                    body={"project_id": "p1", "actor": "lead"})
+        assert status == 200, raw
+        assert "count" in result["result"]
