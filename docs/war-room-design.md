@@ -2,6 +2,13 @@
 
 ## 参考（学什么）
 
+### VibeCoding 大赏里的直接参照
+
+- [诗云 Poetry Cloud](https://shiyun.cohenjikan.com/) / [源码](https://github.com/Cohenjikan/shiyun)：**全屏即世界**，不是把 3D 塞进卡片。整片星系由真实数据点组成，顶部只留极小控制条，底部只留一行操作提示；点星才进内容。我们学的不是“星”，是**世界占满画布、控件退到边缘、信息按需出现**。
+- [Mineradio](https://github.com/slmf-ksld/Mineradio)：电影镜头、粒子、液态玻璃；重点是**深度和运动**，不是发光边框。
+- [VibeLoft](https://vibeloft.ai/)：整个社区用“登机/座位/行李”一个隐喻贯穿；设计先有世界观，再有组件。
+
+
 - [3D Force-Directed Graph](https://github.com/vasturiano/3d-force-graph)：空间图首先要有明确的**相机/轨道/节点命中**，不是把球堆在屏幕里；OrbitControls 与 auto-orbit 是独立能力，不能默认一直转。
 - [Mission Control design system](https://github.com/Ayush-Mahadik/open-design/blob/main/design-systems/mission-control/DESIGN.md)：深海军蓝底、等宽数据字、单一琥珀警示色；技术感来自**层级与信息密度**，不是彩虹光效。
 - [HTML Overlay Labels via 3D→2D Projection](https://github.com/kryptobaseddev/cleo/blob/main/.cleo/agent-outputs/T670-worker-labels.md)：3D 标签应该用 HTML overlay 投影到屏幕，而不是给每个节点做一张会缩放的贴图。
@@ -14,6 +21,14 @@
 3. 相机太贴地平线：节点挤在画面底部，上方大空。
 4. 历史失败任务全量入场：红球和裸 run id 把“当前态势”淹了。
 5. 装饰性自转/脉冲没有数据含义。
+
+## v3 的取舍（全屏世界）
+
+- 作战室改为 **full-bleed**：Pane 铺满内容区，标题/计数/筛选浮在画布上，不再有纸面大标题和边框卡片。
+- 背景改为 **三条旋臂的星系尘埃**（14k 点、真实加法混合），不是随机星点；星云用低透明 sprite 做体积。
+- 中央核心加白色聚光 + 青色大气；Agent 保持线框晶体，任务仍是星点。
+- 流水线压成底部 **filmstrip**，半透明玻璃；无依赖时默认折叠，只留一行“依赖未记录 · 展开”。
+- 控件只保留：范围、重置、四个计数、底部图例/悬停读数。
 
 ## v2 的取舍
 

@@ -1488,6 +1488,40 @@ body {
 .seq-empty { padding:18px; color:#6f8799; font-family:var(--font-mono); font-size:11px; }
 .seq-edges { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:1; overflow:visible; }
 
+
+/* 作战室全屏版：世界在底层，控制浮在上层 */
+#pane-theater { position:relative; height:calc(100vh - 74px); min-height:600px; padding:0; margin:0; overflow:hidden; background:#02040a; }
+#pane-theater .theater-stage { position:absolute; inset:0; height:auto; min-height:0; border:0; border-radius:0; box-shadow:none; }
+#pane-theater .theater-head { position:absolute; left:28px; top:24px; right:28px; z-index:5; margin:0; align-items:flex-start; pointer-events:none; }
+.theater-brand .hero__eyebrow { color:#b98a4e; font-size:9px; letter-spacing:.24em; }
+.theater-brand h2 { margin:5px 0 4px; font-family:var(--font-serif); font-size:44px; line-height:1.02; font-weight:600; letter-spacing:.10em; color:#f4efe4; text-shadow:0 0 30px rgba(70,214,200,.10); }
+.theater-brand p { margin:0; max-width:500px; color:#7f94a6; font-size:11.5px; line-height:1.6; letter-spacing:.02em; }
+.theater-actions { pointer-events:auto; display:flex; gap:7px; }
+.theater-actions .btn { background:rgba(8,14,22,.62); color:#b7c8d4; border:1px solid rgba(120,220,255,.18); backdrop-filter:blur(8px); font-size:11px; padding:7px 11px; }
+.theater-actions .btn:hover { border-color:rgba(120,220,255,.42); color:#e8f2f7; }
+.theater-stats { position:absolute; right:28px; top:88px; z-index:5; display:flex; gap:26px; pointer-events:none; }
+.theater-stats > div { display:flex; flex-direction:column; gap:2px; }
+.theater-stats span { font-family:var(--font-mono); font-size:8.5px; letter-spacing:.12em; color:#657d90; }
+.theater-stats b { font-family:var(--font-mono); font-size:22px; font-weight:400; color:#cfecf2; letter-spacing:.02em; }
+.theater-meta { position:absolute; left:20px; bottom:188px; z-index:5; display:flex; flex-direction:column; gap:6px; pointer-events:none; padding:7px 14px 7px 8px; background:linear-gradient(90deg,rgba(2,4,10,.72),rgba(2,4,10,0)); text-shadow:0 1px 8px #02040a; }
+.theater-meta .theater-order { margin:0; color:#7890a2; font-family:var(--font-mono); font-size:9px; letter-spacing:.08em; }
+.theater-meta .theater-legend { display:flex; flex-direction:row; gap:12px; margin:0; color:#64798b; font-family:var(--font-mono); font-size:8.5px; }
+.theater-meta .theater-legend i { width:5px; height:5px; margin-right:4px; }
+.theater-meta .theater-hover { margin:0; padding:0; border:0; color:#ffd08a; font-family:var(--font-mono); font-size:10px; min-height:14px; }
+.theater-meta .theater-tip { margin:0; color:#4f6577; font-size:9px; }
+.theater-labels { z-index:2; }
+.theater-empty { z-index:4; }
+.theater-stage::after { opacity:.55; }
+#pane-theater .sequence-panel { position:absolute; left:24px; right:24px; bottom:14px; margin:0; z-index:6; border:1px solid rgba(120,220,255,.13); background:rgba(4,9,16,.68); backdrop-filter:blur(14px) saturate(110%); max-height:168px; }
+#pane-theater .sequence-head { padding:8px 12px; border-bottom-color:rgba(120,220,255,.10); }
+#pane-theater .sequence-head h3 { font-size:17px; }
+#pane-theater .sequence-scroll { max-height:118px; padding:7px 12px 9px; }
+#pane-theater .sequence-panel.is-collapsed .sequence-scroll { display:none; }
+#pane-theater .sequence-panel.is-collapsed .sequence-head { border-bottom:0; }
+.sequence-right { display:flex; align-items:center; gap:10px; }
+.seq-toggle { font-family:var(--font-mono); font-size:9px; color:#8fa8b9; background:transparent; border:1px solid rgba(120,220,255,.18); padding:4px 8px; cursor:pointer; }
+.seq-toggle:hover { color:#dff6fb; border-color:rgba(120,220,255,.45); }
+
 </style>
 </head>
 <body>
@@ -1643,47 +1677,54 @@ body {
 
     <!-- ── ② 作战室（3D）── -->
     <section class="pane" id="pane-theater">
-      <div class="theater-head">
-        <div>
-          <div class="hero__eyebrow">WAR ROOM · 空间态势</div>
-          <h2 class="board__title">作战室</h2>
-          <p class="board__sub">Agent、任务、依赖在一张空间图里；拖动旋转，滚轮缩放，点任务看详情。</p>
-        </div>
-        <div class="theater-actions">
-          <button class="btn" id="theater-scope">只看活跃</button>
-          <button class="btn" id="theater-reset">重置视角</button>
-        </div>
-      </div>
       <div class="theater-stage">
         <div id="theater-canvas"></div>
         <div class="theater-labels" id="theater-labels"></div>
         <div class="theater-empty" id="theater-empty" hidden></div>
-        <div class="theater-hud">
-          <div class="theater-hud__row"><span>任务</span><b id="theater-total">—</b></div>
-          <div class="theater-hud__row"><span>进行中</span><b id="theater-doing">—</b></div>
-          <div class="theater-hud__row"><span>等我拍板</span><b id="theater-human">—</b></div>
-          <div class="theater-hud__row"><span>待验收</span><b id="theater-review">—</b></div>
+
+        <header class="theater-head">
+          <div class="theater-brand">
+            <div class="hero__eyebrow">WAR ROOM · 空间态势</div>
+            <h2>作战室</h2>
+            <p>Agent、任务、依赖在一张空间图里；拖动旋转，滚轮缩放，点任务看详情。</p>
+          </div>
+          <div class="theater-actions">
+            <button class="btn" id="theater-scope">只看活跃</button>
+            <button class="btn" id="theater-reset">重置视角</button>
+          </div>
+        </header>
+
+        <div class="theater-stats">
+          <div><span>任务</span><b id="theater-total">—</b></div>
+          <div><span>进行中</span><b id="theater-doing">—</b></div>
+          <div><span>等我拍板</span><b id="theater-human">—</b></div>
+          <div><span>待验收</span><b id="theater-review">—</b></div>
+        </div>
+
+        <div class="theater-meta">
+          <div class="theater-order" id="theater-order">内圈先 · 外圈后</div>
           <div class="theater-legend">
             <span><i style="background:#46d6c8"></i>进行中</span>
             <span><i style="background:#ffb454"></i>等人</span>
-            <span><i style="background:#9b8cff"></i>待验收</span>
+            <span><i style="background:#8fa8ff"></i>待验收</span>
             <span><i style="background:#6ee7a8"></i>完成</span>
             <span><i style="background:#ff6b6b"></i>异常/死信</span>
           </div>
-          <div class="theater-order" id="theater-order">内圈先 · 外圈后</div>
           <div class="theater-hover" id="theater-hover">—</div>
           <div class="theater-tip">拖动旋转 · 滚轮缩放 · 点击任务</div>
         </div>
+
         <div id="theater-fallback" class="theater-fallback" hidden></div>
-      </div>
-      <div class="sequence-panel">
-        <div class="sequence-head">
-          <div><span class="hero__eyebrow">PIPELINE · 先手顺序</span><h3>流水线</h3></div>
-          <span id="sequence-note" class="sequence-note">依赖未记录 · 顺序未知</span>
-        </div>
-        <div class="sequence-scroll">
-          <div id="sequence-board" class="sequence-board"></div>
-          <svg id="sequence-edges" class="sequence-edges"></svg>
+
+        <div class="sequence-panel">
+          <div class="sequence-head">
+            <div><span class="hero__eyebrow">PIPELINE · 先手顺序</span><h3>流水线</h3></div>
+            <div class="sequence-right"><span id="sequence-note" class="sequence-note">依赖未记录 · 顺序未知</span><button class="seq-toggle" id="sequence-toggle">展开</button></div>
+          </div>
+          <div class="sequence-scroll">
+            <div id="sequence-board" class="sequence-board"></div>
+            <svg id="sequence-edges" class="sequence-edges"></svg>
+          </div>
         </div>
       </div>
     </section>
@@ -3438,6 +3479,16 @@ function renderSequence(tasks, allTasks, graph) {
       note.textContent = "按 depends_on 推 · 同级可并行 · 橙色为关键路径";
     }
   }
+  const panel = board.closest(".sequence-panel");
+  const toggle = $("sequence-toggle");
+  if (panel && toggle) {
+    panel.classList.toggle("is-collapsed", !graph.edgeCount);
+    toggle.textContent = panel.classList.contains("is-collapsed") ? "展开" : "收起";
+    toggle.onclick = function () {
+      panel.classList.toggle("is-collapsed");
+      toggle.textContent = panel.classList.contains("is-collapsed") ? "展开" : "收起";
+    };
+  }
   if (!tasks.length) {
     board.style.gridTemplateColumns = "1fr";
     board.innerHTML = '<div class="seq-empty">没有可排的任务</div>';
@@ -3473,8 +3524,10 @@ function renderSequence(tasks, allTasks, graph) {
         card.dataset.taskId = task.id;
         const waiting = (task.depends_on || []).length > 0 && task.status === "waiting_dependency";
         card.className = "seq-card is-" + String(task.status || "todo") + (waiting ? " is-waiting" : "") + (graph.critical.has(task.id) ? " is-critical" : "");
+        let cardTitle = String(task.title || task.id).replace(/^run run_/, "run_").replace(/^run /, "");
+        if (cardTitle.length > 20) { cardTitle = cardTitle.slice(0, 18) + "…"; }
         card.innerHTML = '<span class="seq-step">L' + (level + 1) + '</span>'
-          + "<b>" + esc(task.title || task.id) + "</b>"
+          + "<b>" + esc(cardTitle) + "</b>"
           + "<em>" + esc(task.status || "todo") + (task.agent ? " · " + esc(task.agent) : "") + "</em>";
         card.addEventListener("click", function () { openTaskDrawer(task.id); });
         cell.appendChild(card);
@@ -3573,7 +3626,7 @@ async function loadTheater() {
     const scene = new THREE.Scene();
     scene.fog = new THREE.FogExp2(0x02040a, 0.038);
     const camera = new THREE.PerspectiveCamera(44, width / height, 0.1, 100);
-    camera.position.set(0, 8.6, 18.6);
+    camera.position.set(0, 6.9, 15.8);
     camera.lookAt(0, 0.9, 0);
     const renderer = new THREE.WebGLRenderer({antialias: true, alpha: true});
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -3617,12 +3670,12 @@ async function loadTheater() {
     // 地面网格 + 同心环（空间基准，不是装饰动画）
     const grid = new THREE.GridHelper(42, 42, 0x173247, 0x0a1722);
     grid.position.y = -2.1;
-    if (grid.material) { grid.material.transparent = true; grid.material.opacity = 0.34; }
+    if (grid.material) { grid.material.transparent = true; grid.material.opacity = 0.12; }
     group.add(grid);
     [4.6, 7.6, 10.6].forEach(function (r) {
       const ring = new THREE.Mesh(
         new THREE.RingGeometry(r, r + 0.012, 128),
-        new THREE.MeshBasicMaterial({color: 0x2a5a6a, transparent: true, opacity: 0.22, side: THREE.DoubleSide})
+        new THREE.MeshBasicMaterial({color: 0x2a5a6a, transparent: true, opacity: 0.12, side: THREE.DoubleSide})
       );
       ring.rotation.x = -Math.PI / 2;
       ring.position.y = -2.05;
@@ -3643,6 +3696,10 @@ async function loadTheater() {
     );
     centerGroup.add(centerCore);
     const centerHalo = halo(0xffb454, 2.4, 0.42);
+    const centerAura = halo(0x46d6c8, 10.5, 0.10);
+    centerGroup.add(centerAura);
+    const coreGlow = halo(0xfff3dd, 3.8, 0.55);
+    centerGroup.add(coreGlow);
     centerGroup.add(centerHalo);
     group.add(centerGroup);
     addLabel(centerGroup, "班底", "is-agent is-hot", -28);
@@ -3741,20 +3798,36 @@ async function loadTheater() {
       });
     });
 
-    // 稀疏星尘
+    // 星系尘埃：不是装饰随机点，按三条旋臂铺开，给 Agent 一个“所在世界”
+    const starCount = 14000;
     const starGeo = new THREE.BufferGeometry();
-    const starCount = 480;
     const posArr = new Float32Array(starCount * 3);
+    const colArr = new Float32Array(starCount * 3);
+    const palette = [new THREE.Color(0x6ff0e0), new THREE.Color(0xffc47a), new THREE.Color(0xb8d4ee)];
     for (let i = 0; i < starCount; i++) {
-      posArr[i * 3] = (Math.random() - 0.5) * 38;
-      posArr[i * 3 + 1] = (Math.random() - 0.5) * 20;
-      posArr[i * 3 + 2] = (Math.random() - 0.5) * 38;
+      const radius = Math.pow(Math.random(), 0.5) * 13.6;
+      const branch = i % 3;
+      const angle = radius * 0.55 + branch * (Math.PI * 2 / 3) + (Math.random() - 0.5) * 0.45;
+      const spread = (Math.random() - 0.5) * (0.8 + radius * 0.10);
+      posArr[i * 3] = Math.cos(angle) * radius + spread;
+      posArr[i * 3 + 1] = (Math.random() - 0.5) * (0.65 + radius * 0.08);
+      posArr[i * 3 + 2] = Math.sin(angle) * radius + (Math.random() - 0.5) * spread;
+      const color = palette[branch].clone().lerp(new THREE.Color(0xffffff), Math.random() * 0.35);
+      colArr[i * 3] = color.r; colArr[i * 3 + 1] = color.g; colArr[i * 3 + 2] = color.b;
     }
     starGeo.setAttribute("position", new THREE.BufferAttribute(posArr, 3));
+    starGeo.setAttribute("color", new THREE.BufferAttribute(colArr, 3));
     scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({
-      color: 0x4f7187, size: 0.028, transparent: true, opacity: 0.55,
-      blending: THREE.AdditiveBlending, depthWrite: false,
+      size: 0.052, vertexColors: true, transparent: true, opacity: 0.92,
+      blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true,
     })));
+    // 远处星云（低透明度体积感）
+    const nebula = halo(0x2c6f7c, 24, 0.055);
+    nebula.position.set(-5, -1, -6); group.add(nebula);
+    const nebula2 = halo(0x8b5a32, 17, 0.045);
+    nebula2.position.set(8, 2, 4); group.add(nebula2);
+    const nebula3 = halo(0x465d88, 20, 0.035);
+    nebula3.position.set(2, -3, 9); group.add(nebula3);
 
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
