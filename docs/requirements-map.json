@@ -132,6 +132,29 @@
         "test_set_cron_status_snapshots_and_is_idempotent",
         "test_schedule_toggle_requires_token_and_pauses"
       ]
+    },
+    {
+      "id": "R-AGENT",
+      "text": "Agent Hub：只读 AgentCard 注册表（运行时/能力/模型/权限/是否亲验），未验证不假可用；API + 员工页",
+      "refs": [
+        {
+          "file": "v2/console/agenthub.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/index.html",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_agent_cards_have_runtime_and_capabilities",
+        "test_unverified_agents_are_not_faked_as_ok",
+        "test_agents_endpoints"
+      ]
     }
   ]
 }

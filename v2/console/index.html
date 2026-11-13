@@ -644,6 +644,27 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
 
 .approval__prompt { margin: 6px 0 8px; padding: 8px 10px; background: #f8fafc; border: 1px solid #e3e7ef; border-radius: 8px; font-size: 14px; max-height: 120px; overflow: auto; white-space: pre-wrap; }
 
+/* ── Agent Hub（员工）────────────────────────────────── */
+.agentgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 14px; }
+.agent { background: var(--panel); border: 1px solid #e6eaf2; border-radius: 14px; box-shadow: 0 8px 24px rgba(20,30,60,.05); transition: box-shadow .2s ease, transform .2s ease; }
+.agent:hover { box-shadow: 0 12px 32px rgba(20,30,60,.09); transform: translateY(-2px); }
+.agent__head { display: flex; align-items: center; gap: 10px; padding: 16px 18px; cursor: pointer; list-style: none; }
+.agent__head::-webkit-details-marker { display: none; }
+.agent__dot { width: 9px; height: 9px; border-radius: 50%; background: #94a3b8; }
+.agent__dot[data-s="ok"] { background: #22c55e; box-shadow: 0 0 0 5px rgba(34,197,94,.12); }
+.agent__name { font-weight: 700; font-size: 17px; }
+.agent__runtime { color: var(--muted); font-size: 13px; }
+.agent__badge { margin-left: auto; font-size: 12px; padding: 2px 9px; border-radius: 999px; }
+.agent__badge.ok { color: #15803d; background: #ecfdf5; }
+.agent__badge.warn { color: #b45309; background: #fffbeb; }
+.agent__body { padding: 0 18px 18px; border-top: 1px solid #f0f2f7; }
+.agent__row { display: flex; align-items: flex-start; gap: 10px; padding-top: 12px; font-size: 14px; }
+.agent__row > b { min-width: 42px; color: var(--muted); font-weight: 600; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { font-size: 12px; padding: 2px 9px; border-radius: 999px; background: #eef2ff; color: #3730a3; }
+.chip--model { background: #f1f5f9; color: #475569; }
+.agent__note { margin-top: 12px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+
 /* ── 派活（Phase 2D）───────────────────────────────────────── */
 
 .dispatch {
@@ -899,6 +920,7 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
   <nav class="tabs" role="tablist">
     <button class="tab" role="tab" data-tab="cockpit" aria-selected="true">驾驶舱</button>
     <button class="tab" role="tab" data-tab="artifacts" aria-selected="false">产物中心</button>
+    <button class="tab" role="tab" data-tab="agents" aria-selected="false">员工</button>
     <button class="tab" role="tab" data-tab="executors" aria-selected="false">执行器</button>
     <button class="tab" role="tab" data-tab="schedules" aria-selected="false">调度</button>
   </nav>
@@ -990,6 +1012,13 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
           <pre class="preview__body" id="apreview-body">左边点一条，这里显示它的原文（等宽渲染，不做 Markdown 解析）。</pre>
         </div>
       </div>
+    </section>
+
+    <!-- ── ②½ 员工 / Agent Hub ── -->
+    <section class="pane" id="pane-agents">
+      <p class="readonly-note">Agent 注册表（只读）：<b>模型 ≠ Agent</b>。这里看每条运行时能接什么活、是否亲验过；
+        “未验证”的不会假装可用。</p>
+      <div id="agents" class="agentgrid"></div>
     </section>
 
     <!-- ── ③ 执行器 ── -->
@@ -2082,6 +2111,48 @@ async function doRollback(btn) {
   loadExecutors();
 }
 
+/* ── 员工 / Agent Hub ─────────────────────────────────── */
+
+async function loadAgents() {
+  const res = await getJSON("/api/agents");
+  const box = $("agents");
+  if (!res.ok || !res.payload) {
+    box.innerHTML = '<div class="empty">取不到 Agent 列表：<b>' + esc(errText(res)) + "</b></div>";
+    return;
+  }
+  const list = res.payload.agents || [];
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">还没有注册 Agent。</div>';
+    return;
+  }
+  box.innerHTML = list.map(function (a) {
+    const ok = a.verified === true;
+    const badge = ok ? '<span class="agent__badge ok">已验证</span>'
+      : '<span class="agent__badge warn">待验证</span>';
+    const caps = (a.capabilities || []).map(function (c) {
+      return '<span class="chip">' + esc(c) + "</span>";
+    }).join("");
+    const models = (a.models || []).length
+      ? a.models.map(function (m) { return '<span class="chip chip--model">' + esc(m) + "</span>"; }).join("")
+      : '<span class="chip chip--model">模型随运行时/线路</span>';
+    return '<details class="agent">'
+      + '<summary class="agent__head">'
+      + '<span class="agent__dot" data-s="' + (ok ? "ok" : "idle") + '"></span>'
+      + '<span class="agent__name">' + esc(a.name) + "</span>"
+      + '<span class="agent__runtime">' + esc(a.runtime) + " · " + esc(a.transport) + "</span>"
+      + badge
+      + "</summary>"
+      + '<div class="agent__body">'
+      + '<div class="agent__row"><b>能力</b><div class="chips">' + caps + "</div></div>"
+      + '<div class="agent__row"><b>模型</b><div class="chips">' + models + "</div></div>"
+      + '<div class="agent__row"><b>权限</b><span class="mono">' + esc(JSON.stringify(a.permissions || {})) + "</span></div>"
+      + '<div class="agent__row"><b>并发</b><span>' + esc(a.concurrency) + "</span>"
+      + '<b style="margin-left:18px">健康</b><span>' + esc(a.health || "unknown") + "</span></div>"
+      + (a.notes ? '<div class="agent__note">' + esc(a.notes) + "</div>" : "")
+      + "</div></details>";
+  }).join("");
+}
+
 /* ── 调度 ─────────────────────────────────────────────── */
 
 async function loadSchedules() {
@@ -2213,6 +2284,7 @@ async function refreshCurrent() {
     return;
   }
   if (currentTab === "artifacts") { await loadArtifacts(); return; }
+  if (currentTab === "agents") { await loadAgents(); return; }
   if (currentTab === "executors") {
     await refreshExecutorSettings();
     await loadExecutors();

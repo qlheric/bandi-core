@@ -2453,3 +2453,14 @@ def test_schedule_toggle_requires_token_and_pauses(serve, tmp_path: Path) -> Non
             if entry["action"].startswith("schedule."):
                 pairs.setdefault(entry["audit_id"], set()).add(entry["result"])
         assert any(results == {"started", "ok"} for results in pairs.values()), pairs
+
+def test_agents_endpoints(serve) -> None:
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(base, "/api/agents")
+        assert status == 200, raw
+        assert len(payload["agents"]) >= 5
+        status2, raw2, one = fetch(base, "/api/agents/claude-code")
+        assert status2 == 200, raw2
+        assert one["runtime"] == "claude-code"
+        status3, raw3, _ = fetch(base, "/api/agents/nope")
+        assert status3 == 404, raw3

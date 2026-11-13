@@ -1,0 +1,34 @@
+"""Agent Hub 注册表（只读）测试。"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from v2.console import agenthub  # noqa: E402
+
+
+def test_agent_cards_have_runtime_and_capabilities() -> None:
+    cards = agenthub.list_agents()
+    assert len(cards) >= 5
+    ids = {card["id"] for card in cards}
+    assert {"dsh-lead", "claude-code", "kimi-code", "hermes", "minimax-code"} <= ids
+    for card in cards:
+        assert card["runtime"] and card["transport"]
+        assert card["capabilities"]
+        assert isinstance(card["permissions"], dict)
+        assert isinstance(card["verified"], bool)
+
+
+def test_unverified_agents_are_not_faked_as_ok() -> None:
+    hermes = agenthub.get_agent("hermes")
+    assert hermes is not None
+    assert hermes["verified"] is False
+    assert hermes["health"] == "unknown"
+
+
+def test_unknown_agent_returns_none() -> None:
+    assert agenthub.get_agent("nope") is None

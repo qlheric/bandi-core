@@ -34,6 +34,8 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/artifacts?kind=all\|daily\|brief\|report\|handoff&limit=50` | 产物中心列表；任一来源坏掉 ⇒ 该来源不产出 + `errors`（**不 500**） |
 | `GET /api/artifacts/content?path=<相对仓根>` | 产物内容预览（**白名单根** + 后缀闸门 + 256KB 闸门） |
 | `GET /api/executors` | 三个执行器只读视图（**绝不回显凭据**）；30 秒缓存 |
+| `GET /api/agents` | **Agent Hub 注册表**（AgentCard：运行时/能力/模型/权限/是否亲验） |
+| `GET /api/agents/{id}` | 单个 AgentCard；未知 ⇒ 404 |
 | `GET /api/schedules` | DSH 内置调度 + cron 任务（**只读**） |
 | `GET /api/approvals` | **待审批**列表（`{items, errors}`）—— 本地账 ∪ M1 的 `waiting_approval` |
 | `GET /api/audit?limit=100` | **最近写操作流水**（本机自己的操作流水，**不含任何 secret**） |
@@ -168,6 +170,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from v2.console import agenthub as agenthub_mod
 from v2.console import approvals as approvals_mod
 from v2.console import auth as auth_mod
 from v2.console import artifacts as artifacts_mod
@@ -210,7 +213,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-14-m1-approval"
+CONSOLE_BUILD = "2026-11-14-agent-hub"
 
 #: **禁用端口** —— 这两个是 M1 的（18080 是 M1 的历史默认、18085 是本机实际在用）
 #: ⇒ 控制台占了会直接把 M1 顶掉。
@@ -1203,6 +1206,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if parts == ["schedules"]:
             self._serve_schedules()
             return
+        if parts == ["agents"]:
+            self._serve_agents()
+            return
+        if len(parts) == 2 and parts[0] == "agents":
+            self._serve_agent(urllib.parse.unquote(parts[1]))
+            return
         if parts == ["approvals"]:
             self._serve_approvals()
             return
@@ -1529,6 +1538,20 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             after={"status": outcome.get("new_status")},
         )
         self._send_json(200, outcome)
+
+    # ── Agent Hub（只读）──────────────────────────────────────────
+
+    def _serve_agents(self) -> None:
+        """`GET /api/agents` —— AgentCard 注册表（只读）。"""
+        self._send_json(200, {"agents": agenthub_mod.list_agents()})
+
+    def _serve_agent(self, agent_id: str) -> None:
+        """`GET /api/agents/{id}` —— 单张 AgentCard；未知 404。"""
+        card = agenthub_mod.get_agent(agent_id)
+        if card is None:
+            self._send_coded_error(404, "not_found", f"没有这个 Agent：{agent_id}")
+            return
+        self._send_json(200, card)
 
     # ── T19a：待审批（只读）────────────────────────────────────────
 
