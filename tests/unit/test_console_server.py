@@ -2747,6 +2747,7 @@ def test_theater_assets_are_local(serve) -> None:
     assert "theater-scope" in text and "theater-labels" in text
     assert "sequence-board" in text and "sequence-edges" in text
     assert "task-depends" in text
+    assert "data-task-deps" in text and "editTaskDependencies" in text
     assert "AGENT_BRANDS" in text and "brandCore" in text
     with serve(FakeM1()) as base:
         status, raw, _ = fetch(base, "/vendor/three.min.js")
@@ -2775,3 +2776,35 @@ def test_agent_logo_assets_are_local(serve) -> None:
         assert len(raw) > 100
         status, raw, _ = fetch(base, "/vendor/logos/nope.svg")
         assert status == 404
+
+def test_dependency_edit_endpoint(serve, tmp_path: Path) -> None:
+    with serve(FakeM1()) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        _s, _r, first = fetch(base, "/api/tasks", method="POST", headers=headers, body={"title": "第一步"})
+        _s, _r, second = fetch(base, "/api/tasks", method="POST", headers=headers, body={"title": "第二步"})
+        status, raw, out = fetch(base, "/api/tasks/" + second["task"]["id"] + "/dependencies",
+                                 method="POST", headers=headers,
+                                 body={"depends_on": [first["task"]["id"]]})
+        assert status == 200, raw
+        assert out["task"]["depends_on"] == [first["task"]["id"]]
+        status, raw, _ = fetch(base, "/api/tasks/" + first["task"]["id"] + "/dependencies",
+                               method="POST", headers=headers,
+                               body={"depends_on": [second["task"]["id"]]})
+        assert status == 400, raw
+
+
+def test_sse_events_stream(serve) -> None:
+    import http.client
+    import urllib.parse
+
+    with serve(FakeM1()) as base:
+        parsed = urllib.parse.urlsplit(base)
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=6)
+        conn.request("GET", "/api/events")
+        response = conn.getresponse()
+        assert response.status == 200
+        assert "text/event-stream" in response.getheader("Content-Type", "")
+        first = response.fp.readline().decode("utf-8", "replace")
+        assert first.startswith("event: state")
+        conn.close()

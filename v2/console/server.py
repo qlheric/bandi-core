@@ -39,6 +39,7 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/agents/{id}/probe` | Agent CLI 只读探活（版本/可用性） |
 | `GET /api/capabilities` | 能力包目录（只读；白名单技能根发现） |
 | `GET /api/metrics` | 协作指标（验收/一次通过/返工/死信/人工介入/四权冲突；可复算） |
+| `GET /api/events` | SSE 状态流：任务/流水变化即推送，前端收到后刷新 |
 | `GET /api/ops/doctor` | 运维自检（git/任务账/合并队列/目录可写） |
 | `GET /api/merge-queue` | 合并队列（只读） |
 | `POST /api/merge-queue/merge` | 合并队头一条（token 闸 + 审计；冲突返回 409） |
@@ -55,6 +56,7 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `POST /api/tasks/{id}/events` | 追加进度事件（token 闸 + 审计；`started/completed/failed/needs_human/...`） |
 | `POST /api/tasks/{id}/delegate` | 建子任务（父子/依赖；父任务 waiting_dependency） |
 | `POST /api/tasks/{id}/result` | 记录 Result Envelope；test FAIL/UNKNOWN 自动开 fix |
+| `POST /api/tasks/{id}/dependencies` | 改已有任务依赖（DAG 校验/不成环） |
 | `GET /api/routing` | **自动路由表**（`kind` ⇒ 链路；**只读**；TASK-060 / T20d） |
 | `GET /api/jobs/{job_id}` | **单个任务详情**（2D） |
 
@@ -1256,6 +1258,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._serve_task_create(body)
                 return
 
+            if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "dependencies" and method == "POST":
+                self._serve_task_dependencies(urllib.parse.unquote(parts[2]), body)
+                return
+
             if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "result" and method == "POST":
                 self._serve_task_result(urllib.parse.unquote(parts[2]), body)
                 return
@@ -1433,6 +1439,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         if parts == ["ops", "doctor"]:
             self._serve_doctor()
+            return
+        if parts == ["events"]:
+            self._serve_events()
             return
         if parts == ["metrics"]:
             self._serve_metrics()
@@ -2256,6 +2265,38 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         self._send_json(200, tasks_mod.to_a2a(task))
 
+    def _serve_task_dependencies(self, task_id: str, body: Mapping[str, Any]) -> None:
+        """`POST /api/tasks/{id}/dependencies` —— 改已有任务依赖。"""
+        action = "task.dependencies"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(action, actor="console-token", target={"task_id": task_id},
+                                    result=_WRITE_LOG_MODULE.RESULT_STARTED)
+        started = time.monotonic()
+        try:
+            deps = body.get("depends_on")
+            if not isinstance(deps, list):
+                raise tasks_mod.TaskError("depends_on 必须是数组")
+            task = tasks_mod.set_dependencies(
+                Path(self.app.data_dir), task_id, [str(d) for d in deps],
+                actor=str(body.get("actor") or "lead"),
+                idempotency_key=str(body.get("idempotency_key") or ""),
+            )
+        except tasks_mod.TaskNotFound as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(404, "not_found", str(exc))
+            return
+        except tasks_mod.TaskError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        except OSError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+                               before=None, after={"task_id": task_id, "depends_on": task.get("depends_on")})
+        self._send_json(200, {"task": task, "audit_id": entry_id})
+
     def _serve_task_result(self, task_id: str, body: Mapping[str, Any]) -> None:
         """`POST /api/tasks/{id}/result` —— 记录 Result Envelope；test 失败自动开 fix。"""
         action = "task.result"
@@ -2465,6 +2506,44 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._send_coded_error(500, "io_error", f"自检失败：{type(exc).__name__}: {exc}")
             return
         self._send_json(200, payload)
+
+    def _event_revision(self) -> str:
+        """轻量 revision：只看任务账/流水文件大小与 mtime。"""
+        data = Path(self.app.data_dir) / "console"
+        parts: list[str] = []
+        for name in ("tasks.jsonl", "jobs.jsonl"):
+            try:
+                stat = (data / name).stat()
+                parts.append(f"{name}:{stat.st_size}:{stat.st_mtime_ns}")
+            except OSError:
+                parts.append(f"{name}:0:0")
+        return "|".join(parts)
+
+    def _serve_events(self) -> None:
+        """`GET /api/events` —— SSE；有变化推 state，无变化 2s 心跳。"""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.close_connection = True
+        started = time.monotonic()
+        last = ""
+        try:
+            while time.monotonic() - started < 90.0:
+                revision = self._event_revision()
+                if revision != last:
+                    payload = json.dumps({"revision": revision, "at": datetime.now().astimezone().isoformat()}, ensure_ascii=False)
+                    self.wfile.write(("event: state\ndata: " + payload + "\n\n").encode("utf-8"))
+                    self.wfile.flush()
+                    last = revision
+                else:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                time.sleep(2.0)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
 
     def _serve_metrics(self) -> None:
         """`GET /api/metrics` —— 协作指标（只读、可复算）。"""

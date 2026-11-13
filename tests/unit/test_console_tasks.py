@@ -175,3 +175,15 @@ def test_create_task_validates_depends_on(tmp_path: Path) -> None:
     assert second["task"]["depends_on"] == [first_id]
     with pytest.raises(tasks.TaskNotFound):
         tasks.create_task(tmp_path, title="坏依赖", depends_on=["task_missing"])
+
+def test_set_dependencies_and_cycle(tmp_path: Path) -> None:
+    first = tasks.create_task(tmp_path, title="第一步")
+    second = tasks.create_task(tmp_path, title="第二步")
+    updated = tasks.set_dependencies(tmp_path, second["task"]["id"], [first["task"]["id"]], actor="lead")
+    assert updated["depends_on"] == [first["task"]["id"]]
+    with pytest.raises(tasks.TaskError):
+        tasks.set_dependencies(tmp_path, first["task"]["id"], [second["task"]["id"]])
+    with pytest.raises(tasks.TaskNotFound):
+        tasks.set_dependencies(tmp_path, first["task"]["id"], ["task_missing"])
+    cleared = tasks.set_dependencies(tmp_path, second["task"]["id"], [], actor="lead")
+    assert cleared["depends_on"] == []

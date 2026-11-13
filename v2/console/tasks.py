@@ -80,6 +80,7 @@ EVENT_ARTIFACT = "artifact"
 EVENT_DEPENDENCY_WAIT = "dependency_wait"
 EVENT_DEPENDENCY_READY = "dependency_ready"
 EVENT_RESULT = "result"
+EVENT_DEPENDENCIES_CHANGED = "dependencies_changed"
 
 EVENT_TYPES = (
     EVENT_CREATED,
@@ -101,6 +102,7 @@ EVENT_TYPES = (
     EVENT_DEPENDENCY_WAIT,
     EVENT_DEPENDENCY_READY,
     EVENT_RESULT,
+    EVENT_DEPENDENCIES_CHANGED,
 )
 
 _EVENT_STATUS = {
@@ -422,6 +424,7 @@ def append_event(
     artifact_hash: str = "",
     artifact: Mapping[str, Any] | None = None,
     result: Mapping[str, Any] | None = None,
+    depends_on: list[str] | None = None,
     retries: int | None = None,
     idempotency_key: str = "",
     now: str | None = None,
@@ -483,6 +486,7 @@ def append_event(
         "artifact_hash": str(artifact_hash or ""),
         "artifact": dict(artifact or {}) if isinstance(artifact, Mapping) else {},
         "result": dict(result or {}) if isinstance(result, Mapping) else {},
+        "depends_on": list(depends_on or []),
         "retries": event_retries,
         "at": now or _now(),
         "idempotency_key": idempotency_key,
@@ -519,6 +523,52 @@ def validate_result(result: Mapping[str, Any], *, task_type: str = "general") ->
             raise TaskError("result.confidence 必须在 0-1")
         payload["confidence"] = value
     return payload
+
+
+def set_dependencies(
+    data_dir: Path,
+    task_id: str,
+    depends_on: list[str],
+    *,
+    actor: str = "",
+    idempotency_key: str = "",
+) -> dict[str, Any]:
+    """改已有任务的依赖；拒绝缺失/自依赖/成环。"""
+    task = get_task(data_dir, task_id)
+    if task is None:
+        raise TaskNotFound(f"没有这个任务：{task_id}")
+    events, _errors = _read_events(data_dir)
+    tasks = _fold(events)
+    clean: list[str] = []
+    for raw in depends_on or []:
+        dep = str(raw or "").strip()
+        if not dep or dep in clean:
+            continue
+        if dep == task_id:
+            raise TaskError("任务不能依赖自己")
+        if dep not in tasks:
+            raise TaskNotFound(f"依赖任务不存在：{dep}")
+        clean.append(dep)
+
+    def reaches(start: str, target: str, seen: set[str]) -> bool:
+        if start == target:
+            return True
+        if start in seen or start not in tasks:
+            return False
+        seen.add(start)
+        return any(reaches(str(dep), target, seen) for dep in tasks[start].get("depends_on") or [])
+
+    for dep in clean:
+        if reaches(dep, task_id, set()):
+            raise TaskError(f"依赖会成环：{task_id} -> {dep}")
+    if list(task.get("depends_on") or []) == clean:
+        return task
+    return append_event(
+        data_dir, task_id, EVENT_DEPENDENCIES_CHANGED,
+        actor=actor, depends_on=clean,
+        note="dependencies: " + (", ".join(clean) if clean else "none"),
+        idempotency_key=idempotency_key,
+    )
 
 
 def record_result(
@@ -650,6 +700,7 @@ __all__ = [
     "to_a2a",
     "list_children",
     "record_result",
+    "set_dependencies",
     "list_tasks",
     "sync_parent_dependency",
     "validate_result",

@@ -1842,6 +1842,8 @@ let currentTab = "cockpit";
 let autoTimer = null;
 /** 自动刷新开着没有。 */
 let autoOn = true;
+let liveSource = null;
+let liveRefreshAt = 0;
 /** 产物中心当前筛选（all / daily / brief / report / handoff）。 */
 let artifactKind = "all";
 /** 产物中心当前选中的路径（空 = 没选）。 */
@@ -3254,6 +3256,7 @@ async function openTaskDrawer(taskId) {
       ["执行者", task.agent || "—"],
       ["run_id", task.run_id || "—"],
       ["父任务", task.parent_id || "—"],
+      ["依赖", (task.depends_on || []).join(", ") || "未记录"],
       ["类型", task.task_type || "—"],
       ["创建", shortTime(task.created_at)],
       ["更新", shortTime(task.updated_at)],
@@ -3292,6 +3295,7 @@ async function openTaskDrawer(taskId) {
     + '<button class="btn btn--ok" data-task-event="completed">完成</button>'
     + '<button class="btn" data-task-event="verified">验证通过</button>'
     + '<button class="btn btn--ok" data-task-event="signed">签署</button>'
+    + '<button class="btn" data-task-deps="1">编辑依赖</button>'
     + '<button class="btn btn--bad" data-task-event="failed">失败</button>'
     + "</div></div>";
   $("drawer-body").innerHTML = html;
@@ -3325,6 +3329,21 @@ function openTaskCreate() {
     closeDrawer();
     await loadBoard();
   });
+}
+
+async function editTaskDependencies(taskId) {
+  const res = await getJSON("/api/tasks/" + encodeURIComponent(taskId));
+  if (!res.ok || !res.payload) { alert("取不到任务：" + errText(res)); return; }
+  const current = (res.payload.depends_on || []).join(", ");
+  const raw = window.prompt("依赖任务 ID（逗号分隔；留空 = 并行）", current);
+  if (raw === null) { return; }
+  const deps = raw.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+  const out = await postJSON("/api/tasks/" + encodeURIComponent(taskId) + "/dependencies", {
+    depends_on: deps,
+  });
+  if (!out.ok) { alert("依赖没改成：" + errText(out)); return; }
+  await loadBoard();
+  await openTaskDrawer(taskId);
 }
 
 async function taskEvent(taskId, type) {
@@ -4176,9 +4195,37 @@ async function refreshCurrent() {
   if (currentTab === "schedules") { await loadSchedules(); await loadWriteLog(); return; }
 }
 
+function startLiveStream() {
+  if (!window.EventSource || liveSource) { return; }
+  try {
+    liveSource = new EventSource("/api/events");
+    liveSource.addEventListener("open", function () {
+      const btn = $("btn-auto");
+      if (btn && autoOn) { btn.textContent = "实时"; btn.title = "SSE 已连接"; }
+    });
+    liveSource.addEventListener("state", function () {
+      if (!autoOn || document.hidden) { return; }
+      const now = Date.now();
+      if (now - liveRefreshAt < 400) { return; }
+      liveRefreshAt = now;
+      refreshCurrent();
+    });
+    liveSource.onerror = function () {
+      try { liveSource.close(); } catch (err) { void err; }
+      liveSource = null;
+      if (autoOn) { $("btn-auto").textContent = "自动 15s"; }
+      setTimeout(startLiveStream, 10000);
+    };
+  } catch (err) {
+    liveSource = null;
+    setTimeout(startLiveStream, 10000);
+  }
+}
+
 function setAuto(on) {
   autoOn = !!on;
   $("btn-auto").setAttribute("aria-pressed", autoOn ? "true" : "false");
+  $("btn-auto").textContent = autoOn ? (liveSource ? "实时" : "自动 15s") : "自动关";
   if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
   if (autoOn) {
     autoTimer = setInterval(function () {
@@ -4199,6 +4246,11 @@ $("btn-merge-next").addEventListener("click", mergeNext);
 $("theater-reset").addEventListener("click", resetTheater);
 $("theater-scope").addEventListener("click", toggleTheaterScope);
 $("drawer-body").addEventListener("click", function (event) {
+  const depBtn = event.target.closest("[data-task-deps]");
+  if (depBtn) {
+    editTaskDependencies($("drawer-title").textContent);
+    return;
+  }
   const btn = event.target.closest("[data-task-event]");
   if (!btn) { return; }
   const taskId = $("drawer-title").textContent;
@@ -4269,6 +4321,7 @@ syncBuildChip();
 loadToken();
 renderFilters();
 setAuto(true);
+startLiveStream();
 showTab("cockpit");
 </script>
 

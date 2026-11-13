@@ -532,7 +532,26 @@
       "testIds": [
         "test_create_task_validates_depends_on",
         "test_delegate_accepts_depends_on",
-        "test_theater_assets_are_local"
+        "test_theater_assets_are_local",
+        "test_set_dependencies_and_cycle",
+        "test_dependency_edit_endpoint"
+      ]
+    },
+    {
+      "id": "R-SSE",
+      "text": "SSE 实时状态流：任务/流水 revision 推送，前端 EventSource 刷新，失败回落 15s 轮询",
+      "refs": [
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/index.html",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_sse_events_stream"
       ]
     }
   ]
