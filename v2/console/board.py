@@ -80,6 +80,7 @@ def _job_card(job: Mapping[str, Any]) -> dict[str, Any]:
     title = _text(job.get("prompt_preview")).strip() or ("任务 " + _short(job_id, 18))
     return {
         "id": "job:" + job_id,
+        "job_id": job_id,
         "kind": "job",
         "detail_id": job_id,
         "lane": _JOB_LANES.get(status, LANE_BLOCKED),
@@ -130,6 +131,7 @@ def _task_card(task: Mapping[str, Any]) -> dict[str, Any]:
         "created_at": _text(task.get("created_at")),
         "events_count": len(task.get("events") or []),
         "run_id": _text(task.get("run_id")),
+        "job_id": _text(task.get("job_id")),
         "next": "看进度" if status not in ("done", "blocked") else "看结果",
     }
 
@@ -166,6 +168,7 @@ def build_board(
     """聚合四路来源 ⇒ `{lanes, cards, counts, errors}`（**只读、不编**）。"""
     task_cards = [_task_card(task) for task in tasks]
     task_run_ids = {card["run_id"] for card in task_cards if card.get("run_id")}
+    task_job_ids = {card["job_id"] for card in task_cards if card.get("job_id")}
     run_cards: list[dict[str, Any]] = []
     runs_by_id: dict[str, dict[str, Any]] = {}
     for run in runs:
@@ -191,7 +194,10 @@ def build_board(
             continue
         kept_runs.append(card)
 
-    job_cards = [_job_card(job) for job in jobs]
+    job_cards = [
+        card for card in (_job_card(job) for job in jobs)
+        if card.get("job_id") not in task_job_ids
+    ]
     cards = job_cards + task_cards + approval_cards + kept_runs
     order = {lane["id"]: i for i, lane in enumerate(LANES)}
     # 同一列内新的在前；列顺序固定（稳定排序两次）。

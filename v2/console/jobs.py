@@ -516,6 +516,7 @@ class JobRunner:
         default_profile_fn: Callable[[], str] | None = None,
         on_finish: Callable[[Mapping[str, Any]], None] | None = None,
         on_fallback: Callable[[Mapping[str, Any], dict[str, Any]], None] | None = None,
+        on_state: Callable[[Mapping[str, Any]], None] | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_queue: int = MAX_QUEUE,
     ) -> None:
@@ -527,6 +528,7 @@ class JobRunner:
         self._default_profile_fn = default_profile_fn
         self._on_finish = on_finish
         self._on_fallback = on_fallback
+        self._on_state = on_state
         self.timeout_s = float(timeout_s)
         #: 队列上限（**含正在跑的那条**）。
         self.max_queue = max(1, int(max_queue))
@@ -540,6 +542,19 @@ class JobRunner:
         self._thread: threading.Thread | None = None
 
     # ── 依赖解析 ────────────────────────────────────────────────────
+
+    def set_on_state(self, callback: Callable[[Mapping[str, Any]], None] | None) -> None:
+        """注入/替换状态回调（server 对**已注入的 runner**也接得上）。"""
+        self._on_state = callback
+
+    def _notify_state(self, job: Mapping[str, Any]) -> None:
+        """状态变化回调（best-effort；回调炸了不许改 job 的结论）。"""
+        if self._on_state is None:
+            return
+        try:
+            self._on_state(dict(job))
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("job 状态回调失败：%s", exc)
 
     def profiles(self) -> list[str]:
         """当前可用的 worker profile 名单（**读不到 ⇒ 空列表**）。"""
@@ -723,6 +738,7 @@ class JobRunner:
             self.store.append(job)
             self._pending.append({"job": job, "prompt": text})
             self._ensure_worker_locked()
+        self._notify_state(job)
         return dict(job)
 
     # ── 取消 ────────────────────────────────────────────────────────
@@ -776,6 +792,7 @@ class JobRunner:
             job["position"] = 0
 
         self.store.append(job)
+        self._notify_state(job)
         if self._on_finish is not None:
             try:
                 self._on_finish(dict(job))
@@ -842,6 +859,7 @@ class JobRunner:
         job["started_at"] = now_iso()
         job["position"] = 0
         self.store.append(job)
+        self._notify_state(job)
 
         started = time.monotonic()
         ok = False
@@ -878,6 +896,7 @@ class JobRunner:
         job["result_summary"] = summary
         job["position"] = 0
         self.store.append(job)
+        self._notify_state(job)
 
         if self._on_finish is not None:
             try:
@@ -984,6 +1003,7 @@ class JobRunner:
             self.store.append(child)
             self._pending.append({"job": child, "prompt": prompt})
             self._ensure_worker_locked()
+        self._notify_state(child)
         return dict(child)
 
     def _make_worker(self, executor: str) -> Callable[[str], Any]:

@@ -221,6 +221,27 @@
         "test_gateway_records_task_created_and_event",
         "test_gateway_recorder_failure_does_not_break_message"
       ]
+    },
+    {
+      "id": "R-JOB-TASK",
+      "text": "控制台派活自动落任务账：job queued/running/ok/failed/timeout 同步 assigned/started/completed/failed；看板按 job_id 去重",
+      "refs": [
+        {
+          "file": "v2/console/jobs.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/tasks.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_dispatch_syncs_task_ledger"
+      ]
     }
   ]
 }

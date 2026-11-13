@@ -2515,3 +2515,29 @@ def test_tasks_endpoints(serve, tmp_path: Path) -> None:
         status, raw, board = fetch(base, "/api/board")
         assert status == 200, raw
         assert any(card["kind"] == "task" for card in board["cards"])
+
+def test_dispatch_syncs_task_ledger(serve, tmp_path: Path) -> None:
+    """控制台派活 ⇒ 自动建任务账并随 job 状态推进。"""
+    runner = _make_job_runner(tmp_path)
+    with serve(FakeM1(), job_runner=runner) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base, "/api/dispatch", method="POST",
+            headers={"X-Console-Token": token}, body={"prompt": "同步到任务账"},
+        )
+        assert status == 202, raw
+        job_id = payload["job_id"]
+        deadline = time.monotonic() + 5.0
+        task = None
+        while time.monotonic() < deadline:
+            _s, _raw, tasks = fetch(base, "/api/tasks")
+            for item in tasks["items"]:
+                if item.get("job_id") == job_id:
+                    task = item
+                    break
+            if task and task.get("status") == "done":
+                break
+            time.sleep(0.05)
+        assert task is not None, "派活没有同步出任务"
+        assert task["status"] == "done"
+        assert task["source"] == "console"

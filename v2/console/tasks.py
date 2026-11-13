@@ -140,6 +140,7 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 "prompt_preview": str(event.get("prompt_preview") or ""),
                 "agent": "",
                 "run_id": "",
+                "job_id": "",
                 "required_capabilities": [],
                 "status": STATUS_TODO,
                 "created_at": str(event.get("at") or ""),
@@ -158,6 +159,8 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             task["agent"] = str(event["agent"])
         if event.get("run_id"):
             task["run_id"] = str(event["run_id"])
+        if event.get("job_id"):
+            task["job_id"] = str(event["job_id"])
         if isinstance(event.get("required_capabilities"), list):
             task["required_capabilities"] = list(event["required_capabilities"])
     return tasks
@@ -180,6 +183,7 @@ def create_task(
     prompt_preview: str = "",
     agent: str = "",
     run_id: str = "",
+    job_id: str = "",
     required_capabilities: list[str] | None = None,
     idempotency_key: str = "",
     now: str | None = None,
@@ -207,6 +211,7 @@ def create_task(
         "prompt_preview": str(prompt_preview or "")[:240],
         "agent": str(agent or ""),
         "run_id": str(run_id or ""),
+        "job_id": str(job_id or ""),
         "required_capabilities": list(required_capabilities or []),
         "at": now or _now(),
         "idempotency_key": idempotency_key,
@@ -264,6 +269,18 @@ def list_tasks(data_dir: Path, *, limit: int = 100) -> tuple[list[dict[str, Any]
     return tasks[: max(1, min(int(limit), 500))], errors
 
 
+def find_task_by_job(data_dir: Path, job_id: str) -> dict[str, Any] | None:
+    """按控制台 job_id 找任务（job 状态回调用）。"""
+    wanted = str(job_id or "").strip()
+    if not wanted:
+        return None
+    events, _errors = _read_events(data_dir)
+    for task in _fold(events).values():
+        if str(task.get("job_id") or "") == wanted:
+            return task
+    return None
+
+
 def find_task_by_run(data_dir: Path, run_id: str) -> dict[str, Any] | None:
     """按 M1 run_id 找任务（网关回写事件用）；找不到 ⇒ None。"""
     wanted = str(run_id or "").strip()
@@ -289,6 +306,7 @@ __all__ = [
     "TaskNotFound",
     "append_event",
     "create_task",
+    "find_task_by_job",
     "find_task_by_run",
     "get_task",
     "list_tasks",

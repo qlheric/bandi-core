@@ -220,7 +220,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-14-tasks"
+CONSOLE_BUILD = "2026-11-14-job-sync"
 
 #: **禁用端口** —— 这两个是 M1 的（18080 是 M1 的历史默认、18085 是本机实际在用）
 #: ⇒ 控制台占了会直接把 M1 顶掉。
@@ -780,8 +780,12 @@ class ConsoleApp:
                 default_profile_fn=self._default_worker_profile,
                 on_finish=self._on_job_finished,
                 on_fallback=self._on_job_fallback,
+                on_state=self._on_job_state,
             )
             self._recover_orphan_jobs(self.job_runner)
+        # 注入的 runner 也要接上任务账回调（测试/换实现都不漏）。
+        if hasattr(self.job_runner, "set_on_state"):
+            self.job_runner.set_on_state(self._on_job_state)
         return self.job_runner
 
     def _recover_orphan_jobs(self, runner: Any) -> None:
@@ -917,6 +921,49 @@ class ConsoleApp:
         # ⚠️ `child` 是**同一个 dict 对象**（jobs.py 排进队列时用的就是它）
         # ⇒ 这里改它 ⇒ 队列里那条也带着这个 id。
         child["audit_id"] = child_entry_id
+
+    def _on_job_state(self, job: Mapping[str, Any]) -> None:
+        """派活 job 状态变化 ⇒ 同步到统一任务账（best-effort）。
+
+        queued ⇒ 建任务 + assigned；running ⇒ started；ok ⇒ completed；
+        failed/timeout ⇒ failed。同 job 同状态用幂等键，不重复记。
+        """
+        job_id = str(job.get("job_id") or "")
+        state = str(job.get("status") or "")
+        if not job_id or not state:
+            return
+        data_dir = Path(self.data_dir)
+        event_type = {
+            "queued": "assigned",
+            "running": "started",
+            "ok": "completed",
+            "failed": "failed",
+            "timeout": "failed",
+        }.get(state)
+        if event_type is None:
+            return
+        try:
+            task = tasks_mod.find_task_by_job(data_dir, job_id)
+            if task is None:
+                made = tasks_mod.create_task(
+                    data_dir,
+                    title=str(job.get("prompt_preview") or ("任务 " + job_id[:8])),
+                    source="console",
+                    prompt_preview=str(job.get("prompt_preview") or ""),
+                    agent=str(job.get("executor") or ""),
+                    job_id=job_id,
+                    idempotency_key="job:" + job_id,
+                )
+                task = made["task"]
+            tasks_mod.append_event(
+                data_dir,
+                str(task["id"]),
+                event_type,
+                note=("job " + state) if state != "ok" else "控制台派活完成",
+                idempotency_key="job:" + job_id + ":" + state,
+            )
+        except Exception as exc:  # noqa: BLE001 - 任务账失败不拖垮 job
+            print(f"任务账同步失败（job={job_id} state={state}）：{type(exc).__name__}: {exc}")
 
     def _on_job_finished(self, job: Mapping[str, Any]) -> None:
         """一个派活任务跑完 ⇒ **补一条操作流水终态**（与提交那条同一个 `audit_id`）。
