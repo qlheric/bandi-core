@@ -1196,6 +1196,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._serve_task_create(body)
                 return
 
+            if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "result" and method == "POST":
+                self._serve_task_result(urllib.parse.unquote(parts[2]), body)
+                return
+
             if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "delegate" and method == "POST":
                 self._serve_task_delegate(urllib.parse.unquote(parts[2]), body)
                 return
@@ -2128,6 +2132,68 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         self._send_json(200, tasks_mod.to_a2a(task))
 
+    def _serve_task_result(self, task_id: str, body: Mapping[str, Any]) -> None:
+        """`POST /api/tasks/{id}/result` —— 记录 Result Envelope；test 失败自动开 fix。"""
+        action = "task.result"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(
+            action, actor="console-token", target={"task_id": task_id},
+            result=_WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        started = time.monotonic()
+        fix_id = ""
+        try:
+            task = tasks_mod.get_task(Path(self.app.data_dir), task_id)
+            if task is None:
+                raise tasks_mod.TaskNotFound(f"没有这个任务：{task_id}")
+            result = body.get("result")
+            if not isinstance(result, dict):
+                result = {key: body[key] for key in body if key != "idempotency_key"}
+            actor = str(body.get("actor") or "")
+            task = tasks_mod.record_result(
+                Path(self.app.data_dir), task_id, result, actor=actor,
+                idempotency_key=str(body.get("idempotency_key") or ""),
+            )
+            verdict = str((task.get("result") or {}).get("verdict") or "").upper()
+            if task.get("task_type") == "test" and verdict in ("FAIL", "UNKNOWN"):
+                parent_id = str(task.get("parent_id") or task_id)
+                fix = tasks_mod.create_task(
+                    Path(self.app.data_dir),
+                    title="修复：" + str((task.get("result") or {}).get("summary") or task_id)[:100],
+                    source=str(task.get("source") or "console"),
+                    prompt_preview=str((task.get("result") or {}).get("summary") or ""),
+                    agent=str(task.get("agent") or ""),
+                    parent_id=parent_id,
+                    task_type="fix",
+                    requested_by="qa",
+                    risk=str(task.get("risk") or "low"),
+                    idempotency_key="fix:" + task_id,
+                )
+                fix_id = fix["task"]["id"]
+                tasks_mod.append_event(
+                    Path(self.app.data_dir), parent_id, "dependency_wait",
+                    note="test failed -> " + fix_id, status="waiting_dependency",
+                )
+        except tasks_mod.TaskNotFound as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(404, "not_found", str(exc))
+            return
+        except tasks_mod.TaskError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        except OSError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        try:
+            tasks_mod.sync_parent_dependency(Path(self.app.data_dir), task_id)
+        except Exception as exc:  # noqa: BLE001
+            print(f"父任务依赖同步失败（result={task_id}）：{type(exc).__name__}: {exc}")
+        self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+                               before=None, after={"task_id": task_id, "status": task.get("status"), "fix_id": fix_id})
+        self._send_json(200, {"task": task, "fix_task_id": fix_id or None, "audit_id": entry_id})
+
     def _serve_task_delegate(self, parent_id: str, body: Mapping[str, Any]) -> None:
         """`POST /api/tasks/{id}/delegate` —— 建子任务并让父任务等依赖。"""
         action = "task.delegate"
@@ -2202,6 +2268,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 depends_on=list(body.get("depends_on") or []),
                 task_type=str(body.get("task_type") or "general"),
                 acceptance=list(body.get("acceptance") or []),
+                readonly=body.get("readonly"),
                 artifacts=list(body.get("artifacts") or []),
                 due_at=str(body.get("due_at") or ""),
                 max_retries=int(body.get("max_retries") or 0),

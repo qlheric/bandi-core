@@ -79,6 +79,7 @@ EVENT_REJECTED = "rejected"
 EVENT_ARTIFACT = "artifact"
 EVENT_DEPENDENCY_WAIT = "dependency_wait"
 EVENT_DEPENDENCY_READY = "dependency_ready"
+EVENT_RESULT = "result"
 
 EVENT_TYPES = (
     EVENT_CREATED,
@@ -99,6 +100,7 @@ EVENT_TYPES = (
     EVENT_ARTIFACT,
     EVENT_DEPENDENCY_WAIT,
     EVENT_DEPENDENCY_READY,
+    EVENT_RESULT,
 )
 
 _EVENT_STATUS = {
@@ -118,6 +120,7 @@ _EVENT_STATUS = {
     EVENT_REJECTED: STATUS_REJECTED,
     EVENT_DEPENDENCY_WAIT: STATUS_WAITING_DEPENDENCY,
     EVENT_DEPENDENCY_READY: STATUS_DOING,
+    EVENT_RESULT: STATUS_REVIEW,
 }
 
 SOURCES = ("feishu", "console", "cron", "github", "manual", "m1")
@@ -242,6 +245,8 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 "depends_on": [],
                 "task_type": "general",
                 "acceptance": [],
+                "readonly": False,
+                "result": {},
                 "artifacts": [],
                 "due_at": "",
                 "max_retries": 0,
@@ -284,6 +289,10 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         for key in ("depends_on", "acceptance"):
             if isinstance(event.get(key), list):
                 task[key] = list(event[key])
+        if isinstance(event.get("result"), dict):
+            task["result"] = dict(event["result"])
+        if event.get("readonly") is not None:
+            task["readonly"] = bool(event["readonly"])
         if event.get("evidence"):
             task["ack_evidence"] = str(event["evidence"])
         if isinstance(event.get("boundary"), list):
@@ -330,6 +339,7 @@ def create_task(
     depends_on: list[str] | None = None,
     task_type: str = "general",
     acceptance: list[dict[str, Any]] | None = None,
+    readonly: bool | None = None,
     artifacts: list[dict[str, Any]] | None = None,
     due_at: str = "",
     max_retries: int = 0,
@@ -372,6 +382,7 @@ def create_task(
         "depends_on": list(depends_on or []),
         "task_type": clean_type,
         "acceptance": list(acceptance or []),
+        "readonly": bool(readonly) if readonly is not None else (clean_type == "test"),
         "artifacts": list(artifacts or []),
         "due_at": str(due_at or ""),
         "max_retries": int(max_retries or 0),
@@ -398,6 +409,7 @@ def append_event(
     evidence: str = "",
     artifact_hash: str = "",
     artifact: Mapping[str, Any] | None = None,
+    result: Mapping[str, Any] | None = None,
     retries: int | None = None,
     idempotency_key: str = "",
     now: str | None = None,
@@ -458,12 +470,68 @@ def append_event(
         "evidence": clean_evidence[:1000],
         "artifact_hash": str(artifact_hash or ""),
         "artifact": dict(artifact or {}) if isinstance(artifact, Mapping) else {},
+        "result": dict(result or {}) if isinstance(result, Mapping) else {},
         "retries": event_retries,
         "at": now or _now(),
         "idempotency_key": idempotency_key,
     }
     _append(data_dir, event)
     return _fold(events + [event])[clean_id]
+
+
+def validate_result(result: Mapping[str, Any], *, task_type: str = "general") -> dict[str, Any]:
+    """校验 Result Envelope；返回规范化副本。"""
+    if not isinstance(result, Mapping):
+        raise TaskError("result 必须是对象")
+    payload = dict(result)
+    summary = str(payload.get("summary") or "").strip()
+    if not summary:
+        raise TaskError("result 必须有 summary")
+    verdict = str(payload.get("verdict") or "").upper()
+    if task_type == "test":
+        if verdict not in ("PASS", "FAIL", "UNKNOWN"):
+            raise TaskError("test 结果必须有 verdict=PASS/FAIL/UNKNOWN")
+        payload["verdict"] = verdict
+    payload["summary"] = summary[:1000]
+    for key in ("artifacts", "commands", "deviations", "assumptions", "open_questions"):
+        if key in payload and not isinstance(payload[key], list):
+            raise TaskError(f"result.{key} 必须是数组")
+    if "tests" in payload and not isinstance(payload["tests"], Mapping):
+        raise TaskError("result.tests 必须是对象")
+    if "confidence" in payload:
+        try:
+            value = float(payload["confidence"])
+        except (TypeError, ValueError) as exc:
+            raise TaskError("result.confidence 必须是 0-1 数字") from exc
+        if not 0.0 <= value <= 1.0:
+            raise TaskError("result.confidence 必须在 0-1")
+        payload["confidence"] = value
+    return payload
+
+
+def record_result(
+    data_dir: Path,
+    task_id: str,
+    result: Mapping[str, Any],
+    *,
+    actor: str = "",
+    idempotency_key: str = "",
+) -> dict[str, Any]:
+    """记录一条 Result Envelope（QA/Worker 交付），状态由 verdict 决定。"""
+    task = get_task(data_dir, task_id)
+    if task is None:
+        raise TaskNotFound(f"没有这个任务：{task_id}")
+    payload = validate_result(result, task_type=str(task.get("task_type") or "general"))
+    verdict = str(payload.get("verdict") or "").upper()
+    status = STATUS_BLOCKED if verdict in ("FAIL", "UNKNOWN") else STATUS_REVIEW
+    return append_event(
+        data_dir, task_id, EVENT_RESULT,
+        status=status,
+        actor=actor,
+        note=str(payload.get("summary") or "")[:200],
+        result=payload,
+        idempotency_key=idempotency_key,
+    )
 
 
 def list_children(data_dir: Path, parent_id: str) -> list[dict[str, Any]]:
@@ -569,7 +637,9 @@ __all__ = [
     "get_task",
     "to_a2a",
     "list_children",
+    "record_result",
     "list_tasks",
     "sync_parent_dependency",
+    "validate_result",
     "tasks_path",
 ]

@@ -149,3 +149,21 @@ def test_parent_waits_for_all_children(tmp_path: Path) -> None:
     ready = tasks.sync_parent_dependency(tmp_path, c2["task"]["id"])
     assert ready is not None and ready["status"] == "doing"
     assert tasks.get_task(tmp_path, pid)["status"] == "doing"
+
+def test_result_envelope_validation_and_status(tmp_path: Path) -> None:
+    test_task = tasks.create_task(tmp_path, title="测试任务", task_type="test", agent="qa")
+    tid = test_task["task"]["id"]
+    with pytest.raises(tasks.TaskError):
+        tasks.record_result(tmp_path, tid, {"summary": "缺 verdict"})
+    with pytest.raises(tasks.TaskError):
+        tasks.record_result(tmp_path, tid, {"verdict": "PASS"})
+    passed = tasks.record_result(
+        tmp_path, tid, {"summary": "通过", "verdict": "PASS", "commands": [{"cmd": "pytest", "exit": 0}]},
+        actor="qa",
+    )
+    assert passed["status"] == "review"
+    assert passed["result"]["verdict"] == "PASS"
+
+    test2 = tasks.create_task(tmp_path, title="失败测试", task_type="test", agent="qa")
+    failed = tasks.record_result(tmp_path, test2["task"]["id"], {"summary": "失败", "verdict": "FAIL"})
+    assert failed["status"] == "blocked"

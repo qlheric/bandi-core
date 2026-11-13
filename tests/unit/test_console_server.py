@@ -2679,3 +2679,25 @@ def test_task_delegate_endpoint(serve, tmp_path: Path) -> None:
         assert status == 200, raw
         _s, _r, parent_ready = fetch(base, "/api/tasks/" + pid)
         assert parent_ready["status"] == "doing"
+
+def test_test_failure_auto_creates_fix_task(serve, tmp_path: Path) -> None:
+    with serve(FakeM1()) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        _s, _r, parent = fetch(base, "/api/tasks", method="POST", headers=headers,
+                               body={"title": "父业务", "agent": "lead"})
+        pid = parent["task"]["id"]
+        _s, _r, delegated = fetch(base, "/api/tasks/" + pid + "/delegate", method="POST", headers=headers,
+                                  body={"title": "跑测试", "task_type": "test", "agent": "qa"})
+        test_id = delegated["child"]["id"]
+        status, raw, out = fetch(base, "/api/tasks/" + test_id + "/result", method="POST", headers=headers,
+                                 body={"summary": "断言失败", "verdict": "FAIL",
+                                       "commands": [{"cmd": "pytest", "exit": 1}]})
+        assert status == 200, raw
+        assert out["fix_task_id"]
+        _s, _r, listing = fetch(base, "/api/tasks?limit=50")
+        fix = next(item for item in listing["items"] if item["id"] == out["fix_task_id"])
+        assert fix["task_type"] == "fix"
+        assert fix["parent_id"] == pid
+        _s, _r, parent_after = fetch(base, "/api/tasks/" + pid)
+        assert parent_after["status"] == "waiting_dependency"

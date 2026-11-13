@@ -371,6 +371,24 @@
         "test_parent_waits_for_all_children",
         "test_task_delegate_endpoint"
       ]
+    },
+    {
+      "id": "R-RESULT",
+      "text": "Result Envelope：summary/verdict/commands/tests/artifacts；test FAIL/UNKNOWN 自动建 fix 子任务，父任务 dependency_wait",
+      "refs": [
+        {
+          "file": "v2/console/tasks.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_result_envelope_validation_and_status",
+        "test_test_failure_auto_creates_fix_task"
+      ]
     }
   ]
 }
