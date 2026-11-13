@@ -327,7 +327,8 @@
       "testIds": [
         "test_acquire_conflict_heartbeat_release",
         "test_create_list_remove_worktree",
-        "test_concurrent_appends_keep_lines_valid"
+        "test_concurrent_appends_keep_lines_valid",
+        "test_dispatch_runs_in_task_worktree_and_releases_lease"
       ]
     },
     {

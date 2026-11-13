@@ -85,6 +85,7 @@ TASK-060 / T20d · 自动路由 + 失败回退链）。
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -460,6 +461,15 @@ class JobStore:
 # ═══════════════════════════ 派活执行器 ═══════════════════════════
 
 
+def _takes_keyword(func: Any, name: str) -> bool:
+    """函数是否接受该关键字（用于可选的 workspace 注入）。"""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class JobRunner:
     """派活的**执行器**：提交入队，后台单线程**按 FIFO** 干活。
 
@@ -517,6 +527,7 @@ class JobRunner:
         on_finish: Callable[[Mapping[str, Any]], None] | None = None,
         on_fallback: Callable[[Mapping[str, Any], dict[str, Any]], None] | None = None,
         on_state: Callable[[Mapping[str, Any]], None] | None = None,
+        workspace_fn: Callable[[Mapping[str, Any]], Mapping[str, Any] | str | None] | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_queue: int = MAX_QUEUE,
     ) -> None:
@@ -529,6 +540,7 @@ class JobRunner:
         self._on_finish = on_finish
         self._on_fallback = on_fallback
         self._on_state = on_state
+        self._workspace_fn = workspace_fn
         self.timeout_s = float(timeout_s)
         #: 队列上限（**含正在跑的那条**）。
         self.max_queue = max(1, int(max_queue))
@@ -854,6 +866,33 @@ class JobRunner:
         """
         job = dict(payload.get("job") or {})
         prompt = str(payload.get("prompt") or "")
+        workspace: str | None = None
+
+        if self._workspace_fn is not None:
+            try:
+                prepared = self._workspace_fn(dict(job))
+                if isinstance(prepared, Mapping):
+                    workspace = str(prepared.get("path") or "") or None
+                    for key in ("workspace", "branch", "lease_name", "lease_owner"):
+                        if prepared.get(key):
+                            job[key] = prepared[key]
+                elif prepared:
+                    workspace = str(prepared)
+                    job["workspace"] = workspace
+            except Exception as exc:  # noqa: BLE001 - 工作区准备失败 ⇒ 明确 job 失败
+                job["status"] = STATUS_FAILED
+                job["finished_at"] = now_iso()
+                job["error"] = f"工作区准备失败：{type(exc).__name__}: {exc}"
+                job["duration_ms"] = 0
+                job["position"] = 0
+                self.store.append(job)
+                self._notify_state(job)
+                if self._on_finish is not None:
+                    try:
+                        self._on_finish(dict(job))
+                    except Exception as callback_exc:  # noqa: BLE001
+                        LOGGER.warning("job 终态回调失败：%s", callback_exc)
+                return
 
         job["status"] = STATUS_RUNNING
         job["started_at"] = now_iso()
@@ -867,7 +906,7 @@ class JobRunner:
         summary = ""
         error: str | None = None
         try:
-            worker = self._make_worker(str(job.get("executor") or ""))
+            worker = self._make_worker(str(job.get("executor") or ""), workspace)
             result = worker(prompt)
             ok, reason, summary = summarize_result(result)
             if not ok:
@@ -1006,7 +1045,7 @@ class JobRunner:
         self._notify_state(child)
         return dict(child)
 
-    def _make_worker(self, executor: str) -> Callable[[str], Any]:
+    def _make_worker(self, executor: str, workspace: str | None = None) -> Callable[[str], Any]:
         """造一个「跑一条 prompt」的函数（**依赖从外面进** ⇒ 单测可注入）。
 
         * `worker:<profile>` ⇒ 交给 `worker_factory`（**会跑活**）；
@@ -1021,9 +1060,13 @@ class JobRunner:
                 raise JobInvalid(
                     "没配分析型执行器（控制台派活跑不起来）。"
                 )
+            if workspace is not None and _takes_keyword(self._analytic_factory, "workspace"):
+                return self._analytic_factory(executor, workspace=workspace)
             return self._analytic_factory(executor)
         if self._worker_factory is None:
             raise JobInvalid("没配 worker 执行器（控制台派活跑不起来）。")
+        if workspace is not None and _takes_keyword(self._worker_factory, "workspace"):
+            return self._worker_factory(executor, workspace=workspace)
         return self._worker_factory(executor)
 
     # ── 重启恢复 ────────────────────────────────────────────────────

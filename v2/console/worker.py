@@ -46,6 +46,7 @@ def make_approval_worker(
     credentials: Path | None = None,
     profile: str = DEFAULT_PROFILE,
     timeout_s: float = DEFAULT_TIMEOUT_S,
+    cwd: Path | str | None = None,
 ) -> Callable[[str], Any]:
     """造一个「跑一条 prompt」的函数（与飞书审批放行同一个 worker）。"""
     from v2.worker.headless import run_headless
@@ -59,6 +60,8 @@ def make_approval_worker(
         )
 
     def _worker(prompt: str) -> Any:
-        return run_headless(prompt, profile=profile, timeout_s=timeout_s, env_extra=env_extra)
+        return run_headless(
+            prompt, profile=profile, timeout_s=timeout_s, env_extra=env_extra, cwd=cwd
+        )
 
     return _worker

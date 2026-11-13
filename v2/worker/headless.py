@@ -196,6 +196,7 @@ def run_headless(
     profile: str = DEFAULT_PROFILE,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     env_extra: Mapping[str, str] | None = None,
+    cwd: Path | str | None = None,
 ) -> WorkerResult:
     """把一条 prompt 交给 dsh headless **真跑**一遍，返回归一后的结果。
 
@@ -204,6 +205,7 @@ def run_headless(
     :param timeout_s: 单次跑的超时（秒）；超时 ⇒ 杀掉进程树并返回失败结果。
     :param env_extra: 追加给子进程的环境变量（如 API key）。**调用方自己读凭据**，
         本模块**不读**任何凭据文件、**不打印**任何 key。
+    :param cwd: 子进程工作目录（per-task worktree）；缺省 ⇒ 当前目录。
     :returns: `WorkerResult`。**成败只看 `reason_kind == "completed"`**（R6）。
     """
     cli = os.environ.get("DSH_CLI", DEFAULT_DSH_CLI)
@@ -223,6 +225,7 @@ def run_headless(
             encoding="utf-8",
             errors="replace",
             env=env,
+            cwd=str(cwd) if cwd is not None else None,
         )
     except OSError:
         # 连 dsh 都起不来（路径错 / 权限）⇒ 失败结果，不抛（调用方只看 success）。

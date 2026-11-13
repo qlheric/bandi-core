@@ -213,6 +213,7 @@ def serve(tmp_path: Path, chain_log: Path, artifact_repo: Path):
         job_worker_factory: Any = None,
         job_analytic_factory: Any = None,
         dsh_home: Path | None = None,
+        workspace_fn: Any = None,
     ):
         app = console.ConsoleApp(
             client=client,
@@ -233,6 +234,7 @@ def serve(tmp_path: Path, chain_log: Path, artifact_repo: Path):
             job_worker_factory=job_worker_factory,
             job_analytic_factory=job_analytic_factory,
             dsh_home=dsh_home,
+            workspace_fn=workspace_fn,
         )
         httpd = console.make_server(app, host="127.0.0.1", port=0)
         servers.append(httpd)
@@ -2164,6 +2166,7 @@ def test_dispatch_with_explicit_executor_and_kind_does_not_fallback(
         FakeM1(),
         job_worker_factory=lambda executor: fake,
         job_analytic_factory=lambda executor: fake,
+        workspace_fn=lambda job: None,
     ) as base:
         token = _read_token(tmp_path)
         status, raw, payload = fetch(
@@ -2195,6 +2198,7 @@ def test_dispatch_failure_creates_a_fallback_job(serve, tmp_path: Path) -> None:
         FakeM1(),
         job_worker_factory=lambda executor: fake,
         job_analytic_factory=lambda executor: fake,
+        workspace_fn=lambda job: None,
     ) as base:
         token = _read_token(tmp_path)
         status, raw, payload = fetch(
@@ -2226,6 +2230,7 @@ def test_dispatch_fallback_is_written_to_the_audit_log(serve, tmp_path: Path) ->
         FakeM1(),
         job_worker_factory=lambda executor: fake,
         job_analytic_factory=lambda executor: fake,
+        workspace_fn=lambda job: None,
     ) as base:
         token = _read_token(tmp_path)
         status, raw, payload = fetch(
@@ -2264,6 +2269,7 @@ def test_dispatch_fallback_stops_after_two_fallbacks(serve, tmp_path: Path) -> N
         FakeM1(),
         job_worker_factory=lambda executor: fake,
         job_analytic_factory=lambda executor: fake,
+        workspace_fn=lambda job: None,
     ) as base:
         token = _read_token(tmp_path)
         status, raw, _payload = fetch(
@@ -2592,3 +2598,54 @@ def test_tasks_a2a_endpoint(serve, tmp_path: Path) -> None:
         assert out["contextId"] == "ctx-9"
         assert out["status"]["state"] == "SUBMITTED"
         assert out["artifacts"][0]["name"] == "spec"
+
+def test_dispatch_runs_in_task_worktree_and_releases_lease(serve, tmp_path: Path) -> None:
+    """真实 workspace_fn：job 的 worker cwd 指向独立 worktree，结束后释放 repo lease。"""
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=str(repo), check=True)
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=str(repo), check=True, capture_output=True)
+
+    seen: list[str | None] = []
+
+    def factory(executor: str, workspace: str | None = None) -> Any:
+        def worker(prompt: str) -> Any:
+            seen.append(workspace)
+            return RouteFakeJobResult(success=True, text="在 worktree 里干完了")
+        return worker
+
+    with serve(FakeM1(), repo_root=repo, job_worker_factory=factory) as base:
+        token = _read_token(tmp_path)
+        status, raw, payload = fetch(
+            base, "/api/dispatch", method="POST",
+            headers={"X-Console-Token": token},
+            body={"prompt": "在独立工作区干活", "executor": "worker:headless"},
+        )
+        assert status == 202, raw
+        job_id = payload["job_id"]
+        deadline = time.monotonic() + 10.0
+        job = None
+        while time.monotonic() < deadline:
+            _s, _r, detail = fetch(base, "/api/jobs/" + job_id)
+            job = detail
+            if job.get("status") in {"ok", "failed", "timeout"}:
+                break
+            time.sleep(0.05)
+        assert job is not None and job["status"] == "ok", job
+        assert seen and seen[0], "worker 没有拿到 workspace"
+        assert "workspaces" in str(seen[0]) and Path(seen[0]).is_dir()
+        assert Path(seen[0]).resolve() != repo.resolve()
+        from v2.console import leases
+        lease_name = "repo:" + repo.name
+        lease_deadline = time.monotonic() + 5.0
+        while time.monotonic() < lease_deadline:
+            if leases.inspect(tmp_path / "var", lease_name) is None:
+                break
+            time.sleep(0.02)
+        assert leases.inspect(tmp_path / "var", lease_name) is None

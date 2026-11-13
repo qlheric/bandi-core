@@ -183,11 +183,13 @@ from v2.console import artifacts as artifacts_mod
 from v2.console import executors as executors_mod
 from v2.console import executors_adapters as adapters_mod
 from v2.console import jobs as jobs_mod
+from v2.console import leases as leases_mod
 from v2.console import registry as registry_mod
 from v2.console import router as router_mod
 from v2.console import schedules as schedules_mod
 from v2.console import run_sync as run_sync_mod
 from v2.console import tasks as tasks_mod
+from v2.console import worktrees as worktrees_mod
 from v2.domain.tz import ZoneUnavailable, zone
 from v2.touch import rotation
 
@@ -653,6 +655,8 @@ class ConsoleApp:
     job_worker_factory: Any = None
     #: **派活分析型执行器工厂**（**可注入**；`None` ⇒ 用真适配器）。
     job_analytic_factory: Any = None
+    #: **工作区准备函数**（可注入；`None` ⇒ 真 worktree+lease；单测可 no-op）。
+    workspace_fn: Any = None
     #: DSH home（调度读/写的根；`None` ⇒ 按候选位置探测；单测可注入）。
     dsh_home: Path | None = None
 
@@ -782,6 +786,7 @@ class ConsoleApp:
                 on_finish=self._on_job_finished,
                 on_fallback=self._on_job_fallback,
                 on_state=self._on_job_state,
+                workspace_fn=self.workspace_fn or self._job_workspace,
             )
             self._recover_orphan_jobs(self.job_runner)
         # 注入的 runner 也要接上任务账回调（测试/换实现都不漏）。
@@ -835,7 +840,7 @@ class ConsoleApp:
             print(f"读模型白名单失败（当作空）：{exc}")
             return {}
 
-    def _make_analytic_job_worker(self, executor: str) -> Callable[[str], Any]:
+    def _make_analytic_job_worker(self, executor: str, workspace: str | None = None) -> Callable[[str], Any]:
         """按 `claude:<model>` / `kimi:<model>` / `ollama:<model>` 造一个「跑一条 prompt」的函数。
 
         * **只分析、不改文件**（三个适配器各自做写权限隔离）；
@@ -850,7 +855,7 @@ class ConsoleApp:
                 prompt,
                 model=model,
                 timeout_s=adapter.timeout_s,
-                cwd=Path(self.repo_root),
+                cwd=Path(workspace) if workspace else Path(self.repo_root),
             )
 
         return _worker
@@ -865,7 +870,7 @@ class ConsoleApp:
         value = str(registry.get(registry_mod.FIELD_WORKER) or "").strip()
         return value or "headless"
 
-    def _make_job_worker(self, executor: str) -> Callable[[str], Any]:
+    def _make_job_worker(self, executor: str, workspace: str | None = None) -> Callable[[str], Any]:
         """按 `worker:<profile>` 造一个「跑一条 prompt」的函数。
 
         **与审批放行同一个 worker**（`make_approval_worker`）——
@@ -874,7 +879,7 @@ class ConsoleApp:
         from v2.console import worker as worker_mod
 
         _kind, profile = jobs_mod.parse_executor(executor)
-        return worker_mod.make_approval_worker(profile=profile)
+        return worker_mod.make_approval_worker(profile=profile, cwd=workspace)
 
     def _on_job_fallback(
         self, parent: Mapping[str, Any], child: Mapping[str, Any]
@@ -922,6 +927,34 @@ class ConsoleApp:
         # ⚠️ `child` 是**同一个 dict 对象**（jobs.py 排进队列时用的就是它）
         # ⇒ 这里改它 ⇒ 队列里那条也带着这个 id。
         child["audit_id"] = child_entry_id
+
+    def _job_workspace(self, job: Mapping[str, Any]) -> dict[str, Any]:
+        """为一条 job 准备独立 worktree + repo lease；失败 ⇒ 明确报错。"""
+        job_id = str(job.get("job_id") or "")
+        if not job_id:
+            raise RuntimeError("job 没有 job_id，无法准备 worktree")
+        manager = worktrees_mod.WorktreeManager(Path(self.repo_root), Path(self.data_dir))
+        made = manager.create("job_" + job_id)
+        lease_name = "repo:" + (Path(self.repo_root).name or "workspace")
+        owner = "job:" + job_id
+        try:
+            lease = leases_mod.acquire(
+                Path(self.data_dir), lease_name, owner=owner, ttl_s=3600.0,
+                metadata={"job_id": job_id, "path": made["path"]},
+            )
+        except Exception:
+            # 抢不到 lease ⇒ 回收刚建的 worktree，避免留下孤儿目录
+            try:
+                manager.remove("job_" + job_id, delete_branch=False)
+            except Exception as cleanup_exc:  # noqa: BLE001 - 清理失败不掩盖原错误
+                print(f"回收 worktree 失败（{job_id}）：{cleanup_exc}")
+            raise
+        return {
+            "path": made["path"],
+            "branch": made["branch"],
+            "lease_name": lease["name"],
+            "lease_owner": owner,
+        }
 
     def _on_job_state(self, job: Mapping[str, Any]) -> None:
         """派活 job 状态变化 ⇒ 同步到统一任务账（best-effort）。
@@ -973,6 +1006,15 @@ class ConsoleApp:
         * `audit_id` 从任务记录里取（提交时写进去的）⇒ 两端能对上账。
         """
         job_id = str(job.get("job_id") or "")
+        lease_name = str(job.get("lease_name") or "")
+        if lease_name:
+            try:
+                leases_mod.release(
+                    Path(self.data_dir), lease_name,
+                    owner=str(job.get("lease_owner") or ("job:" + job_id)),
+                )
+            except Exception as exc:  # noqa: BLE001 - 释放失败只记录，不改 job 结论
+                print(f"释放 repo lease 失败（{job_id}）：{exc}")
         entry_id = str(job.get("audit_id") or "")
         if not entry_id:
             return
