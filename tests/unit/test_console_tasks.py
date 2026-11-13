@@ -167,3 +167,11 @@ def test_result_envelope_validation_and_status(tmp_path: Path) -> None:
     test2 = tasks.create_task(tmp_path, title="失败测试", task_type="test", agent="qa")
     failed = tasks.record_result(tmp_path, test2["task"]["id"], {"summary": "失败", "verdict": "FAIL"})
     assert failed["status"] == "blocked"
+
+def test_create_task_validates_depends_on(tmp_path: Path) -> None:
+    first = tasks.create_task(tmp_path, title="第一步", agent="a")
+    first_id = first["task"]["id"]
+    second = tasks.create_task(tmp_path, title="第二步", depends_on=[first_id], agent="b")
+    assert second["task"]["depends_on"] == [first_id]
+    with pytest.raises(tasks.TaskNotFound):
+        tasks.create_task(tmp_path, title="坏依赖", depends_on=["task_missing"])

@@ -507,6 +507,33 @@
       "testIds": [
         "test_theater_assets_are_local"
       ]
+    },
+    {
+      "id": "R-ORDER",
+      "text": "任务顺序层：depends_on 写入/校验、拓扑分层流水线、Agent 泳道、依赖箭头、关键路径、无依赖明确未知",
+      "refs": [
+        {
+          "file": "v2/console/tasks.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/index.html",
+          "line": 1
+        },
+        {
+          "file": "docs/war-room-design.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_create_task_validates_depends_on",
+        "test_delegate_accepts_depends_on",
+        "test_theater_assets_are_local"
+      ]
     }
   ]
 }

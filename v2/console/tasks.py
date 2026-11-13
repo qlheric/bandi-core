@@ -366,6 +366,18 @@ def create_task(
             return {"created": False, "task": tasks[existing_id]}
 
     task_id = "task_" + uuid.uuid4().hex[:10]
+    clean_deps: list[str] = []
+    known = _fold(events)
+    for raw_dep in depends_on or []:
+        dep = str(raw_dep or "").strip()
+        if not dep:
+            continue
+        if dep == task_id:
+            raise TaskError("任务不能依赖自己")
+        if dep not in known:
+            raise TaskNotFound(f"依赖任务不存在：{dep}")
+        if dep not in clean_deps:
+            clean_deps.append(dep)
     event = {
         "type": EVENT_CREATED,
         "task_id": task_id,
@@ -379,7 +391,7 @@ def create_task(
         "requested_by": str(requested_by or ""),
         "context_id": str(context_id or task_id),
         "parent_id": str(parent_id or ""),
-        "depends_on": list(depends_on or []),
+        "depends_on": clean_deps,
         "task_type": clean_type,
         "acceptance": list(acceptance or []),
         "readonly": bool(readonly) if readonly is not None else (clean_type == "test"),

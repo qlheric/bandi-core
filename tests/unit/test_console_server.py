@@ -2745,7 +2745,23 @@ def test_theater_assets_are_local(serve) -> None:
     assert "/vendor/three.min.js" in text
     assert "theater-canvas" in text
     assert "theater-scope" in text and "theater-labels" in text
+    assert "sequence-board" in text and "sequence-edges" in text
+    assert "task-depends" in text
     with serve(FakeM1()) as base:
         status, raw, _ = fetch(base, "/vendor/three.min.js")
         assert status == 200
         assert len(raw) > 1000
+
+def test_delegate_accepts_depends_on(serve, tmp_path: Path) -> None:
+    with serve(FakeM1()) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        _s, _r, first = fetch(base, "/api/tasks", method="POST", headers=headers,
+                               body={"title": "前置任务", "agent": "a"})
+        _s, _r, parent = fetch(base, "/api/tasks", method="POST", headers=headers,
+                               body={"title": "父任务", "agent": "lead"})
+        status, raw, out = fetch(base, "/api/tasks/" + parent["task"]["id"] + "/delegate",
+                                 method="POST", headers=headers,
+                                 body={"title": "子任务", "depends_on": [first["task"]["id"]]})
+        assert status == 201, raw
+        assert out["child"]["depends_on"] == [first["task"]["id"]]

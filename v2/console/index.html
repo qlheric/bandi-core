@@ -1462,6 +1462,32 @@ body {
 @media (prefers-reduced-motion: reduce) { .t-label { transition: none; } }
 .theater-hover { margin-top:9px; padding-top:8px; border-top:1px solid rgba(120,220,255,.10); color:#ffd08a; font-size:10px; min-height:24px; line-height:1.45; }
 
+
+.theater-stage { height:calc(100vh - 390px); min-height:430px; }
+.theater-order { margin-top:8px; color:#6f8fa2; font-size:9.5px; letter-spacing:.03em; }
+.sequence-panel { margin-top:13px; border:1px solid #263646; background:#060b12; }
+.sequence-head { display:flex; align-items:flex-end; justify-content:space-between; gap:12px; padding:10px 14px; border-bottom:1px solid #1b2a38; }
+.sequence-head h3 { margin:2px 0 0; font-family:var(--font-serif); font-size:20px; font-weight:600; color:#e6edf3; letter-spacing:.04em; }
+.sequence-note { font-family:var(--font-mono); font-size:10px; color:#8aa0b4; text-align:right; }
+.sequence-scroll { position:relative; overflow:auto; max-height:270px; padding:12px 14px 16px; }
+.sequence-board { position:relative; display:grid; gap:8px; min-width:620px; }
+.seq-head { font-family:var(--font-mono); font-size:9px; color:#647d91; letter-spacing:.08em; padding:2px 3px 5px; border-bottom:1px solid #162430; }
+.seq-lane { display:flex; align-items:center; gap:7px; font-family:var(--font-mono); font-size:9.5px; color:#9db2c2; padding-right:8px; border-right:1px solid #1a2a37; }
+.seq-lane i { width:5px; height:5px; border-radius:50%; background:#46d6c8; box-shadow:0 0 8px #46d6c8; }
+.seq-cell { min-height:54px; display:flex; flex-direction:column; gap:5px; }
+.seq-card { position:relative; z-index:2; padding:7px 8px 6px; border:1px solid #2a3d4e; background:#0a121b; cursor:pointer; transition:border-color .16s ease, transform .16s ease; }
+.seq-card:hover { border-color:#5a8ea2; transform:translateY(-1px); }
+.seq-card b { display:block; font:500 10px/1.35 var(--font-sans); color:#dce7ee; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.seq-card em { display:block; margin-top:3px; font:9px/1.2 var(--font-mono); color:#7f98aa; font-style:normal; }
+.seq-card .seq-step { float:right; font:9px var(--font-mono); color:#6e8799; }
+.seq-card.is-critical { border-color:#b7793f; box-shadow:inset 2px 0 0 #ffb454; }
+.seq-card.is-doing { border-color:#2d7d7c; }
+.seq-card.is-human { border-color:#8b6736; }
+.seq-card.is-blocked { border-color:#7c3c3c; }
+.seq-card.is-waiting { border-style:dashed; }
+.seq-empty { padding:18px; color:#6f8799; font-family:var(--font-mono); font-size:11px; }
+.seq-edges { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:1; overflow:visible; }
+
 </style>
 </head>
 <body>
@@ -1644,10 +1670,21 @@ body {
             <span><i style="background:#6ee7a8"></i>完成</span>
             <span><i style="background:#ff6b6b"></i>异常/死信</span>
           </div>
+          <div class="theater-order" id="theater-order">内圈先 · 外圈后</div>
           <div class="theater-hover" id="theater-hover">—</div>
           <div class="theater-tip">拖动旋转 · 滚轮缩放 · 点击任务</div>
         </div>
         <div id="theater-fallback" class="theater-fallback" hidden></div>
+      </div>
+      <div class="sequence-panel">
+        <div class="sequence-head">
+          <div><span class="hero__eyebrow">PIPELINE · 先手顺序</span><h3>流水线</h3></div>
+          <span id="sequence-note" class="sequence-note">依赖未记录 · 顺序未知</span>
+        </div>
+        <div class="sequence-scroll">
+          <div id="sequence-board" class="sequence-board"></div>
+          <svg id="sequence-edges" class="sequence-edges"></svg>
+        </div>
       </div>
     </section>
 
@@ -3228,6 +3265,7 @@ function openTaskCreate() {
     + '<option value="cron">定时</option><option value="github">GitHub</option><option value="manual">手工</option>'
     + "</select></label>"
     + '<label>内容预览<textarea id="task-preview" rows="3" maxlength="240" placeholder="要做什么（只存预览，不存全文）"></textarea></label>'
+    + '<label>依赖任务 ID（可选，逗号分隔；不填 = 并行）<input id="task-depends" placeholder="task_xxx, task_yyy"></label>'
     + '<div class="drawer__actions"><button class="btn btn--ok" type="submit">建任务</button>'
     + '<button class="btn" type="button" id="task-cancel">取消</button></div>'
     + "</form>");
@@ -3240,6 +3278,7 @@ function openTaskCreate() {
       title: title,
       source: $("task-source").value,
       prompt_preview: $("task-preview").value.trim(),
+      depends_on: $("task-depends").value.split(",").map(s => s.trim()).filter(Boolean),
     });
     if (!res.ok) { alert("没建成：" + errText(res)); return; }
     closeDrawer();
@@ -3337,6 +3376,149 @@ function stopTheater() {
   theaterState = null;
 }
 
+function theaterGraph(tasks) {
+  const byId = new Map(tasks.map(t => [t.id, t]));
+  const deps = new Map();
+  tasks.forEach(function (task) {
+    deps.set(task.id, (task.depends_on || []).map(String).filter(id => byId.has(id)));
+  });
+  const level = new Map();
+  function calcLevel(id, stack) {
+    if (level.has(id)) { return level.get(id); }
+    if (stack.has(id)) { return 0; }
+    stack.add(id);
+    const ds = deps.get(id) || [];
+    const value = ds.length ? Math.max.apply(null, ds.map(d => calcLevel(d, stack))) + 1 : 0;
+    stack.delete(id);
+    level.set(id, value);
+    return value;
+  }
+  tasks.forEach(t => calcLevel(t.id, new Set()));
+
+  const longest = new Map();
+  function calcLongest(id, stack) {
+    if (longest.has(id)) { return longest.get(id); }
+    if (stack.has(id)) { return 1; }
+    stack.add(id);
+    const ds = deps.get(id) || [];
+    const value = ds.length ? Math.max.apply(null, ds.map(d => calcLongest(d, stack))) + 1 : 1;
+    stack.delete(id);
+    longest.set(id, value);
+    return value;
+  }
+  tasks.forEach(t => calcLongest(t.id, new Set()));
+  const critical = new Set();
+  if (tasks.length) {
+    let cur = tasks.reduce((best, task) => (longest.get(task.id) || 0) > (longest.get(best.id) || 0) ? task : best, tasks[0]);
+    while (cur) {
+      critical.add(cur.id);
+      const ds = deps.get(cur.id) || [];
+      if (!ds.length) { break; }
+      cur = byId.get(ds.reduce((best, id) => (longest.get(id) || 0) > (longest.get(best) || 0) ? id : best, ds[0]));
+    }
+  }
+  const maxLevel = tasks.length ? Math.max.apply(null, tasks.map(t => level.get(t.id) || 0)) : 0;
+  const edgeCount = tasks.reduce((n, task) => n + (deps.get(task.id) || []).length, 0);
+  return {byId, deps, level, longest, critical, maxLevel, edgeCount};
+}
+
+function renderSequence(tasks, allTasks, graph) {
+  const board = $("sequence-board");
+  const edges = $("sequence-edges");
+  const note = $("sequence-note");
+  if (!board || !edges) { return; }
+  board.innerHTML = "";
+  edges.innerHTML = "";
+  if (note) {
+    if (!tasks.length) {
+      note.textContent = allTasks.length ? ("已隐藏 " + allTasks.length + " 条历史 · 当前无活跃任务") : "暂无任务";
+    } else if (!graph.edgeCount) {
+      note.textContent = "依赖未记录 · 全部按并行展示";
+    } else {
+      note.textContent = "按 depends_on 推 · 同级可并行 · 橙色为关键路径";
+    }
+  }
+  if (!tasks.length) {
+    board.style.gridTemplateColumns = "1fr";
+    board.innerHTML = '<div class="seq-empty">没有可排的任务</div>';
+    return;
+  }
+  const lanes = Array.from(new Set(tasks.map(t => String(t.agent || "未分配"))));
+  const cols = Math.max(1, graph.maxLevel + 1);
+  board.style.gridTemplateColumns = "86px repeat(" + cols + ", minmax(155px, 240px))";
+  const head = document.createElement("div");
+  head.className = "seq-head"; head.textContent = "AGENT / STEP";
+  board.appendChild(head);
+  for (let i = 0; i < cols; i++) {
+    const cell = document.createElement("div");
+    cell.className = "seq-head"; cell.textContent = "STEP " + String(i + 1).padStart(2, "0");
+    board.appendChild(cell);
+  }
+  lanes.forEach(function (lane) {
+    const label = document.createElement("div");
+    label.className = "seq-lane";
+    label.innerHTML = '<i></i>' + esc(lane);
+    board.appendChild(label);
+    const byLevel = new Map();
+    tasks.filter(t => String(t.agent || "未分配") === lane).forEach(function (task) {
+      const key = graph.level.get(task.id) || 0;
+      if (!byLevel.has(key)) { byLevel.set(key, []); }
+      byLevel.get(key).push(task);
+    });
+    for (let level = 0; level < cols; level++) {
+      const cell = document.createElement("div");
+      cell.className = "seq-cell";
+      (byLevel.get(level) || []).forEach(function (task) {
+        const card = document.createElement("div");
+        card.dataset.taskId = task.id;
+        const waiting = (task.depends_on || []).length > 0 && task.status === "waiting_dependency";
+        card.className = "seq-card is-" + String(task.status || "todo") + (waiting ? " is-waiting" : "") + (graph.critical.has(task.id) ? " is-critical" : "");
+        card.innerHTML = '<span class="seq-step">L' + (level + 1) + '</span>'
+          + "<b>" + esc(task.title || task.id) + "</b>"
+          + "<em>" + esc(task.status || "todo") + (task.agent ? " · " + esc(task.agent) : "") + "</em>";
+        card.addEventListener("click", function () { openTaskDrawer(task.id); });
+        cell.appendChild(card);
+      });
+      board.appendChild(cell);
+    }
+  });
+  requestAnimationFrame(function () {
+    const scroll = board.closest(".sequence-scroll");
+    if (!scroll) { return; }
+    const boardRect = board.getBoundingClientRect();
+    const scrollRect = scroll.getBoundingClientRect();
+    edges.style.left = (boardRect.left - scrollRect.left + scroll.scrollLeft) + "px";
+    edges.style.top = (boardRect.top - scrollRect.top + scroll.scrollTop) + "px";
+    edges.style.width = board.scrollWidth + "px";
+    edges.style.height = board.scrollHeight + "px";
+    const defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
+    defs.innerHTML = '<marker id="seq-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="#6f8fa2"/></marker>';
+    edges.appendChild(defs);
+    tasks.forEach(function (task) {
+      const to = board.querySelector('[data-task-id="' + task.id + '"]');
+      if (!to) { return; }
+      (task.depends_on || []).forEach(function (depId) {
+        const from = board.querySelector('[data-task-id="' + depId + '"]');
+        if (!from) { return; }
+        const a = from.getBoundingClientRect(), b = to.getBoundingClientRect();
+        const x1 = a.left - boardRect.left + a.width / 2;
+        const y1 = a.top - boardRect.top + a.height / 2;
+        const x2 = b.left - boardRect.left + b.width / 2;
+        const y2 = b.top - boardRect.top + b.height / 2;
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        const mid = (x1 + x2) / 2;
+        path.setAttribute("d", "M" + x1 + "," + y1 + " C" + mid + "," + y1 + " " + mid + "," + y2 + " " + x2 + "," + y2);
+        path.setAttribute("fill", "none");
+        path.setAttribute("stroke", graph.critical.has(task.id) ? "#b7793f" : "#466a7c");
+        path.setAttribute("stroke-width", "1");
+        path.setAttribute("stroke-opacity", "0.8");
+        path.setAttribute("marker-end", "url(#seq-arrow)");
+        edges.appendChild(path);
+      });
+    });
+  });
+}
+
 async function loadTheater() {
   if (theaterState) { return; }
   const host = $("theater-canvas");
@@ -3369,6 +3551,12 @@ async function loadTheater() {
       empty.textContent = hidden > 0 ? ("当前没有活跃任务 · 已隐藏 " + hidden + " 条历史") : "当前没有任务";
     }
   }
+  const graph = theaterGraph(tasks);
+  const orderNote = $("theater-order");
+  if (orderNote) {
+    orderNote.textContent = graph.edgeCount ? "内圈先 · 外圈后 · 同级并行" : "依赖未记录 · 全部并行";
+  }
+  renderSequence(tasks, allTasks, graph);
   if (!window.THREE || !host) {
     fallback.hidden = false;
     fallback.innerHTML = "<b>当前浏览器没有 WebGL/Three.js。</b><br>任务列表仍可在「任务」页查看。";
@@ -3456,7 +3644,7 @@ async function loadTheater() {
     const centerHalo = halo(0xffb454, 2.4, 0.42);
     centerGroup.add(centerHalo);
     group.add(centerGroup);
-    addLabel(centerGroup, "班底", "is-agent is-hot", -24);
+    addLabel(centerGroup, "班底", "is-agent is-hot", -28);
 
     // Agent 环
     const agentPositions = new Map();
@@ -3494,10 +3682,11 @@ async function loadTheater() {
     const taskPositions = new Map();
     tasks.forEach(function (task, i) {
       const angle = (i / Math.max(1, tasks.length)) * Math.PI * 2 + 0.4;
-      const radius = 8.4 + (i % 3) * 0.7;
+      const step = graph.level.get(task.id) || 0;
+      const radius = 7.2 + step * 1.55 + (i % 2) * 0.35;
       taskPositions.set(task.id, new THREE.Vector3(
         Math.cos(angle) * radius,
-        0.95 + (i % 3) * 0.55,
+        0.85 + (i % 3) * 0.45 + step * 0.18,
         Math.sin(angle) * radius
       ));
     });
@@ -3525,6 +3714,7 @@ async function loadTheater() {
       }
       let title = String(task.title || task.id).replace(/^run /, "");
       if (title.length > 15) { title = title.slice(0, 13) + "…"; }
+      title = "L" + ((graph.level.get(task.id) || 0) + 1) + "  " + title;
       addLabel(core, title, active ? "is-hot" : "is-dim", 16);
       const parentPos = task.parent_id && taskPositions.get(task.parent_id);
       const from = parentPos ? parentPos.clone() : new THREE.Vector3(0, 0.5, 0);
@@ -3536,6 +3726,18 @@ async function loadTheater() {
         new THREE.LineBasicMaterial({color: color, transparent: true, opacity: parentPos ? 0.34 : 0.14, blending: THREE.AdditiveBlending, depthWrite: false})
       );
       group.add(edge);
+      (task.depends_on || []).forEach(function (depId) {
+        const depPos = taskPositions.get(depId);
+        if (!depPos) { return; }
+        const depMid = depPos.clone().add(pos).multiplyScalar(0.5);
+        depMid.y += 0.55;
+        const depCurve = new THREE.QuadraticBezierCurve3(depPos.clone(), depMid, pos.clone());
+        const depLine = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints(depCurve.getPoints(18)),
+          new THREE.LineBasicMaterial({color: 0x6fa9b8, transparent: true, opacity: 0.5, blending: THREE.AdditiveBlending, depthWrite: false})
+        );
+        group.add(depLine);
+      });
     });
 
     // 稀疏星尘

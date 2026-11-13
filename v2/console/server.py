@@ -2321,6 +2321,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 prompt_preview=str(body.get("prompt_preview") or ""),
                 agent=str(body.get("agent") or ""),
                 parent_id=parent_id,
+                depends_on=list(body.get("depends_on") or []),
                 task_type=str(body.get("task_type") or "test"),
                 acceptance=list(body.get("acceptance") or []),
                 boundary=list(body.get("boundary") or []),
