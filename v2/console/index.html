@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="console-build" content="__CONSOLE_BUILD__">
 <title>班底控制台 · 点将台 V2</title>
 <!--
   本地控制台页面（TASK-053 / T16c · Phase 1 只读驾驶舱；TASK-054 / T19a · Phase 2A+2B）
@@ -885,6 +886,7 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
       <span class="brand__sub">点将台 V2 · 本地 · 写操作已加闸</span>
     </div>
     <div class="topbar__spacer"></div>
+    <span class="src-chip" id="build-chip" title="页面构建；与服务端不一致会自动刷新">构建 <b>—</b></span>
     <span class="src-chip">数据源 <b id="src">—</b></span>
     <span class="src-chip" id="token-chip" hidden>写闸 <b>已带 token</b></span>
     <button class="btn" id="btn-auto" aria-pressed="true">自动 15s</button>
@@ -1628,6 +1630,14 @@ async function loadHealth() {
   return { ok: true, data: res.payload };
 }
 
+/* 页面构建标识：由服务端在 index.html 里注入；health.build 与它不一致 ⇒ 自动刷新。 */
+const PAGE_BUILD = (document.querySelector('meta[name="console-build"]') || {}).content || "—";
+
+function syncBuildChip() {
+  const chip = $("build-chip");
+  if (chip) { chip.querySelector("b").textContent = PAGE_BUILD; }
+}
+
 async function loadCockpit() {
   const health = await loadHealth();
   const runsRes = await getJSON("/api/runs?limit=20");
@@ -1640,6 +1650,11 @@ async function loadCockpit() {
     issues.push({ s: "bad", text: "健康接口探不到：" + health.detail });
   } else {
     const h = health.data;
+    if (h.build && PAGE_BUILD !== "—" && h.build !== PAGE_BUILD) {
+      // 服务端已更新 ⇒ 重新拉页面（旧页面不会自己变新）
+      location.reload();
+      return;
+    }
     const m1 = h.m1 || {};
     if (m1.ok === true) {
       stats.push({ k: "M1", v: m1.degraded ? "降级" : "正常", s: m1.degraded ? "warn" : "ok", sub: m1.base_url || "" });
@@ -2247,6 +2262,7 @@ $("token-input").addEventListener("keydown", function (event) {
 });
 
 /* 首屏 */
+syncBuildChip();
 loadToken();
 renderFilters();
 setAuto(true);

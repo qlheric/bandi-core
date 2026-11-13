@@ -208,6 +208,10 @@ BIND_HOST = "127.0.0.1"
 #: 控制台的缺省端口。
 DEFAULT_PORT = 18086
 
+#: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
+#: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
+CONSOLE_BUILD = "2026-11-14-sched-toggle"
+
 #: **禁用端口** —— 这两个是 M1 的（18080 是 M1 的历史默认、18085 是本机实际在用）
 #: ⇒ 控制台占了会直接把 M1 顶掉。
 FORBIDDEN_PORTS: frozenset[int] = frozenset({18080, 18085})
@@ -955,7 +959,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
+        self.send_header("X-Console-Build", CONSOLE_BUILD)
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -1150,7 +1157,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         """返回页面（单文件 HTML）。"""
         path = Path(self.app.index_html)
         try:
-            body = path.read_bytes()
+            body = path.read_bytes().replace(
+                b"__CONSOLE_BUILD__", CONSOLE_BUILD.encode("ascii")
+            )
         except OSError:
             self._send_error(500, f"读不到页面文件：{path}")
             return
@@ -1218,6 +1227,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         响应里带 `cached`（这次是不是复用的缓存）与 `age_s`（缓存有多旧）。
         """
         payload: dict[str, Any] = {
+            "build": CONSOLE_BUILD,
             "m1": self._probe_m1(),
             "brief": read_brief_next_run(self.app.repo_root),
             "approvals": self.app.approvals_summary(),
