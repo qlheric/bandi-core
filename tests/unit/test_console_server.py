@@ -2464,3 +2464,13 @@ def test_agents_endpoints(serve) -> None:
         assert one["runtime"] == "claude-code"
         status3, raw3, _ = fetch(base, "/api/agents/nope")
         assert status3 == 404, raw3
+
+def test_page_has_attention_workbench_shell() -> None:
+    """P0：左侧导航 + 任务抽屉 + 运行卡可点开（不跳页）。"""
+    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    assert 'class="sidenav"' in text
+    assert 'id="drawer"' in text
+    assert 'data-run-id' in text
+    assert 'openRunDrawer' in text
+    assert 'id="nav-approvals"' in text
+    assert 'id="hero-approvals"' in text
