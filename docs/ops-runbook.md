@@ -16,6 +16,7 @@
 | `GET /api/ops/doctor` | git 仓、任务账、合并队列、数据目录可写 |
 | `GET /api/board` | 7 列业务看板 |
 | `GET /api/merge-queue` | 待合并分支 |
+| `GET /api/events` | SSE 状态流（任务/流水变化推送；断线回落 15s 轮询） |
 | `var/console/tasks.jsonl` | 任务事件账（只追加） |
 | `var/console/audit.jsonl` | 写操作审计 |
 
