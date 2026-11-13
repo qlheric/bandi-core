@@ -488,3 +488,33 @@ def test_real_chain_is_wired_correctly(data_dir: Path) -> None:
     store = approvals_mod.context_store_for(data_dir)
     kinds = [row["kind"] for row in store.load("item-1")]
     assert "answer" in kinds and "decided" in kinds
+
+def test_m1_only_approval_by_run_id(data_dir: Path) -> None:
+    """M1-only（本地无卡）：带 run_id 直接 resume M1；第二次按 run_id 幂等。"""
+    calls: list[tuple[str, str]] = []
+
+    class ResumeClient:
+        def resume_run(self, run_id: str, decision: str) -> dict:
+            calls.append((run_id, decision))
+            return {"run_id": run_id, "status": "running" if decision == "approve" else "failed"}
+
+    first = approvals_mod.resolve(
+        0, "approve", data_dir=data_dir, m1_base_url="x",
+        run_id="run_m1_only", client=ResumeClient(),
+    )
+    assert first["already"] is False
+    assert first["prompt_missing"] is True
+    assert first["run_status"] == "running"
+    assert calls == [("run_m1_only", "approve")]
+
+    second = approvals_mod.resolve(
+        0, "deny", data_dir=data_dir, m1_base_url="x",
+        run_id="run_m1_only", client=ResumeClient(),
+    )
+    assert second["already"] is True
+    assert len(calls) == 1
+
+
+def test_m1_only_requires_run_id(data_dir: Path) -> None:
+    with pytest.raises(approvals_mod.ApprovalNotFound):
+        approvals_mod.resolve(0, "approve", data_dir=data_dir, m1_base_url="x", client=FakeM1())

@@ -210,7 +210,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-14-sched-toggle"
+CONSOLE_BUILD = "2026-11-14-m1-approval"
 
 #: **禁用端口** —— 这两个是 M1 的（18080 是 M1 的历史默认、18085 是本机实际在用）
 #: ⇒ 控制台占了会直接把 M1 顶掉。

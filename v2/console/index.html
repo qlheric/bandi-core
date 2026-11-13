@@ -642,6 +642,8 @@ table.grid td.mono { font-family: var(--font-mono); font-size: 13.5px; word-brea
 
 .btn--sm { padding: 4px 10px; font-size: 13px; }
 
+.approval__prompt { margin: 6px 0 8px; padding: 8px 10px; background: #f8fafc; border: 1px solid #e3e7ef; border-radius: 8px; font-size: 14px; max-height: 120px; overflow: auto; white-space: pre-wrap; }
+
 /* ── 派活（Phase 2D）───────────────────────────────────────── */
 
 .dispatch {
@@ -1270,14 +1272,23 @@ async function loadApprovals() {
       const source = item.source === "m1_only" ? "无本地审批卡" : "本地审批卡";
       const wait = (typeof item.age_s === "number") ? Math.round(item.age_s) + " 秒" : "—";
       const title = item.title ? String(item.title) : "（无标题）";
-      const buttons = cardId
+      const canAct = cardId || (item.source === "m1_only" && item.run_id);
+      const runAttr = item.source === "m1_only" && item.run_id
+        ? ' data-run="' + esc(item.run_id) + '"' : "";
+      const buttons = canAct
         ? '<button class="btn btn--ok" data-act="approve" data-card="' + esc(cardId)
-          + '" data-title="' + esc(title) + '">通过</button>'
+          + '"' + runAttr + ' data-title="' + esc(title) + '">通过</button>'
           + '<button class="btn btn--bad" data-act="deny" data-card="' + esc(cardId)
-          + '" data-title="' + esc(title) + '">驳回</button>'
+          + '"' + runAttr + ' data-title="' + esc(title) + '">驳回</button>'
         : '<span class="badge" data-s="idle">没有本地审批卡 —— 不能在这里拍板</span>';
+      const preview = item.prompt_preview
+        ? '<div class="approval__prompt">' + esc(item.prompt_preview) + "</div>"
+        : (item.source === "m1_only"
+          ? '<div class="approval__prompt empty-inline">M1-only：本地没有正文；只能按 run 拍板（放行不跑 worker）</div>'
+          : "");
       return '<div class="approval">'
         + '<div class="approval__title">' + esc(title) + "</div>"
+        + preview
         + '<div class="approval__meta">'
         + "<span>卡号 " + esc(cardId) + "</span>"
         + "<span>run " + esc(item.run_id || "—") + "</span>"
@@ -1299,14 +1310,16 @@ async function loadApprovals() {
 /** 拍板（通过 / 驳回）—— **先 confirm 二次确认**，再发请求。 */
 async function decideApproval(action, btn) {
   const cardId = btn.dataset.card;
+  const runId = btn.dataset.run || "";
   const title = btn.dataset.title || "";
   const word = action === "approve" ? "通过" : "驳回";
-  if (!window.confirm("确定" + word + "这张审批卡？\n\n标题：" + title + "\n卡号：" + cardId)) {
+  if (!window.confirm("确定" + word + "这条审批？\n\n" + title + "\n" + (runId ? "run：" + runId : "卡号：" + cardId))) {
     return;
   }
   btn.disabled = true;
+  const body = runId ? { run_id: runId } : {};
   const res = await postJSON(
-    "/api/approvals/" + encodeURIComponent(cardId) + "/" + action, {}
+    "/api/approvals/" + encodeURIComponent(cardId) + "/" + action, body
   );
   btn.disabled = false;
 

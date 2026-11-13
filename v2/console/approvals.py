@@ -293,6 +293,7 @@ def list_pending(
                 "created_at": str(row.get("created_at") or "") or None,
                 "age_s": _age_s(row.get("created_epoch"), stamp),
                 "prompt_available": bool(prompt.strip()),
+                "prompt_preview": (prompt.strip()[:240] if prompt.strip() else None),
                 "source": SOURCE_LOCAL,
             }
         )
@@ -328,6 +329,7 @@ def list_pending(
                         "created_at": None,
                         "age_s": None,
                         "prompt_available": False,
+                        "prompt_preview": None,
                         "source": SOURCE_M1_ONLY,
                     }
                 )
@@ -496,6 +498,47 @@ def resolve(
         )
 
     rows = read_records(data_dir)
+
+    # ①-M1-only：本地没有卡（card_id=0），只有 M1 的 run_id。
+    #    这种也允许拍板（否则控制台只能看不能动）；正文/worker 一律没有。
+    if int(card_id) == CARD_ID_NONE:
+        if not run_id:
+            raise ApprovalNotFound("M1-only 审批必须带 run_id")
+        for row in _decided_rows(rows):
+            if _card_of(row) == CARD_ID_NONE and str(row.get("run_id") or "") == str(run_id):
+                return {
+                    "decision": decision,
+                    "run_status": None,
+                    "worker_summary": None,
+                    "prompt_missing": True,
+                    "already": True,
+                }
+        if client is None:
+            from v2.bridge.client import M1Client
+
+            client = M1Client(m1_base_url, stub=False)
+        # M1-only **没有本地双库/卡号**（card 契约 minimum=1）⇒ 只调 M1 resume，
+        # 不碰 ContextStore；否则 append_answer(card=0) 会触契约错误。
+        snapshot = client.resume_run(str(run_id), decision)
+        run_status = snapshot.get("status") if isinstance(snapshot, Mapping) else None
+        _append_decided(
+            data_dir,
+            {
+                "kind": KIND_DECIDED,
+                "card_id": CARD_ID_NONE,
+                "item_id": "",
+                "run_id": str(run_id),
+                "status": DECIDED_STATUS[decision],
+                "decided_at": _now_iso(),
+            },
+        )
+        return {
+            "decision": decision,
+            "run_status": run_status,
+            "worker_summary": None,
+            "prompt_missing": True,
+            "already": False,
+        }
 
     # ① 先**定位是哪一条审批**（不许只看卡号 —— 卡号按事项递增），
     #    同时拿到「是不是已经拍过板」。
