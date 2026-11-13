@@ -1,0 +1,43 @@
+"""M1 run → Task 拉取同步测试。"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from v2.console import run_sync, tasks  # noqa: E402
+
+
+def test_active_run_creates_task_and_terminal_updates(tmp_path: Path) -> None:
+    out = run_sync.sync_runs(tmp_path, [{"run_id": "r1", "status": "running"}])
+    assert out["created"] == 1
+    task = next(t for t in tasks.list_tasks(tmp_path)[0] if t["run_id"] == "r1")
+    assert task["source"] == "m1" and task["status"] == "doing"
+
+    out2 = run_sync.sync_runs(tmp_path, [{"run_id": "r1", "status": "succeeded"}])
+    assert out2["created"] == 0
+    task2 = next(t for t in tasks.list_tasks(tmp_path)[0] if t["run_id"] == "r1")
+    assert task2["status"] == "done"
+    # 再拉一次不新增任务、不新增事件（幂等）
+    before = len(task2["events"])
+    run_sync.sync_runs(tmp_path, [{"run_id": "r1", "status": "succeeded"}])
+    task3 = next(t for t in tasks.list_tasks(tmp_path)[0] if t["run_id"] == "r1")
+    assert len(task3["events"]) == before
+
+
+def test_terminal_history_without_task_is_not_created(tmp_path: Path) -> None:
+    out = run_sync.sync_runs(tmp_path, [{"run_id": "old", "status": "failed"}])
+    assert out["created"] == 0
+    assert tasks.list_tasks(tmp_path)[0] == []
+
+
+def test_existing_task_is_updated_not_duplicated(tmp_path: Path) -> None:
+    made = tasks.create_task(tmp_path, title="飞书任务", source="feishu", run_id="r9")
+    task_id = made["task"]["id"]
+    run_sync.sync_runs(tmp_path, [{"run_id": "r9", "status": "waiting_approval"}])
+    items = tasks.list_tasks(tmp_path)[0]
+    assert len(items) == 1 and items[0]["id"] == task_id
+    assert items[0]["status"] == "human"

@@ -71,7 +71,7 @@ _EVENT_STATUS = {
     EVENT_FAILED: STATUS_BLOCKED,
 }
 
-SOURCES = ("feishu", "console", "cron", "github", "manual")
+SOURCES = ("feishu", "console", "cron", "github", "manual", "m1")
 
 
 class TaskError(RuntimeError):

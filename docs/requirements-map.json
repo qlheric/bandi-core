@@ -242,6 +242,28 @@
       "testIds": [
         "test_dispatch_syncs_task_ledger"
       ]
+    },
+    {
+      "id": "R-RUN-TASK",
+      "text": "M1 run 拉取同步任务账：活动 run 无任务则建（source=m1），已有任务按状态回写；同 run 同状态幂等；历史终态不追建",
+      "refs": [
+        {
+          "file": "v2/console/run_sync.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/tasks.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_active_run_creates_task_and_terminal_updates",
+        "test_terminal_history_without_task_is_not_created"
+      ]
     }
   ]
 }

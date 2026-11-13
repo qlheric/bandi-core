@@ -186,6 +186,7 @@ from v2.console import jobs as jobs_mod
 from v2.console import registry as registry_mod
 from v2.console import router as router_mod
 from v2.console import schedules as schedules_mod
+from v2.console import run_sync as run_sync_mod
 from v2.console import tasks as tasks_mod
 from v2.domain.tz import ZoneUnavailable, zone
 from v2.touch import rotation
@@ -220,7 +221,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-14-job-sync"
+CONSOLE_BUILD = "2026-11-14-run-sync"
 
 #: **禁用端口** —— 这两个是 M1 的（18080 是 M1 的历史默认、18085 是本机实际在用）
 #: ⇒ 控制台占了会直接把 M1 顶掉。
@@ -2158,6 +2159,13 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             errors.extend(a_errors)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"取待审批失败：{type(exc).__name__}: {exc}")
+
+        # M1 run → Task 拉取同步（幂等；活动 run 无任务才建，历史终态不追建）。
+        try:
+            sync = run_sync_mod.sync_runs(Path(self.app.data_dir), runs)
+            errors.extend(sync.get("errors") or [])
+        except Exception as exc:  # noqa: BLE001 - 同步坏不阻塞看板
+            errors.append(f"同步 M1 run 到任务账失败：{type(exc).__name__}: {exc}")
 
         tasks: list[dict[str, Any]] = []
         try:
