@@ -323,3 +323,11 @@
 - 验证：console 113 tests 绿；八步门 changed 绿；截图 `var/console-final.png`、`var/console-agents2.png`。
 - 未做（下一刀）：任务列表独立页、审批抽屉化、全局搜索/⌘K、移动端细化；P1 任务内核/适配器未动。
 
+
+**P1 第一版 · 业务看板（V2 `6092a4b`）**
+- `GET /api/board`：job/run/审批三源聚合为五列：待开始 / 进行中 / 等我拍板 / 已完成 / 异常。
+- 同 run 有审批时只留审批卡（去重）；来源坏掉进 errors，不 500、不假成功。
+- 前端「任务」页：列计数、卡片状态/执行器/时间/下一步；job/run 点开原详情抽屉；审批卡跳驾驶舱并高亮。
+- 验证：`tests/unit/test_console_board.py` + endpoint；console 113 tests 绿、八步门绿；截图 `var/console-board.png`。
+- 仍是“聚合视图”，**不是统一 Task 账本**：P1 下一步把 Feishu/cron/GitHub 入口落成同一 Task/Event 记录。
+
