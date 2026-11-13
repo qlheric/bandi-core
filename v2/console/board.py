@@ -113,7 +113,7 @@ def _run_card(run: Mapping[str, Any]) -> dict[str, Any]:
         "detail_id": run_id,
         "lane": _RUN_LANES.get(status, LANE_BLOCKED),
         "status": status,
-        "title": "run " + _short(run_id, 20),
+        "title": str(run.get("title") or ("run " + _short(run_id, 20))),
         "subtitle": "M1 账本",
         "agent": "M1",
         "created_at": _text(run.get("ts")),

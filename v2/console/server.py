@@ -200,6 +200,7 @@ from v2.console import ops as ops_mod
 from v2.console import registry as registry_mod
 from v2.console import router as router_mod
 from v2.console import schedules as schedules_mod
+from v2.console import run_labels as run_labels_mod
 from v2.console import run_sync as run_sync_mod
 from v2.console import tasks as tasks_mod
 from v2.console import worktrees as worktrees_mod
@@ -236,7 +237,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-14-board-merge"
+CONSOLE_BUILD = "2026-11-14-war-room"
 
 #: **禁用端口** —— 这两个是 M1 的（18080 是 M1 的历史默认、18085 是本机实际在用）
 #: ⇒ 控制台占了会直接把 M1 顶掉。
@@ -1179,6 +1180,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if parts == ["index.html"]:
                 self._serve_index()
                 return
+            if parts == ["vendor", "three.min.js"]:
+                self._serve_three()
+                return
             if parts[:1] == ["api"]:
                 self._serve_api(parts[1:], urllib.parse.parse_qs(parsed.query))
                 return
@@ -1325,6 +1329,16 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         return False
 
     # ── 各路由的具体行为 ──────────────────────────────────────────
+
+    def _serve_three(self) -> None:
+        """本地 Three.js（**不引 CDN**；作战室 3D 用）。"""
+        path = Path(__file__).resolve().parent / "vendor" / "three.min.js"
+        try:
+            body = path.read_bytes()
+        except OSError:
+            self._send_error(404, "本地 Three.js 未安装")
+            return
+        self._send(200, body, "application/javascript; charset=utf-8")
 
     def _serve_index(self) -> None:
         """返回页面（单文件 HTML）。"""
@@ -1497,9 +1511,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             m1_error = f"{type(exc).__name__}: {exc}"
 
         if listed is not None:
-            runs = [
-                summarize_snapshot(item) for item in listed if isinstance(item, Mapping)
-            ]
+            runs = []
+            for item in listed:
+                if not isinstance(item, Mapping):
+                    continue
+                summary = summarize_snapshot(item)
+                title = run_labels_mod.title_for(item)
+                if title:
+                    summary["title"] = title
+                runs.append(summary)
             self._send_json(
                 200,
                 {

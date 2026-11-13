@@ -482,6 +482,27 @@
         "test_doctor_reports_checks",
         "test_metrics_and_doctor_endpoints"
       ]
+    },
+    {
+      "id": "R-WAR",
+      "text": "作战室 3D：本地 Three.js、Agent/Task 空间图、拖动/缩放/点击任务、玻璃 HUD、WebGL 降级",
+      "refs": [
+        {
+          "file": "v2/console/index.html",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/vendor/three.min.js",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_theater_assets_are_local"
+      ]
     }
   ]
 }

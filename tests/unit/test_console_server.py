@@ -2737,3 +2737,14 @@ def test_metrics_and_doctor_endpoints(serve, tmp_path: Path) -> None:
         status, raw, report = fetch(base, "/api/ops/doctor")
         assert status == 200, raw
         assert "checks" in report
+
+
+def test_theater_assets_are_local(serve) -> None:
+    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    assert "data-tab=\"theater\"" in text
+    assert "/vendor/three.min.js" in text
+    assert "theater-canvas" in text
+    with serve(FakeM1()) as base:
+        status, raw, _ = fetch(base, "/vendor/three.min.js")
+        assert status == 200
+        assert len(raw) > 1000

@@ -78,7 +78,7 @@ def sync_runs(
                     continue
                 made = tasks_mod.create_task(
                     data_dir,
-                    title="run " + _short(run_id),
+                    title=str(run.get("title") or ("run " + _short(run_id))),
                     source="m1",
                     run_id=run_id,
                     idempotency_key="run:" + run_id,
