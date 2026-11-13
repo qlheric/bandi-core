@@ -53,6 +53,23 @@
 - 3D 任务按层放内→外圈，标签带 `L1/L2`，只做**粗略先后**，精确顺序看流水线；
 - 建任务表单可选依赖任务 ID；`delegate` 也接受 `depends_on`，后端校验引用存在/去重/不能自依赖。
 
+## Agent 招牌 3D 形体（v3.1）
+
+不再共用八面体；每个 Agent 用自己的品牌符号做程序化 3D，颜色取品牌主色，标签同色：
+
+| Agent | 形体 | 依据 |
+|---|---|---|
+| Claude Code | 8 芒星 / 放射星形 | Anthropic Claude 的星芒标记 |
+| Cursor Agent | 等距立方体线框 | Cursor 的立体方块标 |
+| OpenCode | 方框 + `>_` | [OpenCode 品牌](https://opencode.ai/brand) 的方框字形 |
+| Codex CLI | 六瓣环花 | OpenAI 花结的抽象 |
+| Kimi Code | K 字挤出 | [Kimi 品牌](https://www.kimi.com/en/resources/kimi-brand) 的 K |
+| MiniMax Code | M 字挤出 | [MiniMax 品牌](https://www.minimax.io/brand-vi) 的 M |
+| Hermes | 翼杖 / 双翼 | Hermes 信使意象 |
+| DSH（脑） | 鲸侧影 | DeepSeek 鲸 |
+
+边界：这是**品牌符号的抽象 3D 化**，不是官方 Logo 像素复制；不冒充商标持有方。每个模型带品牌色基环、光晕、慢速自转和数据驱动的轻微浮动。
+
 ## 还没做
 
 - 力导向布局（当前是分层环 + 依赖曲线；节点多了会重叠）。
@@ -60,4 +77,5 @@
 - 选中节点的侧栏（现在点击直接开任务抽屉）。
 - SSE 实时状态流（仍是 15s 轮询）。
 - 移动端/触控的轨道手势。
+- Agent 模型的品牌资产化（目前是程序化几何；后续可接官方 SVG 做浮雕，但需先过商标口径）。
 - 真正的每 Agent 负载/队列深度可视化（需要后端聚合）。

@@ -3704,32 +3704,173 @@ async function loadTheater() {
     group.add(centerGroup);
     addLabel(centerGroup, "班底", "is-agent is-hot", -28);
 
-    // Agent 环
+    // Agent 环：每个 Agent 用自己的招牌形体，不再共用八面体
     const agentPositions = new Map();
+    const agentTotems = [];
+    const AGENT_BRANDS = {
+      "claude-code": {color: 0xe08a63, shape: "claude"},
+      "cursor-agent": {color: 0xe7e7e2, shape: "cursor"},
+      "opencode": {color: 0xf0f0ea, shape: "opencode"},
+      "codex-cli": {color: 0xffffff, shape: "codex"},
+      "kimi-code": {color: 0x6f8cff, shape: "kimi"},
+      "dsh": {color: 0x6f8cff, shape: "deepseek"},
+      "hermes": {color: 0xd8b46a, shape: "hermes"},
+      "minimax-code": {color: 0xff5a5f, shape: "minimax"},
+    };
+
+    function polyShape(points) {
+      const shape = new THREE.Shape();
+      shape.moveTo(points[0][0], points[0][1]);
+      points.slice(1).forEach(p => shape.lineTo(p[0], p[1]));
+      shape.closePath();
+      return shape;
+    }
+    function starShape(rays, outer, inner) {
+      const shape = new THREE.Shape();
+      for (let i = 0; i < rays * 2; i++) {
+        const a = (i / (rays * 2)) * Math.PI * 2 - Math.PI / 2;
+        const r = i % 2 ? inner : outer;
+        const x = Math.cos(a) * r, y = Math.sin(a) * r;
+        if (i === 0) { shape.moveTo(x, y); } else { shape.lineTo(x, y); }
+      }
+      shape.closePath();
+      return shape;
+    }
+    function extruded(shape, color, depth, bevel) {
+      const geo = new THREE.ExtrudeGeometry(shape, {
+        depth: depth || 0.08, bevelEnabled: true, bevelSize: bevel || 0.012,
+        bevelThickness: bevel || 0.012, bevelSegments: 1, curveSegments: 12,
+      });
+      geo.center();
+      return new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
+        color, emissive: color, emissiveIntensity: 0.16, metalness: 0.32, roughness: 0.38,
+      }));
+    }
+    function brandCore(shapeName, color) {
+      if (shapeName === "claude") {
+        const star = extruded(starShape(8, 0.42, 0.13), color, 0.10, 0.014);
+        star.rotation.z = 0.2; return star;
+      }
+      if (shapeName === "cursor") {
+        const g = new THREE.Group();
+        const cube = new THREE.Mesh(
+          new THREE.BoxGeometry(0.38, 0.38, 0.38),
+          new THREE.MeshStandardMaterial({color: color, transparent: true, opacity: 0.14, metalness: 0.6, roughness: 0.22})
+        );
+        g.add(cube);
+        const edges = new THREE.LineSegments(
+          new THREE.EdgesGeometry(cube.geometry),
+          new THREE.LineBasicMaterial({color: color, transparent: true, opacity: 0.95})
+        );
+        g.add(edges); return g;
+      }
+      if (shapeName === "opencode") {
+        const g = new THREE.Group();
+        const mat = new THREE.MeshStandardMaterial({color: color, emissive: color, emissiveIntensity: 0.16, metalness: 0.35, roughness: 0.35});
+        [[0, 0.24, 0.56, 0.055], [0, -0.24, 0.56, 0.055], [-0.25, 0, 0.055, 0.48], [0.25, 0, 0.055, 0.48]].forEach(function (b) {
+          const bar = new THREE.Mesh(new THREE.BoxGeometry(b[2], b[3], 0.07), mat);
+          bar.position.set(b[0], b[1], 0); g.add(bar);
+        });
+        const chevron1 = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.045, 0.06), mat);
+        chevron1.position.set(-0.05, 0.03, 0.06); chevron1.rotation.z = -0.75; g.add(chevron1);
+        const chevron2 = chevron1.clone(); chevron2.rotation.z = 0.75; chevron2.position.set(0.05, 0.03, 0.06); g.add(chevron2);
+        const underscore = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.04, 0.06), mat);
+        underscore.position.set(0.03, -0.12, 0.06); g.add(underscore);
+        return g;
+      }
+      if (shapeName === "codex") {
+        const g = new THREE.Group();
+        const mat = new THREE.MeshBasicMaterial({color: color, transparent: true, opacity: 0.88});
+        for (let i = 0; i < 6; i++) {
+          const ring = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.028, 8, 48), mat);
+          ring.scale.set(1, 0.52, 1);
+          ring.rotation.z = i * Math.PI / 3;
+          ring.rotation.x = 0.40 + i * 0.06;
+          g.add(ring);
+        }
+        const core = new THREE.Mesh(new THREE.SphereGeometry(0.055, 12, 12), mat);
+        g.add(core);
+        return g;
+      }
+      if (shapeName === "kimi") {
+        return extruded(polyShape([
+          [-0.30, -0.46], [-0.30, 0.46], [-0.16, 0.46], [-0.16, 0.10],
+          [0.10, 0.46], [0.30, 0.46], [-0.02, 0.02], [0.30, -0.46],
+          [0.10, -0.46], [-0.16, -0.14], [-0.16, -0.46],
+        ]), color, 0.09, 0.012);
+      }
+      if (shapeName === "minimax") {
+        return extruded(polyShape([
+          [-0.44, -0.42], [-0.44, 0.42], [-0.27, 0.42], [0.00, 0.02],
+          [0.27, 0.42], [0.44, 0.42], [0.44, -0.42], [0.28, -0.42],
+          [0.28, 0.04], [0.00, -0.34], [-0.28, 0.04], [-0.28, -0.42],
+        ]), color, 0.09, 0.012);
+      }
+      if (shapeName === "hermes") {
+        const g = new THREE.Group();
+        const gold = new THREE.MeshStandardMaterial({color: color, emissive: color, emissiveIntensity: 0.18, metalness: 0.55, roughness: 0.3});
+        const staff = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.78, 10), gold);
+        g.add(staff);
+        const wingShape = polyShape([[0, 0], [0.30, 0.14], [0.24, 0.02], [0.34, -0.06], [0.05, -0.06]]);
+        const wingL = extruded(wingShape, color, 0.045, 0.008); wingL.position.set(-0.04, 0.18, 0); wingL.rotation.z = 0.1; g.add(wingL);
+        const wingR = extruded(wingShape, color, 0.045, 0.008); wingR.position.set(0.04, 0.18, 0); wingR.rotation.z = Math.PI; g.add(wingR);
+        const orb = new THREE.Mesh(new THREE.SphereGeometry(0.065, 14, 14), gold);
+        orb.position.set(0, 0.40, 0); g.add(orb);
+        return g;
+      }
+      // DeepSeek 鲸：侧影挤出，比球体更像“招牌”
+      const g = new THREE.Group();
+      const whaleShape = polyShape([
+        [-0.46, 0.02], [-0.34, 0.18], [-0.12, 0.24], [0.10, 0.20],
+        [0.27, 0.11], [0.40, 0.20], [0.35, 0.02], [0.44, -0.09],
+        [0.20, -0.19], [-0.03, -0.21], [-0.27, -0.14], [-0.43, -0.06],
+      ]);
+      const whale = extruded(whaleShape, color, 0.12, 0.015);
+      g.add(whale);
+      const eye = new THREE.Mesh(new THREE.SphereGeometry(0.022, 8, 8), new THREE.MeshBasicMaterial({color: 0xffffff}));
+      eye.position.set(-0.24, 0.08, 0.075); g.add(eye);
+      const fin = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.16, 3), new THREE.MeshBasicMaterial({color: color}));
+      fin.rotation.z = -0.7; fin.position.set(-0.06, -0.16, 0.04); g.add(fin);
+      return g;
+    }
+
     agents.forEach(function (agent, i) {
       const angle = (i / Math.max(1, agents.length)) * Math.PI * 2 - Math.PI / 2;
       const radius = 5.25;
       const x = Math.cos(angle) * radius, z = Math.sin(angle) * radius;
       const y = 1.25 + (i % 2) * 0.22;
       agentPositions.set(agent.id, new THREE.Vector3(x, y, z));
-      const color = agent.verified ? 0x6fe3e0 : 0xffb454;
-      const cage = new THREE.Mesh(
-        new THREE.OctahedronGeometry(0.34, 0),
-        new THREE.MeshBasicMaterial({color: color, wireframe: true, transparent: true, opacity: 0.85})
+      const brand = AGENT_BRANDS[agent.id] || {color: 0x9fb3c4, shape: "codex"};
+      const color = brand.color;
+      const holder = new THREE.Group();
+      holder.position.set(x, y, z);
+      const core = brandCore(brand.shape, color);
+      const coreScale = {claude: 0.92, cursor: 0.95, opencode: 0.92, codex: 0.86, kimi: 0.88, deepseek: 1.10, hermes: 1.02, minimax: 0.72}[brand.shape] || 1;
+      core.scale.setScalar(coreScale);
+      core.userData = {kind: "agent", id: agent.id, name: agent.name || agent.id};
+      holder.add(core);
+      const base = new THREE.Mesh(
+        new THREE.TorusGeometry(0.48, 0.012, 6, 48),
+        new THREE.MeshBasicMaterial({color: color, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false})
       );
-      cage.position.set(x, y, z);
-      cage.userData = {kind: "agent", id: agent.id, name: agent.name || agent.id};
-      group.add(cage); clickable.push(cage);
-      const inner = new THREE.Mesh(
-        new THREE.SphereGeometry(0.08, 12, 12),
-        new THREE.MeshBasicMaterial({color: color})
+      base.rotation.x = Math.PI / 2; base.position.y = -0.38; holder.add(base);
+      const glow = halo(color, 1.9, 0.24); holder.add(glow);
+      const hit = new THREE.Mesh(
+        new THREE.SphereGeometry(0.52, 10, 10),
+        new THREE.MeshBasicMaterial({transparent: true, opacity: 0, depthWrite: false})
       );
-      inner.position.copy(cage.position); group.add(inner);
-      const glow = halo(color, 1.7, 0.26);
-      glow.position.copy(cage.position); group.add(glow);
-      addLabel(cage, agent.name || agent.id, "is-agent", -15);
+      hit.userData = {kind: "agent", id: agent.id, name: agent.name || agent.id};
+      holder.add(hit); clickable.push(hit);
+      group.add(holder);
+      agentTotems.push({group: holder, core: core, base: base, phase: i * 0.7, y: y});
+      const agentLabel = addLabel(holder, agent.name || agent.id, "is-agent", -26);
+      if (agentLabel) {
+        const hex = "#" + color.toString(16).padStart(6, "0");
+        agentLabel.style.color = hex;
+        agentLabel.style.borderLeftColor = hex;
+      }
       const edge = new THREE.Line(
-        new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0.5, 0), cage.position.clone()]),
+        new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0.5, 0), new THREE.Vector3(x, y, z)]),
         new THREE.LineBasicMaterial({color: 0x2f6672, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false})
       );
       group.add(edge);
@@ -3907,6 +4048,12 @@ async function loadTheater() {
       theaterState.raf = requestAnimationFrame(animate);
       const elapsed = clock.getElapsedTime();
       if (!reduceMotion && !dragging && pulses.length) { group.rotation.y += 0.00055; }
+      agentTotems.forEach(function (item, i) {
+        if (!reduceMotion) {
+          item.core.rotation.y += 0.002 + i * 0.00012;
+          item.group.position.y = item.y + Math.sin(elapsed * 0.7 + item.phase) * 0.025;
+        }
+      });
       pulses.forEach(function (pulse) {
         const wave = 0.5 + Math.sin(elapsed * 1.7 + pulse.phase) * 0.5;
         pulse.halo.material.opacity = 0.3 + wave * 0.22;

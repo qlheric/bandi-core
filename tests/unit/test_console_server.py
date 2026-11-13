@@ -2747,6 +2747,7 @@ def test_theater_assets_are_local(serve) -> None:
     assert "theater-scope" in text and "theater-labels" in text
     assert "sequence-board" in text and "sequence-edges" in text
     assert "task-depends" in text
+    assert "AGENT_BRANDS" in text and "brandCore" in text
     with serve(FakeM1()) as base:
         status, raw, _ = fetch(base, "/vendor/three.min.js")
         assert status == 200
