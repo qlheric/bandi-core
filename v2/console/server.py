@@ -37,6 +37,7 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/agents` | **Agent Hub 注册表**（AgentCard：运行时/能力/模型/权限/是否亲验） |
 | `GET /api/agents/{id}` | 单个 AgentCard；未知 ⇒ 404 |
 | `GET /api/agents/{id}/probe` | Agent CLI 只读探活（版本/可用性） |
+| `GET /api/capabilities` | 能力包目录（只读；白名单技能根发现） |
 | `GET /api/merge-queue` | 合并队列（只读） |
 | `POST /api/merge-queue/merge` | 合并队头一条（token 闸 + 审计；冲突返回 409） |
 | `GET /api/schedules` | DSH 内置调度 + cron 任务（**只读**） |
@@ -184,6 +185,7 @@ from v2.console import agenthub as agenthub_mod
 from v2.console import agent_adapters as agent_adapters_mod
 from v2.console import approvals as approvals_mod
 from v2.console import board as board_mod
+from v2.console import capabilities as capabilities_mod
 from v2.console import auth as auth_mod
 from v2.console import artifacts as artifacts_mod
 from v2.console import executors as executors_mod
@@ -955,6 +957,24 @@ class ConsoleApp:
             raise RuntimeError("job 没有 job_id，无法准备 worktree")
         manager = worktrees_mod.WorktreeManager(Path(self.repo_root), Path(self.data_dir))
         made = manager.create("job_" + job_id)
+        caps = list(job.get("capabilities") or [])
+        if caps:
+            executor = str(job.get("executor") or "")
+            agent_id = "dsh"
+            if executor.startswith("agent:"):
+                agent_id = executor.split(":", 1)[1] or "agent"
+            elif executor.startswith("claude:"):
+                agent_id = "claude-code"
+            elif executor.startswith("kimi:"):
+                agent_id = "kimi-code"
+            try:
+                capabilities_mod.mount(Path(made["path"]), caps, agent=agent_id)
+            except Exception:
+                try:
+                    manager.remove("job_" + job_id, delete_branch=False)
+                except Exception as cleanup_exc:  # noqa: BLE001
+                    print(f"回收 worktree 失败（{job_id}）：{cleanup_exc}")
+                raise
         lease_name = "repo:" + (Path(self.repo_root).name or "workspace")
         owner = "job:" + job_id
         try:
@@ -1372,6 +1392,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         if len(parts) == 2 and parts[0] == "tasks":
             self._serve_task_detail(urllib.parse.unquote(parts[1]))
+            return
+        if parts == ["capabilities"]:
+            self._serve_capabilities()
             return
         if parts == ["merge-queue"]:
             self._serve_merge_queue()
@@ -2088,7 +2111,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 prompt,
                 executor or None,
                 kind=kind or None,
-                fields={"audit_id": entry_id},
+                fields={
+                    "audit_id": entry_id,
+                    "capabilities": list(body.get("capabilities") or []),
+                },
             )
         except jobs_mod.JobQueueFull as exc:
             # **队列满** ⇒ 429（**拒绝，不是静默丢** —— 老大看得见、也改得了）。
@@ -2379,6 +2405,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             print(f"父任务依赖同步失败（child={task_id}）：{type(exc).__name__}: {exc}")
         self._send_json(200, {"task": task, "audit_id": entry_id})
+
+    def _serve_capabilities(self) -> None:
+        """`GET /api/capabilities` —— 能力包目录（只读）。"""
+        try:
+            items = capabilities_mod.list_packs()
+        except Exception as exc:  # noqa: BLE001
+            self._send_coded_error(500, "io_error", f"读能力包失败：{type(exc).__name__}: {exc}")
+            return
+        self._send_json(200, {"items": items, "count": len(items)})
 
     def _serve_merge_queue(self) -> None:
         """`GET /api/merge-queue` —— 合并队列（只读）。"""

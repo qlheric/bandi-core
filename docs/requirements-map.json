@@ -435,6 +435,25 @@
         "test_merge_queue_endpoints",
         "test_page_has_merge_and_verify_controls"
       ]
+    },
+    {
+      "id": "R-CAP",
+      "text": "Capability Packs：白名单技能发现、清单/哈希、工作区装配到 harness 技能目录、dispatch capabilities、只读 API",
+      "refs": [
+        {
+          "file": "v2/console/capabilities.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_discover_and_mount",
+        "test_unknown_and_unsafe_ids",
+        "test_capabilities_endpoint"
+      ]
     }
   ]
 }

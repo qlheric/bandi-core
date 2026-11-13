@@ -2721,3 +2721,10 @@ def test_page_has_merge_and_verify_controls() -> None:
     assert "merge-note" in text and "btn-merge-next" in text
     assert 'data-task-event="verified"' in text
     assert 'data-task-event="signed"' in text
+
+def test_capabilities_endpoint(serve) -> None:
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(base, "/api/capabilities")
+        assert status == 200, raw
+        assert payload["count"] == len(payload["items"])
+        assert all("id" in item and "hash" in item for item in payload["items"][:5])
