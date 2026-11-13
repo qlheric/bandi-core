@@ -177,6 +177,28 @@
         "test_board_lanes_and_dedup",
         "test_board_endpoint"
       ]
+    },
+    {
+      "id": "R-TASK",
+      "text": "统一任务账：Task/Event 追加式账本，建任务+进度事件，幂等；看板优先展示任务卡；API token 闸+审计",
+      "refs": [
+        {
+          "file": "v2/console/tasks.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/index.html",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_create_and_fold_status",
+        "test_tasks_endpoints"
+      ]
     }
   ]
 }

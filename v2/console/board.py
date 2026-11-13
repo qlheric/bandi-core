@@ -41,6 +41,14 @@ _JOB_LANES = {
     "cancelled": LANE_BLOCKED,
 }
 
+_TASK_LANES = {
+    "todo": LANE_TODO,
+    "doing": LANE_DOING,
+    "human": LANE_HUMAN,
+    "done": LANE_DONE,
+    "blocked": LANE_BLOCKED,
+}
+
 _RUN_LANES = {
     "created": LANE_TODO,
     "running": LANE_DOING,
@@ -103,6 +111,29 @@ def _run_card(run: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _task_card(task: Mapping[str, Any]) -> dict[str, Any]:
+    """统一任务账的卡片（有标题、有事件数；优先于同 run 的裸 run 卡）。"""
+    status = _text(task.get("status")) or "todo"
+    task_id = _text(task.get("id"))
+    agent = _text(task.get("agent"))
+    source = _text(task.get("source")) or "manual"
+    title = _text(task.get("title")).strip() or ("任务 " + _short(task_id, 18))
+    return {
+        "id": "task:" + task_id,
+        "kind": "task",
+        "detail_id": task_id,
+        "lane": _TASK_LANES.get(status, LANE_BLOCKED),
+        "status": status,
+        "title": title,
+        "subtitle": source + ((" · " + agent) if agent else ""),
+        "agent": agent or source,
+        "created_at": _text(task.get("created_at")),
+        "events_count": len(task.get("events") or []),
+        "run_id": _text(task.get("run_id")),
+        "next": "看进度" if status not in ("done", "blocked") else "看结果",
+    }
+
+
 def _approval_card(item: Mapping[str, Any], *, run_card: Mapping[str, Any] | None = None) -> dict[str, Any]:
     run_id = _text(item.get("run_id"))
     title = _text(item.get("title")).strip() or _text(item.get("prompt_preview")).strip()
@@ -129,13 +160,18 @@ def build_board(
     jobs: Iterable[Mapping[str, Any]] = (),
     runs: Iterable[Mapping[str, Any]] = (),
     approvals: Iterable[Mapping[str, Any]] = (),
+    tasks: Iterable[Mapping[str, Any]] = (),
     errors: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """聚合三路来源 ⇒ `{lanes, cards, counts, errors}`（**只读、不编**）。"""
+    """聚合四路来源 ⇒ `{lanes, cards, counts, errors}`（**只读、不编**）。"""
+    task_cards = [_task_card(task) for task in tasks]
+    task_run_ids = {card["run_id"] for card in task_cards if card.get("run_id")}
     run_cards: list[dict[str, Any]] = []
     runs_by_id: dict[str, dict[str, Any]] = {}
     for run in runs:
         card = _run_card(run)
+        if card["detail_id"] in task_run_ids:
+            continue
         run_cards.append(card)
         if card["detail_id"]:
             runs_by_id[card["detail_id"]] = card
@@ -156,7 +192,7 @@ def build_board(
         kept_runs.append(card)
 
     job_cards = [_job_card(job) for job in jobs]
-    cards = job_cards + approval_cards + kept_runs
+    cards = job_cards + task_cards + approval_cards + kept_runs
     order = {lane["id"]: i for i, lane in enumerate(LANES)}
     # 同一列内新的在前；列顺序固定（稳定排序两次）。
     cards.sort(key=lambda c: c.get("created_at") or "", reverse=True)

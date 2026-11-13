@@ -1,0 +1,283 @@
+"""统一任务账本（Task/Event，**追加式**）。
+
+## 为什么要有
+
+看板只能“看见” job/run/审批的当前状态，但一条业务从飞书下达到交付，
+需要一条**可回放的时间线**：谁建的、派给谁、什么时候开始、什么时候等人、
+什么时候完成/失败。本模块就是这条账本的唯一写入口。
+
+## 存储
+
+`<data_dir>/console/tasks.jsonl`，一行一个事件；**只追加，不改写**。
+读取时按 `task_id` 折叠成当前状态。坏行跳过并计入 `errors`（不崩、不静默）。
+
+## 事件类型
+
+`created / assigned / started / needs_human / answered / completed / failed / note`
+
+* `created` 只由 `create_task` 写；
+* 其余由 `append_event` 写；状态由事件类型映射，也可显式给 `status`；
+* 幂等键：同一 `idempotency_key` 只生效一次。
+
+**边界**：这是控制台自己的任务账，不是 M1 状态机；M1 仍是 run 状态的唯一真相。
+任务账只记录“业务视角”的进度，不篡改 M1。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Mapping
+
+TASKS_FILENAME = "tasks.jsonl"
+
+STATUS_TODO = "todo"
+STATUS_DOING = "doing"
+STATUS_HUMAN = "human"
+STATUS_DONE = "done"
+STATUS_BLOCKED = "blocked"
+
+STATUSES = (STATUS_TODO, STATUS_DOING, STATUS_HUMAN, STATUS_DONE, STATUS_BLOCKED)
+
+EVENT_CREATED = "created"
+EVENT_ASSIGNED = "assigned"
+EVENT_STARTED = "started"
+EVENT_NEEDS_HUMAN = "needs_human"
+EVENT_ANSWERED = "answered"
+EVENT_COMPLETED = "completed"
+EVENT_FAILED = "failed"
+EVENT_NOTE = "note"
+
+EVENT_TYPES = (
+    EVENT_CREATED,
+    EVENT_ASSIGNED,
+    EVENT_STARTED,
+    EVENT_NEEDS_HUMAN,
+    EVENT_ANSWERED,
+    EVENT_COMPLETED,
+    EVENT_FAILED,
+    EVENT_NOTE,
+)
+
+_EVENT_STATUS = {
+    EVENT_CREATED: STATUS_TODO,
+    EVENT_ASSIGNED: STATUS_TODO,
+    EVENT_STARTED: STATUS_DOING,
+    EVENT_NEEDS_HUMAN: STATUS_HUMAN,
+    EVENT_ANSWERED: STATUS_DOING,
+    EVENT_COMPLETED: STATUS_DONE,
+    EVENT_FAILED: STATUS_BLOCKED,
+}
+
+SOURCES = ("feishu", "console", "cron", "github", "manual")
+
+
+class TaskError(RuntimeError):
+    """任务账读写失败（**不许静默假成功**）。"""
+
+
+class TaskNotFound(LookupError):
+    """任务不存在。"""
+
+
+def tasks_path(data_dir: Path) -> Path:
+    return Path(data_dir) / "console" / TASKS_FILENAME
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _read_events(data_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    path = tasks_path(data_dir)
+    if not path.exists():
+        return [], []
+    events: list[dict[str, Any]] = []
+    errors: list[str] = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise TaskError(f"读任务账失败：{exc}") from exc
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError as exc:
+            errors.append(f"第 {number} 行不是合法 JSON：{exc.msg}")
+            continue
+        if isinstance(item, dict):
+            events.append(item)
+        else:
+            errors.append(f"第 {number} 行不是对象")
+    return events, errors
+
+
+def _append(data_dir: Path, event: Mapping[str, Any]) -> None:
+    path = tasks_path(data_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(dict(event), ensure_ascii=False) + "\n")
+    except OSError as exc:
+        raise TaskError(f"写任务账失败：{exc}") from exc
+
+
+def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    tasks: dict[str, dict[str, Any]] = {}
+    for event in events:
+        task_id = str(event.get("task_id") or "")
+        if not task_id:
+            continue
+        task = tasks.get(task_id)
+        if task is None:
+            task = {
+                "id": task_id,
+                "title": str(event.get("title") or ""),
+                "source": str(event.get("source") or "manual"),
+                "prompt_preview": str(event.get("prompt_preview") or ""),
+                "agent": "",
+                "run_id": "",
+                "required_capabilities": [],
+                "status": STATUS_TODO,
+                "created_at": str(event.get("at") or ""),
+                "updated_at": str(event.get("at") or ""),
+                "events": [],
+            }
+            tasks[task_id] = task
+        event_type = str(event.get("type") or "")
+        task["events"].append(event)
+        task["updated_at"] = str(event.get("at") or task["updated_at"])
+        if event_type in _EVENT_STATUS:
+            task["status"] = _EVENT_STATUS[event_type]
+        if event.get("status") in STATUSES:
+            task["status"] = str(event["status"])
+        if event.get("agent"):
+            task["agent"] = str(event["agent"])
+        if event.get("run_id"):
+            task["run_id"] = str(event["run_id"])
+        if isinstance(event.get("required_capabilities"), list):
+            task["required_capabilities"] = list(event["required_capabilities"])
+    return tasks
+
+
+def _find_by_key(events: list[dict[str, Any]], key: str) -> str | None:
+    if not key:
+        return None
+    for event in events:
+        if str(event.get("idempotency_key") or "") == key:
+            return str(event.get("task_id") or "") or None
+    return None
+
+
+def create_task(
+    data_dir: Path,
+    *,
+    title: str,
+    source: str = "console",
+    prompt_preview: str = "",
+    agent: str = "",
+    run_id: str = "",
+    required_capabilities: list[str] | None = None,
+    idempotency_key: str = "",
+    now: str | None = None,
+) -> dict[str, Any]:
+    """建一条业务任务；同幂等键 ⇒ 返回已有任务（`created=False`）。"""
+    clean_title = str(title or "").strip()
+    if not clean_title:
+        raise TaskError("任务标题不能为空")
+    if source not in SOURCES:
+        raise TaskError(f"source 只能是 {' / '.join(SOURCES)}，实际 {source!r}")
+
+    events, _errors = _read_events(data_dir)
+    if idempotency_key:
+        existing_id = _find_by_key(events, idempotency_key)
+        if existing_id:
+            tasks = _fold(events)
+            return {"created": False, "task": tasks[existing_id]}
+
+    task_id = "task_" + uuid.uuid4().hex[:10]
+    event = {
+        "type": EVENT_CREATED,
+        "task_id": task_id,
+        "title": clean_title,
+        "source": source,
+        "prompt_preview": str(prompt_preview or "")[:240],
+        "agent": str(agent or ""),
+        "run_id": str(run_id or ""),
+        "required_capabilities": list(required_capabilities or []),
+        "at": now or _now(),
+        "idempotency_key": idempotency_key,
+    }
+    _append(data_dir, event)
+    return {"created": True, "task": _fold([event])[task_id]}
+
+
+def append_event(
+    data_dir: Path,
+    task_id: str,
+    event_type: str,
+    *,
+    status: str | None = None,
+    agent: str = "",
+    run_id: str = "",
+    note: str = "",
+    idempotency_key: str = "",
+    now: str | None = None,
+) -> dict[str, Any]:
+    """给任务追加一条进度事件，返回折叠后的任务。"""
+    clean_id = str(task_id or "").strip()
+    if not clean_id:
+        raise TaskNotFound("task_id 不能为空")
+    if event_type not in EVENT_TYPES or event_type == EVENT_CREATED:
+        raise TaskError(f"事件类型不合法：{event_type!r}")
+    if status is not None and status not in STATUSES:
+        raise TaskError(f"status 只能是 {' / '.join(STATUSES)}，实际 {status!r}")
+
+    events, _errors = _read_events(data_dir)
+    tasks = _fold(events)
+    if clean_id not in tasks:
+        raise TaskNotFound(f"没有这个任务：{clean_id}")
+    if idempotency_key and _find_by_key(events, idempotency_key):
+        return tasks[clean_id]
+
+    event = {
+        "type": event_type,
+        "task_id": clean_id,
+        "status": status,
+        "agent": str(agent or ""),
+        "run_id": str(run_id or ""),
+        "note": str(note or "")[:500],
+        "at": now or _now(),
+        "idempotency_key": idempotency_key,
+    }
+    _append(data_dir, event)
+    return _fold(events + [event])[clean_id]
+
+
+def list_tasks(data_dir: Path, *, limit: int = 100) -> tuple[list[dict[str, Any]], list[str]]:
+    events, errors = _read_events(data_dir)
+    tasks = list(_fold(events).values())
+    tasks.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
+    return tasks[: max(1, min(int(limit), 500))], errors
+
+
+def get_task(data_dir: Path, task_id: str) -> dict[str, Any] | None:
+    events, _errors = _read_events(data_dir)
+    return _fold(events).get(str(task_id or ""))
+
+
+__all__ = [
+    "EVENT_TYPES",
+    "SOURCES",
+    "STATUSES",
+    "TaskError",
+    "TaskNotFound",
+    "append_event",
+    "create_task",
+    "get_task",
+    "list_tasks",
+    "tasks_path",
+]

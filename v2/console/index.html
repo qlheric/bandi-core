@@ -1143,6 +1143,14 @@ body {
 @keyframes flash-approve { 0%, 100% { box-shadow: var(--shadow-1); } 35% { box-shadow: 0 0 0 4px rgba(59,91,219,.18), var(--shadow-2); } }
 @media (max-width: 1100px) { .board__grid { grid-template-columns: repeat(5, 230px); } }
 
+
+.board__actions { display: flex; align-items: center; gap: 10px; }
+.task-form { display: flex; flex-direction: column; gap: 14px; }
+.task-form label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--ink-faint); }
+.task-form input, .task-form select, .task-form textarea { font-family: var(--font-ui); font-size: 14.5px; color: var(--ink); padding: 9px 11px; border: 1px solid var(--rule); border-radius: 9px; background: var(--panel); }
+.task-form input:focus, .task-form select:focus, .task-form textarea:focus { outline: none; border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-soft); }
+.drawer__actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+
 </style>
 </head>
 <body>
@@ -1283,7 +1291,10 @@ body {
           <h2 class="board__title">业务看板</h2>
           <p class="board__sub">从排队到交付，一条业务走到哪、卡在谁那儿，一屏看完。点卡片看详情。</p>
         </div>
-        <span class="src-chip" id="board-note">—</span>
+        <div class="board__actions">
+          <span class="src-chip" id="board-note">—</span>
+          <button class="btn" id="btn-task-new">＋ 记一条业务</button>
+        </div>
       </div>
       <div id="board" class="board"></div>
     </section>
@@ -2428,6 +2439,7 @@ async function doRollback(btn) {
 /* ── 业务看板（P1）────────────────────────────────────── */
 
 const BOARD_STATE = {
+  todo: "idle", doing: "ok", human: "warn", done: "ok", blocked: "bad",
   queued: "idle", created: "idle",
   running: "ok", started: "ok",
   waiting_approval: "warn", paused: "warn",
@@ -2760,6 +2772,84 @@ async function openRunDrawer(runId) {
   $("drawer-body").innerHTML = html;
 }
 
+async function openTaskDrawer(taskId) {
+  openDrawer("TASK", taskId, drawerSkeleton());
+  const res = await getJSON("/api/tasks/" + encodeURIComponent(taskId));
+  if (!res.ok || !res.payload) {
+    $("drawer-body").innerHTML = '<div class="drawer__empty">取不到任务详情：<b>'
+      + esc(errText(res)) + "</b></div>";
+    return;
+  }
+  const task = res.payload;
+  const events = task.events || [];
+  let html = '<div class="drawer__section"><h3>当前状态</h3>'
+    + badge(BOARD_STATE[task.status] || "idle", task.status || "未知")
+    + kv([
+      ["task_id", task.id || taskId],
+      ["标题", task.title || "—"],
+      ["来源", task.source || "—"],
+      ["执行者", task.agent || "—"],
+      ["run_id", task.run_id || "—"],
+      ["创建", shortTime(task.created_at)],
+      ["更新", shortTime(task.updated_at)],
+    ])
+    + "</div>";
+  html += '<div class="drawer__section"><h3>进度时间线</h3>';
+  if (!events.length) {
+    html += '<div class="drawer__empty">还没有事件。</div>';
+  } else {
+    html += '<ul class="drawer__timeline">' + events.map(function (e) {
+      const detail = [e.status ? "status=" + e.status : "", e.agent ? "agent=" + e.agent : "", e.note || ""]
+        .filter(Boolean).join(" · ");
+      return '<li><div class="t">' + esc(e.type || "event") + " · " + esc(shortTime(e.at)) + "</div>"
+        + (detail ? esc(detail) : "") + "</li>";
+    }).join("") + "</ul>";
+  }
+  html += "</div>";
+  html += '<div class="drawer__section"><h3>推进</h3><div class="drawer__actions">'
+    + '<button class="btn" data-task-event="started">开始</button>'
+    + '<button class="btn" data-task-event="needs_human">等我拍板</button>'
+    + '<button class="btn btn--ok" data-task-event="completed">完成</button>'
+    + '<button class="btn btn--bad" data-task-event="failed">失败</button>'
+    + "</div></div>";
+  $("drawer-body").innerHTML = html;
+}
+
+function openTaskCreate() {
+  openDrawer("TASK", "记一条业务",
+    '<form id="task-form" class="task-form">'
+    + '<label>标题<input id="task-title" maxlength="160" placeholder="一句话说清这单业务" required></label>'
+    + '<label>来源<select id="task-source">'
+    + '<option value="feishu">飞书</option><option value="console" selected>控制台</option>'
+    + '<option value="cron">定时</option><option value="github">GitHub</option><option value="manual">手工</option>'
+    + "</select></label>"
+    + '<label>内容预览<textarea id="task-preview" rows="3" maxlength="240" placeholder="要做什么（只存预览，不存全文）"></textarea></label>'
+    + '<div class="drawer__actions"><button class="btn btn--ok" type="submit">建任务</button>'
+    + '<button class="btn" type="button" id="task-cancel">取消</button></div>'
+    + "</form>");
+  $("task-cancel").addEventListener("click", closeDrawer);
+  $("task-form").addEventListener("submit", async function (event) {
+    event.preventDefault();
+    const title = $("task-title").value.trim();
+    if (!title) { alert("标题不能为空。"); return; }
+    const res = await postJSON("/api/tasks", {
+      title: title,
+      source: $("task-source").value,
+      prompt_preview: $("task-preview").value.trim(),
+    });
+    if (!res.ok) { alert("没建成：" + errText(res)); return; }
+    closeDrawer();
+    await loadBoard();
+  });
+}
+
+async function taskEvent(taskId, type) {
+  const res = await postJSON("/api/tasks/" + encodeURIComponent(taskId) + "/events", {type: type});
+  if (!res.ok) { alert("没记上：" + errText(res)); return; }
+  await loadBoard();
+  await openTaskDrawer(taskId);
+}
+
 async function openJobDrawer(jobId) {
   openDrawer("JOB", jobId.slice(0, 24) + (jobId.length > 24 ? "…" : ""), drawerSkeleton());
   const res = await getJSON("/api/jobs/" + encodeURIComponent(jobId));
@@ -2830,6 +2920,13 @@ $("dispatch-executor").addEventListener("change", function () { renderDispatchMo
 $("dispatch-kind").addEventListener("change", function () { renderDispatchChain(); });
 
 // **取消排队中的活**（TASK-057）—— 用事件委托（列表每次重绘 ⇒ 不逐个绑按钮）。
+$("btn-task-new").addEventListener("click", openTaskCreate);
+$("drawer-body").addEventListener("click", function (event) {
+  const btn = event.target.closest("[data-task-event]");
+  if (!btn) { return; }
+  const taskId = $("drawer-title").textContent;
+  taskEvent(taskId, btn.getAttribute("data-task-event"));
+});
 $("board").addEventListener("click", function (event) {
   const card = event.target.closest("[data-kind]");
   if (!card) { return; }
@@ -2837,6 +2934,7 @@ $("board").addEventListener("click", function (event) {
   const detail = card.getAttribute("data-detail-id");
   if (kind === "job" && detail) { openJobDrawer(detail); }
   else if (kind === "run" && detail) { openRunDrawer(detail); }
+  else if (kind === "task" && detail) { openTaskDrawer(detail); }
   else if (kind === "approval") { focusApprovals(); }
 });
 $("jobs").addEventListener("click", function (event) {

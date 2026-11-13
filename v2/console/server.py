@@ -42,7 +42,11 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/executors/settings` | **执行器注册表** + 可选项 + 当前解析值（2C） |
 | `GET /api/snapshots` | 快照列表（**只读**；2C） |
 | `GET /api/jobs?limit=20` | **最近派活任务**（**只有 prompt 预览**，没有全文；每条带 `position`；2D） |
-| `GET /api/board` | **业务看板**（job/run/审批聚合：待开始→进行中→等我拍板→已完成→异常；只读） |
+| `GET /api/board` | **业务看板**（job/run/审批/task 聚合：待开始→进行中→等我拍板→已完成→异常；只读） |
+| `GET /api/tasks` | **统一任务账**（Task/Event 折叠后的当前状态；只读） |
+| `GET /api/tasks/{id}` | 单条任务 + 完整事件时间线；未知 ⇒ 404 |
+| `POST /api/tasks` | 建一条任务（token 闸 + 审计；幂等键可选） |
+| `POST /api/tasks/{id}/events` | 追加进度事件（token 闸 + 审计；`started/completed/failed/needs_human/...`） |
 | `GET /api/routing` | **自动路由表**（`kind` ⇒ 链路；**只读**；TASK-060 / T20d） |
 | `GET /api/jobs/{job_id}` | **单个任务详情**（2D） |
 
@@ -182,6 +186,7 @@ from v2.console import jobs as jobs_mod
 from v2.console import registry as registry_mod
 from v2.console import router as router_mod
 from v2.console import schedules as schedules_mod
+from v2.console import tasks as tasks_mod
 from v2.domain.tz import ZoneUnavailable, zone
 from v2.touch import rotation
 
@@ -215,7 +220,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-14-board"
+CONSOLE_BUILD = "2026-11-14-tasks"
 
 #: **禁用端口** —— 这两个是 M1 的（18080 是 M1 的历史默认、18085 是本机实际在用）
 #: ⇒ 控制台占了会直接把 M1 顶掉。
@@ -1097,6 +1102,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._serve_rollback(body)
                 return
 
+            if parts[1:] == ["tasks"] and method == "POST":
+                self._serve_task_create(body)
+                return
+
+            if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "events" and method == "POST":
+                self._serve_task_event(urllib.parse.unquote(parts[2]), body)
+                return
+
             if parts[1:] == ["dispatch"] and method == "POST":
                 self._serve_dispatch(body)
                 return
@@ -1216,6 +1229,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         if parts == ["approvals"]:
             self._serve_approvals()
+            return
+        if parts == ["tasks"]:
+            self._serve_tasks(query)
+            return
+        if len(parts) == 2 and parts[0] == "tasks":
+            self._serve_task_detail(urllib.parse.unquote(parts[1]))
             return
         if parts == ["board"]:
             self._serve_board()
@@ -1968,6 +1987,101 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _serve_tasks(self, query: Mapping[str, list[str]]) -> None:
+        """`GET /api/tasks?limit=N` —— 任务账（只读）。"""
+        limit = 100
+        raw = (query.get("limit") or [""])[0]
+        if raw:
+            try:
+                limit = int(raw)
+            except (TypeError, ValueError):
+                self._send_error(400, f"limit 不合法：{raw!r}")
+                return
+        try:
+            items, errors = tasks_mod.list_tasks(Path(self.app.data_dir), limit=limit)
+        except tasks_mod.TaskError as exc:
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        payload: dict[str, Any] = {"items": items, "count": len(items), "limit": limit}
+        if errors:
+            payload["errors"] = errors
+        self._send_json(200, payload)
+
+    def _serve_task_detail(self, task_id: str) -> None:
+        """`GET /api/tasks/{id}` —— 单条任务 + 事件时间线。"""
+        try:
+            task = tasks_mod.get_task(Path(self.app.data_dir), task_id)
+        except tasks_mod.TaskError as exc:
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        if task is None:
+            self._send_coded_error(404, "not_found", f"没有这个任务：{task_id}")
+            return
+        self._send_json(200, task)
+
+    def _serve_task_create(self, body: Mapping[str, Any]) -> None:
+        """`POST /api/tasks` —— 建任务（token 闸已过；审计成对）。"""
+        action = "task.create"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(action, actor="console-token", target={"title": str(body.get("title") or "")[:80]}, result=_WRITE_LOG_MODULE.RESULT_STARTED)
+        started = time.monotonic()
+        try:
+            result = tasks_mod.create_task(
+                Path(self.app.data_dir),
+                title=str(body.get("title") or ""),
+                source=str(body.get("source") or "console"),
+                prompt_preview=str(body.get("prompt_preview") or ""),
+                agent=str(body.get("agent") or ""),
+                run_id=str(body.get("run_id") or ""),
+                required_capabilities=list(body.get("required_capabilities") or []),
+                idempotency_key=str(body.get("idempotency_key") or ""),
+            )
+        except tasks_mod.TaskError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        except OSError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        task = result["task"]
+        self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+                               before=None, after={"task_id": task.get("id"), "status": task.get("status")})
+        self._send_json(201 if result.get("created") else 200, {**result, "audit_id": entry_id})
+
+    def _serve_task_event(self, task_id: str, body: Mapping[str, Any]) -> None:
+        """`POST /api/tasks/{id}/events` —— 追加进度事件（token 闸已过）。"""
+        action = "task.event"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(action, actor="console-token", target={"task_id": task_id, "type": str(body.get("type") or "")}, result=_WRITE_LOG_MODULE.RESULT_STARTED)
+        started = time.monotonic()
+        try:
+            task = tasks_mod.append_event(
+                Path(self.app.data_dir),
+                task_id,
+                str(body.get("type") or ""),
+                status=(str(body.get("status")) if body.get("status") is not None else None),
+                agent=str(body.get("agent") or ""),
+                run_id=str(body.get("run_id") or ""),
+                note=str(body.get("note") or ""),
+                idempotency_key=str(body.get("idempotency_key") or ""),
+            )
+        except tasks_mod.TaskNotFound as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(404, "not_found", str(exc))
+            return
+        except tasks_mod.TaskError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        except OSError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+                               before=None, after={"task_id": task_id, "status": task.get("status")})
+        self._send_json(200, {"task": task, "audit_id": entry_id})
+
     def _serve_board(self) -> None:
         """`GET /api/board` —— 业务看板（job/run/审批聚合，**只读**）。"""
         errors: list[str] = []
@@ -1998,7 +2112,16 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             errors.append(f"取待审批失败：{type(exc).__name__}: {exc}")
 
-        self._send_json(200, board_mod.build_board(jobs=jobs, runs=runs, approvals=approvals, errors=errors))
+        tasks: list[dict[str, Any]] = []
+        try:
+            tasks, t_errors = tasks_mod.list_tasks(Path(self.app.data_dir), limit=100)
+            errors.extend(t_errors)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"取任务账失败：{type(exc).__name__}: {exc}")
+
+        self._send_json(200, board_mod.build_board(
+            jobs=jobs, runs=runs, approvals=approvals, tasks=tasks, errors=errors
+        ))
 
     def _serve_jobs(self, query: Mapping[str, list[str]]) -> None:
         """`GET /api/jobs?limit=N` —— 最近的派活任务（**新的在前**）。

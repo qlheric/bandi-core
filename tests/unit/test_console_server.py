@@ -2481,3 +2481,37 @@ def test_board_endpoint(serve) -> None:
         assert status == 200, raw
         assert len(payload["lanes"]) == 5
         assert "cards" in payload and "counts" in payload
+
+def test_tasks_endpoints(serve, tmp_path: Path) -> None:
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(base, "/api/tasks")
+        assert status == 200, raw
+        assert payload["items"] == []
+
+        status, raw, _ = fetch(base, "/api/tasks", method="POST", body={"title": "x"})
+        assert status == 401, raw
+
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        status, raw, payload = fetch(
+            base, "/api/tasks", method="POST", headers=headers,
+            body={"title": "飞书任务", "source": "feishu", "prompt_preview": "做周报"},
+        )
+        assert status == 201, raw
+        task_id = payload["task"]["id"]
+        assert payload["task"]["status"] == "todo"
+
+        status, raw, payload = fetch(
+            base, "/api/tasks/" + task_id + "/events", method="POST", headers=headers,
+            body={"type": "started", "agent": "claude-code"},
+        )
+        assert status == 200, raw
+        assert payload["task"]["status"] == "doing"
+
+        status, raw, task = fetch(base, "/api/tasks/" + task_id)
+        assert status == 200, raw
+        assert task["status"] == "doing" and len(task["events"]) == 2
+
+        status, raw, board = fetch(base, "/api/board")
+        assert status == 200, raw
+        assert any(card["kind"] == "task" for card in board["cards"])

@@ -42,3 +42,12 @@ def test_board_carries_errors_without_faking() -> None:
     out = board.build_board(errors=["M1 列表失败"])
     assert out["errors"] == ["M1 列表失败"]
     assert sum(out["counts"].values()) == 0
+
+def test_board_prefers_task_over_bare_run() -> None:
+    tasks = [{"id": "t1", "status": "doing", "title": "飞书周报", "source": "feishu", "run_id": "r2"}]
+    runs = [{"run_id": "r2", "status": "running", "ts": "2026-11-14T02:00:00"}]
+    out = board.build_board(runs=runs, tasks=tasks)
+    ids = [card["id"] for card in out["cards"]]
+    assert "task:t1" in ids
+    assert "run:r2" not in ids
+    assert out["counts"]["doing"] == 1
