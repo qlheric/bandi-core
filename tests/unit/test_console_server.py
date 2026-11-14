@@ -1789,6 +1789,7 @@ def test_page_has_dispatch_panel(serve) -> None:
     assert "/api/dispatch" in text
     assert "/api/jobs" in text
     assert "dispatch-executor" in text
+    assert "modelCatalogOptionsHTML" in text and "/api/models" in text
     assert "btn-dispatch" in text
     # 只列 worker（手派单走脑侧 TASK 卡）。
     assert "手派单走脑侧 TASK 卡" in text
@@ -2986,3 +2987,18 @@ def test_superbrain_api_readonly(serve, tmp_path: Path, monkeypatch) -> None:
         assert status == 200 and payload["items"][0]["id"] == "test.http", raw
         status, raw, payload = fetch(base, "/api/superbrain/entries/test.http/read")
         assert status == 200 and "正文内容" in payload["body"], raw
+
+
+def test_models_api_groups(serve, monkeypatch) -> None:
+    from v2.console import server as console_server
+    monkeypatch.setattr(console_server.model_catalog_mod, "catalog", lambda: [
+        {"id": "opencode", "label": "OpenCode", "groups": [
+            {"id": "opencode", "label": "OpenCode · opencode", "models": [
+                {"id": "m", "label": "m", "value": "agent:opencode|m"},
+            ]},
+        ]},
+    ])
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(base, "/api/models")
+        assert status == 200 and payload["count"] == 1, raw
+        assert payload["agents"][0]["groups"][0]["models"][0]["value"].startswith("agent:")

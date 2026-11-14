@@ -35,6 +35,7 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/artifacts/content?path=<相对仓根>` | 产物内容预览（**白名单根** + 后缀闸门 + 256KB 闸门） |
 | `GET /api/executors` | 三个执行器只读视图（**绝不回显凭据**）；30 秒缓存 |
 | `GET /api/agents` | **Agent Hub 注册表**（AgentCard：运行时/能力/模型/权限/是否亲验） |
+| `GET /api/models` | 各 Agent CLI 的可用模型分组（只读，不含 token） |
 | `GET /api/agents/{id}` | 单个 AgentCard；未知 ⇒ 404 |
 | `GET /api/agents/{id}/probe` | Agent CLI 只读探活（版本/可用性） |
 | `GET /api/capabilities` | 能力包目录（只读；白名单技能根发现） |
@@ -212,6 +213,7 @@ from v2.console import leases as leases_mod
 from v2.console import merge_queue as merge_queue_mod
 from v2.console import metrics as metrics_mod
 from v2.knowledge import superbrain as superbrain_mod
+from v2.console import model_catalog as model_catalog_mod
 from v2.memory import store as memory_store_mod
 from v2.console import ops as ops_mod
 from v2.console import registry as registry_mod
@@ -877,9 +879,11 @@ class ConsoleApp:
 
     def _make_agent_job_worker(self, agent_id: str, workspace: str | None = None) -> Callable[[str], Any]:
         """按 AgentCard id 造一个真 CLI worker（T4）。"""
+        raw_agent, raw_model = agent_adapters_mod.parse_profile(agent_id)
         def _worker(prompt: str) -> Any:
             return agent_adapters_mod.run_agent(
-                agent_id, prompt,
+                raw_agent, prompt,
+                model=raw_model,
                 cwd=Path(workspace) if workspace else Path(self.repo_root),
                 timeout_s=300.0,
             )
@@ -1576,6 +1580,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"task_id": parts[1], "spans": spans, "count": len(spans)})
                 return
             self._send_coded_error(404, "not_found", "trace 路由不存在")
+            return
+        if parts[:1] == ["models"]:
+            agents = model_catalog_mod.catalog()
+            self._send_json(200, {"agents": agents, "count": len(agents)})
             return
         if parts[:1] == ["superbrain"]:
             self._serve_superbrain(parts[1:], query)
@@ -2363,7 +2371,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
         bound_adapter = None
         if str(executor or "").startswith("agent:"):
-            agent_id = str(executor).split(":", 1)[1].strip()
+            agent_id, agent_model = agent_adapters_mod.parse_profile(
+                str(executor).split(":", 1)[1].strip()
+            )
             try:
                 adapter = bound_adapter = agent_adapters_mod.get_adapter(agent_id)
             except agent_adapters_mod.AgentAdapterError as exc:

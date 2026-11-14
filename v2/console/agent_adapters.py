@@ -72,6 +72,13 @@ def list_adapters() -> list[dict[str, Any]]:
     ]
 
 
+def parse_profile(profile: str) -> tuple[str, str]:
+    """把 `agent:opencode|model` 的 profile 部分拆成 (agent_id, model)。"""
+    text = str(profile or "").strip()
+    agent_id, sep, model = text.partition("|")
+    return agent_id.strip(), model.strip() if sep else ""
+
+
 def get_adapter(agent_id: str) -> AgentAdapter:
     key = str(agent_id or "").strip()
     adapter = _ADAPTERS.get(key)

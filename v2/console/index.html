@@ -1655,9 +1655,8 @@ body {
           <span class="card__title">派活</span>
           <span class="card__note" id="dispatch-note">—</span>
         </div>
-        <p class="readonly-note">下拉里<b>只有 6 个精选模型</b>（老大钦定）：
-          <b>Claude Opus 5.5</b> / <b>Claude Fable 5.2</b> / <b>Kimi K3.1 Pro</b> /
-          <b>DeepSeek Flash</b> / <b>Gemini 4</b> / <b>GPT-6 Astra</b>。
+        <p class="readonly-note">下拉按 <b>Agent / 供应商分组折叠</b>；精选 6 档在前，完整模型在后。
+          选中某个 Agent 模型 ⇒ 用 `agent:&lt;id&gt;|&lt;model&gt;` 派活；不选 ⇒ 自动路由。
           <b>分析型执行器只分析、只回答，不改任何文件</b>——
           <b>代码改动走脑侧 TASK 卡</b>，控制台不派改代码的活。
           <b>手派单走脑侧 TASK 卡</b>，控制台不派手。
@@ -2313,8 +2312,9 @@ function renderDispatchExecutors() {
   const sel = $("dispatch-executor");
   const options = (executorSettings && executorSettings.options) || {};
   const list = options.dispatch_models || [];
+  const catalogHTML = modelCatalogOptionsHTML();
 
-  if (!list.length) {
+  if (!list.length && !catalogHTML) {
     sel.innerHTML = '<option value="">(没读到可用的模型)</option>';
     sel.disabled = true;
     renderDispatchModels();
@@ -2332,7 +2332,7 @@ function renderDispatchExecutors() {
       + ' data-kind="' + esc(item.executor || "") + '"'
       + ' data-note="' + esc(item.note || "") + '"'
       + ">" + esc(item.label || value) + "</option>";
-  }).join("");
+  }).join("") + catalogHTML;
   renderDispatchModels();
 }
 
@@ -2748,6 +2748,27 @@ const DEFAULT_FIELD = {
 
 /** 当前注册表设置（页面内的一份副本，供渲染下拉框用）。 */
 let executorSettings = null;
+let modelCatalog = null;
+
+async function loadModelCatalog() {
+  const res = await getJSON("/api/models");
+  modelCatalog = (res.ok && res.payload && res.payload.agents) ? res.payload.agents : [];
+}
+
+function modelCatalogOptionsHTML() {
+  if (!modelCatalog || !modelCatalog.length) { return ""; }
+  return modelCatalog.map(function (agent) {
+    return (agent.groups || []).map(function (group) {
+      const opts = (group.models || []).map(function (m) {
+        return '<option value="' + esc(m.value) + '"'
+          + ' data-kind="' + esc(agent.id) + '"'
+          + ' data-note="' + esc(agent.label + " · " + group.label) + '">'
+          + esc(m.label) + "</option>";
+      }).join("");
+      return opts ? '<optgroup label="' + esc(agent.label + " · " + group.label) + '">' + opts + "</optgroup>" : "";
+    }).join("");
+  }).join("");
+}
 
 async function loadExecutors() {
   const res = await getJSON("/api/executors");
