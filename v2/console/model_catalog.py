@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -115,6 +116,33 @@ def _cursor_groups() -> list[dict[str, Any]]:
     return [_group("cursor", "Cursor · 已登录模型", models[:80], "agent:cursor-agent|")] if models else []
 
 
+_CODEX_PROVIDER_CACHE: dict[str, tuple[float, list[str]]] = {}
+
+
+def _codex_provider_models(base_url: str, token: str, fallback: str) -> list[str]:
+    if not base_url or not token:
+        return [fallback] if fallback else []
+    import time
+    cached = _CODEX_PROVIDER_CACHE.get(base_url)
+    if cached is not None and time.monotonic() - cached[0] < 60:
+        return cached[1]
+    try:
+        request = urllib.request.Request(
+            base_url.rstrip("/") + "/models",
+            headers={"Authorization": "Bearer " + token},
+        )
+        with urllib.request.urlopen(request, timeout=6) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        models = [str(item.get("id")) for item in (data.get("data") or [])
+                  if isinstance(item, dict) and item.get("id")]
+        models = [model for model in models if any(key in model.lower() for key in ("gpt", "codex", "o3", "o4"))]
+        result = models or ([fallback] if fallback else [])
+    except Exception:
+        result = [fallback] if fallback else []
+    _CODEX_PROVIDER_CACHE[base_url] = (time.monotonic(), result)
+    return result
+
+
 def _codex_groups() -> list[dict[str, Any]]:
     groups = []
     seen: set[tuple[str, str]] = set()
@@ -126,6 +154,8 @@ def _codex_groups() -> list[dict[str, Any]]:
             continue
         model = ""
         provider = ""
+        base_url = ""
+        token = ""
         for line in text.splitlines():
             match = re.match(r"\s*model\s*=\s*[\"']([^\"']+)[\"']", line)
             if match:
@@ -133,13 +163,20 @@ def _codex_groups() -> list[dict[str, Any]]:
             match = re.match(r"\s*model_provider\s*=\s*[\"']([^\"']+)[\"']", line)
             if match:
                 provider = match.group(1).strip()
-        if not model or (profile, model) in seen:
+            match = re.match(r"\s*base_url\s*=\s*[\"']([^\"']+)[\"']", line)
+            if match:
+                base_url = match.group(1).strip()
+            match = re.match(r"\s*experimental_bearer_token\s*=\s*[\"']([^\"']+)[\"']", line)
+            if match:
+                token = match.group(1).strip()
+        models = _codex_provider_models(base_url, token, model)
+        if not models or (profile, models[0]) in seen:
             continue
-        seen.add((profile, model))
+        seen.add((profile, models[0]))
         label = f"Codex · {profile}" + (f" ({provider})" if provider else "")
         if profile == "4sapi":
             label += " · 需 API key 登录"
-        groups.append(_group(profile, label, [model], f"agent:codex-cli|{profile}@"))
+        groups.append(_group(profile, label, models, f"agent:codex-cli|{profile}@"))
     # 当前 config（无 profile）也保留，避免线上默认档消失。
     try:
         text = (CODEX_HOME / "config.toml").read_text(encoding="utf-8", errors="replace")
