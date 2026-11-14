@@ -125,6 +125,10 @@ def main(argv: list[str] | None = None) -> int:
                     if task is None:
                         raise memory.MemoryError(f"证据任务不存在：{task_id}")
                     tasks.append(task)
+            else:
+                from v2.console import tasks as tasks_mod
+                all_tasks, _errors = tasks_mod.list_tasks(data_dir, limit=500)
+                tasks = [task for task in all_tasks if str(task.get("project_id") or "") == args.project]
             _print(db.close_project(db.repo_id, args.project, actor=args.actor,
                                      tasks=tasks, project_name=args.project_name))
         elif args.command == "audit":
