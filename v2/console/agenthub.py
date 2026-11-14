@@ -161,7 +161,7 @@ AGENTS: tuple[AgentCard, ...] = (
         concurrency=1,
         verified=False,
         health="auth_required",
-        notes="CLI 已装（2026.10.01）；未登录，`agent login` 后才可用",
+        notes="桌面版已装；cursor-agent CLI 不在 PATH；登录桌面后仍需单独装/启用 CLI 才能 headless",
     ),
 )
 
