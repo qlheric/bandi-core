@@ -65,12 +65,14 @@ def test_codex_args_readonly_and_write(monkeypatch, tmp_path: Path) -> None:
     (tmp_path / ".bandi" / "traceparent").write_text("00-" + "a" * 32 + "-" + "b" * 16 + "-01\n", encoding="utf-8")
     monkeypatch.setattr(agent_adapters, "_command_for", lambda adapter: "codex")
     monkeypatch.setattr(agent_adapters.subprocess, "run", fake_run)
-    agent_adapters.run_agent("codex-cli", "hello", model="m", cwd=tmp_path, readonly=True)
-    agent_adapters.run_agent("codex-cli", "hello", model="m", cwd=tmp_path, readonly=False)
+    agent_adapters.run_agent("codex-cli", "hello", model="llmapi@gpt-5.5", cwd=tmp_path, readonly=True)
+    agent_adapters.run_agent("codex-cli", "hello", model="llmapi@gpt-5.5", cwd=tmp_path, readonly=False)
     codex_calls = [item for item in seen if item and item[0].lower().endswith(("codex", "codex.cmd"))]
     assert codex_calls[0][1:5] == ["exec", "--skip-git-repo-check", "--sandbox", "read-only"]
     assert codex_calls[1][1:5] == ["exec", "--skip-git-repo-check", "--sandbox", "workspace-write"]
-    assert codex_calls[0][-1] == "hello" and "-m" in codex_calls[0]
+    assert "--profile" in codex_calls[0] and "llmapi" in codex_calls[0]
+    assert "-m" in codex_calls[0] and "gpt-5.5" in codex_calls[0]
+    assert codex_calls[0][-1] == "hello"
     assert envs[0]["TRACEPARENT"].startswith("00-")
     assert stdins[0] is not None
 

@@ -23,6 +23,7 @@ from v2.console import agent_adapters
 
 CLAUDE_PROVIDERS = Path(os.environ.get("BANDI_CLAUDE_PROVIDERS") or r"G:\CodexData\claude-providers.json")
 CLAUDE_SETTINGS = Path(os.environ.get("BANDI_CLAUDE_SETTINGS") or (Path.home() / ".claude" / "settings.json"))
+CODEX_HOME = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
 OPENCODE_FALLBACK = Path(r"G:\opencode\resources\opencode-cli.exe")
 CACHE_TTL_S = 30.0
 _cache: tuple[float, list[dict[str, Any]]] | None = None
@@ -115,18 +116,44 @@ def _cursor_groups() -> list[dict[str, Any]]:
 
 
 def _codex_groups() -> list[dict[str, Any]]:
-    config = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "config.toml"
-    model = ""
+    groups = []
+    seen: set[tuple[str, str]] = set()
+    for path in sorted(CODEX_HOME.glob("*.config.toml")):
+        profile = path.name[:-len(".config.toml")]
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        model = ""
+        provider = ""
+        for line in text.splitlines():
+            match = re.match(r"\s*model\s*=\s*[\"']([^\"']+)[\"']", line)
+            if match:
+                model = match.group(1).strip()
+            match = re.match(r"\s*model_provider\s*=\s*[\"']([^\"']+)[\"']", line)
+            if match:
+                provider = match.group(1).strip()
+        if not model or (profile, model) in seen:
+            continue
+        seen.add((profile, model))
+        label = f"Codex · {profile}" + (f" ({provider})" if provider else "")
+        if profile == "4sapi":
+            label += " · 需 API key 登录"
+        groups.append(_group(profile, label, [model], f"agent:codex-cli|{profile}@"))
+    # 当前 config（无 profile）也保留，避免线上默认档消失。
     try:
-        text = config.read_text(encoding="utf-8", errors="replace")
+        text = (CODEX_HOME / "config.toml").read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return []
+        text = ""
+    current = ""
     for line in text.splitlines():
         match = re.match(r"\s*model\s*=\s*[\"']([^\"']+)[\"']", line)
         if match:
-            model = match.group(1).strip()
-            break
-    return [_group("configured", "Codex · 当前 config", [model], "agent:codex-cli|")] if model else []
+            current = match.group(1).strip()
+    if current and ("config", current) not in seen:
+        groups.append(_group("configured", "Codex · 当前 config", [current],
+                             "agent:codex-cli|"))
+    return groups
 
 
 def catalog(force: bool = False) -> list[dict[str, Any]]:

@@ -293,10 +293,13 @@ def _run_cli(
     elif adapter.kind == "opencode":
         argv = [*base, "run", "-m", model or adapter.default_model, prompt]
     elif adapter.kind == "codex":
+        profile, _, codex_model = str(model or "").partition("@")
         argv = [*base, "exec", "--skip-git-repo-check",
                 "--sandbox", "read-only" if readonly else "workspace-write"]
-        if model:
-            argv += ["-m", model]
+        if profile:
+            argv += ["--profile", profile]
+        if codex_model:
+            argv += ["-m", codex_model]
         argv.append(prompt)
     elif adapter.kind == "cursor":
         argv = _cursor_argv(base, prompt, model, readonly)
