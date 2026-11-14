@@ -727,6 +727,26 @@
         "test_mcp_superbrain_tools",
         "test_superbrain_api_readonly"
       ]
+    },
+    {
+      "id": "R-M2-CONTRACT",
+      "text": "M2 编排契约：TaskContext/StageEvent、单 Task 单 run 边界、reviewer 独立、UNKNOWN 必须 escalate、freeze_stage 只读哈希",
+      "refs": [
+        {
+          "file": "v2/console/agent_contract.py",
+          "line": 1
+        },
+        {
+          "file": "docs/m2-m3-superbrain-plan.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_task_context_from_task",
+        "test_reviewer_must_be_independent",
+        "test_unknown_must_escalate",
+        "test_freeze_stage_is_deterministic_and_bounded"
+      ]
     }
   ]
 }
