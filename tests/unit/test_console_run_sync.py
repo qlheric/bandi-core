@@ -41,3 +41,12 @@ def test_existing_task_is_updated_not_duplicated(tmp_path: Path) -> None:
     items = tasks.list_tasks(tmp_path)[0]
     assert len(items) == 1 and items[0]["id"] == task_id
     assert items[0]["status"] == "human"
+
+
+def test_ignored_run_is_not_recreated(tmp_path: Path) -> None:
+    from v2.console import run_sync, tasks
+    (tmp_path / "console").mkdir(parents=True)
+    (tmp_path / "console" / "ignored-runs.txt").write_text("run_old\n", encoding="utf-8")
+    out = run_sync.sync_runs(tmp_path, [{"run_id": "run_old", "status": "created", "title": "old"}])
+    assert out["created"] == 0
+    assert tasks.list_tasks(tmp_path)[0] == []

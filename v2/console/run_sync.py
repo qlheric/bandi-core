@@ -36,6 +36,16 @@ _RUN_EVENT = {
 }
 
 _ACTIVE = frozenset({"created", "running", "waiting_approval", "paused"})
+_IGNORED = "ignored-runs.txt"
+
+
+def ignored_runs(data_dir: Path) -> set[str]:
+    """已人工清理/封存的 run id，不再回填任务账。"""
+    path = Path(data_dir) / "console" / _IGNORED
+    try:
+        return {line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+    except OSError:
+        return set()
 
 
 def _short(run_id: str) -> str:
@@ -57,6 +67,7 @@ def sync_runs(
         errors.extend(read_errors)
     except Exception as exc:  # noqa: BLE001 - 任务账坏了不阻塞看板
         return {"created": 0, "updated": 0, "errors": [f"读任务账失败：{type(exc).__name__}: {exc}"]}
+    ignored = ignored_runs(data_dir)
     by_run = {
         str(task.get("run_id") or ""): task
         for task in existing
@@ -69,7 +80,7 @@ def sync_runs(
         run_id = str(run.get("run_id") or "").strip()
         status = str(run.get("status") or "").strip()
         event_type = _RUN_EVENT.get(status)
-        if not run_id or event_type is None:
+        if not run_id or event_type is None or run_id in ignored:
             continue
         task = by_run.get(run_id)
         try:

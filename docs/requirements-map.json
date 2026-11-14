@@ -844,6 +844,23 @@
         "test_dispatch_runs_in_task_worktree_and_releases_lease",
         "test_codex_args_readonly_and_write"
       ]
+    },
+    {
+      "id": "R-CLEAN",
+      "text": "测试旧数据清理：备份后可恢复、tasks/jobs/audit 清零、first-run/trace/snapshots 清除、旧 run 不回填",
+      "refs": [
+        {
+          "file": "v2/console/run_sync.py",
+          "line": 1
+        },
+        {
+          "file": "docs/cleanup-2026-11-15.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_ignored_run_is_not_recreated"
+      ]
     }
   ]
 }
