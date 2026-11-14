@@ -8,6 +8,9 @@
 - memory_remember(title, body, kind, scope, project_id, tags)
 - memory_list(scope, status, kind, limit)
 - memory_brief(task_id, token_budget)
+- superbrain_catalog()
+- superbrain_search(query, limit)
+- superbrain_read(id, max_chars)
 
 stdio 采用 JSON-RPC 行协议；响应只走 stdout，日志走 stderr。
 """
@@ -25,6 +28,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from v2.knowledge import superbrain  # noqa: E402
 from v2.memory import store as memory  # noqa: E402
 
 TOOLS = [
@@ -73,6 +77,29 @@ TOOLS = [
         },
     },
     {
+        "name": "superbrain_catalog",
+        "description": "List Super Brain live knowledge/capability entries (read-only).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "superbrain_search",
+        "description": "Search Super Brain by id/title/triggers (read-only; no repo memory).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 20}},
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "superbrain_read",
+        "description": "Read one Super Brain entry (read-only; body truncated).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}, "max_chars": {"type": "integer", "default": 12000}},
+            "required": ["id"],
+        },
+    },
+    {
         "name": "memory_brief",
         "description": "Compile the current task context brief from shared memory.",
         "inputSchema": {
@@ -87,9 +114,10 @@ TOOLS = [
 
 
 class MemoryMCP:
-    def __init__(self, store: memory.MemoryStore, data_dir: Path) -> None:
+    def __init__(self, store: memory.MemoryStore, data_dir: Path, superbrain_root: Path | None = None) -> None:
         self.store = store
         self.data_dir = Path(data_dir)
+        self.superbrain_root = Path(superbrain_root) if superbrain_root else None
 
     def handle(self, request: dict[str, Any]) -> dict[str, Any] | None:
         method = str(request.get("method") or "")
@@ -110,7 +138,7 @@ class MemoryMCP:
             args = params.get("arguments") or {}
             try:
                 result = self._call(name, args)
-            except (memory.MemoryError, OSError, ValueError) as exc:
+            except (memory.MemoryError, superbrain.SuperBrainError, OSError, ValueError) as exc:
                 return self._ok(request_id, {
                     "content": [{"type": "text", "text": f"memory error: {exc}"}],
                     "isError": True,
@@ -149,6 +177,18 @@ class MemoryMCP:
                 project_id=str(args.get("project_id") or ""),
                 source="agent", tags=list(args.get("tags") or []), status="candidate",
             )
+        if name == "superbrain_catalog":
+            return {"items": superbrain.catalog(self.superbrain_root)}
+        if name == "superbrain_search":
+            return {"items": superbrain.search(
+                str(args.get("query") or ""), self.superbrain_root,
+                limit=int(args.get("limit") or 20),
+            )}
+        if name == "superbrain_read":
+            return superbrain.read(
+                str(args.get("id") or ""), self.superbrain_root,
+                max_chars=int(args.get("max_chars") or 12000),
+            )
         if name == "memory_brief":
             task = None
             task_id = str(args.get("task_id") or "")
@@ -176,10 +216,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="memory-mcp")
     parser.add_argument("--data-dir", default=os.environ.get("BANDI_DATA_DIR") or str(REPO_ROOT / "var"))
     parser.add_argument("--repo", default=os.getcwd())
+    parser.add_argument("--superbrain-root", default="")
     args = parser.parse_args(argv)
     data_dir = Path(args.data_dir)
     store = memory.default_store(data_dir, Path(args.repo))
-    server = MemoryMCP(store, data_dir)
+    server = MemoryMCP(store, data_dir, Path(args.superbrain_root) if args.superbrain_root else None)
     for line in sys.stdin:
         line = line.strip()
         if not line:

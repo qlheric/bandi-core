@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -280,35 +280,39 @@ def test_daily_chain_run_ids_spans_rotated_backup(tmp_path: Path) -> None:
     **红线**：日报的「总派单」取自事实日志 ⇒ 轮转一次就少算 ⇒ **数字骗人**。
     """
     log = tmp_path / "feishu-chain.jsonl"
-    # 昨天（2026-11-07）的两条记录已经轮转进备份。
+    today = date.today()
+    yesterday = today - timedelta(days=1)
+    # 昨天的两条记录已经轮转进备份（用相对日期，避免测试随日历过期）。
     _write(
-        tmp_path / "feishu-chain.jsonl.2026-11-07.1.bak",
+        tmp_path / ("feishu-chain.jsonl." + yesterday.isoformat() + ".1.bak"),
         "\n".join(
             [
-                _line(ts="2026-11-07T09:00:00", run_id="run_1", created=True),
-                _line(ts="2026-11-07T10:00:00", run_id="run_2", created=True),
+                _line(ts=yesterday.isoformat() + "T09:00:00", run_id="run_1", created=True),
+                _line(ts=yesterday.isoformat() + "T10:00:00", run_id="run_2", created=True),
             ]
         )
         + "\n",
     )
     # 今天的一条在当前文件里。
-    _write(log, _line(ts="2026-11-08T09:00:00", run_id="run_3", created=True) + "\n")
+    _write(log, _line(ts=today.isoformat() + "T09:00:00", run_id="run_3", created=True) + "\n")
 
     tz = daily._resolve_tz()
-    ids = daily.chain_run_ids(log, date="2026-11-07", tz=tz)
+    ids = daily.chain_run_ids(log, date=yesterday.isoformat(), tz=tz)
 
     assert ids == ["run_1", "run_2"], "昨天的派单数必须完整（跨备份）"
-    assert daily.chain_run_ids(log, date="2026-11-08", tz=tz) == ["run_3"]
+    assert daily.chain_run_ids(log, date=today.isoformat(), tz=tz) == ["run_3"]
 
 
 def test_console_chain_runs_spans_rotated_backup(tmp_path: Path) -> None:
     """控制台兜底：轮转后**老 run 仍在列表里**（跨备份读）。"""
     log = tmp_path / "feishu-chain.jsonl"
+    today = date.today()
+    yesterday = today - timedelta(days=1)
     _write(
-        tmp_path / "feishu-chain.jsonl.2026-11-07.1.bak",
-        _line(ts="2026-11-07T09:00:00", run_id="run_old", created=True) + "\n",
+        tmp_path / ("feishu-chain.jsonl." + yesterday.isoformat() + ".1.bak"),
+        _line(ts=yesterday.isoformat() + "T09:00:00", run_id="run_old", created=True) + "\n",
     )
-    _write(log, _line(ts="2026-11-08T09:00:00", run_id="run_new", created=True) + "\n")
+    _write(log, _line(ts=today.isoformat() + "T09:00:00", run_id="run_new", created=True) + "\n")
 
     runs = console.read_chain_runs(log)
 

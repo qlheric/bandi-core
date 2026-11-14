@@ -43,6 +43,9 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/memory/entries` | 记忆列表/候选（repo/global） |
 | `GET /api/memory/search` | 记忆检索（LIKE，CJK 安全） |
 | `GET /api/memory/brief` | 编译任务 Context Brief |
+| `GET /api/superbrain/catalog` | Super Brain 只读目录（live/未过期） |
+| `GET /api/superbrain/search?q=` | Super Brain 只读检索 |
+| `GET /api/superbrain/entries/{id}` | 条目元数据 / `…/read` 正文（只读） |
 | `GET /api/memory/audit` | 记忆写入/晋升/整理审计（只读） |
 | `GET /api/memory/projects` | 本库项目生命周期（active/closed） |
 | `POST /api/memory/entries` | 记一条候选/主动记忆（token 闸） |
@@ -208,6 +211,7 @@ from v2.console import jobs as jobs_mod
 from v2.console import leases as leases_mod
 from v2.console import merge_queue as merge_queue_mod
 from v2.console import metrics as metrics_mod
+from v2.knowledge import superbrain as superbrain_mod
 from v2.memory import store as memory_store_mod
 from v2.console import ops as ops_mod
 from v2.console import registry as registry_mod
@@ -1488,6 +1492,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if parts == ["ops", "doctor"]:
             self._serve_doctor()
             return
+        if parts[:1] == ["superbrain"]:
+            self._serve_superbrain(parts[1:], query)
+            return
         if parts[:1] == ["memory"]:
             self._serve_memory(parts[1:], query)
             return
@@ -2723,6 +2730,35 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if scope == "global":
             return memory_store_mod.SPACE_GLOBAL
         return memory_store_mod.repo_space(repo_id)
+
+    def _serve_superbrain(self, parts: list[str], query: Mapping[str, list[str]]) -> None:
+        """`GET /api/superbrain/*` —— 只读知识源。"""
+        root = getattr(self.app, "superbrain_root", None)
+        include_stale = str((query.get("include_stale") or ["0"])[0]).lower() in ("1", "true", "yes")
+        try:
+            if parts in ([], ["catalog"]):
+                items = superbrain_mod.catalog(root, include_stale=include_stale)
+                self._send_json(200, {"items": items, "count": len(items)})
+                return
+            if parts == ["search"]:
+                q = str((query.get("q") or [""])[0]).strip()
+                items = superbrain_mod.search(q, root, limit=int((query.get("limit") or ["20"])[0] or 20),
+                                              include_stale=include_stale)
+                self._send_json(200, {"items": items, "count": len(items), "query": q})
+                return
+            if len(parts) == 2 and parts[0] == "entries":
+                entry = superbrain_mod.get(urllib.parse.unquote(parts[1]), root, include_stale=True)
+                self._send_json(200, entry)
+                return
+            if len(parts) == 3 and parts[0] == "entries" and parts[2] == "read":
+                entry = superbrain_mod.read(urllib.parse.unquote(parts[1]), root,
+                                            max_chars=int((query.get("max_chars") or ["12000"])[0] or 12000))
+                self._send_json(200, entry)
+                return
+        except superbrain_mod.SuperBrainError as exc:
+            self._send_coded_error(404, "not_found", str(exc))
+            return
+        self._send_coded_error(404, "not_found", "Super Brain 路由不存在")
 
     def _serve_memory(self, parts: list[str], query: Mapping[str, list[str]]) -> None:
         """`GET /api/memory/*` —— 记忆检索/列表/Brief（只读）。"""

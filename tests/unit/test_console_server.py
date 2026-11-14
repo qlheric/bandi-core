@@ -2948,3 +2948,22 @@ def test_dispatch_agent_capability_guard(serve, tmp_path: Path) -> None:
                                body={"prompt": "x", "executor": "agent:hermes",
                                      "task_id": test["task"]["id"]})
         assert status == 400 and "只读" in raw, raw
+
+
+def test_superbrain_api_readonly(serve, tmp_path: Path, monkeypatch) -> None:
+    from v2.knowledge import superbrain
+    root = tmp_path / "brain"
+    (root / "30-工程").mkdir(parents=True)
+    (root / "30-工程" / "http.md").write_text(
+        "---\nid: test.http\ntitle: 测试知识\nstatus: live\ntriggers: [验收]\n---\n\n正文内容\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(superbrain, "DEFAULT_ROOT", root)
+    with serve(FakeM1()) as base:
+        status, raw, payload = fetch(base, "/api/superbrain/catalog")
+        assert status == 200 and payload["count"] == 1, raw
+        from urllib.parse import quote
+        status, raw, payload = fetch(base, "/api/superbrain/search?q=" + quote("验收"))
+        assert status == 200 and payload["items"][0]["id"] == "test.http", raw
+        status, raw, payload = fetch(base, "/api/superbrain/entries/test.http/read")
+        assert status == 200 and "正文内容" in payload["body"], raw

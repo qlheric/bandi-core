@@ -695,6 +695,38 @@
       "testIds": [
         "test_business_task_types"
       ]
+    },
+    {
+      "id": "R-SUPERBRAIN",
+      "text": "Super Brain 只读知识源：live/未过期索引、hash、search/read、pointer mount、API/CLI/MCP，不写 vault",
+      "refs": [
+        {
+          "file": "v2/knowledge/superbrain.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/superbrain.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/memory_mcp.py",
+          "line": 1
+        },
+        {
+          "file": "docs/superbrain-source.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_catalog_filters_live_and_stale",
+        "test_read_hash_and_pointer",
+        "test_mcp_superbrain_tools",
+        "test_superbrain_api_readonly"
+      ]
     }
   ]
 }
