@@ -1016,6 +1016,14 @@ class ConsoleApp:
             context_pack = str(pack.get("path") or "")
         except Exception as exc:  # noqa: BLE001 - 记忆不可用不挡干活
             print(f"写 Context Pack 失败（{job_id}）：{type(exc).__name__}: {exc}")
+        traceparent = str(job.get("traceparent") or "")
+        if traceparent:
+            try:
+                trace_file = Path(made["path"]) / ".bandi" / "traceparent"
+                trace_file.parent.mkdir(parents=True, exist_ok=True)
+                trace_file.write_text(traceparent + "\n", encoding="utf-8")
+            except OSError as exc:
+                print(f"写 traceparent 失败（{job_id}）：{exc}")
         lease_name = "repo:" + (Path(self.repo_root).name or "workspace")
         owner = "job:" + job_id
         try:

@@ -148,6 +148,17 @@ def _argv0(cmd: str) -> list[str]:
     return [cmd]
 
 
+def _trace_env(cwd: Path | None) -> dict[str, str]:
+    """从 worktree `.bandi/traceparent` 读 traceparent（fail-open）。"""
+    if cwd is None:
+        return {}
+    try:
+        value = (Path(cwd) / ".bandi" / "traceparent").read_text(encoding="utf-8").strip()
+    except OSError:
+        return {}
+    return {"TRACEPARENT": value} if value.startswith("00-") else {}
+
+
 def _run_cli(
     adapter: AgentAdapter,
     prompt: str,
@@ -177,11 +188,13 @@ def _run_cli(
         argv.append(prompt)
     else:
         raise AgentAdapterError(f"{adapter.id} 应走 executors_adapters，不走 CLI 分支")
+    env = dict(os.environ)
+    env.update(_trace_env(cwd))
     try:
         result = subprocess.run(
             argv, cwd=str(cwd) if cwd is not None else None,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=float(timeout_s), check=False,
+            timeout=float(timeout_s), check=False, env=env,
         )
     except subprocess.TimeoutExpired:
         return AdapterResult(ok=False, error="timeout", duration_ms=int((time.monotonic() - started) * 1000), executor=adapter.id)

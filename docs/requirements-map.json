@@ -768,7 +768,8 @@
       "testIds": [
         "test_traceparent_roundtrip",
         "test_jsonl_span_and_read",
-        "test_trace_fail_open"
+        "test_trace_fail_open",
+        "test_codex_args_readonly_and_write"
       ]
     }
   ]

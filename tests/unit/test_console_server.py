@@ -2658,6 +2658,7 @@ def test_dispatch_runs_in_task_worktree_and_releases_lease(serve, tmp_path: Path
         assert Path(seen[0]).resolve() != repo.resolve()
         context_file = Path(seen[0]) / ".bandi" / "context" / "context.md"
         assert context_file.is_file()
+        assert (Path(seen[0]) / ".bandi" / "traceparent").is_file()
         context_text = context_file.read_text(encoding="utf-8")
         assert "任务级 Brief 验证" in context_text and "p-job" in context_text
         _s, _r, trace = fetch(base, "/api/traces/" + bound["task"]["id"])
