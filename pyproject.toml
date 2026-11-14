@@ -16,6 +16,8 @@ dependencies = ["jsonschema>=4.20", "tzdata>=2024.1", "lark-oapi>=1.7.5"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# Cursor CLI 在 Windows 无 TTY 下会卡住；pywinpty 只在本机启用。
+pty = ["pywinpty>=3.1.2; sys_platform == 'win32'"]
 
 [tool.setuptools.packages.find]
 # 只把 v2 当包；vendor/ 与 tests/ 不是包（否则 setuptools 扁平布局发现多个顶层

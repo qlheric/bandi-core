@@ -15,7 +15,7 @@
 | Codex CLI | `~/.codex/config.toml` 当前 model | `agent:codex-cli\|model` | 当前账号对 gpt-6-astra 等报 model_not_found；需配中转站/profile |
 | Kimi Code | adapter 默认 | `agent:kimi-code\|model` | 只读分析 |
 | Hermes | adapter 默认 | `agent:hermes\|model` | 未做模型目录 |
-| Cursor | `cursor-agent --list-models`（扩展内置） | `agent:cursor-agent\|model` | CLI 2026.11.13 已登录；支持 `--print --mode plan`，模型目录已接 |
+| Cursor | `cursor-agent --list-models`（扩展内置） | `agent:cursor-agent\|model` | CLI 2026.11.13 已登录；PTY 包装后可 headless；36 个模型 |
 
 ## 明确没做
 

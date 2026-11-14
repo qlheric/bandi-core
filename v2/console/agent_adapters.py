@@ -22,8 +22,10 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,8 +58,7 @@ _ADAPTERS: dict[str, AgentAdapter] = {
     "hermes": AgentAdapter("hermes", "Hermes", "hermes", False, "hermes"),
     "opencode": AgentAdapter("opencode", "OpenCode", "opencode", False, "opencode", "opencode/deepseek-v4.1-flash-free"),
     # 以下没有可用的非交互 CLI：明确 unsupported，不假装可派活。
-    "cursor-agent": AgentAdapter("cursor-agent", "Cursor Agent", "cursor-agent", True, "cursor", "",
-                                 write_supported=True, headless=False),
+    "cursor-agent": AgentAdapter("cursor-agent", "Cursor Agent", "cursor-agent", True, "cursor", ""),
     "minimax-code": AgentAdapter("minimax-code", "MiniMax Code", "", False, "unsupported", write_supported=False),
     "dsh-lead": AgentAdapter("dsh-lead", "DSH（脑）", "", False, "unsupported", write_supported=False),
 }
@@ -187,6 +188,89 @@ def _trace_env(cwd: Path | None) -> dict[str, str]:
     return {"TRACEPARENT": value} if value.startswith("00-") else {}
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
+
+
+def _cursor_argv(base: list[str], prompt: str, model: str, readonly: bool) -> list[str]:
+    argv = [*base, "-p", "--output-format", "text", "--trust"]
+    if readonly:
+        argv += ["--mode", "plan"]
+    if model:
+        argv += ["--model", model]
+    argv.append(prompt)
+    return argv
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", str(text or ""))
+
+
+def _run_cursor_pty(
+    adapter: AgentAdapter,
+    prompt: str,
+    *,
+    model: str,
+    cwd: Path | None,
+    timeout_s: float,
+    readonly: bool,
+) -> AdapterResult:
+    """Cursor CLI 需要 TTY；用 pywinpty 起伪终端，避免管道模式卡死。"""
+    started = time.monotonic()
+    try:
+        from winpty import PtyProcess
+    except ImportError:
+        return AdapterResult(ok=False, error="Cursor 需要 pywinpty（pip install pywinpty）", executor=adapter.id)
+    try:
+        base = _argv0(_command_for(adapter))
+        env = dict(os.environ)
+        env.update(_trace_env(cwd))
+        process = PtyProcess.spawn(
+            _cursor_argv(base, prompt, model, readonly),
+            cwd=str(cwd) if cwd is not None else None,
+            env=env,
+        )
+    except (OSError, RuntimeError) as exc:
+        return AdapterResult(ok=False, error=f"{type(exc).__name__}: {exc}", executor=adapter.id)
+    chunks: list[str] = []
+
+    def _reader() -> None:
+        while True:
+            try:
+                data = process.read(4096)
+            except EOFError:
+                break
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + max(1.0, float(timeout_s))
+    while time.monotonic() < deadline and process.isalive():
+        time.sleep(0.05)
+    timed_out = process.isalive()
+    if timed_out:
+        try:
+            process.terminate(force=True)
+        except (OSError, RuntimeError):
+            pass
+    reader.join(timeout=2.0)
+    text = _strip_ansi("".join(chunks)).strip()
+    duration_ms = int((time.monotonic() - started) * 1000)
+    exit_code = None if timed_out else process.exitstatus
+    return AdapterResult(
+        ok=(not timed_out and exit_code == 0),
+        exit=exit_code,
+        text=text[:200],
+        duration_ms=duration_ms,
+        error="timeout" if timed_out else ("" if exit_code == 0 else text[-500:]),
+        executor=adapter.id,
+        artifacts=_collect_artifacts(cwd) if (not timed_out and exit_code == 0 and not readonly) else [],
+    )
+
+
 def _run_cli(
     adapter: AgentAdapter,
     prompt: str,
@@ -215,12 +299,7 @@ def _run_cli(
             argv += ["-m", model]
         argv.append(prompt)
     elif adapter.kind == "cursor":
-        argv = [*base, "-p", "--output-format", "text", "--trust"]
-        if readonly:
-            argv += ["--mode", "plan"]
-        if model:
-            argv += ["--model", model]
-        argv.append(prompt)
+        argv = _cursor_argv(base, prompt, model, readonly)
     else:
         raise AgentAdapterError(f"{adapter.id} 应走 executors_adapters，不走 CLI 分支")
     env = dict(os.environ)
@@ -267,6 +346,9 @@ def run_agent(
     if readonly and not adapter.readonly_supported:
         raise AgentAdapterError(f"{adapter.name} 未证明只读，拒绝 readonly 任务")
     workdir = Path(cwd) if cwd is not None else None
+    if adapter.kind == "cursor":
+        return _run_cursor_pty(adapter, prompt, model=model, cwd=workdir,
+                               timeout_s=timeout_s, readonly=readonly)
     if adapter.kind in ("claude", "kimi"):
         impl = executors_adapters.make_adapter(adapter.kind)
         result = impl.run(

@@ -19,7 +19,7 @@ def test_adapters_registered() -> None:
             "cursor-agent", "minimax-code", "dsh-lead"} <= ids
     by_id = {item["id"]: item for item in agent_adapters.list_adapters()}
     assert by_id["codex-cli"]["headless"] is True
-    assert by_id["cursor-agent"]["headless"] is False
+    assert by_id["cursor-agent"]["headless"] is True
     assert by_id["claude-code"]["write_supported"] is False
     assert by_id["kimi-code"]["write_supported"] is False
     assert by_id["codex-cli"]["write_supported"] is True
