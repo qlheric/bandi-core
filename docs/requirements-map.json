@@ -795,6 +795,29 @@
         "test_unknown_retry_is_rejected",
         "test_reviewer_must_be_independent"
       ]
+    },
+    {
+      "id": "R-EVAL",
+      "text": "独立 eval runner：只读冻结 artifact、确定性 assertion、PASS/FAIL/UNKNOWN、JSONL ledger；judge 不进硬门禁",
+      "refs": [
+        {
+          "file": "v2/eval/runner.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/eval_runner.py",
+          "line": 1
+        },
+        {
+          "file": "docs/m2-m3-superbrain-plan.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_freeze_and_pass_deterministic",
+        "test_mutated_workspace_fails_frozen_hash",
+        "test_ledger_append"
+      ]
     }
   ]
 }
