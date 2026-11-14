@@ -48,6 +48,7 @@ def test_unsupported_agent_fails_cleanly() -> None:
 def test_codex_args_readonly_and_write(monkeypatch, tmp_path: Path) -> None:
     seen = []
     envs = []
+    stdins = []
 
     class Result:
         returncode = 0
@@ -57,6 +58,7 @@ def test_codex_args_readonly_and_write(monkeypatch, tmp_path: Path) -> None:
     def fake_run(argv, **kwargs):
         seen.append(list(argv))
         envs.append(dict(kwargs.get("env") or {}))
+        stdins.append(kwargs.get("stdin"))
         return Result()
 
     (tmp_path / ".bandi").mkdir()
@@ -70,3 +72,4 @@ def test_codex_args_readonly_and_write(monkeypatch, tmp_path: Path) -> None:
     assert codex_calls[1][1:5] == ["exec", "--skip-git-repo-check", "--sandbox", "workspace-write"]
     assert codex_calls[0][-1] == "hello" and "-m" in codex_calls[0]
     assert envs[0]["TRACEPARENT"].startswith("00-")
+    assert stdins[0] is not None

@@ -1083,7 +1083,10 @@ class ConsoleApp:
         if event_type is None:
             return
         try:
-            task = tasks_mod.find_task_by_job(data_dir, job_id)
+            bound_id = str(job.get("task_id") or "").strip()
+            task = tasks_mod.get_task(data_dir, bound_id) if bound_id else None
+            if task is None:
+                task = tasks_mod.find_task_by_job(data_dir, job_id)
             if task is None:
                 made = tasks_mod.create_task(
                     data_dir,
@@ -1099,6 +1102,8 @@ class ConsoleApp:
                 data_dir,
                 str(task["id"]),
                 event_type,
+                agent=str(job.get("executor") or ""),
+                job_id=job_id,
                 note=("job " + state) if state != "ok" else "控制台派活完成",
                 idempotency_key="job:" + job_id + ":" + state,
             )
@@ -1106,6 +1111,50 @@ class ConsoleApp:
             print(f"任务账同步失败（job={job_id} state={state}）：{type(exc).__name__}: {exc}")
         self._trace_job(job, "job." + state, "ok" if state == "ok" else ("error" if state in ("failed", "timeout") else "ok"),
                         state=state)
+
+    def _commit_job_changes(self, job: Mapping[str, Any]) -> bool:
+        """成功 job 的 worktree 若有改动 ⇒ 由 Task Kernel 提交到分支。"""
+        job_id = str(job.get("job_id") or "")
+        try:
+            manager = worktrees_mod.WorktreeManager(Path(self.repo_root), Path(self.data_dir))
+            workspace = manager.path_for("job_" + job_id)
+        except Exception as exc:  # noqa: BLE001
+            print(f"定位 worktree 失败（{job_id}）：{exc}")
+            return False
+        if not workspace.is_dir():
+            print(f"worktree 不存在，跳过提交（{job_id}）")
+            return False
+        try:
+            status = subprocess.run(
+                ["git", "-C", str(workspace), "status", "--porcelain"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+            if status.returncode != 0:
+                print(f"读取 worktree 状态失败（{job_id}）：{status.stderr[:200]}")
+                return False
+            if not status.stdout.strip():
+                print(f"job 没有文件改动，跳过合并（{job_id}）")
+                return False
+            add = subprocess.run(
+                ["git", "-C", str(workspace), "add", "-A", "--", ".", ":(exclude).bandi"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+            if add.returncode != 0:
+                print(f"暂存改动失败（{job_id}）：{add.stderr[:200]}")
+                return False
+            commit = subprocess.run(
+                ["git", "-C", str(workspace), "-c", "user.name=Bandi Task Kernel",
+                 "-c", "user.email=task-kernel@bandi.local", "commit", "-m",
+                 f"job {job_id}: {job.get('executor') or 'worker'}"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            )
+            if commit.returncode != 0:
+                print(f"提交 worktree 失败（{job_id}）：{(commit.stderr or commit.stdout)[:300]}")
+                return False
+            return True
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"提交 worktree 异常（{job_id}）：{exc}")
+            return False
 
     def _on_job_finished(self, job: Mapping[str, Any]) -> None:
         """一个派活任务跑完 ⇒ **补一条操作流水终态**（与提交那条同一个 `audit_id`）。
@@ -1126,13 +1175,14 @@ class ConsoleApp:
             except Exception as exc:  # noqa: BLE001 - 释放失败只记录，不改 job 结论
                 print(f"释放 repo lease 失败（{job_id}）：{exc}")
         if str(job.get("status") or "") == jobs_mod.STATUS_OK and job.get("branch"):
-            try:
-                merge_queue_mod.enqueue(
-                    Path(self.data_dir), job_id, str(job.get("branch")),
-                    target=str(job.get("merge_target") or "main"),
-                )
-            except Exception as exc:  # noqa: BLE001 - 入合并队列失败不改变 job 结论
-                print(f"加入合并队列失败（{job_id}）：{exc}")
+            if self._commit_job_changes(job):
+                try:
+                    merge_queue_mod.enqueue(
+                        Path(self.data_dir), job_id, str(job.get("branch")),
+                        target=str(job.get("merge_target") or "main"),
+                    )
+                except Exception as exc:  # noqa: BLE001 - 入合并队列失败不改变 job 结论
+                    print(f"加入合并队列失败（{job_id}）：{exc}")
         entry_id = str(job.get("audit_id") or "")
         if not entry_id:
             return

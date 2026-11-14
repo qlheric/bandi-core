@@ -194,7 +194,7 @@ def _run_cli(
         result = subprocess.run(
             argv, cwd=str(cwd) if cwd is not None else None,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=float(timeout_s), check=False, env=env,
+            timeout=float(timeout_s), check=False, env=env, stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired:
         return AdapterResult(ok=False, error="timeout", duration_ms=int((time.monotonic() - started) * 1000), executor=adapter.id)

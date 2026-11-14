@@ -2626,6 +2626,9 @@ def test_dispatch_runs_in_task_worktree_and_releases_lease(serve, tmp_path: Path
     def factory(executor: str, workspace: str | None = None) -> Any:
         def worker(prompt: str) -> Any:
             seen.append(workspace)
+            if workspace:
+                target = Path(workspace) / "README.md"
+                target.write_text(target.read_text(encoding="utf-8") + "changed by fake worker\n", encoding="utf-8")
             return RouteFakeJobResult(success=True, text="在 worktree 里干完了")
         return worker
 
@@ -2661,6 +2664,18 @@ def test_dispatch_runs_in_task_worktree_and_releases_lease(serve, tmp_path: Path
         assert (Path(seen[0]) / ".bandi" / "traceparent").is_file()
         context_text = context_file.read_text(encoding="utf-8")
         assert "任务级 Brief 验证" in context_text and "p-job" in context_text
+        _s, _r, after = fetch(base, "/api/tasks/" + bound["task"]["id"])
+        assert after["status"] == "done" and after["job_id"] == job_id, after
+        queue = {}
+        queue_deadline = time.monotonic() + 15.0
+        while time.monotonic() < queue_deadline:
+            _s, _r, queue = fetch(base, "/api/merge-queue")
+            if any(item.get("task_id") == job_id and item.get("status") == "queued"
+                   for item in (queue.get("items") or [])):
+                break
+            time.sleep(0.05)
+        assert any(item.get("task_id") == job_id and item.get("status") == "queued"
+                   for item in (queue.get("items") or [])), queue
         _s, _r, trace = fetch(base, "/api/traces/" + bound["task"]["id"])
         assert _s == 200 and trace["count"] >= 2, trace
         assert any(item["name"].startswith("job.") for item in trace["spans"])

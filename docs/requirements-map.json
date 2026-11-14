@@ -818,6 +818,32 @@
         "test_mutated_workspace_fails_frozen_hash",
         "test_ledger_append"
       ]
+    },
+    {
+      "id": "R-FIRST-RUN",
+      "text": "首跑：隔离 repo/console、Agent 改 README、Task Kernel 自动提交、MergeQueue 合并、trace/eval；Codex 线路与 Feishu 待",
+      "refs": [
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/tasks.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/agent_adapters.py",
+          "line": 1
+        },
+        {
+          "file": "docs/first-run-2026-11-15.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_dispatch_runs_in_task_worktree_and_releases_lease",
+        "test_codex_args_readonly_and_write"
+      ]
     }
   ]
 }
