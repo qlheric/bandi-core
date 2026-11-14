@@ -64,3 +64,19 @@ def test_brief_written_to_context_pack(tmp_path: Path) -> None:
     out = memory.write_context_pack(tmp_path / "worktree", brief)
     assert Path(out["path"]).is_file()
     assert "不许改主仓" in Path(out["path"]).read_text(encoding="utf-8")
+
+def test_consolidation_generates_playbook_candidate(tmp_path: Path) -> None:
+    db = memory.MemoryStore(tmp_path / "memory.db")
+    repo = memory.repo_space("repo-p")
+    db.remember(title="项目事实", body="有 2 个完成任务", kind="fact",
+                space_id=repo, repo_id="repo-p", project_id="p3", status="active", source="verified")
+    tasks = [
+        {"id": "t1", "title": "拆需求", "status": "done", "agent": "pm", "result": {"summary": "需求拆完"}},
+        {"id": "t2", "title": "实现", "status": "done", "agent": "dev", "result": {"summary": "代码完成"}},
+    ]
+    result = db.consolidate_project("repo-p", "p3", actor="lead", tasks=tasks)
+    assert result["playbook_id"]
+    playbook = db.get(result["playbook_id"])
+    assert playbook["kind"] == "playbook"
+    assert "t1" in playbook["body"] and "t2" in playbook["body"]
+    assert result["archive_id"]

@@ -2354,24 +2354,44 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             )
             try:
                 mem_store = memory_store_mod.default_store(Path(self.app.data_dir), Path(self.app.repo_root))
-                summary_text = str((task.get("result") or {}).get("summary") or "")
-                commands = (task.get("result") or {}).get("commands") or []
+                result_data = task.get("result") or {}
+                delta = result_data.get("context_delta") or {}
+                project_id = str(body.get("project_id") or "")
+                space_id = memory_store_mod.repo_space(mem_store.repo_id)
+                provenance = {"task_id": task_id, "audit_id": entry_id, "project_id": project_id}
+                for item in delta.get("decisions") or []:
+                    mem_store.remember(
+                        title="决策：" + str(item.get("title") or ""),
+                        body=str(item.get("body") or ""),
+                        kind="decision", space_id=space_id, repo_id=mem_store.repo_id,
+                        project_id=project_id, source="agent", provenance=provenance,
+                        tags=["context_delta", "task_result"], status="candidate",
+                    )
+                for item in delta.get("facts") or []:
+                    mem_store.remember(
+                        title="事实：" + str(item.get("title") or ""),
+                        body=str(item.get("body") or ""),
+                        kind="fact", space_id=space_id, repo_id=mem_store.repo_id,
+                        project_id=project_id, source="agent", provenance=provenance,
+                        tags=["context_delta", "task_result"], status="candidate",
+                    )
+                summary_text = str(result_data.get("summary") or "")
+                commands = result_data.get("commands") or []
                 body_text = summary_text
                 if commands:
                     body_text += "\n\ncommands:\n" + "\n".join(
                         str(c.get("cmd") or "") + " -> " + str(c.get("exit")) for c in commands if isinstance(c, dict)
                     )
+                for key, label in (("open_questions", "开放问题"), ("files", "改动文件"), ("next_actions", "下一步")):
+                    items = delta.get(key) or []
+                    if items:
+                        body_text += "\n\n" + label + ":\n" + "\n".join("- " + str(x) for x in items)
                 mem_store.remember(
                     title="结果：" + str(task.get("title") or task_id),
                     body=body_text or "任务完成，无摘要",
-                    kind="episodic",
-                    space_id=memory_store_mod.repo_space(mem_store.repo_id),
-                    repo_id=mem_store.repo_id,
-                    project_id=str(body.get("project_id") or ""),
-                    source="agent",
-                    provenance={"task_id": task_id, "audit_id": entry_id},
-                    tags=["task_result"],
-                    status="candidate",
+                    kind="episodic", space_id=space_id, repo_id=mem_store.repo_id,
+                    project_id=project_id, source="agent", provenance=provenance,
+                    tags=["task_result"], status="candidate",
                 )
             except Exception as exc:  # noqa: BLE001 - 记忆候选失败不回滚任务结果
                 print(f"写结果候选记忆失败（{task_id}）：{type(exc).__name__}: {exc}")
@@ -2697,13 +2717,24 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             project_id = str(body.get("project_id") or "")
             if not project_id:
                 raise memory_store_mod.MemoryError("project_id 不能为空")
-            result = store.consolidate_project(store.repo_id, project_id, actor=actor)
+            task_ids = list(body.get("task_ids") or [])
+            tasks = []
+            for task_id in task_ids:
+                task = tasks_mod.get_task(Path(self.app.data_dir), str(task_id))
+                if task is None:
+                    raise memory_store_mod.MemoryError(f"证据任务不存在：{task_id}")
+                tasks.append(task)
+            result = store.consolidate_project(
+                store.repo_id, project_id, actor=actor,
+                tasks=tasks, project_name=str(body.get("project_name") or ""),
+            )
         except memory_store_mod.MemoryError as exc:
             self._finish_write_log(write_log, audit_id, action, started, "error", str(exc))
             self._send_coded_error(400, "bad_request", str(exc))
             return
         self._finish_write_log(write_log, audit_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
-                               after={"project_id": project_id, "count": result.get("count")})
+                               after={"project_id": project_id, "count": result.get("count"),
+                                      "playbook_id": result.get("playbook_id")})
         self._send_json(200, {"result": result, "audit_id": audit_id})
 
     def _serve_events(self) -> None:

@@ -67,12 +67,22 @@
 - 不存聊天记录/密钥；只存结论 + 出处；
 - 跨库隔离；全局晋升需要显式签核。
 
-## 当前边界（M0）
+## M2 已完成
+
+- Result Envelope 支持结构化 `context_delta`：`decisions/facts/open_questions/files/next_actions`；决策/事实自动落候选，开放问题/文件进 episodic。
+- 项目结束整理支持 `task_ids` 证据：
+  - 生成项目档案候选（记忆 + 任务结果）；
+  - ≥2 个完成任务时生成「观察到的流程」playbook 候选，必须 Lead 签核；
+  - 不自动改全局 active。
+- 检索排序：owner > verified > agent；playbook/decision 优先，再看更新时间。
+
+## 当前边界（M2）
+
+
 
 - 检索是 SQLite `LIKE`（CJK 安全），不是向量检索；量大后再加 FTS/向量/rerank；
-- 项目整理只做“复制为全局候选”，不做 LLM 自动归纳 playbook；
-- Result → episodic candidate 已接；`context_delta` 尚未结构化写入；
-- 已有任务的依赖编辑已支持，但 `project_id` 仍需调用方传入。
+- playbook 候选是“从已完成任务账观察出的流程”，不是 LLM 自动归纳；
+- `project_id` 仍需调用方传入；向量/rerank 检索未做。
 
 ## 文件
 

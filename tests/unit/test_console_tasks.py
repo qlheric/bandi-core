@@ -187,3 +187,22 @@ def test_set_dependencies_and_cycle(tmp_path: Path) -> None:
         tasks.set_dependencies(tmp_path, first["task"]["id"], ["task_missing"])
     cleared = tasks.set_dependencies(tmp_path, second["task"]["id"], [], actor="lead")
     assert cleared["depends_on"] == []
+
+def test_context_delta_validation(tmp_path: Path) -> None:
+    task = tasks.create_task(tmp_path, title="带 delta 的任务")
+    result = tasks.record_result(tmp_path, task["task"]["id"], {
+        "summary": "完成", "verdict": "PASS",
+        "context_delta": {
+            "decisions": [{"title": "缓存先不做", "body": "数据量不足以支撑缓存"}],
+            "facts": ["任务端口是 18086"],
+            "open_questions": ["是否要灰度？"],
+            "files": ["v2/console/server.py"],
+        },
+    })
+    delta = result["result"]["context_delta"]
+    assert delta["decisions"][0]["title"] == "缓存先不做"
+    assert delta["facts"][0]["title"] == "任务端口是 18086"
+    with pytest.raises(tasks.TaskError):
+        tasks.record_result(tmp_path, task["task"]["id"], {
+            "summary": "坏", "context_delta": {"decisions": "not-a-list"},
+        })

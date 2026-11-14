@@ -2833,3 +2833,20 @@ def test_memory_api_flow(serve, tmp_path: Path) -> None:
                                     body={"project_id": "p1", "actor": "lead"})
         assert status == 200, raw
         assert "count" in result["result"]
+
+def test_result_delta_writes_candidates(serve, tmp_path: Path) -> None:
+    with serve(FakeM1()) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        _s, _r, task = fetch(base, "/api/tasks", method="POST", headers=headers, body={"title": "写记忆的任务"})
+        tid = task["task"]["id"]
+        status, raw, _ = fetch(base, "/api/tasks/" + tid + "/result", method="POST", headers=headers,
+                               body={"summary": "完成", "verdict": "PASS", "project_id": "p-mem",
+                                     "context_delta": {"decisions": [{"title": "用共享记忆", "body": "先读 Brief"}],
+                                                       "facts": ["候选默认不生效"]}})
+        assert status == 200, raw
+        status, raw, listing = fetch(base, "/api/memory/entries?scope=repo&status=candidate")
+        titles = {item["title"] for item in listing["items"]}
+        assert "决策：用共享记忆" in titles
+        assert "事实：候选默认不生效" in titles
+        assert any(item["kind"] == "episodic" for item in listing["items"])

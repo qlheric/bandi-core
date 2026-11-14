@@ -270,9 +270,12 @@ class MemoryStore:
             like = "%" + token.replace("%", "\\%").replace("_", "\\_") + "%"
             values.extend([like, like, like])
         # where 只由静态 clause 拼成，所有值都走参数；不拼用户输入。
-        sql = "SELECT * FROM entries WHERE {where} ORDER BY updated_at DESC LIMIT ?".format(
-            where=" AND ".join(clauses)
-        )
+        sql = (
+            "SELECT * FROM entries WHERE {where} "
+            "ORDER BY CASE source WHEN 'owner' THEN 0 WHEN 'verified' THEN 1 ELSE 2 END, "
+            "CASE kind WHEN 'playbook' THEN 0 WHEN 'decision' THEN 1 ELSE 2 END, "
+            "updated_at DESC LIMIT ?"
+        ).format(where=" AND ".join(clauses))
         values.append(max(1, min(int(limit), 100)))
         with self._connect() as conn:
             rows = conn.execute(sql, values).fetchall()
@@ -383,8 +386,16 @@ class MemoryStore:
             "entry_count": len(entries),
         }
 
-    def consolidate_project(self, repo_id: str, project_id: str, *, actor: str = "") -> dict[str, Any]:
-        """项目结束：把仓库内 active 记忆复制成全局候选，等签核晋升。"""
+    def consolidate_project(
+        self,
+        repo_id: str,
+        project_id: str,
+        *,
+        actor: str = "",
+        tasks: Iterable[Mapping[str, Any]] | None = None,
+        project_name: str = "",
+    ) -> dict[str, Any]:
+        """项目结束：仓库记忆 → 全局候选；有任务证据时再生成项目档案/playbook 候选。"""
         if not str(actor or "").strip():
             raise MemoryError("整理项目必须写 actor")
         source_space = repo_space(repo_id)
@@ -408,7 +419,89 @@ class MemoryStore:
                 created.append(result)
             else:
                 skipped.append(entry["id"])
-        return {"project_id": project_id, "created": created, "skipped": skipped, "count": len(created)}
+
+        task_list = [dict(task) for task in (tasks or [])]
+        archive_id = ""
+        playbook_id = ""
+        if entries or task_list:
+            archive_lines = [
+                "# 项目档案候选：%s" % (project_name or project_id),
+                "",
+                "- project_id: %s" % project_id,
+                "- repo_id: %s" % repo_id,
+                "- 记忆条目: %d" % len(entries),
+                "- 任务: %d" % len(task_list),
+                "",
+                "## 记忆要点",
+                "",
+            ]
+            archive_lines += ["- [%s] %s：%s" % (e["kind"], e["title"], str(e["body"])[:300]) for e in entries]
+            if task_list:
+                archive_lines += ["", "## 任务证据", ""]
+                for task in task_list:
+                    result = task.get("result") or {}
+                    archive_lines.append(
+                        "- %s [%s] %s" % (
+                            task.get("title") or task.get("id") or "任务",
+                            task.get("status") or "",
+                            str(result.get("summary") or "")[:300],
+                        )
+                    )
+            archive = self.remember(
+                title="项目档案：" + (project_name or project_id),
+                body="\n".join(archive_lines),
+                kind="episodic", space_id=SPACE_GLOBAL, repo_id="", project_id=project_id,
+                source="agent",
+                provenance={"consolidated_by": actor, "source_repo": repo_id, "project_id": project_id},
+                tags=["project_archive", "consolidation"], status="candidate",
+            )
+            archive_id = archive["id"]
+            created.append(archive)
+
+            completed = [task for task in task_list if str(task.get("status")) in ("done", "verified", "review")]
+            if len(completed) >= 2:
+                steps = []
+                for index, task in enumerate(completed, 1):
+                    result = task.get("result") or {}
+                    steps.append(
+                        "%d. %s（%s）— %s" % (
+                            index, task.get("title") or task.get("id"), task.get("agent") or "未分配",
+                            str(result.get("summary") or "")[:240],
+                        )
+                    )
+                body = "\n".join([
+                    "# 观察到的流程（候选，不是定论）",
+                    "",
+                    "- project_id: " + project_id,
+                    "- 证据任务: " + ", ".join(str(task.get("id") or "") for task in completed),
+                    "",
+                    "## 步骤",
+                    "",
+                    *steps,
+                    "",
+                    "## 边界",
+                    "",
+                    "这是从已完成任务账自动整理的候选，需 Lead 审阅后晋升为全局 playbook。",
+                ])
+                playbook = self.remember(
+                    title="工作流候选：" + (project_name or project_id),
+                    body=body, kind="playbook", space_id=SPACE_GLOBAL, repo_id="",
+                    project_id=project_id, source="agent",
+                    provenance={"consolidated_by": actor, "source_repo": repo_id,
+                                "task_ids": [str(task.get("id") or "") for task in completed]},
+                    tags=["playbook", "consolidation"], status="candidate",
+                )
+                playbook_id = playbook["id"]
+                created.append(playbook)
+        return {
+            "project_id": project_id,
+            "created": created,
+            "skipped": skipped,
+            "count": len(created),
+            "archive_id": archive_id,
+            "playbook_id": playbook_id,
+            "task_count": len(task_list),
+        }
 
 
 def default_store(data_dir: Path, repo_root: Path | None = None) -> "MemoryStore":

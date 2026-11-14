@@ -514,6 +514,33 @@ def validate_result(result: Mapping[str, Any], *, task_type: str = "general") ->
             raise TaskError(f"result.{key} 必须是数组")
     if "tests" in payload and not isinstance(payload["tests"], Mapping):
         raise TaskError("result.tests 必须是对象")
+    if "context_delta" in payload:
+        delta = payload.get("context_delta")
+        if not isinstance(delta, Mapping):
+            raise TaskError("result.context_delta 必须是对象")
+        clean_delta: dict[str, Any] = {}
+        for key in ("decisions", "facts"):
+            items = delta.get(key) or []
+            if not isinstance(items, list):
+                raise TaskError(f"context_delta.{key} 必须是数组")
+            clean_items: list[dict[str, str]] = []
+            for item in items:
+                if isinstance(item, str) and item.strip():
+                    clean_items.append({"title": item.strip()[:160], "body": item.strip()})
+                elif isinstance(item, Mapping) and str(item.get("title") or "").strip():
+                    clean_items.append({
+                        "title": str(item.get("title")).strip()[:160],
+                        "body": str(item.get("body") or item.get("title") or "").strip()[:2000],
+                    })
+                else:
+                    raise TaskError(f"context_delta.{key} 每项必须是字符串或 {{title,body}}")
+            clean_delta[key] = clean_items
+        for key in ("open_questions", "files", "next_actions"):
+            items = delta.get(key) or []
+            if not isinstance(items, list):
+                raise TaskError(f"context_delta.{key} 必须是数组")
+            clean_delta[key] = [str(item)[:500] for item in items]
+        payload["context_delta"] = clean_delta
     if "confidence" in payload:
         try:
             value = float(payload["confidence"])

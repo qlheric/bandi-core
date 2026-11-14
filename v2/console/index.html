@@ -3351,6 +3351,12 @@ async function openTaskDrawer(taskId) {
         ? '<div class="drawer__kv"><b>artifacts</b><span>' + r.artifacts.map(function (a) {
             return esc((a.path || a.name || "—") + (a.hash ? " · " + a.hash : ""));
           }).join("<br>") + "</span></div>" : "")
+      + (r.context_delta && Array.isArray(r.context_delta.decisions) && r.context_delta.decisions.length
+        ? '<div class="drawer__kv"><b>决策 delta</b><span>' + r.context_delta.decisions.map(function (x) {
+            return esc(x.title || x.body || "");
+          }).join("<br>") + "</span></div>" : "")
+      + (r.context_delta && Array.isArray(r.context_delta.open_questions) && r.context_delta.open_questions.length
+        ? '<div class="drawer__kv"><b>开放问题</b><span>' + r.context_delta.open_questions.map(esc).join("<br>") + "</span></div>" : "")
       + "</div>";
   }
   html += '<div class="drawer__section"><h3>推进</h3><div class="drawer__actions">'
@@ -4344,12 +4350,19 @@ async function promoteMemory(entryId, target) {
 async function consolidateMemory() {
   const projectId = window.prompt("项目 ID（库内项目结束后整理）");
   if (!projectId) { return; }
+  const taskIds = window.prompt("证据任务 ID（逗号分隔；有 ≥2 个完成任务才会生成 workflow 候选）", "");
+  if (taskIds === null) { return; }
   const actor = window.prompt("整理人", "lead");
   if (!actor) { return; }
-  const res = await postJSON("/api/memory/consolidate", { project_id: projectId, actor: actor });
+  const res = await postJSON("/api/memory/consolidate", {
+    project_id: projectId, actor: actor,
+    task_ids: taskIds.split(",").map(function (s) { return s.trim(); }).filter(Boolean),
+  });
   if (!res.ok) { alert("没整理成：" + errText(res)); return; }
-  const count = (res.payload.result || {}).count || 0;
-  alert("已生成 " + count + " 条全局候选；到「候选」里逐条签核。");
+  const result = res.payload.result || {};
+  alert("已生成 " + (result.count || 0) + " 条全局候选"
+    + (result.playbook_id ? "（含 workflow 候选）" : "")
+    + "；到「候选」里逐条签核。");
   memoryScope = "candidate";
   await loadMemory();
 }

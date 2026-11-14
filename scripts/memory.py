@@ -73,6 +73,8 @@ def main(argv: list[str] | None = None) -> int:
     p_consolidate = sub.add_parser("consolidate")
     p_consolidate.add_argument("--project", required=True)
     p_consolidate.add_argument("--actor", required=True)
+    p_consolidate.add_argument("--task", action="append", default=[])
+    p_consolidate.add_argument("--project-name", default="")
 
     p_brief = sub.add_parser("brief")
     p_brief.add_argument("--task", default="")
@@ -111,7 +113,17 @@ def main(argv: list[str] | None = None) -> int:
                                    actor=args.actor, note=args.note)
             _print({"entry": entry})
         elif args.command == "consolidate":
-            _print(db.consolidate_project(db.repo_id, args.project, actor=args.actor))
+            tasks = []
+            data_dir = Path(args.data_dir or os.environ.get("BANDI_DATA_DIR") or REPO_ROOT / "var")
+            if args.task:
+                from v2.console import tasks as tasks_mod
+                for task_id in args.task:
+                    task = tasks_mod.get_task(data_dir, task_id)
+                    if task is None:
+                        raise memory.MemoryError(f"证据任务不存在：{task_id}")
+                    tasks.append(task)
+            _print(db.consolidate_project(db.repo_id, args.project, actor=args.actor,
+                                          tasks=tasks, project_name=args.project_name))
         elif args.command == "brief":
             task = None
             if args.task:

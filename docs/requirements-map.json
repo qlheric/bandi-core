@@ -588,7 +588,10 @@
         "test_memory_api_flow",
         "test_cli_remember_and_search",
         "test_mcp_tools",
-        "test_sse_events_stream"
+        "test_sse_events_stream",
+        "test_context_delta_validation",
+        "test_result_delta_writes_candidates",
+        "test_consolidation_generates_playbook_candidate"
       ]
     }
   ]
