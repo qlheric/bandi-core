@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -65,10 +66,23 @@ class MinimaxReviewer:
             except OSError:
                 continue
             snippets.append(f"--- {relative} ---\n{text[:6000]}")
+        diff = ""
+        if workspace:
+            try:
+                diff = subprocess.run(
+                    ["git", "-C", str(workspace), "diff", "--"] +
+                    [str(item.get("path")) for item in files if item.get("path")],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=15, stdin=subprocess.DEVNULL,
+                ).stdout
+            except (OSError, subprocess.SubprocessError):
+                diff = ""
         prompt = (
             "你是独立评审。只输出一行：PASS / FAIL / UNKNOWN。\n"
+            "只有验收明确满足才 PASS；没看到证据/不确定输出 UNKNOWN。\n"
             f"任务: {ctx.title}\n验收: {'; '.join(ctx.acceptance) or '—'}\n"
-            "证据:\n" + ("\n".join(snippets) if snippets else "（没有可读 artifact）")
+            "diff:\n" + (diff[:8000] if diff else "（无 diff）") + "\n"
+            "artifact:\n" + ("\n".join(snippets) if snippets else "（没有可读 artifact）")
         )
         result = agent_adapters.run_agent(
             "minimax-code", prompt, model=self.model, cwd=workspace if workspace else None,

@@ -167,6 +167,7 @@ class OrchestratorAdapter:
                 ok=False, stop_reason=stop, text=execution.text,
                 stage_events=tuple(events), artifact_ref=artifact_ref,
                 route_action=route.action,
+                error=f"reviewer={verdict.status}: {verdict.detail[:300]}",
             )
         except (contract.ContractError, OrchestratorError) as exc:
             return OrchestrationResult(ok=False, stop_reason="contract_error", text="", error=str(exc))

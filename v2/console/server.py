@@ -213,7 +213,10 @@ from v2.console import leases as leases_mod
 from v2.console import merge_queue as merge_queue_mod
 from v2.console import metrics as metrics_mod
 from v2.knowledge import superbrain as superbrain_mod
+from v2.console import agent_contract as orchestrator_contract
 from v2.console import model_catalog as model_catalog_mod
+from v2.console import orchestrator as orchestrator_mod
+from v2.console import orchestrator_roles as orchestrator_roles_mod
 from v2.memory import store as memory_store_mod
 from v2.console import ops as ops_mod
 from v2.console import registry as registry_mod
@@ -891,9 +894,44 @@ class ConsoleApp:
             task_id = ""
         return task_id, traceparent
 
+    def _make_orchestrator_worker(self, workspace: str | None, model: str) -> Callable[[str], Any]:
+        """内部编排器：Codex 执行 + MiniMax 独立评审，仍是一个 job。"""
+        if not workspace:
+            raise agent_adapters_mod.AgentAdapterError("orchestrator 需要独立 worktree")
+        base = Path(workspace)
+        try:
+            task_id = (base / ".bandi" / "task_id").read_text(encoding="utf-8").strip()
+        except OSError:
+            task_id = ""
+        task = tasks_mod.get_task(Path(self.data_dir), task_id) if task_id else None
+        if task is None:
+            raise agent_adapters_mod.AgentAdapterError("orchestrator 找不到绑定的 Task")
+        context_pack = str(base / ".bandi" / "context" / "context.md")
+        ctx = orchestrator_contract.TaskContext.from_task(
+            task, context_pack=context_pack,
+            capabilities=tuple(str(item) for item in (task.get("required_capabilities") or [])),
+        )
+
+        def _worker(prompt: str) -> Any:
+            adapter = orchestrator_mod.OrchestratorAdapter(
+                orchestrator_mod.FakePlanner(),
+                orchestrator_roles_mod.AgentExecutor(agent_id="codex-cli", model=model),
+                orchestrator_roles_mod.MinimaxReviewer(),
+                orchestrator_mod.FakeRouter(),
+            )
+            result = adapter.run_task(ctx, base)
+            files = [{"path": str(item.get("path"))} for item in (result.artifact_ref.get("files") or [])]
+            return agent_adapters_mod.AdapterResult(
+                ok=result.ok, exit=0 if result.ok else 1, text=result.text[:200],
+                error=result.error, executor="orchestrator", artifacts=files,
+            )
+        return _worker
+
     def _make_agent_job_worker(self, agent_id: str, workspace: str | None = None) -> Callable[[str], Any]:
         """按 AgentCard id 造一个真 CLI worker（T4）。"""
         raw_agent, raw_model = agent_adapters_mod.parse_profile(agent_id)
+        if raw_agent == "orchestrator":
+            return self._make_orchestrator_worker(workspace, raw_model)
         task_id, traceparent = self._trace_meta(workspace)
 
         def _worker(prompt: str) -> Any:
@@ -2436,6 +2474,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             except agent_adapters_mod.AgentAdapterError as exc:
                 self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
                 self._send_coded_error(400, "bad_request", str(exc))
+                return
+            if adapter.kind == "orchestrator" and not str(body.get("task_id") or "").strip():
+                self._finish_write_log(write_log, entry_id, action, started, "error", "orchestrator needs task")
+                self._send_coded_error(400, "bad_request", "agent:orchestrator 必须绑定 task_id（要 TaskContext）。")
                 return
             if not adapter.command or not adapter.headless:
                 self._finish_write_log(write_log, entry_id, action, started, "error", "no headless")

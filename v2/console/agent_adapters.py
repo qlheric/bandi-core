@@ -62,6 +62,8 @@ _ADAPTERS: dict[str, AgentAdapter] = {
     "cursor-agent": AgentAdapter("cursor-agent", "Cursor Agent", "cursor-agent", True, "cursor", ""),
     "minimax-code": AgentAdapter("minimax-code", "MiniMax Code", "mmx", True, "minimax",
                                  "MiniMax-M3", write_supported=False),
+    # 内部编排器：不走 CLI，由 server._make_agent_job_worker 特判。
+    "orchestrator": AgentAdapter("orchestrator", "Orchestrator", "orchestrator", True, "orchestrator"),
     "dsh-lead": AgentAdapter("dsh-lead", "DSH（脑）", "", False, "unsupported", write_supported=False),
 }
 
