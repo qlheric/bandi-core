@@ -134,6 +134,7 @@ class OrchestratorAdapter:
                 artifact_ref = contract.freeze_stage(
                     workspace, execution.artifacts, task_id=ctx.task_id, stage="execute",
                 )
+                artifact_ref["workspace"] = str(Path(workspace).resolve())
             events.append(contract.StageEvent(
                 stage="execute", actor=self.executor.actor, status="ok",
                 detail=execution.text[:500],

@@ -78,3 +78,30 @@ def test_probe() -> None:
         orchestrator.FakeReviewer("ok"), orchestrator.FakeRouter(),
     )
     assert adapter.probe()["ok"] is True
+
+
+def test_real_role_bridge(monkeypatch, tmp_path: Path) -> None:
+    from v2.console import agent_adapters
+    from v2.console import orchestrator_roles
+
+    (tmp_path / "README.md").write_text("hello\n", encoding="utf-8")
+    calls = []
+    class Result:
+        ok = True
+        error = ""
+        text = "PASS"
+        artifacts = [{"path": "README.md"}]
+    def fake_run(agent_id, prompt, **kwargs):
+        calls.append((agent_id, kwargs.get("readonly"), kwargs.get("model")))
+        return Result()
+    monkeypatch.setattr(agent_adapters, "run_agent", fake_run)
+    ctx = _ctx()
+    plan = orchestrator.Plan(("改 README",))
+    ex = orchestrator_roles.AgentExecutor(agent_id="codex-cli", model="llmapi@gpt-6.1-sol")
+    execution = ex.execute(ctx, plan, tmp_path)
+    assert execution.artifacts == ("README.md",)
+    ref = {"workspace": str(tmp_path), "files": [{"path": "README.md"}]}
+    verdict = orchestrator_roles.MinimaxReviewer().review(ctx, ref)
+    assert verdict.status == "ok"
+    assert calls[0][0] == "codex-cli" and calls[0][1] is False
+    assert calls[1][0] == "minimax-code" and calls[1][1] is True
