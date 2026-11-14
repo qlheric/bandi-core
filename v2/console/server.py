@@ -877,16 +877,41 @@ class ConsoleApp:
             print(f"读模型白名单失败（当作空）：{exc}")
             return {}
 
+    def _trace_meta(self, workspace: str | None) -> tuple[str, str]:
+        if not workspace:
+            return "", ""
+        base = Path(workspace) / ".bandi"
+        try:
+            traceparent = (base / "traceparent").read_text(encoding="utf-8").strip()
+        except OSError:
+            traceparent = ""
+        try:
+            task_id = (base / "task_id").read_text(encoding="utf-8").strip()
+        except OSError:
+            task_id = ""
+        return task_id, traceparent
+
     def _make_agent_job_worker(self, agent_id: str, workspace: str | None = None) -> Callable[[str], Any]:
         """按 AgentCard id 造一个真 CLI worker（T4）。"""
         raw_agent, raw_model = agent_adapters_mod.parse_profile(agent_id)
+        task_id, traceparent = self._trace_meta(workspace)
+
         def _worker(prompt: str) -> Any:
-            return agent_adapters_mod.run_agent(
+            started = time.monotonic()
+            result = agent_adapters_mod.run_agent(
                 raw_agent, prompt,
                 model=raw_model,
                 cwd=Path(workspace) if workspace else Path(self.repo_root),
                 timeout_s=300.0,
             )
+            if task_id and traceparent:
+                trace_mod.TraceWriter(Path(self.data_dir)).span(
+                    task_id, traceparent, "agent.run",
+                    status="ok" if getattr(result, "ok", False) else "error",
+                    attributes={"agent": raw_agent, "model": raw_model,
+                                "duration_ms": int((time.monotonic() - started) * 1000)},
+                )
+            return result
         return _worker
 
     def _make_analytic_job_worker(self, executor: str, workspace: str | None = None) -> Callable[[str], Any]:
@@ -1026,6 +1051,8 @@ class ConsoleApp:
                 trace_file = Path(made["path"]) / ".bandi" / "traceparent"
                 trace_file.parent.mkdir(parents=True, exist_ok=True)
                 trace_file.write_text(traceparent + "\n", encoding="utf-8")
+                task_meta = Path(made["path"]) / ".bandi" / "task_id"
+                task_meta.write_text(str(job.get("task_id") or job_id) + "\n", encoding="utf-8")
             except OSError as exc:
                 print(f"写 traceparent 失败（{job_id}）：{exc}")
         lease_name = "repo:" + (Path(self.repo_root).name or "workspace")
@@ -1160,6 +1187,34 @@ class ConsoleApp:
             print(f"提交 worktree 异常（{job_id}）：{exc}")
             return False
 
+    def _eval_job_artifacts(self, job: Mapping[str, Any]) -> None:
+        """成功 job 的 artifact 做确定性 eval；只落 ledger，不改 job 结论。"""
+        job_id = str(job.get("job_id") or "")
+        try:
+            manager = worktrees_mod.WorktreeManager(Path(self.repo_root), Path(self.data_dir))
+            workspace = manager.path_for("job_" + job_id)
+        except Exception:
+            return
+        if not workspace.is_dir():
+            return
+        files = []
+        for item in job.get("artifacts") or []:
+            if not isinstance(item, Mapping):
+                continue
+            path = str(item.get("path") or "")
+            if path and not path.startswith(".bandi"):
+                files.append(path)
+        if not files:
+            return
+        try:
+            from v2.eval import runner as eval_runner
+            case = eval_runner.freeze_case("job:" + job_id, str(job.get("task_id") or job_id),
+                                           workspace, files)
+            result = eval_runner.run_case(case, workspace)
+            eval_runner.append_result(Path(self.data_dir) / "eval" / "results.jsonl", result)
+        except Exception as exc:  # noqa: BLE001 - eval 永不阻塞业务
+            print(f"eval 失败（{job_id}）：{type(exc).__name__}: {exc}")
+
     def _on_job_finished(self, job: Mapping[str, Any]) -> None:
         """一个派活任务跑完 ⇒ **补一条操作流水终态**（与提交那条同一个 `audit_id`）。
 
@@ -1178,6 +1233,8 @@ class ConsoleApp:
                 )
             except Exception as exc:  # noqa: BLE001 - 释放失败只记录，不改 job 结论
                 print(f"释放 repo lease 失败（{job_id}）：{exc}")
+        if str(job.get("status") or "") == jobs_mod.STATUS_OK:
+            self._eval_job_artifacts(job)
         if str(job.get("status") or "") == jobs_mod.STATUS_OK and job.get("branch"):
             if self._commit_job_changes(job):
                 try:
@@ -2380,11 +2437,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
                 self._send_coded_error(400, "bad_request", str(exc))
                 return
-            if not adapter.command:
+            if not adapter.command or not adapter.headless:
                 self._finish_write_log(write_log, entry_id, action, started, "error", "no headless")
                 self._send_coded_error(
                     400, "agent_not_headless",
-                    f"{adapter.name} 没有非交互 CLI（仅桌面/人机协同），不能用 agent:<id> 自动派活。",
+                    f"{adapter.name} 没有可用的 headless CLI（仅桌面/需 TTY），不能用 agent:<id> 自动派活。",
                 )
                 return
 
@@ -2448,6 +2505,13 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             )
             return
 
+        traceparent = str(job.get("traceparent") or "")
+        if traceparent:
+            trace_mod.TraceWriter(Path(self.app.data_dir)).span(
+                str(job.get("task_id") or job.get("job_id") or ""), traceparent, "dispatch.submit",
+                attributes={"executor": str(job.get("executor") or ""),
+                            "kind": str(job.get(jobs_mod.FIELD_KIND) or "")},
+            )
         # 提交成功 ⇒ 流水补上 job_id（**同一个 audit_id** ⇒ 与终态那条能对上）。
         self._finish_write_log(
             write_log,
