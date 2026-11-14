@@ -640,6 +640,61 @@
         "test_dispatch_runs_in_task_worktree_and_releases_lease",
         "test_memory_end_to_end_project_playbook"
       ]
+    },
+    {
+      "id": "R-PREFLIGHT",
+      "text": "首跑前 P0：dispatch task_id 校验、Agent 写/只读能力守卫、Codex 参数、worktree 回收、备份恢复、记忆密钥拒写",
+      "refs": [
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/agent_adapters.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/backup.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/ops.py",
+          "line": 1
+        },
+        {
+          "file": "v2/memory/store.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_dispatch_rejects_bad_or_terminal_task",
+        "test_dispatch_agent_capability_guard",
+        "test_codex_args_readonly_and_write",
+        "test_backup_verify_restore",
+        "test_memory_rejects_secrets",
+        "test_concurrent_appends_keep_lines_valid"
+      ]
+    },
+    {
+      "id": "R-BIZ",
+      "text": "非开发业务任务：report/summary/analysis/research 类型、任务 UI、通用 Result/记忆/验收口径",
+      "refs": [
+        {
+          "file": "v2/console/tasks.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/index.html",
+          "line": 1
+        },
+        {
+          "file": "docs/business-task-types.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_business_task_types"
+      ]
     }
   ]
 }

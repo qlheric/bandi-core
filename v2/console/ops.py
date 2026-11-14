@@ -58,6 +58,24 @@ def doctor(repo_root: Path, data_dir: Path) -> dict[str, Any]:
         path = data / name
         checks.append(_check(name + "_dir", path.is_dir() or path.parent.is_dir(), str(path)))
 
+    workspaces = data / "console" / "workspaces"
+    try:
+        dirs = [item for item in workspaces.iterdir() if item.is_dir()] if workspaces.is_dir() else []
+        total = 0
+        for item in dirs:
+            for path in item.rglob("*"):
+                if path.is_file():
+                    try:
+                        total += path.stat().st_size
+                    except OSError:
+                        pass
+        checks.append(_check(
+            "worktrees", len(dirs) < 100 and total < 2 * 1024 ** 3,
+            f"{len(dirs)} dirs, {total / 1024 ** 2:.1f} MB; 清理入口：WorktreeManager.remove",
+        ))
+    except OSError as exc:
+        checks.append(_check("worktrees", False, str(exc)))
+
     return {"ok": all(item["ok"] for item in checks), "checks": checks}
 
 

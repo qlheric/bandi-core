@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import os
 import threading
@@ -40,6 +41,7 @@ else:  # pragma: no cover - 平台分支
     import fcntl
 
 _APPEND_LOCK = threading.Lock()
+_TXN_LOCK = threading.Lock()
 
 TASKS_FILENAME = "tasks.jsonl"
 
@@ -126,7 +128,10 @@ _EVENT_STATUS = {
 }
 
 SOURCES = ("feishu", "console", "cron", "github", "manual", "m1")
-TASK_TYPES = ("general", "implement", "test", "fix", "review", "design", "integrate")
+TASK_TYPES = (
+    "general", "implement", "test", "fix", "review", "design", "integrate",
+    "report", "summary", "analysis", "research",
+)
 _TERMINAL_FOR_DEPENDENCY = frozenset({STATUS_DONE, STATUS_BLOCKED, STATUS_DEAD_LETTER, STATUS_REJECTED})
 
 #: A2A v1.0 任务状态（对外导出口径；内部仍用 Bandi 状态）。
@@ -211,6 +216,41 @@ def _append_lock(path: Path) -> Iterator[None]:
                     fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
                 os.close(fd)
+
+
+@contextlib.contextmanager
+def _task_transaction(data_dir: Path) -> Iterator[None]:
+    """跨进程事务锁：保护 create/append 的 read-modify-write，而不只写行。"""
+    path = Path(data_dir) / "console" / "tasks.txn.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _TXN_LOCK:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR)
+        try:
+            if os.name == "nt":
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"0")
+                    os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def _task_transactional(func):
+    @functools.wraps(func)
+    def wrapper(data_dir, *args, **kwargs):
+        with _task_transaction(Path(data_dir)):
+            return func(data_dir, *args, **kwargs)
+    return wrapper
 
 
 def _append(data_dir: Path, event: Mapping[str, Any]) -> None:
@@ -326,6 +366,7 @@ def _find_by_key(events: list[dict[str, Any]], key: str) -> str | None:
     return None
 
 
+@_task_transactional
 def create_task(
     data_dir: Path,
     *,
@@ -413,7 +454,7 @@ def create_task(
     return {"created": True, "task": _fold([event])[task_id]}
 
 
-def append_event(
+def _append_event(
     data_dir: Path,
     task_id: str,
     event_type: str,
@@ -498,6 +539,13 @@ def append_event(
     return _fold(events + [event])[clean_id]
 
 
+def append_event(*args, **kwargs) -> dict[str, Any]:
+    """给任务追加事件；读-验-写全程持事务锁。"""
+    data_dir = args[0] if args else kwargs.get("data_dir")
+    with _task_transaction(Path(data_dir)):
+        return _append_event(*args, **kwargs)
+
+
 def validate_result(result: Mapping[str, Any], *, task_type: str = "general") -> dict[str, Any]:
     """校验 Result Envelope；返回规范化副本。"""
     if not isinstance(result, Mapping):
@@ -555,6 +603,7 @@ def validate_result(result: Mapping[str, Any], *, task_type: str = "general") ->
     return payload
 
 
+@_task_transactional
 def set_dependencies(
     data_dir: Path,
     task_id: str,
@@ -593,7 +642,7 @@ def set_dependencies(
             raise TaskError(f"依赖会成环：{task_id} -> {dep}")
     if list(task.get("depends_on") or []) == clean:
         return task
-    return append_event(
+    return _append_event(
         data_dir, task_id, EVENT_DEPENDENCIES_CHANGED,
         actor=actor, depends_on=clean,
         note="dependencies: " + (", ".join(clean) if clean else "none"),

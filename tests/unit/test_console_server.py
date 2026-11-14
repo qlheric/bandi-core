@@ -2766,6 +2766,7 @@ def test_theater_assets_are_local(serve) -> None:
     assert "theater-scope" in text and "theater-labels" in text
     assert "sequence-board" in text and "sequence-edges" in text
     assert "task-depends" in text
+    assert 'id="task-type"' in text
     assert "data-task-deps" in text and "editTaskDependencies" in text
     assert "AGENT_BRANDS" in text and "brandCore" in text
     with serve(FakeM1()) as base:
@@ -2912,3 +2913,38 @@ def test_memory_end_to_end_project_playbook(serve, tmp_path: Path) -> None:
         assert status == 200, raw
         status, raw, brief = fetch(base, "/api/memory/brief?budget=3000")
         assert status == 200 and "观察到的流程" in brief["markdown"], raw
+
+def test_dispatch_rejects_bad_or_terminal_task(serve, tmp_path: Path) -> None:
+    with serve(FakeM1(), workspace_fn=lambda job: None) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        status, raw, _ = fetch(base, "/api/dispatch", method="POST", headers=headers,
+                               body={"prompt": "x", "executor": "worker:headless", "task_id": "task_missing"})
+        assert status == 404, raw
+        _s, _r, task = fetch(base, "/api/tasks", method="POST", headers=headers, body={"title": "已终态"})
+        tid = task["task"]["id"]
+        _s, _r, _ = fetch(base, "/api/tasks/" + tid + "/events", method="POST", headers=headers,
+                          body={"type": "failed", "actor": "qa"})
+        status, raw, _ = fetch(base, "/api/dispatch", method="POST", headers=headers,
+                               body={"prompt": "x", "executor": "worker:headless", "task_id": tid})
+        assert status == 400, raw
+        _s, _r, jobs = fetch(base, "/api/jobs")
+        assert not any(item.get("task_id") == "task_missing" for item in (jobs.get("jobs") or []))
+
+
+def test_dispatch_agent_capability_guard(serve, tmp_path: Path) -> None:
+    with serve(FakeM1(), workspace_fn=lambda job: None) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        _s, _r, code = fetch(base, "/api/tasks", method="POST", headers=headers,
+                             body={"title": "代码任务", "task_type": "implement"})
+        status, raw, _ = fetch(base, "/api/dispatch", method="POST", headers=headers,
+                               body={"prompt": "x", "executor": "agent:claude-code",
+                                     "task_id": code["task"]["id"]})
+        assert status == 400 and "只读" in raw, raw
+        _s, _r, test = fetch(base, "/api/tasks", method="POST", headers=headers,
+                             body={"title": "测试任务", "task_type": "test"})
+        status, raw, _ = fetch(base, "/api/dispatch", method="POST", headers=headers,
+                               body={"prompt": "x", "executor": "agent:hermes",
+                                     "task_id": test["task"]["id"]})
+        assert status == 400 and "只读" in raw, raw

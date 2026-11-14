@@ -140,6 +140,18 @@ def merge_next(repo_root: Path, data_dir: Path) -> dict[str, Any] | None:
     entry["merged_at"] = time.time()
     entry["error"] = ""
     _write(data_dir, items)
+    # 成功合并后回收 worktree + 分支；失败不回滚合并结论，只留 warning。
+    try:
+        from v2.console.worktrees import WorktreeManager
+        WorktreeManager(Path(repo_root), Path(data_dir)).remove(
+            "job_" + str(entry.get("task_id") or ""), delete_branch=True,
+        )
+        entry["worktree_cleaned"] = True
+    except Exception as exc:  # noqa: BLE001
+        entry["worktree_cleaned"] = False
+        entry["cleanup_error"] = str(exc)[:300]
+        print(f"合并后回收 worktree 失败（{entry.get('task_id')}）：{exc}")
+    _write(data_dir, items)
     return entry
 
 

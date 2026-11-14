@@ -3421,6 +3421,7 @@ function openTaskCreate() {
   openDrawer("TASK", "记一条业务",
     '<form id="task-form" class="task-form">'
     + '<label>标题<input id="task-title" maxlength="160" placeholder="一句话说清这单业务" required></label>'
+    + '<label>类型<select id="task-type"><option value="general">一般</option><option value="report">出报表</option><option value="summary">做总结</option><option value="analysis">产品分析</option><option value="research">调研</option><option value="implement">开发</option><option value="test">测试</option><option value="review">评审</option></select></label>' 
     + '<label>来源<select id="task-source">'
     + '<option value="feishu">飞书</option><option value="console" selected>控制台</option>'
     + '<option value="cron">定时</option><option value="github">GitHub</option><option value="manual">手工</option>'
@@ -3438,6 +3439,7 @@ function openTaskCreate() {
     if (!title) { alert("标题不能为空。"); return; }
     const res = await postJSON("/api/tasks", {
       title: title,
+      task_type: $("task-type") ? $("task-type").value : "general",
       source: $("task-source").value,
       prompt_preview: $("task-preview").value.trim(),
       depends_on: $("task-depends").value.split(",").map(s => s.trim()).filter(Boolean),

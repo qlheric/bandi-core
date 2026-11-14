@@ -45,18 +45,19 @@ class AgentAdapter:
     readonly_supported: bool
     kind: str
     default_model: str = ""
+    write_supported: bool = True
 
 
 _ADAPTERS: dict[str, AgentAdapter] = {
-    "claude-code": AgentAdapter("claude-code", "Claude Code", "claude", True, "claude", "claude-opus-5-5"),
-    "kimi-code": AgentAdapter("kimi-code", "Kimi Code", "kimi", True, "kimi", "moonshot-cn/kimi-k3.1-pro"),
+    "claude-code": AgentAdapter("claude-code", "Claude Code", "claude", True, "claude", "claude-opus-5-5", False),
+    "kimi-code": AgentAdapter("kimi-code", "Kimi Code", "kimi", True, "kimi", "moonshot-cn/kimi-k3.1-pro", False),
     "codex-cli": AgentAdapter("codex-cli", "Codex CLI", "codex", True, "codex", "gpt-6-astra"),
     "hermes": AgentAdapter("hermes", "Hermes", "hermes", False, "hermes"),
     "opencode": AgentAdapter("opencode", "OpenCode", "opencode", False, "opencode", "opencode/deepseek-v4.1-flash-free"),
     # 以下没有可用的非交互 CLI：明确 unsupported，不假装可派活。
-    "cursor-agent": AgentAdapter("cursor-agent", "Cursor Agent", "", False, "unsupported"),
-    "minimax-code": AgentAdapter("minimax-code", "MiniMax Code", "", False, "unsupported"),
-    "dsh-lead": AgentAdapter("dsh-lead", "DSH（脑）", "", False, "unsupported"),
+    "cursor-agent": AgentAdapter("cursor-agent", "Cursor Agent", "", False, "unsupported", write_supported=False),
+    "minimax-code": AgentAdapter("minimax-code", "MiniMax Code", "", False, "unsupported", write_supported=False),
+    "dsh-lead": AgentAdapter("dsh-lead", "DSH（脑）", "", False, "unsupported", write_supported=False),
 }
 
 _OPENCODE_FALLBACK = Path(r"G:\opencode\resources\opencode-cli.exe")
@@ -65,7 +66,8 @@ _OPENCODE_FALLBACK = Path(r"G:\opencode\resources\opencode-cli.exe")
 def list_adapters() -> list[dict[str, Any]]:
     return [
         {"id": a.id, "name": a.name, "command": a.command,
-         "headless": bool(a.command), "readonly_supported": a.readonly_supported}
+         "headless": bool(a.command), "readonly_supported": a.readonly_supported,
+         "write_supported": a.write_supported}
         for a in _ADAPTERS.values()
     ]
 

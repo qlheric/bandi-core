@@ -95,6 +95,17 @@
 3. 合并策略：首跑是否全手动合并（建议是）。
 4. 记忆晋升：是否只由 Lead 签核（建议是）。
 
-## 八、我的结论
+## 八、修复进展（本轮）
 
-现在“能跑”，但**不建议直接接生产飞书**。先用临时 data_dir/测试仓库做 Phase 0/1；P0-1/P0-2/P0-3 不解决，首跑会出现“看起来成功但没写/没上下文”的假成功。
+- P0-1 已修：无效/终态 `task_id` 在 dispatch 前置 404/400。
+- P0-2 已修：Claude/Kimi 标只读，代码任务前置 400；test 任务要求只读适配器。
+- P0-3 已验参数：Codex `read-only/workspace-write` 用假 CLI 验；真实 Codex 留首跑。
+- P0-4 已修：合并成功自动回收 worktree+分支；doctor 报 worktree 数量/体量。
+- P0-6 已补：`scripts/backup_state.py` backup/verify/restore + pre-restore。
+- P0-7 已补：记忆拒写明显密钥；Brief 跳过旧敏感条目。
+- P0-8 已修：`create_task/append_event/set_dependencies` 全程持 `tasks.txn.lock` 事务锁（进程内线程锁 + 跨进程文件锁），并发 append 测试通过。
+- 新增非开发业务类型：`report/summary/analysis/research`（见 `docs/business-task-types.md`）。
+
+## 九、我的结论
+
+现在“能跑”，但**不建议直接接生产飞书**。先用临时 data_dir/测试仓库做 Phase 0/1；P0-1/P0-2/P0-3 本轮已收敛（Codex 真实写仍留首跑），首跑会出现“看起来成功但没写/没上下文”的假成功。

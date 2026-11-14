@@ -2269,10 +2269,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         started = time.monotonic()
         runner = self.app.get_job_runner()
 
+        bound_adapter = None
         if str(executor or "").startswith("agent:"):
             agent_id = str(executor).split(":", 1)[1].strip()
             try:
-                adapter = agent_adapters_mod.get_adapter(agent_id)
+                adapter = bound_adapter = agent_adapters_mod.get_adapter(agent_id)
             except agent_adapters_mod.AgentAdapterError as exc:
                 self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
                 self._send_coded_error(400, "bad_request", str(exc))
@@ -2285,6 +2286,35 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+        bound_task_id = str(body.get("task_id") or "").strip()
+        bound_task = None
+        if bound_task_id:
+            bound_task = tasks_mod.get_task(Path(self.app.data_dir), bound_task_id)
+            if bound_task is None:
+                self._finish_write_log(write_log, entry_id, action, started, "error", "task not found")
+                self._send_coded_error(404, "task_not_found", f"绑定任务不存在：{bound_task_id}")
+                return
+            if str(bound_task.get("status") or "") in ("done", "blocked", "dead_letter", "rejected"):
+                self._finish_write_log(write_log, entry_id, action, started, "error", "task terminal")
+                self._send_coded_error(400, "task_terminal", f"任务已终态，不能再派活：{bound_task.get('status')}")
+                return
+            if bound_adapter is not None:
+                task_type = str(bound_task.get("task_type") or "general")
+                if task_type in ("implement", "fix", "integrate") and not bound_adapter.write_supported:
+                    self._finish_write_log(write_log, entry_id, action, started, "error", "agent read-only")
+                    self._send_coded_error(
+                        400, "agent_read_only",
+                        f"{bound_adapter.name} 是只读适配器，不能接 {task_type} 任务；请用 codex/opencode/worker。",
+                    )
+                    return
+                if task_type == "test" and not bound_adapter.readonly_supported:
+                    self._finish_write_log(write_log, entry_id, action, started, "error", "agent not readonly")
+                    self._send_coded_error(
+                        400, "agent_not_readonly",
+                        f"{bound_adapter.name} 未证明只读，不能接 test 任务；请用 claude/kimi/codex。",
+                    )
+                    return
+
         try:
             job = runner.submit(
                 prompt,
@@ -2293,8 +2323,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 fields={
                     "audit_id": entry_id,
                     "capabilities": list(body.get("capabilities") or []),
-                    "task_id": str(body.get("task_id") or ""),
-                    "project_id": str(body.get("project_id") or ""),
+                    "task_id": bound_task_id,
+                    "project_id": str(body.get("project_id") or (bound_task or {}).get("project_id") or ""),
                 },
             )
         except jobs_mod.JobQueueFull as exc:

@@ -27,6 +27,14 @@ STATUSES = ("candidate", "active", "superseded", "rejected")
 SOURCE_LEVELS = ("owner", "verified", "agent", "external")
 SPACE_GLOBAL = "global"
 
+_SECRET_PATTERNS = (
+    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"(?i)(password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*\S{8,}"),
+)
+
 
 class MemoryError(RuntimeError):
     """记忆库读写失败/参数不合法。"""
@@ -58,6 +66,10 @@ def repo_space(repo_id: str) -> str:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _contains_secret(text: str) -> bool:
+    return any(pattern.search(str(text or "")) for pattern in _SECRET_PATTERNS)
 
 
 def _hash(kind: str, title: str, body: str) -> str:
@@ -190,6 +202,8 @@ class MemoryStore:
         clean_body = str(body or "").strip()
         if not clean_title or not clean_body:
             raise MemoryError("title/body 不能为空")
+        if _contains_secret(clean_title) or _contains_secret(clean_body):
+            raise MemoryError("记忆里不允许写密钥/密码/token；请删除凭据后再记")
         if kind not in KINDS:
             raise MemoryError(f"kind 只能是 {' / '.join(KINDS)}")
         if status not in STATUSES:
@@ -388,7 +402,7 @@ class MemoryStore:
                 "ORDER BY kind, updated_at DESC LIMIT 80",
                 spaces,
             ).fetchall()
-        entries = [self._row(row) for row in rows]
+        entries = [self._row(row) for row in rows if not _contains_secret(str(row["body"]))]
         by_kind: dict[str, list[dict[str, Any]]] = {}
         for entry in entries:
             by_kind.setdefault(entry["kind"], []).append(entry)

@@ -206,3 +206,11 @@ def test_context_delta_validation(tmp_path: Path) -> None:
         tasks.record_result(tmp_path, task["task"]["id"], {
             "summary": "坏", "context_delta": {"decisions": "not-a-list"},
         })
+
+
+def test_business_task_types(tmp_path: Path) -> None:
+    for task_type in ("report", "summary", "analysis", "research"):
+        made = tasks.create_task(tmp_path, title="业务：" + task_type, task_type=task_type)
+        assert made["task"]["task_type"] == task_type
+    result = tasks.record_result(tmp_path, made["task"]["id"], {"summary": "调研结论", "verdict": "PASS"})
+    assert result["result"]["summary"] == "调研结论"
