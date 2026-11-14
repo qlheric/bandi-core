@@ -55,12 +55,27 @@ _ADAPTERS: dict[str, AgentAdapter] = {
     "hermes": AgentAdapter("hermes", "Hermes", "hermes", False, "hermes"),
     "opencode": AgentAdapter("opencode", "OpenCode", "opencode", False, "opencode", "opencode/deepseek-v4.1-flash-free"),
     # 以下没有可用的非交互 CLI：明确 unsupported，不假装可派活。
-    "cursor-agent": AgentAdapter("cursor-agent", "Cursor Agent", "", False, "unsupported", write_supported=False),
+    "cursor-agent": AgentAdapter("cursor-agent", "Cursor Agent", "cursor-agent", True, "cursor", ""),
     "minimax-code": AgentAdapter("minimax-code", "MiniMax Code", "", False, "unsupported", write_supported=False),
     "dsh-lead": AgentAdapter("dsh-lead", "DSH（脑）", "", False, "unsupported", write_supported=False),
 }
 
 _OPENCODE_FALLBACK = Path(r"G:\opencode\resources\opencode-cli.exe")
+_CURSOR_AGENT_ROOT = Path(
+    r"C:\Users\38628\AppData\Roaming\Cursor\User\globalStorage\anysphere.cursor-agent-worker\agent-cli\.local\share\cursor-agent\versions"
+)
+
+
+def _cursor_agent_fallback() -> Path:
+    try:
+        versions = sorted((item for item in _CURSOR_AGENT_ROOT.iterdir() if item.is_dir()), reverse=True)
+    except OSError:
+        return Path("")
+    for version in versions:
+        candidate = version / "cursor-agent.cmd"
+        if candidate.is_file():
+            return candidate
+    return Path("")
 
 
 def list_adapters() -> list[dict[str, Any]]:
@@ -94,6 +109,10 @@ def _command_for(adapter: AgentAdapter) -> str:
         if _OPENCODE_FALLBACK.is_file():
             return str(_OPENCODE_FALLBACK)
         raise AgentAdapterError("找不到 opencode CLI（PATH 与 G:\\opencode 都没有）")
+    if adapter.kind == "cursor":
+        fallback = _cursor_agent_fallback()
+        if fallback.is_file():
+            return str(fallback)
     found = shutil.which(adapter.command)
     if not found:
         raise AgentAdapterError(f"找不到 {adapter.command}（不在 PATH）")
@@ -192,6 +211,13 @@ def _run_cli(
                 "--sandbox", "read-only" if readonly else "workspace-write"]
         if model:
             argv += ["-m", model]
+        argv.append(prompt)
+    elif adapter.kind == "cursor":
+        argv = [*base, "-p", "--output-format", "text", "--trust"]
+        if readonly:
+            argv += ["--mode", "plan"]
+        if model:
+            argv += ["--model", model]
         argv.append(prompt)
     else:
         raise AgentAdapterError(f"{adapter.id} 应走 executors_adapters，不走 CLI 分支")

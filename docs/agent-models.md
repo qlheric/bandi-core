@@ -15,11 +15,12 @@
 | Codex CLI | `~/.codex/config.toml` 当前 model | `agent:codex-cli\|model` | 当前账号对 gpt-6-astra 等报 model_not_found；需配中转站/profile |
 | Kimi Code | adapter 默认 | `agent:kimi-code\|model` | 只读分析 |
 | Hermes | adapter 默认 | `agent:hermes\|model` | 未做模型目录 |
-| Cursor | 待登录后探活 | 待接 | `cursor-agent` 当前不在 PATH |
+| Cursor | `cursor-agent --list-models`（扩展内置） | `agent:cursor-agent\|model` | CLI 2026.11.13 已登录；支持 `--print --mode plan`，模型目录已接 |
 
 ## 明确没做
 
 - 不把 token/密钥写进前端或 API；
 - 不在 UI 里改各 CLI 全局配置；
 - 不做“任意 base_url + key”的在线编辑（安全/审计风险）；
+- Cursor 的 API key/登录态留在 Cursor 自己的凭据存储，不进班底配置。
 - Claude 的 `cc` 供应商切换尚未自动接进 dispatch。

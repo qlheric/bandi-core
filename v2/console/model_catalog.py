@@ -22,6 +22,7 @@ from typing import Any
 from v2.console import agent_adapters
 
 CLAUDE_PROVIDERS = Path(os.environ.get("BANDI_CLAUDE_PROVIDERS") or r"G:\CodexData\claude-providers.json")
+CLAUDE_SETTINGS = Path(os.environ.get("BANDI_CLAUDE_SETTINGS") or (Path.home() / ".claude" / "settings.json"))
 OPENCODE_FALLBACK = Path(r"G:\opencode\resources\opencode-cli.exe")
 CACHE_TTL_S = 30.0
 _cache: tuple[float, list[dict[str, Any]]] | None = None
@@ -35,14 +36,26 @@ def _group(group_id: str, label: str, models: list[str], prefix: str) -> dict[st
     }
 
 
+def _active_claude_base() -> str:
+    try:
+        settings = json.loads(CLAUDE_SETTINGS.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    return str(((settings.get("env") or {}).get("ANTHROPIC_BASE_URL")) or "").rstrip("/")
+
+
 def _claude_groups() -> list[dict[str, Any]]:
     try:
         data = json.loads(CLAUDE_PROVIDERS.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return []
+    active = _active_claude_base()
     groups = []
     for provider in data.get("providers") or []:
         if not isinstance(provider, dict):
+            continue
+        # 只暴露当前 Claude settings 实际指向的线路；切线路走 cc，避免选了一个跑不通的模型。
+        if active and str(provider.get("baseUrl") or "").rstrip("/") != active:
             continue
         models = [str(item) for item in (provider.get("models") or []) if str(item).strip()]
         if models:
@@ -71,6 +84,34 @@ def _opencode_groups() -> list[dict[str, Any]]:
         grouped.setdefault(provider, []).append(line)
     return [_group(provider, "OpenCode · " + provider, models, "agent:opencode|")
             for provider, models in sorted(grouped.items())]
+
+
+def _cursor_groups() -> list[dict[str, Any]]:
+    command = shutil.which("cursor-agent")
+    if not command:
+        try:
+            fallback = agent_adapters._cursor_agent_fallback()
+        except Exception:
+            fallback = Path("")
+        command = str(fallback) if fallback and fallback.is_file() else ""
+    if not command:
+        return []
+    try:
+        result = subprocess.run([command, "--list-models"], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=10,
+                                stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+    models = []
+    for line in lines:
+        lowered = line.lower()
+        if lowered.startswith(("error", "authentication", "usage", "available models", "tip:")):
+            continue
+        model = line.split(" - ", 1)[0].strip()
+        if model and model not in models:
+            models.append(model)
+    return [_group("cursor", "Cursor · 已登录模型", models[:80], "agent:cursor-agent|")] if models else []
 
 
 def _codex_groups() -> list[dict[str, Any]]:
@@ -102,6 +143,9 @@ def catalog(force: bool = False) -> list[dict[str, Any]]:
     opencode = _opencode_groups()
     if opencode:
         agents.append({"id": "opencode", "label": "OpenCode", "groups": opencode})
+    cursor = _cursor_groups()
+    if cursor:
+        agents.append({"id": "cursor-agent", "label": "Cursor Agent", "groups": cursor})
     codex = _codex_groups()
     if codex:
         agents.append({"id": "codex-cli", "label": "Codex CLI", "groups": codex})

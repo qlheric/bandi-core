@@ -159,9 +159,9 @@ AGENTS: tuple[AgentCard, ...] = (
         models=(),
         permissions={"write": True, "network": "allowlist", "shell": True},
         concurrency=1,
-        verified=False,
-        health="auth_required",
-        notes="桌面版已装；cursor-agent CLI 不在 PATH；登录桌面后仍需单独装/启用 CLI 才能 headless",
+        verified=True,
+        health="ok",
+        notes="扩展内 CLI 2026.11.13 已登录；支持 --print/--mode plan，模型目录可探",
     ),
 )
 

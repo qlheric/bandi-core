@@ -25,9 +25,10 @@ def test_agent_cards_have_runtime_and_capabilities() -> None:
 
 def test_unverified_agents_are_not_faked_as_ok() -> None:
     cursor = agenthub.get_agent("cursor-agent")
-    assert cursor is not None
-    assert cursor["verified"] is False
-    assert cursor["health"] == "auth_required"
+    assert cursor is not None and cursor["verified"] is True and cursor["health"] == "ok"
+    minimax = agenthub.get_agent("minimax-code")
+    assert minimax is not None
+    assert minimax["verified"] is False and minimax["health"] == "gui_only"
     hermes = agenthub.get_agent("hermes")
     assert hermes is not None and hermes["verified"] is True and hermes["health"] == "degraded"
 

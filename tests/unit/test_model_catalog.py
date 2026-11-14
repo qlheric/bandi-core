@@ -21,9 +21,13 @@ def test_claude_catalog_hides_secrets(tmp_path: Path, monkeypatch) -> None:
             "token": "sk-should-not-leak", "models": ["claude-a", "claude-b"],
         }],
     }), encoding="utf-8")
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://relay.example"}}), encoding="utf-8")
     monkeypatch.setattr(model_catalog, "CLAUDE_PROVIDERS", cfg)
+    monkeypatch.setattr(model_catalog, "CLAUDE_SETTINGS", settings)
     monkeypatch.setattr(model_catalog, "_opencode_groups", lambda: [])
     monkeypatch.setattr(model_catalog, "_codex_groups", lambda: [])
+    monkeypatch.setattr(model_catalog, "_cursor_groups", lambda: [])
     agents = model_catalog.catalog(force=True)
     text = json.dumps(agents, ensure_ascii=False)
     assert "sk-should-not-leak" not in text and "relay.example" not in text

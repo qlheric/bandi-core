@@ -19,7 +19,7 @@ def test_adapters_registered() -> None:
             "cursor-agent", "minimax-code", "dsh-lead"} <= ids
     by_id = {item["id"]: item for item in agent_adapters.list_adapters()}
     assert by_id["codex-cli"]["headless"] is True
-    assert by_id["cursor-agent"]["headless"] is False
+    assert by_id["cursor-agent"]["headless"] is True
     assert by_id["claude-code"]["write_supported"] is False
     assert by_id["kimi-code"]["write_supported"] is False
     assert by_id["codex-cli"]["write_supported"] is True
@@ -39,10 +39,10 @@ def test_unknown_agent_rejected() -> None:
 
 
 def test_unsupported_agent_fails_cleanly() -> None:
-    probe = agent_adapters.probe_agent("cursor-agent")
+    probe = agent_adapters.probe_agent("minimax-code")
     assert probe["ok"] is False and "人机协同" in probe["error"]
     with pytest.raises(agent_adapters.AgentAdapterError):
-        agent_adapters.run_agent("cursor-agent", "test")
+        agent_adapters.run_agent("minimax-code", "test")
 
 
 def test_codex_args_readonly_and_write(monkeypatch, tmp_path: Path) -> None:
@@ -73,3 +73,22 @@ def test_codex_args_readonly_and_write(monkeypatch, tmp_path: Path) -> None:
     assert codex_calls[0][-1] == "hello" and "-m" in codex_calls[0]
     assert envs[0]["TRACEPARENT"].startswith("00-")
     assert stdins[0] is not None
+
+
+def test_cursor_args_plan(monkeypatch, tmp_path: Path) -> None:
+    seen = []
+    class Result:
+        returncode = 0
+        stdout = "ok"
+        stderr = ""
+    def fake_run(argv, **kwargs):
+        seen.append(list(argv))
+        return Result()
+    monkeypatch.setattr(agent_adapters, "_command_for", lambda adapter: "cursor-agent")
+    monkeypatch.setattr(agent_adapters.subprocess, "run", fake_run)
+    agent_adapters.run_agent("cursor-agent", "hi", model="sonnet-4-thinking",
+                             cwd=tmp_path, readonly=True)
+    call = [item for item in seen if item and item[0] == "cursor-agent"][0]
+    assert call[1:5] == ["-p", "--output-format", "text", "--trust"]
+    assert "--mode" in call and "plan" in call
+    assert "--model" in call and "sonnet-4-thinking" in call
