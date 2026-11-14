@@ -12,7 +12,7 @@
 |---|---|---|---|
 | Claude Code | `G:\CodexData\claude-providers.json`（`cc` 同一份） | `agent:claude-code\|model` | 当前 adapter 仍用现有 Claude settings；**真正切供应商/中转站仍靠 `cc` 写 settings** |
 | OpenCode | `opencode models` | `agent:opencode\|provider/model` | 已支持 `-m` |
-| Codex CLI | `~/.codex/config.toml` 当前 model | `agent:codex-cli\|model` | 当前账号对 gpt-6-astra 等报 model_not_found；需配中转站/profile |
+| Codex CLI | `~/.codex/*.config.toml` profiles + 当前 config | `agent:codex-cli\|profile@model` | 实测 `llmapi@gpt-5.5` / `deepseek@deepseek-flash` 可用；官方 `gpt-6-astra` 报 model_not_found；`4sapi` 需 API key 登录 |
 | Kimi Code | adapter 默认 | `agent:kimi-code\|model` | 只读分析 |
 | Hermes | adapter 默认 | `agent:hermes\|model` | 未做模型目录 |
 | Cursor | `cursor-agent --list-models`（扩展内置） | `agent:cursor-agent\|model` | CLI 2026.11.13 已登录；PTY 包装后可 headless；36 个模型 |
