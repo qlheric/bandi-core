@@ -39,10 +39,10 @@ def test_unknown_agent_rejected() -> None:
 
 
 def test_unsupported_agent_fails_cleanly() -> None:
-    probe = agent_adapters.probe_agent("minimax-code")
+    probe = agent_adapters.probe_agent("dsh-lead")
     assert probe["ok"] is False and "人机协同" in probe["error"]
     with pytest.raises(agent_adapters.AgentAdapterError):
-        agent_adapters.run_agent("minimax-code", "test")
+        agent_adapters.run_agent("dsh-lead", "test")
 
 
 def test_codex_args_readonly_and_write(monkeypatch, tmp_path: Path) -> None:

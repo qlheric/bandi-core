@@ -213,15 +213,18 @@ def catalog(force: bool = False) -> list[dict[str, Any]]:
     codex = _codex_groups()
     if codex:
         agents.append({"id": "codex-cli", "label": "Codex CLI", "groups": codex})
-    for agent_id in ("kimi-code", "hermes"):
+    for agent_id in ("kimi-code", "hermes", "minimax-code"):
         try:
             adapter = agent_adapters.get_adapter(agent_id)
         except agent_adapters.AgentAdapterError:
             continue
-        if adapter.default_model:
+        models = [adapter.default_model] if adapter.default_model else []
+        if agent_id == "minimax-code":
+            models = ["MiniMax-M3", "MiniMax-M3.1-Flash[1m]"]
+        if models:
             agents.append({
                 "id": agent_id, "label": adapter.name,
-                "groups": [_group("default", adapter.name + " · 默认", [adapter.default_model],
+                "groups": [_group("default", adapter.name + " · 默认", models,
                                   "agent:" + agent_id + "|")],
             })
     _cache = (now, agents)

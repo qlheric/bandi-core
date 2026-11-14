@@ -27,8 +27,7 @@ def test_unverified_agents_are_not_faked_as_ok() -> None:
     cursor = agenthub.get_agent("cursor-agent")
     assert cursor is not None and cursor["verified"] is True and cursor["health"] == "ok"
     minimax = agenthub.get_agent("minimax-code")
-    assert minimax is not None
-    assert minimax["verified"] is False and minimax["health"] == "gui_only"
+    assert minimax is not None and minimax["verified"] is True and minimax["health"] == "ok"
     hermes = agenthub.get_agent("hermes")
     assert hermes is not None and hermes["verified"] is True and hermes["health"] == "degraded"
 

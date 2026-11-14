@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -59,11 +60,17 @@ _ADAPTERS: dict[str, AgentAdapter] = {
     "opencode": AgentAdapter("opencode", "OpenCode", "opencode", False, "opencode", "opencode/deepseek-v4.1-flash-free"),
     # 以下没有可用的非交互 CLI：明确 unsupported，不假装可派活。
     "cursor-agent": AgentAdapter("cursor-agent", "Cursor Agent", "cursor-agent", True, "cursor", ""),
-    "minimax-code": AgentAdapter("minimax-code", "MiniMax Code", "", False, "unsupported", write_supported=False),
+    "minimax-code": AgentAdapter("minimax-code", "MiniMax Code", "mmx", True, "minimax",
+                                 "MiniMax-M3", write_supported=False),
     "dsh-lead": AgentAdapter("dsh-lead", "DSH（脑）", "", False, "unsupported", write_supported=False),
 }
 
 _OPENCODE_FALLBACK = Path(r"G:\opencode\resources\opencode-cli.exe")
+MINIMAX_MMX_FALLBACK = Path(
+    r"C:\Users\38628\mmx-cli\node_modules\.bin\mmx.ps1"
+)
+
+
 _CURSOR_AGENT_ROOT = Path(
     r"C:\Users\38628\AppData\Roaming\Cursor\User\globalStorage\anysphere.cursor-agent-worker\agent-cli\.local\share\cursor-agent\versions"
 )
@@ -114,6 +121,10 @@ def _command_for(adapter: AgentAdapter) -> str:
         raise AgentAdapterError("找不到 opencode CLI（PATH 与 G:\\opencode 都没有）")
     if adapter.kind == "cursor":
         fallback = _cursor_agent_fallback()
+        if fallback.is_file():
+            return str(fallback)
+    if adapter.kind == "minimax":
+        fallback = MINIMAX_MMX_FALLBACK
         if fallback.is_file():
             return str(fallback)
     found = shutil.which(adapter.command)
@@ -174,6 +185,8 @@ def _argv0(cmd: str) -> list[str]:
     """Windows .cmd/.bat 需要经 cmd /c 启动。"""
     if os.name == "nt" and cmd.lower().endswith((".cmd", ".bat")):
         return ["cmd", "/c", cmd]
+    if os.name == "nt" and cmd.lower().endswith(".ps1"):
+        return ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cmd]
     return [cmd]
 
 
@@ -301,6 +314,9 @@ def _run_cli(
         if codex_model:
             argv += ["-m", codex_model]
         argv.append(prompt)
+    elif adapter.kind == "minimax":
+        argv = [*base, "text", "chat", "--model", model or adapter.default_model,
+                "--message", prompt, "--output", "json", "--non-interactive", "--no-color"]
     elif adapter.kind == "cursor":
         argv = _cursor_argv(base, prompt, model, readonly)
     else:
@@ -320,6 +336,13 @@ def _run_cli(
     duration_ms = int((time.monotonic() - started) * 1000)
     text = (result.stdout or "").strip()
     error = (result.stderr or "").strip()[:500]
+    if adapter.kind == "minimax" and result.returncode == 0:
+        try:
+            payload = json.loads(text)
+            blocks = payload.get("content") or []
+            text = "".join(str(block.get("text") or "") for block in blocks if isinstance(block, dict))
+        except (ValueError, TypeError):
+            pass
     return AdapterResult(
         ok=result.returncode == 0,
         exit=result.returncode,
@@ -327,7 +350,7 @@ def _run_cli(
         duration_ms=duration_ms,
         error="" if result.returncode == 0 else (error or f"exit={result.returncode}"),
         executor=adapter.id,
-        artifacts=_collect_artifacts(cwd) if result.returncode == 0 else [],
+        artifacts=_collect_artifacts(cwd) if (result.returncode == 0 and not readonly) else [],
     )
 
 
