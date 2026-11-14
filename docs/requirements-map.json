@@ -747,6 +747,29 @@
         "test_unknown_must_escalate",
         "test_freeze_stage_is_deterministic_and_bounded"
       ]
+    },
+    {
+      "id": "R-TRACE",
+      "text": "M3 本地 trace：W3C traceparent、JSONL span、dispatch/job 状态点、fail-open、读取 API",
+      "refs": [
+        {
+          "file": "v2/console/trace.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "docs/m2-m3-superbrain-plan.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_traceparent_roundtrip",
+        "test_jsonl_span_and_read",
+        "test_trace_fail_open"
+      ]
     }
   ]
 }

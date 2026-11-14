@@ -220,6 +220,7 @@ from v2.console import schedules as schedules_mod
 from v2.console import run_labels as run_labels_mod
 from v2.console import run_sync as run_sync_mod
 from v2.console import tasks as tasks_mod
+from v2.console import trace as trace_mod
 from v2.console import worktrees as worktrees_mod
 from v2.domain.tz import ZoneUnavailable, zone
 from v2.touch import rotation
@@ -1038,6 +1039,21 @@ class ConsoleApp:
             "context_pack": context_pack,
         }
 
+    def _trace_job(self, job: Mapping[str, Any], name: str, status: str, **attrs: Any) -> None:
+        """best-effort：trace 不可用不影响 job。"""
+        traceparent = str(job.get("traceparent") or "")
+        if not traceparent:
+            return
+        job_id = str(job.get("job_id") or "")
+        task_id = str(job.get("task_id") or job_id)
+        try:
+            trace_mod.TraceWriter(Path(self.data_dir)).span(
+                task_id, traceparent, name, status=status,
+                attributes={"job_id": job_id, "executor": str(job.get("executor") or ""), **attrs},
+            )
+        except Exception as exc:  # noqa: BLE001 - trace 永不阻塞
+            print(f"trace 写入失败（{job_id}）：{type(exc).__name__}: {exc}")
+
     def _on_job_state(self, job: Mapping[str, Any]) -> None:
         """派活 job 状态变化 ⇒ 同步到统一任务账（best-effort）。
 
@@ -1080,6 +1096,8 @@ class ConsoleApp:
             )
         except Exception as exc:  # noqa: BLE001 - 任务账失败不拖垮 job
             print(f"任务账同步失败（job={job_id} state={state}）：{type(exc).__name__}: {exc}")
+        self._trace_job(job, "job." + state, "ok" if state == "ok" else ("error" if state in ("failed", "timeout") else "ok"),
+                        state=state)
 
     def _on_job_finished(self, job: Mapping[str, Any]) -> None:
         """一个派活任务跑完 ⇒ **补一条操作流水终态**（与提交那条同一个 `audit_id`）。
@@ -1088,6 +1106,8 @@ class ConsoleApp:
         * `audit_id` 从任务记录里取（提交时写进去的）⇒ 两端能对上账。
         """
         job_id = str(job.get("job_id") or "")
+        self._trace_job(job, "job.finished", "ok" if str(job.get("status") or "") == "ok" else "error",
+                        job_status=str(job.get("status") or ""))
         lease_name = str(job.get("lease_name") or "")
         if lease_name:
             try:
@@ -1491,6 +1511,13 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         if parts == ["ops", "doctor"]:
             self._serve_doctor()
+            return
+        if parts[:1] == ["traces"]:
+            if len(parts) == 2:
+                spans = trace_mod.TraceWriter(Path(self.app.data_dir)).read(urllib.parse.unquote(parts[1]))
+                self._send_json(200, {"task_id": parts[1], "spans": spans, "count": len(spans)})
+                return
+            self._send_coded_error(404, "not_found", "trace 路由不存在")
             return
         if parts[:1] == ["superbrain"]:
             self._serve_superbrain(parts[1:], query)
@@ -2332,6 +2359,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     "capabilities": list(body.get("capabilities") or []),
                     "task_id": bound_task_id,
                     "project_id": str(body.get("project_id") or (bound_task or {}).get("project_id") or ""),
+                    "traceparent": trace_mod.new_traceparent(),
                 },
             )
         except jobs_mod.JobQueueFull as exc:

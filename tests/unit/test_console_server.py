@@ -2660,6 +2660,9 @@ def test_dispatch_runs_in_task_worktree_and_releases_lease(serve, tmp_path: Path
         assert context_file.is_file()
         context_text = context_file.read_text(encoding="utf-8")
         assert "任务级 Brief 验证" in context_text and "p-job" in context_text
+        _s, _r, trace = fetch(base, "/api/traces/" + bound["task"]["id"])
+        assert _s == 200 and trace["count"] >= 2, trace
+        assert any(item["name"].startswith("job.") for item in trace["spans"])
         from v2.console import leases
         lease_name = "repo:" + repo.name
         lease_deadline = time.monotonic() + 5.0
