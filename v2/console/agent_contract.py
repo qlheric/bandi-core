@@ -168,7 +168,9 @@ def freeze_stage(workspace: Path, files: Iterable[str], *, task_id: str, stage: 
             raise ContractError(f"artifact 不存在：{relative}")
         data = path.read_bytes()
         item_hash = hashlib.sha256(data).hexdigest()
-        digest.update(str(relative).encode("utf-8") + b"\0" + item_hash.encode("ascii"))
+        digest.update(str(relative).encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(item_hash.encode("ascii"))
         frozen.append({"path": str(relative), "sha256": item_hash, "bytes": len(data)})
     if not frozen:
         raise ContractError("没有可冻结的 artifact")
