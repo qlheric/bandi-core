@@ -2855,6 +2855,17 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
                                before=None, after={"task_id": task_id, "status": task.get("status")})
+        event_type = str(body.get("type") or "")
+        if event_type in ("verified", "signed"):
+            try:
+                trace_mod.TraceWriter(Path(self.app.data_dir)).span(
+                    str(task_id), trace_mod.new_traceparent(),
+                    "review.verdict" if event_type == "verified" else "gate.step",
+                    attributes={"event": event_type, "actor": str(body.get("actor") or ""),
+                                "status": str(task.get("status") or "")},
+                )
+            except Exception as exc:  # noqa: BLE001 - trace 不阻塞回执
+                print(f"review span 失败（{task_id}）：{exc}")
         # 子任务到终态 ⇒ 检查父任务依赖是否全部完成（best-effort，不挡子任务回执）。
         try:
             tasks_mod.sync_parent_dependency(Path(self.app.data_dir), task_id)
