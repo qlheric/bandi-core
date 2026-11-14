@@ -145,7 +145,8 @@ def catalog(force: bool = False) -> list[dict[str, Any]]:
         agents.append({"id": "opencode", "label": "OpenCode", "groups": opencode})
     cursor = _cursor_groups()
     if cursor:
-        agents.append({"id": "cursor-agent", "label": "Cursor Agent", "groups": cursor})
+        agents.append({"id": "cursor-agent", "label": "Cursor Agent", "headless": False,
+                       "note": "需要 TTY/PTY，暂不自动派活", "groups": cursor})
     codex = _codex_groups()
     if codex:
         agents.append({"id": "codex-cli", "label": "Codex CLI", "groups": codex})

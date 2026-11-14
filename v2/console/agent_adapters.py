@@ -46,6 +46,7 @@ class AgentAdapter:
     kind: str
     default_model: str = ""
     write_supported: bool = True
+    headless: bool = True
 
 
 _ADAPTERS: dict[str, AgentAdapter] = {
@@ -55,7 +56,8 @@ _ADAPTERS: dict[str, AgentAdapter] = {
     "hermes": AgentAdapter("hermes", "Hermes", "hermes", False, "hermes"),
     "opencode": AgentAdapter("opencode", "OpenCode", "opencode", False, "opencode", "opencode/deepseek-v4.1-flash-free"),
     # 以下没有可用的非交互 CLI：明确 unsupported，不假装可派活。
-    "cursor-agent": AgentAdapter("cursor-agent", "Cursor Agent", "cursor-agent", True, "cursor", ""),
+    "cursor-agent": AgentAdapter("cursor-agent", "Cursor Agent", "cursor-agent", True, "cursor", "",
+                                 write_supported=True, headless=False),
     "minimax-code": AgentAdapter("minimax-code", "MiniMax Code", "", False, "unsupported", write_supported=False),
     "dsh-lead": AgentAdapter("dsh-lead", "DSH（脑）", "", False, "unsupported", write_supported=False),
 }
@@ -81,7 +83,7 @@ def _cursor_agent_fallback() -> Path:
 def list_adapters() -> list[dict[str, Any]]:
     return [
         {"id": a.id, "name": a.name, "command": a.command,
-         "headless": bool(a.command), "readonly_supported": a.readonly_supported,
+         "headless": bool(a.command) and a.headless, "readonly_supported": a.readonly_supported,
          "write_supported": a.write_supported}
         for a in _ADAPTERS.values()
     ]
@@ -260,6 +262,8 @@ def run_agent(
     adapter = get_adapter(agent_id)
     if not adapter.command:
         raise AgentAdapterError(f"{adapter.name} 没有非交互 CLI，不能用 agent:<id> 自动派活")
+    if not adapter.headless:
+        raise AgentAdapterError(f"{adapter.name} 需要 TTY/PTY，当前不支持 headless 自动派活")
     if readonly and not adapter.readonly_supported:
         raise AgentAdapterError(f"{adapter.name} 未证明只读，拒绝 readonly 任务")
     workdir = Path(cwd) if cwd is not None else None

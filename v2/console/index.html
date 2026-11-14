@@ -2758,14 +2758,15 @@ async function loadModelCatalog() {
 function modelCatalogOptionsHTML() {
   if (!modelCatalog || !modelCatalog.length) { return ""; }
   return modelCatalog.map(function (agent) {
+    const prefix = agent.headless === false ? agent.label + "（需 TTY）" : agent.label;
     return (agent.groups || []).map(function (group) {
       const opts = (group.models || []).map(function (m) {
         return '<option value="' + esc(m.value) + '"'
           + ' data-kind="' + esc(agent.id) + '"'
-          + ' data-note="' + esc(agent.label + " · " + group.label) + '">'
+          + ' data-note="' + esc(prefix + " · " + group.label) + '">'
           + esc(m.label) + "</option>";
       }).join("");
-      return opts ? '<optgroup label="' + esc(agent.label + " · " + group.label) + '">' + opts + "</optgroup>" : "";
+      return opts ? '<optgroup label="' + esc(prefix + " · " + group.label) + '">' + opts + "</optgroup>" : "";
     }).join("");
   }).join("");
 }
