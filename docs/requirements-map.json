@@ -771,6 +771,30 @@
         "test_trace_fail_open",
         "test_codex_args_readonly_and_write"
       ]
+    },
+    {
+      "id": "R-M2-ORCH",
+      "text": "M2 编排适配器骨架：四角色协议 + Fake 实现、pass/fail/unknown、reviewer 独立、UNKNOWN 升级、artifact 冻结",
+      "refs": [
+        {
+          "file": "v2/console/orchestrator.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/agent_contract.py",
+          "line": 1
+        },
+        {
+          "file": "docs/m2-m3-superbrain-plan.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_pass_path_and_stage_replay",
+        "test_fail_routes_and_unknown_escalates",
+        "test_unknown_retry_is_rejected",
+        "test_reviewer_must_be_independent"
+      ]
     }
   ]
 }
