@@ -33,7 +33,7 @@ def test_claude_catalog_hides_secrets(tmp_path: Path, monkeypatch) -> None:
     assert "sk-should-not-leak" not in text and "relay.example" not in text
     claude = next(item for item in agents if item["id"] == "claude-code")
     assert [m["value"] for m in claude["groups"][0]["models"]] == [
-        "agent:claude-code|claude-a", "agent:claude-code|claude-b",
+        "claude:relay@claude-a", "claude:relay@claude-b",
     ]
 
 

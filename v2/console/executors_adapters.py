@@ -392,7 +392,7 @@ def _run_process(
 # ═══════════════════════════ Claude 适配器 ═══════════════════════════
 
 
-def claude_provider() -> dict[str, Any] | None:
+def claude_provider(provider_id: str = "") -> dict[str, Any] | None:
     """读 Claude 线路（`G:\\CodexData\\claude-providers.json` 的 llmapi 那条）。
 
     * 读不到 / 找不到 llmapi 线路 ⇒ `None`（**不猜**凭据）；
@@ -405,10 +405,14 @@ def claude_provider() -> dict[str, Any] | None:
     providers = payload.get("providers") if isinstance(payload, Mapping) else None
     if not isinstance(providers, list):
         return None
+    wanted = str(provider_id or "").strip()
     for provider in providers:
         if not isinstance(provider, Mapping):
             continue
-        if str(provider.get("baseUrl") or "").rstrip("/") == CLAUDE_BASE_URL:
+        if wanted:
+            if str(provider.get("id") or "") == wanted:
+                return dict(provider)
+        elif str(provider.get("baseUrl") or "").rstrip("/") == CLAUDE_BASE_URL:
             return dict(provider)
     return None
 
@@ -509,7 +513,12 @@ def run_claude(
 
     :raises AdapterError: 找不到 CLI / 读不到线路。
     """
-    provider = claude_provider()
+    provider_id, sep, actual_model = str(model).partition("@")
+    if not sep:
+        provider_id, actual_model = "", str(model)
+    provider = claude_provider(provider_id) if provider_id else claude_provider()
+    if actual_model:
+        model = actual_model
     if provider is None:
         raise AdapterError(
             f"读不到 Claude 线路清单（{CLAUDE_PROVIDERS_FILE}）—— 没有凭据可注入。"

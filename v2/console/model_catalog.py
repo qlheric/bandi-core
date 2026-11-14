@@ -51,19 +51,20 @@ def _claude_groups() -> list[dict[str, Any]]:
         data = json.loads(CLAUDE_PROVIDERS.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return []
-    active = _active_claude_base()
     groups = []
     for provider in data.get("providers") or []:
         if not isinstance(provider, dict):
             continue
-        # 只暴露当前 Claude settings 实际指向的线路；切线路走 cc，避免选了一个跑不通的模型。
-        if active and str(provider.get("baseUrl") or "").rstrip("/") != active:
-            continue
         models = [str(item) for item in (provider.get("models") or []) if str(item).strip()]
-        if models:
-            groups.append(_group(str(provider.get("id") or "claude"),
-                                 str(provider.get("label") or "Claude"),
-                                 models, "agent:claude-code|"))
+        token = str(provider.get("token") or "")
+        token_env = str(provider.get("tokenEnv") or "")
+        available = bool(token) or (bool(token_env) and bool(os.environ.get(token_env)))
+        if not models or not available:
+            continue
+        provider_id = str(provider.get("id") or "claude")
+        label = str(provider.get("label") or provider_id)
+        groups.append(_group(provider_id, "Claude · " + label, models,
+                             "claude:" + provider_id + "@"))
     return groups
 
 

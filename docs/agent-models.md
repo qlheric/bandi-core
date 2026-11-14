@@ -10,7 +10,7 @@
 
 | Agent | 模型来源 | 选择方式 | 备注 |
 |---|---|---|---|
-| Claude Code | `G:\CodexData\claude-providers.json`（`cc` 同一份） | `agent:claude-code\|model` | 当前 adapter 仍用现有 Claude settings；**真正切供应商/中转站仍靠 `cc` 写 settings** |
+| Claude Code | `G:\CodexData\claude-providers.json`（`cc` 同一份） | `claude:<provider>@<model>` | 已接 provider 选择：`claude:llmapi@claude-opus-5-5` 实测 OK；临时 settings 禁写，凭据只进子进程环境 |
 | OpenCode | `opencode models` | `agent:opencode\|provider/model` | 已支持 `-m` |
 | Codex CLI | `~/.codex/*.config.toml` profiles + provider `/v1/models` | `agent:codex-cli\|profile@model` | 默认已切 `llmapi / gpt-6.1-sol`（2026-11-15，备份 `config.toml.bak-bandi-20261115-043033`）； 实测 `llmapi@gpt-6.1-sol` / `llmapi@gpt-5.5` / `deepseek@deepseek-flash` 可用；官方 `gpt-6-astra` 报 model_not_found；`4sapi` 需 API key 登录 |
 | Kimi Code | adapter 默认 | `agent:kimi-code\|model` | 只读分析 |
