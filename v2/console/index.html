@@ -1541,6 +1541,7 @@ body {
 .memory-detail__meta { font:10px var(--font-mono); color:var(--ink-3); display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
 .memory-detail__body { white-space:pre-wrap; font-size:13px; line-height:1.72; color:var(--ink-2); }
 .memory-brief { white-space:pre-wrap; font:12px/1.65 var(--font-mono); color:var(--ink-2); background:var(--paper-2); border:1px solid var(--line); padding:12px; }
+.memory-project-note { margin-left:auto; font:10px var(--font-mono); color:var(--ink-3); }
 .memory-detail__actions { display:flex; gap:8px; margin-top:14px; flex-wrap:wrap; }
 .memory-kind { border:1px solid var(--line); padding:1px 5px; color:var(--ink-2); }
 .memory-kind.k-decision { border-color:#b7793f; color:#8b5a2b; }
@@ -1783,6 +1784,7 @@ body {
         <button class="btn" id="btn-memory-new">＋ 记一条</button>
         <button class="btn" id="btn-memory-consolidate">整理项目</button>
         <button class="btn" id="btn-memory-brief">Brief</button>
+        <span class="memory-project-note" id="memory-project-note">项目 —</span>
       </div>
 
       <div class="memory-grid">
@@ -4249,7 +4251,16 @@ let memorySelected = null;
 function memoryStatus() { return memoryScope === "candidate" ? "candidate" : "active"; }
 
 async function loadMemory() {
-  const countRes = await getJSON("/api/memory/entries?scope=all&status=candidate");
+  const [countRes, projectsRes] = await Promise.all([
+    getJSON("/api/memory/entries?scope=all&status=candidate"),
+    getJSON("/api/memory/projects"),
+  ]);
+  if (projectsRes.ok && projectsRes.payload && $("memory-project-note")) {
+    const projects = projectsRes.payload.items || [];
+    $("memory-project-note").textContent = projects.length
+      ? ("项目 " + projects.length + " · 最近 " + (projects[0].status || "active"))
+      : "项目 0";
+  }
   if (countRes.ok && countRes.payload && $("memory-candidate-count")) {
     $("memory-candidate-count").textContent = String((countRes.payload.items || []).length);
   }

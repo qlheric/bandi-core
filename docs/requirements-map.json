@@ -591,7 +591,10 @@
         "test_sse_events_stream",
         "test_context_delta_validation",
         "test_result_delta_writes_candidates",
-        "test_consolidation_generates_playbook_candidate"
+        "test_consolidation_generates_playbook_candidate",
+        "test_audit_and_project_close",
+        "test_memory_project_lifecycle_api",
+        "test_memory_end_to_end_project_playbook"
       ]
     }
   ]

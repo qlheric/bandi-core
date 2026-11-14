@@ -43,6 +43,8 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/memory/entries` | 记忆列表/候选（repo/global） |
 | `GET /api/memory/search` | 记忆检索（LIKE，CJK 安全） |
 | `GET /api/memory/brief` | 编译任务 Context Brief |
+| `GET /api/memory/audit` | 记忆写入/晋升/整理审计（只读） |
+| `GET /api/memory/projects` | 本库项目生命周期（active/closed） |
 | `POST /api/memory/entries` | 记一条候选/主动记忆（token 闸） |
 | `POST /api/memory/entries/{id}/promote` | 晋升候选到仓库/全局（需 actor） |
 | `POST /api/memory/consolidate` | 项目结束整理为全局候选（需 actor） |
@@ -2635,6 +2637,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(200, entry)
             return
+        if parts == ["audit"]:
+            items = store.list_audit(limit=int((query.get("limit") or ["100"])[0] or 100))
+            self._send_json(200, {"items": items, "count": len(items)})
+            return
+        if parts == ["projects"]:
+            items = store.list_projects(repo_id=repo_id)
+            self._send_json(200, {"items": items, "count": len(items), "repo_id": repo_id})
+            return
         if parts == ["brief"]:
             task_id = str((query.get("task_id") or [""])[0]).strip()
             task = tasks_mod.get_task(Path(self.app.data_dir), task_id) if task_id else None
@@ -2724,7 +2734,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 if task is None:
                     raise memory_store_mod.MemoryError(f"证据任务不存在：{task_id}")
                 tasks.append(task)
-            result = store.consolidate_project(
+            result = store.close_project(
                 store.repo_id, project_id, actor=actor,
                 tasks=tasks, project_name=str(body.get("project_name") or ""),
             )

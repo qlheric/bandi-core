@@ -2850,3 +2850,47 @@ def test_result_delta_writes_candidates(serve, tmp_path: Path) -> None:
         assert "决策：用共享记忆" in titles
         assert "事实：候选默认不生效" in titles
         assert any(item["kind"] == "episodic" for item in listing["items"])
+
+def test_memory_project_lifecycle_api(serve, tmp_path: Path) -> None:
+    with serve(FakeM1()) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        _s, _r, _ = fetch(base, "/api/memory/entries", method="POST", headers=headers,
+                          body={"title": "项目记忆", "body": "项目内结论", "kind": "fact",
+                                "scope": "repo", "project_id": "p-life"})
+        status, raw, out = fetch(base, "/api/memory/consolidate", method="POST", headers=headers,
+                                 body={"project_id": "p-life", "actor": "lead"})
+        assert status == 200, raw
+        assert out["result"]["project_status"] == "closed"
+        status, raw, projects = fetch(base, "/api/memory/projects")
+        assert status == 200 and projects["count"] >= 1, raw
+        status, raw, audit = fetch(base, "/api/memory/audit?limit=20")
+        assert status == 200 and audit["count"] >= 1, raw
+
+def test_memory_end_to_end_project_playbook(serve, tmp_path: Path) -> None:
+    with serve(FakeM1()) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        ids = []
+        for name in ("拆需求", "实现功能"):
+            _s, _r, task = fetch(base, "/api/tasks", method="POST", headers=headers,
+                                 body={"title": name, "agent": "dev"})
+            tid = task["task"]["id"]
+            ids.append(tid)
+            _s, _r, _ = fetch(base, "/api/tasks/" + tid + "/result", method="POST", headers=headers,
+                              body={"summary": name + "完成", "verdict": "PASS",
+                                    "project_id": "p-e2e",
+                                    "context_delta": {"decisions": [{"title": name + "决策", "body": "已做"}]}})
+            _s, _r, _ = fetch(base, "/api/tasks/" + tid + "/events", method="POST", headers=headers,
+                              body={"type": "completed", "actor": "dev"})
+        status, raw, out = fetch(base, "/api/memory/consolidate", method="POST", headers=headers,
+                                 body={"project_id": "p-e2e", "actor": "lead", "task_ids": ids})
+        assert status == 200, raw
+        result = out["result"]
+        assert result["playbook_id"]
+        status, raw, promoted = fetch(base, "/api/memory/entries/" + result["playbook_id"] + "/promote",
+                                      method="POST", headers=headers,
+                                      body={"target": "global", "actor": "lead"})
+        assert status == 200, raw
+        status, raw, brief = fetch(base, "/api/memory/brief?budget=3000")
+        assert status == 200 and "观察到的流程" in brief["markdown"], raw

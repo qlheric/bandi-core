@@ -80,3 +80,18 @@ def test_consolidation_generates_playbook_candidate(tmp_path: Path) -> None:
     assert playbook["kind"] == "playbook"
     assert "t1" in playbook["body"] and "t2" in playbook["body"]
     assert result["archive_id"]
+
+def test_audit_and_project_close(tmp_path: Path) -> None:
+    db = memory.MemoryStore(tmp_path / "memory.db")
+    repo = memory.repo_space("repo-audit")
+    entry = db.remember(title="审计候选", body="要签核", kind="decision",
+                        space_id=repo, repo_id="repo-audit", project_id="p-audit")
+    db.activate(entry["id"], actor="lead")
+    db.promote(entry["id"], target_space=memory.SPACE_GLOBAL, actor="lead")
+    result = db.close_project("repo-audit", "p-audit", actor="lead")
+    assert result["project_status"] == "closed"
+    actions = {item["action"] for item in db.list_audit(limit=50)}
+    assert {"remember", "activate", "promote", "project.close"} <= actions
+    projects = db.list_projects("repo-audit")
+    assert projects and projects[0]["id"] == "p-audit"
+    assert projects[0]["status"] == "closed"

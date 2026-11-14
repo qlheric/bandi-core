@@ -120,6 +120,17 @@ class MemoryStore:
                 CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
                   entry_id UNINDEXED, title, body, tags
                 );
+                CREATE VIRTUAL TABLE IF NOT EXISTS entries_trigram USING fts5(
+                  entry_id UNINDEXED, title, body, tags, tokenize='trigram'
+                );
+                CREATE TABLE IF NOT EXISTS memory_audit (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  action TEXT NOT NULL,
+                  entry_id TEXT NOT NULL DEFAULT '',
+                  actor TEXT NOT NULL DEFAULT '',
+                  detail TEXT NOT NULL DEFAULT '{}',
+                  at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS projects (
                   id TEXT PRIMARY KEY,
                   repo_id TEXT NOT NULL,
@@ -139,6 +150,12 @@ class MemoryStore:
             data[key] = _loads(data.get(key) or "", {} if key == "provenance" else [])
         return data
 
+    def _audit(self, conn: sqlite3.Connection, action: str, entry_id: str, actor: str, detail: Mapping[str, Any]) -> None:
+        conn.execute(
+            "INSERT INTO memory_audit(action, entry_id, actor, detail, at) VALUES (?,?,?,?,?)",
+            (str(action), str(entry_id), str(actor), _json(dict(detail)), _now()),
+        )
+
     def _fts_put(self, conn: sqlite3.Connection, entry_id: str, title: str, body: str, tags: list[str]) -> None:
         row = conn.execute("SELECT rowid FROM entries WHERE id=?", (entry_id,)).fetchone()
         if row is None:
@@ -146,6 +163,11 @@ class MemoryStore:
         conn.execute("DELETE FROM entries_fts WHERE rowid=?", (row[0],))
         conn.execute(
             "INSERT INTO entries_fts(rowid, entry_id, title, body, tags) VALUES (?,?,?,?,?)",
+            (row[0], entry_id, title, body, " ".join(tags)),
+        )
+        conn.execute("DELETE FROM entries_trigram WHERE rowid=?", (row[0],))
+        conn.execute(
+            "INSERT INTO entries_trigram(rowid, entry_id, title, body, tags) VALUES (?,?,?,?,?)",
             (row[0], entry_id, title, body, " ".join(tags)),
         )
 
@@ -198,6 +220,9 @@ class MemoryStore:
                  float(confidence), digest, "", now, now),
             )
             self._fts_put(conn, entry_id, clean_title, clean_body, list(tags or []))
+            self._audit(conn, "remember", entry_id,
+                        str((provenance or {}).get("created_by") or source),
+                        {"kind": kind, "status": status, "space": sid, "project_id": project_id})
             row = conn.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone()
             return {**self._row(row), "created": True}
 
@@ -253,28 +278,43 @@ class MemoryStore:
         text = str(query or "").strip()
         if not text:
             return self.list_entries(repo_id=repo_id, status=status, kind=kind, limit=limit)
-        tokens = [part for part in re.split(r"\s+", text) if part]
         spaces = [repo_space(repo_id)] if repo_id else []
         if include_global:
             spaces.append(SPACE_GLOBAL)
         if not spaces:
             return []
         placeholders = ",".join("?" for _ in spaces)
-        clauses = [f"space_id IN ({placeholders})", "status=?"]
+        clauses = [f"e.space_id IN ({placeholders})", "e.status=?"]
         values: list[Any] = [*spaces, status]
         if kind:
-            clauses.append("kind=?")
+            clauses.append("e.kind=?")
             values.append(kind)
+        # trigram FTS 对中文连续子串有效；短查询/无命中回退 LIKE。
+        if len(text) >= 3:
+            try:
+                sql = (
+                    "SELECT e.* FROM entries e JOIN entries_trigram f ON f.rowid=e.rowid "
+                    "WHERE entries_trigram MATCH ? AND {where} "
+                    "ORDER BY CASE e.source WHEN 'owner' THEN 0 WHEN 'verified' THEN 1 ELSE 2 END, "
+                    "CASE e.kind WHEN 'playbook' THEN 0 WHEN 'decision' THEN 1 ELSE 2 END, "
+                    "e.updated_at DESC LIMIT ?"
+                ).format(where=" AND ".join(clauses))
+                with self._connect() as conn:
+                    rows = conn.execute(sql, [text, *values, max(1, min(int(limit), 100))]).fetchall()
+                    if rows:
+                        return [self._row(row) for row in rows]
+            except sqlite3.OperationalError:
+                pass
+        tokens = [part for part in re.split(r"\s+", text) if part]
         for token in tokens:
-            clauses.append("(title LIKE ? OR body LIKE ? OR tags LIKE ?)")
+            clauses.append("(e.title LIKE ? OR e.body LIKE ? OR e.tags LIKE ?)")
             like = "%" + token.replace("%", "\\%").replace("_", "\\_") + "%"
             values.extend([like, like, like])
-        # where 只由静态 clause 拼成，所有值都走参数；不拼用户输入。
         sql = (
-            "SELECT * FROM entries WHERE {where} "
-            "ORDER BY CASE source WHEN 'owner' THEN 0 WHEN 'verified' THEN 1 ELSE 2 END, "
-            "CASE kind WHEN 'playbook' THEN 0 WHEN 'decision' THEN 1 ELSE 2 END, "
-            "updated_at DESC LIMIT ?"
+            "SELECT e.* FROM entries e WHERE {where} "
+            "ORDER BY CASE e.source WHEN 'owner' THEN 0 WHEN 'verified' THEN 1 ELSE 2 END, "
+            "CASE e.kind WHEN 'playbook' THEN 0 WHEN 'decision' THEN 1 ELSE 2 END, "
+            "e.updated_at DESC LIMIT ?"
         ).format(where=" AND ".join(clauses))
         values.append(max(1, min(int(limit), 100)))
         with self._connect() as conn:
@@ -297,6 +337,8 @@ class MemoryStore:
         if entry["status"] not in ("active", "candidate"):
             raise MemoryError("只有 active/candidate 记忆才能晋升")
         if entry["space_id"] == target_space:
+            if entry["status"] == "candidate":
+                return {**self.activate(entry_id, actor=actor), "created": False}
             return {**entry, "created": False}
         target_repo = entry.get("repo_id") or ""
         if target_space != SPACE_GLOBAL:
@@ -310,6 +352,11 @@ class MemoryStore:
             tags=entry.get("tags") or [], confidence=float(entry.get("confidence") or 0.5),
             status="active",
         )
+        if result.get("status") != "active":
+            result = self.activate(result["id"], actor=actor)
+        with self._connect() as conn:
+            self._audit(conn, "promote", result["id"], actor,
+                        {"from": entry["id"], "target": target_space, "note": note})
         return result
 
     def activate(self, entry_id: str, *, actor: str = "") -> dict[str, Any]:
@@ -320,6 +367,7 @@ class MemoryStore:
             raise MemoryError(f"没有这条记忆：{entry_id}")
         with self._connect() as conn:
             conn.execute("UPDATE entries SET status='active', updated_at=? WHERE id=?", (_now(), entry_id))
+            self._audit(conn, "activate", entry_id, actor, {})
             return self._row(conn.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone())
 
     def brief(
@@ -493,6 +541,11 @@ class MemoryStore:
                 )
                 playbook_id = playbook["id"]
                 created.append(playbook)
+        with self._connect() as conn:
+            self._audit(conn, "consolidate", archive_id or playbook_id, actor, {
+                "project_id": project_id, "created": len(created),
+                "archive_id": archive_id, "playbook_id": playbook_id,
+            })
         return {
             "project_id": project_id,
             "created": created,
@@ -502,6 +555,59 @@ class MemoryStore:
             "playbook_id": playbook_id,
             "task_count": len(task_list),
         }
+
+
+    def list_audit(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM memory_audit ORDER BY id DESC LIMIT ?",
+                (max(1, min(int(limit), 500)),),
+            ).fetchall()
+            result = []
+            for row in rows:
+                item = dict(row)
+                item["detail"] = _loads(item.get("detail") or "", {})
+                result.append(item)
+            return result
+
+
+    def list_projects(self, repo_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if repo_id is None:
+                rows = conn.execute("SELECT * FROM projects ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM projects WHERE repo_id=? ORDER BY created_at DESC LIMIT ?",
+                    (repo_id, limit),
+                ).fetchall()
+            return [dict(row) for row in rows]
+
+    def close_project(
+        self,
+        repo_id: str,
+        project_id: str,
+        *,
+        actor: str = "",
+        tasks: Iterable[Mapping[str, Any]] | None = None,
+        project_name: str = "",
+    ) -> dict[str, Any]:
+        if not str(actor or "").strip():
+            raise MemoryError("关闭项目必须写 actor")
+        result = self.consolidate_project(
+            repo_id, project_id, actor=actor, tasks=tasks, project_name=project_name,
+        )
+        now = _now()
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO projects(id, repo_id, name, status, created_at, closed_at)
+                VALUES (?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET
+                  name=excluded.name, status='closed', closed_at=excluded.closed_at""",
+                (project_id, repo_id, project_name or project_id, "closed", now, now),
+            )
+            self._audit(conn, "project.close", project_id, actor, {"count": result.get("count")})
+        result["project_status"] = "closed"
+        return result
 
 
 def default_store(data_dir: Path, repo_root: Path | None = None) -> "MemoryStore":

@@ -76,6 +76,9 @@ def main(argv: list[str] | None = None) -> int:
     p_consolidate.add_argument("--task", action="append", default=[])
     p_consolidate.add_argument("--project-name", default="")
 
+    p_audit = sub.add_parser("audit")
+    p_audit.add_argument("--limit", type=int, default=100)
+
     p_brief = sub.add_parser("brief")
     p_brief.add_argument("--task", default="")
     p_brief.add_argument("--budget", type=int, default=2500)
@@ -122,8 +125,10 @@ def main(argv: list[str] | None = None) -> int:
                     if task is None:
                         raise memory.MemoryError(f"证据任务不存在：{task_id}")
                     tasks.append(task)
-            _print(db.consolidate_project(db.repo_id, args.project, actor=args.actor,
-                                          tasks=tasks, project_name=args.project_name))
+            _print(db.close_project(db.repo_id, args.project, actor=args.actor,
+                                     tasks=tasks, project_name=args.project_name))
+        elif args.command == "audit":
+            _print({"items": db.list_audit(limit=args.limit)})
         elif args.command == "brief":
             task = None
             if args.task:

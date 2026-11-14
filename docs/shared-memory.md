@@ -22,6 +22,8 @@
    python scripts/memory.py remember --kind decision --title "..." --body "..."
    python scripts/memory.py brief --task task_xxx
    python scripts/memory.py promote mem_xxx --target global --actor lead
+   python scripts/memory.py consolidate --project p1 --task task_1 --task task_2 --actor lead
+   python scripts/memory.py audit --limit 20
    ```
 2. **MCP**（Claude Code / Codex / Cursor / OpenCode 等）
    ```json
@@ -76,13 +78,22 @@
   - 不自动改全局 active。
 - 检索排序：owner > verified > agent；playbook/decision 优先，再看更新时间。
 
-## 当前边界（M2）
+## M3 已完成
+
+- 检索：trigram FTS5（中文连续子串）+ LIKE 回退；owner/verified/agent、playbook/decision、更新时间排序；短查询自动回退。
+- 审计：`memory_audit` 记录 remember/activate/promote/project.close/consolidate；`GET /api/memory/audit`、CLI `audit`。
+- 项目生命周期：`close_project` 关闭项目并整理；`GET /api/memory/projects` 可核 active/closed。
+- 端到端：任务 `context_delta` → 候选 → 项目关闭 → 项目档案/playbook 候选 → 签核 → Brief。
+
+## 当前边界（M3）
+
+
 
 
 
 - 检索是 SQLite `LIKE`（CJK 安全），不是向量检索；量大后再加 FTS/向量/rerank；
 - playbook 候选是“从已完成任务账观察出的流程”，不是 LLM 自动归纳；
-- `project_id` 仍需调用方传入；向量/rerank 检索未做。
+- `project_id` 仍由调用方传入；向量/rerank 检索未做（当前 lexical + trigram）。
 
 ## 文件
 
