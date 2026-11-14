@@ -54,6 +54,8 @@ class AgentAdapter:
 
 _ADAPTERS: dict[str, AgentAdapter] = {
     "claude-code": AgentAdapter("claude-code", "Claude Code", "claude", True, "claude", "claude-opus-5-5", False),
+    "claude-code-write": AgentAdapter("claude-code-write", "Claude Code（写）", "claude", False,
+                                      "claude-write", "claude-opus-5-5"),
     "kimi-code": AgentAdapter("kimi-code", "Kimi Code", "kimi", True, "kimi", "moonshot-cn/kimi-k3.1-pro", False),
     "codex-cli": AgentAdapter("codex-cli", "Codex CLI", "codex", True, "codex", "gpt-6-astra"),
     "hermes": AgentAdapter("hermes", "Hermes", "hermes", False, "hermes"),
@@ -377,7 +379,7 @@ def run_agent(
     if adapter.kind == "cursor":
         return _run_cursor_pty(adapter, prompt, model=model, cwd=workdir,
                                timeout_s=timeout_s, readonly=readonly)
-    if adapter.kind in ("claude", "kimi"):
+    if adapter.kind in ("claude", "kimi", "claude-write"):
         impl = executors_adapters.make_adapter(adapter.kind)
         result = impl.run(
             prompt,

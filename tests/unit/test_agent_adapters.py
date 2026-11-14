@@ -16,13 +16,15 @@ from v2.console import agent_adapters  # noqa: E402
 def test_adapters_registered() -> None:
     ids = {item["id"] for item in agent_adapters.list_adapters()}
     assert {"claude-code", "kimi-code", "codex-cli", "hermes", "opencode",
-            "cursor-agent", "minimax-code", "dsh-lead"} <= ids
+            "cursor-agent", "minimax-code", "dsh-lead", "claude-code-write"} <= ids
     by_id = {item["id"]: item for item in agent_adapters.list_adapters()}
     assert by_id["codex-cli"]["headless"] is True
     assert by_id["cursor-agent"]["headless"] is True
     assert by_id["claude-code"]["write_supported"] is False
     assert by_id["kimi-code"]["write_supported"] is False
     assert by_id["codex-cli"]["write_supported"] is True
+    assert by_id["claude-code-write"]["headless"] is True
+    assert by_id["claude-code-write"]["write_supported"] is True
     assert by_id["opencode"]["write_supported"] is True
 
 

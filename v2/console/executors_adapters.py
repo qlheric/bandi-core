@@ -63,6 +63,8 @@ run(prompt, *, model, timeout_s, cwd) -> AdapterResult{ok, exit, text, duration_
 
 from __future__ import annotations
 
+import functools
+
 import json
 import logging
 import os
@@ -153,6 +155,7 @@ CLAUDE_ALLOWED_TOOLS: tuple[str, ...] = ("Read", "Grep", "Glob")
 
 #: Claude 临时 settings 的**拒绝工具**（**写与执行一律拒**）。
 CLAUDE_DENIED_TOOLS: tuple[str, ...] = ("Write", "Edit", "NotebookEdit", "Bash")
+CLAUDE_WRITE_ALLOWED_TOOLS: tuple[str, ...] = ("Read", "Grep", "Glob", "Write", "Edit", "NotebookEdit", "Bash")
 
 #: Claude 子进程的**隔离配置目录**的名字（放在临时目录里 ⇒ **空的**）。
 #:
@@ -445,12 +448,21 @@ def claude_env(
     return env
 
 
-def claude_settings_payload() -> dict[str, Any]:
+def claude_settings_payload(*, allow_write: bool = False) -> dict[str, Any]:
     """Claude 临时 settings 的内容（**只含权限，不含凭据**）。
 
-    * `permissions.deny` 写死 `Write/Edit/NotebookEdit/Bash` ⇒ 改不了文件；
-    * `defaultMode = "plan"` ⇒ 只读规划模式。
+    * 只读档：deny `Write/Edit/NotebookEdit/Bash` + `plan`；
+    * 写档（allow_write=True）：显式允许写/执行 + `acceptEdits`；
+      仍然只作用于临时 settings，不碰全局 `~/.claude/settings.json`。
     """
+    if allow_write:
+        return {
+            "permissions": {
+                "allow": list(CLAUDE_WRITE_ALLOWED_TOOLS),
+                "deny": [],
+                "defaultMode": "acceptEdits",
+            }
+        }
     return {
         "permissions": {
             "allow": list(CLAUDE_ALLOWED_TOOLS),
@@ -500,6 +512,7 @@ def run_claude(
     model: str,
     timeout_s: float = TIMEOUT_CLAUDE_S,
     cwd: Path | str | None = None,
+    allow_write: bool = False,
 ) -> AdapterResult:
     """用 Claude Code CLI 跑一条 prompt（**只分析，不改文件**）。
 
@@ -528,7 +541,7 @@ def run_claude(
     tmp_dir = Path(tempfile.mkdtemp(prefix="console-claude-"))
     settings = tmp_dir / "settings.json"
     settings.write_text(
-        json.dumps(claude_settings_payload(), ensure_ascii=False, indent=2),
+        json.dumps(claude_settings_payload(allow_write=allow_write), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     # **隔离的 config 目录**（空 ⇒ 读不到全局 `~/.claude/settings.json`
@@ -543,7 +556,7 @@ def run_claude(
         "--model",
         model,
         "--permission-mode",
-        "plan",
+        "acceptEdits" if allow_write else "plan",
         "--output-format",
         "json",
         "-p",
@@ -1073,12 +1086,14 @@ def make_adapter(
     * 没给 ⇒ 用这个模块的真跑函数。
     """
     name = str(kind or "").strip().lower()
-    if name == KIND_CLAUDE:
+    if name in (KIND_CLAUDE, "claude-write"):
+        allow_write = name == "claude-write"
         return Adapter(
             kind=name,
-            run=runner if runner is not None else run_claude,
+            run=runner if runner is not None else functools.partial(run_claude, allow_write=allow_write),
             timeout_s=TIMEOUT_CLAUDE_S,
-            note="Claude Code CLI（只读：临时 settings 禁写文件）",
+            note="Claude Code CLI（写档：临时 settings 允许 Write/Edit/Bash）"
+            if allow_write else "Claude Code CLI（只读：临时 settings 禁写文件）",
         )
     if name == KIND_KIMI:
         return Adapter(

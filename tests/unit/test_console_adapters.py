@@ -985,3 +985,27 @@ def test_registry_claude_models_are_subset_of_line() -> None:
     }
     assert set(listed) <= available, listed
     assert set(listed) <= curated, listed
+
+
+def test_claude_write_payload_allows_write() -> None:
+    readonly = adapters_mod.claude_settings_payload()
+    write = adapters_mod.claude_settings_payload(allow_write=True)
+    assert "Write" in readonly["permissions"]["deny"]
+    assert write["permissions"]["deny"] == []
+    assert "Write" in write["permissions"]["allow"]
+    assert write["permissions"]["defaultMode"] == "acceptEdits"
+
+
+def test_run_claude_write_uses_accept_edits(monkeypatch, tmp_path) -> None:
+    captured = {}
+    def fake_run(cmd, *, cwd, env, timeout_s):
+        captured["cmd"] = list(cmd)
+        settings = Path(cmd[cmd.index("--settings") + 1])
+        captured["settings"] = settings.read_text(encoding="utf-8")
+        return 0, json.dumps({"result": "ok"}), "", False
+    monkeypatch.setattr(adapters_mod, "_run_process", fake_run)
+    monkeypatch.setattr(adapters_mod, "claude_provider", lambda provider_id="": {"baseUrl": "https://llmapi.pro", "token": "t"})
+    result = adapters_mod.run_claude("x", model="llmapi@claude-opus-5-5", allow_write=True, cwd=tmp_path)
+    assert result.ok
+    assert captured["cmd"][captured["cmd"].index("--permission-mode") + 1] == "acceptEdits"
+    assert '"Write"' in captured["settings"] and '"deny": []' in captured["settings"]

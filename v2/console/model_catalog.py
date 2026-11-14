@@ -46,7 +46,7 @@ def _active_claude_base() -> str:
     return str(((settings.get("env") or {}).get("ANTHROPIC_BASE_URL")) or "").rstrip("/")
 
 
-def _claude_groups() -> list[dict[str, Any]]:
+def _claude_groups(agent_id: str = "claude-code", prefix: str = "claude:") -> list[dict[str, Any]]:
     try:
         data = json.loads(CLAUDE_PROVIDERS.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -64,7 +64,7 @@ def _claude_groups() -> list[dict[str, Any]]:
         provider_id = str(provider.get("id") or "claude")
         label = str(provider.get("label") or provider_id)
         groups.append(_group(provider_id, "Claude · " + label, models,
-                             "claude:" + provider_id + "@"))
+                             prefix + provider_id + "@"))
     return groups
 
 
@@ -205,6 +205,9 @@ def catalog(force: bool = False) -> list[dict[str, Any]]:
     claude = _claude_groups()
     if claude:
         agents.append({"id": "claude-code", "label": "Claude Code", "groups": claude})
+    claude_write = _claude_groups("claude-code-write", "agent:claude-code-write|")
+    if claude_write:
+        agents.append({"id": "claude-code-write", "label": "Claude Code（写）", "groups": claude_write})
     opencode = _opencode_groups()
     if opencode:
         agents.append({"id": "opencode", "label": "OpenCode", "groups": opencode})
