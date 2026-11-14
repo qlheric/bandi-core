@@ -2679,7 +2679,9 @@ def test_dispatch_runs_in_task_worktree_and_releases_lease(serve, tmp_path: Path
                    for item in (queue.get("items") or [])), queue
         _s, _r, trace = fetch(base, "/api/traces/" + bound["task"]["id"])
         assert _s == 200 and trace["count"] >= 2, trace
-        assert any(item["name"].startswith("job.") for item in trace["spans"])
+        names = {item["name"] for item in trace["spans"]}
+        assert any(name.startswith("job.") for name in names)
+        assert "dispatch.submit" in names
         from v2.console import leases
         lease_name = "repo:" + repo.name
         lease_deadline = time.monotonic() + 5.0
