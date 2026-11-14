@@ -936,8 +936,18 @@ class ConsoleApp:
 
         def _worker(prompt: str) -> Any:
             started = time.monotonic()
+            effective_prompt = prompt
+            if raw_agent == "minimax-code" and workspace:
+                try:
+                    context = (Path(workspace) / ".bandi" / "context" / "context.md").read_text(
+                        encoding="utf-8", errors="replace"
+                    )[:8000]
+                    if context.strip():
+                        effective_prompt = context + "\n\n---\n\n" + prompt
+                except OSError:
+                    pass
             result = agent_adapters_mod.run_agent(
-                raw_agent, prompt,
+                raw_agent, effective_prompt,
                 model=raw_model,
                 cwd=Path(workspace) if workspace else Path(self.repo_root),
                 timeout_s=300.0,
