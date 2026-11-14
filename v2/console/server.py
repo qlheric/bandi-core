@@ -51,7 +51,9 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `GET /api/ops/doctor` | 运维自检（git/任务账/合并队列/目录可写） |
 | `GET /api/merge-queue` | 合并队列（只读） |
 | `POST /api/merge-queue/merge` | 合并队头一条（token 闸 + 审计；冲突返回 409） |
-| `GET /api/schedules` | DSH 内置调度 + cron 任务（**只读**） |
+| `GET /api/schedules` | DSH 内置调度 + cron 任务 |
+| `POST /api/schedules/{id}/update` | 编辑 cron 参数（title/schedule/prompt/timeout/priority…） |
+| `POST /api/schedules/{id}/run-now` | 请求调度器下一轮立即取（写 nextRunAt） |
 | `GET /api/approvals` | **待审批**列表（`{items, errors}`）—— 本地账 ∪ M1 的 `waiting_approval` |
 | `GET /api/audit?limit=100` | **最近写操作流水**（本机自己的操作流水，**不含任何 secret**） |
 | `GET /api/executors/settings` | **执行器注册表** + 可选项 + 当前解析值（2C） |
@@ -994,9 +996,17 @@ class ConsoleApp:
         context_pack = ""
         try:
             mem_store = memory_store_mod.default_store(Path(self.data_dir), Path(self.repo_root))
+            bound_task = None
+            bound_task_id = str(job.get("task_id") or "")
+            if bound_task_id:
+                bound_task = tasks_mod.get_task(Path(self.data_dir), bound_task_id)
             pack = memory_store_mod.write_context_pack(
                 Path(made["path"]),
-                mem_store.brief(repo_id=mem_store.repo_id),
+                mem_store.brief(
+                    repo_id=mem_store.repo_id,
+                    task=bound_task,
+                    project_id=str(job.get("project_id") or ""),
+                ),
             )
             context_pack = str(pack.get("path") or "")
         except Exception as exc:  # noqa: BLE001 - 记忆不可用不挡干活
@@ -1320,6 +1330,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                            "disable": schedules_mod.CRON_STATUS_PAUSED}.get(parts[3])
                 if desired is not None:
                     self._serve_schedule_toggle(urllib.parse.unquote(parts[2]), desired)
+                    return
+                if parts[3] == "update":
+                    self._serve_schedule_update(urllib.parse.unquote(parts[2]), body)
+                    return
+                if parts[3] == "run-now":
+                    self._serve_schedule_run_now(urllib.parse.unquote(parts[2]))
                     return
 
             # **取消排队中的活**（TASK-057）：`POST /api/jobs/{id}/cancel`
@@ -1779,6 +1795,59 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         snapshot = schedules_mod.collect(dsh_home=self.app.dsh_home)
         self._send_json(200, snapshot.as_dict())
 
+    def _serve_schedule_update(self, task_id: str, body: Mapping[str, Any]) -> None:
+        action = "schedule.update"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(action, actor="console-token", target={"task_id": task_id},
+                                    result=_WRITE_LOG_MODULE.RESULT_STARTED)
+        started = time.monotonic()
+        try:
+            fields = body.get("fields") if isinstance(body.get("fields"), Mapping) else body
+            outcome = schedules_mod.update_cron(
+                task_id, fields, dsh_home=self.app.dsh_home, data_dir=Path(self.app.data_dir),
+            )
+        except schedules_mod.ScheduleNotFound as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(404, "not_found", str(exc))
+            return
+        except ValueError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        except (schedules_mod.ScheduleError, OSError) as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+                               after={"task_id": task_id, "changed": outcome.get("changed")})
+        self._send_json(200, {"outcome": outcome, "audit_id": entry_id})
+
+    def _serve_schedule_run_now(self, task_id: str) -> None:
+        action = "schedule.run_now"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(action, actor="console-token", target={"task_id": task_id},
+                                    result=_WRITE_LOG_MODULE.RESULT_STARTED)
+        started = time.monotonic()
+        try:
+            outcome = schedules_mod.request_cron_run_now(
+                task_id, dsh_home=self.app.dsh_home, data_dir=Path(self.app.data_dir),
+            )
+        except schedules_mod.ScheduleNotFound as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(404, "not_found", str(exc))
+            return
+        except ValueError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        except (schedules_mod.ScheduleError, OSError) as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+                               after={"task_id": task_id})
+        self._send_json(200, {"outcome": outcome, "audit_id": entry_id})
+
     def _serve_schedule_toggle(self, task_id: str, status: str) -> None:
         """`POST /api/schedules/{id}/enable|disable` —— 启停一条 **cron** 任务。
 
@@ -2200,6 +2269,22 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         started = time.monotonic()
         runner = self.app.get_job_runner()
 
+        if str(executor or "").startswith("agent:"):
+            agent_id = str(executor).split(":", 1)[1].strip()
+            try:
+                adapter = agent_adapters_mod.get_adapter(agent_id)
+            except agent_adapters_mod.AgentAdapterError as exc:
+                self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+                self._send_coded_error(400, "bad_request", str(exc))
+                return
+            if not adapter.command:
+                self._finish_write_log(write_log, entry_id, action, started, "error", "no headless")
+                self._send_coded_error(
+                    400, "agent_not_headless",
+                    f"{adapter.name} 没有非交互 CLI（仅桌面/人机协同），不能用 agent:<id> 自动派活。",
+                )
+                return
+
         try:
             job = runner.submit(
                 prompt,
@@ -2208,6 +2293,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 fields={
                     "audit_id": entry_id,
                     "capabilities": list(body.get("capabilities") or []),
+                    "task_id": str(body.get("task_id") or ""),
+                    "project_id": str(body.get("project_id") or ""),
                 },
             )
         except jobs_mod.JobQueueFull as exc:
@@ -2358,7 +2445,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 mem_store = memory_store_mod.default_store(Path(self.app.data_dir), Path(self.app.repo_root))
                 result_data = task.get("result") or {}
                 delta = result_data.get("context_delta") or {}
-                project_id = str(body.get("project_id") or "")
+                project_id = str(body.get("project_id") or task.get("project_id") or "")
                 space_id = memory_store_mod.repo_space(mem_store.repo_id)
                 provenance = {"task_id": task_id, "audit_id": entry_id, "project_id": project_id}
                 for item in delta.get("decisions") or []:
@@ -2460,6 +2547,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 prompt_preview=str(body.get("prompt_preview") or ""),
                 agent=str(body.get("agent") or ""),
                 parent_id=parent_id,
+                project_id=str(body.get("project_id") or parent.get("project_id") or ""),
                 depends_on=list(body.get("depends_on") or []),
                 task_type=str(body.get("task_type") or "test"),
                 acceptance=list(body.get("acceptance") or []),
@@ -2509,6 +2597,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 requested_by=str(body.get("requested_by") or ""),
                 context_id=str(body.get("context_id") or ""),
                 parent_id=str(body.get("parent_id") or ""),
+                project_id=str(body.get("project_id") or ""),
                 depends_on=list(body.get("depends_on") or []),
                 task_type=str(body.get("task_type") or "general"),
                 acceptance=list(body.get("acceptance") or []),
@@ -2729,11 +2818,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 raise memory_store_mod.MemoryError("project_id 不能为空")
             task_ids = list(body.get("task_ids") or [])
             tasks = []
-            for task_id in task_ids:
-                task = tasks_mod.get_task(Path(self.app.data_dir), str(task_id))
-                if task is None:
-                    raise memory_store_mod.MemoryError(f"证据任务不存在：{task_id}")
-                tasks.append(task)
+            if task_ids:
+                for task_id in task_ids:
+                    task = tasks_mod.get_task(Path(self.app.data_dir), str(task_id))
+                    if task is None:
+                        raise memory_store_mod.MemoryError(f"证据任务不存在：{task_id}")
+                    tasks.append(task)
+            else:
+                all_tasks, _errors = tasks_mod.list_tasks(Path(self.app.data_dir), limit=500)
+                tasks = [task for task in all_tasks if str(task.get("project_id") or "") == project_id]
             result = store.close_project(
                 store.repo_id, project_id, actor=actor,
                 tasks=tasks, project_name=str(body.get("project_name") or ""),

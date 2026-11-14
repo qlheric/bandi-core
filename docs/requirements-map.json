@@ -410,7 +410,8 @@
       "testIds": [
         "test_adapters_registered",
         "test_readonly_requires_capable_adapter",
-        "test_job_runner_can_dispatch_agent_executor"
+        "test_job_runner_can_dispatch_agent_executor",
+        "test_unsupported_agent_fails_cleanly"
       ]
     },
     {
@@ -594,6 +595,49 @@
         "test_consolidation_generates_playbook_candidate",
         "test_audit_and_project_close",
         "test_memory_project_lifecycle_api",
+        "test_memory_end_to_end_project_playbook"
+      ]
+    },
+    {
+      "id": "R-SCHED-EDIT",
+      "text": "调度参数编辑与立即运行请求：update_cron/request_cron_run_now、HTTP/UI、快照与审计",
+      "refs": [
+        {
+          "file": "v2/console/schedules.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/index.html",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_update_cron_and_run_now"
+      ]
+    },
+    {
+      "id": "R-TASK-PACK",
+      "text": "任务级 Context Pack：Task project_id、dispatch task_id、worktree Brief 带任务/项目、项目整理自动收任务",
+      "refs": [
+        {
+          "file": "v2/console/tasks.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/memory/store.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_dispatch_runs_in_task_worktree_and_releases_lease",
         "test_memory_end_to_end_project_playbook"
       ]
     }

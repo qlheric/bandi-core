@@ -243,3 +243,27 @@ def test_set_cron_status_snapshots_and_is_idempotent(dsh_home: Path, tmp_path: P
         sch.set_cron_status("nope", "paused", dsh_home=dsh_home, data_dir=tmp_path)
     with pytest.raises(ValueError):
         sch.set_cron_status("cron_aaa", "running", dsh_home=dsh_home, data_dir=tmp_path)
+
+
+def test_update_cron_and_run_now(dsh_home: Path, tmp_path: Path) -> None:
+    from datetime import datetime
+
+    out = sch.update_cron(
+        "cron_aaa", {"schedule": "0 9 * * *", "timeoutSeconds": 120},
+        dsh_home=dsh_home, data_dir=tmp_path / "var", now_fn=lambda: datetime(2026, 11, 15, 9, 0),
+    )
+    assert out["changed"] is True and out["snapshot"]
+    raw = json.loads((dsh_home / "data" / "cron" / "tasks.json").read_text(encoding="utf-8"))
+    assert raw["tasks"][0]["schedule"] == "0 9 * * *"
+    assert raw["tasks"][0]["timeoutSeconds"] == 120
+    with pytest.raises(ValueError):
+        sch.update_cron("cron_aaa", {"nope": 1}, dsh_home=dsh_home, data_dir=tmp_path / "var")
+    with pytest.raises(sch.ScheduleNotFound):
+        sch.update_cron("missing", {"title": "x"}, dsh_home=dsh_home, data_dir=tmp_path / "var")
+
+    now = datetime(2026, 11, 15, 9, 30)
+    run = sch.request_cron_run_now("cron_aaa", dsh_home=dsh_home, data_dir=tmp_path / "var", now_fn=lambda: now)
+    assert run["changed"] is True
+    raw = json.loads((dsh_home / "data" / "cron" / "tasks.json").read_text(encoding="utf-8"))
+    assert raw["tasks"][0]["nextRunAt"] == int(now.timestamp() * 1000)
+    assert raw["tasks"][0]["status"] == "active"

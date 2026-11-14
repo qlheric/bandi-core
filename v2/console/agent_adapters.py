@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import time
@@ -49,8 +50,13 @@ class AgentAdapter:
 _ADAPTERS: dict[str, AgentAdapter] = {
     "claude-code": AgentAdapter("claude-code", "Claude Code", "claude", True, "claude", "claude-opus-5-5"),
     "kimi-code": AgentAdapter("kimi-code", "Kimi Code", "kimi", True, "kimi", "moonshot-cn/kimi-k3.1-pro"),
+    "codex-cli": AgentAdapter("codex-cli", "Codex CLI", "codex", True, "codex", "gpt-6-astra"),
     "hermes": AgentAdapter("hermes", "Hermes", "hermes", False, "hermes"),
     "opencode": AgentAdapter("opencode", "OpenCode", "opencode", False, "opencode", "opencode/deepseek-v4.1-flash-free"),
+    # 以下没有可用的非交互 CLI：明确 unsupported，不假装可派活。
+    "cursor-agent": AgentAdapter("cursor-agent", "Cursor Agent", "", False, "unsupported"),
+    "minimax-code": AgentAdapter("minimax-code", "MiniMax Code", "", False, "unsupported"),
+    "dsh-lead": AgentAdapter("dsh-lead", "DSH（脑）", "", False, "unsupported"),
 }
 
 _OPENCODE_FALLBACK = Path(r"G:\opencode\resources\opencode-cli.exe")
@@ -58,7 +64,8 @@ _OPENCODE_FALLBACK = Path(r"G:\opencode\resources\opencode-cli.exe")
 
 def list_adapters() -> list[dict[str, Any]]:
     return [
-        {"id": a.id, "name": a.name, "command": a.command, "readonly_supported": a.readonly_supported}
+        {"id": a.id, "name": a.name, "command": a.command,
+         "headless": bool(a.command), "readonly_supported": a.readonly_supported}
         for a in _ADAPTERS.values()
     ]
 
@@ -87,13 +94,16 @@ def _command_for(adapter: AgentAdapter) -> str:
 def probe_agent(agent_id: str, *, timeout_s: float = 15.0) -> dict[str, Any]:
     """只读探活：版本/命令存在；不跑业务。"""
     adapter = get_adapter(agent_id)
+    if not adapter.command:
+        return {"id": adapter.id, "ok": False, "version": "",
+                "error": "仅桌面/人机协同，没有非交互 CLI；不要用 agent:<id> 自动派活"}
     try:
         cmd = _command_for(adapter)
     except AgentAdapterError as exc:
         return {"id": adapter.id, "ok": False, "version": "", "error": str(exc)}
     try:
         result = subprocess.run(
-            [cmd, "--version"], capture_output=True, text=True,
+            [*_argv0(cmd), "--version"], capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=timeout_s, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -129,6 +139,13 @@ def _collect_artifacts(cwd: Path | None) -> list[dict[str, Any]]:
     return items
 
 
+def _argv0(cmd: str) -> list[str]:
+    """Windows .cmd/.bat 需要经 cmd /c 启动。"""
+    if os.name == "nt" and cmd.lower().endswith((".cmd", ".bat")):
+        return ["cmd", "/c", cmd]
+    return [cmd]
+
+
 def _run_cli(
     adapter: AgentAdapter,
     prompt: str,
@@ -136,18 +153,26 @@ def _run_cli(
     model: str,
     cwd: Path | None,
     timeout_s: float,
+    readonly: bool = False,
 ) -> AdapterResult:
     started = time.monotonic()
     try:
         cmd = _command_for(adapter)
     except AgentAdapterError as exc:
         return AdapterResult(ok=False, error=str(exc), executor=adapter.id)
+    base = _argv0(cmd)
     if adapter.kind == "hermes":
-        argv = [cmd, "chat", "-q", prompt, "-Q", "--format", "text"]
+        argv = [*base, "chat", "-q", prompt, "-Q", "--format", "text"]
         if model:
             argv += ["-m", model]
     elif adapter.kind == "opencode":
-        argv = [cmd, "run", "-m", model or adapter.default_model, prompt]
+        argv = [*base, "run", "-m", model or adapter.default_model, prompt]
+    elif adapter.kind == "codex":
+        argv = [*base, "exec", "--skip-git-repo-check",
+                "--sandbox", "read-only" if readonly else "workspace-write"]
+        if model:
+            argv += ["-m", model]
+        argv.append(prompt)
     else:
         raise AgentAdapterError(f"{adapter.id} 应走 executors_adapters，不走 CLI 分支")
     try:
@@ -185,6 +210,8 @@ def run_agent(
 ) -> AdapterResult:
     """按 Agent 卡片跑一条 prompt；readonly 必须由适配器真正支持。"""
     adapter = get_adapter(agent_id)
+    if not adapter.command:
+        raise AgentAdapterError(f"{adapter.name} 没有非交互 CLI，不能用 agent:<id> 自动派活")
     if readonly and not adapter.readonly_supported:
         raise AgentAdapterError(f"{adapter.name} 未证明只读，拒绝 readonly 任务")
     workdir = Path(cwd) if cwd is not None else None
@@ -198,7 +225,7 @@ def run_agent(
         )
         result.artifacts = _collect_artifacts(workdir) if result.ok else []
         return result
-    return _run_cli(adapter, prompt, model=model, cwd=workdir, timeout_s=timeout_s)
+    return _run_cli(adapter, prompt, model=model, cwd=workdir, timeout_s=timeout_s, readonly=readonly)
 
 
 __all__ = [

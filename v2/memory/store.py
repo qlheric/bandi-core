@@ -401,6 +401,7 @@ class MemoryStore:
                 f"- 标题: {task.get('title','')}",
                 f"- 类型: {task.get('task_type','general')}",
                 f"- 状态: {task.get('status','')}",
+                f"- 项目: {task.get('project_id','') or '—'}",
                 f"- 验收: {json.dumps(task.get('acceptance') or [], ensure_ascii=False)}",
                 f"- 依赖: {', '.join(task.get('depends_on') or []) or '无'}",
                 "",

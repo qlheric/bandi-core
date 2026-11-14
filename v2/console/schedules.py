@@ -48,6 +48,16 @@ CRON_SNAPSHOT_SUFFIX = "-cron-tasks.json"
 CRON_STATUS_ACTIVE = "active"
 CRON_STATUS_PAUSED = "paused"
 _ALLOWED_STATUS = (CRON_STATUS_ACTIVE, CRON_STATUS_PAUSED)
+_ALLOWED_UPDATE = {
+    "title": str,
+    "schedule": str,
+    "prompt": str,
+    "scheduleText": str,
+    "timeoutSeconds": int,
+    "maxRetries": int,
+    "retryBackoffMs": int,
+    "priority": int,
+}
 
 _WRITE_LOCK = threading.Lock()
 
@@ -383,3 +393,103 @@ def set_cron_status(
             "changed": True,
             "snapshot": snapshot,
         }
+
+def _patch_cron_task(
+    task_id: str,
+    *,
+    data_dir: Path,
+    dsh_home: Path | None,
+    mutate: Callable[[dict[str, Any]], None],
+    now_fn: Callable[[], datetime] | None = None,
+) -> dict[str, Any]:
+    """通用 cron 写：快照 + 原子替换；mutate 只改目标记录。"""
+    target_id = str(task_id or "").strip()
+    if not target_id:
+        raise ValueError("task_id 不能为空")
+    home = dsh_home if dsh_home is not None else _dsh_home()
+    if home is None:
+        raise ScheduleError("未找到 DSH home —— 无法写 cron 任务库")
+    path = _cron_store_path(Path(home))
+    if not path.is_file():
+        raise ScheduleError(f"cron 任务库不存在：{path}")
+    stamp = (now_fn() if now_fn is not None else datetime.now()).strftime("%Y%m%d-%H%M%S")
+    with _WRITE_LOCK:
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+            raw = json.loads(raw_text)
+        except OSError as exc:
+            raise ScheduleError(f"cron 任务库读不了：{exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise ScheduleError(f"cron 任务库不是合法 JSON：{exc}") from exc
+        if not isinstance(raw, Mapping) or not isinstance(raw.get("tasks"), list):
+            raise ScheduleError("cron 任务库结构不对（缺 tasks 数组）")
+        target = None
+        for entry in raw["tasks"]:
+            if isinstance(entry, dict) and str(entry.get("id") or "") == target_id:
+                target = entry
+                break
+        if target is None:
+            raise ScheduleNotFound(f"cron 任务不存在：{target_id}")
+        before = json.dumps(target, ensure_ascii=False, sort_keys=True)
+        mutate(target)
+        after = json.dumps(target, ensure_ascii=False, sort_keys=True)
+        if before == after:
+            return {"task_id": target_id, "changed": False, "snapshot": None}
+        target["updatedAt"] = int((now_fn() if now_fn is not None else datetime.now()).timestamp() * 1000)
+        snapshot = _snapshot_cron_store(raw_text, data_dir=Path(data_dir), stamp=stamp)
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps(raw, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise ScheduleWriteError(f"写 cron 任务库失败（原文件未动）：{exc}") from exc
+        return {"task_id": target_id, "changed": True, "snapshot": snapshot}
+
+
+def update_cron(
+    task_id: str,
+    fields: Mapping[str, Any],
+    *,
+    dsh_home: Path | None = None,
+    data_dir: Path,
+    now_fn: Callable[[], datetime] | None = None,
+) -> dict[str, Any]:
+    """编辑 cron 参数（title/schedule/prompt/timeout/retries/priority 等）。"""
+    clean: dict[str, Any] = {}
+    for key, value in dict(fields or {}).items():
+        if key not in _ALLOWED_UPDATE:
+            raise ValueError(f"不支持编辑字段：{key}")
+        expected = _ALLOWED_UPDATE[key]
+        if expected is int:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{key} 必须是非负整数")
+        elif not isinstance(value, str):
+            raise ValueError(f"{key} 必须是字符串")
+        clean[key] = value
+    if not clean:
+        raise ValueError("没有要改的字段")
+
+    def mutate(target: dict[str, Any]) -> None:
+        target.update(clean)
+
+    return _patch_cron_task(task_id, data_dir=data_dir, dsh_home=dsh_home, mutate=mutate, now_fn=now_fn)
+
+
+def request_cron_run_now(
+    task_id: str,
+    *,
+    dsh_home: Path | None = None,
+    data_dir: Path,
+    now_fn: Callable[[], datetime] | None = None,
+) -> dict[str, Any]:
+    """请求调度器下一轮立即取这条（写 nextRunAt=now + active）。"""
+    def mutate(target: dict[str, Any]) -> None:
+        now = now_fn() if now_fn is not None else datetime.now()
+        target["status"] = CRON_STATUS_ACTIVE
+        target["nextRunAt"] = int(now.timestamp() * 1000)
+
+    return _patch_cron_task(task_id, data_dir=data_dir, dsh_home=dsh_home, mutate=mutate, now_fn=now_fn)

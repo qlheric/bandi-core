@@ -84,6 +84,7 @@
 - 审计：`memory_audit` 记录 remember/activate/promote/project.close/consolidate；`GET /api/memory/audit`、CLI `audit`。
 - 项目生命周期：`close_project` 关闭项目并整理；`GET /api/memory/projects` 可核 active/closed。
 - 端到端：任务 `context_delta` → 候选 → 项目关闭 → 项目档案/playbook 候选 → 签核 → Brief。
+- 任务级 Context Pack：dispatch 可带 `task_id`，Brief 编译任务/依赖/项目；Task 已有 `project_id`，项目整理可自动收本项目的任务。
 
 ## 当前边界（M3）
 
@@ -93,7 +94,7 @@
 
 - 检索是 SQLite `LIKE`（CJK 安全），不是向量检索；量大后再加 FTS/向量/rerank；
 - playbook 候选是“从已完成任务账观察出的流程”，不是 LLM 自动归纳；
-- `project_id` 仍由调用方传入；向量/rerank 检索未做（当前 lexical + trigram）。
+- 向量/rerank 检索未做（当前 lexical + trigram）。
 
 ## 文件
 

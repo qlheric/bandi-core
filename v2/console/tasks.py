@@ -244,6 +244,7 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 "requested_by": "",
                 "context_id": "",
                 "parent_id": "",
+                "project_id": "",
                 "depends_on": [],
                 "task_type": "general",
                 "acceptance": [],
@@ -285,7 +286,7 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 task[key] = str(event[key])
         if isinstance(event.get("artifacts"), list):
             task["artifacts"] = list(event["artifacts"])
-        for key in ("parent_id", "task_type"):
+        for key in ("parent_id", "project_id", "task_type"):
             if event.get(key):
                 task[key] = str(event[key])
         for key in ("depends_on", "acceptance"):
@@ -338,6 +339,7 @@ def create_task(
     requested_by: str = "",
     context_id: str = "",
     parent_id: str = "",
+    project_id: str = "",
     depends_on: list[str] | None = None,
     task_type: str = "general",
     acceptance: list[dict[str, Any]] | None = None,
@@ -393,6 +395,7 @@ def create_task(
         "requested_by": str(requested_by or ""),
         "context_id": str(context_id or task_id),
         "parent_id": str(parent_id or ""),
+        "project_id": str(project_id or ""),
         "depends_on": clean_deps,
         "task_type": clean_type,
         "acceptance": list(acceptance or []),

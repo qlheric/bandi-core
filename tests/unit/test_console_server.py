@@ -2450,6 +2450,15 @@ def test_schedule_toggle_requires_token_and_pauses(serve, tmp_path: Path) -> Non
             base, "/api/schedules/nope/disable", method="POST", headers=headers, body={}
         )
         assert status4 == 404, raw4
+        status6, raw6, updated = fetch(
+            base, "/api/schedules/cron_x/update", method="POST", headers=headers,
+            body={"fields": {"schedule": "5 2 * * *", "timeoutSeconds": 60}},
+        )
+        assert status6 == 200 and updated["outcome"]["changed"] is True, raw6
+        status7, raw7, ran = fetch(
+            base, "/api/schedules/cron_x/run-now", method="POST", headers=headers, body={}
+        )
+        assert status7 == 200 and ran["outcome"]["changed"] is True, raw7
 
         status5, raw5, audit = fetch(base, "/api/audit?limit=20")
         assert status5 == 200, raw5
@@ -2622,10 +2631,16 @@ def test_dispatch_runs_in_task_worktree_and_releases_lease(serve, tmp_path: Path
 
     with serve(FakeM1(), repo_root=repo, job_worker_factory=factory) as base:
         token = _read_token(tmp_path)
+        _s, _r, bound = fetch(
+            base, "/api/tasks", method="POST",
+            headers={"X-Console-Token": token, "Content-Type": "application/json"},
+            body={"title": "任务级 Brief 验证", "project_id": "p-job"},
+        )
         status, raw, payload = fetch(
             base, "/api/dispatch", method="POST",
             headers={"X-Console-Token": token},
-            body={"prompt": "在独立工作区干活", "executor": "worker:headless"},
+            body={"prompt": "在独立工作区干活", "executor": "worker:headless",
+                  "task_id": bound["task"]["id"]},
         )
         assert status == 202, raw
         job_id = payload["job_id"]
@@ -2641,7 +2656,10 @@ def test_dispatch_runs_in_task_worktree_and_releases_lease(serve, tmp_path: Path
         assert seen and seen[0], "worker 没有拿到 workspace"
         assert "workspaces" in str(seen[0]) and Path(seen[0]).is_dir()
         assert Path(seen[0]).resolve() != repo.resolve()
-        assert (Path(seen[0]) / ".bandi" / "context" / "context.md").is_file()
+        context_file = Path(seen[0]) / ".bandi" / "context" / "context.md"
+        assert context_file.is_file()
+        context_text = context_file.read_text(encoding="utf-8")
+        assert "任务级 Brief 验证" in context_text and "p-job" in context_text
         from v2.console import leases
         lease_name = "repo:" + repo.name
         lease_deadline = time.monotonic() + 5.0
@@ -2874,7 +2892,7 @@ def test_memory_end_to_end_project_playbook(serve, tmp_path: Path) -> None:
         ids = []
         for name in ("拆需求", "实现功能"):
             _s, _r, task = fetch(base, "/api/tasks", method="POST", headers=headers,
-                                 body={"title": name, "agent": "dev"})
+                                 body={"title": name, "agent": "dev", "project_id": "p-e2e"})
             tid = task["task"]["id"]
             ids.append(tid)
             _s, _r, _ = fetch(base, "/api/tasks/" + tid + "/result", method="POST", headers=headers,
@@ -2884,7 +2902,7 @@ def test_memory_end_to_end_project_playbook(serve, tmp_path: Path) -> None:
             _s, _r, _ = fetch(base, "/api/tasks/" + tid + "/events", method="POST", headers=headers,
                               body={"type": "completed", "actor": "dev"})
         status, raw, out = fetch(base, "/api/memory/consolidate", method="POST", headers=headers,
-                                 body={"project_id": "p-e2e", "actor": "lead", "task_ids": ids})
+                                 body={"project_id": "p-e2e", "actor": "lead"})
         assert status == 200, raw
         result = out["result"]
         assert result["playbook_id"]

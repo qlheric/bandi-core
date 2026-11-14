@@ -1672,6 +1672,7 @@ body {
           <div class="dispatch__row">
             <select class="sel dispatch__kind" id="dispatch-kind"></select>
             <select class="sel dispatch__model" id="dispatch-executor"></select>
+            <input class="sel dispatch__model" id="dispatch-task" placeholder="绑定任务 ID（可选）" style="min-width:180px">
             <button class="btn" id="btn-dispatch">提交这条活</button>
             <span class="dispatch__note" id="dispatch-result">—</span>
           </div>
@@ -2388,6 +2389,8 @@ async function submitDispatch() {
   const body = { prompt: prompt };
   if (kind) { body.kind = kind; }
   if (executor) { body.executor = executor; }
+  const boundTask = $("dispatch-task").value.trim();
+  if (boundTask) { body.task_id = boundTask; }
   $("btn-dispatch").disabled = true;
   const res = await postJSON("/api/dispatch", body);
   $("btn-dispatch").disabled = false;
@@ -3125,6 +3128,10 @@ async function loadSchedules() {
         const actCell = canToggle
           ? '<button class="btn btn--sm" data-sched="' + esc(s.id) + '" data-act="' + want
             + '" data-title="' + esc(s.title) + '">' + label + "</button>"
+            + '<button class="btn btn--sm" data-sched-edit="' + esc(s.id) + '" data-title="' + esc(s.title)
+            + '" style="margin-left:4px">编辑</button>'
+            + '<button class="btn btn--sm" data-sched-run="' + esc(s.id) + '" data-title="' + esc(s.title)
+            + '" style="margin-left:4px">立即</button>'
           : '<span class="empty-inline">—（内置只读）</span>';
         return "<tr>"
           + "<td>" + esc(s.source) + "</td>"
@@ -3143,6 +3150,42 @@ async function loadSchedules() {
   for (const btn of box.querySelectorAll("button[data-sched]")) {
     btn.addEventListener("click", function () { toggleSchedule(btn); });
   }
+  for (const btn of box.querySelectorAll("button[data-sched-edit]")) {
+    btn.addEventListener("click", function () { editSchedule(btn); });
+  }
+  for (const btn of box.querySelectorAll("button[data-sched-run]")) {
+    btn.addEventListener("click", function () { runScheduleNow(btn); });
+  }
+}
+
+async function editSchedule(btn) {
+  const id = btn.dataset.schedEdit;
+  const title = btn.dataset.title || "";
+  const schedule = window.prompt("cron 表达式（分 时 日 月 周）", "");
+  if (schedule === null) { return; }
+  const timeoutRaw = window.prompt("超时秒数（留空不改）", "");
+  const fields = {};
+  if (schedule.trim()) { fields.schedule = schedule.trim(); }
+  if (timeoutRaw && /^\d+$/.test(timeoutRaw.trim())) { fields.timeoutSeconds = Number(timeoutRaw.trim()); }
+  if (!Object.keys(fields).length) { alert("没有要改的字段。"); return; }
+  if (!window.confirm("修改调度参数？\n\n" + title + "\n" + id + "\n" + JSON.stringify(fields))) { return; }
+  btn.disabled = true;
+  const res = await postJSON("/api/schedules/" + encodeURIComponent(id) + "/update", { fields: fields });
+  btn.disabled = false;
+  if (!res.ok) { alert("没改成：" + errText(res)); return; }
+  await loadSchedules();
+}
+
+async function runScheduleNow(btn) {
+  const id = btn.dataset.schedRun;
+  const title = btn.dataset.title || "";
+  if (!window.confirm("请求调度器下一轮立即取这条？\n\n" + title + "\n" + id)) { return; }
+  btn.disabled = true;
+  const res = await postJSON("/api/schedules/" + encodeURIComponent(id) + "/run-now", {});
+  btn.disabled = false;
+  if (!res.ok) { alert("没请求成：" + errText(res)); return; }
+  alert("已写 nextRunAt=now；调度器下一轮会取。");
+  await loadSchedules();
 }
 
 /** 启停一条 cron 任务（先二次确认，再 POST；401 由 postJSON 统一要 token）。 */
@@ -3322,6 +3365,7 @@ async function openTaskDrawer(taskId) {
       ["执行者", task.agent || "—"],
       ["run_id", task.run_id || "—"],
       ["父任务", task.parent_id || "—"],
+      ["项目", task.project_id || "—"],
       ["依赖", (task.depends_on || []).join(", ") || "未记录"],
       ["类型", task.task_type || "—"],
       ["创建", shortTime(task.created_at)],
@@ -3383,6 +3427,7 @@ function openTaskCreate() {
     + "</select></label>"
     + '<label>内容预览<textarea id="task-preview" rows="3" maxlength="240" placeholder="要做什么（只存预览，不存全文）"></textarea></label>'
     + '<label>依赖任务 ID（可选，逗号分隔；不填 = 并行）<input id="task-depends" placeholder="task_xxx, task_yyy"></label>'
+    + '<label>项目 ID（可选）<input id="task-project" placeholder="project-1"></label>'
     + '<div class="drawer__actions"><button class="btn btn--ok" type="submit">建任务</button>'
     + '<button class="btn" type="button" id="task-cancel">取消</button></div>'
     + "</form>");
@@ -3396,6 +3441,7 @@ function openTaskCreate() {
       source: $("task-source").value,
       prompt_preview: $("task-preview").value.trim(),
       depends_on: $("task-depends").value.split(",").map(s => s.trim()).filter(Boolean),
+      project_id: $("task-project").value.trim(),
     });
     if (!res.ok) { alert("没建成：" + errText(res)); return; }
     closeDrawer();
