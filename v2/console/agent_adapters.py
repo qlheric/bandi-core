@@ -57,6 +57,7 @@ _ADAPTERS: dict[str, AgentAdapter] = {
     "claude-code-write": AgentAdapter("claude-code-write", "Claude Code（写）", "claude", False,
                                       "claude-write", "claude-opus-5-5"),
     "zcode": AgentAdapter("zcode", "ZCode", "node", True, "zcode", "GLM-5.3"),
+    "zai": AgentAdapter("zai", "Z.AI GLM", "zai", True, "zai", "GLM-5.3", write_supported=False),
     "kimi-code": AgentAdapter("kimi-code", "Kimi Code", "kimi", True, "kimi", "moonshot-cn/kimi-k3.1-pro", False),
     "codex-cli": AgentAdapter("codex-cli", "Codex CLI", "codex", True, "codex", "gpt-6-astra"),
     "hermes": AgentAdapter("hermes", "Hermes", "hermes", False, "hermes"),
@@ -380,6 +381,12 @@ def run_agent(
     if adapter.kind == "cursor":
         return _run_cursor_pty(adapter, prompt, model=model, cwd=workdir,
                                timeout_s=timeout_s, readonly=readonly)
+    if adapter.kind == "zai":
+        from v2.console import zai_api
+        result = zai_api.run_zai(prompt, model=model or adapter.default_model,
+                                 timeout_s=timeout_s, cwd=workdir)
+        result.artifacts = []
+        return result
     if adapter.kind == "zcode":
         result = executors_adapters.run_zcode(
             prompt, model=model or adapter.default_model, cwd=workdir,

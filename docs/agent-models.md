@@ -29,3 +29,6 @@
 
 
 | ZCode | `D:\ZCode\resources\glm\zcode.cjs` | `agent:zcode\|GLM-5.3` | headless CLI 已接；只读 plan / 写入 edit；需先 `zcode login`。CLI 缺 provider 时适配器自动补 `resources/glm/provider/zcode-builtin.json` |
+
+
+| Z.AI GLM | `https://api.z.ai/api/anthropic/v1/messages` | `agent:zai|GLM-5.3` | 原生 API（Anthropic 兼容），只读文本；key 在 `~/.zcode/zai-api-key`，不落库 |
