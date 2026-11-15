@@ -2903,6 +2903,25 @@ function syncBuildChip() {
 }
 
 
+function dedupeBoardCards(cards) {
+  const byRun = new Map();
+  const out = [];
+  for (const card of cards) {
+    const runId = card.run_id || "";
+    if (!runId) { out.push(card); continue; }
+    const prev = byRun.get(runId);
+    if (!prev) { byRun.set(runId, card); out.push(card); continue; }
+    const prevFeishu = (prev.subtitle || prev.agent || "") === "feishu";
+    const curFeishu = (card.subtitle || card.agent || "") === "feishu";
+    if (curFeishu && !prevFeishu) {
+      const index = out.indexOf(prev);
+      if (index >= 0) { out[index] = card; }
+      byRun.set(runId, card);
+    }
+  }
+  return out;
+}
+
 async function loadBusinessBrief() {
   const dateEl = $("today-label");
   if (dateEl) {
@@ -2914,7 +2933,7 @@ async function loadBusinessBrief() {
     getJSON("/api/agents")
   ]);
   const board = (boardRes.ok && boardRes.payload) ? boardRes.payload : {};
-  const cards = (board.cards || []).filter(function (c) { return c.kind !== "run"; });
+  const cards = dedupeBoardCards((board.cards || []).filter(function (c) { return c.kind !== "run"; }));
   const counts = {};
   cards.forEach(function (c) { counts[c.lane] = (counts[c.lane] || 0) + 1; });
   const kpis = [
@@ -3097,7 +3116,9 @@ async function loadCockpit() {
     const taskMap = {};
     if (tasksRes.ok && tasksRes.payload) {
       for (const task of (tasksRes.payload.items || [])) {
-        if (task.run_id) { taskMap[task.run_id] = task; }
+        if (task.run_id) {
+          if (!taskMap[task.run_id] || task.source === "feishu") { taskMap[task.run_id] = task; }
+        }
       }
     }
     note.textContent = runs.length + " 条 · 来源 " + (source === "m1" ? "M1 账本" : "本地任务日志");
@@ -3477,7 +3498,7 @@ async function loadBoard() {
   }
   const payload = res.payload;
   const lanes = payload.lanes || [];
-  const cards = (payload.cards || []).filter(function (c) { return c.kind !== "run"; });
+  const cards = dedupeBoardCards((payload.cards || []).filter(function (c) { return c.kind !== "run"; }));
   const errors = payload.errors || [];
   note.textContent = cards.length + " 条业务 · 实时聚合";
 
