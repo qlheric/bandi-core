@@ -820,6 +820,7 @@ def test_feishu_api_module_does_not_import_lark_oapi():
         "time",
         "urllib",
         "typing",
+        "pathlib",
     }, f"feishu_api.py 出现了预期外的 import：{imported}"
 
 

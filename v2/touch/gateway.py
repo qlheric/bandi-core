@@ -655,12 +655,19 @@ class Gateway:
             run_id = str(result.get("run_id") or "")
             duration_s = self._elapsed_since(timing["started_at"])
             tokens = self._fetch_used_tokens(run_id)
+            report_rel, report_abs = self._write_report_artifact(
+                run_id, str(worker_map.get("text") or "")
+            )
             result_card = self._build_result_card(
-                run_id, worker_map, tokens=tokens, duration_s=duration_s
+                run_id, worker_map, tokens=tokens, duration_s=duration_s,
+                report_path=report_rel,
             )
             result_sent = self._safe_send_card(msg.chat_id, result_card)
             if result_sent:
                 LOGGER.info("已发结果卡：run=%s", run_id)
+            if report_abs is not None:
+                file_sent = self._safe_send_file(msg.chat_id, report_abs)
+                LOGGER.info("回报文件：%s（发送=%s）", report_rel, file_sent)
             self._record_task(
                 "event",
                 {
@@ -827,6 +834,42 @@ class Gateway:
 
     # ── 内部：结果卡（T11c / T13-3c）────────────────────────────────────
 
+    def _write_report_artifact(self, run_id: str, text: str) -> tuple[str, Path | None]:
+        """长回报落成 docs/reports/*.md，返回 (相对路径, 绝对路径)。"""
+        if len(text) < 800:
+            return "", None
+        try:
+            root = Path(self._config.data_dir).resolve()
+            for candidate in [root, *root.parents]:
+                if (candidate / ".git").is_dir():
+                    root = candidate
+                    break
+            folder = root / "docs" / "reports"
+            folder.mkdir(parents=True, exist_ok=True)
+            safe_id = run_id.rsplit("_", 1)[-1][:12] or "run"
+            name = f"feishu-{safe_id}-{time.strftime('%Y%m%d-%H%M')}.md"
+            path = folder / name
+            body = (
+                f"# 飞书回报 · {run_id}\n\n"
+                f"> 生成时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n\n---\n\n"
+                f"{text}\n"
+            )
+            path.write_text(body, encoding="utf-8")
+            return path.relative_to(root).as_posix(), path
+        except OSError as exc:
+            LOGGER.warning("写回报文件失败：%s", exc)
+            return "", None
+
+    def _safe_send_file(self, chat_id: str, path: Path | None) -> bool:
+        if path is None or not hasattr(self._api, "send_file"):
+            return False
+        try:
+            self._api.send_file(chat_id, path)
+            return True
+        except Exception as exc:  # noqa: BLE001 - 文件发不出去不拖垮结果卡
+            LOGGER.warning("发送回报文件失败：%s", exc)
+            return False
+
     @staticmethod
     def _build_result_card(
         run_id: str,
@@ -834,6 +877,7 @@ class Gateway:
         *,
         tokens: int | None = None,
         duration_s: float | None = None,
+        report_path: str = "",
     ) -> dict[str, Any]:
         """按 worker 的**自述**造一张结果卡。
 
@@ -850,12 +894,16 @@ class Gateway:
         status = RESULT_STATUS_SUCCESS if success else RESULT_STATUS_FAILURE
         text = str(worker.get("text") or "").strip()
         summary = text if text else NO_TEXT_SUMMARY
+        if report_path:
+            summary = text[:500].rstrip() + "\n\n…全文已生成：" + report_path
         evidence = [
             f"run_id：{run_id}",
             f"reason_kind：{worker.get('reason_kind') or ''}",
             f"事件条数：{worker.get('events')}",
             f"文本长度：{worker.get('text_len')}",
         ]
+        if report_path:
+            evidence.append(f"全文文件：{report_path}")
         card = cards.build_result_card(
             run_id=run_id,
             status=status,

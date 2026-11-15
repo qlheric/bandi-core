@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Mapping
@@ -115,6 +116,56 @@ class FeishuApi:
         """
         content = json.dumps({"text": str(text)}, ensure_ascii=False)
         return self._send(chat_id, "text", content)
+
+    def send_file(self, chat_id: str, path: Path | str, *, file_name: str = "") -> str:
+        """上传一个本地文件并作为文件消息发到会话；返回 message_id。"""
+        file_path = Path(path)
+        try:
+            data = file_path.read_bytes()
+        except OSError as exc:
+            raise FeishuApiError(-1, f"读不到文件：{exc}", url="") from exc
+        if not data:
+            raise FeishuApiError(-1, "文件为空", url="")
+        name = str(file_name or file_path.name)
+        boundary = "----bandi" + format(int(time.time() * 1000), "x")
+        chunks = [
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file_type\"\r\n\r\nstream\r\n".encode(),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file_name\"\r\n\r\n{name}\r\n".encode(),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: text/markdown; charset=utf-8\r\n\r\n".encode(),
+            data,
+            f"\r\n--{boundary}--\r\n".encode(),
+        ]
+        body = b"".join(chunks)
+        token = self._tenant_token()
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        }
+        request = urllib.request.Request(
+            "https://open.feishu.cn/open-apis/im/v1/files",
+            data=body, headers=headers, method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self._timeout_s) as response:
+                raw = response.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            raise FeishuApiError(exc.code, f"HTTP {exc.code}: {raw[:200]}", url="") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise FeishuApiError(-1, f"连不上飞书：{exc}", url="") from exc
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError) as exc:
+            raise FeishuApiError(-1, f"上传响应不是 JSON：{raw[:200]}", url="") from exc
+        code = self._response_code(parsed)
+        if code != 0:
+            raise FeishuApiError(code, self._response_msg(parsed), url="")
+        payload = parsed.get("data") if isinstance(parsed, Mapping) else None
+        file_key = payload.get("file_key") if isinstance(payload, Mapping) else None
+        if not file_key:
+            raise FeishuApiError(-1, "上传响应没有 file_key", url="")
+        content = json.dumps({"file_key": str(file_key)}, ensure_ascii=False)
+        return self._send(chat_id, "file", content)
 
     def send_card(self, chat_id: str, card: Mapping[str, Any]) -> str:
         """发一张**交互卡**，返回 `message_id`。
