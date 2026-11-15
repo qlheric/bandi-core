@@ -96,6 +96,13 @@
 - 保留：原账备份 `var/console/tasks.jsonl.*.bak`；审计账未改。
 - 证据：归档后任务 8 条，`board.task_total=8`、`metrics.total=8`；脚本 `scripts/archive_superseded_tasks.py` + 单测 2 条。
 
+
+## 17. ZCode 登录决策（2026-11-16）
+
+- 桌面端已登录，但 CLI 登录返回 `System credential storage is unavailable`，与桌面凭据不共享。
+- 老板决定：不阻塞主线；Bandi 继续用 Z.AI 直连，ZCode 从模型目录隐藏。
+- 证据：`zai` health=ok；`zcode` degraded；`model_catalog` 不再输出 zcode。
+
 ## 剩余
 
 - 自动重试只做了一次，且只覆盖 worker 失败；审批/工具权限类失败仍需人工处置。

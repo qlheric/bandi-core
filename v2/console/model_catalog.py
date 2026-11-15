@@ -217,7 +217,7 @@ def catalog(force: bool = False) -> list[dict[str, Any]]:
     codex = _codex_groups()
     if codex:
         agents.append({"id": "codex-cli", "label": "Codex CLI", "groups": codex})
-    for agent_id in ("kimi-code", "hermes", "minimax-code", "zcode", "zai"):
+    for agent_id in ("kimi-code", "hermes", "minimax-code", "zai"):
         try:
             adapter = agent_adapters.get_adapter(agent_id)
         except agent_adapters.AgentAdapterError:
