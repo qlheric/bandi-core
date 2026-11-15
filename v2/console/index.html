@@ -4005,18 +4005,42 @@ function openTaskCreate() {
     + '<label>交给谁<select id="task-assignee">' + taskAssigneeOptionsHTML() + "</select></label>"
     + '<label>项目 ID（可选）<input id="task-project" placeholder="project-1"></label>'
     + '<label>截止时间（可选）<input type="datetime-local" id="task-due"></label>'
+    + '<label class="checkline"><input type="checkbox" id="task-product"> 产品型订单（先填目录/技术栈/分工）</label>'
+    + '<div id="task-product-fields" hidden>'
+    + '<label>建库目录<input id="task-target" placeholder="G:\\workagent1\\my-product"></label>'
+    + '<label>技术栈<input id="task-tech" placeholder="Electron + Node / Python / Web"></label>'
+    + '<label>分工<textarea id="task-division" rows="2" placeholder="谁做什么；先方案后实现"></textarea></label>'
+    + '</div>'
     + '<label>依赖任务 ID（可选，逗号分隔；不填 = 并行）<input id="task-depends" placeholder="task_xxx, task_yyy"></label>'
     + '<label class="checkline"><input type="checkbox" id="task-dispatch" checked> 建完直接派单</label>'
     + '<div class="drawer__actions"><button class="btn btn--ok" type="submit">建单并派单</button>'
     + '<button class="btn" type="button" id="task-cancel">取消</button></div>'
     + "</form>");
   $("task-cancel").addEventListener("click", closeDrawer);
+  const productToggle = $("task-product");
+  const productFields = $("task-product-fields");
+  if (productToggle && productFields) {
+    productToggle.addEventListener("change", function () {
+      productFields.hidden = !productToggle.checked;
+    });
+  }
   $("task-form").addEventListener("submit", async function (event) {
     event.preventDefault();
     const title = $("task-title").value.trim();
     if (!title) { alert("标题不能为空。"); return; }
-    const preview = $("task-preview").value.trim();
+    let preview = $("task-preview").value.trim();
     const acceptance = $("task-acceptance").value.split("\n").map(function (s) { return s.trim(); }).filter(Boolean);
+    const product = $("task-product") && $("task-product").checked;
+    if (product) {
+      const target = $("task-target").value.trim();
+      const tech = $("task-tech").value.trim();
+      const division = $("task-division").value.trim();
+      if (!target || !tech || !division) {
+        alert("产品型订单要先填：建库目录、技术栈、分工。");
+        return;
+      }
+      preview = "【产品立项】\n目录=" + target + "\n技术栈=" + tech + "\n分工=" + division + "\n\n" + preview;
+    }
     const type = $("task-type").value;
     const assignee = $("task-assignee").value;
     const submit = event.target.querySelector("button[type=submit]");
