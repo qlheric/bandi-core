@@ -332,7 +332,7 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         for key in ("depends_on", "acceptance"):
             if isinstance(event.get(key), list):
                 task[key] = list(event[key])
-        if isinstance(event.get("result"), dict):
+        if isinstance(event.get("result"), dict) and event["result"]:
             task["result"] = dict(event["result"])
         if event.get("readonly") is not None:
             task["readonly"] = bool(event["readonly"])
@@ -750,16 +750,27 @@ def find_task_by_job(data_dir: Path, job_id: str) -> dict[str, Any] | None:
     return None
 
 
-def find_task_by_run(data_dir: Path, run_id: str) -> dict[str, Any] | None:
-    """按 M1 run_id 找任务（网关回写事件用）；找不到 ⇒ None。"""
+def find_task_by_run(
+    data_dir: Path, run_id: str, *, preferred_source: str = "feishu"
+) -> dict[str, Any] | None:
+    """按 M1 run_id 找任务（网关回写事件用）；找不到 ⇒ None。
+
+    同一个 run 可能同时有 M1 同步占位任务与飞书任务 ⇒ 默认优先飞书任务，
+    避免结果事件写到占位任务、飞书任务一直停在 todo。
+    """
     wanted = str(run_id or "").strip()
     if not wanted:
         return None
     events, _errors = _read_events(data_dir)
-    for task in _fold(events).values():
-        if str(task.get("run_id") or "") == wanted:
-            return task
-    return None
+    matches = [
+        task for task in _fold(events).values()
+        if str(task.get("run_id") or "") == wanted
+    ]
+    if preferred_source:
+        for task in matches:
+            if str(task.get("source") or "") == preferred_source:
+                return task
+    return matches[0] if matches else None
 
 
 def get_task(data_dir: Path, task_id: str) -> dict[str, Any] | None:
