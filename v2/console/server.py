@@ -209,6 +209,7 @@ from v2.console import artifacts as artifacts_mod
 from v2.console import executors as executors_mod
 from v2.console import executors_adapters as adapters_mod
 from v2.console import jobs as jobs_mod
+from v2.console import policy as policy_mod
 from v2.console import leases as leases_mod
 from v2.console import merge_queue as merge_queue_mod
 from v2.console import metrics as metrics_mod
@@ -2690,6 +2691,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 Path(self.app.data_dir), task_id, result, actor=actor,
                 idempotency_key=str(body.get("idempotency_key") or ""),
             )
+            if policy_mod.should_auto_accept(task, result) and not policy_mod.requires_approval(task):
+                task = tasks_mod.append_event(
+                    Path(self.app.data_dir), task_id, "signed",
+                    actor="policy:auto",
+                    note=f"自动验收：{task.get('task_type')} {str((result or {}).get('verdict') or '').upper()}",
+                )
             try:
                 mem_store = memory_store_mod.default_store(Path(self.app.data_dir), Path(self.app.repo_root))
                 result_data = task.get("result") or {}
