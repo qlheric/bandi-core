@@ -89,8 +89,15 @@
 - 修复：网关 runner 层对 worker 失败自动重试一次；只重试一次，审批路径不重试，第二次不发接单卡。
 - 证据：`scripts/feishu_gateway.py` 的 `_runner_with_retry`；全量测试通过。
 
+
+## 16. 历史 superseded 任务物理归档
+
+- 处理：把 5 个历史 M1 占位任务 / 22 条事件移出当前 `var/console/tasks.jsonl`，写入 `var/console/archive/tasks-superseded-*.jsonl`。
+- 保留：原账备份 `var/console/tasks.jsonl.*.bak`；审计账未改。
+- 证据：归档后任务 8 条，`board.task_total=8`、`metrics.total=8`；脚本 `scripts/archive_superseded_tasks.py` + 单测 2 条。
+
 ## 剩余
 
 - 自动重试只做了一次，且只覆盖 worker 失败；审批/工具权限类失败仍需人工处置。
-- 新飞书任务创建时已自动把同 run 的 M1 占位单打回收口；历史占位单保留在账本，前端去重。
+- 新飞书任务创建时已自动把同 run 的 M1 占位单打回收口；历史 superseded 单已物理归档到 `var/console/archive/`。
 - 建议下一轮补：真实业务单复盘、自动重试的可观测指标。
