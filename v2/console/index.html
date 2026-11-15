@@ -4017,6 +4017,13 @@ function openTaskCreate() {
     + '<button class="btn" type="button" id="task-cancel">取消</button></div>'
     + "</form>");
   $("task-cancel").addEventListener("click", closeDrawer);
+  const dueInput = $("task-due");
+  if (dueInput && !dueInput.value) {
+    const due = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    const pad = function (n) { return String(n).padStart(2, "0"); };
+    dueInput.value = due.getFullYear() + "-" + pad(due.getMonth() + 1) + "-" + pad(due.getDate())
+      + "T" + pad(due.getHours()) + ":" + pad(due.getMinutes());
+  }
   const productToggle = $("task-product");
   const productFields = $("task-product-fields");
   if (productToggle && productFields) {
