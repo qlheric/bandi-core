@@ -15,7 +15,7 @@ def test_agent_cards_have_runtime_and_capabilities() -> None:
     cards = agenthub.list_agents()
     assert len(cards) >= 5
     ids = {card["id"] for card in cards}
-    assert {"dsh-lead", "claude-code", "claude-code-write", "kimi-code", "hermes", "minimax-code", "codex-cli", "opencode", "cursor-agent"} <= ids
+    assert {"dsh-lead", "claude-code", "claude-code-write", "zcode", "kimi-code", "hermes", "minimax-code", "codex-cli", "opencode", "cursor-agent"} <= ids
     write_card = agenthub.get_agent("claude-code-write")
     assert write_card is not None and write_card["permissions"]["write"] is True
     for card in cards:

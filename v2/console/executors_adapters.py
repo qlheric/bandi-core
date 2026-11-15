@@ -68,6 +68,7 @@ import functools
 import json
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -85,6 +86,7 @@ KIND_KIMI = "kimi"
 KIND_OLLAMA = "ollama"
 #: DeepSeek（**官方 API 直连** —— TASK-059 新增）。
 KIND_DEEPSEEK = "deepseek"
+KIND_ZCODE = "zcode"
 
 #: 分析型执行器的**种类**（白名单外的一律拒）。
 #:
@@ -96,6 +98,7 @@ ANALYTIC_KINDS: tuple[str, ...] = (
     KIND_KIMI,
     KIND_DEEPSEEK,
     KIND_OLLAMA,
+    KIND_ZCODE,
 )
 
 #: 分析型执行器统一的能力口径（**只分析，不改文件**）。
@@ -389,6 +392,70 @@ def _run_process(
         out.decode("utf-8", errors="replace"),
         err.decode("utf-8", errors="replace"),
         False,
+    )
+
+
+# ═══════════════════════════ ZCode 适配器 ═══════════════════════════
+
+ZCODE_CLI = Path(os.environ.get("BANDI_ZCODE_CLI") or r"D:\ZCode\resources\glm\zcode.cjs")
+ZCODE_PROVIDER_SOURCE = ZCODE_CLI.parent.parent / "config" / "provider" / "zcode-builtin.json"
+ZCODE_PROVIDER_TARGET = ZCODE_CLI.parent / "provider" / "zcode-builtin.json"
+TIMEOUT_ZCODE_S = 300.0
+
+
+def _ensure_zcode_provider() -> None:
+    """ZCode CLI 默认从 zcode.cjs 同级 provider/ 找内置线路；补一份。"""
+    if ZCODE_PROVIDER_TARGET.is_file() or not ZCODE_PROVIDER_SOURCE.is_file():
+        return
+    ZCODE_PROVIDER_TARGET.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ZCODE_PROVIDER_SOURCE, ZCODE_PROVIDER_TARGET)
+
+
+def run_zcode(
+    prompt: str,
+    *,
+    model: str = "",
+    timeout_s: float = TIMEOUT_ZCODE_S,
+    cwd: Path | str | None = None,
+    allow_write: bool = False,
+) -> AdapterResult:
+    """ZCode CLI headless 适配器；写档用 edit，只读用 plan。"""
+    _ensure_zcode_provider()
+    node = shutil.which("node") or r"G:\develop\node\node.exe"
+    workdir = Path(cwd) if cwd is not None else Path.cwd()
+    mode = "edit" if allow_write else "plan"
+    cmd = [
+        node, str(ZCODE_CLI), "-p", str(prompt),
+        "--cwd", str(workdir), "--mode", mode, "--surface", "terminal",
+    ]
+    started = time.monotonic()
+    code, out, err, timed_out = _run_process(
+        cmd, cwd=workdir, env=dict(os.environ), timeout_s=timeout_s
+    )
+    duration_ms = int((time.monotonic() - started) * 1000)
+    if timed_out:
+        return AdapterResult(
+            ok=False, exit=None, text="", duration_ms=duration_ms,
+            error=f"ZCode 超过 {int(timeout_s)} 秒没结束", model=model,
+            executor=f"{KIND_ZCODE}:{model or 'default'}",
+        )
+    text = _clean_text((out or "").strip() or (err or "").strip())
+    if code != 0:
+        detail = _clip(err.strip() or out.strip() or "（无输出）", 500)
+        return AdapterResult(
+            ok=False, exit=code, text="", duration_ms=duration_ms,
+            error=f"ZCode 执行失败：{detail}", model=model,
+            executor=f"{KIND_ZCODE}:{model or 'default'}",
+        )
+    if not text:
+        return AdapterResult(
+            ok=False, exit=code, text="", duration_ms=duration_ms,
+            error="ZCode 没有给出正文。", model=model,
+            executor=f"{KIND_ZCODE}:{model or 'default'}",
+        )
+    return AdapterResult(
+        ok=True, exit=code, text=text, duration_ms=duration_ms,
+        error="", model=model, executor=f"{KIND_ZCODE}:{model or 'default'}",
     )
 
 
@@ -1095,6 +1162,13 @@ def make_adapter(
             note="Claude Code CLI（写档：临时 settings 允许 Write/Edit/Bash）"
             if allow_write else "Claude Code CLI（只读：临时 settings 禁写文件）",
         )
+    if name == KIND_ZCODE:
+        return Adapter(
+            kind=name,
+            run=runner if runner is not None else functools.partial(run_zcode, allow_write=False),
+            timeout_s=TIMEOUT_ZCODE_S,
+            note="ZCode CLI（只读 plan；登录后可用）",
+        )
     if name == KIND_KIMI:
         return Adapter(
             kind=name,
@@ -1120,7 +1194,7 @@ def make_adapter(
 
 
 __all__ = [
-    "ANALYTIC_KINDS",
+    "ANALYTIC_KINDS", "ZCODE_CLI", "run_zcode",
     "CAPABILITY_ADVISORY",
     "CLAUDE_DENIED_TOOLS",
     "CLAUDE_PROVIDERS_FILE",

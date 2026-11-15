@@ -26,3 +26,6 @@
 - 不做“任意 base_url + key”的在线编辑（安全/审计风险）；
 - Cursor 的 API key/登录态留在 Cursor 自己的凭据存储，不进班底配置。
 - Claude 的 `cc` 供应商切换尚未自动接进 dispatch。
+
+
+| ZCode | `D:\ZCode\resources\glm\zcode.cjs` | `agent:zcode\|GLM-5.3` | headless CLI 已接；只读 plan / 写入 edit；需先 `zcode login`。CLI 缺 provider 时适配器自动补 `resources/glm/provider/zcode-builtin.json` |

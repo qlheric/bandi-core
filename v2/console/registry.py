@@ -354,6 +354,7 @@ def list_available_models() -> dict[str, list[str]]:
         adapters_mod.KIND_KIMI: [],
         adapters_mod.KIND_DEEPSEEK: [],
         adapters_mod.KIND_OLLAMA: [],
+        adapters_mod.KIND_ZCODE: [],
     }
     for item in CURATED_MODELS:
         kind = str(item.get("executor") or "")
