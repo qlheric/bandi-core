@@ -1791,8 +1791,8 @@ def test_page_has_dispatch_panel(serve) -> None:
     assert "dispatch-executor" in text
     assert "modelCatalogOptionsHTML" in text and "/api/models" in text
     assert "btn-dispatch" in text
-    # 只列 worker（手派单走脑侧 TASK 卡）。
-    assert "手派单走脑侧 TASK 卡" in text
+    # 业务语言派单，不再展示技术路由说明。
+    assert "下一条任务" in text and "没有特别指定就自动派" in text
 
 
 # ══════════════════════════ T16c：页面 ══════════════════════════

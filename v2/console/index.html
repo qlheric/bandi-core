@@ -1549,6 +1549,289 @@ body {
 .memory-kind.k-candidate { border-style:dashed; }
 @media (max-width:900px) { .memory-grid { grid-template-columns:1fr; } .memory-detail { position:static; } .memory-list { max-height:380px; } }
 
+
+/* ══════════════════════════════════════════════════════════════
+   2026-11 · 业务台重设计
+   方向：纸本经营台 / 印章红 / 墨绿 / 宋体标题 / 业务语言优先
+   ══════════════════════════════════════════════════════════════ */
+:root {
+  --bg: #f2eee3;
+  --panel: #fffdf7;
+  --panel-2: #faf6eb;
+  --inset: #ece6d6;
+  --ink: #1b1e19;
+  --ink-dim: #596155;
+  --ink-faint: #8b9182;
+  --ink-3: #a5a99c;
+  --rule: #d8d1bf;
+  --rule-soft: #e9e3d4;
+  --line: #d8d1bf;
+  --paper-2: #f8f4e9;
+  --accent: #b4462f;
+  --accent-2: #8f3322;
+  --accent-soft: #f7e7df;
+  --accent-line: #ddb8a9;
+  --ok: #2f6b54;
+  --ok-bg: #e9f2ec;
+  --warn: #a66a18;
+  --warn-bg: #fbf0dc;
+  --bad: #a53a2e;
+  --bad-bg: #f8e5df;
+  --idle: #7f8679;
+  --idle-bg: #f0ede3;
+  --font-title: "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "SimSun", serif;
+  --font-ui: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", monospace;
+  --radius: 2px;
+  --shadow: 0 1px 0 rgba(27,30,25,.04), 0 10px 24px rgba(27,30,25,.035);
+}
+html, body { height: 100%; }
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 17px;
+  line-height: 1.65;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+h1, h2, h3, .brand__name { font-family: var(--font-title); font-weight: 700; letter-spacing: .015em; }
+button, input, select, textarea { font-family: var(--font-ui); }
+.shell { display: grid; grid-template-columns: 236px minmax(0, 1fr); grid-template-rows: 1fr; height: 100vh; }
+.main { min-width: 0; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+
+/* 左栏 */
+.sidenav {
+  background: #1e221d;
+  color: #f0eadb;
+  padding: 26px 14px 18px;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid #11140f;
+}
+.sidenav__brand { padding: 0 10px 22px; border-bottom: 1px solid rgba(240,234,219,.16); display: flex; flex-direction: column; gap: 4px; }
+.sidenav__brand .brand__name { color: #fffaf0; font-size: 32px; letter-spacing: .12em; line-height: 1; }
+.sidenav__brand .brand__sub { color: #a9ac9e; font-size: 12px; letter-spacing: .18em; }
+.sidenav__nav { gap: 2px; margin-top: 16px; }
+.sidenav .tab {
+  display: flex; align-items: center; gap: 11px;
+  padding: 10px 11px; border-radius: 2px;
+  color: #c8c4b4; background: transparent; border: 0;
+  font-size: 15.5px; letter-spacing: .04em;
+  border-left: 2px solid transparent;
+}
+.sidenav .tab:hover { background: rgba(255,255,255,.055); color: #fffaf0; transform: none; }
+.sidenav .tab[aria-selected="true"] { background: rgba(180,70,47,.16); color: #fff8ec; border-left-color: #d56b50; }
+.nav-icon { width: 24px; height: 24px; display: inline-grid; place-items: center; border: 1px solid rgba(240,234,219,.25); border-radius: 50%; font-family: var(--font-title); font-size: 12px; color: #d8d2c2; background: transparent; }
+.sidenav .tab[aria-selected="true"] .nav-icon { background: var(--accent); border-color: var(--accent); color: #fff; }
+.nav-badge { margin-left: auto; background: #d56b50; color: #fff; border-radius: 99px; font: 11px/1.7 var(--font-mono); min-width: 18px; text-align: center; }
+.sidenav__foot { border-top: 1px solid rgba(240,234,219,.16); padding: 14px 10px 0; }
+.sidenav__hint { color: #8e9286; font-size: 11.5px; letter-spacing: .06em; }
+
+/* 顶栏 */
+.topbar {
+  min-height: 70px; padding: 0 34px;
+  background: rgba(255,253,247,.94);
+  border-bottom: 1px solid var(--rule);
+  display: flex; align-items: center; gap: 14px;
+  backdrop-filter: blur(8px);
+}
+.topbar__title { font-family: var(--font-title); font-size: 24px; font-weight: 700; letter-spacing: .04em; }
+.topbar__sub { color: var(--ink-faint); font-size: 13.5px; letter-spacing: .03em; }
+.topbar__date { margin-left: auto; font: 13px var(--font-mono); color: var(--ink-dim); letter-spacing: .05em; }
+#build-chip, #token-chip, .topbar .src-chip, #src { display: none !important; }
+.topbar .btn { padding: 7px 13px; font-size: 13px; border-color: var(--rule); color: var(--ink-dim); background: transparent; }
+.topbar .btn:hover { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); }
+
+/* 主滚动区 */
+.panes { overflow: auto; padding: 34px 38px 70px; }
+.pane { max-width: 1280px; margin: 0 auto; }
+.pane > * + * { margin-top: 22px; }
+.pane .hero, .pane .board__head { margin-bottom: 24px; }
+
+/* 通用 */
+.card { background: var(--panel); border: 1px solid var(--rule); border-radius: var(--radius); box-shadow: var(--shadow); padding: 0; overflow: hidden; }
+.card__head { padding: 17px 20px 12px; border-bottom: 1px solid var(--rule-soft); display: flex; align-items: baseline; gap: 12px; }
+.card__title { font-family: var(--font-title); font-size: 19px; letter-spacing: .03em; }
+.card__kicker { color: var(--accent); font-size: 11.5px; letter-spacing: .16em; font-family: var(--font-mono); }
+.card__note { margin-left: auto; color: var(--ink-faint); font-size: 12.5px; }
+.empty { color: var(--ink-faint); font-size: 14px; padding: 22px 20px; background: linear-gradient(90deg, var(--panel-2), transparent); border-left: 2px solid var(--rule); }
+.empty b { color: var(--ink-dim); font-weight: 600; }
+.empty--approval { display: flex; flex-direction: column; gap: 5px; }
+.readonly-note { color: var(--ink-faint); font-size: 13.5px; line-height: 1.8; background: var(--panel); border-left: 3px solid var(--accent); padding: 12px 16px; margin: 0; }
+.btn { border-radius: 2px; padding: 8px 15px; font-size: 13.5px; border: 1px solid var(--rule); background: var(--panel); color: var(--ink-dim); }
+.btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.btn--ok { color: var(--ok); border-color: #b9d5c4; background: var(--ok-bg); }
+.btn--bad { color: var(--bad); border-color: #dfb8ad; background: var(--bad-bg); }
+.sel, input, textarea { border-radius: 2px; border-color: var(--rule); background: #fffefa; color: var(--ink); }
+.sel:focus, input:focus, textarea:focus { outline: 2px solid var(--accent-line); outline-offset: 1px; border-color: var(--accent); }
+.badge { border-radius: 99px; padding: 3px 9px; font-size: 11.5px; letter-spacing: .04em; }
+
+/* 首页：今日经营简报 */
+.brief-hero { display: grid; grid-template-columns: 1fr 200px; gap: 28px; align-items: end; padding: 10px 0 26px; border-bottom: 2px solid var(--ink); margin-bottom: 22px; }
+.brief-hero__eyebrow, .hero__eyebrow { font: 11.5px var(--font-mono); letter-spacing: .2em; color: var(--accent); text-transform: uppercase; }
+.brief-hero h1 { font-size: clamp(38px, 5vw, 58px); line-height: 1.1; margin: 12px 0 10px; letter-spacing: .02em; }
+.brief-hero p { color: var(--ink-dim); margin: 0; max-width: 720px; font-size: 16px; }
+.brief-stamp { border: 1px solid var(--accent-line); background: var(--accent-soft); padding: 13px 16px; display: flex; flex-direction: column; gap: 2px; transform: rotate(-1deg); }
+.brief-stamp span { font-size: 12px; letter-spacing: .12em; color: var(--accent); }
+.brief-stamp b { font: 700 38px/1.1 var(--font-mono); color: var(--accent-2); }
+.brief-stamp small { color: var(--ink-faint); font-size: 11.5px; }
+.brief-kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.brief-kpi { background: var(--panel); border: 1px solid var(--rule); border-top: 3px solid var(--ink); padding: 13px 15px; }
+.brief-kpi[data-s="bad"] { border-top-color: var(--bad); }
+.brief-kpi[data-s="warn"] { border-top-color: var(--warn); }
+.brief-kpi[data-s="ok"] { border-top-color: var(--ok); }
+.brief-kpi span { display: block; font-size: 12.5px; color: var(--ink-faint); letter-spacing: .06em; }
+.brief-kpi b { display: block; font: 700 28px/1.3 var(--font-mono); margin: 2px 0; }
+.brief-kpi small { color: var(--ink-faint); font-size: 12px; }
+.brief-grid { display: grid; grid-template-columns: 1.45fr 1fr; gap: 18px; align-items: start; }
+.brief-focus, .brief-team { min-height: 0; }
+.brief-list { padding: 4px 20px 14px; }
+.brief-item { display: grid; grid-template-columns: 74px 1fr auto; gap: 12px; align-items: baseline; padding: 13px 0; border-bottom: 1px solid var(--rule-soft); }
+.brief-item:last-child { border-bottom: 0; }
+.brief-item__lane { color: var(--accent); font: 11px var(--font-mono); letter-spacing: .06em; }
+.brief-item__title { font-family: var(--font-title); font-size: 17px; }
+.brief-item__meta { color: var(--ink-faint); font-size: 12.5px; text-align: right; }
+.team-line { display: flex; justify-content: space-between; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--rule-soft); font-size: 14px; }
+.team-line:last-child { border-bottom: 0; }
+.team-line b { font-weight: 600; }
+.system-status { border: 1px solid var(--rule); background: var(--panel); }
+.system-status > summary { cursor: pointer; padding: 12px 16px; font-size: 13px; color: var(--ink-dim); list-style: none; display: flex; gap: 8px; }
+.system-status > summary::-webkit-details-marker { display: none; }
+.system-status > summary::before { content: "＋"; color: var(--accent); }
+.system-status[open] > summary::before { content: "－"; }
+.system-status .statgrid { border-top: 1px solid var(--rule-soft); padding: 12px; grid-template-columns: repeat(5, 1fr); }
+.stat { border: 0; border-right: 1px solid var(--rule-soft); background: transparent; padding: 4px 12px; box-shadow: none; }
+.stat:last-child { border-right: 0; }
+.stat__k { font-size: 11.5px; color: var(--ink-faint); letter-spacing: .04em; }
+.stat__v { font: 600 16px var(--font-ui); }
+.stat__sub { font-size: 11px; color: var(--ink-3); }
+
+/* 运行列表 */
+.runs { display: flex; flex-direction: column; }
+.run { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--rule-soft); }
+.run:last-child { border-bottom: 0; }
+.run__title { font-family: var(--font-title); font-size: 17px; }
+.run__meta { display: flex; gap: 10px; flex-wrap: wrap; color: var(--ink-faint); font: 11.5px var(--font-mono); margin-top: 3px; }
+.run__id, .run__hint { display: none; }
+.run .badge { justify-self: end; }
+
+/* 看板 */
+.board__head { display: flex; align-items: end; justify-content: space-between; gap: 20px; padding-bottom: 18px; border-bottom: 2px solid var(--ink); }
+.board__title { font-size: 38px; margin: 5px 0; }
+.board__sub { color: var(--ink-dim); margin: 0; }
+.board__grid { display: grid; grid-template-columns: repeat(4, minmax(220px, 1fr)); gap: 12px; align-items: start; }
+.board__col { background: rgba(255,253,247,.55); border: 1px solid var(--rule); border-top: 3px solid var(--ink); min-height: 220px; }
+.board__col[data-lane="human"] { border-top-color: var(--accent); }
+.board__col[data-lane="doing"] { border-top-color: var(--warn); }
+.board__col[data-lane="done"] { border-top-color: var(--ok); }
+.board__colhead { display: flex; justify-content: space-between; padding: 12px 14px 4px; font-family: var(--font-title); font-size: 18px; }
+.board__colhead b { font: 12px var(--font-mono); color: var(--ink-faint); }
+.board__hint { color: var(--ink-faint); font-size: 12px; padding: 0 14px 10px; }
+.board__cards { padding: 0 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.bcard { background: var(--panel); border: 1px solid var(--rule); padding: 11px 12px; cursor: pointer; transition: transform .14s, border-color .14s; }
+.bcard:hover { transform: translateY(-2px); border-color: var(--accent-line); }
+.bcard__title { font-family: var(--font-title); font-size: 16px; line-height: 1.4; margin: 6px 0; }
+.bcard__meta { color: var(--ink-faint); font-size: 11.5px; display: flex; justify-content: space-between; gap: 8px; }
+.bcard__next { color: var(--accent); font-size: 12px; margin-top: 8px; }
+.bcard__agent { color: var(--ink-faint); font-size: 12px; margin-left: auto; }
+.board__empty { color: var(--ink-3); font-size: 13px; padding: 18px 8px; }
+
+/* 员工 */
+.agentgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+.agent { background: var(--panel); border: 1px solid var(--rule); box-shadow: var(--shadow); }
+.agent__head { padding: 15px 16px; display: flex; align-items: center; gap: 9px; cursor: pointer; }
+.agent__name { font-family: var(--font-title); font-size: 19px; }
+.agent__runtime { display: none; }
+.agent__topcaps { margin-left: auto; display: flex; gap: 4px; }
+.agent__cap { color: var(--ink-faint); font-size: 11px; border: 1px solid var(--rule); padding: 1px 6px; }
+.agent__body { border-top: 1px solid var(--rule-soft); padding: 14px 16px; }
+.agent__row { display: flex; gap: 8px; align-items: baseline; font-size: 13px; margin-bottom: 8px; }
+.agent__row b { min-width: 42px; color: var(--ink-faint); font-weight: 500; }
+.agent__row .mono, .agent__row .chips .chip:nth-child(n+4) { display: none; }
+.agent__note { color: var(--ink-dim); font-size: 13px; background: var(--panel-2); padding: 10px; border-left: 2px solid var(--accent-line); }
+.agent__badge { border: 1px solid var(--rule); padding: 2px 7px; font-size: 11px; }
+.agent__badge.ok { color: var(--ok); border-color: #bfd8c8; background: var(--ok-bg); }
+.agent__badge.warn { color: var(--warn); border-color: #e2c894; background: var(--warn-bg); }
+
+/* 执行器：只留业务信息 */
+.execs { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+.exec { background: var(--panel); border: 1px solid var(--rule); padding: 16px; }
+.exec__name { font-family: var(--font-title); font-size: 19px; }
+.exec__kind { color: var(--ink-faint); font-size: 12px; margin-bottom: 8px; }
+.exec .kv { display: grid; grid-template-columns: 72px 1fr; gap: 5px 10px; font-size: 13px; margin: 0; }
+.exec .kv dt { color: var(--ink-faint); }
+.exec .kv dd { margin: 0; }
+.exec .kv dd.mono, .exec .kv dt:nth-of-type(3), .exec .kv dd:nth-of-type(3) { display: none; }
+.exec__default { margin-top: 12px; border-top: 1px solid var(--rule-soft); padding-top: 10px; }
+
+/* 产物 */
+.preview { background: var(--panel); border: 1px solid var(--rule); }
+.preview__head { padding: 16px 18px; border-bottom: 1px solid var(--rule-soft); }
+.preview__path { display: none; }
+.preview__body { margin: 0; padding: 18px; background: #22251f; color: #e9e2d2; font: 12.5px/1.75 var(--font-mono); max-height: 52vh; overflow: auto; }
+.alist { display: flex; flex-direction: column; gap: 6px; }
+.arow { background: var(--panel); border: 1px solid var(--rule); border-left: 3px solid transparent; padding: 12px 14px; cursor: pointer; }
+.arow:hover, .arow.is-active { border-left-color: var(--accent); background: var(--panel-2); }
+.filters { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { border: 1px solid var(--rule); background: transparent; border-radius: 99px; padding: 4px 11px; font-size: 12.5px; color: var(--ink-dim); cursor: pointer; }
+.chip[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+
+/* 记忆/调度：统一纸本 */
+.memory-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.memory-search { max-width: 360px; }
+.memory-scope { border: 0; border-bottom: 2px solid transparent; background: transparent; padding: 8px 10px; color: var(--ink-faint); }
+.memory-scope.is-active { color: var(--ink); border-bottom-color: var(--accent); }
+.memory-list, .memory-detail { background: var(--panel); border: 1px solid var(--rule); }
+.memory-item { border-bottom: 1px solid var(--rule-soft); }
+.memory-item:hover, .memory-item.is-active { background: var(--panel-2); }
+.sequence-panel, .theater-stage { border-radius: 0; }
+
+/* 表单 */
+.dispatch__prompt { min-height: 96px; padding: 14px; font-size: 15.5px; resize: vertical; }
+.dispatch__row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+.dispatch__chain, .dispatch__advise { display: none; }
+.dispatch { padding: 16px 20px 18px; }
+.dispatch__note { color: var(--ink-faint); font-size: 12.5px; }
+
+/* 响应式 */
+@media (max-width: 1050px) {
+  .shell { grid-template-columns: 82px minmax(0, 1fr); }
+  .sidenav { padding: 18px 8px; }
+  .sidenav__brand .brand__name { font-size: 20px; text-align: center; }
+  .sidenav__brand .brand__sub, .nav-label, .sidenav__hint { display: none; }
+  .sidenav .tab { justify-content: center; padding: 10px; }
+  .nav-badge { display: none; }
+  .brief-grid, .board__grid { grid-template-columns: 1fr 1fr; }
+  .brief-hero { grid-template-columns: 1fr; }
+  .brief-stamp { width: fit-content; transform: none; }
+}
+@media (max-width: 720px) {
+  .panes { padding: 20px 16px 50px; }
+  .topbar { padding: 0 16px; }
+  .topbar__sub, .topbar__date { display: none; }
+  .brief-kpis, .brief-grid, .board__grid { grid-template-columns: 1fr 1fr; }
+  .brief-hero h1 { font-size: 36px; }
+}
+
+
+/* 页面标题与高级设置 */
+.page-head { display: flex; align-items: end; justify-content: space-between; gap: 18px; padding: 6px 0 18px; border-bottom: 2px solid var(--ink); }
+.page-head h2 { font-size: 36px; margin: 4px 0; }
+.page-head p { color: var(--ink-dim); margin: 0; max-width: 700px; }
+.page-head .head-kicker { font: 11px var(--font-mono); letter-spacing: .18em; color: var(--accent); }
+.exec__advanced { margin-top: 12px; border-top: 1px solid var(--rule-soft); padding-top: 10px; }
+.exec__advanced > summary { cursor: pointer; color: var(--ink-faint); font-size: 12.5px; list-style: none; }
+.exec__advanced > summary::-webkit-details-marker { display: none; }
+.exec__advanced > summary::before { content: "＋ "; color: var(--accent); }
+.memory-card { padding: 14px 16px; border-bottom: 1px solid var(--rule-soft); cursor: pointer; }
+.memory-card:hover, .memory-card.is-active { background: var(--panel-2); border-left: 3px solid var(--accent); }
+.memory-card__meta { display: flex; gap: 8px; font-size: 11px; color: var(--ink-faint); margin-bottom: 5px; }
+.memory-card__title { font-family: var(--font-title); font-size: 17px; margin-bottom: 4px; }
+.memory-card__body { color: var(--ink-dim); font-size: 13px; line-height: 1.65; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.memory-detail__meta span:last-child { display: none; }
+.memory-detail__meta { font: 11px var(--font-ui); color: var(--ink-faint); }
+
 </style>
 </head>
 <body>
@@ -1563,30 +1846,30 @@ body {
     </div>
     <nav class="sidenav__nav" role="tablist">
       <button class="tab" role="tab" data-tab="cockpit" aria-selected="true">
-        <span class="nav-icon">总</span><span class="nav-label">驾驶舱</span>
+        <span class="nav-icon">今</span><span class="nav-label">今日</span>
         <span class="nav-badge" id="nav-approvals"></span>
       </button>
       <button class="tab" role="tab" data-tab="board" aria-selected="false">
-        <span class="nav-icon">务</span><span class="nav-label">任务</span>
+        <span class="nav-icon">务</span><span class="nav-label">业务</span>
         <span class="nav-badge" id="nav-board"></span>
       </button>
       <button class="tab" role="tab" data-tab="memory" aria-selected="false">
-        <span class="nav-icon">记</span><span class="nav-label">记忆</span>
+        <span class="nav-icon">记</span><span class="nav-label">经验</span>
       </button>
       <button class="tab" role="tab" data-tab="theater" aria-selected="false">
-        <span class="nav-icon">战</span><span class="nav-label">作战室</span>
+        <span class="nav-icon">览</span><span class="nav-label">全局</span>
       </button>
       <button class="tab" role="tab" data-tab="artifacts" aria-selected="false">
-        <span class="nav-icon">产</span><span class="nav-label">产物中心</span>
+        <span class="nav-icon">交</span><span class="nav-label">交付</span>
       </button>
       <button class="tab" role="tab" data-tab="agents" aria-selected="false">
-        <span class="nav-icon">员</span><span class="nav-label">员工</span>
+        <span class="nav-icon">员</span><span class="nav-label">团队</span>
       </button>
       <button class="tab" role="tab" data-tab="executors" aria-selected="false">
-        <span class="nav-icon">器</span><span class="nav-label">执行器</span>
+        <span class="nav-icon">具</span><span class="nav-label">工具</span>
       </button>
       <button class="tab" role="tab" data-tab="schedules" aria-selected="false">
-        <span class="nav-icon">时</span><span class="nav-label">调度</span>
+        <span class="nav-icon">动</span><span class="nav-label">自动化</span>
       </button>
     </nav>
     <div class="sidenav__foot">
@@ -1597,13 +1880,16 @@ body {
   <!-- ══════════════ 主区 ══════════════ -->
   <div class="main">
     <header class="topbar">
-      <div class="topbar__title">业务台</div>
-      <span class="topbar__sub">先拍板 · 再推进 · 全程留痕</span>
+      <div>
+        <div class="topbar__title">业务台</div>
+        <div class="topbar__sub">先拍板 · 再推进 · 全程留痕</div>
+      </div>
+      <span class="topbar__date" id="today-label">—</span>
+      <span id="src" hidden></span>
+      <span id="build-chip" hidden><b></b></span>
+      <span id="token-chip" hidden></span>
       <div class="topbar__spacer"></div>
-      <span class="src-chip" id="build-chip" title="页面构建；与服务端不一致会自动刷新">构建 <b>—</b></span>
-      <span class="src-chip">数据源 <b id="src">—</b></span>
-      <span class="src-chip" id="token-chip" hidden>写闸 <b>已带 token</b></span>
-      <button class="btn" id="btn-auto" aria-pressed="true">自动 15s</button>
+      <button class="btn" id="btn-auto" aria-pressed="true">自动刷新</button>
       <button class="btn" id="btn-refresh">刷新</button>
     </header>
 
@@ -1612,22 +1898,39 @@ body {
 
     <!-- ── ① 驾驶舱 ── -->
     <section class="pane is-active" id="pane-cockpit">
-      <div class="hero">
-        <div class="hero__copy">
-          <div class="hero__eyebrow">班底 · 每日业务台</div>
-          <h1 class="hero__title">今天要处理的事</h1>
-          <p class="hero__sub">先处理需要你拍板的；其余我推进。细节点开看，进度都在账上。</p>
+      <div class="brief-hero">
+        <div>
+          <div class="brief-hero__eyebrow">DAILY BRIEF · 经营一线</div>
+          <h1>今天，先做成这几件事</h1>
+          <p>业务进展、团队状态、待你拍板的事，都在这张台面上。细节点开看，不埋在代码里。</p>
         </div>
-        <div class="hero__signal">
-          <span class="hero__signal-k">待你处理</span>
-          <b class="hero__signal-v" id="hero-approvals">—</b>
+        <div class="brief-stamp">
+          <span>待你拍板</span>
+          <b id="hero-approvals">—</b>
+          <small>其余由班底推进</small>
         </div>
       </div>
-      <div class="statgrid" id="stats"></div>
+      <div class="brief-kpis" id="brief-kpis">
+        <div class="brief-kpi"><span>今日重点</span><b>—</b><small>正在汇总</small></div>
+      </div>
+      <div class="brief-grid">
+        <section class="card brief-focus">
+          <div class="card__head"><span class="card__title">今日重点</span><span class="card__kicker">FOCUS</span><span class="card__note" id="brief-focus-note">—</span></div>
+          <div class="brief-list" id="brief-focus"><div class="empty">正在读取今日业务…</div></div>
+        </section>
+        <section class="card brief-team">
+          <div class="card__head"><span class="card__title">团队态势</span><span class="card__kicker">TEAM</span></div>
+          <div class="brief-list" id="brief-team"><div class="empty">正在读取团队状态…</div></div>
+        </section>
+      </div>
+      <details class="system-status">
+        <summary>运行底座 · 系统状态</summary>
+        <div class="statgrid" id="stats"></div>
+      </details>
 
       <div class="card" style="margin-top:18px">
         <div class="card__head">
-          <span class="card__title">需要你拍板</span>
+          <span class="card__title">等你拍板</span>
           <span class="card__kicker">待审批</span>
           <span class="card__note" id="approvals-note">—</span>
         </div>
@@ -1636,7 +1939,7 @@ body {
 
       <div class="card">
         <div class="card__head">
-          <span class="card__title">正在跑 / 最近运行</span>
+          <span class="card__title">最近执行</span>
           <span class="card__note" id="runs-note">—</span>
         </div>
         <div id="runs"></div>
@@ -1644,7 +1947,7 @@ body {
 
       <div class="card">
         <div class="card__head">
-          <span class="card__title">异常与需要注意</span>
+          <span class="card__title">风险提示</span>
           <span class="card__note">明说，不藏</span>
         </div>
         <div id="issues"></div>
@@ -1652,19 +1955,10 @@ body {
 
       <div class="card" style="margin-top:18px">
         <div class="card__head">
-          <span class="card__title">派活</span>
+          <span class="card__title">下一条任务</span>
           <span class="card__note" id="dispatch-note">—</span>
         </div>
-        <p class="readonly-note">下拉按 <b>Agent / 供应商分组折叠</b>；精选 6 档在前，完整模型在后。
-          选中某个 Agent 模型 ⇒ 用 `agent:&lt;id&gt;|&lt;model&gt;` 派活；不选 ⇒ 自动路由。
-          <b>分析型执行器只分析、只回答，不改任何文件</b>——
-          <b>代码改动走脑侧 TASK 卡</b>，控制台不派改代码的活。
-          <b>手派单走脑侧 TASK 卡</b>，控制台不派手。
-          提交<b>直接入队</b>，按先来后到<b>排队</b>跑（一次跑一条）——
-          队列上限 <b>20</b> 条，满了才拒（429）。
-          <b>任务类型</b>决定走哪条<b>自动路由链</b>（选完就能看见链路）；
-          失败会自动<b>回退到链路的下一项</b>（最多回退 2 次，总共不超过 3 次尝试）——
-          <b>显式指定模型</b>则<b>不回退</b>。</p>
+        <p class="readonly-note">用一句业务话说清要做什么，再选择交给谁。没有特别指定就自动派给合适的员工；分析型员工只回答，不改文件。</p>
         <div class="dispatch">
           <textarea class="dispatch__prompt" id="dispatch-prompt"
                     placeholder="一句话说清要做什么"></textarea>
@@ -1680,7 +1974,7 @@ body {
         </div>
 
         <div class="card__head" style="margin-top:18px">
-          <span class="card__title" style="font-size:17px">最近派活</span>
+          <span class="card__title" style="font-size:17px">派单记录</span>
           <span class="card__note" id="jobs-note">—</span>
         </div>
         <div id="jobs"></div>
@@ -1763,9 +2057,9 @@ body {
     <section class="pane" id="pane-memory">
       <div class="hero">
         <div class="hero__copy">
-          <div class="hero__eyebrow">MEMORY · 共享记忆</div>
-          <h1 class="hero__title">记忆库</h1>
-          <p class="hero__sub">一套协议，所有 Agent 共用；候选先审，项目结束再整理成全局工作流。</p>
+          <div class="hero__eyebrow">EXPERIENCE · 团队经验</div>
+          <h1 class="hero__title">经验库</h1>
+          <p class="hero__sub">团队做过什么、为什么这么做，留在这里；新任务开工先读它，不再从零解释。</p>
         </div>
         <div class="hero__signal">
           <span class="hero__signal-k">待审候选</span>
@@ -1779,11 +2073,11 @@ body {
           <button class="memory-scope" data-memory-scope="global">全局</button>
           <button class="memory-scope" data-memory-scope="candidate">候选</button>
         </div>
-        <input id="memory-q" class="memory-search" placeholder="检索事实、决策、playbook…" maxlength="120">
+        <input id="memory-q" class="memory-search" placeholder="检索做法、决策、经验…" maxlength="120">
         <button class="btn" id="btn-memory-search">检索</button>
         <button class="btn" id="btn-memory-new">＋ 记一条</button>
         <button class="btn" id="btn-memory-consolidate">整理项目</button>
-        <button class="btn" id="btn-memory-brief">Brief</button>
+        <button class="btn" id="btn-memory-brief">生成简报</button>
         <span class="memory-project-note" id="memory-project-note">项目 —</span>
       </div>
 
@@ -1797,6 +2091,10 @@ body {
 
     <!-- ── ② 产物中心 ── -->
     <section class="pane" id="pane-artifacts">
+      <div class="page-head">
+        <div><div class="head-kicker">DELIVERABLES · 可拿走的结果</div><h2>交付物</h2>
+          <p>日报、简报、报告和回执。选中一条可在右侧直接读正文。</p></div>
+      </div>
       <div class="filters" id="afilters"></div>
       <div class="split">
         <div>
@@ -1818,15 +2116,19 @@ body {
 
     <!-- ── ②½ 员工 / Agent Hub ── -->
     <section class="pane" id="pane-agents">
-      <p class="readonly-note">Agent 注册表（只读）：<b>模型 ≠ Agent</b>。这里看每条运行时能接什么活、是否亲验过；
-        “未验证”的不会假装可用。</p>
+      <div class="page-head">
+        <div><div class="head-kicker">TEAM · 可用员工</div><h2>团队</h2>
+          <p>每个人能接什么活、现在在不在线、是否亲验过。不能用的不会假装在线。</p></div>
+      </div>
       <div id="agents" class="agentgrid"></div>
     </section>
 
     <!-- ── ③ 执行器 ── -->
     <section class="pane" id="pane-executors">
-      <p class="readonly-note">执行器面板 —— 上半部分是<b>只读</b>现状；下半部分是 Phase 2C 的<b>默认执行器登记簿</b>
-        （只写控制台自己的登记簿 <b>var/console/executors.json</b>，<b>不改</b> DSH / Claude 的原配置）。</p>
+      <div class="page-head">
+        <div><div class="head-kicker">TOOLS · 运行线路</div><h2>工具</h2>
+          <p>谁在跑、接哪条线路、最近有没有异常。默认线路藏在「高级设置」里，改前会留快照。</p></div>
+      </div>
       <div id="exec-errors"></div>
       <div class="execs" id="execs"></div>
 
@@ -1841,7 +2143,10 @@ body {
 
     <!-- ── ④ 调度 ── -->
     <section class="pane" id="pane-schedules">
-      <p class="readonly-note">只读列表 —— 启停定时器是 Phase 2 的事。</p>
+      <div class="page-head">
+        <div><div class="head-kicker">AUTOMATION · 不用人盯</div><h2>自动化</h2>
+          <p>班底自己什么时候干活、下次什么时候跑。内置计划只读，定时器可停用/立即执行。</p></div>
+      </div>
       <div id="schedules"></div>
 
       <div class="card" style="margin-top:18px">
@@ -1903,6 +2208,37 @@ body {
    ══════════════════════════════════════════════════════════════ */
 
 /** 当前页签。 */
+const BIZ_STATUS = {
+  ok: "已完成", succeeded: "已完成", success: "已完成", done: "已完成",
+  running: "推进中", queued: "排队中", created: "待开始", todo: "待开始",
+  failed: "失败", timeout: "超时", cancelled: "已取消", canceled: "已取消",
+  blocked: "受阻", dead: "死信", unknown: "状态未知"
+};
+const BIZ_CAPS = {
+  "task.plan": "拆单", "task.accept": "验收", "code.edit": "改代码",
+  "test.run": "跑测试", "git.diff": "看改动", "review.readonly": "独立评审",
+  "design.ui": "界面设计", "long.context": "长文分析", "chat": "问答",
+  "gate.run": "门禁", "package": "交付打包", "automation": "自动化", "code.review": "代码评审", "text.analysis": "文本分析", "mcp.use": "调用工具"
+};
+const BIZ_LANES = { human: "等你拍板", doing: "推进中", review: "待验收", blocked: "异常", dead: "死信", todo: "待开始", done: "已完成" };
+const BIZ_TYPES = { general: "日常", implement: "开发", fix: "修复", integrate: "集成", test: "测试", summary: "总结", report: "报告", analysis: "分析", research: "调研", fast: "快检", code: "开发" };
+function bizType(value) { return BIZ_TYPES[String(value || "").toLowerCase()] || String(value || "业务"); }
+function bizAgent(value) {
+  const raw = String(value || "").trim();
+  if (!raw) { return "自动派单"; }
+  if (raw === "feishu") { return "飞书"; }
+  if (raw === "M1") { return "执行引擎"; }
+  const body = raw.indexOf("|") >= 0 ? raw.split("|")[1] : raw;
+  const names = {
+    "dsh-lead": "DSH", "claude-code": "Claude", "claude-code-write": "Claude（写）",
+    "zai": "Z.AI", "kimi-code": "Kimi", "hermes": "Hermes", "minimax-code": "MiniMax",
+    "codex-cli": "Codex", "opencode": "OpenCode", "cursor-agent": "Cursor", "zcode": "ZCode"
+  };
+  const id = raw.split("|")[0].replace(/^agent:/, "");
+  return (names[id] || id || "班底") + (body && body !== id ? " · " + body : "");
+}
+function bizStatus(value) { return BIZ_STATUS[String(value || "").toLowerCase()] || String(value || "状态未知"); }
+function bizCap(value) { return BIZ_CAPS[value] || value; }
 let currentTab = "cockpit";
 /** 自动刷新定时器。 */
 let autoTimer = null;
@@ -2508,6 +2844,61 @@ function syncBuildChip() {
   if (chip) { chip.querySelector("b").textContent = PAGE_BUILD; }
 }
 
+
+async function loadBusinessBrief() {
+  const dateEl = $("today-label");
+  if (dateEl) {
+    const now = new Date();
+    dateEl.textContent = now.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", weekday: "short" });
+  }
+  const [boardRes, agentsRes] = await Promise.all([
+    getJSON("/api/board"),
+    getJSON("/api/agents")
+  ]);
+  const board = (boardRes.ok && boardRes.payload) ? boardRes.payload : {};
+  const cards = (board.cards || []).filter(function (c) { return c.kind !== "run"; });
+  const counts = {};
+  cards.forEach(function (c) { counts[c.lane] = (counts[c.lane] || 0) + 1; });
+  const kpis = [
+    { k: "等你拍板", v: counts.human || 0, s: (counts.human ? "warn" : "ok"), sub: "需要你确认" },
+    { k: "推进中", v: counts.doing || 0, s: "ok", sub: "团队正在做" },
+    { k: "待验收", v: counts.review || 0, s: "warn", sub: "等你或独立评审" },
+    { k: "需处理", v: (counts.blocked || 0) + (counts.dead || 0), s: ((counts.blocked || 0) + (counts.dead || 0) ? "bad" : "ok"), sub: "失败 / 死信" }
+  ];
+  const box = $("brief-kpis");
+  if (box) {
+    box.innerHTML = kpis.map(function (x) {
+      return '<div class="brief-kpi" data-s="' + esc(x.s) + '"><span>' + esc(x.k) + '</span><b>' + esc(x.v) + '</b><small>' + esc(x.sub) + '</small></div>';
+    }).join("");
+  }
+  const focus = cards.filter(function (c) { return c.lane !== "done"; }).slice(0, 4);
+  const focusBox = $("brief-focus");
+  const focusNote = $("brief-focus-note");
+  if (focusBox) {
+    focusBox.innerHTML = focus.length ? focus.map(function (c) {
+      return '<div class="brief-item"><span class="brief-item__lane">' + esc(BIZ_LANES[c.lane] || c.lane || "业务") + '</span>'
+        + '<div><div class="brief-item__title">' + esc(c.title || "未命名业务") + '</div>'
+        + '<div class="brief-item__meta">' + esc(c.next || c.subtitle || "打开业务看细节") + '</div></div>'
+        + '<span class="brief-item__meta">' + esc(c.agent || "自动派单") + '</span></div>';
+    }).join("") : '<div class="empty"><b>今天没有卡住的业务。</b><span>新任务可以从下面「下一条任务」直接下达。</span></div>';
+  }
+  if (focusNote) { focusNote.textContent = focus.length ? focus.length + " 条优先" : "清空"; }
+
+  const teamBox = $("brief-team");
+  const agents = ((agentsRes.ok && agentsRes.payload) ? (agentsRes.payload.agents || []) : [])
+    .filter(function (a) { return a.id !== "zcode"; });
+  if (teamBox) {
+    const ready = agents.filter(function (a) { return a.verified === true && a.health === "ok"; }).length;
+    const waiting = agents.length - ready;
+    teamBox.innerHTML = '<div class="team-line"><b>可用员工</b><span>' + ready + ' 人</span></div>'
+      + '<div class="team-line"><b>待处理 / 待登录</b><span>' + waiting + ' 人</span></div>'
+      + agents.slice(0, 5).map(function (a) {
+        const state = a.health === "ok" ? "在线" : (a.health === "degraded" ? "降级" : (a.health === "auth_required" ? "待登录" : "待验证"));
+        return '<div class="team-line"><b>' + esc(a.name) + '</b><span>' + esc(state) + '</span></div>';
+      }).join("");
+  }
+}
+
 async function loadCockpit() {
   const health = await loadHealth();
   const runsRes = await getJSON("/api/runs?limit=20");
@@ -2603,6 +2994,13 @@ async function loadCockpit() {
     source = runsRes.payload.source || "";
     $("src").textContent = source === "m1" ? "M1 账本" : (source === "chain_log" ? "任务日志" : "—");
     const runs = runsRes.payload.runs || [];
+    const tasksRes = await getJSON("/api/tasks?limit=100");
+    const taskMap = {};
+    if (tasksRes.ok && tasksRes.payload) {
+      for (const task of (tasksRes.payload.items || [])) {
+        if (task.run_id) { taskMap[task.run_id] = task; }
+      }
+    }
     note.textContent = runs.length + " 条 · 来源 " + (source === "m1" ? "M1 账本" : "本地任务日志");
     if (source === "chain_log") {
       issues.push({ s: "warn", text: "M1 列表接口不可用，现在看的是本地任务日志兜底 —— 状态是「未知」，不是真实状态。" });
@@ -2612,14 +3010,14 @@ async function loadCockpit() {
     } else {
       runsBox.innerHTML = '<div class="runs">' + runs.map(function (run) {
         const rid = String(run.run_id || "");
-        const tokens = (typeof run.tokens === "number") ? num(run.tokens) : "—";
+        const task = taskMap[rid] || {};
+        const title = task.title || (run.title ? String(run.title) : "一次业务执行");
+        const meta = [task.task_type ? bizType(task.task_type) : "", task.source === "feishu" ? "飞书" : "班底", shortTime(run.ts)].filter(Boolean).join(" · ");
         return '<div class="run" data-run-id="' + esc(rid) + '">'
-          + '<div class="run__id">' + esc(rid.slice(0, 24)) + '<span class="run__hint">详情 →</span></div>' 
-          + badge(run.status ? "ok" : "idle", run.status ? String(run.status).replace(/_/g, " ") : "状态未知")
-          + '<div class="run__meta">'
-          + "<span>" + esc(shortTime(run.ts)) + "</span>"
-          + "<span>tok " + esc(tokens) + "</span>"
-          + "</div></div>";
+          + '<div><div class="run__title">' + esc(title) + '</div>'
+          + '<div class="run__meta"><span>' + esc(meta) + '</span></div></div>'
+          + badge(bizStatus(run.status), bizStatus(run.status))
+          + '</div>';
       }).join("") + "</div>";
     }
   }
@@ -2780,9 +3178,8 @@ async function loadExecutors() {
   }
   const list = res.payload.executors || [];
   const errors = res.payload.errors || [];
-  $("exec-errors").innerHTML = errors.map(function (e) {
-    return '<div class="alert" data-s="warn">' + esc(e) + "</div>";
-  }).join("");
+  $("exec-errors").innerHTML = errors.length
+    ? '<div class="empty">部分线路配置需要确认；现有派单不受影响。</div>' : "";
   let html = "";
   if (!list.length) {
     html += '<div class="empty">没有执行器信息（不是读不到，是真的没有）。</div>';
@@ -2791,15 +3188,13 @@ async function loadExecutors() {
       const statusState = ex.status === "running" ? "ok" : (ex.status === "stopped" ? "bad" : "idle");
       const statusLabel = ex.status === "running" ? "在跑" : (ex.status === "stopped" ? "停了" : "未知");
       return '<div class="exec">'
-        + '<div class="exec__name">' + esc(ex.name) + "</div>"
-        + '<div class="exec__kind">' + esc(ex.kind) + " · " + esc(ex.id) + "</div>"
+        + '<div class="exec__name">' + esc(ex.id === "claude-hand" ? "Claude Code（执行）" : ex.name) + "</div>"
+        + '<div class="exec__kind">' + esc(ex.id === "dsh-lead" ? "业务编排" : "执行通道") + "</div>"
         + '<dl class="kv">'
-        + "<dt>模型</dt><dd>" + esc(ex.model) + "</dd>"
-        + "<dt>来源</dt><dd class=\"mono\">" + esc(ex.model_source) + "</dd>"
-        + "<dt>profile</dt><dd>" + esc(ex.profile || "—") + "</dd>"
+        + "<dt>模型</dt><dd>" + esc(/harness|headless|profile|patch/i.test(ex.model || "") ? "由系统默认" : (ex.model || "随任务")) + "</dd>"
         + "<dt>状态</dt><dd>" + badge(statusState, statusLabel) + "</dd>"
-        + "<dt>最近活动</dt><dd>" + esc(ex.last_seen || "—") + "</dd>"
-        + "<dt>备注</dt><dd>" + esc(ex.note || "—") + "</dd>"
+        + "<dt>最近活动</dt><dd>" + esc(ex.last_seen || "暂无") + "</dd>"
+        + "<dt>备注</dt><dd>" + esc(/patch|headless|Phase|allow/i.test(ex.note || "") ? "由系统配置管理" : (ex.note || "—")) + "</dd>"
         + "</dl>"
         + defaultExecutorHTML(ex)
         + "</div>";
@@ -2814,11 +3209,11 @@ function defaultExecutorHTML(ex) {
   const field = DEFAULT_FIELD[ex.id];
   if (!field) {
     // 会话模型（脑）⇒ **只读展示**（改它属于动 DSH 的运行时）。
-    return '<div class="exec__default">'
+    return '<details class="exec__advanced"><summary>高级设置</summary><div class="exec__default">'
       + '<div class="exec__default-title">默认执行器</div>'
       + '<div class="exec__default-row"><span class="badge" data-s="idle">只读</span></div>'
       + '<div class="exec__default-note">由 DSH 运行时决定，控制台不改。</div>'
-      + "</div>";
+      + "</div></details>";
   }
 
   const options = (executorSettings && executorSettings.options) || {};
@@ -2836,7 +3231,7 @@ function defaultExecutorHTML(ex) {
   });
   select += "</select>";
 
-  return '<div class="exec__default">'
+  return '<details class="exec__advanced"><summary>高级设置</summary><div class="exec__default">'
     + '<div class="exec__default-title">默认执行器</div>'
     + '<div class="exec__default-row">'
     + select
@@ -2845,7 +3240,7 @@ function defaultExecutorHTML(ex) {
     + '<div class="exec__default-note">当前：<b>'
     + esc(picked || "（未设置，用系统默认）")
     + "</b> —— 保存会先写快照（可回滚）。</div>"
-    + "</div>";
+    + "</div></details>";
 }
 
 /** 把「保存为默认」按钮绑上事件。 */
@@ -2983,7 +3378,7 @@ async function loadBoard() {
   }
   const payload = res.payload;
   const lanes = payload.lanes || [];
-  const cards = payload.cards || [];
+  const cards = (payload.cards || []).filter(function (c) { return c.kind !== "run"; });
   const errors = payload.errors || [];
   note.textContent = cards.length + " 条业务 · 实时聚合";
 
@@ -3015,10 +3410,10 @@ async function loadBoard() {
           + 'data-detail-id="' + esc(card.detail_id || "") + '" '
           + 'data-card-id="' + esc(card.card_id == null ? "" : card.card_id) + '" '
           + 'style="--i:' + index + '">'
-          + '<div class="bcard__top">' + badge(st, card.status || "未知")
-          + '<span class="bcard__agent">' + esc(card.agent || "—") + "</span></div>"
+          + '<div class="bcard__top">' + badge(st, bizStatus(card.status))
+          + '<span class="bcard__agent">' + esc(bizAgent(card.agent)) + "</span></div>"
           + '<div class="bcard__title">' + esc(card.title || "—") + "</div>"
-          + '<div class="bcard__meta"><span>' + esc(card.subtitle || "") + "</span>"
+          + '<div class="bcard__meta"><span>' + esc(String(card.subtitle || "").replace(/^console · /, "").replace(/agent:[^|]+\|/, "")) + "</span>"
           + '<span>' + esc(shortTime(card.created_at)) + "</span></div>"
           + '<div class="bcard__next">' + esc(card.next || "看详情") + " →</div>"
           + "</article>";
@@ -3080,7 +3475,7 @@ async function loadAgents() {
     box.innerHTML = '<div class="empty">取不到 Agent 列表：<b>' + esc(errText(res)) + "</b></div>";
     return;
   }
-  const list = res.payload.agents || [];
+  const list = (res.payload.agents || []).filter(function (a) { return a.id !== "zcode"; });
   if (!list.length) {
     box.innerHTML = '<div class="empty">还没有注册 Agent。</div>';
     return;
@@ -3092,10 +3487,10 @@ async function loadAgents() {
     const badgeText = ok ? (healthText || "已验证") : (healthText || "待验证");
     const badge = '<span class="agent__badge ' + (ok && !healthText ? "ok" : "warn") + '">' + esc(badgeText) + "</span>";
     const caps = (a.capabilities || []).map(function (c) {
-      return '<span class="chip">' + esc(c) + "</span>";
+      return '<span class="chip">' + esc(bizCap(c)) + "</span>";
     }).join("");
     const topCaps = (a.capabilities || []).slice(0, 2).map(function (c) {
-      return '<span class="agent__cap">' + esc(c) + "</span>";
+      return '<span class="agent__cap">' + esc(bizCap(c)) + "</span>";
     }).join("");
     const models = (a.models || []).length
       ? a.models.map(function (m) { return '<span class="chip chip--model">' + esc(m) + "</span>"; }).join("")
@@ -3143,7 +3538,9 @@ async function loadSchedules() {
       + "<th>来源</th><th>名称</th><th>表达式</th><th>时区</th><th>状态</th><th>上次</th><th>下次</th><th>动作</th>"
       + "</tr></thead><tbody>"
       + list.map(function (s) {
-        const state = s.status === "active" ? "ok" : (s.status ? "idle" : "idle");
+        const state = s.status === "active" ? "ok" : (s.status === "paused" ? "warn" : "idle");
+        const statusText = s.status === "active" ? "启用" : (s.status === "paused" ? "暂停" : "停用");
+        const sourceText = s.source === "cron" ? "定时器" : (s.source === "dsh" ? "班底" : (s.source || "—"));
         const canToggle = s.source === "cron" && s.id;
         const want = s.status === "active" ? "disable" : "enable";
         const label = s.status === "active" ? "停用" : "启用";
@@ -3156,11 +3553,11 @@ async function loadSchedules() {
             + '" style="margin-left:4px">立即</button>'
           : '<span class="empty-inline">—（内置只读）</span>';
         return "<tr>"
-          + "<td>" + esc(s.source) + "</td>"
+          + "<td>" + esc(sourceText) + "</td>"
           + "<td>" + esc(s.title) + "</td>"
-          + '<td class="mono">' + esc(s.expression || "—") + "</td>"
+          + '<td class="mono" title="' + esc(s.expression || "") + '">' + esc(s.expression ? "按计划" : "—") + "</td>"
           + "<td>" + esc(s.timezone || "—") + "</td>"
-          + "<td>" + badge(state, s.status || "—") + "</td>"
+          + "<td>" + badge(state, statusText) + "</td>"
           + '<td class="num">' + esc(shortTime(s.last_run_at)) + "</td>"
           + '<td class="num">' + esc(shortTime(s.next_run_at)) + "</td>"
           + "<td>" + actCell + "</td>"
@@ -4354,9 +4751,10 @@ async function loadMemory() {
   }
   list.innerHTML = items.map(function (item) {
     const kind = item.kind || "fact";
+    const kindLabel = {playbook: "工作流", decision: "决策", fact: "事实", preference: "偏好"}[String(kind).toLowerCase()] || "经验";
     const status = item.status === "candidate" ? "候选" : (item.space_id === "global" ? "全局" : "本库");
     return '<div class="memory-card' + (memorySelected === item.id ? " is-active" : "") + '" data-memory-id="' + esc(item.id) + '">'
-      + '<div class="memory-card__meta"><span class="memory-kind k-' + esc(kind) + '">' + esc(kind) + '</span><span>' + esc(status) + '</span><span>' + esc(item.source || "agent") + '</span></div>'
+      + '<div class="memory-card__meta"><span class="memory-kind k-' + esc(kind) + '">' + esc(kindLabel) + '</span><span>' + esc(status) + '</span><span>班底</span></div>'
       + '<div class="memory-card__title">' + esc(item.title || "—") + '</div>'
       + '<div class="memory-card__body">' + esc(item.body || "") + '</div>'
       + "</div>";
@@ -4383,9 +4781,11 @@ async function selectMemory(entryId) {
   } else if (entry.space_id !== "global") {
     actions.push('<button class="btn btn--ok" data-memory-promote="global" data-memory-id="' + esc(entry.id) + '">晋升全局</button>');
   }
+  const kindLabel = {playbook: "工作流", decision: "决策", fact: "事实", preference: "偏好"}[String(entry.kind || "").toLowerCase()] || "经验";
+  const statusLabel = entry.status === "candidate" ? "候选" : (entry.space_id === "global" ? "全局" : "本库");
   box.innerHTML = '<h2>' + esc(entry.title || "—") + "</h2>"
-    + '<div class="memory-detail__meta"><span class="memory-kind k-' + esc(entry.kind) + '">' + esc(entry.kind) + "</span>"
-    + "<span>" + esc(entry.space_id) + "</span><span>" + esc(entry.status) + "</span><span>" + esc(entry.id) + "</span></div>"
+    + '<div class="memory-detail__meta"><span class="memory-kind k-' + esc(entry.kind) + '">' + esc(kindLabel) + "</span>"
+    + "<span>" + esc(statusLabel) + "</span></div>"
     + '<div class="memory-detail__body">' + esc(entry.body || "") + "</div>"
     + (actions.length ? '<div class="memory-detail__actions">' + actions.join("") + "</div>" : "");
   await loadMemory();
@@ -4462,6 +4862,7 @@ async function refreshCurrent() {
   if (currentTab === "cockpit") {
     await loadCockpit();
     await loadApprovals();
+    await loadBusinessBrief();
     await refreshExecutorSettings();
     renderDispatchExecutors();
     await loadRouting();
