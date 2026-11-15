@@ -116,3 +116,10 @@ cd dsh-cvm; npm test
 - `dsh-cvm` 的 -48% 拐点数据未在本轮复跑，不能当作本次审计结论。
 - code-atlas 在两个副本上的差异是依赖安装状态，不是同一环境对照；未做跨机器验证。
 - 未审计 `dsh-eight-step-gate`、`dsh-review-command`（本地存在但不在本次三包范围）。
+
+## 八、修复回执（2026-11-16）
+
+- P1-1 / P1-2 已修：`dsh-toolbox` 实现 `contains` / `prefixItems` / `propertyNames`；`(a|aa)+` 判 high。提交 `b15cd9c`，全量 `node --test` **66 passed / 0 failed**，已推送 `github.com/qlheric/dsh-toolbox`。
+- P1-3 已修文档：`dsh-budget` 描述改为“预算软护栏，不中断会话（硬熔断未实现）”，提交 `0c7da19`，已推送 `github.com/qlheric/dsh-cvm`。
+- P2-1 code-atlas 扫描内存、P2-2 contract 正则护栏、P2-3 测试依赖 skip 仍未修。
+
