@@ -1870,6 +1870,12 @@ button, input, select, textarea { font-family: var(--font-ui); }
 .flow-next .btn { margin-left: auto; }
 @media (max-width: 820px) { .flow-rail { grid-template-columns: 1fr 1fr; } }
 
+
+.checkline { display:flex; flex-direction:row; align-items:center; gap:8px; color:var(--ink-dim); font-size:13.5px; }
+.checkline input { width:16px; height:16px; accent-color: var(--accent); }
+.task-form label { display:flex; flex-direction:column; gap:6px; margin-bottom:12px; color:var(--ink-dim); font-size:13px; }
+.task-form input:not([type=checkbox]), .task-form textarea, .task-form select { width:100%; padding:9px 10px; border:1px solid var(--rule); background:#fffefa; color:var(--ink); }
+
 </style>
 </head>
 <body>
@@ -3924,19 +3930,34 @@ async function openTaskDrawer(taskId) {
   $("drawer-body").innerHTML = html;
 }
 
+function taskAssigneeOptionsHTML() {
+  return '<option value="">自动派单</option>'
+    + '<option value="agent:cursor-agent|auto">Cursor · 改代码</option>'
+    + '<option value="agent:codex-cli|llmapi@gpt-6.1-sol">Codex · 改代码</option>'
+    + '<option value="agent:claude-code-write|llmapi@claude-opus-5-5">Claude（写）· 改代码</option>'
+    + '<option value="agent:zai|GLM-5.3">Z.AI · 只读评审</option>'
+    + '<option value="agent:minimax-code|MiniMax-M3">MiniMax · 只读分析</option>';
+}
+
+function taskDispatchKind(type) {
+  return {implement: "code", fix: "code", test: "code", review: "review",
+          report: "long", summary: "long", analysis: "long", research: "long",
+          general: "fast"}[type] || "fast";
+}
+
 function openTaskCreate() {
   openDrawer("TASK", "记一条业务",
     '<form id="task-form" class="task-form">'
     + '<label>标题<input id="task-title" maxlength="160" placeholder="一句话说清这单业务" required></label>'
-    + '<label>类型<select id="task-type"><option value="general">一般</option><option value="report">出报表</option><option value="summary">做总结</option><option value="analysis">产品分析</option><option value="research">调研</option><option value="implement">开发</option><option value="test">测试</option><option value="review">评审</option></select></label>' 
-    + '<label>来源<select id="task-source">'
-    + '<option value="feishu">飞书</option><option value="console" selected>控制台</option>'
-    + '<option value="cron">定时</option><option value="github">GitHub</option><option value="manual">手工</option>'
-    + "</select></label>"
+    + '<label>类型<select id="task-type"><option value="general">一般</option><option value="report">出报表</option><option value="summary">做总结</option><option value="analysis">产品分析</option><option value="research">调研</option><option value="implement">开发</option><option value="test">测试</option><option value="review">评审</option></select></label>'
+    + '<label>来源<select id="task-source"><option value="feishu">飞书</option><option value="console" selected>控制台</option><option value="cron">定时</option><option value="github">GitHub</option><option value="manual">手工</option></select></label>'
     + '<label>内容预览<textarea id="task-preview" rows="3" maxlength="240" placeholder="要做什么（只存预览，不存全文）"></textarea></label>'
-    + '<label>依赖任务 ID（可选，逗号分隔；不填 = 并行）<input id="task-depends" placeholder="task_xxx, task_yyy"></label>'
+    + '<label>验收标准（一行一条）<textarea id="task-acceptance" rows="2" placeholder="例如：输出包含 3 个结论；数据必须来自真实文件"></textarea></label>'
+    + '<label>交给谁<select id="task-assignee">' + taskAssigneeOptionsHTML() + "</select></label>"
     + '<label>项目 ID（可选）<input id="task-project" placeholder="project-1"></label>'
-    + '<div class="drawer__actions"><button class="btn btn--ok" type="submit">建任务</button>'
+    + '<label>依赖任务 ID（可选，逗号分隔；不填 = 并行）<input id="task-depends" placeholder="task_xxx, task_yyy"></label>'
+    + '<label class="checkline"><input type="checkbox" id="task-dispatch" checked> 建完直接派单</label>'
+    + '<div class="drawer__actions"><button class="btn btn--ok" type="submit">建单并派单</button>'
     + '<button class="btn" type="button" id="task-cancel">取消</button></div>'
     + "</form>");
   $("task-cancel").addEventListener("click", closeDrawer);
@@ -3944,17 +3965,47 @@ function openTaskCreate() {
     event.preventDefault();
     const title = $("task-title").value.trim();
     if (!title) { alert("标题不能为空。"); return; }
+    const preview = $("task-preview").value.trim();
+    const acceptance = $("task-acceptance").value.split("\n").map(function (s) { return s.trim(); }).filter(Boolean);
+    const type = $("task-type").value;
+    const assignee = $("task-assignee").value;
+    const submit = event.target.querySelector("button[type=submit]");
+    submit.disabled = true;
     const res = await postJSON("/api/tasks", {
       title: title,
-      task_type: $("task-type") ? $("task-type").value : "general",
+      task_type: type,
       source: $("task-source").value,
-      prompt_preview: $("task-preview").value.trim(),
-      depends_on: $("task-depends").value.split(",").map(s => s.trim()).filter(Boolean),
+      prompt_preview: preview,
+      acceptance: acceptance,
+      agent: assignee,
+      depends_on: $("task-depends").value.split(",").map(function (s) { return s.trim(); }).filter(Boolean),
       project_id: $("task-project").value.trim(),
     });
-    if (!res.ok) { alert("没建成：" + errText(res)); return; }
+    if (!res.ok) { submit.disabled = false; alert("没建成：" + errText(res)); return; }
+    const task = res.payload.task || {};
+    const shouldDispatch = $("task-dispatch") && $("task-dispatch").checked;
+    if (!shouldDispatch) {
+      submit.disabled = false;
+      closeDrawer();
+      await loadBoard();
+      alert("已建单：" + (task.id || "") + "。需要时在看板里派单。");
+      return;
+    }
+    const prompt = [title, preview, acceptance.length ? "验收标准：\n" + acceptance.map(function (s) { return "- " + s; }).join("\n") : ""].filter(Boolean).join("\n\n");
+    const dispatch = await postJSON("/api/dispatch", {
+      prompt: prompt,
+      task_id: task.id || "",
+      executor: assignee || undefined,
+      kind: taskDispatchKind(type),
+    });
+    submit.disabled = false;
     closeDrawer();
     await loadBoard();
+    if (!dispatch.ok) {
+      alert("任务已建好（" + (task.id || "") + "），但派单失败：" + errText(dispatch) + "\n任务仍在看板，可再次派单。");
+      return;
+    }
+    alert("已建单并派单：" + (task.id || "") + " → " + (dispatch.payload.executor || "自动路由"));
   });
 }
 
