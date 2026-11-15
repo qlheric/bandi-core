@@ -218,6 +218,10 @@ def build_board(
     for card in cards:
         counts[card["lane"]] = counts.get(card["lane"], 0) + 1
 
+    task_counts = {lane["id"]: 0 for lane in LANES}
+    for card in task_cards:
+        task_counts[card["lane"]] = task_counts.get(card["lane"], 0) + 1
+
     return {
         "lanes": [
             {**lane, "count": counts.get(lane["id"], 0)}
@@ -225,6 +229,8 @@ def build_board(
         ],
         "cards": cards,
         "counts": counts,
+        "task_counts": task_counts,
+        "task_total": len(task_cards),
         "errors": list(errors),
     }
 

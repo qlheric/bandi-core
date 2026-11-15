@@ -51,3 +51,18 @@ def test_board_prefers_task_over_bare_run() -> None:
     assert "task:t1" in ids
     assert "run:r2" not in ids
     assert out["counts"]["doing"] == 1
+
+
+def test_task_counts_exclude_run_cards() -> None:
+    tasks = [
+        {"id": "t1", "status": "doing", "title": "飞书周报", "source": "feishu"},
+        {"id": "t2", "status": "done", "title": "已完成", "source": "feishu"},
+    ]
+    runs = [{"run_id": "r1", "status": "running", "ts": "2026-11-14T02:00:00"}]
+    jobs = [{"job_id": "j1", "status": "queued", "executor": "worker:headless", "prompt_preview": "排队活"}]
+    out = board.build_board(jobs=jobs, runs=runs, tasks=tasks)
+    assert out["task_total"] == 2
+    assert out["task_counts"]["doing"] == 1
+    assert out["task_counts"]["done"] == 1
+    assert out["task_counts"]["todo"] == 0
+    assert sum(out["counts"].values()) == 4
