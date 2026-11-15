@@ -149,6 +149,7 @@ import json
 import logging
 import os
 import threading
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -582,7 +583,7 @@ class Gateway:
         result = result if isinstance(result, Mapping) else {}
         run_id = str(result.get("run_id") or "")
         summary = str(dispatch.get("summary") or dispatch.get("prompt") or "").strip()
-        self._record_task(
+        feishu_task_id = self._record_task(
             "created",
             {
                 "event_id": msg.event_id,
@@ -658,6 +659,10 @@ class Gateway:
             report_rel, report_abs = self._write_report_artifact(
                 run_id, str(worker_map.get("text") or "")
             )
+            if report_abs is None:
+                report_rel, report_abs = self._find_report_path(
+                    str(worker_map.get("text") or "")
+                )
             result_card = self._build_result_card(
                 run_id, worker_map, tokens=tokens, duration_s=duration_s,
                 report_path=report_rel,
@@ -672,6 +677,7 @@ class Gateway:
                 "event",
                 {
                     "run_id": run_id,
+                    "task_id": feishu_task_id,
                     "type": (
                         "failed"
                         if (worker_map.get("success") is False or worker_map.get("ok") is False)
@@ -862,6 +868,26 @@ class Gateway:
             return path.relative_to(root).as_posix(), path
         except OSError as exc:
             LOGGER.warning("写回报文件失败：%s", exc)
+            return "", None
+
+    def _find_report_path(self, text: str) -> tuple[str, Path | None]:
+        """M1 自己在回答里写了 docs/reports/xxx.md ⇒ 认领并发送。"""
+        match = re.search(r"docs/reports/[A-Za-z0-9._\-\u4e00-\u9fff]+\.md", text or "")
+        if not match:
+            return "", None
+        try:
+            root = Path(self._config.data_dir).resolve()
+            for candidate in [root, *root.parents]:
+                if (candidate / ".git").is_dir():
+                    root = candidate
+                    break
+            path = (root / match.group(0)).resolve()
+            reports = (root / "docs" / "reports").resolve()
+            path.relative_to(reports)
+            if not path.is_file():
+                return "", None
+            return path.relative_to(root).as_posix(), path
+        except (OSError, ValueError):
             return "", None
 
     def _safe_send_file(self, chat_id: str, path: Path | None) -> bool:

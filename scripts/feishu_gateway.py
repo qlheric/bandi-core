@@ -526,9 +526,12 @@ def _build_gateway(
                 return made["task"]["id"]
             if action == "event":
                 run_id = str(payload.get("run_id") or "")
-                if not run_id:
+                task_id = str(payload.get("task_id") or "")
+                if not run_id and not task_id:
                     return None
-                task = tasks_mod.find_task_by_run(data_dir, run_id)
+                task = tasks_mod.get_task(data_dir, task_id) if task_id else None
+                if task is None:
+                    task = tasks_mod.find_task_by_run(data_dir, run_id)
                 if task is None:
                     return None
                 tasks_mod.append_event(
