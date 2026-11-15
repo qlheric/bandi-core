@@ -442,6 +442,32 @@ def _build_gateway(
             on_dispatched=on_dispatched,
         )
 
+    def _runner_with_retry(
+        dispatch: dict,
+        event_id: str,
+        *,
+        on_dispatched: Any = None,
+    ) -> dict:
+        """受控重试一次：worker 失败（含 tool_error）才重试；审批不动。
+
+        只重试一次，且第二次不再发接单卡，避免老板看到两张接单卡。
+        """
+        result = _runner(dispatch, event_id, on_dispatched=on_dispatched)
+        worker = result.get("worker") if isinstance(result, dict) else None
+        if not isinstance(worker, dict):
+            return result
+        if worker.get("success") is not False and worker.get("ok") is not False:
+            return result
+        retry_event = f"{event_id}:retry1"
+        log.warning(
+            "worker 失败，自动重试一次：run=%s reason=%s",
+            str(result.get("run_id") or ""), worker.get("reason_kind") or "",
+        )
+        retried = _runner(dispatch, retry_event, on_dispatched=None)
+        if isinstance(retried, dict) and isinstance(retried.get("worker"), dict):
+            return retried
+        return result
+
     def _prompt_for_item(item_id: str) -> str:
         """从**双库**里取这个事项的正文（审批放行后要交给 worker 的 prompt）。
 
@@ -571,7 +597,7 @@ def _build_gateway(
     )
     return Gateway(
         api,
-        runner=_runner,
+        runner=_runner_with_retry,
         resolver=_resolver,
         resolver_with_run_id=_resolver_with_run_id,
         config=gateway_config,

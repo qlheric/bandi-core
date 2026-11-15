@@ -3955,6 +3955,7 @@ async function openTaskDrawer(taskId) {
   }
   if (["blocked", "rejected", "dead_letter", "failed"].includes(task.status)) {
     quick.push('<button class="btn" data-task-action="retry">重试</button>');
+    quick.push('<button class="btn" data-task-action="local">换本地 Agent</button>');
   }
   if (quick.length) {
     html += '<div class="drawer__section drawer__decision"><h3>决策</h3><div class="drawer__actions">'
@@ -4086,6 +4087,27 @@ async function taskRejectAction(taskId) {
     type: "rejected", actor: "业务负责人", note: reason.trim(),
   });
   if (!res.ok) { alert("打回没记上：" + errText(res)); return; }
+  await loadBoard();
+  await openTaskDrawer(taskId);
+}
+
+async function taskLocalRetryAction(taskId) {
+  if (!window.confirm("改用本地 Cursor 执行同一任务（只读优先），确定？")) { return; }
+  const res = await getJSON("/api/tasks/" + encodeURIComponent(taskId));
+  if (!res.ok || !res.payload) { alert("取不到任务：" + errText(res)); return; }
+  const task = res.payload;
+  const acceptance = (task.acceptance || []).map(String).filter(Boolean);
+  const prompt = [task.title || "重试任务", task.prompt_preview || "",
+    acceptance.length ? "验收标准：\n" + acceptance.map(function (s) { return "- " + s; }).join("\n") : "",
+    "只读优先，不要修改仓库文件。"]
+    .filter(Boolean).join("\n\n");
+  const out = await postJSON("/api/dispatch", {
+    prompt: prompt,
+    task_id: taskId,
+    executor: "agent:cursor-agent|auto",
+    kind: taskDispatchKind(task.task_type || "general"),
+  });
+  if (!out.ok) { alert("本地派单失败：" + errText(out)); return; }
   await loadBoard();
   await openTaskDrawer(taskId);
 }
@@ -5198,6 +5220,7 @@ $("drawer-body").addEventListener("click", function (event) {
     if (action === "accept") { taskAcceptAction(taskId); return; }
     if (action === "reject") { taskRejectAction(taskId); return; }
     if (action === "retry") { taskRetryAction(taskId); return; }
+    if (action === "local") { taskLocalRetryAction(taskId); return; }
   }
   const btn = event.target.closest("[data-task-event]");
   if (!btn) { return; }

@@ -66,8 +66,31 @@
 - 修复：停掉重复一套，仅保留看门狗链；健康检查 gateway=True。
 - 证据：进程只剩一对 `31712/81412`。
 
+
+## 12. metrics 与看板口径不一致
+
+- 现象：metrics 按任务账，board counts 还混入 run/job 卡。
+- 修复：`/api/board` 新增 `task_counts`/`task_total`，前端徽标改用任务计数；全卡 `counts` 保留。
+- 证据：`tests/unit/test_console_board.py`；线上 `task_total=13`、`metrics.total=13`。
+
+## 13. README 文档漂移
+
+- 修复：状态更新到 2026-11-16，测试 913，飞书与控制台已落地，补控制台启动命令。
+- 证据：`README.md`；提交 `5e9a667`。
+
+## 14. 失败任务没有换本地 Agent 的出口
+
+- 修复：任务详情 blocked/rejected/dead 状态新增「换本地 Agent」，用 Cursor 只读重派。
+- 证据：Playwright 实测按钮渲染；提交待补。
+
+
+## 15. 失败任务没有自动重试
+
+- 修复：网关 runner 层对 worker 失败自动重试一次；只重试一次，审批路径不重试，第二次不发接单卡。
+- 证据：`scripts/feishu_gateway.py` 的 `_runner_with_retry`；全量测试通过。
+
 ## 剩余
 
-- 复杂任务仍没有自动重试/fallback；失败后需人工重试或换本地 Agent。
+- 自动重试只做了一次，且只覆盖 worker 失败；审批/工具权限类失败仍需人工处置。
 - 新飞书任务创建时已自动把同 run 的 M1 占位单打回收口；历史占位单保留在账本，前端去重。
-- 建议下一轮补：失败自动重试一次、真实业务单复盘。
+- 建议下一轮补：真实业务单复盘、自动重试的可观测指标。
