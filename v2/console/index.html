@@ -3907,6 +3907,7 @@ async function openTaskDrawer(taskId) {
       ["run_id", task.run_id || "—"],
       ["父任务", task.parent_id || "—"],
       ["项目", task.project_id || "—"],
+      ["截止", task.due_at ? shortTime(task.due_at) : "未设"],
       ["依赖", (task.depends_on || []).join(", ") || "未记录"],
       ["类型", task.task_type || "—"],
       ["创建", shortTime(task.created_at)],
@@ -3999,6 +4000,7 @@ function openTaskCreate() {
     + '<label>验收标准（一行一条）<textarea id="task-acceptance" rows="2" placeholder="例如：输出包含 3 个结论；数据必须来自真实文件"></textarea></label>'
     + '<label>交给谁<select id="task-assignee">' + taskAssigneeOptionsHTML() + "</select></label>"
     + '<label>项目 ID（可选）<input id="task-project" placeholder="project-1"></label>'
+    + '<label>截止时间（可选）<input type="datetime-local" id="task-due"></label>'
     + '<label>依赖任务 ID（可选，逗号分隔；不填 = 并行）<input id="task-depends" placeholder="task_xxx, task_yyy"></label>'
     + '<label class="checkline"><input type="checkbox" id="task-dispatch" checked> 建完直接派单</label>'
     + '<div class="drawer__actions"><button class="btn btn--ok" type="submit">建单并派单</button>'

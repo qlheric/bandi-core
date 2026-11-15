@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,27 @@ def _read_audit(data_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
         else:
             errors.append(f"audit 第 {number} 行不是对象")
     return items, errors
+
+
+def _overdue(items: list[dict[str, Any]]) -> int:
+    now = datetime.now(timezone.utc)
+    terminal = {"done", "rejected", "dead_letter", "superseded"}
+    count = 0
+    for task in items:
+        if str(task.get("status") or "") in terminal:
+            continue
+        raw = str(task.get("due_at") or "").strip()
+        if not raw:
+            continue
+        try:
+            due = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if due.tzinfo is None:
+            due = due.replace(tzinfo=timezone.utc)
+        if due < now:
+            count += 1
+    return count
 
 
 def compute(data_dir: Path) -> dict[str, Any]:
@@ -94,6 +116,7 @@ def compute(data_dir: Path) -> dict[str, Any]:
         "human_rate": _rate(len(human), total),
         "unverified_done": len(unverified),
         "four_way_conflicts": conflicts,
+        "overdue_tasks": _overdue(items),
         **{k: v for k, v in retry_log.summarize(Path(data_dir)).items() if k != "errors"},
         "errors": errors + list(retry_log.summarize(Path(data_dir)).get("errors") or []),
     }
