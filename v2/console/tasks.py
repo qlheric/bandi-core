@@ -133,6 +133,7 @@ TASK_TYPES = (
     "report", "summary", "analysis", "research",
 )
 _TERMINAL_FOR_DEPENDENCY = frozenset({STATUS_DONE, STATUS_BLOCKED, STATUS_DEAD_LETTER, STATUS_REJECTED})
+_TERMINAL_LOCKED = frozenset({STATUS_DONE, STATUS_REJECTED, STATUS_DEAD_LETTER})
 
 #: A2A v1.0 任务状态（对外导出口径；内部仍用 Bandi 状态）。
 A2A_STATES = {
@@ -309,10 +310,15 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         event_type = str(event.get("type") or "")
         task["events"].append(event)
         task["updated_at"] = str(event.get("at") or task["updated_at"])
-        if event_type in _EVENT_STATUS:
-            task["status"] = _EVENT_STATUS[event_type]
+        next_status = _EVENT_STATUS.get(event_type)
         if event.get("status") in STATUSES:
-            task["status"] = str(event["status"])
+            next_status = str(event["status"])
+        allow_terminal_close = event_type == EVENT_DEAD_LETTER
+        if next_status and (
+            allow_terminal_close
+            or not (task["status"] in _TERMINAL_LOCKED and next_status != task["status"])
+        ):
+            task["status"] = next_status
         if event.get("agent"):
             task["agent"] = str(event["agent"])
         if event.get("run_id"):
