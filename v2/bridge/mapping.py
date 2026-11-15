@@ -370,7 +370,7 @@ def provisional_run_request(
         # 只有 pending 能开新 run；其余状态说明 run 已存在，应去 resume / 查已有 run。
         raise MappingError(f"只有 pending 能开新 run；{status!r} 应走 resume 或读取已有 run")
 
-    return {
+    request = {
         "_provisional": True,
         "idempotency_key": idempotency_key_for(dispatch_id, dedup_key),
         "route_to": dispatch.get("to"),
@@ -379,3 +379,7 @@ def provisional_run_request(
         "m1_run_id": dispatch.get("m1_run_id"),
         "undecided": list(UNDECIDED_MAPPINGS),
     }
+    budget = dispatch.get("budget")
+    if isinstance(budget, Mapping):
+        request["budget"] = dict(budget)
+    return request

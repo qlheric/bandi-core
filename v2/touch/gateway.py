@@ -144,6 +144,8 @@ T17a 加了轮转 ⇒ 旧键被挪进 `.bak` ⇒ **只读当前文件的网关�
 
 from __future__ import annotations
 
+from v2.console import policy as policy_mod
+
 import inspect
 import json
 import logging
@@ -556,6 +558,7 @@ class Gateway:
         self._append_keys(keys)
 
         dispatch = events.message_to_dispatch(msg, to=self._config.default_to)
+        dispatch["budget"] = policy_mod.run_budget()
 
         # 3.5 产品型订单先立项，不替老板预设目录/模型/Agent。
         if _needs_product_intake(msg.text) and not _has_product_spec(msg.text):

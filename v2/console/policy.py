@@ -6,9 +6,25 @@ from typing import Any, Mapping
 DEFAULT_SLA_HOURS = 24
 MAX_TASK_TOKENS = 500_000
 MAX_TASK_COST_USD = 5.0
+MAX_TASK_COST_MICRO_USD = 5_000_000
+MAX_STEPS = 100
+MAX_TOOL_CALLS = 100
+PRICE_SNAPSHOT_ID = "default"
 APPROVAL_RISKS = frozenset({"high"})
 AUTO_ACCEPT_TYPES = frozenset({"test", "report"})
 AUTO_ACCEPT_VERDICTS = frozenset({"PASS"})
+
+
+def run_budget() -> dict[str, Any]:
+    """M1 run 的硬预算：500k tokens / 5 USD / 100 步 / 100 工具调用。"""
+    return {
+        "max_steps": MAX_STEPS,
+        "max_tool_calls": MAX_TOOL_CALLS,
+        "max_tokens": MAX_TASK_TOKENS,
+        "max_cost_usd": MAX_TASK_COST_MICRO_USD,
+        "currency": "USD",
+        "price_snapshot_id": PRICE_SNAPSHOT_ID,
+    }
 
 
 def requires_approval(task: Mapping[str, Any]) -> bool:
