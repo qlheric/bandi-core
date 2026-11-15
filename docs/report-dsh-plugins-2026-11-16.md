@@ -121,5 +121,8 @@ cd dsh-cvm; npm test
 
 - P1-1 / P1-2 已修：`dsh-toolbox` 实现 `contains` / `prefixItems` / `propertyNames`；`(a|aa)+` 判 high。提交 `b15cd9c`，全量 `node --test` **66 passed / 0 failed**，已推送 `github.com/qlheric/dsh-toolbox`。
 - P1-3 已修文档：`dsh-budget` 描述改为“预算软护栏，不中断会话（硬熔断未实现）”，提交 `0c7da19`，已推送 `github.com/qlheric/dsh-cvm`。
-- P2-1 code-atlas 扫描内存、P2-2 contract 正则护栏、P2-3 测试依赖 skip 仍未修。
+- P2-1 已修：code-atlas 增加 `maxTotalBytes`（默认 64MB）总字节预算与 `skippedBytesBudget`，提交 `18321b9`，20 tests pass。
+- P2-2 已修：contract 自定义正则加长度上限与嵌套量词护栏，提交 `eea59fc`，CVM `npm test` exit 0。
+- P2-3 已修：WASM 测试缺依赖时 skip 并提示安装，提交 `18321b9`；无依赖副本实测 4 skipped / 0 failed。
+- 全部 P1/P2 已处理；仅 `dsh-budget` 真硬熔断（若要做）仍属新功能。
 
