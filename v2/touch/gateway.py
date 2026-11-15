@@ -189,6 +189,33 @@ ITEM_CHAT_FILENAME = "feishu-item-chats.json"
 ITEM_CHAT_LIMIT = 200
 
 #: 引导期「已认领」提示文本（**只发一次** —— 每条 bootstrap 消息都发会刷屏）。
+#: 产品型请求的识别词：需要先立项，不直接派单。
+_PRODUCT_VERBS = ("做一个", "制作一个", "开发一个", "搭一个", "建一个", "实现一个")
+_PRODUCT_OBJECTS = ("桌面", "宠物", "应用", "客户端", "工具", "系统", "网站", "产品")
+_PRODUCT_SPEC_KEYS = ("目录", "技术栈", "模型", "Agent", "分工")
+
+
+def _product_intake_text() -> str:
+    return (
+        "收到的是产品型任务，先不派单。请回填五项：\n"
+        "目录=…\n技术栈=…\n模型=…\nAgent=…\n分工=…\n"
+        "可参考默认：目录 G:\\workagent1\\<项目名>；技术栈 Electron/Node；"
+        "模型按任务选；Agent 默认 Cursor；分工=先方案后实现。"
+    )
+
+
+def _needs_product_intake(text: str) -> bool:
+    body = str(text or "")
+    if not body.strip():
+        return False
+    return any(v in body for v in _PRODUCT_VERBS) and any(o in body for o in _PRODUCT_OBJECTS)
+
+
+def _has_product_spec(text: str) -> bool:
+    body = str(text or "")
+    return all((key + "=" in body or key + "：" in body or key + ":" in body) for key in _PRODUCT_SPEC_KEYS)
+
+
 BOOTSTRAP_CLAIM_TEXT = (
     "已认领：这个会话已绑定为老板的指令入口"
     "（后续可用 scripts/feishu_allow.py --confirm 锁死）"
@@ -529,6 +556,15 @@ class Gateway:
         self._append_keys(keys)
 
         dispatch = events.message_to_dispatch(msg, to=self._config.default_to)
+
+        # 3.5 产品型订单先立项，不替老板预设目录/模型/Agent。
+        if _needs_product_intake(msg.text) and not _has_product_spec(msg.text):
+            sent = self._safe_send_text(msg.chat_id, _product_intake_text())
+            return {
+                "status": "needs_intake",
+                "reason": "product_intake_required",
+                "sent": sent,
+            }
 
         # 4. 派单（runner 抛异常 ⇒ 不向飞书抛）
         #
