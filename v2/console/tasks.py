@@ -302,6 +302,7 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 "max_retries": 0,
                 "retries": 0,
                 "risk": "low",
+                "approved": False,
                 "boundary": [],
                 "ack_evidence": "",
                 "artifact_hash": "",
@@ -346,6 +347,8 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 task[key] = list(event[key])
         if isinstance(event.get("result"), dict) and event["result"]:
             task["result"] = dict(event["result"])
+        if event.get("approved") is not None:
+            task["approved"] = bool(event["approved"])
         if event.get("readonly") is not None:
             task["readonly"] = bool(event["readonly"])
         if event.get("evidence"):
@@ -401,6 +404,7 @@ def create_task(
     due_at: str = "",
     max_retries: int = 0,
     risk: str = "low",
+    approved: bool = False,
     boundary: list[str] | None = None,
     idempotency_key: str = "",
     now: str | None = None,
@@ -458,6 +462,7 @@ def create_task(
         "max_retries": int(max_retries or 0),
         "retries": 0,
         "risk": str(risk or "low"),
+        "approved": bool(approved),
         "boundary": list(boundary or []),
         "at": now or _now(),
         "idempotency_key": idempotency_key,
@@ -483,6 +488,7 @@ def _append_event(
     result: Mapping[str, Any] | None = None,
     depends_on: list[str] | None = None,
     retries: int | None = None,
+    approved: bool | None = None,
     idempotency_key: str = "",
     now: str | None = None,
 ) -> dict[str, Any]:
@@ -546,6 +552,7 @@ def _append_event(
         "result": dict(result or {}) if isinstance(result, Mapping) else {},
         "depends_on": list(depends_on or []),
         "retries": event_retries,
+        "approved": approved,
         "at": now or _now(),
         "idempotency_key": idempotency_key,
     }
@@ -750,6 +757,17 @@ def list_tasks(data_dir: Path, *, limit: int = 100) -> tuple[list[dict[str, Any]
     return tasks[: max(1, min(int(limit), 500))], errors
 
 
+def approve_task(
+    data_dir: Path, task_id: str, *, actor: str = "owner", note: str = ""
+) -> dict[str, Any]:
+    """人工批准高风险任务；只记账，不派单。"""
+    return append_event(
+        data_dir, task_id, "answered", actor=actor,
+        note=note or "人工批准执行", approved=True,
+        status=STATUS_HUMAN,
+    )
+
+
 def find_task_by_job(data_dir: Path, job_id: str) -> dict[str, Any] | None:
     """按控制台 job_id 找任务（job 状态回调用）。"""
     wanted = str(job_id or "").strip()
@@ -801,6 +819,7 @@ __all__ = [
     "find_task_by_job",
     "find_task_by_run",
     "get_task",
+    "approve_task",
     "to_a2a",
     "list_children",
     "record_result",

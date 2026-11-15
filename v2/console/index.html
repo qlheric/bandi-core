@@ -3952,6 +3952,9 @@ async function openTaskDrawer(taskId) {
       + "</div>";
   }
   const quick = [];
+  if (task.status === "human" && !task.approved) {
+    quick.push('<button class="btn btn--ok" data-task-action="approve">批准执行</button>');
+  }
   if (["review", "verified"].includes(task.status)) {
     quick.push('<button class="btn btn--ok" data-task-action="accept">验收通过</button>');
   }
@@ -3999,6 +4002,7 @@ function openTaskCreate() {
     '<form id="task-form" class="task-form">'
     + '<label>标题<input id="task-title" maxlength="160" placeholder="一句话说清这单业务" required></label>'
     + '<label>类型<select id="task-type"><option value="general">一般</option><option value="report">出报表</option><option value="summary">做总结</option><option value="analysis">产品分析</option><option value="research">调研</option><option value="implement">开发</option><option value="test">测试</option><option value="review">评审</option></select></label>'
+    + '<label>风险<select id="task-risk"><option value="low">低</option><option value="medium">中</option><option value="high">高（需批准）</option></select></label>' '
     + '<label>来源<select id="task-source"><option value="feishu">飞书</option><option value="console" selected>控制台</option><option value="cron">定时</option><option value="github">GitHub</option><option value="manual">手工</option></select></label>'
     + '<label>内容预览<textarea id="task-preview" rows="3" maxlength="240" placeholder="要做什么（只存预览，不存全文）"></textarea></label>'
     + '<label>验收标准（一行一条）<textarea id="task-acceptance" rows="2" placeholder="例如：输出包含 3 个结论；数据必须来自真实文件"></textarea></label>'
@@ -4055,6 +4059,7 @@ function openTaskCreate() {
     const res = await postJSON("/api/tasks", {
       title: title,
       task_type: type,
+      risk: $("task-risk") ? $("task-risk").value : "low",
       source: $("task-source").value,
       prompt_preview: preview,
       acceptance: acceptance,
@@ -4103,6 +4108,13 @@ async function editTaskDependencies(taskId) {
   if (!out.ok) { alert("依赖没改成：" + errText(out)); return; }
   await loadBoard();
   await openTaskDrawer(taskId);
+}
+
+async function taskApproveAction(taskId) {
+  const res = await postJSON("/api/tasks/" + encodeURIComponent(taskId) + "/approve", {actor: "业务负责人"});
+  if (!res.ok) { alert("批准失败：" + errText(res)); return; }
+  await loadBoard();
+  await taskRetryAction(taskId);
 }
 
 async function taskAcceptAction(taskId) {
@@ -5254,6 +5266,7 @@ $("drawer-body").addEventListener("click", function (event) {
   const taskId = $("drawer-title").textContent;
   if (actionBtn) {
     const action = actionBtn.getAttribute("data-task-action");
+    if (action === "approve") { taskApproveAction(taskId); return; }
     if (action === "accept") { taskAcceptAction(taskId); return; }
     if (action === "reject") { taskRejectAction(taskId); return; }
     if (action === "retry") { taskRetryAction(taskId); return; }

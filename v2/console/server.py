@@ -1495,6 +1495,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "events" and method == "POST":
                 self._serve_task_event(urllib.parse.unquote(parts[2]), body)
                 return
+            if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "approve" and method == "POST":
+                self._serve_task_approve(urllib.parse.unquote(parts[2]), body)
+                return
 
             if parts[1:] == ["merge-queue", "merge"] and method == "POST":
                 self._serve_merge_next()
@@ -2510,6 +2513,17 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._finish_write_log(write_log, entry_id, action, started, "error", "task terminal")
                 self._send_coded_error(400, "task_terminal", f"任务已终态，不能再派活：{bound_task.get('status')}")
                 return
+            if policy_mod.requires_approval(bound_task) and not bound_task.get("approved"):
+                tasks_mod.append_event(
+                    Path(self.app.data_dir), bound_task_id, "needs_human",
+                    actor="policy", note="高风险任务，等待人工批准",
+                )
+                self._finish_write_log(write_log, entry_id, action, started, "error", "approval required")
+                self._send_coded_error(
+                    409, "approval_required",
+                    "高风险任务必须先批准执行；任务详情点「批准执行」后再派单。",
+                )
+                return
             if bound_adapter is not None:
                 task_type = str(bound_task.get("task_type") or "general")
                 if task_type in ("implement", "fix", "integrate") and not bound_adapter.write_supported:
@@ -2877,6 +2891,22 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
                                before=None, after={"task_id": task.get("id"), "status": task.get("status")})
         self._send_json(201 if result.get("created") else 200, {**result, "audit_id": entry_id})
+
+    def _serve_task_approve(self, task_id: str, body: Mapping[str, Any]) -> None:
+        """`POST /api/tasks/{id}/approve` —— 人工批准高风险任务。"""
+        try:
+            task = tasks_mod.approve_task(
+                Path(self.app.data_dir), task_id,
+                actor=str(body.get("actor") or "owner"),
+                note=str(body.get("note") or "人工批准执行"),
+            )
+        except tasks_mod.TaskNotFound as exc:
+            self._send_coded_error(404, "not_found", str(exc))
+            return
+        except tasks_mod.TaskError as exc:
+            self._send_coded_error(400, "bad_request", str(exc))
+            return
+        self._send_json(200, {"task": task})
 
     def _serve_task_event(self, task_id: str, body: Mapping[str, Any]) -> None:
         """`POST /api/tasks/{id}/events` —— 追加进度事件（token 闸已过）。"""
