@@ -1876,6 +1876,11 @@ button, input, select, textarea { font-family: var(--font-ui); }
 .task-form label { display:flex; flex-direction:column; gap:6px; margin-bottom:12px; color:var(--ink-dim); font-size:13px; }
 .task-form input:not([type=checkbox]), .task-form textarea, .task-form select { width:100%; padding:9px 10px; border:1px solid var(--rule); background:#fffefa; color:var(--ink); }
 
+
+.drawer__decision { border-left: 3px solid var(--accent); background: var(--accent-soft); padding: 12px 14px; }
+.drawer__decision h3 { color: var(--accent-2); }
+.drawer__hint { color: var(--ink-faint); font-size: 12px; margin-top: 9px; }
+
 </style>
 </head>
 <body>
@@ -3870,7 +3875,7 @@ async function openTaskDrawer(taskId) {
   const task = res.payload;
   const events = task.events || [];
   let html = '<div class="drawer__section"><h3>当前状态</h3>'
-    + badge(BOARD_STATE[task.status] || "idle", task.status || "未知")
+    + badge(BOARD_STATE[task.status] || "idle", bizStatus(task.status))
     + kv([
       ["task_id", task.id || taskId],
       ["标题", task.title || "—"],
@@ -3918,12 +3923,27 @@ async function openTaskDrawer(taskId) {
         ? '<div class="drawer__kv"><b>开放问题</b><span>' + r.context_delta.open_questions.map(esc).join("<br>") + "</span></div>" : "")
       + "</div>";
   }
+  const quick = [];
+  if (["review", "verified"].includes(task.status)) {
+    quick.push('<button class="btn btn--ok" data-task-action="accept">验收通过</button>');
+  }
+  if (["review", "verified", "doing", "human"].includes(task.status)) {
+    quick.push('<button class="btn btn--bad" data-task-action="reject">打回</button>');
+  }
+  if (["blocked", "rejected", "dead_letter", "failed"].includes(task.status)) {
+    quick.push('<button class="btn" data-task-action="retry">重试</button>');
+  }
+  if (quick.length) {
+    html += '<div class="drawer__section drawer__decision"><h3>决策</h3><div class="drawer__actions">'
+      + quick.join("") + "</div>"
+      + '<div class="drawer__hint">验收会写入任务账并标记完成；打回会留下原因；重试会按原类型重新派单。</div></div>';
+  }
   html += '<div class="drawer__section"><h3>推进</h3><div class="drawer__actions">'
     + '<button class="btn" data-task-event="started">开始</button>'
     + '<button class="btn" data-task-event="needs_human">等我拍板</button>'
     + '<button class="btn btn--ok" data-task-event="completed">完成</button>'
     + '<button class="btn" data-task-event="verified">验证通过</button>'
-    + '<button class="btn btn--ok" data-task-event="signed">签署</button>'
+    + '<button class="btn" data-task-event="signed">签署</button>'
     + '<button class="btn" data-task-deps="1">编辑依赖</button>'
     + '<button class="btn btn--bad" data-task-event="failed">失败</button>'
     + "</div></div>";
@@ -4020,6 +4040,49 @@ async function editTaskDependencies(taskId) {
     depends_on: deps,
   });
   if (!out.ok) { alert("依赖没改成：" + errText(out)); return; }
+  await loadBoard();
+  await openTaskDrawer(taskId);
+}
+
+async function taskAcceptAction(taskId) {
+  const actor = window.prompt("验收人 / 验收依据（会写进任务账）", "");
+  if (actor === null) { return; }
+  const res = await postJSON("/api/tasks/" + encodeURIComponent(taskId) + "/events", {
+    type: "signed", actor: actor.trim() || "业务负责人", note: "验收通过",
+  });
+  if (!res.ok) { alert("验收没记上：" + errText(res)); return; }
+  await loadBoard();
+  await openTaskDrawer(taskId);
+}
+
+async function taskRejectAction(taskId) {
+  const reason = window.prompt("打回原因（会写进任务账）", "");
+  if (reason === null) { return; }
+  if (!reason.trim()) { alert("打回要写原因。"); return; }
+  const res = await postJSON("/api/tasks/" + encodeURIComponent(taskId) + "/events", {
+    type: "rejected", actor: "业务负责人", note: reason.trim(),
+  });
+  if (!res.ok) { alert("打回没记上：" + errText(res)); return; }
+  await loadBoard();
+  await openTaskDrawer(taskId);
+}
+
+async function taskRetryAction(taskId) {
+  if (!window.confirm("重试会按原任务类型重新派单，确定？")) { return; }
+  const res = await getJSON("/api/tasks/" + encodeURIComponent(taskId));
+  if (!res.ok || !res.payload) { alert("取不到任务：" + errText(res)); return; }
+  const task = res.payload;
+  const acceptance = (task.acceptance || []).map(String).filter(Boolean);
+  const prompt = [task.title || "重试任务", task.prompt_preview || "",
+    acceptance.length ? "验收标准：\n" + acceptance.map(function (s) { return "- " + s; }).join("\n") : ""]
+    .filter(Boolean).join("\n\n");
+  const out = await postJSON("/api/dispatch", {
+    prompt: prompt,
+    task_id: taskId,
+    executor: task.agent || undefined,
+    kind: taskDispatchKind(task.task_type || "general"),
+  });
+  if (!out.ok) { alert("重试派单失败：" + errText(out)); return; }
   await loadBoard();
   await openTaskDrawer(taskId);
 }
@@ -5105,9 +5168,16 @@ $("drawer-body").addEventListener("click", function (event) {
     editTaskDependencies($("drawer-title").textContent);
     return;
   }
+  const actionBtn = event.target.closest("[data-task-action]");
+  const taskId = $("drawer-title").textContent;
+  if (actionBtn) {
+    const action = actionBtn.getAttribute("data-task-action");
+    if (action === "accept") { taskAcceptAction(taskId); return; }
+    if (action === "reject") { taskRejectAction(taskId); return; }
+    if (action === "retry") { taskRetryAction(taskId); return; }
+  }
   const btn = event.target.closest("[data-task-event]");
   if (!btn) { return; }
-  const taskId = $("drawer-title").textContent;
   taskEvent(taskId, btn.getAttribute("data-task-event"));
 });
 $("board").addEventListener("click", function (event) {
