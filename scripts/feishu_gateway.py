@@ -463,7 +463,10 @@ def _build_gateway(
             "worker 失败，自动重试一次：run=%s reason=%s",
             str(result.get("run_id") or ""), worker.get("reason_kind") or "",
         )
-        retried = _runner(dispatch, retry_event, on_dispatched=None)
+        retry_dispatch = dict(dispatch)
+        retry_dispatch["dedup_key"] = "feishu:" + retry_event
+        retry_dispatch["m1_run_id"] = ""
+        retried = _runner(retry_dispatch, retry_event, on_dispatched=None)
         retry_worker = retried.get("worker") if isinstance(retried, dict) else None
         retry_ok = isinstance(retry_worker, dict) and retry_worker.get("success") is not False
         try:
