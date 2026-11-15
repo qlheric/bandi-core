@@ -672,7 +672,11 @@ class Gateway:
                 "event",
                 {
                     "run_id": run_id,
-                    "type": "failed" if worker_map.get("ok") is False else "completed",
+                    "type": (
+                        "failed"
+                        if (worker_map.get("success") is False or worker_map.get("ok") is False)
+                        else "completed"
+                    ),
                     "note": "飞书结果卡",
                 },
             )
