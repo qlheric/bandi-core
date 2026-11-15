@@ -515,15 +515,34 @@ def _build_gateway(
         data_dir = Path(config.data_dir)
         try:
             if action == "created":
+                run_id = str(payload.get("run_id") or "")
+                existing = (
+                    tasks_mod.find_task_by_run(data_dir, run_id, preferred_source="")
+                    if run_id else None
+                )
                 made = tasks_mod.create_task(
                     data_dir,
                     title=str(payload.get("title") or "飞书任务"),
                     source="feishu",
                     prompt_preview=str(payload.get("prompt_preview") or ""),
-                    run_id=str(payload.get("run_id") or ""),
+                    run_id=run_id,
                     idempotency_key="feishu:" + str(payload.get("event_id") or ""),
                 )
-                return made["task"]["id"]
+                made_id = made["task"]["id"]
+                if (
+                    existing
+                    and existing.get("id") != made_id
+                    and str(existing.get("source") or "") == "m1"
+                ):
+                    try:
+                        tasks_mod.append_event(
+                            data_dir, str(existing["id"]), "rejected",
+                            actor="gateway",
+                            note=f"同一 run 已由飞书任务 {made_id} 接管，占位单关闭",
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 占位单收口失败不拖垮任务
+                        log.warning("占位任务收口失败：%s", exc)
+                return made_id
             if action == "event":
                 run_id = str(payload.get("run_id") or "")
                 task_id = str(payload.get("task_id") or "")
