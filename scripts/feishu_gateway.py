@@ -464,6 +464,19 @@ def _build_gateway(
             str(result.get("run_id") or ""), worker.get("reason_kind") or "",
         )
         retried = _runner(dispatch, retry_event, on_dispatched=None)
+        retry_worker = retried.get("worker") if isinstance(retried, dict) else None
+        retry_ok = isinstance(retry_worker, dict) and retry_worker.get("success") is not False
+        try:
+            from v2.touch.retry_log import append_retry
+            append_retry(
+                Path(config.data_dir),
+                run_id=str(result.get("run_id") or ""),
+                reason=str(worker.get("reason_kind") or "tool_error"),
+                success=retry_ok,
+                retry_run_id=str(retried.get("run_id") or "") if isinstance(retried, dict) else "",
+            )
+        except Exception as exc:  # noqa: BLE001 - 观测账不许拖垮重试
+            log.warning("重试观测写入失败：%s", exc)
         if isinstance(retried, dict) and isinstance(retried.get("worker"), dict):
             return retried
         return result

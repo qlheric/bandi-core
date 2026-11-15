@@ -87,7 +87,7 @@
 ## 15. 失败任务没有自动重试
 
 - 修复：网关 runner 层对 worker 失败自动重试一次；只重试一次，审批路径不重试，第二次不发接单卡。
-- 证据：`scripts/feishu_gateway.py` 的 `_runner_with_retry`；全量测试通过。
+- 证据：`scripts/feishu_gateway.py` 的 `_runner_with_retry`；`retry-events.jsonl` 观测账；metrics 暴露 `retry_attempts/retry_succeeded/retry_rate`。
 
 
 ## 16. 历史 superseded 任务物理归档

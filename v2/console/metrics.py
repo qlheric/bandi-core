@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from v2.console import tasks as tasks_mod
+from v2.touch import retry_log
 
 
 def _rate(value: int, total: int) -> float:
@@ -93,7 +94,8 @@ def compute(data_dir: Path) -> dict[str, Any]:
         "human_rate": _rate(len(human), total),
         "unverified_done": len(unverified),
         "four_way_conflicts": conflicts,
-        "errors": errors,
+        **{k: v for k, v in retry_log.summarize(Path(data_dir)).items() if k != "errors"},
+        "errors": errors + list(retry_log.summarize(Path(data_dir)).get("errors") or []),
     }
 
 
