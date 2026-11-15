@@ -1676,7 +1676,7 @@ button, input, select, textarea { font-family: var(--font-ui); }
 .brief-stamp span { font-size: 12px; letter-spacing: .12em; color: var(--accent); }
 .brief-stamp b { font: 700 38px/1.1 var(--font-mono); color: var(--accent-2); }
 .brief-stamp small { color: var(--ink-faint); font-size: 11.5px; }
-.brief-kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.brief-kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
 .brief-kpi { background: var(--panel); border: 1px solid var(--rule); border-top: 3px solid var(--ink); padding: 13px 15px; }
 .brief-kpi[data-s="bad"] { border-top-color: var(--bad); }
 .brief-kpi[data-s="warn"] { border-top-color: var(--warn); }
@@ -2929,19 +2929,23 @@ async function loadBusinessBrief() {
     const now = new Date();
     dateEl.textContent = now.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", weekday: "short" });
   }
-  const [boardRes, agentsRes] = await Promise.all([
+  const [boardRes, agentsRes, metricsRes] = await Promise.all([
     getJSON("/api/board"),
-    getJSON("/api/agents")
+    getJSON("/api/agents"),
+    getJSON("/api/metrics")
   ]);
   const board = (boardRes.ok && boardRes.payload) ? boardRes.payload : {};
   const cards = dedupeBoardCards((board.cards || []).filter(function (c) { return c.kind !== "run"; }));
   const counts = {};
   cards.forEach(function (c) { counts[c.lane] = (counts[c.lane] || 0) + 1; });
+  const metrics = (metricsRes.ok && metricsRes.payload) ? metricsRes.payload : {};
+  const overdue = Number(metrics.overdue_tasks || 0);
   const kpis = [
     { k: "等你拍板", v: counts.human || 0, s: (counts.human ? "warn" : "ok"), sub: "需要你确认" },
     { k: "推进中", v: counts.doing || 0, s: "ok", sub: "团队正在做" },
     { k: "待验收", v: counts.review || 0, s: "warn", sub: "等你或独立评审" },
-    { k: "需处理", v: (counts.blocked || 0) + (counts.dead || 0), s: ((counts.blocked || 0) + (counts.dead || 0) ? "bad" : "ok"), sub: "失败 / 死信" }
+    { k: "需处理", v: (counts.blocked || 0) + (counts.dead || 0), s: ((counts.blocked || 0) + (counts.dead || 0) ? "bad" : "ok"), sub: "失败 / 死信" },
+    { k: "已超时", v: overdue, s: (overdue ? "bad" : "ok"), sub: "过截止时间" }
   ];
   const box = $("brief-kpis");
   if (box) {
