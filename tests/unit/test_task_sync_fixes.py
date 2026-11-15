@@ -54,3 +54,14 @@ def test_find_report_path_from_m1_text(tmp_path: Path) -> None:
     rel, path = gateway._find_report_path("已归档到 `docs/reports/bandi-full.md`")
     assert rel == "docs/reports/bandi-full.md"
     assert path is not None and path.is_file()
+
+
+def test_superseded_closes_done_placeholder(tmp_path: Path) -> None:
+    task_id = _make(tmp_path, "占位单", "m1", "run_dup")
+    tasks_mod.append_event(tmp_path, task_id, "completed")
+    tasks_mod.append_event(
+        tmp_path, task_id, "superseded", actor="repair", note="飞书任务接管"
+    )
+    task = tasks_mod.get_task(tmp_path, task_id)
+    assert task is not None
+    assert task["status"] == "superseded"

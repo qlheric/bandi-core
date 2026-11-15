@@ -176,7 +176,7 @@ def build_board(
     errors: Iterable[str] = (),
 ) -> dict[str, Any]:
     """聚合四路来源 ⇒ `{lanes, cards, counts, errors}`（**只读、不编**）。"""
-    task_cards = [_task_card(task) for task in tasks]
+    task_cards = [_task_card(task) for task in tasks if str(task.get('status') or '') != 'superseded']
     task_run_ids = {card["run_id"] for card in task_cards if card.get("run_id")}
     task_job_ids = {card["job_id"] for card in task_cards if card.get("job_id")}
     run_cards: list[dict[str, Any]] = []

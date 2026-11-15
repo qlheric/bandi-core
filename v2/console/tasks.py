@@ -56,11 +56,13 @@ STATUS_DEAD_LETTER = "dead_letter"
 STATUS_AUTH_REQUIRED = "auth_required"
 STATUS_REJECTED = "rejected"
 STATUS_WAITING_DEPENDENCY = "waiting_dependency"
+STATUS_SUPERSEDED = "superseded"
 
 STATUSES = (
     STATUS_TODO, STATUS_DOING, STATUS_HUMAN, STATUS_REVIEW,
     STATUS_VERIFIED, STATUS_DONE, STATUS_BLOCKED, STATUS_DEAD_LETTER,
     STATUS_AUTH_REQUIRED, STATUS_REJECTED, STATUS_WAITING_DEPENDENCY,
+    STATUS_SUPERSEDED,
 )
 
 EVENT_CREATED = "created"
@@ -83,6 +85,7 @@ EVENT_DEPENDENCY_WAIT = "dependency_wait"
 EVENT_DEPENDENCY_READY = "dependency_ready"
 EVENT_RESULT = "result"
 EVENT_DEPENDENCIES_CHANGED = "dependencies_changed"
+EVENT_SUPERSEDED = "superseded"
 
 EVENT_TYPES = (
     EVENT_CREATED,
@@ -105,6 +108,7 @@ EVENT_TYPES = (
     EVENT_DEPENDENCY_READY,
     EVENT_RESULT,
     EVENT_DEPENDENCIES_CHANGED,
+    EVENT_SUPERSEDED,
 )
 
 _EVENT_STATUS = {
@@ -125,6 +129,7 @@ _EVENT_STATUS = {
     EVENT_DEPENDENCY_WAIT: STATUS_WAITING_DEPENDENCY,
     EVENT_DEPENDENCY_READY: STATUS_DOING,
     EVENT_RESULT: STATUS_REVIEW,
+    EVENT_SUPERSEDED: STATUS_SUPERSEDED,
 }
 
 SOURCES = ("feishu", "console", "cron", "github", "manual", "m1")
@@ -132,8 +137,8 @@ TASK_TYPES = (
     "general", "implement", "test", "fix", "review", "design", "integrate",
     "report", "summary", "analysis", "research",
 )
-_TERMINAL_FOR_DEPENDENCY = frozenset({STATUS_DONE, STATUS_BLOCKED, STATUS_DEAD_LETTER, STATUS_REJECTED})
-_TERMINAL_LOCKED = frozenset({STATUS_DONE, STATUS_REJECTED, STATUS_DEAD_LETTER})
+_TERMINAL_FOR_DEPENDENCY = frozenset({STATUS_DONE, STATUS_BLOCKED, STATUS_DEAD_LETTER, STATUS_REJECTED, STATUS_SUPERSEDED})
+_TERMINAL_LOCKED = frozenset({STATUS_DONE, STATUS_REJECTED, STATUS_DEAD_LETTER, STATUS_SUPERSEDED})
 
 #: A2A v1.0 任务状态（对外导出口径；内部仍用 Bandi 状态）。
 A2A_STATES = {
@@ -148,6 +153,7 @@ A2A_STATES = {
     STATUS_DEAD_LETTER: "FAILED",
     STATUS_REJECTED: "REJECTED",
     STATUS_WAITING_DEPENDENCY: "WORKING",
+    STATUS_SUPERSEDED: "COMPLETED",
 }
 
 
@@ -313,7 +319,7 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         next_status = _EVENT_STATUS.get(event_type)
         if event.get("status") in STATUSES:
             next_status = str(event["status"])
-        allow_terminal_close = event_type == EVENT_DEAD_LETTER
+        allow_terminal_close = event_type in (EVENT_DEAD_LETTER, EVENT_SUPERSEDED)
         if next_status and (
             allow_terminal_close
             or not (task["status"] in _TERMINAL_LOCKED and next_status != task["status"])

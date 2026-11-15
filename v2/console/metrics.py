@@ -56,6 +56,7 @@ def compute(data_dir: Path) -> dict[str, Any]:
     try:
         items, task_errors = tasks_mod.list_tasks(Path(data_dir), limit=500)
         errors.extend(task_errors)
+        items = [task for task in items if str(task.get("status") or "") != "superseded"]
     except Exception as exc:  # noqa: BLE001
         return {"errors": [f"读任务账失败：{type(exc).__name__}: {exc}"], "total": 0}
 
