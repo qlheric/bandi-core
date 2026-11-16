@@ -298,6 +298,7 @@ def _run_cli(
     cwd: Path | None,
     timeout_s: float,
     readonly: bool = False,
+    max_turns: int | None = None,
 ) -> AdapterResult:
     started = time.monotonic()
     try:
@@ -309,6 +310,8 @@ def _run_cli(
         argv = [*base, "chat", "-q", prompt, "-Q", "--format", "text"]
         if model:
             argv += ["-m", model]
+        if max_turns is not None and int(max_turns) > 0:
+            argv += ["--max-turns", str(int(max_turns))]
     elif adapter.kind == "opencode":
         argv = [*base, "run", "-m", model or adapter.default_model, prompt]
     elif adapter.kind == "codex":
@@ -369,6 +372,7 @@ def run_agent(
     timeout_s: float = 300.0,
     readonly: bool = False,
     max_cost_usd: float | None = None,
+    max_turns: int | None = None,
 ) -> AdapterResult:
     """按 Agent 卡片跑一条 prompt；readonly 必须由适配器真正支持。"""
     adapter = get_adapter(agent_id)
@@ -412,7 +416,7 @@ def run_agent(
             result = impl.run(prompt, **kwargs)
         result.artifacts = _collect_artifacts(workdir) if result.ok else []
         return result
-    return _run_cli(adapter, prompt, model=model, cwd=workdir, timeout_s=timeout_s, readonly=readonly)
+    return _run_cli(adapter, prompt, model=model, cwd=workdir, timeout_s=timeout_s, readonly=readonly, max_turns=max_turns)
 
 
 __all__ = [

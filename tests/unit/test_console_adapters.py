@@ -1029,3 +1029,26 @@ def test_claude_passes_max_budget_usd(monkeypatch) -> None:
     assert "--max-budget-usd" in cmd
     index = cmd.index("--max-budget-usd")
     assert cmd[index + 1] == "5"
+
+
+def test_hermes_gets_max_turns(monkeypatch) -> None:
+    """Hermes 的 --max-turns 是硬回合上限；适配器必须真的传。"""
+    import types
+    from v2.console import agent_adapters as agents_mod
+
+    captured: dict[str, object] = {}
+
+    def _fake_run(argv, **kwargs):
+        captured["argv"] = list(argv)
+        return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(agents_mod.subprocess, "run", _fake_run)
+    monkeypatch.setattr(agents_mod, "_command_for", lambda adapter: "hermes")
+    adapter = agents_mod.get_adapter("hermes")
+    result = agents_mod._run_cli(
+        adapter, "hi", model="", cwd=None, timeout_s=1, readonly=False, max_turns=100
+    )
+    assert result.ok is True
+    argv = captured["argv"]
+    assert "--max-turns" in argv
+    assert argv[argv.index("--max-turns") + 1] == "100"

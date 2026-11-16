@@ -953,6 +953,7 @@ class ConsoleApp:
                 cwd=Path(workspace) if workspace else Path(self.repo_root),
                 timeout_s=300.0,
                 max_cost_usd=policy_mod.MAX_TASK_COST_USD,
+                max_turns=policy_mod.MAX_STEPS,
             )
             if task_id and traceparent:
                 trace_mod.TraceWriter(Path(self.data_dir)).span(
