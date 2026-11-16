@@ -569,6 +569,18 @@ class Gateway:
                 "sent": sent,
             }
 
+        # 3.6 先把消息写进任务账，再建 run：网关即使退出，任务和原文也还在。
+        feishu_task_id = self._record_task(
+            "created",
+            {
+                "event_id": msg.event_id,
+                "run_id": "",
+                "title": str(dispatch.get("summary") or msg.text)[:160],
+                "prompt_preview": str(msg.text or "")[:240],
+                "source": "feishu",
+            },
+        )
+
         # 4. 派单（runner 抛异常 ⇒ 不向飞书抛）
         #
         # **T11d**：接单卡**前置** —— runner 在**建 run 成功后、跑 worker 之前**
@@ -622,16 +634,7 @@ class Gateway:
         result = result if isinstance(result, Mapping) else {}
         run_id = str(result.get("run_id") or "")
         summary = str(dispatch.get("summary") or dispatch.get("prompt") or "").strip()
-        feishu_task_id = self._record_task(
-            "created",
-            {
-                "event_id": msg.event_id,
-                "run_id": run_id,
-                "title": summary[:160] or "飞书任务",
-                "prompt_preview": summary[:240],
-                "source": "feishu",
-            },
-        )
+        # 任务已在收单时创建；这里不再重复建。
 
         # ── 5. 三支分派（**只发一张卡**）───────────────────────────────
         # ① 命中拦截 ⇒ 发**审批卡**（不发接单卡）；

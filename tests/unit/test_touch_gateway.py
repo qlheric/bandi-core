@@ -1743,8 +1743,11 @@ def test_gateway_records_task_created_and_event(tmp_path: Path) -> None:
     result = gw.handle_message(_msg())
     assert result["status"] == "dispatched"
     assert calls and calls[0][0] == "created"
-    assert calls[0][1]["run_id"] == "run-1"
+    # 收单即落账时 run 还没建出来；run_id 由后续 assigned 事件补
+    assert calls[0][1]["run_id"] == ""
     assert calls[0][1]["source"] == "feishu"
+    assert calls[0][1]["prompt_preview"]
+    assert [a for a, _ in calls].count("created") == 1
     assert any(action == "event" and payload.get("type") == "assigned" for action, payload in calls)
 
 
@@ -1756,3 +1759,21 @@ def test_gateway_recorder_failure_does_not_break_message(tmp_path: Path) -> None
     gw, _api, _runner, _resolver = _make_gateway(tmp_path, task_recorder=boom)
     result = gw.handle_message(_msg())
     assert result["status"] == "dispatched"
+
+
+def test_task_written_before_runner_failure(tmp_path: Path) -> None:
+    """网关/worker 在派单前挂掉，任务与原文仍先落在任务账。"""
+    calls: list[tuple[str, dict]] = []
+
+    def recorder(action: str, payload: dict) -> None:
+        calls.append((action, dict(payload)))
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("worker 崩了")
+
+    gw, _api, _runner, _resolver = _make_gateway(tmp_path, runner=boom, task_recorder=recorder)
+    result = gw.handle_message(_msg())
+    assert result["status"] == "failed"
+    assert calls and calls[0][0] == "created"
+    assert calls[0][1]["event_id"]
+    assert calls[0][1]["prompt_preview"]

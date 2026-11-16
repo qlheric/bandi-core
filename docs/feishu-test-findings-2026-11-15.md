@@ -103,6 +103,16 @@
 - 老板决定：不阻塞主线；Bandi 继续用 Z.AI 直连，ZCode 从模型目录隐藏。
 - 证据：`zai` health=ok；`zcode` degraded；`model_catalog` 不再输出 zcode。
 
+
+
+## 18. 收单即落任务账（2026-11-17）
+
+- 问题：网关收到消息、建了 run，但在 worker 前退出；任务账没有该消息，老板只看到一个没有正文的 M1 占位单。
+- 修复：`Gateway.handle_message` 在产品闸门之后、派单之前先 `_record_task("created", ...)`，写入 event_id / 原文预览 / 标题 / source=feishu；后续 assigned/result 事件复用同一 `feishu_task_id`，不再重复建。
+- 效果：网关再退出，任务仍在看板，可以从任务重试；不再出现“消息丢了、账上只有 run”的隐形丢单。
+- 证据：全量 **932 passed / 4 skipped**；新增回归 `test_task_written_before_runner_failure`。
+- 边界：这是“不丢任务”，不是自动重放；自动重放仍需从任务账取正文重派。
+
 ## 剩余
 
 - 自动重试只做了一次，且只覆盖 worker 失败；审批/工具权限类失败仍需人工处置。
