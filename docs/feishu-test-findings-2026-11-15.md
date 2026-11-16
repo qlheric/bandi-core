@@ -123,6 +123,15 @@
 - 已归档 5 条 superseded 任务/17 条事件到 `var/console/archive/tasks-superseded-20261117-003859.jsonl`。
 - 证据：全量 **935 passed / 4 skipped**；`replay_pending` 回归、inbox 单测通过。
 
+
+
+## 20. 未验收 done 清理（2026-11-17）
+
+- 8 条 `done` 无 `verified_by`：4 条有真实产物，已由 lead 亲验（插件报告、桌面宠物、两份完整报告）；4 条是历史测试/首跑/控制台摘要。
+- 历史测试 4 类（含 5 条任务）标 `superseded` 并物理归档；不冒充业务交付。
+- 归档后 `metrics.total=6`、`unverified_done=0`，归档文件 `var/console/archive/tasks-superseded-20261117-004402.jsonl`。
+- 证据：任务事件时间线 + `GET /api/metrics`。
+
 ## 剩余
 
 - 自动重试只做了一次，且只覆盖 worker 失败；审批/工具权限类失败仍需人工处置。
