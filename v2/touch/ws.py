@@ -57,6 +57,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import threading
+import time
+from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from v2.touch import events
@@ -358,6 +362,27 @@ def build_handler(
     return handler
 
 
+def _start_heartbeat(client: Any, path: Path, interval_s: float = 5.0) -> None:
+    """每 5 秒写一次 ``ws_connected``；只看 SDK 的 ``_conn``，不猜。"""
+    def _loop() -> None:
+        while True:
+            try:
+                payload = {
+                    "ws_connected": getattr(client, "_conn", None) is not None,
+                    "conn_id": str(getattr(client, "_conn_id", "") or ""),
+                    "ts": time.time(),
+                }
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(path.suffix + ".tmp")
+                tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, path)
+            except OSError:
+                pass
+            time.sleep(interval_s)
+
+    threading.Thread(target=_loop, name="feishu-ws-heartbeat", daemon=True).start()
+
+
 def run_long_connection(
     *,
     config: FeishuConfig,
@@ -367,6 +392,7 @@ def run_long_connection(
     on_message: Callable[[dict[str, Any]], None] | None = None,
     on_card_action: Callable[[dict[str, Any]], None] | None = None,
     admit_message: Callable[[events.InboundMessage], bool] | None = None,
+    heartbeat_path: Path | None = None,
 ) -> None:
     """**常驻**：起长连接，收消息直到进程被终止。
 
@@ -403,6 +429,10 @@ def run_long_connection(
         event_handler=handler,
         log_level=sdk_level,
     )
+    # WS 心跳：给控制台健康检查一个“长连接是否真在”的证据。
+    if heartbeat_path is not None:
+        _start_heartbeat(client, Path(heartbeat_path))
+
     # SDK 的 `start()` 内部跑 asyncio 事件循环直到被中断；
     # 断线自愈（重连）由 SDK 的 `auto_reconnect` 负责 ⇒ 本层不自己重试。
     client.start()

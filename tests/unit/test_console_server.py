@@ -3004,3 +3004,34 @@ def test_models_api_groups(serve, monkeypatch) -> None:
         status, raw, payload = fetch(base, "/api/models")
         assert status == 200 and payload["count"] == 1, raw
         assert payload["agents"][0]["groups"][0]["models"][0]["value"].startswith("agent:")
+
+
+def test_gateway_heartbeat_degrades_on_stale_or_disconnected(tmp_path: Path) -> None:
+    """心跳断连/过期 ⇒ 健康不能再报 running=true。"""
+    import json, time
+    data = tmp_path
+    (data / "feishu-heartbeat.json").write_text(
+        json.dumps({"ws_connected": False, "ts": time.time()}), encoding="utf-8"
+    )
+    out = console.gateway_heartbeat_status({"running": True, "detail": "在跑"}, data)
+    assert out["running"] is False
+    assert out["degraded"] is True
+    assert out["ws_connected"] is False
+
+    (data / "feishu-heartbeat.json").write_text(
+        json.dumps({"ws_connected": True, "ts": time.time() - 999}), encoding="utf-8"
+    )
+    out2 = console.gateway_heartbeat_status({"running": True, "detail": "在跑"}, data)
+    assert out2["running"] is False
+    assert out2["ws_connected"] is True
+    assert out2["heartbeat_age_s"] > 30
+
+
+def test_gateway_heartbeat_fresh_keeps_running(tmp_path: Path) -> None:
+    import json, time
+    (tmp_path / "feishu-heartbeat.json").write_text(
+        json.dumps({"ws_connected": True, "ts": time.time(), "conn_id": "c1"}), encoding="utf-8"
+    )
+    out = console.gateway_heartbeat_status({"running": True}, tmp_path)
+    assert out["running"] is True
+    assert out["ws_connected"] is True

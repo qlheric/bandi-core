@@ -1807,3 +1807,27 @@ def test_long_worker_report_uses_effective_data_dir(tmp_path: Path) -> None:
     report = tmp_path / "docs" / "reports"
     assert report.is_dir()
     assert list(report.glob("feishu-*.md"))
+
+
+def test_early_task_gets_run_id_on_dispatch(tmp_path: Path) -> None:
+    """早建任务必须接住 run_id，run_sync 才不会另建 M1 占位单。"""
+    calls: list[tuple[str, dict]] = []
+
+    def recorder(action: str, payload: dict) -> str:
+        calls.append((action, dict(payload)))
+        return "task-early"
+
+    class CallbackRunner:
+        def __call__(self, dispatch, event_id, *, on_dispatched=None):
+            if on_dispatched is not None:
+                on_dispatched({"run_id": "run-bind", "created": True})
+            return {"run_id": "run-bind", "created": True}
+
+    gw, _api, _runner, _resolver = _make_gateway(
+        tmp_path, runner=CallbackRunner(), task_recorder=recorder
+    )
+    result = gw.handle_message(_msg())
+    assert result["status"] == "dispatched"
+    assigned = [p for a, p in calls if a == "event" and p.get("type") == "assigned"]
+    assert assigned and assigned[0]["run_id"] == "run-bind"
+    assert assigned[0]["task_id"]

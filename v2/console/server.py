@@ -641,6 +641,35 @@ def count_pending_approvals(client: Any, data_dir: Path) -> dict[str, Any]:
 # ═══════════════════════════ 应用状态 ═══════════════════════════
 
 
+def gateway_heartbeat_status(gateway: Mapping[str, Any], data_dir: Path, *, max_age_s: float = 30.0) -> dict[str, Any]:
+    """把 WS 心跳合并进 gateway 健康：断连/过期就不再报绿。"""
+    out = dict(gateway or {})
+    path = Path(data_dir) / "feishu-heartbeat.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        out["ws_connected"] = None
+        out["heartbeat_age_s"] = None
+        return out
+    if not isinstance(payload, Mapping):
+        out["ws_connected"] = None
+        out["heartbeat_age_s"] = None
+        return out
+    try:
+        age = max(0.0, time.time() - float(payload.get("ts") or 0))
+    except (TypeError, ValueError):
+        age = 10**9
+    connected = bool(payload.get("ws_connected"))
+    out["ws_connected"] = connected
+    out["heartbeat_age_s"] = round(age, 3)
+    out["conn_id"] = str(payload.get("conn_id") or "")
+    if not connected or age > max_age_s:
+        out["running"] = False
+        out["degraded"] = True
+        out["detail"] = "进程在，但 WS 长连接断开/心跳过期"
+    return out
+
+
 @dataclass
 class ConsoleApp:
     """控制台的应用状态（**依赖都从这里进** ⇒ 单测可注入假对象）。
@@ -1752,6 +1781,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         }
         probes, cached, age_s = self.app.get_probe_cache().get()
         payload.update(probes)
+        payload["gateway"] = gateway_heartbeat_status(
+            payload.get("gateway") or {}, Path(self.app.data_dir)
+        )
         payload["cached"] = bool(cached)
         payload["age_s"] = round(float(age_s), 3)
         self._send_json(200, payload)

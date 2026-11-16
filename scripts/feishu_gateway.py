@@ -901,6 +901,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             gateway=gateway,
             log_level=args.log_level,
             admit_message=_build_admit_hook(config, logger),
+            heartbeat_path=Path(config.data_dir) / "feishu-heartbeat.json",
         )
     except KeyboardInterrupt:
         logger.info("已退出。")
