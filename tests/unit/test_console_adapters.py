@@ -1009,3 +1009,23 @@ def test_run_claude_write_uses_accept_edits(monkeypatch, tmp_path) -> None:
     assert result.ok
     assert captured["cmd"][captured["cmd"].index("--permission-mode") + 1] == "acceptEdits"
     assert '"Write"' in captured["settings"] and '"deny": []' in captured["settings"]
+
+
+def test_claude_passes_max_budget_usd(monkeypatch) -> None:
+    """Claude CLI 原生 --max-budget-usd：5 美元是硬上限，不是提醒。"""
+    captured: dict[str, object] = {}
+
+    def _fake_run(cmd, *, cwd, env, timeout_s):
+        captured["cmd"] = list(cmd)
+        return 0, json.dumps({"result": "ok"}), "", False
+
+    monkeypatch.setattr(adapters_mod, "_run_process", _fake_run)
+    monkeypatch.setattr(
+        adapters_mod, "claude_provider", lambda: {"baseUrl": "https://llmapi.pro", "token": "t"}
+    )
+    result = adapters_mod.run_claude("问题", model="gemini-4-argon", timeout_s=5, max_cost_usd=5)
+    assert result.ok is True, result.error
+    cmd = captured["cmd"]
+    assert "--max-budget-usd" in cmd
+    index = cmd.index("--max-budget-usd")
+    assert cmd[index + 1] == "5"

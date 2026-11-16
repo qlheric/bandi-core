@@ -580,6 +580,7 @@ def run_claude(
     timeout_s: float = TIMEOUT_CLAUDE_S,
     cwd: Path | str | None = None,
     allow_write: bool = False,
+    max_cost_usd: float | None = None,
 ) -> AdapterResult:
     """用 Claude Code CLI 跑一条 prompt（**只分析，不改文件**）。
 
@@ -629,6 +630,11 @@ def run_claude(
         "-p",
         str(prompt),
     ]
+    if max_cost_usd is not None:
+        # Claude CLI 原生硬预算：到额即停，不是提醒。
+        # 放在 -p 之前，避免被当成 prompt 的一部分。
+        at = cmd.index("-p")
+        cmd[at:at] = ["--max-budget-usd", f"{float(max_cost_usd):g}"]
     env = claude_env(provider, model, config_dir=isolated_config)
 
     started = time.monotonic()

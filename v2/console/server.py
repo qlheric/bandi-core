@@ -952,6 +952,7 @@ class ConsoleApp:
                 model=raw_model,
                 cwd=Path(workspace) if workspace else Path(self.repo_root),
                 timeout_s=300.0,
+                max_cost_usd=policy_mod.MAX_TASK_COST_USD,
             )
             if task_id and traceparent:
                 trace_mod.TraceWriter(Path(self.data_dir)).span(
@@ -974,12 +975,18 @@ class ConsoleApp:
         adapter = adapters_mod.make_adapter(kind)
 
         def _worker(prompt: str) -> Any:
-            return adapter.run(
-                prompt,
-                model=model,
-                timeout_s=adapter.timeout_s,
-                cwd=Path(workspace) if workspace else Path(self.repo_root),
-            )
+            kwargs = {
+                "model": model,
+                "timeout_s": adapter.timeout_s,
+                "cwd": Path(workspace) if workspace else Path(self.repo_root),
+            }
+            if kind == "claude":
+                kwargs["max_cost_usd"] = policy_mod.MAX_TASK_COST_USD
+            try:
+                return adapter.run(prompt, **kwargs)
+            except TypeError:
+                kwargs.pop("max_cost_usd", None)
+                return adapter.run(prompt, **kwargs)
 
         return _worker
 

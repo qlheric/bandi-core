@@ -368,6 +368,7 @@ def run_agent(
     cwd: Path | str | None = None,
     timeout_s: float = 300.0,
     readonly: bool = False,
+    max_cost_usd: float | None = None,
 ) -> AdapterResult:
     """按 Agent 卡片跑一条 prompt；readonly 必须由适配器真正支持。"""
     adapter = get_adapter(agent_id)
@@ -396,12 +397,19 @@ def run_agent(
         return result
     if adapter.kind in ("claude", "kimi", "claude-write"):
         impl = executors_adapters.make_adapter(adapter.kind)
-        result = impl.run(
-            prompt,
-            model=model or adapter.default_model,
-            timeout_s=min(float(timeout_s), float(impl.timeout_s)),
-            cwd=workdir,
-        )
+        kwargs = {
+            "model": model or adapter.default_model,
+            "timeout_s": min(float(timeout_s), float(impl.timeout_s)),
+            "cwd": workdir,
+        }
+        if max_cost_usd is not None:
+            kwargs["max_cost_usd"] = float(max_cost_usd)
+        try:
+            result = impl.run(prompt, **kwargs)
+        except TypeError:
+            # 注入的假 runner / 旧实现不吃 max_cost_usd ⇒ 退回原调用，不假装有预算。
+            kwargs.pop("max_cost_usd", None)
+            result = impl.run(prompt, **kwargs)
         result.artifacts = _collect_artifacts(workdir) if result.ok else []
         return result
     return _run_cli(adapter, prompt, model=model, cwd=workdir, timeout_s=timeout_s, readonly=readonly)
