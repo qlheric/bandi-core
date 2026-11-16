@@ -45,3 +45,17 @@ dsh-crew uninstall
 ## 6. 结论
 
 dsh-crew 已可用：3210 hub、3080 前端、Worker job、shared 改动与测试均验证。**默认隔离 job 的 candidate 回流仍是未验证项**；正式接管班底前，先在隔离 profile 用 shared/显式 candidate 跑一条真实任务，并把 Worker 模型改成期望的 Opus。 
+
+
+## 7. 卸载（2026-11-17 07:30）
+
+按“Orca 只做执行/监控看板，班底掌握任务真源”的决定，dsh-crew 不承担班底看板职责，已卸载：
+
+- `dsh-crew desktop detach`：移除桌面 bridge。
+- `dsh-crew uninstall --purge`：移除 3210 profile/payload、Codex/ZCode/Claude 集成、Windows 登录启动、Crew 配置。
+- `npm uninstall -g --prefix C:\Users\38628\AppData\Roaming\npm @ran-sh/dsh-crew`：移除全局 CLI。
+- 停止 3210/3080 进程，删除 `C:\Users\38628\.config\dsh-crew` 残留、用户级 `DEEPSEEK_API_KEY`（本条安装时临时写入）、临时 review 副本。
+- 宿主配置备份仍保留：`G:\DSH-Home\backups\dsh-crew-preinstall-20261117-065941`；Codex/Claude 配置中已无 dsh-crew/ds-worker/ds-reviewer 命中。
+- 当前 3210/3080 无监听，`dsh-crew` 命令不存在。
+
+后续按 A 方案评估 Orca；在未完成装前审查前不安装。
