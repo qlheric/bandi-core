@@ -158,7 +158,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from v2.touch import cards, config as touch_config, events, rotation
+from v2.touch import cards, config as touch_config, events, inbox as inbox_mod, rotation
 
 #: 本模块的日志器（**不打印 secret**，open_id 只打前 8 位）。
 LOGGER = logging.getLogger("v2.touch.gateway")
@@ -457,6 +457,7 @@ class Gateway:
         dedupe_rotate_max_bytes: int | None = None,
         approval_rotate_max_bytes: int | None = None,
         task_recorder: Callable[[str, dict[str, Any]], Any] | None = None,
+        inbox_path: Path | None = None,
     ) -> None:
         self._api = api
         self._runner = runner
@@ -467,6 +468,7 @@ class Gateway:
         self._m1_client = m1_client
         # 任务账回调（可选）：`(action, payload) -> Any`，失败**不阻塞**飞书回复。
         self._task_recorder = task_recorder
+        self._inbox = inbox_mod.Inbox(inbox_path or (config.effective_data_dir / "feishu-inbox.jsonl"))
         # 两个时钟都**可注入** ⇒ 测试不靠真等。
         self._monotonic = monotonic_fn
         self._now = now_fn
@@ -514,6 +516,39 @@ class Gateway:
             return None
 
     def handle_message(self, msg: events.InboundMessage) -> dict[str, Any] | None:
+        """公开入口：正常返回即标 Inbox done；异常/进程退出则留 pending 供重放。"""
+        result: dict[str, Any] | None = None
+        try:
+            result = self._handle_message(msg)
+            return result
+        finally:
+            if result is not None:
+                try:
+                    self._inbox.mark_done(msg.event_id)
+                except OSError as exc:  # noqa: BLE001 - 账本坏不许拖垮回复
+                    LOGGER.warning("inbox 标记 done 失败：%s", exc)
+
+    def replay_pending(self, *, min_age_s: float = inbox_mod.DEFAULT_MIN_AGE_S) -> int:
+        """把超时仍未完成的入站消息重派一次；返回重放条数。"""
+        tries = 0
+        for record in self._inbox.pending(min_age_s=min_age_s):
+            replay = events.InboundMessage(
+                event_id=f"{record.event_id}:replay",
+                message_id=record.message_id,
+                chat_id=record.chat_id,
+                open_id=record.open_id,
+                text=record.text,
+                is_p2p=record.is_p2p,
+            )
+            try:
+                self.handle_message(replay)
+                self._inbox.mark_done(record.event_id)
+                tries += 1
+            except Exception as exc:  # noqa: BLE001 - 重放失败留 pending，下次再试
+                LOGGER.warning("inbox 重放失败 event=%s：%s", record.event_id, exc)
+        return tries
+
+    def _handle_message(self, msg: events.InboundMessage) -> dict[str, Any] | None:
         """处理一条飞书消息 ⇒ 返回结果 dict（`status` 说明发生了什么）。
 
         `status` 的取值：
@@ -568,6 +603,9 @@ class Gateway:
                 "reason": "product_intake_required",
                 "sent": sent,
             }
+
+        # 3.55 全文落 inbox：处理完成才标 done；网关崩了由启动重放兜。
+        self._inbox.record(msg)
 
         # 3.6 先把消息写进任务账，再建 run：网关即使退出，任务和原文也还在。
         feishu_task_id = self._record_task(

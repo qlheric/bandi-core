@@ -787,6 +787,18 @@ def cmd_start(args: argparse.Namespace) -> int:
         approval_max_bytes=approval_max_mb * 1024 * 1024,
     )
 
+    # ── 崩溃重放：启动时把超过阈值的 pending 消息重派一次 ──
+    replay_min_age = float(getattr(args, "replay_min_age", 600.0))
+    if replay_min_age > 0:
+        try:
+            replayed = gateway.replay_pending(min_age_s=replay_min_age)
+            if replayed:
+                logger.warning("inbox 重放：%s 条超时未完成消息已重派", replayed)
+            else:
+                logger.info("inbox 重放：无超时 pending（阈值 %ss）", replay_min_age)
+        except Exception as exc:  # noqa: BLE001 - 重放失败不许阻止网关起
+            logger.warning("inbox 重放失败（网关继续起）：%s", exc)
+
     # ── 启动摘要（**不回显 secret**）──
     from v2.touch.config import describe_config
 
@@ -1020,6 +1032,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=900.0,
         help="worker 单次跑的超时秒数（--worker 时用）—— 缺省 900",
+    )
+    p_start.add_argument(
+        "--replay-min-age",
+        type=float,
+        default=600.0,
+        help="启动时重放超过多少秒仍未完成的入站消息（0=不重放）—— 缺省 600",
     )
     p_start.add_argument(
         "--keep-days",

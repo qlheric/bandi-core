@@ -1777,3 +1777,18 @@ def test_task_written_before_runner_failure(tmp_path: Path) -> None:
     assert calls and calls[0][0] == "created"
     assert calls[0][1]["event_id"]
     assert calls[0][1]["prompt_preview"]
+
+
+def test_replay_pending_message(tmp_path: Path) -> None:
+    """超时未完成的入站消息会被重放一次；done 后不再重放。"""
+    events: list[str] = []
+
+    def runner(dispatch, event_id, **_kwargs):
+        events.append(event_id)
+        return {"status": "ok", "run_id": "run-replay"}
+
+    gw, _api, _runner, _resolver = _make_gateway(tmp_path, runner=runner)
+    gw._inbox.record(_msg(), ts=0.0)
+    assert gw.replay_pending(min_age_s=600) == 1
+    assert events == ["evt-1:replay"]
+    assert gw.replay_pending(min_age_s=600) == 0

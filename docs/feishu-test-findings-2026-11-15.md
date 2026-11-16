@@ -113,6 +113,16 @@
 - 证据：全量 **932 passed / 4 skipped**；新增回归 `test_task_written_before_runner_failure`。
 - 边界：这是“不丢任务”，不是自动重放；自动重放仍需从任务账取正文重派。
 
+
+
+## 19. 入站自动重放 + 控制台看门狗（2026-11-17）
+
+- 入站全文落 `var/feishu-inbox.jsonl`；正常返回才标 done，网关崩溃留下的 pending 由启动扫描重派（默认超过 600 秒）。
+- 重放使用新 event_id（`:replay`），不会命中旧去重键；任务账仍可追溯。
+- 控制台看门狗进仓：`scripts/console_watchdog.cmd` + `scripts/install_console_autostart.ps1`；Startup VBS 指向仓内脚本，日志 10MB 轮转。
+- 已归档 5 条 superseded 任务/17 条事件到 `var/console/archive/tasks-superseded-20261117-003859.jsonl`。
+- 证据：全量 **935 passed / 4 skipped**；`replay_pending` 回归、inbox 单测通过。
+
 ## 剩余
 
 - 自动重试只做了一次，且只覆盖 worker 失败；审批/工具权限类失败仍需人工处置。
