@@ -658,7 +658,7 @@ def _make_worker(
     *,
     credentials: Path | None = None,
     profile: str = "headless",
-    timeout_s: float = 300.0,
+    timeout_s: float = 900.0,
     logger: logging.Logger | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """造 worker（`dsh headless` 真跑）⇒ 返回 `(worker 函数, 摘要信息)`。
@@ -1018,8 +1018,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument(
         "--worker-timeout",
         type=float,
-        default=300.0,
-        help="worker 单次跑的超时秒数（--worker 时用）—— 缺省 300",
+        default=900.0,
+        help="worker 单次跑的超时秒数（--worker 时用）—— 缺省 900",
     )
     p_start.add_argument(
         "--keep-days",
