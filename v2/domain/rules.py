@@ -180,19 +180,20 @@ def cron_never_comes(cron: Cron, *, now: float, timezone: str) -> bool:
     **算不出偏移** ⇒ 此时**不判"永远不会到来"**（只判"cron 格式非法"）。
     理由：宁可少报一条问题，也不误杀一条合法规则；时区可用时该判定会自动生效。
     """
-    from .tz import zone  # 局部导入：避免 import 期就要求时区库
+    from .tz import ZoneUnavailable, zone  # 局部导入：避免 import 期就要求时区库
 
     try:
         tz = zone(timezone)
-    except Exception:
+    except (ZoneUnavailable, ValueError, KeyError):
         return False
 
     import datetime as _dt
 
     moment = _dt.datetime.fromtimestamp(now, tz)
-    start_utc = _dt.datetime(moment.year, moment.month, moment.day, tzinfo=_dt.timezone.utc)
+    # 必须从**本地午夜**起算；把本地日期直接挂 UTC 会整整错开时区偏移。
+    start_local = moment.replace(hour=0, minute=0, second=0, microsecond=0)
     for day_index in range(_CRON_HORIZON_DAYS):
-        date = start_utc + _dt.timedelta(days=day_index)
+        date = start_local + _dt.timedelta(days=day_index)
         if date.month not in cron.months:
             continue
         on_day = date.day in cron.days
@@ -201,12 +202,10 @@ def cron_never_comes(cron: Cron, *, now: float, timezone: str) -> bool:
         if not (on_day and on_weekday if (cron.any_day or cron.any_weekday) else on_day or on_weekday):
             continue
         for hour in sorted(cron.hours):
-            if day_index == 0 and hour < moment.hour:
-                continue
             for minute in sorted(cron.minutes):
-                if day_index == 0 and hour == moment.hour and minute < moment.minute:
-                    continue
-                return False  # 找到一个将来会到来的时刻
+                candidate = date.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                if candidate >= moment:
+                    return False  # 找到一个将来会到来的时刻
     return True
 
 

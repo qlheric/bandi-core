@@ -1210,6 +1210,12 @@ class JobRunner:
                     f"超过 {int(self.timeout_s)} 秒还没结束（按看门狗判超时）。"
                 )
                 job["position"] = 0
+                job["finished_at"] = job.get("finished_at") or now_iso()
+                # 不只在返回值里显示 timeout；补一条终态流水，账上也有 finished_at。
+                try:
+                    self.store.append(job)
+                except OSError:
+                    pass
         return job
 
     def _elapsed_s(self, started_at: Any) -> float | None:

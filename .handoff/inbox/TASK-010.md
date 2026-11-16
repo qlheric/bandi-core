@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 待执行 |
+| 状态 | 已完成（RESULT-010 已落盘） |
 | _Boundary:_ | 只许改：`scripts\delivery_gate.py`、`tests\integration\test_delivery_gate.py`、`.handoff\outbox\RESULT-010.md` |
 | _Depends:_ | T5a 已提交（`a325ce3`，221 测试里 219 绿 2 红） |
 | 依据 | 脑侧实测：提交后 `test_all_pass_subset_exits_zero_and_writes_verdict` 与 `test_same_head_twice_is_idempotent` 变红（不是实现坏，是**用例把真仓当前状态当假设**） |

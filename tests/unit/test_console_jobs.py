@@ -675,6 +675,17 @@ def test_running_job_beyond_watchdog_shows_timeout(tmp_path: Path) -> None:
     assert seen is not None
     assert seen["status"] == jobs_mod.STATUS_TIMEOUT
     assert "超时" in str(seen["error"])
+    assert seen.get("finished_at"), "超时终态必须落 finished_at"
+    rows_after = [
+        json.loads(line)
+        for line in (tmp_path / "console" / "jobs.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert any(
+        row.get("job_id") == job["job_id"] and row.get("status") == jobs_mod.STATUS_TIMEOUT
+        and row.get("finished_at")
+        for row in rows_after
+    )
     gate.set()
 
 

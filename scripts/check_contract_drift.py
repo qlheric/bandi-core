@@ -31,6 +31,17 @@ FREEZE_NAME = "FREEZE.sha256"
 VENDOR_DIRNAME = "vendor"
 
 
+def _force_utf8_stdio() -> None:
+    """Windows 管道默认 GBK；中文 OK/ERROR 必须按 UTF-8 写出。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def sha256_of(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fh:
@@ -128,6 +139,7 @@ def check(root: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _force_utf8_stdio()
     parser = argparse.ArgumentParser(description="vendor/ 契约冻结校验")
     parser.add_argument("--root", default=None, help="仓根目录（默认本文件上一级）")
     parser.add_argument("--write", action="store_true", help="重生成 FREEZE.sha256")

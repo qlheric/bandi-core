@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | 已完成（待脑验收） |
+| 状态 | 已完成（2026-11-17 全量 1372 passed / 4 skipped） |
 | _Boundary:_ | 只许改：`v2/console/server.py`、`v2/console/index.html`、`tests/unit/test_console_server.py`、`docs/requirements-map.json`、模板/标准文档；不许改 M1 / 契约 / DSH/Claude/Kimi 配置 |
 | _Depends:_ | 控制台 Phase 1/2（TASK-053~060）；八步门 0.1.1 |
 | 八步门 | `python scripts/dev_gate.py --scope changed --base HEAD --map docs/requirements-map.json --signoff docs/signoff.json` ⇒ **全绿** |
