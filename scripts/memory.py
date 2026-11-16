@@ -23,6 +23,17 @@ if str(REPO_ROOT) not in sys.path:
 from v2.memory import store as memory  # noqa: E402
 
 
+def _force_utf8_stdio() -> None:
+    """Windows 管道默认按 GBK 编码；中文 JSON 必须强制 UTF-8。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def _store(args: argparse.Namespace) -> memory.MemoryStore:
     data_dir = Path(args.data_dir or os.environ.get("BANDI_DATA_DIR") or REPO_ROOT / "var")
     repo_root = Path(args.repo or os.getcwd()).resolve()
@@ -34,6 +45,7 @@ def _print(value: object) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _force_utf8_stdio()
     parser = argparse.ArgumentParser(prog="memory")
     parser.add_argument("--data-dir", default="")
     parser.add_argument("--repo", default="")

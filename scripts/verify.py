@@ -141,6 +141,29 @@ EVENT_E2E_MAX_SECONDS = 30.0
 
 #: R2 的实现级关键字（只在**代码标识符**里查；注释/docstring 不算）。
 R2_KEYWORDS: tuple[str, ...] = ("idempot", "budget", "audit")
+#: R2 **显式白名单**：路径 -> 允许的标识符 -> 理由。
+#: 只豁免本地任务账去重、控制台/记忆审计、摘要预算，以及给 M1 的预算透传；
+#: run 级 `run_idempotency` / `run_budget` / `run_audit` 不在此列，仍会红。
+R2_ALLOWED: dict[str, dict[str, str]] = {
+    "v2/console/agent_contract.py": {"budget": "预算字段透传，不扣减"},
+    "v2/console/metrics.py": {"_read_audit": "控制台审计只读", "audit": "控制台审计只读", "audit_errors": "审计错误统计"},
+    "v2/console/policy.py": {"run_budget": "生成给 M1 的预算请求"},
+    "v2/console/run_sync.py": {"idempotency_key": "run→task 同步去重，非 run 级幂等"},
+    "v2/console/server.py": {"audit_id": "本地写操作审计", "idempotency_key": "任务/事件本地去重", "list_audit": "审计列表只读", "token_budget": "记忆摘要预算"},
+    "v2/console/tasks.py": {"idempotency_key": "任务账事件去重，非 run 级幂等"},
+    "v2/memory/store.py": {"_audit": "记忆审计", "list_audit": "记忆审计只读", "token_budget": "记忆摘要预算"},
+    "v2/touch/gateway.py": {"run_budget": "预算透传给 M1"},
+}
+
+#: R6 **显式白名单**：本地 CLI / git 子进程没有 DSH 的 turn_end，不能按 Agent 判定口径算。
+R6_ALLOWED: dict[str, str] = {
+    "v2/console/agent_adapters.py": "本地 CLI 适配器无 turn_end；由适配器自身终态负责",
+    "v2/console/merge_queue.py": "git 子进程，不是 Agent 判定",
+    "v2/console/ops.py": "git/运维子进程，不是 Agent 判定",
+    "v2/console/server.py": "git 子进程，不是 Agent 判定",
+    "v2/console/worktrees.py": "git worktree 子进程，不是 Agent 判定",
+}
+
 
 #: R1 里表示「自建 run 状态机」的类名（**确切名字**，不做前缀匹配）。
 R1_STATE_CLASSES: frozenset[str] = frozenset({"RunState", "RunStatus", "RunMachine"})
@@ -293,6 +316,15 @@ def _is_snapshot_read(node: ast.AST) -> bool:
         sl = node.slice
         if isinstance(sl, ast.Constant) and sl.value == "status":
             return True
+    if isinstance(node, ast.IfExp):
+        # `run_status = snapshot.get("status") if cond else None` 仍是只读回传。
+        # 只有一边是快照读取、另一边是 None 才豁免；`else "running"` 仍要红。
+        def _none(expr: ast.AST) -> bool:
+            return isinstance(expr, ast.Constant) and expr.value is None
+        body_read = _is_snapshot_read(node.body)
+        else_read = _is_snapshot_read(node.orelse)
+        if (body_read and _none(node.orelse)) or (else_read and _none(node.body)):
+            return True
     return False
 
 
@@ -372,6 +404,7 @@ def _code_identifiers(text: str) -> list[tuple[int, str]]:
 def check_r2(root: Path) -> CheckResult:
     """R2：幂等 / 预算 / 审计**不许**在 `v2/` 里自己实现（bridge 除外）。"""
     hits: list[str] = []
+    allowed: list[str] = []
     for path in _v2_files(root, include_bridge=False):
         text = _read_text(path)
         if text is None:
@@ -381,13 +414,31 @@ def check_r2(root: Path) -> CheckResult:
             low = name.lower()
             for kw in R2_KEYWORDS:
                 if kw in low:
-                    hits.append(f"{rel}:{lineno} [{kw}]")
+                    reason = R2_ALLOWED.get(rel, {}).get(name)
+                    if reason and name == "run_budget":
+                        # policy.py 只豁免函数定义；gateway.py 只豁免调用透传。
+                        # `run_budget = 1` / `x = run_budget` 仍红。
+                        line = text.splitlines()[lineno - 1] if lineno - 1 < len(text.splitlines()) else ""
+                        if rel.endswith("policy.py"):
+                            if not __import__("re").match(r"\s*(?:async\s+)?def\s+run_budget\b", line):
+                                reason = None
+                        elif rel.endswith("gateway.py"):
+                            if not __import__("re").search(r"run_budget\s*\(", line):
+                                reason = None
+                        else:
+                            reason = None
+                    if reason:
+                        allowed.append(f"{rel}:{lineno} [{name}]（{reason}）")
+                    else:
+                        hits.append(f"{rel}:{lineno} [{name}]")
 
     if hits:
-        return CheckResult(
-            "R2", False, f"发现 {len(hits)} 处实现级关键字：" + "、".join(hits[:20])
-        )
-    return CheckResult("R2", True, "v2/（除 bridge）无自己实现的幂等/预算/审计")
+        detail = f"发现 {len(hits)} 处实现级关键字：" + "、".join(hits[:20])
+        if allowed:
+            detail += f"；另有 {len(allowed)} 处显式白名单（本地账本/透传，非 run 级）"
+        return CheckResult("R2", False, detail)
+    suffix = f"；{len(allowed)} 处本地账本/透传已显式白名单（非 run 级）" if allowed else ""
+    return CheckResult("R2", True, "v2/（除 bridge）无自己实现的 run 级幂等/预算/审计" + suffix)
 
 
 # ────────────────────────────── R6 ──────────────────────────────
@@ -396,6 +447,7 @@ def check_r2(root: Path) -> CheckResult:
 def check_r6(root: Path) -> CheckResult:
     """R6：不许拿 stderr 和 returncode/success 并列判成败（**文件级**）。"""
     hits: list[str] = []
+    allowed: list[str] = []
     for path in _v2_files(root, include_bridge=True):
         text = _read_text(path)
         if text is None:
@@ -403,16 +455,20 @@ def check_r6(root: Path) -> CheckResult:
         if R6_STDERR_TOKEN not in text:
             continue
         if any(tok in text for tok in R6_VERDICT_TOKENS):
-            hits.append(_rel(root, path))
+            rel = _rel(root, path)
+            reason = R6_ALLOWED.get(rel)
+            if reason:
+                allowed.append(f"{rel}（{reason}）")
+            else:
+                hits.append(rel)
 
     if hits:
-        return CheckResult(
-            "R6",
-            False,
-            f"{len(hits)} 个文件同时出现 stderr 与 returncode/success（拿 stderr 判成败）："
-            + "、".join(hits[:20]),
-        )
-    return CheckResult("R6", True, "v2/ 无「stderr + returncode/success」并列判成败的写法")
+        detail = f"{len(hits)} 个文件同时出现 stderr 与 returncode/success（拿 stderr 判成败）：" + "、".join(hits[:20])
+        if allowed:
+            detail += f"；另有 {len(allowed)} 个本地子进程路径显式白名单"
+        return CheckResult("R6", False, detail)
+    suffix = f"；{len(allowed)} 个本地子进程路径已显式白名单（非 Agent turn_end）" if allowed else ""
+    return CheckResult("R6", True, "v2/ 无「stderr + returncode/success」并列判成败的写法" + suffix)
 
 
 # ──────────────────────────── 回执在位 ────────────────────────────

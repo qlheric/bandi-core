@@ -326,6 +326,32 @@ def test_verify_r1_allows_readonly_snapshot_pass_through(tmp_path: Path) -> None
     assert result.ok, result.detail
 
 
+def test_verify_r1_allows_conditional_snapshot_read(tmp_path: Path) -> None:
+    """只读回传包在条件表达式里（另一支 None）仍不算第二个状态机。"""
+    root = make_repo(tmp_path)
+    write(
+        root / "v2" / "approvals.py",
+        "def f(snapshot):\n"
+        "    run_status = snapshot.get('status') if isinstance(snapshot, dict) else None\n"
+        "    return run_status\n",
+    )
+    result = verify.check_r1(root)
+    assert result.ok, result.detail
+
+
+def test_verify_r1_rejects_conditional_state_assignment(tmp_path: Path) -> None:
+    """条件表达式另一支写死状态 ⇒ 仍必须红。"""
+    root = make_repo(tmp_path)
+    write(
+        root / "v2" / "bad.py",
+        "def f(snapshot):\n"
+        "    run_status = snapshot.get('status') if isinstance(snapshot, dict) else 'running'\n"
+        "    return run_status\n",
+    )
+    result = verify.check_r1(root)
+    assert not result.ok, result.detail
+
+
 # ── 8. verify R6 ─────────────────────────────────────────────────────
 
 
@@ -478,6 +504,15 @@ def test_verify_r2_flags_implementation_identifier(tmp_path: Path) -> None:
     result = verify.check_r2(root)
     assert not result.ok, result.detail
     assert "budget" in result.detail
+
+
+def test_verify_r2_allowlist_still_flags_run_budget(tmp_path: Path) -> None:
+    """白名单只放本地账本；run 级预算实现仍必须红。"""
+    root = make_repo(tmp_path)
+    write(root / "v2" / "console" / "policy.py", "run_budget = 1\n")
+    result = verify.check_r2(root)
+    assert not result.ok, result.detail
+    assert "run_budget" in result.detail
 
 
 # ── 13. verify --level policy 的退出码 ───────────────────────────────
