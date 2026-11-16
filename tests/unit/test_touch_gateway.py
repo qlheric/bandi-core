@@ -1792,3 +1792,18 @@ def test_replay_pending_message(tmp_path: Path) -> None:
     assert gw.replay_pending(min_age_s=600) == 1
     assert events == ["evt-1:replay"]
     assert gw.replay_pending(min_age_s=600) == 0
+
+
+def test_long_worker_report_uses_effective_data_dir(tmp_path: Path) -> None:
+    """长回报必须用 effective_data_dir 落文件；不能因 config.data_dir=None 崩掉。"""
+    text = "长报告" * 400
+    runner = FakeRunner(result={
+        "run_id": "run-long",
+        "worker": {"success": True, "reason_kind": "completed", "text": text},
+    })
+    gw, _api, _runner, _resolver = _make_gateway(tmp_path, runner=runner)
+    result = gw.handle_message(_msg())
+    assert result["status"] == "completed"
+    report = tmp_path / "docs" / "reports"
+    assert report.is_dir()
+    assert list(report.glob("feishu-*.md"))

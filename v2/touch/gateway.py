@@ -649,6 +649,17 @@ class Gateway:
             ack_state["sent"] = self._safe_send_card(msg.chat_id, card)
             if ack_state["sent"]:
                 LOGGER.info("已发接单卡：run=%s", payload.get("run_id") or "")
+            # run 建好后把 run_id 写回早建任务，run_sync 才不会另建 M1 占位单。
+            if feishu_task_id:
+                self._record_task(
+                    "event",
+                    {
+                        "task_id": feishu_task_id,
+                        "run_id": str(payload.get("run_id") or ""),
+                        "type": "assigned",
+                        "note": "run 已创建，飞书任务接管",
+                    },
+                )
 
         try:
             if self._runner_takes_on_dispatched:
@@ -924,12 +935,17 @@ class Gateway:
 
     # ── 内部：结果卡（T11c / T13-3c）────────────────────────────────────
 
+    def _report_root(self) -> Path:
+        """回报文件根：优先显式 data_dir，其次 effective_data_dir（兼容测试替身）。"""
+        raw = getattr(self._config, "data_dir", None)
+        return Path(raw) if raw is not None else Path(self.data_dir)
+
     def _write_report_artifact(self, run_id: str, text: str) -> tuple[str, Path | None]:
         """长回报落成 docs/reports/*.md，返回 (相对路径, 绝对路径)。"""
         if len(text) < 800:
             return "", None
         try:
-            root = Path(self._config.data_dir).resolve()
+            root = self._report_root().resolve()
             for candidate in [root, *root.parents]:
                 if (candidate / ".git").is_dir():
                     root = candidate
@@ -956,7 +972,7 @@ class Gateway:
         if not match:
             return "", None
         try:
-            root = Path(self._config.data_dir).resolve()
+            root = self._report_root().resolve()
             for candidate in [root, *root.parents]:
                 if (candidate / ".git").is_dir():
                     root = candidate
