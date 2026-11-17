@@ -3968,6 +3968,10 @@ async function openTaskDrawer(taskId) {
   if (!task.run_id && ["todo", "human", "blocked", "rejected", "failed"].includes(task.status)) {
     quick.push('<button class="btn" data-task-action="orca">派到 Orca</button>');
   }
+  if (task.run_id && String(task.agent || "").indexOf("orca:") === 0) {
+    quick.push('<button class="btn" data-task-action="orca-sync">同步 Orca</button>');
+    quick.push('<button class="btn btn--bad" data-task-action="orca-cancel">取消 Orca</button>');
+  }
   if (quick.length) {
     html += '<div class="drawer__section drawer__decision"><h3>决策</h3><div class="drawer__actions">'
       + quick.join("") + "</div>"
@@ -4172,6 +4176,22 @@ async function taskOrcaAction(taskId) {
   if (!out.ok) { alert("Orca 派发失败：" + errText(out)); return; }
   const ws = (out.payload && out.payload.workspace) || {};
   alert("已派到 Orca：" + (ws.display_name || ws.worktree_id || "worktree") + "\n可在 Orca 面板查看进度。");
+  await loadBoard();
+  await openTaskDrawer(taskId);
+}
+
+async function taskOrcaSyncAction(taskId) {
+  const res = await getJSON("/api/tasks/" + encodeURIComponent(taskId) + "/orca");
+  if (!res.ok || !res.payload) { alert("取不到 Orca 状态：" + errText(res)); return; }
+  const p = res.payload;
+  alert("Orca 状态：" + (p.orca_status || "—") + "\nAgent：" + (p.agent_state || "—") +
+    (p.last_message ? "\n\n" + String(p.last_message).slice(0, 600) : ""));
+}
+
+async function taskOrcaCancelAction(taskId) {
+  if (!window.confirm("取消 Orca worker 并删除它的 worktree？任务会退回「等我拍板」。")) { return; }
+  const out = await postJSON("/api/tasks/" + encodeURIComponent(taskId) + "/orca/cancel", {});
+  if (!out.ok) { alert("取消失败：" + errText(out)); return; }
   await loadBoard();
   await openTaskDrawer(taskId);
 }
@@ -5287,6 +5307,8 @@ $("drawer-body").addEventListener("click", function (event) {
     if (action === "retry") { taskRetryAction(taskId); return; }
     if (action === "local") { taskLocalRetryAction(taskId); return; }
     if (action === "orca") { taskOrcaAction(taskId); return; }
+    if (action === "orca-sync") { taskOrcaSyncAction(taskId); return; }
+    if (action === "orca-cancel") { taskOrcaCancelAction(taskId); return; }
   }
   const btn = event.target.closest("[data-task-event]");
   if (!btn) { return; }

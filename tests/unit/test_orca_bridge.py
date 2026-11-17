@@ -127,6 +127,7 @@ def test_start_task_writes_assigned_then_started(
         return {"ok": True}
 
     monkeypatch.setattr(bridge, "get_task", lambda task_id, console_base: _task())
+    monkeypatch.setattr(bridge, "list_tasks", lambda console_base: [])
     monkeypatch.setattr(bridge, "append_event", fake_append)
 
     def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -148,10 +149,35 @@ def test_start_task_writes_assigned_then_started(
     assert all(item[2] == result["workspace"]["worktree_id"] for item in events)
 
 
+def test_start_task_blocks_when_orca_active_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bridge, "get_task", lambda task_id, console_base: _task())
+    monkeypatch.setattr(
+        bridge,
+        "list_tasks",
+        lambda console_base: [
+            {"agent": "orca:claude", "status": "doing"},
+            {"agent": "orca:claude", "status": "doing"},
+        ],
+    )
+    monkeypatch.setenv("BANDI_ORCA_MAX_ACTIVE", "2")
+    with pytest.raises(bridge.BridgeError, match="并发已满"):
+        bridge.start_task(
+            "task_x",
+            console_base="http://127.0.0.1:18086",
+            orca="orca",
+            repo_path=REPO_ROOT,
+            token="test-token",
+            runner=lambda cmd: _proc(),
+        )
+
+
 def test_start_task_refuses_terminal_launch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(bridge, "get_task", lambda task_id, console_base: _task())
+    monkeypatch.setattr(bridge, "list_tasks", lambda console_base: [])
 
     def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         if "list" in cmd:
@@ -195,6 +221,32 @@ def test_sync_task_does_not_write_by_default(
     assert result["done"] is True
     assert result["last_message"] == "done"
     assert called == []
+
+
+def test_cancel_task_removes_workspace_and_returns_human(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        bridge, "get_task", lambda task_id, console_base: _task("doing", "repo-1::wt")
+    )
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        bridge,
+        "append_event",
+        lambda task_id, event_type, **kwargs: events.append(
+            {"task_id": task_id, "type": event_type, **kwargs}
+        ),
+    )
+    result = bridge.cancel_task(
+        "task_x",
+        console_base="http://127.0.0.1:18086",
+        orca="orca",
+        token="test-token",
+        runner=lambda cmd: _proc('{"ok": true}'),
+    )
+    assert result["cancelled"] is True
+    assert events[0]["type"] == "needs_human"
+    assert events[0]["run_id"] == "repo-1::wt"
 
 
 def test_watch_once_marks_done_as_review_not_done(

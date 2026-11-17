@@ -416,6 +416,17 @@ def resolve_repo_id(
     return repo_id
 
 
+def _max_active_orca() -> int:
+    """Orca 并发上限（环境变量可调，缺省 2）。"""
+
+    raw = os.environ.get("BANDI_ORCA_MAX_ACTIVE", "2")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 2
+    return max(1, value)
+
+
 def start_task(
     task_id: str,
     *,
@@ -436,6 +447,17 @@ def start_task(
         raise BridgeError(f"任务 {task_id} 已是 {status}，不能重复派发")
     if str(task.get("run_id") or ""):
         raise BridgeError(f"任务 {task_id} 已有 run_id，不能重复派发")
+
+    active = [
+        item for item in list_tasks(console_base=console_base)
+        if str(item.get("agent") or "").startswith("orca:")
+        and str(item.get("status") or "") == "doing"
+    ]
+    if len(active) >= _max_active_orca():
+        raise BridgeError(
+            f"Orca 并发已满（{len(active)}/{_max_active_orca()}）；"
+            "等现有 worker 完成后再派，或调 BANDI_ORCA_MAX_ACTIVE"
+        )
 
     write_token = resolve_token(token)
     repo_id = resolve_repo_id(orca, repo_path=repo_path, runner=runner)
@@ -622,6 +644,43 @@ def sync_task(
             else "unchanged"
         )
     return result
+
+
+def cancel_task(
+    task_id: str,
+    *,
+    console_base: str,
+    orca: str,
+    token: str | None = None,
+    runner: Runner = _run,
+) -> dict[str, Any]:
+    """取消 Orca workspace，并把任务退回 human 待重新派发。"""
+
+    task_id = validate_task_id(task_id)
+    task = get_task(task_id, console_base=console_base)
+    if str(task.get("status") or "") in _TERMINAL_STATUSES:
+        raise BridgeError(f"任务 {task_id} 已是 {task.get('status')}，不能取消")
+    run_id = str(task.get("run_id") or "").strip()
+    if not run_id:
+        raise BridgeError(f"任务 {task_id} 没有 run_id")
+    proc = runner(
+        [orca, "worktree", "rm", "--worktree", run_id, "--force", "--json"]
+    )
+    if proc.returncode != 0:
+        raise BridgeError(
+            f"Orca 取消失败：{(proc.stderr or proc.stdout).strip()[:300]}"
+        )
+    append_event(
+        task_id,
+        "needs_human",
+        console_base=console_base,
+        token=resolve_token(token),
+        agent=str(task.get("agent") or "orca"),
+        run_id=run_id,
+        message="Orca worker 已取消，等待重新派发",
+        idempotency_key=f"orca-cancel:{task_id}:{run_id}",
+    )
+    return {"task_id": task_id, "workspace_id": run_id, "cancelled": True}
 
 
 def list_tasks(*, console_base: str, limit: int = 100) -> list[dict[str, Any]]:

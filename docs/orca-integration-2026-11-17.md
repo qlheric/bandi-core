@@ -79,8 +79,17 @@ python scripts/orca_bridge.py watch --interval 15
 
 验证：`test_console_server.py + test_orca_bridge.py + test_orca_watch.py + test_policy.py` = **161 passed**；`scripts/verify.py` 制度 5/5、运行 4/4。
 
+## P1 加固（2026-11-17 晚）
+
+- **agent doctor**：`python scripts/agent_doctor.py` 列出 CLI、版本、路径、登录入口；`--json` / `--strict` 可用。当前 11 个已装、核心无缺失。
+- **并发上限**：`BANDI_ORCA_MAX_ACTIVE` 缺省 2；`start_task` 在派发前数 `agent=orca:*` 且 `status=doing` 的任务，满了直接拒绝，避免绕开班底队列无限开 worker。
+- **取消/同步**：任务抽屉在已有 `run_id` 的 Orca 任务上显示「同步 Orca」「取消 Orca」；取消走 `POST /api/tasks/{id}/orca/cancel`，成功会 `worktree rm --force` 并把任务退回 `human`。
+  - 若 workspace 被 Hindsight/indexer 等程序占用，Orca 会拒绝删除；接口返回 **409 orca_workspace_busy**，需先在 Orca 面板关闭该 workspace，不会谎报取消。
+- 预算仍不能由 Bandi 硬扣：Orca 的 token/成本在其模型侧，Bandi 只做并发/任务状态；下一步要按 provider usage 补对账。
+
 ## 下一步
 
 1. 观察 watcher 30s 轮询对 Orca 的开销；已随控制台常驻，不再单独注册计划任务。
 2. 自动验收仍只对 report/test PASS；代码类保持人工验收。
 3. 把 Orca 失败分类映射到 Bandi `blocked/needs_human` 的细分码。
+4. 预算对账、bridge 下沉到 `v2` 仍待做。

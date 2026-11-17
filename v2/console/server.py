@@ -264,7 +264,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-17-orca"
+CONSOLE_BUILD = "2026-11-17-orca-p1"
 
 #: **禁用端口** —— 这两个是 M1 的（18080 是 M1 的历史默认、18085 是本机实际在用）
 #: ⇒ 控制台占了会直接把 M1 顶掉。
@@ -1526,6 +1526,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
             if len(parts) == 5 and parts[1] == "tasks" and parts[3] == "orca" and parts[4] == "sync" and method == "POST":
                 self._serve_task_orca_sync(urllib.parse.unquote(parts[2]), body)
+                return
+
+            if len(parts) == 5 and parts[1] == "tasks" and parts[3] == "orca" and parts[4] == "cancel" and method == "POST":
+                self._serve_task_orca_cancel(urllib.parse.unquote(parts[2]), body)
                 return
 
             if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "dependencies" and method == "POST":
@@ -2826,6 +2830,47 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._finish_write_log(
             write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
             before=None, after={"task_id": task_id, "done": value.get("done")},
+        )
+        self._send_json(200, value)
+
+    def _serve_task_orca_cancel(self, task_id: str, body: Mapping[str, Any]) -> None:
+        """`POST /api/tasks/{id}/orca/cancel` —— 取消 Orca workspace。"""
+        action = "task.orca.cancel"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(
+            action, actor="console-token", target={"task_id": task_id},
+            result=_WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        started = time.monotonic()
+        try:
+            from scripts import orca_bridge
+            value = orca_bridge.cancel_task(
+                task_id,
+                console_base=self._console_base(),
+                orca=orca_bridge.resolve_orca_cli(),
+                token=self.app.get_token(),
+            )
+        except ImportError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "orca_bridge_missing", str(exc))
+            return
+        except orca_bridge.BridgeError as exc:
+            message = str(exc)
+            busy = "open in another program" in message
+            self._finish_write_log(write_log, entry_id, action, started, "error", message)
+            self._send_coded_error(
+                409 if busy else 400,
+                "orca_workspace_busy" if busy else "orca_error",
+                message + ("；请先在 Orca 面板关闭该 workspace 再取消。" if busy else ""),
+            )
+            return
+        except OSError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        self._finish_write_log(
+            write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+            before=None, after={"task_id": task_id, "cancelled": True},
         )
         self._send_json(200, value)
 
