@@ -3995,7 +3995,15 @@ function taskAssigneeOptionsHTML() {
     + '<option value="agent:codex-cli|llmapi@gpt-6.1-sol">Codex · 改代码</option>'
     + '<option value="agent:claude-code-write|llmapi@claude-opus-5-5">Claude（写）· 改代码</option>'
     + '<option value="agent:zai|GLM-5.3">Z.AI · 只读评审</option>'
-    + '<option value="agent:minimax-code|MiniMax-M3">MiniMax · 只读分析</option>';
+    + '<option value="agent:minimax-code|MiniMax-M3">MiniMax · 只读分析</option>'
+    + '<option value="orca:claude">Orca · Claude</option>'
+    + '<option value="orca:cursor">Orca · Cursor</option>'
+    + '<option value="orca:codex">Orca · Codex</option>'
+    + '<option value="orca:kimi">Orca · Kimi</option>'
+    + '<option value="orca:opencode">Orca · OpenCode</option>'
+    + '<option value="orca:grok">Orca · Grok</option>'
+    + '<option value="orca:hermes">Orca · Hermes</option>'
+    + '<option value="orca:qoder">Orca · Qoder</option>';
 }
 
 function taskDispatchKind(type) {
@@ -4009,7 +4017,7 @@ function openTaskCreate() {
     '<form id="task-form" class="task-form">'
     + '<label>标题<input id="task-title" maxlength="160" placeholder="一句话说清这单业务" required></label>'
     + '<label>类型<select id="task-type"><option value="general">一般</option><option value="report">出报表</option><option value="summary">做总结</option><option value="analysis">产品分析</option><option value="research">调研</option><option value="implement">开发</option><option value="test">测试</option><option value="review">评审</option></select></label>'
-    + '<label>风险<select id="task-risk"><option value="low">低</option><option value="medium">中</option><option value="high">高（需批准）</option></select></label>' '
+    + '<label>风险<select id="task-risk"><option value="low">低</option><option value="medium">中</option><option value="high">高（需批准）</option></select></label>'
     + '<label>来源<select id="task-source"><option value="feishu">飞书</option><option value="console" selected>控制台</option><option value="cron">定时</option><option value="github">GitHub</option><option value="manual">手工</option></select></label>'
     + '<label>内容预览<textarea id="task-preview" rows="3" maxlength="240" placeholder="要做什么（只存预览，不存全文）"></textarea></label>'
     + '<label>验收标准（一行一条）<textarea id="task-acceptance" rows="2" placeholder="例如：输出包含 3 个结论；数据必须来自真实文件"></textarea></label>'
@@ -4082,6 +4090,18 @@ function openTaskCreate() {
       closeDrawer();
       await loadBoard();
       alert("已建单：" + (task.id || "") + "。需要时在看板里派单。");
+      return;
+    }
+    if (assignee.indexOf("orca:") === 0) {
+      const agent = assignee.slice(5) || "claude";
+      const orca = await postJSON("/api/tasks/" + encodeURIComponent(task.id) + "/orca", {
+        agent: agent, activate: true,
+      });
+      submit.disabled = false;
+      if (!orca.ok) { alert("任务已建单，但 Orca 派发失败：" + errText(orca)); return; }
+      closeDrawer();
+      await loadBoard();
+      alert("已建单并派到 Orca：" + (task.id || ""));
       return;
     }
     const prompt = [title, preview, acceptance.length ? "验收标准：\n" + acceptance.map(function (s) { return "- " + s; }).join("\n") : ""].filter(Boolean).join("\n\n");
@@ -4169,9 +4189,11 @@ async function taskLocalRetryAction(taskId) {
 }
 
 async function taskOrcaAction(taskId) {
-  if (!window.confirm("在 Orca 新建可见 worktree（Claude chat）执行这条任务？")) { return; }
+  const agent = window.prompt("Orca agent（claude/cursor/codex/kimi/opencode/grok/hermes/qoder）", "claude");
+  if (agent === null) { return; }
+  if (!window.confirm("在 Orca 新建可见 worktree（" + (agent.trim() || "claude") + "）执行这条任务？")) { return; }
   const out = await postJSON("/api/tasks/" + encodeURIComponent(taskId) + "/orca", {
-    agent: "claude", activate: true,
+    agent: agent.trim() || "claude", activate: true,
   });
   if (!out.ok) { alert("Orca 派发失败：" + errText(out)); return; }
   const ws = (out.payload && out.payload.workspace) || {};
@@ -4201,6 +4223,16 @@ async function taskRetryAction(taskId) {
   const res = await getJSON("/api/tasks/" + encodeURIComponent(taskId));
   if (!res.ok || !res.payload) { alert("取不到任务：" + errText(res)); return; }
   const task = res.payload;
+  if (String(task.agent || "").indexOf("orca:") === 0) {
+    const agent = String(task.agent).slice(5) || "claude";
+    const out = await postJSON("/api/tasks/" + encodeURIComponent(taskId) + "/orca", {
+      agent: agent, activate: true,
+    });
+    if (!out.ok) { alert("Orca 重试失败：" + errText(out)); return; }
+    await loadBoard();
+    await openTaskDrawer(taskId);
+    return;
+  }
   const acceptance = (task.acceptance || []).map(String).filter(Boolean);
   const prompt = [task.title || "重试任务", task.prompt_preview || "",
     acceptance.length ? "验收标准：\n" + acceptance.map(function (s) { return "- " + s; }).join("\n") : ""]

@@ -84,6 +84,7 @@ python scripts/orca_bridge.py watch --interval 15
 - **agent doctor**：`python scripts/agent_doctor.py` 列出 CLI、版本、路径、登录入口；`--json` / `--strict` 可用。当前 11 个已装、核心无缺失。
 - **并发上限**：`BANDI_ORCA_MAX_ACTIVE` 缺省 2；`start_task` 在派发前数 `agent=orca:*` 且 `status=doing` 的任务，满了直接拒绝，避免绕开班底队列无限开 worker。
 - **取消/同步**：任务抽屉在已有 `run_id` 的 Orca 任务上显示「同步 Orca」「取消 Orca」；取消走 `POST /api/tasks/{id}/orca/cancel`，成功会 `worktree rm --force` 并把任务退回 `human`。
+- **Agent 选择**：任务「交给谁」新增 Orca Claude/Cursor/Codex/Kimi/OpenCode/Grok/Hermes/Qoder；新建或重试时自动走 `/orca`，不再误走 `/api/dispatch`。
   - 若 workspace 被 Hindsight/indexer 等程序占用，Orca 会拒绝删除；接口返回 **409 orca_workspace_busy**，需先在 Orca 面板关闭该 workspace，不会谎报取消。
 - 预算仍不能由 Bandi 硬扣：Orca 的 token/成本在其模型侧，Bandi 只做并发/任务状态；下一步要按 provider usage 补对账。
 
