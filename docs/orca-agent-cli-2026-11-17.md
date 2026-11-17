@@ -74,3 +74,4 @@ Qoder/Grok 的 CLI 已安装并在 PATH 中，但 Orca 启动日志尚未打印�
 - Orca 重新启动时把用户 npm 前缀放在 PATH 前面，因此 `claude` 2.1.326、`codex` 0.169.0 会优先生效。
 - Hermes 更新前会停/重启 Windows gateway；两次均在下载前被 GitHub API 限流拦住，版本保持 0.23.1。约 23 分钟后或提供 `GITHUB_TOKEN` 后可重试。
 - `claude update`/`codex update` 的机器级前缀 `G:\develop\node\node_global` 无写权限；Claude 用用户级 npm、Codex 用 `G:\CodexData\cli` 本地安装完成更新。
+- 新增 `C:\Users\38628\bin\claude.cmd` 并前置到用户 PATH，新终端默认命中 2.1.326；未改动机器级旧安装。
