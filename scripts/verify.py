@@ -158,7 +158,6 @@ R2_ALLOWED: dict[str, dict[str, str]] = {
 
 #: R6 **显式白名单**：本地 CLI / git 子进程没有 DSH 的 turn_end，不能按 Agent 判定口径算。
 R6_ALLOWED: dict[str, str] = {
-    "v2/console/agent_adapters.py": "本地 CLI 适配器无 turn_end；由适配器自身终态负责",
     "v2/console/merge_queue.py": "git 子进程，不是 Agent 判定",
     "v2/console/ops.py": "git/运维子进程，不是 Agent 判定",
     "v2/console/server.py": "git 子进程，不是 Agent 判定",
@@ -166,6 +165,12 @@ R6_ALLOWED: dict[str, str] = {
     "v2/console/orca.py": "本地 Orca CLI/git 子进程，不是 Agent turn_end 判定",
 }
 
+
+#: R6 **明确不覆盖**的本地 Agent 路径。这里不是白名单：不宣称绿，只标明
+#: 「R6 的 turn_end 口径不适用于它」。门禁报告会单独列出，不能被当成已覆盖。
+R6_OUT_OF_SCOPE: dict[str, str] = {
+    "v2/console/agent_adapters.py": "本地 CLI Agent 无 DSH turn_end；R6 不覆盖，不能用 returncode 宣称绿",
+}
 
 #: R1 里表示「自建 run 状态机」的类名（**确切名字**，不做前缀匹配）。
 R1_STATE_CLASSES: frozenset[str] = frozenset({"RunState", "RunStatus", "RunMachine"})
@@ -450,6 +455,7 @@ def check_r6(root: Path) -> CheckResult:
     """R6：不许拿 stderr 和 returncode/success 并列判成败（**文件级**）。"""
     hits: list[str] = []
     allowed: list[str] = []
+    out_of_scope: list[str] = []
     for path in _v2_files(root, include_bridge=True):
         text = _read_text(path)
         if text is None:
@@ -458,19 +464,26 @@ def check_r6(root: Path) -> CheckResult:
             continue
         if any(tok in text for tok in R6_VERDICT_TOKENS):
             rel = _rel(root, path)
+            if rel in R6_OUT_OF_SCOPE:
+                out_of_scope.append(f"{rel}（{R6_OUT_OF_SCOPE[rel]}）")
+                continue
             reason = R6_ALLOWED.get(rel)
             if reason:
                 allowed.append(f"{rel}（{reason}）")
             else:
                 hits.append(rel)
 
+    scope_note = ""
+    if out_of_scope:
+        scope_note = "；R6 未覆盖（不宣称绿）：" + "、".join(out_of_scope)
     if hits:
         detail = f"{len(hits)} 个文件同时出现 stderr 与 returncode/success（拿 stderr 判成败）：" + "、".join(hits[:20])
         if allowed:
             detail += f"；另有 {len(allowed)} 个本地子进程路径显式白名单"
+        detail += scope_note
         return CheckResult("R6", False, detail)
     suffix = f"；{len(allowed)} 个本地子进程路径已显式白名单（非 Agent turn_end）" if allowed else ""
-    return CheckResult("R6", True, "v2/ 无「stderr + returncode/success」并列判成败的写法" + suffix)
+    return CheckResult("R6", True, "v2/ 无「stderr + returncode/success」并列判成败的写法" + suffix + scope_note)
 
 
 # ──────────────────────────── 回执在位 ────────────────────────────

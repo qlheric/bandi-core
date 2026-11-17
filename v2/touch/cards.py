@@ -13,7 +13,7 @@
 
 硬规则（`docs/feishu-touch.md` 与 TASK-020 §2.1）：
 
-1. **审批卡按钮**：`value` 必须是 **JSON 字符串**（飞书要求 string），
+1. **审批卡按钮**：`value` 是**对象**（新版卡片回调 SDK 要求 dict），
    形如 `{"action":"approval","card_id":3,"item_id":"...","choice":"继续"}`；
    按钮类型：第一个（继续）`primary`、取消类 `danger`、其余 `default`；
 2. **`cost_micro_usd is None` ⇒ 不出现金额字段** —— 无价格源不许造数

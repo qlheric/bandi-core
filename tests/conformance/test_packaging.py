@@ -364,6 +364,19 @@ def test_verify_r6_passes_when_stderr_alone(tmp_path: Path) -> None:
     assert result.ok, result.detail
 
 
+def test_verify_r6_marks_local_agent_adapters_out_of_scope(tmp_path: Path) -> None:
+    """R6 不覆盖本地 CLI Agent，也不能把它算成绿。"""
+    root = make_repo(tmp_path)
+    write(
+        root / "v2" / "console" / "agent_adapters.py",
+        "def f(proc):\n    return proc.returncode == 0 and not proc.stderr\n",
+    )
+    result = verify.check_r6(root)
+    assert result.ok, result.detail
+    assert "未覆盖" in result.detail
+    assert "agent_adapters.py" in result.detail
+
+
 def test_verify_r6_flags_stderr_with_returncode(tmp_path: Path) -> None:
     """判据 2.3-8（续）：同时含 `returncode` 且用它判 `success` ⇒ 红。"""
     root = make_repo(tmp_path)

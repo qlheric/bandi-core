@@ -31,8 +31,12 @@ _RUN_EVENT = {
     "succeeded": "completed",
     "failed": "failed",
     "cancelled": "failed",
-    "degraded": "failed",
-    "outcome_unknown": "failed",
+}
+
+#: 非终态：只留痕，不改任务状态（R4：还没结论，不许判成功也不许判失败）。
+_RUN_NOTE = {
+    "degraded": "M1 degraded：还没结论，等待对账",
+    "outcome_unknown": "M1 outcome_unknown：等待对账，不许自动重试",
 }
 
 _ACTIVE = frozenset({"created", "running", "waiting_approval", "paused"})
@@ -80,7 +84,8 @@ def sync_runs(
         run_id = str(run.get("run_id") or "").strip()
         status = str(run.get("status") or "").strip()
         event_type = _RUN_EVENT.get(status)
-        if not run_id or event_type is None or run_id in ignored:
+        note_text = _RUN_NOTE.get(status)
+        if not run_id or (event_type is None and note_text is None) or run_id in ignored:
             continue
         task = by_run.get(run_id)
         try:
@@ -97,6 +102,18 @@ def sync_runs(
                 task = made["task"]
                 by_run[run_id] = task
                 created += 1
+            if event_type is None:
+                # 非终态：不覆盖状态，只留一条 note 供对账/告警。
+                tasks_mod.append_event(
+                    data_dir,
+                    str(task["id"]),
+                    "note",
+                    run_id=run_id,
+                    note=str(note_text),
+                    idempotency_key="run:" + run_id + ":" + status,
+                )
+                updated += 1
+                continue
             tasks_mod.append_event(
                 data_dir,
                 str(task["id"]),

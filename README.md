@@ -14,11 +14,11 @@
 | 引擎：T0–T10 | ✅ 翻译层 / 真 HTTP / headless 事件链 / 审批 ask-card / 治理 / 八步门禁 / 两级验收 / 可装配包 |
 | 飞书触达 | ✅ 真连接、接单卡、结果卡、文件附件、失败状态回写；真实单已跑通 |
 | 本地控制台 | ✅ `127.0.0.1:18086`：今日经营台、业务流转、看板、团队、工具、自动化、交付物、经验库 |
-| 测试 | V2 **938 unit passed / 4 skipped；1372 full passed / 4 skipped**（2026-11-17 全量） |
+| 测试 | **1415 collected / 1411 passed / 4 skipped**（2026-11-18 修复后实测） |
 | 备用机验证 | ✅ 独立机器（PS5.1 / 离线 / JDK21）两级验收 4/4 + 5/5、事件 0.10s |
 | 对外契约提案 | 🟡 已发布公开仓，待 ≥2 家外部技术回应 |
 
-> 现在的短板不是“能不能跑”：本地 Agent 的 token/成本预算无法从 CLI 读取（M1 + Claude CLI 硬预算；Codex/Cursor 无 usage），以及真实飞书长单尚未在 900s 超时修复后复验。
+> 现在的短板不是“能不能跑”：本地 Agent 的 token/成本预算无法从 CLI 读取（M1 + Claude CLI 硬预算；Codex/Cursor 无 usage）。真实飞书长单已在 2026-11-18 复验：900.9s 超时、报告 38KB 落盘，任务账按 blocked 收口。
 
 ## 真正要造的只有三块（其余明确不做）
 
@@ -75,7 +75,7 @@ v2/approval/         ask/card 契约层 + 拦截词表 + 事项级双库
 v2/governance/       三态开关/墙钟/死人开关（fail-closed）+ usage 5 字段 + 打回率
 v2/touch/            飞书触达：卡片/事件映射 + 网关 + 发送 API
 docs/                contract-proposal（对外提案）/ delivery-gate / 备用机装配 / feishu-touch
-tests/               400 条（conformance + integration + unit；真起 M1 / 真起 headless / 真跑门禁）
+tests/               1400+ 条（conformance + integration + unit；真起 M1 / 真起 headless / 真跑门禁）
 ```
 
 ## 运行账轮转（T17a）
@@ -91,9 +91,8 @@ tests/               400 条（conformance + integration + unit；真起 M1 / �
   超过保留期的 `.bak` 自动删掉（`--keep-days` 可调，`0` ⇒ 不删）。
 - **原子**：`os.replace` 改名 ⇒ 失败时原文件**原封不动**（账本服务不因轮转失败而停摆）。
 - **去重判定**：去重键**进程内缓存** ⇒ 判重是 O(1)，不每条消息读盘。
-- ⚠️ **轮转后重启只判新文件**：轮转把旧键挪进了 `.bak`，**本进程内**旧键仍在内存
-  （照样判重）；但**进程重启后只加载当前文件** ⇒ `.bak` 里的旧键**不再参与判重**
-  （同一事件重投可能被当成新消息 —— 后果是一次重复派单，不丢数据）。
+- **轮转后重启仍判旧键**：去重表读取会连同 `.bak` 一起加载（T17c）⇒ 进程重启后
+  旧键仍参与判重；同一事件重投不会重复派单，也不会把旧键当新消息。
 
 ## 红线（违反即停，评审必查）
 
@@ -119,3 +118,4 @@ tests/               400 条（conformance + integration + unit；真起 M1 / �
 
 所有 key 只在 `G:\DSH-Home\.credentials.yaml` 与各 agent 自有位置。
 **本仓的代码、日志、提交、交接件一律不写 key** —— `.gitignore` 走「先全排除再白名单」；`touchstone.py` 可机器复验。
+

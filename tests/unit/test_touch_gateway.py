@@ -1796,8 +1796,26 @@ def test_replay_pending_message(tmp_path: Path) -> None:
     gw, _api, _runner, _resolver = _make_gateway(tmp_path, runner=runner)
     gw._inbox.record(_msg(), ts=0.0)
     assert gw.replay_pending(min_age_s=600) == 1
-    assert events == ["evt-1:replay"]
+    # 重放的消息有独立去重 id，但派单/runner 仍用原 event_id（M1 才能合并）。
+    assert events == ["evt-1"]
     assert gw.replay_pending(min_age_s=600) == 0
+
+
+def test_replay_after_dedupe_key_was_written_still_dispatches(tmp_path: Path) -> None:
+    """回归 P0-1：原消息已落去重键+inbox，重放不能被 message_id 双键吃掉。"""
+    msg = _msg()
+    calls: list[str] = []
+
+    def runner(dispatch, event_id, **_kwargs):
+        calls.append(event_id)
+        return {"run_id": "run-replay", "created": True}
+
+    gw, _api, _runner, _resolver = _make_gateway(tmp_path, runner=runner)
+    gw._append_keys(gw._message_keys(msg))
+    gw._inbox.record(msg, ts=0.0)
+    assert gw.replay_pending(min_age_s=0) == 1
+    assert calls == [msg.event_id]
+    assert gw._inbox.pending(min_age_s=0) == []
 
 
 def test_long_worker_report_uses_effective_data_dir(tmp_path: Path) -> None:

@@ -10,7 +10,8 @@ description = "dispatch（点将台）⇄ run（M1）的翻译层"
 requires-python = ">=3.12"
 # 依赖三个库：契约用 jsonschema 校验；tzdata 让 Windows 上的 zoneinfo 可用
 # （本机 venv 无 tzdata 时 rules 的时区校验会随调用方 PATH 漂移 —— 2026-11-04 实测踩过）；
-# lark-oapi 是飞书长连接 SDK（2026-11-06 T11b-2 引入；本机实测版本 1.7.5）——
+# lark-oapi 是飞书长连接 SDK（2026-11-06 T11b-2 引入）——
+# **版本以 uv.lock 为准**（验收先 `uv sync --locked`），不在注释里写死本机版本；
 # **只有 v2/touch/ws.py 用它**，其余模块仍零第三方依赖。
 dependencies = ["jsonschema>=4.20", "tzdata>=2024.1", "lark-oapi>=1.7.5"]
 

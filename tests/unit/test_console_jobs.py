@@ -689,6 +689,25 @@ def test_running_job_beyond_watchdog_shows_timeout(tmp_path: Path) -> None:
     gate.set()
 
 
+def test_timeout_does_not_enqueue_fallback(tmp_path: Path) -> None:
+    """超时不是可重试失败：只留 timeout job，不许把同一 prompt 排给下一执行器。"""
+
+    def _worker(prompt: str) -> Any:
+        time.sleep(0.15)
+        return RouteFakeWorkerResult(success=False, reason_kind="timeout")
+
+    runner = make_route_runner(tmp_path, worker=_worker, timeout_s=0.01)
+    job = runner.submit("这条会超时", kind="code")
+    seen = wait_for_route_status(
+        runner, job["job_id"], {jobs_mod.STATUS_TIMEOUT}, timeout_s=5.0
+    )
+    time.sleep(0.2)
+    assert seen["status"] == jobs_mod.STATUS_TIMEOUT
+    rows = runner.list(limit=50)
+    assert len(rows) == 1
+    assert not any(row.get("fallback_of") for row in rows)
+
+
 def test_summary_is_capped_at_200_chars(tmp_path: Path) -> None:
     """判据 2（补）：结果摘要**最多 200 字**（不把长文整段塞进流水）。"""
 

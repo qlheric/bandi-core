@@ -965,8 +965,10 @@ class JobRunner:
             except Exception as exc:  # noqa: BLE001 - 回调炸了不许改 job 的结论
                 LOGGER.warning("job 终态回调失败：%s", exc)
 
-        # ── 失败 / 超时 ⇒ **自动回退**（TASK-060 / T20d）────────────
-        if status in (STATUS_FAILED, STATUS_TIMEOUT):
+        # ── 失败 ⇒ **自动回退**（TASK-060 / T20d）────────────
+        # 超时**不许回退**：副作用可能已经发生，重跑同一 prompt 会重复执行；
+        # 超时停在 timeout，等人工/对账处理。
+        if status == STATUS_FAILED:
             self._maybe_fallback(job, prompt)
 
     # ── 自动回退（TASK-060 / T20d）─────────────────────────────────

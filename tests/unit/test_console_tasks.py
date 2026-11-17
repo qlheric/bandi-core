@@ -81,6 +81,34 @@ def test_four_way_separation_and_ack_evidence(tmp_path: Path) -> None:
     dead = tasks.append_event(tmp_path, tid, "dead_letter", actor="lead", note="重试耗尽")
     assert dead["status"] == "dead_letter"
 
+def test_late_completed_does_not_bypass_signoff(tmp_path: Path) -> None:
+    made = tasks.create_task(tmp_path, title="验收后迟到完成", task_type="test")
+    tid = made["task"]["id"]
+    passed = tasks.record_result(
+        tmp_path, tid, {"summary": "通过", "verdict": "PASS"}
+    )
+    assert passed["status"] == "review"
+    tasks.append_event(tmp_path, tid, "verified", actor="reviewer")
+    late = tasks.append_event(tmp_path, tid, "completed", actor="m1-late")
+    assert late["status"] == "verified"
+    assert late["signed_by"] == ""
+    assert late["result"]["verdict"] == "PASS"
+
+
+def test_done_does_not_accept_late_artifact(tmp_path: Path) -> None:
+    made = tasks.create_task(tmp_path, title="完成后迟到产物")
+    tid = made["task"]["id"]
+    tasks.append_event(tmp_path, tid, "completed", actor="lead")
+    before = list(tasks.get_task(tmp_path, tid)["artifacts"])
+    tasks.append_event(
+        tmp_path, tid, "artifact",
+        artifact={"name": "late", "hash": "sha256:late"},
+    )
+    after = tasks.get_task(tmp_path, tid)
+    assert after["status"] == "done"
+    assert after["artifacts"] == before
+
+
 def test_a2a_export_and_artifact(tmp_path: Path) -> None:
     made = tasks.create_task(
         tmp_path, title="A2A 任务", context_id="ctx-1",

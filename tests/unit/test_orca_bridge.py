@@ -149,6 +149,24 @@ def test_start_task_writes_assigned_then_started(
     assert all(item[2] == result["workspace"]["worktree_id"] for item in events)
 
 
+def test_start_task_blocks_high_risk_unapproved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = _task()
+    task["risk"] = "high"
+    task["approved"] = False
+    monkeypatch.setattr(bridge, "get_task", lambda task_id, console_base: task)
+    with pytest.raises(bridge.BridgeError, match="批准"):
+        bridge.start_task(
+            "task_x",
+            console_base="http://127.0.0.1:18086",
+            orca="orca",
+            repo_path=REPO_ROOT,
+            token="test-token",
+            runner=lambda cmd: _proc(),
+        )
+
+
 def test_start_task_blocks_when_orca_active_full(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

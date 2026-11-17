@@ -522,11 +522,17 @@ class Gateway:
             result = self._handle_message(msg)
             return result
         finally:
-            if result is not None:
-                try:
-                    self._inbox.mark_done(msg.event_id)
-                except OSError as exc:  # noqa: BLE001 - 账本坏不许拖垮回复
-                    LOGGER.warning("inbox 标记 done 失败：%s", exc)
+            # duplicate 不能当成功：它可能只是「去重键已写、run 没建」；
+            # 留下 pending，下一次重放才有机会真正派单。
+            if result is not None and result.get("status") != "duplicate":
+                keys = {msg.event_id}
+                if msg.replay_of:
+                    keys.add(msg.replay_of)
+                for key in keys:
+                    try:
+                        self._inbox.mark_done(key)
+                    except OSError as exc:  # noqa: BLE001 - 账本坏不许拖垮回复
+                        LOGGER.warning("inbox 标记 done 失败：%s", exc)
 
     def replay_pending(self, *, min_age_s: float = inbox_mod.DEFAULT_MIN_AGE_S) -> int:
         """把超时仍未完成的入站消息重派一次；返回重放条数。"""
@@ -534,16 +540,19 @@ class Gateway:
         for record in self._inbox.pending(min_age_s=min_age_s):
             replay = events.InboundMessage(
                 event_id=f"{record.event_id}:replay",
-                message_id=record.message_id,
+                # 重放必须有独立 message_id：不能拿原 id 去撞原消息的去重键。
+                message_id=f"replay:{record.event_id}",
                 chat_id=record.chat_id,
                 open_id=record.open_id,
                 text=record.text,
                 is_p2p=record.is_p2p,
+                replay_of=record.event_id,
             )
             try:
-                self.handle_message(replay)
-                self._inbox.mark_done(record.event_id)
-                tries += 1
+                out = self.handle_message(replay)
+                if out is not None and out.get("status") != "duplicate":
+                    self._inbox.mark_done(record.event_id)
+                    tries += 1
             except Exception as exc:  # noqa: BLE001 - 重放失败留 pending，下次再试
                 LOGGER.warning("inbox 重放失败 event=%s：%s", record.event_id, exc)
         return tries
@@ -588,11 +597,23 @@ class Gateway:
                 "keys": list(keys),
             }
 
-        # 3. 记录去重键（**追加 + fsync**）—— 先落账再派单：
-        #    崩了也不会重复建 run（TASK 判据 4：同一 event_id 重投 ⇒ 只有 1 个 run）。
+        # 3. 先落 inbox，再记去重键：只要消息可能丢，必须留下可重放记录。
+        #    （先记去重键后落 inbox 时，崩在中间就成了「永远查不到、也永不重放」。）
+        self._inbox.record(msg)
         self._append_keys(keys)
 
-        dispatch = events.message_to_dispatch(msg, to=self._config.default_to)
+        # 重放用新的去重身份（event_id/message_id），但派单逻辑仍用原事件 id：
+        # M1 的 dedup_key 因此还能合并同一条业务，不会被重放拆成两条。
+        logical_event_id = msg.replay_of or msg.event_id
+        dispatch_msg = events.InboundMessage(
+            event_id=logical_event_id,
+            message_id=msg.message_id,
+            chat_id=msg.chat_id,
+            open_id=msg.open_id,
+            text=msg.text,
+            is_p2p=msg.is_p2p,
+        )
+        dispatch = events.message_to_dispatch(dispatch_msg, to=self._config.default_to)
         dispatch["budget"] = policy_mod.run_budget()
 
         # 3.5 产品型订单先立项，不替老板预设目录/模型/Agent。
@@ -604,14 +625,13 @@ class Gateway:
                 "sent": sent,
             }
 
-        # 3.55 全文落 inbox：处理完成才标 done；网关崩了由启动重放兜。
-        self._inbox.record(msg)
+        # 3.55 inbox 已在去重键之前落盘；这里不再重复记录。
 
         # 3.6 先把消息写进任务账，再建 run：网关即使退出，任务和原文也还在。
         feishu_task_id = self._record_task(
             "created",
             {
-                "event_id": msg.event_id,
+                "event_id": logical_event_id,
                 "run_id": "",
                 "title": str(dispatch.get("summary") or msg.text)[:160],
                 "prompt_preview": str(msg.text or "")[:240],
@@ -645,7 +665,7 @@ class Gateway:
                     payload.get("run_id") or "",
                 )
                 return
-            card = self._build_ack_card(dispatch, payload, msg.event_id)
+            card = self._build_ack_card(dispatch, payload, logical_event_id)
             ack_state["attempted"] = True
             ack_state["sent"] = self._safe_send_card(msg.chat_id, card)
             if ack_state["sent"]:
@@ -676,11 +696,11 @@ class Gateway:
         try:
             if self._runner_takes_on_dispatched:
                 result = self._runner(
-                    dispatch, msg.event_id, on_dispatched=_on_dispatched
+                    dispatch, logical_event_id, on_dispatched=_on_dispatched
                 )
             else:
                 # 老 runner（只收两个位置参数）⇒ **一字不变**地走老路。
-                result = self._runner(dispatch, msg.event_id)
+                result = self._runner(dispatch, logical_event_id)
         except Exception as exc:  # noqa: BLE001 - 网关不许因一条消息崩
             # 接单卡已发 ⇒ **只补一条失败文本**（**不发**「失败」卡）。
             self._safe_send_text(msg.chat_id, f"失败：{exc}（已记录）")
@@ -719,7 +739,7 @@ class Gateway:
         if needs_approval:
             ask = result.get("ask")
             ask_map = ask if isinstance(ask, Mapping) else {}
-            item_id = str(result.get("item_id") or msg.event_id)
+            item_id = str(result.get("item_id") or logical_event_id)
             card_id = int(result.get("card_id") or 1)
             run_id = str(result.get("run_id") or "")
             title = str(ask_map.get("title") or dispatch.get("summary") or "需要审批")
@@ -817,7 +837,7 @@ class Gateway:
         if not ack_state["attempted"]:
             ack_state["attempted"] = True
             ack_state["sent"] = self._safe_send_card(
-                msg.chat_id, self._build_ack_card(dispatch, result, msg.event_id)
+                msg.chat_id, self._build_ack_card(dispatch, result, logical_event_id)
             )
 
         self._record_task("event", {"run_id": str(result.get("run_id") or ""), "type": "assigned"})

@@ -651,12 +651,19 @@ def gateway_heartbeat_status(gateway: Mapping[str, Any], data_dir: Path, *, max_
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        # 心跳文件缺失/损坏 ⇒ 无法证明 WS 还活着，不能沿用进程探测的绿。
         out["ws_connected"] = None
         out["heartbeat_age_s"] = None
+        out["running"] = False
+        out["degraded"] = True
+        out["detail"] = "进程在，但心跳文件缺失/损坏"
         return out
     if not isinstance(payload, Mapping):
         out["ws_connected"] = None
         out["heartbeat_age_s"] = None
+        out["running"] = False
+        out["degraded"] = True
+        out["detail"] = "进程在，但心跳文件缺失/损坏"
         return out
     try:
         age = max(0.0, time.time() - float(payload.get("ts") or 0))

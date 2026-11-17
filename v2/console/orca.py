@@ -442,6 +442,11 @@ def start_task(
 
     task_id = validate_task_id(task_id)
     task = get_task(task_id, console_base=console_base)
+    from v2.console import policy as policy_mod
+
+    blocker = policy_mod.orca_dispatch_blocker(task)
+    if blocker:
+        raise BridgeError(blocker)
     status = str(task.get("status") or "")
     if status in _TERMINAL_STATUSES:
         raise BridgeError(f"任务 {task_id} 已是 {status}，不能重复派发")

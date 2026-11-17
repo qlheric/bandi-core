@@ -46,6 +46,8 @@ class InboundMessage:
     open_id: str
     text: str
     is_p2p: bool
+    #: 重放消息的原事件 id；非空表示这是 replay（去重用新 id，派单仍用原 id）。
+    replay_of: str = ""
 
 
 @dataclass(frozen=True)

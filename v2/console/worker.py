@@ -20,7 +20,7 @@ LOGGER = logging.getLogger("v2.console.worker")
 #: 默认凭据文件（与网关一致）
 DEFAULT_CREDENTIALS = Path(r"G:\DSH-Home\.credentials.yaml")
 
-#: 默认 worker profile / 超时（与网关一致）
+#: 默认 worker profile / 控制台超时（网关是独立的 900s，不共用这个常量）
 DEFAULT_PROFILE = "headless"
 DEFAULT_TIMEOUT_S = 300.0
 

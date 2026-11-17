@@ -315,12 +315,20 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             }
             tasks[task_id] = task
         event_type = str(event.get("type") or "")
+        prior_status = task["status"]
+        # verified/done 是交付结论：迟到的 completed/result/artifact 只能留痕，
+        # 不许再把状态推回 done 或改写结果（防止绕过签署、追溯篡改）。
+        late_blocked = prior_status in (STATUS_VERIFIED, STATUS_DONE) and event_type in (
+            EVENT_COMPLETED, EVENT_RESULT, EVENT_ARTIFACT,
+        )
         task["events"].append(event)
         task["updated_at"] = str(event.get("at") or task["updated_at"])
         next_status = _EVENT_STATUS.get(event_type)
         if event.get("status") in STATUSES:
             next_status = str(event["status"])
         allow_terminal_close = event_type in (EVENT_DEAD_LETTER, EVENT_SUPERSEDED)
+        if late_blocked:
+            next_status = None
         if next_status and (
             allow_terminal_close
             or not (task["status"] in _TERMINAL_LOCKED and next_status != task["status"])
@@ -337,7 +345,7 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         for key in ("requested_by", "context_id", "due_at", "risk", "artifact_hash", "ack_evidence"):
             if event.get(key):
                 task[key] = str(event[key])
-        if isinstance(event.get("artifacts"), list):
+        if isinstance(event.get("artifacts"), list) and not late_blocked:
             task["artifacts"] = list(event["artifacts"])
         for key in ("parent_id", "project_id", "task_type"):
             if event.get(key):
@@ -345,9 +353,9 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         for key in ("depends_on", "acceptance"):
             if isinstance(event.get(key), list):
                 task[key] = list(event[key])
-        if isinstance(event.get("result"), dict) and event["result"]:
+        if isinstance(event.get("result"), dict) and event["result"] and not late_blocked:
             task["result"] = dict(event["result"])
-        if event.get("approved") is not None:
+        if event.get("approved") is not None and not late_blocked:
             task["approved"] = bool(event["approved"])
         if event.get("readonly") is not None:
             task["readonly"] = bool(event["readonly"])
@@ -367,7 +375,11 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             task["verified_by"] = str(event["actor"])
         if event_type == EVENT_SIGNED and event.get("actor"):
             task["signed_by"] = str(event["actor"])
-        if event_type == EVENT_ARTIFACT and isinstance(event.get("artifact"), dict):
+        if (
+            event_type == EVENT_ARTIFACT
+            and isinstance(event.get("artifact"), dict)
+            and not late_blocked
+        ):
             task["artifacts"] = list(task.get("artifacts") or []) + [dict(event["artifact"])]
     return tasks
 

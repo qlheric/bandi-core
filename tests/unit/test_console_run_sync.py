@@ -43,6 +43,19 @@ def test_existing_task_is_updated_not_duplicated(tmp_path: Path) -> None:
     assert items[0]["status"] == "human"
 
 
+def test_degraded_and_unknown_are_notes_not_failed(tmp_path: Path) -> None:
+    made = tasks.create_task(tmp_path, title="非终态 run", source="m1", run_id="r-nd")
+    tid = made["task"]["id"]
+    tasks.append_event(tmp_path, tid, "started")
+    for status in ("degraded", "outcome_unknown"):
+        out = run_sync.sync_runs(tmp_path, [{"run_id": "r-nd", "status": status}])
+        assert out["updated"] == 1
+        task = tasks.get_task(tmp_path, tid)
+        assert task["status"] == "doing"
+        assert task["events"][-1]["type"] == "note"
+        assert task["events"][-1]["note"].startswith("M1 " + status)
+
+
 def test_ignored_run_is_not_recreated(tmp_path: Path) -> None:
     from v2.console import run_sync, tasks
     (tmp_path / "console").mkdir(parents=True)

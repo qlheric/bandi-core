@@ -3027,6 +3027,19 @@ def test_gateway_heartbeat_degrades_on_stale_or_disconnected(tmp_path: Path) -> 
     assert out2["heartbeat_age_s"] > 30
 
 
+def test_gateway_heartbeat_missing_or_bad_degrades(tmp_path: Path) -> None:
+    """心跳文件缺失/损坏 ⇒ 不能沿用进程探测的 running=true。"""
+    out = console.gateway_heartbeat_status({"running": True, "detail": "在跑"}, tmp_path)
+    assert out["running"] is False
+    assert out["degraded"] is True
+    assert out["ws_connected"] is None
+
+    (tmp_path / "feishu-heartbeat.json").write_text("{bad", encoding="utf-8")
+    out2 = console.gateway_heartbeat_status({"running": True, "detail": "在跑"}, tmp_path)
+    assert out2["running"] is False
+    assert out2["degraded"] is True
+
+
 def test_gateway_heartbeat_fresh_keeps_running(tmp_path: Path) -> None:
     import json, time
     (tmp_path / "feishu-heartbeat.json").write_text(
