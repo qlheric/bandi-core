@@ -458,6 +458,10 @@ def _build_gateway(
             return result
         if worker.get("success") is not False and worker.get("ok") is not False:
             return result
+        # 超时不是可重试的瞬时错误：重跑很可能再次耗满 900s，且会产生第二条 run。
+        if "timeout" in str(worker.get("reason_kind") or "").lower():
+            log.warning("worker 超时，不自动重试：run=%s", str(result.get("run_id") or ""))
+            return result
         retry_event = f"{event_id}:retry1"
         log.warning(
             "worker 失败，自动重试一次：run=%s reason=%s",

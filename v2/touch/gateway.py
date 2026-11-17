@@ -638,6 +638,7 @@ class Gateway:
             * 发不出去 ⇒ 记 `sent=False`（**不抛** —— 链那边也会兜住）。
             """
             timing["started_at"] = self._monotonic()
+            timing["run_id"] = str(payload.get("run_id") or "")
             if bool(payload.get("needs_approval")):
                 LOGGER.info(
                     "命中拦截 ⇒ 不发接单卡（只发审批卡）：run=%s",
@@ -660,6 +661,17 @@ class Gateway:
                         "note": "run 已创建，飞书任务接管",
                     },
                 )
+                # worker 马上就开跑 ⇒ 先把业务状态推到 doing；
+                # 否则长单在账上会一直显示 todo，直到结果回来。
+                self._record_task(
+                    "event",
+                    {
+                        "task_id": feishu_task_id,
+                        "run_id": str(payload.get("run_id") or ""),
+                        "type": "started",
+                        "note": "飞书 worker 已开始",
+                    },
+                )
 
         try:
             if self._runner_takes_on_dispatched:
@@ -672,6 +684,16 @@ class Gateway:
         except Exception as exc:  # noqa: BLE001 - 网关不许因一条消息崩
             # 接单卡已发 ⇒ **只补一条失败文本**（**不发**「失败」卡）。
             self._safe_send_text(msg.chat_id, f"失败：{exc}（已记录）")
+            if feishu_task_id:
+                self._record_task(
+                    "event",
+                    {
+                        "task_id": feishu_task_id,
+                        "run_id": str(timing.get("run_id") or ""),
+                        "type": "failed",
+                        "note": f"{type(exc).__name__}: {exc}"[:300],
+                    },
+                )
             return {
                 "status": "failed",
                 "reason": type(exc).__name__,

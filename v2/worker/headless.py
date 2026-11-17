@@ -249,7 +249,9 @@ def run_headless(
     success = reason_kind == SUCCESS_REASON_KIND
     if timed_out:
         # 超时 ⇒ 一轮没跑完 ⇒ 强制失败（哪怕已经收到过 completed 的那一轮）。
+        # 必须显式标 timeout：空 reason 会被链判成 tool_error，网关还会自动重试。
         success = False
+        reason_kind = "timeout"
 
     return WorkerResult(
         text=text,

@@ -1736,8 +1736,9 @@ def test_gateway_records_task_created_and_event(tmp_path: Path) -> None:
     """飞书消息 ⇒ 先建任务账，再记一条进度事件（不阻塞主流程）。"""
     calls: list[tuple[str, dict]] = []
 
-    def recorder(action: str, payload: dict) -> None:
+    def recorder(action: str, payload: dict) -> str | None:
         calls.append((action, dict(payload)))
+        return "task-1" if action == "created" else None
 
     gw, _api, _runner, _resolver = _make_gateway(tmp_path, task_recorder=recorder)
     result = gw.handle_message(_msg())
@@ -1765,8 +1766,9 @@ def test_task_written_before_runner_failure(tmp_path: Path) -> None:
     """网关/worker 在派单前挂掉，任务与原文仍先落在任务账。"""
     calls: list[tuple[str, dict]] = []
 
-    def recorder(action: str, payload: dict) -> None:
+    def recorder(action: str, payload: dict) -> str | None:
         calls.append((action, dict(payload)))
+        return "task-1" if action == "created" else None
 
     def boom(*_args, **_kwargs):
         raise RuntimeError("worker 崩了")
@@ -1777,6 +1779,10 @@ def test_task_written_before_runner_failure(tmp_path: Path) -> None:
     assert calls and calls[0][0] == "created"
     assert calls[0][1]["event_id"]
     assert calls[0][1]["prompt_preview"]
+    assert any(
+        action == "event" and payload.get("type") == "failed"
+        for action, payload in calls
+    )
 
 
 def test_replay_pending_message(tmp_path: Path) -> None:
@@ -1831,3 +1837,5 @@ def test_early_task_gets_run_id_on_dispatch(tmp_path: Path) -> None:
     assigned = [p for a, p in calls if a == "event" and p.get("type") == "assigned"]
     assert assigned and assigned[0]["run_id"] == "run-bind"
     assert assigned[0]["task_id"]
+    started = [p for a, p in calls if a == "event" and p.get("type") == "started"]
+    assert started and started[0]["run_id"] == "run-bind"
