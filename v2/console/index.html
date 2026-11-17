@@ -3965,6 +3965,9 @@ async function openTaskDrawer(taskId) {
     quick.push('<button class="btn" data-task-action="retry">重试</button>');
     quick.push('<button class="btn" data-task-action="local">换本地 Agent</button>');
   }
+  if (!task.run_id && ["todo", "human", "blocked", "rejected", "failed"].includes(task.status)) {
+    quick.push('<button class="btn" data-task-action="orca">派到 Orca</button>');
+  }
   if (quick.length) {
     html += '<div class="drawer__section drawer__decision"><h3>决策</h3><div class="drawer__actions">'
       + quick.join("") + "</div>"
@@ -4157,6 +4160,18 @@ async function taskLocalRetryAction(taskId) {
     kind: taskDispatchKind(task.task_type || "general"),
   });
   if (!out.ok) { alert("本地派单失败：" + errText(out)); return; }
+  await loadBoard();
+  await openTaskDrawer(taskId);
+}
+
+async function taskOrcaAction(taskId) {
+  if (!window.confirm("在 Orca 新建可见 worktree（Claude chat）执行这条任务？")) { return; }
+  const out = await postJSON("/api/tasks/" + encodeURIComponent(taskId) + "/orca", {
+    agent: "claude", activate: true,
+  });
+  if (!out.ok) { alert("Orca 派发失败：" + errText(out)); return; }
+  const ws = (out.payload && out.payload.workspace) || {};
+  alert("已派到 Orca：" + (ws.display_name || ws.worktree_id || "worktree") + "\n可在 Orca 面板查看进度。");
   await loadBoard();
   await openTaskDrawer(taskId);
 }
@@ -5271,6 +5286,7 @@ $("drawer-body").addEventListener("click", function (event) {
     if (action === "reject") { taskRejectAction(taskId); return; }
     if (action === "retry") { taskRetryAction(taskId); return; }
     if (action === "local") { taskLocalRetryAction(taskId); return; }
+    if (action === "orca") { taskOrcaAction(taskId); return; }
   }
   const btn = event.target.closest("[data-task-event]");
   if (!btn) { return; }

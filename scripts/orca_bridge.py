@@ -201,12 +201,14 @@ def append_event(
     agent: str = "",
     run_id: str = "",
     message: str = "",
+    idempotency_key: str = "",
 ) -> dict[str, Any]:
     body = {
         "type": event_type,
         "agent": agent,
         "run_id": run_id,
         "note": message,
+        "idempotency_key": idempotency_key,
     }
     value = _http_json(
         "POST",
@@ -584,6 +586,85 @@ def sync_task(
     return result
 
 
+def list_tasks(*, console_base: str, limit: int = 100) -> list[dict[str, Any]]:
+    value = _http_json("GET", f"{console_base}/api/tasks?limit={int(limit)}")
+    items = value.get("items") if isinstance(value, dict) else None
+    return [item for item in (items or []) if isinstance(item, dict)]
+
+
+def watch_once(
+    *,
+    console_base: str,
+    orca: str,
+    token: str | None = None,
+    runner: Runner = _run,
+) -> dict[str, Any]:
+    """同步一轮 Orca 任务：完成后写 ``submitted``，不替人做验收。
+
+    只有 ``agent=orca:*``、``status=doing`` 且带 ``run_id`` 的任务归 Orca 管；
+    完成后进 ``review``（不是 done）。这样人仍可在班底看板上验收。
+    """
+
+    write_token = resolve_token(token)
+    changed: list[dict[str, Any]] = []
+    for task in list_tasks(console_base=console_base):
+        task_id = str(task.get("id") or "")
+        agent = str(task.get("agent") or "")
+        if not task_id or not agent.startswith("orca:") or str(task.get("status") or "") != "doing":
+            continue
+        try:
+            state = sync_task(
+                task_id,
+                console_base=console_base,
+                orca=orca,
+                runner=runner,
+            )
+        except BridgeError as exc:
+            changed.append({"task_id": task_id, "ok": False, "error": str(exc)})
+            continue
+        if not state.get("done"):
+            continue
+        event_type = "failed" if str(state.get("agent_state") or "") == "failed" else "submitted"
+        append_event(
+            task_id,
+            event_type,
+            console_base=console_base,
+            token=write_token,
+            agent=agent,
+            run_id=str(state.get("workspace_id") or ""),
+            message=str(state.get("last_message") or "Orca worker 已结束")[:500],
+            idempotency_key=f"orca-watch:{task_id}:{state.get('workspace_id')}",
+        )
+        changed.append({"task_id": task_id, "ok": True, "event": event_type})
+    return {"changed": changed, "count": len(changed)}
+
+
+def watch_loop(
+    *,
+    console_base: str,
+    orca: str,
+    interval: float = 15.0,
+    once: bool = False,
+    token: str | None = None,
+    runner: Runner = _run,
+) -> dict[str, Any]:
+    """持续同步；``once`` 只跑一轮（测试/手工巡检）。"""
+
+    if once:
+        return watch_once(
+            console_base=console_base, orca=orca, token=token, runner=runner
+        )
+    import time
+
+    while True:
+        result = watch_once(
+            console_base=console_base, orca=orca, token=token, runner=runner
+        )
+        if result.get("changed"):
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+        time.sleep(max(5.0, float(interval)))
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Orca ↔ 班底 A 方案桥")
     parser.add_argument("--console", default=None, help="班底控制台地址")
@@ -603,6 +684,10 @@ def _parser() -> argparse.ArgumentParser:
     sync.add_argument("--verdict", default="PASS", choices=("PASS", "FAIL", "UNKNOWN"))
     sync.add_argument("--summary", default="")
     sync.add_argument("--tests-detail", default="")
+
+    watch = sub.add_parser("watch", help="轮询 Orca 并把完成态写回班底（进 review）")
+    watch.add_argument("--interval", type=float, default=15.0)
+    watch.add_argument("--once", action="store_true")
     return parser
 
 
@@ -619,6 +704,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 repo_path=args.repo_path,
                 agent=args.agent,
                 activate=args.activate,
+            )
+        elif args.command == "watch":
+            value = watch_loop(
+                console_base=console_base,
+                orca=orca,
+                interval=args.interval,
+                once=args.once,
             )
         else:
             value = sync_task(

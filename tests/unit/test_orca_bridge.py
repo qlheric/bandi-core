@@ -197,6 +197,42 @@ def test_sync_task_does_not_write_by_default(
     assert called == []
 
 
+def test_watch_once_marks_done_as_review_not_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = _task("doing", "repo-1::wt")
+    task["agent"] = "orca:claude"
+    monkeypatch.setattr(bridge, "list_tasks", lambda console_base: [task])
+    monkeypatch.setattr(
+        bridge,
+        "sync_task",
+        lambda task_id, console_base, orca, runner: {
+            "task_id": task_id,
+            "workspace_id": "repo-1::wt",
+            "agent_state": "done",
+            "done": True,
+            "last_message": "finished",
+        },
+    )
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        bridge,
+        "append_event",
+        lambda task_id, event_type, **kwargs: events.append(
+            {"task_id": task_id, "type": event_type, **kwargs}
+        ),
+    )
+    result = bridge.watch_once(
+        console_base="http://127.0.0.1:18086",
+        orca="orca",
+        token="test-token",
+        runner=lambda cmd: _proc(),
+    )
+    assert result["count"] == 1
+    assert events[0]["type"] == "submitted"
+    assert events[0]["idempotency_key"] == "orca-watch:task_x:repo-1::wt"
+
+
 def test_sync_task_writes_result_only_when_asked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

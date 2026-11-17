@@ -41,8 +41,38 @@ python scripts/orca_bridge.py sync --task-id <id> --write-result --verdict PASS 
 
 自动验证任务：`task_c01fcb4037`，Orca workspace `bandi-task_c01fcb4037-chat`；`start` 后状态 `doing`，`sync --write-result --verdict PASS` 后班底 `done`。
 
+## 控制台 API / UI / watcher（已连接）
+
+### API
+
+- `GET /api/tasks/{id}/orca`：只读 Orca 状态，不写任务账。
+- `POST /api/tasks/{id}/orca`：派到 Orca chat worktree，写 `assigned/started`；返回 `workspace`。
+- `POST /api/tasks/{id}/orca/sync`：读 Orca；只有 `write_result=true` 才回写 `/result`。
+- 三个端点都走控制台统一 token 闸；写操作写 `audit.jsonl`。
+
+### UI
+
+任务抽屉里新增「派到 Orca」按钮（仅无 `run_id` 且可派状态显示），调用 `POST /api/tasks/{id}/orca` 并提示 workspace；不再需要手工跑 CLI。
+
+### watcher
+
+```powershell
+python scripts/orca_bridge.py watch --once
+python scripts/orca_bridge.py watch --interval 15
+```
+
+- 只处理 `agent=orca:*`、`status=doing`、有 `run_id` 的任务。
+- worker 完成后写 `submitted` 事件，任务进 **review**（不自动 done），保留人工验收。
+- 失败写 `failed`；同一 workspace 用幂等键，不重复写。
+- 当前是**显式运行的 watcher**，尚未注册为 Windows 计划任务；这样不会在没人看时自动验收。
+
+### 端到端验证
+
+- 任务 `task_ab1a793705`：API `start` → Orca workspace `bandi-task_ab1a793705-chat` → Claude 完成 → watcher 写 `submitted`（`review`）→ `sync write_result=true` → `done`（report PASS 自动验收）。
+- 回归：`tests/unit/test_console_server.py` + `tests/unit/test_orca_bridge.py` = **148 passed**。
+
 ## 下一步
 
-1. 把 `start` 接入 Bandi `POST /api/dispatch` 的 `orca:<agent>` 分支。
-2. `sync` 挂后台 watcher 或在 worker 完成回调时触发；失败只写 `blocked`，不自动 done。
-3. 增加 UI 入口/按钮，避免每次手工跑 CLI。
+1. 观察 watcher 实际运行节奏，再决定是否注册为 Windows 计划任务。
+2. 若要自动验收，必须补机器可核的 evidence 判据；当前保持 review 由人签。
+3. 把 Orca 失败分类映射到 Bandi `blocked/needs_human` 的细分码。

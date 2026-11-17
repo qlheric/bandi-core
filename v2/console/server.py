@@ -1517,6 +1517,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._serve_task_create(body)
                 return
 
+            if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "orca" and method == "POST":
+                self._serve_task_orca_start(urllib.parse.unquote(parts[2]), body)
+                return
+
+            if len(parts) == 5 and parts[1] == "tasks" and parts[3] == "orca" and parts[4] == "sync" and method == "POST":
+                self._serve_task_orca_sync(urllib.parse.unquote(parts[2]), body)
+                return
+
             if len(parts) == 4 and parts[1] == "tasks" and parts[3] == "dependencies" and method == "POST":
                 self._serve_task_dependencies(urllib.parse.unquote(parts[2]), body)
                 return
@@ -1710,6 +1718,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         if parts == ["tasks"]:
             self._serve_tasks(query)
+            return
+        if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "orca":
+            self._serve_task_orca_status(urllib.parse.unquote(parts[1]))
             return
         if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "a2a":
             self._serve_task_a2a(urllib.parse.unquote(parts[1]))
@@ -2678,6 +2689,112 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._send_coded_error(404, "not_found", f"没有这个任务：{task_id}")
             return
         self._send_json(200, task)
+
+    def _serve_task_orca_status(self, task_id: str) -> None:
+        """`GET /api/tasks/{id}/orca` —— 读 Orca worktree 的当前状态（只读）。"""
+        try:
+            from scripts import orca_bridge
+        except ImportError as exc:
+            self._send_coded_error(500, "orca_bridge_missing", str(exc))
+            return
+        try:
+            value = orca_bridge.sync_task(
+                task_id,
+                console_base=self._console_base(),
+                orca=orca_bridge.resolve_orca_cli(),
+            )
+        except orca_bridge.BridgeError as exc:
+            self._send_coded_error(400, "orca_error", str(exc))
+            return
+        self._send_json(200, value)
+
+    def _console_base(self) -> str:
+        """本控制台自己的回环地址（供桥接器读取任务/事件）。"""
+        try:
+            port = int(self.server.server_address[1])
+        except (AttributeError, IndexError, TypeError, ValueError):
+            port = DEFAULT_PORT
+        return f"http://127.0.0.1:{port}"
+
+    def _serve_task_orca_start(self, task_id: str, body: Mapping[str, Any]) -> None:
+        """`POST /api/tasks/{id}/orca` —— 把任务派到 Orca 可见 chat worktree。"""
+        action = "task.orca.start"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(
+            action, actor="console-token", target={"task_id": task_id},
+            result=_WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        started = time.monotonic()
+        try:
+            from scripts import orca_bridge
+        except ImportError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "orca_bridge_missing", str(exc))
+            return
+        try:
+            value = orca_bridge.start_task(
+                task_id,
+                console_base=self._console_base(),
+                orca=orca_bridge.resolve_orca_cli(),
+                repo_path=str(body.get("repo_path") or self.app.repo_root),
+                agent=str(body.get("agent") or "claude"),
+                activate=bool(body.get("activate")),
+                token=self.app.get_token(),
+            )
+        except orca_bridge.BridgeError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "orca_error", str(exc))
+            return
+        except OSError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        self._finish_write_log(
+            write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+            before=None, after={"task_id": task_id, "workspace": value.get("workspace", {})},
+        )
+        self._send_json(202, value)
+
+    def _serve_task_orca_sync(self, task_id: str, body: Mapping[str, Any]) -> None:
+        """`POST /api/tasks/{id}/orca/sync` —— 读/回写 Orca 结果。"""
+        action = "task.orca.sync"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(
+            action, actor="console-token", target={"task_id": task_id},
+            result=_WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        started = time.monotonic()
+        try:
+            from scripts import orca_bridge
+        except ImportError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "orca_bridge_missing", str(exc))
+            return
+        try:
+            value = orca_bridge.sync_task(
+                task_id,
+                console_base=self._console_base(),
+                orca=orca_bridge.resolve_orca_cli(),
+                workspace_id=str(body.get("workspace") or "") or None,
+                write_result=bool(body.get("write_result")),
+                verdict=str(body.get("verdict") or "PASS"),
+                summary=str(body.get("summary") or ""),
+                tests_detail=str(body.get("tests_detail") or ""),
+                token=self.app.get_token() if body.get("write_result") else None,
+            )
+        except orca_bridge.BridgeError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(400, "orca_error", str(exc))
+            return
+        except OSError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        self._finish_write_log(
+            write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+            before=None, after={"task_id": task_id, "done": value.get("done")},
+        )
+        self._send_json(200, value)
 
     def _serve_task_a2a(self, task_id: str) -> None:
         """`GET /api/tasks/{id}/a2a` —— 导出 A2A v1.0 形状（只读）。"""
