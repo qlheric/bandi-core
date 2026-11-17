@@ -94,6 +94,15 @@ python scripts/orca_bridge.py watch --interval 15
 - watcher 实现在 `v2/console/orca_watch.py`；`scripts/orca_watch.py` 只保留兼容导出。
 - `v2/console/server.py` 不再 import `scripts`，健康接口读 v2 watcher 心跳。
 
+## P2 控制面闭环（2026-11-18）
+
+- **失败/超时**：watcher 新增
+  - `BANDI_ORCA_START_GRACE_MIN`（缺省 5）：workspace 丢失超过 grace ⇒ 写 `failed`；
+  - `BANDI_ORCA_TASK_TIMEOUT_MIN`（缺省 1440）：超过运行阈值 ⇒ 写 `needs_human`，不假装完成；
+  - 所有失败/超时事件带幂等键，重复轮询不重复落账。
+- **活跃视图**：新增 `GET /api/orca/active`；控制台业务看板顶部显示「Orca 活跃」，列出 agent/状态/运行时长。
+- JS 语法检查：`node --check` 通过；此前任务表单多余引号的阻断已修。
+
 ## 下一步
 
 1. 观察 watcher 30s 轮询对 Orca 的开销；已随控制台常驻，不再单独注册计划任务。

@@ -689,26 +689,110 @@ def list_tasks(*, console_base: str, limit: int = 100) -> list[dict[str, Any]]:
     return [item for item in (items or []) if isinstance(item, dict)]
 
 
+def active_tasks(
+    *,
+    console_base: str,
+    orca: str,
+    now: float | None = None,
+    runner: Runner = _run,
+) -> dict[str, Any]:
+    """列出班里归 Orca 管、尚未终态的任务及其实时状态（只读）。"""
+
+    rows: list[dict[str, Any]] = []
+    for task in list_tasks(console_base=console_base):
+        agent = str(task.get("agent") or "")
+        status = str(task.get("status") or "")
+        if not agent.startswith("orca:") or status not in {"doing", "review"}:
+            continue
+        run_id = str(task.get("run_id") or "")
+        row: dict[str, Any] = {
+            "task_id": str(task.get("id") or ""),
+            "title": str(task.get("title") or ""),
+            "status": status,
+            "agent": agent,
+            "workspace_id": run_id,
+            "age_min": round(_task_age_minutes(task, now=now), 1),
+        }
+        if run_id:
+            try:
+                state = sync_task(
+                    str(task.get("id") or ""),
+                    console_base=console_base,
+                    orca=orca,
+                    runner=runner,
+                )
+                row.update(
+                    orca_status=state.get("orca_status"),
+                    agent_state=state.get("agent_state"),
+                    done=state.get("done"),
+                    last_message=str(state.get("last_message") or "")[:160],
+                )
+            except BridgeError as exc:
+                row.update(orca_status="unavailable", agent_state="", done=False, error=str(exc))
+        rows.append(row)
+    return {"items": rows, "count": len(rows)}
+
+
+def _env_minutes(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else 0.0
+
+
+def _task_age_minutes(task: Mapping[str, Any], *, now: float | None = None) -> float:
+    from datetime import datetime, timezone
+
+    raw = str(task.get("created_at") or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    current = datetime.now(timezone.utc) if now is None else datetime.fromtimestamp(now, timezone.utc)
+    return max(0.0, (current - moment.astimezone(timezone.utc)).total_seconds() / 60.0)
+
+
 def watch_once(
     *,
     console_base: str,
     orca: str,
     token: str | None = None,
     runner: Runner = _run,
+    now: float | None = None,
+    timeout_min: float | None = None,
+    start_grace_min: float | None = None,
 ) -> dict[str, Any]:
-    """同步一轮 Orca 任务：完成后写 ``submitted``，不替人做验收。
+    """同步一轮 Orca 任务：完成/失败/超时都收敛，不替人做验收。
 
     只有 ``agent=orca:*``、``status=doing`` 且带 ``run_id`` 的任务归 Orca 管；
-    完成后进 ``review``（不是 done）。这样人仍可在班底看板上验收。
+    - 正常完成 ⇒ ``submitted``（review，不自动 done）
+    - worker 失败 ⇒ ``failed``（blocked）
+    - workspace 丢失超过 grace ⇒ ``failed``
+    - 运行超过 timeout ⇒ ``needs_human``（不假装完成）
+    所有状态事件带幂等键，重复轮询不会重复落账。
     """
 
     write_token = resolve_token(token)
+    timeout = _env_minutes("BANDI_ORCA_TASK_TIMEOUT_MIN", 1440.0) if timeout_min is None else timeout_min
+    grace = _env_minutes("BANDI_ORCA_START_GRACE_MIN", 5.0) if start_grace_min is None else start_grace_min
     changed: list[dict[str, Any]] = []
     for task in list_tasks(console_base=console_base):
         task_id = str(task.get("id") or "")
         agent = str(task.get("agent") or "")
-        if not task_id or not agent.startswith("orca:") or str(task.get("status") or "") != "doing":
+        run_id = str(task.get("run_id") or "").strip()
+        if (
+            not task_id
+            or not agent.startswith("orca:")
+            or str(task.get("status") or "") != "doing"
+            or not run_id
+        ):
             continue
+        age = _task_age_minutes(task, now=now)
         try:
             state = sync_task(
                 task_id,
@@ -717,9 +801,34 @@ def watch_once(
                 runner=runner,
             )
         except BridgeError as exc:
-            changed.append({"task_id": task_id, "ok": False, "error": str(exc)})
+            if "找不到 workspace" in str(exc) and age >= grace:
+                append_event(
+                    task_id,
+                    "failed",
+                    console_base=console_base,
+                    token=write_token,
+                    agent=agent,
+                    run_id=run_id,
+                    message=f"Orca workspace 丢失（{age:.0f} 分钟）：{exc}"[:500],
+                    idempotency_key=f"orca-lost:{task_id}:{run_id}",
+                )
+                changed.append({"task_id": task_id, "ok": True, "event": "failed"})
+            else:
+                changed.append({"task_id": task_id, "ok": False, "error": str(exc)})
             continue
         if not state.get("done"):
+            if timeout and age >= timeout:
+                append_event(
+                    task_id,
+                    "needs_human",
+                    console_base=console_base,
+                    token=write_token,
+                    agent=agent,
+                    run_id=run_id,
+                    message=f"Orca worker 已运行 {age:.0f} 分钟，超过 {timeout:.0f} 分钟阈值，等待人工处理",
+                    idempotency_key=f"orca-timeout:{task_id}:{run_id}:{timeout}",
+                )
+                changed.append({"task_id": task_id, "ok": True, "event": "needs_human"})
             continue
         event_type = "failed" if str(state.get("agent_state") or "") == "failed" else "submitted"
         append_event(
@@ -728,7 +837,7 @@ def watch_once(
             console_base=console_base,
             token=write_token,
             agent=agent,
-            run_id=str(state.get("workspace_id") or ""),
+            run_id=str(state.get("workspace_id") or run_id),
             message=str(state.get("last_message") or "Orca worker 已结束")[:500],
             idempotency_key=f"orca-watch:{task_id}:{state.get('workspace_id')}",
         )

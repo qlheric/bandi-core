@@ -1145,6 +1145,12 @@ body {
 
 
 .board__actions { display: flex; align-items: center; gap: 10px; }
+.orca-active { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--rule); background: var(--paper-2, rgba(127,127,127,.06)); font-family: var(--font-mono); font-size: 11px; }
+.orca-active__label { color: var(--accent); letter-spacing: .12em; text-transform: uppercase; }
+.orca-active__empty { color: var(--muted, #888); }
+.orca-active__item { padding: 2px 7px; border: 1px solid var(--rule); border-radius: 999px; white-space: nowrap; }
+.orca-active__item.is-done { opacity: .65; }
+.orca-active__item.is-bad { border-color: #b44; color: #b44; }
 .task-form { display: flex; flex-direction: column; gap: 14px; }
 .task-form label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--ink-faint); }
 .task-form input, .task-form select, .task-form textarea { font-family: var(--font-ui); font-size: 14.5px; color: var(--ink); padding: 9px 11px; border: 1px solid var(--rule); border-radius: 9px; background: var(--panel); }
@@ -2054,6 +2060,7 @@ button, input, select, textarea { font-family: var(--font-ui); }
           <button class="btn" id="btn-task-new">＋ 记一条业务</button>
         </div>
       </div>
+      <div id="orca-active" class="orca-active"></div>
       <div id="board" class="board"></div>
     </section>
 
@@ -3492,6 +3499,29 @@ const BOARD_STATE = {
   failed: "bad", timeout: "bad", cancelled: "bad", outcome_unknown: "bad", degraded: "bad",
 };
 
+async function loadOrcaActive() {
+  const box = $("orca-active");
+  if (!box) { return; }
+  const res = await getJSON("/api/orca/active");
+  if (!res.ok || !res.payload) {
+    box.innerHTML = '<span class="orca-active__label">Orca 活跃</span><span class="orca-active__empty">取不到</span>';
+    return;
+  }
+  const items = res.payload.items || [];
+  if (!items.length) {
+    box.innerHTML = '<span class="orca-active__label">Orca 活跃</span><span class="orca-active__empty">没有运行中的 Orca worker</span>';
+    return;
+  }
+  box.innerHTML = '<span class="orca-active__label">Orca 活跃 ' + items.length + '</span>'
+    + items.map(function (item) {
+      const agent = String(item.agent || "").replace("orca:", "") || "—";
+      const state = item.agent_state || item.status || "—";
+      const cls = item.done ? " is-done" : (item.error ? " is-bad" : "");
+      return '<span class="orca-active__item' + cls + '" title="' + esc(item.workspace_id || "") + '">'
+        + esc(agent) + ' · ' + esc(state) + ' · ' + esc(item.age_min || 0) + 'm</span>';
+    }).join("");
+}
+
 async function loadBoard() {
   const res = await getJSON("/api/board");
   const box = $("board");
@@ -3506,6 +3536,7 @@ async function loadBoard() {
   const cards = dedupeBoardCards((payload.cards || []).filter(function (c) { return c.kind !== "run"; }));
   const errors = payload.errors || [];
   note.textContent = cards.length + " 条业务 · 实时聚合";
+  loadOrcaActive();
 
   let html = "";
   if (errors.length) {

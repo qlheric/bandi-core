@@ -264,7 +264,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-17-orca-p2"
+CONSOLE_BUILD = "2026-11-17-orca-p3"
 
 #: **禁用端口** —— 这两个是 M1 的（18080 是 M1 的历史默认、18085 是本机实际在用）
 #: ⇒ 控制台占了会直接把 M1 顶掉。
@@ -1723,6 +1723,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if parts == ["approvals"]:
             self._serve_approvals()
             return
+        if parts == ["orca", "active"]:
+            self._serve_orca_active()
+            return
         if parts == ["tasks"]:
             self._serve_tasks(query)
             return
@@ -2674,6 +2677,26 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 "audit_id": entry_id,
             },
         )
+
+    def _serve_orca_active(self) -> None:
+        """`GET /api/orca/active` —— 班里活跃 Orca 任务（只读）。"""
+        try:
+            from v2.console import orca as orca_bridge
+        except ImportError as exc:
+            self._send_coded_error(500, "orca_bridge_missing", str(exc))
+            return
+        try:
+            value = orca_bridge.active_tasks(
+                console_base=self._console_base(),
+                orca=orca_bridge.resolve_orca_cli(),
+            )
+        except orca_bridge.BridgeError as exc:
+            self._send_coded_error(400, "orca_error", str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - 健康视图不许把控制台打崩
+            self._send_coded_error(500, "orca_error", f"{type(exc).__name__}: {exc}")
+            return
+        self._send_json(200, value)
 
     def _serve_tasks(self, query: Mapping[str, list[str]]) -> None:
         """`GET /api/tasks?limit=N` —— 任务账（只读）。"""

@@ -249,6 +249,111 @@ def test_cancel_task_removes_workspace_and_returns_human(
     assert events[0]["run_id"] == "repo-1::wt"
 
 
+def _old_task(now: float, *, minutes: float = 30) -> dict[str, Any]:
+    from datetime import datetime, timezone, timedelta
+
+    task = _task("doing", "repo-1::wt")
+    task["agent"] = "orca:claude"
+    task["created_at"] = (datetime.fromtimestamp(now, timezone.utc) - timedelta(minutes=minutes)).isoformat()
+    return task
+
+
+def test_active_tasks_only_returns_orca_inflight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    running = _task("doing", "repo-1::wt")
+    running["agent"] = "orca:claude"
+    done = _task("done", "")
+    other = _task("doing", "")
+    other["agent"] = "worker:default"
+    monkeypatch.setattr(bridge, "list_tasks", lambda console_base: [running, done, other])
+    monkeypatch.setattr(
+        bridge,
+        "sync_task",
+        lambda task_id, console_base, orca, runner: {
+            "task_id": task_id,
+            "workspace_id": "repo-1::wt",
+            "orca_status": "in-progress",
+            "agent_state": "working",
+            "done": False,
+            "last_message": "",
+        },
+    )
+    payload = bridge.active_tasks(
+        console_base="http://127.0.0.1:18086",
+        orca="orca",
+        runner=lambda cmd: _proc(),
+    )
+    assert payload["count"] == 1
+    assert payload["items"][0]["agent"] == "orca:claude"
+    assert payload["items"][0]["agent_state"] == "working"
+
+
+def test_watch_once_marks_timeout_as_needs_human(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1_800_000_000.0
+    task = _old_task(now, minutes=30)
+    monkeypatch.setattr(bridge, "list_tasks", lambda console_base: [task])
+    monkeypatch.setattr(
+        bridge,
+        "sync_task",
+        lambda task_id, console_base, orca, runner: {
+            "task_id": task_id,
+            "workspace_id": "repo-1::wt",
+            "agent_state": "working",
+            "done": False,
+            "last_message": "",
+        },
+    )
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        bridge, "append_event",
+        lambda task_id, event_type, **kwargs: events.append({"type": event_type, **kwargs}),
+    )
+    result = bridge.watch_once(
+        console_base="http://127.0.0.1:18086",
+        orca="orca",
+        token="test-token",
+        runner=lambda cmd: _proc(),
+        now=now,
+        timeout_min=10,
+        start_grace_min=5,
+    )
+    assert result["count"] == 1
+    assert events[0]["type"] == "needs_human"
+    assert "超过" in events[0]["message"]
+
+
+def test_watch_once_marks_lost_workspace_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1_800_000_000.0
+    task = _old_task(now, minutes=10)
+    monkeypatch.setattr(bridge, "list_tasks", lambda console_base: [task])
+
+    def lost(task_id, **kwargs):
+        raise bridge.BridgeError("Orca 找不到 workspace：repo-1::wt")
+
+    monkeypatch.setattr(bridge, "sync_task", lost)
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        bridge, "append_event",
+        lambda task_id, event_type, **kwargs: events.append({"type": event_type, **kwargs}),
+    )
+    result = bridge.watch_once(
+        console_base="http://127.0.0.1:18086",
+        orca="orca",
+        token="test-token",
+        runner=lambda cmd: _proc(),
+        now=now,
+        timeout_min=10,
+        start_grace_min=5,
+    )
+    assert result["count"] == 1
+    assert events[0]["type"] == "failed"
+
+
 def test_watch_once_marks_done_as_review_not_done(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
