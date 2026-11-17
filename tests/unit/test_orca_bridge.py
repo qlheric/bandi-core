@@ -1,0 +1,235 @@
+"""Orca 桥的纯单元测试：命令安全、事件顺序、结果回写开关。"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import orca_bridge as bridge  # noqa: E402
+
+
+def _proc(stdout: str = "", code: int = 0) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(
+        args=["orca"], returncode=code, stdout=stdout, stderr=""
+    )
+
+
+def _launch_payload(kind: str = "structured") -> dict[str, Any]:
+    return {
+        "result": {
+            "worktree": {
+                "id": "repo-1::C:/tmp/bandi-task_x-chat",
+                "displayName": "bandi-task_x-chat",
+                "path": "C:/tmp/bandi-task_x-chat",
+                "branch": "refs/heads/bandi-task_x-chat",
+            },
+            "launch": {
+                "outcome": {"kind": kind, "handle": "structured-handle"},
+                "prompt": {"outcome": "journaled"},
+                "operationId": "op-1",
+            },
+        }
+    }
+
+
+def _task(status: str = "todo", run_id: str = "") -> dict[str, Any]:
+    return {
+        "id": "task_x",
+        "title": "只读报告",
+        "prompt_preview": "读 README 并汇报",
+        "task_type": "report",
+        "acceptance": ["给出 3 条事实"],
+        "status": status,
+        "run_id": run_id,
+    }
+
+
+def test_build_prompt_contains_task_id_and_readonly_constraint() -> None:
+    prompt = bridge.build_prompt(_task())
+    assert "task_x" in prompt
+    assert "只读" in prompt
+    assert "给出 3 条事实" in prompt
+
+
+def test_worktree_command_is_chat_and_never_bypass() -> None:
+    cmd = bridge.build_worktree_command(
+        orca="orca",
+        repo_id="repo-1",
+        name="bandi-task_x-chat",
+        prompt="do it",
+        agent="claude",
+        activate=True,
+    )
+    assert cmd[:3] == ["orca", "worktree", "create"]
+    assert "--surface" in cmd
+    assert cmd[cmd.index("--surface") + 1] == "chat"
+    assert "--activate" in cmd
+    joined = " ".join(cmd)
+    assert "dangerously-skip-permissions" not in joined
+    assert "--surface terminal" not in joined
+
+
+def test_parse_launch_accepts_chat() -> None:
+    parsed = bridge.parse_worktree_launch(_launch_payload())
+    assert parsed["worktree_id"].endswith("bandi-task_x-chat")
+    assert parsed["launch_kind"] == "structured"
+    assert parsed["handle"] == "structured-handle"
+
+
+def test_parse_launch_rejects_terminal_bypass() -> None:
+    with pytest.raises(bridge.BridgeError, match="拒绝 terminal"):
+        bridge.parse_worktree_launch(_launch_payload("terminal"))
+
+
+def test_resolve_repo_id_uses_existing_repo_without_registering() -> None:
+    calls: list[list[str]] = []
+    repo_path = str(REPO_ROOT)
+
+    def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        return _proc(json.dumps({"result": {"repos": [{"id": "repo-1", "path": repo_path}]}}))
+
+    assert bridge.resolve_repo_id("orca", repo_path=repo_path, runner=runner) == "repo-1"
+    assert len(calls) == 1
+    assert "add" not in calls[0]
+
+
+def test_resolve_repo_id_registers_when_missing() -> None:
+    calls: list[list[str]] = []
+
+    def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if "list" in cmd:
+            return _proc(json.dumps({"result": {"repos": []}}))
+        return _proc(json.dumps({"result": {"repo": {"id": "repo-new"}}}))
+
+    assert bridge.resolve_repo_id("orca", repo_path=REPO_ROOT, runner=runner) == "repo-new"
+    assert len(calls) == 2
+    assert "add" in calls[1]
+
+
+def test_start_task_writes_assigned_then_started(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, str, str]] = []
+
+    def fake_append(task_id: str, event_type: str, **kwargs: Any) -> dict[str, Any]:
+        events.append((task_id, event_type, kwargs.get("run_id", "")))
+        return {"ok": True}
+
+    monkeypatch.setattr(bridge, "get_task", lambda task_id, console_base: _task())
+    monkeypatch.setattr(bridge, "append_event", fake_append)
+
+    def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if "list" in cmd:
+            return _proc(json.dumps({"result": {"repos": [{"id": "repo-1", "path": str(REPO_ROOT)}]}}))
+        return _proc(json.dumps(_launch_payload()))
+
+    result = bridge.start_task(
+        "task_x",
+        console_base="http://127.0.0.1:18086",
+        orca="orca",
+        repo_path=REPO_ROOT,
+        token="test-token",
+        runner=runner,
+    )
+    assert result["task_status"] == "doing"
+    assert result["workspace"]["launch_kind"] == "structured"
+    assert [item[1] for item in events] == ["assigned", "started"]
+    assert all(item[2] == result["workspace"]["worktree_id"] for item in events)
+
+
+def test_start_task_refuses_terminal_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bridge, "get_task", lambda task_id, console_base: _task())
+
+    def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if "list" in cmd:
+            return _proc(json.dumps({"result": {"repos": [{"id": "repo-1", "path": str(REPO_ROOT)}]}}))
+        return _proc(json.dumps(_launch_payload("terminal")))
+
+    with pytest.raises(bridge.BridgeError, match="拒绝 terminal"):
+        bridge.start_task(
+            "task_x",
+            console_base="http://127.0.0.1:18086",
+            orca="orca",
+            repo_path=REPO_ROOT,
+            token="test-token",
+            runner=runner,
+        )
+
+
+def test_sync_task_does_not_write_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        bridge, "get_task", lambda task_id, console_base: _task("doing", "repo-1::wt")
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_find_worktree",
+        lambda orca, workspace_id, runner: {
+            "status": "inactive",
+            "agents": [{"state": "done", "lastAssistantMessage": "done"}],
+        },
+    )
+    called: list[str] = []
+    monkeypatch.setattr(bridge, "record_result", lambda *a, **k: called.append("record"))
+
+    result = bridge.sync_task(
+        "task_x",
+        console_base="http://127.0.0.1:18086",
+        orca="orca",
+        runner=lambda cmd: _proc(),
+    )
+    assert result["done"] is True
+    assert result["last_message"] == "done"
+    assert called == []
+
+
+def test_sync_task_writes_result_only_when_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        bridge, "get_task", lambda task_id, console_base: _task("doing", "repo-1::wt")
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_find_worktree",
+        lambda orca, workspace_id, runner: {
+            "status": "inactive",
+            "agents": [
+                {"state": "done", "lastAssistantMessage": "report", "agentType": "claude"}
+            ],
+        },
+    )
+    seen: list[dict[str, Any]] = []
+
+    def fake_record(task_id: str, **kwargs: Any) -> dict[str, Any]:
+        seen.append({"task_id": task_id, **kwargs})
+        return {"task": {"status": "done"}}
+
+    monkeypatch.setattr(bridge, "record_result", fake_record)
+    result = bridge.sync_task(
+        "task_x",
+        console_base="http://127.0.0.1:18086",
+        orca="orca",
+        write_result=True,
+        verdict="PASS",
+        summary="ok",
+        token="test-token",
+        runner=lambda cmd: _proc(),
+    )
+    assert result["bandi_result"] == "done"
+    assert seen[0]["verdict"] == "PASS"
+    assert seen[0]["summary"] == "ok"

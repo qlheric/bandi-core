@@ -24,8 +24,25 @@ Orca 对 **Claude terminal agent** 硬编码 `--dangerously-skip-permissions`。
 
 **规则**：Bandi→Orca 的 Claude 任务一律用 `--surface chat`；禁止用默认 terminal 启动 Claude，除非 Orca 提供可验证的非 bypass 权限模式。其他 agent（Codex 等）同样要先核对启动参数。
 
+## 桥接器（已实现）
+
+`scripts/orca_bridge.py`：
+
+```powershell
+python scripts/orca_bridge.py start --task-id <id> [--activate]
+python scripts/orca_bridge.py sync --task-id <id>
+python scripts/orca_bridge.py sync --task-id <id> --write-result --verdict PASS --summary "..."
+```
+
+- `start`：读班底任务 → 找/注册 Orca repo → `worktree create --surface chat` → 写 `assigned/started`；返回 worktree id。
+- `sync`：读 Orca `worktree ps`，默认只读；只有 `--write-result` 才写回 `/api/tasks/{id}/result`，并把 Orca workspace 标为 `in-review`。
+- 安全：`--surface chat` 硬编码；`parse_worktree_launch` 拒绝 terminal，不提供 bypass 开关；token 只读本地文件/环境，不打印。
+- 单测：`tests/unit/test_orca_bridge.py`（10 passed）。
+
+自动验证任务：`task_c01fcb4037`，Orca workspace `bandi-task_c01fcb4037-chat`；`start` 后状态 `doing`，`sync --write-result --verdict PASS` 后班底 `done`。
+
 ## 下一步
 
-1. 写 `scripts/orca_bridge.py`：建班底任务 → 调 Orca CLI `worktree create --surface chat` → 记录 assigned/started。
-2. 结果回收：轮询 `orca worktree ps` 或读取 Orca 结果，写回 `/api/tasks/{id}/result`；失败写 `blocked`。
-3. 桥接器禁止把 token 写进 prompt/日志；只通过本地 token 文件访问控制台。
+1. 把 `start` 接入 Bandi `POST /api/dispatch` 的 `orca:<agent>` 分支。
+2. `sync` 挂后台 watcher 或在 worker 完成回调时触发；失败只写 `blocked`，不自动 done。
+3. 增加 UI 入口/按钮，避免每次手工跑 CLI。
