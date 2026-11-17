@@ -54,3 +54,23 @@ Qoder/Grok 的 CLI 已安装并在 PATH 中，但 Orca 启动日志尚未打印�
 - Orca 的 **chat** 是它自己的原生会话界面；**CLI** 是 agent 的原始终端。两者都由 Orca 启动，不是两套安装。
 - 桌面 IDE 应用不等于 CLI；这就是 Cursor/OpenCode/Qoder/Grok 之前“装了但 Orca 看不到”的原因。
 - 未在本机安装的 agent（Pi、OMP、Copilot、Amp 等）Orca 会报 `did not start (spawn ENOENT)`；这是正常的“未安装”，不是 Orca 故障。
+
+## 全量更新结果（2026-11-17 10:20）
+
+| CLI | 更新后版本 | 结果 |
+|---|---|---|
+| `cursor-agent` | 2026.11.13-eacade1 | 已是最新 |
+| `opencode` | 1.19.5 | npm 已是最新 |
+| `opencode2`（桌面自带） | 2.3.0 | 不变，Orca 支持 |
+| `qodercli` | 1.1.90 | 已是最新 |
+| `grok` | 1.0.77 | 已是最新 |
+| `kimi` | 2.6.1 | 已是最新 |
+| `claude` | 2.1.326 | 用户级前缀已更新；需要 PATH 先命中用户前缀 |
+| `codex` | 0.169.0 | 本地 CodexData 更新成功 |
+| `hermes` | 0.23.1 | **未更新**：GitHub API 403 rate limit |
+| `dsh` | 0.2.2-rc.3 | **故意不动**：npm 最新只有 0.2.2-rc.1，升级会降级 |
+| Orca | 1.4.261 | 已是最新 |
+
+- Orca 重新启动时把用户 npm 前缀放在 PATH 前面，因此 `claude` 2.1.326、`codex` 0.169.0 会优先生效。
+- Hermes 更新前会停/重启 Windows gateway；两次均在下载前被 GitHub API 限流拦住，版本保持 0.23.1。约 23 分钟后或提供 `GITHUB_TOKEN` 后可重试。
+- `claude update`/`codex update` 的机器级前缀 `G:\develop\node\node_global` 无写权限；Claude 用用户级 npm、Codex 用 `G:\CodexData\cli` 本地安装完成更新。
