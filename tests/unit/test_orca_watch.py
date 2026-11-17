@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import orca_watch  # noqa: E402
+from v2.console import orca_watch  # noqa: E402
 
 
 def test_watch_tick_writes_success_heartbeat(
@@ -92,3 +92,4 @@ def test_heartbeat_json_shape(tmp_path: Path) -> None:
     raw = json.loads((tmp_path / "orca-watch-heartbeat.json").read_text(encoding="utf-8"))
     assert raw["ok"] is True
     assert raw["ts"] == 123.0
+

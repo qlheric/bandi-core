@@ -1803,7 +1803,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             payload.get("gateway") or {}, Path(self.app.data_dir)
         )
         try:
-            from scripts.orca_watch import read_health as read_orca_watch_health
+            from v2.console.orca_watch import read_health as read_orca_watch_health
 
             payload["orca_watch"] = read_orca_watch_health(self.app.data_dir)
         except Exception as exc:  # noqa: BLE001 - 健康接口不许因可选 watcher 崩
@@ -2710,7 +2710,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     def _serve_task_orca_status(self, task_id: str) -> None:
         """`GET /api/tasks/{id}/orca` —— 读 Orca worktree 的当前状态（只读）。"""
         try:
-            from scripts import orca_bridge
+            from v2.console import orca as orca_bridge
         except ImportError as exc:
             self._send_coded_error(500, "orca_bridge_missing", str(exc))
             return
@@ -2743,7 +2743,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         )
         started = time.monotonic()
         try:
-            from scripts import orca_bridge
+            from v2.console import orca as orca_bridge
         except ImportError as exc:
             self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
             self._send_coded_error(500, "orca_bridge_missing", str(exc))
@@ -2802,7 +2802,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         )
         started = time.monotonic()
         try:
-            from scripts import orca_bridge
+            from v2.console import orca as orca_bridge
         except ImportError as exc:
             self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
             self._send_coded_error(500, "orca_bridge_missing", str(exc))
@@ -2843,7 +2843,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         )
         started = time.monotonic()
         try:
-            from scripts import orca_bridge
+            from v2.console import orca as orca_bridge
             value = orca_bridge.cancel_task(
                 task_id,
                 console_base=self._console_base(),
@@ -3729,4 +3729,5 @@ def serve(
         print("\n控制台停了。")
     finally:
         server.server_close()
+
 

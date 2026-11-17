@@ -164,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
     # 置 BANDI_ORCA_WATCH=0 可显式关闭。
     if os.environ.get("BANDI_ORCA_WATCH", "1") != "0":
         try:
-            from scripts.orca_watch import start_watcher
+            from v2.console.orca_watch import start_watcher
 
             interval = os.environ.get("BANDI_ORCA_WATCH_INTERVAL")
             start_watcher(
@@ -194,3 +194,4 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

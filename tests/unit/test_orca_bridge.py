@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import orca_bridge as bridge  # noqa: E402
+from v2.console import orca as bridge  # noqa: E402
 
 
 def _proc(stdout: str = "", code: int = 0) -> subprocess.CompletedProcess[str]:
@@ -386,3 +386,4 @@ def test_workspace_evidence_matches_task_type() -> None:
         runner=status(" M file.py\n"),
     )
     assert dirty["changed_files"] == 1
+

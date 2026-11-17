@@ -87,9 +87,15 @@ python scripts/orca_bridge.py watch --interval 15
   - 若 workspace 被 Hindsight/indexer 等程序占用，Orca 会拒绝删除；接口返回 **409 orca_workspace_busy**，需先在 Orca 面板关闭该 workspace，不会谎报取消。
 - 预算仍不能由 Bandi 硬扣：Orca 的 token/成本在其模型侧，Bandi 只做并发/任务状态；下一步要按 provider usage 补对账。
 
+### 模块位置
+
+- 桥实现已下沉到 `v2/console/orca.py`；`scripts/orca_bridge.py` 只保留 CLI 兼容入口。
+- watcher 实现在 `v2/console/orca_watch.py`；`scripts/orca_watch.py` 只保留兼容导出。
+- `v2/console/server.py` 不再 import `scripts`，健康接口读 v2 watcher 心跳。
+
 ## 下一步
 
 1. 观察 watcher 30s 轮询对 Orca 的开销；已随控制台常驻，不再单独注册计划任务。
 2. 自动验收仍只对 report/test PASS；代码类保持人工验收。
 3. 把 Orca 失败分类映射到 Bandi `blocked/needs_human` 的细分码。
-4. 预算对账、bridge 下沉到 `v2` 仍待做。
+4. 预算对账仍待做；bridge/watcher 已下沉到 `v2`。
