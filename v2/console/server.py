@@ -71,6 +71,9 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `POST /api/tasks/{id}/delegate` | 建子任务（父子/依赖；父任务 waiting_dependency） |
 | `POST /api/tasks/{id}/result` | 记录 Result Envelope；test FAIL/UNKNOWN 自动开 fix |
 | `POST /api/tasks/{id}/dependencies` | 改已有任务依赖（DAG 校验/不成环） |
+| `GET /api/tasks/{id}/orca` | Orca workspace 状态（只读；watcher 心跳见 `/api/health`） |
+| `POST /api/tasks/{id}/orca` | 派到 Orca chat worktree（token + 审批门 + 审计） |
+| `POST /api/tasks/{id}/orca/sync` | 读/回写 Orca 结果（`write_result=true` 时走证据门） |
 | `GET /api/routing` | **自动路由表**（`kind` ⇒ 链路；**只读**；TASK-060 / T20d） |
 | `GET /api/jobs/{job_id}` | **单个任务详情**（2D） |
 
@@ -1795,6 +1798,16 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         payload["gateway"] = gateway_heartbeat_status(
             payload.get("gateway") or {}, Path(self.app.data_dir)
         )
+        try:
+            from scripts.orca_watch import read_health as read_orca_watch_health
+
+            payload["orca_watch"] = read_orca_watch_health(self.app.data_dir)
+        except Exception as exc:  # noqa: BLE001 - 健康接口不许因可选 watcher 崩
+            payload["orca_watch"] = {
+                "ok": False,
+                "present": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
         payload["cached"] = bool(cached)
         payload["age_s"] = round(float(age_s), 3)
         self._send_json(200, payload)
@@ -2730,6 +2743,26 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         except ImportError as exc:
             self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
             self._send_coded_error(500, "orca_bridge_missing", str(exc))
+            return
+        task = tasks_mod.get_task(Path(self.app.data_dir), task_id)
+        if task is None:
+            self._finish_write_log(write_log, entry_id, action, started, "error", "task not found")
+            self._send_coded_error(404, "not_found", f"没有这个任务：{task_id}")
+            return
+        blocker = policy_mod.orca_dispatch_blocker(task)
+        if blocker:
+            if "批准" in blocker:
+                try:
+                    tasks_mod.append_event(
+                        Path(self.app.data_dir), task_id, "needs_human",
+                        actor="policy", note=blocker,
+                    )
+                except tasks_mod.TaskError:
+                    pass
+            self._finish_write_log(write_log, entry_id, action, started, "error", blocker)
+            code = "approval_required" if "批准" in blocker else "orca_not_dispatchable"
+            status = 409 if code == "approval_required" else 400
+            self._send_coded_error(status, code, blocker)
             return
         try:
             value = orca_bridge.start_task(

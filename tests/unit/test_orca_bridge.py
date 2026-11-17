@@ -244,10 +244,16 @@ def test_sync_task_writes_result_only_when_asked(
         "_find_worktree",
         lambda orca, workspace_id, runner: {
             "status": "inactive",
+            "path": "C:/tmp/wt",
             "agents": [
                 {"state": "done", "lastAssistantMessage": "report", "agentType": "claude"}
             ],
         },
+    )
+    monkeypatch.setattr(
+        bridge,
+        "check_workspace_evidence",
+        lambda **kwargs: {"clean": True, "changed_files": 0, "task_type": "report"},
     )
     seen: list[dict[str, Any]] = []
 
@@ -263,9 +269,68 @@ def test_sync_task_writes_result_only_when_asked(
         write_result=True,
         verdict="PASS",
         summary="ok",
+        tests_detail="node --test: 3 passed",
         token="test-token",
         runner=lambda cmd: _proc(),
     )
     assert result["bandi_result"] == "done"
+    assert result["evidence"]["clean"] is True
     assert seen[0]["verdict"] == "PASS"
     assert seen[0]["summary"] == "ok"
+
+
+def test_sync_task_requires_evidence_for_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        bridge, "get_task", lambda task_id, console_base: _task("doing", "repo-1::wt")
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_find_worktree",
+        lambda orca, workspace_id, runner: {
+            "status": "inactive",
+            "path": "C:/tmp/wt",
+            "agents": [{"state": "done", "lastAssistantMessage": "done"}],
+        },
+    )
+    with pytest.raises(bridge.BridgeError, match="tests-detail"):
+        bridge.sync_task(
+            "task_x",
+            console_base="http://127.0.0.1:18086",
+            orca="orca",
+            write_result=True,
+            verdict="PASS",
+            token="test-token",
+            runner=lambda cmd: _proc(),
+        )
+
+
+def test_workspace_evidence_matches_task_type() -> None:
+    def status(output: str):
+        return lambda cmd: _proc(output)
+
+    clean = bridge.check_workspace_evidence(
+        workspace_path=REPO_ROOT,
+        task_type="report",
+        runner=status(""),
+    )
+    assert clean["clean"] is True
+    with pytest.raises(bridge.BridgeError, match="report/test"):
+        bridge.check_workspace_evidence(
+            workspace_path=REPO_ROOT,
+            task_type="report",
+            runner=status(" M file.py\n"),
+        )
+    with pytest.raises(bridge.BridgeError, match="没有任何文件改动"):
+        bridge.check_workspace_evidence(
+            workspace_path=REPO_ROOT,
+            task_type="implement",
+            runner=status(""),
+        )
+    dirty = bridge.check_workspace_evidence(
+        workspace_path=REPO_ROOT,
+        task_type="implement",
+        runner=status(" M file.py\n"),
+    )
+    assert dirty["changed_files"] == 1

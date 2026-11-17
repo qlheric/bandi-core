@@ -17,3 +17,23 @@ def test_policy_values_match_owner_decision() -> None:
     assert policy.DEFAULT_SLA_HOURS == 24
     assert policy.MAX_TASK_TOKENS == 500_000
     assert policy.MAX_TASK_COST_USD == 5.0
+
+
+def test_orca_dispatch_blocks_unapproved_high_risk() -> None:
+    blocker = policy.orca_dispatch_blocker(
+        {"status": "todo", "risk": "high", "approved": False}
+    )
+    assert "批准" in blocker
+
+
+def test_orca_dispatch_allows_approved_high_risk() -> None:
+    assert policy.orca_dispatch_blocker(
+        {"status": "todo", "risk": "high", "approved": True}
+    ) == ""
+
+
+def test_orca_dispatch_blocks_run_id_and_terminal() -> None:
+    assert policy.orca_dispatch_blocker(
+        {"status": "todo", "run_id": "workspace-1"}
+    )
+    assert "done" in policy.orca_dispatch_blocker({"status": "done"})

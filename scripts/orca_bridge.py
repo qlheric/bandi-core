@@ -485,6 +485,33 @@ def start_task(
     }
 
 
+def check_workspace_evidence(
+    *,
+    workspace_path: Path | str,
+    task_type: str,
+    runner: Runner = _run,
+) -> dict[str, Any]:
+    """机器可核的 worktree 证据：report/test 必须干净，implement/fix 必须有改动。"""
+
+    raw_path = str(workspace_path or "").strip()
+    if not raw_path:
+        raise BridgeError("PASS 证据不成立：Orca 没有返回 workspace path")
+    path = Path(raw_path)
+    if not path.exists():
+        raise BridgeError(f"Orca workspace 不存在：{path}")
+    proc = runner(["git", "-C", str(path), "status", "--porcelain"])
+    if proc.returncode != 0:
+        raise BridgeError(f"git status 失败：{(proc.stderr or proc.stdout).strip()[:200]}")
+    lines = [line for line in str(proc.stdout or "").splitlines() if line.strip()]
+    dirty = bool(lines)
+    kind = str(task_type or "general").lower()
+    if kind in {"report", "test"} and dirty:
+        raise BridgeError("PASS 证据不成立：report/test 任务必须保持 worktree 干净")
+    if kind in {"implement", "fix", "integrate"} and not dirty:
+        raise BridgeError("PASS 证据不成立：implement/fix 任务没有任何文件改动")
+    return {"clean": not dirty, "changed_files": len(lines), "task_type": kind}
+
+
 def set_workspace_status(
     orca: str,
     *,
@@ -567,6 +594,17 @@ def sync_task(
     if write_result:
         if agent_state not in {"done", "completed", "failed"}:
             raise BridgeError(f"worker 还没有结束（agent_state={agent_state or 'unknown'}）")
+        if str(verdict).upper() == "PASS":
+            if not str(tests_detail or "").strip():
+                raise BridgeError(
+                    "PASS 必须提供 --tests-detail（明确测试命令/结果或只读证据）"
+                )
+            evidence = check_workspace_evidence(
+                workspace_path=str(row.get("path") or ""),
+                task_type=str(task.get("task_type") or "general"),
+                runner=runner,
+            )
+            result["evidence"] = evidence
         write_token = resolve_token(token)
         response = record_result(
             task_id,

@@ -32,6 +32,29 @@ def requires_approval(task: Mapping[str, Any]) -> bool:
     return str(task.get("risk") or "low").lower() in APPROVAL_RISKS
 
 
+#: Orca 派单不允许的任务状态（已结束/已有人接）。
+ORCA_TERMINAL_STATUSES = frozenset(
+    {"done", "verified", "rejected", "superseded", "dead_letter", "cancelled"}
+)
+
+
+def orca_dispatch_blocker(task: Mapping[str, Any]) -> str:
+    """Orca 派单前的统一策略门 ⇒ 空串=放行，否则=拒绝原因。
+
+    与普通 ``/api/dispatch`` 同口径：高风险且未批准 ⇒ 必须先人工批准；
+    已终态/已有 run_id ⇒ 不重复派发。
+    """
+
+    status = str(task.get("status") or "")
+    if status in ORCA_TERMINAL_STATUSES:
+        return f"任务已是 {status}，不能派到 Orca"
+    if str(task.get("run_id") or "").strip():
+        return "任务已有 run_id，不能重复派到 Orca"
+    if requires_approval(task) and not task.get("approved"):
+        return "高风险任务必须先批准执行，才能派到 Orca"
+    return ""
+
+
 def should_auto_accept(task: Mapping[str, Any], result: Mapping[str, Any] | None = None) -> bool:
     payload = result if isinstance(result, Mapping) else (task.get("result") or {})
     if str(task.get("task_type") or "").lower() not in AUTO_ACCEPT_TYPES:

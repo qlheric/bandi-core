@@ -160,6 +160,22 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  兜底数据源：{app.chain_log}")
     print("  Ctrl-C 停。")
 
+    # Orca watcher 跟着控制台常驻：控制台 watchdog 自愈时它一起重建。
+    # 置 BANDI_ORCA_WATCH=0 可显式关闭。
+    if os.environ.get("BANDI_ORCA_WATCH", "1") != "0":
+        try:
+            from scripts.orca_watch import start_watcher
+
+            interval = os.environ.get("BANDI_ORCA_WATCH_INTERVAL")
+            start_watcher(
+                console_base=url.rstrip("/"),
+                data_dir=app.data_dir,
+                interval_s=float(interval) if interval else None,
+            )
+            print("  Orca watcher：已挂到控制台进程")
+        except Exception as exc:  # noqa: BLE001 - watcher 起不来不许拖垮控制台
+            print(f"  Orca watcher 未启动（不挡控制台）：{type(exc).__name__}: {exc}")
+
     if not args.no_open:
         # 浏览器打不开**不许**让控制台挂掉（无头环境很常见）⇒ 只警告。
         try:

@@ -71,8 +71,16 @@ python scripts/orca_bridge.py watch --interval 15
 - 任务 `task_ab1a793705`：API `start` → Orca workspace `bandi-task_ab1a793705-chat` → Claude 完成 → watcher 写 `submitted`（`review`）→ `sync write_result=true` → `done`（report PASS 自动验收）。
 - 回归：`tests/unit/test_console_server.py` + `tests/unit/test_orca_bridge.py` = **148 passed**。
 
+## P0 加固（2026-11-17 晚）
+
+1. **审批门**：`policy.orca_dispatch_blocker` 在 `POST /api/tasks/{id}/orca` 调 bridge 前拦高风险未批准任务；写入 `needs_human`，返回 409 `approval_required`。真实验证：`task_99fd58abe4` 被 409 拦下，未建 workspace，随后标 `superseded`。
+2. **watcher 常驻**：`scripts/orca_watch.py` 作为控制台进程内后台线程启动；每轮写 `var/orca-watch-heartbeat.json`；`/api/health` 暴露 `orca_watch`（present/ok/age_s/stale/last_error）。控制台 watchdog 自愈时自动重建；`BANDI_ORCA_WATCH=0` 可关闭。
+3. **证据门**：`sync --write-result --verdict PASS` 必须给 `--tests-detail`；同时核 worktree `git status`：report/test 必须干净，implement/fix 必须有改动。无证据不能写 PASS。
+
+验证：`test_console_server.py + test_orca_bridge.py + test_orca_watch.py + test_policy.py` = **161 passed**；`scripts/verify.py` 制度 5/5、运行 4/4。
+
 ## 下一步
 
-1. 观察 watcher 实际运行节奏，再决定是否注册为 Windows 计划任务。
-2. 若要自动验收，必须补机器可核的 evidence 判据；当前保持 review 由人签。
+1. 观察 watcher 30s 轮询对 Orca 的开销；已随控制台常驻，不再单独注册计划任务。
+2. 自动验收仍只对 report/test PASS；代码类保持人工验收。
 3. 把 Orca 失败分类映射到 Bandi `blocked/needs_human` 的细分码。
