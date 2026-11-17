@@ -241,6 +241,16 @@ def test_all_pass_subset_exits_zero_and_writes_verdict(tmp_path):
 # ────────────────────────────── 2. scope 越界 ──────────────────────────────
 
 
+def test_scope_empty_boundary_fails_closed(tmp_path: Path, monkeypatch) -> None:
+    """没有 _Boundary:_ 不能跳过范围判定，必须红（fail-closed）。"""
+    gate = _gate_module()
+    monkeypatch.setattr(gate, "read_changed", lambda root, base: ["rogue.py"])
+    ctx = make_ctx(gate, tmp_path, ["scope"])
+    ok, detail = gate.step_scope(ctx)
+    assert ok is False
+    assert "fail-closed" in detail
+
+
 def test_scope_fails_on_untracked_file_outside_boundary():
     """判据 2：越界文件 ⇒ scope 步 fail、exit 2、detail 含文件名。
 

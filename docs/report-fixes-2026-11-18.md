@@ -4,7 +4,7 @@
 
 ## 验证
 
-全量 `pytest tests -q -ra`：**1411 passed / 4 skipped**；`verify.py` 制度 **5/5**、运行 **4/4**。
+全量 `pytest tests -q -ra`：**1417 passed / 4 skipped**；`verify.py` 制度 **5/5**、运行 **4/4**。
 
 ## P0
 
@@ -34,6 +34,16 @@
 - **P1-5 锁/环境**：`pyproject.toml` 改成“以 uv.lock 为准”；实装 `lark-oapi` 同步到 1.8.0；
   `test_lock_env.py` 断言实装版本 == `uv.lock`。
 
+## P2 代码
+
+- `delivery_gate.step_scope`：缺 `_Boundary:_` 时 fail-closed，不再跳过；
+- `feishu_api`：缺 `code` / 空 `message_id` 视为失败；
+- `agent_contract.freeze_stage`：`Path.is_relative_to`，堵同前缀兄弟目录；
+- Orca watcher：单任务 `Exception` 隔离，CLI `watch` 单轮异常不退出；
+  `start_task` 写事件失败时回滚刚建的 worktree；
+- `ApprovalReminder`：坏 `card_id` 记录跳过并计数，不再停整轮；
+- `_seen_keys`：读失败不缓存空集，下一条消息重读。
+
 ## P2 文档
 
 - README `.bak` 判重口径改为“重启后仍判旧键”；
@@ -41,7 +51,4 @@
 - `cards.py` 的 `value` 形状改为 dict；
 - `worker.py` 注释不再声称与网关同超时。
 
-## 未完成
-
-- P2 代码项（delivery gate fail-closed、feishu_api 空 message_id、agent_contract 路径、Orca watcher 外层兜底、ApprovalReminder 脏记录、`_seen_keys` 读失败缓存）仍待排期。
 

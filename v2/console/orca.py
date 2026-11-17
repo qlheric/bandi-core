@@ -485,24 +485,31 @@ def start_task(
     launch = parse_worktree_launch(payload)
     run_id = launch["worktree_id"]
 
-    append_event(
-        task_id,
-        "assigned",
-        console_base=console_base,
-        token=write_token,
-        agent=f"orca:{agent}",
-        run_id=run_id,
-        message=f"已派给 Orca {agent} chat worker",
-    )
-    append_event(
-        task_id,
-        "started",
-        console_base=console_base,
-        token=write_token,
-        agent=f"orca:{agent}",
-        run_id=run_id,
-        message="Orca worktree 已启动，worker 处理中",
-    )
+    try:
+        append_event(
+            task_id,
+            "assigned",
+            console_base=console_base,
+            token=write_token,
+            agent=f"orca:{agent}",
+            run_id=run_id,
+            message=f"已派给 Orca {agent} chat worker",
+        )
+        append_event(
+            task_id,
+            "started",
+            console_base=console_base,
+            token=write_token,
+            agent=f"orca:{agent}",
+            run_id=run_id,
+            message="Orca worktree 已启动，worker 处理中",
+        )
+    except Exception:  # noqa: BLE001 - 事件写失败不能留孤儿 workspace
+        try:
+            runner([orca, "worktree", "rm", "--worktree", run_id, "--force", "--json"])
+        except Exception:  # noqa: BLE001 - 回滚失败也别掩盖原始错误
+            pass
+        raise
     return {
         "task_id": task_id,
         "repo_id": repo_id,
@@ -805,7 +812,7 @@ def watch_once(
                 orca=orca,
                 runner=runner,
             )
-        except BridgeError as exc:
+        except Exception as exc:  # noqa: BLE001 - 单任务坏不许停整轮 watcher
             if "找不到 workspace" in str(exc) and age >= grace:
                 append_event(
                     task_id,
@@ -819,7 +826,11 @@ def watch_once(
                 )
                 changed.append({"task_id": task_id, "ok": True, "event": "failed"})
             else:
-                changed.append({"task_id": task_id, "ok": False, "error": str(exc)})
+                changed.append({
+                    "task_id": task_id,
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                })
             continue
         if not state.get("done"):
             if timeout and age >= timeout:
@@ -868,11 +879,20 @@ def watch_loop(
     import time
 
     while True:
-        result = watch_once(
-            console_base=console_base, orca=orca, token=token, runner=runner
-        )
-        if result.get("changed"):
-            print(json.dumps(result, ensure_ascii=False), flush=True)
+        try:
+            result = watch_once(
+                console_base=console_base, orca=orca, token=token, runner=runner
+            )
+            if result.get("changed"):
+                print(json.dumps(result, ensure_ascii=False), flush=True)
+        except Exception as exc:  # noqa: BLE001 - CLI watch 常驻，单轮炸了下一轮继续
+            print(
+                json.dumps(
+                    {"changed": [], "count": 0, "error": f"{type(exc).__name__}: {exc}"},
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
         time.sleep(max(5.0, float(interval)))
 
 

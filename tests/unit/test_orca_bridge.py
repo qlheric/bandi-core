@@ -149,6 +149,36 @@ def test_start_task_writes_assigned_then_started(
     assert all(item[2] == result["workspace"]["worktree_id"] for item in events)
 
 
+def test_start_task_rolls_back_workspace_when_event_write_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_append(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("任务账写失败")
+
+    monkeypatch.setattr(bridge, "get_task", lambda task_id, console_base: _task())
+    monkeypatch.setattr(bridge, "list_tasks", lambda console_base: [])
+    monkeypatch.setattr(bridge, "append_event", fake_append)
+
+    def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if "list" in cmd:
+            return _proc(json.dumps({"result": {"repos": [{"id": "repo-1", "path": str(REPO_ROOT)}]}}))
+        return _proc(json.dumps(_launch_payload()))
+
+    with pytest.raises(RuntimeError):
+        bridge.start_task(
+            "task_x",
+            console_base="http://127.0.0.1:18086",
+            orca="orca",
+            repo_path=REPO_ROOT,
+            token="test-token",
+            runner=runner,
+        )
+    assert any("rm" in cmd for cmd in calls), "事件写失败必须删除刚建的 worktree"
+
+
 def test_start_task_blocks_high_risk_unapproved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -370,6 +400,28 @@ def test_watch_once_marks_lost_workspace_failed(
     )
     assert result["count"] == 1
     assert events[0]["type"] == "failed"
+
+
+def test_watch_once_survives_non_bridge_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = _task("doing", "repo-1::wt")
+    task["agent"] = "orca:claude"
+    monkeypatch.setattr(bridge, "list_tasks", lambda console_base: [task])
+
+    def boom(task_id, **kwargs):
+        raise OSError("orca cli disappeared")
+
+    monkeypatch.setattr(bridge, "sync_task", boom)
+    result = bridge.watch_once(
+        console_base="http://127.0.0.1:18086",
+        orca="orca",
+        token="test-token",
+        runner=lambda cmd: _proc(),
+    )
+    assert result["count"] == 1
+    assert result["changed"][0]["ok"] is False
+    assert "OSError" in result["changed"][0]["error"]
 
 
 def test_watch_once_marks_done_as_review_not_done(

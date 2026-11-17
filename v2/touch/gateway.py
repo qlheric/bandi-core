@@ -475,6 +475,8 @@ class Gateway:
         # T17a：去重键的**进程内集合**（首次判重时一次性加载 ⇒ 之后 O(1)）。
         # `None` = 还没加载（**懒加载** ⇒ 没跑过判重就不占内存）。
         self._seen: set[str] | None = None
+        # 去重表读故障：本轮只当空集，但**不缓存**，下一次消息必须重读。
+        self._seen_unavailable = False
         # T17c：三个轮转参数（**可注入** ⇒ 单测能用小阈值触发轮转；
         # 新名优先，旧名当别名 ⇒ 既有调用方一字不改也能用）。
         self._keep_days = _pick_int(
@@ -1302,8 +1304,11 @@ class Gateway:
             )
         except rotation.FactLogUnavailable as exc:
             # 账本在、但**一个都读不出来** ⇒ 故障（不是「空」）⇒ 网关不许崩。
-            LOGGER.warning("去重表读不出来（当作空集）：%s", exc)
-            records = []
+            # 但**不能缓存空集**：否则接下来所有消息都绕过旧键判重。
+            LOGGER.warning("去重表读不出来（本轮当空集，下次重读）：%s", exc)
+            self._seen_unavailable = True
+            return set()
+        self._seen_unavailable = False
         for record in records:
             key = record.get("key")
             if isinstance(key, str) and key:
@@ -1338,10 +1343,12 @@ class Gateway:
                 )
             handle.flush()
             os.fsync(handle.fileno())
-        # 同步内存集合（**新键立即生效**）—— 内存集合还没建 ⇒ 先建一个空的。
-        if self._seen is None:
-            self._seen = set()
-        self._seen.update(keys)
+        # 同步内存集合（**新键立即生效**）。读故障时**保持 None**，
+        # 让下一次 _seen_keys 重读旧键，不能只缓存本次新键。
+        if self._seen is not None:
+            self._seen.update(keys)
+        elif not self._seen_unavailable:
+            self._seen = set(keys)
 
     # ── 内部：事项 → 会话 映射（T11c）────────────────────────────────
 
@@ -1571,6 +1578,15 @@ class ApprovalReminder:
         return reminded
 
     # ── 内部：读状态账 ──
+    @staticmethod
+    def _record_key(record: Mapping[str, Any]) -> tuple[int, str] | None:
+        """一条审批账记录的归并键；坏 card_id 返回 None（跳过，不炸整轮）。"""
+        try:
+            card_id = int(record.get("card_id") or 0)
+        except (TypeError, ValueError):
+            return None
+        return card_id, str(record.get("item_id") or "")
+
     def _pending_entries(self) -> list[dict[str, Any]]:
         """从审批状态账里挑出「还在等、还没提醒过」的卡。
 
@@ -1583,11 +1599,15 @@ class ApprovalReminder:
         records = self._read_state_records()
         latest: dict[tuple[int, str], dict[str, Any]] = {}
         order: list[tuple[int, str]] = []
+        skipped = 0
         for record in records:
             kind = str(record.get("kind") or "")
             if kind != APPROVAL_KIND_PENDING:
                 continue
-            key = (int(record.get("card_id") or 0), str(record.get("item_id") or ""))
+            key = self._record_key(record)
+            if key is None:
+                skipped += 1
+                continue
             if key not in latest:
                 order.append(key)
             latest[key] = record
@@ -1597,13 +1617,18 @@ class ApprovalReminder:
         reminded: set[tuple[int, str]] = set()
         for record in records:
             kind = str(record.get("kind") or "")
-            key = (int(record.get("card_id") or 0), str(record.get("item_id") or ""))
+            key = self._record_key(record)
+            if key is None:
+                skipped += 1
+                continue
             if kind == APPROVAL_KIND_DECIDED:
                 decided.add(key)
             elif kind == APPROVAL_KIND_EXPIRED:
                 decided.add(key)
             elif kind == APPROVAL_KIND_REMINDER:
                 reminded.add(key)
+        if skipped:
+            self._log.warning("审批状态账跳过 %s 条坏记录（继续扫描）", skipped)
 
         result: list[dict[str, Any]] = []
         for key in order:

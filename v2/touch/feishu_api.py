@@ -190,7 +190,10 @@ class FeishuApi:
             raise FeishuApiError(code, self._response_msg(response), url=MESSAGE_URL)
         data = response.get("data") if isinstance(response, Mapping) else None
         message_id = data.get("message_id") if isinstance(data, Mapping) else None
-        return str(message_id) if message_id else ""
+        if not message_id:
+            # 没有 message_id 就是没发成；不能返回空串让上层当成功。
+            raise FeishuApiError(-1, "发送响应没有 message_id", url=MESSAGE_URL)
+        return str(message_id)
 
     # ── 内部：token ──
     def _tenant_token(self) -> str:
@@ -227,14 +230,13 @@ class FeishuApi:
     # ── 内部：返回码 ──
     @staticmethod
     def _response_code(response: Any) -> int:
-        """从飞书响应里取 `code`；**缺 `code` 视作 0**（老接口不总带）。"""
-        if not isinstance(response, Mapping):
-            return 0
-        code = response.get("code", 0)
+        """从飞书响应里取 `code`；缺 `code`/不是整数 ⇒ `-1`（不能当成功）。"""
+        if not isinstance(response, Mapping) or "code" not in response:
+            return -1
         try:
-            return int(code)
+            return int(response.get("code"))
         except (TypeError, ValueError):
-            return 0
+            return -1
 
     @staticmethod
     def _response_msg(response: Any) -> str:

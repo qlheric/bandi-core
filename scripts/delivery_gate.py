@@ -354,8 +354,8 @@ def step_scope(ctx: Ctx) -> tuple[bool, str]:
     """
     changed = read_changed(ctx.root, ctx.base)
     if not ctx.boundary:
-        ctx.notes.append("scope：最新 TASK 卡没有 _Boundary:_，本步跳过范围判定")
-        return True, "边界为空（最新 TASK 卡未写 _Boundary:_）⇒ 跳过范围判定"
+        ctx.notes.append("scope：最新 TASK 卡没有 _Boundary:_，范围无法判定")
+        return False, "边界为空（最新 TASK 卡未写 _Boundary:_）⇒ 无法判范围，fail-closed"
 
     violations: list[str] = []
     exempted: list[str] = []

@@ -162,7 +162,7 @@ def freeze_stage(workspace: Path, files: Iterable[str], *, task_id: str, stage: 
     digest = hashlib.sha256()
     for relative in files:
         path = (base / str(relative)).resolve()
-        if not str(path).startswith(str(base)):
+        if not path.is_relative_to(base):
             raise ContractError(f"artifact 路径越界：{relative}")
         if not path.is_file():
             raise ContractError(f"artifact 不存在：{relative}")

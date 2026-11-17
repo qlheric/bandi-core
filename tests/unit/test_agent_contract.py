@@ -62,3 +62,14 @@ def test_freeze_stage_is_deterministic_and_bounded(tmp_path: Path) -> None:
         contract.freeze_stage(tmp_path, ["../outside.txt"], task_id="task_1", stage="execute")
     with pytest.raises(contract.ContractError):
         contract.freeze_stage(tmp_path, [], task_id="task_1", stage="execute")
+
+    # 同前缀的兄弟目录（base-evil）不能靠 startswith 绕过。
+    workspace = tmp_path / "base"
+    workspace.mkdir()
+    sibling = tmp_path / "base-evil"
+    sibling.mkdir()
+    (sibling / "x.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(contract.ContractError):
+        contract.freeze_stage(
+            workspace, ["../base-evil/x.txt"], task_id="task_1", stage="execute"
+        )

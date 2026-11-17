@@ -721,6 +721,28 @@ def test_feishu_api_token_error_raises():
     assert excinfo.value.code == 10003
 
 
+def test_feishu_api_missing_code_or_message_id_fails():
+    """缺 code / 空 message_id 都不能当发送成功。"""
+
+    def missing_code(url: str, body: dict, token: str | None) -> dict:
+        if url == feishu_api.TOKEN_URL:
+            return {"code": 0, "tenant_access_token": "t-abc", "expire": 7200}
+        return {"msg": "no code"}  # 缺 code
+
+    api = feishu_api.FeishuApi("cli_x", "secret-y", transport=missing_code)
+    with pytest.raises(feishu_api.FeishuApiError):
+        api.send_text("oc-1", "在吗")
+
+    def empty_id(url: str, body: dict, token: str | None) -> dict:
+        if url == feishu_api.TOKEN_URL:
+            return {"code": 0, "tenant_access_token": "t-abc", "expire": 7200}
+        return {"code": 0, "msg": "ok", "data": {"message_id": ""}}
+
+    api2 = feishu_api.FeishuApi("cli_x", "secret-y", transport=empty_id)
+    with pytest.raises(feishu_api.FeishuApiError, match="message_id"):
+        api2.send_text("oc-1", "在吗")
+
+
 def test_feishu_api_does_not_leak_secret_in_repr():
     """补充：repr 里**没有** app_secret / token（凭据绝不外泄）。"""
     api = feishu_api.FeishuApi("cli_x", "super-secret-value")
@@ -730,6 +752,23 @@ def test_feishu_api_does_not_leak_secret_in_repr():
 
 
 # ────────────────────────── 12. 去重表坏行 ⇒ 不崩 ──────────────────────────
+
+
+def test_seen_keys_read_failure_is_not_cached(tmp_path, monkeypatch):
+    """去重表读失败 ⇒ 本轮空集，但下一次必须重读，不能把空集缓存下来。"""
+    gw, _api, _runner, _resolver = _make_gateway(tmp_path)
+    calls = {"n": 0}
+
+    def flaky(path, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise gateway.rotation.FactLogUnavailable("disk error")
+        return [{"key": "event:old"}]
+
+    monkeypatch.setattr(gateway.rotation, "read_jsonl_with_backups", flaky)
+    assert gw._seen_keys() == set()
+    assert gw._seen_keys() == {"event:old"}
+    assert calls["n"] == 2
 
 
 def test_broken_dedupe_line_is_skipped_and_known_key_still_deduped(tmp_path):
@@ -1547,6 +1586,34 @@ def test_reminder_ledger_rotation_is_applied(tmp_path) -> None:
     assert backups, "提醒线程写的账也必须轮转"
     assert "item-1" in backups[0].read_text(encoding="utf-8")
     assert "approval_reminder" in ledger.read_text(encoding="utf-8")
+
+
+def test_approval_reminder_skips_bad_card_id_and_keeps_scanning(tmp_path: Path) -> None:
+    """一条坏 card_id 不能停掉整轮提醒；好记录照常提醒。"""
+    api = FakeApi()
+    base = 1_000_000.0
+    gw = gateway.Gateway(
+        api,
+        runner=FakeRunner(),
+        resolver=FakeResolver(),
+        config=gateway.GatewayConfig(
+            owner_open_ids=frozenset({"ou_boss"}),
+            dedupe_path=tmp_path / "feishu-events.jsonl",
+        ),
+        now_fn=lambda: base,
+    )
+    gw._record_approval_pending(
+        card_id=1, item_id="item-good", run_id="run-1", chat_id="oc-1", title="好记录"
+    )
+    ledger = tmp_path / "feishu-approvals.jsonl"
+    with ledger.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"kind": "approval_pending", "card_id": "bad", "item_id": "x"}) + "\n")
+    reminder = gateway.ApprovalReminder(
+        api, data_dir=tmp_path, remind_minutes=1, expire_minutes=0,
+        now_fn=lambda: base + 120,
+    )
+    reminded = reminder.scan_once()
+    assert [item["item_id"] for item in reminded] == ["item-good"]
 
 
 # ══════════════ T17c（TASK-051）：`.bak` 启动加载 + 轮转阈值可配 ══════════════
