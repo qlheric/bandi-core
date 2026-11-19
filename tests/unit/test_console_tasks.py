@@ -93,6 +93,7 @@ def test_late_completed_does_not_bypass_signoff(tmp_path: Path) -> None:
     assert late["status"] == "verified"
     assert late["signed_by"] == ""
     assert late["result"]["verdict"] == "PASS"
+    assert late["events"][-1]["ignored"] == "late_after_verified_or_done"
 
 
 def test_done_does_not_accept_late_artifact(tmp_path: Path) -> None:

@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 DEFAULT_MIN_AGE_S = 600.0
+#: 临时失败最多重放几次；超过就进死信，不再无限撞同一故障。
+DEFAULT_MAX_ATTEMPTS = 5
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,8 @@ class InboxRecord:
     text: str
     is_p2p: bool
     ts: float
+    attempts: int = 0
+    last_error: str = ""
 
     def as_message_kwargs(self) -> dict[str, Any]:
         return {
@@ -75,6 +79,37 @@ class Inbox:
     def mark_done(self, event_id: str) -> None:
         self._append({"kind": "done", "event_id": str(event_id), "ts": time.time()})
 
+    def defer(self, msg: Any, reason: str, *, now: float | None = None) -> None:
+        """临时失败：保留原文，下一次重放仍可派；计入尝试次数。"""
+        self._append(
+            {
+                "kind": "deferred",
+                "event_id": str(getattr(msg, "event_id", "") or ""),
+                "message_id": str(getattr(msg, "message_id", "") or ""),
+                "chat_id": str(getattr(msg, "chat_id", "") or ""),
+                "open_id": str(getattr(msg, "open_id", "") or ""),
+                "text": str(getattr(msg, "text", "") or ""),
+                "is_p2p": bool(getattr(msg, "is_p2p", False)),
+                "reason": str(reason or "")[:300],
+                "ts": float(now if now is not None else time.time()),
+            }
+        )
+
+    def mark_dead(self, event_id: str, reason: str, *, now: float | None = None) -> None:
+        """超过重试上限：停止重放，留死信记录供人工处理。"""
+        self._append(
+            {
+                "kind": "dead_letter",
+                "event_id": str(event_id),
+                "reason": str(reason or "")[:300],
+                "ts": float(now if now is not None else time.time()),
+            }
+        )
+
+    def attempts(self, event_id: str) -> int:
+        item = self._latest().get(str(event_id)) or {}
+        return int(item.get("attempts") or 0)
+
     def _latest(self) -> dict[str, dict[str, Any]]:
         latest: dict[str, dict[str, Any]] = {}
         try:
@@ -92,10 +127,19 @@ class Inbox:
             event_id = str(item.get("event_id") or "")
             if not event_id:
                 continue
-            if item.get("kind") == "received":
-                latest[event_id] = item
-            elif item.get("kind") == "done":
-                latest[event_id] = {"kind": "done", "event_id": event_id, "ts": item.get("ts", 0)}
+            kind = item.get("kind")
+            if kind == "received":
+                latest[event_id] = {**item, "attempts": 0}
+            elif kind == "deferred":
+                prior = latest.get(event_id) or {}
+                latest[event_id] = {
+                    **prior,
+                    **item,
+                    "kind": "received",
+                    "attempts": int(prior.get("attempts") or 0) + 1,
+                }
+            elif kind in ("done", "dead_letter"):
+                latest[event_id] = {"kind": kind, "event_id": event_id, "ts": item.get("ts", 0)}
         return latest
 
     def pending(self, *, min_age_s: float = DEFAULT_MIN_AGE_S, now: float | None = None) -> list[InboxRecord]:
@@ -116,6 +160,8 @@ class Inbox:
                     text=str(item.get("text") or ""),
                     is_p2p=bool(item.get("is_p2p")),
                     ts=float(item.get("ts") or 0),
+                    attempts=int(item.get("attempts") or 0),
+                    last_error=str(item.get("reason") or ""),
                 )
             )
         out.sort(key=lambda record: record.ts)

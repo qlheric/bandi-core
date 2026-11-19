@@ -524,9 +524,8 @@ class Gateway:
             result = self._handle_message(msg)
             return result
         finally:
-            # duplicate 不能当成功：它可能只是「去重键已写、run 没建」；
-            # 留下 pending，下一次重放才有机会真正派单。
-            if result is not None and result.get("status") != "duplicate":
+            # duplicate / deferred 都不能当成功：留下 pending，下一次重放才有机会。
+            if result is not None and result.get("status") not in ("duplicate", "deferred"):
                 keys = {msg.event_id}
                 if msg.replay_of:
                     keys.add(msg.replay_of)
@@ -552,7 +551,7 @@ class Gateway:
             )
             try:
                 out = self.handle_message(replay)
-                if out is not None and out.get("status") != "duplicate":
+                if out is not None and out.get("status") not in ("duplicate", "deferred"):
                     self._inbox.mark_done(record.event_id)
                     tries += 1
             except Exception as exc:  # noqa: BLE001 - 重放失败留 pending，下次再试
@@ -592,6 +591,9 @@ class Gateway:
         # 2. 去重（**双键**：event_id 或 message_id 命中都算重复）
         keys = self._message_keys(msg)
         seen = self._seen_keys()
+        if self._seen_unavailable:
+            # fail-closed：去重账读不出来时宁可暂不派单，也不拿空集硬派。
+            return self._defer_dedupe(msg)
         if any(key in seen for key in keys):
             return {
                 "status": "duplicate",
@@ -1259,6 +1261,33 @@ class Gateway:
         )
         if claim.notice and chat_id:
             self._safe_send_text(chat_id, BOOTSTRAP_CLAIM_TEXT)
+
+    # ── 内部：去重失败 ──
+    def _defer_dedupe(self, msg: events.InboundMessage) -> dict[str, Any]:
+        """去重账读不出来：记 deferred，超过上限转 dead_letter，不派单。"""
+        reason = "去重账读不出来，暂不派单"
+        self._inbox.defer(msg, reason)
+        attempts = self._inbox.attempts(msg.event_id)
+        if attempts >= inbox_mod.DEFAULT_MAX_ATTEMPTS:
+            self._inbox.mark_dead(msg.event_id, reason)
+            self._safe_send_text(
+                msg.chat_id,
+                "去重账持续不可用，这条消息已转人工死信，未执行；请修复去重账后重发。",
+            )
+            return {
+                "status": "dead_letter",
+                "reason": "dedupe_unavailable",
+                "attempts": attempts,
+            }
+        self._safe_send_text(
+            msg.chat_id,
+            "去重账暂不可用，这条消息已记录、未执行；稍后自动重试。",
+        )
+        return {
+            "status": "deferred",
+            "reason": "dedupe_unavailable",
+            "attempts": attempts,
+        }
 
     # ── 内部：去重键 ──
     @staticmethod

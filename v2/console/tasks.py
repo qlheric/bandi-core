@@ -321,6 +321,10 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         late_blocked = prior_status in (STATUS_VERIFIED, STATUS_DONE) and event_type in (
             EVENT_COMPLETED, EVENT_RESULT, EVENT_ARTIFACT,
         )
+        if late_blocked:
+            # 历史保留，但必须标明“这条没生效”，否则读事件流会得出相反结论。
+            event = dict(event)
+            event["ignored"] = "late_after_verified_or_done"
         task["events"].append(event)
         task["updated_at"] = str(event.get("at") or task["updated_at"])
         next_status = _EVENT_STATUS.get(event_type)

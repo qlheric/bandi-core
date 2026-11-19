@@ -4,7 +4,7 @@
 
 ## 验证
 
-全量 `pytest tests -q -ra`：**1417 passed / 4 skipped**；`verify.py` 制度 **5/5**、运行 **4/4**。
+全量 `pytest tests -q -ra`：**1419 passed / 4 skipped**；`verify.py` 制度 **5/5**、运行 **4/4**。
 
 ## P0
 
@@ -44,11 +44,21 @@
 - `ApprovalReminder`：坏 `card_id` 记录跳过并计数，不再停整轮；
 - `_seen_keys`：读失败不缓存空集，下一条消息重读。
 
+## 2026-11-20 追加：控制面与历史包袱
+
+- **去重 fail-closed**：`_seen_keys` 读失败不再拿空集硬派；消息进 `deferred`，最多 5 次后进 `dead_letter`，并告知用户“未执行”。
+- **对账超时**：`degraded/outcome_unknown` 只写 note 的问题已加超时（默认 30 分钟）⇒ `needs_human`，不再永久占 `doing`。
+- **迟到事件留痕**：`verified/done` 后迟到的 `completed/result/artifact` 保留在事件流，但标 `ignored=late_after_verified_or_done`。
+- **Orca 活跃快照**：`/api/orca/active` 加 5 秒缓存，避免看板轮询对每条任务起一次 Orca CLI（N+1）。
+- **历史清理**：删除 7 个已合并/干净 worktree、10 条旧分支；`v2/store`（零引用骨架）整体移除。
+- **质量门口径**：`docs/quality-gates.md` 写死扫描根/排除项；`dep_vuln_scan` 不识别 `uv.lock`，明确标“未覆盖”，不宣称供应链已绿。
+
 ## P2 文档
 
 - README `.bak` 判重口径改为“重启后仍判旧键”；
 - 测试数统一指向最新长单报告；
 - `cards.py` 的 `value` 形状改为 dict；
 - `worker.py` 注释不再声称与网关同超时。
+
 
 

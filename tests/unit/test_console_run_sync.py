@@ -56,6 +56,21 @@ def test_degraded_and_unknown_are_notes_not_failed(tmp_path: Path) -> None:
         assert task["events"][-1]["note"].startswith("M1 " + status)
 
 
+def test_unknown_run_escalates_after_reconciliation_timeout(tmp_path: Path) -> None:
+    made = tasks.create_task(
+        tmp_path,
+        title="等待对账",
+        source="m1",
+        run_id="r-unknown",
+        now="2026-01-01T00:00:00+00:00",
+    )
+    tid = made["task"]["id"]
+    run_sync.sync_runs(tmp_path, [{"run_id": "r-unknown", "status": "outcome_unknown"}])
+    task = tasks.get_task(tmp_path, tid)
+    assert task["status"] == "human"
+    assert [event["type"] for event in task["events"]][-2:] == ["note", "needs_human"]
+
+
 def test_ignored_run_is_not_recreated(tmp_path: Path) -> None:
     from v2.console import run_sync, tasks
     (tmp_path / "console").mkdir(parents=True)

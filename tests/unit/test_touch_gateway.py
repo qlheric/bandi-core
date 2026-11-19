@@ -771,6 +771,25 @@ def test_seen_keys_read_failure_is_not_cached(tmp_path, monkeypatch):
     assert calls["n"] == 2
 
 
+def test_dedupe_read_failure_fails_closed_then_dead_letters(tmp_path, monkeypatch):
+    """去重账读不出来 ⇒ 不派单；重试到上限 ⇒ 死信，不无限重放。"""
+    gw, api, runner, _resolver = _make_gateway(tmp_path)
+    monkeypatch.setattr(
+        gateway.rotation,
+        "read_jsonl_with_backups",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            gateway.rotation.FactLogUnavailable("disk error")
+        ),
+    )
+    msg = _msg(event_id="evt-dedupe-down", message_id="om-dedupe-down")
+    statuses = [gw.handle_message(msg)["status"] for _ in range(gateway.inbox_mod.DEFAULT_MAX_ATTEMPTS)]
+    assert statuses[:-1] == ["deferred"] * (gateway.inbox_mod.DEFAULT_MAX_ATTEMPTS - 1)
+    assert statuses[-1] == "dead_letter"
+    assert runner.calls == [], "去重账坏时绝不能派单"
+    assert gw._inbox.pending(min_age_s=0) == []
+    assert "未执行" in " ".join(text for _, text in api.texts)
+
+
 def test_broken_dedupe_line_is_skipped_and_known_key_still_deduped(tmp_path):
     """判据 12：去重文件有非法 JSON 行 ⇒ 不崩（跳过该行）仍能判重已有键。"""
     dedupe = tmp_path / "feishu-events.jsonl"

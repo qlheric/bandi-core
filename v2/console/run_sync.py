@@ -41,6 +41,8 @@ _RUN_NOTE = {
 
 _ACTIVE = frozenset({"created", "running", "waiting_approval", "paused"})
 _IGNORED = "ignored-runs.txt"
+#: 非终态（degraded/outcome_unknown）等对账超过这个时长 ⇒ 转人工。
+DEFAULT_UNKNOWN_TIMEOUT_MIN = 30.0
 
 
 def ignored_runs(data_dir: Path) -> set[str]:
@@ -54,6 +56,32 @@ def ignored_runs(data_dir: Path) -> set[str]:
 
 def _short(run_id: str) -> str:
     return run_id if len(run_id) <= 24 else run_id[:24] + "…"
+
+
+def _age_minutes(task: Mapping[str, Any]) -> float:
+    """任务创建至今的分钟数；没有/坏时间戳 ⇒ 0（不误报超时）。"""
+    from datetime import datetime, timezone
+
+    raw = str(task.get("created_at") or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return max(0.0, (datetime.now(timezone.utc) - moment.astimezone(timezone.utc)).total_seconds() / 60.0)
+
+
+def _unknown_timeout_minutes() -> float:
+    import os
+
+    try:
+        value = float(os.environ.get("BANDI_RUN_UNKNOWN_TIMEOUT_MIN", str(DEFAULT_UNKNOWN_TIMEOUT_MIN)))
+    except (TypeError, ValueError):
+        return DEFAULT_UNKNOWN_TIMEOUT_MIN
+    return value if value > 0 else 0.0
 
 
 def sync_runs(
@@ -112,6 +140,17 @@ def sync_runs(
                     note=str(note_text),
                     idempotency_key="run:" + run_id + ":" + status,
                 )
+                timeout = _unknown_timeout_minutes()
+                age = _age_minutes(task)
+                if timeout and age >= timeout and str(task.get("status") or "") not in ("done", "verified", "blocked", "human"):
+                    tasks_mod.append_event(
+                        data_dir,
+                        str(task["id"]),
+                        "needs_human",
+                        run_id=run_id,
+                        note=f"{note_text}；已等待 {age:.0f} 分钟（阈值 {timeout:.0f}）",
+                        idempotency_key="run:" + run_id + ":" + status + ":timeout",
+                    )
                 updated += 1
                 continue
             tasks_mod.append_event(
