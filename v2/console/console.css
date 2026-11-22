@@ -1888,3 +1888,6 @@ button, input, select, textarea { font-family: var(--font-ui); }
 @keyframes skeleton { from { background-position: 120% 0; } to { background-position: -120% 0; } }
 .board__empty--page { margin-bottom: 14px; }
 @media (prefers-reduced-motion: reduce) { .board__skeleton span { animation: none; background: var(--panel); } }
+
+.drawer__notice { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--accent-line); border-radius: 6px; background: var(--accent-soft); color: var(--ink-dim); font-size: 13.5px; }
+.drawer__notice b { color: var(--accent); margin-right: 4px; }
