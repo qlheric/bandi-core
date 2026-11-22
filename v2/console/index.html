@@ -2055,6 +2055,7 @@ button, input, select, textarea { font-family: var(--font-ui); }
         </div>
         <div class="board__actions">
           <span class="src-chip" id="board-note">—</span>
+          <span class="src-chip" id="lane-note">产线 —</span>
           <span class="src-chip" id="merge-note">待合并 —</span>
           <button class="btn" id="btn-merge-next">合并下一条</button>
           <button class="btn" id="btn-task-new">＋ 记一条业务</button>
@@ -3522,6 +3523,17 @@ async function loadOrcaActive() {
     }).join("");
 }
 
+async function loadLanes() {
+  const box = $("lane-note");
+  if (!box) { return; }
+  const res = await getJSON("/api/lanes");
+  if (!res.ok || !res.payload) { box.textContent = "产线 —"; return; }
+  const lanes = res.payload.lanes || [];
+  box.textContent = lanes.map(function (lane) {
+    return (lane.label || lane.id) + " " + (lane.active_tasks || 0) + "/" + (lane.tasks || 0);
+  }).join(" · ");
+}
+
 async function loadBoard() {
   const res = await getJSON("/api/board");
   const box = $("board");
@@ -3536,6 +3548,7 @@ async function loadBoard() {
   const cards = dedupeBoardCards((payload.cards || []).filter(function (c) { return c.kind !== "run"; }));
   const errors = payload.errors || [];
   note.textContent = cards.length + " 条业务 · 实时聚合";
+  loadLanes();
   loadOrcaActive();
 
   let html = "";
@@ -3937,6 +3950,7 @@ async function openTaskDrawer(taskId) {
     + kv([
       ["task_id", task.id || taskId],
       ["标题", task.title || "—"],
+      ["产线", task.lane === "orca" ? "Orca（可选执行层）" : "原链路（M1/DSH）"],
       ["来源", task.source || "—"],
       ["执行者", task.agent || "—"],
       ["run_id", task.run_id || "—"],
@@ -4021,12 +4035,15 @@ async function openTaskDrawer(taskId) {
 }
 
 function taskAssigneeOptionsHTML() {
-  return '<option value="">自动派单</option>'
+  return '<option value="">自动（原链路）</option>'
+    + '<optgroup label="原链路 · M1/DSH">'
     + '<option value="agent:cursor-agent|auto">Cursor · 改代码</option>'
     + '<option value="agent:codex-cli|llmapi@gpt-6.1-sol">Codex · 改代码</option>'
     + '<option value="agent:claude-code-write|llmapi@claude-opus-5-5">Claude（写）· 改代码</option>'
     + '<option value="agent:zai|GLM-5.3">Z.AI · 只读评审</option>'
     + '<option value="agent:minimax-code|MiniMax-M3">MiniMax · 只读分析</option>'
+    + '</optgroup>'
+    + '<optgroup label="Orca · 可选执行层（不自动回退）">'
     + '<option value="orca:claude">Orca · Claude</option>'
     + '<option value="orca:cursor">Orca · Cursor</option>'
     + '<option value="orca:codex">Orca · Codex</option>'
@@ -4034,7 +4051,8 @@ function taskAssigneeOptionsHTML() {
     + '<option value="orca:opencode">Orca · OpenCode</option>'
     + '<option value="orca:grok">Orca · Grok</option>'
     + '<option value="orca:hermes">Orca · Hermes</option>'
-    + '<option value="orca:qoder">Orca · Qoder</option>';
+    + '<option value="orca:qoder">Orca · Qoder</option>'
+    + '</optgroup>';
 }
 
 function taskDispatchKind(type) {

@@ -77,6 +77,31 @@ MINIMAX_MMX_FALLBACK = Path(
 )
 
 
+def _codex_fallback() -> Path:
+    """Codex 桌面升级会换版本目录，PATH 可能仍指向旧目录；按目录重查。"""
+    roots: list[Path] = []
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        roots.append(Path(local) / "OpenAI" / "Codex" / "bin")
+    roots.append(Path.home() / "AppData" / "Local" / "OpenAI" / "Codex" / "bin")
+    candidates: list[Path] = []
+    for root in roots:
+        try:
+            versions = sorted(
+                (item for item in root.iterdir() if item.is_dir()),
+                key=lambda item: item.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            continue
+        for version in versions:
+            for name in ("codex.exe", "codex.cmd"):
+                candidate = version / name
+                if candidate.is_file():
+                    candidates.append(candidate)
+    return candidates[0] if candidates else Path("")
+
+
 _CURSOR_AGENT_ROOT = Path(
     r"C:\Users\38628\AppData\Roaming\Cursor\User\globalStorage\anysphere.cursor-agent-worker\agent-cli\.local\share\cursor-agent\versions"
 )
@@ -131,6 +156,11 @@ def _command_for(adapter: AgentAdapter) -> str:
             return str(fallback)
     if adapter.kind == "minimax":
         fallback = MINIMAX_MMX_FALLBACK
+        if fallback.is_file():
+            return str(fallback)
+    if adapter.kind == "codex":
+        # PATH 可能还指向升级前的旧版本目录；先重查桌面安装目录。
+        fallback = _codex_fallback()
         if fallback.is_file():
             return str(fallback)
     found = shutil.which(adapter.command)

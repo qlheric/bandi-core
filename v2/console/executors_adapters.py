@@ -346,6 +346,22 @@ def _kimi_answer(raw: str) -> str:
     return _clip(_clean_text(last))
 
 
+def _prepare_command(cmd: list[str]) -> list[str]:
+    """Windows 的 `.cmd/.bat` 不能直接 CreateProcess ⇒ 显式 `cmd /c call`。"""
+    if os.name != "nt" or not cmd:
+        return list(cmd)
+    resolved = shutil.which(cmd[0]) or cmd[0]
+    if Path(resolved).suffix.lower() in (".cmd", ".bat"):
+        return [
+            os.environ.get("COMSPEC", "cmd.exe"),
+            "/c",
+            "call",
+            resolved,
+            *cmd[1:],
+        ]
+    return list(cmd)
+
+
 def _run_process(
     cmd: list[str],
     *,
@@ -365,7 +381,7 @@ def _run_process(
     """
     try:
         proc = subprocess.Popen(  # noqa: S603 - 命令是本模块自己拼的
-            cmd,
+            _prepare_command(cmd),
             cwd=str(cwd),
             env=dict(env) if env is not None else None,
             stdout=subprocess.PIPE,

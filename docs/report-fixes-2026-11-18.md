@@ -4,7 +4,7 @@
 
 ## 验证
 
-全量 `pytest tests -q -ra`：**1419 passed / 4 skipped**；`verify.py` 制度 **5/5**、运行 **4/4**。
+全量 `pytest tests -q -ra`：**1420 passed / 5 skipped**；`verify.py` 制度 **5/5**、运行 **4/4**。
 
 ## P0
 
@@ -53,12 +53,20 @@
 - **历史清理**：删除 7 个已合并/干净 worktree、10 条旧分支；`v2/store`（零引用骨架）整体移除。
 - **质量门口径**：`docs/quality-gates.md` 写死扫描根/排除项；`dep_vuln_scan` 不识别 `uv.lock`，明确标“未覆盖”，不宣称供应链已绿。
 
+## 2026-11-22 追加：双产线与对照 PR
+
+- **双产线**：任务级 `lane=native|orca`，默认 native；Orca 仅显式选线；**不自动跨线回退**。新增 `GET /api/lanes`、任务详情 `lane`、看板产线摘要与创建时 optgroup。详见 `docs/dual-lane.md`。
+- **Codex 路径**：`_codex_fallback()` 重查 `%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\<id>`，应对桌面升级换目录、PATH 仍旧的故障（对照 agent-autoloop #387/#391）。
+- **历史 worktree**：7 个干净 worktree/10 条旧分支已清理；任务账/看板只展示活跃对象，避免历史目录把轮询拖慢（对照 #383）。
+- **未做**：worker 磁盘失败的全链路压测、reviewer stdin 早退（#389）在班底没有同构代码；不假装已照搬。
+
 ## P2 文档
 
 - README `.bak` 判重口径改为“重启后仍判旧键”；
 - 测试数统一指向最新长单报告；
 - `cards.py` 的 `value` 形状改为 dict；
 - `worker.py` 注释不再声称与网关同超时。
+
 
 
 

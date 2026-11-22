@@ -138,6 +138,7 @@ def _task_card(task: Mapping[str, Any]) -> dict[str, Any]:
         "title": title,
         "subtitle": source + ((" · " + agent) if agent else ""),
         "agent": agent or source,
+        "production_line": "orca" if agent.lower().startswith("orca:") else "native",
         "created_at": _text(task.get("created_at")),
         "events_count": len(task.get("events") or []),
         "run_id": _text(task.get("run_id")),

@@ -212,6 +212,7 @@ from v2.console import artifacts as artifacts_mod
 from v2.console import executors as executors_mod
 from v2.console import executors_adapters as adapters_mod
 from v2.console import jobs as jobs_mod
+from v2.console import lanes as lanes_mod
 from v2.console import policy as policy_mod
 from v2.console import leases as leases_mod
 from v2.console import merge_queue as merge_queue_mod
@@ -264,7 +265,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-17-orca-p3"
+CONSOLE_BUILD = "2026-11-22-dual-lane"
 #: Orca 活跃快照缓存：看板轮询时避免每条任务都起一次 Orca CLI（N+1）。
 _ORCA_ACTIVE_TTL_S = 5.0
 _ORCA_ACTIVE_CACHE: dict[str, Any] = {"at": 0.0, "value": None}
@@ -1786,6 +1787,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if parts == ["jobs"]:
             self._serve_jobs(query)
             return
+        if parts == ["lanes"]:
+            self._serve_lanes()
+            return
         if parts == ["routing"]:
             self._serve_routing()
             return
@@ -2730,6 +2734,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         except tasks_mod.TaskError as exc:
             self._send_coded_error(500, "io_error", str(exc))
             return
+        items = [{**item, "lane": lanes_mod.lane_of(item)} for item in items]
         payload: dict[str, Any] = {"items": items, "count": len(items), "limit": limit}
         if errors:
             payload["errors"] = errors
@@ -2745,7 +2750,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if task is None:
             self._send_coded_error(404, "not_found", f"没有这个任务：{task_id}")
             return
-        self._send_json(200, task)
+        self._send_json(200, {**task, "lane": lanes_mod.lane_of(task)})
 
     def _serve_task_orca_status(self, task_id: str) -> None:
         """`GET /api/tasks/{id}/orca` —— 读 Orca worktree 的当前状态（只读）。"""
@@ -3573,6 +3578,17 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._send_json(200, board_mod.build_board(
             jobs=jobs, runs=runs, approvals=approvals, tasks=tasks, errors=errors
         ))
+
+    def _serve_lanes(self) -> None:
+        """`GET /api/lanes` —— 双产线只读摘要（原链路 / Orca）。"""
+        try:
+            items, _errors = tasks_mod.list_tasks(Path(self.app.data_dir), limit=200)
+            jobs = self.app.get_job_runner().list(limit=200)
+            payload = lanes_mod.summarize(items, jobs)
+        except Exception as exc:  # noqa: BLE001 - 只读摘要不许打崩控制台
+            self._send_coded_error(500, "internal_error", f"取产线摘要失败：{type(exc).__name__}: {exc}")
+            return
+        self._send_json(200, payload)
 
     def _serve_jobs(self, query: Mapping[str, list[str]]) -> None:
         """`GET /api/jobs?limit=N` —— 最近的派活任务（**新的在前**）。

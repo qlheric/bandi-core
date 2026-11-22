@@ -79,6 +79,18 @@ def test_codex_args_readonly_and_write(monkeypatch, tmp_path: Path) -> None:
     assert stdins[0] is not None
 
 
+def test_codex_finds_new_version_dir_after_upgrade(monkeypatch, tmp_path: Path) -> None:
+    """Codex 升级换目录、PATH 仍旧 ⇒ 要按桌面安装目录重查（PR #387 同类）。"""
+    version = tmp_path / "AppData" / "Local" / "OpenAI" / "Codex" / "bin" / "v2"
+    version.mkdir(parents=True)
+    (version / "codex.exe").write_text("", encoding="utf-8")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData" / "Local"))
+    monkeypatch.setattr(agent_adapters.shutil, "which", lambda name: None)
+    command = agent_adapters._command_for(agent_adapters.get_adapter("codex-cli"))
+    assert command.endswith("codex.exe")
+    assert "OpenAI" in command
+
+
 def test_cursor_args_plan(monkeypatch, tmp_path: Path) -> None:
     seen = []
     class Result:
