@@ -1882,4 +1882,9 @@ button, input, select, textarea { font-family: var(--font-ui); }
 .drawer__decision h3 { color: var(--accent-2); }
 .drawer__hint { color: var(--ink-faint); font-size: 12px; margin-top: 9px; }
 
-
+/* 首次加载的看板骨架：不假装有数据，只表示正在取。 */
+.board__skeleton { display: grid; grid-template-columns: repeat(5, minmax(180px, 1fr)); gap: 12px; }
+.board__skeleton span { display: block; min-height: 132px; border: 1px solid var(--rule-soft); border-radius: var(--radius); background: linear-gradient(100deg, var(--panel) 20%, var(--inset) 40%, var(--panel) 60%); background-size: 220% 100%; animation: skeleton 1.2s ease-in-out infinite; }
+@keyframes skeleton { from { background-position: 120% 0; } to { background-position: -120% 0; } }
+.board__empty--page { margin-bottom: 14px; }
+@media (prefers-reduced-motion: reduce) { .board__skeleton span { animation: none; background: var(--panel); } }

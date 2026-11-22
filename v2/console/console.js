@@ -1,3 +1,5 @@
+import { $, esc, shortTime, num, bytes, badge, drawerSkeleton, kv, fmtAuditPayload, fmtBudget, firstRunTime } from "./console-ui.js";
+
 "use strict";
 
 /* ══════════════════════════════════════════════════════════════
@@ -65,44 +67,13 @@ let tokenRetryResolve = null;
 const TOKEN_STORE_KEY = "bandi.console.token";
 
 /** 取元素（省事）。 */
-function $(id) { return document.getElementById(id); }
+
 
 /** 转义（所有进 innerHTML 的外部文本都要过一遍）。 */
-function esc(value) {
-  if (value === null || value === undefined) { return ""; }
-  return String(value)
-    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-
 /** 时间戳压成 "MM-DD HH:MM"。 */
-function shortTime(ts) {
-  if (!ts) { return "—"; }
-  const text = String(ts).replace("T", " ");
-  const m = text.match(/(\d{2}-\d{2})[ ]?(\d{2}:\d{2})/);
-  return m ? (m[1] + " " + m[2]) : text.slice(0, 16);
-}
-
 /** 数字千分位。 */
-function num(value) {
-  if (typeof value !== "number" || !isFinite(value)) { return "—"; }
-  return value.toLocaleString("zh-CN");
-}
-
 /** 字节数 ⇒ 人类可读。 */
-function bytes(size) {
-  if (typeof size !== "number" || !isFinite(size)) { return "—"; }
-  if (size < 1024) { return size + " B"; }
-  if (size < 1024 * 1024) { return (size / 1024).toFixed(1) + " KB"; }
-  return (size / 1024 / 1024).toFixed(1) + " MB";
-}
-
 /** 状态徽标（state: ok / bad / warn / idle）。 */
-function badge(state, label) {
-  const key = state || "idle";
-  return '<span class="badge" data-s="' + esc(key) + '">' + esc(label) + "</span>";
-}
-
 /** 取数据（**只读** ⇒ 不带 token）。 */
 async function getJSON(path) {
   const resp = await fetch(path, { headers: { "Accept": "application/json" } });
@@ -1289,10 +1260,18 @@ async function loadLanes() {
   }).join(" · ");
 }
 
+function boardSkeletonHTML() {
+  return '<div class="board__skeleton" aria-hidden="true">'
+    + '<span></span><span></span><span></span><span></span><span></span></div>';
+}
+
 async function loadBoard() {
   const box = $("board");
   const note = $("board-note");
-  if (box) { box.setAttribute("aria-busy", "true"); }
+  if (box) {
+    box.setAttribute("aria-busy", "true");
+    if (!box.dataset.ready) { box.innerHTML = boardSkeletonHTML(); }
+  }
   const res = await getJSON("/api/board");
   if (box) { box.setAttribute("aria-busy", "false"); }
   if (!res.ok || !res.payload) {
@@ -1305,10 +1284,14 @@ async function loadBoard() {
   const cards = dedupeBoardCards((payload.cards || []).filter(function (c) { return c.kind !== "run"; }));
   const errors = payload.errors || [];
   note.textContent = cards.length + " 条业务 · 实时聚合";
+  if (box) { box.dataset.ready = "1"; }
   loadLanes();
   loadOrcaActive();
 
   let html = "";
+  if (!cards.length) {
+    html += '<div class="board__empty board__empty--page">当前没有业务单。可以从「＋ 记一条业务」开始。</div>';
+  }
   if (errors.length) {
     html += '<div class="board__errors">' + errors.map(function (e) {
       return '<div class="alert" data-s="warn">' + esc(e) + "</div>";
@@ -1616,41 +1599,6 @@ function closeDrawer() {
   $("drawer").classList.remove("is-open");
   $("drawer").setAttribute("aria-hidden", "true");
   $("drawer-backdrop").classList.remove("is-open");
-}
-
-function drawerSkeleton() {
-  return '<div class="drawer__skeleton" style="width:72%"></div>'
-    + '<div class="drawer__skeleton" style="width:92%"></div>'
-    + '<div class="drawer__skeleton" style="width:56%"></div>';
-}
-
-function kv(rows) {
-  return '<div class="drawer__kv">' + rows.map(function (row) {
-    return "<b>" + esc(row[0]) + "</b><span>" + esc(row[1] == null ? "—" : row[1]) + "</span>";
-  }).join("") + "</div>";
-}
-
-function fmtAuditPayload(payload) {
-  if (!payload || typeof payload !== "object") { return ""; }
-  return Object.keys(payload).map(function (key) {
-    const value = payload[key];
-    const text = (value && typeof value === "object") ? JSON.stringify(value) : String(value);
-    return key + "=" + text;
-  }).join(" · ").slice(0, 220);
-}
-
-function fmtBudget(budget) {
-  if (!budget || typeof budget !== "object") { return "—"; }
-  const steps = (budget.used_steps == null ? "?" : budget.used_steps) + "/" + (budget.max_steps == null ? "?" : budget.max_steps);
-  const tokens = (budget.used_tokens == null ? "?" : budget.used_tokens) + "/" + (budget.max_tokens == null ? "?" : budget.max_tokens);
-  const cost = (budget.used_cost_usd == null ? "?" : budget.used_cost_usd) + "/" + (budget.max_cost_usd == null ? "?" : budget.max_cost_usd) + " " + (budget.currency || "");
-  return "steps " + steps + " · tokens " + tokens + " · cost " + cost;
-}
-
-function firstRunTime(run, auditEntries) {
-  if (run.created_at) { return run.created_at; }
-  const first = (auditEntries || []).find(function (e) { return e && e.ts_ms; });
-  return first ? new Date(first.ts_ms).toISOString() : "";
 }
 
 async function openRunDrawer(runId) {
