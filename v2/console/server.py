@@ -1396,14 +1396,18 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         """应用状态（挂在 server 实例上 ⇒ 单测可换）。"""
         return getattr(self.server, "app")
 
-    def _send(self, status: int, body: bytes, content_type: str) -> None:
+    def _send(self, status: int, body: bytes, content_type: str, *, cache: bool = False) -> None:
         """发一个响应（**统一带 Content-Length** —— 否则 HTTP/1.1 会挂住）。"""
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-        self.send_header("Pragma", "no-cache")
-        self.send_header("Expires", "0")
+        if cache:
+            # 本地静态资源：HTML 仍 no-store，CSS/JS 可短缓存（URL 带 build 版本）。
+            self.send_header("Cache-Control", "private, max-age=300")
+        else:
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
         self.send_header("X-Console-Build", CONSOLE_BUILD)
         self.end_headers()
         try:
@@ -1679,7 +1683,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         except OSError:
             self._send_error(404, "本地标识未安装")
             return
-        self._send(200, body, "image/svg+xml; charset=utf-8")
+        self._send(200, body, "image/svg+xml; charset=utf-8", cache=True)
 
     def _serve_console_asset(self, path: Path, content_type: str) -> None:
         """本地控制台 CSS/JS（零构建、无 CDN）。"""
@@ -1688,7 +1692,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         except OSError:
             self._send_error(404, f"本地控制台资源未安装：{Path(path).name}")
             return
-        self._send(200, body, content_type)
+        self._send(200, body, content_type, cache=True)
 
     def _serve_three(self) -> None:
         """本地 Three.js（**不引 CDN**；作战室 3D 用）。"""
@@ -1698,7 +1702,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         except OSError:
             self._send_error(404, "本地 Three.js 未安装")
             return
-        self._send(200, body, "application/javascript; charset=utf-8")
+        self._send(200, body, "application/javascript; charset=utf-8", cache=True)
 
     def _serve_index(self) -> None:
         """返回页面（单文件 HTML）。"""
@@ -3813,6 +3817,7 @@ def serve(
         print("\n控制台停了。")
     finally:
         server.server_close()
+
 
 
 
