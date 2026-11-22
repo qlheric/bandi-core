@@ -2259,7 +2259,6 @@ button, input, select, textarea { font-family: var(--font-ui); }
   </div>
 </div>
 
-<script src="/vendor/three.min.js"></script>
 <script>
 "use strict";
 
@@ -4543,6 +4542,22 @@ function renderSequence(tasks, allTasks, graph) {
   });
 }
 
+let threePromise = null;
+
+function ensureThree() {
+  if (window.THREE) { return Promise.resolve(true); }
+  if (threePromise) { return threePromise; }
+  threePromise = new Promise(function (resolve) {
+    const script = document.createElement("script");
+    script.src = "/vendor/three.min.js";
+    script.async = true;
+    script.onload = function () { resolve(Boolean(window.THREE)); };
+    script.onerror = function () { threePromise = null; resolve(false); };
+    document.head.appendChild(script);
+  });
+  return threePromise;
+}
+
 async function loadTheater() {
   if (theaterState) { return; }
   const host = $("theater-canvas");
@@ -4551,6 +4566,13 @@ async function loadTheater() {
   const fallback = $("theater-fallback");
   const hover = $("theater-hover");
   if (hover) { hover.textContent = "—"; }
+  if (!(await ensureThree())) {
+    if (fallback) {
+      fallback.hidden = false;
+      fallback.innerHTML = "<b>Three.js 加载失败。</b><br>业务页不受影响；任务列表仍在「业务」页。";
+    }
+    return;
+  }
   await getJSON("/api/board"); // 先同步 M1 run → Task
   const [tasksRes, agentsRes] = await Promise.all([
     getJSON("/api/tasks?limit=100"),
