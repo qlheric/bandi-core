@@ -513,7 +513,7 @@ def test_index_html_has_no_remote_resource_links() -> None:
 
     **为什么**：控制台要**全离线可用** —— 引了 CDN ⇒ 断网就白屏。
     """
-    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    text = console.index_text()
     for bad in ("http://", "https://", "//cdn.", "integrity="):
         assert bad not in text, f"页面里有外链 {bad!r} —— 控制台必须能离线打开"
 
@@ -1783,7 +1783,7 @@ def test_jobs_list_does_not_leak_full_prompt(serve, tmp_path: Path) -> None:
 
 def test_page_has_dispatch_panel(serve) -> None:
     """判据 §4：页面有「派活」卡片（textarea + 执行器下拉 + 提交按钮）。"""
-    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    text = console.index_text()
     assert "派活" in text
     assert "一句话说清要做什么" in text
     assert "/api/dispatch" in text
@@ -1800,7 +1800,7 @@ def test_page_has_dispatch_panel(serve) -> None:
 
 def test_page_has_four_tabs_and_light_theme() -> None:
     """T16c §3：页面有**四个页签** + **浅色**主题 + 字号不小于 13.5px。"""
-    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    text = console.index_text()
     for label in ("驾驶舱", "产物中心", "执行器", "调度"):
         assert label in text, f"页面缺页签 {label}"
     # 2026-11-14 纸面作战台：暖纸底 + 纸白卡片 + 朱砂强调。
@@ -1818,7 +1818,7 @@ def test_page_has_no_dispatch_button() -> None:
     **2C 加了「保存默认执行器 / 回滚」两个写入口**，
     但**派活**（`POST /api/dispatch`）还是 501 ⇒ 页面不许有那个按钮。
     """
-    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    text = console.index_text()
     assert "派活\"" not in text
     # PUT / DELETE 依旧没有（只有 POST）。
     assert 'method: "PUT"' not in text
@@ -1833,7 +1833,7 @@ def test_page_has_phase2c_executor_controls() -> None:
     * 快照列表 + 回滚按钮都在；
     * 保存与回滚**都有二次确认**。
     """
-    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    text = console.index_text()
     assert "default_hand_profile" in text
     assert "default_worker_profile" in text
     assert "default_session_model" not in text, "会话模型不可改 ⇒ 页面不该提交它"
@@ -1847,7 +1847,7 @@ def test_page_has_phase2c_executor_controls() -> None:
 
 def test_page_has_approval_panel_and_token_dialog() -> None:
     """T19a §3.3：页面有「待审批」区 + token 输入框 + 写请求带 token 头。"""
-    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    text = console.index_text()
     assert "待审批" in text
     assert "tokenbox" in text
     assert "X-Console-Token" in text
@@ -1858,7 +1858,7 @@ def test_page_has_approval_panel_and_token_dialog() -> None:
 
 def test_page_refreshes_current_tab_every_15s() -> None:
     """T16c §3：页面**每 15s** 刷新**当前页签**数据。"""
-    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    text = console.index_text()
     assert "15000" in text
     assert "refreshCurrent" in text
 
@@ -2298,7 +2298,7 @@ def test_dispatch_fallback_stops_after_two_fallbacks(serve, tmp_path: Path) -> N
 
 def test_page_has_task_kind_selector_and_chain_display() -> None:
     """判据 §2：页面有「任务类型」下拉 + **链路显示**。"""
-    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    text = console.index_text()
     assert "dispatch-kind" in text
     assert "dispatch-chain" in text
     assert "/api/routing" in text
@@ -2482,7 +2482,7 @@ def test_agents_endpoints(serve) -> None:
 
 def test_page_has_attention_workbench_shell() -> None:
     """P0：左侧导航 + 任务抽屉 + 运行卡可点开（不跳页）。"""
-    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    text = console.index_text()
     assert 'class="sidenav"' in text
     assert 'id="drawer"' in text
     assert 'data-run-id' in text
@@ -2758,7 +2758,7 @@ def test_merge_queue_endpoints(serve, tmp_path: Path) -> None:
         assert payload["merged"] is None
 
 def test_page_has_merge_and_verify_controls() -> None:
-    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    text = console.index_text()
     assert "merge-note" in text and "btn-merge-next" in text
     assert 'data-task-event="verified"' in text
     assert 'data-task-event="signed"' in text
@@ -2781,7 +2781,7 @@ def test_metrics_and_doctor_endpoints(serve, tmp_path: Path) -> None:
 
 
 def test_theater_assets_are_local(serve) -> None:
-    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    text = console.index_text()
     assert "data-tab=\"theater\"" in text
     assert "/vendor/three.min.js" in text
     assert "theater-canvas" in text
@@ -3048,3 +3048,4 @@ def test_gateway_heartbeat_fresh_keeps_running(tmp_path: Path) -> None:
     out = console.gateway_heartbeat_status({"running": True}, tmp_path)
     assert out["running"] is True
     assert out["ws_connected"] is True
+

@@ -19,12 +19,17 @@
 | SuperCollider | 不引入 | 音频合成服务；最多用 WebAudio 做提示音 |
 | FFmpeg | 后端/独立管道 | 用于媒体导出/压缩；不是前端运行时依赖 |
 
-## 下一步（按收益排序）
+## 已完成（2026-11-23）
 
-1. 把内联 CSS/JS 拆成独立静态资源（仍可零构建、无 CDN），降低单文件维护成本。
-2. 为 3D 加 `visibilitychange`/`IntersectionObserver` 暂停渲染（目前已会在切换 tab 时 stop）。
-3. 业务页优先做信息层级、空态、加载态、键盘/对比度；不要用动画掩盖状态。
-4. 如果做日报视频，再用 Remotion/FFmpeg 做独立产物，不耦合控制台。
+1. HTML 壳拆为 `index.html` + `console.css` + `console.js`；服务端提供三个本地路由，**仍零构建/无 CDN**。逻辑单页测试走 `index_text()`。
+2. 3D 的 Three.js 按需加载；页面 `visibilitychange` 时暂停 `requestAnimationFrame`，切回时恢复。
+3. 业务页补跳转链接、`:focus-visible` 焦点环、看板 `aria-busy`、侧栏方向键/Home/End；`--ink-faint` 提高到更可读的对比度。
+
+## 下一步
+
+1. 把 `console.js` 再按页面/组件拆模块（仍可不引入构建工具）。
+2. 给看板/任务抽屉补明确 skeleton 与“等待上一阶段”空态。
+3. 如果做日报视频，再用 Remotion/FFmpeg 做独立产物，不耦合控制台。
 
 ## 纪律
 

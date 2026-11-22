@@ -908,7 +908,7 @@ def test_page_dispatch_dropdown_shows_six_curated_labels() -> None:
     * **下拉旁的固定说明**要写清 DeepSeek 档是 `deepseek-flash`；
     * **页面里不再有 worker / ollama 的下拉项**（只留 6 档）。
     """
-    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    text = console.index_text()
     # **下拉的数据源是 `dispatch_models`**（后端给的 6 档）。
     assert "options.dispatch_models" in text
     # **固定说明**（任务卡点名的那句）。
@@ -931,7 +931,8 @@ def test_page_has_no_dispatch_model_cascade_select() -> None:
     * 旧的 `dispatch-model` 那个 `<select>` **不存在了**；
     * 派活行**只留一个**下拉（`dispatch-executor`）。
     """
-    text = console.INDEX_HTML.read_text(encoding="utf-8")
+    text = console.index_text()
     assert 'id="dispatch-model"' not in text
     assert '$("dispatch-model")' not in text
     assert 'id="dispatch-executor"' in text
+

@@ -244,6 +244,19 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 #: 页面文件（单文件，内联 CSS/JS）。
 INDEX_HTML = Path(__file__).resolve().parent / "index.html"
+CONSOLE_CSS = Path(__file__).resolve().parent / "console.css"
+CONSOLE_JS = Path(__file__).resolve().parent / "console.js"
+
+
+def index_text() -> str:
+    """测试/审计读的“逻辑单页”：HTML 壳 + CSS + JS（源已拆文件）。"""
+    parts = []
+    for path in (INDEX_HTML, CONSOLE_CSS, CONSOLE_JS):
+        try:
+            parts.append(path.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+    return "\n".join(parts)
 
 #: 本地事实日志（兜底数据源）。
 DEFAULT_CHAIN_LOG = REPO_ROOT / "var" / "feishu-chain.jsonl"
@@ -265,7 +278,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-23-frontend-lazy3d"
+CONSOLE_BUILD = "2026-11-23-frontend-split"
 #: Orca 活跃快照缓存：看板轮询时避免每条任务都起一次 Orca CLI（N+1）。
 _ORCA_ACTIVE_TTL_S = 5.0
 _ORCA_ACTIVE_CACHE: dict[str, Any] = {"at": 0.0, "value": None}
@@ -1455,6 +1468,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if parts == ["index.html"]:
                 self._serve_index()
                 return
+            if parts == ["console.css"]:
+                self._serve_console_asset(CONSOLE_CSS, "text/css; charset=utf-8")
+                return
+            if parts == ["console.js"]:
+                self._serve_console_asset(CONSOLE_JS, "application/javascript; charset=utf-8")
+                return
             if parts == ["vendor", "three.min.js"]:
                 self._serve_three()
                 return
@@ -1661,6 +1680,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._send_error(404, "本地标识未安装")
             return
         self._send(200, body, "image/svg+xml; charset=utf-8")
+
+    def _serve_console_asset(self, path: Path, content_type: str) -> None:
+        """本地控制台 CSS/JS（零构建、无 CDN）。"""
+        try:
+            body = Path(path).read_bytes()
+        except OSError:
+            self._send_error(404, f"本地控制台资源未安装：{Path(path).name}")
+            return
+        self._send(200, body, content_type)
 
     def _serve_three(self) -> None:
         """本地 Three.js（**不引 CDN**；作战室 3D 用）。"""
@@ -3785,6 +3813,8 @@ def serve(
         print("\n控制台停了。")
     finally:
         server.server_close()
+
+
 
 
 
