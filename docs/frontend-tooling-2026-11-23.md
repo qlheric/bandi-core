@@ -21,7 +21,7 @@
 
 ## 已完成（2026-11-23）
 
-1. HTML 壳拆为 `index.html` + `console.css` + `console.js` + `console-ui.js` + `console-board.js`；`console.js` 改为 ES module，纯 UI 函数进 `console-ui.js`，业务看板进 `console-board.js`；服务端提供本地路由，**仍零构建/无 CDN**。逻辑单页测试走 `index_text()`。
+1. HTML 壳拆为 `index.html` + `console.css` + `console.js` + `console-ui.js` + `console-board.js` + `console-theater.js`；`console.js` 改为 ES module，纯 UI 函数进 `console-ui.js`，业务看板进 `console-board.js`，3D 作战室进 `console-theater.js`；服务端提供本地路由，**仍零构建/无 CDN**。逻辑单页测试走 `index_text()`。
 2. 3D 的 Three.js 按需加载；页面 `visibilitychange` 时暂停 `requestAnimationFrame`，切回时恢复。
 3. 业务页补跳转链接、`:focus-visible` 焦点环、看板 `aria-busy`、侧栏方向键/Home/End；`--ink-faint` 提高到更可读的对比度。
 4. 看板首次加载显示 skeleton；没有业务单时显示明确空态，不拿空列冒充“加载中”。
@@ -29,7 +29,7 @@
 
 ## 下一步
 
-1. 继续把 `console.js` 按页面拆模块（tasks/theater 独立），仍不引入构建工具。
+1. 继续把 `console.js` 的 tasks 页拆独立模块，仍不引入构建工具。
 2. 给任务抽屉补更多阶段空态（如 `review` 等上一位评审人）。
 3. 如果做日报视频，再用 Remotion/FFmpeg 做独立产物，不耦合控制台。
 
@@ -37,4 +37,5 @@
 
 - 不为了“看起来牛”引入 3D/物理/音频库；每个库都要有明确产品动作和可核收益。
 - 控制台首先回答“我现在要拍板什么、哪条业务卡住”，其次才是视觉氛围。
+
 
