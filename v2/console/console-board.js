@@ -2,7 +2,7 @@
 import { $, esc, shortTime, badge } from "./console-ui.js";
 
 export function createBoardPage(deps) {
-  const { getJSON, postJSON, errText, dedupeCards, bizStatus, bizAgent, BOARD_STATE } = deps;
+  const { getJSON, postJSON, errText, dedupeBoardCards, bizStatus, bizAgent, BOARD_STATE } = deps;
 
   async function loadOrcaActive() {
 
@@ -270,3 +270,4 @@ export function createBoardPage(deps) {
 
   return { loadBoard, loadOrcaActive, loadLanes, loadMergeQueue, mergeNext };
 }
+

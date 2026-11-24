@@ -508,6 +508,32 @@ def test_responses_contain_no_credentials(serve) -> None:
                 assert needle.lower() not in raw.lower(), f"{path} 里出现了 {needle!r}"
 
 
+def test_console_es_modules_are_served_locally(serve) -> None:
+    """前端拆分后，HTML 壳引用的每个本地模块都必须真的能取到。"""
+    modules = {
+        "/console.css": "skip-link",
+        "/console.js": "createBoardPage",
+        "/console-ui.js": "export {",
+        "/console-board.js": "createBoardPage",
+        "/console-theater.js": "createTheaterPage",
+        "/console-task.js": "createTaskPage",
+    }
+    with serve(FakeM1()) as base:
+        for path, marker in modules.items():
+            status, raw, _ = fetch(base, path)
+            assert status == 200, f"{path} 取不到：{status}"
+            assert marker in raw, f"{path} 内容不像预期（缺 {marker!r}）"
+
+
+def test_index_loads_console_as_es_module(serve) -> None:
+    """HTML 必须用 `type=\"module\"` 引入入口，否则 import 会报语法错。"""
+    with serve(FakeM1()) as base:
+        status, raw, _ = fetch(base, "/")
+        assert status == 200
+        assert 'type="module"' in raw
+        assert "/console.js" in raw
+
+
 def test_index_html_has_no_remote_resource_links() -> None:
     """口径补充：页面**不引任何 CDN**（没有 `http://` / `https://` 外链资源）。
 

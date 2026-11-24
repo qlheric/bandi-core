@@ -28,9 +28,23 @@
 5. 任务抽屉在 `waiting_dependency` / 有依赖的 `todo` 上显示“等待上一阶段”，说明不会派单、不会重复执行。
 6. 任务抽屉、创建表单、依赖编辑与任务动作都独立到 `console-task.js`；补 `review/submitted`、`verified`、`auth_required` 阶段提示。
 
+## 浏览器级冒烟（2026-11-24）
+
+用本机 Chrome headless + CDP 打开 `http://127.0.0.1:18086/`，实测：
+
+- 页面标题、8 个页签、`console.js` ES module 正常加载；
+- 切到「业务」：15 条业务、5 列看板渲染，`aria-busy=false`；
+- 「＋ 记一条业务」：抽屉打开、`task-form` 存在；
+- 切到「全局」：3D canvas 存在，fallback 未触发；
+- 全程无 `unhandledrejection` / `Runtime.exceptionThrown`。
+
+冒烟抓到并修掉一个真实回归：board 模块引用了未注入的 `dedupeBoardCards`，切页会 `ReferenceError`。修复后重跑冒烟为零异常。
+
+全量回归：`1423 passed / 4 skipped`；`verify.py` 制度 **5/5**、运行 **4/4**。
+
 ## 下一步
 
-1. 页面拆分已收口；下一步做视觉/交互细节和浏览器级冒烟（切页、创建任务、抽屉动作）。
+1. 视觉/交互细节继续按真机截图逐项磨；页面拆分已收口。
 2. 给任务抽屉补更多阶段空态（如 `review` 等上一位评审人）。
 3. 如果做日报视频，再用 Remotion/FFmpeg 做独立产物，不耦合控制台。
 

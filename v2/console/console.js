@@ -1231,7 +1231,7 @@ const BOARD_STATE = {
 
 const boardPage = createBoardPage({
   getJSON, postJSON, errText,
-  dedupeCards: dedupeBoardCards,
+  dedupeBoardCards: dedupeBoardCards,
   bizStatus, bizAgent, BOARD_STATE,
 });
 const { loadBoard, loadOrcaActive, loadLanes, loadMergeQueue, mergeNext } = boardPage;
@@ -1891,3 +1891,4 @@ renderFilters();
 setAuto(true);
 startLiveStream();
 showTab("cockpit");
+
