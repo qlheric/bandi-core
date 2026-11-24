@@ -249,12 +249,13 @@ CONSOLE_JS = Path(__file__).resolve().parent / "console.js"
 CONSOLE_UI_JS = Path(__file__).resolve().parent / "console-ui.js"
 CONSOLE_BOARD_JS = Path(__file__).resolve().parent / "console-board.js"
 CONSOLE_THEATER_JS = Path(__file__).resolve().parent / "console-theater.js"
+CONSOLE_TASK_JS = Path(__file__).resolve().parent / "console-task.js"
 
 
 def index_text() -> str:
     """测试/审计读的“逻辑单页”：HTML 壳 + CSS + JS（源已拆文件）。"""
     parts = []
-    for path in (INDEX_HTML, CONSOLE_CSS, CONSOLE_JS, CONSOLE_UI_JS, CONSOLE_BOARD_JS, CONSOLE_THEATER_JS):
+    for path in (INDEX_HTML, CONSOLE_CSS, CONSOLE_JS, CONSOLE_UI_JS, CONSOLE_BOARD_JS, CONSOLE_THEATER_JS, CONSOLE_TASK_JS):
         try:
             parts.append(path.read_text(encoding="utf-8"))
         except OSError:
@@ -281,7 +282,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-23-frontend-theater"
+CONSOLE_BUILD = "2026-11-24-frontend-tasks"
 #: Orca 活跃快照缓存：看板轮询时避免每条任务都起一次 Orca CLI（N+1）。
 _ORCA_ACTIVE_TTL_S = 5.0
 _ORCA_ACTIVE_CACHE: dict[str, Any] = {"at": 0.0, "value": None}
@@ -1489,6 +1490,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return
             if parts == ["console-theater.js"]:
                 self._serve_console_asset(CONSOLE_THEATER_JS, "application/javascript; charset=utf-8")
+                return
+            if parts == ["console-task.js"]:
+                self._serve_console_asset(CONSOLE_TASK_JS, "application/javascript; charset=utf-8")
                 return
             if parts == ["vendor", "three.min.js"]:
                 self._serve_three()
@@ -3829,6 +3833,8 @@ def serve(
         print("\n控制台停了。")
     finally:
         server.server_close()
+
+
 
 
 
