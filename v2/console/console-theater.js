@@ -737,8 +737,12 @@ export function createTheaterPage(deps) {
           if (tmp.z < -1 || tmp.z > 1) { entry.el.style.opacity = "0"; return; }
           const x = (tmp.x * 0.5 + 0.5) * rect.width;
           const y = (-tmp.y * 0.5 + 0.5) * rect.height;
-          entry.el.style.left = x + "px";
-          entry.el.style.top = (y + entry.dy) + "px";
+          // 标签以中心点定位：夹到画布内，避免右侧 agent 名称被裁掉。
+          const half = Math.max(36, (entry.el.offsetWidth || 72) / 2);
+          const labelX = Math.max(half + 4, Math.min(rect.width - half - 4, x));
+          const labelY = Math.max(16, Math.min(rect.height - 16, y + entry.dy));
+          entry.el.style.left = labelX + "px";
+          entry.el.style.top = labelY + "px";
           entry.el.style.opacity = "1";
         });
       }

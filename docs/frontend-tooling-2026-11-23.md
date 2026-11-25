@@ -25,7 +25,7 @@
 2. 3D 的 Three.js 按需加载；页面 `visibilitychange` 时暂停 `requestAnimationFrame`，切回时恢复。
 3. 业务页补跳转链接、`:focus-visible` 焦点环、看板 `aria-busy`、侧栏方向键/Home/End；`--ink-faint` 提高到更可读的对比度。
 4. 看板首次加载显示 skeleton；没有业务单时显示明确空态，不拿空列冒充“加载中”。
-5. 任务抽屉在 `waiting_dependency` / 有依赖的 `todo` 上显示“等待上一阶段”，说明不会派单、不会重复执行。
+5. 任务抽屉在 `waiting_dependency` / 有依赖的 `todo` 上显示“等待上一阶段”，说明不会派单、不会重复执行；`todo/doing/human/blocked/rejected/dead_letter/done` 也各有阶段提示。
 6. 任务抽屉、创建表单、依赖编辑与任务动作都独立到 `console-task.js`；补 `review/submitted`、`verified`、`auth_required` 阶段提示。
 
 ## 浏览器级冒烟（2026-11-24）
@@ -40,7 +40,15 @@
 
 冒烟抓到并修掉一个真实回归：board 模块引用了未注入的 `dedupeBoardCards`，切页会 `ReferenceError`。修复后重跑冒烟为零异常。
 
+冒烟已固化进仓：`node scripts/console_smoke.mjs --shots-dir var/console-smoke`（需要本机 Chrome/Edge；可用 `CHROME_PATH` 指定）。
+
 全量回归：`1423 passed / 4 skipped`；`verify.py` 制度 **5/5**、运行 **4/4**。
+
+## 视觉修正（2026-11-25）
+
+- 今日页去掉横向滚动条，业务流转列改为可收缩网格；右侧「团队态势」不再被截。
+- 作战室 3D 标签按画布边界夹取，右侧 agent 名称不再被裁。
+- 用 `scripts/console_smoke.mjs` 复跑：页面/切页/任务详情/创建表单/3D 全过，零 JS 异常。
 
 ## 下一步
 
@@ -52,6 +60,7 @@
 
 - 不为了“看起来牛”引入 3D/物理/音频库；每个库都要有明确产品动作和可核收益。
 - 控制台首先回答“我现在要拍板什么、哪条业务卡住”，其次才是视觉氛围。
+
 
 
 

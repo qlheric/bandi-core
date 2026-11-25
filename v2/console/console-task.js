@@ -45,6 +45,27 @@ export function createTaskPage(deps) {
     } else if (task.status === "auth_required") {
       html += '<div class="drawer__notice"><b>需要登录</b>'
         + "执行器当前未登录；先完成授权，任务不会假装在执行。</div>";
+    } else if (task.status === "todo") {
+      html += '<div class="drawer__notice"><b>等待派单</b>'
+        + "还没有执行者接手；可以现在派单，或先补依赖/验收标准。</div>";
+    } else if (task.status === "doing") {
+      html += '<div class="drawer__notice"><b>执行中</b>'
+        + "已有执行者接手；不要重复派单，等回执或超时再处理。</div>";
+    } else if (task.status === "human") {
+      html += '<div class="drawer__notice"><b>等你拍板</b>'
+        + "这条需要你或负责人确认后才会继续；下面有批准/打回入口。</div>";
+    } else if (task.status === "blocked") {
+      html += '<div class="drawer__notice"><b>受阻</b>'
+        + "先看失败原因与时间线；修好后用重试或换本地 Agent，不要假装完成。</div>";
+    } else if (task.status === "rejected") {
+      html += '<div class="drawer__notice"><b>已打回</b>'
+        + "需要按打回原因修改后再重试；原结果不会被当作已交付。</div>";
+    } else if (task.status === "dead_letter") {
+      html += '<div class="drawer__notice"><b>死信</b>'
+        + "重试次数已耗尽；需要人工判断是修、拆小还是放弃。</div>";
+    } else if (task.status === "done") {
+      html += '<div class="drawer__notice"><b>已收尾</b>'
+        + "任务已完成；如需新动作，请新建一条，不要复用旧结论。</div>";
     }
     html += '<div class="drawer__section"><h3>进度时间线</h3>';
     if (!events.length) {
