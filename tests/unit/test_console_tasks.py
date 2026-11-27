@@ -96,6 +96,18 @@ def test_late_completed_does_not_bypass_signoff(tmp_path: Path) -> None:
     assert late["events"][-1]["ignored"] == "late_after_verified_or_done"
 
 
+def test_list_tasks_can_filter_status(tmp_path: Path) -> None:
+    done = tasks.create_task(tmp_path, title="完成")["task"]["id"]
+    tasks.append_event(tmp_path, done, "completed")
+    blocked = tasks.create_task(tmp_path, title="受阻")["task"]["id"]
+    tasks.append_event(tmp_path, blocked, "failed", note="boom")
+    only_done, errors = tasks.list_tasks(tmp_path, status="done")
+    assert errors == []
+    assert [item["id"] for item in only_done] == [done]
+    with pytest.raises(tasks.TaskError):
+        tasks.list_tasks(tmp_path, status="not-a-status")
+
+
 def test_terminal_task_cannot_be_reopened(tmp_path: Path) -> None:
     """终态之后任何“继续做”的事件只能留痕，不能把状态拉回去。"""
     made = tasks.create_task(tmp_path, title="终态保护")

@@ -211,7 +211,7 @@ from v2.console import auth as auth_mod
 from v2.console import artifacts as artifacts_mod
 from v2.console import executors as executors_mod
 from v2.console import executors_adapters as adapters_mod
-from v2.console import jobs as jobs_mod
+from v2.console import jobs as jobs_mod, spawn as spawn_mod
 from v2.console import lanes as lanes_mod
 from v2.console import policy as policy_mod
 from v2.console import leases as leases_mod
@@ -406,7 +406,7 @@ def probe_processes() -> dict[str, dict[str, Any]]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=PROBE_TIMEOUT_S,
+            timeout=PROBE_TIMEOUT_S, **spawn_mod.hidden_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         for key in out:
@@ -1275,7 +1275,7 @@ class ConsoleApp:
         try:
             status = subprocess.run(
                 ["git", "-C", str(workspace), "status", "--porcelain"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, **spawn_mod.hidden_kwargs(),
             )
             if status.returncode != 0:
                 print(f"读取 worktree 状态失败（{job_id}）：{status.stderr[:200]}")
@@ -1285,7 +1285,7 @@ class ConsoleApp:
                 return False
             add = subprocess.run(
                 ["git", "-C", str(workspace), "add", "-A", "--", ".", ":(exclude).bandi"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, **spawn_mod.hidden_kwargs(),
             )
             if add.returncode != 0:
                 print(f"暂存改动失败（{job_id}）：{add.stderr[:200]}")
@@ -1294,7 +1294,7 @@ class ConsoleApp:
                 ["git", "-C", str(workspace), "-c", "user.name=Bandi Task Kernel",
                  "-c", "user.email=task-kernel@bandi.local", "commit", "-m",
                  f"job {job_id}: {job.get('executor') or 'worker'}"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, **spawn_mod.hidden_kwargs(),
             )
             if commit.returncode != 0:
                 print(f"提交 worktree 失败（{job_id}）：{(commit.stderr or commit.stdout)[:300]}")
@@ -2772,7 +2772,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._send_json(200, value)
 
     def _serve_tasks(self, query: Mapping[str, list[str]]) -> None:
-        """`GET /api/tasks?limit=N` —— 任务账（只读）。"""
+        """`GET /api/tasks?limit=N&status=blocked` —— 任务账（只读）。"""
         limit = 100
         raw = (query.get("limit") or [""])[0]
         if raw:
@@ -2781,8 +2781,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 self._send_error(400, f"limit 不合法：{raw!r}")
                 return
+        status = (query.get("status") or [""])[0].strip() or None
+        if status and status not in tasks_mod.STATUSES:
+            self._send_error(400, f"status 不合法：{status!r}")
+            return
         try:
-            items, errors = tasks_mod.list_tasks(Path(self.app.data_dir), limit=limit)
+            items, errors = tasks_mod.list_tasks(
+                Path(self.app.data_dir), limit=limit, status=status
+            )
         except tasks_mod.TaskError as exc:
             self._send_coded_error(500, "io_error", str(exc))
             return
@@ -3867,6 +3873,8 @@ def serve(
         print("\n控制台停了。")
     finally:
         server.server_close()
+
+
 
 
 

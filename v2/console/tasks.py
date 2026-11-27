@@ -774,9 +774,17 @@ def to_a2a(task: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def list_tasks(data_dir: Path, *, limit: int = 100) -> tuple[list[dict[str, Any]], list[str]]:
+def list_tasks(
+    data_dir: Path, *, limit: int = 100, status: str | None = None
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """列任务；可选按当前状态过滤（只读）。"""
     events, errors = _read_events(data_dir)
     tasks = list(_fold(events).values())
+    wanted = str(status or "").strip()
+    if wanted:
+        if wanted not in STATUSES:
+            raise TaskError(f"不认识的任务状态：{wanted!r}")
+        tasks = [task for task in tasks if task.get("status") == wanted]
     tasks.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
     return tasks[: max(1, min(int(limit), 500))], errors
 
