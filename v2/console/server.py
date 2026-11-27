@@ -1835,6 +1835,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if parts == ["jobs"]:
             self._serve_jobs(query)
             return
+        if parts == ["wakeups"]:
+            self._serve_wakeups(query)
+            return
         if parts == ["lanes"]:
             self._serve_lanes()
             return
@@ -2685,6 +2688,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     "task_id": bound_task_id,
                     "project_id": str(body.get("project_id") or (bound_task or {}).get("project_id") or ""),
                     "traceparent": trace_mod.new_traceparent(),
+                    "trigger_reason": str(body.get("trigger_reason") or "manual")[:32],
                 },
             )
         except jobs_mod.JobQueueFull as exc:
@@ -3660,6 +3664,36 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             )
             return
         self._send_json(200, {"items": items, "count": len(items), "limit": limit})
+
+    def _serve_wakeups(self, query: Mapping[str, list[str]]) -> None:
+        """`GET /api/wakeups?limit=N` —— 按触发原因汇总 job（只读）。"""
+        limit = 100
+        raw = (query.get("limit") or [""])[0]
+        if raw:
+            try:
+                limit = int(raw)
+            except (TypeError, ValueError):
+                self._send_error(400, f"limit 不合法：{raw!r}")
+                return
+        try:
+            jobs = self.app.get_job_runner().list(limit=limit)
+        except Exception as exc:  # noqa: BLE001
+            self._send_coded_error(
+                500, "internal_error", f"取唤醒归因失败：{type(exc).__name__}: {exc}"
+            )
+            return
+        groups: dict[str, dict[str, Any]] = {}
+        for job in jobs:
+            reason = str(job.get("trigger_reason") or "unknown")
+            group = groups.setdefault(reason, {"reason": reason, "count": 0, "ok": 0, "failed": 0})
+            group["count"] += 1
+            status = str(job.get("status") or "")
+            if status in ("ok", "done", "success"):
+                group["ok"] += 1
+            elif status in ("failed", "timeout", "error"):
+                group["failed"] += 1
+        items = sorted(groups.values(), key=lambda item: (-item["count"], item["reason"]))
+        self._send_json(200, {"items": items, "count": len(jobs), "limit": limit})
 
     def _serve_routing(self) -> None:
         """`GET /api/routing` —— **自动路由表**（**只读**，TASK-060 / T20d）。

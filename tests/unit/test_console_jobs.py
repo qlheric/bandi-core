@@ -198,6 +198,13 @@ def test_submit_returns_queued_job(tmp_path: Path) -> None:
     assert job["job_id"]
     assert job["status"] == jobs_mod.STATUS_QUEUED
     assert job["executor"] == "worker:headless"
+    assert job["trigger_reason"] == "manual"
+
+
+def test_trigger_reason_is_kept_for_wakeup_attribution(tmp_path: Path) -> None:
+    runner = make_runner(tmp_path)
+    job = runner.submit("复查", fields={"trigger_reason": "recheck"})
+    assert job["trigger_reason"] == "recheck"
 
 
 def test_background_thread_actually_runs_the_worker(tmp_path: Path) -> None:

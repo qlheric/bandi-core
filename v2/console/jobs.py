@@ -725,6 +725,8 @@ class JobRunner:
             ),
             "prompt_sha256": prompt_sha256(text),
             "prompt_preview": prompt_preview(text),
+            # 触发原因：manual / retry / cron / fallback / agent（可扩展，但不做枚举闸）。
+            "trigger_reason": str(dict(fields or {}).get("trigger_reason") or "manual")[:32],
             "status": STATUS_QUEUED,
             "exit": None,
             "error": None,
