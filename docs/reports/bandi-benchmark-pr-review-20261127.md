@@ -88,3 +88,20 @@
 ## 5. 撤回记录
 
 - `qlheric/agent-run-semantics-contract#1` 已于 2026-11-26 关闭（NOT_PLANNED）：两次征询均无外部回复，撤回等待，历史保留。
+
+## 6. 执行状态（2026-11-27）
+
+已完成并验收：
+- 终态不变量：`late_after_terminal` 留痕 + 14 项任务测试。
+- 静默停滞：`metrics.stalled_tasks` + cockpit「静默停滞」卡（2h 无更新）。
+- 任务三分诊：抽屉显示「为什么 / 下一步 / 证据」；浏览器冒烟通过。
+- Windows 隐藏窗口：`spawn.hidden_kwargs()` 接入 adapters、控制台探针/git 合并。
+- 触发归因：job `trigger_reason` + `GET /api/wakeups`。
+- 任务查询：`GET /api/tasks?status=` 过滤。
+- 全量 **1429 passed / 4 skipped**；verify 制度 5/5、运行 4/4。
+
+仍待产品/后续决定（未冒充完成）：
+- `server.py` 路由拆分（结构性，不影响当前功能）。
+- `goal-loop` 只落了模板设计，尚未做成 UI 入口。
+- 长历史任务账索引（当前 15 条，未到需要）。
+- 旧壳/旧文档的实际删除（需保留历史还是归档，需拍板）。
