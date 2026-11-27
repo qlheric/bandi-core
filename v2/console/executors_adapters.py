@@ -78,6 +78,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from v2.console import spawn as spawn_mod
+
 LOGGER = logging.getLogger("v2.console.executors_adapters")
 
 #: 分析型执行器的**种类**。
@@ -386,6 +388,7 @@ def _run_process(
             env=dict(env) if env is not None else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            **spawn_mod.hidden_kwargs(),
         )
     except FileNotFoundError as exc:
         raise AdapterError(f"找不到可执行文件：{cmd[0]}（{exc}）") from exc
@@ -1258,3 +1261,4 @@ __all__ = [
     "run_kimi",
     "run_ollama",
 ]
+

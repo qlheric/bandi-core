@@ -31,3 +31,14 @@ def test_metrics_rates(tmp_path: Path) -> None:
     assert out["rework_rate"] == 0.25
     assert out["unverified_done"] == 0
     assert out["errors"] == []
+
+
+def test_metrics_flags_stalled_nonterminal_tasks(tmp_path: Path) -> None:
+    old = tasks.create_task(
+        tmp_path, title="两小时没动", now="2020-01-01T00:00:00+00:00"
+    )
+    fresh = tasks.create_task(tmp_path, title="刚建")
+    out = metrics.compute(tmp_path)
+    assert out["stalled_tasks"] == 1
+    assert old["task"]["id"] in out["stalled_task_ids"]
+    assert fresh["task"]["id"] not in out["stalled_task_ids"]

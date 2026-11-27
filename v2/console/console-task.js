@@ -32,41 +32,44 @@ export function createTaskPage(deps) {
         ["更新", shortTime(task.updated_at)],
       ])
       + "</div>";
-    if (task.status === "waiting_dependency" || (task.status === "todo" && (task.depends_on || []).length)) {
-      html += '<div class="drawer__notice"><b>等待上一阶段</b>'
-        + '依赖完成后才会继续：' + esc((task.depends_on || []).join("、") || "未记录")
-        + "。现在不会派单，也不会重复执行。</div>";
-    } else if (task.status === "review" || task.status === "submitted") {
-      html += '<div class="drawer__notice"><b>等待验收</b>'
-        + "需要你或独立评审人确认，不会自动通过；验收后才进入收尾。</div>";
-    } else if (task.status === "verified") {
-      html += '<div class="drawer__notice"><b>已验收</b>'
-        + "可以合并 / 收尾；如果还有后续动作，请明确指定下一步。</div>";
-    } else if (task.status === "auth_required") {
-      html += '<div class="drawer__notice"><b>需要登录</b>'
-        + "执行器当前未登录；先完成授权，任务不会假装在执行。</div>";
-    } else if (task.status === "todo") {
-      html += '<div class="drawer__notice"><b>等待派单</b>'
-        + "还没有执行者接手；可以现在派单，或先补依赖/验收标准。</div>";
-    } else if (task.status === "doing") {
-      html += '<div class="drawer__notice"><b>执行中</b>'
-        + "已有执行者接手；不要重复派单，等回执或超时再处理。</div>";
-    } else if (task.status === "human") {
-      html += '<div class="drawer__notice"><b>等你拍板</b>'
-        + "这条需要你或负责人确认后才会继续；下面有批准/打回入口。</div>";
-    } else if (task.status === "blocked") {
-      html += '<div class="drawer__notice"><b>受阻</b>'
-        + "先看失败原因与时间线；修好后用重试或换本地 Agent，不要假装完成。</div>";
-    } else if (task.status === "rejected") {
-      html += '<div class="drawer__notice"><b>已打回</b>'
-        + "需要按打回原因修改后再重试；原结果不会被当作已交付。</div>";
-    } else if (task.status === "dead_letter") {
-      html += '<div class="drawer__notice"><b>死信</b>'
-        + "重试次数已耗尽；需要人工判断是修、拆小还是放弃。</div>";
-    } else if (task.status === "done") {
-      html += '<div class="drawer__notice"><b>已收尾</b>'
-        + "任务已完成；如需新动作，请新建一条，不要复用旧结论。</div>";
-    }
+    const deps = (task.depends_on || []).join("、");
+    const triage = (function () {
+      switch (task.status) {
+        case "waiting_dependency":
+          return { why: "依赖未完成：" + (deps || "未记录"), next: "等依赖完成后才会继续，现在不派单、不重复执行。" };
+        case "review":
+        case "submitted":
+          return { why: "等待验收：上一位执行者已交回执", next: "请验收人或独立评审确认；通过后才进入收尾。" };
+        case "verified":
+          return { why: "已验收，尚未收尾", next: "可以合并/收尾；如需新动作，明确指定下一步。" };
+        case "auth_required":
+          return { why: "执行器未登录", next: "先完成授权；授权前任务不会假装在执行。" };
+        case "todo":
+          return { why: deps ? "等待上一阶段：" + deps : "还没有执行者接手", next: deps ? "依赖完成后继续；现在不派单。" : "可以派单，或先补依赖/验收标准。" };
+        case "doing":
+          return { why: "已有执行者接手", next: "等回执或超时再处理；不要重复派单。" };
+        case "human":
+          return { why: "需要你或负责人拍板", next: "确认后才会继续；下面有批准/打回入口。" };
+        case "blocked":
+          return { why: "执行失败或被阻塞", next: "看时间线里的失败原因；修好后重试或换本地 Agent。" };
+        case "rejected":
+          return { why: "已被打回", next: "按打回原因修改后重试；原结果不算已交付。" };
+        case "dead_letter":
+          return { why: "重试次数已耗尽", next: "人工判断是修、拆小还是放弃；不要继续盲重试。" };
+        case "done":
+          return { why: "任务已完成", next: "如需新动作，请新建一条，不要复用旧结论。" };
+        default:
+          return { why: "状态未知", next: "先看时间线和回执，再决定下一步。" };
+      }
+    })();
+    const evidence = (task.result && task.result.summary)
+      || (events.slice().reverse().find(function (e) { return e && e.note; }) || {}).note
+      || "还没有回执或事件";
+    html += '<div class="drawer__triage">'
+      + '<div><b>为什么</b><span>' + esc(triage.why) + '</span></div>'
+      + '<div><b>下一步</b><span>' + esc(triage.next) + '</span></div>'
+      + '<div><b>证据</b><span>' + esc(String(evidence).slice(0, 180)) + '</span></div>'
+      + '</div>';
     html += '<div class="drawer__section"><h3>进度时间线</h3>';
     if (!events.length) {
       html += '<div class="drawer__empty">还没有事件。</div>';

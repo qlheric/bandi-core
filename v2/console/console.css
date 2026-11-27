@@ -1677,7 +1677,7 @@ button, input, select, textarea { font-family: var(--font-ui); }
 .brief-stamp span { font-size: 12px; letter-spacing: .12em; color: var(--accent); }
 .brief-stamp b { font: 700 38px/1.1 var(--font-mono); color: var(--accent-2); }
 .brief-stamp small { color: var(--ink-faint); font-size: 11.5px; }
-.brief-kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+.brief-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
 .brief-kpi { background: var(--panel); border: 1px solid var(--rule); border-top: 3px solid var(--ink); padding: 13px 15px; }
 .brief-kpi[data-s="bad"] { border-top-color: var(--bad); }
 .brief-kpi[data-s="warn"] { border-top-color: var(--warn); }
@@ -1892,3 +1892,9 @@ button, input, select, textarea { font-family: var(--font-ui); }
 
 .drawer__notice { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--accent-line); border-radius: 6px; background: var(--accent-soft); color: var(--ink-dim); font-size: 13.5px; }
 .drawer__notice b { color: var(--accent); margin-right: 4px; }
+
+.drawer__triage { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+.drawer__triage > div { padding: 10px 12px; border: 1px solid var(--rule-soft); border-radius: 8px; background: var(--panel-2); min-width: 0; }
+.drawer__triage b { display: block; color: var(--accent); font-size: 11px; letter-spacing: .08em; margin-bottom: 4px; }
+.drawer__triage span { display: block; color: var(--ink-dim); font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; }
+@media (max-width: 720px) { .drawer__triage { grid-template-columns: 1fr; } }

@@ -96,6 +96,24 @@ def test_late_completed_does_not_bypass_signoff(tmp_path: Path) -> None:
     assert late["events"][-1]["ignored"] == "late_after_verified_or_done"
 
 
+def test_terminal_task_cannot_be_reopened(tmp_path: Path) -> None:
+    """终态之后任何“继续做”的事件只能留痕，不能把状态拉回去。"""
+    made = tasks.create_task(tmp_path, title="终态保护")
+    tid = made["task"]["id"]
+    done = tasks.append_event(tmp_path, tid, "completed")
+    assert done["status"] == "done"
+
+    late = tasks.append_event(tmp_path, tid, "started", actor="worker")
+    assert late["status"] == "done"
+    assert late["events"][-1]["ignored"] == "late_after_terminal"
+
+    rejected = tasks.create_task(tmp_path, title="终态保护 2")["task"]["id"]
+    tasks.append_event(tmp_path, rejected, "rejected", actor="lead", note="打回")
+    late2 = tasks.append_event(tmp_path, rejected, "needs_human")
+    assert late2["status"] == "rejected"
+    assert late2["events"][-1]["ignored"] == "late_after_terminal"
+
+
 def test_done_does_not_accept_late_artifact(tmp_path: Path) -> None:
     made = tasks.create_task(tmp_path, title="完成后迟到产物")
     tid = made["task"]["id"]

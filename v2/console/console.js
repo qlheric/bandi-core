@@ -677,12 +677,14 @@ async function loadBusinessBrief() {
   cards.forEach(function (c) { counts[c.lane] = (counts[c.lane] || 0) + 1; });
   const metrics = (metricsRes.ok && metricsRes.payload) ? metricsRes.payload : {};
   const overdue = Number(metrics.overdue_tasks || 0);
+  const stalled = Number(metrics.stalled_tasks || 0);
   const kpis = [
     { k: "等你拍板", v: counts.human || 0, s: (counts.human ? "warn" : "ok"), sub: "需要你确认" },
     { k: "推进中", v: counts.doing || 0, s: "ok", sub: "团队正在做" },
     { k: "待验收", v: counts.review || 0, s: "warn", sub: "等你或独立评审" },
     { k: "需处理", v: (counts.blocked || 0) + (counts.dead || 0), s: ((counts.blocked || 0) + (counts.dead || 0) ? "bad" : "ok"), sub: "失败 / 死信" },
-    { k: "已超时", v: overdue, s: (overdue ? "bad" : "ok"), sub: "过截止时间" }
+    { k: "已超时", v: overdue, s: (overdue ? "bad" : "ok"), sub: "过截止时间" },
+    { k: "静默停滞", v: stalled, s: (stalled ? "bad" : "ok"), sub: "2 小时无更新" }
   ];
   const box = $("brief-kpis");
   if (box) {

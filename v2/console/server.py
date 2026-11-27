@@ -282,7 +282,7 @@ DEFAULT_PORT = 18086
 
 #: 前端构建标识：页面里以 __CONSOLE_BUILD__ 注入；/api/health 也带它。
 #: 页面每轮 health 会比对，构建变了就自动 reload（避免用户盯着旧页面）。
-CONSOLE_BUILD = "2026-11-25-frontend-polish"
+CONSOLE_BUILD = "2026-11-27-p0"
 #: Orca 活跃快照缓存：看板轮询时避免每条任务都起一次 Orca CLI（N+1）。
 _ORCA_ACTIVE_TTL_S = 5.0
 _ORCA_ACTIVE_CACHE: dict[str, Any] = {"at": 0.0, "value": None}
@@ -3833,6 +3833,7 @@ def serve(
         print("\n控制台停了。")
     finally:
         server.server_close()
+
 
 
 

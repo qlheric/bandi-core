@@ -316,23 +316,31 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             tasks[task_id] = task
         event_type = str(event.get("type") or "")
         prior_status = task["status"]
+        next_status = _EVENT_STATUS.get(event_type)
+        if event.get("status") in STATUSES:
+            next_status = str(event["status"])
+        allow_terminal_close = event_type in (EVENT_DEAD_LETTER, EVENT_SUPERSEDED)
         # verified/done 是交付结论：迟到的 completed/result/artifact 只能留痕，
         # 不许再把状态推回 done 或改写结果（防止绕过签署、追溯篡改）。
         late_blocked = prior_status in (STATUS_VERIFIED, STATUS_DONE) and event_type in (
             EVENT_COMPLETED, EVENT_RESULT, EVENT_ARTIFACT,
         )
-        if late_blocked:
-            # 历史保留，但必须标明“这条没生效”，否则读事件流会得出相反结论。
+        # 任何试图把终态重新拉回非终态的事件，都必须留痕为 ignored；
+        # 否则事件流看起来像“又开始做了”，但 folded status 仍是 done。
+        terminal_reopen = (
+            prior_status in _TERMINAL_LOCKED
+            and next_status is not None
+            and next_status != prior_status
+            and not allow_terminal_close
+        )
+        if late_blocked or terminal_reopen:
             event = dict(event)
-            event["ignored"] = "late_after_verified_or_done"
+            event["ignored"] = (
+                "late_after_verified_or_done" if late_blocked else "late_after_terminal"
+            )
+            next_status = None
         task["events"].append(event)
         task["updated_at"] = str(event.get("at") or task["updated_at"])
-        next_status = _EVENT_STATUS.get(event_type)
-        if event.get("status") in STATUSES:
-            next_status = str(event["status"])
-        allow_terminal_close = event_type in (EVENT_DEAD_LETTER, EVENT_SUPERSEDED)
-        if late_blocked:
-            next_status = None
         if next_status and (
             allow_terminal_close
             or not (task["status"] in _TERMINAL_LOCKED and next_status != task["status"])

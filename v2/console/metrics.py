@@ -52,6 +52,30 @@ def _read_audit(data_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
     return items, errors
 
 
+STALL_AFTER_SECONDS = 2 * 60 * 60
+_STALL_STATUSES = frozenset({"todo", "doing", "human", "review", "waiting_dependency", "auth_required"})
+
+
+def _stalled(items: list[dict[str, Any]], now: datetime) -> list[str]:
+    """超过 2 小时没有任何状态更新的非终态任务。"""
+    stalled: list[str] = []
+    for task in items:
+        if str(task.get("status") or "") not in _STALL_STATUSES:
+            continue
+        raw = str(task.get("updated_at") or "").strip()
+        if not raw:
+            continue
+        try:
+            updated = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        if (now - updated).total_seconds() > STALL_AFTER_SECONDS:
+            stalled.append(str(task.get("id") or ""))
+    return stalled
+
+
 def _overdue(items: list[dict[str, Any]]) -> int:
     now = datetime.now(timezone.utc)
     terminal = {"done", "rejected", "dead_letter", "superseded"}
@@ -96,6 +120,7 @@ def compute(data_dir: Path) -> dict[str, Any]:
         status = str(task.get("status") or "unknown")
         by_status[status] = by_status.get(status, 0) + 1
 
+    stalled_ids = _stalled(items, datetime.now(timezone.utc))
     audit, audit_errors = _read_audit(Path(data_dir))
     errors.extend(audit_errors)
     conflicts = 0
@@ -117,6 +142,8 @@ def compute(data_dir: Path) -> dict[str, Any]:
         "unverified_done": len(unverified),
         "four_way_conflicts": conflicts,
         "overdue_tasks": _overdue(items),
+        "stalled_tasks": len(stalled_ids),
+        "stalled_task_ids": stalled_ids[:20],
         **{k: v for k, v in retry_log.summarize(Path(data_dir)).items() if k != "errors"},
         "errors": errors + list(retry_log.summarize(Path(data_dir)).get("errors") or []),
     }

@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from v2.console import executors_adapters
+from v2.console import executors_adapters, spawn as spawn_mod
 from v2.console.executors_adapters import AdapterResult
 
 
@@ -182,7 +182,7 @@ def probe_agent(agent_id: str, *, timeout_s: float = 15.0) -> dict[str, Any]:
     try:
         result = subprocess.run(
             [*_argv0(cmd), "--version"], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=timeout_s, check=False,
+            encoding="utf-8", errors="replace", timeout=timeout_s, check=False, **spawn_mod.hidden_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"id": adapter.id, "ok": False, "version": "", "error": f"{type(exc).__name__}: {exc}"}
@@ -203,7 +203,7 @@ def _collect_artifacts(cwd: Path | None) -> list[dict[str, Any]]:
         result = subprocess.run(
             ["git", "-C", str(cwd), "status", "--porcelain"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10.0, check=False,
+            timeout=10.0, check=False, **spawn_mod.hidden_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -366,7 +366,7 @@ def _run_cli(
         result = subprocess.run(
             argv, cwd=str(cwd) if cwd is not None else None,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=float(timeout_s), check=False, env=env, stdin=subprocess.DEVNULL,
+            timeout=float(timeout_s), check=False, env=env, stdin=subprocess.DEVNULL, **spawn_mod.hidden_kwargs(),
         )
     except subprocess.TimeoutExpired:
         return AdapterResult(ok=False, error="timeout", duration_ms=int((time.monotonic() - started) * 1000), executor=adapter.id)
@@ -457,3 +457,4 @@ __all__ = [
     "probe_agent",
     "run_agent",
 ]
+
