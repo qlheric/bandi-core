@@ -97,11 +97,12 @@
 - 任务三分诊：抽屉显示「为什么 / 下一步 / 证据」；浏览器冒烟通过。
 - Windows 隐藏窗口：`spawn.hidden_kwargs()` 接入 adapters、控制台探针/git 合并。
 - 触发归因：job `trigger_reason` + `GET /api/wakeups`。
-- 任务查询：`GET /api/tasks?status=` 过滤。
-- 全量 **1429 passed / 4 skipped**；verify 制度 5/5、运行 4/4。
+- 任务查询：`GET /api/tasks?status=` 过滤。\n- 结构：wakeups 汇总抽到 `api_misc.py`；job 增加 `wait_state`（running/timed_out/failed/done）。
+- 全量 **1431 passed / 4 skipped**；verify 制度 5/5、运行 4/4。
 
 仍待产品/后续决定（未冒充完成）：
 - `server.py` 路由拆分（结构性，不影响当前功能）。
 - `goal-loop` 只落了模板设计，尚未做成 UI 入口。
 - 长历史任务账索引（当前 15 条，未到需要）。
 - 旧壳/旧文档的实际删除（需保留历史还是归档，需拍板）。
+
