@@ -207,6 +207,12 @@ def test_trigger_reason_is_kept_for_wakeup_attribution(tmp_path: Path) -> None:
     assert job["trigger_reason"] == "recheck"
 
 
+def test_wait_state_distinguishes_running_from_timed_out() -> None:
+    assert jobs_mod.wait_state({"status": jobs_mod.STATUS_RUNNING}) == "running"
+    assert jobs_mod.wait_state({"status": jobs_mod.STATUS_TIMEOUT}) == "timed_out"
+    assert jobs_mod.wait_state({"status": jobs_mod.STATUS_QUEUED}) == "queued"
+
+
 def test_background_thread_actually_runs_the_worker(tmp_path: Path) -> None:
     """判据 2：**后台线程真跑** ⇒ 状态流转 queued→running→ok。
 

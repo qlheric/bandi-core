@@ -207,6 +207,7 @@ from v2.console import agent_adapters as agent_adapters_mod
 from v2.console import approvals as approvals_mod
 from v2.console import board as board_mod
 from v2.console import capabilities as capabilities_mod
+from v2.console import api_misc as api_misc_mod
 from v2.console import auth as auth_mod
 from v2.console import artifacts as artifacts_mod
 from v2.console import executors as executors_mod
@@ -3688,18 +3689,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 500, "internal_error", f"取唤醒归因失败：{type(exc).__name__}: {exc}"
             )
             return
-        groups: dict[str, dict[str, Any]] = {}
-        for job in jobs:
-            reason = str(job.get("trigger_reason") or "unknown")
-            group = groups.setdefault(reason, {"reason": reason, "count": 0, "ok": 0, "failed": 0})
-            group["count"] += 1
-            status = str(job.get("status") or "")
-            if status in ("ok", "done", "success"):
-                group["ok"] += 1
-            elif status in ("failed", "timeout", "error"):
-                group["failed"] += 1
-        items = sorted(groups.values(), key=lambda item: (-item["count"], item["reason"]))
-        self._send_json(200, {"items": items, "count": len(jobs), "limit": limit})
+        payload = api_misc_mod.wakeups_payload(jobs)
+        payload["limit"] = limit
+        self._send_json(200, payload)
 
     def _serve_routing(self) -> None:
         """`GET /api/routing` —— **自动路由表**（**只读**，TASK-060 / T20d）。
@@ -3873,7 +3865,6 @@ def serve(
         print("\n控制台停了。")
     finally:
         server.server_close()
-
 
 
 

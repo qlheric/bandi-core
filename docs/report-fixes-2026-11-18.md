@@ -4,7 +4,7 @@
 
 ## 验证
 
-全量 `pytest tests -q -ra`：**1429 passed / 4 skipped**；`verify.py` 制度 **5/5**、运行 **4/4**。
+全量 `pytest tests -q -ra`：**1431 passed / 4 skipped**；`verify.py` 制度 **5/5**、运行 **4/4**。
 
 ## P0
 
@@ -66,6 +66,7 @@
 - 测试数统一指向最新长单报告；
 - `cards.py` 的 `value` 形状改为 dict；
 - `worker.py` 注释不再声称与网关同超时。
+
 
 
 

@@ -106,6 +106,22 @@ LOGGER = logging.getLogger("v2.console.jobs")
 #: 任务流水的文件名（放在 `var/console/` 下面）。
 JOBS_FILENAME = "jobs.jsonl"
 
+
+def wait_state(job: Mapping[str, Any]) -> str:
+    """把 job 状态压成可读等待语义：running 不等于 timed_out。"""
+    status = str(job.get("status") or "")
+    if status == STATUS_QUEUED:
+        return "queued"
+    if status == STATUS_RUNNING:
+        return "running"
+    if status == STATUS_TIMEOUT:
+        return "timed_out"
+    if status == STATUS_FAILED:
+        return "failed"
+    if status == STATUS_OK:
+        return "done"
+    return "unknown"
+
 #: 流水缺省位置（相对当前工作目录 ⇒ 生产上是仓根的 `var/console/`）。
 DEFAULT_LOG_PATH = Path("var") / "console" / JOBS_FILENAME
 
@@ -1220,6 +1236,7 @@ class JobRunner:
                     self.store.append(job)
                 except OSError:
                     pass
+        job["wait_state"] = wait_state(job)
         return job
 
     def _elapsed_s(self, started_at: Any) -> float | None:
