@@ -39,6 +39,7 @@
 - **`v2/store/`（含 `db.py`）**：T1 时代的 SQLite 投影骨架；全仓零调用、无测试引用；`initialize()` 只建 `schema_version`。T1 实际走事实日志/M1，已不存在需要它的路径。**删除**。
 - **7 个干净且已合并的 worktree**：3 个 Orca smoke workspace + 4 个旧 job workspace，全部 clean，共约 40 MB。`git worktree remove --force` 后**删除 10 条旧分支**（Orca task 分支 + `task/job_*`）。
 - **生成的 `var/console-inline-check.js`**：临时语法检查产物，不再需要。
+- **`console/tauri/src-tauri/target/`**（2026-11-28）：Tauri 构建产物，已被 `console/tauri/.gitignore` 忽略、无进程占用，约 1.35 GB；只删 `target/`，`console/tauri` 源码与 `tauri.conf.json` 保留。
 
 ### 保留（不是历史包袱）
 
