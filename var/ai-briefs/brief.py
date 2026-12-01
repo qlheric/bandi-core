@@ -21,8 +21,10 @@ import os
 import re
 import sys
 import time
+import gzip
 import urllib.error
 import urllib.request
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -76,9 +78,26 @@ def _fetch(path_url: str, name: str, *, retries: int = 1, timeout: int = 20) -> 
     last_error = ""
     for attempt in range(retries + 1):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": UA,
+                    "Accept": "*/*",
+                    # AIHOT 自 2026-11-29 起对没有 Accept-Encoding 的请求返回 406。
+                    "Accept-Encoding": "gzip, deflate",
+                },
+            )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
+                raw = resp.read()
+                encoding = str(resp.headers.get("Content-Encoding") or "").lower()
+                if "gzip" in encoding:
+                    raw = gzip.decompress(raw)
+                elif "deflate" in encoding:
+                    try:
+                        raw = zlib.decompress(raw)
+                    except zlib.error:
+                        raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+                body = raw.decode("utf-8", errors="replace")
             RAW_DIR.mkdir(parents=True, exist_ok=True)
             (RAW_DIR / f"{name}.md").write_text(body, encoding="utf-8")
             return body
