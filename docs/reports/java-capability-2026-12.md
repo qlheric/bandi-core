@@ -49,9 +49,9 @@
 
 ## 缺口与待办（需要老大或环境支持）
 
-1. **三个插件要不要破例**（本轮已按审查结论驳回，未装）：
-   - `spring-boot-launcher`：要它就得接受**子进程绕过沙箱**（`danger-full-access` 写死在代码里）。要装，得先让作者改策略或由我打补丁 —— 需要你一句"接受/不接受"。
-   - `ide-database`：DB 密码 base64 落盘 + 无认证路由。这等于把库凭据交给任何能碰到 DSH 端口的人。
+1. **三个被驳回的插件 —— 老大 2026-12-01 已拍板：都不装**（本轮按建议处理，未装；已核 profile 的 `dependencies` / `bundles` / `node_modules` 三处均无残留）：
+   - `spring-boot-launcher`：要它就得接受**子进程绕过沙箱**（`danger-full-access` 写死在代码里，`index.js:45`）。将来若确实要"一键起服务"，只走"单件 + 打补丁收紧"路线，不整包装。
+   - `ide-database`：DB 密码 base64 落盘 + 无认证路由 ⇒ 等于把库凭据交给任何能碰到 DSH 端口的人。
    - `lsp-java`：无解，等上游出 0.2 线产物；不是我们能修的。
 2. **Docker 引擎未运行**：`wsl -l -v` ⇒ `docker-desktop` Stopped；`docker version` 报 npipe 连不上 ⇒ compose 全链路本期无法复验（上期"可跑"只在 11-08 当时成立）。
 3. **基线勘误 2 条**（上期报告不回改，在此勘误）：① Temurin 实装 **21.0.11**（非 21.0.13）；② 本机 `JAVA_HOME`/PATH 默认仍指 **17.0.20.1**，25/21 装了没上 PATH ⇒ 新进程默认跑 17，跑 Boot 4 前必须显式切。
@@ -61,7 +61,7 @@
 ## 下月（2027-01）增量动作
 
 1. 版本矩阵复刷（本期 9 行口径，只采官方 release notes）。
-2. 三个被驳回插件跟踪：`spring-boot-launcher` 策略改动、`ide-database` 认证/加密、`lsp-java` 0.2 线适配；任一条具备条件再走审查。
+2. 被驳回插件：**已定不装**（2026-12-01 拍板），只跟踪上游是否改：`spring-boot-launcher` 撤掉沙箱绕过、`ide-database` 加认证+真加密、`lsp-java` 出 0.2 线产物；三条都不再由本侧推动，出条件再走审查，不出就维持现状。
 3. Docker 复验：引擎起来后跑 compose 全链路；起不来写「未完成 + 原因 + 时间」。
 4. 真源一致性口径收口：`check-drift` 目前对「目录有但 profile 无」仍判绿（本期 dsh 4 / claude 38 / agents 41），要不要升级为红属口径决策。
 5. 决策矩阵按真实使用反馈补条目（MyBatis-Plus / JPA 取舍）。
