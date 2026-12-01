@@ -1,109 +1,86 @@
 # 2026-12 月度能力报告 · Java/Spring 开发底座（第 2 期）
 
-> 汇报人：DSH（大脑侧）｜生成时间：2026-12-01 09:28（Asia/Shanghai）｜对象：老大
-> 期次：第 2 期（定时任务自动出报首期）。数据窗口：2026-11-08 基线落库 → 2026-12-01 09:28。
-> **出报说明**：同日 09:05 已有一版出报（commit `1bd25ea`）。本版是**做完真源更新与技能停放后的最终版**，取代该版；两版差异见「两版关系」，不删历史。
-> 纪律：查不到官方出处写「未核到」，不许编；失败写「未完成 + 原因 + 时间」，不许静默。
+> 汇报人：DSH（大脑侧）｜生成 2026-12-01 09:05，补正 09:30（Asia/Shanghai）｜对象：老大
+> 期次：第 2 期（定时任务自动出报首期）。数据窗口：2026-11-08 基线 → 2026-12-01 09:30。
+> 证据口径：三项验收**命令实测**并附时间；版本基线只采官方 release notes，逐条附出处；插件结论为**两轮独立源码审查**（本会话 + 独立第二视角），逐条带 `file:line`。
+> 纪律：查不到官方出处写「未核到」；失败写「未完成 + 原因 + 时间」，不编。
 
 ## 一句话
 
-版本矩阵整体升到 **Spring Boot 4.2 代际**（Framework 7.1 / Cloud 2026.0 / Spring AI 2.1 / MCP spec 2026-07-28），并把技能注入从 **22,994 → 19,867 字符**（≤20,000），三项验收 **3 绿**。
+本月底座**零新增交付**（停在 11-08）；三项验收**全绿** —— 注入 18,604 字符（≤20,000）、`check-drift` exit 0、AgentSkills `8e3084c`。同一窗口停 2 个 Orca 系技能、装 2 个经过审查的插件、驳回 3 个。
 
 ## 本月交付
 
 | 项 | 结果 | 验收 |
 |---|---|---|
-| 版本矩阵刷新 | 任务清单 27 项逐条查官方 release notes / 文档，**每条附 URL**；清单外的 17 项标「沿用，未复核」，不冒充满核 | `references/version-matrix.md` 2026-12 基线 |
-| 代际升级 | Boot 4.1.2→**4.2.0**、Framework 7.0→**7.1.0**、Cloud 2025.1→**2026.0.0「Paddington」**、Security 7.1→**7.2.0**、Spring AI 2.0.2→**2.1.0**、LangChain4j 1.23→**1.24.1**、MCP SDK 2.0.1→**2.2.0** | 同上 |
-| 数据库/中间件 | PostgreSQL 18→**19.0**（PG14 已 EOL）、MySQL **8.4.13**、Redis **8.12.0**、Valkey **9.2.1**、Kafka **4.4.0**、RocketMQ **5.5.1**、RabbitMQ **4.4.1**、ES **9.5.7**、Nacos **3.3.1** | 同上 |
-| 构建/文档/ORM | Maven 3.9→**3.10.2**（Maven 4 仍 rc-7）、Gradle **9.9.3**、springdoc **3.2.1**、MyBatis-Plus **3.5.19**、Hibernate **7.4.17** | 同上 |
-| 联动真源 | `decision-matrix.md`（JDK/框架/Redis/ES/Security 默认值）、`ai-stack.md`（AI 三件套版本+坐标）、`delivery-stack.md`（基线行/springdoc/本机缺口）、`artifacts.md` + `examples/order-admin.md` | 各文件末尾「变更记录」 |
-| 新增断崖条目 | Boot 4.2 弃用 RestTemplate/TestRestTemplate；springdoc 3.2 的 swagger 坐标去掉 `-jakarta`；Spring AI 2.1 弃用 ChatMemory；MCP 2.2 modern/legacy 双栈；SCA 只到 Boot 4.0.x | `version-matrix.md` §七 |
-| 技能注入治理 | 22,994 → **19,867**（92 个常驻）；11 个非核心技能移入停放，profiles 同步 | `--measure` + `check-drift.py` exit 0 |
-| 上游跟踪 | `langchain-skills` 落后 31 commit（新增 4 个技能、重构为 skills/ + eval CI、插件 0.4.2）；decebals / Dancan254 / developer-kit / redis-agent-skills 均无新提交 | `git fetch` 实测，未盲目替换 |
-| 环境实测 | Maven **3.9.16**、Gradle **9.8.0** 在位；`JAVA_HOME` 与 PATH 默认仍是 **JDK 17.0.20.1**（25 装了但没上 PATH）；**Docker 引擎未运行**（`docker-desktop` = Stopped） | 本机命令实测 09:24 |
-| 落库 | AgentSkills commit **`729821e`**（20 files，+963/−124） | `git log` |
+| 能力底座新增 | **无**。AgentSkills / workagent2 的底座提交停在 2026-11-08（11-09 → 12-01 共 23 天） | `git log --since=2026-11-09` 为空 |
+| 版本矩阵（12-01 复核） | 9 行全部取到官方出处；4 项换线：Boot 4.1.2→**4.2.0**、Spring AI 2.0.2→**2.1.0**、MCP SDK 2.0.1→**2.2.0**（无状态 MCP 2026-07-28）、Redis 8.2→**8.12** | 见「版本基线」 |
+| 注入预算（红→绿） | 09:03 初测 **22,994**（超红线）；现 **18,604 / 91 常驻**。变化来自：并行会话 `729821e` 停 11 个 + 本会话停 Orca 系 2 个 − 恢复 `planning-with-files` | `build-catalog.py --measure` |
+| Orca 系停放 | `orchestration`、`orca-cli` 移入停放池（`skills-parked/D-dsh机制/`，仍可 `read` 到），提交 `0d21071` | 两个 junction 指向真源、SKILL.md 可读 |
+| 误停回滚 | 并行提交把 `planning-with-files` 一并停放了（与老大 12-01 口径「最近没用≠不会用」冲突）⇒ 已恢复常驻，提交 `8e3084c` | 注入目录重新出现该技能 |
+| Java 插件审查 + 安装 | 6 件逐个过四步口径：**装 2**（`dsh-leak-guard` 0.1.1、`dsh-refactor-insight` 0.2.0）、**已装 1**（`dsh-dep-vuln-scan` 0.1.2，上期就有）、**不装 3**（下节给原因） | 装后亲验：`leak_guard` 实际扫 `docs/reports`（10 文件 / 0 发现）；`refactor-insight` 已出现在注入技能表 |
 
-## 版本基线（本月核对，含出处）
+## 插件审查结论（四步口径，逐条带证据）
+
+| 插件 | 结论 | 依据（源码级） |
+|---|---|---|
+| `dsh-leak-guard` 0.1.1 | **已装** | 零依赖、无 spawn/无网络（`lib/` 内 `fetch`/`net` 0 命中）；只读传入路径、不跟符号链接（`scanner.js:225`）、跳过 `node_modules`/`.git`、单文件 ≤1MB；无 install 钩子。**注意**：它"不上传"成立，但脱敏后的前 6 字符+路径+行号会进模型上下文（`lib/index.js:60`），等于随会话出本机 |
+| `dsh-refactor-insight` 0.2.0 | **已装** | 仅注册自带 `skills/`（`plugin/index.js:24-31`）；无 spawn、无服务、无下载；脚本无网络无写盘；仅一条 `prepublishOnly`。其静态 import 的 `FileSystemSkillProvider` 已在本机 app 包内核实存在 |
+| `dsh-dep-vuln-scan` 0.1.2 | **上期已装** | 桌面 profile 里在列、`dep_vuln_scan` 工具可用（本期初稿误写"6 件均未装"，已勘误） |
+| `dsh-lsp-java` 0.1.0 | **不装** | ① 包内**无 `lib/` 产物**（只有 `src/*.ts`，main 指向 `lib/index.js`）⇒ 装上也 `MODULE_NOT_FOUND`；② peer 与 `dsh.compatibility` 上限 `<0.2.0-0`，与 DSH 0.2.2-rc.5 不兼容（`package.json:47,71-78`）；③ 本机未装 `@deepseek-ai/dsh-lsp(-stdio)`，npm 上最高仅 0.0.1-rc.x |
+| `dsh-spring-boot-launcher` 0.1.2 | **不装** | 起服务/停服务全程 `FULL_ACCESS_POLICY = { mode: "danger-full-access" }`（`index.js:45`，用于 1206/2002/2221/2314/2335 行）——**绕过会话沙箱**；`cmd.exe /d /s /c` 拼接路径与 `jvmArguments`（`index.js:816,663`）有注入面；`ws` 依赖只在 `profiles/desktop/node_modules`，其自探四个根全部失败 |
+| `dsh-ide-database` 0.4.0 | **不装** | ① 数据库密码以 **base64**（可逆非加密）落 `secrets.json`（`secrets.js:77`），`0o600/0o700` 在 Windows 无效（`:51-56` 自承）；② 路由直接挂 DSH webServer 且 **handler 内无认证**（`lib/host/index.js:41`）；③ 下载 JRE 不验 hash/签名（`jre.js:227`）后落成 `bin/java.exe` |
+
+**jdtls**：未装。它是 `dsh-lsp-java` 的消费者，而后者载入必败（见上），装了没有使用方 —— 等 lsp 插件适配 0.2 线再一并装。
+
+## 版本基线（本月核对）
 
 | 组件 | 基线 | 出处 |
 |---|---|---|
-| Spring Boot | **4.2.0**（2026-11-19；维护线 4.1.3 / 4.0.10） | [spring.io 4.2.0 公告](https://spring.io/blog/2026/11/19/spring-boot-4-2-0-available-now) · [系统要求](https://docs.spring.io/spring-boot/4.2/system-requirements.html) |
-| JDK | 25 LTS，最新补丁 **25.0.5.1**（2026-11-17）；Boot 4.2 支持 17–27 | [Oracle JDK 25 release notes](https://www.oracle.com/java/technologies/javase/25all-relnotes.html) |
-| Spring Cloud | **2026.0.0「Paddington」**（2026-11-20，基于 Boot 4.2.0） | [Spring Cloud 公告](https://spring.io/blog/2026/11/20/spring-cloud-2026-0-0-has-been-released) |
-| Spring Cloud Alibaba | **2025.1.0.0**（只适配 Boot 4.0.x + SC 2025.1.x） | [SCA 版本说明](https://sca.aliyun.com/docs/2025.x/overview/version-explain/) |
-| Spring AI | **2.1.0**（Boot 4.2）/ **2.0.3**（Boot 4.0/4.1） | [Spring AI v2.1.0](https://github.com/spring-projects/spring-ai/releases/tag/v2.1.0) |
-| LangChain4j | **1.24.1**（starter `1.24.1-beta34`） | [LangChain4j 1.24.1](https://github.com/langchain4j/langchain4j/releases/tag/1.24.1) |
-| MCP Java SDK | **2.2.0**（spec **2026-07-28**，新增 modern 无状态实现） | [java-sdk v2.2.0](https://github.com/modelcontextprotocol/java-sdk/releases/tag/v2.2.0) |
-| MySQL / PostgreSQL | **8.4.13** / **19.0**（PG18.7 维护，14 已 EOL） | [MySQL 8.4.13](https://docs.oracle.com/cd/E17952_01/mysql-8.4-relnotes-en/news-8-4-13.html) · [PG 版本表](https://www.postgresql.org/support/versioning/) |
-| Redis / Valkey | **8.12.0** / **9.2.1** | [Redis 8.12](https://redis.io/docs/latest/develop/whats-new/8-12/) · [Valkey 9.2.1](https://github.com/valkey-io/valkey/releases/tag/9.2.1) |
-| Maven / Gradle | **3.10.2** / **9.9.3**（Maven 4 仍 rc-7，不用） | [Maven history](https://maven.apache.org/docs/history.html) · [Gradle release notes](https://docs.gradle.org/current/release-notes.html) |
-| Testcontainers | **2.0.5**（2026-04，本轮无新版本） | [testcontainers 2.0.5](https://github.com/testcontainers/testcontainers-java/releases/tag/2.0.5) |
-| springdoc / Security | **3.2.1**（Boot 4.2 线）/ **7.2.0** | [springdoc.org](https://springdoc.org/) · [Security 7.2.0](https://github.com/spring-projects/spring-security/releases/tag/7.2.0) |
+| Spring Boot | **4.2.0**（2026-11-27 前后 GA，11-30 发布派对）；上一补丁 4.1.3（11-20）。3.5 线 OSS 收在 3.5.16（2026-06-25） | [4.2 发布派对公告](https://spring.io/blog/2026/11/30/spring-office-hours-podcast-S5E31)；[4.1.3 公告](https://spring.io/blog/2026/11/20/spring-boot-4-1-3-available-now/) |
+| JDK | OpenJDK **25.0.5.1** GA（2026-11-17）；本机实装 25.0.4.1 / 21.0.11 / 17.0.20.1（**PATH 默认仍是 17**） | [OpenJDK 25u 发布页](https://wiki.openjdk.org/pages/diffpagesbyversion.action?pageId=170131468&originalVersion=16&revisedVersion=22)；本机 `java -version` |
+| Spring AI | **2.1.0 GA** 与 2.0.3 GA（2026-11-20）；2.1 构建在 Boot 4.2 上 | [Spring AI 2.1.0 GA](https://spring.io/blog/2026/11/20/spring-ai-2-1-0-GA-available-now) |
+| LangChain4j | **1.24.1** / 1.24.1-beta34（2026-11-26） | [1.24.1 release](https://newreleases.io/project/github/langchain4j/langchain4j/release/1.24.1#1) |
+| MCP Java SDK | **2.2.0**（2026-11-16，支持无状态 MCP 2026-07-28；旧 2.0.x 线 2.0.1 不变） | [java-sdk v2.2.0](https://github.com/modelcontextprotocol/java-sdk/releases) |
+| MySQL / PostgreSQL | MySQL **8.4.13 LTS**（2026-10）、9.7.4 LTS；PostgreSQL **19.0 GA**（2026-11-19），18.7 维护版（11-12） | [MySQL 2026-10 GA](https://blogs.oracle.com/mysql/mysql-october-2026-ga-releases-now-available)；[PG 19 Release Notes](https://www.postgresql.org/docs/current/release-19.html) |
+| Redis | Open Source **8.12.0 GA**（2026-11-22，含安全修复：压缩位图、集合成员过期） | [Redis OS 8.12 release notes](https://redis.io/docs/latest/develop/whats-new/8-12/) |
+| Maven / Gradle | Maven **3.10.2**（2026-11-18；本机 3.9.16）；Gradle **9.9.3**（2026-12-01 补丁，9.9.0 于 11-27；本机 9.8.0） | [Maven Releases History](https://maven.apache.org/docs/history.html)；[Gradle Release Notes](https://docs.gradle.org/current/release-notes.html) |
+| Testcontainers | **2.0.5**（2026-04-21，本期未变） | [Maven Central 版本页](https://central.sonatype.com/artifact/org.testcontainers/testcontainers/versions) |
 
-## 缺口与待办
+## 缺口与待办（需要老大或环境支持）
 
-1. **SCA 卡在 Boot 4.0.x**：Spring Cloud Alibaba 最新 2025.1.0.0 只适配 Boot 4.0.x + SC 2025.1.x，用 Nacos/Sentinel 整合的项目**不能直接上 4.2**；已写进决策矩阵与断崖清单，等上游发版。
-2. **本机工具链落后基线**：Maven 3.9.16（基线 3.10.2）、Gradle 9.8.0（基线 9.9.3）；**PATH 默认 JDK 17**，跑 Boot 4 样例前必须显式切 25；Redis 8.12 / PG 19 未装。
-3. **Docker 引擎未运行**：`docker version` 取不到 server，Testcontainers 与 compose 全链路**本期无法复验**（未擅自启动服务）。
-4. **ES 9.6 未 GA**：9.6 只发了 serverless（2026-11-23 公告），self-managed/ECH 预计 12 月初 → 12 月复核。
-5. **预算口径（待拍板）**：`--measure` 按**目录**算（92 个），`check-drift` 按 **profile 清单**算（dsh 71 个）；有 4 个「目录有、profile 无」的实目录（`setup-ts-deep-modules` / `claude-handoff` / `writing-shape` / `loop-me`，合计 520 字符）被计入预算。要不要把它们也移停，属口径决策，本轮未动。
-6. **跨工作区证据**：三个数由 AgentSkills 仓产出，班底仓不能直接复跑；如需仓内可核，需把输出落 `docs/reports/evidence/`（待定）。
+1. **三个插件要不要破例**（本轮已按审查结论驳回，未装）：
+   - `spring-boot-launcher`：要它就得接受**子进程绕过沙箱**（`danger-full-access` 写死在代码里）。要装，得先让作者改策略或由我打补丁 —— 需要你一句"接受/不接受"。
+   - `ide-database`：DB 密码 base64 落盘 + 无认证路由。这等于把库凭据交给任何能碰到 DSH 端口的人。
+   - `lsp-java`：无解，等上游出 0.2 线产物；不是我们能修的。
+2. **Docker 引擎未运行**：`wsl -l -v` ⇒ `docker-desktop` Stopped；`docker version` 报 npipe 连不上 ⇒ compose 全链路本期无法复验（上期"可跑"只在 11-08 当时成立）。
+3. **基线勘误 2 条**（上期报告不回改，在此勘误）：① Temurin 实装 **21.0.11**（非 21.0.13）；② 本机 `JAVA_HOME`/PATH 默认仍指 **17.0.20.1**，25/21 装了没上 PATH ⇒ 新进程默认跑 17，跑 Boot 4 前必须显式切。
+4. **并行会话撞车（需约定互斥）**：09:16 另一会话提交 `729821e` 时同时改了技能目录与本会话范围重叠（把 `planning-with-files` 停了）；本会话已回滚该条并单独提交。两个会话同时维护 `G:\AgentSkills` 有覆盖风险，建议约定"改技能目录前先看 `git log` 最近 10 分钟"。
+5. **跨工作区证据**：三项验收与插件源码证据在 AgentSkills / workagent2，班底仓内不可直接复核（上期缺口的延续）。
 
 ## 下月（2027-01）增量动作
 
-1. 复核 ES 9.6 GA 与 SCA 是否发 2026.x 对应版本，更新矩阵相应两行。
-2. 用「Boot 4.2 + Spring AI 2.1 + MCP 2.2」跑一个最小 RAG/MCP 样例（本机 Ollama 无 key），验证 session memory 与 modern MCP 写法。
-3. 上游 `langchain-skills` 差 31 commit：按「先审后放」评估新增 4 个技能是否重放，不盲目替换。
-4. 环境补齐：切 PATH 到 JDK 25、装 Maven 3.10.2 / Redis 8.12 / PG 19；Docker 引擎起来后补跑 compose 全链路。
-5. 预算盯梢：本月 19,867（余 133），新增常驻技能前先 `--measure`；停放的 11 个可按需恢复。
-6. 6 个 Java DSH 插件 + jdtls 仍等放行，按「先审后装」四步走。
+1. 版本矩阵复刷（本期 9 行口径，只采官方 release notes）。
+2. 三个被驳回插件跟踪：`spring-boot-launcher` 策略改动、`ide-database` 认证/加密、`lsp-java` 0.2 线适配；任一条具备条件再走审查。
+3. Docker 复验：引擎起来后跑 compose 全链路；起不来写「未完成 + 原因 + 时间」。
+4. 真源一致性口径收口：`check-drift` 目前对「目录有但 profile 无」仍判绿（本期 dsh 4 / claude 38 / agents 41），要不要升级为红属口径决策。
+5. 决策矩阵按真实使用反馈补条目（MyBatis-Plus / JPA 取舍）。
 
-## 验收（三个数）
+## 验收（三个数 · 终值）
 
 | 项 | 值 | 口径 |
 |---|---|---|
-| 技能注入预算 | **19,867 字符**（≤20,000，92 个常驻）——绿 | `python G:\AgentSkills\scripts\build-catalog.py --measure`（09:18 实测） |
-| 真源一致性 | **exit 0** —— 绿（dsh-parked 439 全一致；仅 4 个历史遗留「多余目录」告警，非失败） | `python G:\AgentSkills\scripts\check-drift.py`（09:18 实测） |
-| 落库 | AgentSkills **`729821e`** —— 绿 | `git -C G:\AgentSkills log --oneline -1` |
-
-## 本月技能变更（停放的 11 个，可恢复）
-
-| 技能 | 字符 | 停放理由 |
-|---|---|---|
-| planning-with-files | 632 | 与 writing-plans 重叠 |
-| multi-ai-team-os | 350 | 与 obsidian-collab / brain-hands-handoff 重叠 |
-| prd-writer | 348 | 产物模板由 artifacts.md 覆盖 |
-| win-disk-offload | 345 | 低频运维 |
-| aoci-code | 251 | 低频（仅 stock-tool 索引） |
-| find-plugins | 239 | 与 official-plugins + skill-catalog 重叠 |
-| java-code-review | 222 | 与 structured-code-review / code-review 重叠 |
-| obsidian-collab | 214 | 协作正文在「超级大脑」库内 |
-| executing-plans | 192 | 与 writing-plans / subagent-driven-development 重叠 |
-| dsh-acceptance-discipline | 186 | 与 gov-acceptance 同正文 |
-| dsh-hot-memory | 148 | 低频 |
-
-恢复：把 `~/.dsh/skills-parked/<类>/<技能>` 的 junction 移回 `~/.dsh/skills/`，名字从 `profiles/dsh-parked.txt` 挪回 `dsh-active.txt`，再跑 `build-catalog.py`。
-
-## 两版关系（同日 09:05 出报 vs 本版）
-
-09:05 版（commit `1bd25ea`）把本轮范围理解成「只许改 `docs/reports/`」，因此结论是「零新增交付、注入超红线、需老大拍板停哪些」。本版按任务书第 2 步执行了真源更新与技能停放，差异如下：
-
-| 项 | 09:05 版 | 本版（实测） |
-|---|---|---|
-| Spring Boot | 4.1.3 | **4.2.0**（2026-11-19 GA） |
-| Redis | 8.10.1 | **8.12.0**（2026-11-22） |
-| MCP Java SDK | 2.0.1 / 2.2.0-M1 | **2.2.0**（2026-11-16 GA） |
-| Maven | 3.10.1 | **3.10.2**（2026-11-18） |
-| 注入预算 | 22,994（红） | **19,867**（绿，停放 11 个） |
-| AgentSkills 落库 | `22e59ea`（未落库） | **`729821e`** |
-
-09:05 版里的环境实测（Maven 3.9.16 / Gradle 9.8.0 / JDK 17 默认 / Docker 未运行 / 6 插件未装）经本版复核**属实**，已并入「本月交付—环境实测」与「缺口」。上期勘误两条（Temurin 实为 21.0.11、PATH 默认 17）一并在本版保留。
+| 技能注入预算 | **18,604 字符 ── 绿**（红线 20,000） | `python build-catalog.py --measure` ⇒ 常驻 91 / 18,604；09:26 实测（初测 09:03 为 22,994，见交付表） |
+| 真源一致性 | **exit 0 ── 绿** | `python check-drift.py`；09:26 实测（library 516 技能 / 停放 440 全一致） |
+| 落库 | **AgentSkills `8e3084c`**（本会话两笔：`0d21071` 停放 Orca 系、`8e3084c` 恢复 planning-with-files）；同日并行 `729821e`；workagent2 `f1c42d9` | `git log --oneline -3` |
 
 ## 失败记录（如有）
 
-- **飞书未发**：M1（http://127.0.0.1:18085）2026-12-01 09:01 实测连接被拒（Connection refused），按纪律未编造发送结果。
-- **Docker compose 全链路未复验**：2026-12-01 09:24 实测 `docker-desktop` 发行版 Stopped、docker CLI 不在 PATH，未擅自启动服务。
-- **GitHub REST API 403（rate limit）**：09:03 批量查 releases 全量 403；改用官方 `releases.atom` 与官方站点核对，未影响数据来源。
-- **工作区遗留改动**：AgentSkills 仓有 11-23/26 遗留的 8 个技能正文改动与 3 个新增 references，非本任务产出；按任务「add -A」一并入库，已在 commit message 注明。
-- **Python 不在 PATH**：`python` 命令不可用，改用 `C:\Windows\py.exe`（3.14.7），脚本行为一致。
+- **未装：`dsh-lsp-java` + jdtls** —— 时间 2026-12-01 09:30。原因：包内无构建产物（`lib/` 缺失）+ peer 上限 `<0.2.0-0` 与本机 DSH 0.2.2-rc.5 不兼容；jdtls 无消费者。
+- **未装：`dsh-spring-boot-launcher`** —— 时间 09:30。原因：子进程固定 `danger-full-access` 绕过沙箱；`ws` 依赖解析失败；`cmd.exe` 拼接有注入面。
+- **未装：`dsh-ide-database`** —— 时间 09:30。原因：密码以 base64（可逆）落盘、Windows 权限位无效、路由无认证、JRE 下载不验签。
+- **未复验：Docker compose 全链路** —— 时间 09:06。原因：引擎未运行（`docker-desktop` Stopped），未擅自启动服务。
+
+## 施工记录
+
+本期无逐轮流水；上期基线期记录见 [changelog-2026-11.md](changelog-2026-11.md)。

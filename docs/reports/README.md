@@ -17,4 +17,4 @@
 |---|---|---|---|
 | 2026-11 | [java-capability-2026-11.md](java-capability-2026-11.md) | [changelog-2026-11.md](changelog-2026-11.md) | 首版 Java/Spring 能力底座交付（stack-decider + 123 技能 + JDK21/Maven），并定下月度增量机制 |
 | 2026-12 | [java-capability-2026-12.md](java-capability-2026-12.md) | —（本月增量并入月报，未单开流水） | 版本矩阵升到 Boot 4.2 代际；技能注入 22,994→19,867（11 个非核心技能停放） |
-| 2026-12 | [java-capability-2026-12.md](java-capability-2026-12.md) | —（本期无流水） | 零新增交付；三项验收 2 绿 1 红（注入预算 22,994 超红线 2,994），基线勘误 2 条 |
+| 2026-12 | [java-capability-2026-12.md](java-capability-2026-12.md) | —（本期无流水） | 零新增交付；三项验收全绿（注入 18,604、drift exit 0、8e3084c）；停 Orca 系 2 个、装 2 个审查过的插件、驳回 3 个 |
