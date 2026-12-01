@@ -53,16 +53,16 @@
    - `spring-boot-launcher`：要它就得接受**子进程绕过沙箱**（`danger-full-access` 写死在代码里，`index.js:45`）。将来若确实要"一键起服务"，只走"单件 + 打补丁收紧"路线，不整包装。
    - `ide-database`：DB 密码 base64 落盘 + 无认证路由 ⇒ 等于把库凭据交给任何能碰到 DSH 端口的人。
    - `lsp-java`：无解，等上游出 0.2 线产物；不是我们能修的。
-2. **Docker 引擎未运行**：`wsl -l -v` ⇒ `docker-desktop` Stopped；`docker version` 报 npipe 连不上 ⇒ compose 全链路本期无法复验（上期"可跑"只在 11-08 当时成立）。
+2. **Docker 引擎未运行 —— 老大 2026-12-01 已定：暂时先不做**。`wsl -l -v` ⇒ `docker-desktop` Stopped；`docker version` 报 npipe 连不上 ⇒ compose 全链路本期未复验（上期"可跑"只在 11-08 当时成立）。不再列为待办，需要时再起。
 3. **基线勘误 2 条**（上期报告不回改，在此勘误）：① Temurin 实装 **21.0.11**（非 21.0.13）；② 本机 `JAVA_HOME`/PATH 默认仍指 **17.0.20.1**，25/21 装了没上 PATH ⇒ 新进程默认跑 17，跑 Boot 4 前必须显式切。
-4. **并行会话撞车（需约定互斥）**：09:16 另一会话提交 `729821e` 时同时改了技能目录与本会话范围重叠（把 `planning-with-files` 停了）；本会话已回滚该条并单独提交。两个会话同时维护 `G:\AgentSkills` 有覆盖风险，建议约定"改技能目录前先看 `git log` 最近 10 分钟"。
+4. **并行会话撞车 —— 已落成制度**（2026-12-01，AgentSkills `a21540d`）：新增 `scripts/check-parallel-writes.py`，动技能目录前必跑，**exit 0 才动手 / exit 2 有人在改先看清 / exit 3 未评估不许当安全**；配套"撞车不回滚对方决定""只 add 自己的文件"。README 已写进「并发写保护」一节。
 5. **跨工作区证据**：三项验收与插件源码证据在 AgentSkills / workagent2，班底仓内不可直接复核（上期缺口的延续）。
 
 ## 下月（2027-01）增量动作
 
 1. 版本矩阵复刷（本期 9 行口径，只采官方 release notes）。
 2. 被驳回插件：**已定不装**（2026-12-01 拍板），只跟踪上游是否改：`spring-boot-launcher` 撤掉沙箱绕过、`ide-database` 加认证+真加密、`lsp-java` 出 0.2 线产物；三条都不再由本侧推动，出条件再走审查，不出就维持现状。
-3. Docker 复验：引擎起来后跑 compose 全链路；起不来写「未完成 + 原因 + 时间」。
+3. Docker 复验：**按老大 12-01 决定暂不做**；需要起服务/跑 compose 时再复验，届时起不来照旧写「未完成 + 原因 + 时间」。
 4. 真源一致性口径收口：`check-drift` 目前对「目录有但 profile 无」仍判绿（本期 dsh 4 / claude 38 / agents 41），要不要升级为红属口径决策。
 5. 决策矩阵按真实使用反馈补条目（MyBatis-Plus / JPA 取舍）。
 
