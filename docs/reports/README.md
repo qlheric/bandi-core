@@ -6,7 +6,7 @@
 
 ## 执行方式（2026-11-08 接上定时器）
 
-- **定时任务**：DSH 内置调度器 `schedule-703dd43b-e5e7-4ea2-b19e-9407b05fe668`（RRULE `FREQ=MONTHLY;BYMONTHDAY=1`，`Asia/Shanghai` 09:00，下一次 2026-12-01）。
+- **定时任务**：DSH 内置调度器 `schedule-703dd43b-e5e7-4ea2-b19e-9407b05fe668`（RRULE `FREQ=MONTHLY;BYMONTHDAY=1`，`Asia/Shanghai` 09:00）。2026-12-01 首播已按计划执行，下一次 2027-01-01。
 - **生成依据**：本文件 + 最新一期报告 + `_模板-月度能力报告.md`。
 - **验收三个数**（必须写进报告）：`build-catalog.py --measure` 字符数（≤20,000）、`check-drift.py` exit 0、AgentSkills commit sha。
 - **失败处理**：定时任务若拿不到数据/推不出去，必须在报告里写「未完成 + 原因 + 时间」，并在会话里明说；**不许静默、不许编数字**。
@@ -16,3 +16,4 @@
 | 月份 | 月度报告（综合） | 施工记录（流水） | 一句话 |
 |---|---|---|---|
 | 2026-11 | [java-capability-2026-11.md](java-capability-2026-11.md) | [changelog-2026-11.md](changelog-2026-11.md) | 首版 Java/Spring 能力底座交付（stack-decider + 123 技能 + JDK21/Maven），并定下月度增量机制 |
+| 2026-12 | [java-capability-2026-12.md](java-capability-2026-12.md) | —（本期无流水） | 零新增交付；三项验收 2 绿 1 红（注入预算 22,994 超红线 2,994），基线勘误 2 条 |
