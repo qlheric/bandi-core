@@ -10,7 +10,7 @@
 | dsh-eight-step-gate | `2e18df69` / `2e18df69` | 是 | `0.5.1`，无 GitHub Release | 20 |
 | dsh-code-atlas | `87ca2b72` / `87ca2b72` | 是 | `0.1.0` / `v0.1.0` | 3 |
 | dsh-toolbox | `b15cd9cd` / `b15cd9cd` | 是 | `0.1.0` / `v0.1.0` | 11 |
-| dsh-cvm | `7b3ec103` / `7b3ec103` | 是（审计副本） | `0.1.0`，无 tag | 0 |
+| dsh-cvm | `7b3ec103` / `7b3ec103` | 是（审计副本） | `0.1.0`，无 tag | 5 |
 | xizi-rujin | `aa1afd5b` / `aa1afd5b` | 是（审计副本） | `0.1.0`，无 tag | 6 |
 | zhclean | `1ce2abf1` / `1ce2abf1` | 是（审计副本） | `v0.1.0` | 18 |
 | zh-agent-bench | `c356b2ef` / `c356b2ef` | 是（审计副本） | `0.1.1` / `v0.1.1` | 22 |
@@ -35,8 +35,8 @@
 ### P0（展示前建议处理）
 
 - **zhclean**：移除 `findings.md` 的本机路径/内部工作区上下文；保留测试样例中的虚构人名/电话可以，但要明确标注“合成数据”。
-- **dsh-eight-step-gate**：根目录有 `qlheric-dsh-eight-step-gate-0.5.1.tgz` 构建包，面试仓库不需要；改为 GitHub Release 资产或删除。补一个正式 tag/Release（当前 package 0.5.1 但无 tag）。
-- **dsh-cvm**：有 `test` 脚本但未发现测试文件，先补最小健康/探针/预算测试，否则对外只能展示文档。
+- **dsh-eight-step-gate**：本地根目录的 `qlheric-dsh-eight-step-gate-0.5.1.tgz` 是未跟踪构建包（`.gitignore` 已覆盖），已从本地删除；公开仓不需要该文件。补一个正式 tag/Release（当前 package 0.5.1 但无 tag）。
+- **dsh-cvm**：`src/domain/` 有 5 个 test 脚本（test/test-convergence/test-plugins/test-budget/test-ledger-validator）；补 CI 覆盖/失败可见性即可，不是从零补测试。
 
 ### P1（工程化）
 
@@ -56,4 +56,10 @@
 
 - 版本：**全部已对齐，无落后、无未提交改动**。
 - 脱敏：**没有真实密钥泄漏；有 1 个 P0 隐私文档、1 个 P1 本地路径、若干扫描误报**。
-- 优化：优先做 zhclean 脱敏、dsh-eight-step-gate 发版/去 tgz、dsh-cvm 补测试；其余按 P1/P2 排。
+- 优化：优先做 zhclean 脱敏、dsh-eight-step-gate 发版/去 tgz、dsh-cvm 的 CI 覆盖；其余按 P1/P2 排。
+
+## 5. 已开 PR
+
+- `qlheric/zhclean#1`：清理 `findings.md` 的本机路径与个人邮箱，CI 已绿。
+- `qlheric/dsh-eight-step-gate#1`：清理注释中的本机路径，并修跨平台 `isInsideRoot` 测试；本地 249 tests 全过，等待 CI 复跑。
+
