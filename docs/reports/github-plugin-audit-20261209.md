@@ -7,12 +7,12 @@
 
 | 仓库 | 本地/远端 | 同步 | 版本 / 最新 tag | 测试文件 |
 |---|---|---:|---|---:|
-| dsh-eight-step-gate | `2e18df69` / `2e18df69` | 是 | `0.5.1`，无 GitHub Release | 20 |
+| dsh-eight-step-gate | `fcf9833` / `fcf9833` | 是（合并后） | `0.5.1`，无 GitHub Release | 20 |
 | dsh-code-atlas | `87ca2b72` / `87ca2b72` | 是 | `0.1.0` / `v0.1.0` | 3 |
 | dsh-toolbox | `b15cd9cd` / `b15cd9cd` | 是 | `0.1.0` / `v0.1.0` | 11 |
 | dsh-cvm | `7b3ec103` / `7b3ec103` | 是（审计副本） | `0.1.0`，无 tag | 5 |
 | xizi-rujin | `aa1afd5b` / `aa1afd5b` | 是（审计副本） | `0.1.0`，无 tag | 6 |
-| zhclean | `1ce2abf1` / `1ce2abf1` | 是（审计副本） | `v0.1.0` | 18 |
+| zhclean | `fbc0786` / `fbc0786` | 是（合并后） | `v0.1.0` | 18 |
 | zh-agent-bench | `c356b2ef` / `c356b2ef` | 是（审计副本） | `0.1.1` / `v0.1.1` | 22 |
 | agent-run-semantics-contract | `76416b88` / `76416b88` | 是（审计副本） | 契约 v0.5.0，无 tag | 0 |
 | qlheric.github.io | `8816c82b` / `8816c82b` | 是（审计副本） | 静态站，无版本 | 0 |
@@ -58,8 +58,9 @@
 - 脱敏：**没有真实密钥泄漏；有 1 个 P0 隐私文档、1 个 P1 本地路径、若干扫描误报**。
 - 优化：优先做 zhclean 脱敏、dsh-eight-step-gate 发版/去 tgz、dsh-cvm 的 CI 覆盖；其余按 P1/P2 排。
 
-## 5. 已开 PR
+## 5. 已合并 PR
 
-- `qlheric/zhclean#1`：清理 `findings.md` 的本机路径与个人邮箱，CI 已绿。
-- `qlheric/dsh-eight-step-gate#1`：清理注释中的本机路径，并修跨平台 `isInsideRoot` 测试；本地 249 tests 全过，等待 CI 复跑。
+- [qlheric/zhclean#1](https://github.com/qlheric/zhclean/pull/1)：清理 `findings.md` 的本机路径与个人邮箱，CI 绿，squash 合并为 `fbc0786`。
+- [qlheric/dsh-eight-step-gate#1](https://github.com/qlheric/dsh-eight-step-gate/pull/1)：清理注释中的本机路径，并修跨平台 `isInsideRoot` 测试；本地 249 tests 全过，CI 绿，squash 合并为 `fcf9833`。
+
 
