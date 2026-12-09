@@ -8,13 +8,13 @@
 | 仓库 | 本地/远端 | 同步 | 版本 / 最新 tag | 测试文件 |
 |---|---|---:|---|---:|
 | dsh-eight-step-gate | `fcf9833` / `fcf9833` | 是（合并后） | `0.5.1`，无 GitHub Release | 20 |
-| dsh-code-atlas | `87ca2b72` / `87ca2b72` | 是 | `0.1.0` / `v0.1.0` | 3 |
+| dsh-code-atlas | `fe97073` / `fe97073` | 是（合并后） | `0.1.0` / `v0.1.0` | 4 |
 | dsh-toolbox | `b15cd9cd` / `b15cd9cd` | 是 | `0.1.0` / `v0.1.0` | 11 |
-| dsh-cvm | `7b3ec103` / `7b3ec103` | 是（审计副本） | `0.1.0`，无 tag | 5 |
-| xizi-rujin | `aa1afd5b` / `aa1afd5b` | 是（审计副本） | `0.1.0`，无 tag | 6 |
+| dsh-cvm | `81992a7` / `81992a7` | 是（合并后） | `0.1.0`，无 tag | 5 |
+| xizi-rujin | `aa1afd5b` / `aa1afd5b` | 是（审计副本） | `0.1.0` / `v0.1.0` | 6 |
 | zhclean | `fbc0786` / `fbc0786` | 是（合并后） | `v0.1.0` | 18 |
 | zh-agent-bench | `c356b2ef` / `c356b2ef` | 是（审计副本） | `0.1.1` / `v0.1.1` | 22 |
-| agent-run-semantics-contract | `76416b88` / `76416b88` | 是（审计副本） | 契约 v0.5.0，无 tag | 0 |
+| agent-run-semantics-contract | `76416b88` / `76416b88` | 是（审计副本） | 契约 v0.5.0 / `v0.5.0` | 0 |
 | qlheric.github.io | `8816c82b` / `8816c82b` | 是（审计副本） | 静态站，无版本 | 0 |
 | qlheric | `b8b1967c` / `b8b1967c` | 是（审计副本） | profile README，无版本 | 0 |
 
@@ -35,15 +35,15 @@
 ### P0（展示前建议处理）
 
 - **zhclean**：移除 `findings.md` 的本机路径/内部工作区上下文；保留测试样例中的虚构人名/电话可以，但要明确标注“合成数据”。
-- **dsh-eight-step-gate**：本地根目录的 `qlheric-dsh-eight-step-gate-0.5.1.tgz` 是未跟踪构建包（`.gitignore` 已覆盖），已从本地删除；公开仓不需要该文件。补一个正式 tag/Release（当前 package 0.5.1 但无 tag）。
-- **dsh-cvm**：`src/domain/` 有 5 个 test 脚本（test/test-convergence/test-plugins/test-budget/test-ledger-validator）；补 CI 覆盖/失败可见性即可，不是从零补测试。
+- **dsh-eight-step-gate**：本地根目录的 `qlheric-dsh-eight-step-gate-0.5.1.tgz` 是未跟踪构建包（`.gitignore` 已覆盖），已从本地删除；公开仓不需要该文件。已发布 `v0.5.1` Release。
+- **dsh-cvm**：`src/domain/` 有 5 个 test 脚本；已加 `scripts/run-tests.mjs` 汇总执行，CI 失败不再遮住后续套件（PR #1，合并 `81992a7`）。
 
 ### P1（工程化）
 
-- **dsh-code-atlas**：3 个测试文件偏少；补扫描边界、WASM 缺依赖、超大仓库预算；已有 CI，可加覆盖率门槛。
+- **dsh-code-atlas**：已补 `maxFiles`/`maxFileBytes`/`maxTotalBytes` 边界测试（PR #1，合并 `fe97073`，23 tests 全过）；下一步可加覆盖率门槛。
 - **dsh-toolbox**：测试面较完整（11 个文件），继续保持；重点是发布 tag 与 README 的版本对应。
-- **xizi-rujin**：6 个测试，pyproject 是 `0.1.0` 但无 tag；补 release/tag，README 写清安装与最小复现。
-- **agent-run-semantics-contract**：契约文档强，但没有测试文件和 tag；把 `tools/golden` 的跨语言检查接进 CI，并打 v0.5.0 tag。
+- **xizi-rujin**：6 个测试，pyproject `0.1.0`；已发布 `v0.1.0` Release，README 后续可补安装与最小复现。
+- **agent-run-semantics-contract**：契约文档强，已打 v0.5.0 tag/Release；下一步把 `tools/golden` 的跨语言检查接进 CI（当前无测试文件）。
 - **zh-agent-bench**：22 个测试，状态最好；只需把 `sk-sec...` 测试夹具改成明显假值，避免脱敏扫描噪音。
 - **qlheric.github.io / qlheric**：静态展示件，没有 CI；至少加链接检查/HTML 校验，避免面试现场 404。
 
@@ -56,11 +56,15 @@
 
 - 版本：**全部已对齐，无落后、无未提交改动**。
 - 脱敏：**没有真实密钥泄漏；有 1 个 P0 隐私文档、1 个 P1 本地路径、若干扫描误报**。
-- 优化：优先做 zhclean 脱敏、dsh-eight-step-gate 发版/去 tgz、dsh-cvm 的 CI 覆盖；其余按 P1/P2 排。
+- 优化：已完成 zhclean 脱敏、dsh-eight-step-gate 路径清理/发版、dsh-cvm CI 可见性、dsh-code-atlas 边界测试；其余只剩长期覆盖/站点 CI。
 
-## 5. 已合并 PR
+## 5. 已合并 PR 与 Release
 
-- [qlheric/zhclean#1](https://github.com/qlheric/zhclean/pull/1)：清理 `findings.md` 的本机路径与个人邮箱，CI 绿，squash 合并为 `fbc0786`。
-- [qlheric/dsh-eight-step-gate#1](https://github.com/qlheric/dsh-eight-step-gate/pull/1)：清理注释中的本机路径，并修跨平台 `isInsideRoot` 测试；本地 249 tests 全过，CI 绿，squash 合并为 `fcf9833`。
+- [qlheric/zhclean#1](https://github.com/qlheric/zhclean/pull/1)：清理 `findings.md` 的本机路径与个人邮箱，CI 绿，合并 `fbc0786`。
+- [qlheric/dsh-eight-step-gate#1](https://github.com/qlheric/dsh-eight-step-gate/pull/1)：清理注释中的本机路径，并修跨平台 `isInsideRoot` 测试；249 tests 全过，CI 绿，合并 `fcf9833`；发布 `v0.5.1`。
+- [qlheric/dsh-cvm#1](https://github.com/qlheric/dsh-cvm/pull/1)：五套测试汇总执行，CI 绿，合并 `81992a7`。
+- [qlheric/dsh-code-atlas#1](https://github.com/qlheric/dsh-code-atlas/pull/1)：扫描预算边界测试，CI 绿，合并 `fe97073`。
+- [xizi-rujin v0.1.0](https://github.com/qlheric/xizi-rujin/releases/tag/v0.1.0)、[contract v0.5.0](https://github.com/qlheric/agent-run-semantics-contract/releases/tag/v0.5.0) 已发布。
+
 
 
