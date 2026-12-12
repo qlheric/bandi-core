@@ -174,7 +174,7 @@ AGENTS: tuple[AgentCard, ...] = (
         concurrency=1,
         verified=True,
         health="ok",
-        notes="Codex CLI 0.175；官方订阅；默认 gpt-6.1-sol（本账号实跑 OK；6.3 未进 ChatGPT 模型目录）",
+        notes="Codex CLI 0.175；官方订阅；默认 gpt-6.1-sol（CLI 实跑 OK）。桌面端可用 gpt-6.3-astra；CLI 的 ChatGPT 模型目录不含 6.3，需单独桥接/授权",
     ),
     AgentCard(
         id="antigravity",
@@ -232,6 +232,7 @@ def get_agent(agent_id: str) -> dict[str, Any] | None:
 
 
 __all__ = ["AgentCard", "AGENTS", "get_agent", "list_agents"]
+
 
 
 
