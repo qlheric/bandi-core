@@ -19,6 +19,15 @@ def test_auto_accept_requires_explicit_opt_in() -> None:
     )
 
 
+def test_data_level_gate_blocks_fde_unclassified_and_l2_l3() -> None:
+    assert policy.cloud_dispatch_blocker({"engagement_id": "e1"}) != ""
+    assert policy.cloud_dispatch_blocker({"engagement_id": "e1", "data_level": "L1"}) == ""
+    assert policy.cloud_dispatch_blocker({"engagement_id": "e1", "data_level": "L2"}) != ""
+    assert policy.cloud_dispatch_blocker({"engagement_id": "e1", "data_level": "L3"}) != ""
+    # 旧内部任务（无 engagement_id / 无分级）兼容，不声称 fail-closed。
+    assert policy.cloud_dispatch_blocker({}) == ""
+
+
 def test_high_risk_requires_approval() -> None:
     assert policy.requires_approval({"risk": "high"})
     assert not policy.requires_approval({"risk": "low"})

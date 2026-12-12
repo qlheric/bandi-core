@@ -13,6 +13,15 @@ import pytest  # noqa: E402
 from v2.console import tasks  # noqa: E402
 
 
+def test_create_persists_fde_engagement_and_data_level(tmp_path: Path) -> None:
+    made = tasks.create_task(
+        tmp_path, title="FDE 任务", engagement_id="e1", data_level="l2",
+    )
+    task = made["task"]
+    assert task["engagement_id"] == "e1"
+    assert task["data_level"] == "L2"
+
+
 def test_create_and_fold_status(tmp_path: Path) -> None:
     made = tasks.create_task(
         tmp_path,

@@ -2691,6 +2691,17 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     )
                     return
 
+        gate_task: dict[str, Any] = dict(bound_task or {})
+        if body.get("engagement_id"):
+            gate_task["engagement_id"] = str(body.get("engagement_id") or "")
+        if body.get("data_level"):
+            gate_task["data_level"] = str(body.get("data_level") or "")
+        blocker = policy_mod.cloud_dispatch_blocker(gate_task)
+        if blocker:
+            self._finish_write_log(write_log, entry_id, action, started, "error", blocker)
+            self._send_coded_error(403, "data_level_blocked", blocker)
+            return
+
         try:
             job = runner.submit(
                 prompt,
@@ -3220,6 +3231,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 context_id=str(body.get("context_id") or ""),
                 parent_id=str(body.get("parent_id") or ""),
                 project_id=str(body.get("project_id") or ""),
+                engagement_id=str(body.get("engagement_id") or ""),
+                data_level=str(body.get("data_level") or ""),
                 depends_on=list(body.get("depends_on") or []),
                 task_type=str(body.get("task_type") or "general"),
                 acceptance=list(body.get("acceptance") or []),

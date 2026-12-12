@@ -1427,6 +1427,43 @@ def _make_job_runner(
     )
 
 
+def test_dispatch_blocks_l2_fde_task_from_cloud_model(serve, tmp_path: Path) -> None:
+    """FDE 任务 L2/L3 不得派云模型；缺 data_level 也拒绝。"""
+    with serve(FakeM1()) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        status, raw, created = fetch(
+            base, "/api/tasks", method="POST", headers=headers,
+            body={"title": "客户数据任务", "engagement_id": "e1", "data_level": "L2"},
+        )
+        assert status == 201, raw
+        task_id = created["task"]["id"]
+        status, raw, payload = fetch(
+            base, "/api/dispatch", method="POST", headers=headers,
+            body={"prompt": "处理客户数据", "task_id": task_id},
+        )
+        assert status == 403, raw
+        assert payload["error"]["code"] == "data_level_blocked"
+
+
+def test_dispatch_blocks_unclassified_fde_task(serve, tmp_path: Path) -> None:
+    with serve(FakeM1()) as base:
+        token = _read_token(tmp_path)
+        headers = {"X-Console-Token": token, "Content-Type": "application/json"}
+        status, raw, created = fetch(
+            base, "/api/tasks", method="POST", headers=headers,
+            body={"title": "未定级任务", "engagement_id": "e2"},
+        )
+        assert status == 201, raw
+        task_id = created["task"]["id"]
+        status, raw, payload = fetch(
+            base, "/api/dispatch", method="POST", headers=headers,
+            body={"prompt": "处理", "task_id": task_id},
+        )
+        assert status == 403, raw
+        assert payload["error"]["code"] == "data_level_blocked"
+
+
 def test_dispatch_without_token_returns_401_and_logs_denied(serve, tmp_path: Path) -> None:
     """判据 1：**没带 token ⇒ 401**，且流水里**有 denied 记录**。"""
     with serve(FakeM1()) as base:

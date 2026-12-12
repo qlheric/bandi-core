@@ -13,6 +13,8 @@ PRICE_SNAPSHOT_ID = "default"
 APPROVAL_RISKS = frozenset({"high"})
 AUTO_ACCEPT_TYPES = frozenset({"test", "report"})
 AUTO_ACCEPT_VERDICTS = frozenset({"PASS"})
+DATA_LEVELS = frozenset({"L1", "L2", "L3"})
+CLOUD_ALLOWED_LEVELS = frozenset({"L1"})
 
 
 def run_budget() -> dict[str, Any]:
@@ -52,6 +54,26 @@ def orca_dispatch_blocker(task: Mapping[str, Any]) -> str:
         return "任务已有 run_id，不能重复派到 Orca"
     if requires_approval(task) and not task.get("approved"):
         return "高风险任务必须先批准执行，才能派到 Orca"
+    return ""
+
+
+def cloud_dispatch_blocker(task: Mapping[str, Any]) -> str:
+    """数据分级 → 云端模型派单闸。
+
+    新 FDE 任务带 ``engagement_id`` 时必须有 ``data_level``；未定级 ⇒ 拒绝。
+    L2/L3 禁止走云模型；L1 才允许。旧内部任务（无 engagement_id）保持兼容，
+    这是显式技术债，不声称旧链路已经 fail-closed。
+    """
+    engagement_id = str(task.get("engagement_id") or "").strip()
+    level = str(task.get("data_level") or "").strip().upper()
+    if not level:
+        if engagement_id:
+            return "FDE 任务缺少 data_level：未定级按 L3，禁止派云模型"
+        return ""
+    if level not in DATA_LEVELS:
+        return f"未知 data_level={level!r}；按 L3 拒绝"
+    if level not in CLOUD_ALLOWED_LEVELS:
+        return f"data_level={level} 禁止派云模型（只允许 L1）"
     return ""
 
 

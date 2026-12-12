@@ -292,6 +292,8 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 "context_id": "",
                 "parent_id": "",
                 "project_id": "",
+                "engagement_id": "",
+                "data_level": "",
                 "depends_on": [],
                 "task_type": "general",
                 "acceptance": [],
@@ -359,7 +361,7 @@ def _fold(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 task[key] = str(event[key])
         if isinstance(event.get("artifacts"), list) and not late_blocked:
             task["artifacts"] = list(event["artifacts"])
-        for key in ("parent_id", "project_id", "task_type"):
+        for key in ("parent_id", "project_id", "engagement_id", "data_level", "task_type"):
             if event.get(key):
                 task[key] = str(event[key])
         for key in ("depends_on", "acceptance"):
@@ -420,6 +422,8 @@ def create_task(
     context_id: str = "",
     parent_id: str = "",
     project_id: str = "",
+    engagement_id: str = "",
+    data_level: str = "",
     depends_on: list[str] | None = None,
     task_type: str = "general",
     acceptance: list[dict[str, Any]] | None = None,
@@ -477,6 +481,8 @@ def create_task(
         "context_id": str(context_id or task_id),
         "parent_id": str(parent_id or ""),
         "project_id": str(project_id or ""),
+        "engagement_id": str(engagement_id or ""),
+        "data_level": str(data_level or "").upper(),
         "depends_on": clean_deps,
         "task_type": clean_type,
         "acceptance": list(acceptance or []),
