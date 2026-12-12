@@ -101,6 +101,28 @@ def test_codex_bare_model_is_not_treated_as_profile(monkeypatch, tmp_path: Path)
     assert "-m" in call and "gpt-6.3-astra" in call
 
 
+def test_codex_default_model_and_official_env(monkeypatch, tmp_path: Path) -> None:
+    seen = []
+    envs = []
+    class Result:
+        returncode = 0
+        stdout = "OK"
+        stderr = ""
+    def fake_run(argv, **kwargs):
+        seen.append(list(argv))
+        envs.append(dict(kwargs.get("env") or {}))
+        return Result()
+    monkeypatch.setattr(agent_adapters, "_command_for", lambda adapter: "codex")
+    monkeypatch.setattr(agent_adapters.subprocess, "run", fake_run)
+    monkeypatch.setattr(agent_adapters, "_codex_proxy", lambda: "http://127.0.0.1:7897")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid/v1")
+    agent_adapters.run_agent("codex-cli", "hello", cwd=tmp_path, readonly=True)
+    call = seen[0]
+    assert "-m" in call and "gpt-6.1-sol" in call
+    assert "OPENAI_BASE_URL" not in envs[0]
+    assert envs[0]["HTTPS_PROXY"] == "http://127.0.0.1:7897"
+
+
 def test_codex_finds_new_version_dir_after_upgrade(monkeypatch, tmp_path: Path) -> None:
     """Codex 升级换目录、PATH 仍旧 ⇒ 要按桌面安装目录重查（PR #387 同类）。"""
     version = tmp_path / "AppData" / "Local" / "OpenAI" / "Codex" / "bin" / "v2"

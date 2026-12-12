@@ -169,12 +169,12 @@ AGENTS: tuple[AgentCard, ...] = (
         runtime="codex",
         transport="cli",
         capabilities=("code.edit", "code.review", "test.run"),
-        models=("gpt-6.3-astra",),
+        models=("gpt-6.1-sol", "gpt-6.3-astra"),
         permissions={"write": True, "network": "allowlist", "shell": True},
         concurrency=1,
         verified=True,
         health="ok",
-        notes="Codex CLI 0.172；官方订阅；默认 gpt-6.3-astra（v0.1 reviewer 主选）",
+        notes="Codex CLI 0.175；官方订阅；默认 gpt-6.1-sol（本账号实跑 OK；6.3 未进 ChatGPT 模型目录）",
     ),
     AgentCard(
         id="antigravity",
@@ -232,4 +232,6 @@ def get_agent(agent_id: str) -> dict[str, Any] | None:
 
 
 __all__ = ["AgentCard", "AGENTS", "get_agent", "list_agents"]
+
+
 

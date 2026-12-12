@@ -34,6 +34,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:  # Windows 系统代理（Codex 不会自动继承 IE 代理）
+    import winreg
+except ImportError:  # pragma: no cover - 非 Windows
+    winreg = None
+
 from v2.console import executors_adapters, spawn as spawn_mod
 from v2.console.executors_adapters import AdapterResult
 
@@ -61,7 +66,7 @@ _ADAPTERS: dict[str, AgentAdapter] = {
     "zcode": AgentAdapter("zcode", "ZCode", "node", True, "zcode", "GLM-5.3"),
     "zai": AgentAdapter("zai", "Z.AI GLM", "zai", True, "zai", "GLM-5.3", write_supported=False),
     "kimi-code": AgentAdapter("kimi-code", "Kimi Code", "kimi", True, "kimi", "moonshot-cn/kimi-k3.1-pro", False),
-    "codex-cli": AgentAdapter("codex-cli", "Codex CLI", "codex", True, "codex", "gpt-6.3-astra"),
+    "codex-cli": AgentAdapter("codex-cli", "Codex CLI", "codex", True, "codex", "gpt-6.1-sol"),
     "antigravity": AgentAdapter("antigravity", "Antigravity", "agy", True, "agy",
                                 "gemini-4-neon-high", write_supported=False),
     "hermes": AgentAdapter("hermes", "Hermes", "hermes", False, "hermes"),
@@ -104,6 +109,47 @@ def _codex_fallback() -> Path:
                 if candidate.is_file():
                     candidates.append(candidate)
     return candidates[0] if candidates else Path("")
+
+
+def _codex_proxy() -> str:
+    """Codex 官方线路的代理：环境变量优先，其次 Windows IE 代理。"""
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return value
+    if winreg is None:
+        return ""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+            server, _ = winreg.QueryValueEx(key, "ProxyServer")
+    except OSError:
+        return ""
+    if not enabled or not str(server).strip():
+        return ""
+    value = str(server).strip()
+    return value if "://" in value else f"http://{value}"
+
+
+def _codex_env(cwd: Path | None, *, official: bool) -> dict[str, str]:
+    """Codex 子进程环境。
+
+    官方 ChatGPT 登录必须清掉 ``OPENAI_BASE_URL``（否则会落到第三方中转），
+    并显式带系统代理；自定义 profile 则保留调用方环境，不破坏中转配置。
+    """
+    env = dict(os.environ)
+    env.update(_trace_env(cwd))
+    if official:
+        env.pop("OPENAI_BASE_URL", None)
+        env.pop("OPENAI_API_BASE", None)
+        proxy = _codex_proxy()
+        if proxy:
+            for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY"):
+                env[key] = proxy
+    return env
 
 
 _CURSOR_AGENT_ROOT = Path(
@@ -344,6 +390,7 @@ def _run_cli(
     except AgentAdapterError as exc:
         return AdapterResult(ok=False, error=str(exc), executor=adapter.id)
     base = _argv0(cmd)
+    official_codex = False
     if adapter.kind == "hermes":
         argv = [*base, "chat", "-q", prompt, "-Q", "--format", "text"]
         if model:
@@ -356,9 +403,11 @@ def _run_cli(
         # 兼容两种写法：
         # - "profile@model"：旧语义，profile 走 --profile，model 走 -m
         # - "model"：直接走 -m（gpt-6.3-astra 不是 profile，不能误当 --profile）
-        profile, sep, codex_model = str(model or "").partition("@")
+        effective_model = str(model or adapter.default_model or "").strip()
+        profile, sep, codex_model = effective_model.partition("@")
         if not sep:
-            profile, codex_model = "", str(model or "").strip()
+            profile, codex_model = "", effective_model
+        official_codex = not bool(profile)
         argv = [*base, "exec", "--skip-git-repo-check",
                 "--sandbox", "read-only" if readonly else "workspace-write"]
         if profile:
@@ -380,8 +429,9 @@ def _run_cli(
         argv = _cursor_argv(base, prompt, model, readonly)
     else:
         raise AgentAdapterError(f"{adapter.id} 应走 executors_adapters，不走 CLI 分支")
-    env = dict(os.environ)
-    env.update(_trace_env(cwd))
+    env = _codex_env(cwd, official=official_codex) if adapter.kind == "codex" else dict(os.environ)
+    if adapter.kind != "codex":
+        env.update(_trace_env(cwd))
     try:
         result = subprocess.run(
             argv, cwd=str(cwd) if cwd is not None else None,
