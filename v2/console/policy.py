@@ -56,6 +56,14 @@ def orca_dispatch_blocker(task: Mapping[str, Any]) -> str:
 
 
 def should_auto_accept(task: Mapping[str, Any], result: Mapping[str, Any] | None = None) -> bool:
+    """是否允许策略自动验收。
+
+    客户交付默认**永不**自动验收：必须显式 ``auto_accept=True``（仅限内部
+    测试/报告任务）且 verdict=PASS。``test``/``report`` 只是必要条件，
+    不是充分条件；缺省不设置 ⇒ 必须人工签字。
+    """
+    if task.get("auto_accept") is not True:
+        return False
     payload = result if isinstance(result, Mapping) else (task.get("result") or {})
     if str(task.get("task_type") or "").lower() not in AUTO_ACCEPT_TYPES:
         return False

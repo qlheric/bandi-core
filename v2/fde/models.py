@@ -1,0 +1,157 @@
+"""FDE v0.1 domain objects (file-first).
+
+Five object families, deliberately small:
+
+* Engagement — one customer delivery engagement
+* ARD + AcceptanceCriterion — the contract
+* Task — existing Bandi task (not redefined here)
+* Evidence — a verifiable artifact linked to one or more ACs
+* GoLivePacket — the signed handover/launch record
+
+No database, no second run state machine. JSON files under
+``<data_dir>/fde/engagements/<engagement_id>/`` are the source of truth.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+from datetime import datetime, timezone
+from typing import Any
+
+
+DATA_LEVELS = ("L1", "L2", "L3")
+STAGES = ("draft", "discovery", "design", "build", "prove", "go_live", "operate")
+ARD_STATUSES = ("draft", "locked", "superseded")
+PACKET_STATUSES = ("draft", "ready", "signed")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+@dataclass(frozen=True)
+class Engagement:
+    tenant_id: str
+    engagement_id: str
+    customer: str
+    title: str
+    stage: str = "draft"
+    data_level: str = "L3"
+    created_at: str = field(default_factory=_now)
+
+    def __post_init__(self) -> None:
+        _require(bool(self.tenant_id.strip()), "tenant_id 不能为空")
+        _require(bool(self.engagement_id.strip()), "engagement_id 不能为空")
+        _require(bool(self.customer.strip()), "customer 不能为空")
+        _require(self.stage in STAGES, f"stage 必须是 {STAGES}")
+        _require(self.data_level in DATA_LEVELS, f"data_level 必须是 {DATA_LEVELS}")
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class AcceptanceCriterion:
+    ac_id: str
+    statement: str
+    verification: str
+    owner: str = ""
+
+    def __post_init__(self) -> None:
+        _require(bool(self.ac_id.strip()), "ac_id 不能为空")
+        _require(bool(self.statement.strip()), "AC statement 不能为空")
+        _require(bool(self.verification.strip()), "AC verification 不能为空")
+
+
+@dataclass(frozen=True)
+class ARD:
+    engagement_id: str
+    version: int
+    problem: str
+    scope: str
+    non_goals: tuple[str, ...]
+    acceptance: tuple[AcceptanceCriterion, ...]
+    assumptions: tuple[dict[str, Any], ...] = ()
+    status: str = "draft"
+    created_at: str = field(default_factory=_now)
+
+    def __post_init__(self) -> None:
+        _require(bool(self.engagement_id.strip()), "engagement_id 不能为空")
+        _require(isinstance(self.version, int) and self.version >= 1, "ARD version 必须是 >=1 的整数")
+        _require(self.status in ARD_STATUSES, f"status 必须是 {ARD_STATUSES}")
+        _require(bool(self.acceptance), "ARD 至少要有 1 条 AC")
+        _require(len({ac.ac_id for ac in self.acceptance}) == len(self.acceptance), "AC id 不能重复")
+
+    def as_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["non_goals"] = list(self.non_goals)
+        payload["assumptions"] = list(self.assumptions)
+        return payload
+
+
+@dataclass(frozen=True)
+class Evidence:
+    evidence_id: str
+    engagement_id: str
+    ac_ids: tuple[str, ...]
+    kind: str
+    ref: str
+    sha256: str = ""
+    invalidated_by: str = ""
+    created_at: str = field(default_factory=_now)
+
+    def __post_init__(self) -> None:
+        _require(bool(self.evidence_id.strip()), "evidence_id 不能为空")
+        _require(bool(self.engagement_id.strip()), "engagement_id 不能为空")
+        _require(bool(self.ac_ids), "Evidence 至少要关联 1 条 AC")
+        _require(bool(self.kind.strip()), "kind 不能为空")
+        _require(bool(self.ref.strip()), "ref 不能为空")
+
+    @property
+    def valid(self) -> bool:
+        return not self.invalidated_by
+
+    def as_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["ac_ids"] = list(self.ac_ids)
+        return payload
+
+
+@dataclass(frozen=True)
+class GoLivePacket:
+    engagement_id: str
+    status: str = "draft"
+    evidence_ids: tuple[str, ...] = ()
+    signoffs: tuple[dict[str, Any], ...] = ()
+    created_at: str = field(default_factory=_now)
+
+    def __post_init__(self) -> None:
+        _require(bool(self.engagement_id.strip()), "engagement_id 不能为空")
+        _require(self.status in PACKET_STATUSES, f"status 必须是 {PACKET_STATUSES}")
+        if self.status == "signed":
+            _require(bool(self.evidence_ids), "signed packet 必须有证据")
+            _require(bool(self.signoffs), "signed packet 必须有签字")
+
+    def as_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["evidence_ids"] = list(self.evidence_ids)
+        payload["signoffs"] = list(self.signoffs)
+        return payload
+
+
+__all__ = [
+    "DATA_LEVELS",
+    "STAGES",
+    "ARD_STATUSES",
+    "PACKET_STATUSES",
+    "Engagement",
+    "AcceptanceCriterion",
+    "ARD",
+    "Evidence",
+    "GoLivePacket",
+]

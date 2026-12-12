@@ -39,13 +39,42 @@ def _branch_with_change(repo: Path, branch: str, content: str) -> None:
 def test_enqueue_and_merge_clean(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _branch_with_change(repo, "task/t1", "t1\n")
+    sha = _git(repo, "rev-parse", "task/t1").stdout.strip()
     data = tmp_path / "data"
-    entry = merge_queue.enqueue(data, "t1", "task/t1")
+    entry = merge_queue.enqueue(data, "t1", "task/t1", commit_sha=sha)
     assert entry["status"] == "queued"
     merged = merge_queue.merge_next(repo, data)
     assert merged and merged["status"] == "merged"
+    assert merged["merged_sha"] == sha
     assert (repo / "shared.txt").read_text(encoding="utf-8") == "t1\n"
     assert merge_queue.merge_next(repo, data) is None
+
+
+def test_enqueue_without_signed_sha_is_rejected(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    try:
+        merge_queue.enqueue(data, "t1", "task/t1")
+    except merge_queue.MergeError as exc:
+        assert "commit_sha" in str(exc)
+    else:  # pragma: no cover - 明确失败
+        raise AssertionError("缺少 commit_sha 时必须拒绝")
+
+
+def test_merge_uses_signed_sha_not_moved_branch(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _branch_with_change(repo, "task/t1", "signed\n")
+    signed = _git(repo, "rev-parse", "task/t1").stdout.strip()
+    # 签字后分支继续前进：merge 只能合签字 SHA，不能合新头。
+    _git(repo, "checkout", "task/t1")
+    (repo / "shared.txt").write_text("moved\n", encoding="utf-8")
+    _git(repo, "add", "shared.txt")
+    _git(repo, "commit", "-m", "after sign")
+    _git(repo, "checkout", "main")
+    data = tmp_path / "data"
+    merge_queue.enqueue(data, "t1", "task/t1", commit_sha=signed)
+    merged = merge_queue.merge_next(repo, data)
+    assert merged and merged["status"] == "merged"
+    assert (repo / "shared.txt").read_text(encoding="utf-8") == "signed\n"
 
 
 def test_conflict_aborts_and_marks(tmp_path: Path) -> None:
@@ -53,8 +82,10 @@ def test_conflict_aborts_and_marks(tmp_path: Path) -> None:
     _branch_with_change(repo, "task/t1", "t1\n")
     _branch_with_change(repo, "task/t2", "t2\n")
     data = tmp_path / "data"
-    merge_queue.enqueue(data, "t1", "task/t1")
-    merge_queue.enqueue(data, "t2", "task/t2")
+    merge_queue.enqueue(data, "t1", "task/t1",
+                        commit_sha=_git(repo, "rev-parse", "task/t1").stdout.strip())
+    merge_queue.enqueue(data, "t2", "task/t2",
+                        commit_sha=_git(repo, "rev-parse", "task/t2").stdout.strip())
     assert merge_queue.merge_next(repo, data)["status"] == "merged"
     conflicted = merge_queue.merge_next(repo, data)
     assert conflicted and conflicted["status"] == "conflict"

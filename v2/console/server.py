@@ -1261,18 +1261,22 @@ class ConsoleApp:
         self._trace_job(job, "job." + state, "ok" if state == "ok" else ("error" if state in ("failed", "timeout") else "ok"),
                         state=state)
 
-    def _commit_job_changes(self, job: Mapping[str, Any]) -> bool:
-        """成功 job 的 worktree 若有改动 ⇒ 由 Task Kernel 提交到分支。"""
+    def _commit_job_changes(self, job: Mapping[str, Any]) -> str:
+        """成功 job 的 worktree 若有改动 ⇒ 提交到分支，返回签字用 commit SHA。
+
+        返回空串表示没有可合并提交；返回完整 SHA 表示该提交就是后续
+        MergeQueue 唯一允许合入的对象（不接受 branch 名）。
+        """
         job_id = str(job.get("job_id") or "")
         try:
             manager = worktrees_mod.WorktreeManager(Path(self.repo_root), Path(self.data_dir))
             workspace = manager.path_for("job_" + job_id)
         except Exception as exc:  # noqa: BLE001
             print(f"定位 worktree 失败（{job_id}）：{exc}")
-            return False
+            return ""
         if not workspace.is_dir():
             print(f"worktree 不存在，跳过提交（{job_id}）")
-            return False
+            return ""
         try:
             status = subprocess.run(
                 ["git", "-C", str(workspace), "status", "--porcelain"],
@@ -1280,17 +1284,17 @@ class ConsoleApp:
             )
             if status.returncode != 0:
                 print(f"读取 worktree 状态失败（{job_id}）：{status.stderr[:200]}")
-                return False
+                return ""
             if not status.stdout.strip():
                 print(f"job 没有文件改动，跳过合并（{job_id}）")
-                return False
+                return ""
             add = subprocess.run(
                 ["git", "-C", str(workspace), "add", "-A", "--", ".", ":(exclude).bandi"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, **spawn_mod.hidden_kwargs(),
             )
             if add.returncode != 0:
                 print(f"暂存改动失败（{job_id}）：{add.stderr[:200]}")
-                return False
+                return ""
             commit = subprocess.run(
                 ["git", "-C", str(workspace), "-c", "user.name=Bandi Task Kernel",
                  "-c", "user.email=task-kernel@bandi.local", "commit", "-m",
@@ -1299,11 +1303,18 @@ class ConsoleApp:
             )
             if commit.returncode != 0:
                 print(f"提交 worktree 失败（{job_id}）：{(commit.stderr or commit.stdout)[:300]}")
-                return False
-            return True
+                return ""
+            head = subprocess.run(
+                ["git", "-C", str(workspace), "rev-parse", "HEAD"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, **spawn_mod.hidden_kwargs(),
+            )
+            if head.returncode != 0:
+                print(f"读取提交 SHA 失败（{job_id}）：{head.stderr[:200]}")
+                return ""
+            return head.stdout.strip()
         except (OSError, subprocess.SubprocessError) as exc:
             print(f"提交 worktree 异常（{job_id}）：{exc}")
-            return False
+            return ""
 
     def _eval_job_artifacts(self, job: Mapping[str, Any]) -> None:
         """成功 job 的 artifact 做确定性 eval；只落 ledger，不改 job 结论。"""
@@ -1354,10 +1365,12 @@ class ConsoleApp:
         if str(job.get("status") or "") == jobs_mod.STATUS_OK:
             self._eval_job_artifacts(job)
         if str(job.get("status") or "") == jobs_mod.STATUS_OK and job.get("branch"):
-            if self._commit_job_changes(job):
+            commit_sha = self._commit_job_changes(job)
+            if commit_sha:
                 try:
                     merge_queue_mod.enqueue(
                         Path(self.data_dir), job_id, str(job.get("branch")),
+                        commit_sha=commit_sha,
                         target=str(job.get("merge_target") or "main"),
                     )
                 except Exception as exc:  # noqa: BLE001 - 入合并队列失败不改变 job 结论

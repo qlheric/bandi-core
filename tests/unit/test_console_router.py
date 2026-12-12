@@ -7,7 +7,7 @@
 | 1 | 路由表**正好 5 条**（`code` / `review` / `long` / `fast` / `default`） | 判据 1 |
 | 2 | 每条链路的**第一项**与任务卡一致 | 判据 1 / 2 |
 | 3 | `code` 链 = Opus 5.5 → Fable 5.2 → Kimi K3.1 Pro | 判据 1 |
-| 4 | `review` 链 = Opus 5.5 → GPT-6 Astra | 判据 1 |
+| 4 | `review` 链 = Codex CLI → Antigravity（跨家族） | 判据 1 |
 | 5 | `long` 链 = Kimi K3.1 Pro → Opus 5.5 | 判据 1 |
 | 6 | `fast` 链 = DeepSeek Flash → Fable 5.2 | 判据 1 / 2 |
 | 7 | `default` 链 = DeepSeek Flash（**只有一项** ⇒ 不回退） | 判据 1 |
@@ -36,6 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from v2.console import agent_adapters as agent_adapters_mod  # noqa: E402
 from v2.console import registry as registry_mod  # noqa: E402
 from v2.console import router as router_mod  # noqa: E402
 
@@ -76,11 +77,11 @@ def test_code_chain_starts_with_opus_and_has_three_steps() -> None:
     )
 
 
-def test_review_chain_is_opus_then_gpt_astra() -> None:
-    """判据 1：`review` = Opus 5.5 → GPT-6 Astra（交叉审查）。"""
+def test_review_chain_is_cross_family() -> None:
+    """判据 1：`review` 不得与 code 同源；v0.1 用 Codex → Antigravity。"""
     assert router_mod.chain_of("review") == (
-        "claude:claude-opus-5-5",
-        "claude:gpt-6-astra",
+        "agent:codex-cli",
+        "agent:antigravity",
     )
 
 
@@ -127,9 +128,15 @@ def test_every_chain_step_is_in_the_curated_whitelist() -> None:
     * 这条是**阴性对照**：删掉白名单里任一项 ⇒ 本用例变红。
     """
     allowed = registry_mod.list_available_models()
+    agent_ids = {item["id"] for item in agent_adapters_mod.list_adapters()}
     for route in router_mod.list_routes():
         for executor in route["chain"]:
             kind, _, model = str(executor).partition(":")
+            if kind == "agent":
+                assert model in agent_ids, (
+                    f"{route['kind']} 的 {executor}：Agent 适配器不存在"
+                )
+                continue
             assert kind in allowed, f"{route['kind']} 的 {executor}：执行器不在白名单里"
             assert model in allowed[kind], (
                 f"{route['kind']} 的 {executor}：模型不在精选白名单里"
@@ -206,7 +213,7 @@ def test_next_in_chain_is_empty_at_the_end_of_the_chain() -> None:
     """判据 3：链的**末项没有下一项** ⇒ 空串（**不越界**）。"""
     assert router_mod.next_in_chain("code", "kimi:moonshot-cn/kimi-k3.1-pro") == ""
     assert router_mod.next_in_chain("default", "deepseek:deepseek-flash") == ""
-    assert router_mod.next_in_chain("review", "claude:gpt-6-astra") == ""
+    assert router_mod.next_in_chain("review", "agent:antigravity") == ""
 
 
 def test_next_in_chain_is_empty_for_unknown_input() -> None:

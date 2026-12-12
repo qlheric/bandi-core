@@ -1,11 +1,22 @@
 from v2.console import policy
 
 
-def test_auto_accept_only_test_report_pass() -> None:
-    assert policy.should_auto_accept({"task_type": "test"}, {"verdict": "PASS"})
-    assert policy.should_auto_accept({"task_type": "report"}, {"verdict": "PASS"})
-    assert not policy.should_auto_accept({"task_type": "implement"}, {"verdict": "PASS"})
-    assert not policy.should_auto_accept({"task_type": "test"}, {"verdict": "FAIL"})
+def test_auto_accept_requires_explicit_opt_in() -> None:
+    # 客户交付默认关闭：未显式勾选 ⇒ 即使 test/report PASS 也不自动签。
+    assert not policy.should_auto_accept({"task_type": "test"}, {"verdict": "PASS"})
+    assert not policy.should_auto_accept({"task_type": "report"}, {"verdict": "PASS"})
+    assert policy.should_auto_accept(
+        {"task_type": "test", "auto_accept": True}, {"verdict": "PASS"}
+    )
+    assert policy.should_auto_accept(
+        {"task_type": "report", "auto_accept": True}, {"verdict": "PASS"}
+    )
+    assert not policy.should_auto_accept(
+        {"task_type": "implement", "auto_accept": True}, {"verdict": "PASS"}
+    )
+    assert not policy.should_auto_accept(
+        {"task_type": "test", "auto_accept": True}, {"verdict": "FAIL"}
+    )
 
 
 def test_high_risk_requires_approval() -> None:

@@ -9,7 +9,7 @@
 | kind | 链路（优先 → 回退） | 说明 |
 |---|---|---|
 | `code` | `claude:claude-opus-5-5` → `claude:claude-fable-5-2` → `kimi:moonshot-cn/kimi-k3.1-pro` | 重活 / 多文件 |
-| `review` | `claude:claude-opus-5-5` → `claude:gpt-6-astra` | 交叉审查 |
+| `review` | `agent:codex-cli` → `agent:antigravity` | 跨家族审查（Codex/Antigravity，不与 code 同源） |
 | `long` | `kimi:moonshot-cn/kimi-k3.1-pro` → `claude:claude-opus-5-5` | 1M 上下文 / 长文档 |
 | `fast` | `deepseek:deepseek-flash` → `claude:claude-fable-5-2` | 快问快答 / 摘要 |
 | `default` | `deepseek:deepseek-flash` | 未指定类型 |
@@ -122,10 +122,10 @@ ROUTES: tuple[dict[str, Any], ...] = (
     {
         "kind": KIND_REVIEW,
         "label": KIND_LABELS[KIND_REVIEW],
-        "note": "交叉审查",
+        "note": "跨家族审查（不与 code 同源）",
         "steps": (
-            ("claude:claude-opus-5-5", "Opus 5.5"),
-            ("claude:gpt-6-astra", "GPT-6 Astra"),
+            ("agent:codex-cli", "Codex CLI"),
+            ("agent:antigravity", "Antigravity"),
         ),
     },
     {

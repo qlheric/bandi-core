@@ -11,6 +11,8 @@
 | Agent | 实现 | readonly |
 |---|---|---|
 | Claude Code | 复用 `executors_adapters` 的只读适配器 | ✅ |
+| Codex CLI | `codex exec --sandbox read-only` | ✅ |
+| Antigravity | `agy --print --mode plan` | ✅（候选，待探针验收） |
 | Kimi Code | 复用只读 advisor 适配器 | ✅ |
 | Hermes | `hermes chat -q … -Q` | ❌（未证明只读） |
 | OpenCode | `opencode-cli run -m …` | ❌（未证明只读） |
@@ -59,7 +61,9 @@ _ADAPTERS: dict[str, AgentAdapter] = {
     "zcode": AgentAdapter("zcode", "ZCode", "node", True, "zcode", "GLM-5.3"),
     "zai": AgentAdapter("zai", "Z.AI GLM", "zai", True, "zai", "GLM-5.3", write_supported=False),
     "kimi-code": AgentAdapter("kimi-code", "Kimi Code", "kimi", True, "kimi", "moonshot-cn/kimi-k3.1-pro", False),
-    "codex-cli": AgentAdapter("codex-cli", "Codex CLI", "codex", True, "codex", "gpt-6-astra"),
+    "codex-cli": AgentAdapter("codex-cli", "Codex CLI", "codex", True, "codex", "gpt-6.2-astra"),
+    "antigravity": AgentAdapter("antigravity", "Antigravity", "agy", True, "agy",
+                                "gemini-4-neon-high", write_supported=False),
     "hermes": AgentAdapter("hermes", "Hermes", "hermes", False, "hermes"),
     "opencode": AgentAdapter("opencode", "OpenCode", "opencode", False, "opencode", "opencode/deepseek-v4.1-flash-free"),
     # 以下没有可用的非交互 CLI：明确 unsupported，不假装可派活。
@@ -161,6 +165,10 @@ def _command_for(adapter: AgentAdapter) -> str:
     if adapter.kind == "codex":
         # PATH 可能还指向升级前的旧版本目录；先重查桌面安装目录。
         fallback = _codex_fallback()
+        if fallback.is_file():
+            return str(fallback)
+    if adapter.kind == "agy":
+        fallback = Path.home() / ".antigravity-proxy" / "agy.cmd"
         if fallback.is_file():
             return str(fallback)
     found = shutil.which(adapter.command)
@@ -345,7 +353,12 @@ def _run_cli(
     elif adapter.kind == "opencode":
         argv = [*base, "run", "-m", model or adapter.default_model, prompt]
     elif adapter.kind == "codex":
-        profile, _, codex_model = str(model or "").partition("@")
+        # 兼容两种写法：
+        # - "profile@model"：旧语义，profile 走 --profile，model 走 -m
+        # - "model"：直接走 -m（gpt-6.2-astra 不是 profile，不能误当 --profile）
+        profile, sep, codex_model = str(model or "").partition("@")
+        if not sep:
+            profile, codex_model = "", str(model or "").strip()
         argv = [*base, "exec", "--skip-git-repo-check",
                 "--sandbox", "read-only" if readonly else "workspace-write"]
         if profile:
@@ -353,6 +366,13 @@ def _run_cli(
         if codex_model:
             argv += ["-m", codex_model]
         argv.append(prompt)
+    elif adapter.kind == "agy":
+        # Antigravity：print 模式；readonly 用 plan 模式（不落编辑）。
+        argv = [*base, "--print", prompt,
+                "--model", model or adapter.default_model,
+                "--effort", "high"]
+        if readonly:
+            argv += ["--mode", "plan"]
     elif adapter.kind == "minimax":
         argv = [*base, "text", "chat", "--model", model or adapter.default_model,
                 "--message", prompt, "--output", "json", "--non-interactive", "--no-color"]

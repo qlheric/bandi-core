@@ -60,13 +60,20 @@ def _write(data_dir: Path, items: list[dict[str, Any]]) -> None:
     os.replace(tmp, path)
 
 
-def enqueue(data_dir: Path, task_id: str, branch: str, *, target: str = "main",
-            now: float | None = None) -> dict[str, Any]:
-    """入队；同 task 已存在且未终态 ⇒ 返回已有项。"""
+def enqueue(data_dir: Path, task_id: str, branch: str, *, commit_sha: str = "",
+            target: str = "main", now: float | None = None) -> dict[str, Any]:
+    """入队；同 task 已存在且未终态 ⇒ 返回已有项。
+
+    ``commit_sha`` 是**签字时冻结的提交 SHA**，不是 branch 名。合并时只认
+    这个 SHA：即使签字后分支又前进，也只会合入签字覆盖的那一版。
+    """
     clean_task = str(task_id or "").strip()
     clean_branch = str(branch or "").strip()
+    clean_sha = str(commit_sha or "").strip()
     if not clean_task or not clean_branch:
         raise MergeError("task_id / branch 不能为空")
+    if not clean_sha:
+        raise MergeError("commit_sha 不能为空：合并必须绑定签字提交")
     items = _read(data_dir)
     for item in items:
         if item.get("task_id") == clean_task and item.get("status") in (STATUS_QUEUED, STATUS_MERGING):
@@ -74,6 +81,7 @@ def enqueue(data_dir: Path, task_id: str, branch: str, *, target: str = "main",
     entry = {
         "task_id": clean_task,
         "branch": clean_branch,
+        "commit_sha": clean_sha,
         "target": str(target or "main"),
         "status": STATUS_QUEUED,
         "requested_at": time.time() if now is None else float(now),
@@ -116,6 +124,25 @@ def merge_next(repo_root: Path, data_dir: Path) -> dict[str, Any] | None:
     entry = items[index]
     target = str(entry.get("target") or "main")
     branch = str(entry.get("branch") or "")
+    signed_sha = str(entry.get("commit_sha") or "").strip()
+    if not signed_sha:
+        entry["status"] = STATUS_FAILED
+        entry["error"] = "缺少 commit_sha：拒绝按 branch 名合并（防签后分支移动）"
+        _write(data_dir, items)
+        return entry
+    resolved = _git(repo, "rev-parse", "--verify", signed_sha + "^{commit}")
+    if resolved.returncode != 0:
+        entry["status"] = STATUS_FAILED
+        entry["error"] = f"签字 SHA 不存在：{signed_sha[:12]}"
+        _write(data_dir, items)
+        return entry
+    signed_sha = resolved.stdout.strip()
+    on_branch = _git(repo, "merge-base", "--is-ancestor", signed_sha, branch)
+    if on_branch.returncode != 0:
+        entry["status"] = STATUS_FAILED
+        entry["error"] = f"签字 SHA {signed_sha[:12]} 不在分支 {branch} 上"
+        _write(data_dir, items)
+        return entry
     entry["status"] = STATUS_MERGING
     _write(data_dir, items)
 
@@ -128,7 +155,10 @@ def merge_next(repo_root: Path, data_dir: Path) -> dict[str, Any] | None:
             _write(data_dir, items)
             return entry
 
-    merged = _git(repo, "merge", "--no-ff", branch, "-m", f"merge task {entry.get('task_id')}")
+    merged = _git(
+        repo, "merge", "--no-ff", signed_sha, "-m",
+        f"merge task {entry.get('task_id')} signed {signed_sha[:12]}",
+    )
     if merged.returncode != 0:
         _git(repo, "merge", "--abort")
         entry["status"] = STATUS_CONFLICT
@@ -137,6 +167,7 @@ def merge_next(repo_root: Path, data_dir: Path) -> dict[str, Any] | None:
         return entry
 
     entry["status"] = STATUS_MERGED
+    entry["merged_sha"] = signed_sha
     entry["merged_at"] = time.time()
     entry["error"] = ""
     _write(data_dir, items)
