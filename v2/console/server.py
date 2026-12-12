@@ -210,6 +210,7 @@ from v2.console import capabilities as capabilities_mod
 from v2.console import api_misc as api_misc_mod
 from v2.console import auth as auth_mod
 from v2.console import artifacts as artifacts_mod
+from v2.fde import api as fde_api_mod
 from v2.console import executors as executors_mod
 from v2.console import executors_adapters as adapters_mod
 from v2.console import jobs as jobs_mod, spawn as spawn_mod
@@ -242,6 +243,7 @@ _WRITE_LOG_MODULE = importlib.import_module("v2.console.audit")
 
 #: 仓根（本文件在 `<仓根>/v2/console/` 下 ⇒ 上两级）。
 REPO_ROOT = Path(__file__).resolve().parents[2]
+FDE_UI_DIST = REPO_ROOT / "fde-ui" / "dist"
 
 #: 页面文件（单文件，内联 CSS/JS）。
 INDEX_HTML = Path(__file__).resolve().parent / "index.html"
@@ -1484,6 +1486,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         parts = [part for part in parsed.path.split("/") if part != ""]
 
         try:
+            if parsed.path in ("/fde", "/fde/"):
+                self._serve_fde_ui()
+                return
+            if parsed.path.startswith("/fde/"):
+                self._serve_fde_ui(parsed.path[len("/fde/"):])
+                return
             if parts == []:
                 self._serve_index()
                 return
@@ -1734,6 +1742,32 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         self._send(200, body, "application/javascript; charset=utf-8", cache=True)
 
+    def _serve_fde_ui(self, relative: str = "") -> None:
+        """返回 FDE Workspace 构建产物（`/fde/`；只读静态）。"""
+        root = FDE_UI_DIST.resolve()
+        target = (root / (relative or "index.html")).resolve()
+        if root not in target.parents and target != root:
+            self._send_error(404, "not found")
+            return
+        if not target.is_file():
+            # SPA fallback：客户端路由全部回 index.html。
+            target = root / "index.html"
+        try:
+            body = target.read_bytes()
+        except OSError:
+            self._send_error(404, "FDE UI 未构建：先运行 fde-ui/npm run build")
+            return
+        suffix = target.suffix.lower()
+        content_type = {
+            ".html": "text/html; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".json": "application/json; charset=utf-8",
+        }.get(suffix, "application/octet-stream")
+        self._send(200, body, content_type, cache=suffix != ".html")
+
     def _serve_index(self) -> None:
         """返回页面（单文件 HTML）。"""
         path = Path(self.app.index_html)
@@ -1783,6 +1817,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         if parts == ["schedules"]:
             self._serve_schedules()
+            return
+        if parts == ["fde", "engagements"]:
+            self._serve_fde_engagements()
+            return
+        if len(parts) == 3 and parts[:2] == ["fde", "engagements"]:
+            self._serve_fde_engagement(urllib.parse.unquote(parts[2]))
             return
         if parts == ["agents"]:
             self._serve_agents()
@@ -2249,6 +2289,27 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._send_json(200, outcome)
 
     # ── Agent Hub（只读）──────────────────────────────────────────
+
+    def _serve_fde_engagements(self) -> None:
+        """`GET /api/fde/engagements` —— FDE 项目列表（只读）。"""
+        try:
+            items = fde_api_mod.list_engagements(Path(self.app.data_dir))
+        except (OSError, ValueError) as exc:
+            self._send_coded_error(500, "fde_read_error", str(exc))
+            return
+        self._send_json(200, {"items": items, "count": len(items)})
+
+    def _serve_fde_engagement(self, engagement_id: str) -> None:
+        """`GET /api/fde/engagements/{id}` —— 单项目五对象投影（只读）。"""
+        try:
+            payload = fde_api_mod.engagement_detail(Path(self.app.data_dir), engagement_id)
+        except KeyError:
+            self._send_coded_error(404, "not_found", f"没有这个 Engagement：{engagement_id}")
+            return
+        except (OSError, ValueError) as exc:
+            self._send_coded_error(500, "fde_read_error", str(exc))
+            return
+        self._send_json(200, payload)
 
     def _serve_agents(self) -> None:
         """`GET /api/agents` —— AgentCard 注册表（只读）。"""
