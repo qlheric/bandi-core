@@ -28,6 +28,8 @@
 !v2/**
 !tests/**
 !docs/**
+# FDE Workspace（React/Vite；node_modules/dist 由 fde-ui/.gitignore 排除）
+!fde-ui/**
 # Tauri 本地控制台壳（T16b；源码入库，构建产物/依赖不入库——见下方硬排除）
 !console/**
 
