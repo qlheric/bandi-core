@@ -61,7 +61,7 @@ _ADAPTERS: dict[str, AgentAdapter] = {
     "zcode": AgentAdapter("zcode", "ZCode", "node", True, "zcode", "GLM-5.3"),
     "zai": AgentAdapter("zai", "Z.AI GLM", "zai", True, "zai", "GLM-5.3", write_supported=False),
     "kimi-code": AgentAdapter("kimi-code", "Kimi Code", "kimi", True, "kimi", "moonshot-cn/kimi-k3.1-pro", False),
-    "codex-cli": AgentAdapter("codex-cli", "Codex CLI", "codex", True, "codex", "gpt-6.2-astra"),
+    "codex-cli": AgentAdapter("codex-cli", "Codex CLI", "codex", True, "codex", "gpt-6.3-astra"),
     "antigravity": AgentAdapter("antigravity", "Antigravity", "agy", True, "agy",
                                 "gemini-4-neon-high", write_supported=False),
     "hermes": AgentAdapter("hermes", "Hermes", "hermes", False, "hermes"),
@@ -355,7 +355,7 @@ def _run_cli(
     elif adapter.kind == "codex":
         # 兼容两种写法：
         # - "profile@model"：旧语义，profile 走 --profile，model 走 -m
-        # - "model"：直接走 -m（gpt-6.2-astra 不是 profile，不能误当 --profile）
+        # - "model"：直接走 -m（gpt-6.3-astra 不是 profile，不能误当 --profile）
         profile, sep, codex_model = str(model or "").partition("@")
         if not sep:
             profile, codex_model = "", str(model or "").strip()

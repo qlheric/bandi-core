@@ -83,7 +83,7 @@ def test_codex_args_readonly_and_write(monkeypatch, tmp_path: Path) -> None:
 
 
 def test_codex_bare_model_is_not_treated_as_profile(monkeypatch, tmp_path: Path) -> None:
-    """`gpt-6.2-astra` 是模型名，不是 Codex profile。"""
+    """`gpt-6.3-astra` 是模型名，不是 Codex profile。"""
     seen = []
     class Result:
         returncode = 0
@@ -94,11 +94,11 @@ def test_codex_bare_model_is_not_treated_as_profile(monkeypatch, tmp_path: Path)
         return Result()
     monkeypatch.setattr(agent_adapters, "_command_for", lambda adapter: "codex")
     monkeypatch.setattr(agent_adapters.subprocess, "run", fake_run)
-    agent_adapters.run_agent("codex-cli", "hello", model="gpt-6.2-astra",
+    agent_adapters.run_agent("codex-cli", "hello", model="gpt-6.3-astra",
                              cwd=tmp_path, readonly=True)
     call = seen[0]
     assert "--profile" not in call
-    assert "-m" in call and "gpt-6.2-astra" in call
+    assert "-m" in call and "gpt-6.3-astra" in call
 
 
 def test_codex_finds_new_version_dir_after_upgrade(monkeypatch, tmp_path: Path) -> None:
@@ -150,3 +150,4 @@ def test_cursor_args_plan(monkeypatch, tmp_path: Path) -> None:
     assert call[1:5] == ["-p", "--output-format", "text", "--trust"]
     assert "--mode" in call and "plan" in call
     assert "--model" in call and "sonnet-4-thinking" in call
+
