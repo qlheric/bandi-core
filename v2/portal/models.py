@@ -1,4 +1,4 @@
-"""Client Portal v0.1 认证内核：数据模型与异常（TASK-062）。
+"""Client Portal v0.1 认证内核：数据模型与异常（TASK-062；TASK-063 增 approval_role）。
 
 约定：
 - 所有时间字段为 UTC ISO8601 字符串（由 auth.py 统一生成）。
@@ -14,6 +14,9 @@ from typing import Any
 # 客户侧角色只有两种（D-052）：只评论 / 可批准
 ROLES: tuple[str, ...] = ("client_reviewer", "client_approver")
 
+# Go-Live 串行双签的审批身份（TASK-063）："" = 不参与 Go-Live 双签
+APPROVAL_ROLES: tuple[str, ...] = ("", "business", "risk")
+
 
 class PortalError(Exception):
     """门户内核统一异常基类；`code` 为机器可读错误码。"""
@@ -24,7 +27,8 @@ class PortalError(Exception):
 
 
 class InviteError(PortalError):
-    """邀请相关错误：not_found / invalid / expired / used / revoked / role_invalid / engagement_missing。"""
+    """邀请相关错误：not_found / invalid / expired / used / revoked / role_invalid /
+    engagement_missing / approval_role_invalid。"""
 
 
 class SessionError(PortalError):
@@ -50,6 +54,8 @@ class Invite:
     revoked_at: str = ""
     created_at: str = ""
     created_by: str = ""
+    # TASK-063：旧数据无该键 → 默认空（不参与 Go-Live 双签）
+    approval_role: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -74,6 +80,8 @@ class Session:
     absolute_expires_at: str
     idle_expires_at: str
     revoked_at: str = ""
+    # TASK-063：兑换时从 invite 继承；旧数据无该键 → 默认空
+    approval_role: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -102,6 +110,7 @@ class RedeemedSession:
 
 __all__ = [
     "ROLES",
+    "APPROVAL_ROLES",
     "PortalError",
     "InviteError",
     "SessionError",

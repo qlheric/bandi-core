@@ -23,6 +23,8 @@ DATA_LEVELS = ("L1", "L2", "L3")
 STAGES = ("draft", "discovery", "design", "build", "prove", "go_live", "operate")
 ARD_STATUSES = ("draft", "locked", "superseded")
 PACKET_STATUSES = ("draft", "ready", "signed")
+# 证据可见性（TASK-063 / D-066）：默认 internal；只有 client 才可能进入客户快照
+EVIDENCE_VISIBILITIES = ("internal", "client")
 
 
 def _now() -> str:
@@ -104,6 +106,8 @@ class Evidence:
     sha256: str = ""
     invalidated_by: str = ""
     created_at: str = field(default_factory=_now)
+    # 向后兼容：旧数据无该键时 load 走默认值 internal（store.load_evidence 用 **data 构造）
+    visibility: str = "internal"
 
     def __post_init__(self) -> None:
         _require(bool(self.evidence_id.strip()), "evidence_id 不能为空")
@@ -111,10 +115,16 @@ class Evidence:
         _require(bool(self.ac_ids), "Evidence 至少要关联 1 条 AC")
         _require(bool(self.kind.strip()), "kind 不能为空")
         _require(bool(self.ref.strip()), "ref 不能为空")
+        _require(self.visibility in EVIDENCE_VISIBILITIES, f"visibility 必须是 {EVIDENCE_VISIBILITIES}")
 
     @property
     def valid(self) -> bool:
         return not self.invalidated_by
+
+    @property
+    def client_visible(self) -> bool:
+        """客户可见 = 显式标记 client 且未作废。"""
+        return self.visibility == "client" and self.valid
 
     def as_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -149,6 +159,7 @@ __all__ = [
     "STAGES",
     "ARD_STATUSES",
     "PACKET_STATUSES",
+    "EVIDENCE_VISIBILITIES",
     "Engagement",
     "AcceptanceCriterion",
     "ARD",

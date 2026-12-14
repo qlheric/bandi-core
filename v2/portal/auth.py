@@ -27,6 +27,7 @@ from v2.fde import store as fde_store
 
 from . import store
 from .models import (
+    APPROVAL_ROLES,
     ROLES,
     Invite,
     InviteError,
@@ -164,12 +165,18 @@ def issue_invite(
     role: str,
     created_by: str,
     ttl_hours: float = INVITE_DEFAULT_TTL_HOURS,
+    approval_role: str = "",
     now: datetime | None = None,
 ) -> IssuedInvite:
-    """签发一次性邀请；同 engagement+email 的旧未用未撤销邀请先自动撤销。"""
+    """签发一次性邀请；同 engagement+email 的旧未用未撤销邀请先自动撤销。
+
+    approval_role（TASK-063，可选）："" / business / risk，兑换出的会话会继承它。
+    """
     ts = _now(now)
     if role not in ROLES:
         raise InviteError("role_invalid", f"role 必须是 {ROLES} 之一")
+    if approval_role not in APPROVAL_ROLES:
+        raise InviteError("approval_role_invalid", f"approval_role 必须是 {APPROVAL_ROLES} 之一")
     clean_email = str(email or "").strip().lower()
     if "@" not in clean_email or clean_email.startswith("@") or clean_email.endswith("@"):
         raise InviteError("invalid", "email 格式非法")
@@ -194,6 +201,7 @@ def issue_invite(
         expires_at=_iso(ts + timedelta(hours=float(ttl_hours))),
         created_at=_iso(ts),
         created_by=str(created_by or ""),
+        approval_role=approval_role,
     )
 
     with store.LOCK:
@@ -227,7 +235,11 @@ def issue_invite(
             actor_role="fde",
             object_type="invite",
             object_id=invite.invite_id,
-            detail={"email": clean_email, "role": role, "expires_at": invite.expires_at},
+            detail=(
+                {"email": clean_email, "role": role, "expires_at": invite.expires_at}
+                # 只在非空时追加，保持 TASK-062 既有审计形状不变
+                | ({"approval_role": approval_role} if approval_role else {})
+            ),
             now=ts,
         )
     return IssuedInvite(invite=invite, token=token)
@@ -257,6 +269,9 @@ def redeem_invite(
             raise InviteError("used", "邀请已使用")
         if ts >= _parse(invite.expires_at):
             raise InviteError("expired", "邀请已过期")
+        if invite.approval_role not in APPROVAL_ROLES:
+            # 磁盘数据被篡改成非法值：拒绝兑换且不标记已使用
+            raise InviteError("approval_role_invalid", "邀请的 approval_role 非法")
 
         # 先落“已使用”，再建会话：即使后续失败也不会让同一令牌被二次兑换（fail-closed）
         invite.used_at = _iso(ts)
@@ -278,6 +293,7 @@ def redeem_invite(
             last_seen_at=_iso(ts),
             absolute_expires_at=_iso(absolute),
             idle_expires_at=_iso(min(ts + SESSION_IDLE_DELTA, absolute)),
+            approval_role=invite.approval_role,  # TASK-063：继承邀请的审批身份
         )
         store.save_session(data_dir, session)
 

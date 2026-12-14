@@ -1,0 +1,528 @@
+"""Client Portal 封存快照 / AC 单签 / Go-Live 串行双签 / 邮箱 OTP 测试（TASK-063 判据 1/4/5/6）。
+
+注意：断言 raw OTP 不落盘时只比较“命中的文件路径列表”，避免失败回显把 code 打到输出里。
+"""
+from __future__ import annotations
+
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from v2.fde import models as fde_models  # noqa: E402
+from v2.fde import store as fde_store  # noqa: E402
+from v2.portal import approvals, auth, otp, snapshots  # noqa: E402
+from v2.portal.approvals import ApprovalError  # noqa: E402
+from v2.portal.models import InviteError  # noqa: E402
+from v2.portal.otp import OtpError  # noqa: E402
+from v2.portal.snapshots import SnapshotError, SnapshotStale  # noqa: E402
+
+NOW = datetime(2026, 12, 15, 1, 0, 0, tzinfo=timezone.utc)
+APPROVER = "client_approver"
+BIZ = "biz@client.com"
+RISK = "risk@client.com"
+
+
+# ---------------------------------------------------------------- 夹具 / 工具
+
+def _ard(version: int = 1, statement: str = "首屏 < 2s", status: str = "locked") -> fde_models.ARD:
+    return fde_models.ARD(
+        engagement_id="e1", version=version, problem="慢", scope="首页", non_goals=("后台",),
+        acceptance=(
+            fde_models.AcceptanceCriterion("AC-1", statement, "压测"),
+            fde_models.AcceptanceCriterion("AC-2", "无 P0", "回归"),
+        ),
+        status=status,
+    )
+
+
+def _ev(evidence_id: str, *, visibility: str = "client", invalidated_by: str = "",
+        sha: str = "a" * 64) -> fde_models.Evidence:
+    return fde_models.Evidence(
+        evidence_id=evidence_id, engagement_id="e1", ac_ids=("AC-1",), kind="report",
+        ref=f"reports/{evidence_id}.md", sha256=sha, invalidated_by=invalidated_by,
+        visibility=visibility,
+    )
+
+
+@pytest.fixture()
+def data_dir(tmp_path: Path) -> Path:
+    fde_store.save_engagement(tmp_path, fde_models.Engagement(
+        tenant_id="t1", engagement_id="e1", customer="客户A", title="试点", stage="prove",
+    ))
+    fde_store.save_ard(tmp_path, _ard())
+    fde_store.save_evidence(tmp_path, _ev("ev-client"))
+    fde_store.save_evidence(tmp_path, _ev("ev-internal", visibility="internal"))
+    fde_store.save_evidence(tmp_path, _ev("ev-void", invalidated_by="ev-client"))
+    fde_store.save_packet(tmp_path, fde_models.GoLivePacket(
+        engagement_id="e1", status="ready", evidence_ids=("ev-client", "ev-internal", "ev-void"),
+    ))
+    return tmp_path
+
+
+def _seal(data_dir: Path) -> str:
+    return snapshots.seal_snapshot(data_dir, "e1", now=NOW).sha256
+
+
+def _go_live(data_dir: Path, sha: str, *, email: str, step: str, decision: str = "approved",
+             comment: str = "", with_otp: bool = True, code: str | None = None,
+             now: datetime = NOW):
+    cid, raw = "", ""
+    if with_otp:
+        issued = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=email, now=now)
+        cid, raw = issued.challenge_id, (issued.code if code is None else code)
+    return approvals.approve_go_live(
+        data_dir, engagement_id="e1", actor_email=email, actor_role=APPROVER,
+        approval_role=step, snapshot_sha256=sha, decision=decision, comment=comment,
+        otp_challenge_id=cid, otp_code=raw, now=now,
+    )
+
+
+def _wrong(code: str) -> str:
+    """生成一个必然错误的 6 位码。"""
+    return f"{(int(code) + 1) % 10 ** 6:06d}"
+
+
+def _files_containing(root: Path, needle: str) -> list[str]:
+    raw = needle.encode("utf-8")
+    return [str(p) for p in root.rglob("*") if p.is_file() and raw in p.read_bytes()]
+
+
+def _actions(data_dir: Path) -> list[str]:
+    return [row["action"] for row in auth.read_audit(data_dir)]
+
+
+# ---------------------------------------------------------------- A. Evidence.visibility
+
+def test_evidence_visibility_default_and_validation() -> None:
+    ev = fde_models.Evidence(evidence_id="x", engagement_id="e1", ac_ids=("AC-1",), kind="k", ref="r")
+    assert ev.visibility == "internal"
+    assert ev.as_dict()["visibility"] == "internal"
+    with pytest.raises(ValueError):
+        fde_models.Evidence(evidence_id="x", engagement_id="e1", ac_ids=("AC-1",), kind="k",
+                            ref="r", visibility="public")
+
+
+def test_evidence_legacy_file_without_visibility_loads_as_internal(tmp_path: Path) -> None:
+    path = fde_store.engagement_dir(tmp_path, "e1") / "evidence" / "old.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"evidence_id": "old", "engagement_id": "e1", "ac_ids": ["AC-1"],
+                                "kind": "k", "ref": "r"}), encoding="utf-8")
+    assert fde_store.load_evidence(tmp_path, "e1", "old").visibility == "internal"
+
+
+# ---------------------------------------------------------------- B. approval_role
+
+def test_invite_approval_role_inherited_by_session(data_dir: Path) -> None:
+    issued = auth.issue_invite(data_dir, engagement_id="e1", email=BIZ, name="B", role=APPROVER,
+                               created_by="fde@corp.com", approval_role="business", now=NOW)
+    assert issued.invite.approval_role == "business"
+    red = auth.redeem_invite(data_dir, issued.token, now=NOW)
+    assert red.session.approval_role == "business"
+    assert auth.authenticate_session(data_dir, red.session_token, now=NOW).approval_role == "business"
+
+
+def test_invite_approval_role_default_and_invalid(data_dir: Path) -> None:
+    issued = auth.issue_invite(data_dir, engagement_id="e1", email=BIZ, name="B", role=APPROVER,
+                               created_by="fde@corp.com", now=NOW)
+    assert issued.invite.approval_role == ""
+    with pytest.raises(InviteError) as exc:
+        auth.issue_invite(data_dir, engagement_id="e1", email=BIZ, name="B", role=APPROVER,
+                          created_by="fde@corp.com", approval_role="ceo", now=NOW)
+    assert exc.value.code == "approval_role_invalid"
+
+
+def test_redeem_rejects_tampered_approval_role(data_dir: Path) -> None:
+    issued = auth.issue_invite(data_dir, engagement_id="e1", email=BIZ, name="B", role=APPROVER,
+                               created_by="fde@corp.com", now=NOW)
+    path = auth.store.invites_dir(data_dir) / f"{issued.invite.invite_id}.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["approval_role"] = "ceo"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(InviteError) as exc:
+        auth.redeem_invite(data_dir, issued.token, now=NOW)
+    assert exc.value.code == "approval_role_invalid"
+    assert json.loads(path.read_text(encoding="utf-8"))["used_at"] == ""  # 未被标记已使用
+
+
+def test_legacy_invite_without_approval_role_redeems(data_dir: Path) -> None:
+    issued = auth.issue_invite(data_dir, engagement_id="e1", email=BIZ, name="B", role=APPROVER,
+                               created_by="fde@corp.com", now=NOW)
+    path = auth.store.invites_dir(data_dir) / f"{issued.invite.invite_id}.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["approval_role"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert auth.redeem_invite(data_dir, issued.token, now=NOW).session.approval_role == ""
+
+
+# ---------------------------------------------------------------- C. 快照（判据 4）
+
+def test_snapshot_same_content_same_sha_and_idempotent_file(data_dir: Path) -> None:
+    a = snapshots.seal_snapshot(data_dir, "e1", now=NOW)
+    b = snapshots.seal_snapshot(data_dir, "e1", now=NOW + timedelta(hours=1))
+    assert a.sha256 == b.sha256 == a.snapshot_id
+    assert len(a.sha256) == 64
+    assert b.captured_at == a.captured_at  # 不覆盖已封存文件
+    files = list(snapshots.snapshots_dir(data_dir, "e1").glob("*.json"))
+    assert [p.name for p in files] == [f"{a.sha256}.json"]
+    assert snapshots.current_snapshot_sha(data_dir, "e1") == a.sha256
+
+
+def test_snapshot_sha_is_sha256_of_canonical_json(data_dir: Path) -> None:
+    import hashlib
+    snap = snapshots.seal_snapshot(data_dir, "e1", now=NOW)
+    expect = hashlib.sha256(snapshots.canonical_json(snap.payload).encode("utf-8")).hexdigest()
+    assert snap.sha256 == expect
+
+
+def test_snapshot_changes_when_ard_or_evidence_changes(data_dir: Path) -> None:
+    base = _seal(data_dir)
+    fde_store.save_ard(data_dir, _ard(version=2, statement="首屏 < 1s"))
+    after_ard = _seal(data_dir)
+    assert after_ard != base
+    fde_store.save_evidence(data_dir, _ev("ev-client2", sha="b" * 64))
+    after_ev = _seal(data_dir)
+    assert after_ev != after_ard
+    # 新增 internal 证据不影响客户快照
+    fde_store.save_evidence(data_dir, _ev("ev-internal2", visibility="internal"))
+    assert _seal(data_dir) == after_ev
+
+
+def test_snapshot_volatile_fields_do_not_affect_sha(data_dir: Path) -> None:
+    base = _seal(data_dir)
+    ev = _ev("ev-client")
+    fde_store.save_evidence(data_dir, fde_models.Evidence(**{**ev.as_dict(), "ac_ids": ("AC-1",),
+                                                            "created_at": "2030-01-01T00:00:00+00:00"}))
+    assert _seal(data_dir) == base
+
+
+def test_snapshot_payload_visibility_filters(data_dir: Path) -> None:
+    payload = snapshots.seal_snapshot(data_dir, "e1", now=NOW).payload
+    assert set(payload) == {"engagement", "ard", "acceptance", "evidence", "packet"}
+    assert set(payload["engagement"]) == {"tenant_id", "engagement_id", "customer", "title",
+                                          "stage", "data_level"}
+    assert [e["evidence_id"] for e in payload["evidence"]] == ["ev-client"]
+    assert payload["packet"]["evidence_ids"] == ["ev-client"]
+    assert payload["ard"]["version"] == 1 and payload["ard"]["status"] == "locked"
+    assert [ac["ac_id"] for ac in payload["acceptance"]] == ["AC-1", "AC-2"]
+    assert payload["evidence"][0]["sha256"] == "a" * 64
+    text = snapshots.canonical_json(payload)
+    assert "ev-internal" not in text and "ev-void" not in text
+    assert "created_at" not in text
+
+
+def test_snapshot_without_packet_is_null(tmp_path: Path) -> None:
+    fde_store.save_engagement(tmp_path, fde_models.Engagement(
+        tenant_id="t1", engagement_id="e1", customer="客户A", title="试点"))
+    payload = snapshots.build_snapshot_payload(tmp_path, "e1")
+    assert payload["packet"] is None and payload["ard"] is None and payload["evidence"] == []
+
+
+def test_load_snapshot_roundtrip_and_not_found(data_dir: Path) -> None:
+    snap = snapshots.seal_snapshot(data_dir, "e1", now=NOW)
+    loaded = snapshots.load_snapshot(data_dir, snap.sha256)
+    assert loaded == snap
+    with pytest.raises(SnapshotError) as exc:
+        snapshots.load_snapshot(data_dir, "0" * 64)
+    assert exc.value.code == "not_found"
+    with pytest.raises(SnapshotError):
+        snapshots.load_snapshot(data_dir, "../etc")
+
+
+def test_load_snapshot_detects_tamper(data_dir: Path) -> None:
+    snap = snapshots.seal_snapshot(data_dir, "e1", now=NOW)
+    path = snapshots.snapshots_dir(data_dir, "e1") / f"{snap.sha256}.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["payload"]["engagement"]["title"] = "篡改"
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(SnapshotError) as exc:
+        snapshots.load_snapshot(data_dir, snap.sha256)
+    assert exc.value.code == "corrupt"
+
+
+# ---------------------------------------------------------------- D. OTP
+
+def test_otp_success_then_used(data_dir: Path) -> None:
+    issued = otp.request_otp(data_dir, engagement_id="e1", email="  Biz@Client.COM ", now=NOW)
+    assert len(issued.code) == 6 and issued.code.isdigit()
+    assert issued.code not in repr(issued)
+    rec = otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code,
+                         email=BIZ, engagement_id="e1", now=NOW)
+    assert rec["email"] == BIZ and rec["consumed_at"] and rec["purpose"] == "go_live"
+    with pytest.raises(OtpError) as exc:
+        otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code, now=NOW)
+    assert exc.value.code == "used"
+
+
+def test_otp_expired(data_dir: Path) -> None:
+    issued = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW)
+    with pytest.raises(OtpError) as exc:
+        otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code,
+                       now=NOW + timedelta(minutes=10))
+    assert exc.value.code == "expired"
+
+
+def test_otp_locks_after_five_failures(data_dir: Path) -> None:
+    issued = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW)
+    for _ in range(5):
+        with pytest.raises(OtpError) as exc:
+            otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=_wrong(issued.code), now=NOW)
+        assert exc.value.code == "invalid_code"
+    with pytest.raises(OtpError) as exc:  # 即便正确也已锁定
+        otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code, now=NOW)
+    assert exc.value.code == "locked"
+    assert _actions(data_dir).count("otp_failed") == 5
+    assert "otp_verified" not in _actions(data_dir)
+
+
+def test_otp_mismatch_and_not_found(data_dir: Path) -> None:
+    issued = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW)
+    with pytest.raises(OtpError) as exc:
+        otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code,
+                       email=RISK, now=NOW)
+    assert exc.value.code == "mismatch"
+    with pytest.raises(OtpError) as exc:
+        otp.verify_otp(data_dir, challenge_id="otp_nope", code="000000", now=NOW)
+    assert exc.value.code == "not_found"
+    with pytest.raises(OtpError) as exc:
+        otp.verify_otp(data_dir, challenge_id="../../x", code="000000", now=NOW)
+    assert exc.value.code == "not_found"
+
+
+# ---------------------------------------------------------------- E1. AC 单签
+
+def test_approve_ac_and_idempotent(data_dir: Path) -> None:
+    sha = _seal(data_dir)
+    kw = dict(engagement_id="e1", ac_id="AC-1", actor_email="A@Client.com",
+              actor_role=APPROVER, snapshot_sha256=sha, now=NOW)
+    a = approvals.approve_ac(data_dir, **kw)
+    b = approvals.approve_ac(data_dir, **kw)
+    assert a == b and a.kind == "ac" and a.step == "ac" and a.email == "a@client.com"
+    assert len(approvals.list_approvals(data_dir, "e1", kind="ac")) == 1
+    assert _actions(data_dir).count("approval_recorded") == 1
+    row = [r for r in auth.read_audit(data_dir) if r["action"] == "approval_recorded"][0]
+    assert row["version"] == sha and row["object_type"] == "ac" and row["object_id"] == "AC-1"
+    assert row["actor_role"] == APPROVER and row["result"] == "approved"
+
+
+def test_approve_ac_guards(data_dir: Path) -> None:
+    sha = _seal(data_dir)
+    base = dict(engagement_id="e1", ac_id="AC-1", actor_email="a@client.com",
+                actor_role=APPROVER, snapshot_sha256=sha, now=NOW)
+    for patch, code in [({"actor_role": "client_reviewer"}, "forbidden"),
+                        ({"actor_email": " "}, "invalid"),
+                        ({"ac_id": "AC-404"}, "ac_not_found"),
+                        ({"decision": "maybe"}, "decision_invalid")]:
+        with pytest.raises(ApprovalError) as exc:
+            approvals.approve_ac(data_dir, **{**base, **patch})
+        assert exc.value.code == code
+    with pytest.raises(SnapshotStale):
+        approvals.approve_ac(data_dir, **{**base, "snapshot_sha256": "f" * 64})
+    assert approvals.list_approvals(data_dir, "e1") == []
+
+
+# ---------------------------------------------------------------- E2. Go-Live 双签（判据 5）
+
+def test_go_live_business_then_risk_approved(data_dir: Path) -> None:
+    sha = _seal(data_dir)
+    assert approvals.go_live_status(data_dir, engagement_id="e1", snapshot_sha256=sha)["state"] \
+        == "pending_business"
+    biz = _go_live(data_dir, sha, email=BIZ, step="business")
+    assert biz.otp_verified and biz.step == "business"
+    assert approvals.go_live_status(data_dir, engagement_id="e1", snapshot_sha256=sha)["state"] \
+        == "pending_risk"
+    _go_live(data_dir, sha, email=RISK, step="risk")
+    st = approvals.go_live_status(data_dir, engagement_id="e1", snapshot_sha256=sha)
+    assert st["state"] == "approved" and st["current"] is True
+    assert st["approved_emails"] == [BIZ, RISK]
+    assert st["business"]["email"] == BIZ and st["risk"]["email"] == RISK
+    # 双签完成后不能再投
+    with pytest.raises(ApprovalError) as exc:
+        _go_live(data_dir, sha, email="x@client.com", step="risk")
+    assert exc.value.code == "already_approved"
+
+
+def test_go_live_risk_first_is_wrong_step(data_dir: Path) -> None:
+    sha = _seal(data_dir)
+    with pytest.raises(ApprovalError) as exc:
+        _go_live(data_dir, sha, email=RISK, step="risk")
+    assert exc.value.code == "wrong_step"
+    _go_live(data_dir, sha, email=BIZ, step="business")
+    with pytest.raises(ApprovalError) as exc:  # business 已投，不能再投 business
+        _go_live(data_dir, sha, email="b2@client.com", step="business")
+    assert exc.value.code == "wrong_step"
+
+
+def test_go_live_same_email_cannot_take_both_steps(data_dir: Path) -> None:
+    sha = _seal(data_dir)
+    _go_live(data_dir, sha, email=BIZ, step="business")
+    with pytest.raises(ApprovalError) as exc:
+        _go_live(data_dir, sha, email=BIZ.upper(), step="risk")
+    assert exc.value.code == "same_email"
+    assert approvals.go_live_status(data_dir, engagement_id="e1", snapshot_sha256=sha)["state"] \
+        == "pending_risk"
+
+
+def test_go_live_without_or_wrong_otp_writes_nothing(data_dir: Path) -> None:
+    sha = _seal(data_dir)
+    with pytest.raises(OtpError):
+        _go_live(data_dir, sha, email=BIZ, step="business", with_otp=False)
+    issued = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW)
+    with pytest.raises(OtpError) as exc:
+        approvals.approve_go_live(
+            data_dir, engagement_id="e1", actor_email=BIZ, actor_role=APPROVER,
+            approval_role="business", snapshot_sha256=sha,
+            otp_challenge_id=issued.challenge_id, otp_code=_wrong(issued.code), now=NOW)
+    assert exc.value.code == "invalid_code"
+    # 别人的 OTP 也不行
+    other = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=RISK, now=NOW)
+    with pytest.raises(OtpError) as exc:
+        approvals.approve_go_live(
+            data_dir, engagement_id="e1", actor_email=BIZ, actor_role=APPROVER,
+            approval_role="business", snapshot_sha256=sha,
+            otp_challenge_id=other.challenge_id, otp_code=other.code, now=NOW)
+    assert exc.value.code == "mismatch"
+    assert approvals.list_approvals(data_dir, "e1") == []
+    assert "approval_recorded" not in _actions(data_dir)
+
+
+def test_go_live_otp_cannot_be_reused(data_dir: Path) -> None:
+    sha = _seal(data_dir)
+    issued = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW)
+    kw = dict(engagement_id="e1", actor_email=BIZ, actor_role=APPROVER, approval_role="business",
+              snapshot_sha256=sha, otp_challenge_id=issued.challenge_id, otp_code=issued.code, now=NOW)
+    approvals.approve_go_live(data_dir, **kw)
+    # 换个新快照 → 同一 OTP 再用必须失败
+    fde_store.save_evidence(data_dir, _ev("ev-new", sha="c" * 64))
+    new_sha = _seal(data_dir)
+    with pytest.raises(OtpError) as exc:
+        approvals.approve_go_live(data_dir, **{**kw, "snapshot_sha256": new_sha})
+    assert exc.value.code == "used"
+
+
+def test_go_live_rejected_terminates(data_dir: Path) -> None:
+    sha = _seal(data_dir)
+    with pytest.raises(ApprovalError) as exc:  # 拒绝必须写原因
+        _go_live(data_dir, sha, email=BIZ, step="business", decision="rejected", with_otp=False)
+    assert exc.value.code == "comment_required"
+    rec = _go_live(data_dir, sha, email=BIZ, step="business", decision="rejected",
+                   comment="风险未闭环", with_otp=False)
+    assert rec.decision == "rejected" and rec.otp_verified is False and rec.comment == "风险未闭环"
+    st = approvals.go_live_status(data_dir, engagement_id="e1", snapshot_sha256=sha)
+    assert st["state"] == "rejected" and st["approved_emails"] == []
+    for step in ("business", "risk"):
+        with pytest.raises(ApprovalError) as exc:
+            _go_live(data_dir, sha, email=RISK, step=step)
+        assert exc.value.code == "already_rejected"
+
+
+def test_go_live_old_snapshot_outdated_and_history_kept(data_dir: Path) -> None:
+    old = _seal(data_dir)
+    _go_live(data_dir, old, email=BIZ, step="business")
+    fde_store.save_ard(data_dir, _ard(version=2, statement="首屏 < 1s"))
+    new = _seal(data_dir)
+    assert new != old
+    st = approvals.go_live_status(data_dir, engagement_id="e1", snapshot_sha256=old)
+    assert st["state"] == "outdated" and st["current"] is False
+    assert st["business"]["email"] == BIZ  # 历史可见
+    # 旧快照不能继续投
+    with pytest.raises(SnapshotStale):
+        _go_live(data_dir, old, email=RISK, step="risk")
+    # 新快照从 business 重新开始；旧记录保留
+    assert approvals.go_live_status(data_dir, engagement_id="e1", snapshot_sha256=new)["state"] \
+        == "pending_business"
+    assert len(approvals.list_approvals(data_dir, "e1", kind="go_live")) == 1
+    # 显式传 current_sha256 也生效
+    assert approvals.go_live_status(data_dir, engagement_id="e1", snapshot_sha256=new,
+                                    current_sha256=old)["state"] == "outdated"
+
+
+def test_go_live_guards(data_dir: Path) -> None:
+    sha = _seal(data_dir)
+    base = dict(engagement_id="e1", actor_email=BIZ, actor_role=APPROVER, approval_role="business",
+                snapshot_sha256=sha, now=NOW)
+    for patch, code in [({"actor_role": "client_reviewer"}, "forbidden"),
+                        ({"approval_role": ""}, "approval_role_invalid"),
+                        ({"approval_role": "ceo"}, "approval_role_invalid"),
+                        ({"decision": "ok"}, "decision_invalid")]:
+        with pytest.raises(ApprovalError) as exc:
+            approvals.approve_go_live(data_dir, **{**base, **patch})
+        assert exc.value.code == code
+
+
+def test_approval_records_are_append_only_files(data_dir: Path) -> None:
+    sha = _seal(data_dir)
+    _go_live(data_dir, sha, email=BIZ, step="business")
+    _go_live(data_dir, sha, email=RISK, step="risk")
+    files = sorted(approvals.approvals_dir(data_dir, "e1").glob("*.json"))
+    assert len(files) == 2
+    steps = [json.loads(p.read_text(encoding="utf-8"))["step"] for p in files]
+    assert sorted(steps) == ["business", "risk"]
+
+
+# ---------------------------------------------------------------- E3. approved_emails 顺序稳定（TASK-064）
+
+@pytest.mark.parametrize("repeat", range(3))                       # 至少重复 3 次
+@pytest.mark.parametrize("risk_id_sorts_first", [True, False])     # 两种 approval_id 字典序都覆盖
+def test_go_live_approved_emails_follow_step_order(
+    data_dir: Path, monkeypatch, risk_id_sorts_first: bool, repeat: int,
+) -> None:
+    """同一时刻（created_at 相同）落盘时，排序只剩 approval_id 的随机后缀决定。
+    这里把 approval_id 固定成“risk 字典序更小 / 更大”两种情形，approved_emails 必须恒为 [BIZ, RISK]。"""
+    ids = iter(["apr_z_business", "apr_a_risk"] if risk_id_sorts_first
+               else ["apr_a_business", "apr_z_risk"])
+    monkeypatch.setattr(approvals, "_new_approval_id", lambda ts: next(ids))
+    sha = _seal(data_dir)
+    _go_live(data_dir, sha, email=BIZ, step="business")
+    _go_live(data_dir, sha, email=RISK, step="risk")
+    st = approvals.go_live_status(data_dir, engagement_id="e1", snapshot_sha256=sha)
+    assert st["state"] == "approved"
+    assert st["approved_emails"] == [BIZ, RISK]
+
+
+@pytest.mark.parametrize("repeat", range(3))
+def test_go_live_approved_emails_ignore_file_creation_order_and_dedupe(
+    data_dir: Path, repeat: int,
+) -> None:
+    """直接按“risk 先建文件、created_at 更早、id 更小”的反序落记录，并混入一条重复的 business 批准：
+    approved_emails 仍按 business → risk 输出，且邮箱唯一。"""
+    sha = _seal(data_dir)
+
+    def rec(approval_id: str, step: str, email: str, created_at: str) -> approvals.ApprovalRecord:
+        return approvals.ApprovalRecord(
+            approval_id=approval_id, engagement_id="e1", kind="go_live", subject_id="go_live",
+            snapshot_sha256=sha, step=step, email=email, role=APPROVER, decision="approved",
+            comment="", otp_verified=True, created_at=created_at,
+        )
+
+    approvals._save(data_dir, rec("apr_0_risk", "risk", RISK, "2026-12-15T00:00:00+00:00"))
+    approvals._save(data_dir, rec("apr_1_biz", "business", BIZ, "2026-12-15T00:00:01+00:00"))
+    approvals._save(data_dir, rec("apr_2_biz_dup", "business", BIZ, "2026-12-15T00:00:02+00:00"))
+    st = approvals.go_live_status(data_dir, engagement_id="e1", snapshot_sha256=sha)
+    assert st["approved_emails"] == [BIZ, RISK]
+
+
+# ---------------------------------------------------------------- 判据 6：OTP 不落盘
+
+def test_raw_otp_never_written_to_disk_or_audit(data_dir: Path, monkeypatch) -> None:
+    codes = iter(["918273", "564738"])
+    monkeypatch.setattr(otp, "_generate_code", lambda: next(codes))
+    sha = _seal(data_dir)
+    _go_live(data_dir, sha, email=BIZ, step="business")
+    _go_live(data_dir, sha, email=RISK, step="risk")
+    for raw in ("918273", "564738"):
+        assert _files_containing(data_dir, raw) == []
+    for row in auth.read_audit(data_dir):
+        assert "code" not in json.dumps(row["detail"])
+    for path in data_dir.rglob("otp/*.json"):
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        assert "code" not in rec and len(rec["code_hash"]) == 64
+    acts = _actions(data_dir)
+    assert acts.count("otp_issued") == 2 and acts.count("otp_verified") == 2
+    assert acts.count("approval_recorded") == 2
