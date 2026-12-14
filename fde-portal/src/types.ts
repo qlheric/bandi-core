@@ -1,0 +1,176 @@
+// Client Portal 前端类型：与 v2/portal/http_api.py 的客户可见投影一一对应（只读字段）。
+// 约定：后端 dataclass 的 tuple 在 JSON 中为数组；时间均为 UTC ISO 字符串。
+
+/** 客户侧两种角色（D-052）：只评论 / 可批准 */
+export type PortalRole = 'client_reviewer' | 'client_approver'
+
+/** session_view()：会话的客户可见字段（不含任何哈希） */
+export interface SessionView {
+  session_id: string
+  email: string
+  name: string
+  role: PortalRole | string
+  engagement_id: string
+  /** Go-Live 双签身份："" | "business" | "risk" */
+  approval_role: string
+}
+
+/** GET /api/portal/session */
+export interface SessionResponse {
+  authenticated: boolean
+  session: SessionView
+}
+
+/** POST /api/portal/auth/redeem 成功响应；csrf_token 只在此处返回一次 */
+export interface RedeemResponse {
+  ok: boolean
+  session: SessionView
+  csrf_token: string
+}
+
+/** snapshots.ENGAGEMENT_FIELDS */
+export interface EngagementInfo {
+  tenant_id: string | null
+  engagement_id: string | null
+  customer: string | null
+  title: string | null
+  stage: string | null
+  data_level: string | null
+}
+
+export interface AcceptanceCriterion {
+  ac_id: string
+  statement: string
+  verification: string
+  owner?: string
+}
+
+/** 最新 ARD（已去易变字段） */
+export interface Ard {
+  engagement_id: string
+  version: number
+  problem: string
+  scope: string
+  non_goals: string[]
+  acceptance: AcceptanceCriterion[]
+  assumptions?: Array<Record<string, unknown>>
+  status: string
+}
+
+/** 客户可见证据（后端只给 visibility=client 且未作废的） */
+export interface Evidence {
+  evidence_id: string
+  engagement_id?: string
+  ac_ids: string[]
+  kind: string
+  ref: string
+  sha256?: string
+  invalidated_by?: string
+  visibility?: string
+}
+
+export interface Packet {
+  engagement_id?: string
+  status: string
+  evidence_ids: string[]
+}
+
+/** _approval_view()：审批记录对客户的投影 */
+export interface ApprovalView {
+  approval_id: string
+  kind: string
+  subject_id: string
+  step: string
+  decision: string
+  approver: string
+  at: string
+}
+
+/** 单个 AC 的审批状态：pending / approved / rejected / outdated */
+export interface AcStatus {
+  state: string
+  current: boolean
+  latest: ApprovalView | null
+}
+
+/** Go-Live 串行双签视图 */
+export interface GoLiveView {
+  snapshot_sha256: string
+  current: boolean
+  /** pending_business / pending_risk / approved / rejected / outdated */
+  state: string
+  business: ApprovalView | null
+  risk: ApprovalView | null
+  approved_by: string[]
+}
+
+export interface CrApprovalEntry {
+  step: string
+  role?: string
+  approval_role?: string
+  decision: string
+  comment?: string
+  at?: string
+}
+
+export interface ChangeRequest {
+  cr_id: string
+  engagement_id: string
+  title: string
+  description: string
+  rationale: string
+  expected_date: string
+  affected_ac_ids: string[]
+  submitted_by_email: string
+  /** requested / pending_approval / approved / rejected */
+  status: string
+  risk_tier: string
+  impact_analysis: string
+  created_at: string
+  updated_at: string
+  approvals: CrApprovalEntry[]
+}
+
+/** 上传元数据（stored_name 已被后端去掉） */
+export interface PortalUpload {
+  upload_id: string
+  engagement_id: string
+  uploaded_by_email: string
+  original_filename: string
+  byte_size: number
+  extension: string
+  content_type: string
+  /** received / scanning / clean / rejected / failed */
+  status: string
+  scanner_detail: string
+  sha256: string
+  created_at: string
+  updated_at: string
+}
+
+/** GET /api/portal/engagement：engagement_view() */
+export interface EngagementView {
+  engagement: EngagementInfo | null
+  ard: Ard | null
+  acceptance: AcceptanceCriterion[]
+  evidence: Evidence[]
+  packet: Packet | null
+  approvals: {
+    ac_statuses: Record<string, AcStatus>
+    go_live: GoLiveView
+  }
+  change_requests: ChangeRequest[]
+  uploads: PortalUpload[]
+}
+
+export interface CrDraft {
+  title: string
+  description: string
+  rationale: string
+  expected_date: string
+  affected_ac_ids: string[]
+}
+
+export type Decision = 'approved' | 'rejected'
+
+export type PageKey = 'overview' | 'requirements' | 'evidence' | 'requests'

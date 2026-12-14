@@ -1,0 +1,227 @@
+"""Client Portal 静态入口测试（TASK-068）：`/portal/` 由 fde-portal/dist 提供，且绝不越出 dist。
+
+不依赖构建产物入库：用临时目录伪造 dist，直接调用 http_api.serve_static（假 handler，不起服务器）；
+另对 fde-portal/src 源码做静态扫描（无外链、无 localStorage / console 输出、只走 /api/portal）。
+
+运行：
+    .venv/Scripts/python.exe -m pytest tests/unit/test_portal_static.py -q
+"""
+from __future__ import annotations
+
+import io
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from v2.portal import http_api  # noqa: E402
+
+PORTAL_SRC = REPO_ROOT / "fde-portal" / "src"
+
+
+# ---------------------------------------------------------------- 假 handler
+
+class FakeHandler:
+    """只实现 serve_static 用到的 BaseHTTPRequestHandler 接口，把响应收集到内存。"""
+
+    def __init__(self) -> None:
+        self.status: int | None = None
+        self.headers_out: list[tuple[str, str]] = []
+        self.wfile = io.BytesIO()
+        self.close_connection = False
+
+    def send_response(self, status: int) -> None:
+        self.status = status
+
+    def send_header(self, name: str, value: str) -> None:
+        self.headers_out.append((name, value))
+
+    def end_headers(self) -> None:
+        pass
+
+    def header(self, name: str) -> str:
+        for k, v in self.headers_out:
+            if k.lower() == name.lower():
+                return v
+        return ""
+
+    @property
+    def body(self) -> bytes:
+        return self.wfile.getvalue()
+
+
+def serve(path: str) -> FakeHandler:
+    h = FakeHandler()
+    http_api.serve_static(h, path)
+    return h
+
+
+# ---------------------------------------------------------------- 夹具
+
+@pytest.fixture()
+def dist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """伪造一个构建产物目录，并在其外放“内部文件”作诱饵。"""
+    root = tmp_path / "fde-portal" / "dist"
+    (root / "assets").mkdir(parents=True)
+    (root / "index.html").write_text(
+        '<!doctype html><html><head><script type="module" src="/portal/assets/app.js"></script>'
+        "</head><body>portal-index</body></html>", encoding="utf-8")
+    (root / "assets" / "app.js").write_text("export const x = 1", encoding="utf-8")
+    (root / "assets" / "app.css").write_text("body{}", encoding="utf-8")
+    (root / ".env").write_text("SECRET=1", encoding="utf-8")
+    (tmp_path / "fde-portal" / "secret.txt").write_text("TOPSECRET", encoding="utf-8")
+    (tmp_path / "internal.json").write_text('{"token":"INTERNALTOKEN"}', encoding="utf-8")
+    monkeypatch.setattr(http_api, "PORTAL_DIST", root)
+    return root
+
+
+# ---------------------------------------------------------------- 路由分流
+
+def test_route_matchers() -> None:
+    assert http_api.is_portal_static("/portal")
+    assert http_api.is_portal_static("/portal/")
+    assert http_api.is_portal_static("/portal/assets/app.js")
+    assert not http_api.is_portal_static("/portalx")
+    assert not http_api.is_portal_static("/fde/")
+    assert not http_api.is_portal_static("/api/portal/session")
+    assert http_api.is_portal_api("/api/portal/session")
+    assert not http_api.is_portal_api("/api/portalx")
+
+
+def test_default_dist_points_to_fde_portal() -> None:
+    assert http_api.PORTAL_DIST == REPO_ROOT / "fde-portal" / "dist"
+
+
+# ---------------------------------------------------------------- 正常提供
+
+def test_index_served_for_root(dist: Path) -> None:
+    for path in ("/portal", "/portal/"):
+        h = serve(path)
+        assert h.status == 200, path
+        assert b"portal-index" in h.body
+        assert h.header("Content-Type").startswith("text/html")
+        assert "no-store" in h.header("Cache-Control")      # index 不缓存，便于发版
+        assert h.header("X-Content-Type-Options") == "nosniff"
+
+
+def test_assets_served_with_type_and_cache(dist: Path) -> None:
+    h = serve("/portal/assets/app.js")
+    assert h.status == 200 and h.body == b"export const x = 1"
+    assert h.header("Content-Type").startswith("text/javascript")
+    assert "max-age" in h.header("Cache-Control")
+    h = serve("/portal/assets/app.css")
+    assert h.status == 200 and h.header("Content-Type").startswith("text/css")
+
+
+def test_spa_fallback_to_index(dist: Path) -> None:
+    for path in ("/portal/requirements", "/portal/review/AC-1", "/portal/assets/missing.js"):
+        h = serve(path)
+        assert h.status == 200, path
+        assert b"portal-index" in h.body, path
+
+
+def test_missing_dist_returns_404_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(http_api, "PORTAL_DIST", tmp_path / "no-dist")
+    h = serve("/portal/")
+    assert h.status == 404
+    assert "npm run build" in h.body.decode("utf-8")
+
+
+def test_dist_without_index_is_404(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "dist"
+    (root / "assets").mkdir(parents=True)
+    (root / "assets" / "app.js").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(http_api, "PORTAL_DIST", root)
+    assert serve("/portal/assets/app.js").status == 404
+
+
+# ---------------------------------------------------------------- 越界防护
+
+@pytest.mark.parametrize("bad", [
+    "/portal/../secret.txt",
+    "/portal/assets/../../secret.txt",
+    "/portal/../../internal.json",
+    "/portal/.env",
+    "/portal/assets/.env",
+    "/portal/..\\secret.txt",
+    "/portal/..%5c..%5csecret.txt",
+    "/portal/C:/Windows/win.ini",
+    "/portal/c:secret.txt",
+])
+def test_traversal_rejected(dist: Path, bad: str) -> None:
+    h = serve(bad)
+    assert h.status == 404, bad
+    assert b"TOPSECRET" not in h.body and b"SECRET=1" not in h.body and b"INTERNALTOKEN" not in h.body
+
+
+def test_only_reads_inside_dist(dist: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """对一批正常 + 恶意路径，serve_static 实际读取的文件全部位于 dist 内。"""
+    real_read = Path.read_bytes
+    seen: list[Path] = []
+
+    def spy(self: Path) -> bytes:
+        seen.append(self.resolve())
+        return real_read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", spy)
+    for path in ("/portal/", "/portal/assets/app.js", "/portal/x/y", "/portal/../secret.txt",
+                 "/portal/assets/../../secret.txt", "/portal/.env", "/portal/..%2f..%2finternal.json"):
+        serve(path)
+    root = dist.resolve()
+    assert seen, "至少应读取 index.html"
+    for p in seen:
+        assert p == root or root in p.parents, p
+        assert not p.name.startswith(".")
+
+
+# ---------------------------------------------------------------- 前端源码静态扫描
+
+def _strip_comments(text: str) -> str:
+    """去掉 /* */ 块注释与行首/空白后的 // 行注释（注释里写“禁止 xxx”不算使用）。"""
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return re.sub(r"(^|\s)//[^\n]*", r"\1", text)
+
+
+def _sources() -> dict[str, str]:
+    files = {p.name: p.read_text(encoding="utf-8") for p in PORTAL_SRC.glob("*") if p.is_file()}
+    if not files:
+        pytest.skip("fde-portal/src 不存在")
+    return files
+
+
+def test_frontend_has_no_external_urls_or_leaky_storage() -> None:
+    for name, raw in _sources().items():
+        assert not re.search(r"https?://", raw), f"{name} 含外链 URL"     # 原文（含注释）也不许有
+        code = _strip_comments(raw)
+        assert "localStorage" not in code, f"{name} 使用了 localStorage"
+        assert not re.search(r"console\.(log|info|debug|warn|error)", code), f"{name} 写 console"
+        assert "@import" not in code, f"{name} 引入外部样式"
+    index = (REPO_ROOT / "fde-portal" / "index.html").read_text(encoding="utf-8")
+    assert not re.search(r"https?://", index)
+
+
+def test_frontend_uses_portal_api_only() -> None:
+    src = _sources()
+    api = src["api.ts"]
+    assert "const API_BASE = '/api/portal'" in api
+    all_code = "".join(_strip_comments(t) for t in src.values())
+    assert "X-Console-Token" not in all_code          # 不碰内部 token
+    for path in ("/auth/redeem", "/session", "/engagement", "/approvals/ac", "/change-requests",
+                 "/decide", "/uploads", "/auth/logout"):
+        assert path in api, path
+    assert "credentials: 'same-origin'" in api
+    assert "X-Portal-CSRF" in api and "sessionStorage" in api and "'portal_csrf'" in api
+
+
+def test_frontend_four_pages_present() -> None:
+    app = _sources()["App.tsx"]
+    for label in ("Overview", "Requirements", "Evidence", "Requests & Approvals"):
+        assert label in app, label
+    assert "邀请链接无效/已过期，请联系 FDE 重发" in app
+    assert "OTP 通道未配置" in app
+    assert "replaceState" in app       # token 兑换后从地址栏移除
