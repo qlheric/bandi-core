@@ -220,6 +220,7 @@ from v2.console import leases as leases_mod
 from v2.console import merge_queue as merge_queue_mod
 from v2.console import metrics as metrics_mod
 from v2.knowledge import superbrain as superbrain_mod
+from v2.portal import http_api as portal_http_mod  # TASK-067：客户门户独立命名空间
 from v2.console import agent_contract as orchestrator_contract
 from v2.console import model_catalog as model_catalog_mod
 from v2.console import orchestrator as orchestrator_mod
@@ -1486,6 +1487,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         parts = [part for part in parsed.path.split("/") if part != ""]
 
         try:
+            if portal_http_mod.is_portal_api(parsed.path):
+                portal_http_mod.handle_get(self)
+                return
+            if portal_http_mod.is_portal_static(parsed.path):
+                portal_http_mod.serve_static(self, parsed.path)
+                return
             if parsed.path in ("/fde", "/fde/"):
                 self._serve_fde_ui()
                 return
@@ -1561,6 +1568,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         """
         parsed = urllib.parse.urlsplit(self.path)
         parts = [part for part in parsed.path.split("/") if part != ""]
+        if portal_http_mod.is_portal_api(parsed.path):
+            portal_http_mod.handle_write(self, method)
+            return
         body = self._read_body()
 
         try:
@@ -3952,7 +3962,6 @@ def serve(
         print("\n控制台停了。")
     finally:
         server.server_close()
-
 
 
 
