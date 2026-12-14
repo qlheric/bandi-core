@@ -6,11 +6,11 @@
 | 日期 | 2026-12-15 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-15 脑验收：118 passed） |
 | **_Boundary:**（只许动） | 新增 `v2/portal/change_requests.py`、`tests/unit/test_portal_change_requests.py`、`.handoff/outbox/RESULT-065.md`；不改其它文件 |
 | **_Capability:**（只许用） | 读文件、写 Boundary 文件、跑本地 pytest；不得 commit/push、不得联网、不得调其它 agent |
 | **_Depends:_**（依赖） | TASK-062/063/064 已验收（`210abfb`） |
-| **_Commit:_**（对应提交） | 脑验收后填 |
+| **_Commit:_**（对应提交） | fb1c6dd |
 
 ## 1. 目标（一句话）
 在 `v2/portal/change_requests.py` 实现客户 CR 的**提交 → FDE 影响评估 → 风险分档批准**状态机；不做上传、HTTP/API、前端、SMTP。
@@ -90,3 +90,4 @@ def list_change_requests(data_dir: Path, engagement_id: str, status: str | None 
 
 ## 6. 回执
 写 `.handoff/outbox/RESULT-065.md`：目标/边界核对/每条验收真实输出/已知问题/回滚；不写未跑验证。
+
