@@ -6,11 +6,11 @@
 | 日期 | 2026-12-15 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 已打回（2026-12-15 脑验收：`test_go_live_business_then_risk_approved` 因 approved_emails 目录顺序不稳定而失败；见 TASK-064） |
+| 状态 | 已完成（2026-12-15 脑验收：TASK-064 修复后 76 passed；提交 b83a5b5） |
 | **_Boundary:**（只许动） | 改 `v2/fde/models.py`、`v2/portal/models.py`、`v2/portal/auth.py`；新增 `v2/portal/snapshots.py`、`v2/portal/approvals.py`、`v2/portal/otp.py`、`tests/unit/test_portal_approvals.py`、`.handoff/outbox/RESULT-063.md`；不改其它文件 |
 | **_Capability:**（只许用） | 读写 Boundary 文件、跑本地 pytest；不得 commit/push、不得联网、不得调其它 agent |
 | **_Depends:_**（依赖） | TASK-062 已验收（`e5ea6d0` / `fbfc21c`） |
-| **_Commit:_**（对应提交） | 脑验收后填 |
+| **_Commit:_**（对应提交） | b83a5b5 |
 
 ## 1. 目标（一句话）
 实现客户门户的**封存快照、AC 单签、Go-Live 串行双签、邮箱 OTP**核心服务；本单不做 CR、上传、HTTP 路由、SMTP 发送、前端。
@@ -150,3 +150,4 @@ def list_approvals(data_dir, engagement_id: str, kind: str | None = None, subjec
 - 现有 `v2/portal/auth.py` 已有 `append_audit`/`read_audit`/哈希/UTC 工具，优先复用；先读再改。
 - 机器上 `cc 10` = 词元 Claude 20x 专线 Opus 5.5；本单由它执行。
 - 回执必须贴真实命令输出；不要声称未跑的验证。
+

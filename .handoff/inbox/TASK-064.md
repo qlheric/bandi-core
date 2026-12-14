@@ -6,11 +6,11 @@
 | 日期 | 2026-12-15 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-15 脑验收：76 passed；approved_emails 顺序稳定） |
 | **_Boundary:**（只许动） | 改 `v2/portal/approvals.py`、`tests/unit/test_portal_approvals.py`；新增 `.handoff/outbox/RESULT-064.md`；不改其它文件 |
 | **_Capability:**（只许用） | 读文件、改 Boundary 文件、跑本地 pytest；不得 commit/push、不得联网、不得调其它 agent |
 | **_Depends:_**（依赖） | TASK-063（未验收；当前工作区改动） |
-| **_Commit:_**（对应提交） | 脑验收后填 |
+| **_Commit:_**（对应提交） | b83a5b5 |
 
 ## 1. 目标（一句话）
 `approvals.go_live_status(...)` 返回的 `approved_emails` 必须稳定按 **business → risk** 的步骤顺序，不受 `approvals/` 目录遍历或文件创建顺序影响；修复 TASK-063 亲跑发现的 flaky failure。
@@ -43,3 +43,4 @@ Set-Location 'G:\Agentwork_v2'
 
 ## 7. 回执
 写 `.handoff/outbox/RESULT-064.md`：复现失败输出、修复 diff 摘要、三条验收真实输出、边界核对、回滚。
+
