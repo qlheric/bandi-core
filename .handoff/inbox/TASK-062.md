@@ -6,11 +6,11 @@
 | 日期 | 2026-12-15 |
 | 执行（手） | Claude Code（subagent_claude_code） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-15 脑验收：认证单测 31 passed；回归 148 passed） |
 | **_Boundary:**（只许动） | 新增 `v2/portal/__init__.py`、`v2/portal/models.py`、`v2/portal/store.py`、`v2/portal/auth.py`、`tests/unit/test_portal_auth.py`、`.handoff/outbox/RESULT-062.md`；不改其它文件 |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、跑本地 pytest；不得 commit/push、不得联网、不得调其它 agent |
 | **_Depends:_**（依赖） | 无（基线 `5527413`；FDE 五对象 `v2/fde/` 已有） |
-| **_Commit:_**（对应提交） | 脑验收后填 |
+| **_Commit:_**（对应提交） | e5ea6d0 |
 
 ## 1. 目标（一句话）
 在 `v2/portal/` 实现 Client Portal 的**邀请/会话/审计内核**：一次性邀请令牌、服务端哈希、兑换为独立会话、8h/30m 到期、撤销、append-only 审计；本单不做批准、CR、上传、HTTP 路由或前端。
@@ -106,3 +106,4 @@ def read_audit(data_dir: Path) -> list[dict]
 - 现有 FDE 存储风格：`v2/fde/store.py`（原子写、JSON 文件为真相）。可复用其思路，但不要修改它。
 - 不要声称完成了未运行的验证；回执必须贴命令与真实输出/关键断言。
 - 完成后写 `.handoff/outbox/RESULT-062.md`（目标/范围与边界/验收结果/已知问题/回滚）。
+
