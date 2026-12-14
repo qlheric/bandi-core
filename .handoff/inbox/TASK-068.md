@@ -6,11 +6,11 @@
 | 日期 | 2026-12-15 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-16 脑验收：静态+HTTP 43 passed；前端构建成功） |
 | **_Boundary:**（只许动） | 新增 `fde-portal/package.json`、`fde-portal/index.html`、`fde-portal/tsconfig.json`、`fde-portal/vite.config.ts`、`fde-portal/src/main.tsx`、`fde-portal/src/App.tsx`、`fde-portal/src/styles.css`、`fde-portal/src/types.ts`、`fde-portal/src/api.ts`、`fde-portal/README.md`、`fde-portal/.gitignore`、`tests/unit/test_portal_static.py`、`.handoff/outbox/RESULT-068.md`；不改其它文件 |
 | **_Capability:**（只许用） | 读文件、写 Boundary 文件、`npm install`/`npm run build` 在 `fde-portal/`、本地 pytest；不得 commit/push、不得联网、不得调其它 agent（npm 依赖安装可用本机缓存/registry） |
 | **_Depends:_**（依赖） | TASK-067 已验收（`d4518b6`） |
-| **_Commit:_**（对应提交） | 脑验收后填 |
+| **_Commit:_**（对应提交） | 9e305a7 |
 
 ## 1. 目标
 新增独立客户前端 `fde-portal/`，构建到 `fde-portal/dist`，由 Bandi `/portal/` 静态入口提供；四页 **Overview / Requirements / Evidence / Requests & Approvals**，视觉沿金属/黑客/青色数据光，只走客户 API。
@@ -63,3 +63,4 @@
 
 ## 6. 回执
 `RESULT-068.md`：改动/构建输出/测试真实输出/已知未做项（如通知、comments）/回滚。
+
