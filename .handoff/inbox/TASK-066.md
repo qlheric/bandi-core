@@ -6,11 +6,11 @@
 | 日期 | 2026-12-15 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-15 脑验收：218 passed） |
 | **_Boundary:**（只许动） | 新增 `v2/portal/uploads.py`、`tests/unit/test_portal_uploads.py`、`.handoff/outbox/RESULT-066.md`；不改其它文件 |
 | **_Capability:**（只许用） | 读文件、写 Boundary 文件、跑本地 pytest；不得 commit/push、不得联网、不得调其它 agent |
 | **_Depends:_**（依赖） | TASK-065 已验收（`0454fb8`） |
-| **_Commit:_**（对应提交） | 脑验收后填 |
+| **_Commit:_**（对应提交） | afcfdd9 |
 
 ## 1. 目标（一句话）
 实现客户上传的隔离存储与扫描状态：白名单/限额/随机文件名/未 clean 不可读；不写 HTTP、前端、SMTP。
@@ -86,3 +86,4 @@ def list_uploads(data_dir: Path, engagement_id: str, status: str | None = None) 
 
 ## 6. 回执
 `.handoff/outbox/RESULT-066.md`：边界/真实命令输出/已知问题/回滚；不得写未跑验证。
+
