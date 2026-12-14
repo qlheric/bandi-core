@@ -6,11 +6,11 @@
 | 日期 | 2026-12-15 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-15 脑验收：Portal HTTP 23 passed；回归 360 passed） |
 | **_Boundary:**（只许动） | 新增 `v2/portal/http_api.py`、`tests/unit/test_portal_http.py`、`.handoff/outbox/RESULT-067.md`；改 `v2/console/server.py`（仅接入 `/api/portal/*` 与 `/portal/` 路由） |
 | **_Capability:**（只许用） | 读文件、写 Boundary 文件、跑本地 pytest；不得 commit/push、不得联网、不得调其它 agent |
 | **_Depends:_**（依赖） | TASK-062~066 已验收（`02751a3`） |
-| **_Commit:_**（对应提交） | 脑验收后填 |
+| **_Commit:_**（对应提交） | 03b372c |
 
 ## 1. 目标
 把 Portal 内核接成 HTTP：独立 `/api/portal/*` 命名空间、独立 Cookie/CSRF、独立 `/portal/` 静态入口；客户请求永不经过内部 token。
@@ -72,3 +72,4 @@
 
 ## 6. 回执
 写 `RESULT-067.md`：边界/真实输出/已知问题/回滚；不写 raw token/OTP。
+
