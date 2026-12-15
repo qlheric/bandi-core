@@ -95,6 +95,7 @@ export interface AcStatus {
 
 /** Go-Live 串行双签视图 */
 export interface GoLiveView {
+  /** 当前正在展示的批准所属快照（可能是旧历史快照）；提交时**不要**用它，用顶层 snapshot_sha256 */
   snapshot_sha256: string
   current: boolean
   /** pending_business / pending_risk / approved / rejected / outdated */
@@ -150,6 +151,8 @@ export interface PortalUpload {
 
 /** GET /api/portal/engagement：engagement_view() */
 export interface EngagementView {
+  /** 客户当前审阅的内容版本（64 位小写 hex）；所有批准 / OTP 请求必须原样回传（TASK-069） */
+  snapshot_sha256: string
   engagement: EngagementInfo | null
   ard: Ard | null
   acceptance: AcceptanceCriterion[]

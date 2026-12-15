@@ -355,8 +355,19 @@ def _ac_statuses(data_dir: Path, engagement_id: str, current_sha: str,
 
 def _go_live_view(data_dir: Path, engagement_id: str, current_sha: str,
                   names: Mapping[str, str]) -> dict[str, Any]:
+    """Go-Live 视图（TASK-069 修“永不 outdated”）：
+    - 当前 SHA 有 Go-Live 记录 → 展示当前；
+    - 当前没有、但历史上有 → 取最近一条历史记录（list_approvals 的 (created_at, approval_id) 末条）所属快照，
+      按 outdated 展示其 business/risk；
+    - 连历史都没有 → 当前 SHA 的 pending_business。
+    返回里的 snapshot_sha256 是“正在展示的批准所属快照”，不一定是当前客户版本（顶层 snapshot_sha256 才是）。
+    """
+    history = portal_approvals.list_approvals(data_dir, engagement_id, kind="go_live", subject_id="go_live")
+    shown_sha = current_sha
+    if history and not any(r.snapshot_sha256 == current_sha for r in history):
+        shown_sha = history[-1].snapshot_sha256
     raw = portal_approvals.go_live_status(
-        data_dir, engagement_id=engagement_id, snapshot_sha256=current_sha, current_sha256=current_sha,
+        data_dir, engagement_id=engagement_id, snapshot_sha256=shown_sha, current_sha256=current_sha,
     )
     return {
         "snapshot_sha256": raw["snapshot_sha256"],
@@ -381,10 +392,11 @@ def engagement_view(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         payload = portal_snapshots.build_snapshot_payload(data_dir, engagement_id)
     except portal_snapshots.SnapshotError as exc:
         raise HttpError(404, "not_found", "Engagement 不存在") from exc
-    current_sha = portal_snapshots.canonical_json  # 仅为保持引用，下行真正计算
     current_sha = portal_snapshots.current_snapshot_sha(data_dir, engagement_id)
     names = _display_names(data_dir, engagement_id)
     return {
+        # TASK-069：客户当前审阅的版本；所有批准 / OTP 请求必须原样回传它
+        "snapshot_sha256": current_sha,
         "engagement": payload.get("engagement"),
         "ard": payload.get("ard"),
         "acceptance": payload.get("acceptance") or [],
@@ -568,7 +580,7 @@ def _dispatch_write(handler: Any, method: str, parts: list[str]) -> None:
     elif parts == ["approvals", "ac"]:
         _route_ac(handler, data_dir, session, body)
     elif parts == ["otp", "go-live"]:
-        _route_otp(handler, data_dir, session)
+        _route_otp(handler, data_dir, session, body)
     elif parts == ["approvals", "go-live"]:
         _route_go_live(handler, data_dir, session, body)
     elif parts == ["uploads"]:
@@ -647,49 +659,74 @@ def _route_cr_decide(handler: Any, data_dir: Path, session: Session, cr_id: str,
     _json(handler, 200, {"change_request": cr.as_dict()})
 
 
+def _body_snapshot(body: Mapping[str, Any]) -> str:
+    """取客户提交的 snapshot_sha256：非字符串（含缺失）一律当空串，交给内核判 SnapshotStale → 409。"""
+    value = body.get("snapshot_sha256")
+    return value if isinstance(value, str) else ""
+
+
+def _require_current_snapshot(data_dir: Path, engagement_id: str, snapshot_sha256: str) -> None:
+    """路由层前置只读校验（不封存、不写盘）：缺失 / 格式错 / 不是当前 → SnapshotStale（409）。
+    用于保证 snapshot_stale 先于 SMTP 503 返回；最终仍由内核在锁内复核。"""
+    if not portal_snapshots.is_sha256_hex(snapshot_sha256) \
+            or snapshot_sha256 != portal_snapshots.current_snapshot_sha(data_dir, engagement_id):
+        raise portal_snapshots.SnapshotStale()
+
+
 def _route_ac(handler: Any, data_dir: Path, session: Session, body: Mapping[str, Any]) -> None:
     ac_id = _str(body, "ac_id").strip()
     if not ac_id:
         raise HttpError(400, "invalid", "ac_id 不能为空")
-    snap = portal_snapshots.seal_snapshot(data_dir, session.engagement_id)
+    # TASK-069：不再由服务端封存“当前”代替客户签；客户提交的 SHA 原样交内核校验
+    snapshot_sha256 = _body_snapshot(body)
     rec = portal_approvals.approve_ac(
         data_dir, engagement_id=session.engagement_id, ac_id=ac_id,
-        actor_email=session.email, actor_role=session.role, snapshot_sha256=snap.sha256,
+        actor_email=session.email, actor_role=session.role, snapshot_sha256=snapshot_sha256,
         decision=_str(body, "decision") or "approved", comment=_str(body, "comment"),
     )
     names = _display_names(data_dir, session.engagement_id)
     records = portal_approvals.list_approvals(data_dir, session.engagement_id, kind="ac", subject_id=ac_id)
     _json(handler, 200, {
         "approval": _approval_view(rec, names),
-        "status": _ac_status(records, snap.sha256, names),
+        "status": _ac_status(records, rec.snapshot_sha256, names),
     })
 
 
-def _route_otp(handler: Any, data_dir: Path, session: Session) -> None:
+def _route_otp(handler: Any, data_dir: Path, session: Session, body: Mapping[str, Any]) -> None:
+    """申请 Go-Live OTP：先快照（409）→ 再 SMTP（503）→ 再角色/身份（403）→ 内核绑定签发。"""
+    snapshot_sha256 = _body_snapshot(body)
+    _require_current_snapshot(data_dir, session.engagement_id, snapshot_sha256)
     if not smtp_ready():
         raise HttpError(503, "smtp_not_configured", "邮件服务未配置，暂不能发送验证码")
     if session.role != portal_approvals.APPROVER_ROLE:
         raise HttpError(403, "forbidden", "只有 client_approver 可以申请 Go-Live 验证码")
-    issued = portal_otp.request_otp(data_dir, engagement_id=session.engagement_id, email=session.email)
+    if session.approval_role not in portal_approvals.GO_LIVE_STEPS:
+        raise HttpError(403, "approval_role_invalid", "当前会话没有 Go-Live 审批身份（business / risk）")
+    issued = portal_approvals.request_go_live_otp(
+        data_dir, engagement_id=session.engagement_id, email=session.email,
+        snapshot_sha256=snapshot_sha256, step=session.approval_role,
+    )
     # 本单不实现发信：code 不回给客户端、不落日志，只返回 challenge_id
     _json(handler, 200, {"challenge_id": issued.challenge_id})
 
 
 def _route_go_live(handler: Any, data_dir: Path, session: Session, body: Mapping[str, Any]) -> None:
     decision = _str(body, "decision") or "approved"
-    snap = portal_snapshots.seal_snapshot(data_dir, session.engagement_id)
+    # TASK-069：不再 seal 当前；先校验客户提交的快照（409 先于 SMTP 503），再交内核
+    snapshot_sha256 = _body_snapshot(body)
+    _require_current_snapshot(data_dir, session.engagement_id, snapshot_sha256)
     if decision == "approved" and not smtp_ready():
         raise HttpError(503, "smtp_not_configured", "邮件服务未配置，无法完成 Go-Live 批准")
     rec = portal_approvals.approve_go_live(
         data_dir, engagement_id=session.engagement_id,
         actor_email=session.email, actor_role=session.role, approval_role=session.approval_role,
-        snapshot_sha256=snap.sha256, decision=decision, comment=_str(body, "comment"),
+        snapshot_sha256=snapshot_sha256, decision=decision, comment=_str(body, "comment"),
         otp_challenge_id=_str(body, "otp_challenge_id"), otp_code=_str(body, "otp_code"),
     )
     names = _display_names(data_dir, session.engagement_id)
     _json(handler, 200, {
         "approval": _approval_view(rec, names),
-        "status": _go_live_view(data_dir, session.engagement_id, snap.sha256, names),
+        "status": _go_live_view(data_dir, session.engagement_id, rec.snapshot_sha256, names),
     })
 
 

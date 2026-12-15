@@ -2,6 +2,7 @@
 
 不依赖构建产物入库：用临时目录伪造 dist，直接调用 http_api.serve_static（假 handler，不起服务器）；
 另对 fde-portal/src 源码做静态扫描（无外链、无 localStorage / console 输出、只走 /api/portal）。
+TASK-069：前端批准 / OTP 请求体必须带 snapshot_sha256（取 EngagementView 顶层）。
 
 运行：
     .venv/Scripts/python.exe -m pytest tests/unit/test_portal_static.py -q
@@ -194,6 +195,13 @@ def _sources() -> dict[str, str]:
     return files
 
 
+def _ts_function(code: str, name: str) -> tuple[str, str]:
+    """从 TS 源码里取 `export function <name>(参数) ... { 函数体 }`，返回 (参数, 函数体)；找不到则失败。"""
+    m = re.search(rf"export function {name}\((.*?)\)[^{{]*\{{(.*?)\n\}}", code, re.S)
+    assert m, f"api.ts 缺少 export function {name}"
+    return m.group(1), m.group(2)
+
+
 def test_frontend_has_no_external_urls_or_leaky_storage() -> None:
     for name, raw in _sources().items():
         assert not re.search(r"https?://", raw), f"{name} 含外链 URL"     # 原文（含注释）也不许有
@@ -225,3 +233,33 @@ def test_frontend_four_pages_present() -> None:
     assert "邀请链接无效/已过期，请联系 FDE 重发" in app
     assert "OTP 通道未配置" in app
     assert "replaceState" in app       # token 兑换后从地址栏移除
+
+
+def test_frontend_submits_snapshot_sha() -> None:
+    """TASK-069 §3.1-7：decideAc / requestGoLiveOtp / decideGoLive 的请求体都带 snapshot_sha256；
+    App 把 EngagementView 顶层 snapshot_sha256 传给 decideAc；Go-Live 按钮仍禁用。
+    修复前：decideAc 只发 ac_id/decision/comment，也没有 /otp/go-live、/approvals/go-live 客户端 → 红。"""
+    src = _sources()
+    api = _strip_comments(src["api.ts"])
+    app = _strip_comments(src["App.tsx"])
+    types = _strip_comments(src["types.ts"])
+
+    params, body = _ts_function(api, "decideAc")
+    assert "snapshotSha" in params
+    assert "'/approvals/ac'" in body and "snapshot_sha256: snapshotSha" in body
+    for name, path in (("requestGoLiveOtp", "/otp/go-live"), ("decideGoLive", "/approvals/go-live")):
+        params, body = _ts_function(api, name)
+        assert "snapshotSha" in params, name
+        assert f"'{path}'" in body, name
+        assert "snapshot_sha256: snapshotSha" in body, name
+
+    # EngagementView 顶层带 snapshot_sha256
+    m = re.search(r"export interface EngagementView \{(.*?)\n\}", types, re.S)
+    assert m and re.search(r"^\s*snapshot_sha256: string$", m.group(1), re.M)
+    # App：AcRow 取顶层 SHA 并在 decideAc 调用中传入（不是 go_live 的历史 SHA）
+    assert "snapshotSha={view.snapshot_sha256}" in app
+    assert re.search(r"api\.decideAc\(acId, snapshotSha,", app)
+    assert not re.search(r"api\.decide\w*\([^)]*go_live\.snapshot_sha256", app)
+    assert not re.search(r"api\.decide\w*\([^)]*gl\.snapshot_sha256", app)
+    # 本单不启用在线 Go-Live
+    assert "const OTP_CHANNEL_READY = false" in app

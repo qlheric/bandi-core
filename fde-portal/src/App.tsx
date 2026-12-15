@@ -573,7 +573,8 @@ function RequirementsPage({ view, session, act }: { view: EngagementView; sessio
           <div className="ac-list">
             {view.acceptance.map((ac) => (
               <AcRow key={ac.ac_id} acId={ac.ac_id} statement={ac.statement} verification={ac.verification}
-                status={statuses[ac.ac_id]} canDecide={isApprover} act={act} />
+                status={statuses[ac.ac_id]} canDecide={isApprover} act={act}
+                snapshotSha={view.snapshot_sha256} />
             ))}
           </div>
         )}
@@ -582,8 +583,10 @@ function RequirementsPage({ view, session, act }: { view: EngagementView; sessio
   )
 }
 
-function AcRow({ acId, statement, verification, status, canDecide, act }: {
+function AcRow({ acId, statement, verification, status, canDecide, act, snapshotSha }: {
   acId: string; statement: string; verification: string; status?: AcStatus; canDecide: boolean; act: Act
+  /** 客户当前审阅的版本（EngagementView 顶层 snapshot_sha256）；过期时后端 409，act() 自动刷新 */
+  snapshotSha: string
 }) {
   const [comment, setComment] = useState('')
   const [busy, setBusy] = useState(false)
@@ -591,7 +594,7 @@ function AcRow({ acId, statement, verification, status, canDecide, act }: {
 
   const decide = async (decision: Decision) => {
     setBusy(true)
-    const ok = await act(() => api.decideAc(acId, decision, comment.trim()),
+    const ok = await act(() => api.decideAc(acId, snapshotSha, decision, comment.trim()),
       `${acId} 已${decision === 'approved' ? '批准' : '驳回'}`)
     setBusy(false)
     if (ok) setComment('')

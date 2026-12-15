@@ -2,6 +2,7 @@
 
 真起控制台（绑回环 + 随机端口），用 http.client 手工带 Cookie，完全不经过内部 X-Console-Token。
 注意：断言里只比较状态码/错误码/键名，不把 raw token / OTP 打到失败输出里。
+TASK-069：批准 / OTP 必须回传 GET 拿到的顶层 snapshot_sha256；路由不再替客户封存“当前”。
 """
 from __future__ import annotations
 
@@ -9,6 +10,7 @@ import base64
 import contextlib
 import http.client
 import json
+import re
 import sys
 import threading
 from pathlib import Path
@@ -23,10 +25,11 @@ if str(REPO_ROOT) not in sys.path:
 from v2.console import server as console  # noqa: E402
 from v2.fde import models as fde_models  # noqa: E402
 from v2.fde import store as fde_store  # noqa: E402
-from v2.portal import auth, change_requests, http_api, otp, uploads  # noqa: E402
+from v2.portal import approvals, auth, change_requests, http_api, otp, snapshots, uploads  # noqa: E402
 
 APPROVER = "client_approver"
 REVIEWER = "client_reviewer"
+_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 # ---------------------------------------------------------------- 夹具
@@ -50,6 +53,18 @@ def _seed_engagement(data_dir: Path, eid: str) -> None:
         ))
     fde_store.save_packet(data_dir, fde_models.GoLivePacket(
         engagement_id=eid, status="ready", evidence_ids=("ev-client", "ev-secret-internal"),
+    ))
+
+
+def _bump_ard(data_dir: Path, eid: str = "e1", version: int = 2) -> None:
+    """FDE 改了 ARD → 客户可见内容变化 → 快照 SHA 变化。"""
+    fde_store.save_ard(data_dir, fde_models.ARD(
+        engagement_id=eid, version=version, problem="慢", scope="首页", non_goals=("后台",),
+        acceptance=(
+            fde_models.AcceptanceCriterion("AC-1", f"首屏 < 1s（v{version}）", "压测"),
+            fde_models.AcceptanceCriterion("AC-2", "无 P0", "回归"),
+        ),
+        status="locked",
     ))
 
 
@@ -142,6 +157,12 @@ class Client:
         return call(self.portal, "POST", path, body if body is not None else {},
                     cookie=self.cookie, csrf=self.csrf if csrf is None else csrf)
 
+    def sha(self) -> str:
+        """像前端一样：GET engagement，取顶层 snapshot_sha256（客户正在审阅的版本）。"""
+        r = self.get("/api/portal/engagement")
+        assert r.status == 200
+        return r.json["snapshot_sha256"]
+
 
 def _cookie_pairs(resp: Resp) -> dict[str, str]:
     out = {}
@@ -160,6 +181,15 @@ def _login(portal, data_dir: Path, *, eid: str = "e1", email: str, role: str = A
     cookies = _cookie_pairs(r)
     cookie = f"{http_api.SESSION_COOKIE}={cookies[http_api.SESSION_COOKIE]}"
     return Client(portal, cookie, cookies[http_api.CSRF_COOKIE], r.json["session"])
+
+
+def _snapshot_files(data_dir: Path, eid: str = "e1") -> list[str]:
+    folder = snapshots.snapshots_dir(data_dir, eid)
+    return sorted(p.name for p in folder.glob("*.json")) if folder.is_dir() else []
+
+
+def _otp_files(data_dir: Path, eid: str = "e1") -> list[Path]:
+    return sorted(otp.otp_dir(data_dir, eid).glob("*.json"))
 
 
 # ---------------------------------------------------------------- 认证 / Cookie
@@ -271,8 +301,8 @@ def test_engagement_view_is_client_only(portal, data_dir) -> None:
     r = c.get("/api/portal/engagement")
     assert r.status == 200
     v = r.json
-    assert set(v) == {"engagement", "ard", "acceptance", "evidence", "packet", "approvals",
-                      "change_requests", "uploads"}
+    assert set(v) == {"snapshot_sha256", "engagement", "ard", "acceptance", "evidence", "packet",
+                      "approvals", "change_requests", "uploads"}
     assert v["engagement"]["engagement_id"] == "e1"
     assert [e["evidence_id"] for e in v["evidence"]] == ["ev-client"]
     assert v["packet"]["evidence_ids"] == ["ev-client"]
@@ -280,6 +310,18 @@ def test_engagement_view_is_client_only(portal, data_dir) -> None:
     assert set(v["approvals"]) == {"ac_statuses", "go_live"}
     assert v["approvals"]["ac_statuses"]["AC-1"]["state"] == "pending"
     assert v["approvals"]["go_live"]["state"] == "pending_business"
+
+
+def test_engagement_view_exposes_current_snapshot_sha(portal, data_dir) -> None:
+    """TASK-069 §3.1-1：顶层 snapshot_sha256 == current_snapshot_sha，64 位小写 hex；内容变则随之变；GET 不写快照。"""
+    c = _login(portal, data_dir, email="rev@c.com", role=REVIEWER)
+    a = c.sha()
+    assert _SHA_RE.match(a)
+    assert a == snapshots.current_snapshot_sha(data_dir, "e1")
+    _bump_ard(data_dir)
+    b = c.sha()
+    assert b != a and b == snapshots.current_snapshot_sha(data_dir, "e1")
+    assert _snapshot_files(data_dir) == []
 
 
 def test_cross_engagement_access_is_denied(portal, data_dir) -> None:
@@ -358,7 +400,9 @@ def test_change_request_invalid_body_is_400(portal, data_dir) -> None:
 
 def test_ac_approval_flow(portal, data_dir) -> None:
     appr = _login(portal, data_dir, email="appr@c.com", role=APPROVER, name="王审批")
-    r = appr.post("/api/portal/approvals/ac", {"ac_id": "AC-1", "decision": "approved", "comment": "好"})
+    sha = appr.sha()
+    r = appr.post("/api/portal/approvals/ac", {"ac_id": "AC-1", "decision": "approved", "comment": "好",
+                                               "snapshot_sha256": sha})
     assert r.status == 200
     assert r.json["approval"]["decision"] == "approved"
     assert r.json["approval"]["approver"] == "王审批"
@@ -371,20 +415,53 @@ def test_ac_approval_flow(portal, data_dir) -> None:
     assert "appr@c.com" not in json.dumps(view["approvals"], ensure_ascii=False)
 
     rev = _login(portal, data_dir, email="rev@c.com", role=REVIEWER)
-    r = rev.post("/api/portal/approvals/ac", {"ac_id": "AC-1"})
+    r = rev.post("/api/portal/approvals/ac", {"ac_id": "AC-1", "snapshot_sha256": sha})
     assert r.status == 403 and r.code == "forbidden"
-    r = appr.post("/api/portal/approvals/ac", {"ac_id": "AC-9"})
+    r = appr.post("/api/portal/approvals/ac", {"ac_id": "AC-9", "snapshot_sha256": sha})
     assert r.status == 404 and r.code == "ac_not_found"
-    r = appr.post("/api/portal/approvals/ac", {"ac_id": "AC-1", "decision": "maybe"})
+    r = appr.post("/api/portal/approvals/ac", {"ac_id": "AC-1", "decision": "maybe", "snapshot_sha256": sha})
     assert r.status == 400 and r.code == "decision_invalid"
+
+
+def test_http_ac_rejects_stale_snapshot_and_does_not_seal_substitute(portal, data_dir) -> None:
+    """TASK-069 §3.1-2：客户 GET 拿到 A；FDE 改内容成 B；带 A 提交 → 409 snapshot_stale，
+    不写批准、不封存 B（路由不得替客户签“当前”）。缺失 / 空 / 非字符串 / 格式错 → 同样 409。
+    修复前：_route_ac 现场 seal 当前 B 并以 B 记录批准 → 200 → 红。"""
+    appr = _login(portal, data_dir, email="appr@c.com", role=APPROVER)
+    a = appr.sha()
+    _bump_ard(data_dir)
+    b = snapshots.current_snapshot_sha(data_dir, "e1")
+    assert b != a
+
+    r = appr.post("/api/portal/approvals/ac", {"ac_id": "AC-1", "snapshot_sha256": a})
+    assert r.status == 409 and r.code == "snapshot_stale"
+    for body in ({"ac_id": "AC-1"},
+                 {"ac_id": "AC-1", "snapshot_sha256": ""},
+                 {"ac_id": "AC-1", "snapshot_sha256": 123},
+                 {"ac_id": "AC-1", "snapshot_sha256": b.upper()},
+                 {"ac_id": "AC-1", "snapshot_sha256": b[:-1]}):
+        r = appr.post("/api/portal/approvals/ac", body)
+        assert r.status == 409 and r.code == "snapshot_stale", body
+    assert approvals.list_approvals(data_dir, "e1") == []
+    assert _snapshot_files(data_dir) == []          # 没有封存任何“替身”快照
+    assert "approval_recorded" not in [row["action"] for row in auth.read_audit(data_dir)]
+
+    # 重新 GET 拿到 B，带 B 提交成功，且记录锚定 B
+    assert appr.sha() == b
+    r = appr.post("/api/portal/approvals/ac", {"ac_id": "AC-1", "snapshot_sha256": b})
+    assert r.status == 200 and r.json["status"]["state"] == "approved"
+    recs = approvals.list_approvals(data_dir, "e1", kind="ac")
+    assert [x.snapshot_sha256 for x in recs] == [b]
+    assert _snapshot_files(data_dir) == [f"{b}.json"]
 
 
 def test_go_live_approve_without_smtp_is_503(portal, data_dir, monkeypatch) -> None:
     monkeypatch.delenv("PORTAL_SMTP_READY", raising=False)
     biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
-    r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "comment": ""})
+    sha = biz.sha()
+    r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "comment": "", "snapshot_sha256": sha})
     assert r.status == 503 and r.code == "smtp_not_configured"
-    r = biz.post("/api/portal/otp/go-live")
+    r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": sha})
     assert r.status == 503 and r.code == "smtp_not_configured"
     assert biz.get("/api/portal/engagement").json["approvals"]["go_live"]["state"] == "pending_business"
 
@@ -392,11 +469,45 @@ def test_go_live_approve_without_smtp_is_503(portal, data_dir, monkeypatch) -> N
 def test_go_live_reject_without_smtp_ok(portal, data_dir, monkeypatch) -> None:
     monkeypatch.delenv("PORTAL_SMTP_READY", raising=False)
     biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
-    r = biz.post("/api/portal/approvals/go-live", {"decision": "rejected"})
+    sha = biz.sha()
+    r = biz.post("/api/portal/approvals/go-live", {"decision": "rejected", "snapshot_sha256": sha})
     assert r.status == 400 and r.code == "comment_required"
-    r = biz.post("/api/portal/approvals/go-live", {"decision": "rejected", "comment": "证据不足"})
+    r = biz.post("/api/portal/approvals/go-live", {"decision": "rejected", "comment": "证据不足",
+                                                   "snapshot_sha256": sha})
     assert r.status == 200
     assert r.json["status"]["state"] == "rejected"
+
+
+def test_http_go_live_rejects_stale_snapshot_before_smtp(portal, data_dir, monkeypatch) -> None:
+    """TASK-069 §3.1-3：GET 拿 A；改内容成 B；rejected + 原因 带 A → 409 snapshot_stale；
+    缺失 SHA 且 SMTP 未配置时也先 409（不是 503）；带当前 SHA 的拒绝成功。
+    修复前：_route_go_live 先 seal 当前再判 SMTP → 拒绝 200 / 批准 503 → 红。"""
+    monkeypatch.delenv("PORTAL_SMTP_READY", raising=False)
+    biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
+    a = biz.sha()
+    _bump_ard(data_dir)
+
+    r = biz.post("/api/portal/approvals/go-live", {"decision": "rejected", "comment": "证据不足",
+                                                   "snapshot_sha256": a})
+    assert r.status == 409 and r.code == "snapshot_stale"
+    for body in ({"decision": "approved"},
+                 {"decision": "approved", "snapshot_sha256": a},
+                 {"decision": "approved", "snapshot_sha256": None},
+                 {"decision": "rejected", "comment": "x"}):
+        r = biz.post("/api/portal/approvals/go-live", body)
+        assert r.status == 409 and r.code == "snapshot_stale", body
+    assert approvals.list_approvals(data_dir, "e1") == []
+    assert _snapshot_files(data_dir) == []
+
+    b = biz.sha()
+    # 当前 SHA + 批准 + 无 SMTP → 这时才轮到 503
+    r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "snapshot_sha256": b})
+    assert r.status == 503 and r.code == "smtp_not_configured"
+    r = biz.post("/api/portal/approvals/go-live", {"decision": "rejected", "comment": "证据不足",
+                                                   "snapshot_sha256": b})
+    assert r.status == 200 and r.json["status"]["state"] == "rejected"
+    assert r.json["status"]["snapshot_sha256"] == b
+    assert [x.snapshot_sha256 for x in approvals.list_approvals(data_dir, "e1", kind="go_live")] == [b]
 
 
 def test_go_live_approve_with_smtp_ready(portal, data_dir, monkeypatch) -> None:
@@ -404,27 +515,108 @@ def test_go_live_approve_with_smtp_ready(portal, data_dir, monkeypatch) -> None:
     fixed = "424242"
     monkeypatch.setattr(otp, "_generate_code", lambda: fixed)
     biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business", name="毕总")
-    r = biz.post("/api/portal/otp/go-live")
+    sha = biz.sha()
+    r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": sha})
     assert r.status == 200
     assert set(r.json) == {"challenge_id"}   # 不回 code
     cid = r.json["challenge_id"]
     # 错码 → otp_invalid_code
     r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "otp_challenge_id": cid,
-                                                   "otp_code": "000000"})
+                                                   "otp_code": "000000", "snapshot_sha256": sha})
     assert r.status == 400 and r.code == "otp_invalid_code"
     r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "otp_challenge_id": cid,
-                                                   "otp_code": fixed})
+                                                   "otp_code": fixed, "snapshot_sha256": sha})
     assert r.status == 200
     assert r.json["status"]["state"] == "pending_risk"
     assert r.json["status"]["approved_by"] == ["毕总"]
-    # 同一人再走 risk 步：会话身份是 business → wrong_step 409
-    cid2 = biz.post("/api/portal/otp/go-live").json["challenge_id"]
-    r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "otp_challenge_id": cid2,
-                                                   "otp_code": fixed})
+    # 同一人再走 risk 步：会话身份是 business → 申请 OTP 时即 wrong_step 409（TASK-069 前移到签发前）
+    r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": sha})
+    assert r.status == 409 and r.code == "wrong_step"
+    # 直接投票（复用已消费的 OTP）同样 wrong_step 409
+    r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "otp_challenge_id": cid,
+                                                   "otp_code": fixed, "snapshot_sha256": sha})
     assert r.status == 409 and r.code == "wrong_step"
     # reviewer 不能申请 OTP
     rev = _login(portal, data_dir, email="rev@c.com", role=REVIEWER)
-    assert rev.post("/api/portal/otp/go-live").status == 403
+    assert rev.post("/api/portal/otp/go-live", {"snapshot_sha256": sha}).status == 403
+
+
+def test_http_otp_go_live_requires_current_snapshot(portal, data_dir, monkeypatch) -> None:
+    """TASK-069 §2.5-C5：/otp/go-live 先快照（409）→ 再 SMTP（503）→ 再身份（403）；
+    签发的 challenge 绑定当前快照 + 会话步骤；只回 challenge_id。
+    修复前：路由不看 body、先判 SMTP、challenge 无绑定 → 红。"""
+    monkeypatch.delenv("PORTAL_SMTP_READY", raising=False)
+    biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
+    a = biz.sha()
+    r = biz.post("/api/portal/otp/go-live")                       # 缺 SHA + 无 SMTP → 409 优先
+    assert r.status == 409 and r.code == "snapshot_stale"
+    r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": "x"})
+    assert r.status == 409 and r.code == "snapshot_stale"
+    r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": a})
+    assert r.status == 503 and r.code == "smtp_not_configured"
+
+    monkeypatch.setenv("PORTAL_SMTP_READY", "1")
+    r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": a})
+    assert r.status == 200 and set(r.json) == {"challenge_id"}
+    files = _otp_files(data_dir)
+    assert len(files) == 1
+    rec = json.loads(files[0].read_text(encoding="utf-8"))
+    assert rec["snapshot_sha256"] == a and rec["step"] == "business" and rec["email"] == "biz@c.com"
+
+    _bump_ard(data_dir)
+    r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": a})
+    assert r.status == 409 and r.code == "snapshot_stale"
+    assert len(_otp_files(data_dir)) == 1                        # 过期快照不落新 OTP
+    assert _snapshot_files(data_dir) == []                       # 申请 OTP 不封存快照
+
+    # 没有 Go-Live 审批身份的 approver → 403
+    nobody = _login(portal, data_dir, email="n@c.com", role=APPROVER)
+    r = nobody.post("/api/portal/otp/go-live", {"snapshot_sha256": nobody.sha()})
+    assert r.status == 403 and r.code == "approval_role_invalid"
+    assert len(_otp_files(data_dir)) == 1
+
+
+def test_http_go_live_outdated_shows_history(portal, data_dir, monkeypatch) -> None:
+    """TASK-069 §3.1-4：A 上 business 已批准；改 ARD 成 B；GET 顶层 SHA == B，
+    go_live.state == outdated、current is False、business 仍显示历史批准人、go_live.snapshot_sha256 == A。
+    修复前：_go_live_view 恒用当前 SHA → pending_business → 红。"""
+    monkeypatch.setenv("PORTAL_SMTP_READY", "1")
+    fixed = "135790"
+    monkeypatch.setattr(otp, "_generate_code", lambda: fixed)
+    biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business", name="毕总")
+    a = biz.sha()
+    cid = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": a}).json["challenge_id"]
+    r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "otp_challenge_id": cid,
+                                                   "otp_code": fixed, "snapshot_sha256": a})
+    assert r.status == 200 and r.json["status"]["state"] == "pending_risk"
+
+    _bump_ard(data_dir)
+    v = biz.get("/api/portal/engagement").json
+    b = v["snapshot_sha256"]
+    assert b != a and b == snapshots.current_snapshot_sha(data_dir, "e1")
+    gl = v["approvals"]["go_live"]
+    assert gl["state"] == "outdated" and gl["current"] is False
+    assert gl["snapshot_sha256"] == a
+    assert gl["business"]["approver"] == "毕总" and gl["business"]["decision"] == "approved"
+    assert gl["risk"] is None
+
+    # 在 B 上重新开始：business 批准后视图切回当前
+    cid = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": b}).json["challenge_id"]
+    r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "otp_challenge_id": cid,
+                                                   "otp_code": fixed, "snapshot_sha256": b})
+    assert r.status == 200
+    gl = biz.get("/api/portal/engagement").json["approvals"]["go_live"]
+    assert gl["state"] == "pending_risk" and gl["current"] is True and gl["snapshot_sha256"] == b
+
+
+def test_go_live_view_without_any_history_is_pending_current(portal, data_dir) -> None:
+    """没有任何 Go-Live 记录时，内容变化后仍是当前 SHA 的 pending_business（不误报 outdated）。"""
+    rev = _login(portal, data_dir, email="rev@c.com", role=REVIEWER)
+    _bump_ard(data_dir)
+    v = rev.get("/api/portal/engagement").json
+    gl = v["approvals"]["go_live"]
+    assert gl["state"] == "pending_business" and gl["current"] is True
+    assert gl["snapshot_sha256"] == v["snapshot_sha256"]
 
 
 # ---------------------------------------------------------------- 上传

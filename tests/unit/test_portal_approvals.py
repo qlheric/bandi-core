@@ -1,6 +1,7 @@
 """Client Portal 封存快照 / AC 单签 / Go-Live 串行双签 / 邮箱 OTP 测试（TASK-063 判据 1/4/5/6）。
 
 注意：断言 raw OTP 不落盘时只比较“命中的文件路径列表”，避免失败回显把 code 打到输出里。
+TASK-069：OTP 绑定（快照, 步骤, 邮箱）；批准只接受客户提交的当前快照 SHA；损坏快照不被覆盖。
 """
 from __future__ import annotations
 
@@ -27,6 +28,11 @@ NOW = datetime(2026, 12, 15, 1, 0, 0, tzinfo=timezone.utc)
 APPROVER = "client_approver"
 BIZ = "biz@client.com"
 RISK = "risk@client.com"
+
+# OTP 单元测试用的固定绑定快照（只需格式合法）
+SHA_A = "a" * 64
+SHA_B = "b" * 64
+BIND = {"snapshot_sha256": SHA_A, "step": "business"}
 
 
 # ---------------------------------------------------------------- 夹具 / 工具
@@ -75,7 +81,8 @@ def _go_live(data_dir: Path, sha: str, *, email: str, step: str, decision: str =
              now: datetime = NOW):
     cid, raw = "", ""
     if with_otp:
-        issued = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=email, now=now)
+        issued = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=email,
+                                               snapshot_sha256=sha, step=step, now=now)
         cid, raw = issued.challenge_id, (issued.code if code is None else code)
     return approvals.approve_go_live(
         data_dir, engagement_id="e1", actor_email=email, actor_role=APPROVER,
@@ -96,6 +103,10 @@ def _files_containing(root: Path, needle: str) -> list[str]:
 
 def _actions(data_dir: Path) -> list[str]:
     return [row["action"] for row in auth.read_audit(data_dir)]
+
+
+def _otp_files(data_dir: Path) -> list[Path]:
+    return sorted(otp.otp_dir(data_dir, "e1").glob("*.json"))
 
 
 # ---------------------------------------------------------------- A. Evidence.visibility
@@ -246,53 +257,140 @@ def test_load_snapshot_detects_tamper(data_dir: Path) -> None:
     assert exc.value.code == "corrupt"
 
 
+@pytest.mark.parametrize("damage", [
+    b"{not json",                                               # JSON 损坏
+    b"",                                                        # 空文件
+    b'{"captured_at": "x"}',                                    # 缺 payload
+    b'{"payload": {"tampered": true}, "captured_at": "x"}',     # 哈希不符
+    b"[1, 2, 3]",                                               # 非对象
+])
+def test_seal_snapshot_refuses_to_overwrite_corrupt_file(data_dir: Path, monkeypatch, damage: bytes) -> None:
+    """TASK-069 §3.1-6：已封存文件被写坏后再次 seal → SnapshotError("corrupt")，文件字节不变、未发生覆盖写。
+    修复前：_read_json 失败即走 _write_json 覆盖 → 红。"""
+    snap = snapshots.seal_snapshot(data_dir, "e1", now=NOW)
+    path = snapshots.snapshots_dir(data_dir, "e1") / f"{snap.sha256}.json"
+    path.write_bytes(damage)
+    writes: list[Path] = []
+    real_write = snapshots.store._write_json
+
+    def spy(p, payload):
+        writes.append(Path(p))
+        return real_write(p, payload)
+
+    monkeypatch.setattr(snapshots.store, "_write_json", spy)
+    with pytest.raises(SnapshotError) as exc:
+        snapshots.seal_snapshot(data_dir, "e1", now=NOW + timedelta(hours=1))
+    assert exc.value.code == "corrupt"
+    assert path.read_bytes() == damage
+    assert writes == []
+    # 批准流程同样 fail-closed：不覆盖、不写批准
+    with pytest.raises(SnapshotError) as exc:
+        approvals.approve_ac(data_dir, engagement_id="e1", ac_id="AC-1", actor_email=BIZ,
+                             actor_role=APPROVER, snapshot_sha256=snap.sha256, now=NOW)
+    assert exc.value.code == "corrupt"
+    assert path.read_bytes() == damage
+    assert approvals.list_approvals(data_dir, "e1") == []
+
+
 # ---------------------------------------------------------------- D. OTP
 
 def test_otp_success_then_used(data_dir: Path) -> None:
-    issued = otp.request_otp(data_dir, engagement_id="e1", email="  Biz@Client.COM ", now=NOW)
+    issued = otp.request_otp(data_dir, engagement_id="e1", email="  Biz@Client.COM ", now=NOW, **BIND)
     assert len(issued.code) == 6 and issued.code.isdigit()
     assert issued.code not in repr(issued)
     rec = otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code,
-                         email=BIZ, engagement_id="e1", now=NOW)
+                         email=BIZ, engagement_id="e1", now=NOW, **BIND)
     assert rec["email"] == BIZ and rec["consumed_at"] and rec["purpose"] == "go_live"
+    assert rec["snapshot_sha256"] == SHA_A and rec["step"] == "business"
     with pytest.raises(OtpError) as exc:
-        otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code, now=NOW)
+        otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code, now=NOW, **BIND)
     assert exc.value.code == "used"
 
 
 def test_otp_expired(data_dir: Path) -> None:
-    issued = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW)
+    issued = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW, **BIND)
     with pytest.raises(OtpError) as exc:
         otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code,
-                       now=NOW + timedelta(minutes=10))
+                       now=NOW + timedelta(minutes=10), **BIND)
     assert exc.value.code == "expired"
 
 
 def test_otp_locks_after_five_failures(data_dir: Path) -> None:
-    issued = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW)
+    issued = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW, **BIND)
     for _ in range(5):
         with pytest.raises(OtpError) as exc:
-            otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=_wrong(issued.code), now=NOW)
+            otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=_wrong(issued.code),
+                           now=NOW, **BIND)
         assert exc.value.code == "invalid_code"
     with pytest.raises(OtpError) as exc:  # 即便正确也已锁定
-        otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code, now=NOW)
+        otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code, now=NOW, **BIND)
     assert exc.value.code == "locked"
     assert _actions(data_dir).count("otp_failed") == 5
     assert "otp_verified" not in _actions(data_dir)
 
 
 def test_otp_mismatch_and_not_found(data_dir: Path) -> None:
-    issued = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW)
+    issued = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW, **BIND)
     with pytest.raises(OtpError) as exc:
         otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code,
-                       email=RISK, now=NOW)
+                       email=RISK, now=NOW, **BIND)
     assert exc.value.code == "mismatch"
     with pytest.raises(OtpError) as exc:
-        otp.verify_otp(data_dir, challenge_id="otp_nope", code="000000", now=NOW)
+        otp.verify_otp(data_dir, challenge_id="otp_nope", code="000000", now=NOW, **BIND)
     assert exc.value.code == "not_found"
     with pytest.raises(OtpError) as exc:
-        otp.verify_otp(data_dir, challenge_id="../../x", code="000000", now=NOW)
+        otp.verify_otp(data_dir, challenge_id="../../x", code="000000", now=NOW, **BIND)
     assert exc.value.code == "not_found"
+
+
+def test_otp_binding_wrong_step_or_snapshot_is_mismatch_and_not_consumed(data_dir: Path) -> None:
+    """TASK-069 §3.1-5：同一 challenge 用错 step / 错 snapshot 校验 → mismatch，不消费、不计失败次数；
+    之后用正确绑定仍可通过。修复前：challenge 无绑定字段、verify_otp 不比对 → 错步骤/错快照照样通过 → 红。"""
+    issued = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW, **BIND)
+    rec = json.loads(_otp_files(data_dir)[0].read_text(encoding="utf-8"))
+    assert rec["snapshot_sha256"] == SHA_A and rec["step"] == "business"
+    for bad in ({"snapshot_sha256": SHA_A, "step": "risk"},
+                {"snapshot_sha256": SHA_B, "step": "business"}):
+        with pytest.raises(OtpError) as exc:
+            otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code,
+                           engagement_id="e1", email=BIZ, now=NOW, **bad)
+        assert exc.value.code == "mismatch"
+    rec = json.loads(_otp_files(data_dir)[0].read_text(encoding="utf-8"))
+    assert rec["consumed_at"] == "" and rec["failed_attempts"] == 0
+    assert "otp_failed" not in _actions(data_dir)
+    ok = otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code,
+                        engagement_id="e1", email=BIZ, now=NOW, **BIND)
+    assert ok["consumed_at"]
+
+
+def test_otp_binding_params_are_validated(data_dir: Path) -> None:
+    """snapshot_sha256 必须 64 位小写 hex、step 必须 business/risk，否则 invalid；不落 OTP 文件。"""
+    for bad in ({"snapshot_sha256": "", "step": "business"},
+                {"snapshot_sha256": "A" * 64, "step": "business"},     # 大写不合法
+                {"snapshot_sha256": "a" * 63, "step": "business"},
+                {"snapshot_sha256": SHA_A, "step": "ceo"},
+                {"snapshot_sha256": SHA_A, "step": ""}):
+        with pytest.raises(OtpError) as exc:
+            otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW, **bad)
+        assert exc.value.code == "invalid"
+        with pytest.raises(OtpError) as exc:
+            otp.verify_otp(data_dir, challenge_id="otp_x", code="000000", now=NOW, **bad)
+        assert exc.value.code == "invalid"
+    assert _otp_files(data_dir) == []
+
+
+def test_legacy_otp_without_binding_is_mismatch(data_dir: Path) -> None:
+    """旧格式（无 snapshot_sha256 / step 字段）的 challenge 不能被新契约通过（mismatch，不消费）。"""
+    issued = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW, **BIND)
+    path = _otp_files(data_dir)[0]
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    del rec["snapshot_sha256"], rec["step"]
+    path.write_text(json.dumps(rec), encoding="utf-8")
+    with pytest.raises(OtpError) as exc:
+        otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code,
+                       engagement_id="e1", email=BIZ, now=NOW, **BIND)
+    assert exc.value.code == "mismatch"
+    assert json.loads(path.read_text(encoding="utf-8"))["consumed_at"] == ""
 
 
 # ---------------------------------------------------------------- E1. AC 单签
@@ -327,6 +425,23 @@ def test_approve_ac_guards(data_dir: Path) -> None:
     assert approvals.list_approvals(data_dir, "e1") == []
 
 
+def test_require_current_rejects_before_seal(data_dir: Path) -> None:
+    """TASK-069 §2.5-A4：不匹配 / 缺失 / 非字符串 / 大写的 SHA 必须在 seal_snapshot 之前拒绝：
+    不写快照文件、不写批准。修复前路由替客户 seal 当前；内核本身此处已拒绝，作为回归守护。"""
+    stale = snapshots.current_snapshot_sha(data_dir, "e1")
+    fde_store.save_ard(data_dir, _ard(version=2, statement="首屏 < 1s"))
+    for bad in (stale, "", None, 123, "F" * 64):
+        with pytest.raises(SnapshotStale):
+            approvals.approve_ac(data_dir, engagement_id="e1", ac_id="AC-1", actor_email=BIZ,
+                                 actor_role=APPROVER, snapshot_sha256=bad, now=NOW)
+        with pytest.raises(SnapshotStale):
+            approvals.approve_go_live(data_dir, engagement_id="e1", actor_email=BIZ,
+                                      actor_role=APPROVER, approval_role="business",
+                                      snapshot_sha256=bad, decision="rejected", comment="x", now=NOW)
+    assert not snapshots.snapshots_dir(data_dir, "e1").exists()
+    assert approvals.list_approvals(data_dir, "e1") == []
+
+
 # ---------------------------------------------------------------- E2. Go-Live 双签（判据 5）
 
 def test_go_live_business_then_risk_approved(data_dir: Path) -> None:
@@ -342,9 +457,13 @@ def test_go_live_business_then_risk_approved(data_dir: Path) -> None:
     assert st["state"] == "approved" and st["current"] is True
     assert st["approved_emails"] == [BIZ, RISK]
     assert st["business"]["email"] == BIZ and st["risk"]["email"] == RISK
-    # 双签完成后不能再投
+    # 双签完成后不能再投（TASK-069 起申请 OTP 时即拦截）
     with pytest.raises(ApprovalError) as exc:
         _go_live(data_dir, sha, email="x@client.com", step="risk")
+    assert exc.value.code == "already_approved"
+    with pytest.raises(ApprovalError) as exc:   # 绕过 OTP 申请直接投票同样拦截
+        _go_live(data_dir, sha, email="x@client.com", step="risk", decision="rejected",
+                 comment="x", with_otp=False)
     assert exc.value.code == "already_approved"
 
 
@@ -373,15 +492,17 @@ def test_go_live_without_or_wrong_otp_writes_nothing(data_dir: Path) -> None:
     sha = _seal(data_dir)
     with pytest.raises(OtpError):
         _go_live(data_dir, sha, email=BIZ, step="business", with_otp=False)
-    issued = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW)
+    issued = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=BIZ,
+                                           snapshot_sha256=sha, step="business", now=NOW)
     with pytest.raises(OtpError) as exc:
         approvals.approve_go_live(
             data_dir, engagement_id="e1", actor_email=BIZ, actor_role=APPROVER,
             approval_role="business", snapshot_sha256=sha,
             otp_challenge_id=issued.challenge_id, otp_code=_wrong(issued.code), now=NOW)
     assert exc.value.code == "invalid_code"
-    # 别人的 OTP 也不行
-    other = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=RISK, now=NOW)
+    # 别人的 OTP 也不行（RISK 邮箱合法申请到的同快照 / 同步骤 OTP，BIZ 拿来用 → 邮箱不符）
+    other = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=RISK,
+                                          snapshot_sha256=sha, step="business", now=NOW)
     with pytest.raises(OtpError) as exc:
         approvals.approve_go_live(
             data_dir, engagement_id="e1", actor_email=BIZ, actor_role=APPROVER,
@@ -394,16 +515,102 @@ def test_go_live_without_or_wrong_otp_writes_nothing(data_dir: Path) -> None:
 
 def test_go_live_otp_cannot_be_reused(data_dir: Path) -> None:
     sha = _seal(data_dir)
-    issued = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW)
+    issued = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=BIZ,
+                                           snapshot_sha256=sha, step="business", now=NOW)
     kw = dict(engagement_id="e1", actor_email=BIZ, actor_role=APPROVER, approval_role="business",
               snapshot_sha256=sha, otp_challenge_id=issued.challenge_id, otp_code=issued.code, now=NOW)
     approvals.approve_go_live(data_dir, **kw)
-    # 换个新快照 → 同一 OTP 再用必须失败
+    # 同快照同步骤再用 → used
+    with pytest.raises(OtpError) as exc:
+        otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code,
+                       engagement_id="e1", email=BIZ, snapshot_sha256=sha, step="business", now=NOW)
+    assert exc.value.code == "used"
+    # 换个新快照 → 同一 OTP 再用必须失败（TASK-069：绑定快照不符，先报 mismatch）
     fde_store.save_evidence(data_dir, _ev("ev-new", sha="c" * 64))
     new_sha = _seal(data_dir)
     with pytest.raises(OtpError) as exc:
         approvals.approve_go_live(data_dir, **{**kw, "snapshot_sha256": new_sha})
-    assert exc.value.code == "used"
+    assert exc.value.code == "mismatch"
+    assert len(approvals.list_approvals(data_dir, "e1", kind="go_live")) == 1
+
+
+def test_request_go_live_otp_stale_snapshot_writes_nothing(data_dir: Path) -> None:
+    """TASK-069 §3.1-5：过期 / 缺失 / 非法快照申请 OTP → SnapshotStale，不落 OTP 文件、不封存快照。
+    修复前：request_go_live_otp 不收快照参数、无条件签发 → 红。"""
+    old = snapshots.current_snapshot_sha(data_dir, "e1")
+    fde_store.save_ard(data_dir, _ard(version=2, statement="首屏 < 1s"))
+    for bad in (old, "", "f" * 64, "not-a-sha"):
+        with pytest.raises(SnapshotStale):
+            approvals.request_go_live_otp(data_dir, engagement_id="e1", email=BIZ,
+                                          snapshot_sha256=bad, step="business", now=NOW)
+    assert _otp_files(data_dir) == []
+    assert not snapshots.snapshots_dir(data_dir, "e1").exists()
+    assert "otp_issued" not in _actions(data_dir)
+
+
+def test_request_go_live_otp_checks_turn(data_dir: Path) -> None:
+    """申请 OTP 时就按该快照现状校验：wrong_step / invalid step / same_email / already_approved / already_rejected。"""
+    sha = _seal(data_dir)
+    with pytest.raises(ApprovalError) as exc:
+        approvals.request_go_live_otp(data_dir, engagement_id="e1", email=RISK,
+                                      snapshot_sha256=sha, step="risk", now=NOW)
+    assert exc.value.code == "wrong_step"
+    with pytest.raises(OtpError) as exc:
+        approvals.request_go_live_otp(data_dir, engagement_id="e1", email=RISK,
+                                      snapshot_sha256=sha, step="ceo", now=NOW)
+    assert exc.value.code == "invalid"
+    _go_live(data_dir, sha, email=BIZ, step="business")
+    with pytest.raises(ApprovalError) as exc:
+        approvals.request_go_live_otp(data_dir, engagement_id="e1", email=BIZ.upper(),
+                                      snapshot_sha256=sha, step="risk", now=NOW)
+    assert exc.value.code == "same_email"
+    _go_live(data_dir, sha, email=RISK, step="risk")
+    with pytest.raises(ApprovalError) as exc:
+        approvals.request_go_live_otp(data_dir, engagement_id="e1", email="x@client.com",
+                                      snapshot_sha256=sha, step="risk", now=NOW)
+    assert exc.value.code == "already_approved"
+    # 新快照上 business 先拒绝 → 再申请 risk OTP：already_rejected
+    fde_store.save_ard(data_dir, _ard(version=2, statement="首屏 < 1s"))
+    new = _seal(data_dir)
+    _go_live(data_dir, new, email=BIZ, step="business", decision="rejected", comment="不行", with_otp=False)
+    with pytest.raises(ApprovalError) as exc:
+        approvals.request_go_live_otp(data_dir, engagement_id="e1", email=RISK,
+                                      snapshot_sha256=new, step="risk", now=NOW)
+    assert exc.value.code == "already_rejected"
+
+
+def test_go_live_otp_for_snapshot_a_cannot_be_used_on_b_or_risk(data_dir: Path) -> None:
+    """TASK-069 §3.1-5：A 快照 / business 步骤的 OTP 不能用于 B 快照；business 步骤的 OTP 不能用于 risk 步骤。
+    不消费、不计失败、不写批准。修复前：verify_otp 不比对快照/步骤，A 的 OTP 可在 B 上完成批准 → 红。"""
+    a = _seal(data_dir)
+    issued = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=BIZ,
+                                           snapshot_sha256=a, step="business", now=NOW)
+    fde_store.save_ard(data_dir, _ard(version=2, statement="首屏 < 1s"))
+    b = snapshots.current_snapshot_sha(data_dir, "e1")
+    assert b != a
+    with pytest.raises(OtpError) as exc:   # A 的 OTP 用到 B 上
+        approvals.approve_go_live(
+            data_dir, engagement_id="e1", actor_email=BIZ, actor_role=APPROVER,
+            approval_role="business", snapshot_sha256=b,
+            otp_challenge_id=issued.challenge_id, otp_code=issued.code, now=NOW)
+    assert exc.value.code == "mismatch"
+    # 同快照 B、同邮箱 RISK，但 OTP 绑定的是 business 步 → 不能给 risk 步用
+    wrong_step = otp.request_otp(data_dir, engagement_id="e1", email=RISK, now=NOW,
+                                 snapshot_sha256=b, step="business")
+    _go_live(data_dir, b, email=BIZ, step="business")
+    with pytest.raises(OtpError) as exc:
+        approvals.approve_go_live(
+            data_dir, engagement_id="e1", actor_email=RISK, actor_role=APPROVER,
+            approval_role="risk", snapshot_sha256=b,
+            otp_challenge_id=wrong_step.challenge_id, otp_code=wrong_step.code, now=NOW)
+    assert exc.value.code == "mismatch"
+    for path in _otp_files(data_dir):
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        if rec["challenge_id"] in (issued.challenge_id, wrong_step.challenge_id):
+            assert rec["consumed_at"] == "" and rec["failed_attempts"] == 0
+    st = approvals.go_live_status(data_dir, engagement_id="e1", snapshot_sha256=b)
+    assert st["state"] == "pending_risk" and st["risk"] is None
+    assert approvals.go_live_status(data_dir, engagement_id="e1", snapshot_sha256=a)["business"] is None
 
 
 def test_go_live_rejected_terminates(data_dir: Path) -> None:
@@ -523,6 +730,7 @@ def test_raw_otp_never_written_to_disk_or_audit(data_dir: Path, monkeypatch) -> 
     for path in data_dir.rglob("otp/*.json"):
         rec = json.loads(path.read_text(encoding="utf-8"))
         assert "code" not in rec and len(rec["code_hash"]) == 64
+        assert rec["snapshot_sha256"] == sha and rec["step"] in ("business", "risk")
     acts = _actions(data_dir)
     assert acts.count("otp_issued") == 2 and acts.count("otp_verified") == 2
     assert acts.count("approval_recorded") == 2

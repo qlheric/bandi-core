@@ -12,6 +12,7 @@ payload 只含客户可见内容（engagement 基本信息 / 最新 ARD / AC / c
 
 文件：<data_dir>/fde/engagements/<id>/portal/snapshots/<sha256>.json
       内容 {"payload": ..., "captured_at": ...}；已存在则不覆盖（不可变）。
+      TASK-069：已存在但损坏 → SnapshotError("corrupt")，绝不覆盖（恢复走显式流程，本模块不提供）。
 """
 
 from __future__ import annotations
@@ -41,6 +42,11 @@ ENGAGEMENT_FIELDS: tuple[str, ...] = (
 )
 
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def is_sha256_hex(value: Any) -> bool:
+    """是否为 64 位小写 hex 字符串（快照 SHA 的唯一合法形态）。"""
+    return isinstance(value, str) and bool(_SHA_RE.match(value))
 
 
 class SnapshotError(PortalError):
@@ -169,14 +175,22 @@ def current_snapshot_sha(data_dir: Path, engagement_id: str) -> str:
 
 
 def seal_snapshot(data_dir: Path, engagement_id: str, *, now: datetime | None = None) -> Snapshot:
-    """封存当前快照；同内容已封存过则原样返回旧文件（captured_at 不变，不覆盖）。"""
+    """封存当前快照；同内容已封存过则原样返回旧文件（captured_at 不变，不覆盖）。
+
+    TASK-069：同 SHA 文件已存在时——
+    - 能解析为对象、有 payload 且 payload 哈希 == 目标 SHA → 原样返回旧记录；
+    - 否则（读不出 / JSON 损坏 / 缺 payload / 哈希不符）→ 抛 SnapshotError("corrupt")，
+      **绝不 _write_json 覆盖**，原文件字节逐字节保留。
+    """
     payload = build_snapshot_payload(data_dir, engagement_id)
     sha = _sha(payload)
     path = snapshots_dir(data_dir, engagement_id) / f"{sha}.json"
     with store.LOCK:
-        existing = _read_json(path)
-        if existing is not None and isinstance(existing.get("payload"), dict) \
-                and _sha(existing["payload"]) == sha:
+        if path.exists():
+            existing = _read_json(path)   # 读失败 / 坏 JSON / 非对象 → None
+            if existing is None or not isinstance(existing.get("payload"), dict) \
+                    or _sha(existing["payload"]) != sha:
+                raise SnapshotError("corrupt", f"已封存快照文件损坏，拒绝覆盖：{sha}")
             return Snapshot(sha, sha, existing["payload"], str(existing.get("captured_at") or ""))
         captured_at = _iso(_now(now))
         store._write_json(path, {"payload": payload, "captured_at": captured_at})  # 原子写
@@ -205,6 +219,7 @@ __all__ = [
     "SnapshotStale",
     "Snapshot",
     "canonical_json",
+    "is_sha256_hex",
     "build_snapshot_payload",
     "current_snapshot_sha",
     "seal_snapshot",
