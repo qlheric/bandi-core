@@ -6,11 +6,11 @@
 | 日期 | 2026-12-16 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-16 脑验收：只读/路由 45 passed；Console+Portal 305 passed） |
 | **_Boundary:**（只许动） | `v2/console/router.py`、`v2/console/jobs.py`、`v2/console/server.py`、`v2/console/agent_adapters.py`、`tests/unit/test_console_router.py`、`tests/unit/test_reviewer_readonly.py`（新增）、`.handoff/outbox/RESULT-072.md` |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`；**允许** `.venv/Scripts/python.exe` 一次性内联脚本对 Boundary 已存在文件做每处唯一命中的精确替换并核对 diff（长脚本可写仓库外系统临时目录、跑完自删并在回执申报）；不得 commit/push、不得联网、不得改 settings、不得调其它 agent |
 | **_Depends:_**（依赖） | TASK-071 已验收（`1f04ea9`） |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 8c99d21 |
 
 ## 1. 目标
 
