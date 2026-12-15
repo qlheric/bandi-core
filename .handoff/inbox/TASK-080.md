@@ -6,11 +6,11 @@
 | 日期 | 2026-12-16 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-16 脑验收：Portal 回归 164 passed；fde-portal 构建成功；修 Codex 第2轮高） |
 | **_Boundary:**（只许动） | `fde-portal/src/api.ts`、`tests/unit/test_portal_static.py`、`tests/unit/test_portal_http.py`、`.handoff/outbox/RESULT-080.md`；另允许忽略的 `fde-portal/dist/**` 构建产物 |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、`fde-portal` 下 `npm run build`；允许 `.venv/Scripts/python.exe` 一次性内联脚本对 Boundary 已存在文件做每处唯一命中的精确替换并核对 diff（长脚本放仓外临时目录、跑完自删并在回执申报）；不得 commit/push、不得联网装包、不得改 settings、不得调其它 agent |
 | **_Depends:_**（依赖） | TASK-079 已验收（`7878adc`／`1d5f018`）与第 2 轮 Codex 复审记录 `.handoff/outbox/REVIEW-CODEX-ROUND2-20261216.md` |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | c731b89 |
 
 ## 1. 目标
 
