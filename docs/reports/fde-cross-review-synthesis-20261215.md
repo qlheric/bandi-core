@@ -1,5 +1,7 @@
 # FDE 交叉评审 — 结果合成（2026-12-15）
 
+> **已被 `docs/reports/fde-cross-review-synthesis-20261216.md` 取代**：Codex 评审已于 2026-12-16 补跑完成；本文件仅保留当时 Antigravity 单评审的历史记录。
+
 ## 状态
 - **Antigravity：已完成**，完整原始报告见 `docs/reports/fde-cross-review-antigravity-20261215.md`。只读评审；亲跑 `test_fde_* + test_portal_*` = 267 passed。
 - **Codex：未完成**。官方订阅在评审中途触发 usage limit（`try again at 6:09 AM`），无最终报告；不得把它的工具输出当评审结论。
