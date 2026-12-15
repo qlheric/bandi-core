@@ -1123,3 +1123,56 @@ def test_http_ac_vote_change_status_follows_latest(portal, data_dir) -> None:
     r = appr.post("/api/portal/approvals/ac", {"ac_id": "AC-1", "decision": "approved", "snapshot_sha256": sha})
     assert r.status == 200 and r.json["status"]["state"] == "approved"
     assert len(approvals.list_approvals(data_dir, "e1", kind="ac")) == 3
+
+
+# ---------------------------------------------------------------- TASK-080：写请求预期归属 engagement_id
+
+def test_expected_engagement_mismatch_rejected_and_correct_one_accepted(portal, data_dir, monkeypatch) -> None:
+    """TASK-080 §B-6：前端写请求自动带页面预期归属 engagement_id，服务端 _check_engagement 校验。
+    项目 e2 会话（Cookie+CSRF）提交 CR / 上传时 body 带 engagement_id=e1 → 403 engagement_forbidden，
+    e1 / e2 均不新增对象；反向 e1 会话 body e2 → 同样 403 且无对象；
+    同项目 body 带正确 engagement_id → CR 201、上传 201、AC 批准 200（自动附加字段不破坏正常写入）。
+    修复前：服务端不认 body 归属、按 Cookie 会话落盘 ⇒ e2 会话的“甲正文”写进 e2 → 红。"""
+    monkeypatch.setattr(http_api, "UPLOAD_SCANNER", lambda _p: "clean")
+    e1 = _login(portal, data_dir, eid="e1", email="a@c.com", role=REVIEWER)
+    e2 = _login(portal, data_dir, eid="e2", email="b@c.com", role=REVIEWER)
+    blob = base64.b64encode(b"hi").decode()
+
+    # e2 会话 + 预期归属 e1（模拟旧标签页甲被换成乙的 Cookie）→ 403，两边都不落对象
+    r = e2.post("/api/portal/change-requests", {"engagement_id": "e1", "title": "甲的正文",
+                                                "description": "d"})
+    assert r.status == 403 and r.code == "engagement_forbidden"
+    r = e2.post("/api/portal/uploads", {"engagement_id": "e1", "filename": "a.txt",
+                                        "content_type": "text/plain", "content_base64": blob})
+    assert r.status == 403 and r.code == "engagement_forbidden"
+    assert change_requests.list_change_requests(data_dir, "e1") == []
+    assert change_requests.list_change_requests(data_dir, "e2") == []
+    assert uploads.list_uploads(data_dir, "e1") == []
+    assert uploads.list_uploads(data_dir, "e2") == []
+
+    # 反向：e1 会话 body 带 e2 → 403 且 e2 无对象
+    r = e1.post("/api/portal/change-requests", {"engagement_id": "e2", "title": "t",
+                                                "description": "d"})
+    assert r.status == 403 and r.code == "engagement_forbidden"
+    r = e1.post("/api/portal/uploads", {"engagement_id": "e2", "filename": "a.txt",
+                                        "content_type": "text/plain", "content_base64": blob})
+    assert r.status == 403 and r.code == "engagement_forbidden"
+    assert change_requests.list_change_requests(data_dir, "e2") == []
+    assert uploads.list_uploads(data_dir, "e2") == []
+    assert change_requests.list_change_requests(data_dir, "e1") == []
+    assert uploads.list_uploads(data_dir, "e1") == []
+
+    # 同项目 body 带正确 engagement_id → 正常写入
+    r = e1.post("/api/portal/change-requests", {"engagement_id": "e1", "title": "t",
+                                                "description": "d"})
+    assert r.status == 201 and r.json["change_request"]["engagement_id"] == "e1"
+    r = e1.post("/api/portal/uploads", {"engagement_id": "e1", "filename": "a.txt",
+                                        "content_type": "text/plain", "content_base64": blob})
+    assert r.status == 201 and r.json["upload"]["engagement_id"] == "e1"
+    appr = _login(portal, data_dir, eid="e1", email="appr@c.com", role=APPROVER)
+    sha = appr.sha()
+    r = appr.post("/api/portal/approvals/ac", {"engagement_id": "e1", "ac_id": "AC-1",
+                                               "decision": "approved", "snapshot_sha256": sha})
+    assert r.status == 200 and r.json["status"]["state"] == "approved"
+    assert len(change_requests.list_change_requests(data_dir, "e1")) == 1
+    assert len(uploads.list_uploads(data_dir, "e1")) == 1

@@ -367,3 +367,67 @@ def test_frontend_get_session_adopts_rotated_csrf() -> None:
     m = re.search(r"export async function getSession\(\)[^{]*\{(.*?)\n\}", api, re.S)
     assert m, "api.ts 缺少 export async function getSession"
     assert "'/session'" in m.group(1) and "setCsrf(res.csrf_token)" in m.group(1)
+
+
+def test_frontend_active_session_and_recover_verifies_identity_before_token() -> None:
+    """TASK-080 §B-5：api.ts 保存页面绑定的 activeSession（仅模块内存）；
+    redeem / getSession 成功后写入；recoverCsrf 在 setCsrf / 返回 token 之前比较 session_id 与
+    engagement_id，不一致清 CSRF、抛 session_changed 且不返回 token。
+    修复前：recoverCsrf 只取 csrf_token，直接 setCsrf 并返回，不核身份 → 红。"""
+    raw = _sources()["api.ts"]
+    api = _strip_comments(raw)
+    # 模块内存变量（不是 localStorage / console）
+    assert re.search(r"let activeSession: SessionView \| null = null", api)
+    assert "localStorage" not in api and not re.search(r"console\.(log|info|debug|warn|error)", api)
+
+    m = re.search(r"export async function redeem\([^{]*\{(.*?)\n\}", api, re.S)
+    assert m, "api.ts 缺少 export async function redeem"
+    assert "activeSession = res.session" in m.group(1)
+
+    m = re.search(r"export async function getSession\(\)[^{]*\{(.*?)\n\}", api, re.S)
+    assert m, "api.ts 缺少 export async function getSession"
+    assert "activeSession = res.session" in m.group(1)
+
+    m = re.search(r"async function recoverCsrf\(\)[^{]*\{(.*?)\n\}", api, re.S)
+    assert m, "api.ts 缺少 recoverCsrf"
+    rec = m.group(1)
+    # 必须先核对身份：比较 session_id 与 engagement_id（还有 email / role）
+    assert "session_id" in rec and "engagement_id" in rec
+    assert "current.session_id === activeSession.session_id" in rec
+    assert "current.engagement_id === activeSession.engagement_id" in rec
+    # 不一致分支：clearCsrf + 抛 session_changed，分支内不 setCsrf、不返回 token
+    mb = re.search(r"if \(!sameIdentity\) \{(.*?)\n  \}", rec, re.S)
+    assert mb, "recoverCsrf 缺少 !sameIdentity 分支"
+    branch = mb.group(1)
+    assert "clearCsrf()" in branch
+    assert "throw new PortalApiError(401, 'session_changed'" in branch
+    assert "setCsrf" not in branch and "return token" not in branch
+    # 核对在 setCsrf(token) 之前；setCsrf/返回 token 在其中且仅在其中
+    idx_if = rec.index("if (!sameIdentity)")
+    idx_set = rec.index("setCsrf(token)")
+    idx_ret = rec.index("return token")
+    assert 0 <= idx_if < idx_set < idx_ret
+
+
+def test_frontend_request_injects_expected_engagement_id_for_writes() -> None:
+    """TASK-080 §B-5：request() 对非 GET 写请求体注入 activeSession.engagement_id（浅拷贝不改原对象），
+    csrf:false（redeem）不注入；body 已显式带 engagement_id 时不改（交给服务端 403）。
+    修复前：request() 原样 JSON.stringify(body)，写请求不带 engagement_id → 红。"""
+    api = _strip_comments(_sources()["api.ts"])
+    m = re.search(r"function withExpectedEngagement\((.*?)\n\}", api, re.S)
+    assert m, "api.ts 缺少 withExpectedEngagement"
+    helper = m.group(1)
+    assert "opts.csrf === false" in helper
+    assert "engagement_id: activeSession.engagement_id" in helper
+    assert "hasOwnProperty.call(body, 'engagement_id')" in helper      # 已显式带 ⇒ 不改
+    assert "{ ...(body as Record<string, unknown>), engagement_id" in helper  # 浅拷贝
+
+    m = re.search(r"async function request<T>\((.*?)\n\}", api, re.S)
+    assert m, "api.ts 缺少 request<T>"
+    body = m.group(1)
+    assert "method !== 'GET' ? withExpectedEngagement(body, opts) : body" in body
+    assert "JSON.stringify(outgoing)" in body
+    # 重试沿用同一已附加预期归属的 outgoing（不重新注入、不改原文）
+    assert "return request<T>(method, path, outgoing, { ...opts, csrfRetried: true })" in body
+    # redeem 仍是 csrf:false，不注入 engagement_id
+    assert re.search(r"'/auth/redeem', \{ token \}, \{ csrf: false \}", api)

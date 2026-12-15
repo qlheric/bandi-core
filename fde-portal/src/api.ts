@@ -6,6 +6,9 @@
 // - 邀请 raw token / OTP 不写 localStorage、不写 console，仅作为一次性请求体发送。
 // - TASK-069：所有批准 / OTP 请求必须带客户正在审阅的版本 snapshot_sha256（取 EngagementView 顶层），
 //   服务端只验不代换；内容已变化时返回 409 snapshot_stale，由界面刷新后重新审阅。
+// - TASK-080：模块内存保存本页面绑定的会话身份 activeSession（不写 localStorage / console）；
+//   写请求自动附带页面预期归属 engagement_id（服务端 _check_engagement 校验）；
+//   CSRF 恢复前先核对 GET /session 返回的会话身份，不一致立即停止重放并报 session_changed。
 
 import type {
   ChangeRequest,
@@ -15,6 +18,7 @@ import type {
   PortalUpload,
   RedeemResponse,
   SessionResponse,
+  SessionView,
 } from './types'
 
 const API_BASE = '/api/portal'
@@ -38,6 +42,11 @@ export class PortalApiError extends Error {
     this.code = code
   }
 }
+
+// ---------------------------------------------------------------- 页面会话身份（TASK-080）
+
+/** 本页面启动 / 兑换时绑定的会话身份；仅模块内存，刷新即重建。 */
+let activeSession: SessionView | null = null
 
 // ---------------------------------------------------------------- CSRF 存取
 
@@ -74,17 +83,46 @@ interface RequestOptions {
   csrfRetried?: boolean
 }
 
-/** TASK-079 多标签页衔接：另一标签页调 GET /session 轮换了 CSRF，本页旧值失效（403 csrf_failed）。
- *  这里调一次 GET /session（同源 Cookie，不要求 CSRF）取新 csrf_token 写回；无 token / 失败返回空串。 */
+/** TASK-080：给写请求 body 附带本页面预期归属 engagement_id（浅拷贝，不改调用方对象）。
+ *  - csrf:false（auth/redeem）不附加；
+ *  - 只处理普通 JSON 对象（含 {}），数组 / 原始值 / null 原样返回；
+ *  - body 已显式带 engagement_id 时原样交给服务端校验（不一致由服务端 403，前端不覆盖）。 */
+function withExpectedEngagement(body: unknown, opts: RequestOptions): unknown {
+  if (opts.csrf === false) return body
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return body
+  if (Object.prototype.hasOwnProperty.call(body, 'engagement_id')) return body
+  if (!activeSession || !activeSession.engagement_id) return body
+  return { ...(body as Record<string, unknown>), engagement_id: activeSession.engagement_id }
+}
+
+/** TASK-079 多标签页衔接 + TASK-080 身份绑定：
+ *  另一标签页调 GET /session 轮换了 CSRF，本页旧值失效（403 csrf_failed），这里调一次 GET /session
+ *  取新 csrf_token。但标签页可能已被另一个项目的邀请兑换接管（Cookie 换成别的项目），
+ *  因此在 setCsrf / 返回 token 之前必须核对响应里的会话身份与本页面 activeSession 一致：
+ *  不一致 ⇒ 不 setCsrf、不返回 token，clearCsrf() 并抛 session_changed，调用方停止重放。
+ *  身份一致且 token 非空才 setCsrf(token) 并返回；GET 失败 / 无 token 返回空串。 */
 async function recoverCsrf(): Promise<string> {
+  let res: { csrf_token?: string; session?: SessionView } | null = null
   try {
-    const res = await request<{ csrf_token?: string }>('GET', '/session')
-    const token = res && typeof res.csrf_token === 'string' ? res.csrf_token : ''
-    if (token) setCsrf(token)
-    return token
+    res = await request<{ csrf_token?: string; session?: SessionView }>('GET', '/session')
   } catch {
     return ''
   }
+  const current = res && res.session ? res.session : null
+  const token = res && typeof res.csrf_token === 'string' ? res.csrf_token : ''
+  const sameIdentity = !!activeSession && !!current
+    && current.session_id === activeSession.session_id
+    && current.engagement_id === activeSession.engagement_id
+    && current.email === activeSession.email
+    && current.role === activeSession.role
+  if (!sameIdentity) {
+    clearCsrf()
+    throw new PortalApiError(401, 'session_changed', '当前登录会话已切换，请重新打开本项目邀请链接')
+  }
+  activeSession = current
+  if (!token) return ''
+  setCsrf(token)
+  return token
 }
 
 async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown,
@@ -95,6 +133,8 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown,
     const token = getCsrf()
     if (token) headers[CSRF_HEADER] = token
   }
+  // TASK-080：非 GET 写请求统一注入页面预期归属；重试沿用同一已附加的 outgoing
+  const outgoing = method !== 'GET' ? withExpectedEngagement(body, opts) : body
   let res: Response
   try {
     res = await fetch(API_BASE + path, {
@@ -102,7 +142,7 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown,
       headers,
       credentials: 'same-origin',
       cache: 'no-store',
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: outgoing === undefined ? undefined : JSON.stringify(outgoing),
     })
   } catch {
     throw new PortalApiError(0, 'network_error', '无法连接 Portal 服务，请检查网络后重试')
@@ -121,10 +161,11 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown,
     const code = (err && err.code) || `http_${res.status}`
     // TASK-079：仅 403 csrf_failed 的非 GET 写请求、且本次未重试过 ⇒ 恢复 CSRF 后只重试一次。
     // 服务端在业务逻辑前就因 CSRF 拒绝，故重试不会重复创建业务对象；其它 401/403/5xx/网络错误不重试。
+    // TASK-080：recoverCsrf 身份不一致时抛 session_changed，直接向上抛给调用方、不重试原请求。
     if (res.status === 403 && code === 'csrf_failed' && method !== 'GET' && opts.csrf !== false
       && !opts.csrfRetried) {
       const fresh = await recoverCsrf()
-      if (fresh) return request<T>(method, path, body, { ...opts, csrfRetried: true })
+      if (fresh) return request<T>(method, path, outgoing, { ...opts, csrfRetried: true })
     }
     throw new PortalApiError(
       res.status,
@@ -141,14 +182,17 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown,
 export async function redeem(token: string): Promise<RedeemResponse> {
   const res = await request<RedeemResponse>('POST', '/auth/redeem', { token }, { csrf: false })
   setCsrf(res.csrf_token)
+  activeSession = res.session
   return res
 }
 
 /** 查当前会话。TASK-075：后端每次 GET /session 都会轮换 CSRF 并返回新 csrf_token（旧的立即失效），
- *  这里以其为准写回 sessionStorage —— CSRF 丢失（如新标签页）时刷新页面即可恢复写能力。 */
+ *  这里以其为准写回 sessionStorage —— CSRF 丢失（如新标签页）时刷新页面即可恢复写能力。
+ *  TASK-080：同时把返回的会话身份保存为页面预期归属 activeSession。 */
 export async function getSession(): Promise<SessionResponse> {
   const res = await request<SessionResponse & { csrf_token?: string }>('GET', '/session')
   if (res && typeof res.csrf_token === 'string' && res.csrf_token) setCsrf(res.csrf_token)
+  if (res && res.session) activeSession = res.session
   return res
 }
 
