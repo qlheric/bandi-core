@@ -2727,6 +2727,26 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
     # ── T19c：派活（2D）───────────────────────────────────────────
 
+    def _engagement_level_blocker(self, engagement_id: str, *task_levels: Any) -> str:
+        """TASK-074：按 Engagement 权威等级评估云派单 ⇒ 空串=放行，否则=拒绝原因。
+
+        * Engagement 读不到/非法（含路径穿越）⇒ 按 L3 拒绝（fail-closed）；
+        * 生效等级 = Engagement 等级与各任务侧等级里最严的那个（只紧不松）；
+        * 只用于闸门评估，不回写任务记录。
+        """
+        from v2.fde import store as fde_store_mod
+
+        try:
+            engagement = fde_store_mod.load_engagement(Path(self.app.data_dir), engagement_id)
+        except (ValueError, TypeError, OSError):
+            return "Engagement 不存在或无法读取：按 L3 处理，禁止派云模型"
+        effective = policy_mod.effective_data_level(engagement.data_level)
+        for level in task_levels:
+            effective = policy_mod.effective_data_level(effective, level)
+        return policy_mod.cloud_dispatch_blocker(
+            {"engagement_id": engagement_id, "data_level": effective}
+        )
+
     def _serve_dispatch(self, body: Mapping[str, Any]) -> None:
         """`POST /api/dispatch` —— 派一条活给 worker（**异步**）。
 
@@ -2830,12 +2850,29 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     )
                     return
 
+        # TASK-074：数据分级闸 —— Engagement 的 data_level 是唯一权威。
+        # * 绑定任务已有 engagement_id ⇒ 以任务为准，请求体不得改成别的项目；
+        # * 有 engagement_id ⇒ 读 Engagement 权威等级，任务/请求体等级只能更严；
+        # * 无 engagement_id 的旧内部任务 ⇒ 保持原兼容行为（显式技术债）。
         gate_task: dict[str, Any] = dict(bound_task or {})
-        if body.get("engagement_id"):
-            gate_task["engagement_id"] = str(body.get("engagement_id") or "")
-        if body.get("data_level"):
-            gate_task["data_level"] = str(body.get("data_level") or "")
-        blocker = policy_mod.cloud_dispatch_blocker(gate_task)
+        bound_eid = str((bound_task or {}).get("engagement_id") or "").strip()
+        body_eid = str(body.get("engagement_id") or "").strip()
+        if bound_eid and body_eid and body_eid != bound_eid:
+            blocker = "请求体 engagement_id 与绑定任务不一致；不得换项目降级，拒绝派单"
+            self._finish_write_log(write_log, entry_id, action, started, "error", blocker)
+            self._send_coded_error(403, "engagement_mismatch", blocker)
+            return
+        engagement_id = bound_eid or body_eid
+        if engagement_id:
+            blocker = self._engagement_level_blocker(
+                engagement_id,
+                (bound_task or {}).get("data_level"),
+                body.get("data_level"),
+            )
+        else:
+            if body.get("data_level"):
+                gate_task["data_level"] = str(body.get("data_level") or "")
+            blocker = policy_mod.cloud_dispatch_blocker(gate_task)
         if blocker:
             self._finish_write_log(write_log, entry_id, action, started, "error", blocker)
             self._send_coded_error(403, "data_level_blocked", blocker)
@@ -3020,6 +3057,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._finish_write_log(write_log, entry_id, action, started, "error", "task not found")
             self._send_coded_error(404, "not_found", f"没有这个任务：{task_id}")
             return
+        # TASK-074：Orca 派单同样先过数据分级闸（Engagement 权威等级），
+        # 不能只靠 orca gate 放过 L2/L3；无 engagement_id 的旧任务保持原行为。
+        engagement_id = str(task.get("engagement_id") or "").strip()
+        if engagement_id:
+            level_blocker = self._engagement_level_blocker(engagement_id, task.get("data_level"))
+            if level_blocker:
+                self._finish_write_log(write_log, entry_id, action, started, "error", level_blocker)
+                self._send_coded_error(403, "data_level_blocked", level_blocker)
+                return
         blocker = policy_mod.orca_dispatch_blocker(task)
         if blocker:
             if "批准" in blocker:

@@ -15,6 +15,10 @@ AUTO_ACCEPT_TYPES = frozenset({"test", "report"})
 AUTO_ACCEPT_VERDICTS = frozenset({"PASS"})
 DATA_LEVELS = frozenset({"L1", "L2", "L3"})
 CLOUD_ALLOWED_LEVELS = frozenset({"L1"})
+#: 数据分级严格度（TASK-074）：数值越大越严；L3 压 L2 压 L1。
+DATA_LEVEL_RANK = {"L1": 1, "L2": 2, "L3": 3}
+#: 兜底等级：未知/缺失/非法一律按最严处理（fail-closed）。
+STRICTEST_DATA_LEVEL = "L3"
 
 
 def run_budget() -> dict[str, Any]:
@@ -57,15 +61,45 @@ def orca_dispatch_blocker(task: Mapping[str, Any]) -> str:
     return ""
 
 
+def _normalize_level(value: Any) -> str:
+    """等级规整口径：去首尾空白 + 转大写（与 ``cloud_dispatch_blocker`` 一致）。"""
+    return str(value or "").strip().upper()
+
+
+def effective_data_level(engagement_level: Any, task_level: Any = "") -> str:
+    """合成「生效数据等级」（TASK-074）：Engagement 等级是唯一权威，任务只能更严。
+
+    * Engagement 等级缺失/非法 ⇒ ``"L3"``（fail-closed）；
+    * 任务等级为空 ⇒ 用 Engagement 等级；
+    * 任务等级有效 ⇒ 取两者中更严的（L3 > L2 > L1）；
+    * 任务等级非空但未知 ⇒ ``"L3"``。
+
+    用法：``effective_data_level(eng.data_level, task.get("data_level"))``，
+    结果只用于闸门评估，不回写任务记录。
+    """
+    eng = _normalize_level(engagement_level)
+    if eng not in DATA_LEVELS:
+        return STRICTEST_DATA_LEVEL
+    task = _normalize_level(task_level)
+    if not task:
+        return eng
+    if task not in DATA_LEVELS:
+        return STRICTEST_DATA_LEVEL
+    return task if DATA_LEVEL_RANK[task] > DATA_LEVEL_RANK[eng] else eng
+
+
 def cloud_dispatch_blocker(task: Mapping[str, Any]) -> str:
     """数据分级 → 云端模型派单闸。
 
     新 FDE 任务带 ``engagement_id`` 时必须有 ``data_level``；未定级 ⇒ 拒绝。
     L2/L3 禁止走云模型；L1 才允许。旧内部任务（无 engagement_id）保持兼容，
     这是显式技术债，不声称旧链路已经 fail-closed。
+
+    TASK-074：带 ``engagement_id`` 的调用方应先用 ``effective_data_level`` 以
+    Engagement 权威等级合成 ``data_level`` 再调用本函数。
     """
     engagement_id = str(task.get("engagement_id") or "").strip()
-    level = str(task.get("data_level") or "").strip().upper()
+    level = _normalize_level(task.get("data_level"))
     if not level:
         if engagement_id:
             return "FDE 任务缺少 data_level：未定级按 L3，禁止派云模型"
