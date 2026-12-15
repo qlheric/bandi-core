@@ -468,7 +468,9 @@ def _map_kernel_error(exc: PortalError) -> HttpError:
     if isinstance(exc, portal_snapshots.SnapshotError):
         return HttpError(404 if code in ("not_found", "engagement_missing") else 500, code, message)
     if isinstance(exc, portal_otp.OtpError):
-        return HttpError(400, f"otp_{code}", message)
+        if code == "rate_limited":   # TASK-076：申请频控 → 429
+            return HttpError(429, "otp_rate_limited", message)
+        return HttpError(400, f"otp_{code}", message)   # 含 otp_superseded / otp_invalid_code 等
     if isinstance(exc, portal_cr.ChangeRequestError):
         return HttpError(_CR_STATUS.get(code, 400), code, message)
     if isinstance(exc, portal_approvals.ApprovalError):

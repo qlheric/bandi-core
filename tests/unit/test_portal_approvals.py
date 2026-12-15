@@ -3,6 +3,8 @@
 注意：断言 raw OTP 不落盘时只比较“命中的文件路径列表”，避免失败回显把 code 打到输出里。
 TASK-069：OTP 绑定（快照, 步骤, 邮箱）；批准只接受客户提交的当前快照 SHA；损坏快照不被覆盖。
 TASK-071：“当前” = FDE 显式发布的版本（_seal = seal_snapshot = publish_release）；批准从不发布 / 封存。
+TASK-076：OTP 加盐 / 同邮箱 60s 冷却 + 1h 10 次 / 新申请作废旧挑战；AC 幂等只认最新决定（改票追加）。
+同邮箱多次申请 OTP 时用 NOW + 61s 递增注入时间，绝不真等。
 """
 from __future__ import annotations
 
@@ -682,7 +684,8 @@ def test_go_live_otp_for_snapshot_a_cannot_be_used_on_b_or_risk(data_dir: Path) 
     # 同快照 B、同邮箱 RISK，但 OTP 绑定的是 business 步 → 不能给 risk 步用
     wrong_step = otp.request_otp(data_dir, engagement_id="e1", email=RISK, now=NOW,
                                  snapshot_sha256=b, step="business")
-    _go_live(data_dir, b, email=BIZ, step="business")
+    # TASK-076：BIZ 第二次申请须过 60s 冷却（注入时间，不真等）
+    _go_live(data_dir, b, email=BIZ, step="business", now=NOW + timedelta(seconds=61))
     with pytest.raises(OtpError) as exc:
         approvals.approve_go_live(
             data_dir, engagement_id="e1", actor_email=RISK, actor_role=APPROVER,
@@ -819,3 +822,225 @@ def test_raw_otp_never_written_to_disk_or_audit(data_dir: Path, monkeypatch) -> 
     acts = _actions(data_dir)
     assert acts.count("otp_issued") == 2 and acts.count("otp_verified") == 2
     assert acts.count("approval_recorded") == 2
+
+
+# ---------------------------------------------------------------- F. TASK-076 OTP 硬化
+
+def _otp_record(data_dir: Path, challenge_id: str) -> dict:
+    return json.loads((otp.otp_dir(data_dir, "e1") / f"{challenge_id}.json").read_text(encoding="utf-8"))
+
+
+def test_otp_code_hash_is_salted_per_challenge(data_dir: Path, monkeypatch) -> None:
+    """同一个码两次签发（不同时刻）：code_hash 不同、都不等于无盐 hash_token(code)；记录带 32 位 hex salt；
+    盘上 / 审计不含 raw code。修复前：code_hash = sha256(code) 无盐 ⇒ 两次相同且等于 hash_token → 红。"""
+    fixed = "246813"
+    monkeypatch.setattr(otp, "_generate_code", lambda: fixed)
+    first = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW, **BIND)
+    second = otp.request_otp(data_dir, engagement_id="e1", email=BIZ,
+                             now=NOW + timedelta(seconds=61), **BIND)
+    r1, r2 = _otp_record(data_dir, first.challenge_id), _otp_record(data_dir, second.challenge_id)
+    unsalted = auth.hash_token(fixed)
+    for rec in (r1, r2):
+        assert len(rec["salt"]) == 32 and all(ch in "0123456789abcdef" for ch in rec["salt"])
+        assert len(rec["code_hash"]) == 64 and rec["code_hash"] != unsalted
+        assert "code" not in rec and "superseded_at" in rec
+    assert r1["salt"] != r2["salt"]
+    assert r1["code_hash"] != r2["code_hash"]
+    assert _files_containing(data_dir, fixed) == []
+    assert [row["action"] for row in auth.read_audit(data_dir)
+            if fixed in json.dumps(row, ensure_ascii=False)] == []
+    ok = otp.verify_otp(data_dir, challenge_id=second.challenge_id, code=fixed, engagement_id="e1",
+                        email=BIZ, now=NOW + timedelta(seconds=62), **BIND)
+    assert ok["consumed_at"]
+
+
+def test_otp_same_email_cooldown_60s(data_dir: Path) -> None:
+    """同邮箱 < 60s 再申请 → rate_limited：不落新 challenge、不写审计；被拒请求不推后窗口（+60s 即可）；
+    不同邮箱不共享冷却。修复前：无频控 ⇒ 第二次直接签发 → 红。"""
+    otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW, **BIND)
+    for dt in (0, 1, 59):
+        with pytest.raises(OtpError) as exc:
+            otp.request_otp(data_dir, engagement_id="e1", email=" BIZ@client.com ",
+                            now=NOW + timedelta(seconds=dt), **BIND)
+        assert exc.value.code == "rate_limited"
+    assert len(_otp_files(data_dir)) == 1
+    assert _actions(data_dir).count("otp_issued") == 1
+    # 不同邮箱：不共享冷却
+    otp.request_otp(data_dir, engagement_id="e1", email=RISK, now=NOW + timedelta(seconds=30), **BIND)
+    # 恰好 60s：允许（失败请求没有推后窗口）
+    otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW + timedelta(seconds=60), **BIND)
+    assert len(_otp_files(data_dir)) == 3
+    assert _actions(data_dir).count("otp_issued") == 3
+
+
+def test_otp_hourly_limit_10_rolling_window(data_dir: Path) -> None:
+    """滚动 1 小时内已签发 10 次 → 第 11 次 rate_limited；最早一次滑出窗口后恢复，随后又满。
+    修复前：无频控 ⇒ 第 11 次签发成功 → 红。"""
+    for i in range(10):
+        otp.request_otp(data_dir, engagement_id="e1", email=BIZ,
+                        now=NOW + timedelta(seconds=61 * i), **BIND)
+    with pytest.raises(OtpError) as exc:
+        otp.request_otp(data_dir, engagement_id="e1", email=BIZ,
+                        now=NOW + timedelta(seconds=61 * 10), **BIND)
+    assert exc.value.code == "rate_limited"
+    with pytest.raises(OtpError) as exc:   # 窗口内最后时刻仍满
+        otp.request_otp(data_dir, engagement_id="e1", email=BIZ,
+                        now=NOW + timedelta(hours=1) - timedelta(seconds=1), **BIND)
+    assert exc.value.code == "rate_limited"
+    assert len(_otp_files(data_dir)) == 10
+    # 第 1 次（NOW）滑出窗口 → 恢复
+    otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW + timedelta(hours=1), **BIND)
+    assert len(_otp_files(data_dir)) == 11
+    with pytest.raises(OtpError) as exc:   # 冷却已过（60s），但窗口内又是 10 次（61s..549s 共 9 次 + 1h 那次）
+        otp.request_otp(data_dir, engagement_id="e1", email=BIZ,
+                        now=NOW + timedelta(hours=1, seconds=60), **BIND)
+    assert exc.value.code == "rate_limited"
+    # 另一个邮箱不受影响
+    otp.request_otp(data_dir, engagement_id="e1", email=RISK, now=NOW + timedelta(seconds=610), **BIND)
+
+
+def test_new_otp_request_supersedes_old_unconsumed(data_dir: Path) -> None:
+    """新申请作废同 (engagement, email) 旧的未消费 challenge：旧码 → superseded（不消费、不计失败），
+    新码成功；已消费记录保持 used，不被标作废。修复前：旧码照样通过 → 红。"""
+    old = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW, **BIND)
+    other = otp.request_otp(data_dir, engagement_id="e1", email=RISK, now=NOW, **BIND)
+    new = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW + timedelta(seconds=61), **BIND)
+    rec = _otp_record(data_dir, old.challenge_id)
+    assert rec["superseded_at"] and rec["consumed_at"] == ""
+    assert _otp_record(data_dir, other.challenge_id)["superseded_at"] == ""   # 他人不受影响
+    for _ in range(2):
+        with pytest.raises(OtpError) as exc:
+            otp.verify_otp(data_dir, challenge_id=old.challenge_id, code=old.code, engagement_id="e1",
+                           email=BIZ, now=NOW + timedelta(seconds=62), **BIND)
+        assert exc.value.code == "superseded"
+    rec = _otp_record(data_dir, old.challenge_id)
+    assert rec["consumed_at"] == "" and rec["failed_attempts"] == 0
+    assert "otp_failed" not in _actions(data_dir)
+    assert _otp_record(data_dir, new.challenge_id)["superseded_at"] == ""
+    otp.verify_otp(data_dir, challenge_id=new.challenge_id, code=new.code, engagement_id="e1",
+                   email=BIZ, now=NOW + timedelta(seconds=63), **BIND)
+    # 已消费的 new 在下一次申请后仍是 used（不被改成 superseded）
+    otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW + timedelta(seconds=200), **BIND)
+    assert _otp_record(data_dir, new.challenge_id)["superseded_at"] == ""
+    with pytest.raises(OtpError) as exc:
+        otp.verify_otp(data_dir, challenge_id=new.challenge_id, code=new.code, engagement_id="e1",
+                       email=BIZ, now=NOW + timedelta(seconds=201), **BIND)
+    assert exc.value.code == "used"
+
+
+def test_superseded_go_live_otp_cannot_approve(data_dir: Path) -> None:
+    """Go-Live：同一人重新申请后，旧 OTP 不能再批准（superseded、不写批准），新 OTP 可以。"""
+    sha = _seal(data_dir)
+    old = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=BIZ,
+                                        snapshot_sha256=sha, step="business", now=NOW)
+    new = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=BIZ,
+                                        snapshot_sha256=sha, step="business",
+                                        now=NOW + timedelta(seconds=61))
+    kw = dict(engagement_id="e1", actor_email=BIZ, actor_role=APPROVER, approval_role="business",
+              snapshot_sha256=sha, now=NOW + timedelta(seconds=62))
+    with pytest.raises(OtpError) as exc:
+        approvals.approve_go_live(data_dir, otp_challenge_id=old.challenge_id, otp_code=old.code, **kw)
+    assert exc.value.code == "superseded"
+    assert approvals.list_approvals(data_dir, "e1") == []
+    rec = approvals.approve_go_live(data_dir, otp_challenge_id=new.challenge_id, otp_code=new.code, **kw)
+    assert rec.otp_verified and rec.step == "business"
+
+
+def test_go_live_otp_business_errors_do_not_consume_rate_quota(data_dir: Path) -> None:
+    """request_go_live_otp 的 wrong_step 等业务错误不写 challenge ⇒ 不占冷却；频控错误码 rate_limited。"""
+    sha = _seal(data_dir)
+    with pytest.raises(ApprovalError) as exc:
+        approvals.request_go_live_otp(data_dir, engagement_id="e1", email=RISK,
+                                      snapshot_sha256=sha, step="risk", now=NOW)
+    assert exc.value.code == "wrong_step"
+    assert _otp_files(data_dir) == []
+    _go_live(data_dir, sha, email=BIZ, step="business", now=NOW)
+    # RISK 1 秒后申请成功（前面 wrong_step 没有消耗冷却）
+    approvals.request_go_live_otp(data_dir, engagement_id="e1", email=RISK,
+                                  snapshot_sha256=sha, step="risk", now=NOW + timedelta(seconds=1))
+    with pytest.raises(OtpError) as exc:
+        approvals.request_go_live_otp(data_dir, engagement_id="e1", email=RISK,
+                                      snapshot_sha256=sha, step="risk", now=NOW + timedelta(seconds=2))
+    assert exc.value.code == "rate_limited"
+
+
+def test_legacy_otp_without_salt_fails_closed(data_dir: Path) -> None:
+    """旧格式（无 salt、code_hash = 无盐 sha256(code)）即便码正确也不通过：invalid，不消费、不计失败、不崩溃。"""
+    issued = otp.request_otp(data_dir, engagement_id="e1", email=BIZ, now=NOW, **BIND)
+    path = _otp_files(data_dir)[0]
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    del rec["salt"], rec["superseded_at"]
+    rec["code_hash"] = auth.hash_token(issued.code)   # 模拟 TASK-076 之前的无盐记录
+    path.write_text(json.dumps(rec), encoding="utf-8")
+    with pytest.raises(OtpError) as exc:
+        otp.verify_otp(data_dir, challenge_id=issued.challenge_id, code=issued.code,
+                       engagement_id="e1", email=BIZ, now=NOW, **BIND)
+    assert exc.value.code == "invalid"
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    assert rec["consumed_at"] == "" and rec["failed_attempts"] == 0
+    assert "otp_verified" not in _actions(data_dir)
+
+
+# ---------------------------------------------------------------- G. TASK-076 AC 幂等 / 改票
+
+def _ac(data_dir: Path, sha: str, *, email: str = "a@client.com", decision: str = "approved",
+        now: datetime = NOW, ac_id: str = "AC-1") -> approvals.ApprovalRecord:
+    return approvals.approve_ac(data_dir, engagement_id="e1", ac_id=ac_id, actor_email=email,
+                                actor_role=APPROVER, snapshot_sha256=sha, decision=decision, now=now)
+
+
+def test_ac_approve_reject_approve_appends_and_latest_wins(data_dir: Path) -> None:
+    """approve → reject → approve：第三次必须追加新记录（3 条记录 / 3 条审计，最终 approved）；
+    之后同值重试幂等不新增。修复前：第三次命中历史里的第一条 approve 直接返回 ⇒ 只有 2 条、最终 rejected → 红。"""
+    sha = _seal(data_dir)
+    first = _ac(data_dir, sha, now=NOW)
+    second = _ac(data_dir, sha, decision="rejected", now=NOW + timedelta(seconds=1))
+    third = _ac(data_dir, sha, now=NOW + timedelta(seconds=2))
+    assert second.approval_id != first.approval_id
+    assert third.approval_id not in (first.approval_id, second.approval_id)
+    assert third.decision == "approved" and third.created_at > second.created_at
+    recs = approvals.list_approvals(data_dir, "e1", kind="ac", subject_id="AC-1")
+    assert [r.decision for r in recs] == ["approved", "rejected", "approved"]
+    assert recs[-1] == third
+    assert _actions(data_dir).count("approval_recorded") == 3
+    # 同值重试（与最新有效决定相同）→ 幂等返回最新记录，不新增记录 / 审计
+    again = _ac(data_dir, sha, now=NOW + timedelta(seconds=3))
+    assert again == third
+    assert len(approvals.list_approvals(data_dir, "e1", kind="ac")) == 3
+    assert _actions(data_dir).count("approval_recorded") == 3
+
+
+def test_ac_same_email_reject_is_new_record(data_dir: Path) -> None:
+    """同邮箱 approve 后 reject：改票追加新记录（历史不改），最新为 rejected；再 reject 幂等。"""
+    sha = _seal(data_dir)
+    first = _ac(data_dir, sha, now=NOW)
+    flip = _ac(data_dir, sha, decision="rejected", now=NOW + timedelta(seconds=1))
+    assert flip.approval_id != first.approval_id and flip.decision == "rejected"
+    recs = approvals.list_approvals(data_dir, "e1", kind="ac")
+    assert [r.decision for r in recs] == ["approved", "rejected"] and recs[0] == first
+    assert _ac(data_dir, sha, decision="rejected", now=NOW + timedelta(seconds=2)) == flip
+    assert len(approvals.list_approvals(data_dir, "e1", kind="ac")) == 2
+
+
+def test_ac_other_approver_appends_and_other_ac_independent(data_dir: Path) -> None:
+    """不同审批人同决定 → 追加（不复用别人的记录）；不同 AC 各自独立幂等。"""
+    sha = _seal(data_dir)
+    a = _ac(data_dir, sha, email="a@client.com", now=NOW)
+    b = _ac(data_dir, sha, email="b@client.com", now=NOW + timedelta(seconds=1))
+    assert b.approval_id != a.approval_id and b.email == "b@client.com"
+    assert _ac(data_dir, sha, email="b@client.com", now=NOW + timedelta(seconds=2)) == b
+    other = _ac(data_dir, sha, email="b@client.com", ac_id="AC-2", now=NOW + timedelta(seconds=3))
+    assert other.subject_id == "AC-2"
+    assert len(approvals.list_approvals(data_dir, "e1", kind="ac", subject_id="AC-1")) == 2
+    assert len(approvals.list_approvals(data_dir, "e1", kind="ac", subject_id="AC-2")) == 1
+
+
+def test_ac_old_snapshot_record_not_used_for_idempotency(data_dir: Path) -> None:
+    """旧快照上的同值记录不参与当前版本幂等：发布 B 后同人同决定 → 追加 B 上的新记录。"""
+    a = _seal(data_dir)
+    old = _ac(data_dir, a, now=NOW)
+    fde_store.save_ard(data_dir, _ard(version=2, statement="首屏 < 1s"))
+    b = _seal(data_dir)
+    new = _ac(data_dir, b, now=NOW + timedelta(seconds=1))
+    assert new.approval_id != old.approval_id and new.snapshot_sha256 == b
+    assert [r.snapshot_sha256 for r in approvals.list_approvals(data_dir, "e1", kind="ac")] == [a, b]

@@ -179,7 +179,11 @@ def approve_ac(
     comment: str = "",
     now: datetime | None = None,
 ) -> ApprovalRecord:
-    """AC 单签；同邮箱 + 同 AC + 同快照 + 同决定 → 幂等返回已有记录。"""
+    """AC 单签（TASK-076 幂等 / 改票语义）。
+
+    幂等只看该 AC + 当前快照上**最新一条**记录：其 email 与 decision 都与本次请求相同 → 原样返回它
+    （不新增记录 / 审计）；否则（同邮箱改票、他人追加、approve→reject→approve 等）一律追加新记录，
+    历史 append-only 不改，最终状态以最新一条为准。旧快照记录不参与当前版本幂等。"""
     ts = _now(now)
     email = _check_actor(actor_email, actor_role)
     _check_decision(decision)
@@ -188,9 +192,10 @@ def approve_ac(
         snap = _require_current(data_dir, engagement_id, snapshot_sha256)
         if ac_id not in ac_ids_of(snap.payload):
             raise ApprovalError("ac_not_found", f"AC 不存在于已发布版本：{ac_id}")
-        for old in list_approvals(data_dir, engagement_id, kind="ac", subject_id=ac_id):
-            if old.email == email and old.snapshot_sha256 == snapshot_sha256 and old.decision == decision:
-                return old  # 幂等：不重复写、不重复审计
+        current = [r for r in list_approvals(data_dir, engagement_id, kind="ac", subject_id=ac_id)
+                   if r.snapshot_sha256 == snapshot_sha256]
+        if current and current[-1].email == email and current[-1].decision == decision:
+            return current[-1]  # 幂等：只认“当前有效决定”的同值重试，不重复写、不重复审计
         rec = ApprovalRecord(
             approval_id=_new_approval_id(ts), engagement_id=engagement_id, kind="ac",
             subject_id=ac_id, snapshot_sha256=snapshot_sha256, step="ac", email=email,

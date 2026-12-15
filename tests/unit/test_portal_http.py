@@ -5,6 +5,8 @@
 TASK-069：批准 / OTP 必须回传 GET 拿到的顶层 snapshot_sha256；路由不再替客户封存“当前”。
 TASK-071：客户只看 FDE 显式发布的版本 ⇒ 夹具种完数据即发布；“内容变化”= 改 ARD + 显式再发布。
 TASK-075：写路由先认证 / CSRF 再读 body；chunked 411；25MiB 上传过 HTTP；XFP 信任开关；GET /session 轮换 CSRF。
+TASK-076：OTP 同邮箱 60s 冷却 → 429 otp_rate_limited；旧挑战作废 → 400 otp_superseded；AC 改票按最新状态。
+同邮箱第二次申请 OTP 用 _shift_otp_clock 把 OTP 模块时钟前拨 61s，绝不真等。
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import math
 import re
 import sys
 import threading
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -200,6 +203,13 @@ def _snapshot_files(data_dir: Path, eid: str = "e1") -> list[str]:
 
 def _otp_files(data_dir: Path, eid: str = "e1") -> list[Path]:
     return sorted(otp.otp_dir(data_dir, eid).glob("*.json"))
+
+
+def _shift_otp_clock(monkeypatch, seconds: int) -> None:
+    """TASK-076：OTP 模块里“未注入时间”的调用一律前拨 seconds 秒（模拟已过冷却），显式 now 不受影响。"""
+    real = auth._now
+    monkeypatch.setattr(otp, "_now",
+                        lambda now=None: real(now) if now is not None else real(None) + timedelta(seconds=seconds))
 
 
 # ---------------------------------------------------------------- 认证 / Cookie
@@ -620,7 +630,8 @@ def test_http_go_live_outdated_shows_history(portal, data_dir, monkeypatch) -> N
     assert gl["business"]["approver"] == "毕总" and gl["business"]["decision"] == "approved"
     assert gl["risk"] is None
 
-    # 在 B 上重新开始：business 批准后视图切回当前
+    # 在 B 上重新开始：business 批准后视图切回当前（TASK-076：同邮箱再申请须过 60s 冷却）
+    _shift_otp_clock(monkeypatch, 61)
     cid = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": b}).json["challenge_id"]
     r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "otp_challenge_id": cid,
                                                    "otp_code": fixed, "snapshot_sha256": b})
@@ -966,3 +977,69 @@ def test_internal_routes_unchanged(portal) -> None:
     r = call(portal, "GET", "/portalx")
     assert r.status == 404
     assert "error" in r.json and not isinstance(r.json["error"], dict)
+
+
+# ---------------------------------------------------------------- TASK-076 OTP 频控 / 作废 / AC 改票
+
+def test_map_kernel_error_otp_codes() -> None:
+    """rate_limited → 429 otp_rate_limited；superseded → 400 otp_superseded；其它保持 400 otp_<code>。"""
+    err = http_api._map_kernel_error(otp.OtpError("rate_limited", "x"))
+    assert (err.status, err.code) == (429, "otp_rate_limited")
+    err = http_api._map_kernel_error(otp.OtpError("superseded", "x"))
+    assert (err.status, err.code) == (400, "otp_superseded")
+    for code in ("invalid_code", "used", "locked", "expired", "mismatch", "not_found", "invalid"):
+        err = http_api._map_kernel_error(otp.OtpError(code, "x"))
+        assert (err.status, err.code) == (400, f"otp_{code}")
+
+
+def test_http_otp_cooldown_is_429_and_writes_nothing(portal, data_dir, monkeypatch) -> None:
+    """冷却中再 POST /otp/go-live → 429 otp_rate_limited，不落新 challenge；过冷却后 200。
+    修复前：无频控 ⇒ 第二次 200 → 红。"""
+    monkeypatch.setenv("PORTAL_SMTP_READY", "1")
+    biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
+    sha = biz.sha()
+    assert biz.post("/api/portal/otp/go-live", {"snapshot_sha256": sha}).status == 200
+    r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": sha})
+    assert r.status == 429 and r.code == "otp_rate_limited"
+    assert len(_otp_files(data_dir)) == 1
+    _shift_otp_clock(monkeypatch, 61)
+    r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": sha})
+    assert r.status == 200 and set(r.json) == {"challenge_id"}
+    assert len(_otp_files(data_dir)) == 2
+
+
+def test_http_superseded_otp_is_400_and_new_one_works(portal, data_dir, monkeypatch) -> None:
+    """重新申请后旧 challenge 批准 → 400 otp_superseded，不写批准；新 challenge 批准 200。"""
+    monkeypatch.setenv("PORTAL_SMTP_READY", "1")
+    fixed = "975310"
+    monkeypatch.setattr(otp, "_generate_code", lambda: fixed)
+    biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
+    sha = biz.sha()
+    old = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": sha}).json["challenge_id"]
+    _shift_otp_clock(monkeypatch, 61)
+    new = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": sha}).json["challenge_id"]
+    assert new != old
+    r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "otp_challenge_id": old,
+                                                   "otp_code": fixed, "snapshot_sha256": sha})
+    assert r.status == 400 and r.code == "otp_superseded"
+    assert approvals.list_approvals(data_dir, "e1") == []
+    r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "otp_challenge_id": new,
+                                                   "otp_code": fixed, "snapshot_sha256": sha})
+    assert r.status == 200 and r.json["status"]["state"] == "pending_risk"
+
+
+def test_http_ac_vote_change_status_follows_latest(portal, data_dir) -> None:
+    """HTTP：approve → reject → approve，每次响应 status 按最新决定；记录 3 条；同值重试不新增。"""
+    appr = _login(portal, data_dir, email="appr@c.com", role=APPROVER)
+    sha = appr.sha()
+    for decision in ("approved", "rejected", "approved"):
+        r = appr.post("/api/portal/approvals/ac", {"ac_id": "AC-1", "decision": decision,
+                                                   "snapshot_sha256": sha})
+        assert r.status == 200 and r.json["status"]["state"] == decision
+        assert r.json["approval"]["decision"] == decision
+    assert len(approvals.list_approvals(data_dir, "e1", kind="ac")) == 3
+    view = appr.get("/api/portal/engagement").json
+    assert view["approvals"]["ac_statuses"]["AC-1"]["state"] == "approved"
+    r = appr.post("/api/portal/approvals/ac", {"ac_id": "AC-1", "decision": "approved", "snapshot_sha256": sha})
+    assert r.status == 200 and r.json["status"]["state"] == "approved"
+    assert len(approvals.list_approvals(data_dir, "e1", kind="ac")) == 3
