@@ -11,17 +11,27 @@
     revoke_invite(data_dir, issued.invite.invite_id, actor_email="fde@corp.com")
 
 所有公开函数都可注入 `now`（时区感知 datetime；naive 按 UTC 处理），测试不依赖真实时钟。
+
+审计（TASK-078）：
+- 每条记录带稳定 `event_id`（aud_<hex>）；先原子写 outbox（<data_dir>/fde/portal/audit-outbox/），
+  再追加 audit.jsonl，成功后删 outbox。追加失败（OSError）⇒ 保留 outbox、不抛给业务调用方。
+- `flush_pending_audits(data_dir)` 按 event_id 去重补写（幂等；崩溃窗口“已写未删”不重复）。
+- ip / user_agent 一律脱敏：IPv4 → /24、IPv6 → /48、非法 → "invalid"；UA → "ua:"+sha256 前 16 位。
+- HTTP 层用 `with audit_request_context(ip, ua):` 绑定请求上下文，内核审计未显式传 ip/ua 时自动取用。
 """
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hashlib
 import hmac
+import ipaddress
 import json
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from v2.fde import store as fde_store
 
@@ -43,9 +53,16 @@ INVITE_DEFAULT_TTL_HOURS = 24
 SESSION_ABSOLUTE_DELTA = timedelta(hours=8)
 SESSION_IDLE_DELTA = timedelta(minutes=30)
 
-# 审计里 IP / UA 的截断长度（D-065 脱敏）
-AUDIT_FIELD_MAX = 128
 _REDACTED = "[redacted]"
+#: 脱敏后的网段前缀长度（TASK-078）
+_IPV4_PREFIX = 24
+_IPV6_PREFIX = 48
+#: 超过这个长度的 IP 文本直接判 invalid（不交给解析器）
+_IP_TEXT_MAX = 64
+
+#: 请求级上下文 (raw_ip, raw_user_agent)；只在内存里，落盘前一定先脱敏。线程 / 请求隔离。
+_REQUEST_CONTEXT: contextvars.ContextVar[tuple[str, str]] = contextvars.ContextVar(
+    "portal_request_context", default=("", ""))
 
 
 # ---------------------------------------------------------------- 工具函数
@@ -100,7 +117,87 @@ def _redact(value: Any) -> Any:
     return value
 
 
+def mask_ip(value: Any) -> str:
+    """IP 脱敏（TASK-078）：IPv4 → a.b.c.0/24；IPv6 → /48 网段；IPv4-mapped IPv6 按 IPv4 处理；
+    空 → ""；非法非空 → "invalid"。绝不返回原值。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if len(text) > _IP_TEXT_MAX:
+        return "invalid"
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return "invalid"
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv4Address):
+        return str(ipaddress.IPv4Network((int(addr), _IPV4_PREFIX), strict=False))
+    # int(addr) 丢掉 %scope，只留网段
+    return str(ipaddress.IPv6Network((int(addr), _IPV6_PREFIX), strict=False))
+
+
+def mask_user_agent(value: Any) -> str:
+    """User-Agent 脱敏：空 → ""；否则 "ua:" + sha256(ua) 前 16 位十六进制（稳定、不存原文）。"""
+    text = str(value or "")
+    if not text.strip():
+        return ""
+    return "ua:" + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+@contextlib.contextmanager
+def audit_request_context(ip: Any = "", user_agent: Any = "") -> Iterator[None]:
+    """绑定当前请求的 (ip, user_agent)；退出时还原（finally reset）。
+
+    用法（HTTP 层）：
+        with audit_request_context(handler.client_address[0], handler.headers.get("User-Agent")):
+            ...  # 期间内核 append_audit 未显式传 ip/ua 时自动取用（落盘前脱敏）
+    """
+    token = _REQUEST_CONTEXT.set((str(ip or ""), str(user_agent or "")))
+    try:
+        yield
+    finally:
+        _REQUEST_CONTEXT.reset(token)
+
+
+def _new_event_id() -> str:
+    return f"aud_{secrets.token_hex(12)}"
+
+
 # ---------------------------------------------------------------- 审计
+
+def _flush_locked(data_dir: Path) -> int:
+    """调用方须持有 store.LOCK。按 event_id 去重补写 outbox；追加 OSError 上抛且不删该 pending。"""
+    pending = store.list_pending_events(data_dir)
+    if not pending:
+        return 0
+    known = store.read_event_ids(data_dir)
+    written = 0
+    for path, record in pending:
+        event_id = record.get("event_id") if isinstance(record, dict) else None
+        if not isinstance(event_id, str) or not store.is_safe_id(event_id):
+            continue  # 损坏 / 非法 pending：保留原文件，不猜、不删
+        if event_id in known:
+            # 崩溃窗口：audit 已写但 outbox 未删 ⇒ 只删，不重复追加
+            store.remove_pending_event(path)
+            continue
+        store.append_audit_line(data_dir, record)   # OSError 上抛，pending 保留
+        known.add(event_id)
+        written += 1
+        with contextlib.suppress(OSError):
+            store.remove_pending_event(path)   # 删失败也无妨：下次按 event_id 判重只删不追加
+    return written
+
+
+def flush_pending_audits(data_dir: Path) -> int:
+    """补写 outbox 里的待写审计，返回实际追加条数（幂等：连续第二次返回 0）。
+
+    - 已存在于 audit.jsonl（按 event_id）的 pending 只删除、不重复追加；
+    - 追加失败抛 OSError 且**不删除**该 pending（由调用方决定是否忽略）。
+    """
+    with store.LOCK:
+        return _flush_locked(Path(data_dir))
+
 
 def append_audit(
     data_dir: Path,
@@ -113,34 +210,56 @@ def append_audit(
     object_id: str = "",
     version: str = "",
     result: str = "ok",
-    ip: str = "",
-    user_agent: str = "",
+    ip: str | None = None,
+    user_agent: str | None = None,
     detail: dict | None = None,
     now: datetime | None = None,
 ) -> dict:
-    """追加一条审计记录（append-only），返回写入的记录。"""
+    """追加一条审计记录（append-only），返回写入的记录（含 event_id）。
+
+    状态机（TASK-078）：锁内构造并脱敏 → 原子写 outbox（失败才抛）→ best-effort 补写旧 pending
+    → 追加 audit.jsonl：成功删 outbox；OSError ⇒ 保留 outbox、不抛（业务已落盘，审计待恢复）。
+    ip / user_agent 为 None 或空时取请求上下文；无上下文为空串。
+    """
     if not str(action or "").strip():
         raise PortalError("invalid", "审计 action 不能为空")
-    record = {
-        "ts": _iso(_now(now)),
-        "action": str(action),
-        "engagement_id": str(engagement_id or ""),
-        "actor_email": str(actor_email or ""),
-        "actor_role": str(actor_role or ""),
-        "object_type": str(object_type or ""),
-        "object_id": str(object_id or ""),
-        "version": str(version or ""),
-        "result": str(result or ""),
-        "ip": str(ip or "")[:AUDIT_FIELD_MAX],
-        "user_agent": str(user_agent or "")[:AUDIT_FIELD_MAX],
-        "detail": _redact(dict(detail or {})),
-    }
-    store.append_audit_line(data_dir, record)
+    data_dir = Path(data_dir)
+    ctx_ip, ctx_ua = _REQUEST_CONTEXT.get()
+    raw_ip = ip if ip else ctx_ip
+    raw_ua = user_agent if user_agent else ctx_ua
+    with store.LOCK:
+        record = {
+            "event_id": _new_event_id(),
+            "ts": _iso(_now(now)),
+            "action": str(action),
+            "engagement_id": str(engagement_id or ""),
+            "actor_email": str(actor_email or ""),
+            "actor_role": str(actor_role or ""),
+            "object_type": str(object_type or ""),
+            "object_id": str(object_id or ""),
+            "version": str(version or ""),
+            "result": str(result or ""),
+            "ip": mask_ip(raw_ip),
+            "user_agent": mask_user_agent(raw_ua),
+            "detail": _redact(dict(detail or {})),
+        }
+        # 先补旧 pending（保持时间顺序）；它的 OSError 不影响本次事件进 outbox
+        with contextlib.suppress(OSError):
+            _flush_locked(data_dir)
+        pending_path = store.write_pending_event(data_dir, record)   # 这一步失败才抛
+        try:
+            store.append_audit_line(data_dir, record)
+        except OSError:
+            return record   # 审计未丢：outbox 保留，待 flush / 下次 append / read 恢复
+        with contextlib.suppress(OSError):
+            store.remove_pending_event(pending_path)
     return record
 
 
 def read_audit(data_dir: Path) -> list[dict]:
-    """按顺序读出全部审计；坏行 / 非对象行跳过。"""
+    """按顺序读出全部审计；坏行 / 非对象行跳过。读前 best-effort 补写 pending（OSError 忽略）。"""
+    with contextlib.suppress(OSError):
+        flush_pending_audits(data_dir)
     rows: list[dict] = []
     for line in store.read_audit_lines(data_dir):
         if not line.strip():
@@ -421,4 +540,8 @@ __all__ = [
     "revoke_invite",
     "append_audit",
     "read_audit",
+    "flush_pending_audits",
+    "audit_request_context",
+    "mask_ip",
+    "mask_user_agent",
 ]

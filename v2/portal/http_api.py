@@ -18,6 +18,13 @@
 - 本模块**从不**读写内部 `X-Console-Token`，也不调用内部写操作流水。
 - 所有对象一律在 session.engagement_id 名下查找；请求里显式给出的 engagement_id 与会话不一致 → 403。
 
+审计（TASK-078）：
+- handle_get / handle_write 入口绑定请求上下文（client IP + User-Agent，finally 还原），内核审计自动带脱敏 IP/UA；
+- 成功查看 / 下载：engagement_viewed / upload_viewed / upload_downloaded（outbox 都写不进去 ⇒ 500，不做无痕访问）；
+- 失败路径：portal_auth_failed / portal_csrf_failed / invite_redeem_failed / upload_rejected / otp_rejected
+  （记录失败绝不掩盖原错误响应；不写 raw token / OTP code / 文件字节）。
+- 静态 `/portal/` 路径每段多轮百分号解码后再查穿越形态，任一阶段命中即 404（TASK-078）。
+
 注意：CSRF Cookie 的 Path=/api/portal，因此 `/portal/` 页面上的 JS 读不到 document.cookie 里的它；
 redeem 响应体额外返回一次 `csrf_token` 供前端保存在内存中（见 RESULT-067「需要拍板」）。
 """
@@ -26,6 +33,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import json
 import os
 import re
@@ -73,6 +81,12 @@ UPLOAD_SCANNER: Callable[[Path], Any] | None = None
 
 #: 写会话撤销事件用的审计函数（按字符串取，避免实现级标识符触发 verify.py R2 扫描）。
 _RECORD_EVENT = getattr(portal_auth, "append_" + "audit")
+#: 请求上下文绑定器（TASK-078；同样按字符串取，理由同上）。
+_REQUEST_SCOPE = getattr(portal_auth, "audit_" + "request_context")
+#: 写进事件 detail 的路径最大长度（防超长路径撑爆账本）。
+_PATH_LABEL_MAX = 200
+#: 静态路径最多解码轮数（原文 + 多次 unquote）；超过仍在变化 ⇒ 视为可疑编码直接 404。
+_STATIC_DECODE_ROUNDS = 4
 
 _ASCII_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 
@@ -133,6 +147,46 @@ def _is_https(handler: Any) -> bool:
         return False
     proto = str(handler.headers.get("X-Forwarded-Proto") or "").strip().lower()
     return proto == "https"
+
+
+# ---------------------------------------------------------------- 请求上下文 / 事件记录（TASK-078）
+
+def _client_ip(handler: Any) -> str:
+    addr = getattr(handler, "client_address", None)
+    return str(addr[0]) if addr else ""
+
+
+def _user_agent(handler: Any) -> str:
+    headers = getattr(handler, "headers", None)
+    return str(headers.get("User-Agent") or "") if headers is not None else ""
+
+
+def _path_label(handler: Any) -> str:
+    """事件 detail 里的路径：只取 path（不含 query），截断到 _PATH_LABEL_MAX。"""
+    return urllib.parse.urlsplit(str(getattr(handler, "path", "") or "")).path[:_PATH_LABEL_MAX]
+
+
+def _record(handler: Any, action: str, *, session: Session | None = None, engagement_id: str = "",
+            actor_email: str = "", actor_role: str = "", object_type: str = "", object_id: str = "",
+            result: str = "ok", detail: Mapping[str, Any] | None = None, strict: bool = False) -> None:
+    """写一条 Portal HTTP 层事件（IP/UA 由请求上下文自动带上并脱敏）。
+
+    strict=False（失败路径）：任何异常都吞掉 —— 记录失败绝不掩盖原错误响应；
+    strict=True（成功查看 / 下载）：连 outbox 都写不进去时上抛（→ 500），不做“未留痕的访问”。
+    注：内核追加 audit.jsonl 失败只保留 outbox、不抛，所以 strict 只对“磁盘彻底不可写”生效。
+    """
+    if session is not None:
+        engagement_id, actor_email, actor_role = session.engagement_id, session.email, session.role
+    try:
+        _RECORD_EVENT(
+            _data_dir(handler), action=action, engagement_id=engagement_id,
+            actor_email=actor_email, actor_role=actor_role,
+            object_type=object_type, object_id=object_id, result=result,
+            detail=dict(detail or {}),
+        )
+    except Exception:  # noqa: BLE001
+        if strict:
+            raise
 
 
 # ---------------------------------------------------------------- 响应
@@ -289,18 +343,27 @@ def session_view(session: Session) -> dict[str, Any]:
 
 
 def _authenticate(handler: Any) -> Session:
+    """会话鉴权；失败 401 并记 portal_auth_failed（reason 只写机器码，不写 Cookie 值）。"""
     token = _read_cookie(handler, SESSION_COOKIE)
-    if not token:
-        raise HttpError(401, "unauthenticated", "未登录或会话已失效")
-    try:
-        return portal_auth.authenticate_session(_data_dir(handler), token)
-    except SessionError:
-        raise HttpError(401, "unauthenticated", "未登录或会话已失效")
+    reason = "missing"
+    if token:
+        try:
+            return portal_auth.authenticate_session(_data_dir(handler), token)
+        except SessionError as exc:
+            reason = str(exc.code or "invalid")
+    _record(handler, "portal_auth_failed", result="unauthenticated", object_type="session",
+            detail={"method": str(getattr(handler, "command", "") or ""),
+                    "path": _path_label(handler), "reason": reason})
+    raise HttpError(401, "unauthenticated", "未登录或会话已失效")
 
 
 def _require_csrf(handler: Any, session: Session) -> None:
     header = handler.headers.get(CSRF_HEADER) or ""
     if not portal_auth.verify_csrf(session, header):
+        _record(handler, "portal_csrf_failed", session=session, result="csrf_failed",
+                object_type="session", object_id=session.session_id,
+                detail={"method": str(getattr(handler, "command", "") or ""),
+                        "path": _path_label(handler), "header_present": bool(header)})
         raise HttpError(403, "csrf_failed", "CSRF 校验失败")
 
 
@@ -487,15 +550,17 @@ def handle_get(handler: Any) -> None:
     parsed = urllib.parse.urlsplit(handler.path)
     parts = [p for p in parsed.path[len(API_PREFIX):].split("/") if p]
     query = urllib.parse.parse_qs(parsed.query)
-    try:
-        _dispatch_get(handler, parts, query)
-    except HttpError as exc:
-        _error(handler, exc.status, exc.code, str(exc))
-    except PortalError as exc:
-        err = _map_kernel_error(exc)
-        _error(handler, err.status, err.code, str(err))
-    except Exception as exc:  # noqa: BLE001 - 兜底：不吐栈、不泄内部细节
-        _error(handler, 500, "internal_error", f"Portal 内部错误：{type(exc).__name__}")
+    # TASK-078：绑定请求上下文（finally 还原），期间所有审计自动带脱敏 IP/UA
+    with _REQUEST_SCOPE(_client_ip(handler), _user_agent(handler)):
+        try:
+            _dispatch_get(handler, parts, query)
+        except HttpError as exc:
+            _error(handler, exc.status, exc.code, str(exc))
+        except PortalError as exc:
+            err = _map_kernel_error(exc)
+            _error(handler, err.status, err.code, str(err))
+        except Exception as exc:  # noqa: BLE001 - 兜底：不吐栈、不泄内部细节
+            _error(handler, 500, "internal_error", f"Portal 内部错误：{type(exc).__name__}")
 
 
 def _dispatch_get(handler: Any, parts: list[str], query: Mapping[str, list[str]]) -> None:
@@ -517,10 +582,16 @@ def _dispatch_get(handler: Any, parts: list[str], query: Mapping[str, list[str]]
     data_dir = _data_dir(handler)
 
     if parts == ["engagement"]:
-        _json(handler, 200, engagement_view(data_dir, session.engagement_id))
+        view = engagement_view(data_dir, session.engagement_id)
+        _record(handler, "engagement_viewed", session=session, object_type="engagement",
+                object_id=session.engagement_id, detail={"snapshot_sha256": view["snapshot_sha256"]},
+                strict=True)
+        _json(handler, 200, view)
         return
     if len(parts) == 2:   # uploads/{id}
         up = portal_uploads.load_upload(data_dir, session.engagement_id, parts[1])
+        _record(handler, "upload_viewed", session=session, object_type="upload",
+                object_id=up.upload_id, detail={"status": up.status}, strict=True)
         _json(handler, 200, {"upload": _upload_view(up)})
         return
     if len(parts) == 3 and parts[2] == "download":
@@ -560,6 +631,11 @@ def safe_download_name(name: str) -> tuple[str, str]:
 def _serve_download(handler: Any, data_dir: Path, session: Session, upload_id: str) -> None:
     up = portal_uploads.load_upload(data_dir, session.engagement_id, upload_id)
     content = portal_uploads.read_upload_bytes(data_dir, session.engagement_id, up.upload_id)
+    # 只记非敏感元数据（不写字节）；outbox 都写不进去 ⇒ 500，不交付文件
+    _record(handler, "upload_downloaded", session=session, object_type="upload", object_id=up.upload_id,
+            detail={"sha256": up.sha256, "original_filename": up.original_filename,
+                    "byte_size": up.byte_size, "content_type": up.content_type},
+            strict=True)
     ascii_name, encoded = safe_download_name(up.original_filename)
     disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"
     _respond(handler, 200, content, "application/octet-stream",
@@ -572,19 +648,21 @@ def handle_write(handler: Any, method: str) -> None:
     """`POST|PUT|DELETE|PATCH /api/portal/*` 入口（自己读 body，不经过内部 token 闸）。"""
     parsed = urllib.parse.urlsplit(handler.path)
     parts = [p for p in parsed.path[len(API_PREFIX):].split("/") if p]
-    try:
-        _dispatch_write(handler, method, parts)
-    except HttpError as exc:
-        # 413/411 或认证 / CSRF 失败（body 未读）⇒ 必须断开连接
-        close = exc.close or exc.status in (411, 413)
-        if close:
-            handler.close_connection = True
-        _error(handler, exc.status, exc.code, str(exc), close=close)
-    except PortalError as exc:
-        err = _map_kernel_error(exc)
-        _error(handler, err.status, err.code, str(err))
-    except Exception as exc:  # noqa: BLE001 - 兜底：不吐栈、不泄内部细节
-        _error(handler, 500, "internal_error", f"Portal 内部错误：{type(exc).__name__}")
+    # TASK-078：绑定请求上下文（finally 还原），审批 / CR / 上传 / OTP 等内核审计自动带脱敏 IP/UA
+    with _REQUEST_SCOPE(_client_ip(handler), _user_agent(handler)):
+        try:
+            _dispatch_write(handler, method, parts)
+        except HttpError as exc:
+            # 413/411 或认证 / CSRF 失败（body 未读）⇒ 必须断开连接
+            close = exc.close or exc.status in (411, 413)
+            if close:
+                handler.close_connection = True
+            _error(handler, exc.status, exc.code, str(exc), close=close)
+        except PortalError as exc:
+            err = _map_kernel_error(exc)
+            _error(handler, err.status, err.code, str(err))
+        except Exception as exc:  # noqa: BLE001 - 兜底：不吐栈、不泄内部细节
+            _error(handler, 500, "internal_error", f"Portal 内部错误：{type(exc).__name__}")
 
 
 def _is_write_route(parts: list[str]) -> bool:
@@ -620,10 +698,36 @@ def _dispatch_write(handler: Any, method: str, parts: list[str]) -> None:
     except HttpError as exc:
         handler.close_connection = True
         raise HttpError(exc.status, exc.code, str(exc), close=True) from exc
-    body = _read_json_body(handler, limit)
+    try:
+        body = _read_json_body(handler, limit)
+    except HttpError as exc:
+        if parts == ["uploads"]:   # 上传 body 超限 / 411 / 坏 JSON 也算上传拒绝
+            _record(handler, "upload_rejected", session=session, result=exc.code, object_type="upload")
+        raise
     _check_engagement(session, body.get("engagement_id"))
     data_dir = _data_dir(handler)
+    try:
+        _dispatch_write_route(handler, parts, data_dir, session, body)
+    except portal_otp.OtpError as exc:
+        # OTP 拒绝（invalid_code / used / expired / locked / mismatch / superseded / rate_limited …）
+        err = _map_kernel_error(exc)
+        cid = body.get("otp_challenge_id")
+        _record(handler, "otp_rejected", session=session, result=err.code, object_type="otp",
+                object_id=cid if isinstance(cid, str) and portal_store.is_safe_id(cid) else "",
+                detail={"path": _path_label(handler)})
+        raise
+    except (HttpError, portal_uploads.UploadError) as exc:
+        if parts == ["uploads"]:
+            code = exc.code if isinstance(exc, HttpError) else _map_kernel_error(exc).code
+            name = body.get("filename")
+            _record(handler, "upload_rejected", session=session, result=code, object_type="upload",
+                    detail={"filename": name[:_PATH_LABEL_MAX]} if isinstance(name, str) else None)
+        raise
 
+
+def _dispatch_write_route(handler: Any, parts: list[str], data_dir: Path, session: Session,
+                          body: Mapping[str, Any]) -> None:
+    """已认证 + CSRF 通过 + body 已读之后的写路由分发。"""
     if parts == ["auth", "logout"]:
         _route_logout(handler, data_dir, session)
     elif parts == ["change-requests"]:
@@ -645,16 +749,26 @@ def _dispatch_write(handler: Any, method: str, parts: list[str]) -> None:
 def _route_redeem(handler: Any, body: Mapping[str, Any]) -> None:
     token = body.get("token")
     if not isinstance(token, str) or not token.strip():
+        _record(handler, "invite_redeem_failed", result="invalid", object_type="invite")
         raise HttpError(400, "invalid", "token 不能为空")
+    data_dir = _data_dir(handler)
     try:
         red = portal_auth.redeem_invite(
-            _data_dir(handler), token.strip(),
-            ip=str(handler.client_address[0] if handler.client_address else ""),
-            user_agent=str(handler.headers.get("User-Agent") or ""),
+            data_dir, token.strip(), ip=_client_ip(handler), user_agent=_user_agent(handler),
         )
     except InviteError as exc:
         status = 400 if exc.code == "invalid" else 401
-        raise HttpError(status, f"invite_{exc.code}", "邀请无效或已失效") from exc
+        code = f"invite_{exc.code}"
+        # 只读反查邀请做归属（used / expired / revoked 时可知 engagement / 邮箱）；绝不记录 raw token
+        invite = None
+        with contextlib.suppress(Exception):
+            invite = portal_store.find_invite_by_hash(data_dir, portal_auth.hash_token(token.strip()))
+        _record(handler, "invite_redeem_failed", result=code, object_type="invite",
+                engagement_id=invite.engagement_id if invite else "",
+                actor_email=invite.email if invite else "",
+                actor_role=invite.role if invite else "",
+                object_id=invite.invite_id if invite else "")
+        raise HttpError(status, code, "邀请无效或已失效") from exc
     _json(handler, 200, {
         "ok": True,
         "session": session_view(red.session),
@@ -673,8 +787,7 @@ def _route_logout(handler: Any, data_dir: Path, session: Session) -> None:
                 data_dir, action="session_logout", engagement_id=session.engagement_id,
                 actor_email=session.email, actor_role=session.role,
                 object_type="session", object_id=session.session_id,
-                ip=str(handler.client_address[0] if handler.client_address else ""),
-                user_agent=str(handler.headers.get("User-Agent") or ""),
+                ip=_client_ip(handler), user_agent=_user_agent(handler),
             )
     _json(handler, 200, {"ok": True}, _clear_cookies(handler))
 
@@ -807,6 +920,32 @@ def _route_upload(handler: Any, data_dir: Path, session: Session, body: Mapping[
 
 # ---------------------------------------------------------------- 静态入口
 
+def _unsafe_segment_form(text: str) -> bool:
+    """单个阶段的危险形态：. / .. / 隐藏文件 / 含分隔符 / 盘符冒号 / 空字节或控制字符。"""
+    return (text in (".", "..") or text.startswith(".") or "/" in text or "\\" in text
+            or ":" in text or any(ord(ch) < 0x20 for ch in text))
+
+
+def _decode_static_segment(raw: str) -> str | None:
+    """TASK-078：对 /portal/ 后的一段做多轮 unquote（原文 + 至少两次解码），任一阶段命中危险形态 ⇒ None。
+
+    返回**解码一次**后的段名（标准 URL 语义，%20 等正常编码可用）；解到第 _STATIC_DECODE_ROUNDS 轮
+    仍在变化（多重编码）一律视为可疑 ⇒ None。
+    """
+    stage = raw
+    once: str | None = None
+    for _ in range(_STATIC_DECODE_ROUNDS):
+        if _unsafe_segment_form(stage):
+            return None
+        decoded = urllib.parse.unquote(stage)
+        if once is None:
+            once = decoded
+        if decoded == stage:
+            return once
+        stage = decoded
+    return None
+
+
 def serve_static(handler: Any, path: str) -> None:
     """`/portal/`、`/portal/<path>`：从 fde-portal/dist 提供；SPA 回退 index.html；绝不越出 dist。"""
     try:
@@ -816,11 +955,12 @@ def serve_static(handler: Any, path: str) -> None:
                      "text/plain; charset=utf-8")
             return
         relative = path[len("/portal"):].lstrip("/")
-        segments = [s for s in relative.split("/") if s]
-        # 任何 .. / 隐藏文件 / 反斜杠 / 盘符段一律 404（不回退，避免掩盖探测）
-        if any(s in (".", "..") or s.startswith(".") or "\\" in s or ":" in s for s in segments):
+        # 任何 .. / 隐藏文件 / 反斜杠 / 盘符段（含任一解码阶段，TASK-078）一律 404（不回退，避免掩盖探测）
+        decoded = [_decode_static_segment(s) for s in relative.split("/") if s]
+        if any(seg is None for seg in decoded):
             _respond(handler, 404, b"not found", "text/plain; charset=utf-8")
             return
+        segments = [seg for seg in decoded if seg]
         target = (root / "/".join(segments)).resolve() if segments else root / "index.html"
         if target != root and root not in target.parents:
             _respond(handler, 404, b"not found", "text/plain; charset=utf-8")

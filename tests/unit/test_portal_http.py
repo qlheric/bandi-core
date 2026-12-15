@@ -961,6 +961,12 @@ def test_portal_static_spa_and_traversal(portal, tmp_path, monkeypatch) -> None:
         r = call(portal, "GET", bad)
         assert b"TOPSECRET" not in r.body and b"SECRET=1" not in r.body, bad
     assert call(portal, "GET", "/portal/../secret.txt").status == 404
+    # TASK-078：真 HTTP 下的百分号 / 双重编码穿越也 404，且不回退 index
+    for bad in ("/portal/%2e%2e/secret.txt", "/portal/%2e%2e%2fsecret.txt",
+                "/portal/%252e%252e%252fsecret.txt", "/portal/%5c..%5csecret.txt"):
+        r = call(portal, "GET", bad)
+        assert r.status == 404, bad
+        assert b"TOPSECRET" not in r.body and b"portal-index" not in r.body, bad
 
 
 def test_portal_static_missing_dist_is_404_hint(portal, tmp_path, monkeypatch) -> None:

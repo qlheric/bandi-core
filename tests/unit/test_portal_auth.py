@@ -171,7 +171,11 @@ def test_redeem_creates_session_with_8h_and_30m_limits(data_dir: Path) -> None:
     assert inv is not None and inv.used_at == NOW.isoformat()
     assert _actions(data_dir) == ["invite_issued", "invite_redeemed", "session_created"]
     created = auth.read_audit(data_dir)[-1]
-    assert created["ip"] == "10.0.0.1" and created["user_agent"] == "UA/1"
+    # TASK-078：IP 存 /24 网段、UA 存不可逆摘要；原文不得出现在任何落盘文件
+    assert created["ip"] == "10.0.0.0/24"
+    assert created["user_agent"] == "ua:" + hashlib.sha256(b"UA/1").hexdigest()[:16]
+    assert _files_containing(data_dir, "10.0.0.1") == []
+    assert _files_containing(data_dir, "UA/1") == []
 
 
 def test_redeem_twice_fails_used(data_dir: Path) -> None:
@@ -328,7 +332,12 @@ def test_audit_append_only_truncation_redaction_and_bad_lines(data_dir: Path) ->
                               ip="1" * 300, user_agent="U" * 300,
                               detail={"session_token": "SECRET-RAW", "token_hash": "h",
                                       "nested": {"csrfToken": "SECRET-2"}}, now=NOW)
-    assert len(first["ip"]) == 128 and len(first["user_agent"]) == 128
+    # TASK-078：非法 IP → "invalid"；UA → 固定长度摘要（比旧 128 截断更严：原文一个字节都不留）
+    assert first["ip"] == "invalid"
+    assert first["user_agent"] == "ua:" + hashlib.sha256(("U" * 300).encode()).hexdigest()[:16]
+    assert len(first["user_agent"]) <= 128
+    assert _files_containing(data_dir, "U" * 32) == []
+    assert _files_containing(data_dir, "1" * 32) == []
     assert first["detail"]["session_token"] == "[redacted]"
     assert first["detail"]["nested"]["csrfToken"] == "[redacted]"
     assert first["detail"]["token_hash"] == "h"

@@ -160,6 +160,44 @@ def test_traversal_rejected(dist: Path, bad: str) -> None:
     assert b"TOPSECRET" not in h.body and b"SECRET=1" not in h.body and b"INTERNALTOKEN" not in h.body
 
 
+# TASK-078：百分号编码 / 双重编码在任一解码阶段出现穿越形态都 404，绝不回退 200 index。
+#   修复前：%2e%2e 段不以 "." 开头 ⇒ 走 SPA 回退 200（掩盖探测）→ 红。
+_ENCODED_BAD = [
+    "/portal/%2e%2e/secret.txt",
+    "/portal/%2E%2E/secret.txt",
+    "/portal/%2e%2e%2fsecret.txt",
+    "/portal/%252e%252e%252fsecret.txt",
+    "/portal/%25252e%25252e%25252fsecret.txt",
+    "/portal/%5c..%5csecret.txt",
+    "/portal/assets/%2e%2e%2f%2e%2e%2fsecret.txt",
+    "/portal/%2e%2e%5c%2e%2e%5cinternal.json",
+    "/portal/%2eenv",
+    "/portal/%252eenv",
+    "/portal/C%3a%5cWindows%5cwin.ini",
+    "/portal/C%253a%255cWindows",
+    "/portal/index.html%00.js",
+    "/portal/%2f..%2fsecret.txt",
+]
+
+
+@pytest.mark.parametrize("bad", _ENCODED_BAD)
+def test_encoded_traversal_rejected_without_fallback(dist: Path, bad: str) -> None:
+    h = serve(bad)
+    assert h.status == 404, bad
+    assert b"portal-index" not in h.body, bad          # 不回退 index
+    assert b"TOPSECRET" not in h.body and b"SECRET=1" not in h.body and b"INTERNALTOKEN" not in h.body
+
+
+def test_normal_percent_encoding_still_served(dist: Path) -> None:
+    """正常编码不误伤：%20 解码一次后按真实文件名找；找不到走 SPA 回退 200。"""
+    (dist / "assets" / "my file.js").write_text("spaced", encoding="utf-8")
+    h = serve("/portal/assets/my%20file.js")
+    assert h.status == 200 and h.body == b"spaced"
+    for path in ("/portal/review/AC%201", "/portal/%E4%B8%AD%E6%96%87", "/portal/assets/app.js?v=1"):
+        h = serve(path)
+        assert h.status == 200, path
+
+
 def test_only_reads_inside_dist(dist: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """对一批正常 + 恶意路径，serve_static 实际读取的文件全部位于 dist 内。"""
     real_read = Path.read_bytes
@@ -171,7 +209,8 @@ def test_only_reads_inside_dist(dist: Path, monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(Path, "read_bytes", spy)
     for path in ("/portal/", "/portal/assets/app.js", "/portal/x/y", "/portal/../secret.txt",
-                 "/portal/assets/../../secret.txt", "/portal/.env", "/portal/..%2f..%2finternal.json"):
+                 "/portal/assets/../../secret.txt", "/portal/.env", "/portal/..%2f..%2finternal.json",
+                 *_ENCODED_BAD):
         serve(path)
     root = dist.resolve()
     assert seen, "至少应读取 index.html"

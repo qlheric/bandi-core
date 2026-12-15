@@ -4,6 +4,7 @@
     <data_dir>/fde/portal/invites/<invite_id>.json
     <data_dir>/fde/portal/sessions/<session_id>.json
     <data_dir>/fde/portal/audit.jsonl          （append-only）
+    <data_dir>/fde/portal/audit-outbox/<ns>_<event_id>.json   （TASK-078：待补写审计，原子写）
 
 要点：
 - 原子写：同目录临时文件 + os.replace，避免读到半截 JSON。
@@ -17,6 +18,7 @@ import json
 import os
 import re
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterator
@@ -43,6 +45,11 @@ def sessions_dir(data_dir: Path) -> Path:
 
 def audit_path(data_dir: Path) -> Path:
     return portal_root(data_dir) / "audit.jsonl"
+
+
+def audit_outbox_dir(data_dir: Path) -> Path:
+    """TASK-078：待补写审计目录（每个 pending 事件一个 JSON 文件）。"""
+    return portal_root(data_dir) / "audit-outbox"
 
 
 def is_safe_id(value: str) -> bool:
@@ -154,12 +161,50 @@ def read_audit_lines(data_dir: Path) -> list[str]:
     return path.read_text(encoding="utf-8", errors="replace").splitlines()
 
 
+def read_event_ids(data_dir: Path) -> set[str]:
+    """audit.jsonl 里已有的 event_id 集合（坏行 / 无 event_id 的旧行跳过）。"""
+    ids: set[str] = set()
+    for line in read_audit_lines(data_dir):
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and isinstance(item.get("event_id"), str):
+            ids.add(item["event_id"])
+    return ids
+
+
+def write_pending_event(data_dir: Path, record: dict[str, Any]) -> Path:
+    """原子写一条待补写审计到 outbox；文件名以纳秒时间戳开头，按名排序即写入顺序。"""
+    event_id = record.get("event_id")
+    if not is_safe_id(event_id):
+        raise ValueError("event_id 非法")
+    path = audit_outbox_dir(data_dir) / f"{time.time_ns():020d}_{event_id}.json"
+    with LOCK:
+        _write_json(path, record)
+    return path
+
+
+def list_pending_events(data_dir: Path) -> list[tuple[Path, dict[str, Any] | None]]:
+    """按写入顺序列出 outbox 中的 (路径, 记录)；损坏文件记录为 None（调用方保留不删）。"""
+    folder = audit_outbox_dir(data_dir)
+    if not folder.is_dir():
+        return []
+    return [(path, _read_json(path)) for path in sorted(folder.glob("*.json"))]
+
+
+def remove_pending_event(path: Path) -> None:
+    """删除一条已补写（或已确认存在）的 pending 文件；不存在视为已删。"""
+    Path(path).unlink(missing_ok=True)
+
+
 __all__ = [
     "LOCK",
     "portal_root",
     "invites_dir",
     "sessions_dir",
     "audit_path",
+    "audit_outbox_dir",
     "is_safe_id",
     "save_invite",
     "load_invite",
@@ -170,4 +215,8 @@ __all__ = [
     "find_session_by_hash",
     "append_audit_line",
     "read_audit_lines",
+    "read_event_ids",
+    "write_pending_event",
+    "list_pending_events",
+    "remove_pending_event",
 ]
