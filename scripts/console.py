@@ -4,6 +4,7 @@ r"""起本地控制台（浏览器版）—— **一条命令**。
 python scripts\console.py                 # 起服务 + 自动打开浏览器
 python scripts\console.py --no-open       # 只起服务，不开浏览器
 python scripts\console.py --port 18087    # 换端口（18080 / 18085 是 M1 的，不许用）
+python scripts\console.py --portal-only --port 18087   # TASK-070：客户门户专用监听
 ```
 
 **为什么是浏览器版而不是 Tauri**（TASK-042 / T16a）：
@@ -15,6 +16,12 @@ Tauri 作为后续可选壳（**数据层不变，只是换壳**）。
 * **只绑 `127.0.0.1`** —— 别的机器访问不到（控制台里有全局视图，不该暴露到网上）；
 * **缺省端口 18086** —— **严禁** 18080 / 18085（那是 M1 的端口，占了会直接把 M1 顶掉）；
 * **不显示任何凭据** —— 页面只显示 M1 地址与数据来源。
+
+**portal-only（TASK-070）**：`--portal-only` 起一个**只暴露 `/portal/` 与 `/api/portal/*`** 的监听，
+其余路径（含内部 GET / 写接口，即使带内部 token）一律 404 —— 这是客户反向代理**唯一**应指向的监听。
+* 用独立实例锁 `console/portal.lock` ⇒ 与内部控制台（`console/console.lock`）同 data_dir 可共存；
+* 不启动内部审批 worker、不启动 Orca watcher；
+* ⚠️ 默认内部端口的只读 GET **仍未鉴权**（本单不改）⇒ 内部端口绝不能给客户反代。
 
 **M1 地址**：环境变量 `M1_BASE_URL` 优先，缺省 `http://127.0.0.1:18085`。
 """
@@ -34,6 +41,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 #: M1 地址的环境变量名（与 `v2.touch.config` 同一口径）。
 M1_BASE_URL_ENV = "M1_BASE_URL"
+
+#: 实例锁文件名（相对 `<data_dir>/console/`）：内部控制台与 portal-only 各用一把，互不互斥。
+CONSOLE_LOCK_NAME = "console.lock"
+PORTAL_LOCK_NAME = "portal.lock"
 
 
 def _force_utf8_stdout() -> None:
@@ -95,6 +106,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="**不自动打开浏览器**",
     )
+    parser.add_argument(
+        "--portal-only",
+        action="store_true",
+        help=(
+            "客户门户专用监听：只暴露 /portal/ 与 /api/portal/*，其余路径一律 404"
+            "（客户反向代理只许指向它）；缺省仍是内部控制台"
+        ),
+    )
     return parser
 
 
@@ -103,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     _force_utf8_stdout()
     parser = build_parser()
     args = parser.parse_args(argv)
+    portal_only = bool(args.portal_only)
 
     _ensure_repo_on_path()
     from v2.console import server as console_server
@@ -120,23 +140,29 @@ def main(argv: list[str] | None = None) -> int:
         print(f"端口不对：{exc}", file=sys.stderr)
         return 1
 
-    # 审批放行后的“跑活”与飞书同一个 worker（headless）；控制台不再只推进状态
-    try:
-        from v2.console.worker import make_approval_worker
+    # 审批放行后的“跑活”与飞书同一个 worker（headless）；控制台不再只推进状态。
+    # portal-only 不暴露内部审批接口 ⇒ 不建审批 worker。
+    approval_worker = None
+    if not portal_only:
+        try:
+            from v2.console.worker import make_approval_worker
 
-        approval_worker = make_approval_worker()
-    except Exception as exc:  # noqa: BLE001 - 建不出 worker 也不许起不来
-        logging.getLogger("v2.console").warning("建审批 worker 失败（审批只推进状态）：%s", exc)
-        approval_worker = None
+            approval_worker = make_approval_worker()
+        except Exception as exc:  # noqa: BLE001 - 建不出 worker 也不许起不来
+            logging.getLogger("v2.console").warning("建审批 worker 失败（审批只推进状态）：%s", exc)
+            approval_worker = None
     from v2.console.single_instance import InstanceLock, InstanceLocked
 
+    # 锁文件：portal-only 用独立的 portal.lock ⇒ 与内部控制台同 data_dir 共存不互斥。
+    lock_name = PORTAL_LOCK_NAME if portal_only else CONSOLE_LOCK_NAME
     instance_lock = InstanceLock(
-        console_server.DEFAULT_DATA_DIR / "console" / "console.lock"
+        console_server.DEFAULT_DATA_DIR / "console" / lock_name
     )
     try:
         instance_lock.acquire()
     except InstanceLocked as exc:
-        print(f"控制台已在跑：{exc}", file=sys.stderr)
+        label = "门户监听（portal-only）" if portal_only else "控制台"
+        print(f"{label}已在跑：{exc}", file=sys.stderr)
         return 1
     atexit.register(instance_lock.release)
 
@@ -145,7 +171,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
-        httpd = console_server.make_server(app, host=args.host, port=port)
+        httpd = console_server.make_server(
+            app, host=args.host, port=port, portal_only=portal_only
+        )
     except ValueError as exc:
         print(f"起不来：{exc}", file=sys.stderr)
         return 1
@@ -154,21 +182,28 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     bound_host, bound_port = httpd.server_address[0], httpd.server_address[1]
-    url = f"http://{bound_host}:{bound_port}/"
-    print(f"本地控制台已启动： {url}")
-    print(f"  M1 地址：{m1_base_url}（页面只显示地址，**不显示任何凭据**）")
-    print(f"  兜底数据源：{app.chain_log}")
+    base_url = f"http://{bound_host}:{bound_port}/"
+    if portal_only:
+        url = base_url + "portal/"
+        print(f"客户门户（portal-only）已启动： {url}")
+        print("  仅暴露 /portal/ 与 /api/portal/*；其余路径（含内部 API）一律 404。")
+        print("  内部控制台请另起默认模式；客户反向代理只许指向本监听。")
+    else:
+        url = base_url
+        print(f"本地控制台已启动： {url}")
+        print(f"  M1 地址：{m1_base_url}（页面只显示地址，**不显示任何凭据**）")
+        print(f"  兜底数据源：{app.chain_log}")
     print("  Ctrl-C 停。")
 
     # Orca watcher 跟着控制台常驻：控制台 watchdog 自愈时它一起重建。
-    # 置 BANDI_ORCA_WATCH=0 可显式关闭。
-    if os.environ.get("BANDI_ORCA_WATCH", "1") != "0":
+    # 置 BANDI_ORCA_WATCH=0 可显式关闭。portal-only 不起（它打内部 API，在这里只会 404 添噪）。
+    if not portal_only and os.environ.get("BANDI_ORCA_WATCH", "1") != "0":
         try:
             from v2.console.orca_watch import start_watcher
 
             interval = os.environ.get("BANDI_ORCA_WATCH_INTERVAL")
             start_watcher(
-                console_base=url.rstrip("/"),
+                console_base=base_url.rstrip("/"),
                 data_dir=app.data_dir,
                 interval_s=float(interval) if interval else None,
             )
@@ -186,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\n控制台停了。")
+        print("\n门户监听停了。" if portal_only else "\n控制台停了。")
     finally:
         httpd.server_close()
     return 0

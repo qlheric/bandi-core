@@ -1493,6 +1493,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if portal_http_mod.is_portal_static(parsed.path):
                 portal_http_mod.serve_static(self, parsed.path)
                 return
+            if getattr(self.server, "portal_only", False):
+                # TASK-070：portal-only 监听只暴露 /portal 与 /api/portal/* ⇒ 其余一律 404
+                self._send_coded_error(404, "not_found", "没有这个路由")
+                return
             if parsed.path in ("/fde", "/fde/"):
                 self._serve_fde_ui()
                 return
@@ -1570,6 +1574,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         parts = [part for part in parsed.path.split("/") if part != ""]
         if portal_http_mod.is_portal_api(parsed.path):
             portal_http_mod.handle_write(self, method)
+            return
+        if getattr(self.server, "portal_only", False):
+            # TASK-070：portal-only 下非门户写一律 404；不读 body、不进 token 闸、不写流水。
+            # 未读的 body 会污染 keep-alive ⇒ 先标记关连接。
+            self.close_connection = True
+            self._send_coded_error(404, "not_found", "没有这个路由")
             return
         body = self._read_body()
 
@@ -3921,9 +3931,12 @@ class ConsoleHTTPServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         handler_class: type[BaseHTTPRequestHandler],
         app: ConsoleApp,
+        portal_only: bool = False,
     ) -> None:
         super().__init__(server_address, handler_class)
         self.app = app
+        #: TASK-070：True ⇒ 只暴露 `/portal`、`/portal/...` 与 `/api/portal/*`，其余 404。
+        self.portal_only: bool = bool(portal_only)
 
 
 def make_server(
@@ -3931,16 +3944,19 @@ def make_server(
     *,
     host: str = BIND_HOST,
     port: int = DEFAULT_PORT,
+    portal_only: bool = False,
 ) -> ConsoleHTTPServer:
     """造一个控制台服务器（**不启动** —— 调用方自己 `serve_forever`）。
 
     :param host: 绑定地址（**只允许回环** —— 其它一律拒绝）。
     :param port: 端口（18080 / 18085 ⇒ `ValueError`；0 ⇒ 让系统挑临时端口）。
+    :param portal_only: TASK-070 客户门户专用监听（只暴露 `/portal/` 与 `/api/portal/*`）；
+        缺省 False ⇒ 内部控制台行为完全不变。
     """
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError(f"控制台只许绑回环地址，收到：{host!r}")
     checked = validate_port(port)
-    return ConsoleHTTPServer((host, checked), ConsoleHandler, app)
+    return ConsoleHTTPServer((host, checked), ConsoleHandler, app, portal_only=portal_only)
 
 
 def serve(
