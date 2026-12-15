@@ -9,7 +9,7 @@
 | kind | 链路（优先 → 回退） | 说明 |
 |---|---|---|
 | `code` | `claude:claude-opus-5-5` → `claude:claude-fable-5-2` → `kimi:moonshot-cn/kimi-k3.1-pro` | 重活 / 多文件 |
-| `review` | `agent:codex-cli` → `agent:antigravity` | 跨家族审查（Codex/Antigravity，不与 code 同源） |
+| `review` | `agent:codex-cli` | 跨家族**只读**审查（仅已验证的 Codex；candidate 不进自动路由，TASK-072） |
 | `long` | `kimi:moonshot-cn/kimi-k3.1-pro` → `claude:claude-opus-5-5` | 1M 上下文 / 长文档 |
 | `fast` | `deepseek:deepseek-flash` → `claude:claude-fable-5-2` | 快问快答 / 摘要 |
 | `default` | `deepseek:deepseek-flash` | 未指定类型 |
@@ -122,10 +122,12 @@ ROUTES: tuple[dict[str, Any], ...] = (
     {
         "kind": KIND_REVIEW,
         "label": KIND_LABELS[KIND_REVIEW],
-        "note": "跨家族审查（不与 code 同源）",
+        "note": "跨家族只读审查（不与 code 同源；仅已验证的 Codex）",
+        # TASK-072：自动 review 只保留**已验证**的 Codex 只读评审；
+        # Antigravity 在 agenthub 里仍是 candidate（verified=False）⇒
+        # 只能显式评测，**不得**进入任何自动路由 / 回退链。
         "steps": (
             ("agent:codex-cli", "Codex CLI"),
-            ("agent:antigravity", "Antigravity"),
         ),
     },
     {

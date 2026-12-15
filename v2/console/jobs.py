@@ -933,7 +933,12 @@ class JobRunner:
         error: str | None = None
         result: Any = None
         try:
-            worker = self._make_worker(str(job.get("executor") or ""), workspace)
+            # TASK-072：把任务类型一并传下去 ⇒ `review` 的 agent job 显式只读。
+            worker = self._make_worker(
+                str(job.get("executor") or ""),
+                workspace,
+                kind=str(job.get(FIELD_KIND) or ""),
+            )
             worker_prompt = prompt
             if workspace:
                 context_file = Path(str(workspace)) / ".bandi" / "context" / "context.md"
@@ -1087,22 +1092,34 @@ class JobRunner:
         self._notify_state(child)
         return dict(child)
 
-    def _make_worker(self, executor: str, workspace: str | None = None) -> Callable[[str], Any]:
+    def _make_worker(
+        self, executor: str, workspace: str | None = None, kind: str = ""
+    ) -> Callable[[str], Any]:
         """造一个「跑一条 prompt」的函数（**依赖从外面进** ⇒ 单测可注入）。
 
         * `worker:<profile>` ⇒ 交给 `worker_factory`（**会跑活**）；
         * `claude:<model>` / `kimi:<model>` / `deepseek:<model>` ⇒
-          交给 `analytic_factory`（**只分析**，见 `v2/console/executors_adapters.py`）。
+          交给 `analytic_factory`（**只分析**，见 `v2/console/executors_adapters.py`）；
+        * `agent:<id>` ⇒ 交给 `agent_factory`；**TASK-072**：任务类型 `kind == "review"`
+          ⇒ 显式 `readonly=True`，其它 ⇒ `readonly=False`
+          （仅当 factory 签名接受 `readonly` 才传 ⇒ 旧的两参 factory 照常可用）。
         """
-        kind, _profile = parse_executor(
+        executor_kind, _profile = parse_executor(
             executor, allowed_models=self.models()
         )
-        if kind == EXECUTOR_AGENT:
+        if executor_kind == EXECUTOR_AGENT:
             if self._agent_factory is None:
                 raise JobInvalid("没配 Agent 执行器（控制台派活跑不起来）。")
+            agent_kwargs: dict[str, Any] = {}
             if workspace is not None and _takes_keyword(self._agent_factory, "workspace"):
-                return self._agent_factory(str(_profile), workspace=workspace)
-            return self._agent_factory(str(_profile))
+                agent_kwargs["workspace"] = workspace
+            if _takes_keyword(self._agent_factory, "readonly"):
+                # 评审角色 = 真实只读权限（不是路由名字）。
+                agent_kwargs["readonly"] = (
+                    router_mod.normalize_kind(kind) == router_mod.KIND_REVIEW
+                )
+            return self._agent_factory(str(_profile), **agent_kwargs)
+        kind = executor_kind
         if kind in ANALYTIC_EXECUTORS:
             if self._analytic_factory is None:
                 raise JobInvalid(

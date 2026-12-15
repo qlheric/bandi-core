@@ -993,10 +993,21 @@ class ConsoleApp:
             )
         return _worker
 
-    def _make_agent_job_worker(self, agent_id: str, workspace: str | None = None) -> Callable[[str], Any]:
-        """按 AgentCard id 造一个真 CLI worker（T4）。"""
+    def _make_agent_job_worker(
+        self, agent_id: str, workspace: str | None = None, *, readonly: bool = False
+    ) -> Callable[[str], Any]:
+        """按 AgentCard id 造一个真 CLI worker（T4）。
+
+        TASK-072：`readonly` 由 jobs 按任务类型显式传入（`review` ⇒ True），
+        原样交给 `run_agent`；不支持只读的适配器在 `run_agent` 里 fail-closed。
+        """
         raw_agent, raw_model = agent_adapters_mod.parse_profile(agent_id)
         if raw_agent == "orchestrator":
+            if readonly:
+                # 编排器会落写，没有只读模式 ⇒ 拒绝（fail-closed，不悄悄按可写跑）。
+                raise agent_adapters_mod.AgentAdapterError(
+                    "Orchestrator 未证明只读，拒绝 readonly 任务"
+                )
             return self._make_orchestrator_worker(workspace, raw_model)
         task_id, traceparent = self._trace_meta(workspace)
 
@@ -1017,6 +1028,7 @@ class ConsoleApp:
                 model=raw_model,
                 cwd=Path(workspace) if workspace else Path(self.repo_root),
                 timeout_s=300.0,
+                readonly=readonly,
                 max_cost_usd=policy_mod.MAX_TASK_COST_USD,
                 max_turns=policy_mod.MAX_STEPS,
             )

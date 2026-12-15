@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -271,6 +272,58 @@ def _collect_artifacts(cwd: Path | None) -> list[dict[str, Any]]:
     return items
 
 
+# ── 只读源码身份（TASK-072）──────────────────────────────────────
+
+#: 只读身份摘要**不扫**的目录（VCS 元数据 / 依赖 / 缓存 / 运行时数据）。
+#: `var` 是控制台运行时流水目录（评审期间服务自己会写），不算工作区源码。
+IDENTITY_EXCLUDED_DIRS: frozenset[str] = frozenset({
+    ".git", "node_modules", ".venv", "__pycache__",
+    ".pytest_cache", ".ruff_cache", ".mypy_cache", "var",
+})
+
+#: 工作区目录不存在 / 不是目录时的**稳定哨兵**（前后都不存在 ⇒ 一致）。
+IDENTITY_MISSING = "missing"
+
+#: 只读守卫失败时写进 `error` 的原因码。
+READONLY_VIOLATION = "readonly_violation"
+
+
+def workspace_source_identity(cwd: Path | str) -> str:
+    """工作区源码的**确定性摘要**（sha256 十六进制）。
+
+    * 覆盖所有普通文件的**相对路径 + 内容** ⇒ 新增 / 修改 / 删除都会改变摘要；
+    * 纯文件系统遍历（**不调 git / subprocess** ⇒ 不干扰 monkeypatch 了 subprocess 的测试）；
+    * 跳过 `IDENTITY_EXCLUDED_DIRS`；不跟随目录软链；
+    * 单个文件读不了 ⇒ 记 `<unreadable>` 标记（仍参与摘要，前后一致即可）；
+    * 目录不存在 ⇒ 返回 `IDENTITY_MISSING`。
+
+    用法：只读评审跑前记 `before`、跑后记 `after`，不相等 ⇒ 判违规。
+    """
+    root = Path(cwd)
+    if not root.is_dir():
+        return IDENTITY_MISSING
+    digest = hashlib.sha256()
+    entries: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        # 原地裁剪 ⇒ os.walk 不再下钻被排除的目录；排序 ⇒ 遍历顺序确定。
+        dirnames[:] = sorted(d for d in dirnames if d not in IDENTITY_EXCLUDED_DIRS)
+        for name in filenames:
+            full = Path(dirpath) / name
+            rel = full.relative_to(root).as_posix()
+            entries.append((rel, full))
+    entries.sort(key=lambda item: item[0])
+    for rel, full in entries:
+        digest.update(b"P\0" + rel.encode("utf-8", "surrogatepass") + b"\0")
+        try:
+            with full.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(chunk)
+        except OSError:
+            digest.update(b"<unreadable>")
+        digest.update(b"\0E\0")
+    return digest.hexdigest()
+
+
 def _argv0(cmd: str) -> list[str]:
     """Windows .cmd/.bat 需要经 cmd /c 启动。"""
     if os.name == "nt" and cmd.lower().endswith((".cmd", ".bat")):
@@ -432,6 +485,9 @@ def _run_cli(
     env = _codex_env(cwd, official=official_codex) if adapter.kind == "codex" else dict(os.environ)
     if adapter.kind != "codex":
         env.update(_trace_env(cwd))
+    # TASK-072：只读 + 有工作区 ⇒ 启动前冻结源码身份（跑完再比，变了即违规）。
+    guard_readonly = bool(readonly) and cwd is not None
+    identity_before = workspace_source_identity(cwd) if guard_readonly else ""
     try:
         result = subprocess.run(
             argv, cwd=str(cwd) if cwd is not None else None,
@@ -452,6 +508,22 @@ def _run_cli(
             text = "".join(str(block.get("text") or "") for block in blocks if isinstance(block, dict))
         except (ValueError, TypeError):
             pass
+    if guard_readonly:
+        identity_after = workspace_source_identity(cwd)
+        if identity_after != identity_before:
+            # 只读评审期间工作区被改 ⇒ 无论退出码 / 自述，一律失败，不留产物。
+            return AdapterResult(
+                ok=False,
+                exit=result.returncode,
+                text=text[:200],
+                duration_ms=duration_ms,
+                error=(
+                    f"{READONLY_VIOLATION}: 只读运行期间工作区源码被改动"
+                    f"（before={identity_before[:12]} after={identity_after[:12]}）"
+                ),
+                executor=adapter.id,
+                artifacts=[],
+            )
     return AdapterResult(
         ok=result.returncode == 0,
         exit=result.returncode,
@@ -522,9 +594,13 @@ def run_agent(
 __all__ = [
     "AgentAdapter",
     "AgentAdapterError",
+    "IDENTITY_EXCLUDED_DIRS",
+    "IDENTITY_MISSING",
+    "READONLY_VIOLATION",
     "get_adapter",
     "list_adapters",
     "probe_agent",
     "run_agent",
+    "workspace_source_identity",
 ]
 
