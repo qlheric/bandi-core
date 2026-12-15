@@ -222,6 +222,7 @@ from v2.console import metrics as metrics_mod
 from v2.knowledge import superbrain as superbrain_mod
 from v2.portal import http_api as portal_http_mod  # TASK-067：客户门户独立命名空间
 from v2.portal import snapshots as portal_snapshots_mod  # TASK-071：FDE 显式发布客户版本
+from v2.portal import change_requests as portal_cr_mod  # TASK-077：内部 FDE 评估 / 紧急 Lead 首签
 from v2.console import agent_contract as orchestrator_contract
 from v2.console import model_catalog as model_catalog_mod
 from v2.console import orchestrator as orchestrator_mod
@@ -1615,6 +1616,16 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._serve_fde_portal_publish(urllib.parse.unquote(parts[3]), body)
                 return
 
+            # TASK-077：CR 内部 FDE 评估 / 紧急 FDE Lead 首签（仅内部 token；portal-only 已在上面 404）
+            # `POST /api/fde/engagements/{eid}/change-requests/{cr_id}/assess|emergency-lead`
+            # id 只 unquote 后交内核校验（is_safe_id），不在这里拼路径。
+            if (len(parts) == 7 and parts[1:3] == ["fde", "engagements"]
+                    and parts[4] == "change-requests" and parts[6] in ("assess", "emergency-lead")
+                    and method == "POST"):
+                self._serve_fde_cr_action(urllib.parse.unquote(parts[3]),
+                                          urllib.parse.unquote(parts[5]), parts[6], body)
+                return
+
             if parts[1:] == ["approvals"] and method == "POST":
                 self._send_coded_error(501, "not_implemented", "还没有这个写接口。")
                 return
@@ -2388,6 +2399,77 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
                                after={"engagement_id": engagement_id, "snapshot_sha256": snap.sha256})
         self._send_json(200, {"ok": True, "snapshot_sha256": snap.sha256, "captured_at": snap.captured_at})
+
+    #: TASK-077：CR 内核错误码 → HTTP 状态（与 Portal 的 _CR_STATUS 口径一致；未列出的按 400）。
+    _FDE_CR_HTTP_STATUS: dict[str, int] = {
+        "not_found": 404,
+        "corrupt": 500,
+        "forbidden": 403, "self_approval_forbidden": 403,
+        "already_decided": 409, "invalid_state": 409, "wrong_step": 409, "same_email": 409,
+        "invalid": 400, "risk_tier_invalid": 400, "decision_invalid": 400,
+    }
+
+    def _serve_fde_cr_action(self, engagement_id: str, cr_id: str, verb: str,
+                             body: Mapping[str, Any]) -> None:
+        """TASK-077：CR 的内部人工入口（已过内部 token 闸）。
+
+        * `verb == "assess"`：`{"risk_tier", "impact_analysis", "actor_email"?}`
+          → `assess_change_request(actor_role="fde")`，actor_email 缺省 `fde@local`；
+        * `verb == "emergency-lead"`：`{"decision"?, "comment"?, "actor_email"?}`
+          → `decide_change_request(actor_role="fde_lead", approval_role="")`，
+          decision 缺省 approved，actor_email 缺省 `fde-lead@local`；
+        * actor_role **固定**由路由决定，body 不能指定；body 里这些字段若是非字符串（数字/对象/列表等）
+          ⇒ 400 `invalid`（不静默回落缺省）；
+        * 成功 200 `{"change_request": cr.as_dict()}`；内核错误按 `_FDE_CR_HTTP_STATUS` 映射；
+        * 内部写流水：`fde.cr.assess` / `fde.cr.emergency_lead`，开始/终态成对，失败也闭环 error；
+          流水只记 engagement_id / cr_id / 状态，不记 token、邮箱、正文。
+        """
+        is_assess = verb == "assess"
+        action = "fde.cr.assess" if is_assess else "fde.cr.emergency_lead"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(action, actor="console-token",
+                                    target={"engagement_id": engagement_id[:120], "cr_id": cr_id[:120]},
+                                    result=_WRITE_LOG_MODULE.RESULT_STARTED)
+        started = time.monotonic()
+        keys = (("actor_email", "risk_tier", "impact_analysis") if is_assess
+                else ("actor_email", "decision", "comment"))
+        try:
+            values: dict[str, str] = {}
+            for key in keys:
+                raw = body.get(key) if isinstance(body, Mapping) else None
+                if raw is None:
+                    values[key] = ""
+                elif isinstance(raw, str):
+                    values[key] = raw
+                else:   # 数字 / 对象 / 列表 / 布尔 ⇒ 明确 400，不回落缺省
+                    raise portal_cr_mod.ChangeRequestError("invalid", f"{key} 必须是字符串")
+            actor_email = values["actor_email"].strip() or ("fde@local" if is_assess else "fde-lead@local")
+            if is_assess:
+                cr = portal_cr_mod.assess_change_request(
+                    Path(self.app.data_dir), engagement_id=engagement_id, cr_id=cr_id,
+                    actor_email=actor_email, actor_role="fde",
+                    risk_tier=values["risk_tier"], impact_analysis=values["impact_analysis"], now=None)
+            else:
+                cr = portal_cr_mod.decide_change_request(
+                    Path(self.app.data_dir), engagement_id=engagement_id, cr_id=cr_id,
+                    actor_email=actor_email, actor_role="fde_lead", approval_role="",
+                    decision=values["decision"] or "approved", comment=values["comment"], now=None)
+        except portal_cr_mod.ChangeRequestError as exc:
+            code = str(exc.code or "invalid")
+            self._finish_write_log(write_log, entry_id, action, started, "error", code)
+            self._send_coded_error(self._FDE_CR_HTTP_STATUS.get(code, 400), code, str(exc))
+            return
+        except OSError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        except Exception as exc:   # noqa: BLE001 - 先闭环流水，再交外层兜底回 500 JSON
+            self._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+            raise
+        self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+                               after={"engagement_id": cr.engagement_id, "cr_id": cr.cr_id,
+                                      "status": cr.status, "risk_tier": cr.risk_tier})
+        self._send_json(200, {"change_request": cr.as_dict()})
 
     def _serve_agents(self) -> None:
         """`GET /api/agents` —— AgentCard 注册表（只读）。"""

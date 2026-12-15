@@ -191,6 +191,11 @@ INTERNAL_WRITES = (
     ("POST", "/api/memory/entries", {"text": "x"}),
     ("POST", "/api/merge-queue/merge", {}),
     ("POST", "/api/fde/engagements/e1/portal/publish", {"published_by": "fde@corp.com"}),  # TASK-071
+    # TASK-077：CR 内部 FDE 评估 / 紧急 FDE Lead 首签 —— portal-only 下带真 token 也必须 404 且不写盘
+    ("POST", "/api/fde/engagements/e1/change-requests/cr_000000000000000000000000/assess",
+     {"risk_tier": "normal", "impact_analysis": "x"}),
+    ("POST", "/api/fde/engagements/e1/change-requests/cr_000000000000000000000000/emergency-lead",
+     {"decision": "approved", "comment": "x"}),
     ("POST", "/api/nope", {}),
     ("POST", "/", {}),
     ("PUT", "/api/tasks", {"title": "x"}),
