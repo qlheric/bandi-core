@@ -1,6 +1,30 @@
 export type DataLevel = 'L1' | 'L2' | 'L3'
 export type Stage = 'draft' | 'discovery' | 'design' | 'build' | 'prove' | 'go_live' | 'operate'
 
+// TASK-073：客户批准唯一权威 = Portal 审批记录（当前已发布快照）派生；GoLivePacket 不参与
+export type GoLiveState =
+  | 'unpublished'
+  | 'pending_business'
+  | 'pending_risk'
+  | 'approved'
+  | 'rejected'
+  | 'outdated'
+
+export interface Readiness {
+  published: boolean
+  snapshot_sha256: string
+  ac_total: number
+  ac_approved: number
+  ac_rejected: number
+  ac_pending: number
+  ac_outdated: number
+  ac_ready: boolean
+  go_live_state: GoLiveState
+  client_approved: boolean
+  /** 唯一“可进运营”客户批准结论 */
+  ready: boolean
+}
+
 export interface EngagementSummary {
   tenant_id: string
   engagement_id: string
@@ -11,8 +35,10 @@ export interface EngagementSummary {
   latest_ard_version: number
   ac_total: number
   ac_covered: number
+  /** 派生有效状态：signed 只来自 readiness.ready，手工 signed 降级为 ready */
   packet_status: 'missing' | 'draft' | 'ready' | 'signed'
   next_action: string
+  readiness: Readiness
 }
 
 export interface AcceptanceCriterion {
@@ -65,5 +91,7 @@ export interface EngagementDetail {
   ard: Ard | null
   acceptance: AcceptanceCriterion[]
   evidence: Evidence[]
+  /** FDE 内部准备材料（raw），不是客户签认依据 */
   packet: GoLivePacket | null
+  readiness: Readiness
 }

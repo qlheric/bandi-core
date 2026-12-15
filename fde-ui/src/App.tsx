@@ -5,6 +5,7 @@ import type {
   EngagementDetail,
   EngagementSummary,
   Evidence,
+  Readiness,
   Stage,
 } from './types'
 
@@ -45,6 +46,27 @@ function dataTone(level: DataLevel) {
 
 function stageIndex(stage: Stage) {
   return Math.max(0, STAGES.findIndex((item) => item.id === stage))
+}
+
+// TASK-073：客户签认唯一权威 = readiness（Portal 当前发布上的 AC 全批 + Go-Live 双签）。
+// raw packet.status 只是 FDE 准备材料：手工 signed 一律降级为 ready，不冒充客户已签。
+function effectivePacketStatus(raw: string | undefined, readiness: Readiness) {
+  if (!raw) return 'missing'
+  if (readiness.ready) return 'signed'
+  return raw === 'draft' ? 'draft' : 'ready'
+}
+
+const GO_LIVE_LABEL: Record<string, string> = {
+  unpublished: '未发布客户版本',
+  pending_business: '待业务签',
+  pending_risk: '待风险签',
+  approved: '客户双签完成',
+  rejected: '客户已拒绝',
+  outdated: '版本已过期',
+}
+
+function goLiveLabel(state: string) {
+  return GO_LIVE_LABEL[state] ?? state
 }
 
 function formatTime(date: Date) {
@@ -570,9 +592,9 @@ function Overview({
         <Panel title="GATE / SHADOW" kicker="PROOF, NOT DEMO">
           <div className="gate-strip">
             <div><span>ARD</span><b>{detail.ard?.status === 'locked' ? 'LOCKED' : 'DRAFT'}</b></div>
-            <div><span>EVAL</span><b>{validEvidence.some((e) => e.kind === 'eval') ? 'PASS' : 'PENDING'}</b></div>
-            <div><span>SHADOW</span><b>{validEvidence.some((e) => e.kind === 'shadow') ? 'PASS' : 'PENDING'}</b></div>
-            <div><span>SIGN-OFF</span><b>{detail.packet?.status === 'signed' ? 'SIGNED' : 'WAITING'}</b></div>
+            <div><span>EVAL</span><b>{validEvidence.some((e) => e.kind === 'eval') ? '已关联' : '未验证'}</b></div>
+            <div><span>SHADOW</span><b>{validEvidence.some((e) => e.kind === 'shadow') ? '已关联' : '未验证'}</b></div>
+            <div><span>SIGN-OFF</span><b>{detail.readiness.ready ? 'SIGNED' : 'WAITING'}</b></div>
           </div>
           {invalid.length > 0 && (
             <p className="warning">变更后有 {invalid.length} 条旧证据失效；必须重新验证，不能直接上线。</p>
@@ -582,8 +604,13 @@ function Overview({
         <Panel title="HANDOVER" kicker="CUSTOMER CAN RUN IT">
           <ul className="checklist">
             <li className={detail.packet ? 'is-ok' : ''}>GoLivePacket</li>
-            <li className={detail.evidence.some((e) => e.kind === 'runbook') ? 'is-ok' : ''}>Runbook / 回滚</li>
-            <li className={detail.packet?.status === 'signed' ? 'is-ok' : ''}>客户 owner 签字</li>
+            <li>
+              Runbook / 回滚
+              {validEvidence.some((e) => e.kind === 'runbook') ? '（已关联，未验证）' : ''}
+            </li>
+            <li className={detail.readiness.ready ? 'is-ok' : ''}>
+              客户 owner 签字（{goLiveLabel(detail.readiness.go_live_state)}）
+            </li>
             <li>独立操作演练</li>
           </ul>
         </Panel>
@@ -653,6 +680,9 @@ function ArdView({ detail }: { detail: EngagementDetail }) {
 
 function EvidenceView({ detail }: { detail: EngagementDetail }) {
   const packet = detail.packet
+  const readiness = detail.readiness
+  const effective = effectivePacketStatus(packet?.status, readiness)
+  const validEvidence = detail.evidence.filter((e) => !e.invalidated_by)
   return (
     <div className="evidence-grid">
       <Panel title="EVIDENCE CHAIN" kicker={`${detail.evidence.length} ARTIFACTS`}>
@@ -685,11 +715,12 @@ function EvidenceView({ detail }: { detail: EngagementDetail }) {
         <Panel title="GO-LIVE PACKET" kicker="SIGN-OFF">
           {packet ? (
             <>
-              <div className={`packet-status packet-status--${packet.status}`}>{packet.status.toUpperCase()}</div>
+              <div className={`packet-status packet-status--${effective}`}>{effective.toUpperCase()}</div>
               <ul className="packet-list">
                 <li><span>Evidence</span><b>{packet.evidence_ids.length}</b></li>
-                <li><span>Signoffs</span><b>{packet.signoffs.length}</b></li>
-                <li><span>Status</span><b>{packet.status}</b></li>
+                <li><span>客户 AC 批准</span><b>{readiness.ac_approved}/{readiness.ac_total}</b></li>
+                <li><span>客户 Go-Live 双签</span><b>{goLiveLabel(readiness.go_live_state)}</b></li>
+                <li><span>FDE 准备状态</span><b>{effective === 'draft' ? 'draft' : 'ready'}</b></li>
               </ul>
             </>
           ) : (
@@ -698,9 +729,17 @@ function EvidenceView({ detail }: { detail: EngagementDetail }) {
         </Panel>
         <Panel title="HANDOVER TRIAD" kicker="CUSTOMER OWNS IT">
           <ul className="checklist">
-            <li className={packet ? 'is-ok' : ''}>Runbook 实测</li>
-            <li className={packet?.status === 'signed' ? 'is-ok' : ''}>客户 owner 签字</li>
-            <li className={detail.evidence.some((e) => e.kind === 'training') ? 'is-ok' : ''}>培训 / 独立操作</li>
+            <li>
+              Runbook 实测
+              {validEvidence.some((e) => e.kind === 'runbook') ? '（已关联，未验证）' : '（未验证）'}
+            </li>
+            <li className={readiness.ready ? 'is-ok' : ''}>
+              客户 owner 签字（{goLiveLabel(readiness.go_live_state)}）
+            </li>
+            <li>
+              培训 / 独立操作
+              {validEvidence.some((e) => e.kind === 'training') ? '（已关联，未验证）' : '（未验证）'}
+            </li>
             <li>回滚演练</li>
           </ul>
         </Panel>

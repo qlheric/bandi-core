@@ -1,10 +1,18 @@
-"""Read-only FDE API projections for the v0.1 workspace."""
+"""Read-only FDE API projections for the v0.1 workspace.
+
+TASK-073：客户 AC 批准 + Go-Live 双签的唯一权威 = Portal 审批记录（锚定当前已发布快照），
+由 v2.portal.readiness.client_readiness 只读派生。列表 / 详情都带 ``readiness``；
+``packet_status`` 与 ``next_action`` 只消费 readiness，raw ``GoLivePacket.status == "signed"``
+（FDE 手工签）不再冒充客户已签。本模块只读，不回写 packet / 不发布 / 不改审批。
+"""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 from typing import Any
+
+from v2.portal.readiness import client_readiness
 
 from . import store
 
@@ -50,9 +58,27 @@ def _packet(data_dir: Path, engagement_id: str) -> dict[str, Any] | None:
     return _read_json(store.engagement_dir(data_dir, engagement_id) / "go-live-packet.json")
 
 
+def _packet_status(packet: dict[str, Any] | None, readiness: dict[str, Any]) -> str:
+    """派生有效 packet 状态（TASK-073）：
+    无 packet → missing；客户双签完成（readiness.ready）→ signed；
+    raw signed 但客户未双签 → 降级 ready（手工签不冒充已签）；其余 raw 状态照旧。"""
+    if packet is None:
+        return "missing"
+    if readiness.get("ready"):
+        return "signed"
+    raw = str(packet.get("status") or "missing")
+    return "ready" if raw == "signed" else raw
+
+
 def _next_action(
-    *, ard: dict[str, Any] | None, packet: dict[str, Any] | None, covered: int, total: int
+    *,
+    ard: dict[str, Any] | None,
+    packet: dict[str, Any] | None,
+    covered: int,
+    total: int,
+    readiness: dict[str, Any],
 ) -> str:
+    """下一步动作；进入运营只看 readiness（Portal 双签），绝不看 raw packet.status。"""
     if ard is None:
         return "补 ARD 与 AC"
     if str(ard.get("status") or "") != "locked":
@@ -61,9 +87,13 @@ def _next_action(
         return f"补证据（{covered}/{total} AC）"
     if packet is None:
         return "生成 GoLivePacket"
-    if str(packet.get("status") or "") != "signed":
-        return "等待上线签字"
-    return "进入运营复查"
+    if not readiness.get("published"):
+        return "发布客户版本"
+    if not readiness.get("ac_ready") or readiness.get("go_live_state") != "approved":
+        return "等待客户验收签字"
+    if readiness.get("ready"):
+        return "进入运营复查"
+    return "等待客户验收签字"   # 兜底：理论不可达（ready ⇔ ac_ready ∧ approved）
 
 
 def list_engagements(data_dir: Path) -> list[dict[str, Any]]:
@@ -81,6 +111,7 @@ def list_engagements(data_dir: Path) -> list[dict[str, Any]]:
         ard = _latest_ard(data_dir, engagement_id)
         evidence = _evidence(data_dir, engagement_id)
         packet = _packet(data_dir, engagement_id)
+        readiness = client_readiness(data_dir, engagement_id)
         acs = list((ard or {}).get("acceptance") or [])
         valid_ac: set[str] = set()
         for item in evidence:
@@ -94,10 +125,11 @@ def list_engagements(data_dir: Path) -> list[dict[str, Any]]:
                 "latest_ard_version": int(ard.get("version") or 0) if ard else 0,
                 "ac_total": len(acs),
                 "ac_covered": covered,
-                "packet_status": str((packet or {}).get("status") or "missing"),
+                "packet_status": _packet_status(packet, readiness),
                 "next_action": _next_action(
-                    ard=ard, packet=packet, covered=covered, total=len(acs)
+                    ard=ard, packet=packet, covered=covered, total=len(acs), readiness=readiness,
                 ),
+                "readiness": readiness,
             }
         )
     return items
@@ -126,5 +158,7 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         "ard": ard,
         "acceptance": ac_status,
         "evidence": evidence,
+        # raw packet 仅是 FDE 准备材料；客户签认结论只在 readiness（TASK-073）
         "packet": packet,
+        "readiness": client_readiness(data_dir, engagement_id),
     }
