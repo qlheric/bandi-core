@@ -190,6 +190,7 @@ INTERNAL_WRITES = (
     ("POST", "/api/rollback", {"snapshot": "x"}),
     ("POST", "/api/memory/entries", {"text": "x"}),
     ("POST", "/api/merge-queue/merge", {}),
+    ("POST", "/api/fde/engagements/e1/portal/publish", {"published_by": "fde@corp.com"}),  # TASK-071
     ("POST", "/api/nope", {}),
     ("POST", "/", {}),
     ("PUT", "/api/tasks", {"title": "x"}),

@@ -2,6 +2,7 @@
 
 注意：断言 raw OTP 不落盘时只比较“命中的文件路径列表”，避免失败回显把 code 打到输出里。
 TASK-069：OTP 绑定（快照, 步骤, 邮箱）；批准只接受客户提交的当前快照 SHA；损坏快照不被覆盖。
+TASK-071：“当前” = FDE 显式发布的版本（_seal = seal_snapshot = publish_release）；批准从不发布 / 封存。
 """
 from __future__ import annotations
 
@@ -73,7 +74,18 @@ def data_dir(tmp_path: Path) -> Path:
 
 
 def _seal(data_dir: Path) -> str:
+    """TASK-071：seal_snapshot 即显式发布（更新发布指针）。"""
     return snapshots.seal_snapshot(data_dir, "e1", now=NOW).sha256
+
+
+def _pointer_bytes(data_dir: Path) -> bytes:
+    path = snapshots.release_pointer_path(data_dir, "e1")
+    return path.read_bytes() if path.exists() else b""
+
+
+def _snapshot_names(data_dir: Path) -> list[str]:
+    folder = snapshots.snapshots_dir(data_dir, "e1")
+    return sorted(p.name for p in folder.glob("*.json")) if folder.is_dir() else []
 
 
 def _go_live(data_dir: Path, sha: str, *, email: str, step: str, decision: str = "approved",
@@ -223,9 +235,15 @@ def test_snapshot_payload_visibility_filters(data_dir: Path) -> None:
     assert payload["ard"]["version"] == 1 and payload["ard"]["status"] == "locked"
     assert [ac["ac_id"] for ac in payload["acceptance"]] == ["AC-1", "AC-2"]
     assert payload["evidence"][0]["sha256"] == "a" * 64
+    # TASK-071：严格白名单（不依赖旧 raw 形状：evidence 不再带 visibility / engagement_id 等）
+    assert set(payload["ard"]) == {"engagement_id", "version", "problem", "scope", "non_goals",
+                                   "acceptance", "status"}
+    assert all(set(ac) == {"ac_id", "statement", "verification"} for ac in payload["acceptance"])
+    assert set(payload["evidence"][0]) == {"evidence_id", "ac_ids", "kind", "ref", "sha256"}
+    assert set(payload["packet"]) == {"status", "evidence_ids"}
     text = snapshots.canonical_json(payload)
     assert "ev-internal" not in text and "ev-void" not in text
-    assert "created_at" not in text
+    assert "created_at" not in text and "visibility" not in text and "signoffs" not in text
 
 
 def test_snapshot_without_packet_is_null(tmp_path: Path) -> None:
@@ -277,12 +295,14 @@ def test_seal_snapshot_refuses_to_overwrite_corrupt_file(data_dir: Path, monkeyp
         writes.append(Path(p))
         return real_write(p, payload)
 
+    pointer_before = _pointer_bytes(data_dir)
     monkeypatch.setattr(snapshots.store, "_write_json", spy)
     with pytest.raises(SnapshotError) as exc:
         snapshots.seal_snapshot(data_dir, "e1", now=NOW + timedelta(hours=1))
     assert exc.value.code == "corrupt"
     assert path.read_bytes() == damage
-    assert writes == []
+    assert writes == []                                  # 快照与发布指针都没写
+    assert _pointer_bytes(data_dir) == pointer_before
     # 批准流程同样 fail-closed：不覆盖、不写批准
     with pytest.raises(SnapshotError) as exc:
         approvals.approve_ac(data_dir, engagement_id="e1", ac_id="AC-1", actor_email=BIZ,
@@ -426,10 +446,14 @@ def test_approve_ac_guards(data_dir: Path) -> None:
 
 
 def test_require_current_rejects_before_seal(data_dir: Path) -> None:
-    """TASK-069 §2.5-A4：不匹配 / 缺失 / 非字符串 / 大写的 SHA 必须在 seal_snapshot 之前拒绝：
-    不写快照文件、不写批准。修复前路由替客户 seal 当前；内核本身此处已拒绝，作为回归守护。"""
-    stale = snapshots.current_snapshot_sha(data_dir, "e1")
+    """TASK-069 §2.5-A4：不匹配 / 缺失 / 非字符串 / 大写的 SHA 一律拒绝：不写快照文件、不写批准。
+    TASK-071：“当前” = 已发布版本 ⇒ 发布 A → 改内容 → 显式发布 B 之后，A 才算过期；
+    拒绝时快照目录与发布指针逐字节不变。"""
+    stale = _seal(data_dir)
     fde_store.save_ard(data_dir, _ard(version=2, statement="首屏 < 1s"))
+    fresh = _seal(data_dir)
+    assert fresh != stale
+    files_before, pointer_before = _snapshot_names(data_dir), _pointer_bytes(data_dir)
     for bad in (stale, "", None, 123, "F" * 64):
         with pytest.raises(SnapshotStale):
             approvals.approve_ac(data_dir, engagement_id="e1", ac_id="AC-1", actor_email=BIZ,
@@ -438,8 +462,65 @@ def test_require_current_rejects_before_seal(data_dir: Path) -> None:
             approvals.approve_go_live(data_dir, engagement_id="e1", actor_email=BIZ,
                                       actor_role=APPROVER, approval_role="business",
                                       snapshot_sha256=bad, decision="rejected", comment="x", now=NOW)
-    assert not snapshots.snapshots_dir(data_dir, "e1").exists()
+    assert _snapshot_names(data_dir) == files_before
+    assert _pointer_bytes(data_dir) == pointer_before
     assert approvals.list_approvals(data_dir, "e1") == []
+
+
+def test_unpublished_engagement_rejects_every_approval(data_dir: Path) -> None:
+    """TASK-071：从未发布 ⇒ 不存在“当前版本”。即便提交 live 内容现算的 SHA 也 409，
+    且不写快照 / 指针 / 批准 / OTP。修复前：current_snapshot_sha 现场算 live ⇒ 带它即可批准 → 红。"""
+    live_sha = snapshots._sha(snapshots.build_snapshot_payload(data_dir, "e1"))
+    assert snapshots.current_snapshot_sha(data_dir, "e1") == ""
+    assert snapshots.published_snapshot(data_dir, "e1") is None
+    assert snapshots.latest_ac_ids(data_dir, "e1") == []
+    for bad in (live_sha, "", "f" * 64):
+        with pytest.raises(SnapshotStale):
+            approvals.approve_ac(data_dir, engagement_id="e1", ac_id="AC-1", actor_email=BIZ,
+                                 actor_role=APPROVER, snapshot_sha256=bad, now=NOW)
+        with pytest.raises(SnapshotStale):
+            approvals.request_go_live_otp(data_dir, engagement_id="e1", email=BIZ,
+                                          snapshot_sha256=bad, step="business", now=NOW)
+    assert not snapshots.snapshots_dir(data_dir, "e1").exists()
+    assert not snapshots.release_pointer_path(data_dir, "e1").exists()
+    assert approvals.list_approvals(data_dir, "e1") == [] and _otp_files(data_dir) == []
+
+
+def test_approve_ac_checks_snapshot_before_ac_id(data_dir: Path) -> None:
+    """TASK-071：版本校验先于 ac_id 校验——缺失 / 过期 SHA + 不存在的 AC → snapshot_stale；
+    版本有效但 AC 不存在 → ac_not_found。修复前：先查 ac_id ⇒ 报 ac_not_found → 红。"""
+    sha = _seal(data_dir)
+    for bad in ("", "f" * 64):
+        with pytest.raises(SnapshotStale):
+            approvals.approve_ac(data_dir, engagement_id="e1", ac_id="AC-404", actor_email=BIZ,
+                                 actor_role=APPROVER, snapshot_sha256=bad, now=NOW)
+    with pytest.raises(ApprovalError) as exc:
+        approvals.approve_ac(data_dir, engagement_id="e1", ac_id="AC-404", actor_email=BIZ,
+                             actor_role=APPROVER, snapshot_sha256=sha, now=NOW)
+    assert exc.value.code == "ac_not_found"
+
+
+def test_approvals_never_publish_or_touch_pointer(data_dir: Path, monkeypatch) -> None:
+    """TASK-071：AC 批准 / OTP 申请 / Go-Live 双签全程不调用 publish_release / seal_snapshot，
+    快照目录与发布指针逐字节不变，current_snapshot_sha 不变（批准不会自失效）。
+    修复前：_require_current 每次 seal_snapshot ⇒ 被下方哨兵拦截抛错 → 红。"""
+    sha = _seal(data_dir)
+    files_before, pointer_before = _snapshot_names(data_dir), _pointer_bytes(data_dir)
+
+    def forbidden(*_a, **_k):
+        raise AssertionError("批准流程不得发布 / 封存")
+
+    monkeypatch.setattr(snapshots, "publish_release", forbidden)
+    monkeypatch.setattr(snapshots, "seal_snapshot", forbidden)
+    monkeypatch.setattr(approvals, "seal_snapshot", forbidden, raising=False)
+    approvals.approve_ac(data_dir, engagement_id="e1", ac_id="AC-1", actor_email=BIZ,
+                         actor_role=APPROVER, snapshot_sha256=sha, now=NOW)
+    _go_live(data_dir, sha, email=BIZ, step="business")
+    _go_live(data_dir, sha, email=RISK, step="risk")
+    assert approvals.go_live_status(data_dir, engagement_id="e1", snapshot_sha256=sha)["state"] == "approved"
+    assert snapshots.current_snapshot_sha(data_dir, "e1") == sha
+    assert _snapshot_names(data_dir) == files_before
+    assert _pointer_bytes(data_dir) == pointer_before
 
 
 # ---------------------------------------------------------------- E2. Go-Live 双签（判据 5）
@@ -536,15 +617,19 @@ def test_go_live_otp_cannot_be_reused(data_dir: Path) -> None:
 
 def test_request_go_live_otp_stale_snapshot_writes_nothing(data_dir: Path) -> None:
     """TASK-069 §3.1-5：过期 / 缺失 / 非法快照申请 OTP → SnapshotStale，不落 OTP 文件、不封存快照。
-    修复前：request_go_live_otp 不收快照参数、无条件签发 → 红。"""
-    old = snapshots.current_snapshot_sha(data_dir, "e1")
+    修复前：request_go_live_otp 不收快照参数、无条件签发 → 红。
+    TASK-071：A 只有在显式发布 B 之后才过期；拒绝时快照目录 / 指针不变。"""
+    old = _seal(data_dir)
     fde_store.save_ard(data_dir, _ard(version=2, statement="首屏 < 1s"))
+    assert _seal(data_dir) != old
+    files_before, pointer_before = _snapshot_names(data_dir), _pointer_bytes(data_dir)
     for bad in (old, "", "f" * 64, "not-a-sha"):
         with pytest.raises(SnapshotStale):
             approvals.request_go_live_otp(data_dir, engagement_id="e1", email=BIZ,
                                           snapshot_sha256=bad, step="business", now=NOW)
     assert _otp_files(data_dir) == []
-    assert not snapshots.snapshots_dir(data_dir, "e1").exists()
+    assert _snapshot_names(data_dir) == files_before
+    assert _pointer_bytes(data_dir) == pointer_before
     assert "otp_issued" not in _actions(data_dir)
 
 
@@ -586,8 +671,8 @@ def test_go_live_otp_for_snapshot_a_cannot_be_used_on_b_or_risk(data_dir: Path) 
     issued = approvals.request_go_live_otp(data_dir, engagement_id="e1", email=BIZ,
                                            snapshot_sha256=a, step="business", now=NOW)
     fde_store.save_ard(data_dir, _ard(version=2, statement="首屏 < 1s"))
-    b = snapshots.current_snapshot_sha(data_dir, "e1")
-    assert b != a
+    b = _seal(data_dir)               # TASK-071：显式发布 B 才成为当前
+    assert b != a and snapshots.current_snapshot_sha(data_dir, "e1") == b
     with pytest.raises(OtpError) as exc:   # A 的 OTP 用到 B 上
         approvals.approve_go_live(
             data_dir, engagement_id="e1", actor_email=BIZ, actor_role=APPROVER,

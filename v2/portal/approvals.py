@@ -1,7 +1,9 @@
 """Client Portal 审批：AC 单签 + Go-Live 串行双签（TASK-063，file-first，append-only）。
 
-使用说明（TASK-069 起：客户提交“自己审阅过的快照 SHA”，服务端只验、不代换）：
-    sha = current_snapshot_sha(data_dir, "e1")                 # 客户 GET 时看到的版本
+使用说明（TASK-069 起：客户提交“自己审阅过的快照 SHA”，服务端只验、不代换；
+TASK-071 起：唯一“当前版本” = FDE 显式发布的版本，批准流程从不发布 / 封存）：
+    publish_release(data_dir, "e1", published_by="fde@corp.com")   # 只有 FDE 发布入口会调
+    sha = current_snapshot_sha(data_dir, "e1")                 # 客户 GET 时看到的已发布版本
     approve_ac(data_dir, engagement_id="e1", ac_id="AC-1", actor_email="a@c.com",
                actor_role="client_approver", snapshot_sha256=sha)
 
@@ -16,8 +18,9 @@
 规则要点：
 - 每个决定一条记录：<data_dir>/fde/engagements/<id>/portal/approvals/<approval_id>.json，从不改旧记录；
   状态一律由 list_approvals 归并推导。旧快照的记录保留不删。
-- 必须针对“当前快照”提交，否则 SnapshotStale（缺失 / 格式错 / 不一致都在封存之前拒绝，不写盘）；
-  通过校验后才把该快照封存留档。
+- 必须针对“当前已发布快照”提交，否则 SnapshotStale（无发布 / 缺失 / 格式错 / 不一致，均不写盘）；
+  已发布快照文件损坏 → SnapshotError("corrupt")。批准**不**调用 publish_release / seal_snapshot，
+  不改发布指针 ⇒ 批准不会让自己所在版本失效（TASK-071）。
 - Go-Live：先 business 后 risk；每步一票；两步必须不同邮箱；任一拒绝即终止；
   批准需邮箱 OTP，且 OTP 绑定（快照, 步骤, 邮箱）——A 快照 / business 的 OTP 不能用于 B 快照或 risk；
   先全部前置校验，再校验并消费 OTP，最后写记录；拒绝无需 OTP 但必须写原因。
@@ -38,7 +41,8 @@ from . import store
 from .auth import _iso, _now, append_audit
 from .models import PortalError
 from .otp import IssuedOtp, OtpError, request_otp, verify_otp
-from .snapshots import SnapshotStale, current_snapshot_sha, is_sha256_hex, latest_ac_ids, seal_snapshot
+from .snapshots import (Snapshot, SnapshotStale, ac_ids_of, current_snapshot_sha, is_sha256_hex,
+                        published_snapshot)
 
 APPROVER_ROLE = "client_approver"
 DECISIONS: tuple[str, ...] = ("approved", "rejected")
@@ -132,22 +136,22 @@ def _check_decision(decision: str) -> None:
         raise ApprovalError("decision_invalid", f"decision 必须是 {DECISIONS} 之一")
 
 
-def _check_current(data_dir: Path, engagement_id: str, snapshot_sha256: Any) -> str:
-    """只校验不写盘：提交的 SHA 必须是 64 位小写 hex 且等于当前内容 SHA，否则 SnapshotStale。"""
+def _check_current(data_dir: Path, engagement_id: str, snapshot_sha256: Any) -> Snapshot:
+    """只校验不写盘（TASK-071：以已发布版本为唯一当前客户版本）：
+    提交的 SHA 必须是 64 位小写 hex，且存在已发布版本并与其 SHA 相等，否则 SnapshotStale；
+    已发布但快照文件损坏 → SnapshotError("corrupt")（由 published_snapshot 抛出）。"""
     if not is_sha256_hex(snapshot_sha256):
         raise SnapshotStale()
-    if snapshot_sha256 != current_snapshot_sha(data_dir, engagement_id):
+    snap = published_snapshot(data_dir, engagement_id)
+    if snap is None or snapshot_sha256 != snap.sha256:
         raise SnapshotStale()
-    return snapshot_sha256
+    return snap
 
 
-def _require_current(data_dir: Path, engagement_id: str, snapshot_sha256: Any, now: datetime) -> None:
-    """必须针对当前快照；**先**校验（不匹配/缺失在 seal 之前抛 SnapshotStale，不写盘），
-    通过后才确保该快照已封存落盘（审批锚定的内容可回溯）。调用方须持有 store.LOCK。"""
-    sha = _check_current(data_dir, engagement_id, snapshot_sha256)
-    snap = seal_snapshot(data_dir, engagement_id, now=now)
-    if snap.sha256 != sha:  # 防御：理论上锁内不可达
-        raise SnapshotStale()
+def _require_current(data_dir: Path, engagement_id: str, snapshot_sha256: Any) -> Snapshot:
+    """批准前置：只校验客户提交的是当前已发布版本。**不发布、不封存、不改指针**（TASK-071）。
+    调用方须持有 store.LOCK。"""
+    return _check_current(data_dir, engagement_id, snapshot_sha256)
 
 
 def _audit(data_dir: Path, rec: ApprovalRecord, ts: datetime) -> None:
@@ -180,9 +184,10 @@ def approve_ac(
     email = _check_actor(actor_email, actor_role)
     _check_decision(decision)
     with store.LOCK:
-        if ac_id not in latest_ac_ids(data_dir, engagement_id):
-            raise ApprovalError("ac_not_found", f"AC 不存在于最新 ARD：{ac_id}")
-        _require_current(data_dir, engagement_id, snapshot_sha256, ts)
+        # TASK-071：先校验版本（缺失 / 过期先报 snapshot_stale），再按该已发布版本校验 ac_id
+        snap = _require_current(data_dir, engagement_id, snapshot_sha256)
+        if ac_id not in ac_ids_of(snap.payload):
+            raise ApprovalError("ac_not_found", f"AC 不存在于已发布版本：{ac_id}")
         for old in list_approvals(data_dir, engagement_id, kind="ac", subject_id=ac_id):
             if old.email == email and old.snapshot_sha256 == snapshot_sha256 and old.decision == decision:
                 return old  # 幂等：不重复写、不重复审计
@@ -237,7 +242,7 @@ def request_go_live_otp(
 ) -> IssuedOtp:
     """为 Go-Live 批准签发邮箱 OTP（purpose=go_live），绑定（快照, 步骤, 邮箱）。
 
-    在 store.LOCK 内：快照必须是当前（否则 SnapshotStale，不 seal、不落 OTP 文件）；
+    在 store.LOCK 内：快照必须是当前已发布版本（否则 SnapshotStale，不发布、不落 OTP 文件）；
     再按该快照的 Go-Live 现状校验步骤（already_rejected / already_approved / wrong_step / same_email）；
     全部通过才签发。
     """
@@ -245,7 +250,7 @@ def request_go_live_otp(
         raise OtpError("invalid", f"step 必须是 {GO_LIVE_STEPS} 之一")
     clean_email = str(email or "").strip().lower()
     with store.LOCK:
-        sha = _check_current(data_dir, engagement_id, snapshot_sha256)
+        sha = _check_current(data_dir, engagement_id, snapshot_sha256).sha256
         _check_go_live_turn(_go_live_records(data_dir, engagement_id, sha), step, clean_email)
         return request_otp(data_dir, engagement_id=engagement_id, email=email,
                            snapshot_sha256=sha, step=step, now=now)
@@ -292,7 +297,7 @@ def approve_go_live(
         raise ApprovalError("comment_required", "拒绝必须填写原因")
 
     with store.LOCK:
-        _require_current(data_dir, engagement_id, snapshot_sha256, ts)
+        _require_current(data_dir, engagement_id, snapshot_sha256)
         records = _go_live_records(data_dir, engagement_id, snapshot_sha256)
         _check_go_live_turn(records, approval_role, email)
 
@@ -324,7 +329,7 @@ def go_live_status(
     snapshot_sha256: str,
     current_sha256: str | None = None,
 ) -> dict:
-    """由审批记录推导 Go-Live 状态（不持久化）。current_sha256 缺省时现场计算。"""
+    """由审批记录推导 Go-Live 状态（不持久化）。current_sha256 缺省时取已发布版本 SHA（无发布 → ""）。"""
     if current_sha256 is None:
         current_sha256 = current_snapshot_sha(data_dir, engagement_id)
     records = _go_live_records(data_dir, engagement_id, snapshot_sha256)

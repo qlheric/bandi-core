@@ -3,6 +3,7 @@
 真起控制台（绑回环 + 随机端口），用 http.client 手工带 Cookie，完全不经过内部 X-Console-Token。
 注意：断言里只比较状态码/错误码/键名，不把 raw token / OTP 打到失败输出里。
 TASK-069：批准 / OTP 必须回传 GET 拿到的顶层 snapshot_sha256；路由不再替客户封存“当前”。
+TASK-071：客户只看 FDE 显式发布的版本 ⇒ 夹具种完数据即发布；“内容变化”= 改 ARD + 显式再发布。
 """
 from __future__ import annotations
 
@@ -56,8 +57,13 @@ def _seed_engagement(data_dir: Path, eid: str) -> None:
     ))
 
 
+def _publish(data_dir: Path, eid: str = "e1") -> str:
+    """FDE 显式发布当前候选内容（TASK-071）；返回新发布 SHA。"""
+    return snapshots.publish_release(data_dir, eid, published_by="fde@corp.com").sha256
+
+
 def _bump_ard(data_dir: Path, eid: str = "e1", version: int = 2) -> None:
-    """FDE 改了 ARD → 客户可见内容变化 → 快照 SHA 变化。"""
+    """FDE 改了 ARD（未发布前客户看不到；需 _publish 后快照 SHA 才变化）。"""
     fde_store.save_ard(data_dir, fde_models.ARD(
         engagement_id=eid, version=version, problem="慢", scope="首页", non_goals=("后台",),
         acceptance=(
@@ -74,6 +80,8 @@ def data_dir(tmp_path: Path) -> Path:
     root.mkdir()
     _seed_engagement(root, "e1")
     _seed_engagement(root, "e2")
+    _publish(root, "e1")       # TASK-071：显式发布后客户才看得到内容
+    _publish(root, "e2")
     return root
 
 
@@ -313,15 +321,19 @@ def test_engagement_view_is_client_only(portal, data_dir) -> None:
 
 
 def test_engagement_view_exposes_current_snapshot_sha(portal, data_dir) -> None:
-    """TASK-069 §3.1-1：顶层 snapshot_sha256 == current_snapshot_sha，64 位小写 hex；内容变则随之变；GET 不写快照。"""
+    """TASK-069 §3.1-1：顶层 snapshot_sha256 == current_snapshot_sha，64 位小写 hex；GET 不写快照。
+    TASK-071：改内容但未发布 → 仍是旧版本；显式发布后才变。"""
     c = _login(portal, data_dir, email="rev@c.com", role=REVIEWER)
     a = c.sha()
     assert _SHA_RE.match(a)
     assert a == snapshots.current_snapshot_sha(data_dir, "e1")
+    files = _snapshot_files(data_dir)
     _bump_ard(data_dir)
-    b = c.sha()
-    assert b != a and b == snapshots.current_snapshot_sha(data_dir, "e1")
-    assert _snapshot_files(data_dir) == []
+    assert c.sha() == a                       # 未发布：客户版本不变
+    assert _snapshot_files(data_dir) == files  # GET 不写快照
+    b = _publish(data_dir)
+    assert c.sha() == b and b != a and b == snapshots.current_snapshot_sha(data_dir, "e1")
+    assert _snapshot_files(data_dir) == sorted(files + [f"{b}.json"])
 
 
 def test_cross_engagement_access_is_denied(portal, data_dir) -> None:
@@ -430,8 +442,9 @@ def test_http_ac_rejects_stale_snapshot_and_does_not_seal_substitute(portal, dat
     appr = _login(portal, data_dir, email="appr@c.com", role=APPROVER)
     a = appr.sha()
     _bump_ard(data_dir)
-    b = snapshots.current_snapshot_sha(data_dir, "e1")
+    b = _publish(data_dir)                    # TASK-071：显式发布 B
     assert b != a
+    files = _snapshot_files(data_dir)
 
     r = appr.post("/api/portal/approvals/ac", {"ac_id": "AC-1", "snapshot_sha256": a})
     assert r.status == 409 and r.code == "snapshot_stale"
@@ -443,7 +456,7 @@ def test_http_ac_rejects_stale_snapshot_and_does_not_seal_substitute(portal, dat
         r = appr.post("/api/portal/approvals/ac", body)
         assert r.status == 409 and r.code == "snapshot_stale", body
     assert approvals.list_approvals(data_dir, "e1") == []
-    assert _snapshot_files(data_dir) == []          # 没有封存任何“替身”快照
+    assert _snapshot_files(data_dir) == files       # 没有封存任何“替身”快照
     assert "approval_recorded" not in [row["action"] for row in auth.read_audit(data_dir)]
 
     # 重新 GET 拿到 B，带 B 提交成功，且记录锚定 B
@@ -452,7 +465,7 @@ def test_http_ac_rejects_stale_snapshot_and_does_not_seal_substitute(portal, dat
     assert r.status == 200 and r.json["status"]["state"] == "approved"
     recs = approvals.list_approvals(data_dir, "e1", kind="ac")
     assert [x.snapshot_sha256 for x in recs] == [b]
-    assert _snapshot_files(data_dir) == [f"{b}.json"]
+    assert _snapshot_files(data_dir) == files       # 批准不发布 / 不封存
 
 
 def test_go_live_approve_without_smtp_is_503(portal, data_dir, monkeypatch) -> None:
@@ -486,6 +499,8 @@ def test_http_go_live_rejects_stale_snapshot_before_smtp(portal, data_dir, monke
     biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
     a = biz.sha()
     _bump_ard(data_dir)
+    _publish(data_dir)                        # TASK-071：显式发布 B
+    files = _snapshot_files(data_dir)
 
     r = biz.post("/api/portal/approvals/go-live", {"decision": "rejected", "comment": "证据不足",
                                                    "snapshot_sha256": a})
@@ -497,7 +512,7 @@ def test_http_go_live_rejects_stale_snapshot_before_smtp(portal, data_dir, monke
         r = biz.post("/api/portal/approvals/go-live", body)
         assert r.status == 409 and r.code == "snapshot_stale", body
     assert approvals.list_approvals(data_dir, "e1") == []
-    assert _snapshot_files(data_dir) == []
+    assert _snapshot_files(data_dir) == files
 
     b = biz.sha()
     # 当前 SHA + 批准 + 无 SMTP → 这时才轮到 503
@@ -564,10 +579,12 @@ def test_http_otp_go_live_requires_current_snapshot(portal, data_dir, monkeypatc
     assert rec["snapshot_sha256"] == a and rec["step"] == "business" and rec["email"] == "biz@c.com"
 
     _bump_ard(data_dir)
+    _publish(data_dir)                                           # TASK-071：显式发布 B
+    files = _snapshot_files(data_dir)
     r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": a})
     assert r.status == 409 and r.code == "snapshot_stale"
     assert len(_otp_files(data_dir)) == 1                        # 过期快照不落新 OTP
-    assert _snapshot_files(data_dir) == []                       # 申请 OTP 不封存快照
+    assert _snapshot_files(data_dir) == files                    # 申请 OTP 不封存快照
 
     # 没有 Go-Live 审批身份的 approver → 403
     nobody = _login(portal, data_dir, email="n@c.com", role=APPROVER)
@@ -591,6 +608,7 @@ def test_http_go_live_outdated_shows_history(portal, data_dir, monkeypatch) -> N
     assert r.status == 200 and r.json["status"]["state"] == "pending_risk"
 
     _bump_ard(data_dir)
+    _publish(data_dir)                        # TASK-071：显式发布 B 后旧批准才 outdated
     v = biz.get("/api/portal/engagement").json
     b = v["snapshot_sha256"]
     assert b != a and b == snapshots.current_snapshot_sha(data_dir, "e1")
@@ -613,6 +631,7 @@ def test_go_live_view_without_any_history_is_pending_current(portal, data_dir) -
     """没有任何 Go-Live 记录时，内容变化后仍是当前 SHA 的 pending_business（不误报 outdated）。"""
     rev = _login(portal, data_dir, email="rev@c.com", role=REVIEWER)
     _bump_ard(data_dir)
+    _publish(data_dir)
     v = rev.get("/api/portal/engagement").json
     gl = v["approvals"]["go_live"]
     assert gl["state"] == "pending_business" and gl["current"] is True

@@ -221,6 +221,7 @@ from v2.console import merge_queue as merge_queue_mod
 from v2.console import metrics as metrics_mod
 from v2.knowledge import superbrain as superbrain_mod
 from v2.portal import http_api as portal_http_mod  # TASK-067：客户门户独立命名空间
+from v2.portal import snapshots as portal_snapshots_mod  # TASK-071：FDE 显式发布客户版本
 from v2.console import agent_contract as orchestrator_contract
 from v2.console import model_catalog as model_catalog_mod
 from v2.console import orchestrator as orchestrator_mod
@@ -1596,6 +1597,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if not self._check_write_token(method=method, parts=parts):
                 return
 
+            # TASK-071：FDE 显式发布客户 Portal 版本（仅内部 token；portal-only 已在上面 404）
+            if (len(parts) == 6 and parts[1:3] == ["fde", "engagements"]
+                    and parts[4:] == ["portal", "publish"] and method == "POST"):
+                self._serve_fde_portal_publish(urllib.parse.unquote(parts[3]), body)
+                return
+
             if parts[1:] == ["approvals"] and method == "POST":
                 self._send_coded_error(501, "not_implemented", "还没有这个写接口。")
                 return
@@ -2330,6 +2337,45 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._send_coded_error(500, "fde_read_error", str(exc))
             return
         self._send_json(200, payload)
+
+    def _serve_fde_portal_publish(self, engagement_id: str, body: Mapping[str, Any]) -> None:
+        """`POST /api/fde/engagements/{id}/portal/publish` —— FDE 显式发布客户 Portal 版本（TASK-071）。
+
+        * 已过内部 token 闸；body 可空或 `{"published_by": "fde@..."}`（缺省 "fde"，截断 200 字符，只作元数据）；
+        * 成功 200 `{"ok": true, "snapshot_sha256", "captured_at"}`（不回内部路径 / 发布内容）；
+        * engagement 不存在 / id 非法 → 404 not_found；已封存快照损坏 → 409 snapshot_corrupt（不覆盖）。
+        """
+        raw_by = body.get("published_by") if isinstance(body, Mapping) else None
+        published_by = (raw_by.strip() if isinstance(raw_by, str) else "")[:200] or "fde"
+        action = "fde.portal.publish"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(action, actor="console-token",
+                                    target={"engagement_id": engagement_id[:120]},
+                                    result=_WRITE_LOG_MODULE.RESULT_STARTED)
+        started = time.monotonic()
+        try:
+            snap = portal_snapshots_mod.publish_release(
+                Path(self.app.data_dir), engagement_id, published_by=published_by, now=None)
+        except portal_snapshots_mod.SnapshotError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            if exc.code in ("engagement_missing", "not_found"):
+                self._send_coded_error(404, "not_found", f"没有这个 Engagement：{engagement_id}")
+            elif exc.code == "corrupt":
+                self._send_coded_error(409, "snapshot_corrupt", "已封存快照文件损坏，拒绝覆盖")
+            else:
+                self._send_coded_error(500, f"publish_{exc.code}", str(exc))
+            return
+        except ValueError as exc:   # engagement_id 含路径分隔符等
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(404, "not_found", f"没有这个 Engagement：{engagement_id}")
+            return
+        except OSError as exc:
+            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+            self._send_coded_error(500, "io_error", str(exc))
+            return
+        self._finish_write_log(write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
+                               after={"engagement_id": engagement_id, "snapshot_sha256": snap.sha256})
+        self._send_json(200, {"ok": True, "snapshot_sha256": snap.sha256, "captured_at": snap.captured_at})
 
     def _serve_agents(self) -> None:
         """`GET /api/agents` —— AgentCard 注册表（只读）。"""

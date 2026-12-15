@@ -361,8 +361,12 @@ def _go_live_view(data_dir: Path, engagement_id: str, current_sha: str,
       按 outdated 展示其 business/risk；
     - 连历史都没有 → 当前 SHA 的 pending_business。
     返回里的 snapshot_sha256 是“正在展示的批准所属快照”，不一定是当前客户版本（顶层 snapshot_sha256 才是）。
+    TASK-071：current_sha 是已发布版本 SHA；无发布（""）且无历史 → state "unpublished" 空态（不可签）。
     """
     history = portal_approvals.list_approvals(data_dir, engagement_id, kind="go_live", subject_id="go_live")
+    if not current_sha and not history:
+        return {"snapshot_sha256": "", "current": False, "state": "unpublished",
+                "business": None, "risk": None, "approved_by": []}
     shown_sha = current_sha
     if history and not any(r.snapshot_sha256 == current_sha for r in history):
         shown_sha = history[-1].snapshot_sha256
@@ -387,15 +391,24 @@ def _upload_view(up: Any) -> dict[str, Any]:
 
 
 def engagement_view(data_dir: Path, engagement_id: str) -> dict[str, Any]:
-    """组装当前 Engagement 的客户可见视图（evidence/packet 只来自快照 payload）。"""
+    """组装当前 Engagement 的客户可见视图。
+
+    TASK-071：内容**只**来自 FDE 显式发布的快照（published_snapshot）；绝不从 live FDE 数据现场组装。
+    - 有发布 → 该快照 payload + 顶层 snapshot_sha256 = 已发布 sha；
+    - 无发布 → 安全壳（只有 whitelisted engagement 基本字段），顶层 snapshot_sha256 = ""；
+    - 已发布快照损坏 → SnapshotError("corrupt") 上抛（映射 500），不回退 live 数据；
+    - engagement 不存在 → 404。
+    """
     try:
-        payload = portal_snapshots.build_snapshot_payload(data_dir, engagement_id)
+        shell = portal_snapshots.unpublished_payload(data_dir, engagement_id)
     except portal_snapshots.SnapshotError as exc:
         raise HttpError(404, "not_found", "Engagement 不存在") from exc
-    current_sha = portal_snapshots.current_snapshot_sha(data_dir, engagement_id)
+    snap = portal_snapshots.published_snapshot(data_dir, engagement_id)
+    payload = snap.payload if snap is not None else shell
+    current_sha = snap.sha256 if snap is not None else ""
     names = _display_names(data_dir, engagement_id)
     return {
-        # TASK-069：客户当前审阅的版本；所有批准 / OTP 请求必须原样回传它
+        # TASK-069：客户当前审阅的版本；所有批准 / OTP 请求必须原样回传它（TASK-071：= 已发布版本）
         "snapshot_sha256": current_sha,
         "engagement": payload.get("engagement"),
         "ard": payload.get("ard"),
@@ -666,8 +679,8 @@ def _body_snapshot(body: Mapping[str, Any]) -> str:
 
 
 def _require_current_snapshot(data_dir: Path, engagement_id: str, snapshot_sha256: str) -> None:
-    """路由层前置只读校验（不封存、不写盘）：缺失 / 格式错 / 不是当前 → SnapshotStale（409）。
-    用于保证 snapshot_stale 先于 SMTP 503 返回；最终仍由内核在锁内复核。"""
+    """路由层前置只读校验（不发布、不封存、不写盘）：缺失 / 格式错 / 无发布 / 不是当前已发布版本
+    → SnapshotStale（409）。用于保证 snapshot_stale 先于 SMTP 503 返回；最终仍由内核在锁内复核。"""
     if not portal_snapshots.is_sha256_hex(snapshot_sha256) \
             or snapshot_sha256 != portal_snapshots.current_snapshot_sha(data_dir, engagement_id):
         raise portal_snapshots.SnapshotStale()
