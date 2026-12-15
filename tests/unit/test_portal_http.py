@@ -4,6 +4,7 @@
 注意：断言里只比较状态码/错误码/键名，不把 raw token / OTP 打到失败输出里。
 TASK-069：批准 / OTP 必须回传 GET 拿到的顶层 snapshot_sha256；路由不再替客户封存“当前”。
 TASK-071：客户只看 FDE 显式发布的版本 ⇒ 夹具种完数据即发布；“内容变化”= 改 ARD + 显式再发布。
+TASK-075：写路由先认证 / CSRF 再读 body；chunked 411；25MiB 上传过 HTTP；XFP 信任开关；GET /session 轮换 CSRF。
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import base64
 import contextlib
 import http.client
 import json
+import math
 import re
 import sys
 import threading
@@ -26,7 +28,7 @@ if str(REPO_ROOT) not in sys.path:
 from v2.console import server as console  # noqa: E402
 from v2.fde import models as fde_models  # noqa: E402
 from v2.fde import store as fde_store  # noqa: E402
-from v2.portal import approvals, auth, change_requests, http_api, otp, snapshots, uploads  # noqa: E402
+from v2.portal import approvals, auth, change_requests, http_api, otp, snapshots, store, uploads  # noqa: E402
 
 APPROVER = "client_approver"
 REVIEWER = "client_reviewer"
@@ -702,6 +704,213 @@ def test_oversized_json_body_is_413(portal, data_dir) -> None:
         assert json.loads(r.read())["error"]["code"] == "payload_too_large"
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------- TASK-075：HTTP 边界 / CSRF 恢复
+
+#: 所有需要会话的写路由 + 各自“声明长度”（都在各路由上限之内：旧代码会老老实实去读、卡到超时）
+WRITE_ROUTES = (
+    ("/api/portal/auth/logout", 512 * 1024),
+    ("/api/portal/change-requests", 512 * 1024),
+    ("/api/portal/change-requests/cr_x/decide", 512 * 1024),
+    ("/api/portal/approvals/ac", 512 * 1024),
+    ("/api/portal/approvals/go-live", 512 * 1024),
+    ("/api/portal/otp/go-live", 512 * 1024),
+    ("/api/portal/uploads", 30 * 1024 * 1024),
+)
+
+
+def _partial_post(portal, path: str, declared: int, *, cookie: str = "", csrf: str = "",
+                  timeout: float = 5.0) -> Resp:
+    """只发头 + 1 字节 body（声明 declared 字节、故意不发完）。服务端若先读 body 就会卡到客户端超时。"""
+    host, port, _ = portal
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.putrequest("POST", path)
+        if cookie:
+            conn.putheader("Cookie", cookie)
+        if csrf:
+            conn.putheader("X-Portal-CSRF", csrf)
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(declared))
+        conn.endheaders()
+        conn.send(b"{")
+        r = conn.getresponse()
+        return Resp(r.status, r.getheaders(), r.read())
+    finally:
+        conn.close()
+
+
+def _chunked_post(portal, path: str, *, cookie: str = "", csrf: str = "") -> Resp:
+    """Transfer-Encoding: chunked、无 Content-Length 的写请求（body 为 `{}`）。"""
+    host, port, _ = portal
+    conn = http.client.HTTPConnection(host, port, timeout=5)
+    try:
+        conn.putrequest("POST", path)
+        if cookie:
+            conn.putheader("Cookie", cookie)
+        if csrf:
+            conn.putheader("X-Portal-CSRF", csrf)
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.endheaders()
+        conn.send(b"2\r\n{}\r\n0\r\n\r\n")
+        r = conn.getresponse()
+        return Resp(r.status, r.getheaders(), r.read())
+    finally:
+        conn.close()
+
+
+def _closes(resp: Resp) -> bool:
+    return resp.header("Connection").lower() == "close"
+
+
+def test_unauthenticated_write_rejected_before_reading_body(portal, data_dir) -> None:
+    """TASK-075 §A：无会话 / 伪造会话的写请求立即 401 + Connection: close，不读 body。
+    修复前：_dispatch_write 先 _read_json_body ⇒ 卡在读声明长度的 body 上 ⇒ 客户端超时 → 红。"""
+    for path, declared in WRITE_ROUTES:
+        r = _partial_post(portal, path, declared)
+        assert r.status == 401 and r.code == "unauthenticated", path
+        assert _closes(r), path
+        r = _partial_post(portal, path, declared, cookie=f"{http_api.SESSION_COOKIE}=forged", csrf="x")
+        assert r.status == 401 and r.code == "unauthenticated", path
+        assert _closes(r), path
+    assert change_requests.list_change_requests(data_dir, "e1") == []
+
+
+def test_bad_csrf_write_rejected_before_reading_body(portal, data_dir) -> None:
+    """TASK-075 §A：有效会话但缺 / 错 CSRF → 立即 403 csrf_failed + Connection: close，不读 body。
+    修复前：同上，先读 body ⇒ 超时 → 红。"""
+    c = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
+    for path, declared in WRITE_ROUTES:
+        for bad in ("", "wrong-csrf"):
+            r = _partial_post(portal, path, declared, cookie=c.cookie, csrf=bad)
+            assert r.status == 403 and r.code == "csrf_failed", path
+            assert _closes(r), path
+    # 这些被拒请求没有撤销会话 / 落任何对象；正确 CSRF 仍可写
+    assert change_requests.list_change_requests(data_dir, "e1") == []
+    assert uploads.list_uploads(data_dir, "e1") == []
+    assert c.post("/api/portal/change-requests", {"title": "t", "description": "d"}).status == 201
+
+
+def test_transfer_encoding_is_411_not_empty_body(portal, data_dir) -> None:
+    """TASK-075 §A-2：chunked 请求 → 411 length_required + close，绝不当空 body 继续执行。
+    修复前：无 Content-Length ⇒ 当 {} ⇒ logout 直接 200 撤销会话 → 红。"""
+    c = _login(portal, data_dir, email="rev@c.com", role=REVIEWER)
+    r = _chunked_post(portal, "/api/portal/auth/logout", cookie=c.cookie, csrf=c.csrf)
+    assert r.status == 411 and r.code == "length_required"
+    assert _closes(r)
+    assert c.get("/api/portal/engagement").status == 200          # 会话没被“空 body 退出”撤销
+    assert "session_logout" not in [row["action"] for row in auth.read_audit(data_dir)]
+    r = _chunked_post(portal, "/api/portal/change-requests", cookie=c.cookie, csrf=c.csrf)
+    assert r.status == 411 and r.code == "length_required" and _closes(r)
+    assert change_requests.list_change_requests(data_dir, "e1") == []
+    r = _chunked_post(portal, "/api/portal/auth/redeem")
+    assert r.status == 411 and r.code == "length_required" and _closes(r)
+
+
+def test_upload_body_limit_admits_base64_of_max_file() -> None:
+    """TASK-075 §B-6 常数守护：HTTP body 上限必须装得下 25MiB 的 base64 + JSON 包装；解码上限仍 = 内核 25MiB。"""
+    assert http_api.MAX_UPLOAD_DECODED_BYTES == uploads.MAX_UPLOAD_BYTES == 25 * 1024 * 1024
+    assert http_api.MAX_UPLOAD_BODY_BYTES > 4 * math.ceil(uploads.MAX_UPLOAD_BYTES / 3) + 1024
+
+
+def test_upload_25mib_over_http_is_201_and_one_more_byte_is_413(portal, data_dir, monkeypatch) -> None:
+    """TASK-075 §B-6：真 HTTP 上传恰好 25MiB → 201 clean；25MiB+1 → 内核 413 too_large。
+    修复前：base64 后约 33.3MiB > 32MiB body 上限 ⇒ 413 payload_too_large → 红。"""
+    monkeypatch.setattr(http_api, "UPLOAD_SCANNER", lambda _p: "clean")
+    c = _login(portal, data_dir, email="rev@c.com", role=REVIEWER)
+    size = uploads.MAX_UPLOAD_BYTES
+    r = c.post("/api/portal/uploads", {"filename": "big.txt", "content_type": "text/plain",
+                                       "content_base64": base64.b64encode(b"a" * size).decode()})
+    assert r.status == 201, r.status
+    assert r.json["upload"]["status"] == "clean"
+    assert r.json["upload"]["byte_size"] == size
+    r = c.post("/api/portal/uploads", {"filename": "big2.txt", "content_type": "text/plain",
+                                       "content_base64": base64.b64encode(b"a" * (size + 1)).decode()})
+    assert r.status == 413 and r.code == "too_large"
+    assert len(uploads.list_uploads(data_dir, "e1")) == 1
+
+
+def test_forwarded_proto_trusted_only_with_trust_proxy(portal, data_dir, monkeypatch) -> None:
+    """TASK-075 §C：X-Forwarded-Proto: https 默认不信任（不加 Secure）；PORTAL_TRUST_PROXY=1 才信。
+    修复前：无条件信任该头 ⇒ 默认也带 Secure → 红。"""
+    monkeypatch.delenv("PORTAL_COOKIE_SECURE", raising=False)
+    monkeypatch.delenv("PORTAL_TRUST_PROXY", raising=False)
+
+    def redeem(email: str) -> list[str]:
+        issued = auth.issue_invite(data_dir, engagement_id="e1", email=email, name="X",
+                                   role=REVIEWER, created_by="fde@corp.com")
+        r = call(portal, "POST", "/api/portal/auth/redeem", {"token": issued.token},
+                 headers={"X-Forwarded-Proto": "https"})
+        assert r.status == 200
+        lines = r.all("Set-Cookie")
+        assert len(lines) == 2
+        return lines
+
+    assert not any("Secure" in line for line in redeem("a@c.com"))
+    monkeypatch.setenv("PORTAL_TRUST_PROXY", "0")
+    assert not any("Secure" in line for line in redeem("b@c.com"))
+    monkeypatch.setenv("PORTAL_TRUST_PROXY", "1")
+    assert all("Secure" in line for line in redeem("c@c.com"))
+
+
+def test_get_session_rotates_csrf_and_old_one_dies(portal, data_dir) -> None:
+    """TASK-075 §D-9/12：GET /session 轮换 CSRF：返回新 csrf_token，旧的立即 403，新的 201；会话仍有效；
+    无会话 GET /session 仍 401 且不建会话；raw CSRF 不落盘 / 不进审计。
+    修复前：session 响应没有 csrf_token → 红。"""
+    c = _login(portal, data_dir, email="rev@c.com", role=REVIEWER)
+    csrf1 = c.csrf
+    r = c.get("/api/portal/session")
+    assert r.status == 200 and r.json["authenticated"] is True
+    assert set(r.json) == {"authenticated", "session", "csrf_token"}
+    assert set(r.json["session"]) == {"session_id", "email", "name", "role", "engagement_id", "approval_role"}
+    csrf2 = r.json["csrf_token"]
+    rotated = isinstance(csrf2, str) and len(csrf2) >= 32 and csrf2 != csrf1
+    assert rotated, "GET /session 未返回新的 CSRF"
+
+    # raw CSRF 不落盘（会话文件只存哈希）、不进审计
+    session_texts = [p.read_text(encoding="utf-8") for p in store.sessions_dir(data_dir).glob("*.json")]
+    leaked = any(csrf2 in t for t in session_texts)
+    assert not leaked, "raw CSRF 出现在会话文件里"
+    audit_file = store.audit_path(data_dir)
+    leaked = audit_file.exists() and csrf2 in audit_file.read_text(encoding="utf-8")
+    assert not leaked, "raw CSRF 出现在审计里"
+
+    body = {"title": "加导出", "description": "CSV"}
+    r = c.post("/api/portal/change-requests", body, csrf=csrf1)
+    assert r.status == 403 and r.code == "csrf_failed"
+    r = c.post("/api/portal/change-requests", body, csrf=csrf2)
+    assert r.status == 201
+    assert c.get("/api/portal/engagement").status == 200       # 原会话仍有效
+
+    before = sorted(p.name for p in store.sessions_dir(data_dir).glob("*.json"))
+    r = call(portal, "GET", "/api/portal/session")
+    assert r.status == 401 and r.code == "unauthenticated" and "csrf_token" not in r.json
+    r = call(portal, "GET", "/api/portal/session", cookie=f"{http_api.SESSION_COOKIE}=forged")
+    assert r.status == 401 and r.code == "unauthenticated" and "csrf_token" not in r.json
+    assert sorted(p.name for p in store.sessions_dir(data_dir).glob("*.json")) == before
+
+
+def test_get_session_cross_engagement_does_not_rotate(portal, data_dir) -> None:
+    """GET /session?engagement_id=别的 → 403，且不轮换（旧 CSRF 继续可用）。"""
+    c = _login(portal, data_dir, email="rev@c.com", role=REVIEWER)
+    r = c.get("/api/portal/session?engagement_id=e2")
+    assert r.status == 403 and r.code == "engagement_forbidden"
+    assert c.post("/api/portal/change-requests", {"title": "t", "description": "d"}).status == 201
+
+
+def test_logout_failure_keeps_session_then_retry_succeeds(portal, data_dir) -> None:
+    """TASK-075 §D-12：错 CSRF 退出 → 403 且会话未撤销；随后正确 CSRF 退出 → 200 并真正撤销。"""
+    c = _login(portal, data_dir, email="rev@c.com", role=REVIEWER)
+    r = c.post("/api/portal/auth/logout", csrf="wrong-csrf")
+    assert r.status == 403 and r.code == "csrf_failed"
+    assert c.get("/api/portal/engagement").status == 200
+    assert "session_logout" not in [row["action"] for row in auth.read_audit(data_dir)]
+    r = c.post("/api/portal/auth/logout")
+    assert r.status == 200 and r.json == {"ok": True}
+    assert c.get("/api/portal/engagement").status == 401
+    assert "session_logout" in [row["action"] for row in auth.read_audit(data_dir)]
 
 
 # ---------------------------------------------------------------- 路由 / 方法

@@ -263,3 +263,36 @@ def test_frontend_submits_snapshot_sha() -> None:
     assert not re.search(r"api\.decide\w*\([^)]*gl\.snapshot_sha256", app)
     # 本单不启用在线 Go-Live
     assert "const OTP_CHANNEL_READY = false" in app
+
+
+def test_frontend_logout_clears_csrf_only_after_server_confirms() -> None:
+    """TASK-075 §D-10/11：api.logout 只有请求成功（服务端 200）后才 clearCsrf，不在 finally 里清；
+    App 的 onLogout 不再吞错后无条件进入 logged_out，失败时 Portal 展示真实错误。
+    修复前：logout() 用 try/finally 清 CSRF、App catch {} 后 setBoot(logged_out) → 红。"""
+    src = _sources()
+    api = _strip_comments(src["api.ts"])
+    app = _strip_comments(src["App.tsx"])
+
+    m = re.search(r"export async function logout\(\)[^{]*\{(.*?)\n\}", api, re.S)
+    assert m, "api.ts 缺少 export async function logout"
+    body = m.group(1)
+    assert "finally" not in body and "catch" not in body
+    req, clear = body.find("await request"), body.find("clearCsrf()")
+    assert 0 <= req < clear, "clearCsrf 必须在 await request 成功之后"
+
+    m = re.search(r"const onLogout = useCallback\(async \(\) => \{(.*?)\n  \}, \[\]\)", app, re.S)
+    assert m, "App.tsx 缺少 onLogout"
+    block = m.group(1)
+    assert "catch" not in block
+    call, done = block.find("await api.logout()"), block.find("'logged_out'")
+    assert 0 <= call < done, "只有 api.logout() resolve 后才能进入 logged_out"
+    assert "onLogout: () => Promise<void>" in app
+    assert "setLogoutError(errorText(err))" in app
+
+
+def test_frontend_get_session_adopts_rotated_csrf() -> None:
+    """TASK-075 §D-10：getSession 读取响应里的 csrf_token 并 setCsrf（CSRF 丢失后可恢复）。"""
+    api = _strip_comments(_sources()["api.ts"])
+    m = re.search(r"export async function getSession\(\)[^{]*\{(.*?)\n\}", api, re.S)
+    assert m, "api.ts 缺少 export async function getSession"
+    assert "'/session'" in m.group(1) and "setCsrf(res.csrf_token)" in m.group(1)

@@ -8,9 +8,13 @@
 认证口径：
 - 会话 Cookie `bandi_portal_session`：HttpOnly; SameSite=Lax; Path=/api/portal；
   CSRF Cookie  `bandi_portal_csrf`   ：非 HttpOnly; SameSite=Lax; Path=/api/portal。
-- `Secure` 只在环境变量 PORTAL_COOKIE_SECURE=1 或请求本身是 HTTPS（TLS 连接 / X-Forwarded-Proto: https）时附加；
+- `Secure` 只在环境变量 PORTAL_COOKIE_SECURE=1 或请求本身是 HTTPS 时附加；HTTPS 判定：TLS 连接直接算，
+  `X-Forwarded-Proto: https` **仅当** PORTAL_TRUST_PROXY=1（部署在可信反代后）才被信任（TASK-075）。
   本地 http://127.0.0.1 默认不带 Secure（否则浏览器不会回传 Cookie）。
-- 写请求（除 auth/redeem）：先认证会话（失败 401 unauthenticated），再校验 `X-Portal-CSRF`（失败 403 csrf_failed）。
+- 写请求（除 auth/redeem）：先认证会话（失败 401 unauthenticated），再校验 `X-Portal-CSRF`（失败 403 csrf_failed），
+  **然后才读 body**（TASK-075：认证 / CSRF 失败不读 body、直接 Connection: close）。
+- 带 Transfer-Encoding 的写请求一律 411 length_required（只接受 Content-Length）。
+- `GET /api/portal/session` 会轮换 CSRF 并在响应里返回新 `csrf_token`（CSRF 丢失后的恢复通道，TASK-075）。
 - 本模块**从不**读写内部 `X-Console-Token`，也不调用内部写操作流水。
 - 所有对象一律在 session.engagement_id 名下查找；请求里显式给出的 engagement_id 与会话不一致 → 403。
 
@@ -48,9 +52,11 @@ CSRF_HEADER = "X-Portal-CSRF"
 COOKIE_PATH = "/api/portal"
 API_PREFIX = "/api/portal"
 
-#: 普通 JSON body 上限 1MB；上传 body 上限 32MB。
+#: 普通 JSON body 上限 1MB。
 MAX_BODY_BYTES = 1024 * 1024
-MAX_UPLOAD_BODY_BYTES = 32 * 1024 * 1024
+#: 上传 body 上限 40MiB（TASK-075）：内核允许 25MiB，base64 后为 4*ceil(25MiB/3) ≈ 33.3MiB，
+#: 再加 JSON 字段包装；旧值 32MiB 会把合法的 25MiB 文件在 HTTP 层误拒成 413。
+MAX_UPLOAD_BODY_BYTES = 40 * 1024 * 1024
 #: 上传解码后声明大小上限（与内核 MAX_UPLOAD_BYTES 同口径：25MB）。
 MAX_UPLOAD_DECODED_BYTES = portal_uploads.MAX_UPLOAD_BYTES
 
@@ -91,9 +97,11 @@ _STATIC_TYPES = {
 class HttpError(Exception):
     """HTTP 层错误：直接映射成 `{"error":{"code","message"}}` + 状态码。"""
 
-    def __init__(self, status: int, code: str, message: str = "") -> None:
+    def __init__(self, status: int, code: str, message: str = "", *, close: bool = False) -> None:
         self.status = int(status)
         self.code = str(code)
+        #: True ⇒ 响应带 Connection: close 并断开（body 未读时必须这样，避免残留字节污染 keep-alive）
+        self.close = bool(close)
         super().__init__(message or code)
 
 
@@ -118,8 +126,11 @@ def _scanner(handler: Any) -> Callable[[Path], Any] | None:
 
 
 def _is_https(handler: Any) -> bool:
+    """TLS 连接直接算 HTTPS；X-Forwarded-Proto 可被客户端伪造，仅在 PORTAL_TRUST_PROXY=1 时才信任。"""
     if isinstance(getattr(handler, "connection", None), ssl.SSLSocket):
         return True
+    if not _env_flag("PORTAL_TRUST_PROXY"):
+        return False
     proto = str(handler.headers.get("X-Forwarded-Proto") or "").strip().lower()
     return proto == "https"
 
@@ -210,7 +221,10 @@ def _read_cookie(handler: Any, name: str) -> str:
 # ---------------------------------------------------------------- body
 
 def _read_json_body(handler: Any, limit: int) -> dict[str, Any]:
-    """按上限读 JSON 对象；超限 413（并断开连接）；坏 JSON / 非对象 400。空 body → {}。"""
+    """按上限读 JSON 对象；超限 413（并断开连接）；坏 JSON / 非对象 400。空 body → {}。
+    TASK-075：带 Transfer-Encoding（如 chunked）→ 411 length_required 并断开，绝不当成空 body 继续处理。"""
+    if handler.headers.get("Transfer-Encoding") is not None:
+        raise HttpError(411, "length_required", "不支持 Transfer-Encoding，请使用 Content-Length", close=True)
     try:
         length = int(handler.headers.get("Content-Length") or 0)
     except (TypeError, ValueError):
@@ -492,13 +506,14 @@ def _dispatch_get(handler: Any, parts: list[str], query: Mapping[str, list[str]]
             raise HttpError(405, "method_not_allowed", "该路由不支持 GET")
         raise HttpError(404, "not_found", "没有这个 Portal 路由")
 
+    if parts == ["session"]:
+        _route_session(handler, query)
+        return
+
     session = _authenticate(handler)
     _check_engagement(session, _query_engagement(query))
     data_dir = _data_dir(handler)
 
-    if parts == ["session"]:
-        _json(handler, 200, {"authenticated": True, "session": session_view(session)})
-        return
     if parts == ["engagement"]:
         _json(handler, 200, engagement_view(data_dir, session.engagement_id))
         return
@@ -510,6 +525,23 @@ def _dispatch_get(handler: Any, parts: list[str], query: Mapping[str, list[str]]
         _serve_download(handler, data_dir, session, parts[1])
         return
     raise HttpError(404, "not_found", "没有这个 Portal 路由")
+
+
+def _route_session(handler: Any, query: Mapping[str, list[str]]) -> None:
+    """`GET /session`（TASK-075）：有效会话 ⇒ 轮换 CSRF，响应额外带新 raw `csrf_token`（前端仅存内存/sessionStorage）。
+
+    - 认证与轮换在同一把 store.LOCK（可重入）内完成，避免与并发 logout 交错写回旧状态；
+    - 旧 CSRF 立即失效；磁盘只存 hash_token(新值)；raw 值不写日志 / 审计 / 磁盘；
+    - 无效会话 ⇒ _authenticate 抛 401，不创建会话、不写任何 token；跨 Engagement ⇒ 403 且不轮换。
+    """
+    data_dir = _data_dir(handler)
+    with portal_store.LOCK:
+        session = _authenticate(handler)
+        _check_engagement(session, _query_engagement(query))
+        new_csrf = portal_auth._new_token()          # secrets.token_urlsafe(32)
+        session.csrf_token_hash = portal_auth.hash_token(new_csrf)
+        portal_store.save_session(data_dir, session)
+    _json(handler, 200, {"authenticated": True, "session": session_view(session), "csrf_token": new_csrf})
 
 
 def safe_download_name(name: str) -> tuple[str, str]:
@@ -541,7 +573,8 @@ def handle_write(handler: Any, method: str) -> None:
     try:
         _dispatch_write(handler, method, parts)
     except HttpError as exc:
-        close = exc.status == 413
+        # 413/411 或认证 / CSRF 失败（body 未读）⇒ 必须断开连接
+        close = exc.close or exc.status in (411, 413)
         if close:
             handler.close_connection = True
         _error(handler, exc.status, exc.code, str(exc), close=close)
@@ -577,10 +610,15 @@ def _dispatch_write(handler: Any, method: str, parts: list[str]) -> None:
         _route_redeem(handler, body)
         return
 
-    # 其余写路由：先读 body（保证连接干净），再认证会话，再校验 CSRF
+    # 其余写路由（TASK-075）：先认证会话 → 再校验 CSRF → 然后才按路由上限读 body。
+    # 认证 / CSRF 失败时不读 body（未认证者不能让服务端吞 40MB），立即带 Connection: close 返回。
+    try:
+        session = _authenticate(handler)
+        _require_csrf(handler, session)
+    except HttpError as exc:
+        handler.close_connection = True
+        raise HttpError(exc.status, exc.code, str(exc), close=True) from exc
     body = _read_json_body(handler, limit)
-    session = _authenticate(handler)
-    _require_csrf(handler, session)
     _check_engagement(session, body.get("engagement_id"))
     data_dir = _data_dir(handler)
 

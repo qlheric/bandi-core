@@ -121,19 +121,18 @@ export async function redeem(token: string): Promise<RedeemResponse> {
   return res
 }
 
+/** 查当前会话。TASK-075：后端每次 GET /session 都会轮换 CSRF 并返回新 csrf_token（旧的立即失效），
+ *  这里以其为准写回 sessionStorage —— CSRF 丢失（如新标签页）时刷新页面即可恢复写能力。 */
 export async function getSession(): Promise<SessionResponse> {
   const res = await request<SessionResponse & { csrf_token?: string }>('GET', '/session')
-  // 若后端将来在 session 响应里也返回 csrf_token，则以其为准
   if (res && typeof res.csrf_token === 'string' && res.csrf_token) setCsrf(res.csrf_token)
   return res
 }
 
+/** 退出：只有服务端 200 确认撤销会话后才清 CSRF；失败时把错误抛给调用方且保留 CSRF，便于重试。 */
 export async function logout(): Promise<void> {
-  try {
-    await request<{ ok: boolean }>('POST', '/auth/logout', {})
-  } finally {
-    clearCsrf()
-  }
+  await request<{ ok: boolean }>('POST', '/auth/logout', {})
+  clearCsrf()
 }
 
 // ---------------------------------------------------------------- 读

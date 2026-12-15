@@ -373,6 +373,8 @@ def test_portal_only_serves_portal_workspace(portal_only, data_dir, tmp_path, mo
     cookie, csrf = _login(portal_only, data_dir, email="rev@c.com")
     r = call(portal_only, "GET", "/api/portal/session", cookie=cookie)
     assert r.status == 200 and r.json["authenticated"] is True
+    # TASK-075：GET /session 会轮换 CSRF，后续写请求必须改用响应返回的新 token
+    csrf = r.json["csrf_token"]
     r = call(portal_only, "GET", "/api/portal/engagement", cookie=cookie)
     assert r.status == 200 and r.json["engagement"]["engagement_id"] == "e1"
     assert SECRET_MARK not in r.body.decode("utf-8")

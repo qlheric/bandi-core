@@ -203,12 +203,10 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHash)
   }, [])
 
+  // TASK-075：只有服务端确认撤销（api.logout 成功 resolve）才进入 logged_out；
+  // 失败时把错误抛给 Portal，由其在侧栏展示真实原因，不假装“已安全退出”。
   const onLogout = useCallback(async () => {
-    try {
-      await api.logout()
-    } catch {
-      /* 会话本已失效也视为退出成功；CSRF 已在 finally 清除 */
-    }
+    await api.logout()
     setBoot({ phase: 'logged_out' })
   }, [])
 
@@ -238,8 +236,10 @@ function Splash({ title, text, tone }: { title: string; text: string; tone?: 'ba
 
 // ================================================================ 已登录外壳
 
-function Portal({ session, page, onLogout }: { session: SessionView; page: PageKey; onLogout: () => void }) {
+function Portal({ session, page, onLogout }: { session: SessionView; page: PageKey; onLogout: () => Promise<void> }) {
   const [view, setView] = useState<EngagementView | null>(null)
+  const [logoutBusy, setLogoutBusy] = useState(false)
+  const [logoutError, setLogoutError] = useState('')
   const [loadError, setLoadError] = useState('')
   const [loading, setLoading] = useState(true)
   const [flash, setFlash] = useState<{ kind: 'ok' | 'bad'; text: string } | null>(null)
@@ -282,6 +282,18 @@ function Portal({ session, page, onLogout }: { session: SessionView; page: PageK
     }
   }, [notify, reload])
 
+  /** 退出：成功后 App 切到 logged_out（本组件随之卸载）；失败保持登录界面并显示真实错误 */
+  const doLogout = useCallback(async () => {
+    setLogoutBusy(true)
+    setLogoutError('')
+    try {
+      await onLogout()
+    } catch (err) {
+      setLogoutError(errorText(err))
+      setLogoutBusy(false)
+    }
+  }, [onLogout])
+
   const eng = view?.engagement
   const isApprover = session.role === 'client_approver'
 
@@ -310,7 +322,10 @@ function Portal({ session, page, onLogout }: { session: SessionView; page: PageK
           <div className="mono dim">OPERATOR</div>
           <div className="rail-user-name">{session.name || session.email}</div>
           <div className="mono dim small">{session.email}</div>
-          <button type="button" className="btn btn-ghost" onClick={onLogout}>退出</button>
+          <button type="button" className="btn btn-ghost" disabled={logoutBusy} onClick={() => void doLogout()}>
+            {logoutBusy ? '退出中…' : '退出'}
+          </button>
+          {logoutError && <div className="warn small" role="alert">退出失败：{logoutError}</div>}
         </div>
       </aside>
 
