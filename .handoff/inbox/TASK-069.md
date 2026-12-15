@@ -6,11 +6,11 @@
 | 日期 | 2026-12-16 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-16 脑验收：核心 101 passed；FDE+Portal 286 passed；前端构建成功） |
 | **_Boundary:**（只许动） | `v2/portal/http_api.py`、`v2/portal/approvals.py`、`v2/portal/otp.py`、`v2/portal/snapshots.py`、`fde-portal/src/api.ts`、`fde-portal/src/App.tsx`、`fde-portal/src/types.ts`、`tests/unit/test_portal_approvals.py`、`tests/unit/test_portal_http.py`、`tests/unit/test_portal_static.py`、`.handoff/outbox/RESULT-069.md`；另允许被 `.gitignore` 忽略的构建产物 `fde-portal/dist/**`（不提交） |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、本仓 `.venv/Scripts/python.exe -m pytest`、`fde-portal` 下 `npm run build`；不得 commit/push、不得联网装包、不得调其它 agent、不得改 `~/.claude/settings.json` |
 | **_Depends:_**（依赖） | `f652144`（评审文档 HEAD；实现与 `8977ac4` 相同） |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 7958824 |
 
 ## 1. 目标
 
