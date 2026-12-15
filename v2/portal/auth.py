@@ -167,7 +167,11 @@ def _new_event_id() -> str:
 # ---------------------------------------------------------------- 审计
 
 def _flush_locked(data_dir: Path) -> int:
-    """调用方须持有 store.LOCK。按 event_id 去重补写 outbox；追加 OSError 上抛且不删该 pending。"""
+    """调用方须持有 store.LOCK + store.audit_process_lock（TASK-079：跨进程串行）。
+
+    按 event_id 去重补写 outbox；追加 OSError 上抛且不删该 pending；
+    追加后须能被 read_event_ids 读到（TASK-079：防半行拼接成坏行）才删 pending，否则保留、不计数。
+    """
     pending = store.list_pending_events(data_dir)
     if not pending:
         return 0
@@ -182,7 +186,9 @@ def _flush_locked(data_dir: Path) -> int:
             store.remove_pending_event(path)
             continue
         store.append_audit_line(data_dir, record)   # OSError 上抛，pending 保留
-        known.add(event_id)
+        known = store.read_event_ids(data_dir)
+        if event_id not in known:
+            continue   # 写了但读不到（不可读行）：保留 pending，不谎报成功
         written += 1
         with contextlib.suppress(OSError):
             store.remove_pending_event(path)   # 删失败也无妨：下次按 event_id 判重只删不追加
@@ -193,10 +199,15 @@ def flush_pending_audits(data_dir: Path) -> int:
     """补写 outbox 里的待写审计，返回实际追加条数（幂等：连续第二次返回 0）。
 
     - 已存在于 audit.jsonl（按 event_id）的 pending 只删除、不重复追加；
-    - 追加失败抛 OSError 且**不删除**该 pending（由调用方决定是否忽略）。
+    - 追加失败抛 OSError 且**不删除**该 pending（由调用方决定是否忽略）；
+    - TASK-079：整个“读 pending/known → append → verify → 删 pending”在 store.LOCK + 跨进程文件锁内。
     """
-    with store.LOCK:
-        return _flush_locked(Path(data_dir))
+    data_dir = Path(data_dir)
+    if not store.list_pending_events(data_dir):
+        # 无 pending 快速返回：纯读路径（read_audit）不加锁、不创建 audit.lock（不在只读场景落任何文件）
+        return 0
+    with store.LOCK, store.audit_process_lock(data_dir):
+        return _flush_locked(data_dir)   # 锁内重新列 pending / known，避免跨进程重复
 
 
 def append_audit(
@@ -227,7 +238,7 @@ def append_audit(
     ctx_ip, ctx_ua = _REQUEST_CONTEXT.get()
     raw_ip = ip if ip else ctx_ip
     raw_ua = user_agent if user_agent else ctx_ua
-    with store.LOCK:
+    with store.LOCK, store.audit_process_lock(data_dir):   # TASK-079：锁序先 LOCK 后跨进程文件锁
         record = {
             "event_id": _new_event_id(),
             "ts": _iso(_now(now)),
@@ -251,6 +262,12 @@ def append_audit(
             store.append_audit_line(data_dir, record)
         except OSError:
             return record   # 审计未丢：outbox 保留，待 flush / 下次 append / read 恢复
+        try:
+            visible = record["event_id"] in store.read_event_ids(data_dir)
+        except OSError:
+            visible = False
+        if not visible:
+            return record   # TASK-079：追加后读不到 ⇒ 保留 outbox、不删、不抛
         with contextlib.suppress(OSError):
             store.remove_pending_event(pending_path)
     return record

@@ -151,6 +151,9 @@ RESTART_LOST_REASON = "queue_lost_on_restart"
 #: 手动取消排队中任务时的**原因码**（写进 job 的 `error` 字段）。
 CANCEL_REASON = "canceled_by_user"
 
+#: TASK-079：执行前密级复核拒绝时写进 job 的 `exit` 字段（`error` 里是具体原因）。
+POLICY_BLOCKED_EXIT = "policy_blocked"
+
 # ── prompt 的边界 ────────────────────────────────────────────────
 #: prompt 的**最短**长度（1 字）。
 PROMPT_MIN_LEN = 1
@@ -553,6 +556,7 @@ class JobRunner:
         workspace_fn: Callable[[Mapping[str, Any]], Mapping[str, Any] | str | None] | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_queue: int = MAX_QUEUE,
+        execution_gate: Callable[[Mapping[str, Any]], str] | None = None,
     ) -> None:
         self.store = store if store is not None else JobStore()
         self._worker_factory = worker_factory
@@ -565,6 +569,8 @@ class JobRunner:
         self._on_state = on_state
         self._agent_factory = agent_factory
         self._workspace_fn = workspace_fn
+        #: TASK-079：执行前闸（`job ⇒ 拒绝原因`，空串放行）；None ⇒ 旧行为（不复核）。
+        self._execution_gate = execution_gate
         self.timeout_s = float(timeout_s)
         #: 队列上限（**含正在跑的那条**）。
         self.max_queue = max(1, int(max_queue))
@@ -894,6 +900,26 @@ class JobRunner:
         prompt = str(payload.get("prompt") or "")
         workspace: str | None = None
 
+        # TASK-079：执行前（含回退子 job，它们也走这里）复核密级 —— 在准备工作区 / 造 worker 之前。
+        # 拒绝或闸本身异常 ⇒ fail-closed：不建工作区、不跑 worker、不回退，job 记 failed 并收尾审计。
+        blocker = self._execution_blocker(job)
+        if blocker:
+            job["status"] = STATUS_FAILED
+            job["finished_at"] = now_iso()
+            job["exit"] = POLICY_BLOCKED_EXIT
+            job["error"] = blocker
+            job["duration_ms"] = 0
+            job["result_summary"] = ""
+            job["position"] = 0
+            self.store.append(job)
+            self._notify_state(job)
+            if self._on_finish is not None:
+                try:
+                    self._on_finish(dict(job))
+                except Exception as callback_exc:  # noqa: BLE001
+                    LOGGER.warning("job 终态回调失败：%s", callback_exc)
+            return
+
         if self._workspace_fn is not None:
             try:
                 prepared = self._workspace_fn(dict(job))
@@ -993,6 +1019,15 @@ class JobRunner:
         # 超时停在 timeout，等人工/对账处理。
         if status == STATUS_FAILED:
             self._maybe_fallback(job, prompt)
+
+    def _execution_blocker(self, job: Mapping[str, Any]) -> str:
+        """TASK-079：调执行前闸 ⇒ 空串放行；闸返回非空或抛异常 ⇒ 拒绝原因（异常不默认放行）。"""
+        if self._execution_gate is None:
+            return ""
+        try:
+            return str(self._execution_gate(dict(job)) or "")
+        except Exception as exc:  # noqa: BLE001 - 闸异常 ⇒ fail-closed
+            return f"执行前密级复核异常（{type(exc).__name__}）：按 L3 拒绝执行"
 
     # ── 自动回退（TASK-060 / T20d）─────────────────────────────────
 
@@ -1275,6 +1310,7 @@ __all__ = [
     "CAPABILITY_ADVISORY",
     "CAPABILITY_WORKER",
     "CANCEL_REASON",
+    "POLICY_BLOCKED_EXIT",
     "DEFAULT_LIMIT",
     "DEFAULT_LOG_PATH",
     "DEFAULT_TIMEOUT_S",

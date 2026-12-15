@@ -18,6 +18,7 @@ import math
 import re
 import sys
 import threading
+import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -922,6 +923,79 @@ def test_logout_failure_keeps_session_then_retry_succeeds(portal, data_dir) -> N
     assert r.status == 200 and r.json == {"ok": True}
     assert c.get("/api/portal/engagement").status == 401
     assert "session_logout" in [row["action"] for row in auth.read_audit(data_dir)]
+
+
+def test_multi_tab_csrf_recovery_contract(portal, data_dir) -> None:
+    """TASK-079 §D 后端契约（前端 api.ts 自动恢复所依赖）：
+    标签页 B 调 GET /session 轮换 CSRF ⇒ 标签页 A 旧值 403 csrf_failed（业务前拒绝、不落对象）；
+    A 调一次 GET /session 取新 token ⇒ 同一请求重试 201；会话仍有效；退出同理可恢复。"""
+    tab_a = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
+    tab_b = Client(tab_a.portal, tab_a.cookie, tab_a.csrf, tab_a.session)    # 同一浏览器会话的另一个标签页
+    r = tab_b.get("/api/portal/session")
+    assert r.status == 200
+    tab_b.csrf = r.json["csrf_token"]
+
+    body = {"title": "多标签页", "description": "CSRF 恢复"}
+    r = tab_a.post("/api/portal/change-requests", body)                       # A 仍持旧 CSRF
+    assert r.status == 403 and r.code == "csrf_failed"
+    assert change_requests.list_change_requests(data_dir, "e1") == []          # 被拒请求未创建业务对象
+    r = tab_a.get("/api/portal/session")                                       # 恢复：取新 token
+    assert r.status == 200 and r.json["authenticated"] is True
+    tab_a.csrf = r.json["csrf_token"]
+    r = tab_a.post("/api/portal/change-requests", body)                        # 只重试一次 ⇒ 成功
+    assert r.status == 201
+    assert len(change_requests.list_change_requests(data_dir, "e1")) == 1     # 恰 1 个 CR，无重复
+    assert tab_a.get("/api/portal/engagement").status == 200                  # 会话仍有效
+
+    # 退出：B 的 token 已被 A 的恢复轮换 ⇒ B 退出 403 → 恢复 → 重试 200 且会话真正撤销
+    r = tab_b.post("/api/portal/auth/logout")
+    assert r.status == 403 and r.code == "csrf_failed"
+    r = tab_b.get("/api/portal/session")
+    assert r.status == 200
+    tab_b.csrf = r.json["csrf_token"]
+    r = tab_b.post("/api/portal/auth/logout")
+    assert r.status == 200 and r.json == {"ok": True}
+    assert tab_a.get("/api/portal/engagement").status == 401
+
+
+def _headers_only(portal, method: str, path: str, declared: int, *, timeout: float = 2.0) -> Resp:
+    """只发请求头（声明 declared 字节 Content-Length）、**一个 body 字节都不发**；服务端若先读 body 会卡到超时。"""
+    host, port, _ = portal
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.putrequest(method, path)
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(declared))
+        conn.endheaders()
+        r = conn.getresponse()
+        return Resp(r.status, r.getheaders(), r.read())
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(("method", "path", "status", "code"), [
+    ("PUT", "/api/portal/uploads", 405, "method_not_allowed"),
+    ("DELETE", "/api/portal/change-requests", 405, "method_not_allowed"),
+    ("PATCH", "/api/portal/auth/logout", 405, "method_not_allowed"),
+    ("PUT", "/api/portal/session", 405, "method_not_allowed"),
+    ("POST", "/api/portal/uploads/x1", 405, "method_not_allowed"),
+    ("POST", "/api/portal/nope", 404, "not_found"),
+    ("PUT", "/api/portal/nope/deeper", 404, "not_found"),
+])
+def test_unknown_or_wrong_method_write_does_not_read_body(portal, data_dir, method, path, status, code) -> None:
+    """TASK-079 §E：未认证、声明 1MB 但不发 body 的未知路径 / 错误方法写请求 ⇒ 2 秒内 404/405 + Connection: close。
+    修复前：_dispatch_write 先 _drain_body 阻塞读声明长度 ⇒ 客户端 2 秒超时 → 红。"""
+    started = time.monotonic()
+    r = _headers_only(portal, method, path, 1024 * 1024)
+    assert time.monotonic() - started < 2.0
+    assert r.status == status and r.code == code
+    assert _closes(r)
+
+
+def test_legit_authenticated_write_unchanged_after_method_fix(portal, data_dir) -> None:
+    """§E 回归：合法已认证 POST 写路径行为不变（仍按路由读 body 并 201）。"""
+    c = _login(portal, data_dir, email="rev@c.com", role=REVIEWER)
+    assert c.post("/api/portal/change-requests", {"title": "t", "description": "d"}).status == 201
 
 
 # ---------------------------------------------------------------- 路由 / 方法

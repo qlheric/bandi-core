@@ -894,12 +894,51 @@ class ConsoleApp:
                 on_state=self._on_job_state,
                 agent_factory=self.agent_factory or self._make_agent_job_worker,
                 workspace_fn=self.workspace_fn or self._job_workspace,
+                # TASK-079：执行前（含自动回退子 job）按 Engagement 权威密级复核，fail-closed。
+                execution_gate=self._execution_data_level_blocker,
             )
             self._recover_orphan_jobs(self.job_runner)
         # 注入的 runner 也要接上任务账回调（测试/换实现都不漏）。
         if hasattr(self.job_runner, "set_on_state"):
             self.job_runner.set_on_state(self._on_job_state)
         return self.job_runner
+
+    def _execution_data_level_blocker(self, job: Mapping[str, Any]) -> str:
+        """TASK-079：执行时 / 回退前复核权威密级 ⇒ 空串=放行，否则=拒绝原因（fail-closed）。
+
+        入队时的闸（`_serve_dispatch`）只看入队那一刻；排队期间 Engagement 可能被升到 L2/L3，
+        所以 JobRunner 在准备工作区、调用 worker **之前**再调本方法一次：
+        * engagement_id 取 job 自身绑定；为空但有 task_id ⇒ 重读任务取其 engagement_id 与任务等级；
+        * 任务不存在且 job 无 engagement_id ⇒ 旧内部任务兼容（空串，显式技术债）；
+        * 有 engagement_id ⇒ **此刻重新读取** Engagement 权威等级；读不到 ⇒ 按 L3 拒绝；
+        * 生效等级 = Engagement / job / 任务 三者最严；L2/L3/未知一律非空（禁止派云）。
+        """
+        from v2.fde import store as fde_store_mod
+
+        job_eid = str(job.get("engagement_id") or "").strip()
+        task_id = str(job.get("task_id") or "").strip()
+        task: Mapping[str, Any] | None = None
+        if task_id:
+            try:
+                task = tasks_mod.get_task(Path(self.data_dir), task_id)
+            except Exception as exc:  # noqa: BLE001 - 读任务失败 ⇒ 无法复核，按 L3 拒绝
+                return f"执行前读取绑定任务失败（{type(exc).__name__}）：无法复核密级，按 L3 拒绝"
+        task_eid = str((task or {}).get("engagement_id") or "").strip()
+        if job_eid and task_eid and job_eid != task_eid:
+            return "job 与绑定任务的 engagement_id 不一致：无法确认权威密级，按 L3 拒绝"
+        engagement_id = job_eid or task_eid
+        if not engagement_id:
+            return ""  # 旧内部任务（无 engagement_id）：保持兼容（显式技术债）
+        try:
+            engagement = fde_store_mod.load_engagement(Path(self.data_dir), engagement_id)
+        except Exception:  # noqa: BLE001 - 读不到/非法/路径穿越 ⇒ fail-closed
+            return "执行前复核：Engagement 不存在或无法读取，按 L3 处理，禁止派云模型"
+        effective = policy_mod.effective_data_level(engagement.data_level, job.get("data_level"))
+        effective = policy_mod.effective_data_level(effective, (task or {}).get("data_level"))
+        blocker = policy_mod.cloud_dispatch_blocker(
+            {"engagement_id": engagement_id, "data_level": effective}
+        )
+        return f"执行前复核：{blocker}" if blocker else ""
 
     def _recover_orphan_jobs(self, runner: Any) -> None:
         """**服务启动时**：把遗留的 `queued` 标成 `failed(queue_lost_on_restart)`。
@@ -2972,6 +3011,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     "project_id": str(body.get("project_id") or (bound_task or {}).get("project_id") or ""),
                     "traceparent": trace_mod.new_traceparent(),
                     "trigger_reason": str(body.get("trigger_reason") or "manual")[:32],
+                    # TASK-079：job 自身保留 Engagement 绑定（不只依赖可变 task），执行前据此复核密级。
+                    **({"engagement_id": engagement_id} if engagement_id else {}),
                 },
             )
         except jobs_mod.JobQueueFull as exc:

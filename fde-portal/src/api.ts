@@ -70,6 +70,21 @@ export function clearCsrf(): void {
 interface RequestOptions {
   /** 是否附带 X-Portal-CSRF；redeem 不需要 */
   csrf?: boolean
+  /** 内部标记（TASK-079）：本次已做过一次 CSRF 恢复重试，再失败不再重试（防无限循环） */
+  csrfRetried?: boolean
+}
+
+/** TASK-079 多标签页衔接：另一标签页调 GET /session 轮换了 CSRF，本页旧值失效（403 csrf_failed）。
+ *  这里调一次 GET /session（同源 Cookie，不要求 CSRF）取新 csrf_token 写回；无 token / 失败返回空串。 */
+async function recoverCsrf(): Promise<string> {
+  try {
+    const res = await request<{ csrf_token?: string }>('GET', '/session')
+    const token = res && typeof res.csrf_token === 'string' ? res.csrf_token : ''
+    if (token) setCsrf(token)
+    return token
+  } catch {
+    return ''
+  }
 }
 
 async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown,
@@ -103,9 +118,17 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown,
   }
   if (!res.ok) {
     const err = (data as { error?: { code?: string; message?: string } } | null)?.error
+    const code = (err && err.code) || `http_${res.status}`
+    // TASK-079：仅 403 csrf_failed 的非 GET 写请求、且本次未重试过 ⇒ 恢复 CSRF 后只重试一次。
+    // 服务端在业务逻辑前就因 CSRF 拒绝，故重试不会重复创建业务对象；其它 401/403/5xx/网络错误不重试。
+    if (res.status === 403 && code === 'csrf_failed' && method !== 'GET' && opts.csrf !== false
+      && !opts.csrfRetried) {
+      const fresh = await recoverCsrf()
+      if (fresh) return request<T>(method, path, body, { ...opts, csrfRetried: true })
+    }
     throw new PortalApiError(
       res.status,
-      (err && err.code) || `http_${res.status}`,
+      code,
       (err && err.message) || `请求失败（HTTP ${res.status}）`,
     )
   }

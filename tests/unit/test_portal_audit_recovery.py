@@ -19,6 +19,7 @@ import http.client
 import json
 import sys
 import threading
+import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -192,6 +193,140 @@ def test_restart_recovers_leftover_pending_exactly_once(data_dir: Path) -> None:
     assert _pending(data_dir) == [corrupt]
     actions = [r["action"] for r in auth.read_audit(data_dir)]
     assert actions.count("leftover") == 1 and "legacy_no_event_id" in actions
+
+
+# ---------------------------------------------------------------- TASK-079 C. 半行尾恢复（append-only）
+
+_HALF = b'{"event_id":"aud_bad"'   # 上次写到一半、没有换行的坏行
+
+
+def _leftover(event_id: str = "aud_halfline0001", action: str = "after_half") -> dict:
+    return {
+        "event_id": event_id, "ts": "2026-12-16T00:00:00+00:00", "action": action,
+        "engagement_id": "e1", "actor_email": "a@b.com", "actor_role": "", "object_type": "",
+        "object_id": "", "version": "", "result": "ok", "ip": "", "user_agent": "", "detail": {},
+    }
+
+
+def _put_half_line(data_dir: Path) -> bytes:
+    """把 audit.jsonl 末尾做成半行（保留已有内容，只追加无换行的半截 JSON）；返回当前全部字节。"""
+    path = store.audit_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("ab") as fh:
+        fh.write(_HALF)
+    return path.read_bytes()
+
+
+def test_flush_after_half_line_keeps_prefix_and_recovers_event(data_dir: Path) -> None:
+    before = _put_half_line(data_dir)
+    rec = _leftover()
+    store.write_pending_event(data_dir, rec)
+    assert auth.flush_pending_audits(data_dir) == 1
+    after = store.audit_path(data_dir).read_bytes()
+    assert after.startswith(before)                          # append-only：历史字节（含半行）原样是前缀
+    assert after[len(before):len(before) + 1] == b"\n"       # 只补了一个换行，让半行成为独立坏行
+    assert rec["event_id"] in store.read_event_ids(data_dir)
+    assert [r.get("event_id") for r in auth.read_audit(data_dir)].count(rec["event_id"]) == 1
+    assert _pending(data_dir) == []
+    assert auth.flush_pending_audits(data_dir) == 0          # 再 flush 无重复
+    assert [r.get("event_id") for r in _raw_lines(data_dir)].count(rec["event_id"]) == 1
+
+
+def test_append_audit_after_half_line_is_readable_and_unique(data_dir: Path) -> None:
+    before = _put_half_line(data_dir)
+    rec = auth.append_audit(data_dir, action="direct_after_half", engagement_id="e1", actor_email="a@b.com")
+    after = store.audit_path(data_dir).read_bytes()
+    assert after.startswith(before)
+    ids = [r.get("event_id") for r in _raw_lines(data_dir)]
+    assert ids.count(rec["event_id"]) == 1
+    assert _pending(data_dir) == []
+    assert "direct_after_half" in [r["action"] for r in auth.read_audit(data_dir)]
+
+
+def test_unreadable_append_keeps_pending(data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """追加“成功”但读不到该 event_id（模拟坏行）⇒ 保留 pending、不计数、不谎报成功。"""
+    def _garbled_append(dd: Path, record: dict) -> None:
+        with store.audit_path(dd).open("ab") as fh:
+            fh.write(b"{garbled\n")
+
+    rec = _leftover("aud_garbled0001", "garbled")
+    store.write_pending_event(data_dir, rec)
+    monkeypatch.setattr(store, "append_audit_line", _garbled_append)
+    assert auth.flush_pending_audits(data_dir) == 0
+    assert len(_pending(data_dir)) == 1
+    direct = auth.append_audit(data_dir, action="direct_garbled", engagement_id="e1", actor_email="a@b.com")
+    assert len(_pending(data_dir)) == 2                       # 直接追加路径同样保留 outbox
+    monkeypatch.undo()
+    assert auth.flush_pending_audits(data_dir) == 2           # 恢复后两条都补上、各 1 行
+    ids = [r.get("event_id") for r in _raw_lines(data_dir)]
+    assert ids.count(rec["event_id"]) == 1 and ids.count(direct["event_id"]) == 1
+    assert _pending(data_dir) == []
+
+
+# ---------------------------------------------------------------- TASK-079 B. 跨进程互斥
+
+_CHILD_FLUSH = (
+    "import sys\n"
+    "from pathlib import Path\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from v2.portal import auth\n"
+    "print('ready', flush=True)\n"
+    "print('written=%d' % auth.flush_pending_audits(Path(sys.argv[2])), flush=True)\n"
+)
+
+
+def _spawn_flush(data_dir: Path):
+    import subprocess
+    return subprocess.Popen(
+        [sys.executable, "-c", _CHILD_FLUSH, str(REPO_ROOT), str(data_dir)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+    )
+
+
+def test_cross_process_flush_waits_for_lock_holder(data_dir: Path) -> None:
+    """父进程持跨进程锁 ⇒ 子进程 flush 必须等待（不追加）；释放后子进程才补写，且恰 1 行。"""
+    rec = _leftover("aud_xproc0001", "xproc")
+    store.write_pending_event(data_dir, rec)
+    with store.LOCK, store.audit_process_lock(data_dir):
+        child = _spawn_flush(data_dir)
+        assert child.stdout.readline().strip() == "ready"
+        time.sleep(1.5)                                  # 子进程此刻已在等锁
+        assert child.poll() is None, "子进程没有被跨进程锁挡住"
+        assert rec["event_id"] not in store.read_event_ids(data_dir)
+        assert len(_pending(data_dir)) == 1
+        released_at = time.monotonic()
+    out, err = child.communicate(timeout=30)
+    assert child.returncode == 0, err[-500:]
+    assert time.monotonic() >= released_at
+    assert out.strip() == "written=1"
+    assert [r.get("event_id") for r in _raw_lines(data_dir)].count(rec["event_id"]) == 1
+    assert _pending(data_dir) == []
+
+
+def test_cross_process_concurrent_flush_writes_exactly_once(data_dir: Path) -> None:
+    """两个子进程对同一 pending 并发 flush（父进程持锁让二者都先就绪再同时放行）⇒ 恰 1 行、pending 清空。"""
+    rec = _leftover("aud_xproc0002", "xproc_race")
+    store.write_pending_event(data_dir, rec)
+    with store.LOCK, store.audit_process_lock(data_dir):
+        children = [_spawn_flush(data_dir), _spawn_flush(data_dir)]
+        for c in children:
+            assert c.stdout.readline().strip() == "ready"
+        time.sleep(0.5)
+    outs = []
+    for c in children:
+        out, err = c.communicate(timeout=30)
+        assert c.returncode == 0, err[-500:]
+        outs.append(out.strip())
+    assert sorted(outs) == ["written=0", "written=1"]
+    assert [r.get("event_id") for r in _raw_lines(data_dir)].count(rec["event_id"]) == 1
+    assert _pending(data_dir) == []
+
+
+def test_audit_lock_file_not_part_of_audit(data_dir: Path) -> None:
+    auth.append_audit(data_dir, action="lockprobe", engagement_id="e1", actor_email="a@b.com")
+    assert store.audit_lock_path(data_dir).is_file()
+    assert store.audit_lock_path(data_dir) != store.audit_path(data_dir)
+    assert "lockprobe" in [r["action"] for r in auth.read_audit(data_dir)]
 
 
 def test_read_audit_recovers_pending(data_dir: Path) -> None:

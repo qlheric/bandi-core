@@ -329,6 +329,38 @@ def test_frontend_logout_clears_csrf_only_after_server_confirms() -> None:
     assert "setLogoutError(errorText(err))" in app
 
 
+def test_frontend_csrf_failed_recovers_once_via_session() -> None:
+    """TASK-079 §D：request() 对 403 csrf_failed 的非 GET 请求调一次 GET /session 取新 token，
+    并且只重试一次（csrfRetried 防循环）；redeem（csrf:false）不触发；不引入 localStorage / console / 外链。
+    修复前：request() 对 csrf_failed 直接抛错、无 /session 恢复、无重试标记 → 红。"""
+    raw = _sources()["api.ts"]
+    api = _strip_comments(raw)
+    m = re.search(r"async function recoverCsrf\(\)[^{]*\{(.*?)\n\}", api, re.S)
+    assert m, "api.ts 缺少 recoverCsrf"
+    rec = m.group(1)
+    assert "request<" in rec and "'GET', '/session'" in rec and "setCsrf(token)" in rec
+    assert "catch" in rec and "return ''" in rec                   # 失败 ⇒ 放弃（调用方抛原错误）
+
+    m = re.search(r"async function request<T>\((.*?)\n\}", api, re.S)
+    assert m, "api.ts 缺少 request<T>"
+    body = m.group(1)
+    assert "'csrf_failed'" in body and "res.status === 403" in body
+    assert "method !== 'GET'" in body and "opts.csrf !== false" in body
+    assert "!opts.csrfRetried" in body                             # 已重试过 ⇒ 不再重试
+    assert "csrfRetried: true" in body                             # 重试时打标记（只重试一次）
+    assert body.count("recoverCsrf()") == 1
+    assert body.count("return request<T>(") == 1
+    # 恢复逻辑只在 csrf_failed 分支：401 / 5xx / 网络错误不重试
+    assert "network_error" in body and body.index("recoverCsrf()") > body.index("'csrf_failed'")
+    # redeem 仍不带 CSRF（不会触发恢复）；logout 仍在成功后才清 CSRF
+    assert re.search(r"'/auth/redeem', \{ token \}, \{ csrf: false \}", api)
+    for name, code in _sources().items():
+        stripped = _strip_comments(code)
+        assert "localStorage" not in stripped, name
+        assert not re.search(r"console\.(log|info|debug|warn|error)", stripped), name
+        assert not re.search(r"https?://", code), name
+
+
 def test_frontend_get_session_adopts_rotated_csrf() -> None:
     """TASK-075 §D-10：getSession 读取响应里的 csrf_token 并 setCsrf（CSRF 丢失后可恢复）。"""
     api = _strip_comments(_sources()["api.ts"])

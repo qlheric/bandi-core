@@ -185,6 +185,8 @@ def test_c_engagement_l1_task_l1_passes_gate(env) -> None:
     assert status == 202, raw
     assert len(runner.submitted) == 1
     assert runner.submitted[0]["fields"]["task_id"] == task_id
+    # TASK-079：job 自身保留 Engagement 绑定（执行前据此复核权威密级）
+    assert runner.submitted[0]["fields"]["engagement_id"] == "e1"
 
 
 @pytest.mark.parametrize("task_level", ["L2", "L3"])
@@ -255,6 +257,7 @@ def test_e_unbound_body_engagement_uses_authority(env) -> None:
     status, raw, payload = _dispatch(base, headers, engagement_id="e4")
     assert status == 202, raw
     assert len(runner.submitted) == 1
+    assert runner.submitted[0]["fields"]["engagement_id"] == "e4"   # TASK-079：请求体绑定也带进 job
 
 
 # ══════════════════════════ f. Orca 派单同闸 ══════════════════════════
@@ -326,6 +329,8 @@ def test_g_legacy_dispatch_without_engagement_still_allowed(env) -> None:
     status, raw, payload = _dispatch(base, headers, data_level="L1")
     assert status == 202, raw
     assert len(runner.submitted) == 2
+    # TASK-079：旧内部任务无 engagement_id ⇒ job 字段里也不凭空出现
+    assert all("engagement_id" not in item["fields"] for item in runner.submitted)
 
 
 def test_g_legacy_body_l2_still_blocked(env) -> None:

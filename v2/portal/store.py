@@ -8,12 +8,14 @@
 
 要点：
 - 原子写：同目录临时文件 + os.replace，避免读到半截 JSON。
-- 并发：模块级 RLock（可重入，auth 层可在持锁时再调用本模块）。仅进程内有效。
+- 并发：模块级 RLock（可重入，auth 层可在持锁时再调用本模块）。仅进程内有效；
+  审计补写/追加另加跨进程文件锁 audit_process_lock（TASK-079，锁序：先 LOCK 后文件锁）。
 - id 只允许 [A-Za-z0-9_-]，杜绝路径穿越。
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -22,6 +24,11 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterator
+
+if os.name == "nt":  # 跨进程锁：标准库实现（Windows msvcrt / 其它平台 fcntl），不引入新依赖
+    import msvcrt
+else:
+    import fcntl
 
 from .models import Invite, Session
 
@@ -50,6 +57,71 @@ def audit_path(data_dir: Path) -> Path:
 def audit_outbox_dir(data_dir: Path) -> Path:
     """TASK-078：待补写审计目录（每个 pending 事件一个 JSON 文件）。"""
     return portal_root(data_dir) / "audit-outbox"
+
+
+def audit_lock_path(data_dir: Path) -> Path:
+    """TASK-079：跨进程审计锁文件（只作锁用，内容为空，不参与 audit.jsonl 读取）。"""
+    return portal_root(data_dir) / "audit.lock"
+
+
+# 本进程已持有的审计文件锁：锁文件路径 -> [重入深度, fd]；只在持 LOCK 时读写
+_PROCESS_LOCKS: dict[str, list[int]] = {}
+
+
+def _os_lock(fd: int) -> None:
+    """阻塞获取 fd 上第 0 字节的排它锁（Windows LK_LOCK 约 10s 超时抛 OSError，循环重试直到拿到）。"""
+    if os.name == "nt":
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                return
+            except OSError:
+                continue  # 另一进程仍持锁：继续等待（持锁进程退出时 OS 自动释放）
+    fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+def _os_unlock(fd: int) -> None:
+    if os.name == "nt":
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def audit_process_lock(data_dir: Path) -> Iterator[None]:
+    """TASK-079：审计跨进程互斥（先取进程内 LOCK，再取 <portal>/audit.lock 文件锁）。
+
+    同一进程内可重入（按锁文件路径计深度，避免同进程二次加锁自锁）；
+    两个进程（如内部 Console 与 portal-only 共用 data_dir）对同一 data_dir 的审计补写/追加串行。
+    用法：
+        with store.audit_process_lock(data_dir):
+            ...  # 读 pending / known → append → verify → 删 pending
+    """
+    path = audit_lock_path(data_dir)
+    key = os.path.normcase(os.path.abspath(path))
+    with LOCK:
+        held = _PROCESS_LOCKS.get(key)
+        if held is not None:      # 本进程（持 LOCK 的同一线程）已持有：只加深度
+            held[0] += 1
+            try:
+                yield
+            finally:
+                held[0] -= 1
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            _os_lock(fd)
+            _PROCESS_LOCKS[key] = [1, fd]
+            try:
+                yield
+            finally:
+                _PROCESS_LOCKS.pop(key, None)
+                _os_unlock(fd)
+        finally:
+            os.close(fd)
 
 
 def is_safe_id(value: str) -> bool:
@@ -145,13 +217,23 @@ def find_session_by_hash(data_dir: Path, token_hash: str) -> Session | None:
 # ---------------------------------------------------------------- 审计
 
 def append_audit_line(data_dir: Path, record: dict[str, Any]) -> None:
-    """只追加一行 JSON；绝不覆盖或截断已有内容。"""
+    """只追加一行 JSON；绝不覆盖或截断已有内容。
+
+    TASK-079：若已有文件非空且末字节不是换行（上次半行写入），先补一个 "\\n" 让半行成为独立坏行，
+    再追加完整新行——保留历史字节为新文件前缀（append-only），新事件是可读的合法行。
+    """
     path = audit_path(data_dir)
     line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
     with LOCK:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8", newline="\n") as fh:
-            fh.write(line)
+        with path.open("ab") as fh:
+            payload = line.encode("utf-8")
+            if fh.tell() > 0:
+                with path.open("rb") as rh:
+                    rh.seek(-1, os.SEEK_END)
+                    if rh.read(1) != b"\n":
+                        payload = b"\n" + payload
+            fh.write(payload)
 
 
 def read_audit_lines(data_dir: Path) -> list[str]:
@@ -205,6 +287,8 @@ __all__ = [
     "sessions_dir",
     "audit_path",
     "audit_outbox_dir",
+    "audit_lock_path",
+    "audit_process_lock",
     "is_safe_id",
     "save_invite",
     "load_invite",

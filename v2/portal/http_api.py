@@ -674,14 +674,16 @@ def _is_write_route(parts: list[str]) -> bool:
 
 
 def _dispatch_write(handler: Any, method: str, parts: list[str]) -> None:
+    # TASK-079：未知路径 / 错误方法在认证前一律不读 body（不等慢速/伪造 Content-Length 的客户端），
+    # 直接 404/405 + Connection: close（body 未读，必须断开，避免残留字节污染 keep-alive）。
     if not _is_write_route(parts):
-        _drain_body(handler, MAX_BODY_BYTES)
+        handler.close_connection = True
         if parts in (["session"], ["engagement"]) or (len(parts) in (2, 3) and parts[0] == "uploads"):
-            raise HttpError(405, "method_not_allowed", f"该路由不支持 {method}")
-        raise HttpError(404, "not_found", "没有这个 Portal 路由")
+            raise HttpError(405, "method_not_allowed", f"该路由不支持 {method}", close=True)
+        raise HttpError(404, "not_found", "没有这个 Portal 路由", close=True)
     if method != "POST":
-        _drain_body(handler, MAX_BODY_BYTES)
-        raise HttpError(405, "method_not_allowed", f"该路由不支持 {method}")
+        handler.close_connection = True
+        raise HttpError(405, "method_not_allowed", f"该路由不支持 {method}", close=True)
 
     limit = MAX_UPLOAD_BODY_BYTES if parts == ["uploads"] else MAX_BODY_BYTES
 
