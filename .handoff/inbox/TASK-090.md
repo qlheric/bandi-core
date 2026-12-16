@@ -6,11 +6,11 @@
 | 日期 | 2026-12-16 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-16 脑验收：实验单测 69 passed；合成 fixture 14 cases/负例 10 全过；FDE 回归 30 passed） |
 | **_Boundary:**（只许动） | `v2/fde/index_advisor.py`（新增）、`scripts/fde_index_experiment.py`（新增）、`tests/fixtures/fde/index_advisor/synthetic_cases.jsonl`（新增）、`tests/unit/test_fde_index_experiment.py`（新增）、`docs/fde-index-advisor-experiment.md`（新增）、`.handoff/outbox/RESULT-090.md` |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、运行新脚本；允许 `.venv/Scripts/python.exe` 一次内联脚本做唯一命中精确替换并核对 diff（长脚本放仓外临时目录、跑完自删并在回执申报）；不得 commit/push、不得联网装包、不得改 settings、不得调其它 agent、不得连任何数据库 |
 | **_Depends:_**（依赖） | 用户明确开发阶段无外部输入、需自建测试实验；当前 HEAD `d93cfe7`；D-026/D-027/D-028 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 98817ca |
 
 ## 1. 目标
 
