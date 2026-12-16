@@ -6,11 +6,11 @@
 | 日期 | 2026-12-16 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-16 脑验收：CLI/路由/portal-only 112 passed；CR/Portal/FDE 150 passed；fde-ui 构建成功） |
 | **_Boundary:**（只许动） | `v2/portal/admin.py`、`scripts/fde_portal_admin.py`、`v2/console/server.py`、`fde-ui/src/types.ts`、`fde-ui/src/App.tsx`、`docs/fde-portal-runbook.md`、`tests/unit/test_fde_portal_admin.py`、`tests/unit/test_cr_internal_routes.py`、`tests/unit/test_portal_only.py`、`tests/unit/test_cr_policy_surface.py`（新增）、`.handoff/outbox/RESULT-088.md`；另允许忽略的 `fde-ui/dist/**` 构建产物 |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、`fde-ui` 下 `npm run build`；允许 `.venv/Scripts/python.exe` 一次内联脚本做唯一命中精确替换并核对 diff（长脚本放仓外临时目录、跑完自删并在回执申报）；不得 commit/push、不得联网装包、不得改 settings、不得调其它 agent |
 | **_Depends:_**（依赖） | TASK-087 已验收（`f66ea94`）；用户已批准 D-064 推荐口径 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | d1885ce |
 
 ## 1. 目标
 
