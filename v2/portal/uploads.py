@@ -21,13 +21,18 @@
 
 安全要点：
 - 扩展名白名单（小写），压缩包 / 可执行 / 宏格式 / SVG 一律不在白名单 → type_not_allowed。
-- OOXML（docx/xlsx/pptx）只在内存里读 zip 目录（不解压到磁盘、不执行），含 vbaProject.bin → macro_not_allowed。
+- OOXML（docx/xlsx/pptx）只在内存里读 zip 目录并**流式计数解压**（不落盘、不保存内容）：
+  拒绝 XLM 宏表/对话框表（macrosheets/dialogsheets）、ActiveX、vbaProject.bin、
+  [Content_Types].xml 里的 macroEnabled/vbaProject/activeX 内容类型、加密条目、
+  重复条目名、危险路径、条目数/单条/总声明体积超限、实际解压体积超限与高压缩比 zip 炸弹。
+- 接收前先确认 Engagement 存在（fde_store.load_engagement）；不存在 → not_found，不建孤儿目录。
 - 其它类型若文件头像可执行 / 压缩包（MZ / ELF / #! / PK）→ invalid_content；pdf/png/jpg 额外做魔数校验。
 - 审计只记元数据（大小、扩展名、sha256、清洗后文件名），绝不写入文件字节。
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import os
@@ -54,8 +59,18 @@ ALLOWED_EXTENSIONS: frozenset[str] = frozenset(
 OOXML_EXTENSIONS: frozenset[str] = frozenset({".docx", ".xlsx", ".pptx"})
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_FILENAME_LEN = 200
-# OOXML 解压后总大小上限（只读 zip 目录里的声明值做判断，防 zip 炸弹；不真正解压）
+# OOXML 加固（TASK-085）：条目数 / 单条声明与实际解压上限 / 总声明与实际解压上限 / 压缩比
+MAX_OOXML_ENTRIES = 5000
+MAX_OOXML_SINGLE_ENTRY_BYTES = 64 * 1024 * 1024
 MAX_OOXML_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
+MAX_OOXML_COMPRESSION_RATIO = 100
+# 小文件不做压缩比判断（合法小文档压缩后很小但解压总量也很小）
+OOXML_COMPRESSION_RATIO_MIN_BYTES = 1024 * 1024
+# [Content_Types].xml 只需读这一小条；声明和实际都按此上限
+MAX_OOXML_CONTENT_TYPES_BYTES = 2 * 1024 * 1024
+_OOXML_READ_CHUNK_BYTES = 1024 * 1024
+_OOXML_MACRO_SEGMENTS: frozenset[str] = frozenset({"macrosheets", "dialogsheets", "activex"})
+_OOXML_MACRO_CONTENT_MARKERS: tuple[bytes, ...] = (b"macroenabled", b"vbaproject", b"activex")
 MAX_SCANNER_DETAIL_LEN = 200
 MAX_CONTENT_TYPE_LEN = 100
 
@@ -145,6 +160,14 @@ def _check_engagement(engagement_id: str) -> str:
     return eid
 
 
+def _require_engagement(data_dir: Path, eid: str) -> None:
+    """TASK-085：创建型入口前置校验——Engagement 必须已存在（不存在/非法/读失败 → not_found）。"""
+    try:
+        fde_store.load_engagement(Path(data_dir), eid)
+    except Exception as exc:   # noqa: BLE001 —— 不存在/坏 JSON/字段非法都按 not_found，不逃成 500
+        raise UploadError("not_found", f"engagement 不存在：{eid}") from exc
+
+
 def _clean_email(email: str) -> str:
     value = str(email or "").strip().lower()
     if not value or "@" not in value:
@@ -194,22 +217,154 @@ def validate_filename(filename: str) -> tuple[str, str]:
     return safe, ext.lower()
 
 
+# ---------------------------------------------------------------- OOXML 加固（TASK-085）
+
+def _normalize_ooxml_name(raw: str) -> str:
+    """zip 条目名统一为正斜杠（兼容反斜杠变体）。"""
+    return str(raw or "").replace("\\", "/")
+
+
+def _ooxml_path_is_dangerous(norm: str) -> bool:
+    """危险路径：NUL / 绝对路径 / `..` `.` 段 / 盘符或 ADS（含冒号）。"""
+    if "\x00" in norm or norm.startswith("/"):
+        return True
+    for seg in norm.split("/"):
+        if seg in ("..", ".") or ":" in seg:
+            return True
+    return False
+
+
+def _ooxml_path_is_macro(norm: str) -> bool:
+    """路径段（casefold）命中 macrosheets / dialogsheets / activex，或文件名为 vbaProject.bin。"""
+    segments = [seg for seg in norm.split("/") if seg]
+    if segments and segments[-1].casefold() == "vbaproject.bin":
+        return True
+    return any(seg.casefold() in _OOXML_MACRO_SEGMENTS for seg in segments)
+
+
+def _ooxml_content_types_has_macro(raw: bytes) -> bool:
+    """[Content_Types].xml 内容小写后是否含 macroenabled / vbaproject / activex（兼容 UTF-16 BOM）。"""
+    low = raw.lower()
+    if any(marker in low for marker in _OOXML_MACRO_CONTENT_MARKERS):
+        return True
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16", errors="ignore").lower()
+        if any(marker.decode("ascii") in text for marker in _OOXML_MACRO_CONTENT_MARKERS):
+            return True
+    return False
+
+
+def _stream_entry_actual_size(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    running_total: int,
+    ratio_limit: int,
+) -> int:
+    """按实际解压流分块读取并只计数丢弃（不保存内容）。
+
+    防伪造 header：复制 ZipInfo 并把 file_size 放开到单条上限+1，让 zipfile 按真实压缩流解压；
+    真实字节数由这里逐块计数，若超过单条/总上限或压缩比阈值立即 UploadError("invalid_content")。
+    CRC / 坏压缩等异常交给外层统一转 invalid_content。
+    """
+    probe = copy.copy(info)
+    probe.file_size = MAX_OOXML_SINGLE_ENTRY_BYTES + 1
+    fp: Any = None
+    counted = 0
+    try:
+        fp = zf.open(probe)
+        while True:
+            chunk = fp.read(_OOXML_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            counted += len(chunk)
+            total = running_total + counted
+            if counted > MAX_OOXML_SINGLE_ENTRY_BYTES:
+                raise UploadError("invalid_content", "OOXML 单条目解压后体积异常")
+            if total > MAX_OOXML_UNCOMPRESSED_BYTES:
+                raise UploadError("invalid_content", "OOXML 解压后体积异常")
+            if total > OOXML_COMPRESSION_RATIO_MIN_BYTES and total > ratio_limit:
+                raise UploadError("invalid_content", "OOXML 压缩比异常")
+        fp.close()                 # 正常读完后的 CRC 校验在这里抛 BadZipFile（外层转 invalid_content）
+        fp = None
+    finally:
+        if fp is not None:         # 提前报错或异常路径：关闭异常不覆盖原始错误
+            try:
+                fp.close()
+            except Exception:      # noqa: BLE001
+                pass
+    return counted
+
+
+def _check_ooxml_zip(zf: zipfile.ZipFile, content: bytes) -> None:
+    infos = zf.infolist()
+    if len(infos) > MAX_OOXML_ENTRIES:
+        raise UploadError("invalid_content", "OOXML 条目数量异常")
+
+    seen_names: set[str] = set()
+    ct_info: zipfile.ZipInfo | None = None
+    declared_total = 0
+    for info in infos:
+        norm = _normalize_ooxml_name(str(info.filename or ""))
+        if info.flag_bits & 0x1:
+            raise UploadError("invalid_content", "OOXML 含加密条目")
+        if _ooxml_path_is_dangerous(norm):
+            raise UploadError("invalid_content", "OOXML 条目路径非法")
+        key = norm.casefold()
+        if key in seen_names:
+            raise UploadError("invalid_content", "OOXML 含重复条目名")
+        seen_names.add(key)
+        if _ooxml_path_is_macro(norm):
+            raise UploadError("macro_not_allowed", "文档包含宏或 ActiveX 组件")
+        if key == "[content_types].xml":
+            ct_info = info
+        size = info.file_size
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise UploadError("invalid_content", "OOXML 条目大小异常")
+        if size > MAX_OOXML_SINGLE_ENTRY_BYTES:
+            raise UploadError("invalid_content", "OOXML 单条目解压后体积异常")
+        declared_total += size
+        if declared_total > MAX_OOXML_UNCOMPRESSED_BYTES:
+            raise UploadError("invalid_content", "OOXML 解压后体积异常")
+
+    if ct_info is None:
+        raise UploadError("invalid_content", "OOXML 缺少 [Content_Types].xml")
+    if ct_info.file_size > MAX_OOXML_CONTENT_TYPES_BYTES:
+        raise UploadError("invalid_content", "OOXML [Content_Types].xml 体积异常")
+    with zf.open(ct_info) as fp:
+        raw_ct = fp.read(MAX_OOXML_CONTENT_TYPES_BYTES + 1)
+    if len(raw_ct) > MAX_OOXML_CONTENT_TYPES_BYTES:
+        raise UploadError("invalid_content", "OOXML [Content_Types].xml 体积异常")
+    if _ooxml_content_types_has_macro(raw_ct):
+        raise UploadError("macro_not_allowed", "文档包含宏或 ActiveX 内容类型")
+
+    # 实际流式解压计数（不保存内容、不写盘）：单条 / 总量 / 压缩比 / 声明一致
+    ratio_limit = max(len(content), 1) * MAX_OOXML_COMPRESSION_RATIO
+    actual_total = 0
+    for info in infos:
+        norm = _normalize_ooxml_name(str(info.filename or ""))
+        if norm.endswith("/"):
+            continue
+        counted = _stream_entry_actual_size(
+            zf, info, running_total=actual_total, ratio_limit=ratio_limit,
+        )
+        if counted != info.file_size:
+            raise UploadError("invalid_content", "OOXML 条目声明大小与实际不符")
+        actual_total += counted
+
+
 def _check_ooxml(content: bytes) -> None:
-    """只在内存读取 zip 目录：非法 zip / 缺 [Content_Types].xml / 疑似炸弹 → invalid_content；含宏 → macro_not_allowed。"""
+    """只在内存读取 zip 目录 + 流式计数解压：非法 zip / 缺 [Content_Types].xml / 炸弹 → invalid_content；
+    含宏 / XLM 宏表 / ActiveX → macro_not_allowed。解压异常一律转 invalid_content，不逃成 500。"""
     if not content.startswith(b"PK"):
         raise UploadError("invalid_content", "OOXML 文件不是 zip 结构")
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as zf:
-            infos = zf.infolist()
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, ValueError, OSError, EOFError) as exc:
+            _check_ooxml_zip(zf, content)
+    except UploadError:
+        raise
+    except Exception as exc:   # noqa: BLE001 —— BadZipFile/EOFError/zlib.error/ValueError 等统一 invalid_content
         raise UploadError("invalid_content", "OOXML 文件损坏") from exc
-    names_lower = [info.filename.replace("\\", "/").lower() for info in infos]
-    if any(name.rsplit("/", 1)[-1] == "vbaproject.bin" for name in names_lower):
-        raise UploadError("macro_not_allowed", "文档包含宏（vbaProject.bin）")
-    if "[content_types].xml" not in names_lower:
-        raise UploadError("invalid_content", "OOXML 缺少 [Content_Types].xml")
-    if sum(max(info.file_size, 0) for info in infos) > MAX_OOXML_UNCOMPRESSED_BYTES:
-        raise UploadError("invalid_content", "OOXML 解压后体积异常")
 
 
 def _check_content(content: bytes, ext: str) -> None:
@@ -266,6 +421,7 @@ def receive_upload(
     ts = _now(now)
     email = _clean_email(uploader_email)
     eid = _check_engagement(engagement_id)
+    _require_engagement(data_dir, eid)   # TASK-085：孤儿 Engagement → not_found，不落盘/不写审计
     safe_name, ext = validate_filename(filename)
     if ext not in ALLOWED_EXTENSIONS:
         raise UploadError("type_not_allowed", f"不允许的文件类型：{ext or '(无扩展名)'}")
@@ -385,6 +541,11 @@ __all__ = [
     "ALLOWED_EXTENSIONS",
     "MAX_UPLOAD_BYTES",
     "MAX_FILENAME_LEN",
+    "MAX_OOXML_ENTRIES",
+    "MAX_OOXML_SINGLE_ENTRY_BYTES",
+    "MAX_OOXML_UNCOMPRESSED_BYTES",
+    "MAX_OOXML_COMPRESSION_RATIO",
+    "OOXML_COMPRESSION_RATIO_MIN_BYTES",
     "STATUSES",
     "UploadError",
     "UploadScanResult",

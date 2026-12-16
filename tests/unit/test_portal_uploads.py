@@ -14,6 +14,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from v2.fde import models as fde_models  # noqa: E402
+from v2.fde import store as fde_store  # noqa: E402
 from v2.portal import auth  # noqa: E402
 from v2.portal import store  # noqa: E402
 from v2.portal import uploads as upm  # noqa: E402
@@ -30,6 +32,14 @@ TXT = b"hello portal\n" + SECRET_MARK
 PDF = b"%PDF-1.7\n" + SECRET_MARK + b"\n%%EOF\n"
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 JPG = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+
+
+# ---------------------------------------------------------------- 夹具（TASK-085：创建型入口需 Engagement 已存在）
+
+@pytest.fixture(autouse=True)
+def _seed_engagement(tmp_path: Path) -> None:
+    fde_store.save_engagement(tmp_path, fde_models.Engagement(
+        tenant_id="t1", engagement_id=EID, customer="客户A", title="试点", stage="prove"))
 
 
 # ---------------------------------------------------------------- 工具
@@ -416,7 +426,10 @@ def test_audit_records_metadata_only(tmp_path):
 
 
 def test_rejected_validation_writes_nothing(tmp_path):
+    before = {str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_file()}
     with pytest.raises(UploadError):
         _recv(tmp_path, filename="x.exe", content=b"MZ")
+    after = {str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_file()}
+    assert after == before          # 仅夹具的 engagement.json，未新增任何文件（含 blob/meta/审计）
     assert auth.read_audit(tmp_path) == []
-    assert not any(p.is_file() for p in tmp_path.rglob("*"))
+    assert not (tmp_path / "fde" / "portal" / "uploads").exists()

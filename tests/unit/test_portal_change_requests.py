@@ -12,6 +12,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from v2.fde import models as fde_models  # noqa: E402
+from v2.fde import store as fde_store  # noqa: E402
 from v2.portal import auth  # noqa: E402
 from v2.portal import change_requests as crm  # noqa: E402
 from v2.portal.change_requests import ChangeRequestError  # noqa: E402
@@ -26,6 +28,14 @@ BIZ = "biz@client.com"
 RISK = "risk@client.com"
 FDE = "fde@vendor.com"
 LEAD = "lead@vendor.com"
+
+
+# ---------------------------------------------------------------- 夹具（TASK-085：创建型入口需 Engagement 已存在）
+
+@pytest.fixture(autouse=True)
+def _seed_engagement(tmp_path: Path) -> None:
+    fde_store.save_engagement(tmp_path, fde_models.Engagement(
+        tenant_id="t1", engagement_id=EID, customer="客户A", title="试点", stage="prove"))
 
 
 # ---------------------------------------------------------------- 工具

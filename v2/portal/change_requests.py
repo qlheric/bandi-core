@@ -23,6 +23,7 @@
 - 任何一步 rejected → 整单 rejected；提交人本人决定 → self_approval_forbidden（即使是 approver）。
 
 存储：<data_dir>/fde/engagements/<id>/portal/change-requests/<cr_id>.json（原子写，store.LOCK 保护）。
+提交前确认 Engagement 存在（TASK-085）：不存在 → not_found，不建目录/CR 文件/审计。
 本模块不涉及 token / OTP，审计复用 v2.portal.auth.append_audit。
 """
 
@@ -104,6 +105,14 @@ def _check_engagement(engagement_id: str) -> str:
     if not store.is_safe_id(eid):
         raise ChangeRequestError("invalid", "engagement_id 非法")
     return eid
+
+
+def _require_engagement(data_dir: Path, eid: str) -> None:
+    """TASK-085：创建型入口前置校验——Engagement 必须已存在（不存在/非法/读失败 → not_found）。"""
+    try:
+        fde_store.load_engagement(Path(data_dir), eid)
+    except Exception as exc:   # noqa: BLE001 —— 不存在/坏 JSON/字段非法都按 not_found，不逃成 500
+        raise ChangeRequestError("not_found", f"engagement 不存在：{eid}") from exc
 
 
 def _new_cr_id() -> str:
@@ -212,6 +221,7 @@ def submit_change_request(
         ac_s = str(ac or "").strip()
         if ac_s and ac_s not in acs:   # 去重保序
             acs.append(ac_s)
+    _require_engagement(data_dir, eid)   # TASK-085：孤儿 Engagement → not_found，锁前拒绝不落盘
 
     with store.LOCK:
         cr_id = _new_cr_id()
