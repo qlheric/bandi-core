@@ -128,3 +128,111 @@ Set-Location 'G:\Agentwork_v2'
 - 仅 `synthetic_only` 合成基准通过；`l3_acceptance=false`；非真实 DBA 结论。
 - 遗留：真实脱敏数据 L3 回放、DBA 复核、反事实实验均未做。
 - 回滚：删除新增 5 文件（`v2/fde/index_advisor.py`、`scripts/fde_index_experiment.py`、fixture、单测、本文档）与回执即可，不影响生产与旧数据。
+
+## 10. 最小只读闭环：文件导入 → 建议报告 → 可选 AC Evidence 存证（TASK-092）
+
+> 任务：TASK-092　日期：2026-12-17
+> 新增文件：`v2/fde/index_review.py`、`scripts/fde_index_review.py`、
+> `tests/fixtures/fde/index_advisor/synthetic_review_input.json`、`tests/unit/test_fde_index_review.py`
+> 口径不变：**仍是合成/本地文件基准、无 DB 连接、无 SQL/DDL 执行、L3=false、非 DBA 结论**。
+
+### 10.1 定位与与旧实验的区别
+
+- 旧实验（§1–§9，`scripts/fde_index_experiment.py`）是**带 ground truth 的规则评估器**：读 JSONL cases，输出 precision/recall/F1 与负例控制，回答「规则和作者预期是否一致」。
+- 新闭环（本节）是**面向审查输入的只读顾问**：读一份「共享 schema + 多条查询/计划」的单个 JSON，对每条查询给出建议/跳过/只读拒绝，并按 `(table, columns)` 聚合为一份可追溯建议报告，可选把报告作为**内部 Evidence** 关联到指定 AC，回答「这份输入下建议了哪些索引、每条建议有哪些 query 证据」。
+- 两者**共用** `v2/fde/index_advisor.analyze_case` 的确定性规则，不重写规则；新闭环不做 ground truth 评估、不计算 precision/recall/F1、不承诺任何真实效果百分比。
+
+### 10.2 输入 JSON schema（`format_version: 1`）
+
+```json
+{
+  "format_version": 1,
+  "source": "synthetic",
+  "engine": "postgresql",
+  "tables": {
+    "<table>": {
+      "row_estimate": 5000000,
+      "columns": ["..."],
+      "indexes": [{"name": "...", "columns": ["..."], "unique": true}]
+    }
+  },
+  "queries": [
+    {"query_id": "q-001", "sql": "-- synthetic -- SELECT ...", "statement_type": "select",
+     "plan": [{"node_type": "Seq Scan", "table": "orders", "rows": 4200000,
+               "filter_columns": ["status"], "join_columns": ["customer_id"],
+               "order_columns": [], "selectivity": 0.02}]}
+  ]
+}
+```
+
+校验（`load_review_input` / `build_review`，失败抛 `IndexReviewError`）：
+
+- 必须 UTF-8 JSON 对象；`format_version` 必须为整数 `1`；`source` ∈ `synthetic | desensitized_replay | counterfactual`；
+- `tables` 必须是对象（表名非空、`row_estimate` 数字、`columns` 字符串列表、`indexes` 为对象列表）；
+- `queries` 必须是非空 list，最多 `MAX_REVIEW_QUERIES = 1000` 条；`query_id` 非空且不重复；`statement_type` 非空字符串；`sql` 可缺失（按空串）但存在必须是字符串；`plan` 必填且必须是 list（节点字段同 `index_advisor` 校验口径）；
+- 只读取给定路径本身，不跟随 `$ref` 等外部引用，不执行输入中任何 SQL/DDL。
+
+### 10.3 报告字段（`build_review`）
+
+- 顶层：
+  - `review_id = "ir_<sha16>"`（canonical JSON：`sort_keys=True`、`ensure_ascii=False`、紧凑分隔符 的 sha256 前 16 位）；`input_sha256` 为完整 64 位 hex。同输入同 id，改输入 id 变化；
+  - `source`、`evidence_level`：全 `synthetic` → `synthetic_only`；`desensitized_replay` → `contains_desensitized_replay_not_dba_reviewed`；`counterfactual` → `counterfactual_only`（**都不是 L3**）；
+  - 固定非声明：`l3_acceptance=false`、`dba_reviewed=false`、`no_database_connection=true`、`database_connections=0`、`ddl_executed=false`、`sql_executed=false`、`not_a_dba_decision=true`，并带 `non_claims`；
+  - `queries`：每条查询摘要 `{query_id, verdict, recommendation_count, skip_count, skip_reasons}`（只读拒绝另带 `reason`），不含 SQL 原文；
+  - `recommendations`：按 `(table, columns)` 聚合，**首次出现顺序**去重：
+    ```json
+    {"table":"orders","columns":["customer_id","status"],"reason":"seq_scan_large_table",
+     "evidence_query_ids":["q-001","q-003"],"occurrences":2,
+     "evidence":{"rows":4900000,"node_type":"Seq Scan","existing_indexes":["..."]},
+     "draft_only":true,"not_executed":true}
+    ```
+    `evidence_query_ids` 去重保序；`occurrences` 为命中次数；
+    **rows 口径**：主 evidence 取 `evidence.rows` 最大者（`None` 视为最小，并列取先出现者），`existing_indexes`/`node_type` 跟随该主 evidence；
+    **只给列名，不输出任何可执行 DDL 语句**（报告不含 `CREATE INDEX` 等 DDL 文本）；
+  - `skips`：`[{query_id, table, reason}]`；`rejected_readonly`：`[{query_id, reason:"write_or_ddl_refused"}]`；
+  - `query_count`、`recommendation_count`。
+- `load_review_input` / `build_review` 只读输入、不写盘。
+
+### 10.4 运行方法（`scripts/fde_index_review.py review`）
+
+```powershell
+Set-Location 'G:\Agentwork_v2'
+# 1) 只读生成报告（不写任何文件）
+.\.venv\Scripts\python.exe scripts\fde_index_review.py review --input tests\fixtures\fde\index_advisor\synthetic_review_input.json --json
+# 2) 人类可读中文摘要
+.\.venv\Scripts\python.exe scripts\fde_index_review.py review --input tests\fixtures\fde\index_advisor\synthetic_review_input.json
+# 3) 落盘报告并关联内部 Evidence 到 AC（--ac 可重复，默认不存证）
+.\.venv\Scripts\python.exe scripts\fde_index_review.py review --input <input.json> --data-dir <data_dir> --engagement <eid> --ac AC-1 --ac AC-2 --json
+# 单测
+.\.venv\Scripts\python.exe -m pytest tests/unit/test_fde_index_review.py tests/unit/test_fde_index_experiment.py -q -p no:cacheprovider
+```
+
+- 无 `--data-dir`：只读加载 + build 并输出报告，不落盘；
+- 给了 `--data-dir` 必须同时给 `--engagement`（反之亦然；给 `--ac` 也必须有 `--data-dir`），否则用法错误 exit 非 0；
+- `--json` 输出机器可读 JSON（无保存时为报告；有保存时为 `{"save": ..., "report": ...}`）；非 `--json` 输出简短中文摘要（建议数/跳过数/来源/`evidence_level`/是否存证，不打印 SQL）；
+- 坏文件/坏输入/未知 engagement → stderr 简短中文错误、exit 2、无 traceback；`--help` 说明只读/合成/不执行 DDL。
+
+### 10.5 AC Evidence 存证（`save_review`，仅显式调用）
+
+- 报告路径：`<data_dir>/fde/engagements/<eid>/index-reviews/<review_id>.json`（UTF-8 稳定 JSON，temp+replace 原子写；同 `review_id` 幂等覆盖，不覆盖其它 id）；
+- 调用前用 `fde_store.load_engagement` 校验 engagement 存在且合法；不存在/非法 → `IndexReviewError("not_found")`，**不创建目录**；
+- `ac_ids` 为空：只保存报告、**不创建 Evidence**；
+- `ac_ids` 非空：校验均为非空字符串并去重保序后，写入
+  `Evidence(evidence_id="ev_<review_id>", engagement_id=eid, ac_ids=..., kind="index_review", ref="index-reviews/<review_id>.json", sha256=<报告文件字节 sha256>, visibility="internal")`；
+  - **默认且恒为 `visibility=internal`**，不自动对客户可见、不自动发布；
+  - 同 `evidence_id` 已存在且内容一致 → 幂等；内容不一致 → `IndexReviewError("evidence_conflict")`，不改写已有证据；
+  - 不修改 ARD / GoLivePacket / 其它既有证据，不写 Portal 审计；
+- 返回 `{report_path, review_id, input_sha256, report_sha256, evidence_id, saved: true}`（无 AC 时 `evidence_id=""`）。
+
+### 10.6 合成 fixture（`synthetic_review_input.json`，12 条查询）
+
+- 共享 schema 7 张合成表（`syn_orders`、`syn_order_items`、`syn_products`、`syn_audit_log`、`syn_sessions`、`syn_tickets`、`syn_customers`），全部 `source="synthetic"`、SQL 带 `-- synthetic --`；
+- 覆盖：`syn_orders(customer_id,status)` 由 `q-001/q-003/q-005` 聚合（`occurrences=3`，rows 取最大 4900000）；`syn_order_items(order_id,product_id)` 与 `syn_products(category,created_at)`（含 `order_columns`）两条不同表/列建议；`q-006` 已有前缀索引覆盖、`q-007` 小表、`q-008` 低选择性、`q-009` 无谓词列、`q-012` 未知表 skip；`q-010` UPDATE → `rejected_readonly`；`q-011` Index Scan → `no_action`；
+- 报告 `evidence_level=synthetic_only`、`l3_acceptance=false`、`recommendation_count=3`、`query_count=12`。
+
+### 10.7 本闭环限制（重申）
+
+- 仍是**合成/本地文件**输入，无真实数据库连接（`database_connections=0`），未执行任何 SQL/DDL（`ddl_executed=false`、`sql_executed=false`）；
+- 即使输入标 `desensitized_replay`，也只改变 `evidence_level` 文案，**`l3_acceptance`/`dba_reviewed` 恒为 false**，不冒充 L3、不替代 DBA 复核、不承诺真实效果百分比；
+- 建议只含 `(table, columns)` 草案（`draft_only=true`、`not_executed=true`），不生成可执行 DDL；
+- 遗留：真实 L3 回放、DBA 复核、反事实实验、把 Evidence 推送给 Portal/客户均未做且不在本单范围。

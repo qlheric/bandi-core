@@ -1,0 +1,180 @@
+{
+  "format_version": 1,
+  "source": "synthetic",
+  "engine": "postgresql",
+  "tables": {
+    "syn_orders": {
+      "row_estimate": 5000000,
+      "columns": ["id", "customer_id", "status", "created_at"],
+      "indexes": [
+        {"name": "syn_orders_pkey", "columns": ["id"], "unique": true},
+        {"name": "syn_orders_customer_idx", "columns": ["customer_id"]}
+      ]
+    },
+    "syn_order_items": {
+      "row_estimate": 8000000,
+      "columns": ["id", "order_id", "product_id", "quantity"],
+      "indexes": [
+        {"name": "syn_order_items_pkey", "columns": ["id"], "unique": true}
+      ]
+    },
+    "syn_products": {
+      "row_estimate": 2000000,
+      "columns": ["id", "category", "created_at", "active"],
+      "indexes": [
+        {"name": "syn_products_pkey", "columns": ["id"], "unique": true}
+      ]
+    },
+    "syn_audit_log": {
+      "row_estimate": 1500000,
+      "columns": ["id", "actor_id", "action", "created_at"],
+      "indexes": [
+        {"name": "syn_audit_log_pkey", "columns": ["id"], "unique": true},
+        {"name": "syn_audit_log_actor_action_idx", "columns": ["actor_id", "action"]}
+      ]
+    },
+    "syn_sessions": {
+      "row_estimate": 50000,
+      "columns": ["id", "user_id", "last_seen"],
+      "indexes": [
+        {"name": "syn_sessions_pkey", "columns": ["id"], "unique": true}
+      ]
+    },
+    "syn_tickets": {
+      "row_estimate": 3000000,
+      "columns": ["id", "assignee_id", "status", "priority"],
+      "indexes": [
+        {"name": "syn_tickets_pkey", "columns": ["id"], "unique": true}
+      ]
+    },
+    "syn_customers": {
+      "row_estimate": 1000000,
+      "columns": ["id", "email", "tier"],
+      "indexes": [
+        {"name": "syn_customers_pkey", "columns": ["id"], "unique": true}
+      ]
+    }
+  },
+  "queries": [
+    {
+      "query_id": "q-001",
+      "sql": "-- synthetic -- SELECT id FROM syn_orders WHERE customer_id = 1 AND status = 'paid'",
+      "statement_type": "select",
+      "plan": [
+        {"node_type": "Seq Scan", "table": "syn_orders", "rows": 4200000,
+         "filter_columns": ["status"], "join_columns": ["customer_id"],
+         "order_columns": [], "selectivity": 0.02}
+      ]
+    },
+    {
+      "query_id": "q-002",
+      "sql": "-- synthetic -- SELECT id FROM syn_order_items WHERE order_id = 1 AND product_id = 2",
+      "statement_type": "select",
+      "plan": [
+        {"node_type": "Seq Scan", "table": "syn_order_items", "rows": 7000000,
+         "filter_columns": ["product_id"], "join_columns": ["order_id"],
+         "order_columns": [], "selectivity": 0.01}
+      ]
+    },
+    {
+      "query_id": "q-003",
+      "sql": "-- synthetic -- SELECT count(*) FROM syn_orders WHERE customer_id = 2 AND status = 'open'",
+      "statement_type": "select",
+      "plan": [
+        {"node_type": "Seq Scan", "table": "syn_orders", "rows": 3800000,
+         "filter_columns": ["status"], "join_columns": ["customer_id"],
+         "order_columns": [], "selectivity": 0.03}
+      ]
+    },
+    {
+      "query_id": "q-004",
+      "sql": "-- synthetic -- SELECT id FROM syn_products WHERE category = 'books' ORDER BY created_at",
+      "statement_type": "select",
+      "plan": [
+        {"node_type": "Seq Scan", "table": "syn_products", "rows": 1900000,
+         "filter_columns": ["category"], "join_columns": [],
+         "order_columns": ["created_at"], "selectivity": 0.10}
+      ]
+    },
+    {
+      "query_id": "q-005",
+      "sql": "-- synthetic -- SELECT id FROM syn_orders WHERE customer_id = 3 AND status = 'paid' LIMIT 10",
+      "statement_type": "select",
+      "plan": [
+        {"node_type": "Seq Scan", "table": "syn_orders", "rows": 4900000,
+         "filter_columns": ["status"], "join_columns": ["customer_id"],
+         "order_columns": [], "selectivity": 0.01}
+      ]
+    },
+    {
+      "query_id": "q-006",
+      "sql": "-- synthetic -- SELECT actor_id FROM syn_audit_log WHERE actor_id = 7 AND action = 'login'",
+      "statement_type": "select",
+      "plan": [
+        {"node_type": "Seq Scan", "table": "syn_audit_log", "rows": 1200000,
+         "filter_columns": ["action"], "join_columns": ["actor_id"],
+         "order_columns": [], "selectivity": 0.05}
+      ]
+    },
+    {
+      "query_id": "q-007",
+      "sql": "-- synthetic -- SELECT id FROM syn_sessions WHERE user_id = 9",
+      "statement_type": "select",
+      "plan": [
+        {"node_type": "Seq Scan", "table": "syn_sessions", "rows": 48000,
+         "filter_columns": ["user_id"], "join_columns": [],
+         "order_columns": [], "selectivity": 0.05}
+      ]
+    },
+    {
+      "query_id": "q-008",
+      "sql": "-- synthetic -- SELECT id FROM syn_tickets WHERE assignee_id = 4 AND status = 'new'",
+      "statement_type": "select",
+      "plan": [
+        {"node_type": "Seq Scan", "table": "syn_tickets", "rows": 2900000,
+         "filter_columns": ["status"], "join_columns": ["assignee_id"],
+         "order_columns": [], "selectivity": 0.65}
+      ]
+    },
+    {
+      "query_id": "q-009",
+      "sql": "-- synthetic -- SELECT id FROM syn_customers",
+      "statement_type": "select",
+      "plan": [
+        {"node_type": "Seq Scan", "table": "syn_customers", "rows": 1000000,
+         "filter_columns": [], "join_columns": [],
+         "order_columns": [], "selectivity": null}
+      ]
+    },
+    {
+      "query_id": "q-010",
+      "sql": "-- synthetic -- UPDATE syn_orders SET status = 'closed' WHERE id = 1",
+      "statement_type": "update",
+      "plan": [
+        {"node_type": "Seq Scan", "table": "syn_orders", "rows": 4200000,
+         "filter_columns": ["status"], "join_columns": ["customer_id"],
+         "order_columns": [], "selectivity": 0.02}
+      ]
+    },
+    {
+      "query_id": "q-011",
+      "sql": "-- synthetic -- SELECT id FROM syn_orders WHERE id = 1",
+      "statement_type": "select",
+      "plan": [
+        {"node_type": "Index Scan", "table": "syn_orders", "rows": 1,
+         "filter_columns": ["id"], "join_columns": [],
+         "order_columns": [], "selectivity": 0.0001}
+      ]
+    },
+    {
+      "query_id": "q-012",
+      "sql": "-- synthetic -- SELECT id FROM syn_ghost_events WHERE actor_id = 1",
+      "statement_type": "select",
+      "plan": [
+        {"node_type": "Seq Scan", "table": "syn_ghost_events", "rows": 900000,
+         "filter_columns": ["actor_id"], "join_columns": [],
+         "order_columns": [], "selectivity": 0.01}
+      ]
+    }
+  ]
+}
