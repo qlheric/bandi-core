@@ -157,7 +157,8 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 
 - **SMTP 未配置**：前端一律按未配置处理，Go-Live 批准按钮禁用并提示“OTP 通道未配置”；后端在 SMTP 未就绪时返回 `503 smtp_not_configured`（OTP 申请与批准均如此）。
 - **上传扫描器未配置**：上传记录一律标为 `failed`（fail-closed），不可下载（`not_clean`）；未接入扫描器前不要向客户宣称上传可用。
-- **生命周期统一 / 核心 L3 脱敏回放**：仍待后续实现。
+- **生命周期**：客户四步/内部五段已按 D-043 统一为显示投影（由旧 `stage` 映射，`source=legacy_stage_mapping`）；尚未改为由签认事件账推导（D-002/D-039 技术债）。
+- **核心索引顾问**：仅完成自包含合成基准实验（14 条合成用例 + 10 条负例；`evidence_level=synthetic_only`、`l3_acceptance=false`、`dba_reviewed=false`），见 `docs/fde-index-advisor-experiment.md`；真实历史脱敏 L3 回放、DBA ground truth 与反事实验证仍未做、不得冒充。
 
 以上能力尚未启用，遇到对应提示按现状处理，不要绕过或手工放宽。
 
