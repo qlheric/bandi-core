@@ -1477,6 +1477,34 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         """应用状态（挂在 server 实例上 ⇒ 单测可换）。"""
         return getattr(self.server, "app")
 
+    def _is_canonical_target(self, parsed: urllib.parse.SplitResult) -> bool:
+        """TASK-091：请求目标必须是非空、以单个 `/` 开头的 origin-form 路径。
+
+        注意：Python 3.14 的 `BaseHTTPRequestHandler.parse_request` 会把前导 `//`
+        折叠成 `/`（`self.path = '/' + self.path.lstrip('/')`）⇒ 必须从
+        `self.requestline` 取**原始**请求目标判断，不能只看 `self.path`。
+
+        拒绝：相对目标（`api/...`）、`//...`（多斜杠开头）、绝对 URL（scheme/netloc
+        非空）、路径含反斜杠等非规范形式。返回 False 的请求一律 400，不进入任何
+        路由/鉴权/数据读取。
+        """
+        raw_target = self.path
+        requestline = getattr(self, "requestline", "") or ""
+        words = requestline.split()
+        if len(words) >= 2:
+            raw_target = words[1]
+        raw = urllib.parse.urlsplit(raw_target)
+        path = raw.path
+        if not raw_target.startswith("/") or raw_target.startswith("//"):
+            return False
+        if raw.scheme or raw.netloc:
+            return False
+        if not path.startswith("/") or path.startswith("//") or path == "":
+            return False
+        if "\\" in path or "\\" in raw_target:
+            return False
+        return True
+
     def _send(self, status: int, body: bytes, content_type: str, *, cache: bool = False) -> None:
         """发一个响应（**统一带 Content-Length** —— 否则 HTTP/1.1 会挂住）。"""
         self.send_response(status)
@@ -1544,6 +1572,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 的命名
         """分派 GET 请求。"""
         parsed = urllib.parse.urlsplit(self.path)
+        if not self._is_canonical_target(parsed):
+            # TASK-091：非规范目标（无前导 /、// 开头、含反斜杠等）一律先拒绝，
+            # 不进入任何路由/数据（Codex 复审高：`GET api/...` 曾绕过内部读鉴权）。
+            self.close_connection = True
+            self._send_coded_error(400, "bad_request", "非规范请求目标")
+            return
         parts = [part for part in parsed.path.split("/") if part != ""]
 
         try:
@@ -1594,10 +1628,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._serve_logo(parts[2])
                 return
             if parts[:1] == ["api"]:
-                # TASK-083：内部只读 GET 闸（Portal 已分流；静态壳/资源在更前面已返回；
+                # TASK-083/091：内部只读 GET 闸（Portal 已分流；静态壳/资源在更前面已返回；
                 # portal-only 已在上面 404 ⇒ 这里只保护内部 /api/*）。
-                if (self.app.require_read_auth and parsed.path.startswith("/api/")
-                        and not self._check_read_token(parsed.path)):
+                # TASK-091：鉴权不再依赖 raw path `startswith("/api/")`，凡落到这里的 GET
+                # 一律统一走 require_read_auth + token 校验。
+                if self.app.require_read_auth and not self._check_read_token(parsed.path):
                     return
                 self._serve_api(parts[1:], urllib.parse.parse_qs(parsed.query))
                 return
@@ -1636,6 +1671,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         ⇒ 这里**先读 body**（读失败当空字典），后面各路由直接用这个结果。
         """
         parsed = urllib.parse.urlsplit(self.path)
+        if not self._is_canonical_target(parsed):
+            # TASK-091：写请求非规范目标先拒绝：不读 body、不进 portal/内部路由、不认证。
+            self.close_connection = True
+            self._send_coded_error(400, "bad_request", "非规范请求目标")
+            return
         parts = [part for part in parsed.path.split("/") if part != ""]
         if portal_http_mod.is_portal_api(parsed.path):
             portal_http_mod.handle_write(self, method)

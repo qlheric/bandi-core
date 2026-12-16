@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import json
+import socket
 import sys
 import threading
 from pathlib import Path
@@ -28,6 +29,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from v2.console import server as console  # noqa: E402
+from v2.console import tasks as tasks_mod  # noqa: E402
 from v2.fde import models as fde_models  # noqa: E402
 from v2.fde import store as fde_store  # noqa: E402
 from v2.portal import auth, http_api  # noqa: E402
@@ -313,6 +315,108 @@ def test_write_auth_semantics_unchanged(read_auth, data_dir) -> None:
     assert r.status == 200 and r.json == {"ok": True}
     r = call(read_auth, "POST", "/api/tasks", {"title": "t1"}, headers={"X-Console-Token": token})
     assert r.status == 201, r.body.decode("utf-8", errors="replace")
+
+
+# ---------------------------------------------------------------- 3.5 TASK-091 非规范目标
+
+def _raw_call(srv, method: str, target: str, *, headers: dict[str, str] | None = None,
+              body: bytes = b"") -> tuple[int, bytes]:
+    """原始 socket 发请求（不经过 http.client 的路径规范化），读到 EOF。
+
+    服务端对非规范目标会 close_connection=True ⇒ 读到 EOF 即结束。
+    声明 Content-Length=0（空体）⇒ 缓冲区无未读字节，关闭为正常 FIN。
+    """
+    lines = [f"{method} {target} HTTP/1.1", "Host: x",
+             f"Content-Length: {len(body)}", "Connection: close"]
+    lines += [f"{k}: {v}" for k, v in (headers or {}).items()]
+    raw = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + body
+    chunks: list[bytes] = []
+    with socket.create_connection((srv[0], srv[1]), timeout=10) as sock:
+        sock.sendall(raw)
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+    resp = b"".join(chunks)
+    head, _sep, payload = resp.partition(b"\r\n\r\n")
+    assert head.count(b"HTTP/1.") == 1, resp[:200]
+    status = int(head.split(b" ", 2)[1])
+    return status, payload
+
+
+NON_CANONICAL_GETS = (
+    "api/fde/engagements",
+    "api/health",
+    "//api/fde/engagements",
+    "api/fde/engagements/e1",
+)
+
+
+@pytest.mark.parametrize("target", NON_CANONICAL_GETS)
+def test_non_canonical_get_rejected_without_token(read_auth, target) -> None:
+    """TASK-091：无前导 / 或 // 开头的 GET 不得进内部 API、不得读数据（无 token）。"""
+    status, payload = _raw_call(read_auth, "GET", target)
+    assert status in (400, 404, 401), (target, status)
+    assert status != 200, target
+    text = payload.decode("utf-8", errors="replace")
+    assert SECRET_MARK not in text, target
+    assert b'"count": 1' not in payload, target
+
+
+@pytest.mark.parametrize("target", NON_CANONICAL_GETS)
+def test_non_canonical_get_rejected_even_with_valid_token(read_auth, target) -> None:
+    """TASK-091：带正确 token 的非规范目标也一律 400 拒绝，不返回 200 数据。"""
+    token = read_auth[2].get_token()
+    status, payload = _raw_call(read_auth, "GET", target,
+                                headers={"X-Console-Token": token})
+    assert status == 400, (target, status)
+    assert SECRET_MARK not in payload.decode("utf-8", errors="replace"), target
+
+
+def test_canonical_internal_get_behavior_unchanged(read_auth) -> None:
+    """TASK-091 回归：正常 /api/fde/engagements 无 token 401、带 token 200。"""
+    r = call(read_auth, "GET", "/api/fde/engagements")
+    assert r.status == 401 and r.code == "unauthorized"
+    assert SECRET_MARK not in r.body.decode("utf-8", errors="replace")
+    token = read_auth[2].get_token()
+    r = call(read_auth, "GET", "/api/fde/engagements",
+             headers={"X-Console-Token": token})
+    assert r.status == 200 and r.json["count"] == 1
+
+
+@pytest.mark.parametrize("with_token", [False, True])
+def test_non_canonical_write_rejected_and_not_executed(read_auth, data_dir,
+                                                       with_token) -> None:
+    """TASK-091：非规范写目标（POST api/tasks）不读 body、不认证后路由、不写。"""
+    headers = {}
+    if with_token:
+        headers["X-Console-Token"] = read_auth[2].get_token()
+    status, payload = _raw_call(
+        read_auth, "POST", "api/tasks", headers=headers,
+        body=json.dumps({"title": "should-not-exist"}).encode("utf-8"),
+    )
+    assert status in (400, 404), status
+    assert b"unauthorized" not in payload
+    tasks, _errors = tasks_mod.list_tasks(data_dir)
+    assert tasks == []
+    assert not (data_dir / "console" / "audit.jsonl").exists()
+
+
+def test_portal_and_portal_api_unaffected_by_canonical_check(read_auth, data_dir,
+                                                             tmp_path,
+                                                             monkeypatch) -> None:
+    """TASK-091：规范 /portal/ 与 /api/portal/... 行为不变。"""
+    dist = tmp_path / "portal-dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html>portal-index</html>", encoding="utf-8")
+    monkeypatch.setattr(http_api, "PORTAL_DIST", dist)
+    r = call(read_auth, "GET", "/portal/")
+    assert r.status == 200 and b"portal-index" in r.body
+    r = call(read_auth, "GET", "/api/portal/session")
+    assert r.status == 401 and r.code == "unauthenticated"
+    r = call(read_auth, "GET", "/portal")
+    assert r.status == 200
 
 
 # ---------------------------------------------------------------- 4. 前端静态源码守护
