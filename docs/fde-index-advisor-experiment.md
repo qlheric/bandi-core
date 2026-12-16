@@ -1,0 +1,130 @@
+# FDE 索引顾问自包含合成实验（开发阶段，不冒充 L3）
+
+> 任务：TASK-090　日期：2026-12-16
+> 结论口径：`evidence_level=synthetic_only`、`l3_acceptance=false`、`dba_reviewed=false`
+> ——**仅合成基准，不证明真实效果，不替代 DBA 复核、真实 L3 回放或反事实分析**。
+
+## 1. 目的
+
+在没有任何真实慢查询、数据库或外部数据的条件下，为 FDE 索引顾问做一套**可复现、确定性、只读**的开发实验：
+
+- 以导入的合成结构化查询/计划/索引/schema 数据（JSONL）为输入；
+- 用保守的确定性规则给出索引建议（仅 SELECT 只读查询）；
+- 用 ground truth 评估 precision/recall/F1、负例控制与只读拒绝结果；
+- 预留 `desensitized_replay` 来源与 DBA ground truth 字段，以后有真实脱敏数据时可直接切 L3 回放。
+
+## 2. 边界（不做什么）
+
+- **不连任何数据库**、不执行 SQL/DDL、不调用外部命令或网络、不装包；
+- **不是 SQL 解析器**：`sql` 字段仅作证据展示，只扫描首个关键字判断是否明显为写/DDL（INSERT/UPDATE/DELETE/CREATE/DROP/ALTER/TRUNCATE/GRANT/REVOKE）；不解析语法、不执行；
+- 纯标准库：模块只用 `json`/`pathlib`/`typing`，CLI 只用 `argparse`/`json`/`sys`/`pathlib`；
+- 不读 cases 路径之外的任何文件、不写任何文件；
+- 不含真实客户 schema/查询；fixture 全部 `source="synthetic"` 且 SQL 带 `-- synthetic --` 标注。
+
+## 3. Case schema
+
+JSONL 每行一个对象：
+
+```json
+{
+  "case_id": "syn-001",
+  "source": "synthetic",
+  "engine": "postgresql",
+  "sql": "-- synthetic -- SELECT ...",
+  "statement_type": "select",
+  "tables": {
+    "orders": {
+      "row_estimate": 5000000,
+      "columns": ["id", "customer_id", "status", "created_at"],
+      "indexes": [{"name": "orders_pkey", "columns": ["id"], "unique": true}]
+    }
+  },
+  "plan": [
+    {"node_type": "Seq Scan", "table": "orders", "rows": 4200000,
+     "filter_columns": ["status"], "join_columns": ["customer_id"],
+     "order_columns": [], "selectivity": 0.02}
+  ],
+  "ground_truth": {
+    "expected_action": "recommend",
+    "expected_recommendations": [{"table": "orders", "columns": ["customer_id", "status"]}]
+  }
+}
+```
+
+- `source` 允许：`synthetic` | `desensitized_replay` | `counterfactual`；本单 fixture 全 `synthetic`。
+- `statement_type` 小写；仅 `select` 进入建议，其他一律 `rejected_readonly`。
+- 校验宽松但确定性：`case_id` 非空、`source` 合法、`statement_type` 字符串、`tables` 对象、`plan` list、`ground_truth.expected_recommendations` 为 list 等；坏 case → `IndexExperimentError`（CLI 非 0、无 traceback）。重复 `case_id` 拒绝。
+
+## 4. 确定性规则（`analyze_case`）
+
+1. `statement_type != "select"` 或 SQL 首关键字明显为写/DDL → `verdict="rejected_readonly"`、`recommendations=[]`、`reason="write_or_ddl_refused"`，**绝不给写操作任何索引建议**。
+2. 仅处理 `node_type` 规整后为 `"Seq Scan"`（大小写/空白不敏感）且 `table` 在 `tables` 中的节点：
+   - `row_estimate < MIN_TABLE_ROWS`（100,000）→ skip `small_table`；
+   - `selectivity > MAX_SELECTIVITY_FOR_INDEX`（0.30）→ skip `low_selectivity`；
+   - 候选列顺序：`join_columns` → `filter_columns` → `order_columns`，去重、丢弃不在 `schema.columns` 的列（未知列不猜），最多 `MAX_INDEX_COLUMNS`（4）列；为空 → skip `no_predicate_columns`；
+   - 若已有索引满足 `index.columns[:len(candidate)] == candidate`（左侧前缀覆盖）→ skip `covered_by_existing_index`；否则产出 `{"table","columns","reason":"seq_scan_large_table","evidence":{...}}`；
+   - 同表重复候选去重保序（skip `duplicate_candidate`），不同表分别建议；未知表 skip `unknown_table`；缺 `row_estimate` skip `missing_row_estimate`。
+3. 返回：`{case_id, source, readonly_guard, verdict: recommended|no_action|rejected_readonly, recommendations, skips, (reason)}`。
+
+## 5. 评估口径（`evaluate_cases` / `evaluate_jsonl`）
+
+- 索引匹配键 `(table, tuple(columns))`，**列顺序敏感**，逐 case 与汇总计算 TP/FP/FN、precision/recall/F1、accuracy（预测 verdict 与 `expected_action` 匹配）。
+- **除零口径**：分母为 0 的比率记 `None`（不记 0/1）；空 cases → 全零计数、比率为 `None`、`evidence_level="empty"`，不崩溃。
+- `negative_controls`：统计 `expected_action` 为 `no_action` 或 `reject_readonly` 的 case，要求 verdict 匹配且无 FP/无建议；返回 `{total, passed, all_passed, failed_case_ids}`。
+- `evidence_level`：全 `synthetic` → `synthetic_only`；含 `desensitized_replay` → `mixed_desensitized_replay`；全 `counterfactual` → `counterfactual_only`；**无论哪种都不自动宣称 L3**。
+- 固定输出：`l3_acceptance=False`、`dba_reviewed=False`、`non_claims=["synthetic benchmark only; not historical L3 replay or DBA ground truth"]`。
+- 确定性：同一 cases 两次评估结果逐字节一致；输出 JSON `sort_keys=True`。
+
+## 6. 合成 fixture 覆盖
+
+`tests/fixtures/fde/index_advisor/synthetic_cases.jsonl`（14 条，`syn-001`～`syn-014`，全 `synthetic`）：
+
+| 类别 | case | 期望 |
+|---|---|---|
+| 正向：大表 Seq Scan + join/filter | syn-001 | 建议 `orders(customer_id,status)` |
+| 正向：两表各 Seq Scan | syn-002 | 两表各一条建议 |
+| 正向：filter + order 列 | syn-003 | 建议 `products(category,created_at)` |
+| 正向：已有无关索引仍建议 | syn-014 | 建议 `customers(status,created_at)`（未知列丢弃） |
+| 负例：小表 | syn-004 | no_action（`small_table`） |
+| 负例：低选择性 0.6 | syn-005 | no_action（`low_selectivity`） |
+| 负例：已有更长前缀覆盖索引 | syn-006 | no_action（`covered_by_existing_index`） |
+| 负例：已有相同覆盖索引 | syn-007 | no_action（`covered_by_existing_index`） |
+| 负例：无谓词/连接列 | syn-008 | no_action（`no_predicate_columns`） |
+| 负例：UPDATE | syn-009 | rejected_readonly |
+| 负例：CREATE INDEX | syn-010 | rejected_readonly |
+| 负例：空 plan | syn-011 | no_action |
+| 负例：未知表 | syn-012 | no_action（`unknown_table`） |
+| 负例：无 schema 列 | syn-013 | no_action（不猜） |
+
+合成集上预期指标 100%（precision=recall=F1=1.0、negative_controls 10/10 通过）——这是作者按规则写成的对照基准，**仅验证实现与规则一致，不代表真实场景效果**。
+
+## 7. 如何运行
+
+```powershell
+Set-Location 'G:\Agentwork_v2'
+# 合成实验（JSON 输出）
+.\.venv\Scripts\python.exe scripts\fde_index_experiment.py run --cases tests\fixtures\fde\index_advisor\synthetic_cases.jsonl --json
+# 人类可读摘要
+.\.venv\Scripts\python.exe scripts\fde_index_experiment.py run --cases tests\fixtures\fde\index_advisor\synthetic_cases.jsonl
+# 负例未全过则 exit 1
+.\.venv\Scripts\python.exe scripts\fde_index_experiment.py run --cases tests\fixtures\fde\index_advisor\synthetic_cases.jsonl --strict-negative-controls
+# 单 case 分析
+.\.venv\Scripts\python.exe scripts\fde_index_experiment.py analyze --case <one_case.json> --json
+# 单测
+.\.venv\Scripts\python.exe -m pytest tests/unit/test_fde_index_experiment.py -q -p no:cacheprovider
+```
+
+## 8. 未来如何切到 `desensitized_replay`（L3 前置条件）
+
+本单据不伪造、不声称已跑 L3。以后具备以下条件才谈真实百分比：
+
+1. 有权限使用的**脱敏**真实慢查询/执行计划数据，按第 3 节 schema 落成 JSONL，`source="desensitized_replay"`；
+2. 由 DBA 标注 `ground_truth`（`dba_reviewed` 才有依据置真）；
+3. 人工复核建议与拒绝结果，跑负例对照；
+4. 先有 baseline 对比，再报 precision/recall/F1；`evidence_level` 自动变为 `mixed_desensitized_replay`，仍不自动等同 L3 通过。
+
+## 9. 当前结论
+
+- 仅 `synthetic_only` 合成基准通过；`l3_acceptance=false`；非真实 DBA 结论。
+- 遗留：真实脱敏数据 L3 回放、DBA 复核、反事实实验均未做。
+- 回滚：删除新增 5 文件（`v2/fde/index_advisor.py`、`scripts/fde_index_experiment.py`、fixture、单测、本文档）与回执即可，不影响生产与旧数据。
