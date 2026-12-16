@@ -6,11 +6,11 @@
 | 日期 | 2026-12-16 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-16 脑验收：读认证+portal-only 73 passed；server 142 passed） |
 | **_Boundary:**（只许动） | `v2/console/server.py`、`tests/unit/test_console_read_auth.py`、`.handoff/outbox/RESULT-091.md` |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`；允许 `.venv/Scripts/python.exe` 一次内联脚本做唯一命中精确替换并核对 diff；不得 commit/push、不得联网、不得改 settings、不得调其它 agent |
 | **_Depends:_**（依赖） | 当前 HEAD `63af545`；Codex 只读复审 B 记录 `.handoff/outbox/REVIEW-CODEX-B-20261216.md` |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 0ac403d |
 
 ## 1. 目标
 
