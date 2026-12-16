@@ -507,6 +507,7 @@ _CR_STATUS = {
     "forbidden": 403, "self_approval_forbidden": 403,
     "not_found": 404,
     "already_decided": 409, "invalid_state": 409, "wrong_step": 409, "same_email": 409,
+    "standard_not_preauthorized": 409,
     "invalid": 400, "decision_invalid": 400, "risk_tier_invalid": 400,
     "corrupt": 500,
 }

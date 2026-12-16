@@ -345,6 +345,16 @@ def publish_release(
     """
     with store.LOCK:
         payload = build_snapshot_payload(data_dir, engagement_id)
+        # TASK-087：紧急变更复盘逾期闸——有逾期未复盘者拒绝发布（不写快照/不更新指针）
+        from . import change_requests as portal_change_requests   # 函数内 import 避免循环依赖
+        post_review = portal_change_requests.emergency_post_review_state(
+            data_dir, engagement_id, now=now)
+        overdue_ids = list(post_review.get("overdue") or [])
+        if overdue_ids:
+            raise SnapshotError(
+                "emergency_post_review_overdue",
+                f"存在逾期未复盘的紧急变更：{', '.join(overdue_ids)}；登记复盘后方可发布下一版本",
+            )
         sha = _sha(payload)
         snap = _store_snapshot(snapshots_dir(data_dir, engagement_id) / f"{sha}.json", sha, payload, now)
         try:

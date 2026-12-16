@@ -238,11 +238,21 @@ def test_assess_default_actor_email(srv, data_dir) -> None:
 
 
 def test_assess_standard_preauthorized(srv, data_dir) -> None:
+    """TASK-087：standard 必须带预授权目录引用；本单内部路由尚未传 catalog_ref/version
+    → fail-closed（400 standard_not_preauthorized，不落盘）；终态后 Lead 首签仍 409 already_decided。"""
     cr_id, _ = _submit(srv, data_dir)
     r = call(srv, "POST", _cr_path(cr_id, "assess"),
              {"risk_tier": "standard", "impact_analysis": "标准变更"}, headers=_tok(srv))
+    assert r.status == 400 and r.code == "standard_not_preauthorized"
+    assert _status(data_dir, cr_id) == "requested"
+    assert change_requests.load_change_request(data_dir, "e1", cr_id).approvals == ()
+    # 走 normal 整链到达终态，验证终态后 Lead 首签 ⇒ 409 already_decided
+    r = call(srv, "POST", _cr_path(cr_id, "assess"),
+             {"risk_tier": "normal", "impact_analysis": "普通变更"}, headers=_tok(srv))
+    assert r.status == 200
+    app_sess = _login(srv, data_dir, email=APP_EMAIL, role=APPROVER)
+    r = _decide(srv, app_sess, cr_id, {"decision": "approved"})
     assert r.status == 200 and r.json["change_request"]["status"] == "approved"
-    # 终态后 Lead 首签 ⇒ 409 already_decided
     r = call(srv, "POST", _cr_path(cr_id, "emergency-lead"), {}, headers=_tok(srv))
     assert r.status == 409 and r.code == "already_decided"
 

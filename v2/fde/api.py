@@ -91,6 +91,8 @@ def _next_action(
         return "发布客户版本"
     if not readiness.get("ac_ready") or readiness.get("go_live_state") != "approved":
         return "等待客户验收签字"
+    if readiness.get("emergency_overdue"):
+        return "补紧急变更复盘（逾期）"
     if readiness.get("ready"):
         return "进入运营复查"
     return "等待客户验收签字"   # 兜底：理论不可达（ready ⇔ ac_ready ∧ approved）

@@ -29,16 +29,17 @@
 
 from __future__ import annotations
 
+import json
 import secrets
-from dataclasses import asdict, dataclass, fields, replace
-from datetime import datetime
+from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Sequence
 
 from v2.fde import store as fde_store
 
 from . import store
-from .auth import _iso, _now, append_audit
+from .auth import _iso, _now, _parse, append_audit
 from .models import PortalError
 
 # ---------------------------------------------------------------- 常量
@@ -54,6 +55,11 @@ APPROVER_ROLE = "client_approver"
 HIGH_STEPS: tuple[str, ...] = ("business", "risk")          # high：串行顺序
 EMERGENCY_STEPS: tuple[str, ...] = ("fde_lead", "client")   # emergency：串行顺序
 OBJECT_TYPE = "change_request"
+#: TASK-087：紧急变更 24h 复盘期限与可登记复盘的角色
+POST_REVIEW_ROLES: tuple[str, ...] = ("fde", "fde_lead")
+POST_REVIEW_HOURS = 24
+#: 标准预授权目录固定位置：<data_dir>/fde/portal/standard-catalog.json
+STANDARD_CATALOG_RELPATH: tuple[str, ...] = ("fde", "portal", "standard-catalog.json")
 
 
 class ChangeRequestError(PortalError):
@@ -78,11 +84,17 @@ class ChangeRequest:
     created_at: str = ""
     updated_at: str = ""
     approvals: tuple[dict, ...] = ()
+    # TASK-087：旧 JSON 缺这些键时按默认空读入（向后兼容）
+    catalog_ref: str = ""
+    catalog_version: str = ""
+    post_review_due_at: str = ""
+    post_review: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["affected_ac_ids"] = list(self.affected_ac_ids)
         data["approvals"] = [dict(a) for a in self.approvals]
+        data["post_review"] = dict(self.post_review)
         return data
 
     @classmethod
@@ -91,6 +103,12 @@ class ChangeRequest:
         picked = {k: v for k, v in data.items() if k in names}   # 忽略多余键（向前兼容）
         picked["affected_ac_ids"] = tuple(str(x) for x in picked.get("affected_ac_ids") or ())
         picked["approvals"] = tuple(dict(a) for a in picked.get("approvals") or () if isinstance(a, dict))
+        for key in ("catalog_ref", "catalog_version", "post_review_due_at"):
+            if key in picked:
+                picked[key] = "" if picked[key] is None else str(picked[key])
+        if "post_review" in picked:
+            pr = picked["post_review"]
+            picked["post_review"] = dict(pr) if isinstance(pr, dict) else {}
         return cls(**picked)
 
 
@@ -122,6 +140,57 @@ def _new_cr_id() -> str:
 
 def _path(data_dir: Path, engagement_id: str, cr_id: str) -> Path:
     return change_requests_dir(data_dir, engagement_id) / f"{cr_id}.json"
+
+
+# ---------------------------------------------------------------- 标准预授权目录（TASK-087）
+
+def standard_catalog_path(data_dir: Path) -> Path:
+    """标准预授权目录文件：<data_dir>/fde/portal/standard-catalog.json。"""
+    return Path(data_dir).joinpath(*STANDARD_CATALOG_RELPATH)
+
+
+def load_standard_catalog(data_dir: Path) -> dict[str, Any] | None:
+    """只读加载标准预授权目录；文件不存在 → None；存在但结构非法 → corrupt（fail-closed）。
+
+    schema：{"version": 非空字符串, "entries": [{"id": 非空字符串, "title": 非空字符串,
+    "enabled": bool（缺省 true）}]}；未知字段忽略；空 entries 合法（表示没有预授权条目）。
+    纯只读：绝不创建目录/文件。"""
+    path = standard_catalog_path(data_dir)
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise ChangeRequestError("corrupt", "标准预授权目录不是普通文件")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ChangeRequestError("corrupt", "标准预授权目录损坏") from exc
+    if not isinstance(raw, dict):
+        raise ChangeRequestError("corrupt", "标准预授权目录必须是 JSON 对象")
+    version = raw.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise ChangeRequestError("corrupt", "标准预授权目录 version 必须是非空字符串")
+    entries_raw = raw.get("entries")
+    if not isinstance(entries_raw, list):
+        raise ChangeRequestError("corrupt", "标准预授权目录 entries 必须是数组")
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in entries_raw:
+        if not isinstance(item, dict):
+            raise ChangeRequestError("corrupt", "标准预授权目录条目必须是对象")
+        entry_id, title = item.get("id"), item.get("title")
+        if not isinstance(entry_id, str) or not entry_id.strip():
+            raise ChangeRequestError("corrupt", "标准预授权目录条目的 id 必须是非空字符串")
+        if not isinstance(title, str) or not title.strip():
+            raise ChangeRequestError("corrupt", "标准预授权目录条目的 title 必须是非空字符串")
+        enabled = item.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ChangeRequestError("corrupt", "标准预授权目录条目的 enabled 必须是布尔值")
+        clean_id = entry_id.strip()
+        if clean_id in seen:
+            raise ChangeRequestError("corrupt", f"标准预授权目录 id 重复：{clean_id}")
+        seen.add(clean_id)
+        entries.append({"id": clean_id, "title": title.strip(), "enabled": enabled})
+    return {"version": version.strip(), "entries": entries}
 
 
 def _save(data_dir: Path, cr: ChangeRequest) -> None:
@@ -252,9 +321,15 @@ def assess_change_request(
     actor_role: str,
     risk_tier: str,
     impact_analysis: str,
+    catalog_ref: str = "",
+    catalog_version: str = "",
     now: datetime | None = None,
 ) -> ChangeRequest:
-    """FDE 影响评估：standard 直接预授权 approved；其它分档进入 pending_approval。"""
+    """FDE 影响评估：standard 必须命中版本化预授权目录才 approved；其它分档进入 pending_approval。
+
+    TASK-087：standard 需非空 catalog_ref + catalog_version 且匹配目录中已启用条目，否则
+    standard_not_preauthorized（不写盘/不审计/不改状态）；目录损坏 → corrupt。
+    其它分档忽略目录参数。"""
     ts = _now(now)
     if actor_role != ASSESSOR_ROLE:
         raise ChangeRequestError("forbidden", "只有 fde 可以评估 CR")
@@ -271,10 +346,28 @@ def assess_change_request(
             raise ChangeRequestError("invalid_state", f"仅 requested 可评估，当前 {cr.status}")
         stamp = _iso(ts)
         if risk_tier == "standard":
+            ref = catalog_ref.strip() if isinstance(catalog_ref, str) else ""
+            ver = catalog_version.strip() if isinstance(catalog_version, str) else ""
+            if not ref or not ver:
+                raise ChangeRequestError("standard_not_preauthorized",
+                                         "standard 档必须提供 catalog_ref 与 catalog_version")
+            catalog = load_standard_catalog(data_dir)   # 损坏 → corrupt 上抛（fail-closed）
+            if catalog is None:
+                raise ChangeRequestError("standard_not_preauthorized",
+                                         "标准预授权目录不存在，standard 档不可预授权")
+            if catalog["version"] != ver:
+                raise ChangeRequestError("standard_not_preauthorized",
+                                         "catalog_version 与标准预授权目录版本不符")
+            if not any(e["id"] == ref and e.get("enabled") is not False
+                       for e in catalog["entries"]):
+                raise ChangeRequestError("standard_not_preauthorized",
+                                         f"catalog_ref 未命中已启用的预授权条目：{ref}")
             entry = {"step": "preauthorized", "email": email, "role": ASSESSOR_ROLE,
-                     "approval_role": "", "decision": "approved", "comment": "", "at": stamp}
+                     "approval_role": "", "decision": "approved", "comment": "", "at": stamp,
+                     "catalog_ref": ref, "catalog_version": ver}
             cr = replace(cr, status="approved", risk_tier=risk_tier, impact_analysis=impact,
-                         assessed_by=email, updated_at=stamp, approvals=cr.approvals + (entry,))
+                         assessed_by=email, updated_at=stamp, catalog_ref=ref,
+                         catalog_version=ver, approvals=cr.approvals + (entry,))
             action = "change_request_preapproved"
         else:
             cr = replace(cr, status="pending_approval", risk_tier=risk_tier, impact_analysis=impact,
@@ -364,7 +457,12 @@ def decide_change_request(
             new_status = "approved"
         else:
             new_status = "pending_approval"
-        cr = replace(cr, status=new_status, updated_at=stamp, approvals=cr.approvals + (entry,))
+        updates: dict[str, Any] = {"status": new_status, "updated_at": stamp,
+                                   "approvals": cr.approvals + (entry,)}
+        # TASK-087：紧急 CR 最终批准（客户票完成）时记录放行时间 + 24h 复盘期限；已有 due 不改写
+        if new_status == "approved" and cr.risk_tier == "emergency" and not cr.post_review_due_at:
+            updates["post_review_due_at"] = _iso(ts + timedelta(hours=POST_REVIEW_HOURS))
+        cr = replace(cr, **updates)
         _save(data_dir, cr)
         _audit(data_dir, action="change_request_decision", cr=cr, actor_email=email,
                actor_role=actor_role, result=decision,
@@ -374,6 +472,117 @@ def decide_change_request(
     return cr
 
 
+# ---------------------------------------------------------------- 紧急变更 24h 复盘（TASK-087）
+
+def _post_review_complete(post_review: Any) -> bool:
+    """post_review 是否四个字段齐全（summary / evidence_refs / reviewed_by / reviewed_at）。"""
+    if not isinstance(post_review, dict):
+        return False
+    summary = post_review.get("summary")
+    refs = post_review.get("evidence_refs")
+    reviewed_by = post_review.get("reviewed_by")
+    reviewed_at = post_review.get("reviewed_at")
+    refs_ok = isinstance(refs, (list, tuple)) and any(
+        isinstance(x, str) and x.strip() for x in refs)
+    return (isinstance(summary, str) and bool(summary.strip())
+            and refs_ok
+            and isinstance(reviewed_by, str) and bool(reviewed_by.strip())
+            and isinstance(reviewed_at, str) and bool(reviewed_at.strip()))
+
+
+def _due_overdue(due_at: str, ts: datetime) -> bool:
+    """当 now 是否已到/超过复盘期限；期限不可解析时按已逾期 fail-closed。"""
+    try:
+        due = _parse(str(due_at))
+    except (TypeError, ValueError):
+        return True
+    return ts >= due
+
+
+def record_post_review(
+    data_dir: Path,
+    *,
+    engagement_id: str,
+    cr_id: str,
+    actor_email: str,
+    actor_role: str,
+    summary: str,
+    evidence_refs: Sequence[str] | str,
+    now: datetime | None = None,
+) -> ChangeRequest:
+    """登记已批准紧急 CR 的 24h 复盘结论（只允许 fde / fde_lead；不可重复覆盖）。
+
+    evidence_refs 只存标识/描述，不存文件内容；单个字符串按一条引用处理，不拆字符。
+    只写 post_review（与 updated_at），不改 post_review_due_at / approvals / status。"""
+    ts = _now(now)
+    if actor_role not in POST_REVIEW_ROLES:
+        raise ChangeRequestError("forbidden", f"只有 {POST_REVIEW_ROLES} 可以登记紧急变更复盘")
+    email = _clean_email(actor_email)
+    summary_s = str(summary or "").strip()
+    if not summary_s:
+        raise ChangeRequestError("invalid", "summary 不能为空")
+    if isinstance(evidence_refs, str):
+        evidence_refs = [evidence_refs]
+    elif not isinstance(evidence_refs, (list, tuple)):
+        raise ChangeRequestError("invalid", "evidence_refs 必须是字符串序列")
+    refs: list[str] = []
+    for item in evidence_refs:
+        if not isinstance(item, str):
+            raise ChangeRequestError("invalid", "evidence_refs 必须全部是字符串")
+        ref_s = item.strip()
+        if ref_s and ref_s not in refs:   # 去空、去重保序
+            refs.append(ref_s)
+    if not refs:
+        raise ChangeRequestError("invalid", "evidence_refs 至少需要一条非空引用")
+
+    with store.LOCK:
+        cr = load_change_request(data_dir, engagement_id, cr_id)
+        if cr.risk_tier != "emergency" or cr.status != "approved" or not cr.post_review_due_at:
+            raise ChangeRequestError(
+                "invalid_state", "仅已批准且带复盘期限的 emergency CR 可登记复盘")
+        if cr.post_review:
+            raise ChangeRequestError("invalid_state", "该紧急 CR 已登记过复盘，不可重复覆盖")
+        stamp = _iso(ts)
+        post_review = {"summary": summary_s, "evidence_refs": list(refs),
+                       "reviewed_by": email, "reviewed_at": stamp}
+        cr = replace(cr, post_review=post_review, updated_at=stamp)
+        _save(data_dir, cr)
+        _audit(data_dir, action="emergency_post_review_recorded", cr=cr, actor_email=email,
+               actor_role=actor_role, result="ok",
+               detail={"evidence_ref_count": len(refs),
+                       "post_review_due_at": cr.post_review_due_at,
+                       "overdue": _due_overdue(cr.post_review_due_at, ts)},
+               ts=ts)
+    return cr
+
+
+def emergency_post_review_state(
+    data_dir: Path,
+    engagement_id: str,
+    *,
+    now: datetime | None = None,
+) -> dict[str, list[str]]:
+    """只读统计该 engagement 的紧急 CR 复盘状态：pending / overdue / completed（按 cr_id 排序）。
+
+    仅统计 risk_tier==emergency 且 status==approved 且 post_review_due_at 非空者；
+    旧已批准 emergency 无 due 忽略（不追溯）；completed 优先于期限判断。"""
+    ts = _now(now)
+    pending: list[str] = []
+    overdue: list[str] = []
+    completed: list[str] = []
+    for cr in list_change_requests(data_dir, engagement_id):
+        if cr.risk_tier != "emergency" or cr.status != "approved" or not cr.post_review_due_at:
+            continue
+        if _post_review_complete(cr.post_review):
+            completed.append(cr.cr_id)
+        elif _due_overdue(cr.post_review_due_at, ts):
+            overdue.append(cr.cr_id)
+        else:
+            pending.append(cr.cr_id)
+    return {"pending": sorted(pending), "overdue": sorted(overdue),
+            "completed": sorted(completed)}
+
+
 __all__ = [
     "STATUSES",
     "RISK_TIERS",
@@ -381,9 +590,13 @@ __all__ = [
     "ChangeRequestError",
     "ChangeRequest",
     "change_requests_dir",
+    "standard_catalog_path",
+    "load_standard_catalog",
     "submit_change_request",
     "assess_change_request",
     "decide_change_request",
+    "record_post_review",
+    "emergency_post_review_state",
     "load_change_request",
     "list_change_requests",
 ]

@@ -28,6 +28,8 @@ BIZ = "biz@client.com"
 RISK = "risk@client.com"
 FDE = "fde@vendor.com"
 LEAD = "lead@vendor.com"
+CATALOG_VERSION = "2026.1"
+CATALOG_REF = "std-export"
 
 
 # ---------------------------------------------------------------- 夹具（TASK-085：创建型入口需 Engagement 已存在）
@@ -36,6 +38,17 @@ LEAD = "lead@vendor.com"
 def _seed_engagement(tmp_path: Path) -> None:
     fde_store.save_engagement(tmp_path, fde_models.Engagement(
         tenant_id="t1", engagement_id=EID, customer="客户A", title="试点", stage="prove"))
+
+
+@pytest.fixture(autouse=True)
+def _seed_standard_catalog(tmp_path: Path) -> None:
+    """TASK-087：standard 预授权需要合法目录 + catalog_ref/version。"""
+    path = tmp_path / "fde" / "portal" / "standard-catalog.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "version": CATALOG_VERSION,
+        "entries": [{"id": CATALOG_REF, "title": "标准导出变更", "enabled": True}],
+    }, ensure_ascii=False), encoding="utf-8")
 
 
 # ---------------------------------------------------------------- 工具
@@ -131,9 +144,13 @@ def test_cr_ids_unique(tmp_path):
 
 def test_assess_standard_preapproves(tmp_path):
     cr = _submit(tmp_path)
-    cr = _assess(tmp_path, cr.cr_id, "standard")
+    cr = _assess(tmp_path, cr.cr_id, "standard",
+                 catalog_ref=CATALOG_REF, catalog_version=CATALOG_VERSION)
     assert cr.status == "approved"
     assert cr.risk_tier == "standard"
+    assert cr.catalog_ref == CATALOG_REF and cr.catalog_version == CATALOG_VERSION
+    assert cr.approvals[0]["catalog_ref"] == CATALOG_REF
+    assert cr.approvals[0]["catalog_version"] == CATALOG_VERSION
     assert cr.assessed_by == FDE
     assert cr.impact_analysis == "影响 AC-1，+2 人日"
     assert len(cr.approvals) == 1
@@ -237,7 +254,8 @@ def test_decide_requires_pending(tmp_path):
 
 def test_decide_after_standard_preapproval_already_decided(tmp_path):
     cr = _submit(tmp_path)
-    _assess(tmp_path, cr.cr_id, "standard")
+    _assess(tmp_path, cr.cr_id, "standard",
+            catalog_ref=CATALOG_REF, catalog_version=CATALOG_VERSION)
     with pytest.raises(ChangeRequestError) as ei:
         _decide(tmp_path, cr.cr_id, BIZ)
     assert _code(ei) == "already_decided"

@@ -29,7 +29,9 @@ FAKE_CODE = "246810"   # 测试假码（monkeypatch 注入），非真实 OTP
 
 READINESS_KEYS = {
     "published", "snapshot_sha256", "ac_total", "ac_approved", "ac_rejected", "ac_pending",
-    "ac_outdated", "ac_ready", "go_live_state", "client_approved", "ready",
+    "ac_outdated", "ac_ready", "go_live_state", "client_approved",
+    "emergency_post_review_pending", "emergency_post_review_overdue", "emergency_overdue",
+    "ready",
 }
 
 
@@ -112,6 +114,9 @@ def test_unpublished_is_safe_empty_state(data_dir: Path) -> None:
     assert r["go_live_state"] == "unpublished"
     assert r["ac_total"] == 0
     assert r["ac_ready"] is False and r["client_approved"] is False and r["ready"] is False
+    assert r["emergency_post_review_pending"] == []
+    assert r["emergency_post_review_overdue"] == []
+    assert r["emergency_overdue"] is False
 
 
 def test_progressive_flow_and_no_self_invalidation(data_dir: Path) -> None:
