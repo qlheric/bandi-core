@@ -146,3 +146,82 @@
 2. 写迁移脚本前先加检查点锚定（外部保存最新 `last_hash` + `last_sequence`），弥补整文件回滚盲区。
 3. 切换读路径时，先让 Portal/API 同时输出 `event_log` 与 `legacy_stage_mapping` 两份投影做对照，
    验收一致后再下线旧 `stage` 字段的写路径。
+
+## 9. 只读对账 / 迁移预检（TASK-095）
+
+> 文件：`v2/fde/event_reconcile.py` · CLI：`scripts/fde_event_reconcile.py` ·
+> 测试：`tests/unit/test_fde_event_reconcile.py` · 状态：只读，不改旧数据
+
+### 9.1 用途
+
+在 Portal 写入事件账之前，把某个 Engagement 的**旧域对象**（`Engagement.stage` 与
+`evidence/*.json`）与**事件账投影**（`events.project_events`）做一次只读比较，
+输出稳定 JSON 报告，供后续迁移 / 接 Portal 写入前人工确认：
+
+- 事件账是否存在（`event_log_present` / `event_count`）；
+- 旧 stage 经 `lifecycle_for(stage)` 映射的 `legacy_phase` 与事件投影 `event_phase` 是否一致；
+- 旧 Evidence 与事件投影证据的 `only_in_legacy` / `only_in_events` / `field_mismatches`；
+- 损坏的旧 Evidence 文件（不崩、列入 `legacy_errors`）。
+
+**本模块/CLI 绝不写入、迁移、修复任何文件**：不创建 `events.jsonl` / `events.lock` /
+报告文件，不改旧 Evidence / Engagement / 事件账；报告只返回 / 打印到 stdout。
+
+### 9.2 行为与比较规则
+
+- **无事件账**（`events.jsonl` 不存在）：`event_log_present=false`、`event_count=0`、
+  `event_phase=null`、`phase_comparable=false`、`phase_mismatch=null`；
+  **不调用 `events.load_events`**（避免创建 `events.lock`）。
+- **有事件账**：`events.load_events` 完整校验（0 字节 / 损坏 / 篡改抛 `EventLogError`，
+  **原样上抛**、不吞、不 fallback）；`event_projection = events.project_events(eid, events)`；
+  `phase_comparable=true`、`phase_mismatch = (legacy_phase != event_phase)`。
+- **阶段**：`legacy_phase = lifecycle_for(engagement.stage)["internal_phase"]["key"]`；
+  `event_phase = event_projection["internal_phase"]["key"]`。
+- **证据**：旧 Evidence 归一化为 `{"ac_ids", "kind", "ref", "sha256", "visibility", "valid",
+  "invalidated_by"}`（旧数据缺 `visibility` 默认 `internal`；`valid = not bool(invalidated_by)`）。
+  共有 evidence_id 比较 `ac_ids`（按 list 顺序）、`kind`、`ref`、`sha256`、`visibility`、`valid`、
+  `invalidated_by`（比较两边原始字符串：两边都空一致；都失效且作废人相同一致）；
+  差异字段名按字母排序进 `field_mismatches[evidence_id]`，无差异不出现。
+- **旧 Evidence 坏文件**（不抛、不崩，收集到 `legacy_errors`，每项 `{"file": <文件名>, "error": <类别>}`）：
+  `bad_json`（坏 JSON / 非 UTF-8 / 重复键）、`not_object`、`invalid_evidence`（缺字段 / 未知字段 /
+  字段非法 / 空 ac_ids）、`engagement_mismatch`（`engagement_id` 不等于目标）、
+  `filename_mismatch`（文件名 ≠ `<evidence_id>.json`）、`io_error`；
+  重复 evidence_id（防御性分支）按文件名排序先到者保留、后者 → `duplicate_id`。
+- **status / clean / migration_required**：
+  - 无事件日志 → `no_event_log`、`clean=false`、`migration_required=true`
+    （即使无旧证据、旧 stage 为 draft 也固定如此——仍建议迁移）；
+  - 有日志且无 `legacy_errors`、无 `phase_mismatch`、无 `only_in_*`、无 `field_mismatches`
+    → `consistent`、`clean=true`、`migration_required=false`；
+  - 其余 → `mismatch`、`clean=false`、`migration_required=true`。
+- 报告顶层字段固定为：`engagement_id`、`event_log_present`、`event_count`、`legacy_stage`、
+  `legacy_phase`、`event_phase`、`phase_comparable`、`phase_mismatch`、`legacy_evidence_count`、
+  `event_evidence_count`、`only_in_legacy`、`only_in_events`、`field_mismatches`、`legacy_errors`、
+  `status`、`clean`、`migration_required`、`summary`（`only_in_legacy` / `only_in_events` /
+  `field_mismatches` / `legacy_errors` 计数）。重复调用同输入结果一致，JSON 可序列化。
+
+### 9.3 CLI 用法
+
+```powershell
+# 中文短摘要（默认 <repo>/var）
+.venv/Scripts/python.exe scripts/fde_event_reconcile.py --engagement e1
+
+# 机器可解析 JSON
+.venv/Scripts/python.exe scripts/fde_event_reconcile.py --data-dir var --engagement e1 --json
+
+# 预检门禁：clean=false（no_event_log 或 mismatch）时退出码 1
+.venv/Scripts/python.exe scripts/fde_event_reconcile.py --data-dir var --engagement e1 --strict
+```
+
+- 参数：`--data-dir <dir>`（默认 `<repo>/var`）、`--engagement <eid>`（必填）、`--json`、`--strict`、`--help`。
+- 退出码：正常 0；`--strict` 且 `clean=false` → 1；输入非法 / Engagement 不存在 / 事件账损坏 →
+  stderr 简短（含错误码 `not_found` / `corrupt_log` 等）、exit 2、无 traceback。
+- 摘要只打印状态/阶段/计数，不打印证据正文或敏感内容；不联网、不连数据库、不写任何文件。
+
+### 9.4 只读边界与后续关系
+
+- 只读：无事件账时不创建 `events.jsonl` / `events.lock`；有事件账时也不改 `events.jsonl` /
+  `events.lock` 字节；不调用任何 save/write；不迁移、不修复旧 Evidence / Engagement / 事件账；
+  不改 `events.py` / `store.py` / `models.py` / API / Portal / 前端。
+- 后续迁移或 Portal 写入应以本报告为输入：报告 `consistent` 且 `clean=true` 才可认为旧数据与
+  事件账已对齐；`no_event_log` 表示尚需迁移基线事件；`mismatch` 需人工确认 `phase_mismatch` /
+  `only_in_*` / `field_mismatches` / `legacy_errors` 后再决定迁移策略。
+- 本报告不是迁移本身，也不写检查点锚定；迁移仍按 §8 的步骤另行设计。
