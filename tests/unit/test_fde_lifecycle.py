@@ -3,6 +3,7 @@
 覆盖：
 - v2/fde/lifecycle.py 唯一映射源：7 个旧 stage 确定性映射、常量顺序/label/short、副本隔离、
   未知/None 不崩、source=legacy_stage_mapping、纯函数；
+- TASK-094：lifecycle_for_phase（phase0..phase4 → customer step 映射、source、未知不崩、副本隔离）；
 - FDE API（v2/fde/api.py）：list_engagements / engagement_detail 新 lifecycle 字段且旧字段不变；
 - Portal（v2/portal/http_api.py::engagement_view）：顶层 lifecycle；lifecycle 不进快照 payload、
   不影响 canonical sha / current_snapshot_sha。
@@ -42,6 +43,15 @@ EXPECTED = {
     "operate": ("phase4", 4, "handover", 3),
 }
 
+#: TASK-094 期望映射：内部段 key → (内部 index, 客户步 key, 客户 index)
+EXPECTED_PHASE = {
+    "phase0": (0, "requirements", 0),
+    "phase1": (1, "requirements", 0),
+    "phase2": (2, "poc", 1),
+    "phase3": (3, "privatization", 2),
+    "phase4": (4, "handover", 3),
+}
+
 EXPECTED_PHASES = [
     {"key": "phase0", "label": "Phase 0 准入清障", "short": "P0"},
     {"key": "phase1", "label": "Phase 1 需求/边界", "short": "P1"},
@@ -67,6 +77,9 @@ def test_constants_order_label_short() -> None:
     assert "CUSTOMER_STEPS" in lifecycle.__all__
     assert "INTERNAL_PHASES" in lifecycle.__all__
     assert "lifecycle_for" in lifecycle.__all__
+    # TASK-094：新函数导出
+    assert "lifecycle_for_phase" in lifecycle.__all__
+    assert callable(lifecycle.lifecycle_for_phase)
 
 
 @pytest.mark.parametrize("stage", list(EXPECTED))
@@ -148,6 +161,69 @@ def test_legacy_stage_values_and_validation_untouched() -> None:
     for stage in models.STAGES:
         eng = models.Engagement(tenant_id="t", engagement_id="e1", customer="客户", title="试点", stage=stage)
         assert eng.stage == stage
+
+
+# ================================================================ A2. TASK-094 lifecycle_for_phase
+
+@pytest.mark.parametrize("phase_key", list(EXPECTED_PHASE))
+def test_lifecycle_for_phase_mapping_per_phase(phase_key: str) -> None:
+    """TASK-094：5 个 phase key → 同形状投影（source 默认 event_log、legacy_stage 空、customer step 映射）。"""
+    phase_idx, step_key, step_idx = EXPECTED_PHASE[phase_key]
+    proj = lifecycle.lifecycle_for_phase(phase_key)
+    assert proj["legacy_stage"] == ""
+    assert proj["source"] == "event_log"
+    assert proj["internal_phase"] == EXPECTED_PHASES[phase_idx]
+    assert proj["customer_step"] == EXPECTED_STEPS[step_idx]
+    assert proj["internal_phase"]["key"] == phase_key
+    assert proj["customer_step"]["key"] == step_key
+    assert proj["internal_index"] == phase_idx
+    assert proj["customer_index"] == step_idx
+    assert proj["internal_phases"] == EXPECTED_PHASES
+    assert proj["customer_steps"] == EXPECTED_STEPS
+    assert len(proj["internal_phases"]) == 5 and len(proj["customer_steps"]) == 4
+    assert json.loads(json.dumps(proj, ensure_ascii=False)) == proj
+    # 与 legacy 投影同形状（同一组键）
+    assert set(proj) == set(lifecycle.lifecycle_for("draft"))
+
+
+def test_lifecycle_for_phase_source_override_and_unknown() -> None:
+    """source 可传入覆盖；未知/None phase 不崩：current None、index -1、source=unknown。"""
+    custom = lifecycle.lifecycle_for_phase("phase2", source="custom_src")
+    assert custom["source"] == "custom_src"
+    assert custom["internal_phase"]["key"] == "phase2"
+    for bad in (None, "", "phase9", "PHASE0", "phase1 "):
+        proj = lifecycle.lifecycle_for_phase(bad)
+        assert proj["internal_phase"] is None
+        assert proj["customer_step"] is None
+        assert proj["internal_index"] == -1
+        assert proj["customer_index"] == -1
+        assert proj["legacy_stage"] == ""
+        assert proj["source"] == "unknown"
+        assert proj["internal_phases"] == EXPECTED_PHASES
+        assert proj["customer_steps"] == EXPECTED_STEPS
+        json.dumps(proj, ensure_ascii=False)
+
+
+def test_lifecycle_for_phase_returns_copies() -> None:
+    """lifecycle_for_phase 返回副本：改返回值不污染模块常量，且每次调用为全新对象。"""
+    proj = lifecycle.lifecycle_for_phase("phase3")
+    proj["internal_phases"].append({"key": "hacked", "label": "x", "short": "x"})
+    proj["internal_phases"][0]["label"] = "被改"
+    proj["customer_steps"][0]["key"] = "被改"
+    proj["internal_phase"]["label"] = "被改"
+    proj["customer_step"]["label"] = "被改"
+    assert [dict(x) for x in lifecycle.INTERNAL_PHASES] == EXPECTED_PHASES
+    assert [dict(x) for x in lifecycle.CUSTOMER_STEPS] == EXPECTED_STEPS
+    again = lifecycle.lifecycle_for_phase("phase3")
+    assert again["internal_phase"] == EXPECTED_PHASES[3]
+    assert again["customer_step"] == EXPECTED_STEPS[2]
+    assert again["internal_phases"][0]["label"] == "Phase 0 准入清障"
+    # 两次调用互不共享可变对象
+    a = lifecycle.lifecycle_for_phase("phase1")
+    b = lifecycle.lifecycle_for_phase("phase1")
+    assert a == b and a is not b
+    a["internal_phase"]["label"] = "改"
+    assert b["internal_phase"]["label"] == "Phase 1 需求/边界"
 
 
 # ================================================================ B. FDE API 投影

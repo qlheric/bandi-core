@@ -7,6 +7,12 @@ TASK-073：客户 AC 批准 + Go-Live 双签的唯一权威 = Portal 审批记�
 
 TASK-089：列表 / 详情新增派生字段 ``lifecycle``（D-043 客户四步 / 内部五段投影），
 唯一映射源是 v2.fde.lifecycle.lifecycle_for；仅投影旧 stage，不改存储 / 校验。
+
+TASK-094：``lifecycle`` 改为经 ``_engagement_lifecycle`` 派生：该 Engagement 存在非空合法
+事件账（v2.fde.events.load_events）时，用事件账投影的内部段（``lifecycle_for_phase``，
+``source="event_log"``）；无事件账（events.jsonl 不存在）时回退旧 stage 映射
+（``lifecycle_for``，``source="legacy_stage_mapping"``，旧行为零变化）。事件账损坏 /
+校验失败时 ``EventLogError`` 原样上抛（fail-closed，不静默回退 legacy）。
 """
 
 from __future__ import annotations
@@ -17,8 +23,9 @@ from typing import Any
 
 from v2.portal.readiness import client_readiness
 
+from . import events as fde_events
 from . import store
-from .lifecycle import lifecycle_for
+from .lifecycle import SOURCE_EVENT_LOG, lifecycle_for, lifecycle_for_phase
 
 
 def _engagement_root(data_dir: Path) -> Path:
@@ -31,6 +38,33 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def _engagement_lifecycle(
+    data_dir: Path,
+    engagement: dict[str, Any],
+    engagement_id: str | None = None,
+) -> dict[str, Any]:
+    """TASK-094：按事件账是否存在非空合法事件，派生该 Engagement 的 lifecycle 投影。
+
+    - 无 events.jsonl（文件不存在）→ 旧 stage 映射 ``lifecycle_for(stage)``
+      （source=legacy_stage_mapping，旧行为不变；且不调用 load_events，避免读路径创建 events.lock）；
+    - events.jsonl 存在 → ``load_events`` 完整校验并读取：
+      为空/损坏/校验失败（含 0 字节文件）→ ``EventLogError`` 原样上抛，不静默回退 legacy；
+    - 非空合法事件账 → ``project_events`` 得内部段 key → ``lifecycle_for_phase(key,
+      source="event_log")``；旧 ``engagement.stage`` 字段不自动改。
+    """
+    eid = engagement_id or engagement.get("engagement_id")
+    if not isinstance(eid, str) or not eid.strip():
+        return lifecycle_for(engagement.get("stage"))
+    log_path = fde_events.event_log_path(Path(data_dir), eid)
+    if not log_path.exists():
+        return lifecycle_for(engagement.get("stage"))
+    records = fde_events.load_events(Path(data_dir), eid)
+    if not records:
+        return lifecycle_for(engagement.get("stage"))
+    proj = fde_events.project_events(eid, records)
+    return lifecycle_for_phase(proj["internal_phase"]["key"], source=SOURCE_EVENT_LOG)
 
 
 def _latest_ard(data_dir: Path, engagement_id: str) -> dict[str, Any] | None:
@@ -136,8 +170,9 @@ def list_engagements(data_dir: Path) -> list[dict[str, Any]]:
                     ard=ard, packet=packet, covered=covered, total=len(acs), readiness=readiness,
                 ),
                 "readiness": readiness,
-                # TASK-089：D-043 生命周期投影（派生字段，不改 raw engagement 字段）
-                "lifecycle": lifecycle_for(engagement.get("stage")),
+                # TASK-089/TASK-094：D-043 生命周期投影（派生字段，不改 raw engagement 字段）；
+                # 存在非空合法事件账时用 event_log 投影，否则回退 legacy stage 映射
+                "lifecycle": _engagement_lifecycle(data_dir, engagement, engagement_id),
             }
         )
     return items
@@ -169,6 +204,6 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         # raw packet 仅是 FDE 准备材料；客户签认结论只在 readiness（TASK-073）
         "packet": packet,
         "readiness": client_readiness(data_dir, engagement_id),
-        # TASK-089：顶层派生投影；内部 engagement raw dict 键集合不动
-        "lifecycle": lifecycle_for(engagement.get("stage")),
+        # TASK-089/TASK-094：顶层派生投影；内部 engagement raw dict 键集合不动
+        "lifecycle": _engagement_lifecycle(data_dir, engagement, engagement_id),
     }

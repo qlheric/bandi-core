@@ -2,6 +2,8 @@
 
 TASK-073：readiness（Portal 双签派生）是内部“可进运营”的唯一权威；
 raw GoLivePacket.status == "signed" 不得冒充客户已签。
+TASK-094：存在非空合法事件账时 lifecycle 改用事件账投影（source=event_log）；
+无事件账回退 legacy stage 映射；损坏事件账 fail-closed（抛 EventLogError）。
 """
 from __future__ import annotations
 
@@ -16,14 +18,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.fde import api, models, store  # noqa: E402
-from v2.portal import approvals, otp, snapshots  # noqa: E402
+from v2.fde import api, events, models, store  # noqa: E402
+from v2.portal import approvals, http_api, otp, snapshots  # noqa: E402
 
 NOW = datetime(2026, 12, 16, 1, 0, 0, tzinfo=timezone.utc)
 APPROVER = "client_approver"
 FAKE_CODE = "135790"   # 测试假码（monkeypatch 注入），非真实 OTP
 APP_TSX = REPO_ROOT / "fde-ui" / "src" / "App.tsx"
 TYPES_TS = REPO_ROOT / "fde-ui" / "src" / "types.ts"
+EV_T0 = "2026-12-17T08:00:00+00:00"
 
 
 def _seed(tmp_path: Path) -> None:
@@ -41,6 +44,14 @@ def _seed(tmp_path: Path) -> None:
 
 def _packet_path(tmp_path: Path) -> Path:
     return store.engagement_dir(tmp_path, "e1") / "go-live-packet.json"
+
+
+def _phase_signoff(tmp_path: Path, target: str) -> None:
+    events.append_event(
+        tmp_path, "e1", "signoff.recorded",
+        {"scope": "phase", "target": target, "decision": "approved"},
+        occurred_at=EV_T0,
+    )
 
 
 def test_list_and_detail_cover_acceptance(tmp_path: Path) -> None:
@@ -177,3 +188,145 @@ def test_fde_ui_consumes_readiness_static_guard() -> None:
     assert "readiness.ready" in app
     assert "interface Readiness" in types
     assert "readiness: Readiness" in types
+
+
+# ================================================================ TASK-094：事件账投影接入 lifecycle
+
+def test_lifecycle_no_event_log_falls_back_to_legacy_without_side_effect(tmp_path: Path) -> None:
+    """无 events.jsonl：lifecycle 仍走 legacy stage 映射（discovery → phase1 / requirements），
+    且 list / detail 只读不创建 events.jsonl / events.lock。"""
+    _seed(tmp_path)
+    store.save_engagement(tmp_path, models.Engagement(
+        tenant_id="t", engagement_id="e2", customer="客户2", title="试点2", stage="discovery", data_level="L1",
+    ))
+    items = {item["engagement_id"]: item for item in api.list_engagements(tmp_path)}
+    detail = api.engagement_detail(tmp_path, "e1")
+    assert items["e1"]["lifecycle"]["source"] == "legacy_stage_mapping"
+    assert items["e1"]["lifecycle"]["legacy_stage"] == "design"
+    assert items["e1"]["lifecycle"]["internal_phase"]["key"] == "phase1"
+    assert items["e2"]["lifecycle"]["source"] == "legacy_stage_mapping"
+    assert items["e2"]["lifecycle"]["internal_phase"]["key"] == "phase1"
+    assert items["e2"]["lifecycle"]["customer_step"]["key"] == "requirements"
+    assert detail["lifecycle"]["source"] == "legacy_stage_mapping"
+    # 只读：没有 events.jsonl / events.lock 被创建
+    for eid in ("e1", "e2"):
+        edir = store.engagement_dir(tmp_path, eid)
+        assert not (edir / "events.jsonl").exists()
+        assert not (edir / "events.lock").exists()
+
+
+def test_lifecycle_uses_event_log_after_phase_signoff(tmp_path: Path) -> None:
+    """追加合法 phase 签认（phase0→phase1）后：API lifecycle 改走事件账投影，
+    source=event_log、旧 engagement.stage 字段保持原值。"""
+    _seed(tmp_path)   # legacy stage=design → phase1
+    _phase_signoff(tmp_path, "phase1")
+    item = api.list_engagements(tmp_path)[0]
+    detail = api.engagement_detail(tmp_path, "e1")
+    for proj in (item["lifecycle"], detail["lifecycle"]):
+        assert proj["source"] == "event_log"
+        assert proj["legacy_stage"] == ""
+        assert proj["internal_phase"]["key"] == "phase1"
+        assert proj["customer_step"]["key"] == "requirements"
+        assert proj["internal_index"] == 1 and proj["customer_index"] == 0
+        assert len(proj["internal_phases"]) == 5 and len(proj["customer_steps"]) == 4
+    # 旧字段 / raw engagement 不动
+    assert item["stage"] == detail["engagement"]["stage"] == "design"
+    assert set(detail["engagement"]) == {"tenant_id", "engagement_id", "customer", "title", "stage", "data_level", "created_at"}
+    assert "lifecycle" not in detail["engagement"]
+
+
+def test_lifecycle_event_log_progresses_and_overrides_legacy_stage(tmp_path: Path) -> None:
+    """连续推进到 phase2：即使 legacy stage 仍是 design（映射 phase1），lifecycle 按事件账显示 phase2 / poc；
+    phase0 的初始账（仅证据事件）显示 phase0 / requirements。"""
+    _seed(tmp_path)   # legacy stage=design
+    events.append_event(
+        tmp_path, "e1", "evidence.recorded",
+        {"evidence_id": "ev-log", "ac_ids": ["AC-1"], "kind": "report", "ref": "r/ev-log.md"},
+        occurred_at=EV_T0,
+    )
+    proj0 = api.engagement_detail(tmp_path, "e1")["lifecycle"]
+    assert proj0["source"] == "event_log"
+    assert proj0["internal_phase"]["key"] == "phase0"
+    assert proj0["customer_step"]["key"] == "requirements"
+    assert proj0["internal_index"] == 0 and proj0["customer_index"] == 0
+
+    _phase_signoff(tmp_path, "phase1")
+    _phase_signoff(tmp_path, "phase2")
+    item = api.list_engagements(tmp_path)[0]
+    detail = api.engagement_detail(tmp_path, "e1")
+    for proj in (item["lifecycle"], detail["lifecycle"]):
+        assert proj["source"] == "event_log"
+        assert proj["legacy_stage"] == ""
+        assert proj["internal_phase"]["key"] == "phase2"
+        assert proj["customer_step"]["key"] == "poc"
+        assert proj["internal_index"] == 2 and proj["customer_index"] == 1
+    assert detail["engagement"]["stage"] == "design"
+    assert item["stage"] == "design"
+
+
+def test_lifecycle_empty_event_log_file_is_corrupt_not_legacy(tmp_path: Path) -> None:
+    """0 字节 events.jsonl 按 TASK-093 规则是损坏（EventLogError），不误当无事件回退 legacy；
+    list_engagements / engagement_detail 均直接抛错（fail-closed，整请求失败）。"""
+    _seed(tmp_path)
+    log_path = store.engagement_dir(tmp_path, "e1") / "events.jsonl"
+    log_path.write_bytes(b"")
+    with pytest.raises(events.EventLogError) as ei:
+        api.engagement_detail(tmp_path, "e1")
+    assert ei.value.code == "corrupt_log"
+    with pytest.raises(events.EventLogError):
+        api.list_engagements(tmp_path)
+    # 未静默回退、未改动文件
+    assert log_path.read_bytes() == b""
+
+
+def test_lifecycle_tampered_event_log_fails_closed(tmp_path: Path) -> None:
+    """篡改事件账（改 payload / 删行 / 坏 JSON）：API 抛 EventLogError，不返回 legacy 伪装成功。"""
+    _seed(tmp_path)
+    _phase_signoff(tmp_path, "phase1")
+    _phase_signoff(tmp_path, "phase2")
+    log_path = store.engagement_dir(tmp_path, "e1") / "events.jsonl"
+    original = log_path.read_bytes()
+    lines = original.decode("utf-8").splitlines()
+    tampered = lines[:-1] + [lines[-1].replace('"phase2"', '"phase3"')]
+    log_path.write_text("\n".join(tampered) + "\n", encoding="utf-8", newline="\n")
+    with pytest.raises(events.EventLogError) as ei:
+        api.engagement_detail(tmp_path, "e1")
+    assert ei.value.code == "corrupt_log"
+    with pytest.raises(events.EventLogError):
+        api.list_engagements(tmp_path)
+    # 坏 JSON 同样 fail-closed
+    log_path.write_text("{bad\n", encoding="utf-8")
+    with pytest.raises(events.EventLogError):
+        api.engagement_detail(tmp_path, "e1")
+    # 恢复原日志后重新变绿（证明上面红是篡改导致的）
+    log_path.write_bytes(original)
+    assert api.engagement_detail(tmp_path, "e1")["lifecycle"]["internal_phase"]["key"] == "phase2"
+
+
+def test_event_log_projection_does_not_affect_portal_client_view(tmp_path: Path) -> None:
+    """事件推进只影响 FDE API；Portal 客户视图 lifecycle 仍取已发布/安全壳的 legacy stage。"""
+    _seed(tmp_path)
+    _phase_signoff(tmp_path, "phase1")
+    _phase_signoff(tmp_path, "phase2")
+    assert api.engagement_detail(tmp_path, "e1")["lifecycle"]["internal_phase"]["key"] == "phase2"
+    view = http_api.engagement_view(tmp_path, "e1")
+    assert view["lifecycle"]["source"] == "legacy_stage_mapping"
+    assert view["lifecycle"]["legacy_stage"] == "design"
+    assert view["lifecycle"]["internal_phase"]["key"] == "phase1"
+    assert view["lifecycle"]["customer_step"]["key"] == "requirements"
+    assert view["engagement"]["stage"] == "design"
+
+
+def test_lifecycle_helper_is_directly_testable_on_raw_engagement(tmp_path: Path) -> None:
+    """内部 helper _engagement_lifecycle 可直接用 raw engagement dict 调用（契约要求）。"""
+    _seed(tmp_path)
+    raw = api._read_json(store.engagement_dir(tmp_path, "e1") / "engagement.json")
+    assert raw is not None
+    legacy = api._engagement_lifecycle(tmp_path, raw)
+    assert legacy["source"] == "legacy_stage_mapping"
+    assert legacy["legacy_stage"] == "design"
+    _phase_signoff(tmp_path, "phase1")
+    from_events = api._engagement_lifecycle(tmp_path, raw)
+    assert from_events["source"] == "event_log"
+    assert from_events["internal_phase"]["key"] == "phase1"
+    assert from_events["legacy_stage"] == ""
