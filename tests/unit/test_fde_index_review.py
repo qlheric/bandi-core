@@ -978,3 +978,545 @@ def test_module_exports_public_api() -> None:
         "save_review",
     }
     assert issubclass(ir.IndexReviewError, ValueError)
+
+# ---------------------------------------------------------------------------
+# 目录包（TASK-096）：meta.json + tables.json + queries.jsonl
+# ---------------------------------------------------------------------------
+BUNDLE_DIR = FIXTURE.parent / "synthetic_bundle"
+
+_SENTINEL = object()
+
+
+def _bundle_contents() -> dict:
+    """把目录 fixture 三文件读成与 load_review_input(dir) 等价的单 bundle dict。"""
+    meta = json.loads((BUNDLE_DIR / "meta.json").read_text(encoding="utf-8"))
+    tables = json.loads((BUNDLE_DIR / "tables.json").read_text(encoding="utf-8"))
+    queries = [
+        json.loads(line)
+        for line in (BUNDLE_DIR / "queries.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    return {
+        "format_version": 1,
+        "source": meta["source"],
+        "engine": meta.get("engine", ""),
+        "tables": tables,
+        "queries": queries,
+    }
+
+
+def _dir_meta() -> dict:
+    return {"format_version": 1, "source": "synthetic", "engine": "postgresql"}
+
+
+def _dir_tables() -> dict:
+    return {
+        "syn_t": {
+            "row_estimate": 500_000,
+            "columns": ["id", "k"],
+            "indexes": [],
+        }
+    }
+
+
+def _dir_query(qid: str = "q-d1") -> dict:
+    return {
+        "query_id": qid,
+        "sql": "-- synthetic -- SELECT id FROM syn_t WHERE k = 1",
+        "statement_type": "select",
+        "plan": [
+            {
+                "node_type": "Seq Scan",
+                "table": "syn_t",
+                "rows": 400_000,
+                "filter_columns": ["k"],
+                "join_columns": [],
+                "order_columns": [],
+                "selectivity": 0.01,
+            }
+        ],
+    }
+
+
+def _write_bundle_dir(
+    base: Path,
+    *,
+    meta=_SENTINEL,
+    tables=_SENTINEL,
+    queries=_SENTINEL,
+) -> Path:
+    """在 base 下写目录包；值为 None 表示不写该文件；str/bytes 原样写入。"""
+    base.mkdir(parents=True, exist_ok=True)
+    for name, value in (
+        ("meta.json", _dir_meta() if meta is _SENTINEL else meta),
+        ("tables.json", _dir_tables() if tables is _SENTINEL else tables),
+    ):
+        if value is None:
+            continue
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        (base / name).write_text(text, encoding="utf-8")
+
+    value = (
+        "\n".join(json.dumps(_dir_query(f"q-d{i}"), ensure_ascii=False) for i in range(1, 3)) + "\n"
+        if queries is _SENTINEL
+        else queries
+    )
+    if value is not None:
+        if isinstance(value, bytes):
+            (base / "queries.jsonl").write_bytes(value)
+        else:
+            (base / "queries.jsonl").write_text(value, encoding="utf-8")
+    return base
+
+
+def test_load_dir_fixture_succeeds_and_matches_single_bundle() -> None:
+    from_dir = ir.load_review_input(BUNDLE_DIR)
+    expected = _bundle_contents()
+    assert from_dir == expected
+    for field in ("source", "engine", "tables", "queries"):
+        assert from_dir[field] == expected[field]
+    # 目录 fixture 规模与合成标记
+    assert 3 <= len(from_dir["tables"]) <= 5
+    assert all(t.startswith("syn_") for t in from_dir["tables"])
+    assert 6 <= len(from_dir["queries"]) <= 10
+    assert all("synthetic" in q["sql"].lower() for q in from_dir["queries"])
+    ids = [q["query_id"] for q in from_dir["queries"]]
+    assert len(ids) == len(set(ids))
+
+
+def test_dir_fixture_jsonl_blank_lines_skipped() -> None:
+    lines = (BUNDLE_DIR / "queries.jsonl").read_text(encoding="utf-8").splitlines()
+    assert sum(1 for line in lines if not line.strip()) >= 1
+    data = ir.load_review_input(BUNDLE_DIR)
+    assert len(data["queries"]) == sum(1 for line in lines if line.strip())
+
+
+def test_dir_fixture_build_review_same_sha_and_report_as_single_bundle(tmp_path: Path) -> None:
+    from_dir = ir.load_review_input(BUNDLE_DIR)
+    report_dir = ir.build_review(from_dir)
+
+    single = tmp_path / "equivalent_review_input.json"
+    single.write_text(
+        json.dumps(_bundle_contents(), ensure_ascii=False), encoding="utf-8"
+    )
+    from_single = ir.load_review_input(single)
+    report_single = ir.build_review(from_single)
+
+    assert report_dir["input_sha256"] == report_single["input_sha256"]
+    assert report_dir["review_id"] == report_single["review_id"]
+    assert report_dir == report_single
+
+
+def test_dir_fixture_report_flags_and_recommendations() -> None:
+    report = ir.build_review(ir.load_review_input(BUNDLE_DIR))
+    assert report["source"] == "synthetic"
+    assert report["evidence_level"] == "synthetic_only"
+    assert report["l3_acceptance"] is False
+    assert report["dba_reviewed"] is False
+    assert report["no_database_connection"] is True
+    assert report["database_connections"] == 0
+    assert report["ddl_executed"] is False
+    assert report["sql_executed"] is False
+    assert report["not_a_dba_decision"] is True
+    assert report["query_count"] == 8
+    assert report["recommendation_count"] == 2
+
+    recs = report["recommendations"]
+    assert [(r["table"], r["columns"]) for r in recs] == [
+        ("syn_ledger_entry", ["account_id", "kind"]),
+        ("syn_shipment", ["carrier_code", "shipped_on"]),
+    ]
+    # 同一索引多次命中聚合；rows 取最大（4100000）
+    ledger = recs[0]
+    assert ledger["evidence_query_ids"] == ["q-dir-001", "q-dir-002"]
+    assert ledger["occurrences"] == 2
+    assert ledger["evidence"]["rows"] == 4_100_000
+    assert ledger["draft_only"] is True
+    assert ledger["not_executed"] is True
+
+    skip_pairs = [(s["query_id"], s["table"], s["reason"]) for s in report["skips"]]
+    assert skip_pairs == [
+        ("q-dir-004", "syn_coupon", "small_table"),
+        ("q-dir-005", "syn_ledger_entry", "covered_by_existing_index"),
+        ("q-dir-008", "syn_parcel_tag", "low_selectivity"),
+    ]
+    assert report["rejected_readonly"] == [
+        {"query_id": "q-dir-006", "reason": "write_or_ddl_refused"}
+    ]
+    by_id = {q["query_id"]: q for q in report["queries"]}
+    assert by_id["q-dir-007"]["verdict"] == "no_action"
+    assert by_id["q-dir-007"]["skip_reasons"] == []
+
+    # 报告不含可执行 DDL 或 SQL 原文
+    dumped = json.dumps(report, ensure_ascii=False).lower()
+    for banned in ("create index", "drop ", "alter ", "select ", "update ", "insert ", "delete "):
+        assert banned not in dumped
+
+
+def test_dir_report_does_not_echo_sql() -> None:
+    report = ir.build_review(ir.load_review_input(BUNDLE_DIR))
+    dumped = json.dumps(report, ensure_ascii=False)
+    assert "syn-t" not in dumped
+    assert "SYN-001" not in dumped
+
+
+def test_load_dir_readonly_and_ignores_unrelated_files(tmp_path: Path) -> None:
+    bundle = _write_bundle_dir(tmp_path / "bundle")
+    unrelated = bundle / "notes.txt"
+    unrelated.write_text("unrelated file should be ignored", encoding="utf-8")
+    # 额外放一个同结构但非固定文件名的 queries 文件，确认不被读取
+    (bundle / "extra_queries.jsonl").write_text("{not json at all\n", encoding="utf-8")
+
+    before = _snapshot([bundle])
+    data = ir.load_review_input(bundle)
+    report = ir.build_review(data)
+    after = _snapshot([bundle])
+
+    assert after == before
+    assert sorted(p.name for p in bundle.iterdir()) == [
+        "extra_queries.jsonl",
+        "meta.json",
+        "notes.txt",
+        "queries.jsonl",
+        "tables.json",
+    ]
+    assert report["query_count"] == 2
+
+    # 删掉无关文件结果完全一致
+    unrelated.unlink()
+    (bundle / "extra_queries.jsonl").unlink()
+    report2 = ir.build_review(ir.load_review_input(bundle))
+    assert report2 == report
+
+
+def test_load_dir_does_not_leave_lock_or_cache_files(tmp_path: Path) -> None:
+    bundle = _write_bundle_dir(tmp_path / "bundle")
+    before = sorted(p.name for p in bundle.iterdir())
+    ir.load_review_input(bundle)
+    assert sorted(p.name for p in bundle.iterdir()) == before
+    assert not list(tmp_path.rglob("*.lock"))
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_load_dir_defaults_missing_engine_to_empty_string(tmp_path: Path) -> None:
+    meta = {"format_version": 1, "source": "synthetic"}
+    bundle = _write_bundle_dir(tmp_path / "bundle", meta=meta)
+    data = ir.load_review_input(bundle)
+    assert data["engine"] == ""
+    report = ir.build_review(data)
+    assert report["evidence_level"] == "synthetic_only"
+    # 缺省 engine 与显式 "" 的等价单 bundle 得到同一 review_id
+    data2 = dict(data)
+    assert data2["engine"] == ""
+    single = tmp_path / "single.json"
+    single.write_text(json.dumps(data2, ensure_ascii=False), encoding="utf-8")
+    assert ir.build_review(ir.load_review_input(single))["review_id"] == report["review_id"]
+
+
+def test_load_dir_meta_unknown_field_rejected(tmp_path: Path) -> None:
+    bundle = _write_bundle_dir(
+        tmp_path / "bundle", meta={**_dir_meta(), "tables_path": "other.json"}
+    )
+    with pytest.raises(ir.IndexReviewError) as exc:
+        ir.load_review_input(bundle)
+    assert exc.value.code == "invalid_input"
+    assert "未知字段" in str(exc.value)
+
+
+@pytest.mark.parametrize("missing", ["meta.json", "tables.json", "queries.jsonl"])
+def test_load_dir_missing_required_file_rejected(tmp_path: Path, missing: str) -> None:
+    kwargs = {missing.split(".")[0]: None}
+    bundle = _write_bundle_dir(tmp_path / "bundle", **kwargs)
+    before = _snapshot([bundle])
+    with pytest.raises(ir.IndexReviewError) as exc:
+        ir.load_review_input(bundle)
+    assert exc.value.code == "invalid_input"
+    assert missing in str(exc.value)
+    assert _snapshot([bundle]) == before
+
+
+@pytest.mark.parametrize(
+    "bad_meta",
+    [
+        "{not json",
+        "[1, 2]",
+        '"just a string"',
+        1,
+        {**_dir_meta(), "format_version": 2},
+        {**_dir_meta(), "format_version": 0},
+        {**_dir_meta(), "format_version": "1"},
+        {**_dir_meta(), "format_version": True},
+        {**_dir_meta(), "format_version": None},
+        {k: v for k, v in _dir_meta().items() if k != "format_version"},
+        {**_dir_meta(), "source": "prod"},
+        {**_dir_meta(), "source": ""},
+        {**_dir_meta(), "source": None},
+        {k: v for k, v in _dir_meta().items() if k != "source"},
+        {**_dir_meta(), "engine": 123},
+        {**_dir_meta(), "engine": None},
+    ],
+)
+def test_load_dir_bad_meta_rejected(tmp_path: Path, bad_meta) -> None:
+    bundle = _write_bundle_dir(tmp_path / "bundle", meta=bad_meta)
+    with pytest.raises(ir.IndexReviewError) as exc:
+        ir.load_review_input(bundle)
+    assert exc.value.code == "invalid_input"
+
+
+@pytest.mark.parametrize(
+    "bad_tables",
+    [
+        "{oops",
+        "[]",
+        '"x"',
+        "1",
+        {"syn_t": []},
+        {"": {"columns": []}},
+        {"syn_t": {"row_estimate": "big"}},
+        {"syn_t": {"columns": "id"}},
+        {"syn_t": {"indexes": {}}},
+    ],
+)
+def test_load_dir_bad_tables_rejected(tmp_path: Path, bad_tables) -> None:
+    bundle = _write_bundle_dir(tmp_path / "bundle", tables=bad_tables)
+    with pytest.raises(ir.IndexReviewError) as exc:
+        ir.load_review_input(bundle)
+    assert exc.value.code == "invalid_input"
+
+
+def test_load_dir_bad_jsonl_line_reports_lineno_without_echoing_line(tmp_path: Path) -> None:
+    good = json.dumps(_dir_query("q-d1"), ensure_ascii=False)
+    marker = "SECRET_MARKER_XYZ_096"
+    bad = '{"query_id": "q-bad", "sql": "' + marker + '" oops'
+    bundle = _write_bundle_dir(
+        tmp_path / "bundle", queries=good + "\n\n" + bad + "\n"
+    )
+    with pytest.raises(ir.IndexReviewError) as exc:
+        ir.load_review_input(bundle)
+    assert exc.value.code == "invalid_input"
+    msg = str(exc.value)
+    assert "第 3 行" in msg
+    assert marker not in msg
+
+
+@pytest.mark.parametrize(
+    "bad_line",
+    [
+        "[1, 2, 3]",
+        '"just a string"',
+        123,
+        None,
+        True,
+        [],
+    ],
+)
+def test_load_dir_non_object_jsonl_line_rejected(tmp_path: Path, bad_line) -> None:
+    lines = json.dumps(_dir_query("q-d1"), ensure_ascii=False) + "\n" + json.dumps(bad_line)
+    bundle = _write_bundle_dir(tmp_path / "bundle", queries=lines + "\n")
+    with pytest.raises(ir.IndexReviewError) as exc:
+        ir.load_review_input(bundle)
+    assert exc.value.code == "invalid_input"
+    assert "第 2 行" in str(exc.value)
+
+
+def test_load_dir_duplicate_query_id_rejected(tmp_path: Path) -> None:
+    line = json.dumps(_dir_query("q-dup"), ensure_ascii=False)
+    bundle = _write_bundle_dir(tmp_path / "bundle", queries=line + "\n" + line + "\n")
+    with pytest.raises(ir.IndexReviewError) as exc:
+        ir.load_review_input(bundle)
+    assert exc.value.code == "invalid_input"
+    assert "重复 query_id" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda q: q.pop("query_id"),
+        lambda q: q.__setitem__("query_id", ""),
+        lambda q: q.__setitem__("query_id", "   "),
+        lambda q: q.__setitem__("query_id", None),
+        lambda q: q.pop("statement_type"),
+        lambda q: q.pop("plan"),
+    ],
+)
+def test_load_dir_bad_query_fields_rejected(tmp_path: Path, mutate) -> None:
+    q = _dir_query("q-d1")
+    mutate(q)
+    bundle = _write_bundle_dir(
+        tmp_path / "bundle", queries=json.dumps(q, ensure_ascii=False) + "\n"
+    )
+    with pytest.raises(ir.IndexReviewError) as exc:
+        ir.load_review_input(bundle)
+    assert exc.value.code == "invalid_input"
+
+
+@pytest.mark.parametrize("bad_queries", ["", "\n\n   \n\n", b"\xff\xfe\x00bad"])
+def test_load_dir_empty_or_non_utf8_queries_rejected(tmp_path: Path, bad_queries) -> None:
+    bundle = _write_bundle_dir(tmp_path / "bundle", queries=bad_queries)
+    with pytest.raises(ir.IndexReviewError) as exc:
+        ir.load_review_input(bundle)
+    assert exc.value.code == "invalid_input"
+
+
+def test_load_dir_over_max_queries_rejected(tmp_path: Path) -> None:
+    q = _dir_query()
+    lines = []
+    for i in range(ir.MAX_REVIEW_QUERIES + 1):
+        item = dict(q)
+        item["query_id"] = f"q-{i:04d}"
+        lines.append(json.dumps(item, ensure_ascii=False))
+    bundle = _write_bundle_dir(tmp_path / "bundle", queries="\n".join(lines) + "\n")
+    with pytest.raises(ir.IndexReviewError) as exc:
+        ir.load_review_input(bundle)
+    assert exc.value.code == "invalid_input"
+    assert "上限" in str(exc.value)
+
+
+def test_load_dir_exactly_max_queries_accepted(tmp_path: Path) -> None:
+    q = _dir_query()
+    q["plan"] = []
+    lines = []
+    for i in range(ir.MAX_REVIEW_QUERIES):
+        item = dict(q)
+        item["query_id"] = f"q-{i:04d}"
+        lines.append(json.dumps(item, ensure_ascii=False))
+    bundle = _write_bundle_dir(tmp_path / "bundle", queries="\n".join(lines) + "\n")
+    data = ir.load_review_input(bundle)
+    assert len(data["queries"]) == ir.MAX_REVIEW_QUERIES
+
+
+def test_load_dir_file_size_limit_rejected(tmp_path: Path, monkeypatch) -> None:
+    bundle = _write_bundle_dir(tmp_path / "bundle")
+    monkeypatch.setattr(ir, "MAX_REVIEW_DIR_FILE_BYTES", 10)
+    with pytest.raises(ir.IndexReviewError) as exc:
+        ir.load_review_input(bundle)
+    assert exc.value.code == "invalid_input"
+    assert "超过上限" in str(exc.value)
+
+
+def test_load_dir_member_is_directory_rejected(tmp_path: Path) -> None:
+    bundle = _write_bundle_dir(tmp_path / "bundle", meta=None)
+    (bundle / "meta.json").mkdir()
+    with pytest.raises(ir.IndexReviewError) as exc:
+        ir.load_review_input(bundle)
+    assert exc.value.code == "invalid_input"
+    assert "meta.json" in str(exc.value)
+
+
+def test_load_dir_missing_directory_treated_as_missing_file(tmp_path: Path) -> None:
+    with pytest.raises(ir.IndexReviewError) as exc:
+        ir.load_review_input(tmp_path / "no_such_dir")
+    assert exc.value.code == "io_error"
+
+
+def test_load_dir_bad_input_creates_no_files(tmp_path: Path) -> None:
+    bundle = _write_bundle_dir(tmp_path / "bundle", meta="{bad")
+    before = _snapshot([tmp_path])
+    with pytest.raises(ir.IndexReviewError):
+        ir.load_review_input(bundle)
+    assert _snapshot([tmp_path]) == before
+
+
+def test_load_dir_symlink_outside_rejected(tmp_path: Path) -> None:
+    outside = tmp_path / "outside_meta.json"
+    outside.write_text(json.dumps(_dir_meta()), encoding="utf-8")
+    bundle = _write_bundle_dir(tmp_path / "bundle", meta=None)
+    try:
+        (bundle / "meta.json").symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("当前环境不允许创建符号链接")
+    with pytest.raises(ir.IndexReviewError) as exc:
+        ir.load_review_input(bundle)
+    assert exc.value.code == "invalid_input"
+    assert "符号链接" in str(exc.value)
+
+
+# ---------------------------------------------------------------------------
+# CLI：目录包
+# ---------------------------------------------------------------------------
+def test_cli_review_dir_fixture_json() -> None:
+    code, out, err = _run_cli(["review", "--input", str(BUNDLE_DIR), "--json"])
+    assert code == 0
+    assert err == ""
+    report = json.loads(out)
+    assert report["evidence_level"] == "synthetic_only"
+    assert report["l3_acceptance"] is False
+    assert report["dba_reviewed"] is False
+    assert report["ddl_executed"] is False
+    assert report["sql_executed"] is False
+    assert report["database_connections"] == 0
+    assert report["not_a_dba_decision"] is True
+    assert report["recommendation_count"] > 0
+    assert report["recommendation_count"] == 2
+
+
+def test_cli_review_dir_does_not_write_when_no_data_dir() -> None:
+    watched = [BUNDLE_DIR, REPO_ROOT / "scripts", REPO_ROOT / "v2" / "fde"]
+    before = _snapshot(watched)
+    code, _out, _err = _run_cli(["review", "--input", str(BUNDLE_DIR), "--json"])
+    assert code == 0
+    assert _snapshot(watched) == before
+
+
+def test_cli_review_dir_save_with_ac(tmp_path: Path) -> None:
+    _seed_engagement(tmp_path)
+    code, out, err = _run_cli(
+        [
+            "review",
+            "--input",
+            str(BUNDLE_DIR),
+            "--data-dir",
+            str(tmp_path),
+            "--engagement",
+            "e1",
+            "--ac",
+            "AC-1",
+            "--json",
+        ]
+    )
+    assert code == 0
+    assert err == ""
+    payload = json.loads(out)
+    assert payload["save"]["saved"] is True
+    assert payload["report"]["evidence_level"] == "synthetic_only"
+    assert payload["report"]["recommendation_count"] > 0
+    evidence = fde_store.load_evidence(tmp_path, "e1", payload["save"]["evidence_id"])
+    assert evidence.kind == "index_review"
+    assert evidence.visibility == "internal"
+    assert evidence.ac_ids == ("AC-1",)
+    # 目录包与等价单 bundle 的 review_id 相同
+    single = tmp_path / "equivalent_review_input.json"
+    single.write_text(
+        json.dumps(_bundle_contents(), ensure_ascii=False), encoding="utf-8"
+    )
+    code2, out2, _ = _run_cli(["review", "--input", str(single), "--json"])
+    assert code2 == 0
+    assert json.loads(out2)["review_id"] == payload["report"]["review_id"]
+
+
+def test_cli_review_dir_bad_dir_exit_nonzero_no_traceback(tmp_path: Path) -> None:
+    _write_bundle_dir(tmp_path / "bundle", meta="{bad json")
+    code, out, err = _run_cli(["review", "--input", str(tmp_path / "bundle"), "--json"])
+    assert code != 0
+    assert "Traceback" not in err
+    assert "错误" in err
+    assert "invalid_input" in err
+    assert out == ""
+
+
+def test_cli_review_dir_missing_required_file_exit_nonzero(tmp_path: Path) -> None:
+    _write_bundle_dir(tmp_path / "bundle", tables=None)
+    code, out, err = _run_cli(["review", "--input", str(tmp_path / "bundle"), "--json"])
+    assert code != 0
+    assert "Traceback" not in err
+    assert "tables.json" in err
+    assert out == ""
+
+
+def test_cli_help_mentions_dir_bundle() -> None:
+    code, out, _err = _run_cli(["review", "--help"])
+    assert code == 0
+    assert "目录包" in out
+    assert "meta.json" in out
+    assert "tables.json" in out
+    assert "queries.jsonl" in out

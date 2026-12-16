@@ -2,12 +2,16 @@
 """FDE 索引顾问最小闭环 CLI（只读、合成/本地文件、不连 DB、不执行 SQL/DDL）。
 
 用法：
-    python scripts/fde_index_review.py review --input <input.json> [--json]
-    python scripts/fde_index_review.py review --input <input.json> \
+    python scripts/fde_index_review.py review --input <input.json|dir> [--json]
+    python scripts/fde_index_review.py review --input <input.json|dir> \
         --data-dir <dir> --engagement <eid> [--ac <AC-1> ...] [--json]
 
+输入支持两种形态（TASK-096）：
+- 单 JSON bundle 文件；
+- 目录包：固定读取目录下 ``meta.json`` + ``tables.json`` + ``queries.jsonl``。
+
 说明：
-- 无 ``--data-dir`` 时只读取输入文件并输出建议报告，**不写任何文件**；
+- 无 ``--data-dir`` 时只读取输入并输出建议报告，**不写任何文件**；
 - 给了 ``--data-dir`` 必须同时给 ``--engagement``，才会把报告写入
   ``<data-dir>/fde/engagements/<eid>/index-reviews/<review_id>.json``；
 - ``--ac`` 可重复；仅当给出至少一个 ``--ac`` 时额外创建一条 ``visibility=internal``
@@ -116,7 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fde_index_review.py",
         description=(
-            "FDE 索引顾问最小只读闭环：导入本地合成/审查 JSON → 聚合建议报告 → "
+            "FDE 索引顾问最小只读闭环：导入本地合成/审查 JSON 或目录包 → 聚合建议报告 → "
             "可选内部 AC Evidence 存证。只读、不连数据库、不执行 SQL/DDL、"
             "不输出可执行 DDL；结果为合成/本地证据，非 L3 验收、非 DBA 结论。"
         ),
@@ -127,12 +131,17 @@ def build_parser() -> argparse.ArgumentParser:
         "review",
         help="读取审查输入并输出聚合建议报告（可选落盘与内部 Evidence 存证；不执行 DDL）",
         description=(
-            "只读加载审查输入 JSON（全部为合成/本地文件），复用确定性规则给出建议报告。"
-            "不指定 --data-dir 时不写任何文件；指定 --data-dir 时须同时给 --engagement。"
+            "只读加载审查输入（单 JSON bundle 或目录包 meta.json+tables.json+queries.jsonl），"
+            "复用确定性规则给出建议报告。不指定 --data-dir 时不写任何文件；"
+            "指定 --data-dir 时须同时给 --engagement。"
             "不连数据库、不执行 SQL/DDL，结果非 L3、非 DBA 结论。"
         ),
     )
-    p_review.add_argument("--input", required=True, help="审查输入 JSON 文件路径（UTF-8）")
+    p_review.add_argument(
+        "--input",
+        required=True,
+        help="审查输入路径：单 JSON bundle 文件，或目录包（meta.json+tables.json+queries.jsonl）",
+    )
     p_review.add_argument(
         "--data-dir",
         default="",

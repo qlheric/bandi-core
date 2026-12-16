@@ -1,0 +1,31 @@
+{
+  "syn_ledger_entry": {
+    "row_estimate": 4000000,
+    "columns": ["entry_id", "account_id", "entry_date", "kind"],
+    "indexes": [
+      {"name": "syn_ledger_entry_pkey", "columns": ["entry_id"], "unique": true},
+      {"name": "syn_ledger_entry_account_date_idx", "columns": ["account_id", "entry_date"]}
+    ]
+  },
+  "syn_shipment": {
+    "row_estimate": 2500000,
+    "columns": ["shipment_id", "order_ref", "carrier_code", "shipped_on"],
+    "indexes": [
+      {"name": "syn_shipment_pkey", "columns": ["shipment_id"], "unique": true}
+    ]
+  },
+  "syn_coupon": {
+    "row_estimate": 20000,
+    "columns": ["coupon_id", "code"],
+    "indexes": [
+      {"name": "syn_coupon_pkey", "columns": ["coupon_id"], "unique": true}
+    ]
+  },
+  "syn_parcel_tag": {
+    "row_estimate": 1200000,
+    "columns": ["tag_id", "shipment_id", "tag_code"],
+    "indexes": [
+      {"name": "syn_parcel_tag_pkey", "columns": ["tag_id"], "unique": true}
+    ]
+  }
+}

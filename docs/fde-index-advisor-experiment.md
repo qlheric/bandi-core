@@ -236,3 +236,52 @@ Set-Location 'G:\Agentwork_v2'
 - 即使输入标 `desensitized_replay`，也只改变 `evidence_level` 文案，**`l3_acceptance`/`dba_reviewed` 恒为 false**，不冒充 L3、不替代 DBA 复核、不承诺真实效果百分比；
 - 建议只含 `(table, columns)` 草案（`draft_only=true`、`not_executed=true`），不生成可执行 DDL；
 - 遗留：真实 L3 回放、DBA 复核、反事实实验、把 Evidence 推送给 Portal/客户均未做且不在本单范围。
+
+### 10.8 目录包输入（TASK-096，`meta.json` + `tables.json` + `queries.jsonl`）
+
+除单 JSON bundle 外，`load_review_input(path)` 也支持**目录包**（`path` 为目录时），
+便于把 schema/索引与慢查询/计划分开维护、逐行追加合成查询。仍是**完全离线**：
+不连 DB、不执行输入中的任何 SQL/DDL，`synthetic_only` / `l3_acceptance=false` 语义不变。
+
+目录布局（只读固定三个直接子文件，不读目录里其它文件、不读 meta 中给出的任意路径、不跟随 `$ref`）：
+
+```
+synthetic_bundle/
+  meta.json      {"format_version": 1, "source": "synthetic", "engine": "postgresql"}
+  tables.json    {"<table>": {"row_estimate": ..., "columns": [...], "indexes": [...]}}
+  queries.jsonl  每行一条 query JSON 对象（与单 bundle 的 queries[] 元素同结构）
+```
+
+约束：
+
+- `meta.json`：必须存在且为 JSON 对象；`format_version == 1`；`source` ∈ `synthetic | desensitized_replay | counterfactual`；
+  可选 `engine`（缺省 `""`，非字符串拒绝）；未知字段拒绝（避免"以为读了别的路径"）。**`source` 只取 meta，不取 tables/queries**；
+- `tables.json`：必须存在且为 JSON 对象，直接是 表名→表定义 映射（与 bundle 的 `tables` 相同；不接受包裹 list）；表定义校验沿用单 bundle；
+- `queries.jsonl`：必须存在、UTF-8；`splitlines()` 分行，`strip()` 后空行跳过；每行必须是 JSON 对象；
+  坏 JSON → `IndexReviewError("invalid_input")`，**错误消息带行号但不回显该行原文**；总查询数 0 或 > `MAX_REVIEW_QUERIES (1000)` 拒绝；
+  重复 `query_id`、缺失/空 `query_id`、缺 `statement_type`/`plan` 等由同一 `_validate_review_input` 报错；
+- 缺任一必需文件 / 成员是目录（非普通文件）/ 读取失败 / 非 UTF-8 / 单文件超过 20MB → `IndexReviewError("invalid_input")`，
+  不抛裸 `FileNotFoundError`、不创建任何目录/文件；指向目录包之外的 symlink 拒绝（目录内 symlink 按普通成员读取）；
+- 目录路径不存在时按普通文件路径处理 → `IndexReviewError("io_error")`；读目录只读不写（不加锁、不写缓存/输出）。
+
+组装与等价性：成功后组装为
+`{"format_version": 1, "source": meta["source"], "engine": meta.get("engine", ""), "tables": tables, "queries": queries}`，
+再走与单文件相同的 `_validate_review_input`。因此**同内容的目录包与单 JSON bundle 得到完全相同的 `input_sha256` / `review_id` 与报告**
+（canonical JSON 算法未变）。新合成 fixture：`tests/fixtures/fde/index_advisor/synthetic_bundle/`（4 张 `syn_*` 合成表、8 条合成 query，
+含空行跳过、同索引多次命中聚合、小表/覆盖索引/低选择性 skip、UPDATE 只读拒绝、Index Scan no_action；结果 `recommendation_count=2`）。
+
+CLI（同一入口，`--input` 可给文件或目录）：
+
+```powershell
+Set-Location 'G:\Agentwork_v2'
+# 目录包只读生成报告（不写任何文件）
+.\.venv\Scripts\python.exe scripts\fde_index_review.py review --input tests\fixtures\fde\index_advisor\synthetic_bundle --json
+# 目录包人类可读摘要
+.\.venv\Scripts\python.exe scripts\fde_index_review.py review --input tests\fixtures\fde\index_advisor\synthetic_bundle
+# 显式保存（临时 data_dir + 已存在 engagement；可选 --ac）
+.\.venv\Scripts\python.exe scripts\fde_index_review.py review --input tests\fixtures\fde\index_advisor\synthetic_bundle --data-dir <tmp_dir> --engagement <eid> --ac AC-1 --json
+```
+
+- 坏目录包（缺文件 / 坏 JSONL 行 / `format_version != 1` / 坏 `source` / 0 条 / 重复 `query_id`）→ stderr 中文错误含行号或文件名、exit 非 0（2）、无 traceback、不回显大段原文；
+- 结论口径不变：仍是**合成/本地文件基准**，`evidence_level=synthetic_only`、`l3_acceptance=false`、`dba_reviewed=false`、
+  `database_connections=0`、`ddl_executed=false`、`sql_executed=false`；**不是 L3 验收、不替代 DBA 复核**，也不承诺真实效果。

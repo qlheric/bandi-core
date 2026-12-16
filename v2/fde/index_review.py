@@ -9,6 +9,12 @@
   ``not_a_dba_decision=True``，绝不承诺真实效果百分比；
 - 存证仅生成 ``visibility=internal`` 的内部 Evidence（不自动发布、不对客户可见、
   不改 ARD/GoLivePacket、不写 Portal 审计）。
+
+输入形态（TASK-096）：
+- 单 JSON bundle 文件（原有行为，不变）；
+- 目录包：固定读取 ``meta.json`` + ``tables.json`` + ``queries.jsonl`` 三个直接子文件，
+  组装为与单 JSON bundle 等价的 dict 后走同一校验；不跟随 ``$ref``、不读目录中其它文件、
+  只读不写（不创建任何目录/文件/锁/缓存）。
 """
 from __future__ import annotations
 
@@ -25,6 +31,19 @@ from .models import Evidence
 REVIEW_FORMAT_VERSION = 1
 MAX_REVIEW_QUERIES = 1000
 VALID_SOURCES = ia.VALID_SOURCES
+
+# 目录包（TASK-096）：只认这三个固定文件名，不读取 meta 里给出的任意路径
+REVIEW_DIR_META_FILE = "meta.json"
+REVIEW_DIR_TABLES_FILE = "tables.json"
+REVIEW_DIR_QUERIES_FILE = "queries.jsonl"
+REVIEW_DIR_FILES = (
+    REVIEW_DIR_META_FILE,
+    REVIEW_DIR_TABLES_FILE,
+    REVIEW_DIR_QUERIES_FILE,
+)
+# 单个目录包文件的大小上限（20MB）：防误喂超大文件
+MAX_REVIEW_DIR_FILE_BYTES = 20 * 1024 * 1024
+_META_ALLOWED_KEYS = frozenset({"format_version", "source", "engine"})
 
 # evidence_level 口径：无论哪种来源都不自动成为 L3 或 DBA 复核
 EVIDENCE_LEVEL_BY_SOURCE = {
@@ -228,9 +247,161 @@ def _validate_review_input(data: Any) -> None:
 # ---------------------------------------------------------------------------
 # 加载
 # ---------------------------------------------------------------------------
+def _read_dir_file(dir_path: Path, dir_resolved: Path, name: str) -> str:
+    """读取目录包中的一个固定直接子文件（只读、不跟随越界 symlink、有大小上限）。"""
+    child = dir_path / name
+    # 缺文件（含悬空 symlink）→ invalid_input
+    if not child.exists() and not child.is_symlink():
+        raise IndexReviewError("invalid_input", f"目录包缺少必需文件 {name}")
+    try:
+        if child.is_symlink():
+            target = child.resolve()
+            # 不允许 symlink 指向目录包之外（目录内 symlink 视为普通成员）
+            if not target.is_relative_to(dir_resolved):
+                raise IndexReviewError(
+                    "invalid_input", f"目录包文件 {name} 不允许是指向目录外的符号链接"
+                )
+        if not child.is_file():
+            raise IndexReviewError("invalid_input", f"目录包成员 {name} 必须是普通文件")
+        size = child.stat().st_size
+    except OSError as exc:
+        raise IndexReviewError(
+            "invalid_input", f"无法读取目录包文件 {name}: {type(exc).__name__}"
+        ) from exc
+    if size > MAX_REVIEW_DIR_FILE_BYTES:
+        raise IndexReviewError(
+            "invalid_input",
+            f"目录包文件 {name} 大小 {size} 字节超过上限 {MAX_REVIEW_DIR_FILE_BYTES}",
+        )
+    try:
+        return child.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise IndexReviewError(
+            "invalid_input", f"无法读取目录包文件 {name}: {type(exc).__name__}"
+        ) from exc
+
+
+def _load_json_object(text: str, name: str) -> dict[str, Any]:
+    """解析目录包中的单个 JSON 文件并要求是 JSON 对象（错误消息不带原文）。"""
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise IndexReviewError(
+            "invalid_input",
+            f"目录包文件 {name} 非法 JSON: {exc.msg}（第 {exc.lineno} 行第 {exc.colno} 列）",
+        ) from exc
+    if not isinstance(obj, dict):
+        raise IndexReviewError("invalid_input", f"目录包文件 {name} 必须是 JSON 对象")
+    return obj
+
+
+def _validate_meta(meta: dict[str, Any]) -> tuple[str, str]:
+    """校验 meta.json 并返回 (source, engine)。"""
+    unknown = sorted(str(k) for k in meta if k not in _META_ALLOWED_KEYS)
+    if unknown:
+        shown = ", ".join(k[:40] for k in unknown)[:200]
+        raise IndexReviewError("invalid_input", f"目录包 meta.json 含未知字段: {shown}")
+    format_version = meta.get("format_version")
+    if (
+        isinstance(format_version, bool)
+        or not isinstance(format_version, int)
+        or format_version != REVIEW_FORMAT_VERSION
+    ):
+        raise IndexReviewError(
+            "invalid_input",
+            f"目录包 meta.json format_version 必须是 {REVIEW_FORMAT_VERSION}"
+            f"（收到 {format_version!r}）",
+        )
+    source = meta.get("source")
+    if source not in VALID_SOURCES:
+        raise IndexReviewError(
+            "invalid_input",
+            f"目录包 meta.json source 非法: {repr(source)[:80]}，允许 {VALID_SOURCES}",
+        )
+    if "engine" in meta:
+        engine = meta["engine"]
+        if not isinstance(engine, str):
+            raise IndexReviewError("invalid_input", "目录包 meta.json engine 必须是字符串")
+    else:
+        engine = ""
+    return source, engine
+
+
+def _load_queries_jsonl(text: str) -> list[dict[str, Any]]:
+    """按行解析 queries.jsonl：跳过空行，坏行报行号（不吐整行内容），非对象行拒。"""
+    queries: list[dict[str, Any]] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise IndexReviewError(
+                "invalid_input",
+                f"目录包文件 {REVIEW_DIR_QUERIES_FILE} 第 {lineno} 行非法 JSON: "
+                f"{exc.msg}（第 {exc.colno} 列）",
+            ) from exc
+        if not isinstance(obj, dict):
+            raise IndexReviewError(
+                "invalid_input",
+                f"目录包文件 {REVIEW_DIR_QUERIES_FILE} 第 {lineno} 行必须是 JSON 对象",
+            )
+        queries.append(obj)
+        if len(queries) > MAX_REVIEW_QUERIES:
+            raise IndexReviewError(
+                "invalid_input",
+                f"queries 数量超过上限 {MAX_REVIEW_QUERIES}"
+                f"（{REVIEW_DIR_QUERIES_FILE} 第 {lineno} 行）",
+            )
+    if not queries:
+        raise IndexReviewError(
+            "invalid_input", f"目录包文件 {REVIEW_DIR_QUERIES_FILE} 不含任何查询"
+        )
+    return queries
+
+
+def _load_review_dir(dir_path: Path) -> dict[str, Any]:
+    """读取目录包（meta.json + tables.json + queries.jsonl）并校验；只读不写。
+
+    组装为与单 JSON bundle 等价的 dict 后调用同一 ``_validate_review_input``，
+    因此同内容得到相同 canonical JSON → 相同 input_sha256 / review_id。
+    """
+    try:
+        dir_resolved = dir_path.resolve()
+    except OSError as exc:
+        raise IndexReviewError(
+            "invalid_input", f"无法解析目录包路径 {dir_path}: {type(exc).__name__}"
+        ) from exc
+    texts: dict[str, str] = {}
+    for name in REVIEW_DIR_FILES:
+        texts[name] = _read_dir_file(dir_path, dir_resolved, name)
+
+    meta = _load_json_object(texts[REVIEW_DIR_META_FILE], REVIEW_DIR_META_FILE)
+    source, engine = _validate_meta(meta)
+    tables = _load_json_object(texts[REVIEW_DIR_TABLES_FILE], REVIEW_DIR_TABLES_FILE)
+    queries = _load_queries_jsonl(texts[REVIEW_DIR_QUERIES_FILE])
+
+    assembled: dict[str, Any] = {
+        "format_version": REVIEW_FORMAT_VERSION,
+        "source": source,
+        "engine": engine,
+        "tables": tables,
+        "queries": queries,
+    }
+    _validate_review_input(assembled)
+    return assembled
+
+
 def load_review_input(path: str | Path) -> dict[str, Any]:
-    """读取 UTF-8 JSON 审查输入并校验；只读该文件本身，不跟随任何引用、不执行 SQL。"""
+    """读取 UTF-8 JSON 审查输入并校验；只读，不跟随任何引用、不执行 SQL。
+
+    - ``path`` 为普通文件：按单 JSON bundle 读取（原有行为）；
+    - ``path`` 为目录：按目录包读取固定三个文件
+      （``meta.json`` + ``tables.json`` + ``queries.jsonl``）并组装校验。
+    """
     file_path = Path(path)
+    if file_path.is_dir():
+        return _load_review_dir(file_path)
     try:
         text = file_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
