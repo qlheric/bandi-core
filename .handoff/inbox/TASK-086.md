@@ -6,11 +6,11 @@
 | 日期 | 2026-12-16 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-16 脑验收：Console 卫生+读认证+portal-only 68 passed；真 Chrome E2E 1 passed，stderr 无断连堆栈） |
 | **_Boundary:**（只许动） | `scripts/console.py`、`v2/console/server.py`、`tests/unit/test_console_hygiene.py`（新增）、`docs/fde-portal-runbook.md`（新增）、`.handoff/outbox/RESULT-086.md` |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`；允许 `.venv/Scripts/python.exe` 一次内联脚本做唯一命中精确替换并核对 diff（长脚本放仓外临时目录、跑完自删并在回执申报）；不得 commit/push、不得联网装包、不得改 settings、不得调其它 agent |
 | **_Depends:_**（依赖） | 当前 HEAD `553c32b`（已推送）；TASK-083/084 已验收 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 3aec7a1 |
 
 ## 1. 目标
 
