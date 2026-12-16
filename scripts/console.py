@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import io
+import logging
 import os
 import sys
 import webbrowser

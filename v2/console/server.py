@@ -194,6 +194,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -4183,6 +4184,15 @@ class ConsoleHTTPServer(ThreadingHTTPServer):
 
     daemon_threads = True
 
+    #: TASK-086：客户端连接断开类异常（E2E / 浏览器关标签、keep-alive 被重置）——
+    #: Windows 上通常表现为 `ConnectionResetError [WinError 10054/10053]`；
+    #: 它们是正常的客户端行为，**静默**，不往 stderr 打堆栈。
+    CLIENT_DISCONNECT_ERRORS: tuple[type[BaseException], ...] = (
+        ConnectionResetError,
+        BrokenPipeError,
+        ConnectionAbortedError,
+    )
+
     def __init__(
         self,
         server_address: tuple[str, int],
@@ -4194,6 +4204,13 @@ class ConsoleHTTPServer(ThreadingHTTPServer):
         self.app = app
         #: TASK-070：True ⇒ 只暴露 `/portal`、`/portal/...` 与 `/api/portal/*`，其余 404。
         self.portal_only: bool = bool(portal_only)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """TASK-086：只吞客户端断连类异常；其它异常/Error 仍按基类原样打堆栈。"""
+        exc = sys.exc_info()[1]
+        if isinstance(exc, self.CLIENT_DISCONNECT_ERRORS):
+            return
+        super().handle_error(request, client_address)
 
 
 def make_server(
