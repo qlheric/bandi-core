@@ -6,11 +6,11 @@
 | 日期 | 2026-12-16 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-16 脑验收：真实 Chrome E2E 1 passed/9.2s，11 checks 全 true；Portal 回归 93 passed） |
 | **_Boundary:**（只许动） | `scripts/portal_e2e_smoke.mjs`（新增）、`tests/e2e/test_portal_browser.py`（新增）、`.handoff/outbox/RESULT-084.md`；另允许被忽略的 `fde-portal/dist/**` 构建产物 |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、`fde-portal` 下 `npm run build`、运行 Node 脚本与本地 Chrome（不联网、不装包）；允许 `.venv/Scripts/python.exe` 一次内联脚本做唯一命中精确替换；不得 commit/push、不得改 settings、不得调其它 agent |
 | **_Depends:_**（依赖） | 当前 HEAD `f225290`；`scripts/console_smoke.mjs` 可作零依赖 CDP 参考；本机 Chrome/Edge 与 Node 22 已存在 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 5db5186 |
 
 ## 1. 目标
 
