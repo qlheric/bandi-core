@@ -6,11 +6,11 @@
 | 日期 | 2026-12-17 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-17 脑验收：事件账 93 passed；FDE 回归 140 passed） |
 | **_Boundary:**（只许动） | `v2/fde/events.py`（新增）、`tests/unit/test_fde_events.py`（新增）、`docs/fde-event-ledger-kernel.md`（新增）、`.handoff/outbox/RESULT-093.md` |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`；允许 `.venv/Scripts/python.exe` 一次内联脚本做唯一命中精确替换并核对 diff（长脚本放仓外临时目录、跑完自删并申报）；不得 commit/push、不得联网、不得改 settings、不得调其它 agent |
 | **_Depends:_**（依赖） | 当前 HEAD `b44d392`；D-002/D-039/D-043 已 ACCEPTED；TASK-089 生命周期投影已验收 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 6926888 |
 
 ## 1. 目标
 
