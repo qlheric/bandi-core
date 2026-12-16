@@ -6,11 +6,11 @@
 | 日期 | 2026-12-16 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-16 脑验收：Java 选择 28 passed；M1 集成子集 11 passed；全 integration 68 passed） |
 | **_Boundary:**（只许动） | `tests/integration/conftest.py`、`tests/unit/test_m1_java_select.py`（新增）、`.handoff/outbox/RESULT-081.md` |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、只读检查 M1 仓/本机 JDK；允许 `.venv/Scripts/python.exe` 一次性内联脚本对 Boundary 文件做唯一命中精确替换并核对 diff；不得 commit/push、不得联网装包、不得改 settings、不得改 M1 仓、不得调其它 agent |
 | **_Depends:_**（依赖） | 当前 HEAD `9e1318c`（已推送 origin）；M1 仓只读 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 6394ac7 |
 
 ## 1. 目标
 
