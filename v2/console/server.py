@@ -21,7 +21,7 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 
 ## 路由
 
-### 只读（GET，**不鉴权** —— 只绑回环，且**不回显任何凭据**）
+### 只读（GET —— 只绑回环；TASK-083 起生产 `scripts/console.py` 默认 `require_read_auth=True`，内部 `/api/*` 要求 `X-Console-Token`；静态壳/资源与 Portal 面不走内部 token 闸）
 
 | 路由 | 行为 |
 |---|---|
@@ -94,6 +94,9 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 缺 / 错 ⇒ **401** + `{"error":{"code":"unauthorized"}}` + **写一条 `denied` 流水**。
 `POST /api/auth/check` **不查闸**（它就是校验 token 的那个门），
 但 token 错一样回 401。
+
+TASK-083：`require_read_auth=True` 时内部只读 GET `/api/*`（Portal 命名空间与静态壳除外）
+同样要求 `X-Console-Token`；缺 / 错 ⇒ 401 `unauthorized` + 一条 `read.denied` 流水（不写 token 原值）。
 
 ## 红线（本文件怎么守住）
 
@@ -763,6 +766,9 @@ class ConsoleApp:
     agent_factory: Any = None
     #: **工作区准备函数**（可注入；`None` ⇒ 真 worktree+lease；单测可 no-op）。
     workspace_fn: Any = None
+    #: TASK-083：内部只读 GET `/api/*` 是否要求 `X-Console-Token`
+    #: （默认 False 保持直接构造 ConsoleApp 的测试/嵌入兼容；生产 CLI 默认模式显式打开）。
+    require_read_auth: bool = False
     #: DSH home（调度读/写的根；`None` ⇒ 按候选位置探测；单测可注入）。
     dsh_home: Path | None = None
 
@@ -1587,6 +1593,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._serve_logo(parts[2])
                 return
             if parts[:1] == ["api"]:
+                # TASK-083：内部只读 GET 闸（Portal 已分流；静态壳/资源在更前面已返回；
+                # portal-only 已在上面 404 ⇒ 这里只保护内部 /api/*）。
+                if (self.app.require_read_auth and parsed.path.startswith("/api/")
+                        and not self._check_read_token(parsed.path)):
+                    return
                 self._serve_api(parts[1:], urllib.parse.parse_qs(parsed.query))
                 return
         except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈
@@ -1787,6 +1798,25 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             "write.denied",
             actor="anonymous",
             target={"method": method, "path": "/" + "/".join(parts)},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="token 缺失或不对",
+        )
+        self._send_coded_error(401, "unauthorized", "缺少或错误的 X-Console-Token。")
+        return False
+
+    def _check_read_token(self, path: str) -> bool:
+        """内部只读 GET 的 token 闸（TASK-083）—— 放行返回 True，拦下返回 False（已回 401）。
+
+        缺 / 错 token ⇒ 401 unauthorized + 一条 read.denied 流水（不写 token 原值）；
+        拦截时不调用 _serve_api ⇒ 不读取、不返回任何内部数据。
+        """
+        token = self.app.get_token()
+        if auth_mod.require_token(self.headers, token):
+            return True
+        self.app.get_write_log().append(
+            "read.denied",
+            actor="anonymous",
+            target={"method": "GET", "path": path},
             result=_WRITE_LOG_MODULE.RESULT_DENIED,
             error="token 缺失或不对",
         )

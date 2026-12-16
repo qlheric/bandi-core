@@ -9,7 +9,7 @@ import { $, esc, shortTime, num, bytes, badge, drawerSkeleton, kv, fmtAuditPaylo
    本地控制台的页面逻辑（**原生 JS，无框架**）
 
    纪律：
-   * **只读接口不带凭据**；**写接口一律带 `X-Console-Token`**；
+   * **内部读写接口一律带 `X-Console-Token`**（TASK-083：只读 401 也复用同一 token 框）；静态壳不带；
    * **不假装** —— 空数据要显示具体原因，不留空白框；
    * **每 15 秒**只刷**当前页签**的数据（不是全刷 ⇒ 不打爆本机）；
    * **token 不进 URL、不进日志、不进 localStorage 以外的地方**。
@@ -65,6 +65,8 @@ let source = "";
 let consoleToken = "";
 /** 401 之后「等老大输 token」的 Promise 求解器（`null` = 现在没有人在等）。 */
 let tokenRetryResolve = null;
+/** 共享的「等 token」Promise（TASK-083：并发 401 只弹一次框，保存/取消时清空）。 */
+let tokenRetryPromise = null;
 
 /** token 在 localStorage 里的键名。 */
 const TOKEN_STORE_KEY = "bandi.console.token";
@@ -77,12 +79,19 @@ const TOKEN_STORE_KEY = "bandi.console.token";
 /** 数字千分位。 */
 /** 字节数 ⇒ 人类可读。 */
 /** 状态徽标（state: ok / bad / warn / idle）。 */
-/** 取数据（**只读** ⇒ 不带 token）。 */
-async function getJSON(path) {
-  const resp = await fetch(path, { headers: { "Accept": "application/json" } });
+/** 取数据（内部只读 GET：有 token 就带 `X-Console-Token`；401 ⇒ 共享 token 框，只重试一次）。 */
+async function getJSON(path, retried) {
+  const headers = { "Accept": "application/json" };
+  if (consoleToken) { headers["X-Console-Token"] = consoleToken; }
+  const resp = await fetch(path, { headers: headers });
   let payload = null;
   try { payload = await resp.json(); } catch (err) { payload = null; }
-  return { status: resp.status, ok: resp.ok, payload: payload };
+  const res = { status: resp.status, ok: resp.ok, payload: payload };
+  if (resp.status !== 401) { return res; }
+  if (retried) { return res; }         // 已重试过一次还 401 ⇒ 原样返回（不许死循环）
+  const gave = await requestToken();
+  if (!gave) { return res; }           // 老大取消了 ⇒ 如实把 401 带回去
+  return getJSON(path, true);          // 带 token 重试一次
 }
 
 /** 错误说明（从响应体里挖 —— Phase 2 的错误体是 `{error:{code,message}}`）。 */
@@ -141,18 +150,21 @@ function saveToken(value) {
 /** 打开 token 输入框 ⇒ 返回一个 Promise（老大输完 ⇒ 解析成 `true`；取消 ⇒ `false`）。
 
 **为什么用 Promise 而不是「传一个回调」**：
-调用方（`postJSON`）要**等**老大输完 token 才知道**最终**的结果
+调用方（`getJSON` / `postJSON`）要**等**老大输完 token 才知道**最终**的结果
 ⇒ 回调式写法会让「重试的结果」与「第一次的结果」打架
 （真机实测：审批成功了，页面却还挂着「没成」的提示，列表也不刷新）。
 */
 function requestToken() {
-  return new Promise(function (resolve) {
+  // TASK-083：共享进行中的 Promise —— 多个并发 GET/POST 同时 401 只弹一个 token 框。
+  if (tokenRetryPromise) { return tokenRetryPromise; }
+  tokenRetryPromise = new Promise(function (resolve) {
     tokenRetryResolve = resolve;
     $("token-err").textContent = "";
     $("token-input").value = consoleToken || "";
     $("tokenbox").classList.add("is-open");
     $("token-input").focus();
   });
+  return tokenRetryPromise;
 }
 
 /** 关掉 token 输入框（**不**结算 Promise —— 由调用方决定）。 */
@@ -1854,14 +1866,16 @@ $("token-save").addEventListener("click", function () {
   saveToken(value);
   const resolve = tokenRetryResolve;
   tokenRetryResolve = null;
+  tokenRetryPromise = null;         // TASK-083：清空共享 Promise，下一次 401 重新开框
   closeTokenBox();
   $("token-err").textContent = "";
-  if (resolve) { resolve(true); }   // 放行等待中的那次写请求
+  if (resolve) { resolve(true); }   // 放行等待中的读写请求
 });
 
 $("token-cancel").addEventListener("click", function () {
   const resolve = tokenRetryResolve;
   tokenRetryResolve = null;
+  tokenRetryPromise = null;         // TASK-083：清空共享 Promise
   closeTokenBox();
   if (resolve) { resolve(false); }  // 老大取消 ⇒ 如实把 401 带回去
 });

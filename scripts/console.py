@@ -21,7 +21,8 @@ Tauri 作为后续可选壳（**数据层不变，只是换壳**）。
 其余路径（含内部 GET / 写接口，即使带内部 token）一律 404 —— 这是客户反向代理**唯一**应指向的监听。
 * 用独立实例锁 `console/portal.lock` ⇒ 与内部控制台（`console/console.lock`）同 data_dir 可共存；
 * 不启动内部审批 worker、不启动 Orca watcher；
-* ⚠️ 默认内部端口的只读 GET **仍未鉴权**（本单不改）⇒ 内部端口绝不能给客户反代。
+* TASK-083：默认模式内部只读 GET `/api/*` 也要求写 token（`require_read_auth=True`）；
+  portal-only 监听不启用内部读闸（且非门户路径一律 404）。
 
 **M1 地址**：环境变量 `M1_BASE_URL` 优先，缺省 `http://127.0.0.1:18085`。
 """
@@ -167,7 +168,10 @@ def main(argv: list[str] | None = None) -> int:
     atexit.register(instance_lock.release)
 
     app = console_server.ConsoleApp(
-        m1_base_url=m1_base_url, approval_worker=approval_worker
+        m1_base_url=m1_base_url,
+        approval_worker=approval_worker,
+        # TASK-083：默认内部模式要求内部读 token；portal-only 客户面不启用内部读闸。
+        require_read_auth=not portal_only,
     )
 
     try:
@@ -192,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         url = base_url
         print(f"本地控制台已启动： {url}")
         print(f"  M1 地址：{m1_base_url}（页面只显示地址，**不显示任何凭据**）")
+        print("  内部读接口已要求写 token（浏览器首次会提示输入）。")
         print(f"  兜底数据源：{app.chain_log}")
     print("  Ctrl-C 停。")
 

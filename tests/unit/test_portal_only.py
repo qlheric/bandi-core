@@ -475,6 +475,7 @@ def test_cli_main_portal_only_routing(cli_env, capsys) -> None:
     assert rec["make_server"] == [{"host": "127.0.0.1", "port": 18999, "portal_only": True}]
     assert rec["worker"] == 0 and rec["watcher"] == 0
     assert rec["app"][0].get("approval_worker") is None
+    assert rec["app"][0].get("require_read_auth") is False   # TASK-083：portal-only 不开内部读闸
     assert rec["open"] == ["http://127.0.0.1:18999/portal/"]
     assert "仅暴露 /portal/ 与 /api/portal/*" in out
     assert (data / "console" / "portal.lock").is_file()
@@ -486,6 +487,7 @@ def test_cli_main_default_mode_unchanged(cli_env, capsys) -> None:
     out = capsys.readouterr().out
     assert rec["make_server"] == [{"host": "127.0.0.1", "port": 18999, "portal_only": False}]
     assert rec["worker"] == 1 and rec["watcher"] == 1
+    assert rec["app"][0].get("require_read_auth") is True    # TASK-083：默认模式开内部读闸
     assert rec["open"] == ["http://127.0.0.1:18999/"]
     assert "仅暴露" not in out
     assert "控制台停了。" in out          # 默认模式退出提示原文保留
