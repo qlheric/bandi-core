@@ -31,16 +31,8 @@ const PAGES: Array<{ key: PageKey; label: string; code: string }> = [
   { key: 'requests', label: 'Requests & Approvals', code: '04' },
 ]
 
-/** 阶段顺序与 v2/fde/models.py STAGES 一致 */
-const STAGES: Array<{ key: string; label: string }> = [
-  { key: 'draft', label: '草拟' },
-  { key: 'discovery', label: '调研' },
-  { key: 'design', label: '设计' },
-  { key: 'build', label: '构建' },
-  { key: 'prove', label: '验证' },
-  { key: 'go_live', label: '上线' },
-  { key: 'operate', label: '运营' },
-]
+// TASK-089 / D-043：客户交付阶段条只消费后端 lifecycle 投影的客户四步
+// （view.lifecycle.customer_steps / customer_index）；旧七段 STAGES 已移除。
 
 const AC_STATE: Record<string, string> = {
   pending: '待批准',
@@ -478,24 +470,29 @@ function todos(view: EngagementView, session: SessionView, d: Derived): string[]
 
 function OverviewPage({ view, session }: { view: EngagementView; session: SessionView }) {
   const d = useMemo(() => derive(view), [view])
-  const stage = view.engagement?.stage || ''
-  const stageIdx = STAGES.findIndex((s) => s.key === stage)
+  // TASK-089：交付阶段 = 客户四步；未知 index=-1 给空/未知提示不崩
+  const steps = view.lifecycle?.customer_steps ?? []
+  const stepIdx = view.lifecycle?.customer_index ?? -1
   const gl = view.approvals?.go_live
   const list = todos(view, session, d)
 
   return (
     <div className="grid">
       <Panel title="交付阶段" code="STG">
-        <ol className="stagebar">
-          {STAGES.map((s, i) => (
-            <li key={s.key} className={i < stageIdx ? 'is-done' : i === stageIdx ? 'is-current' : ''}>
-              <span className="stage-dot" />
-              <span className="stage-label">{s.label}</span>
-              <span className="mono small dim">{s.key}</span>
-            </li>
-          ))}
-        </ol>
-        {stageIdx < 0 && <Empty text={`阶段未知：${stage || '—'}`} />}
+        {steps.length ? (
+          <ol className="stagebar" style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}>
+            {steps.map((s, i) => (
+              <li key={s.key} className={i < stepIdx ? 'is-done' : i === stepIdx ? 'is-current' : ''}>
+                <span className="stage-dot" />
+                <span className="stage-label">{s.label}</span>
+                <span className="mono small dim">{s.short}</span>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <Empty text="交付阶段未知" />
+        )}
+        {stepIdx < 0 && <Empty text="交付阶段未知：当前步骤未映射" />}
       </Panel>
 
       <Panel title="当前下一步" code="NXT">

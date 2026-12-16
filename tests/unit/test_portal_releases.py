@@ -273,6 +273,10 @@ def test_a_unpublished_view_is_safe_shell_and_leaks_nothing(server, data_dir) ->
     # 内核直调同样是安全壳
     view = http_api.engagement_view(data_dir, "e1")
     assert view["snapshot_sha256"] == "" and view["ard"] is None
+    # TASK-089：安全壳也带顶层 lifecycle（stage=prove → phase2 / poc）
+    assert view["lifecycle"]["legacy_stage"] == "prove"
+    assert view["lifecycle"]["internal_phase"]["key"] == "phase2"
+    assert view["lifecycle"]["customer_step"]["key"] == "poc"
     _assert_no_secrets(json.dumps(view, ensure_ascii=False))
 
     # 批准 / OTP：空 / 任意 / live 现算 SHA 全部 409

@@ -51,6 +51,7 @@ from . import snapshots as portal_snapshots
 from . import store as portal_store
 from . import uploads as portal_uploads
 from .models import InviteError, PortalError, Session, SessionError
+from v2.fde.lifecycle import lifecycle_for   # TASK-089：D-043 生命周期投影（唯一映射源）
 
 # ---------------------------------------------------------------- 常量 / 可注入点
 
@@ -484,6 +485,10 @@ def engagement_view(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     payload = snap.payload if snap is not None else shell
     current_sha = snap.sha256 if snap is not None else ""
     names = _display_names(data_dir, engagement_id)
+    # TASK-089：lifecycle 是响应派生字段（不进快照 payload / 不参与快照 sha）；
+    # stage 取客户已发布 payload 的 engagement.stage，无发布安全壳时取安全壳 engagement.stage。
+    eng_view = payload.get("engagement")
+    eng_stage = eng_view.get("stage") if isinstance(eng_view, dict) else None
     return {
         # TASK-069：客户当前审阅的版本；所有批准 / OTP 请求必须原样回传它（TASK-071：= 已发布版本）
         "snapshot_sha256": current_sha,
@@ -498,6 +503,8 @@ def engagement_view(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         },
         "change_requests": [cr.as_dict() for cr in portal_cr.list_change_requests(data_dir, engagement_id)],
         "uploads": [_upload_view(up) for up in portal_uploads.list_uploads(data_dir, engagement_id)],
+        # TASK-089：D-043 客户四步 / 内部五段投影（source=legacy_stage_mapping，未知不崩）
+        "lifecycle": lifecycle_for(eng_stage if isinstance(eng_stage, str) else None),
     }
 
 

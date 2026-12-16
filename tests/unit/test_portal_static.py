@@ -219,6 +219,31 @@ def test_only_reads_inside_dist(dist: Path, monkeypatch: pytest.MonkeyPatch) -> 
         assert not p.name.startswith(".")
 
 
+def test_frontend_lifecycle_projection_four_customer_steps() -> None:
+    """TASK-089 / D-043：Portal 交付阶段条只消费 lifecycle.customer_steps / customer_index（客户四步）；
+    旧七段 STAGES 数组与展示已移除；types.ts 有 LifecycleProjection 且 EngagementView 带 lifecycle。
+    修复前：App.tsx 内嵌七段 STAGES 数组按 view.engagement.stage 找下标 → 红。"""
+    src = _sources()
+    app = _strip_comments(src["App.tsx"])
+    types = _strip_comments(src["types.ts"])
+    assert "interface LifecycleStep" in types and "interface LifecycleProjection" in types
+    m = re.search(r"export interface EngagementView \{(.*?)\n\}", types, re.S)
+    assert m and re.search(r"^\s*lifecycle: LifecycleProjection$", m.group(1), re.M)
+    for needle in ("view.lifecycle?.customer_steps", "view.lifecycle?.customer_index",
+                   "steps.map(", "customer_steps", "customer_index"):
+        assert needle in app, needle
+    assert "const STAGES" not in app
+    # 旧七段作为阶段 UI 数组不再出现
+    assert not re.search(r"'draft'\s*,\s*'discovery'", app)
+    for legacy_label in ("草拟", "调研", "构建", "运营"):
+        assert legacy_label not in app, legacy_label
+    # 旧七段 key 不作为阶段字面量出现（go_live 仍合法出现在 approvals['go_live'] 键路径）
+    for legacy_key in ("draft", "discovery", "design", "build", "prove", "operate"):
+        assert not re.search(rf"'{legacy_key}'", app), legacy_key
+    assert not re.search(r"(?<!\[)='go_live'|'go_live'\s*:", app)
+    assert not re.search(r"\{\s*key:\s*'go_live'", app)
+
+
 # ---------------------------------------------------------------- 前端源码静态扫描
 
 def _strip_comments(text: str) -> str:

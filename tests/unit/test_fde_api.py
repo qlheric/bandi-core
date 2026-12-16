@@ -135,6 +135,37 @@ def test_portal_dual_signoff_is_the_only_authority(tmp_path: Path, monkeypatch: 
     assert snapshots.current_snapshot_sha(tmp_path, "e1") == sha
 
 
+def test_list_and_detail_include_lifecycle_projection(tmp_path: Path) -> None:
+    """TASK-089：列表 / 详情带 lifecycle（design → phase1 / requirements），旧字段与 raw engagement 不变。"""
+    _seed(tmp_path)
+    item = api.list_engagements(tmp_path)[0]
+    detail = api.engagement_detail(tmp_path, "e1")
+    for proj in (item["lifecycle"], detail["lifecycle"]):
+        assert proj["source"] == "legacy_stage_mapping"
+        assert proj["legacy_stage"] == "design"
+        assert proj["internal_phase"]["key"] == "phase1"
+        assert proj["customer_step"]["key"] == "requirements"
+        assert proj["internal_index"] == 1 and proj["customer_index"] == 0
+        assert len(proj["internal_phases"]) == 5 and len(proj["customer_steps"]) == 4
+    assert set(detail["engagement"]) == {"tenant_id", "engagement_id", "customer", "title", "stage", "data_level", "created_at"}
+    assert "lifecycle" not in detail["engagement"]
+    assert item["stage"] == detail["engagement"]["stage"] == "design"
+
+
+def test_fde_ui_consumes_lifecycle_static_guard() -> None:
+    """TASK-089：fde-ui 消费 lifecycle 投影；旧七段 STAGES 标签数组已移除。"""
+    app = APP_TSX.read_text(encoding="utf-8")
+    types = TYPES_TS.read_text(encoding="utf-8")
+    assert "interface LifecycleStep" in types and "interface LifecycleProjection" in types
+    assert "lifecycle: LifecycleProjection" in types
+    for needle in ("lifecycle.internal_phases", "lifecycle.internal_index",
+                   "lifecycle.customer_step"):
+        assert needle in app, needle
+    assert "const STAGES" not in app
+    for legacy in ("'草稿'", "'发现'", "'构建'", "'验证'", "'上线'", "'运营'"):
+        assert legacy not in app, legacy
+
+
 def test_fde_ui_consumes_readiness_static_guard() -> None:
     """前端静态守护：sign-off 不再看 raw packet.status；eval/shadow 存在不显示 PASS；types 有 Readiness。"""
     app = APP_TSX.read_text(encoding="utf-8")

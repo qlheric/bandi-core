@@ -323,7 +323,12 @@ def test_engagement_view_is_client_only(portal, data_dir) -> None:
     assert r.status == 200
     v = r.json
     assert set(v) == {"snapshot_sha256", "engagement", "ard", "acceptance", "evidence", "packet",
-                      "approvals", "change_requests", "uploads"}
+                      "approvals", "change_requests", "uploads", "lifecycle"}
+    # TASK-089：顶层 lifecycle 为旧 stage 兼容投影（fixture stage=prove → phase2 / poc）
+    assert v["lifecycle"]["source"] == "legacy_stage_mapping"
+    assert v["lifecycle"]["internal_phase"]["key"] == "phase2"
+    assert v["lifecycle"]["customer_step"]["key"] == "poc"
+    assert v["lifecycle"]["internal_index"] == 2 and v["lifecycle"]["customer_index"] == 1
     assert v["engagement"]["engagement_id"] == "e1"
     assert [e["evidence_id"] for e in v["evidence"]] == ["ev-client"]
     assert v["packet"]["evidence_ids"] == ["ev-client"]

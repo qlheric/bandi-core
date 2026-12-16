@@ -1,6 +1,25 @@
 export type DataLevel = 'L1' | 'L2' | 'L3'
 export type Stage = 'draft' | 'discovery' | 'design' | 'build' | 'prove' | 'go_live' | 'operate'
 
+// TASK-089 / D-043：生命周期投影（v2/fde/lifecycle.py 的唯一映射输出；source=legacy_stage_mapping / unknown）
+export interface LifecycleStep {
+  key: string
+  label: string
+  short: string
+}
+
+export interface LifecycleProjection {
+  legacy_stage: string
+  /** legacy_stage_mapping（已知旧 stage 兼容映射）/ unknown（未知或缺失） */
+  source: string
+  internal_phase: LifecycleStep | null
+  customer_step: LifecycleStep | null
+  internal_phases: LifecycleStep[]
+  customer_steps: LifecycleStep[]
+  internal_index: number
+  customer_index: number
+}
+
 // TASK-073：客户批准唯一权威 = Portal 审批记录（当前已发布快照）派生；GoLivePacket 不参与
 export type GoLiveState =
   | 'unpublished'
@@ -45,6 +64,8 @@ export interface EngagementSummary {
   packet_status: 'missing' | 'draft' | 'ready' | 'signed'
   next_action: string
   readiness: Readiness
+  /** TASK-089：D-043 客户四步 / 内部五段投影（派生字段，不来自签认事件） */
+  lifecycle: LifecycleProjection
 }
 
 export interface AcceptanceCriterion {
@@ -100,4 +121,6 @@ export interface EngagementDetail {
   /** FDE 内部准备材料（raw），不是客户签认依据 */
   packet: GoLivePacket | null
   readiness: Readiness
+  /** TASK-089：顶层 D-043 生命周期投影 */
+  lifecycle: LifecycleProjection
 }

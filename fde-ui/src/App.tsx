@@ -5,21 +5,14 @@ import type {
   EngagementDetail,
   EngagementSummary,
   Evidence,
+  LifecycleProjection,
   Readiness,
-  Stage,
 } from './types'
 
 type View = 'list' | 'overview' | 'ard' | 'evidence'
 
-const STAGES: Array<{ id: Stage; label: string; short: string }> = [
-  { id: 'draft', label: '草稿', short: 'DR' },
-  { id: 'discovery', label: '发现', short: 'DS' },
-  { id: 'design', label: '设计', short: 'DS' },
-  { id: 'build', label: '构建', short: 'BD' },
-  { id: 'prove', label: '验证', short: 'PV' },
-  { id: 'go_live', label: '上线', short: 'GL' },
-  { id: 'operate', label: '运营', short: 'OP' },
-]
+// TASK-089 / D-043：旧七段 STAGES 标签已停用；阶段展示只消费后端 lifecycle 投影
+// （客户四步 customer_steps / 内部五段 internal_phases）。
 
 const VIEW_META: Record<View, { index: string; title: string; sub: string }> = {
   list: { index: '01', title: 'DELIVERY BOARD', sub: '客户交付项目 / 只读态势' },
@@ -44,8 +37,14 @@ function dataTone(level: DataLevel) {
   return level === 'L1' ? 'safe' : level === 'L2' ? 'warn' : 'danger'
 }
 
-function stageIndex(stage: Stage) {
-  return Math.max(0, STAGES.findIndex((item) => item.id === stage))
+/** 当前内部阶段短码（未知 index=-1 时给 '—'） */
+function internalShort(lifecycle: LifecycleProjection) {
+  return lifecycle.internal_phase?.short ?? '—'
+}
+
+/** 当前内部阶段标签（未知 index=-1 时给未知提示） */
+function internalLabel(lifecycle: LifecycleProjection) {
+  return lifecycle.internal_phase?.label ?? '阶段未知'
 }
 
 // TASK-073：客户签认唯一权威 = readiness（Portal 当前发布上的 AC 全批 + Go-Live 双签）。
@@ -94,16 +93,21 @@ function Metric({
   )
 }
 
-function StageTrack({ stage }: { stage: Stage }) {
-  const active = stageIndex(stage)
+function StageTrack({ lifecycle }: { lifecycle: LifecycleProjection }) {
+  // TASK-089：内部五段阶段条，只消费 lifecycle.internal_phases / internal_index
+  const active = lifecycle.internal_index
   return (
-    <div className="stage-track" aria-label={`当前阶段：${STAGES[active]?.label ?? stage}`}>
-      {STAGES.map((item, index) => (
+    <div
+      className="stage-track stage-track--internal"
+      style={{ gridTemplateColumns: `repeat(${lifecycle.internal_phases.length}, minmax(0, 1fr))` }}
+      aria-label={`当前内部阶段：${internalLabel(lifecycle)}`}
+    >
+      {lifecycle.internal_phases.map((item, index) => (
         <div
           className={`stage-track__node ${index < active ? 'is-done' : ''} ${
             index === active ? 'is-active' : ''
           }`}
-          key={item.id}
+          key={item.key}
         >
           <span className="stage-track__dot" />
           <span className="stage-track__label">{item.label}</span>
@@ -354,7 +358,8 @@ function App() {
                   <h2>{current.title}</h2>
                   <div className="eng-head__meta">
                     <span>{current.engagement_id}</span>
-                    <span>STAGE {STAGES[stageIndex(current.stage)]?.short}</span>
+                    <span>{internalShort(detail.lifecycle)} · {internalLabel(detail.lifecycle)}</span>
+                    <span>客户步骤 {detail.lifecycle.customer_step?.short ?? '—'} · {detail.lifecycle.customer_step?.label ?? '未知'}</span>
                     <DataBadge level={current.data_level} />
                   </div>
                 </div>
@@ -372,7 +377,7 @@ function App() {
                 </div>
               </section>
 
-              <StageTrack stage={current.stage} />
+              <StageTrack lifecycle={detail.lifecycle} />
 
               {view === 'overview' && (
                 <Overview
@@ -406,7 +411,7 @@ function ListView({
   const [filter, setFilter] = useState<'all' | 'attention' | 'active'>('all')
   const visible = items.filter((item) => {
     if (filter === 'attention') return item.next_action.includes('补') || item.next_action.includes('签')
-    if (filter === 'active') return item.stage !== 'operate'
+    if (filter === 'active') return item.lifecycle.internal_phase?.key !== 'phase4'
     return true
   })
   return (
@@ -454,8 +459,8 @@ function ListView({
                 <small>{item.customer}</small>
               </span>
               <span className="row__stage">
-                <i className={`dot dot--${item.stage}`} />
-                {STAGES[stageIndex(item.stage)]?.label}
+                <i className={`dot dot--${item.lifecycle.internal_phase?.key ?? 'unknown'}`} />
+                {internalLabel(item.lifecycle)}
               </span>
               <span className="row__progress">
                 <Progress covered={item.ac_covered} total={item.ac_total} />

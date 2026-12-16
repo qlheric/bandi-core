@@ -28,6 +28,25 @@ export interface RedeemResponse {
   csrf_token: string
 }
 
+/** TASK-089 / D-043：生命周期投影（v2/fde/lifecycle.py 的唯一映射输出；source=legacy_stage_mapping / unknown） */
+export interface LifecycleStep {
+  key: string
+  label: string
+  short: string
+}
+
+export interface LifecycleProjection {
+  legacy_stage: string
+  /** legacy_stage_mapping（已知旧 stage 兼容映射）/ unknown（未知或缺失） */
+  source: string
+  internal_phase: LifecycleStep | null
+  customer_step: LifecycleStep | null
+  internal_phases: LifecycleStep[]
+  customer_steps: LifecycleStep[]
+  internal_index: number
+  customer_index: number
+}
+
 /** snapshots.ENGAGEMENT_FIELDS */
 export interface EngagementInfo {
   tenant_id: string | null
@@ -164,6 +183,8 @@ export interface EngagementView {
   }
   change_requests: ChangeRequest[]
   uploads: PortalUpload[]
+  /** TASK-089：D-043 客户四步 / 内部五段投影（派生字段，不来自签认事件） */
+  lifecycle: LifecycleProjection
 }
 
 export interface CrDraft {

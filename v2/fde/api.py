@@ -4,6 +4,9 @@ TASK-073：客户 AC 批准 + Go-Live 双签的唯一权威 = Portal 审批记�
 由 v2.portal.readiness.client_readiness 只读派生。列表 / 详情都带 ``readiness``；
 ``packet_status`` 与 ``next_action`` 只消费 readiness，raw ``GoLivePacket.status == "signed"``
 （FDE 手工签）不再冒充客户已签。本模块只读，不回写 packet / 不发布 / 不改审批。
+
+TASK-089：列表 / 详情新增派生字段 ``lifecycle``（D-043 客户四步 / 内部五段投影），
+唯一映射源是 v2.fde.lifecycle.lifecycle_for；仅投影旧 stage，不改存储 / 校验。
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from typing import Any
 from v2.portal.readiness import client_readiness
 
 from . import store
+from .lifecycle import lifecycle_for
 
 
 def _engagement_root(data_dir: Path) -> Path:
@@ -132,6 +136,8 @@ def list_engagements(data_dir: Path) -> list[dict[str, Any]]:
                     ard=ard, packet=packet, covered=covered, total=len(acs), readiness=readiness,
                 ),
                 "readiness": readiness,
+                # TASK-089：D-043 生命周期投影（派生字段，不改 raw engagement 字段）
+                "lifecycle": lifecycle_for(engagement.get("stage")),
             }
         )
     return items
@@ -163,4 +169,6 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         # raw packet 仅是 FDE 准备材料；客户签认结论只在 readiness（TASK-073）
         "packet": packet,
         "readiness": client_readiness(data_dir, engagement_id),
+        # TASK-089：顶层派生投影；内部 engagement raw dict 键集合不动
+        "lifecycle": lifecycle_for(engagement.get("stage")),
     }
