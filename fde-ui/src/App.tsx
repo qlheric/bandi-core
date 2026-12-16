@@ -50,9 +50,10 @@ function stageIndex(stage: Stage) {
 
 // TASK-073：客户签认唯一权威 = readiness（Portal 当前发布上的 AC 全批 + Go-Live 双签）。
 // raw packet.status 只是 FDE 准备材料：手工 signed 一律降级为 ready，不冒充客户已签。
+// TASK-088：客户签认看 client_approved（实际双签），不因复盘逾期导致 ready=false 而显示客户未签。
 function effectivePacketStatus(raw: string | undefined, readiness: Readiness) {
   if (!raw) return 'missing'
-  if (readiness.ready) return 'signed'
+  if (readiness.client_approved) return 'signed'
   return raw === 'draft' ? 'draft' : 'ready'
 }
 
@@ -526,6 +527,7 @@ function Overview({
 }) {
   const openAcs = detail.acceptance.filter((item) => !item.covered)
   const invalid = detail.evidence.filter((item) => item.invalidated_by)
+  const overdueIds = detail.readiness.emergency_post_review_overdue
   return (
     <div className="overview">
       <section className="command">
@@ -594,8 +596,16 @@ function Overview({
             <div><span>ARD</span><b>{detail.ard?.status === 'locked' ? 'LOCKED' : 'DRAFT'}</b></div>
             <div><span>EVAL</span><b>{validEvidence.some((e) => e.kind === 'eval') ? '已关联' : '未验证'}</b></div>
             <div><span>SHADOW</span><b>{validEvidence.some((e) => e.kind === 'shadow') ? '已关联' : '未验证'}</b></div>
-            <div><span>SIGN-OFF</span><b>{detail.readiness.ready ? 'SIGNED' : 'WAITING'}</b></div>
+            <div><span>SIGN-OFF</span><b>{detail.readiness.client_approved ? 'SIGNED' : 'WAITING'}</b></div>
           </div>
+          <p className="note">可进入运营（readiness.ready）：{detail.readiness.ready ? '是' : '否'}</p>
+          {detail.readiness.emergency_overdue && (
+            <p className="warning">
+              紧急变更复盘逾期（涉及 {overdueIds.length ? overdueIds.join('、') : '—'}）：
+              客户已签认且已放行不撤销；阻止进入 Operate 与下一次 release publish，
+              请先用 cr post-review 登记复盘后恢复。
+            </p>
+          )}
           {invalid.length > 0 && (
             <p className="warning">变更后有 {invalid.length} 条旧证据失效；必须重新验证，不能直接上线。</p>
           )}
@@ -608,7 +618,7 @@ function Overview({
               Runbook / 回滚
               {validEvidence.some((e) => e.kind === 'runbook') ? '（已关联，未验证）' : ''}
             </li>
-            <li className={detail.readiness.ready ? 'is-ok' : ''}>
+            <li className={detail.readiness.client_approved ? 'is-ok' : ''}>
               客户 owner 签字（{goLiveLabel(detail.readiness.go_live_state)}）
             </li>
             <li>独立操作演练</li>
@@ -733,7 +743,7 @@ function EvidenceView({ detail }: { detail: EngagementDetail }) {
               Runbook 实测
               {validEvidence.some((e) => e.kind === 'runbook') ? '（已关联，未验证）' : '（未验证）'}
             </li>
-            <li className={readiness.ready ? 'is-ok' : ''}>
+            <li className={readiness.client_approved ? 'is-ok' : ''}>
               客户 owner 签字（{goLiveLabel(readiness.go_live_state)}）
             </li>
             <li>

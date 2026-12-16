@@ -13,7 +13,11 @@
     python scripts/fde_portal_admin.py evidence set-visibility <engagement_id> <evidence_id> --visibility client
     python scripts/fde_portal_admin.py cr list <engagement_id>
     python scripts/fde_portal_admin.py cr assess <engagement_id> <cr_id> --risk-tier high --impact-analysis "..."
+    python scripts/fde_portal_admin.py cr assess <engagement_id> <cr_id> --risk-tier standard \\
+        --impact-analysis "..." --catalog-ref std-export --catalog-version 2026.1
     python scripts/fde_portal_admin.py cr emergency-lead <engagement_id> <cr_id> --decision approved
+    python scripts/fde_portal_admin.py cr post-review <engagement_id> <cr_id> \\
+        --summary "复盘结论" --evidence-ref incident-42 [--evidence-ref postmortem-7]
     python scripts/fde_portal_admin.py status <engagement_id>
 
 全局选项：`--data-dir PATH`、`--json`（机器可读输出；写在子命令前或后均可）。
@@ -23,6 +27,8 @@
   不写任何文件 / 审计 / 日志（磁盘只存 sha256 哈希）。
 - `invite list` 绝不返回 token / token_hash。
 - `release preview` 只读，不写指针/快照/outbox；发布只能显式 `release publish`。
+- TASK-088：`release preview` 只读展示 `publish_blockers`（紧急变更复盘逾期）；`release publish`
+  遇到逾期阻塞返回清晰错误 + 非 0；`cr post-review` 只登记复盘结论（不可重复覆盖）。
 """
 
 from __future__ import annotations
@@ -41,6 +47,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from v2.portal import admin  # noqa: E402
 from v2.portal.models import PortalError  # noqa: E402
+from v2.portal.snapshots import SnapshotError  # noqa: E402
 
 #: 默认客户门户地址（与 Console portal-only 监听口径一致）
 DEFAULT_PORTAL_BASE_URL = "http://127.0.0.1:18087"
@@ -109,12 +116,27 @@ def _cmd_release_preview(args: argparse.Namespace) -> int:
           f"  证据数: {len(cand.get('evidence') or [])}")
     packet = cand.get("packet")
     print(f"  packet: {packet.get('status') if isinstance(packet, dict) else '-'}")
+    # TASK-088：发布阻塞项（只读展示；逾期未复盘紧急变更会阻止 release publish）
+    blockers = result.get("publish_blockers") or []
+    if blockers:
+        print("发布阻塞项（必须先补复盘后才能 release publish）:")
+        for item in blockers:
+            print(f"  - {item}")
+    else:
+        print("发布阻塞项: 无")
     return EXIT_OK
 
 
 def _cmd_release_publish(args: argparse.Namespace) -> int:
-    snap = admin.publish_release(Path(args.data_dir), args.engagement_id,
-                                 published_by=args.published_by)
+    try:
+        snap = admin.publish_release(Path(args.data_dir), args.engagement_id,
+                                     published_by=args.published_by)
+    except SnapshotError as exc:
+        if exc.code == "emergency_post_review_overdue":
+            # 清晰错误 + 非 0，不打印 traceback：先补紧急变更复盘
+            _err(f"{exc.code}: {exc}")
+            return EXIT_ERROR
+        raise
     result = {"snapshot_sha256": snap.sha256, "captured_at": snap.captured_at,
               "published_by": args.published_by}
     if args.json:
@@ -196,8 +218,13 @@ def _cmd_cr_list(args: argparse.Namespace) -> int:
         return EXIT_OK
     print(f"engagement: {args.engagement_id}  CR 数: {len(rows)}")
     for cr in rows:
+        # TASK-088：emergency 且已批准时附带复盘期限/是否已复盘（只显示是否与期限，不回显正文）
+        extra = ""
+        if cr.get("risk_tier") == "emergency" and cr.get("post_review_due_at"):
+            reviewed = "已复盘" if (cr.get("post_review") or {}).get("reviewed_at") else "未复盘"
+            extra = f"  post_review_due_at={cr['post_review_due_at']}  {reviewed}"
         print(f"  {cr['cr_id']}  status={cr['status']}  risk_tier={cr['risk_tier'] or '-'}"
-              f"  title={cr['title']}")
+              f"  title={cr['title']}{extra}")
     return EXIT_OK
 
 
@@ -208,6 +235,8 @@ def _cmd_cr_assess(args: argparse.Namespace) -> int:
         cr_id=args.cr_id,
         risk_tier=args.risk_tier,
         impact_analysis=args.impact_analysis,
+        catalog_ref=args.catalog_ref,
+        catalog_version=args.catalog_version,
         actor_email=args.actor_email,
     )
     data = cr.as_dict()
@@ -215,6 +244,11 @@ def _cmd_cr_assess(args: argparse.Namespace) -> int:
         _emit_json(data)
         return EXIT_OK
     print(f"CR {data['cr_id']} 已评估: status={data['status']} risk_tier={data['risk_tier']}")
+    if data.get("catalog_ref"):
+        print(f"  预授权目录: catalog_ref={data['catalog_ref']}"
+              f"  catalog_version={data['catalog_version']}")
+    if data.get("post_review_due_at"):
+        print(f"  复盘期限: {data['post_review_due_at']}（紧急变更批准后 24h 内需登记复盘）")
     return EXIT_OK
 
 
@@ -235,6 +269,29 @@ def _cmd_cr_emergency_lead(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_cr_post_review(args: argparse.Namespace) -> int:
+    """TASK-088：登记已批准紧急 CR 的 24h 复盘结论（不可重复覆盖）。"""
+    cr = admin.record_emergency_post_review(
+        Path(args.data_dir),
+        engagement_id=args.engagement_id,
+        cr_id=args.cr_id,
+        summary=args.summary,
+        evidence_refs=list(args.evidence_ref or []),
+        actor_email=args.actor_email,
+        actor_role=args.actor_role,
+    )
+    data = cr.as_dict()
+    if args.json:
+        _emit_json(data)
+        return EXIT_OK
+    pr = data.get("post_review") or {}
+    refs = pr.get("evidence_refs") or []
+    print(f"CR {data['cr_id']} 紧急变更复盘已登记: status={data['status']}"
+          f"  reviewed_by={pr.get('reviewed_by', '-')}  reviewed_at={pr.get('reviewed_at', '-')}"
+          f"  引用数={len(refs)}")
+    return EXIT_OK
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     result = admin.portal_status(Path(args.data_dir), args.engagement_id)
     if args.json:
@@ -249,6 +306,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
           f" go_live={r.get('go_live_state')} AC {r.get('ac_approved')}/{r.get('ac_total')}"
           f"（pending={r.get('ac_pending')} rejected={r.get('ac_rejected')}"
           f" outdated={r.get('ac_outdated')}）")
+    if r.get("emergency_overdue"):
+        print("紧急变更复盘逾期: " + ", ".join(r.get("emergency_post_review_overdue") or []))
     return EXIT_OK
 
 
@@ -270,10 +329,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True, metavar="<command>")
 
     # ---- release
-    p_release = sub.add_parser("release", help="发布：preview（只读预览）/ publish（显式发布）")
+    p_release = sub.add_parser(
+        "release",
+        help="发布：preview（只读预览 + publish_blockers）/ publish（显式发布；逾期复盘会阻塞）")
     _add_global_options(p_release, suppress_defaults=True)
     rel_sub = p_release.add_subparsers(dest="release_command", required=True, metavar="<action>")
-    p = rel_sub.add_parser("preview", help="只读预览当前已发布版本与白名单候选")
+    p = rel_sub.add_parser("preview", help="只读预览当前已发布版本、白名单候选与 publish_blockers")
     _add_global_options(p, suppress_defaults=True)
     p.add_argument("engagement_id")
     p.set_defaults(func=_cmd_release_preview)
@@ -322,19 +383,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_evidence_set_visibility)
 
     # ---- cr
-    p_cr = sub.add_parser("cr", help="Change Request：list / assess（FDE 评估）/ emergency-lead（Lead 首签）")
+    p_cr = sub.add_parser(
+        "cr",
+        help="Change Request：list / assess（FDE 评估）/ emergency-lead（Lead 首签）/ post-review（紧急复盘）")
     _add_global_options(p_cr, suppress_defaults=True)
     cr_sub = p_cr.add_subparsers(dest="cr_command", required=True, metavar="<action>")
     p = cr_sub.add_parser("list", help="列出该 engagement 的 CR")
     _add_global_options(p, suppress_defaults=True)
     p.add_argument("engagement_id")
     p.set_defaults(func=_cmd_cr_list)
-    p = cr_sub.add_parser("assess", help="FDE 影响评估（actor_role 固定 fde）")
+    p = cr_sub.add_parser(
+        "assess",
+        help="FDE 影响评估（actor_role 固定 fde）；standard 需 --catalog-ref 与 --catalog-version")
     _add_global_options(p, suppress_defaults=True)
     p.add_argument("engagement_id")
     p.add_argument("cr_id")
     p.add_argument("--risk-tier", required=True, choices=("standard", "normal", "high", "emergency"))
     p.add_argument("--impact-analysis", required=True)
+    p.add_argument("--catalog-ref", default="", help="standard 档：标准预授权目录条目 id")
+    p.add_argument("--catalog-version", default="", help="standard 档：标准预授权目录 version")
     p.add_argument("--actor-email", default="fde@local")
     p.set_defaults(func=_cmd_cr_assess)
     p = cr_sub.add_parser("emergency-lead", help="紧急 CR 的 FDE Lead 首签（actor_role 固定 fde_lead）")
@@ -345,6 +412,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--comment", default="")
     p.add_argument("--actor-email", default="fde-lead@local")
     p.set_defaults(func=_cmd_cr_emergency_lead)
+    p = cr_sub.add_parser(
+        "post-review",
+        help="登记已批准紧急 CR 的 24h 复盘结论（--evidence-ref 至少一个、可重复；不可重复登记）")
+    _add_global_options(p, suppress_defaults=True)
+    p.add_argument("engagement_id")
+    p.add_argument("cr_id")
+    p.add_argument("--summary", required=True, help="复盘结论摘要")
+    p.add_argument("--evidence-ref", action="append", required=True, dest="evidence_ref",
+                   help="复盘证据引用（至少一个；可重复传多次）")
+    p.add_argument("--actor-email", default="fde@local")
+    p.add_argument("--actor-role", default="fde", choices=("fde", "fde_lead"))
+    p.set_defaults(func=_cmd_cr_post_review)
 
     # ---- status
     p = sub.add_parser("status", help="查看已发布 sha + readiness（只读）")

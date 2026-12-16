@@ -6,13 +6,15 @@
 
 使用说明：
     from v2.portal import admin
-    pv = admin.release_preview(data_dir, "e1")            # 只读：当前发布 vs 候选
+    pv = admin.release_preview(data_dir, "e1")            # 只读：当前发布 vs 候选 + publish_blockers
     snap = admin.publish_release(data_dir, "e1")          # FDE 显式发布（写快照 + 指针）
     issued = admin.issue_client_invite(data_dir, engagement_id="e1", email="a@c.com",
                                        name="张三", role="client_reviewer")
     admin.set_evidence_visibility(data_dir, engagement_id="e1", evidence_id="ev1",
                                   visibility="client")    # 只改候选，不自动发布
     admin.portal_status(data_dir, "e1")                   # 已发布 sha + readiness
+    admin.record_emergency_post_review(data_dir, engagement_id="e1", cr_id="cr_...",
+                                       summary="...", evidence_refs=["inc-1"])   # TASK-088
 
 要点：
 - `release_preview` / `portal_status` / `list_invites` / `list_change_requests` 只读，不写任何文件；
@@ -27,7 +29,7 @@ import hashlib
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from v2.fde import store as fde_store
 from v2.fde.models import EVIDENCE_VISIBILITIES, Evidence
@@ -208,15 +210,23 @@ def set_evidence_visibility(
 
 # ---------------------------------------------------------------- 发布 / 预览 / 状态
 
-def release_preview(data_dir: Path, engagement_id: str) -> dict[str, Any]:
+def release_preview(
+    data_dir: Path,
+    engagement_id: str,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
     """只读预览：已发布版本 vs 白名单候选。不写任何文件/指针/快照/outbox。
 
     返回：
         {"published": {"snapshot_sha256","captured_at","published_at","published_by"} | None,
          "candidate_sha256": <build_snapshot_payload 的 canonical sha>,
          "changed": bool,
-         "candidate": <白名单候选 payload>}
+         "candidate": <白名单候选 payload>,
+         "publish_blockers": ["emergency_post_review_overdue:<cr_id>", ...]}
     无发布 ⇒ published=None 且 changed=True。
+    TASK-088：publish_blockers 来自内核 emergency_post_review_state 的 overdue（只读；
+    `now` 仅用于测试注入，缺省取当前时间）。
     """
     data_dir = Path(data_dir)
     candidate = snapshots.build_snapshot_payload(data_dir, engagement_id)
@@ -233,11 +243,18 @@ def release_preview(data_dir: Path, engagement_id: str) -> dict[str, Any]:
             "published_by": str(pointer.get("published_by") or ""),
         }
     changed = published is None or published["snapshot_sha256"] != candidate_sha
+    # TASK-088：发布阻塞项（紧急变更复盘逾期）——只读派生，不影响候选内容
+    post_state = crm.emergency_post_review_state(data_dir, engagement_id, now=now)
+    publish_blockers = [
+        f"emergency_post_review_overdue:{cr_id}"
+        for cr_id in (post_state.get("overdue") or [])
+    ]
     return {
         "published": published,
         "candidate_sha256": candidate_sha,
         "changed": changed,
         "candidate": candidate,
+        "publish_blockers": publish_blockers,
     }
 
 
@@ -248,7 +265,11 @@ def publish_release(
     published_by: str = "fde@local",
     now: datetime | None = None,
 ) -> snapshots.Snapshot:
-    """FDE 显式发布：走内核 snapshots.publish_release（白名单候选 → 不可变快照 + 原子更新指针）。"""
+    """FDE 显式发布：走内核 snapshots.publish_release（白名单候选 → 不可变快照 + 原子更新指针）。
+
+    内核在存在逾期未复盘紧急变更时抛 SnapshotError("emergency_post_review_overdue")，
+    不写快照、不更新指针；由 CLI / HTTP 路由呈现给操作员。
+    """
     return snapshots.publish_release(
         Path(data_dir), engagement_id, published_by=published_by, now=now,
     )
@@ -284,10 +305,18 @@ def assess_change_request_as_fde(
     cr_id: str,
     risk_tier: str,
     impact_analysis: str,
+    catalog_ref: str = "",
+    catalog_version: str = "",
     actor_email: str = "fde@local",
     now: datetime | None = None,
 ) -> crm.ChangeRequest:
-    """FDE 影响评估：固定 actor_role="fde"（CLI/调用方无法改成客户角色）。"""
+    """FDE 影响评估：固定 actor_role="fde"（CLI/调用方无法改成客户角色）。
+
+    TASK-088：`catalog_ref` / `catalog_version` 透传给内核（standard 档必须命中预授权目录）；
+    非字符串由本层显式按 invalid 拒绝（不静默转成空串）。
+    """
+    if not isinstance(catalog_ref, str) or not isinstance(catalog_version, str):
+        raise crm.ChangeRequestError("invalid", "catalog_ref / catalog_version 必须是字符串")
     return crm.assess_change_request(
         Path(data_dir),
         engagement_id=engagement_id,
@@ -296,6 +325,8 @@ def assess_change_request_as_fde(
         actor_role=FDE_ROLE,
         risk_tier=risk_tier,
         impact_analysis=impact_analysis,
+        catalog_ref=catalog_ref,
+        catalog_version=catalog_version,
         now=now,
     )
 
@@ -324,6 +355,37 @@ def emergency_lead_decide(
     )
 
 
+def record_emergency_post_review(
+    data_dir: Path,
+    *,
+    engagement_id: str,
+    cr_id: str,
+    summary: str,
+    evidence_refs: Sequence[str] | str,
+    actor_email: str = "fde@local",
+    actor_role: str = FDE_ROLE,
+    now: datetime | None = None,
+) -> crm.ChangeRequest:
+    """TASK-088：登记已批准紧急 CR 的 24h 复盘结论。
+
+    只允许 `actor_role` 为 `fde` / `fde_lead`（其余 ⇒ forbidden）；内核
+    `record_post_review` 负责校验（summary / evidence_refs / 状态 / 不可重复覆盖）与审计，
+    读写边界沿用内核（只写 CR 的 post_review 与 updated_at，不改 status / due / approvals）。
+    """
+    if actor_role not in (FDE_ROLE, FDE_LEAD_ROLE):
+        raise crm.ChangeRequestError("forbidden", "只有 fde / fde_lead 可以登记紧急变更复盘")
+    return crm.record_post_review(
+        Path(data_dir),
+        engagement_id=engagement_id,
+        cr_id=cr_id,
+        actor_email=actor_email,
+        actor_role=actor_role,
+        summary=summary,
+        evidence_refs=evidence_refs,
+        now=now,
+    )
+
+
 __all__ = [
     "INVITE_META_KEYS",
     "FDE_ROLE",
@@ -341,4 +403,5 @@ __all__ = [
     "list_change_requests",
     "assess_change_request_as_fde",
     "emergency_lead_decide",
+    "record_emergency_post_review",
 ]

@@ -1667,11 +1667,13 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._serve_fde_portal_publish(urllib.parse.unquote(parts[3]), body)
                 return
 
-            # TASK-077：CR 内部 FDE 评估 / 紧急 FDE Lead 首签（仅内部 token；portal-only 已在上面 404）
-            # `POST /api/fde/engagements/{eid}/change-requests/{cr_id}/assess|emergency-lead`
+            # TASK-077/088：CR 内部 FDE 评估 / 紧急 FDE Lead 首签 / 紧急变更 24h 复盘登记
+            # （仅内部 token；portal-only 已在上面 404）
+            # `POST /api/fde/engagements/{eid}/change-requests/{cr_id}/assess|emergency-lead|post-review`
             # id 只 unquote 后交内核校验（is_safe_id），不在这里拼路径。
             if (len(parts) == 7 and parts[1:3] == ["fde", "engagements"]
-                    and parts[4] == "change-requests" and parts[6] in ("assess", "emergency-lead")
+                    and parts[4] == "change-requests"
+                    and parts[6] in ("assess", "emergency-lead", "post-review")
                     and method == "POST"):
                 self._serve_fde_cr_action(urllib.parse.unquote(parts[3]),
                                           urllib.parse.unquote(parts[5]), parts[6], body)
@@ -2455,6 +2457,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._send_coded_error(404, "not_found", f"没有这个 Engagement：{engagement_id}")
             elif exc.code == "corrupt":
                 self._send_coded_error(409, "snapshot_corrupt", "已封存快照文件损坏，拒绝覆盖")
+            elif exc.code == "emergency_post_review_overdue":
+                # TASK-088：紧急变更复盘逾期 ⇒ 409（内核已拒绝，不写快照/不更新指针）
+                self._send_coded_error(409, "emergency_post_review_overdue", str(exc))
             else:
                 self._send_coded_error(500, f"publish_{exc.code}", str(exc))
             return
@@ -2476,33 +2481,48 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         "corrupt": 500,
         "forbidden": 403, "self_approval_forbidden": 403,
         "already_decided": 409, "invalid_state": 409, "wrong_step": 409, "same_email": 409,
+        "standard_not_preauthorized": 409,   # TASK-088：standard 未命中预授权目录
         "invalid": 400, "risk_tier_invalid": 400, "decision_invalid": 400,
     }
 
     def _serve_fde_cr_action(self, engagement_id: str, cr_id: str, verb: str,
                              body: Mapping[str, Any]) -> None:
-        """TASK-077：CR 的内部人工入口（已过内部 token 闸）。
+        """TASK-077/088：CR 的内部人工入口（已过内部 token 闸）。
 
-        * `verb == "assess"`：`{"risk_tier", "impact_analysis", "actor_email"?}`
-          → `assess_change_request(actor_role="fde")`，actor_email 缺省 `fde@local`；
+        * `verb == "assess"`：`{"risk_tier", "impact_analysis", "actor_email"?,
+          "catalog_ref"?, "catalog_version"?}` → `assess_change_request(actor_role="fde")`，
+          actor_email 缺省 `fde@local`；catalog_ref/catalog_version 缺省 ""（非字符串 400 invalid；
+          standard 档必须命中预授权目录，否则内核 409 standard_not_preauthorized）；
         * `verb == "emergency-lead"`：`{"decision"?, "comment"?, "actor_email"?}`
           → `decide_change_request(actor_role="fde_lead", approval_role="")`，
           decision 缺省 approved，actor_email 缺省 `fde-lead@local`；
-        * actor_role **固定**由路由决定，body 不能指定；body 里这些字段若是非字符串（数字/对象/列表等）
+        * `verb == "post-review"`：`{"summary", "evidence_refs"?, "actor_email"?}`
+          → `record_post_review(actor_role="fde")`；evidence_refs 可为字符串 list 或单个字符串
+          （其它类型 400 invalid）；actor_role **固定 fde**（不读 body 的 actor_role）；
+          actor_email 缺省 `fde@local`；
+        * actor_role 均**固定**由路由决定，body 不能指定；body 里字符串字段若是非字符串
           ⇒ 400 `invalid`（不静默回落缺省）；
         * 成功 200 `{"change_request": cr.as_dict()}`；内核错误按 `_FDE_CR_HTTP_STATUS` 映射；
-        * 内部写流水：`fde.cr.assess` / `fde.cr.emergency_lead`，开始/终态成对，失败也闭环 error；
-          流水只记 engagement_id / cr_id / 状态，不记 token、邮箱、正文。
+        * 内部写流水：`fde.cr.assess` / `fde.cr.emergency_lead` / `fde.cr.post_review`，
+          开始/终态成对，失败也闭环 error；流水只记 engagement_id / cr_id / 状态，
+          不记 token、邮箱、正文、summary/evidence 正文。
         """
         is_assess = verb == "assess"
-        action = "fde.cr.assess" if is_assess else "fde.cr.emergency_lead"
+        is_post_review = verb == "post-review"
+        action = ("fde.cr.assess" if is_assess else
+                  "fde.cr.post_review" if is_post_review else "fde.cr.emergency_lead")
         write_log = self.app.get_write_log()
         entry_id = write_log.append(action, actor="console-token",
                                     target={"engagement_id": engagement_id[:120], "cr_id": cr_id[:120]},
                                     result=_WRITE_LOG_MODULE.RESULT_STARTED)
         started = time.monotonic()
-        keys = (("actor_email", "risk_tier", "impact_analysis") if is_assess
-                else ("actor_email", "decision", "comment"))
+        if is_assess:
+            keys = ("actor_email", "risk_tier", "impact_analysis",
+                    "catalog_ref", "catalog_version")
+        elif is_post_review:
+            keys = ("actor_email", "summary")
+        else:
+            keys = ("actor_email", "decision", "comment")
         try:
             values: dict[str, str] = {}
             for key in keys:
@@ -2513,12 +2533,30 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     values[key] = raw
                 else:   # 数字 / 对象 / 列表 / 布尔 ⇒ 明确 400，不回落缺省
                     raise portal_cr_mod.ChangeRequestError("invalid", f"{key} 必须是字符串")
-            actor_email = values["actor_email"].strip() or ("fde@local" if is_assess else "fde-lead@local")
+            default_email = "fde-lead@local" if verb == "emergency-lead" else "fde@local"
+            actor_email = values["actor_email"].strip() or default_email
             if is_assess:
                 cr = portal_cr_mod.assess_change_request(
                     Path(self.app.data_dir), engagement_id=engagement_id, cr_id=cr_id,
                     actor_email=actor_email, actor_role="fde",
-                    risk_tier=values["risk_tier"], impact_analysis=values["impact_analysis"], now=None)
+                    risk_tier=values["risk_tier"], impact_analysis=values["impact_analysis"],
+                    catalog_ref=values["catalog_ref"], catalog_version=values["catalog_version"],
+                    now=None)
+            elif is_post_review:
+                raw_refs = body.get("evidence_refs") if isinstance(body, Mapping) else None
+                if raw_refs is None:
+                    evidence_refs: Any = []
+                elif isinstance(raw_refs, str):
+                    evidence_refs = [raw_refs]     # 单个字符串按一条引用处理
+                elif isinstance(raw_refs, list) and all(isinstance(x, str) for x in raw_refs):
+                    evidence_refs = raw_refs
+                else:
+                    raise portal_cr_mod.ChangeRequestError(
+                        "invalid", "evidence_refs 必须是字符串列表或单个字符串")
+                cr = portal_cr_mod.record_post_review(
+                    Path(self.app.data_dir), engagement_id=engagement_id, cr_id=cr_id,
+                    actor_email=actor_email, actor_role="fde",   # 固定 fde，不读 body 的 actor_role
+                    summary=values["summary"], evidence_refs=evidence_refs, now=None)
             else:
                 cr = portal_cr_mod.decide_change_request(
                     Path(self.app.data_dir), engagement_id=engagement_id, cr_id=cr_id,

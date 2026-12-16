@@ -76,10 +76,14 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> invite revoke <invi
 # 证据可见性：client | internal（只改候选，不自动发布）
 python scripts/fde_portal_admin.py --data-dir <数据目录> evidence set-visibility <engagement_id> <evidence_id> --visibility client
 
-# Change Request：列表 / FDE 评估 / 紧急 CR 的 FDE Lead 首签
+# Change Request：列表 / FDE 评估 / 紧急 CR 的 FDE Lead 首签 / 紧急 24h 复盘登记
 python scripts/fde_portal_admin.py --data-dir <数据目录> cr list <engagement_id>
 python scripts/fde_portal_admin.py --data-dir <数据目录> cr assess <engagement_id> <cr_id> --risk-tier high --impact-analysis "<影响分析>"
+# standard 档必须命中版本化预授权目录（--catalog-ref 与 --catalog-version 同时提供）
+python scripts/fde_portal_admin.py --data-dir <数据目录> cr assess <engagement_id> <cr_id> --risk-tier standard --impact-analysis "<影响分析>" --catalog-ref <条目id> --catalog-version <目录version>
 python scripts/fde_portal_admin.py --data-dir <数据目录> cr emergency-lead <engagement_id> <cr_id> --decision approved --comment "<备注>"
+# 紧急变更批准后 24h 内登记复盘（--evidence-ref 至少一个，可重复；不可重复登记/覆盖）
+python scripts/fde_portal_admin.py --data-dir <数据目录> cr post-review <engagement_id> <cr_id> --summary "<复盘结论>" --evidence-ref <证据引用> [--evidence-ref <证据引用> ...] [--actor-role fde|fde_lead]
 
 # 状态：已发布 sha 与 readiness
 python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_id>
@@ -90,6 +94,41 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 - `evidence set-visibility` 只改候选内容，**不会自动发布**；客户看到的仍是上一次 `release publish` 的快照，需再显式 `release publish` 才生效。
 - **存量项目不自动迁移旧快照**：首次对存量 engagement 执行 `release preview` 查看白名单候选 → 确认后显式 `release publish` → 旧批准自然变为 `outdated` → 通知客户重新批准。
 - `--json` 可放在子命令前或后，输出机器可读 JSON。
+
+### 3.1 标准 CR 预授权目录
+
+- 文件路径：`<data_dir>/fde/portal/standard-catalog.json`（只读加载，`release preview` / `status` 不会创建它）。
+- JSON schema 示例：
+
+```json
+{
+  "version": "2026.1",
+  "entries": [
+    { "id": "std-export", "title": "标准导出变更", "enabled": true },
+    { "id": "std-auto", "title": "缺省 enabled 条目" }
+  ]
+}
+```
+
+  `version` 为非空字符串；`entries` 为数组，每项 `id` / `title` 为非空字符串、`enabled` 为布尔值（缺省 `true`）；未知字段忽略。
+- `cr assess --risk-tier standard` 必须同时提供 `--catalog-ref <id>` 与 `--catalog-version <version>`，且命中目录中 `enabled` 不为 `false` 的条目，才会直接 `approved`（审计记 `change_request_preapproved`，CR 上记录 `catalog_ref` / `catalog_version`）。
+- 目录空 / 文件缺失 / 无匹配条目 / 条目 `enabled: false` / `version` 不符 ⇒ 拒绝 standard（`standard_not_preauthorized`，不写盘、不改 CR 状态）；目录文件损坏同样 **fail-closed**（`corrupt`）。
+- 旧 CR 不追溯补目录字段或复盘期限；`normal` / `high` / `emergency` 忽略目录参数。
+
+### 3.2 紧急变更 24h 复盘与发布阻塞
+
+- 紧急 CR 经 FDE Lead 首签 + 客户最终批准后，记录 `post_review_due_at`（批准时刻 + 24h）。
+- 用 `cr post-review <engagement_id> <cr_id> --summary "<复盘结论>" --evidence-ref <引用> ...` 登记复盘（`--actor-role` 只接受 `fde` / `fde_lead`，缺省 `fde`；`summary` 与至少一条非空 `evidence-ref` 必填）。登记后写 `post_review`（summary / evidence_refs / reviewed_by / reviewed_at），**不可重复登记/覆盖**。
+- 超过 `post_review_due_at` 仍未登记复盘：readiness 出现 `emergency_overdue: true` 与 `emergency_post_review_overdue: [cr_id...]`，`next_action` 变为“补紧急变更复盘（逾期）”，FDE UI 在作战台/门禁区显眼显示“紧急变更复盘逾期”及涉及 cr_id；**已放行记录与客户签认（`client_approved`）不撤销**，但阻止进入 Operate 与下一次 `release publish`（HTTP 409 `emergency_post_review_overdue`）。
+- 补登记复盘后，readiness 恢复 `ready: true`（客户端已签的前提下），可继续发布/进入运营。
+- `release preview` 的 `publish_blockers` 列出逾期阻塞项（`emergency_post_review_overdue:<cr_id>`）；human 输出会列出阻塞项。`release publish` 遇到逾期会给出清晰错误并返回非 0（不打印 traceback）。
+
+### 3.3 内部 HTTP 路由（仅内部 Console，token 保护）
+
+- `POST /api/fde/engagements/{eid}/change-requests/{cr_id}/assess`：新增可选字符串字段 `catalog_ref`、`catalog_version`（缺省 `""`；非字符串 400 `invalid`）；standard 未命中目录返回 409 `standard_not_preauthorized`。
+- `POST /api/fde/engagements/{eid}/change-requests/{cr_id}/post-review`：body `summary`（必填非空）、`evidence_refs`（字符串列表，或单个字符串按一条引用；其它类型 400 `invalid`）、`actor_email` 可选（缺省 `fde@local`）；**`actor_role` 固定 `fde`**（不读 body 的 `actor_role`）；成功 200 `{"change_request": ...}`；重复登记 409 `invalid_state`。
+- 两个路由（连同 `emergency-lead`）都要求内部 `X-Console-Token`（缺/错 401）；portal-only 监听下即使带正确 token 也一律 404。
+- 写流水 `fde.cr.post_review` 成对记 started/ok/error，不记 summary / evidence 正文 / 邮箱 / token。
 
 ---
 
@@ -118,7 +157,6 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 
 - **SMTP 未配置**：前端一律按未配置处理，Go-Live 批准按钮禁用并提示“OTP 通道未配置”；后端在 SMTP 未就绪时返回 `503 smtp_not_configured`（OTP 申请与批准均如此）。
 - **上传扫描器未配置**：上传记录一律标为 `failed`（fail-closed），不可下载（`not_clean`）；未接入扫描器前不要向客户宣称上传可用。
-- **CR 标准预授权目录与紧急 24h 补复盘义务**：仍待后续实现。
 - **生命周期统一 / 核心 L3 脱敏回放**：仍待后续实现。
 
 以上能力尚未启用，遇到对应提示按现状处理，不要绕过或手工放宽。

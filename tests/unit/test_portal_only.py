@@ -196,6 +196,9 @@ INTERNAL_WRITES = (
      {"risk_tier": "normal", "impact_analysis": "x"}),
     ("POST", "/api/fde/engagements/e1/change-requests/cr_000000000000000000000000/emergency-lead",
      {"decision": "approved", "comment": "x"}),
+    # TASK-088：CR 紧急 24h 复盘登记 —— portal-only 下带真 token 也必须 404 且不写盘
+    ("POST", "/api/fde/engagements/e1/change-requests/cr_000000000000000000000000/post-review",
+     {"summary": "复盘", "evidence_refs": ["incident-42"]}),
     ("POST", "/api/nope", {}),
     ("POST", "/", {}),
     ("PUT", "/api/tasks", {"title": "x"}),

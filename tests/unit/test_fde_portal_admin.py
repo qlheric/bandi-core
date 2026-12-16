@@ -16,7 +16,7 @@ import json
 import re
 import sys
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -506,4 +506,215 @@ def test_cli_json_flag_after_subcommand(data_dir: Path, capsys) -> None:
     code, out, err = _json(capsys, ["--data-dir", str(data_dir), "release", "preview", EID, "--json"])
     assert code == 0 and err == ""
     assert out["published"] is None and out["changed"] is True
-    assert set(out) == {"published", "candidate_sha256", "changed", "candidate"}
+    assert set(out) == {"published", "candidate_sha256", "changed", "candidate",
+                        "publish_blockers"}
+
+
+# ---------------------------------------------------------------- f. TASK-088：标准预授权目录 / 紧急 24h 复盘 / 发布阻塞
+
+PAST = datetime(2020, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+CATALOG_REL = Path("fde") / "portal" / "standard-catalog.json"
+VALID_CATALOG = {
+    "version": "2026.1",
+    "entries": [
+        {"id": "std-export", "title": "标准导出变更", "enabled": True},
+        {"id": "std-off", "title": "已停用条目", "enabled": False},
+    ],
+}
+
+
+def _write_catalog(data_dir: Path, payload: dict) -> Path:
+    path = data_dir / CATALOG_REL
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def _approved_emergency(data_dir: Path, *, approve_at: datetime = NOW) -> crm.ChangeRequest:
+    """提交 → emergency 评估 → Lead 首签 → 客户批准（approve_at 为最终批准时刻）。"""
+    cr = crm.submit_change_request(
+        data_dir, engagement_id=EID, actor_email="rev@client.com", actor_role="client_reviewer",
+        title="紧急热修", description="线上故障热修", now=approve_at - timedelta(hours=1))
+    admin.assess_change_request_as_fde(
+        data_dir, engagement_id=EID, cr_id=cr.cr_id, risk_tier="emergency",
+        impact_analysis="热修", now=approve_at - timedelta(minutes=30))
+    admin.emergency_lead_decide(
+        data_dir, engagement_id=EID, cr_id=cr.cr_id, decision="approved", comment="同意",
+        now=approve_at - timedelta(minutes=20))
+    return crm.decide_change_request(
+        data_dir, engagement_id=EID, cr_id=cr.cr_id, actor_email="biz@client.com",
+        actor_role="client_approver", decision="approved", now=approve_at)
+
+
+def test_cli_standard_assess_requires_catalog_and_preauthorizes(data_dir: Path, capsys) -> None:
+    _seed(data_dir)
+    cr = crm.submit_change_request(data_dir, engagement_id=EID, actor_email="rev@client.com",
+                                   actor_role="client_reviewer", title="标准导出", description="CSV",
+                                   now=NOW)
+    cr_path = crm.change_requests_dir(data_dir, EID) / f"{cr.cr_id}.json"
+    before = cr_path.read_bytes()
+
+    # 无目录文件 + standard ⇒ 非 0、无 traceback、不改状态
+    code, _, err = _run_cli(capsys, ["--data-dir", str(data_dir), "cr", "assess", EID, cr.cr_id,
+                                     "--risk-tier", "standard", "--impact-analysis", "标准变更",
+                                     "--catalog-ref", "std-export", "--catalog-version", "2026.1"])
+    assert code != 0 and "standard_not_preauthorized" in err and "Traceback" not in err
+    assert cr_path.read_bytes() == before
+
+    _write_catalog(data_dir, VALID_CATALOG)
+    # 合法目录：错误 ref / 错误 version / disabled 条目都被拒
+    for ref, ver in (("std-nope", "2026.1"), ("std-export", "1999.1"), ("std-off", "2026.1")):
+        code, _, err = _run_cli(capsys, ["--data-dir", str(data_dir), "cr", "assess", EID, cr.cr_id,
+                                         "--risk-tier", "standard", "--impact-analysis", "标准变更",
+                                         "--catalog-ref", ref, "--catalog-version", ver])
+        assert code != 0 and "standard_not_preauthorized" in err and "Traceback" not in err
+        assert cr_path.read_bytes() == before
+
+    # 合法目录 + 正确 ref/version ⇒ approved 且字段落盘
+    code, out, err = _json(capsys, ["--json", "--data-dir", str(data_dir), "cr", "assess", EID,
+                                    cr.cr_id, "--risk-tier", "standard",
+                                    "--impact-analysis", "标准变更",
+                                    "--catalog-ref", "std-export", "--catalog-version", "2026.1"])
+    assert code == 0 and err == ""
+    assert out["status"] == "approved" and out["risk_tier"] == "standard"
+    assert out["catalog_ref"] == "std-export" and out["catalog_version"] == "2026.1"
+    assert out["approvals"][0]["step"] == "preauthorized"
+    disk = json.loads(cr_path.read_text(encoding="utf-8"))
+    assert disk["status"] == "approved"
+    assert disk["catalog_ref"] == "std-export" and disk["catalog_version"] == "2026.1"
+
+
+def test_admin_assess_rejects_non_string_catalog_params(data_dir: Path) -> None:
+    _seed(data_dir)
+    cr = crm.submit_change_request(data_dir, engagement_id=EID, actor_email="rev@client.com",
+                                   actor_role="client_reviewer", title="T", description="D", now=NOW)
+    for bad_ref, bad_ver in ((123, "2026.1"), ("std-export", ["2026.1"]), (None, "v")):
+        with pytest.raises(crm.ChangeRequestError) as exc:
+            admin.assess_change_request_as_fde(
+                data_dir, engagement_id=EID, cr_id=cr.cr_id, risk_tier="normal",
+                impact_analysis="x", catalog_ref=bad_ref, catalog_version=bad_ver, now=NOW)
+        assert exc.value.code == "invalid"
+    assert crm.load_change_request(data_dir, EID, cr.cr_id).status == "requested"
+
+
+def test_cli_emergency_post_review_clears_overdue_and_no_duplicate(data_dir: Path, capsys) -> None:
+    _seed(data_dir)
+    approved = _approved_emergency(data_dir, approve_at=NOW)
+    assert approved.status == "approved" and approved.risk_tier == "emergency"
+    due = NOW + timedelta(hours=24)
+    parsed_due = datetime.fromisoformat(approved.post_review_due_at.replace("Z", "+00:00"))
+    assert parsed_due == due
+
+    # 到期前：pending，无 blockers
+    pv_before = admin.release_preview(data_dir, EID, now=NOW + timedelta(hours=1))
+    assert pv_before["publish_blockers"] == []
+    state_before = crm.emergency_post_review_state(data_dir, EID, now=NOW + timedelta(hours=1))
+    assert state_before["pending"] == [approved.cr_id] and state_before["overdue"] == []
+
+    # 逾期：blockers 列出 cr_id
+    pv_over = admin.release_preview(data_dir, EID, now=NOW + timedelta(hours=25))
+    assert pv_over["publish_blockers"] == [f"emergency_post_review_overdue:{approved.cr_id}"]
+
+    # CLI post-review 成功登记（--evidence-ref 可重复）
+    code, out, err = _json(capsys, ["--json", "--data-dir", str(data_dir), "cr", "post-review",
+                                    EID, approved.cr_id, "--summary", "已回滚并复盘",
+                                    "--evidence-ref", "incident-42",
+                                    "--evidence-ref", "postmortem-7"])
+    assert code == 0 and err == ""
+    pr = out["post_review"]
+    assert pr["summary"] == "已回滚并复盘"
+    assert pr["evidence_refs"] == ["incident-42", "postmortem-7"]
+    assert pr["reviewed_by"] == "fde@local" and pr["reviewed_at"]
+    assert out["status"] == "approved" and out["risk_tier"] == "emergency"
+
+    # 补复盘后：overdue 清空、blockers 清空、completed 记录
+    pv_after = admin.release_preview(data_dir, EID, now=NOW + timedelta(hours=25))
+    assert pv_after["publish_blockers"] == []
+    state_after = crm.emergency_post_review_state(data_dir, EID, now=NOW + timedelta(hours=25))
+    assert state_after["overdue"] == [] and state_after["completed"] == [approved.cr_id]
+
+    # 重复登记失败且不改文件
+    cr_path = crm.change_requests_dir(data_dir, EID) / f"{approved.cr_id}.json"
+    before = cr_path.read_bytes()
+    code, _, err = _run_cli(capsys, ["--data-dir", str(data_dir), "cr", "post-review",
+                                     EID, approved.cr_id, "--summary", "再记一次",
+                                     "--evidence-ref", "incident-42"])
+    assert code != 0 and "invalid_state" in err and "Traceback" not in err
+    assert cr_path.read_bytes() == before
+
+
+def test_admin_record_post_review_role_guard(data_dir: Path) -> None:
+    _seed(data_dir)
+    approved = _approved_emergency(data_dir, approve_at=NOW)
+    with pytest.raises(crm.ChangeRequestError) as exc:
+        admin.record_emergency_post_review(
+            data_dir, engagement_id=EID, cr_id=approved.cr_id, summary="s",
+            evidence_refs=["e"], actor_role="client_approver", now=NOW)
+    assert exc.value.code == "forbidden"
+    # CLI 选项层面拒绝非 fde/fde_lead 角色
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["cr", "post-review", EID, approved.cr_id,
+                                       "--summary", "s", "--evidence-ref", "e",
+                                       "--actor-role", "client_approver"])
+    # fde_lead 允许；单个字符串 evidence_refs 按一条引用处理
+    done = admin.record_emergency_post_review(
+        data_dir, engagement_id=EID, cr_id=approved.cr_id, summary="s",
+        evidence_refs="single-ref", actor_role="fde_lead", actor_email="lead@vendor.com", now=NOW)
+    assert done.post_review["reviewed_by"] == "lead@vendor.com"
+    assert done.post_review["evidence_refs"] == ["single-ref"]
+    # 缺少 --evidence-ref ⇒ argparse 拒绝
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["cr", "post-review", EID, approved.cr_id, "--summary", "s"])
+
+
+def test_cli_release_publish_blocked_when_overdue(data_dir: Path, capsys) -> None:
+    _seed(data_dir)
+    # 用内核时间注入把批准时间设在很久以前 ⇒ due 早已过期（不改真实时钟）
+    approved = _approved_emergency(data_dir, approve_at=PAST)
+    assert approved.post_review_due_at
+
+    # preview（真实 now）：JSON 有 blockers，human 列出阻塞项
+    code, out, err = _json(capsys, ["--json", "--data-dir", str(data_dir), "release", "preview", EID])
+    assert code == 0 and err == ""
+    assert out["publish_blockers"] == [f"emergency_post_review_overdue:{approved.cr_id}"]
+    code, text, _ = _run_cli(capsys, ["--data-dir", str(data_dir), "release", "preview", EID])
+    assert code == 0 and f"emergency_post_review_overdue:{approved.cr_id}" in text
+
+    # publish 被拒：非 0 + 清晰错误 + 无 traceback + 不写指针/快照
+    before = _tree_bytes(data_dir)
+    code, _, err = _run_cli(capsys, ["--data-dir", str(data_dir), "release", "publish", EID])
+    assert code != 0 and "emergency_post_review_overdue" in err and "Traceback" not in err
+    assert _pointer_exists(data_dir) is False and _snapshot_names(data_dir) == []
+    assert _tree_bytes(data_dir) == before
+
+    # 补登记复盘后 ⇒ blockers 清空，publish 成功
+    code, _, err = _run_cli(capsys, ["--data-dir", str(data_dir), "cr", "post-review",
+                                     EID, approved.cr_id, "--summary", "已复盘",
+                                     "--evidence-ref", "incident-42"])
+    assert code == 0 and err == ""
+    code, out2, _ = _json(capsys, ["--json", "--data-dir", str(data_dir), "release", "preview", EID])
+    assert code == 0 and out2["publish_blockers"] == []
+    code, pub, err = _json(capsys, ["--json", "--data-dir", str(data_dir), "release", "publish", EID])
+    assert code == 0 and err == ""
+    assert _SHA_RE.match(pub["snapshot_sha256"]) and _pointer_exists(data_dir) is True
+
+
+def test_cli_cr_list_json_has_new_fields_and_human_shows_review_state(
+        data_dir: Path, capsys) -> None:
+    _seed(data_dir)
+    approved = _approved_emergency(data_dir, approve_at=NOW)
+    code, out, err = _json(capsys, ["--json", "--data-dir", str(data_dir), "cr", "list", EID])
+    assert code == 0 and err == ""
+    row = out["change_requests"][0]
+    for key in ("catalog_ref", "catalog_version", "post_review_due_at", "post_review"):
+        assert key in row
+    assert row["post_review_due_at"] and row["post_review"] == {}
+
+    # human 摘要：展示 due 与已复盘，不回显复盘正文
+    admin.record_emergency_post_review(
+        data_dir, engagement_id=EID, cr_id=approved.cr_id, summary="SENSITIVE-SUMMARY-TEXT",
+        evidence_refs=["SENSITIVE-EVIDENCE-REF"], now=NOW)
+    code, text, _ = _run_cli(capsys, ["--data-dir", str(data_dir), "cr", "list", EID])
+    assert code == 0
+    assert "post_review_due_at=" in text and "已复盘" in text
+    assert "SENSITIVE-SUMMARY-TEXT" not in text and "SENSITIVE-EVIDENCE-REF" not in text

@@ -21,6 +21,12 @@ export interface Readiness {
   ac_ready: boolean
   go_live_state: GoLiveState
   client_approved: boolean
+  /** TASK-088：已批准紧急 CR 中 24h 复盘未到期/未完成的 cr_id */
+  emergency_post_review_pending: string[]
+  /** TASK-088：已批准紧急 CR 中复盘逾期未登记的 cr_id */
+  emergency_post_review_overdue: string[]
+  /** TASK-088：是否存在紧急变更复盘逾期（不撤销 client_approved，但阻止进入 Operate / 下一次发布） */
+  emergency_overdue: boolean
   /** 唯一“可进运营”客户批准结论 */
   ready: boolean
 }
