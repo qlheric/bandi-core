@@ -50,6 +50,48 @@ export interface Readiness {
   ready: boolean
 }
 
+// TASK-103：TASK-102 派生 gates 摘要（只读、无正文；键名与 v2/fde/api.py 的响应一致）
+// 三块取值：null（无任何版本 / 未开始）或摘要对象；status 只有三态。
+export type GateStatus = 'ready' | 'blocked' | 'corrupt'
+
+/** 三块门禁的共同字段（块为 null 时整块不出现） */
+export interface GateSummary {
+  present: true
+  /** 最新有效版本号；corrupt 时为 null（不得回退到旧的 ready 版本） */
+  latest_version: number | null
+  status: GateStatus
+  ready: boolean
+  /** 门禁 blocker；corrupt 固定为 gate_file_corrupt */
+  blocked_reasons: string[]
+}
+
+/** Discovery Brief 门禁（corrupt 时可选计数缺省） */
+export interface DiscoveryGate extends GateSummary {
+  missing_required_roles?: string[]
+  outcome_metrics_count?: number
+}
+
+/** 岗位能力矩阵门禁（corrupt 时可选计数缺省） */
+export interface CapabilityGate extends GateSummary {
+  role_count?: number
+  capability_count?: number
+  passed_count?: number
+  roles_without_passing?: string[]
+}
+
+/** 交接恢复演练门禁（corrupt 时可选计数缺省） */
+export interface HandoverGate extends GateSummary {
+  missing_actions?: string[]
+  evidence_count?: number
+}
+
+/** 固定三键、顺序固定 */
+export interface Gates {
+  discovery: DiscoveryGate | null
+  capability: CapabilityGate | null
+  handover: HandoverGate | null
+}
+
 export interface EngagementSummary {
   tenant_id: string
   engagement_id: string
@@ -66,6 +108,8 @@ export interface EngagementSummary {
   readiness: Readiness
   /** TASK-089：D-043 客户四步 / 内部五段投影（派生字段，不来自签认事件） */
   lifecycle: LifecycleProjection
+  /** TASK-103：派生门禁摘要（与详情同源；无文件时三块 null） */
+  gates: Gates
 }
 
 export interface AcceptanceCriterion {
@@ -123,4 +167,6 @@ export interface EngagementDetail {
   readiness: Readiness
   /** TASK-089：顶层 D-043 生命周期投影 */
   lifecycle: LifecycleProjection
+  /** TASK-103：顶层派生门禁摘要（只读；无文件时三块 null） */
+  gates: Gates
 }

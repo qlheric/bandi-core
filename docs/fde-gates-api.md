@@ -1,9 +1,11 @@
 # FDE API 派生 gates 摘要与 next_action 门禁（TASK-102）
 
 > 文件：`v2/fde/api.py` · 测试：`tests/unit/test_fde_gate_api.py`
-> 状态：**后端 API 派生字段 + 门禁提示**（只读；UI 由下一单接入；未接真实 L3）
+> 状态：**后端 API 派生字段 + 门禁提示**（只读；UI 已由 TASK-103 接入）
 > 依赖：HEAD `2dad028`；TASK-097～101 已验收（Discovery Brief / 能力矩阵 / 交接演练的
 > 内核契约与版本化存储均已落盘）。
+> TASK-103：内部工作台已展示 gates 三块状态（`fde-ui/src/App.tsx`；静态守护
+> `tests/unit/test_fde_gates_ui.py`）；客户 Portal 仍未接入。
 
 ## 1. 这单做了什么
 
@@ -167,7 +169,9 @@
   不改 Discovery / Capability / Handover 内核校验与存储语义；
 - **Portal 客户面不受影响**：`v2.portal.http_api.engagement_view` 走已发布快照，
   不经过 `v2.fde.api`，客户看不到内部 gate 摘要；
-- **未接 UI**：内部工作台渲染由下一单接入（本单只交付后端 + 测试 + 本文档）；
+- **UI 已接入（TASK-103）**：内部工作台 Overview 的 `GATE / SHADOW` 面板展示三块门禁，
+  HANDOVER 面板把「交接恢复演练」作为一项；只认 `ready === true && status === 'ready'`
+  为 READY，`null` 显示「未开始」，blocked / corrupt 显示原因且绝不显示为通过；
 - **未接真实 L3**：gates 只依据本地版本化文件派生，不代表已在 L3 环境实际演练。
 
 ## 6. JSON 示例（占位，无敏感数据）
@@ -217,3 +221,8 @@
 
 反向验证（手侧亲跑）：把 `v2/fde/api.py` 回退到基线 `2dad028` 后，
 本文件 **20 failed / 2 passed**；恢复后 **22 passed**。
+
+内部工作台侧（TASK-103）：`tests/unit/test_fde_gates_ui.py`（13 项）做静态守护 ——
+types 的 `Gates` / 三块类型 / 三状态 / 可选计数、App 的 READY 唯一口径
+（`ready === true && status === 'ready'`）、`null` 显示未开始、blocked / corrupt 必显示原因、
+`present` / `latest_version` 不得作为通过依据、列表页门禁提示不改栅格、样式四态齐全。

@@ -194,6 +194,8 @@ code { font-family: var(--mono); }
 .row__identity small { font: 500 9.5px/1.2 var(--mono); color: var(--muted); letter-spacing: .06em; }
 .row__stage { display: flex; align-items: center; gap: 7px; font: 500 10px/1 var(--mono); color: var(--steel); }
 .row__next { font: 500 10px/1.35 var(--mono); color: var(--amber); }
+/* TASK-103：列表 next_action 下的门禁未过提示（只补充展示，不改 API 口径） */
+.row__gates { display: block; margin-top: 4px; font: 500 8.5px/1.3 var(--mono); color: var(--red); letter-spacing: .03em; }
 .row__progress .progress { width: 100%; }
 
 .progress { display: flex; flex-direction: column; gap: 6px; }
@@ -333,12 +335,35 @@ code { font-family: var(--mono); }
 .gate-strip div { background: #0d1218; padding: 11px 9px; display: flex; flex-direction: column; gap: 7px; }
 .gate-strip span { font: 600 8px/1 var(--mono); color: var(--muted); letter-spacing: .1em; }
 .gate-strip b { font: 600 9px/1 var(--mono); color: var(--cyan); letter-spacing: .04em; }
+/* TASK-103：派生门禁三块（Discovery / 岗位能力 / 交接演练）——只有 READY 用绿色，其余不冒充通过 */
+.gate-list { display: flex; flex-direction: column; gap: 1px; margin-top: 10px; background: var(--line); border: 1px solid var(--line); }
+.gate-item { background: #0d1218; padding: 10px 11px; display: flex; flex-direction: column; gap: 5px; border-left: 2px solid var(--steel-dark); }
+.gate-item__head { display: flex; align-items: baseline; gap: 8px; }
+.gate-item__head > span { font: 600 9px/1 var(--mono); color: var(--muted); letter-spacing: .08em; }
+.gate-item__head b { font: 700 9px/1 var(--mono); letter-spacing: .08em; color: var(--steel); }
+.gate-item__head small { font: 500 8px/1 var(--mono); color: var(--steel-dark); }
+.gate-item__reasons { margin: 0; font: 500 9px/1.45 var(--mono); color: var(--steel); overflow-wrap: anywhere; }
+.gate-item__metrics { font: 500 8px/1.4 var(--mono); color: var(--steel-dark); }
+.gate-item--ready { border-left-color: var(--green); }
+.gate-item--ready .gate-item__head b { color: var(--green); }
+.gate-item--blocked { border-left-color: var(--amber); }
+.gate-item--blocked .gate-item__head b { color: var(--amber); }
+.gate-item--blocked .gate-item__reasons { color: #ffd8a6; }
+.gate-item--corrupt { border-left-color: var(--red); }
+.gate-item--corrupt .gate-item__head b { color: var(--red); }
+.gate-item--corrupt .gate-item__reasons { color: #ffbdbd; }
+.gate-item--none .gate-item__head b { color: var(--steel-dark); }
 .warning { margin: 12px 0 0; border-left: 2px solid var(--red); padding: 7px 10px; background: rgba(255,111,111,.06); color: #ffbdbd; font: 500 10px/1.55 var(--mono); }
 .checklist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 9px; }
 .checklist li { position: relative; padding-left: 19px; color: var(--muted); font: 500 10px/1.4 var(--mono); }
 .checklist li::before { content: "□"; position: absolute; left: 0; color: var(--steel-dark); }
 .checklist li.is-ok { color: var(--ink); }
 .checklist li.is-ok::before { content: "■"; color: var(--cyan); }
+/* TASK-103：交接演练门禁在 checklist 中的未通过态（阻塞 / 损坏各有色，绝不 is-ok） */
+.checklist li.is-blocked { color: var(--amber); }
+.checklist li.is-blocked::before { content: "▲"; color: var(--amber); }
+.checklist li.is-corrupt { color: var(--red); }
+.checklist li.is-corrupt::before { content: "✕"; color: var(--red); }
 
 /* ── ARD ─────────────────────────────────────────── */
 .ard-grid, .evidence-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(320px, 0.8fr); gap: 14px; align-items: start; }
@@ -417,4 +442,6 @@ code { font-family: var(--mono); }
   .stage-track__node:nth-child(n+5) { border-top: 1px solid rgba(160,185,205,.08); }
   .eng-head { flex-direction: column; align-items: start; }
   .ard-split { grid-template-columns: 1fr; }
+  /* TASK-103：窄屏下门禁标题行可换行，避免阻塞原因被挤没 */
+  .gate-item__head { flex-wrap: wrap; }
 }
