@@ -6,11 +6,11 @@
 | 日期 | 2026-12-17 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-17 脑验收：UI 静态+API/CR 回归 56 passed；fde-ui 构建成功） |
 | **_Boundary:**（只许动） | `fde-ui/src/types.ts`、`fde-ui/src/App.tsx`、`fde-ui/src/styles.css`（可选小样式）、`tests/unit/test_fde_gates_ui.py`（新增）、`docs/fde-gates-api.md`（可选说明）、`.handoff/outbox/RESULT-103.md`；另允许忽略的 `fde-ui/dist/**` 构建产物 |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、`fde-ui` 下 `npm run build`；允许 `.venv/Scripts/python.exe` 一次内联脚本做唯一命中精确替换并核对 diff（长脚本放仓外临时目录、跑完自删并申报）；不得 commit/push、不得联网装包、不得改 settings、不得调其它 agent |
 | **_Depends:_**（依赖） | 当前 HEAD `1745f48`；TASK-102 API gates 已验收；TASK-101 存储/CLI 已验收 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | f96d5c2 |
 
 ## 1. 目标
 
