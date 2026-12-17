@@ -1,6 +1,7 @@
 # FDE 事件账内核（D-002 / D-039）设计说明
 
-> 文件：`v2/fde/events.py` · 测试：`tests/unit/test_fde_events.py` · TASK-093
+> 文件：`v2/fde/events.py` · 测试：`tests/unit/test_fde_events.py`（TASK-093）、
+> `tests/unit/test_fde_event_extensions.py`（TASK-099）
 > 状态：**独立内核**（尚未接入旧 `stage` / Portal / API / 前端；未做旧数据迁移）
 
 ## 1. 意图（D-002 / D-039）
@@ -15,6 +16,9 @@
 本单只交付**内核**（事件账 + 只读投影），不改 `models.py` / `store.py` / Portal / API / 前端，
 不迁移旧数据；旧 `stage` 仍走 TASK-089 的 `legacy_stage_mapping` 兼容投影。
 
+TASK-099 在同一内核上追加交付语义（决策 / 交付物签认 / 采用观测 / 交接演练），
+旧事件格式、哈希链、锁与旧 3 种事件行为保持不变，旧日志（无新事件）可读、投影兼容（见 §10）。
+
 ## 2. 文件路径与行结构
 
 - 路径：`<data_dir>/fde/engagements/<engagement_id>/events.jsonl`
@@ -28,7 +32,7 @@
 | `sequence` | 从 1 连续递增的整数 |
 | `event_id` | `evt_` + uuid4 hex，全局唯一 |
 | `engagement_id` | 归属 Engagement（必须与目录 id 一致） |
-| `event_type` | `signoff.recorded` / `evidence.recorded` / `evidence.invalidated` |
+| `event_type` | `signoff.recorded` / `evidence.recorded` / `evidence.invalidated` / `decision.recorded` / `adoption.recorded` / `handover.recorded` |
 | `actor` | 非空字符串，默认 `fde@local` |
 | `occurred_at` | 可被 `datetime.fromisoformat` 解析的 ISO 时间；缺省 UTC `isoformat()`，可传确定值冻结测试 |
 | `payload` | JSON 对象（dict），只存结构化引用/标识，不写敏感正文 |
@@ -70,17 +74,25 @@
 - 错误类：`EventLogError(code, message)`；`EventError(EventLogError)`（事件/语义/写入校验失败）。
   常用 `code`：`not_found`、`corrupt_log`、`unknown_event_type`、`invalid_payload`、`phase_out_of_order`、
   `duplicate_evidence`、`unknown_evidence`、`already_invalidated`、`payload_too_large`、`invalid_actor`、
-  `invalid_occurred_at`、`invalid_engagement_id`、`io_error`。
+  `invalid_occurred_at`、`invalid_engagement_id`、`io_error`；
+  TASK-099 新增：`phase_advance_blocked`（pause 期间 phase approved）、`project_stopped`（stop 终态后
+  phase approved 或任何后续 decision）。
+- 公开常量：`EVENT_TYPES`、`SIGNOFF_SCOPES`、`DECISION_VALUES`（`continue/adjust/pause/stop`）、
+  `HANDOVER_ACTIONS`（`use/troubleshoot/restore/train`）。
 
 ### 5.1 `signoff.recorded`
 
-- 必填：`scope` ∈ `{phase, ac, go_live, handover}`、`target` 非空 str、`decision` ∈ `{approved, rejected}`。
+- 必填：`scope` ∈ `{phase, ac, go_live, handover, deliverable}`、`target` 非空 str、`decision` ∈ `{approved, rejected}`。
 - 可选：`actor_email` 非空 str、`comment` str、`evidence_ref` str；未知字段拒绝。
 - **仅 `scope=="phase"` 且 `decision=="approved"` 推进阶段**：`target` 必须等于当前内部段的下一个 key
   （`INTERNAL_PHASES` 顺序）；跳过 / 回退 / 重复当前段 / 已到 `phase4` 再推进 → `EventError("phase_out_of_order")`，
   不写入。阶段只前进，本单不支持回退事件。
-- `scope=="phase"` 且 `decision=="rejected"`：记录签认历史，不推进；`target` 仍须是合法 phase key。
+- `scope=="phase"` 且 `decision=="approved"` 还受决策状态阻断（TASK-099）：最新决策为 `pause` →
+  `EventError("phase_advance_blocked")`；最新决策为 `stop` → `EventError("project_stopped")`。
+- `scope=="phase"` 且 `decision=="rejected"`：记录签认历史，不推进；`target` 仍须是合法 phase key；
+  `pause` / `stop` 状态下仍允许记录。
 - `ac` / `go_live` / `handover` 签认只记录（计入 `signoff_count`），不改阶段。
+- `deliverable`（TASK-099）：按交付物 `target` 记录人工确认/驳回，投影每个 target 的最新状态，不改阶段（见 §10.2）。
 
 ### 5.2 `evidence.recorded`
 
@@ -96,6 +108,7 @@
 - 只把投影中该证据标记 `valid=false`，保留原记录（`kind/ref/sha256/visibility/recorded_sequence` 不变）。
 - 单个 payload 规范化 JSON 超过 `MAX_PAYLOAD_BYTES`（64 KiB）→ `payload_too_large`。
 - 未知 `event_type` → `EventError("unknown_event_type")`；payload 非 dict → `invalid_payload`；均不写入。
+- `pause` / `stop` 状态下证据事件照旧允许。
 
 ## 6. 投影输出（`source="event_log"`）
 
@@ -119,7 +132,24 @@
   "valid_evidence_count": 0,
   "signoff_count": 1,
   "last_sequence": 3,
-  "last_hash": "<64hex>"
+  "last_hash": "<64hex>",
+  "decisions": [
+    {"sequence": 2, "decision": "pause", "reason": "等预算", "owner": "lead@fde",
+     "evidence_ref": "", "resume_condition": "预算确认", "occurred_at": "2026-12-17T08:01:00+00:00"}
+  ],
+  "last_decision": "pause",
+  "stopped": false,
+  "phase_advance_blocked": true,
+  "deliverables": {
+    "script:v2": {"status": "approved", "actor_email": "客户-李工", "sequence": 4,
+                  "comment": "脚本确认", "occurred_at": "2026-12-17T08:03:00+00:00"}
+  },
+  "adoption_records": [],
+  "adoption_count": 0,
+  "handover_records": [],
+  "handover_count": 0,
+  "handover_completed": false,
+  "handover_required_actions": ["use", "troubleshoot", "restore", "train"]
 }
 ```
 
@@ -127,17 +157,31 @@
 - `project_events` 校验事件顺序/类型/payload（不信任外部 list）；篡改/乱序抛 `EventLogError`/`EventError`。
 - 证据 dict 保留被 invalidated 的条目（`valid=false`，不删除）；`evidence_count` 为总条数，
   `valid_evidence_count` 为仍有效条数。
+- TASK-099 新增字段对**旧日志（无新事件）同样输出默认值**：`decisions: []`、`last_decision: ""`、
+  `stopped: false`、`phase_advance_blocked: false`、`deliverables: {}`、`adoption_records: []`、
+  `adoption_count: 0`、`handover_records: []`、`handover_count: 0`、`handover_completed: false`、
+  `handover_required_actions` 固定四动作顺序。原有字段保持不变。
+- 不提供 `adoption_met` 之类「自动达标结论」字段（见 §10.3）。
 
 ## 7. 当前边界与限制
 
 - **独立内核**：未接入旧 `stage`（`models.Engagement.stage` 不改）、Portal approval、API、前端；
   不改 `store.py` / `models.py`；不迁移旧数据；不写 Portal 审计、不触发客户快照/发布。
+  新增的决策阻断 / 交付物签认 / 采用 / 交接投影同样只在事件账内核内生效，未接入 API / Portal / 前端。
 - **哈希链不能防整文件回滚 / 截尾**：若攻击者把末尾若干行整行删掉（剩余部分仍自洽）或把整份文件
   换成更早的合法版本，链本身无法发现；需要后续外部锚定（把 `last_hash` 写入受保护的检查点/审计/另一存储）。
+  TASK-099 的新事件同样带链，但同样受此限制。
 - **旧 stage 仍走 legacy 映射**：Portal / API 现阶段仍用 `lifecycle_for(stage)`（`source="legacy_stage_mapping"`）；
   等迁移完成后才谈切换投影源。
 - **阶段回退/跳段未设计**：本单只有「前进一步」的 approved 语义；回退需要新的显式事件类型与后续设计。
 - **非 phase 签认无语义解析**：`ac` / `go_live` / `handover` 只记录，不改变阶段或证据状态，留给后续投影消费。
+  `deliverable` 只在投影里给出每个 target 的最新签认状态，不推进阶段、不替代 phase 签认。
+- **决策不自动改阶段**：`decision.recorded` 只阻断/解锁 phase approved 或置 stop 终态，从不修改
+  `internal_phase`、`customer_step` 或 `phase_index`。
+- **采用不自动判达标**：`adoption.recorded` 只保留观测与来源/周期/裁决人/证据引用，不做达标或成功率判断，
+  达标判定交给后续 gate / 人工。
+- **交接完成门为单条记录口径**：`handover_completed` 仅在**同一条** `handover.recorded` 的 `performed`
+  包含全部四个动作时为 `true`；分散在多条记录（哪怕同一操作者）不合并计算，避免把不同人的片段误当一人完成。
 
 ## 8. 迁移建议（后续单，不在本单执行）
 
@@ -225,3 +269,70 @@
   事件账已对齐；`no_event_log` 表示尚需迁移基线事件；`mismatch` 需人工确认 `phase_mismatch` /
   `only_in_*` / `field_mismatches` / `legacy_errors` 后再决定迁移策略。
 - 本报告不是迁移本身，也不写检查点锚定；迁移仍按 §8 的步骤另行设计。
+
+## 10. 事件账扩展：决策 / 交付物签认 / 采用 / 交接（TASK-099）
+
+> 测试：`tests/unit/test_fde_event_extensions.py` · 状态：**独立内核**，未接入 API / Portal / 前端
+
+### 10.1 `decision.recorded`（决策）
+
+- 必填：`decision` ∈ `{"continue","adjust","pause","stop"}`、`reason` 非空 str、`owner` 非空 str。
+- 可选：`evidence_ref` 非空 str；`resume_condition` 非空 str——**`decision=="pause"` 时必填且非空**，
+  其它取值可选（给了就必须非空）。未知字段拒绝。
+- 追加时状态校验：若最新决策已是 `stop` → 任何后续 `decision.recorded` 拒绝，`EventError("project_stopped")`
+  （`stop` 为**终态**，`continue/adjust/pause/stop` 一律不写）。
+- 状态机（`pause` 后可直接 `stop`/`continue`/`adjust`；重复 `pause` 只按字段校验，不特别禁止）：
+  - 最新决策 `pause` → `phase_advance_blocked=true`，`signoff.recorded scope=phase decision=approved`
+    被 `append_event` 与 `project_events` 拒绝，`EventError("phase_advance_blocked")`；
+  - 最新决策 `stop` → `stopped=true`、`phase_advance_blocked=true`，phase approved 被拒
+    `EventError("project_stopped")`；
+  - `continue` / `adjust` 解除 pause 阻断；历史已 `stop` 不可恢复。
+  - `scope=phase decision=rejected` 只记录签认历史不推进，`pause`/`stop` 状态下仍允许；
+    证据事件、`deliverable` 签认、`adoption`/`handover` 记录照旧允许。
+- **决策事件不改变 `internal_phase` / `customer_step` / `phase_index`**，也不改 `engagement.json`。
+- 投影新增：`decisions`（每项 `sequence/decision/reason/owner/evidence_ref/resume_condition/occurred_at`，
+  按追加顺序；未给的可选字段为空字符串）、`last_decision`（无决策 → `""`）、`stopped`（bool）、
+  `phase_advance_blocked`（bool，`last_decision` 为 `pause` 或 `stop`）。
+
+### 10.2 `signoff.recorded` scope=`deliverable`（交付物签认）
+
+- `SIGNOFF_SCOPES` 增加 `"deliverable"`：合法 scope 集合
+  `{"phase","ac","go_live","handover","deliverable"}`；未知 scope 仍拒绝。payload 字段沿用 §5.1
+  （`target` 必填非空，作为交付物/产出标识，如 `script:v2`/`cover`；`decision` ∈ `{approved,rejected}`；
+  `actor_email` 可选、给了须非空；`comment` / `evidence_ref` 可选）。未知字段拒绝。
+- 投影新增 `deliverables`：`{target: {"status", "actor_email", "sequence", "comment", "occurred_at"}}`，
+  **每个 target 取最新一条**（后覆盖前；缺省 `actor_email`/`comment` 为空字符串）；
+  完整历史保留在事件日志里。`signoff_count` 包含 deliverable 签认；原有投影字段仍存在。
+- **不影响 phase 推进**，也不替代 phase 签认；`ac`/`go_live`/`handover`/`phase` 旧语义保持。
+
+### 10.3 `adoption.recorded`（采用观测）
+
+- 必填：`metric` 非空 str；`baseline`/`target`/`observed` 为非空 str 或有限数字（int/float，非 bool，
+  拒绝 NaN/±inf）；`window` 非空 str；`source` 非空 str；`decision_owner` 非空 str；
+  `evidence_ref` 非空 str。可选：`note` str（可为空串）。未知字段拒绝。
+- 投影新增：`adoption_records`（list，按追加顺序，每项 `sequence/metric/baseline/target/observed/window/
+  source/decision_owner/evidence_ref/note/occurred_at`）、`adoption_count`（int）。
+- **不自动判定达标 / 成功率**：投影不提供 `adoption_met` 或任何达标结论字段，原始观测值原样保留，
+  判定交给后续 gate / 人工。
+
+### 10.4 `handover.recorded`（交接演练）
+
+- 必填：`operator` 非空 str、`performed` 非空 list[str]、`evidence_ref` 非空 str。
+  `performed` 元素必须非空且属于 `HANDOVER_ACTIONS = ("use","troubleshoot","restore","train")`；
+  **重复动作去重保序**（写入 payload 与投影的均为去重保序后的 list）。可选：`note` str。未知字段拒绝。
+- 投影新增：`handover_records`（list，按追加顺序，每项 `sequence/operator/performed/evidence_ref/note/
+  occurred_at`）、`handover_required_actions`（固定 `["use","troubleshoot","restore","train"]`）、
+  `handover_count`、`handover_completed`（bool）。
+- **完成门（固定口径）**：`handover_completed = true` 当且仅当**至少一条记录**的 `performed` 包含全部
+  四个 required actions。不要求一条事件就四个动作（部分演练可记录），也**不跨记录/跨操作者累计**——
+  这样不会把不同人的片段误当同一人完成。此规则由测试固定，不自动提升/补全动作。
+
+### 10.5 一致性与旧日志兼容
+
+- 新事件同样走哈希链与完整校验：`load_events` / `verify_events` / `project_events` / `project_engagement`
+  会对新事件做 payload 与状态一致性校验（如 stop 后 decision / phase approved 拒绝、pause 后 phase approved
+  拒绝、篡改 / 乱序仍拒）；篡改含新类型的日志 → `EventLogError`。
+- 旧日志（只有旧 3 种事件）可读，投影带 §6 所述默认字段，旧字段/哈希不变；新事件追加后链继续有效。
+- 约束不变：仅标准库；不改旧事件日志格式/哈希规则/锁；不改 `models.py`/`store.py`/API/Portal/前端；
+  不自动判定 adoption 达标、不伪造指标；不把非 real 证据算作 MVD；决策事件不当 phase 推进或回退；
+  不删除/覆盖旧事件；不写 raw token/OTP/key。

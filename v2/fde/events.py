@@ -1,4 +1,4 @@
-"""append-only 事件账 + 阶段/证据投影内核（TASK-093 / D-002 / D-039）。
+"""append-only 事件账 + 阶段/证据/决策/签认/采用/交接投影内核（TASK-093 / TASK-099 / D-002 / D-039）。
 
 设计要点：
 - 每个 Engagement 一条 JSONL 事件账：<data_dir>/fde/engagements/<eid>/events.jsonl
@@ -9,9 +9,19 @@
 - 并发：模块级 ``threading.RLock`` + 跨进程文件锁 ``<engagement_dir>/events.lock``
   （标准库：Windows ``msvcrt`` / 其它平台 ``fcntl``，与 Portal 审计锁同一写法）。
 - 投影：``project_events`` 为纯函数，从事件确定性推导内部段 / 客户步 / 证据状态，
+  以及 TASK-099 新增的决策 / 交付物签认 / 采用记录 / 交接演练记录，
   ``source="event_log"``（与 TASK-089 的 ``legacy_stage_mapping`` 区分）。
 - 边界：独立内核；不改 ``models.Engagement.stage``，不接入旧 store / Portal / API / 前端，
   不做旧数据迁移；不改写其它 Engagement 文件。日志/投影/错误不写敏感正文。
+
+TASK-099 新增事件（旧 3 种事件语义/格式/投影字段保持不变）：
+- ``decision.recorded``：决策 continue/adjust/pause/stop；stop 为终态（之后任何决策被拒），
+  pause/stop 阻断 phase approved（rejected 仍可记录）；决策本身不改变 internal_phase。
+- ``signoff.recorded`` 新增 ``scope="deliverable"``：按交付物 target 记录人工确认/驳回，
+  投影 ``deliverables`` 取每个 target 的最新状态；不推进阶段。
+- ``adoption.recorded``：记录结果指标观测（不自动判定是否达标，不提供 adoption_met）。
+- ``handover.recorded``：记录客户操作者亲手完成的演练动作；``handover_completed`` 仅在
+  某一条记录的 performed 包含全部四个动作时为 True。
 
 使用说明：
     from v2.fde import events
@@ -52,6 +62,9 @@ __all__ = [
     "ZERO_HASH",
     "MAX_PAYLOAD_BYTES",
     "EVENT_TYPES",
+    "SIGNOFF_SCOPES",
+    "DECISION_VALUES",
+    "HANDOVER_ACTIONS",
     "event_log_path",
     "append_event",
     "load_events",
@@ -83,11 +96,23 @@ class EventError(EventLogError):
 ZERO_HASH = "0" * 64
 #: 单条事件 payload 规范化 JSON 的 UTF-8 字节上限（超长异常 payload 拒绝）
 MAX_PAYLOAD_BYTES = 64 * 1024
-#: 最小事件类型集合
-EVENT_TYPES = ("signoff.recorded", "evidence.recorded", "evidence.invalidated")
-SIGNOFF_SCOPES = ("phase", "ac", "go_live", "handover")
+#: 事件类型集合：保留 TASK-093 的 3 种及原顺序，TASK-099 追加 3 种
+EVENT_TYPES = (
+    "signoff.recorded",
+    "evidence.recorded",
+    "evidence.invalidated",
+    "decision.recorded",
+    "adoption.recorded",
+    "handover.recorded",
+)
+#: 合法签认 scope；TASK-099 追加 deliverable
+SIGNOFF_SCOPES = ("phase", "ac", "go_live", "handover", "deliverable")
 SIGNOFF_DECISIONS = ("approved", "rejected")
 EVIDENCE_VISIBILITIES = ("internal", "client")
+#: 决策取值：continue/adjust/pause/stop（stop 为终态）
+DECISION_VALUES = ("continue", "adjust", "pause", "stop")
+#: 交接演练必须由客户操作者亲手完成的四个动作（顺序固定，也用于投影 handover_required_actions）
+HANDOVER_ACTIONS = ("use", "troubleshoot", "restore", "train")
 
 #: phase → customer step 映射（D-043 口径）
 PHASE_TO_CUSTOMER: dict[str, str] = {
@@ -108,6 +133,13 @@ _RECORD_KEYS = frozenset(
 _SIGNOFF_KEYS = frozenset({"scope", "target", "decision", "actor_email", "comment", "evidence_ref"})
 _EVIDENCE_RECORDED_KEYS = frozenset({"evidence_id", "ac_ids", "kind", "ref", "sha256", "visibility"})
 _EVIDENCE_INVALIDATED_KEYS = frozenset({"evidence_id", "reason", "invalidated_by"})
+_DECISION_KEYS = frozenset({"decision", "reason", "owner", "evidence_ref", "resume_condition"})
+_ADOPTION_KEYS = frozenset(
+    {"metric", "baseline", "target", "observed", "window", "source", "decision_owner", "evidence_ref", "note"}
+)
+_ADOPTION_REQUIRED_KEYS = _ADOPTION_KEYS - {"note"}
+_HANDOVER_KEYS = frozenset({"operator", "performed", "evidence_ref", "note"})
+_HANDOVER_REQUIRED_KEYS = _HANDOVER_KEYS - {"note"}
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _EVENT_ID_RE = re.compile(r"^evt_[0-9a-f]{8,64}$")
@@ -231,6 +263,11 @@ def _new_state(engagement_id: str) -> dict[str, Any]:
         "signoff_count": 0,
         "last_sequence": 0,
         "last_hash": ZERO_HASH,
+        # ---- TASK-099 新增状态 ----
+        "decisions": [],
+        "deliverables": {},
+        "adoption_records": [],
+        "handover_records": [],
     }
 
 
@@ -240,8 +277,40 @@ def _require_non_empty_str(value: Any, field: str) -> str:
     return value
 
 
-def _apply_signoff(state: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-    """校验 signoff.recorded payload；仅 scope=phase & decision=approved 推进一段。"""
+def _last_decision(state: dict[str, Any]) -> str:
+    """最新一条 decision.recorded 的取值；无决策记录 → ""。"""
+    decisions = state["decisions"]
+    return decisions[-1]["decision"] if decisions else ""
+
+
+def _is_finite_number(value: Any) -> bool:
+    """有限数字：int/float 且非 bool，排除 NaN / ±inf（不引入 math 导入，保持标准库白名单不变）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if value != value:  # NaN
+        return False
+    return value != float("inf") and value != float("-inf")
+
+
+def _require_str_or_finite_number(value: Any, field: str) -> Any:
+    """指标值：非空字符串或有限数字（bool 不算数字）。"""
+    if isinstance(value, str):
+        if not value.strip():
+            raise EventError("invalid_payload", f"{field} 必须是非空字符串或有限数字")
+        return value
+    if _is_finite_number(value):
+        return value
+    raise EventError("invalid_payload", f"{field} 必须是非空字符串或有限数字")
+
+
+def _apply_signoff(state: dict[str, Any], payload: dict[str, Any], *, sequence: int,
+                   occurred_at: str) -> dict[str, Any]:
+    """校验 signoff.recorded payload；仅 scope=phase & decision=approved 推进一段。
+
+    TASK-099：新增 scope=deliverable（记录交付物人工确认/驳回，不改阶段）；
+    pause 时 phase approved → ``phase_advance_blocked``；stop 后 phase approved → ``project_stopped``；
+    phase rejected 只记签认历史，任何状态下仍允许记录。
+    """
     if set(payload) - _SIGNOFF_KEYS:
         raise EventError("invalid_payload", "signoff.recorded 含有未知字段")
     if not {"scope", "target", "decision"} <= set(payload):
@@ -261,6 +330,12 @@ def _apply_signoff(state: dict[str, Any], payload: dict[str, Any]) -> dict[str, 
         raise EventError("invalid_payload", "evidence_ref 必须是字符串")
     if scope == "phase":
         if decision == "approved":
+            # 决策阻断：stop 终态优先于 pause 阻断；二者都不改变 internal_phase
+            last_decision = _last_decision(state)
+            if last_decision == "stop":
+                raise EventError("project_stopped", "项目已 stop（终态），拒绝 phase approved")
+            if last_decision == "pause":
+                raise EventError("phase_advance_blocked", "决策为 pause，阶段推进被阻断")
             # 只允许前进一步：target 必须等于当前段的下一个；跳过/回退/重复/未知/已末段都算 out_of_order
             next_idx = state["phase_idx"] + 1
             if next_idx >= len(_PHASE_KEYS) or _PHASE_KEYS[next_idx] != target:
@@ -270,8 +345,146 @@ def _apply_signoff(state: dict[str, Any], payload: dict[str, Any]) -> dict[str, 
             # rejected 记录签认历史，不推进阶段；target 仍须为合法 phase key
             if target not in _PHASE_BY_KEY:
                 raise EventError("invalid_payload", "phase target 不是合法内部段")
+    elif scope == "deliverable":
+        # 交付物签认：按 target 取最新状态（历史保留在事件日志），不影响阶段推进
+        state["deliverables"][target] = {
+            "status": decision,
+            "actor_email": payload.get("actor_email", ""),
+            "sequence": sequence,
+            "comment": payload.get("comment", ""),
+            "occurred_at": occurred_at,
+        }
     state["signoff_count"] += 1
     return dict(payload)
+
+
+def _apply_decision(state: dict[str, Any], payload: dict[str, Any], *, sequence: int,
+                    occurred_at: str) -> dict[str, Any]:
+    """校验 decision.recorded payload 并记录决策；stop 为终态，不改变 internal_phase。"""
+    if _last_decision(state) == "stop":
+        # 终态：stop 之后任何后续 decision.recorded（含 stop/continue/adjust/pause）一律拒绝
+        raise EventError("project_stopped", "项目已 stop（终态），拒绝后续决策")
+    if set(payload) - _DECISION_KEYS:
+        raise EventError("invalid_payload", "decision.recorded 含有未知字段")
+    if not {"decision", "reason", "owner"} <= set(payload):
+        raise EventError("invalid_payload", "decision.recorded 缺少必填字段")
+    decision = payload["decision"]
+    if not isinstance(decision, str) or decision not in DECISION_VALUES:
+        raise EventError("invalid_payload", "decision 非法")
+    reason = _require_non_empty_str(payload["reason"], "reason")
+    owner = _require_non_empty_str(payload["owner"], "owner")
+    evidence_ref = ""
+    if "evidence_ref" in payload:
+        evidence_ref = _require_non_empty_str(payload["evidence_ref"], "evidence_ref")
+    resume_condition = ""
+    if "resume_condition" in payload:
+        resume_condition = _require_non_empty_str(payload["resume_condition"], "resume_condition")
+    elif decision == "pause":
+        raise EventError("invalid_payload", "decision=pause 时 resume_condition 必填且非空")
+    state["decisions"].append({
+        "sequence": sequence,
+        "decision": decision,
+        "reason": reason,
+        "owner": owner,
+        "evidence_ref": evidence_ref,
+        "resume_condition": resume_condition,
+        "occurred_at": occurred_at,
+    })
+    return dict(payload)
+
+
+def _apply_adoption(state: dict[str, Any], payload: dict[str, Any], *, sequence: int,
+                    occurred_at: str) -> dict[str, Any]:
+    """校验 adoption.recorded payload 并记录采用观测；不自动判定达标（无 adoption_met）。"""
+    if set(payload) - _ADOPTION_KEYS:
+        raise EventError("invalid_payload", "adoption.recorded 含有未知字段")
+    if not _ADOPTION_REQUIRED_KEYS <= set(payload):
+        raise EventError("invalid_payload", "adoption.recorded 缺少必填字段")
+    metric = _require_non_empty_str(payload["metric"], "metric")
+    baseline = _require_str_or_finite_number(payload["baseline"], "baseline")
+    target = _require_str_or_finite_number(payload["target"], "target")
+    observed = _require_str_or_finite_number(payload["observed"], "observed")
+    window = _require_non_empty_str(payload["window"], "window")
+    source = _require_non_empty_str(payload["source"], "source")
+    decision_owner = _require_non_empty_str(payload["decision_owner"], "decision_owner")
+    evidence_ref = _require_non_empty_str(payload["evidence_ref"], "evidence_ref")
+    note = ""
+    if "note" in payload:
+        if not isinstance(payload["note"], str):
+            raise EventError("invalid_payload", "note 必须是字符串")
+        note = payload["note"]
+    record: dict[str, Any] = {
+        "sequence": sequence,
+        "metric": metric,
+        "baseline": baseline,
+        "target": target,
+        "observed": observed,
+        "window": window,
+        "source": source,
+        "decision_owner": decision_owner,
+        "evidence_ref": evidence_ref,
+        "note": note,
+        "occurred_at": occurred_at,
+    }
+    state["adoption_records"].append(record)
+    normalized: dict[str, Any] = {
+        "metric": metric,
+        "baseline": baseline,
+        "target": target,
+        "observed": observed,
+        "window": window,
+        "source": source,
+        "decision_owner": decision_owner,
+        "evidence_ref": evidence_ref,
+    }
+    if "note" in payload:
+        normalized["note"] = note
+    return normalized
+
+
+def _apply_handover(state: dict[str, Any], payload: dict[str, Any], *, sequence: int,
+                    occurred_at: str) -> dict[str, Any]:
+    """校验 handover.recorded payload 并记录演练；performed 去重保序，元素须属于 HANDOVER_ACTIONS。"""
+    if set(payload) - _HANDOVER_KEYS:
+        raise EventError("invalid_payload", "handover.recorded 含有未知字段")
+    if not _HANDOVER_REQUIRED_KEYS <= set(payload):
+        raise EventError("invalid_payload", "handover.recorded 缺少必填字段")
+    operator = _require_non_empty_str(payload["operator"], "operator")
+    raw_performed = payload["performed"]
+    if not isinstance(raw_performed, (list, tuple)) or not raw_performed:
+        raise EventError("invalid_payload", "performed 必须是非空 list[str]")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_performed:
+        if not isinstance(item, str) or not item.strip():
+            raise EventError("invalid_payload", "performed 元素必须是非空字符串")
+        if item not in HANDOVER_ACTIONS:
+            raise EventError("invalid_payload", "performed 含未知交接动作")
+        if item not in seen:
+            seen.add(item)
+            cleaned.append(item)
+    evidence_ref = _require_non_empty_str(payload["evidence_ref"], "evidence_ref")
+    note = ""
+    if "note" in payload:
+        if not isinstance(payload["note"], str):
+            raise EventError("invalid_payload", "note 必须是字符串")
+        note = payload["note"]
+    state["handover_records"].append({
+        "sequence": sequence,
+        "operator": operator,
+        "performed": list(cleaned),
+        "evidence_ref": evidence_ref,
+        "note": note,
+        "occurred_at": occurred_at,
+    })
+    normalized: dict[str, Any] = {
+        "operator": operator,
+        "performed": list(cleaned),
+        "evidence_ref": evidence_ref,
+    }
+    if "note" in payload:
+        normalized["note"] = note
+    return normalized
 
 
 def _apply_evidence_recorded(state: dict[str, Any], payload: dict[str, Any], *, sequence: int) -> dict[str, Any]:
@@ -363,11 +576,17 @@ def _apply_event(
     if not isinstance(payload, dict):
         raise EventError("invalid_payload", "payload 必须是 JSON 对象")
     if event_type == "signoff.recorded":
-        normalized = _apply_signoff(state, payload)
+        normalized = _apply_signoff(state, payload, sequence=sequence, occurred_at=occurred_at)
     elif event_type == "evidence.recorded":
         normalized = _apply_evidence_recorded(state, payload, sequence=sequence)
-    else:
+    elif event_type == "evidence.invalidated":
         normalized = _apply_evidence_invalidated(state, payload, occurred_at=occurred_at)
+    elif event_type == "decision.recorded":
+        normalized = _apply_decision(state, payload, sequence=sequence, occurred_at=occurred_at)
+    elif event_type == "adoption.recorded":
+        normalized = _apply_adoption(state, payload, sequence=sequence, occurred_at=occurred_at)
+    else:  # handover.recorded（EVENT_TYPES 已校验，此处为最后一种已知类型）
+        normalized = _apply_handover(state, payload, sequence=sequence, occurred_at=occurred_at)
     try:
         encoded = _canonical_json(normalized)
     except (TypeError, ValueError):
@@ -418,7 +637,7 @@ def _validate_events(engagement_id: str, records: Any) -> dict[str, Any]:
             raise EventLogError("corrupt_log", f"第 {index} 条事件无法计算哈希") from None
         if stored_hash != expected_hash:
             raise EventLogError("corrupt_log", f"第 {index} 条事件哈希不匹配")
-        # 语义 / payload 校验：未知类型、阶段乱序、重复证据等抛 EventError（EventLogError 子类）
+        # 语义 / payload 校验：未知类型、阶段乱序、重复证据、决策阻断等抛 EventError（EventLogError 子类）
         _apply_event(state, record["event_type"], record["payload"], sequence=seq, occurred_at=occurred_at)
         prev_hash = stored_hash
     state["last_sequence"] = len(records)
@@ -448,6 +667,18 @@ def _projection_from_state(state: dict[str, Any]) -> dict[str, Any]:
             "invalidated_at": entry["invalidated_at"],
             "invalidation_reason": entry["invalidation_reason"],
         }
+    # ---- TASK-099 投影（旧日志/无新事件也有默认值）----
+    decisions = [dict(item) for item in state["decisions"]]
+    last_decision = decisions[-1]["decision"] if decisions else ""
+    stopped = last_decision == "stop"
+    phase_advance_blocked = last_decision in ("pause", "stop")
+    deliverables = {target: dict(entry) for target, entry in state["deliverables"].items()}
+    adoption_records = [dict(record) for record in state["adoption_records"]]
+    handover_records = [
+        dict(record, performed=list(record["performed"])) for record in state["handover_records"]
+    ]
+    required = list(HANDOVER_ACTIONS)
+    handover_completed = any(set(record["performed"]) >= set(HANDOVER_ACTIONS) for record in handover_records)
     return {
         "engagement_id": state["engagement_id"],
         "source": "event_log",
@@ -460,6 +691,21 @@ def _projection_from_state(state: dict[str, Any]) -> dict[str, Any]:
         "signoff_count": state["signoff_count"],
         "last_sequence": state["last_sequence"],
         "last_hash": state["last_hash"],
+        # TASK-099：决策
+        "decisions": decisions,
+        "last_decision": last_decision,
+        "stopped": stopped,
+        "phase_advance_blocked": phase_advance_blocked,
+        # TASK-099：交付物签认（每个 target 取最新状态）
+        "deliverables": deliverables,
+        # TASK-099：采用观测（不自动判定是否达标，不提供 adoption_met）
+        "adoption_records": adoption_records,
+        "adoption_count": len(adoption_records),
+        # TASK-099：交接演练（至少一条 record 四动作齐全才算 completed）
+        "handover_records": handover_records,
+        "handover_count": len(handover_records),
+        "handover_completed": handover_completed,
+        "handover_required_actions": required,
     }
 
 
@@ -541,7 +787,7 @@ def append_event(
 
     - Engagement 不存在/非法 → EventError("not_found")，不建目录/文件；
     - 现有账本损坏 → EventLogError（拒绝写入，不覆盖/不修复）；
-    - 事件非法（未知类型 / payload 非法 / 阶段乱序 / 重复证据等）→ EventError，不写。
+    - 事件非法（未知类型 / payload 非法 / 阶段乱序 / 重复证据 / 决策阻断等）→ EventError，不写。
     返回新写入的事件 dict。
     """
     clean, directory = _resolve_engagement(data_dir, engagement_id, EventError)
@@ -618,7 +864,7 @@ def verify_events(events: Any, engagement_id: str | None = None) -> bool:
 
 
 def project_events(engagement_id: str, events: Any) -> dict[str, Any]:
-    """纯函数投影：校验事件顺序/类型/payload（不信任外部 list），输出阶段/客户步/证据状态。
+    """纯函数投影：校验事件顺序/类型/payload（不信任外部 list），输出阶段/客户步/证据/决策/签认/采用/交接。
 
     初始：internal_phase=phase0、customer_step=requirements；不修改入参、不读写盘。
     """
