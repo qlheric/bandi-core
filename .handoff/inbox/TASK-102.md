@@ -6,11 +6,11 @@
 | 日期 | 2026-12-17 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-17 脑验收：API gate+旧 API 36 passed；FDE/Portal 503 passed） |
 | **_Boundary:**（只许动） | `v2/fde/api.py`、`tests/unit/test_fde_api.py`、`tests/unit/test_fde_gate_api.py`（新增）、`docs/fde-gates-api.md`（新增）、`.handoff/outbox/RESULT-102.md` |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`；允许 `.venv/Scripts/python.exe` 一次内联脚本做唯一命中精确替换并核对 diff（长脚本放仓外临时目录、跑完自删并申报）；不得 commit/push、不得联网、不得改 settings、不得调其它 agent |
 | **_Depends:_**（依赖） | 当前 HEAD `2dad028`；TASK-097～101 已验收；用户“按你推荐继续” |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 3a56514 |
 
 ## 1. 目标
 
