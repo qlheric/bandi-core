@@ -6,11 +6,11 @@
 | 日期 | 2026-12-17 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-17 脑验收：真实 Chrome E2E 1 passed/2.6s，15 checks 全 true；门禁/API/CR 回归 42 passed） |
 | **_Boundary:**（只许动） | `scripts/fde_gates_e2e.mjs`（新增）、`tests/e2e/test_fde_gates_browser.py`（新增）、`.handoff/outbox/RESULT-104.md`；另允许被忽略的 `fde-ui/dist/**` 构建产物 |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、`fde-ui` 下 `npm run build`、运行 Node 脚本与本地 Chrome（不联网、不装包）；允许 `.venv/Scripts/python.exe` 一次内联脚本做唯一命中精确替换并核对 diff；不得 commit/push、不得改 settings、不得调其它 agent |
 | **_Depends:_**（依赖） | 当前 HEAD `0acb2f2`；TASK-102/103 门禁 API/UI 已验收 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 1c79e50 |
 
 ## 1. 目标
 
