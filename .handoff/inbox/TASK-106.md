@@ -6,11 +6,11 @@
 | 日期 | 2026-12-18 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-18 脑验收：SMTP 适配器+假服务 140 passed；Portal 回归 146 passed） |
 | **_Boundary:**（只许动） | `v2/portal/mailer.py`（新增）、`tests/unit/test_portal_mailer.py`（新增）、`docs/fde-mail-adapter.md`（新增）、`.handoff/outbox/RESULT-106.md` |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`；允许 `.venv/Scripts/python.exe` 一次内联脚本做唯一命中精确替换并核对 diff（长脚本放仓外临时目录、跑完自删并申报）；不得 commit/push、不得联网、不得改 settings、不得调其它 agent、不得连任何非 loopback 服务 |
 | **_Depends:_**（依赖） | 当前 HEAD `9a96ef3`；用户同意先做本地适配器+假服务测试；真实账号后再 smoke |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 32681d6 |
 
 ## 1. 目标
 
