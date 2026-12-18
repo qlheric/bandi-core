@@ -6,11 +6,11 @@
 | 日期 | 2026-12-19 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-19 脑验收：L3 入场测试 162 passed；索引/域回归 463 passed） |
 | **_Boundary:**（只许动） | `v2/fde/l3_replay.py`（新增）、`scripts/fde_l3_replay.py`（新增）、`tests/unit/test_fde_l3_replay.py`（新增）、`docs/fde-l3-replay-intake.md`（新增）、`.handoff/outbox/RESULT-108.md` |
 | **_Capability:_**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、运行新脚本；允许 `.venv/Scripts/python.exe` 一次内联脚本做唯一命中精确替换并核对 diff（长脚本放仓外临时目录、跑完自删并申报）；不得 commit/push、不得联网、不得改 settings、不得调其它 agent、不得连任何数据库 |
 | **_Depends:_**（依赖） | 当前 HEAD `6ddb33d`；TASK-090/092/096/108 依赖链；用户同意先做本地回放导入器+合成测试，真实数据未提供 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 40c77c8 |
 
 ## 1. 目标
 
