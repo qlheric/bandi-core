@@ -7,15 +7,19 @@ TASK-071：客户只看 FDE 显式发布的版本 ⇒ 夹具种完数据即发�
 TASK-075：写路由先认证 / CSRF 再读 body；chunked 411；25MiB 上传过 HTTP；XFP 信任开关；GET /session 轮换 CSRF。
 TASK-076：OTP 同邮箱 60s 冷却 → 429 otp_rate_limited；旧挑战作废 → 400 otp_superseded；AC 改票按最新状态。
 同邮箱第二次申请 OTP 用 _shift_otp_clock 把 OTP 模块时钟前拨 61s，绝不真等。
+TASK-109：OTP 就绪改由 PORTAL_SMTP_* 合法配置派生；就绪用例用本地 loopback 假 SMTP 真收发（不再读旧开关）。
 """
 from __future__ import annotations
 
 import base64
 import contextlib
+import email
+import email.policy
 import http.client
 import json
 import math
 import re
+import socketserver
 import sys
 import threading
 import time
@@ -213,6 +217,124 @@ def _shift_otp_clock(monkeypatch, seconds: int) -> None:
                         lambda now=None: real(now) if now is not None else real(None) + timedelta(seconds=seconds))
 
 
+class _FakeSmtp:
+    """测试内最小 SMTP sink（只绑 127.0.0.1:0，纯标准库）；真实 smtplib 经 loopback plain 发信。"""
+
+    def __init__(self) -> None:
+        self.messages: list[bytes] = []
+        self._lock = threading.Lock()
+        owner = self
+
+        class _Handler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                owner._handle(self)
+
+        class _Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+            block_on_close = False
+
+        self._server = _Server(("127.0.0.1", 0), _Handler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever,
+                                        kwargs={"poll_interval": 0.02}, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        try:
+            self._server.shutdown()
+        finally:
+            self._server.server_close()
+            self._thread.join(timeout=2.0)
+
+    def __enter__(self) -> "_FakeSmtp":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _handle(self, conn: socketserver.StreamRequestHandler) -> None:
+        try:
+            conn.wfile.write(b"220 fake.local ESMTP ready\r\n")
+            conn.wfile.flush()
+            while True:
+                raw = conn.rfile.readline()
+                if not raw:
+                    return
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    continue
+                verb = line.split(" ", 1)[0].upper()
+                if verb == "EHLO":
+                    conn.wfile.write(b"250-fake.local\r\n250 SIZE 10485760\r\n")
+                elif verb == "HELO":
+                    conn.wfile.write(b"250 fake.local\r\n")
+                elif verb in ("MAIL", "RCPT"):
+                    conn.wfile.write(b"250 2.1.0 OK\r\n")
+                elif verb == "DATA":
+                    conn.wfile.write(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    conn.wfile.flush()
+                    chunks: list[bytes] = []
+                    while True:
+                        data_line = conn.rfile.readline()
+                        if not data_line:
+                            return
+                        if data_line in (b".\r\n", b".\n", b"."):
+                            break
+                        if data_line.startswith(b".."):
+                            data_line = data_line[1:]   # 反转 dot-stuffing
+                        chunks.append(data_line)
+                    with self._lock:
+                        self.messages.append(b"".join(chunks))
+                    conn.wfile.write(b"250 2.0.0 OK queued\r\n")
+                elif verb in ("RSET", "NOOP"):
+                    conn.wfile.write(b"250 2.0.0 OK\r\n")
+                elif verb == "QUIT":
+                    conn.wfile.write(b"221 2.0.0 Bye\r\n")
+                    conn.wfile.flush()
+                    return
+                else:
+                    conn.wfile.write(b"502 5.5.2 Command not implemented\r\n")
+                conn.wfile.flush()
+        except OSError:
+            return
+
+    def bodies(self) -> list[str]:
+        """解析收到的邮件正文（编码由 email 库处理）。"""
+        return [email.message_from_bytes(raw, policy=email.policy.default).get_content()
+                for raw in list(self.messages)]
+
+
+def _clear_smtp_env(monkeypatch) -> None:
+    for key in ("PORTAL_SMTP_HOST", "PORTAL_SMTP_PORT", "PORTAL_SMTP_SECURITY",
+                "PORTAL_SMTP_USERNAME", "PORTAL_SMTP_PASSWORD", "PORTAL_SMTP_FROM",
+                "PORTAL_SMTP_TIMEOUT_SECONDS", "PORTAL_SMTP_REPLY_TO", "PORTAL_SMTP_READY"):
+        monkeypatch.delenv(key, raising=False)
+
+
+def _point_smtp_env(monkeypatch, port: int) -> None:
+    monkeypatch.setenv("PORTAL_SMTP_HOST", "127.0.0.1")
+    monkeypatch.setenv("PORTAL_SMTP_PORT", str(port))
+    monkeypatch.setenv("PORTAL_SMTP_SECURITY", "plain")
+    monkeypatch.setenv("PORTAL_SMTP_FROM", "no-reply@bandi.test")
+    monkeypatch.setenv("PORTAL_SMTP_TIMEOUT_SECONDS", "2")
+
+
+@contextlib.contextmanager
+def _smtp_env(monkeypatch):
+    """受控真实 SMTP 配置（loopback plain）+ 本地假 SMTP 真收发。"""
+    _clear_smtp_env(monkeypatch)
+    with _FakeSmtp() as smtp:
+        _point_smtp_env(monkeypatch, smtp.port)
+        yield smtp
+
+
+@pytest.fixture()
+def fake_smtp(monkeypatch):
+    with _smtp_env(monkeypatch) as smtp:
+        yield smtp
+
+
 # ---------------------------------------------------------------- 认证 / Cookie
 
 def test_redeem_sets_isolated_cookies_and_session_works(portal, data_dir, monkeypatch) -> None:
@@ -317,13 +439,15 @@ def test_logout_revokes_session_and_clears_cookies(portal, data_dir) -> None:
 
 # ---------------------------------------------------------------- Engagement 视图 / 跨 Engagement
 
-def test_engagement_view_is_client_only(portal, data_dir) -> None:
+def test_engagement_view_is_client_only(portal, data_dir, monkeypatch) -> None:
+    _clear_smtp_env(monkeypatch)
     c = _login(portal, data_dir, email="rev@c.com", role=REVIEWER)
     r = c.get("/api/portal/engagement")
     assert r.status == 200
     v = r.json
     assert set(v) == {"snapshot_sha256", "engagement", "ard", "acceptance", "evidence", "packet",
-                      "approvals", "change_requests", "uploads", "lifecycle"}
+                      "approvals", "change_requests", "uploads", "lifecycle", "smtp_ready"}
+    assert v["smtp_ready"] is False   # TASK-109：未配置 SMTP → false
     # TASK-089：顶层 lifecycle 为旧 stage 兼容投影（fixture stage=prove → phase2 / poc）
     assert v["lifecycle"]["source"] == "legacy_stage_mapping"
     assert v["lifecycle"]["internal_phase"]["key"] == "phase2"
@@ -487,7 +611,8 @@ def test_http_ac_rejects_stale_snapshot_and_does_not_seal_substitute(portal, dat
 
 
 def test_go_live_approve_without_smtp_is_503(portal, data_dir, monkeypatch) -> None:
-    monkeypatch.delenv("PORTAL_SMTP_READY", raising=False)
+    _clear_smtp_env(monkeypatch)
+    assert http_api.smtp_ready() is False
     biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
     sha = biz.sha()
     r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "comment": "", "snapshot_sha256": sha})
@@ -498,7 +623,7 @@ def test_go_live_approve_without_smtp_is_503(portal, data_dir, monkeypatch) -> N
 
 
 def test_go_live_reject_without_smtp_ok(portal, data_dir, monkeypatch) -> None:
-    monkeypatch.delenv("PORTAL_SMTP_READY", raising=False)
+    _clear_smtp_env(monkeypatch)
     biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
     sha = biz.sha()
     r = biz.post("/api/portal/approvals/go-live", {"decision": "rejected", "snapshot_sha256": sha})
@@ -513,7 +638,7 @@ def test_http_go_live_rejects_stale_snapshot_before_smtp(portal, data_dir, monke
     """TASK-069 §3.1-3：GET 拿 A；改内容成 B；rejected + 原因 带 A → 409 snapshot_stale；
     缺失 SHA 且 SMTP 未配置时也先 409（不是 503）；带当前 SHA 的拒绝成功。
     修复前：_route_go_live 先 seal 当前再判 SMTP → 拒绝 200 / 批准 503 → 红。"""
-    monkeypatch.delenv("PORTAL_SMTP_READY", raising=False)
+    _clear_smtp_env(monkeypatch)
     biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
     a = biz.sha()
     _bump_ard(data_dir)
@@ -543,8 +668,7 @@ def test_http_go_live_rejects_stale_snapshot_before_smtp(portal, data_dir, monke
     assert [x.snapshot_sha256 for x in approvals.list_approvals(data_dir, "e1", kind="go_live")] == [b]
 
 
-def test_go_live_approve_with_smtp_ready(portal, data_dir, monkeypatch) -> None:
-    monkeypatch.setenv("PORTAL_SMTP_READY", "1")
+def test_go_live_approve_with_smtp_ready(portal, data_dir, monkeypatch, fake_smtp) -> None:
     fixed = "424242"
     monkeypatch.setattr(otp, "_generate_code", lambda: fixed)
     biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business", name="毕总")
@@ -553,6 +677,11 @@ def test_go_live_approve_with_smtp_ready(portal, data_dir, monkeypatch) -> None:
     assert r.status == 200
     assert set(r.json) == {"challenge_id"}   # 不回 code
     cid = r.json["challenge_id"]
+    # TASK-109：真实 SMTP 适配器经 loopback 假 SMTP 发出验证码邮件
+    assert len(fake_smtp.messages) == 1
+    body = fake_smtp.bodies()[0]
+    assert fixed in body and "10" in body and "分钟" in body
+    assert fixed not in r.body.decode("utf-8")
     # 错码 → otp_invalid_code
     r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "otp_challenge_id": cid,
                                                    "otp_code": "000000", "snapshot_sha256": sha})
@@ -577,8 +706,9 @@ def test_go_live_approve_with_smtp_ready(portal, data_dir, monkeypatch) -> None:
 def test_http_otp_go_live_requires_current_snapshot(portal, data_dir, monkeypatch) -> None:
     """TASK-069 §2.5-C5：/otp/go-live 先快照（409）→ 再 SMTP（503）→ 再身份（403）；
     签发的 challenge 绑定当前快照 + 会话步骤；只回 challenge_id。
-    修复前：路由不看 body、先判 SMTP、challenge 无绑定 → 红。"""
-    monkeypatch.delenv("PORTAL_SMTP_READY", raising=False)
+    修复前：路由不看 body、先判 SMTP、challenge 无绑定 → 红。
+    TASK-109：就绪改由配置派生；用本地假 SMTP 真收发。"""
+    _clear_smtp_env(monkeypatch)
     biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
     a = biz.sha()
     r = biz.post("/api/portal/otp/go-live")                       # 缺 SHA + 无 SMTP → 409 优先
@@ -588,39 +718,41 @@ def test_http_otp_go_live_requires_current_snapshot(portal, data_dir, monkeypatc
     r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": a})
     assert r.status == 503 and r.code == "smtp_not_configured"
 
-    monkeypatch.setenv("PORTAL_SMTP_READY", "1")
-    r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": a})
-    assert r.status == 200 and set(r.json) == {"challenge_id"}
-    files = _otp_files(data_dir)
-    assert len(files) == 1
-    rec = json.loads(files[0].read_text(encoding="utf-8"))
-    assert rec["snapshot_sha256"] == a and rec["step"] == "business" and rec["email"] == "biz@c.com"
+    with _smtp_env(monkeypatch) as smtp:
+        r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": a})
+        assert r.status == 200 and set(r.json) == {"challenge_id"}
+        assert len(smtp.messages) == 1
+        files = _otp_files(data_dir)
+        assert len(files) == 1
+        rec = json.loads(files[0].read_text(encoding="utf-8"))
+        assert rec["snapshot_sha256"] == a and rec["step"] == "business" and rec["email"] == "biz@c.com"
 
-    _bump_ard(data_dir)
-    _publish(data_dir)                                           # TASK-071：显式发布 B
-    files = _snapshot_files(data_dir)
-    r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": a})
-    assert r.status == 409 and r.code == "snapshot_stale"
-    assert len(_otp_files(data_dir)) == 1                        # 过期快照不落新 OTP
-    assert _snapshot_files(data_dir) == files                    # 申请 OTP 不封存快照
+        _bump_ard(data_dir)
+        _publish(data_dir)                                       # TASK-071：显式发布 B
+        files = _snapshot_files(data_dir)
+        r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": a})
+        assert r.status == 409 and r.code == "snapshot_stale"
+        assert len(_otp_files(data_dir)) == 1                    # 过期快照不落新 OTP
+        assert _snapshot_files(data_dir) == files                # 申请 OTP 不封存快照
 
-    # 没有 Go-Live 审批身份的 approver → 403
-    nobody = _login(portal, data_dir, email="n@c.com", role=APPROVER)
-    r = nobody.post("/api/portal/otp/go-live", {"snapshot_sha256": nobody.sha()})
-    assert r.status == 403 and r.code == "approval_role_invalid"
-    assert len(_otp_files(data_dir)) == 1
+        # 没有 Go-Live 审批身份的 approver → 403（在 SMTP 检查之后）
+        nobody = _login(portal, data_dir, email="n@c.com", role=APPROVER)
+        r = nobody.post("/api/portal/otp/go-live", {"snapshot_sha256": nobody.sha()})
+        assert r.status == 403 and r.code == "approval_role_invalid"
+        assert len(_otp_files(data_dir)) == 1
+        assert len(smtp.messages) == 1                           # 403 路径不发信
 
 
-def test_http_go_live_outdated_shows_history(portal, data_dir, monkeypatch) -> None:
+def test_http_go_live_outdated_shows_history(portal, data_dir, monkeypatch, fake_smtp) -> None:
     """TASK-069 §3.1-4：A 上 business 已批准；改 ARD 成 B；GET 顶层 SHA == B，
     go_live.state == outdated、current is False、business 仍显示历史批准人、go_live.snapshot_sha256 == A。
     修复前：_go_live_view 恒用当前 SHA → pending_business → 红。"""
-    monkeypatch.setenv("PORTAL_SMTP_READY", "1")
     fixed = "135790"
     monkeypatch.setattr(otp, "_generate_code", lambda: fixed)
     biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business", name="毕总")
     a = biz.sha()
     cid = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": a}).json["challenge_id"]
+    assert len(fake_smtp.messages) == 1 and fixed in fake_smtp.bodies()[0]
     r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "otp_challenge_id": cid,
                                                    "otp_code": fixed, "snapshot_sha256": a})
     assert r.status == 200 and r.json["status"]["state"] == "pending_risk"
@@ -639,6 +771,7 @@ def test_http_go_live_outdated_shows_history(portal, data_dir, monkeypatch) -> N
     # 在 B 上重新开始：business 批准后视图切回当前（TASK-076：同邮箱再申请须过 60s 冷却）
     _shift_otp_clock(monkeypatch, 61)
     cid = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": b}).json["challenge_id"]
+    assert len(fake_smtp.messages) == 2 and fixed in fake_smtp.bodies()[1]
     r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "otp_challenge_id": cid,
                                                    "otp_code": fixed, "snapshot_sha256": b})
     assert r.status == 200
@@ -1077,25 +1210,26 @@ def test_map_kernel_error_otp_codes() -> None:
         assert (err.status, err.code) == (400, f"otp_{code}")
 
 
-def test_http_otp_cooldown_is_429_and_writes_nothing(portal, data_dir, monkeypatch) -> None:
+def test_http_otp_cooldown_is_429_and_writes_nothing(portal, data_dir, monkeypatch, fake_smtp) -> None:
     """冷却中再 POST /otp/go-live → 429 otp_rate_limited，不落新 challenge；过冷却后 200。
     修复前：无频控 ⇒ 第二次 200 → 红。"""
-    monkeypatch.setenv("PORTAL_SMTP_READY", "1")
     biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
     sha = biz.sha()
     assert biz.post("/api/portal/otp/go-live", {"snapshot_sha256": sha}).status == 200
+    assert len(fake_smtp.messages) == 1
     r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": sha})
     assert r.status == 429 and r.code == "otp_rate_limited"
     assert len(_otp_files(data_dir)) == 1
+    assert len(fake_smtp.messages) == 1                       # 429 不发信
     _shift_otp_clock(monkeypatch, 61)
     r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": sha})
     assert r.status == 200 and set(r.json) == {"challenge_id"}
     assert len(_otp_files(data_dir)) == 2
+    assert len(fake_smtp.messages) == 2
 
 
-def test_http_superseded_otp_is_400_and_new_one_works(portal, data_dir, monkeypatch) -> None:
+def test_http_superseded_otp_is_400_and_new_one_works(portal, data_dir, monkeypatch, fake_smtp) -> None:
     """重新申请后旧 challenge 批准 → 400 otp_superseded，不写批准；新 challenge 批准 200。"""
-    monkeypatch.setenv("PORTAL_SMTP_READY", "1")
     fixed = "975310"
     monkeypatch.setattr(otp, "_generate_code", lambda: fixed)
     biz = _login(portal, data_dir, email="biz@c.com", role=APPROVER, approval_role="business")
@@ -1104,6 +1238,7 @@ def test_http_superseded_otp_is_400_and_new_one_works(portal, data_dir, monkeypa
     _shift_otp_clock(monkeypatch, 61)
     new = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": sha}).json["challenge_id"]
     assert new != old
+    assert len(fake_smtp.messages) == 2 and all(fixed in b for b in fake_smtp.bodies())
     r = biz.post("/api/portal/approvals/go-live", {"decision": "approved", "otp_challenge_id": old,
                                                    "otp_code": fixed, "snapshot_sha256": sha})
     assert r.status == 400 and r.code == "otp_superseded"

@@ -23,6 +23,8 @@
 - 成功查看 / 下载：engagement_viewed / upload_viewed / upload_downloaded（outbox 都写不进去 ⇒ 500，不做无痕访问）；
 - 失败路径：portal_auth_failed / portal_csrf_failed / invite_redeem_failed / upload_rejected / otp_rejected
   （记录失败绝不掩盖原错误响应；不写 raw token / OTP code / 文件字节）。
+- TASK-109：OTP 发送失败 → 内核写 otp_delivery_failed（仅非敏感元数据，不写 code/密码/邮件正文），
+  刚签发的 challenge 立即作废（superseded_at），HTTP 固定返回 503 smtp_send_failed。
 - 静态 `/portal/` 路径每段多轮百分号解码后再查穿越形态，任一阶段命中即 404（TASK-078）。
 
 注意：CSRF Cookie 的 Path=/api/portal，因此 `/portal/` 页面上的 JS 读不到 document.cookie 里的它；
@@ -46,6 +48,7 @@ from typing import Any, Callable, Mapping
 from . import approvals as portal_approvals
 from . import auth as portal_auth
 from . import change_requests as portal_cr
+from . import mailer as portal_mailer
 from . import otp as portal_otp
 from . import snapshots as portal_snapshots
 from . import store as portal_store
@@ -127,8 +130,11 @@ def _env_flag(name: str) -> bool:
 
 
 def smtp_ready() -> bool:
-    """SMTP 是否就绪（本单不实现发信，只看环境开关 PORTAL_SMTP_READY=1）。"""
-    return _env_flag("PORTAL_SMTP_READY")
+    """SMTP 是否就绪（TASK-109）：由 PORTAL_SMTP_* 合法配置派生，缺/坏配置返回 False 不抛。
+
+    旧的就绪开关已废弃且不再读取：只开旧开关不代表能发信，必须配置完整可用。
+    """
+    return portal_mailer.configured_from_env()
 
 
 def _data_dir(handler: Any) -> Path:
@@ -505,6 +511,8 @@ def engagement_view(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         "uploads": [_upload_view(up) for up in portal_uploads.list_uploads(data_dir, engagement_id)],
         # TASK-089：D-043 客户四步 / 内部五段投影（source=legacy_stage_mapping，未知不崩）
         "lifecycle": lifecycle_for(eng_stage if isinstance(eng_stage, str) else None),
+        # TASK-109：SMTP 配置是否可用（由 PORTAL_SMTP_* 合法配置派生；未配置 false）
+        "smtp_ready": smtp_ready(),
     }
 
 
@@ -869,7 +877,8 @@ def _route_ac(handler: Any, data_dir: Path, session: Session, body: Mapping[str,
 
 
 def _route_otp(handler: Any, data_dir: Path, session: Session, body: Mapping[str, Any]) -> None:
-    """申请 Go-Live OTP：先快照（409）→ 再 SMTP（503）→ 再角色/身份（403）→ 内核绑定签发。"""
+    """申请 Go-Live OTP：先快照（409）→ 再 SMTP（503）→ 再角色/身份（403）→ 内核绑定签发
+    → 真实 SMTP 发信（失败作废 challenge + 503 smtp_send_failed）；成功只返回 challenge_id。"""
     snapshot_sha256 = _body_snapshot(body)
     _require_current_snapshot(data_dir, session.engagement_id, snapshot_sha256)
     if not smtp_ready():
@@ -882,7 +891,20 @@ def _route_otp(handler: Any, data_dir: Path, session: Session, body: Mapping[str
         data_dir, engagement_id=session.engagement_id, email=session.email,
         snapshot_sha256=snapshot_sha256, step=session.approval_role,
     )
-    # 本单不实现发信：code 不回给客户端、不落日志，只返回 challenge_id
+    # TASK-109：签发后用真实 SMTP 适配器发信。若配置恰在签发后失效或发送失败（任何 MailerError），
+    # 立即作废刚签发的 challenge（写 superseded_at + otp_delivery_failed 审计），返回固定安全 503；
+    # 不泄漏 provider 原文 / 密码 / code，不创建批准记录。
+    try:
+        config = portal_mailer.SmtpConfig.from_env()
+        portal_mailer.send_go_live_otp(config, to_email=session.email, code=issued.code,
+                                       expires_minutes=10)
+    except portal_mailer.MailerError as exc:
+        portal_otp.invalidate_otp_challenge(
+            data_dir, engagement_id=session.engagement_id,
+            challenge_id=issued.challenge_id, reason=str(getattr(exc, "code", "") or "send_failed"),
+        )
+        raise HttpError(503, "smtp_send_failed", "验证码邮件发送失败，请稍后重试") from None
+    # 成功响应只含 challenge_id：code 绝不回给客户端、不落日志
     _json(handler, 200, {"challenge_id": issued.challenge_id})
 
 

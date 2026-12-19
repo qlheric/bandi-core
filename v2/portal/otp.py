@@ -25,7 +25,7 @@ TASK-076 硬化：
   verify_otp 遇到已作废（且未消费）→ superseded（不消费、不计失败次数）。
 
 文件：<data_dir>/fde/engagements/<id>/portal/otp/<challenge_id>.json
-审计：otp_issued / otp_failed / otp_verified（绝不写 raw code）。
+审计：otp_issued / otp_failed / otp_verified / otp_delivery_failed（绝不写 raw code）。
 """
 
 from __future__ import annotations
@@ -57,6 +57,8 @@ OTP_RATE_WINDOW = timedelta(hours=1)
 OTP_RATE_LIMIT = 10
 
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+#: 发送失败审计 reason 只接受安全机器码（如 MailerError.code），其余折叠为 unknown
+_REASON_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 
 
 class OtpError(PortalError):
@@ -283,6 +285,50 @@ def verify_otp(
     return dict(rec)
 
 
+def invalidate_otp_challenge(
+    data_dir: Path,
+    *,
+    engagement_id: str,
+    challenge_id: str,
+    reason: str = "smtp_send_failed",
+    now: datetime | None = None,
+) -> bool:
+    """把指定 challenge 标为已作废（写 superseded_at，不可再用），并记 otp_delivery_failed 审计。
+
+    TASK-109：供 SMTP 发送失败路径调用。锁内原子写；不删除 OTP 文件、不回滚旧 challenge 已 superseded 的行为；
+    审计只含 engagement / email / step / challenge_id 与安全 reason 码，绝不写 raw code / 密码 / 邮件正文。
+    返回是否找到并处理了该 challenge 记录（id 非法或文件不存在 → False，不抛）。
+    """
+    ts = _now(now)
+    safe_reason = reason if isinstance(reason, str) and _REASON_RE.fullmatch(reason) else "unknown"
+    if not store.is_safe_id(str(challenge_id or "")):
+        return False
+    try:
+        folder = otp_dir(data_dir, engagement_id)
+    except (ValueError, TypeError):
+        return False
+    with store.LOCK:
+        path = folder / f"{challenge_id}.json"
+        rec = store._read_json(path)
+        if rec is None:
+            return False
+        if not rec.get("superseded_at"):
+            rec["superseded_at"] = _iso(ts)
+            store._write_json(path, rec)
+        append_audit(
+            data_dir, action="otp_delivery_failed", engagement_id=engagement_id,
+            actor_email=str(rec.get("email") or ""), actor_role="client_approver",
+            object_type="otp", object_id=str(rec.get("challenge_id") or challenge_id),
+            version=str(rec.get("snapshot_sha256") or ""), result="failed",
+            detail={"purpose": str(rec.get("purpose") or OTP_PURPOSE),
+                    "step": str(rec.get("step") or ""),
+                    "challenge_id": str(rec.get("challenge_id") or challenge_id),
+                    "reason": safe_reason},
+            now=ts,
+        )
+    return True
+
+
 __all__ = [
     "OTP_TTL",
     "OTP_MAX_FAILURES",
@@ -296,4 +342,5 @@ __all__ = [
     "request_otp",
     "verify_otp",
     "otp_dir",
+    "invalidate_otp_challenge",
 ]

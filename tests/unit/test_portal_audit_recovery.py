@@ -14,9 +14,12 @@
 from __future__ import annotations
 
 import base64
+import email
+import email.policy
 import hashlib
 import http.client
 import json
+import socketserver
 import sys
 import threading
 import time
@@ -95,6 +98,110 @@ def _ua_digest(ua: str) -> str:
 
 def _fail_append(*_a: Any, **_k: Any) -> None:
     raise OSError("模拟磁盘故障")
+
+
+class _FakeSmtp:
+    """测试内最小 SMTP sink（只绑 127.0.0.1:0，纯标准库）；真实 smtplib 经 loopback plain 发信。"""
+
+    def __init__(self) -> None:
+        self.messages: list[bytes] = []
+        self._lock = threading.Lock()
+        owner = self
+
+        class _Handler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                owner._handle(self)
+
+        class _Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+            block_on_close = False
+
+        self._server = _Server(("127.0.0.1", 0), _Handler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever,
+                                        kwargs={"poll_interval": 0.02}, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        try:
+            self._server.shutdown()
+        finally:
+            self._server.server_close()
+            self._thread.join(timeout=2.0)
+
+    def _handle(self, conn: socketserver.StreamRequestHandler) -> None:
+        try:
+            conn.wfile.write(b"220 fake.local ESMTP ready\r\n")
+            conn.wfile.flush()
+            while True:
+                raw = conn.rfile.readline()
+                if not raw:
+                    return
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    continue
+                verb = line.split(" ", 1)[0].upper()
+                if verb == "EHLO":
+                    conn.wfile.write(b"250-fake.local\r\n250 SIZE 10485760\r\n")
+                elif verb == "HELO":
+                    conn.wfile.write(b"250 fake.local\r\n")
+                elif verb in ("MAIL", "RCPT"):
+                    conn.wfile.write(b"250 2.1.0 OK\r\n")
+                elif verb == "DATA":
+                    conn.wfile.write(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    conn.wfile.flush()
+                    chunks: list[bytes] = []
+                    while True:
+                        data_line = conn.rfile.readline()
+                        if not data_line:
+                            return
+                        if data_line in (b".\r\n", b".\n", b"."):
+                            break
+                        if data_line.startswith(b".."):
+                            data_line = data_line[1:]
+                        chunks.append(data_line)
+                    with self._lock:
+                        self.messages.append(b"".join(chunks))
+                    conn.wfile.write(b"250 2.0.0 OK queued\r\n")
+                elif verb in ("RSET", "NOOP"):
+                    conn.wfile.write(b"250 2.0.0 OK\r\n")
+                elif verb == "QUIT":
+                    conn.wfile.write(b"221 2.0.0 Bye\r\n")
+                    conn.wfile.flush()
+                    return
+                else:
+                    conn.wfile.write(b"502 5.5.2 Command not implemented\r\n")
+                conn.wfile.flush()
+        except OSError:
+            return
+
+    def bodies(self) -> list[str]:
+        return [email.message_from_bytes(raw, policy=email.policy.default).get_content()
+                for raw in list(self.messages)]
+
+
+def _clear_smtp_env(monkeypatch) -> None:
+    for key in ("PORTAL_SMTP_HOST", "PORTAL_SMTP_PORT", "PORTAL_SMTP_SECURITY",
+                "PORTAL_SMTP_USERNAME", "PORTAL_SMTP_PASSWORD", "PORTAL_SMTP_FROM",
+                "PORTAL_SMTP_TIMEOUT_SECONDS", "PORTAL_SMTP_REPLY_TO", "PORTAL_SMTP_READY"):
+        monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture()
+def fake_smtp(monkeypatch):
+    """受控真实 SMTP 配置（loopback plain）+ 本地假 SMTP 真收发。"""
+    _clear_smtp_env(monkeypatch)
+    smtp = _FakeSmtp()
+    try:
+        monkeypatch.setenv("PORTAL_SMTP_HOST", "127.0.0.1")
+        monkeypatch.setenv("PORTAL_SMTP_PORT", str(smtp.port))
+        monkeypatch.setenv("PORTAL_SMTP_SECURITY", "plain")
+        monkeypatch.setenv("PORTAL_SMTP_FROM", "no-reply@bandi.test")
+        monkeypatch.setenv("PORTAL_SMTP_TIMEOUT_SECONDS", "2")
+        yield smtp
+    finally:
+        smtp.close()
 
 
 # ---------------------------------------------------------------- A. outbox 失败恢复
@@ -610,13 +717,15 @@ def test_http_failure_paths_are_recorded_without_secrets(portal, data_dir: Path,
     assert _pending(data_dir) == []
 
 
-def test_http_otp_rejections_are_recorded_without_code(portal, data_dir: Path, monkeypatch) -> None:
-    monkeypatch.setenv("PORTAL_SMTP_READY", "1")
+def test_http_otp_rejections_are_recorded_without_code(portal, data_dir: Path, monkeypatch,
+                                                       fake_smtp) -> None:
     fixed = "731902"
     monkeypatch.setattr(otp, "_generate_code", lambda: fixed)
     biz = _login(portal, data_dir, email="biz@c.com", approval_role="business")
     sha = biz.get("/api/portal/engagement").json["snapshot_sha256"]
     cid = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": sha}).json["challenge_id"]
+    # TASK-109：真实 SMTP 适配器经本地假 SMTP 真收发
+    assert len(fake_smtp.messages) == 1 and fixed in fake_smtp.bodies()[0]
 
     # rate_limited：60s 冷却内再申请 → 429
     r = biz.post("/api/portal/otp/go-live", {"snapshot_sha256": sha})

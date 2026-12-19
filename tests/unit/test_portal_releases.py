@@ -12,9 +12,12 @@
 """
 from __future__ import annotations
 
+import email
+import email.policy
 import http.client
 import json
 import re
+import socketserver
 import sys
 import threading
 from contextlib import contextmanager
@@ -251,6 +254,110 @@ def _token_headers(srv) -> dict[str, str]:
     return {"X-Console-Token": srv[2].get_token()}
 
 
+class _FakeSmtp:
+    """测试内最小 SMTP sink（只绑 127.0.0.1:0，纯标准库）；真实 smtplib 经 loopback plain 发信。"""
+
+    def __init__(self) -> None:
+        self.messages: list[bytes] = []
+        self._lock = threading.Lock()
+        owner = self
+
+        class _Handler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                owner._handle(self)
+
+        class _Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+            block_on_close = False
+
+        self._server = _Server(("127.0.0.1", 0), _Handler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever,
+                                        kwargs={"poll_interval": 0.02}, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        try:
+            self._server.shutdown()
+        finally:
+            self._server.server_close()
+            self._thread.join(timeout=2.0)
+
+    def _handle(self, conn: socketserver.StreamRequestHandler) -> None:
+        try:
+            conn.wfile.write(b"220 fake.local ESMTP ready\r\n")
+            conn.wfile.flush()
+            while True:
+                raw = conn.rfile.readline()
+                if not raw:
+                    return
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    continue
+                verb = line.split(" ", 1)[0].upper()
+                if verb == "EHLO":
+                    conn.wfile.write(b"250-fake.local\r\n250 SIZE 10485760\r\n")
+                elif verb == "HELO":
+                    conn.wfile.write(b"250 fake.local\r\n")
+                elif verb in ("MAIL", "RCPT"):
+                    conn.wfile.write(b"250 2.1.0 OK\r\n")
+                elif verb == "DATA":
+                    conn.wfile.write(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    conn.wfile.flush()
+                    chunks: list[bytes] = []
+                    while True:
+                        data_line = conn.rfile.readline()
+                        if not data_line:
+                            return
+                        if data_line in (b".\r\n", b".\n", b"."):
+                            break
+                        if data_line.startswith(b".."):
+                            data_line = data_line[1:]
+                        chunks.append(data_line)
+                    with self._lock:
+                        self.messages.append(b"".join(chunks))
+                    conn.wfile.write(b"250 2.0.0 OK queued\r\n")
+                elif verb in ("RSET", "NOOP"):
+                    conn.wfile.write(b"250 2.0.0 OK\r\n")
+                elif verb == "QUIT":
+                    conn.wfile.write(b"221 2.0.0 Bye\r\n")
+                    conn.wfile.flush()
+                    return
+                else:
+                    conn.wfile.write(b"502 5.5.2 Command not implemented\r\n")
+                conn.wfile.flush()
+        except OSError:
+            return
+
+    def bodies(self) -> list[str]:
+        return [email.message_from_bytes(raw, policy=email.policy.default).get_content()
+                for raw in list(self.messages)]
+
+
+def _clear_smtp_env(monkeypatch) -> None:
+    for key in ("PORTAL_SMTP_HOST", "PORTAL_SMTP_PORT", "PORTAL_SMTP_SECURITY",
+                "PORTAL_SMTP_USERNAME", "PORTAL_SMTP_PASSWORD", "PORTAL_SMTP_FROM",
+                "PORTAL_SMTP_TIMEOUT_SECONDS", "PORTAL_SMTP_REPLY_TO", "PORTAL_SMTP_READY"):
+        monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture()
+def fake_smtp(monkeypatch):
+    """受控真实 SMTP 配置（loopback plain）+ 本地假 SMTP 真收发。"""
+    _clear_smtp_env(monkeypatch)
+    smtp = _FakeSmtp()
+    try:
+        monkeypatch.setenv("PORTAL_SMTP_HOST", "127.0.0.1")
+        monkeypatch.setenv("PORTAL_SMTP_PORT", str(smtp.port))
+        monkeypatch.setenv("PORTAL_SMTP_SECURITY", "plain")
+        monkeypatch.setenv("PORTAL_SMTP_FROM", "no-reply@bandi.test")
+        monkeypatch.setenv("PORTAL_SMTP_TIMEOUT_SECONDS", "2")
+        yield smtp
+    finally:
+        smtp.close()
+
+
 # ================================================================ a. 无发布不泄漏
 
 def test_a_unpublished_view_is_safe_shell_and_leaks_nothing(server, data_dir) -> None:
@@ -367,12 +474,11 @@ def test_c_only_draft_ard_publishes_empty_ard(data_dir) -> None:
 
 # ================================================================ d. 显式发布语义
 
-def test_d_explicit_publish_semantics_end_to_end(server, data_dir, monkeypatch) -> None:
+def test_d_explicit_publish_semantics_end_to_end(server, data_dir, monkeypatch, fake_smtp) -> None:
     """d：发布 A → 存 locked v2 不发布 ⇒ 客户仍见 A、用 A 批 AC 成功、指针不动；
     显式发布 B ⇒ 旧 AC 状态 outdated，A 提交 AC / OTP 均 409，B 才能批；
     B 上 AC 批准 + Go-Live 双签（OTP 绑定）完成后，current 仍是 B、快照文件与指针逐字节不变。
     修复前：current 由 live 现算 ⇒ 存 v2 即让 A 过期（A 批准 409）；批准时 seal 会写盘 → 红。"""
-    monkeypatch.setenv("PORTAL_SMTP_READY", "1")
     codes = iter(["111111", "222222"])
     monkeypatch.setattr(otp, "_generate_code", lambda: next(codes))
 
@@ -415,6 +521,9 @@ def test_d_explicit_publish_semantics_end_to_end(server, data_dir, monkeypatch) 
         r = client.post("/api/portal/approvals/go-live", {"decision": "approved", "otp_challenge_id": cid,
                                                           "otp_code": code, "snapshot_sha256": b})
         assert r.status == 200
+    # TASK-109：两次 OTP 申请都经真实 SMTP 适配器发到本地假 SMTP
+    assert len(fake_smtp.messages) == 2
+    assert "111111" in fake_smtp.bodies()[0] and "222222" in fake_smtp.bodies()[1]
     gl = appr.get().json["approvals"]["go_live"]
     assert gl["state"] == "approved" and gl["current"] is True and gl["snapshot_sha256"] == b
     # 批准完成后不自失效：当前仍是 B，快照文件与指针逐字节不变
