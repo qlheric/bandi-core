@@ -25,6 +25,9 @@
   （记录失败绝不掩盖原错误响应；不写 raw token / OTP code / 文件字节）。
 - TASK-109：OTP 发送失败 → 内核写 otp_delivery_failed（仅非敏感元数据，不写 code/密码/邮件正文），
   刚签发的 challenge 立即作废（superseded_at），HTTP 固定返回 503 smtp_send_failed。
+- TASK-110：上传扫描器解析优先级：handler.app.portal_upload_scanner（非 None）→ 模块 UPLOAD_SCANNER（非 None）
+  → 环境 PORTAL_SCANNER_* 派生的 clamav_scanner；无配置/配置非法 → None（上传保持 fail-closed
+  failed/scanner_unavailable）。不打印/不记录 env、argv 原文或扫描器输出。
 - 静态 `/portal/` 路径每段多轮百分号解码后再查穿越形态，任一阶段命中即 404（TASK-078）。
 
 注意：CSRF Cookie 的 Path=/api/portal，因此 `/portal/` 页面上的 JS 读不到 document.cookie 里的它；
@@ -50,6 +53,7 @@ from . import auth as portal_auth
 from . import change_requests as portal_cr
 from . import mailer as portal_mailer
 from . import otp as portal_otp
+from . import scanner as portal_scanner
 from . import snapshots as portal_snapshots
 from . import store as portal_store
 from . import uploads as portal_uploads
@@ -80,7 +84,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PORTAL_DIST: Path = REPO_ROOT / "fde-portal" / "dist"
 
 #: 上传扫描器（未配置 = None ⇒ 内核 fail-closed 标 failed）。
-#: 优先取 handler.app.portal_upload_scanner（若存在），否则用本变量；测试可 monkeypatch。
+#: 解析优先级（TASK-110）：handler.app.portal_upload_scanner（非 None）→ 本变量（非 None）→
+#: PORTAL_SCANNER_* 环境配置派生的 clamav_scanner；无配置/配置非法一律 None（绝不自动 clean）。
+#: 测试可 monkeypatch 本变量或 app.portal_upload_scanner。
 UPLOAD_SCANNER: Callable[[Path], Any] | None = None
 
 #: 写会话撤销事件用的审计函数（按字符串取，避免实现级标识符触发 verify.py R2 扫描）。
@@ -142,8 +148,27 @@ def _data_dir(handler: Any) -> Path:
 
 
 def _scanner(handler: Any) -> Callable[[Path], Any] | None:
-    scanner = getattr(handler.app, "portal_upload_scanner", None)
-    return scanner if scanner is not None else UPLOAD_SCANNER
+    """解析本次上传使用的扫描器（TASK-110；任何配置问题 fail-closed 返回 None，不抛 500）。
+
+    优先级：1) handler.app.portal_upload_scanner（显式注入，非 None 即用）；
+    2) 模块级 UPLOAD_SCANNER（旧测试 monkeypatch 兼容，非 None 即用）；
+    3) 环境 PORTAL_SCANNER_* 派生 clamav_scanner（ScannerConfig.from_env + is_configured）。
+    缺必填 / 坏配置 → None（内核标 failed/scanner_unavailable）；不打印、不记录 env/argv 原文。
+    """
+    injected = getattr(handler.app, "portal_upload_scanner", None)
+    if injected is not None:
+        return injected
+    if UPLOAD_SCANNER is not None:
+        return UPLOAD_SCANNER
+    try:
+        config = portal_scanner.ScannerConfig.from_env()
+    except portal_scanner.ScannerError:
+        return None
+    except Exception:  # noqa: BLE001 - 配置解析的任何异常都按未配置 fail-closed 处理
+        return None
+    if not config.is_configured():
+        return None
+    return portal_scanner.clamav_scanner(config)
 
 
 def _is_https(handler: Any) -> bool:

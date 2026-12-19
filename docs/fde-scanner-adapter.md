@@ -1,16 +1,24 @@
-# FDE Portal ClamAV CLI 扫描器适配器（TASK-107）
+# FDE Portal ClamAV CLI 扫描器适配器（TASK-107 / TASK-110）
 
-> 状态：**独立模块已交付、本地假扫描器真子进程测试通过；尚未接入 Portal 生产路由**。
-> 当前 Portal（`v2/portal/http_api.py` 的 `UPLOAD_SCANNER`、`v2/portal/uploads.py`）**保持原行为不变**；
-> 本单未改任何 Portal 路由、`UPLOAD_SCANNER`、uploads、旧测试或配置。
-> **本机未安装 ClamAV**，未下载/安装任何软件，**未做真实病毒库扫描**；测试只用 `tmp_path` 内的纯合成 Python 假扫描器。
+> 状态：**TASK-107 独立适配器已验收；TASK-110 已把适配器接入 Portal 上传路由 `v2/portal/http_api.py` 的 `_scanner(handler)`**。
+> **默认关闭**：未配置 `PORTAL_SCANNER_*`、`UPLOAD_SCANNER=None`、`app.portal_upload_scanner=None` 时 `_scanner` 返回 `None`，
+> 上传保持既有 fail-closed（`status=failed`、`scanner_detail=scanner_unavailable`，不可下载）。
+> 配置非法（缺 `executable`、坏 ARGS JSON、坏数值等）同样返回 `None`，不抛 500、不打印配置、绝不自动 clean。
+> 本机已安装 ClamAV 1.5.5（`E:\ClamAV\clamscan.exe`，数据库 `E:\ClamAV\database`），已做真实安装 smoke
+> （合成 clean 文件 + 临时自定义 `.ndb` 测试签名，**非 EICAR**；只读运行 `clamscan`，未改安装目录/病毒库）。
+> 自动测试只用 `tmp_path` 内的纯合成 Python 假扫描器（真子进程），不强依赖 E 盘路径；真实 smoke 结果见
+> `.handoff/outbox/RESULT-110.md`。
 
 ## 1. 现状与模块位置
 
 | 文件 | 作用 |
 |---|---|
-| `v2/portal/scanner.py` | 新增：独立 ClamAV CLI 适配器（纯标准库：`subprocess` / `threading` / `json` / `re` 等） |
-| `tests/unit/test_portal_scanner.py` | 新增：配置校验、命令构造、本地 fake scanner 真子进程、错误路径、静态卫生 |
+| `v2/portal/scanner.py` | TASK-107：独立 ClamAV CLI 适配器（纯标准库：`subprocess` / `threading` / `json` / `re` 等）；TASK-110 未改 |
+| `v2/portal/http_api.py` | TASK-107：`_scanner(handler)` 初版（仅 `app.portal_upload_scanner`/`UPLOAD_SCANNER`）；**TASK-110：接入环境派生 `clamav_scanner`，三级优先级，异常 fail-closed** |
+| `v2/portal/uploads.py` | 未改：隔离区状态机（`clean` 唯一可读；`rejected`/`failed` 不可下载；`scanner=None` → `failed`/`scanner_unavailable`） |
+| `tests/unit/test_portal_scanner.py` | TASK-107：配置校验、命令构造、本地 fake scanner 真子进程、错误路径、静态卫生 |
+| `tests/unit/test_portal_scanner_integration.py` | **TASK-110 新增**：Portal 路由接线（无配置 fail-closed、env 假扫描器 clean/rejected/error/timeout、非法 env、优先级、静态卫生） |
+| `tests/unit/test_portal_http.py` | **TASK-110 仅加夹具**：autouse 清 `PORTAL_SCANNER_*` env（保护旧 fail-closed 断言，未弱化旧断言） |
 | `docs/fde-scanner-adapter.md` | 本文档 |
 
 模块导出（`__all__`）：
@@ -28,17 +36,17 @@
 - `build_clamav_command(config, file_path) -> list[str]`：纯函数，构造参数列表（见 §3）；
   config 未配置 → `invalid_config`，坏 path（空/空白/NUL/非文本路径）→ `invalid_path`。
 - `run_clamav_scan(config, file_path) -> "clean" | "rejected"`：无 shell 执行并做超时/输出上限控制（见 §3–§5）。
-- `clamav_scanner(config) -> Callable[[Path], str]`：返回调用 `run_clamav_scan` 的闭包，便于未来注入
-  `http_api.UPLOAD_SCANNER`；返回的 `"clean"` / `"rejected"` 可被现有 `uploads._normalize_scan` 直接消费，
-  抛异常时由现有 uploads 的 `except` 映射为 `failed`。
+- `clamav_scanner(config) -> Callable[[Path], str]`：返回调用 `run_clamav_scan` 的闭包，可注入
+  `http_api.UPLOAD_SCANNER` 或 `app.portal_upload_scanner`；返回的 `"clean"` / `"rejected"` 可被现有
+  `uploads._normalize_scan` 直接消费，抛异常时由现有 uploads 的 `except` 映射为 `failed`。
 
-## 2. 环境变量表（只列变量名/含义/默认值；不写真实值）
+## 2. 环境变量表（只列变量名/含义/默认值；不写真实秘密）
 
 | 变量名 | 必填 | 默认 | 含义与校验 |
 |---|---|---|---|
 | `PORTAL_SCANNER_EXECUTABLE` | 是 | 无 | 扫描器可执行文件；strip 后非空，原始值含 CR/LF/NUL 直接拒；`from_env` **不检查存在性**，执行时缺失 → `executable_missing` |
-| `PORTAL_SCANNER_ARGS_JSON` | 否 | 空 tuple | JSON **字符串数组**（`list[str]`，每项非空且不含 NUL）；作为可执行文件后的参数前缀（如 Python 假扫描器脚本路径或 `--config-file`）；非法 → `invalid_config` |
-| `PORTAL_SCANNER_TIMEOUT_SECONDS` | 否 | `30` | 有限数值且 `0 < timeout <= 120`（拒绝 0/负/NaN/Inf/非数字/>120） |
+| `PORTAL_SCANNER_ARGS_JSON` | 否 | 空 tuple | JSON **字符串数组**（`list[str]`，每项非空且不含 NUL）；作为可执行文件后的参数前缀（如 Python 假扫描器脚本路径或 `--database=...`）；非法 → `invalid_config` |
+| `PORTAL_SCANNER_TIMEOUT_SECONDS` | 否 | `30` | 有限数值且 `0 < timeout <= 120`（拒绝 0/负/NaN/Inf/非数字/>120）；真实 `clamscan` 加载官方库约 13s，建议按需调大（上限 120） |
 | `PORTAL_SCANNER_MAX_OUTPUT_BYTES` | 否 | `8192` | 十进制整数 `256..65536`；stdout + stderr **合计**输出上限 |
 | `PORTAL_SMTP_READY` | **不读取** | — | 旧就绪开关；本适配器源码不含此字符串，空配置 + 旧开关不会变成可用 |
 
@@ -47,6 +55,23 @@
 - `from_env` 遇到缺失必填或任何非法值一律 `ScannerError("invalid_config", 固定安全短语)`（fail-closed）；
 - 安全消息只说明变量名与规则，**不回显变量值**（路径/argv 哨兵测试锁定）；
 - `configured_from_env(env)` 不抛异常；`env` 可传入 dict（测试用）或省略读 `os.environ`。
+
+### 2.1 本机环境变量示例（不含秘密）
+
+Windows PowerShell 示例（仅在需要启用真实扫描时设置；不设置 = 默认关闭）：
+
+```powershell
+$env:PORTAL_SCANNER_EXECUTABLE = 'E:\ClamAV\clamscan.exe'
+$env:PORTAL_SCANNER_ARGS_JSON = '["--database=E:\\ClamAV\\database"]'
+$env:PORTAL_SCANNER_TIMEOUT_SECONDS = '60'
+```
+
+说明：
+
+- `PORTAL_SCANNER_ARGS_JSON` 的值本身是 JSON 字符串数组，所以 JSON 里每个反斜杠要写成 `\\`（见上例）；
+  它会被放在 `clamscan.exe` 之后、`--no-summary --infected -- <path>` 之前；
+- 本机 `E:\ClamAV\database` 为已更新的官方病毒库；只读使用，**不要**在运行期修改/删除；
+- 以上示例只在本机/部署环境注入，不要把真实路径或任何密钥写进代码/文档/回执；Portal 不打印也不记录 env 或 argv 原文。
 
 ## 3. 命令行形状与无 shell
 
@@ -97,10 +122,38 @@
 - 读线程有界 join：正常退出后等待读到 EOF 受总 deadline 约束；若超时（例如后代进程占住管道）按 `timeout` fail-closed；
   `finally` 中兜底杀进程、关闭管道、回收线程。
 
-## 6. 本地 fake scanner 测试说明
+## 6. Portal 接线（TASK-110）
 
-`tests/unit/test_portal_scanner.py` 在 `tmp_path` 写一个**纯合成 Python 假脚本**（不是真实杀毒软件），
-通过真实 `subprocess.Popen` 执行：
+`v2/portal/http_api.py` 的 `_scanner(handler)` 是上传路由唯一的扫描器解析点（`_route_upload` 调用
+`portal_uploads.receive_upload(..., scanner=_scanner(handler))`），解析优先级：
+
+1. `handler.app.portal_upload_scanner` 若 `is not None` → 直接返回（显式注入优先，即使 env 也设了）；
+2. 模块级 `http_api.UPLOAD_SCANNER` 若 `is not None` → 返回（保持旧测试 monkeypatch 行为）；
+3. 否则 `try: cfg = portal_scanner.ScannerConfig.from_env(); return portal_scanner.clamav_scanner(cfg) if cfg.is_configured() else None`；
+   捕获 `ScannerError` 及配置解析的任何异常 → 返回 `None`。
+
+要点：
+
+- **默认关闭 / fail-closed**：无 env、`UPLOAD_SCANNER=None`、`app.portal_upload_scanner=None` → `_scanner` 返回 `None`；
+  `uploads` 内核标 `status=failed`、`scanner_detail=scanner_unavailable`，不可下载，HTTP 仍为 201（响应字段未改）。
+- **配置非法不 500**：缺 `PORTAL_SCANNER_EXECUTABLE`、坏 ARGS JSON、坏 timeout / max_output → `_scanner` 返回 `None`，
+  上传照常 `failed` / `scanner_unavailable`；不抛 500、不打印配置、不自动 clean。
+- **结果映射不变**：`clamav_scanner` 返回 `"clean"` → 上传 `status=clean`（唯一可下载状态）；`"rejected"` → `status=rejected`
+  （不可下载，下载 409 `not_clean`）；`ScannerError` 或其它异常被 uploads 捕获 → `status=failed`、
+  `scanner_detail=scanner_error:<type>`；不把 `ScannerError` 原文回显客户端。
+- **不泄露**：`http_api` 不 import `logging` / `subprocess`，`_scanner` 内无 print、不手读 `os.environ`；env/argv 原文、
+  扫描器 stdout/stderr、上传文件内容均不进入响应、元数据、审计或终端。
+- `UPLOAD_SCANNER` 为 `None` 时无法区分「未设置」和「显式关闭」：若同时设了合法 env，第 3 步会启用；
+  要关闭就清掉 env。`tests/unit/test_portal_http.py` 与 `tests/unit/test_portal_scanner_integration.py` 都用 autouse 夹具
+  清 `PORTAL_SCANNER_*` env，保证旧断言稳定。
+- 注意：`from_env()` 不检查可执行文件是否存在；env 指向不存在的可执行文件时 `_scanner` 仍返回 callable，
+  每次扫描抛 `ScannerError("executable_missing")` → 上传 `failed` / `scanner_error:ScannerError`（fail-closed）。
+
+## 7. 本地 fake scanner 测试说明
+
+### 7.1 TASK-107 适配器单测 `tests/unit/test_portal_scanner.py`
+
+在 `tmp_path` 写一个**纯合成 Python 假脚本**（不是真实杀毒软件），通过真实 `subprocess.Popen` 执行：
 
 ```
 [sys.executable, str(script), "--no-summary", "--infected", "--", str(target)]
@@ -129,27 +182,53 @@
 - 静态：AST 检查纯标准库导入、无 print 调用、无 logging/网络/DB 模块、源码不含 `shell=True`（含空格变体）、
   `Popen` 显式 `shell=False`、源码不含 `PORTAL_SMTP_READY`。
 
+### 7.2 TASK-110 接线测试 `tests/unit/test_portal_scanner_integration.py`
+
+真起 ConsoleApp HTTP 服务 + 真上传路由/内核；假扫描器同样是 `tmp_path` 里的纯合成 Python 脚本
+（`PORTAL_SCANNER_EXECUTABLE=sys.executable`、`PORTAL_SCANNER_ARGS_JSON=[script]`，真子进程），按上传内容里的
+合成标记决定退出码（`FAKE-SCANNER-MARKER-REJECT` → 1、`...-ERROR` → 2 并输出哨兵、`...-TIMEOUT` → sleep 30、否则 0）。
+覆盖：
+
+- 无 env / 无注入 → `_scanner` 为 `None`；HTTP 上传 → 201 `failed` / `scanner_unavailable`；下载 409 `not_clean`；
+  `uploads.read_upload_bytes` 抛 `UploadError("not_clean")`；元数据落盘为 `failed` 且不含上传内容；
+- env 假扫描器 clean → `_scanner` 返回 callable；上传 201 `clean`，下载 200 字节一致；sidecar 校验 1 次调用、
+  argv 为 `["--no-summary", "--infected", "--", str(blob)]`、pid ≠ 当前进程（真子进程）；
+- env 假扫描器 rejected（exit 1）→ 201 `rejected`，下载 409 `not_clean`，内核读取被拒；
+- env 假扫描器 error（exit 2）→ 201 `failed` / `scanner_error:ScannerError`；扫描器输出哨兵不出现在响应、元数据、审计、capsys；
+- env 假扫描器 timeout（timeout=0.5）→ 201 `failed` / `scanner_error:ScannerError`，耗时 < 10s，下载 409；
+- env 缺 executable（仅设带哨兵的 ARGS_JSON）→ `_scanner` 为 `None`、上传 `failed`、capsys 空、响应/审计不含哨兵；
+- env 坏 ARGS JSON → 同上；坏 timeout / max_output（0 / nan / 121 / 10 / abc）→ `_scanner` 为 `None`；
+- 优先级：`app.portal_upload_scanner=lambda...` 优先于 env（上传 rejected、假扫描器 sidecar 0 次）；
+  `UPLOAD_SCANNER` 非 None 优先于 env（同上）；`app.portal_upload_scanner=None` 回落到 env 并 clean；
+  旧 monkeypatch `UPLOAD_SCANNER=None` 且无 env 仍为 `None`；
+- 静态卫生：`http_api.py` 有 `from . import scanner as portal_scanner`，不 import `subprocess`/`logging`，
+  源码不含 `shell=True`（含空格变体）；`_scanner` 的 AST 含 `from_env`/`is_configured`/`clamav_scanner` 属性调用、
+  无 print、无 `os.environ`；`scanner.py` 不反向 import `http_api`（注释里的旧注入示例不算依赖）。
+
 运行：
 
 ```
 .venv/Scripts/python.exe -m pytest tests/unit/test_portal_scanner.py -q -p no:cacheprovider
+.venv/Scripts/python.exe -m pytest tests/unit/test_portal_scanner_integration.py -q -p no:cacheprovider
 ```
 
-## 7. 接线计划（需下一步单；本单不做）
+## 8. 真实安装 smoke（手工，不放进自动测试）
 
-1. **真实 ClamAV 安装/选型**（另行安排）：确认 `clamscan` 可执行文件路径、病毒库更新（`freshclam`）与运行账号权限；
-   部署环境注入 `PORTAL_SCANNER_EXECUTABLE`（必要时用 `PORTAL_SCANNER_ARGS_JSON` 传 `--config-file` 等前缀）。
-2. **就绪判定**：Portal 上传扫描可用性由 `configured_from_env()` / `safe_config_status()` 派生；未配置时保持现有 fail-closed
-   （`uploads.receive_upload(scanner=None)` → `failed` / `scanner_unavailable`）。
-3. **接入 Portal**：在下一单按 Boundary 修改 `v2/portal/http_api.py` 的 `UPLOAD_SCANNER`（或 `app.portal_upload_scanner`）注入
-   `clamav_scanner(ScannerConfig.from_env())`；注意避免未配置时在模块导入阶段抛错，建议懒构造并保持 fail-closed。
-4. **真实 smoke**：有真实 ClamAV 后用标准 EICAR 测试样本验证 `clean` / `rejected` 与真实病毒库；
-   本地 fake scanner 测试继续保留作回归。
-5. **观测**：审计/日志只记状态与安全错误码（`ScannerError.code`），绝不记录扫描器原始输出、argv 细节或上传文件内容。
+- 环境：本机 ClamAV 1.5.5（`E:\ClamAV\clamscan.exe`）与已更新官方库 `E:\ClamAV\database`（TASK-110 基线实测）。
+- 方式：在系统临时目录（Tmp）新建子目录，放合成 clean 文件与临时自定义 `.ndb`（形如
+  `Task110.TestSignature:0:*:<hex>`，纯合成字节串，**非 EICAR**），用适配器的 `ScannerConfig` +
+  `run_clamav_scan`（参数前缀 `["--database=E:\\ClamAV\\database", "--database=<tmp>"]`，ClamAV 支持多个
+  `--database`）分别扫描；结束 `shutil.rmtree` 清理临时目录，**不碰 `E:\ClamAV` 安装目录/病毒库**。
+- 期望：官方库扫合成 clean 文件 → `"clean"`；双库扫含签名文件 → `"rejected"`；全程无 shell，不打印扫描输出。
+- 不放进自动测试的原因：依赖 `E:\ClamAV` 安装路径，且每次 `clamscan` 加载官方库约 13s；自动测试保留 `tmp_path`
+  假扫描器（真子进程）作回归。实际 smoke 结果（耗时/结论）写 `.handoff/outbox/RESULT-110.md`。
 
-## 8. 明确未做
+## 9. 明确未做 / 后续
 
-- 未接 Portal `UPLOAD_SCANNER` / `uploads` / `http_api`；Portal 现有行为与测试未改；
-- 未安装、未调用真实 ClamAV，未做真实病毒库扫描（本机无 `clamscan`，本单不联网、不安装软件）；
-- 未新增第三方依赖（纯标准库）；未写日志/print；未落盘扫描器输出；
-- 未改 `settings.json`；未 commit / push；未读改 review-receipts。
+- 未改 `scanner.py`、`uploads.py`、mailer、前端、旧数据；未改任何现有错误响应/安全规则；
+- 未做真实 EICAR 样本测试（改用合成 clean + 自定义 `.ndb` 测试签名；EICAR 由后续部署环境另行决定）；
+- 未在 Portal 内新增日志/审计字段；审计仍只记上传状态与 `scanner_detail` 固定短语，不记扫描器输出/argv/env；
+- 未新增第三方依赖（纯标准库）；未联网；未下载/安装软件；
+- 未改 `settings.json`；未 commit / push；未读改 review-receipts；
+- 后续可选：真实 `clamscan` 加载官方库约 13s，生产若启用需评估上传时延并把 `PORTAL_SCANNER_TIMEOUT_SECONDS`
+  设到足够大（<=120）或改用常驻扫描服务（另立单）。

@@ -8,6 +8,7 @@ TASK-075：写路由先认证 / CSRF 再读 body；chunked 411；25MiB 上传过
 TASK-076：OTP 同邮箱 60s 冷却 → 429 otp_rate_limited；旧挑战作废 → 400 otp_superseded；AC 改票按最新状态。
 同邮箱第二次申请 OTP 用 _shift_otp_clock 把 OTP 模块时钟前拨 61s，绝不真等。
 TASK-109：OTP 就绪改由 PORTAL_SMTP_* 合法配置派生；就绪用例用本地 loopback 假 SMTP 真收发（不再读旧开关）。
+TASK-110：上传扫描器解析新增 PORTAL_SCANNER_* 环境派生；下方夹具统一清掉这些 env，保旧 fail-closed 断言稳定。
 """
 from __future__ import annotations
 
@@ -41,6 +42,21 @@ from v2.portal import approvals, auth, change_requests, http_api, otp, snapshots
 APPROVER = "client_approver"
 REVIEWER = "client_reviewer"
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# TASK-110：上传扫描器解析新增 PORTAL_SCANNER_* 环境派生（_scanner 第三优先级）；
+# 旧断言默认「无扫描器 fail-closed」，每个用例先清掉这些 env，避免宿主环境污染。
+_SCANNER_ENV_KEYS = (
+    "PORTAL_SCANNER_EXECUTABLE",
+    "PORTAL_SCANNER_ARGS_JSON",
+    "PORTAL_SCANNER_TIMEOUT_SECONDS",
+    "PORTAL_SCANNER_MAX_OUTPUT_BYTES",
+)
+
+
+@pytest.fixture(autouse=True)
+def _clean_scanner_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for _key in _SCANNER_ENV_KEYS:
+        monkeypatch.delenv(_key, raising=False)
 
 
 # ---------------------------------------------------------------- 夹具
