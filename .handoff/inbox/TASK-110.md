@@ -6,11 +6,11 @@
 | 日期 | 2026-12-19 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-19 脑验收：扫描器接线 18 passed；Portal 回归 297 passed；Chrome E2E 1 passed） |
 | **_Boundary:**（只许动） | `v2/portal/http_api.py`、`tests/unit/test_portal_scanner_integration.py`（新增）、`tests/unit/test_portal_http.py`（如必要）、`docs/fde-scanner-adapter.md`、`.handoff/outbox/RESULT-110.md` |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、运行本地 fake scanner / 已安装 `E:\ClamAV\clamscan.exe`（仅临时测试文件）；允许 `.venv/Scripts/python.exe` 一次内联脚本做唯一命中精确替换；不得 commit/push、不得联网、不得改 settings、不得调其它 agent、不得安装/下载软件 |
 | **_Depends:_**（依赖） | 当前 HEAD `cc82099`；TASK-107 扫描器适配器已验收；ClamAV 1.5.5 已安装 `E:\ClamAV`，数据库已更新（本机已由大脑验证）；TASK-109 SMTP 接线已完成 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 48a8c22 |
 
 ## 1. 目标
 
