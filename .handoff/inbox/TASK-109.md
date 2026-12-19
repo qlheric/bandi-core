@@ -6,11 +6,11 @@
 | 日期 | 2026-12-19 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-19 脑验收：OTP 发信 9 passed；Portal 回归 304 passed；Chrome E2E 1 passed） |
 | **_Boundary:**（只许动） | `v2/portal/http_api.py`、`v2/portal/approvals.py`、`v2/portal/otp.py`（如需作废 helper）、`tests/unit/test_portal_http.py`、`tests/unit/test_portal_audit_recovery.py`、`tests/unit/test_portal_releases.py`、`tests/unit/test_portal_otp_delivery.py`（新增）、`docs/fde-mail-adapter.md`、`.handoff/outbox/RESULT-109.md` |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`；允许 `.venv/Scripts/python.exe` 一次内联脚本做唯一命中精确替换并核对 diff；不得 commit/push、不得联网、不得改 settings、不得调其它 agent、不得连非 loopback SMTP |
 | **_Depends:_**（依赖） | 当前 HEAD `f2622f6`；TASK-106 SMTP 适配器已验收（`32681d6`）；用户已同意继续推进；**真实阿里云账号/凭据尚未提供** |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | d43e9b6 |
 
 ## 1. 目标
 
