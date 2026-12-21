@@ -1,6 +1,6 @@
 # 阿里云邮件推送（DirectMail）SMTP 接入准备
 
-更新：2026-12-19。本机 Portal 已接入真实 SMTP 适配器（TASK-109），未配置时 `smtp_ready=false`；**真实阿里云账号、实名认证、付款/开通、域名验证与 SMTP 密码必须由账号持有人本人完成**，不得通过本仓库或聊天传递密码。
+更新：2026-12-21。本机 Portal 已接入真实 SMTP 适配器（TASK-109）与 ClamAV 上传扫描（TASK-110）；未配置时 `smtp_ready=false` 且 fail-closed。**真实阿里云账号、实名认证、付款/开通、域名验证与 SMTP 密码必须由账号持有人本人完成**，不得通过本仓库或聊天传递密码。
 
 ## 本机完成状态（2026-12-21）
 
@@ -36,9 +36,9 @@
 
 设置后重新启动 Portal 进程，`/api/portal/engagement` 顶层 `smtp_ready` 应为 `true`；Go-Live OTP 申请才会实际通过 SMTP 发信。发送失败会返回 `503 smtp_send_failed`，并作废刚签发的 challenge（不会回传验证码）。旧 `PORTAL_SMTP_READY=1` 已废弃且不再生效。
 
-## 首次真实 smoke（等账号/域名/凭据准备好后）
+## 真实外部 smoke 记录（2026-12-21 已完成）
 
-- 用本机环境变量（不要写进文件/聊天）配置上述变量；
-- 用一个本人可收信测试邮箱发起 Portal Go-Live OTP 请求，确认收到邮件、内容仅含验证码/有效期且日志/API 响应无验证码；
-- 不把真实验证码贴到回执/日志；完成后清除临时环境变量；
-- 在此之前可继续用本地假 SMTP（TASK-106/109 已覆盖）验证流程。
+- 已用本机环境变量（不写进仓库/聊天）配置上述变量，经 Portal 的 `send_go_live_otp` 真实发信到 `smtpdm.aliyun.com:465` 成功，账号持有人确认收到；
+- 临时隔离 Portal HTTP 调用 `/api/portal/otp/go-live` 返回 200、`smtp_ready=true`、响应只含 `challenge_id`（不回传验证码）；真实验证码未贴入回执/日志/文档；
+- 凭据只保存在本机 gitignored 密钥文件，不进仓库/聊天/日志；后续真实部署前需按安全操作要求重设/轮换该本地生成的 SMTP 密码；
+- 日常回归仍使用本地假 SMTP（TASK-106/109 已覆盖），自动测试不连真实 SMTP。

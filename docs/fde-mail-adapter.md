@@ -4,7 +4,10 @@
 > Portal `v2/portal/http_api.py` 的 `smtp_ready()` 改由 `PORTAL_SMTP_*` 合法配置派生；
 > 旧开关 `PORTAL_SMTP_READY` **已废弃、不再读取**（只开旧开关不再就绪）。
 > 未配置/配置非法时完全关闭（fail-closed）；发送失败会作废刚签发的 challenge 并返回 503 `smtp_send_failed`。
-> **仍未做真实外部 SMTP smoke**（本机未配置 SMTP 账号；测试只连 `127.0.0.1` 本地假 SMTP）。
+> **真实外部 SMTP 已验收（2026-12-21，历史记录）**：阿里云 DirectMail 发信域名 `mail.qinlihang.com` 验证通过，
+> 发信地址 `no-reply@mail.qinlihang.com` 经 `smtpdm.aliyun.com:465`（`ssl`）真实外发成功，账号持有人确认收到；
+> 临时隔离 Portal HTTP 的 `/api/portal/otp/go-live` 返回 200、`smtp_ready=true`、响应只含 `challenge_id`。
+> 凭据只保存在本机 gitignored 密钥文件（`var\secrets\aliyun-directmail.json`），不入库、不写进文档/日志/回执。自动测试仍只连 `127.0.0.1` 本地假 SMTP（不联网）。
 
 ## 1. 模块位置
 
@@ -159,7 +162,7 @@
 
 ## 7. 遗留 / 未做
 
-- **未做真实外部 SMTP smoke**：真实阿里云账号/凭据尚未提供，本单不联网；待提供后单独验证真实 TLS 证书、AUTH、收件箱到达；
+- **真实外部 SMTP smoke：已完成（2026-12-21，历史记录）**：阿里云 DirectMail `mail.qinlihang.com` 验证、`no-reply@mail.qinlihang.com` 发信地址、经 `smtpdm.aliyun.com:465` 真实外发已收到；临时隔离 Portal HTTP 的 `/api/portal/otp/go-live` 返回 200、`smtp_ready=true`、响应只含 `challenge_id`。详见 [`docs/fde-aliyun-directmail-setup.md`](fde-aliyun-directmail-setup.md)。凭据只在本地 gitignored 密钥文件；真实部署前需按安全操作要求重设/轮换本地生成的 SMTP 密码。
 - `v2/portal/mailer.py` 本单未改（安全语义保持不变）；
 - 前端 OTP 入口仍保持原状（本单未改前端）；
 - 部署环境需按第 2 节变量注入真实配置；未注入时 Portal 保持 fail-closed（503 `smtp_not_configured`）。

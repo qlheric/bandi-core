@@ -1,6 +1,6 @@
 # FDE / Client Portal 运维 Runbook
 
-面向操作员的简短操作手册：两种监听、构建、FDE 最小 CLI、存量首次发布、验证命令、已知未启用项与数据备份。
+面向操作员的简短操作手册：两种监听、构建、FDE 最小 CLI、存量首次发布、验证命令、本机 SMTP/ClamAV 配置与已知未完成项、数据备份。
 命令均在仓库根 `G:\Agentwork_v2` 下执行。文中 `<...>` 均为占位符，**不要**把真实 token / OTP / key / 客户数据写进文档、日志、回执或 URL。
 
 ---
@@ -153,14 +153,24 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 
 ---
 
-## 5. 当前已知未启用项（不要描述成已完成）
+## 5. 本机已配置能力与仍未完成项
 
-- **SMTP 未配置**：前端一律按未配置处理，Go-Live 批准按钮禁用并提示“OTP 通道未配置”；后端在 SMTP 未就绪时返回 `503 smtp_not_configured`（OTP 申请与批准均如此）。
-- **上传扫描器未配置**：上传记录一律标为 `failed`（fail-closed），不可下载（`not_clean`）；未接入扫描器前不要向客户宣称上传可用。
-- **生命周期**：客户四步/内部五段已按 D-043 统一为显示投影（由旧 `stage` 映射，`source=legacy_stage_mapping`）；尚未改为由签认事件账推导（D-002/D-039 技术债）。
-- **核心索引顾问**：仅完成自包含合成基准实验（14 条合成用例 + 10 条负例；`evidence_level=synthetic_only`、`l3_acceptance=false`、`dba_reviewed=false`），见 `docs/fde-index-advisor-experiment.md`；真实历史脱敏 L3 回放、DBA ground truth 与反事实验证仍未做、不得冒充。
+### 5.1 本机已完成配置（凭据只在本地 gitignored 位置，不入库）
 
-以上能力尚未启用，遇到对应提示按现状处理，不要绕过或手工放宽。
+- **Portal 真实 SMTP（TASK-109 接入；2026-12-21 阿里云 DirectMail 真实外发已验收）**：`smtp_ready` 由 `PORTAL_SMTP_*` 合法配置派生；旧开关 `PORTAL_SMTP_READY` 已废弃、不再读取。**未配置或配置非法时 fail-closed 仍然成立**：Go-Live 批准按钮禁用并提示“OTP 通道未配置”，后端返回 `503 smtp_not_configured`（OTP 申请与批准均如此）。本机配置在 gitignored 的本地 secret/env（如 `var\secrets\aliyun-directmail.json`），**文档不写任何密码或密钥值**。详见 [`docs/fde-mail-adapter.md`](fde-mail-adapter.md) 与 [`docs/fde-aliyun-directmail-setup.md`](fde-aliyun-directmail-setup.md)。
+- **上传扫描器（TASK-110 接入）**：`_scanner` 按 `PORTAL_SCANNER_*` 派生 ClamAV 扫描器；**默认关闭**，未配置/配置非法时 fail-closed（上传记录标 `failed`、不可下载），绝不自动 `clean`。本机已安装 ClamAV 1.5.5（`E:\ClamAV\clamscan.exe`，病毒库 `E:\ClamAV\database`），并以环境变量接入 Portal 上传扫描；真实 `clamscan` 每次约 17–18s，启用时按需调整 `PORTAL_SCANNER_TIMEOUT_SECONDS`（上限 120）。详见 [`docs/fde-scanner-adapter.md`](fde-scanner-adapter.md)。
+- **本机启动 helper（仅本机存在，不提交）**：`var\secrets\start_console_with_aliyun.ps1` 会加载 SMTP 与 ClamAV 环境并重启 18086 控制台/watchdog。机器重启或控制台停止后运行该 helper（或按上文变量名手工设置 env）；**不要把里面任何值复制进仓库、日志、回执或聊天**。
+- **状态自查**：`GET /api/portal/engagement` 顶层 `smtp_ready`（布尔）；适配器的安全诊断只返回布尔/计数，不返回密码、地址原文或 argv 原文。
+
+### 5.2 仍未启用 / 未完成（不要描述成已完成）
+
+- **生命周期**：客户四步/内部五段仍为旧 `stage` 映射的显示投影（`source=legacy_stage_mapping`）；事件账内核已交付，但**尚未接入 Portal 写入**，也尚未改为由签认事件账推导（D-002/D-039 技术债）。旧数据未迁移。
+- **核心索引顾问**：仅完成自包含合成基准实验（14 条合成用例 + 10 条负例；`evidence_level=synthetic_only`、`l3_acceptance=false`、`dba_reviewed=false`，见 [`docs/fde-index-advisor-experiment.md`](fde-index-advisor-experiment.md)）、L3 脱敏回放入场包校验/导入（`l3_acceptance` 恒为 `false`，见 [`docs/fde-l3-replay-intake.md`](fde-l3-replay-intake.md)），以及开发阶段的**本地模拟 PostgreSQL 18.1 + 真实 EXPLAIN synthetic 基准**（`scripts/fde_sim_pg.py`；产物在 gitignored 的 `var/fde-sim-pg/`、`var/fde-sim/`；`source=synthetic`、`l3_acceptance=false`、`dba_reviewed=false`，见 [`docs/fde-simulated-postgres-replay.md`](fde-simulated-postgres-replay.md)）。**真实 L3 / 真实历史脱敏数据、独立 DBA ground truth 与复核、反事实 EXPLAIN 仍未做、不得冒充；模拟库不是生产数据库。**
+- **Template Catalog**：仅到契约内核（未接 API / UI / CLI / 持久化）；**FDE 重型管理台**未做（目前只有内部工作台的轻量门禁视图与 FDE 最小 CLI）。
+- **存量 Portal 数据**：未做自动迁移；存量 engagement 首次发布见 §3 的 `release preview` → `release publish` 流程。
+- **SSE**：内部读认证开启后 `/api/events` 401，实时推送退化为前端 15 秒轮询（见 §1.1）。
+
+以上未启用能力遇到对应提示按现状处理，不要绕过或手工放宽。
 
 ---
 
@@ -177,5 +187,5 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 | `fde/portal/audit-outbox/` | 待补写审计事件（原子写，成功后删除） |
 
 - **不要手工编辑**审计文件、发布指针或快照文件；发布与可见性变更一律走 `fde_portal_admin.py`。
-- 备份时保留**整个 `data_dir`**；其中可能含客户数据与证据文件，按数据分级要求保管与传输。
+- 备份时保留**整个 `data_dir`**；其中可能含客户数据与证据文件，按数据分级要求保管与传输。`var\secrets\` 另按本机密钥纪律管理，**不进备份仓库/不入库**。
 - 恢复时整体还原 `data_dir`，不要只挑单个 JSON 文件拼接。

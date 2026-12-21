@@ -3,6 +3,7 @@
 > 状态：**本地回放入场包校验/导入器与合成测试已交付；未接真实 L3 数据、未做真实 DBA 复核、未连接任何数据库、未执行 SQL/DDL/反事实**。
 > 口径不变：`l3_acceptance` **恒为 `false`**；`validated=true` / `dba_reviewed=true` 只表示入场包完整性与 manifest 声明通过 schema 校验，
 > **不是 L3 通过**。仍需独立 DBA/人复核评估报告后才可能升级 L3 口径。
+> 开发阶段若需真实 PostgreSQL 计划驱动的 synthetic 基准，见 `scripts/fde_sim_pg.py` 与 `docs/fde-simulated-postgres-replay.md`（`source=synthetic`、`l3_acceptance=false`，非真实 L3、无独立 DBA 复核）；本 `l3_replay` 仅等待将来经授权的真实脱敏回放包与独立 DBA 复核。
 
 ## 1. 定位与边界（D-027 / D-031）
 
@@ -207,6 +208,7 @@ Set-Location 'G:\Agentwork_v2'
 - **开发阶段（合成/脱敏候选包）**：只放 **`G:\Agentwork_v2\var\fde-l3\<engagement-id>\<package-id>\`**。
   `var/` 已在 `.gitignore`（第 51 行），**绝不提交 Git、绝不外发**。
   本机脱敏包只是 **intake candidate**（入场候选），不入 Git；真实运行前需 **DBA / 数据 owner 授权**。
+  开发阶段的模拟业务库基准见 `scripts/fde_sim_pg.py` / `docs/fde-simulated-postgres-replay.md`（`source=synthetic`，非真实 L3，不进入本回放入场包）。
 - **正式客户/生产数据**：放在**客户受控存储**（如客户对象存储/受控文件服务器）：
   - 只读、脱敏导出；最小权限访问（按 engagement 隔离）；
   - 凭据/密钥不入库、不入仓、不写进 manifest/日志/回执；
@@ -223,6 +225,8 @@ Set-Location 'G:\Agentwork_v2'
 - 在此之前任何输出/文档/报告都不得宣称 L3 通过或真实效果百分比。
 
 ## 9. 后续步骤
+
+开发阶段可先用本地模拟 PostgreSQL 生成 synthetic bundle 验证链路（`scripts/fde_sim_pg.py`、`docs/fde-simulated-postgres-replay.md`），但 `source=synthetic` 不是 L3；下面仍是本 `l3_replay` 升级口径前的待办。
 
 1. **真实数据/哈希/复核**：拿到经 DBA/owner 授权的脱敏历史回放数据后，按 §2–§4 落成包、计算四文件哈希/字节数、补齐 `manifest.json` 的脱敏与 DBA 复核声明；
 2. **真实运行报告**：用 `evaluate --json` 产出完整评估结果，交独立 DBA/人复核（先有 baseline 对比，再谈 precision/recall/F1）；

@@ -5,20 +5,24 @@
 > 本仓是**引擎**（原名 Agentwork V2）：`dispatch`（派单）⇄ `run`（执行）之间的翻译层 + 交付门禁 + 治理 + 飞书触达。
 > 人类的使用入口在飞书与桌面控制台；本仓不面向最终用户，但**所有可靠性语义都在这里**。
 > 品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
+> 当前版本：**v0.1.0 开发第一版（2026-12-21）** —— 开发阶段 / 内部验收；**不是生产正式版，不是真实 L3，不是客户上线验收**。发布说明与已知限制见 [`docs/release-v0.1.0.md`](docs/release-v0.1.0.md)。
 > 施工顺序与每单判据的唯一权威是交接件（内部，不入开源）：`G:\Obsidian\AI_Project_Memory\03-Knowledge\2026-11-04-会话交接-新V2开发-START-HERE-dsh.md`。
 
-## 现在到哪了（2026-11-17）
+## 现在到哪了（2026-12-21 · v0.1.0 开发第一版）
 
 | 层 | 状态 |
 |---|---|
 | 引擎：T0–T10 | ✅ 翻译层 / 真 HTTP / headless 事件链 / 审批 ask-card / 治理 / 八步门禁 / 两级验收 / 可装配包 |
 | 飞书触达 | ✅ 真连接、接单卡、结果卡、文件附件、失败状态回写；真实单已跑通 |
-| 本地控制台 | ✅ `127.0.0.1:18086`：今日经营台、业务流转、看板、团队、工具、自动化、交付物、经验库 |
-| 测试 | **1435 collected / 1431 passed / 4 skipped**（2026-11-27 全量实测） |
-| 备用机验证 | ✅ 独立机器（PS5.1 / 离线 / JDK21）两级验收 4/4 + 5/5、事件 0.10s |
-| 对外契约提案 | 🟡 已发布公开仓，待 ≥2 家外部技术回应 |
+| 本地控制台 | ✅ `127.0.0.1:18086`：今日经营台、业务流转、看板、团队、工具、自动化、交付物、经验库；含 FDE 工作台 `/fde/` |
+| FDE / 客户 Portal | ✅ FDE 最小 CLI（发布 / 邀请 / 证据可见性 / CR / 标准 CR 预授权 / 紧急变更 24h 复盘）、portal-only 监听（18087，仅 `/portal/*` 与 `/api/portal/*`）、客户四步/内部五段显示投影（仍 `legacy_stage_mapping`） |
+| 门禁与事件账 | ✅ FDE gates / `next_action` 派生；事件账内核（追加 + 哈希链 + 只读投影）已交付；Template Catalog 仅契约内核 |
+| 索引顾问与回放 | ✅ 合成实验 → L3 入场包校验/导入（`l3_acceptance=false`）→ 本地模拟 PostgreSQL 18.1 真实 EXPLAIN 的 synthetic 基准（`source=synthetic`，非 L3） |
+| 真实 SMTP / 上传扫描 | ✅ 阿里云 DirectMail 真实外发已验收（2026-12-21；凭据只在本机 gitignored 密钥文件）；ClamAV 1.5.5 已安装并接入 Portal 上传扫描（默认关闭，fail-closed） |
+| 前端与 E2E | ✅ 内部 Console / FDE 工作台 / 客户 Portal 构建与真实浏览器 E2E（不满足环境时明确 skip，不假绿） |
+| 测试 | 全仓收集 **3754 tests**（2026-12-21 基线）；已验收的定向结果与最终全仓口径见 [`docs/release-v0.1.0.md`](docs/release-v0.1.0.md) |
 
-> 现在的短板不是“能不能跑”：本地 Agent 的 token/成本预算无法从 CLI 读取（M1 + Claude CLI 硬预算；Codex/Cursor 无 usage）。真实飞书长单已在 2026-11-18 复验：900.9s 超时、报告 38KB 落盘，任务账按 blocked 收口。
+> **v0.1.0 的边界**：开发阶段 / 内部验收第一版，使用合成数据与本地模拟库；不是生产正式版、不是真实 L3、不是客户上线验收。已知限制（真实 L3/DBA 未做、Template Catalog 仅契约、事件账未接 Portal 写入、旧数据未迁移、SSE 退化轮询、FDE 重型管理台未做等）以 [`docs/release-v0.1.0.md`](docs/release-v0.1.0.md) 为准。
 
 ## 真正要造的只有三块（其余明确不做）
 
@@ -55,9 +59,14 @@ pwsh -NoProfile -File scripts\dev_up.ps1
 
 # 6) 本地业务台（只绑 127.0.0.1:18086）
 .\.venv\Scripts\python.exe scripts\console.py --no-open
+
+# 7) 客户 Portal-only（只绑 127.0.0.1:18087；先构建 fde-portal/dist，见 runbook）
+.\.venv\Scripts\python.exe scripts\console.py --portal-only --port 18087 --no-open
 ```
 
-装配到新机器见 [`docs/备用机装配步骤.md`](docs/备用机装配步骤.md)；门禁细节见 [`docs/delivery-gate.md`](docs/delivery-gate.md)；飞书触达设计见 [`docs/feishu-touch.md`](docs/feishu-touch.md)。
+装配到新机器见 [`docs/备用机装配步骤.md`](docs/备用机装配步骤.md)；门禁细节见 [`docs/delivery-gate.md`](docs/delivery-gate.md)；飞书触达设计见 [`docs/feishu-touch.md`](docs/feishu-touch.md)；
+FDE / 客户 Portal 运维与安全边界见 [`docs/fde-portal-runbook.md`](docs/fde-portal-runbook.md)；SMTP 与扫描器见 [`docs/fde-mail-adapter.md`](docs/fde-mail-adapter.md)、[`docs/fde-scanner-adapter.md`](docs/fde-scanner-adapter.md)；
+索引顾问 / L3 回放 / 模拟 PostgreSQL 见 [`docs/fde-index-advisor-experiment.md`](docs/fde-index-advisor-experiment.md)、[`docs/fde-l3-replay-intake.md`](docs/fde-l3-replay-intake.md)、[`docs/fde-simulated-postgres-replay.md`](docs/fde-simulated-postgres-replay.md)。
 
 ## 目录
 
@@ -67,15 +76,21 @@ vendor/              五份契约的只读冻结件（升级走 scripts/pull_con
   djt-contract/      ② dispatch ③ receipt（历史名「点将台」派单总线）
   autoloop-contract/ ④ 协议 schema ⑤ 规则校验 rules.ts + conformance 用例
 scripts/             check_contract_drift / pull_contract / dev_up / verify / touchstone /
-                     delivery_gate / governance / sync_public_contract / feishu_gateway
+                     delivery_gate / governance / sync_public_contract / feishu_gateway /
+                     console / fde_portal_admin / fde_gates / fde_index_review / fde_l3_replay / fde_sim_pg
 v2/bridge/           dispatch⇄run 映射 + M1 客户端（真 HTTP / resume / 幂等键）
 v2/chain.py          一条链：dispatch → run → worker → 事实日志；审批闸 + 治理闸
 v2/worker/           dsh headless 适配层（R6：只按 turn_end.reason.kind 判成败）
 v2/approval/         ask/card 契约层 + 拦截词表 + 事项级双库
 v2/governance/       三态开关/墙钟/死人开关（fail-closed）+ usage 5 字段 + 打回率
 v2/touch/            飞书触达：卡片/事件映射 + 网关 + 发送 API
-docs/                contract-proposal（对外提案）/ delivery-gate / 备用机装配 / feishu-touch
-tests/               1400+ 条（conformance + integration + unit；真起 M1 / 真起 headless / 真跑门禁）
+v2/console/          本地控制台（只读业务台 + 内部 API）
+v2/fde/              FDE 领域模型 / 门禁 / 事件账 / 索引顾问 / L3 回放入口 / Template Catalog 契约
+v2/portal/           客户 Portal API + 邀请 / 快照 / 审批 / OTP / 上传隔离 / SMTP 发信 / ClamAV 适配器
+fde-portal/          客户 Portal 前端（构建产物 dist 不入库）
+fde-ui/              FDE 工作台前端（构建产物 dist 不入库）
+docs/                发布说明 release-v0.1.0 / FDE Portal runbook / SMTP·扫描器·索引顾问·模拟 PostgreSQL·L3 回放 / delivery-gate / 备用机装配 / feishu-touch 等
+tests/               3754 条（conformance + integration + e2e + unit；真起 M1 / 真起 headless / 真跑门禁 / 真实浏览器 E2E）
 ```
 
 ## 运行账轮转（T17a）
@@ -117,13 +132,9 @@ tests/               1400+ 条（conformance + integration + unit；真起 M1 / 
 ## 凭据纪律
 
 所有 key 只在 `G:\DSH-Home\.credentials.yaml` 与各 agent 自有位置。
+本机部署配置（如 Portal SMTP / ClamAV 的环境与本地密钥、启动 helper）只放在 gitignored 的本机位置（如 `var\secrets\`），**不入库、不进日志/回执/聊天**。
 **本仓的代码、日志、提交、交接件一律不写 key** —— `.gitignore` 走「先全排除再白名单」；`touchstone.py` 可机器复验。
 
+## 版本
 
-
-
-
-
-
-
-
+- 当前：**v0.1.0 开发第一版（2026-12-21）** —— 开发阶段 / 内部验收第一版；合成数据与本地模拟库；不是生产正式版、不是真实 L3、不是客户上线验收。完整说明、验收证据与 known limitations 见 [`docs/release-v0.1.0.md`](docs/release-v0.1.0.md)。

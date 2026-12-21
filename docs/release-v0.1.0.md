@@ -1,0 +1,73 @@
+# 班底 v0.1.0 — 开发第一版（2026-12-21）
+
+**定位：开发阶段 / 内部验收第一版；使用合成数据与本地模拟库；不是生产正式版，不是真实 L3，不是客户上线验收。**
+
+封版基线：`cc936e3`（TASK-111 验收后；TASK-069～111 已验收）。最终提交 / tag 与全仓最终验证记录由脑侧在 v0.1.0 tag 上落盘，本文件不预写尚未产生的最终全仓数。
+
+---
+
+## 1. 这一版包含什么（已完成能力摘要）
+
+| 领域 | 已完成内容 | 说明 / 入口 |
+|---|---|---|
+| 引擎 T0–T10 | `dispatch` ⇄ `run` 翻译层、真 HTTP、headless 事件链、审批 ask-card、治理（三态开关 / 墙钟 / 死人开关 / usage）、八步交付门禁、两级验收、可装配包 | 见 `README.md`、`docs/delivery-gate.md` |
+| 飞书触达 | 真连接、接单卡、结果卡、文件附件、失败状态回写；真实单已跑通；运行账按大小轮转 | `v2/touch/`、`docs/feishu-touch.md` |
+| 本地控制台 | `127.0.0.1:18086` 只读业务台与内部 API；FDE 工作台 `/fde/` | `scripts/console.py` |
+| FDE 交付门禁 | FDE API 派生 gates / `next_action`；CR 评估、标准 CR 版本化预授权目录、紧急变更 FDE Lead 首签与 24h 复盘阻塞、readiness | `docs/fde-gates-api.md`、`docs/fde-portal-runbook.md` §3.1–3.2 |
+| 事件账内核 | 追加式事件账 + 哈希链 + 只读投影（签认 / 证据记录与失效 / 决策 / 交付物签认 / 采用观测 / 交接演练） | `v2/fde/events.py`、`docs/fde-event-ledger-kernel.md`（**内核，未接 Portal 写入**） |
+| Template Catalog | 模板三级治理与「知识 → 组件 → 产品」回流契约内核 | `v2/fde/template_catalog.py`、`docs/fde-template-catalog-contract.md`（**仅契约**） |
+| 索引顾问与回放 | 自包含合成实验（`synthetic_only`）→ L3 脱敏回放入场包校验 / 导入（`l3_acceptance=false`）→ 本地模拟 PostgreSQL 18.1 + 真实 `EXPLAIN` 的 synthetic 基准（`source=synthetic`） | `docs/fde-index-advisor-experiment.md`、`docs/fde-l3-replay-intake.md`、`docs/fde-simulated-postgres-replay.md`、`scripts/fde_sim_pg.py` |
+| 客户 Portal 安全 | 两种监听（内部 Console 18086 / 客户 portal-only 18087）、邀请与 raw token 只显示一次、OTP 绑定与频控、快照发布与显式发布、证据可见性、审批与审计（append-only + outbox）、上传隔离（clean 唯一可下载） | `v2/portal/`、`docs/fde-portal-runbook.md` |
+| 真实 SMTP / 上传扫描 | SMTP 适配器接入 Go-Live OTP（未配置 fail-closed）；2026-12-21 阿里云 DirectMail 真实外发已验收；ClamAV 1.5.5 已安装并接入 Portal 上传扫描（默认关闭，未配置/配置非法 fail-closed） | `docs/fde-mail-adapter.md`、`docs/fde-aliyun-directmail-setup.md`、`docs/fde-scanner-adapter.md` |
+| 前端与 E2E | 内部 Console、FDE 工作台、客户 Portal 构建；真实 Chrome/Edge E2E（环境不满足时明确 skip，不假绿） | `fde-portal/`、`fde-ui/`、`tests/e2e/` |
+
+---
+
+## 2. 验收证据（已有记录，不夸大）
+
+| 项 | 结果 | 来源 |
+|---|---|---|
+| TASK-109（SMTP 接入 Portal） | `tests/unit/test_portal_otp_delivery.py` 9 passed；Portal 回归 304 passed；Chrome E2E 1 passed | `.handoff/outbox/RESULT-109.md`、`STAGE7-20261219.md` |
+| TASK-110（ClamAV 接入上传） | `tests/unit/test_portal_scanner_integration.py` 18 passed；Portal 回归 297 passed；Chrome E2E 1 passed；真实 ClamAV smoke：合成 clean 文件 → clean，临时自定义 `.ndb` 合成签名 → rejected（非 EICAR） | `.handoff/outbox/RESULT-110.md`、`STAGE7-20261219.md` |
+| TASK-111（模拟 PostgreSQL synthetic 基准） | 新单测 78 passed（不依赖 PostgreSQL）；旧回归 408 passed；真实 `sim-001` 运行：PostgreSQL 18.1、`bandi_sim` 6 表共 1,250,012 行、8 条 SELECT 真实 `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`、synthetic bundle + `review_report.json`；`metrics` tp=3 fp=0 fn=0、`negative_controls` 7/7；`source=synthetic`、`l3_acceptance=false`、`dba_reviewed=false` | `.handoff/outbox/RESULT-111.md`、`docs/fde-simulated-postgres-replay.md` |
+| 真实外部 SMTP（2026-12-21） | 阿里云 DirectMail 发信域名 `mail.qinlihang.com` 验证通过、发信地址 `no-reply@mail.qinlihang.com` 经 `smtpdm.aliyun.com:465` 真实外发成功并确认收到；临时隔离 Portal HTTP 的 `/api/portal/otp/go-live` 返回 200、`smtp_ready=true`、响应只含 `challenge_id` | `STAGE7-20261219.md`、`docs/fde-aliyun-directmail-setup.md`、`docs/fde-mail-adapter.md` |
+| 全仓（TASK-110 后脑侧运行） | `3672 passed, 4 skipped, 0 failed`（2 条既有 warning，耗时 11:48） | `.handoff/outbox/STAGE7-20261219.md` |
+| 封版基线收集（2026-12-21） | `tests --collect-only -q`：**3754 tests collected** | 本单基线命令 |
+| v0.1.0 最终全仓（2026-12-21，tag 前脑侧亲跑） | **`3750 passed, 4 skipped, 0 failed`**（2 条既有 warning，耗时 11:44） | 本文件 + tag 验证记录 |
+
+> 口径说明：定向测试与全仓数字均来自对应 TASK 的真实运行记录；模拟 PostgreSQL 的 `metrics` 只是合成 workload 在合成数据上的规则一致性结果，**不是生产效果、不是真实 L3、不是独立 DBA 结论**。
+
+---
+
+## 3. Known limitations（已知限制，必须如实对外说明）
+
+1. **不是生产正式版，不是真实 L3，不是客户上线验收。** 本版是开发阶段 / 内部验收第一版；使用合成数据与本地模拟数据库，没有生产环境验证，也没有客户生产效果测量。
+2. **真实 L3 / 独立 DBA 未做。** `l3_replay` 已交付入场包校验与导入，但 `l3_acceptance` 恒为 `false`：没有经授权的真实脱敏回放包、没有独立 DBA ground truth 与复核、没有隔离 EXPLAIN 反事实。`scripts/fde_sim_pg.py` 的产物是 `source=synthetic`、`dba_reviewed=false`、`independent_dba_signoff=false`，其 `ground_truth.jsonl` 是**合成预期**，不能冒充真实 L3 或 DBA 意见。
+3. **Template Catalog 只到契约。** `v2/fde/template_catalog.py` 是纯 Domain 契约内核，**未接 API / UI / CLI / 持久化 / 事件账**。
+4. **事件账未接 Portal 写入；客户 Portal 生命周期仍为旧映射。** `v2/fde/events.py` 是独立内核，尚未接入 Portal 写入与快照；客户四步 / 内部五段仍由旧 `stage` 映射（`source=legacy_stage_mapping`），尚未改为由签认事件账推导（D-002 / D-039 技术债）。
+5. **旧数据未迁移。** 存量 engagement 不自动迁移旧快照（首次需 `release preview` → 显式 `release publish`，旧批准变为 `outdated`）；事件账也不迁移旧数据。
+6. **SSE 在内部读认证下退化轮询。** 内部 Console 默认 `require_read_auth=True` 时，浏览器 `EventSource` 不能带 `X-Console-Token`，`/api/events` 会 401，实时推送退化为前端 15 秒轮询（已知行为，不是故障）。
+7. **FDE 重型管理台未做。** 目前只有内部工作台的轻量 FDE 门禁 / 工作台视图与 `scripts/fde_portal_admin.py` 最小 CLI，没有完整的重型管理台。
+8. **真实部署前必须复核安全配置。** 需重设 / 轮换本地生成的 SMTP 密码（当前凭据只在本机 gitignored 密钥文件；本机 helper `var\secrets\start_console_with_aliyun.ps1` 仅本机存在、不提交）；确认 ClamAV 病毒库已更新（`freshclam`），并明确决定是否启用上传扫描器以及是否使用 EICAR / 自定义签名测试（当前真实 smoke 用临时自定义 `.ndb` 合成签名，非 EICAR；真实 `clamscan` 每次约 17–18s）。未配置时 SMTP 与上传扫描均按 fail-closed 处理，不要绕过或手工放宽。
+9. **其他已知限制。** 本地 Agent 的 token / 成本预算无法从 CLI 读取（M1 + Claude CLI 硬预算；Codex / Cursor 无 usage）；Portal 前端 OTP 入口与 FDE 工作台仍为轻量实现。
+
+---
+
+## 4. 下一步（v0.1.x）
+
+- **真实数据 / DBA 之前不宣称 L3**：先用合成 / 模拟库验证；拿到经授权的脱敏回放包、独立 DBA ground truth 与复核报告后才讨论升级口径。
+- **Template Catalog**：补持久化与 CLI（再谈 API / UI / 事件账接入）。
+- **事件账接 Portal 写入 / 快照**：把签认事件账接入 Portal 写入路径与快照，替换客户生命周期的 `legacy_stage_mapping`，并补旧数据迁移方案。
+- **真实部署前安全配置复核**：SMTP 密码轮换、ClamAV 更新与 EICAR / 扫描器启用决策、密钥管理从本机 gitignored 文件迁移到部署环境受控密钥管理。
+- 可选：补齐 FDE 重型管理台；按需处理 SSE 认证方式与前端 OTP 入口完善。
+
+---
+
+## 5. 参考
+
+- 运维与安全边界：[`docs/fde-portal-runbook.md`](fde-portal-runbook.md)
+- SMTP 适配器 / 阿里云接入：[`docs/fde-mail-adapter.md`](fde-mail-adapter.md)、[`docs/fde-aliyun-directmail-setup.md`](fde-aliyun-directmail-setup.md)
+- 上传扫描器：[`docs/fde-scanner-adapter.md`](fde-scanner-adapter.md)
+- 索引顾问 / L3 回放 / 模拟 PostgreSQL：[`docs/fde-index-advisor-experiment.md`](fde-index-advisor-experiment.md)、[`docs/fde-l3-replay-intake.md`](fde-l3-replay-intake.md)、[`docs/fde-simulated-postgres-replay.md`](fde-simulated-postgres-replay.md)
+- 事件账 / Template Catalog：[`docs/fde-event-ledger-kernel.md`](fde-event-ledger-kernel.md)、[`docs/fde-template-catalog-contract.md`](fde-template-catalog-contract.md)
+- 交付门禁：[`docs/delivery-gate.md`](delivery-gate.md)、[`docs/fde-gates-api.md`](fde-gates-api.md)
