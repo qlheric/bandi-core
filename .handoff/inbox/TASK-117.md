@@ -6,11 +6,11 @@
 | 日期 | 2026-12-22 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-22 脑验收：模板 API 15 passed；UI/管理台/存储 152 passed；4 个 Chrome E2E passed；build 成功） |
 | **_Boundary:**（只许动） | `v2/console/server.py`、`fde-ui/src/App.tsx`、`fde-ui/src/api.ts`、`fde-ui/src/types.ts`、`fde-ui/src/styles.css`、`tests/unit/test_console_fde_templates.py`（新增）、`tests/unit/test_fde_ui_admin.py`（扩展模板目录断言）、`tests/unit/test_console_read_auth.py`（只新增受保护 GET）、`tests/e2e/test_fde_templates_browser.py` + `.mjs`（可选新增）、`docs/fde-portal-runbook.md`、`docs/release-v0.1.0.md`、`.handoff/outbox/RESULT-117.md`；允许 `fde-ui/dist/**`（gitignored） |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、`fde-ui` 下 `npm run build`、Node/Chrome 本地 E2E（不联网）、`node --check`；不得 commit/push/tag、不得联网、不得改 settings、不得调其它 agent、不得改 `v2/fde/template_catalog.py` / `template_store.py` 契约/存储语义、不得改 `v2/portal/*`、`v2/fde/events.py`、`v2/console/console.js`、旧测试安全断言 |
 | **_Depends:_**（依赖） | 当前 HEAD `b564372`（TASK-116 已验收）；`v2.fde.template_store` 提供 `list_templates/get_template/TemplateStoreError`；`v2.fde.template_catalog.evaluate_template`；FDE UI 管理页已由 TASK-114/115 建好；内部 Console GET 读鉴权/portal-only 404 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | cfa705e |
 
 ## 1. 目标
 
