@@ -1,4 +1,15 @@
-import type { EngagementDetail, EngagementSummary } from './types'
+import type {
+  EngagementDetail,
+  EngagementSummary,
+  InviteIssueInput,
+  InviteIssueResponse,
+  InvitesResponse,
+  InviteMeta,
+  PublishResponse,
+  ReleasePreview,
+  UpdateEvidenceResponse,
+  EvidenceVisibility,
+} from './types'
 
 /** 与 Console 共用的内部 token 存储键（TASK-083：不新建 key、不打印 token）。 */
 const CONSOLE_TOKEN_KEY = 'bandi.console.token'
@@ -23,30 +34,83 @@ function storeConsoleToken(value: string): void {
   }
 }
 
-async function getJson<T>(path: string): Promise<T> {
-  return requestJson<T>(path, false)
+/** TASK-114：安全错误码（后端 `{"error":{"code","message"}}` 形状），供 UI 显示，不带 raw body。 */
+export class ApiError extends Error {
+  code: string
+  status: number
+
+  constructor(status: number, code: string, message: string) {
+    super(message || code || `HTTP ${status}`)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+  }
 }
 
-async function requestJson<T>(path: string, retried: boolean): Promise<T> {
+/** 从错误响应里提取安全 code/message；解析失败退回 HTTP 状态文本。 */
+async function errorFromResponse(response: Response): Promise<ApiError> {
+  const fallback = `${response.status} ${response.statusText}`.trim()
+  try {
+    const payload = (await response.json()) as {
+      error?: { code?: string; message?: string } | string
+    }
+    const err = payload?.error
+    if (err && typeof err === 'object') {
+      return new ApiError(response.status, err.code || 'error', err.message || fallback)
+    }
+    if (typeof err === 'string' && err) {
+      return new ApiError(response.status, 'error', err)
+    }
+  } catch {
+    /* 非 JSON 错误体 ⇒ 只报状态 */
+  }
+  return new ApiError(response.status, 'http_error', fallback)
+}
+
+async function getJson<T>(path: string): Promise<T> {
+  return requestJson<T>(path, false, 'GET')
+}
+
+async function postJson<T>(path: string, body: unknown): Promise<T> {
+  return requestJson<T>(path, false, 'POST', body)
+}
+
+async function requestJson<T>(
+  path: string,
+  retried: boolean,
+  method: 'GET' | 'POST' = 'GET',
+  body?: unknown,
+): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   const token = storedConsoleToken()
   if (token) {
     headers['X-Console-Token'] = token
   }
-  const response = await fetch(path, { headers })
+  let payload: string | undefined
+  if (method === 'POST') {
+    headers['Content-Type'] = 'application/json'
+    payload = JSON.stringify(body ?? {})
+  }
+  const response = await fetch(path, { method, headers, body: payload })
   if (response.status === 401) {
     if (!retried) {
       const entered = window.prompt('请输入内部操作 token（与本地控制台共用）')
       const value = entered === null ? '' : entered.trim()
       if (value) {
         storeConsoleToken(value)
-        return requestJson<T>(path, true)
+        if (method === 'GET') {
+          return requestJson<T>(path, true)
+        }
+        return requestJson<T>(path, true, method, body)
       }
     }
     throw new Error('401 Unauthorized')
   }
   if (!response.ok) {
-    throw new Error(`${response.status} ${response.statusText}`)
+    throw await errorFromResponse(response)
+  }
+  if (response.status === 204) {
+    return {} as T
   }
   return (await response.json()) as T
 }
@@ -58,4 +122,86 @@ export async function listEngagements(): Promise<EngagementSummary[]> {
 
 export async function getEngagement(id: string): Promise<EngagementDetail> {
   return getJson<EngagementDetail>(`/api/fde/engagements/${encodeURIComponent(id)}`)
+}
+
+// ---------------------------------------------------------------- TASK-114：管理台 API
+
+/** 只读预览：当前已发布版本 vs 白名单候选（不写任何文件/指针/快照）。 */
+export async function previewRelease(id: string): Promise<ReleasePreview> {
+  return getJson<ReleasePreview>(
+    `/api/fde/engagements/${encodeURIComponent(id)}/portal/preview`,
+  )
+}
+
+/** FDE 显式发布客户 Portal 版本（必须用户显式点击；blocker 由后端 409 拒绝）。 */
+export async function publishRelease(id: string, publishedBy?: string): Promise<PublishResponse> {
+  const body: Record<string, string> = {}
+  if (publishedBy && publishedBy.trim()) {
+    body.published_by = publishedBy.trim()
+  }
+  return postJson<PublishResponse>(
+    `/api/fde/engagements/${encodeURIComponent(id)}/portal/publish`,
+    body,
+  )
+}
+
+/** 邀请列表（仅 metadata；绝无 token / token_hash / invite_url）。 */
+export async function listInvites(id: string): Promise<InviteMeta[]> {
+  const payload = await getJson<InvitesResponse>(
+    `/api/fde/engagements/${encodeURIComponent(id)}/invites`,
+  )
+  return payload.invites ?? []
+}
+
+/** 签发客户邀请：响应里的 invite_url 含一次性 raw token，只许放组件内存。 */
+export async function issueInvite(id: string, input: InviteIssueInput): Promise<InviteIssueResponse> {
+  const body: Record<string, unknown> = {
+    email: input.email,
+    name: input.name,
+    role: input.role,
+    approval_role: input.approval_role ?? '',
+  }
+  if (typeof input.ttl_hours === 'number' && Number.isFinite(input.ttl_hours)) {
+    body.ttl_hours = input.ttl_hours
+  }
+  if (input.created_by && input.created_by.trim()) {
+    body.created_by = input.created_by.trim()
+  }
+  if (input.portal_base_url && input.portal_base_url.trim()) {
+    body.portal_base_url = input.portal_base_url.trim()
+  }
+  return postJson<InviteIssueResponse>(
+    `/api/fde/engagements/${encodeURIComponent(id)}/invites`,
+    body,
+  )
+}
+
+/** 撤销邀请（连带撤销其会话；返回 metadata）。 */
+export async function revokeInvite(
+  id: string,
+  inviteId: string,
+  input?: { actor_email?: string; reason?: string },
+): Promise<InviteMeta> {
+  const body: Record<string, string> = {}
+  if (input?.actor_email && input.actor_email.trim()) body.actor_email = input.actor_email.trim()
+  if (input?.reason && input.reason.trim()) body.reason = input.reason.trim()
+  return postJson<InviteMeta>(
+    `/api/fde/engagements/${encodeURIComponent(id)}/invites/${encodeURIComponent(inviteId)}/revoke`,
+    body,
+  )
+}
+
+/** 切换证据可见性（只改候选；不自动发布，需到 Release 显式发布才进客户 Portal）。 */
+export async function setEvidenceVisibility(
+  id: string,
+  evidenceId: string,
+  visibility: EvidenceVisibility,
+  actorEmail?: string,
+): Promise<UpdateEvidenceResponse> {
+  const body: Record<string, string> = { visibility }
+  if (actorEmail && actorEmail.trim()) body.actor_email = actorEmail.trim()
+  return postJson<UpdateEvidenceResponse>(
+    `/api/fde/engagements/${encodeURIComponent(id)}/evidence/${encodeURIComponent(evidenceId)}/visibility`,
+    body,
+  )
 }

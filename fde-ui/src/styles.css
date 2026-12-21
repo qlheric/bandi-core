@@ -410,9 +410,52 @@ code { font-family: var(--mono); }
 .empty__mark { display: block; font: 300 34px/1 var(--display); color: var(--steel-dark); margin-bottom: 10px; }
 .empty strong { display: block; font: 600 13px/1.2 var(--body); color: var(--steel); }
 .empty p { margin: 7px auto 0; max-width: 320px; font-size: 11px; line-height: 1.5; }
+/* ── TASK-114：FDE 重型管理台（ADMIN）────────────────────────── */
+.admin-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+.admin-grid > .panel:first-child { grid-column: 1 / -1; }
+.admin-hint { margin: 0 0 12px; font: 500 10px/1.6 var(--mono); color: var(--muted); }
+.admin-actions { display: flex; gap: 9px; margin-top: 14px; flex-wrap: wrap; }
+.admin-btn {
+  border: 1px solid var(--line); background: rgba(255,255,255,.03); color: var(--steel);
+  padding: 7px 11px; cursor: pointer; font: 500 9px/1 var(--mono); letter-spacing: .04em;
+  transition: border-color .18s, color .18s, background .18s;
+}
+.admin-btn:hover:not(:disabled) { border-color: var(--line-hot); color: var(--cyan); background: rgba(111,242,214,.07); }
+.admin-btn:disabled { opacity: .38; cursor: not-allowed; }
+.admin-btn--primary { border-color: rgba(111,242,214,.45); color: var(--cyan); }
+.admin-btn.is-active { border-color: var(--cyan); color: var(--cyan); background: rgba(111,242,214,.10); }
+.admin-form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+.admin-form label { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.admin-form label > span { font: 600 8px/1 var(--mono); letter-spacing: .12em; color: var(--muted); }
+.admin-form input, .admin-form select {
+  width: 100%; border: 1px solid var(--line); background: #0a0f14; color: var(--ink);
+  padding: 8px 9px; font: 500 11px/1.3 var(--mono); outline: none;
+}
+.admin-form input:focus, .admin-form select:focus { border-color: var(--line-hot); }
+.admin-form select:disabled, .admin-form input:disabled { opacity: .45; }
+.admin-form button { align-self: end; }
+.admin-error { margin: 10px 0 0; border-left: 2px solid var(--red); padding: 7px 10px; background: rgba(255,111,111,.06); color: #ffbdbd; font: 500 10px/1.5 var(--mono); overflow-wrap: anywhere; }
+.admin-ok { margin: 10px 0 0; border-left: 2px solid var(--green); padding: 7px 10px; background: rgba(155,221,122,.06); color: #cdeebc; font: 500 10px/1.5 var(--mono); overflow-wrap: anywhere; }
+.admin-blockers { margin: 6px 0 0; padding-left: 16px; }
+.admin-once { margin: 12px 0 0; border: 1px solid rgba(239,180,92,.45); background: rgba(239,180,92,.06); padding: 11px; }
+.admin-once strong { display: block; font: 700 10px/1.2 var(--mono); color: var(--amber); letter-spacing: .08em; margin-bottom: 6px; }
+.admin-once textarea {
+  width: 100%; resize: vertical; border: 1px solid var(--line); background: #0a0f14;
+  color: var(--ink); padding: 8px; font: 500 10px/1.4 var(--mono); word-break: break-all;
+}
+.admin-once small { display: block; margin-top: 6px; font: 500 9px/1.4 var(--mono); color: var(--muted); }
+.admin-table { display: flex; flex-direction: column; gap: 1px; background: var(--line); border: 1px solid var(--line); margin-top: 10px; }
+.admin-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; background: #0d1218; padding: 10px 11px; }
+.admin-row__main { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.admin-row__main b { font: 600 11px/1.3 var(--body); color: var(--ink); overflow-wrap: anywhere; }
+.admin-row__main small { font: 500 9px/1.35 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.admin-row__main code { font-size: 8.5px; color: var(--steel-dark); }
+.admin-row__actions { display: flex; gap: 6px; flex-shrink: 0; }
+
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .28; } }
 @keyframes scan { 0% { transform: translateX(-100%); } 100% { transform: translateX(200%); } }
 @media (max-width: 1180px) {
+  .admin-grid { grid-template-columns: 1fr; }
   .board__grid { grid-template-columns: 1fr; }
   .board__aside { display: grid; grid-template-columns: 1fr 1fr; }
   .overview__grid { grid-template-columns: 1fr 1fr; }
@@ -444,4 +487,8 @@ code { font-family: var(--mono); }
   .ard-split { grid-template-columns: 1fr; }
   /* TASK-103：窄屏下门禁标题行可换行，避免阻塞原因被挤没 */
   .gate-item__head { flex-wrap: wrap; }
+  /* TASK-114：窄屏下管理页表单/行可换行 */
+  .admin-form { grid-template-columns: 1fr; }
+  .admin-row { flex-direction: column; align-items: stretch; }
+  .rail__nav { flex-wrap: wrap; }
 }

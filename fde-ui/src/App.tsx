@@ -1,5 +1,15 @@
-import { useEffect, useMemo, useState } from 'react'
-import { getEngagement, listEngagements } from './api'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ApiError,
+  getEngagement,
+  issueInvite,
+  listEngagements,
+  listInvites,
+  previewRelease,
+  publishRelease,
+  revokeInvite,
+  setEvidenceVisibility,
+} from './api'
 import type {
   DataLevel,
   EngagementDetail,
@@ -8,11 +18,14 @@ import type {
   Gates,
   GateStatus,
   GateSummary,
+  InviteIssueResponse,
+  InviteMeta,
   LifecycleProjection,
   Readiness,
+  ReleasePreview,
 } from './types'
 
-type View = 'list' | 'overview' | 'ard' | 'evidence'
+type View = 'list' | 'overview' | 'ard' | 'evidence' | 'admin'
 
 // TASK-089 / D-043：旧七段 STAGES 标签已停用；阶段展示只消费后端 lifecycle 投影
 // （客户四步 customer_steps / 内部五段 internal_phases）。
@@ -22,13 +35,15 @@ const VIEW_META: Record<View, { index: string; title: string; sub: string }> = {
   overview: { index: '02', title: 'ENGAGEMENT', sub: '阶段 / 阻塞 / 下一决策' },
   ard: { index: '03', title: 'REQUIREMENT CONTRACT', sub: 'ARD / AC / 假设 / 变更' },
   evidence: { index: '04', title: 'EVIDENCE CHAIN', sub: '门禁 / eval / shadow / 签字' },
+  // TASK-114：FDE 重型管理台第一片（仅内部 Console；所有写操作需内部 token 且显式确认）
+  admin: { index: '05', title: 'ADMIN', sub: '发布 / 邀请 / 证据可见性（仅内部 Console）' },
 }
 
 function readRoute(): { view: View; id: string } {
   const raw = window.location.hash.replace(/^#\/?/, '')
   const [id, view] = raw.split('/')
   if (!id) return { view: 'list', id: '' }
-  if (view === 'ard' || view === 'evidence') return { view, id }
+  if (view === 'ard' || view === 'evidence' || view === 'admin') return { view, id }
   return { view: 'overview', id }
 }
 
@@ -157,6 +172,14 @@ function pendingGateLabels(gates: Gates | undefined): string[] {
 
 function formatTime(date: Date) {
   return date.toLocaleTimeString('zh-CN', { hour12: false })
+}
+
+/** TASK-114：把 API 错误安全地格式化为 `code: message`（不打印原始响应体）。 */
+function errorText(cause: unknown): string {
+  if (cause instanceof ApiError) {
+    return cause.code ? `${cause.code}: ${cause.message}` : cause.message
+  }
+  return cause instanceof Error ? cause.message : '操作失败'
 }
 
 function Metric({
@@ -301,6 +324,10 @@ function App() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [clock, setClock] = useState(() => new Date())
+  // TASK-114：管理操作成功后递增以重新加载详情/列表（不自动发布）
+  const [reloadSeq, setReloadSeq] = useState(0)
+  // TASK-114：记录已加载的 engagement_id；同项目刷新（reloadSeq）不切 loading，避免 AdminView 卸载丢失提示
+  const loadedIdRef = useRef('')
 
   useEffect(() => {
     const timer = window.setInterval(() => setClock(new Date()), 1000)
@@ -319,13 +346,15 @@ function App() {
 
   useEffect(() => {
     let alive = true
-    setLoading(true)
+    // 仅切换项目时显示 loading；同项目 reload 保持挂载，不丢 AdminView 状态/提示
+    if (loadedIdRef.current !== selected) setLoading(true)
     setError('')
     Promise.all([listEngagements(), selected ? getEngagement(selected) : Promise.resolve(null)])
       .then(([nextItems, nextDetail]) => {
         if (!alive) return
         setItems(nextItems)
         setDetail(nextDetail)
+        loadedIdRef.current = selected
         if (!selected && nextItems.length) {
           const first = nextItems[0].engagement_id
           setSelected(first)
@@ -333,6 +362,7 @@ function App() {
       })
       .catch((cause: unknown) => {
         if (!alive) return
+        loadedIdRef.current = selected
         setError(cause instanceof Error ? cause.message : '读取失败')
       })
       .finally(() => {
@@ -341,7 +371,7 @@ function App() {
     return () => {
       alive = false
     }
-  }, [selected])
+  }, [selected, reloadSeq])
 
   const selectedSummary = useMemo(
     () => items.find((item) => item.engagement_id === selected) ?? null,
@@ -353,6 +383,8 @@ function App() {
     setViewState(next)
     setRoute(id, next)
   }
+
+  const reload = () => setReloadSeq((n) => n + 1)
 
   const current = detail?.engagement
   const acTotal = detail?.acceptance.length ?? 0
@@ -404,10 +436,20 @@ function App() {
             <span>04</span>
             <b>证据</b>
           </button>
+          {/* TASK-114：管理页（写操作需内部 token + 显式确认；不对客户 Portal 暴露） */}
+          <button
+            className={`rail__item ${view === 'admin' ? 'is-active' : ''}`}
+            disabled={!selected}
+            onClick={() => selected && go(selected, 'admin')}
+            type="button"
+          >
+            <span>05</span>
+            <b>管理</b>
+          </button>
         </nav>
         <div className="rail__foot">
           <span className="pulse" />
-          <span>LOCAL / READ-ONLY</span>
+          <span>LOCAL / INTERNAL · TOKEN-GATED</span>
         </div>
       </aside>
 
@@ -484,14 +526,20 @@ function App() {
                   </div>
                 </div>
                 <div className="eng-head__tabs">
-                  {(['overview', 'ard', 'evidence'] as View[]).map((tab) => (
+                  {(['overview', 'ard', 'evidence', 'admin'] as View[]).map((tab) => (
                     <button
                       key={tab}
                       type="button"
                       className={view === tab ? 'is-active' : ''}
                       onClick={() => go(current.engagement_id, tab)}
                     >
-                      {tab === 'overview' ? '作战台' : tab === 'ard' ? '需求契约' : '证据链'}
+                      {tab === 'overview'
+                        ? '作战台'
+                        : tab === 'ard'
+                          ? '需求契约'
+                          : tab === 'evidence'
+                            ? '证据链'
+                            : '管理'}
                     </button>
                   ))}
                 </div>
@@ -511,6 +559,15 @@ function App() {
               )}
               {view === 'ard' && <ArdView detail={detail} />}
               {view === 'evidence' && <EvidenceView detail={detail} />}
+              {view === 'admin' && (
+                // key=engagement_id：切换项目时组件重挂 ⇒ 一次性邀请链接只在内存、自动清零
+                <AdminView
+                  key={current.engagement_id}
+                  engagementId={current.engagement_id}
+                  detail={detail}
+                  onChanged={reload}
+                />
+              )}
             </>
           )}
         </main>
@@ -914,6 +971,392 @@ function EvidenceView({ detail }: { detail: EngagementDetail }) {
           </ul>
         </Panel>
       </div>
+    </div>
+  )
+}
+
+// ================================================================ TASK-114：管理页（第一片）
+
+/** 邀请状态展示（只读派生；不改变内核状态机）。 */
+function inviteState(row: InviteMeta): string {
+  if (row.revoked_at) return '已撤销'
+  if (row.used_at) return '已使用'
+  if (row.expires_at) {
+    const expires = new Date(row.expires_at).getTime()
+    if (Number.isFinite(expires) && expires <= Date.now()) return '已过期'
+  }
+  return '未使用'
+}
+
+/**
+ * 管理（ADMIN）页：Release 预览/显式发布、客户邀请、证据可见性。
+ *
+ * 安全约定（TASK-114）：
+ * - 一次性邀请链接只存在本组件状态（内存），不写 localStorage / sessionStorage / cookie / URL / console；
+ *   刷新列表、撤销、切换项目（组件重挂）即清空；绝不自动发布、绝不自动接受邀请或自动改可见性；
+ * - 所有写操作进入后端既有 X-Console-Token 闸，错误只显示安全 code/message。
+ */
+function AdminView({
+  engagementId,
+  detail,
+  onChanged,
+}: {
+  engagementId: string
+  detail: EngagementDetail
+  onChanged: () => void
+}) {
+  const [preview, setPreview] = useState<ReleasePreview | null>(null)
+  const [previewErr, setPreviewErr] = useState('')
+  const [previewBusy, setPreviewBusy] = useState(false)
+  const [publishBusy, setPublishBusy] = useState(false)
+  const [publishMsg, setPublishMsg] = useState('')
+  const [publishErr, setPublishErr] = useState('')
+
+  const [invites, setInvites] = useState<InviteMeta[]>([])
+  const [invitesBusy, setInvitesBusy] = useState(false)
+  const [invitesErr, setInvitesErr] = useState('')
+  const [email, setEmail] = useState('')
+  const [name, setName] = useState('')
+  const [role, setRole] = useState<'client_reviewer' | 'client_approver'>('client_reviewer')
+  const [approvalRole, setApprovalRole] = useState<'' | 'business' | 'risk'>('')
+  const [ttlHours, setTtlHours] = useState('24')
+  const [issueBusy, setIssueBusy] = useState(false)
+  const [issueErr, setIssueErr] = useState('')
+  // 一次性邀请链接：只放组件内存，不持久化
+  const [issued, setIssued] = useState<InviteIssueResponse | null>(null)
+  const [revokeBusy, setRevokeBusy] = useState('')
+  const [revokeErr, setRevokeErr] = useState('')
+
+  const [evidenceBusy, setEvidenceBusy] = useState('')
+  const [evidenceErr, setEvidenceErr] = useState('')
+  const [evidenceMsg, setEvidenceMsg] = useState('')
+
+  const loadPreview = () => {
+    setPreviewBusy(true)
+    setPreviewErr('')
+    previewRelease(engagementId)
+      .then(setPreview)
+      .catch((cause: unknown) => setPreviewErr(errorText(cause)))
+      .finally(() => setPreviewBusy(false))
+  }
+
+  const loadInvites = (clearIssued = true) => {
+    setInvitesBusy(true)
+    setInvitesErr('')
+    listInvites(engagementId)
+      .then((rows) => {
+        setInvites(rows)
+        // 列表刷新后清空本地上一次一次性邀请链接（只显示一次）；签发后的自动刷新除外
+        if (clearIssued) setIssued(null)
+      })
+      .catch((cause: unknown) => setInvitesErr(errorText(cause)))
+      .finally(() => setInvitesBusy(false))
+  }
+
+  // 进入管理页只做只读加载（预览 + 邀请列表）；绝不自动发布
+  useEffect(() => {
+    loadPreview()
+    loadInvites()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [engagementId])
+
+  const blockers = preview?.publish_blockers ?? []
+
+  const onPublish = () => {
+    if (publishBusy) return
+    const ok = window.confirm(
+      '确认将当前白名单候选发布到客户 Portal？发布后将生成不可变快照并更新客户当前版本。',
+    )
+    if (!ok) return
+    setPublishBusy(true)
+    setPublishErr('')
+    setPublishMsg('')
+    publishRelease(engagementId)
+      .then((res) => {
+        setPublishMsg(`已发布：sha=${res.snapshot_sha256.slice(0, 12)}… captured_at=${res.captured_at}`)
+        onChanged()
+        loadPreview()
+      })
+      .catch((cause: unknown) => setPublishErr(errorText(cause)))
+      .finally(() => setPublishBusy(false))
+  }
+
+  const onIssue = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (issueBusy) return
+    const ttl = Number(ttlHours)
+    if (!Number.isFinite(ttl) || ttl <= 0) {
+      setIssueErr('ttl_hours 必须大于 0')
+      return
+    }
+    setIssueBusy(true)
+    setIssueErr('')
+    setIssued(null)
+    issueInvite(engagementId, {
+      email: email.trim(),
+      name: name.trim(),
+      role,
+      approval_role: role === 'client_reviewer' ? '' : approvalRole,
+      ttl_hours: ttl,
+    })
+      .then((res) => {
+        setIssued(res)
+        setEmail('')
+        setName('')
+        loadInvites(false)
+      })
+      .catch((cause: unknown) => setIssueErr(errorText(cause)))
+      .finally(() => setIssueBusy(false))
+  }
+
+  const onRevoke = (inviteId: string) => {
+    if (revokeBusy) return
+    if (!window.confirm('确认撤销该邀请？其未撤销会话也会一并撤销。')) return
+    setRevokeBusy(inviteId)
+    setRevokeErr('')
+    revokeInvite(engagementId, inviteId)
+      .then(() => loadInvites())
+      .catch((cause: unknown) => setRevokeErr(errorText(cause)))
+      .finally(() => setRevokeBusy(''))
+  }
+
+  const onSetVisibility = (evidenceId: string, visibility: 'client' | 'internal') => {
+    if (evidenceBusy) return
+    setEvidenceBusy(evidenceId)
+    setEvidenceErr('')
+    setEvidenceMsg('')
+    setEvidenceVisibility(engagementId, evidenceId, visibility)
+      .then((res) => {
+        setEvidenceMsg(
+          `证据 ${res.evidence.evidence_id} 可见性已改为 ${res.evidence.visibility}（仅候选；需到 Release 显式发布才进入客户 Portal 当前版本）`,
+        )
+        onChanged()
+        loadPreview()
+      })
+      .catch((cause: unknown) => setEvidenceErr(errorText(cause)))
+      .finally(() => setEvidenceBusy(''))
+  }
+
+  return (
+    <div className="admin-grid">
+      <Panel
+        title="RELEASE"
+        kicker="PUBLISH TO CLIENT PORTAL"
+        action={
+          <button className="ghost-btn" type="button" onClick={loadPreview} disabled={previewBusy}>
+            {previewBusy ? '读取中…' : '刷新预览'}
+          </button>
+        }
+      >
+        <p className="admin-hint">
+          预览只读：比较当前已发布版本与白名单候选；发布必须显式点击并确认。操作仅内部 Console 有权限。
+        </p>
+        {previewErr && <p className="admin-error">预览失败：{previewErr}</p>}
+        {preview && (
+          <>
+            <ul className="packet-list">
+              <li>
+                <span>当前已发布 sha</span>
+                <b>{preview.published ? preview.published.snapshot_sha256.slice(0, 12) + '…' : '（尚未发布）'}</b>
+              </li>
+              {preview.published && (
+                <>
+                  <li><span>发布时间</span><b>{preview.published.published_at || '—'}</b></li>
+                  <li><span>发布人</span><b>{preview.published.published_by || '—'}</b></li>
+                </>
+              )}
+              <li><span>候选 sha</span><b>{preview.candidate_sha256.slice(0, 12)}…</b></li>
+              <li><span>是否有变化</span><b>{preview.changed ? '是（可发布新版本）' : '否（与当前发布一致）'}</b></li>
+            </ul>
+            {blockers.length > 0 && (
+              <div className="warning">
+                发布阻塞项（需先补齐，发布将被后端拒绝）：
+                <ul className="admin-blockers">
+                  {blockers.map((item) => <li key={item}>{item}</li>)}
+                </ul>
+              </div>
+            )}
+          </>
+        )}
+        <div className="admin-actions">
+          <button
+            className="admin-btn admin-btn--primary"
+            type="button"
+            onClick={onPublish}
+            disabled={publishBusy || (preview !== null && blockers.length > 0)}
+          >
+            {publishBusy ? '发布中…' : '发布到客户 Portal'}
+          </button>
+        </div>
+        {publishMsg && <p className="admin-ok">{publishMsg}</p>}
+        {publishErr && <p className="admin-error">发布失败：{publishErr}</p>}
+      </Panel>
+
+      <Panel
+        title="INVITATIONS"
+        kicker="ONE-TIME CLIENT INVITE"
+        action={
+          <button className="ghost-btn" type="button" onClick={() => loadInvites()} disabled={invitesBusy}>
+            {invitesBusy ? '读取中…' : '刷新列表'}
+          </button>
+        }
+      >
+        <form className="admin-form" onSubmit={onIssue}>
+          <label>
+            <span>EMAIL</span>
+            <input
+              type="text"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="client@example.com"
+              autoComplete="off"
+            />
+          </label>
+          <label>
+            <span>NAME</span>
+            <input
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="客户联系人"
+              autoComplete="off"
+            />
+          </label>
+          <label>
+            <span>ROLE</span>
+            <select
+              value={role}
+              onChange={(e) => {
+                const next = e.target.value as 'client_reviewer' | 'client_approver'
+                setRole(next)
+                if (next === 'client_reviewer') setApprovalRole('')
+              }}
+            >
+              <option value="client_reviewer">client_reviewer（只评论）</option>
+              <option value="client_approver">client_approver（可批准）</option>
+            </select>
+          </label>
+          <label>
+            <span>APPROVAL_ROLE</span>
+            <select
+              value={approvalRole}
+              onChange={(e) => setApprovalRole(e.target.value as '' | 'business' | 'risk')}
+              disabled={role === 'client_reviewer'}
+            >
+              <option value="">（无）</option>
+              <option value="business">business</option>
+              <option value="risk">risk</option>
+            </select>
+          </label>
+          <label>
+            <span>TTL_HOURS</span>
+            <input
+              type="number"
+              min="1"
+              value={ttlHours}
+              onChange={(e) => setTtlHours(e.target.value)}
+            />
+          </label>
+          <button className="admin-btn admin-btn--primary" type="submit" disabled={issueBusy}>
+            {issueBusy ? '签发中…' : '签发邀请'}
+          </button>
+        </form>
+        {issueErr && <p className="admin-error">签发失败：{issueErr}</p>}
+        {issued && (
+          <div className="admin-once" role="status">
+            <strong>一次性邀请链接（仅本次显示）</strong>
+            <p className="admin-hint">
+              只显示一次，刷新/切走后不再显示，请立即发送；不要写入仓库/日志/聊天。
+              链接只在当前页面内存中，未写入 localStorage / cookie / URL。
+            </p>
+            <textarea readOnly rows={3} value={issued.invite_url} aria-label="一次性邀请链接" />
+            <small>
+              {issued.email} · {issued.role}
+              {issued.approval_role ? ` / ${issued.approval_role}` : ''} · 过期 {issued.expires_at}
+            </small>
+          </div>
+        )}
+        {revokeErr && <p className="admin-error">撤销失败：{revokeErr}</p>}
+        {invitesErr && <p className="admin-error">读取邀请失败：{invitesErr}</p>}
+        {invites.length > 0 ? (
+          <div className="admin-table">
+            {invites.map((row) => {
+              const state = inviteState(row)
+              const canRevoke = !row.revoked_at && !row.used_at
+              return (
+                <div className="admin-row" key={row.invite_id}>
+                  <div className="admin-row__main">
+                    <b>{row.email}</b>
+                    <small>
+                      {row.name} · {row.role}
+                      {row.approval_role ? ` / ${row.approval_role}` : ''} · {state} · 过期 {row.expires_at || '—'}
+                    </small>
+                    <code>{row.invite_id}</code>
+                  </div>
+                  <button
+                    className="admin-btn"
+                    type="button"
+                    disabled={!canRevoke || revokeBusy === row.invite_id}
+                    onClick={() => onRevoke(row.invite_id)}
+                  >
+                    {revokeBusy === row.invite_id ? '撤销中…' : '撤销'}
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        ) : (
+          <p className="note">还没有邀请记录。</p>
+        )}
+      </Panel>
+
+      <Panel title="EVIDENCE VISIBILITY" kicker="CANDIDATE ONLY · NOT PUBLISHED">
+        <p className="admin-hint">
+          仅修改候选，需到 Release 显式发布才会进入客户 Portal 当前版本；本操作不会自动发布。
+          失效证据不可切换（按钮禁用）。
+        </p>
+        {evidenceErr && <p className="admin-error">切换失败：{evidenceErr}</p>}
+        {evidenceMsg && <p className="admin-ok">{evidenceMsg}</p>}
+        {detail.evidence.length > 0 ? (
+          <div className="admin-table">
+            {detail.evidence.map((item) => {
+              const vis = item.visibility ?? 'internal'
+              const invalid = Boolean(item.invalidated_by)
+              const busy = evidenceBusy === item.evidence_id
+              return (
+                <div className="admin-row" key={item.evidence_id}>
+                  <div className="admin-row__main">
+                    <b>{item.kind.toUpperCase()} · {item.evidence_id}</b>
+                    <small>
+                      可见性：{vis} {invalid ? '· 已失效' : ''} · AC {item.ac_ids.join(' / ')}
+                    </small>
+                  </div>
+                  <div className="admin-row__actions">
+                    <button
+                      className={`admin-btn ${vis === 'internal' ? 'is-active' : ''}`}
+                      type="button"
+                      disabled={invalid || busy || vis === 'internal'}
+                      onClick={() => onSetVisibility(item.evidence_id, 'internal')}
+                    >
+                      设为 internal
+                    </button>
+                    <button
+                      className={`admin-btn ${vis === 'client' ? 'is-active' : ''}`}
+                      type="button"
+                      disabled={invalid || busy || vis === 'client'}
+                      onClick={() => onSetVisibility(item.evidence_id, 'client')}
+                    >
+                      设为 client
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        ) : (
+          <p className="note">还没有证据。</p>
+        )}
+      </Panel>
     </div>
   )
 }

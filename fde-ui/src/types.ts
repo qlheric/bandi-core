@@ -132,6 +132,9 @@ export interface Ard {
   status: 'draft' | 'locked' | 'superseded'
 }
 
+/** TASK-114：证据可见性（internal 仅 FDE 内部；client 进入白名单候选，需显式发布才对客户可见） */
+export type EvidenceVisibility = 'client' | 'internal'
+
 export interface Evidence {
   evidence_id: string
   engagement_id: string
@@ -141,6 +144,8 @@ export interface Evidence {
   sha256: string
   invalidated_by: string
   created_at: string
+  /** TASK-114：旧数据可能缺省（后端派生默认 internal）；只作展示与切换，不改语义 */
+  visibility?: EvidenceVisibility
 }
 
 export interface GoLivePacket {
@@ -169,4 +174,74 @@ export interface EngagementDetail {
   lifecycle: LifecycleProjection
   /** TASK-103：顶层派生门禁摘要（只读；无文件时三块 null） */
   gates: Gates
+}
+
+// ---------------------------------------------------------------- TASK-114：FDE 重型管理台 API 类型
+
+/** 当前已发布版本摘要（来自发布指针 + 已校验快照） */
+export interface PublishedRelease {
+  snapshot_sha256: string
+  captured_at: string
+  published_at: string
+  published_by: string
+}
+
+/** GET .../portal/preview 响应（只读；与 v2.portal.admin.release_preview 同形） */
+export interface ReleasePreview {
+  published: PublishedRelease | null
+  candidate_sha256: string
+  changed: boolean
+  /** 白名单候选 payload（candidate 的完整内容；UI 只读展示摘要） */
+  candidate: Record<string, unknown>
+  /** 发布阻塞项，如 emergency_post_review_overdue:<cr_id>；非空时后端 publish 会 409 拒绝 */
+  publish_blockers: string[]
+}
+
+/** POST .../portal/publish 响应（既有路由返回形状） */
+export interface PublishResponse {
+  ok: boolean
+  snapshot_sha256: string
+  captured_at: string
+}
+
+/** 邀请元数据白名单（绝无 raw token / token_hash / invite_url） */
+export interface InviteMeta {
+  invite_id: string
+  engagement_id: string
+  email: string
+  name: string
+  role: 'client_reviewer' | 'client_approver' | string
+  approval_role: '' | 'business' | 'risk' | string
+  created_at: string
+  expires_at: string
+  used_at: string
+  revoked_at: string
+  created_by: string
+}
+
+/** GET .../invites 响应 */
+export interface InvitesResponse {
+  engagement_id: string
+  invites: InviteMeta[]
+}
+
+/** POST .../invites 请求体（ttl_hours 缺省 24；approval_role 对 reviewer 必须为空） */
+export interface InviteIssueInput {
+  email: string
+  name: string
+  role: 'client_reviewer' | 'client_approver'
+  approval_role?: '' | 'business' | 'risk'
+  ttl_hours?: number
+  created_by?: string
+  portal_base_url?: string
+}
+
+/** POST .../invites 响应：metadata + 一次性 invite_url（含 raw token；只许放组件内存） */
+export interface InviteIssueResponse extends InviteMeta {
+  invite_url: string
+}
+
+/** POST .../evidence/{evidence_id}/visibility 响应 */
+export interface UpdateEvidenceResponse {
+  evidence: Evidence
 }

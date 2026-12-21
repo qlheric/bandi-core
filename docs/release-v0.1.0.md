@@ -6,6 +6,8 @@
 
 > **tag 后 v0.1.x 增补（2026-12-22，TASK-113）**：补掉两个可选小闭环——Portal Go-Live OTP 前端入口（按 `smtp_ready` 驱动：发码 → 手输 6 位码 → 批准，未配置 fail-closed）与内部 Console SSE 实时流改 fetch + `X-Console-Token` 请求头（未认证/401 取消仍 15 秒轮询兜底）。不改后端接口/OTP 规则/安全契约，详见 `docs/fde-portal-runbook.md` §1.1 / §5.1 与 `.handoff/outbox/RESULT-113.md`。
 
+> **tag 后 v0.1.x 增补（2026-12-22，TASK-114）**：FDE 重型管理台第一片——内部工作台 `/fde/` 新增「管理」页（Release 只读预览 + 显式确认发布、客户邀请签发/列表/撤销且一次性链接仅在组件内存显示一次、证据可见性 client/internal 切换且不自动发布），后端仅加内部 Console 路由（复用既有 `v2.portal.admin` 内核与 `X-Console-Token` 鉴权；portal-only 仍 404）。不含 CR 管理 UI（待 TASK-115）。详见 `docs/fde-portal-runbook.md` §3.3–3.4 与 `.handoff/outbox/RESULT-114.md`。
+
 ---
 
 ## 1. 这一版包含什么（已完成能力摘要）
@@ -15,7 +17,7 @@
 | 引擎 T0–T10 | `dispatch` ⇄ `run` 翻译层、真 HTTP、headless 事件链、审批 ask-card、治理（三态开关 / 墙钟 / 死人开关 / usage）、八步交付门禁、两级验收、可装配包 | 见 `README.md`、`docs/delivery-gate.md` |
 | 飞书触达 | 真连接、接单卡、结果卡、文件附件、失败状态回写；真实单已跑通；运行账按大小轮转 | `v2/touch/`、`docs/feishu-touch.md` |
 | 本地控制台 | `127.0.0.1:18086` 只读业务台与内部 API；FDE 工作台 `/fde/` | `scripts/console.py` |
-| FDE 交付门禁 | FDE API 派生 gates / `next_action`；CR 评估、标准 CR 版本化预授权目录、紧急变更 FDE Lead 首签与 24h 复盘阻塞、readiness | `docs/fde-gates-api.md`、`docs/fde-portal-runbook.md` §3.1–3.2 |
+| FDE 交付门禁 | FDE API 派生 gates / `next_action`；CR 评估、标准 CR 版本化预授权目录、紧急变更 FDE Lead 首签与 24h 复盘阻塞、readiness；FDE 重型管理台第一片（v0.1.x 增补，TASK-114） | `docs/fde-gates-api.md`、`docs/fde-portal-runbook.md` §3.1–3.4 |
 | 事件账内核 | 追加式事件账 + 哈希链 + 只读投影（签认 / 证据记录与失效 / 决策 / 交付物签认 / 采用观测 / 交接演练） | `v2/fde/events.py`、`docs/fde-event-ledger-kernel.md`（**内核，未接 Portal 写入**） |
 | Template Catalog | 模板三级治理与「知识 → 组件 → 产品」回流契约内核 | `v2/fde/template_catalog.py`、`docs/fde-template-catalog-contract.md`（**仅契约**） |
 | 索引顾问与回放 | 自包含合成实验（`synthetic_only`）→ L3 脱敏回放入场包校验 / 导入（`l3_acceptance=false`）→ 本地模拟 PostgreSQL 18.1 + 真实 `EXPLAIN` 的 synthetic 基准（`source=synthetic`） | `docs/fde-index-advisor-experiment.md`、`docs/fde-l3-replay-intake.md`、`docs/fde-simulated-postgres-replay.md`、`scripts/fde_sim_pg.py` |
@@ -36,6 +38,8 @@
 | 全仓（TASK-110 后脑侧运行） | `3672 passed, 4 skipped, 0 failed`（2 条既有 warning，耗时 11:48） | `.handoff/outbox/STAGE7-20261219.md` |
 | 封版基线收集（2026-12-21） | `tests --collect-only -q`：**3754 tests collected** | 本单基线命令 |
 | v0.1.0 最终全仓（2026-12-21，tag 前脑侧亲跑） | **`3750 passed, 4 skipped, 0 failed`**（2 条既有 warning，耗时 11:44） | 本文件 + tag 验证记录 |
+| TASK-113（v0.1.x 增补） | 见 `.handoff/outbox/RESULT-113.md` | `.handoff/outbox/RESULT-113.md` |
+| TASK-114（v0.1.x 增补：FDE 重型管理台第一片） | 见 `.handoff/outbox/RESULT-114.md`（含 §3 判据真实输出与真实 Chrome E2E） | `.handoff/outbox/RESULT-114.md` |
 
 > 口径说明：定向测试与全仓数字均来自对应 TASK 的真实运行记录；模拟 PostgreSQL 的 `metrics` 只是合成 workload 在合成数据上的规则一致性结果，**不是生产效果、不是真实 L3、不是独立 DBA 结论**。
 
@@ -49,9 +53,9 @@
 4. **事件账未接 Portal 写入；客户 Portal 生命周期仍为旧映射。** `v2/fde/events.py` 是独立内核，尚未接入 Portal 写入与快照；客户四步 / 内部五段仍由旧 `stage` 映射（`source=legacy_stage_mapping`），尚未改为由签认事件账推导（D-002 / D-039 技术债）。
 5. **旧数据未迁移。** 存量 engagement 不自动迁移旧快照（首次需 `release preview` → 显式 `release publish`，旧批准变为 `outdated`）；事件账也不迁移旧数据。
 6. **SSE 在内部读认证下退化轮询 —— v0.1.x 已补（TASK-113）。** 内部 Console 默认 `require_read_auth=True` 时，原先浏览器 `EventSource` 不能带 `X-Console-Token` 导致 `/api/events` 401；现改为 `fetch` 流并带该请求头，实时推送可用；未登录 / 401 取消 / 断流仍回退前端 15 秒轮询兜底。后端路由与读鉴权未改。
-7. **FDE 重型管理台未做。** 目前只有内部工作台的轻量 FDE 门禁 / 工作台视图与 `scripts/fde_portal_admin.py` 最小 CLI，没有完整的重型管理台。
+7. **FDE 重型管理台仅第一片（v0.1.x 增补，TASK-114）。** 内部工作台 `/fde/`「管理」页已提供 Release 预览/显式发布、客户邀请签发（一次性链接仅组件内存显示一次）/列表/撤销、证据可见性 client/internal 切换（不自动发布）；**Change Request 评估 / 紧急 CR 首签 / 复盘登记 UI 未做（待 TASK-115）**，仍用 `scripts/fde_portal_admin.py cr ...` 最小 CLI。
 8. **真实部署前必须复核安全配置。** 需重设 / 轮换本地生成的 SMTP 密码（当前凭据只在本机 gitignored 密钥文件；本机 helper `var\secrets\start_console_with_aliyun.ps1` 仅本机存在、不提交）；确认 ClamAV 病毒库已更新（`freshclam`），并明确决定是否启用上传扫描器以及是否使用 EICAR / 自定义签名测试（当前真实 smoke 用临时自定义 `.ndb` 合成签名，非 EICAR；真实 `clamscan` 每次约 17–18s）。未配置时 SMTP 与上传扫描均按 fail-closed 处理，不要绕过或手工放宽。
-9. **其他已知限制。** 本地 Agent 的 token / 成本预算无法从 CLI 读取（M1 + Claude CLI 硬预算；Codex / Cursor 无 usage）；Portal 前端 Go-Live OTP 入口已于 v0.1.x 接入（TASK-113：`smtp_ready=true` 时发码 / 手输 6 位码 / 批准，未配置 fail-closed），FDE 工作台仍为轻量实现。
+9. **其他已知限制。** 本地 Agent 的 token / 成本预算无法从 CLI 读取（M1 + Claude CLI 硬预算；Codex / Cursor 无 usage）；Portal 前端 Go-Live OTP 入口已于 v0.1.x 接入（TASK-113：`smtp_ready=true` 时发码 / 手输 6 位码 / 批准，未配置 fail-closed），FDE 工作台管理页为第一片（TASK-114）。
 
 ---
 
@@ -62,7 +66,8 @@
 - **事件账接 Portal 写入 / 快照**：把签认事件账接入 Portal 写入路径与快照，替换客户生命周期的 `legacy_stage_mapping`，并补旧数据迁移方案。
 - **真实部署前安全配置复核**：SMTP 密码轮换、ClamAV 更新与 EICAR / 扫描器启用决策、密钥管理从本机 gitignored 文件迁移到部署环境受控密钥管理。
 - 已完成（v0.1.x 增补，TASK-113）：SSE 认证方式（fetch + `X-Console-Token`）与 Portal 前端 Go-Live OTP 入口。
-- 可选：补齐 FDE 重型管理台。
+- 已完成（v0.1.x 增补，TASK-114）：FDE 重型管理台第一片（release 预览/发布、客户邀请、证据可见性）。
+- 下一步（待 TASK-115）：FDE 重型管理台第二片——Change Request 评估 / 紧急 CR 首签 / 复盘登记 UI。
 
 ---
 

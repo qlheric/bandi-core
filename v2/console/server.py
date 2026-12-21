@@ -191,6 +191,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -227,6 +228,8 @@ from v2.knowledge import superbrain as superbrain_mod
 from v2.portal import http_api as portal_http_mod  # TASK-067：客户门户独立命名空间
 from v2.portal import snapshots as portal_snapshots_mod  # TASK-071：FDE 显式发布客户版本
 from v2.portal import change_requests as portal_cr_mod  # TASK-077：内部 FDE 评估 / 紧急 Lead 首签
+from v2.portal import admin as portal_admin_mod  # TASK-114：FDE 重型管理台内核封装（预览/邀请/可见性）
+from v2.portal import models as portal_models_mod  # TASK-114：PortalError 安全错误码
 from v2.console import agent_contract as orchestrator_contract
 from v2.console import model_catalog as model_catalog_mod
 from v2.console import orchestrator as orchestrator_mod
@@ -251,6 +254,30 @@ _WRITE_LOG_MODULE = importlib.import_module("v2.console.audit")
 #: 仓根（本文件在 `<仓根>/v2/console/` 下 ⇒ 上两级）。
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FDE_UI_DIST = REPO_ROOT / "fde-ui" / "dist"
+
+#: TASK-114：FDE 重型管理台 —— 邀请链接默认 Portal 基址（只拼 URL 字符串，不发请求）。
+FDE_DEFAULT_PORTAL_BASE_URL = "http://127.0.0.1:18087"
+
+
+def _fde_clean_portal_base_url(raw: str) -> str | None:
+    """校验并规范化 portal_base_url：只接受 http/https、无凭据、无 query/fragment；非法返回 None。
+
+    TASK-114：仅用于拼邀请链接字符串，绝不向该地址发任何请求。
+    """
+    text = str(raw or "").strip()
+    if not text or len(text) > 500 or any(ch.isspace() for ch in text):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    return text.rstrip("/")
 
 #: 页面文件（单文件，内联 CSS/JS）。
 INDEX_HTML = Path(__file__).resolve().parent / "index.html"
@@ -1719,6 +1746,27 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                                           urllib.parse.unquote(parts[5]), parts[6], body)
                 return
 
+            # TASK-114：FDE 重型管理台写入口（仅内部 token；portal-only 已在上面 404）
+            # POST /api/fde/engagements/{eid}/invites
+            if (len(parts) == 5 and parts[1:3] == ["fde", "engagements"]
+                    and parts[4] == "invites" and method == "POST"):
+                self._serve_fde_invite_issue(urllib.parse.unquote(parts[3]), body)
+                return
+
+            # POST /api/fde/engagements/{eid}/invites/{invite_id}/revoke
+            if (len(parts) == 7 and parts[1:3] == ["fde", "engagements"]
+                    and parts[4] == "invites" and parts[6] == "revoke" and method == "POST"):
+                self._serve_fde_invite_revoke(urllib.parse.unquote(parts[3]),
+                                              urllib.parse.unquote(parts[5]), body)
+                return
+
+            # POST /api/fde/engagements/{eid}/evidence/{evidence_id}/visibility
+            if (len(parts) == 7 and parts[1:3] == ["fde", "engagements"]
+                    and parts[4] == "evidence" and parts[6] == "visibility" and method == "POST"):
+                self._serve_fde_evidence_visibility(urllib.parse.unquote(parts[3]),
+                                                    urllib.parse.unquote(parts[5]), body)
+                return
+
             if parts[1:] == ["approvals"] and method == "POST":
                 self._send_coded_error(501, "not_implemented", "还没有这个写接口。")
                 return
@@ -1985,6 +2033,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         if len(parts) == 3 and parts[:2] == ["fde", "engagements"]:
             self._serve_fde_engagement(urllib.parse.unquote(parts[2]))
+            return
+        # TASK-114：FDE 重型管理台只读入口（内部读 token 闸已在上面统一校验；portal-only 已 404）
+        if (len(parts) == 5 and parts[:2] == ["fde", "engagements"]
+                and parts[3:] == ["portal", "preview"]):
+            self._serve_fde_portal_preview(urllib.parse.unquote(parts[2]))
+            return
+        if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "invites":
+            self._serve_fde_invites_list(urllib.parse.unquote(parts[2]))
             return
         if parts == ["agents"]:
             self._serve_agents()
@@ -2618,6 +2674,305 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                                after={"engagement_id": cr.engagement_id, "cr_id": cr.cr_id,
                                       "status": cr.status, "risk_tier": cr.risk_tier})
         self._send_json(200, {"change_request": cr.as_dict()})
+
+    # ── TASK-114：FDE 重型管理台（release 预览 / 邀请 / 证据可见性）────────────
+
+    #: TASK-114：FDE 管理台内核错误码 → HTTP 状态（未列出的按 400，不泄原始 message）。
+    _FDE_ADMIN_HTTP_STATUS: dict[str, int] = {
+        "not_found": 404,
+        "engagement_missing": 404,
+        "invalid": 400,
+        "role_invalid": 400,
+        "approval_role_invalid": 400,
+        "corrupt": 409,
+        "used": 409,
+        "revoked": 409,
+        "expired": 409,
+    }
+
+    def _serve_fde_portal_preview(self, engagement_id: str) -> None:
+        """`GET /api/fde/engagements/{eid}/portal/preview` —— 发布预览（只读，TASK-114）。
+
+        已过内部读 token 闸（portal-only 已 404）。调用 `v2.portal.admin.release_preview`，
+        不写指针/快照/outbox；返回其 JSON（published / candidate_sha256 / changed / candidate /
+        publish_blockers）。engagement 不存在 → 404 not_found；快照或指针损坏 → 409。
+        """
+        try:
+            result = portal_admin_mod.release_preview(Path(self.app.data_dir), engagement_id)
+        except portal_snapshots_mod.SnapshotError as exc:
+            code = str(exc.code or "error")
+            if code in ("engagement_missing", "not_found"):
+                self._send_coded_error(404, "not_found", "没有这个 Engagement")
+            elif code == "corrupt":
+                self._send_coded_error(409, "snapshot_corrupt", "已封存快照或发布指针损坏")
+            else:
+                self._send_coded_error(500, "preview_error", "发布预览失败")
+            return
+        except (ValueError, TypeError):
+            self._send_coded_error(404, "not_found", "没有这个 Engagement")
+            return
+        except OSError:
+            self._send_coded_error(500, "io_error", "读取失败")
+            return
+        self._send_json(200, result)
+
+    def _serve_fde_invites_list(self, engagement_id: str) -> None:
+        """`GET /api/fde/engagements/{eid}/invites` —— 邀请列表（只读，仅 metadata，TASK-114）。
+
+        永不返回 raw token / token_hash / invite_url；engagement 不存在 → 404 not_found。
+        """
+        try:
+            rows = portal_admin_mod.list_invites(Path(self.app.data_dir), engagement_id)
+        except portal_snapshots_mod.SnapshotError:
+            self._send_coded_error(404, "not_found", "没有这个 Engagement")
+            return
+        except (ValueError, TypeError):
+            self._send_coded_error(404, "not_found", "没有这个 Engagement")
+            return
+        except OSError:
+            self._send_coded_error(500, "io_error", "读取失败")
+            return
+        self._send_json(200, {"engagement_id": engagement_id, "invites": rows})
+
+    def _serve_fde_invite_issue(self, engagement_id: str, body: Mapping[str, Any]) -> None:
+        """`POST /api/fde/engagements/{eid}/invites` —— 签发客户邀请（TASK-114，已过内部 token 闸）。
+
+        body：`email`（必填非空字符串）、`name`（必填非空字符串）、`role`
+        ∈ client_reviewer|client_approver、`approval_role` ∈ ""|business|risk、
+        `ttl_hours`（可选数值，默认 24，>0 由内核校验）、`created_by`（可选，默认 fde@local）、
+        `portal_base_url`（可选，默认 http://127.0.0.1:18087；仅拼 URL 字符串不发请求，
+        只接受 http/https 且无凭据/query/fragment）。
+        成功 200：`invite_meta(invite)` + `invite_url`（`<base>/portal/?token=<urlencoded>`，仅此一次）。
+        **raw token 绝不进写流水 / 日志 / 错误体 / 审计**；写流水只记 invite_id / role 等元数据。
+        """
+        action = "fde.invite.issue"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(action, actor="console-token",
+                                    target={"engagement_id": engagement_id[:120]},
+                                    result=_WRITE_LOG_MODULE.RESULT_STARTED)
+        started = time.monotonic()
+
+        def fail(status: int, code: str, message: str) -> None:
+            self._finish_write_log(write_log, entry_id, action, started, "error", code)
+            self._send_coded_error(status, code, message)
+
+        data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+        email_raw = data.get("email")
+        name_raw = data.get("name")
+        role_raw = data.get("role")
+        approval_raw = data.get("approval_role", "")
+        if approval_raw is None:
+            approval_raw = ""
+        ttl_raw = data.get("ttl_hours", 24)
+        if ttl_raw is None:
+            ttl_raw = 24
+        created_by_raw = data.get("created_by", "fde@local")
+        if created_by_raw is None:
+            created_by_raw = "fde@local"
+        base_raw = data.get("portal_base_url", FDE_DEFAULT_PORTAL_BASE_URL)
+        if base_raw is None:
+            base_raw = FDE_DEFAULT_PORTAL_BASE_URL
+
+        if not isinstance(email_raw, str) or not email_raw.strip() or len(email_raw) > 320:
+            fail(400, "invalid", "email 必填且必须是字符串")
+            return
+        if not isinstance(name_raw, str) or not name_raw.strip() or len(name_raw) > 200:
+            fail(400, "invalid", "name 必填且必须是字符串")
+            return
+        if not isinstance(role_raw, str) or role_raw not in ("client_reviewer", "client_approver"):
+            fail(400, "role_invalid", "role 必须是 client_reviewer 或 client_approver")
+            return
+        if not isinstance(approval_raw, str) or len(approval_raw) > 40:
+            fail(400, "invalid", "approval_role 必须是字符串")
+            return
+        if isinstance(ttl_raw, bool) or not isinstance(ttl_raw, (int, float)):
+            fail(400, "invalid", "ttl_hours 必须是数值")
+            return
+        ttl = float(ttl_raw)
+        if not math.isfinite(ttl) or ttl <= 0:
+            fail(400, "invalid", "ttl_hours 必须大于 0")
+            return
+        if not isinstance(created_by_raw, str) or len(created_by_raw) > 200:
+            fail(400, "invalid", "created_by 必须是字符串")
+            return
+        if not isinstance(base_raw, str):
+            fail(400, "invalid", "portal_base_url 必须是字符串")
+            return
+        base_url = _fde_clean_portal_base_url(base_raw)
+        if base_url is None:
+            fail(400, "invalid", "portal_base_url 必须是 http/https 地址且不含凭据/query")
+            return
+        created_by = created_by_raw.strip() or "fde@local"
+
+        try:
+            issued = portal_admin_mod.issue_client_invite(
+                Path(self.app.data_dir), engagement_id=engagement_id,
+                email=email_raw.strip(), name=name_raw.strip(), role=role_raw,
+                created_by=created_by, approval_role=approval_raw.strip(), ttl_hours=ttl,
+            )
+        except portal_models_mod.PortalError as exc:
+            code = str(exc.code or "invalid")
+            status = self._FDE_ADMIN_HTTP_STATUS.get(code, 400)
+            message = str(exc) if status < 500 else "签发失败"
+            fail(status, code, message)
+            return
+        except OSError:
+            fail(500, "io_error", "写入失败")
+            return
+        except Exception as exc:   # noqa: BLE001 - 先闭环流水，再交外层兜底回 500 JSON
+            self._finish_write_log(write_log, entry_id, action, started, "error",
+                                   type(exc).__name__)
+            raise
+        meta = portal_admin_mod.invite_meta(issued.invite)
+        # raw token 只出现在本次响应 invite_url 中（urlencode 编码）；绝不进流水/日志/错误
+        invite_url = f"{base_url}/portal/?{urllib.parse.urlencode({'token': issued.token})}"
+        self._finish_write_log(write_log, entry_id, action, started,
+                               _WRITE_LOG_MODULE.RESULT_OK, None,
+                               after={"engagement_id": engagement_id[:120],
+                                      "invite_id": str(meta.get("invite_id") or ""),
+                                      "role": str(meta.get("role") or "")})
+        self._send_json(200, {**meta, "invite_url": invite_url})
+
+    def _serve_fde_invite_revoke(self, engagement_id: str, invite_id: str,
+                                 body: Mapping[str, Any]) -> None:
+        """`POST /api/fde/engagements/{eid}/invites/{invite_id}/revoke` —— 撤销邀请（TASK-114）。
+
+        body 可空对象：`{actor_email?, reason?}`（非字符串 400 invalid）；invite 不属于该 engagement
+        或不存在 → 404 not_found；成功 200 返回 `invite_meta`（无 token/hash）。写流水只记元数据。
+        """
+        action = "fde.invite.revoke"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(action, actor="console-token",
+                                    target={"engagement_id": engagement_id[:120],
+                                            "invite_id": invite_id[:120]},
+                                    result=_WRITE_LOG_MODULE.RESULT_STARTED)
+        started = time.monotonic()
+
+        def fail(status: int, code: str, message: str) -> None:
+            self._finish_write_log(write_log, entry_id, action, started, "error", code)
+            self._send_coded_error(status, code, message)
+
+        data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+        actor_raw = data.get("actor_email", "fde@local")
+        if actor_raw is None:
+            actor_raw = "fde@local"
+        reason_raw = data.get("reason", "")
+        if reason_raw is None:
+            reason_raw = ""
+        if not isinstance(actor_raw, str) or len(actor_raw) > 200:
+            fail(400, "invalid", "actor_email 必须是字符串")
+            return
+        if not isinstance(reason_raw, str) or len(reason_raw) > 500:
+            fail(400, "invalid", "reason 必须是字符串")
+            return
+        actor_email = actor_raw.strip() or "fde@local"
+        try:
+            rows = portal_admin_mod.list_invites(Path(self.app.data_dir), engagement_id)
+        except (portal_snapshots_mod.SnapshotError, ValueError, TypeError):
+            fail(404, "not_found", "没有这个 Engagement")
+            return
+        except OSError:
+            fail(500, "io_error", "读取失败")
+            return
+        if not any(str(row.get("invite_id") or "") == invite_id for row in rows):
+            fail(404, "not_found", "没有这个邀请")
+            return
+        try:
+            invite = portal_admin_mod.revoke_client_invite(
+                Path(self.app.data_dir), invite_id,
+                actor_email=actor_email, reason=reason_raw.strip(),
+            )
+        except portal_models_mod.PortalError as exc:
+            code = str(exc.code or "invalid")
+            status = self._FDE_ADMIN_HTTP_STATUS.get(code, 400)
+            message = str(exc) if status < 500 else "撤销失败"
+            fail(status, code, message)
+            return
+        except OSError:
+            fail(500, "io_error", "写入失败")
+            return
+        except Exception as exc:   # noqa: BLE001 - 先闭环流水，再交外层兜底
+            self._finish_write_log(write_log, entry_id, action, started, "error",
+                                   type(exc).__name__)
+            raise
+        meta = portal_admin_mod.invite_meta(invite)
+        self._finish_write_log(write_log, entry_id, action, started,
+                               _WRITE_LOG_MODULE.RESULT_OK, None,
+                               after={"engagement_id": engagement_id[:120],
+                                      "invite_id": str(meta.get("invite_id") or ""),
+                                      "revoked": bool(meta.get("revoked_at"))})
+        self._send_json(200, meta)
+
+    def _serve_fde_evidence_visibility(self, engagement_id: str, evidence_id: str,
+                                       body: Mapping[str, Any]) -> None:
+        """`POST /api/fde/engagements/{eid}/evidence/{evidence_id}/visibility`（TASK-114）。
+
+        body：`{visibility: "client"|"internal", actor_email?}`；成功 200 `{"evidence": ev.as_dict()}`。
+        只改候选可见性，**不自动发布**（需显式 release publish 才进客户 Portal）。
+        坏值 / 不存在 → 400/404（不 traceback、不回显原始异常消息）；写流水 `fde.evidence.visibility`。
+        """
+        action = "fde.evidence.visibility"
+        write_log = self.app.get_write_log()
+        entry_id = write_log.append(action, actor="console-token",
+                                    target={"engagement_id": engagement_id[:120],
+                                            "evidence_id": evidence_id[:120]},
+                                    result=_WRITE_LOG_MODULE.RESULT_STARTED)
+        started = time.monotonic()
+
+        def fail(status: int, code: str, message: str) -> None:
+            self._finish_write_log(write_log, entry_id, action, started, "error", code)
+            self._send_coded_error(status, code, message)
+
+        data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+        visibility = data.get("visibility")
+        actor_raw = data.get("actor_email", "fde@local")
+        if actor_raw is None:
+            actor_raw = "fde@local"
+        if not isinstance(visibility, str) or visibility not in ("client", "internal"):
+            fail(400, "invalid", "visibility 必须是 client 或 internal")
+            return
+        if (not evidence_id.strip() or len(evidence_id) > 200
+                or any(bad in evidence_id for bad in ("/", "\\", ".."))):
+            fail(400, "invalid", "evidence_id 非法")
+            return
+        if not isinstance(actor_raw, str) or len(actor_raw) > 200:
+            fail(400, "invalid", "actor_email 必须是字符串")
+            return
+        actor_email = actor_raw.strip() or "fde@local"
+        try:
+            detail = fde_api_mod.engagement_detail(Path(self.app.data_dir), engagement_id)
+        except (KeyError, ValueError, TypeError):
+            fail(404, "not_found", "没有这个 Engagement")
+            return
+        except OSError:
+            fail(500, "io_error", "读取失败")
+            return
+        known_ids = {str(row.get("evidence_id") or "") for row in (detail.get("evidence") or [])}
+        if evidence_id not in known_ids:
+            fail(404, "not_found", "没有这个证据")
+            return
+        try:
+            evidence = portal_admin_mod.set_evidence_visibility(
+                Path(self.app.data_dir), engagement_id=engagement_id,
+                evidence_id=evidence_id, visibility=visibility, actor_email=actor_email,
+            )
+        except ValueError:
+            fail(400, "invalid", "可见性修改失败：参数非法或证据不存在")
+            return
+        except OSError:
+            fail(500, "io_error", "写入失败")
+            return
+        except Exception as exc:   # noqa: BLE001 - 先闭环流水，再交外层兜底
+            self._finish_write_log(write_log, entry_id, action, started, "error",
+                                   type(exc).__name__)
+            raise
+        payload = evidence.as_dict()
+        self._finish_write_log(write_log, entry_id, action, started,
+                               _WRITE_LOG_MODULE.RESULT_OK, None,
+                               after={"engagement_id": engagement_id[:120],
+                                      "evidence_id": evidence_id[:120],
+                                      "visibility": payload.get("visibility", "")})
+        self._send_json(200, {"evidence": payload})
 
     def _serve_agents(self) -> None:
         """`GET /api/agents` —— AgentCard 注册表（只读）。"""

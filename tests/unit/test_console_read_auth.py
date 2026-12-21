@@ -180,6 +180,8 @@ PROTECTED_GETS = (
     "/api/artifacts",
     "/api/agents",
     "/api/audit",
+    "/api/fde/engagements/e1/portal/preview",
+    "/api/fde/engagements/e1/invites",
 )
 
 
