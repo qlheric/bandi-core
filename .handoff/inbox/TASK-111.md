@@ -6,11 +6,11 @@
 | 日期 | 2026-12-21 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-21 脑验收：新测 78 passed；真实 PostgreSQL 18.1 6 表 1,250,012 行、8 EXPLAIN、10 case 评估 tp=3 fp=0 fn=0、negative 7/7；旧回归 408 passed） |
 | **_Boundary:**（只许动） | `scripts/fde_sim_pg.py`（新增）、`tests/unit/test_fde_sim_pg.py`（新增）、`docs/fde-simulated-postgres-replay.md`（新增）、`.handoff/outbox/RESULT-111.md`；运行产物仅允许写入 gitignored 的 `var/fde-sim-pg/**`、`var/fde-sim/**`（并在回执申报） |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe`、本机 PostgreSQL 18.1 二进制（优先 `C:\Users\38628\.pg0\installation\18.1.0\bin`，可用 `--pg-bin` 覆盖）、本地 loopback 55433 端口；允许临时脚本放仓外并自删；不得 commit/push、不得联网、不得改 settings、不得调其它 agent、不得启动/停止现有 `.pg0`/`AA-Postgres` 服务 |
 | **_Depends:_**（依赖） | 当前 HEAD `31e8653`；TASK-090/092/096/108 已验收；用户明确开发阶段不用真实业务库，要建立模拟业务库 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | d8d0a51 |
 
 ## 1. 目标
 
