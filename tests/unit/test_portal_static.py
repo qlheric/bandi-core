@@ -301,7 +301,7 @@ def test_frontend_four_pages_present() -> None:
 
 def test_frontend_submits_snapshot_sha() -> None:
     """TASK-069 §3.1-7：decideAc / requestGoLiveOtp / decideGoLive 的请求体都带 snapshot_sha256；
-    App 把 EngagementView 顶层 snapshot_sha256 传给 decideAc；Go-Live 按钮仍禁用。
+    App 把 EngagementView 顶层 snapshot_sha256 传给 decideAc；TASK-113 起 Go-Live OTP 入口由 view.smtp_ready 驱动（静态细节见 test_portal_otp_ui.py）。
     修复前：decideAc 只发 ac_id/decision/comment，也没有 /otp/go-live、/approvals/go-live 客户端 → 红。"""
     src = _sources()
     api = _strip_comments(src["api.ts"])
@@ -325,8 +325,10 @@ def test_frontend_submits_snapshot_sha() -> None:
     assert re.search(r"api\.decideAc\(acId, snapshotSha,", app)
     assert not re.search(r"api\.decide\w*\([^)]*go_live\.snapshot_sha256", app)
     assert not re.search(r"api\.decide\w*\([^)]*gl\.snapshot_sha256", app)
-    # 本单不启用在线 Go-Live
-    assert "const OTP_CHANNEL_READY = false" in app
+    # TASK-113：不再有 OTP_CHANNEL_READY=false 硬编码开关；改由后端 view.smtp_ready 驱动
+    # （smtp_ready=false 时界面 fail-closed 提示“OTP 通道未配置”，见 test_portal_otp_ui.py）
+    assert "OTP_CHANNEL_READY" not in app
+    assert "view.smtp_ready" in app
 
 
 def test_frontend_logout_clears_csrf_only_after_server_confirms() -> None:

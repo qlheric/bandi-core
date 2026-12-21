@@ -13,6 +13,8 @@ import { $, esc, shortTime, num, bytes, badge, drawerSkeleton, kv, fmtAuditPaylo
    * **不假装** —— 空数据要显示具体原因，不留空白框；
    * **每 15 秒**只刷**当前页签**的数据（不是全刷 ⇒ 不打爆本机）；
    * **token 不进 URL、不进日志、不进 localStorage 以外的地方**。
+   * TASK-113：SSE `/api/events` 改用 fetch 流并带 `X-Console-Token` 请求头
+     （EventSource 不能带自定义头）；401 只弹一次 token 框，取消/失败回退 15s 轮询。
    ══════════════════════════════════════════════════════════════ */
 
 /** 当前页签。 */
@@ -53,8 +55,17 @@ let currentTab = "cockpit";
 let autoTimer = null;
 /** 自动刷新开着没有。 */
 let autoOn = true;
+/** 当前 SSE 连接句柄（{ controller }；null = 未连接）。TASK-113：fetch 流句柄。 */
 let liveSource = null;
 let liveRefreshAt = 0;
+/** TASK-113：是否正在建立 SSE 连接（防重入）。 */
+let liveConnecting = false;
+/** TASK-113：401 后是否已弹过 token 框并重试过（防无限弹框）。 */
+let liveTokenRetried = false;
+/** TASK-113：SSE 复连定时器。 */
+let liveRetryTimer = null;
+/** TASK-113：页面卸载 / 主动 stop 后不再复连。 */
+let liveStopped = false;
 /** 产物中心当前筛选（all / daily / brief / report / handoff）。 */
 let artifactKind = "all";
 /** 产物中心当前选中的路径（空 = 没选）。 */
@@ -1738,31 +1749,200 @@ async function refreshCurrent() {
   if (currentTab === "schedules") { await loadSchedules(); await loadWriteLog(); return; }
 }
 
-function startLiveStream() {
-  if (!window.EventSource || liveSource) { return; }
-  try {
-    liveSource = new EventSource("/api/events");
-    liveSource.addEventListener("open", function () {
-      const btn = $("btn-auto");
-      if (btn && autoOn) { btn.textContent = "实时"; btn.title = "SSE 已连接"; }
-    });
-    liveSource.addEventListener("state", function () {
-      if (!autoOn || document.hidden) { return; }
-      const now = Date.now();
-      if (now - liveRefreshAt < 400) { return; }
-      liveRefreshAt = now;
-      refreshCurrent();
-    });
-    liveSource.onerror = function () {
-      try { liveSource.close(); } catch (err) { void err; }
-      liveSource = null;
-      if (autoOn) { $("btn-auto").textContent = "自动 15s"; }
-      setTimeout(startLiveStream, 10000);
-    };
-  } catch (err) {
-    liveSource = null;
-    setTimeout(startLiveStream, 10000);
+/* ── SSE 实时流（TASK-113：fetch 流 + X-Console-Token 请求头）────────────── */
+
+/**
+ * SSE 文本块解析器（**纯函数、无 DOM 依赖**，便于静态/Node 校验）。
+ *  - 兼容 LF / CRLF / 跨 chunk 的半行（chunk 边界恰为 "\r" 时等下一块再判定是否 CRLF）；
+ *  - `:` 开头为注释（`: ping` 心跳）忽略；空行分帧；`event:` / 多行 `data:` 以 "\n" 拼接；
+ *  - 每帧完成时回调 onEvent(eventName, dataText)。
+ */
+function createSseParser(onEvent) {
+  let buf = "";
+  let eventName = "";
+  let dataLines = [];
+
+  function dispatch() {
+    if (dataLines.length || eventName) {
+      onEvent(eventName || "message", dataLines.join("\n"));
+    }
+    eventName = "";
+    dataLines = [];
   }
+
+  function handleLine(line) {
+    if (line === "") { dispatch(); return; }
+    if (line.charAt(0) === ":") { return; }
+    const idx = line.indexOf(":");
+    const field = idx < 0 ? line : line.slice(0, idx);
+    let value = idx < 0 ? "" : line.slice(idx + 1);
+    if (value.charAt(0) === " ") { value = value.slice(1); }
+    if (field === "event") { eventName = value; }
+    else if (field === "data") { dataLines.push(value); }
+  }
+
+  function push(chunk) {
+    buf += String(chunk == null ? "" : chunk);
+    while (buf.length) {
+      let i = -1;
+      for (let k = 0; k < buf.length; k++) {
+        const ch = buf.charAt(k);
+        if (ch === "\n" || ch === "\r") { i = k; break; }
+      }
+      if (i < 0) { return; }
+      if (buf.charAt(i) === "\r" && i === buf.length - 1) { return; }
+      const step = (buf.charAt(i) === "\r" && buf.charAt(i + 1) === "\n") ? 2 : 1;
+      const line = buf.slice(0, i);
+      buf = buf.slice(i + step);
+      handleLine(line);
+    }
+  }
+
+  function reset() { buf = ""; eventName = ""; dataLines = []; }
+
+  return { push: push, reset: reset };
+}
+
+/** SSE state 事件触发刷新：沿用 autoOn / document.hidden / 400ms 节流。 */
+function onLiveStateEvent() {
+  if (!autoOn || document.hidden) { return; }
+  const now = Date.now();
+  if (now - liveRefreshAt < 400) { return; }
+  liveRefreshAt = now;
+  refreshCurrent();
+}
+
+/** 更新 btn-auto 文案/标题：连接成功「实时」+「SSE 已连接」；断开/失败回退「自动 15s」。 */
+function setLiveButton(connected) {
+  const btn = $("btn-auto");
+  if (!btn) { return; }
+  if (!autoOn) { btn.textContent = "自动关"; btn.title = ""; return; }
+  btn.textContent = connected ? "实时" : "自动 15s";
+  btn.title = connected ? "SSE 已连接" : "";
+}
+
+/** 安排 SSE 复连（同一时间只保留一个定时器；页面已卸载/停止则不再连）。 */
+function scheduleLiveReconnect(delayMs) {
+  if (liveStopped || liveRetryTimer) { return; }
+  liveRetryTimer = setTimeout(function () {
+    liveRetryTimer = null;
+    startLiveStream();
+  }, delayMs);
+}
+
+/** 停止实时流：abort 当前 fetch、清复连定时器（页面卸载 / 主动 stop 时调用）。 */
+function stopLiveStream() {
+  liveStopped = true;
+  if (liveRetryTimer) { clearTimeout(liveRetryTimer); liveRetryTimer = null; }
+  const handle = liveSource;
+  liveSource = null;
+  if (handle && handle.controller) {
+    try { handle.controller.abort(); } catch (err) { void err; }
+  }
+  setLiveButton(false);
+}
+
+/** 释放非 2xx 响应体，避免占用连接。 */
+function releaseLiveResponse(resp) {
+  try {
+    if (resp && resp.body && resp.body.cancel) { resp.body.cancel(); }
+  } catch (err) { void err; }
+}
+
+/** 读取 SSE 流：按块喂解析器；只处理 event: state；直到服务端 ~90s 正常结束或断流。 */
+async function readLiveStream(resp, controller, handle) {
+  const parser = createSseParser(function (name) {
+    if (name === "state") { onLiveStateEvent(); }
+  });
+  if (!resp.body || !resp.body.getReader) { return; }
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  try {
+    while (true) {
+      const step = await reader.read();
+      if (step.done) { break; }
+      parser.push(decoder.decode(step.value, { stream: true }));
+      if (liveSource !== handle || handle.controller !== controller) {
+        try { reader.cancel(); } catch (err) { void err; }
+        return;
+      }
+    }
+    parser.push(decoder.decode());
+  } finally {
+    try { reader.releaseLock(); } catch (err) { void err; }
+  }
+}
+
+/** 建一次 SSE 连接：fetch("/api/events") 带 Accept: text/event-stream 与 X-Console-Token 请求头。
+ *  - token 只放请求头（不进 URL / query / hash / 日志）；
+ *  - 401：每个连接周期只通过共享 requestToken() 问一次；取消 ⇒ 15s 轮询兜底，10s 后静默再试；
+ *  - 其它非 2xx / 网络错误 / 断流：回退「自动 15s」并 10s 后重连；服务端 90s 正常结束 ⇒ 1s 后续连。 */
+async function connectLiveStream() {
+  if (liveStopped || liveSource || liveConnecting) { return; }
+  if (!window.fetch || !window.AbortController) { return; }
+  liveConnecting = true;
+  const controller = new AbortController();
+  const handle = { controller: controller };
+  const headers = { "Accept": "text/event-stream" };
+  if (consoleToken) { headers["X-Console-Token"] = consoleToken; }
+  let resp = null;
+  try {
+    resp = await fetch("/api/events", {
+      method: "GET",
+      headers: headers,
+      cache: "no-store",
+      credentials: "same-origin",
+      signal: controller.signal
+    });
+  } catch (err) {
+    liveConnecting = false;
+    if (liveStopped || controller.signal.aborted) { return; }
+    setLiveButton(false);
+    scheduleLiveReconnect(10000);
+    return;
+  }
+  liveConnecting = false;
+  if (liveStopped) {
+    releaseLiveResponse(resp);
+    return;
+  }
+  if (resp.status === 401) {
+    releaseLiveResponse(resp);
+    if (!liveTokenRetried) {
+      liveTokenRetried = true;
+      let gave = false;
+      try { gave = await requestToken(); } catch (err) { gave = false; }
+      if (gave) {
+        connectLiveStream();   // 带新 token 立即重试一次；再 401 不再弹框（防无限弹框）
+        return;
+      }
+    }
+    setLiveButton(false);
+    scheduleLiveReconnect(10000);
+    return;
+  }
+  if (!resp.ok || !resp.body) {
+    releaseLiveResponse(resp);
+    setLiveButton(false);
+    scheduleLiveReconnect(10000);
+    return;
+  }
+  liveSource = handle;
+  liveTokenRetried = false;
+  setLiveButton(true);
+  try {
+    await readLiveStream(resp, controller, handle);
+  } catch (err) {
+    /* abort / 网络断开 ⇒ 落到下面统一收尾 */
+  }
+  if (liveSource === handle) { liveSource = null; }
+  setLiveButton(false);
+  if (!liveStopped) { scheduleLiveReconnect(1000); }
+}
+
+/** 公开入口（保留原名）：启动 SSE 实时流。 */
+function startLiveStream() {
+  connectLiveStream();
 }
 
 function setAuto(on) {
@@ -1774,6 +1954,9 @@ function setAuto(on) {
     autoTimer = setInterval(function () {
       if (!document.hidden) { refreshCurrent(); }
     }, 15000);
+    // 手动重新打开自动刷新 ⇒ 视为手动重连：重置 401 限次并尝试连 SSE
+    liveTokenRetried = false;
+    if (!liveStopped && !liveSource && !liveConnecting) { startLiveStream(); }
   }
 }
 
@@ -1855,6 +2038,10 @@ $("jobs").addEventListener("click", function (event) {
 });
 $("btn-auto").addEventListener("click", function () { setAuto(!autoOn); });
 
+/* 页面关闭 / 卸载：abort SSE 连接、清复连定时器，不泄漏 fetch reader */
+window.addEventListener("pagehide", stopLiveStream);
+window.addEventListener("beforeunload", stopLiveStream);
+
 /* ── token 框 ── */
 
 $("token-save").addEventListener("click", function () {
@@ -1907,4 +2094,3 @@ renderFilters();
 setAuto(true);
 startLiveStream();
 showTab("cockpit");
-

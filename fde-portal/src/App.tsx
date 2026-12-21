@@ -5,6 +5,8 @@
 // - 无 token 时 GET /api/portal/session 判断是否已有会话；401 显示“邀请链接无效/已过期”。
 // - 导航用 location.hash（#overview 等），不引入 router 依赖。
 // - 所有写操作完成后重新拉取 /api/portal/engagement，界面只展示后端返回的客户可见数据。
+// - TASK-113：Go-Live 批准前需邮箱 OTP（view.smtp_ready=true 时：申请验证码 → 用户手动输入 → 批准）；
+//   challenge_id / OTP code 只存在 GoLiveZone 组件内存，绝不写 localStorage / sessionStorage / cookie / URL / console。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
@@ -72,11 +74,8 @@ const UPLOAD_STATUS: Record<string, string> = {
   failed: '扫描失败 · 未放行',
 }
 
-/**
- * Go-Live 批准需要邮箱 OTP；后端 SMTP 未就绪时会 503。
- * 当前 API 不暴露“OTP 通道是否就绪”，前端一律按未配置处理：按钮禁用、不发请求。
- */
-const OTP_CHANNEL_READY = false
+// TASK-113：Go-Live OTP 通道是否就绪由后端顶层 EngagementView.smtp_ready 决定
+// （缺失时 Boolean(undefined) => false，安全降级 fail-closed）；不再使用前端常量硬编码开关。
 
 // ---------------------------------------------------------------- 小工具
 
@@ -117,6 +116,8 @@ function errorText(err: unknown): string {
     if (err.code === 'snapshot_stale') return '内容已更新，请刷新后重新审阅（snapshot_stale）'
     if (err.code === 'csrf_failed') return '写操作凭证缺失或失效，请重新打开 FDE 发送的邀请链接（csrf_failed）'
     if (err.code === 'unauthenticated') return '会话已失效，请重新打开 FDE 发送的邀请链接（unauthenticated）'
+    if (err.code === 'smtp_send_failed') return '验证码邮件发送失败，请稍后重试（smtp_send_failed）'
+    if (err.code === 'smtp_not_configured') return 'OTP 通道未配置，暂不能在线完成 Go-Live 批准（smtp_not_configured）'
     return `${err.message}（${err.code}）`
   }
   return '发生未知错误'
@@ -683,7 +684,7 @@ function RequestsPage({ view, session, act, notify, reload }: {
       <ChangeRequestList view={view} session={session} act={act} />
       <ChangeRequestForm view={view} act={act} />
       <UploadZone view={view} notify={notify} reload={reload} />
-      <GoLiveZone view={view} session={session} />
+      <GoLiveZone view={view} session={session} reload={reload} />
     </div>
   )
 }
@@ -901,11 +902,75 @@ function UploadZone({ view, notify, reload }: {
   )
 }
 
-function GoLiveZone({ view, session }: { view: EngagementView; session: SessionView }) {
+function GoLiveZone({ view, session, reload }: { view: EngagementView; session: SessionView; reload: () => Promise<void> }) {
   const gl = view.approvals?.go_live
   const isApprover = session.role === 'client_approver'
   const myStep = session.approval_role
   const myTurn = !!gl && ((gl.state === 'pending_business' && myStep === 'business') || (gl.state === 'pending_risk' && myStep === 'risk'))
+  // TASK-113：OTP 通道就绪只看后端顶层 smtp_ready；缺失 / 非 true 一律按未配置（fail-closed）
+  const smtpReady = Boolean(view.smtp_ready)
+
+  // OTP 状态只存在本组件内存：绝不写 localStorage / sessionStorage / cookie / URL / console / 日志
+  const [challengeId, setChallengeId] = useState('')
+  const [otpCode, setOtpCode] = useState('')
+  const [otpNote, setOtpNote] = useState('')
+  const [otpError, setOtpError] = useState('')
+  const [sending, setSending] = useState(false)
+  const [approving, setApproving] = useState(false)
+
+  // 清零（TASK-113）：快照 / 会话邮箱 / 审批身份 / 通道就绪状态任一变化，旧 challenge 与输入不得带到下一步
+  useEffect(() => {
+    setChallengeId('')
+    setOtpCode('')
+    setOtpNote('')
+    setOtpError('')
+    setSending(false)
+    setApproving(false)
+  }, [view.snapshot_sha256, session.email, session.approval_role, view.smtp_ready])
+
+  /** 申请验证码：只在内存保存 challenge_id；失败显示安全错误（不重试、不伪造） */
+  const sendOtp = async () => {
+    if (sending || approving) return
+    setSending(true)
+    setOtpError('')
+    setOtpNote('')
+    try {
+      const res = await api.requestGoLiveOtp(view.snapshot_sha256)
+      const cid = res && typeof res.challenge_id === 'string' ? res.challenge_id : ''
+      if (!cid) {
+        setChallengeId('')
+        setOtpError('验证码申请失败：服务端未返回 challenge（otp_challenge_missing）')
+        return
+      }
+      setChallengeId(cid)
+      setOtpCode('')
+      setOtpNote('验证码已发送，请查收邮箱（10 分钟内有效）')
+    } catch (err) {
+      setChallengeId('')
+      setOtpError(`发送验证码失败：${errorText(err)}`)
+    } finally {
+      setSending(false)
+    }
+  }
+
+  /** 用用户手动输入的 6 位验证码完成当前批准步骤：成功才清内存并刷新；失败如实展示，不自动重试 */
+  const approve = async () => {
+    if (approving || sending || !challengeId || !api.isOtpCode(otpCode)) return
+    setApproving(true)
+    setOtpError('')
+    setOtpNote('')
+    try {
+      await api.decideGoLive(view.snapshot_sha256, 'approved', '', challengeId, otpCode)
+      setChallengeId('')
+      setOtpCode('')
+      await reload()
+    } catch (err) {
+      setOtpError(`批准失败：${errorText(err)}`)
+      if (err instanceof api.PortalApiError && err.code === 'snapshot_stale') await reload()
+    } finally {
+      setApproving(false)
+    }
+  }
 
   return (
     <Panel title="Go-Live 批准" code="GOL" aside={gl && <StateChip state={gl.state} label={GO_LIVE_STATE[gl.state] || gl.state} />}>
@@ -916,15 +981,41 @@ function GoLiveZone({ view, session }: { view: EngagementView; session: SessionV
       <div className="gl-action">
         {!isApprover && <div className="dim small">Reviewer 无 Go-Live 批准权限。</div>}
         {isApprover && !myStep && <div className="dim small">你的邀请未分配 Go-Live 双签身份（业务 / 风险）。</div>}
-        {isApprover && myStep && (
+        {isApprover && myStep && !smtpReady && (
           <>
-            <button type="button" className="btn btn-ok" disabled={!OTP_CHANNEL_READY || !myTurn}
-              title={!OTP_CHANNEL_READY ? 'OTP 通道未配置' : undefined}>
+            <button type="button" className="btn btn-ok" disabled title="OTP 通道未配置">
               以{approvalRoleLabel(myStep)}身份批准 Go-Live
             </button>
-            {!OTP_CHANNEL_READY && <div className="warn small">OTP 通道未配置：暂不能在线完成 Go-Live 批准，请联系 FDE。</div>}
-            {OTP_CHANNEL_READY && !myTurn && <div className="dim small">当前不是你的批准步骤。</div>}
+            <div className="warn small">OTP 通道未配置，暂不能在线完成 Go-Live 批准，请联系 FDE。</div>
           </>
+        )}
+        {isApprover && myStep && smtpReady && !myTurn && (
+          <div className="dim small">当前不是你的批准步骤。</div>
+        )}
+        {isApprover && myStep && smtpReady && myTurn && (
+          <div className="otp-flow">
+            <div className="btn-row">
+              <button type="button" className="btn" disabled={sending || approving} onClick={() => void sendOtp()}>
+                {sending ? '发送中…' : (challengeId ? '重新发送邮箱验证码' : '发送邮箱验证码')}
+              </button>
+            </div>
+            {otpNote && <div className="dim small" role="status">{otpNote}</div>}
+            <label className="otp-input">
+              <span className="mono small dim">邮箱验证码（6 位数字）</span>
+              <input className="input" type="password" inputMode="numeric" autoComplete="one-time-code"
+                placeholder="6 位数字" maxLength={6} value={otpCode} disabled={approving}
+                onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))} />
+            </label>
+            <div className="btn-row">
+              <button type="button" className="btn btn-ok"
+                disabled={approving || sending || !challengeId || !api.isOtpCode(otpCode)}
+                onClick={() => void approve()}>
+                {approving ? '批准中…' : `以${approvalRoleLabel(myStep)}身份批准 Go-Live`}
+              </button>
+            </div>
+            {!challengeId && <div className="dim small">请先发送验证码并查收邮箱，再输入验证码完成批准。</div>}
+            {otpError && <div className="warn small" role="alert">{otpError}</div>}
+          </div>
         )}
         <div className="dim small">说明：此处为业务流程批准记录，不构成法律电子签名。</div>
       </div>

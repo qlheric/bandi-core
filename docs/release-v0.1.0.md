@@ -4,6 +4,8 @@
 
 封版基线：`cc936e3`（TASK-111 验收后；TASK-069～111 已验收）。最终提交 / tag 与全仓最终验证记录由脑侧在 v0.1.0 tag 上落盘，本文件不预写尚未产生的最终全仓数。
 
+> **tag 后 v0.1.x 增补（2026-12-22，TASK-113）**：补掉两个可选小闭环——Portal Go-Live OTP 前端入口（按 `smtp_ready` 驱动：发码 → 手输 6 位码 → 批准，未配置 fail-closed）与内部 Console SSE 实时流改 fetch + `X-Console-Token` 请求头（未认证/401 取消仍 15 秒轮询兜底）。不改后端接口/OTP 规则/安全契约，详见 `docs/fde-portal-runbook.md` §1.1 / §5.1 与 `.handoff/outbox/RESULT-113.md`。
+
 ---
 
 ## 1. 这一版包含什么（已完成能力摘要）
@@ -46,10 +48,10 @@
 3. **Template Catalog 只到契约。** `v2/fde/template_catalog.py` 是纯 Domain 契约内核，**未接 API / UI / CLI / 持久化 / 事件账**。
 4. **事件账未接 Portal 写入；客户 Portal 生命周期仍为旧映射。** `v2/fde/events.py` 是独立内核，尚未接入 Portal 写入与快照；客户四步 / 内部五段仍由旧 `stage` 映射（`source=legacy_stage_mapping`），尚未改为由签认事件账推导（D-002 / D-039 技术债）。
 5. **旧数据未迁移。** 存量 engagement 不自动迁移旧快照（首次需 `release preview` → 显式 `release publish`，旧批准变为 `outdated`）；事件账也不迁移旧数据。
-6. **SSE 在内部读认证下退化轮询。** 内部 Console 默认 `require_read_auth=True` 时，浏览器 `EventSource` 不能带 `X-Console-Token`，`/api/events` 会 401，实时推送退化为前端 15 秒轮询（已知行为，不是故障）。
+6. **SSE 在内部读认证下退化轮询 —— v0.1.x 已补（TASK-113）。** 内部 Console 默认 `require_read_auth=True` 时，原先浏览器 `EventSource` 不能带 `X-Console-Token` 导致 `/api/events` 401；现改为 `fetch` 流并带该请求头，实时推送可用；未登录 / 401 取消 / 断流仍回退前端 15 秒轮询兜底。后端路由与读鉴权未改。
 7. **FDE 重型管理台未做。** 目前只有内部工作台的轻量 FDE 门禁 / 工作台视图与 `scripts/fde_portal_admin.py` 最小 CLI，没有完整的重型管理台。
 8. **真实部署前必须复核安全配置。** 需重设 / 轮换本地生成的 SMTP 密码（当前凭据只在本机 gitignored 密钥文件；本机 helper `var\secrets\start_console_with_aliyun.ps1` 仅本机存在、不提交）；确认 ClamAV 病毒库已更新（`freshclam`），并明确决定是否启用上传扫描器以及是否使用 EICAR / 自定义签名测试（当前真实 smoke 用临时自定义 `.ndb` 合成签名，非 EICAR；真实 `clamscan` 每次约 17–18s）。未配置时 SMTP 与上传扫描均按 fail-closed 处理，不要绕过或手工放宽。
-9. **其他已知限制。** 本地 Agent 的 token / 成本预算无法从 CLI 读取（M1 + Claude CLI 硬预算；Codex / Cursor 无 usage）；Portal 前端 OTP 入口与 FDE 工作台仍为轻量实现。
+9. **其他已知限制。** 本地 Agent 的 token / 成本预算无法从 CLI 读取（M1 + Claude CLI 硬预算；Codex / Cursor 无 usage）；Portal 前端 Go-Live OTP 入口已于 v0.1.x 接入（TASK-113：`smtp_ready=true` 时发码 / 手输 6 位码 / 批准，未配置 fail-closed），FDE 工作台仍为轻量实现。
 
 ---
 
@@ -59,7 +61,8 @@
 - **Template Catalog**：补持久化与 CLI（再谈 API / UI / 事件账接入）。
 - **事件账接 Portal 写入 / 快照**：把签认事件账接入 Portal 写入路径与快照，替换客户生命周期的 `legacy_stage_mapping`，并补旧数据迁移方案。
 - **真实部署前安全配置复核**：SMTP 密码轮换、ClamAV 更新与 EICAR / 扫描器启用决策、密钥管理从本机 gitignored 文件迁移到部署环境受控密钥管理。
-- 可选：补齐 FDE 重型管理台；按需处理 SSE 认证方式与前端 OTP 入口完善。
+- 已完成（v0.1.x 增补，TASK-113）：SSE 认证方式（fetch + `X-Console-Token`）与 Portal 前端 Go-Live OTP 入口。
+- 可选：补齐 FDE 重型管理台。
 
 ---
 

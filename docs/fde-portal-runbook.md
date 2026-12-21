@@ -19,7 +19,7 @@
 
 - 默认 `require_read_auth=True`：内部 GET `/api/*` 与所有写接口都要求请求头 `X-Console-Token`；浏览器首次 401 会弹窗提示输入 token。
 - token 与 FDE 工作台共用浏览器 `localStorage` key `bandi.console.token`；**不要写进 URL、日志或回执**。
-- **已知限制**：SSE `/api/events` 是浏览器 `EventSource`，不能带自定义请求头。启用内部读认证后 `/api/events` 会 401，实时推送退化为前端 15 秒轮询。这是已知行为，不是故障。
+- **SSE 已修复（TASK-113，v0.1.x 增补）**：`/api/events` 改由 `fetch` 读取 SSE 流并带 `X-Console-Token` 请求头（header 不放 URL/日志），内部读认证下实时推送可正常使用；401 只弹一次 token 框，取消/失败/断流回退前端 15 秒轮询（`自动 15s`）；未登录或未带 token 时仍 15 秒轮询兜底。后端路由与读鉴权未改。
 - 只能绑定回环，**绝不能**把客户域名反代到本监听。
 
 ### 1.2 客户 Portal-only（客户反向代理唯一应指向的监听）
@@ -147,6 +147,8 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 
 ```powershell
 .venv/Scripts/python.exe -m pytest tests/e2e/test_portal_browser.py -q -p no:cacheprovider -s
+# Go-Live OTP 前端入口（TASK-113，v0.1.x 增补；本地假 SMTP 只绑 127.0.0.1，不打印 raw OTP）
+.venv/Scripts/python.exe -m pytest tests/e2e/test_portal_otp_browser.py -q -p no:cacheprovider -s
 ```
 
 需要本机有 Chrome/Edge 与 Node；环境不满足时会明确 skip（并给出原因），不会假绿。
@@ -161,6 +163,7 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 - **上传扫描器（TASK-110 接入）**：`_scanner` 按 `PORTAL_SCANNER_*` 派生 ClamAV 扫描器；**默认关闭**，未配置/配置非法时 fail-closed（上传记录标 `failed`、不可下载），绝不自动 `clean`。本机已安装 ClamAV 1.5.5（`E:\ClamAV\clamscan.exe`，病毒库 `E:\ClamAV\database`），并以环境变量接入 Portal 上传扫描；真实 `clamscan` 每次约 17–18s，启用时按需调整 `PORTAL_SCANNER_TIMEOUT_SECONDS`（上限 120）。详见 [`docs/fde-scanner-adapter.md`](fde-scanner-adapter.md)。
 - **本机启动 helper（仅本机存在，不提交）**：`var\secrets\start_console_with_aliyun.ps1` 会加载 SMTP 与 ClamAV 环境并重启 18086 控制台/watchdog。机器重启或控制台停止后运行该 helper（或按上文变量名手工设置 env）；**不要把里面任何值复制进仓库、日志、回执或聊天**。
 - **状态自查**：`GET /api/portal/engagement` 顶层 `smtp_ready`（布尔）；适配器的安全诊断只返回布尔/计数，不返回密码、地址原文或 argv 原文。
+- **Portal Go-Live OTP 前端入口（v0.1.x 已接入，TASK-113）**：`smtp_ready=true` 时客户 Approver 在 Requests 页点击“发送邮箱验证码”→ 查收邮件 → 手动输入 6 位数字验证码 → “以业务/风险批准人身份批准 Go-Live”调用既有 `/api/portal/approvals/go-live`；`smtp_ready=false` 时按钮禁用并提示“OTP 通道未配置”（fail-closed）。challenge_id 与验证码只存在页面组件内存，不写 localStorage/sessionStorage/cookie/URL/console/日志；快照/会话/审批身份/通道状态变化时自动清零；不自动替用户输入或重试。
 
 ### 5.2 仍未启用 / 未完成（不要描述成已完成）
 
@@ -168,7 +171,8 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 - **核心索引顾问**：仅完成自包含合成基准实验（14 条合成用例 + 10 条负例；`evidence_level=synthetic_only`、`l3_acceptance=false`、`dba_reviewed=false`，见 [`docs/fde-index-advisor-experiment.md`](fde-index-advisor-experiment.md)）、L3 脱敏回放入场包校验/导入（`l3_acceptance` 恒为 `false`，见 [`docs/fde-l3-replay-intake.md`](fde-l3-replay-intake.md)），以及开发阶段的**本地模拟 PostgreSQL 18.1 + 真实 EXPLAIN synthetic 基准**（`scripts/fde_sim_pg.py`；产物在 gitignored 的 `var/fde-sim-pg/`、`var/fde-sim/`；`source=synthetic`、`l3_acceptance=false`、`dba_reviewed=false`，见 [`docs/fde-simulated-postgres-replay.md`](fde-simulated-postgres-replay.md)）。**真实 L3 / 真实历史脱敏数据、独立 DBA ground truth 与复核、反事实 EXPLAIN 仍未做、不得冒充；模拟库不是生产数据库。**
 - **Template Catalog**：仅到契约内核（未接 API / UI / CLI / 持久化）；**FDE 重型管理台**未做（目前只有内部工作台的轻量门禁视图与 FDE 最小 CLI）。
 - **存量 Portal 数据**：未做自动迁移；存量 engagement 首次发布见 §3 的 `release preview` → `release publish` 流程。
-- **SSE**：内部读认证开启后 `/api/events` 401，实时推送退化为前端 15 秒轮询（见 §1.1）。
+- ~~**SSE**：内部读认证开启后 `/api/events` 401，实时推送退化为前端 15 秒轮询~~ → **v0.1.x 已补（TASK-113）**：Console 改为 fetch 流 + `X-Console-Token` 请求头，内部读认证下实时可用；未认证/401 取消/断流仍 15 秒轮询兜底（见 §1.1）。
+- **真实部署前安全配置复核**：SMTP 密码轮换、密钥从本机 gitignored 文件迁到部署环境受控密钥管理、ClamAV 病毒库更新与扫描器启用决策仍未做。
 
 以上未启用能力遇到对应提示按现状处理，不要绕过或手工放宽。
 

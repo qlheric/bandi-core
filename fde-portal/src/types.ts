@@ -185,6 +185,8 @@ export interface EngagementView {
   uploads: PortalUpload[]
   /** TASK-089：D-043 客户四步 / 内部五段投影（派生字段，不来自签认事件） */
   lifecycle: LifecycleProjection
+  /** TASK-113：Go-Live OTP 通道是否就绪（后端顶层字段；缺失时前端按 false 安全降级，fail-closed） */
+  smtp_ready: boolean
 }
 
 export interface CrDraft {

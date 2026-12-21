@@ -9,6 +9,8 @@
 // - TASK-080：模块内存保存本页面绑定的会话身份 activeSession（不写 localStorage / console）；
 //   写请求自动附带页面预期归属 engagement_id（服务端 _check_engagement 校验）；
 //   CSRF 恢复前先核对 GET /session 返回的会话身份，不一致立即停止重放并报 session_changed。
+// - TASK-113：Go-Live OTP 前端入口启用（由 view.smtp_ready 驱动）；challenge_id / OTP code
+//   只存在 App 组件内存，绝不写 storage / URL / console / 日志。
 
 import type {
   ChangeRequest,
@@ -217,8 +219,13 @@ export function decideAc(acId: string, snapshotSha: string, decision: Decision,
   return request('POST', '/approvals/ac', { ac_id: acId, decision, comment, snapshot_sha256: snapshotSha })
 }
 
+/** TASK-113：OTP 验证码形状（6 位纯数字，与后端签发口径一致）；用于输入过滤与按钮禁用判断。 */
+export function isOtpCode(value: string): boolean {
+  return /^\d{6}$/.test(value)
+}
+
 /** 申请 Go-Live 邮箱验证码（绑定快照 + 会话审批步骤）；只回 challenge_id，验证码走邮件。
- *  本单界面不启用（OTP_CHANNEL_READY=false），仅提供客户端接口。 */
+ *  TASK-113：由 App 的 GoLiveZone 按 view.smtp_ready 驱动；challenge_id 只存在组件内存。 */
 export function requestGoLiveOtp(snapshotSha: string): Promise<{ challenge_id: string }> {
   return request('POST', '/otp/go-live', { snapshot_sha256: snapshotSha })
 }

@@ -317,6 +317,10 @@ a { color: var(--cyan); }
 .gl-arrow { align-self: center; color: var(--cyan-dim); }
 .gl-meta { flex-basis: 100%; }
 .gl-action { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; padding-top: 6px; border-top: 1px dashed var(--line); }
+/* TASK-113：Go-Live OTP 入口（发码 / 输入框 / 批准） */
+.otp-flow { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; width: 100%; }
+.otp-input { display: flex; flex-direction: column; gap: 4px; }
+.otp-input .input { width: 180px; letter-spacing: 0.3em; }
 
 /* ---------------------------------------------------------------- Requirements */
 
