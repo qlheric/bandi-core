@@ -6,11 +6,11 @@
 | 日期 | 2026-12-22 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-22 脑验收：CR API 16 passed；UI/管理台回归 148 passed；Console/Portal 73 passed；真实 Chrome E2E 3 passed；build 成功） |
 | **_Boundary:**（只许动） | `v2/console/server.py`、`fde-ui/src/App.tsx`、`fde-ui/src/api.ts`、`fde-ui/src/styles.css`、`fde-ui/src/types.ts`、`tests/unit/test_console_fde_cr.py`（新增）、`tests/unit/test_fde_ui_admin.py`（扩展 CR 断言）、`tests/unit/test_console_read_auth.py`（只新增 GET 路由清单）、`tests/e2e/test_fde_cr_admin_browser.py` + `.mjs`（可选新增）、`docs/fde-portal-runbook.md`、`docs/release-v0.1.0.md`、`.handoff/outbox/RESULT-115.md`；允许 `fde-ui/dist/**` 构建产物（gitignored） |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、`fde-ui` 下 `npm run build`、Node/Chrome 本地 E2E（不联网）、`node --check`；不得 commit/push/tag、不得联网、不得改 settings、不得调其它 agent、不得改 `v2/portal/*`、`v2/fde/*`、`fde-portal/*`、`v2/console/console.js`、不得改旧测试的安全断言 |
 | **_Depends:_**（依赖） | 当前 HEAD `649e8f9`（TASK-114 已验收；`v0.1.0` 为历史 tag）；`v2.portal.admin.list_change_requests` 可列 CR；现有内部 CR action 路由已存在：`POST /api/fde/engagements/{eid}/change-requests/{cr_id}/assess|emergency-lead|post-review`；FDE UI 已有 TASK-114 管理页 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 0f4db5f |
 
 ## 1. 目标
 
