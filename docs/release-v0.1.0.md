@@ -22,8 +22,10 @@
 | 飞书触达 | 真连接、接单卡、结果卡、文件附件、失败状态回写；真实单已跑通；运行账按大小轮转 | `v2/touch/`、`docs/feishu-touch.md` |
 | 本地控制台 | `127.0.0.1:18086` 只读业务台与内部 API；FDE 工作台 `/fde/` | `scripts/console.py` |
 | FDE 交付门禁 | FDE API 派生 gates / `next_action`；CR 评估、标准 CR 版本化预授权目录、紧急变更 FDE Lead 首签与 24h 复盘阻塞、readiness；FDE 重型管理台第一片（v0.1.x 增补，TASK-114）与第二片 CR 管理（v0.1.x 增补，TASK-115） | `docs/fde-gates-api.md`、`docs/fde-portal-runbook.md` §3.1–3.4 |
+> **tag 后 v0.1.x 增补（2026-12-22，TASK-117）**：Template Catalog 内部 Console 只读 API + FDE 管理页只读 TEMPLATES 面板——新增 `GET /api/fde/templates`（level/owner/customer/eligible_only 过滤）与 `GET /api/fde/templates/{template_id}/{version}`（`template` + `report`），均受 `X-Console-Token` 保护、portal-only 404、损坏目录安全 409 `catalog_corrupt`；管理页新增 TEMPLATES 面板（列表 / 过滤 / 详情 / blockers，纯只读，无保存或自动认证入口）。**保存仍走 CLI（`scripts/fde_templates.py save`）；不自动认证、不改 level；事件账仍未接 Portal、真实 L3 / 独立 DBA 未做**。详见 `docs/fde-portal-runbook.md` §3.3–3.4 与 `.handoff/outbox/RESULT-117.md`。
+
 | 事件账内核 | 追加式事件账 + 哈希链 + 只读投影（签认 / 证据记录与失效 / 决策 / 交付物签认 / 采用观测 / 交接演练） | `v2/fde/events.py`、`docs/fde-event-ledger-kernel.md`（**内核，未接 Portal 写入**） |
-| Template Catalog | 模板三级治理与「知识 → 组件 → 产品」回流契约内核；版本化文件存储 + 最小 CLI（v0.1.x 增补，TASK-116） | `v2/fde/template_catalog.py`、`v2/fde/template_store.py`、`scripts/fde_templates.py`、`docs/fde-template-catalog-contract.md`、`docs/fde-template-catalog-store.md`（**未接 API / UI / Portal / 事件账**） |
+| Template Catalog | 模板三级治理与「知识 → 组件 → 产品」回流契约内核；版本化文件存储 + 最小 CLI（v0.1.x 增补，TASK-116）；内部 Console 只读 API + FDE 管理台只读 TEMPLATES 面板（v0.1.x 增补，TASK-117） | `v2/fde/template_catalog.py`、`v2/fde/template_store.py`、`scripts/fde_templates.py`、`docs/fde-template-catalog-contract.md`、`docs/fde-template-catalog-store.md`、`docs/fde-portal-runbook.md` §3.3–3.4（**只读展示；保存仍走 CLI；未接 Portal / 事件账**） |
 | 索引顾问与回放 | 自包含合成实验（`synthetic_only`）→ L3 脱敏回放入场包校验 / 导入（`l3_acceptance=false`）→ 本地模拟 PostgreSQL 18.1 + 真实 `EXPLAIN` 的 synthetic 基准（`source=synthetic`） | `docs/fde-index-advisor-experiment.md`、`docs/fde-l3-replay-intake.md`、`docs/fde-simulated-postgres-replay.md`、`scripts/fde_sim_pg.py` |
 | 客户 Portal 安全 | 两种监听（内部 Console 18086 / 客户 portal-only 18087）、邀请与 raw token 只显示一次、OTP 绑定与频控、快照发布与显式发布、证据可见性、审批与审计（append-only + outbox）、上传隔离（clean 唯一可下载） | `v2/portal/`、`docs/fde-portal-runbook.md` |
 | 真实 SMTP / 上传扫描 | SMTP 适配器接入 Go-Live OTP（未配置 fail-closed）；2026-12-21 阿里云 DirectMail 真实外发已验收；ClamAV 1.5.5 已安装并接入 Portal 上传扫描（默认关闭，未配置/配置非法 fail-closed） | `docs/fde-mail-adapter.md`、`docs/fde-aliyun-directmail-setup.md`、`docs/fde-scanner-adapter.md` |
@@ -46,6 +48,7 @@
 | TASK-114（v0.1.x 增补：FDE 重型管理台第一片） | 见 `.handoff/outbox/RESULT-114.md`（含 §3 判据真实输出与真实 Chrome E2E） | `.handoff/outbox/RESULT-114.md` |
 | TASK-115（v0.1.x 增补：FDE 重型管理台第二片：CR 管理） | 见 `.handoff/outbox/RESULT-115.md`（含 §3 判据真实输出与真实 Chrome E2E） | `.handoff/outbox/RESULT-115.md` |
 | TASK-116（v0.1.x 增补：Template Catalog 持久化 + 最小 CLI） | 见 `.handoff/outbox/RESULT-116.md`（含 §3 判据真实输出与临时 data-dir CLI 烟雾） | `.handoff/outbox/RESULT-116.md` |
+| TASK-117（v0.1.x 增补：Template Catalog 内部只读 API + FDE 管理台 TEMPLATES 面板） | 见 `.handoff/outbox/RESULT-117.md`（含 §3 判据真实输出与真实 Chrome E2E） | `.handoff/outbox/RESULT-117.md` |
 
 > 口径说明：定向测试与全仓数字均来自对应 TASK 的真实运行记录；模拟 PostgreSQL 的 `metrics` 只是合成 workload 在合成数据上的规则一致性结果，**不是生产效果、不是真实 L3、不是独立 DBA 结论**。
 
@@ -55,11 +58,11 @@
 
 1. **不是生产正式版，不是真实 L3，不是客户上线验收。** 本版是开发阶段 / 内部验收第一版；使用合成数据与本地模拟数据库，没有生产环境验证，也没有客户生产效果测量。
 2. **真实 L3 / 独立 DBA 未做。** `l3_replay` 已交付入场包校验与导入，但 `l3_acceptance` 恒为 `false`：没有经授权的真实脱敏回放包、没有独立 DBA ground truth 与复核、没有隔离 EXPLAIN 反事实。`scripts/fde_sim_pg.py` 的产物是 `source=synthetic`、`dba_reviewed=false`、`independent_dba_signoff=false`，其 `ground_truth.jsonl` 是**合成预期**，不能冒充真实 L3 或 DBA 意见。
-3. **Template Catalog 已到持久化 + CLI，未接 API / UI / Portal / 事件账（v0.1.x 增补，TASK-116）。** `v2/fde/template_catalog.py` 仍是纯契约内核；`v2/fde/template_store.py` + `scripts/fde_templates.py` 提供版本化文件存储与 `check/save/list/show` 最小 CLI（不可变版本、幂等、冲突/损坏不覆盖、原子写 + 文件锁）。**不自动认证、不改 level、不写事件账**；内部 Console API 与 FDE 管理页只读模板目录待 TASK-117。
+3. **Template Catalog 已到持久化 + CLI + 内部 Console 只读 API 与 FDE 管理页只读 TEMPLATES 面板（v0.1.x 增补，TASK-116 / TASK-117）；仍未接 Portal / 事件账。** `v2/fde/template_catalog.py` 仍是纯契约内核；`v2/fde/template_store.py` + `scripts/fde_templates.py` 提供版本化文件存储与 `check/save/list/show` 最小 CLI（不可变版本、幂等、冲突/损坏不覆盖、原子写 + 文件锁）；内部 Console 新增只读 `GET /api/fde/templates` 与 `GET /api/fde/templates/{template_id}/{version}`（token 保护、portal-only 404），FDE 管理页新增只读 TEMPLATES 面板（列表 / 过滤 / 详情）。**保存仍仅走 CLI；不自动认证、不改 level、不写事件账；`eligible` 只是契约级评估，不等于人工认证 / 对外承诺**；未接客户 Portal。
 4. **事件账未接 Portal 写入；客户 Portal 生命周期仍为旧映射。** `v2/fde/events.py` 是独立内核，尚未接入 Portal 写入与快照；客户四步 / 内部五段仍由旧 `stage` 映射（`source=legacy_stage_mapping`），尚未改为由签认事件账推导（D-002 / D-039 技术债）。
 5. **旧数据未迁移。** 存量 engagement 不自动迁移旧快照（首次需 `release preview` → 显式 `release publish`，旧批准变为 `outdated`）；事件账也不迁移旧数据；Template Catalog 无旧数据可迁移。
 6. **SSE 在内部读认证下退化轮询 —— v0.1.x 已补（TASK-113）。** 内部 Console 默认 `require_read_auth=True` 时，原先浏览器 `EventSource` 不能带 `X-Console-Token` 导致 `/api/events` 401；现改为 `fetch` 流并带该请求头，实时推送可用；未登录 / 401 取消 / 断流仍回退前端 15 秒轮询兜底。后端路由与读鉴权未改。
-7. **FDE 重型管理台已完成两片（v0.1.x 增补，TASK-114 / TASK-115）。** 内部工作台 `/fde/`「管理」页已提供 Release 预览/显式发布、客户邀请签发（一次性链接仅组件内存显示一次）/列表/撤销、证据可见性 client/internal 切换（不自动发布），以及 Change Request 只读列表、FDE 评估（standard 需预授权目录）、紧急 CR FDE Lead 首签、紧急 CR 24h 复盘登记；均仅内部 Console（`X-Console-Token`），不提供客户 Portal 的 CR 决策/上传/截图，也不替代客户审批。**事件账仍只到内核（未接 Portal 写入）、Template Catalog 只到持久化 + CLI（未接 API / UI / Portal / 事件账）、真实 L3 / 独立 DBA 未做**（见第 2–4 条）。
+7. **FDE 重型管理台已完成三片（v0.1.x 增补，TASK-114 / TASK-115 / TASK-117）。** 内部工作台 `/fde/`「管理」页已提供 Release 预览/显式发布、客户邀请签发（一次性链接仅组件内存显示一次）/列表/撤销、证据可见性 client/internal 切换（不自动发布），以及 Change Request 只读列表、FDE 评估（standard 需预授权目录）、紧急 CR FDE Lead 首签、紧急 CR 24h 复盘登记；均仅内部 Console（`X-Console-Token`），不提供客户 Portal 的 CR 决策/上传/截图，也不替代客户审批。另含 TEMPLATES 只读面板（Template Catalog 列表 / 过滤 / 详情，保存仍走 CLI，不自动认证/不改 level）。**事件账仍只到内核（未接 Portal 写入）、Template Catalog 已接内部只读 API / UI 但未接 Portal / 事件账、真实 L3 / 独立 DBA 未做**（见第 2–4 条）。
 8. **真实部署前必须复核安全配置。** 需重设 / 轮换本地生成的 SMTP 密码（当前凭据只在本机 gitignored 密钥文件；本机 helper `var\secrets\start_console_with_aliyun.ps1` 仅本机存在、不提交）；确认 ClamAV 病毒库已更新（`freshclam`），并明确决定是否启用上传扫描器以及是否使用 EICAR / 自定义签名测试（当前真实 smoke 用临时自定义 `.ndb` 合成签名，非 EICAR；真实 `clamscan` 每次约 17–18s）。未配置时 SMTP 与上传扫描均按 fail-closed 处理，不要绕过或手工放宽。
 9. **其他已知限制。** 本地 Agent 的 token / 成本预算无法从 CLI 读取（M1 + Claude CLI 硬预算；Codex / Cursor 无 usage）；Portal 前端 Go-Live OTP 入口已于 v0.1.x 接入（TASK-113：`smtp_ready=true` 时发码 / 手输 6 位码 / 批准，未配置 fail-closed），FDE 工作台管理页已完成两片（TASK-114 / TASK-115）。
 
@@ -68,13 +71,14 @@
 ## 4. 下一步（v0.1.x）
 
 - **真实数据 / DBA 之前不宣称 L3**：先用合成 / 模拟库验证；拿到经授权的脱敏回放包、独立 DBA ground truth 与复核报告后才讨论升级口径。
-- **Template Catalog 接入**：内部 Console 只读 API + FDE 管理页模板目录（TASK-117）；事件账投影接入另排（仍需人工认证边界）。
+- ~~**Template Catalog 接入**：内部 Console 只读 API + FDE 管理页模板目录（TASK-117）~~ → 已完成（v0.1.x 增补，TASK-117）；事件账投影接入另排（仍需人工认证边界）。
 - **事件账接 Portal 写入 / 快照**：把签认事件账接入 Portal 写入路径与快照，替换客户生命周期的 `legacy_stage_mapping`，并补旧数据迁移方案。
 - **真实部署前安全配置复核**：SMTP 密码轮换、ClamAV 更新与 EICAR / 扫描器启用决策、密钥管理从本机 gitignored 文件迁移到部署环境受控密钥管理。
 - 已完成（v0.1.x 增补，TASK-113）：SSE 认证方式（fetch + `X-Console-Token`）与 Portal 前端 Go-Live OTP 入口。
 - 已完成（v0.1.x 增补，TASK-114）：FDE 重型管理台第一片（release 预览/发布、客户邀请、证据可见性）。
 - 已完成（v0.1.x 增补，TASK-115）：FDE 重型管理台第二片——Change Request 列表 / FDE 评估 / 紧急 CR 首签 / 紧急复盘登记 UI（复用既有 POST 路由与内核规则）。
 - 已完成（v0.1.x 增补，TASK-116）：Template Catalog 持久化（`v2/fde/template_store.py`）与最小 CLI（`scripts/fde_templates.py`）。
+- 已完成（v0.1.x 增补，TASK-117）：Template Catalog 内部 Console 只读 API + FDE 管理台只读 TEMPLATES 面板。
 
 ---
 

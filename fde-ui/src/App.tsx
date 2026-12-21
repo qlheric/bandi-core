@@ -4,10 +4,12 @@ import {
   assessChangeRequest,
   emergencyLeadChangeRequest,
   getEngagement,
+  getTemplate,
   issueInvite,
   listChangeRequests,
   listEngagements,
   listInvites,
+  listTemplates,
   previewRelease,
   publishRelease,
   recordChangeRequestPostReview,
@@ -29,6 +31,8 @@ import type {
   LifecycleProjection,
   Readiness,
   ReleasePreview,
+  TemplateCatalogItem,
+  TemplateDetailResponse,
 } from './types'
 
 type View = 'list' | 'overview' | 'ard' | 'evidence' | 'admin'
@@ -1029,6 +1033,21 @@ function postReviewOverdue(dueAt: string): boolean {
  *   刷新列表、撤销、切换项目（组件重挂）即清空；绝不自动发布、绝不自动接受邀请或自动改可见性；
  * - 所有写操作进入后端既有 X-Console-Token 闸，错误只显示安全 code/message。
  */
+/** TASK-117：模板等级中文标注（只做展示，不改变 level 语义）。 */
+function templateLevelLabel(level: string): string {
+  if (level === 'pattern') return '模式'
+  if (level === 'accelerator') return '加速器'
+  if (level === 'certified_solution') return '认证方案'
+  return level || '未知'
+}
+
+/** TASK-117：模板 limitations 字段的只读摘要（非字符串数组 → 空列表）。 */
+function templateLimitations(template: Record<string, unknown>): string[] {
+  const raw = template.limitations
+  if (!Array.isArray(raw)) return []
+  return raw.filter((item): item is string => typeof item === 'string')
+}
+
 function AdminView({
   engagementId,
   detail,
@@ -1065,6 +1084,19 @@ function AdminView({
   const [evidenceMsg, setEvidenceMsg] = useState('')
 
   // TASK-115：Change Request（只读列表 + FDE 评估 / 紧急 Lead 首签 / 紧急复盘登记）
+  // TASK-117：Template Catalog（全局只读目录；不提供保存/认证/升级）
+  const [templates, setTemplates] = useState<TemplateCatalogItem[]>([])
+  const [templatesBusy, setTemplatesBusy] = useState(false)
+  const [templatesErr, setTemplatesErr] = useState('')
+  const [tplLevel, setTplLevel] = useState('')
+  const [tplOwner, setTplOwner] = useState('')
+  const [tplCustomer, setTplCustomer] = useState('')
+  const [tplEligibleOnly, setTplEligibleOnly] = useState(false)
+  const [tplSelectedKey, setTplSelectedKey] = useState('')
+  const [tplDetail, setTplDetail] = useState<TemplateDetailResponse | null>(null)
+  const [tplDetailBusy, setTplDetailBusy] = useState(false)
+  const [tplDetailErr, setTplDetailErr] = useState('')
+
   const [crs, setCrs] = useState<ChangeRequest[]>([])
   const [crsBusy, setCrsBusy] = useState(false)
   const [crsErr, setCrsErr] = useState('')
@@ -1099,6 +1131,41 @@ function AdminView({
       .finally(() => setCrsBusy(false))
   }
 
+  const loadTemplates = () => {
+    setTemplatesBusy(true)
+    setTemplatesErr('')
+    listTemplates({
+      level: tplLevel,
+      owner: tplOwner,
+      customer: tplCustomer,
+      eligible_only: tplEligibleOnly,
+    })
+      .then((rows) => {
+        setTemplates(rows)
+        const keys = rows.map((row) => `${row.template_id}@${row.version}`)
+        setTplSelectedKey((prev) => {
+          if (prev && keys.includes(prev)) return prev
+          setTplDetail(null)
+          return ''
+        })
+      })
+      .catch((cause: unknown) => setTemplatesErr(errorText(cause)))
+      .finally(() => setTemplatesBusy(false))
+  }
+
+  // 查看详情：只读调用 getTemplate，原始 JSON 只放组件内存（不写 storage/log）
+  const onViewTemplate = (item: TemplateCatalogItem) => {
+    const key = `${item.template_id}@${item.version}`
+    setTplSelectedKey(key)
+    setTplDetail(null)
+    setTplDetailErr('')
+    setTplDetailBusy(true)
+    getTemplate(item.template_id, item.version)
+      .then(setTplDetail)
+      .catch((cause: unknown) => setTplDetailErr(errorText(cause)))
+      .finally(() => setTplDetailBusy(false))
+  }
+
   const loadPreview = () => {
     setPreviewBusy(true)
     setPreviewErr('')
@@ -1126,6 +1193,7 @@ function AdminView({
     loadPreview()
     loadInvites()
     loadCrs()
+    loadTemplates()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engagementId])
 
@@ -1523,6 +1591,120 @@ function AdminView({
           <p className="note">还没有证据。</p>
         )}
       </Panel>
+      {/* TASK-117：TEMPLATES（只读展示 Template Catalog；保存仍走 CLI，不自动认证/不改 level） */}
+      <div className="panel admin-tpl">
+        <header className="panel__head">
+          <div>
+            <span className="panel__kicker">TEMPLATE CATALOG · READ-ONLY</span>
+            <h2>TEMPLATES</h2>
+          </div>
+          <button className="ghost-btn" type="button" onClick={loadTemplates} disabled={templatesBusy}>
+            {templatesBusy ? '读取中…' : '刷新模板'}
+          </button>
+        </header>
+        <p className="admin-hint">
+          仅内部 Console · 只读展示全局 Template Catalog（不依赖当前项目）；eligible 是契约级评估（evaluate_template），不等于人工认证 / 对外承诺。模板文件只经 CLI（scripts/fde_templates.py save）写入；本面板为纯只读展示，不提供任何写入或状态变更入口，也不改动 level。
+        </p>
+        <div className="admin-form admin-tpl__filters">
+          <label>
+            <span>LEVEL</span>
+            <select value={tplLevel} onChange={(e) => setTplLevel(e.target.value)}>
+              <option value="">全部</option>
+              <option value="pattern">pattern（模式）</option>
+              <option value="accelerator">accelerator（加速器）</option>
+              <option value="certified_solution">certified_solution（认证方案）</option>
+            </select>
+          </label>
+          <label>
+            <span>OWNER</span>
+            <input type="text" value={tplOwner} onChange={(e) => setTplOwner(e.target.value)} placeholder="owner 精确匹配" autoComplete="off" />
+          </label>
+          <label>
+            <span>CUSTOMER</span>
+            <input type="text" value={tplCustomer} onChange={(e) => setTplCustomer(e.target.value)} placeholder="成功复用客户 customer_ref" autoComplete="off" />
+          </label>
+          <label>
+            <span>ELIGIBLE_ONLY</span>
+            <select value={tplEligibleOnly ? '1' : '0'} onChange={(e) => setTplEligibleOnly(e.target.value === '1')}>
+              <option value="0">全部（含 blocked）</option>
+              <option value="1">仅 eligible=true</option>
+            </select>
+          </label>
+          <button className="admin-btn" type="button" onClick={loadTemplates} disabled={templatesBusy}>
+            {templatesBusy ? '读取中…' : '应用过滤'}
+          </button>
+        </div>
+        {templatesErr && <p className="admin-error">读取模板目录失败：{templatesErr}</p>}
+        {templates.length > 0 ? (
+          <div className="admin-table">
+            {templates.map((row) => {
+              const key = `${row.template_id}@${row.version}`
+              const selected = key === tplSelectedKey
+              return (
+                <div className={`admin-row admin-tpl__row ${selected ? 'is-selected' : ''}`} key={key}>
+                  <div className="admin-row__main">
+                    <b>{row.name || row.template_id}</b>
+                    <small>
+                      等级 {row.level}（{templateLevelLabel(row.level)}） · 版本 {row.version} · owner {row.owner} · measured_at {row.measured_at}
+                    </small>
+                    <small>
+                      <span className={`admin-tpl__badge ${row.eligible ? 'is-eligible' : 'is-blocked'}`}>
+                        {row.eligible ? 'eligible=true（契约评估合格）' : 'eligible=false（未满足契约门禁）'}
+                      </span>
+                      {' '}· 成功复用 {row.successful_reuses}/{row.required_successful_reuses} · 不同客户 {row.distinct_customers.length}/{row.required_distinct_customers} · 回流引用 {row.feedback_ref_count}
+                    </small>
+                    {row.blocked_reasons.length > 0 && (
+                      <small>blocked_reasons：{row.blocked_reasons.join('；')}</small>
+                    )}
+                    {row.distinct_customers.length > 0 && (
+                      <small>成功复用客户：{row.distinct_customers.join(', ')}</small>
+                    )}
+                    <code>{row.template_id}@{row.version}</code>
+                  </div>
+                  <div className="admin-row__actions">
+                    <button
+                      className={`admin-btn ${selected ? 'is-active' : ''}`}
+                      type="button"
+                      onClick={() => onViewTemplate(row)}
+                      disabled={tplDetailBusy && selected}
+                    >
+                      {selected ? '查看中/已选' : '查看详情'}
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        ) : (
+          <p className="note">{templatesBusy ? '正在读取模板目录…' : '尚无模板（用 scripts/fde_templates.py save 导入）'}</p>
+        )}
+        {tplDetailErr && <p className="admin-error">读取模板详情失败：{tplDetailErr}</p>}
+        {tplDetailBusy && <p className="note">正在读取模板详情…</p>}
+        {tplDetail && (
+          <div className="admin-tpl__detail">
+            <strong>模板详情（只读）· {tplSelectedKey}</strong>
+            <p className="admin-hint">
+              report.eligible={String(tplDetail.report.eligible)} · 成功复用 {tplDetail.report.successful_reuses}/{tplDetail.report.required_successful_reuses} · 不同客户 {tplDetail.report.distinct_customers.length}/{tplDetail.report.required_distinct_customers} · 回流引用 {tplDetail.report.feedback_ref_count}
+            </p>
+            {tplDetail.report.blocked_reasons.length > 0 ? (
+              <>
+              <p className="admin-hint">blocked_reasons：</p>
+              <ul className="admin-blockers">
+                {tplDetail.report.blocked_reasons.map((reason) => (
+                  <li key={reason}>{reason}</li>
+                ))}
+              </ul>
+              </>
+            ) : (
+              <p className="admin-hint">blocked_reasons：无（契约级评估通过；不等于人工认证 / 对外承诺）</p>
+            )}
+            <p className="admin-hint">
+              limitations：{templateLimitations(tplDetail.template).join('；') || '—'}
+            </p>
+            <pre className="admin-tpl__json">{JSON.stringify(tplDetail.template, null, 2)}</pre>
+          </div>
+        )}
+      </div>
       {/* TASK-115：CHANGE REQUESTS（仅内部 Console；复用既有 POST 路由，actor_role 由后端固定） */}
       <div className="panel admin-cr">
         <header className="panel__head">

@@ -15,6 +15,10 @@ import type {
   ReleasePreview,
   UpdateEvidenceResponse,
   EvidenceVisibility,
+  TemplateCatalogItem,
+  TemplateDetailResponse,
+  TemplateFilters,
+  TemplatesResponse,
 } from './types'
 
 /** 与 Console 共用的内部 token 存储键（TASK-083：不新建 key、不打印 token）。 */
@@ -269,5 +273,29 @@ export async function recordChangeRequestPostReview(
   return postJson<ChangeRequestResponse>(
     `/api/fde/engagements/${encodeURIComponent(id)}/change-requests/${encodeURIComponent(crId)}/post-review`,
     body,
+  )
+}
+
+// ---------------------------------------------------------------- TASK-117：Template Catalog（只读）
+
+/** 模板目录列表（只读；过滤只用白名单 query：level/owner/customer/eligible_only）。 */
+export async function listTemplates(filters?: TemplateFilters): Promise<TemplateCatalogItem[]> {
+  const params = new URLSearchParams()
+  if (filters?.level && filters.level.trim()) params.set('level', filters.level.trim())
+  if (filters?.owner && filters.owner.trim()) params.set('owner', filters.owner.trim())
+  if (filters?.customer && filters.customer.trim()) params.set('customer', filters.customer.trim())
+  if (filters?.eligible_only) params.set('eligible_only', '1')
+  const qs = params.toString()
+  const payload = await getJson<TemplatesResponse>(`/api/fde/templates${qs ? `?${qs}` : ''}`)
+  return payload.items ?? []
+}
+
+/** 单模板版本详情（只读；template_id / version 均 encodeURIComponent，不拼文件路径）。 */
+export async function getTemplate(
+  templateId: string,
+  version: string,
+): Promise<TemplateDetailResponse> {
+  return getJson<TemplateDetailResponse>(
+    `/api/fde/templates/${encodeURIComponent(templateId)}/${encodeURIComponent(version)}`,
   )
 }

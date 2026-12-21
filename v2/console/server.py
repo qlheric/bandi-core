@@ -76,6 +76,8 @@ TASK-057 / T20a：Phase 2D+ —— **派活排队**（FIFO 队列，**忙不再 
 | `POST /api/tasks/{id}/orca/sync` | 读/回写 Orca 结果（`write_result=true` 时走证据门） |
 | `GET /api/routing` | **自动路由表**（`kind` ⇒ 链路；**只读**；TASK-060 / T20d） |
 | `GET /api/jobs/{job_id}` | **单个任务详情**（2D） |
+| `GET /api/fde/templates` | TASK-117：Template Catalog 列表（只读；level/owner/customer/eligible_only 过滤） |
+| `GET /api/fde/templates/{template_id}/{version}` | TASK-117：单模板版本详情 + 契约评估 report（只读） |
 
 ### 写（POST / PUT / DELETE，**一律过 token 闸**）
 
@@ -216,6 +218,8 @@ from v2.console import api_misc as api_misc_mod
 from v2.console import auth as auth_mod
 from v2.console import artifacts as artifacts_mod
 from v2.fde import api as fde_api_mod
+from v2.fde import template_catalog as template_catalog_mod  # TASK-117：模板目录只读评估
+from v2.fde import template_store as template_store_mod  # TASK-117：模板目录只读存储
 from v2.console import executors as executors_mod
 from v2.console import executors_adapters as adapters_mod
 from v2.console import jobs as jobs_mod, spawn as spawn_mod
@@ -2047,6 +2051,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 and parts[3] == "change-requests"):
             self._serve_fde_change_requests_list(urllib.parse.unquote(parts[2]))
             return
+        # TASK-117：Template Catalog 只读（内部读 token 闸已在上层统一校验；portal-only 已 404）
+        if parts == ["fde", "templates"]:
+            self._serve_fde_templates_list(query)
+            return
+        if len(parts) == 4 and parts[:2] == ["fde", "templates"]:
+            self._serve_fde_template_detail(
+                urllib.parse.unquote(parts[2]), urllib.parse.unquote(parts[3]))
+            return
         if parts == ["agents"]:
             self._serve_agents()
             return
@@ -2768,6 +2780,88 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._send_coded_error(500, "io_error", "读取失败")
             return
         self._send_json(200, {"engagement_id": engagement_id, "change_requests": rows})
+
+    #: TASK-117：Template Catalog 只读错误码 → HTTP 状态（与既有 FDE 路由风格一致）
+    _FDE_TEMPLATE_HTTP_STATUS: dict[str, tuple[int, str]] = {
+        "corrupt": (409, "catalog_corrupt"),
+        "not_found": (404, "not_found"),
+        "invalid": (400, "invalid"),
+        "io_error": (500, "catalog_read_error"),
+    }
+
+    def _send_fde_template_error(self, code: str) -> None:
+        """TASK-117：把 TemplateStoreError.code 映射为安全错误（固定文案，不回显正文/路径）。"""
+        status, err_code = self._FDE_TEMPLATE_HTTP_STATUS.get(
+            str(code), (500, "catalog_read_error"))
+        messages = {
+            "catalog_corrupt": "模板目录文件损坏，拒绝读取",
+            "not_found": "没有这个模板版本",
+            "invalid": "模板参数不合法",
+            "catalog_read_error": "读取模板目录失败",
+        }
+        self._send_coded_error(status, err_code, messages[err_code])
+
+    def _serve_fde_templates_list(self, query: Mapping[str, list[str]]) -> None:
+        """`GET /api/fde/templates` —— 模板目录列表（只读，TASK-117）。
+
+        已过内部读 token 闸（portal-only 已 404）。query 白名单：`level`（pattern /
+        accelerator / certified_solution；其它值按精确匹配过滤 → 空列表）、`owner`、
+        `customer`（匹配成功复用证据的 customer_ref）、`eligible_only`
+        （1/true/yes/on 或 0/false/no/off，缺省 false；其它值 400 invalid）。
+        目录不存在 → 空列表 200（不创建目录）；损坏 → 409 catalog_corrupt；
+        只读：不写文件、不改模板、不写审计流水、不记录正文/token。
+        """
+        def _first(name: str) -> str:
+            values = query.get(name) or []
+            raw = values[0] if values else ""
+            return raw.strip() if isinstance(raw, str) else ""
+
+        level = _first("level")
+        owner = _first("owner")
+        customer = _first("customer")
+        eligible_raw = _first("eligible_only").lower()
+        if eligible_raw in ("", "0", "false", "no", "off"):
+            eligible_only = False
+        elif eligible_raw in ("1", "true", "yes", "on"):
+            eligible_only = True
+        else:
+            self._send_coded_error(400, "invalid", "eligible_only 必须是 1/true 或 0/false")
+            return
+        try:
+            items = template_store_mod.list_templates(
+                Path(self.app.data_dir), level=level, owner=owner, customer=customer,
+                eligible_only=eligible_only)
+        except template_store_mod.TemplateStoreError as exc:
+            self._send_fde_template_error(exc.code)
+            return
+        except OSError:
+            self._send_fde_template_error("io_error")
+            return
+        self._send_json(200, {"items": items, "count": len(items)})
+
+    def _serve_fde_template_detail(self, template_id: str, version: str) -> None:
+        """`GET /api/fde/templates/{template_id}/{version}` —— 单模板版本详情（只读，TASK-117）。
+
+        路径段已 `unquote`；直接走 `template_store.get_template`（sha256 映射，不拼路径）。
+        返回 200 `{"template": <saved data>, "report": <evaluate_template>}`；
+        不存在 404 not_found；参数非法 400 invalid；损坏 409 catalog_corrupt（不吐栈/不回显正文）。
+        只读：不改 level、不自动认证、不写文件/审计。
+        """
+        try:
+            payload = template_store_mod.get_template(
+                Path(self.app.data_dir), template_id, version)
+        except template_store_mod.TemplateStoreError as exc:
+            self._send_fde_template_error(exc.code)
+            return
+        except OSError:
+            self._send_fde_template_error("io_error")
+            return
+        try:
+            report = template_catalog_mod.evaluate_template(payload)
+        except template_catalog_mod.TemplateCatalogError:
+            self._send_fde_template_error("corrupt")
+            return
+        self._send_json(200, {"template": payload, "report": report})
 
     def _serve_fde_invite_issue(self, engagement_id: str, body: Mapping[str, Any]) -> None:
         """`POST /api/fde/engagements/{eid}/invites` —— 签发客户邀请（TASK-114，已过内部 token 闸）。

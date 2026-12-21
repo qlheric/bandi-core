@@ -444,3 +444,100 @@ def test_fde_ui_dist_is_gitignored() -> None:
         ["git", "-C", str(REPO_ROOT), "check-ignore", "-q", "fde-ui/dist/index.html"],
         capture_output=True, text=True, check=False)
     assert out.returncode == 0, out.stderr
+
+
+# ================================================================ F. TASK-117：TEMPLATES 面板（Template Catalog 只读）
+
+def _tpl_block() -> str:
+    """App.tsx 中 TEMPLATES 面板 JSX（从 `panel admin-tpl` 所在 div 到 CR 面板 div 前）。"""
+    admin = _admin_block()
+    start = admin.index('<div className="panel admin-tpl">')
+    end = admin.index('<div className="panel admin-cr">', start)
+    return admin[start:end]
+
+
+def test_task117_api_templates_functions_are_read_only_get() -> None:
+    api = _api()
+    for fn in ("listTemplates", "getTemplate"):
+        assert f"export async function {fn}(" in api, fn
+    lst = api[api.index("export async function listTemplates("):api.index("export async function getTemplate(")]
+    assert "/api/fde/templates" in lst and "getJson<TemplatesResponse>" in lst
+    assert "URLSearchParams" in lst and "params.set('level'" in lst and "params.set('eligible_only'" in lst
+    assert "postJson" not in lst
+    det = api[api.index("export async function getTemplate("):]
+    assert "getJson<TemplateDetailResponse>" in det
+    assert "/api/fde/templates/${encodeURIComponent(templateId)}/${encodeURIComponent(version)}" in det
+    assert "postJson" not in det
+    # 401 仍走既有 token prompt 契约（未改 requestJson）
+    assert "window.prompt(" in api and "headers['X-Console-Token'] = token" in api
+    assert "console.log" not in api and "console.error" not in api
+
+
+def test_task117_types_declare_template_shapes() -> None:
+    types = _types()
+    for name in ("TemplateCatalogItem", "TemplatesResponse", "TemplateFilters", "TemplateReport",
+                 "TemplateDetailResponse"):
+        assert f"export interface {name}" in types, name
+    assert "export type TemplateLevel = 'pattern' | 'accelerator' | 'certified_solution'" in types
+    item = re.search(r"export interface TemplateCatalogItem \{(.*?)\n\}", types, re.S).group(1)
+    for field in ("template_id: string", "name: string", "level:", "owner: string", "version: string",
+                  "eligible: boolean", "blocked_reasons: string[]", "successful_reuses: number",
+                  "distinct_customers: string[]", "feedback_ref_count: number"):
+        assert field in item, field
+    det = re.search(r"export interface TemplateDetailResponse \{(.*?)\n\}", types, re.S).group(1)
+    assert "template: Record<string, unknown>" in det and "report: TemplateReport" in det
+
+
+def test_task117_app_panel_read_only_and_semantics() -> None:
+    app = _app()
+    admin = _admin_block()
+    panel = _tpl_block()
+    for fn in ("listTemplates", "getTemplate"):
+        assert fn in app, fn
+    # 进入管理页自动加载（只读），无写操作自动触发
+    assert "    loadTemplates()\n" in admin
+    # 标题/只读说明/空状态/CLI 保存提示
+    assert "TEMPLATES" in panel
+    assert "TEMPLATE CATALOG · READ-ONLY" in panel
+    assert "仅内部 Console" in panel
+    assert "eligible 是契约级评估（evaluate_template），不等于人工认证 / 对外承诺" in panel
+    assert "scripts/fde_templates.py save" in panel
+    assert "尚无模板（用 scripts/fde_templates.py save 导入）" in panel
+    # 列表列：等级/版本/owner/eligible/blocked_reasons/复用统计
+    for text in ("row.template_id", "row.name", "row.level", "row.version", "row.owner",
+                 "row.eligible", "row.blocked_reasons", "row.successful_reuses",
+                 "row.distinct_customers", "row.feedback_ref_count"):
+        assert text in panel, text
+    # eligible=false 不得显示成已认证/合格
+    assert "eligible=true（契约评估合格）" in panel
+    assert "eligible=false（未满足契约门禁）" in panel
+    # 过滤：level / owner / customer / eligible_only
+    for label in ("LEVEL", "OWNER", "CUSTOMER", "ELIGIBLE_ONLY"):
+        assert f"<span>{label}</span>" in panel, label
+    # 过滤调 API（listTemplates 带过滤）
+    loader = admin[admin.index("const loadTemplates = () => {"):admin.index("const onViewTemplate")]
+    for key in ("level: tplLevel", "owner: tplOwner", "customer: tplCustomer",
+                "eligible_only: tplEligibleOnly"):
+        assert key in loader, key
+    assert "if (filters?.eligible_only) params.set('eligible_only', '1')" in _api()
+    # 详情：安全 JSON（<pre> + JSON.stringify），无 dangerouslySetInnerHTML
+    assert "<pre className=\"admin-tpl__json\">{JSON.stringify(tplDetail.template, null, 2)}</pre>" in panel
+    assert "dangerouslySetInnerHTML" not in app and ".innerHTML" not in app
+    # 只读：无保存/认证/升级按钮，无 POST 调用
+    cleaned = panel.replace("不等于人工认证", "").replace("certified_solution（认证方案）", "")
+    for banned in ("保存模板", "认证", "升级", "publishRelease", "postJson"):
+        assert banned not in cleaned, banned
+    assert "本面板为纯只读展示，不提供任何写入或状态变更入口" in panel
+    # 详情失败安全错误 + 不写 storage / log / URL
+    assert "setTplDetailErr(errorText(cause))" in admin
+    assert "setTemplatesErr(errorText(cause))" in admin
+    for banned in ("localStorage.", "sessionStorage", "document.cookie", "console.log(",
+                   "console.error(", "window.location", "history."):
+        assert banned not in panel and banned not in loader, banned
+
+
+def test_task117_styles_define_template_classes() -> None:
+    css = STYLES_CSS.read_text(encoding="utf-8")
+    for cls in (".admin-tpl", ".admin-tpl__filters", ".admin-tpl__badge", ".admin-tpl__detail",
+                ".admin-tpl__json"):
+        assert cls in css, cls

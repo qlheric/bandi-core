@@ -328,3 +328,60 @@ export interface PostReviewInput {
 export interface ChangeRequestResponse {
   change_request: ChangeRequest
 }
+
+// ---------------------------------------------------------------- TASK-117：Template Catalog 只读类型
+
+/** 模板等级（v2.fde.template_catalog.TEMPLATE_LEVELS） */
+export type TemplateLevel = 'pattern' | 'accelerator' | 'certified_solution'
+
+/** GET /api/fde/templates 行（与 template_store.list_templates 条目一致；只读） */
+export interface TemplateCatalogItem {
+  template_id: string
+  name: string
+  level: TemplateLevel | string
+  owner: string
+  version: string
+  measured_at: string
+  /** 契约级评估结果（evaluate_template）；不等于人工认证 / 对外承诺 */
+  eligible: boolean
+  blocked_reasons: string[]
+  successful_reuses: number
+  /** 成功复用记录的 customer_ref 去重排序列表 */
+  distinct_customers: string[]
+  required_successful_reuses: number
+  required_distinct_customers: number
+  feedback_ref_count: number
+  path: string
+}
+
+/** GET /api/fde/templates 响应 */
+export interface TemplatesResponse {
+  items: TemplateCatalogItem[]
+  count: number
+}
+
+/** 模板过滤条件（GET /api/fde/templates 白名单 query 参数） */
+export interface TemplateFilters {
+  level?: string
+  owner?: string
+  customer?: string
+  eligible_only?: boolean
+}
+
+/** 模板详情里的契约评估报告（与 evaluate_template 同形） */
+export interface TemplateReport {
+  eligible: boolean
+  level: TemplateLevel | string
+  blocked_reasons: string[]
+  successful_reuses: number
+  distinct_customers: string[]
+  required_successful_reuses: number
+  required_distinct_customers: number
+  feedback_ref_count: number
+}
+
+/** GET /api/fde/templates/{template_id}/{version} 响应（template 为保存的原始 JSON） */
+export interface TemplateDetailResponse {
+  template: Record<string, unknown>
+  report: TemplateReport
+}

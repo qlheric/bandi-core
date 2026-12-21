@@ -504,3 +504,20 @@ code { font-family: var(--mono); }
   border: 1px solid var(--line); padding: 7px 9px; font: 500 10px/1.5 var(--mono);
 }
 .admin-form textarea:focus { border-color: var(--line-hot); }
+
+/* ── TASK-117：FDE 管理台 TEMPLATES 面板（只读 Template Catalog）──────── */
+.admin-tpl { grid-column: 1 / -1; }
+.admin-tpl__filters { grid-template-columns: repeat(4, minmax(0, 1fr)) auto; align-items: end; }
+.admin-tpl__row.is-selected { border-left: 2px solid var(--cyan); }
+.admin-tpl__badge { font: 600 8.5px/1.2 var(--mono); letter-spacing: .04em; padding: 2px 4px; border: 1px solid var(--line); }
+.admin-tpl__badge.is-eligible { color: var(--green); border-color: rgba(155,221,122,.45); }
+.admin-tpl__badge.is-blocked { color: var(--amber); border-color: rgba(239,180,92,.45); }
+.admin-tpl__detail { margin-top: 14px; border: 1px solid var(--line); padding: 12px; background: rgba(255,255,255,.02); }
+.admin-tpl__detail > strong { display: block; margin-bottom: 8px; font: 700 10px/1.3 var(--mono); color: var(--cyan); letter-spacing: .06em; }
+.admin-tpl__json {
+  margin: 10px 0 0; max-height: 320px; overflow: auto; padding: 10px; border: 1px solid var(--line);
+  background: #0a0f14; color: var(--ink); font: 500 10px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+@media (max-width: 1180px) {
+  .admin-tpl__filters { grid-template-columns: 1fr 1fr; }
+}
