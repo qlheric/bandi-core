@@ -2,6 +2,14 @@
 
 更新：2026-12-19。本机 Portal 已接入真实 SMTP 适配器（TASK-109），未配置时 `smtp_ready=false`；**真实阿里云账号、实名认证、付款/开通、域名验证与 SMTP 密码必须由账号持有人本人完成**，不得通过本仓库或聊天传递密码。
 
+## 本机完成状态（2026-12-21）
+
+- 阿里云账号已实名并开通 DirectMail（华东1），域名 `qinlihang.com` 已注册并实名正常。
+- 发信域名 `mail.qinlihang.com` 验证通过；已配置 DKIM/SPF/DMARC/MX 四条 DNS 记录。
+- 触发邮件发信地址：`no-reply@mail.qinlihang.com`，SMTP 密码已在本机随机生成并只保存在 gitignored 的 `var\secrets\aliyun-directmail.json`。
+- 已用 Portal 的 `send_go_live_otp` 真实经 `smtpdm.aliyun.com:465` 发出测试邮件且账号持有人确认收到；临时隔离 Portal HTTP 的 `/api/portal/otp/go-live` 真实调用返回 200、`smtp_ready=true`、响应只含 `challenge_id`。
+- 本机 18086 控制台/watchdog 已用本地 helper 重新启动，环境含 SMTP 与 ClamAV 配置；如机器重启/控制台停止，运行 `var\secrets\start_console_with_aliyun.ps1` 重新加载（或按上表手工设置 env），不要把密文复制进仓库或聊天。
+
 ## 注册与开通步骤
 
 1. 打开 [阿里云邮件推送产品页](https://www.aliyun.com/product/directmail) 或 [DirectMail 控制台](https://dm.console.aliyun.com/)。
