@@ -6,11 +6,11 @@
 | 日期 | 2026-12-21 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-21 脑验收：文档边界/旧口径检查通过；全仓亲跑 3750 passed, 4 skipped, 0 failed） |
 | **_Boundary:**（只许动） | `README.md`、`docs/fde-portal-runbook.md`、`docs/fde-mail-adapter.md`、`docs/fde-aliyun-directmail-setup.md`、`docs/fde-l3-replay-intake.md`、`docs/fde-simulated-postgres-replay.md`、`docs/release-v0.1.0.md`（新增）、`.handoff/outbox/RESULT-112.md` |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件；允许 `.venv/Scripts/python.exe` 查证测试/脚本帮助、`git diff`/`git status` 只读；不得 commit/push/tag、不得联网、不得改 settings、不得调其它 agent、不得改业务代码/测试/配置/数据 |
 | **_Depends:_**（依赖） | 当前 HEAD `cc936e3`；用户同意按建议封版（开发第一版/v0.1.0 候选，非生产正式版）；TASK-069～111 已验收 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 5bdd3f2 |
 
 ## 1. 目标
 
