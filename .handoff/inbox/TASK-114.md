@@ -6,11 +6,11 @@
 | 日期 | 2026-12-22 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-22 脑验收：后端管理 API 16 passed；FDE UI/回归 79 passed；Console/Portal 回归 73 passed；真实 Chrome E2E 2 passed；build 成功） |
 | **_Boundary:**（只许动） | `v2/console/server.py`、`fde-ui/src/App.tsx`、`fde-ui/src/api.ts`、`fde-ui/src/styles.css`、`fde-ui/src/types.ts`、`tests/unit/test_console_fde_admin.py`（新增）、`tests/unit/test_fde_ui_admin.py`（新增，或扩展现有 FDE UI 静态测试）、`tests/unit/test_console_read_auth.py`（如需更新路由清单）、`tests/e2e/test_fde_admin_browser.py` + `.mjs`（可选新增）、现有 `tests/e2e/test_fde_gates_browser.py`（如需回归更新，不得弱化）、`docs/fde-portal-runbook.md`、`docs/release-v0.1.0.md`、`.handoff/outbox/RESULT-114.md`；另允许 `.gitignore` 的 `fde-ui/dist/**` 构建产物 |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、`fde-ui` 下 `npm run build`、Node/Chrome 本地 E2E（不联网）、`node --check`/静态检查；不得 commit/push/tag、不得联网、不得改 settings、不得调其它 agent、不得改 `v2/portal/*`（接口契约若确需改另开单）、不得改 `v2/fde/*`、`fde-portal`、`v2/console/console.js`、旧测试的安全断言 |
 | **_Depends:_**（依赖） | 当前 HEAD `eadb440`（TASK-113 已验收）；`v2.portal.admin` 已有 release_preview/publish_release/issue_client_invite/list_invites/revoke_client_invite/set_evidence_visibility 等内核；`v2.console.server.py` 已有 FDE 只读查询、`POST .../portal/publish`、`POST .../change-requests/{cr}/...` 与内部 token 鉴权；FDE UI 现只读 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 2c92873 |
 
 ## 1. 目标
 
