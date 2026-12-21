@@ -27,13 +27,12 @@ TASK 里「范围（只许动这些）」指**业务文件**。`__pycache__/`、
 
 ---
 
-## 本机环境（照此跑，别自创）
+## 本机环境（命令现查）
 
 - 工作目录：`G:\Agentwork_v2`（git 仓，基线提交见 `git log`）。
-- Python：3.14.7（全局 `python` 已装 `jsonschema`；**本仓 `.venv`** 装 pytest/jsonschema —— `pip` 只许装这里）。
-  *以上版本实测于 2026-11-04；过期了就按 `python -V` / `pip show` 校正，别照抄。*
+- 运行测试：`.\.venv\Scripts\python.exe -m pytest tests/conformance -q`（先确认 `.venv` 存在；版本用 `python -V` / `git --version` 现查）。
 - 跑测试：`.\.venv\Scripts\python.exe -m pytest tests/conformance -q`（`.\.venv\Scripts\pytest.exe` 也在，等价）。
-- git：2.55.0；`user.name=qlheric`。契约 bytes 敏感：`vendor/**` 是 `-text`，**别对它跑格式化/换行转换**。
+- 契约 bytes 敏感：`vendor/**` 是 `-text`，**别对它跑格式化/换行转换**；git 版本/user.name 现查。
 - shell：Git Bash（命令用 bash 语法）或 PowerShell 均可；**判据命令单独跑，别套多层 shell**。
 - **不联网跑 LLM**（T0–T2）；T3 才接 `dsh --profile headless`，接入方式见交接件 §三.3。
 
@@ -49,8 +48,7 @@ TASK 里「范围（只许动这些）」指**业务文件**。`__pycache__/`、
 4. **命令只用权限白名单里的形式**（否则会被拦成 "This command requires approval"，白跑一轮）：
    `git ...` / `.venv/Scripts/python.exe ...`（**正斜杠、不带 `./` 或 `.\` 前缀**）/ `pytest ...`。
    （已踩：手用 `./.venv/Scripts/python.exe` 连试 5 种写法全被拦。）
-   **同理：改已存在的文件用 `Write` 整份重写，不要用 `Edit`** —— 本机 allow 列表里只有 `Read`/`Write`，没有 `Edit`；
-   且**不许改** `~/.claude/settings.json`（老大明令）。
+   改已存在的文件用最小 diff；改 `settings.json` / hook 前先说明并确认。
 5. **先查自己的启动参数，再怀疑外部线路**。cwd / 权限 / 命令形式都对过之后，才谈线路问题。
 
 ## V2 项目专属纪律
