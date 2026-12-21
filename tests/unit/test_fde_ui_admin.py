@@ -305,6 +305,136 @@ def test_styles_define_admin_classes_and_narrow_layout() -> None:
     assert ".admin-row { flex-direction: column; align-items: stretch; }" in css
 
 
+# ================================================================ E. TASK-115：Change Request 管理面板
+
+def test_task115_api_functions_and_paths() -> None:
+    api = _api()
+    expected = {
+        "listChangeRequests": "/change-requests",
+        "assessChangeRequest": "/assess",
+        "emergencyLeadChangeRequest": "/emergency-lead",
+        "recordChangeRequestPostReview": "/post-review",
+    }
+    for fn, suffix in expected.items():
+        assert f"export async function {fn}(" in api, fn
+        block = api[api.index(f"export async function {fn}("):]
+        nxt = block.find("export async function ", 1)
+        body = block if nxt < 0 else block[:nxt]
+        assert suffix in body, (fn, suffix)
+    # 列表走 GET（getJson），三个动作走 POST（postJson）
+    lst = api[api.index("export async function listChangeRequests("):]
+    lst = lst[: lst.find("export async function ", 1) if lst.find("export async function ", 1) > 0 else len(lst)]
+    assert "getJson<ChangeRequestsResponse>" in lst
+    for fn in ("assessChangeRequest", "emergencyLeadChangeRequest", "recordChangeRequestPostReview"):
+        block = api[api.index(f"export async function {fn}("):]
+        nxt = block.find("export async function ", 1)
+        assert "postJson<ChangeRequestResponse>" in (block if nxt < 0 else block[:nxt]), fn
+    assert "encodeURIComponent(crId)" in api
+
+
+def test_task115_api_never_sends_actor_role() -> None:
+    api = _api()
+    start = api.index("export async function assessChangeRequest(")
+    section = api[start:]
+    assert "actor_role" not in section, "CR action 请求体不得传 actor_role"
+    # 只用服务端支持字段
+    for key in ("risk_tier:", "impact_analysis:", "catalog_ref", "catalog_version",
+                "decision:", "comment", "summary:", "evidence_refs:"):
+        assert key in section, key
+    # evidence_refs 直接传 string[]（不 JSON.stringify 成字符串）
+    assert "evidence_refs: input.evidence_refs" in section
+
+
+def test_task115_types_declare_cr_shapes() -> None:
+    types = _types()
+    for name in ("ChangeRequest", "ChangeRequestsResponse", "ChangeRequestApproval",
+                 "ChangeRequestPostReview", "AssessChangeRequestInput", "EmergencyLeadInput",
+                 "PostReviewInput", "ChangeRequestResponse"):
+        assert f"export interface {name}" in types, name
+    assert "export type AssessRiskTier = 'standard' | 'normal' | 'high' | 'emergency'" in types
+    cr = re.search(r"export interface ChangeRequest \{(.*?)\n\}", types, re.S).group(1)
+    for field in ("cr_id: string", "engagement_id: string", "title: string", "description: string",
+                  "status:", "risk_tier:", "impact_analysis: string", "assessed_by: string",
+                  "approvals: ChangeRequestApproval[]", "catalog_ref: string",
+                  "catalog_version: string", "post_review_due_at: string",
+                  "post_review: ChangeRequestPostReview"):
+        assert field in cr, field
+    resp = re.search(r"export interface ChangeRequestsResponse \{(.*?)\n\}", types, re.S).group(1)
+    assert "engagement_id: string" in resp and "change_requests: ChangeRequest[]" in resp
+
+
+def test_task115_app_imports_and_panel_copy() -> None:
+    app = _app()
+    admin = _admin_block()
+    for fn in ("listChangeRequests", "assessChangeRequest", "emergencyLeadChangeRequest",
+               "recordChangeRequestPostReview"):
+        assert fn in app, fn
+    # 面板标题与加载
+    assert "CHANGE REQUESTS" in admin
+    assert "loadCrs()" in admin
+    assert "useEffect(() => {\n    loadPreview()\n    loadInvites()\n    loadCrs()" in admin
+    # 权限/语义文案：FDE 评估不自动批准客户、Lead 首签仅 emergency、复盘不替代客户审批
+    assert "FDE 评估不自动批准客户 CR" in admin
+    assert "FDE Lead 首签仅对 emergency 档" in admin
+    assert "紧急复盘为紧急变更批准后的内部记录，不替代客户审批" in admin
+    assert "仅内部 Console" in admin
+    # CR 操作区不提供客户身份选项（不允许选择 client 身份代签）
+    cr_ops = admin[admin.index("admin-cr__ops"):]
+    for banned in ("client_approver", "client_reviewer", "client"):
+        assert banned not in cr_ops, banned
+    assert "不允许选择客户身份" in cr_ops
+
+
+def test_task115_actions_require_confirm_for_lead_and_are_not_auto() -> None:
+    admin = _admin_block()
+    # 三类动作不自动触发（useEffect 只加载列表）
+    eff = re.search(r"useEffect\(\(\) => \{(.*?)\}, \[engagementId\]\)", admin, re.S).group(1)
+    for fn in ("assessChangeRequest", "emergencyLeadChangeRequest", "recordChangeRequestPostReview"):
+        assert fn not in eff, fn
+        assert admin.count(fn + "(") == 1, fn
+    # Lead 首签必须 window.confirm，并明确 FDE Lead 身份
+    lead = admin[admin.index("const onEmergencyLead = (event: React.FormEvent) => {"):admin.index("const onPostReview")]
+    assert "window.confirm(" in lead
+    assert "FDE Lead 身份" in lead and "不代表客户决定" in lead
+    assert "emergencyLeadChangeRequest(engagementId, selectedCr.cr_id" in lead
+    # 评估/复盘/首签均防重复提交
+    for busy in ("assessBusy", "leadBusy", "reviewBusy"):
+        assert f"if (!selectedCr || {busy}) return" in admin, busy
+    assert "disabled={assessBusy || selectedCr.status !== 'requested'}" in admin
+    assert "disabled={leadBusy || !leadCanSubmit}" in admin
+    assert "disabled={reviewBusy || !reviewCanSubmit}" in admin
+
+
+def test_task115_error_display_and_refs_parsing() -> None:
+    admin = _admin_block()
+    for state in ("crsErr", "assessErr", "leadErr", "reviewErr"):
+        assert state in admin, state
+    assert "setCrsErr(errorText(cause))" in admin
+    assert "setAssessErr(errorText(cause))" in admin
+    assert "setLeadErr(errorText(cause))" in admin
+    assert "setReviewErr(errorText(cause))" in admin
+    # evidence_refs 文本 -> string[]（过滤空值）
+    assert "function parseEvidenceRefs(text: string): string[]" in _app()
+    assert "parseEvidenceRefs(" in admin
+    assert "const refs = parseEvidenceRefs(reviewRefsText)" in admin
+    assert "evidence_refs: refs" in admin
+    # 失败不吞错、不自动重试：只在 catch 里 setErr
+    assert ".catch((cause: unknown) => setAssessErr(errorText(cause)))" in admin
+
+
+def test_task115_cr_panel_does_not_touch_storage_or_url() -> None:
+    admin = _admin_block()
+    for banned in ("localStorage.", "sessionStorage", "document.cookie", "console.log(",
+                   "console.error(", "window.location", "history.", "indexedDB"):
+        assert banned not in admin, banned
+    # token 仍只经 api.ts 既有 header/localStorage key
+    api = _api()
+    assert "headers['X-Console-Token'] = token" in api
+    assert "bandi.console.token" in api
+    # CR 面板不用 section.panel（避免改变既有 TASK-114 三块 section.panel 结构）
+    assert '<div className="panel admin-cr">' in admin
+
+
 def test_fde_ui_dist_is_gitignored() -> None:
     ignore = (UI_DIR / ".gitignore").read_text(encoding="utf-8")
     assert "dist" in ignore

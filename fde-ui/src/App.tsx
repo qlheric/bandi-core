@@ -1,16 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ApiError,
+  assessChangeRequest,
+  emergencyLeadChangeRequest,
   getEngagement,
   issueInvite,
+  listChangeRequests,
   listEngagements,
   listInvites,
   previewRelease,
   publishRelease,
+  recordChangeRequestPostReview,
   revokeInvite,
   setEvidenceVisibility,
 } from './api'
 import type {
+  AssessRiskTier,
+  ChangeRequest,
   DataLevel,
   EngagementDetail,
   EngagementSummary,
@@ -988,8 +994,35 @@ function inviteState(row: InviteMeta): string {
   return '未使用'
 }
 
+/** TASK-115：紧急复盘 evidence_refs 输入 → string[]（按换行/逗号拆分、去空白、去空值；允许 [] 交后端内核校验）。 */
+function parseEvidenceRefs(text: string): string[] {
+  const out: string[] = []
+  for (const part of text.split(/[\n,，]/)) {
+    const ref = part.trim()
+    if (ref && !out.includes(ref)) out.push(ref)
+  }
+  return out
+}
+
+/** TASK-115：CR 状态展示标签（只读展示，不改变后端状态机）。 */
+function crStatusLabel(status: string): string {
+  if (status === 'requested') return 'requested（待 FDE 评估）'
+  if (status === 'pending_approval') return 'pending_approval（待批准）'
+  if (status === 'approved') return 'approved（已批准）'
+  if (status === 'rejected') return 'rejected（已拒绝）'
+  return status || '—'
+}
+
+/** TASK-115：紧急复盘是否逾期（无期限不显示逾期；期限不可解析按逾期 fail-closed 展示）。 */
+function postReviewOverdue(dueAt: string): boolean {
+  if (!dueAt) return false
+  const due = new Date(dueAt).getTime()
+  if (!Number.isFinite(due)) return true
+  return Date.now() >= due
+}
+
 /**
- * 管理（ADMIN）页：Release 预览/显式发布、客户邀请、证据可见性。
+ * 管理（ADMIN）页：Release 预览/显式发布、客户邀请、证据可见性、Change Request（TASK-115）。
  *
  * 安全约定（TASK-114）：
  * - 一次性邀请链接只存在本组件状态（内存），不写 localStorage / sessionStorage / cookie / URL / console；
@@ -1031,6 +1064,41 @@ function AdminView({
   const [evidenceErr, setEvidenceErr] = useState('')
   const [evidenceMsg, setEvidenceMsg] = useState('')
 
+  // TASK-115：Change Request（只读列表 + FDE 评估 / 紧急 Lead 首签 / 紧急复盘登记）
+  const [crs, setCrs] = useState<ChangeRequest[]>([])
+  const [crsBusy, setCrsBusy] = useState(false)
+  const [crsErr, setCrsErr] = useState('')
+  const [selectedCrId, setSelectedCrId] = useState('')
+  const [assessTier, setAssessTier] = useState<AssessRiskTier>('normal')
+  const [assessImpact, setAssessImpact] = useState('')
+  const [assessCatalogRef, setAssessCatalogRef] = useState('')
+  const [assessCatalogVersion, setAssessCatalogVersion] = useState('')
+  const [assessBusy, setAssessBusy] = useState(false)
+  const [assessErr, setAssessErr] = useState('')
+  const [assessMsg, setAssessMsg] = useState('')
+  const [leadDecision, setLeadDecision] = useState<'approved' | 'rejected'>('approved')
+  const [leadComment, setLeadComment] = useState('')
+  const [leadBusy, setLeadBusy] = useState(false)
+  const [leadErr, setLeadErr] = useState('')
+  const [leadMsg, setLeadMsg] = useState('')
+  const [reviewSummary, setReviewSummary] = useState('')
+  const [reviewRefsText, setReviewRefsText] = useState('')
+  const [reviewBusy, setReviewBusy] = useState(false)
+  const [reviewErr, setReviewErr] = useState('')
+  const [reviewMsg, setReviewMsg] = useState('')
+
+  const loadCrs = () => {
+    setCrsBusy(true)
+    setCrsErr('')
+    listChangeRequests(engagementId)
+      .then((rows) => {
+        setCrs(rows)
+        setSelectedCrId((prev) => (prev && rows.some((row) => row.cr_id === prev) ? prev : (rows[0]?.cr_id ?? '')))
+      })
+      .catch((cause: unknown) => setCrsErr(errorText(cause)))
+      .finally(() => setCrsBusy(false))
+  }
+
   const loadPreview = () => {
     setPreviewBusy(true)
     setPreviewErr('')
@@ -1057,8 +1125,19 @@ function AdminView({
   useEffect(() => {
     loadPreview()
     loadInvites()
+    loadCrs()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engagementId])
+
+  // 切换选中的 CR 时清空上一次的操作提示/错误（不自动提交任何动作）
+  useEffect(() => {
+    setAssessErr('')
+    setAssessMsg('')
+    setLeadErr('')
+    setLeadMsg('')
+    setReviewErr('')
+    setReviewMsg('')
+  }, [selectedCrId])
 
   const blockers = preview?.publish_blockers ?? []
 
@@ -1135,6 +1214,93 @@ function AdminView({
       })
       .catch((cause: unknown) => setEvidenceErr(errorText(cause)))
       .finally(() => setEvidenceBusy(''))
+  }
+
+  const selectedCr = crs.find((row) => row.cr_id === selectedCrId) ?? null
+  const leadDone = selectedCr ? selectedCr.approvals.some((a) => a.step === 'fde_lead') : false
+  const leadCanSubmit = Boolean(selectedCr && selectedCr.status === 'pending_approval' && !leadDone)
+  const hasPostReview = Boolean(selectedCr && selectedCr.post_review && selectedCr.post_review.reviewed_at)
+  const reviewCanSubmit = Boolean(
+    selectedCr && selectedCr.status === 'approved' && selectedCr.post_review_due_at && !hasPostReview,
+  )
+
+  const onAssess = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!selectedCr || assessBusy) return
+    if (!assessImpact.trim()) {
+      setAssessErr('impact_analysis 必填')
+      return
+    }
+    setAssessBusy(true)
+    setAssessErr('')
+    setAssessMsg('')
+    assessChangeRequest(engagementId, selectedCr.cr_id, {
+      risk_tier: assessTier,
+      impact_analysis: assessImpact,
+      catalog_ref: assessTier === 'standard' ? assessCatalogRef : '',
+      catalog_version: assessTier === 'standard' ? assessCatalogVersion : '',
+    })
+      .then((res) => {
+        setAssessMsg(
+          `CR ${res.change_request.cr_id} 评估已记录：status=${res.change_request.status} risk_tier=${res.change_request.risk_tier}（FDE 评估不自动批准客户 CR）`,
+        )
+        loadCrs()
+        onChanged()
+        loadPreview()
+      })
+      .catch((cause: unknown) => setAssessErr(errorText(cause)))
+      .finally(() => setAssessBusy(false))
+  }
+
+  const onEmergencyLead = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!selectedCr || leadBusy) return
+    const ok = window.confirm(
+      '确认以 FDE Lead 身份记录该紧急 CR 的首次签批？该操作由后端固定 actor_role=fde_lead，不代表客户决定。',
+    )
+    if (!ok) return
+    setLeadBusy(true)
+    setLeadErr('')
+    setLeadMsg('')
+    emergencyLeadChangeRequest(engagementId, selectedCr.cr_id, {
+      decision: leadDecision,
+      comment: leadComment,
+    })
+      .then((res) => {
+        setLeadMsg(
+          `FDE Lead 首签已记录（decision=${leadDecision}）：status=${res.change_request.status}，后续步骤由客户在 Portal 自行决定`,
+        )
+        loadCrs()
+        onChanged()
+        loadPreview()
+      })
+      .catch((cause: unknown) => setLeadErr(errorText(cause)))
+      .finally(() => setLeadBusy(false))
+  }
+
+  const onPostReview = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!selectedCr || reviewBusy) return
+    const refs = parseEvidenceRefs(reviewRefsText)
+    setReviewBusy(true)
+    setReviewErr('')
+    setReviewMsg('')
+    recordChangeRequestPostReview(engagementId, selectedCr.cr_id, {
+      summary: reviewSummary,
+      evidence_refs: refs,
+    })
+      .then((res) => {
+        setReviewMsg(
+          `紧急 CR ${res.change_request.cr_id} 的复盘已登记（不可重复覆盖；仅内部记录，不替代客户审批）`,
+        )
+        setReviewSummary('')
+        setReviewRefsText('')
+        loadCrs()
+        onChanged()
+        loadPreview()
+      })
+      .catch((cause: unknown) => setReviewErr(errorText(cause)))
+      .finally(() => setReviewBusy(false))
   }
 
   return (
@@ -1357,6 +1523,175 @@ function AdminView({
           <p className="note">还没有证据。</p>
         )}
       </Panel>
+      {/* TASK-115：CHANGE REQUESTS（仅内部 Console；复用既有 POST 路由，actor_role 由后端固定） */}
+      <div className="panel admin-cr">
+        <header className="panel__head">
+          <div>
+            <span className="panel__kicker">FDE ASSESS · EMERGENCY LEAD · POST-REVIEW</span>
+            <h2>CHANGE REQUESTS</h2>
+          </div>
+          <button className="ghost-btn" type="button" onClick={loadCrs} disabled={crsBusy}>
+            {crsBusy ? '读取中…' : '刷新 CR 列表'}
+          </button>
+        </header>
+        <p className="admin-hint">
+          仅内部 Console：CR 列表只读显示。FDE 评估不自动批准客户 CR（standard 档需命中预授权目录的 catalog_ref + catalog_version，由后端最终校验）；FDE Lead 首签仅对 emergency 档，由后端固定 actor_role=fde_lead；紧急复盘为紧急变更批准后的内部记录，不替代客户审批。客户决定仍在客户 Portal 完成。
+        </p>
+        {crsErr && <p className="admin-error">读取 CR 失败：{crsErr}</p>}
+        {crs.length > 0 ? (
+          <div className="admin-table">
+            {crs.map((row) => {
+              const tier = row.risk_tier || '未评估'
+              const due = row.post_review_due_at || ''
+              const overdue = postReviewOverdue(due)
+              const reviewed = Boolean(row.post_review && row.post_review.reviewed_at)
+              const selected = row.cr_id === selectedCrId
+              return (
+                <div className={`admin-row admin-cr__row ${selected ? 'is-selected' : ''}`} key={row.cr_id}>
+                  <div className="admin-row__main">
+                    <b>{row.title || row.cr_id}</b>
+                    <small>
+                      状态：{crStatusLabel(row.status)} · 风险档：{tier}
+                      {row.assessed_by ? ` · 评估人 ${row.assessed_by}` : ''}
+                      {row.impact_analysis ? ` · 影响：${row.impact_analysis}` : ''}
+                    </small>
+                    <small>
+                      {due ? `复盘期限：${due}${reviewed ? ' · 已复盘' : overdue ? ' · 复盘逾期' : ' · 未复盘'}` : '无复盘期限'}
+                      {row.catalog_ref ? ` · 目录 ${row.catalog_ref}@${row.catalog_version}` : ''}
+                      {row.approvals && row.approvals.length > 0
+                        ? ` · 签批步骤：${row.approvals.map((a) => `${a.step}:${a.decision}`).join(' → ')}`
+                        : ''}
+                    </small>
+                    {reviewed && row.post_review.summary && (
+                      <small>
+                        复盘：{row.post_review.summary} · 引用 {(row.post_review.evidence_refs ?? []).join(', ') || '—'}
+                        {row.post_review.reviewed_by ? ` · 登记人 ${row.post_review.reviewed_by}` : ''}
+                        {row.post_review.reviewed_at ? ` @ ${row.post_review.reviewed_at}` : ''}
+                      </small>
+                    )}
+                    <code>{row.cr_id}</code>
+                  </div>
+                  <div className="admin-row__actions">
+                    <button
+                      className={`admin-btn ${selected ? 'is-active' : ''}`}
+                      type="button"
+                      onClick={() => setSelectedCrId(row.cr_id)}
+                    >
+                      {selected ? '当前选中' : '选择操作'}
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        ) : (
+          <p className="note">{crsBusy ? '正在读取 CR 列表…' : '还没有 Change Request。'}</p>
+        )}
+
+        {selectedCr && (
+          <div className="admin-cr__ops">
+            <p className="admin-hint">
+              当前操作 CR：<code>{selectedCr.cr_id}</code> · {selectedCr.title} · 状态 {selectedCr.status} · 风险档{' '}
+              {selectedCr.risk_tier || '未评估'}
+            </p>
+
+            <div className="admin-cr__op">
+              <strong>FDE 评估</strong>
+              <p className="admin-hint">
+                仅 status=requested 可评估；standard 档必须命中预授权目录（catalog_ref + catalog_version），否则后端拒绝；normal / high / emergency 进入待客户批准。FDE 评估不自动批准客户 CR。
+              </p>
+              <form className="admin-form" onSubmit={onAssess}>
+                <label>
+                  <span>RISK_TIER</span>
+                  <select value={assessTier} onChange={(e) => setAssessTier(e.target.value as AssessRiskTier)}>
+                    <option value="standard">standard（需预授权目录）</option>
+                    <option value="normal">normal</option>
+                    <option value="high">high</option>
+                    <option value="emergency">emergency</option>
+                  </select>
+                </label>
+                <label>
+                  <span>IMPACT_ANALYSIS</span>
+                  <textarea
+                    rows={2}
+                    value={assessImpact}
+                    onChange={(e) => setAssessImpact(e.target.value)}
+                    placeholder="影响分析（必填）"
+                  />
+                </label>
+                {assessTier === 'standard' && (
+                  <>
+                    <label>
+                      <span>CATALOG_REF</span>
+                      <input type="text" value={assessCatalogRef} onChange={(e) => setAssessCatalogRef(e.target.value)} placeholder="预授权目录条目 id" autoComplete="off" />
+                    </label>
+                    <label>
+                      <span>CATALOG_VERSION</span>
+                      <input type="text" value={assessCatalogVersion} onChange={(e) => setAssessCatalogVersion(e.target.value)} placeholder="预授权目录版本" autoComplete="off" />
+                    </label>
+                  </>
+                )}
+                <button className="admin-btn admin-btn--primary" type="submit" disabled={assessBusy || selectedCr.status !== 'requested'}>
+                  {assessBusy ? '提交中…' : '提交 FDE 评估'}
+                </button>
+              </form>
+              {assessErr && <p className="admin-error">评估失败：{assessErr}</p>}
+              {assessMsg && <p className="admin-ok">{assessMsg}</p>}
+            </div>
+
+            {selectedCr.risk_tier === 'emergency' && (
+              <div className="admin-cr__op">
+                <strong>紧急 Lead 首签（FDE Lead 身份，仅 emergency CR）</strong>
+                <p className="admin-hint">
+                  仅在 emergency CR 处于 pending_approval 且尚无 fde_lead 步骤时可用；提交前会再次确认。该步骤由后端固定 actor_role=fde_lead，不代表客户批准，也不允许选择客户身份。
+                </p>
+                <form className="admin-form" onSubmit={onEmergencyLead}>
+                  <label>
+                    <span>DECISION</span>
+                    <select value={leadDecision} onChange={(e) => setLeadDecision(e.target.value as 'approved' | 'rejected')}>
+                      <option value="approved">approved</option>
+                      <option value="rejected">rejected</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>COMMENT</span>
+                    <textarea rows={2} value={leadComment} onChange={(e) => setLeadComment(e.target.value)} placeholder="签批备注（可选）" />
+                  </label>
+                  <button className="admin-btn admin-btn--primary" type="submit" disabled={leadBusy || !leadCanSubmit}>
+                    {leadBusy ? '提交中…' : '记录 FDE Lead 首签'}
+                  </button>
+                </form>
+                {leadErr && <p className="admin-error">首签失败：{leadErr}</p>}
+                {leadMsg && <p className="admin-ok">{leadMsg}</p>}
+              </div>
+            )}
+
+            {selectedCr.risk_tier === 'emergency' && (
+              <div className="admin-cr__op">
+                <strong>紧急复盘登记（仅 emergency CR 批准后）</strong>
+                <p className="admin-hint">
+                  仅已批准且带 24h 复盘期限的 emergency CR 可登记；已登记过复盘不可重复覆盖（后端拒绝）。复盘为内部记录，不替代客户审批。
+                </p>
+                <form className="admin-form" onSubmit={onPostReview}>
+                  <label>
+                    <span>SUMMARY</span>
+                    <textarea rows={2} value={reviewSummary} onChange={(e) => setReviewSummary(e.target.value)} placeholder="复盘结论（必填）" />
+                  </label>
+                  <label>
+                    <span>EVIDENCE_REFS</span>
+                    <textarea rows={2} value={reviewRefsText} onChange={(e) => setReviewRefsText(e.target.value)} placeholder="每行或逗号分隔一条引用标识" />
+                  </label>
+                  <button className="admin-btn admin-btn--primary" type="submit" disabled={reviewBusy || !reviewCanSubmit}>
+                    {reviewBusy ? '提交中…' : '登记紧急复盘'}
+                  </button>
+                </form>
+                {reviewErr && <p className="admin-error">复盘登记失败：{reviewErr}</p>}
+                {reviewMsg && <p className="admin-ok">{reviewMsg}</p>}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   )
 }

@@ -2042,6 +2042,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "invites":
             self._serve_fde_invites_list(urllib.parse.unquote(parts[2]))
             return
+        # TASK-115：FDE 管理台 Change Request 列表（只读；内部读 token 闸已在上层统一校验；portal-only 已 404）
+        if (len(parts) == 4 and parts[:2] == ["fde", "engagements"]
+                and parts[3] == "change-requests"):
+            self._serve_fde_change_requests_list(urllib.parse.unquote(parts[2]))
+            return
         if parts == ["agents"]:
             self._serve_agents()
             return
@@ -2733,6 +2738,36 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._send_coded_error(500, "io_error", "读取失败")
             return
         self._send_json(200, {"engagement_id": engagement_id, "invites": rows})
+
+    def _serve_fde_change_requests_list(self, engagement_id: str) -> None:
+        """`GET /api/fde/engagements/{eid}/change-requests` —— CR 列表（只读，TASK-115）。
+
+        已过内部读 token 闸（portal-only 已 404）。调用 `v2.portal.admin.list_change_requests`，
+        返回 `{engagement_id, change_requests: rows}`（与 CLI `cr list --json` 同 shape）。
+        engagement 不存在 / id 非法 → 404 not_found；坏 JSON / IO → 安全 500（不吐 traceback）；
+        只读：不写任何业务文件、不写审计。
+        """
+        try:
+            rows = portal_admin_mod.list_change_requests(Path(self.app.data_dir), engagement_id)
+        except portal_snapshots_mod.SnapshotError:
+            self._send_coded_error(404, "not_found", "没有这个 Engagement")
+            return
+        except portal_cr_mod.ChangeRequestError as exc:
+            code = str(exc.code or "error")
+            if code in ("invalid", "not_found"):
+                self._send_coded_error(404, "not_found", "没有这个 Engagement")
+            elif code == "corrupt":
+                self._send_coded_error(500, "cr_corrupt", "读取 CR 失败")
+            else:
+                self._send_coded_error(500, "cr_read_error", "读取 CR 失败")
+            return
+        except (ValueError, TypeError):
+            self._send_coded_error(404, "not_found", "没有这个 Engagement")
+            return
+        except OSError:
+            self._send_coded_error(500, "io_error", "读取失败")
+            return
+        self._send_json(200, {"engagement_id": engagement_id, "change_requests": rows})
 
     def _serve_fde_invite_issue(self, engagement_id: str, body: Mapping[str, Any]) -> None:
         """`POST /api/fde/engagements/{eid}/invites` —— 签发客户邀请（TASK-114，已过内部 token 闸）。

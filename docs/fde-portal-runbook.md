@@ -136,6 +136,8 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
   - `POST /api/fde/engagements/{eid}/invites/{invite_id}/revoke`：body 可空 `{actor_email?, reason?}`；成功 200 返回邀请 metadata（含 `revoked_at`），连带撤销其会话；邀请不存在或不属于该 engagement → 404。写流水 `fde.invite.revoke`。
   - `POST /api/fde/engagements/{eid}/evidence/{evidence_id}/visibility`：body `{visibility: "client"|"internal", actor_email?}`；成功 200 `{"evidence": ...}`；**只改候选，不自动发布**。坏值 400，不存在 404。写流水 `fde.evidence.visibility`。
   - 既有 `POST /api/fde/engagements/{eid}/portal/publish` 行为不变；blocker 时 409 `emergency_post_review_overdue`。
+- **TASK-115 新增（仅内部 Console，token 保护；portal-only 一律 404）**：
+  - `GET /api/fde/engagements/{eid}/change-requests`：CR 列表（只读；返回 `{engagement_id, change_requests}`，与 CLI `cr list --json` 同 shape；engagement 不存在 → 404；不写任何业务文件/审计/流水）。三个 CR action 路由（`assess` / `emergency-lead` / `post-review`）为既有路由，复用不改内核：actor_role 固定（assess=fde、emergency-lead=fde_lead、post-review=fde），body 不接受 actor_role 提权。
 
 ### 3.4 FDE 重型管理台（内部工作台 `/fde/` 管理页，TASK-114 第一片）
 
@@ -144,7 +146,14 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 - **RELEASE**：进入页面自动只读预览（`GET .../portal/preview`），显示当前已发布 sha / 发布时间 / 发布人、候选 sha、是否有变化、`publish_blockers`；「刷新预览」重新读取；「发布到客户 Portal」必须人工点击并在 `window.confirm` 中确认后调用既有 `POST .../portal/publish`；有 blocker 时按钮禁用（后端仍 409 兜底）；**绝不自动发布**。
 - **INVITATIONS**：表单 email / name / role（client_reviewer / client_approver）/ approval_role（reviewer 时禁用并清空）/ ttl_hours（默认 24）→「签发邀请」。成功后**只在当前页面组件内存中**以只读 `<textarea>` 显示一次性 `invite_url`，文案提示「只显示一次，刷新/切走后不再显示，请立即发送；不要写入仓库/日志/聊天」；链接不写 localStorage / sessionStorage / cookie / URL / console（仅内部 token 继续用既有 `bandi.console.token` 键）。点「刷新列表」、撤销、切换项目或刷新页面后一次性链接清空。列表显示 email / name / role / approval_role / 状态（未使用 / 已使用 / 已过期 / 已撤销）/ 过期时间 / invite_id；未撤销且未使用的行有「撤销」按钮（`window.confirm` 后调用 revoke → 刷新列表）。提交中防重复点击；错误只显示安全 `code: message`。
 - **EVIDENCE VISIBILITY**：列出证据 kind / evidence_id / 可见性 / 是否失效 / AC；「设为 internal」「设为 client」按钮（已处于该值或已失效时禁用）；成功提示明确「仅候选；需到 Release 显式发布才进入客户 Portal 当前版本」，**不自动发布**。
-- **本片不含**：Change Request 评估 / 紧急 CR 首签 / 复盘登记 UI（仍用 `scripts/fde_portal_admin.py cr ...`，UI 放 TASK-115）。
+- **CHANGE REQUESTS（TASK-115，第二片）**：管理页同上新增 `CHANGE REQUESTS` 面板（针对当前选中 Engagement）：
+  - 只读列出 CR：`title` / `cr_id` / `status`（requested / pending_approval / approved / rejected）/ `risk_tier` / `assessed_by` / `impact_analysis` / 复盘期限与是否已复盘/逾期 / 目录信息 / 签批步骤；`刷新 CR 列表` 重新读取；错误只显示安全 `code: message`。
+  - 选中一条 CR 后显示操作区（切换到另一条 CR 会清空上一次提示/错误，不自动提交）：
+    - **FDE 评估**：risk_tier（standard / normal / high / emergency）+ impact_analysis（必填）+（standard 时显示）catalog_ref / catalog_version → 既有 `POST .../assess`。standard 需命中预授权目录，否则后端 409 `standard_not_preauthorized`；其它档进入待客户批准。**FDE 评估不自动批准客户 CR**；仅 `requested` 状态可提交（按钮禁用 + 后端校验）。
+    - **紧急 Lead 首签**：仅当选中 CR 的 `risk_tier === emergency` 时显示；decision（approved / rejected）+ comment；提交前 `window.confirm` 明确「以 FDE Lead 身份记录首次签批，不代表客户决定」→ 既有 `POST .../emergency-lead`。后端固定 `actor_role=fde_lead`，UI 不提供客户身份选项；仅 `pending_approval` 且尚无 `fde_lead` 步骤时可用（后端仍校验 wrong_step / self_approval / already_decided）。
+    - **紧急复盘登记**：仅 emergency CR 显示；summary（必填）+ evidence_refs（textarea，按换行/逗号拆分、去空、去重为 `string[]`，允许传空数组由内核拒绝）→ 既有 `POST .../post-review`。后端固定 `actor_role=fde`；仅已批准且带 24h 复盘期限、未登记过复盘的 emergency CR 可登记（重复登记后端 409）；**复盘为内部记录，不替代客户审批**，不自动登记。
+  - 所有写操作提交中防重复提交；只读 `GET .../change-requests` 用于列表刷新。**本片不含**客户 Portal 的 CR 决策/上传/截图。
+  - 权限提醒：以上全部仅内部 Console（`X-Console-Token` + 内部监听）；FDE 评估、Lead 首签、复盘登记都不能代替客户在 Portal 的批准决定，也不得在 UI 或请求体冒充客户身份（`actor_role` 由后端固定，body 传入也会被忽略）。
 
 ---
 
@@ -159,6 +168,8 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 
 # TASK-114 重型管理台：后端路由 + 前端静态守护（定向）
 .venv/Scripts/python.exe -m pytest tests/unit/test_console_fde_admin.py tests/unit/test_fde_ui_admin.py -q -p no:cacheprovider
+# TASK-115 CR 管理：列表 GET + 既有三类 action + UI 静态守护（定向）
+.venv/Scripts/python.exe -m pytest tests/unit/test_console_fde_cr.py tests/unit/test_fde_ui_admin.py -q -p no:cacheprovider
 ```
 
 - 集成测试会自动挑选可用的 Java（可用环境变量 `M1_JAVA` 覆盖为 java.exe 绝对路径）；M1 class 要求 **Java 21+**，版本不满足会直接报错而不是静默回落。
@@ -172,6 +183,8 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 .venv/Scripts/python.exe -m pytest tests/e2e/test_fde_gates_browser.py -q -p no:cacheprovider -s
 # FDE 重型管理台第一片（TASK-114：预览/发布、邀请一次性链接、证据可见性；不打印 raw invite token）
 .venv/Scripts/python.exe -m pytest tests/e2e/test_fde_admin_browser.py -q -p no:cacheprovider -s
+# FDE 重型管理台第二片（TASK-115：CR 面板：评估 / 紧急 Lead 首签 / 紧急复盘；不打印 raw token）
+.venv/Scripts/python.exe -m pytest tests/e2e/test_fde_cr_admin_browser.py -q -p no:cacheprovider -s
 ```
 
 需要本机有 Chrome/Edge 与 Node；环境不满足时会明确 skip（并给出原因），不会假绿。
@@ -188,12 +201,13 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 - **状态自查**：`GET /api/portal/engagement` 顶层 `smtp_ready`（布尔）；适配器的安全诊断只返回布尔/计数，不返回密码、地址原文或 argv 原文。
 - **Portal Go-Live OTP 前端入口（v0.1.x 已接入，TASK-113）**：`smtp_ready=true` 时客户 Approver 在 Requests 页点击“发送邮箱验证码”→ 查收邮件 → 手动输入 6 位数字验证码 → “以业务/风险批准人身份批准 Go-Live”调用既有 `/api/portal/approvals/go-live`；`smtp_ready=false` 时按钮禁用并提示“OTP 通道未配置”（fail-closed）。challenge_id 与验证码只存在页面组件内存，不写 localStorage/sessionStorage/cookie/URL/console/日志；快照/会话/审批身份/通道状态变化时自动清零；不自动替用户输入或重试。
 - **FDE 重型管理台第一片（TASK-114）**：内部工作台 `/fde/`「管理」页已提供 Release 预览/显式发布、客户邀请签发（一次性链接仅内存显示）/列表/撤销、证据可见性切换（不自动发布）；见 §3.4。
+- **FDE 重型管理台第二片（TASK-115）**：同一「管理」页新增 CHANGE REQUESTS 面板（只读列表 + FDE 评估 + 紧急 Lead 首签 + 紧急复盘登记，复用既有 POST 路由与内核规则；见 §3.4）。
 
 ### 5.2 仍未启用 / 未完成（不要描述成已完成）
 
 - **生命周期**：客户四步/内部五段仍为旧 `stage` 映射的显示投影（`source=legacy_stage_mapping`）；事件账内核已交付，但**尚未接入 Portal 写入**，也尚未改为由签认事件账推导（D-002/D-039 技术债）。旧数据未迁移。
 - **核心索引顾问**：仅完成自包含合成基准实验（14 条合成用例 + 10 条负例；`evidence_level=synthetic_only`、`l3_acceptance=false`、`dba_reviewed=false`，见 [`docs/fde-index-advisor-experiment.md`](fde-index-advisor-experiment.md)）、L3 脱敏回放入场包校验/导入（`l3_acceptance` 恒为 `false`，见 [`docs/fde-l3-replay-intake.md`](fde-l3-replay-intake.md)），以及开发阶段的**本地模拟 PostgreSQL 18.1 + 真实 EXPLAIN synthetic 基准**（`scripts/fde_sim_pg.py`；产物在 gitignored 的 `var/fde-sim-pg/`、`var/fde-sim/`；`source=synthetic`、`l3_acceptance=false`、`dba_reviewed=false`，见 [`docs/fde-simulated-postgres-replay.md`](fde-simulated-postgres-replay.md)）。**真实 L3 / 真实历史脱敏数据、独立 DBA ground truth 与复核、反事实 EXPLAIN 仍未做、不得冒充；模拟库不是生产数据库。**
-- **Template Catalog**：仅到契约内核（未接 API / UI / CLI / 持久化）；**FDE 重型管理台**只完成第一片（TASK-114：release 预览/发布、客户邀请、证据可见性）；**Change Request 评估 / 紧急 CR 首签 / 复盘登记 UI 未做（待 TASK-115）**，仍走 `scripts/fde_portal_admin.py cr ...`。
+- **Template Catalog**：仅到契约内核（未接 API / UI / CLI / 持久化）；**FDE 重型管理台**已含两片（TASK-114：release 预览/发布、客户邀请、证据可见性；TASK-115：Change Request 列表 / FDE 评估 / 紧急 Lead 首签 / 紧急复盘登记）。**事件账未接 Portal 写入、Template Catalog 仅契约、真实 L3 未做**（见上）。
 - **存量 Portal 数据**：未做自动迁移；存量 engagement 首次发布见 §3 的 `release preview` → `release publish` 流程。
 - ~~**SSE**：内部读认证开启后 `/api/events` 401，实时推送退化为前端 15 秒轮询~~ → **v0.1.x 已补（TASK-113）**：Console 改为 fetch 流 + `X-Console-Token` 请求头，内部读认证下实时可用；未认证/401 取消/断流仍 15 秒轮询兜底（见 §1.1）。
 - **真实部署前安全配置复核**：SMTP 密码轮换、密钥从本机 gitignored 文件迁到部署环境受控密钥管理、ClamAV 病毒库更新与扫描器启用决策仍未做。
@@ -215,6 +229,6 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 | `fde/portal/audit.jsonl` | Portal 审计（append-only） |
 | `fde/portal/audit-outbox/` | 待补写审计事件（原子写，成功后删除） |
 
-- **不要手工编辑**审计文件、发布指针或快照文件；发布与可见性变更一律走 `fde_portal_admin.py` 或内部工作台「管理」页（TASK-114）。
+- **不要手工编辑**审计文件、发布指针或快照文件；发布、可见性与 CR 管理（评估 / 紧急 Lead 首签 / 紧急复盘）一律走 `fde_portal_admin.py` 或内部工作台「管理」页（TASK-114 / TASK-115）。
 - 备份时保留**整个 `data_dir`**；其中可能含客户数据与证据文件，按数据分级要求保管与传输。`var\secrets\` 另按本机密钥纪律管理，**不进备份仓库/不入库**。
 - 恢复时整体还原 `data_dir`，不要只挑单个 JSON 文件拼接。

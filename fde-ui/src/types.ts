@@ -245,3 +245,86 @@ export interface InviteIssueResponse extends InviteMeta {
 export interface UpdateEvidenceResponse {
   evidence: Evidence
 }
+
+// ---------------------------------------------------------------- TASK-115：Change Request（FDE 管理台）
+
+/** CR 状态（v2.portal.change_requests.STATUSES） */
+export type ChangeRequestStatus = 'requested' | 'pending_approval' | 'approved' | 'rejected'
+/** CR 风险档；未评估时后端为 "" */
+export type ChangeRequestRiskTier = '' | 'standard' | 'normal' | 'high' | 'emergency'
+/** 内核批准的 risk_tier select 取值 */
+export type AssessRiskTier = 'standard' | 'normal' | 'high' | 'emergency'
+
+export interface ChangeRequestApproval {
+  step: string
+  email: string
+  role: string
+  approval_role: string
+  decision: string
+  comment: string
+  at: string
+  catalog_ref?: string
+  catalog_version?: string
+}
+
+/** 紧急 CR 24h 复盘记录（内核 post_review；登记前为 {}） */
+export interface ChangeRequestPostReview {
+  summary?: string
+  evidence_refs?: string[]
+  reviewed_by?: string
+  reviewed_at?: string
+}
+
+/** 与 v2.portal.change_requests.ChangeRequest.as_dict() 同形（GET .../change-requests 行） */
+export interface ChangeRequest {
+  cr_id: string
+  engagement_id: string
+  title: string
+  description: string
+  rationale: string
+  expected_date: string
+  affected_ac_ids: string[]
+  submitted_by_email: string
+  status: ChangeRequestStatus | string
+  risk_tier: ChangeRequestRiskTier | string
+  impact_analysis: string
+  assessed_by: string
+  created_at: string
+  updated_at: string
+  approvals: ChangeRequestApproval[]
+  catalog_ref: string
+  catalog_version: string
+  post_review_due_at: string
+  post_review: ChangeRequestPostReview
+}
+
+/** GET .../change-requests 响应 */
+export interface ChangeRequestsResponse {
+  engagement_id: string
+  change_requests: ChangeRequest[]
+}
+
+/** POST .../assess 请求体（不传 actor_role；后端固定 fde） */
+export interface AssessChangeRequestInput {
+  risk_tier: AssessRiskTier
+  impact_analysis: string
+  catalog_ref?: string
+  catalog_version?: string
+}
+
+/** POST .../emergency-lead 请求体（不传 actor_role；后端固定 fde_lead） */
+export interface EmergencyLeadInput {
+  decision: 'approved' | 'rejected'
+  comment?: string
+}
+
+/** POST .../post-review 请求体（不传 actor_role；后端固定 fde） */
+export interface PostReviewInput {
+  summary: string
+  evidence_refs: string[]
+}
+
+/** 三个 CR action 路由的共同响应形状 */
+export interface ChangeRequestResponse {
+  change_request: ChangeRequest
+}

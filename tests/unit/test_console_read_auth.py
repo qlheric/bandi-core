@@ -182,6 +182,7 @@ PROTECTED_GETS = (
     "/api/audit",
     "/api/fde/engagements/e1/portal/preview",
     "/api/fde/engagements/e1/invites",
+    "/api/fde/engagements/e1/change-requests",   # TASK-115
 )
 
 

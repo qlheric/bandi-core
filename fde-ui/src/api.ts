@@ -1,10 +1,16 @@
 import type {
+  AssessChangeRequestInput,
+  ChangeRequest,
+  ChangeRequestResponse,
+  ChangeRequestsResponse,
+  EmergencyLeadInput,
   EngagementDetail,
   EngagementSummary,
   InviteIssueInput,
   InviteIssueResponse,
   InvitesResponse,
   InviteMeta,
+  PostReviewInput,
   PublishResponse,
   ReleasePreview,
   UpdateEvidenceResponse,
@@ -202,6 +208,66 @@ export async function setEvidenceVisibility(
   if (actorEmail && actorEmail.trim()) body.actor_email = actorEmail.trim()
   return postJson<UpdateEvidenceResponse>(
     `/api/fde/engagements/${encodeURIComponent(id)}/evidence/${encodeURIComponent(evidenceId)}/visibility`,
+    body,
+  )
+}
+
+// ---------------------------------------------------------------- TASK-115：Change Request（FDE 管理台）
+
+/** CR 列表（只读；与 CLI `cr list --json` 同 shape）。 */
+export async function listChangeRequests(id: string): Promise<ChangeRequest[]> {
+  const payload = await getJson<ChangeRequestsResponse>(
+    `/api/fde/engagements/${encodeURIComponent(id)}/change-requests`,
+  )
+  return payload.change_requests ?? []
+}
+
+/** FDE 影响评估（既有 POST .../assess；actor_role 由后端固定 fde，body 不传）。 */
+export async function assessChangeRequest(
+  id: string,
+  crId: string,
+  input: AssessChangeRequestInput,
+): Promise<ChangeRequestResponse> {
+  const body: Record<string, string> = {
+    risk_tier: input.risk_tier,
+    impact_analysis: input.impact_analysis,
+  }
+  if (input.catalog_ref && input.catalog_ref.trim()) body.catalog_ref = input.catalog_ref.trim()
+  if (input.catalog_version && input.catalog_version.trim()) {
+    body.catalog_version = input.catalog_version.trim()
+  }
+  return postJson<ChangeRequestResponse>(
+    `/api/fde/engagements/${encodeURIComponent(id)}/change-requests/${encodeURIComponent(crId)}/assess`,
+    body,
+  )
+}
+
+/** 紧急 CR 的 FDE Lead 首签（既有 POST .../emergency-lead；actor_role 由后端固定 fde_lead，不传）。 */
+export async function emergencyLeadChangeRequest(
+  id: string,
+  crId: string,
+  input: EmergencyLeadInput,
+): Promise<ChangeRequestResponse> {
+  const body: Record<string, string> = { decision: input.decision }
+  if (input.comment && input.comment.trim()) body.comment = input.comment.trim()
+  return postJson<ChangeRequestResponse>(
+    `/api/fde/engagements/${encodeURIComponent(id)}/change-requests/${encodeURIComponent(crId)}/emergency-lead`,
+    body,
+  )
+}
+
+/** 紧急 CR 24h 复盘登记（既有 POST .../post-review；actor_role 由后端固定 fde，不传；evidence_refs 为 string[]）。 */
+export async function recordChangeRequestPostReview(
+  id: string,
+  crId: string,
+  input: PostReviewInput,
+): Promise<ChangeRequestResponse> {
+  const body: Record<string, unknown> = {
+    summary: input.summary,
+    evidence_refs: input.evidence_refs,
+  }
+  return postJson<ChangeRequestResponse>(
+    `/api/fde/engagements/${encodeURIComponent(id)}/change-requests/${encodeURIComponent(crId)}/post-review`,
     body,
   )
 }

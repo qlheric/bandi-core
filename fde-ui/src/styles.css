@@ -492,3 +492,15 @@ code { font-family: var(--mono); }
   .admin-row { flex-direction: column; align-items: stretch; }
   .rail__nav { flex-wrap: wrap; }
 }
+
+/* ── TASK-115：FDE 管理台 Change Request 面板 ─────────────────── */
+.admin-cr { grid-column: 1 / -1; }
+.admin-cr__row.is-selected { border-left: 2px solid var(--cyan); }
+.admin-cr__ops { margin-top: 14px; display: flex; flex-direction: column; gap: 12px; }
+.admin-cr__op { border: 1px solid var(--line); padding: 12px; background: rgba(255,255,255,.02); }
+.admin-cr__op > strong { display: block; margin-bottom: 8px; font: 700 10px/1.3 var(--mono); color: var(--cyan); letter-spacing: .06em; }
+.admin-form textarea {
+  width: 100%; box-sizing: border-box; resize: vertical; background: rgba(0,0,0,.25); color: var(--ink);
+  border: 1px solid var(--line); padding: 7px 9px; font: 500 10px/1.5 var(--mono);
+}
+.admin-form textarea:focus { border-color: var(--line-hot); }
