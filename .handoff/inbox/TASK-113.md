@@ -6,11 +6,11 @@
 | 日期 | 2026-12-22 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-22 脑验收：OTP UI 49 passed；SSE/Console 180 passed；Portal 回归 103 passed；真实 Chrome E2E 2 passed；构建/语法通过） |
 | **_Boundary:**（只许动） | `fde-portal/src/App.tsx`、`fde-portal/src/api.ts`、`fde-portal/src/types.ts`、`fde-portal/src/styles.css`、`v2/console/console.js`、`tests/unit/test_portal_static.py`、`tests/unit/test_portal_otp_ui.py`（新增）、`tests/unit/test_console_sse_client.py`（新增）、`tests/e2e/test_portal_browser.py`（如需）、`tests/e2e/test_portal_otp_browser.py`/对应 `.mjs`（可选新增）、`docs/fde-portal-runbook.md`、`docs/release-v0.1.0.md`、`.handoff/outbox/RESULT-113.md`；另允许 `.gitignore` 的 `fde-portal/dist/**` 构建产物 |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、`fde-portal` 下 `npm run build`、Node/Chrome 本地 E2E（不联网）、`node --check`；不得 commit/push/tag、不得联网、不得改 settings、不得调其它 agent、不得改后端 API/OTP 规则/v2/portal/*、不得改 `fde-ui` |
 | **_Depends:_**（依赖） | 当前 HEAD `157b896`（tag `v0.1.0`）；TASK-109/110/112 已验收；后端 `/api/portal/engagement` 已有 `smtp_ready`；`api.ts` 已有 `requestGoLiveOtp`/`decideGoLive`；Console 内部读默认要求 `X-Console-Token` |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | c532af3 |
 
 ## 1. 目标
 
