@@ -2,6 +2,10 @@
 
 > 文件：`v2/fde/template_catalog.py`（纯内核） · 测试：`tests/unit/test_fde_template_catalog.py`
 > 状态：**纯 Domain 契约内核**（**未**接入 API / CLI / 目录查询 / 持久化 / 事件账；不改旧 modules / store / API / events / Portal / 前端 / 旧测试 / 旧数据）
+>
+> **实现状态（2026-12-22，TASK-116）**：持久化 + 最小 CLI 已落地——`v2/fde/template_store.py`（版本化文件存储）与
+> `scripts/fde_templates.py`（`check/save/list/show`），详见 `docs/fde-template-catalog-store.md`。
+> 本契约内核 `v2/fde/template_catalog.py` 未改动；API / UI / Portal / 事件账仍未接入（后续 TASK-117）。
 > 依赖：HEAD `1c79e50`；TASK-104 已验收；D-048 / D-049（`docs/decisions/2026-12-11-fde-product-decisions.md`）。
 
 ## 1. 课程来源与决策依据
