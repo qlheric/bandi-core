@@ -6,11 +6,11 @@
 | 日期 | 2026-12-22 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-22 脑验收：store/CLI/旧契约 158 passed；真实 CLI 烟雾通过；边界/卫生通过） |
 | **_Boundary:**（只许动） | `v2/fde/template_store.py`（新增）、`scripts/fde_templates.py`（新增）、`tests/unit/test_fde_template_store.py`（新增）、`tests/unit/test_fde_templates_cli.py`（新增，或合为前者）、`docs/fde-template-catalog-store.md`（新增）、`docs/fde-template-catalog-contract.md`（只追加实现状态/指针，不改旧契约口径）、`docs/release-v0.1.0.md`（仅 v0.1.x 增补/known limitations 更新）、`.handoff/outbox/RESULT-116.md` |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、只读 `git diff`/`git status`；不得 commit/push/tag、不得联网、不得改 settings、不得调其它 agent、不得改 `v2/fde/template_catalog.py`、不得改 API/UI/Portal/events/旧测试/旧数据 |
 | **_Depends:_**（依赖） | 当前 HEAD `4e94228`（v0.1.0 tag + v0.1.x 可选功能/管理台已验收）；`v2/fde/template_catalog.py` 纯契约（validate_template/evaluate_template/TEMPLATE_LEVELS/MIN_*）；用户已同意先做 Template Catalog、再做事件账接入；D-031 文件优先 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 2e138a2 |
 
 ## 1. 目标
 
