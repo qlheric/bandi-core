@@ -140,12 +140,11 @@ def test_pg_readonly_intake_port_guard_redaction_explain_and_l3_honesty(tmp_path
         dba_role="Senior DBA",
         dba_decision="approved",
     )
-    loaded = l3_replay.load_replay_package(pkg_approved)
-    assert len(loaded["cases"]) == 2
-    assert loaded["metrics"]["tp"] == 1 and loaded["metrics"]["fp"] == 0
-    val = l3_replay.validate_replay_package(pkg_approved)
-    assert val["validated"] is True
-    assert val["l3_acceptance"] is False
+    eval_res = l3_replay.evaluate_replay_package(pkg_approved)
+    assert eval_res["validated"] is True
+    assert eval_res["case_count"] == 2
+    assert eval_res["metrics"]["tp"] == 1 and eval_res["metrics"]["fp"] == 0
+    assert eval_res["l3_acceptance"] is False
     # 确认磁盘上 queries.jsonl 不含任何明文参数
     q_disk = (pkg_approved / "queries.jsonl").read_text(encoding="utf-8")
     assert "'paid'" not in q_disk and "42" not in q_disk
