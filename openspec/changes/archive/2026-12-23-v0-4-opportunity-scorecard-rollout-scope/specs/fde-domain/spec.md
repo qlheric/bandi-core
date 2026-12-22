@@ -27,3 +27,11 @@
 #### Scenario: Scoped operator denied cross-engagement access
 - **WHEN** 仅授权 `engagement_scopes=["eng-a"]` 的命名操作员请求 `GET /api/fde/engagements/eng-b` 或对 `eng-b` 发起任意 POST 写操作
 - **THEN** 服务端 MUST 返回 403 `engagement_scope_forbidden`，且 `GET /api/fde/engagements` 响应不包含 `eng-b`。
+
+### Requirement: 10% Change Quota Renegotiation and Realism Ladder Honesty (D-004 / D-019)
+系统 MUST 通过 `v2/fde/change_quota_realism.py` 只读派生 D-004 10% 变更配额消耗（超限时 `renegotiation_required=true`，仅 `fde_lead`/`tenant_admin` 或主令牌可签认范围重谈刷新基线；配置损坏时 fail-closed），并按 D-019 严格逐级派生 L0–L6 真实度阶梯；在无独立 DBA 签认的真实 L3 脱敏回放前，`l3_acceptance` MUST 为 `false` 且真实度阶梯绝不可越过 L3 假绿跳级。
+
+#### Scenario: Realism ladder never skips unverified L3 even when shadow passes
+- **WHEN** Engagement 的 `ARD` 已锁定且 `ShadowRun` 硬门已通过，但尚无独立 DBA 签认的真实 L3 回放
+- **THEN** `derive_realism_ladder` MUST 停留在 `L2`（`next_level="L3"`, `l3_acceptance=false`），同时独立暴露 `shadow_ready_independent=true`。
+

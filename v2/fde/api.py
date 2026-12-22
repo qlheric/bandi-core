@@ -32,6 +32,7 @@ from typing import Any
 from v2.portal.readiness import client_readiness
 
 from . import capability_matrix, discovery, handover_drill
+from . import change_quota_realism as fde_quota_realism
 from . import data_opportunity as fde_data_opp
 from . import events as fde_events
 from . import poc_shadow as fde_poc_shadow
@@ -359,6 +360,25 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         ac_status.append({**ac, "evidence_ids": valid_ac.get(ac_id, []), "covered": bool(valid_ac.get(ac_id))})
     linked_tasks = fde_trace.engagement_tasks(data_dir, engagement_id)
     ac_trace = fde_trace.build_ac_trace(ac_status, evidence, linked_tasks)
+    readiness = client_readiness(data_dir, engagement_id)
+    gates = _derive_gates(data_dir, engagement_id)
+    shadow_summary = fde_poc_shadow.summarize_shadow_readiness(data_dir, engagement_id)
+    data_opportunity = fde_data_opp.load_data_opportunity_map(data_dir, engagement_id)
+    value_operate = fde_value_op.summarize_value_operate(data_dir, engagement_id)
+    change_quota = fde_quota_realism.evaluate_change_quota(
+        data_dir, engagement_id, ac_total=len(ac_status),
+    )
+    realism_ladder = fde_quota_realism.derive_realism_ladder(
+        data_dir,
+        engagement_id,
+        ard=ard,
+        evidence=evidence,
+        gates=gates,
+        readiness=readiness,
+        shadow_summary=shadow_summary,
+        data_opportunity=data_opportunity,
+        value_operate=value_operate,
+    )
     return {
         "engagement": engagement,
         "intake": fde_writer.load_intake(data_dir, engagement_id),
@@ -367,14 +387,14 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         "evidence": evidence,
         # raw packet 仅是 FDE 准备材料；客户签认结论只在 readiness（TASK-073）
         "packet": packet,
-        "readiness": client_readiness(data_dir, engagement_id),
+        "readiness": readiness,
         # TASK-089/TASK-094/TASK-118：顶层派生投影（双投影安全选源后的 selected）；
         # 内部 engagement raw dict 键集合不动
         "lifecycle": _detail_lifecycle["selected"],
         # TASK-118：双投影对照 shadow（仅内部 detail 暴露；含 legacy/event_log/status/error）
         "lifecycle_shadow": _detail_lifecycle["shadow"],
         # TASK-102：顶层派生门禁摘要（只读；无文件时三块 None）
-        "gates": _derive_gates(data_dir, engagement_id),
+        "gates": gates,
         # v0.2：班底任务与 AC 追溯投影（只读；不改 engagement raw dict）
         "linked_tasks": linked_tasks,
         "ac_trace": ac_trace,
@@ -382,8 +402,11 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         "solution_manifest": fde_manifest.load_solution_manifest(data_dir, engagement_id),
         # v0.3：POC Contract（D-043/D-044）与 ShadowRun 门禁摘要（D-006/D-046）
         "poc_contract": fde_poc_shadow.load_poc_contract(data_dir, engagement_id),
-        "shadow_summary": fde_poc_shadow.summarize_shadow_readiness(data_dir, engagement_id),
+        "shadow_summary": shadow_summary,
         # v0.4：Data Opportunity Map（D-029）与七维记分卡 / Operate 复盘（D-035/D-033/D-037）
-        "data_opportunity": fde_data_opp.load_data_opportunity_map(data_dir, engagement_id),
-        "value_operate": fde_value_op.summarize_value_operate(data_dir, engagement_id),
+        "data_opportunity": data_opportunity,
+        "value_operate": value_operate,
+        # v0.4-b：D-004 10% 变更配额与 D-019 真实度阶梯（L0→L6）
+        "change_quota": change_quota,
+        "realism_ladder": realism_ladder,
     }

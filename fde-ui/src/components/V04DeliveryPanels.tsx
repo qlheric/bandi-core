@@ -32,6 +32,8 @@ export function V04DeliveryPanels({
   const opp = detail.data_opportunity ?? null
   const valOp = detail.value_operate ?? null
   const rollout = detail.shadow_summary?.rollout
+  const quota = detail.change_quota
+  const realism = detail.realism_ladder
 
   // D-029 Data Opportunity Map 快速登记表单
   const [oppOpen, setOppOpen] = useState(false)
@@ -303,6 +305,21 @@ export function V04DeliveryPanels({
         {valOp?.scorecard?.operate_missing?.length ? (
           <p className="warning">Operate 缺口：{valOp.scorecard.operate_missing.join('、')}</p>
         ) : null}
+        {quota && (
+          <div className="gate-strip" style={{ marginTop: '0.5rem' }}>
+            <div><span>D-004 变更配额</span><b>{quota.used_count} / {quota.quota_limit}</b></div>
+            <div><span>基线 / 比例</span><b>{quota.baseline_points} · {Math.round(quota.max_change_ratio * 100)}%</b></div>
+            <div><span>需重谈范围</span><b>{quota.renegotiation_required ? '是（已超限）' : '否'}</b></div>
+          </div>
+        )}
+        {realism && (
+          <div className="gate-strip" style={{ marginTop: '0.5rem' }}>
+            <div><span>D-019 真实度阶梯</span><b>{realism.current_level}</b></div>
+            <div><span>下一阶梯</span><b>{realism.next_level}</b></div>
+            <div><span>真实 L3 签认</span><b>{realism.l3_acceptance ? 'TRUE' : 'FALSE'}</b></div>
+          </div>
+        )}
+        {realism?.next_blocker && <p className="note">晋级阻塞：{realism.next_blocker}</p>}
         {scOpen && (
           <form className="admin-form" onSubmit={onSaveScorecard}>
             <label className="admin-field">

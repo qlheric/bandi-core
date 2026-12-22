@@ -23,6 +23,12 @@
       "scope": "bandi-core/v0.3.0",
       "timestamp": "2026-12-23T02:50:00+08:00",
       "note": "v0.3.0 里程碑封版：v0.2-d(只读PG采样入场/LegalHold与Purge/一键沉淀模板/容器化) + v0.3(多FDE角色鉴权D-012/D-013、POC Contract与ShadowRun硬门D-006/D-044、14步彩排) + v0.3-b(真机Docker双容器8/8实测修复与工作台可视化) + 全仓回归兼容修复；l3_acceptance 保持 false 口径。"
+    },
+    {
+      "signer": "老大（2026-12-23 拍板选项 1：推进 v0.4-b 实战验证与收口并封版打 v0.4.0 里程碑）",
+      "scope": "bandi-core/v0.4.0",
+      "timestamp": "2026-12-23T05:15:00+08:00",
+      "note": "v0.4.0 里程碑封版：D-029 Data Opportunity Map、D-035/D-033/D-037 七维记分卡与 30/60/90d 复盘、D-046 四段灰度防跳段与不可逆硬阻断、D-012 操作员 Engagement 级范围隔离、D-004 10% 变更配额重谈与 D-019 真实度阶梯看板；经隔离 PG16 只读容器联调与 7/7 真 Chrome E2E 实测通过；OpenSpec 活规格已自动合并归档；l3_acceptance 保持 false 口径。"
     }
   ]
 }

@@ -246,6 +246,9 @@ export interface EngagementDetail {
   /** v0.4：Data Opportunity Map（D-029）与七维记分卡 / Operate 复盘（D-035/D-033/D-037） */
   data_opportunity?: DataOpportunityMap | null
   value_operate?: ValueOperateSummary | null
+  /** v0.4-b：D-004 10% 变更配额与 D-019 真实度阶梯（L0→L6） */
+  change_quota?: ChangeQuotaSummary
+  realism_ladder?: RealismLadderSummary
 }
 
 // ---------------------------------------------------------------- TASK-114：FDE 重型管理台 API 类型
@@ -750,6 +753,38 @@ export interface ValueOperateSummary {
   windows_completed: string[]
   latest_review: PostLaunchReview | null
   reviews: PostLaunchReview[]
+}
+
+export interface ChangeQuotaSummary {
+  status: 'ok' | 'exceeded' | 'corrupt' | 'invalid'
+  baseline_points: number
+  max_change_ratio: number
+  quota_limit: number
+  used_count: number
+  usage_ratio: number
+  exceeded: boolean
+  renegotiation_required: boolean
+  counted_cr_ids: string[]
+  renegotiated_at?: string
+  approved_by?: string
+  error?: string
+}
+
+export interface RealismStep {
+  level: string
+  title: string
+  achieved: boolean
+  condition_met: boolean
+  note: string
+}
+
+export interface RealismLadderSummary {
+  current_level: string
+  next_level: string
+  next_blocker: string
+  l3_acceptance: boolean
+  shadow_ready_independent: boolean
+  steps: RealismStep[]
 }
 
 export interface TeamOperatorCreateResponse {

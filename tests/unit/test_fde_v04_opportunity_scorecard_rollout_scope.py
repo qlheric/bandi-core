@@ -19,7 +19,8 @@ import pytest
 
 from v2.console import server as console_server
 from v2.fde import api as fde_api
-from v2.fde import data_opportunity, poc_shadow, team_auth, value_operate, writer
+from v2.fde import change_quota_realism, data_opportunity, poc_shadow, team_auth, value_operate, writer
+from v2.portal import change_requests as portal_cr
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FDE_CLI = REPO_ROOT / "scripts" / "fde.py"
@@ -603,3 +604,134 @@ def test_fde_cli_v04_subcommands(tmp_path: Path) -> None:
     detail = fde_api.engagement_detail(tmp_path, "eng-cli")
     assert detail["data_opportunity"]["source_count"] == 1
     assert detail["value_operate"]["windows_completed"] == ["30d"]
+
+
+# ---------------------------------------------------------------- 5. D-004 10% 变更配额 + D-019 真实度阶梯
+
+
+def test_change_quota_renegotiation_and_realism_ladder_honesty(tmp_path: Path) -> None:
+    _seed_engagements(tmp_path, ("eng-qr",))
+    writer.activate_engagement(
+        tmp_path,
+        "eng-qr",
+        nda_ref="NDA-QR",
+        sow_ref="SOW-QR",
+        client_dri="dri@qr.local",
+        compliance_path="脱敏离线",
+    )
+    writer.create_ard(
+        tmp_path,
+        "eng-qr",
+        problem="慢查询排查慢",
+        scope="只读索引建议",
+        non_goals=["不执行DDL"],
+        acceptance=[
+            {"ac_id": "AC-1", "statement": "写SQL拒绝率=100%", "verification": "pytest 只读护栏"},
+            {"ac_id": "AC-2", "statement": "复核命中>=80%", "verification": "DBA 回放复核"},
+        ],
+    )
+    writer.lock_ard(tmp_path, "eng-qr")
+    writer.record_evidence(
+        tmp_path,
+        "eng-qr",
+        evidence_id="ev-1",
+        ac_ids=["AC-1"],
+        kind="eval",
+        ref="reports/eval.md",
+    )
+    data_opportunity.save_data_opportunity_map(
+        tmp_path,
+        "eng-qr",
+        sources=[
+            {
+                "source_id": "s1",
+                "name": "慢查询日志",
+                "system_type": "logs",
+                "data_level": "L2",
+                "access_mode": "desensitized_export",
+                "quality_score": 4,
+                "opportunity_score": 5,
+                "pain_point": "慢",
+                "proposed_use_case": "索引顾问",
+            }
+        ],
+    )
+    # 即使 ShadowRun 已通过，在无真实 L3 签认前，D-019 真实度阶梯绝不可越过 L3 跳到 L4！
+    poc_shadow.record_shadow_run(
+        tmp_path,
+        "eng-qr",
+        run_id="sh-qr-1",
+        stage="shadow",
+        sample_count=100,
+        divergence_count=0,
+        rollback_tested=True,
+        verdict="pass",
+        evidence_ref="reports/sh.json",
+    )
+    detail = fde_api.engagement_detail(tmp_path, "eng-qr")
+    ladder = detail["realism_ladder"]
+    assert ladder["current_level"] == "L2"
+    assert ladder["next_level"] == "L3"
+    assert ladder["l3_acceptance"] is False
+    assert ladder["shadow_ready_independent"] is True
+
+    # D-004 10% 变更配额：2 条 AC → 上限 ceil(2 * 0.10) = 1；提交 2 个变更单即超限
+    for idx in (1, 2):
+        portal_cr.submit_change_request(
+            tmp_path,
+            engagement_id="eng-qr",
+            actor_email="dri@qr.local",
+            actor_role="client_reviewer",
+            title=f"范围调整 {idx}",
+            description=f"新增范围 {idx}",
+            rationale="业务变更",
+            expected_date="2026-12-30",
+            affected_ac_ids=[f"AC-{idx}"],
+        )
+    quota_over = change_quota_realism.evaluate_change_quota(tmp_path, "eng-qr", ac_total=2)
+    assert quota_over["quota_limit"] == 1
+    assert quota_over["used_count"] == 2
+    assert quota_over["exceeded"] is True
+    assert quota_over["renegotiation_required"] is True
+
+    # 通过 HTTP 路由测试：普通 fde 禁止签认重谈（403），fde_lead / master_token 可重谈并恢复
+    app = console_server.ConsoleApp(data_dir=tmp_path, require_read_auth=True)
+    master_token = app.get_token()
+    fde_op = team_auth.create_operator(
+        tmp_path, operator_id="fde-no-reneg", email="fde@qr.local", name="普通FDE", role="fde",
+    )
+    httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+    import threading
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        st_deny, err_deny = _http_json(
+            base,
+            "POST",
+            "/api/fde/engagements/eng-qr/change-quota/renegotiate",
+            token=fde_op["token"],
+            body={"baseline_points": 20, "note": "尝试越权重谈"},
+        )
+        assert st_deny == 403 and err_deny["error"]["code"] == "forbidden"
+
+        st_ok, res_ok = _http_json(
+            base,
+            "POST",
+            "/api/fde/engagements/eng-qr/change-quota/renegotiate",
+            token=master_token,
+            body={"baseline_points": 20, "approved_by": "lead@qr.local", "note": "双方签认新 SOW 基线"},
+        )
+        assert st_ok == 200
+        assert res_ok["change_quota"]["baseline_points"] == 20
+        assert res_ok["change_quota"]["quota_limit"] == 2
+        assert res_ok["change_quota"]["renegotiation_required"] is False
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # 损坏 change-quota.json → fail-closed 要求重谈
+    change_quota_realism.change_quota_path(tmp_path, "eng-qr").write_text("{bad", encoding="utf-8")
+    corrupt_q = change_quota_realism.evaluate_change_quota(tmp_path, "eng-qr", ac_total=20)
+    assert corrupt_q["status"] == "corrupt"
+    assert corrupt_q["renegotiation_required"] is True
+

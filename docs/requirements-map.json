@@ -1248,6 +1248,22 @@
         {
           "file": "fde-ui/src/types.ts",
           "line": 600
+        },
+        {
+          "file": "v2/fde/change_quota_realism.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/smoke_pg_readonly_docker.py",
+          "line": 1
+        },
+        {
+          "file": "tests/e2e/test_fde_v04_browser.py",
+          "line": 1
+        },
+        {
+          "file": "tests/e2e/test_fde_v04_browser.mjs",
+          "line": 1
         }
       ],
       "testIds": [
@@ -1255,7 +1271,9 @@
         "test_scorecard_goodhart_operate_readiness_and_post_launch_reviews",
         "test_four_stage_rollout_prevents_skip_and_blocks_irreversible_full_cutover",
         "test_http_engagement_scope_isolation_and_v04_endpoints",
-        "test_fde_cli_v04_subcommands"
+        "test_fde_cli_v04_subcommands",
+        "test_change_quota_renegotiation_and_realism_ladder_honesty",
+        "test_fde_v04_panels_browser_e2e"
       ]
     }
   ]

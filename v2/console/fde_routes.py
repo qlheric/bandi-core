@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from v2.fde import api as fde_api_mod
+from v2.fde import change_quota_realism as fde_quota_mod
 from v2.fde import data_lifecycle as fde_lifecycle_ops_mod
 from v2.fde import data_opportunity as fde_data_opp_mod
 from v2.fde import handover_bundle as fde_bundle_mod
@@ -280,6 +281,13 @@ def handle_fde_write(
         return True
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "post-launch-review":
         serve_post_launch_review_record(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 5
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3:] == ["change-quota", "renegotiate"]
+    ):
+        serve_change_quota_renegotiate(handler, urllib.parse.unquote(parts[2]), body)
         return True
     if (
         len(parts) == 6
@@ -1897,6 +1905,62 @@ def serve_post_launch_review_record(handler: Any, engagement_id: str, body: Mapp
         },
     )
     handler._send_json(201, {"review": rec})
+
+
+def serve_change_quota_renegotiate(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/change-quota/renegotiate` —— 记录 D-004 范围重谈并刷新基线。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler)
+    action = "fde.change_quota.renegotiate"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"engagement_id": engagement_id[:120]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可签认变更基线重谈")
+        return
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        cfg = fde_quota_mod.record_quota_renegotiation(
+            Path(handler.app.data_dir),
+            engagement_id,
+            baseline_points=data.get("baseline_points", 0),
+            approved_by=data.get("approved_by", "") or actor_ctx.email,
+            note=data.get("note", ""),
+            max_change_ratio=data.get("max_change_ratio", fde_quota_mod.DEFAULT_MAX_CHANGE_RATIO),
+        )
+        quota = fde_quota_mod.evaluate_change_quota(
+            Path(handler.app.data_dir), engagement_id, ac_total=cfg["baseline_points"],
+        )
+    except fde_quota_mod.QuotaRealismError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        status = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "baseline_points": cfg["baseline_points"]},
+    )
+    handler._send_json(200, {"change_quota": quota})
 
 
 __all__ = [

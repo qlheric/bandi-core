@@ -26,6 +26,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from v2.fde import api as fde_api  # noqa: E402
+from v2.fde import change_quota_realism as fde_quota_realism  # noqa: E402
 from v2.fde import data_lifecycle as fde_lifecycle_ops  # noqa: E402
 from v2.fde import data_opportunity as fde_data_opp  # noqa: E402
 from v2.fde import handover_bundle as fde_bundle  # noqa: E402
@@ -253,6 +254,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plr.add_argument("--p1", type=int, default=0)
     p_plr.add_argument("--decision", required=True, choices=("continue", "tune", "rollback"))
     p_plr.add_argument("--reviewer", default="fde@local")
+
+    p_qr = sub.add_parser("quota-renegotiate", parents=[common], help="签认 D-004 10%% 变更配额重谈并刷新基线")
+    p_qr.add_argument("engagement")
+    p_qr.add_argument("--baseline-points", type=int, required=True)
+    p_qr.add_argument("--approved-by", required=True)
+    p_qr.add_argument("--note", required=True)
+    p_qr.add_argument("--ratio", type=float, default=0.10)
 
     return parser
 
@@ -627,6 +635,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit({"review": rec}, as_json, f"已登记 {rec['window']} 运营复盘 {rec['review_id']}（decision={rec['decision']}）")
             return 0
 
+        if args.cmd == "quota-renegotiate":
+            cfg = fde_quota_realism.record_quota_renegotiation(
+                data_dir,
+                args.engagement,
+                baseline_points=args.baseline_points,
+                approved_by=args.approved_by,
+                note=args.note,
+                max_change_ratio=args.ratio,
+            )
+            quota = fde_quota_realism.evaluate_change_quota(
+                data_dir, args.engagement, ac_total=cfg["baseline_points"],
+            )
+            _emit({"change_quota": quota}, as_json, f"已刷新 {args.engagement} 变更配额基线={quota['baseline_points']}（上限 {quota['quota_limit']}）")
+            return 0
+
     except (
         fde_writer.FdeWriteError,
         fde_manifest.ManifestError,
@@ -638,6 +661,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fde_poc_shadow.PocShadowError,
         fde_data_opp.DataOpportunityError,
         fde_value_op.ValueOperateError,
+        fde_quota_realism.QuotaRealismError,
         KeyError,
         OSError,
         ValueError,
