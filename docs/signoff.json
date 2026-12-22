@@ -17,6 +17,12 @@
       "scope": "bandi-core/v0.2.0",
       "timestamp": "2026-12-23T01:58:00+08:00",
       "note": "v0.2.0 里程碑封版：完整 FDE 写入工作台、SolutionManifest(D-014/D-038)、事件账写扩展、离线可验真交接包、读路径缓存/O(1)索引与只读索引顾问增强；l3_acceptance 保持 false 口径。"
+    },
+    {
+      "signer": "老大（2026-12-23 明确指令先打 v0.3.0 里程碑再继续按总方向迭代）",
+      "scope": "bandi-core/v0.3.0",
+      "timestamp": "2026-12-23T02:50:00+08:00",
+      "note": "v0.3.0 里程碑封版：v0.2-d(只读PG采样入场/LegalHold与Purge/一键沉淀模板/容器化) + v0.3(多FDE角色鉴权D-012/D-013、POC Contract与ShadowRun硬门D-006/D-044、14步彩排) + v0.3-b(真机Docker双容器8/8实测修复与工作台可视化) + 全仓回归兼容修复；l3_acceptance 保持 false 口径。"
     }
   ]
 }

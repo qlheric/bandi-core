@@ -188,13 +188,14 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
-        httpd = console_server.make_server(
-            app,
-            host=args.host,
-            port=port,
-            portal_only=portal_only,
-            allow_non_loopback=allow_container_bind,
-        )
+        server_kwargs: dict[str, Any] = {
+            "host": args.host,
+            "port": port,
+            "portal_only": portal_only,
+        }
+        if allow_container_bind:
+            server_kwargs["allow_non_loopback"] = True
+        httpd = console_server.make_server(app, **server_kwargs)
     except ValueError as exc:
         print(f"起不来：{exc}", file=sys.stderr)
         return 1

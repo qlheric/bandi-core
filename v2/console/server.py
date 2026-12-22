@@ -1479,6 +1479,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
     server_version = "V2Console/0.4"
     protocol_version = "HTTP/1.1"
+    # 兼容既有单测/调用方：FDE 路由状态码表已拆至 fde_routes.py，此处保留只读引用
+    _FDE_CR_HTTP_STATUS = fde_routes_mod.FDE_CR_HTTP_STATUS
+    _FDE_ADMIN_HTTP_STATUS = fde_routes_mod.FDE_ADMIN_HTTP_STATUS
 
     # ── 工具 ──────────────────────────────────────────────────────
 
