@@ -1,6 +1,6 @@
 # FDE / Client Portal 运维 Runbook
 
-面向操作员的简短操作手册：两种监听、构建、FDE 最小 CLI、FDE 重型管理台（内部工作台）、存量首次发布、验证命令、本机 SMTP/ClamAV 配置与已知未完成项、数据备份。
+面向操作员的简短操作手册：两种监听、构建、FDE 最小 CLI + FDE 重型管理台（内部工作台 `/fde/`「管理」页）、存量首次发布、验证命令、本机 SMTP/ClamAV 配置与已知未完成项、数据备份。
 命令均在仓库根 `G:\Agentwork_v2` 下执行。文中 `<...>` 均为占位符，**不要**把真实 token / OTP / key / 客户数据写进文档、日志、回执或 URL。
 
 ---
@@ -57,7 +57,7 @@ npm run build
 
 ---
 
-## 3. FDE 操作（最小 CLI）
+## 3. FDE 操作（最小 CLI；重型管理台见 §3.4）
 
 入口：`python scripts/fde_portal_admin.py [--data-dir <dir>] [--json] <命令>`。
 默认 `data_dir` 为 `<仓库根>/var`（与 Console 一致）。以下命令均可直接复制，尖括号内替换为真实值：
@@ -225,7 +225,9 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 
 - **生命周期**：TASK-118 起 Portal 的 AC / Go-Live 新签认写入事件账（`signoff.recorded`，`evidence_ref=portal-approval:<approval_id>`），FDE API / Portal 客户视图 `lifecycle` 经双投影安全选源：仅当事件账合法非空且事件阶段与 legacy 阶段一致时选 `event_log`，否则 legacy 兜底（无账 / 空 / 损坏 / 不一致），损坏经内部 detail 的 `lifecycle_shadow` 暴露；证据 / CR / 交接 / phase 推进仍未接事件账写入，存量旧 approvals 不自动补录、旧数据未迁移（见 `docs/fde-event-ledger-portal.md`）。
 - **核心索引顾问**：仅完成自包含合成基准实验（14 条合成用例 + 10 条负例；`evidence_level=synthetic_only`、`l3_acceptance=false`、`dba_reviewed=false`，见 [`docs/fde-index-advisor-experiment.md`](fde-index-advisor-experiment.md)）、L3 脱敏回放入场包校验/导入（`l3_acceptance` 恒为 `false`，见 [`docs/fde-l3-replay-intake.md`](fde-l3-replay-intake.md)），以及开发阶段的**本地模拟 PostgreSQL 18.1 + 真实 EXPLAIN synthetic 基准**（`scripts/fde_sim_pg.py`；产物在 gitignored 的 `var/fde-sim-pg/`、`var/fde-sim/`；`source=synthetic`、`l3_acceptance=false`、`dba_reviewed=false`，见 [`docs/fde-simulated-postgres-replay.md`](fde-simulated-postgres-replay.md)）。**真实 L3 / 真实历史脱敏数据、独立 DBA ground truth 与复核、反事实 EXPLAIN 仍未做、不得冒充；模拟库不是生产数据库。**
-- **Template Catalog**：契约内核 + 版本化持久化存储 + 最小 CLI（TASK-116）+ 内部 Console 只读 API 与 FDE 管理页只读 TEMPLATES 面板（TASK-117）已接；**未接事件账 / 未接客户 Portal、保存仍仅 CLI、不自动认证/不改 level**；**FDE 重型管理台**已含三片（TASK-114：release 预览/发布、客户邀请、证据可见性；TASK-115：Change Request 列表 / FDE 评估 / 紧急 Lead 首签 / 紧急复盘登记；TASK-117：TEMPLATES 只读面板）。**事件账仍未接 Portal 写入、真实 L3 / 独立 DBA 未做**（见上）。
+- **Template Catalog**：契约内核 + 版本化持久化存储 + 最小 CLI（TASK-116）+ 内部 Console 只读 API 与 FDE 管理页只读 TEMPLATES 面板（TASK-117）已完成；**未接事件账 / 未接客户 Portal、保存仍仅 CLI、不自动认证/不改 level**。
+- **FDE 重型管理台**：已含三片——TASK-114（release 预览/发布、客户邀请、证据可见性）、TASK-115（Change Request 列表 / FDE 评估 / 紧急 Lead 首签 / 紧急复盘登记）、TASK-117（TEMPLATES 只读面板）。
+- **事件账**：Portal 新 AC / Go-Live 签认已接（TASK-118，见上）；**证据 / CR / 交接 / phase 推进仍未接**；**真实 L3 / 独立 DBA 未做**。
 - **存量 Portal 数据**：未做自动迁移；存量 engagement 首次发布见 §3 的 `release preview` → `release publish` 流程。
 - ~~**SSE**：内部读认证开启后 `/api/events` 401，实时推送退化为前端 15 秒轮询~~ → **v0.1.x 已补（TASK-113）**：Console 改为 fetch 流 + `X-Console-Token` 请求头，内部读认证下实时可用；未认证/401 取消/断流仍 15 秒轮询兜底（见 §1.1）。
 - **真实部署前安全配置复核**：SMTP 密码轮换、密钥从本机 gitignored 文件迁到部署环境受控密钥管理、ClamAV 病毒库更新与扫描器启用决策仍未做。
@@ -247,6 +249,6 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 | `fde/portal/audit.jsonl` | Portal 审计（append-only） |
 | `fde/portal/audit-outbox/` | 待补写审计事件（原子写，成功后删除） |
 
-- **不要手工编辑**审计文件、发布指针或快照文件；发布、可见性与 CR 管理（评估 / 紧急 Lead 首签 / 紧急复盘）一律走 `fde_portal_admin.py` 或内部工作台「管理」页（TASK-114 / TASK-115）。
+- **不要手工编辑**审计文件、发布指针或快照文件；发布、可见性与 CR 管理（评估 / 紧急 Lead 首签 / 紧急复盘）一律走 `fde_portal_admin.py` 或内部工作台「管理」页（TASK-114 / TASK-115）；模板保存走 `scripts/fde_templates.py save`（TASK-116）。
 - 备份时保留**整个 `data_dir`**；其中可能含客户数据与证据文件，按数据分级要求保管与传输。`var\secrets\` 另按本机密钥纪律管理，**不进备份仓库/不入库**。
 - 恢复时整体还原 `data_dir`，不要只挑单个 JSON 文件拼接。

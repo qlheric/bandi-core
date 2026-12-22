@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agentwork-v2"
 version = "0.1.0"
-description = "dispatch（点将台）⇄ run（M1）的翻译层"
+description = "班底执行内核：dispatch⇄run 翻译、交付门禁、FDE/Client Portal 与事件治理"
 requires-python = ">=3.12"
 # 依赖三个库：契约用 jsonschema 校验；tzdata 让 Windows 上的 zoneinfo 可用
 # （本机 venv 无 tzdata 时 rules 的时区校验会随调用方 PATH 漂移 —— 2026-11-04 实测踩过）；
