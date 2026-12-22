@@ -33,6 +33,7 @@ from v2.portal.readiness import client_readiness
 
 from . import capability_matrix, discovery, handover_drill
 from . import events as fde_events
+from . import poc_shadow as fde_poc_shadow
 from . import portal_events
 from . import solution_manifest as fde_manifest
 from . import store
@@ -377,4 +378,7 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         "ac_trace": ac_trace,
         # v0.2-b：SolutionManifest 只读投影（D-014/D-015/D-038；无文件为 None，损坏 fail-closed）
         "solution_manifest": fde_manifest.load_solution_manifest(data_dir, engagement_id),
+        # v0.3：POC Contract（D-043/D-044）与 ShadowRun 门禁摘要（D-006/D-046）
+        "poc_contract": fde_poc_shadow.load_poc_contract(data_dir, engagement_id),
+        "shadow_summary": fde_poc_shadow.summarize_shadow_readiness(data_dir, engagement_id),
     }

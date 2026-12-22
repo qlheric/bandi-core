@@ -1,0 +1,234 @@
+"""多 FDE 团队命名操作员身份与角色鉴权内核（v0.3 / D-012 / D-013）。
+
+设计边界：
+- 面向 5–20 人 FDE/交付团队，在 100% 兼容既有单 Console 主 token 的前提下，提供命名个人令牌：
+  - 存储：`<data_dir>/fde/operators.json`（只存 `token_hash = sha256(raw_token)`，绝不落盘明文 token）；
+  - 并发：复用 `v2.fde.fs_lock` 跨进程锁与 UUID 原子写；
+- 内部角色（D-012）：
+  - `tenant_admin`：全量读写 + 紧急变更首签 + 成员管理；
+  - `fde_lead`：全量读写 + 紧急变更首签（`/emergency-lead`）；
+  - `fde`：常规交付读写，**禁止**越权审批紧急变更 `/emergency-lead`（403 `forbidden`）；
+  - `reviewer` / `auditor`：严格只读，**禁止**任何内部写操作（403 `forbidden`）；
+- 向后兼容：原有主 `X-Console-Token` 映射为 `ActorContext(operator_id="console-token", email="fde@local", role="fde_lead", auth_kind="master_token")`，不破坏任何既有单测或脚本。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .fs_lock import atomic_write_json, process_file_lock
+
+INTERNAL_ROLES: tuple[str, ...] = (
+    "fde",
+    "fde_lead",
+    "reviewer",
+    "tenant_admin",
+    "auditor",
+)
+WRITE_ALLOWED_ROLES: frozenset[str] = frozenset({"fde", "fde_lead", "tenant_admin"})
+EMERGENCY_LEAD_ROLES: frozenset[str] = frozenset({"fde_lead", "tenant_admin"})
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+$")
+
+
+class TeamAuthError(ValueError):
+    """团队身份管理错误；``code`` 供 CLI 与 HTTP 路由稳定映射。"""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = str(code)
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class ActorContext:
+    """已鉴权的内部操作员上下文（不含明文 token）。"""
+
+    operator_id: str
+    email: str
+    role: str
+    auth_kind: str  # "master_token" | "operator_token"
+
+    @property
+    def can_write(self) -> bool:
+        return self.role in WRITE_ALLOWED_ROLES
+
+    @property
+    def can_emergency_lead(self) -> bool:
+        return self.role in EMERGENCY_LEAD_ROLES
+
+    @property
+    def actor_label(self) -> str:
+        if self.auth_kind == "master_token":
+            return "console-token"
+        return f"op:{self.operator_id}"
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _sha256_hex(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def operators_path(data_dir: Path) -> Path:
+    return Path(data_dir) / "fde" / "operators.json"
+
+
+def _operators_lock_path(data_dir: Path) -> Path:
+    return Path(data_dir) / "fde" / ".fde.lock"
+
+
+def _read_operators_raw(data_dir: Path) -> list[dict[str, Any]]:
+    path = operators_path(Path(data_dir))
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    rows = raw.get("operators") if isinstance(raw, dict) else None
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def _public_operator(row: dict[str, Any]) -> dict[str, Any]:
+    """脱敏操作员元数据（绝不返回 token_hash 或明文 token）。"""
+    return {
+        "operator_id": str(row.get("operator_id") or ""),
+        "email": str(row.get("email") or ""),
+        "name": str(row.get("name") or ""),
+        "role": str(row.get("role") or ""),
+        "created_at": str(row.get("created_at") or ""),
+        "revoked_at": str(row.get("revoked_at") or ""),
+    }
+
+
+def create_operator(
+    data_dir: Path,
+    *,
+    operator_id: str,
+    email: str,
+    name: str,
+    role: str,
+) -> dict[str, Any]:
+    """创建命名操作员并签发一次性 raw_token（磁盘只存 SHA-256 哈希）。"""
+    oid = str(operator_id or "").strip()
+    if not oid or not _SAFE_ID_RE.match(oid) or ".." in oid:
+        raise TeamAuthError("invalid", "operator_id 必须是合法标识")
+    clean_email = str(email or "").strip().lower()
+    if not clean_email or len(clean_email) > 200 or not _EMAIL_RE.match(clean_email):
+        raise TeamAuthError("invalid", "email 格式非法")
+    clean_name = str(name or "").strip()
+    if not clean_name or len(clean_name) > 120:
+        raise TeamAuthError("invalid", "name 不能为空且不超过 120 字符")
+    clean_role = str(role or "").strip()
+    if clean_role not in INTERNAL_ROLES:
+        raise TeamAuthError("invalid", f"role 必须是 {INTERNAL_ROLES}")
+
+    raw_token = "op_" + secrets.token_urlsafe(32)
+    token_hash = _sha256_hex(raw_token)
+    path = operators_path(Path(data_dir))
+
+    with process_file_lock(_operators_lock_path(data_dir)):
+        rows = _read_operators_raw(data_dir)
+        if any(str(r.get("operator_id") or "") == oid for r in rows):
+            raise TeamAuthError("already_exists", f"操作员已存在：{oid}")
+        record = {
+            "operator_id": oid,
+            "email": clean_email,
+            "name": clean_name,
+            "role": clean_role,
+            "token_hash": token_hash,
+            "created_at": _now_iso(),
+            "revoked_at": "",
+        }
+        rows.append(record)
+        atomic_write_json(path, {"version": 1, "operators": rows}, ensure_ascii=False, indent=2)
+
+    return {"operator": _public_operator(record), "token": raw_token}
+
+
+def list_operators(data_dir: Path) -> list[dict[str, Any]]:
+    """列出操作员脱敏元数据（绝不含 token_hash）。"""
+    return [_public_operator(row) for row in _read_operators_raw(data_dir)]
+
+
+def revoke_operator(data_dir: Path, operator_id: str) -> dict[str, Any]:
+    """撤销命名操作员令牌（撤销后立即拒绝鉴权）。"""
+    oid = str(operator_id or "").strip()
+    if not oid or not _SAFE_ID_RE.match(oid):
+        raise TeamAuthError("invalid", "operator_id 非法")
+    path = operators_path(Path(data_dir))
+    with process_file_lock(_operators_lock_path(data_dir)):
+        rows = _read_operators_raw(data_dir)
+        target: dict[str, Any] | None = None
+        for row in rows:
+            if str(row.get("operator_id") or "") == oid:
+                target = row
+                break
+        if target is None:
+            raise TeamAuthError("not_found", f"操作员不存在：{oid}")
+        if not target.get("revoked_at"):
+            target["revoked_at"] = _now_iso()
+            atomic_write_json(path, {"version": 1, "operators": rows}, ensure_ascii=False, indent=2)
+    return _public_operator(target)
+
+
+def resolve_console_actor(
+    data_dir: Path,
+    provided_token: str,
+    master_token: str,
+) -> ActorContext | None:
+    """常量时间校验 `X-Console-Token`：优先比对主 token，其次比对未撤销的命名操作员令牌。"""
+    cand = str(provided_token or "").strip()
+    if not cand:
+        return None
+    if master_token and hmac.compare_digest(cand, master_token):
+        return ActorContext(
+            operator_id="console-token",
+            email="fde@local",
+            role="fde_lead",
+            auth_kind="master_token",
+        )
+    cand_hash = _sha256_hex(cand)
+    matched: dict[str, Any] | None = None
+    for row in _read_operators_raw(data_dir):
+        stored_hash = str(row.get("token_hash") or "")
+        if stored_hash and hmac.compare_digest(cand_hash, stored_hash):
+            matched = row
+    if matched is None:
+        return None
+    if str(matched.get("revoked_at") or "").strip():
+        return None
+    role = str(matched.get("role") or "")
+    if role not in INTERNAL_ROLES:
+        return None
+    return ActorContext(
+        operator_id=str(matched.get("operator_id") or ""),
+        email=str(matched.get("email") or "fde@local"),
+        role=role,
+        auth_kind="operator_token",
+    )
+
+
+__all__ = [
+    "INTERNAL_ROLES",
+    "WRITE_ALLOWED_ROLES",
+    "EMERGENCY_LEAD_ROLES",
+    "TeamAuthError",
+    "ActorContext",
+    "operators_path",
+    "create_operator",
+    "list_operators",
+    "revoke_operator",
+    "resolve_console_actor",
+]

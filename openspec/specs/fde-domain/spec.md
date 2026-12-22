@@ -70,3 +70,17 @@
 #### Scenario: Legal hold blocks engagement purge
 - **WHEN** Engagement 启用了 Legal Hold 或 `legal-hold.json` 已损坏，调用 `purge_engagement`
 - **THEN** 系统 MUST 拒绝删除并抛出 `LifecycleError`（`legal_hold_active` / `legal_hold_corrupt`），目录保持完好。
+
+### Requirement: Multi-FDE Named Identity and Role-Based Access Control (D-012 / D-013)
+系统 MUST 通过 `v2/fde/team_auth.py` 在兼容既有主 `X-Console-Token` 的前提下支持命名操作员令牌（仅落盘 SHA-256 哈希，撤销即失效）；`auditor` / `reviewer` 角色 MUST 被禁止执行内部写操作（403 `forbidden`），普通 `fde` 角色 MUST 被禁止执行紧急变更 `/emergency-lead` 首签（403 `forbidden`，仅 `fde_lead` / `tenant_admin` 或兼容主令牌可签）。
+
+#### Scenario: Regular FDE denied emergency lead signoff
+- **WHEN** 角色为 `fde` 的命名操作员令牌尝试调用 `POST /api/fde/engagements/{eid}/change-requests/{cr_id}/emergency-lead`
+- **THEN** 服务端 MUST 返回 403 `forbidden` 且不改变 CR 状态。
+
+### Requirement: POC Contract 14-Day Gate and ShadowRun Readiness Ledger (D-006 / D-043 / D-044 / D-046)
+系统 MUST 通过 `v2/fde/poc_shadow.py` 强制 `POC Contract` 默认 14 天上限（超期须显式延期审批人与理由）且至少含 1 条预先证伪条件、由客户 DRI 与 FDE Lead 联合落定决策；`ShadowRun` append-only 账本 MUST 仅在存在 `stage="shadow"`、`verdict="pass"`、`critical_errors==0`、`stop_triggered=false` 且 `rollback_tested=true` 记录时派生 `shadow_gate_ready=true`，损坏时 fail-closed。
+
+#### Scenario: POC extension over 14 days without approval rejected
+- **WHEN** 创建 `duration_days > 14` 且未提供 `extension_approved_by` 或 `extension_reason` 的 `POC Contract`
+- **THEN** 系统 MUST 拒绝并返回 `extension_approval_required`（HTTP 409）。

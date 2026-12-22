@@ -29,7 +29,9 @@ from v2.fde import api as fde_api  # noqa: E402
 from v2.fde import data_lifecycle as fde_lifecycle_ops  # noqa: E402
 from v2.fde import handover_bundle as fde_bundle  # noqa: E402
 from v2.fde import pg_readonly_intake as fde_pg_intake  # noqa: E402
+from v2.fde import poc_shadow as fde_poc_shadow  # noqa: E402
 from v2.fde import solution_manifest as fde_manifest  # noqa: E402
+from v2.fde import team_auth as fde_team_auth  # noqa: E402
 from v2.fde import template_extract as fde_tpl_extract  # noqa: E402
 from v2.fde import trace as fde_trace  # noqa: E402
 from v2.fde import writer as fde_writer  # noqa: E402
@@ -177,6 +179,51 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tex.add_argument("--owner", required=True)
     p_tex.add_argument("--version", default="0.1.0")
     p_tex.add_argument("--verified-by", default="fde@local")
+
+    p_op_add = sub.add_parser("operator-add", parents=[common], help="新增团队命名操作员并签发一次性令牌（D-012/D-013）")
+    p_op_add.add_argument("--id", required=True, help="operator_id")
+    p_op_add.add_argument("--email", required=True)
+    p_op_add.add_argument("--name", required=True)
+    p_op_add.add_argument("--role", required=True, choices=("fde", "fde_lead", "reviewer", "tenant_admin", "auditor"))
+
+    sub.add_parser("operator-list", parents=[common], help="列出团队命名操作员元数据（不含 token）")
+
+    p_op_rev = sub.add_parser("operator-revoke", parents=[common], help="撤销团队命名操作员令牌")
+    p_op_rev.add_argument("operator_id")
+
+    p_poc = sub.add_parser("poc-save", parents=[common], help="创建/更新 POC Contract（D-043/D-044，默认 14 天）")
+    p_poc.add_argument("engagement")
+    p_poc.add_argument("--goal", required=True)
+    p_poc.add_argument("--falsify", action="append", required=True, help="预先证伪条件（可重复）")
+    p_poc.add_argument("--dri", required=True)
+    p_poc.add_argument("--lead", required=True)
+    p_poc.add_argument("--start-date", required=True, help="YYYY-MM-DD")
+    p_poc.add_argument("--days", type=int, default=14)
+    p_poc.add_argument("--ext-by", default="", help="超 14 天必填延期审批人")
+    p_poc.add_argument("--ext-reason", default="", help="超 14 天必填延期理由")
+
+    p_poc_dec = sub.add_parser("poc-decide", parents=[common], help="由客户 DRI 与 FDE Lead 联合落定 POC 决策")
+    p_poc_dec.add_argument("engagement")
+    p_poc_dec.add_argument("--decision", required=True, choices=("go", "conditional_go", "no_go"))
+    p_poc_dec.add_argument("--dri-signoff", required=True)
+    p_poc_dec.add_argument("--lead-signoff", required=True)
+    p_poc_dec.add_argument("--note", default="")
+
+    p_sh = sub.add_parser("shadow-record", parents=[common], help="追加 ShadowRun 影子/灰度运行记录（D-006/D-046）")
+    p_sh.add_argument("engagement")
+    p_sh.add_argument("--run-id", required=True)
+    p_sh.add_argument("--stage", default="shadow", choices=("sandbox_replay", "shadow", "canary"))
+    p_sh.add_argument("--samples", type=int, required=True)
+    p_sh.add_argument("--divergences", type=int, required=True)
+    p_sh.add_argument("--critical-errors", type=int, default=0)
+    p_sh.add_argument("--rollback-tested", action="store_true", default=False)
+    p_sh.add_argument("--stop-triggered", action="store_true", default=False)
+    p_sh.add_argument("--verdict", required=True, choices=("pass", "fail", "aborted"))
+    p_sh.add_argument("--evidence-ref", required=True)
+    p_sh.add_argument("--operator", default="fde@local")
+
+    p_sh_sum = sub.add_parser("shadow-summary", parents=[common], help="查看 ShadowRun 硬门摘要")
+    p_sh_sum.add_argument("engagement")
 
     return parser
 
@@ -424,6 +471,82 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
+        if args.cmd == "operator-add":
+            res = fde_team_auth.create_operator(
+                data_dir,
+                operator_id=args.id,
+                email=args.email,
+                name=args.name,
+                role=args.role,
+            )
+            _emit(
+                res,
+                as_json,
+                f"已创建操作员 {res['operator']['operator_id']}（role={res['operator']['role']}）；一次性令牌仅本次返回，请妥善保管",
+            )
+            return 0
+
+        if args.cmd == "operator-list":
+            rows = fde_team_auth.list_operators(data_dir)
+            _emit({"operators": rows}, as_json, f"命名操作员共 {len(rows)} 位")
+            return 0
+
+        if args.cmd == "operator-revoke":
+            op = fde_team_auth.revoke_operator(data_dir, args.operator_id)
+            _emit({"operator": op}, as_json, f"已撤销操作员 {op['operator_id']}")
+            return 0
+
+        if args.cmd == "poc-save":
+            poc = fde_poc_shadow.save_poc_contract(
+                data_dir,
+                args.engagement,
+                goal=args.goal,
+                falsification_criteria=args.falsify,
+                client_dri=args.dri,
+                fde_lead=args.lead,
+                start_date=args.start_date,
+                duration_days=args.days,
+                extension_approved_by=args.ext_by,
+                extension_reason=args.ext_reason,
+            )
+            _emit({"poc_contract": poc}, as_json, f"已保存 POC Contract（{poc['start_date']} ~ {poc['target_end_date']}）")
+            return 0
+
+        if args.cmd == "poc-decide":
+            poc = fde_poc_shadow.decide_poc_contract(
+                data_dir,
+                args.engagement,
+                decision=args.decision,
+                client_dri_signoff=args.dri_signoff,
+                fde_lead_signoff=args.lead_signoff,
+                decision_note=args.note,
+            )
+            _emit({"poc_contract": poc}, as_json, f"已落定 POC 决策：{poc['decision']}")
+            return 0
+
+        if args.cmd == "shadow-record":
+            rec = fde_poc_shadow.record_shadow_run(
+                data_dir,
+                args.engagement,
+                run_id=args.run_id,
+                stage=args.stage,
+                sample_count=args.samples,
+                divergence_count=args.divergences,
+                critical_errors=args.critical_errors,
+                rollback_tested=bool(args.rollback_tested),
+                stop_triggered=bool(args.stop_triggered),
+                verdict=args.verdict,
+                evidence_ref=args.evidence_ref,
+                operator=args.operator,
+            )
+            _emit({"shadow_run": rec}, as_json, f"已登记 ShadowRun {rec['run_id']}（stage={rec['stage']}, verdict={rec['verdict']}）")
+            return 0
+
+        if args.cmd == "shadow-summary":
+            summary = fde_poc_shadow.summarize_shadow_readiness(data_dir, args.engagement)
+            _emit({"shadow_summary": summary}, as_json, f"Shadow 硬门：ready={summary['shadow_gate_ready']}（runs={summary['run_count']}）")
+            return 0
+
     except (
         fde_writer.FdeWriteError,
         fde_manifest.ManifestError,
@@ -431,6 +554,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         fde_pg_intake.PgIntakeError,
         fde_lifecycle_ops.LifecycleError,
         fde_tpl_extract.TemplateExtractError,
+        fde_team_auth.TeamAuthError,
+        fde_poc_shadow.PocShadowError,
         KeyError,
         OSError,
         ValueError,

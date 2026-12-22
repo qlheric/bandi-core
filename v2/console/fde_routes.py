@@ -21,7 +21,9 @@ from typing import Any, Mapping
 from v2.fde import api as fde_api_mod
 from v2.fde import data_lifecycle as fde_lifecycle_ops_mod
 from v2.fde import handover_bundle as fde_bundle_mod
+from v2.fde import poc_shadow as fde_poc_shadow_mod
 from v2.fde import solution_manifest as fde_manifest_mod
+from v2.fde import team_auth as fde_team_auth_mod
 from v2.fde import template_catalog as template_catalog_mod
 from v2.fde import template_extract as fde_tpl_extract_mod
 from v2.fde import template_store as template_store_mod
@@ -82,9 +84,22 @@ FDE_WRITE_HTTP_STATUS: dict[str, int] = {
     "legal_hold_active": 409,
     "legal_hold_corrupt": 409,
     "confirm_mismatch": 400,
+    "extension_approval_required": 409,
     "version_conflict": 409,
     "conflict": 409,
 }
+
+
+def _actor_context(handler: Any) -> fde_team_auth_mod.ActorContext:
+    ctx = getattr(handler, "_console_actor", None)
+    if isinstance(ctx, fde_team_auth_mod.ActorContext):
+        return ctx
+    return fde_team_auth_mod.ActorContext(
+        operator_id="console-token",
+        email="fde@local",
+        role="fde_lead",
+        auth_kind="master_token",
+    )
 
 #: TASK-117：Template Catalog 只读错误码 → HTTP 状态。
 FDE_TEMPLATE_HTTP_STATUS: dict[str, tuple[int, str]] = {
@@ -208,6 +223,19 @@ def handle_fde_write(
         return True
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "extract-template":
         serve_template_extract(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "poc-contract":
+        serve_poc_contract_save(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 5
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3:] == ["poc-contract", "decide"]
+    ):
+        serve_poc_contract_decide(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "shadow-runs":
+        serve_shadow_run_record(handler, urllib.parse.unquote(parts[2]), body)
         return True
     if (
         len(parts) == 6
@@ -493,10 +521,25 @@ def serve_cr_action(
         if is_assess
         else "fde.cr.post_review" if is_post_review else "fde.cr.emergency_lead"
     )
+    actor_ctx = _actor_context(handler)
     write_log = handler.app.get_write_log()
+    if verb == "emergency-lead" and not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"engagement_id": engagement_id[:120], "cr_id": cr_id[:120]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="emergency_lead_role_required",
+        )
+        handler._send_coded_error(
+            403,
+            "forbidden",
+            f"当前操作员角色 {actor_ctx.role} 无权执行紧急变更 Lead 首签（仅 fde_lead / tenant_admin 可签）",
+        )
+        return
     entry_id = write_log.append(
         action,
-        actor="console-token",
+        actor=actor_ctx.actor_label,
         target={"engagement_id": engagement_id[:120], "cr_id": cr_id[:120]},
         result=_WRITE_LOG_MODULE.RESULT_STARTED,
     )
@@ -1417,6 +1460,145 @@ def serve_template_extract(
         },
     )
     handler._send_json(201, res)
+
+
+def serve_poc_contract_save(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/poc-contract` —— 创建/更新 POC Contract（D-043/D-044）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler)
+    action = "fde.poc_contract.save"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        poc = fde_poc_shadow_mod.save_poc_contract(
+            Path(handler.app.data_dir),
+            engagement_id,
+            goal=data.get("goal", ""),
+            falsification_criteria=data.get("falsification_criteria") or [],
+            client_dri=data.get("client_dri", ""),
+            fde_lead=data.get("fde_lead", "") or actor_ctx.email,
+            start_date=data.get("start_date", ""),
+            duration_days=data.get("duration_days", fde_poc_shadow_mod.DEFAULT_POC_MAX_DAYS),
+            extension_approved_by=data.get("extension_approved_by", ""),
+            extension_reason=data.get("extension_reason", ""),
+        )
+    except fde_poc_shadow_mod.PocShadowError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        status = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "duration_days": poc["duration_days"]},
+    )
+    handler._send_json(200, {"poc_contract": poc})
+
+
+def serve_poc_contract_decide(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/poc-contract/decide` —— 联合落定 POC Go/No-Go。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler)
+    action = "fde.poc_contract.decide"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        poc = fde_poc_shadow_mod.decide_poc_contract(
+            Path(handler.app.data_dir),
+            engagement_id,
+            decision=data.get("decision", ""),
+            client_dri_signoff=data.get("client_dri_signoff", ""),
+            fde_lead_signoff=data.get("fde_lead_signoff", "") or actor_ctx.email,
+            decision_note=data.get("decision_note", ""),
+        )
+    except fde_poc_shadow_mod.PocShadowError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        status = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "decision": poc["decision"]},
+    )
+    handler._send_json(200, {"poc_contract": poc})
+
+
+def serve_shadow_run_record(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/shadow-runs` —— 追加 ShadowRun 批次记录（D-006/D-046）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler)
+    action = "fde.shadow_run.record"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        rec = fde_poc_shadow_mod.record_shadow_run(
+            Path(handler.app.data_dir),
+            engagement_id,
+            run_id=data.get("run_id", ""),
+            stage=data.get("stage", "shadow"),
+            sample_count=data.get("sample_count", 0),
+            divergence_count=data.get("divergence_count", 0),
+            critical_errors=data.get("critical_errors", 0),
+            rollback_tested=data.get("rollback_tested", False),
+            stop_triggered=data.get("stop_triggered", False),
+            verdict=data.get("verdict", ""),
+            evidence_ref=data.get("evidence_ref", ""),
+            operator=data.get("operator", "") or actor_ctx.email,
+        )
+    except fde_poc_shadow_mod.PocShadowError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        status = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "run_id": rec["run_id"], "verdict": rec["verdict"]},
+    )
+    handler._send_json(201, {"shadow_run": rec})
 
 
 __all__ = [

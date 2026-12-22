@@ -1157,6 +1157,33 @@
         "test_template_extract_desensitizes_customer_and_forces_pattern_level",
         "test_v02d_cli_and_http_isolation_and_deploy_artifacts"
       ]
+    },
+    {
+      "id": "R-FDE-V03-TEAM-POC-SHADOW-REHEARSAL",
+      "text": "v0.3 多 FDE 命名操作员身份与角色硬鉴权（D-012/D-013）、POC Contract 14 天契约与 ShadowRun 硬门账本（D-006/D-044）及 14 步端到端实战彩排",
+      "refs": [
+        {
+          "file": "v2/fde/team_auth.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/poc_shadow.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1825
+        },
+        {
+          "file": "v2/console/fde_routes.py",
+          "line": 500
+        }
+      ],
+      "testIds": [
+        "test_team_auth_roles_sod_revocation_and_emergency_lead_enforcement",
+        "test_poc_contract_14day_rule_and_shadow_run_hard_gate",
+        "test_v03_full_14_step_shadow_client_e2e_rehearsal"
+      ]
     }
   ]
 }
