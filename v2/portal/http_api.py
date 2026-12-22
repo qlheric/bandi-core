@@ -59,6 +59,7 @@ from . import store as portal_store
 from . import uploads as portal_uploads
 from .models import InviteError, PortalError, Session, SessionError
 from v2.fde.lifecycle import lifecycle_for   # TASK-089：D-043 生命周期投影（唯一映射源）
+from v2.fde.portal_events import select_lifecycle as _select_lifecycle  # TASK-118：双投影安全选源
 
 # ---------------------------------------------------------------- 常量 / 可注入点
 
@@ -534,8 +535,11 @@ def engagement_view(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         },
         "change_requests": [cr.as_dict() for cr in portal_cr.list_change_requests(data_dir, engagement_id)],
         "uploads": [_upload_view(up) for up in portal_uploads.list_uploads(data_dir, engagement_id)],
-        # TASK-089：D-043 客户四步 / 内部五段投影（source=legacy_stage_mapping，未知不崩）
-        "lifecycle": lifecycle_for(eng_stage if isinstance(eng_stage, str) else None),
+        # TASK-089/TASK-118：D-043 客户四步 / 内部五段投影；双投影安全选源只取 selected，
+        # 不向客户暴露 shadow / 事件 payload / 内部错误（损坏/不一致自动 legacy 兜底）
+        "lifecycle": _select_lifecycle(
+            data_dir, engagement_id, eng_stage if isinstance(eng_stage, str) else None
+        )["selected"],
         # TASK-109：SMTP 配置是否可用（由 PORTAL_SMTP_* 合法配置派生；未配置 false）
         "smtp_ready": smtp_ready(),
     }
@@ -556,6 +560,7 @@ _APPROVAL_STATUS = {
     "ac_not_found": 404,
     "wrong_step": 409, "already_rejected": 409, "already_approved": 409, "same_email": 409,
     "invalid": 400, "decision_invalid": 400, "comment_required": 400,
+    "event_log_error": 503,   # TASK-118：签认事件账同步失败（新记录已回滚），安全 503
 }
 _UPLOAD_STATUS = {
     "not_found": 404, "not_clean": 409, "too_large": 413,

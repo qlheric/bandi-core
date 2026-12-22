@@ -2,8 +2,9 @@
 
 TASK-073：readiness（Portal 双签派生）是内部“可进运营”的唯一权威；
 raw GoLivePacket.status == "signed" 不得冒充客户已签。
-TASK-094：存在非空合法事件账时 lifecycle 改用事件账投影（source=event_log）；
-无事件账回退 legacy stage 映射；损坏事件账 fail-closed（抛 EventLogError）。
+TASK-094/TASK-118：双投影安全选源（legacy stage 映射 vs 事件账投影）：仅当事件账合法非空
+且事件阶段与 legacy 阶段一致时 lifecycle 才选 event_log；无账/空账/损坏/不一致回退 legacy，
+损坏经 detail 顶层 lifecycle_shadow（status=corrupt）显式暴露，不再 500。
 """
 from __future__ import annotations
 
@@ -236,84 +237,112 @@ def test_lifecycle_uses_event_log_after_phase_signoff(tmp_path: Path) -> None:
 
 
 def test_lifecycle_event_log_progresses_and_overrides_legacy_stage(tmp_path: Path) -> None:
-    """连续推进到 phase2：即使 legacy stage 仍是 design（映射 phase1），lifecycle 按事件账显示 phase2 / poc；
-    phase0 的初始账（仅证据事件）显示 phase0 / requirements。"""
-    _seed(tmp_path)   # legacy stage=design
+    """TASK-118 新口径：事件阶段与 legacy 阶段不一致时 legacy 兜底（shadow.status=mismatch），
+    一致时才选 event_log。legacy stage=design → phase1。"""
+    _seed(tmp_path)   # legacy stage=design → phase1
     events.append_event(
         tmp_path, "e1", "evidence.recorded",
         {"evidence_id": "ev-log", "ac_ids": ["AC-1"], "kind": "report", "ref": "r/ev-log.md"},
         occurred_at=EV_T0,
     )
-    proj0 = api.engagement_detail(tmp_path, "e1")["lifecycle"]
-    assert proj0["source"] == "event_log"
-    assert proj0["internal_phase"]["key"] == "phase0"
-    assert proj0["customer_step"]["key"] == "requirements"
-    assert proj0["internal_index"] == 0 and proj0["customer_index"] == 0
+    detail0 = api.engagement_detail(tmp_path, "e1")
+    # event phase0 != legacy phase1 → mismatch → legacy 兜底（不跳段），shadow 保留 event 投影
+    assert detail0["lifecycle"]["source"] == "legacy_stage_mapping"
+    assert detail0["lifecycle"]["internal_phase"]["key"] == "phase1"
+    assert detail0["lifecycle_shadow"]["status"] == "mismatch"
+    assert detail0["lifecycle_shadow"]["event_phase"] == "phase0"
+    assert detail0["lifecycle_shadow"]["legacy_phase"] == "phase1"
+    assert detail0["lifecycle_shadow"]["event_log"]["internal_phase"]["key"] == "phase0"
 
     _phase_signoff(tmp_path, "phase1")
-    _phase_signoff(tmp_path, "phase2")
     item = api.list_engagements(tmp_path)[0]
     detail = api.engagement_detail(tmp_path, "e1")
     for proj in (item["lifecycle"], detail["lifecycle"]):
         assert proj["source"] == "event_log"
         assert proj["legacy_stage"] == ""
-        assert proj["internal_phase"]["key"] == "phase2"
-        assert proj["customer_step"]["key"] == "poc"
-        assert proj["internal_index"] == 2 and proj["customer_index"] == 1
-    assert detail["engagement"]["stage"] == "design"
+        assert proj["internal_phase"]["key"] == "phase1"
+        assert proj["customer_step"]["key"] == "requirements"
+        assert proj["internal_index"] == 1 and proj["customer_index"] == 0
+    assert detail["lifecycle_shadow"]["status"] == "event_log_selected"
+    assert detail["lifecycle_shadow"]["phase_match"] is True
+
+    # 事件继续推进到 phase2（legacy 仍 design→phase1）→ 不一致，legacy 兜底且 shadow 暴露
+    _phase_signoff(tmp_path, "phase2")
+    detail2 = api.engagement_detail(tmp_path, "e1")
+    assert detail2["lifecycle"]["source"] == "legacy_stage_mapping"
+    assert detail2["lifecycle"]["internal_phase"]["key"] == "phase1"
+    assert detail2["lifecycle_shadow"]["status"] == "mismatch"
+    assert detail2["lifecycle_shadow"]["event_phase"] == "phase2"
+    assert detail2["lifecycle_shadow"]["event_log"]["internal_phase"]["key"] == "phase2"
+    assert detail2["engagement"]["stage"] == "design"
     assert item["stage"] == "design"
 
 
 def test_lifecycle_empty_event_log_file_is_corrupt_not_legacy(tmp_path: Path) -> None:
-    """0 字节 events.jsonl 按 TASK-093 规则是损坏（EventLogError），不误当无事件回退 legacy；
-    list_engagements / engagement_detail 均直接抛错（fail-closed，整请求失败）。"""
+    """TASK-118：0 字节 events.jsonl 视为空账（shadow.status=empty），不选 event_log；
+    内核 load_events 仍判其损坏（EventLogError 不受影响），读路径不改动文件。"""
     _seed(tmp_path)
     log_path = store.engagement_dir(tmp_path, "e1") / "events.jsonl"
     log_path.write_bytes(b"")
+    detail = api.engagement_detail(tmp_path, "e1")
+    assert detail["lifecycle"]["source"] == "legacy_stage_mapping"
+    assert detail["lifecycle"]["internal_phase"]["key"] == "phase1"
+    assert detail["lifecycle_shadow"]["status"] == "empty"
+    assert detail["lifecycle_shadow"]["event_log_present"] is True
+    assert detail["lifecycle_shadow"]["event_log"] is None
+    assert api.list_engagements(tmp_path)[0]["lifecycle"]["source"] == "legacy_stage_mapping"
+    # 内核语义不变：load_events 仍判 0 字节为 corrupt_log
     with pytest.raises(events.EventLogError) as ei:
-        api.engagement_detail(tmp_path, "e1")
+        events.load_events(tmp_path, "e1")
     assert ei.value.code == "corrupt_log"
-    with pytest.raises(events.EventLogError):
-        api.list_engagements(tmp_path)
-    # 未静默回退、未改动文件
+    # 未改动文件
     assert log_path.read_bytes() == b""
 
 
 def test_lifecycle_tampered_event_log_fails_closed(tmp_path: Path) -> None:
-    """篡改事件账（改 payload / 删行 / 坏 JSON）：API 抛 EventLogError，不返回 legacy 伪装成功。"""
+    """TASK-118：篡改事件账 → 不走 event_log，legacy 兜底且 shadow 显式暴露 corrupt（不静默掩盖）。"""
     _seed(tmp_path)
     _phase_signoff(tmp_path, "phase1")
-    _phase_signoff(tmp_path, "phase2")
     log_path = store.engagement_dir(tmp_path, "e1") / "events.jsonl"
     original = log_path.read_bytes()
     lines = original.decode("utf-8").splitlines()
-    tampered = lines[:-1] + [lines[-1].replace('"phase2"', '"phase3"')]
+    tampered = lines[:-1] + [lines[-1].replace('"phase1"', '"phase2"')]
     log_path.write_text("\n".join(tampered) + "\n", encoding="utf-8", newline="\n")
+    detail = api.engagement_detail(tmp_path, "e1")
+    assert detail["lifecycle"]["source"] == "legacy_stage_mapping"
+    assert detail["lifecycle_shadow"]["status"] == "corrupt"
+    assert detail["lifecycle_shadow"]["error"] == "corrupt_log"
+    assert api.list_engagements(tmp_path)[0]["lifecycle"]["source"] == "legacy_stage_mapping"
+    # 内核仍 fail-closed：直接 load_events 抛 corrupt_log
     with pytest.raises(events.EventLogError) as ei:
-        api.engagement_detail(tmp_path, "e1")
+        events.load_events(tmp_path, "e1")
     assert ei.value.code == "corrupt_log"
-    with pytest.raises(events.EventLogError):
-        api.list_engagements(tmp_path)
-    # 坏 JSON 同样 fail-closed
+    # 坏 JSON 同样 corrupt
     log_path.write_text("{bad\n", encoding="utf-8")
-    with pytest.raises(events.EventLogError):
-        api.engagement_detail(tmp_path, "e1")
-    # 恢复原日志后重新变绿（证明上面红是篡改导致的）
+    assert api.engagement_detail(tmp_path, "e1")["lifecycle_shadow"]["status"] == "corrupt"
+    # 恢复原日志后重新变绿（选 event_log，phase1 与 legacy design→phase1 一致）
     log_path.write_bytes(original)
-    assert api.engagement_detail(tmp_path, "e1")["lifecycle"]["internal_phase"]["key"] == "phase2"
+    restored = api.engagement_detail(tmp_path, "e1")
+    assert restored["lifecycle"]["source"] == "event_log"
+    assert restored["lifecycle"]["internal_phase"]["key"] == "phase1"
+    assert restored["lifecycle_shadow"]["status"] == "event_log_selected"
 
 
 def test_event_log_projection_does_not_affect_portal_client_view(tmp_path: Path) -> None:
-    """事件推进只影响 FDE API；Portal 客户视图 lifecycle 仍取已发布/安全壳的 legacy stage。"""
-    _seed(tmp_path)
+    """TASK-118：Portal 客户视图与 FDE API 走同一双投影安全选源；不一致时都 legacy 兜底，
+    且客户视图不暴露 shadow。"""
+    _seed(tmp_path)   # legacy stage=design → phase1
     _phase_signoff(tmp_path, "phase1")
-    _phase_signoff(tmp_path, "phase2")
-    assert api.engagement_detail(tmp_path, "e1")["lifecycle"]["internal_phase"]["key"] == "phase2"
+    _phase_signoff(tmp_path, "phase2")   # event phase2 != legacy phase1 → mismatch
+    detail = api.engagement_detail(tmp_path, "e1")
     view = http_api.engagement_view(tmp_path, "e1")
-    assert view["lifecycle"]["source"] == "legacy_stage_mapping"
-    assert view["lifecycle"]["legacy_stage"] == "design"
-    assert view["lifecycle"]["internal_phase"]["key"] == "phase1"
-    assert view["lifecycle"]["customer_step"]["key"] == "requirements"
+    assert detail["lifecycle_shadow"]["status"] == "mismatch"
+    for proj in (detail["lifecycle"], view["lifecycle"]):
+        assert proj["source"] == "legacy_stage_mapping"
+        assert proj["legacy_stage"] == "design"
+        assert proj["internal_phase"]["key"] == "phase1"
+        assert proj["customer_step"]["key"] == "requirements"
+    assert "lifecycle_shadow" not in view
     assert view["engagement"]["stage"] == "design"
 
 

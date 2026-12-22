@@ -8,11 +8,11 @@ TASK-073：客户 AC 批准 + Go-Live 双签的唯一权威 = Portal 审批记�
 TASK-089：列表 / 详情新增派生字段 ``lifecycle``（D-043 客户四步 / 内部五段投影），
 唯一映射源是 v2.fde.lifecycle.lifecycle_for；仅投影旧 stage，不改存储 / 校验。
 
-TASK-094：``lifecycle`` 改为经 ``_engagement_lifecycle`` 派生：该 Engagement 存在非空合法
-事件账（v2.fde.events.load_events）时，用事件账投影的内部段（``lifecycle_for_phase``，
-``source="event_log"``）；无事件账（events.jsonl 不存在）时回退旧 stage 映射
-（``lifecycle_for``，``source="legacy_stage_mapping"``，旧行为零变化）。事件账损坏 /
-校验失败时 ``EventLogError`` 原样上抛（fail-closed，不静默回退 legacy）。
+TASK-094 / TASK-118：``lifecycle`` 经 ``v2.fde.portal_events.select_lifecycle`` 双投影安全选源：
+无事件账 / 空账 / 损坏 / 事件阶段与 legacy 阶段不一致 → 回退旧 stage 映射
+（``source="legacy_stage_mapping"``）；仅当事件账合法非空且阶段一致时才选 event_log。
+详情顶层固定附 ``lifecycle_shadow``（legacy / event_log / status / phase_match / error），
+损坏不再 500，但 shadow 显式暴露 corrupt，不静默掩盖。
 
 TASK-102：列表每项 / 详情顶层新增派生字段 ``gates`` —— Discovery Brief、岗位能力矩阵、
 交接恢复演练三份**门禁文件的只读摘要**（最新版本 + evaluate 结果 + 计数/ID 列表）：
@@ -33,8 +33,9 @@ from v2.portal.readiness import client_readiness
 
 from . import capability_matrix, discovery, handover_drill
 from . import events as fde_events
+from . import portal_events
 from . import store
-from .lifecycle import SOURCE_EVENT_LOG, lifecycle_for, lifecycle_for_phase
+from .lifecycle import lifecycle_for
 
 
 def _engagement_root(data_dir: Path) -> Path:
@@ -49,31 +50,31 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _engagement_lifecycle_selection(
+    data_dir: Path,
+    engagement: dict[str, Any],
+    engagement_id: str | None = None,
+) -> dict[str, Any]:
+    """TASK-118：双投影安全选源（legacy stage 映射 vs 事件账投影）。
+
+    - 无 events.jsonl → legacy（status=no_event_log，不建 events.lock）；
+    - 0 字节 / 0 事件 → legacy（status=empty）；
+    - 损坏/校验失败 → legacy 兜底（status=corrupt，shadow.error 为安全错误码），不再 500；
+    - 合法非空且事件阶段与 legacy 阶段一致 → event_log；不一致 → legacy（status=mismatch）。
+    返回 ``{"selected", "source", "shadow"}``；纯读，不写任何文件。
+    """
+    eid = engagement_id or engagement.get("engagement_id")
+    stage = engagement.get("stage")
+    return portal_events.select_lifecycle(Path(data_dir), eid, stage)
+
+
 def _engagement_lifecycle(
     data_dir: Path,
     engagement: dict[str, Any],
     engagement_id: str | None = None,
 ) -> dict[str, Any]:
-    """TASK-094：按事件账是否存在非空合法事件，派生该 Engagement 的 lifecycle 投影。
-
-    - 无 events.jsonl（文件不存在）→ 旧 stage 映射 ``lifecycle_for(stage)``
-      （source=legacy_stage_mapping，旧行为不变；且不调用 load_events，避免读路径创建 events.lock）；
-    - events.jsonl 存在 → ``load_events`` 完整校验并读取：
-      为空/损坏/校验失败（含 0 字节文件）→ ``EventLogError`` 原样上抛，不静默回退 legacy；
-    - 非空合法事件账 → ``project_events`` 得内部段 key → ``lifecycle_for_phase(key,
-      source="event_log")``；旧 ``engagement.stage`` 字段不自动改。
-    """
-    eid = engagement_id or engagement.get("engagement_id")
-    if not isinstance(eid, str) or not eid.strip():
-        return lifecycle_for(engagement.get("stage"))
-    log_path = fde_events.event_log_path(Path(data_dir), eid)
-    if not log_path.exists():
-        return lifecycle_for(engagement.get("stage"))
-    records = fde_events.load_events(Path(data_dir), eid)
-    if not records:
-        return lifecycle_for(engagement.get("stage"))
-    proj = fde_events.project_events(eid, records)
-    return lifecycle_for_phase(proj["internal_phase"]["key"], source=SOURCE_EVENT_LOG)
+    """TASK-118：返回双投影安全选源后的 lifecycle（selected）。"""
+    return _engagement_lifecycle_selection(data_dir, engagement, engagement_id)["selected"]
 
 
 def _latest_ard(data_dir: Path, engagement_id: str) -> dict[str, Any] | None:
@@ -345,6 +346,7 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
             continue
         for ac in item.get("ac_ids") or []:
             valid_ac.setdefault(str(ac), []).append(str(item.get("evidence_id") or ""))
+    _detail_lifecycle = _engagement_lifecycle_selection(data_dir, engagement, engagement_id)
     ac_status = []
     for ac in (ard or {}).get("acceptance") or []:
         ac_id = str(ac.get("ac_id") or "")
@@ -357,8 +359,11 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         # raw packet 仅是 FDE 准备材料；客户签认结论只在 readiness（TASK-073）
         "packet": packet,
         "readiness": client_readiness(data_dir, engagement_id),
-        # TASK-089/TASK-094：顶层派生投影；内部 engagement raw dict 键集合不动
-        "lifecycle": _engagement_lifecycle(data_dir, engagement, engagement_id),
+        # TASK-089/TASK-094/TASK-118：顶层派生投影（双投影安全选源后的 selected）；
+        # 内部 engagement raw dict 键集合不动
+        "lifecycle": _detail_lifecycle["selected"],
+        # TASK-118：双投影对照 shadow（仅内部 detail 暴露；含 legacy/event_log/status/error）
+        "lifecycle_shadow": _detail_lifecycle["shadow"],
         # TASK-102：顶层派生门禁摘要（只读；无文件时三块 None）
         "gates": _derive_gates(data_dir, engagement_id),
     }

@@ -223,7 +223,7 @@ python scripts/fde_portal_admin.py --data-dir <数据目录> status <engagement_
 
 ### 5.2 仍未启用 / 未完成（不要描述成已完成）
 
-- **生命周期**：客户四步/内部五段仍为旧 `stage` 映射的显示投影（`source=legacy_stage_mapping`）；事件账内核已交付，但**尚未接入 Portal 写入**，也尚未改为由签认事件账推导（D-002/D-039 技术债）。旧数据未迁移。
+- **生命周期**：TASK-118 起 Portal 的 AC / Go-Live 新签认写入事件账（`signoff.recorded`，`evidence_ref=portal-approval:<approval_id>`），FDE API / Portal 客户视图 `lifecycle` 经双投影安全选源：仅当事件账合法非空且事件阶段与 legacy 阶段一致时选 `event_log`，否则 legacy 兜底（无账 / 空 / 损坏 / 不一致），损坏经内部 detail 的 `lifecycle_shadow` 暴露；证据 / CR / 交接 / phase 推进仍未接事件账写入，存量旧 approvals 不自动补录、旧数据未迁移（见 `docs/fde-event-ledger-portal.md`）。
 - **核心索引顾问**：仅完成自包含合成基准实验（14 条合成用例 + 10 条负例；`evidence_level=synthetic_only`、`l3_acceptance=false`、`dba_reviewed=false`，见 [`docs/fde-index-advisor-experiment.md`](fde-index-advisor-experiment.md)）、L3 脱敏回放入场包校验/导入（`l3_acceptance` 恒为 `false`，见 [`docs/fde-l3-replay-intake.md`](fde-l3-replay-intake.md)），以及开发阶段的**本地模拟 PostgreSQL 18.1 + 真实 EXPLAIN synthetic 基准**（`scripts/fde_sim_pg.py`；产物在 gitignored 的 `var/fde-sim-pg/`、`var/fde-sim/`；`source=synthetic`、`l3_acceptance=false`、`dba_reviewed=false`，见 [`docs/fde-simulated-postgres-replay.md`](fde-simulated-postgres-replay.md)）。**真实 L3 / 真实历史脱敏数据、独立 DBA ground truth 与复核、反事实 EXPLAIN 仍未做、不得冒充；模拟库不是生产数据库。**
 - **Template Catalog**：契约内核 + 版本化持久化存储 + 最小 CLI（TASK-116）+ 内部 Console 只读 API 与 FDE 管理页只读 TEMPLATES 面板（TASK-117）已接；**未接事件账 / 未接客户 Portal、保存仍仅 CLI、不自动认证/不改 level**；**FDE 重型管理台**已含三片（TASK-114：release 预览/发布、客户邀请、证据可见性；TASK-115：Change Request 列表 / FDE 评估 / 紧急 Lead 首签 / 紧急复盘登记；TASK-117：TEMPLATES 只读面板）。**事件账仍未接 Portal 写入、真实 L3 / 独立 DBA 未做**（见上）。
 - **存量 Portal 数据**：未做自动迁移；存量 engagement 首次发布见 §3 的 `release preview` → `release publish` 流程。

@@ -2,7 +2,7 @@
 
 > 文件：`v2/fde/events.py` · 测试：`tests/unit/test_fde_events.py`（TASK-093）、
 > `tests/unit/test_fde_event_extensions.py`（TASK-099）
-> 状态：**独立内核**（尚未接入旧 `stage` / Portal / API / 前端；未做旧数据迁移）
+> 状态：**独立内核**（内核语义/格式未因 TASK-118 改变；TASK-118 起 Portal 的 AC / Go-Live 新签认经 `v2/fde/portal_events.py` 写入本账，FDE API / Portal lifecycle 只做双投影安全选源；证据 / CR / 交接 / phase 推进仍未接入；存量未迁移，见 `docs/fde-event-ledger-portal.md`）
 
 ## 1. 意图（D-002 / D-039）
 

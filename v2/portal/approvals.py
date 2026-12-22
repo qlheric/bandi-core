@@ -35,6 +35,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from v2.fde import portal_events as fde_portal_events
 from v2.fde import store as fde_store
 
 from . import store
@@ -51,7 +52,8 @@ GO_LIVE_STEPS: tuple[str, ...] = ("business", "risk")   # 串行顺序
 
 class ApprovalError(PortalError):
     """审批错误：forbidden / invalid / decision_invalid / ac_not_found / approval_role_invalid /
-    wrong_step / already_rejected / already_approved / same_email / comment_required。"""
+    wrong_step / already_rejected / already_approved / same_email / comment_required /
+    event_log_error（TASK-118：签认事件同步失败，新记录已回滚）。"""
 
 
 @dataclass(frozen=True)
@@ -90,6 +92,27 @@ def _save(data_dir: Path, rec: ApprovalRecord) -> None:
     if path.exists():  # append-only：绝不覆盖
         raise ApprovalError("invalid", f"审批记录已存在：{rec.approval_id}")
     store._write_json(path, rec.as_dict())
+
+
+def _rollback_new_record(data_dir: Path, rec: ApprovalRecord) -> None:
+    """TASK-118：事件同步失败时只删除本次新建的这一条 ApprovalRecord（不碰旧记录）。"""
+    path = approvals_dir(data_dir, rec.engagement_id) / f"{rec.approval_id}.json"
+    try:
+        if path.is_file():
+            path.unlink()
+    except OSError:
+        pass  # 回滚失败不掩盖原始 event_log_error；遗留由文档说明人工对账
+
+
+def _save_and_sync_event(data_dir: Path, rec: ApprovalRecord) -> None:
+    """TASK-118：保存新 ApprovalRecord 后立刻写事件账；事件失败则回滚新记录并抛
+    ApprovalError("event_log_error")（不返回成功、不写成功审计）。"""
+    _save(data_dir, rec)
+    try:
+        fde_portal_events.record_approval_signoff(data_dir, rec)
+    except fde_portal_events.PortalEventError:
+        _rollback_new_record(data_dir, rec)
+        raise ApprovalError("event_log_error", "签认事件同步失败，本次签认未生效") from None
 
 
 def list_approvals(
@@ -202,7 +225,8 @@ def approve_ac(
             role=APPROVER_ROLE, decision=decision, comment=str(comment or ""),
             otp_verified=False, created_at=_iso(ts),
         )
-        _save(data_dir, rec)
+        # TASK-118：先保存新记录 + 写事件账，二者都成功后才写审计
+        _save_and_sync_event(data_dir, rec)
         _audit(data_dir, rec, ts)
     return rec
 
@@ -322,7 +346,9 @@ def approve_go_live(
             email=email, role=APPROVER_ROLE, decision=decision, comment=str(comment or ""),
             otp_verified=otp_verified, created_at=_iso(ts),
         )
-        _save(data_dir, rec)
+        # TASK-118：先保存新记录 + 写事件账，二者都成功后才写审计；
+        # 事件失败会回滚本次新记录并抛 event_log_error（OTP 已消费不可恢复，需重新申请）
+        _save_and_sync_event(data_dir, rec)
         _audit(data_dir, rec, ts)
     return rec
 
