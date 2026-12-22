@@ -6,11 +6,11 @@
 | 日期 | 2026-12-22 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-22 脑验收：README 结构重构/旧口径核对/链接校验通过；只改文档与 pyproject description） |
 | **_Boundary:**（只许动） | `README.md`、`docs/release-v0.1.0.md`、`docs/fde-portal-runbook.md`、`pyproject.toml`（仅 `description` 一行，可选）、`docs/STATUS.md`（可选新增一页当前状态展示；如加需 README 链接）、`.handoff/outbox/RESULT-119.md` |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest tests --collect-only -q -p no:cacheprovider`（只读确认收集数）、git diff/status 只读；不得 commit/push/tag、不得联网、不得改 settings、不得改业务代码/测试/配置/其它 docs/旧 `.handoff` 报告 |
 | **_Depends:_**（依赖） | 当前 HEAD `f0203e0` 已推送 `origin/master`；TASK-113～118 已验收；用户要求更新 GitHub 库 README 和展示内容；最新全仓脑侧实际结果 `3924 passed, 4 skipped, 0 failed`（2026-12-22，12:20），testing collect 约 3928。 |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 0c6e9dc |
 
 ## 1. 目标
 
