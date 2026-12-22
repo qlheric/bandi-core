@@ -164,9 +164,14 @@ def test_list_and_detail_include_lifecycle_projection(tmp_path: Path) -> None:
     assert item["stage"] == detail["engagement"]["stage"] == "design"
 
 
+def _all_fde_ui_tsx() -> str:
+    src_root = APP_TSX.parent
+    return "\n".join(p.read_text(encoding="utf-8") for p in sorted(src_root.rglob("*.tsx")))
+
+
 def test_fde_ui_consumes_lifecycle_static_guard() -> None:
     """TASK-089：fde-ui 消费 lifecycle 投影；旧七段 STAGES 标签数组已移除。"""
-    app = APP_TSX.read_text(encoding="utf-8")
+    app = _all_fde_ui_tsx()
     types = TYPES_TS.read_text(encoding="utf-8")
     assert "interface LifecycleStep" in types and "interface LifecycleProjection" in types
     assert "lifecycle: LifecycleProjection" in types
@@ -180,7 +185,7 @@ def test_fde_ui_consumes_lifecycle_static_guard() -> None:
 
 def test_fde_ui_consumes_readiness_static_guard() -> None:
     """前端静态守护：sign-off 不再看 raw packet.status；eval/shadow 存在不显示 PASS；types 有 Readiness。"""
-    app = APP_TSX.read_text(encoding="utf-8")
+    app = _all_fde_ui_tsx()
     types = TYPES_TS.read_text(encoding="utf-8")
     assert "packet?.status === 'signed'" not in app
     assert "packet.status === 'signed'" not in app

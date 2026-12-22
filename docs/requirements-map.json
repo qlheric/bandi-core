@@ -997,6 +997,72 @@
       "testIds": [
         "test_save_get_list_roundtrip"
       ]
+    },
+    {
+      "id": "R-FDE-WRITER",
+      "text": "v0.2 FDE 生产写入内核与统一 CLI：建项、D-003 准入激活、ARD 建版/锁版、Evidence 登记/作废与 GoLivePacket 组装",
+      "refs": [
+        {
+          "file": "v2/fde/writer.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_create_engagement_defaults_to_draft_l3_and_blocks_duplicate",
+        "test_activate_engagement_enforces_d003_intake_gate",
+        "test_ard_create_increments_version_and_lock_supersedes_previous",
+        "test_evidence_record_invalidate_and_packet_rules",
+        "test_unified_fde_cli_end_to_end"
+      ]
+    },
+    {
+      "id": "R-FDE-TRACE",
+      "text": "v0.2 Task↔AC↔Commit SHA↔Evidence 追溯链与内部 token 保护写接口（portal-only 404）",
+      "refs": [
+        {
+          "file": "v2/fde/trace.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/tasks.py",
+          "line": 425
+        },
+        {
+          "file": "v2/fde/api.py",
+          "line": 350
+        }
+      ],
+      "testIds": [
+        "test_task_ac_trace_and_promote_to_evidence",
+        "test_http_fde_write_routes_token_gate_and_portal_only_404"
+      ]
+    },
+    {
+      "id": "R-PORTAL-NOTIFY",
+      "text": "v0.2 Portal 客户动作向飞书推送脱敏元数据通知（fail-open，不阻断审批/CR 写入）",
+      "refs": [
+        {
+          "file": "v2/portal/notifier.py",
+          "line": 1
+        },
+        {
+          "file": "v2/portal/http_api.py",
+          "line": 850
+        }
+      ],
+      "testIds": [
+        "test_notifier_unconfigured_is_silent_noop",
+        "test_notifier_sends_sanitized_metadata_only",
+        "test_notifier_is_strictly_fail_open_on_sender_exception"
+      ]
     }
   ]
 }

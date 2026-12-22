@@ -40,3 +40,10 @@ Change Request MUST 按 `standard / normal / high / emergency` 分档流转；`s
 #### Scenario: Scanner unconfigured
 - **WHEN** `PORTAL_SCANNER_*` 未配置且无注入扫描器
 - **THEN** 上传记录 MUST 落为 `failed` 且不可下载。
+
+### Requirement: Fail-Open Sanitized Feishu Notifications
+客户在 Portal 完成 AC 签认、Go-Live 签认或提交/决策 CR 后，系统 SHOULD 通过 `v2/portal/notifier.py` 向配置的飞书 Webhook 推送仅含脱敏元数据（`engagement_id`/`action`/`object_id`/`result`/`actor_role`）的提醒；通知未配置或发送失败 MUST fail-open，绝不阻断 Portal 主写入且绝不泄露正文/邮箱/token/OTP。
+
+#### Scenario: Notification outage does not break approval
+- **WHEN** 飞书通知发送抛出网络或运行时异常
+- **THEN** `notify_portal_action` MUST 返回 `False`，Portal 审批/CR 响应保持成功。

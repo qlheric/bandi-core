@@ -1,11 +1,17 @@
 import type {
+  Ard,
   AssessChangeRequestInput,
   ChangeRequest,
   ChangeRequestResponse,
   ChangeRequestsResponse,
+  CreateEngagementInput,
+  CreateEvidenceInput,
   EmergencyLeadInput,
   EngagementDetail,
+  EngagementIntake,
   EngagementSummary,
+  Evidence,
+  GoLivePacket,
   InviteIssueInput,
   InviteIssueResponse,
   InvitesResponse,
@@ -217,6 +223,52 @@ export async function setEvidenceVisibility(
 }
 
 // ---------------------------------------------------------------- TASK-115：Change Request（FDE 管理台）
+
+// ---------------------------------------------------------------- v0.2：FDE 生产交付主干写入
+
+export async function createEngagement(
+  input: CreateEngagementInput,
+): Promise<{ engagement: EngagementDetail['engagement']; intake: EngagementIntake }> {
+  return postJson('/api/fde/engagements', input)
+}
+
+export async function lockArd(id: string, version: number | 'latest' = 'latest'): Promise<{ ard: Ard }> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ards/${encodeURIComponent(String(version))}/lock`,
+    {},
+  )
+}
+
+export async function recordEvidence(
+  id: string,
+  input: CreateEvidenceInput,
+): Promise<{ evidence: Evidence }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/evidence`, input)
+}
+
+export async function upsertPacket(
+  id: string,
+  evidenceIds: string[],
+  status: 'draft' | 'ready' = 'ready',
+): Promise<{ packet: GoLivePacket }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/packet`, {
+    evidence_ids: evidenceIds,
+    status,
+  })
+}
+
+export async function promoteTaskToEvidence(
+  id: string,
+  taskId: string,
+  acIds?: string[],
+): Promise<{ evidence: Evidence }> {
+  const body: Record<string, unknown> = {}
+  if (acIds && acIds.length > 0) body.ac_ids = acIds
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/tasks/${encodeURIComponent(taskId)}/promote`,
+    body,
+  )
+}
 
 /** CR 列表（只读；与 CLI `cr list --json` 同 shape）。 */
 export async function listChangeRequests(id: string): Promise<ChangeRequest[]> {

@@ -1,25 +1,59 @@
 import { useState } from 'react'
+import type React from 'react'
+import { createEngagement } from '../api'
 import {
   DataBadge,
   EmptyState,
+  errorText,
   internalLabel,
   Metric,
   Panel,
   pendingGateLabels,
   Progress,
 } from '../components/shared'
-import type { EngagementSummary } from '../types'
+import type { DataLevel, EngagementSummary } from '../types'
 
 export function ListView({
   items,
   selected,
   onOpen,
+  onCreated,
 }: {
   items: EngagementSummary[]
   selected: string
   onOpen: (id: string) => void
+  onCreated?: (id: string) => void
 }) {
   const [filter, setFilter] = useState<'all' | 'attention' | 'active'>('all')
+  const [tenantId, setTenantId] = useState('default')
+  const [engId, setEngId] = useState('')
+  const [customer, setCustomer] = useState('')
+  const [title, setTitle] = useState('')
+  const [dataLevel, setDataLevel] = useState<DataLevel>('L3')
+  const [createBusy, setCreateBusy] = useState(false)
+  const [createErr, setCreateErr] = useState('')
+
+  const onCreate = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (createBusy) return
+    setCreateBusy(true)
+    setCreateErr('')
+    createEngagement({
+      tenant_id: tenantId.trim(),
+      engagement_id: engId.trim(),
+      customer: customer.trim(),
+      title: title.trim(),
+      data_level: dataLevel,
+    })
+      .then((res) => {
+        setEngId('')
+        setCustomer('')
+        setTitle('')
+        onCreated?.(res.engagement.engagement_id)
+      })
+      .catch((cause: unknown) => setCreateErr(errorText(cause)))
+      .finally(() => setCreateBusy(false))
+  }
   const visible = items.filter((item) => {
     if (filter === 'attention') return item.next_action.includes('补') || item.next_action.includes('签')
     if (filter === 'active') return item.lifecycle.internal_phase?.key !== 'phase4'
@@ -116,6 +150,38 @@ export function ListView({
                 tone="red"
               />
             </div>
+          </Panel>
+          <Panel title="NEW ENGAGEMENT" kicker="DRAFT · FAIL-CLOSED L3">
+            <form className="admin-form" onSubmit={onCreate}>
+              <label>
+                <span>TENANT_ID</span>
+                <input type="text" value={tenantId} onChange={(e) => setTenantId(e.target.value)} autoComplete="off" />
+              </label>
+              <label>
+                <span>ENGAGEMENT_ID</span>
+                <input type="text" value={engId} onChange={(e) => setEngId(e.target.value)} placeholder="eng-acme-01" autoComplete="off" />
+              </label>
+              <label>
+                <span>CUSTOMER</span>
+                <input type="text" value={customer} onChange={(e) => setCustomer(e.target.value)} placeholder="客户名称" autoComplete="off" />
+              </label>
+              <label>
+                <span>TITLE</span>
+                <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="交付项目标题" autoComplete="off" />
+              </label>
+              <label>
+                <span>DATA_LEVEL</span>
+                <select value={dataLevel} onChange={(e) => setDataLevel(e.target.value as DataLevel)}>
+                  <option value="L3">L3（强监管/默认拒绝云端）</option>
+                  <option value="L2">L2（客户机密）</option>
+                  <option value="L1">L1（公开/合成）</option>
+                </select>
+              </label>
+              <button className="admin-btn admin-btn--primary" type="submit" disabled={createBusy}>
+                {createBusy ? '创建中…' : '创建 Draft 项目'}
+              </button>
+            </form>
+            {createErr && <p className="admin-error">创建失败：{createErr}</p>}
           </Panel>
           <Panel title="OPERATING NOTE" kicker="DOCTRINE">
             <p className="note">

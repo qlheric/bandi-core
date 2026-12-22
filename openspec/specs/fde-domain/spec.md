@@ -35,3 +35,17 @@
 #### Scenario: Immutable template version conflict
 - **WHEN** 重复保存相同 `(template_id, version)` 且规范化内容不同
 - **THEN** 存储层 MUST 拒绝覆盖并返回 `version_conflict`。
+
+### Requirement: Production Write Loop and D-003 Intake Gate
+系统 MUST 通过 `v2/fde/writer.py`、`scripts/fde.py` 与内部 Console token 保护 API 提供 Engagement 新建/激活、ARD 建版/锁版、Evidence 登记/作废与 GoLivePacket 组装；Engagement 从 `draft` 激活进入 `discovery` 前 MUST 校验 D-003 四项准入（`nda_ref` / `sow_ref` / `client_dri` / `compliance_path`），缺失时拒绝激活并保持 `draft`。
+
+#### Scenario: Missing D-003 intake fields block activation
+- **WHEN** 调用 `activate_engagement` 或 `POST /api/fde/engagements/{eid}/activate` 时缺少任一必填准入项
+- **THEN** 系统 MUST 返回 `intake_incomplete`（HTTP 409）且不改变 `Engagement.stage`。
+
+### Requirement: Task-to-AC-to-Evidence Traceability
+系统 MUST 支持班底任务（`v2/console/tasks.py`）绑定 `engagement_id` 与 `ac_ids`，在 `engagement_detail` 中只读派生 `linked_tasks` 与 `ac_trace`，并仅允许 `done` 或 `verified` 状态的绑定任务经 `promote_task_to_evidence` 转为 `visibility="internal"` 的 Evidence（不自动公开/不自动发布）。
+
+#### Scenario: Incomplete task cannot be promoted to evidence
+- **WHEN** 尝试将 `todo` / `running` / `failed` 状态的任务转为 Evidence
+- **THEN** 系统 MUST 拒绝并返回 `invalid_state`（HTTP 409）。

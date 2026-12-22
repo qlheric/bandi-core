@@ -20,6 +20,8 @@ from typing import Any, Mapping
 from v2.fde import api as fde_api_mod
 from v2.fde import template_catalog as template_catalog_mod
 from v2.fde import template_store as template_store_mod
+from v2.fde import trace as fde_trace_mod
+from v2.fde import writer as fde_writer_mod
 from v2.portal import admin as portal_admin_mod
 from v2.portal import change_requests as portal_cr_mod
 from v2.portal import models as portal_models_mod
@@ -58,6 +60,16 @@ FDE_ADMIN_HTTP_STATUS: dict[str, int] = {
     "used": 409,
     "revoked": 409,
     "expired": 409,
+}
+
+#: v0.2：FDE 生产写入内核错误码 → HTTP 状态。
+FDE_WRITE_HTTP_STATUS: dict[str, int] = {
+    "invalid": 400,
+    "not_found": 404,
+    "already_exists": 409,
+    "intake_incomplete": 409,
+    "invalid_state": 409,
+    "conflict": 409,
 }
 
 #: TASK-117：Template Catalog 只读错误码 → HTTP 状态。
@@ -137,6 +149,50 @@ def handle_fde_write(
     """分派写 `/api/fde/**`（`parts` 以 `"fde"` 开头）；命中返回 True。"""
     if method != "POST":
         return False
+    # v0.2：FDE 主干写入口（新建项目 / D-003 激活 / ARD / Evidence / Packet / 任务转证据）
+    if parts == ["fde", "engagements"]:
+        serve_engagement_create(handler, body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "activate":
+        serve_engagement_activate(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "ards":
+        serve_ard_create(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "ards"
+        and parts[5] == "lock"
+    ):
+        serve_ard_lock(handler, urllib.parse.unquote(parts[2]), urllib.parse.unquote(parts[4]))
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "evidence":
+        serve_evidence_create(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "evidence"
+        and parts[5] == "invalidate"
+    ):
+        serve_evidence_invalidate(
+            handler, urllib.parse.unquote(parts[2]), urllib.parse.unquote(parts[4]), body,
+        )
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "packet":
+        serve_packet_upsert(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "tasks"
+        and parts[5] == "promote"
+    ):
+        serve_task_promote(
+            handler, urllib.parse.unquote(parts[2]), urllib.parse.unquote(parts[4]), body,
+        )
+        return True
     if (
         len(parts) == 5
         and parts[:2] == ["fde", "engagements"]
@@ -786,10 +842,360 @@ def serve_evidence_visibility(
     handler._send_json(200, {"evidence": payload})
 
 
+# ================================================================ v0.2 FDE 领域写处理器
+
+
+def _write_fde_error(handler: Any, exc: fde_writer_mod.FdeWriteError) -> None:
+    status = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+    handler._send_coded_error(status, exc.code, str(exc))
+
+
+def serve_engagement_create(handler: Any, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements` —— 新建 Draft 态 Engagement（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.engagement.create"
+    write_log = handler.app.get_write_log()
+    eid_raw = str(data.get("engagement_id") or "")[:120]
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": eid_raw},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        res = fde_writer_mod.create_engagement(
+            Path(handler.app.data_dir),
+            tenant_id=data.get("tenant_id", ""),
+            engagement_id=data.get("engagement_id", ""),
+            customer=data.get("customer", ""),
+            title=data.get("title", ""),
+            data_level=data.get("data_level", "L3"),
+            nda_ref=data.get("nda_ref", ""),
+            sow_ref=data.get("sow_ref", ""),
+            client_dri=data.get("client_dri", ""),
+            compliance_path=data.get("compliance_path", ""),
+        )
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": res["engagement"]["engagement_id"], "data_level": res["engagement"]["data_level"]},
+    )
+    handler._send_json(201, res)
+
+
+def serve_engagement_activate(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/activate` —— D-003 准入校验并激活（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.engagement.activate"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        res = fde_writer_mod.activate_engagement(
+            Path(handler.app.data_dir),
+            engagement_id,
+            nda_ref=data.get("nda_ref", ""),
+            sow_ref=data.get("sow_ref", ""),
+            client_dri=data.get("client_dri", ""),
+            compliance_path=data.get("compliance_path", ""),
+            actor=data.get("actor", "fde@local"),
+        )
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "stage": res["engagement"]["stage"]},
+    )
+    handler._send_json(200, res)
+
+
+def serve_ard_create(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/ards` —— 创建下一个版本 draft ARD（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.ard.create"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        ard = fde_writer_mod.create_ard(
+            Path(handler.app.data_dir),
+            engagement_id,
+            problem=data.get("problem", ""),
+            scope=data.get("scope", ""),
+            non_goals=data.get("non_goals") or [],
+            acceptance=data.get("acceptance") or [],
+            assumptions=data.get("assumptions") or [],
+        )
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "version": ard.version, "status": ard.status},
+    )
+    handler._send_json(201, {"ard": ard.as_dict()})
+
+
+def serve_ard_lock(handler: Any, engagement_id: str, version_raw: str) -> None:
+    """`POST /api/fde/engagements/{eid}/ards/{version}/lock` —— 锁定 ARD（v0.2）。"""
+    action = "fde.ard.lock"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120], "version": version_raw[:40]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        version: int | None = None if version_raw == "latest" else int(version_raw)
+    except ValueError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "invalid")
+        handler._send_coded_error(400, "invalid", "version 必须是整数或 latest")
+        return
+    try:
+        ard = fde_writer_mod.lock_ard(Path(handler.app.data_dir), engagement_id, version=version)
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "version": ard.version, "status": ard.status},
+    )
+    handler._send_json(200, {"ard": ard.as_dict()})
+
+
+def serve_evidence_create(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/evidence` —— 登记内部 Evidence（默认 internal，v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.evidence.create"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        ev = fde_writer_mod.record_evidence(
+            Path(handler.app.data_dir),
+            engagement_id,
+            evidence_id=data.get("evidence_id", ""),
+            ac_ids=data.get("ac_ids") or [],
+            kind=data.get("kind", ""),
+            ref=data.get("ref", ""),
+            sha256=data.get("sha256", ""),
+            visibility="internal",  # 强制默认 internal，需在管理页显式切 client + release publish
+        )
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "evidence_id": ev.evidence_id},
+    )
+    handler._send_json(201, {"evidence": ev.as_dict()})
+
+
+def serve_evidence_invalidate(
+    handler: Any,
+    engagement_id: str,
+    evidence_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/evidence/{evidence_id}/invalidate`（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.evidence.invalidate"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120], "evidence_id": evidence_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        ev = fde_writer_mod.invalidate_evidence(
+            Path(handler.app.data_dir),
+            engagement_id,
+            evidence_id,
+            invalidated_by=data.get("invalidated_by", "fde@local"),
+        )
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "evidence_id": ev.evidence_id},
+    )
+    handler._send_json(200, {"evidence": ev.as_dict()})
+
+
+def serve_packet_upsert(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/packet` —— 组装 GoLivePacket（draft/ready，v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.packet.upsert"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        pkt = fde_writer_mod.upsert_packet(
+            Path(handler.app.data_dir),
+            engagement_id,
+            evidence_ids=data.get("evidence_ids") or [],
+            status=data.get("status", "ready"),
+        )
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "status": pkt.status, "count": len(pkt.evidence_ids)},
+    )
+    handler._send_json(200, {"packet": pkt.as_dict()})
+
+
+def serve_task_promote(
+    handler: Any,
+    engagement_id: str,
+    task_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/tasks/{task_id}/promote` —— 将已完成任务转为内部证据（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.task.promote"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120], "task_id": task_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        ev = fde_trace_mod.promote_task_to_evidence(
+            Path(handler.app.data_dir),
+            engagement_id,
+            task_id,
+            ac_ids=data.get("ac_ids"),
+            kind=data.get("kind", "task_delivery"),
+            evidence_id=data.get("evidence_id", ""),
+        )
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "task_id": task_id[:120], "evidence_id": ev.evidence_id},
+    )
+    handler._send_json(201, {"evidence": ev.as_dict()})
+
+
 __all__ = [
     "FDE_DEFAULT_PORTAL_BASE_URL",
     "FDE_CR_HTTP_STATUS",
     "FDE_ADMIN_HTTP_STATUS",
+    "FDE_WRITE_HTTP_STATUS",
     "FDE_TEMPLATE_HTTP_STATUS",
     "clean_portal_base_url",
     "handle_fde_get",

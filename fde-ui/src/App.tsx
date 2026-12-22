@@ -222,6 +222,10 @@ function App() {
               items={items}
               selected={selected}
               onOpen={(id) => go(id, 'overview')}
+              onCreated={(id) => {
+                reload()
+                go(id, 'overview')
+              }}
             />
           )}
 
@@ -274,8 +278,8 @@ function App() {
                   onEvidence={() => go(current.engagement_id, 'evidence')}
                 />
               )}
-              {view === 'ard' && <ArdView detail={detail} />}
-              {view === 'evidence' && <EvidenceView detail={detail} />}
+              {view === 'ard' && <ArdView detail={detail} onChanged={reload} />}
+              {view === 'evidence' && <EvidenceView detail={detail} onChanged={reload} />}
               {view === 'admin' && (
                 <AdminView
                   key={current.engagement_id}

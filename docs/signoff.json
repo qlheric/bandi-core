@@ -5,6 +5,12 @@
       "scope": "bandi-core/repo",
       "timestamp": "2026-11-12T02:27:34+08:00",
       "note": "本次变更仅新增规范文档与编排脚本（docs/ + scripts/dev_gate.py + scripts/rollback.ps1），无运行时行为变更；代签待老大确认。"
+    },
+    {
+      "signer": "Antigravity（按老大 2026-12-22 明确指令直做，待老大最终验收确认）",
+      "scope": "fde_version_upgrade_audit/v0.1.1+v0.2",
+      "timestamp": "2026-12-22T12:25:00+08:00",
+      "note": "完成 v0.1.1 清债包（verify.py 5/5 绿、跨进程锁、fde_routes 与 fde-ui 模块化拆分、OpenSpec SDD 基线）与 v0.2 FDE 真实交付闭环（writer/CLI/HTTP API、Task↔AC 追溯链、Portal→飞书脱敏通知）。"
     }
   ]
 }
