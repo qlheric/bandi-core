@@ -26,6 +26,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from v2.fde import api as fde_api  # noqa: E402
+from v2.fde import solution_manifest as fde_manifest  # noqa: E402
 from v2.fde import trace as fde_trace  # noqa: E402
 from v2.fde import writer as fde_writer  # noqa: E402
 
@@ -97,6 +98,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_inv.add_argument("engagement")
     p_inv.add_argument("evidence_id")
     p_inv.add_argument("--by", required=True)
+    p_inv.add_argument("--reason", default="invalidated")
 
     p_pkt = sub.add_parser("packet-save", parents=[common], help="组装 GoLivePacket（draft/ready）")
     p_pkt.add_argument("engagement")
@@ -112,6 +114,26 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_tr = sub.add_parser("trace", parents=[common], help="查看 Engagement 的 Task ↔ AC 追溯链")
     p_tr.add_argument("engagement")
+
+    p_ms = sub.add_parser("manifest-save", parents=[common], help="保存 SolutionManifest（D-014/D-015/D-038）")
+    p_ms.add_argument("engagement")
+    p_ms.add_argument("--version", required=True, help="交付物 SemVer，如 0.1.0")
+    p_ms.add_argument("--core-version", required=True, help="班底核心 SemVer，如 0.2.0")
+    p_ms.add_argument("--tier", required=True, choices=("L0", "L1", "L2", "L3"), help="定制层级 L0-L3")
+    p_ms.add_argument(
+        "--kind",
+        default="agent_app",
+        choices=("agent_app", "workflow", "integration", "mini_system"),
+        help="交付类型",
+    )
+    p_ms.add_argument("--rollback-ref", required=True, help="回滚引用/tag")
+    p_ms.add_argument("--runbook-ref", default="", help="Runbook 引用")
+    p_ms.add_argument("--extensions-file", default="", help="可选扩展清单 JSON 文件")
+    p_ms.add_argument("--notes", default="")
+    p_ms.add_argument("--by", default="fde@local")
+
+    p_mshow = sub.add_parser("manifest-show", parents=[common], help="查看 SolutionManifest")
+    p_mshow.add_argument("engagement")
 
     return parser
 
@@ -187,7 +209,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.cmd == "evidence-invalidate":
             ev = fde_writer.invalidate_evidence(
-                data_dir, args.engagement, args.evidence_id, invalidated_by=args.by,
+                data_dir,
+                args.engagement,
+                args.evidence_id,
+                invalidated_by=args.by,
+                reason=args.reason,
             )
             _emit({"evidence": ev.as_dict()}, as_json, f"已作废 Evidence {ev.evidence_id}")
             return 0
@@ -225,7 +251,43 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
-    except (fde_writer.FdeWriteError, KeyError, OSError, ValueError) as exc:
+        if args.cmd == "manifest-save":
+            extensions: list[dict[str, Any]] = []
+            if args.extensions_file:
+                loaded_ext = json.loads(Path(args.extensions_file).read_text(encoding="utf-8"))
+                if not isinstance(loaded_ext, list):
+                    raise fde_manifest.ManifestError("invalid", "extensions JSON 必须是列表")
+                extensions = loaded_ext
+            manifest = fde_manifest.save_solution_manifest(
+                data_dir,
+                args.engagement,
+                version=args.version,
+                core_version=args.core_version,
+                customization_tier=args.tier,
+                deliverable_kind=args.kind,
+                extensions=extensions,
+                rollback_ref=args.rollback_ref,
+                runbook_ref=args.runbook_ref,
+                notes=args.notes,
+                updated_by=args.by,
+            )
+            _emit(
+                {"solution_manifest": manifest},
+                as_json,
+                f"已保存 SolutionManifest v{manifest['version']}（tier={manifest['customization_tier']}, upgrade_supported={manifest['upgrade_supported']}）",
+            )
+            return 0
+
+        if args.cmd == "manifest-show":
+            manifest = fde_manifest.load_solution_manifest(data_dir, args.engagement)
+            _emit(
+                {"solution_manifest": manifest},
+                as_json,
+                "尚无 SolutionManifest" if manifest is None else f"SolutionManifest status={manifest['status']} tier={manifest.get('customization_tier', '-')}",
+            )
+            return 0
+
+    except (fde_writer.FdeWriteError, fde_manifest.ManifestError, KeyError, OSError, ValueError) as exc:
         code = getattr(exc, "code", "error")
         print(f"错误：{code}: {exc}", file=sys.stderr)
         return 2

@@ -1,5 +1,10 @@
 import { useState } from 'react'
-import { promoteTaskToEvidence } from '../api'
+import {
+  invalidateEvidence,
+  promoteTaskToEvidence,
+  recordEvidence,
+  upsertPacket,
+} from '../api'
 import {
   effectivePacketStatus,
   EmptyState,
@@ -13,11 +18,39 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
   const [promoteBusy, setPromoteBusy] = useState('')
   const [promoteErr, setPromoteErr] = useState('')
   const [promoteMsg, setPromoteMsg] = useState('')
+
+  // 登记内部证据表单状态
+  const [showAddEv, setShowAddEv] = useState(false)
+  const [evId, setEvId] = useState('')
+  const [evKind, setEvKind] = useState('eval')
+  const [evAcText, setEvAcText] = useState(detail.acceptance[0]?.ac_id ?? '')
+  const [evRef, setEvRef] = useState('')
+  const [evSha, setEvSha] = useState('')
+  const [evBusy, setEvBusy] = useState(false)
+  const [evErr, setEvErr] = useState('')
+  const [evMsg, setEvMsg] = useState('')
+
+  // 作废证据状态
+  const [invBusy, setInvBusy] = useState('')
+
+  // GoLivePacket 组装状态
+  const [showPacketForm, setShowPacketForm] = useState(false)
   const packet = detail.packet
   const readiness = detail.readiness
   const effective = effectivePacketStatus(packet?.status, readiness)
   const validEvidence = detail.evidence.filter((e) => !e.invalidated_by)
   const linkedTasks = detail.linked_tasks ?? []
+  const [selectedEvIds, setSelectedEvIds] = useState<string[]>(() =>
+    packet?.evidence_ids?.length
+      ? packet.evidence_ids
+      : validEvidence.map((e) => e.evidence_id),
+  )
+  const [pktStatus, setPktStatus] = useState<'draft' | 'ready'>(
+    packet?.status === 'draft' ? 'draft' : 'ready',
+  )
+  const [pktBusy, setPktBusy] = useState(false)
+  const [pktErr, setPktErr] = useState('')
+  const [pktMsg, setPktMsg] = useState('')
 
   const onPromoteTask = (taskId: string) => {
     if (promoteBusy) return
@@ -32,9 +65,132 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
       .catch((cause: unknown) => setPromoteErr(errorText(cause)))
       .finally(() => setPromoteBusy(''))
   }
+
+  const onAddEvidence = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (evBusy) return
+    const acIds = evAcText
+      .split(/[,\s/]+/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+    setEvBusy(true)
+    setEvErr('')
+    setEvMsg('')
+    recordEvidence(detail.engagement.engagement_id, {
+      evidence_id: evId.trim(),
+      ac_ids: acIds,
+      kind: evKind.trim(),
+      ref: evRef.trim(),
+      sha256: evSha.trim() || undefined,
+    })
+      .then((res) => {
+        setEvMsg(`已登记内部证据 ${res.evidence.evidence_id}（visibility=internal，已写入事件账）。`)
+        setEvId('')
+        setEvRef('')
+        setEvSha('')
+        setShowAddEv(false)
+        onChanged?.()
+      })
+      .catch((cause: unknown) => setEvErr(errorText(cause)))
+      .finally(() => setEvBusy(false))
+  }
+
+  const onInvalidate = (evidenceId: string) => {
+    if (invBusy) return
+    const reason = window.prompt(`确认作废证据 ${evidenceId}？（D-039 不删文件，只标失效）\n请输入作废原因：`, 'scope_changed')
+    if (reason === null) return
+    setInvBusy(evidenceId)
+    setEvErr('')
+    setEvMsg('')
+    invalidateEvidence(detail.engagement.engagement_id, evidenceId, {
+      invalidated_by: 'fde@local',
+      reason: reason.trim() || 'invalidated',
+    })
+      .then(() => {
+        setEvMsg(`证据 ${evidenceId} 已作废（原文件保留）。`)
+        onChanged?.()
+      })
+      .catch((cause: unknown) => setEvErr(errorText(cause)))
+      .finally(() => setInvBusy(''))
+  }
+
+  const togglePacketEv = (evidenceId: string) => {
+    setSelectedEvIds((prev) =>
+      prev.includes(evidenceId) ? prev.filter((id) => id !== evidenceId) : [...prev, evidenceId],
+    )
+  }
+
+  const onSavePacket = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (pktBusy) return
+    setPktBusy(true)
+    setPktErr('')
+    setPktMsg('')
+    upsertPacket(detail.engagement.engagement_id, selectedEvIds, pktStatus)
+      .then((res) => {
+        setPktMsg(`GoLivePacket 已保存（status=${res.packet.status}，包含 ${res.packet.evidence_ids.length} 条有效证据）。`)
+        setShowPacketForm(false)
+        onChanged?.()
+      })
+      .catch((cause: unknown) => setPktErr(errorText(cause)))
+      .finally(() => setPktBusy(false))
+  }
+
   return (
     <div className="evidence-grid">
-      <Panel title="EVIDENCE CHAIN" kicker={`${detail.evidence.length} ARTIFACTS`}>
+      <Panel
+        title="EVIDENCE CHAIN"
+        kicker={`${detail.evidence.length} ARTIFACTS`}
+        action={
+          <button
+            className="admin-btn admin-btn--primary"
+            type="button"
+            onClick={() => {
+              setEvErr('')
+              setShowAddEv((v) => !v)
+            }}
+          >
+            {showAddEv ? '收起' : '+ 登记内部证据'}
+          </button>
+        }
+      >
+        {evErr && <p className="admin-error">操作失败：{evErr}</p>}
+        {evMsg && <p className="admin-ok">{evMsg}</p>}
+        {showAddEv && (
+          <form className="admin-form" onSubmit={onAddEvidence} style={{ marginBottom: '1rem' }}>
+            <p className="note">新登记证据默认 visibility=internal，不会自动进入客户 Portal；需在管理台显式切为 client 并发布。</p>
+            <label className="admin-field">
+              <span>证据 ID *</span>
+              <input value={evId} onChange={(e) => setEvId(e.target.value)} placeholder="如 ev-eval-01" required />
+            </label>
+            <label className="admin-field">
+              <span>类型（kind）*</span>
+              <select value={evKind} onChange={(e) => setEvKind(e.target.value)}>
+                <option value="eval">eval</option>
+                <option value="gate">gate</option>
+                <option value="shadow">shadow</option>
+                <option value="runbook">runbook</option>
+                <option value="training">training</option>
+                <option value="report">report</option>
+              </select>
+            </label>
+            <label className="admin-field">
+              <span>关联 AC ID（逗号分隔）*</span>
+              <input value={evAcText} onChange={(e) => setEvAcText(e.target.value)} placeholder="如 AC-1, AC-2" required />
+            </label>
+            <label className="admin-field">
+              <span>可核引用（ref）*</span>
+              <input value={evRef} onChange={(e) => setEvRef(e.target.value)} placeholder="如 reports/eval-01.md" required />
+            </label>
+            <label className="admin-field">
+              <span>SHA-256（可选）</span>
+              <input value={evSha} onChange={(e) => setEvSha(e.target.value)} placeholder="产物摘要（可选）" />
+            </label>
+            <button className="admin-btn admin-btn--primary" type="submit" disabled={evBusy}>
+              {evBusy ? '登记中…' : '保存内部证据'}
+            </button>
+          </form>
+        )}
         {detail.evidence.length ? (
           <div className="timeline">
             {detail.evidence.map((item) => (
@@ -44,7 +200,18 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
                   <header>
                     <b>{item.kind.toUpperCase()}</b>
                     <code>{item.evidence_id}</code>
-                    {item.invalidated_by && <span className="chip chip--red">INVALIDATED</span>}
+                    {item.invalidated_by ? (
+                      <span className="chip chip--red">INVALIDATED</span>
+                    ) : (
+                      <button
+                        className="admin-btn"
+                        type="button"
+                        disabled={invBusy === item.evidence_id}
+                        onClick={() => onInvalidate(item.evidence_id)}
+                      >
+                        {invBusy === item.evidence_id ? '作废中…' : '作废'}
+                      </button>
+                    )}
                   </header>
                   <p>{item.ref}</p>
                   <footer>
@@ -61,7 +228,64 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
       </Panel>
 
       <div className="evidence-side">
-        <Panel title="GO-LIVE PACKET" kicker="SIGN-OFF">
+        <Panel
+          title="GO-LIVE PACKET"
+          kicker="SIGN-OFF"
+          action={
+            <button
+              className="admin-btn"
+              type="button"
+              onClick={() => {
+                setPktErr('')
+                if (!showPacketForm) {
+                  setSelectedEvIds(
+                    packet?.evidence_ids?.length
+                      ? packet.evidence_ids
+                      : validEvidence.map((e) => e.evidence_id),
+                  )
+                }
+                setShowPacketForm((v) => !v)
+              }}
+            >
+              {showPacketForm ? '收起' : packet ? '更新上线包' : '+ 组装上线包'}
+            </button>
+          }
+        >
+          {pktErr && <p className="admin-error">保存上线包失败：{pktErr}</p>}
+          {pktMsg && <p className="admin-ok">{pktMsg}</p>}
+          {showPacketForm && (
+            <form className="admin-form" onSubmit={onSavePacket} style={{ marginBottom: '0.75rem' }}>
+              <p className="note">FDE 仅可设置 draft / ready；客户最终签认权威仍在 Portal 双签。</p>
+              <div className="admin-field">
+                <span>选择纳入的有效证据</span>
+                {validEvidence.length ? (
+                  validEvidence.map((e) => (
+                    <label key={e.evidence_id} style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                      <input
+                        type="checkbox"
+                        checked={selectedEvIds.includes(e.evidence_id)}
+                        onChange={() => togglePacketEv(e.evidence_id)}
+                      />
+                      <code>{e.evidence_id}</code>
+                      <small>{e.kind} · {e.ac_ids.join('/')}</small>
+                    </label>
+                  ))
+                ) : (
+                  <p className="note">尚无有效证据（ready 态至少需 1 条）。</p>
+                )}
+              </div>
+              <label className="admin-field">
+                <span>FDE 准备状态</span>
+                <select value={pktStatus} onChange={(e) => setPktStatus(e.target.value as 'draft' | 'ready')}>
+                  <option value="draft">draft（草稿）</option>
+                  <option value="ready">ready（已备齐待发）</option>
+                </select>
+              </label>
+              <button className="admin-btn admin-btn--primary" type="submit" disabled={pktBusy}>
+                {pktBusy ? '保存中…' : '保存 GoLivePacket'}
+              </button>
+            </form>
+          )}
           {packet ? (
             <>
               <div className={`packet-status packet-status--${effective}`}>{effective.toUpperCase()}</div>

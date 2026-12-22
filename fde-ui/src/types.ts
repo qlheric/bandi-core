@@ -187,6 +187,34 @@ export interface AcTraceItem {
   unpromoted_task_ids: string[]
 }
 
+export type CustomizationTier = 'L0' | 'L1' | 'L2' | 'L3'
+export type DeliverableKind = 'agent_app' | 'workflow' | 'integration' | 'mini_system'
+
+export interface SolutionManifestExtension {
+  name: string
+  version: string
+  repo_ref: string
+  test_ref: string
+}
+
+export interface SolutionManifest {
+  present?: boolean
+  status?: 'valid' | 'corrupt'
+  engagement_id: string
+  version?: string
+  core_version?: string
+  customization_tier?: CustomizationTier
+  deliverable_kind?: DeliverableKind
+  extensions?: SolutionManifestExtension[]
+  rollback_ref?: string
+  runbook_ref?: string
+  upgrade_supported: boolean
+  notes?: string
+  updated_at?: string
+  updated_by?: string
+  error?: string
+}
+
 export interface EngagementDetail {
   engagement: {
     tenant_id: string
@@ -210,6 +238,8 @@ export interface EngagementDetail {
   /** v0.2：绑定到该 Engagement 的班底任务与 AC 追溯（只读派生） */
   linked_tasks?: LinkedTask[]
   ac_trace?: AcTraceItem[]
+  /** v0.2-b：D-014/D-015/D-038 SolutionManifest 只读投影 */
+  solution_manifest?: SolutionManifest | null
 }
 
 // ---------------------------------------------------------------- TASK-114：FDE 重型管理台 API 类型
@@ -434,6 +464,43 @@ export interface CreateEvidenceInput {
   kind: string
   ref: string
   sha256?: string
+}
+
+export interface ActivateEngagementInput {
+  nda_ref: string
+  sow_ref: string
+  client_dri: string
+  compliance_path: string
+  actor?: string
+}
+
+export interface CreateArdInput {
+  problem: string
+  scope: string
+  non_goals: string[]
+  acceptance: Array<{
+    ac_id: string
+    statement: string
+    verification: string
+    owner?: string
+  }>
+  assumptions?: Array<{
+    text: string
+    owner: string
+    validate_by: string
+  }>
+}
+
+export interface SaveSolutionManifestInput {
+  version: string
+  core_version: string
+  customization_tier: CustomizationTier
+  deliverable_kind: DeliverableKind
+  extensions?: SolutionManifestExtension[]
+  rollback_ref: string
+  runbook_ref?: string
+  notes?: string
+  updated_by?: string
 }
 
 /** GET /api/fde/templates/{template_id}/{version} 响应（template 为保存的原始 JSON） */

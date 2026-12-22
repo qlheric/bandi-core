@@ -1063,6 +1063,38 @@
         "test_notifier_sends_sanitized_metadata_only",
         "test_notifier_is_strictly_fail_open_on_sender_exception"
       ]
+    },
+    {
+      "id": "R-FDE-MANIFEST",
+      "text": "v0.2-b SolutionManifest 领域对象（D-014/D-015/D-038）、事件账写扩展与 FDE 工作台完整写入闭环 UI",
+      "refs": [
+        {
+          "file": "v2/fde/solution_manifest.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/writer.py",
+          "line": 100
+        },
+        {
+          "file": "fde-ui/src/views/OverviewView.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/views/ArdView.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/views/EvidenceView.tsx",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_solution_manifest_validation_tiers_and_l3_upgrade_rule",
+        "test_solution_manifest_corrupt_file_fails_closed_without_breaking_detail",
+        "test_solution_manifest_cli_and_http_routes_with_portal_only_isolation",
+        "test_writer_syncs_phase1_and_evidence_events_and_fails_closed_on_corrupt_log"
+      ]
     }
   ]
 }

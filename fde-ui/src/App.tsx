@@ -276,6 +276,7 @@ function App() {
                   validEvidence={validEvidence}
                   onArd={() => go(current.engagement_id, 'ard')}
                   onEvidence={() => go(current.engagement_id, 'evidence')}
+                  onChanged={reload}
                 />
               )}
               {view === 'ard' && <ArdView detail={detail} onChanged={reload} />}

@@ -1,6 +1,9 @@
+import { useState } from 'react'
+import { activateEngagement, saveSolutionManifest } from '../api'
 import {
   EMPTY_GATES,
   EmptyState,
+  errorText,
   GATE_PHASE_TEXT,
   gateItemClass,
   gateMetrics,
@@ -9,7 +12,14 @@ import {
   goLiveLabel,
   Panel,
 } from '../components/shared'
-import type { EngagementDetail, EngagementSummary, Evidence, Gates } from '../types'
+import type {
+  CustomizationTier,
+  DeliverableKind,
+  EngagementDetail,
+  EngagementSummary,
+  Evidence,
+  Gates,
+} from '../types'
 
 export function OverviewView({
   detail,
@@ -18,6 +28,7 @@ export function OverviewView({
   validEvidence,
   onArd,
   onEvidence,
+  onChanged,
 }: {
   detail: EngagementDetail
   summary: EngagementSummary | null
@@ -25,12 +36,90 @@ export function OverviewView({
   validEvidence: Evidence[]
   onArd: () => void
   onEvidence: () => void
+  onChanged?: () => void
 }) {
   const openAcs = detail.acceptance.filter((item) => !item.covered)
   const invalid = detail.evidence.filter((item) => item.invalidated_by)
   const overdueIds = detail.readiness.emergency_post_review_overdue
   const gates: Gates = detail.gates ?? EMPTY_GATES
   const handoverPhase = gatePhase(gates.handover)
+  const intake = detail.intake
+  const manifest = detail.solution_manifest ?? null
+  const isDraft = detail.engagement.stage === 'draft'
+
+  // D-003 准入激活表单状态
+  const [ndaRef, setNdaRef] = useState(intake?.nda_ref ?? '')
+  const [sowRef, setSowRef] = useState(intake?.sow_ref ?? '')
+  const [clientDri, setClientDri] = useState(intake?.client_dri ?? '')
+  const [compliancePath, setCompliancePath] = useState(intake?.compliance_path ?? '')
+  const [actBusy, setActBusy] = useState(false)
+  const [actErr, setActErr] = useState('')
+  const [actMsg, setActMsg] = useState('')
+
+  // D-014 / D-015 SolutionManifest 编辑状态
+  const [manifestOpen, setManifestOpen] = useState(false)
+  const [mVersion, setMVersion] = useState(manifest?.version ?? '0.1.0')
+  const [mCoreVersion, setMCoreVersion] = useState(manifest?.core_version ?? '0.2.0')
+  const [mTier, setMTier] = useState<CustomizationTier>(manifest?.customization_tier ?? 'L0')
+  const [mKind, setMKind] = useState<DeliverableKind>(manifest?.deliverable_kind ?? 'agent_app')
+  const [mRollback, setMRollback] = useState(manifest?.rollback_ref ?? '')
+  const [mRunbook, setMRunbook] = useState(manifest?.runbook_ref ?? '')
+  const [mExtName, setMExtName] = useState(manifest?.extensions?.[0]?.name ?? '')
+  const [mExtVer, setMExtVer] = useState(manifest?.extensions?.[0]?.version ?? '0.1.0')
+  const [mBusy, setMBusy] = useState(false)
+  const [mErr, setMErr] = useState('')
+  const [mMsg, setMMsg] = useState('')
+
+  const onActivate = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (actBusy) return
+    setActBusy(true)
+    setActErr('')
+    setActMsg('')
+    activateEngagement(detail.engagement.engagement_id, {
+      nda_ref: ndaRef.trim(),
+      sow_ref: sowRef.trim(),
+      client_dri: clientDri.trim(),
+      compliance_path: compliancePath.trim(),
+    })
+      .then(() => {
+        setActMsg('D-003 准入校验通过，已激活进入 Discovery（phase1 签认已入事件账）。')
+        onChanged?.()
+      })
+      .catch((cause: unknown) => setActErr(errorText(cause)))
+      .finally(() => setActBusy(false))
+  }
+
+  const onSaveManifest = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (mBusy) return
+    setMBusy(true)
+    setMErr('')
+    setMMsg('')
+    const extensions =
+      mExtName.trim()
+        ? [{ name: mExtName.trim(), version: mExtVer.trim() || '0.1.0', repo_ref: '', test_ref: '' }]
+        : []
+    saveSolutionManifest(detail.engagement.engagement_id, {
+      version: mVersion.trim(),
+      core_version: mCoreVersion.trim(),
+      customization_tier: mTier,
+      deliverable_kind: mKind,
+      extensions,
+      rollback_ref: mRollback.trim(),
+      runbook_ref: mRunbook.trim(),
+    })
+      .then((res) => {
+        setMMsg(
+          `SolutionManifest v${res.solution_manifest.version} 已保存（${res.solution_manifest.customization_tier}，跟随核心升级：${res.solution_manifest.upgrade_supported ? '支持' : '不支持/L3 Fork'}）。`,
+        )
+        setManifestOpen(false)
+        onChanged?.()
+      })
+      .catch((cause: unknown) => setMErr(errorText(cause)))
+      .finally(() => setMBusy(false))
+  }
+
   return (
     <div className="overview">
       <section className="command">
@@ -147,6 +236,134 @@ export function OverviewView({
                 ` · v${gates.handover.latest_version}`}
             </li>
           </ul>
+        </Panel>
+
+        <Panel
+          title="INTAKE GATE"
+          kicker="D-003 DRAFT → ACTIVE"
+          action={<span className={`status-chip status-chip--${isDraft ? 'draft' : 'locked'}`}>{isDraft ? 'DRAFT' : 'ACTIVE'}</span>}
+        >
+          {actErr && <p className="admin-error">激活失败：{actErr}</p>}
+          {actMsg && <p className="admin-ok">{actMsg}</p>}
+          {isDraft ? (
+            <form className="admin-form" onSubmit={onActivate}>
+              <p className="note">Draft 态不可接客户数据或派发生产任务；补齐四项准入后激活进入 Discovery。</p>
+              <label className="admin-field">
+                <span>NDA 引用 *</span>
+                <input value={ndaRef} onChange={(e) => setNdaRef(e.target.value)} placeholder="如 NDA-2026-001" required />
+              </label>
+              <label className="admin-field">
+                <span>SOW 引用 *</span>
+                <input value={sowRef} onChange={(e) => setSowRef(e.target.value)} placeholder="如 SOW-2026-001" required />
+              </label>
+              <label className="admin-field">
+                <span>客户 DRI *</span>
+                <input value={clientDri} onChange={(e) => setClientDri(e.target.value)} placeholder="如 zhang@acme.com" required />
+              </label>
+              <label className="admin-field">
+                <span>安全合规路径 *</span>
+                <input value={compliancePath} onChange={(e) => setCompliancePath(e.target.value)} placeholder="如 脱敏离线包+私有化部署" required />
+              </label>
+              <button className="admin-btn admin-btn--primary" type="submit" disabled={actBusy}>
+                {actBusy ? '校验激活中…' : '补齐准入并激活'}
+              </button>
+            </form>
+          ) : (
+            <ul className="packet-list">
+              <li><span>NDA</span><b>{intake?.nda_ref || '未补录（历史项目）'}</b></li>
+              <li><span>SOW</span><b>{intake?.sow_ref || '—'}</b></li>
+              <li><span>客户 DRI</span><b>{intake?.client_dri || '—'}</b></li>
+              <li><span>合规路径</span><b>{intake?.compliance_path || '—'}</b></li>
+            </ul>
+          )}
+        </Panel>
+
+        <Panel
+          title="SOLUTION MANIFEST"
+          kicker="D-014 / D-015 / D-038"
+          action={
+            <button
+              className="admin-btn"
+              type="button"
+              onClick={() => {
+                setMErr('')
+                setManifestOpen((v) => !v)
+              }}
+            >
+              {manifestOpen ? '收起' : manifest ? '编辑清单' : '+ 创建清单'}
+            </button>
+          }
+        >
+          {mErr && <p className="admin-error">保存失败：{mErr}</p>}
+          {mMsg && <p className="admin-ok">{mMsg}</p>}
+          {manifest?.status === 'corrupt' && (
+            <p className="warning">solution-manifest.json 损坏（fail-closed）；请重新保存合法清单。</p>
+          )}
+          {manifest && manifest.status === 'valid' && !manifestOpen && (
+            <ul className="packet-list">
+              <li><span>交付版本 / Core</span><b>v{manifest.version} / core {manifest.core_version}</b></li>
+              <li><span>定制层级 / 类型</span><b>{manifest.customization_tier} · {manifest.deliverable_kind}</b></li>
+              <li><span>核心升级支持</span><b>{manifest.upgrade_supported ? '支持（非 Fork）' : '不支持（L3 Fork）'}</b></li>
+              <li><span>回滚引用</span><b>{manifest.rollback_ref}</b></li>
+              <li><span>扩展数量</span><b>{manifest.extensions?.length ?? 0}</b></li>
+            </ul>
+          )}
+          {!manifest && !manifestOpen && (
+            <p className="note">尚未配置 SolutionManifest。建议在进入交付/交接前声明 L0–L3 定制层级与回滚引用。</p>
+          )}
+          {manifestOpen && (
+            <form className="admin-form" onSubmit={onSaveManifest}>
+              <label className="admin-field">
+                <span>交付物版本（SemVer）*</span>
+                <input value={mVersion} onChange={(e) => setMVersion(e.target.value)} placeholder="0.1.0" required />
+              </label>
+              <label className="admin-field">
+                <span>班底核心版本（SemVer）*</span>
+                <input value={mCoreVersion} onChange={(e) => setMCoreVersion(e.target.value)} placeholder="0.2.0" required />
+              </label>
+              <label className="admin-field">
+                <span>定制层级（D-014）</span>
+                <select value={mTier} onChange={(e) => setMTier(e.target.value as CustomizationTier)}>
+                  <option value="L0">L0 配置（推荐）</option>
+                  <option value="L1">L1 组合</option>
+                  <option value="L2">L2 扩展（需填扩展项）</option>
+                  <option value="L3">L3 Fork（不承诺跟随核心升级）</option>
+                </select>
+              </label>
+              <label className="admin-field">
+                <span>交付物类型（D-016）</span>
+                <select value={mKind} onChange={(e) => setMKind(e.target.value as DeliverableKind)}>
+                  <option value="agent_app">agent_app</option>
+                  <option value="workflow">workflow</option>
+                  <option value="integration">integration</option>
+                  <option value="mini_system">mini_system</option>
+                </select>
+              </label>
+              <label className="admin-field">
+                <span>回滚引用 / Tag *</span>
+                <input value={mRollback} onChange={(e) => setMRollback(e.target.value)} placeholder="如 git:v0.1.0 或 scripts/rollback.ps1" required />
+              </label>
+              <label className="admin-field">
+                <span>Runbook 引用</span>
+                <input value={mRunbook} onChange={(e) => setMRunbook(e.target.value)} placeholder="如 docs/runbook.md" />
+              </label>
+              {mTier === 'L2' && (
+                <>
+                  <label className="admin-field">
+                    <span>扩展名（L2 必填）*</span>
+                    <input value={mExtName} onChange={(e) => setMExtName(e.target.value)} placeholder="如 acme-pg-adapter" required />
+                  </label>
+                  <label className="admin-field">
+                    <span>扩展版本（SemVer）*</span>
+                    <input value={mExtVer} onChange={(e) => setMExtVer(e.target.value)} placeholder="0.1.0" required />
+                  </label>
+                </>
+              )}
+              <button className="admin-btn admin-btn--primary" type="submit" disabled={mBusy}>
+                {mBusy ? '保存中…' : '保存 SolutionManifest'}
+              </button>
+            </form>
+          )}
         </Panel>
       </div>
     </div>

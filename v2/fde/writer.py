@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+from . import events as fde_events
 from . import store
 from .fs_lock import atomic_write_json, process_file_lock
 from .models import (
@@ -29,6 +30,7 @@ from .models import (
 )
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_EVENT_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 INTAKE_REQUIRED_FIELDS: tuple[str, ...] = (
     "nda_ref",
     "sow_ref",
@@ -99,6 +101,103 @@ def _save_intake(data_dir: Path, engagement_id: str, payload: dict[str, Any]) ->
     with process_file_lock(store._fde_lock_path(path)):
         atomic_write_json(path, payload, ensure_ascii=False, indent=2)
     return path
+
+
+def _check_event_log_healthy(data_dir: Path, engagement_id: str) -> list[dict[str, Any]]:
+    """写前检查：若 events.jsonl 存在且损坏，拒绝写入（fail-closed，不覆盖坏账）。"""
+    path = fde_events.event_log_path(Path(data_dir), engagement_id)
+    if not path.is_file():
+        return []
+    try:
+        return fde_events.load_events(Path(data_dir), engagement_id)
+    except (fde_events.EventLogError, OSError, ValueError) as exc:
+        raise FdeWriteError("event_log_corrupt", "事件账已损坏，拒绝写入以防覆盖现场") from exc
+
+
+def _sync_phase1_event(data_dir: Path, engagement_id: str, actor: str) -> None:
+    """D-002 / D-039：激活进入 discovery（phase1）时，向事件账追加 phase1 签认。"""
+    records = _check_event_log_healthy(data_dir, engagement_id)
+    proj = fde_events.project_events(engagement_id, records)
+    if proj["internal_phase"]["key"] != "phase0":
+        return
+    try:
+        fde_events.append_event(
+            Path(data_dir),
+            engagement_id,
+            "signoff.recorded",
+            {
+                "scope": "phase",
+                "target": "phase1",
+                "decision": "approved",
+                "actor_email": actor,
+                "comment": "D-003 intake activated",
+            },
+            actor=actor,
+        )
+    except fde_events.EventLogError as exc:
+        raise FdeWriteError("event_log_corrupt", f"事件账写入失败：{exc.code}") from exc
+
+
+def _sync_evidence_recorded_event(data_dir: Path, ev: Evidence, actor: str = "fde@local") -> None:
+    """D-039：新录证据同步追加 evidence.recorded（仅限符合事件账 ID 规范的记录）。"""
+    if not _EVENT_SAFE_ID_RE.match(ev.evidence_id):
+        return
+    records = _check_event_log_healthy(data_dir, ev.engagement_id)
+    proj = fde_events.project_events(ev.engagement_id, records)
+    if ev.evidence_id in proj["evidence"]:
+        return
+    payload: dict[str, Any] = {
+        "evidence_id": ev.evidence_id,
+        "ac_ids": list(ev.ac_ids),
+        "kind": ev.kind,
+        "ref": ev.ref,
+        "visibility": ev.visibility,
+    }
+    if ev.sha256:
+        payload["sha256"] = ev.sha256
+    try:
+        fde_events.append_event(
+            Path(data_dir),
+            ev.engagement_id,
+            "evidence.recorded",
+            payload,
+            actor=actor,
+        )
+    except fde_events.EventLogError as exc:
+        raise FdeWriteError("event_log_corrupt", f"事件账写入失败：{exc.code}") from exc
+
+
+def _sync_evidence_invalidated_event(
+    data_dir: Path,
+    ev: Evidence,
+    *,
+    reason: str,
+) -> None:
+    """D-039：作废证据同步追加 evidence.invalidated（未进事件账的历史证据安全跳过）。"""
+    if not _EVENT_SAFE_ID_RE.match(ev.evidence_id):
+        return
+    path = fde_events.event_log_path(Path(data_dir), ev.engagement_id)
+    if not path.is_file():
+        return
+    records = _check_event_log_healthy(data_dir, ev.engagement_id)
+    proj = fde_events.project_events(ev.engagement_id, records)
+    entry = proj["evidence"].get(ev.evidence_id)
+    if entry is None or not entry.get("valid"):
+        return
+    try:
+        fde_events.append_event(
+            Path(data_dir),
+            ev.engagement_id,
+            "evidence.invalidated",
+            {
+                "evidence_id": ev.evidence_id,
+                "reason": reason,
+                "invalidated_by": ev.invalidated_by,
+            },
+            actor=ev.invalidated_by,
+        )
+    except fde_events.EventLogError as exc:
+        raise FdeWriteError("event_log_corrupt", f"事件账写入失败：{exc.code}") from exc
 
 
 def _require_engagement(data_dir: Path, engagement_id: str) -> Engagement:
@@ -190,6 +289,7 @@ def activate_engagement(
     """D-003 准入硬门：补齐 NDA/SOW/客户 DRI/安全合规路径后，从 draft 激活进入 discovery。"""
     eid = _check_safe_id(engagement_id, "engagement_id")
     actor_clean = _clean_str(actor or "fde@local", "actor", required=True, max_len=200)
+    _check_event_log_healthy(data_dir, eid)
     target = store.engagement_dir(Path(data_dir), eid) / "engagement.json"
     with process_file_lock(store._fde_lock_path(target)):
         eng = _require_engagement(data_dir, eid)
@@ -224,6 +324,7 @@ def activate_engagement(
         )
         store.save_engagement(Path(data_dir), updated)
         _save_intake(Path(data_dir), eid, intake)
+    _sync_phase1_event(data_dir, eid, actor_clean)
     return {"engagement": updated.as_dict(), "intake": intake}
 
 
@@ -380,6 +481,7 @@ def record_evidence(
             clean_ac_ids.append(ac_id)
 
     ev_path = store.engagement_dir(Path(data_dir), eid) / "evidence" / f"{ev_id}.json"
+    _check_event_log_healthy(data_dir, eid)
     with process_file_lock(store._fde_lock_path(ev_path)):
         _require_engagement(data_dir, eid)
         if ev_path.exists():
@@ -401,6 +503,7 @@ def record_evidence(
             visibility=vis,
         )
         store.save_evidence(Path(data_dir), ev)
+    _sync_evidence_recorded_event(data_dir, ev)
     return ev
 
 
@@ -410,12 +513,15 @@ def invalidate_evidence(
     evidence_id: str,
     *,
     invalidated_by: str,
+    reason: str = "invalidated",
 ) -> Evidence:
-    """作废既有证据（D-039：只标记 invalidated_by，不删除文件）。"""
+    """作废既有证据（D-039：只标记 invalidated_by，不删除文件，并同步事件账）。"""
     eid = _check_safe_id(engagement_id, "engagement_id")
     ev_id = _check_safe_id(evidence_id, "evidence_id")
     actor = _clean_str(invalidated_by, "invalidated_by", required=True, max_len=200)
+    clean_reason = _clean_str(reason or "invalidated", "reason", required=True, max_len=500)
     ev_path = store.engagement_dir(Path(data_dir), eid) / "evidence" / f"{ev_id}.json"
+    _check_event_log_healthy(data_dir, eid)
     with process_file_lock(store._fde_lock_path(ev_path)):
         _require_engagement(data_dir, eid)
         try:
@@ -436,6 +542,7 @@ def invalidate_evidence(
             visibility=ev.visibility,
         )
         store.save_evidence(Path(data_dir), updated)
+    _sync_evidence_invalidated_event(data_dir, updated, reason=clean_reason)
     return updated
 
 

@@ -1,9 +1,11 @@
 import type {
+  ActivateEngagementInput,
   Ard,
   AssessChangeRequestInput,
   ChangeRequest,
   ChangeRequestResponse,
   ChangeRequestsResponse,
+  CreateArdInput,
   CreateEngagementInput,
   CreateEvidenceInput,
   EmergencyLeadInput,
@@ -19,6 +21,8 @@ import type {
   PostReviewInput,
   PublishResponse,
   ReleasePreview,
+  SaveSolutionManifestInput,
+  SolutionManifest,
   UpdateEvidenceResponse,
   EvidenceVisibility,
   TemplateCatalogItem,
@@ -232,6 +236,20 @@ export async function createEngagement(
   return postJson('/api/fde/engagements', input)
 }
 
+export async function activateEngagement(
+  id: string,
+  input: ActivateEngagementInput,
+): Promise<{ engagement: EngagementDetail['engagement']; intake: EngagementIntake }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/activate`, input)
+}
+
+export async function createArd(
+  id: string,
+  input: CreateArdInput,
+): Promise<{ ard: Ard }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/ards`, input)
+}
+
 export async function lockArd(id: string, version: number | 'latest' = 'latest'): Promise<{ ard: Ard }> {
   return postJson(
     `/api/fde/engagements/${encodeURIComponent(id)}/ards/${encodeURIComponent(String(version))}/lock`,
@@ -246,6 +264,17 @@ export async function recordEvidence(
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/evidence`, input)
 }
 
+export async function invalidateEvidence(
+  id: string,
+  evidenceId: string,
+  input: { invalidated_by?: string; reason?: string },
+): Promise<{ evidence: Evidence }> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/evidence/${encodeURIComponent(evidenceId)}/invalidate`,
+    input,
+  )
+}
+
 export async function upsertPacket(
   id: string,
   evidenceIds: string[],
@@ -255,6 +284,13 @@ export async function upsertPacket(
     evidence_ids: evidenceIds,
     status,
   })
+}
+
+export async function saveSolutionManifest(
+  id: string,
+  input: SaveSolutionManifestInput,
+): Promise<{ solution_manifest: SolutionManifest }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/manifest`, input)
 }
 
 export async function promoteTaskToEvidence(

@@ -49,3 +49,10 @@
 #### Scenario: Incomplete task cannot be promoted to evidence
 - **WHEN** 尝试将 `todo` / `running` / `failed` 状态的任务转为 Evidence
 - **THEN** 系统 MUST 拒绝并返回 `invalid_state`（HTTP 409）。
+
+### Requirement: SolutionManifest Governance (D-014 / D-015 / D-038)
+系统 MUST 为每个 Engagement 提供文件优先的 `SolutionManifest`（`<engagement_dir>/solution-manifest.json`，`v2/fde/solution_manifest.py`），校验交付版本与 `core_version` 的 SemVer、定制层级（`L0`/`L1`/`L2`/`L3`）、扩展清单与回滚引用；`upgrade_supported` MUST 由 `customization_tier != "L3"` 严格派生（L3 Fork 不承诺跟随核心升级）；文件损坏时 MUST fail-closed 返回 `status="corrupt"` 而不拖垮详情接口。
+
+#### Scenario: L3 fork disables core upgrade support regardless of input
+- **WHEN** 保存或校验 `customization_tier="L3"` 的 `SolutionManifest`（即使输入显式传入 `upgrade_supported=true`）
+- **THEN** 系统 MUST 将 `upgrade_supported` 固定派生为 `false`。

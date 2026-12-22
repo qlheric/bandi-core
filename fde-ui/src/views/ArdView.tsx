@@ -1,17 +1,40 @@
 import { useState } from 'react'
-import { lockArd } from '../api'
+import { createArd, lockArd } from '../api'
 import { EmptyState, errorText, Panel } from '../components/shared'
 import type { EngagementDetail } from '../types'
+
+interface AcDraftRow {
+  ac_id: string
+  statement: string
+  verification: string
+  owner: string
+}
 
 export function ArdView({ detail, onChanged }: { detail: EngagementDetail; onChanged?: () => void }) {
   const [lockBusy, setLockBusy] = useState(false)
   const [lockErr, setLockErr] = useState('')
+  const [showCreate, setShowCreate] = useState(false)
+  const [problem, setProblem] = useState(detail.ard?.problem ?? '')
+  const [scope, setScope] = useState(detail.ard?.scope ?? '')
+  const [nonGoalsText, setNonGoalsText] = useState(detail.ard?.non_goals?.join('\n') ?? '不自动执行生产 DDL')
+  const [acRows, setAcRows] = useState<AcDraftRow[]>(() =>
+    detail.ard?.acceptance?.length
+      ? detail.ard.acceptance.map((a) => ({
+          ac_id: a.ac_id,
+          statement: a.statement,
+          verification: a.verification,
+          owner: a.owner || 'client_dri',
+        }))
+      : [{ ac_id: 'AC-1', statement: '', verification: '', owner: 'client_dri' }],
+  )
+  const [createBusy, setCreateBusy] = useState(false)
+  const [createErr, setCreateErr] = useState('')
+  const [createMsg, setCreateMsg] = useState('')
+
   const ard = detail.ard
-  if (!ard) {
-    return <EmptyState title="ARD 尚未生成" body="先完成 Discovery，再用 scripts/fde.py ard-create 生成需求契约。" />
-  }
+
   const onLock = () => {
-    if (lockBusy || ard.status !== 'draft') return
+    if (!ard || lockBusy || ard.status !== 'draft') return
     if (!window.confirm(`确认锁定 ARD v${ard.version}？锁版后可作为客户发布候选基线。`)) return
     setLockBusy(true)
     setLockErr('')
@@ -20,8 +43,145 @@ export function ArdView({ detail, onChanged }: { detail: EngagementDetail; onCha
       .catch((cause: unknown) => setLockErr(errorText(cause)))
       .finally(() => setLockBusy(false))
   }
+
+  const updateAcRow = (idx: number, field: keyof AcDraftRow, value: string) => {
+    setAcRows((prev) => prev.map((row, i) => (i === idx ? { ...row, [field]: value } : row)))
+  }
+
+  const addAcRow = () => {
+    setAcRows((prev) => [
+      ...prev,
+      { ac_id: `AC-${prev.length + 1}`, statement: '', verification: '', owner: 'client_dri' },
+    ])
+  }
+
+  const removeAcRow = (idx: number) => {
+    setAcRows((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== idx) : prev))
+  }
+
+  const onCreateArd = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (createBusy) return
+    const nonGoals = nonGoalsText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+    const acceptance = acRows.map((row) => ({
+      ac_id: row.ac_id.trim(),
+      statement: row.statement.trim(),
+      verification: row.verification.trim(),
+      owner: row.owner.trim(),
+    }))
+    setCreateBusy(true)
+    setCreateErr('')
+    setCreateMsg('')
+    createArd(detail.engagement.engagement_id, {
+      problem: problem.trim(),
+      scope: scope.trim(),
+      non_goals: nonGoals,
+      acceptance,
+    })
+      .then((res) => {
+        setCreateMsg(`已创建 ARD v${res.ard.version}（status=${res.ard.status}）`)
+        setShowCreate(false)
+        onChanged?.()
+      })
+      .catch((cause: unknown) => setCreateErr(errorText(cause)))
+      .finally(() => setCreateBusy(false))
+  }
+
+  const createForm = (
+    <Panel title="DRAFT NEW ARD VERSION" kicker="REQUIREMENT AUTHORING">
+      {createErr && <p className="admin-error">创建 ARD 失败：{createErr}</p>}
+      <form className="admin-form" onSubmit={onCreateArd}>
+        <label className="admin-field">
+          <span>业务问题（Problem）*</span>
+          <textarea rows={2} value={problem} onChange={(e) => setProblem(e.target.value)} required placeholder="描述客户当前核心痛点与现状基线" />
+        </label>
+        <label className="admin-field">
+          <span>交付范围（Scope）*</span>
+          <textarea rows={2} value={scope} onChange={(e) => setScope(e.target.value)} required placeholder="明确本阶段交付边界" />
+        </label>
+        <label className="admin-field">
+          <span>非目标（Non-Goals，每行一条）*</span>
+          <textarea rows={2} value={nonGoalsText} onChange={(e) => setNonGoalsText(e.target.value)} required />
+        </label>
+        <div className="admin-field">
+          <span>验收标准（AC / DoD）*</span>
+          <div className="admin-table">
+            {acRows.map((row, idx) => (
+              <div className="admin-row" key={idx}>
+                <div className="admin-row__main" style={{ width: '100%' }}>
+                  <input
+                    value={row.ac_id}
+                    onChange={(e) => updateAcRow(idx, 'ac_id', e.target.value)}
+                    placeholder="AC-1"
+                    required
+                  />
+                  <input
+                    value={row.statement}
+                    onChange={(e) => updateAcRow(idx, 'statement', e.target.value)}
+                    placeholder="可验证的验收描述"
+                    required
+                  />
+                  <input
+                    value={row.verification}
+                    onChange={(e) => updateAcRow(idx, 'verification', e.target.value)}
+                    placeholder="验证方式（命令 / 评测 / 复核）"
+                    required
+                  />
+                </div>
+                {acRows.length > 1 && (
+                  <button className="admin-btn" type="button" onClick={() => removeAcRow(idx)}>
+                    移除
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+          <button className="admin-btn" type="button" onClick={addAcRow}>
+            + 添加 AC
+          </button>
+        </div>
+        <div className="admin-row__actions">
+          <button className="admin-btn admin-btn--primary" type="submit" disabled={createBusy}>
+            {createBusy ? '保存中…' : '保存新 ARD 草稿'}
+          </button>
+          <button className="admin-btn" type="button" onClick={() => setShowCreate(false)}>
+            取消
+          </button>
+        </div>
+      </form>
+    </Panel>
+  )
+
+  if (!ard) {
+    return (
+      <div className="ard-grid">
+        {createMsg && <p className="admin-ok">{createMsg}</p>}
+        {showCreate ? (
+          createForm
+        ) : (
+          <Panel
+            title="ARD 尚未生成"
+            kicker="REQUIREMENT CONTRACT"
+            action={
+              <button className="admin-btn admin-btn--primary" type="button" onClick={() => setShowCreate(true)}>
+                + 新建 ARD v1
+              </button>
+            }
+          >
+            <EmptyState title="ARD 尚未生成" body="先完成 Discovery，然后点击右上角新建 ARD v1（或使用 scripts/fde.py ard-create）。" />
+          </Panel>
+        )}
+      </div>
+    )
+  }
+
   return (
     <div className="ard-grid">
+      {createMsg && <p className="admin-ok">{createMsg}</p>}
+      {showCreate && createForm}
       <Panel
         title={`ARD v${ard.version}`}
         kicker="REQUIREMENT CONTRACT"
@@ -33,6 +193,9 @@ export function ArdView({ detail, onChanged }: { detail: EngagementDetail; onCha
                 {lockBusy ? '锁定中…' : '锁定 AC/DoD'}
               </button>
             )}
+            <button className="admin-btn" type="button" onClick={() => setShowCreate((v) => !v)}>
+              {showCreate ? '收起新建' : `+ 新建 v${ard.version + 1}`}
+            </button>
           </div>
         }
       >

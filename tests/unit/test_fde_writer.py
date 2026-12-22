@@ -12,6 +12,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from v2.fde import api as fde_api  # noqa: E402
+from v2.fde import events as fde_events  # noqa: E402
 from v2.fde import store as fde_store  # noqa: E402
 from v2.fde import writer as fde_writer  # noqa: E402
 
@@ -177,3 +179,52 @@ def test_unified_fde_cli_end_to_end(tmp_path: Path) -> None:
     payload = json.loads(r7.stdout)
     assert payload["engagement_id"] == "e-cli"
     assert payload["ac_trace"][0]["covered"] is True
+
+
+def test_writer_syncs_phase1_and_evidence_events_and_fails_closed_on_corrupt_log(tmp_path: Path) -> None:
+    fde_writer.create_engagement(
+        tmp_path, tenant_id="t1", engagement_id="e-ev", customer="ACME", title="事件账联动",
+    )
+    fde_writer.activate_engagement(
+        tmp_path,
+        "e-ev",
+        nda_ref="NDA-1",
+        sow_ref="SOW-1",
+        client_dri="dri@acme",
+        compliance_path="离线脱敏",
+        actor="lead@fde",
+    )
+    # 激活后 phase1 签认入账，双投影自动选中 event_log
+    detail = fde_api.engagement_detail(tmp_path, "e-ev")
+    assert detail["lifecycle"]["source"] == "event_log"
+    assert detail["lifecycle"]["internal_phase"]["key"] == "phase1"
+    assert detail["lifecycle_shadow"]["status"] == "event_log_selected"
+
+    fde_writer.create_ard(
+        tmp_path, "e-ev",
+        problem="P", scope="S", non_goals=["NG"], acceptance=[_sample_ac("AC-1")],
+    )
+    fde_writer.record_evidence(
+        tmp_path, "e-ev", evidence_id="ev-1", ac_ids=["AC-1"], kind="eval", ref="r/1.md",
+    )
+    fde_writer.invalidate_evidence(
+        tmp_path, "e-ev", "ev-1", invalidated_by="fde@local", reason="scope_changed",
+    )
+
+    records = fde_events.load_events(tmp_path, "e-ev")
+    assert fde_events.verify_events(records, "e-ev") is True
+    types = [r["event_type"] for r in records]
+    assert types == ["signoff.recorded", "evidence.recorded", "evidence.invalidated"]
+    proj = fde_events.project_events("e-ev", records)
+    assert proj["evidence"]["ev-1"]["valid"] is False
+    assert proj["evidence"]["ev-1"]["invalidation_reason"] == "scope_changed"
+
+    # 阴性对照：events.jsonl 损坏时，写操作 fail-closed 拒绝且不新增证据文件
+    log_path = fde_events.event_log_path(tmp_path, "e-ev")
+    log_path.write_text("{corrupt\n", encoding="utf-8")
+    with pytest.raises(fde_writer.FdeWriteError) as exc:
+        fde_writer.record_evidence(
+            tmp_path, "e-ev", evidence_id="ev-2", ac_ids=["AC-1"], kind="eval", ref="r/2.md",
+        )
+    assert exc.value.code == "event_log_corrupt"
+    assert not (fde_store.engagement_dir(tmp_path, "e-ev") / "evidence" / "ev-2.json").exists()

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from v2.fde import api as fde_api_mod
+from v2.fde import solution_manifest as fde_manifest_mod
 from v2.fde import template_catalog as template_catalog_mod
 from v2.fde import template_store as template_store_mod
 from v2.fde import trace as fde_trace_mod
@@ -69,6 +70,8 @@ FDE_WRITE_HTTP_STATUS: dict[str, int] = {
     "already_exists": 409,
     "intake_incomplete": 409,
     "invalid_state": 409,
+    "event_log_corrupt": 409,
+    "corrupt": 409,
     "conflict": 409,
 }
 
@@ -182,6 +185,9 @@ def handle_fde_write(
         return True
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "packet":
         serve_packet_upsert(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "manifest":
+        serve_manifest_save(handler, urllib.parse.unquote(parts[2]), body)
         return True
     if (
         len(parts) == 6
@@ -1085,6 +1091,7 @@ def serve_evidence_invalidate(
             engagement_id,
             evidence_id,
             invalidated_by=data.get("invalidated_by", "fde@local"),
+            reason=data.get("reason", "invalidated"),
         )
     except fde_writer_mod.FdeWriteError as exc:
         handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
@@ -1189,6 +1196,58 @@ def serve_task_promote(
         after={"engagement_id": engagement_id[:120], "task_id": task_id[:120], "evidence_id": ev.evidence_id},
     )
     handler._send_json(201, {"evidence": ev.as_dict()})
+
+
+def serve_manifest_save(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/manifest` —— 保存 SolutionManifest（D-014/D-015/D-038）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.manifest.save"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        manifest = fde_manifest_mod.save_solution_manifest(
+            Path(handler.app.data_dir),
+            engagement_id,
+            version=data.get("version", ""),
+            core_version=data.get("core_version", ""),
+            customization_tier=data.get("customization_tier", ""),
+            deliverable_kind=data.get("deliverable_kind", "agent_app"),
+            extensions=data.get("extensions") or [],
+            rollback_ref=data.get("rollback_ref", ""),
+            runbook_ref=data.get("runbook_ref", ""),
+            notes=data.get("notes", ""),
+            updated_by=data.get("updated_by", "fde@local"),
+        )
+    except fde_manifest_mod.ManifestError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        status = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={
+            "engagement_id": engagement_id[:120],
+            "version": manifest["version"],
+            "tier": manifest["customization_tier"],
+            "upgrade_supported": manifest["upgrade_supported"],
+        },
+    )
+    handler._send_json(200, {"solution_manifest": manifest})
 
 
 __all__ = [

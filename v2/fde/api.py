@@ -34,6 +34,7 @@ from v2.portal.readiness import client_readiness
 from . import capability_matrix, discovery, handover_drill
 from . import events as fde_events
 from . import portal_events
+from . import solution_manifest as fde_manifest
 from . import store
 from . import trace as fde_trace
 from . import writer as fde_writer
@@ -374,4 +375,6 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         # v0.2：班底任务与 AC 追溯投影（只读；不改 engagement raw dict）
         "linked_tasks": linked_tasks,
         "ac_trace": ac_trace,
+        # v0.2-b：SolutionManifest 只读投影（D-014/D-015/D-038；无文件为 None，损坏 fail-closed）
+        "solution_manifest": fde_manifest.load_solution_manifest(data_dir, engagement_id),
     }
