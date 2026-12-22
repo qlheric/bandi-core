@@ -290,6 +290,25 @@ def resolve_sso_actor(
     return None
 
 
+def sso_status_summary(*, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """返回脱敏 SSO 状态摘要（绝不含 HS256 密钥或代理共享密钥）。"""
+    environ = os.environ if env is None else env
+    mode = str(environ.get(SSO_MODE_ENV, "disabled") or "disabled").strip().lower()
+    if mode not in ("oidc_hs256", "trusted_proxy"):
+        mode = "disabled"
+    configured = False
+    if mode == "oidc_hs256":
+        configured = len(str(environ.get(SSO_HS256_SECRET_ENV, "") or "").encode("utf-8")) >= 16
+    elif mode == "trusted_proxy":
+        configured = len(str(environ.get(SSO_PROXY_SECRET_ENV, "") or "").encode("utf-8")) >= 16
+    return {
+        "mode": mode,
+        "configured": configured,
+        "issuer": str(environ.get(SSO_ISSUER_ENV, "") or "").strip() if mode == "oidc_hs256" else "",
+        "audience": str(environ.get(SSO_AUDIENCE_ENV, "") or "").strip() if mode == "oidc_hs256" else "",
+    }
+
+
 __all__ = [
     "SSO_MODE_ENV",
     "SSO_HS256_SECRET_ENV",
@@ -300,4 +319,5 @@ __all__ = [
     "mint_hs256_jwt",
     "verify_hs256_jwt",
     "resolve_sso_actor",
+    "sso_status_summary",
 ]

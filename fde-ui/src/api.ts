@@ -35,6 +35,8 @@ import type {
   ScorecardRecord,
   ShadowRunRecord,
   SolutionManifest,
+  SystemBackupDrillResponse,
+  SystemSecurityStatus,
   AdoptionPlan,
   OperateConfig,
   TeamOperatorCreateInput,
@@ -404,6 +406,14 @@ export async function recordPostLaunchReview(
   },
 ): Promise<{ review: PostLaunchReview }> {
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/post-launch-review`, input)
+}
+
+export async function getSystemSecurityStatus(): Promise<SystemSecurityStatus> {
+  return getJson<SystemSecurityStatus>('/api/fde/system/security-status')
+}
+
+export async function runSystemBackupDrill(): Promise<SystemBackupDrillResponse> {
+  return postJson<SystemBackupDrillResponse>('/api/fde/system/backup', {})
 }
 
 export async function promoteTaskToEvidence(

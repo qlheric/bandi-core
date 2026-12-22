@@ -29,6 +29,12 @@
       "scope": "bandi-core/v0.4.0",
       "timestamp": "2026-12-23T05:15:00+08:00",
       "note": "v0.4.0 里程碑封版：D-029 Data Opportunity Map、D-035/D-033/D-037 七维记分卡与 30/60/90d 复盘、D-046 四段灰度防跳段与不可逆硬阻断、D-012 操作员 Engagement 级范围隔离、D-004 10% 变更配额重谈与 D-019 真实度阶梯看板；经隔离 PG16 只读容器联调与 7/7 真 Chrome E2E 实测通过；OpenSpec 活规格已自动合并归档；l3_acceptance 保持 false 口径。"
+    },
+    {
+      "signer": "老大（2026-12-23 拍板选项 1：推进 v0.5-b 并封版打 v0.5.0 里程碑，暂不做真实业务试点）",
+      "scope": "bandi-core/v0.5.0",
+      "timestamp": "2026-12-23T06:10:00+08:00",
+      "note": "v0.5.0 里程碑封版：D-045 OIDC/SSO 身份映射、受控密钥托管(Env/File/Vault KV2)、离线气隙部署包、D-047 备份与独立沙箱恢复演练、Admin 安全态势与一键演练卡片及 SDD JSON Schema 契约；经真机 Docker 非 root 只读容器(Secret 挂卷 + OIDC HS256 JWT) 6/6 与 7/7 真 Chrome E2E 实测通过；OpenSpec 活规格已自动合并归档；l3_acceptance 保持 false 口径。"
     }
   ]
 }

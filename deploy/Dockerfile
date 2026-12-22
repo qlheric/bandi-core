@@ -31,6 +31,7 @@ RUN pip install --no-cache-dir --no-build-isolation --disable-pip-version-check 
 COPY scripts ./scripts
 COPY docs ./docs
 COPY vendor ./vendor
+COPY openspec/contracts ./openspec/contracts
 COPY --from=ui-builder /build/fde-ui/dist ./fde-ui/dist
 COPY --from=ui-builder /build/fde-portal/dist ./fde-portal/dist
 

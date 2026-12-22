@@ -256,6 +256,8 @@ def create_data_backup(data_dir: Path, out_zip: Path) -> dict[str, Any]:
                 if not file_path.is_file():
                     continue
                 rel_posix = file_path.relative_to(root).as_posix()
+                if rel_posix.startswith("fde/backups/"):
+                    continue
                 name = file_path.name.lower()
                 if name in _FORBIDDEN_BASENAMES or any(name.endswith(suf) for suf in _FORBIDDEN_SUFFIXES):
                     continue

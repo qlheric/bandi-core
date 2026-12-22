@@ -286,3 +286,39 @@ def test_airgap_bundle_and_backup_restore_drill_and_tamper_detection(tmp_path: P
     )
     assert cp2.returncode == 0, cp2.stderr
     assert json.loads(cp2.stdout)["drill"]["drill_passed"] is True
+
+
+def test_system_security_status_and_backup_drill_http_endpoints(tmp_path: Path) -> None:
+    from v2.fde import team_auth
+
+    writer.create_engagement(
+        tmp_path, tenant_id="t-sys", engagement_id="eng-sys", customer="Sys", title="Sys", data_level="L2",
+    )
+    fde_op = team_auth.create_operator(
+        tmp_path, operator_id="fde-sys-1", email="fde@sys.local", name="普通FDE", role="fde",
+    )
+    app = console_server.ConsoleApp(data_dir=tmp_path, require_read_auth=True)
+    master = app.get_token()
+    httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        st_s, body_s = _http_call(base, "GET", "/api/fde/system/security-status", headers={"X-Console-Token": master})
+        assert st_s == 200
+        assert body_s["contract_schema"]["present"] is True
+        assert body_s["actor"]["role"] == "fde_lead"
+        assert master not in json.dumps(body_s)
+
+        # 普通 fde 禁止触发系统级备份演练（403）
+        st_deny, err_deny = _http_call(base, "POST", "/api/fde/system/backup", headers={"X-Console-Token": fde_op["token"]})
+        assert st_deny == 403 and err_deny["error"]["code"] == "forbidden"
+
+        # 主令牌（fde_lead）可执行系统备份与独立沙箱恢复演练
+        st_ok, body_ok = _http_call(base, "POST", "/api/fde/system/backup", headers={"X-Console-Token": master})
+        assert st_ok == 200
+        assert body_ok["drill"]["drill_passed"] is True
+        assert body_ok["drill"]["restored_engagements"] == ["eng-sys"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+

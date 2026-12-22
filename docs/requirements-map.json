@@ -1315,12 +1315,21 @@
         {
           "file": "docs/self-hosted-deploy.md",
           "line": 48
+        },
+        {
+          "file": "scripts/smoke_v05_sso_secret_docker.py",
+          "line": 1
+        },
+        {
+          "file": "deploy/Dockerfile",
+          "line": 30
         }
       ],
       "testIds": [
         "test_sso_oidc_hs256_negative_controls_and_http_enforcement",
         "test_secret_provider_env_file_vault_and_console_token_file",
         "test_airgap_bundle_and_backup_restore_drill_and_tamper_detection",
+        "test_system_security_status_and_backup_drill_http_endpoints",
         "test_engagement_detail_complies_with_json_schema_and_negative_controls_fail"
       ]
     }

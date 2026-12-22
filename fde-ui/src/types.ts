@@ -787,6 +787,46 @@ export interface RealismLadderSummary {
   steps: RealismStep[]
 }
 
+export interface SystemSecurityStatus {
+  sso: {
+    mode: 'disabled' | 'oidc_hs256' | 'trusted_proxy' | string
+    configured: boolean
+    issuer: string
+    audience: string
+  }
+  secret_provider: {
+    provider: string
+    vault_configured: boolean
+    vault_addr_host: string
+  }
+  token_source: 'env' | 'secret_file' | 'local_file' | string
+  contract_schema: {
+    version: string
+    present: boolean
+    sha256_prefix: string
+  }
+  actor: {
+    operator_id: string
+    role: string
+    auth_kind: string
+    engagement_scopes: string[]
+  }
+}
+
+export interface SystemBackupDrillResponse {
+  backup: {
+    filename: string
+    file_count: number
+    bundle_sha256: string
+    bytes: number
+  }
+  drill: {
+    drill_passed: boolean
+    restored_engagements: string[]
+    corrupt_items: Array<{ engagement_id: string; item: string; error: string }>
+  }
+}
+
 export interface TeamOperatorCreateResponse {
   operator: TeamOperatorMeta
   token: string

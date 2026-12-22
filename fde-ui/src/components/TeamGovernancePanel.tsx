@@ -2,12 +2,20 @@ import { useEffect, useState } from 'react'
 import {
   createOperator,
   extractPatternTemplate,
+  getSystemSecurityStatus,
   listOperators,
   revokeOperator,
+  runSystemBackupDrill,
   setLegalHold,
 } from '../api'
 import { errorText } from './shared'
-import type { OperatorRole, TeamOperatorCreateResponse, TeamOperatorMeta } from '../types'
+import type {
+  OperatorRole,
+  SystemBackupDrillResponse,
+  SystemSecurityStatus,
+  TeamOperatorCreateResponse,
+  TeamOperatorMeta,
+} from '../types'
 
 export function TeamGovernancePanel({
   engagementId,
@@ -42,6 +50,13 @@ export function TeamGovernancePanel({
   const [tplErr, setTplErr] = useState('')
   const [tplMsg, setTplMsg] = useState('')
 
+  // v0.5 安全态势与灾备恢复演练
+  const [secStatus, setSecStatus] = useState<SystemSecurityStatus | null>(null)
+  const [secErr, setSecErr] = useState('')
+  const [bkBusy, setBkBusy] = useState(false)
+  const [bkErr, setBkErr] = useState('')
+  const [bkResult, setBkResult] = useState<SystemBackupDrillResponse | null>(null)
+
   const refreshOperators = () => {
     setOpBusy(true)
     setOpErr('')
@@ -53,7 +68,20 @@ export function TeamGovernancePanel({
 
   useEffect(() => {
     refreshOperators()
+    getSystemSecurityStatus()
+      .then((status) => setSecStatus(status))
+      .catch((cause: unknown) => setSecErr(errorText(cause)))
   }, [])
+
+  const onBackupDrill = () => {
+    if (bkBusy) return
+    setBkBusy(true)
+    setBkErr('')
+    runSystemBackupDrill()
+      .then((res) => setBkResult(res))
+      .catch((cause: unknown) => setBkErr(errorText(cause)))
+      .finally(() => setBkBusy(false))
+  }
 
   const onCreateOperator = (event: React.FormEvent) => {
     event.preventDefault()
@@ -273,6 +301,44 @@ export function TeamGovernancePanel({
             {tplBusy ? '沉淀中…' : '脱敏沉淀为 Pattern'}
           </button>
         </form>
+        </div>
+      </div>
+
+      <div className="panel">
+        <div className="panel__head">
+          <div>
+            <span className="panel__kicker">D-045 / D-047 · PRIVATIZATION &amp; SCHEMA</span>
+            <h3>SECURITY &amp; BACKUP DRILL</h3>
+          </div>
+        </div>
+        <div className="panel__body">
+          <p className="admin-hint">
+            只读安全态势（绝不回显明文密钥）；一键备份将在独立空沙箱目录验签并校验全部事件哈希链。
+          </p>
+          {secErr && <p className="admin-error">态势读取失败：{secErr}</p>}
+          {secStatus && (
+            <div className="gate-strip" style={{ marginBottom: '0.6rem' }}>
+              <div><span>SSO 模式</span><b>{secStatus.sso.mode}</b></div>
+              <div><span>主令牌来源</span><b>{secStatus.token_source}</b></div>
+              <div><span>秘密后端</span><b>{secStatus.secret_provider.provider}</b></div>
+              <div><span>SDD 契约</span><b>{secStatus.contract_schema.version} · {secStatus.contract_schema.sha256_prefix || '—'}</b></div>
+            </div>
+          )}
+          {secStatus && (
+            <p className="note">
+              当前操作员：{secStatus.actor.operator_id}（{secStatus.actor.role} / {secStatus.actor.auth_kind}）
+            </p>
+          )}
+          <button className="admin-btn admin-btn--primary" type="button" disabled={bkBusy} onClick={onBackupDrill}>
+            {bkBusy ? '备份与沙箱演练中…' : '生成备份并做沙箱恢复演练'}
+          </button>
+          {bkErr && <p className="admin-error">演练失败：{bkErr}</p>}
+          {bkResult && (
+            <p className="admin-ok">
+              备份 {bkResult.backup.filename}（{bkResult.backup.file_count} 文件，sha256={bkResult.backup.bundle_sha256.slice(0, 12)}）·
+              沙箱恢复演练：{bkResult.drill.drill_passed ? 'PASS' : 'FAIL'}（恢复项目 {bkResult.drill.restored_engagements.length} 个）
+            </p>
+          )}
         </div>
       </div>
     </div>

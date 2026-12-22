@@ -11,20 +11,28 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import importlib
 import math
+import os
+import shutil
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Mapping
 
+from v2.console import auth as console_auth_mod
+from v2.fde import airgap_ops as fde_airgap_mod
 from v2.fde import api as fde_api_mod
 from v2.fde import change_quota_realism as fde_quota_mod
 from v2.fde import data_lifecycle as fde_lifecycle_ops_mod
 from v2.fde import data_opportunity as fde_data_opp_mod
 from v2.fde import handover_bundle as fde_bundle_mod
 from v2.fde import poc_shadow as fde_poc_shadow_mod
+from v2.fde import secret_provider as fde_secret_mod
 from v2.fde import solution_manifest as fde_manifest_mod
+from v2.fde import sso_oidc as fde_sso_mod
 from v2.fde import team_auth as fde_team_auth_mod
 from v2.fde import template_catalog as template_catalog_mod
 from v2.fde import template_extract as fde_tpl_extract_mod
@@ -183,6 +191,9 @@ def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]
     if parts == ["fde", "operators"]:
         serve_operators_list(handler)
         return True
+    if parts == ["fde", "system", "security-status"]:
+        serve_security_status(handler)
+        return True
     if len(parts) == 4 and parts[:2] == ["fde", "templates"]:
         serve_template_detail(
             handler,
@@ -205,6 +216,9 @@ def handle_fde_write(
     # v0.2：FDE 主干写入口（新建项目 / D-003 激活 / ARD / Evidence / Packet / 任务转证据）
     if parts == ["fde", "operators"]:
         serve_operator_create(handler, body)
+        return True
+    if parts == ["fde", "system", "backup"]:
+        serve_system_backup_drill(handler)
         return True
     if len(parts) == 4 and parts[:2] == ["fde", "operators"] and parts[3] == "revoke":
         serve_operator_revoke(handler, urllib.parse.unquote(parts[2]))
@@ -1961,6 +1975,125 @@ def serve_change_quota_renegotiate(handler: Any, engagement_id: str, body: Mappi
         after={"engagement_id": engagement_id[:120], "baseline_points": cfg["baseline_points"]},
     )
     handler._send_json(200, {"change_quota": quota})
+
+
+def serve_security_status(handler: Any) -> None:
+    """`GET /api/fde/system/security-status` —— 脱敏私有化安全态势诊断（绝不回显任何秘密）。"""
+    actor_ctx = _actor_context(handler)
+    if os.environ.get(console_auth_mod.TOKEN_ENV, "").strip():
+        token_source = "env"
+    elif os.environ.get(console_auth_mod.TOKEN_FILE_ENV, "").strip():
+        token_source = "secret_file"
+    else:
+        token_source = "local_file"
+
+    schema_path = Path(__file__).resolve().parents[2] / "openspec" / "contracts" / "fde-api-v0.5.schema.json"
+    schema_present = schema_path.is_file()
+    schema_sha12 = ""
+    if schema_present:
+        try:
+            schema_sha12 = hashlib.sha256(schema_path.read_bytes()).hexdigest()[:12]
+        except OSError:
+            schema_present = False
+
+    handler._send_json(
+        200,
+        {
+            "sso": fde_sso_mod.sso_status_summary(),
+            "secret_provider": fde_secret_mod.provider_health_summary(),
+            "token_source": token_source,
+            "contract_schema": {
+                "version": "v0.5",
+                "present": schema_present,
+                "sha256_prefix": schema_sha12,
+            },
+            "actor": {
+                "operator_id": actor_ctx.operator_id,
+                "role": actor_ctx.role,
+                "auth_kind": actor_ctx.auth_kind,
+                "engagement_scopes": list(actor_ctx.engagement_scopes),
+            },
+        },
+    )
+
+
+def serve_system_backup_drill(handler: Any) -> None:
+    """`POST /api/fde/system/backup` —— 一致性备份并执行独立沙箱恢复演练（仅 fde_lead/tenant_admin）。"""
+    actor_ctx = _actor_context(handler)
+    action = "fde.system.backup_drill"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"scope": "system"},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可执行系统备份与恢复演练")
+        return
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"scope": "system"},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    data_dir = Path(handler.app.data_dir)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_zip = data_dir / "fde" / "backups" / f"bandi-backup-{stamp}.zip"
+    sandbox = Path(tempfile.mkdtemp(prefix="bandi-drill-"))
+    try:
+        # 跳过已有的 backups 目录以免自递归嵌套：create_data_backup 只含 fde/portal，故先落到临时再挪入
+        tmp_zip = sandbox.parent / f"bandi-backup-{stamp}-{os.getpid()}.zip"
+        try:
+            bk = fde_airgap_mod.create_data_backup(data_dir, tmp_zip)
+            drill = fde_airgap_mod.verify_and_restore_drill(tmp_zip, sandbox / "restored")
+            out_zip.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(tmp_zip), str(out_zip))
+        finally:
+            if tmp_zip.exists():
+                try:
+                    tmp_zip.unlink()
+                except OSError:
+                    pass
+    except fde_airgap_mod.AirgapOpsError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        status = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "备份或演练执行失败")
+        return
+    finally:
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"filename": out_zip.name, "drill_passed": drill["drill_passed"], "files": bk["file_count"]},
+    )
+    handler._send_json(
+        200,
+        {
+            "backup": {
+                "filename": out_zip.name,
+                "file_count": bk["file_count"],
+                "bundle_sha256": bk["bundle_sha256"],
+                "bytes": out_zip.stat().st_size,
+            },
+            "drill": {
+                "drill_passed": drill["drill_passed"],
+                "restored_engagements": drill["restored_engagements"],
+                "corrupt_items": drill["corrupt_items"],
+            },
+        },
+    )
 
 
 __all__ = [
