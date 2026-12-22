@@ -6,11 +6,11 @@
 | 日期 | 2026-12-22 |
 | 执行（手） | Claude Code：`cc 10`（词元 Claude 20x 专线 Opus 5.5） |
 | 项目路径 | `G:\Agentwork_v2` |
-| 状态 | 待执行 |
+| 状态 | 已完成（2026-12-22 脑验收：事件桥接/双投影 20 passed；Portal 回归 144 passed；FDE 回归 182 passed；失败回滚/双投影选源测试通过） |
 | **_Boundary:**（只许动） | `v2/portal/approvals.py`、`v2/fde/portal_events.py`（新增，桥接/双投影 helper）、`v2/fde/api.py`、`v2/portal/http_api.py`、`tests/unit/test_portal_event_ledger.py`（新增）、`tests/unit/test_portal_approvals.py`/`test_portal_http.py`/`test_fde_api.py`（只按新行为更新/补测试，不删安全断言）、`docs/fde-event-ledger-portal.md`（新增）、`docs/fde-event-ledger-kernel.md`（只追加状态指针）、`docs/fde-portal-runbook.md`、`docs/release-v0.1.0.md`、`.handoff/outbox/RESULT-118.md` |
 | **_Capability:**（只许用） | 读文件、写 Boundary 内文件、`.venv/Scripts/python.exe -m pytest`、只读 `git diff`/`git status`；不得 commit/push/tag、不得联网、不得改 settings、不得调其它 agent、不得改 Template Catalog/UI/Console/旧测试安全断言/`v2/fde/events.py` 内核语义 |
 | **_Depends:_**（依赖） | 当前 HEAD `7382be0`（v0.1.0 tag + v0.1.x 可选功能 + 管理台 + Template Catalog 已验收）；事件账内核 `v2/fde/events.py`（append_event/load_events/project_events/EventError）、`v2/fde/api.py` `_engagement_lifecycle`、Portal approvals `approve_ac`/`approve_go_live`；用户已同意策略：**存量旧项目不自动补录；新项目和后续签认操作写事件账；先双投影对照；有疑义/不一致继续 legacy 兜底；可回滚** |
-| **_Commit:_**（对应提交） |  |
+| **_Commit:_**（对应提交） | 036b163 |
 
 ## 1. 目标
 
