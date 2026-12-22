@@ -23,6 +23,7 @@ services:
       - "127.0.0.1:18086:18086"
     environment:
       BANDI_CONSOLE_TOKEN: "${BANDI_CONSOLE_TOKEN:?必须设置内部控制台高强度 token}"
+      BANDI_ALLOW_CONTAINER_BIND: "1"
       PORTAL_PUBLIC_BASE_URL: "${PORTAL_PUBLIC_BASE_URL:-http://127.0.0.1:18087}"
       PORTAL_FEISHU_WEBHOOK_URL: "${PORTAL_FEISHU_WEBHOOK_URL:-}"
     volumes:
@@ -34,7 +35,7 @@ services:
       - "18086"
       - "--data-dir"
       - "/var/lib/bandi"
-      - "--require-read-auth"
+      - "--no-open"
 
   bandi-portal:
     image: bandi-fde:v0.2
@@ -52,6 +53,7 @@ services:
     ports:
       - "${PORTAL_BIND_ADDR:-127.0.0.1}:18087:18087"
     environment:
+      BANDI_ALLOW_CONTAINER_BIND: "1"
       PORTAL_SMTP_HOST: "${PORTAL_SMTP_HOST:-}"
       PORTAL_SMTP_PORT: "${PORTAL_SMTP_PORT:-465}"
       PORTAL_SMTP_USER: "${PORTAL_SMTP_USER:-}"
@@ -69,6 +71,7 @@ services:
       - "18087"
       - "--data-dir"
       - "/var/lib/bandi"
+      - "--no-open"
       - "--portal-only"
 
 volumes:

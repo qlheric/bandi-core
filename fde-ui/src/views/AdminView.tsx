@@ -15,6 +15,7 @@ import {
   setEvidenceVisibility,
 } from '../api'
 import { errorText, Panel } from '../components/shared'
+import { TeamGovernancePanel } from '../components/TeamGovernancePanel'
 import type {
   AssessRiskTier,
   ChangeRequest,
@@ -901,6 +902,7 @@ export function AdminView({
           </div>
         )}
       </div>
+      <TeamGovernancePanel engagementId={engagementId} onChanged={onChanged} />
     </div>
   )
 }

@@ -8,6 +8,7 @@ import type {
   CreateArdInput,
   CreateEngagementInput,
   CreateEvidenceInput,
+  DecidePocContractInput,
   EmergencyLeadInput,
   EngagementDetail,
   EngagementIntake,
@@ -19,11 +20,18 @@ import type {
   InviteIssueResponse,
   InvitesResponse,
   InviteMeta,
+  PocContract,
   PostReviewInput,
   PublishResponse,
+  RecordShadowRunInput,
   ReleasePreview,
+  SavePocContractInput,
   SaveSolutionManifestInput,
+  ShadowRunRecord,
   SolutionManifest,
+  TeamOperatorCreateInput,
+  TeamOperatorCreateResponse,
+  TeamOperatorMeta,
   UpdateEvidenceResponse,
   EvidenceVisibility,
   TemplateCatalogItem,
@@ -301,6 +309,58 @@ export async function exportHandoverBundle(
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/handover-bundle`, {
     include_internal: includeInternal,
   })
+}
+
+export async function savePocContract(
+  id: string,
+  input: SavePocContractInput,
+): Promise<{ poc_contract: PocContract }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/poc-contract`, input)
+}
+
+export async function decidePocContract(
+  id: string,
+  input: DecidePocContractInput,
+): Promise<{ poc_contract: PocContract }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/poc-contract/decide`, input)
+}
+
+export async function recordShadowRun(
+  id: string,
+  input: RecordShadowRunInput,
+): Promise<{ shadow_run: ShadowRunRecord }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/shadow-runs`, input)
+}
+
+export async function setLegalHold(
+  id: string,
+  input: { enabled: boolean; reason: string; actor?: string },
+): Promise<{ legal_hold: { engagement_id: string; enabled: boolean; reason: string; updated_at: string } }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/legal-hold`, input)
+}
+
+export async function extractPatternTemplate(
+  id: string,
+  input: { template_id: string; name: string; owner: string; version?: string },
+): Promise<{ template: Record<string, unknown>; saved: Record<string, unknown> }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/extract-template`, input)
+}
+
+export async function listOperators(): Promise<TeamOperatorMeta[]> {
+  const payload = await getJson<{ operators: TeamOperatorMeta[] }>('/api/fde/operators')
+  return payload.operators ?? []
+}
+
+export async function createOperator(
+  input: TeamOperatorCreateInput,
+): Promise<TeamOperatorCreateResponse> {
+  return postJson('/api/fde/operators', input)
+}
+
+export async function revokeOperator(
+  operatorId: string,
+): Promise<{ operator: TeamOperatorMeta }> {
+  return postJson(`/api/fde/operators/${encodeURIComponent(operatorId)}/revoke`, {})
 }
 
 export async function promoteTaskToEvidence(

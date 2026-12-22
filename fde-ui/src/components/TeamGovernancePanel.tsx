@@ -1,0 +1,262 @@
+import { useEffect, useState } from 'react'
+import {
+  createOperator,
+  extractPatternTemplate,
+  listOperators,
+  revokeOperator,
+  setLegalHold,
+} from '../api'
+import { errorText } from './shared'
+import type { OperatorRole, TeamOperatorCreateResponse, TeamOperatorMeta } from '../types'
+
+export function TeamGovernancePanel({
+  engagementId,
+  onChanged,
+}: {
+  engagementId: string
+  onChanged?: () => void
+}) {
+  const [operators, setOperators] = useState<TeamOperatorMeta[]>([])
+  const [opBusy, setOpBusy] = useState(false)
+  const [opErr, setOpErr] = useState('')
+  const [opId, setOpId] = useState('')
+  const [opEmail, setOpEmail] = useState('')
+  const [opName, setOpName] = useState('')
+  const [opRole, setOpRole] = useState<OperatorRole>('fde')
+  const [createdOp, setCreatedOp] = useState<TeamOperatorCreateResponse | null>(null)
+  const [revBusy, setRevBusy] = useState('')
+
+  // Legal Hold
+  const [lhReason, setLhReason] = useState('')
+  const [lhBusy, setLhBusy] = useState(false)
+  const [lhErr, setLhErr] = useState('')
+  const [lhMsg, setLhMsg] = useState('')
+
+  // 一键脱敏沉淀 pattern 模板
+  const [tplId, setTplId] = useState('')
+  const [tplName, setTplName] = useState('')
+  const [tplOwner, setTplOwner] = useState('fde-team')
+  const [tplVer, setTplVer] = useState('0.1.0')
+  const [tplBusy, setTplBusy] = useState(false)
+  const [tplErr, setTplErr] = useState('')
+  const [tplMsg, setTplMsg] = useState('')
+
+  const refreshOperators = () => {
+    setOpBusy(true)
+    setOpErr('')
+    listOperators()
+      .then((rows) => setOperators(rows))
+      .catch((cause: unknown) => setOpErr(errorText(cause)))
+      .finally(() => setOpBusy(false))
+  }
+
+  useEffect(() => {
+    refreshOperators()
+  }, [])
+
+  const onCreateOperator = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (opBusy) return
+    setOpBusy(true)
+    setOpErr('')
+    setCreatedOp(null)
+    createOperator({
+      operator_id: opId.trim(),
+      email: opEmail.trim(),
+      name: opName.trim(),
+      role: opRole,
+    })
+      .then((res) => {
+        setCreatedOp(res)
+        setOpId('')
+        setOpEmail('')
+        setOpName('')
+        refreshOperators()
+      })
+      .catch((cause: unknown) => setOpErr(errorText(cause)))
+      .finally(() => setOpBusy(false))
+  }
+
+  const onRevoke = (targetId: string) => {
+    if (revBusy) return
+    if (!window.confirm(`确认撤销操作员 ${targetId}？撤销后其个人令牌立即失效。`)) return
+    setRevBusy(targetId)
+    setOpErr('')
+    revokeOperator(targetId)
+      .then(() => refreshOperators())
+      .catch((cause: unknown) => setOpErr(errorText(cause)))
+      .finally(() => setRevBusy(''))
+  }
+
+  const onLegalHold = (enabled: boolean) => {
+    if (lhBusy) return
+    const reason = lhReason.trim()
+    if (!reason) {
+      setLhErr('请填写保全/解除原因')
+      return
+    }
+    setLhBusy(true)
+    setLhErr('')
+    setLhMsg('')
+    setLegalHold(engagementId, { enabled, reason })
+      .then((res) => {
+        setLhMsg(`Legal Hold 已${res.legal_hold.enabled ? '开启（阻止销毁）' : '解除'}`)
+        setLhReason('')
+        onChanged?.()
+      })
+      .catch((cause: unknown) => setLhErr(errorText(cause)))
+      .finally(() => setLhBusy(false))
+  }
+
+  const onExtractTemplate = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (tplBusy) return
+    setTplBusy(true)
+    setTplErr('')
+    setTplMsg('')
+    extractPatternTemplate(engagementId, {
+      template_id: tplId.trim(),
+      name: tplName.trim(),
+      owner: tplOwner.trim(),
+      version: tplVer.trim() || '0.1.0',
+    })
+      .then((res) => {
+        setTplMsg(`已脱敏沉淀为 pattern 模板 ${String(res.saved.template_id ?? tplId)}@${String(res.saved.version ?? tplVer)}（不含客户名/邮箱）`)
+        setTplId('')
+        setTplName('')
+        onChanged?.()
+      })
+      .catch((cause: unknown) => setTplErr(errorText(cause)))
+      .finally(() => setTplBusy(false))
+  }
+
+  return (
+    <div className="admin-grid" style={{ marginTop: '1.25rem' }}>
+      <div className="panel">
+        <div className="panel__head">
+          <div>
+            <span className="panel__kicker">D-012 / D-013 · ROLE-GATED (LEAD/ADMIN)</span>
+            <h3>TEAM OPERATORS</h3>
+          </div>
+        </div>
+        <div className="panel__body">
+        <p className="admin-hint">
+          命名操作员令牌仅落盘 SHA-256 哈希；auditor/reviewer 仅只读（写操作 403），普通 fde 禁止越权紧急 Lead 首签（403）。
+        </p>
+        {opErr && <p className="admin-error">操作失败：{opErr}</p>}
+        {createdOp && (
+          <div className="admin-once">
+            <strong>一次性操作员令牌（仅显示本次，关闭即消失，绝不写入浏览器存储）</strong>
+            <textarea readOnly rows={2} value={createdOp.token} />
+            <button className="admin-btn" type="button" onClick={() => setCreatedOp(null)}>
+              我已保存，清除显示
+            </button>
+          </div>
+        )}
+        <form className="admin-form" onSubmit={onCreateOperator}>
+          <label className="admin-field">
+            <span>OPERATOR_ID *</span>
+            <input value={opId} onChange={(e) => setOpId(e.target.value)} required placeholder="如 fde-zhang" />
+          </label>
+          <label className="admin-field">
+            <span>EMAIL *</span>
+            <input value={opEmail} onChange={(e) => setOpEmail(e.target.value)} required placeholder="zhang@team.local" />
+          </label>
+          <label className="admin-field">
+            <span>NAME *</span>
+            <input value={opName} onChange={(e) => setOpName(e.target.value)} required placeholder="张工" />
+          </label>
+          <label className="admin-field">
+            <span>ROLE</span>
+            <select value={opRole} onChange={(e) => setOpRole(e.target.value as OperatorRole)}>
+              <option value="fde">fde（常规交付读写）</option>
+              <option value="fde_lead">fde_lead（可紧急首签/成员管理）</option>
+              <option value="reviewer">reviewer（只读评审）</option>
+              <option value="auditor">auditor（只读审计）</option>
+              <option value="tenant_admin">tenant_admin（全权管理）</option>
+            </select>
+          </label>
+          <button className="admin-btn admin-btn--primary" type="submit" disabled={opBusy}>
+            {opBusy ? '处理中…' : '签发操作员令牌'}
+          </button>
+        </form>
+        <div className="admin-table" style={{ marginTop: '0.75rem' }}>
+          {operators.map((op) => (
+            <div className="admin-row" key={op.operator_id}>
+              <div className="admin-row__main">
+                <b>{op.name}（{op.role}）</b>
+                <small>{op.email} · {op.revoked_at ? `已撤销 ${op.revoked_at}` : '有效'}</small>
+                <code>{op.operator_id}</code>
+              </div>
+              {!op.revoked_at && (
+                <button
+                  className="admin-btn"
+                  type="button"
+                  disabled={revBusy === op.operator_id}
+                  onClick={() => onRevoke(op.operator_id)}
+                >
+                  {revBusy === op.operator_id ? '撤销中…' : '撤销'}
+                </button>
+              )}
+            </div>
+          ))}
+          {!operators.length && <p className="note">尚未签发命名操作员（当前仅使用主 X-Console-Token）。</p>}
+        </div>
+        </div>
+      </div>
+
+      <div className="panel">
+        <div className="panel__head">
+          <div>
+            <span className="panel__kicker">D-047 LEGAL HOLD / D-048 EXTRACT</span>
+            <h3>LIFECYCLE &amp; PATTERN</h3>
+          </div>
+        </div>
+        <div className="panel__body">
+        {lhErr && <p className="admin-error">法务保全失败：{lhErr}</p>}
+        {lhMsg && <p className="admin-ok">{lhMsg}</p>}
+        <div className="admin-form">
+          <label className="admin-field">
+            <span>法务保全原因（D-047）</span>
+            <input value={lhReason} onChange={(e) => setLhReason(e.target.value)} placeholder="如 监管审计期保全" />
+          </label>
+          <div className="admin-row__actions">
+            <button className="admin-btn admin-btn--primary" type="button" disabled={lhBusy} onClick={() => onLegalHold(true)}>
+              开启 Legal Hold
+            </button>
+            <button className="admin-btn" type="button" disabled={lhBusy} onClick={() => onLegalHold(false)}>
+              解除 Legal Hold
+            </button>
+          </div>
+        </div>
+
+        <hr style={{ margin: '1rem 0', opacity: 0.2 }} />
+
+        {tplErr && <p className="admin-error">沉淀失败：{tplErr}</p>}
+        {tplMsg && <p className="admin-ok">{tplMsg}</p>}
+        <form className="admin-form" onSubmit={onExtractTemplate}>
+          <p className="admin-hint">一键脱敏剥离客户名/邮箱/NDA 引用，仅生成 pattern 草案（绝不自动升格或认证）。</p>
+          <label className="admin-field">
+            <span>TEMPLATE_ID *</span>
+            <input value={tplId} onChange={(e) => setTplId(e.target.value)} required placeholder="如 pg-index-advisor-pattern" />
+          </label>
+          <label className="admin-field">
+            <span>名称 *</span>
+            <input value={tplName} onChange={(e) => setTplName(e.target.value)} required placeholder="只读索引顾问模式" />
+          </label>
+          <label className="admin-field">
+            <span>OWNER / VERSION</span>
+            <div style={{ display: 'flex', gap: '0.5rem' }}>
+              <input value={tplOwner} onChange={(e) => setTplOwner(e.target.value)} required />
+              <input value={tplVer} onChange={(e) => setTplVer(e.target.value)} required />
+            </div>
+          </label>
+          <button className="admin-btn admin-btn--primary" type="submit" disabled={tplBusy}>
+            {tplBusy ? '沉淀中…' : '脱敏沉淀为 Pattern'}
+          </button>
+        </form>
+        </div>
+      </div>
+    </div>
+  )
+}

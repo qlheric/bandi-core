@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { activateEngagement, exportHandoverBundle, saveSolutionManifest } from '../api'
+import { PocShadowPanels } from '../components/PocShadowPanels'
 import {
   EMPTY_GATES,
   EmptyState,
@@ -393,6 +394,8 @@ export function OverviewView({
             </form>
           )}
         </Panel>
+
+        <PocShadowPanels detail={detail} onChanged={onChanged} />
       </div>
     </div>
   )

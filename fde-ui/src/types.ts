@@ -240,6 +240,9 @@ export interface EngagementDetail {
   ac_trace?: AcTraceItem[]
   /** v0.2-b：D-014/D-015/D-038 SolutionManifest 只读投影 */
   solution_manifest?: SolutionManifest | null
+  /** v0.3：POC Contract（D-043/D-044）与 ShadowRun 门禁摘要（D-006/D-046） */
+  poc_contract?: PocContract | null
+  shadow_summary?: ShadowSummary
 }
 
 // ---------------------------------------------------------------- TASK-114：FDE 重型管理台 API 类型
@@ -513,6 +516,108 @@ export interface HandoverBundleMeta {
   bundle_sha256: string
   filename: string
   bytes: number
+}
+
+export type PocDecision = 'pending' | 'go' | 'conditional_go' | 'no_go'
+export type ShadowStage = 'sandbox_replay' | 'shadow' | 'canary'
+export type ShadowVerdict = 'pass' | 'fail' | 'aborted'
+export type OperatorRole = 'fde' | 'fde_lead' | 'reviewer' | 'tenant_admin' | 'auditor'
+
+export interface PocContract {
+  present?: boolean
+  status?: 'valid' | 'corrupt'
+  engagement_id: string
+  goal?: string
+  falsification_criteria?: string[]
+  client_dri?: string
+  fde_lead?: string
+  start_date?: string
+  duration_days?: number
+  target_end_date?: string
+  extension_approved_by?: string
+  extension_reason?: string
+  decision: PocDecision
+  client_dri_signoff?: string
+  fde_lead_signoff?: string
+  decision_note?: string
+  decided_at?: string
+  error?: string
+}
+
+export interface ShadowRunRecord {
+  run_id: string
+  engagement_id: string
+  stage: ShadowStage
+  sample_count: number
+  divergence_count: number
+  divergence_rate: number
+  critical_errors: number
+  rollback_tested: boolean
+  stop_triggered: boolean
+  verdict: ShadowVerdict
+  evidence_ref: string
+  operator: string
+  recorded_at: string
+}
+
+export interface ShadowSummary {
+  present: boolean
+  status: 'none' | 'blocked' | 'ready' | 'corrupt'
+  run_count: number
+  shadow_gate_ready: boolean
+  latest_run: ShadowRunRecord | null
+  error?: string
+}
+
+export interface SavePocContractInput {
+  goal: string
+  falsification_criteria: string[]
+  client_dri: string
+  fde_lead: string
+  start_date: string
+  duration_days?: number
+  extension_approved_by?: string
+  extension_reason?: string
+}
+
+export interface DecidePocContractInput {
+  decision: 'go' | 'conditional_go' | 'no_go'
+  client_dri_signoff: string
+  fde_lead_signoff: string
+  decision_note?: string
+}
+
+export interface RecordShadowRunInput {
+  run_id: string
+  stage: ShadowStage
+  sample_count: number
+  divergence_count: number
+  critical_errors: number
+  rollback_tested: boolean
+  stop_triggered: boolean
+  verdict: ShadowVerdict
+  evidence_ref: string
+}
+
+export interface TeamOperatorMeta {
+  operator_id: string
+  email: string
+  name: string
+  role: OperatorRole | string
+  created_at: string
+  revoked_at: string
+}
+
+export interface TeamOperatorCreateInput {
+  operator_id: string
+  email: string
+  name: string
+  role: OperatorRole
+}
+
+export interface TeamOperatorCreateResponse {
+  operator: TeamOperatorMeta
+  token: string
 }
 
 /** GET /api/fde/templates/{template_id}/{version} 响应（template 为保存的原始 JSON） */

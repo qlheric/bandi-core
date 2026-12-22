@@ -43,6 +43,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 #: M1 地址的环境变量名（与 `v2.touch.config` 同一口径）。
 M1_BASE_URL_ENV = "M1_BASE_URL"
+#: 数据目录环境变量（容器部署可覆盖默认 `<仓根>/var`）。
+DATA_DIR_ENV = "BANDI_DATA_DIR"
+#: 容器内显式允许绑定 0.0.0.0 的开关（仅在受控宿主机端口映射下开启）。
+ALLOW_CONTAINER_BIND_ENV = "BANDI_ALLOW_CONTAINER_BIND"
 
 #: 实例锁文件名（相对 `<data_dir>/console/`）：内部控制台与 portal-only 各用一把，互不互斥。
 CONSOLE_LOCK_NAME = "console.lock"
@@ -104,6 +108,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"M1 地址（缺省取环境变量 {M1_BASE_URL_ENV}，再缺省 http://127.0.0.1:18085）",
     )
     parser.add_argument(
+        "--data-dir",
+        default="",
+        help=f"数据目录（缺省取环境变量 {DATA_DIR_ENV}，再缺省 <仓根>/var）",
+    )
+    parser.add_argument(
         "--no-open",
         action="store_true",
         help="**不自动打开浏览器**",
@@ -156,10 +165,12 @@ def main(argv: list[str] | None = None) -> int:
     from v2.console.single_instance import InstanceLock, InstanceLocked
 
     # 锁文件：portal-only 用独立的 portal.lock ⇒ 与内部控制台同 data_dir 共存不互斥。
+    data_dir_raw = str(args.data_dir or "").strip() or os.environ.get(DATA_DIR_ENV, "").strip()
+    data_dir = Path(data_dir_raw) if data_dir_raw else console_server.DEFAULT_DATA_DIR
+    allow_container_bind = os.environ.get(ALLOW_CONTAINER_BIND_ENV, "").strip() == "1"
+
     lock_name = PORTAL_LOCK_NAME if portal_only else CONSOLE_LOCK_NAME
-    instance_lock = InstanceLock(
-        console_server.DEFAULT_DATA_DIR / "console" / lock_name
-    )
+    instance_lock = InstanceLock(data_dir / "console" / lock_name)
     try:
         instance_lock.acquire()
     except InstanceLocked as exc:
@@ -170,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
 
     app = console_server.ConsoleApp(
         m1_base_url=m1_base_url,
+        data_dir=data_dir,
         approval_worker=approval_worker,
         # TASK-083：默认内部模式要求内部读 token；portal-only 客户面不启用内部读闸。
         require_read_auth=not portal_only,
@@ -177,7 +189,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         httpd = console_server.make_server(
-            app, host=args.host, port=port, portal_only=portal_only
+            app,
+            host=args.host,
+            port=port,
+            portal_only=portal_only,
+            allow_non_loopback=allow_container_bind,
         )
     except ValueError as exc:
         print(f"起不来：{exc}", file=sys.stderr)

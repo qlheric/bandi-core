@@ -4143,15 +4143,17 @@ def make_server(
     host: str = BIND_HOST,
     port: int = DEFAULT_PORT,
     portal_only: bool = False,
+    allow_non_loopback: bool = False,
 ) -> ConsoleHTTPServer:
     """造一个控制台服务器（**不启动** —— 调用方自己 `serve_forever`）。
 
-    :param host: 绑定地址（**只允许回环** —— 其它一律拒绝）。
+    :param host: 绑定地址（默认**只允许回环**；仅当容器显式开启 `allow_non_loopback=True` 时允许 `0.0.0.0`）。
     :param port: 端口（18080 / 18085 ⇒ `ValueError`；0 ⇒ 让系统挑临时端口）。
     :param portal_only: TASK-070 客户门户专用监听（只暴露 `/portal/` 与 `/api/portal/*`）；
         缺省 False ⇒ 内部控制台行为完全不变。
     """
-    if host not in ("127.0.0.1", "localhost", "::1"):
+    allowed_hosts = ("127.0.0.1", "localhost", "::1", "0.0.0.0") if allow_non_loopback else ("127.0.0.1", "localhost", "::1")
+    if host not in allowed_hosts:
         raise ValueError(f"控制台只许绑回环地址，收到：{host!r}")
     checked = validate_port(port)
     return ConsoleHTTPServer((host, checked), ConsoleHandler, app, portal_only=portal_only)

@@ -159,6 +159,9 @@ def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]
     if parts == ["fde", "templates"]:
         serve_templates_list(handler, query)
         return True
+    if parts == ["fde", "operators"]:
+        serve_operators_list(handler)
+        return True
     if len(parts) == 4 and parts[:2] == ["fde", "templates"]:
         serve_template_detail(
             handler,
@@ -179,6 +182,12 @@ def handle_fde_write(
     if method != "POST":
         return False
     # v0.2：FDE 主干写入口（新建项目 / D-003 激活 / ARD / Evidence / Packet / 任务转证据）
+    if parts == ["fde", "operators"]:
+        serve_operator_create(handler, body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "operators"] and parts[3] == "revoke":
+        serve_operator_revoke(handler, urllib.parse.unquote(parts[2]))
+        return True
     if parts == ["fde", "engagements"]:
         serve_engagement_create(handler, body)
         return True
@@ -1599,6 +1608,110 @@ def serve_shadow_run_record(handler: Any, engagement_id: str, body: Mapping[str,
         after={"engagement_id": engagement_id[:120], "run_id": rec["run_id"], "verdict": rec["verdict"]},
     )
     handler._send_json(201, {"shadow_run": rec})
+
+
+def serve_operators_list(handler: Any) -> None:
+    """`GET /api/fde/operators` —— 只读返回团队命名操作员脱敏元数据（绝不含 token_hash）。"""
+    rows = fde_team_auth_mod.list_operators(Path(handler.app.data_dir))
+    handler._send_json(200, {"operators": rows})
+
+
+def serve_operator_create(handler: Any, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/operators` —— 新增团队命名操作员（仅 fde_lead / tenant_admin 可操作）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler)
+    action = "fde.operator.create"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"operator_id": str(data.get("operator_id") or "")[:64]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可管理团队操作员")
+        return
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"operator_id": str(data.get("operator_id") or "")[:64]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        res = fde_team_auth_mod.create_operator(
+            Path(handler.app.data_dir),
+            operator_id=data.get("operator_id", ""),
+            email=data.get("email", ""),
+            name=data.get("name", ""),
+            role=data.get("role", ""),
+        )
+    except fde_team_auth_mod.TeamAuthError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        status = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    # 流水绝不记录明文 token，仅记录 operator_id 与 role
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"operator_id": res["operator"]["operator_id"], "role": res["operator"]["role"]},
+    )
+    handler._send_json(201, res)
+
+
+def serve_operator_revoke(handler: Any, operator_id: str) -> None:
+    """`POST /api/fde/operators/{operator_id}/revoke` —— 撤销团队操作员令牌（仅 fde_lead / tenant_admin）。"""
+    actor_ctx = _actor_context(handler)
+    action = "fde.operator.revoke"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"operator_id": operator_id[:64]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可撤销团队操作员")
+        return
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"operator_id": operator_id[:64]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        op = fde_team_auth_mod.revoke_operator(Path(handler.app.data_dir), operator_id)
+    except fde_team_auth_mod.TeamAuthError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        status = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"operator_id": op["operator_id"], "revoked": bool(op["revoked_at"])},
+    )
+    handler._send_json(200, {"operator": op})
 
 
 __all__ = [

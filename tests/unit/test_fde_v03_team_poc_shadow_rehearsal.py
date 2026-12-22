@@ -135,7 +135,26 @@ def test_team_auth_roles_sod_revocation_and_emergency_lead_enforcement(tmp_path:
         assert st_lead_em == 200
         assert body_lead_em["change_request"]["approvals"][0]["step"] == "fde_lead"
 
-        # 5. 撤销操作员后立即 401
+        # 5. 团队操作员 HTTP 管理路由：普通 fde 403，fde_lead 可新增/列表/撤销，portal-only 404
+        st_op_fde, _ = _http_call(
+            f"{base}/api/fde/operators", "POST",
+            {"operator_id": "op-x", "email": "x@team.invalid", "name": "X", "role": "reviewer"},
+            token=fde["token"],
+        )
+        assert st_op_fde == 403
+        st_op_lead, body_op_lead = _http_call(
+            f"{base}/api/fde/operators", "POST",
+            {"operator_id": "op-x", "email": "x@team.invalid", "name": "X", "role": "reviewer"},
+            token=lead["token"],
+        )
+        assert st_op_lead == 201 and body_op_lead["token"].startswith("op_")
+        st_op_list, body_list = _http_call(f"{base}/api/fde/operators", "GET", token=auditor["token"])
+        assert st_op_list == 200 and any(r["operator_id"] == "op-x" for r in body_list["operators"])
+        assert body_op_lead["token"] not in json.dumps(body_list)
+        st_op_rev, _ = _http_call(f"{base}/api/fde/operators/op-x/revoke", "POST", {}, token=lead["token"])
+        assert st_op_rev == 200
+
+        # 6. 撤销操作员后立即 401
         team_auth.revoke_operator(tmp_path, "fde1")
         st_revoked, _ = _http_call(f"{base}/api/fde/engagements", "GET", token=fde["token"])
         assert st_revoked == 401

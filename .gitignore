@@ -10,6 +10,7 @@
 
 # ── 白名单（只放这些进仓）──────────────────────────────────────
 !.gitignore
+!.dockerignore
 !.gitattributes
 !.gitmodules
 !AGENTS.md

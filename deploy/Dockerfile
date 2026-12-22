@@ -16,7 +16,8 @@ RUN cd fde-ui && npm run build \
 FROM python:3.12-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    BANDI_DATA_DIR=/var/lib/bandi
+    BANDI_DATA_DIR=/var/lib/bandi \
+    BANDI_ALLOW_CONTAINER_BIND=1
 WORKDIR /app
 
 RUN groupadd --system bandi \
@@ -26,6 +27,7 @@ RUN groupadd --system bandi \
 
 COPY pyproject.toml ./
 COPY v2 ./v2
+RUN pip install --no-cache-dir --no-build-isolation --disable-pip-version-check "jsonschema>=4.20" "tzdata>=2024.1" "lark-oapi>=1.7.5"
 COPY scripts ./scripts
 COPY docs ./docs
 COPY vendor ./vendor
@@ -37,4 +39,4 @@ USER bandi
 
 EXPOSE 18086 18087
 ENTRYPOINT ["python", "scripts/console.py"]
-CMD ["--host", "0.0.0.0", "--port", "18086", "--data-dir", "/var/lib/bandi", "--require-read-auth"]
+CMD ["--host", "0.0.0.0", "--port", "18086", "--data-dir", "/var/lib/bandi", "--no-open"]

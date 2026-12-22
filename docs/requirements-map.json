@@ -1177,6 +1177,18 @@
         {
           "file": "v2/console/fde_routes.py",
           "line": 500
+        },
+        {
+          "file": "fde-ui/src/components/PocShadowPanels.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/TeamGovernancePanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "scripts/console.py",
+          "line": 100
         }
       ],
       "testIds": [

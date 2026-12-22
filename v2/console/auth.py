@@ -47,9 +47,14 @@ TOKEN_BYTES = 16
 TOKEN_FILE_MODE = 0o600
 
 
-def load_or_create_token(path: Path) -> str:
-    """取这个控制台的写操作 token —— **没有就生成一个**。
+#: 环境变量注入主 token 名（容器/私有化部署用，不落盘明文、不打印）。
+TOKEN_ENV = "BANDI_CONSOLE_TOKEN"
 
+
+def load_or_create_token(path: Path) -> str:
+    """取这个控制台的写操作 token —— **环境变量优先，没有则读/生成文件**。
+
+    * 环境变量 ``BANDI_CONSOLE_TOKEN`` 非空 ⇒ 直接返回（私有化容器注入，不落盘明文）；
     * 文件存在且非空 ⇒ 原样返回（**不轮换** —— 轮换靠删文件）；
     * 文件不存在 ⇒ 生成一个新的（`secrets.token_hex(16)`）并落盘；
     * 文件存在但**是空的** ⇒ 当成「没有」⇒ 生成一个新的盖上去。
@@ -61,6 +66,9 @@ def load_or_create_token(path: Path) -> str:
     :raises OSError: 文件存在却读不出来（**不许**在这种情形下覆盖它 ——
         盖掉了老大手上那份就再也对不上了）。
     """
+    env_tok = os.environ.get(TOKEN_ENV, "").strip()
+    if env_tok:
+        return env_tok
     target = Path(path)
     try:
         raw = target.read_text(encoding="utf-8").strip()

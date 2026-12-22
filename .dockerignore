@@ -1,0 +1,17 @@
+# 减少 Docker 构建上下文体积，禁止把本地运行态/密钥/依赖送进镜像构建上下文
+.git
+.venv
+var
+.pytest_cache
+.ruff_cache
+.dsh-code-atlas
+.bandi
+**/__pycache__
+**/*.pyc
+**/node_modules
+**/dist
+**/review-receipts
+console
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
