@@ -1275,6 +1275,54 @@
         "test_change_quota_renegotiation_and_realism_ladder_honesty",
         "test_fde_v04_panels_browser_e2e"
       ]
+    },
+    {
+      "id": "R-FDE-V05-ENTERPRISE-SSO-SECRETS-AIRGAP-SCHEMA",
+      "text": "v0.5 企业私有化 OIDC/SSO 身份映射（D-045）、受控密钥托管 Env/File/Vault KV2（D-045）、离线气隙部署包与 D-047 备份恢复演练及 SDD JSON Schema 契约校验",
+      "refs": [
+        {
+          "file": "v2/fde/sso_oidc.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/secret_provider.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/airgap_ops.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1830
+        },
+        {
+          "file": "v2/console/auth.py",
+          "line": 50
+        },
+        {
+          "file": "scripts/fde.py",
+          "line": 260
+        },
+        {
+          "file": "openspec/contracts/fde-api-v0.5.schema.json",
+          "line": 1
+        },
+        {
+          "file": "deploy/.env.example",
+          "line": 25
+        },
+        {
+          "file": "docs/self-hosted-deploy.md",
+          "line": 48
+        }
+      ],
+      "testIds": [
+        "test_sso_oidc_hs256_negative_controls_and_http_enforcement",
+        "test_secret_provider_env_file_vault_and_console_token_file",
+        "test_airgap_bundle_and_backup_restore_drill_and_tamper_detection",
+        "test_engagement_detail_complies_with_json_schema_and_negative_controls_fail"
+      ]
     }
   ]
 }

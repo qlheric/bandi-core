@@ -44,3 +44,20 @@ docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d --build
   ```bash
   python scripts/fde.py --data-dir /var/lib/bandi purge <eid> --confirm <eid> --reason "合同终止按约销毁" --actor fde@local
   ```
+
+## 5. 企业 SSO / 受控密钥托管 / 气隙包与灾备演练（v0.5）
+
+- **OIDC / SSO（默认 `BANDI_SSO_MODE=disabled` fail-closed）**：
+  - 启用 `oidc_hs256` 模式后，内部 Console 支持 `Authorization: Bearer <jwt>`，强验 HS256 签名、`iss`/`aud`/`exp`/`nbf` 与角色/项目范围白名单；
+  - 启用 `trusted_proxy` 模式时，反代须透传 `X-Bandi-Proxy-Secret` 共享密钥头防伪造。
+- **受控秘密挂载 / Vault KV2**：支持 `BANDI_CONSOLE_TOKEN_FILE=/run/secrets/bandi_console_token` 及 `v2.fde.secret_provider.load_secret_from_vault_kv2`（异常绝不回显明文或 `VAULT_TOKEN`）。
+- **离线气隙包构建与验真**：
+  ```bash
+  python scripts/fde.py airgap-build --out /tmp/bandi-airgap-v0.5.zip --version 0.5.0
+  python scripts/fde.py airgap-verify /tmp/bandi-airgap-v0.5.zip
+  ```
+- **全量数据备份与独立沙箱恢复演练（D-047，禁止覆盖生产目录）**：
+  ```bash
+  python scripts/fde.py --data-dir /var/lib/bandi backup-create --out /backup/bandi-data.zip
+  python scripts/fde.py backup-drill /backup/bandi-data.zip --sandbox /tmp/restore-drill-sandbox
+  ```

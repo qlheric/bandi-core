@@ -218,6 +218,7 @@ from v2.console import api_misc as api_misc_mod
 from v2.console import auth as auth_mod
 from v2.console import artifacts as artifacts_mod
 from v2.console import fde_routes as fde_routes_mod
+from v2.fde import sso_oidc as sso_oidc_mod
 from v2.fde import team_auth as team_auth_mod
 from v2.console import executors as executors_mod
 from v2.console import executors_adapters as adapters_mod
@@ -1829,16 +1830,23 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         """提取 X-Console-Token 请求头（只比对，不写日志）。"""
         return str(self.headers.get(auth_mod.TOKEN_HEADER) or "").strip()
 
-    def _check_write_token(self, *, method: str, parts: list[str]) -> bool:
-        """写请求的 token 闸 —— **放行返回 `True`，拦下返回 `False`**（已回 401 / 403）。
-
-        * 主 Console token 或具备写权限的命名操作员 token（fde/fde_lead/tenant_admin）⇒ 放行；
-        * 只读角色命名操作员（auditor/reviewer）⇒ **403** `forbidden` + `write.denied` 流水；
-        * 缺 / 错 / 已撤销 ⇒ **401** `unauthorized` + `write.denied` 流水。
-        """
+    def _resolve_request_actor(self) -> team_auth_mod.ActorContext | None:
+        """依次解析主 Console token / 命名操作员令牌 / 私有化 OIDC-SSO（默认 disabled）。"""
         token = self.app.get_token()
         provided = self._extract_console_token()
         actor = team_auth_mod.resolve_console_actor(self.app.data_dir, provided, token)
+        if actor is not None:
+            return actor
+        return sso_oidc_mod.resolve_sso_actor(self.headers)
+
+    def _check_write_token(self, *, method: str, parts: list[str]) -> bool:
+        """写请求的 token 闸 —— **放行返回 `True`，拦下返回 `False`**（已回 401 / 403）。
+
+        * 主 Console token 或具备写权限的命名操作员/SSO 身份（fde/fde_lead/tenant_admin）⇒ 放行；
+        * 只读角色（auditor/reviewer）⇒ **403** `forbidden` + `write.denied` 流水；
+        * 缺 / 错 / 已撤销 ⇒ **401** `unauthorized` + `write.denied` 流水。
+        """
+        actor = self._resolve_request_actor()
         if actor is not None:
             if not actor.can_write:
                 self.app.get_write_log().append(
@@ -1868,10 +1876,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         return False
 
     def _check_read_token(self, path: str) -> bool:
-        """内部只读 GET 的 token 闸（TASK-083 + v0.3 多操作员兼容）—— 放行返回 True，拦下返回 False。"""
-        token = self.app.get_token()
-        provided = self._extract_console_token()
-        actor = team_auth_mod.resolve_console_actor(self.app.data_dir, provided, token)
+        """内部只读 GET 的 token 闸（TASK-083 + v0.3 多操作员 + v0.5 SSO）—— 放行返回 True。"""
+        actor = self._resolve_request_actor()
         if actor is not None:
             self._console_actor = actor
             return True

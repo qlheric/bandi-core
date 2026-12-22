@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bandi.local/openspec/contracts/fde-api-v0.5.schema.json",
+  "title": "Bandi FDE Workspace API v0.5 Contract",
+  "description": "SDD machine-executable JSON Schema for FDE EngagementDetail and domain projections (v0.1 - v0.5).",
+  "type": "object",
+  "required": [
+    "engagement",
+    "ard",
+    "acceptance",
+    "evidence",
+    "packet",
+    "readiness",
+    "lifecycle",
+    "gates",
+    "linked_tasks",
+    "ac_trace",
+    "solution_manifest",
+    "poc_contract",
+    "shadow_summary",
+    "data_opportunity",
+    "value_operate",
+    "change_quota",
+    "realism_ladder"
+  ],
+  "properties": {
+    "engagement": {
+      "type": "object",
+      "required": ["tenant_id", "engagement_id", "customer", "title", "stage", "data_level"],
+      "properties": {
+        "tenant_id": { "type": "string", "minLength": 1 },
+        "engagement_id": { "type": "string", "minLength": 1 },
+        "customer": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "stage": { "type": "string", "enum": ["draft", "discovery", "design", "build", "prove", "go_live", "operate"] },
+        "data_level": { "type": "string", "enum": ["L1", "L2", "L3"] }
+      }
+    },
+    "ard": { "type": ["object", "null"] },
+    "acceptance": { "type": "array" },
+    "evidence": { "type": "array" },
+    "packet": { "type": ["object", "null"] },
+    "readiness": {
+      "type": "object",
+      "required": ["ready", "client_approved", "go_live_state"],
+      "properties": {
+        "ready": { "type": "boolean" },
+        "client_approved": { "type": "boolean" },
+        "go_live_state": { "type": "string" }
+      }
+    },
+    "lifecycle": {
+      "type": "object",
+      "required": ["source", "internal_phase", "customer_step"],
+      "properties": {
+        "source": { "type": "string" },
+        "internal_phase": {
+          "type": "object",
+          "required": ["key", "label", "short"],
+          "properties": {
+            "key": { "type": "string", "enum": ["phase0", "phase1", "phase2", "phase3", "phase4"] },
+            "label": { "type": "string" },
+            "short": { "type": "string" }
+          }
+        },
+        "customer_step": {
+          "type": "object",
+          "required": ["key", "label", "short"],
+          "properties": {
+            "key": { "type": "string", "enum": ["requirements", "poc", "privatization", "handover"] },
+            "label": { "type": "string" },
+            "short": { "type": "string" }
+          }
+        }
+      }
+    },
+    "gates": { "type": "object" },
+    "linked_tasks": { "type": "array" },
+    "ac_trace": { "type": "array" },
+    "solution_manifest": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["engagement_id", "upgrade_supported"],
+          "properties": {
+            "engagement_id": { "type": "string" },
+            "customization_tier": { "type": "string", "enum": ["L0", "L1", "L2", "L3"] },
+            "upgrade_supported": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "poc_contract": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["engagement_id", "decision"],
+          "properties": {
+            "engagement_id": { "type": "string" },
+            "decision": { "type": "string", "enum": ["pending", "go", "conditional_go", "no_go"] }
+          }
+        }
+      ]
+    },
+    "shadow_summary": {
+      "type": "object",
+      "required": ["present", "status", "run_count", "shadow_gate_ready", "rollout"],
+      "properties": {
+        "present": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["none", "blocked", "ready", "corrupt"] },
+        "run_count": { "type": "integer", "minimum": 0 },
+        "shadow_gate_ready": { "type": "boolean" },
+        "rollout": {
+          "type": "object",
+          "required": ["stages_passed", "current_max_stage", "next_stage", "high_risk_irreversible", "full_cutover_allowed"],
+          "properties": {
+            "stages_passed": {
+              "type": "array",
+              "items": { "type": "string", "enum": ["sandbox_replay", "shadow", "canary", "full_cutover"] }
+            },
+            "current_max_stage": { "type": "string" },
+            "next_stage": { "type": "string" },
+            "high_risk_irreversible": { "type": "boolean" },
+            "full_cutover_allowed": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "data_opportunity": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["status", "ready_for_ard", "engagement_id", "highest_data_level", "source_count"],
+          "properties": {
+            "status": { "type": "string", "enum": ["ready", "blocked", "corrupt"] },
+            "ready_for_ard": { "type": "boolean" },
+            "highest_data_level": { "type": "string", "enum": ["L1", "L2", "L3"] },
+            "source_count": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "value_operate": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["status", "operate_readiness", "post_launch_count", "windows_completed"],
+          "properties": {
+            "status": { "type": "string", "enum": ["valid", "corrupt"] },
+            "operate_readiness": { "type": "boolean" },
+            "post_launch_count": { "type": "integer", "minimum": 0 },
+            "windows_completed": {
+              "type": "array",
+              "items": { "type": "string", "enum": ["30d", "60d", "90d"] }
+            }
+          }
+        }
+      ]
+    },
+    "change_quota": {
+      "type": "object",
+      "required": ["status", "baseline_points", "max_change_ratio", "quota_limit", "used_count", "exceeded", "renegotiation_required"],
+      "properties": {
+        "status": { "type": "string", "enum": ["ok", "exceeded", "corrupt", "invalid"] },
+        "baseline_points": { "type": "integer", "minimum": 0 },
+        "max_change_ratio": { "type": "number" },
+        "quota_limit": { "type": "integer", "minimum": 0 },
+        "used_count": { "type": "integer", "minimum": 0 },
+        "exceeded": { "type": "boolean" },
+        "renegotiation_required": { "type": "boolean" }
+      }
+    },
+    "realism_ladder": {
+      "type": "object",
+      "required": ["current_level", "next_level", "l3_acceptance", "shadow_ready_independent", "steps"],
+      "properties": {
+        "current_level": { "type": "string", "enum": ["NONE", "L0", "L1", "L2", "L3", "L4", "L5", "L6"] },
+        "next_level": { "type": "string", "enum": ["L0", "L1", "L2", "L3", "L4", "L5", "L6", "COMPLETED"] },
+        "l3_acceptance": { "type": "boolean" },
+        "shadow_ready_independent": { "type": "boolean" },
+        "steps": {
+          "type": "array",
+          "minItems": 7,
+          "maxItems": 7,
+          "items": {
+            "type": "object",
+            "required": ["level", "title", "achieved", "condition_met", "note"],
+            "properties": {
+              "level": { "type": "string" },
+              "title": { "type": "string" },
+              "achieved": { "type": "boolean" },
+              "condition_met": { "type": "boolean" },
+              "note": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

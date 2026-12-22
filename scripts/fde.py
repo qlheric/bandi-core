@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from v2.fde import airgap_ops as fde_airgap  # noqa: E402
 from v2.fde import api as fde_api  # noqa: E402
 from v2.fde import change_quota_realism as fde_quota_realism  # noqa: E402
 from v2.fde import data_lifecycle as fde_lifecycle_ops  # noqa: E402
@@ -261,6 +262,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qr.add_argument("--approved-by", required=True)
     p_qr.add_argument("--note", required=True)
     p_qr.add_argument("--ratio", type=float, default=0.10)
+
+    p_ag_b = sub.add_parser("airgap-build", parents=[common], help="构建离线气隙部署包（D-045，严禁夹带密钥与客户数据）")
+    p_ag_b.add_argument("--out", required=True, help="输出 ZIP 路径")
+    p_ag_b.add_argument("--version", default="0.5.0")
+
+    p_ag_v = sub.add_parser("airgap-verify", parents=[common], help="离线验真气隙部署包 SHA-256 与路径安全")
+    p_ag_v.add_argument("bundle", help="待验真 ZIP 路径")
+
+    p_bk_c = sub.add_parser("backup-create", parents=[common], help="创建 fde/portal 一致性校验备份包（D-047）")
+    p_bk_c.add_argument("--out", required=True, help="输出备份 ZIP 路径")
+
+    p_bk_d = sub.add_parser("backup-drill", parents=[common], help="在空沙箱目录执行备份恢复演练并验证事件链（D-047）")
+    p_bk_d.add_argument("backup", help="备份 ZIP 路径")
+    p_bk_d.add_argument("--sandbox", required=True, help="空沙箱恢复目录（禁止覆盖生产目录）")
 
     return parser
 
@@ -650,6 +665,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit({"change_quota": quota}, as_json, f"已刷新 {args.engagement} 变更配额基线={quota['baseline_points']}（上限 {quota['quota_limit']}）")
             return 0
 
+        if args.cmd == "airgap-build":
+            meta = fde_airgap.build_airgap_bundle(REPO_ROOT, Path(args.out), release_version=args.version)
+            _emit({"airgap_bundle": meta}, as_json, f"已构建气隙部署包 {meta['path']}（files={meta['file_count']}, sha256={meta['bundle_sha256'][:12]}）")
+            return 0
+
+        if args.cmd == "airgap-verify":
+            res = fde_airgap.verify_airgap_bundle(Path(args.bundle))
+            _emit({"verification": res}, as_json, f"气隙包验真通过（version={res['release_version']}, files={res['file_count']}）")
+            return 0
+
+        if args.cmd == "backup-create":
+            meta = fde_airgap.create_data_backup(data_dir, Path(args.out))
+            _emit({"backup": meta}, as_json, f"已生成一致性备份 {meta['path']}（files={meta['file_count']}, sha256={meta['bundle_sha256'][:12]}）")
+            return 0
+
+        if args.cmd == "backup-drill":
+            drill = fde_airgap.verify_and_restore_drill(Path(args.backup), Path(args.sandbox))
+            _emit({"drill": drill}, as_json, f"恢复演练完成：passed={drill['drill_passed']}（engagements={len(drill['restored_engagements'])}, corrupt={len(drill['corrupt_items'])}）")
+            return 0 if drill["drill_passed"] else 2
+
     except (
         fde_writer.FdeWriteError,
         fde_manifest.ManifestError,
@@ -662,6 +697,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fde_data_opp.DataOpportunityError,
         fde_value_op.ValueOperateError,
         fde_quota_realism.QuotaRealismError,
+        fde_airgap.AirgapOpsError,
         KeyError,
         OSError,
         ValueError,
