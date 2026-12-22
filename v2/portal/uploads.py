@@ -438,7 +438,7 @@ def receive_upload(
     ctype = str(content_type or "").strip()[:MAX_CONTENT_TYPE_LEN]
 
     # 1) 落盘 + received（持锁，保证 id 不碰撞、元数据原子）
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         upload_id = _new_upload_id()
         while _meta_path(data_dir, eid, upload_id).exists() or _blob_path(data_dir, upload_id).exists():
             upload_id = _new_upload_id()
@@ -473,7 +473,7 @@ def receive_upload(
     except Exception as exc:   # noqa: BLE001 —— 扫描器任何异常都 fail-closed
         status, detail = "failed", f"scanner_error:{type(exc).__name__}"[:MAX_SCANNER_DETAIL_LEN]
 
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         up = replace(up, status=status, scanner_detail=detail, updated_at=_iso(ts))
         _save(data_dir, up)
         _audit(data_dir, action="upload_scanned", up=up, result=status,

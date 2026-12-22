@@ -589,17 +589,17 @@ def test_error_responses_are_safe_no_traceback(srv, data_dir) -> None:
 
 
 def test_server_source_list_handler_is_read_only() -> None:
-    src = (REPO_ROOT / "v2" / "console" / "server.py").read_text(encoding="utf-8")
-    start = src.index("def _serve_fde_change_requests_list(")
-    end = src.index("def _serve_fde_invite_issue(", start)
+    src = (REPO_ROOT / "v2" / "console" / "fde_routes.py").read_text(encoding="utf-8")
+    start = src.index("def serve_change_requests_list(")
+    end = src.index("def _send_template_error(", start)
     block = src[start:end]
     assert "portal_admin_mod.list_change_requests(" in block
-    assert 'self._send_json(200, {"engagement_id": engagement_id, "change_requests": rows})' in block
+    assert 'handler._send_json(200, {"engagement_id": engagement_id, "change_requests": rows})' in block
     for banned in ("write_text", "open(", "get_write_log", ".append("):
         assert banned not in block, banned
     # 既有 CR action 路由仍固定 actor_role，不读 body 的 actor_role
-    act_start = src.index("def _serve_fde_cr_action(")
-    act_end = src.index("def _serve_fde_portal_preview(", act_start)
+    act_start = src.index("def serve_cr_action(")
+    act_end = src.index("def serve_invite_issue(", act_start)
     act = src[act_start:act_end]
     assert 'actor_role="fde"' in act and 'actor_role="fde_lead"' in act
     assert 'body.get("actor_role"' not in act

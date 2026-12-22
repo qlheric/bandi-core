@@ -1,0 +1,236 @@
+#!/usr/bin/env python
+"""FDE 统一交付主干 CLI（v0.2）：建项 / D-003 激活 / ARD / Evidence / GoLivePacket / 任务转证据。
+
+用法示例：
+    python scripts/fde.py create --tenant t1 --engagement e1 --customer ACME --title 索引顾问 --data-level L2
+    python scripts/fde.py activate e1 --nda NDA-1 --sow SOW-1 --dri zhang@acme --compliance 脱敏离线
+    python scripts/fde.py ard-create e1 --input ard.json
+    python scripts/fde.py ard-lock e1 [--version 1]
+    python scripts/fde.py evidence-add e1 --id ev-1 --ac AC-1 --kind eval --ref reports/eval.md
+    python scripts/fde.py evidence-invalidate e1 ev-1 --by fde@local
+    python scripts/fde.py packet-save e1 --evidence ev-1 [--status ready]
+    python scripts/fde.py promote-task e1 task_abc123 [--ac AC-1]
+    python scripts/fde.py trace e1 --json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from v2.fde import api as fde_api  # noqa: E402
+from v2.fde import trace as fde_trace  # noqa: E402
+from v2.fde import writer as fde_writer  # noqa: E402
+
+
+def _default_data_dir() -> Path:
+    return REPO_ROOT / "var"
+
+
+def _emit(payload: dict[str, Any], as_json: bool, summary: str) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(summary)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    root_common = argparse.ArgumentParser(add_help=False)
+    root_common.add_argument("--data-dir", default=str(_default_data_dir()), help="数据目录（默认 <仓根>/var）")
+    root_common.add_argument("--json", action="store_true", default=False, help="输出机器可读 JSON")
+
+    # 子命令共享参数使用 SUPPRESS，避免子命令缺省值覆盖前置全局 --data-dir / --json
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--data-dir", default=argparse.SUPPRESS, help="数据目录（默认 <仓根>/var）")
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="输出机器可读 JSON")
+
+    parser = argparse.ArgumentParser(
+        prog="fde.py",
+        description="班底 FDE 统一交付主干 CLI（file-first，不自动对外发布）",
+        parents=[root_common],
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_create = sub.add_parser("create", parents=[common], help="新建 Draft 态 Engagement")
+    p_create.add_argument("--tenant", required=True)
+    p_create.add_argument("--engagement", required=True)
+    p_create.add_argument("--customer", required=True)
+    p_create.add_argument("--title", required=True)
+    p_create.add_argument("--data-level", default="L3")
+    p_create.add_argument("--nda", default="")
+    p_create.add_argument("--sow", default="")
+    p_create.add_argument("--dri", default="")
+    p_create.add_argument("--compliance", default="")
+
+    p_act = sub.add_parser("activate", parents=[common], help="D-003 准入校验并激活 Engagement")
+    p_act.add_argument("engagement")
+    p_act.add_argument("--nda", default="")
+    p_act.add_argument("--sow", default="")
+    p_act.add_argument("--dri", default="")
+    p_act.add_argument("--compliance", default="")
+    p_act.add_argument("--actor", default="fde@local")
+
+    p_ard = sub.add_parser("ard-create", parents=[common], help="从 JSON 文件新建下一个版本 ARD")
+    p_ard.add_argument("engagement")
+    p_ard.add_argument("--input", required=True, help="含 problem/scope/non_goals/acceptance 的 JSON 文件")
+
+    p_lock = sub.add_parser("ard-lock", parents=[common], help="锁定指定或最新 ARD 版本")
+    p_lock.add_argument("engagement")
+    p_lock.add_argument("--version", type=int, default=None)
+
+    p_ev = sub.add_parser("evidence-add", parents=[common], help="登记内部 Evidence（默认 internal）")
+    p_ev.add_argument("engagement")
+    p_ev.add_argument("--id", required=True)
+    p_ev.add_argument("--ac", action="append", required=True, help="关联 AC ID（可重复）")
+    p_ev.add_argument("--kind", required=True)
+    p_ev.add_argument("--ref", required=True)
+    p_ev.add_argument("--sha256", default="")
+
+    p_inv = sub.add_parser("evidence-invalidate", parents=[common], help="作废既有 Evidence（不删文件）")
+    p_inv.add_argument("engagement")
+    p_inv.add_argument("evidence_id")
+    p_inv.add_argument("--by", required=True)
+
+    p_pkt = sub.add_parser("packet-save", parents=[common], help="组装 GoLivePacket（draft/ready）")
+    p_pkt.add_argument("engagement")
+    p_pkt.add_argument("--evidence", action="append", default=[], help="有效证据 ID（可重复）")
+    p_pkt.add_argument("--status", default="ready", choices=("draft", "ready"))
+
+    p_pro = sub.add_parser("promote-task", parents=[common], help="将 done/verified 任务转为内部 Evidence")
+    p_pro.add_argument("engagement")
+    p_pro.add_argument("task_id")
+    p_pro.add_argument("--ac", action="append", default=None, help="覆盖关联 AC ID（可重复）")
+    p_pro.add_argument("--kind", default="task_delivery")
+    p_pro.add_argument("--id", default="")
+
+    p_tr = sub.add_parser("trace", parents=[common], help="查看 Engagement 的 Task ↔ AC 追溯链")
+    p_tr.add_argument("engagement")
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    data_dir = Path(args.data_dir)
+    as_json = bool(args.json)
+    try:
+        if args.cmd == "create":
+            res = fde_writer.create_engagement(
+                data_dir,
+                tenant_id=args.tenant,
+                engagement_id=args.engagement,
+                customer=args.customer,
+                title=args.title,
+                data_level=args.data_level,
+                nda_ref=args.nda,
+                sow_ref=args.sow,
+                client_dri=args.dri,
+                compliance_path=args.compliance,
+            )
+            _emit(res, as_json, f"已创建 Engagement {args.engagement}（stage=draft, level={res['engagement']['data_level']}）")
+            return 0
+
+        if args.cmd == "activate":
+            res = fde_writer.activate_engagement(
+                data_dir,
+                args.engagement,
+                nda_ref=args.nda,
+                sow_ref=args.sow,
+                client_dri=args.dri,
+                compliance_path=args.compliance,
+                actor=args.actor,
+            )
+            _emit(res, as_json, f"已激活 Engagement {args.engagement}（stage={res['engagement']['stage']}）")
+            return 0
+
+        if args.cmd == "ard-create":
+            raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise fde_writer.FdeWriteError("invalid", "ARD JSON 必须是对象")
+            ard = fde_writer.create_ard(
+                data_dir,
+                args.engagement,
+                problem=raw.get("problem", ""),
+                scope=raw.get("scope", ""),
+                non_goals=raw.get("non_goals") or [],
+                acceptance=raw.get("acceptance") or [],
+                assumptions=raw.get("assumptions") or [],
+            )
+            _emit({"ard": ard.as_dict()}, as_json, f"已创建 ARD v{ard.version}（status={ard.status}）")
+            return 0
+
+        if args.cmd == "ard-lock":
+            ard = fde_writer.lock_ard(data_dir, args.engagement, version=args.version)
+            _emit({"ard": ard.as_dict()}, as_json, f"已锁定 ARD v{ard.version}")
+            return 0
+
+        if args.cmd == "evidence-add":
+            ev = fde_writer.record_evidence(
+                data_dir,
+                args.engagement,
+                evidence_id=args.id,
+                ac_ids=args.ac,
+                kind=args.kind,
+                ref=args.ref,
+                sha256=args.sha256,
+            )
+            _emit({"evidence": ev.as_dict()}, as_json, f"已登记 Evidence {ev.evidence_id}（visibility=internal）")
+            return 0
+
+        if args.cmd == "evidence-invalidate":
+            ev = fde_writer.invalidate_evidence(
+                data_dir, args.engagement, args.evidence_id, invalidated_by=args.by,
+            )
+            _emit({"evidence": ev.as_dict()}, as_json, f"已作废 Evidence {ev.evidence_id}")
+            return 0
+
+        if args.cmd == "packet-save":
+            pkt = fde_writer.upsert_packet(
+                data_dir, args.engagement, evidence_ids=args.evidence, status=args.status,
+            )
+            _emit({"packet": pkt.as_dict()}, as_json, f"已保存 GoLivePacket（status={pkt.status}, evidence={len(pkt.evidence_ids)}）")
+            return 0
+
+        if args.cmd == "promote-task":
+            ev = fde_trace.promote_task_to_evidence(
+                data_dir,
+                args.engagement,
+                args.task_id,
+                ac_ids=args.ac,
+                kind=args.kind,
+                evidence_id=args.id,
+            )
+            _emit({"evidence": ev.as_dict()}, as_json, f"已将任务 {args.task_id} 转为内部 Evidence {ev.evidence_id}")
+            return 0
+
+        if args.cmd == "trace":
+            detail = fde_api.engagement_detail(data_dir, args.engagement)
+            out = {
+                "engagement_id": args.engagement,
+                "linked_tasks": detail["linked_tasks"],
+                "ac_trace": detail["ac_trace"],
+            }
+            _emit(
+                out,
+                as_json,
+                f"Engagement {args.engagement}：关联任务 {len(out['linked_tasks'])} 条，AC 追溯 {len(out['ac_trace'])} 条",
+            )
+            return 0
+
+    except (fde_writer.FdeWriteError, KeyError, OSError, ValueError) as exc:
+        code = getattr(exc, "code", "error")
+        print(f"错误：{code}: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

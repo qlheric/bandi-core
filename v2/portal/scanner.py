@@ -1,4 +1,4 @@
-"""Client Portal ClamAV CLI 扫描器适配器（TASK-107；独立模块，尚未接入 Portal 上传路由）。
+"""Client Portal ClamAV CLI 扫描器适配器（TASK-107；已于 TASK-110 接入 Portal 上传路由，默认关闭 fail-closed）。
 
 使用说明：
     from pathlib import Path

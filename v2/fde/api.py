@@ -35,6 +35,8 @@ from . import capability_matrix, discovery, handover_drill
 from . import events as fde_events
 from . import portal_events
 from . import store
+from . import trace as fde_trace
+from . import writer as fde_writer
 from .lifecycle import lifecycle_for
 
 
@@ -351,8 +353,11 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     for ac in (ard or {}).get("acceptance") or []:
         ac_id = str(ac.get("ac_id") or "")
         ac_status.append({**ac, "evidence_ids": valid_ac.get(ac_id, []), "covered": bool(valid_ac.get(ac_id))})
+    linked_tasks = fde_trace.engagement_tasks(data_dir, engagement_id)
+    ac_trace = fde_trace.build_ac_trace(ac_status, evidence, linked_tasks)
     return {
         "engagement": engagement,
+        "intake": fde_writer.load_intake(data_dir, engagement_id),
         "ard": ard,
         "acceptance": ac_status,
         "evidence": evidence,
@@ -366,4 +371,7 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         "lifecycle_shadow": _detail_lifecycle["shadow"],
         # TASK-102：顶层派生门禁摘要（只读；无文件时三块 None）
         "gates": _derive_gates(data_dir, engagement_id),
+        # v0.2：班底任务与 AC 追溯投影（只读；不改 engagement raw dict）
+        "linked_tasks": linked_tasks,
+        "ac_trace": ac_trace,
     }

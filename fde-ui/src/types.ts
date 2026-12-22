@@ -155,6 +155,38 @@ export interface GoLivePacket {
   signoffs: Array<Record<string, string>>
 }
 
+export interface EngagementIntake {
+  nda_ref: string
+  sow_ref: string
+  client_dri: string
+  compliance_path: string
+  activated_at: string
+  activated_by: string
+}
+
+export interface LinkedTask {
+  task_id: string
+  title: string
+  status: string
+  task_type: string
+  agent: string
+  ac_ids: string[]
+  artifact_hash: string
+  verdict: string
+  verified_by: string
+  signed_by: string
+  updated_at: string
+}
+
+export interface AcTraceItem {
+  ac_id: string
+  covered: boolean
+  evidence_ids: string[]
+  task_ids: string[]
+  completed_task_ids: string[]
+  unpromoted_task_ids: string[]
+}
+
 export interface EngagementDetail {
   engagement: {
     tenant_id: string
@@ -164,6 +196,7 @@ export interface EngagementDetail {
     stage: Stage
     data_level: DataLevel
   }
+  intake?: EngagementIntake
   ard: Ard | null
   acceptance: AcceptanceCriterion[]
   evidence: Evidence[]
@@ -174,6 +207,9 @@ export interface EngagementDetail {
   lifecycle: LifecycleProjection
   /** TASK-103：顶层派生门禁摘要（只读；无文件时三块 null） */
   gates: Gates
+  /** v0.2：绑定到该 Engagement 的班底任务与 AC 追溯（只读派生） */
+  linked_tasks?: LinkedTask[]
+  ac_trace?: AcTraceItem[]
 }
 
 // ---------------------------------------------------------------- TASK-114：FDE 重型管理台 API 类型
@@ -378,6 +414,26 @@ export interface TemplateReport {
   required_successful_reuses: number
   required_distinct_customers: number
   feedback_ref_count: number
+}
+
+export interface CreateEngagementInput {
+  tenant_id: string
+  engagement_id: string
+  customer: string
+  title: string
+  data_level?: DataLevel
+  nda_ref?: string
+  sow_ref?: string
+  client_dri?: string
+  compliance_path?: string
+}
+
+export interface CreateEvidenceInput {
+  evidence_id: string
+  ac_ids: string[]
+  kind: string
+  ref: string
+  sha256?: string
 }
 
 /** GET /api/fde/templates/{template_id}/{version} 响应（template 为保存的原始 JSON） */

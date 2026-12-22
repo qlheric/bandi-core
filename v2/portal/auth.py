@@ -340,7 +340,7 @@ def issue_invite(
         approval_role=approval_role,
     )
 
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         # 一人一链（D-053）：先撤销旧的未用、未撤销邀请
         for old in list(store.iter_invites(data_dir)):
             if (
@@ -395,7 +395,7 @@ def redeem_invite(
         raise InviteError("not_found", "邀请不存在")
     token_hash = hash_token(raw_token)
 
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         invite = store.find_invite_by_hash(data_dir, token_hash)
         if invite is None:
             raise InviteError("not_found", "邀请不存在")
@@ -463,7 +463,9 @@ def authenticate_session(
     if not isinstance(raw_session_token, str) or not raw_session_token:
         raise SessionError("not_found", "会话不存在")
 
-    with store.LOCK:
+    if not store.portal_root(data_dir).is_dir():
+        raise SessionError("not_found", "会话不存在")
+    with store.portal_process_lock(data_dir):
         session = store.find_session_by_hash(data_dir, hash_token(raw_session_token))
         if session is None:
             raise SessionError("not_found", "会话不存在")
@@ -504,7 +506,7 @@ def revoke_invite(
 ) -> Invite:
     """撤销邀请及其全部未撤销会话；幂等（已撤销不改 revoked_at、不重复写 invite_revoked）。"""
     ts = _now(now)
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         invite = store.load_invite(data_dir, invite_id)
         if invite is None:
             raise InviteError("not_found", f"邀请不存在：{invite_id}")

@@ -173,7 +173,7 @@ def set_evidence_visibility(
             bad in evidence_id for bad in ("/", "\\", "..")):
         raise ValueError("evidence_id 非法")
 
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         fde_store.load_engagement(data_dir, engagement_id)   # 不存在 → ValueError
         evidence = fde_store.load_evidence(data_dir, engagement_id, evidence_id)  # 不存在 → ValueError
         old = evidence.visibility

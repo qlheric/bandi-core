@@ -52,6 +52,7 @@ from . import approvals as portal_approvals
 from . import auth as portal_auth
 from . import change_requests as portal_cr
 from . import mailer as portal_mailer
+from . import notifier as portal_notifier
 from . import otp as portal_otp
 from . import scanner as portal_scanner
 from . import snapshots as portal_snapshots
@@ -654,7 +655,7 @@ def _route_session(handler: Any, query: Mapping[str, list[str]]) -> None:
     - 无效会话 ⇒ _authenticate 抛 401，不创建会话、不写任何 token；跨 Engagement ⇒ 403 且不轮换。
     """
     data_dir = _data_dir(handler)
-    with portal_store.LOCK:
+    with portal_store.portal_process_lock(data_dir):
         session = _authenticate(handler)
         _check_engagement(session, _query_engagement(query))
         new_csrf = portal_auth._new_token()          # secrets.token_urlsafe(32)
@@ -827,7 +828,7 @@ def _route_redeem(handler: Any, body: Mapping[str, Any]) -> None:
 
 def _route_logout(handler: Any, data_dir: Path, session: Session) -> None:
     """撤销当前会话（auth.py 无 revoke_session，这里在 store 锁内标 revoked_at）+ 审计 + 清 Cookie。"""
-    with portal_store.LOCK:
+    with portal_store.portal_process_lock(data_dir):
         if not session.revoked_at:
             session.revoked_at = portal_auth._iso(portal_auth._now(None))
             portal_store.save_session(data_dir, session)
@@ -853,6 +854,13 @@ def _route_cr_submit(handler: Any, data_dir: Path, session: Session, body: Mappi
         rationale=_str(body, "rationale"), expected_date=_str(body, "expected_date"),
         affected_ac_ids=acs,
     )
+    portal_notifier.notify_portal_action(
+        engagement_id=session.engagement_id,
+        action="cr_submitted",
+        object_id=cr.cr_id,
+        result=cr.status,
+        actor_role=session.role,
+    )
     _json(handler, 201, {"change_request": cr.as_dict()})
 
 
@@ -869,6 +877,13 @@ def _route_cr_decide(handler: Any, data_dir: Path, session: Session, cr_id: str,
         actor_email=session.email, actor_role=session.role,
         approval_role=session.approval_role,
         decision=_str(body, "decision") or "approved", comment=_str(body, "comment"),
+    )
+    portal_notifier.notify_portal_action(
+        engagement_id=session.engagement_id,
+        action="cr_decided",
+        object_id=cr.cr_id,
+        result=cr.status,
+        actor_role=session.approval_role or session.role,
     )
     _json(handler, 200, {"change_request": cr.as_dict()})
 
@@ -897,6 +912,13 @@ def _route_ac(handler: Any, data_dir: Path, session: Session, body: Mapping[str,
         data_dir, engagement_id=session.engagement_id, ac_id=ac_id,
         actor_email=session.email, actor_role=session.role, snapshot_sha256=snapshot_sha256,
         decision=_str(body, "decision") or "approved", comment=_str(body, "comment"),
+    )
+    portal_notifier.notify_portal_action(
+        engagement_id=session.engagement_id,
+        action="ac_signoff",
+        object_id=ac_id,
+        result=rec.decision,
+        actor_role=session.role,
     )
     names = _display_names(data_dir, session.engagement_id)
     records = portal_approvals.list_approvals(data_dir, session.engagement_id, kind="ac", subject_id=ac_id)
@@ -950,6 +972,13 @@ def _route_go_live(handler: Any, data_dir: Path, session: Session, body: Mapping
         actor_email=session.email, actor_role=session.role, approval_role=session.approval_role,
         snapshot_sha256=snapshot_sha256, decision=decision, comment=_str(body, "comment"),
         otp_challenge_id=_str(body, "otp_challenge_id"), otp_code=_str(body, "otp_code"),
+    )
+    portal_notifier.notify_portal_action(
+        engagement_id=session.engagement_id,
+        action=f"go_live_{rec.step}",
+        object_id=rec.approval_id,
+        result=rec.decision,
+        actor_role=session.approval_role or session.role,
     )
     names = _display_names(data_dir, session.engagement_id)
     _json(handler, 200, {

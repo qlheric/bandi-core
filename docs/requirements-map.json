@@ -85,7 +85,7 @@
         },
         {
           "file": "v2/console/index.html",
-          "line": 1666
+          "line": 1
         }
       ],
       "testIds": [
@@ -125,7 +125,7 @@
         },
         {
           "file": "v2/console/index.html",
-          "line": 2100
+          "line": 1
         }
       ],
       "testIds": [
@@ -881,6 +881,187 @@
       ],
       "testIds": [
         "test_real_role_bridge"
+      ]
+    },
+    {
+      "id": "R-FDE-LOCK",
+      "text": "FDE 与 Portal 双进程共享 data_dir 跨进程文件锁、原子 JSON 写与制度门禁 R2/R6 合规",
+      "refs": [
+        {
+          "file": "v2/fde/fs_lock.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/store.py",
+          "line": 1
+        },
+        {
+          "file": "v2/portal/store.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/verify.py",
+          "line": 147
+        }
+      ],
+      "testIds": [
+        "test_process_file_lock_serializes_multiple_processes",
+        "test_portal_process_lock_nests_with_audit_lock_without_deadlock",
+        "test_verify_policy_green_and_negative_control_can_red"
+      ]
+    },
+    {
+      "id": "R-FDE-ROUTES",
+      "text": "内部 Console FDE 路由模块独立拆分、token 鉴权与 portal-only 404 隔离",
+      "refs": [
+        {
+          "file": "v2/console/fde_routes.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1735
+        }
+      ],
+      "testIds": [
+        "test_server_source_never_writes_invite_url_or_token_to_log",
+        "test_server_source_list_handler_is_read_only",
+        "test_no_write_route_and_no_logging_of_body"
+      ]
+    },
+    {
+      "id": "R-FDE-PORTAL",
+      "text": "Client Portal 显式发布白名单快照、SHA 绑定审批、Go-Live 双签 OTP、CR 风险分档与隔离上传",
+      "refs": [
+        {
+          "file": "v2/portal/snapshots.py",
+          "line": 1
+        },
+        {
+          "file": "v2/portal/approvals.py",
+          "line": 1
+        },
+        {
+          "file": "v2/portal/change_requests.py",
+          "line": 1
+        },
+        {
+          "file": "v2/portal/http_api.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_evidence_visibility_default_and_validation",
+        "test_go_live_business_then_risk_write_two_events"
+      ]
+    },
+    {
+      "id": "R-FDE-EVENTS",
+      "text": "FDE append-only 事件账内核、Portal 签认桥接回滚与双投影安全选源",
+      "refs": [
+        {
+          "file": "v2/fde/events.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/portal_events.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/api.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_approve_ac_approved_writes_signoff_event",
+        "test_ac_event_failure_rolls_back_new_record_and_audit"
+      ]
+    },
+    {
+      "id": "R-FDE-TEMPLATES",
+      "text": "Template Catalog 三级治理契约、不可变文件存储、CLI 与内部只读 API/UI",
+      "refs": [
+        {
+          "file": "v2/fde/template_catalog.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/template_store.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde_templates.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_save_get_list_roundtrip"
+      ]
+    },
+    {
+      "id": "R-FDE-WRITER",
+      "text": "v0.2 FDE 生产写入内核与统一 CLI：建项、D-003 准入激活、ARD 建版/锁版、Evidence 登记/作废与 GoLivePacket 组装",
+      "refs": [
+        {
+          "file": "v2/fde/writer.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_create_engagement_defaults_to_draft_l3_and_blocks_duplicate",
+        "test_activate_engagement_enforces_d003_intake_gate",
+        "test_ard_create_increments_version_and_lock_supersedes_previous",
+        "test_evidence_record_invalidate_and_packet_rules",
+        "test_unified_fde_cli_end_to_end"
+      ]
+    },
+    {
+      "id": "R-FDE-TRACE",
+      "text": "v0.2 Task↔AC↔Commit SHA↔Evidence 追溯链与内部 token 保护写接口（portal-only 404）",
+      "refs": [
+        {
+          "file": "v2/fde/trace.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/tasks.py",
+          "line": 425
+        },
+        {
+          "file": "v2/fde/api.py",
+          "line": 350
+        }
+      ],
+      "testIds": [
+        "test_task_ac_trace_and_promote_to_evidence",
+        "test_http_fde_write_routes_token_gate_and_portal_only_404"
+      ]
+    },
+    {
+      "id": "R-PORTAL-NOTIFY",
+      "text": "v0.2 Portal 客户动作向飞书推送脱敏元数据通知（fail-open，不阻断审批/CR 写入）",
+      "refs": [
+        {
+          "file": "v2/portal/notifier.py",
+          "line": 1
+        },
+        {
+          "file": "v2/portal/http_api.py",
+          "line": 850
+        }
+      ],
+      "testIds": [
+        "test_notifier_unconfigured_is_silent_noop",
+        "test_notifier_sends_sanitized_metadata_only",
+        "test_notifier_is_strictly_fail_open_on_sender_exception"
       ]
     }
   ]

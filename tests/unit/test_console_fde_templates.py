@@ -314,14 +314,16 @@ def test_detail_read_only_no_writes(auth, data_dir: Path) -> None:
 # ---------------------------------------------------------------- 源码/写接口守护
 
 def test_no_write_route_and_no_logging_of_body() -> None:
-    src = (REPO_ROOT / "v2" / "console" / "server.py").read_text(encoding="utf-8")
-    assert "_serve_fde_templates_list" in src and "_serve_fde_template_detail" in src
-    # 新路由为只读 GET：do_POST 分派里不出现 templates 写路由
-    assert 'parts[0] == "templates"' not in src
+    src = (REPO_ROOT / "v2" / "console" / "fde_routes.py").read_text(encoding="utf-8")
+    assert "serve_templates_list" in src and "serve_template_detail" in src
+    # 新路由为只读 GET：handle_fde_write 里不出现 templates 写路由
+    w_start = src.index("def handle_fde_write(")
+    w_end = src.index("def serve_engagements(", w_start)
+    assert '"templates"' not in src[w_start:w_end]
     # 新处理函数里不写日志 / 不 print
-    for marker in ("def _serve_fde_templates_list", "def _serve_fde_template_detail"):
+    for marker in ("def serve_templates_list", "def serve_template_detail"):
         start = src.index(marker)
-        nxt = src.find("\n    def ", start + 1)
+        nxt = src.find("\ndef ", start + 1)
         block = src[start:] if nxt < 0 else src[start:nxt]
         for banned in ("print(", "logging.", "write_log.append", "log_message"):
             assert banned not in block, (marker, banned)

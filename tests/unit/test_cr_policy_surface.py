@@ -96,7 +96,7 @@ def test_fde_ui_types_have_emergency_fields() -> None:
 
 
 def test_fde_ui_app_uses_client_approved_and_overdue_hint() -> None:
-    app = APP_TSX.read_text(encoding="utf-8")
+    app = "\n".join(p.read_text(encoding="utf-8") for p in sorted(APP_TSX.parent.rglob("*.tsx")))
     assert "readiness.client_approved" in app
     assert "detail.readiness.client_approved" in app
     assert "readiness.emergency_overdue" in app or "detail.readiness.emergency_overdue" in app

@@ -1,0 +1,1203 @@
+"""内部 Console 的 FDE 路由模块（v0.1.1 从 v2/console/server.py 拆出）。
+
+安全与边界口径（全部由外层 ConsoleHandler 强制前置）：
+- portal-only 监听（18087）不会进入本模块（外层直接 404）；
+- 内部 GET `/api/fde/*` 已过 `require_read_auth` 的 `X-Console-Token` 闸；
+- 内部 POST `/api/fde/*` 已过 `_check_write_token` 闸；
+- 所有写操作使用外层 `handler.app.get_write_log()` 成对记 started / ok / error，
+  绝不记录 raw token / 邮箱 / 证据或模板正文。
+"""
+
+from __future__ import annotations
+
+import importlib
+import math
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Mapping
+
+from v2.fde import api as fde_api_mod
+from v2.fde import template_catalog as template_catalog_mod
+from v2.fde import template_store as template_store_mod
+from v2.fde import trace as fde_trace_mod
+from v2.fde import writer as fde_writer_mod
+from v2.portal import admin as portal_admin_mod
+from v2.portal import change_requests as portal_cr_mod
+from v2.portal import models as portal_models_mod
+from v2.portal import snapshots as portal_snapshots_mod
+
+# 写操作流水模块按字符串加载，保持与 server.py 同一命名纪律（不触发 R2 误报）
+_WRITE_LOG_MODULE = importlib.import_module("v2.console.audit")
+
+#: TASK-114：邀请链接默认 Portal 基址（仅拼 URL 字符串，不发请求）。
+FDE_DEFAULT_PORTAL_BASE_URL = "http://127.0.0.1:18087"
+
+#: TASK-077：CR 内核错误码 → HTTP 状态（未列出按 400）。
+FDE_CR_HTTP_STATUS: dict[str, int] = {
+    "not_found": 404,
+    "corrupt": 500,
+    "forbidden": 403,
+    "self_approval_forbidden": 403,
+    "already_decided": 409,
+    "invalid_state": 409,
+    "wrong_step": 409,
+    "same_email": 409,
+    "standard_not_preauthorized": 409,
+    "invalid": 400,
+    "risk_tier_invalid": 400,
+    "decision_invalid": 400,
+}
+
+#: TASK-114：FDE 管理台内核错误码 → HTTP 状态。
+FDE_ADMIN_HTTP_STATUS: dict[str, int] = {
+    "not_found": 404,
+    "engagement_missing": 404,
+    "invalid": 400,
+    "role_invalid": 400,
+    "approval_role_invalid": 400,
+    "corrupt": 409,
+    "used": 409,
+    "revoked": 409,
+    "expired": 409,
+}
+
+#: v0.2：FDE 生产写入内核错误码 → HTTP 状态。
+FDE_WRITE_HTTP_STATUS: dict[str, int] = {
+    "invalid": 400,
+    "not_found": 404,
+    "already_exists": 409,
+    "intake_incomplete": 409,
+    "invalid_state": 409,
+    "conflict": 409,
+}
+
+#: TASK-117：Template Catalog 只读错误码 → HTTP 状态。
+FDE_TEMPLATE_HTTP_STATUS: dict[str, tuple[int, str]] = {
+    "corrupt": (409, "catalog_corrupt"),
+    "not_found": (404, "not_found"),
+    "invalid": (400, "invalid"),
+    "io_error": (500, "catalog_read_error"),
+}
+
+
+def clean_portal_base_url(raw: str) -> str | None:
+    """校验并规范化 portal_base_url：只接受 http/https、无凭据、无 query/fragment；非法返回 None。"""
+    text = str(raw or "").strip()
+    if not text or len(text) > 500 or any(ch.isspace() for ch in text):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    return text.rstrip("/")
+
+
+# ================================================================ 路由总分派
+
+
+def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]]) -> bool:
+    """分派 `GET /api/fde/**`（`parts` 以 `"fde"` 开头）；命中返回 True。"""
+    if parts == ["fde", "engagements"]:
+        serve_engagements(handler)
+        return True
+    if len(parts) == 3 and parts[:2] == ["fde", "engagements"]:
+        serve_engagement(handler, urllib.parse.unquote(parts[2]))
+        return True
+    if (
+        len(parts) == 5
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3:] == ["portal", "preview"]
+    ):
+        serve_portal_preview(handler, urllib.parse.unquote(parts[2]))
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "invites":
+        serve_invites_list(handler, urllib.parse.unquote(parts[2]))
+        return True
+    if (
+        len(parts) == 4
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "change-requests"
+    ):
+        serve_change_requests_list(handler, urllib.parse.unquote(parts[2]))
+        return True
+    if parts == ["fde", "templates"]:
+        serve_templates_list(handler, query)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "templates"]:
+        serve_template_detail(
+            handler,
+            urllib.parse.unquote(parts[2]),
+            urllib.parse.unquote(parts[3]),
+        )
+        return True
+    return False
+
+
+def handle_fde_write(
+    handler: Any,
+    method: str,
+    parts: list[str],
+    body: Mapping[str, Any],
+) -> bool:
+    """分派写 `/api/fde/**`（`parts` 以 `"fde"` 开头）；命中返回 True。"""
+    if method != "POST":
+        return False
+    # v0.2：FDE 主干写入口（新建项目 / D-003 激活 / ARD / Evidence / Packet / 任务转证据）
+    if parts == ["fde", "engagements"]:
+        serve_engagement_create(handler, body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "activate":
+        serve_engagement_activate(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "ards":
+        serve_ard_create(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "ards"
+        and parts[5] == "lock"
+    ):
+        serve_ard_lock(handler, urllib.parse.unquote(parts[2]), urllib.parse.unquote(parts[4]))
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "evidence":
+        serve_evidence_create(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "evidence"
+        and parts[5] == "invalidate"
+    ):
+        serve_evidence_invalidate(
+            handler, urllib.parse.unquote(parts[2]), urllib.parse.unquote(parts[4]), body,
+        )
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "packet":
+        serve_packet_upsert(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "tasks"
+        and parts[5] == "promote"
+    ):
+        serve_task_promote(
+            handler, urllib.parse.unquote(parts[2]), urllib.parse.unquote(parts[4]), body,
+        )
+        return True
+    if (
+        len(parts) == 5
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3:] == ["portal", "publish"]
+    ):
+        serve_portal_publish(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "change-requests"
+        and parts[5] in ("assess", "emergency-lead", "post-review")
+    ):
+        serve_cr_action(
+            handler,
+            urllib.parse.unquote(parts[2]),
+            urllib.parse.unquote(parts[4]),
+            parts[5],
+            body,
+        )
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "invites":
+        serve_invite_issue(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "invites"
+        and parts[5] == "revoke"
+    ):
+        serve_invite_revoke(
+            handler,
+            urllib.parse.unquote(parts[2]),
+            urllib.parse.unquote(parts[4]),
+            body,
+        )
+        return True
+    if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "evidence"
+        and parts[5] == "visibility"
+    ):
+        serve_evidence_visibility(
+            handler,
+            urllib.parse.unquote(parts[2]),
+            urllib.parse.unquote(parts[4]),
+            body,
+        )
+        return True
+    return False
+
+
+# ================================================================ GET 处理器
+
+
+def serve_engagements(handler: Any) -> None:
+    """`GET /api/fde/engagements` —— FDE 项目列表（只读）。"""
+    try:
+        items = fde_api_mod.list_engagements(Path(handler.app.data_dir))
+    except (OSError, ValueError) as exc:
+        handler._send_coded_error(500, "fde_read_error", str(exc))
+        return
+    handler._send_json(200, {"items": items, "count": len(items)})
+
+
+def serve_engagement(handler: Any, engagement_id: str) -> None:
+    """`GET /api/fde/engagements/{id}` —— 单项目投影（只读）。"""
+    try:
+        payload = fde_api_mod.engagement_detail(Path(handler.app.data_dir), engagement_id)
+    except KeyError:
+        handler._send_coded_error(404, "not_found", f"没有这个 Engagement：{engagement_id}")
+        return
+    except (OSError, ValueError) as exc:
+        handler._send_coded_error(500, "fde_read_error", str(exc))
+        return
+    handler._send_json(200, payload)
+
+
+def serve_portal_preview(handler: Any, engagement_id: str) -> None:
+    """`GET /api/fde/engagements/{eid}/portal/preview` —— 发布预览（只读，TASK-114）。"""
+    try:
+        result = portal_admin_mod.release_preview(Path(handler.app.data_dir), engagement_id)
+    except portal_snapshots_mod.SnapshotError as exc:
+        code = str(exc.code or "error")
+        if code in ("engagement_missing", "not_found"):
+            handler._send_coded_error(404, "not_found", "没有这个 Engagement")
+        elif code == "corrupt":
+            handler._send_coded_error(409, "snapshot_corrupt", "已封存快照或发布指针损坏")
+        else:
+            handler._send_coded_error(500, "preview_error", "发布预览失败")
+        return
+    except (ValueError, TypeError):
+        handler._send_coded_error(404, "not_found", "没有这个 Engagement")
+        return
+    except OSError:
+        handler._send_coded_error(500, "io_error", "读取失败")
+        return
+    handler._send_json(200, result)
+
+
+def serve_invites_list(handler: Any, engagement_id: str) -> None:
+    """`GET /api/fde/engagements/{eid}/invites` —— 邀请列表（只读，仅 metadata，TASK-114）。"""
+    try:
+        rows = portal_admin_mod.list_invites(Path(handler.app.data_dir), engagement_id)
+    except portal_snapshots_mod.SnapshotError:
+        handler._send_coded_error(404, "not_found", "没有这个 Engagement")
+        return
+    except (ValueError, TypeError):
+        handler._send_coded_error(404, "not_found", "没有这个 Engagement")
+        return
+    except OSError:
+        handler._send_coded_error(500, "io_error", "读取失败")
+        return
+    handler._send_json(200, {"engagement_id": engagement_id, "invites": rows})
+
+
+def serve_change_requests_list(handler: Any, engagement_id: str) -> None:
+    """`GET /api/fde/engagements/{eid}/change-requests` —— CR 列表（只读，TASK-115）。"""
+    try:
+        rows = portal_admin_mod.list_change_requests(Path(handler.app.data_dir), engagement_id)
+    except portal_snapshots_mod.SnapshotError:
+        handler._send_coded_error(404, "not_found", "没有这个 Engagement")
+        return
+    except portal_cr_mod.ChangeRequestError as exc:
+        code = str(exc.code or "error")
+        if code in ("invalid", "not_found"):
+            handler._send_coded_error(404, "not_found", "没有这个 Engagement")
+        elif code == "corrupt":
+            handler._send_coded_error(500, "cr_corrupt", "读取 CR 失败")
+        else:
+            handler._send_coded_error(500, "cr_read_error", "读取 CR 失败")
+        return
+    except (ValueError, TypeError):
+        handler._send_coded_error(404, "not_found", "没有这个 Engagement")
+        return
+    except OSError:
+        handler._send_coded_error(500, "io_error", "读取失败")
+        return
+    handler._send_json(200, {"engagement_id": engagement_id, "change_requests": rows})
+
+
+def _send_template_error(handler: Any, code: str) -> None:
+    status, err_code = FDE_TEMPLATE_HTTP_STATUS.get(str(code), (500, "catalog_read_error"))
+    messages = {
+        "catalog_corrupt": "模板目录文件损坏，拒绝读取",
+        "not_found": "没有这个模板版本",
+        "invalid": "模板参数不合法",
+        "catalog_read_error": "读取模板目录失败",
+    }
+    handler._send_coded_error(status, err_code, messages[err_code])
+
+
+def serve_templates_list(handler: Any, query: Mapping[str, list[str]]) -> None:
+    """`GET /api/fde/templates` —— 模板目录列表（只读，TASK-117）。"""
+    def _first(name: str) -> str:
+        values = query.get(name) or []
+        raw = values[0] if values else ""
+        return raw.strip() if isinstance(raw, str) else ""
+
+    level = _first("level")
+    owner = _first("owner")
+    customer = _first("customer")
+    eligible_raw = _first("eligible_only").lower()
+    if eligible_raw in ("", "0", "false", "no", "off"):
+        eligible_only = False
+    elif eligible_raw in ("1", "true", "yes", "on"):
+        eligible_only = True
+    else:
+        handler._send_coded_error(400, "invalid", "eligible_only 必须是 1/true 或 0/false")
+        return
+    try:
+        items = template_store_mod.list_templates(
+            Path(handler.app.data_dir),
+            level=level,
+            owner=owner,
+            customer=customer,
+            eligible_only=eligible_only,
+        )
+    except template_store_mod.TemplateStoreError as exc:
+        _send_template_error(handler, exc.code)
+        return
+    except OSError:
+        _send_template_error(handler, "io_error")
+        return
+    handler._send_json(200, {"items": items, "count": len(items)})
+
+
+def serve_template_detail(handler: Any, template_id: str, version: str) -> None:
+    """`GET /api/fde/templates/{template_id}/{version}` —— 单模板版本详情（只读，TASK-117）。"""
+    try:
+        payload = template_store_mod.get_template(
+            Path(handler.app.data_dir), template_id, version,
+        )
+    except template_store_mod.TemplateStoreError as exc:
+        _send_template_error(handler, exc.code)
+        return
+    except OSError:
+        _send_template_error(handler, "io_error")
+        return
+    try:
+        report = template_catalog_mod.evaluate_template(payload)
+    except template_catalog_mod.TemplateCatalogError:
+        _send_template_error(handler, "corrupt")
+        return
+    handler._send_json(200, {"template": payload, "report": report})
+
+
+# ================================================================ POST 处理器
+
+
+def serve_portal_publish(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{id}/portal/publish` —— FDE 显式发布客户 Portal 版本（TASK-071）。"""
+    raw_by = body.get("published_by") if isinstance(body, Mapping) else None
+    published_by = (raw_by.strip() if isinstance(raw_by, str) else "")[:200] or "fde"
+    action = "fde.portal.publish"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        snap = portal_snapshots_mod.publish_release(
+            Path(handler.app.data_dir), engagement_id, published_by=published_by, now=None,
+        )
+    except portal_snapshots_mod.SnapshotError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+        if exc.code in ("engagement_missing", "not_found"):
+            handler._send_coded_error(404, "not_found", f"没有这个 Engagement：{engagement_id}")
+        elif exc.code == "corrupt":
+            handler._send_coded_error(409, "snapshot_corrupt", "已封存快照文件损坏，拒绝覆盖")
+        elif exc.code == "emergency_post_review_overdue":
+            handler._send_coded_error(409, "emergency_post_review_overdue", str(exc))
+        else:
+            handler._send_coded_error(500, f"publish_{exc.code}", str(exc))
+        return
+    except ValueError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+        handler._send_coded_error(404, "not_found", f"没有这个 Engagement：{engagement_id}")
+        return
+    except OSError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
+        handler._send_coded_error(500, "io_error", str(exc))
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id, "snapshot_sha256": snap.sha256},
+    )
+    handler._send_json(200, {"ok": True, "snapshot_sha256": snap.sha256, "captured_at": snap.captured_at})
+
+
+def serve_cr_action(
+    handler: Any,
+    engagement_id: str,
+    cr_id: str,
+    verb: str,
+    body: Mapping[str, Any],
+) -> None:
+    """TASK-077/088：CR 内部评估 / 紧急 Lead 首签 / 紧急复盘登记（actor_role 由路由固定）。"""
+    is_assess = verb == "assess"
+    is_post_review = verb == "post-review"
+    action = (
+        "fde.cr.assess"
+        if is_assess
+        else "fde.cr.post_review" if is_post_review else "fde.cr.emergency_lead"
+    )
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120], "cr_id": cr_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    if is_assess:
+        keys = ("actor_email", "risk_tier", "impact_analysis", "catalog_ref", "catalog_version")
+    elif is_post_review:
+        keys = ("actor_email", "summary")
+    else:
+        keys = ("actor_email", "decision", "comment")
+    try:
+        values: dict[str, str] = {}
+        for key in keys:
+            raw = body.get(key) if isinstance(body, Mapping) else None
+            if raw is None:
+                values[key] = ""
+            elif isinstance(raw, str):
+                values[key] = raw
+            else:
+                raise portal_cr_mod.ChangeRequestError("invalid", f"{key} 必须是字符串")
+        default_email = "fde-lead@local" if verb == "emergency-lead" else "fde@local"
+        actor_email = values["actor_email"].strip() or default_email
+        if is_assess:
+            cr = portal_cr_mod.assess_change_request(
+                Path(handler.app.data_dir),
+                engagement_id=engagement_id,
+                cr_id=cr_id,
+                actor_email=actor_email,
+                actor_role="fde",
+                risk_tier=values["risk_tier"],
+                impact_analysis=values["impact_analysis"],
+                catalog_ref=values["catalog_ref"],
+                catalog_version=values["catalog_version"],
+                now=None,
+            )
+        elif is_post_review:
+            raw_refs = body.get("evidence_refs") if isinstance(body, Mapping) else None
+            if raw_refs is None:
+                evidence_refs: Any = []
+            elif isinstance(raw_refs, str):
+                evidence_refs = [raw_refs]
+            elif isinstance(raw_refs, list) and all(isinstance(x, str) for x in raw_refs):
+                evidence_refs = raw_refs
+            else:
+                raise portal_cr_mod.ChangeRequestError(
+                    "invalid", "evidence_refs 必须是字符串列表或单个字符串",
+                )
+            cr = portal_cr_mod.record_post_review(
+                Path(handler.app.data_dir),
+                engagement_id=engagement_id,
+                cr_id=cr_id,
+                actor_email=actor_email,
+                actor_role="fde",
+                summary=values["summary"],
+                evidence_refs=evidence_refs,
+                now=None,
+            )
+        else:
+            cr = portal_cr_mod.decide_change_request(
+                Path(handler.app.data_dir),
+                engagement_id=engagement_id,
+                cr_id=cr_id,
+                actor_email=actor_email,
+                actor_role="fde_lead",
+                approval_role="",
+                decision=values["decision"] or "approved",
+                comment=values["comment"],
+                now=None,
+            )
+    except portal_cr_mod.ChangeRequestError as exc:
+        code = str(exc.code or "invalid")
+        handler._finish_write_log(write_log, entry_id, action, started, "error", code)
+        handler._send_coded_error(FDE_CR_HTTP_STATUS.get(code, 400), code, str(exc))
+        return
+    except OSError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+        handler._send_coded_error(500, "io_error", str(exc))
+        return
+    except Exception as exc:  # noqa: BLE001 - 先闭环流水，再交外层兜底回 500 JSON
+        handler._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+        raise
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={
+            "engagement_id": cr.engagement_id,
+            "cr_id": cr.cr_id,
+            "status": cr.status,
+            "risk_tier": cr.risk_tier,
+        },
+    )
+    handler._send_json(200, {"change_request": cr.as_dict()})
+
+
+def serve_invite_issue(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/invites` —— 签发客户邀请（TASK-114）。"""
+    action = "fde.invite.issue"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+
+    def fail(status: int, code: str, message: str) -> None:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", code)
+        handler._send_coded_error(status, code, message)
+
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    email_raw = data.get("email")
+    name_raw = data.get("name")
+    role_raw = data.get("role")
+    approval_raw = data.get("approval_role", "")
+    if approval_raw is None:
+        approval_raw = ""
+    ttl_raw = data.get("ttl_hours", 24)
+    if ttl_raw is None:
+        ttl_raw = 24
+    created_by_raw = data.get("created_by", "fde@local")
+    if created_by_raw is None:
+        created_by_raw = "fde@local"
+    base_raw = data.get("portal_base_url", FDE_DEFAULT_PORTAL_BASE_URL)
+    if base_raw is None:
+        base_raw = FDE_DEFAULT_PORTAL_BASE_URL
+
+    if not isinstance(email_raw, str) or not email_raw.strip() or len(email_raw) > 320:
+        fail(400, "invalid", "email 必填且必须是字符串")
+        return
+    if not isinstance(name_raw, str) or not name_raw.strip() or len(name_raw) > 200:
+        fail(400, "invalid", "name 必填且必须是字符串")
+        return
+    if not isinstance(role_raw, str) or role_raw not in ("client_reviewer", "client_approver"):
+        fail(400, "role_invalid", "role 必须是 client_reviewer 或 client_approver")
+        return
+    if not isinstance(approval_raw, str) or len(approval_raw) > 40:
+        fail(400, "invalid", "approval_role 必须是字符串")
+        return
+    if isinstance(ttl_raw, bool) or not isinstance(ttl_raw, (int, float)):
+        fail(400, "invalid", "ttl_hours 必须是数值")
+        return
+    ttl = float(ttl_raw)
+    if not math.isfinite(ttl) or ttl <= 0:
+        fail(400, "invalid", "ttl_hours 必须大于 0")
+        return
+    if not isinstance(created_by_raw, str) or len(created_by_raw) > 200:
+        fail(400, "invalid", "created_by 必须是字符串")
+        return
+    if not isinstance(base_raw, str):
+        fail(400, "invalid", "portal_base_url 必须是字符串")
+        return
+    base_url = clean_portal_base_url(base_raw)
+    if base_url is None:
+        fail(400, "invalid", "portal_base_url 必须是 http/https 地址且不含凭据/query")
+        return
+    created_by = created_by_raw.strip() or "fde@local"
+
+    try:
+        issued = portal_admin_mod.issue_client_invite(
+            Path(handler.app.data_dir),
+            engagement_id=engagement_id,
+            email=email_raw.strip(),
+            name=name_raw.strip(),
+            role=role_raw,
+            created_by=created_by,
+            approval_role=approval_raw.strip(),
+            ttl_hours=ttl,
+        )
+    except portal_models_mod.PortalError as exc:
+        code = str(exc.code or "invalid")
+        status = FDE_ADMIN_HTTP_STATUS.get(code, 400)
+        message = str(exc) if status < 500 else "签发失败"
+        fail(status, code, message)
+        return
+    except OSError:
+        fail(500, "io_error", "写入失败")
+        return
+    except Exception as exc:  # noqa: BLE001
+        handler._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+        raise
+    meta = portal_admin_mod.invite_meta(issued.invite)
+    invite_url = f"{base_url}/portal/?{urllib.parse.urlencode({'token': issued.token})}"
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={
+            "engagement_id": engagement_id[:120],
+            "invite_id": str(meta.get("invite_id") or ""),
+            "role": str(meta.get("role") or ""),
+        },
+    )
+    handler._send_json(200, {**meta, "invite_url": invite_url})
+
+
+def serve_invite_revoke(
+    handler: Any,
+    engagement_id: str,
+    invite_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/invites/{invite_id}/revoke` —— 撤销邀请（TASK-114）。"""
+    action = "fde.invite.revoke"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120], "invite_id": invite_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+
+    def fail(status: int, code: str, message: str) -> None:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", code)
+        handler._send_coded_error(status, code, message)
+
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_raw = data.get("actor_email", "fde@local")
+    if actor_raw is None:
+        actor_raw = "fde@local"
+    reason_raw = data.get("reason", "")
+    if reason_raw is None:
+        reason_raw = ""
+    if not isinstance(actor_raw, str) or len(actor_raw) > 200:
+        fail(400, "invalid", "actor_email 必须是字符串")
+        return
+    if not isinstance(reason_raw, str) or len(reason_raw) > 500:
+        fail(400, "invalid", "reason 必须是字符串")
+        return
+    actor_email = actor_raw.strip() or "fde@local"
+    try:
+        rows = portal_admin_mod.list_invites(Path(handler.app.data_dir), engagement_id)
+    except (portal_snapshots_mod.SnapshotError, ValueError, TypeError):
+        fail(404, "not_found", "没有这个 Engagement")
+        return
+    except OSError:
+        fail(500, "io_error", "读取失败")
+        return
+    if not any(str(row.get("invite_id") or "") == invite_id for row in rows):
+        fail(404, "not_found", "没有这个邀请")
+        return
+    try:
+        invite = portal_admin_mod.revoke_client_invite(
+            Path(handler.app.data_dir),
+            invite_id,
+            actor_email=actor_email,
+            reason=reason_raw.strip(),
+        )
+    except portal_models_mod.PortalError as exc:
+        code = str(exc.code or "invalid")
+        status = FDE_ADMIN_HTTP_STATUS.get(code, 400)
+        message = str(exc) if status < 500 else "撤销失败"
+        fail(status, code, message)
+        return
+    except OSError:
+        fail(500, "io_error", "写入失败")
+        return
+    except Exception as exc:  # noqa: BLE001
+        handler._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+        raise
+    meta = portal_admin_mod.invite_meta(invite)
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={
+            "engagement_id": engagement_id[:120],
+            "invite_id": str(meta.get("invite_id") or ""),
+            "revoked": bool(meta.get("revoked_at")),
+        },
+    )
+    handler._send_json(200, meta)
+
+
+def serve_evidence_visibility(
+    handler: Any,
+    engagement_id: str,
+    evidence_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/evidence/{evidence_id}/visibility`（TASK-114）。"""
+    action = "fde.evidence.visibility"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120], "evidence_id": evidence_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+
+    def fail(status: int, code: str, message: str) -> None:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", code)
+        handler._send_coded_error(status, code, message)
+
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    visibility = data.get("visibility")
+    actor_raw = data.get("actor_email", "fde@local")
+    if actor_raw is None:
+        actor_raw = "fde@local"
+    if not isinstance(visibility, str) or visibility not in ("client", "internal"):
+        fail(400, "invalid", "visibility 必须是 client 或 internal")
+        return
+    if (
+        not evidence_id.strip()
+        or len(evidence_id) > 200
+        or any(bad in evidence_id for bad in ("/", "\\", ".."))
+    ):
+        fail(400, "invalid", "evidence_id 非法")
+        return
+    if not isinstance(actor_raw, str) or len(actor_raw) > 200:
+        fail(400, "invalid", "actor_email 必须是字符串")
+        return
+    actor_email = actor_raw.strip() or "fde@local"
+    try:
+        detail = fde_api_mod.engagement_detail(Path(handler.app.data_dir), engagement_id)
+    except (KeyError, ValueError, TypeError):
+        fail(404, "not_found", "没有这个 Engagement")
+        return
+    except OSError:
+        fail(500, "io_error", "读取失败")
+        return
+    known_ids = {str(row.get("evidence_id") or "") for row in (detail.get("evidence") or [])}
+    if evidence_id not in known_ids:
+        fail(404, "not_found", "没有这个证据")
+        return
+    try:
+        evidence = portal_admin_mod.set_evidence_visibility(
+            Path(handler.app.data_dir),
+            engagement_id=engagement_id,
+            evidence_id=evidence_id,
+            visibility=visibility,
+            actor_email=actor_email,
+        )
+    except ValueError:
+        fail(400, "invalid", "可见性修改失败：参数非法或证据不存在")
+        return
+    except OSError:
+        fail(500, "io_error", "写入失败")
+        return
+    except Exception as exc:  # noqa: BLE001
+        handler._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+        raise
+    payload = evidence.as_dict()
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={
+            "engagement_id": engagement_id[:120],
+            "evidence_id": evidence_id[:120],
+            "visibility": payload.get("visibility", ""),
+        },
+    )
+    handler._send_json(200, {"evidence": payload})
+
+
+# ================================================================ v0.2 FDE 领域写处理器
+
+
+def _write_fde_error(handler: Any, exc: fde_writer_mod.FdeWriteError) -> None:
+    status = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+    handler._send_coded_error(status, exc.code, str(exc))
+
+
+def serve_engagement_create(handler: Any, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements` —— 新建 Draft 态 Engagement（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.engagement.create"
+    write_log = handler.app.get_write_log()
+    eid_raw = str(data.get("engagement_id") or "")[:120]
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": eid_raw},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        res = fde_writer_mod.create_engagement(
+            Path(handler.app.data_dir),
+            tenant_id=data.get("tenant_id", ""),
+            engagement_id=data.get("engagement_id", ""),
+            customer=data.get("customer", ""),
+            title=data.get("title", ""),
+            data_level=data.get("data_level", "L3"),
+            nda_ref=data.get("nda_ref", ""),
+            sow_ref=data.get("sow_ref", ""),
+            client_dri=data.get("client_dri", ""),
+            compliance_path=data.get("compliance_path", ""),
+        )
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": res["engagement"]["engagement_id"], "data_level": res["engagement"]["data_level"]},
+    )
+    handler._send_json(201, res)
+
+
+def serve_engagement_activate(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/activate` —— D-003 准入校验并激活（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.engagement.activate"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        res = fde_writer_mod.activate_engagement(
+            Path(handler.app.data_dir),
+            engagement_id,
+            nda_ref=data.get("nda_ref", ""),
+            sow_ref=data.get("sow_ref", ""),
+            client_dri=data.get("client_dri", ""),
+            compliance_path=data.get("compliance_path", ""),
+            actor=data.get("actor", "fde@local"),
+        )
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "stage": res["engagement"]["stage"]},
+    )
+    handler._send_json(200, res)
+
+
+def serve_ard_create(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/ards` —— 创建下一个版本 draft ARD（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.ard.create"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        ard = fde_writer_mod.create_ard(
+            Path(handler.app.data_dir),
+            engagement_id,
+            problem=data.get("problem", ""),
+            scope=data.get("scope", ""),
+            non_goals=data.get("non_goals") or [],
+            acceptance=data.get("acceptance") or [],
+            assumptions=data.get("assumptions") or [],
+        )
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "version": ard.version, "status": ard.status},
+    )
+    handler._send_json(201, {"ard": ard.as_dict()})
+
+
+def serve_ard_lock(handler: Any, engagement_id: str, version_raw: str) -> None:
+    """`POST /api/fde/engagements/{eid}/ards/{version}/lock` —— 锁定 ARD（v0.2）。"""
+    action = "fde.ard.lock"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120], "version": version_raw[:40]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        version: int | None = None if version_raw == "latest" else int(version_raw)
+    except ValueError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "invalid")
+        handler._send_coded_error(400, "invalid", "version 必须是整数或 latest")
+        return
+    try:
+        ard = fde_writer_mod.lock_ard(Path(handler.app.data_dir), engagement_id, version=version)
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "version": ard.version, "status": ard.status},
+    )
+    handler._send_json(200, {"ard": ard.as_dict()})
+
+
+def serve_evidence_create(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/evidence` —— 登记内部 Evidence（默认 internal，v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.evidence.create"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        ev = fde_writer_mod.record_evidence(
+            Path(handler.app.data_dir),
+            engagement_id,
+            evidence_id=data.get("evidence_id", ""),
+            ac_ids=data.get("ac_ids") or [],
+            kind=data.get("kind", ""),
+            ref=data.get("ref", ""),
+            sha256=data.get("sha256", ""),
+            visibility="internal",  # 强制默认 internal，需在管理页显式切 client + release publish
+        )
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "evidence_id": ev.evidence_id},
+    )
+    handler._send_json(201, {"evidence": ev.as_dict()})
+
+
+def serve_evidence_invalidate(
+    handler: Any,
+    engagement_id: str,
+    evidence_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/evidence/{evidence_id}/invalidate`（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.evidence.invalidate"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120], "evidence_id": evidence_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        ev = fde_writer_mod.invalidate_evidence(
+            Path(handler.app.data_dir),
+            engagement_id,
+            evidence_id,
+            invalidated_by=data.get("invalidated_by", "fde@local"),
+        )
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "evidence_id": ev.evidence_id},
+    )
+    handler._send_json(200, {"evidence": ev.as_dict()})
+
+
+def serve_packet_upsert(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/packet` —— 组装 GoLivePacket（draft/ready，v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.packet.upsert"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        pkt = fde_writer_mod.upsert_packet(
+            Path(handler.app.data_dir),
+            engagement_id,
+            evidence_ids=data.get("evidence_ids") or [],
+            status=data.get("status", "ready"),
+        )
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "status": pkt.status, "count": len(pkt.evidence_ids)},
+    )
+    handler._send_json(200, {"packet": pkt.as_dict()})
+
+
+def serve_task_promote(
+    handler: Any,
+    engagement_id: str,
+    task_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/tasks/{task_id}/promote` —— 将已完成任务转为内部证据（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    action = "fde.task.promote"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120], "task_id": task_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        ev = fde_trace_mod.promote_task_to_evidence(
+            Path(handler.app.data_dir),
+            engagement_id,
+            task_id,
+            ac_ids=data.get("ac_ids"),
+            kind=data.get("kind", "task_delivery"),
+            evidence_id=data.get("evidence_id", ""),
+        )
+    except fde_writer_mod.FdeWriteError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        _write_fde_error(handler, exc)
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "task_id": task_id[:120], "evidence_id": ev.evidence_id},
+    )
+    handler._send_json(201, {"evidence": ev.as_dict()})
+
+
+__all__ = [
+    "FDE_DEFAULT_PORTAL_BASE_URL",
+    "FDE_CR_HTTP_STATUS",
+    "FDE_ADMIN_HTTP_STATUS",
+    "FDE_WRITE_HTTP_STATUS",
+    "FDE_TEMPLATE_HTTP_STATUS",
+    "clean_portal_base_url",
+    "handle_fde_get",
+    "handle_fde_write",
+]
