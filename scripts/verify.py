@@ -152,7 +152,49 @@ R2_ALLOWED: dict[str, dict[str, str]] = {
     "v2/console/orca.py": {"idempotency_key": "本地 Orca 任务事件去重，非 run 级幂等"},
     "v2/console/server.py": {"audit_id": "本地写操作审计", "idempotency_key": "任务/事件本地去重", "list_audit": "审计列表只读", "token_budget": "记忆摘要预算"},
     "v2/console/tasks.py": {"idempotency_key": "任务账事件去重，非 run 级幂等"},
+    "v2/fde/template_store.py": {
+        "idempotent": "Template Catalog 不可变版本同内容保存返回标志，非 M1 run 级幂等",
+    },
     "v2/memory/store.py": {"_audit": "记忆审计", "list_audit": "记忆审计只读", "token_budget": "记忆摘要预算"},
+    "v2/portal/__init__.py": {
+        "append_audit": "Client Portal 客户业务审计导出（D-065），非 M1 run 审计链",
+        "read_audit": "Client Portal 客户业务审计只读导出",
+    },
+    "v2/portal/admin.py": {
+        "append_audit": "Client Portal 管理员操作业务审计（D-065），非 M1 run 审计链",
+    },
+    "v2/portal/approvals.py": {
+        "_audit": "Client Portal 客户审批业务审计封装（D-065），非 M1 run 审计链",
+        "append_audit": "Client Portal 客户审批业务审计写入（D-065），非 M1 run 审计链",
+    },
+    "v2/portal/auth.py": {
+        "append_audit": "Client Portal 认证与会话业务审计写入（D-065），非 M1 run 审计链",
+        "append_audit_line": "Client Portal 业务审计 JSONL 追加（D-065），非 M1 run 审计链",
+        "audit_process_lock": "Client Portal 业务审计跨进程锁，非 M1 run 审计链",
+        "audit_request_context": "Client Portal 业务审计请求脱敏上下文，非 M1 run 审计链",
+        "flush_pending_audits": "Client Portal 业务审计 outbox 补写，非 M1 run 审计链",
+        "read_audit": "Client Portal 业务审计只读，非 M1 run 审计链",
+        "read_audit_lines": "Client Portal 业务审计行只读，非 M1 run 审计链",
+    },
+    "v2/portal/change_requests.py": {
+        "_audit": "Client Portal 变更单业务审计封装（D-065），非 M1 run 审计链",
+        "append_audit": "Client Portal 变更单业务审计写入（D-065），非 M1 run 审计链",
+    },
+    "v2/portal/otp.py": {
+        "append_audit": "Client Portal OTP 业务审计写入（D-065），非 M1 run 审计链",
+    },
+    "v2/portal/store.py": {
+        "append_audit_line": "Client Portal 业务审计存储追加（D-065），非 M1 run 审计链",
+        "audit_lock_path": "Client Portal 业务审计锁路径，非 M1 run 审计链",
+        "audit_outbox_dir": "Client Portal 业务审计 outbox 目录，非 M1 run 审计链",
+        "audit_path": "Client Portal 业务审计文件路径，非 M1 run 审计链",
+        "audit_process_lock": "Client Portal 业务审计跨进程锁，非 M1 run 审计链",
+        "read_audit_lines": "Client Portal 业务审计只读，非 M1 run 审计链",
+    },
+    "v2/portal/uploads.py": {
+        "_audit": "Client Portal 上传隔离业务审计封装（D-065），非 M1 run 审计链",
+        "append_audit": "Client Portal 上传隔离业务审计写入（D-065），非 M1 run 审计链",
+    },
     "v2/touch/gateway.py": {"run_budget": "预算透传给 M1"},
 }
 
@@ -163,6 +205,7 @@ R6_ALLOWED: dict[str, str] = {
     "v2/console/server.py": "git 子进程，不是 Agent 判定",
     "v2/console/worktrees.py": "git worktree 子进程，不是 Agent 判定",
     "v2/console/orca.py": "本地 Orca CLI/git 子进程，不是 Agent turn_end 判定",
+    "v2/portal/scanner.py": "ClamAV CLI 病毒扫描子进程（退出码 0/1 判定），不是 Agent turn_end 判定",
 }
 
 

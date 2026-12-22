@@ -172,7 +172,7 @@ def request_otp(
     except (ValueError, TypeError) as exc:
         raise OtpError("invalid", f"engagement 不存在：{engagement_id}") from exc
 
-    with store.LOCK:  # RLock：request_go_live_otp 已持锁时可重入
+    with store.portal_process_lock(data_dir):  # 可重入：request_go_live_otp 已持锁时可重入
         previous = _email_challenges(data_dir, engagement_id, clean_email)
         _check_rate(previous, ts)   # 被拒 → 不写 challenge、不写审计
 
@@ -235,7 +235,7 @@ def verify_otp(
     """
     ts = _now(now)
     sha, clean_step = _check_binding(snapshot_sha256, step)
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         found = _find_challenge(data_dir, str(challenge_id or ""))
         if found is None:
             raise OtpError("not_found", "验证码不存在")
@@ -307,7 +307,7 @@ def invalidate_otp_challenge(
         folder = otp_dir(data_dir, engagement_id)
     except (ValueError, TypeError):
         return False
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         path = folder / f"{challenge_id}.json"
         rec = store._read_json(path)
         if rec is None:

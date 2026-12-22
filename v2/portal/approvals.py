@@ -210,7 +210,7 @@ def approve_ac(
     ts = _now(now)
     email = _check_actor(actor_email, actor_role)
     _check_decision(decision)
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         # TASK-071：先校验版本（缺失 / 过期先报 snapshot_stale），再按该已发布版本校验 ac_id
         snap = _require_current(data_dir, engagement_id, snapshot_sha256)
         if ac_id not in ac_ids_of(snap.payload):
@@ -278,7 +278,7 @@ def request_go_live_otp(
     if step not in GO_LIVE_STEPS:
         raise OtpError("invalid", f"step 必须是 {GO_LIVE_STEPS} 之一")
     clean_email = str(email or "").strip().lower()
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         sha = _check_current(data_dir, engagement_id, snapshot_sha256).sha256
         _check_go_live_turn(_go_live_records(data_dir, engagement_id, sha), step, clean_email)
         return request_otp(data_dir, engagement_id=engagement_id, email=email,
@@ -325,7 +325,7 @@ def approve_go_live(
     if decision == "rejected" and not str(comment or "").strip():
         raise ApprovalError("comment_required", "拒绝必须填写原因")
 
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         _require_current(data_dir, engagement_id, snapshot_sha256)
         records = _go_live_records(data_dir, engagement_id, snapshot_sha256)
         _check_go_live_turn(records, approval_role, email)

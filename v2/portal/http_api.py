@@ -654,7 +654,7 @@ def _route_session(handler: Any, query: Mapping[str, list[str]]) -> None:
     - 无效会话 ⇒ _authenticate 抛 401，不创建会话、不写任何 token；跨 Engagement ⇒ 403 且不轮换。
     """
     data_dir = _data_dir(handler)
-    with portal_store.LOCK:
+    with portal_store.portal_process_lock(data_dir):
         session = _authenticate(handler)
         _check_engagement(session, _query_engagement(query))
         new_csrf = portal_auth._new_token()          # secrets.token_urlsafe(32)
@@ -827,7 +827,7 @@ def _route_redeem(handler: Any, body: Mapping[str, Any]) -> None:
 
 def _route_logout(handler: Any, data_dir: Path, session: Session) -> None:
     """撤销当前会话（auth.py 无 revoke_session，这里在 store 锁内标 revoked_at）+ 审计 + 清 Cookie。"""
-    with portal_store.LOCK:
+    with portal_store.portal_process_lock(data_dir):
         if not session.revoked_at:
             session.revoked_at = portal_auth._iso(portal_auth._now(None))
             portal_store.save_session(data_dir, session)

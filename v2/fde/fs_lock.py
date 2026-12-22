@@ -1,0 +1,128 @@
+"""共享标准库跨进程文件锁与原子 JSON 写原语（v0.1.1）。
+
+设计目标：
+- 纯标准库实现（Windows ``msvcrt.locking`` / POSIX ``fcntl.flock``），零第三方依赖；
+- 同线程可重入（按规范化锁文件路径计深度），避免同一调用链内重复加锁自锁；
+- 原子写 JSON：同目录 UUID 唯一临时文件 + flush + ``os.fsync`` + ``os.replace``，
+  避免固定 ``.tmp`` 名称并发踩踏或读到半截 JSON；失败自动清理临时文件。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import threading
+import uuid
+from pathlib import Path
+from typing import Any, Iterator
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+#: 进程内互斥表，保护 _HELD_LOCKS 与同进程多线程互斥
+_PROCESS_MUTEX = threading.RLock()
+#: lock_key -> [重入深度, fd, owner_thread_id]
+_HELD_LOCKS: dict[str, list[int]] = {}
+#: 每条 lock_key 独立的进程内 RLock（避免不同 data_dir 互相阻塞）
+_KEY_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _key_rlock(key: str) -> threading.RLock:
+    with _PROCESS_MUTEX:
+        lock = _KEY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _KEY_LOCKS[key] = lock
+        return lock
+
+
+def _os_lock(fd: int) -> None:
+    """阻塞获取 fd 第 0 字节的排它锁（Windows LK_LOCK 约 10s 超时重试）。"""
+    if os.name == "nt":
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                return
+            except OSError:
+                continue
+    fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+def _os_unlock(fd: int) -> None:
+    if os.name == "nt":
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def process_file_lock(lock_path: Path) -> Iterator[None]:
+    """跨进程可重入排它文件锁。
+
+    锁顺序：先拿该路径对应的进程内 ``RLock``，再拿 OS 级文件锁；
+    同一线程对同一 ``lock_path`` 嵌套进入只增加重入深度，退出归零后解锁并关闭 fd。
+    """
+    path = Path(lock_path)
+    key = os.path.normcase(os.path.abspath(path))
+    rlock = _key_rlock(key)
+    tid = threading.get_ident()
+    with rlock:
+        with _PROCESS_MUTEX:
+            held = _HELD_LOCKS.get(key)
+        if held is not None and held[2] == tid:
+            held[0] += 1
+            try:
+                yield
+            finally:
+                held[0] -= 1
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            _os_lock(fd)
+            with _PROCESS_MUTEX:
+                _HELD_LOCKS[key] = [1, fd, tid]
+            try:
+                yield
+            finally:
+                with _PROCESS_MUTEX:
+                    _HELD_LOCKS.pop(key, None)
+                _os_unlock(fd)
+        finally:
+            os.close(fd)
+
+
+def atomic_write_json(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    sort_keys: bool = False,
+    ensure_ascii: bool = False,
+    indent: int = 2,
+    trailing_newline: bool = False,
+) -> None:
+    """原子写 JSON（UUID 临时文件 + fsync + os.replace）。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=ensure_ascii, indent=indent, sort_keys=sort_keys)
+    if trailing_newline:
+        text += "\n"
+    raw = text.encode("utf-8")
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+__all__ = ["process_file_lock", "atomic_write_json"]

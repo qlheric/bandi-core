@@ -292,7 +292,7 @@ def submit_change_request(
             acs.append(ac_s)
     _require_engagement(data_dir, eid)   # TASK-085：孤儿 Engagement → not_found，锁前拒绝不落盘
 
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         cr_id = _new_cr_id()
         while _path(data_dir, eid, cr_id).exists():   # 极小概率碰撞：重抽
             cr_id = _new_cr_id()
@@ -340,7 +340,7 @@ def assess_change_request(
     if not impact:
         raise ChangeRequestError("invalid", "impact_analysis 不能为空")
 
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         cr = load_change_request(data_dir, engagement_id, cr_id)
         if cr.status != "requested":
             raise ChangeRequestError("invalid_state", f"仅 requested 可评估，当前 {cr.status}")
@@ -438,7 +438,7 @@ def decide_change_request(
     email = _clean_email(actor_email)
     approval_role = str(approval_role or "").strip()
 
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         cr = load_change_request(data_dir, engagement_id, cr_id)
         if cr.status in TERMINAL_STATUSES:
             raise ChangeRequestError("already_decided", f"CR 已是终态：{cr.status}")
@@ -535,7 +535,7 @@ def record_post_review(
     if not refs:
         raise ChangeRequestError("invalid", "evidence_refs 至少需要一条非空引用")
 
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         cr = load_change_request(data_dir, engagement_id, cr_id)
         if cr.risk_tier != "emergency" or cr.status != "approved" or not cr.post_review_due_at:
             raise ChangeRequestError(

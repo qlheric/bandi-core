@@ -343,7 +343,7 @@ def publish_release(
     - 同 sha 快照已存在且合法 → 复用原 captured_at；已存在但损坏 → corrupt，不覆盖、不写指针；
     - 指针已指向同 sha → 保留旧 published_at / published_by，不刷新；新 sha 才更新指针。
     """
-    with store.LOCK:
+    with store.portal_process_lock(data_dir):
         payload = build_snapshot_payload(data_dir, engagement_id)
         # TASK-087：紧急变更复盘逾期闸——有逾期未复盘者拒绝发布（不写快照/不更新指针）
         from . import change_requests as portal_change_requests   # 函数内 import 避免循环依赖

@@ -34,8 +34,9 @@ def _types() -> str:
 
 
 def _app() -> str:
-    """去掉注释后的 App.tsx；JSX 注释 {/* */} 由上面的块注释规则一并去掉。"""
-    return _strip_comments(APP_TSX.read_text(encoding="utf-8"))
+    """去掉注释后的 FDE UI TSX 全量源码（含 App.tsx、components/、views/）。"""
+    files = sorted(UI_SRC.rglob("*.tsx"))
+    return "\n".join(_strip_comments(p.read_text(encoding="utf-8")) for p in files)
 
 
 # ================================================================ A. types.ts

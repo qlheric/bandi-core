@@ -30,6 +30,8 @@ if os.name == "nt":  # 跨进程锁：标准库实现（Windows msvcrt / 其它�
 else:
     import fcntl
 
+from v2.fde.fs_lock import atomic_write_json, process_file_lock
+
 from .models import Invite, Session
 
 # 模块级可重入锁：所有“读-改-写”与审计追加都在它下面完成
@@ -62,6 +64,18 @@ def audit_outbox_dir(data_dir: Path) -> Path:
 def audit_lock_path(data_dir: Path) -> Path:
     """TASK-079：跨进程审计锁文件（只作锁用，内容为空，不参与 audit.jsonl 读取）。"""
     return portal_root(data_dir) / "audit.lock"
+
+
+def portal_lock_path(data_dir: Path) -> Path:
+    """v0.1.1：跨进程 Portal 业务锁文件（18086 内部 Console 与 18087 portal-only 共用 data_dir 时互斥）。"""
+    return portal_root(data_dir) / "portal.lock"
+
+
+@contextlib.contextmanager
+def portal_process_lock(data_dir: Path) -> Iterator[None]:
+    """v0.1.1：Portal 业务跨进程互斥（锁序：先 LOCK → portal.lock → [可选 audit.lock / events.lock]）。"""
+    with LOCK, process_file_lock(portal_lock_path(data_dir)):
+        yield
 
 
 # 本进程已持有的审计文件锁：锁文件路径 -> [重入深度, fd]；只在持 LOCK 时读写
@@ -130,15 +144,8 @@ def is_safe_id(value: str) -> bool:
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
-    """原子写 JSON（UTF-8）：先写同目录临时文件，再 replace 覆盖目标。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():  # replace 失败时清理残留临时文件
-            tmp.unlink(missing_ok=True)
+    """原子写 JSON（UTF-8）：UUID 临时文件 + fsync + replace 覆盖目标。"""
+    atomic_write_json(Path(path), payload, ensure_ascii=False, indent=2)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -289,6 +296,8 @@ __all__ = [
     "audit_outbox_dir",
     "audit_lock_path",
     "audit_process_lock",
+    "portal_lock_path",
+    "portal_process_lock",
     "is_safe_id",
     "save_invite",
     "load_invite",

@@ -571,15 +571,15 @@ def test_evidence_visibility_errors(srv, data_dir) -> None:
 # ---------------------------------------------------------------- 6. 源码静态守护
 
 def test_server_source_never_writes_invite_url_or_token_to_log() -> None:
-    src = (REPO_ROOT / "v2" / "console" / "server.py").read_text(encoding="utf-8")
-    start = src.index("def _serve_fde_invite_issue")
-    end = src.index("def _serve_agents", start)
+    src = (REPO_ROOT / "v2" / "console" / "fde_routes.py").read_text(encoding="utf-8")
+    start = src.index("def serve_invite_issue(")
+    end = src.index("__all__ =", start)
     block = src[start:end]
     # 去注释与 docstring 后看代码：invite_url 只在响应 JSON 里出现一次
     code = re.sub(r'""".*?"""', "", block, flags=re.S)
     code = "\n".join(line.split("#", 1)[0] for line in code.splitlines())
     assert code.count('"invite_url"') == 1
-    assert 'self._send_json(200, {**meta, "invite_url": invite_url})' in code
+    assert 'handler._send_json(200, {**meta, "invite_url": invite_url})' in code
     # 没有任何 print / logging 调用把 raw token 打出去
     assert "print(" not in code
     assert "logging." not in code

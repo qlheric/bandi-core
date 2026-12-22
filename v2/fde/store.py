@@ -6,7 +6,17 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .fs_lock import atomic_write_json, process_file_lock
 from .models import ARD, Engagement, Evidence, GoLivePacket
+
+
+def _fde_lock_path(target: Path) -> Path:
+    """把跨进程锁放在 `fde/` 根下（不污染各 engagement / discovery / capability 子目录）。"""
+    resolved = target.resolve()
+    for parent in resolved.parents:
+        if parent.name == "fde":
+            return parent / ".fde.lock"
+    return resolved.parent / ".fde.lock"
 
 
 def engagement_dir(data_dir: Path, engagement_id: str) -> Path:
@@ -17,10 +27,8 @@ def engagement_dir(data_dir: Path, engagement_id: str) -> Path:
 
 
 def _write(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    with process_file_lock(_fde_lock_path(Path(path))):
+        atomic_write_json(Path(path), payload, ensure_ascii=False, indent=2)
 
 
 def _read(path: Path) -> dict[str, Any]:

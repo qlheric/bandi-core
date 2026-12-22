@@ -49,16 +49,17 @@ def _api() -> str:
 
 
 def _app() -> str:
-    return _strip_comments(APP_TSX.read_text(encoding="utf-8"))
+    """去掉注释后的 FDE UI TSX 全量源码（覆盖 App.tsx、components/、views/，防止拆分漏审）。"""
+    files = sorted(UI_SRC.rglob("*.tsx"))
+    return "\n".join(_strip_comments(p.read_text(encoding="utf-8")) for p in files)
 
 
 def _admin_block() -> str:
-    """App.tsx 中 AdminView 函数体（从 `function AdminView(` 到文件末尾或下一个顶层函数）。"""
-    app = _app()
-    start = app.index("function AdminView(")
-    rest = app[start:]
-    nxt = re.search(r"\n(?:function |export default )", rest[1:])
-    return rest if not nxt else rest[: nxt.start() + 1]
+    """AdminView 函数体（已拆至 fde-ui/src/views/AdminView.tsx）。"""
+    admin_file = UI_SRC / "views" / "AdminView.tsx"
+    src = _strip_comments(admin_file.read_text(encoding="utf-8"))
+    start = src.index("function AdminView(")
+    return src[start:]
 
 
 # ================================================================ A. api.ts
