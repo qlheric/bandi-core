@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from v2.fde import agent_routing as fde_agent_routing  # noqa: E402
 from v2.fde import airgap_ops as fde_airgap  # noqa: E402
 from v2.fde import api as fde_api  # noqa: E402
 from v2.fde import change_quota_realism as fde_quota_realism  # noqa: E402
@@ -276,6 +277,34 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bk_d = sub.add_parser("backup-drill", parents=[common], help="在空沙箱目录执行备份恢复演练并验证事件链（D-047）")
     p_bk_d.add_argument("backup", help="备份 ZIP 路径")
     p_bk_d.add_argument("--sandbox", required=True, help="空沙箱恢复目录（禁止覆盖生产目录）")
+
+    sub.add_parser("agent-list", parents=[common], help="列出五岗位 AI 员工卡与状态（D-022/D-024）")
+
+    p_ag_reg = sub.add_parser("agent-register", parents=[common], help="注册新 AI 员工卡（初始强制 candidate）")
+    p_ag_reg.add_argument("--id", required=True)
+    p_ag_reg.add_argument("--name", required=True)
+    p_ag_reg.add_argument("--family", required=True)
+    p_ag_reg.add_argument("--deployment", default="cloud", choices=("cloud", "local"))
+    p_ag_reg.add_argument("--max-data-level", default="L1", choices=("L1", "L2", "L3"))
+    p_ag_reg.add_argument("--capability", action="append", required=True, choices=("fde_lead", "discovery_ard", "builder", "independent_reviewer", "ops_handover"))
+    p_ag_reg.add_argument("--readonly-only", action="store_true", default=False)
+    p_ag_reg.add_argument("--cost-tier", default="medium", choices=("low", "medium", "high"))
+
+    p_ag_tr = sub.add_parser("agent-transition", parents=[common], help="跃迁 AI 员工状态（candidate→verified→active→degraded→retired）")
+    p_ag_tr.add_argument("agent_id")
+    p_ag_tr.add_argument("--to", required=True, choices=("verified", "active", "degraded", "retired"))
+    p_ag_tr.add_argument("--actor", default="fde@local")
+    p_ag_tr.add_argument("--reason", default="")
+    p_ag_tr.add_argument("--eval-suite", default="")
+    p_ag_tr.add_argument("--pass-rate", type=float, default=None)
+    p_ag_tr.add_argument("--reviewed-by", default="")
+
+    p_ag_rt = sub.add_parser("agent-route", parents=[common], help="按岗位、数据分级与跨家族硬门路由 AI 员工")
+    p_ag_rt.add_argument("--role", required=True, choices=("fde_lead", "discovery_ard", "builder", "independent_reviewer", "ops_handover"))
+    p_ag_rt.add_argument("--data-level", default="L3", choices=("L1", "L2", "L3"))
+    p_ag_rt.add_argument("--builder-family", default="")
+    p_ag_rt.add_argument("--pin", default="")
+    p_ag_rt.add_argument("--low-cost", action="store_true", default=False)
 
     return parser
 
@@ -685,6 +714,52 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit({"drill": drill}, as_json, f"恢复演练完成：passed={drill['drill_passed']}（engagements={len(drill['restored_engagements'])}, corrupt={len(drill['corrupt_items'])}）")
             return 0 if drill["drill_passed"] else 2
 
+        if args.cmd == "agent-list":
+            payload = fde_agent_routing.list_agent_cards(data_dir)
+            _emit(payload, as_json, f"AI 员工卡共 {len(payload['agents'])} 张（source={payload['source']}）")
+            return 0
+
+        if args.cmd == "agent-register":
+            card = fde_agent_routing.register_agent_card(
+                data_dir,
+                agent_id=args.id,
+                display_name=args.name,
+                model_family=args.family,
+                deployment=args.deployment,
+                max_data_level=args.max_data_level,
+                capabilities=args.capability,
+                readonly_only=bool(args.readonly_only),
+                cost_tier=args.cost_tier,
+            )
+            _emit({"agent": card}, as_json, f"已注册员工卡 {card['agent_id']}（status={card['status']}）")
+            return 0
+
+        if args.cmd == "agent-transition":
+            card = fde_agent_routing.transition_agent_status(
+                data_dir,
+                args.agent_id,
+                target_status=args.to,
+                actor=args.actor,
+                reason=args.reason,
+                eval_suite_ref=args.eval_suite,
+                pass_rate=args.pass_rate,
+                reviewed_by=args.reviewed_by,
+            )
+            _emit({"agent": card}, as_json, f"已将 {card['agent_id']} 状态跃迁至 {card['status']}")
+            return 0
+
+        if args.cmd == "agent-route":
+            res = fde_agent_routing.select_agent_for_role(
+                data_dir,
+                role=args.role,
+                data_level=args.data_level,
+                builder_model_family=args.builder_family,
+                pinned_agent_id=args.pin,
+                prefer_low_cost=bool(args.low_cost),
+            )
+            _emit({"routing": res}, as_json, f"路由结果：{res['selected']['agent_id']}（family={res['selected']['model_family']}, mode={res['selection_mode']}）")
+            return 0
+
     except (
         fde_writer.FdeWriteError,
         fde_manifest.ManifestError,
@@ -698,6 +773,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fde_value_op.ValueOperateError,
         fde_quota_realism.QuotaRealismError,
         fde_airgap.AirgapOpsError,
+        fde_agent_routing.AgentRoutingError,
         KeyError,
         OSError,
         ValueError,

@@ -110,11 +110,70 @@ def _extract_columns_from_expr(expr: Any, schema_cols: Sequence[str]) -> list[st
     return found
 
 
+_QUALIFIED_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b")
+_JOIN_NODE_STRATEGIES: dict[str, str] = {
+    "nested loop": "nested_loop",
+    "hash join": "hash_join",
+    "merge join": "merge_join",
+}
+
+
+def _collect_alias_map(root_node: Mapping[str, Any]) -> dict[str, str]:
+    """收集 EXPLAIN 树中 Alias → Relation Name 映射（供多表 JOIN 条件列精准归属）。"""
+    aliases: dict[str, str] = {}
+
+    def _scan(node: Mapping[str, Any]) -> None:
+        rel = str(node.get("Relation Name") or "").strip()
+        alias = str(node.get("Alias") or "").strip()
+        if rel:
+            aliases[rel.lower()] = rel
+            if alias:
+                aliases[alias.lower()] = rel
+        children = node.get("Plans")
+        if isinstance(children, list):
+            for child in children:
+                if isinstance(child, Mapping):
+                    _scan(child)
+
+    _scan(root_node)
+    return aliases
+
+
+def _extract_join_cols_for_table(
+    exprs: Sequence[str],
+    table_name: str,
+    schema_cols: Sequence[str],
+    alias_map: Mapping[str, str],
+) -> list[str]:
+    """从父节点 Hash Cond / Merge Cond / Join Filter 精准提取属于目标表的连接列。"""
+    valid = {str(c).lower(): str(c) for c in schema_cols}
+    found: list[str] = []
+    for expr in exprs:
+        if not isinstance(expr, str) or not expr.strip():
+            continue
+        matched_qualified = False
+        for m in _QUALIFIED_IDENT_RE.finditer(expr):
+            prefix = m.group(1).lower()
+            col_key = m.group(2).lower()
+            owner = alias_map.get(prefix, "")
+            if owner == table_name and col_key in valid:
+                matched_qualified = True
+                if valid[col_key] not in found:
+                    found.append(valid[col_key])
+        if not matched_qualified:
+            # 若表达式未带表别名，仅在单表或列名属于该表时兜底匹配
+            for m in _IDENT_RE.finditer(expr):
+                col_key = m.group(1).lower()
+                if col_key in valid and valid[col_key] not in found:
+                    found.append(valid[col_key])
+    return found
+
+
 def parse_pg_explain_plan(
     explain_json: Any,
     tables: Mapping[str, Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """将 PostgreSQL `EXPLAIN (FORMAT JSON)` 计划树转换为 `index_advisor` 标准节点列表。"""
+    """将 PostgreSQL `EXPLAIN (FORMAT JSON)` 计划树转换为 `index_advisor` 标准节点列表（支持多表 JOIN 下推）。"""
     root_node: Any = explain_json
     if isinstance(root_node, list) and root_node:
         root_node = root_node[0]
@@ -123,14 +182,30 @@ def parse_pg_explain_plan(
     if not isinstance(root_node, dict):
         raise PgIntakeError("invalid_explain", "explain_json 必须是 PostgreSQL EXPLAIN JSON 对象或单元素数组")
 
+    alias_map = _collect_alias_map(root_node)
     nodes: list[dict[str, Any]] = []
-    pending_sort_keys: list[str] = []
 
-    def _walk(node: Mapping[str, Any], inherited_sort: list[str]) -> None:
+    def _walk(
+        node: Mapping[str, Any],
+        inherited_sort: list[str],
+        inherited_join_exprs: list[str],
+        join_role: str,
+        join_strategy: str,
+    ) -> None:
         node_type = str(node.get("Node Type") or "").strip()
+        node_type_low = node_type.lower()
         sort_keys = list(inherited_sort)
-        if node_type.lower() == "sort" and isinstance(node.get("Sort Key"), list):
+        if node_type_low == "sort" and isinstance(node.get("Sort Key"), list):
             sort_keys = [str(k) for k in node["Sort Key"] if isinstance(k, str)]
+
+        next_join_exprs = list(inherited_join_exprs)
+        next_strategy = join_strategy
+        if node_type_low in _JOIN_NODE_STRATEGIES:
+            next_strategy = _JOIN_NODE_STRATEGIES[node_type_low]
+            for cond_key in ("Hash Cond", "Merge Cond", "Join Filter"):
+                cond_val = node.get(cond_key)
+                if isinstance(cond_val, str) and cond_val.strip():
+                    next_join_exprs.append(cond_val.strip())
 
         rel = str(node.get("Relation Name") or "").strip()
         if rel:
@@ -149,7 +224,17 @@ def parse_pg_explain_plan(
                 selectivity = round(min(1.0, max(0.0, rows_val / float(row_est))), 6)
 
             filter_cols = _extract_columns_from_expr(node.get("Filter"), schema_cols)
-            join_cols = _extract_columns_from_expr(node.get("Index Cond") or node.get("Hash Cond") or node.get("Merge Cond"), schema_cols)
+            local_join_exprs = [
+                str(node.get(k))
+                for k in ("Index Cond", "Hash Cond", "Merge Cond", "Recheck Cond")
+                if isinstance(node.get(k), str) and str(node.get(k)).strip()
+            ]
+            join_cols = _extract_join_cols_for_table(
+                [*next_join_exprs, *local_join_exprs],
+                rel,
+                schema_cols,
+                alias_map,
+            )
             order_cols: list[str] = []
             for sk in sort_keys:
                 for col in _extract_columns_from_expr(sk, schema_cols):
@@ -167,15 +252,21 @@ def parse_pg_explain_plan(
                 item["rows"] = rows_val
             if selectivity is not None:
                 item["selectivity"] = selectivity
+            if join_role in ("outer", "inner"):
+                item["join_role"] = join_role
+            if next_strategy:
+                item["join_strategy"] = next_strategy
             nodes.append(item)
 
         children = node.get("Plans")
         if isinstance(children, list):
             for child in children:
                 if isinstance(child, Mapping):
-                    _walk(child, sort_keys)
+                    child_rel = str(child.get("Parent Relationship") or "").strip().lower()
+                    child_role = child_rel if child_rel in ("outer", "inner") else join_role
+                    _walk(child, sort_keys, next_join_exprs, child_role, next_strategy)
 
-    _walk(root_node, pending_sort_keys)
+    _walk(root_node, [], [], "", "")
     return nodes
 
 

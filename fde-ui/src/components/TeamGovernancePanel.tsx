@@ -8,6 +8,7 @@ import {
   runSystemBackupDrill,
   setLegalHold,
 } from '../api'
+import { AgentRoutingPanel } from './AgentRoutingPanel'
 import { errorText } from './shared'
 import type {
   OperatorRole,
@@ -341,6 +342,8 @@ export function TeamGovernancePanel({
           )}
         </div>
       </div>
+
+      <AgentRoutingPanel />
     </div>
   )
 }

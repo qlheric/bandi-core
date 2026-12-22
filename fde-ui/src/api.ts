@@ -38,6 +38,10 @@ import type {
   SystemBackupDrillResponse,
   SystemSecurityStatus,
   AdoptionPlan,
+  AgentCardMeta,
+  AgentListResponse,
+  AgentRouteResult,
+  FdeAgentRole,
   OperateConfig,
   TeamOperatorCreateInput,
   TeamOperatorCreateResponse,
@@ -414,6 +418,33 @@ export async function getSystemSecurityStatus(): Promise<SystemSecurityStatus> {
 
 export async function runSystemBackupDrill(): Promise<SystemBackupDrillResponse> {
   return postJson<SystemBackupDrillResponse>('/api/fde/system/backup', {})
+}
+
+export async function listAgentCards(): Promise<AgentListResponse> {
+  return getJson<AgentListResponse>('/api/fde/agents')
+}
+
+export async function transitionAgentCard(
+  agentId: string,
+  input: {
+    target_status: 'verified' | 'active' | 'degraded' | 'retired'
+    reason?: string
+    eval_suite_ref?: string
+    pass_rate?: number
+    reviewed_by?: string
+  },
+): Promise<{ agent: AgentCardMeta }> {
+  return postJson(`/api/fde/agents/${encodeURIComponent(agentId)}/transition`, input)
+}
+
+export async function simulateAgentRoute(input: {
+  role: FdeAgentRole
+  data_level: 'L1' | 'L2' | 'L3'
+  builder_model_family?: string
+  pinned_agent_id?: string
+  prefer_low_cost?: boolean
+}): Promise<{ routing: AgentRouteResult }> {
+  return postJson('/api/fde/agents/route', input)
 }
 
 export async function promoteTaskToEvidence(

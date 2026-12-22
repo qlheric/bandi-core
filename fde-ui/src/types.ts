@@ -827,6 +827,45 @@ export interface SystemBackupDrillResponse {
   }
 }
 
+export type FdeAgentRole = 'fde_lead' | 'discovery_ard' | 'builder' | 'independent_reviewer' | 'ops_handover'
+export type AgentLifecycleStatus = 'candidate' | 'verified' | 'active' | 'degraded' | 'retired'
+
+export interface AgentCardMeta {
+  agent_id: string
+  display_name: string
+  model_family: string
+  deployment: 'local' | 'cloud'
+  max_data_level: DataLevel
+  status: AgentLifecycleStatus
+  capabilities: FdeAgentRole[]
+  readonly_only: boolean
+  cost_tier: 'low' | 'medium' | 'high'
+  eval_records: Array<{
+    eval_suite_ref: string
+    pass_rate: number
+    reviewed_by: string
+    recorded_at: string
+  }>
+  updated_at: string
+}
+
+export interface AgentListResponse {
+  status: 'valid' | 'corrupt'
+  source: string
+  roles: FdeAgentRole[]
+  agents: AgentCardMeta[]
+}
+
+export interface AgentRouteResult {
+  role: FdeAgentRole
+  data_level: DataLevel
+  selection_mode: 'auto' | 'pinned'
+  selected: AgentCardMeta
+  eligible_ids: string[]
+  excluded: Array<{ agent_id: string; reason: string }>
+  forbidden_families: string[]
+}
+
 export interface TeamOperatorCreateResponse {
   operator: TeamOperatorMeta
   token: string

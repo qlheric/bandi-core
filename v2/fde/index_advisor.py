@@ -365,7 +365,13 @@ def analyze_case(case: Any) -> dict[str, Any]:
             continue
 
         selectivity = node.get("selectivity")
-        if _is_number(selectivity) and selectivity > MAX_SELECTIVITY_FOR_INDEX:
+        join_role = str(node.get("join_role") or "").strip().lower()
+        join_strategy = str(node.get("join_strategy") or "").strip().lower()
+        has_join_cols = bool(node.get("join_columns"))
+        # 多表 JOIN 场景：即使全表探测 selectivity=1.0，若作为带连接列的大表参与 Hash/Nested Loop JOIN，
+        # 仍应针对 join_columns 给出索引建议（消除全表扫描探测成本）；常规单表沿用 MAX_SELECTIVITY_FOR_INDEX。
+        is_multi_table_join_scan = bool(join_strategy and has_join_cols)
+        if _is_number(selectivity) and selectivity > MAX_SELECTIVITY_FOR_INDEX and not is_multi_table_join_scan:
             skips.append({"table": table, "reason": "low_selectivity"})
             continue
 
@@ -413,6 +419,10 @@ def analyze_case(case: Any) -> dict[str, Any]:
             "node_type": "Seq Scan",
             "existing_indexes": existing_names,
         }
+        if join_strategy:
+            evidence_payload["join_strategy"] = join_strategy
+            evidence_payload["join_role"] = join_role or "unknown"
+            evidence_payload["join_inner_scan"] = join_role == "inner"
         if len(indexes) >= HIGH_INDEX_COUNT_THRESHOLD:
             evidence_payload["write_amplification_warning"] = True
             evidence_payload["existing_index_count"] = len(indexes)

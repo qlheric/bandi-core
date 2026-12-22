@@ -1332,6 +1332,61 @@
         "test_system_security_status_and_backup_drill_http_endpoints",
         "test_engagement_detail_complies_with_json_schema_and_negative_controls_fail"
       ]
+    },
+    {
+      "id": "R-FDE-V06-AGENT-ROUTING-COUNTERFACTUAL",
+      "text": "v0.6 五岗位 AI 员工能力包路由与评测晋级状态机（D-022/D-024）、多表 JOIN 计划下推（D-026）及隔离沙箱反事实 EXPLAIN 对比引擎（D-028）",
+      "refs": [
+        {
+          "file": "v2/fde/agent_routing.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/counterfactual_pg.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/pg_readonly_intake.py",
+          "line": 115
+        },
+        {
+          "file": "v2/fde/index_advisor.py",
+          "line": 365
+        },
+        {
+          "file": "v2/console/fde_routes.py",
+          "line": 1950
+        },
+        {
+          "file": "scripts/fde.py",
+          "line": 270
+        },
+        {
+          "file": "scripts/smoke_v06_counterfactual_pg_docker.py",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/AgentRoutingPanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/TeamGovernancePanel.tsx",
+          "line": 340
+        },
+        {
+          "file": "fde-ui/src/api.ts",
+          "line": 420
+        },
+        {
+          "file": "fde-ui/src/types.ts",
+          "line": 830
+        }
+      ],
+      "testIds": [
+        "test_agent_lifecycle_promotion_cross_family_and_data_level_guards",
+        "test_agent_routing_http_and_cli_integration",
+        "test_multitable_join_pushdown_and_counterfactual_delta"
+      ]
     }
   ]
 }

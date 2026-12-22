@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from v2.console import auth as console_auth_mod
+from v2.fde import agent_routing as fde_agent_routing_mod
 from v2.fde import airgap_ops as fde_airgap_mod
 from v2.fde import api as fde_api_mod
 from v2.fde import change_quota_realism as fde_quota_mod
@@ -98,6 +99,12 @@ FDE_WRITE_HTTP_STATUS: dict[str, int] = {
     "extension_approval_required": 409,
     "stage_prerequisite_unmet": 409,
     "irreversible_full_cutover_forbidden": 409,
+    "invalid_transition": 409,
+    "eval_evidence_required": 409,
+    "cloud_data_level_forbidden": 409,
+    "same_family_review_forbidden": 409,
+    "pinned_agent_ineligible": 409,
+    "no_eligible_agent": 409,
     "version_conflict": 409,
     "conflict": 409,
 }
@@ -194,6 +201,9 @@ def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]
     if parts == ["fde", "system", "security-status"]:
         serve_security_status(handler)
         return True
+    if parts == ["fde", "agents"]:
+        serve_agents_list(handler)
+        return True
     if len(parts) == 4 and parts[:2] == ["fde", "templates"]:
         serve_template_detail(
             handler,
@@ -219,6 +229,15 @@ def handle_fde_write(
         return True
     if parts == ["fde", "system", "backup"]:
         serve_system_backup_drill(handler)
+        return True
+    if parts == ["fde", "agents"]:
+        serve_agent_register(handler, body)
+        return True
+    if parts == ["fde", "agents", "route"]:
+        serve_agent_route(handler, body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "agents"] and parts[3] == "transition":
+        serve_agent_transition(handler, urllib.parse.unquote(parts[2]), body)
         return True
     if len(parts) == 4 and parts[:2] == ["fde", "operators"] and parts[3] == "revoke":
         serve_operator_revoke(handler, urllib.parse.unquote(parts[2]))
@@ -2094,6 +2113,140 @@ def serve_system_backup_drill(handler: Any) -> None:
             },
         },
     )
+
+
+def serve_agents_list(handler: Any) -> None:
+    """`GET /api/fde/agents` —— 列出 D-022/D-024 五岗位 AI 员工卡与生命周期状态（只读）。"""
+    payload = fde_agent_routing_mod.list_agent_cards(Path(handler.app.data_dir))
+    handler._send_json(200, payload)
+
+
+def serve_agent_register(handler: Any, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/agents` —— 注册新员工卡（仅 fde_lead/tenant_admin；初始强制 candidate）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler)
+    action = "fde.agent.register"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"agent_id": str(data.get("agent_id") or "")[:64]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可注册 AI 员工卡")
+        return
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"agent_id": str(data.get("agent_id") or "")[:64]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        card = fde_agent_routing_mod.register_agent_card(
+            Path(handler.app.data_dir),
+            agent_id=data.get("agent_id", ""),
+            display_name=data.get("display_name", ""),
+            model_family=data.get("model_family", ""),
+            deployment=data.get("deployment", "cloud"),
+            max_data_level=data.get("max_data_level", "L1"),
+            capabilities=data.get("capabilities") or [],
+            readonly_only=bool(data.get("readonly_only", False)),
+            cost_tier=data.get("cost_tier", "medium"),
+        )
+    except fde_agent_routing_mod.AgentRoutingError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        handler._send_coded_error(FDE_WRITE_HTTP_STATUS.get(exc.code, 400), exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"agent_id": card["agent_id"], "status": card["status"]},
+    )
+    handler._send_json(201, {"agent": card})
+
+
+def serve_agent_transition(handler: Any, agent_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/agents/{agent_id}/transition` —— 员工卡状态评测晋级/降级/退役（仅 lead/admin）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler)
+    action = "fde.agent.transition"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"agent_id": agent_id[:64]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可变更 AI 员工生命周期状态")
+        return
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"agent_id": agent_id[:64]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        card = fde_agent_routing_mod.transition_agent_status(
+            Path(handler.app.data_dir),
+            agent_id,
+            target_status=data.get("target_status", ""),
+            actor=actor_ctx.email,
+            reason=data.get("reason", ""),
+            eval_suite_ref=data.get("eval_suite_ref", ""),
+            pass_rate=data.get("pass_rate"),
+            reviewed_by=data.get("reviewed_by", "") or actor_ctx.email,
+        )
+    except fde_agent_routing_mod.AgentRoutingError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        handler._send_coded_error(FDE_WRITE_HTTP_STATUS.get(exc.code, 400), exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"agent_id": card["agent_id"], "status": card["status"]},
+    )
+    handler._send_json(200, {"agent": card})
+
+
+def serve_agent_route(handler: Any, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/agents/route` —— 按岗位、数据分级与跨家族硬门只读试算路由。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    try:
+        res = fde_agent_routing_mod.select_agent_for_role(
+            Path(handler.app.data_dir),
+            role=data.get("role", ""),
+            data_level=data.get("data_level", "L3"),
+            builder_model_family=data.get("builder_model_family", ""),
+            exclude_families=data.get("exclude_families"),
+            pinned_agent_id=data.get("pinned_agent_id", ""),
+            prefer_low_cost=bool(data.get("prefer_low_cost", False)),
+        )
+    except fde_agent_routing_mod.AgentRoutingError as exc:
+        handler._send_coded_error(FDE_WRITE_HTTP_STATUS.get(exc.code, 400), exc.code, str(exc))
+        return
+    handler._send_json(200, {"routing": res})
 
 
 __all__ = [
