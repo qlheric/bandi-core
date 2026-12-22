@@ -32,12 +32,14 @@ from typing import Any
 from v2.portal.readiness import client_readiness
 
 from . import capability_matrix, discovery, handover_drill
+from . import data_opportunity as fde_data_opp
 from . import events as fde_events
 from . import poc_shadow as fde_poc_shadow
 from . import portal_events
 from . import solution_manifest as fde_manifest
 from . import store
 from . import trace as fde_trace
+from . import value_operate as fde_value_op
 from . import writer as fde_writer
 from .lifecycle import lifecycle_for
 
@@ -381,4 +383,7 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         # v0.3：POC Contract（D-043/D-044）与 ShadowRun 门禁摘要（D-006/D-046）
         "poc_contract": fde_poc_shadow.load_poc_contract(data_dir, engagement_id),
         "shadow_summary": fde_poc_shadow.summarize_shadow_readiness(data_dir, engagement_id),
+        # v0.4：Data Opportunity Map（D-029）与七维记分卡 / Operate 复盘（D-035/D-033/D-037）
+        "data_opportunity": fde_data_opp.load_data_opportunity_map(data_dir, engagement_id),
+        "value_operate": fde_value_op.summarize_value_operate(data_dir, engagement_id),
     }

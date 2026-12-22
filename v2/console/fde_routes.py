@@ -20,6 +20,7 @@ from typing import Any, Mapping
 
 from v2.fde import api as fde_api_mod
 from v2.fde import data_lifecycle as fde_lifecycle_ops_mod
+from v2.fde import data_opportunity as fde_data_opp_mod
 from v2.fde import handover_bundle as fde_bundle_mod
 from v2.fde import poc_shadow as fde_poc_shadow_mod
 from v2.fde import solution_manifest as fde_manifest_mod
@@ -28,6 +29,7 @@ from v2.fde import template_catalog as template_catalog_mod
 from v2.fde import template_extract as fde_tpl_extract_mod
 from v2.fde import template_store as template_store_mod
 from v2.fde import trace as fde_trace_mod
+from v2.fde import value_operate as fde_value_op_mod
 from v2.fde import writer as fde_writer_mod
 from v2.portal import admin as portal_admin_mod
 from v2.portal import change_requests as portal_cr_mod
@@ -85,6 +87,8 @@ FDE_WRITE_HTTP_STATUS: dict[str, int] = {
     "legal_hold_corrupt": 409,
     "confirm_mismatch": 400,
     "extension_approval_required": 409,
+    "stage_prerequisite_unmet": 409,
+    "irreversible_full_cutover_forbidden": 409,
     "version_conflict": 409,
     "conflict": 409,
 }
@@ -131,11 +135,27 @@ def clean_portal_base_url(raw: str) -> str | None:
 # ================================================================ 路由总分派
 
 
+def _check_engagement_scope(handler: Any, engagement_id: str) -> bool:
+    """D-012：校验命名操作员是否被授权访问目标 Engagement；越界 fail-closed 返回 403。"""
+    actor = _actor_context(handler)
+    if actor.allows_engagement(engagement_id):
+        return True
+    handler._send_coded_error(
+        403,
+        "engagement_scope_forbidden",
+        f"当前操作员无权访问该 Engagement：{engagement_id}",
+    )
+    return False
+
+
 def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]]) -> bool:
     """分派 `GET /api/fde/**`（`parts` 以 `"fde"` 开头）；命中返回 True。"""
     if parts == ["fde", "engagements"]:
         serve_engagements(handler)
         return True
+    if len(parts) >= 3 and parts[:2] == ["fde", "engagements"]:
+        if not _check_engagement_scope(handler, urllib.parse.unquote(parts[2])):
+            return True
     if len(parts) == 3 and parts[:2] == ["fde", "engagements"]:
         serve_engagement(handler, urllib.parse.unquote(parts[2]))
         return True
@@ -189,8 +209,14 @@ def handle_fde_write(
         serve_operator_revoke(handler, urllib.parse.unquote(parts[2]))
         return True
     if parts == ["fde", "engagements"]:
+        target_eid = str(body.get("engagement_id") or "").strip() if isinstance(body, Mapping) else ""
+        if target_eid and not _check_engagement_scope(handler, target_eid):
+            return True
         serve_engagement_create(handler, body)
         return True
+    if len(parts) >= 3 and parts[:2] == ["fde", "engagements"]:
+        if not _check_engagement_scope(handler, urllib.parse.unquote(parts[2])):
+            return True
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "activate":
         serve_engagement_activate(handler, urllib.parse.unquote(parts[2]), body)
         return True
@@ -245,6 +271,15 @@ def handle_fde_write(
         return True
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "shadow-runs":
         serve_shadow_run_record(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "data-opportunity":
+        serve_data_opportunity_save(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "scorecard":
+        serve_scorecard_save(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "post-launch-review":
+        serve_post_launch_review_record(handler, urllib.parse.unquote(parts[2]), body)
         return True
     if (
         len(parts) == 6
@@ -313,12 +348,15 @@ def handle_fde_write(
 
 
 def serve_engagements(handler: Any) -> None:
-    """`GET /api/fde/engagements` —— FDE 项目列表（只读）。"""
+    """`GET /api/fde/engagements` —— FDE 项目列表（只读，按操作员 engagement_scopes 过滤）。"""
+    actor_ctx = _actor_context(handler)
     try:
         items = fde_api_mod.list_engagements(Path(handler.app.data_dir))
     except (OSError, ValueError) as exc:
         handler._send_coded_error(500, "fde_read_error", str(exc))
         return
+    if actor_ctx.engagement_scopes:
+        items = [row for row in items if actor_ctx.allows_engagement(str(row.get("engagement_id") or ""))]
     handler._send_json(200, {"items": items, "count": len(items)})
 
 
@@ -1588,6 +1626,9 @@ def serve_shadow_run_record(handler: Any, engagement_id: str, body: Mapping[str,
             verdict=data.get("verdict", ""),
             evidence_ref=data.get("evidence_ref", ""),
             operator=data.get("operator", "") or actor_ctx.email,
+            canary_pct=data.get("canary_pct"),
+            high_risk_irreversible=data.get("high_risk_irreversible", False),
+            stop_conditions=data.get("stop_conditions"),
         )
     except fde_poc_shadow_mod.PocShadowError as exc:
         handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
@@ -1646,6 +1687,7 @@ def serve_operator_create(handler: Any, body: Mapping[str, Any]) -> None:
             email=data.get("email", ""),
             name=data.get("name", ""),
             role=data.get("role", ""),
+            engagement_scopes=data.get("engagement_scopes"),
         )
     except fde_team_auth_mod.TeamAuthError as exc:
         handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
@@ -1712,6 +1754,149 @@ def serve_operator_revoke(handler: Any, operator_id: str) -> None:
         after={"operator_id": op["operator_id"], "revoked": bool(op["revoked_at"])},
     )
     handler._send_json(200, {"operator": op})
+
+
+def serve_data_opportunity_save(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/data-opportunity` —— 保存 Data Opportunity Map（D-029）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler)
+    action = "fde.data_opportunity.save"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        res = fde_data_opp_mod.save_data_opportunity_map(
+            Path(handler.app.data_dir),
+            engagement_id,
+            sources=data.get("sources", []),
+            summary=data.get("summary", ""),
+            assessed_by=data.get("assessed_by", "") or actor_ctx.email,
+        )
+    except fde_data_opp_mod.DataOpportunityError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        status = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "version": res["version"], "ready_for_ard": res["ready_for_ard"]},
+    )
+    handler._send_json(200, {"data_opportunity": res})
+
+
+def serve_scorecard_save(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/scorecard` —— 保存七维记分卡与 Adoption/Operate 配置（D-035/D-033/D-037）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler)
+    action = "fde.scorecard.save"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        sc = fde_value_op_mod.save_scorecard(
+            Path(handler.app.data_dir),
+            engagement_id,
+            dimensions=data.get("dimensions", {}),
+            goodhart_guardrails=data.get("goodhart_guardrails", []),
+            adoption_plan=data.get("adoption_plan", {}),
+            operate_config=data.get("operate_config", {}),
+            updated_by=data.get("updated_by", "") or actor_ctx.email,
+        )
+    except fde_value_op_mod.ValueOperateError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        status = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={
+            "engagement_id": engagement_id[:120],
+            "average_score": sc["average_score"],
+            "operate_readiness": sc["operate_readiness"],
+        },
+    )
+    handler._send_json(200, {"scorecard": sc})
+
+
+def serve_post_launch_review_record(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/post-launch-review` —— 追加 30/60/90 天运营复盘（D-035/D-037）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler)
+    action = "fde.post_launch_review.record"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        rec = fde_value_op_mod.record_post_launch_review(
+            Path(handler.app.data_dir),
+            engagement_id,
+            review_id=data.get("review_id", ""),
+            window=data.get("window", ""),
+            actual_adoption_rate=data.get("actual_adoption_rate", 0.0),
+            value_summary=data.get("value_summary", ""),
+            regression_passed=data.get("regression_passed", False),
+            drift_detected=data.get("drift_detected", False),
+            incidents=data.get("incidents"),
+            decision=data.get("decision", ""),
+            reviewer=data.get("reviewer", "") or actor_ctx.email,
+        )
+    except fde_value_op_mod.ValueOperateError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        status = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "写入失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={
+            "engagement_id": engagement_id[:120],
+            "review_id": rec["review_id"],
+            "window": rec["window"],
+            "decision": rec["decision"],
+        },
+    )
+    handler._send_json(201, {"review": rec})
 
 
 __all__ = [

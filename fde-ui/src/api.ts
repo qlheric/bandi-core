@@ -8,6 +8,8 @@ import type {
   CreateArdInput,
   CreateEngagementInput,
   CreateEvidenceInput,
+  DataOpportunityMap,
+  DataOpportunitySource,
   DecidePocContractInput,
   EmergencyLeadInput,
   EngagementDetail,
@@ -21,14 +23,20 @@ import type {
   InvitesResponse,
   InviteMeta,
   PocContract,
+  PostLaunchReview,
   PostReviewInput,
   PublishResponse,
   RecordShadowRunInput,
   ReleasePreview,
   SavePocContractInput,
   SaveSolutionManifestInput,
+  ScorecardDimensionEntry,
+  ScorecardDimensionKey,
+  ScorecardRecord,
   ShadowRunRecord,
   SolutionManifest,
+  AdoptionPlan,
+  OperateConfig,
   TeamOperatorCreateInput,
   TeamOperatorCreateResponse,
   TeamOperatorMeta,
@@ -361,6 +369,41 @@ export async function revokeOperator(
   operatorId: string,
 ): Promise<{ operator: TeamOperatorMeta }> {
   return postJson(`/api/fde/operators/${encodeURIComponent(operatorId)}/revoke`, {})
+}
+
+export async function saveDataOpportunityMap(
+  id: string,
+  input: { sources: DataOpportunitySource[]; summary?: string },
+): Promise<{ data_opportunity: DataOpportunityMap }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/data-opportunity`, input)
+}
+
+export async function saveScorecard(
+  id: string,
+  input: {
+    dimensions: Record<ScorecardDimensionKey, ScorecardDimensionEntry>
+    goodhart_guardrails: string[]
+    adoption_plan: AdoptionPlan
+    operate_config: OperateConfig
+  },
+): Promise<{ scorecard: ScorecardRecord }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/scorecard`, input)
+}
+
+export async function recordPostLaunchReview(
+  id: string,
+  input: {
+    review_id: string
+    window: '30d' | '60d' | '90d'
+    actual_adoption_rate: number
+    value_summary: string
+    regression_passed: boolean
+    drift_detected: boolean
+    incidents?: { p0: number; p1: number; p2: number; p3: number }
+    decision: 'continue' | 'tune' | 'rollback'
+  },
+): Promise<{ review: PostLaunchReview }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/post-launch-review`, input)
 }
 
 export async function promoteTaskToEvidence(

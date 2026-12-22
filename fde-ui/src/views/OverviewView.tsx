@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { activateEngagement, exportHandoverBundle, saveSolutionManifest } from '../api'
 import { PocShadowPanels } from '../components/PocShadowPanels'
+import { V04DeliveryPanels } from '../components/V04DeliveryPanels'
 import {
   EMPTY_GATES,
   EmptyState,
@@ -396,6 +397,7 @@ export function OverviewView({
         </Panel>
 
         <PocShadowPanels detail={detail} onChanged={onChanged} />
+        <V04DeliveryPanels detail={detail} onChanged={onChanged} />
       </div>
     </div>
   )

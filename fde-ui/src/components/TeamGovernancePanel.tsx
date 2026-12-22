@@ -23,6 +23,7 @@ export function TeamGovernancePanel({
   const [opEmail, setOpEmail] = useState('')
   const [opName, setOpName] = useState('')
   const [opRole, setOpRole] = useState<OperatorRole>('fde')
+  const [opScopes, setOpScopes] = useState('')
   const [createdOp, setCreatedOp] = useState<TeamOperatorCreateResponse | null>(null)
   const [revBusy, setRevBusy] = useState('')
 
@@ -60,17 +61,23 @@ export function TeamGovernancePanel({
     setOpBusy(true)
     setOpErr('')
     setCreatedOp(null)
+    const scopes = opScopes
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
     createOperator({
       operator_id: opId.trim(),
       email: opEmail.trim(),
       name: opName.trim(),
       role: opRole,
+      engagement_scopes: scopes.length ? scopes : undefined,
     })
       .then((res) => {
         setCreatedOp(res)
         setOpId('')
         setOpEmail('')
         setOpName('')
+        setOpScopes('')
         refreshOperators()
       })
       .catch((cause: unknown) => setOpErr(errorText(cause)))
@@ -176,6 +183,14 @@ export function TeamGovernancePanel({
               <option value="tenant_admin">tenant_admin（全权管理）</option>
             </select>
           </label>
+          <label className="admin-field">
+            <span>ENGAGEMENT SCOPES（可选，逗号分隔，空=全部项目，D-012）</span>
+            <input
+              value={opScopes}
+              onChange={(e) => setOpScopes(e.target.value)}
+              placeholder="如 eng-acme-01, eng-beta-02"
+            />
+          </label>
           <button className="admin-btn admin-btn--primary" type="submit" disabled={opBusy}>
             {opBusy ? '处理中…' : '签发操作员令牌'}
           </button>
@@ -185,7 +200,10 @@ export function TeamGovernancePanel({
             <div className="admin-row" key={op.operator_id}>
               <div className="admin-row__main">
                 <b>{op.name}（{op.role}）</b>
-                <small>{op.email} · {op.revoked_at ? `已撤销 ${op.revoked_at}` : '有效'}</small>
+                <small>
+                  {op.email} · {op.revoked_at ? `已撤销 ${op.revoked_at}` : '有效'} · 范围：
+                  {op.engagement_scopes && op.engagement_scopes.length ? op.engagement_scopes.join(', ') : '全部'}
+                </small>
                 <code>{op.operator_id}</code>
               </div>
               {!op.revoked_at && (

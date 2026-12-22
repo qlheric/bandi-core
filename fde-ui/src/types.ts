@@ -243,6 +243,9 @@ export interface EngagementDetail {
   /** v0.3：POC Contract（D-043/D-044）与 ShadowRun 门禁摘要（D-006/D-046） */
   poc_contract?: PocContract | null
   shadow_summary?: ShadowSummary
+  /** v0.4：Data Opportunity Map（D-029）与七维记分卡 / Operate 复盘（D-035/D-033/D-037） */
+  data_opportunity?: DataOpportunityMap | null
+  value_operate?: ValueOperateSummary | null
 }
 
 // ---------------------------------------------------------------- TASK-114：FDE 重型管理台 API 类型
@@ -519,7 +522,7 @@ export interface HandoverBundleMeta {
 }
 
 export type PocDecision = 'pending' | 'go' | 'conditional_go' | 'no_go'
-export type ShadowStage = 'sandbox_replay' | 'shadow' | 'canary'
+export type ShadowStage = 'sandbox_replay' | 'shadow' | 'canary' | 'full_cutover'
 export type ShadowVerdict = 'pass' | 'fail' | 'aborted'
 export type OperatorRole = 'fde' | 'fde_lead' | 'reviewer' | 'tenant_admin' | 'auditor'
 
@@ -560,12 +563,25 @@ export interface ShadowRunRecord {
   recorded_at: string
 }
 
+export interface RolloutProgression {
+  stages_passed: ShadowStage[]
+  current_max_stage: string
+  next_stage: string
+  shadow_ready: boolean
+  canary_ready: boolean
+  full_cutover_passed: boolean
+  high_risk_irreversible: boolean
+  full_cutover_allowed: boolean
+  full_cutover_blocked_reason: string
+}
+
 export interface ShadowSummary {
   present: boolean
   status: 'none' | 'blocked' | 'ready' | 'corrupt'
   run_count: number
   shadow_gate_ready: boolean
   latest_run: ShadowRunRecord | null
+  rollout?: RolloutProgression
   error?: string
 }
 
@@ -597,6 +613,9 @@ export interface RecordShadowRunInput {
   stop_triggered: boolean
   verdict: ShadowVerdict
   evidence_ref: string
+  canary_pct?: number
+  high_risk_irreversible?: boolean
+  stop_conditions?: string[]
 }
 
 export interface TeamOperatorMeta {
@@ -604,6 +623,7 @@ export interface TeamOperatorMeta {
   email: string
   name: string
   role: OperatorRole | string
+  engagement_scopes?: string[]
   created_at: string
   revoked_at: string
 }
@@ -613,6 +633,123 @@ export interface TeamOperatorCreateInput {
   email: string
   name: string
   role: OperatorRole
+  engagement_scopes?: string[]
+}
+
+export type OpportunitySystemType = 'database' | 'warehouse' | 'api' | 'logs' | 'documents' | 'spreadsheet' | 'other'
+export type OpportunityAccessMode = 'readonly_replica' | 'desensitized_export' | 'api_readonly' | 'blocked'
+
+export interface DataOpportunitySource {
+  source_id: string
+  name: string
+  system_type: OpportunitySystemType
+  data_level?: DataLevel
+  access_mode: OpportunityAccessMode
+  quality_score: number
+  opportunity_score: number
+  priority_score?: number
+  pain_point: string
+  proposed_use_case: string
+  owner?: string
+  blockers?: string[]
+}
+
+export interface DataOpportunityMap {
+  present?: boolean
+  status: 'ready' | 'blocked' | 'corrupt'
+  ready_for_ard: boolean
+  engagement_id: string
+  version?: number
+  summary?: string
+  assessed_by?: string
+  assessed_at?: string
+  source_count: number
+  accessible_count: number
+  blocked_sources: string[]
+  highest_data_level: DataLevel
+  sources?: DataOpportunitySource[]
+  top_opportunities: Array<{
+    source_id: string
+    name: string
+    data_level: DataLevel
+    priority_score: number
+    proposed_use_case: string
+  }>
+  blocked_reasons: string[]
+  error?: string
+}
+
+export type ScorecardDimensionKey =
+  | 'ac'
+  | 'dod'
+  | 'adoption'
+  | 'value'
+  | 'risk_compliance'
+  | 'operability'
+  | 'economics'
+
+export interface ScorecardDimensionEntry {
+  score: number
+  evidence_level: 'E0' | 'E1' | 'E2' | 'E3' | 'E4'
+  gate_type: 'hard_gate' | 'scorecard' | 'post_launch_review'
+  note?: string
+}
+
+export interface AdoptionPlan {
+  stage: 'assisted' | 'supervised' | 'autonomous'
+  embedded_workflow: string
+  target_rate: number
+  current_rate?: number
+}
+
+export interface OperateConfig {
+  monitoring_enabled: boolean
+  regression_suite_ref: string
+  drift_check_enabled: boolean
+  sla_target: string
+  rollback_runbook_ref: string
+  incident_policy?: string
+}
+
+export interface PostLaunchReview {
+  review_id: string
+  engagement_id?: string
+  window: '30d' | '60d' | '90d'
+  actual_adoption_rate: number
+  value_summary: string
+  regression_passed: boolean
+  drift_detected: boolean
+  incidents?: { p0: number; p1: number; p2: number; p3: number }
+  decision: 'continue' | 'tune' | 'rollback'
+  reviewer?: string
+  recorded_at?: string
+}
+
+export interface ScorecardRecord {
+  present?: boolean
+  status: 'valid' | 'corrupt'
+  engagement_id: string
+  dimensions?: Record<ScorecardDimensionKey, ScorecardDimensionEntry>
+  average_score?: number
+  goodhart_guardrails?: string[]
+  adoption_plan?: AdoptionPlan
+  operate_config?: OperateConfig
+  operate_readiness: boolean
+  operate_missing: string[]
+  updated_by?: string
+  updated_at?: string
+  error?: string
+}
+
+export interface ValueOperateSummary {
+  status: 'valid' | 'corrupt'
+  scorecard: ScorecardRecord | null
+  operate_readiness: boolean
+  post_launch_status: string
+  post_launch_count: number
+  windows_completed: string[]
+  latest_review: PostLaunchReview | null
+  reviews: PostLaunchReview[]
 }
 
 export interface TeamOperatorCreateResponse {

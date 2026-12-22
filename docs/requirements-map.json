@@ -1196,6 +1196,67 @@
         "test_poc_contract_14day_rule_and_shadow_run_hard_gate",
         "test_v03_full_14_step_shadow_client_e2e_rehearsal"
       ]
+    },
+    {
+      "id": "R-FDE-V04-OPP-SCORECARD-ROLLOUT-SCOPE",
+      "text": "v0.4 Data Opportunity Map（D-029）、七维验收记分卡与 Adoption/Operate 30-60-90 天复盘（D-035/D-033/D-037）、四段渐进灰度防跳段与不可逆阻断（D-046）及操作员 Engagement 级范围隔离（D-012）",
+      "refs": [
+        {
+          "file": "v2/fde/data_opportunity.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/value_operate.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/poc_shadow.py",
+          "line": 220
+        },
+        {
+          "file": "v2/fde/team_auth.py",
+          "line": 50
+        },
+        {
+          "file": "v2/fde/api.py",
+          "line": 360
+        },
+        {
+          "file": "v2/console/fde_routes.py",
+          "line": 135
+        },
+        {
+          "file": "scripts/fde.py",
+          "line": 180
+        },
+        {
+          "file": "fde-ui/src/components/V04DeliveryPanels.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/TeamGovernancePanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/views/OverviewView.tsx",
+          "line": 395
+        },
+        {
+          "file": "fde-ui/src/api.ts",
+          "line": 365
+        },
+        {
+          "file": "fde-ui/src/types.ts",
+          "line": 600
+        }
+      ],
+      "testIds": [
+        "test_data_opportunity_defaults_missing_level_to_l3_and_ranks",
+        "test_scorecard_goodhart_operate_readiness_and_post_launch_reviews",
+        "test_four_stage_rollout_prevents_skip_and_blocks_irreversible_full_cutover",
+        "test_http_engagement_scope_isolation_and_v04_endpoints",
+        "test_fde_cli_v04_subcommands"
+      ]
     }
   ]
 }

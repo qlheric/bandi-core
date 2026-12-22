@@ -22,7 +22,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from .fs_lock import atomic_write_json, process_file_lock
 
@@ -56,6 +56,7 @@ class ActorContext:
     email: str
     role: str
     auth_kind: str  # "master_token" | "operator_token"
+    engagement_scopes: tuple[str, ...] = ()
 
     @property
     def can_write(self) -> bool:
@@ -70,6 +71,12 @@ class ActorContext:
         if self.auth_kind == "master_token":
             return "console-token"
         return f"op:{self.operator_id}"
+
+    def allows_engagement(self, engagement_id: str) -> bool:
+        """D-012：空范围表示全项目授权（向后兼容）；非空范围则严格白名单放行。"""
+        if not self.engagement_scopes:
+            return True
+        return str(engagement_id or "").strip() in self.engagement_scopes
 
 
 def _now_iso() -> str:
@@ -100,13 +107,37 @@ def _read_operators_raw(data_dir: Path) -> list[dict[str, Any]]:
     return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
 
+def _normalize_scopes(raw: Sequence[str] | None) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise TeamAuthError("invalid", "engagement_scopes 必须是字符串列表")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str):
+            raise TeamAuthError("invalid", f"engagement_scopes[{idx}] 必须是字符串")
+        eid = item.strip()
+        if not eid:
+            continue
+        if not _SAFE_ID_RE.match(eid) or ".." in eid:
+            raise TeamAuthError("invalid", f"engagement_scopes[{idx}] 格式非法：{eid}")
+        if eid not in seen:
+            seen.add(eid)
+            cleaned.append(eid)
+    return cleaned
+
+
 def _public_operator(row: dict[str, Any]) -> dict[str, Any]:
     """脱敏操作员元数据（绝不返回 token_hash 或明文 token）。"""
+    raw_scopes = row.get("engagement_scopes")
+    scopes = [str(s) for s in raw_scopes if isinstance(s, str) and s.strip()] if isinstance(raw_scopes, list) else []
     return {
         "operator_id": str(row.get("operator_id") or ""),
         "email": str(row.get("email") or ""),
         "name": str(row.get("name") or ""),
         "role": str(row.get("role") or ""),
+        "engagement_scopes": scopes,
         "created_at": str(row.get("created_at") or ""),
         "revoked_at": str(row.get("revoked_at") or ""),
     }
@@ -119,6 +150,7 @@ def create_operator(
     email: str,
     name: str,
     role: str,
+    engagement_scopes: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """创建命名操作员并签发一次性 raw_token（磁盘只存 SHA-256 哈希）。"""
     oid = str(operator_id or "").strip()
@@ -133,6 +165,7 @@ def create_operator(
     clean_role = str(role or "").strip()
     if clean_role not in INTERNAL_ROLES:
         raise TeamAuthError("invalid", f"role 必须是 {INTERNAL_ROLES}")
+    clean_scopes = _normalize_scopes(engagement_scopes)
 
     raw_token = "op_" + secrets.token_urlsafe(32)
     token_hash = _sha256_hex(raw_token)
@@ -147,6 +180,7 @@ def create_operator(
             "email": clean_email,
             "name": clean_name,
             "role": clean_role,
+            "engagement_scopes": clean_scopes,
             "token_hash": token_hash,
             "created_at": _now_iso(),
             "revoked_at": "",
@@ -212,11 +246,18 @@ def resolve_console_actor(
     role = str(matched.get("role") or "")
     if role not in INTERNAL_ROLES:
         return None
+    raw_scopes = matched.get("engagement_scopes")
+    scopes = tuple(
+        str(s).strip()
+        for s in (raw_scopes if isinstance(raw_scopes, list) else [])
+        if isinstance(s, str) and s.strip()
+    )
     return ActorContext(
         operator_id=str(matched.get("operator_id") or ""),
         email=str(matched.get("email") or "fde@local"),
         role=role,
         auth_kind="operator_token",
+        engagement_scopes=scopes,
     )
 
 

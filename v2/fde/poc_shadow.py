@@ -29,8 +29,9 @@ from .fs_lock import atomic_write_json, process_file_lock
 
 DEFAULT_POC_MAX_DAYS = 14
 POC_DECISIONS: tuple[str, ...] = ("pending", "go", "conditional_go", "no_go")
-SHADOW_STAGES: tuple[str, ...] = ("sandbox_replay", "shadow", "canary")
+SHADOW_STAGES: tuple[str, ...] = ("sandbox_replay", "shadow", "canary", "full_cutover")
 SHADOW_VERDICTS: tuple[str, ...] = ("pass", "fail", "aborted")
+MAX_CANARY_PCT = 25
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
@@ -212,6 +213,16 @@ def shadow_runs_path(data_dir: Path, engagement_id: str) -> Path:
     return store.engagement_dir(Path(data_dir), _check_eid(engagement_id)) / "shadow-runs.jsonl"
 
 
+def _is_stage_qualified(row: dict[str, Any], stage: str) -> bool:
+    return (
+        row.get("stage") == stage
+        and row.get("verdict") == "pass"
+        and row.get("critical_errors") == 0
+        and row.get("stop_triggered") is False
+        and row.get("rollback_tested") is True
+    )
+
+
 def record_shadow_run(
     data_dir: Path,
     engagement_id: str,
@@ -226,8 +237,11 @@ def record_shadow_run(
     verdict: str,
     evidence_ref: str,
     operator: str = "fde@local",
+    canary_pct: int | None = None,
+    high_risk_irreversible: bool = False,
+    stop_conditions: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """向 append-only `shadow-runs.jsonl` 追加一次影子/灰度运行批次记录。"""
+    """向 append-only `shadow-runs.jsonl` 追加一次影子/灰度运行批次记录（D-006/D-046）。"""
     eid = _check_eid(engagement_id)
     rid = _clean_str(run_id, "run_id", required=True, max_len=128)
     if not _SAFE_ID_RE.match(rid) or ".." in rid:
@@ -246,6 +260,21 @@ def record_shadow_run(
         raise PocShadowError("invalid", "critical_errors 必须是非负整数")
     if not isinstance(rollback_tested, bool) or not isinstance(stop_triggered, bool):
         raise PocShadowError("invalid", "rollback_tested 与 stop_triggered 必须是布尔值")
+    if not isinstance(high_risk_irreversible, bool):
+        raise PocShadowError("invalid", "high_risk_irreversible 必须是布尔值")
+    if canary_pct is not None:
+        if clean_stage != "canary":
+            raise PocShadowError("invalid", "canary_pct 仅允许在 stage=canary 时设置")
+        if isinstance(canary_pct, bool) or not isinstance(canary_pct, int) or canary_pct < 1 or canary_pct > MAX_CANARY_PCT:
+            raise PocShadowError("invalid", f"canary_pct 必须是 1..{MAX_CANARY_PCT} 的整数（D-046）")
+    clean_stop_conditions: list[str] = []
+    if stop_conditions is not None:
+        if not isinstance(stop_conditions, (list, tuple)):
+            raise PocShadowError("invalid", "stop_conditions 必须是字符串列表")
+        clean_stop_conditions = [
+            _clean_str(item, f"stop_conditions[{i}]", required=True, max_len=300)
+            for i, item in enumerate(stop_conditions)
+        ]
     if clean_verdict == "pass" and (critical_errors > 0 or stop_triggered):
         raise PocShadowError("invalid", "存在 critical_errors 或 stop_triggered 时 verdict 不能为 pass")
     clean_ref = _clean_str(evidence_ref, "evidence_ref", required=True, max_len=500)
@@ -257,6 +286,7 @@ def record_shadow_run(
             store.load_engagement(Path(data_dir), eid)
         except ValueError as exc:
             raise PocShadowError("not_found", f"Engagement 不存在：{eid}") from exc
+        existing_runs: list[dict[str, Any]] = []
         # 校验既有行不损坏且 run_id 不重复
         if path.is_file():
             for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
@@ -270,7 +300,31 @@ def record_shadow_run(
                     raise PocShadowError("corrupt", f"shadow-runs.jsonl 第 {line_no} 行非对象")
                 if existing.get("run_id") == rid:
                     raise PocShadowError("already_exists", f"run_id 已存在：{rid}")
-        record = {
+                existing_runs.append(existing)
+
+        # D-046 渐进晋级防跳段与高风险不可逆红线
+        any_irreversible = high_risk_irreversible or any(
+            bool(r.get("high_risk_irreversible")) for r in existing_runs
+        )
+        if clean_stage == "canary":
+            if not any(_is_stage_qualified(r, "shadow") for r in existing_runs):
+                raise PocShadowError(
+                    "stage_prerequisite_unmet",
+                    "D-046 禁止跳段：进入 canary 前必须先有合格通过的 shadow 批次",
+                )
+        elif clean_stage == "full_cutover":
+            if any_irreversible:
+                raise PocShadowError(
+                    "irreversible_full_cutover_forbidden",
+                    "D-046 红线：高风险/不可逆动作禁止自动 full_cutover",
+                )
+            if not any(_is_stage_qualified(r, "canary") for r in existing_runs):
+                raise PocShadowError(
+                    "stage_prerequisite_unmet",
+                    "D-046 禁止跳段：进入 full_cutover 前必须先有合格通过的 canary 批次",
+                )
+
+        record: dict[str, Any] = {
             "run_id": rid,
             "engagement_id": eid,
             "stage": clean_stage,
@@ -283,8 +337,13 @@ def record_shadow_run(
             "verdict": clean_verdict,
             "evidence_ref": clean_ref,
             "operator": clean_op,
+            "high_risk_irreversible": high_risk_irreversible,
             "recorded_at": _now_iso(),
         }
+        if canary_pct is not None:
+            record["canary_pct"] = canary_pct
+        if clean_stop_conditions:
+            record["stop_conditions"] = clean_stop_conditions
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a", encoding="utf-8", newline="\n") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
@@ -293,14 +352,62 @@ def record_shadow_run(
     return record
 
 
+def evaluate_rollout_progression(runs: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """纯函数：按 D-046 四段渐进晋级规则派生当前灰度进度与阻断原因。"""
+    stages_passed = [
+        stage for stage in SHADOW_STAGES if any(_is_stage_qualified(r, stage) for r in runs)
+    ]
+    any_irreversible = any(bool(r.get("high_risk_irreversible")) for r in runs)
+    shadow_ready = "shadow" in stages_passed
+    canary_ready = "canary" in stages_passed
+    full_cutover_passed = "full_cutover" in stages_passed
+    blocked_reason = "high_risk_irreversible" if any_irreversible else ""
+    current_max = stages_passed[-1] if stages_passed else "none"
+    next_stage = "sandbox_replay"
+    if full_cutover_passed:
+        next_stage = "completed"
+    elif canary_ready:
+        next_stage = "blocked_irreversible" if any_irreversible else "full_cutover"
+    elif shadow_ready:
+        next_stage = "canary"
+    elif "sandbox_replay" in stages_passed:
+        next_stage = "shadow"
+    return {
+        "stages_passed": stages_passed,
+        "current_max_stage": current_max,
+        "next_stage": next_stage,
+        "shadow_ready": shadow_ready,
+        "canary_ready": canary_ready,
+        "full_cutover_passed": full_cutover_passed,
+        "high_risk_irreversible": any_irreversible,
+        "full_cutover_allowed": (canary_ready and not any_irreversible),
+        "full_cutover_blocked_reason": blocked_reason,
+    }
+
+
 def summarize_shadow_readiness(data_dir: Path, engagement_id: str) -> dict[str, Any]:
-    """只读派生 D-006 Shadow 硬门摘要；无记录时 shadow_gate_ready=False，损坏时 fail-closed。"""
+    """只读派生 D-006/D-046 Shadow 与四段灰度摘要；无记录时 shadow_gate_ready=False，损坏时 fail-closed。"""
+    empty_rollout = evaluate_rollout_progression([])
     try:
         path = shadow_runs_path(Path(data_dir), engagement_id)
     except PocShadowError:
-        return {"present": False, "status": "none", "run_count": 0, "shadow_gate_ready": False, "latest_run": None}
+        return {
+            "present": False,
+            "status": "none",
+            "run_count": 0,
+            "shadow_gate_ready": False,
+            "latest_run": None,
+            "rollout": empty_rollout,
+        }
     if not path.is_file():
-        return {"present": False, "status": "none", "run_count": 0, "shadow_gate_ready": False, "latest_run": None}
+        return {
+            "present": False,
+            "status": "none",
+            "run_count": 0,
+            "shadow_gate_ready": False,
+            "latest_run": None,
+            "rollout": empty_rollout,
+        }
     runs: list[dict[str, Any]] = []
     try:
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -317,22 +424,18 @@ def summarize_shadow_readiness(data_dir: Path, engagement_id: str) -> dict[str, 
             "run_count": 0,
             "shadow_gate_ready": False,
             "latest_run": None,
+            "rollout": empty_rollout,
             "error": "shadow_runs_corrupt",
         }
-    gate_ready = any(
-        r.get("stage") == "shadow"
-        and r.get("verdict") == "pass"
-        and r.get("critical_errors") == 0
-        and r.get("stop_triggered") is False
-        and r.get("rollback_tested") is True
-        for r in runs
-    )
+    rollout = evaluate_rollout_progression(runs)
+    gate_ready = rollout["shadow_ready"]
     return {
         "present": bool(runs),
         "status": "ready" if gate_ready else ("blocked" if runs else "none"),
         "run_count": len(runs),
         "shadow_gate_ready": gate_ready,
         "latest_run": runs[-1] if runs else None,
+        "rollout": rollout,
     }
 
 
@@ -341,6 +444,7 @@ __all__ = [
     "POC_DECISIONS",
     "SHADOW_STAGES",
     "SHADOW_VERDICTS",
+    "MAX_CANARY_PCT",
     "PocShadowError",
     "poc_contract_path",
     "shadow_runs_path",
@@ -348,5 +452,6 @@ __all__ = [
     "decide_poc_contract",
     "load_poc_contract",
     "record_shadow_run",
+    "evaluate_rollout_progression",
     "summarize_shadow_readiness",
 ]

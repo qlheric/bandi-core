@@ -27,6 +27,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from v2.fde import api as fde_api  # noqa: E402
 from v2.fde import data_lifecycle as fde_lifecycle_ops  # noqa: E402
+from v2.fde import data_opportunity as fde_data_opp  # noqa: E402
 from v2.fde import handover_bundle as fde_bundle  # noqa: E402
 from v2.fde import pg_readonly_intake as fde_pg_intake  # noqa: E402
 from v2.fde import poc_shadow as fde_poc_shadow  # noqa: E402
@@ -34,6 +35,7 @@ from v2.fde import solution_manifest as fde_manifest  # noqa: E402
 from v2.fde import team_auth as fde_team_auth  # noqa: E402
 from v2.fde import template_extract as fde_tpl_extract  # noqa: E402
 from v2.fde import trace as fde_trace  # noqa: E402
+from v2.fde import value_operate as fde_value_op  # noqa: E402
 from v2.fde import writer as fde_writer  # noqa: E402
 
 
@@ -185,6 +187,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_op_add.add_argument("--email", required=True)
     p_op_add.add_argument("--name", required=True)
     p_op_add.add_argument("--role", required=True, choices=("fde", "fde_lead", "reviewer", "tenant_admin", "auditor"))
+    p_op_add.add_argument("--scope", action="append", default=None, help="授权 Engagement 白名单（可重复；不填表示全范围）")
 
     sub.add_parser("operator-list", parents=[common], help="列出团队命名操作员元数据（不含 token）")
 
@@ -212,18 +215,44 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sh = sub.add_parser("shadow-record", parents=[common], help="追加 ShadowRun 影子/灰度运行记录（D-006/D-046）")
     p_sh.add_argument("engagement")
     p_sh.add_argument("--run-id", required=True)
-    p_sh.add_argument("--stage", default="shadow", choices=("sandbox_replay", "shadow", "canary"))
+    p_sh.add_argument("--stage", default="shadow", choices=("sandbox_replay", "shadow", "canary", "full_cutover"))
     p_sh.add_argument("--samples", type=int, required=True)
     p_sh.add_argument("--divergences", type=int, required=True)
     p_sh.add_argument("--critical-errors", type=int, default=0)
     p_sh.add_argument("--rollback-tested", action="store_true", default=False)
     p_sh.add_argument("--stop-triggered", action="store_true", default=False)
+    p_sh.add_argument("--canary-pct", type=int, default=None, help="金丝雀流量比例 1..25（仅 stage=canary）")
+    p_sh.add_argument("--high-risk-irreversible", action="store_true", default=False, help="标记高风险不可逆动作（禁止自动 full_cutover）")
+    p_sh.add_argument("--stop-condition", action="append", default=None, help="停止/回退条件（可重复）")
     p_sh.add_argument("--verdict", required=True, choices=("pass", "fail", "aborted"))
     p_sh.add_argument("--evidence-ref", required=True)
     p_sh.add_argument("--operator", default="fde@local")
 
-    p_sh_sum = sub.add_parser("shadow-summary", parents=[common], help="查看 ShadowRun 硬门摘要")
+    p_sh_sum = sub.add_parser("shadow-summary", parents=[common], help="查看 ShadowRun 与四段灰度硬门摘要")
     p_sh_sum.add_argument("engagement")
+
+    p_opp = sub.add_parser("data-opportunity-save", parents=[common], help="从 JSON 文件保存 Data Opportunity Map（D-029）")
+    p_opp.add_argument("engagement")
+    p_opp.add_argument("--input", required=True, help="含 sources/summary 的 JSON 文件")
+    p_opp.add_argument("--by", default="fde@local")
+
+    p_sc = sub.add_parser("scorecard-save", parents=[common], help="从 JSON 文件保存七维验收记分卡（D-035/D-033/D-037）")
+    p_sc.add_argument("engagement")
+    p_sc.add_argument("--input", required=True, help="含 dimensions/goodhart_guardrails/adoption_plan/operate_config 的 JSON 文件")
+    p_sc.add_argument("--by", default="fde@local")
+
+    p_plr = sub.add_parser("post-launch-review-add", parents=[common], help="追加 30/60/90 天运营与价值复盘（D-035/D-037）")
+    p_plr.add_argument("engagement")
+    p_plr.add_argument("--review-id", required=True)
+    p_plr.add_argument("--window", required=True, choices=("30d", "60d", "90d"))
+    p_plr.add_argument("--adoption-rate", type=float, required=True)
+    p_plr.add_argument("--value-summary", required=True)
+    p_plr.add_argument("--regression-passed", action="store_true", default=False)
+    p_plr.add_argument("--drift-detected", action="store_true", default=False)
+    p_plr.add_argument("--p0", type=int, default=0)
+    p_plr.add_argument("--p1", type=int, default=0)
+    p_plr.add_argument("--decision", required=True, choices=("continue", "tune", "rollback"))
+    p_plr.add_argument("--reviewer", default="fde@local")
 
     return parser
 
@@ -478,6 +507,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 email=args.email,
                 name=args.name,
                 role=args.role,
+                engagement_scopes=args.scope,
             )
             _emit(
                 res,
@@ -538,6 +568,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 verdict=args.verdict,
                 evidence_ref=args.evidence_ref,
                 operator=args.operator,
+                canary_pct=args.canary_pct,
+                high_risk_irreversible=bool(args.high_risk_irreversible),
+                stop_conditions=args.stop_condition,
             )
             _emit({"shadow_run": rec}, as_json, f"已登记 ShadowRun {rec['run_id']}（stage={rec['stage']}, verdict={rec['verdict']}）")
             return 0
@@ -545,6 +578,53 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "shadow-summary":
             summary = fde_poc_shadow.summarize_shadow_readiness(data_dir, args.engagement)
             _emit({"shadow_summary": summary}, as_json, f"Shadow 硬门：ready={summary['shadow_gate_ready']}（runs={summary['run_count']}）")
+            return 0
+
+        if args.cmd == "data-opportunity-save":
+            raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise fde_data_opp.DataOpportunityError("invalid", "输入 JSON 必须是对象")
+            opp = fde_data_opp.save_data_opportunity_map(
+                data_dir,
+                args.engagement,
+                sources=raw.get("sources") or [],
+                summary=raw.get("summary") or "",
+                assessed_by=args.by,
+            )
+            _emit({"data_opportunity": opp}, as_json, f"已保存 Data Opportunity Map v{opp['version']}（ready_for_ard={opp['ready_for_ard']}, highest={opp['highest_data_level']}）")
+            return 0
+
+        if args.cmd == "scorecard-save":
+            raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise fde_value_op.ValueOperateError("invalid", "输入 JSON 必须是对象")
+            sc = fde_value_op.save_scorecard(
+                data_dir,
+                args.engagement,
+                dimensions=raw.get("dimensions") or {},
+                goodhart_guardrails=raw.get("goodhart_guardrails") or [],
+                adoption_plan=raw.get("adoption_plan") or {},
+                operate_config=raw.get("operate_config") or {},
+                updated_by=args.by,
+            )
+            _emit({"scorecard": sc}, as_json, f"已保存七维记分卡（avg={sc['average_score']}, operate_readiness={sc['operate_readiness']}）")
+            return 0
+
+        if args.cmd == "post-launch-review-add":
+            rec = fde_value_op.record_post_launch_review(
+                data_dir,
+                args.engagement,
+                review_id=args.review_id,
+                window=args.window,
+                actual_adoption_rate=args.adoption_rate,
+                value_summary=args.value_summary,
+                regression_passed=bool(args.regression_passed),
+                drift_detected=bool(args.drift_detected),
+                incidents={"p0": args.p0, "p1": args.p1, "p2": 0, "p3": 0},
+                decision=args.decision,
+                reviewer=args.reviewer,
+            )
+            _emit({"review": rec}, as_json, f"已登记 {rec['window']} 运营复盘 {rec['review_id']}（decision={rec['decision']}）")
             return 0
 
     except (
@@ -556,6 +636,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         fde_tpl_extract.TemplateExtractError,
         fde_team_auth.TeamAuthError,
         fde_poc_shadow.PocShadowError,
+        fde_data_opp.DataOpportunityError,
+        fde_value_op.ValueOperateError,
         KeyError,
         OSError,
         ValueError,
