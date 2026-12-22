@@ -20,6 +20,13 @@
 - **WHEN** 推荐新索引的大表已有 ≥ 6 个索引
 - **THEN** 推荐证据 MUST 包含 `write_amplification_warning=true` 与 `existing_index_count`。
 
+### Requirement: Read-Only PostgreSQL Capture Sanitization and Intake Package Builder (D-027)
+系统 MUST 通过 `v2/fde/pg_readonly_intake.py` 强制禁止 `5432`/`55432` 端口，对采样 SQL 脱敏字面量常量并将 `EXPLAIN (FORMAT JSON)` 转换为标准五文件入场包；生成包默认 `dba_review.decision="pending"`、`contains_raw_customer_data=false`、`l3_acceptance=false`，绝不伪造 DBA 批准。
+
+#### Scenario: Forbidden PostgreSQL port rejected
+- **WHEN** 调用 `validate_readonly_pg_target` 指向 `5432` 或 `55432`
+- **THEN** 系统 MUST 拒绝并抛出 `PgIntakeError("forbidden_port")`。
+
 ### Requirement: Honest Evidence Level and Non-L3 Claims
 在未获取经授权的真实历史脱敏回放包、独立 DBA ground truth 与独立复核之前，所有合成实验、模拟 PostgreSQL 基准与 L3 入场包校验输出 MUST 恒标注 `l3_acceptance=false`，不得冒充真实 L3 或生产效果。
 

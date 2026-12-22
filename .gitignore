@@ -41,6 +41,8 @@
 # OpenSpec SDD 活规格与项目级技能（方案 A；遥测已关闭）
 !openspec/**
 !.agents/**
+# 私有化部署模板（D-045；仅入库受控模板，deploy/.env 仍在下方硬排除）
+!deploy/**
 
 # ── 白名单之后仍要「硬排除」的 ────────────────────────────────
 # 坑：`!tests/**` 这类白名单会把 tests/ 下的 `__pycache__/*.pyc` 一起放进来。
@@ -54,6 +56,9 @@ __pycache__/
 .venv/
 var/
 *.log
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
 console/**/node_modules/
 console/**/target/
 

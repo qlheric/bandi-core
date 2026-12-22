@@ -26,8 +26,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from v2.fde import api as fde_api  # noqa: E402
+from v2.fde import data_lifecycle as fde_lifecycle_ops  # noqa: E402
 from v2.fde import handover_bundle as fde_bundle  # noqa: E402
+from v2.fde import pg_readonly_intake as fde_pg_intake  # noqa: E402
 from v2.fde import solution_manifest as fde_manifest  # noqa: E402
+from v2.fde import template_extract as fde_tpl_extract  # noqa: E402
 from v2.fde import trace as fde_trace  # noqa: E402
 from v2.fde import writer as fde_writer  # noqa: E402
 
@@ -143,6 +146,37 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_hver = sub.add_parser("handover-verify", parents=[common], help="独立离线验真交接 ZIP 包")
     p_hver.add_argument("bundle_zip", help="待验真的 ZIP 路径")
+
+    p_pg = sub.add_parser("pg-intake-build", parents=[common], help="将只读 PG 采样 JSON 转为脱敏 L3 入场包（待 DBA 复核）")
+    p_pg.add_argument("--input", required=True, help="含 tables 与 queries 的采样 JSON 文件")
+    p_pg.add_argument("--out-dir", required=True, help="输出五文件入场包目录")
+    p_pg.add_argument("--package-id", required=True)
+    p_pg.add_argument("--source-system", default="pg-readonly")
+    p_pg.add_argument("--owner", default="fde@local")
+    p_pg.add_argument("--window-start", required=True)
+    p_pg.add_argument("--window-end", required=True)
+    p_pg.add_argument("--reviewer", default="fde@local", help="脱敏复核人")
+
+    p_lh = sub.add_parser("legal-hold", parents=[common], help="开启/解除/查询 Engagement 法务保全（D-047）")
+    p_lh.add_argument("engagement")
+    p_lh.add_argument("--enable", action="store_true", default=False)
+    p_lh.add_argument("--disable", action="store_true", default=False)
+    p_lh.add_argument("--reason", default="")
+    p_lh.add_argument("--actor", default="fde@local")
+
+    p_purge = sub.add_parser("purge", parents=[common], help="受控彻底删除 Engagement（受 Legal Hold 与二次确认保护）")
+    p_purge.add_argument("engagement")
+    p_purge.add_argument("--confirm", required=True, help="必须与 engagement ID 完全一致")
+    p_purge.add_argument("--reason", required=True)
+    p_purge.add_argument("--actor", default="fde@local")
+
+    p_tex = sub.add_parser("template-extract", parents=[common], help="从 Engagement 一键脱敏沉淀 pattern 模板（D-048/D-049）")
+    p_tex.add_argument("engagement")
+    p_tex.add_argument("--template-id", required=True)
+    p_tex.add_argument("--name", required=True)
+    p_tex.add_argument("--owner", required=True)
+    p_tex.add_argument("--version", default="0.1.0")
+    p_tex.add_argument("--verified-by", default="fde@local")
 
     return parser
 
@@ -319,10 +353,84 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
+        if args.cmd == "pg-intake-build":
+            raw_cap = json.loads(Path(args.input).read_text(encoding="utf-8"))
+            res = fde_pg_intake.build_desensitized_intake_package(
+                raw_cap,
+                Path(args.out_dir),
+                package_id=args.package_id,
+                source_system=args.source_system,
+                owner=args.owner,
+                window_start=args.window_start,
+                window_end=args.window_end,
+                anonymization_reviewer=args.reviewer,
+            )
+            _emit(
+                {"intake_package": res},
+                as_json,
+                f"已生成脱敏入场包 {res['package_id']}（queries={res['query_count']}, dba_decision={res['dba_decision']}, l3_acceptance=False）",
+            )
+            return 0
+
+        if args.cmd == "legal-hold":
+            if args.enable and args.disable:
+                raise fde_lifecycle_ops.LifecycleError("invalid", "--enable 与 --disable 不可同时指定")
+            if args.enable or args.disable:
+                hold = fde_lifecycle_ops.set_legal_hold(
+                    data_dir,
+                    args.engagement,
+                    enabled=bool(args.enable),
+                    reason=args.reason,
+                    actor=args.actor,
+                )
+            else:
+                hold = fde_lifecycle_ops.get_legal_hold(data_dir, args.engagement)
+            _emit(
+                {"legal_hold": hold},
+                as_json,
+                f"Engagement {args.engagement} Legal Hold: enabled={hold['enabled']}",
+            )
+            return 0
+
+        if args.cmd == "purge":
+            rec = fde_lifecycle_ops.purge_engagement(
+                data_dir,
+                args.engagement,
+                confirm_engagement_id=args.confirm,
+                reason=args.reason,
+                actor=args.actor,
+            )
+            _emit(
+                {"purge": rec},
+                as_json,
+                f"已彻底清理 Engagement {args.engagement}（removed_dirs={rec['removed_dirs']}，存证已入 deletion-ledger.jsonl）",
+            )
+            return 0
+
+        if args.cmd == "template-extract":
+            res = fde_tpl_extract.extract_and_save_pattern_template(
+                data_dir,
+                args.engagement,
+                template_id=args.template_id,
+                name=args.name,
+                owner=args.owner,
+                version=args.version,
+                verified_by=args.verified_by,
+            )
+            _emit(
+                res,
+                as_json,
+                f"已从 {args.engagement} 脱敏沉淀 pattern 模板 {args.template_id}@{args.version}",
+            )
+            return 0
+
     except (
         fde_writer.FdeWriteError,
         fde_manifest.ManifestError,
         fde_bundle.BundleError,
+        fde_pg_intake.PgIntakeError,
+        fde_lifecycle_ops.LifecycleError,
+        fde_tpl_extract.TemplateExtractError,
         KeyError,
         OSError,
         ValueError,

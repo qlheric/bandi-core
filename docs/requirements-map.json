@@ -1129,6 +1129,34 @@
         "test_portal_store_hash_index_fast_lookup_and_fresh_disk_read",
         "test_index_advisor_hidden_cte_write_guard_predicate_extractor_and_write_amp"
       ]
+    },
+    {
+      "id": "R-FDE-V02D-INTAKE-LIFECYCLE-TEMPLATE-DEPLOY",
+      "text": "v0.2-d 只读 PG 采样脱敏入场包（D-027）、数据生命周期与 Legal Hold（D-047）、一键脱敏沉淀 pattern 模板（D-048/D-049）与私有化双监听部署件（D-045）",
+      "refs": [
+        {
+          "file": "v2/fde/pg_readonly_intake.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/data_lifecycle.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/template_extract.py",
+          "line": 1
+        },
+        {
+          "file": "deploy/docker-compose.yml",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_pg_readonly_intake_port_guard_redaction_explain_and_l3_honesty",
+        "test_data_lifecycle_legal_hold_fail_closed_and_controlled_purge",
+        "test_template_extract_desensitizes_customer_and_forces_pattern_level",
+        "test_v02d_cli_and_http_isolation_and_deploy_artifacts"
+      ]
     }
   ]
 }

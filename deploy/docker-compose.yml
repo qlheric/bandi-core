@@ -1,0 +1,75 @@
+# Bandi FDE 私有化双监听隔离部署编排（D-045 / D-050）
+# 架构边界：
+# 1. bandi-console（18086）：仅绑定宿主机 127.0.0.1（内部运维 / FDE 工作台，强制 X-Console-Token 读/写鉴权）
+# 2. bandi-portal（18087）：--portal-only 隔离进程（非 /portal/* 与 /api/portal/* 一律 404，供反向代理面向客户暴露）
+# 3. 共享持久卷 bandi_data，跨进程写入由 v2/fde/fs_lock.py 串行保护；所有密钥均通过外部环境变量注入。
+
+services:
+  bandi-console:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: bandi-fde:v0.2
+    container_name: bandi-console
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:18086:18086"
+    environment:
+      BANDI_CONSOLE_TOKEN: "${BANDI_CONSOLE_TOKEN:?必须设置内部控制台高强度 token}"
+      PORTAL_PUBLIC_BASE_URL: "${PORTAL_PUBLIC_BASE_URL:-http://127.0.0.1:18087}"
+      PORTAL_FEISHU_WEBHOOK_URL: "${PORTAL_FEISHU_WEBHOOK_URL:-}"
+    volumes:
+      - bandi_data:/var/lib/bandi
+    command:
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "18086"
+      - "--data-dir"
+      - "/var/lib/bandi"
+      - "--require-read-auth"
+
+  bandi-portal:
+    image: bandi-fde:v0.2
+    container_name: bandi-portal
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - bandi-console
+    ports:
+      - "${PORTAL_BIND_ADDR:-127.0.0.1}:18087:18087"
+    environment:
+      PORTAL_SMTP_HOST: "${PORTAL_SMTP_HOST:-}"
+      PORTAL_SMTP_PORT: "${PORTAL_SMTP_PORT:-465}"
+      PORTAL_SMTP_USER: "${PORTAL_SMTP_USER:-}"
+      PORTAL_SMTP_PASSWORD: "${PORTAL_SMTP_PASSWORD:-}"
+      PORTAL_SMTP_FROM: "${PORTAL_SMTP_FROM:-}"
+      PORTAL_SMTP_TLS: "${PORTAL_SMTP_TLS:-ssl}"
+      PORTAL_SCANNER_CMD: "${PORTAL_SCANNER_CMD:-}"
+      PORTAL_FEISHU_WEBHOOK_URL: "${PORTAL_FEISHU_WEBHOOK_URL:-}"
+    volumes:
+      - bandi_data:/var/lib/bandi
+    command:
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "18087"
+      - "--data-dir"
+      - "/var/lib/bandi"
+      - "--portal-only"
+
+volumes:
+  bandi_data:

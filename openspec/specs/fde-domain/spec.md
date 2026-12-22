@@ -63,3 +63,10 @@
 #### Scenario: Tampered handover bundle fails offline verification
 - **WHEN** 交接包内任一成员被改动字节、被夹带未声明文件或含 `../` 路径穿越成员
 - **THEN** `verify_handover_bundle` MUST 拒绝并抛出 `BundleError`（`integrity_error` 或 `unsafe_archive`）。
+
+### Requirement: Data Lifecycle, Legal Hold, and Desensitized Pattern Extraction (D-047 / D-048 / D-049)
+系统 MUST 通过 `v2/fde/data_lifecycle.py` 提供 Engagement 级 Legal Hold（损坏时 fail-closed 视作启用）与受控彻底删除（强制二次确认、Legal Hold 硬阻塞、脱敏删除存证 `deletion-ledger.jsonl`）；并通过 `v2/fde/template_extract.py` 支持从 Engagement 一键脱敏沉淀 `level="pattern"` 模板（匿名化 `customer_ref`，绝不自动认证或升级）。
+
+#### Scenario: Legal hold blocks engagement purge
+- **WHEN** Engagement 启用了 Legal Hold 或 `legal-hold.json` 已损坏，调用 `purge_engagement`
+- **THEN** 系统 MUST 拒绝删除并抛出 `LifecycleError`（`legal_hold_active` / `legal_hold_corrupt`），目录保持完好。
