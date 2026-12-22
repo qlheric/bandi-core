@@ -10,13 +10,16 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 # ---- 确定性规则常量（改动需同步文档与 fixture 期望）----
 MIN_TABLE_ROWS = 100_000
 MAX_SELECTIVITY_FOR_INDEX = 0.30
 MAX_INDEX_COLUMNS = 4
+#: 单表已有索引数达到该阈值时，在推荐证据中附加写放大提醒，供 DBA 权衡（不改变推荐判定）。
+HIGH_INDEX_COUNT_THRESHOLD = 6
 
 VALID_SOURCES = ("synthetic", "desensitized_replay", "counterfactual")
 VALID_EXPECTED_ACTIONS = ("recommend", "no_action", "reject_readonly")
@@ -217,6 +220,96 @@ def _sql_first_keyword(sql: str) -> str:
     return token.strip("();,").lower()
 
 
+def _strip_sql_comments_and_literals(sql: str) -> str:
+    """剥离 SQL 注释（-- / /* */）与单引号字面量，避免把常量文本误判为写关键字或列名。"""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if ch == "-" and nxt == "-":
+            nl = sql.find("\n", i + 2)
+            out.append(" ")
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and nxt == "*":
+            end = sql.find("*/", i + 2)
+            out.append(" ")
+            i = n if end < 0 else end + 2
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append(" '' ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+_HIDDEN_WRITE_RE = re.compile(
+    r"(?:^|[;(])\s*(insert|update|delete|create|drop|alter|truncate|grant|revoke)\b",
+    re.IGNORECASE,
+)
+
+
+def _sql_has_write_or_ddl(sql: str) -> bool:
+    """检测明显或隐藏写/DDL（含 CTE `WITH x AS (DELETE ...)` 与 `; DROP ...`）。"""
+    if _sql_first_keyword(sql) in WRITE_OR_DDL_KEYWORDS:
+        return True
+    cleaned = _strip_sql_comments_and_literals(sql)
+    return bool(_HIDDEN_WRITE_RE.search(cleaned))
+
+
+def extract_sql_predicates(sql: str, schema_columns: Sequence[str]) -> dict[str, list[str]]:
+    """纯只读词法提取 SQL 中的 join / filter / order 候选列（仅保留存在于 schema 的列）。
+
+    供真实慢查询前置导入解析使用；不连接数据库、不执行 SQL，绝不改写原 SQL。
+    """
+    valid = {str(col).strip().lower(): str(col).strip() for col in schema_columns if str(col).strip()}
+    if not sql or not valid:
+        return {"join_columns": [], "filter_columns": [], "order_columns": []}
+    cleaned = _strip_sql_comments_and_literals(sql)
+
+    def _collect(segment: str) -> list[str]:
+        found: list[str] = []
+        for match in re.finditer(r"(?:\b[A-Za-z_][A-Za-z0-9_]*\.)?([A-Za-z_][A-Za-z0-9_]*)\b", segment):
+            ident = match.group(1).lower()
+            if ident in valid and valid[ident] not in found:
+                found.append(valid[ident])
+        return found
+
+    join_cols: list[str] = []
+    for m in re.finditer(r"\bON\b(.*?)(?=\b(?:JOIN|LEFT|RIGHT|INNER|OUTER|CROSS|WHERE|GROUP|ORDER|LIMIT)\b|;|$)", cleaned, re.IGNORECASE | re.DOTALL):
+        for col in _collect(m.group(1)):
+            if col not in join_cols:
+                join_cols.append(col)
+
+    filter_cols: list[str] = []
+    m_where = re.search(r"\bWHERE\b(.*?)(?=\b(?:GROUP|HAVING|ORDER|LIMIT)\b|;|$)", cleaned, re.IGNORECASE | re.DOTALL)
+    if m_where:
+        filter_cols = _collect(m_where.group(1))
+
+    order_cols: list[str] = []
+    m_order = re.search(r"\bORDER\s+BY\b(.*?)(?=\b(?:LIMIT|OFFSET|FETCH)\b|;|$)", cleaned, re.IGNORECASE | re.DOTALL)
+    if m_order:
+        order_cols = _collect(m_order.group(1))
+
+    return {
+        "join_columns": join_cols,
+        "filter_columns": filter_cols,
+        "order_columns": order_cols,
+    }
+
+
 def _normalize_node_type(node_type: Any) -> str:
     """节点类型规整：大小写不敏感、空白折叠。"""
     return " ".join(str(node_type or "").split()).lower()
@@ -234,13 +327,13 @@ def analyze_case(case: Any) -> dict[str, Any]:
     case_id = case["case_id"]
     source = case["source"]
     statement_type = case["statement_type"].strip().lower()
-    first_keyword = _sql_first_keyword(case.get("sql", ""))
+    sql_text = case.get("sql", "")
     base: dict[str, Any] = {
         "case_id": case_id,
         "source": source,
         "readonly_guard": True,
     }
-    if statement_type != "select" or first_keyword in WRITE_OR_DDL_KEYWORDS:
+    if statement_type != "select" or _sql_has_write_or_ddl(sql_text):
         return {
             **base,
             "verdict": "rejected_readonly",
@@ -314,17 +407,21 @@ def analyze_case(case: Any) -> dict[str, Any]:
                 name = "(" + ",".join(idx.get("columns", []) or []) + ")"
             existing_names.append(name)
 
+        evidence_payload: dict[str, Any] = {
+            "rows": node.get("rows"),
+            "selectivity": selectivity,
+            "node_type": "Seq Scan",
+            "existing_indexes": existing_names,
+        }
+        if len(indexes) >= HIGH_INDEX_COUNT_THRESHOLD:
+            evidence_payload["write_amplification_warning"] = True
+            evidence_payload["existing_index_count"] = len(indexes)
         recommendations.append(
             {
                 "table": table,
                 "columns": candidate,
                 "reason": "seq_scan_large_table",
-                "evidence": {
-                    "rows": node.get("rows"),
-                    "selectivity": selectivity,
-                    "node_type": "Seq Scan",
-                    "existing_indexes": existing_names,
-                },
+                "evidence": evidence_payload,
             }
         )
 

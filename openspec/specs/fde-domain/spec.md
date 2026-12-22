@@ -56,3 +56,10 @@
 #### Scenario: L3 fork disables core upgrade support regardless of input
 - **WHEN** 保存或校验 `customization_tier="L3"` 的 `SolutionManifest`（即使输入显式传入 `upgrade_supported=true`）
 - **THEN** 系统 MUST 将 `upgrade_supported` 固定派生为 `false`。
+
+### Requirement: Offline Verifiable Handover Bundle (D-036 / D-038)
+系统 MUST 通过 `v2/fde/handover_bundle.py`、`scripts/fde.py` 与内部 token 保护路由提供离线交接 ZIP 归档导出与独立离线验真；默认导出 MUST 脱敏并排除内部证据、邀请/会话/OTP/凭据；损坏的 `SolutionManifest` 或 `events.jsonl` MUST 拒绝导出；离线验真 MUST 防 Zip Slip/Zip Bomb 并逐文件与整包校验 SHA-256 及事件哈希链。
+
+#### Scenario: Tampered handover bundle fails offline verification
+- **WHEN** 交接包内任一成员被改动字节、被夹带未声明文件或含 `../` 路径穿越成员
+- **THEN** `verify_handover_bundle` MUST 拒绝并抛出 `BundleError`（`integrity_error` 或 `unsafe_archive`）。

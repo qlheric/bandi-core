@@ -1095,6 +1095,40 @@
         "test_solution_manifest_cli_and_http_routes_with_portal_only_isolation",
         "test_writer_syncs_phase1_and_evidence_events_and_fails_closed_on_corrupt_log"
       ]
+    },
+    {
+      "id": "R-FDE-HANDOVER-BUNDLE-PERF-ADVISOR",
+      "text": "v0.2-c 离线可验真交接归档包、事件账/Portal 读路径缓存索引优化与只读索引顾问 CTE 写拦截及写放大提醒",
+      "refs": [
+        {
+          "file": "v2/fde/handover_bundle.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/portal_events.py",
+          "line": 46
+        },
+        {
+          "file": "v2/portal/store.py",
+          "line": 40
+        },
+        {
+          "file": "v2/fde/index_advisor.py",
+          "line": 220
+        },
+        {
+          "file": "fde-ui/src/views/OverviewView.tsx",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_handover_bundle_export_sanitizes_and_verifies_offline",
+        "test_handover_bundle_negative_controls_detect_tampering_and_corrupt_sources",
+        "test_handover_bundle_cli_and_http_isolation",
+        "test_select_lifecycle_cache_hits_and_invalidates_on_append",
+        "test_portal_store_hash_index_fast_lookup_and_fresh_disk_read",
+        "test_index_advisor_hidden_cte_write_guard_predicate_extractor_and_write_amp"
+      ]
     }
   ]
 }

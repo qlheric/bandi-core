@@ -26,6 +26,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from v2.fde import api as fde_api  # noqa: E402
+from v2.fde import handover_bundle as fde_bundle  # noqa: E402
 from v2.fde import solution_manifest as fde_manifest  # noqa: E402
 from v2.fde import trace as fde_trace  # noqa: E402
 from v2.fde import writer as fde_writer  # noqa: E402
@@ -134,6 +135,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_mshow = sub.add_parser("manifest-show", parents=[common], help="查看 SolutionManifest")
     p_mshow.add_argument("engagement")
+
+    p_hexp = sub.add_parser("handover-export", parents=[common], help="导出可离线验真的交接 ZIP 包")
+    p_hexp.add_argument("engagement")
+    p_hexp.add_argument("--out", required=True, help="输出 ZIP 文件路径")
+    p_hexp.add_argument("--include-internal", action="store_true", default=False, help="可选包含内部证据元数据")
+
+    p_hver = sub.add_parser("handover-verify", parents=[common], help="独立离线验真交接 ZIP 包")
+    p_hver.add_argument("bundle_zip", help="待验真的 ZIP 路径")
 
     return parser
 
@@ -287,7 +296,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
-    except (fde_writer.FdeWriteError, fde_manifest.ManifestError, KeyError, OSError, ValueError) as exc:
+        if args.cmd == "handover-export":
+            res = fde_bundle.export_handover_bundle(
+                data_dir,
+                args.engagement,
+                Path(args.out),
+                include_internal=bool(args.include_internal),
+            )
+            _emit(
+                {"bundle": res},
+                as_json,
+                f"已导出交接包 {res['filename']}（files={res['file_count']}, sha256={res['bundle_sha256'][:12]}）",
+            )
+            return 0
+
+        if args.cmd == "handover-verify":
+            res = fde_bundle.verify_handover_bundle(Path(args.bundle_zip))
+            _emit(
+                {"verification": res},
+                as_json,
+                f"交接包验真通过：{res['engagement_id']}（files={res['file_count']}, sha256={res['bundle_sha256'][:12]}）",
+            )
+            return 0
+
+    except (
+        fde_writer.FdeWriteError,
+        fde_manifest.ManifestError,
+        fde_bundle.BundleError,
+        KeyError,
+        OSError,
+        ValueError,
+    ) as exc:
         code = getattr(exc, "code", "error")
         print(f"错误：{code}: {exc}", file=sys.stderr)
         return 2

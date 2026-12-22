@@ -10,8 +10,15 @@
 索引顾问 MUST 仅对 `SELECT` 查询产出 `(table, columns)` 建议，拒绝写/DDL 语句（`rejected_readonly`），不执行任何 SQL/DDL，不输出可直接执行的 DDL 语句。
 
 #### Scenario: Write or DDL statement rejected
-- **WHEN** 输入包含 `UPDATE` / `CREATE INDEX` / `DROP` 等非只读语句
-- **THEN** 规则引擎 MUST 返回 `verdict="rejected_readonly"` 且 `recommendations=[]`。
+- **WHEN** 输入包含 `UPDATE` / `CREATE INDEX` / `DROP`、多语句 DDL 或 CTE 隐藏写（`WITH ... AS (DELETE/UPDATE/INSERT ...)`）
+- **THEN** 规则引擎 MUST 返回 `verdict="rejected_readonly"` 且 `recommendations=[]`，同时字符串字面量内的关键字（如 `status = 'delete'`）不得误杀合法只读 `SELECT`。
+
+### Requirement: Read-Only SQL Predicate Extraction and Write-Amplification Advisory
+索引顾问 SHOULD 提供纯词法只读 `extract_sql_predicates` 供慢查询前置导入解析，并在单表已有索引数达到阈值（≥ 6）时在推荐证据中附加 `write_amplification_warning=true` 提示 DBA 权衡写入放大成本。
+
+#### Scenario: High-index-count table flags write amplification warning
+- **WHEN** 推荐新索引的大表已有 ≥ 6 个索引
+- **THEN** 推荐证据 MUST 包含 `write_amplification_warning=true` 与 `existing_index_count`。
 
 ### Requirement: Honest Evidence Level and Non-L3 Claims
 在未获取经授权的真实历史脱敏回放包、独立 DBA ground truth 与独立复核之前，所有合成实验、模拟 PostgreSQL 基准与 L3 入场包校验输出 MUST 恒标注 `l3_acceptance=false`，不得冒充真实 L3 或生产效果。

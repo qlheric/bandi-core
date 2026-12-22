@@ -14,6 +14,7 @@ import type {
   EngagementSummary,
   Evidence,
   GoLivePacket,
+  HandoverBundleMeta,
   InviteIssueInput,
   InviteIssueResponse,
   InvitesResponse,
@@ -291,6 +292,15 @@ export async function saveSolutionManifest(
   input: SaveSolutionManifestInput,
 ): Promise<{ solution_manifest: SolutionManifest }> {
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/manifest`, input)
+}
+
+export async function exportHandoverBundle(
+  id: string,
+  includeInternal = false,
+): Promise<{ bundle: HandoverBundleMeta }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/handover-bundle`, {
+    include_internal: includeInternal,
+  })
 }
 
 export async function promoteTaskToEvidence(

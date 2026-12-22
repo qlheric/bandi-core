@@ -37,6 +37,25 @@ from .models import Invite, Session
 # 模块级可重入锁：所有“读-改-写”与审计追加都在它下面完成
 LOCK = threading.RLock()
 
+# v0.2-c：进程内 O(1) 哈希→文件名索引（仅加速定位，命中后仍直读最新磁盘 JSON，
+# 绝不缓存对象正文，跨进程修改立即可见；未命中自动回退目录全扫并回填）
+_INVITE_HASH_INDEX: dict[tuple[str, str], str] = {}
+_SESSION_HASH_INDEX: dict[tuple[str, str], str] = {}
+_HASH_INDEX_MAX = 4096
+
+
+def _dir_key(folder: Path) -> str:
+    return os.path.normcase(os.path.abspath(folder))
+
+
+def _remember_index(index: dict[tuple[str, str], str], folder: Path, token_hash: str, filename: str) -> None:
+    if not token_hash:
+        return
+    with LOCK:
+        if len(index) >= _HASH_INDEX_MAX:
+            index.clear()
+        index[(_dir_key(folder), token_hash)] = filename
+
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -162,9 +181,11 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 def save_invite(data_dir: Path, invite: Invite) -> Path:
     if not is_safe_id(invite.invite_id):
         raise ValueError("invite_id 非法")
-    path = invites_dir(data_dir) / f"{invite.invite_id}.json"
+    folder = invites_dir(data_dir)
+    path = folder / f"{invite.invite_id}.json"
     with LOCK:
         _write_json(path, invite.as_dict())
+    _remember_index(_INVITE_HASH_INDEX, folder, invite.token_hash, path.name)
     return path
 
 
@@ -186,8 +207,29 @@ def iter_invites(data_dir: Path) -> Iterator[Invite]:
 
 
 def find_invite_by_hash(data_dir: Path, token_hash: str) -> Invite | None:
-    """全量扫描按哈希查找（v0.1 体量足够；规模上来再加索引）。"""
-    for invite in iter_invites(data_dir):
+    """按哈希查找邀请：优先 O(1) 内存索引直读磁盘最新文件，未命中回退目录扫描并回填索引。"""
+    if not token_hash:
+        return None
+    folder = invites_dir(data_dir)
+    key = (_dir_key(folder), token_hash)
+    with LOCK:
+        cached_name = _INVITE_HASH_INDEX.get(key)
+    if cached_name:
+        data = _read_json(folder / cached_name)
+        if data is not None:
+            invite = Invite.from_dict(data)
+            if invite.token_hash == token_hash:
+                return invite
+        with LOCK:
+            _INVITE_HASH_INDEX.pop(key, None)
+    if not folder.is_dir():
+        return None
+    for path in sorted(folder.glob("*.json")):
+        data = _read_json(path)
+        if data is None:
+            continue
+        invite = Invite.from_dict(data)
+        _remember_index(_INVITE_HASH_INDEX, folder, invite.token_hash, path.name)
         if invite.token_hash == token_hash:
             return invite
     return None
@@ -198,9 +240,11 @@ def find_invite_by_hash(data_dir: Path, token_hash: str) -> Invite | None:
 def save_session(data_dir: Path, session: Session) -> Path:
     if not is_safe_id(session.session_id):
         raise ValueError("session_id 非法")
-    path = sessions_dir(data_dir) / f"{session.session_id}.json"
+    folder = sessions_dir(data_dir)
+    path = folder / f"{session.session_id}.json"
     with LOCK:
         _write_json(path, session.as_dict())
+    _remember_index(_SESSION_HASH_INDEX, folder, session.token_hash, path.name)
     return path
 
 
@@ -215,7 +259,29 @@ def iter_sessions(data_dir: Path) -> Iterator[Session]:
 
 
 def find_session_by_hash(data_dir: Path, token_hash: str) -> Session | None:
-    for session in iter_sessions(data_dir):
+    """按哈希查找会话：优先 O(1) 内存索引直读磁盘最新文件，未命中回退目录扫描并回填索引。"""
+    if not token_hash:
+        return None
+    folder = sessions_dir(data_dir)
+    key = (_dir_key(folder), token_hash)
+    with LOCK:
+        cached_name = _SESSION_HASH_INDEX.get(key)
+    if cached_name:
+        data = _read_json(folder / cached_name)
+        if data is not None:
+            session = Session.from_dict(data)
+            if session.token_hash == token_hash:
+                return session
+        with LOCK:
+            _SESSION_HASH_INDEX.pop(key, None)
+    if not folder.is_dir():
+        return None
+    for path in sorted(folder.glob("*.json")):
+        data = _read_json(path)
+        if data is None:
+            continue
+        session = Session.from_dict(data)
+        _remember_index(_SESSION_HASH_INDEX, folder, session.token_hash, path.name)
         if session.token_hash == token_hash:
             return session
     return None

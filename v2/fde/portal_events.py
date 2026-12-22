@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +41,21 @@ __all__ = [
     "approval_event_payload",
     "record_approval_signoff",
     "select_lifecycle",
+    "clear_lifecycle_cache",
 ]
+
+# v0.2-c：按 (norm_abs_path, mtime_ns, size) 缓存已校验合法事件账的 event_phase，
+# 消除 list_engagements/detail 重复全量重算 SHA-256 链的 O(N) 开销；
+# 只缓存合法非空账本，任何写入改变 mtime_ns 或 size 立即穿透重验，纯内存零落盘。
+_LIFECYCLE_CACHE_LOCK = threading.Lock()
+_LIFECYCLE_CACHE: dict[str, tuple[int, int, str]] = {}
+_LIFECYCLE_CACHE_MAX = 256
+
+
+def clear_lifecycle_cache() -> None:
+    """清空进程内事件账生命周期投影缓存（纯内存，供测试或手动刷新使用）。"""
+    with _LIFECYCLE_CACHE_LOCK:
+        _LIFECYCLE_CACHE.clear()
 
 #: Portal 写入事件的 actor 固定值
 EVENT_ACTOR = "portal"
@@ -184,29 +200,47 @@ def select_lifecycle(data_dir: Path, engagement_id: Any, legacy_stage: Any) -> d
 
     shadow["event_log_present"] = True
     try:
-        if log_path.is_file() and log_path.stat().st_size == 0:
+        if not log_path.is_file():
+            return _fallback("corrupt", "event_log_error")
+        st = log_path.stat()
+        if st.st_size == 0:
             # 0 字节文件：按契约视为“存在但空账”，不选 event_log，不改写文件
             return _fallback("empty")
+        cache_key = os.path.normcase(os.path.abspath(log_path))
+        file_mtime_ns = st.st_mtime_ns
+        file_size = st.st_size
     except OSError:
         return _fallback("corrupt", "event_log_error")
-    try:
-        records = fde_events.load_events(Path(data_dir), engagement_id)
-    except fde_events.EventLogError as exc:
-        return _fallback("corrupt", str(getattr(exc, "code", "") or "event_log_error"))
-    except (OSError, ValueError, TypeError):
-        return _fallback("corrupt", "event_log_error")
-    if not records:
-        return _fallback("empty")
-    try:
-        projection = fde_events.project_events(engagement_id.strip(), records)
-    except fde_events.EventLogError as exc:
-        return _fallback("corrupt", str(getattr(exc, "code", "") or "event_log_error"))
-    except (OSError, ValueError, TypeError):
-        return _fallback("corrupt", "event_log_error")
 
-    event_phase = _phase_key(projection)
+    event_phase = ""
+    with _LIFECYCLE_CACHE_LOCK:
+        cached = _LIFECYCLE_CACHE.get(cache_key)
+        if cached is not None and cached[0] == file_mtime_ns and cached[1] == file_size:
+            event_phase = cached[2]
+
     if not event_phase:
-        return _fallback("corrupt", "invalid_projection")
+        try:
+            records = fde_events.load_events(Path(data_dir), engagement_id)
+        except fde_events.EventLogError as exc:
+            return _fallback("corrupt", str(getattr(exc, "code", "") or "event_log_error"))
+        except (OSError, ValueError, TypeError):
+            return _fallback("corrupt", "event_log_error")
+        if not records:
+            return _fallback("empty")
+        try:
+            projection = fde_events.project_events(engagement_id.strip(), records)
+        except fde_events.EventLogError as exc:
+            return _fallback("corrupt", str(getattr(exc, "code", "") or "event_log_error"))
+        except (OSError, ValueError, TypeError):
+            return _fallback("corrupt", "event_log_error")
+
+        event_phase = _phase_key(projection)
+        if not event_phase:
+            return _fallback("corrupt", "invalid_projection")
+        with _LIFECYCLE_CACHE_LOCK:
+            if len(_LIFECYCLE_CACHE) >= _LIFECYCLE_CACHE_MAX:
+                _LIFECYCLE_CACHE.clear()
+            _LIFECYCLE_CACHE[cache_key] = (file_mtime_ns, file_size, event_phase)
     event_lifecycle = lifecycle_for_phase(event_phase, source=SOURCE_EVENT_LOG)
     shadow["event_log"] = event_lifecycle
     shadow["event_phase"] = event_phase

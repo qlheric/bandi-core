@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import importlib
 import math
 import time
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from v2.fde import api as fde_api_mod
+from v2.fde import handover_bundle as fde_bundle_mod
 from v2.fde import solution_manifest as fde_manifest_mod
 from v2.fde import template_catalog as template_catalog_mod
 from v2.fde import template_store as template_store_mod
@@ -71,7 +73,10 @@ FDE_WRITE_HTTP_STATUS: dict[str, int] = {
     "intake_incomplete": 409,
     "invalid_state": 409,
     "event_log_corrupt": 409,
+    "manifest_corrupt": 409,
     "corrupt": 409,
+    "integrity_error": 409,
+    "unsafe_archive": 400,
     "conflict": 409,
 }
 
@@ -188,6 +193,9 @@ def handle_fde_write(
         return True
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "manifest":
         serve_manifest_save(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "handover-bundle":
+        serve_handover_bundle_export(handler, urllib.parse.unquote(parts[2]), body)
         return True
     if (
         len(parts) == 6
@@ -1248,6 +1256,58 @@ def serve_manifest_save(handler: Any, engagement_id: str, body: Mapping[str, Any
         },
     )
     handler._send_json(200, {"solution_manifest": manifest})
+
+
+def serve_handover_bundle_export(
+    handler: Any,
+    engagement_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/handover-bundle` —— 导出离线交接归档 ZIP 包（v0.2-c）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    include_internal = bool(data.get("include_internal", False))
+    action = "fde.handover.bundle.export"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor="console-token",
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    safe_eid = "".join(ch for ch in engagement_id if ch.isalnum() or ch in ("-", "_", "."))[:80] or "engagement"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_zip = Path(handler.app.data_dir) / "fde" / "exports" / safe_eid / f"{safe_eid}-handover-{stamp}.zip"
+    try:
+        bundle = fde_bundle_mod.export_handover_bundle(
+            Path(handler.app.data_dir),
+            engagement_id,
+            out_zip,
+            include_internal=include_internal,
+        )
+    except fde_bundle_mod.BundleError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        status = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "导出失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={
+            "engagement_id": engagement_id[:120],
+            "file_count": bundle["file_count"],
+            "bundle_sha256": bundle["bundle_sha256"][:16],
+        },
+    )
+    handler._send_json(200, {"bundle": bundle})
 
 
 __all__ = [

@@ -503,6 +503,18 @@ export interface SaveSolutionManifestInput {
   updated_by?: string
 }
 
+export interface HandoverBundleMeta {
+  schema_version: string
+  engagement_id: string
+  exported_at: string
+  include_internal: boolean
+  file_count: number
+  events_count: number
+  bundle_sha256: string
+  filename: string
+  bytes: number
+}
+
 /** GET /api/fde/templates/{template_id}/{version} 响应（template 为保存的原始 JSON） */
 export interface TemplateDetailResponse {
   template: Record<string, unknown>

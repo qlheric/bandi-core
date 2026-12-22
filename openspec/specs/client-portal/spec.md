@@ -47,3 +47,10 @@ Change Request MUST 按 `standard / normal / high / emergency` 分档流转；`s
 #### Scenario: Notification outage does not break approval
 - **WHEN** 飞书通知发送抛出网络或运行时异常
 - **THEN** `notify_portal_action` MUST 返回 `False`，Portal 审批/CR 响应保持成功。
+
+### Requirement: O(1) File-First Token Lookup Index Without Stale Reads
+`v2/portal/store.py` SHOULD 维护进程内 `token_hash -> filename` 快速定位索引以消除每次请求的目录全扫；索引命中后 MUST 仍直接从磁盘读取最新 JSON 文件并校验 `token_hash`，保证跨进程修改立即可见且不改变磁盘文件格式。
+
+#### Scenario: Cross-process invite revocation visible immediately
+- **WHEN** 另一进程直接修改磁盘上的邀请文件写入 `revoked_at`
+- **THEN** 命中内存索引的 `find_invite_by_hash` MUST 返回磁盘上最新的 `revoked_at` 状态。

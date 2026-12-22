@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { activateEngagement, saveSolutionManifest } from '../api'
+import { activateEngagement, exportHandoverBundle, saveSolutionManifest } from '../api'
 import {
   EMPTY_GATES,
   EmptyState,
@@ -69,6 +69,27 @@ export function OverviewView({
   const [mBusy, setMBusy] = useState(false)
   const [mErr, setMErr] = useState('')
   const [mMsg, setMMsg] = useState('')
+
+  // v0.2-c 离线交接包导出状态
+  const [bundleBusy, setBundleBusy] = useState(false)
+  const [bundleErr, setBundleErr] = useState('')
+  const [bundleMsg, setBundleMsg] = useState('')
+
+  const onExportBundle = () => {
+    if (bundleBusy) return
+    setBundleBusy(true)
+    setBundleErr('')
+    setBundleMsg('')
+    exportHandoverBundle(detail.engagement.engagement_id, false)
+      .then((res) => {
+        const b = res.bundle
+        setBundleMsg(
+          `离线交接包已导出：${b.filename}（${b.file_count} 文件，SHA ${b.bundle_sha256.slice(0, 12)}，可用 scripts/fde.py handover-verify 离线验真）`,
+        )
+      })
+      .catch((cause: unknown) => setBundleErr(errorText(cause)))
+      .finally(() => setBundleBusy(false))
+  }
 
   const onActivate = (event: React.FormEvent) => {
     event.preventDefault()
@@ -208,7 +229,14 @@ export function OverviewView({
           )}
         </Panel>
 
-        <Panel title="HANDOVER" kicker="CUSTOMER CAN RUN IT">
+        <Panel title="HANDOVER" kicker="CUSTOMER CAN RUN IT" action={
+            <button className="admin-btn" type="button" onClick={onExportBundle} disabled={bundleBusy}>
+              {bundleBusy ? '导出中…' : '导出交接包'}
+            </button>
+          }
+        >
+          {bundleErr && <p className="admin-error">导出失败：{bundleErr}</p>}
+          {bundleMsg && <p className="admin-ok">{bundleMsg}</p>}
           <ul className="checklist">
             <li className={detail.packet ? 'is-ok' : ''}>GoLivePacket</li>
             <li>
