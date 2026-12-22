@@ -11,6 +11,12 @@
       "scope": "fde_version_upgrade_audit/v0.1.1+v0.2",
       "timestamp": "2026-12-22T12:25:00+08:00",
       "note": "完成 v0.1.1 清债包（verify.py 5/5 绿、跨进程锁、fde_routes 与 fde-ui 模块化拆分、OpenSpec SDD 基线）与 v0.2 FDE 真实交付闭环（writer/CLI/HTTP API、Task↔AC 追溯链、Portal→飞书脱敏通知）。"
+    },
+    {
+      "signer": "老大（2026-12-23 明确授权合回主分支、推送并打 v0.2.0 里程碑 tag）",
+      "scope": "bandi-core/v0.2.0",
+      "timestamp": "2026-12-23T01:58:00+08:00",
+      "note": "v0.2.0 里程碑封版：完整 FDE 写入工作台、SolutionManifest(D-014/D-038)、事件账写扩展、离线可验真交接包、读路径缓存/O(1)索引与只读索引顾问增强；l3_acceptance 保持 false 口径。"
     }
   ]
 }
