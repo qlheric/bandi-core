@@ -9,7 +9,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: bandi-fde:v0.2
+    image: bandi-fde:v0.7
     container_name: bandi-console
     restart: unless-stopped
     read_only: true
@@ -38,7 +38,7 @@ services:
       - "--no-open"
 
   bandi-portal:
-    image: bandi-fde:v0.2
+    image: bandi-fde:v0.7
     container_name: bandi-portal
     restart: unless-stopped
     read_only: true
@@ -62,6 +62,8 @@ services:
       PORTAL_SMTP_TLS: "${PORTAL_SMTP_TLS:-ssl}"
       PORTAL_SCANNER_CMD: "${PORTAL_SCANNER_CMD:-}"
       PORTAL_FEISHU_WEBHOOK_URL: "${PORTAL_FEISHU_WEBHOOK_URL:-}"
+      PORTAL_COOKIE_SECURE: "${PORTAL_COOKIE_SECURE:-}"
+      PORTAL_TRUST_PROXY: "${PORTAL_TRUST_PROXY:-}"
     volumes:
       - bandi_data:/var/lib/bandi
     command:

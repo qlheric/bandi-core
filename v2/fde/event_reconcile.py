@@ -83,9 +83,9 @@ REPORT_FIELDS: tuple[str, ...] = (
     "summary",
 )
 
-#: 旧 Evidence 允许字段（与 models.Evidence 字段对齐）
+#: 旧 Evidence 允许字段（与 models.Evidence 字段对齐；v0.7 含 ard_version / ac_digests）
 _LEGACY_REQUIRED = frozenset({"evidence_id", "engagement_id", "ac_ids", "kind", "ref"})
-_LEGACY_OPTIONAL = frozenset({"sha256", "invalidated_by", "visibility", "created_at"})
+_LEGACY_OPTIONAL = frozenset({"sha256", "invalidated_by", "visibility", "created_at", "ard_version", "ac_digests"})
 _LEGACY_ALLOWED = _LEGACY_REQUIRED | _LEGACY_OPTIONAL
 _VISIBILITIES = ("internal", "client")
 
@@ -166,6 +166,14 @@ def _validate_legacy(payload: dict[str, Any], engagement_id: str) -> str | None:
         return "invalid_evidence"
     created_at = payload.get("created_at")
     if created_at is not None and not isinstance(created_at, str):
+        return "invalid_evidence"
+    ard_version = payload.get("ard_version", 0)
+    if isinstance(ard_version, bool) or not isinstance(ard_version, int) or ard_version < 0:
+        return "invalid_evidence"
+    ac_digests = payload.get("ac_digests", {})
+    if not isinstance(ac_digests, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in ac_digests.items()
+    ):
         return "invalid_evidence"
     # 等价校验：走 models.Evidence 构造，与旧域对象口径对齐（不落盘）
     try:

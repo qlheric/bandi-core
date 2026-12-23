@@ -29,6 +29,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from v2.portal import snapshots as portal_snapshots
 from v2.portal.readiness import client_readiness
 
 from . import capability_matrix, discovery, handover_drill
@@ -43,6 +44,7 @@ from . import trace as fde_trace
 from . import value_operate as fde_value_op
 from . import writer as fde_writer
 from .lifecycle import lifecycle_for
+from .models import ac_content_digest
 
 
 def _engagement_root(data_dir: Path) -> Path:
@@ -243,6 +245,111 @@ def _derive_gates(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     }
 
 
+def _is_evidence_stale_for_ac(ev: dict[str, Any], ac_id: str, current_ac_digests: dict[str, str]) -> bool:
+    """v0.7 P0-5：当证据登记时锚定了 AC 内容摘要，且最新 ARD 改动了该条 AC 文本/验收方式时判为过时。"""
+    raw_digests = ev.get("ac_digests")
+    if not isinstance(raw_digests, dict) or not raw_digests:
+        return False
+    recorded = raw_digests.get(ac_id)
+    current = current_ac_digests.get(ac_id)
+    if not recorded or not current:
+        return False
+    return str(recorded) != str(current)
+
+
+def _ard_revision_ahead_of_published(
+    data_dir: Path,
+    engagement_id: str,
+    latest_ard: dict[str, Any] | None,
+) -> bool:
+    """v0.7 P0-5：检测最新 ARD 是否领先于已发布 Portal 快照（含更高版本号或 AC 内容变更）。"""
+    if latest_ard is None:
+        return False
+    try:
+        snap = portal_snapshots.published_snapshot(Path(data_dir), engagement_id)
+    except (portal_snapshots.SnapshotError, ValueError, OSError):
+        return False
+    if snap is None:
+        return False
+    pub_ard = snap.payload.get("ard") if isinstance(snap.payload, dict) else None
+    if not isinstance(pub_ard, dict):
+        return True
+    try:
+        latest_ver = int(latest_ard.get("version") or 0)
+        pub_ver = int(pub_ard.get("version") or 0)
+    except (TypeError, ValueError):
+        return True
+    if latest_ver > pub_ver:
+        return True
+    pub_acs = {
+        str(ac.get("ac_id") or ""): ac_content_digest(ac)
+        for ac in (pub_ard.get("acceptance") or [])
+        if isinstance(ac, dict)
+    }
+    latest_acs = {
+        str(ac.get("ac_id") or ""): ac_content_digest(ac)
+        for ac in (latest_ard.get("acceptance") or [])
+        if isinstance(ac, dict)
+    }
+    return latest_acs != pub_acs
+
+
+def _derive_delivery_gates(
+    *,
+    ard: dict[str, Any] | None,
+    packet: dict[str, Any] | None,
+    covered: int,
+    total: int,
+    readiness: dict[str, Any],
+    gates: dict[str, Any],
+    shadow_summary: dict[str, Any] | None,
+    value_operate: dict[str, Any] | None,
+    ard_revision_ahead_of_published: bool,
+) -> dict[str, Any]:
+    """v0.7 P0-6：三段交付门禁真相（client_approved / release_ready / operate_ready），消除单一 ready 过载。"""
+    client_approved = bool(readiness.get("client_approved"))
+    release_blockers: list[str] = []
+    if gates.get("discovery") and not gates["discovery"].get("ready"):
+        release_blockers.append("discovery_gate_blocked")
+    if ard is None:
+        release_blockers.append("ard_missing")
+    elif str(ard.get("status") or "") != "locked":
+        release_blockers.append("ard_not_locked")
+    if total > 0 and covered < total:
+        release_blockers.append("ac_uncovered")
+    if ard_revision_ahead_of_published:
+        release_blockers.append("ard_revision_ahead_of_published")
+    if packet is None:
+        release_blockers.append("packet_missing")
+    if not readiness.get("published"):
+        release_blockers.append("release_unpublished")
+    if not client_approved:
+        release_blockers.append("client_signoff_pending")
+    if readiness.get("emergency_overdue"):
+        release_blockers.append("emergency_post_review_overdue")
+    if not bool((shadow_summary or {}).get("shadow_gate_ready")):
+        release_blockers.append("shadow_gate_unmet")
+    if gates.get("capability") and not gates["capability"].get("ready"):
+        release_blockers.append("capability_gate_blocked")
+    handover_gate = gates.get("handover")
+    if not (handover_gate and handover_gate.get("ready")):
+        release_blockers.append("handover_gate_unmet")
+
+    release_ready = len(release_blockers) == 0
+    operate_config_ready = bool(value_operate and value_operate.get("operate_readiness"))
+    operate_blockers = list(release_blockers)
+    if not operate_config_ready:
+        operate_blockers.append("operate_config_incomplete")
+    operate_ready = release_ready and operate_config_ready
+    return {
+        "client_approved": client_approved,
+        "release_ready": release_ready,
+        "release_blockers": release_blockers,
+        "operate_ready": operate_ready,
+        "operate_blockers": operate_blockers,
+    }
+
+
 def _next_action(
     *,
     ard: dict[str, Any] | None,
@@ -251,17 +358,21 @@ def _next_action(
     total: int,
     readiness: dict[str, Any],
     gates: dict[str, Any] | None = None,
+    ard_revision_ahead_of_published: bool = False,
+    shadow_summary: dict[str, Any] | None = None,
+    value_operate: dict[str, Any] | None = None,
 ) -> str:
     """下一步动作；进入运营只看 readiness（Portal 双签），绝不看 raw packet.status。
 
-    TASK-102 门禁顺序（``gates=None`` / 空 dict 时行为与旧版完全一致）：
+    TASK-102 门禁顺序（``gates=None`` / 空 dict 且无 shadow/scorecard 配置时行为与旧版完全一致）：
     1. 最前：Discovery 门禁非空且 ``not ready``（blocked / corrupt）→ ``补齐 Discovery 门禁``，
        优先于旧的 ARD / AC / 证据 / packet / 发布 / 双签分支；
-    2. 中间：旧顺序原样（含 emergency overdue 仍优先于能力/交接门禁）；
+    2. 中间：旧顺序原样（含 ARD 修订领先已发布快照时先提醒重新发布，emergency overdue 优先于能力/交接门禁）；
     3. readiness 分支走完后：capability 未 ready → ``补齐岗位能力验收``；
        再 handover 未 ready → ``补齐交接恢复演练``；
+       若已配置 ShadowRun 且未通过 → ``补齐 ShadowRun 门禁``；
+       若已配置 Scorecard 且 Operate 未就绪 → ``补齐 Operate 监控与回归底线``；
     4. 最后旧收尾：ready → ``进入运营复查`` / 兜底 ``等待客户验收签字``。
-    即使 readiness.ready 为 True，只要能力/交接门禁未过，仍返回对应补齐动作。
     """
     gate_map = gates or {}
     discovery_gate = gate_map.get("discovery")
@@ -277,6 +388,8 @@ def _next_action(
         return "生成 GoLivePacket"
     if not readiness.get("published"):
         return "发布客户版本"
+    if ard_revision_ahead_of_published:
+        return "发布客户版本（ARD 已修订）"
     if not readiness.get("ac_ready") or readiness.get("go_live_state") != "approved":
         return "等待客户验收签字"
     if readiness.get("emergency_overdue"):
@@ -287,6 +400,10 @@ def _next_action(
     handover_gate = gate_map.get("handover")
     if handover_gate and not handover_gate.get("ready"):
         return "补齐交接恢复演练"
+    if shadow_summary and shadow_summary.get("present") and not shadow_summary.get("shadow_gate_ready"):
+        return "补齐 ShadowRun 门禁"
+    if value_operate and value_operate.get("scorecard") is not None and not value_operate.get("operate_readiness"):
+        return "补齐 Operate 监控与回归底线"
     if readiness.get("ready"):
         return "进入运营复查"
     return "等待客户验收签字"   # 兜底：理论不可达（ready ⇔ ac_ready ∧ approved）
@@ -311,12 +428,34 @@ def list_engagements(data_dir: Path) -> list[dict[str, Any]]:
         # TASK-102：三份门禁文件的只读摘要（无文件 → 三块 None，旧行为不变）
         gates = _derive_gates(data_dir, engagement_id)
         acs = list((ard or {}).get("acceptance") or [])
+        current_ac_digests = {
+            str(ac.get("ac_id") or ""): ac_content_digest(ac)
+            for ac in acs
+            if isinstance(ac, dict) and ac.get("ac_id")
+        }
         valid_ac: set[str] = set()
         for item in evidence:
             if item.get("invalidated_by"):
                 continue
-            valid_ac.update(str(ac) for ac in (item.get("ac_ids") or []))
+            for ac in item.get("ac_ids") or []:
+                ac_key = str(ac)
+                if not _is_evidence_stale_for_ac(item, ac_key, current_ac_digests):
+                    valid_ac.add(ac_key)
         covered = sum(1 for ac in acs if str(ac.get("ac_id") or "") in valid_ac)
+        ard_ahead = _ard_revision_ahead_of_published(data_dir, engagement_id, ard)
+        shadow_summary = fde_poc_shadow.summarize_shadow_readiness(data_dir, engagement_id)
+        value_operate = fde_value_op.summarize_value_operate(data_dir, engagement_id)
+        delivery_gates = _derive_delivery_gates(
+            ard=ard,
+            packet=packet,
+            covered=covered,
+            total=len(acs),
+            readiness=readiness,
+            gates=gates,
+            shadow_summary=shadow_summary,
+            value_operate=value_operate,
+            ard_revision_ahead_of_published=ard_ahead,
+        )
         items.append(
             {
                 **engagement,
@@ -327,8 +466,13 @@ def list_engagements(data_dir: Path) -> list[dict[str, Any]]:
                 "next_action": _next_action(
                     ard=ard, packet=packet, covered=covered, total=len(acs),
                     readiness=readiness, gates=gates,
+                    ard_revision_ahead_of_published=ard_ahead,
+                    shadow_summary=shadow_summary,
+                    value_operate=value_operate,
                 ),
                 "readiness": readiness,
+                "delivery_gates": delivery_gates,
+                "ard_revision_ahead_of_published": ard_ahead,
                 # TASK-089/TASK-094：D-043 生命周期投影（派生字段，不改 raw engagement 字段）；
                 # 存在非空合法事件账时用 event_log 投影，否则回退 legacy stage 映射
                 "lifecycle": _engagement_lifecycle(data_dir, engagement, engagement_id),
@@ -347,24 +491,61 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     ard = _latest_ard(data_dir, engagement_id)
     evidence = _evidence(data_dir, engagement_id)
     packet = _packet(data_dir, engagement_id)
+    current_ac_digests = {
+        str(ac.get("ac_id") or ""): ac_content_digest(ac)
+        for ac in ((ard or {}).get("acceptance") or [])
+        if isinstance(ac, dict) and ac.get("ac_id")
+    }
     valid_ac: dict[str, list[str]] = {}
+    annotated_evidence: list[dict[str, Any]] = []
     for item in evidence:
-        if item.get("invalidated_by"):
-            continue
-        for ac in item.get("ac_ids") or []:
-            valid_ac.setdefault(str(ac), []).append(str(item.get("evidence_id") or ""))
+        stale_ac_ids: list[str] = []
+        if not item.get("invalidated_by"):
+            for ac in item.get("ac_ids") or []:
+                ac_key = str(ac)
+                if _is_evidence_stale_for_ac(item, ac_key, current_ac_digests):
+                    stale_ac_ids.append(ac_key)
+                else:
+                    valid_ac.setdefault(ac_key, []).append(str(item.get("evidence_id") or ""))
+        unanchored_legacy = bool(
+            not item.get("invalidated_by")
+            and not item.get("ac_digests")
+            and ard is not None
+            and int(ard.get("version") or 0) > 1
+        )
+        annotated_evidence.append(
+            {
+                **item,
+                "stale_after_ard_revision": bool(stale_ac_ids),
+                "stale_ac_ids": stale_ac_ids,
+                "unanchored_legacy_evidence": unanchored_legacy,
+            }
+        )
     _detail_lifecycle = _engagement_lifecycle_selection(data_dir, engagement, engagement_id)
     ac_status = []
     for ac in (ard or {}).get("acceptance") or []:
         ac_id = str(ac.get("ac_id") or "")
         ac_status.append({**ac, "evidence_ids": valid_ac.get(ac_id, []), "covered": bool(valid_ac.get(ac_id))})
     linked_tasks = fde_trace.engagement_tasks(data_dir, engagement_id)
-    ac_trace = fde_trace.build_ac_trace(ac_status, evidence, linked_tasks)
+    ac_trace = fde_trace.build_ac_trace(ac_status, annotated_evidence, linked_tasks)
     readiness = client_readiness(data_dir, engagement_id)
     gates = _derive_gates(data_dir, engagement_id)
     shadow_summary = fde_poc_shadow.summarize_shadow_readiness(data_dir, engagement_id)
     data_opportunity = fde_data_opp.load_data_opportunity_map(data_dir, engagement_id)
     value_operate = fde_value_op.summarize_value_operate(data_dir, engagement_id)
+    ard_ahead = _ard_revision_ahead_of_published(data_dir, engagement_id, ard)
+    covered_count = sum(1 for item in ac_status if item.get("covered"))
+    delivery_gates = _derive_delivery_gates(
+        ard=ard,
+        packet=packet,
+        covered=covered_count,
+        total=len(ac_status),
+        readiness=readiness,
+        gates=gates,
+        shadow_summary=shadow_summary,
+        value_operate=value_operate,
+        ard_revision_ahead_of_published=ard_ahead,
+    )
     change_quota = fde_quota_realism.evaluate_change_quota(
         data_dir, engagement_id, ac_total=len(ac_status),
     )
@@ -372,7 +553,7 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         data_dir,
         engagement_id,
         ard=ard,
-        evidence=evidence,
+        evidence=annotated_evidence,
         gates=gates,
         readiness=readiness,
         shadow_summary=shadow_summary,
@@ -384,10 +565,13 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         "intake": fde_writer.load_intake(data_dir, engagement_id),
         "ard": ard,
         "acceptance": ac_status,
-        "evidence": evidence,
+        "evidence": annotated_evidence,
         # raw packet 仅是 FDE 准备材料；客户签认结论只在 readiness（TASK-073）
         "packet": packet,
         "readiness": readiness,
+        # v0.7 P0-5 / P0-6：三段交付门禁真相与 ARD 修订领先检测
+        "delivery_gates": delivery_gates,
+        "ard_revision_ahead_of_published": ard_ahead,
         # TASK-089/TASK-094/TASK-118：顶层派生投影（双投影安全选源后的 selected）；
         # 内部 engagement raw dict 键集合不动
         "lifecycle": _detail_lifecycle["selected"],

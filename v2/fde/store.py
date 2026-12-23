@@ -3,11 +3,30 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 from .fs_lock import atomic_write_json, process_file_lock
 from .models import ARD, Engagement, Evidence, GoLivePacket
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_WIN_RESERVED_NAMES: frozenset[str] = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
+
+
+def validate_safe_id(value: Any, label: str = "engagement_id") -> str:
+    """v0.7 P1-1 统一安全标识校验：防路径穿越、Windows 盘符相对路径（C:foo）与保留设备名。"""
+    clean = str(value or "").strip() if isinstance(value, str) else ""
+    if not clean or "/" in clean or "\\" in clean or ".." in clean or ":" in clean:
+        raise ValueError(f"{label} 非法或包含危险字符")
+    if not _SAFE_ID_RE.match(clean):
+        raise ValueError(f"{label} 必须是字母数字开头的合法标识")
+    base_stem = clean.split(".", 1)[0].lower()
+    if base_stem in _WIN_RESERVED_NAMES:
+        raise ValueError(f"{label} 不可使用系统保留设备名")
+    return clean
 
 
 def _fde_lock_path(target: Path) -> Path:
@@ -20,9 +39,11 @@ def _fde_lock_path(target: Path) -> Path:
 
 
 def engagement_dir(data_dir: Path, engagement_id: str) -> Path:
-    clean = str(engagement_id or "").strip()
-    if not clean or "/" in clean or "\\" in clean or ".." in clean:
-        raise ValueError("engagement_id 不能为空或包含路径分隔符")
+    clean = validate_safe_id(engagement_id, "engagement_id")
+    root = (Path(data_dir) / "fde" / "engagements").resolve()
+    target = (root / clean).resolve()
+    if not target.is_relative_to(root) or target == root:
+        raise ValueError("engagement_id 路径越界")
     return Path(data_dir) / "fde" / "engagements" / clean
 
 
@@ -76,6 +97,11 @@ def save_evidence(data_dir: Path, item: Evidence) -> Path:
 def load_evidence(data_dir: Path, engagement_id: str, evidence_id: str) -> Evidence:
     data = _read(engagement_dir(data_dir, engagement_id) / "evidence" / f"{evidence_id}.json")
     data["ac_ids"] = tuple(data.get("ac_ids") or ())
+    if "ard_version" in data:
+        data["ard_version"] = int(data.get("ard_version") or 0)
+    if "ac_digests" in data:
+        raw_digests = data.get("ac_digests")
+        data["ac_digests"] = dict(raw_digests) if isinstance(raw_digests, dict) else {}
     return Evidence(**data)
 
 

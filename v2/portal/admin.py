@@ -190,6 +190,8 @@ def set_evidence_visibility(
             invalidated_by=evidence.invalidated_by,
             created_at=evidence.created_at,
             visibility=visibility,
+            ard_version=evidence.ard_version,
+            ac_digests=dict(evidence.ac_digests),
         )
         fde_store.save_evidence(data_dir, updated)
         # 审计失败由 append_audit 的 outbox 机制恢复（已保证）

@@ -26,6 +26,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from v2.portal import snapshots as portal_snapshots
+from v2.portal import store as portal_store
+
 from . import events as fde_events
 from . import solution_manifest as fde_manifest
 from .fs_lock import process_file_lock
@@ -243,15 +246,17 @@ def verify_airgap_bundle(bundle_zip: Path) -> dict[str, Any]:
 
 
 def create_data_backup(data_dir: Path, out_zip: Path) -> dict[str, Any]:
-    """在跨进程锁保护下创建 `<data_dir>/fde` 与 `<data_dir>/portal` 的一致性校验备份包。"""
+    """在跨进程双锁保护下创建 `<data_dir>/fde`（含 `<data_dir>/fde/portal`）的一致性校验备份包。
+
+    v0.7 P1-6：与 Portal 写路径严格统一锁序 `portal.lock` → `.fde.lock`（杜绝 ABBA 死锁），
+    并移除无效顶层 `portal/` 分支。
+    """
     root = Path(data_dir).resolve()
     lock_path = root / "fde" / ".fde.lock"
     members: dict[str, bytes] = {}
-    with process_file_lock(lock_path):
-        for domain in ("fde", "portal"):
-            sub = root / domain
-            if not sub.is_dir():
-                continue
+    with portal_store.portal_process_lock(root), process_file_lock(lock_path):
+        sub = root / "fde"
+        if sub.is_dir():
             for file_path in sorted(sub.rglob("*")):
                 if not file_path.is_file():
                     continue
@@ -288,9 +293,10 @@ def verify_and_restore_drill(backup_zip: Path, sandbox_dir: Path) -> dict[str, A
         raise AirgapOpsError("corrupt", "清单类型非 bandi_fde_data_backup")
 
     sandbox.mkdir(parents=True, exist_ok=True)
+    sandbox_resolved = sandbox.resolve()
     for rel, raw in members.items():
-        dest = (sandbox / rel).resolve()
-        if not str(dest).startswith(str(sandbox)):
+        dest = (sandbox_resolved / rel).resolve()
+        if not dest.is_relative_to(sandbox_resolved) or dest == sandbox_resolved:
             raise AirgapOpsError("unsafe_archive", f"解压路径越界：{rel}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(raw)
@@ -329,6 +335,39 @@ def verify_and_restore_drill(backup_zip: Path, sandbox_dir: Path) -> dict[str, A
             man_loaded = fde_manifest.load_solution_manifest(sandbox, eid)
             if man_loaded is not None and man_loaded.get("status") == "corrupt":
                 corrupt_items.append({"engagement_id": eid, "item": "solution-manifest.json", "error": "corrupt"})
+
+            # v0.7 P1-6：实际校验 Portal 发布指针与全部已封存快照 SHA-256 完整性
+            portal_dir = eng_dir / "portal"
+            pointer_file = portal_dir / portal_snapshots.RELEASE_POINTER
+            snaps_dir = portal_dir / "snapshots"
+            if pointer_file.is_file():
+                try:
+                    portal_snapshots.published_snapshot(sandbox, eid)
+                except (portal_snapshots.SnapshotError, OSError, ValueError) as exc:
+                    corrupt_items.append(
+                        {"engagement_id": eid, "item": "portal/current-release.json", "error": str(exc)[:120]}
+                    )
+            if snaps_dir.is_dir():
+                for snap_file in sorted(snaps_dir.glob("*.json")):
+                    expected_sha = snap_file.stem.lower()
+                    if not portal_snapshots.is_sha256_hex(expected_sha):
+                        corrupt_items.append(
+                            {"engagement_id": eid, "item": f"portal/snapshots/{snap_file.name}", "error": "invalid_sha_filename"}
+                        )
+                        continue
+                    try:
+                        raw_snap = json.loads(snap_file.read_text(encoding="utf-8"))
+                        if not isinstance(raw_snap, dict) or not isinstance(raw_snap.get("payload"), dict):
+                            raise ValueError("snapshot_payload_missing")
+                        actual_sha = hashlib.sha256(
+                            portal_snapshots.canonical_json(raw_snap["payload"]).encode("utf-8")
+                        ).hexdigest()
+                        if actual_sha != expected_sha:
+                            raise ValueError("snapshot_sha_mismatch")
+                    except (OSError, ValueError) as exc:
+                        corrupt_items.append(
+                            {"engagement_id": eid, "item": f"portal/snapshots/{snap_file.name}", "error": str(exc)[:120]}
+                        )
 
             restored_engagements.append(eid)
 

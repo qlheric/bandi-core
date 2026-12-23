@@ -32,6 +32,7 @@ COPY scripts ./scripts
 COPY docs ./docs
 COPY vendor ./vendor
 COPY openspec/contracts ./openspec/contracts
+COPY openspec/specs ./openspec/specs
 COPY --from=ui-builder /build/fde-ui/dist ./fde-ui/dist
 COPY --from=ui-builder /build/fde-portal/dist ./fde-portal/dist
 

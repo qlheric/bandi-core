@@ -298,6 +298,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ag_tr.add_argument("--eval-suite", default="")
     p_ag_tr.add_argument("--pass-rate", type=float, default=None)
     p_ag_tr.add_argument("--reviewed-by", default="")
+    p_ag_tr.add_argument("--eval-artifact-sha256", default="")
+    p_ag_tr.add_argument("--eval-artifact-path", default="")
 
     p_ag_rt = sub.add_parser("agent-route", parents=[common], help="按岗位、数据分级与跨家族硬门路由 AI 员工")
     p_ag_rt.add_argument("--role", required=True, choices=("fde_lead", "discovery_ard", "builder", "independent_reviewer", "ops_handover"))
@@ -744,6 +746,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 eval_suite_ref=args.eval_suite,
                 pass_rate=args.pass_rate,
                 reviewed_by=args.reviewed_by,
+                eval_artifact_sha256=args.eval_artifact_sha256,
+                eval_artifact_path=args.eval_artifact_path,
             )
             _emit({"agent": card}, as_json, f"已将 {card['agent_id']} 状态跃迁至 {card['status']}")
             return 0

@@ -128,12 +128,14 @@ def test_agent_lifecycle_promotion_cross_family_and_data_level_guards(tmp_path: 
         target_status="verified",
         actor="lead@local",
         eval_suite_ref="tests/unit/test_fde_v06_agent_routing_and_counterfactual.py",
+        eval_artifact_sha256="a" * 64,
         pass_rate=0.95,
         reviewed_by="codex@local",
         reason="跨家族评审基准达标",
     )
     assert verified["status"] == "verified"
     assert len(verified["eval_records"]) == 1
+    assert verified["eval_records"][0]["eval_artifact_sha256"] == "a" * 64
 
     active = agent_routing.transition_agent_status(
         tmp_path, "antigravity-candidate", target_status="active", actor="lead@local", reason="FDE Lead 审批激活",

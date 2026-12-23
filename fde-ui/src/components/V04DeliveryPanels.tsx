@@ -11,15 +11,33 @@ import type {
   ScorecardDimensionKey,
 } from '../types'
 
-const DIMENSIONS: ScorecardDimensionKey[] = [
-  'ac',
-  'dod',
-  'adoption',
-  'value',
-  'risk_compliance',
-  'operability',
-  'economics',
+const DIMENSIONS: Array<{ key: ScorecardDimensionKey; label: string; defaultGate: ScorecardDimensionEntry['gate_type'] }> = [
+  { key: 'ac', label: 'AC 验收', defaultGate: 'hard_gate' },
+  { key: 'dod', label: 'DoD 完成定义', defaultGate: 'hard_gate' },
+  { key: 'adoption', label: '业务采用度', defaultGate: 'scorecard' },
+  { key: 'value', label: '业务价值', defaultGate: 'post_launch_review' },
+  { key: 'risk_compliance', label: '风险与合规', defaultGate: 'scorecard' },
+  { key: 'operability', label: '可运维性', defaultGate: 'scorecard' },
+  { key: 'economics', label: '投入产出', defaultGate: 'scorecard' },
 ]
+
+type DimFormState = Record<
+  ScorecardDimensionKey,
+  { score: string; evidence_level: ScorecardDimensionEntry['evidence_level']; note: string }
+>
+
+function initialDimForm(existing?: Record<ScorecardDimensionKey, ScorecardDimensionEntry>): DimFormState {
+  const out = {} as DimFormState
+  for (const { key } of DIMENSIONS) {
+    const prev = existing?.[key]
+    out[key] = {
+      score: prev && Number.isFinite(prev.score) ? String(prev.score) : '',
+      evidence_level: prev?.evidence_level ?? 'E0',
+      note: prev?.note ?? '',
+    }
+  }
+  return out
+}
 
 export function V04DeliveryPanels({
   detail,
@@ -50,18 +68,24 @@ export function V04DeliveryPanels({
   const [oppBusy, setOppBusy] = useState(false)
   const [oppErr, setOppErr] = useState('')
 
-  // D-035 / D-033 / D-037 Scorecard 快速登记
+  // v0.7 P1-7：七维逐项填写，严禁单分广播与默认勾选监控/漂移
   const [scOpen, setScOpen] = useState(false)
-  const [scScore, setScScore] = useState('85')
-  const [scGuardrail, setScGuardrail] = useState('抽样人工复核误报率不超过 5%，禁止仅按吞吐量考核')
-  const [adStage, setAdStage] = useState<AdoptionPlan['stage']>('assisted')
-  const [adWorkflow, setAdWorkflow] = useState('DBA 慢查询周审工单')
-  const [adTarget, setAdTarget] = useState('0.7')
-  const [opMon, setOpMon] = useState(true)
-  const [opDrift, setOpDrift] = useState(true)
-  const [opReg, setOpReg] = useState('tests/unit/test_fde_index_advisor.py')
-  const [opSla, setOpSla] = useState('P95 < 5s / 99.5%')
-  const [opRb, setOpRb] = useState('docs/runbook.md#rollback')
+  const [dimForm, setDimForm] = useState<DimFormState>(() => initialDimForm(valOp?.scorecard?.dimensions))
+  const [scGuardrail, setScGuardrail] = useState(
+    valOp?.scorecard?.goodhart_guardrails?.[0] ?? '抽样人工复核误报率不超过 5%，禁止仅按吞吐量考核',
+  )
+  const [adStage, setAdStage] = useState<AdoptionPlan['stage']>(valOp?.scorecard?.adoption_plan?.stage ?? 'assisted')
+  const [adWorkflow, setAdWorkflow] = useState(valOp?.scorecard?.adoption_plan?.embedded_workflow ?? 'DBA 慢查询周审工单')
+  const [adTarget, setAdTarget] = useState(
+    valOp?.scorecard?.adoption_plan && Number.isFinite(valOp.scorecard.adoption_plan.target_rate)
+      ? String(valOp.scorecard.adoption_plan.target_rate)
+      : '0.7',
+  )
+  const [opMon, setOpMon] = useState(valOp?.scorecard?.operate_config?.monitoring_enabled ?? false)
+  const [opDrift, setOpDrift] = useState(valOp?.scorecard?.operate_config?.drift_check_enabled ?? false)
+  const [opReg, setOpReg] = useState(valOp?.scorecard?.operate_config?.regression_suite_ref ?? '')
+  const [opSla, setOpSla] = useState(valOp?.scorecard?.operate_config?.sla_target ?? '')
+  const [opRb, setOpRb] = useState(valOp?.scorecard?.operate_config?.rollback_runbook_ref ?? '')
   const [scBusy, setScBusy] = useState(false)
   const [scErr, setScErr] = useState('')
 
@@ -69,9 +93,9 @@ export function V04DeliveryPanels({
   const [plrOpen, setPlrOpen] = useState(false)
   const [plrId, setPlrId] = useState('rev-30d-1')
   const [plrWin, setPlrWin] = useState<'30d' | '60d' | '90d'>('30d')
-  const [plrRate, setPlrRate] = useState('0.75')
+  const [plrRate, setPlrRate] = useState('')
   const [plrVal, setPlrVal] = useState('')
-  const [plrReg, setPlrReg] = useState(true)
+  const [plrReg, setPlrReg] = useState(false)
   const [plrDrift, setPlrDrift] = useState(false)
   const [plrDec, setPlrDec] = useState<'continue' | 'tune' | 'rollback'>('continue')
   const [plrBusy, setPlrBusy] = useState(false)
@@ -82,6 +106,8 @@ export function V04DeliveryPanels({
     if (oppBusy) return
     setOppBusy(true)
     setOppErr('')
+    const parsedQual = Number(srcQual)
+    const parsedVal = Number(srcVal)
     const existing = opp?.sources ?? []
     const nextSources = [
       ...existing.filter((s) => s.source_id !== srcId.trim()),
@@ -91,8 +117,8 @@ export function V04DeliveryPanels({
         system_type: srcType,
         data_level: srcLevel,
         access_mode: srcAccess,
-        quality_score: Number(srcQual) || 3,
-        opportunity_score: Number(srcVal) || 3,
+        quality_score: Number.isFinite(parsedQual) ? parsedQual : 3,
+        opportunity_score: Number.isFinite(parsedVal) ? parsedVal : 3,
         pain_point: srcPain.trim(),
         proposed_use_case: srcUse.trim(),
         blockers: [],
@@ -113,25 +139,39 @@ export function V04DeliveryPanels({
   const onSaveScorecard = (event: React.FormEvent) => {
     event.preventDefault()
     if (scBusy) return
-    setScBusy(true)
     setScErr('')
-    const baseScore = Math.max(0, Math.min(100, Number(scScore) || 80))
     const dims = {} as Record<ScorecardDimensionKey, ScorecardDimensionEntry>
-    for (const key of DIMENSIONS) {
+    for (const { key, label, defaultGate } of DIMENSIONS) {
+      const row = dimForm[key]
+      if (row.score.trim() === '') {
+        setScErr(`请填写「${label}」实测得分（0-100，不允许空白自动补分）`)
+        return
+      }
+      const parsed = Number(row.score)
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
+        setScErr(`「${label}」得分必须是 0-100 的数字`)
+        return
+      }
       dims[key] = {
-        score: baseScore,
-        evidence_level: key === 'value' ? 'E2' : 'E3',
-        gate_type: key === 'ac' || key === 'dod' ? 'hard_gate' : key === 'value' ? 'post_launch_review' : 'scorecard',
-        note: 'workbench recorded',
+        score: parsed,
+        evidence_level: row.evidence_level,
+        gate_type: defaultGate,
+        note: row.note.trim(),
       }
     }
+    const parsedTarget = Number(adTarget)
+    if (adTarget.trim() === '' || !Number.isFinite(parsedTarget) || parsedTarget < 0 || parsedTarget > 1) {
+      setScErr('目标采用率必须是 0-1 之间的数字（含 0）')
+      return
+    }
+    setScBusy(true)
     saveScorecard(eid, {
       dimensions: dims,
       goodhart_guardrails: [scGuardrail.trim()],
       adoption_plan: {
         stage: adStage,
         embedded_workflow: adWorkflow.trim(),
-        target_rate: Number(adTarget) || 0.7,
+        target_rate: parsedTarget,
         current_rate: 0,
       },
       operate_config: {
@@ -153,12 +193,17 @@ export function V04DeliveryPanels({
   const onRecordPlr = (event: React.FormEvent) => {
     event.preventDefault()
     if (plrBusy) return
+    const parsedRate = Number(plrRate)
+    if (plrRate.trim() === '' || !Number.isFinite(parsedRate) || parsedRate < 0 || parsedRate > 1) {
+      setPlrErr('实测采用率必须是 0-1 之间的数字（含 0）')
+      return
+    }
     setPlrBusy(true)
     setPlrErr('')
     recordPostLaunchReview(eid, {
       review_id: plrId.trim(),
       window: plrWin,
-      actual_adoption_rate: Number(plrRate) || 0,
+      actual_adoption_rate: parsedRate,
       value_summary: plrVal.trim(),
       regression_passed: plrReg,
       drift_detected: plrDrift,
@@ -309,7 +354,7 @@ export function V04DeliveryPanels({
           <div className="gate-strip" style={{ marginTop: '0.5rem' }}>
             <div><span>D-004 变更配额</span><b>{quota.used_count} / {quota.quota_limit}</b></div>
             <div><span>基线 / 比例</span><b>{quota.baseline_points} · {Math.round(quota.max_change_ratio * 100)}%</b></div>
-            <div><span>需重谈范围</span><b>{quota.renegotiation_required ? '是（已超限）' : '否'}</b></div>
+            <div><span>需重谈范围</span><b>{quota.renegotiation_required ? (quota.exceeded ? '是（已超限）' : '是（已用尽）') : '否'}</b></div>
           </div>
         )}
         {realism && (
@@ -322,10 +367,63 @@ export function V04DeliveryPanels({
         {realism?.next_blocker && <p className="note">晋级阻塞：{realism.next_blocker}</p>}
         {scOpen && (
           <form className="admin-form" onSubmit={onSaveScorecard}>
-            <label className="admin-field">
-              <span>七维基准分 (0-100)</span>
-              <input type="number" min={0} max={100} value={scScore} onChange={(e) => setScScore(e.target.value)} />
-            </label>
+            <div className="admin-field">
+              <span>七维逐项实测分（0-100）与证据等级（默认 E0，严禁单分广播）*</span>
+              <div style={{ display: 'grid', gap: '0.35rem' }}>
+                {DIMENSIONS.map(({ key, label }) => (
+                  <div key={key} style={{ display: 'flex', gap: '0.4rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                    <span style={{ minWidth: '6.5rem', fontSize: '0.8rem' }}>{label}</span>
+                    <input
+                      data-dim-score={key}
+                      type="number"
+                      min={0}
+                      max={100}
+                      placeholder="0-100"
+                      value={dimForm[key].score}
+                      onChange={(e) =>
+                        setDimForm((prev) => ({
+                          ...prev,
+                          [key]: { ...prev[key], score: e.target.value },
+                        }))
+                      }
+                      style={{ width: '5rem' }}
+                      required
+                    />
+                    <select
+                      data-dim-level={key}
+                      value={dimForm[key].evidence_level}
+                      onChange={(e) =>
+                        setDimForm((prev) => ({
+                          ...prev,
+                          [key]: {
+                            ...prev[key],
+                            evidence_level: e.target.value as ScorecardDimensionEntry['evidence_level'],
+                          },
+                        }))
+                      }
+                    >
+                      <option value="E0">E0</option>
+                      <option value="E1">E1</option>
+                      <option value="E2">E2</option>
+                      <option value="E3">E3</option>
+                      <option value="E4">E4</option>
+                    </select>
+                    <input
+                      data-dim-note={key}
+                      value={dimForm[key].note}
+                      onChange={(e) =>
+                        setDimForm((prev) => ({
+                          ...prev,
+                          [key]: { ...prev[key], note: e.target.value },
+                        }))
+                      }
+                      placeholder="证据依据（可选）"
+                      style={{ flex: 1, minWidth: '8rem' }}
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
             <label className="admin-field">
               <span>Goodhart 防刷分护栏 *</span>
               <input value={scGuardrail} onChange={(e) => setScGuardrail(e.target.value)} required />
@@ -339,18 +437,18 @@ export function V04DeliveryPanels({
                   <option value="autonomous">autonomous</option>
                 </select>
                 <input value={adWorkflow} onChange={(e) => setAdWorkflow(e.target.value)} required />
-                <input type="number" step="0.05" min={0} max={1} value={adTarget} onChange={(e) => setAdTarget(e.target.value)} />
+                <input type="number" step="0.05" min={0} max={1} value={adTarget} onChange={(e) => setAdTarget(e.target.value)} required />
               </div>
             </label>
             <label className="admin-field">
               <span>回归套件 / SLA / 回滚手册</span>
-              <input value={opReg} onChange={(e) => setOpReg(e.target.value)} placeholder="回归套件引用" />
-              <input value={opSla} onChange={(e) => setOpSla(e.target.value)} placeholder="SLA 目标" />
-              <input value={opRb} onChange={(e) => setOpRb(e.target.value)} placeholder="回滚手册引用" />
+              <input value={opReg} onChange={(e) => setOpReg(e.target.value)} placeholder="回归套件引用（如 tests/unit/test_fde_index_advisor.py）" />
+              <input value={opSla} onChange={(e) => setOpSla(e.target.value)} placeholder="SLA 目标（如 P95 < 5s / 99.5%）" />
+              <input value={opRb} onChange={(e) => setOpRb(e.target.value)} placeholder="回滚手册引用（如 docs/runbook.md#rollback）" />
             </label>
             <div style={{ display: 'flex', gap: '1rem', fontSize: '0.85rem' }}>
-              <label><input type="checkbox" checked={opMon} onChange={(e) => setOpMon(e.target.checked)} /> 监控已启用</label>
-              <label><input type="checkbox" checked={opDrift} onChange={(e) => setOpDrift(e.target.checked)} /> 漂移检测已启用</label>
+              <label><input type="checkbox" data-op-mon="1" checked={opMon} onChange={(e) => setOpMon(e.target.checked)} /> 监控已启用</label>
+              <label><input type="checkbox" data-op-drift="1" checked={opDrift} onChange={(e) => setOpDrift(e.target.checked)} /> 漂移检测已启用</label>
             </div>
             <button className="admin-btn admin-btn--primary" type="submit" disabled={scBusy}>
               {scBusy ? '保存中…' : '保存七维记分卡'}
@@ -376,8 +474,8 @@ export function V04DeliveryPanels({
               </div>
             </label>
             <label className="admin-field">
-              <span>实测采用率 (0-1)</span>
-              <input type="number" step="0.05" min={0} max={1} value={plrRate} onChange={(e) => setPlrRate(e.target.value)} />
+              <span>实测采用率 (0-1) *</span>
+              <input type="number" step="0.05" min={0} max={1} value={plrRate} onChange={(e) => setPlrRate(e.target.value)} placeholder="填写实测值，如 0.75" required />
             </label>
             <label className="admin-field">
               <span>价值兑现摘要 *</span>

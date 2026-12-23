@@ -57,7 +57,22 @@ class QuotaRealismError(ValueError):
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_utc_ts(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _check_eid(engagement_id: Any) -> str:
@@ -150,6 +165,7 @@ def evaluate_change_quota(
             "quota_limit": 0,
             "used_count": 0,
             "usage_ratio": 0.0,
+            "exhausted": True,
             "exceeded": True,
             "renegotiation_required": True,
             "counted_cr_ids": [],
@@ -164,6 +180,7 @@ def evaluate_change_quota(
             "quota_limit": 0,
             "used_count": 0,
             "usage_ratio": 1.0,
+            "exhausted": True,
             "exceeded": True,
             "renegotiation_required": True,
             "counted_cr_ids": [],
@@ -185,18 +202,24 @@ def evaluate_change_quota(
             "quota_limit": quota_limit,
             "used_count": 0,
             "usage_ratio": 1.0,
+            "exhausted": True,
             "exceeded": True,
             "renegotiation_required": True,
             "counted_cr_ids": [],
             "error": "cr_store_corrupt",
         }
 
+    reneg_dt = _parse_utc_ts(reneg_at)
     counted: list[str] = []
     affected_acs: set[str] = set()
     for cr in crs:
         if cr.status == "rejected":
             continue
-        if reneg_at and str(cr.created_at or "") <= reneg_at:
+        if reneg_dt is not None:
+            cr_dt = _parse_utc_ts(cr.created_at)
+            if cr_dt is not None and cr_dt <= reneg_dt:
+                continue
+        elif reneg_at and str(cr.created_at or "") <= reneg_at:
             continue
         is_scope_change = (
             cr.risk_tier in ("normal", "high", "emergency")
@@ -209,19 +232,22 @@ def evaluate_change_quota(
             if str(ac).strip():
                 affected_acs.add(str(ac).strip())
 
-    # 消耗点取 max(有效变更单数, 受影响 AC 去重数)
+    # 消耗点取 max(有效变更单数, 受影响 AC 去重数)；v0.7 P1-9：区分用尽（>=）与超限（>），用尽即须重谈（D-004）
     used = max(len(counted), len(affected_acs))
     usage_ratio = round(used / float(baseline), 4) if baseline > 0 else 0.0
+    exhausted = used >= quota_limit
     exceeded = used > quota_limit
+    status = "exceeded" if exceeded else ("exhausted" if exhausted else "ok")
     return {
-        "status": "exceeded" if exceeded else "ok",
+        "status": status,
         "baseline_points": baseline,
         "max_change_ratio": ratio,
         "quota_limit": quota_limit,
         "used_count": used,
         "usage_ratio": usage_ratio,
+        "exhausted": exhausted,
         "exceeded": exceeded,
-        "renegotiation_required": exceeded,
+        "renegotiation_required": exhausted,
         "counted_cr_ids": counted,
         "renegotiated_at": reneg_at,
         "approved_by": str(cfg.get("approved_by") or "") if cfg else "",
@@ -261,7 +287,10 @@ def derive_realism_ladder(
     value_operate: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """纯只读派生 D-019 真实度阶梯（L0→L6）；严禁跨越未达成的 L3 假绿。"""
-    valid_ev = [e for e in evidence if not e.get("invalidated_by")]
+    valid_ev = [
+        e for e in evidence
+        if not e.get("invalidated_by") and not e.get("stale_after_ard_revision")
+    ]
     ard_present = ard is not None
     ard_locked = bool(ard and ard.get("status") == "locked")
     has_ready_gate = any(
@@ -275,12 +304,20 @@ def derive_realism_ladder(
     canary_ready = bool(isinstance(rollout, Mapping) and rollout.get("canary_ready"))
     go_live_ready = bool(readiness.get("ready"))
     operate_ready = bool(value_operate and value_operate.get("operate_readiness"))
+    # v0.7 P1-9：L6 必须看最新一次运营复盘结论（后续出现 rollback/tune/回归失败即撤销 L6）
+    latest_review = None
+    if isinstance(value_operate, Mapping):
+        if isinstance(value_operate.get("latest_review"), Mapping):
+            latest_review = value_operate["latest_review"]
+        elif isinstance(value_operate.get("reviews"), list) and value_operate["reviews"]:
+            cand = value_operate["reviews"][-1]
+            if isinstance(cand, Mapping):
+                latest_review = cand
     has_continue_review = bool(
-        value_operate
-        and any(
-            isinstance(r, Mapping) and r.get("decision") == "continue"
-            for r in (value_operate.get("reviews") or [])
-        )
+        latest_review
+        and latest_review.get("decision") == "continue"
+        and latest_review.get("regression_passed", True) is True
+        and not latest_review.get("drift_detected", False)
     )
 
     checks: list[tuple[str, str, bool, str]] = [

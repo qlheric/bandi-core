@@ -173,6 +173,7 @@ def decide_poc_contract(
             raise PocShadowError("corrupt", "poc-contract.json 格式非法")
         raw["decision"] = clean_dec
         raw["client_dri_signoff"] = clean_dri
+        raw["client_signoff_source"] = "fde_recorded_external_ref"
         raw["fde_lead_signoff"] = clean_lead
         raw["decision_note"] = clean_note
         raw["decided_at"] = _now_iso()
@@ -214,13 +215,25 @@ def shadow_runs_path(data_dir: Path, engagement_id: str) -> Path:
 
 
 def _is_stage_qualified(row: dict[str, Any], stage: str) -> bool:
-    return (
+    if not (
         row.get("stage") == stage
         and row.get("verdict") == "pass"
         and row.get("critical_errors") == 0
         and row.get("stop_triggered") is False
         and row.get("rollback_tested") is True
-    )
+    ):
+        return False
+    if stage == "canary":
+        pct = row.get("canary_pct")
+        if isinstance(pct, bool) or not isinstance(pct, int) or pct < 1 or pct > MAX_CANARY_PCT:
+            return False
+    return True
+
+
+def _latest_stage_qualified(runs: Sequence[dict[str, Any]], stage: str) -> bool:
+    """v0.7 P1-8：每个灰度阶段以该阶段最新一条批次记录为准，历史通过不可掩盖后续失败/停机。"""
+    stage_runs = [r for r in runs if r.get("stage") == stage]
+    return bool(stage_runs) and _is_stage_qualified(stage_runs[-1], stage)
 
 
 def record_shadow_run(
@@ -262,11 +275,11 @@ def record_shadow_run(
         raise PocShadowError("invalid", "rollback_tested 与 stop_triggered 必须是布尔值")
     if not isinstance(high_risk_irreversible, bool):
         raise PocShadowError("invalid", "high_risk_irreversible 必须是布尔值")
-    if canary_pct is not None:
-        if clean_stage != "canary":
-            raise PocShadowError("invalid", "canary_pct 仅允许在 stage=canary 时设置")
-        if isinstance(canary_pct, bool) or not isinstance(canary_pct, int) or canary_pct < 1 or canary_pct > MAX_CANARY_PCT:
-            raise PocShadowError("invalid", f"canary_pct 必须是 1..{MAX_CANARY_PCT} 的整数（D-046）")
+    if clean_stage == "canary":
+        if canary_pct is None or isinstance(canary_pct, bool) or not isinstance(canary_pct, int) or canary_pct < 1 or canary_pct > MAX_CANARY_PCT:
+            raise PocShadowError("invalid", f"stage=canary 时必须提供 1..{MAX_CANARY_PCT} 之间的整数 canary_pct（D-046）")
+    elif canary_pct is not None:
+        raise PocShadowError("invalid", "canary_pct 仅允许在 stage=canary 时设置")
     clean_stop_conditions: list[str] = []
     if stop_conditions is not None:
         if not isinstance(stop_conditions, (list, tuple)):
@@ -307,10 +320,10 @@ def record_shadow_run(
             bool(r.get("high_risk_irreversible")) for r in existing_runs
         )
         if clean_stage == "canary":
-            if not any(_is_stage_qualified(r, "shadow") for r in existing_runs):
+            if not _latest_stage_qualified(existing_runs, "shadow"):
                 raise PocShadowError(
                     "stage_prerequisite_unmet",
-                    "D-046 禁止跳段：进入 canary 前必须先有合格通过的 shadow 批次",
+                    "D-046 禁止跳段：进入 canary 前最新 shadow 批次必须合格通过",
                 )
         elif clean_stage == "full_cutover":
             if any_irreversible:
@@ -318,10 +331,10 @@ def record_shadow_run(
                     "irreversible_full_cutover_forbidden",
                     "D-046 红线：高风险/不可逆动作禁止自动 full_cutover",
                 )
-            if not any(_is_stage_qualified(r, "canary") for r in existing_runs):
+            if not (_latest_stage_qualified(existing_runs, "shadow") and _latest_stage_qualified(existing_runs, "canary")):
                 raise PocShadowError(
                     "stage_prerequisite_unmet",
-                    "D-046 禁止跳段：进入 full_cutover 前必须先有合格通过的 canary 批次",
+                    "D-046 禁止跳段：进入 full_cutover 前最新 shadow 与 canary 批次均必须合格通过",
                 )
 
         record: dict[str, Any] = {
@@ -353,14 +366,21 @@ def record_shadow_run(
 
 
 def evaluate_rollout_progression(runs: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """纯函数：按 D-046 四段渐进晋级规则派生当前灰度进度与阻断原因。"""
-    stages_passed = [
-        stage for stage in SHADOW_STAGES if any(_is_stage_qualified(r, stage) for r in runs)
-    ]
+    """纯函数：按 D-046 四段渐进晋级规则派生当前灰度进度（每阶段取最新批次，最新失败即回落）。"""
     any_irreversible = any(bool(r.get("high_risk_irreversible")) for r in runs)
-    shadow_ready = "shadow" in stages_passed
-    canary_ready = "canary" in stages_passed
-    full_cutover_passed = "full_cutover" in stages_passed
+    sandbox_ready = _latest_stage_qualified(runs, "sandbox_replay")
+    shadow_ready = _latest_stage_qualified(runs, "shadow")
+    canary_ready = shadow_ready and _latest_stage_qualified(runs, "canary")
+    full_cutover_passed = canary_ready and _latest_stage_qualified(runs, "full_cutover")
+    stages_passed: list[str] = []
+    if sandbox_ready:
+        stages_passed.append("sandbox_replay")
+    if shadow_ready:
+        stages_passed.append("shadow")
+    if canary_ready:
+        stages_passed.append("canary")
+    if full_cutover_passed:
+        stages_passed.append("full_cutover")
     blocked_reason = "high_risk_irreversible" if any_irreversible else ""
     current_max = stages_passed[-1] if stages_passed else "none"
     next_stage = "sandbox_replay"
@@ -370,7 +390,7 @@ def evaluate_rollout_progression(runs: Sequence[dict[str, Any]]) -> dict[str, An
         next_stage = "blocked_irreversible" if any_irreversible else "full_cutover"
     elif shadow_ready:
         next_stage = "canary"
-    elif "sandbox_replay" in stages_passed:
+    elif sandbox_ready:
         next_stage = "shadow"
     return {
         "stages_passed": stages_passed,

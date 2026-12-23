@@ -1,4 +1,4 @@
-"""SDD 机器可执行契约校验测试（v0.5）：验证真实 FDE API 输出符合 JSON Schema，且畸形载荷必红。"""
+"""SDD 机器可执行契约校验测试（v0.7）：验证真实 FDE API 输出符合 v0.7 JSON Schema（含数组元素级约束与三段 delivery_gates），且畸形载荷必红。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from v2.fde import api as fde_api
 from v2.fde import data_opportunity, poc_shadow, solution_manifest, value_operate, writer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SCHEMA_PATH = REPO_ROOT / "openspec" / "contracts" / "fde-api-v0.5.schema.json"
+SCHEMA_PATH = REPO_ROOT / "openspec" / "contracts" / "fde-api-v0.7.schema.json"
 
 
 def _load_schema() -> dict:
@@ -36,7 +36,7 @@ def test_engagement_detail_complies_with_json_schema_and_negative_controls_fail(
     minimal_detail = fde_api.engagement_detail(tmp_path, "eng-schema")
     validator.validate(minimal_detail)
 
-    # 2) 补齐全部 v0.2 ~ v0.4 领域对象后再次校验契约
+    # 2) 补齐全部 v0.2 ~ v0.7 领域对象（含 Evidence / ARD / Scorecard / Shadow / DataOpp）后再次校验契约
     writer.activate_engagement(
         tmp_path,
         "eng-schema",
@@ -54,14 +54,22 @@ def test_engagement_detail_complies_with_json_schema_and_negative_controls_fail(
         acceptance=[{"ac_id": "AC-1", "statement": "契约一致", "verification": "jsonschema"}],
     )
     writer.lock_ard(tmp_path, "eng-schema")
+    writer.record_evidence(
+        tmp_path,
+        "eng-schema",
+        evidence_id="ev.schema.1",
+        ac_ids=["AC-1"],
+        kind="eval",
+        ref="reports/schema-eval.json",
+    )
     solution_manifest.save_solution_manifest(
         tmp_path,
         "eng-schema",
-        version="0.5.0",
-        core_version="0.5.0",
+        version="0.7.0",
+        core_version="0.7.0",
         customization_tier="L1",
         deliverable_kind="agent_app",
-        rollback_ref="git:v0.4.0",
+        rollback_ref="git:v0.6.0",
     )
     poc_shadow.save_poc_contract(
         tmp_path,
@@ -131,13 +139,18 @@ def test_engagement_detail_complies_with_json_schema_and_negative_controls_fail(
     rich_detail = fde_api.engagement_detail(tmp_path, "eng-schema")
     validator.validate(rich_detail)
 
-    # 3) 阴性对照：证明 Schema 门禁真能红（删除必填键 / 破坏枚举）
-    broken_missing = copy.deepcopy(rich_detail)
-    del broken_missing["realism_ladder"]
-    with pytest.raises(jsonschema.ValidationError):
-        validator.validate(broken_missing)
-
-    broken_enum = copy.deepcopy(rich_detail)
-    broken_enum["engagement"]["data_level"] = "L9"
-    with pytest.raises(jsonschema.ValidationError):
-        validator.validate(broken_enum)
+    # 3) 阴性对照：证明 Schema 门禁真能红（删必填键 / 破坏枚举 / 数组元素空对象）
+    for mutator in (
+        lambda d: d.pop("realism_ladder"),
+        lambda d: d.pop("delivery_gates"),
+        lambda d: d["engagement"].__setitem__("data_level", "L9"),
+        lambda d: d.__setitem__("evidence", [{}]),
+        lambda d: d.__setitem__("acceptance", [{}]),
+        lambda d: d["ard"].__setitem__("acceptance", [{}]),
+        lambda d: d.__setitem__("linked_tasks", [{}]),
+        lambda d: d.__setitem__("ac_trace", [{}]),
+    ):
+        broken = copy.deepcopy(rich_detail)
+        mutator(broken)
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(broken)

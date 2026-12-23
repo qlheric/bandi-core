@@ -165,7 +165,7 @@
       "type": "object",
       "required": ["status", "baseline_points", "max_change_ratio", "quota_limit", "used_count", "exceeded", "renegotiation_required"],
       "properties": {
-        "status": { "type": "string", "enum": ["ok", "exceeded", "corrupt", "invalid"] },
+        "status": { "type": "string", "enum": ["ok", "exhausted", "exceeded", "corrupt", "invalid"] },
         "baseline_points": { "type": "integer", "minimum": 0 },
         "max_change_ratio": { "type": "number" },
         "quota_limit": { "type": "integer", "minimum": 0 },

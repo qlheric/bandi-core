@@ -1532,6 +1532,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self.send_header("Pragma", "no-cache")
             self.send_header("Expires", "0")
         self.send_header("X-Console-Build", CONSOLE_BUILD)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -1650,8 +1653,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     return
                 self._serve_api(parts[1:], urllib.parse.parse_qs(parsed.query))
                 return
-        except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈
-            self._send_error(500, f"控制台内部错误：{type(exc).__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈或路径细节
+            self._send_error(500, f"控制台内部错误：{type(exc).__name__}")
             return
         self._send_error(404, f"没有这个路由：{parsed.path}")
 
@@ -1823,8 +1826,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 "not_implemented",
                 f"这个写接口还没做（{method} /api/{'/'.join(parts[1:])}）。",
             )
-        except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈
-            self._send_error(500, f"控制台内部错误：{type(exc).__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈或路径细节
+            self._send_error(500, f"控制台内部错误：{type(exc).__name__}")
 
     def _extract_console_token(self) -> str:
         """提取 X-Console-Token 请求头（只比对，不写日志）。"""

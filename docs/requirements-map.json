@@ -964,6 +964,10 @@
           "line": 1
         },
         {
+          "file": "v2/fde/event_reconcile.py",
+          "line": 1
+        },
+        {
           "file": "v2/fde/portal_events.py",
           "line": 1
         },
@@ -1354,8 +1358,8 @@
           "line": 365
         },
         {
-          "file": "v2/console/fde_routes.py",
-          "line": 1950
+          "file": "v2/console/fde_routes_governance.py",
+          "line": 1
         },
         {
           "file": "scripts/fde.py",
@@ -1386,6 +1390,153 @@
         "test_agent_lifecycle_promotion_cross_family_and_data_level_guards",
         "test_agent_routing_http_and_cli_integration",
         "test_multitable_join_pushdown_and_counterfactual_delta"
+      ]
+    },
+    {
+      "id": "R-FDE-V07-HARDENING-CONVERGENCE",
+      "text": "v0.7 安全加固、交付诚实度与架构收敛（消除操作员提权/身份冒名/fail-open、只读 SQL 护栏、Windows 盘符穿越、Agent 评测防自审、ARD 修订证据过时、三段 delivery_gates、事件账统一锁与回滚、路由模块化拆分、v0.7 契约 Schema）",
+      "refs": [
+        {
+          "file": "v2/fde/team_auth.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/store.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/sso_oidc.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/index_advisor.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/index_review.py",
+          "line": 1
+        },
+        {
+          "file": "v2/portal/admin.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/pg_readonly_intake.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/agent_routing.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/models.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/events.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/event_reconcile.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/writer.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/api.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/airgap_ops.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/poc_shadow.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/change_quota_realism.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_common.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_delivery.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_governance.py",
+          "line": 1
+        },
+        {
+          "file": "openspec/contracts/fde-api-v0.7.schema.json",
+          "line": 1
+        },
+        {
+          "file": "deploy/Dockerfile",
+          "line": 1
+        },
+        {
+          "file": "deploy/docker-compose.yml",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/AgentRoutingPanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/V04DeliveryPanels.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/PocShadowPanels.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/TeamGovernancePanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/views/OverviewView.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/views/EvidenceView.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/App.tsx",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_p0_1_operator_escalation_and_scope_escape_blocked",
+        "test_p0_2_actor_context_fail_closed",
+        "test_p0_3_and_p1_6_p1_10_actor_spoofing_and_role_restrictions",
+        "test_p1_1_windows_drive_relative_and_reserved_names_rejected",
+        "test_p1_2_readonly_sql_whitelist_and_dollar_quote_redaction",
+        "test_p1_3_sso_requires_issuer_audience_and_blocks_default_tenant_admin",
+        "test_p0_4_agent_eval_no_self_review_and_verifiable_sha256",
+        "test_p0_5_and_p0_6_ard_revision_stale_evidence_and_three_stage_delivery_gates",
+        "test_p1_4_and_p1_5_dotted_evidence_id_in_event_log_and_rollback_on_failure",
+        "test_p1_6_backup_and_restore_drill_detects_corrupt_portal_snapshot",
+        "test_p1_8_canary_pct_required_and_newer_failure_revokes_stage_readiness",
+        "test_p1_9_quota_exhausted_and_l6_latest_review_only",
+        "test_p2_3_multitable_join_and_self_join_no_column_bleed",
+        "test_p1_7_frontend_honesty_and_package_c_routes_convergence",
+        "test_reaudit_closures_visibility_anchor_abba_lock_index_review_legacy_canary_and_http_probe"
       ]
     }
   ]

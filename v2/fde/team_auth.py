@@ -22,7 +22,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from .fs_lock import atomic_write_json, process_file_lock
 
@@ -35,6 +35,7 @@ INTERNAL_ROLES: tuple[str, ...] = (
 )
 WRITE_ALLOWED_ROLES: frozenset[str] = frozenset({"fde", "fde_lead", "tenant_admin"})
 EMERGENCY_LEAD_ROLES: frozenset[str] = frozenset({"fde_lead", "tenant_admin"})
+LEAD_MANAGEABLE_ROLES: frozenset[str] = frozenset({"fde", "reviewer", "auditor"})
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+$")
@@ -191,6 +192,60 @@ def create_operator(
     return {"operator": _public_operator(record), "token": raw_token}
 
 
+def get_operator(data_dir: Path, operator_id: str) -> dict[str, Any] | None:
+    """按 operator_id 返回脱敏操作员元数据（不存在返回 None）。"""
+    oid = str(operator_id or "").strip()
+    if not oid:
+        return None
+    for row in _read_operators_raw(data_dir):
+        if str(row.get("operator_id") or "") == oid:
+            return _public_operator(row)
+    return None
+
+
+def validate_operator_management(
+    actor: ActorContext,
+    *,
+    target_role: str,
+    target_scopes: Sequence[str] | None = None,
+    action: str = "create",
+) -> list[str]:
+    """v0.7 P0-1 硬门：严防 fde_lead 越权创建/撤销 tenant_admin 或突破自身 engagement_scopes。
+
+    规则：
+    1. 仅无 scope 限制的 `master_token` 或 `tenant_admin` 可管理 `tenant_admin`/`fde_lead` 或签发空 scope（全范围）操作员；
+    2. `fde_lead` 仅可管理 `{fde, reviewer, auditor}`；
+    3. 若调用者自身绑定了非空 `engagement_scopes`，目标操作员也必须绑定非空 `engagement_scopes`，
+       且必须是调用者 scope 的子集（禁止通过建新号逃逸到其他客户项目）。
+    """
+    if not actor.can_emergency_lead:
+        raise TeamAuthError("forbidden", "仅 fde_lead / tenant_admin 可管理团队操作员")
+
+    clean_target_role = str(target_role or "").strip()
+    if clean_target_role not in INTERNAL_ROLES:
+        raise TeamAuthError("invalid", f"role 必须是 {INTERNAL_ROLES}")
+    clean_scopes = _normalize_scopes(target_scopes)
+
+    is_unscoped_admin = (
+        (actor.auth_kind == "master_token" or actor.role == "tenant_admin")
+        and not actor.engagement_scopes
+    )
+    if not is_unscoped_admin:
+        if clean_target_role not in LEAD_MANAGEABLE_ROLES:
+            raise TeamAuthError(
+                "forbidden",
+                f"当前身份无权{action}高权限角色 {clean_target_role}（仅全局 tenant_admin 或主令牌可操作）",
+            )
+        if actor.engagement_scopes:
+            allowed_set = set(actor.engagement_scopes)
+            if not clean_scopes or not set(clean_scopes).issubset(allowed_set):
+                raise TeamAuthError(
+                    "engagement_scope_forbidden",
+                    "受项目范围限制的操作员禁止创建/管理空范围或越出自身授权子集的成员",
+                )
+    return clean_scopes
+
+
 def list_operators(data_dir: Path) -> list[dict[str, Any]]:
     """列出操作员脱敏元数据（绝不含 token_hash）。"""
     return [_public_operator(row) for row in _read_operators_raw(data_dir)]
@@ -265,10 +320,13 @@ __all__ = [
     "INTERNAL_ROLES",
     "WRITE_ALLOWED_ROLES",
     "EMERGENCY_LEAD_ROLES",
+    "LEAD_MANAGEABLE_ROLES",
     "TeamAuthError",
     "ActorContext",
     "operators_path",
     "create_operator",
+    "get_operator",
+    "validate_operator_management",
     "list_operators",
     "revoke_operator",
     "resolve_console_actor",

@@ -225,7 +225,7 @@ async function main() {
   await waitUntil(conn, `document.body.innerText.includes("E2E 脱敏订单慢查询")`, "opportunity persisted");
   checks.data_opportunity_created_in_ui = true;
 
-  // 3) 通过浏览器 UI 表单保存七维记分卡
+  // 3) 通过浏览器 UI 表单逐维填写七维记分卡（v0.7 取消单分广播与默认勾选项）
   await evalJs(conn, `(() => {
     const btn = [...document.querySelectorAll("button")].find((b) => b.textContent.includes("编辑记分卡"));
     if (!btn) throw new Error("找不到编辑记分卡按钮");
@@ -233,7 +233,28 @@ async function main() {
   })()`);
   await waitUntil(conn, `document.body.innerText.includes("保存七维记分卡")`, "scorecard form open");
   await evalJs(conn, `(() => {
+    const setVal = (el, val) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(el, val);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
     const form = [...document.querySelectorAll("form")].find((f) => f.textContent.includes("保存七维记分卡"));
+    const scores = { ac: "92", dod: "90", adoption: "84", value: "80", risk_compliance: "88", operability: "86", economics: "82" };
+    for (const [k, v] of Object.entries(scores)) {
+      const el = form.querySelector(\`input[data-dim-score="\${k}"]\`);
+      if (!el) throw new Error("缺少维度得分输入：" + k);
+      setVal(el, v);
+    }
+    const textInputs = [...form.querySelectorAll("input")].filter((el) => el.placeholder.includes("回归套件") || el.placeholder.includes("SLA") || el.placeholder.includes("回滚手册"));
+    if (textInputs.length === 3) {
+      setVal(textInputs[0], "tests/unit/test_fde_index_advisor.py");
+      setVal(textInputs[1], "P95 < 5s / 99.5%");
+      setVal(textInputs[2], "docs/runbook.md#rollback");
+    }
+    const mon = form.querySelector('input[data-op-mon="1"]');
+    const drift = form.querySelector('input[data-op-drift="1"]');
+    if (mon && !mon.checked) mon.click();
+    if (drift && !drift.checked) drift.click();
     form.querySelector("button[type=submit]").click();
   })()`);
   await waitUntil(conn, `document.body.innerText.includes("七维均分")`, "scorecard persisted");
@@ -251,7 +272,11 @@ async function main() {
   // 5) 切换 Admin 页验证 TEAM OPERATORS 签发带 engagement_scopes 的操作员，且不破坏 3 个 section.panel
   const adminUrl = `${BASE_ARG}/fde/#/${encodeURIComponent(cfg.engagement_id)}/admin`;
   await conn.send("Page.navigate", { url: adminUrl });
-  await waitUntil(conn, `document.body.innerText.includes("TEAM OPERATORS")`, "admin team panel visible");
+  await waitUntil(
+    conn,
+    `document.body.innerText.includes("TEAM OPERATORS") && document.body.innerText.includes("签发操作员令牌")`,
+    "admin team panel ready",
+  );
   const sectionCount = await evalJs(conn, `document.querySelectorAll("section.panel").length`);
   assertTrue(sectionCount === 3, `Admin section.panel 必须保持 3 个，实际 ${sectionCount}`);
 

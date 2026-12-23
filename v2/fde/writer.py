@@ -27,10 +27,9 @@ from .models import (
     Engagement,
     Evidence,
     GoLivePacket,
+    ac_content_digest,
 )
 
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_EVENT_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 INTAKE_REQUIRED_FIELDS: tuple[str, ...] = (
     "nda_ref",
     "sow_ref",
@@ -52,10 +51,10 @@ def _now_iso() -> str:
 
 
 def _check_safe_id(value: Any, label: str) -> str:
-    text = str(value or "").strip() if isinstance(value, str) else ""
-    if not text or not _SAFE_ID_RE.match(text) or ".." in text:
-        raise FdeWriteError("invalid", f"{label} 必须是合法标识（字母/数字/._-，不含 ..）")
-    return text
+    try:
+        return store.validate_safe_id(value, label)
+    except ValueError as exc:
+        raise FdeWriteError("invalid", str(exc)) from exc
 
 
 def _clean_str(value: Any, label: str, *, required: bool = False, max_len: int = 2000) -> str:
@@ -139,9 +138,7 @@ def _sync_phase1_event(data_dir: Path, engagement_id: str, actor: str) -> None:
 
 
 def _sync_evidence_recorded_event(data_dir: Path, ev: Evidence, actor: str = "fde@local") -> None:
-    """D-039：新录证据同步追加 evidence.recorded（仅限符合事件账 ID 规范的记录）。"""
-    if not _EVENT_SAFE_ID_RE.match(ev.evidence_id):
-        return
+    """D-039 / v0.7 P1-4：新录证据必须同步追加 evidence.recorded（已统一 ID 规则，绝不静默跳过）。"""
     records = _check_event_log_healthy(data_dir, ev.engagement_id)
     proj = fde_events.project_events(ev.engagement_id, records)
     if ev.evidence_id in proj["evidence"]:
@@ -173,9 +170,7 @@ def _sync_evidence_invalidated_event(
     *,
     reason: str,
 ) -> None:
-    """D-039：作废证据同步追加 evidence.invalidated（未进事件账的历史证据安全跳过）。"""
-    if not _EVENT_SAFE_ID_RE.match(ev.evidence_id):
-        return
+    """D-039 / v0.7 P1-4：作废证据同步追加 evidence.invalidated（未进事件账的历史证据安全跳过）。"""
     path = fde_events.event_log_path(Path(data_dir), ev.engagement_id)
     if not path.is_file():
         return
@@ -289,13 +284,16 @@ def activate_engagement(
     """D-003 准入硬门：补齐 NDA/SOW/客户 DRI/安全合规路径后，从 draft 激活进入 discovery。"""
     eid = _check_safe_id(engagement_id, "engagement_id")
     actor_clean = _clean_str(actor or "fde@local", "actor", required=True, max_len=200)
-    _check_event_log_healthy(data_dir, eid)
     target = store.engagement_dir(Path(data_dir), eid) / "engagement.json"
+    intake_file = _intake_path(Path(data_dir), eid)
     with process_file_lock(store._fde_lock_path(target)):
+        _check_event_log_healthy(data_dir, eid)
         eng = _require_engagement(data_dir, eid)
         if eng.stage != "draft":
             raise FdeWriteError("invalid_state", f"当前 stage={eng.stage}，仅 draft 可激活")
-        intake = load_intake(data_dir, eid)
+        prev_intake_exists = intake_file.is_file()
+        prev_intake = load_intake(data_dir, eid)
+        intake = dict(prev_intake)
         updates = {
             "nda_ref": _clean_str(nda_ref, "nda_ref", max_len=300),
             "sow_ref": _clean_str(sow_ref, "sow_ref", max_len=300),
@@ -324,7 +322,16 @@ def activate_engagement(
         )
         store.save_engagement(Path(data_dir), updated)
         _save_intake(Path(data_dir), eid, intake)
-    _sync_phase1_event(data_dir, eid, actor_clean)
+        # v0.7 P1-5：同一把锁内追加事件账，失败则立即回滚 engagement 与 intake，杜绝双写分裂
+        try:
+            _sync_phase1_event(data_dir, eid, actor_clean)
+        except Exception:
+            store.save_engagement(Path(data_dir), eng)
+            if prev_intake_exists:
+                _save_intake(Path(data_dir), eid, prev_intake)
+            else:
+                intake_file.unlink(missing_ok=True)
+            raise
     return {"engagement": updated.as_dict(), "intake": intake}
 
 
@@ -462,13 +469,15 @@ def record_evidence(
     ref: str,
     sha256: str = "",
     visibility: str = "internal",
+    actor: str = "fde@local",
 ) -> Evidence:
-    """登记新证据（默认 internal；拒绝重复 ID；若已有 ARD 则校验 AC 存在）。"""
+    """登记新证据（默认 internal；拒绝重复 ID；若已有 ARD 则校验 AC 存在并锚定 AC 内容摘要）。"""
     eid = _check_safe_id(engagement_id, "engagement_id")
     ev_id = _check_safe_id(evidence_id, "evidence_id")
     clean_kind = _clean_str(kind, "kind", required=True, max_len=80)
     clean_ref = _clean_str(ref, "ref", required=True, max_len=500)
     clean_sha = _clean_str(sha256, "sha256", max_len=128)
+    actor_clean = _clean_str(actor or "fde@local", "actor", required=True, max_len=200)
     vis = _clean_str(visibility or "internal", "visibility", required=True, max_len=20)
     if vis not in EVIDENCE_VISIBILITIES:
         raise FdeWriteError("invalid", f"visibility 必须是 {EVIDENCE_VISIBILITIES}")
@@ -481,18 +490,22 @@ def record_evidence(
             clean_ac_ids.append(ac_id)
 
     ev_path = store.engagement_dir(Path(data_dir), eid) / "evidence" / f"{ev_id}.json"
-    _check_event_log_healthy(data_dir, eid)
     with process_file_lock(store._fde_lock_path(ev_path)):
+        _check_event_log_healthy(data_dir, eid)
         _require_engagement(data_dir, eid)
         if ev_path.exists():
             raise FdeWriteError("already_exists", f"Evidence 已存在：{ev_id}")
         versions = _list_ard_versions(data_dir, eid)
+        ard_ver = 0
+        ac_digests: dict[str, str] = {}
         if versions:
             latest_ard = store.load_ard(Path(data_dir), eid, versions[-1])
-            known_acs = {ac.ac_id for ac in latest_ard.acceptance}
-            unknown = [a for a in clean_ac_ids if a not in known_acs]
+            ard_ver = latest_ard.version
+            by_id = {ac.ac_id: ac for ac in latest_ard.acceptance}
+            unknown = [a for a in clean_ac_ids if a not in by_id]
             if unknown:
                 raise FdeWriteError("invalid", f"AC 不在最新 ARD 中：{', '.join(unknown)}")
+            ac_digests = {a: ac_content_digest(by_id[a]) for a in clean_ac_ids}
         ev = Evidence(
             evidence_id=ev_id,
             engagement_id=eid,
@@ -501,9 +514,16 @@ def record_evidence(
             ref=clean_ref,
             sha256=clean_sha,
             visibility=vis,
+            ard_version=ard_ver,
+            ac_digests=ac_digests,
         )
         store.save_evidence(Path(data_dir), ev)
-    _sync_evidence_recorded_event(data_dir, ev)
+        # v0.7 P1-5：锁内同步事件账，若追加失败立即回滚新写证据文件
+        try:
+            _sync_evidence_recorded_event(data_dir, ev, actor=actor_clean)
+        except Exception:
+            ev_path.unlink(missing_ok=True)
+            raise
     return ev
 
 
@@ -521,8 +541,8 @@ def invalidate_evidence(
     actor = _clean_str(invalidated_by, "invalidated_by", required=True, max_len=200)
     clean_reason = _clean_str(reason or "invalidated", "reason", required=True, max_len=500)
     ev_path = store.engagement_dir(Path(data_dir), eid) / "evidence" / f"{ev_id}.json"
-    _check_event_log_healthy(data_dir, eid)
     with process_file_lock(store._fde_lock_path(ev_path)):
+        _check_event_log_healthy(data_dir, eid)
         _require_engagement(data_dir, eid)
         try:
             ev = store.load_evidence(Path(data_dir), eid, ev_id)
@@ -540,9 +560,16 @@ def invalidate_evidence(
             invalidated_by=actor,
             created_at=ev.created_at,
             visibility=ev.visibility,
+            ard_version=ev.ard_version,
+            ac_digests=dict(ev.ac_digests),
         )
         store.save_evidence(Path(data_dir), updated)
-    _sync_evidence_invalidated_event(data_dir, updated, reason=clean_reason)
+        # v0.7 P1-5：锁内同步事件账，若追加失败立即回滚原证据状态
+        try:
+            _sync_evidence_invalidated_event(data_dir, updated, reason=clean_reason)
+        except Exception:
+            store.save_evidence(Path(data_dir), ev)
+            raise
     return updated
 
 
@@ -577,6 +604,11 @@ def upsert_packet(
     pkt_path = store.engagement_dir(Path(data_dir), eid) / "go-live-packet.json"
     with process_file_lock(store._fde_lock_path(pkt_path)):
         _require_engagement(data_dir, eid)
+        latest_digests: dict[str, str] = {}
+        versions = _list_ard_versions(data_dir, eid)
+        if versions:
+            latest_ard = store.load_ard(Path(data_dir), eid, versions[-1])
+            latest_digests = {ac.ac_id: ac_content_digest(ac) for ac in latest_ard.acceptance}
         for ev_id in clean_ids:
             try:
                 ev = store.load_evidence(Path(data_dir), eid, ev_id)
@@ -584,6 +616,16 @@ def upsert_packet(
                 raise FdeWriteError("invalid", f"引用的 Evidence 不存在：{ev_id}") from exc
             if not ev.valid:
                 raise FdeWriteError("invalid", f"引用的 Evidence 已作废：{ev_id}")
+            if clean_status == "ready" and ev.ac_digests and latest_digests:
+                stale = [
+                    ac for ac in ev.ac_ids
+                    if ac in ev.ac_digests and ac in latest_digests and ev.ac_digests[ac] != latest_digests[ac]
+                ]
+                if stale:
+                    raise FdeWriteError(
+                        "invalid",
+                        f"引用的 Evidence 已因 ARD 修订过时（AC {', '.join(stale)}），需重新验证：{ev_id}",
+                    )
         packet = GoLivePacket(
             engagement_id=eid,
             status=clean_status,

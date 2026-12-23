@@ -38,7 +38,7 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
   const packet = detail.packet
   const readiness = detail.readiness
   const effective = effectivePacketStatus(packet?.status, readiness)
-  const validEvidence = detail.evidence.filter((e) => !e.invalidated_by)
+  const validEvidence = detail.evidence.filter((e) => !e.invalidated_by && !e.stale_after_ard_revision)
   const linkedTasks = detail.linked_tasks ?? []
   const [selectedEvIds, setSelectedEvIds] = useState<string[]>(() =>
     packet?.evidence_ids?.length

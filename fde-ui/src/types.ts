@@ -50,6 +50,15 @@ export interface Readiness {
   ready: boolean
 }
 
+/** v0.7 P0-6：三段交付门禁真相（消除单一 ready 过载） */
+export interface DeliveryGates {
+  client_approved: boolean
+  release_ready: boolean
+  release_blockers: string[]
+  operate_ready: boolean
+  operate_blockers: string[]
+}
+
 // TASK-103：TASK-102 派生 gates 摘要（只读、无正文；键名与 v2/fde/api.py 的响应一致）
 // 三块取值：null（无任何版本 / 未开始）或摘要对象；status 只有三态。
 export type GateStatus = 'ready' | 'blocked' | 'corrupt'
@@ -106,6 +115,8 @@ export interface EngagementSummary {
   packet_status: 'missing' | 'draft' | 'ready' | 'signed'
   next_action: string
   readiness: Readiness
+  delivery_gates?: DeliveryGates
+  ard_revision_ahead_of_published?: boolean
   /** TASK-089：D-043 客户四步 / 内部五段投影（派生字段，不来自签认事件） */
   lifecycle: LifecycleProjection
   /** TASK-103：派生门禁摘要（与详情同源；无文件时三块 null） */
@@ -146,6 +157,12 @@ export interface Evidence {
   created_at: string
   /** TASK-114：旧数据可能缺省（后端派生默认 internal）；只作展示与切换，不改语义 */
   visibility?: EvidenceVisibility
+  /** v0.7 P0-5：证据锚定的 ARD 版本与过时标示 */
+  ard_version?: number
+  ac_digests?: Record<string, string>
+  stale_after_ard_revision?: boolean
+  stale_ac_ids?: string[]
+  unanchored_legacy_evidence?: boolean
 }
 
 export interface GoLivePacket {
@@ -231,6 +248,9 @@ export interface EngagementDetail {
   /** FDE 内部准备材料（raw），不是客户签认依据 */
   packet: GoLivePacket | null
   readiness: Readiness
+  /** v0.7 P0-6：三段交付门禁真相与 ARD 修订领先标识 */
+  delivery_gates?: DeliveryGates
+  ard_revision_ahead_of_published?: boolean
   /** TASK-089：顶层 D-043 生命周期投影 */
   lifecycle: LifecycleProjection
   /** TASK-103：顶层派生门禁摘要（只读；无文件时三块 null） */
@@ -544,6 +564,7 @@ export interface PocContract {
   extension_reason?: string
   decision: PocDecision
   client_dri_signoff?: string
+  client_signoff_source?: string
   fde_lead_signoff?: string
   decision_note?: string
   decided_at?: string
@@ -756,12 +777,13 @@ export interface ValueOperateSummary {
 }
 
 export interface ChangeQuotaSummary {
-  status: 'ok' | 'exceeded' | 'corrupt' | 'invalid'
+  status: 'ok' | 'exhausted' | 'exceeded' | 'corrupt' | 'invalid'
   baseline_points: number
   max_change_ratio: number
   quota_limit: number
   used_count: number
   usage_ratio: number
+  exhausted?: boolean
   exceeded: boolean
   renegotiation_required: boolean
   counted_cr_ids: string[]
@@ -837,13 +859,16 @@ export interface AgentCardMeta {
   deployment: 'local' | 'cloud'
   max_data_level: DataLevel
   status: AgentLifecycleStatus
+  origin?: string
   capabilities: FdeAgentRole[]
   readonly_only: boolean
   cost_tier: 'low' | 'medium' | 'high'
   eval_records: Array<{
     eval_suite_ref: string
+    eval_artifact_sha256?: string
     pass_rate: number
     reviewed_by: string
+    recorded_by?: string
     recorded_at: string
   }>
   updated_at: string
@@ -861,6 +886,8 @@ export interface AgentRouteResult {
   data_level: DataLevel
   selection_mode: 'auto' | 'pinned'
   selected: AgentCardMeta
+  eval_backed?: boolean
+  origin?: string
   eligible_ids: string[]
   excluded: Array<{ agent_id: string; reason: string }>
   forbidden_families: string[]

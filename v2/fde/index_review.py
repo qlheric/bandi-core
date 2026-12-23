@@ -23,9 +23,10 @@ import json
 from pathlib import Path
 from typing import Any
 
+from . import events as fde_events
 from . import index_advisor as ia
 from . import store as fde_store
-from .models import Evidence
+from .models import Evidence, ac_content_digest
 
 # ---- 常量（改动需同步文档与测试）----
 REVIEW_FORMAT_VERSION = 1
@@ -726,6 +727,27 @@ def save_review(
             kwargs: dict[str, Any] = {}
             if created_at is not None:
                 kwargs["created_at"] = created_at
+            # v0.7 P0-5 / P1-4：索引评审落盘证据同样锚定最新 ARD 摘要并同步事件账
+            ard_ver = 0
+            ac_digests: dict[str, str] = {}
+            eng_dir = fde_store.engagement_dir(data_dir, eid)
+            ard_versions: list[int] = []
+            for p in eng_dir.glob("ard-v*.json"):
+                try:
+                    v = int(p.stem.split("-v", 1)[1])
+                except (IndexError, ValueError):
+                    continue
+                if v >= 1:
+                    ard_versions.append(v)
+            if ard_versions:
+                try:
+                    latest_ard = fde_store.load_ard(data_dir, eid, max(ard_versions))
+                    ard_ver = latest_ard.version
+                    by_id = {ac.ac_id: ac for ac in latest_ard.acceptance}
+                    ac_digests = {a: ac_content_digest(by_id[a]) for a in ac_list if a in by_id}
+                except (OSError, ValueError):
+                    ard_ver = 0
+                    ac_digests = {}
             item = Evidence(
                 evidence_id=evidence_id,
                 engagement_id=eid,
@@ -734,10 +756,35 @@ def save_review(
                 ref=ref,
                 sha256=report_sha256,
                 visibility="internal",  # 恒为内部证据，不自动对客户可见
+                ard_version=ard_ver,
+                ac_digests=ac_digests,
                 **kwargs,
             )
+            ev_path = eng_dir / "evidence" / f"{evidence_id}.json"
             try:
-                fde_store.save_evidence(data_dir, item)
+                with fde_store.process_file_lock(fde_store._fde_lock_path(ev_path)):
+                    fde_store.save_evidence(data_dir, item)
+                    if (eng_dir / "events.jsonl").is_file():
+                        try:
+                            ev_payload: dict[str, Any] = {
+                                "evidence_id": item.evidence_id,
+                                "ac_ids": list(item.ac_ids),
+                                "kind": item.kind,
+                                "ref": item.ref,
+                                "visibility": item.visibility,
+                            }
+                            if item.sha256:
+                                ev_payload["sha256"] = item.sha256
+                            fde_events.append_event(
+                                data_dir,
+                                eid,
+                                "evidence.recorded",
+                                ev_payload,
+                                actor="fde@local",
+                            )
+                        except fde_events.EventLogError as exc:
+                            ev_path.unlink(missing_ok=True)
+                            raise IndexReviewError("io_error", f"事件账同步失败：{exc.code}") from exc
             except OSError as exc:
                 raise IndexReviewError("io_error", f"写入 Evidence 失败：{exc}") from exc
 

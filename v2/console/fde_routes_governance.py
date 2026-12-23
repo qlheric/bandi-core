@@ -1,0 +1,416 @@
+"""FDE 治理、团队操作员、私有化安全态势、备份演练与 AI 员工路由处理器（v0.7 拆分）。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import time
+from typing import Any, Mapping
+import uuid
+
+from v2.console import auth as console_auth_mod
+from v2.fde import agent_routing as fde_agent_routing_mod
+from v2.fde import airgap_ops as fde_airgap_mod
+from v2.fde import data_lifecycle as fde_lifecycle_ops_mod
+from v2.fde import secret_provider as fde_secret_mod
+from v2.fde import sso_oidc as fde_sso_mod
+from v2.fde import team_auth as fde_team_auth_mod
+from v2.fde import template_extract as fde_tpl_extract_mod
+
+from .fde_routes_common import (
+    FDE_WRITE_HTTP_STATUS,
+    _WRITE_LOG_MODULE,
+    _actor_context,
+    _effective_email,
+    _mask_email,
+    run_logged_write,
+)
+
+
+def serve_legal_hold_update(
+    handler: Any,
+    engagement_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/legal-hold` —— 设置法务保全状态（D-047）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.lifecycle.legal_hold",
+        {"engagement_id": engagement_id[:120]},
+        domain_errors=(fde_lifecycle_ops_mod.LifecycleError,),
+        fn=lambda ctx: fde_lifecycle_ops_mod.set_legal_hold(
+            Path(handler.app.data_dir),
+            engagement_id,
+            enabled=data.get("enabled"),
+            reason=data.get("reason", ""),
+            actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+        ),
+        after_fn=lambda hold: {"engagement_id": engagement_id[:120], "enabled": hold["enabled"]},
+        response_fn=lambda hold: {"legal_hold": hold},
+    )
+
+
+def serve_template_extract(
+    handler: Any,
+    engagement_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/extract-template` —— 一键脱敏提取 pattern 模板（D-048/D-049）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.template.extract",
+        {"engagement_id": engagement_id[:120]},
+        domain_errors=(fde_tpl_extract_mod.TemplateExtractError,),
+        fn=lambda ctx: fde_tpl_extract_mod.extract_and_save_pattern_template(
+            Path(handler.app.data_dir),
+            engagement_id,
+            template_id=data.get("template_id", ""),
+            name=data.get("name", ""),
+            owner=data.get("owner", ""),
+            version=data.get("version", "0.1.0"),
+            verified_by=_effective_email(ctx, data.get("verified_by", ""), fallback="fde@local"),
+        ),
+        after_fn=lambda res: {
+            "engagement_id": engagement_id[:120],
+            "template_id": res["saved"]["template_id"],
+            "version": res["saved"]["version"],
+            "level": "pattern",
+        },
+        response_fn=lambda res: res,
+        ok_status=201,
+    )
+
+
+def serve_operators_list(handler: Any) -> None:
+    """`GET /api/fde/operators` —— 只读返回团队命名操作员脱敏元数据（限 lead/admin/auditor，auditor 掩码邮箱）。"""
+    actor_ctx = _actor_context(handler)
+    if not (actor_ctx.can_emergency_lead or actor_ctx.role == "auditor"):
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin / auditor 可查看团队操作员列表")
+        return
+    rows = fde_team_auth_mod.list_operators(Path(handler.app.data_dir))
+    if actor_ctx.engagement_scopes:
+        allowed = set(actor_ctx.engagement_scopes)
+        rows = [
+            r for r in rows
+            if r.get("engagement_scopes") and set(r["engagement_scopes"]).issubset(allowed)
+        ]
+    if actor_ctx.role == "auditor" and not actor_ctx.can_emergency_lead:
+        rows = [{**r, "email": _mask_email(str(r.get("email") or ""))} for r in rows]
+    handler._send_json(200, {"operators": rows})
+
+
+def serve_operator_create(handler: Any, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/operators` —— 新增团队命名操作员（v0.7 P0-1：强角色分级与 scope 子集校验）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.operator.create"
+    write_log = handler.app.get_write_log()
+    try:
+        validated_scopes = fde_team_auth_mod.validate_operator_management(
+            actor_ctx,
+            target_role=data.get("role", ""),
+            target_scopes=data.get("engagement_scopes"),
+            action="创建",
+        )
+    except fde_team_auth_mod.TeamAuthError as exc:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"operator_id": str(data.get("operator_id") or "")[:64]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error=exc.code,
+        )
+        handler._send_coded_error(FDE_WRITE_HTTP_STATUS.get(exc.code, 403), exc.code, str(exc))
+        return
+    run_logged_write(
+        handler,
+        action,
+        {"operator_id": str(data.get("operator_id") or "")[:64]},
+        domain_errors=(fde_team_auth_mod.TeamAuthError,),
+        fn=lambda _ctx: fde_team_auth_mod.create_operator(
+            Path(handler.app.data_dir),
+            operator_id=data.get("operator_id", ""),
+            email=data.get("email", ""),
+            name=data.get("name", ""),
+            role=data.get("role", ""),
+            engagement_scopes=validated_scopes,
+        ),
+        # 流水绝不记录明文 token，仅记录 operator_id 与 role
+        after_fn=lambda res: {"operator_id": res["operator"]["operator_id"], "role": res["operator"]["role"]},
+        response_fn=lambda res: res,
+        ok_status=201,
+    )
+
+
+def serve_operator_revoke(handler: Any, operator_id: str) -> None:
+    """`POST /api/fde/operators/{operator_id}/revoke` —— 撤销团队操作员令牌（v0.7 P0-1：强角色与 scope 子集校验）。"""
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.operator.revoke"
+    write_log = handler.app.get_write_log()
+    existing_op = fde_team_auth_mod.get_operator(Path(handler.app.data_dir), operator_id)
+    if existing_op is not None:
+        try:
+            fde_team_auth_mod.validate_operator_management(
+                actor_ctx,
+                target_role=str(existing_op.get("role") or ""),
+                target_scopes=existing_op.get("engagement_scopes") or [],
+                action="撤销",
+            )
+        except fde_team_auth_mod.TeamAuthError as exc:
+            write_log.append(
+                action,
+                actor=actor_ctx.actor_label,
+                target={"operator_id": operator_id[:64]},
+                result=_WRITE_LOG_MODULE.RESULT_DENIED,
+                error=exc.code,
+            )
+            handler._send_coded_error(FDE_WRITE_HTTP_STATUS.get(exc.code, 403), exc.code, str(exc))
+            return
+    elif not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"operator_id": operator_id[:64]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可撤销团队操作员")
+        return
+    run_logged_write(
+        handler,
+        action,
+        {"operator_id": operator_id[:64]},
+        domain_errors=(fde_team_auth_mod.TeamAuthError,),
+        fn=lambda _ctx: fde_team_auth_mod.revoke_operator(Path(handler.app.data_dir), operator_id),
+        after_fn=lambda op: {"operator_id": op["operator_id"], "revoked": bool(op["revoked_at"])},
+        response_fn=lambda op: {"operator": op},
+    )
+
+
+def serve_security_status(handler: Any) -> None:
+    """`GET /api/fde/system/security-status` —— 脱敏私有化安全态势诊断（v0.7 P1-8：仅 lead/admin 可看拓扑）。"""
+    actor_ctx = _actor_context(handler)
+    if not actor_ctx.can_emergency_lead:
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可查看系统安全态势拓扑")
+        return
+    if os.environ.get(console_auth_mod.TOKEN_ENV, "").strip():
+        token_source = "env"
+    elif os.environ.get(console_auth_mod.TOKEN_FILE_ENV, "").strip():
+        token_source = "secret_file"
+    else:
+        token_source = "local_file"
+
+    schema_path = Path(__file__).resolve().parents[2] / "openspec" / "contracts" / "fde-api-v0.7.schema.json"
+    schema_present = schema_path.is_file()
+    schema_sha12 = ""
+    if schema_present:
+        try:
+            schema_sha12 = hashlib.sha256(schema_path.read_bytes()).hexdigest()[:12]
+        except OSError:
+            schema_present = False
+
+    handler._send_json(
+        200,
+        {
+            "sso": fde_sso_mod.sso_status_summary(),
+            "secret_provider": fde_secret_mod.provider_health_summary(),
+            "token_source": token_source,
+            "contract_schema": {
+                "version": "v0.7",
+                "present": schema_present,
+                "sha256_prefix": schema_sha12,
+            },
+            "actor": {
+                "operator_id": actor_ctx.operator_id,
+                "role": actor_ctx.role,
+                "auth_kind": actor_ctx.auth_kind,
+                "engagement_scopes": list(actor_ctx.engagement_scopes),
+            },
+        },
+    )
+
+
+def serve_system_backup_drill(handler: Any) -> None:
+    """`POST /api/fde/system/backup` —— 一致性备份并执行独立沙箱恢复演练（仅 fde_lead/tenant_admin）。"""
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.system.backup_drill"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"scope": "system"},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可执行系统备份与恢复演练")
+        return
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"scope": "system"},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    data_dir = Path(handler.app.data_dir)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_zip = data_dir / "fde" / "backups" / f"bandi-backup-{stamp}.zip"
+    sandbox = Path(tempfile.mkdtemp(prefix="bandi-drill-"))
+    try:
+        # 跳过已有的 backups 目录以免自递归嵌套；使用 uuid4 防止多线程并发撞名（v0.7 P2-6）
+        tmp_zip = sandbox.parent / f"bandi-backup-{stamp}-{uuid.uuid4().hex[:12]}.zip"
+        try:
+            bk = fde_airgap_mod.create_data_backup(data_dir, tmp_zip)
+            drill = fde_airgap_mod.verify_and_restore_drill(tmp_zip, sandbox / "restored")
+            out_zip.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(tmp_zip), str(out_zip))
+        finally:
+            if tmp_zip.exists():
+                try:
+                    tmp_zip.unlink()
+                except OSError:
+                    pass
+    except fde_airgap_mod.AirgapOpsError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        handler._send_coded_error(FDE_WRITE_HTTP_STATUS.get(exc.code, 400), exc.code, str(exc))
+        return
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "备份或演练执行失败")
+        return
+    finally:
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"filename": out_zip.name, "drill_passed": drill["drill_passed"], "files": bk["file_count"]},
+    )
+    handler._send_json(
+        200,
+        {
+            "backup": {
+                "filename": out_zip.name,
+                "file_count": bk["file_count"],
+                "bundle_sha256": bk["bundle_sha256"],
+                "bytes": out_zip.stat().st_size,
+            },
+            "drill": {
+                "drill_passed": drill["drill_passed"],
+                "restored_engagements": drill["restored_engagements"],
+                "corrupt_items": drill["corrupt_items"],
+            },
+        },
+    )
+
+
+def serve_agents_list(handler: Any) -> None:
+    """`GET /api/fde/agents` —— 列出 D-022/D-024 五岗位 AI 员工卡与生命周期状态（只读）。"""
+    payload = fde_agent_routing_mod.list_agent_cards(Path(handler.app.data_dir))
+    handler._send_json(200, payload)
+
+
+def serve_agent_register(handler: Any, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/agents` —— 注册新员工卡（仅 fde_lead/tenant_admin；初始强制 candidate）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.agent.register"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"agent_id": str(data.get("agent_id") or "")[:64]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可注册 AI 员工卡")
+        return
+    run_logged_write(
+        handler,
+        action,
+        {"agent_id": str(data.get("agent_id") or "")[:64]},
+        domain_errors=(fde_agent_routing_mod.AgentRoutingError,),
+        fn=lambda _ctx: fde_agent_routing_mod.register_agent_card(
+            Path(handler.app.data_dir),
+            agent_id=data.get("agent_id", ""),
+            display_name=data.get("display_name", ""),
+            model_family=data.get("model_family", ""),
+            deployment=data.get("deployment", "cloud"),
+            max_data_level=data.get("max_data_level", "L1"),
+            capabilities=data.get("capabilities") or [],
+            readonly_only=bool(data.get("readonly_only", False)),
+            cost_tier=data.get("cost_tier", "medium"),
+        ),
+        after_fn=lambda card: {"agent_id": card["agent_id"], "status": card["status"]},
+        response_fn=lambda card: {"agent": card},
+        ok_status=201,
+    )
+
+
+def serve_agent_transition(handler: Any, agent_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/agents/{agent_id}/transition` —— 员工卡状态评测晋级/降级/退役（仅 lead/admin）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.agent.transition"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"agent_id": agent_id[:64]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可变更 AI 员工生命周期状态")
+        return
+    run_logged_write(
+        handler,
+        action,
+        {"agent_id": agent_id[:64]},
+        domain_errors=(fde_agent_routing_mod.AgentRoutingError,),
+        fn=lambda ctx: fde_agent_routing_mod.transition_agent_status(
+            Path(handler.app.data_dir),
+            agent_id,
+            target_status=data.get("target_status", ""),
+            actor=ctx.email,
+            reason=data.get("reason", ""),
+            eval_suite_ref=data.get("eval_suite_ref", ""),
+            pass_rate=data.get("pass_rate"),
+            reviewed_by=data.get("reviewed_by", ""),
+            eval_artifact_sha256=data.get("eval_artifact_sha256", ""),
+            # HTTP 入口禁止传入任意宿主本地文件路径（防路径探测 oracle），仅接受 64 位 SHA-256
+            eval_artifact_path="",
+        ),
+        after_fn=lambda card: {"agent_id": card["agent_id"], "status": card["status"]},
+        response_fn=lambda card: {"agent": card},
+    )
+
+
+def serve_agent_route(handler: Any, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/agents/route` —— 按岗位、数据分级与跨家族硬门只读试算路由。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    try:
+        res = fde_agent_routing_mod.select_agent_for_role(
+            Path(handler.app.data_dir),
+            role=data.get("role", ""),
+            data_level=data.get("data_level", "L3"),
+            builder_model_family=data.get("builder_model_family", ""),
+            exclude_families=data.get("exclude_families"),
+            pinned_agent_id=data.get("pinned_agent_id", ""),
+            prefer_low_cost=bool(data.get("prefer_low_cost", False)),
+        )
+    except fde_agent_routing_mod.AgentRoutingError as exc:
+        handler._send_coded_error(FDE_WRITE_HTTP_STATUS.get(exc.code, 400), exc.code, str(exc))
+        return
+    handler._send_json(200, {"routing": res})

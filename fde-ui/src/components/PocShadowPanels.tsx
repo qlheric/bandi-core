@@ -42,6 +42,7 @@ export function PocShadowPanels({
   const [shadowOpen, setShadowOpen] = useState(false)
   const [runId, setRunId] = useState('')
   const [stage, setStage] = useState<ShadowStage>('shadow')
+  const [canaryPct, setCanaryPct] = useState('10')
   const [samples, setSamples] = useState('500')
   const [divergences, setDivergences] = useState('0')
   const [critErrs, setCritErrs] = useState('0')
@@ -113,6 +114,7 @@ export function PocShadowPanels({
     recordShadowRun(eid, {
       run_id: runId.trim(),
       stage,
+      canary_pct: stage === 'canary' ? Number.parseInt(canaryPct, 10) : undefined,
       sample_count: Number.parseInt(samples, 10) || 0,
       divergence_count: Number.parseInt(divergences, 10) || 0,
       critical_errors: Number.parseInt(critErrs, 10) || 0,
@@ -273,9 +275,23 @@ export function PocShadowPanels({
               <select value={stage} onChange={(e) => setStage(e.target.value as ShadowStage)}>
                 <option value="sandbox_replay">sandbox_replay（沙箱回放）</option>
                 <option value="shadow">shadow（影子运行·硬门）</option>
-                <option value="canary">canary（金丝雀）</option>
+                <option value="canary">canary（金丝雀·必填 1-25%）</option>
+                <option value="full_cutover">full_cutover（全量切流）</option>
               </select>
             </label>
+            {stage === 'canary' && (
+              <label className="admin-field">
+                <span>金丝雀流量比例 canary_pct（1..25%，D-046 必填）*</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={25}
+                  value={canaryPct}
+                  onChange={(e) => setCanaryPct(e.target.value)}
+                  required
+                />
+              </label>
+            )}
             <label className="admin-field">
               <span>样本量 / 偏差数 / 严重错误</span>
               <div style={{ display: 'flex', gap: '0.5rem' }}>

@@ -178,33 +178,9 @@ def _os_unlock(fd: int) -> None:
 
 @contextlib.contextmanager
 def _ledger_lock(lock_path: Path) -> Iterator[None]:
-    """跨进程互斥：先取进程内 _LOCK，再取 <engagement_dir>/events.lock 文件锁。
-
-    同一线程可重入（按锁文件路径计深度，避免同进程二次加锁自锁）；
-    多进程对同一 Engagement 的追加串行化，避免交错 / 重复 sequence / 断链。
-    """
-    key = os.path.normcase(os.path.abspath(lock_path))
-    with _LOCK:
-        held = _PROCESS_LOCKS.get(key)
-        if held is not None:  # 本进程（持 _LOCK 的同一线程）已持有：只加深度
-            held[0] += 1
-            try:
-                yield
-            finally:
-                held[0] -= 1
-            return
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            _os_lock(fd)
-            _PROCESS_LOCKS[key] = [1, fd]
-            try:
-                yield
-            finally:
-                _PROCESS_LOCKS.pop(key, None)
-                _os_unlock(fd)
-        finally:
-            os.close(fd)
+    """跨进程互斥：复用统一 fde_store.process_file_lock 对 <engagement_dir>/events.lock 加锁（同线程可重入）。"""
+    with fde_store.process_file_lock(lock_path):
+        yield
 
 
 # ================================================================ 规范化 JSON / 哈希
@@ -494,8 +470,12 @@ def _apply_evidence_recorded(state: dict[str, Any], payload: dict[str, Any], *, 
     if not {"evidence_id", "ac_ids", "kind", "ref"} <= set(payload):
         raise EventError("invalid_payload", "evidence.recorded 缺少必填字段")
     evidence_id = payload["evidence_id"]
-    if not isinstance(evidence_id, str) or not _SAFE_ID_RE.match(evidence_id):
-        raise EventError("invalid_payload", "evidence_id 必须是非空安全 id（[A-Za-z0-9_-]，1-128 位）")
+    if not isinstance(evidence_id, str):
+        raise EventError("invalid_payload", "evidence_id 必须是非空安全 id")
+    try:
+        evidence_id = fde_store.validate_safe_id(evidence_id, "evidence_id")
+    except ValueError:
+        raise EventError("invalid_payload", "evidence_id 必须是非空安全 id（字母数字开头、不含 ../: 与保留设备名）") from None
     if evidence_id in state["evidence"]:
         # 重复 evidence_id（无论是否已 invalidated）一律拒绝
         raise EventError("duplicate_evidence", "evidence_id 已存在")

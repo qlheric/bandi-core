@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import datetime, timezone
@@ -58,6 +59,14 @@ ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
 }
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_DEFAULT_BASELINE_IDS: frozenset[str] = frozenset({
+    "claude-opus",
+    "codex-cli",
+    "antigravity-candidate",
+    "local-qwen-airgap",
+    "local-deepseek-reviewer",
+})
 
 
 class AgentRoutingError(ValueError):
@@ -104,6 +113,7 @@ def default_agent_cards() -> list[dict[str, Any]]:
             "deployment": "cloud",
             "max_data_level": "L1",
             "status": "active",
+            "origin": "baseline_seeded",
             "capabilities": ["discovery_ard", "builder", "ops_handover"],
             "readonly_only": False,
             "cost_tier": "high",
@@ -117,6 +127,7 @@ def default_agent_cards() -> list[dict[str, Any]]:
             "deployment": "cloud",
             "max_data_level": "L1",
             "status": "active",
+            "origin": "baseline_seeded",
             "capabilities": ["discovery_ard", "builder", "independent_reviewer", "ops_handover"],
             "readonly_only": False,
             "cost_tier": "medium",
@@ -130,6 +141,7 @@ def default_agent_cards() -> list[dict[str, Any]]:
             "deployment": "cloud",
             "max_data_level": "L1",
             "status": "candidate",
+            "origin": "baseline_seeded",
             "capabilities": ["discovery_ard", "independent_reviewer"],
             "readonly_only": True,
             "cost_tier": "medium",
@@ -143,6 +155,7 @@ def default_agent_cards() -> list[dict[str, Any]]:
             "deployment": "local",
             "max_data_level": "L3",
             "status": "active",
+            "origin": "baseline_seeded",
             "capabilities": ["discovery_ard", "builder", "ops_handover"],
             "readonly_only": False,
             "cost_tier": "low",
@@ -156,6 +169,7 @@ def default_agent_cards() -> list[dict[str, Any]]:
             "deployment": "local",
             "max_data_level": "L3",
             "status": "active",
+            "origin": "baseline_seeded",
             "capabilities": ["independent_reviewer", "ops_handover"],
             "readonly_only": True,
             "cost_tier": "low",
@@ -208,6 +222,13 @@ def _normalize_card(raw: Mapping[str, Any]) -> dict[str, Any]:
         clean_evals = [dict(r) for r in eval_records if isinstance(r, Mapping)]
     else:
         raise AgentRoutingError("invalid", "eval_records 必须是列表")
+    raw_origin = _clean_str(raw.get("origin") or "", "origin", max_len=32)
+    if raw_origin:
+        origin = raw_origin
+    elif aid in _DEFAULT_BASELINE_IDS and not clean_evals:
+        origin = "baseline_seeded"
+    else:
+        origin = "registered"
     return {
         "agent_id": aid,
         "display_name": display_name,
@@ -215,6 +236,7 @@ def _normalize_card(raw: Mapping[str, Any]) -> dict[str, Any]:
         "deployment": deployment,
         "max_data_level": max_level,
         "status": status,
+        "origin": origin,
         "capabilities": caps,
         "readonly_only": readonly_only,
         "cost_tier": cost_tier,
@@ -298,8 +320,10 @@ def transition_agent_status(
     eval_suite_ref: str = "",
     pass_rate: float | None = None,
     reviewed_by: str = "",
+    eval_artifact_sha256: str = "",
+    eval_artifact_path: str = "",
 ) -> dict[str, Any]:
-    """按 D-022 状态机跃迁员工状态；candidate → verified 强制校验评测通过率 >= 0.85。"""
+    """按 D-022 状态机跃迁员工状态；candidate → verified 强制校验独立复核、可核验评测产物 SHA-256 与通过率 >= 0.85。"""
     aid = _clean_str(agent_id, "agent_id", required=True, max_len=64)
     target = _clean_str(target_status, "target_status", required=True, max_len=16).lower()
     if target not in AGENT_STATUSES:
@@ -341,13 +365,49 @@ def transition_agent_status(
             ):
                 raise AgentRoutingError(
                     "eval_evidence_required",
-                    f"晋级 verified 必须提供 eval_suite_ref、reviewed_by 且 pass_rate >= {MIN_VERIFIED_PASS_RATE}",
+                    f"晋级 verified 必须提供 eval_suite_ref、独立 reviewed_by 且 pass_rate >= {MIN_VERIFIED_PASS_RATE}",
                 )
+            # v0.7 P0-4：严禁操作人自审（reviewed_by 不可等于 actor）
+            if clean_rev.lower() == clean_actor.lower():
+                raise AgentRoutingError(
+                    "self_review_forbidden",
+                    "D-022 评测晋级必须由独立复核人签认，禁止自审（reviewed_by 不可等于 actor）",
+                )
+            # v0.7 P0-4：强制绑卡可核验评测产物 SHA-256（直接 64 位 hex 或指向真实磁盘文件）
+            clean_sha = _clean_str(eval_artifact_sha256, "eval_artifact_sha256", max_len=128).lower()
+            clean_art_path = _clean_str(eval_artifact_path, "eval_artifact_path", max_len=500)
+            resolved_sha = ""
+            if clean_sha:
+                if not _SHA256_RE.match(clean_sha):
+                    raise AgentRoutingError(
+                        "eval_evidence_required",
+                        "eval_artifact_sha256 必须是 64 位十六进制 SHA-256 摘要",
+                    )
+                resolved_sha = clean_sha
+            elif clean_art_path:
+                art_file = Path(clean_art_path)
+                if not art_file.is_file():
+                    raise AgentRoutingError(
+                        "eval_evidence_required",
+                        "eval_artifact_path 指向的评测产物文件不存在",
+                    )
+                try:
+                    resolved_sha = hashlib.sha256(art_file.read_bytes()).hexdigest()
+                except OSError as exc:
+                    raise AgentRoutingError("eval_evidence_required", "无法读取 eval_artifact_path 产物") from exc
+            else:
+                raise AgentRoutingError(
+                    "eval_evidence_required",
+                    "晋级 verified 必须提供 64 位 eval_artifact_sha256 或可核验的 eval_artifact_path",
+                )
+
             target_card["eval_records"].append(
                 {
                     "eval_suite_ref": clean_suite,
+                    "eval_artifact_sha256": resolved_sha,
                     "pass_rate": round(float(pass_rate), 4),
                     "reviewed_by": clean_rev,
+                    "recorded_by": clean_actor,
                     "recorded_at": _now_iso(),
                     "reason": clean_reason,
                 }
@@ -461,6 +521,8 @@ def select_agent_for_role(
         "data_level": clean_level,
         "selection_mode": selection_mode,
         "selected": selected,
+        "eval_backed": bool(selected.get("eval_records")),
+        "origin": str(selected.get("origin") or "registered"),
         "eligible_ids": [c["agent_id"] for c in eligible],
         "excluded": excluded,
         "forbidden_families": sorted(forbidden_families),

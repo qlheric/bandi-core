@@ -107,7 +107,7 @@ function App() {
   const current = detail?.engagement
   const acTotal = detail?.acceptance.length ?? 0
   const acCovered = detail?.acceptance.filter((item) => item.covered).length ?? 0
-  const validEvidence = detail?.evidence.filter((item) => !item.invalidated_by) ?? []
+  const validEvidence = detail?.evidence.filter((item) => !item.invalidated_by && !item.stale_after_ard_revision) ?? []
   const coverage = acTotal ? Math.round((acCovered / acTotal) * 100) : 0
 
   return (

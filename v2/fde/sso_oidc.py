@@ -41,12 +41,11 @@ SSO_CLOCK_SKEW_SECONDS = 30
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+$")
 
-# 角色优先级（当用户同时在多个 IdP 组时，按明确映射顺序确定性选取，绝不默认提升为 admin）
+# v0.7 P1-3：默认角色白名单不含 tenant_admin（需显式在 BANDI_SSO_ROLE_MAP 中配置，严防默认直通管理员）
 _DEFAULT_ROLE_MAPPING: dict[str, str] = {
     "fde": "fde",
     "fde_lead": "fde_lead",
     "reviewer": "reviewer",
-    "tenant_admin": "tenant_admin",
     "auditor": "auditor",
 }
 
@@ -238,6 +237,9 @@ def resolve_sso_actor(
         secret = str(environ.get(SSO_HS256_SECRET_ENV, "") or "")
         issuer = str(environ.get(SSO_ISSUER_ENV, "") or "").strip()
         audience = str(environ.get(SSO_AUDIENCE_ENV, "") or "").strip()
+        # v0.7 P1-3：严格遵守 OpenSpec，oidc_hs256 必须同时配置 issuer 与 audience，缺任一项 fail-closed
+        if not issuer or not audience:
+            return None
         claims = verify_hs256_jwt(
             raw_jwt,
             secret=secret,
@@ -297,15 +299,21 @@ def sso_status_summary(*, env: Mapping[str, str] | None = None) -> dict[str, Any
     if mode not in ("oidc_hs256", "trusted_proxy"):
         mode = "disabled"
     configured = False
+    issuer = str(environ.get(SSO_ISSUER_ENV, "") or "").strip()
+    audience = str(environ.get(SSO_AUDIENCE_ENV, "") or "").strip()
     if mode == "oidc_hs256":
-        configured = len(str(environ.get(SSO_HS256_SECRET_ENV, "") or "").encode("utf-8")) >= 16
+        configured = (
+            len(str(environ.get(SSO_HS256_SECRET_ENV, "") or "").encode("utf-8")) >= 16
+            and bool(issuer)
+            and bool(audience)
+        )
     elif mode == "trusted_proxy":
         configured = len(str(environ.get(SSO_PROXY_SECRET_ENV, "") or "").encode("utf-8")) >= 16
     return {
         "mode": mode,
         "configured": configured,
-        "issuer": str(environ.get(SSO_ISSUER_ENV, "") or "").strip() if mode == "oidc_hs256" else "",
-        "audience": str(environ.get(SSO_AUDIENCE_ENV, "") or "").strip() if mode == "oidc_hs256" else "",
+        "issuer": issuer if mode == "oidc_hs256" else "",
+        "audience": audience if mode == "oidc_hs256" else "",
     }
 
 

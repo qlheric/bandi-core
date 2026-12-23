@@ -60,8 +60,11 @@ def validate_readonly_pg_target(host: str, port: int) -> dict[str, Any]:
     return {"host": clean_host, "port": port, "readonly_enforced": True}
 
 
+_DOLLAR_TAG_RE = re.compile(r"\$[A-Za-z_0-9]*\$")
+
+
 def sanitize_sql_literals(sql: str) -> str:
-    """脱敏 SQL 中的字符串与数字字面量，防止原始客户值落盘。"""
+    """脱敏 SQL 中的单引号、PostgreSQL dollar-quoted（$$...$$ / $tag$...$tag$）与数字字面量。"""
     if not isinstance(sql, str):
         raise PgIntakeError("invalid", "sql 必须是字符串")
     out: list[str] = []
@@ -92,6 +95,14 @@ def sanitize_sql_literals(sql: str) -> str:
                 i += 1
             out.append("'<STR>'")
             continue
+        if ch == "$":
+            m_tag = _DOLLAR_TAG_RE.match(sql, i)
+            if m_tag:
+                tag = m_tag.group(0)
+                end_pos = sql.find(tag, m_tag.end())
+                out.append("'<STR>'")
+                i = n if end_pos < 0 else end_pos + len(tag)
+                continue
         out.append(ch)
         i += 1
     no_str = "".join(out)
@@ -144,28 +155,41 @@ def _extract_join_cols_for_table(
     table_name: str,
     schema_cols: Sequence[str],
     alias_map: Mapping[str, str],
+    *,
+    node_alias: str = "",
 ) -> list[str]:
-    """从父节点 Hash Cond / Merge Cond / Join Filter 精准提取属于目标表的连接列。"""
+    """从父节点 Hash Cond / Merge Cond / Join Filter 精准提取属于目标表的连接列。
+
+    v0.7 P2-3：
+    - 若表达式包含任何限定列（`alias.col`），绝不回退裸列名匹配（避免三表同名列串表）；
+    - 若当前扫描节点有明确 `node_alias`，自连接时仅归属匹配该别名的列。
+    """
     valid = {str(c).lower(): str(c) for c in schema_cols}
+    alias_low = str(node_alias or "").strip().lower()
+    table_low = str(table_name or "").strip().lower()
     found: list[str] = []
     for expr in exprs:
         if not isinstance(expr, str) or not expr.strip():
             continue
-        matched_qualified = False
-        for m in _QUALIFIED_IDENT_RE.finditer(expr):
-            prefix = m.group(1).lower()
-            col_key = m.group(2).lower()
-            owner = alias_map.get(prefix, "")
-            if owner == table_name and col_key in valid:
-                matched_qualified = True
-                if valid[col_key] not in found:
+        qualified_matches = list(_QUALIFIED_IDENT_RE.finditer(expr))
+        if qualified_matches:
+            for m in qualified_matches:
+                prefix = m.group(1).lower()
+                col_key = m.group(2).lower()
+                if col_key not in valid:
+                    continue
+                if alias_low:
+                    belongs = prefix == alias_low or (alias_low == table_low and alias_map.get(prefix, "") == table_name)
+                else:
+                    belongs = alias_map.get(prefix, "") == table_name
+                if belongs and valid[col_key] not in found:
                     found.append(valid[col_key])
-        if not matched_qualified:
-            # 若表达式未带表别名，仅在单表或列名属于该表时兜底匹配
-            for m in _IDENT_RE.finditer(expr):
-                col_key = m.group(1).lower()
-                if col_key in valid and valid[col_key] not in found:
-                    found.append(valid[col_key])
+            continue
+        # 仅当表达式完全没有限定别名时，才对裸列名做单表兜底匹配
+        for m in _IDENT_RE.finditer(expr):
+            col_key = m.group(1).lower()
+            if col_key in valid and valid[col_key] not in found:
+                found.append(valid[col_key])
     return found
 
 
@@ -229,11 +253,13 @@ def parse_pg_explain_plan(
                 for k in ("Index Cond", "Hash Cond", "Merge Cond", "Recheck Cond")
                 if isinstance(node.get(k), str) and str(node.get(k)).strip()
             ]
+            node_alias = str(node.get("Alias") or "").strip()
             join_cols = _extract_join_cols_for_table(
                 [*next_join_exprs, *local_join_exprs],
                 rel,
                 schema_cols,
                 alias_map,
+                node_alias=node_alias,
             )
             order_cols: list[str] = []
             for sk in sort_keys:

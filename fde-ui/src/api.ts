@@ -430,6 +430,7 @@ export async function transitionAgentCard(
     target_status: 'verified' | 'active' | 'degraded' | 'retired'
     reason?: string
     eval_suite_ref?: string
+    eval_artifact_sha256?: string
     pass_rate?: number
     reviewed_by?: string
   },

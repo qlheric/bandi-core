@@ -220,8 +220,11 @@ def _sql_first_keyword(sql: str) -> str:
     return token.strip("();,").lower()
 
 
+_DOLLAR_TAG_RE = re.compile(r"\$[A-Za-z_0-9]*\$")
+
+
 def _strip_sql_comments_and_literals(sql: str) -> str:
-    """剥离 SQL 注释（-- / /* */）与单引号字面量，避免把常量文本误判为写关键字或列名。"""
+    """剥离 SQL 注释（-- / /* */）、单引号字面量与 PostgreSQL dollar-quoted 字面量（$$...$$ / $tag$...$tag$）。"""
     out: list[str] = []
     i = 0
     n = len(sql)
@@ -250,23 +253,73 @@ def _strip_sql_comments_and_literals(sql: str) -> str:
                 i += 1
             out.append(" '' ")
             continue
+        if ch == "$":
+            m_tag = _DOLLAR_TAG_RE.match(sql, i)
+            if m_tag:
+                tag = m_tag.group(0)
+                end_pos = sql.find(tag, m_tag.end())
+                out.append(" '' ")
+                i = n if end_pos < 0 else end_pos + len(tag)
+                continue
         out.append(ch)
         i += 1
     return "".join(out)
 
 
-_HIDDEN_WRITE_RE = re.compile(
-    r"(?:^|[;(])\s*(insert|update|delete|create|drop|alter|truncate|grant|revoke)\b",
+# v0.7 P1-2：剥离字面量与注释后的严格只读白名单校验（阻断 WITH ... ) DELETE、FOR UPDATE、COPY、DO、CALL、MERGE、多语句）
+_READONLY_TOP_KEYWORDS: frozenset[str] = frozenset({"select", "with"})
+_FORBIDDEN_SQL_TOKENS_RE = re.compile(
+    r"\b("
+    r"insert|update|delete|merge|create|drop|alter|truncate|grant|revoke|"
+    r"copy|call|do|execute|prepare|deallocate|lock|vacuum|reindex|cluster|refresh"
+    r")\b",
+    re.IGNORECASE,
+)
+_FORBIDDEN_LOCK_CLAUSE_RE = re.compile(
+    r"\bfor\s+(?:no\s+key\s+update|key\s+share|update|share)\b",
+    re.IGNORECASE,
+)
+_FORBIDDEN_SELECT_INTO_RE = re.compile(
+    r"\binto\s+(?:temporary|temp|unlogged)?\s*(?:table\s+)?[a-z_\"`]",
+    re.IGNORECASE,
+)
+_FORBIDDEN_SIDE_EFFECT_FN_RE = re.compile(
+    r"\b("
+    r"nextval|setval|set_config|"
+    r"pg_advisory_lock|pg_try_advisory_lock|pg_advisory_xact_lock|"
+    r"pg_terminate_backend|pg_cancel_backend|pg_reload_conf|"
+    r"lo_import|lo_export|pg_read_file|pg_read_binary_file|pg_ls_dir"
+    r")\s*\(",
     re.IGNORECASE,
 )
 
 
 def _sql_has_write_or_ddl(sql: str) -> bool:
-    """检测明显或隐藏写/DDL（含 CTE `WITH x AS (DELETE ...)` 与 `; DROP ...`）。"""
-    if _sql_first_keyword(sql) in WRITE_OR_DDL_KEYWORDS:
+    """严格只读白名单检测：仅允许单条纯只读 SELECT / WITH ... SELECT，阻断一切写/DDL/行锁/SELECT INTO/侧写函数/多语句。"""
+    if not isinstance(sql, str) or not sql.strip():
+        return False
+    first_kw = _sql_first_keyword(sql)
+    if first_kw in WRITE_OR_DDL_KEYWORDS:
         return True
-    cleaned = _strip_sql_comments_and_literals(sql)
-    return bool(_HIDDEN_WRITE_RE.search(cleaned))
+    cleaned = _strip_sql_comments_and_literals(sql).strip()
+    if not cleaned:
+        return False
+    # 剔除末尾最多一个分号后，若仍含分号即视为多语句（阻断 SELECT 1; COPY ...）
+    body = cleaned[:-1].strip() if cleaned.endswith(";") else cleaned
+    if ";" in body:
+        return True
+    first_clean = _sql_first_keyword(body)
+    if first_clean and first_clean not in _READONLY_TOP_KEYWORDS:
+        return True
+    if _FORBIDDEN_SQL_TOKENS_RE.search(body):
+        return True
+    if _FORBIDDEN_LOCK_CLAUSE_RE.search(body):
+        return True
+    if _FORBIDDEN_SELECT_INTO_RE.search(body):
+        return True
+    if _FORBIDDEN_SIDE_EFFECT_FN_RE.search(body):
+        return True
+    return False
 
 
 def extract_sql_predicates(sql: str, schema_columns: Sequence[str]) -> dict[str, list[str]]:

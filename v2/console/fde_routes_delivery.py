@@ -1,0 +1,517 @@
+"""FDE 交付主干写路由（Engagement / ARD / Evidence / Packet / Manifest / Handover / POC / Shadow / V0.4）。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+import time
+from typing import Any, Mapping
+
+from v2.fde import change_quota_realism as fde_quota_mod
+from v2.fde import data_opportunity as fde_data_opp_mod
+from v2.fde import handover_bundle as fde_bundle_mod
+from v2.fde import poc_shadow as fde_poc_shadow_mod
+from v2.fde import solution_manifest as fde_manifest_mod
+from v2.fde import trace as fde_trace_mod
+from v2.fde import value_operate as fde_value_op_mod
+from v2.fde import writer as fde_writer_mod
+
+from .fde_routes_common import (
+    FDE_WRITE_HTTP_STATUS,
+    _WRITE_LOG_MODULE,
+    _actor_context,
+    _effective_email,
+    run_logged_write,
+)
+
+
+def serve_engagement_create(handler: Any, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements` —— 新建 Draft 态 Engagement（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    eid_raw = str(data.get("engagement_id") or "")[:120]
+    run_logged_write(
+        handler,
+        "fde.engagement.create",
+        {"engagement_id": eid_raw},
+        domain_errors=(fde_writer_mod.FdeWriteError,),
+        fn=lambda _ctx: fde_writer_mod.create_engagement(
+            Path(handler.app.data_dir),
+            tenant_id=data.get("tenant_id", ""),
+            engagement_id=data.get("engagement_id", ""),
+            customer=data.get("customer", ""),
+            title=data.get("title", ""),
+            data_level=data.get("data_level", "L3"),
+            nda_ref=data.get("nda_ref", ""),
+            sow_ref=data.get("sow_ref", ""),
+            client_dri=data.get("client_dri", ""),
+            compliance_path=data.get("compliance_path", ""),
+        ),
+        after_fn=lambda res: {
+            "engagement_id": res["engagement"]["engagement_id"],
+            "data_level": res["engagement"]["data_level"],
+        },
+        response_fn=lambda res: res,
+        ok_status=201,
+    )
+
+
+def serve_engagement_activate(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/activate` —— D-003 准入校验并激活（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.engagement.activate",
+        {"engagement_id": engagement_id[:120]},
+        domain_errors=(fde_writer_mod.FdeWriteError,),
+        fn=lambda ctx: fde_writer_mod.activate_engagement(
+            Path(handler.app.data_dir),
+            engagement_id,
+            nda_ref=data.get("nda_ref", ""),
+            sow_ref=data.get("sow_ref", ""),
+            client_dri=data.get("client_dri", ""),
+            compliance_path=data.get("compliance_path", ""),
+            actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+        ),
+        after_fn=lambda res: {
+            "engagement_id": engagement_id[:120],
+            "stage": res["engagement"]["stage"],
+        },
+        response_fn=lambda res: res,
+    )
+
+
+def serve_ard_create(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/ards` —— 创建下一个版本 draft ARD（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.ard.create",
+        {"engagement_id": engagement_id[:120]},
+        domain_errors=(fde_writer_mod.FdeWriteError,),
+        fn=lambda _ctx: fde_writer_mod.create_ard(
+            Path(handler.app.data_dir),
+            engagement_id,
+            problem=data.get("problem", ""),
+            scope=data.get("scope", ""),
+            non_goals=data.get("non_goals") or [],
+            acceptance=data.get("acceptance") or [],
+            assumptions=data.get("assumptions") or [],
+        ),
+        after_fn=lambda ard: {
+            "engagement_id": engagement_id[:120],
+            "version": ard.version,
+            "status": ard.status,
+        },
+        response_fn=lambda ard: {"ard": ard.as_dict()},
+        ok_status=201,
+    )
+
+
+def serve_ard_lock(handler: Any, engagement_id: str, version_raw: str) -> None:
+    """`POST /api/fde/engagements/{eid}/ards/{version}/lock` —— 锁定 ARD（v0.2）。"""
+    def _do(_ctx: Any) -> Any:
+        try:
+            version: int | None = None if version_raw == "latest" else int(version_raw)
+        except ValueError as exc:
+            raise fde_writer_mod.FdeWriteError("invalid", "version 必须是整数或 latest") from exc
+        return fde_writer_mod.lock_ard(Path(handler.app.data_dir), engagement_id, version=version)
+
+    run_logged_write(
+        handler,
+        "fde.ard.lock",
+        {"engagement_id": engagement_id[:120], "version": version_raw[:40]},
+        domain_errors=(fde_writer_mod.FdeWriteError,),
+        fn=_do,
+        after_fn=lambda ard: {
+            "engagement_id": engagement_id[:120],
+            "version": ard.version,
+            "status": ard.status,
+        },
+        response_fn=lambda ard: {"ard": ard.as_dict()},
+    )
+
+
+def serve_evidence_create(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/evidence` —— 登记内部 Evidence（默认 internal，v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.evidence.create",
+        {"engagement_id": engagement_id[:120]},
+        domain_errors=(fde_writer_mod.FdeWriteError,),
+        fn=lambda ctx: fde_writer_mod.record_evidence(
+            Path(handler.app.data_dir),
+            engagement_id,
+            evidence_id=data.get("evidence_id", ""),
+            ac_ids=data.get("ac_ids") or [],
+            kind=data.get("kind", ""),
+            ref=data.get("ref", ""),
+            sha256=data.get("sha256", ""),
+            visibility="internal",  # 强制默认 internal，需在管理页显式切 client + release publish
+            actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+        ),
+        after_fn=lambda ev: {"engagement_id": engagement_id[:120], "evidence_id": ev.evidence_id},
+        response_fn=lambda ev: {"evidence": ev.as_dict()},
+        ok_status=201,
+    )
+
+
+def serve_evidence_invalidate(
+    handler: Any,
+    engagement_id: str,
+    evidence_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/evidence/{evidence_id}/invalidate`（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.evidence.invalidate",
+        {"engagement_id": engagement_id[:120], "evidence_id": evidence_id[:120]},
+        domain_errors=(fde_writer_mod.FdeWriteError,),
+        fn=lambda ctx: fde_writer_mod.invalidate_evidence(
+            Path(handler.app.data_dir),
+            engagement_id,
+            evidence_id,
+            invalidated_by=_effective_email(ctx, data.get("invalidated_by", ""), fallback="fde@local"),
+            reason=data.get("reason", "invalidated"),
+        ),
+        after_fn=lambda ev: {"engagement_id": engagement_id[:120], "evidence_id": ev.evidence_id},
+        response_fn=lambda ev: {"evidence": ev.as_dict()},
+    )
+
+
+def serve_packet_upsert(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/packet` —— 组装 GoLivePacket（draft/ready，v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.packet.upsert",
+        {"engagement_id": engagement_id[:120]},
+        domain_errors=(fde_writer_mod.FdeWriteError,),
+        fn=lambda _ctx: fde_writer_mod.upsert_packet(
+            Path(handler.app.data_dir),
+            engagement_id,
+            evidence_ids=data.get("evidence_ids") or [],
+            status=data.get("status", "ready"),
+        ),
+        after_fn=lambda pkt: {
+            "engagement_id": engagement_id[:120],
+            "status": pkt.status,
+            "count": len(pkt.evidence_ids),
+        },
+        response_fn=lambda pkt: {"packet": pkt.as_dict()},
+    )
+
+
+def serve_task_promote(
+    handler: Any,
+    engagement_id: str,
+    task_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/tasks/{task_id}/promote` —— 将已完成任务转为内部证据（v0.2）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.task.promote",
+        {"engagement_id": engagement_id[:120], "task_id": task_id[:120]},
+        domain_errors=(fde_writer_mod.FdeWriteError,),
+        fn=lambda _ctx: fde_trace_mod.promote_task_to_evidence(
+            Path(handler.app.data_dir),
+            engagement_id,
+            task_id,
+            ac_ids=data.get("ac_ids"),
+            kind=data.get("kind", "task_delivery"),
+            evidence_id=data.get("evidence_id", ""),
+        ),
+        after_fn=lambda ev: {
+            "engagement_id": engagement_id[:120],
+            "task_id": task_id[:120],
+            "evidence_id": ev.evidence_id,
+        },
+        response_fn=lambda ev: {"evidence": ev.as_dict()},
+        ok_status=201,
+    )
+
+
+def serve_manifest_save(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/manifest` —— 保存 SolutionManifest（D-014/D-015/D-038）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.manifest.save",
+        {"engagement_id": engagement_id[:120]},
+        domain_errors=(fde_manifest_mod.ManifestError,),
+        fn=lambda ctx: fde_manifest_mod.save_solution_manifest(
+            Path(handler.app.data_dir),
+            engagement_id,
+            version=data.get("version", ""),
+            core_version=data.get("core_version", ""),
+            customization_tier=data.get("customization_tier", ""),
+            deliverable_kind=data.get("deliverable_kind", "agent_app"),
+            extensions=data.get("extensions") or [],
+            rollback_ref=data.get("rollback_ref", ""),
+            runbook_ref=data.get("runbook_ref", ""),
+            notes=data.get("notes", ""),
+            updated_by=_effective_email(ctx, data.get("updated_by", ""), fallback="fde@local"),
+        ),
+        after_fn=lambda m: {
+            "engagement_id": engagement_id[:120],
+            "version": m["version"],
+            "tier": m["customization_tier"],
+            "upgrade_supported": m["upgrade_supported"],
+        },
+        response_fn=lambda m: {"solution_manifest": m},
+    )
+
+
+def serve_handover_bundle_export(
+    handler: Any,
+    engagement_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/handover-bundle` —— 导出离线交接归档 ZIP 包（v0.2-c / v0.7 加固）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=True)
+    include_internal = bool(data.get("include_internal", False))
+    action = "fde.handover.bundle.export"
+    write_log = handler.app.get_write_log()
+    if include_internal and not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"engagement_id": engagement_id[:120], "include_internal": True},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="internal_export_lead_required",
+        )
+        handler._send_coded_error(403, "forbidden", "导出含内部证据的交接包仅允许 fde_lead / tenant_admin 操作")
+        return
+    safe_eid = "".join(ch for ch in engagement_id if ch.isalnum() or ch in ("-", "_", "."))[:80] or "engagement"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    suffix = "-INTERNAL" if include_internal else ""
+    out_zip = Path(handler.app.data_dir) / "fde" / "exports" / safe_eid / f"{safe_eid}-handover{suffix}-{stamp}.zip"
+    run_logged_write(
+        handler,
+        action,
+        {"engagement_id": engagement_id[:120], "include_internal": include_internal},
+        domain_errors=(fde_bundle_mod.BundleError,),
+        fn=lambda _ctx: fde_bundle_mod.export_handover_bundle(
+            Path(handler.app.data_dir),
+            engagement_id,
+            out_zip,
+            include_internal=include_internal,
+        ),
+        after_fn=lambda b: {
+            "engagement_id": engagement_id[:120],
+            "file_count": b["file_count"],
+            "bundle_sha256": b["bundle_sha256"][:16],
+        },
+        response_fn=lambda b: {"bundle": b},
+        io_error_message="导出失败",
+    )
+
+
+def serve_poc_contract_save(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/poc-contract` —— 创建/更新 POC Contract（D-043/D-044）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.poc_contract.save",
+        {"engagement_id": engagement_id[:120]},
+        domain_errors=(fde_poc_shadow_mod.PocShadowError,),
+        fn=lambda ctx: fde_poc_shadow_mod.save_poc_contract(
+            Path(handler.app.data_dir),
+            engagement_id,
+            goal=data.get("goal", ""),
+            falsification_criteria=data.get("falsification_criteria") or [],
+            client_dri=data.get("client_dri", ""),
+            fde_lead=_effective_email(ctx, data.get("fde_lead", ""), fallback=ctx.email),
+            start_date=data.get("start_date", ""),
+            duration_days=data.get("duration_days", fde_poc_shadow_mod.DEFAULT_POC_MAX_DAYS),
+            extension_approved_by=data.get("extension_approved_by", ""),
+            extension_reason=data.get("extension_reason", ""),
+        ),
+        after_fn=lambda poc: {"engagement_id": engagement_id[:120], "duration_days": poc["duration_days"]},
+        response_fn=lambda poc: {"poc_contract": poc},
+    )
+
+
+def serve_poc_contract_decide(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/poc-contract/decide` —— 联合落定 POC Go/No-Go。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.poc_contract.decide",
+        {"engagement_id": engagement_id[:120]},
+        domain_errors=(fde_poc_shadow_mod.PocShadowError,),
+        fn=lambda ctx: fde_poc_shadow_mod.decide_poc_contract(
+            Path(handler.app.data_dir),
+            engagement_id,
+            decision=data.get("decision", ""),
+            client_dri_signoff=data.get("client_dri_signoff", ""),
+            fde_lead_signoff=_effective_email(ctx, data.get("fde_lead_signoff", ""), fallback=ctx.email),
+            decision_note=data.get("decision_note", ""),
+        ),
+        after_fn=lambda poc: {"engagement_id": engagement_id[:120], "decision": poc["decision"]},
+        response_fn=lambda poc: {"poc_contract": poc},
+    )
+
+
+def serve_shadow_run_record(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/shadow-runs` —— 追加 ShadowRun 批次记录（D-006/D-046）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.shadow_run.record",
+        {"engagement_id": engagement_id[:120]},
+        domain_errors=(fde_poc_shadow_mod.PocShadowError,),
+        fn=lambda ctx: fde_poc_shadow_mod.record_shadow_run(
+            Path(handler.app.data_dir),
+            engagement_id,
+            run_id=data.get("run_id", ""),
+            stage=data.get("stage", "shadow"),
+            sample_count=data.get("sample_count", 0),
+            divergence_count=data.get("divergence_count", 0),
+            critical_errors=data.get("critical_errors", 0),
+            rollback_tested=data.get("rollback_tested", False),
+            stop_triggered=data.get("stop_triggered", False),
+            verdict=data.get("verdict", ""),
+            evidence_ref=data.get("evidence_ref", ""),
+            operator=_effective_email(ctx, data.get("operator", "")),
+            canary_pct=data.get("canary_pct"),
+            high_risk_irreversible=data.get("high_risk_irreversible", False),
+            stop_conditions=data.get("stop_conditions"),
+        ),
+        after_fn=lambda rec: {
+            "engagement_id": engagement_id[:120],
+            "run_id": rec["run_id"],
+            "verdict": rec["verdict"],
+        },
+        response_fn=lambda rec: {"shadow_run": rec},
+        ok_status=201,
+    )
+
+
+def serve_data_opportunity_save(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/data-opportunity` —— 保存 Data Opportunity Map（D-029）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.data_opportunity.save",
+        {"engagement_id": engagement_id[:120]},
+        domain_errors=(fde_data_opp_mod.DataOpportunityError,),
+        fn=lambda ctx: fde_data_opp_mod.save_data_opportunity_map(
+            Path(handler.app.data_dir),
+            engagement_id,
+            sources=data.get("sources", []),
+            summary=data.get("summary", ""),
+            assessed_by=_effective_email(ctx, data.get("assessed_by", "")),
+        ),
+        after_fn=lambda res: {
+            "engagement_id": engagement_id[:120],
+            "version": res["version"],
+            "ready_for_ard": res["ready_for_ard"],
+        },
+        response_fn=lambda res: {"data_opportunity": res},
+    )
+
+
+def serve_scorecard_save(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/scorecard` —— 保存七维记分卡与 Adoption/Operate 配置（D-035/D-033/D-037）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.scorecard.save",
+        {"engagement_id": engagement_id[:120]},
+        domain_errors=(fde_value_op_mod.ValueOperateError,),
+        fn=lambda ctx: fde_value_op_mod.save_scorecard(
+            Path(handler.app.data_dir),
+            engagement_id,
+            dimensions=data.get("dimensions", {}),
+            goodhart_guardrails=data.get("goodhart_guardrails", []),
+            adoption_plan=data.get("adoption_plan", {}),
+            operate_config=data.get("operate_config", {}),
+            updated_by=_effective_email(ctx, data.get("updated_by", "")),
+        ),
+        after_fn=lambda sc: {
+            "engagement_id": engagement_id[:120],
+            "average_score": sc["average_score"],
+            "operate_readiness": sc["operate_readiness"],
+        },
+        response_fn=lambda sc: {"scorecard": sc},
+    )
+
+
+def serve_post_launch_review_record(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/post-launch-review` —— 追加 30/60/90 天运营复盘（D-035/D-037）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.post_launch_review.record",
+        {"engagement_id": engagement_id[:120]},
+        domain_errors=(fde_value_op_mod.ValueOperateError,),
+        fn=lambda ctx: fde_value_op_mod.record_post_launch_review(
+            Path(handler.app.data_dir),
+            engagement_id,
+            review_id=data.get("review_id", ""),
+            window=data.get("window", ""),
+            actual_adoption_rate=data.get("actual_adoption_rate", 0.0),
+            value_summary=data.get("value_summary", ""),
+            regression_passed=data.get("regression_passed", False),
+            drift_detected=data.get("drift_detected", False),
+            incidents=data.get("incidents"),
+            decision=data.get("decision", ""),
+            reviewer=_effective_email(ctx, data.get("reviewer", "")),
+        ),
+        after_fn=lambda rec: {
+            "engagement_id": engagement_id[:120],
+            "review_id": rec["review_id"],
+            "window": rec["window"],
+            "decision": rec["decision"],
+        },
+        response_fn=lambda rec: {"review": rec},
+        ok_status=201,
+    )
+
+
+def serve_change_quota_renegotiate(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/change-quota/renegotiate` —— 记录 D-004 范围重谈并刷新基线。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.change_quota.renegotiate"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"engagement_id": engagement_id[:120]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可签认变更基线重谈")
+        return
+
+    def _do(ctx: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        cfg = fde_quota_mod.record_quota_renegotiation(
+            Path(handler.app.data_dir),
+            engagement_id,
+            baseline_points=data.get("baseline_points", 0),
+            approved_by=_effective_email(ctx, data.get("approved_by", ""), fallback=ctx.email),
+            note=data.get("note", ""),
+            max_change_ratio=data.get("max_change_ratio", fde_quota_mod.DEFAULT_MAX_CHANGE_RATIO),
+        )
+        quota = fde_quota_mod.evaluate_change_quota(
+            Path(handler.app.data_dir), engagement_id, ac_total=cfg["baseline_points"],
+        )
+        return cfg, quota
+
+    run_logged_write(
+        handler,
+        action,
+        {"engagement_id": engagement_id[:120]},
+        domain_errors=(fde_quota_mod.QuotaRealismError,),
+        fn=_do,
+        after_fn=lambda pair: {"engagement_id": engagement_id[:120], "baseline_points": pair[0]["baseline_points"]},
+        response_fn=lambda pair: {"change_quota": pair[1]},
+    )

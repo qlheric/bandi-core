@@ -337,7 +337,7 @@ export function TeamGovernancePanel({
           {bkResult && (
             <p className="admin-ok">
               备份 {bkResult.backup.filename}（{bkResult.backup.file_count} 文件，sha256={bkResult.backup.bundle_sha256.slice(0, 12)}）·
-              沙箱恢复演练：{bkResult.drill.drill_passed ? 'PASS' : 'FAIL'}（恢复项目 {bkResult.drill.restored_engagements.length} 个）
+              沙箱恢复演练：{bkResult.drill.drill_passed ? '演练通过' : '发现损坏'}（恢复项目 {bkResult.drill.restored_engagements.length} 个）
             </p>
           )}
         </div>

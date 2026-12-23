@@ -21,7 +21,24 @@ import type {
   EngagementSummary,
   Evidence,
   Gates,
+  SolutionManifestExtension,
 } from '../types'
+
+const BLOCKER_LABELS: Record<string, string> = {
+  discovery_gate_blocked: 'Discovery 门禁未通过',
+  ard_missing: '未建 ARD',
+  ard_not_locked: 'ARD 未锁定',
+  ac_uncovered: '存在未覆盖 AC',
+  ard_revision_ahead_of_published: 'ARD 已修订未重新发布',
+  packet_missing: '缺少 GoLivePacket',
+  release_unpublished: '未发布客户版本',
+  client_signoff_pending: '等待客户双签',
+  emergency_post_review_overdue: '紧急变更复盘逾期',
+  shadow_gate_unmet: 'ShadowRun 硬门未通过',
+  capability_gate_blocked: '岗位能力门禁未通过',
+  handover_gate_unmet: '交接恢复演练未通过',
+  operate_config_incomplete: 'Operate 监控/回归底线未就位',
+}
 
 export function OverviewView({
   detail,
@@ -42,12 +59,15 @@ export function OverviewView({
 }) {
   const openAcs = detail.acceptance.filter((item) => !item.covered)
   const invalid = detail.evidence.filter((item) => item.invalidated_by)
+  const staleEvidence = detail.evidence.filter((item) => !item.invalidated_by && item.stale_after_ard_revision)
   const overdueIds = detail.readiness.emergency_post_review_overdue
   const gates: Gates = detail.gates ?? EMPTY_GATES
   const handoverPhase = gatePhase(gates.handover)
   const intake = detail.intake
   const manifest = detail.solution_manifest ?? null
   const isDraft = detail.engagement.stage === 'draft'
+  const deliveryGates = detail.delivery_gates
+  const activeBlockers = deliveryGates?.release_blockers ?? []
 
   // D-003 准入激活表单状态
   const [ndaRef, setNdaRef] = useState(intake?.nda_ref ?? '')
@@ -58,7 +78,7 @@ export function OverviewView({
   const [actErr, setActErr] = useState('')
   const [actMsg, setActMsg] = useState('')
 
-  // D-014 / D-015 SolutionManifest 编辑状态
+  // D-014 / D-015 SolutionManifest 编辑状态（v0.7 P1-7：保留完整 extensions 数组与 repo_ref/test_ref）
   const [manifestOpen, setManifestOpen] = useState(false)
   const [mVersion, setMVersion] = useState(manifest?.version ?? '0.1.0')
   const [mCoreVersion, setMCoreVersion] = useState(manifest?.core_version ?? '0.2.0')
@@ -66,8 +86,15 @@ export function OverviewView({
   const [mKind, setMKind] = useState<DeliverableKind>(manifest?.deliverable_kind ?? 'agent_app')
   const [mRollback, setMRollback] = useState(manifest?.rollback_ref ?? '')
   const [mRunbook, setMRunbook] = useState(manifest?.runbook_ref ?? '')
-  const [mExtName, setMExtName] = useState(manifest?.extensions?.[0]?.name ?? '')
-  const [mExtVer, setMExtVer] = useState(manifest?.extensions?.[0]?.version ?? '0.1.0')
+  const [mExtensions, setMExtensions] = useState<SolutionManifestExtension[]>(
+    () =>
+      (manifest?.extensions ?? []).map((ext) => ({
+        name: ext.name ?? '',
+        version: ext.version ?? '0.1.0',
+        repo_ref: ext.repo_ref ?? '',
+        test_ref: ext.test_ref ?? '',
+      })),
+  )
   const [mBusy, setMBusy] = useState(false)
   const [mErr, setMErr] = useState('')
   const [mMsg, setMMsg] = useState('')
@@ -119,10 +146,14 @@ export function OverviewView({
     setMBusy(true)
     setMErr('')
     setMMsg('')
-    const extensions =
-      mExtName.trim()
-        ? [{ name: mExtName.trim(), version: mExtVer.trim() || '0.1.0', repo_ref: '', test_ref: '' }]
-        : []
+    const extensions = mExtensions
+      .map((ext) => ({
+        name: ext.name.trim(),
+        version: ext.version.trim() || '0.1.0',
+        repo_ref: ext.repo_ref.trim(),
+        test_ref: ext.test_ref.trim(),
+      }))
+      .filter((ext) => ext.name.length > 0)
     saveSolutionManifest(detail.engagement.engagement_id, {
       version: mVersion.trim(),
       core_version: mCoreVersion.trim(),
@@ -143,17 +174,37 @@ export function OverviewView({
       .finally(() => setMBusy(false))
   }
 
+  const addExtensionRow = () => {
+    setMExtensions((prev) => [...prev, { name: '', version: '0.1.0', repo_ref: '', test_ref: '' }])
+  }
+
+  const updateExtensionRow = (index: number, patch: Partial<SolutionManifestExtension>) => {
+    setMExtensions((prev) => prev.map((row, idx) => (idx === index ? { ...row, ...patch } : row)))
+  }
+
+  const removeExtensionRow = (index: number) => {
+    setMExtensions((prev) => prev.filter((_, idx) => idx !== index))
+  }
+
   return (
     <div className="overview">
       <section className="command">
         <div className="command__beam" />
         <div className="command__main">
-          <span className="command__label">NEXT HUMAN DECISION</span>
-          <h2>{summary?.next_action ?? '补齐项目基线'}</h2>
+          <span className="command__label">
+            NEXT HUMAN DECISION · {detail.lifecycle?.internal_phase?.label ?? detail.engagement.stage.toUpperCase()}
+          </span>
+          <h2>
+            {summary?.next_action === '进入运营复查' && deliveryGates && !deliveryGates.operate_ready
+              ? '待补齐交付与运营硬门'
+              : (summary?.next_action ?? '补齐项目基线')}
+          </h2>
           <p>
             {openAcs.length
               ? `还有 ${openAcs.length} 条 AC 没有可核证据；先补证据，再谈上线。`
-              : '所有 AC 已有有效证据；检查 GoLivePacket 和 Handover 后进入签字。'}
+              : activeBlockers.length
+                ? `当前放行阻塞（${activeBlockers.length} 项）：${activeBlockers.map((b) => BLOCKER_LABELS[b] ?? b).join('、')}。`
+                : '所有交付放行硬门已满足；请核对 Operate 监控与复盘状态。'}
           </p>
           <div className="command__actions">
             <button type="button" onClick={onArd}>查看需求契约</button>
@@ -196,8 +247,14 @@ export function OverviewView({
           </div>
           <div className="evidence-mini">
             {detail.evidence.slice(0, 4).map((evidence) => (
-              <div className={evidence.invalidated_by ? 'is-invalid' : ''} key={evidence.evidence_id}>
-                <span>{evidence.kind.toUpperCase()}</span>
+              <div
+                className={evidence.invalidated_by || evidence.stale_after_ard_revision ? 'is-invalid' : ''}
+                key={evidence.evidence_id}
+              >
+                <span>
+                  {evidence.kind.toUpperCase()}
+                  {evidence.stale_after_ard_revision ? ' · STALE' : ''}
+                </span>
                 <b>{evidence.ref}</b>
                 <small>{evidence.ac_ids.join(' / ')}</small>
               </div>
@@ -210,7 +267,7 @@ export function OverviewView({
           <div className="gate-strip">
             <div><span>ARD</span><b>{detail.ard?.status === 'locked' ? 'LOCKED' : 'DRAFT'}</b></div>
             <div><span>EVAL</span><b>{validEvidence.some((e) => e.kind === 'eval') ? '已关联' : '未验证'}</b></div>
-            <div><span>SHADOW</span><b>{validEvidence.some((e) => e.kind === 'shadow') ? '已关联' : '未验证'}</b></div>
+            <div><span>SHADOW</span><b>{detail.shadow_summary?.shadow_gate_ready ? 'READY' : validEvidence.some((e) => e.kind === 'shadow') ? '已关联' : '未验证'}</b></div>
             <div><span>SIGN-OFF</span><b>{detail.readiness.client_approved ? 'SIGNED' : 'WAITING'}</b></div>
           </div>
           <div className="gate-list">
@@ -218,7 +275,27 @@ export function OverviewView({
             <GateRow label="岗位能力" gate={gates.capability} metrics={gateMetrics('capability', gates)} />
             <GateRow label="交接演练" gate={gates.handover} metrics={gateMetrics('handover', gates)} />
           </div>
-          <p className="note">可进入运营（readiness.ready）：{detail.readiness.ready ? '是' : '否'}</p>
+          <div className="gate-strip" style={{ marginTop: '0.5rem' }}>
+            <div><span>客户已签认</span><b>{detail.readiness.client_approved ? 'YES' : 'NO'}</b></div>
+            <div><span>Portal 双签无逾期</span><b>{detail.readiness.ready ? 'YES' : 'NO'}</b></div>
+            <div><span>交付放行就绪</span><b>{deliveryGates?.release_ready ? 'READY' : 'BLOCKED'}</b></div>
+            <div><span>生产运营就绪</span><b>{deliveryGates?.operate_ready ? 'READY' : 'BLOCKED'}</b></div>
+          </div>
+          {deliveryGates && !deliveryGates.operate_ready && (
+            <p className="note">
+              门禁阻塞：{deliveryGates.operate_blockers.map((b) => BLOCKER_LABELS[b] ?? b).join('、')}
+            </p>
+          )}
+          {detail.ard_revision_ahead_of_published && (
+            <p className="warning">
+              当前 ARD 已修订且领先于客户已发布快照：旧快照签认不可自动覆盖新版本，请重新发布客户版本并重新签认。
+            </p>
+          )}
+          {staleEvidence.length > 0 && (
+            <p className="warning">
+              有 {staleEvidence.length} 条证据在 ARD 修订后已过时（AC 文本或验证方式变更），不再计入覆盖率。
+            </p>
+          )}
           {detail.readiness.emergency_overdue && (
             <p className="warning">
               紧急变更复盘逾期（涉及 {overdueIds.length ? overdueIds.join('、') : '—'}）：
@@ -377,28 +454,60 @@ export function OverviewView({
                 <span>Runbook 引用</span>
                 <input value={mRunbook} onChange={(e) => setMRunbook(e.target.value)} placeholder="如 docs/runbook.md" />
               </label>
-              {mTier === 'L2' && (
-                <>
-                  <label className="admin-field">
-                    <span>扩展名（L2 必填）*</span>
-                    <input value={mExtName} onChange={(e) => setMExtName(e.target.value)} placeholder="如 acme-pg-adapter" required />
-                  </label>
-                  <label className="admin-field">
-                    <span>扩展版本（SemVer）*</span>
-                    <input value={mExtVer} onChange={(e) => setMExtVer(e.target.value)} placeholder="0.1.0" required />
-                  </label>
-                </>
-              )}
+              <div className="admin-field">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span>扩展清单（保留全部扩展与 repo_ref / test_ref{mTier === 'L2' ? '，L2 至少 1 项' : ''}）</span>
+                  <button className="admin-btn" type="button" onClick={addExtensionRow}>
+                    + 新增扩展
+                  </button>
+                </div>
+                {mExtensions.map((ext, idx) => (
+                  <div key={idx} style={{ display: 'grid', gridTemplateColumns: '1fr 5rem 1fr 1fr auto', gap: '0.35rem', marginTop: '0.3rem' }}>
+                    <input
+                      value={ext.name}
+                      onChange={(e) => updateExtensionRow(idx, { name: e.target.value })}
+                      placeholder="扩展名"
+                      required={mTier === 'L2'}
+                    />
+                    <input
+                      value={ext.version}
+                      onChange={(e) => updateExtensionRow(idx, { version: e.target.value })}
+                      placeholder="0.1.0"
+                      required={mTier === 'L2'}
+                    />
+                    <input
+                      value={ext.repo_ref}
+                      onChange={(e) => updateExtensionRow(idx, { repo_ref: e.target.value })}
+                      placeholder="repo_ref"
+                    />
+                    <input
+                      value={ext.test_ref}
+                      onChange={(e) => updateExtensionRow(idx, { test_ref: e.target.value })}
+                      placeholder="test_ref"
+                    />
+                    <button className="admin-btn" type="button" onClick={() => removeExtensionRow(idx)}>
+                      删
+                    </button>
+                  </div>
+                ))}
+              </div>
               <button className="admin-btn admin-btn--primary" type="submit" disabled={mBusy}>
                 {mBusy ? '保存中…' : '保存 SolutionManifest'}
               </button>
             </form>
           )}
         </Panel>
-
-        <PocShadowPanels detail={detail} onChanged={onChanged} />
-        <V04DeliveryPanels detail={detail} onChanged={onChanged} />
       </div>
+
+      <details open style={{ marginTop: '1rem' }}>
+        <summary style={{ cursor: 'pointer', fontSize: '0.85rem', fontWeight: 600, opacity: 0.85, marginBottom: '0.75rem' }}>
+          进阶治理面板（POC Contract · Shadow/Rollout · Data Opportunity · Scorecard &amp; Operate · 点击折叠）
+        </summary>
+        <div className="overview__grid">
+          <PocShadowPanels detail={detail} onChanged={onChanged} />
+          <V04DeliveryPanels detail={detail} onChanged={onChanged} />
+        </div>
+      </details>
     </div>
   )
 }

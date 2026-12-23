@@ -16,7 +16,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
-from typing import Any
+import hashlib
+from typing import Any, Mapping
 
 
 DATA_LEVELS = ("L1", "L2", "L3")
@@ -96,6 +97,19 @@ class ARD:
         return payload
 
 
+def ac_content_digest(ac: AcceptanceCriterion | Mapping[str, Any]) -> str:
+    """v0.7 P0-5：计算单条 AC（ac_id + statement + verification）的稳定 16 位 SHA-256 摘要，
+    用于检测 ARD 修订后既有 Evidence 是否过时。"""
+    if isinstance(ac, AcceptanceCriterion):
+        ac_id, statement, verification = ac.ac_id, ac.statement, ac.verification
+    else:
+        ac_id = str(ac.get("ac_id") or "")
+        statement = str(ac.get("statement") or "")
+        verification = str(ac.get("verification") or "")
+    raw = f"{ac_id.strip()}\n{statement.strip()}\n{verification.strip()}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
 @dataclass(frozen=True)
 class Evidence:
     evidence_id: str
@@ -108,6 +122,9 @@ class Evidence:
     created_at: str = field(default_factory=_now)
     # 向后兼容：旧数据无该键时 load 走默认值 internal（store.load_evidence 用 **data 构造）
     visibility: str = "internal"
+    # v0.7 P0-5：登记证据时锚定的 ARD 版本与逐条 AC 内容摘要（向后兼容旧数据默认空）
+    ard_version: int = 0
+    ac_digests: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _require(bool(self.evidence_id.strip()), "evidence_id 不能为空")
@@ -129,6 +146,7 @@ class Evidence:
     def as_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["ac_ids"] = list(self.ac_ids)
+        payload["ac_digests"] = dict(self.ac_digests)
         return payload
 
 
@@ -163,6 +181,7 @@ __all__ = [
     "Engagement",
     "AcceptanceCriterion",
     "ARD",
+    "ac_content_digest",
     "Evidence",
     "GoLivePacket",
 ]
