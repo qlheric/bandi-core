@@ -59,6 +59,12 @@
       "scope": "bandi-core/v0.9.0",
       "timestamp": "2026-12-23T11:15:00+08:00",
       "note": "v0.9.0 里程碑封版：完成多项目经营驾驶舱（D-011/D-012/D-035，严格 engagement_scopes 隔离、单项目损坏容错与 P0/P1/P2 行动队列）、Operate 自动回归巡检调度（D-028/D-037/D-041，工作区囚禁、复用 EvalRun 产 64 位 SHA-256、脱敏告警 fail-open 与全授权组合巡检）、模板不可变版本演进与人审单步升格闭环（D-048/D-049，PII 守卫、递增 SemVer 不可变存储、契约硬门与独立复核禁自审）、fde_routes_operations 模块化拆分、v0.9 JSON Schema 契约与 fde-ui 三处面板升级；经 291 单测/红队 + 7/7 真 Chrome E2E + fde-ui 构建 + 全部契约/制度/需求门禁验证通过；OpenSpec 活规格已归档同步；l3_acceptance、dba_reviewed 与 l3_real_acceptance_count 保持诚实口径。"
+    },
+    {
+      "signer": "老大（2026-12-23 拍板 1 推送 v0.9.0，2 推进 v1.0.0-rc 收口里程碑）",
+      "scope": "bandi-core/v1.0.0-rc",
+      "timestamp": "2026-12-23T11:45:00+08:00",
+      "note": "v1.0.0-rc 候选正式版封版：完成 8 项确定性一键交付与严格私有化预检引擎（v2/fde/preflight.py、GET /api/fde/system/preflight、scripts/fde.py preflight 与 fde-ui 预检视图）、定稿 openspec/contracts/fde-api-v1.0.schema.json、编写私有化部署/灾备/回滚运维总册（docs/fde-privatization-operations-handbook.md）；经全仓 3,559 单测通过（0 failed）+ 7/7 真 Chrome E2E + 隔离 PG16 Docker 反事实冒烟（-81.87% cost）+ fde-ui/fde-portal 双前端构建 + 全部冻结契约/红线/制度/需求门禁全绿验证；OpenSpec 活规格已归档同步；l3_acceptance、dba_reviewed 与 l3_real_acceptance_count 保持诚实口径；就绪进入 v1.0.0 GA 前的最终双跨族总审。"
     }
   ]
 }

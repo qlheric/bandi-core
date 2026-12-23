@@ -1705,6 +1705,58 @@
         "test_http_v09_routes_rbac_scope_isolation_and_cli",
         "test_engagement_detail_complies_with_json_schema_and_negative_controls_fail"
       ]
+    },
+    {
+      "id": "R-FDE-V10-RC-PREFLIGHT-HANDBOOK",
+      "text": "FDE v1.0.0-rc 交付预检与私有化收口：一键交付与严格私有化预检引擎（8 项确定性检查 + 零秘密回显 + scope 隔离 + CLI exit 2 阻断）、v1.0 JSON Schema 稳定契约、私有化部署/灾备/回滚运维总册及前端一键预检面板",
+      "refs": [
+        {
+          "file": "v2/fde/preflight.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_operations.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_governance.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde.py",
+          "line": 1
+        },
+        {
+          "file": "openspec/contracts/fde-api-v1.0.schema.json",
+          "line": 1
+        },
+        {
+          "file": "docs/fde-privatization-operations-handbook.md",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/types.ts",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/api.ts",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/TeamGovernancePanel.tsx",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_preflight_normal_vs_strict_privatization_and_secret_non_leak",
+        "test_preflight_detects_corrupt_template_tampered_events_and_ollama_regression",
+        "test_http_preflight_rbac_scope_and_cli_exit_codes",
+        "test_engagement_detail_complies_with_json_schema_and_negative_controls_fail"
+      ]
     }
   ]
 }

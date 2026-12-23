@@ -1,0 +1,116 @@
+# 班底 FDE 交付 OS — 私有化部署、灾备演练与回滚运维总册（v1.0.0-rc）
+
+> 适用范围：客户现场私有化 / 气隙离线环境部署 `bandi-core` FDE 交付工作台与客户验收 Portal。
+> **核心铁律**：双面物理隔离（内部 Console `18086` 绝不对客户开放；客户 Portal `18087` `portal-only` 绝不暴露 `/api/fde/*`）、密钥零落代码/零落日志、所有变更先备份再演练、不伪造 `l3_acceptance=true`。
+
+---
+
+## 1. 架构与隔离拓扑
+
+| 组件 | 默认端口 | 运行形态 | 访问对象 | 权限与数据面 |
+|---|---|---|---|---|
+| 内部 FDE Console (`fde-ui` + `/api/fde/*`) | `18086` | 非 root 只读容器 + `/app/var` 持久化卷 | 内部 FDE / FDE Lead / 审计员 | 强制 `X-Console-Token` 或 OIDC/SSO JWT + RBAC + `engagement_scopes` 项目级白名单 |
+| 客户验收 Portal (`fde-portal` + `/api/portal/*`) | `18087` | 独立非 root 只读容器（`--portal-only`） | 客户 Reviewer / Approver（业务/风控双签） | 一次性邀请链接 + 邮箱 OTP + 仅读已显式发布的不可变快照（`published.json`） |
+| 共享数据目录 | `/app/var` | 仅挂载读写卷（宿主机权限 `0700`） | 两容器共享 | 通过 `v2/fde/fs_lock.py` 跨进程文件锁 + 统一锁序（`portal.lock → .fde.lock`）防 ABBA 死锁与并发损毁 |
+
+---
+
+## 2. 受控密钥注入与 SSO/OIDC 配置（D-045）
+
+1. **禁止默认本地明文令牌文件**：生产/私有化部署必须通过 Docker/K8s Secret 挂卷或环境变量提供主令牌：
+   - 推荐：`BANDI_CONSOLE_TOKEN_FILE=/run/secrets/bandi_console_token`（只读 `0400` 挂载）
+   - 备选：环境变量 `BANDI_CONSOLE_TOKEN` 或 Vault KV2（`BANDI_SECRET_PROVIDER=vault_kv2`、`VAULT_ADDR`、`VAULT_TOKEN`）
+2. **启用企业 OIDC/SSO（HS256 JWT / 受信任反向代理）**：
+   - `BANDI_SSO_MODE=oidc_hs256`
+   - 必填校验项（缺任一项 fail-closed 拒签 401）：
+     - `BANDI_SSO_ISSUER=<企业 IdP Issuer>`
+     - `BANDI_SSO_AUDIENCE=<本系统 Audience>`
+     - `BANDI_SSO_HS256_SECRET` 或 `BANDI_SSO_HS256_SECRET_FILE`
+   - 角色映射遵循最小权限：默认映射不包含 `tenant_admin`，且通过 JWT claim 继承 `engagement_scopes` 实现项目级隔离。
+3. **部署前参考模板**：见 [deploy/.env.example](../deploy/.env.example) 与 [deploy/docker-compose.yml](../deploy/docker-compose.yml)，绝不将真实 `.env` 提交进仓库或打入镜像。
+
+---
+
+## 3. 气隙离线打包与校验流程（D-045）
+
+在构建侧执行（自动剔除 `.env`、私钥、本地 `var/` 客户数据，逐文件写入 SHA-256 清单）：
+
+```bash
+python scripts/fde.py airgap-build --out dist/bandi-airgap-v1.0.0-rc.zip --version 1.0.0-rc
+```
+
+拷贝至客户气隙内网后，部署前**必须先独立离线验真**：
+
+```bash
+python scripts/fde.py airgap-verify dist/bandi-airgap-v1.0.0-rc.zip --json
+```
+
+> 若出现 `integrity_error` 或 `unsafe_archive`，立即停止部署并重新核对传输介质。
+
+---
+
+## 4. 上线前一键预检（v1.0.0-rc `preflight`）
+
+客户现场启动服务前，执行严格私有化预检（任一 `fail` 项返回退出码 `2`，可直接挂入 CI / 上线脚本）：
+
+```bash
+# 全仓 + 严格私有化硬门（要求非 local_file 主令牌且 SSO 配齐）
+python scripts/fde.py --data-dir /app/var preflight --strict-privatization --json
+
+# 针对单个待发布项目追加发布门禁、事件哈希链与回归状态核查
+python scripts/fde.py --data-dir /app/var preflight --engagement <ENGAGEMENT_ID> --strict-privatization --json
+```
+
+预检覆盖 8 大硬门：
+1. `contract_schema`：`openspec/contracts/fde-api-v1.0.schema.json` 完整且带 SHA-256；
+2. `sso_and_secrets`：主令牌来源、秘密后端与 OIDC 配置完整；
+3. `agent_routing_integrity`：员工卡无损坏、本地 L2/L3 均为 `worker:local-*` 且零 `ollama:*` 残留；
+4. `capability_packs`：D-023 五岗位完整且 `independent_reviewer` 强制只读与跨家族回避；
+5. `template_catalog_integrity`：不可变模板目录零损坏文件；
+6. `deploy_artifacts`：容器编排件与本运维总册齐全；
+7. `portfolio_integrity`：授权范围内零损坏项目、零紧急 CR 复盘逾期、零巡检/EvalRun 回归告警；
+8. `engagement_release_readiness`（指定 `--engagement` 时）：`events.jsonl` 哈希链验真、`delivery_gates.release_ready` / `operate_ready` 及诚实暴露 `l3_acceptance`。
+
+---
+
+## 5. 一致性备份、沙箱恢复演练与回滚（D-047）
+
+### 5.1 日常备份与独立沙箱演练
+```bash
+# 1. 创建按 portal.lock → .fde.lock 锁序的一致性校验备份
+python scripts/fde.py --data-dir /app/var backup-create --out /backups/bandi-$(date +%Y%m%d).zip
+
+# 2. 在独立空沙箱目录执行恢复演练（校验 ZIP SHA-256、events.jsonl 哈希链、Portal 已发布快照摘要与 SolutionManifest）
+python scripts/fde.py backup-drill /backups/bandi-$(date +%Y%m%d).zip --sandbox /tmp/bandi-drill-sandbox --json
+```
+> 亦可在 FDE 管理台 `SECURITY & BACKUP DRILL` 卡片一键触发备份与空沙箱演练（仅 `fde_lead` / `tenant_admin`）。
+
+### 5.2 生产故障回滚步骤
+1. **立即冻结写入**：停止 `bandi-console` 与 `bandi-portal` 容器（`docker compose -f deploy/docker-compose.yml stop`）。
+2. **保留故障现场**：将当前 `/app/var` 归档移至 `/backups/incident-<timestamp>/`（**严禁直接 `rm -rf` 覆盖取证现场**）。
+3. **验证目标备份包**：对最近一次演练通过的备份包再次执行 `fde.py backup-drill <backup.zip> --sandbox /tmp/verify-before-restore`，确认 `drill_passed=true` 且 `corrupt_items=[]`。
+4. **版本镜像回退**：将容器镜像标签切回 `SolutionManifest.rollback_ref` 记录的上一稳定版本（如 `v0.9.0`），并把已验真的备份解压至 `/app/var`（恢复 `0700` 属主权限）。
+5. **拉起并复检**：重启双容器后立即运行 `fde.py --data-dir /app/var preflight --strict-privatization` 与关键项目 `handover-verify` 确认恢复正常。
+
+---
+
+## 6. Operate 自动回归巡检调度（D-028 / D-037 / D-041）
+
+上线进入 Operate 后，建议在客户内网定时任务（cron / systemd timer / K8s CronJob）中每日定时跑组合巡检：
+
+```bash
+# 为单个项目配置只读确定性回归用例（工作区严格囚禁在项目目录内）
+python scripts/fde.py --data-dir /app/var patrol-config <ENGAGEMENT_ID> \
+  --suite operate-daily --cases /path/to/cases.json --workspace-subdir artifacts --schedule daily
+
+# 每日定时触发全组合巡检（检出回归/漂移时经 PORTAL_FEISHU_WEBHOOK_URL 推送纯脱敏告警，绝不外发客户数据）
+python scripts/fde.py --data-dir /app/var patrol-portfolio --json
+```
+
+---
+
+## 7. 诚实交付边界声明（D-019 / D-007）
+
+- 本系统默认将所有客户项目按 `L3` fail-closed 防护，未显式通过 D-003 四项准入前处于 `draft` 态且禁止派单。
+- **L3 真实度口径**：未经客户 DBA 独立签认的脱敏 L3 数据回放前，系统始终保持 `l3_acceptance=false`、`dba_reviewed=false`，真实度阶梯绝不跳级假绿。
+- **高风险不可逆操作**：D-046 四段灰度强制阻断高风险不可逆动作的自动 `full_cutover`，且所有 SQL 建议仅限只读分析，**严禁系统自动在客户生产数据库执行 DDL/DML**。

@@ -128,7 +128,7 @@ def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]
     if parts == ["fde", "agents"]:
         serve_agents_list(handler)
         return True
-    if fde_ops_routes.handle_operations_get(handler, parts):
+    if fde_ops_routes.handle_operations_get(handler, parts, query):
         return True
     if len(parts) == 4 and parts[:2] == ["fde", "templates"]:
         serve_template_detail(

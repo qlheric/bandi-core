@@ -6,6 +6,7 @@ import {
   listOperators,
   revokeOperator,
   runSystemBackupDrill,
+  runSystemPreflight,
   setLegalHold,
 } from '../api'
 import { AgentRoutingPanel } from './AgentRoutingPanel'
@@ -14,6 +15,7 @@ import { TemplateLifecyclePanel } from './TemplateLifecyclePanel'
 import type {
   OperatorRole,
   SystemBackupDrillResponse,
+  SystemPreflightReport,
   SystemSecurityStatus,
   TeamOperatorCreateResponse,
   TeamOperatorMeta,
@@ -58,6 +60,9 @@ export function TeamGovernancePanel({
   const [bkBusy, setBkBusy] = useState(false)
   const [bkErr, setBkErr] = useState('')
   const [bkResult, setBkResult] = useState<SystemBackupDrillResponse | null>(null)
+  const [preBusy, setPreBusy] = useState(false)
+  const [preErr, setPreErr] = useState('')
+  const [preReport, setPreReport] = useState<SystemPreflightReport | null>(null)
 
   const refreshOperators = () => {
     setOpBusy(true)
@@ -83,6 +88,16 @@ export function TeamGovernancePanel({
       .then((res) => setBkResult(res))
       .catch((cause: unknown) => setBkErr(errorText(cause)))
       .finally(() => setBkBusy(false))
+  }
+
+  const onRunPreflight = (strict: boolean) => {
+    if (preBusy) return
+    setPreBusy(true)
+    setPreErr('')
+    runSystemPreflight({ engagementId, strict })
+      .then((res) => setPreReport(res.preflight))
+      .catch((cause: unknown) => setPreErr(errorText(cause)))
+      .finally(() => setPreBusy(false))
   }
 
   const onCreateOperator = (event: React.FormEvent) => {
@@ -331,15 +346,42 @@ export function TeamGovernancePanel({
               当前操作员：{secStatus.actor.operator_id}（{secStatus.actor.role} / {secStatus.actor.auth_kind}）
             </p>
           )}
-          <button className="admin-btn admin-btn--primary" type="button" disabled={bkBusy} onClick={onBackupDrill}>
-            {bkBusy ? '备份与沙箱演练中…' : '生成备份并做沙箱恢复演练'}
-          </button>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button className="admin-btn admin-btn--primary" type="button" disabled={bkBusy} onClick={onBackupDrill}>
+              {bkBusy ? '备份与沙箱演练中…' : '生成备份并做沙箱恢复演练'}
+            </button>
+            <button className="admin-btn" type="button" disabled={preBusy} onClick={() => onRunPreflight(false)}>
+              {preBusy ? '预检中…' : '运行交付预检'}
+            </button>
+            <button className="admin-btn" type="button" disabled={preBusy} onClick={() => onRunPreflight(true)}>
+              {preBusy ? '预检中…' : '严格私有化预检'}
+            </button>
+          </div>
           {bkErr && <p className="admin-error">演练失败：{bkErr}</p>}
           {bkResult && (
             <p className="admin-ok">
               备份 {bkResult.backup.filename}（{bkResult.backup.file_count} 文件，sha256={bkResult.backup.bundle_sha256.slice(0, 12)}）·
               沙箱恢复演练：{bkResult.drill.drill_passed ? '演练通过' : '发现损坏'}（恢复项目 {bkResult.drill.restored_engagements.length} 个）
             </p>
+          )}
+          {preErr && <p className="admin-error">预检失败：{preErr}</p>}
+          {preReport && (
+            <div style={{ marginTop: '0.6rem' }}>
+              <p className={preReport.ready ? 'admin-ok' : 'admin-error'}>
+                v1.0 预检（{preReport.strict_privatization ? '严格私有化' : '常规'}）：
+                {preReport.ready ? '无阻断项' : '存在阻断项'} · 通过 {preReport.summary.pass} / 警告 {preReport.summary.warn} / 失败 {preReport.summary.fail}
+              </p>
+              <div className="admin-table">
+                {preReport.checks.map((c) => (
+                  <div className="admin-row" key={c.name}>
+                    <div className="admin-row__main">
+                      <b>[{c.status.toUpperCase()}] {c.name}</b>
+                      <small>{c.detail}{c.remediation ? ` → ${c.remediation}` : ''}</small>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
         </div>
       </div>

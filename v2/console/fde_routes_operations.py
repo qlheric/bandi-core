@@ -8,6 +8,7 @@ import urllib.parse
 
 from v2.fde import operate_patrol as fde_patrol_mod
 from v2.fde import portfolio as fde_portfolio_mod
+from v2.fde import preflight as fde_preflight_mod
 from v2.fde import template_lifecycle as fde_tpl_life_mod
 
 from .fde_routes_common import (
@@ -18,10 +19,17 @@ from .fde_routes_common import (
 )
 
 
-def handle_operations_get(handler: Any, parts: list[str]) -> bool:
-    """分派 v0.9 只读 GET 路由（`portfolio` 与单项目 `patrol`）。"""
+def handle_operations_get(
+    handler: Any,
+    parts: list[str],
+    query: Mapping[str, list[str]] | None = None,
+) -> bool:
+    """分派 v0.9/v1.0 只读 GET 路由（`portfolio`、单项目 `patrol`、`system/preflight`）。"""
     if parts == ["fde", "portfolio"]:
         serve_portfolio_summary(handler)
+        return True
+    if parts == ["fde", "system", "preflight"]:
+        serve_system_preflight(handler, query or {})
         return True
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "patrol":
         serve_patrol_summary(handler, urllib.parse.unquote(parts[2]))
@@ -73,6 +81,34 @@ def serve_portfolio_summary(handler: Any) -> None:
         handler._send_coded_error(500, "fde_read_error", "读取多项目经营态势失败")
         return
     handler._send_json(200, {"portfolio": summary})
+
+
+def serve_system_preflight(handler: Any, query: Mapping[str, list[str]]) -> None:
+    """`GET /api/fde/system/preflight` —— 一键交付与私有化预检（仅 fde_lead/tenant_admin）。"""
+    actor_ctx = _actor_context(handler)
+    if not actor_ctx.can_emergency_lead:
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可运行系统交付预检")
+        return
+    eid = ((query.get("engagement_id") or [""])[0] or "").strip()
+    if eid and not actor_ctx.allows_engagement(eid):
+        handler._send_coded_error(
+            403,
+            "engagement_scope_forbidden",
+            f"当前操作员无权预检该 Engagement：{eid}",
+        )
+        return
+    strict_raw = ((query.get("strict") or [""])[0] or "").strip().lower()
+    strict_mode = strict_raw in ("1", "true", "yes", "on")
+    scopes = list(actor_ctx.engagement_scopes) if actor_ctx.engagement_scopes else None
+    repo_root = Path(getattr(handler.app, "repo_root", Path(__file__).resolve().parents[2]))
+    report = fde_preflight_mod.run_preflight(
+        repo_root,
+        Path(handler.app.data_dir),
+        engagement_id=eid,
+        strict_privatization=strict_mode,
+        allowed_engagements=scopes,
+    )
+    handler._send_json(200, {"preflight": report})
 
 
 def serve_portfolio_patrol(handler: Any, body: Mapping[str, Any]) -> None:

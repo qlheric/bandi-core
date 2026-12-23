@@ -36,6 +36,7 @@ import type {
   ShadowRunRecord,
   SolutionManifest,
   SystemBackupDrillResponse,
+  SystemPreflightReport,
   SystemSecurityStatus,
   AdoptionPlan,
   AgentCardMeta,
@@ -421,6 +422,23 @@ export async function recordPostLaunchReview(
 
 export async function getSystemSecurityStatus(): Promise<SystemSecurityStatus> {
   return getJson<SystemSecurityStatus>('/api/fde/system/security-status')
+}
+
+export async function runSystemPreflight(options?: {
+  engagementId?: string
+  strict?: boolean
+}): Promise<{ preflight: SystemPreflightReport }> {
+  const params = new URLSearchParams()
+  if (options?.engagementId && options.engagementId.trim()) {
+    params.set('engagement_id', options.engagementId.trim())
+  }
+  if (options?.strict) {
+    params.set('strict', '1')
+  }
+  const qs = params.toString()
+  return getJson<{ preflight: SystemPreflightReport }>(
+    `/api/fde/system/preflight${qs ? `?${qs}` : ''}`,
+  )
 }
 
 export async function runSystemBackupDrill(): Promise<SystemBackupDrillResponse> {

@@ -616,7 +616,7 @@ def test_http_eval_runs_workspace_jail_and_rbac_and_runner_path_hardening(tmp_pa
             base, "GET", "/api/fde/system/security-status",
             headers={"X-Console-Token": lead_op["token"]},
         )
-        assert st == 200 and sec["contract_schema"]["version"] in ("v0.8", "v0.9") and sec["contract_schema"]["present"] is True
+        assert st == 200 and sec["contract_schema"]["version"] in ("v0.8", "v0.9", "v1.0") and sec["contract_schema"]["present"] is True
     finally:
         httpd.shutdown()
         httpd.server_close()

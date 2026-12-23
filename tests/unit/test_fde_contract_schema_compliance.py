@@ -1,4 +1,4 @@
-"""SDD 机器可执行契约校验测试（v0.9）：验证真实 FDE API 输出符合 v0.9 JSON Schema（含 eval_summary、patrol_summary 与数组元素级约束），且畸形载荷必红。"""
+"""SDD 机器可执行契约校验测试（v1.0）：验证真实 FDE API 输出符合 v1.0 JSON Schema（含 eval_summary、patrol_summary 与数组元素级约束），且畸形载荷必红。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from v2.fde import api as fde_api
 from v2.fde import data_opportunity, eval_evidence, operate_patrol, poc_shadow, solution_manifest, store, value_operate, writer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SCHEMA_PATH = REPO_ROOT / "openspec" / "contracts" / "fde-api-v0.9.schema.json"
+SCHEMA_PATH = REPO_ROOT / "openspec" / "contracts" / "fde-api-v1.0.schema.json"
 
 
 def _load_schema() -> dict:

@@ -1098,6 +1098,30 @@ export interface TemplateLifecycleResponse {
   report: TemplateReport
 }
 
+export interface PreflightCheckItem {
+  name: string
+  status: 'pass' | 'warn' | 'fail' | string
+  detail: string
+  remediation: string
+}
+
+export interface SystemPreflightReport {
+  schema_version: string
+  contract_version: string
+  checked_at: string
+  strict_privatization: boolean
+  engagement_id: string
+  ready: boolean
+  summary: {
+    total: number
+    pass: number
+    warn: number
+    fail: number
+  }
+  l3_real_acceptance_count: number
+  checks: PreflightCheckItem[]
+}
+
 export interface TeamOperatorCreateResponse {
   operator: TeamOperatorMeta
   token: string

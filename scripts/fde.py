@@ -39,6 +39,7 @@ from v2.fde import operate_patrol as fde_patrol  # noqa: E402
 from v2.fde import pg_readonly_intake as fde_pg_intake  # noqa: E402
 from v2.fde import poc_shadow as fde_poc_shadow  # noqa: E402
 from v2.fde import portfolio as fde_portfolio  # noqa: E402
+from v2.fde import preflight as fde_preflight  # noqa: E402
 from v2.fde import solution_manifest as fde_manifest  # noqa: E402
 from v2.fde import team_auth as fde_team_auth  # noqa: E402
 from v2.fde import template_extract as fde_tpl_extract  # noqa: E402
@@ -400,6 +401,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--actor", required=True)
     p_tp.add_argument("--reviewed-by", required=True)
     p_tp.add_argument("--reason", default="")
+
+    p_pre = sub.add_parser("preflight", parents=[common], help="执行全仓/私有化一键上线预检（存在 fail 项返回退出码 2）")
+    p_pre.add_argument("--engagement", default="", help="可选：叠加检查指定 Engagement 的发布与事件链就绪度")
+    p_pre.add_argument("--strict-privatization", action="store_true", default=False, help="严格私有化模式（要求非本地令牌文件且 SSO 配齐）")
+    p_pre.add_argument("--scope", action="append", default=None, help="可选过滤 Engagement 白名单")
 
     return parser
 
@@ -1041,6 +1047,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"模板升格完成：{res['saved']['template_id']}@{res['saved']['version']} → {res['template']['level']}",
             )
             return 0
+
+        if args.cmd == "preflight":
+            report = fde_preflight.run_preflight(
+                REPO_ROOT,
+                data_dir,
+                engagement_id=args.engagement,
+                strict_privatization=bool(args.strict_privatization),
+                allowed_engagements=args.scope,
+            )
+            s = report["summary"]
+            _emit(
+                {"preflight": report},
+                as_json,
+                f"交付预检完成：ready={report['ready']}（pass={s['pass']} / warn={s['warn']} / fail={s['fail']}，contract={report['contract_version']}）",
+            )
+            return 0 if report["ready"] else 2
 
     except (
         fde_writer.FdeWriteError,

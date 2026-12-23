@@ -622,9 +622,9 @@ def test_http_v09_routes_rbac_scope_isolation_and_cli(
         )
         assert st == 201 and res["template"]["level"] == "accelerator"
 
-        # 7) security-status 指向 v0.9 契约
+        # 7) security-status 指向当前有效契约
         st, sec = _http_call(base, "GET", "/api/fde/system/security-status", headers={"X-Console-Token": lead_global["token"]})
-        assert st == 200 and sec["contract_schema"]["version"] == "v0.9" and sec["contract_schema"]["present"] is True
+        assert st == 200 and sec["contract_schema"]["version"] in ("v0.9", "v1.0") and sec["contract_schema"]["present"] is True
     finally:
         httpd.shutdown()
         httpd.server_close()
