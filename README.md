@@ -1,156 +1,152 @@
-**班底 Bandi · 给老板的 AI 员工经营系统** —— 事件进来 → 派给 AI 员工 → 干完有证据 → 危险动作问人 → 代码经门禁上线，且**崩了能续、重复不会扣两次钱**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.0.0` GA）** —— 从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单与跨家族独立评审、确定性评测与客户双签验收、私有化气隙交付到 Operate 自动回归巡检与多项目经营驾驶舱，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
-# 班底 · 执行内核（bandi-core）
+# 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**引擎**（原名 Agentwork V2）：`dispatch`（派单）⇄ `run`（执行）之间的翻译层 + 交付门禁 + 治理 + 飞书触达 + FDE / 客户 Portal。
-> 人类的使用入口在飞书与桌面控制台；本仓不面向最终用户，但**所有可靠性语义都在这里**。
+> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与私有化客户现场的 **FDE 交付 OS（`v1.0.0` GA）**。
 > 品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 
-## 1. 定位与范围
+## 1. 定位与边界
 
-品牌的完整产品在 [`qlheric/bandi`](https://github.com/qlheric/bandi)（产品/制度仓）；本仓 `qlheric/bandi-core` 只放执行内核。**真正要造的只有三块**，其余明确不做：
+品牌的制度与治理体系在 [`qlheric/bandi`](https://github.com/qlheric/bandi)；本仓 `qlheric/bandi-core` 承载执行内核、FDE 交付领域内核（`v2/fde/`）、客户验收 Portal（`v2/portal/`）、双前端工作台（`fde-ui/`、`fde-portal/`）与私有化运维制品（`deploy/`）。
 
-| # | 要造的 | 为什么已有资产替代不了 |
+**三条不可妥协的工程底座**：
+
+| # | 核心层 | 职责边界 |
 |:--|:--|:--|
-| ① 翻译层 | `dispatch` ⇄ `run` 映射 + `M1Client` + 状态收敛 | 派单是文件队列、无常驻状态；M1 是单 run 语义 |
-| ② CI 门禁 | 漂移 → 范围 → 凭据 → 测试 → M1 → 文档 → 回滚 → verdict（八步） | 派单只派活、不管代码上线；M1 也不管 |
-| ③ 跨 run 调度 | 排队 / 并发池 / 优先级 / 死信重放 | M1 明确不做跨 run 资源治理；文件队列无并发控制 |
+| ① 翻译层 | `dispatch ⇄ run` 映射 + `M1Client` + 状态收敛 | 不造第二个 run 状态机（R1），只翻译与收敛 M1 权威语义 |
+| ② 交付与安全门禁 | 八步 CI 门禁 + 三段 FDE 交付门禁（`client_approved`/`release_ready`/`operate_ready`）+ 8 项上线前 `preflight` | 强制数据密级 fail-closed（L2/L3 仅 `worker:local-*`）、跨模型家族评审 SoD、事件哈希链防篡改 |
+| ③ FDE 全生命周期 OS | Discovery/ARD → Build/EvalRun → Client Portal 双签 → 气隙/备份演练 → Operate 巡检与模板沉淀 | 内部 Console（`18086`）与客户 Portal-only（`18087`）物理双监听隔离 |
 
-**不做**：agent 框架、编排引擎、trace/eval 平台、通用 AI 网关、多租户配额、**第二个 run 状态机**、多租户 SaaS 控制台。本地只读业务台 `127.0.0.1:18086` 是入口，不是第二套状态机。
+**明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与进度（master）
+## 2. 当前版本与里程碑进度（`v1.0.0` GA）
 
-- **当前版本口径**：`v0.1.0` 是开发第一版 / 内部验收 tag（`157b896`，当时全仓 3750 passed / 4 skipped）；此后 master 又合入了 **v0.1.x 增量**（TASK-113～118），**未另打 tag**（没有 v0.1.1）。
-- **不是生产正式版、不是真实 L3、不是客户上线验收**。使用合成数据与本地模拟库，详见 [`docs/release-v0.1.0.md`](docs/release-v0.1.0.md)。
-- **测试规模**：当前 master 收集 **3928 tests**（2026-12-22 手侧 `pytest tests --collect-only -q`）；最近一次全仓实跑 **`3924 passed, 4 skipped, 0 failed`**（2026-12-22，2 条既有 warning，耗时 12:20，脑侧 TASK-118 验收后）。v0.1.0 tag 当时是 `3750 passed, 4 skipped`，两个数字不要混用。
+- **当前正式版本**：**`v1.0.0` GA**（2026-12-23 封版，tag `v1.0.0` @ `3e36110`，详见 [`docs/release-v1.0.0.md`](docs/release-v1.0.0.md)）。
+- **双跨族终审清零**：在 `v1.0.0-rc` 基础上，经 **Codex `0.179.0`（`gpt-6.3-astra`, `high`）** 与 **Claude Code `cc 10`（`claude-opus-5-5`, `high`）** 双跨族只读总审并 100% 清零所有确认 P0/P1/P2 项后正式打标。
+- **全仓总验实测（2026-12-23）**：
+  - 全仓单元测试（`uv run pytest tests/unit/ -q`）：**3,565 passed, 0 failed, 4 skipped**；
+  - 真机 Chrome 端到端测试（`uv run pytest tests/e2e/ -q`）：**7 passed, 0 failed**；
+  - 隔离 PG16 Docker 反事实联调（`scripts/smoke_v06_counterfactual_pg_docker.py`）：**PASS**（port `56433`，`-81.87%` cost，`Seq Scan → Index Scan`）；
+  - 双前端生产构建：`fde-ui`（41 modules）与 `fde-portal`（30 modules）均 0 错误；
+  - 门禁全绿：`verify.py --level policy` 5/5、`check_contract_drift.py` 48/48、`touchstone.py` 0 命中、`fde.py preflight` exit 0、`dev_gate.py --only requirements` GREEN。
 
-| 层 | 状态（master） |
+| 里程碑 | 核心交付能力 |
 |---|---|
-| 引擎 T0–T10 | ✅ 翻译层 / 真 HTTP / headless 事件链 / 审批 ask-card / 治理 / 八步门禁 / 两级验收 / 可装配包 |
-| 飞书触达 | ✅ 真连接、接单卡、结果卡、文件附件、失败状态回写；真实单已跑通；运行账按大小轮转 |
-| 本地控制台 | ✅ `127.0.0.1:18086`：今日经营台、业务流转、看板、团队、工具、自动化、交付物、经验库；FDE 工作台 `/fde/`（含「管理」页三片面板）；SSE 改 `fetch` 流带 `X-Console-Token`（未登录/失败 15s 轮询兜底） |
-| FDE / 客户 Portal | ✅ 最小 CLI + **FDE 重型管理台「管理」页**（Release 预览/显式发布、客户邀请签发/撤销、证据可见性、Change Request 列表/评估/紧急 Lead 首签/紧急复盘、TEMPLATES 只读面板）；客户 Portal-only 监听（18087，`/portal/*` 与 `/api/portal/*`）；Portal Go-Live OTP 前端入口（`smtp_ready` 驱动，未配置 fail-closed） |
-| 门禁与事件账 | ✅ FDE gates / `next_action` 派生；事件账内核（追加 + 哈希链 + 只读投影）；**Portal 新 AC / Go-Live 签认写事件账**（`signoff.recorded`，幂等；双投影安全选源，否则 legacy 兜底；内部 detail 暴露 `lifecycle_shadow`） |
-| Template Catalog | ✅ 契约内核 + 版本化文件存储 + CLI（`scripts/fde_templates.py` check/save/list/show）+ 内部 Console 只读 API + 管理页只读 TEMPLATES 面板；**保存仍只走 CLI、不自动认证/不改 level、未接 Portal/事件账** |
-| 索引顾问与回放 | ✅ 合成实验 → L3 入场包校验/导入（`l3_acceptance=false`）→ 本地模拟 PostgreSQL 18.1 真实 `EXPLAIN` 的 synthetic 基准（`source=synthetic`，**非 L3**） |
-| SMTP / 上传扫描 | ✅ 阿里云 DirectMail 真实外发已验收（2026-12-21）；ClamAV 1.5.5 已接入 Portal 上传扫描（默认关闭，fail-closed） |
-| 前端与 E2E | ✅ 内部 Console / FDE 工作台 / 客户 Portal 构建与真实浏览器 E2E（环境不满足明确 skip，不假绿） |
+| `v0.1.0` | 执行引擎 T0–T10、飞书触达、Portal 显式发布与双签 OTP、事件账内核、Template Catalog 契约与只读存储 |
+| `v0.2.0` | FDE 生产写入内核与统一 CLI（`scripts/fde.py`）、`SolutionManifest`、Task↔AC 追溯、离线可验真交接包、只读 PG 入场、Legal Hold & Purge、容器化 |
+| `v0.3.0` | 多 FDE 团队命名操作员 RBAC（D-012/D-013）、POC Contract 与 ShadowRun 硬门（D-006/D-044）、Docker 双容器实测 |
+| `v0.4.0` | `Data Opportunity Map`（D-029）、七维记分卡与 30/60/90d 复盘、四段灰度防跳段（D-046）、操作员 `engagement_scopes` 隔离、10% 变更配额与真实度阶梯 |
+| `v0.5.0` | OIDC/SSO 身份映射（HS256 / 受信任代理）、受控密钥托管（Env / Secret File / Vault KV2）、气隙离线打包验真、一致性备份与独立空沙箱恢复演练 |
+| `v0.6.0` | 五岗位 AI 员工能力包路由与评测晋级引擎（D-022/D-024）、多表 JOIN 计划下推与隔离沙箱反事实 EXPLAIN 对比（D-026/D-028） |
+| `v0.7.0` | 首轮双跨族安全与架构收敛：防提权/身份绑定/只读 SQL 白名单/防自审与 SHA-256 绑定/`portal→fde` 统一锁序消死锁/三段 `delivery_gates` |
+| `v0.8.0` | D-023 五岗位能力包与 SuperBrain 只读指针挂载、`/api/dispatch` 路由真派单接线（Draft 拦截 + L2/L3 仅 `worker:local-*`）、版本化不可变 `EvalRun` 账本与失败聚类/回归对比 |
+| `v0.9.0` | 多项目经营驾驶舱（`GET /api/fde/portfolio`，scope 隔离 + 单项目故障隔离）、Operate 自动回归巡检调度与脱敏告警、模板不可变版本演进与人审单步升格 |
+| `v1.0.0-rc` → **`v1.0.0` GA** | 8 项确定性一键交付与严格私有化预检（`fde.py preflight`）、`fde-api-v1.0.schema.json` 稳定契约、私有化运维总册、终审双跨族全量 P0/P1/P2 清零（显式 executor 冲突 409、只读白名单、EvalRun 非 PASS/未绑定拒晋级、截断套件回归检测、空 scope fail-closed、巡检先原子落账后通知、模板 CAS 防分叉与两阶段复核、预检零假绿） |
 
-### 已知限制（如实）
+### 诚实边界声明（如实）
 
-- **非生产正式版、非真实 L3、非客户上线验收**；开发阶段，合成数据与本地模拟库。
-- **真实 L3 / 独立 DBA / 反事实 / 生产效果测量未做**：模拟 PostgreSQL 产出 `source=synthetic`、`l3_acceptance=false`、`dba_reviewed=false`，ground truth 是合成预期，不能冒充 L3 / DBA。
-- **事件账只接 Portal 新 AC / Go-Live 签认**：证据 / CR / 交接 / phase 推进仍未接事件账写入；存量旧数据不迁移、不自动补录；旧项目阶段不一致时自然走 legacy 兜底。
-- **Template Catalog** 持久化 / CLI / 内部只读 API / UI 已完成，但保存仅 CLI、不自动认证、不改 level、未接 Portal / 事件账。
-- **真实部署前**需重设 / 轮换本地生成的 SMTP 密码、更新 ClamAV 病毒库并确认扫描器是否启用；本地 secrets / helper 不入库。
-- 完整列表见 [`docs/release-v0.1.0.md`](docs/release-v0.1.0.md) §3。
+- **当前阶段未做真实客户业务试点**：所有 L3 真实度相关指标保持完全诚实口径——**`l3_acceptance=false`**、**`dba_reviewed=false`**、**`l3_real_acceptance_count=0`**，绝不跳级、绝不假绿。
+- **反事实 EXPLAIN 仅在隔离沙箱运行**：只读评估优化器计划与成本变化，不替代真实生产脱敏回放与独立 DBA 复核，且强制拦截 5432/55432 生产/开发端口，严禁系统自动向生产库执行 DDL/DML。
+- **私有化客户现场落地前**：必须按 [`docs/fde-privatization-operations-handbook.md`](docs/fde-privatization-operations-handbook.md) 配置 `BANDI_CONSOLE_TOKEN_FILE` / OIDC SSO、执行气隙离线验真并通过 `fde.py preflight --strict-privatization` 硬门。
 
-## 3. FDE 交付能力一览
+## 3. FDE 交付 OS 核心能力一览
 
-- **管理台 / 管理页**（内部 Console `/fde/`「管理」，`X-Console-Token`）：Release 只读预览 + 人工确认发布；客户邀请签发（一次性链接仅在组件内存显示）/ 列表 / 撤销；证据可见性 client / internal（只改候选，需发布生效）；Change Request 只读列表、FDE 评估、紧急 Lead 首签、紧急复盘登记；TEMPLATES 只读面板。
-- **Portal OTP / 邀请 / 发布**：客户 Portal-only 监听（18087）；邀请 raw token 只输出一次；Go-Live OTP 前端入口（`smtp_ready=true` 发码→手输 6 位码→批准，`challenge`/验证码只在组件内存）；SMTP 未配置 fail-closed。
-- **Template Catalog**：契约内核 `v2/fde/template_catalog.py`；版本化不可变文件存储 `v2/fde/template_store.py`（sha256 路径映射、幂等/冲突/损坏不覆盖、原子写 + 跨进程锁）；CLI `scripts/fde_templates.py`；只读 API `GET /api/fde/templates` 与详情；管理页只读面板。见 [`docs/fde-template-catalog-store.md`](docs/fde-template-catalog-store.md)、[`docs/fde-template-catalog-contract.md`](docs/fde-template-catalog-contract.md)。
-- **事件账**：内核 `v2/fde/events.py`；桥接 `v2/fde/portal_events.py`——仅 `approve_ac` / `approve_go_live` 新签认写 `signoff.recorded`（`actor=portal`、`evidence_ref=portal-approval:<approval_id>`，事件失败回滚本次新记录并返回 503 `event_log_error`）；`lifecycle` 双投影安全选源。见 [`docs/fde-event-ledger-portal.md`](docs/fde-event-ledger-portal.md)、[`docs/fde-event-ledger-kernel.md`](docs/fde-event-ledger-kernel.md)。
-- **索引顾问 / 模拟库**：合成实验、L3 回放入场包、本地模拟 PostgreSQL synthetic 基准。见 [`docs/fde-index-advisor-experiment.md`](docs/fde-index-advisor-experiment.md)、[`docs/fde-l3-replay-intake.md`](docs/fde-l3-replay-intake.md)、[`docs/fde-simulated-postgres-replay.md`](docs/fde-simulated-postgres-replay.md)。
-- **SMTP / ClamAV**：见 [`docs/fde-mail-adapter.md`](docs/fde-mail-adapter.md)、[`docs/fde-aliyun-directmail-setup.md`](docs/fde-aliyun-directmail-setup.md)、[`docs/fde-scanner-adapter.md`](docs/fde-scanner-adapter.md)。
-- **E2E**：`tests/e2e/` 真实 Chrome/Edge 驱动 Portal、Portal OTP、FDE 门禁、管理台三片（环境不满足时明确 skip）。
-
-运维与安全边界见 [`docs/fde-portal-runbook.md`](docs/fde-portal-runbook.md)。
+- **五岗位能力包与真派单路由（D-022 / D-023 / D-024）**：固定 `fde_lead` / `discovery_ard` / `builder` / `independent_reviewer` / `ops_handover` 五岗位；`independent_reviewer` 强制只读白名单、`readonly_only=True` 硬筛选与跨模型家族回避；`L2/L3` 仅放行 `worker:local-*` 本地隔离执行器（遵循 TASK-059 永久禁用 `ollama:*`），显式 `executor` 冲突返回 `409 executor_conflict`，排队执行前再次复核注册表 `active` 状态。
+- **确定性版本化 `EvalRun` 与证据/晋级闭环（D-022 / D-028 / D-038）**：基于 `v2/eval/runner.py` 冻结断言执行，产出不可变 JSON + 原子 `index.jsonl` + 64 位磁盘字节 SHA-256；支持失败聚类、基线回归与截断套件检测；自动转锚定内部 Evidence 或凭实测全通且绑定 `target_agent_id` 的 `EvalRun` 晋级候选员工。
+- **多项目经营驾驶舱与 Operate 自动巡检（D-011 / D-012 / D-035 / D-037 / D-041）**：`GET /api/fde/portfolio` 按操作员 `engagement_scopes` 严格隔离汇总三段交付门禁、风险计数与 `P0 > P1 > P2` 行动队列；`v2/fde/operate_patrol.py` 支持工作区囚禁、账本完整性校验、先原子落盘后 fail-open 脱敏告警与批量授权巡检。
+- **双面物理隔离 Client Portal（18086 vs 18087）**：内部工作台 `/fde/` 强鉴权 + RBAC + 项目范围隔离；客户 Portal `--portal-only` 仅读显式发布的不可变快照，支持一次性邀请链接、Go-Live 业务/风控双签 OTP、CR 风险分档与隔离上传（ClamAV 可选，fail-closed）。
+- **不可变模板演进与两阶段复核（D-048 / D-049）**：通过 `v2/fde/template_lifecycle.py` 与 `/api/fde/catalog-lifecycle/{reuse,feedback,review,promote}` 演进只读模板库；强制无前导零 SemVer、最新基线 CAS 防分叉、NFKC 白名单匿名 `customer_ref` 与 PII 过滤、复用证据去重、契约硬门及两阶段独立复核凭证。
+- **私有化安全与一键预检（D-045 / D-047）**：OIDC HS256 / 受信任代理认证、Env / Secret File / Vault KV2 受控秘密解析、气隙离线构建与验真、按 `portal.lock → .fde.lock` 锁序的一致性备份与空沙箱恢复演练、`fde.py preflight --strict-privatization` 8 项分级预检（不满足退出码 `2`）。
 
 ## 4. 快速开始
 
 ```powershell
-# 0) 环境：Python 3.12+（本仓 .venv）、JDK 25、Maven 3.9.16、pwsh 7
-python -m venv .venv
-.\.venv\Scripts\pip install -e .
+# 0) 环境：Python 3.12+（推荐 uv 管理虚拟环境）、Node.js 22+、pwsh 7
+uv sync --locked
 
-# 1) 起 M1（默认 18085；用 pwsh 跑，PS5.1 会因 UTF-8 无 BOM 报语法错）
-pwsh -NoProfile -File scripts\dev_up.ps1 -CheckOnly
-pwsh -NoProfile -File scripts\dev_up.ps1
+# 1) 运行一键交付预检（私有化上线加 --strict-privatization，有 fail 项返回退出码 2）
+uv run python scripts/fde.py --json preflight
+uv run python scripts/fde.py --data-dir var --json preflight --strict-privatization
 
-# 2) 两级验收（运行层 + 制度层）
-.\.venv\Scripts\python.exe scripts\verify.py --level all
+# 2) 两级验收与红线/契约检查
+uv run python scripts/verify.py --level policy
+uv run python scripts/check_contract_drift.py
+uv run python scripts/touchstone.py
 
-# 3) 凭据扫描
-.\.venv\Scripts\python.exe scripts\touchstone.py
+# 3) 构建双前端（fde-ui 内部工作台 & fde-portal 客户验收端）
+Push-Location fde-ui; npm run build; Pop-Location
+Push-Location fde-portal; npm run build; Pop-Location
 
-# 4) 交付门禁（干净树跑）
-.\.venv\Scripts\python.exe scripts\delivery_gate.py --base <上一提交>
+# 4) 启动内部 FDE Console（只绑 127.0.0.1:18086）与客户 Portal-only（只绑 127.0.0.1:18087）
+uv run python scripts/console.py --no-open
+uv run python scripts/console.py --portal-only --port 18087 --no-open
 
-# 5) 飞书网关
-.\.venv\Scripts\python.exe scripts\feishu_gateway.py start
-
-# 6) 本地业务台（只绑 127.0.0.1:18086）
-.\.venv\Scripts\python.exe scripts\console.py --no-open
-
-# 7) 客户 Portal-only（只绑 127.0.0.1:18087；先构建 fde-portal/dist，见 runbook）
-.\.venv\Scripts\python.exe scripts\console.py --portal-only --port 18087 --no-open
+# 5) 或使用非 root 只读双容器编排部署（参考 deploy/.env.example 与私有化运维总册）
+docker compose -f deploy/docker-compose.yml up -d
 ```
 
-- 跑测试：`.\.venv\Scripts\python.exe -m pytest tests -q -p no:cacheprovider`；全量收集：`.\.venv\Scripts\python.exe -m pytest tests --collect-only -q -p no:cacheprovider`。
-- 装配到新机器见 [`docs/备用机装配步骤.md`](docs/备用机装配步骤.md)；门禁细节见 [`docs/delivery-gate.md`](docs/delivery-gate.md)；飞书触达设计见 [`docs/feishu-touch.md`](docs/feishu-touch.md)。
+- 单元测试：`uv run pytest tests/unit/ -q`；浏览器 E2E：`uv run pytest tests/e2e/ -q`。
+- 统一 FDE CLI 帮助：`uv run python scripts/fde.py --help`（覆盖立项/激活/ARD/证据/交接包/备份演练/员工路由/EvalRun/经营台/巡检/模板演进/预检）。
+- 完整私有化部署、灾备演练与回滚步骤见 [`docs/fde-privatization-operations-handbook.md`](docs/fde-privatization-operations-handbook.md)。
 
 ## 5. 文档导航
 
 | 主题 | 文档 |
 |---|---|
-| 发布说明 / 版本口径 / 已知限制 | [`docs/release-v0.1.0.md`](docs/release-v0.1.0.md) |
-| FDE / Portal 运维、安全边界、管理台 | [`docs/fde-portal-runbook.md`](docs/fde-portal-runbook.md) |
-| FDE 门禁 API | [`docs/fde-gates-api.md`](docs/fde-gates-api.md) |
+| **`v1.0.0` GA 正式版发布说明与双跨族终审清零表** | [`docs/release-v1.0.0.md`](docs/release-v1.0.0.md) |
+| **私有化部署、灾备演练与回滚运维总册（v1.0.0）** | [`docs/fde-privatization-operations-handbook.md`](docs/fde-privatization-operations-handbook.md) |
+| **SDD API 契约（v1.0 稳定版）与 OpenSpec 活规格** | [`openspec/contracts/fde-api-v1.0.schema.json`](openspec/contracts/fde-api-v1.0.schema.json)、[`openspec/specs/fde-domain/spec.md`](openspec/specs/fde-domain/spec.md) |
+| 历史里程碑发布说明 | `docs/release-v0.1.0.md` ～ `docs/release-v1.0.0-rc.md` |
+| FDE / Portal 运维、安全边界、管理台 | [`docs/fde-portal-runbook.md`](docs/fde-portal-runbook.md)、[`docs/fde-gates-api.md`](docs/fde-gates-api.md) |
 | Template Catalog 契约 / 存储与 CLI | [`docs/fde-template-catalog-contract.md`](docs/fde-template-catalog-contract.md)、[`docs/fde-template-catalog-store.md`](docs/fde-template-catalog-store.md) |
 | 事件账内核 / Portal 接入 | [`docs/fde-event-ledger-kernel.md`](docs/fde-event-ledger-kernel.md)、[`docs/fde-event-ledger-portal.md`](docs/fde-event-ledger-portal.md) |
-| SMTP / 扫描器 | [`docs/fde-mail-adapter.md`](docs/fde-mail-adapter.md)、[`docs/fde-aliyun-directmail-setup.md`](docs/fde-aliyun-directmail-setup.md)、[`docs/fde-scanner-adapter.md`](docs/fde-scanner-adapter.md) |
-| 索引顾问 / L3 回放 / 模拟 PostgreSQL | [`docs/fde-index-advisor-experiment.md`](docs/fde-index-advisor-experiment.md)、[`docs/fde-l3-replay-intake.md`](docs/fde-l3-replay-intake.md)、[`docs/fde-simulated-postgres-replay.md`](docs/fde-simulated-postgres-replay.md) |
-| 交付门禁 / 飞书 / 装配 | [`docs/delivery-gate.md`](docs/delivery-gate.md)、[`docs/feishu-touch.md`](docs/feishu-touch.md)、[`docs/备用机装配步骤.md`](docs/备用机装配步骤.md) |
-| 契约提案 | [`docs/contract-proposal.md`](docs/contract-proposal.md) |
+| SMTP / 扫描器 / 索引顾问 / 模拟 PostgreSQL | [`docs/fde-mail-adapter.md`](docs/fde-mail-adapter.md)、[`docs/fde-scanner-adapter.md`](docs/fde-scanner-adapter.md)、[`docs/fde-index-advisor-experiment.md`](docs/fde-index-advisor-experiment.md) |
+| 交付门禁 / 飞书触达 / 装配 / 契约提案 | [`docs/delivery-gate.md`](docs/delivery-gate.md)、[`docs/feishu-touch.md`](docs/feishu-touch.md)、[`docs/备用机装配步骤.md`](docs/备用机装配步骤.md)、[`docs/contract-proposal.md`](docs/contract-proposal.md) |
 | 文档总入口 | [`docs/README.md`](docs/README.md) |
 
-## 6. 目录
+## 6. 目录结构
 
 ```
-vendor/              五份契约的只读冻结件（升级走 scripts/pull_contract.ps1）
-  m1-contract/       ① run 语义（status-transitions.json 权威转移表 + 14 fixtures，18 文件）
-  djt-contract/      ② dispatch ③ receipt（历史名「点将台」派单总线）
-  autoloop-contract/ ④ 协议 schema ⑤ 规则校验 rules.ts + conformance 用例
-scripts/             check_contract_drift / pull_contract / dev_up / verify / touchstone /
-                     delivery_gate / governance / sync_public_contract / feishu_gateway /
-                     console / fde_portal_admin / fde_gates / fde_index_review / fde_l3_replay /
-                     fde_sim_pg / fde_templates / fde_event_reconcile 等
-v2/bridge/           dispatch⇄run 映射 + M1 客户端（真 HTTP / resume / 幂等键）
+vendor/              五份契约的只读冻结件（48 文件与 FREEZE.sha256 一致，不手改）
+openspec/            SDD 活规格（specs/fde-domain）、历史变更归档（changes/archive）与 API Schema 契约（contracts/fde-api-v1.0.schema.json）
+deploy/              非 root 只读双容器 Dockerfile、docker-compose.yml 与 .env.example
+scripts/             fde.py（统一 FDE CLI）、console.py、dev_gate.py、verify.py、check_contract_drift.py、
+                     touchstone.py、delivery_gate.py、feishu_gateway.py、smoke_v06_counterfactual_pg_docker.py 等
+v2/bridge/           dispatch ⇄ run 映射 + M1 客户端（真 HTTP / resume / 幂等键）
 v2/chain.py          一条链：dispatch → run → worker → 事实日志；审批闸 + 治理闸
-v2/worker/           dsh headless 适配层（R6：只按 turn_end.reason.kind 判成败）
-v2/approval/         ask/card 契约层 + 拦截词表 + 事项级双库
-v2/governance/       三态开关/墙钟/死人开关（fail-closed）+ usage 5 字段 + 打回率
-v2/touch/            飞书触达：卡片/事件映射 + 网关 + 发送 API
-v2/console/          本地控制台（只读业务台 + 内部 API + FDE 管理台路由）
-v2/fde/              FDE 领域模型 / 门禁 / 事件账 / 索引顾问 / L3 回放入口 / Template Catalog（契约 + 存储）
-v2/portal/           客户 Portal API + 邀请 / 快照 / 审批 / OTP / 上传隔离 / SMTP 发信 / ClamAV 适配器
-fde-portal/          客户 Portal 前端（构建产物 dist 不入库）
-fde-ui/              FDE 工作台前端（含「管理」页；构建产物 dist 不入库）
-docs/                发布说明 release-v0.1.0 / FDE Portal runbook / SMTP·扫描器·索引顾问·模拟 PostgreSQL·L3 回放 / delivery-gate / 备用机装配 / feishu-touch 等
-tests/               3928 tests collected（master）/ 3924 passed, 4 skipped（2026-12-22 全仓）；conformance + integration + e2e + unit
+v2/eval/             只读确定性 eval runner（冻结断言与路径安全防护）
+v2/knowledge/        SuperBrain 只读知识源与指针挂载
+v2/console/          内部 Console 服务（server.py + fde_routes{,_common,_delivery,_governance,_operations}.py）
+v2/fde/              FDE 领域内核：writer / api / events / fs_lock / team_auth / sso_oidc / secret_provider /
+                     agent_routing / capability_packs / dispatch_bridge / eval_evidence / portfolio /
+                     operate_patrol / template_catalog / template_store / template_lifecycle /
+                     solution_manifest / handover_bundle / airgap_ops / poc_shadow / data_opportunity /
+                     value_operate / change_quota_realism / pg_readonly_intake / index_advisor /
+                     counterfactual_pg / preflight
+v2/portal/           客户 Portal API + 邀请 / 快照 / 审批 / OTP / CR / 飞书脱敏通知 / 上传隔离
+fde-ui/              内部 FDE 工作台前端（React + TypeScript + Vite）
+fde-portal/          客户验收 Portal 前端（React + TypeScript + Vite）
+docs/                release-v1.0.0.md、私有化运维总册、requirements-map.json、signoff.json 等
+tests/               3,565 unit tests + 7 Chrome E2E + conformance + integration
 ```
 
 ## 7. 运行账轮转（T17a）
 
-飞书网关有两个**只追加**的账本，跑久了会无限长 ⇒ 都**按大小轮转**：
+飞书网关两个**只追加**账本按大小原子轮转（`os.replace`）：
 
 | 账本 | 文件 | 阈值 | 备份保留 |
 |:--|:--|:--|:--|
 | 去重表 | `var/feishu-events.jsonl` | 8 MB | 7 天 |
 | 审批状态账 | `var/feishu-approvals.jsonl` | 2 MB | 7 天 |
 
-- **轮转口径**：超阈值 ⇒ 改名成 `<原名>.YYYY-MM-DD.<n>.bak`，当前文件重新建空；超过保留期的 `.bak` 自动删掉（`--keep-days` 可调，`0` ⇒ 不删）。
-- **原子**：`os.replace` 改名 ⇒ 失败时原文件**原封不动**（账本服务不因轮转失败而停摆）。
-- **去重判定**：去重键**进程内缓存** ⇒ 判重是 O(1)，不每条消息读盘。
-- **轮转后重启仍判旧键**：去重表读取会连同 `.bak` 一起加载（T17c）⇒ 进程重启后旧键仍参与判重；同一事件重投不会重复派单，也不会把旧键当新消息。
+轮转后重启仍连同 `.bak` 一并加载判重（T17c），确保同一事件重投不会重复派单。
 
 ## 8. 红线与治理
 
 | # | 红线 |
 |:--|:--|
 | R1 | **不得有第二个 run 状态机**：`run.status` 只许出现在 `v2/bridge/` 与只读展示处 |
-| R2 | 不得自己实现幂等 / 预算扣减 / 审计链 —— 只在 `bridge/` 里调 M1 |
+| R2 | 不得自己实现 run 级幂等 / 预算扣减 / 审计链 —— 只在 `bridge/` 里调 M1 |
 | R3 | 危险动作必须经 M1 的 PEP（按 `capability_tier` 过滤 + 审批 ask/card） |
 | R4 | `outcome_unknown` **禁自动重试**（副作用账本检出执行中失联 ⇒ 标 unknown + 审计） |
 | R5 | skills 不得自写重试 / 自宣布超时 |
@@ -158,15 +154,13 @@ tests/               3928 tests collected（master）/ 3924 passed, 4 skipped（
 
 机器可核：`python scripts/verify.py --level policy` 检查 R1/R2/R6 + 回执完整性 + 凭据零命中。
 
-## 9. 命名说明与两个 GitHub 库
+## 9. 命名说明与关联仓库
 
-- **对外品牌**：班底（Bandi）—— 给老板的 AI 员工经营系统。
-- **本仓**：`qlheric/bandi-core`（执行内核）；**产品 / 制度仓**：[`qlheric/bandi`](https://github.com/qlheric/bandi)。两者不是同一个仓，代码、提交、发布都只在本仓。
-- **协议层历史名**：点将台（`vendor/djt-contract` 是冻结件，改名要重拉契约 + 重生成 FREEZE，故**保留不改**）。
+- **对外品牌**：班底（Bandi）—— 给老板的 AI 员工经营系统与专属 FDE 交付 OS。
+- **本仓**：`qlheric/bandi-core`（FDE 交付 OS 与执行内核）；**制度 / 产品仓**：[`qlheric/bandi`](https://github.com/qlheric/bandi)。
+- **协议层历史名**：点将台（`vendor/djt-contract` 为冻结契约，保留不改）。
 - 对外契约提案：[`docs/contract-proposal.md`](docs/contract-proposal.md) · 公开仓 [agent-run-semantics-contract](https://github.com/qlheric/agent-run-semantics-contract) · 回应入口 [Issue #1](https://github.com/qlheric/agent-run-semantics-contract/issues/1)。
 
 ## 10. 凭据纪律
 
-所有 key 只在 `G:\DSH-Home\.credentials.yaml` 与各 agent 自有位置。
-本机部署配置（如 Portal SMTP / ClamAV 的环境与本地密钥、启动 helper）只放在 gitignored 的本机位置（如 `var\secrets\`），**不入库、不进日志/回执/聊天**。
-**本仓的代码、日志、提交、交接件一律不写 key** —— `.gitignore` 走「先全排除再白名单」；`touchstone.py` 可机器复验。
+所有密钥与凭据均通过环境变量、只读挂载文件（`BANDI_CONSOLE_TOKEN_FILE` / `BANDI_SSO_HS256_SECRET_FILE`）或受控 Vault KV2 注入，**绝不写入代码、日志、提交、交接包、预检报告或聊天记录**；`scripts/touchstone.py` 与 `scripts/verify.py --level policy` 可随时机器复验。
