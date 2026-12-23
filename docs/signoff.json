@@ -71,6 +71,12 @@
       "scope": "bandi-core/v1.0.0",
       "timestamp": "2026-12-23T23:45:00+08:00",
       "note": "v1.0.0 GA 正式版封版：完成 Codex 0.179.0(gpt-6.3-astra high) + Claude Code cc10(Opus 5.5 high) 最终双跨族只读总审，100% 清零所有确认的 P0/P1/P2 项（派单执行器冲突 409/只读白名单/独立评审硬只读+跨家族必填/注册层禁 ollama:*/执行前复核 active 卡/64 位 pack_sha256、EvalRun 非 PASS 与未绑定拒晋级/截断套件回归检测/单次读盘基线 SHA 验真/原子索引、Portfolio 与 Patrol 空范围 fail-closed/巡检账本严校验/先原子落账后脱敏通知/子系统异常显式告警、Template 严格 SemVer/最新基线 CAS 防分叉/NFKC 白名单脱敏/证据去重/规范化防自审/两阶段复核凭证、Preflight 缺失事件链禁假绿/secret_file 实测可读/单项目 scope 强校验/Schema 结构与 data_opportunity.engagement_id 补齐）；经全仓 3,565 单测通过（0 failed）+ 7/7 真 Chrome E2E + 隔离 PG16 Docker 反事实冒烟（-81.87% cost）+ 双前端构建 + verify 5/5 + 48/48 契约 + 0 红线 + preflight exit 0 + dev_gate GREEN 全绿验证；OpenSpec 0 warning 归档同步；l3_acceptance、dba_reviewed 与 l3_real_acceptance_count 保持诚实口径。"
+    },
+    {
+      "signer": "老大（2026-12-24 拍板按方案 1 推进 v1.1.0 生产可执行与企业接入迭代）",
+      "scope": "bandi-core/v1.1.0",
+      "timestamp": "2026-12-24T03:40:00+08:00",
+      "note": "v1.1.0 封版：落地私有化本地 OpenAI-compatible 隔离执行器桥（v2/fde/local_executor.py 接入 ConsoleApp._make_job_worker，硬防公网/云域名/169.254 元数据/IPv4-mapped IPv6/ollama:*，支持只读 /v1/models 探针与隔离工作区产物）、纯标准库 OIDC RS256 + 离线/私网 JWKS 验签与 kid 轮换（经 OpenSSL 3.0.17 RSA-2048 交叉验真，抗 alg=none 与 HS256 混淆）、Vault KV2/File 启动期主令牌与 SSO 秘密桥接，以及两阶段模板复核与 EvalRun 独立补登证据的 HTTP/CLI/fde-ui/preflight 全量对齐；经 1,789 项 FDE/Console/Eval 回归单测 + 7/7 真 Chrome E2E + 隔离 PG16 Docker 冒烟（-81.87% cost）+ 双前端构建 + verify 5/5 + 48/48 契约 + 0 红线 + dev_gate GREEN 全绿验证；OpenSpec 活规格已归档同步；l3_acceptance、dba_reviewed 与 l3_real_acceptance_count 保持诚实口径。"
     }
   ]
 }

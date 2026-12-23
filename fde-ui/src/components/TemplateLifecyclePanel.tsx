@@ -1,5 +1,10 @@
 import { useState } from 'react'
-import { promoteCatalogTemplate, recordCatalogFeedback, recordCatalogReuse } from '../api'
+import {
+  promoteCatalogTemplate,
+  recordCatalogFeedback,
+  recordCatalogReuse,
+  reviewCatalogTemplate,
+} from '../api'
 import { errorText } from './shared'
 
 export function TemplateLifecyclePanel({
@@ -9,7 +14,7 @@ export function TemplateLifecyclePanel({
   engagementId: string
   onChanged?: () => void
 }) {
-  const [mode, setMode] = useState<'reuse' | 'feedback' | 'promote'>('reuse')
+  const [mode, setMode] = useState<'reuse' | 'feedback' | 'review' | 'promote'>('reuse')
   const [tplId, setTplId] = useState('')
   const [baseVer, setBaseVer] = useState('0.1.0')
   const [newVer, setNewVer] = useState('0.2.0')
@@ -25,10 +30,13 @@ export function TemplateLifecyclePanel({
   const [cmpRefs, setCmpRefs] = useState('')
   const [lessonRefs, setLessonRefs] = useState('')
 
-  // 人审升格字段
+  // 独立复核与人审升格字段
   const [targetLevel, setTargetLevel] = useState<'accelerator' | 'certified_solution'>('accelerator')
+  const [reviewDecision, setReviewDecision] = useState<'approved' | 'rejected'>('approved')
+  const [reviewNote, setReviewNote] = useState('')
   const [reviewedBy, setReviewedBy] = useState('')
   const [reason, setReason] = useState('')
+  const [requireVerifiedReview, setRequireVerifiedReview] = useState(false)
 
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
@@ -95,6 +103,26 @@ export function TemplateLifecyclePanel({
       return
     }
 
+    if (mode === 'review') {
+      reviewCatalogTemplate({
+        template_id: tplId.trim(),
+        base_version: baseVer.trim(),
+        target_level: targetLevel,
+        decision: reviewDecision,
+        note: reviewNote.trim(),
+      })
+        .then((res) => {
+          setMsg(
+            `已签认两阶段独立复核凭证：${res.review.template_id}@${res.review.base_version} → ${res.review.target_level}（decision=${res.review.decision}，reviewer=${res.review.reviewer}，sha256=${res.review.attestation_sha256.slice(0, 12)}）`,
+          )
+          setReviewNote('')
+          onChanged?.()
+        })
+        .catch((cause: unknown) => setErr(errorText(cause)))
+        .finally(() => setBusy(false))
+      return
+    }
+
     promoteCatalogTemplate({
       template_id: tplId.trim(),
       base_version: baseVer.trim(),
@@ -102,10 +130,13 @@ export function TemplateLifecyclePanel({
       target_level: targetLevel,
       reviewed_by: reviewedBy.trim(),
       reason: reason.trim(),
+      require_verified_review: requireVerifiedReview,
     })
       .then((res) => {
+        const pr = (res.template as { promotion_record?: { review_attestation_mode?: string } }).promotion_record
+        const modeTag = pr?.review_attestation_mode ? `，复核模式=${pr.review_attestation_mode}` : ''
         setMsg(
-          `模板人审升格成功：${res.saved.template_id}@${res.saved.version} → ${String(res.template.level)}（旧版本原封保留）`,
+          `模板人审升格成功：${res.saved.template_id}@${res.saved.version} → ${String(res.template.level)}（旧版本原封保留${modeTag}）`,
         )
         setReviewedBy('')
         setReason('')
@@ -134,6 +165,9 @@ export function TemplateLifecyclePanel({
           <button type="button" className={mode === 'feedback' ? 'is-active' : ''} onClick={() => setMode('feedback')}>
             回流引用
           </button>
+          <button type="button" className={mode === 'review' ? 'is-active' : ''} onClick={() => setMode('review')}>
+            独立复核签认
+          </button>
           <button type="button" className={mode === 'promote' ? 'is-active' : ''} onClick={() => setMode('promote')}>
             人审升格
           </button>
@@ -146,10 +180,12 @@ export function TemplateLifecyclePanel({
             <input value={tplId} onChange={(e) => setTplId(e.target.value)} required placeholder="如 pg-index-advisor-pattern" />
           </label>
           <label className="admin-field">
-            <span>BASE_VERSION → NEW_VERSION *</span>
+            <span>{mode === 'review' ? 'BASE_VERSION *' : 'BASE_VERSION → NEW_VERSION *'}</span>
             <div style={{ display: 'flex', gap: '0.5rem' }}>
               <input value={baseVer} onChange={(e) => setBaseVer(e.target.value)} required placeholder="0.1.0" />
-              <input value={newVer} onChange={(e) => setNewVer(e.target.value)} required placeholder="0.2.0" />
+              {mode !== 'review' && (
+                <input value={newVer} onChange={(e) => setNewVer(e.target.value)} required placeholder="0.2.0" />
+              )}
             </div>
           </label>
 
@@ -194,6 +230,35 @@ export function TemplateLifecyclePanel({
             </>
           )}
 
+          {mode === 'review' && (
+            <>
+              <label className="admin-field">
+                <span>复核目标等级 *</span>
+                <select
+                  value={targetLevel}
+                  onChange={(e) => setTargetLevel(e.target.value as 'accelerator' | 'certified_solution')}
+                >
+                  <option value="accelerator">accelerator</option>
+                  <option value="certified_solution">certified_solution</option>
+                </select>
+              </label>
+              <label className="admin-field">
+                <span>复核结论</span>
+                <select
+                  value={reviewDecision}
+                  onChange={(e) => setReviewDecision(e.target.value as 'approved' | 'rejected')}
+                >
+                  <option value="approved">approved（批准签认）</option>
+                  <option value="rejected">rejected（驳回）</option>
+                </select>
+              </label>
+              <label className="admin-field">
+                <span>复核意见（脱敏）</span>
+                <input value={reviewNote} onChange={(e) => setReviewNote(e.target.value)} placeholder="如 契约指标与跨客户复用核验通过" />
+              </label>
+            </>
+          )}
+
           {mode === 'promote' && (
             <>
               <label className="admin-field">
@@ -214,11 +279,27 @@ export function TemplateLifecyclePanel({
                 <span>升格审批理由</span>
                 <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="如 跨客户复验通过" />
               </label>
+              <label style={{ display: 'flex', gap: '0.45rem', alignItems: 'center', fontSize: '0.85rem' }}>
+                <input
+                  type="checkbox"
+                  checked={requireVerifiedReview}
+                  onChange={(e) => setRequireVerifiedReview(e.target.checked)}
+                />
+                <span>强制校验两阶段独立复核凭证（需复核人先签认）</span>
+              </label>
             </>
           )}
 
           <button className="admin-btn admin-btn--primary" type="submit" disabled={busy}>
-            {busy ? '提交中…' : mode === 'reuse' ? '派生新版本并登记复用' : mode === 'feedback' ? '派生新版本并追加回流' : '提交人审单步升格'}
+            {busy
+              ? '提交中…'
+              : mode === 'reuse'
+                ? '派生新版本并登记复用'
+                : mode === 'feedback'
+                  ? '派生新版本并追加回流'
+                  : mode === 'review'
+                    ? '签认两阶段独立复核凭证'
+                    : '提交人审单步升格'}
           </button>
         </form>
       </div>

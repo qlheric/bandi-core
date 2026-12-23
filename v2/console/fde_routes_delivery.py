@@ -621,3 +621,33 @@ def serve_eval_run_promote_agent(
         },
         response_fn=lambda res: res,
     )
+
+
+def serve_eval_run_record_evidence(
+    handler: Any,
+    engagement_id: str,
+    run_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/eval-runs/{run_id}/record-evidence` —— 凭已验真全通 EvalRun 补登记内部 AC 证据。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.eval_run.record_evidence",
+        {"engagement_id": engagement_id[:120], "run_id": run_id[:64]},
+        domain_errors=(fde_eval_evidence_mod.EvalEvidenceError,),
+        fn=lambda ctx: fde_eval_evidence_mod.record_evidence_from_eval_run(
+            Path(handler.app.data_dir),
+            engagement_id,
+            run_id,
+            ac_ids=data.get("ac_ids") if "ac_ids" in data else [],
+            actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+        ),
+        after_fn=lambda ev: {
+            "engagement_id": engagement_id[:120],
+            "run_id": run_id[:64],
+            "evidence_id": ev["evidence_id"],
+        },
+        response_fn=lambda ev: {"evidence": ev},
+        ok_status=201,
+    )

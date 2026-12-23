@@ -427,6 +427,7 @@ export async function getSystemSecurityStatus(): Promise<SystemSecurityStatus> {
 export async function runSystemPreflight(options?: {
   engagementId?: string
   strict?: boolean
+  probeLocal?: boolean
 }): Promise<{ preflight: SystemPreflightReport }> {
   const params = new URLSearchParams()
   if (options?.engagementId && options.engagementId.trim()) {
@@ -434,6 +435,9 @@ export async function runSystemPreflight(options?: {
   }
   if (options?.strict) {
     params.set('strict', '1')
+  }
+  if (options?.probeLocal) {
+    params.set('probe_local', '1')
   }
   const qs = params.toString()
   return getJson<{ preflight: SystemPreflightReport }>(
@@ -515,6 +519,17 @@ export async function promoteAgentWithEvalRun(
   )
 }
 
+export async function recordEvidenceFromEvalRun(
+  id: string,
+  runId: string,
+  acIds: string[],
+): Promise<{ evidence: Evidence }> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/eval-runs/${encodeURIComponent(runId)}/record-evidence`,
+    { ac_ids: acIds },
+  )
+}
+
 export async function getPortfolioSummary(): Promise<{ portfolio: PortfolioSummary }> {
   return getJson<{ portfolio: PortfolioSummary }>('/api/fde/portfolio')
 }
@@ -558,6 +573,25 @@ export async function recordCatalogFeedback(input: {
   return postJson('/api/fde/catalog-lifecycle/feedback', input)
 }
 
+export async function reviewCatalogTemplate(input: {
+  template_id: string
+  base_version: string
+  target_level: 'accelerator' | 'certified_solution'
+  decision?: 'approved' | 'rejected'
+  note?: string
+}): Promise<{
+  review: {
+    template_id: string
+    base_version: string
+    target_level: string
+    reviewer: string
+    decision: string
+    attestation_sha256: string
+  }
+}> {
+  return postJson('/api/fde/catalog-lifecycle/review', input)
+}
+
 export async function promoteCatalogTemplate(input: {
   template_id: string
   base_version: string
@@ -565,6 +599,7 @@ export async function promoteCatalogTemplate(input: {
   target_level: 'accelerator' | 'certified_solution'
   reviewed_by: string
   reason?: string
+  require_verified_review?: boolean
 }): Promise<TemplateLifecycleResponse> {
   return postJson('/api/fde/catalog-lifecycle/promote', input)
 }

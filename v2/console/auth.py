@@ -51,13 +51,16 @@ TOKEN_FILE_MODE = 0o600
 TOKEN_ENV = "BANDI_CONSOLE_TOKEN"
 #: Docker Secrets / K8s Secret Volume 挂载文件路径环境变量（v0.5 / D-045）。
 TOKEN_FILE_ENV = "BANDI_CONSOLE_TOKEN_FILE"
+#: Vault KV2 启动期主令牌路径环境变量（v1.1 / D-045）。
+TOKEN_VAULT_PATH_ENV = "BANDI_CONSOLE_TOKEN_VAULT_PATH"
 
 
 def load_or_create_token(path: Path) -> str:
-    """取这个控制台的写操作 token —— **环境变量 / Secret 挂卷优先，没有则读/生成文件**。
+    """取这个控制台的写操作 token —— **环境变量 / Secret 挂卷 / Vault KV2 优先，没有则读/生成文件**。
 
     * 环境变量 ``BANDI_CONSOLE_TOKEN`` 非空 ⇒ 直接返回（私有化容器注入，不落盘明文）；
     * 环境变量 ``BANDI_CONSOLE_TOKEN_FILE`` 非空 ⇒ 经 ``v2.fde.secret_provider.load_secret_from_file`` 严格读取；
+    * 环境变量 ``BANDI_CONSOLE_TOKEN_VAULT_PATH`` 非空 ⇒ 经 ``v2.fde.secret_provider.load_secret_from_vault_kv2`` fail-closed 读取；
     * 文件存在且非空 ⇒ 原样返回（**不轮换** —— 轮换靠删文件）；
     * 文件不存在 ⇒ 生成一个新的（`secrets.token_hex(16)`）并落盘；
     * 文件存在但**是空的** ⇒ 当成「没有」⇒ 生成一个新的盖上去。
@@ -69,14 +72,11 @@ def load_or_create_token(path: Path) -> str:
     :raises OSError: 文件存在却读不出来（**不许**在这种情形下覆盖它 ——
         盖掉了老大手上那份就再也对不上了）。
     """
-    env_tok = os.environ.get(TOKEN_ENV, "").strip()
-    if env_tok:
-        return env_tok
-    token_file_env = os.environ.get(TOKEN_FILE_ENV, "").strip()
-    if token_file_env:
-        from v2.fde import secret_provider as _sp
+    from v2.fde import secret_provider as _sp
 
-        return _sp.load_secret_from_file(token_file_env)
+    managed_source, managed_token = _sp.resolve_console_master_token()
+    if managed_source != "none":
+        return managed_token
     target = Path(path)
     try:
         raw = target.read_text(encoding="utf-8").strip()

@@ -24,6 +24,10 @@ SECRET_PROVIDER_ENV = "BANDI_SECRET_PROVIDER"
 VAULT_ADDR_ENV = "VAULT_ADDR"
 VAULT_TOKEN_ENV = "VAULT_TOKEN"
 VAULT_NAMESPACE_ENV = "VAULT_NAMESPACE"
+CONSOLE_TOKEN_ENV = "BANDI_CONSOLE_TOKEN"
+CONSOLE_TOKEN_FILE_ENV = "BANDI_CONSOLE_TOKEN_FILE"
+CONSOLE_TOKEN_VAULT_PATH_ENV = "BANDI_CONSOLE_TOKEN_VAULT_PATH"
+CONSOLE_TOKEN_VAULT_FIELD_ENV = "BANDI_CONSOLE_TOKEN_VAULT_FIELD"
 MAX_SECRET_FILE_BYTES = 65536
 
 
@@ -160,6 +164,57 @@ def resolve_secret(
     raise SecretProviderError("unsupported_provider", f"不支持的秘密后端：{provider}")
 
 
+def resolve_managed_secret(
+    *,
+    env_var: str,
+    file_env_var: str = "",
+    vault_path_env_var: str = "",
+    vault_field_env_var: str = "",
+    default_vault_field: str = "value",
+    env: Mapping[str, str] | None = None,
+    opener: Callable[..., Any] | None = None,
+) -> tuple[str, str]:
+    """按优先级解析受控秘密：env → secret_file → vault_kv2；已配置但读取失败时 fail-closed 抛错。"""
+    environ = os.environ if env is None else env
+    if env_var:
+        direct = str(environ.get(env_var, "") or "").strip()
+        if direct:
+            return "env", direct
+    if file_env_var:
+        fpath = str(environ.get(file_env_var, "") or "").strip()
+        if fpath:
+            return "secret_file", load_secret_from_file(fpath)
+    if vault_path_env_var:
+        vpath = str(environ.get(vault_path_env_var, "") or "").strip()
+        if vpath:
+            field = (
+                str(environ.get(vault_field_env_var, "") or "").strip()
+                if vault_field_env_var
+                else ""
+            ) or default_vault_field
+            return "vault_kv2", load_secret_from_vault_kv2(
+                vpath, field, env=environ, opener=opener,
+            )
+    return "none", ""
+
+
+def resolve_console_master_token(
+    *,
+    env: Mapping[str, str] | None = None,
+    opener: Callable[..., Any] | None = None,
+) -> tuple[str, str]:
+    """解析启动期 Console 主令牌受控来源（env → secret_file → vault_kv2；均未配置返回 ('none', '')）。"""
+    return resolve_managed_secret(
+        env_var=CONSOLE_TOKEN_ENV,
+        file_env_var=CONSOLE_TOKEN_FILE_ENV,
+        vault_path_env_var=CONSOLE_TOKEN_VAULT_PATH_ENV,
+        vault_field_env_var=CONSOLE_TOKEN_VAULT_FIELD_ENV,
+        default_vault_field="console_token",
+        env=env,
+        opener=opener,
+    )
+
+
 def provider_health_summary(*, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """返回脱敏配置摘要（绝不含任何秘密值，仅供诊断/运维核查）。"""
     environ = os.environ if env is None else env
@@ -169,6 +224,7 @@ def provider_health_summary(*, env: Mapping[str, str] | None = None) -> dict[str
         "provider": provider,
         "vault_configured": bool(vault_addr and str(environ.get(VAULT_TOKEN_ENV, "") or "").strip()),
         "vault_addr_host": urllib.parse.urlsplit(vault_addr).netloc if vault_addr else "",
+        "console_token_vault_configured": bool(str(environ.get(CONSOLE_TOKEN_VAULT_PATH_ENV, "") or "").strip()),
     }
 
 
@@ -177,10 +233,16 @@ __all__ = [
     "VAULT_ADDR_ENV",
     "VAULT_TOKEN_ENV",
     "VAULT_NAMESPACE_ENV",
+    "CONSOLE_TOKEN_ENV",
+    "CONSOLE_TOKEN_FILE_ENV",
+    "CONSOLE_TOKEN_VAULT_PATH_ENV",
+    "CONSOLE_TOKEN_VAULT_FIELD_ENV",
     "SecretProviderError",
     "load_secret_from_env",
     "load_secret_from_file",
     "load_secret_from_vault_kv2",
     "resolve_secret",
+    "resolve_managed_secret",
+    "resolve_console_master_token",
     "provider_health_summary",
 ]

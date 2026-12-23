@@ -62,6 +62,7 @@ export function TeamGovernancePanel({
   const [bkResult, setBkResult] = useState<SystemBackupDrillResponse | null>(null)
   const [preBusy, setPreBusy] = useState(false)
   const [preErr, setPreErr] = useState('')
+  const [preProbeLocal, setPreProbeLocal] = useState(false)
   const [preReport, setPreReport] = useState<SystemPreflightReport | null>(null)
 
   const refreshOperators = () => {
@@ -94,7 +95,7 @@ export function TeamGovernancePanel({
     if (preBusy) return
     setPreBusy(true)
     setPreErr('')
-    runSystemPreflight({ engagementId, strict })
+    runSystemPreflight({ engagementId, strict, probeLocal: preProbeLocal })
       .then((res) => setPreReport(res.preflight))
       .catch((cause: unknown) => setPreErr(errorText(cause)))
       .finally(() => setPreBusy(false))
@@ -346,7 +347,7 @@ export function TeamGovernancePanel({
               当前操作员：{secStatus.actor.operator_id}（{secStatus.actor.role} / {secStatus.actor.auth_kind}）
             </p>
           )}
-          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
             <button className="admin-btn admin-btn--primary" type="button" disabled={bkBusy} onClick={onBackupDrill}>
               {bkBusy ? '备份与沙箱演练中…' : '生成备份并做沙箱恢复演练'}
             </button>
@@ -356,6 +357,14 @@ export function TeamGovernancePanel({
             <button className="admin-btn" type="button" disabled={preBusy} onClick={() => onRunPreflight(true)}>
               {preBusy ? '预检中…' : '严格私有化预检'}
             </button>
+            <label style={{ display: 'flex', gap: '0.3rem', alignItems: 'center', fontSize: '0.82rem' }}>
+              <input
+                type="checkbox"
+                checked={preProbeLocal}
+                onChange={(e) => setPreProbeLocal(e.target.checked)}
+              />
+              <span>含本地模型探针</span>
+            </label>
           </div>
           {bkErr && <p className="admin-error">演练失败：{bkErr}</p>}
           {bkResult && (

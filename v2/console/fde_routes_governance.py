@@ -205,6 +205,8 @@ def serve_security_status(handler: Any) -> None:
         token_source = "env"
     elif os.environ.get(console_auth_mod.TOKEN_FILE_ENV, "").strip():
         token_source = "secret_file"
+    elif os.environ.get(console_auth_mod.TOKEN_VAULT_PATH_ENV, "").strip():
+        token_source = "vault_kv2"
     else:
         token_source = "local_file"
 

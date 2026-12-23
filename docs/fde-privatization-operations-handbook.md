@@ -1,4 +1,4 @@
-# 班底 FDE 交付 OS — 私有化部署、灾备演练与回滚运维总册（v1.0.0）
+# 班底 FDE 交付 OS — 私有化部署、灾备演练与回滚运维总册（v1.1.0）
 
 > 适用范围：客户现场私有化 / 气隙离线环境部署 `bandi-core` FDE 交付工作台与客户验收 Portal。
 > **核心铁律**：双面物理隔离（内部 Console `18086` 绝不对客户开放；客户 Portal `18087` `portal-only` 绝不暴露 `/api/fde/*`）、密钥零落代码/零落日志、所有变更先备份再演练、不伪造 `l3_acceptance=true`。
@@ -17,18 +17,22 @@
 
 ## 2. 受控密钥注入与 SSO/OIDC 配置（D-045）
 
-1. **禁止默认本地明文令牌文件**：生产/私有化部署必须通过 Docker/K8s Secret 挂卷或环境变量提供主令牌：
+1. **禁止默认本地明文令牌文件**：生产/私有化部署必须通过 Docker/K8s Secret 挂卷、Vault KV2 或环境变量提供主令牌：
    - 推荐：`BANDI_CONSOLE_TOKEN_FILE=/run/secrets/bandi_console_token`（只读 `0400` 挂载，预检会真实校验文件存在、可读且非空）
+   - Vault KV2 启动期直连（v1.1.0 新增）：配置 `BANDI_SECRET_PROVIDER=vault_kv2`、`VAULT_ADDR`、`VAULT_TOKEN` 与 `BANDI_CONSOLE_TOKEN_VAULT_PATH=secret/data/bandi/console`（默认字段 `console_token`），启动时直接从 Vault 加载且失败 fail-closed 拒降级
    - 备选：环境变量 `BANDI_CONSOLE_TOKEN`
-   - 受控外部秘密解析器（Vault KV2）：配置 `BANDI_SECRET_PROVIDER=vault_kv2`、`VAULT_ADDR`、`VAULT_TOKEN` 供 `v2/fde/secret_provider.py` 拉取外部集成秘密或注入启动环境/挂载文件（Console 主令牌本身仍通过 `BANDI_CONSOLE_TOKEN_FILE` 或 `BANDI_CONSOLE_TOKEN` 生效）
-2. **启用企业 OIDC/SSO（HS256 JWT / 受信任反向代理）**：
-   - `BANDI_SSO_MODE=oidc_hs256`
-   - 必填校验项（缺任一项 fail-closed 拒签 401）：
-     - `BANDI_SSO_ISSUER=<企业 IdP Issuer>`
-     - `BANDI_SSO_AUDIENCE=<本系统 Audience>`
-     - `BANDI_SSO_HS256_SECRET` 或 `BANDI_SSO_HS256_SECRET_FILE`
+2. **启用企业 OIDC/SSO（v1.1.0 首推非对称 RS256/JWKS）**：
+   - **推荐（企业标准）**：`BANDI_SSO_MODE=oidc_rs256`
+     - 必填：`BANDI_SSO_ISSUER`、`BANDI_SSO_AUDIENCE`
+     - 公钥来源二选一：离线气隙推荐 `BANDI_SSO_JWKS_FILE=/run/secrets/idp-jwks.json`；内网在线 IdP 使用 `BANDI_SSO_JWKS_URL=https://idp.corp.internal/.well-known/jwks.json`（强制 >=2048 位 RSA 公钥，严拒 `alg=none` 与 HS256 混淆攻击）
+   - **备选**：`BANDI_SSO_MODE=oidc_hs256`（支持 `BANDI_SSO_HS256_SECRET` / `BANDI_SSO_HS256_SECRET_FILE` / Vault）或受控代理 `BANDI_SSO_MODE=trusted_proxy`
    - 角色映射遵循最小权限：默认映射不包含 `tenant_admin`，且通过 JWT claim 继承 `engagement_scopes` 实现项目级隔离。
-3. **部署前参考模板**：见 [deploy/.env.example](../deploy/.env.example) 与 [deploy/docker-compose.yml](../deploy/docker-compose.yml)，绝不将真实 `.env` 提交进仓库或打入镜像。
+3. **私有化本地隔离模型执行器（v1.1.0，D-007 / TASK-059）**：
+   - L2/L3 任务强制路由至 `worker:local-*` 并由 `v2/fde/local_executor.py` 对接内网 OpenAI-compatible 推理服务（vLLM / SGLang / llama.cpp）：
+     - `BANDI_LOCAL_LLM_BASE_URL=http://127.0.0.1:8000/v1`、`BANDI_LOCAL_LLM_MODEL=<本地模型名>`、可选 `BANDI_LOCAL_LLM_API_KEY_FILE`
+     - 默认仅放行回环地址；私网部署须显式设置 `BANDI_LOCAL_LLM_ALLOW_PRIVATE_NET=1` 或 `BANDI_LOCAL_LLM_ALLOWED_HOSTS`（公网域名、公网 IP 与 `169.254` 元数据地址一律 fail-closed 拦截）
+     - 上线前只读探针：`python scripts/fde.py local-probe --json` 或 `python scripts/fde.py preflight --strict-privatization --probe-local-llm --json`
+4. **部署前参考模板**：见 [deploy/.env.example](../deploy/.env.example) 与 [deploy/docker-compose.yml](../deploy/docker-compose.yml)，绝不将真实 `.env` 提交进仓库或打入镜像。
 
 ---
 

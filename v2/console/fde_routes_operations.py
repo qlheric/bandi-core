@@ -88,6 +88,22 @@ def handle_operations_write(handler: Any, parts: list[str], body: Mapping[str, A
             return True
         serve_patrol_run(handler, eid, body)
         return True
+    if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "eval-runs"
+        and parts[5] == "record-evidence"
+    ):
+        eid = urllib.parse.unquote(parts[2])
+        rid = urllib.parse.unquote(parts[4])
+        if not _is_safe_segment(eid) or not _is_safe_segment(rid):
+            handler._send_coded_error(400, "invalid", "engagement_id 或 run_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        from .fde_routes_delivery import serve_eval_run_record_evidence
+        serve_eval_run_record_evidence(handler, eid, rid, body)
+        return True
     if parts == ["fde", "catalog-lifecycle", "reuse"]:
         serve_catalog_reuse_record(handler, body)
         return True
@@ -134,6 +150,8 @@ def serve_system_preflight(handler: Any, query: Mapping[str, list[str]]) -> None
         return
     strict_raw = ((query.get("strict") or [""])[0] or "").strip().lower()
     strict_mode = strict_raw in ("1", "true", "yes", "on")
+    probe_raw = ((query.get("probe_local") or [""])[0] or "").strip().lower()
+    probe_local = probe_raw in ("1", "true", "yes", "on")
     scopes = list(actor_ctx.engagement_scopes) if actor_ctx.engagement_scopes else None
     repo_root = Path(getattr(handler.app, "repo_root", Path(__file__).resolve().parents[2]))
     report = fde_preflight_mod.run_preflight(
@@ -142,6 +160,7 @@ def serve_system_preflight(handler: Any, query: Mapping[str, list[str]]) -> None
         engagement_id=eid,
         strict_privatization=strict_mode,
         allowed_engagements=scopes,
+        probe_local_llm=probe_local,
     )
     handler._send_json(200, {"preflight": report})
 

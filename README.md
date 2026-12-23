@@ -1,8 +1,8 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.0.0` GA）** —— 从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单与跨家族独立评审、确定性评测与客户双签验收、私有化气隙交付到 Operate 自动回归巡检与多项目经营驾驶舱，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.1.0`）** —— 从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单（支持本地私有化 OpenAI-compatible 推理与跨家族独立评审）、确定性评测与客户双签验收、企业 OIDC RS256/JWKS 与气隙私有化交付到 Operate 自动回归巡检与多项目经营驾驶舱，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与私有化客户现场的 **FDE 交付 OS（`v1.0.0` GA）**。
+> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与私有化客户现场的 **FDE 交付 OS（`v1.1.0`）**。
 > 品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 
 ## 1. 定位与边界
@@ -19,10 +19,10 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v1.0.0` GA）
+## 2. 当前版本与里程碑进度（`v1.1.0`）
 
-- **当前正式版本**：**`v1.0.0` GA**（2026-12-23 封版，tag `v1.0.0` @ `3e36110`，详见 [`docs/release-v1.0.0.md`](docs/release-v1.0.0.md)）。
-- **双跨族终审清零**：在 `v1.0.0-rc` 基础上，经 **Codex `0.179.0`（`gpt-6.3-astra`, `high`）** 与 **Claude Code `cc 10`（`claude-opus-5-5`, `high`）** 双跨族只读总审并 100% 清零所有确认 P0/P1/P2 项后正式打标。
+- **当前正式版本**：**`v1.1.0`**（2026-12-24，承接 `v1.0.0` GA `3e36110`，详见 [`docs/release-v1.1.0.md`](docs/release-v1.1.0.md) 与 [`docs/release-v1.0.0.md`](docs/release-v1.0.0.md)）。
+- **本版核心跃迁**：打通 L2/L3 `worker:local-*` 私有化本地 OpenAI-compatible（vLLM / SGLang / llama.cpp）真执行桥、纯标准库企业 OIDC `RS256` + 离线/私网 JWKS（经 OpenSSL 真实签名交叉验真）、Vault KV2/File 启动期密钥加载桥接，以及两阶段模板复核与 EvalRun 补登证据的 HTTP/CLI/UI/预检全对齐。
 - **全仓总验实测（2026-12-23）**：
   - 全仓单元测试（`uv run pytest tests/unit/ -q`）：**3,565 passed, 0 failed, 4 skipped**；
   - 真机 Chrome 端到端测试（`uv run pytest tests/e2e/ -q`）：**7 passed, 0 failed**；
@@ -42,6 +42,7 @@
 | `v0.8.0` | D-023 五岗位能力包与 SuperBrain 只读指针挂载、`/api/dispatch` 路由真派单接线（Draft 拦截 + L2/L3 仅 `worker:local-*`）、版本化不可变 `EvalRun` 账本与失败聚类/回归对比 |
 | `v0.9.0` | 多项目经营驾驶舱（`GET /api/fde/portfolio`，scope 隔离 + 单项目故障隔离）、Operate 自动回归巡检调度与脱敏告警、模板不可变版本演进与人审单步升格 |
 | `v1.0.0-rc` → **`v1.0.0` GA** | 8 项确定性一键交付与严格私有化预检（`fde.py preflight`）、`fde-api-v1.0.schema.json` 稳定契约、私有化运维总册、终审双跨族全量 P0/P1/P2 清零（显式 executor 冲突 409、只读白名单、EvalRun 非 PASS/未绑定拒晋级、截断套件回归检测、空 scope fail-closed、巡检先原子落账后通知、模板 CAS 防分叉与两阶段复核、预检零假绿） |
+| **`v1.1.0`** | 私有化本地 OpenAI-compatible 隔离执行器桥（`v2/fde/local_executor.py` 接入 `ConsoleApp._make_job_worker`，SSRF/公网/元数据/`ollama:*` 硬阻断 + 只读 `local-probe`）、纯标准库 OIDC `RS256` + 离线/私网 JWKS 与 `kid` 轮换、Vault KV2/File 启动期主令牌与 SSO 密钥桥接、两阶段模板复核与 EvalRun 补登证据 HTTP/CLI/UI/预检全对齐 |
 
 ### 诚实边界声明（如实）
 
@@ -56,7 +57,7 @@
 - **多项目经营驾驶舱与 Operate 自动巡检（D-011 / D-012 / D-035 / D-037 / D-041）**：`GET /api/fde/portfolio` 按操作员 `engagement_scopes` 严格隔离汇总三段交付门禁、风险计数与 `P0 > P1 > P2` 行动队列；`v2/fde/operate_patrol.py` 支持工作区囚禁、账本完整性校验、先原子落盘后 fail-open 脱敏告警与批量授权巡检。
 - **双面物理隔离 Client Portal（18086 vs 18087）**：内部工作台 `/fde/` 强鉴权 + RBAC + 项目范围隔离；客户 Portal `--portal-only` 仅读显式发布的不可变快照，支持一次性邀请链接、Go-Live 业务/风控双签 OTP、CR 风险分档与隔离上传（ClamAV 可选，fail-closed）。
 - **不可变模板演进与两阶段复核（D-048 / D-049）**：通过 `v2/fde/template_lifecycle.py` 与 `/api/fde/catalog-lifecycle/{reuse,feedback,review,promote}` 演进只读模板库；强制无前导零 SemVer、最新基线 CAS 防分叉、NFKC 白名单匿名 `customer_ref` 与 PII 过滤、复用证据去重、契约硬门及两阶段独立复核凭证。
-- **私有化安全与一键预检（D-045 / D-047）**：OIDC HS256 / 受信任代理认证、Env / Secret File / Vault KV2 受控秘密解析、气隙离线构建与验真、按 `portal.lock → .fde.lock` 锁序的一致性备份与空沙箱恢复演练、`fde.py preflight --strict-privatization` 8 项分级预检（不满足退出码 `2`）。
+- **私有化安全与一键预检（D-045 / D-047）**：OIDC `RS256`（离线/私网 JWKS + `kid` 轮换）/ `HS256` / 受信任代理认证、Env / Secret File / Vault KV2 启动期统一密钥桥接、气隙离线构建与验真、按 `portal.lock → .fde.lock` 锁序的一致性备份与空沙箱恢复演练、`fde.py preflight --strict-privatization --probe-local-llm` 分级预检与本地推理端点只读探针（不满足退出码 `2`）。
 
 ## 4. 快速开始
 
@@ -93,8 +94,9 @@ docker compose -f deploy/docker-compose.yml up -d
 
 | 主题 | 文档 |
 |---|---|
+| **`v1.1.0` 生产可执行与企业接入发布说明** | [`docs/release-v1.1.0.md`](docs/release-v1.1.0.md) |
 | **`v1.0.0` GA 正式版发布说明与双跨族终审清零表** | [`docs/release-v1.0.0.md`](docs/release-v1.0.0.md) |
-| **私有化部署、灾备演练与回滚运维总册（v1.0.0）** | [`docs/fde-privatization-operations-handbook.md`](docs/fde-privatization-operations-handbook.md) |
+| **私有化部署、灾备演练与回滚运维总册（v1.1.0）** | [`docs/fde-privatization-operations-handbook.md`](docs/fde-privatization-operations-handbook.md) |
 | **SDD API 契约（v1.0 稳定版）与 OpenSpec 活规格** | [`openspec/contracts/fde-api-v1.0.schema.json`](openspec/contracts/fde-api-v1.0.schema.json)、[`openspec/specs/fde-domain/spec.md`](openspec/specs/fde-domain/spec.md) |
 | 历史里程碑发布说明 | `docs/release-v0.1.0.md` ～ `docs/release-v1.0.0-rc.md` |
 | FDE / Portal 运维、安全边界、管理台 | [`docs/fde-portal-runbook.md`](docs/fde-portal-runbook.md)、[`docs/fde-gates-api.md`](docs/fde-gates-api.md) |

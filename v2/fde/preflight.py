@@ -29,6 +29,7 @@ from . import (
     capability_packs,
     dispatch_bridge,
     events as fde_events,
+    local_executor,
     portfolio,
     secret_provider,
     sso_oidc,
@@ -36,10 +37,10 @@ from . import (
     template_store,
 )
 
-PREFLIGHT_SCHEMA_VERSION = "1.0.0"
+PREFLIGHT_SCHEMA_VERSION = "1.1.0"
 CONTRACT_VERSION = "v1.0"
 CONTRACT_FILENAME = "fde-api-v1.0.schema.json"
-_KNOWN_SSO_MODES: frozenset[str] = frozenset({"disabled", "oidc_hs256", "trusted_proxy"})
+_KNOWN_SSO_MODES: frozenset[str] = frozenset({"disabled", "oidc_rs256", "oidc_hs256", "trusted_proxy"})
 _KNOWN_SECRET_PROVIDERS: frozenset[str] = frozenset({"env", "file", "vault_kv2"})
 
 
@@ -107,6 +108,8 @@ def _check_contract_schema(repo_root: Path) -> dict[str, Any]:
 def _check_sso_and_secrets(strict_privatization: bool) -> dict[str, Any]:
     token_env = os.environ.get(console_auth_mod.TOKEN_ENV, "").strip()
     token_file_env = os.environ.get(console_auth_mod.TOKEN_FILE_ENV, "").strip()
+    token_vault_env = os.environ.get(console_auth_mod.TOKEN_VAULT_PATH_ENV, "").strip()
+    sec = secret_provider.provider_health_summary()
     if token_env:
         token_source = "env"
     elif token_file_env:
@@ -121,15 +124,32 @@ def _check_sso_and_secrets(strict_privatization: bool) -> dict[str, Any]:
                 "检查 BANDI_CONSOLE_TOKEN_FILE 指向的绝对路径文件存在、权限可读且非空",
             )
         token_source = "secret_file"
+    elif token_vault_env:
+        if not sec.get("vault_configured"):
+            return _check(
+                "sso_and_secrets",
+                "fail",
+                "已配置 BANDI_CONSOLE_TOKEN_VAULT_PATH 但 VAULT_ADDR / VAULT_TOKEN 缺失",
+                "补齐 VAULT_ADDR / VAULT_TOKEN 环境变量或切换至受控 secret_file",
+            )
+        token_source = "vault_kv2"
     else:
         token_source = "local_file"
 
     sso = sso_oidc.sso_status_summary()
-    sec = secret_provider.provider_health_summary()
     raw_mode = str(sso.get("mode") or "disabled").strip().lower()
     safe_mode = raw_mode if raw_mode in _KNOWN_SSO_MODES else "custom"
     raw_prov = str(sec.get("provider") or "env").strip().lower()
     safe_prov = raw_prov if raw_prov in _KNOWN_SECRET_PROVIDERS else "custom"
+
+    # 若显式配置了 BANDI_SSO_JWKS_FILE 但无法解析出合法 RSA 公钥，立即 fail-closed
+    if raw_mode == "oidc_rs256" and sso.get("jwks_source") == "file" and int(sso.get("jwks_key_count") or 0) <= 0:
+        return _check(
+            "sso_and_secrets",
+            "fail",
+            "BANDI_SSO_MODE=oidc_rs256 但 BANDI_SSO_JWKS_FILE 不可读或不含合法 >=2048 位 RSA 公钥",
+            "检查 BANDI_SSO_JWKS_FILE 绝对路径与 RSA JWKS 内容",
+        )
 
     issues: list[str] = []
     if token_source == "local_file":
@@ -150,7 +170,7 @@ def _check_sso_and_secrets(strict_privatization: bool) -> dict[str, Any]:
             "sso_and_secrets",
             status,
             "；".join(issues),
-            "私有化上线请通过 BANDI_CONSOLE_TOKEN_FILE/环境变量注入主令牌并启用 OIDC/SSO（配齐 issuer 与 audience）",
+            "私有化上线请通过 BANDI_CONSOLE_TOKEN_FILE/Vault/环境变量注入主令牌并启用 OIDC/SSO（支持 RS256 JWKS 或 HS256，配齐 issuer 与 audience）",
         )
     return _check(
         "sso_and_secrets",
@@ -464,6 +484,30 @@ def _safe_run_check(name: str, fn: Any) -> dict[str, Any]:
         )
 
 
+def _check_local_llm_runtime(strict_privatization: bool) -> dict[str, Any]:
+    """v1.1.0 可选只读本地模型运行时连通探针（GET /v1/models，不发送业务数据）。"""
+    probe = local_executor.probe_local_endpoint()
+    if probe.get("reachable"):
+        return _check(
+            "local_llm_runtime",
+            "pass",
+            f"本地隔离模型端点可达（host={probe['base_url_host']}，model={probe['model']}，暴露模型数={probe['models_count']}）",
+        )
+    if not probe.get("configured"):
+        return _check(
+            "local_llm_runtime",
+            "fail" if strict_privatization else "warn",
+            "未配置本地隔离模型端点（BANDI_LOCAL_LLM_BASE_URL）",
+            "私有化 L2/L3 本地推理请配置回环或受控私网 OpenAI-compatible 服务地址",
+        )
+    return _check(
+        "local_llm_runtime",
+        "fail",
+        f"本地隔离模型端点不可用（code={probe.get('error_code')}，{probe.get('error')}）",
+        "检查本地 vLLM/llama.cpp 服务运行状态与端点安全白名单",
+    )
+
+
 def run_preflight(
     repo_root: Path,
     data_dir: Path,
@@ -471,6 +515,7 @@ def run_preflight(
     engagement_id: str = "",
     strict_privatization: bool = False,
     allowed_engagements: Sequence[str] | None = None,
+    probe_local_llm: bool = False,
 ) -> dict[str, Any]:
     """执行全仓/私有化上线一键预检，返回机器可读报告（除 checked_at 外其余判定确定性；ready=True 仅当 0 fail）。"""
     checks: list[dict[str, Any]] = [
@@ -481,6 +526,10 @@ def run_preflight(
         _safe_run_check("template_catalog_integrity", lambda: _check_template_catalog(Path(data_dir))),
         _safe_run_check("deploy_artifacts", lambda: _check_deploy_artifacts(Path(repo_root))),
     ]
+    if probe_local_llm:
+        checks.append(
+            _safe_run_check("local_llm_runtime", lambda: _check_local_llm_runtime(bool(strict_privatization)))
+        )
     l3_count = 0
     try:
         pf_check, pf_summary = _check_portfolio(Path(data_dir), allowed_engagements)

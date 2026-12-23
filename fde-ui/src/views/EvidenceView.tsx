@@ -3,6 +3,7 @@ import {
   invalidateEvidence,
   promoteTaskToEvidence,
   recordEvidence,
+  recordEvidenceFromEvalRun,
   runEngagementPatrol,
   upsertPacket,
 } from '../api'
@@ -57,6 +58,34 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
   const [patrolBusy, setPatrolBusy] = useState(false)
   const [patrolErr, setPatrolErr] = useState('')
   const [patrolMsg, setPatrolMsg] = useState('')
+
+  // v1.1 凭已验真 EvalRun 独立补登记内部 AC 证据
+  const [evalEvAcText, setEvalEvAcText] = useState(detail.acceptance[0]?.ac_id ?? '')
+  const [evalEvBusy, setEvalEvBusy] = useState(false)
+  const [evalEvErr, setEvalEvErr] = useState('')
+  const [evalEvMsg, setEvalEvMsg] = useState('')
+
+  const onRecordEvalEvidence = (runId: string) => {
+    if (evalEvBusy) return
+    const acIds = evalEvAcText
+      .split(/[,\s/]+/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+    if (!acIds.length) {
+      setEvalEvErr('请填写至少 1 个 AC ID')
+      return
+    }
+    setEvalEvBusy(true)
+    setEvalEvErr('')
+    setEvalEvMsg('')
+    recordEvidenceFromEvalRun(detail.engagement.engagement_id, runId, acIds)
+      .then((res) => {
+        setEvalEvMsg(`已凭 EvalRun ${runId} 补登记内部证据 ${res.evidence.evidence_id}（visibility=internal）`)
+        onChanged?.()
+      })
+      .catch((cause: unknown) => setEvalEvErr(errorText(cause)))
+      .finally(() => setEvalEvBusy(false))
+  }
 
   const onRunPatrol = () => {
     if (patrolBusy) return
@@ -381,6 +410,28 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
                   <b>{detail.eval_summary.regression_detected ? '检测到回归（阻断晋级）' : '无回归'}</b>
                 </li>
               </ul>
+              {evalEvErr && <p className="admin-error">补登证据失败：{evalEvErr}</p>}
+              {evalEvMsg && <p className="admin-ok">{evalEvMsg}</p>}
+              {(detail.eval_summary.latest_run.failed_cases ?? 0) === 0 &&
+                (detail.eval_summary.latest_run.unknown_cases ?? 0) === 0 &&
+                !detail.eval_summary.regression_detected && (
+                  <div style={{ display: 'flex', gap: '0.4rem', marginTop: '0.5rem', flexWrap: 'wrap' }}>
+                    <input
+                      value={evalEvAcText}
+                      onChange={(e) => setEvalEvAcText(e.target.value)}
+                      placeholder="AC ID（如 AC-1）"
+                      style={{ flex: '1 1 120px' }}
+                    />
+                    <button
+                      className="admin-btn"
+                      type="button"
+                      disabled={evalEvBusy}
+                      onClick={() => onRecordEvalEvidence(detail.eval_summary!.latest_run!.run_id)}
+                    >
+                      {evalEvBusy ? '登记中…' : '补登记内部证据'}
+                    </button>
+                  </div>
+                )}
               {detail.eval_summary.latest_run.failure_clusters &&
                 detail.eval_summary.latest_run.failure_clusters.length > 0 && (
                   <div className="admin-table" style={{ marginTop: '0.5rem' }}>

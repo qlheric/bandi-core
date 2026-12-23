@@ -1831,6 +1831,82 @@
         "test_template_lifecycle_semver_cas_pii_dedupe_and_two_party_review",
         "test_preflight_secret_file_missing_events_scope_and_schema_validation"
       ]
+    },
+    {
+      "id": "R-FDE-V11-LOCAL-EXECUTOR-OIDC-RS256-PARITY",
+      "text": "FDE v1.1.0 生产可执行与企业接入升级：私有化本地 OpenAI-compatible 执行器桥（v2/fde/local_executor.py + ConsoleApp._make_job_worker，硬防 SSRF/公网/元数据/ollama:*）、纯标准库 OIDC RS256 + 离线/私网 JWKS 验签与 kid 轮换、Vault KV2/File 启动期密钥桥接、EvalRun 独立补登证据与两阶段复核 HTTP/CLI/UI/预检全对齐",
+      "refs": [
+        {
+          "file": "v2/fde/local_executor.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1184
+        },
+        {
+          "file": "v2/fde/sso_oidc.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/secret_provider.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/auth.py",
+          "line": 50
+        },
+        {
+          "file": "v2/console/fde_routes_governance.py",
+          "line": 200
+        },
+        {
+          "file": "v2/console/fde_routes_delivery.py",
+          "line": 625
+        },
+        {
+          "file": "v2/console/fde_routes_operations.py",
+          "line": 90
+        },
+        {
+          "file": "v2/fde/preflight.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde.py",
+          "line": 1
+        },
+        {
+          "file": "deploy/.env.example",
+          "line": 1
+        },
+        {
+          "file": "docs/fde-privatization-operations-handbook.md",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/api.ts",
+          "line": 425
+        },
+        {
+          "file": "fde-ui/src/components/TemplateLifecyclePanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/views/EvidenceView.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/TeamGovernancePanel.tsx",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_local_executor_ssrf_guards_and_real_console_dispatch_loop",
+        "test_oidc_rs256_jwks_file_url_rotation_and_security_redteam",
+        "test_startup_secret_bridge_vault_kv2_and_sso_secret_file",
+        "test_v11_http_cli_parity_eval_record_evidence_template_review_and_local_probe"
+      ]
     }
   ]
 }

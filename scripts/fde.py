@@ -35,6 +35,7 @@ from v2.fde import data_opportunity as fde_data_opp  # noqa: E402
 from v2.fde import dispatch_bridge as fde_dispatch  # noqa: E402
 from v2.fde import eval_evidence as fde_eval_evidence  # noqa: E402
 from v2.fde import handover_bundle as fde_bundle  # noqa: E402
+from v2.fde import local_executor as fde_local_exec  # noqa: E402
 from v2.fde import operate_patrol as fde_patrol  # noqa: E402
 from v2.fde import pg_readonly_intake as fde_pg_intake  # noqa: E402
 from v2.fde import poc_shadow as fde_poc_shadow  # noqa: E402
@@ -349,6 +350,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_evp.add_argument("--reviewed-by", required=True)
     p_evp.add_argument("--reason", default="")
 
+    p_evev = sub.add_parser("eval-record-evidence", parents=[common], help="凭已验真全通 EvalRun 补登记内部 AC 证据")
+    p_evev.add_argument("engagement")
+    p_evev.add_argument("run_id")
+    p_evev.add_argument("--ac", action="append", required=True)
+    p_evev.add_argument("--actor", default="fde@local")
+
     p_pf = sub.add_parser("portfolio", parents=[common], help="查看多项目经营驾驶舱与优先行动队列（D-011/D-035）")
     p_pf.add_argument("--scope", action="append", default=None, help="可选过滤 Engagement ID 白名单")
 
@@ -393,6 +400,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tf.add_argument("--component", action="append", default=[])
     p_tf.add_argument("--lesson", action="append", default=[])
 
+    p_trev = sub.add_parser("template-review", parents=[common], help="D-049 两阶段独立复核签认：为模板升格写入独立复核凭证")
+    p_trev.add_argument("template_id")
+    p_trev.add_argument("--base-version", required=True)
+    p_trev.add_argument("--to", required=True, choices=("accelerator", "certified_solution"))
+    p_trev.add_argument("--reviewer", required=True)
+    p_trev.add_argument("--decision", default="approved", choices=("approved", "rejected"))
+    p_trev.add_argument("--note", default="")
+
     p_tp = sub.add_parser("template-promote", parents=[common], help="D-049 显式人审单步升格模板等级（契约硬门 + 独立复核禁自审）")
     p_tp.add_argument("template_id")
     p_tp.add_argument("--base-version", required=True)
@@ -401,10 +416,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tp.add_argument("--actor", required=True)
     p_tp.add_argument("--reviewed-by", required=True)
     p_tp.add_argument("--reason", default="")
+    p_tp.add_argument("--require-verified-review", action="store_true", default=False, help="强制核验两阶段独立复核凭证")
+
+    p_lp = sub.add_parser("local-probe", parents=[common], help="只读探测私有化本地 OpenAI-compatible 推理端点（GET /v1/models）")
+    p_lp.add_argument("--profile", default="worker:local-qwen-airgap")
 
     p_pre = sub.add_parser("preflight", parents=[common], help="执行全仓/私有化一键上线预检（存在 fail 项返回退出码 2）")
     p_pre.add_argument("--engagement", default="", help="可选：叠加检查指定 Engagement 的发布与事件链就绪度")
     p_pre.add_argument("--strict-privatization", action="store_true", default=False, help="严格私有化模式（要求非本地令牌文件且 SSO 配齐）")
+    p_pre.add_argument("--probe-local-llm", action="store_true", default=False, help="附加只读探测本地隔离模型端点（GET /v1/models）")
     p_pre.add_argument("--scope", action="append", default=None, help="可选过滤 Engagement 白名单")
 
     return parser
@@ -929,6 +949,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
+        if args.cmd == "eval-record-evidence":
+            ev = fde_eval_evidence.record_evidence_from_eval_run(
+                data_dir,
+                args.engagement,
+                args.run_id,
+                ac_ids=args.ac,
+                actor=args.actor,
+            )
+            _emit(
+                {"evidence": ev},
+                as_json,
+                f"已凭 EvalRun {args.run_id} 补登记内部证据 {ev['evidence_id']}（AC={','.join(ev['ac_ids'])}）",
+            )
+            return 0
+
         if args.cmd == "portfolio":
             summary = fde_portfolio.build_portfolio_summary(
                 data_dir, allowed_engagements=args.scope,
@@ -1030,6 +1065,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
+        if args.cmd == "template-review":
+            rev = fde_tpl_life.record_promotion_review(
+                data_dir,
+                template_id=args.template_id,
+                base_version=args.base_version,
+                target_level=args.to,
+                reviewer=args.reviewer,
+                decision=args.decision,
+                note=args.note,
+            )
+            _emit(
+                {"review": rev},
+                as_json,
+                f"已记录模板独立复核：{rev['template_id']}@{rev['base_version']} → {rev['target_level']}（decision={rev['decision']}, sha256={rev['attestation_sha256'][:12]}）",
+            )
+            return 0
+
         if args.cmd == "template-promote":
             res = fde_tpl_life.promote_template_level(
                 data_dir,
@@ -1040,6 +1092,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 actor=args.actor,
                 reviewed_by=args.reviewed_by,
                 reason=args.reason,
+                require_verified_review=bool(args.require_verified_review),
             )
             _emit(
                 res,
@@ -1048,6 +1101,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
+        if args.cmd == "local-probe":
+            probe = fde_local_exec.probe_local_endpoint(args.profile)
+            _emit(
+                {"local_probe": probe},
+                as_json,
+                f"本地模型探测（{probe['executor']}）：reachable={probe['reachable']} host={probe['base_url_host'] or '—'} models={probe['models_count']} {probe['error']}",
+            )
+            return 0 if probe["reachable"] else 2
+
         if args.cmd == "preflight":
             report = fde_preflight.run_preflight(
                 REPO_ROOT,
@@ -1055,6 +1117,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 engagement_id=args.engagement,
                 strict_privatization=bool(args.strict_privatization),
                 allowed_engagements=args.scope,
+                probe_local_llm=bool(args.probe_local_llm),
             )
             s = report["summary"]
             _emit(
@@ -1083,6 +1146,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fde_dispatch.DispatchBridgeError,
         fde_eval_evidence.EvalEvidenceError,
         fde_patrol.OperatePatrolError,
+        fde_local_exec.LocalExecutorError,
         KeyError,
         OSError,
         ValueError,

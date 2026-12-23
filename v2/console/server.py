@@ -1184,12 +1184,17 @@ class ConsoleApp:
     def _make_job_worker(self, executor: str, workspace: str | None = None) -> Callable[[str], Any]:
         """按 `worker:<profile>` 造一个「跑一条 prompt」的函数。
 
-        **与审批放行同一个 worker**（`make_approval_worker`）——
-        不是另造一套执行器。
+        * v1.1.0：严格本地隔离执行器（`worker:local-*`）走私有化 OpenAI-compatible 桥
+          （`v2.fde.local_executor.make_local_worker`），不经过云端模型；
+        * 其余 profile 保持与审批放行同一个 worker（`make_approval_worker`）。
         """
         from v2.console import worker as worker_mod
 
         _kind, profile = jobs_mod.parse_executor(executor)
+        if str(profile or "").strip().lower().startswith("local-"):
+            from v2.fde import local_executor as fde_local_exec_mod
+
+            return fde_local_exec_mod.make_local_worker(f"worker:{profile}", cwd=workspace)
         return worker_mod.make_approval_worker(profile=profile, cwd=workspace)
 
     def _on_job_fallback(
