@@ -1,4 +1,4 @@
-"""SDD 机器可执行契约校验测试（v0.8）：验证真实 FDE API 输出符合 v0.8 JSON Schema（含 eval_summary 与数组元素级约束），且畸形载荷必红。"""
+"""SDD 机器可执行契约校验测试（v0.9）：验证真实 FDE API 输出符合 v0.9 JSON Schema（含 eval_summary、patrol_summary 与数组元素级约束），且畸形载荷必红。"""
 
 from __future__ import annotations
 
@@ -10,10 +10,10 @@ import jsonschema
 import pytest
 
 from v2.fde import api as fde_api
-from v2.fde import data_opportunity, eval_evidence, poc_shadow, solution_manifest, value_operate, writer
+from v2.fde import data_opportunity, eval_evidence, operate_patrol, poc_shadow, solution_manifest, store, value_operate, writer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SCHEMA_PATH = REPO_ROOT / "openspec" / "contracts" / "fde-api-v0.8.schema.json"
+SCHEMA_PATH = REPO_ROOT / "openspec" / "contracts" / "fde-api-v0.9.schema.json"
 
 
 def _load_schema() -> dict:
@@ -156,14 +156,26 @@ def test_engagement_detail_complies_with_json_schema_and_negative_controls_fail(
         ac_ids=["AC-1"],
         auto_record_evidence=True,
     )
+    patrol_ws = store.engagement_dir(tmp_path, "eng-schema") / "patrol_ws"
+    patrol_ws.mkdir(parents=True, exist_ok=True)
+    (patrol_ws / "health.txt").write_text("ok\n", encoding="utf-8")
+    operate_patrol.save_patrol_config(
+        tmp_path,
+        "eng-schema",
+        suite_name="patrol-smoke",
+        workspace_subdir="patrol_ws",
+        cases=[{"case_id": "p1", "assertions": [{"type": "file_contains", "path": "health.txt", "contains": "ok"}]}],
+    )
+    operate_patrol.run_engagement_patrol(tmp_path, "eng-schema", patrol_id="p-schema-1", notify=False)
     rich_detail = fde_api.engagement_detail(tmp_path, "eng-schema")
     validator.validate(rich_detail)
 
-    # 3) 阴性对照：证明 Schema 门禁真能红（删必填键 / 破坏枚举 / 数组元素空对象 / eval_summary 畸形）
+    # 3) 阴性对照：证明 Schema 门禁真能红（删必填键 / 破坏枚举 / 数组元素空对象 / eval_summary 与 patrol_summary 畸形）
     for mutator in (
         lambda d: d.pop("realism_ladder"),
         lambda d: d.pop("delivery_gates"),
         lambda d: d.pop("eval_summary"),
+        lambda d: d.pop("patrol_summary"),
         lambda d: d["engagement"].__setitem__("data_level", "L9"),
         lambda d: d.__setitem__("evidence", [{}]),
         lambda d: d.__setitem__("acceptance", [{}]),
@@ -171,6 +183,7 @@ def test_engagement_detail_complies_with_json_schema_and_negative_controls_fail(
         lambda d: d.__setitem__("linked_tasks", [{}]),
         lambda d: d.__setitem__("ac_trace", [{}]),
         lambda d: d["eval_summary"].__setitem__("runs", [{}]),
+        lambda d: d["patrol_summary"].__setitem__("runs", [{}]),
     ):
         broken = copy.deepcopy(rich_detail)
         mutator(broken)

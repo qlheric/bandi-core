@@ -38,13 +38,17 @@ def _fde_lock_path(target: Path) -> Path:
     return resolved.parent / ".fde.lock"
 
 
+def engagements_root(data_dir: Path) -> Path:
+    return Path(data_dir) / "fde" / "engagements"
+
+
 def engagement_dir(data_dir: Path, engagement_id: str) -> Path:
     clean = validate_safe_id(engagement_id, "engagement_id")
-    root = (Path(data_dir) / "fde" / "engagements").resolve()
+    root = engagements_root(data_dir).resolve()
     target = (root / clean).resolve()
     if not target.is_relative_to(root) or target == root:
         raise ValueError("engagement_id 路径越界")
-    return Path(data_dir) / "fde" / "engagements" / clean
+    return engagements_root(data_dir) / clean
 
 
 def _write(path: Path, payload: dict[str, Any]) -> None:

@@ -10,6 +10,7 @@ import {
 } from '../api'
 import { AgentRoutingPanel } from './AgentRoutingPanel'
 import { errorText } from './shared'
+import { TemplateLifecyclePanel } from './TemplateLifecyclePanel'
 import type {
   OperatorRole,
   SystemBackupDrillResponse,
@@ -344,6 +345,7 @@ export function TeamGovernancePanel({
       </div>
 
       <AgentRoutingPanel engagementId={engagementId} />
+      <TemplateLifecyclePanel engagementId={engagementId} onChanged={onChanged} />
     </div>
   )
 }

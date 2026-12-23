@@ -37,6 +37,7 @@ from . import change_quota_realism as fde_quota_realism
 from . import data_opportunity as fde_data_opp
 from . import eval_evidence as fde_eval_evidence
 from . import events as fde_events
+from . import operate_patrol as fde_operate_patrol
 from . import poc_shadow as fde_poc_shadow
 from . import portal_events
 from . import solution_manifest as fde_manifest
@@ -596,4 +597,6 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         "realism_ladder": realism_ladder,
         # v0.8：版本化 EvalRun 账本与基线回归/失败聚类投影（只读）
         "eval_summary": fde_eval_evidence.summarize_eval_runs(data_dir, engagement_id),
+        # v0.9：Operate 自动回归巡检与漂移状态投影（只读）
+        "patrol_summary": fde_operate_patrol.summarize_patrol(data_dir, engagement_id),
     }

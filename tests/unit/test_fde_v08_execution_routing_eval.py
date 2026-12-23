@@ -216,6 +216,7 @@ def test_dispatch_bridge_and_console_post_dispatch_enforcement(tmp_path: Path) -
         data_dir=tmp_path,
         require_read_auth=True,
         job_worker_factory=lambda _profile: (lambda _prompt: {"success": True, "reason_kind": "ok", "text": "done"}),
+        workspace_fn=lambda _job: None,
     )
     httpd = console_server.make_server(app, host="127.0.0.1", port=0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -610,12 +611,12 @@ def test_http_eval_runs_workspace_jail_and_rbac_and_runner_path_hardening(tmp_pa
         )
         assert st == 200 and ok["agent"]["status"] == "verified"
 
-        # GET /api/fde/system/security-status 应指向 v0.8 契约
+        # GET /api/fde/system/security-status 应指向当前有效契约
         st, sec = _http_call(
             base, "GET", "/api/fde/system/security-status",
             headers={"X-Console-Token": lead_op["token"]},
         )
-        assert st == 200 and sec["contract_schema"]["version"] == "v0.8" and sec["contract_schema"]["present"] is True
+        assert st == 200 and sec["contract_schema"]["version"] in ("v0.8", "v0.9") and sec["contract_schema"]["present"] is True
     finally:
         httpd.shutdown()
         httpd.server_close()

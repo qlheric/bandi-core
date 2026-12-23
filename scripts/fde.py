@@ -35,11 +35,14 @@ from v2.fde import data_opportunity as fde_data_opp  # noqa: E402
 from v2.fde import dispatch_bridge as fde_dispatch  # noqa: E402
 from v2.fde import eval_evidence as fde_eval_evidence  # noqa: E402
 from v2.fde import handover_bundle as fde_bundle  # noqa: E402
+from v2.fde import operate_patrol as fde_patrol  # noqa: E402
 from v2.fde import pg_readonly_intake as fde_pg_intake  # noqa: E402
 from v2.fde import poc_shadow as fde_poc_shadow  # noqa: E402
+from v2.fde import portfolio as fde_portfolio  # noqa: E402
 from v2.fde import solution_manifest as fde_manifest  # noqa: E402
 from v2.fde import team_auth as fde_team_auth  # noqa: E402
 from v2.fde import template_extract as fde_tpl_extract  # noqa: E402
+from v2.fde import template_lifecycle as fde_tpl_life  # noqa: E402
 from v2.fde import trace as fde_trace  # noqa: E402
 from v2.fde import value_operate as fde_value_op  # noqa: E402
 from v2.fde import writer as fde_writer  # noqa: E402
@@ -344,6 +347,59 @@ def _build_parser() -> argparse.ArgumentParser:
     p_evp.add_argument("--actor", required=True)
     p_evp.add_argument("--reviewed-by", required=True)
     p_evp.add_argument("--reason", default="")
+
+    p_pf = sub.add_parser("portfolio", parents=[common], help="查看多项目经营驾驶舱与优先行动队列（D-011/D-035）")
+    p_pf.add_argument("--scope", action="append", default=None, help="可选过滤 Engagement ID 白名单")
+
+    p_pc = sub.add_parser("patrol-config", parents=[common], help="配置项目级 Operate 自动回归巡检（工作区囚禁在项目目录内）")
+    p_pc.add_argument("engagement")
+    p_pc.add_argument("--suite", required=True)
+    p_pc.add_argument("--cases", required=True, help="确定性用例 JSON 文件")
+    p_pc.add_argument("--workspace-subdir", default="")
+    p_pc.add_argument("--schedule", default="daily", choices=("manual", "daily", "weekly"))
+    p_pc.add_argument("--min-pass-rate", type=float, default=1.0)
+    p_pc.add_argument("--disabled", action="store_true", default=False)
+    p_pc.add_argument("--no-notify", action="store_true", default=False)
+    p_pc.add_argument("--owner", default="fde@local")
+
+    p_pr = sub.add_parser("patrol-run", parents=[common], help="执行单项目 Operate 确定性回归巡检")
+    p_pr.add_argument("engagement")
+    p_pr.add_argument("--patrol-id", default="")
+    p_pr.add_argument("--actor", default="patrol@local")
+    p_pr.add_argument("--no-notify", action="store_true", default=False)
+
+    p_pp = sub.add_parser("patrol-portfolio", parents=[common], help="批量执行全授权组合已启用项目的回归巡检")
+    p_pp.add_argument("--scope", action="append", default=None)
+    p_pp.add_argument("--actor", default="patrol@local")
+    p_pp.add_argument("--no-notify", action="store_true", default=False)
+
+    p_tr = sub.add_parser("template-reuse", parents=[common], help="为模板派生新不可变版本并登记脱敏复用证据（D-048）")
+    p_tr.add_argument("template_id")
+    p_tr.add_argument("--base-version", required=True)
+    p_tr.add_argument("--new-version", required=True)
+    p_tr.add_argument("--engagement", required=True)
+    p_tr.add_argument("--customer-ref", required=True, help="脱敏匿名客户代号，如 cust-fin-01")
+    p_tr.add_argument("--evidence-ref", required=True)
+    p_tr.add_argument("--verified-by", required=True)
+    p_tr.add_argument("--failed", action="store_true", default=False)
+    p_tr.add_argument("--notes", default="")
+
+    p_tf = sub.add_parser("template-feedback", parents=[common], help="为模板派生新不可变版本并追加产品回流引用（D-048）")
+    p_tf.add_argument("template_id")
+    p_tf.add_argument("--base-version", required=True)
+    p_tf.add_argument("--new-version", required=True)
+    p_tf.add_argument("--knowledge", action="append", default=[])
+    p_tf.add_argument("--component", action="append", default=[])
+    p_tf.add_argument("--lesson", action="append", default=[])
+
+    p_tp = sub.add_parser("template-promote", parents=[common], help="D-049 显式人审单步升格模板等级（契约硬门 + 独立复核禁自审）")
+    p_tp.add_argument("template_id")
+    p_tp.add_argument("--base-version", required=True)
+    p_tp.add_argument("--new-version", required=True)
+    p_tp.add_argument("--to", required=True, choices=("accelerator", "certified_solution"))
+    p_tp.add_argument("--actor", required=True)
+    p_tp.add_argument("--reviewed-by", required=True)
+    p_tp.add_argument("--reason", default="")
 
     return parser
 
@@ -867,6 +923,125 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
+        if args.cmd == "portfolio":
+            summary = fde_portfolio.build_portfolio_summary(
+                data_dir, allowed_engagements=args.scope,
+            )
+            _emit(
+                {"portfolio": summary},
+                as_json,
+                f"经营驾驶舱：项目 {summary['total_engagements']} 个（异常 {summary['corrupt_count']}），行动队列 {summary['attention_count']} 项，release_ready={summary['gates_health']['release_ready_count']}",
+            )
+            return 0
+
+        if args.cmd == "patrol-config":
+            raw_cases = json.loads(Path(args.cases).read_text(encoding="utf-8"))
+            cases_list = raw_cases.get("cases") if isinstance(raw_cases, dict) else raw_cases
+            cfg = fde_patrol.save_patrol_config(
+                data_dir,
+                args.engagement,
+                suite_name=args.suite,
+                cases=cases_list or [],
+                workspace_subdir=args.workspace_subdir,
+                schedule=args.schedule,
+                min_pass_rate=args.min_pass_rate,
+                enabled=not bool(args.disabled),
+                notify_on_alert=not bool(args.no_notify),
+                owner=args.owner,
+                updated_by=args.owner,
+            )
+            _emit(
+                {"patrol_config": cfg},
+                as_json,
+                f"已保存 {args.engagement} 巡检配置（suite={cfg['suite_name']}, schedule={cfg['schedule']}, enabled={cfg['enabled']}）",
+            )
+            return 0
+
+        if args.cmd == "patrol-run":
+            res = fde_patrol.run_engagement_patrol(
+                data_dir,
+                args.engagement,
+                patrol_id=args.patrol_id,
+                actor=args.actor,
+                notify=False if args.no_notify else None,
+            )
+            pr = res["patrol_run"]
+            _emit(
+                res,
+                as_json,
+                f"巡检 {pr['patrol_id']} 完成：status={pr['status']} pass_rate={pr['pass_rate']} sha256={pr['artifact_sha256'][:12]}",
+            )
+            return 0
+
+        if args.cmd == "patrol-portfolio":
+            res = fde_patrol.run_portfolio_patrol(
+                data_dir,
+                allowed_engagements=args.scope,
+                actor=args.actor,
+                notify=False if args.no_notify else None,
+            )
+            _emit(
+                {"portfolio_patrol": res},
+                as_json,
+                f"组合巡检完成：执行 {res['executed_count']} 个（健康 {res['healthy_count']} / 告警 {res['alert_count']} / 跳过 {res['skipped_count']} / 错误 {res['error_count']}）",
+            )
+            return 0
+
+        if args.cmd == "template-reuse":
+            res = fde_tpl_life.record_reuse_evidence(
+                data_dir,
+                template_id=args.template_id,
+                base_version=args.base_version,
+                new_version=args.new_version,
+                engagement_id=args.engagement,
+                customer_ref=args.customer_ref,
+                success=not bool(args.failed),
+                evidence_ref=args.evidence_ref,
+                verified_by=args.verified_by,
+                notes=args.notes,
+            )
+            _emit(
+                res,
+                as_json,
+                f"已登记模板复用：{res['saved']['template_id']}@{res['saved']['version']}（level={res['template']['level']}, reuses={res['report']['successful_reuses']}）",
+            )
+            return 0
+
+        if args.cmd == "template-feedback":
+            res = fde_tpl_life.record_product_feedback(
+                data_dir,
+                template_id=args.template_id,
+                base_version=args.base_version,
+                new_version=args.new_version,
+                knowledge_refs=args.knowledge,
+                component_refs=args.component,
+                lesson_refs=args.lesson,
+            )
+            _emit(
+                res,
+                as_json,
+                f"已追加产品回流：{res['saved']['template_id']}@{res['saved']['version']}（feedback_refs={res['report']['feedback_ref_count']}）",
+            )
+            return 0
+
+        if args.cmd == "template-promote":
+            res = fde_tpl_life.promote_template_level(
+                data_dir,
+                template_id=args.template_id,
+                base_version=args.base_version,
+                new_version=args.new_version,
+                target_level=args.to,
+                actor=args.actor,
+                reviewed_by=args.reviewed_by,
+                reason=args.reason,
+            )
+            _emit(
+                res,
+                as_json,
+                f"模板升格完成：{res['saved']['template_id']}@{res['saved']['version']} → {res['template']['level']}",
+            )
+            return 0
+
     except (
         fde_writer.FdeWriteError,
         fde_manifest.ManifestError,
@@ -874,6 +1049,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fde_pg_intake.PgIntakeError,
         fde_lifecycle_ops.LifecycleError,
         fde_tpl_extract.TemplateExtractError,
+        fde_tpl_life.TemplateLifecycleError,
         fde_team_auth.TeamAuthError,
         fde_poc_shadow.PocShadowError,
         fde_data_opp.DataOpportunityError,
@@ -884,6 +1060,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fde_cap_packs.CapabilityPackError,
         fde_dispatch.DispatchBridgeError,
         fde_eval_evidence.EvalEvidenceError,
+        fde_patrol.OperatePatrolError,
         KeyError,
         OSError,
         ValueError,

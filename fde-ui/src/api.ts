@@ -45,6 +45,10 @@ import type {
   DispatchPlanResult,
   EvalSummary,
   FdeAgentRole,
+  PatrolRunRecord,
+  PortfolioPatrolResult,
+  PortfolioSummary,
+  TemplateLifecycleResponse,
   OperateConfig,
   TeamOperatorCreateInput,
   TeamOperatorCreateResponse,
@@ -491,6 +495,60 @@ export async function promoteAgentWithEvalRun(
     `/api/fde/engagements/${encodeURIComponent(id)}/eval-runs/${encodeURIComponent(runId)}/promote-agent`,
     input,
   )
+}
+
+export async function getPortfolioSummary(): Promise<{ portfolio: PortfolioSummary }> {
+  return getJson<{ portfolio: PortfolioSummary }>('/api/fde/portfolio')
+}
+
+export async function runPortfolioPatrol(
+  notify?: boolean,
+): Promise<{ portfolio_patrol: PortfolioPatrolResult }> {
+  const body: Record<string, unknown> = {}
+  if (typeof notify === 'boolean') body.notify = notify
+  return postJson('/api/fde/portfolio/patrol', body)
+}
+
+export async function runEngagementPatrol(
+  id: string,
+  input?: { patrol_id?: string; notify?: boolean },
+): Promise<{ patrol_run: PatrolRunRecord }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/patrol/run`, input ?? {})
+}
+
+export async function recordCatalogReuse(input: {
+  template_id: string
+  base_version: string
+  new_version: string
+  engagement_id: string
+  customer_ref: string
+  success: boolean
+  evidence_ref: string
+  notes?: string
+}): Promise<TemplateLifecycleResponse> {
+  return postJson('/api/fde/catalog-lifecycle/reuse', input)
+}
+
+export async function recordCatalogFeedback(input: {
+  template_id: string
+  base_version: string
+  new_version: string
+  knowledge_refs?: string[]
+  component_refs?: string[]
+  lesson_refs?: string[]
+}): Promise<TemplateLifecycleResponse> {
+  return postJson('/api/fde/catalog-lifecycle/feedback', input)
+}
+
+export async function promoteCatalogTemplate(input: {
+  template_id: string
+  base_version: string
+  new_version: string
+  target_level: 'accelerator' | 'certified_solution'
+  reviewed_by: string
+  reason?: string
+}): Promise<TemplateLifecycleResponse> {
+  return postJson('/api/fde/catalog-lifecycle/promote', input)
 }
 
 export async function promoteTaskToEvidence(

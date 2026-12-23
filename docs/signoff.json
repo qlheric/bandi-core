@@ -53,6 +53,12 @@
       "scope": "bandi-core/v0.8.0",
       "timestamp": "2026-12-23T10:05:00+08:00",
       "note": "v0.8.0 里程碑封版：完成 D-023 五岗位能力包与 SuperBrain 只读指针挂载、D-001/D-003/D-022 路由真派单接线（/api/dispatch 强绑 Draft 阻断 + engagement_scopes 隔离 + L2/L3 仅 worker:local-* 放行 + 跨家族回避 + 只读禁写）、D-022/D-028/D-038 版本化不可变 EvalRun 账本（磁盘字节 SHA-256 验真、失败聚类、基线回归 diff、自动转锚定内部 Evidence、凭实测 EvalRun 晋级 AgentCard）、v0.8 JSON Schema 契约与 fde-ui 面板升级；经 423 单测/红队 + 7/7 真 Chrome E2E + fde-ui 构建 + 全部契约/制度/需求门禁验证通过；OpenSpec 活规格已归档同步；l3_acceptance 与 dba_reviewed 保持 false 诚实口径。"
+    },
+    {
+      "signer": "老大（2026-12-23 拍板 1 推送 v0.8.0，2 继续推进 v0.9.0 且暂不做复审）",
+      "scope": "bandi-core/v0.9.0",
+      "timestamp": "2026-12-23T11:15:00+08:00",
+      "note": "v0.9.0 里程碑封版：完成多项目经营驾驶舱（D-011/D-012/D-035，严格 engagement_scopes 隔离、单项目损坏容错与 P0/P1/P2 行动队列）、Operate 自动回归巡检调度（D-028/D-037/D-041，工作区囚禁、复用 EvalRun 产 64 位 SHA-256、脱敏告警 fail-open 与全授权组合巡检）、模板不可变版本演进与人审单步升格闭环（D-048/D-049，PII 守卫、递增 SemVer 不可变存储、契约硬门与独立复核禁自审）、fde_routes_operations 模块化拆分、v0.9 JSON Schema 契约与 fde-ui 三处面板升级；经 291 单测/红队 + 7/7 真 Chrome E2E + fde-ui 构建 + 全部契约/制度/需求门禁验证通过；OpenSpec 活规格已归档同步；l3_acceptance、dba_reviewed 与 l3_real_acceptance_count 保持诚实口径。"
     }
   ]
 }

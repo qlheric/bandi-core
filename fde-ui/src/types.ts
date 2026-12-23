@@ -271,6 +271,8 @@ export interface EngagementDetail {
   realism_ladder?: RealismLadderSummary
   /** v0.8：版本化确定性 EvalRun 台账摘要（D-022 / D-028） */
   eval_summary?: EvalSummary
+  /** v0.9：Operate 自动回归巡检与漂移状态摘要（D-028 / D-037） */
+  patrol_summary?: PatrolSummary
 }
 
 // ---------------------------------------------------------------- TASK-114：FDE 重型管理台 API 类型
@@ -1000,6 +1002,100 @@ export interface EvalSummary {
   regression_detected: boolean
   runs: EvalRunIndexEntry[]
   error?: string
+}
+
+export interface PatrolRunRecord {
+  schema_version?: string
+  patrol_id: string
+  engagement_id?: string
+  suite_name?: string
+  eval_run_id: string
+  artifact_sha256: string
+  verdict?: string
+  pass_rate: number
+  min_pass_rate?: number
+  regression_detected?: boolean
+  drift_reasons: string[]
+  status: 'healthy' | 'alert'
+  alert_sent?: boolean
+  actor?: string
+  recorded_at?: string
+}
+
+export interface PatrolSummary {
+  configured: boolean
+  enabled: boolean
+  status: 'none' | 'ready' | 'healthy' | 'alert' | 'corrupt'
+  schedule: string
+  suite_name: string
+  min_pass_rate?: number
+  run_count: number
+  alert_active: boolean
+  latest_run: PatrolRunRecord | null
+  runs: PatrolRunRecord[]
+  error?: string
+}
+
+export interface PortfolioAttentionItem {
+  severity: 'P0' | 'P1' | 'P2' | string
+  engagement_id: string
+  customer: string
+  code: string
+  reason: string
+  recommended_action: string
+}
+
+export interface PortfolioSummary {
+  schema_version: string
+  generated_at: string
+  scoped: boolean
+  total_engagements: number
+  healthy_engagements: number
+  corrupt_count: number
+  corrupt_engagements: Array<{ engagement_id: string; error: string }>
+  ac_coverage_ratio: number
+  ac_covered_total: number
+  ac_total: number
+  by_phase: Record<string, number>
+  by_data_level: Record<string, number>
+  by_realism_level: Record<string, number>
+  gates_health: {
+    client_approved_count: number
+    release_ready_count: number
+    operate_ready_count: number
+  }
+  risk_counters: {
+    eval_regression_count: number
+    patrol_alert_count: number
+    quota_renegotiation_count: number
+    emergency_overdue_count: number
+    stale_evidence_engagements: number
+    ard_ahead_of_published_count: number
+    drift_review_count: number
+  }
+  l3_real_acceptance_count: number
+  attention_count: number
+  attention_queue: PortfolioAttentionItem[]
+}
+
+export interface PortfolioPatrolResult {
+  executed_count: number
+  healthy_count: number
+  alert_count: number
+  skipped_count: number
+  error_count: number
+  runs: PatrolRunRecord[]
+}
+
+export interface TemplateLifecycleResponse {
+  template: Record<string, unknown>
+  saved: {
+    template_id: string
+    version: string
+    path: string
+    idempotent: boolean
+  }
+  report: TemplateReport
 }
 
 export interface TeamOperatorCreateResponse {

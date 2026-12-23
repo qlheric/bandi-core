@@ -76,6 +76,7 @@ from .fde_routes_governance import (
     serve_system_backup_drill,
     serve_template_extract,
 )
+from . import fde_routes_operations as fde_ops_routes
 
 
 # ================================================================ 路由总分派
@@ -127,6 +128,8 @@ def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]
     if parts == ["fde", "agents"]:
         serve_agents_list(handler)
         return True
+    if fde_ops_routes.handle_operations_get(handler, parts):
+        return True
     if len(parts) == 4 and parts[:2] == ["fde", "templates"]:
         serve_template_detail(
             handler,
@@ -177,6 +180,8 @@ def handle_fde_write(
     if len(parts) >= 3 and parts[:2] == ["fde", "engagements"]:
         if not _check_engagement_scope(handler, urllib.parse.unquote(parts[2])):
             return True
+    if fde_ops_routes.handle_operations_write(handler, parts, body):
+        return True
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "activate":
         serve_engagement_activate(handler, urllib.parse.unquote(parts[2]), body)
         return True

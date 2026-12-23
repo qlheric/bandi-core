@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type React from 'react'
-import { createEngagement } from '../api'
+import { createEngagement, getPortfolioSummary, runPortfolioPatrol } from '../api'
 import {
   DataBadge,
   EmptyState,
@@ -11,7 +11,7 @@ import {
   pendingGateLabels,
   Progress,
 } from '../components/shared'
-import type { DataLevel, EngagementSummary } from '../types'
+import type { DataLevel, EngagementSummary, PortfolioPatrolResult, PortfolioSummary } from '../types'
 
 export function ListView({
   items,
@@ -32,6 +32,41 @@ export function ListView({
   const [dataLevel, setDataLevel] = useState<DataLevel>('L3')
   const [createBusy, setCreateBusy] = useState(false)
   const [createErr, setCreateErr] = useState('')
+
+  // v0.9 多项目经营驾驶舱与批量回归巡检
+  const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null)
+  const [patrolBusy, setPatrolBusy] = useState(false)
+  const [patrolMsg, setPatrolMsg] = useState('')
+  const [patrolErr, setPatrolErr] = useState('')
+
+  const refreshPortfolio = () => {
+    getPortfolioSummary()
+      .then((res) => setPortfolio(res.portfolio))
+      .catch(() => {
+        /* 仅辅助驾驶舱，不阻断主项目列表 */
+      })
+  }
+
+  useEffect(() => {
+    refreshPortfolio()
+  }, [items.length])
+
+  const onRunPortfolioPatrol = () => {
+    if (patrolBusy) return
+    setPatrolBusy(true)
+    setPatrolErr('')
+    setPatrolMsg('')
+    runPortfolioPatrol()
+      .then((res) => {
+        const r: PortfolioPatrolResult = res.portfolio_patrol
+        setPatrolMsg(
+          `组合巡检完成：执行 ${r.executed_count} 个（健康 ${r.healthy_count} / 告警 ${r.alert_count} / 跳过 ${r.skipped_count}）`,
+        )
+        refreshPortfolio()
+      })
+      .catch((cause: unknown) => setPatrolErr(errorText(cause)))
+      .finally(() => setPatrolBusy(false))
+  }
 
   const onCreate = (event: React.FormEvent) => {
     event.preventDefault()
@@ -59,6 +94,12 @@ export function ListView({
     if (filter === 'active') return item.lifecycle.internal_phase?.key !== 'phase4'
     return true
   })
+  const riskSum = portfolio
+    ? portfolio.risk_counters.eval_regression_count +
+      portfolio.risk_counters.patrol_alert_count +
+      portfolio.risk_counters.emergency_overdue_count +
+      portfolio.risk_counters.quota_renegotiation_count
+    : 0
   return (
     <div className="board">
       <div className="board__toolbar">
@@ -128,28 +169,62 @@ export function ListView({
         </div>
 
         <aside className="board__aside">
-          <Panel title="READINESS" kicker="FLEET TELEMETRY">
+          <Panel
+            title="PORTFOLIO TELEMETRY"
+            kicker={portfolio?.scoped ? 'D-011 / D-012 · SCOPED FLEET' : 'D-011 / D-035 · FLEET OVERVIEW'}
+            action={
+              <button
+                className="ghost-btn"
+                type="button"
+                disabled={patrolBusy}
+                onClick={onRunPortfolioPatrol}
+              >
+                {patrolBusy ? '巡检中…' : '批量回归巡检'}
+              </button>
+            }
+          >
             <div className="metric-grid">
-              <Metric label="ACTIVE" value={String(items.length).padStart(2, '0')} hint="engagements" />
+              <Metric
+                label="ENGAGEMENTS"
+                value={String(portfolio ? portfolio.total_engagements : items.length).padStart(2, '0')}
+                hint={portfolio ? `L3实测 ${portfolio.l3_real_acceptance_count}` : 'engagements'}
+              />
               <Metric
                 label="AC COVERAGE"
-                value={`${items.length ? Math.round((items.reduce((n, i) => n + i.ac_covered, 0) / Math.max(1, items.reduce((n, i) => n + i.ac_total, 0))) * 100) : 0}%`}
-                hint="all projects"
+                value={`${portfolio ? Math.round(portfolio.ac_coverage_ratio * 100) : items.length ? Math.round((items.reduce((n, i) => n + i.ac_covered, 0) / Math.max(1, items.reduce((n, i) => n + i.ac_total, 0))) * 100) : 0}%`}
+                hint={portfolio ? `release ${portfolio.gates_health.release_ready_count} / op ${portfolio.gates_health.operate_ready_count}` : 'all projects'}
                 tone="green"
               />
               <Metric
-                label="NEEDS HUMAN"
-                value={String(items.filter((i) => i.next_action.includes('签')).length).padStart(2, '0')}
-                hint="sign-off queue"
-                tone="amber"
+                label="RISK ALERTS"
+                value={String(riskSum).padStart(2, '0')}
+                hint={portfolio ? `回归 ${portfolio.risk_counters.eval_regression_count} · 巡检 ${portfolio.risk_counters.patrol_alert_count}` : 'sign-off queue'}
+                tone={riskSum > 0 ? 'red' : 'amber'}
               />
               <Metric
                 label="DATA POLICY"
                 value="FAIL-CLOSED"
-                hint="L2/L3 blocked"
+                hint={portfolio ? `L3:${portfolio.by_data_level.L3 ?? 0} L2:${portfolio.by_data_level.L2 ?? 0} L1:${portfolio.by_data_level.L1 ?? 0}` : 'L2/L3 blocked'}
                 tone="red"
               />
             </div>
+            {patrolErr && <p className="admin-error">组合巡检失败：{patrolErr}</p>}
+            {patrolMsg && <p className="admin-ok">{patrolMsg}</p>}
+            {portfolio && portfolio.attention_queue.length > 0 && (
+              <div className="admin-table" style={{ marginTop: '0.65rem' }}>
+                {portfolio.attention_queue.slice(0, 6).map((item, idx) => (
+                  <div className="admin-row" key={`${item.engagement_id}-${item.code}-${idx}`}>
+                    <div className="admin-row__main">
+                      <b>[{item.severity}] {item.customer} · {item.code}</b>
+                      <small>{item.reason} → {item.recommended_action}</small>
+                    </div>
+                    <button className="admin-btn" type="button" onClick={() => onOpen(item.engagement_id)}>
+                      处理
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </Panel>
           <Panel title="NEW ENGAGEMENT" kicker="DRAFT · FAIL-CLOSED L3">
             <form className="admin-form" onSubmit={onCreate}>

@@ -1624,6 +1624,87 @@
         "test_cli_v08_capability_packs_dispatch_plan_and_eval_commands",
         "test_engagement_detail_complies_with_json_schema_and_negative_controls_fail"
       ]
+    },
+    {
+      "id": "R-FDE-V09-PORTFOLIO-PATROL-TEMPLATE-LIFECYCLE",
+      "text": "FDE v0.9 经营与运营闭环：多项目经营驾驶舱（engagement_scopes 严格隔离 + 单项目损坏容错 + P0/P1/P2 行动队列）、Operate 自动回归巡检调度（工作区囚禁 + 确定性 EvalRun 验真 + 脱敏告警 fail-open + 批量组合巡检）、模板不可变版本复用记账/产品回流/人审单步升格（PII 守卫 + 契约硬门 + 独立复核禁自审）与 v0.9 JSON Schema 契约",
+      "refs": [
+        {
+          "file": "v2/fde/operate_patrol.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/portfolio.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/template_lifecycle.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/store.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/api.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_operations.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_common.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_governance.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde.py",
+          "line": 1
+        },
+        {
+          "file": "openspec/contracts/fde-api-v0.9.schema.json",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/types.ts",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/api.ts",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/views/ListView.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/views/EvidenceView.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/TemplateLifecyclePanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/TeamGovernancePanel.tsx",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_operate_patrol_jail_regression_sanitized_alert_and_corrupt_fail_closed",
+        "test_portfolio_aggregation_fault_isolation_and_scope_filtering",
+        "test_template_lifecycle_immutable_versions_pii_guard_and_stepwise_promotion",
+        "test_http_v09_routes_rbac_scope_isolation_and_cli",
+        "test_engagement_detail_complies_with_json_schema_and_negative_controls_fail"
+      ]
     }
   ]
 }

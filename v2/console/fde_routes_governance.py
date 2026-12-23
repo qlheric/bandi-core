@@ -208,7 +208,7 @@ def serve_security_status(handler: Any) -> None:
     else:
         token_source = "local_file"
 
-    schema_path = Path(__file__).resolve().parents[2] / "openspec" / "contracts" / "fde-api-v0.8.schema.json"
+    schema_path = Path(__file__).resolve().parents[2] / "openspec" / "contracts" / "fde-api-v0.9.schema.json"
     schema_present = schema_path.is_file()
     schema_sha12 = ""
     if schema_present:
@@ -224,7 +224,7 @@ def serve_security_status(handler: Any) -> None:
             "secret_provider": fde_secret_mod.provider_health_summary(),
             "token_source": token_source,
             "contract_schema": {
-                "version": "v0.8",
+                "version": "v0.9",
                 "present": schema_present,
                 "sha256_prefix": schema_sha12,
             },

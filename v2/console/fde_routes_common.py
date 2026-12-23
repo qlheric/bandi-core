@@ -80,6 +80,12 @@ FDE_WRITE_HTTP_STATUS: dict[str, int] = {
     "eval_not_passed": 409,
     "eval_regression_detected": 409,
     "agent_mismatch": 409,
+    "patrol_not_configured": 409,
+    "version_not_incremented": 409,
+    "pii_in_customer_ref": 400,
+    "duplicate_feedback_ref": 409,
+    "invalid_promotion_step": 409,
+    "promotion_blocked": 409,
     "version_conflict": 409,
     "conflict": 409,
 }

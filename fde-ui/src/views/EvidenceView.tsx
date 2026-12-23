@@ -3,6 +3,7 @@ import {
   invalidateEvidence,
   promoteTaskToEvidence,
   recordEvidence,
+  runEngagementPatrol,
   upsertPacket,
 } from '../api'
 import {
@@ -51,6 +52,28 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
   const [pktBusy, setPktBusy] = useState(false)
   const [pktErr, setPktErr] = useState('')
   const [pktMsg, setPktMsg] = useState('')
+
+  // v0.9 Operate 自动回归巡检
+  const [patrolBusy, setPatrolBusy] = useState(false)
+  const [patrolErr, setPatrolErr] = useState('')
+  const [patrolMsg, setPatrolMsg] = useState('')
+
+  const onRunPatrol = () => {
+    if (patrolBusy) return
+    setPatrolBusy(true)
+    setPatrolErr('')
+    setPatrolMsg('')
+    runEngagementPatrol(detail.engagement.engagement_id)
+      .then((res) => {
+        const pr = res.patrol_run
+        setPatrolMsg(
+          `巡检 ${pr.patrol_id} 完成：${pr.status === 'healthy' ? '健康' : '检出告警'}（通过率 ${(pr.pass_rate * 100).toFixed(1)}%，sha256=${pr.artifact_sha256.slice(0, 12)}）`,
+        )
+        onChanged?.()
+      })
+      .catch((cause: unknown) => setPatrolErr(errorText(cause)))
+      .finally(() => setPatrolBusy(false))
+  }
 
   const onPromoteTask = (taskId: string) => {
     if (promoteBusy) return
@@ -374,6 +397,44 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
             </>
           ) : (
             <p className="note">尚无版本化确定性 EvalRun 记录（可通过 CLI `fde.py eval-run` 或 API 执行）。</p>
+          )}
+        </Panel>
+        <Panel
+          title="OPERATE PATROL"
+          kicker="D-028 / D-037 · AUTO REGRESSION PATROL"
+          action={
+            detail.patrol_summary?.configured ? (
+              <button className="admin-btn" type="button" disabled={patrolBusy} onClick={onRunPatrol}>
+                {patrolBusy ? '巡检中…' : '立即巡检'}
+              </button>
+            ) : undefined
+          }
+        >
+          {patrolErr && <p className="admin-error">巡检失败：{patrolErr}</p>}
+          {patrolMsg && <p className="admin-ok">{patrolMsg}</p>}
+          {detail.patrol_summary && detail.patrol_summary.status === 'corrupt' ? (
+            <p className="admin-error">巡检配置或记录损坏（fail-closed）：{detail.patrol_summary.error || 'corrupt'}</p>
+          ) : detail.patrol_summary && detail.patrol_summary.configured ? (
+            <>
+              <ul className="packet-list">
+                <li><span>套件 / 周期</span><b>{detail.patrol_summary.suite_name} · {detail.patrol_summary.schedule}</b></li>
+                <li><span>巡检状态</span><b>{detail.patrol_summary.alert_active ? '告警中（阻断健康态）' : detail.patrol_summary.status}</b></li>
+                <li><span>累计巡检</span><b>{detail.patrol_summary.run_count} 次</b></li>
+                {detail.patrol_summary.latest_run && (
+                  <>
+                    <li><span>最近通过率</span><b>{(detail.patrol_summary.latest_run.pass_rate * 100).toFixed(1)}%</b></li>
+                    <li><span>产物 SHA-256</span><b><code>{detail.patrol_summary.latest_run.artifact_sha256.slice(0, 12)}</code></b></li>
+                  </>
+                )}
+              </ul>
+              {detail.patrol_summary.latest_run && detail.patrol_summary.latest_run.drift_reasons.length > 0 && (
+                <div className="warning" style={{ marginTop: '0.5rem' }}>
+                  巡检检出漂移/异常：{detail.patrol_summary.latest_run.drift_reasons.join('；')}
+                </div>
+              )}
+            </>
+          ) : (
+            <p className="note">尚未配置自动回归巡检（可通过 CLI `fde.py patrol-config` 或 API 配置）。</p>
           )}
         </Panel>
         <Panel title="HANDOVER TRIAD" kicker="CUSTOMER OWNS IT">
