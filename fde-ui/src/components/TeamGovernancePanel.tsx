@@ -343,7 +343,7 @@ export function TeamGovernancePanel({
         </div>
       </div>
 
-      <AgentRoutingPanel />
+      <AgentRoutingPanel engagementId={engagementId} />
     </div>
   )
 }

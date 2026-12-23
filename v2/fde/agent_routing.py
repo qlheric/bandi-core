@@ -103,6 +103,15 @@ def _agent_lock_path(data_dir: Path) -> Path:
     return Path(data_dir) / "fde" / ".fde.lock"
 
 
+_DEFAULT_EXECUTOR_MAP: dict[str, str] = {
+    "claude-opus": "claude:claude-opus-5-5",
+    "codex-cli": "agent:codex-cli",
+    "antigravity-candidate": "agent:antigravity-candidate",
+    "local-qwen-airgap": "worker:local-qwen-airgap",
+    "local-deepseek-reviewer": "worker:local-deepseek-reviewer",
+}
+
+
 def default_agent_cards() -> list[dict[str, Any]]:
     """契合决策台账 D-022/D-024/MODEL-ROLE 的默认初始员工卡（只读模板，不主动落盘）。"""
     return [
@@ -114,6 +123,7 @@ def default_agent_cards() -> list[dict[str, Any]]:
             "max_data_level": "L1",
             "status": "active",
             "origin": "baseline_seeded",
+            "executor_ref": _DEFAULT_EXECUTOR_MAP["claude-opus"],
             "capabilities": ["discovery_ard", "builder", "ops_handover"],
             "readonly_only": False,
             "cost_tier": "high",
@@ -128,6 +138,7 @@ def default_agent_cards() -> list[dict[str, Any]]:
             "max_data_level": "L1",
             "status": "active",
             "origin": "baseline_seeded",
+            "executor_ref": _DEFAULT_EXECUTOR_MAP["codex-cli"],
             "capabilities": ["discovery_ard", "builder", "independent_reviewer", "ops_handover"],
             "readonly_only": False,
             "cost_tier": "medium",
@@ -142,6 +153,7 @@ def default_agent_cards() -> list[dict[str, Any]]:
             "max_data_level": "L1",
             "status": "candidate",
             "origin": "baseline_seeded",
+            "executor_ref": _DEFAULT_EXECUTOR_MAP["antigravity-candidate"],
             "capabilities": ["discovery_ard", "independent_reviewer"],
             "readonly_only": True,
             "cost_tier": "medium",
@@ -156,6 +168,7 @@ def default_agent_cards() -> list[dict[str, Any]]:
             "max_data_level": "L3",
             "status": "active",
             "origin": "baseline_seeded",
+            "executor_ref": _DEFAULT_EXECUTOR_MAP["local-qwen-airgap"],
             "capabilities": ["discovery_ard", "builder", "ops_handover"],
             "readonly_only": False,
             "cost_tier": "low",
@@ -170,6 +183,7 @@ def default_agent_cards() -> list[dict[str, Any]]:
             "max_data_level": "L3",
             "status": "active",
             "origin": "baseline_seeded",
+            "executor_ref": _DEFAULT_EXECUTOR_MAP["local-deepseek-reviewer"],
             "capabilities": ["independent_reviewer", "ops_handover"],
             "readonly_only": True,
             "cost_tier": "low",
@@ -229,6 +243,11 @@ def _normalize_card(raw: Mapping[str, Any]) -> dict[str, Any]:
         origin = "baseline_seeded"
     else:
         origin = "registered"
+    executor_ref = _clean_str(raw.get("executor_ref") or "", "executor_ref", max_len=120)
+    if not executor_ref:
+        executor_ref = _DEFAULT_EXECUTOR_MAP.get(aid) or (
+            f"worker:local-{aid}" if deployment == "local" else f"agent:{aid}"
+        )
     return {
         "agent_id": aid,
         "display_name": display_name,
@@ -237,6 +256,7 @@ def _normalize_card(raw: Mapping[str, Any]) -> dict[str, Any]:
         "max_data_level": max_level,
         "status": status,
         "origin": origin,
+        "executor_ref": executor_ref,
         "capabilities": caps,
         "readonly_only": readonly_only,
         "cost_tier": cost_tier,
@@ -281,6 +301,7 @@ def register_agent_card(
     capabilities: Sequence[str],
     readonly_only: bool = False,
     cost_tier: str = "medium",
+    executor_ref: str = "",
 ) -> dict[str, Any]:
     """注册新员工卡（按 D-022 强制初始状态为 `candidate`，绝不绕过评测直接入生产）。"""
     card = _normalize_card(
@@ -291,6 +312,7 @@ def register_agent_card(
             "deployment": deployment,
             "max_data_level": max_data_level,
             "status": "candidate",
+            "executor_ref": executor_ref,
             "capabilities": list(capabilities),
             "readonly_only": readonly_only,
             "cost_tier": cost_tier,

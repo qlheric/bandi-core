@@ -953,6 +953,10 @@ class ConsoleApp:
             return "执行前复核：Engagement 不存在或无法读取，按 L3 处理，禁止派云模型"
         effective = policy_mod.effective_data_level(engagement.data_level, job.get("data_level"))
         effective = policy_mod.effective_data_level(effective, (task or {}).get("data_level"))
+        # v0.8：仅当执行器明确属于严格本地隔离通道（worker:local-*）时允许 L2/L3 本地执行；其余云/未知执行器一律拦截
+        from v2.fde import dispatch_bridge as fde_dispatch_mod
+        if fde_dispatch_mod.is_local_executor(job.get("executor")) and str(job.get("selected_deployment") or "") == "local":
+            return ""
         blocker = policy_mod.cloud_dispatch_blocker(
             {"engagement_id": engagement_id, "data_level": effective}
         )
@@ -986,12 +990,25 @@ class ConsoleApp:
             )
 
     def _worker_profiles(self) -> list[str]:
-        """当前可用的 worker profile 名单（**读不到 ⇒ 空列表**）。"""
+        """当前可用的 worker profile 名单（合并注册表 + FDE 本地隔离员工卡 `worker:local-*`）。"""
+        profiles: list[str] = []
         try:
-            return list(registry_mod.list_worker_profiles())
+            profiles.extend(registry_mod.list_worker_profiles())
         except Exception as exc:  # noqa: BLE001 - 读不到就当没名单
             print(f"读 worker profile 名单失败（当作空）：{exc}")
-            return []
+        if profiles:
+            try:
+                from v2.fde import agent_routing as fde_ar_mod
+                listing = fde_ar_mod.list_agent_cards(Path(self.app.data_dir) if hasattr(self, "app") else Path(self.data_dir))
+                for card in listing.get("agents") or []:
+                    ref = str(card.get("executor_ref") or "").strip()
+                    if card.get("deployment") == "local" and ref.startswith("worker:local-"):
+                        prof = ref.split(":", 1)[1].strip()
+                        if prof and prof not in profiles:
+                            profiles.append(prof)
+            except Exception:  # noqa: BLE001 - FDE 目录尚未初始化时不阻断旧列表
+                pass
+        return profiles
 
     def _available_models(self) -> dict[str, list[str]]:
         """当前可用的**分析型执行器模型白名单** ⇒ `{claude: […], kimi: […], ollama: […]}`。
@@ -2866,9 +2883,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
         action = "dispatch.submit"
         write_log = self.app.get_write_log()
+        dispatch_actor = getattr(self, "_console_actor", None)
+        actor_label = getattr(dispatch_actor, "actor_label", "console-token")
         entry_id = write_log.append(
             action,
-            actor="console-token",
+            actor=actor_label,
             target={"job_id": "", "executor": executor or "（默认）"},
             result=_WRITE_LOG_MODULE.RESULT_STARTED,
         )
@@ -2951,12 +2970,59 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._send_coded_error(403, "engagement_mismatch", blocker)
             return
         engagement_id = bound_eid or body_eid
+        if engagement_id and dispatch_actor is not None and not dispatch_actor.allows_engagement(engagement_id):
+            self._finish_write_log(write_log, entry_id, action, started, "error", "engagement_scope_forbidden")
+            self._send_coded_error(403, "engagement_scope_forbidden", f"当前操作员无权向 Engagement {engagement_id} 派单")
+            return
+        raw_fde_role = str(body.get("fde_role") or "").strip()
+        fde_dispatch_plan: dict[str, Any] | None = None
+        if raw_fde_role and engagement_id:
+            # v0.8：将 D-022/D-023/D-024 五岗位能力包路由真正接入 /api/dispatch
+            from v2.fde import dispatch_bridge as fde_dispatch_mod
+            try:
+                fde_dispatch_plan = fde_dispatch_mod.resolve_fde_dispatch(
+                    Path(self.app.data_dir),
+                    engagement_id=engagement_id,
+                    fde_role=raw_fde_role,
+                    task_type=str((bound_task or {}).get("task_type") or body.get("task_type") or ""),
+                    requested_write=bool(body.get("requested_write", False)),
+                    task_data_level=str((bound_task or {}).get("data_level") or body.get("data_level") or ""),
+                    builder_model_family=str(body.get("builder_model_family") or ""),
+                    exclude_families=body.get("exclude_families") if isinstance(body.get("exclude_families"), list) else None,
+                    pinned_agent_id=str(body.get("pinned_agent_id") or ""),
+                    prefer_low_cost=bool(body.get("prefer_low_cost", False)),
+                )
+            except fde_dispatch_mod.DispatchBridgeError as exc:
+                status_map = {
+                    "not_found": 404,
+                    "invalid": 400,
+                    "invalid_role": 400,
+                    "draft_engagement_dispatch_forbidden": 403,
+                    "role_readonly_violation": 403,
+                    "data_level_blocked": 403,
+                    "same_family_review_forbidden": 409,
+                    "pinned_agent_ineligible": 409,
+                    "no_eligible_agent": 409,
+                }
+                self._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+                self._send_coded_error(status_map.get(exc.code, 400), exc.code, str(exc))
+                return
+            if not executor:
+                executor = str(fde_dispatch_plan["executor"])
+
         if engagement_id:
-            blocker = self._engagement_level_blocker(
-                engagement_id,
-                (bound_task or {}).get("data_level"),
-                body.get("data_level"),
-            )
+            if (
+                fde_dispatch_plan is not None
+                and fde_dispatch_plan.get("deployment") == "local"
+                and str(executor).startswith("worker:local-")
+            ):
+                blocker = ""
+            else:
+                blocker = self._engagement_level_blocker(
+                    engagement_id,
+                    (bound_task or {}).get("data_level"),
+                    body.get("data_level"),
+                )
         else:
             if body.get("data_level"):
                 gate_task["data_level"] = str(body.get("data_level") or "")
@@ -2966,6 +3032,16 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._send_coded_error(403, "data_level_blocked", blocker)
             return
 
+        extra_fde_fields: dict[str, Any] = {}
+        if fde_dispatch_plan is not None:
+            extra_fde_fields = {
+                "fde_role": fde_dispatch_plan["fde_role"],
+                "selected_agent_id": fde_dispatch_plan["selected_agent"]["agent_id"],
+                "selected_model_family": fde_dispatch_plan["model_family"],
+                "selected_deployment": fde_dispatch_plan["deployment"],
+                "effective_data_level": fde_dispatch_plan["effective_data_level"],
+                "capability_pack_sha256": fde_dispatch_plan["capability_pack"]["pack_sha256"],
+            }
         try:
             job = runner.submit(
                 prompt,
@@ -2980,6 +3056,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     "trigger_reason": str(body.get("trigger_reason") or "manual")[:32],
                     # TASK-079：job 自身保留 Engagement 绑定（不只依赖可变 task），执行前据此复核密级。
                     **({"engagement_id": engagement_id} if engagement_id else {}),
+                    **extra_fde_fields,
                 },
             )
         except jobs_mod.JobQueueFull as exc:
@@ -3032,6 +3109,21 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 "position": job.get("position"),
                 "queue_limit": jobs_mod.MAX_QUEUE,
                 "audit_id": entry_id,
+                **(
+                    {
+                        "fde_dispatch": {
+                            "fde_role": fde_dispatch_plan["fde_role"],
+                            "selected_agent_id": fde_dispatch_plan["selected_agent"]["agent_id"],
+                            "executor": executor,
+                            "deployment": fde_dispatch_plan["deployment"],
+                            "model_family": fde_dispatch_plan["model_family"],
+                            "effective_data_level": fde_dispatch_plan["effective_data_level"],
+                            "capability_pack_sha256": fde_dispatch_plan["capability_pack"]["pack_sha256"],
+                        }
+                    }
+                    if fde_dispatch_plan is not None
+                    else {}
+                ),
             },
         )
 

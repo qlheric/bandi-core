@@ -41,6 +41,9 @@ import type {
   AgentCardMeta,
   AgentListResponse,
   AgentRouteResult,
+  CapabilityPacksResponse,
+  DispatchPlanResult,
+  EvalSummary,
   FdeAgentRole,
   OperateConfig,
   TeamOperatorCreateInput,
@@ -446,6 +449,48 @@ export async function simulateAgentRoute(input: {
   prefer_low_cost?: boolean
 }): Promise<{ routing: AgentRouteResult }> {
   return postJson('/api/fde/agents/route', input)
+}
+
+export async function listCapabilityPacks(
+  includeKnowledge = false,
+): Promise<CapabilityPacksResponse> {
+  const qs = includeKnowledge ? '?include_knowledge=1' : ''
+  return getJson<CapabilityPacksResponse>(`/api/fde/capability-packs${qs}`)
+}
+
+export async function simulateDispatchPlan(
+  id: string,
+  input: {
+    fde_role: FdeAgentRole
+    task_type?: string
+    requested_write?: boolean
+    builder_model_family?: string
+    pinned_agent_id?: string
+    prefer_low_cost?: boolean
+  },
+): Promise<{ dispatch_plan: DispatchPlanResult }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/dispatch-plan`, input)
+}
+
+export async function listEvalRuns(
+  id: string,
+): Promise<{ engagement_id: string; eval_summary: EvalSummary }> {
+  return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/eval-runs`)
+}
+
+export async function promoteAgentWithEvalRun(
+  id: string,
+  runId: string,
+  input: {
+    agent_id: string
+    reviewed_by: string
+    reason?: string
+  },
+): Promise<{ agent: AgentCardMeta; eval_run_id: string; artifact_sha256: string; pass_rate: number }> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/eval-runs/${encodeURIComponent(runId)}/promote-agent`,
+    input,
+  )
 }
 
 export async function promoteTaskToEvidence(

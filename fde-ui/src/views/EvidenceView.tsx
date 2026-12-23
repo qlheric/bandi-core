@@ -333,6 +333,49 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
             <p className="note">尚无绑定到该 Engagement 的班底任务。</p>
           )}
         </Panel>
+        <Panel title="EVAL RUNS" kicker="D-022 / D-028 · VERSIONED EVAL LEDGER">
+          {detail.eval_summary && detail.eval_summary.status === 'corrupt' ? (
+            <p className="admin-error">评测索引已损坏（fail-closed）：{detail.eval_summary.error || 'corrupt'}</p>
+          ) : detail.eval_summary && detail.eval_summary.latest_run ? (
+            <>
+              <ul className="packet-list">
+                <li><span>运行批次</span><b>{detail.eval_summary.run_count}</b></li>
+                <li><span>最新 Run</span><b>{detail.eval_summary.latest_run.run_id}</b></li>
+                <li>
+                  <span>最新通过率</span>
+                  <b>
+                    {(detail.eval_summary.latest_run.pass_rate * 100).toFixed(1)}%（
+                    {(detail.eval_summary.latest_run.failed_cases ?? 0) === 0 &&
+                    (detail.eval_summary.latest_run.unknown_cases ?? 0) === 0
+                      ? '全量通过'
+                      : '存在未通过项'}
+                    ）
+                  </b>
+                </li>
+                <li><span>SHA-256</span><b><code>{detail.eval_summary.latest_run.artifact_sha256.slice(0, 12)}</code></b></li>
+                <li>
+                  <span>回归监测</span>
+                  <b>{detail.eval_summary.regression_detected ? '检测到回归（阻断晋级）' : '无回归'}</b>
+                </li>
+              </ul>
+              {detail.eval_summary.latest_run.failure_clusters &&
+                detail.eval_summary.latest_run.failure_clusters.length > 0 && (
+                  <div className="admin-table" style={{ marginTop: '0.5rem' }}>
+                    {detail.eval_summary.latest_run.failure_clusters.map((fc, idx) => (
+                      <div className="admin-row" key={`${fc.reason_type}-${fc.target}-${idx}`}>
+                        <div className="admin-row__main">
+                          <b>{fc.reason_type} · {fc.target}</b>
+                          <small>影响 {fc.count} 条用例：{fc.case_ids.join(', ')}</small>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+            </>
+          ) : (
+            <p className="note">尚无版本化确定性 EvalRun 记录（可通过 CLI `fde.py eval-run` 或 API 执行）。</p>
+          )}
+        </Panel>
         <Panel title="HANDOVER TRIAD" kicker="CUSTOMER OWNS IT">
           <ul className="checklist">
             <li>

@@ -28,9 +28,12 @@ if str(REPO_ROOT) not in sys.path:
 from v2.fde import agent_routing as fde_agent_routing  # noqa: E402
 from v2.fde import airgap_ops as fde_airgap  # noqa: E402
 from v2.fde import api as fde_api  # noqa: E402
+from v2.fde import capability_packs as fde_cap_packs  # noqa: E402
 from v2.fde import change_quota_realism as fde_quota_realism  # noqa: E402
 from v2.fde import data_lifecycle as fde_lifecycle_ops  # noqa: E402
 from v2.fde import data_opportunity as fde_data_opp  # noqa: E402
+from v2.fde import dispatch_bridge as fde_dispatch  # noqa: E402
+from v2.fde import eval_evidence as fde_eval_evidence  # noqa: E402
 from v2.fde import handover_bundle as fde_bundle  # noqa: E402
 from v2.fde import pg_readonly_intake as fde_pg_intake  # noqa: E402
 from v2.fde import poc_shadow as fde_poc_shadow  # noqa: E402
@@ -289,6 +292,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ag_reg.add_argument("--capability", action="append", required=True, choices=("fde_lead", "discovery_ard", "builder", "independent_reviewer", "ops_handover"))
     p_ag_reg.add_argument("--readonly-only", action="store_true", default=False)
     p_ag_reg.add_argument("--cost-tier", default="medium", choices=("low", "medium", "high"))
+    p_ag_reg.add_argument("--executor-ref", default="", help="可选底层执行器标识（本地隔离建议 worker:local-*）")
 
     p_ag_tr = sub.add_parser("agent-transition", parents=[common], help="跃迁 AI 员工状态（candidate→verified→active→degraded→retired）")
     p_ag_tr.add_argument("agent_id")
@@ -307,6 +311,39 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ag_rt.add_argument("--builder-family", default="")
     p_ag_rt.add_argument("--pin", default="")
     p_ag_rt.add_argument("--low-cost", action="store_true", default=False)
+
+    p_cp = sub.add_parser("capability-packs", parents=[common], help="列出 D-023 五岗位能力包（可选挂载 SuperBrain 只读指针）")
+    p_cp.add_argument("--include-knowledge", action="store_true", default=False)
+
+    p_dp = sub.add_parser("dispatch-plan", parents=[common], help="按 Engagement 权威密级、Draft 门与能力包生成真派单计划")
+    p_dp.add_argument("engagement")
+    p_dp.add_argument("--role", required=True, choices=("fde_lead", "discovery_ard", "builder", "independent_reviewer", "ops_handover"))
+    p_dp.add_argument("--task-type", default="")
+    p_dp.add_argument("--requested-write", action="store_true", default=False)
+    p_dp.add_argument("--builder-family", default="")
+    p_dp.add_argument("--pin", default="")
+    p_dp.add_argument("--low-cost", action="store_true", default=False)
+
+    p_evr = sub.add_parser("eval-run", parents=[common], help="执行版本化确定性 EvalRun 并产真实 SHA-256 账本（D-022/D-028）")
+    p_evr.add_argument("engagement")
+    p_evr.add_argument("--run-id", required=True)
+    p_evr.add_argument("--suite", required=True)
+    p_evr.add_argument("--suite-version", default="1.0.0")
+    p_evr.add_argument("--cases", required=True, help="评测用例 JSON 文件（数组或含 cases 键的对象）")
+    p_evr.add_argument("--workspace", required=True, help="被评测只读工作区目录")
+    p_evr.add_argument("--baseline", default="")
+    p_evr.add_argument("--target-agent", default="")
+    p_evr.add_argument("--ac", action="append", default=[])
+    p_evr.add_argument("--record-evidence", action="store_true", default=False)
+    p_evr.add_argument("--actor", default="fde@local")
+
+    p_evp = sub.add_parser("eval-promote-agent", parents=[common], help="凭已验真 EvalRun 晋级候选 AI 员工至 verified")
+    p_evp.add_argument("engagement")
+    p_evp.add_argument("run_id")
+    p_evp.add_argument("--agent-id", required=True)
+    p_evp.add_argument("--actor", required=True)
+    p_evp.add_argument("--reviewed-by", required=True)
+    p_evp.add_argument("--reason", default="")
 
     return parser
 
@@ -732,6 +769,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 capabilities=args.capability,
                 readonly_only=bool(args.readonly_only),
                 cost_tier=args.cost_tier,
+                executor_ref=args.executor_ref,
             )
             _emit({"agent": card}, as_json, f"已注册员工卡 {card['agent_id']}（status={card['status']}）")
             return 0
@@ -764,6 +802,71 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit({"routing": res}, as_json, f"路由结果：{res['selected']['agent_id']}（family={res['selected']['model_family']}, mode={res['selection_mode']}）")
             return 0
 
+        if args.cmd == "capability-packs":
+            payload = fde_cap_packs.list_capability_packs(include_knowledge=bool(args.include_knowledge))
+            _emit(payload, as_json, f"D-023 五岗位能力包共 {payload['count']} 个")
+            return 0
+
+        if args.cmd == "dispatch-plan":
+            plan = fde_dispatch.resolve_fde_dispatch(
+                data_dir,
+                engagement_id=args.engagement,
+                fde_role=args.role,
+                task_type=args.task_type,
+                requested_write=bool(args.requested_write),
+                builder_model_family=args.builder_family,
+                pinned_agent_id=args.pin,
+                prefer_low_cost=bool(args.low_cost),
+            )
+            _emit(
+                {"dispatch_plan": plan},
+                as_json,
+                f"真派单计划：{plan['selected_agent']['agent_id']} → {plan['executor']}（level={plan['effective_data_level']}, pack={plan['capability_pack']['pack_sha256']}）",
+            )
+            return 0
+
+        if args.cmd == "eval-run":
+            raw_cases = json.loads(Path(args.cases).read_text(encoding="utf-8"))
+            cases_list = raw_cases.get("cases") if isinstance(raw_cases, dict) else raw_cases
+            res = fde_eval_evidence.execute_eval_run(
+                data_dir,
+                args.engagement,
+                run_id=args.run_id,
+                suite_name=args.suite,
+                suite_version=args.suite_version,
+                workspace=Path(args.workspace),
+                cases=cases_list or [],
+                baseline_run_id=args.baseline,
+                target_agent_id=args.target_agent,
+                ac_ids=args.ac,
+                actor=args.actor,
+                auto_record_evidence=bool(args.record_evidence),
+            )
+            er = res["eval_run"]
+            _emit(
+                res,
+                as_json,
+                f"EvalRun {er['run_id']} 完成：verdict={er['verdict']} pass_rate={er['pass_rate']} sha256={er['artifact_sha256'][:12]}",
+            )
+            return 0
+
+        if args.cmd == "eval-promote-agent":
+            res = fde_eval_evidence.promote_agent_with_eval_run(
+                data_dir,
+                args.engagement,
+                args.run_id,
+                agent_id=args.agent_id,
+                actor=args.actor,
+                reviewed_by=args.reviewed_by,
+                reason=args.reason,
+            )
+            _emit(
+                res,
+                as_json,
+                f"已凭 EvalRun {res['eval_run_id']} 晋级 {res['agent']['agent_id']} → {res['agent']['status']}（pass_rate={res['pass_rate']}）",
+            )
+            return 0
+
     except (
         fde_writer.FdeWriteError,
         fde_manifest.ManifestError,
@@ -778,6 +881,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         fde_quota_realism.QuotaRealismError,
         fde_airgap.AirgapOpsError,
         fde_agent_routing.AgentRoutingError,
+        fde_cap_packs.CapabilityPackError,
+        fde_dispatch.DispatchBridgeError,
+        fde_eval_evidence.EvalEvidenceError,
         KeyError,
         OSError,
         ValueError,

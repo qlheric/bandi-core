@@ -35,6 +35,7 @@ from v2.portal.readiness import client_readiness
 from . import capability_matrix, discovery, handover_drill
 from . import change_quota_realism as fde_quota_realism
 from . import data_opportunity as fde_data_opp
+from . import eval_evidence as fde_eval_evidence
 from . import events as fde_events
 from . import poc_shadow as fde_poc_shadow
 from . import portal_events
@@ -593,4 +594,6 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         # v0.4-b：D-004 10% 变更配额与 D-019 真实度阶梯（L0→L6）
         "change_quota": change_quota,
         "realism_ladder": realism_ladder,
+        # v0.8：版本化 EvalRun 账本与基线回归/失败聚类投影（只读）
+        "eval_summary": fde_eval_evidence.summarize_eval_runs(data_dir, engagement_id),
     }

@@ -107,8 +107,11 @@ def _sha256(path: Path) -> str:
 
 def _safe_path(workspace: Path, relative: str) -> Path:
     base = Path(workspace).resolve()
-    path = (base / relative).resolve()
-    if not str(path).startswith(str(base)):
+    rel_text = str(relative or "").strip()
+    if not rel_text or ":" in rel_text:
+        raise EvalError(f"路径非法：{relative}")
+    path = (base / rel_text).resolve()
+    if not path.is_relative_to(base) or path == base:
         raise EvalError(f"路径越界：{relative}")
     return path
 

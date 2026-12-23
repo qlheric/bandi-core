@@ -9,9 +9,11 @@ from typing import Any, Mapping
 
 from v2.fde import change_quota_realism as fde_quota_mod
 from v2.fde import data_opportunity as fde_data_opp_mod
+from v2.fde import eval_evidence as fde_eval_evidence_mod
 from v2.fde import handover_bundle as fde_bundle_mod
 from v2.fde import poc_shadow as fde_poc_shadow_mod
 from v2.fde import solution_manifest as fde_manifest_mod
+from v2.fde import store as fde_store_mod
 from v2.fde import trace as fde_trace_mod
 from v2.fde import value_operate as fde_value_op_mod
 from v2.fde import writer as fde_writer_mod
@@ -514,4 +516,108 @@ def serve_change_quota_renegotiate(handler: Any, engagement_id: str, body: Mappi
         fn=_do,
         after_fn=lambda pair: {"engagement_id": engagement_id[:120], "baseline_points": pair[0]["baseline_points"]},
         response_fn=lambda pair: {"change_quota": pair[1]},
+    )
+
+
+def serve_eval_runs_list(handler: Any, engagement_id: str) -> None:
+    """`GET /api/fde/engagements/{eid}/eval-runs` —— 列出某项目的版本化 EvalRun 与回归态势（只读）。"""
+    summary = fde_eval_evidence_mod.summarize_eval_runs(Path(handler.app.data_dir), engagement_id)
+    handler._send_json(200, {"engagement_id": engagement_id, "eval_summary": summary})
+
+
+def serve_eval_run_execute(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/eval-runs` —— 执行版本化确定性 EvalRun（工作区严格囚禁在项目目录内）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    data_dir = Path(handler.app.data_dir)
+    try:
+        eng_dir = fde_store_mod.engagement_dir(data_dir, engagement_id).resolve()
+    except ValueError as exc:
+        handler._send_coded_error(400, "invalid", str(exc))
+        return
+    # 安全边界：HTTP 入口绝不接受任意宿主机绝对路径，仅允许项目目录本身或其安全相对子目录
+    raw_subdir = str(data.get("workspace_subdir") or "").strip()
+    if raw_subdir:
+        if ":" in raw_subdir or raw_subdir.startswith(("/", "\\")) or ".." in raw_subdir.replace("\\", "/").split("/"):
+            handler._send_coded_error(400, "invalid_workspace", "workspace_subdir 必须是项目目录内的安全相对路径")
+            return
+        workspace = (eng_dir / raw_subdir).resolve()
+        if not workspace.is_relative_to(eng_dir):
+            handler._send_coded_error(400, "invalid_workspace", "workspace_subdir 路径越界")
+            return
+    else:
+        workspace = eng_dir
+
+    run_logged_write(
+        handler,
+        "fde.eval_run.execute",
+        {"engagement_id": engagement_id[:120], "run_id": str(data.get("run_id") or "")[:64]},
+        domain_errors=(fde_eval_evidence_mod.EvalEvidenceError,),
+        fn=lambda ctx: fde_eval_evidence_mod.execute_eval_run(
+            data_dir,
+            engagement_id,
+            run_id=data.get("run_id", ""),
+            suite_name=data.get("suite_name", ""),
+            suite_version=data.get("suite_version", "1.0.0"),
+            workspace=workspace,
+            cases=data.get("cases") or [],
+            baseline_run_id=data.get("baseline_run_id", ""),
+            target_agent_id=data.get("target_agent_id", ""),
+            ac_ids=data.get("ac_ids") or [],
+            actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+            auto_record_evidence=bool(data.get("auto_record_evidence", False)),
+        ),
+        after_fn=lambda res: {
+            "engagement_id": engagement_id[:120],
+            "run_id": res["eval_run"]["run_id"],
+            "verdict": res["eval_run"]["verdict"],
+            "pass_rate": res["eval_run"]["pass_rate"],
+            "artifact_sha256": res["eval_run"]["artifact_sha256"][:16],
+        },
+        response_fn=lambda res: res,
+        ok_status=201,
+    )
+
+
+def serve_eval_run_promote_agent(
+    handler: Any,
+    engagement_id: str,
+    run_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/eval-runs/{run_id}/promote-agent` —— 凭验真 EvalRun 晋级员工至 verified。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.eval_run.promote_agent"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"engagement_id": engagement_id[:120], "run_id": run_id[:64]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可凭 EvalRun 晋级 AI 员工")
+        return
+    run_logged_write(
+        handler,
+        action,
+        {"engagement_id": engagement_id[:120], "run_id": run_id[:64], "agent_id": str(data.get("agent_id") or "")[:64]},
+        domain_errors=(fde_eval_evidence_mod.EvalEvidenceError,),
+        fn=lambda ctx: fde_eval_evidence_mod.promote_agent_with_eval_run(
+            Path(handler.app.data_dir),
+            engagement_id,
+            run_id,
+            agent_id=data.get("agent_id", ""),
+            actor=ctx.email,
+            reviewed_by=data.get("reviewed_by", ""),
+            reason=data.get("reason", ""),
+        ),
+        after_fn=lambda res: {
+            "engagement_id": engagement_id[:120],
+            "run_id": run_id[:64],
+            "agent_id": res["agent"]["agent_id"],
+            "status": res["agent"]["status"],
+        },
+        response_fn=lambda res: res,
     )

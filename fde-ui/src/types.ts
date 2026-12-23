@@ -269,6 +269,8 @@ export interface EngagementDetail {
   /** v0.4-b：D-004 10% 变更配额与 D-019 真实度阶梯（L0→L6） */
   change_quota?: ChangeQuotaSummary
   realism_ladder?: RealismLadderSummary
+  /** v0.8：版本化确定性 EvalRun 台账摘要（D-022 / D-028） */
+  eval_summary?: EvalSummary
 }
 
 // ---------------------------------------------------------------- TASK-114：FDE 重型管理台 API 类型
@@ -863,6 +865,7 @@ export interface AgentCardMeta {
   capabilities: FdeAgentRole[]
   readonly_only: boolean
   cost_tier: 'low' | 'medium' | 'high'
+  executor_ref?: string
   eval_records: Array<{
     eval_suite_ref: string
     eval_artifact_sha256?: string
@@ -891,6 +894,112 @@ export interface AgentRouteResult {
   eligible_ids: string[]
   excluded: Array<{ agent_id: string; reason: string }>
   forbidden_families: string[]
+}
+
+export interface CapabilityPackKnowledgePointer {
+  id: string
+  title: string
+  category: string
+  path: string
+  hash: string
+  version: string
+}
+
+export interface CapabilityPackMeta {
+  schema_version: string
+  role: FdeAgentRole
+  title: string
+  summary: string
+  human_led: boolean
+  readonly_only: boolean
+  requires_cross_family_review: boolean
+  allowed_tools: string[]
+  forbidden_actions: string[]
+  default_eval_suite: string
+  required_pass_rate: number
+  knowledge_queries: string[]
+  knowledge_categories: string[]
+  pack_sha256: string
+  knowledge_status: 'connected' | 'unavailable' | 'skipped' | string
+  knowledge_pointers: CapabilityPackKnowledgePointer[]
+}
+
+export interface CapabilityPacksResponse {
+  schema_version: string
+  count: number
+  packs: CapabilityPackMeta[]
+}
+
+export interface DispatchPlanResult {
+  engagement_id: string
+  engagement_stage: Stage | string
+  effective_data_level: DataLevel
+  fde_role: FdeAgentRole
+  selection_mode: 'auto' | 'pinned'
+  selected_agent: AgentCardMeta
+  executor: string
+  deployment: 'local' | 'cloud'
+  model_family: string
+  eval_backed: boolean
+  origin: string
+  capability_pack: {
+    role: FdeAgentRole
+    title: string
+    pack_sha256: string
+    readonly_only: boolean
+    requires_cross_family_review: boolean
+    allowed_tools: string[]
+    forbidden_actions: string[]
+  }
+  eligible_ids: string[]
+  excluded: Array<{ agent_id: string; reason: string }>
+  forbidden_families: string[]
+}
+
+export interface EvalFailureCluster {
+  reason_type: string
+  target: string
+  count: number
+  case_ids: string[]
+}
+
+export interface EvalRegressionDiff {
+  baseline_run_id: string
+  baseline_pass_rate: number
+  pass_rate_delta: number
+  newly_failed_cases: string[]
+  newly_passed_cases: string[]
+  regression_detected: boolean
+}
+
+export interface EvalRunIndexEntry {
+  run_id: string
+  engagement_id?: string
+  suite_name: string
+  suite_version?: string
+  target_agent_id?: string
+  verdict: string
+  total_cases?: number
+  passed_cases?: number
+  failed_cases?: number
+  unknown_cases?: number
+  pass_rate: number
+  regression_detected: boolean
+  artifact_relpath?: string
+  artifact_sha256: string
+  actor?: string
+  recorded_at?: string
+  failure_clusters?: EvalFailureCluster[]
+  regression_diff?: EvalRegressionDiff | null
+}
+
+export interface EvalSummary {
+  status: 'none' | 'valid' | 'corrupt'
+  run_count: number
+  latest_run: EvalRunIndexEntry | null
+  regression_detected: boolean
+  runs: EvalRunIndexEntry[]
+  error?: string
 }
 
 export interface TeamOperatorCreateResponse {

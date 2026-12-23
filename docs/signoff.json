@@ -47,6 +47,12 @@
       "scope": "bandi-core/v0.7.0",
       "timestamp": "2026-12-23T09:20:00+08:00",
       "note": "v0.7.0 里程碑封版：基于 Codex 0.179.0(gpt-6.3-astra high) + Claude Code cc10(Opus 5.5 high) 双跨族首轮审查与终轮轻量复审，全量清零 6 项 P0 + 10 项 P1 + 复审残余缺口（RBAC/scope 防提权、fail-closed 身份绑定、只读 SQL 白名单含 SELECT INTO/侧写函数、Windows 盘符/保留名拦截、Agent 防自审+产物 SHA-256、ARD 修订证据过时全路径保留锚点、三段 delivery_gates、事件账统一锁回滚、portal→fde 锁序消 ABBA 死锁、fde_routes 4 模块拆分、v0.7 元素级 Schema）；经 485 专项/回归单测 + 7/7 Chrome E2E + PG16 Docker 反事实冒烟 + 全套制度/需求门禁验证通过；OpenSpec 双活规格已归档同步；l3_acceptance 保持 false 口径。"
+    },
+    {
+      "signer": "老大（2026-12-23 拍板选项 1：推进 v0.8.0 执行闭环里程碑，暂不拿真实客户业务试点）",
+      "scope": "bandi-core/v0.8.0",
+      "timestamp": "2026-12-23T10:05:00+08:00",
+      "note": "v0.8.0 里程碑封版：完成 D-023 五岗位能力包与 SuperBrain 只读指针挂载、D-001/D-003/D-022 路由真派单接线（/api/dispatch 强绑 Draft 阻断 + engagement_scopes 隔离 + L2/L3 仅 worker:local-* 放行 + 跨家族回避 + 只读禁写）、D-022/D-028/D-038 版本化不可变 EvalRun 账本（磁盘字节 SHA-256 验真、失败聚类、基线回归 diff、自动转锚定内部 Evidence、凭实测 EvalRun 晋级 AgentCard）、v0.8 JSON Schema 契约与 fde-ui 面板升级；经 423 单测/红队 + 7/7 真 Chrome E2E + fde-ui 构建 + 全部契约/制度/需求门禁验证通过；OpenSpec 活规格已归档同步；l3_acceptance 与 dba_reviewed 保持 false 诚实口径。"
     }
   ]
 }

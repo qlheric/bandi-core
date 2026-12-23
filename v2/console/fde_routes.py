@@ -46,6 +46,9 @@ from .fde_routes_delivery import (
     serve_data_opportunity_save,
     serve_engagement_activate,
     serve_engagement_create,
+    serve_eval_run_execute,
+    serve_eval_run_promote_agent,
+    serve_eval_runs_list,
     serve_evidence_create,
     serve_evidence_invalidate,
     serve_handover_bundle_export,
@@ -63,6 +66,8 @@ from .fde_routes_governance import (
     serve_agent_route,
     serve_agent_transition,
     serve_agents_list,
+    serve_capability_packs_list,
+    serve_engagement_dispatch_plan,
     serve_legal_hold_update,
     serve_operator_create,
     serve_operator_revoke,
@@ -104,8 +109,14 @@ def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]
     ):
         serve_change_requests_list(handler, urllib.parse.unquote(parts[2]))
         return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "eval-runs":
+        serve_eval_runs_list(handler, urllib.parse.unquote(parts[2]))
+        return True
     if parts == ["fde", "templates"]:
         serve_templates_list(handler, query)
+        return True
+    if parts == ["fde", "capability-packs"]:
+        serve_capability_packs_list(handler, query)
         return True
     if parts == ["fde", "operators"]:
         serve_operators_list(handler)
@@ -244,6 +255,22 @@ def handle_fde_write(
         and parts[5] == "promote"
     ):
         serve_task_promote(
+            handler, urllib.parse.unquote(parts[2]), urllib.parse.unquote(parts[4]), body,
+        )
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "dispatch-plan":
+        serve_engagement_dispatch_plan(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "eval-runs":
+        serve_eval_run_execute(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "eval-runs"
+        and parts[5] == "promote-agent"
+    ):
+        serve_eval_run_promote_agent(
             handler, urllib.parse.unquote(parts[2]), urllib.parse.unquote(parts[4]), body,
         )
         return True

@@ -1538,6 +1538,92 @@
         "test_p1_7_frontend_honesty_and_package_c_routes_convergence",
         "test_reaudit_closures_visibility_anchor_abba_lock_index_review_legacy_canary_and_http_probe"
       ]
+    },
+    {
+      "id": "R-FDE-V08-EXECUTION-ROUTING-EVAL",
+      "text": "FDE v0.8 执行闭环：D-023 五岗位能力包与 SuperBrain 只读挂载、路由真派单接线（Draft 阻断/L2-L3 仅 worker:local-*/跨家族回避/只读禁写/scope 隔离）、版本化确定性 EvalRun 账本（SHA-256 验真/失败聚类/基线回归/自动转内部 Evidence/凭实测 EvalRun 晋级 AgentCard）与 v0.8 JSON Schema 契约",
+      "refs": [
+        {
+          "file": "v2/fde/capability_packs.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/dispatch_bridge.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/eval_evidence.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/agent_routing.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/api.py",
+          "line": 1
+        },
+        {
+          "file": "v2/eval/runner.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_common.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_delivery.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_governance.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde.py",
+          "line": 1
+        },
+        {
+          "file": "openspec/contracts/fde-api-v0.8.schema.json",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/types.ts",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/api.ts",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/TeamGovernancePanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/AgentRoutingPanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/views/EvidenceView.tsx",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_capability_packs_five_roles_readonly_guard_and_superbrain_mount",
+        "test_dispatch_bridge_and_console_post_dispatch_enforcement",
+        "test_eval_run_evidence_regression_tamper_and_agent_promotion",
+        "test_http_eval_runs_workspace_jail_and_rbac_and_runner_path_hardening",
+        "test_cli_v08_capability_packs_dispatch_plan_and_eval_commands",
+        "test_engagement_detail_complies_with_json_schema_and_negative_controls_fail"
+      ]
     }
   ]
 }

@@ -15,7 +15,9 @@ import uuid
 from v2.console import auth as console_auth_mod
 from v2.fde import agent_routing as fde_agent_routing_mod
 from v2.fde import airgap_ops as fde_airgap_mod
+from v2.fde import capability_packs as fde_cap_packs_mod
 from v2.fde import data_lifecycle as fde_lifecycle_ops_mod
+from v2.fde import dispatch_bridge as fde_dispatch_mod
 from v2.fde import secret_provider as fde_secret_mod
 from v2.fde import sso_oidc as fde_sso_mod
 from v2.fde import team_auth as fde_team_auth_mod
@@ -206,7 +208,7 @@ def serve_security_status(handler: Any) -> None:
     else:
         token_source = "local_file"
 
-    schema_path = Path(__file__).resolve().parents[2] / "openspec" / "contracts" / "fde-api-v0.7.schema.json"
+    schema_path = Path(__file__).resolve().parents[2] / "openspec" / "contracts" / "fde-api-v0.8.schema.json"
     schema_present = schema_path.is_file()
     schema_sha12 = ""
     if schema_present:
@@ -222,7 +224,7 @@ def serve_security_status(handler: Any) -> None:
             "secret_provider": fde_secret_mod.provider_health_summary(),
             "token_source": token_source,
             "contract_schema": {
-                "version": "v0.7",
+                "version": "v0.8",
                 "present": schema_present,
                 "sha256_prefix": schema_sha12,
             },
@@ -351,6 +353,7 @@ def serve_agent_register(handler: Any, body: Mapping[str, Any]) -> None:
             capabilities=data.get("capabilities") or [],
             readonly_only=bool(data.get("readonly_only", False)),
             cost_tier=data.get("cost_tier", "medium"),
+            executor_ref=data.get("executor_ref", ""),
         ),
         after_fn=lambda card: {"agent_id": card["agent_id"], "status": card["status"]},
         response_fn=lambda card: {"agent": card},
@@ -414,3 +417,33 @@ def serve_agent_route(handler: Any, body: Mapping[str, Any]) -> None:
         handler._send_coded_error(FDE_WRITE_HTTP_STATUS.get(exc.code, 400), exc.code, str(exc))
         return
     handler._send_json(200, {"routing": res})
+
+
+def serve_capability_packs_list(handler: Any, query: Mapping[str, list[str]]) -> None:
+    """`GET /api/fde/capability-packs` —— 列出 D-023 五岗位能力包（只读，可选挂载 SuperBrain 指针）。"""
+    raw_inc = (query.get("include_knowledge") or [""])[0].strip().lower()
+    include_kb = raw_inc in ("1", "true", "yes", "on")
+    payload = fde_cap_packs_mod.list_capability_packs(include_knowledge=include_kb)
+    handler._send_json(200, payload)
+
+
+def serve_engagement_dispatch_plan(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/dispatch-plan` —— 结合权威密级、Draft 门与能力包生成真派单计划。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    try:
+        plan = fde_dispatch_mod.resolve_fde_dispatch(
+            Path(handler.app.data_dir),
+            engagement_id=engagement_id,
+            fde_role=data.get("fde_role") or data.get("role") or "",
+            task_type=data.get("task_type", ""),
+            requested_write=bool(data.get("requested_write", False)),
+            task_data_level=data.get("task_data_level", ""),
+            builder_model_family=data.get("builder_model_family", ""),
+            exclude_families=data.get("exclude_families"),
+            pinned_agent_id=data.get("pinned_agent_id", ""),
+            prefer_low_cost=bool(data.get("prefer_low_cost", False)),
+        )
+    except fde_dispatch_mod.DispatchBridgeError as exc:
+        handler._send_coded_error(FDE_WRITE_HTTP_STATUS.get(exc.code, 400), exc.code, str(exc))
+        return
+    handler._send_json(200, {"dispatch_plan": plan})
