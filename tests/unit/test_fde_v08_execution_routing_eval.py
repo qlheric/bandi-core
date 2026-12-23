@@ -144,7 +144,7 @@ def test_capability_packs_five_roles_readonly_guard_and_superbrain_mount(tmp_pat
     roles = [p["role"] for p in listing["packs"]]
     assert roles == ["fde_lead", "discovery_ard", "builder", "independent_reviewer", "ops_handover"]
     for pk in listing["packs"]:
-        assert len(pk["pack_sha256"]) == 16
+        assert len(pk["pack_sha256"]) == 64
         assert pk["allowed_tools"] and pk["forbidden_actions"]
 
     # independent_reviewer 严禁写任务

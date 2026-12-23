@@ -295,6 +295,7 @@
           "type": "object",
           "required": ["status", "ready_for_ard", "engagement_id", "highest_data_level", "source_count"],
           "properties": {
+            "engagement_id": { "type": "string", "minLength": 1 },
             "status": { "type": "string", "enum": ["ready", "blocked", "corrupt"] },
             "ready_for_ard": { "type": "boolean" },
             "highest_data_level": { "type": "string", "enum": ["L1", "L2", "L3"] },

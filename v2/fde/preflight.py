@@ -1,4 +1,4 @@
-"""FDE 一键交付与私有化上线预检引擎（v1.0.0-rc · D-038 / D-045 / D-047）。
+"""FDE 一键交付与私有化上线预检引擎（v1.0.0 · D-038 / D-045 / D-047）。
 
 设计边界：
 1. **确定性、只读、fail-closed**：绝不修改任何业务文件、绝不回显明文令牌/密钥；
@@ -36,9 +36,11 @@ from . import (
     template_store,
 )
 
-PREFLIGHT_SCHEMA_VERSION = "1.0.0-rc"
+PREFLIGHT_SCHEMA_VERSION = "1.0.0"
 CONTRACT_VERSION = "v1.0"
 CONTRACT_FILENAME = "fde-api-v1.0.schema.json"
+_KNOWN_SSO_MODES: frozenset[str] = frozenset({"disabled", "oidc_hs256", "trusted_proxy"})
+_KNOWN_SECRET_PROVIDERS: frozenset[str] = frozenset({"env", "file", "vault_kv2"})
 
 
 def _now_iso() -> str:
@@ -66,39 +68,76 @@ def _check_contract_schema(repo_root: Path) -> dict[str, Any]:
     try:
         raw = schema_path.read_bytes()
         parsed = json.loads(raw.decode("utf-8"))
-        if not isinstance(parsed, dict) or "required" not in parsed:
-            raise ValueError("invalid schema object")
+        if not isinstance(parsed, dict):
+            raise ValueError("schema root must be object")
+        req_fields = parsed.get("required")
+        props = parsed.get("properties")
+        if (
+            not isinstance(req_fields, list)
+            or not req_fields
+            or not all(isinstance(k, str) and k.strip() for k in req_fields)
+            or not isinstance(props, dict)
+            or not all(k in props for k in req_fields)
+        ):
+            raise ValueError("schema required/properties structure invalid")
+        schema_id = str(parsed.get("$id") or "")
+        schema_title = str(parsed.get("title") or "")
+        if CONTRACT_VERSION not in schema_id and CONTRACT_VERSION not in schema_title:
+            raise ValueError("schema version mismatch")
+        try:
+            import jsonschema  # type: ignore[import-untyped]
+            jsonschema.Draft202012Validator.check_schema(parsed)
+        except ImportError:
+            pass
         sha12 = hashlib.sha256(raw).hexdigest()[:12]
-    except (OSError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - schema 语法/元校验异常一律 fail-closed
         return _check(
             "contract_schema",
             "fail",
-            f"契约文件解析失败：{type(exc).__name__}",
-            "修复 openspec/contracts 下的 JSON Schema 语法",
+            f"契约文件校验失败：{type(exc).__name__}",
+            "修复 openspec/contracts 下的 JSON Schema 语法与版本声明",
         )
     return _check(
         "contract_schema",
         "pass",
-        f"{CONTRACT_VERSION} 契约就位（sha256={sha12}，required={len(parsed['required'])} 项）",
+        f"{CONTRACT_VERSION} 契约结构验真通过（sha256={sha12}，required={len(req_fields)} 项）",
     )
 
 
 def _check_sso_and_secrets(strict_privatization: bool) -> dict[str, Any]:
-    if os.environ.get(console_auth_mod.TOKEN_ENV, "").strip():
+    token_env = os.environ.get(console_auth_mod.TOKEN_ENV, "").strip()
+    token_file_env = os.environ.get(console_auth_mod.TOKEN_FILE_ENV, "").strip()
+    if token_env:
         token_source = "env"
-    elif os.environ.get(console_auth_mod.TOKEN_FILE_ENV, "").strip():
+    elif token_file_env:
+        # v1.0.0 GA P0-2：真实校验 BANDI_CONSOLE_TOKEN_FILE 存在、可读且非空（绝不回显内容）
+        try:
+            secret_provider.load_secret_from_file(token_file_env)
+        except secret_provider.SecretProviderError as exc:
+            return _check(
+                "sso_and_secrets",
+                "fail",
+                f"BANDI_CONSOLE_TOKEN_FILE 无法加载或为空（{exc.code}）",
+                "检查 BANDI_CONSOLE_TOKEN_FILE 指向的绝对路径文件存在、权限可读且非空",
+            )
         token_source = "secret_file"
     else:
         token_source = "local_file"
 
     sso = sso_oidc.sso_status_summary()
     sec = secret_provider.provider_health_summary()
+    raw_mode = str(sso.get("mode") or "disabled").strip().lower()
+    safe_mode = raw_mode if raw_mode in _KNOWN_SSO_MODES else "custom"
+    raw_prov = str(sec.get("provider") or "env").strip().lower()
+    safe_prov = raw_prov if raw_prov in _KNOWN_SECRET_PROVIDERS else "custom"
+
     issues: list[str] = []
     if token_source == "local_file":
         issues.append("主令牌仍落本机文件（local_file）")
     if not sso.get("configured"):
-        issues.append(f"SSO 未启用或未配齐（mode={sso.get('mode')}）")
-    if sec.get("provider") == "vault_kv2" and not sec.get("vault_configured"):
+        issues.append(f"SSO 未启用或未配齐（mode={safe_mode}）")
+    # Vault KV2 显式启用但配置残缺时，无论常规或严格模式均属配置故障，fail-closed
+    if raw_prov == "vault_kv2" and not sec.get("vault_configured"):
         return _check(
             "sso_and_secrets",
             "fail",
@@ -116,7 +155,7 @@ def _check_sso_and_secrets(strict_privatization: bool) -> dict[str, Any]:
     return _check(
         "sso_and_secrets",
         "pass",
-        f"token_source={token_source}，sso={sso.get('mode')}，secret_provider={sec.get('provider')}",
+        f"token_source={token_source}，sso={safe_mode}，secret_provider={safe_prov}",
     )
 
 
@@ -127,7 +166,7 @@ def _check_agent_routing(data_dir: Path) -> dict[str, Any]:
             "agent_routing_integrity",
             "fail",
             "AI 员工卡注册表损坏（fail-closed）",
-            "排查 var/fde/agents.json 或从备份恢复",
+            "排查 var/fde/agent-cards.json 或从备份恢复",
         )
     agents = list(listing.get("agents") or [])
     bad_local: list[str] = []
@@ -170,11 +209,13 @@ def _check_agent_routing(data_dir: Path) -> dict[str, Any]:
 def _check_capability_packs() -> dict[str, Any]:
     listing = capability_packs.list_capability_packs(include_knowledge=False)
     packs = list(listing.get("packs") or [])
-    if len(packs) != 5:
+    expected_roles = set(agent_routing.FDE_ROLES)
+    actual_roles = {str(p.get("role") or "") for p in packs}
+    if len(packs) != len(expected_roles) or actual_roles != expected_roles:
         return _check(
             "capability_packs",
             "fail",
-            f"D-023 岗位能力包数量异常：{len(packs)} != 5",
+            f"D-023 岗位能力包集合异常（缺失：{sorted(expected_roles - actual_roles)}）",
             "核查 v2/fde/capability_packs.py 固定五岗位定义",
         )
     rev = next((p for p in packs if p.get("role") == "independent_reviewer"), None)
@@ -188,7 +229,7 @@ def _check_capability_packs() -> dict[str, Any]:
     return _check(
         "capability_packs",
         "pass",
-        "D-023 五岗位能力包完整，independent_reviewer 强制只读与跨家族回避",
+        "D-023 五岗位能力包集合完整，independent_reviewer 强制只读与跨家族回避",
     )
 
 
@@ -201,6 +242,13 @@ def _check_template_catalog(data_dir: Path) -> dict[str, Any]:
             "fail",
             f"Template Catalog 存在损坏文件：{exc.code}",
             "排查 var/fde/template-catalog 损坏条目并从不可变备份恢复",
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _check(
+            "template_catalog_integrity",
+            "fail",
+            f"Template Catalog 检查异常（{type(exc).__name__}）",
+            "排查 var/fde/template-catalog 目录权限与完整性",
         )
     eligible_cnt = sum(1 for item in items if item.get("eligible"))
     return _check(
@@ -260,26 +308,60 @@ def _check_deploy_artifacts(repo_root: Path) -> dict[str, Any]:
         "deploy/docker-compose.yml",
         "docs/fde-privatization-operations-handbook.md",
     )
-    missing = [rel for rel in required_paths if not (Path(repo_root) / rel).is_file()]
-    if missing:
+    missing: list[str] = []
+    empty_files: list[str] = []
+    for rel in required_paths:
+        p = Path(repo_root) / rel
+        if not p.is_file():
+            missing.append(rel)
+        else:
+            try:
+                if p.stat().st_size <= 0:
+                    empty_files.append(rel)
+            except OSError:
+                missing.append(rel)
+    if missing or empty_files:
+        parts = []
+        if missing:
+            parts.append(f"缺失：{', '.join(missing)}")
+        if empty_files:
+            parts.append(f"空文件：{', '.join(empty_files)}")
         return _check(
             "deploy_artifacts",
             "fail",
-            f"缺少部署或运维交付件：{', '.join(missing)}",
-            "补齐 Dockerfile、docker-compose.yml 与私有化运维总册",
+            "部署或运维交付件不完整（" + "；".join(parts) + "）",
+            "补齐非空 Dockerfile、docker-compose.yml 与私有化运维总册",
         )
     return _check(
         "deploy_artifacts",
         "pass",
-        "私有化容器编排件（Dockerfile / docker-compose.yml）与运维总册齐全",
+        "私有化容器编排件（Dockerfile / docker-compose.yml）与运维总册齐全且非空",
     )
 
 
-def _check_single_engagement(data_dir: Path, engagement_id: str) -> dict[str, Any]:
+def _check_single_engagement(
+    data_dir: Path,
+    engagement_id: str,
+    *,
+    strict_privatization: bool = False,
+    allowed_engagements: Sequence[str] | None = None,
+) -> dict[str, Any]:
     try:
         eid = store.validate_safe_id(engagement_id, "engagement_id")
     except ValueError as exc:
         return _check("engagement_release_readiness", "fail", f"engagement_id 非法：{exc}")
+
+    # v1.0.0 GA P0-3：在内核层直接校验 allowed_engagements（防直接调用时越权探测项目信息）
+    if allowed_engagements is not None:
+        allowed_set = {str(x).strip() for x in allowed_engagements if str(x).strip()}
+        if eid not in allowed_set:
+            return _check(
+                "engagement_release_readiness",
+                "fail",
+                f"当前授权范围无权预检 Engagement {eid}",
+                "请使用具备该项目授权的操作员凭据重试",
+            )
+
     try:
         detail = fde_api.engagement_detail(Path(data_dir), eid)
     except Exception as exc:  # noqa: BLE001
@@ -290,13 +372,15 @@ def _check_single_engagement(data_dir: Path, engagement_id: str) -> dict[str, An
             "确认项目 ID 正确并核查磁盘数据完整性",
         )
 
-    # 校验事件哈希链完整性（有 events.jsonl 时必须完整验真）
+    # v1.0.0 GA P0-1：事件哈希链诚实核验——缺失时绝不报告“事件哈希链完好”
     ev_path = fde_events.event_log_path(Path(data_dir), eid)
+    events_verified = False
     if ev_path.is_file():
         try:
             loaded = fde_events.load_events(Path(data_dir), eid)
             if not fde_events.verify_events(loaded, engagement_id=eid):
                 raise ValueError("hash chain mismatch")
+            events_verified = True
         except Exception:  # noqa: BLE001
             return _check(
                 "engagement_release_readiness",
@@ -304,12 +388,26 @@ def _check_single_engagement(data_dir: Path, engagement_id: str) -> dict[str, An
                 f"Engagement {eid} 的 events.jsonl 哈希链校验失败（可能被篡改或截断）",
                 "立即停用并从一致性备份恢复",
             )
+    elif strict_privatization:
+        return _check(
+            "engagement_release_readiness",
+            "fail",
+            f"Engagement {eid} 缺少 events.jsonl 事件哈希链（严格私有化模式禁止跳过验链）",
+            "先完成带事件账的交付闭环或排查数据目录是否遗漏 events.jsonl",
+        )
 
-    dg = detail.get("delivery_gates") or {}
-    eval_sum = detail.get("eval_summary") or {}
-    patrol_sum = detail.get("patrol_summary") or {}
+    dg = detail.get("delivery_gates")
+    eval_sum = detail.get("eval_summary")
+    patrol_sum = detail.get("patrol_summary")
     ladder = detail.get("realism_ladder") or {}
 
+    if not isinstance(dg, dict) or not isinstance(eval_sum, dict) or not isinstance(patrol_sum, dict):
+        return _check(
+            "engagement_release_readiness",
+            "fail",
+            f"Engagement {eid} 缺少关键交付门禁/评测/巡检摘要字段",
+            "核查项目结构完整性并重跑校验",
+        )
     if eval_sum.get("status") == "corrupt" or eval_sum.get("regression_detected"):
         return _check(
             "engagement_release_readiness",
@@ -332,19 +430,38 @@ def _check_single_engagement(data_dir: Path, engagement_id: str) -> dict[str, An
             f"Engagement {eid} 未达到 release_ready（阻塞项：{', '.join(blockers)}；l3_acceptance={ladder.get('l3_acceptance')}）",
             "按 release_blockers 逐项补齐 ARD/证据/客户双签/ShadowRun/交接演练",
         )
+    if not events_verified:
+        return _check(
+            "engagement_release_readiness",
+            "warn",
+            f"Engagement {eid} 已满足 release_ready，但未建立 events.jsonl 事件哈希链（尚未验链；l3_acceptance={ladder.get('l3_acceptance')}）",
+            "客户私有化上线前请确保存在可验真的 events.jsonl 事件哈希链",
+        )
     if not dg.get("operate_ready"):
         op_blockers = list(dg.get("operate_blockers") or [])
         return _check(
             "engagement_release_readiness",
             "warn",
-            f"Engagement {eid} 已满足 release_ready，但 operate_ready 尚缺：{', '.join(op_blockers)}（l3_acceptance={ladder.get('l3_acceptance')}）",
+            f"Engagement {eid} 已满足 release_ready 且事件哈希链完好，但 operate_ready 尚缺：{', '.join(op_blockers)}（l3_acceptance={ladder.get('l3_acceptance')}）",
             "补齐七维记分卡与 Operate 监控/回归/漂移/回滚配置",
         )
     return _check(
         "engagement_release_readiness",
         "pass",
-        f"Engagement {eid} 已同时满足 release_ready 与 operate_ready，事件哈希链完好（l3_acceptance={ladder.get('l3_acceptance')}）",
+        f"Engagement {eid} 已同时满足 release_ready 与 operate_ready，事件哈希链验真完好（l3_acceptance={ladder.get('l3_acceptance')}）",
     )
+
+
+def _safe_run_check(name: str, fn: Any) -> dict[str, Any]:
+    try:
+        return fn()
+    except Exception as exc:  # noqa: BLE001 - 单项预检异常 fail-closed 记为 fail，绝不拖垮整份报告
+        return _check(
+            name,
+            "fail",
+            f"预检项执行异常（{type(exc).__name__}）",
+            "排查对应子系统目录权限、配置与数据完整性",
+        )
 
 
 def run_preflight(
@@ -355,21 +472,41 @@ def run_preflight(
     strict_privatization: bool = False,
     allowed_engagements: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """执行全仓/私有化上线一键预检，返回确定性机器可读报告（ready=True 仅当 0 fail）。"""
+    """执行全仓/私有化上线一键预检，返回机器可读报告（除 checked_at 外其余判定确定性；ready=True 仅当 0 fail）。"""
     checks: list[dict[str, Any]] = [
-        _check_contract_schema(Path(repo_root)),
-        _check_sso_and_secrets(bool(strict_privatization)),
-        _check_agent_routing(Path(data_dir)),
-        _check_capability_packs(),
-        _check_template_catalog(Path(data_dir)),
-        _check_deploy_artifacts(Path(repo_root)),
+        _safe_run_check("contract_schema", lambda: _check_contract_schema(Path(repo_root))),
+        _safe_run_check("sso_and_secrets", lambda: _check_sso_and_secrets(bool(strict_privatization))),
+        _safe_run_check("agent_routing_integrity", lambda: _check_agent_routing(Path(data_dir))),
+        _safe_run_check("capability_packs", _check_capability_packs),
+        _safe_run_check("template_catalog_integrity", lambda: _check_template_catalog(Path(data_dir))),
+        _safe_run_check("deploy_artifacts", lambda: _check_deploy_artifacts(Path(repo_root))),
     ]
-    pf_check, pf_summary = _check_portfolio(Path(data_dir), allowed_engagements)
+    l3_count = 0
+    try:
+        pf_check, pf_summary = _check_portfolio(Path(data_dir), allowed_engagements)
+        l3_count = int(pf_summary.get("l3_real_acceptance_count") or 0)
+    except Exception as exc:  # noqa: BLE001
+        pf_check = _check(
+            "portfolio_integrity",
+            "fail",
+            f"多项目经营汇总执行异常（{type(exc).__name__}）",
+            "排查 var/fde/engagements 目录完整性",
+        )
     checks.append(pf_check)
 
     clean_eid = str(engagement_id or "").strip()
     if clean_eid:
-        checks.append(_check_single_engagement(Path(data_dir), clean_eid))
+        checks.append(
+            _safe_run_check(
+                "engagement_release_readiness",
+                lambda: _check_single_engagement(
+                    Path(data_dir),
+                    clean_eid,
+                    strict_privatization=bool(strict_privatization),
+                    allowed_engagements=allowed_engagements,
+                ),
+            )
+        )
 
     pass_count = sum(1 for c in checks if c["status"] == "pass")
     warn_count = sum(1 for c in checks if c["status"] == "warn")
@@ -388,7 +525,7 @@ def run_preflight(
             "warn": warn_count,
             "fail": fail_count,
         },
-        "l3_real_acceptance_count": pf_summary["l3_real_acceptance_count"],
+        "l3_real_acceptance_count": l3_count,
         "checks": checks,
     }
 

@@ -61,17 +61,43 @@ class EvalCase:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "EvalCase":
+        if not isinstance(data, Mapping):
+            raise EvalError("eval case 必须是对象")
+        raw_assertions = data.get("assertions")
+        if not isinstance(raw_assertions, (list, tuple)):
+            raise EvalError("assertions 必须是对象列表")
+        parsed_assertions: list[Assertion] = []
+        for idx, item in enumerate(raw_assertions):
+            if not isinstance(item, Mapping):
+                raise EvalError(f"assertions[{idx}] 必须是对象")
+            parsed_assertions.append(
+                Assertion(
+                    type=str(item.get("type") or ""),
+                    path=str(item.get("path") or ""),
+                    contains=str(item.get("contains") or ""),
+                    sha256=str(item.get("sha256") or ""),
+                )
+            )
+        raw_artifacts = data.get("artifacts")
+        if raw_artifacts is None:
+            artifacts: dict[str, str] = {}
+        elif isinstance(raw_artifacts, Mapping):
+            artifacts = {str(k): str(v) for k, v in raw_artifacts.items()}
+        else:
+            raise EvalError("artifacts 必须是键值对象")
+        raw_seed = data.get("seed", 0)
+        if isinstance(raw_seed, bool):
+            raise EvalError("seed 不能是布尔值")
+        try:
+            seed = int(raw_seed or 0)
+        except (TypeError, ValueError) as exc:
+            raise EvalError("seed 必须是整数") from exc
         case = cls(
             case_id=str(data.get("case_id") or ""),
             task_id=str(data.get("task_id") or ""),
-            assertions=tuple(Assertion(
-                type=str(item.get("type") or ""),
-                path=str(item.get("path") or ""),
-                contains=str(item.get("contains") or ""),
-                sha256=str(item.get("sha256") or ""),
-            ) for item in (data.get("assertions") or [])),
-            artifacts={str(k): str(v) for k, v in dict(data.get("artifacts") or {}).items()},
-            seed=int(data.get("seed") or 0),
+            assertions=tuple(parsed_assertions),
+            artifacts=artifacts,
+            seed=seed,
         )
         case.validate()
         return case

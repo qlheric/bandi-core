@@ -1757,6 +1757,80 @@
         "test_http_preflight_rbac_scope_and_cli_exit_codes",
         "test_engagement_detail_complies_with_json_schema_and_negative_controls_fail"
       ]
+    },
+    {
+      "id": "R-FDE-V10-GA-AUDIT-CLOSURES",
+      "text": "FDE v1.0.0 GA 终审双跨族（Codex 6.3-astra + Claude Opus 5.5）清零加固：派单执行器冲突 409/只读白名单/跨家族必选/执行前复核 active 卡、EvalRun 非 PASS 与未绑定拒晋级/截断回归/篡改基线 fail-closed/原子索引、Portfolio 与 Patrol 空范围 fail-closed/账本严校验/先落账后通知/异常可观测、Template 严格 SemVer/CAS 防分叉/白名单脱敏/防重复刷数/两阶段独立复核、Preflight 缺失事件链禁假绿/secret_file 实测可读/单项目 scope 强校验与 v1.0 Schema 对齐",
+      "refs": [
+        {
+          "file": "v2/fde/fs_lock.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/capability_packs.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/agent_routing.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/dispatch_bridge.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 945
+        },
+        {
+          "file": "v2/eval/runner.py",
+          "line": 62
+        },
+        {
+          "file": "v2/fde/eval_evidence.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/operate_patrol.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/portfolio.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/template_lifecycle.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_common.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_operations.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/preflight.py",
+          "line": 1
+        },
+        {
+          "file": "openspec/contracts/fde-api-v1.0.schema.json",
+          "line": 1
+        },
+        {
+          "file": "docs/fde-privatization-operations-handbook.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_dispatch_executor_conflict_readonly_allowlist_and_execution_gate_reverify",
+        "test_capability_pack_mount_blocks_foreign_category_and_bad_entry_ids",
+        "test_eval_run_promotion_bounds_truncated_suite_and_tampered_baseline",
+        "test_operate_patrol_and_portfolio_empty_scope_corrupt_ledger_and_notify_resilience",
+        "test_template_lifecycle_semver_cas_pii_dedupe_and_two_party_review",
+        "test_preflight_secret_file_missing_events_scope_and_schema_validation"
+      ]
     }
   ]
 }

@@ -14,9 +14,29 @@ from v2.fde import template_lifecycle as fde_tpl_life_mod
 from .fde_routes_common import (
     _WRITE_LOG_MODULE,
     _actor_context,
+    _check_engagement_scope,
     _effective_email,
     run_logged_write,
 )
+
+
+def _parse_optional_bool(raw: Any) -> bool | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return None
+
+
+def _is_safe_segment(eid: str) -> bool:
+    text = str(eid or "").strip()
+    return bool(text) and len(text) <= 128 and not any(bad in text for bad in ("/", "\\", "..", ":"))
 
 
 def handle_operations_get(
@@ -32,13 +52,17 @@ def handle_operations_get(
         serve_system_preflight(handler, query or {})
         return True
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "patrol":
-        serve_patrol_summary(handler, urllib.parse.unquote(parts[2]))
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        serve_patrol_summary(handler, eid)
         return True
     return False
 
 
 def handle_operations_write(handler: Any, parts: list[str], body: Mapping[str, Any]) -> bool:
-    """分派 v0.9 POST 写路由（批量巡检、单项目巡检配置/运行、模板生命周期演进）。"""
+    """分派 v0.9/v1.0 POST 写路由（批量巡检、单项目巡检配置/运行、模板生命周期演进与两阶段复核）。"""
     if parts == ["fde", "portfolio", "patrol"]:
         serve_portfolio_patrol(handler, body)
         return True
@@ -47,20 +71,31 @@ def handle_operations_write(handler: Any, parts: list[str], body: Mapping[str, A
         and parts[:2] == ["fde", "engagements"]
         and parts[3:] == ["patrol", "config"]
     ):
-        serve_patrol_config_save(handler, urllib.parse.unquote(parts[2]), body)
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        serve_patrol_config_save(handler, eid, body)
         return True
     if (
         len(parts) == 5
         and parts[:2] == ["fde", "engagements"]
         and parts[3:] == ["patrol", "run"]
     ):
-        serve_patrol_run(handler, urllib.parse.unquote(parts[2]), body)
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        serve_patrol_run(handler, eid, body)
         return True
     if parts == ["fde", "catalog-lifecycle", "reuse"]:
         serve_catalog_reuse_record(handler, body)
         return True
     if parts == ["fde", "catalog-lifecycle", "feedback"]:
         serve_catalog_feedback_record(handler, body)
+        return True
+    if parts == ["fde", "catalog-lifecycle", "review"]:
+        serve_catalog_review_record(handler, body)
         return True
     if parts == ["fde", "catalog-lifecycle", "promote"]:
         serve_catalog_promote(handler, body)
@@ -127,8 +162,7 @@ def serve_portfolio_patrol(handler: Any, body: Mapping[str, Any]) -> None:
         )
         handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可触发全组合批量回归巡检")
         return
-    notify_raw = data.get("notify")
-    notify_opt = bool(notify_raw) if isinstance(notify_raw, bool) else None
+    notify_opt = _parse_optional_bool(data.get("notify"))
     scopes = list(actor_ctx.engagement_scopes) if actor_ctx.engagement_scopes else None
     run_logged_write(
         handler,
@@ -151,7 +185,9 @@ def serve_portfolio_patrol(handler: Any, body: Mapping[str, Any]) -> None:
 
 
 def serve_patrol_summary(handler: Any, engagement_id: str) -> None:
-    """`GET /api/fde/engagements/{eid}/patrol` —— 查看单项目回归巡检态势（只读）。"""
+    """`GET /api/fde/engagements/{eid}/patrol` —— 查看单项目回归巡检态势（只读，纵深复核 scope）。"""
+    if not _check_engagement_scope(handler, engagement_id):
+        return
     summary = fde_patrol_mod.summarize_patrol(Path(handler.app.data_dir), engagement_id)
     handler._send_json(200, {"engagement_id": engagement_id, "patrol_summary": summary})
 
@@ -161,8 +197,12 @@ def serve_patrol_config_save(
     engagement_id: str,
     body: Mapping[str, Any],
 ) -> None:
-    """`POST /api/fde/engagements/{eid}/patrol/config` —— 保存自动回归巡检配置（工作区囚禁在项目目录内）。"""
+    """`POST /api/fde/engagements/{eid}/patrol/config` —— 保存自动回归巡检配置（纵深复核 scope）。"""
+    if not _check_engagement_scope(handler, engagement_id):
+        return
     data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    enabled_opt = _parse_optional_bool(data.get("enabled"))
+    notify_opt = _parse_optional_bool(data.get("notify_on_alert"))
     run_logged_write(
         handler,
         "fde.patrol.config",
@@ -176,8 +216,8 @@ def serve_patrol_config_save(
             workspace_subdir=data.get("workspace_subdir", ""),
             schedule=data.get("schedule", "daily"),
             min_pass_rate=data.get("min_pass_rate", 1.0),
-            enabled=bool(data.get("enabled", True)),
-            notify_on_alert=bool(data.get("notify_on_alert", True)),
+            enabled=True if enabled_opt is None else enabled_opt,
+            notify_on_alert=True if notify_opt is None else notify_opt,
             owner=data.get("owner", "") or _effective_email(ctx, "", fallback="fde@local"),
             updated_by=_effective_email(ctx, data.get("updated_by", ""), fallback="fde@local"),
         ),
@@ -196,10 +236,11 @@ def serve_patrol_run(
     engagement_id: str,
     body: Mapping[str, Any],
 ) -> None:
-    """`POST /api/fde/engagements/{eid}/patrol/run` —— 执行单项目确定性回归巡检。"""
+    """`POST /api/fde/engagements/{eid}/patrol/run` —— 执行单项目确定性回归巡检（纵深复核 scope）。"""
+    if not _check_engagement_scope(handler, engagement_id):
+        return
     data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
-    notify_raw = data.get("notify")
-    notify_opt = bool(notify_raw) if isinstance(notify_raw, bool) else None
+    notify_opt = _parse_optional_bool(data.get("notify"))
     run_logged_write(
         handler,
         "fde.patrol.run",
@@ -228,7 +269,10 @@ def serve_catalog_reuse_record(handler: Any, body: Mapping[str, Any]) -> None:
     data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
     actor_ctx = _actor_context(handler, require_write=True)
     target_eid = str(data.get("engagement_id") or "").strip()
-    if target_eid and not actor_ctx.allows_engagement(target_eid):
+    if not target_eid:
+        handler._send_coded_error(400, "invalid", "engagement_id 不能为空")
+        return
+    if not actor_ctx.allows_engagement(target_eid):
         handler._send_coded_error(
             403,
             "engagement_scope_forbidden",
@@ -238,7 +282,11 @@ def serve_catalog_reuse_record(handler: Any, body: Mapping[str, Any]) -> None:
     run_logged_write(
         handler,
         "fde.catalog_lifecycle.reuse",
-        {"template_id": str(data.get("template_id") or "")[:120], "new_version": str(data.get("new_version") or "")[:40]},
+        {
+            "template_id": str(data.get("template_id") or "")[:120],
+            "new_version": str(data.get("new_version") or "")[:40],
+            "engagement_id": target_eid[:120],
+        },
         domain_errors=(fde_tpl_life_mod.TemplateLifecycleError,),
         fn=lambda ctx: fde_tpl_life_mod.record_reuse_evidence(
             Path(handler.app.data_dir),
@@ -265,19 +313,34 @@ def serve_catalog_reuse_record(handler: Any, body: Mapping[str, Any]) -> None:
 def serve_catalog_feedback_record(handler: Any, body: Mapping[str, Any]) -> None:
     """`POST /api/fde/catalog-lifecycle/feedback` —— 为模板派生新不可变版本并追加产品回流引用（不改 level）。"""
     data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=True)
+    target_eid = str(data.get("engagement_id") or "").strip()
+    if target_eid and not actor_ctx.allows_engagement(target_eid):
+        handler._send_coded_error(
+            403,
+            "engagement_scope_forbidden",
+            f"当前操作员无权关联 Engagement {target_eid} 登记模板回流",
+        )
+        return
+    target_meta: dict[str, Any] = {
+        "template_id": str(data.get("template_id") or "")[:120],
+        "new_version": str(data.get("new_version") or "")[:40],
+    }
+    if target_eid:
+        target_meta["engagement_id"] = target_eid[:120]
     run_logged_write(
         handler,
         "fde.catalog_lifecycle.feedback",
-        {"template_id": str(data.get("template_id") or "")[:120], "new_version": str(data.get("new_version") or "")[:40]},
+        target_meta,
         domain_errors=(fde_tpl_life_mod.TemplateLifecycleError,),
         fn=lambda _ctx: fde_tpl_life_mod.record_product_feedback(
             Path(handler.app.data_dir),
             template_id=data.get("template_id", ""),
             base_version=data.get("base_version", ""),
             new_version=data.get("new_version", ""),
-            knowledge_refs=data.get("knowledge_refs") or [],
-            component_refs=data.get("component_refs") or [],
-            lesson_refs=data.get("lesson_refs") or [],
+            knowledge_refs=data.get("knowledge_refs") if "knowledge_refs" in data else [],
+            component_refs=data.get("component_refs") if "component_refs" in data else [],
+            lesson_refs=data.get("lesson_refs") if "lesson_refs" in data else [],
         ),
         after_fn=lambda res: {
             "template_id": res["saved"]["template_id"],
@@ -285,6 +348,51 @@ def serve_catalog_feedback_record(handler: Any, body: Mapping[str, Any]) -> None
             "feedback_ref_count": res["report"]["feedback_ref_count"],
         },
         response_fn=lambda res: res,
+        ok_status=201,
+    )
+
+
+def serve_catalog_review_record(handler: Any, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/catalog-lifecycle/review` —— 独立复核人凭自身已鉴权身份签认模板升格凭证（D-049 两阶段）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.catalog_lifecycle.review"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"template_id": str(data.get("template_id") or "")[:120]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可签认模板升格独立复核凭证")
+        return
+    run_logged_write(
+        handler,
+        action,
+        {
+            "template_id": str(data.get("template_id") or "")[:120],
+            "base_version": str(data.get("base_version") or "")[:40],
+            "target_level": str(data.get("target_level") or "")[:40],
+        },
+        domain_errors=(fde_tpl_life_mod.TemplateLifecycleError,),
+        fn=lambda ctx: fde_tpl_life_mod.record_promotion_review(
+            Path(handler.app.data_dir),
+            template_id=data.get("template_id", ""),
+            base_version=data.get("base_version", ""),
+            target_level=data.get("target_level", ""),
+            reviewer=_effective_email(ctx, data.get("reviewer", ""), fallback=ctx.email),
+            decision=data.get("decision", "approved"),
+            note=data.get("note", ""),
+        ),
+        after_fn=lambda res: {
+            "template_id": res["template_id"],
+            "base_version": res["base_version"],
+            "target_level": res["target_level"],
+            "decision": res["decision"],
+        },
+        response_fn=lambda res: {"review": res},
         ok_status=201,
     )
 
@@ -305,6 +413,7 @@ def serve_catalog_promote(handler: Any, body: Mapping[str, Any]) -> None:
         )
         handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可审批升格模板等级")
         return
+    require_verified = bool(_parse_optional_bool(data.get("require_verified_review")))
     run_logged_write(
         handler,
         action,
@@ -319,6 +428,7 @@ def serve_catalog_promote(handler: Any, body: Mapping[str, Any]) -> None:
             actor=ctx.email,
             reviewed_by=data.get("reviewed_by", ""),
             reason=data.get("reason", ""),
+            require_verified_review=require_verified,
         ),
         after_fn=lambda res: {
             "template_id": res["saved"]["template_id"],

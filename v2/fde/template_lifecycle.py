@@ -17,19 +17,29 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import re
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
 from . import template_catalog, template_store
+from .fs_lock import atomic_write_json
 
-_SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
-_PHONE_LIKE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+# v1.0.0 GA：严格 SemVer（禁止前导零与超大整数）
+_SEMVER_RE = re.compile(r"^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$")
+# 匿名客户代号严格白名单（NFKC + 小写后匹配，禁止邮箱、空白、长数字串）
+_CUSTOMER_REF_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,40}$")
+_EMAIL_LIKE_RE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+_PHONE_LIKE_RE = re.compile(r"(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?!\d)")
+_CN_ID_RE = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
 _NEXT_LEVEL: dict[str, str] = {
     "pattern": "accelerator",
     "accelerator": "certified_solution",
 }
+_KNOWN_LEVELS: frozenset[str] = frozenset({"pattern", "accelerator", "certified_solution"})
 
 
 class TemplateLifecycleError(ValueError):
@@ -59,36 +69,101 @@ def _clean_str(value: Any, label: str, *, required: bool = False, max_len: int =
 
 
 def _parse_semver(ver: str, label: str) -> tuple[int, int, int]:
-    m = _SEMVER_RE.match(ver)
+    clean = str(ver or "").strip()
+    m = _SEMVER_RE.match(clean)
     if not m:
-        raise TemplateLifecycleError("invalid", f"{label} 必须是标准 SemVer（如 0.2.0）")
+        raise TemplateLifecycleError("invalid", f"{label} 必须是严格 SemVer（无前导零，如 0.2.0）")
     return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
-def _require_next_version(base_version: str, new_version: str) -> str:
-    clean_new = _clean_str(new_version, "new_version", required=True, max_len=40)
-    new_tuple = _parse_semver(clean_new, "new_version")
-    base_match = _SEMVER_RE.match(base_version.strip())
-    if base_match:
-        base_tuple = (int(base_match.group(1)), int(base_match.group(2)), int(base_match.group(3)))
-        if new_tuple <= base_tuple:
-            raise TemplateLifecycleError(
-                "version_not_incremented",
-                f"新版本 {clean_new} 必须严格大于基线版本 {base_version}（不可变版本禁止回退或覆写）",
-            )
-    elif clean_new == base_version.strip():
-        raise TemplateLifecycleError("version_not_incremented", "new_version 必须不同于 base_version")
-    return clean_new
+def _normalize_identity(raw: str) -> str:
+    """NFKC 规范化 + 去全部空白 + 小写折叠，防全角/空格绕过自审比对。"""
+    nfkc = unicodedata.normalize("NFKC", str(raw or ""))
+    return "".join(ch for ch in nfkc if not ch.isspace()).lower()
+
+
+def _same_actor_identity(actor: str, reviewer: str) -> bool:
+    norm_a = _normalize_identity(actor)
+    norm_r = _normalize_identity(reviewer)
+    if not norm_a or not norm_r:
+        return True
+    if norm_a == norm_r:
+        return True
+    # 若一方带域名邮箱、另一方仅写本地别名，且本地别名相同则视作疑似同人
+    a_local = norm_a.split("@", 1)[0]
+    r_local = norm_r.split("@", 1)[0]
+    if ("@" in norm_a) != ("@" in norm_r) and a_local == r_local:
+        return True
+    return False
+
+
+def _reject_obvious_pii(text: str, label: str) -> str:
+    if not text:
+        return text
+    norm = unicodedata.normalize("NFKC", text)
+    if _EMAIL_LIKE_RE.search(norm) or _PHONE_LIKE_RE.search(norm) or _CN_ID_RE.search(norm):
+        raise TemplateLifecycleError(
+            "pii_in_text",
+            f"{label} 疑似包含真实邮箱、手机号或身份证号，禁止写入跨客户不可变模板",
+        )
+    return text
 
 
 def _validate_anonymized_customer_ref(customer_ref: str) -> str:
     clean = _clean_str(customer_ref, "customer_ref", required=True, max_len=80)
-    if "@" in clean or _PHONE_LIKE_RE.search(clean) or any(ch.isspace() for ch in clean):
+    norm = unicodedata.normalize("NFKC", clean).lower()
+    if not _CUSTOMER_REF_RE.match(norm):
         raise TemplateLifecycleError(
             "pii_in_customer_ref",
-            "customer_ref 必须是脱敏匿名代号（如 cust-fin-01），严禁包含邮箱、手机号或空白字符",
+            "customer_ref 必须符合匿名代号白名单 ^[a-z0-9][a-z0-9_-]{2,40}$（如 cust-fin-01），严禁含邮箱/空格/敏感标识",
         )
-    return clean
+    digits_only = "".join(ch for ch in norm if ch.isdigit())
+    if len(digits_only) >= 8:
+        raise TemplateLifecycleError(
+            "pii_in_customer_ref",
+            "customer_ref 含过长连续/累计数字（疑似手机号或证件号），禁止写入跨客户模板",
+        )
+    return norm
+
+
+def _require_next_version_locked(
+    data_dir: Path,
+    template_id: str,
+    base_version: str,
+    new_version: str,
+) -> str:
+    """在存储锁内校验严格 SemVer、基线为最新版本（防分叉丢更新）且新版本单调递增。"""
+    clean_base = _clean_str(base_version, "base_version", required=True, max_len=40)
+    clean_new = _clean_str(new_version, "new_version", required=True, max_len=40)
+    base_tuple = _parse_semver(clean_base, "base_version")
+    new_tuple = _parse_semver(clean_new, "new_version")
+    if new_tuple <= base_tuple:
+        raise TemplateLifecycleError(
+            "version_not_incremented",
+            f"新版本 {clean_new} 必须严格大于基线版本 {clean_base}（不可变版本禁止回退或覆写）",
+        )
+    try:
+        all_items = template_store.list_templates(Path(data_dir))
+    except template_store.TemplateStoreError as exc:
+        raise TemplateLifecycleError(exc.code, str(exc)) from exc
+    same_id_versions: list[tuple[tuple[int, int, int], str]] = []
+    for item in all_items:
+        if item.get("template_id") == template_id:
+            v_str = str(item.get("version") or "")
+            same_id_versions.append((_parse_semver(v_str, "stored_version"), v_str))
+    if same_id_versions:
+        max_tuple, max_ver = max(same_id_versions, key=lambda pair: pair[0])
+        if base_tuple != max_tuple:
+            raise TemplateLifecycleError(
+                "version_fork_forbidden",
+                f"基线版本 {clean_base} 不是模板 {template_id} 的最新版本 {max_ver}，禁止从旧版分叉写盘",
+            )
+        if new_tuple <= max_tuple:
+            raise TemplateLifecycleError(
+                "version_not_incremented",
+                f"新版本 {clean_new} 必须严格大于当前最高版本 {max_ver}",
+            )
+    return clean_new
 
 
 def _load_base(data_dir: Path, template_id: str, base_version: str) -> dict[str, Any]:
@@ -103,13 +178,69 @@ def _load_base(data_dir: Path, template_id: str, base_version: str) -> dict[str,
 def _save_new(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
     try:
         saved = template_store.save_template(Path(data_dir), payload)
+        persisted = template_store.get_template(
+            Path(data_dir),
+            str(saved["template_id"]),
+            str(saved["version"]),
+        )
     except template_store.TemplateStoreError as exc:
         raise TemplateLifecycleError(exc.code, str(exc)) from exc
     return {
-        "template": payload,
+        "template": persisted,
         "saved": saved,
-        "report": template_catalog.evaluate_template(payload),
+        "report": template_catalog.evaluate_template(persisted),
     }
+
+
+def _review_attestation_path(data_dir: Path, template_id: str, base_version: str, target_level: str) -> Path:
+    key = hashlib.sha256(f"{template_id}@{base_version}->{target_level}".encode("utf-8")).hexdigest()
+    return template_store.store_root(Path(data_dir)) / "reviews" / f"{key}.json"
+
+
+def record_promotion_review(
+    data_dir: Path,
+    *,
+    template_id: str,
+    base_version: str,
+    target_level: str,
+    reviewer: str,
+    decision: str = "approved",
+    note: str = "",
+) -> dict[str, Any]:
+    """D-049 两阶段独立复核签认：由独立复核人凭自身认证身份提前写下审批凭证，供升格核验。"""
+    tid = _clean_str(template_id, "template_id", required=True, max_len=120)
+    bver = _clean_str(base_version, "base_version", required=True, max_len=40)
+    _parse_semver(bver, "base_version")
+    clean_target = _clean_str(target_level, "target_level", required=True, max_len=40)
+    clean_reviewer = _clean_str(reviewer, "reviewer", required=True, max_len=200)
+    clean_decision = _clean_str(decision, "decision", required=True, max_len=32).lower()
+    if clean_decision not in ("approved", "rejected"):
+        raise TemplateLifecycleError("invalid", "decision 必须是 approved 或 rejected")
+    clean_note = _reject_obvious_pii(_clean_str(note, "note", max_len=400), "note")
+
+    with template_store._store_lock(template_store.store_root(Path(data_dir))):
+        base = _load_base(data_dir, tid, bver)
+        current_level = str(base.get("level") or "")
+        expected_next = _NEXT_LEVEL.get(current_level)
+        if expected_next is None or clean_target != expected_next:
+            raise TemplateLifecycleError(
+                "invalid_promotion_step",
+                f"仅允许为合法单步升格（{current_level} → {expected_next or '已达最高级'}）记录独立复核",
+            )
+        review_doc = {
+            "template_id": tid,
+            "base_version": bver,
+            "from_level": current_level,
+            "target_level": clean_target,
+            "reviewer": clean_reviewer,
+            "decision": clean_decision,
+            "note": clean_note,
+            "reviewed_at": _now_iso(),
+        }
+        path = _review_attestation_path(data_dir, tid, bver, clean_target)
+        atomic_write_json(path, review_doc, sort_keys=True, ensure_ascii=False, indent=2)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return {**review_doc, "attestation_sha256": digest}
 
 
 def record_reuse_evidence(
@@ -125,33 +256,53 @@ def record_reuse_evidence(
     verified_by: str,
     notes: str = "",
 ) -> dict[str, Any]:
-    """在不可变新版本上追加一条脱敏复用证据（绝不修改旧版、绝不自动更改 level）。"""
-    base = _load_base(data_dir, template_id, base_version)
-    next_ver = _require_next_version(str(base["version"]), new_version)
+    """在不可变新版本上追加一条脱敏复用证据（绝不修改旧版、绝不自动更改 level、禁重复证据刷数）。"""
+    tid = _clean_str(template_id, "template_id", required=True, max_len=120)
     clean_eid = _clean_str(engagement_id, "engagement_id", required=True, max_len=120)
     clean_cust = _validate_anonymized_customer_ref(customer_ref)
     clean_ev = _clean_str(evidence_ref, "evidence_ref", required=True, max_len=240)
     clean_ver_by = _clean_str(verified_by, "verified_by", required=True, max_len=200)
-    clean_notes = _clean_str(notes, "notes", max_len=400)
+    clean_notes = _reject_obvious_pii(_clean_str(notes, "notes", max_len=400), "notes")
     if not isinstance(success, bool):
         raise TemplateLifecycleError("invalid", "success 必须是布尔值")
 
-    new_doc = copy.deepcopy(base)
-    new_doc["version"] = next_ver
-    new_doc["measured_at"] = _now_iso()
-    reuses = list(new_doc.get("reuse_evidence") or [])
-    reuses.append(
-        {
-            "engagement_id": clean_eid,
-            "customer_ref": clean_cust,
-            "success": success,
-            "evidence_ref": clean_ev,
-            "verified_by": clean_ver_by,
-            "notes": clean_notes,
-        }
-    )
-    new_doc["reuse_evidence"] = reuses
-    return _save_new(data_dir, new_doc)
+    with template_store._store_lock(template_store.store_root(Path(data_dir))):
+        base = _load_base(data_dir, tid, base_version)
+        next_ver = _require_next_version_locked(data_dir, tid, str(base["version"]), new_version)
+        reuses = list(base.get("reuse_evidence") or [])
+        for existing in reuses:
+            if (
+                isinstance(existing, dict)
+                and str(existing.get("engagement_id") or "").strip() == clean_eid
+                and str(existing.get("evidence_ref") or "").strip() == clean_ev
+            ):
+                raise TemplateLifecycleError(
+                    "duplicate_reuse_evidence",
+                    f"同一项目 {clean_eid} 的证据 {clean_ev} 已登记，禁止重复刷取不同客户复用计数",
+                )
+        new_doc = copy.deepcopy(base)
+        new_doc["version"] = next_ver
+        new_doc["measured_at"] = _now_iso()
+        reuses.append(
+            {
+                "engagement_id": clean_eid,
+                "customer_ref": clean_cust,
+                "success": success,
+                "evidence_ref": clean_ev,
+                "verified_by": clean_ver_by,
+                "notes": clean_notes,
+            }
+        )
+        new_doc["reuse_evidence"] = reuses
+        return _save_new(data_dir, new_doc)
+
+
+def _clean_ref_list(raw: Any, label: str) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+        raise TemplateLifecycleError("invalid", f"{label} 必须是字符串数组")
+    return [_clean_str(x, f"{label}[]", required=True, max_len=200) for x in raw]
 
 
 def record_product_feedback(
@@ -165,30 +316,31 @@ def record_product_feedback(
     lesson_refs: Sequence[str] = (),
 ) -> dict[str, Any]:
     """在不可变新版本上追加产品回流引用（knowledge/component/lesson），不自动改 level。"""
-    base = _load_base(data_dir, template_id, base_version)
-    next_ver = _require_next_version(str(base["version"]), new_version)
-
+    tid = _clean_str(template_id, "template_id", required=True, max_len=120)
     additions = {
-        "knowledge_refs": [_clean_str(x, "knowledge_refs[]", required=True, max_len=200) for x in (knowledge_refs or ())],
-        "component_refs": [_clean_str(x, "component_refs[]", required=True, max_len=200) for x in (component_refs or ())],
-        "lesson_refs": [_clean_str(x, "lesson_refs[]", required=True, max_len=200) for x in (lesson_refs or ())],
+        "knowledge_refs": _clean_ref_list(knowledge_refs, "knowledge_refs"),
+        "component_refs": _clean_ref_list(component_refs, "component_refs"),
+        "lesson_refs": _clean_ref_list(lesson_refs, "lesson_refs"),
     }
     if sum(len(v) for v in additions.values()) == 0:
         raise TemplateLifecycleError("invalid", "至少需要提供一条产品回流引用（knowledge/component/lesson）")
 
-    new_doc = copy.deepcopy(base)
-    new_doc["version"] = next_ver
-    new_doc["measured_at"] = _now_iso()
-    fb = copy.deepcopy(new_doc.get("product_feedback") or {"knowledge_refs": [], "component_refs": [], "lesson_refs": []})
-    for key, vals in additions.items():
-        existing = list(fb.get(key) or [])
-        for v in vals:
-            if v in existing:
-                raise TemplateLifecycleError("duplicate_feedback_ref", f"{key} 已存在重复引用：{v}")
-            existing.append(v)
-        fb[key] = existing
-    new_doc["product_feedback"] = fb
-    return _save_new(data_dir, new_doc)
+    with template_store._store_lock(template_store.store_root(Path(data_dir))):
+        base = _load_base(data_dir, tid, base_version)
+        next_ver = _require_next_version_locked(data_dir, tid, str(base["version"]), new_version)
+        new_doc = copy.deepcopy(base)
+        new_doc["version"] = next_ver
+        new_doc["measured_at"] = _now_iso()
+        fb = copy.deepcopy(new_doc.get("product_feedback") or {"knowledge_refs": [], "component_refs": [], "lesson_refs": []})
+        for key, vals in additions.items():
+            existing = list(fb.get(key) or [])
+            for v in vals:
+                if v in existing:
+                    raise TemplateLifecycleError("duplicate_feedback_ref", f"{key} 已存在重复引用：{v}")
+                existing.append(v)
+            fb[key] = existing
+        new_doc["product_feedback"] = fb
+        return _save_new(data_dir, new_doc)
 
 
 def promote_template_level(
@@ -201,53 +353,106 @@ def promote_template_level(
     actor: str,
     reviewed_by: str,
     reason: str = "",
+    require_verified_review: bool = False,
 ) -> dict[str, Any]:
     """D-049 显式人工审批单步升格模板等级（契约硬门 + 独立复核禁自审 + 不可变新版本）。"""
-    base = _load_base(data_dir, template_id, base_version)
-    next_ver = _require_next_version(str(base["version"]), new_version)
-    current_level = str(base["level"])
+    tid = _clean_str(template_id, "template_id", required=True, max_len=120)
     clean_target = _clean_str(target_level, "target_level", required=True, max_len=40)
-    expected_next = _NEXT_LEVEL.get(current_level)
-    if expected_next is None or clean_target != expected_next:
-        raise TemplateLifecycleError(
-            "invalid_promotion_step",
-            f"仅允许单步升格（{current_level} → {expected_next or '已达最高级'}），拒绝跳级或降级至 {clean_target}",
-        )
-
     clean_actor = _clean_str(actor, "actor", required=True, max_len=200)
     clean_reviewer = _clean_str(reviewed_by, "reviewed_by", required=True, max_len=200)
-    if clean_actor.lower() == clean_reviewer.lower():
+    if _same_actor_identity(clean_actor, clean_reviewer):
         raise TemplateLifecycleError(
             "self_review_forbidden",
-            "D-049 独立复核硬门：模板升格的 reviewed_by 不可等于发起人 actor（禁止自审）",
+            "D-049 独立复核硬门：模板升格的 reviewed_by 不可等于发起人 actor（禁止自审及空白/全角别名绕过）",
         )
-    clean_reason = _clean_str(reason, "reason", max_len=400) or f"人审通过升格 {current_level} → {clean_target}"
+    clean_reason = _reject_obvious_pii(_clean_str(reason, "reason", max_len=400), "reason")
 
-    candidate = copy.deepcopy(base)
-    candidate["version"] = next_ver
-    candidate["level"] = clean_target
-    candidate["measured_at"] = _now_iso()
-    report = template_catalog.evaluate_template(candidate)
-    if not report["eligible"]:
-        raise TemplateLifecycleError(
-            "promotion_blocked",
-            f"模板未满足 {clean_target} 契约升格门禁：{'; '.join(report['blocked_reasons'])}",
-        )
+    with template_store._store_lock(template_store.store_root(Path(data_dir))):
+        base = _load_base(data_dir, tid, base_version)
+        next_ver = _require_next_version_locked(data_dir, tid, str(base["version"]), new_version)
+        current_level = str(base.get("level") or "")
+        if current_level not in _KNOWN_LEVELS:
+            raise TemplateLifecycleError(
+                "invalid_promotion_step",
+                f"基线模板等级非法（{current_level!r}），拒绝升格",
+            )
+        expected_next = _NEXT_LEVEL.get(current_level)
+        if expected_next is None:
+            raise TemplateLifecycleError(
+                "invalid_promotion_step",
+                f"模板已处于最高等级 {current_level}，不可继续升格至 {clean_target}",
+            )
+        if clean_target != expected_next:
+            raise TemplateLifecycleError(
+                "invalid_promotion_step",
+                f"仅允许单步升格（{current_level} → {expected_next}），拒绝跳级或降级至 {clean_target}",
+            )
 
-    candidate["promotion_record"] = {
-        "from_level": current_level,
-        "to_level": clean_target,
-        "base_version": str(base["version"]),
-        "promoted_by": clean_actor,
-        "reviewed_by": clean_reviewer,
-        "reason": clean_reason,
-        "promoted_at": _now_iso(),
-    }
-    return _save_new(data_dir, candidate)
+        # 检查是否存在已落盘的独立复核签认凭证（两阶段强绑定模式 vs 发起人登记模式）
+        att_path = _review_attestation_path(data_dir, tid, str(base["version"]), clean_target)
+        attestation_mode = "lead_recorded_independent_ref"
+        attestation_sha = ""
+        if att_path.is_file():
+            try:
+                raw_att = att_path.read_bytes()
+                att = json.loads(raw_att.decode("utf-8"))
+            except (OSError, ValueError) as exc:
+                raise TemplateLifecycleError("corrupt", "独立复核审批凭证损坏") from exc
+            if (
+                att.get("decision") == "approved"
+                and att.get("template_id") == tid
+                and att.get("base_version") == str(base["version"])
+                and att.get("target_level") == clean_target
+                and _normalize_identity(str(att.get("reviewer") or "")) == _normalize_identity(clean_reviewer)
+                and not _same_actor_identity(clean_actor, str(att.get("reviewer") or ""))
+            ):
+                attestation_mode = "verified_two_party"
+                attestation_sha = hashlib.sha256(raw_att).hexdigest()
+            elif require_verified_review:
+                raise TemplateLifecycleError(
+                    "review_attestation_required",
+                    "独立复核签认凭证与当前升格请求不匹配或未批准",
+                )
+        elif require_verified_review:
+            raise TemplateLifecycleError(
+                "review_attestation_required",
+                "当前启用严格两阶段复核，需由独立复核人先提交审批签认（record_promotion_review）",
+            )
+
+        now = _now_iso()
+        candidate = copy.deepcopy(base)
+        candidate["version"] = next_ver
+        candidate["level"] = clean_target
+        candidate["measured_at"] = now
+        report = template_catalog.evaluate_template(candidate)
+        if not report["eligible"]:
+            raise TemplateLifecycleError(
+                "promotion_blocked",
+                f"模板未满足 {clean_target} 契约升格门禁：{'; '.join(report['blocked_reasons'])}",
+            )
+
+        candidate["promotion_record"] = {
+            "from_level": current_level,
+            "to_level": clean_target,
+            "base_version": str(base["version"]),
+            "promoted_by": clean_actor,
+            "reviewed_by": clean_reviewer,
+            "review_attestation_mode": attestation_mode,
+            **({"review_attestation_sha256": attestation_sha} if attestation_sha else {}),
+            "reason": clean_reason or f"人审通过升格 {current_level} → {clean_target}",
+            "promoted_at": now,
+            "report_snapshot": {
+                "successful_reuses": report["successful_reuses"],
+                "distinct_customers": list(report["distinct_customers"]),
+                "feedback_ref_count": report["feedback_ref_count"],
+            },
+        }
+        return _save_new(data_dir, candidate)
 
 
 __all__ = [
     "TemplateLifecycleError",
+    "record_promotion_review",
     "record_reuse_evidence",
     "record_product_feedback",
     "promote_template_level",

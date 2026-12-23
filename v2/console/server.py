@@ -953,10 +953,34 @@ class ConsoleApp:
             return "执行前复核：Engagement 不存在或无法读取，按 L3 处理，禁止派云模型"
         effective = policy_mod.effective_data_level(engagement.data_level, job.get("data_level"))
         effective = policy_mod.effective_data_level(effective, (task or {}).get("data_level"))
-        # v0.8：仅当执行器明确属于严格本地隔离通道（worker:local-*）时允许 L2/L3 本地执行；其余云/未知执行器一律拦截
+        if str(job.get("fde_role") or "").strip() and engagement.stage == "draft":
+            return "执行前复核：Engagement 处于 draft 态，D-003 禁止执行交付任务"
+        # v1.0.0 GA：仅当执行器属于 worker:local-* 且注册表中仍有匹配的 active local 员工卡满足密级时放行
+        from v2.fde import agent_routing as fde_ar_mod
         from v2.fde import dispatch_bridge as fde_dispatch_mod
-        if fde_dispatch_mod.is_local_executor(job.get("executor")) and str(job.get("selected_deployment") or "") == "local":
-            return ""
+        job_exec = str(job.get("executor") or "").strip()
+        if fde_dispatch_mod.is_local_executor(job_exec) and str(job.get("selected_deployment") or "") == "local":
+            listing = fde_ar_mod.list_agent_cards(Path(self.data_dir))
+            if listing.get("status") != "valid":
+                return "执行前复核：员工卡注册表已损坏，fail-closed 拒绝本地执行"
+            level_rank = {"L1": 1, "L2": 2, "L3": 3}
+            req_rank = level_rank.get(effective, 3)
+            selected_aid = str(job.get("selected_agent_id") or "").strip()
+            matched_active = False
+            for card in listing.get("agents") or []:
+                if card.get("status") != "active" or card.get("deployment") != "local":
+                    continue
+                if str(card.get("executor_ref") or "").strip() != job_exec:
+                    continue
+                if selected_aid and str(card.get("agent_id") or "").strip() != selected_aid:
+                    continue
+                if level_rank.get(str(card.get("max_data_level") or "L1"), 1) < req_rank:
+                    continue
+                matched_active = True
+                break
+            if matched_active:
+                return ""
+            return "执行前复核：本地隔离执行器未匹配到满足密级的 active 员工卡，拒绝执行"
         blocker = policy_mod.cloud_dispatch_blocker(
             {"engagement_id": engagement_id, "data_level": effective}
         )
@@ -1002,7 +1026,11 @@ class ConsoleApp:
                 listing = fde_ar_mod.list_agent_cards(Path(self.app.data_dir) if hasattr(self, "app") else Path(self.data_dir))
                 for card in listing.get("agents") or []:
                     ref = str(card.get("executor_ref") or "").strip()
-                    if card.get("deployment") == "local" and ref.startswith("worker:local-"):
+                    if (
+                        card.get("status") == "active"
+                        and card.get("deployment") == "local"
+                        and ref.startswith("worker:local-")
+                    ):
                         prof = ref.split(":", 1)[1].strip()
                         if prof and prof not in profiles:
                             profiles.append(prof)
@@ -2975,10 +3003,20 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._send_coded_error(403, "engagement_scope_forbidden", f"当前操作员无权向 Engagement {engagement_id} 派单")
             return
         raw_fde_role = str(body.get("fde_role") or "").strip()
+        if raw_fde_role and not engagement_id:
+            self._finish_write_log(write_log, entry_id, action, started, "error", "invalid")
+            self._send_coded_error(400, "invalid", "指定 fde_role 派单时必须绑定 engagement_id")
+            return
         fde_dispatch_plan: dict[str, Any] | None = None
         if raw_fde_role and engagement_id:
-            # v0.8：将 D-022/D-023/D-024 五岗位能力包路由真正接入 /api/dispatch
+            # v0.8/v1.0：将 D-022/D-023/D-024 五岗位能力包路由真正接入 /api/dispatch
             from v2.fde import dispatch_bridge as fde_dispatch_mod
+            inferred_builder_family = str(
+                body.get("builder_model_family")
+                or (bound_task or {}).get("selected_model_family")
+                or (bound_task or {}).get("builder_model_family")
+                or ""
+            ).strip()
             try:
                 fde_dispatch_plan = fde_dispatch_mod.resolve_fde_dispatch(
                     Path(self.app.data_dir),
@@ -2987,7 +3025,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     task_type=str((bound_task or {}).get("task_type") or body.get("task_type") or ""),
                     requested_write=bool(body.get("requested_write", False)),
                     task_data_level=str((bound_task or {}).get("data_level") or body.get("data_level") or ""),
-                    builder_model_family=str(body.get("builder_model_family") or ""),
+                    builder_model_family=inferred_builder_family,
                     exclude_families=body.get("exclude_families") if isinstance(body.get("exclude_families"), list) else None,
                     pinned_agent_id=str(body.get("pinned_agent_id") or ""),
                     prefer_low_cost=bool(body.get("prefer_low_cost", False)),
@@ -2997,6 +3035,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     "not_found": 404,
                     "invalid": 400,
                     "invalid_role": 400,
+                    "builder_family_required": 400,
+                    "corrupt": 409,
                     "draft_engagement_dispatch_forbidden": 403,
                     "role_readonly_violation": 403,
                     "data_level_blocked": 403,
@@ -3007,8 +3047,17 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 self._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
                 self._send_coded_error(status_map.get(exc.code, 400), exc.code, str(exc))
                 return
-            if not executor:
-                executor = str(fde_dispatch_plan["executor"])
+            planned_executor = str(fde_dispatch_plan["executor"])
+            # v1.0.0 GA P0-1：显式 executor 若与 FDE 安全路由计划冲突，立即 409 拒派（防绕过选人/跨家族/密级约束）
+            if executor and executor != planned_executor:
+                self._finish_write_log(write_log, entry_id, action, started, "error", "executor_conflict")
+                self._send_coded_error(
+                    409,
+                    "executor_conflict",
+                    f"显式 executor={executor} 与 FDE 路由计划 {planned_executor} 冲突；如需指定员工请改用 pinned_agent_id",
+                )
+                return
+            executor = planned_executor
 
         if engagement_id:
             if (
@@ -3114,7 +3163,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                         "fde_dispatch": {
                             "fde_role": fde_dispatch_plan["fde_role"],
                             "selected_agent_id": fde_dispatch_plan["selected_agent"]["agent_id"],
-                            "executor": executor,
+                            "executor": str(job.get("executor") or executor),
                             "deployment": fde_dispatch_plan["deployment"],
                             "model_family": fde_dispatch_plan["model_family"],
                             "effective_data_level": fde_dispatch_plan["effective_data_level"],

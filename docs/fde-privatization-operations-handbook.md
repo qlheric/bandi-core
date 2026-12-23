@@ -1,4 +1,4 @@
-# 班底 FDE 交付 OS — 私有化部署、灾备演练与回滚运维总册（v1.0.0-rc）
+# 班底 FDE 交付 OS — 私有化部署、灾备演练与回滚运维总册（v1.0.0）
 
 > 适用范围：客户现场私有化 / 气隙离线环境部署 `bandi-core` FDE 交付工作台与客户验收 Portal。
 > **核心铁律**：双面物理隔离（内部 Console `18086` 绝不对客户开放；客户 Portal `18087` `portal-only` 绝不暴露 `/api/fde/*`）、密钥零落代码/零落日志、所有变更先备份再演练、不伪造 `l3_acceptance=true`。
@@ -18,8 +18,9 @@
 ## 2. 受控密钥注入与 SSO/OIDC 配置（D-045）
 
 1. **禁止默认本地明文令牌文件**：生产/私有化部署必须通过 Docker/K8s Secret 挂卷或环境变量提供主令牌：
-   - 推荐：`BANDI_CONSOLE_TOKEN_FILE=/run/secrets/bandi_console_token`（只读 `0400` 挂载）
-   - 备选：环境变量 `BANDI_CONSOLE_TOKEN` 或 Vault KV2（`BANDI_SECRET_PROVIDER=vault_kv2`、`VAULT_ADDR`、`VAULT_TOKEN`）
+   - 推荐：`BANDI_CONSOLE_TOKEN_FILE=/run/secrets/bandi_console_token`（只读 `0400` 挂载，预检会真实校验文件存在、可读且非空）
+   - 备选：环境变量 `BANDI_CONSOLE_TOKEN`
+   - 受控外部秘密解析器（Vault KV2）：配置 `BANDI_SECRET_PROVIDER=vault_kv2`、`VAULT_ADDR`、`VAULT_TOKEN` 供 `v2/fde/secret_provider.py` 拉取外部集成秘密或注入启动环境/挂载文件（Console 主令牌本身仍通过 `BANDI_CONSOLE_TOKEN_FILE` 或 `BANDI_CONSOLE_TOKEN` 生效）
 2. **启用企业 OIDC/SSO（HS256 JWT / 受信任反向代理）**：
    - `BANDI_SSO_MODE=oidc_hs256`
    - 必填校验项（缺任一项 fail-closed 拒签 401）：
@@ -36,40 +37,43 @@
 在构建侧执行（自动剔除 `.env`、私钥、本地 `var/` 客户数据，逐文件写入 SHA-256 清单）：
 
 ```bash
-python scripts/fde.py airgap-build --out dist/bandi-airgap-v1.0.0-rc.zip --version 1.0.0-rc
+python scripts/fde.py airgap-build --out dist/bandi-airgap-v1.0.0.zip --version 1.0.0
 ```
 
 拷贝至客户气隙内网后，部署前**必须先独立离线验真**：
 
 ```bash
-python scripts/fde.py airgap-verify dist/bandi-airgap-v1.0.0-rc.zip --json
+python scripts/fde.py airgap-verify dist/bandi-airgap-v1.0.0.zip --json
 ```
 
 > 若出现 `integrity_error` 或 `unsafe_archive`，立即停止部署并重新核对传输介质。
 
 ---
 
-## 4. 上线前一键预检（v1.0.0-rc `preflight`）
+## 4. 上线前一键预检（v1.0.0 `preflight`）
 
 客户现场启动服务前，执行严格私有化预检（任一 `fail` 项返回退出码 `2`，可直接挂入 CI / 上线脚本）：
 
 ```bash
-# 全仓 + 严格私有化硬门（要求非 local_file 主令牌且 SSO 配齐）
+# 全仓 + 严格私有化硬门（要求非 local_file 主令牌、secret_file 真实可读、SSO 配齐且事件链完好）
 python scripts/fde.py --data-dir /app/var preflight --strict-privatization --json
 
 # 针对单个待发布项目追加发布门禁、事件哈希链与回归状态核查
 python scripts/fde.py --data-dir /app/var preflight --engagement <ENGAGEMENT_ID> --strict-privatization --json
 ```
 
-预检覆盖 8 大硬门：
-1. `contract_schema`：`openspec/contracts/fde-api-v1.0.schema.json` 完整且带 SHA-256；
-2. `sso_and_secrets`：主令牌来源、秘密后端与 OIDC 配置完整；
-3. `agent_routing_integrity`：员工卡无损坏、本地 L2/L3 均为 `worker:local-*` 且零 `ollama:*` 残留；
-4. `capability_packs`：D-023 五岗位完整且 `independent_reviewer` 强制只读与跨家族回避；
-5. `template_catalog_integrity`：不可变模板目录零损坏文件；
-6. `deploy_artifacts`：容器编排件与本运维总册齐全；
-7. `portfolio_integrity`：授权范围内零损坏项目、零紧急 CR 复盘逾期、零巡检/EvalRun 回归告警；
-8. `engagement_release_readiness`（指定 `--engagement` 时）：`events.jsonl` 哈希链验真、`delivery_gates.release_ready` / `operate_ready` 及诚实暴露 `l3_acceptance`。
+预检覆盖 8 项分级门禁（`ready=true` 仅当 `fail == 0`）：
+- **发布阻断硬门（不满足即 `fail`，退出码 `2`）**：
+  1. `contract_schema`：`openspec/contracts/fde-api-v1.0.schema.json` JSON Schema 结构与版本验真通过且带 SHA-256；
+  2. `sso_and_secrets`：主令牌文件真实可读、Vault KV2 配置自洽；启用 `--strict-privatization` 时，禁止 `local_file` 主令牌且强制 SSO/OIDC 配齐；
+  3. `agent_routing_integrity`：员工卡无损坏、本地 L2/L3 均为 `worker:local-*` 且零 `ollama:*` 残留；
+  4. `capability_packs`：D-023 固定五岗位集合完整且 `independent_reviewer` 强制只读与跨家族回避；
+  5. `template_catalog_integrity`：不可变模板目录零损坏文件；
+  6. `deploy_artifacts`：非空容器编排件与本运维总册齐全；
+  7. `portfolio_integrity`：授权范围内零损坏项目、零紧急 CR 复盘逾期、零巡检/EvalRun 回归告警；
+  8. `engagement_release_readiness`（指定 `--engagement` 时）：`events.jsonl` 哈希链验真（严格私有化模式缺失即 `fail`）、无评测/巡检回归且满足 `delivery_gates.release_ready`。
+- **运营就绪提醒门（记 `warn`，不阻断 `release_ready` 但建议进入 Operate 前清零）**：
+  - 常规模式下的本地 `local_file` 令牌/未启 SSO、历史项目缺失 `events.jsonl`（显式标未验链）、组合级变更配额待重谈/过时证据、以及已达 `release_ready` 但尚未齐备七维记分卡的 `operate_ready=false` 项。
 
 ---
 

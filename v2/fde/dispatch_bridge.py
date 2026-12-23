@@ -50,7 +50,6 @@ def resolve_fde_dispatch(
     exclude_families: Sequence[str] | None = None,
     pinned_agent_id: str = "",
     prefer_low_cost: bool = False,
-    allow_draft: bool = False,
     superbrain_root: Path | None = None,
 ) -> dict[str, Any]:
     """根据 Engagement 权威密级、岗位能力包与 AgentCard 路由出真实可执行派单计划。"""
@@ -59,18 +58,26 @@ def resolve_fde_dispatch(
     except ValueError as exc:
         raise DispatchBridgeError("invalid", str(exc)) from exc
 
+    eng_file = store.engagement_dir(Path(data_dir), eid) / "engagement.json"
+    if not eng_file.is_file():
+        raise DispatchBridgeError("not_found", f"Engagement 不存在：{eid}")
     try:
         engagement = store.load_engagement(Path(data_dir), eid)
     except (ValueError, TypeError, OSError) as exc:
-        raise DispatchBridgeError("not_found", f"Engagement 不存在或无法读取：{eid}") from exc
+        raise DispatchBridgeError("corrupt", f"Engagement 数据损坏无法读取：{eid}") from exc
 
-    if engagement.stage == "draft" and not allow_draft:
+    if engagement.stage == "draft":
         raise DispatchBridgeError(
             "draft_engagement_dispatch_forbidden",
             f"D-003 红线：Engagement {eid} 处于 draft 态，激活准入前禁止派发交付任务",
         )
 
     effective_level = policy_mod.effective_data_level(engagement.data_level, task_data_level)
+    if effective_level not in agent_routing.DATA_LEVELS:
+        raise DispatchBridgeError(
+            "data_level_blocked",
+            f"D-007 红线：未知或非法数据密级 {effective_level!r}，fail-closed 拒绝派单",
+        )
 
     try:
         role_guard = capability_packs.validate_role_dispatch(
@@ -86,26 +93,47 @@ def resolve_fde_dispatch(
     except capability_packs.CapabilityPackError as exc:
         raise DispatchBridgeError(exc.code, str(exc)) from exc
 
+    # D-022 跨模型家族硬门：independent_reviewer 必须声明需回避的 builder_model_family 或 exclude_families
+    clean_builder_family = str(builder_model_family or "").strip()
+    clean_excludes = [str(f).strip() for f in (exclude_families or ()) if isinstance(f, str) and str(f).strip()]
+    if role_guard["role"] == "independent_reviewer" and not clean_builder_family and not clean_excludes:
+        raise DispatchBridgeError(
+            "builder_family_required",
+            "D-022 跨家族硬门：independent_reviewer 派单必须提供 builder_model_family 或 exclude_families",
+        )
+
     try:
         routed = agent_routing.select_agent_for_role(
             Path(data_dir),
             role=fde_role,
             data_level=effective_level,
-            builder_model_family=builder_model_family,
-            exclude_families=exclude_families,
+            builder_model_family=clean_builder_family,
+            exclude_families=clean_excludes or None,
             pinned_agent_id=pinned_agent_id,
             prefer_low_cost=prefer_low_cost,
         )
     except agent_routing.AgentRoutingError as exc:
         raise DispatchBridgeError(exc.code, str(exc)) from exc
 
-    selected = routed["selected"]
+    selected = routed.get("selected")
+    if not isinstance(selected, dict):
+        raise DispatchBridgeError("corrupt", "路由返回的员工卡结构非法")
+    agent_id = str(selected.get("agent_id") or "").strip()
+    deployment = str(selected.get("deployment") or "").strip()
+    model_family = str(selected.get("model_family") or "").strip()
     executor = str(selected.get("executor_ref") or "").strip()
-    if not executor:
-        raise DispatchBridgeError("invalid", f"选中员工 {selected['agent_id']} 缺少有效 executor_ref")
+    if not agent_id or not deployment or not model_family or not executor:
+        raise DispatchBridgeError("corrupt", f"选中员工 {agent_id or '<unknown>'} 缺少关键路由字段")
 
-    # 双重兜底：L2/L3 绝不允许任何非本地执行器串流出（即使卡片被人工篡改）
-    if effective_level in ("L2", "L3") and (selected.get("deployment") != "local" or not is_local_executor(executor)):
+    # 双重兜底：只读岗位严禁选中非只读员工
+    if role_guard["readonly_only"] and not bool(selected.get("readonly_only")):
+        raise DispatchBridgeError(
+            "role_readonly_violation",
+            f"岗位 {role_guard['role']} 严禁路由至非只读员工 {agent_id}",
+        )
+
+    # 双重兜底（fail-closed）：非 L1 密级绝不允许任何非本地隔离执行器流出
+    if effective_level != "L1" and (deployment != "local" or not is_local_executor(executor)):
         raise DispatchBridgeError(
             "data_level_blocked",
             f"D-007 红线：effective_data_level={effective_level} 严禁派发非本地执行器 {executor}",
@@ -119,10 +147,10 @@ def resolve_fde_dispatch(
         "selection_mode": routed["selection_mode"],
         "selected_agent": selected,
         "executor": executor,
-        "deployment": selected["deployment"],
-        "model_family": selected["model_family"],
+        "deployment": deployment,
+        "model_family": model_family,
         "eval_backed": bool(routed.get("eval_backed")),
-        "origin": str(routed.get("origin") or selected.get("origin") or "registered"),
+        "origin": str(routed.get("origin") or selected.get("origin") or "unknown"),
         "capability_pack": {
             "role": pack["role"],
             "title": pack["title"],

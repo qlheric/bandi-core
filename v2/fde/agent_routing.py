@@ -248,6 +248,15 @@ def _normalize_card(raw: Mapping[str, Any]) -> dict[str, Any]:
         executor_ref = _DEFAULT_EXECUTOR_MAP.get(aid) or (
             f"worker:local-{aid}" if deployment == "local" else f"agent:{aid}"
         )
+    ref_lower = executor_ref.lower()
+    # TASK-059 硬红线：禁止注册已退役的 ollama:* 执行器
+    if ref_lower.startswith("ollama:"):
+        raise AgentRoutingError("invalid", "遵循 TASK-059：禁止注册已退役的 ollama:* 执行器，请改用 worker:local-*")
+    # D-007 硬红线：deployment=local 员工必须绑定严格本地隔离执行器 worker:local-*
+    if deployment == "local" and not (ref_lower.startswith("worker:local-") and len(ref_lower) > len("worker:local-")):
+        raise AgentRoutingError("invalid", "deployment=local 的员工卡必须绑定 worker:local-* 本地隔离执行器")
+    if deployment == "cloud" and ref_lower.startswith("worker:local-"):
+        raise AgentRoutingError("invalid", "deployment=cloud 的员工卡不可声明 worker:local-* 本地执行器")
     return {
         "agent_id": aid,
         "display_name": display_name,
@@ -489,6 +498,10 @@ def select_agent_for_role(
             continue
         if clean_role not in card["capabilities"]:
             excluded.append({"agent_id": aid, "reason": f"missing_capability:{clean_role}"})
+            continue
+        # D-022 / D-023 硬门：independent_reviewer 岗位必须强制具备 readonly_only 隔离能力
+        if clean_role == "independent_reviewer" and not card["readonly_only"]:
+            excluded.append({"agent_id": aid, "reason": "reviewer_must_be_readonly_only"})
             continue
         # D-007 硬门：L2/L3 严禁云端模型
         if req_rank >= 2 and card["deployment"] != "local":

@@ -65,7 +65,7 @@ class CapabilityPack:
             "knowledge_categories": list(self.knowledge_categories),
         }
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        payload["pack_sha256"] = hashlib.sha256(canonical).hexdigest()[:16]
+        payload["pack_sha256"] = hashlib.sha256(canonical).hexdigest()
         return payload
 
 
@@ -142,7 +142,23 @@ _PACKS: dict[str, CapabilityPack] = {
     ),
 }
 
-_WRITE_TASK_TYPES: frozenset[str] = frozenset({"code", "build", "fix", "implement", "patch", "write"})
+# v1.0.0 GA：只读岗位采用 fail-closed 白名单，任何未显式列入只读集合的 task_type 一律拒绝
+_READONLY_TASK_TYPES: frozenset[str] = frozenset({
+    "",
+    "review",
+    "read",
+    "inspect",
+    "analyze",
+    "analysis",
+    "verify",
+    "test",
+    "readonly",
+    "report",
+    "summary",
+    "research",
+    "plan",
+})
+_MAX_MOUNT_ENTRIES = 20
 
 
 def get_capability_pack(role: str) -> CapabilityPack:
@@ -158,14 +174,13 @@ def validate_role_dispatch(
     requested_write: bool = False,
     task_type: str = "",
 ) -> dict[str, Any]:
-    """校验岗位能力包是否允许当前派单形态（例如 independent_reviewer 严禁写任务）。"""
+    """校验岗位能力包是否允许当前派单形态（例如 independent_reviewer 仅放行只读白名单）。"""
     pack = get_capability_pack(role)
     clean_type = str(task_type or "").strip().lower()
-    wants_write = bool(requested_write) or clean_type in _WRITE_TASK_TYPES
-    if pack.readonly_only and wants_write:
+    if pack.readonly_only and (bool(requested_write) or clean_type not in _READONLY_TASK_TYPES):
         raise CapabilityPackError(
             "role_readonly_violation",
-            f"岗位 {pack.role} 为严格只读能力包，禁止派发写类任务（task_type={clean_type or 'write'}）",
+            f"岗位 {pack.role} 为严格只读能力包，仅允许只读任务白名单，拒绝派发（task_type={clean_type or 'write'}）",
         )
     return {
         "role": pack.role,
@@ -181,7 +196,7 @@ def _resolve_knowledge_pointers(
     *,
     superbrain_root: Path | None = None,
     limit: int = 6,
-) -> tuple[str, list[dict[str, str]]]:
+) -> tuple[str, list[dict[str, str]], str]:
     """从 SuperBrain 只读检索匹配当前岗位的 live 知识指针（不复制正文，离线时优雅降级）。"""
     root = Path(superbrain_root) if superbrain_root is not None else sb_mod.DEFAULT_ROOT
     try:
@@ -189,8 +204,9 @@ def _resolve_knowledge_pointers(
         for q in pack.knowledge_queries:
             rows = sb_mod.search(q, root=root, limit=limit, include_stale=False)
             for row in rows:
-                cat = str(row.get("category") or "")
-                if pack.knowledge_categories and cat and cat not in pack.knowledge_categories:
+                cat = str(row.get("category") or "").strip()
+                # fail-closed：空 category 不得绕过岗位类别白名单
+                if pack.knowledge_categories and (not cat or cat not in pack.knowledge_categories):
                     continue
                 eid = str(row.get("id") or "")
                 if eid and eid not in seen:
@@ -206,9 +222,9 @@ def _resolve_knowledge_pointers(
                     break
             if len(seen) >= limit:
                 break
-        return "connected", list(seen.values())
-    except (sb_mod.SuperBrainError, OSError, ValueError):
-        return "unavailable", []
+        return "connected", list(seen.values()), ""
+    except (sb_mod.SuperBrainError, OSError, ValueError) as exc:
+        return "unavailable", [], type(exc).__name__
 
 
 def resolve_capability_pack(
@@ -221,14 +237,17 @@ def resolve_capability_pack(
     """返回单个岗位完整能力包（含可选 SuperBrain 只读知识指针列表）。"""
     pack = get_capability_pack(role)
     base = pack.as_dict()
+    kb_error = ""
     if include_knowledge:
-        kb_status, pointers = _resolve_knowledge_pointers(
+        kb_status, pointers, kb_error = _resolve_knowledge_pointers(
             pack, superbrain_root=superbrain_root, limit=knowledge_limit,
         )
     else:
         kb_status, pointers = "skipped", []
     base["knowledge_status"] = kb_status
     base["knowledge_pointers"] = pointers
+    if kb_error:
+        base["knowledge_error"] = kb_error
     return base
 
 
@@ -264,22 +283,59 @@ def mount_role_pack(
     ws = Path(workspace).resolve()
     if not ws.is_dir():
         raise CapabilityPackError("invalid_workspace", f"目标工作区不存在：{ws}")
+    # 防 .bandi 符号链接逃逸到工作区外
+    bandi_dir = (ws / ".bandi").resolve()
+    pack_file = (ws / ".bandi" / "capability-pack.json").resolve()
+    if not bandi_dir.is_relative_to(ws) or not pack_file.is_relative_to(ws):
+        raise CapabilityPackError("invalid_workspace", "工作区 .bandi 目录存在越界路径或符号链接逃逸")
+
+    pack = get_capability_pack(role)
+    effective_root = Path(superbrain_root) if superbrain_root is not None else sb_mod.DEFAULT_ROOT
     resolved = resolve_capability_pack(
-        role, superbrain_root=superbrain_root, include_knowledge=True,
+        role, superbrain_root=effective_root, include_knowledge=True,
     )
-    selected_ids = (
-        [str(x).strip() for x in entry_ids if str(x).strip()]
-        if entry_ids is not None
-        else [p["id"] for p in resolved["knowledge_pointers"]]
-    )
+
+    selected_ids: list[str] = []
+    if entry_ids is not None:
+        if isinstance(entry_ids, (str, bytes)) or not isinstance(entry_ids, (list, tuple)):
+            raise CapabilityPackError("invalid", "entry_ids 必须是字符串列表")
+        seen_ids: set[str] = set()
+        for raw_id in entry_ids:
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                raise CapabilityPackError("invalid", "entry_ids 元素必须是非空字符串")
+            clean_id = raw_id.strip()
+            if clean_id not in seen_ids:
+                seen_ids.add(clean_id)
+                selected_ids.append(clean_id)
+        if len(selected_ids) > _MAX_MOUNT_ENTRIES:
+            raise CapabilityPackError("invalid", f"单次挂载知识指针上限为 {_MAX_MOUNT_ENTRIES} 条")
+        # 校验调用方显式请求的每条 entry 均处于 live/未过期 且属于该岗位允许的 knowledge_categories
+        for eid in selected_ids:
+            try:
+                entry = sb_mod.get(eid, root=effective_root, include_stale=False)
+            except (sb_mod.SuperBrainError, OSError) as exc:
+                raise CapabilityPackError("knowledge_mount_failed", f"知识条目不可用或已过期：{eid}") from exc
+            if str(entry.get("status") or "") != "live":
+                raise CapabilityPackError("knowledge_mount_failed", f"禁止挂载非 live 知识条目：{eid}")
+            cat = str(entry.get("category") or "").strip()
+            if pack.knowledge_categories and (not cat or cat not in pack.knowledge_categories):
+                raise CapabilityPackError(
+                    "knowledge_category_forbidden",
+                    f"知识条目 {eid} 所属类别 {cat or '<empty>'} 不在岗位 {pack.role} 允许范围内",
+                )
+    else:
+        selected_ids = [p["id"] for p in resolved["knowledge_pointers"]]
+
     mounted_manifest: dict[str, Any] = {"count": 0, "entries": []}
     if selected_ids:
+        kb_dir = (ws / ".bandi" / "knowledge").resolve()
+        if not kb_dir.is_relative_to(ws):
+            raise CapabilityPackError("invalid_workspace", "工作区 .bandi/knowledge 目录存在越界路径逃逸")
         try:
-            mounted_manifest = sb_mod.mount_pointers(ws, selected_ids, root=superbrain_root)
+            mounted_manifest = sb_mod.mount_pointers(ws, selected_ids, root=effective_root)
         except (sb_mod.SuperBrainError, OSError) as exc:
             raise CapabilityPackError("knowledge_mount_failed", f"知识指针挂载失败：{exc}") from exc
 
-    pack_file = ws / ".bandi" / "capability-pack.json"
     record = {
         **resolved,
         "mounted_knowledge_count": int(mounted_manifest.get("count") or 0),

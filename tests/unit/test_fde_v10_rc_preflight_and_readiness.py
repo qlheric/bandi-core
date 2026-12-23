@@ -113,18 +113,40 @@ def test_preflight_detects_corrupt_template_tampered_events_and_ollama_regressio
     eng_chk2 = {c["name"]: c for c in r_tamper["checks"]}["engagement_release_readiness"]
     assert eng_chk2["status"] == "fail" and "哈希链" in eng_chk2["detail"]
 
-    # C) 人工篡改 agents.json 偷塞 ollama:* 必红
-    agent_routing.list_agent_cards(tmp_path)
-    agent_routing.register_agent_card(
-        tmp_path,
-        agent_id="bad-local",
-        display_name="非法旧执行器",
-        model_family="local_x",
-        deployment="local",
-        max_data_level="L3",
-        capabilities=["builder"],
-        executor_ref="ollama:qwen",
-    )
+    # C) 注册入口即拒绝 ollama:*；即便磁盘被人工篡改偷塞 ollama:*，preflight 依然必红
+    with pytest.raises(agent_routing.AgentRoutingError) as exc_ol:
+        agent_routing.register_agent_card(
+            tmp_path,
+            agent_id="bad-local",
+            display_name="非法旧执行器",
+            model_family="local_x",
+            deployment="local",
+            max_data_level="L3",
+            capabilities=["builder"],
+            executor_ref="ollama:qwen",
+        )
+    assert exc_ol.value.code == "invalid"
+
+    cards_path = agent_routing.agent_cards_path(tmp_path)
+    cards_path.parent.mkdir(parents=True, exist_ok=True)
+    tampered_cards = agent_routing.default_agent_cards() + [
+        {
+            "agent_id": "bad-local",
+            "display_name": "篡改旧执行器",
+            "model_family": "local_x",
+            "deployment": "local",
+            "max_data_level": "L3",
+            "status": "active",
+            "origin": "registered",
+            "executor_ref": "ollama:qwen",
+            "capabilities": ["builder"],
+            "readonly_only": False,
+            "cost_tier": "low",
+            "eval_records": [],
+            "updated_at": "2026-12-23T00:00:00+00:00",
+        }
+    ]
+    cards_path.write_text(json.dumps({"version": 1, "agents": tampered_cards}), encoding="utf-8")
     r_ol = preflight.run_preflight(REPO_ROOT, tmp_path)
     assert r_ol["ready"] is False
     assert {c["name"]: c for c in r_ol["checks"]}["agent_routing_integrity"]["status"] == "fail"

@@ -65,6 +65,12 @@
       "scope": "bandi-core/v1.0.0-rc",
       "timestamp": "2026-12-23T11:45:00+08:00",
       "note": "v1.0.0-rc 候选正式版封版：完成 8 项确定性一键交付与严格私有化预检引擎（v2/fde/preflight.py、GET /api/fde/system/preflight、scripts/fde.py preflight 与 fde-ui 预检视图）、定稿 openspec/contracts/fde-api-v1.0.schema.json、编写私有化部署/灾备/回滚运维总册（docs/fde-privatization-operations-handbook.md）；经全仓 3,559 单测通过（0 failed）+ 7/7 真 Chrome E2E + 隔离 PG16 Docker 反事实冒烟（-81.87% cost）+ fde-ui/fde-portal 双前端构建 + 全部冻结契约/红线/制度/需求门禁全绿验证；OpenSpec 活规格已归档同步；l3_acceptance、dba_reviewed 与 l3_real_acceptance_count 保持诚实口径；就绪进入 v1.0.0 GA 前的最终双跨族总审。"
+    },
+    {
+      "signer": "老大（2026-12-23 明确指令启动 v1.0.0 GA 前最终双跨族总审，审完清零后正式打 v1.0.0）",
+      "scope": "bandi-core/v1.0.0",
+      "timestamp": "2026-12-23T23:45:00+08:00",
+      "note": "v1.0.0 GA 正式版封版：完成 Codex 0.179.0(gpt-6.3-astra high) + Claude Code cc10(Opus 5.5 high) 最终双跨族只读总审，100% 清零所有确认的 P0/P1/P2 项（派单执行器冲突 409/只读白名单/独立评审硬只读+跨家族必填/注册层禁 ollama:*/执行前复核 active 卡/64 位 pack_sha256、EvalRun 非 PASS 与未绑定拒晋级/截断套件回归检测/单次读盘基线 SHA 验真/原子索引、Portfolio 与 Patrol 空范围 fail-closed/巡检账本严校验/先原子落账后脱敏通知/子系统异常显式告警、Template 严格 SemVer/最新基线 CAS 防分叉/NFKC 白名单脱敏/证据去重/规范化防自审/两阶段复核凭证、Preflight 缺失事件链禁假绿/secret_file 实测可读/单项目 scope 强校验/Schema 结构与 data_opportunity.engagement_id 补齐）；经全仓 3,565 单测通过（0 failed）+ 7/7 真 Chrome E2E + 隔离 PG16 Docker 反事实冒烟（-81.87% cost）+ 双前端构建 + verify 5/5 + 48/48 契约 + 0 红线 + preflight exit 0 + dev_gate GREEN 全绿验证；OpenSpec 0 warning 归档同步；l3_acceptance、dba_reviewed 与 l3_real_acceptance_count 保持诚实口径。"
     }
   ]
 }

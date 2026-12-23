@@ -18,8 +18,8 @@
 from __future__ import annotations
 
 import json
-import os
 import re
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -29,11 +29,14 @@ from v2.portal import notifier as portal_notifier
 from v2.portal import readiness as portal_readiness
 
 from . import eval_evidence, store, value_operate
-from .fs_lock import atomic_write_json, process_file_lock
+from .fs_lock import atomic_write_json, atomic_write_text, process_file_lock
 
 PATROL_SCHEMA_VERSION = "0.9.0"
 PATROL_SCHEDULES: tuple[str, ...] = ("manual", "daily", "weekly")
 _SAFE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9._/\-]+$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_VALID_VERDICTS: frozenset[str] = frozenset({"PASS", "FAIL", "UNKNOWN"})
+_VALID_PATROL_STATUSES: frozenset[str] = frozenset({"healthy", "alert"})
 
 
 class OperatePatrolError(ValueError):
@@ -145,9 +148,10 @@ def save_patrol_config(
         raise OperatePatrolError("invalid", f"schedule 必须是 {PATROL_SCHEDULES} 之一")
     if isinstance(min_pass_rate, bool) or not isinstance(min_pass_rate, (int, float)):
         raise OperatePatrolError("invalid", "min_pass_rate 必须是数值")
-    rate = float(min_pass_rate)
+    # P2：先四舍五入再校验 (0, 1]，避免极小正数落盘为 0.0 导致重读即 corrupt
+    rate = round(float(min_pass_rate), 4)
     if rate <= 0.0 or rate > 1.0:
-        raise OperatePatrolError("invalid", "min_pass_rate 必须在 (0, 1] 范围内")
+        raise OperatePatrolError("invalid", "min_pass_rate 必须在 (0, 1] 范围内（保留 4 位小数后需 > 0）")
 
     clean_subdir = _clean_str(workspace_subdir, "workspace_subdir", max_len=200)
     resolve_jailed_workspace(data_dir, eid, clean_subdir)
@@ -169,7 +173,7 @@ def save_patrol_config(
             "schedule": clean_schedule,
             "suite_name": clean_suite,
             "workspace_subdir": clean_subdir,
-            "min_pass_rate": round(rate, 4),
+            "min_pass_rate": rate,
             "notify_on_alert": bool(notify_on_alert),
             "owner": clean_owner,
             "cases": clean_cases,
@@ -193,6 +197,12 @@ def load_patrol_config(data_dir: Path, engagement_id: str) -> tuple[str, dict[st
         raw = json.loads(cfg_file.read_text(encoding="utf-8"))
         if not isinstance(raw, dict) or raw.get("engagement_id") != eid:
             return "corrupt", None
+        if not isinstance(raw.get("schema_version"), str) or not raw["schema_version"].strip():
+            return "corrupt", None
+        if not isinstance(raw.get("suite_name"), str) or not raw["suite_name"].strip():
+            return "corrupt", None
+        if not isinstance(raw.get("enabled"), bool) or not isinstance(raw.get("notify_on_alert"), bool):
+            return "corrupt", None
         if str(raw.get("schedule") or "") not in PATROL_SCHEDULES:
             return "corrupt", None
         rate = raw.get("min_pass_rate")
@@ -205,22 +215,76 @@ def load_patrol_config(data_dir: Path, engagement_id: str) -> tuple[str, dict[st
         return "corrupt", None
 
 
+def _validate_patrol_run_item(item: Any, engagement_id: str) -> dict[str, Any]:
+    """v1.0.0 GA P0-2：逐条校验巡检账本必填字段、类型、枚举及状态逻辑自洽（防损坏被判健康）。"""
+    if not isinstance(item, dict) or item.get("engagement_id") != engagement_id:
+        raise ValueError("invalid patrol run engagement_id")
+    pid = item.get("patrol_id")
+    suite = item.get("suite_name")
+    eval_rid = item.get("eval_run_id")
+    sha = item.get("artifact_sha256")
+    verdict = item.get("verdict")
+    pass_rate = item.get("pass_rate")
+    min_rate = item.get("min_pass_rate")
+    reg = item.get("regression_detected")
+    reasons = item.get("drift_reasons")
+    status = item.get("status")
+    recorded_at = item.get("recorded_at")
+
+    if not isinstance(pid, str) or not pid.strip():
+        raise ValueError("missing patrol_id")
+    if not isinstance(suite, str) or not suite.strip():
+        raise ValueError("missing suite_name")
+    if not isinstance(eval_rid, str) or not eval_rid.strip():
+        raise ValueError("missing eval_run_id")
+    if not isinstance(sha, str) or not _SHA256_RE.match(sha):
+        raise ValueError("invalid artifact_sha256")
+    if verdict not in _VALID_VERDICTS:
+        raise ValueError("invalid verdict")
+    if isinstance(pass_rate, bool) or not isinstance(pass_rate, (int, float)) or not (0.0 <= float(pass_rate) <= 1.0):
+        raise ValueError("invalid pass_rate")
+    if isinstance(min_rate, bool) or not isinstance(min_rate, (int, float)) or not (0.0 < float(min_rate) <= 1.0):
+        raise ValueError("invalid min_pass_rate")
+    if not isinstance(reg, bool):
+        raise ValueError("invalid regression_detected")
+    if not isinstance(reasons, list) or not all(isinstance(x, str) for x in reasons):
+        raise ValueError("invalid drift_reasons")
+    if status not in _VALID_PATROL_STATUSES:
+        raise ValueError("invalid status")
+    if not isinstance(recorded_at, str) or not recorded_at.strip():
+        raise ValueError("missing recorded_at")
+    if status == "healthy" and (reasons or verdict != "PASS" or float(pass_rate) < float(min_rate) or reg):
+        raise ValueError("inconsistent healthy patrol record")
+    return item
+
+
 def _read_patrol_runs_unlocked(data_dir: Path, engagement_id: str) -> tuple[str, list[dict[str, Any]]]:
     runs_file = patrol_runs_path(data_dir, engagement_id)
     if not runs_file.is_file():
         return "none", []
     rows: list[dict[str, Any]] = []
+    seen_pids: set[str] = set()
     try:
         for line in runs_file.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
-            item = json.loads(line)
-            if not isinstance(item, dict) or item.get("engagement_id") != engagement_id:
-                raise ValueError("invalid patrol run line")
+            item = _validate_patrol_run_item(json.loads(line), engagement_id)
+            pid = str(item["patrol_id"])
+            if pid in seen_pids:
+                raise ValueError("duplicate patrol_id")
+            seen_pids.add(pid)
             rows.append(item)
         return "valid", rows
     except (OSError, ValueError):
         return "corrupt", []
+
+
+def _write_patrol_runs_atomic(runs_file: Path, rows: Sequence[Mapping[str, Any]]) -> None:
+    content = "".join(
+        json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n"
+        for item in rows
+    )
+    atomic_write_text(runs_file, content)
 
 
 def run_engagement_patrol(
@@ -231,121 +295,144 @@ def run_engagement_patrol(
     actor: str = "patrol@local",
     notify: bool | None = None,
 ) -> dict[str, Any]:
-    """对单个 Engagement 执行一次真实确定性回归巡检，落账并按需发送脱敏告警。"""
+    """对单个 Engagement 执行一次真实确定性回归巡检，锁内去重+先原子落账再脱敏告警。"""
     try:
         eid = store.validate_safe_id(engagement_id, "engagement_id")
     except ValueError as exc:
         raise OperatePatrolError("invalid", str(exc)) from exc
 
-    cfg_status, cfg = load_patrol_config(data_dir, eid)
-    if cfg_status == "none":
-        raise OperatePatrolError("patrol_not_configured", f"Engagement {eid} 尚未配置自动回归巡检")
-    if cfg_status == "corrupt" or cfg is None:
-        raise OperatePatrolError("corrupt", f"Engagement {eid} 的巡检配置损坏（fail-closed）")
-
-    workspace = resolve_jailed_workspace(data_dir, eid, str(cfg.get("workspace_subdir") or ""))
-    if not workspace.is_dir():
-        raise OperatePatrolError("invalid_workspace", f"巡检工作区目录不存在：{cfg.get('workspace_subdir') or '.'}")
-
     clean_actor = _clean_str(actor or "patrol@local", "actor", required=True, max_len=200)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    raw_pid = _clean_str(patrol_id, "patrol_id", max_len=80) or f"patrol-{stamp}"
+    raw_pid = _clean_str(patrol_id, "patrol_id", max_len=80) or f"patrol-{stamp}-{uuid.uuid4().hex[:6]}"
     try:
         pid = store.validate_safe_id(raw_pid, "patrol_id")
     except ValueError as exc:
         raise OperatePatrolError("invalid", str(exc)) from exc
 
-    runs_status, existing_runs = _read_patrol_runs_unlocked(data_dir, eid)
-    if runs_status == "corrupt":
-        raise OperatePatrolError("corrupt", "patrol-runs.jsonl 已损坏（fail-closed）")
-    if any(r.get("patrol_id") == pid for r in existing_runs):
-        raise OperatePatrolError("already_exists", f"巡检批次已存在：{pid}")
-
-    eval_rid = f"pr-{pid}"
-    try:
-        eval_res = eval_evidence.execute_eval_run(
-            Path(data_dir),
-            eid,
-            run_id=eval_rid,
-            suite_name=str(cfg["suite_name"]),
-            suite_version="patrol",
-            workspace=workspace,
-            cases=cfg["cases"],
-            actor=clean_actor,
-            auto_record_evidence=False,
-        )
-    except eval_evidence.EvalEvidenceError as exc:
-        raise OperatePatrolError(exc.code, str(exc)) from exc
-
-    er = eval_res["eval_run"]
-    drift_reasons: list[str] = []
-    min_rate = float(cfg["min_pass_rate"])
-    if float(er["pass_rate"]) < min_rate or er["verdict"] != "PASS":
-        drift_reasons.append(f"eval_below_threshold:{er['pass_rate']}<{min_rate}")
-    reg_diff = er.get("regression_diff")
-    regression_detected = bool((reg_diff or {}).get("regression_detected", False))
-    if regression_detected:
-        drift_reasons.append("eval_regression_detected")
-
-    # 结合 Operate 复盘与紧急变更复盘逾期做综合运行态监测
-    val_summary = value_operate.summarize_value_operate(Path(data_dir), eid)
-    if val_summary is not None:
-        if val_summary.get("status") == "corrupt":
-            drift_reasons.append("value_operate_corrupt")
-        else:
-            latest_rev = val_summary.get("latest_review")
-            if isinstance(latest_rev, Mapping):
-                if latest_rev.get("drift_detected"):
-                    drift_reasons.append(f"operate_drift:{latest_rev.get('window', '')}")
-                if latest_rev.get("regression_passed") is False:
-                    drift_reasons.append(f"operate_regression_failed:{latest_rev.get('window', '')}")
-    try:
-        rd = portal_readiness.client_readiness(Path(data_dir), eid)
-        if rd.get("emergency_overdue"):
-            drift_reasons.append("emergency_post_review_overdue")
-    except Exception:  # noqa: BLE001 - readiness 不可用时不掩盖主评测结果
-        pass
-
-    status = "alert" if drift_reasons else "healthy"
-    should_notify = bool(cfg.get("notify_on_alert", True)) if notify is None else bool(notify)
-    alert_sent = False
-    if status == "alert" and should_notify:
-        alert_sent = portal_notifier.notify_portal_action(
-            engagement_id=eid,
-            action="operate_patrol_alert",
-            object_id=pid,
-            result=f"alert:{len(drift_reasons)}",
-            actor_role="operate_patrol",
-        )
-
-    record: dict[str, Any] = {
-        "schema_version": PATROL_SCHEMA_VERSION,
-        "patrol_id": pid,
-        "engagement_id": eid,
-        "suite_name": str(cfg["suite_name"]),
-        "eval_run_id": str(er["run_id"]),
-        "artifact_sha256": str(er["artifact_sha256"]),
-        "verdict": str(er["verdict"]),
-        "pass_rate": float(er["pass_rate"]),
-        "min_pass_rate": min_rate,
-        "regression_detected": regression_detected,
-        "drift_reasons": drift_reasons,
-        "status": status,
-        "alert_sent": alert_sent,
-        "actor": clean_actor,
-        "recorded_at": _now_iso(),
-    }
-
     runs_file = patrol_runs_path(data_dir, eid)
     with process_file_lock(store._fde_lock_path(runs_file)):
-        runs_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_status, cfg = load_patrol_config(data_dir, eid)
+        if cfg_status == "none":
+            raise OperatePatrolError("patrol_not_configured", f"Engagement {eid} 尚未配置自动回归巡检")
+        if cfg_status == "corrupt" or cfg is None:
+            raise OperatePatrolError("corrupt", f"Engagement {eid} 的巡检配置损坏（fail-closed）")
+
+        workspace = resolve_jailed_workspace(data_dir, eid, str(cfg.get("workspace_subdir") or ""))
+        if not workspace.is_dir():
+            raise OperatePatrolError("invalid_workspace", f"巡检工作区目录不存在：{cfg.get('workspace_subdir') or '.'}")
+
+        runs_status, existing_runs = _read_patrol_runs_unlocked(data_dir, eid)
+        if runs_status == "corrupt":
+            raise OperatePatrolError("corrupt", "patrol-runs.jsonl 已损坏（fail-closed）")
+        if any(r.get("patrol_id") == pid for r in existing_runs):
+            raise OperatePatrolError("already_exists", f"巡检批次已存在：{pid}")
+
+        eval_rid = f"pr-{pid}"
         try:
-            with open(runs_file, "a", encoding="utf-8", newline="\n") as handle:
-                handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
+            eval_res = eval_evidence.execute_eval_run(
+                Path(data_dir),
+                eid,
+                run_id=eval_rid,
+                suite_name=str(cfg["suite_name"]),
+                suite_version="patrol",
+                workspace=workspace,
+                cases=cfg["cases"],
+                actor=clean_actor,
+                auto_record_evidence=False,
+            )
+        except eval_evidence.EvalEvidenceError as exc:
+            raise OperatePatrolError(exc.code, str(exc)) from exc
+
+        er = eval_res["eval_run"]
+        drift_reasons: list[str] = []
+        min_rate = float(cfg["min_pass_rate"])
+        actual_rate = float(er["pass_rate"])
+        if actual_rate < min_rate:
+            drift_reasons.append(f"eval_below_threshold:{actual_rate}<{min_rate}")
+        if er["verdict"] != "PASS":
+            drift_reasons.append(f"eval_verdict_not_pass:{er['verdict']}")
+        reg_diff = er.get("regression_diff")
+        regression_detected = bool((reg_diff or {}).get("regression_detected", False))
+        if regression_detected:
+            drift_reasons.append("eval_regression_detected")
+
+        # 结合 Operate 复盘与紧急变更复盘逾期做综合运行态监测（异常不静默吞没）
+        try:
+            val_summary = value_operate.summarize_value_operate(Path(data_dir), eid)
+            if val_summary is not None:
+                if val_summary.get("status") == "corrupt":
+                    drift_reasons.append("value_operate_corrupt")
+                else:
+                    latest_rev = val_summary.get("latest_review")
+                    if isinstance(latest_rev, Mapping):
+                        if latest_rev.get("drift_detected"):
+                            drift_reasons.append(f"operate_drift:{latest_rev.get('window', '')}")
+                        if latest_rev.get("regression_passed") is False:
+                            drift_reasons.append(f"operate_regression_failed:{latest_rev.get('window', '')}")
+        except Exception:  # noqa: BLE001 - 复盘子系统异常记入 drift_reasons，不遮蔽主评测落账
+            drift_reasons.append("value_operate_unavailable")
+
+        try:
+            rd = portal_readiness.client_readiness(Path(data_dir), eid)
+            if rd.get("emergency_overdue"):
+                drift_reasons.append("emergency_post_review_overdue")
+        except Exception:  # noqa: BLE001 - readiness 异常不可视作无逾期，显式记入告警原因
+            drift_reasons.append("readiness_unavailable")
+
+        status = "alert" if drift_reasons else "healthy"
+        should_notify = bool(cfg.get("notify_on_alert", True)) if notify is None else bool(notify)
+
+        record: dict[str, Any] = {
+            "schema_version": PATROL_SCHEMA_VERSION,
+            "patrol_id": pid,
+            "engagement_id": eid,
+            "suite_name": str(cfg["suite_name"]),
+            "eval_run_id": str(er["run_id"]),
+            "artifact_sha256": str(er["artifact_sha256"]),
+            "verdict": str(er["verdict"]),
+            "pass_rate": actual_rate,
+            "min_pass_rate": min_rate,
+            "regression_detected": regression_detected,
+            "drift_reasons": drift_reasons,
+            "status": status,
+            "alert_sent": False,
+            "actor": clean_actor,
+            "recorded_at": _now_iso(),
+        }
+
+        # v1.0.0 GA P0/P1-4：先原子持久化巡检记录，再在锁外执行 fail-open 脱敏通知（通知异常绝不丢账）
+        try:
+            _write_patrol_runs_atomic(runs_file, [*existing_runs, record])
         except OSError as exc:
-            raise OperatePatrolError("io_error", "写入 patrol-runs.jsonl 失败") from exc
+            raise OperatePatrolError("io_error", "原子写入 patrol-runs.jsonl 失败") from exc
+
+    if status == "alert" and should_notify:
+        alert_sent = False
+        try:
+            alert_sent = bool(
+                portal_notifier.notify_portal_action(
+                    engagement_id=eid,
+                    action="operate_patrol_alert",
+                    object_id=pid,
+                    result=f"alert:{len(drift_reasons)}",
+                    actor_role="operate_patrol",
+                )
+            )
+        except Exception:  # noqa: BLE001 - 通知渠道失败绝不阻断或丢弃已落账巡检
+            alert_sent = False
+        if alert_sent:
+            record["alert_sent"] = True
+            with process_file_lock(store._fde_lock_path(runs_file)):
+                cur_status, cur_rows = _read_patrol_runs_unlocked(data_dir, eid)
+                if cur_status == "valid":
+                    for row in cur_rows:
+                        if row.get("patrol_id") == pid:
+                            row["alert_sent"] = True
+                            break
+                    try:
+                        _write_patrol_runs_atomic(runs_file, cur_rows)
+                    except OSError:
+                        pass
 
     return {
         "patrol_run": record,
@@ -360,8 +447,12 @@ def run_portfolio_patrol(
     actor: str = "patrol@local",
     notify: bool | None = None,
 ) -> dict[str, Any]:
-    """批量对授权范围内所有已启用巡检的项目运行回归巡检（单个失败不影响其他项目）。"""
-    allowed_set = {str(x).strip() for x in (allowed_engagements or ()) if str(x).strip()}
+    """批量对授权范围内所有已启用巡检的项目运行回归巡检（None=全范围，[]=零范围 fail-closed）。"""
+    allowed_set = (
+        {str(x).strip() for x in allowed_engagements if str(x).strip()}
+        if allowed_engagements is not None
+        else None
+    )
     root = store.engagements_root(Path(data_dir))
     eids = (
         [
@@ -377,7 +468,7 @@ def run_portfolio_patrol(
     errors: list[dict[str, str]] = []
 
     for idx, eid in enumerate(eids, start=1):
-        if allowed_set and eid not in allowed_set:
+        if allowed_set is not None and eid not in allowed_set:
             continue
         cfg_status, cfg = load_patrol_config(data_dir, eid)
         if cfg_status == "none":
@@ -390,7 +481,7 @@ def run_portfolio_patrol(
             skipped.append({"engagement_id": eid, "reason": "disabled"})
             continue
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        pid = f"batch-{stamp}-{idx}"
+        pid = f"batch-{stamp}-{idx}-{uuid.uuid4().hex[:6]}"
         try:
             res = run_engagement_patrol(
                 data_dir,
@@ -417,9 +508,26 @@ def run_portfolio_patrol(
 
 
 def summarize_patrol(data_dir: Path, engagement_id: str) -> dict[str, Any]:
-    """只读投影：汇总单个 Engagement 的巡检配置与最近巡检记录。"""
-    cfg_status, cfg = load_patrol_config(data_dir, engagement_id)
-    runs_status, rows = _read_patrol_runs_unlocked(data_dir, engagement_id)
+    """只读投影：在统一锁下汇总单个 Engagement 的巡检配置与最近巡检记录。"""
+    try:
+        eid = store.validate_safe_id(engagement_id, "engagement_id")
+    except ValueError:
+        return {
+            "configured": False,
+            "enabled": False,
+            "status": "corrupt",
+            "schedule": "",
+            "suite_name": "",
+            "run_count": 0,
+            "alert_active": True,
+            "latest_run": None,
+            "runs": [],
+            "error": "invalid_engagement_id",
+        }
+    runs_file = patrol_runs_path(data_dir, eid)
+    with process_file_lock(store._fde_lock_path(runs_file)):
+        cfg_status, cfg = load_patrol_config(data_dir, eid)
+        runs_status, rows = _read_patrol_runs_unlocked(data_dir, eid)
     if cfg_status == "corrupt" or runs_status == "corrupt":
         return {
             "configured": cfg_status != "none",
@@ -433,20 +541,20 @@ def summarize_patrol(data_dir: Path, engagement_id: str) -> dict[str, Any]:
             "runs": [],
             "error": "patrol_files_corrupt",
         }
+    latest = rows[-1] if rows else None
+    alert_active = bool(latest and latest.get("status") == "alert")
     if cfg_status == "none" or cfg is None:
         return {
             "configured": False,
             "enabled": False,
-            "status": "none",
+            "status": "alert" if alert_active else "none",
             "schedule": "",
             "suite_name": "",
             "run_count": len(rows),
-            "alert_active": bool(rows and rows[-1].get("status") == "alert"),
-            "latest_run": rows[-1] if rows else None,
+            "alert_active": alert_active,
+            "latest_run": latest,
             "runs": rows[-10:],
         }
-    latest = rows[-1] if rows else None
-    alert_active = bool(latest and latest.get("status") == "alert")
     status = "alert" if alert_active else ("healthy" if latest else "ready")
     return {
         "configured": True,

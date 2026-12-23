@@ -97,21 +97,10 @@ def process_file_lock(lock_path: Path) -> Iterator[None]:
             os.close(fd)
 
 
-def atomic_write_json(
-    path: Path,
-    payload: dict[str, Any],
-    *,
-    sort_keys: bool = False,
-    ensure_ascii: bool = False,
-    indent: int = 2,
-    trailing_newline: bool = False,
-) -> None:
-    """原子写 JSON（UUID 临时文件 + fsync + os.replace）。"""
+def atomic_write_text(path: Path, text: str) -> None:
+    """原子写 UTF-8 文本（UUID 临时文件 + fsync + os.replace）。"""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, ensure_ascii=ensure_ascii, indent=indent, sort_keys=sort_keys)
-    if trailing_newline:
-        text += "\n"
     raw = text.encode("utf-8")
     tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
     try:
@@ -125,4 +114,20 @@ def atomic_write_json(
             tmp.unlink(missing_ok=True)
 
 
-__all__ = ["process_file_lock", "atomic_write_json"]
+def atomic_write_json(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    sort_keys: bool = False,
+    ensure_ascii: bool = False,
+    indent: int = 2,
+    trailing_newline: bool = False,
+) -> None:
+    """原子写 JSON（UUID 临时文件 + fsync + os.replace）。"""
+    text = json.dumps(payload, ensure_ascii=ensure_ascii, indent=indent, sort_keys=sort_keys)
+    if trailing_newline:
+        text += "\n"
+    atomic_write_text(path, text)
+
+
+__all__ = ["process_file_lock", "atomic_write_text", "atomic_write_json"]
