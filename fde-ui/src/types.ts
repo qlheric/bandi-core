@@ -253,6 +253,8 @@ export interface EngagementDetail {
   ard_revision_ahead_of_published?: boolean
   /** TASK-089：顶层 D-043 生命周期投影 */
   lifecycle: LifecycleProjection
+  /** TASK-118 / v1.6.0：双投影对账影子字段（与 fde-api-v1.0.schema.json 对齐） */
+  lifecycle_shadow?: Record<string, unknown> | null
   /** TASK-103：顶层派生门禁摘要（只读；无文件时三块 null） */
   gates: Gates
   /** v0.2：绑定到该 Engagement 的班底任务与 AC 追溯（只读派生） */

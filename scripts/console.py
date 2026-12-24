@@ -241,9 +241,14 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - 打不开浏览器不是致命错
             print(f"  （浏览器没打开：{type(exc).__name__} —— 自己把上面的地址粘进浏览器）")
 
+    from v2.console.http_runtime import install_graceful_signal_handlers
+
+    install_graceful_signal_handlers(httpd)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
+        httpd.begin_drain()
+        httpd.wait_for_drain()
         print("\n门户监听停了。" if portal_only else "\n控制台停了。")
     finally:
         httpd.server_close()

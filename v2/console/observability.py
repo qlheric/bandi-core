@@ -131,8 +131,12 @@ def build_readyz_payload(
     *,
     portal_only: bool = False,
     service: str | None = None,
+    draining: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    """就绪探针响应（只读校验 data_dir 与关键安全配置，绝不泄露绝对路径或凭据）。"""
+    """就绪探针响应（只读校验 data_dir 与关键安全配置，绝不泄露绝对路径或凭据）。
+
+    v1.6.0：当服务进入优雅排空态（`draining=True`）时立即返回 503，通知 K8s/反代摘流。
+    """
     svc = service or ("bandi-fde-portal" if portal_only else "bandi-fde-console")
     root = Path(data_dir)
     dir_ok = root.is_dir() and os.access(root, os.R_OK) and os.access(root, os.W_OK)
@@ -141,10 +145,13 @@ def build_readyz_payload(
     }
     if not portal_only:
         checks["auth_config"] = _check_console_auth_readiness()
-    ready = all(val == "ok" for val in checks.values())
+    if draining:
+        checks["draining"] = "draining"
+    ready = (not draining) and all(val == "ok" for val in checks.values())
     status_code = 200 if ready else 503
+    status_text = "draining" if draining else ("ready" if ready else "not_ready")
     payload = {
-        "status": "ready" if ready else "not_ready",
+        "status": status_text,
         "ready": ready,
         "service": svc,
         "version": SERVICE_VERSION,
@@ -197,10 +204,14 @@ def render_prometheus_metrics(
     app: Any = None,
     registry: RequestMetricsRegistry | None = None,
     build: str = "",
+    server: Any = None,
 ) -> str:
     """生成严格脱敏的 Prometheus Text Exposition 0.0.4 文本（零 PII/高基数/凭据）。"""
     root = Path(data_dir)
-    ready_code, _ready_payload = build_readyz_payload(root, portal_only=False)
+    draining_flag = bool(getattr(server, "draining", False)) if server is not None else False
+    inflight_val = int(getattr(server, "inflight_requests", 0)) if server is not None else 0
+    max_workers_val = int(getattr(server, "max_workers", 0)) if server is not None else 0
+    ready_code, _ready_payload = build_readyz_payload(root, portal_only=False, draining=draining_flag)
     ready_val = 1 if ready_code == 200 else 0
     strict_policy_val = 1 if policy_mod.is_strict_cloud_policy_enabled() else 0
 
@@ -300,6 +311,15 @@ def render_prometheus_metrics(
         "# HELP bandi_index_cache_fresh Whether disposable D-031 SQLite index matches current file-truth fingerprint.",
         "# TYPE bandi_index_cache_fresh gauge",
         f"bandi_index_cache_fresh {idx_fresh}",
+        "# HELP bandi_http_draining Whether HTTP server is currently draining for graceful shutdown (1=yes, 0=no).",
+        "# TYPE bandi_http_draining gauge",
+        f"bandi_http_draining {1 if draining_flag else 0}",
+        "# HELP bandi_http_inflight_requests Currently active HTTP requests handled by bounded thread pool.",
+        "# TYPE bandi_http_inflight_requests gauge",
+        f"bandi_http_inflight_requests {inflight_val}",
+        "# HELP bandi_http_max_workers Configured bounded thread pool size for HTTP requests.",
+        "# TYPE bandi_http_max_workers gauge",
+        f"bandi_http_max_workers {max_workers_val}",
         "# HELP bandi_http_requests_total Total HTTP responses grouped by method and status class.",
         "# TYPE bandi_http_requests_total counter",
     ])

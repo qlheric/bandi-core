@@ -1,8 +1,8 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.5.0`）** —— 从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单（支持本地私有化 OpenAI-compatible 推理与跨家族独立评审）、确定性评测与客户双签验收、企业 OIDC RS256/JWKS 与 K8s/Helm 气隙私有化交付，到沉稳浅金属质感双前端工作台（阶段下一动作牵引条、`Ctrl+K` 快捷检索、模块化客户双签门户）、15 步内部自举与离线可探索架构图谱，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.6.0`）** —— 从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单（支持本地私有化 OpenAI-compatible 推理与跨家族独立评审）、确定性评测与客户双签验收、企业 OIDC RS256/JWKS 与 K8s/Helm 气隙私有化交付，到沉稳浅金属质感双前端工作台、有界线程池与 `SIGTERM` 优雅排空运行时、三方 Schema 契约守卫与 100 项目规模并发压测，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与私有化客户现场的 **FDE 交付 OS（`v1.5.0`）**。
+> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与私有化客户现场的 **FDE 交付 OS（`v1.6.0`）**。
 > 品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 > 快速体验：离线双击打开 [`docs/showcase/index.html`](docs/showcase/index.html)（交互展示页与策略仿真台）或 [`docs/showcase/architecture.html`](docs/showcase/architecture.html)（全屏架构图谱），或按 [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) 运行 5 分钟零外部客户数据现场 Demo。
 
@@ -20,10 +20,10 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v1.5.0`）
+## 2. 当前版本与里程碑进度（`v1.6.0`）
 
-- **当前正式版本**：**`v1.5.0`**（2026-12-25，承接 `v1.4.0` `c998bf9`，详见 [`docs/release-v1.5.0.md`](docs/release-v1.5.0.md) 与 [`docs/release-v1.4.0.md`](docs/release-v1.4.0.md)）。
-- **本版核心跃迁**：双前端（`fde-ui` & `fde-portal`）彻底移除 CRT 扫描线，换代为低眩光「沉稳浅金属质感（深枪铁导轨 × 雾面阳极氧化钛灰面板）」并支持纯内存切换深枪铁暗色；`fde-ui` 落地基于 `delivery_gates` 的 `NextActionBar` 阶段下一动作牵引条与 `Ctrl+K` 快捷检索面板 `CommandPalette`；`fde-portal/src/App.tsx` 从 `1,024` 行模块化瘦身至 `571` 行并升级中英双标商业双签导航。
+- **当前正式版本**：**`v1.6.0`**（2026-12-25，承接 `v1.5.0` `dc6eee4`，详见 [`docs/release-v1.6.0.md`](docs/release-v1.6.0.md) 与 [`docs/release-v1.5.0.md`](docs/release-v1.5.0.md)）。
+- **本版核心跃迁**：落地纯标准库有界线程池 HTTP 运行时与 `SIGTERM` 优雅排空（`v2/console/http_runtime.py`，排空期 `/readyz` 与 `/portal/readyz` 立即返回 `503 draining`）、抽离 `v2/portal/http_support.py` 将 `http_api.py` 瘦身至 `871` 行、落地三方 API Schema 契约一致性守卫（`scripts/check_fde_schema_sync.py`，23/23 零漂移）及 100 项目规模/并发锁序/R4 压测套件（`scripts/stress_v16_concurrency_recovery.py`，D-031 SQLite 索引 17.97ms vs 文件直读 1,093.69ms 提速 60.8 倍）。
 - **全仓总验实测（2026-12-24 – 12-25）**：
   - 单元测试基线：`v1.3.0` 全仓 **3,578 passed, 0 failed, 4 skipped** + `v1.4.0` / `v1.5.0` 新增单测与全部前端/Portal 静态安全守护（**157 passed, 0 failed**，`v2/` 后端零改动）；
   - 双前端生产构建：`fde-ui`（44 modules）与 `fde-portal`（32 modules）均 0 错误；
@@ -48,7 +48,8 @@
 | `v1.2.0` | 云原生探针（`/healthz` / `/readyz` / `/portal/healthz`）与强鉴权脱敏 Prometheus `/metrics`、PSS Restricted K8s/Helm 基线（Default-Deny `NetworkPolicy` + 巡检/备份 `CronJob`）、离线供应链审计与 GitHub Actions CI、零破坏结构瘦身（`server.py` / `fde_routes.py` / `scripts/fde.py` / `AdminView.tsx`）、D-031 可丢弃 SQLite 只读索引投影与 `BANDI_STRICT_CLOUD_DATA_LEVEL=1` 策略收口 |
 | `v1.3.0` | 零外部客户数据 15 步内部 Shadow Dogfooding 全链路自举验证、单文件零外链防 XSS 防篡改（SHA-256）离线 HTML 客户交付报告（HTTP/CLI/UI）、第二个内置只读 SLA 排障加速器与诚实 `pattern` 模板种子、ClamAV `clamdscan --fdpass` 与纯标准库 TCP `clamd` `zINSTREAM` 守护进程加速 |
 | `v1.4.0` | 离线零外链交互展示页（`docs/showcase/index.html`，含策略仿真台与 15 步自举账本）、独立可探索 SVG 架构图谱（`docs/showcase/architecture.html`）、一键零外部数据 5 分钟 Demo 沙箱（`fde demo-prepare` + `demo-playbook.md`）与开源安全/协作治理包（`SECURITY.md`、`CONTRIBUTING.md`） |
-| **`v1.5.0`** | 双前端沉稳浅金属质感换代（枪铁导轨 × 雾面钛灰面板、去 CRT 扫描线、纯内存深枪铁暗色切换）、`fde-ui` `NextActionBar` 阶段下一动作牵引条与 `Ctrl+K` `CommandPalette` 快捷检索、`fde-portal/src/App.tsx` 模块化瘦身（`1,024 → 571` 行）与商业双签中英双标导航 |
+| `v1.5.0` | 双前端沉稳浅金属质感换代（枪铁导轨 × 雾面钛灰面板、去 CRT 扫描线、纯内存深枪铁暗色切换）、`fde-ui` `NextActionBar` 阶段下一动作牵引条与 `Ctrl+K` `CommandPalette` 快捷检索、`fde-portal/src/App.tsx` 模块化瘦身（`1,024 → 571` 行）与商业双签中英双标导航 |
+| **`v1.6.0`** | 有界线程池 HTTP 运行时（`v2/console/http_runtime.py`）与 `SIGTERM` 优雅排空（`/readyz` & `/portal/readyz` 503 摘流）、`v2/portal/http_api.py` 抽离瘦身（`1,115 → 871` 行）、三方 Schema 契约一致性守卫（`check_fde_schema_sync.py`）与 100 项目规模/并发锁序/R4 压测（D-031 索引提速 60.8×） |
 
 ### 诚实边界声明（如实）
 
@@ -100,6 +101,7 @@ docker compose -f deploy/docker-compose.yml up -d
 
 | 主题 | 文档 |
 |---|---|
+| **`v1.6.0` 有界并发运行时、Portal 瘦身、Schema 守卫与 100 项目压测发布说明** | [`docs/release-v1.6.0.md`](docs/release-v1.6.0.md) |
 | **`v1.5.0` 双前端沉稳浅金属视觉换代、阶段牵引与 Portal 模块化发布说明** | [`docs/release-v1.5.0.md`](docs/release-v1.5.0.md) |
 | **`v1.4.0` 离线交互展示页、架构探索图、Demo 沙箱与开源治理发布说明** | [`docs/release-v1.4.0.md`](docs/release-v1.4.0.md) |
 | **离线交互展示页 / 全屏架构图谱 / 5 分钟现场 Demo 剧本** | [`docs/showcase/index.html`](docs/showcase/index.html)、[`docs/showcase/architecture.html`](docs/showcase/architecture.html)、[`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) |

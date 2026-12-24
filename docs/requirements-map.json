@@ -1950,7 +1950,7 @@
         },
         {
           "file": "v2/portal/http_api.py",
-          "line": 1035
+          "line": 837
         },
         {
           "file": "v2/fde/index_cache.py",
@@ -2297,6 +2297,62 @@
         "test_both_frontends_brushed_metallic_theme_without_crt_scanlines_or_storage",
         "test_fde_ui_guided_next_action_bar_and_command_palette_wiring",
         "test_fde_portal_modularization_targets_and_bilingual_navigation"
+      ]
+    },
+    {
+      "id": "R-FDE-V16-RUNTIME-MODULAR-SCHEMA-STRESS",
+      "text": "v1.6.0 有界线程池 HTTP 运行时与优雅排空关停、v2/portal/http_api.py 模块瘦身、三方 Schema 契约一致性守卫与 100 项目规模/并发锁序/R4 压测",
+      "refs": [
+        {
+          "file": "v2/console/http_runtime.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1320
+        },
+        {
+          "file": "v2/console/observability.py",
+          "line": 115
+        },
+        {
+          "file": "scripts/console.py",
+          "line": 244
+        },
+        {
+          "file": "v2/portal/http_support.py",
+          "line": 1
+        },
+        {
+          "file": "v2/portal/http_api.py",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/types.ts",
+          "line": 250
+        },
+        {
+          "file": "scripts/check_fde_schema_sync.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/stress_v16_concurrency_recovery.py",
+          "line": 1
+        },
+        {
+          "file": "deploy/.env.example",
+          "line": 70
+        },
+        {
+          "file": "docs/release-v1.6.0.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_bounded_http_runtime_draining_probes_and_metrics",
+        "test_portal_http_api_modular_slimming_targets",
+        "test_three_way_schema_sync_guard_passes_and_catches_drift",
+        "test_100_engagement_scale_concurrency_lock_order_and_r4_stress"
       ]
     }
   ]

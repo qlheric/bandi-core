@@ -101,6 +101,12 @@
       "scope": "bandi-core/v1.5.0",
       "timestamp": "2026-12-25T01:19:06+08:00",
       "note": "v1.5.0 封版：双前端（fde-ui & fde-portal）移除 CRT 扫描线与荧光网格，升级为低眩光沉稳浅金属质感（深枪铁导轨 × 雾面阳极氧化钛灰面板 × 1px 金属高光斜面线，支持纯内存切换深枪铁暗色，零 localStorage / 零外链）；fde-ui 新增基于 delivery_gates 阻塞项的 NextActionBar 阶段牵引条与 Ctrl+K 快捷命令面板 CommandPalette；fde-portal/src/App.tsx 从 1,024 行拆瘦至 571 行（抽离 portalHelpers.ts / portalPages.tsx）并升级中英双标商业双签导航；经双前端构建 + 157 项前端/Portal 静态守护与新增 v1.5.0 单测 + 真机 Chrome 双端渲染截图复检 + 7/7 真 Chrome E2E + verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + dev_gate GREEN 全绿验证；OpenSpec 活规格已归档同步；l3_acceptance=false、dba_reviewed=false、l3_real_acceptance_count=0 保持诚实口径。"
+    },
+    {
+      "signer": "老大（2026-12-25 拍板按 v1.5–v1.7 打磨产品至最优，二期 v1.6.0 落地运行稳态、Portal 模块瘦身、三方 Schema 守卫与 100 项目并发/R4 压测）",
+      "scope": "bandi-core/v1.6.0",
+      "timestamp": "2026-12-25T01:39:11+08:00",
+      "note": "v1.6.0 封版：落地纯标准库有界线程池 HTTP 运行时（v2/console/http_runtime.py，BANDI_HTTP_MAX_WORKERS / REQUEST_TIMEOUT / SIGTERM 优雅排空，排空态 /readyz 与 /portal/readyz 立即 503 draining 且 /metrics 暴露脱敏低基数运行态指标）、抽离 v2/portal/http_support.py 将 http_api.py 从 1,115 行瘦身至 871 行、落地三方 API Schema 契约一致性守卫 scripts/check_fde_schema_sync.py（捕获并补齐 fde-ui/src/types.ts 缺失的 lifecycle_shadow，现 23/23 零漂移）及 100 项目规模/并发锁序/R4 恢复压测 scripts/stress_v16_concurrency_recovery.py（D-031 SQLite 索引 17.97ms vs 文件直读 1,093.69ms 提速 60.8 倍，并发 0 错 0 死锁哈希链完好）；经 115 项回归/新增单测 + 7/7 真 Chrome E2E + fde-ui 构建 + verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + dev_gate GREEN 全绿验证；OpenSpec 活规格已归档同步；l3_acceptance=false、dba_reviewed=false、l3_real_acceptance_count=0 保持诚实口径。"
     }
   ]
 }

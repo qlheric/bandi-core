@@ -1,0 +1,174 @@
+"""v1.6.0 三方 API Schema 契约一致性守卫（纯标准库，离线可跑）。
+
+核验目标：
+1. `openspec/contracts/fde-api-v1.0.schema.json`（机读 JSON Schema 真源）顶层 required 字段及关键子对象必填字段；
+2. `fde-ui/src/types.ts`（`EngagementDetail`、`Engagement`、`DeliveryGates`、`Evidence` 等接口）与 `fde-portal/src/types.ts`（`EngagementView`）声明的字段；
+3. 在隔离临时目录中真实调用 `v2/fde/writer.py` + `v2/fde/api.py:get_engagement_detail` 生成的实际返回字典键集合。
+
+退出码：0 = 三方一致；2 = 检测到字段漂移或缺失。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+import tempfile
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from v2.fde import api as fde_api  # noqa: E402
+from v2.fde import writer as fde_writer  # noqa: E402
+
+
+def _extract_ts_interface_fields(ts_text: str, interface_name: str) -> set[str]:
+    """提取 TypeScript interface 的顶层字段名（支持可选 `?`）。"""
+    m = re.search(rf"export\s+interface\s+{re.escape(interface_name)}\s*(?:extends[^{{]+)?\{{", ts_text)
+    if not m:
+        return set()
+    start = m.end()
+    depth = 1
+    end = start
+    while end < len(ts_text) and depth > 0:
+        ch = ts_text[end]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        end += 1
+    body = ts_text[start : end - 1]
+    fields: set[str] = set()
+    brace_depth = 0
+    for raw_line in body.splitlines():
+        line = re.sub(r"//.*$", "", raw_line).strip()
+        if brace_depth == 0:
+            fm = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\??\s*:", line)
+            if fm:
+                fields.add(fm.group(1))
+        brace_depth += line.count("{") - line.count("}")
+    return fields
+
+
+def check_schema_sync(repo_root: Path) -> dict[str, Any]:
+    root = Path(repo_root)
+    schema_path = root / "openspec" / "contracts" / "fde-api-v1.0.schema.json"
+    ui_types_path = root / "fde-ui" / "src" / "types.ts"
+    portal_types_path = root / "fde-portal" / "src" / "types.ts"
+
+    findings: list[dict[str, str]] = []
+    if not schema_path.is_file():
+        return {"ok": False, "findings": [{"scope": "schema", "detail": "缺少 fde-api-v1.0.schema.json"}]}
+
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema_required = set(schema.get("required") or [])
+    props = schema.get("properties") or {}
+
+    ui_types_text = ui_types_path.read_text(encoding="utf-8")
+    portal_types_text = portal_types_path.read_text(encoding="utf-8")
+
+    # 1) Schema 顶层 required vs fde-ui EngagementDetail
+    ui_detail_fields = _extract_ts_interface_fields(ui_types_text, "EngagementDetail")
+    missing_in_ui = sorted(schema_required - ui_detail_fields)
+    if missing_in_ui:
+        findings.append({
+            "scope": "schema_vs_fde_ui_detail",
+            "detail": f"fde-ui EngagementDetail 缺失 Schema 必填字段：{', '.join(missing_in_ui)}",
+        })
+
+    # 2) Schema 关键子对象 vs fde-ui 对应接口
+    sub_checks = [
+        ("engagement", "EngagementSummary"),
+        ("delivery_gates", "DeliveryGates"),
+        ("readiness", "Readiness"),
+    ]
+    for prop_key, ts_iface in sub_checks:
+        sub_req = set((props.get(prop_key) or {}).get("required") or [])
+        ts_fields = _extract_ts_interface_fields(ui_types_text, ts_iface)
+        if not ts_fields:
+            findings.append({"scope": f"ts_{ts_iface}", "detail": f"fde-ui/src/types.ts 缺少 interface {ts_iface}"})
+        else:
+            miss = sorted(sub_req - ts_fields)
+            if miss:
+                findings.append({
+                    "scope": f"schema_vs_ui_{ts_iface}",
+                    "detail": f"fde-ui {ts_iface} 缺失字段：{', '.join(miss)}",
+                })
+
+    # 3) fde-portal EngagementView 关键安全契约字段
+    portal_view_fields = _extract_ts_interface_fields(portal_types_text, "EngagementView")
+    portal_must_have = {
+        "engagement",
+        "ard",
+        "acceptance",
+        "evidence",
+        "approvals",
+        "change_requests",
+        "uploads",
+        "lifecycle",
+        "snapshot_sha256",
+        "smtp_ready",
+    }
+    miss_portal = sorted(portal_must_have - portal_view_fields)
+    if miss_portal:
+        findings.append({
+            "scope": "portal_EngagementView",
+            "detail": f"fde-portal EngagementView 缺失关键字段：{', '.join(miss_portal)}",
+        })
+
+    # 4) 隔离临时目录实跑后端 get_engagement_detail 与 Schema required 比对
+    with tempfile.TemporaryDirectory(prefix="bandi-schema-sync-") as td:
+        dd = Path(td)
+        fde_writer.create_engagement(
+            dd,
+            tenant_id="t-sync",
+            engagement_id="e-sync",
+            customer="契约核对样本",
+            title="Schema 一致性校验",
+            data_level="L2",
+        )
+        detail = fde_api.engagement_detail(dd, "e-sync")
+        backend_keys = set(detail.keys()) if isinstance(detail, dict) else set()
+        miss_backend = sorted(schema_required - backend_keys)
+        if miss_backend:
+            findings.append({
+                "scope": "schema_vs_backend_detail",
+                "detail": f"后端 get_engagement_detail 缺失 Schema 必填字段：{', '.join(miss_backend)}",
+            })
+
+    return {
+        "ok": len(findings) == 0,
+        "schema_required_count": len(schema_required),
+        "ui_detail_field_count": len(ui_detail_fields),
+        "portal_view_field_count": len(portal_view_fields),
+        "findings": findings,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="校验 FDE API Schema、前端 TS 类型与后端真实返回的三方一致性")
+    parser.add_argument("--json", dest="as_json", action="store_true", default=False)
+    args = parser.parse_args(argv)
+    report = check_schema_sync(REPO_ROOT)
+    if args.as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        if report["ok"]:
+            print(
+                f"OK: 三方契约一致（Schema required={report['schema_required_count']}、"
+                f"fde-ui EngagementDetail={report['ui_detail_field_count']}、"
+                f"fde-portal EngagementView={report['portal_view_field_count']}，0 漂移）"
+            )
+        else:
+            print(f"FAIL: 发现 {len(report['findings'])} 处契约漂移：")
+            for item in report["findings"]:
+                print(f"  - [{item['scope']}] {item['detail']}")
+    return 0 if report["ok"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

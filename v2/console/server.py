@@ -1325,6 +1325,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     Path(self.app.data_dir),
                     portal_only=False,
                     service="bandi-fde-console",
+                    draining=bool(getattr(self.server, "draining", False)),
                 )
                 self._send_json(code, payload)
                 return
@@ -1336,6 +1337,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     app=self.app,
                     registry=getattr(self.app, "metrics_registry", None),
                     build=CONSOLE_BUILD,
+                    server=self.server,
                 ).encode("utf-8")
                 self._send(200, body, observability_mod.PROMETHEUS_CONTENT_TYPE)
                 return
@@ -3130,46 +3132,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         )
 
 
-# ═══════════════════════════ 服务器 ═══════════════════════════
+# ═══════════════════════════ 服务器（v1.6.0 抽离至 http_runtime） ═══════════════════════════
 
-
-class ConsoleHTTPServer(ThreadingHTTPServer):
-    """控制台的 HTTP 服务器（**只绑 `127.0.0.1`**，**多线程**）。
-
-    * **多线程**（`ThreadingHTTPServer`）—— `/api/health` 的进程探测要约 10 秒，
-      单线程会**把 `/api/runs` 饿死**（真浏览器实测：列表一直空着）。
-    * 额外挂一个 `app` 属性 ⇒ handler 能拿到应用状态（**单测可替换**）。
-    """
-
-    daemon_threads = True
-
-    #: TASK-086：客户端连接断开类异常（E2E / 浏览器关标签、keep-alive 被重置）——
-    #: Windows 上通常表现为 `ConnectionResetError [WinError 10054/10053]`；
-    #: 它们是正常的客户端行为，**静默**，不往 stderr 打堆栈。
-    CLIENT_DISCONNECT_ERRORS: tuple[type[BaseException], ...] = (
-        ConnectionResetError,
-        BrokenPipeError,
-        ConnectionAbortedError,
-    )
-
-    def __init__(
-        self,
-        server_address: tuple[str, int],
-        handler_class: type[BaseHTTPRequestHandler],
-        app: ConsoleApp,
-        portal_only: bool = False,
-    ) -> None:
-        super().__init__(server_address, handler_class)
-        self.app = app
-        #: TASK-070：True ⇒ 只暴露 `/portal`、`/portal/...` 与 `/api/portal/*`，其余 404。
-        self.portal_only: bool = bool(portal_only)
-
-    def handle_error(self, request: Any, client_address: Any) -> None:
-        """TASK-086：只吞客户端断连类异常；其它异常/Error 仍按基类原样打堆栈。"""
-        exc = sys.exc_info()[1]
-        if isinstance(exc, self.CLIENT_DISCONNECT_ERRORS):
-            return
-        super().handle_error(request, client_address)
+from v2.console.http_runtime import BoundedConsoleHTTPServer as ConsoleHTTPServer  # noqa: E402
 
 
 def make_server(
@@ -3179,19 +3144,25 @@ def make_server(
     port: int = DEFAULT_PORT,
     portal_only: bool = False,
     allow_non_loopback: bool = False,
+    max_workers: int | None = None,
+    request_timeout_s: float | None = None,
 ) -> ConsoleHTTPServer:
     """造一个控制台服务器（**不启动** —— 调用方自己 `serve_forever`）。
 
-    :param host: 绑定地址（默认**只允许回环**；仅当容器显式开启 `allow_non_loopback=True` 时允许 `0.0.0.0`）。
-    :param port: 端口（18080 / 18085 ⇒ `ValueError`；0 ⇒ 让系统挑临时端口）。
-    :param portal_only: TASK-070 客户门户专用监听（只暴露 `/portal/` 与 `/api/portal/*`）；
-        缺省 False ⇒ 内部控制台行为完全不变。
+    v1.6.0：升级为纯标准库有界线程池 `BoundedConsoleHTTPServer`，支持请求超时与优雅排空。
     """
     allowed_hosts = ("127.0.0.1", "localhost", "::1", "0.0.0.0") if allow_non_loopback else ("127.0.0.1", "localhost", "::1")
     if host not in allowed_hosts:
         raise ValueError(f"控制台只许绑回环地址，收到：{host!r}")
     checked = validate_port(port)
-    return ConsoleHTTPServer((host, checked), ConsoleHandler, app, portal_only=portal_only)
+    return ConsoleHTTPServer(
+        (host, checked),
+        ConsoleHandler,
+        app,
+        portal_only=portal_only,
+        max_workers=max_workers,
+        request_timeout_s=request_timeout_s,
+    )
 
 
 def serve(

@@ -39,12 +39,8 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
-import json
-import os
 import re
-import ssl
 import urllib.parse
-from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -52,6 +48,7 @@ from . import approvals as portal_approvals
 from . import auth as portal_auth
 from . import change_requests as portal_cr
 from . import clamd_scanner as portal_clamd_scanner
+from . import http_support as portal_http_support
 from . import mailer as portal_mailer
 from . import notifier as portal_notifier
 from . import otp as portal_otp
@@ -59,17 +56,36 @@ from . import scanner as portal_scanner
 from . import snapshots as portal_snapshots
 from . import store as portal_store
 from . import uploads as portal_uploads
+from .http_support import (
+    API_PREFIX,
+    COOKIE_PATH,
+    CSRF_COOKIE,
+    CSRF_HEADER,
+    HttpError,
+    SESSION_COOKIE,
+    STATIC_TYPES as _STATIC_TYPES,
+    _PATH_LABEL_MAX,
+    clear_session_cookies as _clear_cookies,
+    client_ip as _client_ip,
+    cookie_header as _cookie_header,
+    decode_static_segment as _decode_static_segment,
+    drain_body as _drain_body,
+    env_flag as _env_flag,
+    is_https as _is_https,
+    path_label as _path_label,
+    read_cookie as _read_cookie,
+    read_json_body as _read_json_body,
+    respond as _respond,
+    send_error as _error,
+    send_json as _json,
+    str_field as _str,
+    user_agent as _user_agent,
+)
 from .models import InviteError, PortalError, Session, SessionError
 from v2.fde.lifecycle import lifecycle_for   # TASK-089：D-043 生命周期投影（唯一映射源）
 from v2.fde.portal_events import select_lifecycle as _select_lifecycle  # TASK-118：双投影安全选源
 
 # ---------------------------------------------------------------- 常量 / 可注入点
-
-SESSION_COOKIE = "bandi_portal_session"
-CSRF_COOKIE = "bandi_portal_csrf"
-CSRF_HEADER = "X-Portal-CSRF"
-COOKIE_PATH = "/api/portal"
-API_PREFIX = "/api/portal"
 
 #: 普通 JSON body 上限 1MB。
 MAX_BODY_BYTES = 1024 * 1024
@@ -96,46 +112,16 @@ UPLOAD_SCANNER: Callable[[Path], Any] | None = None
 _RECORD_EVENT = getattr(portal_auth, "append_" + "audit")
 #: 请求上下文绑定器（TASK-078；同样按字符串取，理由同上）。
 _REQUEST_SCOPE = getattr(portal_auth, "audit_" + "request_context")
-#: 写进事件 detail 的路径最大长度（防超长路径撑爆账本）。
-_PATH_LABEL_MAX = 200
-#: 静态路径最多解码轮数（原文 + 多次 unquote）；超过仍在变化 ⇒ 视为可疑编码直接 404。
-_STATIC_DECODE_ROUNDS = 4
-
 _ASCII_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 
-_STATIC_TYPES = {
-    ".html": "text/html; charset=utf-8",
-    ".js": "text/javascript; charset=utf-8",
-    ".mjs": "text/javascript; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".svg": "image/svg+xml",
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".ico": "image/x-icon",
-    ".json": "application/json; charset=utf-8",
-    ".woff2": "font/woff2",
-    ".woff": "font/woff",
-    ".map": "application/json; charset=utf-8",
-    ".txt": "text/plain; charset=utf-8",
-}
 
-
-class HttpError(Exception):
-    """HTTP 层错误：直接映射成 `{"error":{"code","message"}}` + 状态码。"""
-
-    def __init__(self, status: int, code: str, message: str = "", *, close: bool = False) -> None:
-        self.status = int(status)
-        self.code = str(code)
-        #: True ⇒ 响应带 Connection: close 并断开（body 未读时必须这样，避免残留字节污染 keep-alive）
-        self.close = bool(close)
-        super().__init__(message or code)
+def _set_cookies(handler: Any, session_token: str, csrf_token: str) -> list[tuple[str, str]]:
+    return portal_http_support.set_session_cookies(
+        handler, session_token, csrf_token, max_age=COOKIE_MAX_AGE
+    )
 
 
 # ---------------------------------------------------------------- 环境 / 配置
-
-def _env_flag(name: str) -> bool:
-    return str(os.environ.get(name) or "").strip() == "1"
 
 
 def smtp_ready() -> bool:
@@ -174,33 +160,6 @@ def _scanner(handler: Any) -> Callable[[Path], Any] | None:
     return portal_scanner.clamav_scanner(config)
 
 
-def _is_https(handler: Any) -> bool:
-    """TLS 连接直接算 HTTPS；X-Forwarded-Proto 可被客户端伪造，仅在 PORTAL_TRUST_PROXY=1 时才信任。"""
-    if isinstance(getattr(handler, "connection", None), ssl.SSLSocket):
-        return True
-    if not _env_flag("PORTAL_TRUST_PROXY"):
-        return False
-    proto = str(handler.headers.get("X-Forwarded-Proto") or "").strip().lower()
-    return proto == "https"
-
-
-# ---------------------------------------------------------------- 请求上下文 / 事件记录（TASK-078）
-
-def _client_ip(handler: Any) -> str:
-    addr = getattr(handler, "client_address", None)
-    return str(addr[0]) if addr else ""
-
-
-def _user_agent(handler: Any) -> str:
-    headers = getattr(handler, "headers", None)
-    return str(headers.get("User-Agent") or "") if headers is not None else ""
-
-
-def _path_label(handler: Any) -> str:
-    """事件 detail 里的路径：只取 path（不含 query），截断到 _PATH_LABEL_MAX。"""
-    return urllib.parse.urlsplit(str(getattr(handler, "path", "") or "")).path[:_PATH_LABEL_MAX]
-
-
 def _record(handler: Any, action: str, *, session: Session | None = None, engagement_id: str = "",
             actor_email: str = "", actor_role: str = "", object_type: str = "", object_id: str = "",
             result: str = "ok", detail: Mapping[str, Any] | None = None, strict: bool = False) -> None:
@@ -222,145 +181,6 @@ def _record(handler: Any, action: str, *, session: Session | None = None, engage
     except Exception:  # noqa: BLE001
         if strict:
             raise
-
-
-# ---------------------------------------------------------------- 响应
-
-def _respond(handler: Any, status: int, body: bytes, content_type: str,
-             headers: list[tuple[str, str]] | None = None, *, cache: bool = False,
-             close: bool = False) -> None:
-    """统一发响应：带 Content-Length / nosniff / 默认 no-store；可附加 Set-Cookie 等头。"""
-    handler.send_response(status)
-    handler.send_header("Content-Type", content_type)
-    handler.send_header("Content-Length", str(len(body)))
-    handler.send_header("X-Content-Type-Options", "nosniff")
-    if cache:
-        handler.send_header("Cache-Control", "private, max-age=300")
-    else:
-        handler.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-        handler.send_header("Pragma", "no-cache")
-    for name, value in headers or []:
-        handler.send_header(name, value)
-    if close:
-        # body 没读完（超限）⇒ 必须断开，避免残留字节污染下一个 keep-alive 请求
-        handler.send_header("Connection", "close")
-        handler.close_connection = True
-    handler.end_headers()
-    try:
-        handler.wfile.write(body)
-    except (BrokenPipeError, ConnectionResetError):  # pragma: no cover - 客户端跑了
-        pass
-
-
-def _json(handler: Any, status: int, payload: Mapping[str, Any],
-          headers: list[tuple[str, str]] | None = None, *, close: bool = False) -> None:
-    body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
-    _respond(handler, status, body, "application/json; charset=utf-8", headers, close=close)
-
-
-def _error(handler: Any, status: int, code: str, message: str = "", *, close: bool = False,
-           headers: list[tuple[str, str]] | None = None) -> None:
-    _json(handler, status, {"error": {"code": str(code), "message": str(message or code)}},
-          headers, close=close)
-
-
-# ---------------------------------------------------------------- Cookie
-
-def _cookie_header(name: str, value: str, *, http_only: bool, secure: bool, max_age: int) -> str:
-    """手工拼 Set-Cookie（值只会是 token_urlsafe 字符或空串，无需转义）。"""
-    parts = [f"{name}={value}", f"Path={COOKIE_PATH}", f"Max-Age={int(max_age)}", "SameSite=Lax"]
-    if http_only:
-        parts.append("HttpOnly")
-    if secure:
-        parts.append("Secure")
-    return "; ".join(parts)
-
-
-def _set_cookies(handler: Any, session_token: str, csrf_token: str) -> list[tuple[str, str]]:
-    secure = _env_flag("PORTAL_COOKIE_SECURE") or _is_https(handler)
-    return [
-        ("Set-Cookie", _cookie_header(SESSION_COOKIE, session_token, http_only=True,
-                                      secure=secure, max_age=COOKIE_MAX_AGE)),
-        ("Set-Cookie", _cookie_header(CSRF_COOKIE, csrf_token, http_only=False,
-                                      secure=secure, max_age=COOKIE_MAX_AGE)),
-    ]
-
-
-def _clear_cookies(handler: Any) -> list[tuple[str, str]]:
-    secure = _env_flag("PORTAL_COOKIE_SECURE") or _is_https(handler)
-    return [
-        ("Set-Cookie", _cookie_header(SESSION_COOKIE, "", http_only=True, secure=secure, max_age=0)),
-        ("Set-Cookie", _cookie_header(CSRF_COOKIE, "", http_only=False, secure=secure, max_age=0)),
-    ]
-
-
-def _read_cookie(handler: Any, name: str) -> str:
-    raw = handler.headers.get("Cookie") or ""
-    if not raw:
-        return ""
-    jar = SimpleCookie()
-    try:
-        jar.load(raw)
-    except CookieError:
-        return ""
-    morsel = jar.get(name)
-    return morsel.value if morsel is not None else ""
-
-
-# ---------------------------------------------------------------- body
-
-def _read_json_body(handler: Any, limit: int) -> dict[str, Any]:
-    """按上限读 JSON 对象；超限 413（并断开连接）；坏 JSON / 非对象 400。空 body → {}。
-    TASK-075：带 Transfer-Encoding（如 chunked）→ 411 length_required 并断开，绝不当成空 body 继续处理。"""
-    if handler.headers.get("Transfer-Encoding") is not None:
-        raise HttpError(411, "length_required", "不支持 Transfer-Encoding，请使用 Content-Length", close=True)
-    try:
-        length = int(handler.headers.get("Content-Length") or 0)
-    except (TypeError, ValueError):
-        raise HttpError(400, "invalid_body", "Content-Length 非法")
-    if length < 0:
-        raise HttpError(400, "invalid_body", "Content-Length 非法")
-    if length > limit:
-        raise HttpError(413, "payload_too_large", f"请求体超过 {limit} 字节上限")
-    if length == 0:
-        return {}
-    try:
-        raw = handler.rfile.read(length)
-    except OSError:
-        raise HttpError(400, "invalid_body", "读取请求体失败")
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        raise HttpError(400, "invalid_json", "请求体不是合法 JSON")
-    if not isinstance(parsed, dict):
-        raise HttpError(400, "invalid_json", "请求体必须是 JSON 对象")
-    return parsed
-
-
-def _drain_body(handler: Any, limit: int) -> None:
-    """对不需要 body 的路由也读掉（≤limit），保证 keep-alive 连接干净；超限则标记断开。"""
-    try:
-        length = int(handler.headers.get("Content-Length") or 0)
-    except (TypeError, ValueError):
-        length = 0
-    if length <= 0:
-        return
-    if length > limit:
-        handler.close_connection = True
-        return
-    try:
-        handler.rfile.read(length)
-    except OSError:
-        handler.close_connection = True
-
-
-def _str(body: Mapping[str, Any], key: str) -> str:
-    value = body.get(key)
-    if value is None:
-        return ""
-    if not isinstance(value, str):
-        raise HttpError(400, "invalid", f"{key} 必须是字符串")
-    return value
 
 
 # ---------------------------------------------------------------- 会话
@@ -1010,81 +830,17 @@ def _route_upload(handler: Any, data_dir: Path, session: Session, body: Mapping[
     _json(handler, 201, {"upload": _upload_view(up)})
 
 
-# ---------------------------------------------------------------- 静态入口
-
-def _unsafe_segment_form(text: str) -> bool:
-    """单个阶段的危险形态：. / .. / 隐藏文件 / 含分隔符 / 盘符冒号 / 空字节或控制字符。"""
-    return (text in (".", "..") or text.startswith(".") or "/" in text or "\\" in text
-            or ":" in text or any(ord(ch) < 0x20 for ch in text))
-
-
-def _decode_static_segment(raw: str) -> str | None:
-    """TASK-078：对 /portal/ 后的一段做多轮 unquote（原文 + 至少两次解码），任一阶段命中危险形态 ⇒ None。
-
-    返回**解码一次**后的段名（标准 URL 语义，%20 等正常编码可用）；解到第 _STATIC_DECODE_ROUNDS 轮
-    仍在变化（多重编码）一律视为可疑 ⇒ None。
-    """
-    stage = raw
-    once: str | None = None
-    for _ in range(_STATIC_DECODE_ROUNDS):
-        if _unsafe_segment_form(stage):
-            return None
-        decoded = urllib.parse.unquote(stage)
-        if once is None:
-            once = decoded
-        if decoded == stage:
-            return once
-        stage = decoded
-    return None
+# ---------------------------------------------------------------- 静态入口（v1.6.0 委托 http_support）
 
 
 def serve_static(handler: Any, path: str) -> None:
-    """`/portal/`、`/portal/<path>`：从 fde-portal/dist 提供；SPA 回退 index.html；绝不越出 dist。
-
-    v1.2.0：`/portal/healthz` 与 `/portal/readyz` 作为 Portal-only 隔离进程的云原生探针，
-    零写盘、免认证、零敏感信息，且不依赖前端 dist 是否已构建。
-    """
-    if path == "/portal/healthz":
-        from v2.console import observability as obs_mod
-
-        _json(handler, 200, obs_mod.build_healthz_payload(service="bandi-fde-portal"))
-        return
-    if path == "/portal/readyz":
-        from v2.console import observability as obs_mod
-
-        status_code, payload = obs_mod.build_readyz_payload(
-            _data_dir(handler),
-            portal_only=True,
-            service="bandi-fde-portal",
-        )
-        _json(handler, status_code, payload)
-        return
-    try:
-        root = Path(PORTAL_DIST).resolve()
-        if not (root / "index.html").is_file():
-            _respond(handler, 404, "Portal 前端未构建：请先在 fde-portal 下运行 npm run build".encode("utf-8"),
-                     "text/plain; charset=utf-8")
-            return
-        relative = path[len("/portal"):].lstrip("/")
-        # 任何 .. / 隐藏文件 / 反斜杠 / 盘符段（含任一解码阶段，TASK-078）一律 404（不回退，避免掩盖探测）
-        decoded = [_decode_static_segment(s) for s in relative.split("/") if s]
-        if any(seg is None for seg in decoded):
-            _respond(handler, 404, b"not found", "text/plain; charset=utf-8")
-            return
-        segments = [seg for seg in decoded if seg]
-        target = (root / "/".join(segments)).resolve() if segments else root / "index.html"
-        if target != root and root not in target.parents:
-            _respond(handler, 404, b"not found", "text/plain; charset=utf-8")
-            return
-        if not target.is_file():
-            target = root / "index.html"   # SPA fallback
-        body = target.read_bytes()
-        suffix = target.suffix.lower()
-        ctype = _STATIC_TYPES.get(suffix, "application/octet-stream")
-        _respond(handler, 200, body, ctype, cache=suffix != ".html")
-    except Exception as exc:  # noqa: BLE001
-        _respond(handler, 500, f"Portal 静态资源错误：{type(exc).__name__}".encode("utf-8"),
-                 "text/plain; charset=utf-8")
+    """`/portal/` 静态资源服务与 `/portal/healthz`、`/portal/readyz` 探针（支持 monkeypatch PORTAL_DIST）。"""
+    portal_http_support.serve_portal_static(
+        handler,
+        path,
+        portal_dist=Path(PORTAL_DIST),
+        data_dir=_data_dir(handler),
+    )
 
 
 def is_portal_api(path: str) -> bool:
