@@ -147,7 +147,10 @@ function openSocket(wsUrl) {
 
 async function evalJs(conn, expr) {
   const res = await conn.send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
-  if (res.exceptionDetails) throw new Error(redact(res.exceptionDetails.text || "JS eval error"));
+  if (res.exceptionDetails) {
+    const detail = res.exceptionDetails.exception?.description || res.exceptionDetails.text || "JS eval error";
+    throw new Error(redact(detail));
+  }
   return res.result ? res.result.value : undefined;
 }
 

@@ -1,0 +1,533 @@
+"""FDE CLI 核心交付域子命令：Engagement / ARD / Evidence / Packet / Manifest / Handover / POC / Shadow / DataOpp / Scorecard / Quota / D-031 Index。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+from v2.fde import api as fde_api
+from v2.fde import change_quota_realism as fde_quota_realism
+from v2.fde import data_opportunity as fde_data_opp
+from v2.fde import handover_bundle as fde_bundle
+from v2.fde import index_cache as fde_index_cache
+from v2.fde import pg_readonly_intake as fde_pg_intake
+from v2.fde import poc_shadow as fde_poc_shadow
+from v2.fde import solution_manifest as fde_manifest
+from v2.fde import trace as fde_trace
+from v2.fde import value_operate as fde_value_op
+from v2.fde import writer as fde_writer
+
+from .common import emit
+
+
+def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
+    p_create = sub.add_parser("create", parents=[common], help="新建 Draft 态 Engagement")
+    p_create.add_argument("--tenant", required=True)
+    p_create.add_argument("--engagement", required=True)
+    p_create.add_argument("--customer", required=True)
+    p_create.add_argument("--title", required=True)
+    p_create.add_argument("--data-level", default="L3")
+    p_create.add_argument("--nda", default="")
+    p_create.add_argument("--sow", default="")
+    p_create.add_argument("--dri", default="")
+    p_create.add_argument("--compliance", default="")
+
+    p_act = sub.add_parser("activate", parents=[common], help="D-003 准入校验并激活 Engagement")
+    p_act.add_argument("engagement")
+    p_act.add_argument("--nda", default="")
+    p_act.add_argument("--sow", default="")
+    p_act.add_argument("--dri", default="")
+    p_act.add_argument("--compliance", default="")
+    p_act.add_argument("--actor", default="fde@local")
+
+    p_ard = sub.add_parser("ard-create", parents=[common], help="从 JSON 文件新建下一个版本 ARD")
+    p_ard.add_argument("engagement")
+    p_ard.add_argument("--input", required=True, help="含 problem/scope/non_goals/acceptance 的 JSON 文件")
+
+    p_lock = sub.add_parser("ard-lock", parents=[common], help="锁定指定或最新 ARD 版本")
+    p_lock.add_argument("engagement")
+    p_lock.add_argument("--version", type=int, default=None)
+
+    p_ev = sub.add_parser("evidence-add", parents=[common], help="登记内部 Evidence（默认 internal）")
+    p_ev.add_argument("engagement")
+    p_ev.add_argument("--id", required=True)
+    p_ev.add_argument("--ac", action="append", required=True, help="关联 AC ID（可重复）")
+    p_ev.add_argument("--kind", required=True)
+    p_ev.add_argument("--ref", required=True)
+    p_ev.add_argument("--sha256", default="")
+
+    p_inv = sub.add_parser("evidence-invalidate", parents=[common], help="作废既有 Evidence（不删文件）")
+    p_inv.add_argument("engagement")
+    p_inv.add_argument("evidence_id")
+    p_inv.add_argument("--by", required=True)
+    p_inv.add_argument("--reason", default="invalidated")
+
+    p_pkt = sub.add_parser("packet-save", parents=[common], help="组装 GoLivePacket（draft/ready）")
+    p_pkt.add_argument("engagement")
+    p_pkt.add_argument("--evidence", action="append", default=[], help="有效证据 ID（可重复）")
+    p_pkt.add_argument("--status", default="ready", choices=("draft", "ready"))
+
+    p_pro = sub.add_parser("promote-task", parents=[common], help="将 done/verified 任务转为内部 Evidence")
+    p_pro.add_argument("engagement")
+    p_pro.add_argument("task_id")
+    p_pro.add_argument("--ac", action="append", default=None, help="覆盖关联 AC ID（可重复）")
+    p_pro.add_argument("--kind", default="task_delivery")
+    p_pro.add_argument("--id", default="")
+
+    p_tr = sub.add_parser("trace", parents=[common], help="查看 Engagement 的 Task ↔ AC 追溯链")
+    p_tr.add_argument("engagement")
+
+    p_ms = sub.add_parser("manifest-save", parents=[common], help="保存 SolutionManifest（D-014/D-015/D-038）")
+    p_ms.add_argument("engagement")
+    p_ms.add_argument("--version", required=True, help="交付物 SemVer，如 0.1.0")
+    p_ms.add_argument("--core-version", required=True, help="班底核心 SemVer，如 0.2.0")
+    p_ms.add_argument("--tier", required=True, choices=("L0", "L1", "L2", "L3"), help="定制层级 L0-L3")
+    p_ms.add_argument(
+        "--kind",
+        default="agent_app",
+        choices=("agent_app", "workflow", "integration", "mini_system"),
+        help="交付类型",
+    )
+    p_ms.add_argument("--rollback-ref", required=True, help="回滚引用/tag")
+    p_ms.add_argument("--runbook-ref", default="", help="Runbook 引用")
+    p_ms.add_argument("--extensions-file", default="", help="可选扩展清单 JSON 文件")
+    p_ms.add_argument("--notes", default="")
+    p_ms.add_argument("--by", default="fde@local")
+
+    p_mshow = sub.add_parser("manifest-show", parents=[common], help="查看 SolutionManifest")
+    p_mshow.add_argument("engagement")
+
+    p_hexp = sub.add_parser("handover-export", parents=[common], help="导出可离线验真的交接 ZIP 包")
+    p_hexp.add_argument("engagement")
+    p_hexp.add_argument("--out", required=True, help="输出 ZIP 文件路径")
+    p_hexp.add_argument("--include-internal", action="store_true", default=False, help="可选包含内部证据元数据")
+
+    p_hver = sub.add_parser("handover-verify", parents=[common], help="独立离线验真交接 ZIP 包")
+    p_hver.add_argument("bundle_zip", help="待验真的 ZIP 路径")
+
+    p_pg = sub.add_parser("pg-intake-build", parents=[common], help="将只读 PG 采样 JSON 转为脱敏 L3 入场包（待 DBA 复核）")
+    p_pg.add_argument("--input", required=True, help="含 tables 与 queries 的采样 JSON 文件")
+    p_pg.add_argument("--out-dir", required=True, help="输出五文件入场包目录")
+    p_pg.add_argument("--package-id", required=True)
+    p_pg.add_argument("--source-system", default="pg-readonly")
+    p_pg.add_argument("--owner", default="fde@local")
+    p_pg.add_argument("--window-start", required=True)
+    p_pg.add_argument("--window-end", required=True)
+    p_pg.add_argument("--reviewer", default="fde@local", help="脱敏复核人")
+
+    p_poc = sub.add_parser("poc-save", parents=[common], help="创建/更新 POC Contract（D-043/D-044，默认 14 天）")
+    p_poc.add_argument("engagement")
+    p_poc.add_argument("--goal", required=True)
+    p_poc.add_argument("--falsify", action="append", required=True, help="预先证伪条件（可重复）")
+    p_poc.add_argument("--dri", required=True)
+    p_poc.add_argument("--lead", required=True)
+    p_poc.add_argument("--start-date", required=True, help="YYYY-MM-DD")
+    p_poc.add_argument("--days", type=int, default=14)
+    p_poc.add_argument("--ext-by", default="", help="超 14 天必填延期审批人")
+    p_poc.add_argument("--ext-reason", default="", help="超 14 天必填延期理由")
+
+    p_poc_dec = sub.add_parser("poc-decide", parents=[common], help="由客户 DRI 与 FDE Lead 联合落定 POC 决策")
+    p_poc_dec.add_argument("engagement")
+    p_poc_dec.add_argument("--decision", required=True, choices=("go", "conditional_go", "no_go"))
+    p_poc_dec.add_argument("--dri-signoff", required=True)
+    p_poc_dec.add_argument("--lead-signoff", required=True)
+    p_poc_dec.add_argument("--note", default="")
+
+    p_sh = sub.add_parser("shadow-record", parents=[common], help="追加 ShadowRun 影子/灰度运行记录（D-006/D-046）")
+    p_sh.add_argument("engagement")
+    p_sh.add_argument("--run-id", required=True)
+    p_sh.add_argument("--stage", default="shadow", choices=("sandbox_replay", "shadow", "canary", "full_cutover"))
+    p_sh.add_argument("--samples", type=int, required=True)
+    p_sh.add_argument("--divergences", type=int, required=True)
+    p_sh.add_argument("--critical-errors", type=int, default=0)
+    p_sh.add_argument("--rollback-tested", action="store_true", default=False)
+    p_sh.add_argument("--stop-triggered", action="store_true", default=False)
+    p_sh.add_argument("--canary-pct", type=int, default=None, help="金丝雀流量比例 1..25（仅 stage=canary）")
+    p_sh.add_argument("--high-risk-irreversible", action="store_true", default=False, help="标记高风险不可逆动作（禁止自动 full_cutover）")
+    p_sh.add_argument("--stop-condition", action="append", default=None, help="停止/回退条件（可重复）")
+    p_sh.add_argument("--verdict", required=True, choices=("pass", "fail", "aborted"))
+    p_sh.add_argument("--evidence-ref", required=True)
+    p_sh.add_argument("--operator", default="fde@local")
+
+    p_sh_sum = sub.add_parser("shadow-summary", parents=[common], help="查看 ShadowRun 与四段灰度硬门摘要")
+    p_sh_sum.add_argument("engagement")
+
+    p_opp = sub.add_parser("data-opportunity-save", parents=[common], help="从 JSON 文件保存 Data Opportunity Map（D-029）")
+    p_opp.add_argument("engagement")
+    p_opp.add_argument("--input", required=True, help="含 sources/summary 的 JSON 文件")
+    p_opp.add_argument("--by", default="fde@local")
+
+    p_sc = sub.add_parser("scorecard-save", parents=[common], help="从 JSON 文件保存七维验收记分卡（D-035/D-033/D-037）")
+    p_sc.add_argument("engagement")
+    p_sc.add_argument("--input", required=True, help="含 dimensions/goodhart_guardrails/adoption_plan/operate_config 的 JSON 文件")
+    p_sc.add_argument("--by", default="fde@local")
+
+    p_plr = sub.add_parser("post-launch-review-add", parents=[common], help="追加 30/60/90 天运营与价值复盘（D-035/D-037）")
+    p_plr.add_argument("engagement")
+    p_plr.add_argument("--review-id", required=True)
+    p_plr.add_argument("--window", required=True, choices=("30d", "60d", "90d"))
+    p_plr.add_argument("--adoption-rate", type=float, required=True)
+    p_plr.add_argument("--value-summary", required=True)
+    p_plr.add_argument("--regression-passed", action="store_true", default=False)
+    p_plr.add_argument("--drift-detected", action="store_true", default=False)
+    p_plr.add_argument("--p0", type=int, default=0)
+    p_plr.add_argument("--p1", type=int, default=0)
+    p_plr.add_argument("--decision", required=True, choices=("continue", "tune", "rollback"))
+    p_plr.add_argument("--reviewer", default="fde@local")
+
+    p_qr = sub.add_parser("quota-renegotiate", parents=[common], help="签认 D-004 10%% 变更配额重谈并刷新基线")
+    p_qr.add_argument("engagement")
+    p_qr.add_argument("--baseline-points", type=int, required=True)
+    p_qr.add_argument("--approved-by", required=True)
+    p_qr.add_argument("--note", required=True)
+    p_qr.add_argument("--ratio", type=float, default=0.10)
+
+    # v1.2.0 D-031 可丢弃 SQLite 只读索引投影管理
+    sub.add_parser("index-status", parents=[common], help="查看 D-031 可丢弃 SQLite 只读索引状态（只读）")
+    sub.add_parser("index-rebuild", parents=[common], help="从文件真源原子重建 D-031 可丢弃 SQLite 只读索引")
+    sub.add_parser("index-verify", parents=[common], help="逐字段对账 SQLite 索引与文件真源一致性（只读）")
+    sub.add_parser("index-drop", parents=[common], help="丢弃可重建 SQLite 索引缓存（不影响文件真源）")
+
+
+def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | None:
+    cmd = args.cmd
+    if cmd == "create":
+        res = fde_writer.create_engagement(
+            data_dir,
+            tenant_id=args.tenant,
+            engagement_id=args.engagement,
+            customer=args.customer,
+            title=args.title,
+            data_level=args.data_level,
+            nda_ref=args.nda,
+            sow_ref=args.sow,
+            client_dri=args.dri,
+            compliance_path=args.compliance,
+        )
+        emit(res, as_json, f"已创建 Engagement {args.engagement}（stage=draft, level={res['engagement']['data_level']}）")
+        return 0
+
+    if cmd == "activate":
+        res = fde_writer.activate_engagement(
+            data_dir,
+            args.engagement,
+            nda_ref=args.nda,
+            sow_ref=args.sow,
+            client_dri=args.dri,
+            compliance_path=args.compliance,
+            actor=args.actor,
+        )
+        emit(res, as_json, f"已激活 Engagement {args.engagement}（stage={res['engagement']['stage']}）")
+        return 0
+
+    if cmd == "ard-create":
+        raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise fde_writer.FdeWriteError("invalid", "ARD JSON 必须是对象")
+        ard = fde_writer.create_ard(
+            data_dir,
+            args.engagement,
+            problem=raw.get("problem", ""),
+            scope=raw.get("scope", ""),
+            non_goals=raw.get("non_goals") or [],
+            acceptance=raw.get("acceptance") or [],
+            assumptions=raw.get("assumptions") or [],
+        )
+        emit({"ard": ard.as_dict()}, as_json, f"已创建 ARD v{ard.version}（status={ard.status}）")
+        return 0
+
+    if cmd == "ard-lock":
+        ard = fde_writer.lock_ard(data_dir, args.engagement, version=args.version)
+        emit({"ard": ard.as_dict()}, as_json, f"已锁定 ARD v{ard.version}")
+        return 0
+
+    if cmd == "evidence-add":
+        ev = fde_writer.record_evidence(
+            data_dir,
+            args.engagement,
+            evidence_id=args.id,
+            ac_ids=args.ac,
+            kind=args.kind,
+            ref=args.ref,
+            sha256=args.sha256,
+        )
+        emit({"evidence": ev.as_dict()}, as_json, f"已登记 Evidence {ev.evidence_id}（visibility=internal）")
+        return 0
+
+    if cmd == "evidence-invalidate":
+        ev = fde_writer.invalidate_evidence(
+            data_dir,
+            args.engagement,
+            args.evidence_id,
+            invalidated_by=args.by,
+            reason=args.reason,
+        )
+        emit({"evidence": ev.as_dict()}, as_json, f"已作废 Evidence {ev.evidence_id}")
+        return 0
+
+    if cmd == "packet-save":
+        pkt = fde_writer.upsert_packet(
+            data_dir, args.engagement, evidence_ids=args.evidence, status=args.status,
+        )
+        emit({"packet": pkt.as_dict()}, as_json, f"已保存 GoLivePacket（status={pkt.status}, evidence={len(pkt.evidence_ids)}）")
+        return 0
+
+    if cmd == "promote-task":
+        ev = fde_trace.promote_task_to_evidence(
+            data_dir,
+            args.engagement,
+            args.task_id,
+            ac_ids=args.ac,
+            kind=args.kind,
+            evidence_id=args.id,
+        )
+        emit({"evidence": ev.as_dict()}, as_json, f"已将任务 {args.task_id} 转为内部 Evidence {ev.evidence_id}")
+        return 0
+
+    if cmd == "trace":
+        detail = fde_api.engagement_detail(data_dir, args.engagement)
+        out = {
+            "engagement_id": args.engagement,
+            "linked_tasks": detail["linked_tasks"],
+            "ac_trace": detail["ac_trace"],
+        }
+        emit(
+            out,
+            as_json,
+            f"Engagement {args.engagement}：关联任务 {len(out['linked_tasks'])} 条，AC 追溯 {len(out['ac_trace'])} 条",
+        )
+        return 0
+
+    if cmd == "manifest-save":
+        extensions: list[dict[str, Any]] = []
+        if args.extensions_file:
+            loaded_ext = json.loads(Path(args.extensions_file).read_text(encoding="utf-8"))
+            if not isinstance(loaded_ext, list):
+                raise fde_manifest.ManifestError("invalid", "extensions JSON 必须是列表")
+            extensions = loaded_ext
+        manifest = fde_manifest.save_solution_manifest(
+            data_dir,
+            args.engagement,
+            version=args.version,
+            core_version=args.core_version,
+            customization_tier=args.tier,
+            deliverable_kind=args.kind,
+            extensions=extensions,
+            rollback_ref=args.rollback_ref,
+            runbook_ref=args.runbook_ref,
+            notes=args.notes,
+            updated_by=args.by,
+        )
+        emit(
+            {"solution_manifest": manifest},
+            as_json,
+            f"已保存 SolutionManifest v{manifest['version']}（tier={manifest['customization_tier']}, upgrade_supported={manifest['upgrade_supported']}）",
+        )
+        return 0
+
+    if cmd == "manifest-show":
+        manifest = fde_manifest.load_solution_manifest(data_dir, args.engagement)
+        emit(
+            {"solution_manifest": manifest},
+            as_json,
+            "尚无 SolutionManifest" if manifest is None else f"SolutionManifest status={manifest['status']} tier={manifest.get('customization_tier', '-')}",
+        )
+        return 0
+
+    if cmd == "handover-export":
+        res = fde_bundle.export_handover_bundle(
+            data_dir,
+            args.engagement,
+            Path(args.out),
+            include_internal=bool(args.include_internal),
+        )
+        emit(
+            {"bundle": res},
+            as_json,
+            f"已导出交接包 {res['filename']}（files={res['file_count']}, sha256={res['bundle_sha256'][:12]}）",
+        )
+        return 0
+
+    if cmd == "handover-verify":
+        res = fde_bundle.verify_handover_bundle(Path(args.bundle_zip))
+        emit(
+            {"verification": res},
+            as_json,
+            f"交接包验真通过：{res['engagement_id']}（files={res['file_count']}, sha256={res['bundle_sha256'][:12]}）",
+        )
+        return 0
+
+    if cmd == "pg-intake-build":
+        raw_cap = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        res = fde_pg_intake.build_desensitized_intake_package(
+            raw_cap,
+            Path(args.out_dir),
+            package_id=args.package_id,
+            source_system=args.source_system,
+            owner=args.owner,
+            window_start=args.window_start,
+            window_end=args.window_end,
+            anonymization_reviewer=args.reviewer,
+        )
+        emit(
+            {"intake_package": res},
+            as_json,
+            f"已生成脱敏入场包 {res['package_id']}（queries={res['query_count']}, dba_decision={res['dba_decision']}, l3_acceptance=False）",
+        )
+        return 0
+
+    if cmd == "poc-save":
+        poc = fde_poc_shadow.save_poc_contract(
+            data_dir,
+            args.engagement,
+            goal=args.goal,
+            falsification_criteria=args.falsify,
+            client_dri=args.dri,
+            fde_lead=args.lead,
+            start_date=args.start_date,
+            duration_days=args.days,
+            extension_approved_by=args.ext_by,
+            extension_reason=args.ext_reason,
+        )
+        emit({"poc_contract": poc}, as_json, f"已保存 POC Contract（{poc['start_date']} ~ {poc['target_end_date']}）")
+        return 0
+
+    if cmd == "poc-decide":
+        poc = fde_poc_shadow.decide_poc_contract(
+            data_dir,
+            args.engagement,
+            decision=args.decision,
+            client_dri_signoff=args.dri_signoff,
+            fde_lead_signoff=args.lead_signoff,
+            decision_note=args.note,
+        )
+        emit({"poc_contract": poc}, as_json, f"已落定 POC 决策：{poc['decision']}")
+        return 0
+
+    if cmd == "shadow-record":
+        rec = fde_poc_shadow.record_shadow_run(
+            data_dir,
+            args.engagement,
+            run_id=args.run_id,
+            stage=args.stage,
+            sample_count=args.samples,
+            divergence_count=args.divergences,
+            critical_errors=args.critical_errors,
+            rollback_tested=bool(args.rollback_tested),
+            stop_triggered=bool(args.stop_triggered),
+            verdict=args.verdict,
+            evidence_ref=args.evidence_ref,
+            operator=args.operator,
+            canary_pct=args.canary_pct,
+            high_risk_irreversible=bool(args.high_risk_irreversible),
+            stop_conditions=args.stop_condition,
+        )
+        emit({"shadow_run": rec}, as_json, f"已登记 ShadowRun {rec['run_id']}（stage={rec['stage']}, verdict={rec['verdict']}）")
+        return 0
+
+    if cmd == "shadow-summary":
+        summary = fde_poc_shadow.summarize_shadow_readiness(data_dir, args.engagement)
+        emit({"shadow_summary": summary}, as_json, f"Shadow 硬门：ready={summary['shadow_gate_ready']}（runs={summary['run_count']}）")
+        return 0
+
+    if cmd == "data-opportunity-save":
+        raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise fde_data_opp.DataOpportunityError("invalid", "输入 JSON 必须是对象")
+        opp = fde_data_opp.save_data_opportunity_map(
+            data_dir,
+            args.engagement,
+            sources=raw.get("sources") or [],
+            summary=raw.get("summary") or "",
+            assessed_by=args.by,
+        )
+        emit({"data_opportunity": opp}, as_json, f"已保存 Data Opportunity Map v{opp['version']}（ready_for_ard={opp['ready_for_ard']}, highest={opp['highest_data_level']}）")
+        return 0
+
+    if cmd == "scorecard-save":
+        raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise fde_value_op.ValueOperateError("invalid", "输入 JSON 必须是对象")
+        sc = fde_value_op.save_scorecard(
+            data_dir,
+            args.engagement,
+            dimensions=raw.get("dimensions") or {},
+            goodhart_guardrails=raw.get("goodhart_guardrails") or [],
+            adoption_plan=raw.get("adoption_plan") or {},
+            operate_config=raw.get("operate_config") or {},
+            updated_by=args.by,
+        )
+        emit({"scorecard": sc}, as_json, f"已保存七维记分卡（avg={sc['average_score']}, operate_readiness={sc['operate_readiness']}）")
+        return 0
+
+    if cmd == "post-launch-review-add":
+        rec = fde_value_op.record_post_launch_review(
+            data_dir,
+            args.engagement,
+            review_id=args.review_id,
+            window=args.window,
+            actual_adoption_rate=args.adoption_rate,
+            value_summary=args.value_summary,
+            regression_passed=bool(args.regression_passed),
+            drift_detected=bool(args.drift_detected),
+            incidents={"p0": args.p0, "p1": args.p1, "p2": 0, "p3": 0},
+            decision=args.decision,
+            reviewer=args.reviewer,
+        )
+        emit({"review": rec}, as_json, f"已登记 {rec['window']} 运营复盘 {rec['review_id']}（decision={rec['decision']}）")
+        return 0
+
+    if cmd == "quota-renegotiate":
+        cfg = fde_quota_realism.record_quota_renegotiation(
+            data_dir,
+            args.engagement,
+            baseline_points=args.baseline_points,
+            approved_by=args.approved_by,
+            note=args.note,
+            max_change_ratio=args.ratio,
+        )
+        quota = fde_quota_realism.evaluate_change_quota(
+            data_dir, args.engagement, ac_total=cfg["baseline_points"],
+        )
+        emit({"change_quota": quota}, as_json, f"已刷新 {args.engagement} 变更配额基线={quota['baseline_points']}（上限 {quota['quota_limit']}）")
+        return 0
+
+    if cmd == "index-status":
+        st = fde_index_cache.index_status(data_dir)
+        emit(
+            {"index_status": st},
+            as_json,
+            f"D-031 索引：exists={st['exists']} fresh={st['fresh']} corrupt={st['corrupt']} count={st['engagement_count']}",
+        )
+        return 0
+
+    if cmd == "index-rebuild":
+        res = fde_index_cache.rebuild_index(data_dir)
+        emit(
+            {"index_rebuild": res},
+            as_json,
+            f"已重建 D-031 可丢弃只读索引（engagements={res['engagement_count']}, sha={res['source_fingerprint'][:12]}）",
+        )
+        return 0
+
+    if cmd == "index-verify":
+        res = fde_index_cache.verify_index_parity(data_dir)
+        emit(
+            {"index_verify": res},
+            as_json,
+            f"D-031 索引对账：parity_ok={res['parity_ok']} file={res['file_count']} index={res['index_count']} diff={len(res['diff_ids'])}",
+        )
+        return 0 if res["parity_ok"] else 2
+
+    if cmd == "index-drop":
+        res = fde_index_cache.drop_index(data_dir)
+        emit(
+            {"index_drop": res},
+            as_json,
+            f"已丢弃可重建 SQLite 索引（existed={res['existed']}, dropped={res['dropped']}）",
+        )
+        return 0
+
+    return None

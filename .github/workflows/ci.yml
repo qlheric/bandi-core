@@ -1,0 +1,79 @@
+name: Bandi FDE CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-gates-and-unit:
+    name: Policy, Contract, Supply-Chain & Unit Tests
+    runs-on: ubuntu-latest
+    env:
+      OPENSPEC_TELEMETRY: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync locked environment
+        run: uv sync --locked --extra dev
+
+      - name: Policy red-lines (R1/R2/R6/RECEIPTS/CREDENTIALS)
+        run: uv run python scripts/verify.py --level policy
+
+      - name: Contract drift verification
+        run: uv run python scripts/check_contract_drift.py
+
+      - name: Credential touchstone scan
+        run: uv run python scripts/touchstone.py
+
+      - name: Offline supply-chain & K8s/Helm security baseline
+        run: uv run python scripts/check_supply_chain.py
+
+      - name: Requirements traceability gate
+        run: uv run python scripts/dev_gate.py --only requirements --map docs/requirements-map.json --scope tracked
+
+      - name: Run Python unit test suite
+        run: uv run pytest tests/unit/ -q
+
+  frontend-builds:
+    name: Dual Frontend Builds & Lockfile Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install and build fde-ui
+        working-directory: fde-ui
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Install and build fde-portal
+        working-directory: fde-portal
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Audit production npm dependencies (high/critical)
+        run: |
+          npm --prefix fde-ui audit --omit=dev --audit-level=high
+          npm --prefix fde-portal audit --omit=dev --audit-level=high

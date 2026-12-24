@@ -411,7 +411,8 @@ def _next_action(
     return "等待客户验收签字"   # 兜底：理论不可达（ready ⇔ ac_ready ∧ approved）
 
 
-def list_engagements(data_dir: Path) -> list[dict[str, Any]]:
+def _list_engagements_from_files(data_dir: Path) -> list[dict[str, Any]]:
+    """文件优先真源直读（D-031 SSOT）：始终直接遍历 `<data_dir>/fde/engagements/`。"""
     root = _engagement_root(data_dir)
     items: list[dict[str, Any]] = []
     if not root.is_dir():
@@ -483,6 +484,57 @@ def list_engagements(data_dir: Path) -> list[dict[str, Any]]:
             }
         )
     return items
+
+
+def list_engagements(
+    data_dir: Path,
+    *,
+    tenant_id: str = "",
+    stage: str = "",
+    data_level: str = "",
+    customer: str = "",
+    q: str = "",
+) -> list[dict[str, Any]]:
+    """列出 Engagement 投影（D-031：命中新鲜可丢弃 SQLite 索引时只读加速，否则透明回退文件直读）。"""
+    from . import index_cache
+
+    cached = index_cache.query_engagements_index(
+        Path(data_dir),
+        tenant_id=tenant_id,
+        stage=stage,
+        data_level=data_level,
+        customer=customer,
+        q=q,
+    )
+    if cached is not None:
+        return cached
+
+    rows = _list_engagements_from_files(Path(data_dir))
+    if not any((tenant_id.strip(), stage.strip(), data_level.strip(), customer.strip(), q.strip())):
+        return rows
+    t_f = tenant_id.strip()
+    s_f = stage.strip()
+    l_f = data_level.strip().upper()
+    c_f = customer.strip()
+    q_f = q.strip().lower()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if t_f and str(row.get("tenant_id") or "") != t_f:
+            continue
+        if s_f and str(row.get("stage") or "") != s_f:
+            continue
+        if l_f and str(row.get("data_level") or "").upper() != l_f:
+            continue
+        if c_f and str(row.get("customer") or "") != c_f:
+            continue
+        if q_f:
+            hay = " ".join(
+                str(row.get(k) or "") for k in ("engagement_id", "customer", "title", "tenant_id")
+            ).lower()
+            if q_f not in hay:
+                continue
+        out.append(row)
+    return out
 
 
 def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:

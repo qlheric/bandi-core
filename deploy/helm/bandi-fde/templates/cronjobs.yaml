@@ -1,0 +1,110 @@
+{{- if .Values.cronjobs.patrol.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "bandi-fde.fullname" . }}-patrol
+  labels:
+    app.kubernetes.io/name: bandi-fde-patrol
+    {{- include "bandi-fde.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.cronjobs.patrol.schedule | quote }}
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: {{ .Values.securityContext.runAsNonRoot }}
+            runAsUser: {{ .Values.securityContext.runAsUser }}
+            runAsGroup: {{ .Values.securityContext.runAsGroup }}
+            fsGroup: {{ .Values.securityContext.fsGroup }}
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: patrol
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command:
+                - "python"
+                - "scripts/fde.py"
+                - "--data-dir"
+                - "/var/lib/bandi"
+                - "--json"
+                - "patrol-portfolio"
+              securityContext:
+                runAsNonRoot: true
+                readOnlyRootFilesystem: {{ .Values.securityContext.readOnlyRootFilesystem }}
+                allowPrivilegeEscalation: {{ .Values.securityContext.allowPrivilegeEscalation }}
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: data
+                  mountPath: /var/lib/bandi
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: {{ include "bandi-fde.claimName" . }}
+            - name: tmp
+              emptyDir:
+                sizeLimit: 64Mi
+{{- end }}
+---
+{{- if .Values.cronjobs.backup.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "bandi-fde.fullname" . }}-backup
+  labels:
+    app.kubernetes.io/name: bandi-fde-backup
+    {{- include "bandi-fde.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.cronjobs.backup.schedule | quote }}
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: {{ .Values.securityContext.runAsNonRoot }}
+            runAsUser: {{ .Values.securityContext.runAsUser }}
+            runAsGroup: {{ .Values.securityContext.runAsGroup }}
+            fsGroup: {{ .Values.securityContext.fsGroup }}
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command:
+                - "python"
+                - "-c"
+                - "import datetime, pathlib, subprocess, sys; ts = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ'); out = pathlib.Path('/var/lib/bandi/fde/backups') / f'backup-{ts}.zip'; raise SystemExit(subprocess.call([sys.executable, 'scripts/fde.py', '--data-dir', '/var/lib/bandi', '--json', 'backup-create', '--out', str(out)]))"
+              securityContext:
+                runAsNonRoot: true
+                readOnlyRootFilesystem: {{ .Values.securityContext.readOnlyRootFilesystem }}
+                allowPrivilegeEscalation: {{ .Values.securityContext.allowPrivilegeEscalation }}
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: data
+                  mountPath: /var/lib/bandi
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: {{ include "bandi-fde.claimName" . }}
+            - name: tmp
+              emptyDir:
+                sizeLimit: 64Mi
+{{- end }}

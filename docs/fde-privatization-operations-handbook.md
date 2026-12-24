@@ -117,6 +117,18 @@ python scripts/fde.py --data-dir /app/var patrol-portfolio --json
 
 ---
 
+## 6.5 Kubernetes / Helm 生产基线、云原生探针与 D-031 只读索引（v1.2.0）
+
+- **Kustomize / Helm 生产清单**：仓内已提供符合 Pod Security Standards Restricted（`runAsNonRoot`、`readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false`、`drop: [ALL]`、`seccompProfile: RuntimeDefault`）的 `deploy/k8s/` 与 `deploy/helm/bandi-fde/`，内置 Default-Deny `NetworkPolicy`（封禁任意公网出口，仅放行 DNS 与显式内网私网段）及 `patrol-portfolio` / `backup-create` 定时 `CronJob`。
+- **云原生探针与脱敏指标**：
+  - 内部 Console（18086）提供免鉴权脱敏 `GET /healthz` / `GET /readyz`，以及强鉴权（`X-Console-Token` 或 `Authorization: Bearer`）的 Prometheus Text 0.0.4 `GET /metrics`（仅输出低基数聚合计数，严禁包含客户名、`engagement_id`、路径或密钥）；
+  - 客户 Portal-only（18087）维持 TASK-070 隔离边界，仅额外暴露 `/portal/healthz` 与 `/portal/readyz`（`/healthz`、`/readyz`、`/metrics` 均保持 404）。
+- **严格云派发数据分级策略（D-007）**：私有化生产环境必须配置 `BANDI_STRICT_CLOUD_DATA_LEVEL=1`（K8s/Helm/Compose 基线默认开启），彻底关闭无归属未定级任务的云端模型派发历史豁免；未配置时 `preflight` 报 `warn`，严格模式显式禁用（`=0`）判 `fail`。
+- **D-031 可丢弃 SQLite 只读索引投影**：`<data_dir>/fde/.index/fde_index.sqlite3` 仅作为可随时删除重建的只读查询加速层，文件系统 `<data_dir>/fde/` 永远为唯一真相源；运维可通过 `fde.py index-rebuild` / `index-status` / `index-verify` / `index-drop` 或 `GET /api/fde/system/index`、`POST /api/fde/system/index/rebuild` 管理（备份归档自动排除 `.index/`）。
+- **离线供应链审计**：部署或 CI 前运行 `python scripts/check_supply_chain.py`，离线核验 `uv.lock`、`package-lock.json` 与容器/K8s/Helm 安全基线（退出码 `0` 全绿，`2` 违规）。
+
+---
+
 ## 7. 诚实交付边界声明（D-019 / D-007）
 
 - 本系统默认将所有客户项目按 `L3` fail-closed 防护，未显式通过 D-003 四项准入前处于 `draft` 态且禁止派单。

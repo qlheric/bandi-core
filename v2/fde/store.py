@@ -69,6 +69,9 @@ def _read(path: Path) -> dict[str, Any]:
 def save_engagement(data_dir: Path, item: Engagement) -> Path:
     path = engagement_dir(data_dir, item.engagement_id) / "engagement.json"
     _write(path, item.as_dict())
+    from . import index_cache
+
+    index_cache.maybe_refresh_index_after_write(Path(data_dir))
     return path
 
 
@@ -80,6 +83,9 @@ def load_engagement(data_dir: Path, engagement_id: str) -> Engagement:
 def save_ard(data_dir: Path, item: ARD) -> Path:
     path = engagement_dir(data_dir, item.engagement_id) / f"ard-v{item.version}.json"
     _write(path, item.as_dict())
+    from . import index_cache
+
+    index_cache.maybe_refresh_index_after_write(Path(data_dir))
     return path
 
 
@@ -95,6 +101,9 @@ def load_ard(data_dir: Path, engagement_id: str, version: int) -> ARD:
 def save_evidence(data_dir: Path, item: Evidence) -> Path:
     path = engagement_dir(data_dir, item.engagement_id) / "evidence" / f"{item.evidence_id}.json"
     _write(path, item.as_dict())
+    from . import index_cache
+
+    index_cache.maybe_refresh_index_after_write(Path(data_dir))
     return path
 
 
@@ -112,6 +121,9 @@ def load_evidence(data_dir: Path, engagement_id: str, evidence_id: str) -> Evide
 def save_packet(data_dir: Path, item: GoLivePacket) -> Path:
     path = engagement_dir(data_dir, item.engagement_id) / "go-live-packet.json"
     _write(path, item.as_dict())
+    from . import index_cache
+
+    index_cache.maybe_refresh_index_after_write(Path(data_dir))
     return path
 
 

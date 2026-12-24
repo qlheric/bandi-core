@@ -1,0 +1,314 @@
+"""FDE CLI 治理与私有化运维域子命令：Legal Hold / Purge / Templates / Operators / Airgap / Backup / Local Probe / Preflight。"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Any
+
+from v2.fde import airgap_ops as fde_airgap
+from v2.fde import data_lifecycle as fde_lifecycle_ops
+from v2.fde import local_executor as fde_local_exec
+from v2.fde import preflight as fde_preflight
+from v2.fde import team_auth as fde_team_auth
+from v2.fde import template_extract as fde_tpl_extract
+from v2.fde import template_lifecycle as fde_tpl_life
+
+from .common import REPO_ROOT, emit
+
+
+def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
+    p_lh = sub.add_parser("legal-hold", parents=[common], help="开启/解除/查询 Engagement 法务保全（D-047）")
+    p_lh.add_argument("engagement")
+    p_lh.add_argument("--enable", action="store_true", default=False)
+    p_lh.add_argument("--disable", action="store_true", default=False)
+    p_lh.add_argument("--reason", default="")
+    p_lh.add_argument("--actor", default="fde@local")
+
+    p_purge = sub.add_parser("purge", parents=[common], help="受控彻底删除 Engagement（受 Legal Hold 与二次确认保护）")
+    p_purge.add_argument("engagement")
+    p_purge.add_argument("--confirm", required=True, help="必须与 engagement ID 完全一致")
+    p_purge.add_argument("--reason", required=True)
+    p_purge.add_argument("--actor", default="fde@local")
+
+    p_tex = sub.add_parser("template-extract", parents=[common], help="从 Engagement 一键脱敏沉淀 pattern 模板（D-048/D-049）")
+    p_tex.add_argument("engagement")
+    p_tex.add_argument("--template-id", required=True)
+    p_tex.add_argument("--name", required=True)
+    p_tex.add_argument("--owner", required=True)
+    p_tex.add_argument("--version", default="0.1.0")
+    p_tex.add_argument("--verified-by", default="fde@local")
+
+    p_op_add = sub.add_parser("operator-add", parents=[common], help="新增团队命名操作员并签发一次性令牌（D-012/D-013）")
+    p_op_add.add_argument("--id", required=True, help="operator_id")
+    p_op_add.add_argument("--email", required=True)
+    p_op_add.add_argument("--name", required=True)
+    p_op_add.add_argument("--role", required=True, choices=("fde", "fde_lead", "reviewer", "tenant_admin", "auditor"))
+    p_op_add.add_argument("--scope", action="append", default=None, help="授权 Engagement 白名单（可重复；不填表示全范围）")
+
+    sub.add_parser("operator-list", parents=[common], help="列出团队命名操作员元数据（不含 token）")
+
+    p_op_rev = sub.add_parser("operator-revoke", parents=[common], help="撤销团队命名操作员令牌")
+    p_op_rev.add_argument("operator_id")
+
+    p_ag_b = sub.add_parser("airgap-build", parents=[common], help="构建离线气隙部署包（D-045，严禁夹带密钥与客户数据）")
+    p_ag_b.add_argument("--out", required=True, help="输出 ZIP 路径")
+    p_ag_b.add_argument("--version", default="1.2.0")
+
+    p_ag_v = sub.add_parser("airgap-verify", parents=[common], help="离线验真气隙部署包 SHA-256 与路径安全")
+    p_ag_v.add_argument("bundle", help="待验真 ZIP 路径")
+
+    p_bk_c = sub.add_parser("backup-create", parents=[common], help="创建 fde/portal 一致性校验备份包（D-047）")
+    p_bk_c.add_argument("--out", required=True, help="输出备份 ZIP 路径")
+
+    p_bk_d = sub.add_parser("backup-drill", parents=[common], help="在空沙箱目录执行备份恢复演练并验证事件链（D-047）")
+    p_bk_d.add_argument("backup", help="备份 ZIP 路径")
+    p_bk_d.add_argument("--sandbox", required=True, help="空沙箱恢复目录（禁止覆盖生产目录）")
+
+    p_tr = sub.add_parser("template-reuse", parents=[common], help="为模板派生新不可变版本并登记脱敏复用证据（D-048）")
+    p_tr.add_argument("template_id")
+    p_tr.add_argument("--base-version", required=True)
+    p_tr.add_argument("--new-version", required=True)
+    p_tr.add_argument("--engagement", required=True)
+    p_tr.add_argument("--customer-ref", required=True, help="脱敏匿名客户代号，如 cust-fin-01")
+    p_tr.add_argument("--evidence-ref", required=True)
+    p_tr.add_argument("--verified-by", required=True)
+    p_tr.add_argument("--failed", action="store_true", default=False)
+    p_tr.add_argument("--notes", default="")
+
+    p_tf = sub.add_parser("template-feedback", parents=[common], help="为模板派生新不可变版本并追加产品回流引用（D-048）")
+    p_tf.add_argument("template_id")
+    p_tf.add_argument("--base-version", required=True)
+    p_tf.add_argument("--new-version", required=True)
+    p_tf.add_argument("--knowledge", action="append", default=[])
+    p_tf.add_argument("--component", action="append", default=[])
+    p_tf.add_argument("--lesson", action="append", default=[])
+
+    p_trev = sub.add_parser("template-review", parents=[common], help="D-049 两阶段独立复核签认：为模板升格写入独立复核凭证")
+    p_trev.add_argument("template_id")
+    p_trev.add_argument("--base-version", required=True)
+    p_trev.add_argument("--to", required=True, choices=("accelerator", "certified_solution"))
+    p_trev.add_argument("--reviewer", required=True)
+    p_trev.add_argument("--decision", default="approved", choices=("approved", "rejected"))
+    p_trev.add_argument("--note", default="")
+
+    p_tp = sub.add_parser("template-promote", parents=[common], help="D-049 显式人审单步升格模板等级（契约硬门 + 独立复核禁自审）")
+    p_tp.add_argument("template_id")
+    p_tp.add_argument("--base-version", required=True)
+    p_tp.add_argument("--new-version", required=True)
+    p_tp.add_argument("--to", required=True, choices=("accelerator", "certified_solution"))
+    p_tp.add_argument("--actor", required=True)
+    p_tp.add_argument("--reviewed-by", required=True)
+    p_tp.add_argument("--reason", default="")
+    p_tp.add_argument("--require-verified-review", action="store_true", default=False, help="强制核验两阶段独立复核凭证")
+
+    p_lp = sub.add_parser("local-probe", parents=[common], help="只读探测私有化本地 OpenAI-compatible 推理端点（GET /v1/models）")
+    p_lp.add_argument("--profile", default="worker:local-qwen-airgap")
+
+    p_pre = sub.add_parser("preflight", parents=[common], help="执行全仓/私有化一键上线预检（存在 fail 项返回退出码 2）")
+    p_pre.add_argument("--engagement", default="", help="可选：叠加检查指定 Engagement 的发布与事件链就绪度")
+    p_pre.add_argument("--strict-privatization", action="store_true", default=False, help="严格私有化模式（要求非本地令牌文件且 SSO 配齐）")
+    p_pre.add_argument("--probe-local-llm", action="store_true", default=False, help="附加只读探测本地隔离模型端点（GET /v1/models）")
+    p_pre.add_argument("--scope", action="append", default=None, help="可选过滤 Engagement 白名单")
+
+
+def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | None:
+    cmd = args.cmd
+    if cmd == "legal-hold":
+        if args.enable and args.disable:
+            raise fde_lifecycle_ops.LifecycleError("invalid", "--enable 与 --disable 不可同时指定")
+        if args.enable or args.disable:
+            hold = fde_lifecycle_ops.set_legal_hold(
+                data_dir,
+                args.engagement,
+                enabled=bool(args.enable),
+                reason=args.reason,
+                actor=args.actor,
+            )
+        else:
+            hold = fde_lifecycle_ops.get_legal_hold(data_dir, args.engagement)
+        emit(
+            {"legal_hold": hold},
+            as_json,
+            f"Engagement {args.engagement} Legal Hold: enabled={hold['enabled']}",
+        )
+        return 0
+
+    if cmd == "purge":
+        rec = fde_lifecycle_ops.purge_engagement(
+            data_dir,
+            args.engagement,
+            confirm_engagement_id=args.confirm,
+            reason=args.reason,
+            actor=args.actor,
+        )
+        emit(
+            {"purge": rec},
+            as_json,
+            f"已彻底清理 Engagement {args.engagement}（removed_dirs={rec['removed_dirs']}，存证已入 deletion-ledger.jsonl）",
+        )
+        return 0
+
+    if cmd == "template-extract":
+        res = fde_tpl_extract.extract_and_save_pattern_template(
+            data_dir,
+            args.engagement,
+            template_id=args.template_id,
+            name=args.name,
+            owner=args.owner,
+            version=args.version,
+            verified_by=args.verified_by,
+        )
+        emit(
+            res,
+            as_json,
+            f"已从 {args.engagement} 脱敏沉淀 pattern 模板 {args.template_id}@{args.version}",
+        )
+        return 0
+
+    if cmd == "operator-add":
+        res = fde_team_auth.create_operator(
+            data_dir,
+            operator_id=args.id,
+            email=args.email,
+            name=args.name,
+            role=args.role,
+            engagement_scopes=args.scope,
+        )
+        emit(
+            res,
+            as_json,
+            f"已创建操作员 {res['operator']['operator_id']}（role={res['operator']['role']}）；一次性令牌仅本次返回，请妥善保管",
+        )
+        return 0
+
+    if cmd == "operator-list":
+        rows = fde_team_auth.list_operators(data_dir)
+        emit({"operators": rows}, as_json, f"命名操作员共 {len(rows)} 位")
+        return 0
+
+    if cmd == "operator-revoke":
+        op = fde_team_auth.revoke_operator(data_dir, args.operator_id)
+        emit({"operator": op}, as_json, f"已撤销操作员 {op['operator_id']}")
+        return 0
+
+    if cmd == "airgap-build":
+        meta = fde_airgap.build_airgap_bundle(REPO_ROOT, Path(args.out), release_version=args.version)
+        emit({"airgap_bundle": meta}, as_json, f"已构建气隙部署包 {meta['path']}（files={meta['file_count']}, sha256={meta['bundle_sha256'][:12]}）")
+        return 0
+
+    if cmd == "airgap-verify":
+        res = fde_airgap.verify_airgap_bundle(Path(args.bundle))
+        emit({"verification": res}, as_json, f"气隙包验真通过（version={res['release_version']}, files={res['file_count']}）")
+        return 0
+
+    if cmd == "backup-create":
+        meta = fde_airgap.create_data_backup(data_dir, Path(args.out))
+        emit({"backup": meta}, as_json, f"已生成一致性备份 {meta['path']}（files={meta['file_count']}, sha256={meta['bundle_sha256'][:12]}）")
+        return 0
+
+    if cmd == "backup-drill":
+        drill = fde_airgap.verify_and_restore_drill(Path(args.backup), Path(args.sandbox))
+        emit({"drill": drill}, as_json, f"恢复演练完成：passed={drill['drill_passed']}（engagements={len(drill['restored_engagements'])}, corrupt={len(drill['corrupt_items'])}）")
+        return 0 if drill["drill_passed"] else 2
+
+    if cmd == "template-reuse":
+        res = fde_tpl_life.record_reuse_evidence(
+            data_dir,
+            template_id=args.template_id,
+            base_version=args.base_version,
+            new_version=args.new_version,
+            engagement_id=args.engagement,
+            customer_ref=args.customer_ref,
+            success=not bool(args.failed),
+            evidence_ref=args.evidence_ref,
+            verified_by=args.verified_by,
+            notes=args.notes,
+        )
+        emit(
+            res,
+            as_json,
+            f"已登记模板复用：{res['saved']['template_id']}@{res['saved']['version']}（level={res['template']['level']}, reuses={res['report']['successful_reuses']}）",
+        )
+        return 0
+
+    if cmd == "template-feedback":
+        res = fde_tpl_life.record_product_feedback(
+            data_dir,
+            template_id=args.template_id,
+            base_version=args.base_version,
+            new_version=args.new_version,
+            knowledge_refs=args.knowledge,
+            component_refs=args.component,
+            lesson_refs=args.lesson,
+        )
+        emit(
+            res,
+            as_json,
+            f"已追加产品回流：{res['saved']['template_id']}@{res['saved']['version']}（feedback_refs={res['report']['feedback_ref_count']}）",
+        )
+        return 0
+
+    if cmd == "template-review":
+        rev = fde_tpl_life.record_promotion_review(
+            data_dir,
+            template_id=args.template_id,
+            base_version=args.base_version,
+            target_level=args.to,
+            reviewer=args.reviewer,
+            decision=args.decision,
+            note=args.note,
+        )
+        emit(
+            {"review": rev},
+            as_json,
+            f"已记录模板独立复核：{rev['template_id']}@{rev['base_version']} → {rev['target_level']}（decision={rev['decision']}, sha256={rev['attestation_sha256'][:12]}）",
+        )
+        return 0
+
+    if cmd == "template-promote":
+        res = fde_tpl_life.promote_template_level(
+            data_dir,
+            template_id=args.template_id,
+            base_version=args.base_version,
+            new_version=args.new_version,
+            target_level=args.to,
+            actor=args.actor,
+            reviewed_by=args.reviewed_by,
+            reason=args.reason,
+            require_verified_review=bool(args.require_verified_review),
+        )
+        emit(
+            res,
+            as_json,
+            f"模板升格完成：{res['saved']['template_id']}@{res['saved']['version']} → {res['template']['level']}",
+        )
+        return 0
+
+    if cmd == "local-probe":
+        probe = fde_local_exec.probe_local_endpoint(args.profile)
+        emit(
+            {"local_probe": probe},
+            as_json,
+            f"本地模型探测（{probe['executor']}）：reachable={probe['reachable']} host={probe['base_url_host'] or '—'} models={probe['models_count']} {probe['error']}",
+        )
+        return 0 if probe["reachable"] else 2
+
+    if cmd == "preflight":
+        report = fde_preflight.run_preflight(
+            REPO_ROOT,
+            data_dir,
+            engagement_id=args.engagement,
+            strict_privatization=bool(args.strict_privatization),
+            allowed_engagements=args.scope,
+            probe_local_llm=bool(args.probe_local_llm),
+        )
+        s = report["summary"]
+        emit(
+            {"preflight": report},
+            as_json,
+            f"交付预检完成：ready={report['ready']}（pass={s['pass']} / warn={s['warn']} / fail={s['fail']}，contract={report['contract_version']}）",
+        )
+        return 0 if report["ready"] else 2
+
+    return None

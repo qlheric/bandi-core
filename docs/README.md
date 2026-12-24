@@ -2,7 +2,8 @@
 
 ## 当前口径（先读）
 
-- [README](../README.md)：项目定位（`v1.1.0` 班底 FDE 交付 OS）、里程碑总览、运行入口与实测口径。
+- [README](../README.md)：项目定位（`v1.2.0` 班底 FDE 交付 OS）、里程碑总览、运行入口与实测口径。
+- [release-v1.2.0.md](release-v1.2.0.md)：`v1.2.0` K8s/Helm Restricted 基线、云原生探针与脱敏 `/metrics`、CI/供应链审计、结构瘦身、D-031 只读索引与云派发策略收口发布说明。
 - [release-v1.1.0.md](release-v1.1.0.md)：`v1.1.0` 私有化本地模型执行器桥、企业 OIDC RS256/JWKS 与全量 CLI/UI 对齐发布说明。
 - [release-v1.0.0.md](release-v1.0.0.md)：`v1.0.0` GA 正式版发布说明、双跨族终审清零表与全仓验收证据。
 - [fde-privatization-operations-handbook.md](fde-privatization-operations-handbook.md)：私有化双容器部署、受控密钥与 OIDC/SSO、气隙打包验真、8 项预检、一致性备份演练与回滚总册。

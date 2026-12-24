@@ -1,0 +1,68 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: bandi-fde-patrol-portfolio
+  namespace: bandi-fde
+  labels:
+    app.kubernetes.io/name: bandi-fde-patrol
+    app.kubernetes.io/part-of: bandi-fde
+spec:
+  schedule: "0 */6 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: bandi-fde-patrol
+            app.kubernetes.io/part-of: bandi-fde
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: patrol
+              image: bandi-fde:v1.2
+              imagePullPolicy: IfNotPresent
+              command:
+                - "python"
+                - "scripts/fde.py"
+                - "--data-dir"
+                - "/var/lib/bandi"
+                - "--json"
+                - "patrol-portfolio"
+              securityContext:
+                runAsNonRoot: true
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                requests:
+                  cpu: "100m"
+                  memory: "128Mi"
+                limits:
+                  cpu: "500m"
+                  memory: "512Mi"
+              volumeMounts:
+                - name: data
+                  mountPath: /var/lib/bandi
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: bandi-fde-data
+            - name: tmp
+              emptyDir:
+                sizeLimit: 64Mi

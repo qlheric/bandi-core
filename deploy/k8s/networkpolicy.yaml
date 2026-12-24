@@ -1,0 +1,106 @@
+# Default-Deny Ingress/Egress + 最小白名单放行（D-007 / D-045：禁止 L2/L3 集群访问公网）
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bandi-fde-default-deny
+  namespace: bandi-fde
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bandi-console-restricted-net
+  namespace: bandi-fde
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: bandi-console
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              bandi-fde/access: internal-ops
+      ports:
+        - protocol: TCP
+          port: 18086
+  egress:
+    # 仅允许集群 DNS 与显式内网私网 CIDR（本地 LLM / 内网 JWKS / Vault），严禁公网出口
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+            except:
+              - 169.254.0.0/16
+        - ipBlock:
+            cidr: 172.16.0.0/12
+        - ipBlock:
+            cidr: 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 8000
+        - protocol: TCP
+          port: 8200
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bandi-portal-restricted-net
+  namespace: bandi-fde
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: bandi-portal
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              bandi-fde/access: portal-ingress
+      ports:
+        - protocol: TCP
+          port: 18087
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+            except:
+              - 169.254.0.0/16
+        - ipBlock:
+            cidr: 172.16.0.0/12
+        - ipBlock:
+            cidr: 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 465
+        - protocol: TCP
+          port: 587
+        - protocol: TCP
+          port: 3310

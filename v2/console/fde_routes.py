@@ -76,6 +76,8 @@ from .fde_routes_governance import (
     serve_system_backup_drill,
     serve_template_extract,
 )
+from . import fde_routes_delivery as fde_delivery_routes
+from . import fde_routes_governance as fde_gov_routes
 from . import fde_routes_operations as fde_ops_routes
 
 
@@ -85,7 +87,7 @@ from . import fde_routes_operations as fde_ops_routes
 def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]]) -> bool:
     """分派 `GET /api/fde/**`（`parts` 以 `"fde"` 开头）；命中返回 True。"""
     if parts == ["fde", "engagements"]:
-        serve_engagements(handler)
+        serve_engagements(handler, query)
         return True
     if len(parts) >= 3 and parts[:2] == ["fde", "engagements"]:
         if not _check_engagement_scope(handler, urllib.parse.unquote(parts[2])):
@@ -153,24 +155,6 @@ def handle_fde_write(
     if not isinstance(getattr(handler, "_console_actor", None), fde_team_auth_mod.ActorContext):
         handler._send_coded_error(401, "unauthorized", "缺少已鉴权的操作员上下文")
         return True
-    if parts == ["fde", "operators"]:
-        serve_operator_create(handler, body)
-        return True
-    if parts == ["fde", "system", "backup"]:
-        serve_system_backup_drill(handler)
-        return True
-    if parts == ["fde", "agents"]:
-        serve_agent_register(handler, body)
-        return True
-    if parts == ["fde", "agents", "route"]:
-        serve_agent_route(handler, body)
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "agents"] and parts[3] == "transition":
-        serve_agent_transition(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "operators"] and parts[3] == "revoke":
-        serve_operator_revoke(handler, urllib.parse.unquote(parts[2]))
-        return True
     if parts == ["fde", "engagements"]:
         target_eid = str(body.get("engagement_id") or "").strip() if isinstance(body, Mapping) else ""
         if target_eid and not _check_engagement_scope(handler, target_eid):
@@ -182,102 +166,9 @@ def handle_fde_write(
             return True
     if fde_ops_routes.handle_operations_write(handler, parts, body):
         return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "activate":
-        serve_engagement_activate(handler, urllib.parse.unquote(parts[2]), body)
+    if fde_gov_routes.handle_governance_write(handler, parts, body):
         return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "ards":
-        serve_ard_create(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if (
-        len(parts) == 6
-        and parts[:2] == ["fde", "engagements"]
-        and parts[3] == "ards"
-        and parts[5] == "lock"
-    ):
-        serve_ard_lock(handler, urllib.parse.unquote(parts[2]), urllib.parse.unquote(parts[4]))
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "evidence":
-        serve_evidence_create(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if (
-        len(parts) == 6
-        and parts[:2] == ["fde", "engagements"]
-        and parts[3] == "evidence"
-        and parts[5] == "invalidate"
-    ):
-        serve_evidence_invalidate(
-            handler, urllib.parse.unquote(parts[2]), urllib.parse.unquote(parts[4]), body,
-        )
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "packet":
-        serve_packet_upsert(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "manifest":
-        serve_manifest_save(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "handover-bundle":
-        serve_handover_bundle_export(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "legal-hold":
-        serve_legal_hold_update(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "extract-template":
-        serve_template_extract(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "poc-contract":
-        serve_poc_contract_save(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if (
-        len(parts) == 5
-        and parts[:2] == ["fde", "engagements"]
-        and parts[3:] == ["poc-contract", "decide"]
-    ):
-        serve_poc_contract_decide(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "shadow-runs":
-        serve_shadow_run_record(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "data-opportunity":
-        serve_data_opportunity_save(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "scorecard":
-        serve_scorecard_save(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "post-launch-review":
-        serve_post_launch_review_record(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if (
-        len(parts) == 5
-        and parts[:2] == ["fde", "engagements"]
-        and parts[3:] == ["change-quota", "renegotiate"]
-    ):
-        serve_change_quota_renegotiate(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if (
-        len(parts) == 6
-        and parts[:2] == ["fde", "engagements"]
-        and parts[3] == "tasks"
-        and parts[5] == "promote"
-    ):
-        serve_task_promote(
-            handler, urllib.parse.unquote(parts[2]), urllib.parse.unquote(parts[4]), body,
-        )
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "dispatch-plan":
-        serve_engagement_dispatch_plan(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "eval-runs":
-        serve_eval_run_execute(handler, urllib.parse.unquote(parts[2]), body)
-        return True
-    if (
-        len(parts) == 6
-        and parts[:2] == ["fde", "engagements"]
-        and parts[3] == "eval-runs"
-        and parts[5] == "promote-agent"
-    ):
-        serve_eval_run_promote_agent(
-            handler, urllib.parse.unquote(parts[2]), urllib.parse.unquote(parts[4]), body,
-        )
+    if fde_delivery_routes.handle_delivery_write(handler, parts, body):
         return True
     if (
         len(parts) == 5
@@ -335,11 +226,23 @@ def handle_fde_write(
 # ================================================================ GET 处理器（含核心投影、Portal Admin 与模板只读）
 
 
-def serve_engagements(handler: Any) -> None:
-    """`GET /api/fde/engagements` —— FDE 项目列表（只读，按操作员 engagement_scopes 过滤）。"""
+def serve_engagements(handler: Any, query: Mapping[str, list[str]] | None = None) -> None:
+    """`GET /api/fde/engagements` —— FDE 项目列表（只读，按操作员 engagement_scopes 与可选条件过滤）。"""
     actor_ctx = _actor_context(handler)
+    qmap = query or {}
+    def _q(name: str) -> str:
+        vals = qmap.get(name) or []
+        raw = vals[0] if vals else ""
+        return raw.strip() if isinstance(raw, str) else ""
     try:
-        items = fde_api_mod.list_engagements(Path(handler.app.data_dir))
+        items = fde_api_mod.list_engagements(
+            Path(handler.app.data_dir),
+            tenant_id=_q("tenant_id"),
+            stage=_q("stage"),
+            data_level=_q("data_level"),
+            customer=_q("customer"),
+            q=_q("q"),
+        )
     except (OSError, ValueError):
         handler._send_coded_error(500, "fde_read_error", "读取 Engagement 列表失败")
         return

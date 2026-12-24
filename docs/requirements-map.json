@@ -1231,7 +1231,7 @@
         },
         {
           "file": "scripts/fde.py",
-          "line": 180
+          "line": 1
         },
         {
           "file": "fde-ui/src/components/V04DeliveryPanels.tsx",
@@ -1306,7 +1306,7 @@
         },
         {
           "file": "scripts/fde.py",
-          "line": 260
+          "line": 1
         },
         {
           "file": "openspec/contracts/fde-api-v0.5.schema.json",
@@ -1363,7 +1363,7 @@
         },
         {
           "file": "scripts/fde.py",
-          "line": 270
+          "line": 1
         },
         {
           "file": "scripts/smoke_v06_counterfactual_pg_docker.py",
@@ -1906,6 +1906,223 @@
         "test_oidc_rs256_jwks_file_url_rotation_and_security_redteam",
         "test_startup_secret_bridge_vault_kv2_and_sso_secret_file",
         "test_v11_http_cli_parity_eval_record_evidence_template_review_and_local_probe"
+      ]
+    },
+    {
+      "id": "R-FDE-V12-OPS-SLIMMING-INDEX-POLICY",
+      "text": "v1.2.0 私有化工业运维底座（/healthz /readyz 脱敏 Prometheus /metrics、PSS Restricted K8s/Helm 与 Default-Deny NetworkPolicy、离线供应链核查与 CI）、零破坏结构瘦身（server.py/fde_routes.py/scripts/fde.py/AdminView.tsx）、D-031 可丢弃 SQLite 只读索引投影缓存与 BANDI_STRICT_CLOUD_DATA_LEVEL 云派发策略收口",
+      "refs": [
+        {
+          "file": "v2/console/observability.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/runtime_probes.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/dispatch_routes.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/policy.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_delivery.py",
+          "line": 650
+        },
+        {
+          "file": "v2/console/fde_routes_governance.py",
+          "line": 445
+        },
+        {
+          "file": "v2/console/fde_routes_operations.py",
+          "line": 465
+        },
+        {
+          "file": "v2/portal/http_api.py",
+          "line": 1035
+        },
+        {
+          "file": "v2/fde/index_cache.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/api.py",
+          "line": 414
+        },
+        {
+          "file": "v2/fde/store.py",
+          "line": 65
+        },
+        {
+          "file": "v2/fde/airgap_ops.py",
+          "line": 260
+        },
+        {
+          "file": "v2/fde/preflight.py",
+          "line": 340
+        },
+        {
+          "file": "scripts/fde.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde_cli/__init__.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde_cli/common.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde_cli/core_cmds.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde_cli/delivery_cmds.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde_cli/ops_cmds.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/check_supply_chain.py",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/adminHelpers.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/views/AdminView.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/TeamGovernancePanel.tsx",
+          "line": 25
+        },
+        {
+          "file": ".github/workflows/ci.yml",
+          "line": 1
+        },
+        {
+          "file": ".gitignore",
+          "line": 44
+        },
+        {
+          "file": "deploy/docker-compose.yml",
+          "line": 1
+        },
+        {
+          "file": "deploy/.env.example",
+          "line": 1
+        },
+        {
+          "file": "deploy/k8s/kustomization.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/k8s/namespace.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/k8s/configmap.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/k8s/secret.example.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/k8s/pvc.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/k8s/deployment-console.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/k8s/deployment-portal.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/k8s/service.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/k8s/networkpolicy.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/k8s/cronjob-patrol.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/k8s/cronjob-backup.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/helm/bandi-fde/Chart.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/helm/bandi-fde/values.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/helm/bandi-fde/templates/_helpers.tpl",
+          "line": 1
+        },
+        {
+          "file": "deploy/helm/bandi-fde/templates/configmap.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/helm/bandi-fde/templates/pvc.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/helm/bandi-fde/templates/deployment-console.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/helm/bandi-fde/templates/deployment-portal.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/helm/bandi-fde/templates/service.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/helm/bandi-fde/templates/networkpolicy.yaml",
+          "line": 1
+        },
+        {
+          "file": "deploy/helm/bandi-fde/templates/cronjobs.yaml",
+          "line": 1
+        },
+        {
+          "file": "docs/fde-privatization-operations-handbook.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_probes_and_desensitized_prometheus_metrics_boundaries",
+        "test_supply_chain_and_k8s_baseline_passes_and_catches_tampering",
+        "test_structural_slimming_targets_and_compatibility",
+        "test_d031_disposable_sqlite_index_lifecycle_drift_corrupt_and_backup_exclusion",
+        "test_strict_cloud_data_level_policy_closure_and_preflight"
       ]
     }
   ]

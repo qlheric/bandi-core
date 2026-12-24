@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from v2.console import auth as console_auth_mod
+from v2.console import policy as console_policy_mod
 
 from . import (
     agent_routing,
@@ -29,6 +30,7 @@ from . import (
     capability_packs,
     dispatch_bridge,
     events as fde_events,
+    index_cache,
     local_executor,
     portfolio,
     secret_provider,
@@ -37,7 +39,7 @@ from . import (
     template_store,
 )
 
-PREFLIGHT_SCHEMA_VERSION = "1.1.0"
+PREFLIGHT_SCHEMA_VERSION = "1.2.0"
 CONTRACT_VERSION = "v1.0"
 CONTRACT_FILENAME = "fde-api-v1.0.schema.json"
 _KNOWN_SSO_MODES: frozenset[str] = frozenset({"disabled", "oidc_rs256", "oidc_hs256", "trusted_proxy"})
@@ -326,6 +328,9 @@ def _check_deploy_artifacts(repo_root: Path) -> dict[str, Any]:
     required_paths = (
         "deploy/Dockerfile",
         "deploy/docker-compose.yml",
+        "deploy/k8s/kustomization.yaml",
+        "deploy/k8s/networkpolicy.yaml",
+        "deploy/helm/bandi-fde/Chart.yaml",
         "docs/fde-privatization-operations-handbook.md",
     )
     missing: list[str] = []
@@ -350,12 +355,66 @@ def _check_deploy_artifacts(repo_root: Path) -> dict[str, Any]:
             "deploy_artifacts",
             "fail",
             "部署或运维交付件不完整（" + "；".join(parts) + "）",
-            "补齐非空 Dockerfile、docker-compose.yml 与私有化运维总册",
+            "补齐非空 Dockerfile、docker-compose.yml、K8s/Helm 基线与私有化运维总册",
         )
     return _check(
         "deploy_artifacts",
         "pass",
-        "私有化容器编排件（Dockerfile / docker-compose.yml）与运维总册齐全且非空",
+        "私有化容器编排件（Dockerfile / Compose / K8s / Helm）与运维总册齐全且非空",
+    )
+
+
+def _check_cloud_data_level_policy(strict_privatization: bool) -> dict[str, Any]:
+    """v1.2.0：核查 BANDI_STRICT_CLOUD_DATA_LEVEL 严格云端数据分级策略（消除历史无归属豁免债）。"""
+    raw = os.environ.get(console_policy_mod.STRICT_CLOUD_DATA_LEVEL_ENV, "").strip()
+    if console_policy_mod.is_strict_cloud_policy_enabled():
+        return _check(
+            "cloud_data_level_policy",
+            "pass",
+            "已启用 BANDI_STRICT_CLOUD_DATA_LEVEL=1（历史无归属任务未定级按 L3 fail-closed 禁止派云）",
+        )
+    if raw and raw.lower() in ("0", "false", "no", "off") and strict_privatization:
+        return _check(
+            "cloud_data_level_policy",
+            "fail",
+            "严格私有化模式下禁止显式关闭 BANDI_STRICT_CLOUD_DATA_LEVEL",
+            "将环境变量 BANDI_STRICT_CLOUD_DATA_LEVEL 设为 1",
+        )
+    return _check(
+        "cloud_data_level_policy",
+        "warn",
+        "未启用 BANDI_STRICT_CLOUD_DATA_LEVEL=1（无客户归属的遗留空任务仍沿用兼容豁免）",
+        "私有化生产建议配置 BANDI_STRICT_CLOUD_DATA_LEVEL=1 以彻底收口未定级云派发通道",
+    )
+
+
+def _check_index_projection(data_dir: Path) -> dict[str, Any]:
+    """v1.2.0：只读核查 D-031 可丢弃 SQLite 只读索引投影新鲜度与完整性（绝不写盘）。"""
+    st = index_cache.index_status(Path(data_dir))
+    if not st["exists"]:
+        return _check(
+            "index_projection",
+            "pass",
+            "未启用 D-031 可丢弃 SQLite 索引（直读文件真源；可按需运行 fde index-rebuild 启用只读加速）",
+        )
+    if st["corrupt"]:
+        return _check(
+            "index_projection",
+            "warn",
+            "可丢弃 SQLite 索引文件已损坏（系统已自动安全回退文件真源）",
+            "运行 fde index-rebuild 重建索引或 fde index-drop 清除损坏缓存",
+        )
+    if not st["fresh"]:
+        return _check(
+            "index_projection",
+            "warn",
+            "可丢弃 SQLite 索引与最新文件真源存在指纹漂移（系统已自动安全回退文件真源）",
+            "运行 fde index-rebuild 刷新索引或设置 BANDI_FDE_INDEX_AUTO_REFRESH=1",
+        )
+    return _check(
+        "index_projection",
+        "pass",
+        f"D-031 可丢弃 SQLite 只读索引新鲜有效（engagements={st['engagement_count']}, sha={st['source_fingerprint'][:12]}）",
     )
 
 
@@ -525,6 +584,11 @@ def run_preflight(
         _safe_run_check("capability_packs", _check_capability_packs),
         _safe_run_check("template_catalog_integrity", lambda: _check_template_catalog(Path(data_dir))),
         _safe_run_check("deploy_artifacts", lambda: _check_deploy_artifacts(Path(repo_root))),
+        _safe_run_check(
+            "cloud_data_level_policy",
+            lambda: _check_cloud_data_level_policy(bool(strict_privatization)),
+        ),
+        _safe_run_check("index_projection", lambda: _check_index_projection(Path(data_dir))),
     ]
     if probe_local_llm:
         checks.append(

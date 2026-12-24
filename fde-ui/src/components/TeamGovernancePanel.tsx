@@ -29,6 +29,7 @@ export function TeamGovernancePanel({
   onChanged?: () => void
 }) {
   const [operators, setOperators] = useState<TeamOperatorMeta[]>([])
+  const [, setOpListBusy] = useState(false)
   const [opBusy, setOpBusy] = useState(false)
   const [opErr, setOpErr] = useState('')
   const [opId, setOpId] = useState('')
@@ -66,12 +67,12 @@ export function TeamGovernancePanel({
   const [preReport, setPreReport] = useState<SystemPreflightReport | null>(null)
 
   const refreshOperators = () => {
-    setOpBusy(true)
+    setOpListBusy(true)
     setOpErr('')
     listOperators()
       .then((rows) => setOperators(rows))
       .catch((cause: unknown) => setOpErr(errorText(cause)))
-      .finally(() => setOpBusy(false))
+      .finally(() => setOpListBusy(false))
   }
 
   useEffect(() => {

@@ -1,6 +1,7 @@
 """老板 2026-11-16 确认的班底策略口径。"""
 from __future__ import annotations
 
+import os
 from typing import Any, Mapping
 
 DEFAULT_SLA_HOURS = 24
@@ -19,6 +20,14 @@ CLOUD_ALLOWED_LEVELS = frozenset({"L1"})
 DATA_LEVEL_RANK = {"L1": 1, "L2": 2, "L3": 3}
 #: 兜底等级：未知/缺失/非法一律按最严处理（fail-closed）。
 STRICTEST_DATA_LEVEL = "L3"
+#: v1.2.0：开启后连无归属标识的旧任务在未定级时也 fail-closed 禁止派发云模型（私有化生产默认开启）。
+STRICT_CLOUD_DATA_LEVEL_ENV = "BANDI_STRICT_CLOUD_DATA_LEVEL"
+_TRUTHY_FLAGS = frozenset({"1", "true", "yes", "on"})
+
+
+def is_strict_cloud_policy_enabled() -> bool:
+    """是否已开启严格云端派发数据分级策略（关闭历史无 engagement_id 豁免）。"""
+    return str(os.environ.get(STRICT_CLOUD_DATA_LEVEL_ENV, "")).strip().lower() in _TRUTHY_FLAGS
 
 
 def run_budget() -> dict[str, Any]:
@@ -88,21 +97,33 @@ def effective_data_level(engagement_level: Any, task_level: Any = "") -> str:
     return task if DATA_LEVEL_RANK[task] > DATA_LEVEL_RANK[eng] else eng
 
 
-def cloud_dispatch_blocker(task: Mapping[str, Any]) -> str:
-    """数据分级 → 云端模型派单闸。
+def cloud_dispatch_blocker(
+    task: Mapping[str, Any],
+    *,
+    strict_unclassified: bool | None = None,
+) -> str:
+    """数据分级 → 云端模型派单闸（v1.2.0 收口历史豁免债）。
 
-    新 FDE 任务带 ``engagement_id`` 时必须有 ``data_level``；未定级 ⇒ 拒绝。
-    L2/L3 禁止走云模型；L1 才允许。旧内部任务（无 engagement_id）保持兼容，
-    这是显式技术债，不声称旧链路已经 fail-closed。
+    1. 带 ``engagement_id``、``tenant_id`` 或 ``customer`` 的任务未定级 ⇒ 一律按 L3 拒绝；
+    2. 开启 ``BANDI_STRICT_CLOUD_DATA_LEVEL=1``（或显式 ``strict_unclassified=True``）时，
+       哪怕无归属标识的遗留任务未定级也按 L3 fail-closed 拒绝派发云模型；
+    3. L2/L3 禁止走云模型；L1 才允许。仅非严格模式下的纯无归属空任务保持旧单测兼容。
 
     TASK-074：带 ``engagement_id`` 的调用方应先用 ``effective_data_level`` 以
     Engagement 权威等级合成 ``data_level`` 再调用本函数。
     """
     engagement_id = str(task.get("engagement_id") or "").strip()
+    tenant_id = str(task.get("tenant_id") or "").strip()
+    customer = str(task.get("customer") or "").strip()
     level = _normalize_level(task.get("data_level"))
     if not level:
         if engagement_id:
             return "FDE 任务缺少 data_level：未定级按 L3，禁止派云模型"
+        if tenant_id or customer:
+            return "带客户归属标识（tenant_id/customer）的任务缺少 data_level：未定级按 L3，禁止派云模型"
+        strict = is_strict_cloud_policy_enabled() if strict_unclassified is None else bool(strict_unclassified)
+        if strict:
+            return "严格数据分级策略已启用（BANDI_STRICT_CLOUD_DATA_LEVEL=1）：未定级任务按 L3 拒绝派云模型"
         return ""
     if level not in DATA_LEVELS:
         return f"未知 data_level={level!r}；按 L3 拒绝"

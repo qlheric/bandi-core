@@ -449,3 +449,39 @@ def serve_engagement_dispatch_plan(handler: Any, engagement_id: str, body: Mappi
         handler._send_coded_error(FDE_WRITE_HTTP_STATUS.get(exc.code, 400), exc.code, str(exc))
         return
     handler._send_json(200, {"dispatch_plan": plan})
+
+
+def handle_governance_write(handler: Any, parts: list[str], body: Mapping[str, Any]) -> bool:
+    """分派治理/操作员/员工卡/法务保全 POST 写路由（v1.2.0 从 fde_routes.py 下沉瘦身）。"""
+    import urllib.parse
+
+    if parts == ["fde", "operators"]:
+        serve_operator_create(handler, body)
+        return True
+    if parts == ["fde", "system", "backup"]:
+        serve_system_backup_drill(handler)
+        return True
+    if parts == ["fde", "agents"]:
+        serve_agent_register(handler, body)
+        return True
+    if parts == ["fde", "agents", "route"]:
+        serve_agent_route(handler, body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "agents"] and parts[3] == "transition":
+        serve_agent_transition(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "operators"] and parts[3] == "revoke":
+        serve_operator_revoke(handler, urllib.parse.unquote(parts[2]))
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"]:
+        eid = urllib.parse.unquote(parts[2])
+        if parts[3] == "legal-hold":
+            serve_legal_hold_update(handler, eid, body)
+            return True
+        if parts[3] == "extract-template":
+            serve_template_extract(handler, eid, body)
+            return True
+        if parts[3] == "dispatch-plan":
+            serve_engagement_dispatch_plan(handler, eid, body)
+            return True
+    return False

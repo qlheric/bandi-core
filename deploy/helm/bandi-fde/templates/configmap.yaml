@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "bandi-fde.fullname" . }}-config
+  labels:
+    {{- include "bandi-fde.labels" . | nindent 4 }}
+data:
+  BANDI_ALLOW_CONTAINER_BIND: "1"
+  BANDI_DATA_DIR: "/var/lib/bandi"
+  BANDI_STRICT_CLOUD_DATA_LEVEL: {{ .Values.config.strictCloudDataLevel | quote }}
+  BANDI_FDE_INDEX_AUTO_REFRESH: {{ .Values.config.indexAutoRefresh | quote }}
+  BANDI_CONSOLE_TOKEN_FILE: "/run/secrets/bandi/console-token"
+  BANDI_SSO_MODE: {{ .Values.config.ssoMode | quote }}
+  BANDI_SSO_JWKS_FILE: "/run/secrets/bandi/jwks.json"
+  BANDI_SSO_ISSUER: {{ .Values.config.ssoIssuer | quote }}
+  BANDI_SSO_AUDIENCE: {{ .Values.config.ssoAudience | quote }}
+  PORTAL_PUBLIC_BASE_URL: {{ .Values.config.portalPublicBaseUrl | quote }}
+  PORTAL_COOKIE_SECURE: {{ .Values.config.portalCookieSecure | quote }}
+  PORTAL_TRUST_PROXY: {{ .Values.config.portalTrustProxy | quote }}

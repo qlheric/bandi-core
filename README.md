@@ -1,8 +1,8 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.1.0`）** —— 从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单（支持本地私有化 OpenAI-compatible 推理与跨家族独立评审）、确定性评测与客户双签验收、企业 OIDC RS256/JWKS 与气隙私有化交付到 Operate 自动回归巡检与多项目经营驾驶舱，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.2.0`）** —— 从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单（支持本地私有化 OpenAI-compatible 推理与跨家族独立评审）、确定性评测与客户双签验收、企业 OIDC RS256/JWKS 与 K8s/Helm 气隙私有化交付（含脱敏 Prometheus `/metrics` 与 D-031 可丢弃只读索引）到 Operate 自动回归巡检与多项目经营驾驶舱，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与私有化客户现场的 **FDE 交付 OS（`v1.1.0`）**。
+> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与私有化客户现场的 **FDE 交付 OS（`v1.2.0`）**。
 > 品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 
 ## 1. 定位与边界
@@ -19,16 +19,16 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v1.1.0`）
+## 2. 当前版本与里程碑进度（`v1.2.0`）
 
-- **当前正式版本**：**`v1.1.0`**（2026-12-24，承接 `v1.0.0` GA `3e36110`，详见 [`docs/release-v1.1.0.md`](docs/release-v1.1.0.md) 与 [`docs/release-v1.0.0.md`](docs/release-v1.0.0.md)）。
-- **本版核心跃迁**：打通 L2/L3 `worker:local-*` 私有化本地 OpenAI-compatible（vLLM / SGLang / llama.cpp）真执行桥、纯标准库企业 OIDC `RS256` + 离线/私网 JWKS（经 OpenSSL 真实签名交叉验真）、Vault KV2/File 启动期密钥加载桥接，以及两阶段模板复核与 EvalRun 补登证据的 HTTP/CLI/UI/预检全对齐。
-- **全仓总验实测（2026-12-23）**：
-  - 全仓单元测试（`uv run pytest tests/unit/ -q`）：**3,565 passed, 0 failed, 4 skipped**；
+- **当前正式版本**：**`v1.2.0`**（2026-12-24，承接 `v1.1.0` `c0ec051`，详见 [`docs/release-v1.2.0.md`](docs/release-v1.2.0.md) 与 [`docs/release-v1.1.0.md`](docs/release-v1.1.0.md)）。
+- **本版核心跃迁**：落地云原生探针（`/healthz` / `/readyz` / Portal-only `/portal/healthz`）与强鉴权脱敏 Prometheus `/metrics`、PSS Restricted 级 K8s/Helm 生产清单（含 Default-Deny `NetworkPolicy` 与巡检/备份 `CronJob`）、离线供应链审计与 GitHub Actions CI、零破坏结构瘦身（`server.py` / `fde_routes.py` / `scripts/fde.py` / `AdminView.tsx`）、D-031 可丢弃 SQLite 只读索引投影缓存及 `BANDI_STRICT_CLOUD_DATA_LEVEL=1` 云派发策略收口。
+- **全仓总验实测（2026-12-24）**：
+  - 全仓单元测试（`uv run pytest tests/unit/ -q`）：**3,574 passed, 0 failed, 4 skipped**；
   - 真机 Chrome 端到端测试（`uv run pytest tests/e2e/ -q`）：**7 passed, 0 failed**；
-  - 隔离 PG16 Docker 反事实联调（`scripts/smoke_v06_counterfactual_pg_docker.py`）：**PASS**（port `56433`，`-81.87%` cost，`Seq Scan → Index Scan`）；
-  - 双前端生产构建：`fde-ui`（41 modules）与 `fde-portal`（30 modules）均 0 错误；
-  - 门禁全绿：`verify.py --level policy` 5/5、`check_contract_drift.py` 48/48、`touchstone.py` 0 命中、`fde.py preflight` exit 0、`dev_gate.py --only requirements` GREEN。
+  - 隔离 PG16 Docker 反事实联调（`scripts/smoke_v06_counterfactual_pg_docker.py`）：**PASS**（port `56433`，`-81.88%` cost，`Seq Scan → Index Scan`）；
+  - 双前端生产构建：`fde-ui`（42 modules）与 `fde-portal`（30 modules）均 0 错误；
+  - 门禁全绿：`verify.py --level policy` 5/5、`check_contract_drift.py` 48/48、`touchstone.py` 0 命中、`check_supply_chain.py` 5/5、`fde.py preflight` exit 0、`dev_gate.py --only requirements` GREEN。
 
 | 里程碑 | 核心交付能力 |
 |---|---|
@@ -42,7 +42,8 @@
 | `v0.8.0` | D-023 五岗位能力包与 SuperBrain 只读指针挂载、`/api/dispatch` 路由真派单接线（Draft 拦截 + L2/L3 仅 `worker:local-*`）、版本化不可变 `EvalRun` 账本与失败聚类/回归对比 |
 | `v0.9.0` | 多项目经营驾驶舱（`GET /api/fde/portfolio`，scope 隔离 + 单项目故障隔离）、Operate 自动回归巡检调度与脱敏告警、模板不可变版本演进与人审单步升格 |
 | `v1.0.0-rc` → **`v1.0.0` GA** | 8 项确定性一键交付与严格私有化预检（`fde.py preflight`）、`fde-api-v1.0.schema.json` 稳定契约、私有化运维总册、终审双跨族全量 P0/P1/P2 清零（显式 executor 冲突 409、只读白名单、EvalRun 非 PASS/未绑定拒晋级、截断套件回归检测、空 scope fail-closed、巡检先原子落账后通知、模板 CAS 防分叉与两阶段复核、预检零假绿） |
-| **`v1.1.0`** | 私有化本地 OpenAI-compatible 隔离执行器桥（`v2/fde/local_executor.py` 接入 `ConsoleApp._make_job_worker`，SSRF/公网/元数据/`ollama:*` 硬阻断 + 只读 `local-probe`）、纯标准库 OIDC `RS256` + 离线/私网 JWKS 与 `kid` 轮换、Vault KV2/File 启动期主令牌与 SSO 密钥桥接、两阶段模板复核与 EvalRun 补登证据 HTTP/CLI/UI/预检全对齐 |
+| `v1.1.0` | 私有化本地 OpenAI-compatible 隔离执行器桥（`v2/fde/local_executor.py` 接入 `ConsoleApp._make_job_worker`，SSRF/公网/元数据/`ollama:*` 硬阻断 + 只读 `local-probe`）、纯标准库 OIDC `RS256` + 离线/私网 JWKS 与 `kid` 轮换、Vault KV2/File 启动期主令牌与 SSO 密钥桥接、两阶段模板复核与 EvalRun 补登证据 HTTP/CLI/UI/预检全对齐 |
+| **`v1.2.0`** | 云原生探针（`/healthz` / `/readyz` / `/portal/healthz`）与强鉴权脱敏 Prometheus `/metrics`、PSS Restricted K8s/Helm 基线（Default-Deny `NetworkPolicy` + 巡检/备份 `CronJob`）、离线供应链审计与 GitHub Actions CI、零破坏结构瘦身（`server.py` / `fde_routes.py` / `scripts/fde.py` / `AdminView.tsx`）、D-031 可丢弃 SQLite 只读索引投影与 `BANDI_STRICT_CLOUD_DATA_LEVEL=1` 策略收口 |
 
 ### 诚实边界声明（如实）
 
@@ -94,9 +95,10 @@ docker compose -f deploy/docker-compose.yml up -d
 
 | 主题 | 文档 |
 |---|---|
+| **`v1.2.0` 私有化工业运维、结构瘦身与 D-031 索引发布说明** | [`docs/release-v1.2.0.md`](docs/release-v1.2.0.md) |
 | **`v1.1.0` 生产可执行与企业接入发布说明** | [`docs/release-v1.1.0.md`](docs/release-v1.1.0.md) |
 | **`v1.0.0` GA 正式版发布说明与双跨族终审清零表** | [`docs/release-v1.0.0.md`](docs/release-v1.0.0.md) |
-| **私有化部署、灾备演练与回滚运维总册（v1.1.0）** | [`docs/fde-privatization-operations-handbook.md`](docs/fde-privatization-operations-handbook.md) |
+| **私有化部署、灾备演练与回滚运维总册（v1.2.0）** | [`docs/fde-privatization-operations-handbook.md`](docs/fde-privatization-operations-handbook.md) |
 | **SDD API 契约（v1.0 稳定版）与 OpenSpec 活规格** | [`openspec/contracts/fde-api-v1.0.schema.json`](openspec/contracts/fde-api-v1.0.schema.json)、[`openspec/specs/fde-domain/spec.md`](openspec/specs/fde-domain/spec.md) |
 | 历史里程碑发布说明 | `docs/release-v0.1.0.md` ～ `docs/release-v1.0.0-rc.md` |
 | FDE / Portal 运维、安全边界、管理台 | [`docs/fde-portal-runbook.md`](docs/fde-portal-runbook.md)、[`docs/fde-gates-api.md`](docs/fde-gates-api.md) |

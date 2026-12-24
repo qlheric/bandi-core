@@ -1,0 +1,66 @@
+image:
+  repository: bandi-fde
+  tag: "v1.2"
+  pullPolicy: IfNotPresent
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+
+storage:
+  existingClaim: ""
+  accessMode: ReadWriteMany
+  size: 20Gi
+  storageClassName: ""
+
+secrets:
+  existingSecretName: bandi-fde-secrets
+
+config:
+  strictCloudDataLevel: "1"
+  indexAutoRefresh: "1"
+  ssoMode: "oidc_rs256"
+  ssoIssuer: "https://idp.internal.example"
+  ssoAudience: "bandi-fde-console"
+  portalPublicBaseUrl: "https://portal.customer.example"
+  portalCookieSecure: "1"
+  portalTrustProxy: "1"
+
+console:
+  port: 18086
+  resources:
+    requests:
+      cpu: "200m"
+      memory: "256Mi"
+    limits:
+      cpu: "1000m"
+      memory: "1Gi"
+
+portal:
+  port: 18087
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+
+networkPolicy:
+  enabled: true
+  consoleIngressNamespaceLabelKey: "bandi-fde/access"
+  consoleIngressNamespaceLabelValue: "internal-ops"
+  portalIngressNamespaceLabelKey: "bandi-fde/access"
+  portalIngressNamespaceLabelValue: "portal-ingress"
+
+cronjobs:
+  patrol:
+    enabled: true
+    schedule: "0 */6 * * *"
+  backup:
+    enabled: true
+    schedule: "30 2 * * *"

@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: bandi-console
+  namespace: bandi-fde
+  labels:
+    app.kubernetes.io/name: bandi-console
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: bandi-console
+  ports:
+    - name: http
+      port: 18086
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bandi-portal
+  namespace: bandi-fde
+  labels:
+    app.kubernetes.io/name: bandi-portal
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: bandi-portal
+  ports:
+    - name: http
+      port: 18087
+      targetPort: http

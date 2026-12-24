@@ -77,6 +77,12 @@
       "scope": "bandi-core/v1.1.0",
       "timestamp": "2026-12-24T03:40:00+08:00",
       "note": "v1.1.0 封版：落地私有化本地 OpenAI-compatible 隔离执行器桥（v2/fde/local_executor.py 接入 ConsoleApp._make_job_worker，硬防公网/云域名/169.254 元数据/IPv4-mapped IPv6/ollama:*，支持只读 /v1/models 探针与隔离工作区产物）、纯标准库 OIDC RS256 + 离线/私网 JWKS 验签与 kid 轮换（经 OpenSSL 3.0.17 RSA-2048 交叉验真，抗 alg=none 与 HS256 混淆）、Vault KV2/File 启动期主令牌与 SSO 秘密桥接，以及两阶段模板复核与 EvalRun 独立补登证据的 HTTP/CLI/fde-ui/preflight 全量对齐；经 1,789 项 FDE/Console/Eval 回归单测 + 7/7 真 Chrome E2E + 隔离 PG16 Docker 冒烟（-81.87% cost）+ 双前端构建 + verify 5/5 + 48/48 契约 + 0 红线 + dev_gate GREEN 全绿验证；OpenSpec 活规格已归档同步；l3_acceptance、dba_reviewed 与 l3_real_acceptance_count 保持诚实口径。"
+    },
+    {
+      "signer": "老大（2026-12-24 批复确认推送 v1.1.0 并按方案 A 推进 v1.2.0 私有化工业运维与架构瘦身迭代）",
+      "scope": "bandi-core/v1.2.0",
+      "timestamp": "2026-12-24T18:05:00+08:00",
+      "note": "v1.2.0 封版：落地云原生探针与脱敏 Prometheus /metrics（v2/console/observability.py，Console /healthz /readyz /metrics 与 Portal-only /portal/healthz /portal/readyz 严格隔离）、PSS Restricted K8s/Helm 生产清单（deploy/k8s & deploy/helm/bandi-fde，含 Default-Deny NetworkPolicy 与 patrol/backup CronJob）、离线供应链与部署安全审计（scripts/check_supply_chain.py）与 GitHub Actions CI（.github/workflows/ci.yml）、零破坏结构瘦身（server.py 4356→3233 行、fde_routes.py 988→891 行、scripts/fde.py 1161→116 行、AdminView.tsx 抽离 adminHelpers.tsx 及修复 TeamGovernancePanel opBusy 竞态）、D-031 可丢弃 SQLite 只读索引投影缓存（v2/fde/index_cache.py，零副作用读回退+指纹防陈旧+备份排除+CLI/HTTP）及 BANDI_STRICT_CLOUD_DATA_LEVEL=1 云派发策略收口；经全仓 3,574 单测（0 failed）+ 7/7 真 Chrome E2E（v0.4 3连稳绿）+ 隔离 PG16 Docker 反事实冒烟（-81.88% cost）+ 双前端构建 + verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + dev_gate GREEN 全绿验证；OpenSpec 活规格已归档同步；l3_acceptance、dba_reviewed 与 l3_real_acceptance_count 保持诚实口径。"
     }
   ]
 }

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Mapping
 import urllib.parse
 
+from v2.fde import index_cache as fde_index_cache_mod
 from v2.fde import operate_patrol as fde_patrol_mod
 from v2.fde import portfolio as fde_portfolio_mod
 from v2.fde import preflight as fde_preflight_mod
@@ -51,6 +52,9 @@ def handle_operations_get(
     if parts == ["fde", "system", "preflight"]:
         serve_system_preflight(handler, query or {})
         return True
+    if parts == ["fde", "system", "index"]:
+        serve_system_index_status(handler)
+        return True
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "patrol":
         eid = urllib.parse.unquote(parts[2])
         if not _is_safe_segment(eid):
@@ -65,6 +69,9 @@ def handle_operations_write(handler: Any, parts: list[str], body: Mapping[str, A
     """分派 v0.9/v1.0 POST 写路由（批量巡检、单项目巡检配置/运行、模板生命周期演进与两阶段复核）。"""
     if parts == ["fde", "portfolio", "patrol"]:
         serve_portfolio_patrol(handler, body)
+        return True
+    if parts == ["fde", "system", "index", "rebuild"]:
+        serve_system_index_rebuild(handler)
         return True
     if (
         len(parts) == 5
@@ -283,6 +290,7 @@ def serve_patrol_run(
     )
 
 
+
 def serve_catalog_reuse_record(handler: Any, body: Mapping[str, Any]) -> None:
     """`POST /api/fde/catalog-lifecycle/reuse` —— 为模板派生新不可变版本并登记脱敏复用证据（不改 level）。"""
     data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
@@ -371,6 +379,7 @@ def serve_catalog_feedback_record(handler: Any, body: Mapping[str, Any]) -> None
     )
 
 
+
 def serve_catalog_review_record(handler: Any, body: Mapping[str, Any]) -> None:
     """`POST /api/fde/catalog-lifecycle/review` —— 独立复核人凭自身已鉴权身份签认模板升格凭证（D-049 两阶段）。"""
     data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
@@ -457,3 +466,41 @@ def serve_catalog_promote(handler: Any, body: Mapping[str, Any]) -> None:
         response_fn=lambda res: res,
         ok_status=201,
     )
+
+
+def serve_system_index_status(handler: Any) -> None:
+    """`GET /api/fde/system/index` —— 只读查看 D-031 可丢弃 SQLite 索引状态（零写盘）。"""
+    data_dir = Path(handler.app.data_dir)
+    status = fde_index_cache_mod.index_status(data_dir)
+    parity = fde_index_cache_mod.verify_index_parity(data_dir)
+    handler._send_json(200, {"index_status": status, "parity": parity})
+
+
+def serve_system_index_rebuild(handler: Any) -> None:
+    """`POST /api/fde/system/index/rebuild` —— 从文件真源原子重建 D-031 可丢弃只读索引。"""
+    actor_ctx = _actor_context(handler)
+    if actor_ctx.role not in ("fde", "fde_lead", "tenant_admin"):
+        handler._send_coded_error(403, "forbidden", "当前角色无权触发索引重建")
+        return
+    run_logged_write(
+        handler,
+        "fde.system.index_rebuild",
+        {"target": "fde_index"},
+        domain_errors=(fde_index_cache_mod.IndexCacheError,),
+        fn=lambda _ctx: fde_index_cache_mod.rebuild_index(Path(handler.app.data_dir)),
+        after_fn=lambda res: {
+            "engagement_count": res["engagement_count"],
+            "source_fingerprint": res["source_fingerprint"][:16],
+        },
+        response_fn=lambda res: {
+            "index_rebuild": {
+                "schema_version": res["schema_version"],
+                "source_fingerprint": res["source_fingerprint"],
+                "engagement_count": res["engagement_count"],
+                "rebuilt_at": res["rebuilt_at"],
+                "disposable": True,
+            }
+        },
+        ok_status=200,
+    )
+

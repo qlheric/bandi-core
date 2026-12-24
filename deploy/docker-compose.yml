@@ -9,7 +9,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: bandi-fde:v0.7
+    image: bandi-fde:v1.2
     container_name: bandi-console
     restart: unless-stopped
     read_only: true
@@ -24,8 +24,16 @@ services:
     environment:
       BANDI_CONSOLE_TOKEN: "${BANDI_CONSOLE_TOKEN:?必须设置内部控制台高强度 token}"
       BANDI_ALLOW_CONTAINER_BIND: "1"
+      BANDI_STRICT_CLOUD_DATA_LEVEL: "${BANDI_STRICT_CLOUD_DATA_LEVEL:-1}"
+      BANDI_FDE_INDEX_AUTO_REFRESH: "${BANDI_FDE_INDEX_AUTO_REFRESH:-1}"
       PORTAL_PUBLIC_BASE_URL: "${PORTAL_PUBLIC_BASE_URL:-http://127.0.0.1:18087}"
       PORTAL_FEISHU_WEBHOOK_URL: "${PORTAL_FEISHU_WEBHOOK_URL:-}"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18086/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     volumes:
       - bandi_data:/var/lib/bandi
     command:
@@ -38,7 +46,7 @@ services:
       - "--no-open"
 
   bandi-portal:
-    image: bandi-fde:v0.7
+    image: bandi-fde:v1.2
     container_name: bandi-portal
     restart: unless-stopped
     read_only: true
@@ -64,6 +72,12 @@ services:
       PORTAL_FEISHU_WEBHOOK_URL: "${PORTAL_FEISHU_WEBHOOK_URL:-}"
       PORTAL_COOKIE_SECURE: "${PORTAL_COOKIE_SECURE:-}"
       PORTAL_TRUST_PROXY: "${PORTAL_TRUST_PROXY:-}"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18087/portal/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     volumes:
       - bandi_data:/var/lib/bandi
     command:

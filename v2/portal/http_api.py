@@ -1038,7 +1038,26 @@ def _decode_static_segment(raw: str) -> str | None:
 
 
 def serve_static(handler: Any, path: str) -> None:
-    """`/portal/`、`/portal/<path>`：从 fde-portal/dist 提供；SPA 回退 index.html；绝不越出 dist。"""
+    """`/portal/`、`/portal/<path>`：从 fde-portal/dist 提供；SPA 回退 index.html；绝不越出 dist。
+
+    v1.2.0：`/portal/healthz` 与 `/portal/readyz` 作为 Portal-only 隔离进程的云原生探针，
+    零写盘、免认证、零敏感信息，且不依赖前端 dist 是否已构建。
+    """
+    if path == "/portal/healthz":
+        from v2.console import observability as obs_mod
+
+        _json(handler, 200, obs_mod.build_healthz_payload(service="bandi-fde-portal"))
+        return
+    if path == "/portal/readyz":
+        from v2.console import observability as obs_mod
+
+        status_code, payload = obs_mod.build_readyz_payload(
+            _data_dir(handler),
+            portal_only=True,
+            service="bandi-fde-portal",
+        )
+        _json(handler, status_code, payload)
+        return
     try:
         root = Path(PORTAL_DIST).resolve()
         if not (root / "index.html").is_file():

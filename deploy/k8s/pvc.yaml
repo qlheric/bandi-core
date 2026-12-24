@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: bandi-fde-data
+  namespace: bandi-fde
+  labels:
+    app.kubernetes.io/part-of: bandi-fde
+spec:
+  # Console / Portal / Patrol / Backup 共享文件真源；多节点请使用支持 POSIX 文件锁的 ReadWriteMany 存储类，
+  # 或在单节点部署时改为 ReadWriteOnce 并配置相同节点亲和性。
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 20Gi

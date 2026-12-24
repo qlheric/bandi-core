@@ -217,7 +217,23 @@ from v2.console import capabilities as capabilities_mod
 from v2.console import api_misc as api_misc_mod
 from v2.console import auth as auth_mod
 from v2.console import artifacts as artifacts_mod
+from v2.console import dispatch_routes as dispatch_routes_mod
 from v2.console import fde_routes as fde_routes_mod
+from v2.console import observability as observability_mod
+from v2.console import runtime_probes as runtime_probes_mod
+from v2.console.runtime_probes import (
+    BRIEF_LOG_REL,
+    ChainLogUnavailable,
+    NEXT_RUN_RE,
+    ProcessProbeCache,
+    count_pending_approvals,
+    gateway_heartbeat_status,
+    probe_processes,
+    read_brief_next_run,
+    read_chain_runs,
+    summarize_snapshot,
+    validate_port,
+)
 from v2.fde import sso_oidc as sso_oidc_mod
 from v2.fde import team_auth as team_auth_mod
 from v2.console import executors as executors_mod
@@ -347,379 +363,10 @@ WRITE_LOG_DEFAULT_LIMIT = 100
 WRITE_LOG_MAX_LIMIT = 500
 
 
-# ═══════════════════════════ 参数校验 ═══════════════════════════
-
-
-def validate_port(port: int) -> int:
-    """校验控制台端口。
-
-    * 端口不合法（不是整数 / 越界）⇒ `ValueError`；
-    * **端口是 18080 / 18085 ⇒ `ValueError`**（那是 M1 的端口）；
-    * **端口 0 放行** —— 标准约定「让操作系统分配一个临时端口」（测试用）。
-
-    :raises ValueError: 端口非法。
-    """
-    try:
-        value = int(port)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"端口不合法：{port!r}") from exc
-    if value == 0:
-        # 0 = 让操作系统挑一个临时端口（标准约定；单测用它避开端口冲突）。
-        return value
-    if value < 1 or value > 65535:
-        raise ValueError(f"端口越界（1–65535）：{value}")
-    if value in FORBIDDEN_PORTS:
-        raise ValueError(
-            f"端口 {value} 是 M1 的端口，控制台不许用 —— 请换一个（例如 {DEFAULT_PORT}）"
-        )
-    return value
-
-
-# ═══════════════════════════ 进程探测 ═══════════════════════════
-
-
-def probe_processes() -> dict[str, dict[str, Any]]:
-    """探四个常驻进程在不在跑（网关 / 日报 / Claude 手 / DSH 桌面端）。
-
-    **口径（不许假装）**：
-
-    * 探测命令跑不通（PowerShell 不在 / 超时 / 报错）⇒ `running = None`
-      ⇒ **不知道**，不是「没跑」；
-    * 探测跑通但命令行里没有对应标记 ⇒ `running = False`（**确实没跑**）；
-    * 探测跑通且命中 ⇒ `running = True`。
-
-    **实现**：本机**没有 psutil**、也**没有 wmic**（`tasklist` 只给镜像名、
-    给不出命令行）⇒ 用 `subprocess` 调 PowerShell 的
-    `Get-CimInstance Win32_Process`（与 `scripts/install_autostart.ps1` 同一口径）。
-
-    **一趟查全**（T16c）：四个标记**共用同一次** PowerShell 调用 ——
-    实测约 0.7 秒；执行器面板因此**不必**另起探测。
-
-    **R6**：本函数**不**用子进程的退出码判成败 ——
-    只看**输出里有没有命中**（退出码在这类探测里既不稳也不准）。
-
-    **代价**：这个探测要起一个 PowerShell 进程（**慢机器上可能 10 秒**）。
-    ⇒ 调用方**必须**用多线程服务器（见模块 docstring「为什么用多线程服务器」）。
-    """
-    out: dict[str, dict[str, Any]] = {
-        "gateway": {"running": None, "detail": ""},
-        "daily": {"running": None, "detail": ""},
-        "claude": {"running": None, "detail": ""},
-        "dsh": {"running": None, "detail": ""},
-    }
-
-    shell = shutil.which("powershell") or shutil.which("pwsh")
-    if not shell:
-        for key in out:
-            out[key]["detail"] = "探测不可用：本机没有 PowerShell"
-        return out
-
-    script = (
-        "Get-CimInstance Win32_Process "
-        "-Filter \"Name='python.exe' or Name='node.exe' or Name='claude.exe' "
-        "or Name='DeepSeek Harness.exe'\" "
-        "| ForEach-Object { $_.Name + ' :: ' + $_.CommandLine }"
-    )
-    try:
-        proc = subprocess.run(
-            [shell, "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=PROBE_TIMEOUT_S, **spawn_mod.hidden_kwargs(),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        for key in out:
-            out[key]["detail"] = f"探测不可用：{type(exc).__name__}"
-        return out
-
-    lines = [line for line in proc.stdout.splitlines() if line.strip()]
-    if not lines:
-        # 输出为空 ⇒ **分不清**「没进程」与「探测失败」⇒ 说不知道，不假装。
-        for key in out:
-            out[key]["detail"] = "探测不可用：没有拿到进程列表"
-        return out
-
-    joined = "\n".join(lines)
-    marks = {
-        "gateway": GATEWAY_MARK,
-        "daily": DAILY_MARK,
-        "claude": CLAUDE_MARK,
-        "dsh": DSH_MARK,
-    }
-    for key, mark in marks.items():
-        out[key]["running"] = mark in joined
-        out[key]["detail"] = "在跑" if out[key]["running"] else "没在跑"
-    return out
-
-
-class ProcessProbeCache:
-    """进程探测结果的**短缓存**（T17a）—— 30 秒内复用同一份结果。
-
-    **为什么需要**：探测要起 PowerShell（**约 10 秒**），页面**每 10 秒**轮询一次
-    ⇒ 不缓存 ⇒ 一半请求在起进程，控制台被拖得半死。
-
-    **口径**：
-    * `get()` ⇒ `(结果, 是否命中缓存, 缓存年龄秒)`；
-    * **命中** ⇒ **不起 PowerShell**（`cached=True`）；
-    * **超时/出错** ⇒ **重新探测**（`cached=False`）；
-    * **探测失败也缓存**（结果本身就是「不知道」）⇒ 免得每 10 秒重试打爆本机。
-
-    **时间源可注入**（`now_fn`）⇒ 单测用假时钟，**不真等 30 秒**。
-    """
-
-    def __init__(
-        self,
-        *,
-        ttl_s: float = PROBE_CACHE_TTL_S,
-        now_fn: Callable[[], float] = time.monotonic,
-        probe: Callable[[], dict[str, dict[str, Any]]] | None = None,
-    ) -> None:
-        self._ttl_s = float(ttl_s)
-        self._now = now_fn
-        # `None` ⇒ 用模块级 `probe_processes`（**调用时才找** ⇒ 单测 monkeypatch 有效）。
-        self._probe = probe
-        self._lock = threading.Lock()
-        # 缓存项 = `(结果, 探测时刻)`。
-        self._entry: tuple[dict[str, dict[str, Any]], float] | None = None
-
-    @property
-    def ttl_s(self) -> float:
-        """缓存时长（秒）。"""
-        return self._ttl_s
-
-    def _run_probe(self) -> dict[str, dict[str, Any]]:
-        """真的探一次（**探测函数在调用时才解析** ⇒ 便于 monkeypatch）。"""
-        probe = self._probe if self._probe is not None else probe_processes
-        try:
-            result = probe()
-        except Exception:  # noqa: BLE001 - 探测崩了 ⇒ 当「不知道」，不许带崩控制台
-            return {
-                "gateway": {"running": None, "detail": "探测不可用：内部异常"},
-                "daily": {"running": None, "detail": "探测不可用：内部异常"},
-            }
-        return result if isinstance(result, dict) else {}
-
-    def get(self) -> tuple[dict[str, dict[str, Any]], bool, float]:
-        """拿一份探测结果 ⇒ `(结果, 是否命中缓存, 缓存年龄秒)`。
-
-        * 命中（年龄 `< ttl_s`）⇒ **不起 PowerShell**；
-        * 没命中 ⇒ 探一次并**记进缓存**（**失败也缓存** ⇒ 不反复打爆本机）。
-        """
-        now = float(self._now())
-        with self._lock:
-            entry = self._entry
-            if entry is not None:
-                payload, at = entry
-                age = now - at
-                if 0 <= age < self._ttl_s:
-                    return dict(payload), True, age
-
-        # 探测在锁**外**做（慢）⇒ 别把并发请求全堵在这儿。
-        payload = self._run_probe()
-        with self._lock:
-            self._entry = (dict(payload), float(self._now()))
-        return dict(payload), False, 0.0
-
-    def clear(self) -> None:
-        """丢掉缓存（下次 `get()` 重新探测）—— 测试用。"""
-        with self._lock:
-            self._entry = None
-
-
-# ═══════════════════════════ chain 日志派生 ═══════════════════════════
-
-
-class ChainLogUnavailable(RuntimeError):
-    """chain 事实日志**读不到**（不存在 / 不可读）⇒ 列表接口无兜底。"""
-
-
-def read_chain_runs(chain_log: Path, *, limit: int = DEFAULT_LIMIT) -> list[dict[str, Any]]:
-    """从 chain 事实日志派生一份 run 列表（**兜底口径**）。
-
-    **能给出什么**：run_id、ts（首次出现的时刻）、以及 chain 日志里记的
-    终态事实（`terminal` / `success` / `events`）。
-    **给不出什么**：**M1 的状态**（chain 日志不记那个）⇒ `status = None`
-    （页面显示「未知」—— **不许拿终态事实反推 M1 状态**）。
-
-    **去重**：chain 日志同一个 run 有多行（派单行 + 收工行）⇒ 按 run_id 去重，
-    保留首行的 ts，并把后续行的终态事实合并进 `detail`。
-
-    **T17b（TASK-048）**：读的是**当前文件 + 近 7 天的轮转备份**
-    （`rotation.read_fact_log_lines`）⇒ 事实日志轮转后**老 run 仍在列表里**
-    （否则轮转一次，控制台就只剩「今天之后的」）。
-
-    :raises ChainLogUnavailable: 日志文件不存在或读不了。
-    """
-    path = Path(chain_log)
-    if not path.exists():
-        raise ChainLogUnavailable(f"读不到 chain 事实日志：{path}")
-    try:
-        rows = rotation.read_fact_log_lines(
-            path, keep_days=rotation.DEFAULT_KEEP_DAYS
-        )
-    except rotation.FactLogUnavailable as exc:
-        raise ChainLogUnavailable(f"读不到 chain 事实日志：{path}") from exc
-
-    order: list[str] = []
-    seen: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        run_id = str(row.get("run_id") or "").strip()
-        if not run_id:
-            continue
-        if run_id not in seen:
-            order.append(run_id)
-            seen[run_id] = {
-                "run_id": run_id,
-                "ts": str(row.get("ts") or "") or None,
-                "status": None,  # chain 日志不记 M1 状态 ⇒ 未知
-                "tokens": None,
-                "detail": {},
-            }
-        # 合并终态事实（后写的覆盖先写的）。
-        facts = {
-            key: row[key]
-            for key in ("terminal", "success", "events", "reason_kind", "session_id")
-            if key in row
-        }
-        if facts:
-            seen[run_id]["detail"].update(facts)
-
-    runs = [seen[run_id] for run_id in order]
-    # 新的在前（chain 是追加式日志 ⇒ 末尾最新）。
-    runs.reverse()
-    return runs[: max(int(limit), 0)]
-
-
-# ═══════════════════════════ 快照摘要 ═══════════════════════════
-
-
-def summarize_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
-    """把一份 run 快照压成**列表页**要的那几项。
-
-    * `status` —— **只读** M1 给的值，原样回传（不解释）；
-    * `tokens` —— 用量（从 M1 的限额段里取；**没有就是没有** ⇒ `None`）；
-    * `ts` —— 首条账链条目的时刻（快照本身没有创建时间字段）。
-    """
-    limits = snapshot.get("budget")
-    tokens: int | None = None
-    if isinstance(limits, Mapping):
-        raw_tokens = limits.get("used_tokens")
-        if isinstance(raw_tokens, int):
-            tokens = raw_tokens
-
-    ts: str | None = None
-    entries = snapshot.get(TRACE_SUFFIX)
-    if isinstance(entries, list) and entries:
-        first = entries[0]
-        if isinstance(first, Mapping):
-            raw_ts = first.get("ts")
-            ts = str(raw_ts) if raw_ts else None
-
-    return {
-        "run_id": str(snapshot.get("run_id") or ""),
-        "ts": ts,
-        "status": snapshot.get("status"),
-        "tokens": tokens,
-        "detail": {},
-    }
-
-
-BRIEF_LOG_REL = Path("var") / "ai-briefs" / "loop.log"
-NEXT_RUN_RE = re.compile(r"next run at (\d{4}-\d{2}-\d{2} \d{2}:\d{2})")
-
-
-def read_brief_next_run(repo_root: Path) -> dict[str, Any]:
-    """从 AI 简报 loop.log 读「下一次运行时间」（**只读，不猜**）。
-
-    * 文件不存在 / 没有 next run 行 ⇒ `available=False`；
-    * 返回 `next_run_at`（本地时间的 ISO 字符串）与来源路径（相对仓根）。
-    """
-    path = Path(repo_root) / BRIEF_LOG_REL
-    rel = BRIEF_LOG_REL.as_posix()
-    if not path.is_file():
-        return {"available": False, "next_run_at": None, "source": rel, "reason": "missing"}
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return {"available": False, "next_run_at": None, "source": rel, "reason": "read_error"}
-    matches = NEXT_RUN_RE.findall(text)
-    if not matches:
-        return {"available": False, "next_run_at": None, "source": rel, "reason": "no_line"}
-    # `loop.log` 记的是 Asia/Shanghai 本地墙钟（loop.ps1 用 Get-Date 写）⇒ 固定按上海时区解析；
-    # 不跟随进程 TZ（否则 CI 的 UTC 会把偏移算错）。
-    try:
-        local = datetime.strptime(matches[-1], "%Y-%m-%d %H:%M").replace(
-            tzinfo=zone("Asia/Shanghai")
-        )
-        now = datetime.now(zone("Asia/Shanghai"))
-    except ZoneUnavailable:
-        # 系统没有 IANA 时区库（tzdata 缺失且 Git 兜底也没有）⇒ 当作“探不到”，不要 500
-        return {"available": False, "next_run_at": None, "source": rel, "reason": "tz_unavailable"}
-    except ValueError:
-        return {"available": False, "next_run_at": None, "source": rel, "reason": "bad_line"}
-    out = {"available": True, "next_run_at": local.isoformat(timespec="minutes"), "source": rel}
-    # loop.ps1 跑完才写下一条 next run（且跑完还 Start-Sleep 60s）⇒ 给 15 分钟宽限，
-    # 否则每天 08:30:00–08:31:13 会假报一次"已过期"。
-    out["stale"] = (now - local).total_seconds() > 900
-    return out
-
-
-def count_pending_approvals(client: Any, data_dir: Path) -> dict[str, Any]:
-    """数**待审批**（本地账 ∪ M1，与待审批区同口径；探不到 ⇒ None，不假 0）。"""
-    from v2.console import approvals as approvals_mod
-
-    try:
-        items, errors = approvals_mod.list_pending(Path(data_dir), client)
-    except Exception as exc:  # noqa: BLE001 - 探不到就是探不到
-        return {"count": None, "errors": [f"{type(exc).__name__}: {exc}"]}
-    if not items and errors:
-        return {"count": None, "errors": list(errors)}
-    out: dict[str, Any] = {"count": len(items)}
-    if errors:
-        out["errors"] = list(errors)
-        out["partial"] = True
-    return out
-
-
-# ═══════════════════════════ 应用状态 ═══════════════════════════
-
-
-def gateway_heartbeat_status(gateway: Mapping[str, Any], data_dir: Path, *, max_age_s: float = 30.0) -> dict[str, Any]:
-    """把 WS 心跳合并进 gateway 健康：断连/过期就不再报绿。"""
-    out = dict(gateway or {})
-    path = Path(data_dir) / "feishu-heartbeat.json"
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        # 心跳文件缺失/损坏 ⇒ 无法证明 WS 还活着，不能沿用进程探测的绿。
-        out["ws_connected"] = None
-        out["heartbeat_age_s"] = None
-        out["running"] = False
-        out["degraded"] = True
-        out["detail"] = "进程在，但心跳文件缺失/损坏"
-        return out
-    if not isinstance(payload, Mapping):
-        out["ws_connected"] = None
-        out["heartbeat_age_s"] = None
-        out["running"] = False
-        out["degraded"] = True
-        out["detail"] = "进程在，但心跳文件缺失/损坏"
-        return out
-    try:
-        age = max(0.0, time.time() - float(payload.get("ts") or 0))
-    except (TypeError, ValueError):
-        age = 10**9
-    connected = bool(payload.get("ws_connected"))
-    out["ws_connected"] = connected
-    out["heartbeat_age_s"] = round(age, 3)
-    out["conn_id"] = str(payload.get("conn_id") or "")
-    if not connected or age > max_age_s:
-        out["running"] = False
-        out["degraded"] = True
-        out["detail"] = "进程在，但 WS 长连接断开/心跳过期"
-    return out
+# ═══════════════════════════ 参数校验与只读探针（已拆至 runtime_probes.py，顶层保持兼容导出） ═══════════════════════════
+# validate_port / probe_processes / ProcessProbeCache / ChainLogUnavailable /
+# read_chain_runs / summarize_snapshot / read_brief_next_run /
+# count_pending_approvals / gateway_heartbeat_status 均由 v2.console.runtime_probes 导入。
 
 
 @dataclass
@@ -803,6 +450,8 @@ class ConsoleApp:
         # 待审批计数的 30 秒缓存（health 15s 轮询 ⇒ 不每次都拉 M1 并集）
         self._approvals_cache: tuple[float, tuple[list[dict[str, Any]], list[str]]] | None = None
         self._approvals_lock = threading.Lock()
+        # v1.2.0：云原生脱敏 Prometheus 请求计数注册表（低基数 method + status_class）
+        self.metrics_registry = observability_mod.RequestMetricsRegistry()
 
     def pending_approvals(self) -> tuple[list[dict[str, Any]], list[str]]:
         """待审批列表（本地∪M1；30 秒缓存；health 与 /api/approvals 共用同一次抓取）。"""
@@ -1586,6 +1235,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
+        registry = getattr(getattr(self, "server", None), "app", None)
+        reg = getattr(registry, "metrics_registry", None)
+        if reg is not None:
+            reg.record(getattr(self, "command", "GET"), status)
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):  # pragma: no cover - 客户端跑了
@@ -1657,6 +1310,34 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if getattr(self.server, "portal_only", False):
                 # TASK-070：portal-only 监听只暴露 /portal 与 /api/portal/* ⇒ 其余一律 404
                 self._send_coded_error(404, "not_found", "没有这个路由")
+                return
+            if parts == ["healthz"]:
+                self._send_json(
+                    200,
+                    observability_mod.build_healthz_payload(
+                        service="bandi-fde-console",
+                        build=CONSOLE_BUILD,
+                    ),
+                )
+                return
+            if parts == ["readyz"]:
+                code, payload = observability_mod.build_readyz_payload(
+                    Path(self.app.data_dir),
+                    portal_only=False,
+                    service="bandi-fde-console",
+                )
+                self._send_json(code, payload)
+                return
+            if parts == ["metrics"]:
+                if not self._check_metrics_token(parsed.path):
+                    return
+                body = observability_mod.render_prometheus_metrics(
+                    Path(self.app.data_dir),
+                    app=self.app,
+                    registry=getattr(self.app, "metrics_registry", None),
+                    build=CONSOLE_BUILD,
+                ).encode("utf-8")
+                self._send(200, body, observability_mod.PROMETHEUS_CONTENT_TYPE)
                 return
             if parsed.path in ("/fde", "/fde/"):
                 self._serve_fde_ui()
@@ -1944,6 +1625,30 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._send_coded_error(401, "unauthorized", "缺少或错误的 X-Console-Token。")
         return False
 
+    def _check_metrics_token(self, path: str) -> bool:
+        """`GET /metrics` 强制内部鉴权（v1.2.0：同时支持 X-Console-Token、Bearer 令牌与 OIDC SSO）。"""
+        actor = self._resolve_request_actor()
+        if actor is None:
+            auth_header = str(self.headers.get("Authorization") or "").strip()
+            if auth_header.lower().startswith("bearer "):
+                bearer = auth_header[7:].strip()
+                if bearer:
+                    actor = team_auth_mod.resolve_console_actor(
+                        self.app.data_dir, bearer, self.app.get_token()
+                    )
+        if actor is not None:
+            self._console_actor = actor
+            return True
+        self.app.get_write_log().append(
+            "read.denied",
+            actor="anonymous",
+            target={"method": "GET", "path": path},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="metrics token 缺失或不对",
+        )
+        self._send_coded_error(401, "unauthorized", "缺少或错误的内部指标访问令牌。")
+        return False
+
     # ── 各路由的具体行为 ──────────────────────────────────────────
 
     def _serve_logo(self, filename: str) -> None:
@@ -2207,71 +1912,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         return summary
 
     def _serve_runs(self, query: Mapping[str, list[str]]) -> None:
-        """`GET /api/runs?limit=N` —— 列表（M1 优先，chain 兜底，都不行 ⇒ 503）。"""
-        limit = DEFAULT_LIMIT
-        raw_limit = (query.get("limit") or [""])[0]
-        if raw_limit:
-            try:
-                limit = int(raw_limit)
-            except (TypeError, ValueError):
-                self._send_error(400, f"limit 不合法：{raw_limit!r}")
-                return
-        limit = max(1, min(limit, MAX_LIMIT))
-
-        client = self.app.get_client()
-        m1_error = ""
-        try:
-            listed = client.list_runs(limit=limit)
-        except Exception as exc:  # noqa: BLE001 - M1 出错 ⇒ 退回兜底，但**记下原因**
-            listed = None
-            m1_error = f"{type(exc).__name__}: {exc}"
-
-        if listed is not None:
-            runs = []
-            for item in listed:
-                if not isinstance(item, Mapping):
-                    continue
-                summary = summarize_snapshot(item)
-                title = run_labels_mod.title_for(item)
-                if title:
-                    summary["title"] = title
-                runs.append(summary)
-            self._send_json(
-                200,
-                {
-                    "source": SOURCE_M1,
-                    "runs": runs,
-                    "limit": limit,
-                    "m1_base_url": self.app.m1_base_url,
-                    "m1_error": "",
-                },
-            )
-            return
-
-        # M1 列表不可用（404/405/出错）⇒ 退回 chain 事实日志。
-        try:
-            runs = read_chain_runs(self.app.chain_log, limit=limit)
-        except ChainLogUnavailable as exc:
-            self._send_json(
-                503,
-                {
-                    "error": f"取不到 run 列表：M1 列表接口不可用，兜底也失败了（{exc}）",
-                    "m1_error": m1_error,
-                    "m1_base_url": self.app.m1_base_url,
-                },
-            )
-            return
-
-        self._send_json(
-            200,
-            {
-                "source": SOURCE_CHAIN_LOG,
-                "runs": runs,
-                "limit": limit,
-                "m1_base_url": self.app.m1_base_url,
-                "m1_error": m1_error,
-            },
-        )
+        """`GET /api/runs?limit=N` —— 委托至 dispatch_routes.serve_runs。"""
+        dispatch_routes_mod.serve_runs(self, query)
 
     def _serve_run_detail(self, run_id: str) -> None:
         """`GET /api/runs/{id}` —— 透传 M1 快照。"""
@@ -2485,45 +2127,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"outcome": outcome, "audit_id": entry_id})
 
     def _serve_schedule_toggle(self, task_id: str, status: str) -> None:
-        """`POST /api/schedules/{id}/enable|disable` —— 启停一条 **cron** 任务。
-
-        纪律：token 闸（统一入口已过）→ 写前快照 → 原子写 → 审计 started/ok
-        （失败也留 error）；找不到 404；结构/写盘失败 500/400，**不静默成功**。
-        """
-        action = "schedule.enable" if status == schedules_mod.CRON_STATUS_ACTIVE else "schedule.disable"
-        write_log = self.app.get_write_log()
-        entry_id = write_log.append(
-            action,
-            actor="console-token",
-            target={"task_id": task_id},
-            result=_WRITE_LOG_MODULE.RESULT_STARTED,
-        )
-        started = time.monotonic()
-        try:
-            outcome = schedules_mod.set_cron_status(
-                task_id,
-                status,
-                dsh_home=self.app.dsh_home,
-                data_dir=Path(self.app.data_dir),
-            )
-        except schedules_mod.ScheduleNotFound as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(404, "not_found", str(exc))
-            return
-        except ValueError as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(400, "bad_request", str(exc))
-            return
-        except (schedules_mod.ScheduleError, OSError) as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(500, "io_error", str(exc))
-            return
-        self._finish_write_log(
-            write_log, entry_id, action, started, "ok", None,
-            before={"status": outcome.get("old_status")},
-            after={"status": outcome.get("new_status")},
-        )
-        self._send_json(200, outcome)
+        """`POST /api/schedules/{id}/enable|disable` —— 委托至 dispatch_routes.serve_schedule_toggle。"""
+        dispatch_routes_mod.serve_schedule_toggle(self, task_id, status)
 
     # ── Agent Hub（只读）──────────────────────────────────────────
 
@@ -2612,87 +2217,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         decision: str,
         body: Mapping[str, Any] | None = None,
     ) -> None:
-        """`POST /api/approvals/{card_id}/approve|deny` —— 拍板。
-
-        * **审计成对**：先写 `started`，再写终态（`ok` / `error`）——
-          **同一个 `audit_id`** ⇒ 可对账；
-        * M1 的 409 / 404 / 400 **原样透出**（不许吞）；
-        * 正文取不到 ⇒ `prompt_missing=true` 且**不跑 worker**（不编）。
-        """
-        try:
-            card_id = int(raw_card_id)
-        except (TypeError, ValueError):
-            self._send_coded_error(400, "bad_request", f"card_id 不合法：{raw_card_id!r}")
-            return
-
-        payload = dict(body or {})
-        run_id = payload.get("run_id")
-        item_id = payload.get("item_id")
-        run_id = str(run_id) if isinstance(run_id, str) and run_id.strip() else None
-        item_id = str(item_id) if isinstance(item_id, str) and item_id.strip() else None
-
-        action = f"approval.{decision}"
-        write_log = self.app.get_write_log()
-        entry_id = write_log.append(
-            action,
-            actor="console-token",
-            target={"card_id": card_id, "run_id": run_id or ""},
-            result=_WRITE_LOG_MODULE.RESULT_STARTED,
-        )
-        started = time.monotonic()
-
-        try:
-            outcome = approvals_mod.resolve(
-                card_id,
-                decision,
-                data_dir=Path(self.app.data_dir),
-                m1_base_url=self.app.m1_base_url,
-                worker=self.app.approval_worker,
-                run_id=run_id,
-                item_id=item_id,
-                client=self.app.get_client(),
-            )
-            self.app.invalidate_approvals()
-        except approvals_mod.ApprovalNotFound as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(404, "not_found", str(exc))
-            return
-        except approvals_mod.ApprovalAmbiguous as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(409, "ambiguous", str(exc))
-            return
-        except ValueError as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(400, "bad_request", str(exc))
-            return
-        except Exception as exc:  # noqa: BLE001 - M1 的错误原样透出
-            from v2.bridge.client import M1ClientError
-
-            status = 502
-            code = "upstream_error"
-            if isinstance(exc, M1ClientError):
-                if exc.status in (400, 404, 409):
-                    status = int(exc.status)
-                    code = exc.error_code or f"m1_{exc.status}"
-                else:
-                    code = exc.error_code or "m1_error"
-            message = str(exc)
-            self._finish_write_log(write_log, entry_id, action, started, "error", message)
-            self._send_coded_error(status, code, message)
-            return
-
-        self._finish_write_log(
-            write_log,
-            entry_id,
-            action,
-            started,
-            "ok",
-            None,
-            after={"run_status": outcome.get("run_status")},
-        )
-        body_out = dict(outcome)
-        body_out["audit_id"] = entry_id
-        self._send_json(200, body_out)
+        """`POST /api/approvals/{card_id}/approve|deny` —— 委托至 dispatch_routes.serve_approval。"""
+        dispatch_routes_mod.serve_approval(self, raw_card_id, decision, body)
 
     # ── T19b：执行器注册表（2C）────────────────────────────────────
 
@@ -2727,141 +2253,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"snapshots": items, "count": len(items)})
 
     def _serve_executor_settings_update(self, body: Mapping[str, Any]) -> None:
-        """`POST /api/executors/settings` —— 改默认执行器。
-
-        * body：`{"default_hand_profile"?, "default_worker_profile"?}`；
-        * **值不在可选项里 ⇒ 400**，且**不产生快照、不改文件**；
-        * 正常写 ⇒ **写前快照** + 流水（`started` / `ok` **同一个 `audit_id`**）。
-        """
-        action = "executors.update"
-        payload = dict(body or {})
-        write_log = self.app.get_write_log()
-        entry_id = write_log.append(
-            action,
-            actor="console-token",
-            target={"fields": sorted(str(k) for k in payload)},
-            result=_WRITE_LOG_MODULE.RESULT_STARTED,
-        )
-        started = time.monotonic()
-
-        try:
-            outcome = registry_mod.update_settings(Path(self.app.data_dir), payload)
-        except registry_mod.RegistryError as exc:
-            # **校验没过 ⇒ 什么都不动**（没有快照、文件没变）。
-            self._finish_write_log(
-                write_log, entry_id, action, started, "error", str(exc)
-            )
-            self._send_coded_error(400, "bad_request", str(exc))
-            return
-        except OSError as exc:
-            self._finish_write_log(
-                write_log, entry_id, action, started, "error", f"写注册表失败：{exc}"
-            )
-            self._send_coded_error(500, "io_error", f"写注册表失败：{exc}")
-            return
-        except Exception as exc:  # noqa: BLE001
-            self._finish_write_log(
-                write_log, entry_id, action, started, "error", f"{type(exc).__name__}: {exc}"
-            )
-            self._send_coded_error(
-                500, "internal_error", f"改默认执行器失败：{type(exc).__name__}: {exc}"
-            )
-            return
-
-        self._finish_write_log(
-            write_log,
-            entry_id,
-            action,
-            started,
-            "ok",
-            None,
-            before=outcome.get("before") or {},
-            after=outcome.get("registry") or {},
-        )
-        self._send_json(
-            200,
-            {
-                "registry": outcome.get("registry"),
-                "snapshot": outcome.get("snapshot"),
-                "before": outcome.get("before"),
-                "audit_id": entry_id,
-            },
-        )
+        """`POST /api/executors/settings` —— 委托至 dispatch_routes.serve_executor_settings_update。"""
+        dispatch_routes_mod.serve_executor_settings_update(self, body)
 
     def _serve_rollback(self, body: Mapping[str, Any]) -> None:
-        """`POST /api/rollback` —— 回滚到某个快照。
-
-        * body：`{"snapshot": "<文件名>"}`；
-        * **名字不合法（`../x` / 带分隔符 / 不是快照）⇒ 400**，
-          且**什么都不动**；
-        * 快照不存在 ⇒ 404；
-        * 成功 ⇒ 注册表文件**逐字节**等于快照 + 流水（`executors.rollback`）。
-        """
-        action = "executors.rollback"
-        payload = dict(body or {})
-        name = str(payload.get("snapshot") or "").strip()
-
-        write_log = self.app.get_write_log()
-        entry_id = write_log.append(
-            action,
-            actor="console-token",
-            target={"snapshot": name},
-            result=_WRITE_LOG_MODULE.RESULT_STARTED,
-        )
-        started = time.monotonic()
-
-        # 回滚**前**的注册表内容（记进流水 ⇒ 撤得回来也看得见）。
-        before_registry = registry_mod.read_registry(Path(self.app.data_dir)) or {}
-
-        try:
-            outcome = registry_mod.rollback(Path(self.app.data_dir), name)
-        except registry_mod.RegistryError as exc:
-            self._finish_write_log(
-                write_log, entry_id, action, started, "error", str(exc)
-            )
-            self._send_coded_error(400, "bad_request", str(exc))
-            return
-        except registry_mod.SnapshotNotFound as exc:
-            self._finish_write_log(
-                write_log, entry_id, action, started, "error", str(exc)
-            )
-            self._send_coded_error(404, "not_found", str(exc))
-            return
-        except OSError as exc:
-            self._finish_write_log(
-                write_log, entry_id, action, started, "error", f"回滚失败：{exc}"
-            )
-            self._send_coded_error(500, "io_error", f"回滚失败：{exc}")
-            return
-        except Exception as exc:  # noqa: BLE001
-            self._finish_write_log(
-                write_log, entry_id, action, started, "error", f"{type(exc).__name__}: {exc}"
-            )
-            self._send_coded_error(
-                500, "internal_error", f"回滚失败：{type(exc).__name__}: {exc}"
-            )
-            return
-
-        self._finish_write_log(
-            write_log,
-            entry_id,
-            action,
-            started,
-            "ok",
-            None,
-            before=before_registry,
-            after=outcome.get("registry") or {},
-        )
-        self._send_json(
-            200,
-            {
-                "snapshot": outcome.get("snapshot"),
-                "guard_snapshot": outcome.get("guard_snapshot"),
-                "registry": outcome.get("registry"),
-                "bytes": outcome.get("bytes"),
-                "audit_id": entry_id,
-            },
-        )
+        """`POST /api/rollback` —— 委托至 dispatch_routes.serve_rollback。"""
+        dispatch_routes_mod.serve_rollback(self, body)
 
     # ── T19c：派活（2D）───────────────────────────────────────────
 
@@ -2886,300 +2283,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         )
 
     def _serve_dispatch(self, body: Mapping[str, Any]) -> None:
-        """`POST /api/dispatch` —— 派一条活给 worker（**异步**）。
-
-        * body：`{"prompt": "…", "executor": "worker:<profile>"}`；
-          `executor` **缺省** ⇒ 用注册表里的默认 worker profile；
-        * prompt **1–4000 字** ⇒ 越界 ⇒ **400**；
-        * `hand:*` ⇒ **400**（文案说明走脑侧 TASK 卡）；
-        * `claude:<model>` / `kimi:<model>` / `ollama:<model>` ⇒ **分析型**
-          （**只分析、不改文件**；模型白名单外 ⇒ **400**）；
-        * **排队**（TASK-057）⇒ 提交**直接入队**，**不再 409**；
-        * **队列满了**（`MAX_QUEUE` 条，**含正在跑的那条**）⇒ **429 `queue_full`**；
-        * 正常 ⇒ **202** + `{job_id, status:"queued", position:N}`
-          （`position` = **刚入队那一刻的位次**：前面还有几条没跑完）
-          （**活真在后台线程里跑**，不在请求线程里同步跑）。
-
-        **审计成对**：先写 `dispatch.submit` 的 `started`，
-        活跑完时（后台线程）再补一条终态 —— **同一个 `audit_id`** ⇒ 可对账。
-        """
-        payload = dict(body or {})
-        prompt = payload.get("prompt")
-        prompt = str(prompt) if isinstance(prompt, str) else ""
-        raw_executor = payload.get("executor")
-        executor = str(raw_executor).strip() if raw_executor is not None else ""
-        # **任务类型**（TASK-060 / T20d）—— 可选：
-        # * 给了 `executor` ⇒ `kind` **只做记录**，**不回退**；
-        # * 只给 `kind` ⇒ 走**路由链路**的第一项，失败**自动回退**。
-        raw_kind = payload.get("kind")
-        kind = str(raw_kind).strip() if raw_kind is not None else ""
-
-        action = "dispatch.submit"
-        write_log = self.app.get_write_log()
-        dispatch_actor = getattr(self, "_console_actor", None)
-        actor_label = getattr(dispatch_actor, "actor_label", "console-token")
-        entry_id = write_log.append(
-            action,
-            actor=actor_label,
-            target={"job_id": "", "executor": executor or "（默认）"},
-            result=_WRITE_LOG_MODULE.RESULT_STARTED,
-        )
-        started = time.monotonic()
-        runner = self.app.get_job_runner()
-
-        bound_adapter = None
-        if str(executor or "").startswith("agent:"):
-            agent_id, agent_model = agent_adapters_mod.parse_profile(
-                str(executor).split(":", 1)[1].strip()
-            )
-            try:
-                adapter = bound_adapter = agent_adapters_mod.get_adapter(agent_id)
-            except agent_adapters_mod.AgentAdapterError as exc:
-                self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-                self._send_coded_error(400, "bad_request", str(exc))
-                return
-            if adapter.kind == "orchestrator" and not str(body.get("task_id") or "").strip():
-                self._finish_write_log(write_log, entry_id, action, started, "error", "orchestrator needs task")
-                self._send_coded_error(400, "bad_request", "agent:orchestrator 必须绑定 task_id（要 TaskContext）。")
-                return
-            if not adapter.command or not adapter.headless:
-                self._finish_write_log(write_log, entry_id, action, started, "error", "no headless")
-                self._send_coded_error(
-                    400, "agent_not_headless",
-                    f"{adapter.name} 没有可用的 headless CLI（仅桌面/需 TTY），不能用 agent:<id> 自动派活。",
-                )
-                return
-
-        bound_task_id = str(body.get("task_id") or "").strip()
-        bound_task = None
-        if bound_task_id:
-            bound_task = tasks_mod.get_task(Path(self.app.data_dir), bound_task_id)
-            if bound_task is None:
-                self._finish_write_log(write_log, entry_id, action, started, "error", "task not found")
-                self._send_coded_error(404, "task_not_found", f"绑定任务不存在：{bound_task_id}")
-                return
-            if str(bound_task.get("status") or "") in ("done", "blocked", "dead_letter", "rejected"):
-                self._finish_write_log(write_log, entry_id, action, started, "error", "task terminal")
-                self._send_coded_error(400, "task_terminal", f"任务已终态，不能再派活：{bound_task.get('status')}")
-                return
-            if policy_mod.requires_approval(bound_task) and not bound_task.get("approved"):
-                tasks_mod.append_event(
-                    Path(self.app.data_dir), bound_task_id, "needs_human",
-                    actor="policy", note="高风险任务，等待人工批准",
-                )
-                self._finish_write_log(write_log, entry_id, action, started, "error", "approval required")
-                self._send_coded_error(
-                    409, "approval_required",
-                    "高风险任务必须先批准执行；任务详情点「批准执行」后再派单。",
-                )
-                return
-            if bound_adapter is not None:
-                task_type = str(bound_task.get("task_type") or "general")
-                if task_type in ("implement", "fix", "integrate") and not bound_adapter.write_supported:
-                    self._finish_write_log(write_log, entry_id, action, started, "error", "agent read-only")
-                    self._send_coded_error(
-                        400, "agent_read_only",
-                        f"{bound_adapter.name} 是只读适配器，不能接 {task_type} 任务；请用 codex/opencode/worker。",
-                    )
-                    return
-                if task_type == "test" and not bound_adapter.readonly_supported:
-                    self._finish_write_log(write_log, entry_id, action, started, "error", "agent not readonly")
-                    self._send_coded_error(
-                        400, "agent_not_readonly",
-                        f"{bound_adapter.name} 未证明只读，不能接 test 任务；请用 claude/kimi/codex。",
-                    )
-                    return
-
-        # TASK-074：数据分级闸 —— Engagement 的 data_level 是唯一权威。
-        # * 绑定任务已有 engagement_id ⇒ 以任务为准，请求体不得改成别的项目；
-        # * 有 engagement_id ⇒ 读 Engagement 权威等级，任务/请求体等级只能更严；
-        # * 无 engagement_id 的旧内部任务 ⇒ 保持原兼容行为（显式技术债）。
-        gate_task: dict[str, Any] = dict(bound_task or {})
-        bound_eid = str((bound_task or {}).get("engagement_id") or "").strip()
-        body_eid = str(body.get("engagement_id") or "").strip()
-        if bound_eid and body_eid and body_eid != bound_eid:
-            blocker = "请求体 engagement_id 与绑定任务不一致；不得换项目降级，拒绝派单"
-            self._finish_write_log(write_log, entry_id, action, started, "error", blocker)
-            self._send_coded_error(403, "engagement_mismatch", blocker)
-            return
-        engagement_id = bound_eid or body_eid
-        if engagement_id and dispatch_actor is not None and not dispatch_actor.allows_engagement(engagement_id):
-            self._finish_write_log(write_log, entry_id, action, started, "error", "engagement_scope_forbidden")
-            self._send_coded_error(403, "engagement_scope_forbidden", f"当前操作员无权向 Engagement {engagement_id} 派单")
-            return
-        raw_fde_role = str(body.get("fde_role") or "").strip()
-        if raw_fde_role and not engagement_id:
-            self._finish_write_log(write_log, entry_id, action, started, "error", "invalid")
-            self._send_coded_error(400, "invalid", "指定 fde_role 派单时必须绑定 engagement_id")
-            return
-        fde_dispatch_plan: dict[str, Any] | None = None
-        if raw_fde_role and engagement_id:
-            # v0.8/v1.0：将 D-022/D-023/D-024 五岗位能力包路由真正接入 /api/dispatch
-            from v2.fde import dispatch_bridge as fde_dispatch_mod
-            inferred_builder_family = str(
-                body.get("builder_model_family")
-                or (bound_task or {}).get("selected_model_family")
-                or (bound_task or {}).get("builder_model_family")
-                or ""
-            ).strip()
-            try:
-                fde_dispatch_plan = fde_dispatch_mod.resolve_fde_dispatch(
-                    Path(self.app.data_dir),
-                    engagement_id=engagement_id,
-                    fde_role=raw_fde_role,
-                    task_type=str((bound_task or {}).get("task_type") or body.get("task_type") or ""),
-                    requested_write=bool(body.get("requested_write", False)),
-                    task_data_level=str((bound_task or {}).get("data_level") or body.get("data_level") or ""),
-                    builder_model_family=inferred_builder_family,
-                    exclude_families=body.get("exclude_families") if isinstance(body.get("exclude_families"), list) else None,
-                    pinned_agent_id=str(body.get("pinned_agent_id") or ""),
-                    prefer_low_cost=bool(body.get("prefer_low_cost", False)),
-                )
-            except fde_dispatch_mod.DispatchBridgeError as exc:
-                status_map = {
-                    "not_found": 404,
-                    "invalid": 400,
-                    "invalid_role": 400,
-                    "builder_family_required": 400,
-                    "corrupt": 409,
-                    "draft_engagement_dispatch_forbidden": 403,
-                    "role_readonly_violation": 403,
-                    "data_level_blocked": 403,
-                    "same_family_review_forbidden": 409,
-                    "pinned_agent_ineligible": 409,
-                    "no_eligible_agent": 409,
-                }
-                self._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
-                self._send_coded_error(status_map.get(exc.code, 400), exc.code, str(exc))
-                return
-            planned_executor = str(fde_dispatch_plan["executor"])
-            # v1.0.0 GA P0-1：显式 executor 若与 FDE 安全路由计划冲突，立即 409 拒派（防绕过选人/跨家族/密级约束）
-            if executor and executor != planned_executor:
-                self._finish_write_log(write_log, entry_id, action, started, "error", "executor_conflict")
-                self._send_coded_error(
-                    409,
-                    "executor_conflict",
-                    f"显式 executor={executor} 与 FDE 路由计划 {planned_executor} 冲突；如需指定员工请改用 pinned_agent_id",
-                )
-                return
-            executor = planned_executor
-
-        if engagement_id:
-            if (
-                fde_dispatch_plan is not None
-                and fde_dispatch_plan.get("deployment") == "local"
-                and str(executor).startswith("worker:local-")
-            ):
-                blocker = ""
-            else:
-                blocker = self._engagement_level_blocker(
-                    engagement_id,
-                    (bound_task or {}).get("data_level"),
-                    body.get("data_level"),
-                )
-        else:
-            if body.get("data_level"):
-                gate_task["data_level"] = str(body.get("data_level") or "")
-            blocker = policy_mod.cloud_dispatch_blocker(gate_task)
-        if blocker:
-            self._finish_write_log(write_log, entry_id, action, started, "error", blocker)
-            self._send_coded_error(403, "data_level_blocked", blocker)
-            return
-
-        extra_fde_fields: dict[str, Any] = {}
-        if fde_dispatch_plan is not None:
-            extra_fde_fields = {
-                "fde_role": fde_dispatch_plan["fde_role"],
-                "selected_agent_id": fde_dispatch_plan["selected_agent"]["agent_id"],
-                "selected_model_family": fde_dispatch_plan["model_family"],
-                "selected_deployment": fde_dispatch_plan["deployment"],
-                "effective_data_level": fde_dispatch_plan["effective_data_level"],
-                "capability_pack_sha256": fde_dispatch_plan["capability_pack"]["pack_sha256"],
-            }
-        try:
-            job = runner.submit(
-                prompt,
-                executor or None,
-                kind=kind or None,
-                fields={
-                    "audit_id": entry_id,
-                    "capabilities": list(body.get("capabilities") or []),
-                    "task_id": bound_task_id,
-                    "project_id": str(body.get("project_id") or (bound_task or {}).get("project_id") or ""),
-                    "traceparent": trace_mod.new_traceparent(),
-                    "trigger_reason": str(body.get("trigger_reason") or "manual")[:32],
-                    # TASK-079：job 自身保留 Engagement 绑定（不只依赖可变 task），执行前据此复核密级。
-                    **({"engagement_id": engagement_id} if engagement_id else {}),
-                    **extra_fde_fields,
-                },
-            )
-        except jobs_mod.JobQueueFull as exc:
-            # **队列满** ⇒ 429（**拒绝，不是静默丢** —— 老大看得见、也改得了）。
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(429, "queue_full", str(exc))
-            return
-        except jobs_mod.JobInvalid as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(400, "bad_request", str(exc))
-            return
-        except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈
-            self._finish_write_log(
-                write_log, entry_id, action, started, "error", f"{type(exc).__name__}: {exc}"
-            )
-            self._send_coded_error(
-                500, "internal_error", f"派活失败：{type(exc).__name__}: {exc}"
-            )
-            return
-
-        traceparent = str(job.get("traceparent") or "")
-        if traceparent:
-            trace_mod.TraceWriter(Path(self.app.data_dir)).span(
-                str(job.get("task_id") or job.get("job_id") or ""), traceparent, "dispatch.submit",
-                attributes={"executor": str(job.get("executor") or ""),
-                            "kind": str(job.get(jobs_mod.FIELD_KIND) or "")},
-            )
-        # 提交成功 ⇒ 流水补上 job_id（**同一个 audit_id** ⇒ 与终态那条能对上）。
-        self._finish_write_log(
-            write_log,
-            entry_id,
-            action,
-            started,
-            "ok",
-            None,
-            after={"job_id": job.get("job_id"), "status": job.get("status")},
-        )
-        self._send_json(
-            202,
-            {
-                "job_id": job.get("job_id"),
-                "status": jobs_mod.STATUS_QUEUED,
-                "executor": job.get("executor"),
-                "model": job.get("model"),
-                "capability": job.get("capability"),
-                # **自动路由字段**（TASK-060）—— 老大看得见「这条活走哪条链路」。
-                "kind": job.get(jobs_mod.FIELD_KIND),
-                "route": job.get(jobs_mod.FIELD_ROUTE),
-                "attempt": job.get(jobs_mod.FIELD_ATTEMPT),
-                "position": job.get("position"),
-                "queue_limit": jobs_mod.MAX_QUEUE,
-                "audit_id": entry_id,
-                **(
-                    {
-                        "fde_dispatch": {
-                            "fde_role": fde_dispatch_plan["fde_role"],
-                            "selected_agent_id": fde_dispatch_plan["selected_agent"]["agent_id"],
-                            "executor": str(job.get("executor") or executor),
-                            "deployment": fde_dispatch_plan["deployment"],
-                            "model_family": fde_dispatch_plan["model_family"],
-                            "effective_data_level": fde_dispatch_plan["effective_data_level"],
-                            "capability_pack_sha256": fde_dispatch_plan["capability_pack"]["pack_sha256"],
-                        }
-                    }
-                    if fde_dispatch_plan is not None
-                    else {}
-                ),
-            },
-        )
+        """`POST /api/dispatch` —— 委托至 dispatch_routes.serve_dispatch。"""
+        dispatch_routes_mod.serve_dispatch(self, body)
 
     def _serve_orca_active(self) -> None:
         """`GET /api/orca/active` —— 班里活跃 Orca 任务（只读）。"""
@@ -3274,154 +2379,16 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         return f"http://127.0.0.1:{port}"
 
     def _serve_task_orca_start(self, task_id: str, body: Mapping[str, Any]) -> None:
-        """`POST /api/tasks/{id}/orca` —— 把任务派到 Orca 可见 chat worktree。"""
-        action = "task.orca.start"
-        write_log = self.app.get_write_log()
-        entry_id = write_log.append(
-            action, actor="console-token", target={"task_id": task_id},
-            result=_WRITE_LOG_MODULE.RESULT_STARTED,
-        )
-        started = time.monotonic()
-        try:
-            from v2.console import orca as orca_bridge
-        except ImportError as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(500, "orca_bridge_missing", str(exc))
-            return
-        task = tasks_mod.get_task(Path(self.app.data_dir), task_id)
-        if task is None:
-            self._finish_write_log(write_log, entry_id, action, started, "error", "task not found")
-            self._send_coded_error(404, "not_found", f"没有这个任务：{task_id}")
-            return
-        # TASK-074：Orca 派单同样先过数据分级闸（Engagement 权威等级），
-        # 不能只靠 orca gate 放过 L2/L3；无 engagement_id 的旧任务保持原行为。
-        engagement_id = str(task.get("engagement_id") or "").strip()
-        if engagement_id:
-            level_blocker = self._engagement_level_blocker(engagement_id, task.get("data_level"))
-            if level_blocker:
-                self._finish_write_log(write_log, entry_id, action, started, "error", level_blocker)
-                self._send_coded_error(403, "data_level_blocked", level_blocker)
-                return
-        blocker = policy_mod.orca_dispatch_blocker(task)
-        if blocker:
-            if "批准" in blocker:
-                try:
-                    tasks_mod.append_event(
-                        Path(self.app.data_dir), task_id, "needs_human",
-                        actor="policy", note=blocker,
-                    )
-                except tasks_mod.TaskError:
-                    pass
-            self._finish_write_log(write_log, entry_id, action, started, "error", blocker)
-            code = "approval_required" if "批准" in blocker else "orca_not_dispatchable"
-            status = 409 if code == "approval_required" else 400
-            self._send_coded_error(status, code, blocker)
-            return
-        try:
-            value = orca_bridge.start_task(
-                task_id,
-                console_base=self._console_base(),
-                orca=orca_bridge.resolve_orca_cli(),
-                repo_path=str(body.get("repo_path") or self.app.repo_root),
-                agent=str(body.get("agent") or "claude"),
-                activate=bool(body.get("activate")),
-                token=self.app.get_token(),
-            )
-        except orca_bridge.BridgeError as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(400, "orca_error", str(exc))
-            return
-        except OSError as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(500, "io_error", str(exc))
-            return
-        self._finish_write_log(
-            write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
-            before=None, after={"task_id": task_id, "workspace": value.get("workspace", {})},
-        )
-        self._send_json(202, value)
+        """`POST /api/tasks/{id}/orca` —— 委托至 dispatch_routes.serve_task_orca_start。"""
+        dispatch_routes_mod.serve_task_orca_start(self, task_id, body)
 
     def _serve_task_orca_sync(self, task_id: str, body: Mapping[str, Any]) -> None:
-        """`POST /api/tasks/{id}/orca/sync` —— 读/回写 Orca 结果。"""
-        action = "task.orca.sync"
-        write_log = self.app.get_write_log()
-        entry_id = write_log.append(
-            action, actor="console-token", target={"task_id": task_id},
-            result=_WRITE_LOG_MODULE.RESULT_STARTED,
-        )
-        started = time.monotonic()
-        try:
-            from v2.console import orca as orca_bridge
-        except ImportError as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(500, "orca_bridge_missing", str(exc))
-            return
-        try:
-            value = orca_bridge.sync_task(
-                task_id,
-                console_base=self._console_base(),
-                orca=orca_bridge.resolve_orca_cli(),
-                workspace_id=str(body.get("workspace") or "") or None,
-                write_result=bool(body.get("write_result")),
-                verdict=str(body.get("verdict") or "PASS"),
-                summary=str(body.get("summary") or ""),
-                tests_detail=str(body.get("tests_detail") or ""),
-                token=self.app.get_token() if body.get("write_result") else None,
-            )
-        except orca_bridge.BridgeError as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(400, "orca_error", str(exc))
-            return
-        except OSError as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(500, "io_error", str(exc))
-            return
-        self._finish_write_log(
-            write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
-            before=None, after={"task_id": task_id, "done": value.get("done")},
-        )
-        self._send_json(200, value)
+        """`POST /api/tasks/{id}/orca/sync` —— 委托至 dispatch_routes.serve_task_orca_sync。"""
+        dispatch_routes_mod.serve_task_orca_sync(self, task_id, body)
 
     def _serve_task_orca_cancel(self, task_id: str, body: Mapping[str, Any]) -> None:
-        """`POST /api/tasks/{id}/orca/cancel` —— 取消 Orca workspace。"""
-        action = "task.orca.cancel"
-        write_log = self.app.get_write_log()
-        entry_id = write_log.append(
-            action, actor="console-token", target={"task_id": task_id},
-            result=_WRITE_LOG_MODULE.RESULT_STARTED,
-        )
-        started = time.monotonic()
-        try:
-            from v2.console import orca as orca_bridge
-            value = orca_bridge.cancel_task(
-                task_id,
-                console_base=self._console_base(),
-                orca=orca_bridge.resolve_orca_cli(),
-                token=self.app.get_token(),
-            )
-        except ImportError as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(500, "orca_bridge_missing", str(exc))
-            return
-        except orca_bridge.BridgeError as exc:
-            message = str(exc)
-            busy = "open in another program" in message
-            self._finish_write_log(write_log, entry_id, action, started, "error", message)
-            self._send_coded_error(
-                409 if busy else 400,
-                "orca_workspace_busy" if busy else "orca_error",
-                message + ("；请先在 Orca 面板关闭该 workspace 再取消。" if busy else ""),
-            )
-            return
-        except OSError as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(500, "io_error", str(exc))
-            return
-        self._finish_write_log(
-            write_log, entry_id, action, started, _WRITE_LOG_MODULE.RESULT_OK, None,
-            before=None, after={"task_id": task_id, "cancelled": True},
-        )
-        self._send_json(200, value)
+        """`POST /api/tasks/{id}/orca/cancel` —— 委托至 dispatch_routes.serve_task_orca_cancel。"""
+        dispatch_routes_mod.serve_task_orca_cancel(self, task_id, body)
 
     def _serve_task_a2a(self, task_id: str) -> None:
         """`GET /api/tasks/{id}/a2a` —— 导出 A2A v1.0 形状（只读）。"""
@@ -4038,52 +3005,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._send_json(status, {"entry": entry, "audit_id": entry_id})
 
     def _serve_board(self) -> None:
-        """`GET /api/board` —— 业务看板（job/run/审批聚合，**只读**）。"""
-        errors: list[str] = []
-        jobs: list[dict[str, Any]] = []
-        try:
-            jobs = self.app.get_job_runner().list(limit=100)
-        except Exception as exc:  # noqa: BLE001 - 看板不因单源坏掉而 500
-            errors.append(f"取派活任务失败：{type(exc).__name__}: {exc}")
-
-        runs: list[dict[str, Any]] = []
-        client = self.app.get_client()
-        try:
-            listed = client.list_runs(limit=100)
-            if listed is not None:
-                runs = [summarize_snapshot(item) for item in listed if isinstance(item, Mapping)]
-            else:
-                try:
-                    runs = read_chain_runs(self.app.chain_log, limit=100)
-                except ChainLogUnavailable as exc:
-                    errors.append(f"取 M1 run 列表不可用，兜底也失败：{exc}")
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"取 M1 run 列表失败：{type(exc).__name__}: {exc}")
-
-        approvals: list[dict[str, Any]] = []
-        try:
-            approvals, a_errors = self.app.pending_approvals()
-            errors.extend(a_errors)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"取待审批失败：{type(exc).__name__}: {exc}")
-
-        # M1 run → Task 拉取同步（幂等；活动 run 无任务才建，历史终态不追建）。
-        try:
-            sync = run_sync_mod.sync_runs(Path(self.app.data_dir), runs)
-            errors.extend(sync.get("errors") or [])
-        except Exception as exc:  # noqa: BLE001 - 同步坏不阻塞看板
-            errors.append(f"同步 M1 run 到任务账失败：{type(exc).__name__}: {exc}")
-
-        tasks: list[dict[str, Any]] = []
-        try:
-            tasks, t_errors = tasks_mod.list_tasks(Path(self.app.data_dir), limit=100)
-            errors.extend(t_errors)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"取任务账失败：{type(exc).__name__}: {exc}")
-
-        self._send_json(200, board_mod.build_board(
-            jobs=jobs, runs=runs, approvals=approvals, tasks=tasks, errors=errors
-        ))
+        """`GET /api/board` —— 委托至 dispatch_routes.serve_board。"""
+        dispatch_routes_mod.serve_board(self)
 
     def _serve_lanes(self) -> None:
         """`GET /api/lanes` —— 双产线只读摘要（原链路 / Orca）。"""
@@ -4174,54 +3097,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self._send_json(200, job)
 
     def _serve_job_cancel(self, job_id: str) -> None:
-        """`POST /api/jobs/{job_id}/cancel` —— **取消排队中的活**（TASK-057）。
-
-        * **只许取消 `queued` 的** —— 正在跑的 / 已结束的 ⇒ **409**；
-        * 压根没这条 ⇒ **404**；
-        * 取消成功 ⇒ 状态记 `failed` + `error=canceled_by_user`，**写审计**。
-        """
-        action = "job.cancel"
-        write_log = self.app.get_write_log()
-        entry_id = write_log.append(
-            action,
-            actor="console-token",
-            target={"job_id": job_id},
-            result=_WRITE_LOG_MODULE.RESULT_STARTED,
-        )
-        started = time.monotonic()
-        try:
-            job = self.app.get_job_runner().cancel(job_id)
-        except jobs_mod.JobNotFound as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(404, "not_found", str(exc))
-            return
-        except jobs_mod.JobNotCancellable as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(409, "not_cancellable", str(exc))
-            return
-        except jobs_mod.JobInvalid as exc:
-            self._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
-            self._send_coded_error(400, "bad_request", str(exc))
-            return
-        except Exception as exc:  # noqa: BLE001 - 兜底：崩了也要回 JSON，不吐栈
-            self._finish_write_log(
-                write_log, entry_id, action, started, "error", f"{type(exc).__name__}: {exc}"
-            )
-            self._send_coded_error(
-                500, "internal_error", f"取消派活任务失败：{type(exc).__name__}: {exc}"
-            )
-            return
-
-        self._finish_write_log(
-            write_log,
-            entry_id,
-            action,
-            started,
-            "ok",
-            None,
-            after={"job_id": job.get("job_id"), "status": job.get("status")},
-        )
-        self._send_json(200, {"job_id": job.get("job_id"), "status": job.get("status")})
+        """`POST /api/jobs/{job_id}/cancel` —— 委托至 dispatch_routes.serve_job_cancel。"""
+        dispatch_routes_mod.serve_job_cancel(self, job_id)
 
     def _finish_write_log(
         self,

@@ -651,3 +651,58 @@ def serve_eval_run_record_evidence(
         response_fn=lambda ev: {"evidence": ev},
         ok_status=201,
     )
+
+
+def handle_delivery_write(handler: Any, parts: list[str], body: Mapping[str, Any]) -> bool:
+    """分派 Engagement 交付域 POST 写路由（v1.2.0 从 fde_routes.py 下沉瘦身）。"""
+    import urllib.parse
+
+    if len(parts) < 4 or parts[:2] != ["fde", "engagements"]:
+        return False
+    eid = urllib.parse.unquote(parts[2])
+    if len(parts) == 4:
+        action_map = {
+            "activate": serve_engagement_activate,
+            "ards": serve_ard_create,
+            "evidence": serve_evidence_create,
+            "packet": serve_packet_upsert,
+            "manifest": serve_manifest_save,
+            "handover-bundle": serve_handover_bundle_export,
+            "poc-contract": serve_poc_contract_save,
+            "shadow-runs": serve_shadow_run_record,
+            "data-opportunity": serve_data_opportunity_save,
+            "scorecard": serve_scorecard_save,
+            "post-launch-review": serve_post_launch_review_record,
+            "eval-runs": serve_eval_run_execute,
+        }
+        fn = action_map.get(parts[3])
+        if fn is not None:
+            fn(handler, eid, body)
+            return True
+        return False
+    if len(parts) == 5:
+        if parts[3:] == ["poc-contract", "decide"]:
+            serve_poc_contract_decide(handler, eid, body)
+            return True
+        if parts[3:] == ["change-quota", "renegotiate"]:
+            serve_change_quota_renegotiate(handler, eid, body)
+            return True
+        return False
+    if len(parts) == 6:
+        sub_id = urllib.parse.unquote(parts[4])
+        if parts[3] == "ards" and parts[5] == "lock":
+            serve_ard_lock(handler, eid, sub_id)
+            return True
+        if parts[3] == "evidence" and parts[5] == "invalidate":
+            serve_evidence_invalidate(handler, eid, sub_id, body)
+            return True
+        if parts[3] == "tasks" and parts[5] == "promote":
+            serve_task_promote(handler, eid, sub_id, body)
+            return True
+        if parts[3] == "eval-runs" and parts[5] == "promote-agent":
+            serve_eval_run_promote_agent(handler, eid, sub_id, body)
+            return True
+        if parts[3] == "eval-runs" and parts[5] == "record-evidence":
+            serve_eval_run_record_evidence(handler, eid, sub_id, body)
+            return True
+    return False

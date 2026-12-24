@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "bandi-fde.fullname" . }}-console
+  labels:
+    app.kubernetes.io/name: bandi-console
+    {{- include "bandi-fde.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: bandi-console
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: {{ .Values.console.port }}
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "bandi-fde.fullname" . }}-portal
+  labels:
+    app.kubernetes.io/name: bandi-portal
+    {{- include "bandi-fde.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: bandi-portal
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: {{ .Values.portal.port }}
+      targetPort: http
