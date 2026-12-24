@@ -1,9 +1,10 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.3.0`）** —— 从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单（支持本地私有化 OpenAI-compatible 推理与跨家族独立评审）、确定性评测与客户双签验收、企业 OIDC RS256/JWKS 与 K8s/Helm 气隙私有化交付（含脱敏 Prometheus `/metrics`、ClamAV 守护进程加速、单文件离线防篡改 HTML 交付报告与 D-031 可丢弃只读索引）到 15 步零外部数据内部 Shadow Dogfooding、双只读诊断加速器与 Operate 自动回归巡检，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.4.0`）** —— 从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单（支持本地私有化 OpenAI-compatible 推理与跨家族独立评审）、确定性评测与客户双签验收、企业 OIDC RS256/JWKS 与 K8s/Helm 气隙私有化交付（含脱敏 Prometheus `/metrics`、ClamAV 守护进程加速、单文件离线防篡改 HTML 交付报告与 D-031 可丢弃只读索引）到 15 步零外部数据内部自举、一键 5 分钟 Demo 沙箱与离线可探索架构图谱，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与私有化客户现场的 **FDE 交付 OS（`v1.3.0`）**。
+> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与私有化客户现场的 **FDE 交付 OS（`v1.4.0`）**。
 > 品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
+> 快速体验：离线双击打开 [`docs/showcase/index.html`](docs/showcase/index.html)（交互展示页与策略仿真台）或 [`docs/showcase/architecture.html`](docs/showcase/architecture.html)（全屏架构图谱），或按 [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) 运行 5 分钟零外部客户数据现场 Demo。
 
 ## 1. 定位与边界
 
@@ -19,14 +20,14 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v1.3.0`）
+## 2. 当前版本与里程碑进度（`v1.4.0`）
 
-- **当前正式版本**：**`v1.3.0`**（2026-12-24，承接 `v1.2.0` `1bbf24e`，详见 [`docs/release-v1.3.0.md`](docs/release-v1.3.0.md) 与 [`docs/release-v1.2.0.md`](docs/release-v1.2.0.md)）。
-- **本版核心跃迁**：落地零外部客户数据 15 步内部 Shadow Dogfooding 全链路自举验证（`scripts/smoke_v13_internal_dogfood.py` / `fde dogfood-run`）、单文件零外链防 XSS 防篡改（SHA-256）离线 HTML 客户交付/验收报告（HTTP/CLI/`fde-ui` 一键导出）、第二个内置只读诊断加速器与诚实 `pattern` 模板种子（`readonly-log-sla-triage` + `pg-readonly-index-advisor`，`reuse_evidence=[]`），以及 ClamAV 守护进程扫描加速（`clamdscan --fdpass` + 纯标准库 TCP `clamd` `zINSTREAM` 直连，消除 13s 病毒库冷启动）。
-- **全仓总验实测（2026-12-24）**：
-  - 全仓单元测试（`uv run pytest tests/unit/ -q`）：**3,578 passed, 0 failed, 4 skipped**；
-  - 零外部数据内部 Shadow Dogfooding 烟雾（`uv run python scripts/smoke_v13_internal_dogfood.py`）：**15/15 PASS**（`zero_external_customer_data=true`, `l3_acceptance=false`, `dba_reviewed=false`, `l3_real_acceptance_count=0`）；
-  - 真机 Chrome 端到端测试（`uv run pytest tests/e2e/ -q`）：**7 passed, 0 failed**；
+- **当前正式版本**：**`v1.4.0`**（2026-12-25，承接 `v1.3.0` `539b47d`，详见 [`docs/release-v1.4.0.md`](docs/release-v1.4.0.md) 与 [`docs/release-v1.3.0.md`](docs/release-v1.3.0.md)）。
+- **本版核心跃迁**：落地零外链离线交互产品展示页（[`docs/showcase/index.html`](docs/showcase/index.html)，含策略规则仿真台与 15 步自举账本）、独立可探索 SVG 架构图谱（[`docs/showcase/architecture.html`](docs/showcase/architecture.html)）、一键零外部数据 5 分钟 Demo 沙箱（`fde demo-prepare` / `scripts/demo_v14_sandbox.py` + [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md)）与根级开源安全/贡献治理包（[`SECURITY.md`](SECURITY.md)、[`CONTRIBUTING.md`](CONTRIBUTING.md)）。
+- **全仓总验实测（2026-12-24 – 12-25）**：
+  - 单元测试基线：`v1.3.0` 全仓 **3,578 passed, 0 failed, 4 skipped** + `v1.4.0` 新增 3 项离线展示/Demo/治理单测与 FDE 全域回归全部通过（`v2/` 与双前端零改动）；
+  - 零外部数据 15 步自举与一键 Demo 沙箱（`scripts/demo_v14_sandbox.py`）：**15/15 PASS**（`zero_external_customer_data=true`, `l3_acceptance=false`, `dba_reviewed=false`, `l3_real_acceptance_count=0`）；
+  - 真机 Chrome 端到端测试（`uv run pytest tests/e2e/ -q`）：**7 passed, 0 failed** + 离线展示页/架构图 `1440/375/320px` 零溢出与交互自验通过；
   - 隔离 PG16 Docker 反事实联调（`scripts/smoke_v06_counterfactual_pg_docker.py`）：**PASS**（port `56433`，`-81.88%` cost，`Seq Scan → Index Scan`）；
   - 双前端生产构建：`fde-ui`（42 modules）与 `fde-portal`（30 modules）均 0 错误；
   - 门禁全绿：`verify.py --level policy` 5/5、`check_contract_drift.py` 48/48、`touchstone.py` 0 命中、`check_supply_chain.py` 5/5、`fde.py preflight` exit 0、`dev_gate.py --only requirements` GREEN。
@@ -45,7 +46,8 @@
 | `v1.0.0-rc` → **`v1.0.0` GA** | 8 项确定性一键交付与严格私有化预检（`fde.py preflight`）、`fde-api-v1.0.schema.json` 稳定契约、私有化运维总册、终审双跨族全量 P0/P1/P2 清零（显式 executor 冲突 409、只读白名单、EvalRun 非 PASS/未绑定拒晋级、截断套件回归检测、空 scope fail-closed、巡检先原子落账后通知、模板 CAS 防分叉与两阶段复核、预检零假绿） |
 | `v1.1.0` | 私有化本地 OpenAI-compatible 隔离执行器桥（`v2/fde/local_executor.py` 接入 `ConsoleApp._make_job_worker`，SSRF/公网/元数据/`ollama:*` 硬阻断 + 只读 `local-probe`）、纯标准库 OIDC `RS256` + 离线/私网 JWKS 与 `kid` 轮换、Vault KV2/File 启动期主令牌与 SSO 密钥桥接、两阶段模板复核与 EvalRun 补登证据 HTTP/CLI/UI/预检全对齐 |
 | `v1.2.0` | 云原生探针（`/healthz` / `/readyz` / `/portal/healthz`）与强鉴权脱敏 Prometheus `/metrics`、PSS Restricted K8s/Helm 基线（Default-Deny `NetworkPolicy` + 巡检/备份 `CronJob`）、离线供应链审计与 GitHub Actions CI、零破坏结构瘦身（`server.py` / `fde_routes.py` / `scripts/fde.py` / `AdminView.tsx`）、D-031 可丢弃 SQLite 只读索引投影与 `BANDI_STRICT_CLOUD_DATA_LEVEL=1` 策略收口 |
-| **`v1.3.0`** | 零外部客户数据 15 步内部 Shadow Dogfooding 全链路自举验证、单文件零外链防 XSS 防篡改（SHA-256）离线 HTML 客户交付报告（HTTP/CLI/UI）、第二个内置只读 SLA 排障加速器与诚实 `pattern` 模板种子、ClamAV `clamdscan --fdpass` 与纯标准库 TCP `clamd` `zINSTREAM` 守护进程加速 |
+| `v1.3.0` | 零外部客户数据 15 步内部 Shadow Dogfooding 全链路自举验证、单文件零外链防 XSS 防篡改（SHA-256）离线 HTML 客户交付报告（HTTP/CLI/UI）、第二个内置只读 SLA 排障加速器与诚实 `pattern` 模板种子、ClamAV `clamdscan --fdpass` 与纯标准库 TCP `clamd` `zINSTREAM` 守护进程加速 |
+| **`v1.4.0`** | 离线零外链交互展示页（`docs/showcase/index.html`，含策略仿真台与 15 步自举账本）、独立可探索 SVG 架构图谱（`docs/showcase/architecture.html`）、一键零外部数据 5 分钟 Demo 沙箱（`fde demo-prepare` + `demo-playbook.md`）与开源安全/协作治理包（`SECURITY.md`、`CONTRIBUTING.md`） |
 
 ### 诚实边界声明（如实）
 
@@ -97,6 +99,9 @@ docker compose -f deploy/docker-compose.yml up -d
 
 | 主题 | 文档 |
 |---|---|
+| **`v1.4.0` 离线交互展示页、架构探索图、Demo 沙箱与开源治理发布说明** | [`docs/release-v1.4.0.md`](docs/release-v1.4.0.md) |
+| **离线交互展示页 / 全屏架构图谱 / 5 分钟现场 Demo 剧本** | [`docs/showcase/index.html`](docs/showcase/index.html)、[`docs/showcase/architecture.html`](docs/showcase/architecture.html)、[`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) |
+| **开源安全策略与贡献指南** | [`SECURITY.md`](SECURITY.md)、[`CONTRIBUTING.md`](CONTRIBUTING.md) |
 | **`v1.3.0` 内部自举验证、离线 HTML 报告、双只读加速器与 clamd 加速发布说明** | [`docs/release-v1.3.0.md`](docs/release-v1.3.0.md) |
 | **`v1.2.0` 私有化工业运维、结构瘦身与 D-031 索引发布说明** | [`docs/release-v1.2.0.md`](docs/release-v1.2.0.md) |
 | **`v1.1.0` 生产可执行与企业接入发布说明** | [`docs/release-v1.1.0.md`](docs/release-v1.1.0.md) |

@@ -126,6 +126,10 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_dog = sub.add_parser("dogfood-run", parents=[common], help="执行零外部客户数据的内部 Shadow Dogfooding 15 步全链路自举演练")
     p_dog.add_argument("--sandbox", default="", help="可选：保留产物的空沙箱目录路径（缺省使用临时目录并自动清理）")
 
+    p_demo = sub.add_parser("demo-prepare", parents=[common], help="一键生成零外部客户数据的 5 分钟隔离现场 Demo 沙箱与脱敏摘要（v1.4.0）")
+    p_demo.add_argument("--sandbox", required=True, help="空沙箱输出目录（非空将 fail-closed 拒绝覆盖）")
+    p_demo.add_argument("--summary-out", default="", help="可选：输出脱敏 JSON 摘要路径（不含本机绝对路径）")
+
 
 def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | None:
     cmd = args.cmd
@@ -365,5 +369,22 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             f"内部 Shadow Dogfooding 完成：passed={rep['passed']}（{rep['steps_passed']}/{rep['steps_total']}，zero_external_customer_data=True，l3_acceptance=False）",
         )
         return 0 if rep["passed"] else 2
+
+    if cmd == "demo-prepare":
+        from scripts import demo_v14_sandbox
+
+        summary_out = Path(args.summary_out) if args.summary_out else None
+        res = demo_v14_sandbox.prepare_demo_sandbox(
+            REPO_ROOT,
+            Path(args.sandbox),
+            summary_out=summary_out,
+        )
+        s = res["summary"]
+        emit(
+            {"demo": res["summary"], "local_paths": res["local_paths"]},
+            as_json,
+            f"5 分钟 Demo 沙箱准备完成：{s['steps_passed']}/{s['steps_total']}（html_sha={s['verification']['html_report_sha256'][:12]}，zero_external_customer_data=True，l3_acceptance=False）",
+        )
+        return 0 if s["passed"] else 2
 
     return None

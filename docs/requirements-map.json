@@ -2204,6 +2204,53 @@
         "test_second_readonly_sla_triage_accelerator_and_honest_template_seeding",
         "test_internal_shadow_dogfood_end_to_end_and_sandbox_safety"
       ]
+    },
+    {
+      "id": "R-FDE-V14-SHOWCASE-DEMO-OSS",
+      "text": "v1.4.0 离线零外链交互展示页、全屏可探索 SVG 架构图谱、一键零外部数据 5 分钟 Demo 沙箱（fde demo-prepare）与根级开源安全/协作治理包",
+      "refs": [
+        {
+          "file": "scripts/demo_v14_sandbox.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde_cli/ops_cmds.py",
+          "line": 125
+        },
+        {
+          "file": "docs/showcase/index.html",
+          "line": 1
+        },
+        {
+          "file": "docs/showcase/architecture.html",
+          "line": 1
+        },
+        {
+          "file": "docs/showcase/demo-playbook.md",
+          "line": 1
+        },
+        {
+          "file": "SECURITY.md",
+          "line": 1
+        },
+        {
+          "file": "CONTRIBUTING.md",
+          "line": 1
+        },
+        {
+          "file": ".gitignore",
+          "line": 18
+        },
+        {
+          "file": "docs/release-v1.4.0.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_demo_sandbox_prepare_cli_verification_and_fail_closed",
+        "test_offline_showcase_and_architecture_zero_external_links_and_honesty",
+        "test_oss_governance_and_demo_playbook_completeness"
+      ]
     }
   ]
 }

@@ -1,0 +1,1709 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="description" content="班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（v1.4.0）离线零外链交互展示页" />
+<title>班底 Bandi · 专属 FDE 交付 OS 与执行内核（v1.4.0）</title>
+<style>
+/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5
+ * macrostructure: Asymmetric Technical Editorial + Interactive Blueprint
+ * genre: editorial · theme: custom-warm-blueprint (light · serif-editorial · industrial-teal)
+ * nav: N9 edge-aligned minimal · footer: Ft5 architectural statement
+ * offline-only: zero external fonts/scripts/CDNs, air-gap safe
+ */
+:root {
+  --color-paper: #f6f5f1;
+  --color-paper-alt: #eeece5;
+  --color-surface: #ffffff;
+  --color-surface-tint: #fbfaf7;
+  --color-ink: #131b26;
+  --color-ink-muted: #424d5c;
+  --color-ink-subtle: #647080;
+  --color-border: #d8d4c8;
+  --color-border-strong: #b4afa0;
+  --color-accent: #0f5c6e;
+  --color-accent-hover: #0a4654;
+  --color-accent-soft: #e4f1f4;
+  --color-ok: #1b6b46;
+  --color-ok-soft: #e6f4ec;
+  --color-warn: #9a5b13;
+  --color-warn-soft: #fcf2e3;
+  --color-danger: #b83b2a;
+  --color-danger-soft: #fbeae7;
+  --color-code-bg: #17202b;
+  --color-code-ink: #e8eef5;
+  --color-code-muted: #93a4b8;
+  --color-shadow: rgba(19, 27, 38, 0.06);
+  --font-display: "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, "Times New Roman", serif;
+  --font-sans: "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, SFMono-Regular, monospace;
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --container-max: 1220px;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  overflow-x: clip;
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1, h2, h3, h4 {
+  font-style: normal;
+  margin: 0;
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+p { margin: 0; }
+a { color: var(--color-accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, pre { font-family: var(--font-mono); }
+
+.wrap {
+  width: 100%;
+  max-width: var(--container-max);
+  margin: 0 auto;
+  padding: 0 24px;
+}
+
+/* ── Top Navigation (Edge-Aligned, Single-Line Controls) ── */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: var(--color-paper);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.topbar__inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 64px;
+  flex-wrap: wrap;
+  padding: 10px 0;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+  color: var(--color-ink);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.brand:hover { text-decoration: none; }
+
+.brand__seal {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 1.5px solid var(--color-ink);
+  background: var(--color-surface);
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--color-accent);
+  border-radius: var(--radius-sm);
+}
+
+.brand__ver {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  border: 1px solid var(--color-border);
+}
+
+.nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.nav a {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--color-ink-muted);
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+}
+
+.nav a:hover {
+  background: var(--color-paper-alt);
+  color: var(--color-ink);
+  text-decoration: none;
+}
+
+.nav a.nav__cta {
+  background: var(--color-accent);
+  color: var(--color-surface);
+  font-weight: 600;
+}
+
+.nav a.nav__cta:hover {
+  background: var(--color-accent-hover);
+  color: var(--color-surface);
+}
+
+/* ── Editorial Opening ── */
+.hero {
+  padding: 52px 0 40px;
+  border-bottom: 1px solid var(--color-border);
+  background: linear-gradient(180deg, var(--color-surface-tint) 0%, var(--color-paper) 100%);
+}
+
+.hero__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 0.95fr);
+  gap: 36px;
+  align-items: start;
+}
+
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-accent);
+  margin-bottom: 14px;
+}
+
+.eyebrow::before {
+  content: "";
+  display: inline-block;
+  width: 22px;
+  height: 2px;
+  background: var(--color-accent);
+}
+
+.hero__title {
+  font-family: var(--font-display);
+  font-size: clamp(2rem, 3.6vw, 3.05rem);
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  margin-bottom: 18px;
+}
+
+.hero__title .accent-underline {
+  color: var(--color-accent);
+  box-shadow: inset 0 -3px 0 var(--color-accent-soft);
+}
+
+.hero__lead {
+  font-size: 17px;
+  color: var(--color-ink-muted);
+  max-width: 62ch;
+  margin-bottom: 24px;
+}
+
+.hero__actions {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 24px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 18px;
+  font-size: 14.5px;
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
+}
+
+.btn:hover {
+  background: var(--color-paper-alt);
+  text-decoration: none;
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.btn:active { transform: translateY(1px); }
+
+.btn--primary {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-surface);
+}
+
+.btn--primary:hover {
+  background: var(--color-accent-hover);
+  border-color: var(--color-accent-hover);
+  color: var(--color-surface);
+}
+
+.pillars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding-top: 18px;
+  border-top: 1px solid var(--color-border);
+}
+
+.pillar__k {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--color-accent);
+  font-weight: 600;
+}
+
+.pillar__t {
+  font-size: 14.5px;
+  font-weight: 700;
+  margin: 2px 0 4px;
+}
+
+.pillar__d {
+  font-size: 13.5px;
+  color: var(--color-ink-muted);
+  line-height: 1.5;
+}
+
+/* ── Verified Telemetry Ledger Card ── */
+.ledger-card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: 0 6px 22px var(--color-shadow);
+  overflow: hidden;
+}
+
+.ledger-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 18px;
+  background: var(--color-paper-alt);
+  border-bottom: 1px solid var(--color-border);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.pill--ok { background: var(--color-ok-soft); color: var(--color-ok); }
+.pill--warn { background: var(--color-warn-soft); color: var(--color-warn); }
+.pill--danger { background: var(--color-danger-soft); color: var(--color-danger); }
+.pill--accent { background: var(--color-accent-soft); color: var(--color-accent); }
+
+.metric-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.metric-item {
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--color-border);
+  border-right: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.metric-item:nth-child(2n) { border-right: 0; }
+.metric-item:nth-last-child(-n+2) { border-bottom: 0; }
+
+.metric-item__val {
+  font-family: var(--font-mono);
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--color-ink);
+}
+
+.metric-item__val--ok { color: var(--color-ok); }
+.metric-item__val--accent { color: var(--color-accent); }
+.metric-item__val--warn { color: var(--color-warn); }
+
+.metric-item__label {
+  font-size: 13.5px;
+  font-weight: 600;
+  margin-top: 4px;
+}
+
+.metric-item__src {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--color-ink-subtle);
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
+
+.honesty-bar {
+  margin-top: 26px;
+  padding: 13px 16px;
+  background: var(--color-warn-soft);
+  border: 1px solid var(--color-border-strong);
+  border-left: 4px solid var(--color-warn);
+  border-radius: var(--radius-sm);
+  font-size: 14px;
+  color: var(--color-ink);
+}
+
+.honesty-bar code {
+  background: var(--color-surface);
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid var(--color-border);
+  font-size: 12.5px;
+}
+
+/* ── Shared Section Framing ── */
+.section {
+  padding: 56px 0;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.section--alt { background: var(--color-surface-tint); }
+
+.section__head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 16px 28px;
+  align-items: end;
+  margin-bottom: 28px;
+}
+
+.section__num {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-accent);
+  letter-spacing: 0.08em;
+  margin-bottom: 6px;
+}
+
+.section__title {
+  font-family: var(--font-display);
+  font-size: clamp(1.5rem, 2.4vw, 2.05rem);
+  line-height: 1.25;
+  font-weight: 700;
+}
+
+.section__sub {
+  font-size: 15px;
+  color: var(--color-ink-muted);
+  margin-top: 8px;
+  max-width: 68ch;
+}
+
+/* ── Architecture + Policy Simulator Split ── */
+.arch-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.95fr);
+  gap: 24px;
+  align-items: stretch;
+}
+
+.panel {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: 20px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.panel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.panel__title {
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.svg-stage {
+  width: 100%;
+  background: var(--color-surface-tint);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  flex: 1;
+  display: flex;
+  align-items: center;
+}
+
+.svg-stage svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+@keyframes dashFlow {
+  to { stroke-dashoffset: -28; }
+}
+
+.flow-line {
+  stroke-dasharray: 6 6;
+}
+
+.flow-active .flow-line {
+  animation: dashFlow 1.6s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flow-active .flow-line { animation: none; }
+}
+
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.chip-btn {
+  padding: 5px 10px;
+  font-size: 12.5px;
+  font-family: var(--font-sans);
+  font-weight: 600;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-paper);
+  color: var(--color-ink);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.chip-btn:hover { background: var(--color-accent-soft); border-color: var(--color-accent); }
+.chip-btn:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
+
+.sim-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.field label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-ink-muted);
+}
+
+.field select {
+  width: 100%;
+  padding: 8px 10px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--color-ink);
+  background: var(--color-surface-tint);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+}
+
+.field select:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.verdict-box {
+  margin-top: auto;
+  padding: 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-paper);
+}
+
+.verdict-box--allow {
+  background: var(--color-ok-soft);
+  border-color: var(--color-ok);
+}
+
+.verdict-box--deny {
+  background: var(--color-danger-soft);
+  border-color: var(--color-danger);
+}
+
+.verdict-box__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.verdict-box__status {
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.verdict-box__reason {
+  font-size: 14px;
+  color: var(--color-ink);
+  margin-bottom: 8px;
+}
+
+.verdict-box__meta {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--color-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+/* ── 15-Step Interactive Dogfood Ledger ── */
+.phase-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.phase-tab {
+  padding: 7px 13px;
+  font-size: 13.5px;
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-surface);
+  color: var(--color-ink-muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.phase-tab[aria-selected="true"] {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-surface);
+}
+
+.dogfood-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.15fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.step-list {
+  display: grid;
+  gap: 8px;
+}
+
+.step-btn {
+  width: 100%;
+  text-align: left;
+  padding: 11px 14px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  color: var(--color-ink);
+}
+
+.step-btn:hover { border-color: var(--color-accent); background: var(--color-surface-tint); }
+
+.step-btn[aria-current="step"] {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  box-shadow: inset 3px 0 0 var(--color-accent);
+}
+
+.step-btn__num {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--color-accent);
+}
+
+.step-btn__name {
+  font-size: 14.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.step-btn__phase {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--color-ink-subtle);
+  white-space: nowrap;
+}
+
+.step-detail {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  padding: 22px;
+  position: sticky;
+  top: 84px;
+}
+
+.step-detail__code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--color-accent);
+  margin-bottom: 6px;
+}
+
+.step-detail__title {
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 700;
+  margin-bottom: 12px;
+}
+
+.detail-kv {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.detail-kv__row {
+  padding-top: 10px;
+  border-top: 1px solid var(--color-border);
+}
+
+.detail-kv__k {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--color-ink-subtle);
+  text-transform: uppercase;
+  margin-bottom: 4px;
+}
+
+.detail-kv__v {
+  font-size: 14.5px;
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+}
+
+/* ── Artifact Visibility Boundary & Dual Accelerators ── */
+.two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 22px;
+}
+
+.boundary-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 10px;
+}
+
+.boundary-list li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-tint);
+  font-size: 14px;
+}
+
+.accel-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+  margin-top: 24px;
+}
+
+.accel-card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-top: 3px solid var(--color-accent);
+  border-radius: var(--radius-md);
+  padding: 20px;
+}
+
+.accel-card__meta {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.accel-card__title {
+  font-family: var(--font-display);
+  font-size: 19px;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+
+.accel-card__body {
+  font-size: 14.5px;
+  color: var(--color-ink-muted);
+  margin-bottom: 12px;
+}
+
+/* ── Copyable Demo Playbook Blocks (No Fake Window Dots) ── */
+.demo-steps {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.cmd-card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.cmd-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  background: var(--color-paper-alt);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.cmd-card__label {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.copy-btn {
+  padding: 4px 10px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.copy-btn:hover { background: var(--color-accent-soft); border-color: var(--color-accent); }
+.copy-btn[data-copied="true"] { background: var(--color-ok-soft); border-color: var(--color-ok); color: var(--color-ok); }
+
+.cmd-card pre {
+  margin: 0;
+  padding: 14px;
+  background: var(--color-code-bg);
+  color: var(--color-code-ink);
+  font-size: 12.8px;
+  line-height: 1.55;
+  overflow-x: auto;
+  flex: 1;
+}
+
+.cmd-card__note {
+  padding: 10px 14px;
+  font-size: 13.5px;
+  color: var(--color-ink-muted);
+  border-top: 1px solid var(--color-border);
+}
+
+/* ── Milestone Table ── */
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14.5px;
+}
+
+th, td {
+  text-align: left;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: top;
+}
+
+th {
+  background: var(--color-paper-alt);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--color-ink-muted);
+  white-space: nowrap;
+}
+
+tbody tr:last-child td { border-bottom: 0; }
+
+/* ── Footer Statement (Ft5) ── */
+.footer {
+  padding: 44px 0 56px;
+  background: var(--color-paper-alt);
+}
+
+.footer__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 24px;
+  align-items: end;
+}
+
+.footer__statement {
+  font-family: var(--font-display);
+  font-size: clamp(1.25rem, 2vw, 1.65rem);
+  font-weight: 700;
+  line-height: 1.35;
+  margin-bottom: 10px;
+}
+
+.footer__meta {
+  font-size: 13.5px;
+  color: var(--color-ink-muted);
+}
+
+.footer__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  justify-content: flex-end;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.footer__links a { white-space: nowrap; }
+
+/* ── Responsive 320 / 375 / 414 / 768 px ── */
+@media (max-width: 960px) {
+  .hero__grid,
+  .arch-split,
+  .dogfood-grid,
+  .two-col,
+  .accel-grid,
+  .demo-steps,
+  .footer__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .step-detail { position: static; }
+  .footer__links { justify-content: flex-start; }
+}
+
+@media (max-width: 680px) {
+  .wrap { padding: 0 16px; }
+  .hero { padding: 34px 0 28px; }
+  .section { padding: 40px 0; }
+  .section__head { grid-template-columns: minmax(0, 1fr); }
+  .pillars { grid-template-columns: minmax(0, 1fr); }
+  .metric-list { grid-template-columns: minmax(0, 1fr); }
+  .metric-item { border-right: 0; }
+  .metric-item:nth-last-child(2) { border-bottom: 1px solid var(--color-border); }
+  .sim-grid { grid-template-columns: minmax(0, 1fr); }
+  .nav { gap: 4px; }
+  .nav a { font-size: 13px; padding: 5px 8px; }
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap topbar__inner">
+    <a class="brand" href="#top">
+      <span class="brand__seal" aria-hidden="true">班</span>
+      <span>班底 Bandi · FDE 交付 OS</span>
+      <span class="brand__ver">v1.4.0</span>
+    </a>
+    <nav class="nav" aria-label="主导航">
+      <a href="#architecture">架构与策略</a>
+      <a href="#dogfood">15 步自举</a>
+      <a href="#artifacts">交付边界</a>
+      <a href="#demo">5 分钟 Demo</a>
+      <a class="nav__cta" href="architecture.html">架构探索图</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+  <!-- ── Section 0: Editorial Opening & Verified Ledger ── -->
+  <section class="hero">
+    <div class="wrap">
+      <div class="hero__grid">
+        <div>
+          <div class="eyebrow">FORWARD DEPLOYED ENGINEERING OS · AIR-GAPPED READY</div>
+          <h1 class="hero__title">
+            把 AI 员工送进企业现场，<br />
+            缺的不是聊天框，而是<span class="accent-underline">未验真绝不假绿</span>的交付 OS
+          </h1>
+          <p class="hero__lead">
+            <strong>班底（bandi-core）</strong>覆盖企业私有化交付全链路：从 D-003 准入立项、ARD 契约锁版、五岗位隔离派单（L2/L3 锁死本地 OpenAI-compatible 推理）、确定性版本化 EvalRun 与跨家族独立评审，到物理隔离的 Client Portal 双签、K8s Restricted 气隙部署与离线防篡改 HTML 交付报告。
+          </p>
+          <div class="hero__actions">
+            <a class="btn btn--primary" href="#demo">运行 5 分钟零客户数据 Demo</a>
+            <a class="btn" href="architecture.html">打开全屏可探索架构图</a>
+            <a class="btn" href="demo-playbook.md">查看完整演示剧本</a>
+          </div>
+          <div class="pillars">
+            <div>
+              <div class="pillar__k">01 · EXECUTION</div>
+              <div class="pillar__t">崩了能续 · 不重扣钱</div>
+              <div class="pillar__d">单一 <code>dispatch ⇄ run</code> 翻译层（R1），副作用账本防重复执行，不造第二个状态机。</div>
+            </div>
+            <div>
+              <div class="pillar__k">02 · ISOLATION</div>
+              <div class="pillar__t">双面物理隔离 · 默认 L3</div>
+              <div class="pillar__d">内部 Console（18086）与客户 Portal（18087）进程/端口/Cookie 全隔离，未定级严禁出网。</div>
+            </div>
+            <div>
+              <div class="pillar__k">03 · HONESTY</div>
+              <div class="pillar__t">确定性门禁 · 拒绝假绿</div>
+              <div class="pillar__d">SHA-256 绑定快照与离线报告，不靠主观 LLM 打分替代确定性验收与 DBA 复核。</div>
+            </div>
+          </div>
+        </div>
+
+        <aside class="ledger-card" aria-label="仓内真实验证数据台账">
+          <div class="ledger-card__head">
+            <span>VERIFIED ENGINEERING LEDGER · 2026-12</span>
+            <span class="pill pill--ok">ZERO FABRICATION</span>
+          </div>
+          <div class="metric-list">
+            <div class="metric-item">
+              <div class="metric-item__val metric-item__val--ok">3,578+</div>
+              <div class="metric-item__label">全仓单元测试 0 失败</div>
+              <div class="metric-item__src">pytest tests/unit/ -q</div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-item__val metric-item__val--accent">15 / 15</div>
+              <div class="metric-item__label">零客户数据内部自举</div>
+              <div class="metric-item__src">smoke_v13_internal_dogfood.py</div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-item__val metric-item__val--ok">7 / 7</div>
+              <div class="metric-item__label">真机 Chrome 浏览器 E2E</div>
+              <div class="metric-item__src">pytest tests/e2e/ -q</div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-item__val metric-item__val--accent">48 / 48</div>
+              <div class="metric-item__label">冻结契约 SHA-256 一致</div>
+              <div class="metric-item__src">check_contract_drift.py</div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-item__val metric-item__val--ok">-81.88%</div>
+              <div class="metric-item__label">隔离 PG16 反事实成本降幅</div>
+              <div class="metric-item__src">Seq Scan → Index Scan (56433)</div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-item__val metric-item__val--warn">0</div>
+              <div class="metric-item__label">外部真实客户试点（诚实）</div>
+              <div class="metric-item__src">l3_real_acceptance_count=0</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <div class="honesty-bar" role="note">
+        <strong>诚实边界声明（D-019 / D-007）：</strong>
+        本展示页完全离线自包含（零外部脚本/字体外链），所有数字均对应仓内可复现命令实测结果。当前阶段未接真实外部客户业务试点，所有指标保持 <code>zero_external_customer_data=true</code>、<code>l3_acceptance=false</code>、<code>dba_reviewed=false</code>、<code>l3_real_acceptance_count=0</code>；反事实 EXPLAIN 仅运行于隔离沙箱，严禁向生产库自动执行 DDL/DML。
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Section 1: Dual-Surface Architecture & Live Policy Simulator ── -->
+  <section class="section" id="architecture">
+    <div class="wrap">
+      <div class="section__head">
+        <div>
+          <div class="section__num">01 / ARCHITECTURE &amp; POLICY ENGINE</div>
+          <h2 class="section__title">双面物理隔离拓扑与五岗位策略仿真台</h2>
+          <p class="section__sub">
+            左侧展示 Console 与 Client Portal 之间的物理进程隔离与统一锁序；右侧直接还原 <code>v2/console/policy.py</code> 与 <code>v2/fde/agent_routing.py</code> 的真实拦截逻辑，可随时切换组合测试 fail-closed 行为。
+          </p>
+        </div>
+        <div>
+          <a class="btn" href="architecture.html">全屏交互架构图 →</a>
+        </div>
+      </div>
+
+      <div class="arch-split">
+        <div class="panel">
+          <div class="panel__head">
+            <span class="panel__title">双监听拓扑与锁序边界（18086 vs 18087）</span>
+            <button type="button" class="chip-btn" id="toggleFlowBtn" aria-pressed="true">数据流示踪：开</button>
+          </div>
+          <div class="svg-stage flow-active" id="miniArchStage">
+            <svg viewBox="0 0 680 390" role="img" aria-label="班底双面隔离架构简图">
+              <defs>
+                <marker id="arrowTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f5c6e" />
+                </marker>
+                <marker id="arrowDanger" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#b83b2a" />
+                </marker>
+              </defs>
+
+              <!-- Zones -->
+              <rect x="14" y="14" width="318" height="228" rx="8" fill="#ffffff" stroke="#0f5c6e" stroke-width="1.5" />
+              <text x="28" y="36" fill="#0f5c6e" font-size="11.5" font-weight="700" font-family="Consolas, monospace">INTERNAL TRUST ZONE · 127.0.0.1:18086</text>
+
+              <rect x="352" y="14" width="314" height="228" rx="8" fill="#ffffff" stroke="#b83b2a" stroke-width="1.5" />
+              <text x="366" y="36" fill="#b83b2a" font-size="11.5" font-weight="700" font-family="Consolas, monospace">CLIENT PORTAL-ONLY · 127.0.0.1:18087</text>
+
+              <!-- Internal Nodes -->
+              <rect x="28" y="50" width="290" height="46" rx="5" fill="#e4f1f4" stroke="#0f5c6e" stroke-width="1" />
+              <text x="40" y="70" fill="#131b26" font-size="13" font-weight="700">内部 FDE Console（fde-ui + /api/fde/*）</text>
+              <text x="40" y="86" fill="#424d5c" font-size="10.5">OIDC RS256 / Secret File / RBAC + Scope</text>
+
+              <rect x="28" y="112" width="138" height="54" rx="5" fill="#fbfaf7" stroke="#b4afa0" stroke-width="1" />
+              <text x="38" y="133" fill="#131b26" font-size="12" font-weight="700">五岗位派单与门禁</text>
+              <text x="38" y="150" fill="#424d5c" font-size="10.5">跨家族评审 · R1–R6</text>
+
+              <rect x="180" y="112" width="138" height="54" rx="5" fill="#e6f4ec" stroke="#1b6b46" stroke-width="1" />
+              <text x="190" y="133" fill="#131b26" font-size="12" font-weight="700">本地隔离模型桥</text>
+              <text x="190" y="150" fill="#1b6b46" font-size="10.5">worker:local-* (禁公网)</text>
+
+              <rect x="28" y="182" width="290" height="44" rx="5" fill="#fbfaf7" stroke="#b4afa0" stroke-width="1" />
+              <text x="40" y="201" fill="#131b26" font-size="12" font-weight="700">EvalRun 账本 + 只读加速器 + 离线 HTML 报告</text>
+              <text x="40" y="217" fill="#424d5c" font-size="10.5">PG 反事实 EXPLAIN · SLA 排障 · 脱敏 /metrics</text>
+
+              <!-- Portal Nodes -->
+              <rect x="366" y="50" width="286" height="46" rx="5" fill="#fbeae7" stroke="#b83b2a" stroke-width="1" />
+              <text x="378" y="70" fill="#131b26" font-size="13" font-weight="700">客户验收门户（fde-portal + /api/portal/*）</text>
+              <text x="378" y="86" fill="#b83b2a" font-size="11">仅读 published.json · /api/fde/* 物理 404</text>
+
+              <rect x="366" y="112" width="136" height="54" rx="5" fill="#fbfaf7" stroke="#b4afa0" stroke-width="1" />
+              <text x="376" y="133" fill="#131b26" font-size="12" font-weight="700">Go-Live 双签 OTP</text>
+              <text x="376" y="150" fill="#424d5c" font-size="10.5">业务 → 风控串行签认</text>
+
+              <rect x="516" y="112" width="136" height="54" rx="5" fill="#fbfaf7" stroke="#b4afa0" stroke-width="1" />
+              <text x="526" y="133" fill="#131b26" font-size="12" font-weight="700">ClamAV 隔离扫描</text>
+              <text x="526" y="150" fill="#424d5c" font-size="10">clamdscan / zINSTREAM</text>
+
+              <rect x="366" y="182" width="286" height="44" rx="5" fill="#fbfaf7" stroke="#b4afa0" stroke-width="1" />
+              <text x="378" y="201" fill="#131b26" font-size="12" font-weight="700">一次性邀请链接 + HttpOnly 会话 + 脱敏回流</text>
+              <text x="378" y="217" fill="#424d5c" font-size="10.5">Portal 探针 /portal/healthz · 飞书脱敏通知</text>
+
+              <!-- Storage Foundation -->
+              <rect x="14" y="266" width="652" height="110" rx="8" fill="#eeece5" stroke="#b4afa0" stroke-width="1.5" />
+              <text x="28" y="288" fill="#131b26" font-size="11.5" font-weight="700" font-family="Consolas, monospace">SHARED TRUTH FOUNDATION · FILE-FIRST + UNIFIED LOCK ORDER (portal.lock → .fde.lock)</text>
+
+              <rect x="28" y="302" width="200" height="58" rx="5" fill="#ffffff" stroke="#0f5c6e" stroke-width="1" />
+              <text x="38" y="324" fill="#131b26" font-size="12" font-weight="700">var/fde/ 文件真源与事件链</text>
+              <text x="38" y="342" fill="#424d5c" font-size="10.5">events.jsonl SHA-256 哈希链</text>
+
+              <rect x="242" y="302" width="200" height="58" rx="5" fill="#ffffff" stroke="#b4afa0" stroke-width="1" />
+              <text x="252" y="324" fill="#131b26" font-size="12" font-weight="700">D-031 可丢弃只读索引</text>
+              <text x="252" y="342" fill="#424d5c" font-size="10.5">SQLite mode=ro · 漂移即回退</text>
+
+              <rect x="456" y="302" width="196" height="58" rx="5" fill="#ffffff" stroke="#b4afa0" stroke-width="1" />
+              <text x="466" y="324" fill="#131b26" font-size="12" font-weight="700">K8s Restricted + 气隙灾备</text>
+              <text x="466" y="342" fill="#424d5c" font-size="10.5">Default-Deny NetPol · 空沙箱演练</text>
+
+              <!-- Arrows -->
+              <line class="flow-line" x1="166" y1="139" x2="178" y2="139" stroke="#0f5c6e" stroke-width="1.8" marker-end="url(#arrowTeal)" />
+              <line class="flow-line" x1="128" y1="242" x2="128" y2="298" stroke="#0f5c6e" stroke-width="1.8" marker-end="url(#arrowTeal)" />
+              <line class="flow-line" x1="506" y1="242" x2="506" y2="266" stroke="#b83b2a" stroke-width="1.8" marker-end="url(#arrowDanger)" />
+              <path class="flow-line" d="M 332 73 L 350 73" stroke="#b83b2a" stroke-width="2" />
+              <text x="334" y="65" fill="#b83b2a" font-size="10" font-weight="700">✕</text>
+            </svg>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel__head">
+            <span class="panel__title">派单密级与跨家族评审策略仿真器</span>
+            <span class="pill pill--accent">LIVE RULE MODEL</span>
+          </div>
+
+          <div class="preset-row" aria-label="快捷场景预设">
+            <button type="button" class="chip-btn" data-preset="l3-local">L3 本地放行</button>
+            <button type="button" class="chip-btn" data-preset="l3-cloud">L3 派云被拒</button>
+            <button type="button" class="chip-btn" data-preset="same-family">同家族自审拦截</button>
+            <button type="button" class="chip-btn" data-preset="ollama-ban">ollama 永久禁用</button>
+          </div>
+
+          <div class="sim-grid">
+            <div class="field">
+              <label for="simLevel">数据密级（D-007）</label>
+              <select id="simLevel">
+                <option value="L3">L3 · 核心受限（默认）</option>
+                <option value="L2">L2 · 客户内部敏感</option>
+                <option value="L1">L1 · 脱敏汇总</option>
+                <option value="L0">L0 · 公开文档</option>
+                <option value="UNCLASSIFIED_STRICT">未定级（STRICT=1）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="simRole">AI 员工岗位（D-023）</label>
+              <select id="simRole">
+                <option value="builder">builder · 构建交付</option>
+                <option value="independent_reviewer">independent_reviewer · 独立评审</option>
+                <option value="fde_lead">fde_lead · 交付主导</option>
+                <option value="discovery_ard">discovery_ard · 需求考古</option>
+                <option value="ops_handover">ops_handover · 运维移交</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="simExec">目标执行器</label>
+              <select id="simExec">
+                <option value="worker:local-qwen-airgap|local_qwen|local">worker:local-qwen-airgap（本地）</option>
+                <option value="worker:local-deepseek-airgap|local_deepseek|local">worker:local-deepseek-airgap（本地）</option>
+                <option value="claude:opus|anthropic|cloud">claude:opus（云端）</option>
+                <option value="ollama:qwen3|ollama|banned">ollama:qwen3（已禁用）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="simAuthor">产出方模型家族（仅评审核查）</label>
+              <select id="simAuthor">
+                <option value="local_qwen">local_qwen</option>
+                <option value="local_deepseek">local_deepseek</option>
+                <option value="anthropic">anthropic</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="verdict-box verdict-box--allow" id="simVerdict" aria-live="polite">
+            <div class="verdict-box__top">
+              <span class="verdict-box__status" id="simStatus">ALLOW · 放行执行</span>
+              <span class="pill pill--ok" id="simRuleTag">D-007 / D-023 PASS</span>
+            </div>
+            <p class="verdict-box__reason" id="simReason">L3 受限数据命中受控本地隔离执行器 worker:local-qwen-airgap，仅允许回环或显式内网 OpenAI-compatible 推理端点。</p>
+            <div class="verdict-box__meta" id="simSource">源码落点：v2/console/policy.py · v2/fde/agent_routing.py · v2/fde/local_executor.py</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Section 2: 15-Step Zero-Customer-Data Shadow Dogfooding Ledger ── -->
+  <section class="section section--alt" id="dogfood">
+    <div class="wrap">
+      <div class="section__head">
+        <div>
+          <div class="section__num">02 / INTERNAL SHADOW DOGFOODING</div>
+          <h2 class="section__title">15 步零外部客户数据全链路自举账本</h2>
+          <p class="section__sub">
+            拿 <code>bandi-core</code> 自身在隔离空沙箱内走完真实交付的每一步，按阶段筛选或点击步骤查看对应模块、硬门禁与实测输出。
+          </p>
+        </div>
+        <span class="pill pill--ok">15/15 PASSED · L3 HONEST</span>
+      </div>
+
+      <div class="phase-tabs" role="tablist" aria-label="按交付阶段筛选">
+        <button type="button" class="phase-tab" role="tab" aria-selected="true" data-phase="all">全部 15 步</button>
+        <button type="button" class="phase-tab" role="tab" aria-selected="false" data-phase="P0">Phase 0 准入定界</button>
+        <button type="button" class="phase-tab" role="tab" aria-selected="false" data-phase="P1">Phase 1 契约锁版</button>
+        <button type="button" class="phase-tab" role="tab" aria-selected="false" data-phase="P2">Phase 2 评测与灰度</button>
+        <button type="button" class="phase-tab" role="tab" aria-selected="false" data-phase="P3">Phase 3 客户交付与离线验真</button>
+        <button type="button" class="phase-tab" role="tab" aria-selected="false" data-phase="P4">Phase 4 灾备巡检与预检</button>
+      </div>
+
+      <div class="dogfood-grid">
+        <div class="step-list" id="dogfoodList" aria-label="15 步自举清单"></div>
+        <article class="step-detail" id="dogfoodDetail" aria-live="polite">
+          <div class="step-detail__code" id="detailCode">STEP 01 · P0</div>
+          <h3 class="step-detail__title" id="detailTitle">D-003 四项准入立项与激活</h3>
+          <p id="detailSummary">新建项目默认落入 draft + L3 密级，必须补齐 NDA、SOW、客户 DRI 与合规路径后才允许激活派单。</p>
+          <div class="detail-kv">
+            <div class="detail-kv__row">
+              <div class="detail-kv__k">领域模块 / 落点</div>
+              <div class="detail-kv__v"><code id="detailModule">v2/fde/writer.py</code></div>
+            </div>
+            <div class="detail-kv__row">
+              <div class="detail-kv__k">硬门禁断言</div>
+              <div class="detail-kv__v" id="detailGate">缺任意准入字段返回 fail-closed；Draft 状态禁止进入 /api/dispatch</div>
+            </div>
+            <div class="detail-kv__row">
+              <div class="detail-kv__k">自举烟雾实测输出</div>
+              <div class="detail-kv__v"><code id="detailResult">D-003 准入校验激活通过</code></div>
+            </div>
+            <div class="detail-kv__row">
+              <div class="detail-kv__k">对应 CLI 命令</div>
+              <div class="detail-kv__v"><code id="detailCli">fde create / fde activate</code></div>
+            </div>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Section 3: Client Visibility Boundary & Dual Readonly Accelerators ── -->
+  <section class="section" id="artifacts">
+    <div class="wrap">
+      <div class="section__head">
+        <div>
+          <div class="section__num">03 / CLIENT HANDOVER &amp; ACCELERATORS</div>
+          <h2 class="section__title">交付物客户白名单边界与双内置只读加速器</h2>
+          <p class="section__sub">
+            客户只看经 FDE 显式公开、SHA-256 绑定且自动剥离内部路径与邮箱的交付资产；加速器严格恪守只读边界与诚实模板分级。
+          </p>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="panel">
+          <div class="panel__head">
+            <span class="panel__title">客户可见面（Client Portal / 离线 HTML &amp; ZIP）</span>
+            <span class="pill pill--ok">EXPLICIT ALLOWLIST</span>
+          </div>
+          <ul class="boundary-list">
+            <li><span class="pill pill--ok">可见</span><span><strong>三段交付门禁总览</strong>：<code>client_approved</code> / <code>release_ready</code> / <code>operate_ready</code> 与阻塞项明细。</span></li>
+            <li><span class="pill pill--ok">可见</span><span><strong>已锁定 ARD 与 AC 覆盖表</strong>：带版本号与规范化 SHA-256，内容修订自动令旧签认失效。</span></li>
+            <li><span class="pill pill--ok">可见</span><span><strong><code>visibility == "client"</code> 脱敏证据</strong>：含摘要哈希、类型与 AC 关联，自动剥离宿主机路径与个人邮箱。</span></li>
+            <li><span class="pill pill--ok">可见</span><span><strong>防篡改离线报告与回滚基线</strong>：内嵌 <code>bandi-report-sha256</code>，零外链零脚本，单字节改动离线可检出。</span></li>
+          </ul>
+        </div>
+
+        <div class="panel">
+          <div class="panel__head">
+            <span class="panel__title">内部物理隔离面（永不进入客户面与交付报告）</span>
+            <span class="pill pill--danger">PHYSICALLY BLOCKED</span>
+          </div>
+          <ul class="boundary-list">
+            <li><span class="pill pill--danger">屏蔽</span><span><strong>内部证据与原始模型 Trace</strong>：默认 <code>visibility: internal</code>，任务调度日志与内部评审草稿零露出。</span></li>
+            <li><span class="pill pill--danger">屏蔽</span><span><strong>主令牌、SSO 密钥与凭据路径</strong>：仅通过环境变量/只读 Secret File/Vault 注入，绝不落报告与日志。</span></li>
+            <li><span class="pill pill--danger">屏蔽</span><span><strong>内部控制台与监控指标端点</strong>：Portal-only 下 <code>/api/fde/*</code>、<code>/healthz</code>、<code>/metrics</code> 统一物理 404。</span></li>
+            <li><span class="pill pill--danger">屏蔽</span><span><strong>客户端直接写库与未扫附件</strong>：ClamAV 未返回 <code>clean</code> 的上传文件在 webroot 外隔离，下载返 409。</span></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="accel-grid">
+        <article class="accel-card">
+          <div class="accel-card__meta">
+            <span class="pill pill--accent">ACCELERATOR #1</span>
+            <span class="pill pill--ok">readonly_only=true</span>
+            <span class="pill pill--warn">level=pattern</span>
+          </div>
+          <h3 class="accel-card__title">pg-readonly-index-advisor · PostgreSQL 反事实索引顾问</h3>
+          <p class="accel-card__body">
+            只读解析慢查询、拦截隐藏 CTE 写语句与 5432/55432 生产端口；支持多表 JOIN 计划下推与隔离 PG16 沙箱反事实 <code>EXPLAIN</code> 对比（实测成本 <code>3335.25 → 604.48</code>，降幅 <code>-81.88%</code>，<code>Seq Scan → Index Scan</code>），绝不替代真实 DBA 复核。
+          </p>
+          <code>uv run python scripts/smoke_v06_counterfactual_pg_docker.py</code>
+        </article>
+
+        <article class="accel-card">
+          <div class="accel-card__meta">
+            <span class="pill pill--accent">ACCELERATOR #2</span>
+            <span class="pill pill--ok">readonly_only=true</span>
+            <span class="pill pill--warn">reuse_evidence=[]</span>
+          </div>
+          <h3 class="accel-card__title">readonly-log-sla-triage · 日志与 SLA 延迟漂移排障引擎</h3>
+          <p class="accel-card__body">
+            纯确定性统计引擎，比对基线与当前样本的 P50/P95/P99 延迟漂移与 5xx 突刺，按错误签名与接口自动聚类，输出分级只读排障清单；内置双模板均如实落为 <code>pattern</code> 草案，绝不伪造客户复用记录。
+          </p>
+          <code>uv run python scripts/fde.py --json sla-triage --input samples.json</code>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Section 4: 5-Minute Zero-Risk Demo Playbook ── -->
+  <section class="section section--alt" id="demo">
+    <div class="wrap">
+      <div class="section__head">
+        <div>
+          <div class="section__num">04 / ZERO-RISK 5-MINUTE DEMO</div>
+          <h2 class="section__title">5 分钟零外部客户数据现场演示命令</h2>
+          <p class="section__sub">
+            全流程在临时空沙箱执行，不碰生产目录、不消耗云端额度、演示完删除临时目录即彻底复原。完整逐分钟解说与安全 QA 见 <a href="demo-playbook.md">demo-playbook.md</a>。
+          </p>
+        </div>
+      </div>
+
+      <div class="demo-steps">
+        <div class="cmd-card">
+          <div class="cmd-card__head">
+            <span class="cmd-card__label">Step 1 · 一键生成 15 步隔离 Demo 沙箱</span>
+            <button type="button" class="copy-btn" data-copy-target="cmd1">复制</button>
+          </div>
+          <pre id="cmd1">$demo = Join-Path $env:TEMP ("bandi-demo-" + (Get-Date -Format "HHmmss"))
+uv run python scripts/fde.py demo-prepare --sandbox $demo --json</pre>
+          <div class="cmd-card__note">自动完成 15 步内部自举，生成离线 HTML 报告、ZIP 交接包与脱敏摘要；重复指定非空目录将 fail-closed 拦截。</div>
+        </div>
+
+        <div class="cmd-card">
+          <div class="cmd-card__head">
+            <span class="cmd-card__label">Step 2 · 离线验真单文件 HTML 交付报告</span>
+            <button type="button" class="copy-btn" data-copy-target="cmd2">复制</button>
+          </div>
+          <pre id="cmd2">$rep = Join-Path $demo "artifacts\handover-report-bandi-core-internal-dogfood.html"
+uv run python scripts/fde.py handover-report-verify $rep --json</pre>
+          <div class="cmd-card__note">校验 <code>bandi-report-sha256</code> 指纹；修改报告内任意字节再复验即触发 <code>integrity_error</code>。</div>
+        </div>
+
+        <div class="cmd-card">
+          <div class="cmd-card__head">
+            <span class="cmd-card__label">Step 3 · 拉起双面物理隔离监听（仅回环）</span>
+            <button type="button" class="copy-btn" data-copy-target="cmd3">复制</button>
+          </div>
+          <pre id="cmd3">$data = Join-Path $demo "data"
+uv run python scripts/console.py --data-dir $data --no-open
+uv run python scripts/console.py --data-dir $data --portal-only --port 18087 --no-open</pre>
+          <div class="cmd-card__note">验证 <code>18086/healthz</code>、<code>18087/portal/healthz</code> 正常返回 200，而 <code>18087/api/fde/*</code> 物理返回 404。</div>
+        </div>
+
+        <div class="cmd-card">
+          <div class="cmd-card__head">
+            <span class="cmd-card__label">Step 4 · 运行严格私有化预检与供应链基线</span>
+            <button type="button" class="copy-btn" data-copy-target="cmd4">复制</button>
+          </div>
+          <pre id="cmd4">uv run python scripts/fde.py --data-dir $data preflight --strict-privatization --json
+uv run python scripts/check_supply_chain.py</pre>
+          <div class="cmd-card__note">展示缺外部 Secret File / OIDC 时严格预检返回退出码 2（绝不假绿），同时核验锁文件与 K8s Restricted 基线 5/5。</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Section 5: Version Evolution Table ── -->
+  <section class="section" id="milestones">
+    <div class="wrap">
+      <div class="section__head">
+        <div>
+          <div class="section__num">05 / RELEASE LINEAGE</div>
+          <h2 class="section__title">里程碑演进路线（v0.1.0 → v1.4.0）</h2>
+          <p class="section__sub">每个版本均经 OpenSpec SDD 活规格校验、红队负例测试与确定性门禁封板。</p>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>版本</th>
+              <th>核心工程交付</th>
+              <th>安全与验证锚点</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>v0.1.0 – v0.6.0</code></td>
+              <td>执行翻译层 T0–T10、FDE 写入闭环与统一 CLI、双面 Client Portal、团队 RBAC/Scope、POC/四段灰度、OIDC/Vault/气隙灾备、五岗位路由与隔离 PG16 反事实引擎</td>
+              <td>跨进程锁 · 7/7 Chrome E2E · PG16 <code>-81.88%</code> cost</td>
+            </tr>
+            <tr>
+              <td><code>v0.7.0 – v1.0.0</code></td>
+              <td>两轮 Codex + Claude 双跨族深度总审全清零、真派单接线与版本化 EvalRun、多项目经营驾驶舱、Operate 自动巡检、两阶段模板演进、8 项上线前 <code>preflight</code> 与 <code>v1.0</code> Schema</td>
+              <td>3,565 单测 · 双跨族 0 P0/P1 · OpenSpec 归档</td>
+            </tr>
+            <tr>
+              <td><code>v1.1.0</code></td>
+              <td>私有化本地 OpenAI-compatible 隔离执行器桥（<code>worker:local-*</code>）、纯标准库 OIDC <code>RS256</code>/JWKS 与 <code>kid</code> 轮换、Vault KV2 启动期秘密桥接</td>
+              <td>OpenSSL 3.0 RSA-2048 交叉验真 · SSRF 硬拦截</td>
+            </tr>
+            <tr>
+              <td><code>v1.2.0</code></td>
+              <td>云原生 <code>/healthz</code>/<code>/readyz</code>/脱敏 <code>/metrics</code>、PSS Restricted K8s/Helm（Default-Deny NetPol + CronJob）、离线供应链 CI、结构瘦身、D-031 只读索引与 <code>BANDI_STRICT_CLOUD_DATA_LEVEL=1</code></td>
+              <td>3,574 单测 · <code>check_supply_chain.py</code> 5/5</td>
+            </tr>
+            <tr>
+              <td><code>v1.3.0</code></td>
+              <td>零外部数据 15 步内部 Shadow Dogfooding、单文件防 XSS 防篡改离线 HTML 交付报告、第二只读 SLA 排障加速器、ClamAV <code>clamdscan --fdpass</code> 与 TCP <code>zINSTREAM</code></td>
+              <td>3,578 单测 · 15/15 自举烟雾 · 0 冷启动</td>
+            </tr>
+            <tr>
+              <td><code>v1.4.0</code></td>
+              <td>离线零外链交互展示页、独立可探索 SVG 架构图、一键零客户数据 Demo 沙箱（<code>fde demo-prepare</code>）、5 分钟现场演示剧本与根级开源安全/协作治理包</td>
+              <td>零外链安全门禁 · 真机桌面/移动响应式核验</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="wrap footer__grid">
+    <div>
+      <div class="footer__statement">崩了能续，重复不会扣两次钱，未验真绝不假绿。</div>
+      <div class="footer__meta">
+        班底 Bandi · <code>qlheric/bandi-core</code>（v1.4.0）· 纯离线单文件展示页（零外部 CDN / 零第三方追踪）· <code>l3_acceptance=false</code> · <code>dba_reviewed=false</code>
+      </div>
+    </div>
+    <div class="footer__links">
+      <a href="architecture.html">架构探索图</a>
+      <a href="demo-playbook.md">5 分钟 Demo 剧本</a>
+      <a href="../../README.md">项目 README</a>
+      <a href="../../SECURITY.md">安全策略</a>
+      <a href="../../CONTRIBUTING.md">贡献指南</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+(function () {
+  "use strict";
+
+  // 1) Toggle architecture flow animation
+  var flowBtn = document.getElementById("toggleFlowBtn");
+  var archStage = document.getElementById("miniArchStage");
+  if (flowBtn && archStage) {
+    flowBtn.addEventListener("click", function () {
+      var active = archStage.classList.toggle("flow-active");
+      flowBtn.setAttribute("aria-pressed", active ? "true" : "false");
+      flowBtn.textContent = active ? "数据流示踪：开" : "数据流示踪：关";
+    });
+  }
+
+  // 2) Live Policy & Routing Simulator (mirrors v2/console/policy.py + v2/fde/agent_routing.py)
+  var selLevel = document.getElementById("simLevel");
+  var selRole = document.getElementById("simRole");
+  var selExec = document.getElementById("simExec");
+  var selAuthor = document.getElementById("simAuthor");
+  var verdictBox = document.getElementById("simVerdict");
+  var simStatus = document.getElementById("simStatus");
+  var simRuleTag = document.getElementById("simRuleTag");
+  var simReason = document.getElementById("simReason");
+  var simSource = document.getElementById("simSource");
+
+  function evaluatePolicy() {
+    var level = selLevel.value;
+    var role = selRole.value;
+    var parts = selExec.value.split("|");
+    var execId = parts[0];
+    var execFamily = parts[1];
+    var execLocality = parts[2];
+    var authorFamily = selAuthor.value;
+
+    var allowed = true;
+    var ruleTag = "D-007 / D-023 PASS";
+    var reason = "";
+    var src = "v2/console/policy.py · v2/fde/agent_routing.py · v2/fde/local_executor.py";
+
+    if (execLocality === "banned" || execId.indexOf("ollama:") === 0) {
+      allowed = false;
+      ruleTag = "TASK-059 DENY";
+      reason = "拒绝派单：ollama:* 已按 TASK-059 永久移出派单执行器白名单（无工具执行能力且不进路由注册表）。";
+      src = "v2/fde/agent_routing.py · v2/fde/local_executor.py";
+    } else if (level === "UNCLASSIFIED_STRICT" && execLocality === "cloud") {
+      allowed = false;
+      ruleTag = "BANDI_STRICT_CLOUD_DATA_LEVEL=1";
+      reason = "拒绝派单：严格私有化模式下，未定级或缺失 engagement_id 的任务一律按 L3 fail-closed 禁止派发云端模型。";
+      src = "v2/console/policy.py · v2/fde/preflight.py";
+    } else if ((level === "L3" || level === "L2") && execLocality !== "local") {
+      allowed = false;
+      ruleTag = "D-007 DATA LEVEL DENY";
+      reason = "拒绝派单：" + level + " 密级数据严禁离开客户隔离环境，只允许路由至受控本地 worker:local-* 推理端点。";
+      src = "v2/console/policy.py · v2/fde/dispatch_bridge.py";
+    } else if (role === "independent_reviewer" && execFamily === authorFamily) {
+      allowed = false;
+      ruleTag = "D-023 CROSS-FAMILY SoD DENY";
+      reason = "拒绝派单：independent_reviewer 触发同模型家族自审拦截（评审家族 " + execFamily + " 与产出方家族 " + authorFamily + " 相同）。";
+      src = "v2/fde/capability_packs.py · v2/fde/dispatch_bridge.py";
+    } else if (role === "independent_reviewer") {
+      allowed = true;
+      ruleTag = "D-023 READONLY SoD PASS";
+      reason = "放行独立评审：执行器 " + execId + "（" + execFamily + "）与产出方（" + authorFamily + "）跨家族隔离，且强制锁定 readonly_only=true 只读工具白名单。";
+      src = "v2/fde/capability_packs.py · v2/fde/agent_routing.py";
+    } else {
+      allowed = true;
+      ruleTag = "D-007 / D-023 PASS";
+      reason = "放行执行：" + level + " 密级下岗位 " + role + " 路由至 " + execId + "，排队执行前仍将二次复核注册表 active 状态与只读/工作区边界。";
+    }
+
+    verdictBox.className = "verdict-box " + (allowed ? "verdict-box--allow" : "verdict-box--deny");
+    simStatus.textContent = allowed ? "ALLOW · 放行执行" : "DENY · Fail-Closed 拦截";
+    simRuleTag.textContent = ruleTag;
+    simRuleTag.className = "pill " + (allowed ? "pill--ok" : "pill--danger");
+    simReason.textContent = reason;
+    simSource.textContent = "源码落点：" + src;
+  }
+
+  [selLevel, selRole, selExec, selAuthor].forEach(function (el) {
+    if (el) el.addEventListener("change", evaluatePolicy);
+  });
+
+  var presets = {
+    "l3-local": ["L3", "builder", "worker:local-qwen-airgap|local_qwen|local", "local_qwen"],
+    "l3-cloud": ["L3", "builder", "claude:opus|anthropic|cloud", "local_qwen"],
+    "same-family": ["L2", "independent_reviewer", "worker:local-qwen-airgap|local_qwen|local", "local_qwen"],
+    "ollama-ban": ["L1", "discovery_ard", "ollama:qwen3|ollama|banned", "local_qwen"]
+  };
+
+  document.querySelectorAll("[data-preset]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var p = presets[btn.getAttribute("data-preset")];
+      if (!p) return;
+      selLevel.value = p[0];
+      selRole.value = p[1];
+      selExec.value = p[2];
+      selAuthor.value = p[3];
+      evaluatePolicy();
+    });
+  });
+
+  evaluatePolicy();
+
+  // 3) 15-Step Shadow Dogfooding Interactive Ledger
+  var STEPS = [
+    { n: "01", phase: "P0", id: "01_create_and_activate", title: "D-003 四项准入立项与激活", mod: "v2/fde/writer.py", gate: "默认落入 draft + L3；缺 NDA / SOW / DRI / 合规路径任一项 fail-closed 拒激活", res: "D-003 准入校验激活通过", cli: "fde create / fde activate", summary: "在空沙箱创建内部自举项目 bandi-core-internal-dogfood 并通过 D-003 四项准入激活。" },
+    { n: "02", phase: "P0", id: "02_three_gates_saved", title: "Discovery / 能力矩阵 / 交接演练三门禁", mod: "v2/fde/discovery.py · capability_matrix.py · handover_drill.py", gate: "三件均校验严格字段契约，缺失核心风险或回滚负责人即拒绝落盘", res: "Discovery / Capability / Handover 三门禁文件落盘", cli: "fde discovery-save / capability-save / handover-drill-save", summary: "将前期需求考古、岗位能力矩阵与移交演练基线结构化写入文件真源。" },
+    { n: "03", phase: "P1", id: "03_data_opp_and_ard_locked", title: "Data Opportunity 评估与 ARD v1 锁版", mod: "v2/fde/data_opportunity.py · v2/fde/writer.py", gate: "无可执行 AC、缺非目标或锁版后再改将递增版本号并令旧审批失效", res: "ARD v1 locked, highest_level=L2", cli: "fde data-opp-add / fde ard-create / fde ard-lock", summary: "登记脱敏只读数据源机会并锁定 ARD v1，固化 AC 验收基线哈希。" },
+    { n: "04", phase: "P1", id: "04_solution_manifest", title: "SolutionManifest 架构与回滚声明", mod: "v2/fde/solution_manifest.py", gate: "强制声明架构层级、回滚锚点与版本；损坏文件触发 fail-closed", res: "tier=L0 v1.3.0", cli: "fde manifest-set", summary: "写入版本化的方案架构清单，为后续离线报告与故障回滚提供唯一版本锚点。" },
+    { n: "05", phase: "P1", id: "05_poc_contract_go", title: "POC 14 天契约联合落定", mod: "v2/fde/poc_shadow.py", gate: "遵循 D-006 14 天时限与成功判据规则，未达门禁禁止进入生产放行", res: "POC 14 天契约联合落定 go", cli: "fde poc-create / fde poc-decide", summary: "确立 14 天 POC 验证契约并记录联合评估结论。" },
+    { n: "06", phase: "P2", id: "06_eval_evidence_packet", title: "确定性 EvalRun 评测与锚定证据", mod: "v2/eval/runner.py · v2/fde/eval_evidence.py", gate: "仅基于冻结断言执行，产出 64 位磁盘字节 SHA-256；非 PASS 严禁晋级", res: "EvalRun PASS sha=3284afd51f49", cli: "fde eval-run / fde eval-record-evidence / fde packet-build", summary: "运行只读确定性评测套件，将全通结果自动转为带 SHA-256 锚点的证据并组装 GoLivePacket。" },
+    { n: "07", phase: "P2", id: "07_shadow_canary_gate", title: "ShadowRun 与 D-046 四段灰度门禁", mod: "v2/fde/poc_shadow.py", gate: "强制 shadow → canary → partial → full_cutover 顺序，高风险不可逆动作禁自动全量切流", res: "current_max_stage=canary", cli: "fde shadow-record", summary: "登记影子试跑对比结果，由状态机推导出当前最高允许灰度阶段为 canary。" },
+    { n: "08", phase: "P2", id: "08_scorecard_sla_accelerator_templates", title: "七维记分卡 + 只读 SLA 排障 + 双模板种子", mod: "v2/fde/value_operate.py · v2/fde/sla_triage_accelerator.py", gate: "内置双模板严格落为 level=pattern 且 reuse_evidence=[]，绝不虚构客户复用", res: "operate_readiness=True, sla_severity=healthy, templates=2", cli: "fde scorecard-set / sla-triage / template-seed-builtins", summary: "补齐 Operate 运营就绪配置，运行只读 SLA 延迟诊断并幂等写入双只读模板草案。" },
+    { n: "09", phase: "P3", id: "09_portal_release_published", title: "Client Portal 显式发布不可变快照", mod: "v2/portal/admin.py · v2/portal/snapshots.py", gate: "默认 visibility=internal，仅 FDE 显式设为 client 的证据可进入 published.json", res: "snapshot=4f45b5fd3314", cli: "fde portal-publish", summary: "将客户可见证据与锁定 ARD 封存为带 SHA-256 摘要的不可变门户发布快照。" },
+    { n: "10", phase: "P3", id: "10_offline_html_report_verified", title: "单文件离线 HTML 报告生成与验真", mod: "v2/fde/handover_report.py", gate: "零外链、零脚本、全量 XSS 转义、自动剥离内部证据与邮箱；单字节篡改即报错", res: "sha=cd16fb57520c, bytes=8206", cli: "fde handover-report / handover-report-verify", summary: "生成客户管理层可直接双击打开的脱敏验收报告，并完成独立 SHA-256 完整性验真。" },
+    { n: "11", phase: "P3", id: "11_handover_bundle_verified", title: "离线交接归档 ZIP 打包与独立验真", mod: "v2/fde/handover_bundle.py", gate: "逐文件写入 SHA-256 清单，拦截路径穿越与篡改文件", res: "files=10 sha=a29f8c1bb4ce", cli: "fde handover-export / handover-verify", summary: "导出脱敏离线交接归档包并在独立校验器中核实 10 份清单文件完好无损。" },
+    { n: "12", phase: "P4", id: "12_d031_sqlite_index_parity", title: "D-031 可丢弃 SQLite 只读索引对账", mod: "v2/fde/index_cache.py", gate: "文件永远为唯一真相源；索引缺失、指纹漂移或损坏时零副作用回退直读", res: "engagements=1", cli: "fde index-rebuild / index-verify", summary: "构建只读 SQLite 投影索引并验证与文件真源 100% 一致，确认备份自动排除 .index/。" },
+    { n: "13", phase: "P4", id: "13_backup_restore_drill", title: "一致性备份与独立空沙箱恢复演练", mod: "v2/fde/airgap_ops.py", gate: "严格按 portal.lock → .fde.lock 锁序打包；恢复目录非空直接拒绝", res: "restored=1", cli: "fde backup-create / backup-drill", summary: "生成一致性校验备份包并在全新空沙箱完成解压、事件哈希链与快照摘要恢复核验。" },
+    { n: "14", phase: "P4", id: "14_operate_patrol_healthy", title: "Operate 自动回归巡检调度", mod: "v2/fde/operate_patrol.py", gate: "工作区严格囚禁在项目目录内，先原子落账再脱敏告警", res: "pass_rate=1.0", cli: "fde patrol-config / patrol-run", summary: "配置并执行确定性回归巡检，确认零回归漂移与完整巡检账本。" },
+    { n: "15", phase: "P4", id: "15_preflight_and_l3_honesty", title: "上线前 Preflight 与 L3 诚实边界核查", mod: "v2/fde/preflight.py · v2/fde/change_quota_realism.py", gate: "强制断言 zero_external_customer_data=True、l3_acceptance=False、dba_reviewed=False", res: "preflight_ready=True, current_level=L2, l3_acceptance=False", cli: "fde preflight --engagement <EID>", summary: "收尾执行 9 项确定性预检并复核真实度阶梯未跳级假绿，15/15 闭环通过。" }
+  ];
+
+  var listEl = document.getElementById("dogfoodList");
+  var currentPhase = "all";
+  var selectedIdx = 0;
+
+  function renderDetail(step) {
+    document.getElementById("detailCode").textContent = "STEP " + step.n + " · " + step.phase + " · " + step.id;
+    document.getElementById("detailTitle").textContent = step.title;
+    document.getElementById("detailSummary").textContent = step.summary;
+    document.getElementById("detailModule").textContent = step.mod;
+    document.getElementById("detailGate").textContent = step.gate;
+    document.getElementById("detailResult").textContent = step.res;
+    document.getElementById("detailCli").textContent = step.cli;
+  }
+
+  function renderSteps() {
+    listEl.innerHTML = "";
+    var visible = STEPS.filter(function (s) {
+      return currentPhase === "all" || s.phase === currentPhase;
+    });
+    if (visible.length === 0) return;
+    var stillVisible = visible.some(function (s) { return STEPS.indexOf(s) === selectedIdx; });
+    if (!stillVisible) selectedIdx = STEPS.indexOf(visible[0]);
+
+    visible.forEach(function (step) {
+      var realIdx = STEPS.indexOf(step);
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "step-btn";
+      if (realIdx === selectedIdx) btn.setAttribute("aria-current", "step");
+      btn.innerHTML =
+        '<span class="step-btn__num">' + step.n + "</span>" +
+        '<span class="step-btn__name">' + step.title + "</span>" +
+        '<span class="step-btn__phase">' + step.phase + "</span>";
+      btn.addEventListener("click", function () {
+        selectedIdx = realIdx;
+        renderSteps();
+      });
+      listEl.appendChild(btn);
+    });
+    renderDetail(STEPS[selectedIdx]);
+  }
+
+  document.querySelectorAll(".phase-tab").forEach(function (tab) {
+    tab.addEventListener("click", function () {
+      currentPhase = tab.getAttribute("data-phase") || "all";
+      document.querySelectorAll(".phase-tab").forEach(function (t) {
+        t.setAttribute("aria-selected", t === tab ? "true" : "false");
+      });
+      renderSteps();
+    });
+  });
+
+  renderSteps();
+
+  // 4) Copy command buttons (works cleanly even on file:// with fallback)
+  document.querySelectorAll("[data-copy-target]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var id = btn.getAttribute("data-copy-target");
+      var pre = document.getElementById(id);
+      if (!pre) return;
+      var text = pre.textContent || "";
+      function markCopied() {
+        btn.setAttribute("data-copied", "true");
+        btn.textContent = "已复制";
+        window.setTimeout(function () {
+          btn.removeAttribute("data-copied");
+          btn.textContent = "复制";
+        }, 1600);
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(markCopied).catch(function () {
+          var ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand("copy"); } catch (e) {}
+          document.body.removeChild(ta);
+          markCopied();
+        });
+      } else {
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); } catch (e) {}
+        document.body.removeChild(ta);
+        markCopied();
+      }
+    });
+  });
+})();
+</script>
+</body>
+</html>

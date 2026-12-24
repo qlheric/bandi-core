@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="description" content="班底 Bandi FDE 交付 OS（v1.4.0）离线可探索系统架构与隔离边界图谱" />
+<title>班底 Bandi · 离线可探索架构图谱（v1.4.0）</title>
+<style>
+/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5
+ * offline standalone explorable SVG architecture blueprint (zero external CDN/fonts)
+ */
+:root {
+  --bg-canvas: #f5f4ef;
+  --bg-surface: #ffffff;
+  --bg-surface-alt: #ece9e0;
+  --ink: #131b26;
+  --ink-muted: #424d5c;
+  --ink-subtle: #647080;
+  --border: #d5d0c3;
+  --border-strong: #aca696;
+  --accent: #0f5c6e;
+  --accent-soft: #e3f0f3;
+  --ok: #1b6b46;
+  --ok-soft: #e5f3eb;
+  --danger: #b83b2a;
+  --danger-soft: #fbeae7;
+  --warn: #9a5b13;
+  --warn-soft: #fcf2e3;
+  --grid-dot: rgba(19, 27, 38, 0.09);
+  --font-display: "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
+  --font-sans: "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
+}
+
+[data-theme="dark"] {
+  --bg-canvas: #121820;
+  --bg-surface: #1a222d;
+  --bg-surface-alt: #222c3a;
+  --ink: #eef2f6;
+  --ink-muted: #b6c2d1;
+  --ink-subtle: #8b99ab;
+  --border: #2f3b4c;
+  --border-strong: #46576e;
+  --accent: #4ec1d8;
+  --accent-soft: #17343e;
+  --ok: #55c891;
+  --ok-soft: #163326;
+  --danger: #f07b6b;
+  --danger-soft: #3a1d1a;
+  --warn: #ebb25c;
+  --warn-soft: #362916;
+  --grid-dot: rgba(238, 242, 246, 0.08);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  overflow-x: clip;
+  background: var(--bg-canvas);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.6;
+}
+
+h1, h2, h3 { font-style: normal; margin: 0; overflow-wrap: anywhere; min-width: 0; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code { font-family: var(--font-mono); font-size: 12.5px; }
+
+.toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  padding: 10px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.toolbar__left, .toolbar__right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.title-tag {
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.btn {
+  padding: 6px 11px;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: var(--font-sans);
+  color: var(--ink);
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.btn[aria-pressed="true"] { background: var(--accent); color: var(--bg-surface); border-color: var(--accent); }
+
+.filter-bar {
+  background: var(--bg-surface-alt);
+  border-bottom: 1px solid var(--border);
+  padding: 9px 20px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.filter-bar__label {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-subtle);
+  margin-right: 4px;
+  white-space: nowrap;
+}
+
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 360px;
+  min-height: calc(100vh - 108px);
+}
+
+.canvas-wrap {
+  position: relative;
+  overflow: auto;
+  padding: 20px;
+  background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+  background-size: 18px 18px;
+  min-width: 0;
+}
+
+.svg-holder {
+  transform-origin: 0 0;
+  transition: transform 0.14s ease;
+  width: fit-content;
+}
+
+svg.arch-svg {
+  display: block;
+  width: 1080px;
+  max-width: none;
+  height: auto;
+}
+
+.arch-node {
+  cursor: pointer;
+  transition: opacity 0.16s ease;
+}
+
+.arch-node rect.node-box {
+  transition: stroke-width 0.12s ease;
+}
+
+.arch-node:hover rect.node-box,
+.arch-node.is-selected rect.node-box {
+  stroke-width: 2.6px;
+}
+
+.is-dimmed { opacity: 0.22; }
+
+.inspector {
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.inspector__eyebrow {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.inspector__title {
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.inspector__desc {
+  font-size: 14px;
+  color: var(--ink-muted);
+}
+
+.kv-block {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+.kv-block__k {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-subtle);
+  text-transform: uppercase;
+  margin-bottom: 4px;
+}
+
+.kv-block__v {
+  font-size: 13.5px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.honesty-note {
+  margin-top: auto;
+  padding: 11px 12px;
+  border-radius: 4px;
+  background: var(--warn-soft);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--warn);
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+@media (max-width: 980px) {
+  .workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .inspector {
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+}
+
+@media (max-width: 640px) {
+  .toolbar, .filter-bar, .canvas-wrap, .inspector { padding-left: 14px; padding-right: 14px; }
+}
+</style>
+</head>
+<body>
+<header class="toolbar">
+  <div class="toolbar__left">
+    <a class="btn" href="index.html">← 返回展示页</a>
+    <h1 class="title-tag">班底 FDE 交付 OS · 离线系统架构图谱（v1.4.0）</h1>
+  </div>
+  <div class="toolbar__right">
+    <button type="button" class="btn" id="zoomOutBtn" aria-label="缩小">−</button>
+    <button type="button" class="btn" id="zoomResetBtn">100%</button>
+    <button type="button" class="btn" id="zoomInBtn" aria-label="放大">+</button>
+    <button type="button" class="btn" id="themeToggleBtn" aria-pressed="false">切换暗色</button>
+    <button type="button" class="btn" id="exportSvgBtn">导出 SVG</button>
+  </div>
+</header>
+
+<div class="filter-bar" role="group" aria-label="按架构分层高亮">
+  <span class="filter-bar__label">LAYER FOCUS:</span>
+  <button type="button" class="btn" data-layer="all" aria-pressed="true">全部层级</button>
+  <button type="button" class="btn" data-layer="control">内部控制面 (18086)</button>
+  <button type="button" class="btn" data-layer="portal">客户 Portal-only (18087)</button>
+  <button type="button" class="btn" data-layer="execution">执行与本地推理</button>
+  <button type="button" class="btn" data-layer="storage">真源存储与锁序</button>
+  <button type="button" class="btn" data-layer="ops">私有化运维与门禁</button>
+</div>
+
+<main class="workspace">
+  <div class="canvas-wrap" id="canvasWrap">
+    <div class="svg-holder" id="svgHolder">
+      <svg id="archSvg" class="arch-svg" viewBox="0 0 1080 650" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="班底 FDE 交付 OS 全景架构图">
+        <defs>
+          <marker id="arrMain" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,1 L10,5 L0,9 z" fill="var(--accent)" />
+          </marker>
+          <marker id="arrDanger" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,1 L10,5 L0,9 z" fill="var(--danger)" />
+          </marker>
+          <marker id="arrOk" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,1 L10,5 L0,9 z" fill="var(--ok)" />
+          </marker>
+        </defs>
+
+        <!-- Zone Frames -->
+        <rect x="20" y="20" width="505" height="270" rx="10" fill="var(--bg-surface)" stroke="var(--accent)" stroke-width="1.5" />
+        <text x="36" y="44" fill="var(--accent)" font-size="12" font-weight="700" font-family="Consolas, monospace">ZONE A · INTERNAL FDE CONTROL PLANE (127.0.0.1:18086)</text>
+
+        <rect x="555" y="20" width="505" height="270" rx="10" fill="var(--bg-surface)" stroke="var(--danger)" stroke-width="1.5" />
+        <text x="571" y="44" fill="var(--danger)" font-size="12" font-weight="700" font-family="Consolas, monospace">ZONE B · CLIENT PORTAL-ONLY PLANE (127.0.0.1:18087)</text>
+
+        <rect x="20" y="316" width="505" height="145" rx="10" fill="var(--bg-surface)" stroke="var(--ok)" stroke-width="1.5" />
+        <text x="36" y="340" fill="var(--ok)" font-size="12" font-weight="700" font-family="Consolas, monospace">ZONE C · EXECUTION &amp; PRIVATE LOCAL INFERENCE (R1 / D-007 / TASK-059)</text>
+
+        <rect x="555" y="316" width="505" height="145" rx="10" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1.5" />
+        <text x="571" y="340" fill="var(--ink-muted)" font-size="12" font-weight="700" font-family="Consolas, monospace">ZONE D · FILE-FIRST TRUTH, LOCK ORDER &amp; D-031 INDEX</text>
+
+        <rect x="20" y="486" width="1040" height="142" rx="10" fill="var(--bg-surface)" stroke="var(--warn)" stroke-width="1.5" />
+        <text x="36" y="510" fill="var(--warn)" font-size="12" font-weight="700" font-family="Consolas, monospace">ZONE E · PRIVATIZATION OPS, K8S RESTRICTED, OBSERVABILITY &amp; 15-STEP DOGFOODING</text>
+
+        <!-- Physical isolation barrier label -->
+        <line x1="540" y1="24" x2="540" y2="286" stroke="var(--danger)" stroke-width="2" stroke-dasharray="6 5" />
+        <rect x="514" y="132" width="52" height="24" rx="4" fill="var(--danger-soft)" stroke="var(--danger)" stroke-width="1" />
+        <text x="540" y="148" text-anchor="middle" fill="var(--danger)" font-size="11" font-weight="700">物理隔离</text>
+
+        <!-- ZONE A Nodes -->
+        <g class="arch-node is-selected" data-id="console-ui" data-layer="control" tabindex="0">
+          <rect class="node-box" x="36" y="60" width="228" height="62" rx="6" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.4" />
+          <text x="48" y="84" fill="var(--ink)" font-size="13.5" font-weight="700">内部工作台 fde-ui</text>
+          <text x="48" y="104" fill="var(--ink-muted)" font-size="11.5">React/Vite · 概览/ARD/证据/管理台</text>
+        </g>
+
+        <g class="arch-node" data-id="auth-rbac" data-layer="control" tabindex="0">
+          <rect class="node-box" x="280" y="60" width="228" height="62" rx="6" fill="var(--bg-surface-alt)" stroke="var(--accent)" stroke-width="1.4" />
+          <text x="292" y="84" fill="var(--ink)" font-size="13.5" font-weight="700">身份鉴权与 RBAC / Scope</text>
+          <text x="292" y="104" fill="var(--ink-muted)" font-size="11.5">OIDC RS256/JWKS · Vault/Secret File</text>
+        </g>
+
+        <g class="arch-node" data-id="fde-routes" data-layer="control" tabindex="0">
+          <rect class="node-box" x="36" y="142" width="228" height="62" rx="6" fill="var(--bg-surface-alt)" stroke="var(--accent)" stroke-width="1.4" />
+          <text x="48" y="166" fill="var(--ink)" font-size="13.5" font-weight="700">FDE 领域路由与三段门禁</text>
+          <text x="48" y="186" fill="var(--ink-muted)" font-size="11.5">fde_routes + 4 子模块 · D-038</text>
+        </g>
+
+        <g class="arch-node" data-id="eval-accel" data-layer="control" tabindex="0">
+          <rect class="node-box" x="280" y="142" width="228" height="62" rx="6" fill="var(--bg-surface-alt)" stroke="var(--accent)" stroke-width="1.4" />
+          <text x="292" y="166" fill="var(--ink)" font-size="13.5" font-weight="700">EvalRun + 双只读加速器</text>
+          <text x="292" y="186" fill="var(--ink-muted)" font-size="11.5">PG 反事实 EXPLAIN · SLA 漂移排障</text>
+        </g>
+
+        <g class="arch-node" data-id="handover-report" data-layer="control" tabindex="0">
+          <rect class="node-box" x="36" y="218" width="472" height="54" rx="6" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.4" />
+          <text x="48" y="241" fill="var(--ink)" font-size="13.5" font-weight="700">离线交付物引擎：单文件防篡改 HTML 报告 + 离线可验真 ZIP 归档</text>
+          <text x="48" y="259" fill="var(--ink-muted)" font-size="11">零外链零脚本 · SHA-256 验真 · 剥离内部证据/邮箱 · l3_acceptance=false</text>
+        </g>
+
+        <!-- ZONE B Nodes -->
+        <g class="arch-node" data-id="portal-ui" data-layer="portal" tabindex="0">
+          <rect class="node-box" x="571" y="60" width="228" height="62" rx="6" fill="var(--danger-soft)" stroke="var(--danger)" stroke-width="1.4" />
+          <text x="583" y="84" fill="var(--ink)" font-size="13.5" font-weight="700">客户门户 fde-portal</text>
+          <text x="583" y="104" fill="var(--ink-muted)" font-size="11.5">仅读 published.json · /api/fde/* 404</text>
+        </g>
+
+        <g class="arch-node" data-id="portal-auth" data-layer="portal" tabindex="0">
+          <rect class="node-box" x="815" y="60" width="228" height="62" rx="6" fill="var(--bg-surface-alt)" stroke="var(--danger)" stroke-width="1.4" />
+          <text x="827" y="84" fill="var(--ink)" font-size="13.5" font-weight="700">邀请与 Go-Live 双签 OTP</text>
+          <text x="827" y="104" fill="var(--ink-muted)" font-size="11.5">256-bit 邀请 · 业务→风控串行双签</text>
+        </g>
+
+        <g class="arch-node" data-id="portal-scanner" data-layer="portal" tabindex="0">
+          <rect class="node-box" x="571" y="142" width="228" height="62" rx="6" fill="var(--bg-surface-alt)" stroke="var(--danger)" stroke-width="1.4" />
+          <text x="583" y="166" fill="var(--ink)" font-size="13.5" font-weight="700">ClamAV 隔离扫描与加速</text>
+          <text x="583" y="186" fill="var(--ink-muted)" font-size="11.5">clamdscan --fdpass / TCP zINSTREAM</text>
+        </g>
+
+        <g class="arch-node" data-id="portal-notify" data-layer="portal" tabindex="0">
+          <rect class="node-box" x="815" y="142" width="228" height="62" rx="6" fill="var(--bg-surface-alt)" stroke="var(--danger)" stroke-width="1.4" />
+          <text x="827" y="166" fill="var(--ink)" font-size="13.5" font-weight="700">CR 分档与飞书脱敏回流</text>
+          <text x="827" y="186" fill="var(--ink-muted)" font-size="11.5">fail-open 纯元数据通知 · 禁自批</text>
+        </g>
+
+        <g class="arch-node" data-id="portal-probes" data-layer="portal" tabindex="0">
+          <rect class="node-box" x="571" y="218" width="472" height="54" rx="6" fill="var(--danger-soft)" stroke="var(--danger)" stroke-width="1.4" />
+          <text x="583" y="241" fill="var(--ink)" font-size="13.5" font-weight="700">Portal-only 探针与严格隔离边界（TASK-070）</text>
+          <text x="583" y="259" fill="var(--ink-muted)" font-size="11.5">仅放行 /portal/healthz &amp; /portal/readyz；/healthz /readyz /metrics 全部返回 404</text>
+        </g>
+
+        <!-- ZONE C Nodes -->
+        <g class="arch-node" data-id="bridge-router" data-layer="execution" tabindex="0">
+          <rect class="node-box" x="36" y="356" width="228" height="86" rx="6" fill="var(--ok-soft)" stroke="var(--ok)" stroke-width="1.4" />
+          <text x="48" y="381" fill="var(--ink)" font-size="13.5" font-weight="700">翻译层与五岗位路由</text>
+          <text x="48" y="401" fill="var(--ink-muted)" font-size="11.5">dispatch ⇄ run（R1 单状态机）</text>
+          <text x="48" y="419" fill="var(--ink-muted)" font-size="11.5">跨家族 SoD · STRICT_CLOUD=1</text>
+        </g>
+
+        <g class="arch-node" data-id="local-executor" data-layer="execution" tabindex="0">
+          <rect class="node-box" x="280" y="356" width="228" height="86" rx="6" fill="var(--ok-soft)" stroke="var(--ok)" stroke-width="1.4" />
+          <text x="292" y="381" fill="var(--ink)" font-size="13.5" font-weight="700">本地隔离模型执行器桥</text>
+          <text x="292" y="401" fill="var(--ink-muted)" font-size="11.5">vLLM / llama.cpp OpenAI-compat</text>
+          <text x="292" y="419" fill="var(--ink-muted)" font-size="11.5">禁公网/169.254/ollama:*</text>
+        </g>
+
+        <!-- ZONE D Nodes -->
+        <g class="arch-node" data-id="file-truth" data-layer="storage" tabindex="0">
+          <rect class="node-box" x="571" y="356" width="228" height="86" rx="6" fill="var(--bg-surface-alt)" stroke="var(--border-strong)" stroke-width="1.4" />
+          <text x="583" y="381" fill="var(--ink)" font-size="13.5" font-weight="700">文件真源与统一锁序</text>
+          <text x="583" y="401" fill="var(--ink-muted)" font-size="11.5">events.jsonl SHA-256 哈希链</text>
+          <text x="583" y="419" fill="var(--ink-muted)" font-size="11.5">portal.lock → .fde.lock 消死锁</text>
+        </g>
+
+        <g class="arch-node" data-id="d031-index" data-layer="storage" tabindex="0">
+          <rect class="node-box" x="815" y="356" width="228" height="86" rx="6" fill="var(--bg-surface-alt)" stroke="var(--border-strong)" stroke-width="1.4" />
+          <text x="827" y="381" fill="var(--ink)" font-size="13.5" font-weight="700">D-031 可丢弃只读索引</text>
+          <text x="827" y="401" fill="var(--ink-muted)" font-size="11.5">SQLite mode=ro · 漂移即回退</text>
+          <text x="827" y="419" fill="var(--ink-muted)" font-size="11.5">备份自动排除 .index/ 目录</text>
+        </g>
+
+        <!-- ZONE E Nodes -->
+        <g class="arch-node" data-id="k8s-helm" data-layer="ops" tabindex="0">
+          <rect class="node-box" x="36" y="528" width="240" height="80" rx="6" fill="var(--warn-soft)" stroke="var(--warn)" stroke-width="1.4" />
+          <text x="48" y="553" fill="var(--ink)" font-size="13.5" font-weight="700">K8s / Helm PSS Restricted</text>
+          <text x="48" y="573" fill="var(--ink-muted)" font-size="11.5">Default-Deny NetPol · 非 root 只读</text>
+          <text x="48" y="591" fill="var(--ink-muted)" font-size="11.5">patrol &amp; backup 定时 CronJob</text>
+        </g>
+
+        <g class="arch-node" data-id="observability" data-layer="ops" tabindex="0">
+          <rect class="node-box" x="292" y="528" width="240" height="80" rx="6" fill="var(--warn-soft)" stroke="var(--warn)" stroke-width="1.4" />
+          <text x="304" y="553" fill="var(--ink)" font-size="13.5" font-weight="700">脱敏 Prometheus /metrics</text>
+          <text x="304" y="573" fill="var(--ink-muted)" font-size="11.5">强鉴权 · 低基数聚合计数</text>
+          <text x="304" y="591" fill="var(--ink-muted)" font-size="11.5">零客户名 / 零路径 / 零密钥</text>
+        </g>
+
+        <g class="arch-node" data-id="airgap-backup" data-layer="ops" tabindex="0">
+          <rect class="node-box" x="548" y="528" width="240" height="80" rx="6" fill="var(--warn-soft)" stroke="var(--warn)" stroke-width="1.4" />
+          <text x="560" y="553" fill="var(--ink)" font-size="13.5" font-weight="700">气隙打包与空沙箱演练</text>
+          <text x="560" y="573" fill="var(--ink-muted)" font-size="11.5">airgap-build/verify · backup-drill</text>
+          <text x="560" y="591" fill="var(--ink-muted)" font-size="11.5">9 项 preflight --strict-privatization</text>
+        </g>
+
+        <g class="arch-node" data-id="dogfood-ci" data-layer="ops" tabindex="0">
+          <rect class="node-box" x="804" y="528" width="240" height="80" rx="6" fill="var(--warn-soft)" stroke="var(--warn)" stroke-width="1.4" />
+          <text x="816" y="553" fill="var(--ink)" font-size="13.5" font-weight="700">15 步自举 + 供应链门禁</text>
+          <text x="816" y="573" fill="var(--ink-muted)" font-size="11.5">fde demo-prepare · check_supply_chain</text>
+          <text x="816" y="591" fill="var(--ink-muted)" font-size="11.5">verify 5/5 · 48/48 契约 · dev_gate</text>
+        </g>
+
+        <!-- Connectors -->
+        <line x1="264" y1="91" x2="278" y2="91" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#arrMain)" />
+        <line x1="150" y1="122" x2="150" y2="140" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#arrMain)" />
+        <line x1="150" y1="290" x2="150" y2="354" stroke="var(--ok)" stroke-width="1.8" marker-end="url(#arrOk)" />
+        <line x1="264" y1="399" x2="278" y2="399" stroke="var(--ok)" stroke-width="1.8" marker-end="url(#arrOk)" />
+        <line x1="508" y1="399" x2="569" y2="399" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#arrMain)" />
+        <line x1="685" y1="290" x2="685" y2="354" stroke="var(--danger)" stroke-width="1.8" marker-end="url(#arrDanger)" />
+        <line x1="799" y1="399" x2="813" y2="399" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#arrMain)" />
+      </svg>
+    </div>
+  </div>
+
+  <aside class="inspector" aria-live="polite">
+    <div class="inspector__eyebrow" id="insLayer">ZONE A · CONTROL PLANE</div>
+    <h2 class="inspector__title" id="insTitle">内部工作台 fde-ui</h2>
+    <p class="inspector__desc" id="insDesc">面向内部 FDE、FDE Lead 与审计员的交付操作台，支持立项、ARD 锁版、证据管理、多项目经营驾驶舱、一键导出离线 HTML 报告与上线预检。</p>
+    <div class="kv-block">
+      <div class="kv-block__k">源码路径</div>
+      <div class="kv-block__v"><code id="insFiles">fde-ui/src/views/{OverviewView,ArdView,EvidenceView,AdminView}.tsx</code></div>
+    </div>
+    <div class="kv-block">
+      <div class="kv-block__k">关键边界与红线</div>
+      <div class="kv-block__v" id="insGuard">强鉴权令牌 / OIDC 会话；绝不直接挂载至客户外网端口；不暴露写模板直连路由。</div>
+    </div>
+    <div class="kv-block">
+      <div class="kv-block__k">关键环境变量 / 入口</div>
+      <div class="kv-block__v"><code id="insEnv">scripts/console.py --no-open (127.0.0.1:18086)</code></div>
+    </div>
+
+    <div class="honesty-note">
+      <strong>诚实边界提示：</strong>点击画布中任意模块节点查看精确源码落点与安全红线。本图谱零外部网络加载，当前系统保持 <code>l3_acceptance=false</code>、<code>dba_reviewed=false</code>。
+    </div>
+  </aside>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var NODES = {
+    "console-ui": {
+      layer: "ZONE A · INTERNAL CONTROL PLANE",
+      title: "内部工作台 fde-ui",
+      desc: "面向内部 FDE、FDE Lead 与审计员的交付操作台，覆盖立项、ARD 锁版、证据登记、经营驾驶舱、模板两阶段复核与离线 HTML 报告导出。",
+      files: "fde-ui/src/views/{ListView,OverviewView,ArdView,EvidenceView,AdminView}.tsx",
+      guard: "仅监听内部受控面 18086；严格遵守 RBAC 与 engagement_scopes 项目级隔离。",
+      env: "scripts/console.py --no-open"
+    },
+    "auth-rbac": {
+      layer: "ZONE A · AUTH & SECRETS",
+      title: "身份鉴权与 RBAC / Scope",
+      desc: "统一承载非对称 OIDC RS256（离线/私网 JWKS + kid 轮换）、HS256、受信任代理以及命名操作员角色与项目白名单。",
+      files: "v2/fde/sso_oidc.py · v2/fde/team_auth.py · v2/fde/secret_provider.py · v2/console/auth.py",
+      guard: "拒绝 alg=none 与 HS256 混淆；强制 >=2048 位 RSA 公钥；主令牌支持 Secret File / Vault KV2 启动期直连。",
+      env: "BANDI_SSO_MODE · BANDI_SSO_JWKS_FILE · BANDI_CONSOLE_TOKEN_FILE"
+    },
+    "fde-routes": {
+      layer: "ZONE A · DOMAIN API",
+      title: "FDE 领域路由与三段门禁",
+      desc: "按交付、治理、运营、公共四个子模块清晰拆分的内部 REST API 层，强制校验三段交付门禁（client_approved / release_ready / operate_ready）。",
+      files: "v2/console/fde_routes{,_common,_delivery,_governance,_operations}.py",
+      guard: "主路由文件严格控在 1,000 行红线以内（当前 891 行）；所有写路由禁止 Portal-only 挂载。",
+      env: "GET/POST /api/fde/*"
+    },
+    "eval-accel": {
+      layer: "ZONE A · EVAL & ACCELERATORS",
+      title: "EvalRun 账本 + 双只读加速器",
+      desc: "版本化不可变确定性评测引擎，叠加 PostgreSQL 隔离沙箱反事实索引顾问与日志 SLA 漂移排障引擎。",
+      files: "v2/eval/runner.py · v2/fde/eval_evidence.py · v2/fde/counterfactual_pg.py · v2/fde/sla_triage_accelerator.py",
+      guard: "非 PASS 或未绑定 target_agent_id 禁止晋级；SQL 仅限只读分析，严禁对生产库执行 DDL/DML。",
+      env: "fde eval-run · fde sla-triage · smoke_v06_counterfactual_pg_docker.py"
+    },
+    "handover-report": {
+      layer: "ZONE A · OFFLINE ARTIFACTS",
+      title: "离线 HTML 交付报告 + 离线 ZIP 交接包",
+      desc: "生成零外链、零脚本、全量 XSS 转义并内嵌 SHA-256 指纹的单文件 HTML 验收报告，以及带逐文件清单哈希的离线交接 ZIP 包。",
+      files: "v2/fde/handover_report.py · v2/fde/handover_bundle.py",
+      guard: "自动剥离内部证据、邮箱与宿主机路径；SolutionManifest 或事件链损坏时 fail-closed 拒出报告。",
+      env: "fde handover-report · fde handover-report-verify · fde handover-export"
+    },
+    "portal-ui": {
+      layer: "ZONE B · CLIENT PORTAL-ONLY",
+      title: "客户门户 fde-portal",
+      desc: "独立前端构建与独立进程监听的客户验收门户，客户仅查看 FDE 显式发布并冻结 SHA-256 的不可变快照。",
+      files: "fde-portal/src/ · v2/portal/http_api.py · v2/portal/snapshots.py",
+      guard: "永不接受内部 Console 令牌；所有 /api/fde/* 路由物理返回 404。",
+      env: "scripts/console.py --portal-only --port 18087"
+    },
+    "portal-auth": {
+      layer: "ZONE B · DUAL APPROVAL",
+      title: "邀请与 Go-Live 双签 OTP",
+      desc: "256-bit 一次性邀请链接兑换 HttpOnly 会话；Go-Live 验收强制业务负责人 → 风控/合规负责人双人串行邮箱 OTP 签认。",
+      files: "v2/portal/auth.py · v2/portal/approvals.py · v2/portal/mailer.py",
+      guard: "SMTP 未配置时 Go-Live fail-closed 返回 503；ARD/快照变更自动令旧批准失效需双人重批。",
+      env: "PORTAL_PUBLIC_BASE_URL · PORTAL_SMTP_HOST"
+    },
+    "portal-scanner": {
+      layer: "ZONE B · UPLOAD QUARANTINE",
+      title: "ClamAV 隔离扫描与守护进程加速",
+      desc: "客户上传落入 webroot 外随机隔离区，支持 clamscan、clamdscan --fdpass 及纯标准库 TCP clamd zINSTREAM 零冷启动直连。",
+      files: "v2/portal/uploads.py · v2/portal/scanner.py · v2/portal/clamd_scanner.py",
+      guard: "未配置扫描器或扫描异常一律 fail-closed 不可下载；TCP 模式默认仅回环，硬拒公网与 169.254 元数据段。",
+      env: "PORTAL_SCANNER_MODE · PORTAL_SCANNER_CLAMD_ADDR · PORTAL_SCANNER_CLAMD_ALLOW_PRIVATE_NET"
+    },
+    "portal-notify": {
+      layer: "ZONE B · CHANGE REQUESTS",
+      title: "CR 分档与飞书脱敏回流",
+      desc: "支持标准/普通/高风险/紧急四档变更请求，客户不能批准自己的 CR；动作发生时向内部 FDE 推送纯脱敏元数据通知。",
+      files: "v2/portal/change_requests.py · v2/portal/notifier.py",
+      guard: "通知严格 fail-open（不阻断审批落账），绝不外发正文内容、密钥或附件字节。",
+      env: "PORTAL_FEISHU_WEBHOOK_URL"
+    },
+    "portal-probes": {
+      layer: "ZONE B · PORTAL PROBES",
+      title: "Portal-only 探针与严格隔离边界",
+      desc: "为 K8s/Docker 编排提供独立存活与就绪探针，不破坏既有 TASK-070 路由隔离契约。",
+      files: "v2/portal/http_api.py · v2/console/observability.py",
+      guard: "Portal-only 仅放行 /portal/healthz 与 /portal/readyz，内部 /healthz /readyz /metrics 全部保持 404。",
+      env: "GET /portal/healthz · GET /portal/readyz"
+    },
+    "bridge-router": {
+      layer: "ZONE C · EXECUTION KERNEL",
+      title: "翻译层与五岗位路由（R1 / D-023）",
+      desc: "维护唯一 dispatch ⇄ run 映射与状态收敛，实施五岗位能力包筛选、跨模型家族评审回避与数据密级硬拦截。",
+      files: "v2/bridge/ · v2/console/policy.py · v2/fde/agent_routing.py · v2/fde/dispatch_bridge.py",
+      guard: "R1 禁止第二状态机；R2 禁止自造 run 级幂等/审计；BANDI_STRICT_CLOUD_DATA_LEVEL=1 关闭未定级云派发。",
+      env: "BANDI_STRICT_CLOUD_DATA_LEVEL=1"
+    },
+    "local-executor": {
+      layer: "ZONE C · PRIVATE LOCAL LLM",
+      title: "本地隔离模型执行器桥（worker:local-*）",
+      desc: "直连客户内网 OpenAI-compatible 推理服务（vLLM / SGLang / llama.cpp），支持只读 /v1/models 连通性探针。",
+      files: "v2/fde/local_executor.py · v2/console/server.py",
+      guard: "默认仅放行回环地址，私网需显式白名单；永久硬拒公网 IP、169.254 元数据与 ollama:*。",
+      env: "BANDI_LOCAL_LLM_BASE_URL · BANDI_LOCAL_LLM_MODEL · BANDI_LOCAL_LLM_ALLOW_PRIVATE_NET"
+    },
+    "file-truth": {
+      layer: "ZONE D · TRUTH & LOCKING",
+      title: "文件真源与统一锁序",
+      desc: "所有 Engagement、ARD、Evidence、Portal 快照与 append-only 事件哈希链直接以结构化文件落盘，审计透明可验证。",
+      files: "v2/fde/store.py · v2/fde/events.py · v2/fde/fs_lock.py · v2/portal/store.py",
+      guard: "跨进程统一遵循 portal.lock → .fde.lock 锁序消除 ABBA 死锁；事件链篡改或截断 fail-closed。",
+      env: "--data-dir /app/var"
+    },
+    "d031-index": {
+      layer: "ZONE D · READONLY INDEX",
+      title: "D-031 可丢弃 SQLite 只读索引",
+      desc: "按文件系统实时指纹构建可随时删除重建的只读查询投影，加速多项目列表与条件筛选。",
+      files: "v2/fde/index_cache.py · v2/fde/api.py",
+      guard: "GET 读路径严格 SQLite mode=ro 零副作用；索引缺失、指纹漂移或损坏自动回退直读文件真源；备份排除 .index/。",
+      env: "BANDI_FDE_INDEX_AUTO_REFRESH · fde index-rebuild / index-verify"
+    },
+    "k8s-helm": {
+      layer: "ZONE E · IAC BASELINE",
+      title: "K8s / Helm PSS Restricted 生产基线",
+      desc: "提供 Kustomize 与 Helm v3 Chart，内置非 root 只读容器、Default-Deny NetworkPolicy 及定时巡检/备份 CronJob。",
+      files: "deploy/k8s/ · deploy/helm/bandi-fde/ · deploy/docker-compose.yml",
+      guard: "强制 runAsNonRoot、readOnlyRootFilesystem、drop ALL 与 RuntimeDefault seccomp；离线供应链脚本自动核验。",
+      env: "scripts/check_supply_chain.py"
+    },
+    "observability": {
+      layer: "ZONE E · OBSERVABILITY",
+      title: "云原生探针与脱敏 Prometheus /metrics",
+      desc: "Console 提供免鉴权 /healthz /readyz 与强鉴权 Prometheus Text 0.0.4 /metrics 聚合指标。",
+      files: "v2/console/observability.py · v2/console/server.py",
+      guard: "严禁在指标或探针中输出客户名、engagement_id、邮箱、路径或密钥。",
+      env: "GET /healthz · GET /readyz · GET /metrics (with token)"
+    },
+    "airgap-backup": {
+      layer: "ZONE E · DR & PREFLIGHT",
+      title: "气隙打包、备份演练与 9 项 Preflight",
+      desc: "支持气隙离线打包验真、按锁序一致性备份、空沙箱恢复演练以及上线前 9 项确定性预检。",
+      files: "v2/fde/airgap_ops.py · v2/fde/preflight.py · docs/fde-privatization-operations-handbook.md",
+      guard: "严格私有化预检任一 fail 项返回退出码 2；恢复演练拒绝覆盖非空目录。",
+      env: "fde airgap-build · fde backup-drill · fde preflight --strict-privatization"
+    },
+    "dogfood-ci": {
+      layer: "ZONE E · VERIFICATION",
+      title: "15 步自举、一键 Demo 与自动化门禁",
+      desc: "以零外部客户数据驱动 15 步全链路自举、5 分钟现场 Demo 沙箱与 GitHub Actions 最小权限 CI 门禁。",
+      files: "v2/fde/shadow_dogfood.py · scripts/demo_v14_sandbox.py · scripts/verify.py · .github/workflows/ci.yml",
+      guard: "持续守卫 R1–R6 红线、48/48 冻结契约、0 凭据命中与 l3_acceptance=false 诚实边界。",
+      env: "fde demo-prepare · scripts/smoke_v13_internal_dogfood.py"
+    }
+  };
+
+  var svgHolder = document.getElementById("svgHolder");
+  var zoomResetBtn = document.getElementById("zoomResetBtn");
+  var scale = 1;
+
+  function applyZoom(next) {
+    scale = Math.max(0.55, Math.min(1.65, Math.round(next * 100) / 100));
+    svgHolder.style.transform = "scale(" + scale + ")";
+    zoomResetBtn.textContent = Math.round(scale * 100) + "%";
+  }
+
+  document.getElementById("zoomInBtn").addEventListener("click", function () { applyZoom(scale + 0.15); });
+  document.getElementById("zoomOutBtn").addEventListener("click", function () { applyZoom(scale - 0.15); });
+  zoomResetBtn.addEventListener("click", function () { applyZoom(1); });
+
+  var themeBtn = document.getElementById("themeToggleBtn");
+  themeBtn.addEventListener("click", function () {
+    var dark = document.documentElement.getAttribute("data-theme") === "dark";
+    if (dark) {
+      document.documentElement.removeAttribute("data-theme");
+      themeBtn.setAttribute("aria-pressed", "false");
+      themeBtn.textContent = "切换暗色";
+    } else {
+      document.documentElement.setAttribute("data-theme", "dark");
+      themeBtn.setAttribute("aria-pressed", "true");
+      themeBtn.textContent = "切换浅色";
+    }
+  });
+
+  function selectNode(id) {
+    var info = NODES[id];
+    if (!info) return;
+    document.querySelectorAll(".arch-node").forEach(function (el) {
+      el.classList.toggle("is-selected", el.getAttribute("data-id") === id);
+    });
+    document.getElementById("insLayer").textContent = info.layer;
+    document.getElementById("insTitle").textContent = info.title;
+    document.getElementById("insDesc").textContent = info.desc;
+    document.getElementById("insFiles").textContent = info.files;
+    document.getElementById("insGuard").textContent = info.guard;
+    document.getElementById("insEnv").textContent = info.env;
+  }
+
+  document.querySelectorAll(".arch-node").forEach(function (node) {
+    node.addEventListener("click", function () { selectNode(node.getAttribute("data-id")); });
+    node.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        selectNode(node.getAttribute("data-id"));
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-layer]").forEach(function (btn) {
+    if (btn.tagName !== "BUTTON") return;
+    btn.addEventListener("click", function () {
+      var target = btn.getAttribute("data-layer");
+      document.querySelectorAll("button[data-layer]").forEach(function (b) {
+        b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+      });
+      document.querySelectorAll(".arch-node").forEach(function (node) {
+        var nl = node.getAttribute("data-layer");
+        node.classList.toggle("is-dimmed", target !== "all" && nl !== target);
+      });
+    });
+  });
+
+  document.getElementById("exportSvgBtn").addEventListener("click", function () {
+    var svg = document.getElementById("archSvg");
+    var clone = svg.cloneNode(true);
+    var cs = getComputedStyle(document.documentElement);
+    var styleTag = document.createElementNS("http://www.w3.org/2000/svg", "style");
+    var vars = ["--bg-surface", "--bg-surface-alt", "--ink", "--ink-muted", "--border-strong", "--accent", "--accent-soft", "--ok", "--ok-soft", "--danger", "--danger-soft", "--warn", "--warn-soft"];
+    var decls = vars.map(function (v) { return v + ":" + cs.getPropertyValue(v).trim() + ";"; }).join("");
+    styleTag.textContent = ":root{" + decls + "} text{font-family:Segoe UI,PingFang SC,sans-serif;}";
+    clone.insertBefore(styleTag, clone.firstChild);
+    var blob = new Blob([new XMLSerializer().serializeToString(clone)], { type: "image/svg+xml;charset=utf-8" });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = "bandi-fde-architecture-v1.4.0.svg";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  });
+})();
+</script>
+</body>
+</html>

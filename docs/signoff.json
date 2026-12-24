@@ -89,6 +89,12 @@
       "scope": "bandi-core/v1.3.0",
       "timestamp": "2026-12-24T23:10:17+08:00",
       "note": "v1.3.0 封版：落地零外部客户数据 15 步内部 Shadow Dogfooding 全链路自举验证（v2/fde/shadow_dogfood.py + scripts/smoke_v13_internal_dogfood.py + CLI dogfood-run）、单文件零外链防 XSS 防篡改（SHA-256）离线 HTML 客户交付/验收报告（v2/fde/handover_report.py + HTTP + CLI + fde-ui 一键下载）、第二个内置只读诊断加速器与诚实 pattern 模板种子（v2/fde/sla_triage_accelerator.py，readonly-log-sla-triage 与 pg-readonly-index-advisor，reuse_evidence=[]）、以及 ClamAV 守护进程加速（v2/portal/scanner.py clamdscan --fdpass 模式与 v2/portal/clamd_scanner.py 纯标准库 TCP zINSTREAM 直连，回环默认+可选私网+硬拒公网与 169.254 元数据段）；经全仓 3,578 单测（0 failed）+ 15/15 内部自举烟雾 + 7/7 真 Chrome E2E + 隔离 PG16 Docker 反事实冒烟（-81.88% cost）+ 双前端构建 + verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + preflight exit 0 + dev_gate GREEN 全绿验证；OpenSpec 活规格已归档同步；zero_external_customer_data=true、l3_acceptance=false、dba_reviewed=false、l3_real_acceptance_count=0 保持完全诚实口径。"
+    },
+    {
+      "signer": "老大（2026-12-25 批复确认推送 v1.3.0 并进入方案 C 推进 v1.4.0 展示页、可探索架构图、一键零外部数据 Demo 与开源治理包）",
+      "scope": "bandi-core/v1.4.0",
+      "timestamp": "2026-12-25T00:21:28+08:00",
+      "note": "v1.4.0 封版：落地离线零外链交互产品展示页（docs/showcase/index.html，内置双面隔离拓扑、五岗位×密级策略仿真台、15 步自举交付账本、交付边界对照与一键复制 Demo 命令）、全屏可探索 SVG 架构图谱（docs/showcase/architecture.html，支持缩放/分层高亮/亮暗切换/节点源码红线透视/SVG 导出）、一键零外部客户数据 5 分钟 Demo 沙箱生成器（scripts/demo_v14_sandbox.py + CLI fde demo-prepare + docs/showcase/demo-playbook.md）以及仓库级开源治理包（SECURITY.md、CONTRIBUTING.md、.gitignore 白名单）；经新增 v1.4.0 单测 + FDE 全域回归 + 15/15 Demo 沙箱实跑 + 真机 Chrome 1440/375/320px 零溢出与截图视觉验收 + 7/7 真 Chrome E2E + verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + preflight exit 0 + dev_gate GREEN 全绿验证；OpenSpec 活规格已归档同步；zero_external_customer_data=true、l3_acceptance=false、dba_reviewed=false、l3_real_acceptance_count=0 保持完全诚实口径。"
     }
   ]
 }
