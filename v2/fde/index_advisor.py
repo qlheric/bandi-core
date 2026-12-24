@@ -9,10 +9,12 @@
 """
 from __future__ import annotations
 
+import csv
+import io
 import json
 import re
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 # ---- 确定性规则常量（改动需同步文档与 fixture 期望）----
 MIN_TABLE_ROWS = 100_000
@@ -694,3 +696,378 @@ def load_cases(path: str | Path) -> list[dict[str, Any]]:
 def evaluate_jsonl(path: str | Path) -> dict[str, Any]:
     """加载 JSONL 并评估（load_cases + evaluate_cases）。"""
     return evaluate_cases(load_cases(path))
+
+
+# ---------------------------------------------------------------------------
+# v1.7.0：脱敏 pg_stat_statements CSV/JSON 导入与写放大/存储上限权衡排序（纯只读）
+# ---------------------------------------------------------------------------
+PG_STAT_SCHEMA_VERSION = "fde-pg-stat-statements-advisor-v1"
+DEFAULT_MAX_STORAGE_MB = 512.0
+DEFAULT_WRITE_AMP_WEIGHT = 0.45
+DEFAULT_UNKNOWN_TABLE_ROWS = 200_000
+
+_SQL_IDENT_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "select", "from", "where", "and", "or", "not", "in", "is", "null", "true", "false",
+        "like", "ilike", "between", "asc", "desc", "limit", "offset", "fetch", "first", "next",
+        "order", "by", "group", "having", "join", "left", "right", "inner", "outer", "full",
+        "cross", "on", "as", "case", "when", "then", "else", "end", "exists", "distinct",
+        "union", "all", "with", "cast", "interval", "current_timestamp", "current_date", "now",
+        "count", "sum", "avg", "min", "max", "coalesce", "nullif", "extract", "date_trunc",
+        "any", "some", "using", "over", "partition", "rows", "range", "only",
+    }
+)
+_EMAIL_LITERAL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_IPV4_LITERAL_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_SINGLE_QUOTED_RE = re.compile(r"'(?:''|[^'])*'")
+_BARE_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?![A-Za-z0-9_])")
+_FROM_TABLE_RE = re.compile(
+    r"\bfrom\s+(?:[A-Za-z_\"][A-Za-z0-9_\"$]*\.)?\"?([A-Za-z_][A-Za-z0-9_]*)\"?",
+    re.IGNORECASE,
+)
+
+
+def desensitize_sql_query(sql: str) -> tuple[str, int]:
+    """对慢查询 SQL 做确定性脱敏：擦除字符串字面量、邮箱/IP 与裸数字常量，绝不保留敏感明文。"""
+    text = str(sql or "").strip()
+    if not text:
+        return "", 0
+    hits = 0
+
+    def _sub_count(pattern: re.Pattern[str], repl: str, src: str) -> str:
+        nonlocal hits
+        out, n = pattern.subn(repl, src)
+        hits += n
+        return out
+
+    cleaned = _sub_count(_SINGLE_QUOTED_RE, "'?'", text)
+    cleaned = _sub_count(_EMAIL_LITERAL_RE, "<email>", cleaned)
+    cleaned = _sub_count(_IPV4_LITERAL_RE, "<ip>", cleaned)
+    cleaned = _sub_count(_BARE_NUMBER_RE, "?", cleaned)
+    cleaned = " ".join(cleaned.split())
+    return cleaned, hits
+
+
+def _to_float(value: Any, default: float = 0.0) -> float:
+    if value in (None, ""):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    if value in (None, ""):
+        return default
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_pg_stat_statements_text(text: str) -> list[dict[str, Any]]:
+    """解析脱敏 pg_stat_statements 导出文本（自动识别 JSON 数组/对象或标准 CSV）。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    if raw.startswith(("[", "{")):
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise IndexExperimentError(f"pg_stat_statements JSON 非法：{exc}") from exc
+        if isinstance(parsed, dict):
+            rows = parsed.get("statements") if isinstance(parsed.get("statements"), list) else parsed.get("rows")
+            if not isinstance(rows, list):
+                raise IndexExperimentError("pg_stat_statements JSON 对象缺少 statements 或 rows 列表")
+        elif isinstance(parsed, list):
+            rows = parsed
+        else:
+            raise IndexExperimentError("pg_stat_statements JSON 必须是列表或含 statements/rows 的对象")
+        return [dict(item) for item in rows if isinstance(item, Mapping)]
+
+    reader = csv.DictReader(io.StringIO(raw))
+    if not reader.fieldnames or "query" not in [f.strip().lower() for f in reader.fieldnames if f]:
+        raise IndexExperimentError("pg_stat_statements CSV 缺少必填列 query")
+    out: list[dict[str, Any]] = []
+    for row in reader:
+        norm = {str(k or "").strip().lower(): v for k, v in row.items() if k is not None}
+        if not str(norm.get("query") or "").strip():
+            continue
+        out.append(norm)
+    return out
+
+
+def _extract_heuristic_columns(sql: str) -> list[str]:
+    """当未提供完整 schema 时，仅从 WHERE / ON / ORDER BY 提取疑似过滤/排序列名（排除 SQL 关键字）。"""
+    cleaned = _strip_sql_comments_and_literals(sql)
+    cols: list[str] = []
+
+    def _harvest(segment: str) -> None:
+        # 优先抓取比较/等值/IN/IS 左侧标识符，其次 ORDER BY 列名
+        for match in re.finditer(
+            r"(?:\b[A-Za-z_][A-Za-z0-9_]*\.)?([A-Za-z_][A-Za-z0-9_]*)\b(?=\s*(?:=|!=|<>|>=|<=|>|<|\bin\b|\bis\b|\blike\b|\bilike\b|\bbetween\b|,|$|\basc\b|\bdesc\b))",
+            segment,
+            re.IGNORECASE,
+        ):
+            ident = match.group(1).lower()
+            if ident in _SQL_IDENT_KEYWORDS or ident.startswith("$"):
+                continue
+            if ident not in cols:
+                cols.append(ident)
+
+    for m in re.finditer(
+        r"\bON\b(.*?)(?=\b(?:JOIN|LEFT|RIGHT|INNER|OUTER|CROSS|WHERE|GROUP|ORDER|LIMIT)\b|;|$)",
+        cleaned,
+        re.IGNORECASE | re.DOTALL,
+    ):
+        _harvest(m.group(1))
+    m_where = re.search(
+        r"\bWHERE\b(.*?)(?=\b(?:GROUP|HAVING|ORDER|LIMIT)\b|;|$)",
+        cleaned,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if m_where:
+        _harvest(m_where.group(1))
+    m_order = re.search(
+        r"\bORDER\s+BY\b(.*?)(?=\b(?:LIMIT|OFFSET|FETCH)\b|;|$)",
+        cleaned,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if m_order:
+        _harvest(m_order.group(1))
+    return cols[:MAX_INDEX_COLUMNS]
+
+
+def analyze_pg_stat_statements(
+    rows_or_text: str | Sequence[Mapping[str, Any]],
+    *,
+    tables_schema: Mapping[str, Mapping[str, Any]] | None = None,
+    max_storage_mb: float = DEFAULT_MAX_STORAGE_MB,
+    top_n: int = 10,
+    write_amp_weight: float = DEFAULT_WRITE_AMP_WEIGHT,
+) -> dict[str, Any]:
+    """对脱敏 pg_stat_statements 导出做只读写放大与存储上限权衡排序（绝不连接库、绝不执行 DDL）。"""
+    if isinstance(rows_or_text, str):
+        rows = parse_pg_stat_statements_text(rows_or_text)
+    elif isinstance(rows_or_text, Sequence):
+        rows = [dict(r) for r in rows_or_text if isinstance(r, Mapping)]
+    else:
+        raise IndexExperimentError("rows_or_text 必须是 CSV/JSON 字符串或记录列表")
+
+    schema_map = {str(k).strip().lower(): dict(v) for k, v in (tables_schema or {}).items() if isinstance(v, Mapping)}
+    storage_limit_mb = max(1.0, float(max_storage_mb))
+    bounded_top = max(1, min(int(top_n), 50))
+    amp_weight = max(0.0, min(float(write_amp_weight), 0.9))
+
+    rejected_readonly: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    aggregated: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
+    analyzed_selects = 0
+    total_redactions = 0
+
+    for idx, row in enumerate(rows):
+        raw_query = str(row.get("query") or "").strip()
+        if not raw_query:
+            skipped.append({"index": idx, "reason": "empty_query"})
+            continue
+        safe_sql, redactions = desensitize_sql_query(raw_query)
+        total_redactions += redactions
+
+        if _sql_has_write_or_ddl(raw_query):
+            rejected_readonly.append(
+                {
+                    "index": idx,
+                    "reason": "write_or_ddl_refused",
+                    "desensitized_query": safe_sql[:220],
+                }
+            )
+            continue
+
+        analyzed_selects += 1
+        table = str(row.get("table") or "").strip().lower()
+        if not table:
+            m_tbl = _FROM_TABLE_RE.search(_strip_sql_comments_and_literals(raw_query))
+            if m_tbl:
+                table = m_tbl.group(1).lower()
+        if not table:
+            skipped.append({"index": idx, "reason": "table_not_identified", "desensitized_query": safe_sql[:160]})
+            continue
+
+        t_meta = schema_map.get(table) or {}
+        schema_cols = list(t_meta.get("columns") or [])
+        if schema_cols:
+            preds = extract_sql_predicates(raw_query, schema_cols)
+            candidate: list[str] = []
+            for key in ("join_columns", "filter_columns", "order_columns"):
+                for col in preds[key]:
+                    if col not in candidate:
+                        candidate.append(col)
+            candidate = candidate[:MAX_INDEX_COLUMNS]
+        else:
+            candidate = _extract_heuristic_columns(raw_query)
+
+        if not candidate:
+            skipped.append({"index": idx, "table": table, "reason": "no_predicate_columns"})
+            continue
+
+        existing_indexes = list(t_meta.get("indexes") or [])
+        covered = any(
+            [str(c).lower() for c in (ix.get("columns") or [])][: len(candidate)]
+            == [c.lower() for c in candidate]
+            for ix in existing_indexes
+            if isinstance(ix, Mapping)
+        )
+        if covered:
+            skipped.append({"index": idx, "table": table, "columns": candidate, "reason": "covered_by_existing_index"})
+            continue
+
+        calls = max(1, _to_int(row.get("calls"), 1))
+        total_ms = _to_float(
+            row.get("total_exec_time_ms")
+            if row.get("total_exec_time_ms") not in (None, "")
+            else row.get("total_exec_time")
+            if row.get("total_exec_time") not in (None, "")
+            else row.get("total_time_ms")
+            if row.get("total_time_ms") not in (None, "")
+            else row.get("total_time"),
+            0.0,
+        )
+        mean_ms = _to_float(
+            row.get("mean_exec_time_ms")
+            if row.get("mean_exec_time_ms") not in (None, "")
+            else row.get("mean_exec_time")
+            if row.get("mean_exec_time") not in (None, "")
+            else row.get("mean_time_ms")
+            if row.get("mean_time_ms") not in (None, "")
+            else row.get("mean_time"),
+            0.0,
+        )
+        if total_ms <= 0.0 and mean_ms > 0.0:
+            total_ms = calls * mean_ms
+        if mean_ms <= 0.0 and total_ms > 0.0:
+            mean_ms = total_ms / calls
+
+        blks_read = max(0, _to_int(row.get("shared_blks_read"), 0))
+        blks_hit = max(0, _to_int(row.get("shared_blks_hit"), 0))
+        io_pressure = (blks_read / (blks_read + blks_hit)) if (blks_read + blks_hit) > 0 else 0.5
+
+        table_rows = _to_int(row.get("table_rows"), 0) or _to_int(t_meta.get("row_estimate"), 0)
+        if table_rows > 0 and table_rows < MIN_TABLE_ROWS:
+            skipped.append({"index": idx, "table": table, "columns": candidate, "reason": "small_table"})
+            continue
+        effective_rows = table_rows if table_rows > 0 else DEFAULT_UNKNOWN_TABLE_ROWS
+
+        existing_idx_count = max(
+            len(existing_indexes),
+            _to_int(row.get("existing_index_count"), 0),
+        )
+        write_ratio = max(0.0, min(1.0, _to_float(row.get("write_ratio", t_meta.get("write_ratio", 0.0)), 0.0)))
+
+        agg_key = (table, tuple(c.lower() for c in candidate))
+        entry = aggregated.get(agg_key)
+        if entry is None:
+            entry = {
+                "table": table,
+                "columns": candidate,
+                "calls": 0,
+                "total_exec_time_ms": 0.0,
+                "shared_blks_read": 0,
+                "shared_blks_hit": 0,
+                "table_rows": effective_rows,
+                "existing_index_count": existing_idx_count,
+                "write_ratio": write_ratio,
+                "sample_queries": [],
+            }
+            aggregated[agg_key] = entry
+        entry["calls"] += calls
+        entry["total_exec_time_ms"] += total_ms
+        entry["shared_blks_read"] += blks_read
+        entry["shared_blks_hit"] += blks_hit
+        entry["table_rows"] = max(entry["table_rows"], effective_rows)
+        entry["existing_index_count"] = max(entry["existing_index_count"], existing_idx_count)
+        entry["write_ratio"] = max(entry["write_ratio"], write_ratio)
+        if len(entry["sample_queries"]) < 2 and safe_sql[:180] not in entry["sample_queries"]:
+            entry["sample_queries"].append(safe_sql[:180])
+
+    scored: list[dict[str, Any]] = []
+    for entry in aggregated.values():
+        tot_blks = entry["shared_blks_read"] + entry["shared_blks_hit"]
+        io_pressure = (entry["shared_blks_read"] / tot_blks) if tot_blks > 0 else 0.5
+        idx_excess = max(0, entry["existing_index_count"] - 3)
+        write_penalty_factor = max(
+            0.25,
+            1.0 - amp_weight * (entry["write_ratio"] + idx_excess * 0.08),
+        )
+        write_amp_warning = bool(
+            entry["existing_index_count"] >= HIGH_INDEX_COUNT_THRESHOLD or entry["write_ratio"] >= 0.30
+        )
+        est_mb = round(
+            max(1.0, (entry["table_rows"] * (16 + 12 * len(entry["columns"]))) / (1024.0 * 1024.0)),
+            2,
+        )
+        priority_score = round(entry["total_exec_time_ms"] * (0.6 + 0.4 * io_pressure) * write_penalty_factor, 2)
+        mean_ms = round(entry["total_exec_time_ms"] / max(1, entry["calls"]), 2)
+        scored.append(
+            {
+                "table": entry["table"],
+                "columns": entry["columns"],
+                "calls": entry["calls"],
+                "total_exec_time_ms": round(entry["total_exec_time_ms"], 2),
+                "mean_exec_time_ms": mean_ms,
+                "io_pressure": round(io_pressure, 4),
+                "existing_index_count": entry["existing_index_count"],
+                "write_ratio": round(entry["write_ratio"], 4),
+                "write_amplification_warning": write_amp_warning,
+                "write_penalty_factor": round(write_penalty_factor, 4),
+                "estimated_index_mb": est_mb,
+                "priority_score": priority_score,
+                "sample_desensitized_queries": entry["sample_queries"],
+                "readonly_advisory_ddl": (
+                    f"-- 仅作 DBA 人工复核参考（严禁自动执行）\n"
+                    f"CREATE INDEX CONCURRENTLY idx_{entry['table']}_{'_'.join(entry['columns'])[:40]} "
+                    f"ON {entry['table']} ({', '.join(entry['columns'])});"
+                ),
+            }
+        )
+
+    scored.sort(
+        key=lambda item: (-item["priority_score"], item["estimated_index_mb"], item["table"], tuple(item["columns"]))
+    )
+
+    used_mb = 0.0
+    selected_count = 0
+    for rank, rec in enumerate(scored[:bounded_top], start=1):
+        rec["rank"] = rank
+        if used_mb + rec["estimated_index_mb"] <= storage_limit_mb:
+            rec["within_storage_limit"] = True
+            used_mb += rec["estimated_index_mb"]
+            selected_count += 1
+        else:
+            rec["within_storage_limit"] = False
+
+    recommendations = scored[:bounded_top]
+    return {
+        "schema_version": PG_STAT_SCHEMA_VERSION,
+        "readonly_only": True,
+        "l3_acceptance": False,
+        "dba_reviewed": False,
+        "max_storage_mb": storage_limit_mb,
+        "summary": {
+            "total_statements": len(rows),
+            "analyzed_selects": analyzed_selects,
+            "rejected_readonly_count": len(rejected_readonly),
+            "skipped_count": len(skipped),
+            "recommendation_count": len(recommendations),
+            "selected_within_storage_count": selected_count,
+            "estimated_selected_mb": round(used_mb, 2),
+            "total_redactions": total_redactions,
+        },
+        "recommendations": recommendations,
+        "rejected_readonly": rejected_readonly,
+        "skipped": skipped,
+        "non_claims": [
+            *NON_CLAIMS,
+            "pg_stat_statements 离线只读分析不连接数据库、不自动执行 DDL，须经隔离沙箱反事实 EXPLAIN 与 DBA 人工复核",
+        ],
+    }

@@ -2728,8 +2728,14 @@ def test_dispatch_runs_in_task_worktree_and_releases_lease(serve, tmp_path: Path
         assert (Path(seen[0]) / ".bandi" / "traceparent").is_file()
         context_text = context_file.read_text(encoding="utf-8")
         assert "任务级 Brief 验证" in context_text and "p-job" in context_text
-        _s, _r, after = fetch(base, "/api/tasks/" + bound["task"]["id"])
-        assert after["status"] == "done" and after["job_id"] == job_id, after
+        after = {}
+        task_deadline = time.monotonic() + 5.0
+        while time.monotonic() < task_deadline:
+            _s, _r, after = fetch(base, "/api/tasks/" + bound["task"]["id"])
+            if after.get("status") == "done" and after.get("job_id") == job_id:
+                break
+            time.sleep(0.05)
+        assert after.get("status") == "done" and after.get("job_id") == job_id, after
         queue = {}
         queue_deadline = time.monotonic() + 15.0
         while time.monotonic() < queue_deadline:

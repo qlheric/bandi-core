@@ -147,6 +147,23 @@ python scripts/fde.py --data-dir /app/var patrol-portfolio --json
 
 ---
 
+## 6.7 运行稳态、本地受控只读工具循环、深度加速器与多渠道脱敏告警（v1.6.0 – v1.7.0）
+
+- **有界线程池与优雅排空关停（v1.6.0）**：
+  - Console（18086）与 Portal-only（18087）均运行于 `v2/console/http_runtime.py` 有界工作线程池（默认 `BANDI_HTTP_MAX_WORKERS=32`、请求超时 `BANDI_HTTP_REQUEST_TIMEOUT_S=30`）；
+  - 收到 `SIGTERM` 或触发优雅排空时，`/readyz` 与 `/portal/readyz` 立即返回 `503 draining` 供 K8s/网关摘流，同时等待在途请求完成（最长 `BANDI_HTTP_DRAIN_TIMEOUT_S=10` 秒），`/metrics` 暴露脱敏低基数 `bandi_http_draining`、`bandi_http_inflight_requests` 与 `bandi_http_max_workers`；
+  - 离线契约与规模验证：`python scripts/check_fde_schema_sync.py`（三方 Schema 零漂移）与 `python scripts/stress_v16_concurrency_recovery.py`（100 项目规模 + 跨线程并发锁序 + R4 中断恢复演练）。
+- **私有化本地模型受控只读工具循环（v1.7.0）**：
+  - 在 `v2/fde/local_executor.py` + `v2/fde/local_readonly_tools.py` 中支持 OpenAI-compatible 多轮 `tool_calls`，仅开放囚禁于隔离工作区内的 4 个纯只读工具（`list_files` / `read_file` / `search_text` / `check_json_file`），硬拒路径逃逸、`.env`/密钥文件与任何写/shell 工具调用，内置步数/字节/token/总超时熔断器并生成带 `output_sha256` 的结构化回执；
+  - 默认关闭（保持单轮兼容）；可通过 `BANDI_LOCAL_LLM_READONLY_TOOLS=1` 开启或通过 `python scripts/fde.py --json local-tool-run --workspace <dir> --prompt <text>` 显式执行。
+- **深度双只读加速器导入（v1.7.0，始终 `readonly_only=true`, `l3_acceptance=false`, `dba_reviewed=false`）**：
+  - 脱敏 `pg_stat_statements` CSV/JSON 写放大与存储上限排序：`python scripts/fde.py --json index-stat-analyze --input pg_stat.csv --schema tables.json --max-storage-mb 512`（自动脱敏字面量/邮箱/IP，拒写/DDL）；
+  - Nginx/Envoy/KV/JSONL 访问日志流自动去 PII 排障：`python scripts/fde.py --json sla-triage --baseline-log base.log --current-log curr.log`（自动剥离 IP/邮箱/query 令牌并泛化路径数字/UUID）。
+- **多渠道企业群脱敏通知（v1.7.0）**：
+  - `v2/portal/notifier.py` 原生并行支持飞书（`PORTAL_FEISHU_WEBHOOK_URL`）、企业微信（`PORTAL_WECOM_WEBHOOK_URL`）、钉钉（`PORTAL_DINGTALK_WEBHOOK_URL`）与通用脱敏 JSON Webhook（`PORTAL_GENERIC_WEBHOOK_URL`），公网默认强制 `https://`，永久拦截 `169.254.0.0/16` 元数据 IP 与内嵌凭据，严格 fail-open 不阻断主流程。
+
+---
+
 ## 7. 诚实交付边界声明（D-019 / D-007）
 
 - 本系统默认将所有客户项目按 `L3` fail-closed 防护，未显式通过 D-003 四项准入前处于 `draft` 态且禁止派单。

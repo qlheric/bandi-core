@@ -107,6 +107,12 @@
       "scope": "bandi-core/v1.6.0",
       "timestamp": "2026-12-25T01:39:11+08:00",
       "note": "v1.6.0 封版：落地纯标准库有界线程池 HTTP 运行时（v2/console/http_runtime.py，BANDI_HTTP_MAX_WORKERS / REQUEST_TIMEOUT / SIGTERM 优雅排空，排空态 /readyz 与 /portal/readyz 立即 503 draining 且 /metrics 暴露脱敏低基数运行态指标）、抽离 v2/portal/http_support.py 将 http_api.py 从 1,115 行瘦身至 871 行、落地三方 API Schema 契约一致性守卫 scripts/check_fde_schema_sync.py（捕获并补齐 fde-ui/src/types.ts 缺失的 lifecycle_shadow，现 23/23 零漂移）及 100 项目规模/并发锁序/R4 恢复压测 scripts/stress_v16_concurrency_recovery.py（D-031 SQLite 索引 17.97ms vs 文件直读 1,093.69ms 提速 60.8 倍，并发 0 错 0 死锁哈希链完好）；经 115 项回归/新增单测 + 7/7 真 Chrome E2E + fde-ui 构建 + verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + dev_gate GREEN 全绿验证；OpenSpec 活规格已归档同步；l3_acceptance=false、dba_reviewed=false、l3_real_acceptance_count=0 保持诚实口径。"
+    },
+    {
+      "signer": "老大（2026-12-25 拍板按 v1.5–v1.7 打磨产品至最优，终期 v1.7.0 落地受控只读工具循环、深度双只读加速器、多渠道 SSRF 脱敏告警并完成全仓 3,593 单测清零回归）",
+      "scope": "bandi-core/v1.7.0",
+      "timestamp": "2026-12-25T02:13:11+08:00",
+      "note": "v1.7.0 封版：落地私有化本地模型囚禁只读多步工具循环（v2/fde/local_readonly_tools.py + v2/fde/local_executor.py + CLI fde local-tool-run，仅开放 4 只读工作区工具，硬拒路径越界/敏感文件/非白名单写与 shell 工具并内置步数/字节/token/超时熔断与 SHA-256 证据回执）、深度双只读加速器导入（index_advisor.py pg_stat_statements CSV/JSON 脱敏与写放大/存储上限排序 + CLI index-stat-analyze；sla_triage_accelerator.py Nginx/Envoy/KV/JSONL 自动去 PII 与路径泛化日志流排障 + CLI sla-triage --baseline-log/--current-log）、多渠道企业群脱敏通知与 SSRF 防护（v2/portal/notifier.py 原生支持飞书/企微/钉钉/通用 Webhook 与 notify_ops_alert，公网强制 HTTPS 并阻断 169.254 元数据 IP，严格 fail-open），并同步修复全仓回归捕获的 3 处 v1.6.0 边界兼容与 2 处历史测试竞态；经全仓 3,593 单测（0 failed, 4 skipped）+ 7/7 真 Chrome E2E + 15/15 内部自举 + 100 项目并发/R4 压测（D-031 索引提速 70.8x）+ 隔离 PG16 Docker 反事实冒烟（-81.87% cost）+ 双前端构建 + verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + Schema 23/23 0 漂移 + preflight exit 0 + dev_gate GREEN 全绿验证；OpenSpec 活规格已自动归档同步；zero_external_customer_data=true、l3_acceptance=false、dba_reviewed=false、l3_real_acceptance_count=0 保持诚实口径。"
     }
   ]
 }

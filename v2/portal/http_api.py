@@ -835,11 +835,13 @@ def _route_upload(handler: Any, data_dir: Path, session: Session, body: Mapping[
 
 def serve_static(handler: Any, path: str) -> None:
     """`/portal/` 静态资源服务与 `/portal/healthz`、`/portal/readyz` 探针（支持 monkeypatch PORTAL_DIST）。"""
+    app = getattr(handler, "app", None)
+    data_dir = Path(app.data_dir) if app is not None and getattr(app, "data_dir", None) is not None else None
     portal_http_support.serve_portal_static(
         handler,
         path,
         portal_dist=Path(PORTAL_DIST),
-        data_dir=_data_dir(handler),
+        data_dir=data_dir,
     )
 
 

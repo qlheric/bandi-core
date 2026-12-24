@@ -2354,6 +2354,59 @@
         "test_three_way_schema_sync_guard_passes_and_catches_drift",
         "test_100_engagement_scale_concurrency_lock_order_and_r4_stress"
       ]
+    },
+    {
+      "id": "R-FDE-V17-LOCAL-TOOLS-ACCELERATORS-ALERTS",
+      "text": "v1.7.0 私有化本地模型受控只读多步工具循环（囚禁工作区 + 密钥/越界/写工具硬拒 + 步数与 token 熔断）、pg_stat_statements 写放大/存储上限只读排序、Nginx/Envoy/JSONL 去 PII 访问日志排障与多渠道（飞书/企微/钉钉/通用）SSRF 防护脱敏通知",
+      "refs": [
+        {
+          "file": "v2/fde/local_readonly_tools.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/local_executor.py",
+          "line": 360
+        },
+        {
+          "file": "v2/fde/index_advisor.py",
+          "line": 700
+        },
+        {
+          "file": "v2/fde/sla_triage_accelerator.py",
+          "line": 230
+        },
+        {
+          "file": "v2/portal/notifier.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde_cli/ops_cmds.py",
+          "line": 115
+        },
+        {
+          "file": "deploy/.env.example",
+          "line": 30
+        },
+        {
+          "file": "docs/fde-privatization-operations-handbook.md",
+          "line": 150
+        },
+        {
+          "file": "docs/showcase/index.html",
+          "line": 1460
+        },
+        {
+          "file": "docs/release-v1.7.0.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_v17_local_readonly_tool_loop_multiturn_and_evidence",
+        "test_v17_local_readonly_tools_block_escape_secrets_write_and_step_limit",
+        "test_v17_index_advisor_pg_stat_statements_ranking_redaction_and_cli",
+        "test_v17_sla_triage_access_log_streams_redaction_and_cli",
+        "test_v17_multichannel_notifier_payloads_ssrf_and_fail_open"
+      ]
     }
   ]
 }

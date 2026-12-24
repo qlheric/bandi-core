@@ -10,6 +10,7 @@ from typing import Any
 
 from v2.fde import airgap_ops as fde_airgap
 from v2.fde import data_lifecycle as fde_lifecycle_ops
+from v2.fde import index_advisor as fde_index_advisor
 from v2.fde import local_executor as fde_local_exec
 from v2.fde import preflight as fde_preflight
 from v2.fde import shadow_dogfood as fde_dogfood
@@ -109,14 +110,29 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_lp = sub.add_parser("local-probe", parents=[common], help="只读探测私有化本地 OpenAI-compatible 推理端点（GET /v1/models）")
     p_lp.add_argument("--profile", default="worker:local-qwen-airgap")
 
+    p_ltr = sub.add_parser("local-tool-run", parents=[common], help="在囚禁只读工作区内运行本地模型多步只读工具循环（v1.7.0）")
+    p_ltr.add_argument("--workspace", required=True, help="只读工作区目录路径")
+    p_ltr.add_argument("--prompt", required=True, help="分析或排查提示词")
+    p_ltr.add_argument("--profile", default="worker:local-qwen-airgap")
+    p_ltr.add_argument("--max-steps", type=int, default=6)
+
+    p_isa = sub.add_parser("index-stat-analyze", parents=[common], help="离线只读分析脱敏 pg_stat_statements CSV/JSON（写放大与存储上限排序，v1.7.0）")
+    p_isa.add_argument("--input", required=True, help="脱敏 pg_stat_statements CSV 或 JSON 文件路径")
+    p_isa.add_argument("--schema", default="", help="可选：表结构与已有索引 JSON 文件路径")
+    p_isa.add_argument("--max-storage-mb", type=float, default=512.0)
+    p_isa.add_argument("--top", type=int, default=10)
+
     p_pre = sub.add_parser("preflight", parents=[common], help="执行全仓/私有化一键上线预检（存在 fail 项返回退出码 2）")
     p_pre.add_argument("--engagement", default="", help="可选：叠加检查指定 Engagement 的发布与事件链就绪度")
     p_pre.add_argument("--strict-privatization", action="store_true", default=False, help="严格私有化模式（要求非本地令牌文件且 SSO 配齐）")
     p_pre.add_argument("--probe-local-llm", action="store_true", default=False, help="附加只读探测本地隔离模型端点（GET /v1/models）")
     p_pre.add_argument("--scope", action="append", default=None, help="可选过滤 Engagement 白名单")
 
-    p_sla = sub.add_parser("sla-triage", parents=[common], help="执行只读日志与 SLA 漂移诊断分析（第二只读加速器模板）")
-    p_sla.add_argument("--input", required=True, help="含 baseline_samples 与 current_samples 的脱敏 JSON 文件")
+    p_sla = sub.add_parser("sla-triage", parents=[common], help="执行只读日志与 SLA 漂移诊断分析（支持 JSON 采样或 Nginx/Envoy/JSONL 日志流）")
+    p_sla.add_argument("--input", default="", help="含 baseline_samples 与 current_samples 的脱敏 JSON 文件")
+    p_sla.add_argument("--baseline-log", default="", help="可选：基线窗口 Nginx/Envoy/KV/JSONL 访问日志文件（自动去 PII）")
+    p_sla.add_argument("--current-log", default="", help="可选：当前窗口 Nginx/Envoy/KV/JSONL 访问日志文件（自动去 PII）")
+    p_sla.add_argument("--service", default="gateway", help="日志流未显式声明服务名时的缺省服务名")
     p_sla.add_argument("--slo-ms", type=float, default=1000.0)
     p_sla.add_argument("--drift-ratio", type=float, default=1.50)
     p_sla.add_argument("--error-threshold", type=float, default=0.02)
@@ -313,6 +329,41 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
         )
         return 0 if probe["reachable"] else 2
 
+    if cmd == "local-tool-run":
+        res = fde_local_exec.run_local_readonly_tool_loop(
+            args.prompt,
+            workspace=Path(args.workspace),
+            executor_or_profile=args.profile,
+            max_steps=args.max_steps,
+        )
+        emit(
+            {"local_tool_run": res},
+            as_json,
+            f"本地只读工具循环完成（{res['executor']}）：steps={res['steps_used']} tool_calls={res['tool_calls_count']} sha={res['output_sha256'][:12]}",
+        )
+        return 0
+
+    if cmd == "index-stat-analyze":
+        raw_text = Path(args.input).read_text(encoding="utf-8")
+        tables_schema = None
+        if args.schema:
+            parsed_schema = json.loads(Path(args.schema).read_text(encoding="utf-8"))
+            if isinstance(parsed_schema, dict):
+                tables_schema = parsed_schema.get("tables") if isinstance(parsed_schema.get("tables"), dict) else parsed_schema
+        res = fde_index_advisor.analyze_pg_stat_statements(
+            raw_text,
+            tables_schema=tables_schema,
+            max_storage_mb=args.max_storage_mb,
+            top_n=args.top,
+        )
+        s = res["summary"]
+        emit(
+            {"index_stat_analysis": res},
+            as_json,
+            f"只读 pg_stat_statements 分析完成：selects={s['analyzed_selects']} recs={s['recommendation_count']} within_limit={s['selected_within_storage_count']} est_mb={s['estimated_selected_mb']} (l3_acceptance=False)",
+        )
+        return 0
+
     if cmd == "preflight":
         report = fde_preflight.run_preflight(
             REPO_ROOT,
@@ -331,16 +382,30 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
         return 0 if report["ready"] else 2
 
     if cmd == "sla-triage":
-        raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise fde_sla_triage.SlaTriageError("invalid", "输入 JSON 必须是对象")
-        res = fde_sla_triage.analyze_sla_logs(
-            baseline_samples=raw.get("baseline_samples") or [],
-            current_samples=raw.get("current_samples") or [],
-            latency_slo_ms=args.slo_ms,
-            p95_drift_ratio=args.drift_ratio,
-            error_rate_threshold=args.error_threshold,
-        )
+        if args.current_log:
+            base_text = Path(args.baseline_log).read_text(encoding="utf-8") if args.baseline_log else ""
+            curr_text = Path(args.current_log).read_text(encoding="utf-8")
+            res = fde_sla_triage.analyze_sla_log_streams(
+                baseline_log_text=base_text,
+                current_log_text=curr_text,
+                default_service=args.service,
+                latency_slo_ms=args.slo_ms,
+                p95_drift_ratio=args.drift_ratio,
+                error_rate_threshold=args.error_threshold,
+            )
+        elif args.input:
+            raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise fde_sla_triage.SlaTriageError("invalid", "输入 JSON 必须是对象")
+            res = fde_sla_triage.analyze_sla_logs(
+                baseline_samples=raw.get("baseline_samples") or [],
+                current_samples=raw.get("current_samples") or [],
+                latency_slo_ms=args.slo_ms,
+                p95_drift_ratio=args.drift_ratio,
+                error_rate_threshold=args.error_threshold,
+            )
+        else:
+            raise fde_sla_triage.SlaTriageError("invalid", "必须提供 --input 或 --current-log")
         emit(
             {"sla_triage": res},
             as_json,

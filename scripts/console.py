@@ -247,8 +247,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        httpd.begin_drain()
-        httpd.wait_for_drain()
+        if hasattr(httpd, "begin_drain"):
+            httpd.begin_drain()
+        if hasattr(httpd, "wait_for_drain"):
+            httpd.wait_for_drain()
         print("\n门户监听停了。" if portal_only else "\n控制台停了。")
     finally:
         httpd.server_close()

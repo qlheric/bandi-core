@@ -15,8 +15,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import math
 from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 
 from . import template_catalog
@@ -211,6 +213,263 @@ def analyze_sla_logs(
     }
 
 
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_UUID_SEG_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+_HEX_SEG_RE = re.compile(r"(?<=/)[0-9a-fA-F]{16,}(?=/|$)")
+_NUM_SEG_RE = re.compile(r"(?<=/)\d+(?=/|$)")
+_BEARER_RE = re.compile(r"(?i)\b(?:bearer|token|secret|apikey|api_key)\s*[=:]\s*\S+")
+_ACCESS_LOG_REQ_RE = re.compile(
+    r'"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?P<path>\S+)\s+HTTP/[0-9.]+"\s+(?P<status>\d{3})\b'
+)
+_KV_PAIR_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)=([^\s\"']+|\"[^\"]*\"|'[^']*')")
+
+
+def _sanitize_endpoint(raw_path: str) -> tuple[str, int]:
+    """剥离 query/fragment 与 PII（邮箱/IP），并将数字 ID 与 UUID 泛化为占位符。"""
+    hits = 0
+    text = str(raw_path or "/unknown").strip()
+    if "?" in text:
+        text = text.split("?", 1)[0]
+        hits += 1
+    if "#" in text:
+        text = text.split("#", 1)[0]
+        hits += 1
+    text, n1 = _EMAIL_RE.subn(":email", text)
+    text, n2 = _IPV4_RE.subn(":ip", text)
+    text, n3 = _UUID_SEG_RE.subn(":uuid", text)
+    text, n4 = _HEX_SEG_RE.subn(":hex", text)
+    text, n5 = _NUM_SEG_RE.subn(":id", text)
+    hits += n1 + n2 + n3 + n4 + n5
+    if not text:
+        text = "/unknown"
+    return text[:120], hits
+
+
+def _sanitize_label(raw: str, *, default: str, limit: int) -> tuple[str, int]:
+    text = str(raw or "").strip()
+    if not text:
+        return default, 0
+    hits = 0
+    text, n1 = _EMAIL_RE.subn("<redacted>", text)
+    text, n2 = _IPV4_RE.subn("<redacted>", text)
+    text, n3 = _BEARER_RE.subn("<redacted>", text)
+    hits += n1 + n2 + n3
+    text = text.strip()[:limit]
+    return (text or default), hits
+
+
+def _extract_latency_ms(mapping: Mapping[str, Any]) -> float | None:
+    for key in ("latency_ms", "duration_ms", "request_time_ms", "elapsed_ms"):
+        if key in mapping and mapping[key] not in (None, ""):
+            try:
+                val = float(mapping[key])
+                if math.isfinite(val) and val >= 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    for key in ("rt", "request_time", "request_time_s", "upstream_response_time", "duration_s"):
+        if key in mapping and mapping[key] not in (None, ""):
+            try:
+                val = float(mapping[key]) * 1000.0
+                if math.isfinite(val) and val >= 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def parse_desensitized_access_logs(
+    text: str,
+    *,
+    default_service: str = "gateway",
+) -> dict[str, Any]:
+    """将 Nginx/Envoy/KV/JSONL 原始访问日志流解析为去 PII 的脱敏采样记录列表（纯只读）。"""
+    samples: list[dict[str, Any]] = []
+    parsed_lines = 0
+    skipped_lines = 0
+    redacted_pii_hits = 0
+    formats_detected: set[str] = set()
+
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # 统计并隔离原行中的 IP / 邮箱 / 令牌（绝不原样带出）
+        line_pii_hits = (
+            len(_EMAIL_RE.findall(line))
+            + len(_IPV4_RE.findall(line))
+            + len(_BEARER_RE.findall(line))
+        )
+
+        # 1) JSONL 日志
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                skipped_lines += 1
+                continue
+            if not isinstance(obj, Mapping):
+                skipped_lines += 1
+                continue
+            latency_ms = _extract_latency_ms(obj)
+            if latency_ms is None:
+                skipped_lines += 1
+                continue
+            try:
+                status_code = int(obj.get("status_code", obj.get("status", 200)))
+            except (TypeError, ValueError):
+                skipped_lines += 1
+                continue
+            svc, s_hits = _sanitize_label(
+                str(obj.get("service") or obj.get("app") or obj.get("upstream") or default_service),
+                default=default_service,
+                limit=80,
+            )
+            ep, e_hits = _sanitize_endpoint(
+                str(obj.get("endpoint") or obj.get("path") or obj.get("uri") or "/unknown")
+            )
+            err_code, err_hits = _sanitize_label(
+                str(obj.get("error_code") or obj.get("err_code") or ""),
+                default="",
+                limit=80,
+            )
+            samples.append(
+                {
+                    "service": svc,
+                    "endpoint": ep,
+                    "latency_ms": round(latency_ms, 2),
+                    "status_code": status_code,
+                    "error_code": err_code,
+                }
+            )
+            parsed_lines += 1
+            redacted_pii_hits += max(line_pii_hits, s_hits + e_hits + err_hits)
+            formats_detected.add("jsonl")
+            continue
+
+        # 收集所有 key=value 字段（Nginx/Envoy 扩展字段与纯 KV 日志共用）
+        kv: dict[str, str] = {}
+        for k, v in _KV_PAIR_RE.findall(line):
+            kv[k.lower()] = v.strip("\"'")
+
+        # 2) Nginx / Envoy combined 访问日志
+        m_req = _ACCESS_LOG_REQ_RE.search(line)
+        if m_req:
+            latency_ms = _extract_latency_ms(kv)
+            if latency_ms is None:
+                latency_ms = 0.0
+            status_code = int(m_req.group("status"))
+            svc, s_hits = _sanitize_label(
+                kv.get("service") or kv.get("svc") or kv.get("upstream") or default_service,
+                default=default_service,
+                limit=80,
+            )
+            ep, e_hits = _sanitize_endpoint(m_req.group("path"))
+            err_code, err_hits = _sanitize_label(
+                kv.get("error_code") or kv.get("err_code") or kv.get("err") or "",
+                default="",
+                limit=80,
+            )
+            samples.append(
+                {
+                    "service": svc,
+                    "endpoint": ep,
+                    "latency_ms": round(latency_ms, 2),
+                    "status_code": status_code,
+                    "error_code": err_code,
+                }
+            )
+            parsed_lines += 1
+            redacted_pii_hits += max(line_pii_hits, s_hits + e_hits + err_hits)
+            formats_detected.add("access_log")
+            continue
+
+        # 3) 纯 key=value 结构化日志
+        if kv and ("latency_ms" in kv or "duration_ms" in kv or "rt" in kv or "request_time" in kv):
+            latency_ms = _extract_latency_ms(kv)
+            if latency_ms is None:
+                skipped_lines += 1
+                continue
+            try:
+                status_code = int(kv.get("status_code", kv.get("status", "200")))
+            except (TypeError, ValueError):
+                skipped_lines += 1
+                continue
+            svc, s_hits = _sanitize_label(
+                kv.get("service") or kv.get("svc") or kv.get("app") or default_service,
+                default=default_service,
+                limit=80,
+            )
+            ep, e_hits = _sanitize_endpoint(kv.get("endpoint") or kv.get("path") or kv.get("uri") or "/unknown")
+            err_code, err_hits = _sanitize_label(
+                kv.get("error_code") or kv.get("err_code") or kv.get("err") or "",
+                default="",
+                limit=80,
+            )
+            samples.append(
+                {
+                    "service": svc,
+                    "endpoint": ep,
+                    "latency_ms": round(latency_ms, 2),
+                    "status_code": status_code,
+                    "error_code": err_code,
+                }
+            )
+            parsed_lines += 1
+            redacted_pii_hits += max(line_pii_hits, s_hits + e_hits + err_hits)
+            formats_detected.add("kv")
+            continue
+
+        skipped_lines += 1
+
+    return {
+        "samples": samples,
+        "parsed_lines": parsed_lines,
+        "skipped_lines": skipped_lines,
+        "redacted_pii_hits": redacted_pii_hits,
+        "formats_detected": sorted(formats_detected),
+    }
+
+
+def analyze_sla_log_streams(
+    *,
+    baseline_log_text: str,
+    current_log_text: str,
+    default_service: str = "gateway",
+    latency_slo_ms: float = DEFAULT_LATENCY_SLO_MS,
+    p95_drift_ratio: float = DEFAULT_P95_DRIFT_RATIO,
+    error_rate_threshold: float = DEFAULT_ERROR_RATE_THRESHOLD,
+) -> dict[str, Any]:
+    """直接消费 Nginx/Envoy/KV/JSONL 原始日志流，自动去 PII 后执行只读 SLA 漂移诊断。"""
+    base_parsed = parse_desensitized_access_logs(baseline_log_text, default_service=default_service)
+    curr_parsed = parse_desensitized_access_logs(current_log_text, default_service=default_service)
+    if not curr_parsed["samples"]:
+        raise SlaTriageError("invalid", "current_log_text 未解析出任何有效日志采样")
+    report = analyze_sla_logs(
+        baseline_samples=base_parsed["samples"],
+        current_samples=curr_parsed["samples"],
+        latency_slo_ms=latency_slo_ms,
+        p95_drift_ratio=p95_drift_ratio,
+        error_rate_threshold=error_rate_threshold,
+    )
+    report["ingestion"] = {
+        "baseline": {
+            "parsed_lines": base_parsed["parsed_lines"],
+            "skipped_lines": base_parsed["skipped_lines"],
+            "redacted_pii_hits": base_parsed["redacted_pii_hits"],
+            "formats_detected": base_parsed["formats_detected"],
+        },
+        "current": {
+            "parsed_lines": curr_parsed["parsed_lines"],
+            "skipped_lines": curr_parsed["skipped_lines"],
+            "redacted_pii_hits": curr_parsed["redacted_pii_hits"],
+            "formats_detected": curr_parsed["formats_detected"],
+        },
+    }
+    return report
+
+
 def builtin_readonly_templates(*, measured_at: str | None = None) -> list[dict[str, Any]]:
     """返回两份内置只读交付模板草案（严格遵守 D-048/D-049：初始 level='pattern' 且 reuse_evidence=[]）。"""
     ts = measured_at or _now_iso()
@@ -294,6 +553,8 @@ __all__ = [
     "SCHEMA_VERSION",
     "SlaTriageError",
     "analyze_sla_logs",
+    "analyze_sla_log_streams",
+    "parse_desensitized_access_logs",
     "builtin_readonly_templates",
     "seed_builtin_templates",
 ]

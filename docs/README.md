@@ -2,7 +2,8 @@
 
 ## 当前口径（先读）
 
-- [README](../README.md)：项目定位（`v1.6.0` 班底 FDE 交付 OS）、里程碑总览、运行入口与实测口径。
+- [README](../README.md)：项目定位（`v1.7.0` 班底 FDE 交付 OS）、里程碑总览、运行入口与实测口径。
+- [release-v1.7.0.md](release-v1.7.0.md)：`v1.7.0` 本地受控只读多步工具循环、`pg_stat_statements` 写放大/存储上限排序、Nginx/Envoy/JSONL 去 PII 日志排障与多渠道 SSRF 脱敏告警发布说明。
 - [release-v1.6.0.md](release-v1.6.0.md)：`v1.6.0` 有界线程池与 `SIGTERM` 优雅排空、Portal HTTP 瘦身、三方 Schema 守卫与 100 项目并发/R4 压测发布说明。
 - [release-v1.5.0.md](release-v1.5.0.md)：`v1.5.0` 双前端沉稳浅金属质感换代、`NextActionBar` 阶段牵引条、`Ctrl+K` 快捷检索面板与 `fde-portal` 模块化拆解发布说明。
 - [showcase/index.html](showcase/index.html) & [showcase/architecture.html](showcase/architecture.html) & [showcase/demo-playbook.md](showcase/demo-playbook.md)：离线零外链交互展示页、全屏可探索 SVG 架构图谱与 5 分钟零外部客户数据现场演示剧本。

@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import signal
 import socket
@@ -74,7 +74,7 @@ def resolve_drain_timeout(explicit: float | None = None) -> float:
     return max(0.2, min(120.0, val))
 
 
-class BoundedConsoleHTTPServer(HTTPServer):
+class BoundedConsoleHTTPServer(ThreadingHTTPServer):
     """控制台与客户 Portal 统一的有界并发 HTTP 服务器。
 
     与原 `ConsoleHTTPServer` 保持 100% 构造与属性兼容（`app`、`portal_only`、
@@ -219,6 +219,8 @@ def install_graceful_signal_handlers(
 ) -> list[int]:
     """注册 SIGTERM / SIGINT 优雅排空处理器（仅主线程生效，返回已注册信号列表）。"""
     if threading.current_thread() is not threading.main_thread():
+        return []
+    if not hasattr(httpd, "begin_drain") or not hasattr(httpd, "shutdown_gracefully"):
         return []
     registered: list[int] = []
     triggered = threading.Event()

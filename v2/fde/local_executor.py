@@ -18,15 +18,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from . import local_readonly_tools as readonly_tools
 from . import secret_provider
 from .fs_lock import atomic_write_text
 
@@ -40,9 +43,17 @@ LOCAL_LLM_ENDPOINTS_JSON_ENV = "BANDI_LOCAL_LLM_ENDPOINTS_JSON"
 LOCAL_LLM_ALLOWED_HOSTS_ENV = "BANDI_LOCAL_LLM_ALLOWED_HOSTS"
 LOCAL_LLM_ALLOW_PRIVATE_NET_ENV = "BANDI_LOCAL_LLM_ALLOW_PRIVATE_NET"
 LOCAL_LLM_TIMEOUT_ENV = "BANDI_LOCAL_LLM_TIMEOUT_S"
+LOCAL_LLM_READONLY_TOOLS_ENV = "BANDI_LOCAL_LLM_READONLY_TOOLS"
+LOCAL_LLM_MAX_STEPS_ENV = "BANDI_LOCAL_LLM_MAX_STEPS"
+LOCAL_LLM_TOOL_MAX_BYTES_ENV = "BANDI_LOCAL_LLM_TOOL_MAX_BYTES"
+LOCAL_LLM_MAX_TOTAL_TOKENS_ENV = "BANDI_LOCAL_LLM_MAX_TOTAL_TOKENS"
 
 DEFAULT_TIMEOUT_S = 120.0
 DEFAULT_PROBE_TIMEOUT_S = 3.0
+DEFAULT_MAX_TOOL_STEPS = 6
+MAX_TOOL_STEPS_CAP = 12
+DEFAULT_MAX_TOTAL_TOKENS = 64_000
+MAX_CALLS_PER_TURN = 8
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB 硬上限，防大响应打爆内存
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -273,7 +284,15 @@ def _read_bounded_json(resp: Any) -> dict[str, Any]:
     return parsed
 
 
-def _write_isolated_output(cwd: Path | str | None, executor: str, model: str, text: str) -> str:
+def _write_isolated_output(
+    cwd: Path | str | None,
+    executor: str,
+    model: str,
+    text: str,
+    *,
+    tool_trace: list[dict[str, Any]] | None = None,
+    output_sha256: str = "",
+) -> str:
     """在校验不越界的前提下，将本地模型推理结果写入隔离工作区 `.bandi/local-worker-output.md`。"""
     if not cwd:
         return ""
@@ -284,15 +303,305 @@ def _write_isolated_output(cwd: Path | str | None, executor: str, model: str, te
     out_file = (ws / ".bandi" / "local-worker-output.md").resolve()
     if not bandi_dir.is_relative_to(ws) or not out_file.is_relative_to(ws):
         raise LocalExecutorError("invalid_workspace", "隔离工作区 .bandi 目录存在符号链接越界")
-    header = (
-        f"# Local Isolated Worker Output\n\n"
-        f"- executor: {executor}\n"
-        f"- model: {model}\n"
-        f"- isolation: local_only\n\n"
-        f"---\n\n"
-    )
+    header_lines = [
+        "# Local Isolated Worker Output",
+        "",
+        f"- executor: {executor}",
+        f"- model: {model}",
+        "- isolation: local_only",
+    ]
+    if output_sha256:
+        header_lines.append(f"- output_sha256: {output_sha256}")
+    if tool_trace is not None:
+        header_lines.append("- readonly_tools: true")
+        header_lines.append(f"- tool_calls_count: {len(tool_trace)}")
+        if tool_trace:
+            header_lines.append("")
+            header_lines.append("## Readonly Tool Trace")
+            for item in tool_trace:
+                header_lines.append(
+                    f"- step {item['step']}: `{item['tool']}` ok={item['ok']} "
+                    f"err={item['error_code'] or 'none'} bytes={item['bytes_returned']} "
+                    f"args={json.dumps(item['args_summary'], ensure_ascii=False)}"
+                )
+    header_lines.extend(["", "---", "", ""])
+    header = "\n".join(header_lines)
     atomic_write_text(out_file, header + text + ("\n" if not text.endswith("\n") else ""))
     return ".bandi/local-worker-output.md"
+
+
+def _post_chat_completions(
+    cfg: Mapping[str, Any],
+    request_payload: Mapping[str, Any],
+    *,
+    timeout_s: float,
+    opener: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    url = f"{cfg['base_url']}/chat/completions"
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if cfg["api_key"]:
+        headers["Authorization"] = f"Bearer {cfg['api_key']}"
+    body = json.dumps(request_payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST", headers=headers)
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout_s) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            if status != 200:
+                raise LocalExecutorError("http_error", f"本地模型服务返回 HTTP {status}")
+            return _read_bounded_json(resp)
+    except LocalExecutorError:
+        raise
+    except urllib.error.HTTPError as exc:
+        raise LocalExecutorError("http_error", f"本地模型服务拒绝请求：HTTP {exc.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise LocalExecutorError("unreachable", f"无法连接本地隔离模型端点（{cfg['base_url_host']}）") from None
+
+
+def _parse_int_setting(
+    raw: Any,
+    *,
+    default: int,
+    low: int,
+    high: int,
+) -> int:
+    if raw in (None, ""):
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(val, high))
+
+
+def run_local_readonly_tool_loop(
+    prompt: str,
+    *,
+    workspace: Path | str,
+    executor_or_profile: str = "worker:local-qwen-airgap",
+    system_prompt: str = "",
+    max_steps: int | None = None,
+    max_tool_bytes: int | None = None,
+    total_timeout_s: float | None = None,
+    max_total_tokens: int | None = None,
+    fail_on_disallowed_tool: bool = True,
+    env: Mapping[str, str] | None = None,
+    opener: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """在严格囚禁的只读工作区内执行本地模型多步 tool_calls 循环（v1.7.0，绝不写文件或执行命令）。"""
+    clean_prompt = str(prompt or "").strip()
+    if not clean_prompt:
+        raise LocalExecutorError("invalid", "prompt 不能为空")
+    ws = Path(workspace).resolve()
+    if not ws.is_dir():
+        raise LocalExecutorError("invalid_workspace", "workspace 必须是已存在的目录")
+
+    environ = os.environ if env is None else env
+    cfg = resolve_local_endpoint(executor_or_profile, env=environ, opener=opener)
+
+    bounded_steps = _parse_int_setting(
+        max_steps if max_steps is not None else environ.get(LOCAL_LLM_MAX_STEPS_ENV),
+        default=DEFAULT_MAX_TOOL_STEPS,
+        low=1,
+        high=MAX_TOOL_STEPS_CAP,
+    )
+    bounded_tool_bytes = readonly_tools.clamp_tool_max_bytes(
+        max_tool_bytes
+        if max_tool_bytes is not None
+        else _parse_int_setting(
+            environ.get(LOCAL_LLM_TOOL_MAX_BYTES_ENV),
+            default=readonly_tools.DEFAULT_TOOL_MAX_BYTES,
+            low=readonly_tools.MIN_TOOL_MAX_BYTES,
+            high=readonly_tools.MAX_TOOL_MAX_BYTES,
+        )
+    )
+    bounded_tokens = _parse_int_setting(
+        max_total_tokens if max_total_tokens is not None else environ.get(LOCAL_LLM_MAX_TOTAL_TOKENS_ENV),
+        default=DEFAULT_MAX_TOTAL_TOKENS,
+        low=256,
+        high=500_000,
+    )
+    deadline_s = float(total_timeout_s) if total_timeout_s is not None else float(cfg["timeout_s"])
+    if deadline_s <= 0.0:
+        raise LocalExecutorError("invalid_config", "total_timeout_s 必须大于 0")
+
+    sys_msg = (
+        str(system_prompt or "").strip()
+        or "你是班底 FDE 私有化本地只读执行器。仅允许调用提供的只读工作区工具检索证据，"
+        "严禁越界路径、严禁读取密钥/.env、严禁假设写权限，最终输出结构化只读结论。"
+    )
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": sys_msg},
+        {"role": "user", "content": clean_prompt},
+    ]
+    tool_trace: list[dict[str, Any]] = []
+    usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    started = time.monotonic()
+    resolved_model = str(cfg["model"])
+
+    for step in range(1, bounded_steps + 1):
+        elapsed = time.monotonic() - started
+        remaining = deadline_s - elapsed
+        if remaining <= 0.0:
+            raise LocalExecutorError("timeout_exceeded", f"本地只读工具循环超过总时限 {deadline_s:.1f}s")
+
+        payload = _post_chat_completions(
+            cfg,
+            {
+                "model": cfg["model"],
+                "messages": messages,
+                "tools": list(readonly_tools.READONLY_TOOL_SCHEMAS),
+                "tool_choice": "auto",
+                "temperature": 0.0,
+                "stream": False,
+            },
+            timeout_s=min(float(cfg["timeout_s"]), max(0.5, remaining)),
+            opener=opener,
+        )
+        if payload.get("model"):
+            resolved_model = str(payload["model"])
+
+        usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+        p_tok = int(usage.get("prompt_tokens") or 0)
+        c_tok = int(usage.get("completion_tokens") or 0)
+        t_tok = int(usage.get("total_tokens") or (p_tok + c_tok))
+        usage_totals["prompt_tokens"] += p_tok
+        usage_totals["completion_tokens"] += c_tok
+        usage_totals["total_tokens"] += t_tok
+        if usage_totals["total_tokens"] > bounded_tokens:
+            raise LocalExecutorError(
+                "token_limit_exceeded",
+                f"本地只读工具循环累计 token（{usage_totals['total_tokens']}）超出上限 {bounded_tokens}",
+            )
+
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise LocalExecutorError("invalid_response", "本地模型响应缺少 choices[0]")
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise LocalExecutorError("invalid_response", "本地模型响应缺少 choices[0].message")
+
+        raw_calls = message.get("tool_calls")
+        if isinstance(raw_calls, list) and raw_calls:
+            bounded_calls = [c for c in raw_calls[:MAX_CALLS_PER_TURN] if isinstance(c, dict)]
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": str(message.get("content") or ""),
+                    "tool_calls": bounded_calls,
+                }
+            )
+            for idx, call in enumerate(bounded_calls):
+                call_id = str(call.get("id") or f"call_{step}_{idx}")
+                fn_obj = call.get("function") if isinstance(call.get("function"), dict) else {}
+                tool_name = str(fn_obj.get("name") or "").strip()
+                raw_args = fn_obj.get("arguments")
+                parsed_args: dict[str, Any] = {}
+                args_error = ""
+                if isinstance(raw_args, dict):
+                    parsed_args = dict(raw_args)
+                elif isinstance(raw_args, str) and raw_args.strip():
+                    try:
+                        decoded = json.loads(raw_args)
+                        if isinstance(decoded, dict):
+                            parsed_args = decoded
+                        else:
+                            args_error = "invalid_arguments"
+                    except ValueError:
+                        args_error = "invalid_arguments"
+
+                if tool_name not in readonly_tools.ALLOWED_TOOL_NAMES:
+                    tool_trace.append(
+                        {
+                            "step": step,
+                            "tool": tool_name or "<empty>",
+                            "args_summary": {},
+                            "ok": False,
+                            "error_code": "tool_not_allowed",
+                            "bytes_returned": 0,
+                        }
+                    )
+                    if fail_on_disallowed_tool:
+                        raise LocalExecutorError(
+                            "tool_not_allowed",
+                            f"D-007 只读工具红线：拒绝调用非白名单工具 {tool_name!r}",
+                        )
+                    tool_result: dict[str, Any] = {
+                        "ok": False,
+                        "error_code": "tool_not_allowed",
+                    }
+                elif args_error:
+                    tool_result = {"ok": False, "error_code": args_error}
+                else:
+                    tool_result = readonly_tools.execute_readonly_tool(
+                        ws,
+                        tool_name,
+                        parsed_args,
+                        max_bytes=bounded_tool_bytes,
+                    )
+
+                serialized = json.dumps(tool_result, ensure_ascii=False)
+                if tool_name in readonly_tools.ALLOWED_TOOL_NAMES:
+                    tool_trace.append(
+                        {
+                            "step": step,
+                            "tool": tool_name,
+                            "args_summary": readonly_tools.summarize_tool_args(tool_name, parsed_args),
+                            "ok": bool(tool_result.get("ok", False)),
+                            "error_code": str(tool_result.get("error_code") or ""),
+                            "bytes_returned": len(serialized.encode("utf-8")),
+                        }
+                    )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": tool_name or "blocked",
+                        "content": serialized,
+                    }
+                )
+            continue
+
+        content = message.get("content")
+        if not isinstance(content, str):
+            raise LocalExecutorError("invalid_response", "本地模型最终响应缺少 choices[0].message.content")
+        output_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        artifacts: list[str] = []
+        rel_out = _write_isolated_output(
+            ws,
+            cfg["executor"],
+            resolved_model,
+            content,
+            tool_trace=tool_trace,
+            output_sha256=output_sha256,
+        )
+        if rel_out:
+            artifacts.append(rel_out)
+        return {
+            "success": True,
+            "reason_kind": "completed",
+            "executor": cfg["executor"],
+            "model": resolved_model,
+            "base_url_host": cfg["base_url_host"],
+            "local_isolated": True,
+            "readonly_only": True,
+            "steps_used": step,
+            "max_steps": bounded_steps,
+            "tool_calls_count": len(tool_trace),
+            "tool_trace": tool_trace,
+            "output_sha256": output_sha256,
+            "text": content,
+            "artifacts": artifacts,
+            "usage": usage_totals,
+        }
+
+    raise LocalExecutorError(
+        "step_limit_exceeded",
+        f"本地只读工具循环已达到 {bounded_steps} 步上限仍未产出最终结论（已熔断）",
+    )
 
 
 def run_local_chat_completion(
@@ -385,6 +694,8 @@ def make_local_worker(
     executor_or_profile: str,
     *,
     cwd: Path | str | None = None,
+    enable_readonly_tools: bool | None = None,
+    max_steps: int | None = None,
     env: Mapping[str, str] | None = None,
     opener: Callable[..., Any] | None = None,
 ) -> Callable[[str], dict[str, Any]]:
@@ -394,12 +705,27 @@ def make_local_worker(
     full_exec = f"worker:{profile}"
 
     def _worker(prompt: str) -> dict[str, Any]:
+        environ = os.environ if env is None else env
+        use_tools = (
+            bool(enable_readonly_tools)
+            if enable_readonly_tools is not None
+            else _is_truthy(str(environ.get(LOCAL_LLM_READONLY_TOOLS_ENV, "")))
+        )
         try:
+            if use_tools and cwd:
+                return run_local_readonly_tool_loop(
+                    prompt,
+                    workspace=cwd,
+                    executor_or_profile=full_exec,
+                    max_steps=max_steps,
+                    env=environ,
+                    opener=opener,
+                )
             return run_local_chat_completion(
                 prompt,
                 executor_or_profile=full_exec,
                 cwd=cwd,
-                env=env,
+                env=environ,
                 opener=opener,
             )
         except LocalExecutorError as exc:
@@ -510,10 +836,15 @@ __all__ = [
     "LOCAL_LLM_ALLOWED_HOSTS_ENV",
     "LOCAL_LLM_ALLOW_PRIVATE_NET_ENV",
     "LOCAL_LLM_TIMEOUT_ENV",
+    "LOCAL_LLM_READONLY_TOOLS_ENV",
+    "LOCAL_LLM_MAX_STEPS_ENV",
+    "LOCAL_LLM_TOOL_MAX_BYTES_ENV",
+    "LOCAL_LLM_MAX_TOTAL_TOKENS_ENV",
     "LocalExecutorError",
     "validate_local_base_url",
     "resolve_local_endpoint",
     "run_local_chat_completion",
+    "run_local_readonly_tool_loop",
     "make_local_worker",
     "probe_local_endpoint",
 ]
