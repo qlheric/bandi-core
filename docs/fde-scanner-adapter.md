@@ -231,4 +231,29 @@ $env:PORTAL_SCANNER_TIMEOUT_SECONDS = '60'
 - 未新增第三方依赖（纯标准库）；未联网；未下载/安装软件；
 - 未改 `settings.json`；未 commit / push；未读改 review-receipts；
 - 后续可选：真实 `clamscan` 加载官方库约 13s，生产若启用需评估上传时延并把 `PORTAL_SCANNER_TIMEOUT_SECONDS`
-  设到足够大（<=120）或改用常驻扫描服务（另立单）。
+  设到足够大（<=120）或改用常驻扫描服务（已于 **v1.3.0** 落地，见下节 §10）。
+
+## 10. v1.3.0 守护进程扫描加速（`clamdscan --fdpass` & TCP `clamd` `zINSTREAM`）
+
+为消除 `clamscan` 每次上传约 13s 的病毒库冷启动时延，v1.3.0 新增两条零第三方依赖、完全 fail-closed 的守护进程加速通道：
+
+### 10.1 `clamdscan --fdpass` 模式（`v2/portal/scanner.py`）
+
+- 环境变量 `PORTAL_SCANNER_MODE`：可选 `clamscan`（默认）或 `clamdscan`；当未显式指定 `PORTAL_SCANNER_MODE` 且 `PORTAL_SCANNER_EXECUTABLE` 文件名以 `clamdscan` / `clamdscan.exe` 结尾时自动切入 `clamdscan` 模式；非法模式值抛出 `ScannerError("invalid_config")`。
+- 命令构造：`build_clamav_command` 在 `clamdscan` 模式下固定附加 `--fdpass --no-summary --infected -- <path>`，透传文件描述符给常驻 `clamd`，兼容非 root / 只读容器挂载，且保持 `shell=False` 与原有输出/超时上限。
+- `safe_config_status()` 维持既有 6 字段固定契约与零网络静态卫生边界。
+
+### 10.2 纯标准库 TCP `clamd` `zINSTREAM` 直连（`v2/portal/clamd_scanner.py`）
+
+- 单独置于 `v2/portal/clamd_scanner.py`（隔离 `socket`/`struct`/`ipaddress` 网络导入，确保 `v2/portal/scanner.py` 维持纯子进程零网络静态约束）。
+- 环境变量：
+  - `PORTAL_SCANNER_CLAMD_ADDR`：`host:port` 或 `[ipv6]:port`（如 `127.0.0.1:3310` 或内网 `clamd:3310`）；
+  - `PORTAL_SCANNER_CLAMD_ALLOW_PRIVATE_NET`：默认 `0`（仅允许 `127.0.0.1` / `::1` / `localhost`）；置 `1` 时仅额外放行 RFC1918 私网 IP 及受控内网服务名（`clamd`、`bandi-clamd`、`*.svc`、`*.svc.cluster.local`、`*.internal`）；
+  - `PORTAL_SCANNER_CLAMD_TIMEOUT_SECONDS`：默认 `15`（范围 `(0, 120]`）。
+- **硬安全边界**：永久拦截公网 IP、任意未授权公网域名、`169.254.0.0/16` 云元数据段、IPv4-mapped IPv6 元数据地址与 `0.0.0.0`；响应超 4KB、连接断开、超时、`ERROR` 响应或非法协议一律 `ScannerError`（fail-closed，不回显服务端错误原文与文件内容）。
+- **Portal 接线优先级（`v2/portal/http_api.py:_scanner`）**：
+  1. `handler.app.portal_upload_scanner`；
+  2. `http_api.UPLOAD_SCANNER`；
+  3. `ScannerConfig.from_env()`（`clamscan` / `clamdscan --fdpass`）；
+  4. `clamd_scanner.resolve_clamd_scanner_from_env()`（`PORTAL_SCANNER_CLAMD_ADDR` TCP `zINSTREAM`）；
+  5. 全部未配或非法 → `None`（fail-closed `scanner_unavailable`）。

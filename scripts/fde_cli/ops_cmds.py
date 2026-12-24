@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
+import tempfile
 from typing import Any
 
 from v2.fde import airgap_ops as fde_airgap
 from v2.fde import data_lifecycle as fde_lifecycle_ops
 from v2.fde import local_executor as fde_local_exec
 from v2.fde import preflight as fde_preflight
+from v2.fde import shadow_dogfood as fde_dogfood
+from v2.fde import sla_triage_accelerator as fde_sla_triage
 from v2.fde import team_auth as fde_team_auth
 from v2.fde import template_extract as fde_tpl_extract
 from v2.fde import template_lifecycle as fde_tpl_life
@@ -110,6 +114,17 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_pre.add_argument("--strict-privatization", action="store_true", default=False, help="严格私有化模式（要求非本地令牌文件且 SSO 配齐）")
     p_pre.add_argument("--probe-local-llm", action="store_true", default=False, help="附加只读探测本地隔离模型端点（GET /v1/models）")
     p_pre.add_argument("--scope", action="append", default=None, help="可选过滤 Engagement 白名单")
+
+    p_sla = sub.add_parser("sla-triage", parents=[common], help="执行只读日志与 SLA 漂移诊断分析（第二只读加速器模板）")
+    p_sla.add_argument("--input", required=True, help="含 baseline_samples 与 current_samples 的脱敏 JSON 文件")
+    p_sla.add_argument("--slo-ms", type=float, default=1000.0)
+    p_sla.add_argument("--drift-ratio", type=float, default=1.50)
+    p_sla.add_argument("--error-threshold", type=float, default=0.02)
+
+    sub.add_parser("template-seed-builtins", parents=[common], help="将内置双只读 pattern 模板草案幂等写入模板目录（D-048/D-049）")
+
+    p_dog = sub.add_parser("dogfood-run", parents=[common], help="执行零外部客户数据的内部 Shadow Dogfooding 15 步全链路自举演练")
+    p_dog.add_argument("--sandbox", default="", help="可选：保留产物的空沙箱目录路径（缺省使用临时目录并自动清理）")
 
 
 def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | None:
@@ -310,5 +325,45 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             f"交付预检完成：ready={report['ready']}（pass={s['pass']} / warn={s['warn']} / fail={s['fail']}，contract={report['contract_version']}）",
         )
         return 0 if report["ready"] else 2
+
+    if cmd == "sla-triage":
+        raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise fde_sla_triage.SlaTriageError("invalid", "输入 JSON 必须是对象")
+        res = fde_sla_triage.analyze_sla_logs(
+            baseline_samples=raw.get("baseline_samples") or [],
+            current_samples=raw.get("current_samples") or [],
+            latency_slo_ms=args.slo_ms,
+            p95_drift_ratio=args.drift_ratio,
+            error_rate_threshold=args.error_threshold,
+        )
+        emit(
+            {"sla_triage": res},
+            as_json,
+            f"只读 SLA 诊断完成：severity={res['severity']} p95={res['current']['p95_ms']}ms error_rate={res['current']['error_rate']} clusters={len(res['failure_clusters'])}",
+        )
+        return 0
+
+    if cmd == "template-seed-builtins":
+        res = fde_sla_triage.seed_builtin_templates(data_dir)
+        emit(
+            {"seeded": res},
+            as_json,
+            f"已写入内置只读 pattern 模板草案 {res['seeded_count']} 份（均保留 level=pattern，不伪造客户复用）",
+        )
+        return 0
+
+    if cmd == "dogfood-run":
+        if args.sandbox:
+            rep = fde_dogfood.run_internal_shadow_dogfood(REPO_ROOT, Path(args.sandbox))
+        else:
+            with tempfile.TemporaryDirectory(prefix="bandi-fde-dogfood-") as td:
+                rep = fde_dogfood.run_internal_shadow_dogfood(REPO_ROOT, Path(td) / "run")
+        emit(
+            {"dogfood": rep},
+            as_json,
+            f"内部 Shadow Dogfooding 完成：passed={rep['passed']}（{rep['steps_passed']}/{rep['steps_total']}，zero_external_customer_data=True，l3_acceptance=False）",
+        )
+        return 0 if rep["passed"] else 2
 
     return None

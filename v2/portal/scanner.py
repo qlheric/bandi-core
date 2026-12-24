@@ -59,6 +59,9 @@ MIN_OUTPUT_BYTES = 256
 MAX_OUTPUT_BYTES = 65536
 #: ClamAV 命令行固定参数（`--` 之后必须紧跟单个文件路径）
 CLAMAV_BASE_ARGS: tuple[str, ...] = ("--no-summary", "--infected", "--")
+#: v1.3.0：clamdscan 守护进程模式参数（附加 --fdpass 跨容器/只读挂载透传文件描述符，零冷启动）
+CLAMDSCAN_BASE_ARGS: tuple[str, ...] = ("--fdpass", "--no-summary", "--infected", "--")
+SCANNER_MODES: tuple[str, ...] = ("clamscan", "clamdscan")
 
 _READ_CHUNK_BYTES = 4096
 _POLL_SLICE_SECONDS = 0.05
@@ -169,14 +172,26 @@ def _parse_max_output(raw: str) -> int:
     return value
 
 
+def _parse_mode(raw: str, executable: str) -> str:
+    """PORTAL_SCANNER_MODE：缺省按可执行名推断（仅 clamdscan/clamdscan.exe 自动用 clamdscan，其余 clamscan）。"""
+    text = raw.strip().lower()
+    if text == "":
+        base = Path(executable).name.lower()
+        return "clamdscan" if base in ("clamdscan", "clamdscan.exe") else "clamscan"
+    if text not in SCANNER_MODES:
+        raise ScannerError("invalid_config", "PORTAL_SCANNER_MODE 必须是 clamscan 或 clamdscan")
+    return text
+
+
 @dataclass(frozen=True)
 class ScannerConfig:
-    """扫描器配置（frozen）：可执行文件 + 参数前缀 + 超时 + 输出上限。"""
+    """扫描器配置（frozen）：可执行文件 + 参数前缀 + 超时 + 输出上限 + 模式。"""
 
     executable: str
     args_prefix: tuple[str, ...] = ()
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
+    mode: str = "clamscan"
 
     def is_configured(self) -> bool:
         """配置是否完整合法（只做格式校验，不检查可执行文件是否存在）。"""
@@ -208,6 +223,8 @@ class ScannerConfig:
         limit = self.max_output_bytes
         if isinstance(limit, bool) or not isinstance(limit, int):
             return False
+        if not isinstance(self.mode, str) or self.mode not in SCANNER_MODES:
+            return False
         return MIN_OUTPUT_BYTES <= limit <= MAX_OUTPUT_BYTES
 
     @classmethod
@@ -218,11 +235,13 @@ class ScannerConfig:
         args_prefix = _parse_args_prefix(_env_str(source, "PORTAL_SCANNER_ARGS_JSON"))
         timeout_seconds = _parse_timeout(_env_str(source, "PORTAL_SCANNER_TIMEOUT_SECONDS"))
         max_output_bytes = _parse_max_output(_env_str(source, "PORTAL_SCANNER_MAX_OUTPUT_BYTES"))
+        mode = _parse_mode(_env_str(source, "PORTAL_SCANNER_MODE"), executable)
         return cls(
             executable=executable,
             args_prefix=args_prefix,
             timeout_seconds=timeout_seconds,
             max_output_bytes=max_output_bytes,
+            mode=mode,
         )
 
 
@@ -311,12 +330,14 @@ def _validate_path_arg(file_path: Any) -> str:
 def build_clamav_command(config: ScannerConfig, file_path: Any) -> list[str]:
     """构造 ClamAV 命令行参数列表（纯函数，不访问文件系统、不做字符串命令拆分）。
 
-    形状：[executable, *args_prefix, "--no-summary", "--infected", "--", str(file_path)]
+    - mode=="clamscan"  → [executable, *args_prefix, "--no-summary", "--infected", "--", str(file_path)]
+    - mode=="clamdscan" → [executable, *args_prefix, "--fdpass", "--no-summary", "--infected", "--", str(file_path)]
     """
     if not isinstance(config, ScannerConfig) or not config.is_configured():
         raise ScannerError("invalid_config", "扫描器配置缺失或无效")
     path_text = _validate_path_arg(file_path)
-    return [config.executable, *config.args_prefix, *CLAMAV_BASE_ARGS, path_text]
+    base_args = CLAMDSCAN_BASE_ARGS if config.mode == "clamdscan" else CLAMAV_BASE_ARGS
+    return [config.executable, *config.args_prefix, *base_args, path_text]
 
 
 class _OutputCounter:
@@ -518,6 +539,8 @@ __all__ = [
     "MIN_OUTPUT_BYTES",
     "MAX_OUTPUT_BYTES",
     "CLAMAV_BASE_ARGS",
+    "CLAMDSCAN_BASE_ARGS",
+    "SCANNER_MODES",
     "ScannerError",
     "ScannerConfig",
     "configured_from_env",

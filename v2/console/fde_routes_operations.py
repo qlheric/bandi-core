@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Mapping
 import urllib.parse
 
+from v2.fde import handover_report as fde_handover_report_mod
 from v2.fde import index_cache as fde_index_cache_mod
 from v2.fde import operate_patrol as fde_patrol_mod
 from v2.fde import portfolio as fde_portfolio_mod
@@ -61,6 +62,15 @@ def handle_operations_get(
             handler._send_coded_error(400, "invalid", "engagement_id 非法")
             return True
         serve_patrol_summary(handler, eid)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "handover-report":
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        serve_handover_report(handler, eid, query or {})
         return True
     return False
 
@@ -474,6 +484,23 @@ def serve_system_index_status(handler: Any) -> None:
     status = fde_index_cache_mod.index_status(data_dir)
     parity = fde_index_cache_mod.verify_index_parity(data_dir)
     handler._send_json(200, {"index_status": status, "parity": parity})
+
+
+def serve_handover_report(handler: Any, engagement_id: str, query: Mapping[str, list[str]]) -> None:
+    """`GET /api/fde/engagements/{eid}/handover-report` —— 只读生成脱敏单文件离线 HTML 交付验收报告。"""
+    fmt = ((query.get("format") or [""])[0] or "").strip().lower()
+    try:
+        rendered = fde_handover_report_mod.render_handover_report_html(
+            Path(handler.app.data_dir), engagement_id,
+        )
+    except fde_handover_report_mod.HandoverReportError as exc:
+        status = 404 if exc.code == "not_found" else (409 if "corrupt" in exc.code else 400)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    if fmt == "html":
+        handler._send(200, rendered["html"].encode("utf-8"), "text/html; charset=utf-8")
+        return
+    handler._send_json(200, {"handover_report": rendered})
 
 
 def serve_system_index_rebuild(handler: Any) -> None:

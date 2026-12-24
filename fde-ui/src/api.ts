@@ -333,6 +333,26 @@ export async function exportHandoverBundle(
   })
 }
 
+export async function getHandoverReportHtml(
+  id: string,
+): Promise<{
+  handover_report: {
+    schema_version: string
+    engagement_id: string
+    generated_at: string
+    report_sha256: string
+    bytes: number
+    client_evidence_count: number
+    ac_total: number
+    ac_covered: number
+    l3_acceptance: boolean
+    dba_reviewed: boolean
+    html: string
+  }
+}> {
+  return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/handover-report`)
+}
+
 export async function savePocContract(
   id: string,
   input: SavePocContractInput,

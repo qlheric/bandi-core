@@ -83,6 +83,12 @@
       "scope": "bandi-core/v1.2.0",
       "timestamp": "2026-12-24T18:05:00+08:00",
       "note": "v1.2.0 封版：落地云原生探针与脱敏 Prometheus /metrics（v2/console/observability.py，Console /healthz /readyz /metrics 与 Portal-only /portal/healthz /portal/readyz 严格隔离）、PSS Restricted K8s/Helm 生产清单（deploy/k8s & deploy/helm/bandi-fde，含 Default-Deny NetworkPolicy 与 patrol/backup CronJob）、离线供应链与部署安全审计（scripts/check_supply_chain.py）与 GitHub Actions CI（.github/workflows/ci.yml）、零破坏结构瘦身（server.py 4356→3233 行、fde_routes.py 988→891 行、scripts/fde.py 1161→116 行、AdminView.tsx 抽离 adminHelpers.tsx 及修复 TeamGovernancePanel opBusy 竞态）、D-031 可丢弃 SQLite 只读索引投影缓存（v2/fde/index_cache.py，零副作用读回退+指纹防陈旧+备份排除+CLI/HTTP）及 BANDI_STRICT_CLOUD_DATA_LEVEL=1 云派发策略收口；经全仓 3,574 单测（0 failed）+ 7/7 真 Chrome E2E（v0.4 3连稳绿）+ 隔离 PG16 Docker 反事实冒烟（-81.88% cost）+ 双前端构建 + verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + dev_gate GREEN 全绿验证；OpenSpec 活规格已归档同步；l3_acceptance、dba_reviewed 与 l3_real_acceptance_count 保持诚实口径。"
+    },
+    {
+      "signer": "老大（2026-12-24 批复确认推送 v1.2.0 并按方案 B 推进 v1.3.0 内部自举验证、离线 HTML 报告、双只读加速器与 clamd 守护进程加速迭代）",
+      "scope": "bandi-core/v1.3.0",
+      "timestamp": "2026-12-24T23:10:17+08:00",
+      "note": "v1.3.0 封版：落地零外部客户数据 15 步内部 Shadow Dogfooding 全链路自举验证（v2/fde/shadow_dogfood.py + scripts/smoke_v13_internal_dogfood.py + CLI dogfood-run）、单文件零外链防 XSS 防篡改（SHA-256）离线 HTML 客户交付/验收报告（v2/fde/handover_report.py + HTTP + CLI + fde-ui 一键下载）、第二个内置只读诊断加速器与诚实 pattern 模板种子（v2/fde/sla_triage_accelerator.py，readonly-log-sla-triage 与 pg-readonly-index-advisor，reuse_evidence=[]）、以及 ClamAV 守护进程加速（v2/portal/scanner.py clamdscan --fdpass 模式与 v2/portal/clamd_scanner.py 纯标准库 TCP zINSTREAM 直连，回环默认+可选私网+硬拒公网与 169.254 元数据段）；经全仓 3,578 单测（0 failed）+ 15/15 内部自举烟雾 + 7/7 真 Chrome E2E + 隔离 PG16 Docker 反事实冒烟（-81.88% cost）+ 双前端构建 + verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + preflight exit 0 + dev_gate GREEN 全绿验证；OpenSpec 活规格已归档同步；zero_external_customer_data=true、l3_acceptance=false、dba_reviewed=false、l3_real_acceptance_count=0 保持完全诚实口径。"
     }
   ]
 }

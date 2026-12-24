@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { activateEngagement, exportHandoverBundle, saveSolutionManifest } from '../api'
+import { activateEngagement, exportHandoverBundle, getHandoverReportHtml, saveSolutionManifest } from '../api'
 import { PocShadowPanels } from '../components/PocShadowPanels'
 import { V04DeliveryPanels } from '../components/V04DeliveryPanels'
 import {
@@ -103,6 +103,33 @@ export function OverviewView({
   const [bundleBusy, setBundleBusy] = useState(false)
   const [bundleErr, setBundleErr] = useState('')
   const [bundleMsg, setBundleMsg] = useState('')
+  // v1.3.0 单文件离线 HTML 验收报告导出状态
+  const [reportBusy, setReportBusy] = useState(false)
+  const [reportErr, setReportErr] = useState('')
+  const [reportMsg, setReportMsg] = useState('')
+
+  const onDownloadHtmlReport = () => {
+    if (reportBusy) return
+    setReportBusy(true)
+    setReportErr('')
+    setReportMsg('')
+    getHandoverReportHtml(detail.engagement.engagement_id)
+      .then((res) => {
+        const rep = res.handover_report
+        const blob = new Blob([rep.html], { type: 'text/html;charset=utf-8' })
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = url
+        a.download = `handover-report-${rep.engagement_id}.html`
+        document.body.appendChild(a)
+        a.click()
+        document.body.removeChild(a)
+        URL.revokeObjectURL(url)
+        setReportMsg(`已生成脱敏离线 HTML 验收报告（SHA ${rep.report_sha256.slice(0, 12)}…，零外链）`)
+      })
+      .catch((cause: unknown) => setReportErr(errorText(cause)))
+      .finally(() => setReportBusy(false))
+  }
 
   const onExportBundle = () => {
     if (bundleBusy) return
@@ -209,7 +236,12 @@ export function OverviewView({
           <div className="command__actions">
             <button type="button" onClick={onArd}>查看需求契约</button>
             <button type="button" onClick={onEvidence}>检查证据链</button>
+            <button type="button" onClick={onDownloadHtmlReport} disabled={reportBusy}>
+              {reportBusy ? '生成报告中…' : '导出离线 HTML 报告'}
+            </button>
           </div>
+          {reportErr && <p className="admin-error" style={{ marginTop: '0.4rem' }}>{reportErr}</p>}
+          {reportMsg && <p className="admin-ok" style={{ marginTop: '0.4rem' }}>{reportMsg}</p>}
         </div>
         <div className="command__ring">
           <span>{coverage}%</span>

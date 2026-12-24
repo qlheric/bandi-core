@@ -1,4 +1,4 @@
-# 班底 FDE 交付 OS — 私有化部署、灾备演练与回滚运维总册（v1.1.0）
+# 班底 FDE 交付 OS — 私有化部署、灾备演练与回滚运维总册（v1.3.0）
 
 > 适用范围：客户现场私有化 / 气隙离线环境部署 `bandi-core` FDE 交付工作台与客户验收 Portal。
 > **核心铁律**：双面物理隔离（内部 Console `18086` 绝不对客户开放；客户 Portal `18087` `portal-only` 绝不暴露 `/api/fde/*`）、密钥零落代码/零落日志、所有变更先备份再演练、不伪造 `l3_acceptance=true`。
@@ -126,6 +126,24 @@ python scripts/fde.py --data-dir /app/var patrol-portfolio --json
 - **严格云派发数据分级策略（D-007）**：私有化生产环境必须配置 `BANDI_STRICT_CLOUD_DATA_LEVEL=1`（K8s/Helm/Compose 基线默认开启），彻底关闭无归属未定级任务的云端模型派发历史豁免；未配置时 `preflight` 报 `warn`，严格模式显式禁用（`=0`）判 `fail`。
 - **D-031 可丢弃 SQLite 只读索引投影**：`<data_dir>/fde/.index/fde_index.sqlite3` 仅作为可随时删除重建的只读查询加速层，文件系统 `<data_dir>/fde/` 永远为唯一真相源；运维可通过 `fde.py index-rebuild` / `index-status` / `index-verify` / `index-drop` 或 `GET /api/fde/system/index`、`POST /api/fde/system/index/rebuild` 管理（备份归档自动排除 `.index/`）。
 - **离线供应链审计**：部署或 CI 前运行 `python scripts/check_supply_chain.py`，离线核验 `uv.lock`、`package-lock.json` 与容器/K8s/Helm 安全基线（退出码 `0` 全绿，`2` 违规）。
+
+---
+
+## 6.6 离线交付报告、ClamAV 守护进程加速、只读排障加速器与内部自举回归（v1.3.0）
+
+- **ClamAV 守护进程上传扫描加速（零冷启动）**：
+  - 本地同机/Sidecar：`PORTAL_SCANNER_EXECUTABLE=/usr/bin/clamdscan` + `PORTAL_SCANNER_MODE=clamdscan`（自动附加 `--fdpass`）；
+  - 容器间私网 TCP 直连（无进程 fork）：`PORTAL_SCANNER_CLAMD_ADDR=clamd:3310` + `PORTAL_SCANNER_CLAMD_ALLOW_PRIVATE_NET=1`（默认仅回环，硬拒公网与 `169.254` 元数据段；详见 [`docs/fde-scanner-adapter.md`](fde-scanner-adapter.md) §10）。
+- **单文件离线 HTML 客户交付/验收报告**：
+  - 零外链、零内联 `<script>`、全量 HTML 转义、自动剔除 `visibility != "client"` 内部证据与原始路径/邮箱，并内嵌 `<meta name="bandi-report-sha256">` 完整性摘要；
+  - CLI：`python scripts/fde.py --data-dir /app/var handover-report <ENGAGEMENT_ID> --out /tmp/report.html` 与离线验真 `python scripts/fde.py handover-report-verify /tmp/report.html --json`；
+  - HTTP / UI：`GET /api/fde/engagements/<EID>/handover-report?format=html`（严格遵守 `engagement_scopes` 隔离）及 `fde-ui` 项目概览页「导出离线 HTML 报告」一键下载。
+- **第二个只读诊断加速器与诚实内置模板种子**：
+  - 只读日志/接口延迟与 SLA 排障分析：`python scripts/fde.py --json sla-triage --input samples.json`（确定性 P50/P95/P99 漂移、错误率突刺、失败签名聚类与只读排障清单，保持 `readonly_only=true`、`l3_acceptance=false`、`dba_reviewed=false`）；
+  - 幂等写入内置双只读 `pattern` 模板草案（`pg-readonly-index-advisor` + `readonly-log-sla-triage`，`reuse_evidence=[]` 绝不伪造客户复用）：`python scripts/fde.py --data-dir /app/var template-seed-builtins --json`。
+- **零外部客户数据内部 Shadow Dogfooding（15 步全链路自举回归）**：
+  - 在隔离空沙箱内让 `bandi-core` 对自身执行立项→激活→Discovery/能力矩阵→ARD 锁版→Data Opportunity→POC 14 天契约与 ShadowRun→EvalRun→Portal 显式发布与客户双签→离线交接 ZIP 验真→离线 HTML 报告验真→SLA 排障与模板沉淀→一致性备份沙箱演练→Operate 巡检→多项目经营台→`preflight` 15 步端到端自举验收：
+  - 运行：`python scripts/smoke_v13_internal_dogfood.py` 或 `python scripts/fde.py dogfood-run --sandbox /tmp/bandi-dogfood --json`（绝不接触真实客户数据，保持 `l3_acceptance=false`、`dba_reviewed=false`、`l3_real_acceptance_count=0`）。
 
 ---
 

@@ -35,11 +35,14 @@ from v2.fde import data_opportunity as fde_data_opp  # noqa: E402
 from v2.fde import dispatch_bridge as fde_dispatch  # noqa: E402
 from v2.fde import eval_evidence as fde_eval_evidence  # noqa: E402
 from v2.fde import handover_bundle as fde_bundle  # noqa: E402
+from v2.fde import handover_report as fde_report  # noqa: E402
 from v2.fde import index_cache as fde_index_cache  # noqa: E402
 from v2.fde import local_executor as fde_local_exec  # noqa: E402
 from v2.fde import operate_patrol as fde_patrol  # noqa: E402
 from v2.fde import pg_readonly_intake as fde_pg_intake  # noqa: E402
 from v2.fde import poc_shadow as fde_poc_shadow  # noqa: E402
+from v2.fde import shadow_dogfood as fde_dogfood  # noqa: E402
+from v2.fde import sla_triage_accelerator as fde_sla_triage  # noqa: E402
 from v2.fde import solution_manifest as fde_manifest  # noqa: E402
 from v2.fde import team_auth as fde_team_auth  # noqa: E402
 from v2.fde import template_extract as fde_tpl_extract  # noqa: E402
@@ -68,6 +71,9 @@ _DOMAIN_ERRORS: tuple[type[BaseException], ...] = (
     fde_patrol.OperatePatrolError,
     fde_local_exec.LocalExecutorError,
     fde_index_cache.IndexCacheError,
+    fde_report.HandoverReportError,
+    fde_sla_triage.SlaTriageError,
+    fde_dogfood.DogfoodError,
     KeyError,
     OSError,
     ValueError,

@@ -11,6 +11,7 @@ from v2.fde import api as fde_api
 from v2.fde import change_quota_realism as fde_quota_realism
 from v2.fde import data_opportunity as fde_data_opp
 from v2.fde import handover_bundle as fde_bundle
+from v2.fde import handover_report as fde_report
 from v2.fde import index_cache as fde_index_cache
 from v2.fde import pg_readonly_intake as fde_pg_intake
 from v2.fde import poc_shadow as fde_poc_shadow
@@ -106,6 +107,13 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
 
     p_hver = sub.add_parser("handover-verify", parents=[common], help="独立离线验真交接 ZIP 包")
     p_hver.add_argument("bundle_zip", help="待验真的 ZIP 路径")
+
+    p_hrep = sub.add_parser("handover-report", parents=[common], help="导出单文件离线脱敏 HTML 客户交付/验收报告（D-036/D-038）")
+    p_hrep.add_argument("engagement")
+    p_hrep.add_argument("--out", required=True, help="输出单文件 .html 路径")
+
+    p_hrep_v = sub.add_parser("handover-report-verify", parents=[common], help="独立离线验真单文件 HTML 交付报告 SHA-256 指纹")
+    p_hrep_v.add_argument("report_html", help="待验真的 .html 路径")
 
     p_pg = sub.add_parser("pg-intake-build", parents=[common], help="将只读 PG 采样 JSON 转为脱敏 L3 入场包（待 DBA 复核）")
     p_pg.add_argument("--input", required=True, help="含 tables 与 queries 的采样 JSON 文件")
@@ -356,6 +364,24 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             {"verification": res},
             as_json,
             f"交接包验真通过：{res['engagement_id']}（files={res['file_count']}, sha256={res['bundle_sha256'][:12]}）",
+        )
+        return 0
+
+    if cmd == "handover-report":
+        res = fde_report.export_handover_report(data_dir, args.engagement, Path(args.out))
+        emit(
+            {"handover_report": res},
+            as_json,
+            f"已导出单文件离线 HTML 验收报告 {res['filename']}（sha256={res['report_sha256'][:12]}, bytes={res['bytes']}）",
+        )
+        return 0
+
+    if cmd == "handover-report-verify":
+        res = fde_report.verify_handover_report_html(Path(args.report_html).read_text(encoding="utf-8"))
+        emit(
+            {"verification": res},
+            as_json,
+            f"离线 HTML 验收报告验真通过（sha256={res['report_sha256'][:12]}, body_bytes={res['body_bytes']}）",
         )
         return 0
 

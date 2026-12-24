@@ -51,6 +51,7 @@ from typing import Any, Callable, Mapping
 from . import approvals as portal_approvals
 from . import auth as portal_auth
 from . import change_requests as portal_cr
+from . import clamd_scanner as portal_clamd_scanner
 from . import mailer as portal_mailer
 from . import notifier as portal_notifier
 from . import otp as portal_otp
@@ -165,7 +166,7 @@ def _scanner(handler: Any) -> Callable[[Path], Any] | None:
     try:
         config = portal_scanner.ScannerConfig.from_env()
     except portal_scanner.ScannerError:
-        return None
+        return portal_clamd_scanner.resolve_clamd_scanner_from_env()
     except Exception:  # noqa: BLE001 - 配置解析的任何异常都按未配置 fail-closed 处理
         return None
     if not config.is_configured():

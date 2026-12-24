@@ -2124,6 +2124,86 @@
         "test_d031_disposable_sqlite_index_lifecycle_drift_corrupt_and_backup_exclusion",
         "test_strict_cloud_data_level_policy_closure_and_preflight"
       ]
+    },
+    {
+      "id": "R-FDE-V13-DOGFOOD-REPORT-ACCELERATOR-CLAMD",
+      "text": "v1.3.0 零外部客户数据内部 Shadow Dogfooding 15 步自举闭环、单文件离线防篡改 HTML 客户交付报告、只读 SLA 排障加速器与内置 pattern 模板种子、ClamAV clamdscan --fdpass 与纯标准库 TCP zINSTREAM 守护进程加速",
+      "refs": [
+        {
+          "file": "v2/portal/scanner.py",
+          "line": 50
+        },
+        {
+          "file": "v2/portal/clamd_scanner.py",
+          "line": 1
+        },
+        {
+          "file": "v2/portal/http_api.py",
+          "line": 220
+        },
+        {
+          "file": "v2/fde/handover_report.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/sla_triage_accelerator.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/shadow_dogfood.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_operations.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde_cli/core_cmds.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde_cli/ops_cmds.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/smoke_v13_internal_dogfood.py",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/api.ts",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/views/OverviewView.tsx",
+          "line": 1
+        },
+        {
+          "file": "deploy/.env.example",
+          "line": 1
+        },
+        {
+          "file": "docs/fde-scanner-adapter.md",
+          "line": 230
+        },
+        {
+          "file": "docs/fde-privatization-operations-handbook.md",
+          "line": 130
+        },
+        {
+          "file": "docs/release-v1.3.0.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_clamdscan_fdpass_mode_and_clamd_instream_end_to_end",
+        "test_offline_html_handover_report_desensitization_xss_verify_and_corrupt_guard",
+        "test_second_readonly_sla_triage_accelerator_and_honest_template_seeding",
+        "test_internal_shadow_dogfood_end_to_end_and_sandbox_safety"
+      ]
     }
   ]
 }
