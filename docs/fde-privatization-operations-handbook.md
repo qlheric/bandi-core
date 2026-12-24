@@ -164,6 +164,25 @@ python scripts/fde.py --data-dir /app/var patrol-portfolio --json
 
 ---
 
+## 6.8 甲乙双视角生态插槽、ALCOA+ 离线合规包与框架无关知识资产包（v1.8.0 – v1.9.0）
+
+- **双视角独立侧挂配置（`operating-profile.json`，零侵入 `engagement.json`）**：
+  - 支持 `delivery`（乙方交付，缺省）、`buyer_governance`（甲方自建/供应商治理）与 `hybrid` 三种模式，以及 `standard` / `alcoa_plus` / `finance_strict` 合规口径；
+  - `vendor_gate_required` 默认 `false`，老项目行为零回归；CLI：`python scripts/fde.py profile-set <EID> --mode buyer_governance --compliance alcoa_plus --vendor-gate-required`。
+- **买方冻结基准登记与外部只读回执三态验真（零 `import zhclean` / `zh_agent_bench`）**：
+  - 冻结基准：`python scripts/fde.py benchmark-register <EID> --id <BID> --scenario pharma_compliance --split blind --dataset-sha256 <64hex> --manifest-sha256 <64hex> --task-count 32`；
+  - 外部回执导入：`python scripts/fde.py receipt-import <EID> --kind data_quality|vendor_eval --file <receipt.json> [--candidate-id <CID>] [--source-id <SID>]`（按原始字节算 SHA-256 不可变落盘，自动剥离原始 PII 与 `task_catalog`，`VendorEvalReceipt` 逐条重算 `records` 并按买方基准重评 `verified`/`unverified`/`rejected`）；
+  - 供应商准入闭环：`vendor-submit` → `vendor-bind`（强主键防串台）→ `vendor-adjudicate`（强制 `fde_lead`/`tenant_admin` + 独立复核人 SoD，镜像写入 `events.jsonl` 合法事件）。
+- **ALCOA+ 离线合规证据包（100% 复用交接脱敏与哈希链原语）**：
+  - 导出：`python scripts/fde.py compliance-pack-export <EID> --out /tmp/compliance.zip --profile alcoa_plus --audience client [--html-out /tmp/report.html]`（兼容别名 `export-compliance-pack`）；
+  - 独立离线验真：`python scripts/fde.py compliance-pack-verify /tmp/compliance.zip --json`（全量校验 ZIP 清单、完整 HTML 零外链零脚本与 SHA-256、`events.jsonl` 哈希链，诚实标注 `regulatory_certification=false`、`l3_acceptance=false`）。
+- **框架无关便携知识资产包（纯标准库 JSON + JSONL + Markdown 审阅页）**：
+  - 导出：`python scripts/fde.py template-export --out /tmp/templates-pack.zip`；
+  - 导入：`python scripts/fde.py template-import /tmp/templates-pack.zip --actor fde@local`（全量内存预校验、PII 拦截、强制降级 `level="pattern"`、外部复用证据绝不计入本地晋升、不可变 `version_conflict` 防覆盖）；
+  - 备份演练（`fde.py backup-drill`）自动叠加核验恢复沙箱内的 `operating-profile.json`、`vendor-governance/*.json` 与 `external-receipts/raw/<sha>.json` 字节级 SHA-256。
+
+---
+
 ## 7. 诚实交付边界声明（D-019 / D-007）
 
 - 本系统默认将所有客户项目按 `L3` fail-closed 防护，未显式通过 D-003 四项准入前处于 `draft` 态且禁止派单。

@@ -2455,6 +2455,49 @@
         "test_v18_vendor_governance_sod_anti_mixup_zero_regression_and_tamper_detection",
         "test_v18_http_scope_portal_isolation_cli_and_schema_sync"
       ]
+    },
+    {
+      "id": "R-FDE-V19-COMPLIANCE-PACK-PORTABLE-TEMPLATES",
+      "text": "v1.9.0 ALCOA+ 单文件离线零外链合规证据包（复用交接包安全原语、受众隔离、全量 HTML/JSON/事件链 SHA-256 验真与 regulatory_certification=false 诚实边界）、框架无关便携知识资产包（纯 JSON+JSONL+Markdown+SHA-256、全量预校验/PII 拦截/强制降级 pattern 防伪造/version_conflict fail-closed）、备份恢复演练外部回执完整性校验及离线展示页与 5 分钟 Demo 沙箱同步",
+      "refs": [
+        {
+          "file": "v2/fde/handover_bundle.py",
+          "line": 514
+        },
+        {
+          "file": "v2/fde/template_store.py",
+          "line": 478
+        },
+        {
+          "file": "v2/fde/airgap_ops.py",
+          "line": 285
+        },
+        {
+          "file": "scripts/fde_cli/ops_cmds.py",
+          "line": 219
+        },
+        {
+          "file": "scripts/demo_v14_sandbox.py",
+          "line": 67
+        },
+        {
+          "file": "docs/showcase/index.html",
+          "line": 1
+        },
+        {
+          "file": "docs/fde-privatization-operations-handbook.md",
+          "line": 170
+        },
+        {
+          "file": "docs/release-v1.9.0.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_v19_compliance_pack_export_audience_isolation_verify_and_tamper_guards",
+        "test_v19_portable_template_asset_pack_export_anti_forgery_pii_and_conflict",
+        "test_v19_backup_drill_verifies_external_receipts_and_demo_includes_v19_packs"
+      ]
     }
   ]
 }

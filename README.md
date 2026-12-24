@@ -1,8 +1,8 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.7.0`）** —— 从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单（支持本地私有化 OpenAI-compatible 受控只读工具循环与跨家族独立评审）、确定性评测与客户双签验收、企业 OIDC RS256/JWKS 与 K8s/Helm 气隙私有化交付，到沉稳浅金属质感双前端工作台、有界线程池与 `SIGTERM` 优雅排空运行时、三方 Schema 契约守卫、深度双只读加速器与多渠道 SSRF 脱敏告警，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.9.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角交付 OS：从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单（支持本地私有化 OpenAI-compatible 囚禁只读工具循环与跨家族独立评审）、买方冻结基准与外部只读回执验真（`DataQualityReceipt v1.0` / `VendorEvalReceipt v1.0`）、轻量供应商红黄绿准入治理、单文件离线 ALCOA+ 合规证据包与框架无关便携知识资产包，到企业 OIDC RS256/JWKS 与 K8s/Helm 气隙私有化交付，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与私有化客户现场的 **FDE 交付 OS（`v1.7.0`）**。
+> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角 FDE 交付 OS（`v1.9.0`）**。
 > 品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 > 快速体验：离线双击打开 [`docs/showcase/index.html`](docs/showcase/index.html)（交互展示页与策略仿真台）或 [`docs/showcase/architecture.html`](docs/showcase/architecture.html)（全屏架构图谱），或按 [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) 运行 5 分钟零外部客户数据现场 Demo。
 
@@ -20,18 +20,20 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v1.7.0`）
+## 2. 当前版本与里程碑进度（`v1.9.0`）
 
-- **当前正式版本**：**`v1.7.0`**（2026-12-25，承接 `v1.6.0` `52147be` 与 `v1.5.0` `dc6eee4`，详见 [`docs/release-v1.7.0.md`](docs/release-v1.7.0.md)、[`docs/release-v1.6.0.md`](docs/release-v1.6.0.md) 与 [`docs/release-v1.5.0.md`](docs/release-v1.5.0.md)）。
-- **本版核心跃迁**：落地私有化本地模型囚禁只读多步工具循环（`v2/fde/local_readonly_tools.py` + `v2/fde/local_executor.py` + `fde local-tool-run`，仅开放 4 只读工作区工具，硬拒路径越界/敏感文件/写工具并设步数与 token 熔断）、深度双只读加速器导入（`pg_stat_statements` CSV/JSON 写放大与存储上限排序 `fde index-stat-analyze` + Nginx/Envoy/KV/JSONL 去 PII 日志流排障 `fde sla-triage --baseline-log/--current-log`）与飞书/企微/钉钉/通用多渠道 SSRF 脱敏告警（`v2/portal/notifier.py`），并清零全仓回归兼容边界。
-- **全仓总验实测（2026-12-25）**：
-  - 全仓单元测试（`uv run pytest tests/unit/ -q`）：**3,593 passed, 0 failed, 4 skipped**；
-  - 双前端生产构建：`fde-ui`（44 modules）与 `fde-portal`（32 modules）均 0 错误；
-  - 真机 Chrome 端到端测试（`uv run pytest tests/e2e/ -q`）：**7 passed, 0 failed** + 双前端沉稳浅钛灰/深枪铁真机截图视觉验收通过；
-  - 零外部数据 15 步内部自举与一键 Demo 沙箱（`scripts/smoke_v13_internal_dogfood.py` / `scripts/demo_v14_sandbox.py`）：**15/15 PASS**（`zero_external_customer_data=true`, `l3_acceptance=false`, `dba_reviewed=false`, `l3_real_acceptance_count=0`）；
-  - 100 项目规模/并发/R4 压测（`scripts/stress_v16_concurrency_recovery.py`）：**PASS**（D-031 SQLite 索引 `16.57ms` vs 文件直读 `1,173.25ms` 提速 **70.8×**，6 线程并发 0 错 0 死锁）；
-  - 隔离 PG16 Docker 反事实联调（`scripts/smoke_v06_counterfactual_pg_docker.py`）：**PASS**（port `56433`，`-81.87%` cost，`Seq Scan → Index Scan`）；
-  - 门禁全绿：`verify.py --level policy` 5/5、`check_contract_drift.py` 48/48、`touchstone.py` 0 命中、`check_supply_chain.py` 5/5、`check_fde_schema_sync.py` 23/23 0 漂移、`fde.py preflight` exit 0、`dev_gate.py --only requirements` GREEN。
+- **当前正式版本**：**`v1.9.0`**（2026-12-25，承接 `v1.8.0` `a021934` 与 `v1.7.0` `50d13d9`，详见 [`docs/release-v1.9.0.md`](docs/release-v1.9.0.md)、[`docs/release-v1.8.0.md`](docs/release-v1.8.0.md) 与 [`docs/release-v1.7.0.md`](docs/release-v1.7.0.md)）。
+- **本轮双版本跃迁（`v1.8.0` + `v1.9.0`，经 DeepSeek Harness `V4.1-Flash (max)` + Claude Code `Opus 5.5 (high)` 双跨族架构评审闭合全部 8 项 P0 护栏）**：
+  - **`v1.8.0`**：落地独立侧挂双视角配置（`operating-profile.json`，零侵入 `engagement.json`）、买方冻结基准登记与外部只读回执三态验真存证（`DataQualityReceipt v1.0` & `VendorEvalReceipt v1.0`，精准对齐 `zhclean` / `zh-agent-bench` 真实契约并剥离 PII 与盲测题面）、轻量供应商准入治理（防串台 + SoD 独立复核 + `events.jsonl` 兼容 + 独立 `vendor_gate` 零回归）及三方可选子域 Schema 守卫与 `fde-ui` 治理面板；
+  - **`v1.9.0`**：复用交接包安全原语落地 ALCOA+ 单文件离线零外链合规证据包（`fde compliance-pack-export` / `export-compliance-pack` / `compliance-pack-verify`，受众隔离 + 全量 HTML/JSON/事件链 SHA-256 验真 + 诚实标注 `regulatory_certification=false`）、框架无关便携知识资产包导出/导入（`fde template-export` / `template-import`，JSON+JSONL+Markdown+SHA-256，全量预校验/PII 拦截/强制降级 `pattern` 防伪造）、备份恢复演练外部回执完整性校验，并同步离线展示页与 5 分钟 Demo 沙箱。
+- **全仓总验实测（2026-12-25T04:07:47+08:00）**：
+  - 全仓单元测试（`uv run pytest tests/unit/ -q`）：**3,600 passed, 0 failed, 4 skipped**；
+  - 双前端生产构建：`fde-ui`（45 modules）与 `fde-portal`（32 modules）均 0 错误；
+  - 真机 Chrome 端到端测试（`uv run pytest tests/e2e/ -q`）：**7 passed, 0 failed**；
+  - 零外部数据 15 步内部自举与一键 Demo 沙箱（`scripts/smoke_v13_internal_dogfood.py` / `scripts/demo_v14_sandbox.py`）：**15/15 PASS**（`zero_external_customer_data=true`, `l3_acceptance=false`, `dba_reviewed=false`, `l3_real_acceptance_count=0`, `regulatory_certification=false`）；
+  - 100 项目规模/并发/R4 压测（`scripts/stress_v16_concurrency_recovery.py`）：**PASS**（D-031 SQLite 索引 `17.43ms` vs 文件直读 `1,140.58ms` 提速 **65.4×**，6 线程 30 并发 0 错 0 死锁）；
+  - 隔离 PG16 Docker 反事实联调（`scripts/smoke_v06_counterfactual_pg_docker.py`）：**PASS**（port `56433`，`-81.88%` cost，`Seq Scan → Index Scan`）；
+  - 门禁全绿：`verify.py --level policy` 5/5、`check_contract_drift.py` 48/48、`touchstone.py` 0 命中、`check_supply_chain.py` 5/5、`check_fde_schema_sync.py` 三方 0 漂移（`required=23` + 3 可选子域 + Portal 隔离）、`fde.py preflight` exit 0、`dev_gate.py --only requirements` GREEN。
 
 | 里程碑 | 核心交付能力 |
 |---|---|
@@ -52,7 +54,8 @@
 | `v1.5.0` | 双前端沉稳浅金属质感换代（枪铁导轨 × 雾面钛灰面板、去 CRT 扫描线、纯内存深枪铁暗色切换）、`fde-ui` `NextActionBar` 阶段下一动作牵引条与 `Ctrl+K` `CommandPalette` 快捷检索、`fde-portal/src/App.tsx` 模块化瘦身（`1,024 → 571` 行）与商业双签中英双标导航 |
 | `v1.6.0` | 有界线程池 HTTP 运行时（`v2/console/http_runtime.py`）与 `SIGTERM` 优雅排空（`/readyz` & `/portal/readyz` 503 摘流）、`v2/portal/http_api.py` 抽离瘦身（`1,115 → 871` 行）、三方 Schema 契约一致性守卫（`check_fde_schema_sync.py`）与 100 项目规模/并发锁序/R4 压测（D-031 索引提速 60.8×–70.8×） |
 | `v1.7.0` | 本地模型囚禁只读多步工具循环（`local_readonly_tools.py` + `local_executor.py` + `fde local-tool-run`，4 只读工具 + 路径/密钥/写工具硬拒 + 步数/token 熔断）、`pg_stat_statements` CSV/JSON 写放大与存储上限排序（`fde index-stat-analyze`）、Nginx/Envoy/KV/JSONL 自动去 PII 访问日志排障、飞书/企微/钉钉/通用多渠道 SSRF 脱敏告警（`notifier.py`）与全仓 3,593 单测零失败收敛 |
-| **`v1.8.0`** | 独立双视角配置（`operating-profile.json` 零侵入 `engagement.json`）、买方冻结基准登记与外部只读回执三态验真（`DataQualityReceipt v1.0` & `VendorEvalReceipt v1.0` 真实契约复算 + PII/`task_catalog` 剥离）、轻量供应商准入治理（防串台 + SoD 独立裁决 + `events.jsonl` 兼容 + 独立 `vendor_gate` 零回归）、可选子域三方 Schema 守卫与 `VendorGovernancePanel` |
+| `v1.8.0` | 独立双视角配置（`operating-profile.json` 零侵入 `engagement.json`）、买方冻结基准登记与外部只读回执三态验真（`DataQualityReceipt v1.0` & `VendorEvalReceipt v1.0` 真实契约复算 + PII/`task_catalog` 剥离）、轻量供应商准入治理（防串台 + SoD 独立裁决 + `events.jsonl` 兼容 + 独立 `vendor_gate` 零回归）、可选子域三方 Schema 守卫与 `VendorGovernancePanel` |
+| **`v1.9.0`** | ALCOA+ 单文件离线合规证据包（`compliance-pack-export` / `export-compliance-pack` / `compliance-pack-verify`，受众隔离 + 全量 HTML/JSON/事件链 SHA-256 验真 + `regulatory_certification=false`）、框架无关便携知识资产包（`template-export` / `template-import`，JSON+JSONL+Markdown+SHA-256，PII 拦截 + 强制降级 `pattern` 防伪造）、备份演练外部回执核验及离线展示页/5 分钟 Demo 同步 |
 
 ### 诚实边界声明（如实）
 
@@ -104,6 +107,7 @@ docker compose -f deploy/docker-compose.yml up -d
 
 | 主题 | 文档 |
 |---|---|
+| **`v1.9.0` ALCOA+ 离线合规证据包、框架无关便携知识资产包与生态同步发布说明** | [`docs/release-v1.9.0.md`](docs/release-v1.9.0.md) |
 | **`v1.8.0` 双视角配置、外部只读回执验真与轻量供应商准入治理发布说明** | [`docs/release-v1.8.0.md`](docs/release-v1.8.0.md) |
 | **`v1.7.0` 受控只读工具循环、深度双只读加速器与多渠道脱敏告警发布说明** | [`docs/release-v1.7.0.md`](docs/release-v1.7.0.md) |
 | **`v1.6.0` 有界并发运行时、Portal 瘦身、Schema 守卫与 100 项目压测发布说明** | [`docs/release-v1.6.0.md`](docs/release-v1.6.0.md) |
@@ -144,12 +148,13 @@ v2/fde/              FDE 领域内核：writer / api / events / fs_lock / team_a
                      solution_manifest / handover_bundle / handover_report / airgap_ops / poc_shadow /
                      data_opportunity / value_operate / change_quota_realism / pg_readonly_intake /
                      index_advisor / counterfactual_pg / sla_triage_accelerator / shadow_dogfood /
-                     index_cache / local_executor / preflight
-v2/portal/           客户 Portal API + 邀请 / 快照 / 审批 / OTP / CR / 飞书脱敏通知 / 上传隔离（scanner + clamd_scanner）
+                     index_cache / local_executor / local_readonly_tools / external_receipts /
+                     vendor_governance / preflight
+v2/portal/           客户 Portal API + 邀请 / 快照 / 审批 / OTP / CR / 多渠道脱敏通知 / 上传隔离（scanner + clamd_scanner）
 fde-ui/              内部 FDE 工作台前端（React + TypeScript + Vite）
 fde-portal/          客户验收 Portal 前端（React + TypeScript + Vite）
-docs/                release-v1.3.0.md、私有化运维总册、requirements-map.json、signoff.json 等
-tests/               3,578 unit tests + 7 Chrome E2E + conformance + integration
+docs/                release-v1.9.0.md、私有化运维总册、离线展示页与架构图、requirements-map.json、signoff.json 等
+tests/               3,600 unit tests + 7 Chrome E2E + conformance + integration
 ```
 
 ## 7. 运行账轮转（T17a）

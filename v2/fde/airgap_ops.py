@@ -369,6 +369,49 @@ def verify_and_restore_drill(backup_zip: Path, sandbox_dir: Path) -> dict[str, A
                             {"engagement_id": eid, "item": f"portal/snapshots/{snap_file.name}", "error": str(exc)[:120]}
                         )
 
+            # v1.9.0：校验双视角配置、供应商治理与外部回执原始字节 SHA-256 完整性
+            op_file = eng_dir / "operating-profile.json"
+            if op_file.is_file():
+                try:
+                    op_doc = json.loads(op_file.read_text(encoding="utf-8"))
+                    if not isinstance(op_doc, dict) or op_doc.get("operating_mode") not in (
+                        "delivery", "buyer_governance", "hybrid"
+                    ):
+                        raise ValueError("invalid_operating_profile")
+                except (OSError, ValueError) as exc:
+                    corrupt_items.append(
+                        {"engagement_id": eid, "item": "operating-profile.json", "error": str(exc)[:120]}
+                    )
+            ext_raw_dir = eng_dir / "external-receipts" / "raw"
+            if ext_raw_dir.is_dir():
+                for raw_file in sorted(ext_raw_dir.glob("*.json")):
+                    expected_sha = raw_file.stem.lower()
+                    if not portal_snapshots.is_sha256_hex(expected_sha):
+                        corrupt_items.append(
+                            {"engagement_id": eid, "item": f"external-receipts/raw/{raw_file.name}", "error": "invalid_sha_filename"}
+                        )
+                        continue
+                    try:
+                        actual_sha = hashlib.sha256(raw_file.read_bytes()).hexdigest()
+                        if actual_sha != expected_sha:
+                            raise ValueError("external_receipt_sha_mismatch")
+                    except (OSError, ValueError) as exc:
+                        corrupt_items.append(
+                            {"engagement_id": eid, "item": f"external-receipts/raw/{raw_file.name}", "error": str(exc)[:120]}
+                        )
+            vg_dir = eng_dir / "vendor-governance"
+            for vg_name in ("trusted-benchmarks.json", "submissions.json"):
+                vg_file = vg_dir / vg_name
+                if vg_file.is_file():
+                    try:
+                        vg_doc = json.loads(vg_file.read_text(encoding="utf-8"))
+                        if not isinstance(vg_doc, dict):
+                            raise ValueError("not_object")
+                    except (OSError, ValueError) as exc:
+                        corrupt_items.append(
+                            {"engagement_id": eid, "item": f"vendor-governance/{vg_name}", "error": str(exc)[:120]}
+                        )
+
             restored_engagements.append(eid)
 
     return {

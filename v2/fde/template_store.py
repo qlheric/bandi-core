@@ -19,11 +19,15 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
+import uuid
+import zipfile
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -44,9 +48,22 @@ __all__ = [
     "save_template",
     "get_template",
     "list_templates",
+    "export_template_pack",
+    "import_template_pack",
+    "TEMPLATE_PACK_SCHEMA",
     "STORE_SCHEMA",
     "store_root",
 ]
+
+TEMPLATE_PACK_SCHEMA = "fde-template-pack-v1"
+_PACK_MANIFEST = "pack-manifest.json"
+_MAX_PACK_FILES = 512
+_MAX_PACK_BYTES = 20 * 1024 * 1024
+_SAFE_PACK_MEMBER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@-]{0,160}$")
+_SHA256_PACK_RE = re.compile(r"^[0-9a-f]{64}$")
+_PII_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_PII_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_PII_IDCARD_RE = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
 
 #: 存储根相对 data_dir 的固定子路径
 STORE_SCHEMA = "fde/template-catalog"
@@ -392,3 +409,284 @@ def list_templates(
 
     items.sort(key=lambda e: (e["template_id"], e["version"]))
     return items
+
+
+# ================================================================ v1.9.0 框架无关知识资产包导入导出
+
+
+def _now_pack_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _safe_pack_slug(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", str(raw or "").strip()).strip("-")
+    return (cleaned or "tpl")[:64]
+
+
+def _check_pack_pii(obj: Any, path: str = "template") -> None:
+    """递归拦截外部知识资产包中携带的明显 PII（邮箱、大陆手机号、18 位身份证号）。"""
+    if isinstance(obj, str):
+        if _PII_EMAIL_RE.search(obj) or _PII_PHONE_RE.search(obj) or _PII_IDCARD_RE.search(obj):
+            raise TemplateStoreError(f"{path}: 检测到疑似明文 PII（邮箱/手机号/身份证号），拒绝导入", ERR_INVALID)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _check_pack_pii(v, f"{path}.{k}")
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _check_pack_pii(item, f"{path}[{idx}]")
+
+
+def _render_template_markdown(payload: dict[str, Any]) -> str:
+    """生成人类可读、Git 友好的 Markdown 知识资产审阅页（机器真相以同名 .json 为准，零第三方 YAML 依赖）。"""
+    fb = payload.get("product_feedback") if isinstance(payload.get("product_feedback"), dict) else {}
+    lims = payload.get("limitations") if isinstance(payload.get("limitations"), list) else []
+    lines = [
+        "---",
+        f"template_id: {payload['template_id']}",
+        f"version: {payload['version']}",
+        f"level: {payload['level']}",
+        f"owner: {payload['owner']}",
+        "framework_binding: none",
+        "---",
+        "",
+        f"# {payload['name']}",
+        "",
+        f"- **Template ID**: `{payload['template_id']}`",
+        f"- **Version**: `{payload['version']}`",
+        f"- **Level**: `{payload['level']}`",
+        f"- **Measured At**: `{payload['measured_at']}`",
+        f"- **Evaluation Ref**: `{payload['evaluation_ref']}`",
+        "",
+        "## Limitations",
+    ]
+    for item in lims:
+        lines.append(f"- {item}")
+    lines.extend(["", "## Product Feedback"])
+    for key in ("knowledge_refs", "component_refs", "lesson_refs"):
+        vals = fb.get(key) if isinstance(fb.get(key), list) else []
+        lines.append(f"- **{key}**: {', '.join(str(v) for v in vals) if vals else '—'}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _compute_pack_sha(entries: list[dict[str, Any]]) -> str:
+    ordered = sorted(entries, key=lambda x: str(x["path"]))
+    blob = json.dumps(ordered, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def export_template_pack(
+    data_dir: Path,
+    out_zip: Path,
+    *,
+    template_id: str = "",
+) -> dict[str, Any]:
+    """将只读模板库导出为框架无关、气隙可迁移的知识资产包（JSON+JSONL 机器真相 + Markdown 审阅页 + SHA-256）。"""
+    entries = list_templates(Path(data_dir))
+    if template_id:
+        entries = [e for e in entries if e["template_id"] == template_id]
+    if not entries:
+        raise TemplateStoreError("模板库中无可导出的模板版本（not_found）", ERR_NOT_FOUND)
+
+    members: dict[str, bytes] = {}
+    reuse_lines: list[str] = []
+    exported_ids: list[str] = []
+
+    for ent in entries:
+        payload = get_template(Path(data_dir), ent["template_id"], ent["version"])
+        slug = f"{_safe_pack_slug(payload['template_id'])}@{_safe_pack_slug(payload['version'])}"
+        json_rel = f"templates/{slug}.json"
+        md_rel = f"templates/{slug}.md"
+        members[json_rel] = _canonical_bytes(payload)
+        members[md_rel] = _render_template_markdown(payload).encode("utf-8")
+        exported_ids.append(f"{payload['template_id']}@{payload['version']}")
+        for ev in payload.get("reuse_evidence") or []:
+            if isinstance(ev, dict):
+                reuse_lines.append(
+                    json.dumps(
+                        {
+                            "template_id": payload["template_id"],
+                            "version": payload["version"],
+                            "customer_ref": str(ev.get("customer_ref") or ""),
+                            "success": bool(ev.get("success", False)),
+                            "evidence_ref": str(ev.get("evidence_ref") or ""),
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+                )
+
+    members["reuse-evidence.jsonl"] = ("\n".join(reuse_lines) + ("\n" if reuse_lines else "")).encode("utf-8")
+    file_entries = [
+        {
+            "path": name,
+            "sha256": hashlib.sha256(members[name]).hexdigest(),
+            "bytes": len(members[name]),
+        }
+        for name in sorted(members)
+    ]
+    pack_sha = _compute_pack_sha(file_entries)
+    exported_at = _now_pack_iso()
+    manifest = {
+        "schema_version": TEMPLATE_PACK_SCHEMA,
+        "framework_binding": "none",
+        "exported_at": exported_at,
+        "template_count": len(entries),
+        "templates": exported_ids,
+        "file_count": len(file_entries),
+        "files": file_entries,
+        "pack_sha256": pack_sha,
+    }
+    manifest_bytes = _canonical_bytes(manifest)
+
+    target = Path(out_zip)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name in sorted(members):
+                zf.writestr(name, members[name])
+            zf.writestr(_PACK_MANIFEST, manifest_bytes)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    return {
+        "schema_version": TEMPLATE_PACK_SCHEMA,
+        "framework_binding": "none",
+        "exported_at": exported_at,
+        "template_count": len(entries),
+        "templates": exported_ids,
+        "file_count": len(file_entries),
+        "pack_sha256": pack_sha,
+        "filename": target.name,
+        "bytes": target.stat().st_size,
+    }
+
+
+def import_template_pack(
+    data_dir: Path,
+    zip_path: Path,
+    *,
+    imported_by: str = "fde@local",
+) -> dict[str, Any]:
+    """全量预校验并防伪造导入框架无关知识资产包（强制降级 level='pattern'，外部复用证据不计入本地晋升）。"""
+    path = Path(zip_path)
+    if not path.is_file():
+        raise TemplateStoreError("模板资产包不存在（not_found）", ERR_NOT_FOUND)
+    try:
+        zf_ctx = zipfile.ZipFile(path, mode="r")
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise TemplateStoreError("模板资产包不是合法 ZIP 文件", ERR_CORRUPT) from exc
+
+    parsed_templates: list[dict[str, Any]] = []
+    with zf_ctx as zf:
+        infos = zf.infolist()
+        if not infos or len(infos) > _MAX_PACK_FILES:
+            raise TemplateStoreError("模板资产包成员数量越界", ERR_INVALID)
+        total_bytes = 0
+        seen: set[str] = set()
+        for info in infos:
+            name = info.filename
+            if (
+                not name
+                or name.startswith(("/", "\\"))
+                or "\\" in name
+                or ".." in name.split("/")
+                or not _SAFE_PACK_MEMBER_RE.match(name)
+            ):
+                raise TemplateStoreError(f"模板资产包成员路径非法：{name}", ERR_INVALID)
+            if name in seen:
+                raise TemplateStoreError(f"模板资产包存在重复成员：{name}", ERR_CORRUPT)
+            seen.add(name)
+            total_bytes += int(info.file_size)
+            if total_bytes > _MAX_PACK_BYTES:
+                raise TemplateStoreError("模板资产包解压体积超过安全上限", ERR_INVALID)
+
+        if _PACK_MANIFEST not in seen:
+            raise TemplateStoreError(f"模板资产包缺少 {_PACK_MANIFEST}", ERR_CORRUPT)
+        try:
+            manifest = json.loads(zf.read(_PACK_MANIFEST).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, OSError) as exc:
+            raise TemplateStoreError(f"{_PACK_MANIFEST} 解析失败", ERR_CORRUPT) from exc
+        if not isinstance(manifest, dict) or manifest.get("schema_version") != TEMPLATE_PACK_SCHEMA:
+            raise TemplateStoreError("模板资产包 schema_version 不受支持", ERR_CORRUPT)
+
+        files = manifest.get("files")
+        if not isinstance(files, list) or not files:
+            raise TemplateStoreError("manifest.files 必须是非空列表", ERR_CORRUPT)
+
+        declared: set[str] = set()
+        norm_entries: list[dict[str, Any]] = []
+        for idx, ent in enumerate(files):
+            if not isinstance(ent, dict):
+                raise TemplateStoreError(f"manifest.files[{idx}] 非法", ERR_CORRUPT)
+            rel = str(ent.get("path") or "")
+            sha = str(ent.get("sha256") or "")
+            sz = ent.get("bytes")
+            if rel in declared or rel == _PACK_MANIFEST or not _SHA256_PACK_RE.match(sha) or not isinstance(sz, int):
+                raise TemplateStoreError(f"manifest.files[{idx}] 路径/哈希非法", ERR_CORRUPT)
+            declared.add(rel)
+            norm_entries.append({"path": rel, "sha256": sha, "bytes": sz})
+
+        if (seen - {_PACK_MANIFEST}) != declared:
+            raise TemplateStoreError("模板资产包实际成员与清单不一致", ERR_CORRUPT)
+        pack_sha = _compute_pack_sha(norm_entries)
+        if str(manifest.get("pack_sha256") or "") != pack_sha:
+            raise TemplateStoreError("模板资产包 pack_sha256 校验失败", ERR_CORRUPT)
+
+        # 第一阶段：全量内存哈希核验 + PII 扫描 + 契约预检（全部通过才允许写盘）
+        for ent in norm_entries:
+            raw = zf.read(ent["path"])
+            if len(raw) != ent["bytes"] or hashlib.sha256(raw).hexdigest() != ent["sha256"]:
+                raise TemplateStoreError(f"成员 {ent['path']} 字节哈希不匹配", ERR_CORRUPT)
+            if ent["path"].startswith("templates/") and ent["path"].endswith(".json"):
+                try:
+                    obj = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+                except (ValueError, UnicodeDecodeError) as exc:
+                    raise TemplateStoreError(f"{ent['path']} JSON 非法", ERR_CORRUPT) from exc
+                if not isinstance(obj, dict):
+                    raise TemplateStoreError(f"{ent['path']} 顶层必须是对象", ERR_INVALID)
+                _check_pack_pii(obj, ent["path"])
+                # P0-6 防伪造升格：外部导入一律强制降级为 pattern，清空外部复用证据（仅留计数 provenance）
+                claimed_level = str(obj.get("level") or "pattern")
+                ext_reuse_cnt = len(obj.get("reuse_evidence") or []) if isinstance(obj.get("reuse_evidence"), list) else 0
+                sanitized = dict(obj)
+                sanitized["level"] = "pattern"
+                sanitized["reuse_evidence"] = []
+                sanitized["imported_provenance"] = {
+                    "source_pack_sha256": pack_sha,
+                    "claimed_level": claimed_level,
+                    "downgraded_to_pattern": claimed_level != "pattern",
+                    "external_reuse_count_excluded": ext_reuse_cnt,
+                    "imported_by": str(imported_by or "fde@local")[:120],
+                    "imported_at": _now_pack_iso(),
+                }
+                check_template(sanitized)
+                parsed_templates.append(sanitized)
+
+    if not parsed_templates:
+        raise TemplateStoreError("模板资产包不含任何可导入模板 JSON", ERR_INVALID)
+
+    # 第二阶段：逐一不可变落盘（version_conflict 立即 fail-closed 拒绝覆盖）
+    imported_results: list[dict[str, Any]] = []
+    for tpl in parsed_templates:
+        saved = save_template(Path(data_dir), tpl)
+        imported_results.append(
+            {
+                "template_id": saved["template_id"],
+                "version": saved["version"],
+                "level": tpl["level"],
+                "downgraded_from": tpl["imported_provenance"]["claimed_level"],
+                "external_reuse_excluded": tpl["imported_provenance"]["external_reuse_count_excluded"],
+                "already_present": bool(saved["idempotent"]),
+            }
+        )
+
+    return {
+        "schema_version": TEMPLATE_PACK_SCHEMA,
+        "pack_sha256": pack_sha,
+        "imported_count": len(imported_results),
+        "templates": imported_results,
+    }

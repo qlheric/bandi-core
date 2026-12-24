@@ -23,7 +23,7 @@ import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from v2.portal import snapshots as portal_snapshots
 
@@ -346,10 +346,495 @@ def verify_handover_bundle(zip_path: Path) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# v1.9.0：ALCOA+ 离线合规证据包导出与独立验真（100% 复用既有脱敏/防 XSS/Zip 安全/事件链核验原语）
+# ---------------------------------------------------------------------------
+COMPLIANCE_PACK_SCHEMA_VERSION = "fde-compliance-pack-v1"
+COMPLIANCE_AUDIENCES = ("client", "internal_review")
+COMPLIANCE_PROFILES = ("standard", "alcoa_plus", "finance_strict")
+
+
+def _build_alcoa_matrix(
+    *,
+    detail: Mapping[str, Any],
+    events_count: int,
+    published_snap: Mapping[str, Any] | None,
+    profile: str,
+    audience: str,
+) -> list[dict[str, Any]]:
+    """构造 ALCOA+ 九维证据索引矩阵（诚实标注：维度映射证据索引，非监管机构合规认证）。"""
+    readiness = detail.get("readiness") or {}
+    gates = detail.get("delivery_gates") or {}
+    ext = detail.get("external_receipts_summary") or {}
+    vg = (detail.get("vendor_governance") or {}).get("vendor_gate") or {}
+    eval_sum = detail.get("eval_summary") or {}
+    manifest = detail.get("solution_manifest") or {}
+    ard = detail.get("ard") or {}
+    evidence_list = detail.get("evidence") or []
+
+    return [
+        {
+            "principle": "Attributable（可归属）",
+            "status": "evidenced" if (events_count > 0 or bool(readiness.get("go_live_approvals"))) else "partial",
+            "evidence_summary": (
+                f"事件链具名记录 {events_count} 条；Portal 双签审批 {len(readiness.get('go_live_approvals') or [])} 条；"
+                f"供应商独立复核提交 {vg.get('submissions_count', 0)} 份"
+            ),
+        },
+        {
+            "principle": "Legible（清晰可读）",
+            "status": "evidenced",
+            "evidence_summary": "离线单文件零外链 UTF-8 HTML + 规范化 sort_keys JSON 清单（气隙双击可读）",
+        },
+        {
+            "principle": "Contemporaneous（同步记录）",
+            "status": "evidenced" if events_count > 0 else "partial",
+            "evidence_summary": f"events.jsonl 单调递增 sequence 与 ISO-8601 UTC 时间戳共 {events_count} 条",
+        },
+        {
+            "principle": "Original（原始可溯）",
+            "status": "evidenced" if (events_count > 0 or published_snap or int(ext.get("total_count") or 0) > 0) else "partial",
+            "evidence_summary": (
+                f"Portal 不可变快照={(str((published_snap or {}).get('snapshot_sha256') or '')[:12] or '未发布')}；"
+                f"原始字节 SHA-256 外部回执 {ext.get('total_count', 0)} 份（含回滚指令计数，绝不自动执行）"
+            ),
+        },
+        {
+            "principle": "Accurate（准确复算）",
+            "status": "evidenced" if (int(eval_sum.get("total_runs") or 0) > 0 or int(ext.get("verified_vendor_eval_count") or 0) > 0) else "partial",
+            "evidence_summary": (
+                f"确定性 EvalRun {eval_sum.get('total_runs', 0)} 批；已核验外部盲测回执 {ext.get('verified_vendor_eval_count', 0)} 份；"
+                f"l3_acceptance=false / dba_reviewed=false（诚实披露）"
+            ),
+        },
+        {
+            "principle": "Complete（完整覆盖）",
+            "status": "evidenced" if bool(gates.get("release_ready")) else "incomplete",
+            "evidence_summary": (
+                f"release_ready={bool(gates.get('release_ready'))}；未清阻塞项 {len(gates.get('release_blockers') or [])} 项；"
+                f"可见证据 {len(evidence_list)} 条（受众={audience}）"
+            ),
+        },
+        {
+            "principle": "Consistent（前后一致）",
+            "status": "evidenced" if (ard.get("status") == "locked" and (not manifest or manifest.get("status") == "valid")) else "partial",
+            "evidence_summary": (
+                f"ARD v{ard.get('version', '—')} ({ard.get('status', 'missing')})；"
+                f"SolutionManifest={manifest.get('version', '未配置') if isinstance(manifest, Mapping) else '未配置'}；"
+                f"合规口径={profile}"
+            ),
+        },
+        {
+            "principle": "Enduring（持久防篡改）",
+            "status": "evidenced",
+            "evidence_summary": "整包 bundle_sha256 + 逐文件 SHA-256 清单 + 全量 HTML 校验 + events.jsonl 哈希链核验",
+        },
+        {
+            "principle": "Available（气隙可用）",
+            "status": "evidenced",
+            "evidence_summary": "纯标准库离线 ZIP 与零外链零脚本 HTML，脱离班底环境可独立运行 compliance-pack-verify 验真",
+        },
+    ]
+
+
+def _render_compliance_html(evidence_doc: Mapping[str, Any]) -> str:
+    """复用 handover_report 的转义与内联 CSS，渲染零外链、零脚本、防 XSS 的离线合规证据 HTML。"""
+    from . import handover_report
+
+    esc = handover_report._esc
+    eng = evidence_doc["engagement"]
+    gates = evidence_doc["delivery_gates"]
+    vg = (evidence_doc.get("vendor_governance") or {}).get("vendor_gate") or {}
+    ext = evidence_doc.get("external_receipts") or {}
+    matrix = evidence_doc.get("alcoa_matrix") or []
+    ev_rows = evidence_doc.get("evidence_index") or []
+    blockers = gates.get("release_blockers") or []
+
+    matrix_html = "".join(
+        f"<tr><td><strong>{esc(row['principle'])}</strong></td>"
+        f"<td>{handover_report._badge(row['status'], 'ok' if row['status'] == 'evidenced' else 'warn')}</td>"
+        f"<td>{esc(row['evidence_summary'])}</td></tr>"
+        for row in matrix
+    )
+    ev_html = "".join(
+        f"<tr><td><code>{esc(it.get('evidence_id'))}</code></td>"
+        f"<td>{esc(it.get('kind'))}</td>"
+        f"<td>{esc(it.get('visibility'))}</td>"
+        f"<td><code>{esc(str(it.get('sha256') or '')[:16])}</code></td>"
+        f"<td>{esc(handover_report._safe_ref_label(it.get('ref')))}</td></tr>"
+        for it in ev_rows
+    ) or '<tr><td colspan="5">当前受众视图无可见证据条目</td></tr>'
+
+    blocker_html = (
+        "<ul class=\"clean\">" + "".join(f"<li><code>{esc(b)}</code></li>" for b in blockers) + "</ul>"
+        if blockers
+        else "<p>无未清阻塞项。</p>"
+    )
+
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="zh-CN">\n<head>\n<meta charset="utf-8" />\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1" />\n'
+        f"<title>班底 Bandi · ALCOA+ 离线合规证据包 · {esc(eng['engagement_id'])}</title>\n"
+        f"<style>{handover_report._INLINE_CSS}</style>\n"
+        "</head>\n<body>\n<div class=\"wrap\">\n"
+        "<div class=\"hero\">\n"
+        f"<div class=\"hero__kicker\">BANDI FDE · OFFLINE COMPLIANCE EVIDENCE PACK ({esc(evidence_doc['compliance_profile'].upper())})</div>\n"
+        f"<h1>{esc(eng['title'])}</h1>\n"
+        "<div class=\"hero__meta\">"
+        f"<span>项目：<code>{esc(eng['engagement_id'])}</code></span>"
+        f"<span>客户：{esc(eng.get('customer') or '—')}</span>"
+        f"<span>受众：<code>{esc(evidence_doc['audience'])}</code></span>"
+        f"<span>视角：<code>{esc(evidence_doc['operating_mode'])}</code></span>"
+        f"<span>导出时间：{esc(evidence_doc['exported_at'])}</span>"
+        "</div>\n</div>\n"
+        "<div class=\"honesty\"><strong>诚实合规声明：</strong>"
+        "本报告为 ALCOA+ 九维映射的离线证据索引，<strong>不构成监管机构合规认证</strong>；"
+        "始终如实标注 <code>regulatory_certification=false</code>、"
+        "<code>l3_acceptance=false</code>、<code>dba_reviewed=false</code>。"
+        "</div>\n"
+        "<div class=\"card\"><h2>1. 核心门禁与外部回执态势</h2><div class=\"grid\">"
+        f"<div class=\"kpi\"><div class=\"kpi__label\">客户双签 client_approved</div><div class=\"kpi__val\">{handover_report._bool_badge(bool(gates.get('client_approved')))}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi__label\">发布就绪 release_ready</div><div class=\"kpi__val\">{handover_report._bool_badge(bool(gates.get('release_ready')))}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi__label\">供应商门禁 vendor_gate</div><div class=\"kpi__val\">{esc(vg.get('status', 'not_required'))}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi__label\">外部只读回执（已核验/总计）</div><div class=\"kpi__val\">{esc(ext.get('verified_vendor_eval_count', 0))} / {esc(ext.get('total_count', 0))}</div></div>"
+        f"</div><h3>当前阻塞项</h3>{blocker_html}</div>\n"
+        "<div class=\"card\"><h2>2. ALCOA+ 九维证据映射矩阵</h2>"
+        "<table><thead><tr><th>维度</th><th>状态</th><th>证据摘要</th></tr></thead>"
+        f"<tbody>{matrix_html}</tbody></table></div>\n"
+        "<div class=\"card\"><h2>3. 脱敏证据索引（受众白名单过滤）</h2>"
+        "<table><thead><tr><th>Evidence ID</th><th>类型</th><th>可见性</th><th>SHA-256 前缀</th><th>逻辑引用</th></tr></thead>"
+        f"<tbody>{ev_html}</tbody></table></div>\n"
+        "<div class=\"footer\">班底 Bandi FDE · 纯离线零外链合规证据包 · 请使用 "
+        "<code>fde.py compliance-pack-verify &lt;pack.zip&gt;</code> 独立核验全包 SHA-256 与事件哈希链</div>\n"
+        "</div>\n</body>\n</html>\n"
+    )
+
+
+def export_compliance_pack(
+    data_dir: Path,
+    engagement_id: str,
+    out_zip: Path,
+    *,
+    profile: str = "alcoa_plus",
+    audience: str = "client",
+    html_out: Path | None = None,
+) -> dict[str, Any]:
+    """复用交接包安全原语，一键导出离线 ALCOA+ 合规证据包（ZIP 含全量 HTML + JSON + 事件链 + SHA-256 清单）。"""
+    eid = str(engagement_id or "").strip()
+    if not eid or not _SAFE_ID_RE.match(eid) or ".." in eid:
+        raise BundleError("invalid", "engagement_id 非法")
+    clean_profile = str(profile or "alcoa_plus").strip().lower()
+    if clean_profile not in COMPLIANCE_PROFILES:
+        raise BundleError("invalid", f"profile 必须是 {COMPLIANCE_PROFILES}")
+    clean_audience = str(audience or "client").strip().lower()
+    if clean_audience not in COMPLIANCE_AUDIENCES:
+        raise BundleError("invalid", f"audience 必须是 {COMPLIANCE_AUDIENCES}")
+    include_internal = clean_audience == "internal_review"
+
+    try:
+        detail = fde_api.engagement_detail(Path(data_dir), eid)
+    except (KeyError, ValueError) as exc:
+        raise BundleError("not_found", f"Engagement 不存在：{eid}") from exc
+
+    manifest = detail.get("solution_manifest")
+    if isinstance(manifest, dict) and manifest.get("status") == "corrupt":
+        raise BundleError("manifest_corrupt", "SolutionManifest 已损坏，拒绝导出合规证据包")
+
+    ext_summary = detail.get("external_receipts_summary") or {}
+    if ext_summary.get("status") == "corrupt":
+        raise BundleError("corrupt", "外部只读回执存在磁盘篡改或损坏，拒绝导出合规证据包")
+
+    vg_summary = detail.get("vendor_governance") or {}
+    if (vg_summary.get("vendor_gate") or {}).get("status") == "corrupt":
+        raise BundleError("corrupt", "供应商治理账本已损坏，拒绝导出合规证据包")
+
+    log_path = fde_events.event_log_path(Path(data_dir), eid)
+    events_bytes: bytes | None = None
+    events_count = 0
+    if log_path.is_file():
+        try:
+            records = fde_events.load_events(Path(data_dir), eid)
+        except (fde_events.EventLogError, OSError, ValueError) as exc:
+            raise BundleError("event_log_corrupt", "事件账已损坏，拒绝导出合规证据包") from exc
+        if records:
+            events_bytes = log_path.read_bytes()
+            events_count = len(records)
+
+    published_snap = _collect_published_snapshot(Path(data_dir), eid)
+    sanitized_evidence = _sanitize_evidence_list(
+        detail.get("evidence") or [], include_internal=include_internal
+    )
+    # 剥离外部回执任何多余字段，只保留严格白名单脱敏摘要（绝不含 task_catalog 或原始 PII）
+    sanitized_ext_items = [
+        {
+            "receipt_kind": str(it.get("receipt_kind") or ""),
+            "receipt_sha256": str(it.get("receipt_sha256") or ""),
+            "producer": str(it.get("producer") or ""),
+            "verdict": str(it.get("verdict") or ""),
+            "verification_status": str(it.get("verification_status") or ""),
+            "imported_at": str(it.get("imported_at") or ""),
+            "rollback_commands_count": int(it.get("rollback_commands_count") or 0),
+        }
+        for it in (ext_summary.get("items") or [])
+        if isinstance(it, Mapping)
+    ]
+
+    exported_at = _now_iso()
+    op_profile = detail.get("operating_profile") or {}
+    alcoa_matrix = _build_alcoa_matrix(
+        detail=detail,
+        events_count=events_count,
+        published_snap=published_snap,
+        profile=clean_profile,
+        audience=clean_audience,
+    )
+
+    evidence_doc: dict[str, Any] = {
+        "schema_version": COMPLIANCE_PACK_SCHEMA_VERSION,
+        "compliance_profile": clean_profile,
+        "audience": clean_audience,
+        "include_internal": include_internal,
+        "operating_mode": str(op_profile.get("operating_mode") or "delivery"),
+        "exported_at": exported_at,
+        "regulatory_certification": False,
+        "l3_acceptance": False,
+        "dba_reviewed": False,
+        "non_claims": [
+            "本合规证据包为 ALCOA+ 维度映射证据索引，不替代监管机构或独立 QA/DBA 签认（regulatory_certification=false）",
+            "外部回执的 rollback_commands 仅作只读计数展示，绝不自动执行；l3_acceptance=false, dba_reviewed=false",
+        ],
+        "engagement": {
+            **detail["engagement"],
+            "intake": _sanitize_intake(detail.get("intake") or {}, include_internal=include_internal),
+        },
+        "ard_summary": (
+            {
+                "version": detail["ard"].get("version"),
+                "status": detail["ard"].get("status"),
+                "ac_count": len(detail["ard"].get("acceptance") or []),
+            }
+            if isinstance(detail.get("ard"), Mapping)
+            else None
+        ),
+        "delivery_gates": detail["delivery_gates"],
+        "readiness_summary": {
+            "published": bool((detail.get("readiness") or {}).get("published")),
+            "client_approved": bool((detail.get("readiness") or {}).get("client_approved")),
+            "snapshot_sha256": str((published_snap or {}).get("snapshot_sha256") or ""),
+        },
+        "events_count": events_count,
+        "evidence_index": sanitized_evidence,
+        "external_receipts": {
+            "total_count": int(ext_summary.get("total_count") or 0),
+            "data_quality_count": int(ext_summary.get("data_quality_count") or 0),
+            "vendor_eval_count": int(ext_summary.get("vendor_eval_count") or 0),
+            "verified_vendor_eval_count": int(ext_summary.get("verified_vendor_eval_count") or 0),
+            "items": sanitized_ext_items,
+        },
+        "vendor_governance": {
+            "vendor_gate": dict(vg_summary.get("vendor_gate") or {}),
+            "trusted_benchmarks_count": len(vg_summary.get("trusted_benchmarks") or []),
+            "submissions_count": len(vg_summary.get("submissions") or []),
+        },
+        "alcoa_matrix": alcoa_matrix,
+    }
+
+    html_text = _render_compliance_html(evidence_doc)
+    html_bytes = html_text.encode("utf-8")
+
+    members: dict[str, bytes] = {
+        "compliance-evidence.json": _canonical_bytes(evidence_doc),
+        "compliance-report.html": html_bytes,
+    }
+    if isinstance(manifest, dict) and manifest.get("status") == "valid":
+        members["solution-manifest.json"] = _canonical_bytes(manifest)
+    if published_snap is not None:
+        members["published-snapshot.json"] = _canonical_bytes(published_snap)
+    if events_bytes is not None:
+        members["events.jsonl"] = events_bytes
+
+    file_entries = [
+        {"path": name, "sha256": _sha256_bytes(members[name]), "bytes": len(members[name])}
+        for name in sorted(members)
+    ]
+    bundle_sha = _compute_bundle_sha256(file_entries)
+    pack_manifest = {
+        "schema_version": COMPLIANCE_PACK_SCHEMA_VERSION,
+        "engagement_id": eid,
+        "compliance_profile": clean_profile,
+        "audience": clean_audience,
+        "exported_at": exported_at,
+        "include_internal": include_internal,
+        "events_count": events_count,
+        "file_count": len(file_entries),
+        "files": file_entries,
+        "html_sha256": _sha256_bytes(html_bytes),
+        "bundle_sha256": bundle_sha,
+        "regulatory_certification": False,
+        "l3_acceptance": False,
+        "dba_reviewed": False,
+    }
+    manifest_bytes = _canonical_bytes(pack_manifest)
+
+    target = Path(out_zip)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name in sorted(members):
+                zf.writestr(name, members[name])
+            zf.writestr(MANIFEST_FILENAME, manifest_bytes)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    if html_out is not None:
+        hp = Path(html_out)
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        hp.write_bytes(html_bytes)
+
+    return {
+        "schema_version": COMPLIANCE_PACK_SCHEMA_VERSION,
+        "engagement_id": eid,
+        "compliance_profile": clean_profile,
+        "audience": clean_audience,
+        "exported_at": exported_at,
+        "file_count": len(file_entries),
+        "events_count": events_count,
+        "html_sha256": _sha256_bytes(html_bytes),
+        "bundle_sha256": bundle_sha,
+        "filename": target.name,
+        "bytes": target.stat().st_size,
+        "regulatory_certification": False,
+        "l3_acceptance": False,
+        "dba_reviewed": False,
+    }
+
+
+def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
+    """独立离线验真 ALCOA+ 合规证据包（全量 ZIP/JSON/完整 HTML/零外链零脚本/事件链哈希校验）。"""
+    path = Path(zip_path)
+    if not path.is_file():
+        raise BundleError("not_found", "合规证据包文件不存在")
+    try:
+        zf_ctx = zipfile.ZipFile(path, mode="r")
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise BundleError("corrupt", "合规证据包不是合法 ZIP 文件") from exc
+
+    with zf_ctx as zf:
+        infos = zf.infolist()
+        if not infos or len(infos) > MAX_BUNDLE_FILES:
+            raise BundleError("unsafe_archive", "合规证据包成员数量越界")
+        total_uncompressed = 0
+        seen: set[str] = set()
+        for info in infos:
+            _check_safe_member_name(info.filename)
+            if info.filename in seen:
+                raise BundleError("corrupt", f"合规证据包存在重复成员：{info.filename}")
+            seen.add(info.filename)
+            total_uncompressed += int(info.file_size)
+            if total_uncompressed > MAX_BUNDLE_UNCOMPRESSED_BYTES:
+                raise BundleError("unsafe_archive", "合规证据包解压体积超过安全上限")
+
+        if MANIFEST_FILENAME not in seen:
+            raise BundleError("corrupt", f"缺少 {MANIFEST_FILENAME}")
+        try:
+            manifest = json.loads(zf.read(MANIFEST_FILENAME).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, OSError) as exc:
+            raise BundleError("corrupt", f"{MANIFEST_FILENAME} 解析失败") from exc
+        if not isinstance(manifest, dict) or manifest.get("schema_version") != COMPLIANCE_PACK_SCHEMA_VERSION:
+            raise BundleError("corrupt", "合规证据包 schema_version 不受支持")
+
+        eid = str(manifest.get("engagement_id") or "").strip()
+        if not eid or not _SAFE_ID_RE.match(eid):
+            raise BundleError("corrupt", "manifest engagement_id 非法")
+
+        files = manifest.get("files")
+        if not isinstance(files, list) or not files:
+            raise BundleError("corrupt", "manifest files 必须是非空列表")
+
+        declared_names: set[str] = set()
+        normalized_entries: list[dict[str, Any]] = []
+        for idx, entry in enumerate(files):
+            if not isinstance(entry, dict):
+                raise BundleError("corrupt", f"files[{idx}] 必须是对象")
+            rel = str(entry.get("path") or "")
+            _check_safe_member_name(rel)
+            if rel == MANIFEST_FILENAME or rel in declared_names:
+                raise BundleError("corrupt", f"files[{idx}] 路径非法或重复：{rel}")
+            declared_names.add(rel)
+            expected_sha = str(entry.get("sha256") or "")
+            expected_bytes = entry.get("bytes")
+            if not _SHA256_RE.match(expected_sha) or not isinstance(expected_bytes, int) or expected_bytes < 0:
+                raise BundleError("corrupt", f"files[{idx}] 摘要或字节数非法")
+            normalized_entries.append({"path": rel, "sha256": expected_sha, "bytes": expected_bytes})
+
+        if not {"compliance-evidence.json", "compliance-report.html"} <= declared_names:
+            raise BundleError("corrupt", "合规证据包缺少必填成员 compliance-evidence.json 或 compliance-report.html")
+
+        actual_data_names = seen - {MANIFEST_FILENAME}
+        if actual_data_names != declared_names:
+            raise BundleError("integrity_error", "合规证据包成员与清单不一致")
+
+        computed_bundle_sha = _compute_bundle_sha256(normalized_entries)
+        if str(manifest.get("bundle_sha256") or "") != computed_bundle_sha:
+            raise BundleError("integrity_error", "bundle_sha256 校验失败")
+
+        events_verified = False
+        html_sha = ""
+        for entry in normalized_entries:
+            raw = zf.read(entry["path"])
+            if len(raw) != entry["bytes"] or _sha256_bytes(raw) != entry["sha256"]:
+                raise BundleError("integrity_error", f"成员 {entry['path']} 哈希或长度不匹配")
+            if entry["path"] == "compliance-report.html":
+                html_text = raw.decode("utf-8")
+                if re.search(r"(?i)<script\b|https?://", html_text):
+                    raise BundleError("integrity_error", "compliance-report.html 违反零外链/零脚本安全基线")
+                html_sha = entry["sha256"]
+                if str(manifest.get("html_sha256") or "") != html_sha:
+                    raise BundleError("integrity_error", "manifest.html_sha256 不匹配")
+            if entry["path"] == "compliance-evidence.json":
+                ev_doc = json.loads(raw.decode("utf-8"))
+                if not isinstance(ev_doc, dict) or ev_doc.get("schema_version") != COMPLIANCE_PACK_SCHEMA_VERSION:
+                    raise BundleError("integrity_error", "compliance-evidence.json 结构非法")
+            if entry["path"] == "events.jsonl":
+                lines = [ln for ln in raw.decode("utf-8").splitlines() if ln.strip()]
+                parsed = [json.loads(ln) for ln in lines]
+                if not fde_events.verify_events(parsed, eid):
+                    raise BundleError("integrity_error", "归档内 events.jsonl 哈希链校验失败")
+                events_verified = True
+            if entry["path"] == "solution-manifest.json":
+                sm = json.loads(raw.decode("utf-8"))
+                fde_manifest.validate_solution_manifest(sm)
+
+    return {
+        "valid": True,
+        "schema_version": COMPLIANCE_PACK_SCHEMA_VERSION,
+        "engagement_id": eid,
+        "compliance_profile": str(manifest.get("compliance_profile") or ""),
+        "audience": str(manifest.get("audience") or ""),
+        "exported_at": str(manifest.get("exported_at") or ""),
+        "file_count": len(normalized_entries),
+        "html_sha256": html_sha,
+        "bundle_sha256": computed_bundle_sha,
+        "events_verified": events_verified,
+        "regulatory_certification": False,
+        "l3_acceptance": False,
+        "dba_reviewed": False,
+    }
+
+
 __all__ = [
     "BUNDLE_SCHEMA_VERSION",
+    "COMPLIANCE_AUDIENCES",
+    "COMPLIANCE_PACK_SCHEMA_VERSION",
+    "COMPLIANCE_PROFILES",
     "MANIFEST_FILENAME",
     "BundleError",
+    "export_compliance_pack",
     "export_handover_bundle",
+    "verify_compliance_pack",
     "verify_handover_bundle",
 ]

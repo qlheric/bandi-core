@@ -11,6 +11,7 @@ from typing import Any
 from v2.fde import airgap_ops as fde_airgap
 from v2.fde import data_lifecycle as fde_lifecycle_ops
 from v2.fde import external_receipts as fde_ext_receipts
+from v2.fde import handover_bundle as fde_handover_bundle
 from v2.fde import index_advisor as fde_index_advisor
 from v2.fde import local_executor as fde_local_exec
 from v2.fde import preflight as fde_preflight
@@ -19,6 +20,7 @@ from v2.fde import sla_triage_accelerator as fde_sla_triage
 from v2.fde import team_auth as fde_team_auth
 from v2.fde import template_extract as fde_tpl_extract
 from v2.fde import template_lifecycle as fde_tpl_life
+from v2.fde import template_store as fde_tpl_store
 from v2.fde import vendor_governance as fde_vendor_gov
 
 from .common import REPO_ROOT, emit
@@ -210,6 +212,30 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
 
     p_vst = sub.add_parser("vendor-status", parents=[common], help="只读查看 Engagement 双视角配置、外部回执与供应商准入态势")
     p_vst.add_argument("engagement")
+
+    # v1.9.0：ALCOA+ 离线合规证据包导出/验真 & 框架无关知识资产包导出/导入
+    p_cpe = sub.add_parser(
+        "compliance-pack-export",
+        aliases=["export-compliance-pack"],
+        parents=[common],
+        help="复用交接引擎一键导出离线 ALCOA+ 合规证据包（HTML+JSON+事件链+SHA-256，v1.9.0）",
+    )
+    p_cpe.add_argument("engagement")
+    p_cpe.add_argument("--out", required=True, help="输出 ZIP 路径")
+    p_cpe.add_argument("--profile", default="alcoa_plus", choices=("standard", "alcoa_plus", "finance_strict"))
+    p_cpe.add_argument("--audience", default="client", choices=("client", "internal_review"))
+    p_cpe.add_argument("--html-out", default="", help="可选：同步另存一份单文件离线 HTML 报告")
+
+    p_cpv = sub.add_parser("compliance-pack-verify", parents=[common], help="独立离线验真 ALCOA+ 合规证据包（SHA-256、零外链零脚本与事件哈希链）")
+    p_cpv.add_argument("pack", help="待验真合规证据包 ZIP 路径")
+
+    p_texp = sub.add_parser("template-export", parents=[common], help="将只读模板库导出为框架无关便携知识资产包（JSON+JSONL+Markdown+SHA-256，v1.9.0）")
+    p_texp.add_argument("--out", required=True, help="输出 ZIP 路径")
+    p_texp.add_argument("--template-id", default="", help="可选：仅导出指定 template_id")
+
+    p_timp = sub.add_parser("template-import", parents=[common], help="全量预校验并防伪造导入框架无关知识资产包（强制降级 pattern + PII 拦截）")
+    p_timp.add_argument("pack", help="待导入模板资产包 ZIP 路径")
+    p_timp.add_argument("--actor", default="fde@local")
 
 
 def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | None:
@@ -649,6 +675,58 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             {"vendor_governance": vg, "external_receipts_summary": er},
             as_json,
             f"供应商治理态势（{args.engagement}）：mode={g['operating_mode']} gate_required={g['vendor_gate_required']} status={g['status']} admitted={g['admitted_count']}/{g['submissions_count']}",
+        )
+        return 0
+
+    if cmd in ("compliance-pack-export", "export-compliance-pack"):
+        html_out = Path(args.html_out) if args.html_out else None
+        meta = fde_handover_bundle.export_compliance_pack(
+            data_dir,
+            args.engagement,
+            Path(args.out),
+            profile=args.profile,
+            audience=args.audience,
+            html_out=html_out,
+        )
+        emit(
+            {"compliance_pack": meta},
+            as_json,
+            f"已导出离线合规证据包 {meta['filename']}（profile={meta['compliance_profile']}, audience={meta['audience']}, sha={meta['bundle_sha256'][:12]}, regulatory_certification=False）",
+        )
+        return 0
+
+    if cmd == "compliance-pack-verify":
+        ver = fde_handover_bundle.verify_compliance_pack(Path(args.pack))
+        emit(
+            {"verification": ver},
+            as_json,
+            f"合规证据包离线验真通过（{ver['engagement_id']}，files={ver['file_count']}，events_verified={ver['events_verified']}，sha={ver['bundle_sha256'][:12]}）",
+        )
+        return 0
+
+    if cmd == "template-export":
+        meta = fde_tpl_store.export_template_pack(
+            data_dir,
+            Path(args.out),
+            template_id=args.template_id,
+        )
+        emit(
+            {"template_pack": meta},
+            as_json,
+            f"已导出框架无关知识资产包 {meta['filename']}（templates={meta['template_count']}, sha={meta['pack_sha256'][:12]}）",
+        )
+        return 0
+
+    if cmd == "template-import":
+        res = fde_tpl_store.import_template_pack(
+            data_dir,
+            Path(args.pack),
+            imported_by=args.actor,
+        )
+        emit(
+            {"import_result": res},
+            as_json,
+            f"已导入框架无关知识资产包（count={res['imported_count']}，全部强制降级 pattern 且排除外部复用证据）",
         )
         return 0
 

@@ -119,6 +119,12 @@
       "scope": "bandi-core/v1.8.0",
       "timestamp": "2026-12-25T03:51:33+08:00",
       "note": "v1.8.0 封版：经 DeepSeek Harness (DeepSeek-V4.1-Flash max) + Claude Code (cc10 Opus 5.5 high) 双跨族架构评审并全量闭合 8 项 P0 护栏。落地独立侧挂 operating-profile.json（零侵入 engagement.json）、买方冻结基准登记与外部只读回执原始字节不可变落盘及读时重算（v2/fde/external_receipts.py，精准对齐 zhclean DataQualityReceipt v1.0 与 zh-agent-bench VendorEvalReceipt v1.0 真实契约，剥离原始 PII 与 task_catalog 盲测题面，三态 verified/unverified/rejected）、轻量供应商治理（v2/fde/vendor_governance.py，强主键防串台、SoD 独立复核、镜像复用 events.jsonl 合法事件、独立 vendor_gate 且 vendor_gate_required 默认 false 保证旧项目零回归）、7 条 engagement 前缀 scope 隔离 HTTP 路由、7 条 CLI 子命令、升级三方可选子域 Schema 同步守卫与 fde-ui VendorGovernancePanel；经 140 项专项/核心回归单测（含真实 6652 行 zh-agent-bench 回执夹具）+ fde-ui 构建（45 modules, 0 errors）+ 7/7 Chrome E2E + verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + Schema 0 漂移 + preflight exit 0 + dev_gate GREEN 验证通过；OpenSpec 活规格已归档同步；zero_external_customer_data=true、l3_acceptance=false、dba_reviewed=false、l3_real_acceptance_count=0 保持诚实口径。"
+    },
+    {
+      "signer": "老大（2026-12-25 拍板按选项 1 采纳双跨族架构评审修订蓝图，二期封版 v1.9.0 ALCOA+ 离线合规证据包、框架无关便携知识资产包与生态全仓总验）",
+      "scope": "bandi-core/v1.9.0",
+      "timestamp": "2026-12-25T04:07:47+08:00",
+      "note": "v1.9.0 封版：复用 handover_bundle 安全原语落地 ALCOA+ 单文件离线零外链合规证据包（export_compliance_pack / verify_compliance_pack，支持 client/internal_review 受众隔离、全量 HTML+JSON+事件链 SHA-256 防篡改、CLI compliance-pack-export 与别名 export-compliance-pack，诚实声明 regulatory_certification=false）、落地框架无关便携知识资产包（template_store.py export_template_pack / import_template_pack，纯 JSON+JSONL+Markdown+SHA-256 零外部依赖，全量内存预校验、PII 扫描拦截、强制降级 pattern 并清零外部 reuse_evidence、version_conflict fail-closed）、扩展 airgap_ops.py 备份恢复演练核验 operating-profile.json / vendor-governance/*.json / external-receipts/raw/<sha>.json 逐字节完整性，并同步 5 分钟 Demo 沙箱（自动产并验真双离线包）、离线展示页 docs/showcase/index.html 与私有化运维总册；经全仓 3,600 单测（0 failed, 4 skipped）+ 7/7 真 Chrome E2E + 15/15 内部自举 + 100 项目规模/并发/R4 压测（D-031 索引提速 65.4x）+ 隔离 PG16 Docker 反事实冒烟（-81.88% cost）+ 双前端生产构建（fde-ui 45 modules / fde-portal 32 modules）+ verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + 三方 Schema 0 漂移 + preflight exit 0 + dev_gate GREEN 全绿验证；OpenSpec 活规格已归档同步；zero_external_customer_data=true、l3_acceptance=false、dba_reviewed=false、l3_real_acceptance_count=0、regulatory_certification=false 保持完全诚实口径。"
     }
   ]
 }

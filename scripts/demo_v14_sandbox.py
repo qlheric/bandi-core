@@ -23,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.fde import handover_bundle, handover_report, shadow_dogfood  # noqa: E402
+from v2.fde import handover_bundle, handover_report, shadow_dogfood, template_store  # noqa: E402
 
 
 def _sha256_file(path: Path) -> str:
@@ -60,12 +60,26 @@ def prepare_demo_sandbox(
     if not html_verify.get("verified") or not zip_verify.get("valid"):
         raise shadow_dogfood.DogfoodError("artifact_verify_failed", "Demo 沙箱产物离线独立验真未通过")
 
+    # v1.9.0：同步生成并离线验真 ALCOA+ 合规证据包与框架无关知识资产包（零外部客户数据）
+    data_dir = sandbox / "data"
+    eid = str(report["engagement_id"])
+    compliance_zip = sandbox / "artifacts" / f"compliance-pack-{eid}.zip"
+    compliance_meta = handover_bundle.export_compliance_pack(
+        data_dir, eid, compliance_zip, profile="alcoa_plus", audience="client",
+    )
+    compliance_verify = handover_bundle.verify_compliance_pack(compliance_zip)
+    if not compliance_verify.get("valid"):
+        raise shadow_dogfood.DogfoodError("artifact_verify_failed", "Demo ALCOA+ 合规证据包离线验真未通过")
+
+    template_zip = sandbox / "artifacts" / "template-pack-builtins.zip"
+    template_meta = template_store.export_template_pack(data_dir, template_zip)
+
     # 严格脱敏摘要：不含本机绝对路径、不含邮箱、不含密钥
     sanitized_summary: dict[str, Any] = {
         "schema_version": "fde-demo-sandbox-v1",
-        "release_version": "1.4.0",
+        "release_version": "1.9.0",
         "executed_at": report["executed_at"],
-        "engagement_id": report["engagement_id"],
+        "engagement_id": eid,
         "passed": bool(report["passed"]),
         "steps_passed": int(report["steps_passed"]),
         "steps_total": int(report["steps_total"]),
@@ -77,6 +91,8 @@ def prepare_demo_sandbox(
             "html_report": _rel_posix(sandbox, html_path),
             "handover_bundle": _rel_posix(sandbox, zip_path),
             "backup_zip": _rel_posix(sandbox, backup_path),
+            "compliance_pack": _rel_posix(sandbox, compliance_zip),
+            "template_pack": _rel_posix(sandbox, template_zip),
         },
         "verification": {
             "html_report_verified": True,
@@ -84,6 +100,10 @@ def prepare_demo_sandbox(
             "handover_bundle_valid": True,
             "handover_bundle_sha256": _sha256_file(zip_path),
             "handover_bundle_files": int(zip_verify.get("file_count", 0)),
+            "compliance_pack_valid": True,
+            "compliance_pack_sha256": str(compliance_meta.get("bundle_sha256") or ""),
+            "template_pack_sha256": str(template_meta.get("pack_sha256") or ""),
+            "template_pack_count": int(template_meta.get("template_count") or 0),
         },
         "steps": [
             {
@@ -97,6 +117,7 @@ def prepare_demo_sandbox(
             "uv run python scripts/console.py --data-dir <SANDBOX_DATA_DIR> --no-open",
             "uv run python scripts/console.py --data-dir <SANDBOX_DATA_DIR> --portal-only --port 18087 --no-open",
             "uv run python scripts/fde.py handover-report-verify <SANDBOX_HTML_REPORT> --json",
+            "uv run python scripts/fde.py compliance-pack-verify <SANDBOX_COMPLIANCE_PACK> --json",
             "uv run python scripts/fde.py --data-dir <SANDBOX_DATA_DIR> preflight --json",
         ],
     }
@@ -113,10 +134,12 @@ def prepare_demo_sandbox(
         "summary": sanitized_summary,
         "local_paths": {
             "sandbox_dir": str(sandbox.resolve()),
-            "data_dir": str((sandbox / "data").resolve()),
+            "data_dir": str(data_dir.resolve()),
             "html_report": str(html_path.resolve()),
             "handover_bundle": str(zip_path.resolve()),
             "backup_zip": str(backup_path.resolve()),
+            "compliance_pack": str(compliance_zip.resolve()),
+            "template_pack": str(template_zip.resolve()),
         },
     }
 
