@@ -113,6 +113,12 @@
       "scope": "bandi-core/v1.7.0",
       "timestamp": "2026-12-25T02:13:11+08:00",
       "note": "v1.7.0 封版：落地私有化本地模型囚禁只读多步工具循环（v2/fde/local_readonly_tools.py + v2/fde/local_executor.py + CLI fde local-tool-run，仅开放 4 只读工作区工具，硬拒路径越界/敏感文件/非白名单写与 shell 工具并内置步数/字节/token/超时熔断与 SHA-256 证据回执）、深度双只读加速器导入（index_advisor.py pg_stat_statements CSV/JSON 脱敏与写放大/存储上限排序 + CLI index-stat-analyze；sla_triage_accelerator.py Nginx/Envoy/KV/JSONL 自动去 PII 与路径泛化日志流排障 + CLI sla-triage --baseline-log/--current-log）、多渠道企业群脱敏通知与 SSRF 防护（v2/portal/notifier.py 原生支持飞书/企微/钉钉/通用 Webhook 与 notify_ops_alert，公网强制 HTTPS 并阻断 169.254 元数据 IP，严格 fail-open），并同步修复全仓回归捕获的 3 处 v1.6.0 边界兼容与 2 处历史测试竞态；经全仓 3,593 单测（0 failed, 4 skipped）+ 7/7 真 Chrome E2E + 15/15 内部自举 + 100 项目并发/R4 压测（D-031 索引提速 70.8x）+ 隔离 PG16 Docker 反事实冒烟（-81.87% cost）+ 双前端构建 + verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + Schema 23/23 0 漂移 + preflight exit 0 + dev_gate GREEN 全绿验证；OpenSpec 活规格已自动归档同步；zero_external_customer_data=true、l3_acceptance=false、dba_reviewed=false、l3_real_acceptance_count=0 保持诚实口径。"
+    },
+    {
+      "signer": "老大（2026-12-25 拍板按选项 1 采纳双跨族架构评审修订蓝图，一期封版 v1.8.0 双视角配置、外部只读回执验真与轻量供应商治理）",
+      "scope": "bandi-core/v1.8.0",
+      "timestamp": "2026-12-25T03:51:33+08:00",
+      "note": "v1.8.0 封版：经 DeepSeek Harness (DeepSeek-V4.1-Flash max) + Claude Code (cc10 Opus 5.5 high) 双跨族架构评审并全量闭合 8 项 P0 护栏。落地独立侧挂 operating-profile.json（零侵入 engagement.json）、买方冻结基准登记与外部只读回执原始字节不可变落盘及读时重算（v2/fde/external_receipts.py，精准对齐 zhclean DataQualityReceipt v1.0 与 zh-agent-bench VendorEvalReceipt v1.0 真实契约，剥离原始 PII 与 task_catalog 盲测题面，三态 verified/unverified/rejected）、轻量供应商治理（v2/fde/vendor_governance.py，强主键防串台、SoD 独立复核、镜像复用 events.jsonl 合法事件、独立 vendor_gate 且 vendor_gate_required 默认 false 保证旧项目零回归）、7 条 engagement 前缀 scope 隔离 HTTP 路由、7 条 CLI 子命令、升级三方可选子域 Schema 同步守卫与 fde-ui VendorGovernancePanel；经 140 项专项/核心回归单测（含真实 6652 行 zh-agent-bench 回执夹具）+ fde-ui 构建（45 modules, 0 errors）+ 7/7 Chrome E2E + verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + Schema 0 漂移 + preflight exit 0 + dev_gate GREEN 验证通过；OpenSpec 活规格已归档同步；zero_external_customer_data=true、l3_acceptance=false、dba_reviewed=false、l3_real_acceptance_count=0 保持诚实口径。"
     }
   ]
 }

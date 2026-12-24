@@ -10,6 +10,7 @@ from typing import Any
 
 from v2.fde import airgap_ops as fde_airgap
 from v2.fde import data_lifecycle as fde_lifecycle_ops
+from v2.fde import external_receipts as fde_ext_receipts
 from v2.fde import index_advisor as fde_index_advisor
 from v2.fde import local_executor as fde_local_exec
 from v2.fde import preflight as fde_preflight
@@ -18,6 +19,7 @@ from v2.fde import sla_triage_accelerator as fde_sla_triage
 from v2.fde import team_auth as fde_team_auth
 from v2.fde import template_extract as fde_tpl_extract
 from v2.fde import template_lifecycle as fde_tpl_life
+from v2.fde import vendor_governance as fde_vendor_gov
 
 from .common import REPO_ROOT, emit
 
@@ -145,6 +147,69 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_demo = sub.add_parser("demo-prepare", parents=[common], help="一键生成零外部客户数据的 5 分钟隔离现场 Demo 沙箱与脱敏摘要（v1.4.0）")
     p_demo.add_argument("--sandbox", required=True, help="空沙箱输出目录（非空将 fail-closed 拒绝覆盖）")
     p_demo.add_argument("--summary-out", default="", help="可选：输出脱敏 JSON 摘要路径（不含本机绝对路径）")
+
+    # v1.8.0：双视角侧挂配置、买方冻结基准、外部只读回执导入与轻量供应商准入治理
+    p_prof = sub.add_parser("profile-set", parents=[common], help="配置 Engagement 独立双视角（delivery/buyer_governance/hybrid）与合规口径（v1.8.0）")
+    p_prof.add_argument("engagement")
+    p_prof.add_argument("--mode", default="delivery", choices=("delivery", "buyer_governance", "hybrid"))
+    p_prof.add_argument("--compliance", default="standard", choices=("standard", "alcoa_plus", "finance_strict"))
+    p_prof.add_argument("--vendor-gate-required", action="store_true", default=False)
+    p_prof.add_argument("--actor", default="lead@local")
+    p_prof.add_argument("--note", default="")
+
+    p_breg = sub.add_parser("benchmark-register", parents=[common], help="不可变登记买方冻结评测基准哈希与策略（v1.8.0）")
+    p_breg.add_argument("engagement")
+    p_breg.add_argument("--id", required=True, help="benchmark_id")
+    p_breg.add_argument("--scenario", required=True)
+    p_breg.add_argument("--split", default="blind", choices=("dev", "blind"))
+    p_breg.add_argument("--dataset-sha256", required=True)
+    p_breg.add_argument("--manifest-sha256", required=True)
+    p_breg.add_argument("--task-count", type=int, required=True)
+    p_breg.add_argument("--pass-rate-min", type=float, default=0.95)
+    p_breg.add_argument("--conditional-rate-min", type=float, default=0.80)
+    p_breg.add_argument("--actor", default="lead@local")
+    p_breg.add_argument("--note", default="")
+
+    p_rimp = sub.add_parser("receipt-import", parents=[common], help="验真并不可变导入外部只读回执（DataQualityReceipt / VendorEvalReceipt v1.0）")
+    p_rimp.add_argument("engagement")
+    p_rimp.add_argument("--kind", required=True, choices=("data_quality", "vendor_eval"))
+    p_rimp.add_argument("--file", required=True, help="待导入回执 JSON 文件路径")
+    p_rimp.add_argument("--source-id", default="", help="可选（data_quality）：关联 Data Opportunity Map source_id")
+    p_rimp.add_argument("--candidate-id", default="", help="多候选 vendor_eval 必填：目标 candidate_id")
+    p_rimp.add_argument("--benchmark-id", default="", help="可选（vendor_eval）：显式比对的冻结基准 ID")
+    p_rimp.add_argument("--producer", default="")
+    p_rimp.add_argument("--actor", default="fde@local")
+
+    p_vsub = sub.add_parser("vendor-submit", parents=[common], help="登记外部供应商/候选提交与制品 SHA-256（v1.8.0）")
+    p_vsub.add_argument("engagement")
+    p_vsub.add_argument("--id", required=True, help="submission_id")
+    p_vsub.add_argument("--vendor-id", required=True)
+    p_vsub.add_argument("--vendor-name", required=True)
+    p_vsub.add_argument("--candidate-id", required=True)
+    p_vsub.add_argument("--artifact-sha256", required=True)
+    p_vsub.add_argument("--benchmark-id", required=True)
+    p_vsub.add_argument("--artifact-label", default="")
+    p_vsub.add_argument("--actor", default="fde@local")
+
+    p_vbind = sub.add_parser("vendor-bind", parents=[common], help="将已验真外部评测回执不可改绑绑定至供应商提交（防串台）")
+    p_vbind.add_argument("engagement")
+    p_vbind.add_argument("submission_id")
+    p_vbind.add_argument("--receipt-sha256", required=True)
+    p_vbind.add_argument("--actor", default="fde@local")
+
+    p_vadj = sub.add_parser("vendor-adjudicate", parents=[common], help="执行供应商准入红/黄/绿独立裁决（admitted/conditional/returned，强制 SoD）")
+    p_vadj.add_argument("engagement")
+    p_vadj.add_argument("submission_id")
+    p_vadj.add_argument("--decision", required=True, choices=("admitted", "conditional", "returned"))
+    p_vadj.add_argument("--reason", required=True)
+    p_vadj.add_argument("--actor", required=True, help="裁决人（fde_lead / tenant_admin，不可与提交人相同）")
+    p_vadj.add_argument("--role", default="fde_lead", choices=("fde_lead", "tenant_admin"))
+    p_vadj.add_argument("--reviewed-by", default="", help="admitted 时必填独立复核人")
+    p_vadj.add_argument("--condition", action="append", default=[])
+    p_vadj.add_argument("--return-reason", action="append", default=[])
+
+    p_vst = sub.add_parser("vendor-status", parents=[common], help="只读查看 Engagement 双视角配置、外部回执与供应商准入态势")
+    p_vst.add_argument("engagement")
 
 
 def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | None:
@@ -451,5 +516,140 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             f"5 分钟 Demo 沙箱准备完成：{s['steps_passed']}/{s['steps_total']}（html_sha={s['verification']['html_report_sha256'][:12]}，zero_external_customer_data=True，l3_acceptance=False）",
         )
         return 0 if s["passed"] else 2
+
+    if cmd == "profile-set":
+        prof = fde_vendor_gov.save_operating_profile(
+            data_dir,
+            args.engagement,
+            operating_mode=args.mode,
+            compliance_profile=args.compliance,
+            vendor_gate_required=bool(args.vendor_gate_required),
+            actor=args.actor,
+            note=args.note,
+        )
+        emit(
+            {"operating_profile": prof},
+            as_json,
+            f"已保存双视角配置 {args.engagement}：mode={prof['operating_mode']} compliance={prof['compliance_profile']} vendor_gate_required={prof['vendor_gate_required']}",
+        )
+        return 0
+
+    if cmd == "benchmark-register":
+        bench = fde_ext_receipts.register_trusted_benchmark(
+            data_dir,
+            args.engagement,
+            benchmark_id=args.id,
+            scenario=args.scenario,
+            split=args.split,
+            dataset_sha256=args.dataset_sha256,
+            manifest_sha256=args.manifest_sha256,
+            task_count=args.task_count,
+            registered_by=args.actor,
+            gate_policy={
+                "pass_rate_min": args.pass_rate_min,
+                "conditional_rate_min": args.conditional_rate_min,
+            },
+            note=args.note,
+        )
+        emit(
+            {"benchmark": bench},
+            as_json,
+            f"已冻结登记买方基准 {bench['benchmark_id']}（split={bench['split']}, tasks={bench['task_count']}, ds={bench['dataset_sha256'][:12]}）",
+        )
+        return 0
+
+    if cmd == "receipt-import":
+        raw_bytes = Path(args.file).read_bytes()
+        if args.kind == "data_quality":
+            rec = fde_ext_receipts.import_data_quality_receipt(
+                data_dir,
+                args.engagement,
+                raw_bytes,
+                imported_by=args.actor,
+                source_id=args.source_id,
+                producer=args.producer,
+            )
+        else:
+            rec = fde_ext_receipts.import_vendor_eval_receipt(
+                data_dir,
+                args.engagement,
+                raw_bytes,
+                imported_by=args.actor,
+                candidate_id=args.candidate_id,
+                benchmark_id=args.benchmark_id,
+                producer=args.producer,
+            )
+        emit(
+            {"receipt": rec},
+            as_json,
+            f"外部回执导入完成（{rec['receipt_kind']}）：status={rec['verification_status']} verdict={rec['verdict']} sha={rec['receipt_sha256'][:12]}",
+        )
+        return 0
+
+    if cmd == "vendor-submit":
+        sub_rec = fde_vendor_gov.create_vendor_submission(
+            data_dir,
+            args.engagement,
+            submission_id=args.id,
+            vendor_id=args.vendor_id,
+            vendor_name=args.vendor_name,
+            candidate_id=args.candidate_id,
+            artifact_sha256=args.artifact_sha256,
+            benchmark_id=args.benchmark_id,
+            artifact_label=args.artifact_label,
+            submitted_by=args.actor,
+        )
+        emit(
+            {"submission": sub_rec},
+            as_json,
+            f"已登记供应商提交 {sub_rec['submission_id']}（vendor={sub_rec['vendor_id']}, candidate={sub_rec['candidate_id']}）",
+        )
+        return 0
+
+    if cmd == "vendor-bind":
+        sub_rec = fde_vendor_gov.bind_submission_receipt(
+            data_dir,
+            args.engagement,
+            args.submission_id,
+            receipt_sha256=args.receipt_sha256,
+            actor=args.actor,
+        )
+        emit(
+            {"submission": sub_rec},
+            as_json,
+            f"已不可改绑绑定回执 {sub_rec['linked_receipt_sha256'][:12]} → {sub_rec['submission_id']}",
+        )
+        return 0
+
+    if cmd == "vendor-adjudicate":
+        sub_rec = fde_vendor_gov.adjudicate_submission(
+            data_dir,
+            args.engagement,
+            args.submission_id,
+            decision=args.decision,
+            reason=args.reason,
+            adjudicator=args.actor,
+            adjudicator_role=args.role,
+            reviewed_by=args.reviewed_by,
+            conditions=args.condition or None,
+            return_reasons=args.return_reason or None,
+        )
+        emit(
+            {"submission": sub_rec},
+            as_json,
+            f"已完成供应商裁决 {sub_rec['submission_id']} → {sub_rec['status']}（已镜像写入 events.jsonl）",
+        )
+        return 0
+
+    if cmd == "vendor-status":
+        vg = fde_vendor_gov.summarize_vendor_governance(data_dir, args.engagement)
+        er = fde_ext_receipts.summarize_external_receipts(data_dir, args.engagement)
+        g = vg["vendor_gate"]
+        emit(
+            {"vendor_governance": vg, "external_receipts_summary": er},
+            as_json,
+            f"供应商治理态势（{args.engagement}）：mode={g['operating_mode']} gate_required={g['vendor_gate_required']} status={g['status']} admitted={g['admitted_count']}/{g['submissions_count']}",
+        )
+        return 0
 
     return None

@@ -2407,6 +2407,54 @@
         "test_v17_sla_triage_access_log_streams_redaction_and_cli",
         "test_v17_multichannel_notifier_payloads_ssrf_and_fail_open"
       ]
+    },
+    {
+      "id": "R-FDE-V18-DUAL-MODE-EXTERNAL-RECEIPTS-VENDOR-GOVERNANCE",
+      "text": "v1.8.0 独立双视角配置（operating-profile.json，零侵入 engagement.json）、外部只读证据回执三态验真存证（买方冻结基准登记 + DataQualityReceipt v1.0 & VendorEvalReceipt v1.0 真实契约复算与 PII/task_catalog 剥离）、轻量候选/供应商准入治理（防串台、SoD 独立裁决、events.jsonl 合法事件兼容、独立 vendor_gate 零回归）及三方可选子域 Schema 同步守卫与 fde-ui 面板",
+      "refs": [
+        {
+          "file": "v2/fde/external_receipts.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/vendor_governance.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/api.py",
+          "line": 300
+        },
+        {
+          "file": "v2/console/fde_routes_operations.py",
+          "line": 530
+        },
+        {
+          "file": "scripts/fde_cli/ops_cmds.py",
+          "line": 140
+        },
+        {
+          "file": "openspec/contracts/fde-api-v1.0.schema.json",
+          "line": 480
+        },
+        {
+          "file": "scripts/check_fde_schema_sync.py",
+          "line": 120
+        },
+        {
+          "file": "fde-ui/src/components/VendorGovernancePanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "docs/release-v1.8.0.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_v18_data_quality_receipt_zhclean_contract_pii_strip_and_consistency",
+        "test_v18_vendor_eval_receipt_verification_recompute_and_blind_strip",
+        "test_v18_vendor_governance_sod_anti_mixup_zero_regression_and_tamper_detection",
+        "test_v18_http_scope_portal_isolation_cli_and_schema_sync"
+      ]
     }
   ]
 }

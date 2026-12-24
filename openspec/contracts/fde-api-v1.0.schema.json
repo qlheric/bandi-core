@@ -478,6 +478,69 @@
           }
         }
       }
+    },
+    "operating_profile": {
+      "type": "object",
+      "required": ["operating_mode", "compliance_profile", "vendor_gate_required", "status"],
+      "properties": {
+        "schema_version": { "type": "string" },
+        "status": { "type": "string", "enum": ["default", "valid", "corrupt"] },
+        "configured": { "type": "boolean" },
+        "engagement_id": { "type": "string" },
+        "operating_mode": { "type": "string", "enum": ["delivery", "buyer_governance", "hybrid"] },
+        "compliance_profile": { "type": "string", "enum": ["standard", "alcoa_plus", "finance_strict"] },
+        "vendor_gate_required": { "type": "boolean" },
+        "updated_at": { "type": "string" },
+        "updated_by": { "type": "string" },
+        "note": { "type": "string" }
+      }
+    },
+    "external_receipts_summary": {
+      "type": "object",
+      "required": ["status", "trusted_benchmarks_count", "total_count", "data_quality_count", "vendor_eval_count", "l3_acceptance", "dba_reviewed"],
+      "properties": {
+        "status": { "type": "string", "enum": ["ok", "corrupt"] },
+        "trusted_benchmarks_count": { "type": "integer", "minimum": 0 },
+        "total_count": { "type": "integer", "minimum": 0 },
+        "data_quality_count": { "type": "integer", "minimum": 0 },
+        "vendor_eval_count": { "type": "integer", "minimum": 0 },
+        "data_quality_blocking_count": { "type": "integer", "minimum": 0 },
+        "verified_vendor_eval_count": { "type": "integer", "minimum": 0 },
+        "rejected_count": { "type": "integer", "minimum": 0 },
+        "items": { "type": "array" },
+        "l3_acceptance": { "type": "boolean" },
+        "dba_reviewed": { "type": "boolean" }
+      }
+    },
+    "vendor_governance": {
+      "type": "object",
+      "required": ["operating_profile", "vendor_gate", "trusted_benchmarks", "submissions", "l3_acceptance", "dba_reviewed"],
+      "properties": {
+        "operating_profile": { "type": "object" },
+        "vendor_gate": {
+          "type": "object",
+          "required": ["status", "vendor_gate_required", "vendor_admitted", "blockers"],
+          "properties": {
+            "status": { "type": "string", "enum": ["not_required", "admitted", "pending", "blocked", "corrupt"] },
+            "operating_mode": { "type": "string", "enum": ["delivery", "buyer_governance", "hybrid"] },
+            "compliance_profile": { "type": "string", "enum": ["standard", "alcoa_plus", "finance_strict"] },
+            "vendor_gate_required": { "type": "boolean" },
+            "vendor_admitted": { "type": "boolean" },
+            "blockers": { "type": "array", "items": { "type": "string" } },
+            "trusted_benchmarks_count": { "type": "integer", "minimum": 0 },
+            "submissions_count": { "type": "integer", "minimum": 0 },
+            "admitted_count": { "type": "integer", "minimum": 0 },
+            "conditional_count": { "type": "integer", "minimum": 0 },
+            "returned_count": { "type": "integer", "minimum": 0 },
+            "l3_acceptance": { "type": "boolean" },
+            "dba_reviewed": { "type": "boolean" }
+          }
+        },
+        "trusted_benchmarks": { "type": "array" },
+        "submissions": { "type": "array" },
+        "l3_acceptance": { "type": "boolean" },
+        "dba_reviewed": { "type": "boolean" }
+      }
     }
   }
 }

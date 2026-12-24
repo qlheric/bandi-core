@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { activateEngagement, exportHandoverBundle, getHandoverReportHtml, saveSolutionManifest } from '../api'
 import { PocShadowPanels } from '../components/PocShadowPanels'
 import { V04DeliveryPanels } from '../components/V04DeliveryPanels'
+import { VendorGovernancePanel } from '../components/VendorGovernancePanel'
 import {
   EMPTY_GATES,
   EmptyState,
@@ -38,6 +39,13 @@ const BLOCKER_LABELS: Record<string, string> = {
   capability_gate_blocked: '岗位能力门禁未通过',
   handover_gate_unmet: '交接恢复演练未通过',
   operate_config_incomplete: 'Operate 监控/回归底线未就位',
+  operating_profile_corrupt: '双视角配置文件损坏',
+  vendor_governance_corrupt: '供应商治理账本损坏',
+  vendor_receipt_corrupt: '外部回执字节完整性篡改或损坏',
+  vendor_benchmark_missing: '缺少已登记买方冻结评测基准',
+  vendor_submission_missing: '缺少已登记外部供应商提交',
+  vendor_verdict_rejected: '外部评测回执触发红线一票否决',
+  vendor_admission_pending: '等待独立复核人完成供应商绿灯准入',
 }
 
 export function OverviewView({
@@ -538,6 +546,7 @@ export function OverviewView({
         <div className="overview__grid">
           <PocShadowPanels detail={detail} onChanged={onChanged} />
           <V04DeliveryPanels detail={detail} onChanged={onChanged} />
+          <VendorGovernancePanel detail={detail} onChanged={onChanged} />
         </div>
       </details>
     </div>

@@ -51,7 +51,8 @@
 | `v1.4.0` | 离线零外链交互展示页（`docs/showcase/index.html`，含策略仿真台与 15 步自举账本）、独立可探索 SVG 架构图谱（`docs/showcase/architecture.html`）、一键零外部数据 5 分钟 Demo 沙箱（`fde demo-prepare` + `demo-playbook.md`）与开源安全/协作治理包（`SECURITY.md`、`CONTRIBUTING.md`） |
 | `v1.5.0` | 双前端沉稳浅金属质感换代（枪铁导轨 × 雾面钛灰面板、去 CRT 扫描线、纯内存深枪铁暗色切换）、`fde-ui` `NextActionBar` 阶段下一动作牵引条与 `Ctrl+K` `CommandPalette` 快捷检索、`fde-portal/src/App.tsx` 模块化瘦身（`1,024 → 571` 行）与商业双签中英双标导航 |
 | `v1.6.0` | 有界线程池 HTTP 运行时（`v2/console/http_runtime.py`）与 `SIGTERM` 优雅排空（`/readyz` & `/portal/readyz` 503 摘流）、`v2/portal/http_api.py` 抽离瘦身（`1,115 → 871` 行）、三方 Schema 契约一致性守卫（`check_fde_schema_sync.py`）与 100 项目规模/并发锁序/R4 压测（D-031 索引提速 60.8×–70.8×） |
-| **`v1.7.0`** | 本地模型囚禁只读多步工具循环（`local_readonly_tools.py` + `local_executor.py` + `fde local-tool-run`，4 只读工具 + 路径/密钥/写工具硬拒 + 步数/token 熔断）、`pg_stat_statements` CSV/JSON 写放大与存储上限排序（`fde index-stat-analyze`）、Nginx/Envoy/KV/JSONL 自动去 PII 访问日志排障、飞书/企微/钉钉/通用多渠道 SSRF 脱敏告警（`notifier.py`）与全仓 3,593 单测零失败收敛 |
+| `v1.7.0` | 本地模型囚禁只读多步工具循环（`local_readonly_tools.py` + `local_executor.py` + `fde local-tool-run`，4 只读工具 + 路径/密钥/写工具硬拒 + 步数/token 熔断）、`pg_stat_statements` CSV/JSON 写放大与存储上限排序（`fde index-stat-analyze`）、Nginx/Envoy/KV/JSONL 自动去 PII 访问日志排障、飞书/企微/钉钉/通用多渠道 SSRF 脱敏告警（`notifier.py`）与全仓 3,593 单测零失败收敛 |
+| **`v1.8.0`** | 独立双视角配置（`operating-profile.json` 零侵入 `engagement.json`）、买方冻结基准登记与外部只读回执三态验真（`DataQualityReceipt v1.0` & `VendorEvalReceipt v1.0` 真实契约复算 + PII/`task_catalog` 剥离）、轻量供应商准入治理（防串台 + SoD 独立裁决 + `events.jsonl` 兼容 + 独立 `vendor_gate` 零回归）、可选子域三方 Schema 守卫与 `VendorGovernancePanel` |
 
 ### 诚实边界声明（如实）
 
@@ -103,6 +104,7 @@ docker compose -f deploy/docker-compose.yml up -d
 
 | 主题 | 文档 |
 |---|---|
+| **`v1.8.0` 双视角配置、外部只读回执验真与轻量供应商准入治理发布说明** | [`docs/release-v1.8.0.md`](docs/release-v1.8.0.md) |
 | **`v1.7.0` 受控只读工具循环、深度双只读加速器与多渠道脱敏告警发布说明** | [`docs/release-v1.7.0.md`](docs/release-v1.7.0.md) |
 | **`v1.6.0` 有界并发运行时、Portal 瘦身、Schema 守卫与 100 项目压测发布说明** | [`docs/release-v1.6.0.md`](docs/release-v1.6.0.md) |
 | **`v1.5.0` 双前端沉稳浅金属视觉换代、阶段牵引与 Portal 模块化发布说明** | [`docs/release-v1.5.0.md`](docs/release-v1.5.0.md) |

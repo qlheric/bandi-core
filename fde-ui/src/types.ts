@@ -275,6 +275,127 @@ export interface EngagementDetail {
   eval_summary?: EvalSummary
   /** v0.9：Operate 自动回归巡检与漂移状态摘要（D-028 / D-037） */
   patrol_summary?: PatrolSummary
+  /** v1.8.0：独立双视角配置、外部只读回执汇总与轻量供应商治理（可选追加） */
+  operating_profile?: OperatingProfile
+  external_receipts_summary?: ExternalReceiptsSummary
+  vendor_governance?: VendorGovernanceSummary
+}
+
+export type OperatingMode = 'delivery' | 'buyer_governance' | 'hybrid'
+export type ComplianceProfile = 'standard' | 'alcoa_plus' | 'finance_strict'
+
+export interface OperatingProfile {
+  schema_version?: string
+  status: 'default' | 'valid' | 'corrupt'
+  configured: boolean
+  engagement_id: string
+  operating_mode: OperatingMode
+  compliance_profile: ComplianceProfile
+  vendor_gate_required: boolean
+  updated_at?: string
+  updated_by?: string
+  note?: string
+  error?: string
+}
+
+export interface ExternalReceiptItem {
+  receipt_kind: 'data_quality' | 'vendor_eval'
+  receipt_sha256: string
+  producer: string
+  verdict: string
+  verification_status: 'verified' | 'unverified' | 'rejected'
+  source_id?: string
+  candidate_id?: string
+  matched_benchmark_id?: string
+  imported_at: string
+  imported_by: string
+  unverified_reasons?: string[]
+  reject_reasons?: string[]
+}
+
+export interface ExternalReceiptsSummary {
+  status: 'ok' | 'corrupt'
+  error?: string
+  trusted_benchmarks_count: number
+  total_count: number
+  data_quality_count: number
+  vendor_eval_count: number
+  data_quality_blocking_count: number
+  verified_vendor_eval_count: number
+  rejected_count: number
+  items: ExternalReceiptItem[]
+  l3_acceptance: boolean
+  dba_reviewed: boolean
+}
+
+export interface TrustedBenchmarkRecord {
+  benchmark_id: string
+  benchmark_name: string
+  scenario: string
+  split: 'dev' | 'blind'
+  dataset_sha256: string
+  manifest_sha256: string
+  task_count: number
+  registered_by: string
+  registered_at: string
+  note?: string
+}
+
+export interface VendorAdjudicationRecord {
+  decision: 'admitted' | 'conditional' | 'returned'
+  reason: string
+  adjudicator: string
+  adjudicator_role: string
+  reviewed_by?: string
+  conditions?: string[]
+  return_reasons?: string[]
+  receipt_sha256?: string
+  decided_at: string
+  event_id?: string
+}
+
+export interface VendorSubmissionRecord {
+  submission_id: string
+  engagement_id: string
+  vendor_id: string
+  vendor_name: string
+  candidate_id: string
+  artifact_sha256: string
+  artifact_label?: string
+  benchmark_id: string
+  bound_dataset_sha256: string
+  bound_manifest_sha256: string
+  submitted_by: string
+  submitted_at: string
+  status: 'submitted' | 'admitted' | 'conditional' | 'returned'
+  linked_receipt_sha256?: string
+  receipt_bound_at?: string
+  adjudications: VendorAdjudicationRecord[]
+}
+
+export interface VendorGateSummary {
+  status: 'not_required' | 'admitted' | 'pending' | 'blocked' | 'corrupt'
+  operating_mode: OperatingMode
+  compliance_profile: ComplianceProfile
+  vendor_gate_required: boolean
+  vendor_admitted: boolean
+  blockers: string[]
+  trusted_benchmarks_count: number
+  submissions_count: number
+  admitted_count: number
+  conditional_count: number
+  returned_count: number
+  l3_acceptance: boolean
+  dba_reviewed: boolean
+}
+
+export interface VendorGovernanceSummary {
+  operating_profile: OperatingProfile
+  vendor_gate: VendorGateSummary
+  trusted_benchmarks: TrustedBenchmarkRecord[]
+  submissions: VendorSubmissionRecord[]
+  l3_acceptance: boolean
+  dba_reviewed: boolean
 }
 
 // ---------------------------------------------------------------- TASK-114：FDE 重型管理台 API 类型

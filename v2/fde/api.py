@@ -37,6 +37,7 @@ from . import change_quota_realism as fde_quota_realism
 from . import data_opportunity as fde_data_opp
 from . import eval_evidence as fde_eval_evidence
 from . import events as fde_events
+from . import external_receipts as fde_ext_receipts
 from . import operate_patrol as fde_operate_patrol
 from . import poc_shadow as fde_poc_shadow
 from . import portal_events
@@ -44,6 +45,7 @@ from . import solution_manifest as fde_manifest
 from . import store
 from . import trace as fde_trace
 from . import value_operate as fde_value_op
+from . import vendor_governance as fde_vendor_gov
 from . import writer as fde_writer
 from .lifecycle import lifecycle_for
 from .models import ac_content_digest
@@ -307,8 +309,9 @@ def _derive_delivery_gates(
     shadow_summary: dict[str, Any] | None,
     value_operate: dict[str, Any] | None,
     ard_revision_ahead_of_published: bool,
+    vendor_gate: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """v0.7 P0-6：三段交付门禁真相（client_approved / release_ready / operate_ready），消除单一 ready 过载。"""
+    """v0.7 P0-6 + v1.8.0：三段交付门禁真相（client_approved / release_ready / operate_ready）与可选独立 vendor_gate。"""
     client_approved = bool(readiness.get("client_approved"))
     release_blockers: list[str] = []
     if gates.get("discovery") and not gates["discovery"].get("ready"):
@@ -337,6 +340,16 @@ def _derive_delivery_gates(
     if not (handover_gate and handover_gate.get("ready")):
         release_blockers.append("handover_gate_unmet")
 
+    # v1.8.0 P0-5：仅当显式开启 vendor_gate_required 或治理数据损坏时才追加 vendor_blockers，确保旧项目零回归
+    vg = vendor_gate or {}
+    vendor_gate_required = bool(vg.get("vendor_gate_required", False))
+    vendor_admitted = bool(vg.get("vendor_admitted", False))
+    vendor_blockers = list(vg.get("blockers") or [])
+    if vendor_gate_required or vg.get("status") == "corrupt":
+        for blk in vendor_blockers:
+            if blk not in release_blockers:
+                release_blockers.append(blk)
+
     release_ready = len(release_blockers) == 0
     operate_config_ready = bool(value_operate and value_operate.get("operate_readiness"))
     operate_blockers = list(release_blockers)
@@ -349,6 +362,9 @@ def _derive_delivery_gates(
         "release_blockers": release_blockers,
         "operate_ready": operate_ready,
         "operate_blockers": operate_blockers,
+        "vendor_gate_required": vendor_gate_required,
+        "vendor_admitted": vendor_admitted,
+        "vendor_blockers": vendor_blockers,
     }
 
 
@@ -586,7 +602,21 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     gates = _derive_gates(data_dir, engagement_id)
     shadow_summary = fde_poc_shadow.summarize_shadow_readiness(data_dir, engagement_id)
     data_opportunity = fde_data_opp.load_data_opportunity_map(data_dir, engagement_id)
+    dq_by_source = fde_ext_receipts.data_quality_receipts_by_source(data_dir, engagement_id)
+    if isinstance(data_opportunity, dict) and dq_by_source:
+        data_opportunity = {
+            **data_opportunity,
+            "data_quality_receipts_by_source": dq_by_source,
+            "data_quality_blocking": any(
+                bool(rec.get("blocking"))
+                for rows in dq_by_source.values()
+                for rec in rows
+            ),
+        }
     value_operate = fde_value_op.summarize_value_operate(data_dir, engagement_id)
+    operating_profile = fde_vendor_gov.load_operating_profile(data_dir, engagement_id)
+    external_receipts_summary = fde_ext_receipts.summarize_external_receipts(data_dir, engagement_id)
+    vendor_governance = fde_vendor_gov.summarize_vendor_governance(data_dir, engagement_id)
     ard_ahead = _ard_revision_ahead_of_published(data_dir, engagement_id, ard)
     covered_count = sum(1 for item in ac_status if item.get("covered"))
     delivery_gates = _derive_delivery_gates(
@@ -599,6 +629,7 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         shadow_summary=shadow_summary,
         value_operate=value_operate,
         ard_revision_ahead_of_published=ard_ahead,
+        vendor_gate=vendor_governance.get("vendor_gate"),
     )
     change_quota = fde_quota_realism.evaluate_change_quota(
         data_dir, engagement_id, ac_total=len(ac_status),
@@ -651,4 +682,8 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         "eval_summary": fde_eval_evidence.summarize_eval_runs(data_dir, engagement_id),
         # v0.9：Operate 自动回归巡检与漂移状态投影（只读）
         "patrol_summary": fde_operate_patrol.summarize_patrol(data_dir, engagement_id),
+        # v1.8.0：独立双视角配置、外部只读回执汇总与轻量供应商治理（可选追加，零破坏旧契约）
+        "operating_profile": operating_profile,
+        "external_receipts_summary": external_receipts_summary,
+        "vendor_governance": vendor_governance,
     }

@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Mapping
 import urllib.parse
 
+from v2.fde import external_receipts as fde_ext_receipts_mod
 from v2.fde import handover_report as fde_handover_report_mod
 from v2.fde import index_cache as fde_index_cache_mod
 from v2.fde import operate_patrol as fde_patrol_mod
 from v2.fde import portfolio as fde_portfolio_mod
 from v2.fde import preflight as fde_preflight_mod
 from v2.fde import template_lifecycle as fde_tpl_life_mod
+from v2.fde import vendor_governance as fde_vendor_gov_mod
 
 from .fde_routes_common import (
     _WRITE_LOG_MODULE,
@@ -71,6 +74,15 @@ def handle_operations_get(
         if not _check_engagement_scope(handler, eid):
             return True
         serve_handover_report(handler, eid, query or {})
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "vendor-governance":
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        serve_vendor_governance_get(handler, eid)
         return True
     return False
 
@@ -132,6 +144,73 @@ def handle_operations_write(handler: Any, parts: list[str], body: Mapping[str, A
         return True
     if parts == ["fde", "catalog-lifecycle", "promote"]:
         serve_catalog_promote(handler, body)
+        return True
+    # v1.8.0：双视角配置、冻结基准登记、外部只读回执导入、供应商提交/绑定/裁决（全部强制 engagement 前缀 + scope）
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "operating-profile":
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        serve_operating_profile_save(handler, eid, body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "vendor-benchmarks":
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        serve_vendor_benchmark_register(handler, eid, body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "external-receipts":
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        serve_external_receipt_import(handler, eid, body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "vendor-submissions":
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        serve_vendor_submission_create(handler, eid, body)
+        return True
+    if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "vendor-submissions"
+        and parts[5] == "bind-receipt"
+    ):
+        eid = urllib.parse.unquote(parts[2])
+        sid = urllib.parse.unquote(parts[4])
+        if not _is_safe_segment(eid) or not _is_safe_segment(sid):
+            handler._send_coded_error(400, "invalid", "engagement_id 或 submission_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        serve_vendor_submission_bind(handler, eid, sid, body)
+        return True
+    if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "vendor-submissions"
+        and parts[5] == "adjudicate"
+    ):
+        eid = urllib.parse.unquote(parts[2])
+        sid = urllib.parse.unquote(parts[4])
+        if not _is_safe_segment(eid) or not _is_safe_segment(sid):
+            handler._send_coded_error(400, "invalid", "engagement_id 或 submission_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        serve_vendor_submission_adjudicate(handler, eid, sid, body)
         return True
     return False
 
@@ -528,6 +607,239 @@ def serve_system_index_rebuild(handler: Any) -> None:
                 "disposable": True,
             }
         },
+        ok_status=200,
+    )
+
+
+# ================================================================ v1.8.0 双视角与供应商治理路由
+
+
+def serve_vendor_governance_get(handler: Any, engagement_id: str) -> None:
+    """`GET /api/fde/engagements/{eid}/vendor-governance` —— 只读返回双视角配置、外部回执摘要与供应商治理视图。"""
+    data_dir = Path(handler.app.data_dir)
+    if not (data_dir / "fde" / "engagements" / engagement_id / "engagement.json").is_file():
+        handler._send_coded_error(404, "not_found", f"Engagement 不存在：{engagement_id}")
+        return
+    vg = fde_vendor_gov_mod.summarize_vendor_governance(data_dir, engagement_id)
+    er = fde_ext_receipts_mod.summarize_external_receipts(data_dir, engagement_id)
+    handler._send_json(
+        200,
+        {
+            "operating_profile": vg["operating_profile"],
+            "vendor_governance": vg,
+            "external_receipts_summary": er,
+        },
+    )
+
+
+def serve_operating_profile_save(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/operating-profile` —— 仅 lead/admin 可配置双视角与 vendor_gate_required。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=True)
+    if not actor_ctx.can_emergency_lead:
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可变更双视角配置与门禁开关")
+        return
+    run_logged_write(
+        handler,
+        "fde.operating_profile.save",
+        {"engagement_id": engagement_id, "operating_mode": str(data.get("operating_mode") or "")[:32]},
+        domain_errors=(fde_vendor_gov_mod.VendorGovernanceError,),
+        fn=lambda ctx: fde_vendor_gov_mod.save_operating_profile(
+            Path(handler.app.data_dir),
+            engagement_id,
+            operating_mode=str(data.get("operating_mode") or "delivery"),
+            compliance_profile=str(data.get("compliance_profile") or "standard"),
+            vendor_gate_required=bool(_parse_optional_bool(data.get("vendor_gate_required")) or False),
+            actor=_effective_email(ctx, data.get("actor", ""), fallback=ctx.email),
+            note=str(data.get("note") or ""),
+        ),
+        after_fn=lambda res: {
+            "operating_mode": res["operating_mode"],
+            "compliance_profile": res["compliance_profile"],
+            "vendor_gate_required": res["vendor_gate_required"],
+        },
+        response_fn=lambda res: {"operating_profile": res},
+        ok_status=200,
+    )
+
+
+def serve_vendor_benchmark_register(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/vendor-benchmarks` —— 仅 lead/admin 可登记买方冻结评测基准。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=True)
+    if not actor_ctx.can_emergency_lead:
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可登记买方冻结评测基准")
+        return
+    run_logged_write(
+        handler,
+        "fde.vendor_benchmark.register",
+        {"engagement_id": engagement_id, "benchmark_id": str(data.get("benchmark_id") or "")[:80]},
+        domain_errors=(fde_ext_receipts_mod.ExternalReceiptError,),
+        fn=lambda ctx: fde_ext_receipts_mod.register_trusted_benchmark(
+            Path(handler.app.data_dir),
+            engagement_id,
+            benchmark_id=str(data.get("benchmark_id") or ""),
+            scenario=str(data.get("scenario") or ""),
+            split=str(data.get("split") or ""),
+            dataset_sha256=str(data.get("dataset_sha256") or ""),
+            manifest_sha256=str(data.get("manifest_sha256") or ""),
+            task_count=data.get("task_count", 0),
+            registered_by=_effective_email(ctx, data.get("registered_by", ""), fallback=ctx.email),
+            gate_policy=data.get("gate_policy") if isinstance(data.get("gate_policy"), Mapping) else None,
+            benchmark_name=str(data.get("benchmark_name") or "zh-agent-bench"),
+            note=str(data.get("note") or ""),
+        ),
+        after_fn=lambda res: {"benchmark_id": res["benchmark_id"], "split": res["split"]},
+        response_fn=lambda res: {"benchmark": res},
+        ok_status=201,
+    )
+
+
+def serve_external_receipt_import(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/external-receipts` —— 仅收受限 JSON 请求体（严禁宿主机任意路径）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    if data.get("file_path") or data.get("path"):
+        handler._send_coded_error(400, "invalid", "HTTP 接口禁止传入宿主机文件路径，请通过 receipt_json 或 receipt 传入回执内容")
+        return
+    kind = str(data.get("receipt_kind") or "").strip().lower()
+    raw_str = data.get("receipt_json")
+    raw_obj = data.get("receipt")
+    if isinstance(raw_str, str) and raw_str.strip():
+        raw_bytes = raw_str.encode("utf-8")
+    elif isinstance(raw_obj, Mapping):
+        raw_bytes = json.dumps(raw_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    else:
+        handler._send_coded_error(400, "invalid", "必须提供 receipt_json（原始 JSON 字符串）或 receipt 对象")
+        return
+
+    def _run(ctx: Any) -> dict[str, Any]:
+        importer = _effective_email(ctx, data.get("imported_by", ""), fallback=ctx.email)
+        if kind == fde_ext_receipts_mod.RECEIPT_KIND_DATA_QUALITY:
+            return fde_ext_receipts_mod.import_data_quality_receipt(
+                Path(handler.app.data_dir),
+                engagement_id,
+                raw_bytes,
+                imported_by=importer,
+                source_id=str(data.get("source_id") or ""),
+                producer=str(data.get("producer") or ""),
+            )
+        if kind == fde_ext_receipts_mod.RECEIPT_KIND_VENDOR_EVAL:
+            return fde_ext_receipts_mod.import_vendor_eval_receipt(
+                Path(handler.app.data_dir),
+                engagement_id,
+                raw_bytes,
+                imported_by=importer,
+                candidate_id=str(data.get("candidate_id") or ""),
+                benchmark_id=str(data.get("benchmark_id") or ""),
+                producer=str(data.get("producer") or ""),
+            )
+        raise fde_ext_receipts_mod.ExternalReceiptError(
+            "invalid", f"receipt_kind 必须是 {fde_ext_receipts_mod.VALID_RECEIPT_KINDS}"
+        )
+
+    run_logged_write(
+        handler,
+        "fde.external_receipt.import",
+        {"engagement_id": engagement_id, "receipt_kind": kind[:40]},
+        domain_errors=(fde_ext_receipts_mod.ExternalReceiptError,),
+        fn=_run,
+        after_fn=lambda res: {
+            "receipt_sha256": res["receipt_sha256"][:16],
+            "verification_status": res["verification_status"],
+            "verdict": res["verdict"],
+        },
+        response_fn=lambda res: {"receipt": res},
+        ok_status=201,
+    )
+
+
+def serve_vendor_submission_create(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/vendor-submissions` —— 登记外部供应商/候选提交与制品哈希。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.vendor_submission.create",
+        {"engagement_id": engagement_id, "submission_id": str(data.get("submission_id") or "")[:80]},
+        domain_errors=(fde_vendor_gov_mod.VendorGovernanceError,),
+        fn=lambda ctx: fde_vendor_gov_mod.create_vendor_submission(
+            Path(handler.app.data_dir),
+            engagement_id,
+            submission_id=str(data.get("submission_id") or ""),
+            vendor_id=str(data.get("vendor_id") or ""),
+            vendor_name=str(data.get("vendor_name") or ""),
+            candidate_id=str(data.get("candidate_id") or ""),
+            artifact_sha256=str(data.get("artifact_sha256") or ""),
+            benchmark_id=str(data.get("benchmark_id") or ""),
+            artifact_label=str(data.get("artifact_label") or ""),
+            submitted_by=_effective_email(ctx, data.get("submitted_by", ""), fallback=ctx.email),
+        ),
+        after_fn=lambda res: {
+            "submission_id": res["submission_id"],
+            "vendor_id": res["vendor_id"],
+            "candidate_id": res["candidate_id"],
+        },
+        response_fn=lambda res: {"submission": res},
+        ok_status=201,
+    )
+
+
+def serve_vendor_submission_bind(
+    handler: Any, engagement_id: str, submission_id: str, body: Mapping[str, Any]
+) -> None:
+    """`POST /api/fde/engagements/{eid}/vendor-submissions/{sid}/bind-receipt` —— 不可改绑绑定评测回执。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    run_logged_write(
+        handler,
+        "fde.vendor_submission.bind_receipt",
+        {"engagement_id": engagement_id, "submission_id": submission_id},
+        domain_errors=(fde_vendor_gov_mod.VendorGovernanceError,),
+        fn=lambda ctx: fde_vendor_gov_mod.bind_submission_receipt(
+            Path(handler.app.data_dir),
+            engagement_id,
+            submission_id,
+            receipt_sha256=str(data.get("receipt_sha256") or ""),
+            actor=_effective_email(ctx, data.get("actor", ""), fallback=ctx.email),
+        ),
+        after_fn=lambda res: {
+            "submission_id": res["submission_id"],
+            "receipt_sha256": str(res.get("linked_receipt_sha256") or "")[:16],
+        },
+        response_fn=lambda res: {"submission": res},
+        ok_status=200,
+    )
+
+
+def serve_vendor_submission_adjudicate(
+    handler: Any, engagement_id: str, submission_id: str, body: Mapping[str, Any]
+) -> None:
+    """`POST /api/fde/engagements/{eid}/vendor-submissions/{sid}/adjudicate` —— 仅 lead/admin + SoD 独立复核裁决。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=True)
+    if not actor_ctx.can_emergency_lead:
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可执行供应商准入裁决")
+        return
+    run_logged_write(
+        handler,
+        "fde.vendor_submission.adjudicate",
+        {"engagement_id": engagement_id, "submission_id": submission_id, "decision": str(data.get("decision") or "")[:24]},
+        domain_errors=(fde_vendor_gov_mod.VendorGovernanceError,),
+        fn=lambda ctx: fde_vendor_gov_mod.adjudicate_submission(
+            Path(handler.app.data_dir),
+            engagement_id,
+            submission_id,
+            decision=str(data.get("decision") or ""),
+            reason=str(data.get("reason") or ""),
+            adjudicator=_effective_email(ctx, data.get("adjudicator", ""), fallback=ctx.email),
+            adjudicator_role=ctx.role,
+            reviewed_by=str(data.get("reviewed_by") or ""),
+            conditions=list(data.get("conditions") or []) if isinstance(data.get("conditions"), list) else None,
+            return_reasons=list(data.get("return_reasons") or []) if isinstance(data.get("return_reasons"), list) else None,
+        ),
+        after_fn=lambda res: {
+            "submission_id": res["submission_id"],
+            "status": res["status"],
+        },
+        response_fn=lambda res: {"submission": res},
         ok_status=200,
     )
 
