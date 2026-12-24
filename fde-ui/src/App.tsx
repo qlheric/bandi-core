@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { getEngagement, listEngagements } from './api'
+import { CommandPalette } from './components/CommandPalette'
+import { NextActionBar } from './components/NextActionBar'
 import {
   DataBadge,
   EmptyState,
@@ -46,11 +48,32 @@ function App() {
   const [error, setError] = useState('')
   const [clock, setClock] = useState(() => new Date())
   const [reloadSeq, setReloadSeq] = useState(0)
+  const [theme, setTheme] = useState<'metallic' | 'dark'>('metallic')
+  const [paletteOpen, setPaletteOpen] = useState(false)
   const loadedIdRef = useRef('')
 
   useEffect(() => {
     const timer = window.setInterval(() => setClock(new Date()), 1000)
     return () => window.clearInterval(timer)
+  }, [])
+
+  useEffect(() => {
+    if (theme === 'dark') {
+      document.documentElement.setAttribute('data-theme', 'dark')
+    } else {
+      document.documentElement.removeAttribute('data-theme')
+    }
+  }, [theme])
+
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+        ev.preventDefault()
+        setPaletteOpen((prev) => !prev)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
   useEffect(() => {
@@ -178,6 +201,23 @@ function App() {
             <span>{current?.customer ?? 'NO ENGAGEMENT SELECTED'}</span>
           </div>
           <div className="topbar__right">
+            <button
+              type="button"
+              className="topbar__cmd"
+              onClick={() => setPaletteOpen(true)}
+              title="打开快捷项目与视图检索（Ctrl+K）"
+            >
+              <span>检索</span>
+              <kbd>Ctrl K</kbd>
+            </button>
+            <button
+              type="button"
+              className="topbar__theme"
+              onClick={() => setTheme((prev) => (prev === 'metallic' ? 'dark' : 'metallic'))}
+              title="在沉稳浅金属钛灰与深枪铁暗色之间切换"
+            >
+              {theme === 'metallic' ? '深枪铁' : '浅钛灰'}
+            </button>
             <span className="topbar__clock">{formatTime(clock)} CST</span>
             <span className="topbar__status">
               <i />
@@ -268,6 +308,13 @@ function App() {
 
               <StageTrack lifecycle={detail.lifecycle} />
 
+              <NextActionBar
+                detail={detail}
+                coverage={coverage}
+                currentView={view}
+                onNavigate={(nextView) => go(current.engagement_id, nextView)}
+              />
+
               {view === 'overview' && (
                 <OverviewView
                   detail={detail}
@@ -293,6 +340,16 @@ function App() {
           )}
         </main>
       </div>
+
+      <CommandPalette
+        open={paletteOpen}
+        items={items}
+        selectedId={selected}
+        theme={theme}
+        onClose={() => setPaletteOpen(false)}
+        onNavigate={(id, nextView) => go(id, nextView)}
+        onToggleTheme={() => setTheme((prev) => (prev === 'metallic' ? 'dark' : 'metallic'))}
+      />
     </div>
   )
 }

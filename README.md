@@ -1,8 +1,8 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.4.0`）** —— 从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单（支持本地私有化 OpenAI-compatible 推理与跨家族独立评审）、确定性评测与客户双签验收、企业 OIDC RS256/JWKS 与 K8s/Helm 气隙私有化交付（含脱敏 Prometheus `/metrics`、ClamAV 守护进程加速、单文件离线防篡改 HTML 交付报告与 D-031 可丢弃只读索引）到 15 步零外部数据内部自举、一键 5 分钟 Demo 沙箱与离线可探索架构图谱，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.5.0`）** —— 从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单（支持本地私有化 OpenAI-compatible 推理与跨家族独立评审）、确定性评测与客户双签验收、企业 OIDC RS256/JWKS 与 K8s/Helm 气隙私有化交付，到沉稳浅金属质感双前端工作台（阶段下一动作牵引条、`Ctrl+K` 快捷检索、模块化客户双签门户）、15 步内部自举与离线可探索架构图谱，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与私有化客户现场的 **FDE 交付 OS（`v1.4.0`）**。
+> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与私有化客户现场的 **FDE 交付 OS（`v1.5.0`）**。
 > 品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 > 快速体验：离线双击打开 [`docs/showcase/index.html`](docs/showcase/index.html)（交互展示页与策略仿真台）或 [`docs/showcase/architecture.html`](docs/showcase/architecture.html)（全屏架构图谱），或按 [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) 运行 5 分钟零外部客户数据现场 Demo。
 
@@ -20,16 +20,16 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v1.4.0`）
+## 2. 当前版本与里程碑进度（`v1.5.0`）
 
-- **当前正式版本**：**`v1.4.0`**（2026-12-25，承接 `v1.3.0` `539b47d`，详见 [`docs/release-v1.4.0.md`](docs/release-v1.4.0.md) 与 [`docs/release-v1.3.0.md`](docs/release-v1.3.0.md)）。
-- **本版核心跃迁**：落地零外链离线交互产品展示页（[`docs/showcase/index.html`](docs/showcase/index.html)，含策略规则仿真台与 15 步自举账本）、独立可探索 SVG 架构图谱（[`docs/showcase/architecture.html`](docs/showcase/architecture.html)）、一键零外部数据 5 分钟 Demo 沙箱（`fde demo-prepare` / `scripts/demo_v14_sandbox.py` + [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md)）与根级开源安全/贡献治理包（[`SECURITY.md`](SECURITY.md)、[`CONTRIBUTING.md`](CONTRIBUTING.md)）。
+- **当前正式版本**：**`v1.5.0`**（2026-12-25，承接 `v1.4.0` `c998bf9`，详见 [`docs/release-v1.5.0.md`](docs/release-v1.5.0.md) 与 [`docs/release-v1.4.0.md`](docs/release-v1.4.0.md)）。
+- **本版核心跃迁**：双前端（`fde-ui` & `fde-portal`）彻底移除 CRT 扫描线，换代为低眩光「沉稳浅金属质感（深枪铁导轨 × 雾面阳极氧化钛灰面板）」并支持纯内存切换深枪铁暗色；`fde-ui` 落地基于 `delivery_gates` 的 `NextActionBar` 阶段下一动作牵引条与 `Ctrl+K` 快捷检索面板 `CommandPalette`；`fde-portal/src/App.tsx` 从 `1,024` 行模块化瘦身至 `571` 行并升级中英双标商业双签导航。
 - **全仓总验实测（2026-12-24 – 12-25）**：
-  - 单元测试基线：`v1.3.0` 全仓 **3,578 passed, 0 failed, 4 skipped** + `v1.4.0` 新增 3 项离线展示/Demo/治理单测与 FDE 全域回归全部通过（`v2/` 与双前端零改动）；
+  - 单元测试基线：`v1.3.0` 全仓 **3,578 passed, 0 failed, 4 skipped** + `v1.4.0` / `v1.5.0` 新增单测与全部前端/Portal 静态安全守护（**157 passed, 0 failed**，`v2/` 后端零改动）；
+  - 双前端生产构建：`fde-ui`（44 modules）与 `fde-portal`（32 modules）均 0 错误；
+  - 真机 Chrome 端到端测试（`uv run pytest tests/e2e/ -q`）：**7 passed, 0 failed** + 双前端浅钛灰/深枪铁真机截图视觉验收通过；
   - 零外部数据 15 步自举与一键 Demo 沙箱（`scripts/demo_v14_sandbox.py`）：**15/15 PASS**（`zero_external_customer_data=true`, `l3_acceptance=false`, `dba_reviewed=false`, `l3_real_acceptance_count=0`）；
-  - 真机 Chrome 端到端测试（`uv run pytest tests/e2e/ -q`）：**7 passed, 0 failed** + 离线展示页/架构图 `1440/375/320px` 零溢出与交互自验通过；
   - 隔离 PG16 Docker 反事实联调（`scripts/smoke_v06_counterfactual_pg_docker.py`）：**PASS**（port `56433`，`-81.88%` cost，`Seq Scan → Index Scan`）；
-  - 双前端生产构建：`fde-ui`（42 modules）与 `fde-portal`（30 modules）均 0 错误；
   - 门禁全绿：`verify.py --level policy` 5/5、`check_contract_drift.py` 48/48、`touchstone.py` 0 命中、`check_supply_chain.py` 5/5、`fde.py preflight` exit 0、`dev_gate.py --only requirements` GREEN。
 
 | 里程碑 | 核心交付能力 |
@@ -47,7 +47,8 @@
 | `v1.1.0` | 私有化本地 OpenAI-compatible 隔离执行器桥（`v2/fde/local_executor.py` 接入 `ConsoleApp._make_job_worker`，SSRF/公网/元数据/`ollama:*` 硬阻断 + 只读 `local-probe`）、纯标准库 OIDC `RS256` + 离线/私网 JWKS 与 `kid` 轮换、Vault KV2/File 启动期主令牌与 SSO 密钥桥接、两阶段模板复核与 EvalRun 补登证据 HTTP/CLI/UI/预检全对齐 |
 | `v1.2.0` | 云原生探针（`/healthz` / `/readyz` / `/portal/healthz`）与强鉴权脱敏 Prometheus `/metrics`、PSS Restricted K8s/Helm 基线（Default-Deny `NetworkPolicy` + 巡检/备份 `CronJob`）、离线供应链审计与 GitHub Actions CI、零破坏结构瘦身（`server.py` / `fde_routes.py` / `scripts/fde.py` / `AdminView.tsx`）、D-031 可丢弃 SQLite 只读索引投影与 `BANDI_STRICT_CLOUD_DATA_LEVEL=1` 策略收口 |
 | `v1.3.0` | 零外部客户数据 15 步内部 Shadow Dogfooding 全链路自举验证、单文件零外链防 XSS 防篡改（SHA-256）离线 HTML 客户交付报告（HTTP/CLI/UI）、第二个内置只读 SLA 排障加速器与诚实 `pattern` 模板种子、ClamAV `clamdscan --fdpass` 与纯标准库 TCP `clamd` `zINSTREAM` 守护进程加速 |
-| **`v1.4.0`** | 离线零外链交互展示页（`docs/showcase/index.html`，含策略仿真台与 15 步自举账本）、独立可探索 SVG 架构图谱（`docs/showcase/architecture.html`）、一键零外部数据 5 分钟 Demo 沙箱（`fde demo-prepare` + `demo-playbook.md`）与开源安全/协作治理包（`SECURITY.md`、`CONTRIBUTING.md`） |
+| `v1.4.0` | 离线零外链交互展示页（`docs/showcase/index.html`，含策略仿真台与 15 步自举账本）、独立可探索 SVG 架构图谱（`docs/showcase/architecture.html`）、一键零外部数据 5 分钟 Demo 沙箱（`fde demo-prepare` + `demo-playbook.md`）与开源安全/协作治理包（`SECURITY.md`、`CONTRIBUTING.md`） |
+| **`v1.5.0`** | 双前端沉稳浅金属质感换代（枪铁导轨 × 雾面钛灰面板、去 CRT 扫描线、纯内存深枪铁暗色切换）、`fde-ui` `NextActionBar` 阶段下一动作牵引条与 `Ctrl+K` `CommandPalette` 快捷检索、`fde-portal/src/App.tsx` 模块化瘦身（`1,024 → 571` 行）与商业双签中英双标导航 |
 
 ### 诚实边界声明（如实）
 
@@ -99,6 +100,7 @@ docker compose -f deploy/docker-compose.yml up -d
 
 | 主题 | 文档 |
 |---|---|
+| **`v1.5.0` 双前端沉稳浅金属视觉换代、阶段牵引与 Portal 模块化发布说明** | [`docs/release-v1.5.0.md`](docs/release-v1.5.0.md) |
 | **`v1.4.0` 离线交互展示页、架构探索图、Demo 沙箱与开源治理发布说明** | [`docs/release-v1.4.0.md`](docs/release-v1.4.0.md) |
 | **离线交互展示页 / 全屏架构图谱 / 5 分钟现场 Demo 剧本** | [`docs/showcase/index.html`](docs/showcase/index.html)、[`docs/showcase/architecture.html`](docs/showcase/architecture.html)、[`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) |
 | **开源安全策略与贡献指南** | [`SECURITY.md`](SECURITY.md)、[`CONTRIBUTING.md`](CONTRIBUTING.md) |

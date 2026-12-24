@@ -1,0 +1,145 @@
+import * as api from './api'
+import type { ChangeRequest, EngagementView, Evidence, SessionView } from './types'
+
+export const AC_STATE: Record<string, string> = {
+  pending: '待批准',
+  approved: '已批准',
+  rejected: '已驳回',
+  outdated: '内容已更新 · 需重审',
+}
+
+export const GO_LIVE_STATE: Record<string, string> = {
+  pending_business: '等待业务批准',
+  pending_risk: '等待风险批准',
+  approved: '已批准上线',
+  rejected: '已驳回',
+  outdated: '快照已过期',
+}
+
+export const CR_STATUS: Record<string, string> = {
+  requested: '已提交 · 待 FDE 评估',
+  pending_approval: '待客户批准',
+  approved: '已批准',
+  rejected: '已驳回',
+}
+
+export const RISK_TIER: Record<string, string> = {
+  '': '未评估',
+  standard: '标准（预授权）',
+  normal: '普通',
+  high: '高（业务→风险双签）',
+  emergency: '紧急',
+}
+
+export const UPLOAD_STATUS: Record<string, string> = {
+  received: '已接收',
+  scanning: '扫描中',
+  clean: '扫描通过',
+  rejected: '扫描拒绝',
+  failed: '扫描失败 · 未放行',
+}
+
+export function roleLabel(role: string): string {
+  if (role === 'client_approver') return 'Approver'
+  if (role === 'client_reviewer') return 'Reviewer'
+  return role || '—'
+}
+
+export function approvalRoleLabel(r: string): string {
+  if (r === 'business') return '业务批准人'
+  if (r === 'risk') return '风险批准人'
+  return ''
+}
+
+export function shortSha(sha?: string): string {
+  return sha ? sha.slice(0, 12) : '—'
+}
+
+export function fmtTime(iso?: string): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+export function fmtBytes(n: number): string {
+  if (!Number.isFinite(n)) return '—'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(2)} MB`
+}
+
+export function isValidEvidence(e: Evidence): boolean {
+  return !e.invalidated_by
+}
+
+export function formatPortalError(err: unknown): string {
+  if (err instanceof api.PortalApiError) {
+    if (err.code === 'snapshot_stale') return '内容已更新，请刷新后重新审阅（snapshot_stale）'
+    if (err.code === 'csrf_failed') return '写操作凭证缺失或失效，请重新打开 FDE 发送的邀请链接（csrf_failed）'
+    if (err.code === 'unauthenticated') return '会话已失效，请重新打开 FDE 发送的邀请链接（unauthenticated）'
+    if (err.code === 'smtp_send_failed') return '验证码邮件发送失败，请稍后重试（smtp_send_failed）'
+    if (err.code === 'smtp_not_configured') return 'OTP 通道未配置，暂不能在线完成 Go-Live 批准（smtp_not_configured）'
+    return `${err.message}（${err.code}）`
+  }
+  return '发生未知错误'
+}
+
+export interface Derived {
+  acIds: string[]
+  covered: number
+  validEvidence: number
+  pendingAc: string[]
+  pendingCr: ChangeRequest[]
+}
+
+export function derivePortalMetrics(view: EngagementView): Derived {
+  const acIds = view.acceptance.map((a) => a.ac_id).filter(Boolean)
+  const valid = view.evidence.filter(isValidEvidence)
+  const coveredSet = new Set<string>()
+  for (const e of valid) for (const id of e.ac_ids || []) coveredSet.add(id)
+  const statuses = view.approvals?.ac_statuses || {}
+  return {
+    acIds,
+    covered: acIds.filter((id) => coveredSet.has(id)).length,
+    validEvidence: valid.length,
+    pendingAc: acIds.filter((id) => {
+      const s = statuses[id]?.state || 'pending'
+      return s === 'pending' || s === 'outdated'
+    }),
+    pendingCr: view.change_requests.filter((c) => c.status === 'pending_approval'),
+  }
+}
+
+export function computeNextStep(view: EngagementView, session: SessionView, d: Derived): string {
+  const isApprover = session.role === 'client_approver'
+  const gl = view.approvals?.go_live
+  if (!view.ard) return '等待 FDE 发布需求文档（ARD）'
+  if (d.pendingAc.length > 0) {
+    return isApprover
+      ? `审阅并决定 ${d.pendingAc.length} 条验收标准（AC）`
+      : `审阅 ${d.pendingAc.length} 条待批准的验收标准，可通过变更请求提出意见`
+  }
+  if (isApprover && d.pendingCr.length > 0) return `决定 ${d.pendingCr.length} 个待批准的变更请求`
+  if (gl?.state === 'pending_business') {
+    return session.approval_role === 'business' ? '完成 Go-Live 业务批准（需邮箱 OTP）' : '等待业务批准人完成 Go-Live 批准'
+  }
+  if (gl?.state === 'pending_risk') {
+    return session.approval_role === 'risk' ? '完成 Go-Live 风险批准（需邮箱 OTP）' : '等待风险批准人完成 Go-Live 批准'
+  }
+  if (gl?.state === 'approved') return 'Go-Live 已双签批准，等待 FDE 执行上线'
+  if (gl?.state === 'rejected') return 'Go-Live 已被驳回，等待 FDE 处理'
+  return '暂无需要你处理的事项'
+}
+
+export function computeTodos(view: EngagementView, session: SessionView, d: Derived): string[] {
+  const out: string[] = []
+  const isApprover = session.role === 'client_approver'
+  if (isApprover && d.pendingAc.length) out.push(`AC 待决定：${d.pendingAc.join('、')}`)
+  if (isApprover && d.pendingCr.length) out.push(`CR 待决定：${d.pendingCr.map((c) => c.title).join('、')}`)
+  const failed = view.uploads.filter((u) => u.status === 'failed' || u.status === 'rejected')
+  if (failed.length) out.push(`${failed.length} 个上传未通过扫描，请联系 FDE 或改用其它格式重传`)
+  if (d.acIds.length && d.covered < d.acIds.length) out.push(`${d.acIds.length - d.covered} 条 AC 尚无有效证据（由 FDE 补充）`)
+  return out
+}

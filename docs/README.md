@@ -2,7 +2,8 @@
 
 ## 当前口径（先读）
 
-- [README](../README.md)：项目定位（`v1.4.0` 班底 FDE 交付 OS）、里程碑总览、运行入口与实测口径。
+- [README](../README.md)：项目定位（`v1.5.0` 班底 FDE 交付 OS）、里程碑总览、运行入口与实测口径。
+- [release-v1.5.0.md](release-v1.5.0.md)：`v1.5.0` 双前端沉稳浅金属质感换代、`NextActionBar` 阶段牵引条、`Ctrl+K` 快捷检索面板与 `fde-portal` 模块化拆解发布说明。
 - [showcase/index.html](showcase/index.html) & [showcase/architecture.html](showcase/architecture.html) & [showcase/demo-playbook.md](showcase/demo-playbook.md)：离线零外链交互展示页、全屏可探索 SVG 架构图谱与 5 分钟零外部客户数据现场演示剧本。
 - [release-v1.4.0.md](release-v1.4.0.md)：`v1.4.0` 离线展示页、架构探索图、一键 Demo 沙箱（`fde demo-prepare`）与开源安全/协作治理包（`SECURITY.md` / `CONTRIBUTING.md`）发布说明。
 - [release-v1.3.0.md](release-v1.3.0.md)：`v1.3.0` 零外部数据 15 步内部 Shadow Dogfooding、单文件离线防篡改 HTML 交付报告、只读 SLA 排障加速器与内置模板种子、ClamAV `clamdscan`/TCP `zINSTREAM` 守护进程加速发布说明。

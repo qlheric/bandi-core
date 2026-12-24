@@ -2251,6 +2251,53 @@
         "test_offline_showcase_and_architecture_zero_external_links_and_honesty",
         "test_oss_governance_and_demo_playbook_completeness"
       ]
+    },
+    {
+      "id": "R-FDE-V15-METALLIC-UI-WORKFLOW-PORTAL",
+      "text": "v1.5.0 双前端沉稳浅金属质感换代（去 CRT 扫描线、纯内存深枪铁切换）、内部工作台 NextActionBar 阶段牵引条与 Ctrl+K CommandPalette、Client Portal 模块化拆解（App.tsx 1024→571 行）",
+      "refs": [
+        {
+          "file": "fde-ui/src/App.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/styles.css",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/NextActionBar.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/CommandPalette.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-portal/src/App.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-portal/src/portalHelpers.ts",
+          "line": 1
+        },
+        {
+          "file": "fde-portal/src/portalPages.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-portal/src/styles.css",
+          "line": 1
+        },
+        {
+          "file": "docs/release-v1.5.0.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_both_frontends_brushed_metallic_theme_without_crt_scanlines_or_storage",
+        "test_fde_ui_guided_next_action_bar_and_command_palette_wiring",
+        "test_fde_portal_modularization_targets_and_bilingual_navigation"
+      ]
     }
   ]
 }

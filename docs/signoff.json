@@ -95,6 +95,12 @@
       "scope": "bandi-core/v1.4.0",
       "timestamp": "2026-12-25T00:21:28+08:00",
       "note": "v1.4.0 封版：落地离线零外链交互产品展示页（docs/showcase/index.html，内置双面隔离拓扑、五岗位×密级策略仿真台、15 步自举交付账本、交付边界对照与一键复制 Demo 命令）、全屏可探索 SVG 架构图谱（docs/showcase/architecture.html，支持缩放/分层高亮/亮暗切换/节点源码红线透视/SVG 导出）、一键零外部客户数据 5 分钟 Demo 沙箱生成器（scripts/demo_v14_sandbox.py + CLI fde demo-prepare + docs/showcase/demo-playbook.md）以及仓库级开源治理包（SECURITY.md、CONTRIBUTING.md、.gitignore 白名单）；经新增 v1.4.0 单测 + FDE 全域回归 + 15/15 Demo 沙箱实跑 + 真机 Chrome 1440/375/320px 零溢出与截图视觉验收 + 7/7 真 Chrome E2E + verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + preflight exit 0 + dev_gate GREEN 全绿验证；OpenSpec 活规格已归档同步；zero_external_customer_data=true、l3_acceptance=false、dba_reviewed=false、l3_real_acceptance_count=0 保持完全诚实口径。"
+    },
+    {
+      "signer": "老大（2026-12-25 拍板按 v1.5–v1.7 打磨产品至最优，首期 v1.5.0 落地沉稳浅金属质感前端换代、流程牵引与 Client Portal 模块化）",
+      "scope": "bandi-core/v1.5.0",
+      "timestamp": "2026-12-25T01:19:06+08:00",
+      "note": "v1.5.0 封版：双前端（fde-ui & fde-portal）移除 CRT 扫描线与荧光网格，升级为低眩光沉稳浅金属质感（深枪铁导轨 × 雾面阳极氧化钛灰面板 × 1px 金属高光斜面线，支持纯内存切换深枪铁暗色，零 localStorage / 零外链）；fde-ui 新增基于 delivery_gates 阻塞项的 NextActionBar 阶段牵引条与 Ctrl+K 快捷命令面板 CommandPalette；fde-portal/src/App.tsx 从 1,024 行拆瘦至 571 行（抽离 portalHelpers.ts / portalPages.tsx）并升级中英双标商业双签导航；经双前端构建 + 157 项前端/Portal 静态守护与新增 v1.5.0 单测 + 真机 Chrome 双端渲染截图复检 + 7/7 真 Chrome E2E + verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + dev_gate GREEN 全绿验证；OpenSpec 活规格已归档同步；l3_acceptance=false、dba_reviewed=false、l3_real_acceptance_count=0 保持诚实口径。"
     }
   ]
 }

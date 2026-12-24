@@ -1,0 +1,615 @@
+import { useRef, useState } from 'react'
+import type { FormEvent, ReactNode } from 'react'
+import * as api from './api'
+import {
+  approvalRoleLabel,
+  CR_STATUS,
+  fmtBytes,
+  fmtTime,
+  formatPortalError,
+  isValidEvidence,
+  RISK_TIER,
+  shortSha,
+  UPLOAD_STATUS,
+} from './portalHelpers'
+import type {
+  ApprovalView,
+  ChangeRequest,
+  CrDraft,
+  Decision,
+  EngagementView,
+  PortalUpload,
+  SessionView,
+} from './types'
+
+export type PortalAct = (fn: () => Promise<unknown>, okText: string) => Promise<boolean>
+
+export function PortalTopbar({
+  engagementId,
+  snapshotSha,
+  titleZh,
+  titleEn,
+  loading,
+  theme,
+  onToggleTheme,
+  onReload,
+}: {
+  engagementId: string
+  snapshotSha?: string
+  titleZh: string
+  titleEn: string
+  loading: boolean
+  theme: 'metallic' | 'dark'
+  onToggleTheme: () => void
+  onReload: () => void
+}) {
+  return (
+    <header className="topbar">
+      <div>
+        <div className="mono dim small">
+          ENGAGEMENT · {engagementId}
+          {snapshotSha ? ` · 快照 ${shortSha(snapshotSha)}` : ''}
+        </div>
+        <div className="page-title-row">
+          <span className="page-title__zh">{titleZh}</span>
+          <h1 className="page-title">{titleEn}</h1>
+        </div>
+      </div>
+      <div className="topbar-actions">
+        {loading && <span className="pulse mono">同步中…</span>}
+        <button type="button" className="btn btn-ghost" onClick={onToggleTheme}>
+          {theme === 'metallic' ? '深枪铁' : '浅钛灰'}
+        </button>
+        <button type="button" className="btn btn-ghost" onClick={onReload} disabled={loading}>
+          刷新
+        </button>
+      </div>
+    </header>
+  )
+}
+
+export function Splash({ title, text, tone }: { title: string; text: string; tone?: 'bad' }) {
+  return (
+    <main className="splash">
+      <div className={`splash-card ${tone === 'bad' ? 'is-bad' : ''}`}>
+        <div className="brand-mark">BANDI // 客户交付验收门户</div>
+        <h1>{title}</h1>
+        <p>{text}</p>
+      </div>
+    </main>
+  )
+}
+
+export function OverviewSummaryCards({
+  view,
+  session,
+  nextStepText,
+  covered,
+  acTotal,
+  validEvidence,
+  pendingAcCount,
+  todoList,
+  goLiveStateLabel,
+}: {
+  view: EngagementView
+  session: SessionView
+  nextStepText: string
+  covered: number
+  acTotal: number
+  validEvidence: number
+  pendingAcCount: number
+  todoList: string[]
+  goLiveStateLabel: (state: string) => string
+}) {
+  const gl = view.approvals?.go_live
+  const openCrCount = view.change_requests.filter((c) => c.status !== 'approved' && c.status !== 'rejected').length
+  void session
+  return (
+    <>
+      <Panel title="当前下一步" code="NXT">
+        <div className="next-step">{nextStepText}</div>
+      </Panel>
+
+      <div className="metrics">
+        <Metric label="AC 覆盖" value={`${covered}/${acTotal}`} sub="有有效证据的验收标准" />
+        <Metric label="有效证据" value={validEvidence} sub="客户可见且未作废" />
+        <Metric label="待批 AC" value={pendingAcCount} sub="待批准 / 需重审" />
+        <Metric label="进行中 CR" value={openCrCount} sub="变更请求" />
+      </div>
+
+      <Panel title="Go-Live 批准" code="GOL" aside={gl && <StateChip state={gl.state} label={goLiveStateLabel(gl.state)} />}>
+        {gl ? <GoLiveSteps gl={gl} /> : <Empty text="暂无 Go-Live 信息" />}
+      </Panel>
+
+      <Panel title="待办提示" code="TODO">
+        {todoList.length ? <ul className="todo">{todoList.map((t) => <li key={t}>{t}</li>)}</ul> : <Empty text="没有待办事项" />}
+      </Panel>
+    </>
+  )
+}
+
+export function Panel({
+  title,
+  code,
+  children,
+  aside,
+}: {
+  title: string
+  code?: string
+  children: ReactNode
+  aside?: ReactNode
+}) {
+  return (
+    <section className="panel">
+      <header className="panel-head">
+        <h2>
+          {code && <span className="panel-code">{code}</span>}
+          {title}
+        </h2>
+        {aside}
+      </header>
+      <div className="panel-body">{children}</div>
+    </section>
+  )
+}
+
+export function Empty({ text }: { text: string }) {
+  return <div className="empty mono">{text}</div>
+}
+
+export function LoadingPanel() {
+  return (
+    <div className="panel loading-panel">
+      <span className="pulse mono">正在加载已发布交付快照…</span>
+    </div>
+  )
+}
+
+export function ErrorPanel({ text, onRetry }: { text: string; onRetry: () => void }) {
+  return (
+    <div className="panel error-panel">
+      <p>{text}</p>
+      <button type="button" className="btn" onClick={onRetry}>
+        重试
+      </button>
+    </div>
+  )
+}
+
+export function StateChip({ state, label }: { state: string; label?: string }) {
+  return <span className={`chip chip-${state || 'none'}`}>{label || state || '—'}</span>
+}
+
+export function Metric({ label, value, sub }: { label: string; value: ReactNode; sub?: ReactNode }) {
+  return (
+    <div className="metric">
+      <div className="metric-label">{label}</div>
+      <div className="metric-value">{value}</div>
+      {sub && <div className="metric-sub">{sub}</div>}
+    </div>
+  )
+}
+
+export function ApprovalLine({ a }: { a: ApprovalView | null }) {
+  if (!a) return <span className="dim">尚无决定</span>
+  return (
+    <span>
+      <StateChip state={a.decision} label={a.decision === 'approved' ? '批准' : '驳回'} />{' '}
+      <span className="mono small">
+        {a.approver} · {fmtTime(a.at)}
+      </span>
+    </span>
+  )
+}
+
+export function GoLiveSteps({ gl }: { gl: EngagementView['approvals']['go_live'] }) {
+  return (
+    <div className="gl-steps">
+      <div className={`gl-step ${gl.business ? `is-${gl.business.decision}` : ''}`}>
+        <div className="mono small dim">STEP 1 · BUSINESS</div>
+        <div className="gl-step-title">业务批准</div>
+        <ApprovalLine a={gl.business} />
+      </div>
+      <div className="gl-arrow mono">──▶</div>
+      <div className={`gl-step ${gl.risk ? `is-${gl.risk.decision}` : ''}`}>
+        <div className="mono small dim">STEP 2 · RISK</div>
+        <div className="gl-step-title">风险批准</div>
+        <ApprovalLine a={gl.risk} />
+      </div>
+      <div className="gl-meta mono small dim">
+        快照指纹 {shortSha(gl.snapshot_sha256)}
+        {gl.current ? '' : ' · 已过期'}
+      </div>
+    </div>
+  )
+}
+
+export function ArdDocumentCard({ ard }: { ard: NonNullable<EngagementView['ard']> }) {
+  return (
+    <Panel title={`需求文档 ARD v${ard.version}`} code="ARD" aside={<StateChip state={ard.status} />}>
+      <dl className="ard">
+        <dt>问题</dt>
+        <dd>{ard.problem || '—'}</dd>
+        <dt>范围</dt>
+        <dd>{ard.scope || '—'}</dd>
+        <dt>非目标</dt>
+        <dd>{ard.non_goals?.length ? <ul>{ard.non_goals.map((g) => <li key={g}>{g}</li>)}</ul> : '—'}</dd>
+        <dt>假设</dt>
+        <dd>
+          {ard.assumptions?.length ? (
+            <ul>
+              {ard.assumptions.map((a, i) => (
+                <li key={i}>
+                  {Object.entries(a).map(([k, v]) => (
+                    <span key={k} className="kv">
+                      <span className="mono dim">{k}</span> {String(v)}
+                    </span>
+                  ))}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            '—'
+          )}
+        </dd>
+      </dl>
+    </Panel>
+  )
+}
+
+export function EvidencePage({ view }: { view: EngagementView }) {
+  const items = view.evidence
+  return (
+    <Panel
+      title="客户可见证据"
+      code="EVD"
+      aside={
+        <span className="mono small dim">
+          {items.filter(isValidEvidence).length} 有效 / {items.length} 总计
+        </span>
+      }
+    >
+      {items.length === 0 ? (
+        <Empty text="暂无客户可见证据" />
+      ) : (
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>类型</th>
+                <th>引用</th>
+                <th>关联 AC</th>
+                <th>SHA-256</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((e) => {
+                const invalid = !isValidEvidence(e)
+                return (
+                  <tr key={e.evidence_id} className={invalid ? 'is-invalid' : ''}>
+                    <td className="mono">{e.kind}</td>
+                    <td className="mono break">{e.ref}</td>
+                    <td className="mono">{(e.ac_ids || []).join(', ') || '—'}</td>
+                    <td className="mono" title="前 12 位">
+                      {shortSha(e.sha256)}
+                    </td>
+                    <td>{invalid ? <StateChip state="invalidated" label="已作废" /> : <StateChip state="valid" label="有效" />}</td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Panel>
+  )
+}
+
+export function ChangeRequestList({
+  view,
+  session,
+  act,
+}: {
+  view: EngagementView
+  session: SessionView
+  act: PortalAct
+}) {
+  const items = view.change_requests
+  return (
+    <Panel title="变更请求（CR）" code="CR" aside={<span className="mono small dim">{items.length} 条</span>}>
+      {items.length === 0 ? (
+        <Empty text="还没有变更请求" />
+      ) : (
+        <div className="cr-list">
+          {items.map((cr) => (
+            <CrCard key={cr.cr_id} cr={cr} session={session} act={act} />
+          ))}
+        </div>
+      )}
+    </Panel>
+  )
+}
+
+function CrCard({ cr, session, act }: { cr: ChangeRequest; session: SessionView; act: PortalAct }) {
+  const [comment, setComment] = useState('')
+  const [busy, setBusy] = useState(false)
+  const isApprover = session.role === 'client_approver'
+  const ownCr = cr.submitted_by_email === session.email
+  const canDecide = isApprover && cr.status === 'pending_approval' && !ownCr
+
+  const decide = async (decision: Decision) => {
+    setBusy(true)
+    const ok = await act(
+      () => api.decideChangeRequest(cr.cr_id, decision, session.approval_role, comment.trim()),
+      `CR「${cr.title}」已${decision === 'approved' ? '批准' : '驳回'}`,
+    )
+    setBusy(false)
+    if (ok) setComment('')
+  }
+
+  return (
+    <article className={`cr-card is-${cr.status}`}>
+      <header className="cr-head">
+        <div>
+          <div className="cr-title">{cr.title}</div>
+          <div className="mono small dim">
+            {cr.cr_id} · 提交于 {fmtTime(cr.created_at)}
+            {ownCr ? ' · 本人提交' : ''}
+          </div>
+        </div>
+        <StateChip state={cr.status} label={CR_STATUS[cr.status] || cr.status} />
+      </header>
+      <p className="cr-desc">{cr.description}</p>
+      <dl className="cr-meta">
+        {cr.rationale && (
+          <>
+            <dt>理由</dt>
+            <dd>{cr.rationale}</dd>
+          </>
+        )}
+        {cr.expected_date && (
+          <>
+            <dt>期望日期</dt>
+            <dd className="mono">{cr.expected_date}</dd>
+          </>
+        )}
+        <dt>影响 AC</dt>
+        <dd className="mono">{cr.affected_ac_ids.length ? cr.affected_ac_ids.join(', ') : '—'}</dd>
+        <dt>风险分档</dt>
+        <dd>{RISK_TIER[cr.risk_tier] ?? cr.risk_tier}</dd>
+        {cr.impact_analysis && (
+          <>
+            <dt>影响评估</dt>
+            <dd>{cr.impact_analysis}</dd>
+          </>
+        )}
+      </dl>
+      {cr.approvals.length > 0 && (
+        <ul className="cr-approvals mono small">
+          {cr.approvals.map((a, i) => (
+            <li key={i}>
+              <StateChip state={a.decision} label={a.decision === 'approved' ? '批准' : '驳回'} /> 步骤 {a.step}
+              {a.approval_role ? ` · ${approvalRoleLabel(a.approval_role)}` : ''} · {fmtTime(a.at)}
+              {a.comment ? ` · ${a.comment}` : ''}
+            </li>
+          ))}
+        </ul>
+      )}
+      {canDecide && (
+        <div className="cr-actions">
+          <input
+            className="input"
+            placeholder="决定备注（可选）"
+            value={comment}
+            onChange={(e) => setComment(e.target.value)}
+            maxLength={2000}
+          />
+          <div className="btn-row">
+            <button type="button" className="btn btn-ok" disabled={busy} onClick={() => void decide('approved')}>
+              批准{session.approval_role ? `（${approvalRoleLabel(session.approval_role)}）` : ''}
+            </button>
+            <button type="button" className="btn btn-bad" disabled={busy} onClick={() => void decide('rejected')}>
+              驳回
+            </button>
+          </div>
+        </div>
+      )}
+      {isApprover && cr.status === 'pending_approval' && ownCr && (
+        <div className="mono small dim">本人提交的 CR 不能由本人批准</div>
+      )}
+    </article>
+  )
+}
+
+const EMPTY_DRAFT: CrDraft = { title: '', description: '', rationale: '', expected_date: '', affected_ac_ids: [] }
+
+export function ChangeRequestForm({ view, act }: { view: EngagementView; act: PortalAct }) {
+  const [draft, setDraft] = useState<CrDraft>(EMPTY_DRAFT)
+  const [busy, setBusy] = useState(false)
+  const acIds = view.acceptance.map((a) => a.ac_id).filter(Boolean)
+
+  const toggleAc = (id: string) => {
+    setDraft((d) => ({
+      ...d,
+      affected_ac_ids: d.affected_ac_ids.includes(id)
+        ? d.affected_ac_ids.filter((x) => x !== id)
+        : [...d.affected_ac_ids, id],
+    }))
+  }
+
+  const onSubmit = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!draft.title.trim() || !draft.description.trim()) return
+    setBusy(true)
+    const ok = await act(
+      () =>
+        api.submitChangeRequest({
+          ...draft,
+          title: draft.title.trim(),
+          description: draft.description.trim(),
+          rationale: draft.rationale.trim(),
+        }),
+      '变更请求已提交，等待 FDE 评估',
+    )
+    setBusy(false)
+    if (ok) setDraft(EMPTY_DRAFT)
+  }
+
+  return (
+    <Panel title="提交变更请求" code="NEW">
+      <form className="form" onSubmit={(e) => void onSubmit(e)}>
+        <label>
+          <span>标题 *</span>
+          <input
+            className="input"
+            required
+            maxLength={200}
+            value={draft.title}
+            onChange={(e) => setDraft({ ...draft, title: e.target.value })}
+          />
+        </label>
+        <label>
+          <span>描述 *</span>
+          <textarea
+            className="input"
+            required
+            rows={4}
+            maxLength={5000}
+            value={draft.description}
+            onChange={(e) => setDraft({ ...draft, description: e.target.value })}
+          />
+        </label>
+        <label>
+          <span>理由</span>
+          <textarea
+            className="input"
+            rows={2}
+            maxLength={5000}
+            value={draft.rationale}
+            onChange={(e) => setDraft({ ...draft, rationale: e.target.value })}
+          />
+        </label>
+        <label>
+          <span>期望日期</span>
+          <input
+            className="input"
+            type="date"
+            value={draft.expected_date}
+            onChange={(e) => setDraft({ ...draft, expected_date: e.target.value })}
+          />
+        </label>
+        <fieldset className="ac-pick">
+          <legend>影响 AC</legend>
+          {acIds.length === 0 && <span className="dim small">暂无 AC</span>}
+          {acIds.map((id) => (
+            <label key={id} className={`pick ${draft.affected_ac_ids.includes(id) ? 'is-on' : ''}`}>
+              <input type="checkbox" checked={draft.affected_ac_ids.includes(id)} onChange={() => toggleAc(id)} />
+              <span className="mono">{id}</span>
+            </label>
+          ))}
+        </fieldset>
+        <div className="btn-row">
+          <button type="submit" className="btn" disabled={busy || !draft.title.trim() || !draft.description.trim()}>
+            {busy ? '提交中…' : '提交 CR'}
+          </button>
+        </div>
+      </form>
+    </Panel>
+  )
+}
+
+export function UploadZone({
+  view,
+  notify,
+  reload,
+}: {
+  view: EngagementView
+  notify: (kind: 'ok' | 'bad', text: string) => void
+  reload: () => Promise<void>
+}) {
+  const [busy, setBusy] = useState(false)
+  const [last, setLast] = useState<PortalUpload | null>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  const onPick = async (file: File | undefined) => {
+    if (!file) return
+    setBusy(true)
+    try {
+      const res = await api.uploadFile(file)
+      setLast(res.upload)
+      if (res.upload.status === 'clean') notify('ok', `「${res.upload.original_filename}」上传并扫描通过`)
+      else notify('bad', `「${res.upload.original_filename}」已接收，但状态为：${UPLOAD_STATUS[res.upload.status] || res.upload.status}`)
+      await reload()
+    } catch (err) {
+      notify('bad', `上传失败：${formatPortalError(err)}`)
+    } finally {
+      setBusy(false)
+      if (inputRef.current) inputRef.current.value = ''
+    }
+  }
+
+  return (
+    <Panel title="文件上传" code="UPL" aside={<span className="mono small dim">≤25MB · {api.ALLOWED_EXTENSIONS.join(' ')}</span>}>
+      <label className={`dropzone ${busy ? 'is-busy' : ''}`}>
+        <input
+          ref={inputRef}
+          type="file"
+          accept={api.ALLOWED_EXTENSIONS.join(',')}
+          disabled={busy}
+          onChange={(e) => void onPick(e.target.files?.[0])}
+        />
+        <span className="mono">{busy ? 'UPLOADING · SCANNING…' : '选择文件上传（上传后进入隔离区扫描）'}</span>
+      </label>
+      {last && (
+        <div className={`upload-result is-${last.status}`}>
+          <span className="mono">{last.original_filename}</span> →{' '}
+          <StateChip state={last.status} label={UPLOAD_STATUS[last.status] || last.status} />
+          {last.scanner_detail && <span className="mono small dim"> {last.scanner_detail}</span>}
+        </div>
+      )}
+      <h3 className="sub">上传记录</h3>
+      {view.uploads.length === 0 ? (
+        <Empty text="暂无上传" />
+      ) : (
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>文件</th>
+                <th>大小</th>
+                <th>状态</th>
+                <th>SHA-256</th>
+                <th>时间</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {view.uploads.map((u) => (
+                <tr key={u.upload_id}>
+                  <td className="break">{u.original_filename}</td>
+                  <td className="mono">{fmtBytes(u.byte_size)}</td>
+                  <td>
+                    <StateChip state={u.status} label={UPLOAD_STATUS[u.status] || u.status} />
+                    {u.scanner_detail && <div className="mono small dim">{u.scanner_detail}</div>}
+                  </td>
+                  <td className="mono">{shortSha(u.sha256)}</td>
+                  <td className="mono small">{fmtTime(u.created_at)}</td>
+                  <td>
+                    {u.status === 'clean' ? (
+                      <a className="link" href={api.uploadDownloadUrl(u.upload_id)}>
+                        下载
+                      </a>
+                    ) : (
+                      <span className="dim small">不可下载</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Panel>
+  )
+}
