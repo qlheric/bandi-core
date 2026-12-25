@@ -369,48 +369,89 @@ def verify_and_restore_drill(backup_zip: Path, sandbox_dir: Path) -> dict[str, A
                             {"engagement_id": eid, "item": f"portal/snapshots/{snap_file.name}", "error": str(exc)[:120]}
                         )
 
-            # v1.9.0：校验双视角配置、供应商治理与外部回执原始字节 SHA-256 完整性
+            # v1.9.0：闭环校验双视角配置、供应商治理与外部回执 index↔summary↔raw 三方一致性
+            from . import external_receipts as fde_ext_receipts
+            from . import vendor_governance as fde_vendor_gov
+
             op_file = eng_dir / "operating-profile.json"
             if op_file.is_file():
-                try:
-                    op_doc = json.loads(op_file.read_text(encoding="utf-8"))
-                    if not isinstance(op_doc, dict) or op_doc.get("operating_mode") not in (
-                        "delivery", "buyer_governance", "hybrid"
-                    ):
-                        raise ValueError("invalid_operating_profile")
-                except (OSError, ValueError) as exc:
+                prof = fde_vendor_gov.load_operating_profile(sandbox, eid)
+                if prof.get("status") == "corrupt":
                     corrupt_items.append(
-                        {"engagement_id": eid, "item": "operating-profile.json", "error": str(exc)[:120]}
+                        {"engagement_id": eid, "item": "operating-profile.json", "error": str(prof.get("error") or "corrupt")[:120]}
                     )
-            ext_raw_dir = eng_dir / "external-receipts" / "raw"
-            if ext_raw_dir.is_dir():
-                for raw_file in sorted(ext_raw_dir.glob("*.json")):
-                    expected_sha = raw_file.stem.lower()
-                    if not portal_snapshots.is_sha256_hex(expected_sha):
-                        corrupt_items.append(
-                            {"engagement_id": eid, "item": f"external-receipts/raw/{raw_file.name}", "error": "invalid_sha_filename"}
-                        )
-                        continue
+
+            ext_dir = eng_dir / "external-receipts"
+            if ext_dir.is_dir():
+                idx_file = ext_dir / "index.jsonl"
+                ext_raw_dir = ext_dir / "raw"
+                ext_sum_dir = ext_dir / "summaries"
+                indexed_shas: set[str] = set()
+                if idx_file.is_file():
                     try:
-                        actual_sha = hashlib.sha256(raw_file.read_bytes()).hexdigest()
-                        if actual_sha != expected_sha:
-                            raise ValueError("external_receipt_sha_mismatch")
+                        for ln in idx_file.read_text(encoding="utf-8").splitlines():
+                            if not ln.strip():
+                                continue
+                            row = json.loads(ln)
+                            if not isinstance(row, dict) or not portal_snapshots.is_sha256_hex(str(row.get("receipt_sha256") or "")):
+                                raise ValueError("invalid_index_row")
+                            indexed_shas.add(str(row["receipt_sha256"]).lower())
                     except (OSError, ValueError) as exc:
                         corrupt_items.append(
-                            {"engagement_id": eid, "item": f"external-receipts/raw/{raw_file.name}", "error": str(exc)[:120]}
+                            {"engagement_id": eid, "item": "external-receipts/index.jsonl", "error": str(exc)[:120]}
                         )
+                elif (ext_raw_dir.is_dir() and any(ext_raw_dir.glob("*.json"))) or (
+                    ext_sum_dir.is_dir() and any(ext_sum_dir.glob("*.json"))
+                ):
+                    corrupt_items.append(
+                        {"engagement_id": eid, "item": "external-receipts/index.jsonl", "error": "missing_index_with_receipt_files"}
+                    )
+
+                if ext_raw_dir.is_dir():
+                    for raw_file in sorted(ext_raw_dir.glob("*.json")):
+                        expected_sha = raw_file.stem.lower()
+                        if not portal_snapshots.is_sha256_hex(expected_sha):
+                            corrupt_items.append(
+                                {"engagement_id": eid, "item": f"external-receipts/raw/{raw_file.name}", "error": "invalid_sha_filename"}
+                            )
+                            continue
+                        if expected_sha not in indexed_shas:
+                            corrupt_items.append(
+                                {"engagement_id": eid, "item": f"external-receipts/raw/{raw_file.name}", "error": "orphan_raw_receipt"}
+                            )
+                        try:
+                            actual_sha = hashlib.sha256(raw_file.read_bytes()).hexdigest()
+                            if actual_sha != expected_sha:
+                                raise ValueError("external_receipt_sha_mismatch")
+                        except (OSError, ValueError) as exc:
+                            corrupt_items.append(
+                                {"engagement_id": eid, "item": f"external-receipts/raw/{raw_file.name}", "error": str(exc)[:120]}
+                            )
+
+                # 运行时全量重算核对 index↔summary↔raw（拦截摘要篡改、缺失 summary 或缺失 raw）
+                ext_sum = fde_ext_receipts.summarize_external_receipts(sandbox, eid)
+                if ext_sum.get("status") == "corrupt":
+                    corrupt_items.append(
+                        {"engagement_id": eid, "item": "external-receipts", "error": str(ext_sum.get("error") or "corrupt")[:120]}
+                    )
+
             vg_dir = eng_dir / "vendor-governance"
-            for vg_name in ("trusted-benchmarks.json", "submissions.json"):
-                vg_file = vg_dir / vg_name
-                if vg_file.is_file():
-                    try:
-                        vg_doc = json.loads(vg_file.read_text(encoding="utf-8"))
-                        if not isinstance(vg_doc, dict):
-                            raise ValueError("not_object")
-                    except (OSError, ValueError) as exc:
-                        corrupt_items.append(
-                            {"engagement_id": eid, "item": f"vendor-governance/{vg_name}", "error": str(exc)[:120]}
-                        )
+            if vg_dir.is_dir():
+                try:
+                    fde_ext_receipts.list_trusted_benchmarks(sandbox, eid)
+                except fde_ext_receipts.ExternalReceiptError as exc:
+                    corrupt_items.append(
+                        {"engagement_id": eid, "item": "vendor-governance/trusted-benchmarks.json", "error": str(exc)[:120]}
+                    )
+                vg_gate = fde_vendor_gov.evaluate_vendor_gate(sandbox, eid)
+                if vg_gate.get("status") == "corrupt":
+                    corrupt_items.append(
+                        {
+                            "engagement_id": eid,
+                            "item": "vendor-governance",
+                            "error": str(vg_gate.get("error") or ",".join(vg_gate.get("blockers") or ["corrupt"]))[:120],
+                        }
+                    )
 
             restored_engagements.append(eid)
 

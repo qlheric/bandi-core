@@ -50,13 +50,16 @@ export interface Readiness {
   ready: boolean
 }
 
-/** v0.7 P0-6：三段交付门禁真相（消除单一 ready 过载） */
+/** v0.7 P0-6：三段交付门禁真相（消除单一 ready 过载；v1.8.0 追加可选供应商准入门禁字段） */
 export interface DeliveryGates {
   client_approved: boolean
   release_ready: boolean
   release_blockers: string[]
   operate_ready: boolean
   operate_blockers: string[]
+  vendor_gate_required?: boolean
+  vendor_admitted?: boolean
+  vendor_blockers?: string[]
 }
 
 // TASK-103：TASK-102 派生 gates 摘要（只读、无正文；键名与 v2/fde/api.py 的响应一致）

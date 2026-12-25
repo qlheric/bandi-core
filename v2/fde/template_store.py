@@ -26,6 +26,7 @@ import os
 import re
 import tempfile
 import threading
+import unicodedata
 import uuid
 import zipfile
 from pathlib import Path
@@ -61,9 +62,11 @@ _MAX_PACK_FILES = 512
 _MAX_PACK_BYTES = 20 * 1024 * 1024
 _SAFE_PACK_MEMBER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@-]{0,160}$")
 _SHA256_PACK_RE = re.compile(r"^[0-9a-f]{64}$")
-_PII_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_PII_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+# 与 template_lifecycle 保持一致的 NFKC 强 PII 与宿主机绝对路径拦截规则
+_PII_EMAIL_RE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+_PII_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?!\d)")
 _PII_IDCARD_RE = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
+_PII_HOST_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/(?:Users|home|etc|var|opt|root)/)", re.IGNORECASE)
 
 #: 存储根相对 data_dir 的固定子路径
 STORE_SCHEMA = "fde/template-catalog"
@@ -423,13 +426,32 @@ def _safe_pack_slug(raw: str) -> str:
     return (cleaned or "tpl")[:64]
 
 
+def _anonymize_import_actor(raw_actor: str) -> str:
+    """脱敏导入操作员标识（若为邮箱则仅保留哈希摘要，防再导出/再导入触发 PII 拦截）。"""
+    clean = unicodedata.normalize("NFKC", str(raw_actor or "local-operator")).strip()
+    if not clean:
+        return "local-operator"
+    if "@" in clean or _PII_EMAIL_RE.search(clean):
+        digest = hashlib.sha256(clean.lower().encode("utf-8")).hexdigest()[:12]
+        return f"op-{digest}"
+    return _safe_pack_slug(clean)
+
+
 def _check_pack_pii(obj: Any, path: str = "template") -> None:
-    """递归拦截外部知识资产包中携带的明显 PII（邮箱、大陆手机号、18 位身份证号）。"""
+    """NFKC 归一化递归拦截外部知识资产包键名与键值中的明显 PII（邮箱、+86/横杠/全角手机号、身份证、宿主机路径）。"""
     if isinstance(obj, str):
-        if _PII_EMAIL_RE.search(obj) or _PII_PHONE_RE.search(obj) or _PII_IDCARD_RE.search(obj):
-            raise TemplateStoreError(f"{path}: 检测到疑似明文 PII（邮箱/手机号/身份证号），拒绝导入", ERR_INVALID)
+        norm = unicodedata.normalize("NFKC", obj)
+        if (
+            _PII_EMAIL_RE.search(norm)
+            or _PII_PHONE_RE.search(norm)
+            or _PII_IDCARD_RE.search(norm)
+            or _PII_HOST_PATH_RE.search(norm)
+        ):
+            raise TemplateStoreError(f"{path}: 检测到疑似明文 PII 或宿主机路径，拒绝导入", ERR_INVALID)
     elif isinstance(obj, dict):
         for k, v in obj.items():
+            if isinstance(k, str):
+                _check_pack_pii(k, f"{path}.<key>")
             _check_pack_pii(v, f"{path}.{k}")
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
@@ -585,7 +607,7 @@ def import_template_pack(
         infos = zf.infolist()
         if not infos or len(infos) > _MAX_PACK_FILES:
             raise TemplateStoreError("模板资产包成员数量越界", ERR_INVALID)
-        total_bytes = 0
+        total_header_bytes = 0
         seen: set[str] = set()
         for info in infos:
             name = info.filename
@@ -600,14 +622,30 @@ def import_template_pack(
             if name in seen:
                 raise TemplateStoreError(f"模板资产包存在重复成员：{name}", ERR_CORRUPT)
             seen.add(name)
-            total_bytes += int(info.file_size)
-            if total_bytes > _MAX_PACK_BYTES:
+            total_header_bytes += int(info.file_size)
+            if total_header_bytes > _MAX_PACK_BYTES:
                 raise TemplateStoreError("模板资产包解压体积超过安全上限", ERR_INVALID)
 
         if _PACK_MANIFEST not in seen:
             raise TemplateStoreError(f"模板资产包缺少 {_PACK_MANIFEST}", ERR_CORRUPT)
+
+        # 按实际解压字节数流式限流读取，防伪造 ZIP 头 file_size 的压缩炸弹
+        actual_total_bytes = 0
+
+        def _read_bounded(member_name: str) -> bytes:
+            nonlocal actual_total_bytes
+            remaining = _MAX_PACK_BYTES - actual_total_bytes
+            if remaining < 0:
+                raise TemplateStoreError("模板资产包实际解压体积超过安全上限", ERR_INVALID)
+            with zf.open(member_name, "r") as stream:
+                chunk = stream.read(remaining + 1)
+            if len(chunk) > remaining:
+                raise TemplateStoreError("模板资产包实际解压体积超过安全上限", ERR_INVALID)
+            actual_total_bytes += len(chunk)
+            return chunk
+
         try:
-            manifest = json.loads(zf.read(_PACK_MANIFEST).decode("utf-8"))
+            manifest = json.loads(_read_bounded(_PACK_MANIFEST).decode("utf-8"))
         except (ValueError, UnicodeDecodeError, OSError) as exc:
             raise TemplateStoreError(f"{_PACK_MANIFEST} 解析失败", ERR_CORRUPT) from exc
         if not isinstance(manifest, dict) or manifest.get("schema_version") != TEMPLATE_PACK_SCHEMA:
@@ -636,9 +674,12 @@ def import_template_pack(
         if str(manifest.get("pack_sha256") or "") != pack_sha:
             raise TemplateStoreError("模板资产包 pack_sha256 校验失败", ERR_CORRUPT)
 
-        # 第一阶段：全量内存哈希核验 + PII 扫描 + 契约预检（全部通过才允许写盘）
+        pack_exported_at = str(manifest.get("exported_at") or "")[:40]
+        actor_ref = _anonymize_import_actor(imported_by)
+
+        # 第一阶段：全量内存哈希核验 + 先剥离外部 reuse_evidence 与降级 pattern + NFKC 强 PII/路径扫描 + 契约预检
         for ent in norm_entries:
-            raw = zf.read(ent["path"])
+            raw = _read_bounded(ent["path"])
             if len(raw) != ent["bytes"] or hashlib.sha256(raw).hexdigest() != ent["sha256"]:
                 raise TemplateStoreError(f"成员 {ent['path']} 字节哈希不匹配", ERR_CORRUPT)
             if ent["path"].startswith("templates/") and ent["path"].endswith(".json"):
@@ -648,41 +689,87 @@ def import_template_pack(
                     raise TemplateStoreError(f"{ent['path']} JSON 非法", ERR_CORRUPT) from exc
                 if not isinstance(obj, dict):
                     raise TemplateStoreError(f"{ent['path']} 顶层必须是对象", ERR_INVALID)
-                _check_pack_pii(obj, ent["path"])
-                # P0-6 防伪造升格：外部导入一律强制降级为 pattern，清空外部复用证据（仅留计数 provenance）
+                # P0-6 防伪造升格：先强制降级为 pattern 并清空外部复用证据（避免正常导出包的 verified_by 邮箱误杀），再扫最终落盘对象
                 claimed_level = str(obj.get("level") or "pattern")
                 ext_reuse_cnt = len(obj.get("reuse_evidence") or []) if isinstance(obj.get("reuse_evidence"), list) else 0
                 sanitized = dict(obj)
                 sanitized["level"] = "pattern"
                 sanitized["reuse_evidence"] = []
+                # 使用包内确定性 exported_at 与脱敏 actor_ref，保证同包重复导入可正确命中幂等 already_present
                 sanitized["imported_provenance"] = {
                     "source_pack_sha256": pack_sha,
                     "claimed_level": claimed_level,
                     "downgraded_to_pattern": claimed_level != "pattern",
                     "external_reuse_count_excluded": ext_reuse_cnt,
-                    "imported_by": str(imported_by or "fde@local")[:120],
-                    "imported_at": _now_pack_iso(),
+                    "imported_by_ref": actor_ref,
+                    "source_exported_at": pack_exported_at,
                 }
+                _check_pack_pii(sanitized, ent["path"])
                 check_template(sanitized)
                 parsed_templates.append(sanitized)
 
     if not parsed_templates:
         raise TemplateStoreError("模板资产包不含任何可导入模板 JSON", ERR_INVALID)
 
-    # 第二阶段：逐一不可变落盘（version_conflict 立即 fail-closed 拒绝覆盖）
+    # 第二阶段：在单把目录锁内先全量预检冲突（包内重复 + 本地已有版本），全过后再原子落盘并在异常时回滚本次新建文件
+    root = store_root(Path(data_dir))
     imported_results: list[dict[str, Any]] = []
-    for tpl in parsed_templates:
-        saved = save_template(Path(data_dir), tpl)
-        imported_results.append(
-            {
-                "template_id": saved["template_id"],
-                "version": saved["version"],
-                "level": tpl["level"],
-                "downgraded_from": tpl["imported_provenance"]["claimed_level"],
-                "external_reuse_excluded": tpl["imported_provenance"]["external_reuse_count_excluded"],
-                "already_present": bool(saved["idempotent"]),
-            }
-        )
+    with _store_lock(root):
+        planned: list[tuple[dict[str, Any], Path, bytes, bool]] = []
+        seen_in_pack: dict[tuple[str, str], bytes] = {}
+        for tpl in parsed_templates:
+            tid = tpl["template_id"]
+            ver = tpl["version"]
+            new_bytes = _canonical_bytes(tpl)
+            key = (tid, ver)
+            if key in seen_in_pack:
+                if seen_in_pack[key] != new_bytes:
+                    raise TemplateStoreError(
+                        f"模板资产包内存在冲突的重复版本：{tid}@{ver}",
+                        ERR_VERSION_CONFLICT,
+                    )
+                continue
+            seen_in_pack[key] = new_bytes
+
+            dest = _template_path(Path(data_dir), tid, ver)
+            rel = f"{_token(tid)[:12]}/{_token(ver)[:12]}.json"
+            if dest.exists():
+                existing = _read_existing(dest, rel)
+                if existing.get("template_id") != tid or existing.get("version") != ver:
+                    raise TemplateStoreError(f"{rel}: 内容与路径不匹配", ERR_CORRUPT)
+                if _canonical_bytes(existing) == new_bytes:
+                    planned.append((tpl, dest, new_bytes, True))
+                else:
+                    raise TemplateStoreError(
+                        f"模板 {tid}@{ver} 已存在且内容不同（version_conflict，整包拒绝未落盘）",
+                        ERR_VERSION_CONFLICT,
+                    )
+            else:
+                planned.append((tpl, dest, new_bytes, False))
+
+        created_paths: list[Path] = []
+        try:
+            for tpl, dest, new_bytes, already_exists in planned:
+                if not already_exists:
+                    _atomic_write(dest, new_bytes)
+                    created_paths.append(dest)
+                imported_results.append(
+                    {
+                        "template_id": tpl["template_id"],
+                        "version": tpl["version"],
+                        "level": tpl["level"],
+                        "downgraded_from": tpl["imported_provenance"]["claimed_level"],
+                        "external_reuse_excluded": tpl["imported_provenance"]["external_reuse_count_excluded"],
+                        "already_present": already_exists,
+                    }
+                )
+        except Exception:
+            for p in created_paths:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
 
     return {
         "schema_version": TEMPLATE_PACK_SCHEMA,

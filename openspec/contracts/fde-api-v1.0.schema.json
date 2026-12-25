@@ -162,7 +162,10 @@
         "release_ready": { "type": "boolean" },
         "release_blockers": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "operate_ready": { "type": "boolean" },
-        "operate_blockers": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+        "operate_blockers": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "vendor_gate_required": { "type": "boolean" },
+        "vendor_admitted": { "type": "boolean" },
+        "vendor_blockers": { "type": "array", "items": { "type": "string", "minLength": 1 } }
       }
     },
     "ard_revision_ahead_of_published": { "type": "boolean" },

@@ -2453,12 +2453,13 @@
         "test_v18_data_quality_receipt_zhclean_contract_pii_strip_and_consistency",
         "test_v18_vendor_eval_receipt_verification_recompute_and_blind_strip",
         "test_v18_vendor_governance_sod_anti_mixup_zero_regression_and_tamper_detection",
-        "test_v18_http_scope_portal_isolation_cli_and_schema_sync"
+        "test_v18_http_scope_portal_isolation_cli_and_schema_sync",
+        "test_v18_cross_family_review_hardening_guards"
       ]
     },
     {
       "id": "R-FDE-V19-COMPLIANCE-PACK-PORTABLE-TEMPLATES",
-      "text": "v1.9.0 ALCOA+ 单文件离线零外链合规证据包（复用交接包安全原语、受众隔离、全量 HTML/JSON/事件链 SHA-256 验真与 regulatory_certification=false 诚实边界）、框架无关便携知识资产包（纯 JSON+JSONL+Markdown+SHA-256、全量预校验/PII 拦截/强制降级 pattern 防伪造/version_conflict fail-closed）、备份恢复演练外部回执完整性校验及离线展示页与 5 分钟 Demo 沙箱同步",
+      "text": "v1.9.0 ALCOA+ 单文件离线零外链合规证据包（复用交接包安全原语、client 受众 events-summary.json 零原样 events.jsonl 隔离、全量 HTML/JSON/事件链 SHA-256 验真与 regulatory_certification=false 诚实边界）、框架无关便携知识资产包（纯 JSON+JSONL+Markdown+SHA-256、先剥离外部 reuse_evidence 再做 NFKC 键/值 PII 扫描、确定性幂等重放、全量锁内预检与异常回滚原子落盘）、备份恢复演练 index↔summary↔raw 闭环核验及双跨族复审 P0/P1 全量加固",
       "refs": [
         {
           "file": "v2/fde/handover_bundle.py",
@@ -2471,6 +2472,18 @@
         {
           "file": "v2/fde/airgap_ops.py",
           "line": 285
+        },
+        {
+          "file": "v2/console/server.py",
+          "line": 1267
+        },
+        {
+          "file": "fde-ui/src/api.ts",
+          "line": 767
+        },
+        {
+          "file": "fde-ui/src/types.ts",
+          "line": 53
         },
         {
           "file": "scripts/fde_cli/ops_cmds.py",

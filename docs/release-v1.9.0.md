@@ -18,16 +18,28 @@
    - `scripts/demo_v14_sandbox.py` 同步自动生成并离线验真 `artifacts/compliance-pack-<eid>.zip` 与 `artifacts/template-pack-builtins.zip`（保持 15 步兼容与零宿主机路径/邮箱脱敏摘要）；
    - 同步更新离线 [`docs/showcase/index.html`](showcase/index.html)（`v1.9.0` 里程碑与零外链守卫）及私有化运维总册 [`docs/fde-privatization-operations-handbook.md`](fde-privatization-operations-handbook.md) §6.8。
 
-## 2. 全仓 9 步端到端验证证据（2026-12-25T04:07:47+08:00）
+## 2. 推送前双跨族代码复审清零表（DeepSeek-V4.1-Flash `max` + Claude `Opus 5.5` `high`）
+
+在推送远端前，针对 `50d13d9..a7b6e17` 全部 35 个增量文件执行了独立双跨族只读代码复审，经逐行源码核实后 **100% 清零全部实证 P0/P1 项**：
+
+| 级别 | 问题摘要 | 修复落点与闭环回归 |
+|---|---|---|
+| P0 | 客户端合规证据包夹带原样 `events.jsonl`、原始 `evidence_index.ref` 宿主机路径与 `solution-manifest.json` 内部邮箱 | `v2/fde/handover_bundle.py`：`client` 受众改为脱敏 `events-summary.json`、`engagement` 白名单、`ref` 剥离宿主机路径、脱敏 `updated_by`；`verify_compliance_pack` 补全受众白名单、畸形 JSON 异常包装与 `javascript:/on*=/协议相对` 检查 |
+| P0 | 外部回执仅校验 `raw/<sha>.json` 哈希而轻信可变 `summaries/*.json`，且 `submissions.json` 缺少事件链反向对账 | `v2/fde/external_receipts.py` + `v2/fde/vendor_governance.py`：`verify_external_receipt_integrity` 改为从 `raw` 全量重算比对摘要；`evaluate_vendor_gate` 强制对 `admitted` 提交反向核验 `events.jsonl` 哈希链 `signoff.recorded` 与 SoD |
+| P0 | 同一多候选回执连续导入不同候选时按单一 `<sha>.json` 覆写摘要导致跨候选串台 | `v2/fde/external_receipts.py` + `vendor_governance.py`：摘要按 `(sha, candidate_id, source_id)` 分文件落盘并按三元组去重；`bind`/`adjudicate`/`evaluate_vendor_gate` 强绑 `candidate_id` 与冻结数据集哈希 |
+| P0 | 模板资产包 PII 正则弱于 `template_lifecycle` 且扫描早于剥离 `reuse_evidence`，既可绕过又误杀含 `verified_by` 的真实模板 | `v2/fde/template_store.py`：先清外部 `reuse_evidence` 并降级 `pattern`，再对最终落盘对象键+值执行 NFKC 强 PII/宿主机路径扫描；确定性 `source_exported_at` + 脱敏 `imported_by_ref` 恢复幂等重放 |
+| P1 | 多模板导入中途冲突留半成品、ZIP 炸弹依赖头声明、演练未闭环校验 index↔summary↔raw、锁路径未复用到全仓 `.fde.lock`、`events.jsonl` 写盘失败无回滚、`DataQualityReceipt` `backup_checksum_missing` 不可达与 `counts` 算术未复算、买方 `max_p95_latency_ms`/`max_infra_error_rate` 未严格执行、`list_engagements` 未对齐 `vendor_gate`、HTTP 回执 1 MiB 截断与 Schema 守卫缺可选入必填拦截 | 全部在对应模块逐项闭合，并在 `test_fde_v18`（新增 `test_v18_cross_family_review_hardening_guards`）与 `test_fde_v19` 补齐 100% 阴性回归测试 |
+
+## 3. 复审加固后全仓 9 步端到端验证证据（2026-12-25T19:52:54+08:00）
 
 | # | 验收项 | 命令 | 实测结果 |
 |---|---|---|---|
-| 1 | 全仓单元测试 | `uv run pytest tests/unit/ -q` | **3,600 passed, 0 failed, 4 skipped**（453.91s） |
-| 2 | 真机 Chrome 端到端测试 | `uv run pytest tests/e2e/ -q` | **7 passed, 0 failed**（25.87s） |
+| 1 | 全仓单元测试 | `uv run pytest tests/unit/ -q` | **3,601 passed, 0 failed, 4 skipped**（529.28s） |
+| 2 | 真机 Chrome 端到端测试 | `uv run pytest tests/e2e/ -q` | **7 passed, 0 failed**（32.60s） |
 | 3 | 15 步零外部数据内部自举 | `uv run python scripts/smoke_v13_internal_dogfood.py` | **15/15 PASS**（`l3_acceptance=false`, `dba_reviewed=false`, `l3_real_acceptance_count=0`） |
-| 4 | 100 项目规模/并发锁序/R4 压测 | `uv run python scripts/stress_v16_concurrency_recovery.py` | **PASS**（D-031 索引 `17.43ms` vs 文件直读 `1,140.58ms` 提速 **65.4×**，6 线程 30 并发 0 错 0 死锁，哈希链完好） |
-| 5 | 隔离 PG16 Docker 反事实联调 | `uv run python scripts/smoke_v06_counterfactual_pg_docker.py` | **PASS**（port `56433`，`3336.07 → 604.51` **`-81.88%`** cost，`Seq Scan → Index Scan`） |
+| 4 | 100 项目规模/并发锁序/R4 压测 | `uv run python scripts/stress_v16_concurrency_recovery.py` | **PASS**（D-031 索引 `45.47ms` vs 文件直读 `1,456.27ms` 提速 **32.0×**，6 线程 30 并发 0 错 0 死锁，哈希链完好） |
+| 5 | 隔离 PG16 Docker 反事实联调 | `uv run python scripts/smoke_v06_counterfactual_pg_docker.py` | **PASS**（port `56433`，`3335.15 → 604.55` **`-81.87%`** cost，`Seq Scan → Index Scan`） |
 | 6 | 双前端生产构建 | `fde-ui` & `fde-portal` `npm run build` | `fde-ui` **45 modules（0 errors）**；`fde-portal` **32 modules（0 errors）** |
 | 7 | 五项静态/制度/契约/供应链/Schema 门禁 | `verify` / `check_contract_drift` / `touchstone` / `check_supply_chain` / `check_fde_schema_sync` | **5/5**、**48/48**、**0 命中**、**5/5**、**三方 0 漂移（required=23 / EngagementDetail=26 / EngagementView=11）** |
 | 8 | 一键上线前预检 | `uv run python scripts/fde.py --json preflight` | **`ready=true`，exit 0**（7 pass, 2 warn, 0 fail；`l3_real_acceptance_count=0`） |
-| 9 | 需求追踪门禁与 OpenSpec 归档 | `dev_gate.py --only requirements` & `openspec archive` | 封版提交后全绿复核 + 活规格归档合并 |
+| 9 | 需求追踪门禁与 OpenSpec 归档 | `dev_gate.py --only requirements` & `openspec archive` | 复审加固提交后全绿复核 + 活规格已归档合并 |

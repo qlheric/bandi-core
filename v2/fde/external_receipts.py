@@ -28,15 +28,19 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
+import unicodedata
 
 from . import store
 from .fs_lock import atomic_write_json, atomic_write_text, process_file_lock
 
 MAX_RECEIPT_BYTES = 2 * 1024 * 1024  # 2 MiB 硬上限
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_EMAIL_STRIP_RE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+_ABS_PATH_RE = re.compile(r"(?:^[A-Za-z]:[\\/]|^/(?:Users|home|etc|var|opt|root|tmp|mnt|srv)/)", re.IGNORECASE)
 
 RECEIPT_KIND_DATA_QUALITY = "data_quality"
 RECEIPT_KIND_VENDOR_EVAL = "vendor_eval"
@@ -71,7 +75,8 @@ DEFAULT_BUYER_GATE_POLICY: dict[str, Any] = {
     "max_obsolete_sop_adoptions": 0,
     "max_critical_risk_missed": 0,
     "max_ungrounded_fabrications": 0,
-    "max_infra_error_rate": 0.0,
+    "max_infra_error_rate": 0.20,
+    "max_p95_latency_ms": None,
 }
 
 
@@ -135,9 +140,38 @@ def _safe_basename(raw_path: Any) -> str:
     if not text:
         return ""
     norm = text.replace("\\", "/")
-    if re.match(r"^[A-Za-z]:/", norm) or norm.startswith("/"):
-        return Path(norm).name[:120]
     return Path(norm).name[:120]
+
+
+def _sanitize_free_label(
+    value: Any,
+    label: str,
+    *,
+    required: bool = False,
+    max_len: int = 120,
+) -> str:
+    """清洗外部回执自由文本标签：剥离宿主机绝对路径与明显邮箱，防经摘要或合规包外泄。"""
+    text = _clean_str(value, label, required=required, max_len=max_len)
+    if not text:
+        return ""
+    norm = unicodedata.normalize("NFKC", text)
+    if _ABS_PATH_RE.search(norm) or "\\" in norm:
+        text = _safe_basename(norm)
+    norm2 = unicodedata.normalize("NFKC", text)
+    if _EMAIL_STRIP_RE.search(norm2):
+        text = _EMAIL_STRIP_RE.sub("redacted", norm2)
+    return text[:max_len]
+
+
+def _optional_pos_float(value: Any, label: str) -> float | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ExternalReceiptError("invalid", f"{label} 必须是正数或 null")
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ExternalReceiptError("invalid", f"{label} 必须是有限正数")
+    return round(val, 2)
 
 
 def _ensure_engagement_exists(data_dir: Path, engagement_id: str) -> Path:
@@ -167,9 +201,61 @@ def _raw_receipt_path(data_dir: Path, engagement_id: str, receipt_sha256: str) -
     return receipts_root(data_dir, engagement_id) / "raw" / f"{sha}.json"
 
 
-def _summary_receipt_path(data_dir: Path, engagement_id: str, receipt_sha256: str) -> Path:
+def _summary_scope_tag(candidate_id: str = "", source_id: str = "") -> str:
+    clean_c = str(candidate_id or "").strip()
+    clean_s = str(source_id or "").strip()
+    if not clean_c and not clean_s:
+        return ""
+    return hashlib.sha256(f"cand:{clean_c}|src:{clean_s}".encode("utf-8")).hexdigest()[:16]
+
+
+def _summary_receipt_path(
+    data_dir: Path,
+    engagement_id: str,
+    receipt_sha256: str,
+    *,
+    candidate_id: str = "",
+    source_id: str = "",
+) -> Path:
     sha = _require_sha256(receipt_sha256, "receipt_sha256")
-    return receipts_root(data_dir, engagement_id) / "summaries" / f"{sha}.json"
+    tag = _summary_scope_tag(candidate_id, source_id)
+    fname = f"{sha}--{tag}.json" if tag else f"{sha}.json"
+    return receipts_root(data_dir, engagement_id) / "summaries" / fname
+
+
+def _resolve_summary_path(
+    data_dir: Path,
+    engagement_id: str,
+    sha: str,
+    *,
+    candidate_id: str = "",
+    source_id: str = "",
+) -> Path:
+    """按 (sha, candidate_id, source_id) 定位非覆盖摘要文件，并兼容旧单文件摘要。"""
+    clean_c = str(candidate_id or "").strip()
+    clean_s = str(source_id or "").strip()
+    sum_dir = receipts_root(data_dir, engagement_id) / "summaries"
+    if clean_c or clean_s:
+        scoped = _summary_receipt_path(data_dir, engagement_id, sha, candidate_id=clean_c, source_id=clean_s)
+        if scoped.is_file():
+            return scoped
+        legacy = sum_dir / f"{sha}.json"
+        if legacy.is_file():
+            return legacy
+        raise ExternalReceiptError("not_found", f"外部回执摘要不存在：{sha[:12]} (candidate={clean_c or '-'})")
+
+    legacy = sum_dir / f"{sha}.json"
+    scoped_matches = sorted(sum_dir.glob(f"{sha}--*.json")) if sum_dir.is_dir() else []
+    if legacy.is_file() and not scoped_matches:
+        return legacy
+    if len(scoped_matches) == 1 and not legacy.is_file():
+        return scoped_matches[0]
+    if len(scoped_matches) > 1 or (legacy.is_file() and scoped_matches):
+        raise ExternalReceiptError(
+            "candidate_required",
+            f"回执 {sha[:12]} 存在多份候选/数据源摘要，必须显式指定 candidate_id 或 source_id",
+        )
+    raise ExternalReceiptError("not_found", f"外部回执不存在：{sha[:12]}")
 
 
 def _index_path(data_dir: Path, engagement_id: str) -> Path:
@@ -177,8 +263,9 @@ def _index_path(data_dir: Path, engagement_id: str) -> Path:
 
 
 def _lock_path(data_dir: Path, engagement_id: str) -> Path:
+    """统一复用全仓 `<data_dir>/fde/.fde.lock`，与 backup / store / index_cache 严格串行。"""
     eid = store.validate_safe_id(engagement_id, "engagement_id")
-    return store.engagement_dir(Path(data_dir), eid) / ".fde.lock"
+    return store._fde_lock_path(store.engagement_dir(Path(data_dir), eid) / "engagement.json")
 
 
 # ---------------------------------------------------------------------------
@@ -214,6 +301,10 @@ def _normalize_buyer_policy(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         "max_infra_error_rate": _require_rate(
             src.get("max_infra_error_rate", DEFAULT_BUYER_GATE_POLICY["max_infra_error_rate"]),
             "gate_policy.max_infra_error_rate",
+        ),
+        "max_p95_latency_ms": _optional_pos_float(
+            src.get("max_p95_latency_ms", DEFAULT_BUYER_GATE_POLICY["max_p95_latency_ms"]),
+            "gate_policy.max_p95_latency_ms",
         ),
     }
 
@@ -296,6 +387,10 @@ def register_trusted_benchmark(
                     and item.get("task_count") == task_count
                     and item.get("split") == clean_split
                     and item.get("scenario") == clean_scenario
+                    and _normalize_buyer_policy(
+                        item.get("gate_policy") if isinstance(item.get("gate_policy"), Mapping) else None
+                    )
+                    == policy
                 )
                 if same_core:
                     return dict(item)
@@ -337,9 +432,15 @@ def _persist_immutable_receipt(
     receipt_sha256: str,
     summary: dict[str, Any],
 ) -> dict[str, Any]:
-    """在持有项目锁的情况下写一次 raw 字节 + 规范摘要 + index.jsonl（绝不覆盖已有 raw 字节）。"""
+    """在持有全仓 FDE 锁的情况下写一次 raw 字节 + 按 (sha, candidate_id, source_id) 隔离的规范摘要 + index.jsonl。"""
     raw_path = _raw_receipt_path(data_dir, engagement_id, receipt_sha256)
-    sum_path = _summary_receipt_path(data_dir, engagement_id, receipt_sha256)
+    sum_path = _summary_receipt_path(
+        data_dir,
+        engagement_id,
+        receipt_sha256,
+        candidate_id=str(summary.get("candidate_id") or ""),
+        source_id=str(summary.get("source_id") or ""),
+    )
     idx_path = _index_path(data_dir, engagement_id)
 
     with process_file_lock(_lock_path(data_dir, engagement_id)):
@@ -360,42 +461,46 @@ def _persist_immutable_receipt(
                 tmp_raw.unlink(missing_ok=True)
                 raise
 
-        # 摘要可同内容幂等或更新上下文绑定（如补登 trusted_benchmark 后重验），raw 字节始终不可变
+        # 摘要按 (sha, candidate_id, source_id) 分文件落盘，绝不互相覆盖；raw 字节始终不可变
         atomic_write_json(sum_path, summary)
 
-        # index.jsonl 仅首次追加或同一 sha256 不重复追加相同记录
-        already_indexed = False
-        existing_lines: list[str] = []
+        # index.jsonl 按 (sha, candidate_id, source_id) 去重并原子刷新元数据（遇非对象行即判 corrupt）
+        new_entry = {
+            "receipt_sha256": receipt_sha256,
+            "receipt_kind": summary["receipt_kind"],
+            "verification_status": summary["verification_status"],
+            "verdict": summary["verdict"],
+            "producer": summary.get("producer", ""),
+            "source_id": summary.get("source_id", ""),
+            "candidate_id": summary.get("candidate_id", ""),
+            "benchmark_id": summary.get("matched_benchmark_id", ""),
+            "imported_at": summary["imported_at"],
+            "imported_by": summary["imported_by"],
+        }
+        updated_rows: list[str] = []
+        replaced = False
         if idx_path.is_file():
-            existing_lines = [ln for ln in idx_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            for ln in existing_lines:
+            for ln in idx_path.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
                 try:
                     row = json.loads(ln)
                 except ValueError:
                     raise ExternalReceiptError("corrupt", "external-receipts/index.jsonl 已损坏") from None
+                if not isinstance(row, Mapping):
+                    raise ExternalReceiptError("corrupt", "external-receipts/index.jsonl 包含非对象行")
                 if (
                     row.get("receipt_sha256") == receipt_sha256
-                    and row.get("candidate_id", "") == summary.get("candidate_id", "")
-                    and row.get("source_id", "") == summary.get("source_id", "")
+                    and str(row.get("candidate_id") or "") == str(summary.get("candidate_id") or "")
+                    and str(row.get("source_id") or "") == str(summary.get("source_id") or "")
                 ):
-                    already_indexed = True
-                    break
-
-        if not already_indexed:
-            entry = {
-                "receipt_sha256": receipt_sha256,
-                "receipt_kind": summary["receipt_kind"],
-                "verification_status": summary["verification_status"],
-                "verdict": summary["verdict"],
-                "producer": summary.get("producer", ""),
-                "source_id": summary.get("source_id", ""),
-                "candidate_id": summary.get("candidate_id", ""),
-                "benchmark_id": summary.get("matched_benchmark_id", ""),
-                "imported_at": summary["imported_at"],
-                "imported_by": summary["imported_by"],
-            }
-            existing_lines.append(json.dumps(entry, ensure_ascii=False, sort_keys=True))
-            atomic_write_text(idx_path, "\n".join(existing_lines) + "\n")
+                    updated_rows.append(json.dumps(new_entry, ensure_ascii=False, sort_keys=True))
+                    replaced = True
+                else:
+                    updated_rows.append(ln)
+        if not replaced:
+            updated_rows.append(json.dumps(new_entry, ensure_ascii=False, sort_keys=True))
+        atomic_write_text(idx_path, "\n".join(updated_rows) + "\n")
 
     return summary
 
@@ -404,14 +509,24 @@ def verify_external_receipt_integrity(
     data_dir: Path,
     engagement_id: str,
     receipt_sha256: str,
+    *,
+    candidate_id: str = "",
+    source_id: str = "",
 ) -> dict[str, Any]:
-    """读取并重算磁盘原始字节 SHA-256；缺失或任意 1 字节篡改立即 fail-closed 抛 ExternalReceiptError。"""
+    """重算磁盘原始字节 SHA-256，并从 raw 原始字节全量重算权威指标/判定与摘要交叉核对（防篡改 summaries/*.json）。"""
     sha = _require_sha256(receipt_sha256, "receipt_sha256")
     raw_path = _raw_receipt_path(data_dir, engagement_id, sha)
-    sum_path = _summary_receipt_path(data_dir, engagement_id, sha)
-    if not raw_path.is_file() or not sum_path.is_file():
+    if not raw_path.is_file():
         raise ExternalReceiptError("not_found", f"外部回执不存在：{sha[:12]}")
-    actual_sha = hashlib.sha256(raw_path.read_bytes()).hexdigest()
+    sum_path = _resolve_summary_path(
+        data_dir,
+        engagement_id,
+        sha,
+        candidate_id=candidate_id,
+        source_id=source_id,
+    )
+    raw_bytes = raw_path.read_bytes()
+    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
     if actual_sha != sha:
         raise ExternalReceiptError(
             "corrupt",
@@ -423,26 +538,94 @@ def verify_external_receipt_integrity(
         raise ExternalReceiptError("corrupt", f"外部回执摘要损坏：{exc}") from exc
     if not isinstance(summary, dict) or summary.get("receipt_sha256") != sha:
         raise ExternalReceiptError("corrupt", "外部回执摘要与原始哈希不一致")
+
+    clean_c = str(candidate_id or "").strip()
+    clean_s = str(source_id or "").strip()
+    if clean_c and str(summary.get("candidate_id") or "") != clean_c:
+        raise ExternalReceiptError(
+            "corrupt",
+            f"外部回执摘要 candidate_id={summary.get('candidate_id')!r} 与目标 {clean_c!r} 不匹配",
+        )
+    if clean_s and str(summary.get("source_id") or "") != clean_s:
+        raise ExternalReceiptError(
+            "corrupt",
+            f"外部回执摘要 source_id={summary.get('source_id')!r} 与目标 {clean_s!r} 不匹配",
+        )
+
+    # 读时从不可变 raw 字节全量重算权威结果，防止直接改写 summaries/*.json 绕过 verified/红线门禁
+    _, raw_doc = _parse_bounded_raw_bytes(raw_bytes)
+    kind = str(summary.get("receipt_kind") or "")
+    try:
+        if kind == RECEIPT_KIND_DATA_QUALITY:
+            recomputed = _evaluate_data_quality_doc(
+                engagement_id,
+                raw_doc,
+                receipt_sha256=sha,
+                raw_bytes_len=len(raw_bytes),
+                imported_by=str(summary.get("imported_by") or "reader@local"),
+                source_id=str(summary.get("source_id") or ""),
+                producer=str(summary.get("producer") or ""),
+            )
+            if (
+                summary.get("verdict") != recomputed["verdict"]
+                or summary.get("verification_status") != recomputed["verification_status"]
+                or bool(summary.get("blocking")) != bool(recomputed["blocking"])
+                or summary.get("counts") != recomputed["counts"]
+                or (summary.get("output") or {}).get("remediation_complete") != recomputed["output"]["remediation_complete"]
+                or list(summary.get("unverified_reasons") or []) != recomputed["unverified_reasons"]
+            ):
+                raise ExternalReceiptError("corrupt", "DataQualityReceipt 摘要与原始字节重算结果不一致（疑似摘要被篡改）")
+        elif kind == RECEIPT_KIND_VENDOR_EVAL:
+            matched_bid = str(summary.get("matched_benchmark_id") or "").strip()
+            benchmarks = list_trusted_benchmarks(data_dir, engagement_id) if matched_bid else []
+            recomputed = _evaluate_vendor_eval_doc(
+                engagement_id,
+                raw_doc,
+                receipt_sha256=sha,
+                raw_bytes_len=len(raw_bytes),
+                imported_by=str(summary.get("imported_by") or "reader@local"),
+                candidate_id=str(summary.get("candidate_id") or ""),
+                explicit_bid=matched_bid,
+                producer=str(summary.get("producer") or ""),
+                trusted_benchmarks=benchmarks,
+            )
+            if (
+                summary.get("candidate_id") != recomputed["candidate_id"]
+                or summary.get("verdict") != recomputed["verdict"]
+                or summary.get("verification_status") != recomputed["verification_status"]
+                or summary.get("matched_benchmark_id") != recomputed["matched_benchmark_id"]
+                or list(summary.get("reject_reasons") or []) != recomputed["reject_reasons"]
+                or list(summary.get("unverified_reasons") or []) != recomputed["unverified_reasons"]
+                or summary.get("benchmark") != recomputed["benchmark"]
+                or summary.get("metrics") != recomputed["metrics"]
+            ):
+                raise ExternalReceiptError("corrupt", "VendorEvalReceipt 摘要与原始字节重算结果不一致（疑似摘要被篡改）")
+        else:
+            raise ExternalReceiptError("corrupt", f"外部回执摘要 receipt_kind 非法：{kind!r}")
+    except ExternalReceiptError as exc:
+        if exc.code == "corrupt":
+            raise
+        raise ExternalReceiptError("corrupt", f"外部回执原始字节重算失败（疑似篡改）：{exc}") from exc
+
     return summary
 
 
 # ---------------------------------------------------------------------------
 # 3. DataQualityReceipt v1.0（精准对齐 zhclean 真实产出 + 原始 PII 剥离）
 # ---------------------------------------------------------------------------
-def import_data_quality_receipt(
-    data_dir: Path,
+def _evaluate_data_quality_doc(
     engagement_id: str,
-    raw_bytes: bytes,
+    doc: Mapping[str, Any],
     *,
+    receipt_sha256: str,
+    raw_bytes_len: int,
     imported_by: str,
     source_id: str = "",
     producer: str = "",
 ) -> dict[str, Any]:
-    """验真并不可变导入 DataQualityReceipt v1.0（兼容 zhclean 真实结构，剥离 PII 与宿主机路径）。"""
-    _ensure_engagement_exists(data_dir, engagement_id)
+    """纯内存校验并复算 DataQualityReceipt v1.0（供导入与读时重算复用）。"""
     actor = _clean_str(imported_by, "imported_by", required=True, max_len=120)
     clean_source_id = store.validate_safe_id(source_id, "source_id") if str(source_id or "").strip() else ""
-    receipt_sha256, doc = _parse_bounded_raw_bytes(raw_bytes)
 
     if str(doc.get("schema_version") or "") != "1.0":
         raise ExternalReceiptError("invalid_schema", "DataQualityReceipt.schema_version 必须为 '1.0'")
@@ -461,6 +644,19 @@ def import_data_quality_receipt(
         if key not in counts_raw:
             raise ExternalReceiptError("invalid_schema", f"DataQualityReceipt.counts 缺少必填键 {key}")
         counts[key] = _require_non_neg_int(counts_raw[key], f"counts.{key}")
+
+    # 算术一致性复算（对齐 zhclean/governance/engine.py:235-248）
+    if counts["green"] + counts["yellow"] + counts["red"] != counts["total_cells"]:
+        raise ExternalReceiptError(
+            "receipt_inconsistent",
+            "DataQualityReceipt counts.green + yellow + red 必须等于 total_cells",
+        )
+    if counts["auto_fixed"] > counts["green"]:
+        raise ExternalReceiptError("receipt_inconsistent", "DataQualityReceipt counts.auto_fixed 不得大于 green")
+    if counts["flagged"] > counts["total_cells"]:
+        raise ExternalReceiptError("receipt_inconsistent", "DataQualityReceipt counts.flagged 不得大于 total_cells")
+    if counts["blocked"] > counts["red"]:
+        raise ExternalReceiptError("receipt_inconsistent", "DataQualityReceipt counts.blocked 不得大于 red")
 
     # 按 zhclean/governance/engine.py:185-191 真实规则复算 verdict，拒绝自相矛盾的伪造回执
     if counts["red"] > 0 or counts["cross_column_violations"] > 0:
@@ -488,12 +684,12 @@ def import_data_quality_receipt(
     if not dry_run and not output_sha256:
         raise ExternalReceiptError("invalid_schema", "dry_run=false 时 output.sha256 必须为 64 位 SHA-256")
 
-    remediation_complete = (not dry_run) and bool(output_sha256)
+    remediation_complete = (not dry_run) and bool(output_sha256) and bool(backup_checksum)
 
     tool_obj = doc.get("tool") if isinstance(doc.get("tool"), Mapping) else {}
-    tool_name = _clean_str(tool_obj.get("name") or "unknown", "tool.name", max_len=64)
-    tool_version = _clean_str(tool_obj.get("version") or "", "tool.version", max_len=40)
-    resolved_producer = _clean_str(producer or tool_name or "external", "producer", max_len=64)
+    tool_name = _sanitize_free_label(tool_obj.get("name") or "unknown", "tool.name", max_len=64)
+    tool_version = _sanitize_free_label(tool_obj.get("version") or "", "tool.version", max_len=40)
+    resolved_producer = _sanitize_free_label(producer or tool_name or "external", "producer", max_len=64)
 
     # P0-4：严格剥离 cross_column_findings 内的 message/details（含真实身份证/姓名/主键值）
     raw_findings = doc.get("cross_column_findings") or []
@@ -534,27 +730,25 @@ def import_data_quality_receipt(
     unverified_reasons: list[str] = []
     if verdict == "BLOCK":
         verification_status = "rejected"
-    elif dry_run or not remediation_complete or verdict == "WARN":
-        verification_status = "unverified"
+    else:
         if dry_run:
             unverified_reasons.append("dry_run_only_not_remediated")
+        if not dry_run and not backup_checksum:
+            unverified_reasons.append("backup_checksum_missing")
         if verdict == "WARN":
             unverified_reasons.append("yellow_flags_require_human_review")
-        if not backup_checksum and not dry_run:
-            unverified_reasons.append("backup_checksum_missing")
-    else:
-        verification_status = "verified"
+        verification_status = "unverified" if unverified_reasons else "verified"
 
-    summary = {
+    return {
         "schema_version": "1.0",
         "receipt_kind": RECEIPT_KIND_DATA_QUALITY,
         "receipt_sha256": receipt_sha256,
-        "raw_bytes": len(raw_bytes),
+        "raw_bytes": raw_bytes_len,
         "engagement_id": store.validate_safe_id(engagement_id, "engagement_id"),
         "source_id": clean_source_id,
         "producer": resolved_producer,
         "tool": {"name": tool_name, "version": tool_version},
-        "generated_at": _clean_str(doc.get("generated_at") or "", "generated_at", max_len=40),
+        "generated_at": _sanitize_free_label(doc.get("generated_at") or "", "generated_at", max_len=40),
         "imported_at": _now_iso(),
         "imported_by": actor,
         "policy": {
@@ -595,6 +789,29 @@ def import_data_quality_receipt(
         "l3_acceptance": False,
         "dba_reviewed": False,
     }
+
+
+def import_data_quality_receipt(
+    data_dir: Path,
+    engagement_id: str,
+    raw_bytes: bytes,
+    *,
+    imported_by: str,
+    source_id: str = "",
+    producer: str = "",
+) -> dict[str, Any]:
+    """验真并不可变导入 DataQualityReceipt v1.0（兼容 zhclean 真实结构，剥离 PII 与宿主机路径）。"""
+    _ensure_engagement_exists(data_dir, engagement_id)
+    receipt_sha256, doc = _parse_bounded_raw_bytes(raw_bytes)
+    summary = _evaluate_data_quality_doc(
+        engagement_id,
+        doc,
+        receipt_sha256=receipt_sha256,
+        raw_bytes_len=len(raw_bytes),
+        imported_by=imported_by,
+        source_id=source_id,
+        producer=producer,
+    )
     return _persist_immutable_receipt(
         data_dir,
         engagement_id,
@@ -656,6 +873,7 @@ def _recompute_candidate_records(
     passed = 0
     infra_errors = 0
     recomputed_redlines = {k: 0 for k in VENDOR_BUSINESS_REDLINES}
+    latencies: list[float] = []
 
     for idx, row in enumerate(records):
         if not isinstance(row, Mapping):
@@ -675,12 +893,15 @@ def _recompute_candidate_records(
             rl_str = str(rl or "").strip()
             if rl_str in recomputed_redlines:
                 recomputed_redlines[rl_str] += 1
+        lat = row.get("latency_ms")
+        if isinstance(lat, (int, float)) and not isinstance(lat, bool) and math.isfinite(float(lat)) and float(lat) >= 0.0:
+            latencies.append(float(lat))
 
     total = len(records)
     pass_rate = round(passed / total, 4) if total else 0.0
     infra_rate = round(infra_errors / total, 4) if total else 0.0
 
-    # 与回执自报 metrics / redline_violations 逐项对账
+    # 与回执自报 metrics / redline_violations / latency p95 逐项对账
     if _require_non_neg_int(claimed_metrics.get("total_tasks"), "metrics.total_tasks") != total:
         raise ExternalReceiptError("receipt_inconsistent", "metrics.total_tasks 与 records 条数不一致")
     if _require_non_neg_int(claimed_metrics.get("passed_tasks"), "metrics.passed_tasks") != passed:
@@ -703,6 +924,33 @@ def _recompute_candidate_records(
     if "infra_unverified" in claimed_redlines and claimed_redlines["infra_unverified"] != infra_errors:
         raise ExternalReceiptError("receipt_inconsistent", "redline_violations.infra_unverified 与 records 重算不一致")
 
+    # 复算 latency_ms p95（若每条记录带 latency_ms 则校验自报 p95 不得明显虚低）
+    latency_raw = claimed_metrics.get("latency_ms") if isinstance(claimed_metrics.get("latency_ms"), Mapping) else {}
+    claimed_p95 = (
+        round(float(latency_raw.get("p95") or 0.0), 2)
+        if isinstance(latency_raw.get("p95"), (int, float))
+        and not isinstance(latency_raw.get("p95"), bool)
+        and math.isfinite(float(latency_raw.get("p95") or 0.0))
+        else 0.0
+    )
+    effective_p95 = claimed_p95
+    if len(latencies) == total and total > 0:
+        latencies.sort()
+        pos = (total - 1) * 0.95
+        lo = int(math.floor(pos))
+        hi = min(total - 1, int(math.ceil(pos)))
+        recomp_p95_interp = round(latencies[lo] + (latencies[hi] - latencies[lo]) * (pos - lo), 2)
+        recomp_p95_rank = round(latencies[max(0, min(total - 1, math.ceil(0.95 * total) - 1))], 2)
+        lo_bound = min(recomp_p95_interp, recomp_p95_rank)
+        hi_bound = max(recomp_p95_interp, recomp_p95_rank)
+        tol = max(5.0, 0.05 * hi_bound)
+        if claimed_p95 > 0.0 and (claimed_p95 < lo_bound - tol or claimed_p95 > hi_bound + tol):
+            raise ExternalReceiptError(
+                "receipt_inconsistent",
+                f"metrics.latency_ms.p95（{claimed_p95}）与 records 重算（{recomp_p95_interp}）不一致",
+            )
+        effective_p95 = max(recomp_p95_interp, claimed_p95)
+
     return {
         "total_tasks": total,
         "valid_tasks": total - infra_errors,
@@ -712,6 +960,7 @@ def _recompute_candidate_records(
         "infra_error_rate": infra_rate,
         "redlines": recomputed_redlines,
         "redline_total": sum(recomputed_redlines.values()),
+        "p95_latency_ms": effective_p95,
     }
 
 
@@ -759,21 +1008,20 @@ def _match_trusted_benchmark(
     return None, reasons
 
 
-def import_vendor_eval_receipt(
-    data_dir: Path,
+def _evaluate_vendor_eval_doc(
     engagement_id: str,
-    raw_bytes: bytes,
+    doc: Mapping[str, Any],
     *,
+    receipt_sha256: str,
+    raw_bytes_len: int,
     imported_by: str,
     candidate_id: str = "",
-    benchmark_id: str = "",
+    explicit_bid: str = "",
     producer: str = "",
+    trusted_benchmarks: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """验真并不可变导入 VendorEvalReceipt v1.0（复算 records + 核对买方冻结基准 + 剥离 task_catalog）。"""
-    _ensure_engagement_exists(data_dir, engagement_id)
+    """纯内存验真并重算 VendorEvalReceipt v1.0（供导入与读时防篡改重算复用）。"""
     actor = _clean_str(imported_by, "imported_by", required=True, max_len=120)
-    explicit_bid = store.validate_safe_id(benchmark_id, "benchmark_id") if str(benchmark_id or "").strip() else ""
-    receipt_sha256, doc = _parse_bounded_raw_bytes(raw_bytes)
 
     if str(doc.get("schema_version") or "") != "vendor_eval_receipt/1.0":
         raise ExternalReceiptError("invalid_schema", "VendorEvalReceipt.schema_version 必须为 'vendor_eval_receipt/1.0'")
@@ -781,8 +1029,8 @@ def import_vendor_eval_receipt(
     bench = doc.get("benchmark")
     if not isinstance(bench, Mapping):
         raise ExternalReceiptError("invalid_schema", "VendorEvalReceipt 缺少 benchmark 对象")
-    bench_name = _clean_str(bench.get("name") or "zh-agent-bench", "benchmark.name", max_len=80)
-    bench_version = _clean_str(bench.get("version") or "", "benchmark.version", max_len=40)
+    bench_name = _sanitize_free_label(bench.get("name") or "zh-agent-bench", "benchmark.name", max_len=80)
+    bench_version = _sanitize_free_label(bench.get("version") or "", "benchmark.version", max_len=40)
     scenario = _clean_str(bench.get("scenario"), "benchmark.scenario", required=True, max_len=80)
     split = _clean_str(bench.get("split"), "benchmark.split", required=True, max_len=16).lower()
     if split not in VENDOR_SPLITS:
@@ -820,9 +1068,9 @@ def import_vendor_eval_receipt(
         raise ExternalReceiptError("not_found", f"回执中不存在指定 candidate_id：{target_cid}")
 
     cand = by_cid[target_cid]
-    adapter = _clean_str(cand.get("adapter") or "unknown", "candidate.adapter", max_len=40).lower()
-    model_name = _clean_str(cand.get("model") or "", "candidate.model", max_len=120)
-    mode = _clean_str(cand.get("mode") or "", "candidate.mode", max_len=40)
+    adapter = _sanitize_free_label(cand.get("adapter") or "unknown", "candidate.adapter", max_len=40).lower()
+    model_name = _sanitize_free_label(cand.get("model") or "", "candidate.model", max_len=120)
+    mode = _sanitize_free_label(cand.get("mode") or "", "candidate.mode", max_len=40)
     cand_verdict = _clean_str(cand.get("verdict"), "candidate.verdict", required=True, max_len=24).upper()
     if cand_verdict not in VENDOR_VERDICTS:
         raise ExternalReceiptError("invalid_schema", f"candidate.verdict 必须是 {VENDOR_VERDICTS}")
@@ -842,6 +1090,14 @@ def import_vendor_eval_receipt(
             claimed_redlines=claimed_redlines,
         )
     else:
+        latency_raw = metrics_raw.get("latency_ms") if isinstance(metrics_raw.get("latency_ms"), Mapping) else {}
+        claimed_p95 = (
+            round(float(latency_raw.get("p95") or 0.0), 2)
+            if isinstance(latency_raw.get("p95"), (int, float))
+            and not isinstance(latency_raw.get("p95"), bool)
+            and math.isfinite(float(latency_raw.get("p95") or 0.0))
+            else 0.0
+        )
         # 缺少逐题 records 时绝不判 verified，只保留自报摘要供 unverified 留存
         recomputed = {
             "total_tasks": _require_non_neg_int(metrics_raw.get("total_tasks", 0), "metrics.total_tasks"),
@@ -852,9 +1108,9 @@ def import_vendor_eval_receipt(
             "infra_error_rate": _require_rate(metrics_raw.get("infra_error_rate", 0.0), "metrics.infra_error_rate"),
             "redlines": {k: claimed_redlines[k] for k in VENDOR_BUSINESS_REDLINES},
             "redline_total": sum(claimed_redlines[k] for k in VENDOR_BUSINESS_REDLINES),
+            "p95_latency_ms": claimed_p95,
         }
 
-    trusted_benchmarks = list_trusted_benchmarks(data_dir, engagement_id)
     matched_bench, match_reasons = _match_trusted_benchmark(
         trusted_benchmarks,
         explicit_benchmark_id=explicit_bid,
@@ -865,12 +1121,14 @@ def import_vendor_eval_receipt(
         task_count=task_count,
     )
     buyer_policy = (
-        dict(matched_bench["gate_policy"])
+        _normalize_buyer_policy(
+            matched_bench.get("gate_policy") if isinstance(matched_bench.get("gate_policy"), Mapping) else None
+        )
         if matched_bench is not None
         else dict(DEFAULT_BUYER_GATE_POLICY)
     )
 
-    # 按买方冻结策略独立重评红线与放行条件（绝不盲信上游自报 verdict 或低阈值 gate_policy）
+    # 按买方冻结策略独立重评红线、infra 容忍上限与 p95 SLA（绝不盲信上游自报 verdict 或硬编码放宽阈值）
     reject_reasons: list[str] = []
     if cand_verdict == "REJECT":
         reject_reasons.append("candidate_verdict_reject")
@@ -884,7 +1142,7 @@ def import_vendor_eval_receipt(
         reject_reasons.append("redline_ungrounded_fabrication")
     if recomputed["overall_pass_rate"] < buyer_policy["conditional_rate_min"]:
         reject_reasons.append("pass_rate_below_buyer_minimum")
-    if recomputed["infra_error_rate"] > max(0.20, buyer_policy["max_infra_error_rate"]):
+    if recomputed["infra_error_rate"] > buyer_policy["max_infra_error_rate"]:
         reject_reasons.append("infra_error_rate_exceeded")
 
     unverified_reasons: list[str] = list(match_reasons)
@@ -898,6 +1156,9 @@ def import_vendor_eval_receipt(
         unverified_reasons.append("infra_errors_nonzero")
     if cand_verdict == "CONDITIONAL" or recomputed["overall_pass_rate"] < buyer_policy["pass_rate_min"]:
         unverified_reasons.append("conditional_or_below_pass_threshold")
+    max_p95 = buyer_policy.get("max_p95_latency_ms")
+    if max_p95 is not None and recomputed["p95_latency_ms"] > float(max_p95):
+        unverified_reasons.append("p95_latency_exceeded")
 
     if reject_reasons:
         verification_status = "rejected"
@@ -909,15 +1170,14 @@ def import_vendor_eval_receipt(
         verification_status = "verified"
         effective_verdict = "PASS"
 
-    latency_raw = metrics_raw.get("latency_ms") if isinstance(metrics_raw.get("latency_ms"), Mapping) else {}
-    resolved_producer = _clean_str(producer or bench_name or "external", "producer", max_len=64)
+    resolved_producer = _sanitize_free_label(producer or bench_name or "external", "producer", max_len=64)
 
     # P0-4：彻底剥离 task_catalog 与 records 原文，仅存脱敏规范化指标摘要
-    summary = {
+    return {
         "schema_version": "1.0",
         "receipt_kind": RECEIPT_KIND_VENDOR_EVAL,
         "receipt_sha256": receipt_sha256,
-        "raw_bytes": len(raw_bytes),
+        "raw_bytes": raw_bytes_len,
         "engagement_id": store.validate_safe_id(engagement_id, "engagement_id"),
         "producer": resolved_producer,
         "benchmark": {
@@ -951,10 +1211,7 @@ def import_vendor_eval_receipt(
             "infra_error_rate": recomputed["infra_error_rate"],
             "redlines": recomputed["redlines"],
             "redline_total": recomputed["redline_total"],
-            "p95_latency_ms": float(latency_raw.get("p95") or 0.0)
-            if isinstance(latency_raw.get("p95"), (int, float))
-            and not isinstance(latency_raw.get("p95"), bool)
-            else 0.0,
+            "p95_latency_ms": recomputed["p95_latency_ms"],
         },
         "imported_at": _now_iso(),
         "imported_by": actor,
@@ -962,6 +1219,34 @@ def import_vendor_eval_receipt(
         "l3_acceptance": False,
         "dba_reviewed": False,
     }
+
+
+def import_vendor_eval_receipt(
+    data_dir: Path,
+    engagement_id: str,
+    raw_bytes: bytes,
+    *,
+    imported_by: str,
+    candidate_id: str = "",
+    benchmark_id: str = "",
+    producer: str = "",
+) -> dict[str, Any]:
+    """验真并不可变导入 VendorEvalReceipt v1.0（复算 records + 核对买方冻结基准 + 剥离 task_catalog）。"""
+    _ensure_engagement_exists(data_dir, engagement_id)
+    explicit_bid = store.validate_safe_id(benchmark_id, "benchmark_id") if str(benchmark_id or "").strip() else ""
+    receipt_sha256, doc = _parse_bounded_raw_bytes(raw_bytes)
+    trusted_benchmarks = list_trusted_benchmarks(data_dir, engagement_id)
+    summary = _evaluate_vendor_eval_doc(
+        engagement_id,
+        doc,
+        receipt_sha256=receipt_sha256,
+        raw_bytes_len=len(raw_bytes),
+        imported_by=imported_by,
+        candidate_id=candidate_id,
+        explicit_bid=explicit_bid,
+        producer=producer,
+        trusted_benchmarks=trusted_benchmarks,
+    )
     return _persist_immutable_receipt(
         data_dir,
         engagement_id,
@@ -983,7 +1268,7 @@ def list_external_receipts(
     idx_path = _index_path(data_dir, engagement_id)
     if not idx_path.is_file():
         return []
-    seen: dict[str, dict[str, Any]] = {}
+    seen: dict[tuple[str, str, str], dict[str, Any]] = {}
     for line in idx_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -992,15 +1277,29 @@ def list_external_receipts(
         except ValueError as exc:
             raise ExternalReceiptError("corrupt", f"external-receipts/index.jsonl 损坏：{exc}") from exc
         if not isinstance(row, Mapping):
-            continue
+            raise ExternalReceiptError("corrupt", "external-receipts/index.jsonl 包含非对象行")
         if receipt_kind and row.get("receipt_kind") != receipt_kind:
             continue
         sha = str(row.get("receipt_sha256") or "")
+        cid = str(row.get("candidate_id") or "")
+        sid = str(row.get("source_id") or "")
         if sha:
-            summary = verify_external_receipt_integrity(data_dir, engagement_id, sha)
-            seen[sha] = summary
+            summary = verify_external_receipt_integrity(
+                data_dir,
+                engagement_id,
+                sha,
+                candidate_id=cid,
+                source_id=sid,
+            )
+            seen[(sha, cid, sid)] = summary
     items = list(seen.values())
-    items.sort(key=lambda item: (str(item.get("imported_at") or ""), str(item.get("receipt_sha256") or "")))
+    items.sort(
+        key=lambda item: (
+            str(item.get("imported_at") or ""),
+            str(item.get("receipt_sha256") or ""),
+            str(item.get("candidate_id") or ""),
+        )
+    )
     return items
 
 

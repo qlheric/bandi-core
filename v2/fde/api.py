@@ -464,6 +464,7 @@ def _list_engagements_from_files(data_dir: Path) -> list[dict[str, Any]]:
         ard_ahead = _ard_revision_ahead_of_published(data_dir, engagement_id, ard)
         shadow_summary = fde_poc_shadow.summarize_shadow_readiness(data_dir, engagement_id)
         value_operate = fde_value_op.summarize_value_operate(data_dir, engagement_id)
+        vendor_gate = fde_vendor_gov.evaluate_vendor_gate(data_dir, engagement_id)
         delivery_gates = _derive_delivery_gates(
             ard=ard,
             packet=packet,
@@ -474,6 +475,7 @@ def _list_engagements_from_files(data_dir: Path) -> list[dict[str, Any]]:
             shadow_summary=shadow_summary,
             value_operate=value_operate,
             ard_revision_ahead_of_published=ard_ahead,
+            vendor_gate=vendor_gate,
         )
         items.append(
             {

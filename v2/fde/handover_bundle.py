@@ -551,6 +551,7 @@ def export_compliance_pack(
 
     log_path = fde_events.event_log_path(Path(data_dir), eid)
     events_bytes: bytes | None = None
+    events_records: list[dict[str, Any]] = []
     events_count = 0
     if log_path.is_file():
         try:
@@ -558,19 +559,47 @@ def export_compliance_pack(
         except (fde_events.EventLogError, OSError, ValueError) as exc:
             raise BundleError("event_log_corrupt", "事件账已损坏，拒绝导出合规证据包") from exc
         if records:
+            events_records = list(records)
             events_bytes = log_path.read_bytes()
             events_count = len(records)
 
+    from . import handover_report
+
+    def _safe_client_label(val: Any, max_len: int = 120) -> str:
+        text = str(val or "").strip()
+        if not text:
+            return ""
+        text = handover_report._safe_ref_label(text)
+        text = re.sub(r"[^\s@]+@[^\s@]+\.[^\s@]+", "redacted", text)
+        return text[:max_len]
+
     published_snap = _collect_published_snapshot(Path(data_dir), eid)
-    sanitized_evidence = _sanitize_evidence_list(
+    raw_sanitized_evidence = _sanitize_evidence_list(
         detail.get("evidence") or [], include_internal=include_internal
     )
-    # 剥离外部回执任何多余字段，只保留严格白名单脱敏摘要（绝不含 task_catalog 或原始 PII）
+    if include_internal:
+        sanitized_evidence = raw_sanitized_evidence
+    else:
+        # client 受众：剥离宿主机绝对路径与内部作废人邮箱，仅留安全文件名标签与布尔态
+        sanitized_evidence = [
+            {
+                "evidence_id": str(it.get("evidence_id") or ""),
+                "ac_ids": list(it.get("ac_ids") or []),
+                "kind": str(it.get("kind") or ""),
+                "ref": handover_report._safe_ref_label(it.get("ref")),
+                "sha256": str(it.get("sha256") or ""),
+                "visibility": "client",
+                "invalidated": bool(str(it.get("invalidated_by") or "").strip()),
+                "created_at": str(it.get("created_at") or ""),
+            }
+            for it in raw_sanitized_evidence
+        ]
+    # 剥离外部回执任何多余字段，只保留严格白名单脱敏摘要（绝不含 task_catalog、宿主机路径或原始 PII）
     sanitized_ext_items = [
         {
             "receipt_kind": str(it.get("receipt_kind") or ""),
             "receipt_sha256": str(it.get("receipt_sha256") or ""),
-            "producer": str(it.get("producer") or ""),
+            "producer": _safe_client_label(it.get("producer"), max_len=80),
             "verdict": str(it.get("verdict") or ""),
             "verification_status": str(it.get("verification_status") or ""),
             "imported_at": str(it.get("imported_at") or ""),
@@ -590,6 +619,18 @@ def export_compliance_pack(
         audience=clean_audience,
     )
 
+    eng_raw = detail["engagement"]
+    whitelisted_engagement: dict[str, Any] = {
+        "engagement_id": str(eng_raw.get("engagement_id") or eid),
+        "tenant_id": str(eng_raw.get("tenant_id") or ""),
+        "customer": str(eng_raw.get("customer") or ""),
+        "title": str(eng_raw.get("title") or ""),
+        "data_level": str(eng_raw.get("data_level") or ""),
+        "status": str(eng_raw.get("status") or ""),
+        "created_at": str(eng_raw.get("created_at") or ""),
+        "intake": _sanitize_intake(detail.get("intake") or {}, include_internal=include_internal),
+    }
+
     evidence_doc: dict[str, Any] = {
         "schema_version": COMPLIANCE_PACK_SCHEMA_VERSION,
         "compliance_profile": clean_profile,
@@ -604,10 +645,7 @@ def export_compliance_pack(
             "本合规证据包为 ALCOA+ 维度映射证据索引，不替代监管机构或独立 QA/DBA 签认（regulatory_certification=false）",
             "外部回执的 rollback_commands 仅作只读计数展示，绝不自动执行；l3_acceptance=false, dba_reviewed=false",
         ],
-        "engagement": {
-            **detail["engagement"],
-            "intake": _sanitize_intake(detail.get("intake") or {}, include_internal=include_internal),
-        },
+        "engagement": whitelisted_engagement,
         "ard_summary": (
             {
                 "version": detail["ard"].get("version"),
@@ -648,11 +686,43 @@ def export_compliance_pack(
         "compliance-report.html": html_bytes,
     }
     if isinstance(manifest, dict) and manifest.get("status") == "valid":
-        members["solution-manifest.json"] = _canonical_bytes(manifest)
+        if include_internal:
+            members["solution-manifest.json"] = _canonical_bytes(manifest)
+        else:
+            redacted_manifest = dict(manifest)
+            if "updated_by" in redacted_manifest:
+                redacted_manifest["updated_by"] = "redacted"
+            if "notes" in redacted_manifest:
+                redacted_manifest["notes"] = _safe_client_label(redacted_manifest.get("notes"), max_len=500)
+            members["solution-manifest.json"] = _canonical_bytes(redacted_manifest)
     if published_snap is not None:
         members["published-snapshot.json"] = _canonical_bytes(published_snap)
-    if events_bytes is not None:
-        members["events.jsonl"] = events_bytes
+    if events_records:
+        if include_internal and events_bytes is not None:
+            members["events.jsonl"] = events_bytes
+        else:
+            # client 受众：绝不原样导出含内部邮箱/内部评论/内部证据的 events.jsonl，改为脱敏哈希链见证投影
+            events_summary = {
+                "schema_version": "1.0",
+                "engagement_id": eid,
+                "events_count": events_count,
+                "chain_verified_at_export": True,
+                "head_hash": str(events_records[0].get("hash") or ""),
+                "tail_hash": str(events_records[-1].get("hash") or ""),
+                "last_sequence": int(events_records[-1].get("sequence") or events_count),
+                "timeline": [
+                    {
+                        "sequence": int(rec.get("sequence") or 0),
+                        "event_id": str(rec.get("event_id") or ""),
+                        "event_type": str(rec.get("event_type") or ""),
+                        "occurred_at": str(rec.get("occurred_at") or ""),
+                        "prev_hash": str(rec.get("prev_hash") or ""),
+                        "hash": str(rec.get("hash") or ""),
+                    }
+                    for rec in events_records
+                ],
+            }
+            members["events-summary.json"] = _canonical_bytes(events_summary)
 
     file_entries = [
         {"path": name, "sha256": _sha256_bytes(members[name]), "bytes": len(members[name])}
@@ -784,30 +854,87 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
 
         events_verified = False
         html_sha = ""
+        declared_audience = str(manifest.get("audience") or "").strip().lower()
+        if declared_audience not in COMPLIANCE_AUDIENCES:
+            raise BundleError("corrupt", f"manifest audience 非法：{declared_audience!r}")
+        if declared_audience == "client" and "events.jsonl" in declared_names:
+            raise BundleError("integrity_error", "client 受众合规证据包严禁包含原始内部 events.jsonl")
+
         for entry in normalized_entries:
             raw = zf.read(entry["path"])
             if len(raw) != entry["bytes"] or _sha256_bytes(raw) != entry["sha256"]:
                 raise BundleError("integrity_error", f"成员 {entry['path']} 哈希或长度不匹配")
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise BundleError("integrity_error", f"成员 {entry['path']} 不是合法 UTF-8") from exc
+
             if entry["path"] == "compliance-report.html":
-                html_text = raw.decode("utf-8")
-                if re.search(r"(?i)<script\b|https?://", html_text):
+                if re.search(
+                    r"(?i)<script\b|https?://|javascript:|(?:src|href|action)\s*=\s*[\"']?//|\bon[a-z]+\s*=",
+                    text,
+                ):
                     raise BundleError("integrity_error", "compliance-report.html 违反零外链/零脚本安全基线")
                 html_sha = entry["sha256"]
                 if str(manifest.get("html_sha256") or "") != html_sha:
                     raise BundleError("integrity_error", "manifest.html_sha256 不匹配")
-            if entry["path"] == "compliance-evidence.json":
-                ev_doc = json.loads(raw.decode("utf-8"))
+            elif entry["path"] == "compliance-evidence.json":
+                try:
+                    ev_doc = json.loads(text)
+                except ValueError as exc:
+                    raise BundleError("integrity_error", "compliance-evidence.json JSON 解析失败") from exc
                 if not isinstance(ev_doc, dict) or ev_doc.get("schema_version") != COMPLIANCE_PACK_SCHEMA_VERSION:
                     raise BundleError("integrity_error", "compliance-evidence.json 结构非法")
-            if entry["path"] == "events.jsonl":
-                lines = [ln for ln in raw.decode("utf-8").splitlines() if ln.strip()]
-                parsed = [json.loads(ln) for ln in lines]
+                if str(ev_doc.get("audience") or "") != declared_audience:
+                    raise BundleError("integrity_error", "compliance-evidence.json 与 manifest 受众不一致")
+                if ev_doc.get("regulatory_certification") is not False or ev_doc.get("l3_acceptance") is not False:
+                    raise BundleError("integrity_error", "compliance-evidence.json 违反诚实合规声明边界")
+                if declared_audience == "client":
+                    if ev_doc.get("include_internal") is not False:
+                        raise BundleError("integrity_error", "client 合规证据包不得设置 include_internal=true")
+                    for ev_item in ev_doc.get("evidence_index") or []:
+                        if not isinstance(ev_item, Mapping) or ev_item.get("visibility") != "client":
+                            raise BundleError("integrity_error", "client 合规证据包夹带非 client 可见证据")
+                    if re.search(r"[^\s@\"]+@[^\s@\"]+\.[^\s@\"]+", text):
+                        raise BundleError("integrity_error", "client 合规证据包 compliance-evidence.json 检出明文邮箱")
+                    if re.search(r"[A-Za-z]:[/\\]|/(?:Users|home|etc|var|opt|root)/", text):
+                        raise BundleError("integrity_error", "client 合规证据包 compliance-evidence.json 检出宿主机绝对路径")
+            elif entry["path"] == "events.jsonl":
+                try:
+                    lines = [ln for ln in text.splitlines() if ln.strip()]
+                    parsed = [json.loads(ln) for ln in lines]
+                except ValueError as exc:
+                    raise BundleError("integrity_error", "归档内 events.jsonl JSON 解析失败") from exc
                 if not fde_events.verify_events(parsed, eid):
                     raise BundleError("integrity_error", "归档内 events.jsonl 哈希链校验失败")
                 events_verified = True
-            if entry["path"] == "solution-manifest.json":
-                sm = json.loads(raw.decode("utf-8"))
-                fde_manifest.validate_solution_manifest(sm)
+            elif entry["path"] == "events-summary.json":
+                try:
+                    es = json.loads(text)
+                except ValueError as exc:
+                    raise BundleError("integrity_error", "events-summary.json JSON 解析失败") from exc
+                if not isinstance(es, dict) or es.get("engagement_id") != eid or not isinstance(es.get("timeline"), list):
+                    raise BundleError("integrity_error", "events-summary.json 结构非法")
+                timeline = es["timeline"]
+                prev_h = fde_events.ZERO_HASH
+                for idx_t, node in enumerate(timeline, start=1):
+                    if not isinstance(node, Mapping) or int(node.get("sequence") or 0) != idx_t:
+                        raise BundleError("integrity_error", "events-summary.json 序号不连续")
+                    if str(node.get("prev_hash") or "") != prev_h or not _SHA256_RE.match(str(node.get("hash") or "")):
+                        raise BundleError("integrity_error", "events-summary.json 哈希链指针断裂")
+                    prev_h = str(node.get("hash"))
+                if timeline and (
+                    str(es.get("head_hash") or "") != str(timeline[0].get("hash"))
+                    or str(es.get("tail_hash") or "") != prev_h
+                ):
+                    raise BundleError("integrity_error", "events-summary.json 首尾哈希不匹配")
+                events_verified = len(timeline) > 0
+            elif entry["path"] == "solution-manifest.json":
+                try:
+                    sm = json.loads(text)
+                    fde_manifest.validate_solution_manifest(sm)
+                except (ValueError, fde_manifest.ManifestError) as exc:
+                    raise BundleError("integrity_error", f"solution-manifest.json 校验失败：{exc}") from exc
 
     return {
         "valid": True,

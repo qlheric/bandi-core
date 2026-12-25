@@ -770,6 +770,7 @@ export async function adjudicateVendorSubmission(
   input: {
     decision: 'admitted' | 'conditional' | 'returned'
     reason: string
+    adjudicator?: string
     reviewed_by?: string
     conditions?: string[]
     return_reasons?: string[]

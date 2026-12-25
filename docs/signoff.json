@@ -125,6 +125,12 @@
       "scope": "bandi-core/v1.9.0",
       "timestamp": "2026-12-25T04:07:47+08:00",
       "note": "v1.9.0 封版：复用 handover_bundle 安全原语落地 ALCOA+ 单文件离线零外链合规证据包（export_compliance_pack / verify_compliance_pack，支持 client/internal_review 受众隔离、全量 HTML+JSON+事件链 SHA-256 防篡改、CLI compliance-pack-export 与别名 export-compliance-pack，诚实声明 regulatory_certification=false）、落地框架无关便携知识资产包（template_store.py export_template_pack / import_template_pack，纯 JSON+JSONL+Markdown+SHA-256 零外部依赖，全量内存预校验、PII 扫描拦截、强制降级 pattern 并清零外部 reuse_evidence、version_conflict fail-closed）、扩展 airgap_ops.py 备份恢复演练核验 operating-profile.json / vendor-governance/*.json / external-receipts/raw/<sha>.json 逐字节完整性，并同步 5 分钟 Demo 沙箱（自动产并验真双离线包）、离线展示页 docs/showcase/index.html 与私有化运维总册；经全仓 3,600 单测（0 failed, 4 skipped）+ 7/7 真 Chrome E2E + 15/15 内部自举 + 100 项目规模/并发/R4 压测（D-031 索引提速 65.4x）+ 隔离 PG16 Docker 反事实冒烟（-81.88% cost）+ 双前端生产构建（fde-ui 45 modules / fde-portal 32 modules）+ verify 5/5 + 48/48 契约 + 0 红线 + supply-chain 5/5 + 三方 Schema 0 漂移 + preflight exit 0 + dev_gate GREEN 全绿验证；OpenSpec 活规格已归档同步；zero_external_customer_data=true、l3_acceptance=false、dba_reviewed=false、l3_real_acceptance_count=0、regulatory_certification=false 保持完全诚实口径。"
+    },
+    {
+      "signer": "老大（2026-12-25 明确指令先做一轮外部复审再推送：完成 DeepSeek-V4.1-Flash max + Claude Opus 5.5 high 双跨族代码复审与全量 P0/P1 清零加固）",
+      "scope": "bandi-core/v1.9.0-post-review-hardening",
+      "timestamp": "2026-12-25T19:52:54+08:00",
+      "note": "v1.8.0-v1.9.0 推送前双跨族代码复审清零：100% 闭合两份独立报告实证的全部 P0/P1 缺陷（client 合规包改用脱敏 events-summary.json 与白名单脱敏彻底阻断原样 events.jsonl/路径/邮箱外泄、external_receipts 按 (sha, candidate_id, source_id) 分文件落盘防多候选覆盖并改读时从 raw 全量重算防篡改 summaries/*.json、vendor_governance 反向核验 events.jsonl 哈希链防篡改 submissions.json 并实现写盘失败原子回滚、template_store 先清外部 reuse_evidence 再做 NFKC 键/值强 PII 与宿主机路径扫描并支持幂等重放与锁内全量原子导入、统一复用到全仓 <data_dir>/fde/.fde.lock、修复 DataQualityReceipt backup_checksum_missing 不可达与 counts 算术复算、完整执行买方 max_p95_latency_ms/max_infra_error_rate、airgap_ops 闭环校验 index↔summary↔raw 与 vendor 账本、list_engagements 对齐 vendor_gate、HTTP 回执导入支持 3 MiB 信封与 413 拒截断、Schema 守卫新增可选子域禁入 required 与 DeliveryGates 字段核验）；加固后全仓 3,601 单测（0 failed, 4 skipped）+ 7/7 Chrome E2E + 15/15 自举 + 100 项目压测 + PG16 Docker 冒烟（-81.87% cost）+ 双前端构建 + 6 项门禁全绿，本地 v1.9.0 标签同步指向清零后提交，待老大拍板推送。"
     }
   ]
 }

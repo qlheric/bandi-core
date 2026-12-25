@@ -127,12 +127,18 @@ def check_schema_sync(repo_root: Path) -> dict[str, Any]:
             "detail": f"fde-portal EngagementView 违规包含内部供应商治理字段：{', '.join(leaked_portal)}",
         })
 
-    # 3.5) v1.8.0 可选子域三方一致性守卫（不进 required，但在 Schema properties / fde-ui / 后端必须三方对齐）
+    # 3.5) v1.8.0 可选子域三方一致性守卫（绝不进 required，但在 Schema properties / fde-ui / 后端必须三方对齐）
     optional_subdomains = {
         "operating_profile": "OperatingProfile",
         "external_receipts_summary": "ExternalReceiptsSummary",
         "vendor_governance": "VendorGovernanceSummary",
     }
+    leaked_into_required = sorted(set(optional_subdomains.keys()) & schema_required)
+    if leaked_into_required:
+        findings.append({
+            "scope": "schema_optional_in_required",
+            "detail": f"v1.8 可选子域禁止加入 Schema required（破坏 23 项旧契约）：{', '.join(leaked_into_required)}",
+        })
     schema_prop_keys = set(props.keys())
     for opt_key, ts_iface in optional_subdomains.items():
         if opt_key not in schema_prop_keys:
@@ -149,6 +155,19 @@ def check_schema_sync(repo_root: Path) -> dict[str, Any]:
             findings.append({
                 "scope": f"ts_{ts_iface}",
                 "detail": f"fde-ui/src/types.ts 缺少 interface {ts_iface}",
+            })
+    dg_schema_props = set(((props.get("delivery_gates") or {}).get("properties") or {}).keys())
+    dg_ui_fields = _extract_ts_interface_fields(ui_types_text, "DeliveryGates")
+    for dg_opt in ("vendor_gate_required", "vendor_admitted", "vendor_blockers"):
+        if dg_opt not in dg_schema_props:
+            findings.append({
+                "scope": "schema_delivery_gates",
+                "detail": f"delivery_gates.properties 缺少可选字段：{dg_opt}",
+            })
+        if dg_opt not in dg_ui_fields:
+            findings.append({
+                "scope": "ts_DeliveryGates",
+                "detail": f"fde-ui DeliveryGates 缺少可选字段：{dg_opt}",
             })
 
     # 4) 隔离临时目录实跑后端 get_engagement_detail 与 Schema required + 可选子域比对

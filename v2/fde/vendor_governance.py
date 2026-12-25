@@ -21,6 +21,7 @@ import json
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
+import unicodedata
 
 from . import events as fde_events
 from . import external_receipts
@@ -62,7 +63,20 @@ def _clean_str(value: Any, label: str, *, required: bool = False, max_len: int =
 
 
 def _norm_identity(value: str) -> str:
-    return str(value or "").strip().lower()
+    nfkc = unicodedata.normalize("NFKC", str(value or ""))
+    return "".join(ch for ch in nfkc if not ch.isspace()).lower()
+
+
+def _same_identity(a: str, b: str) -> bool:
+    na = _norm_identity(a)
+    nb = _norm_identity(b)
+    if not na or not nb:
+        return True
+    if na == nb:
+        return True
+    if ("@" in na) != ("@" in nb) and na.split("@", 1)[0] == nb.split("@", 1)[0]:
+        return True
+    return False
 
 
 def _ensure_engagement_exists(data_dir: Path, engagement_id: str) -> str:
@@ -82,8 +96,9 @@ def _submissions_path(data_dir: Path, engagement_id: str) -> Path:
 
 
 def _lock_path(data_dir: Path, engagement_id: str) -> Path:
+    """统一复用全仓 `<data_dir>/fde/.fde.lock`，与 backup / store / index_cache 严格串行。"""
     eid = store.validate_safe_id(engagement_id, "engagement_id")
-    return store.engagement_dir(Path(data_dir), eid) / ".fde.lock"
+    return store._fde_lock_path(store.engagement_dir(Path(data_dir), eid) / "engagement.json")
 
 
 # ---------------------------------------------------------------------------
@@ -295,20 +310,36 @@ def bind_submission_receipt(
         raise VendorGovernanceError("invalid", "receipt_sha256 必须是 64 位 SHA-256")
     clean_actor = _clean_str(actor, "actor", required=True, max_len=120)
 
-    try:
-        summary = external_receipts.verify_external_receipt_integrity(data_dir, eid, sha)
-    except external_receipts.ExternalReceiptError as exc:
-        raise VendorGovernanceError(exc.code, str(exc)) from exc
-
-    if summary.get("receipt_kind") != external_receipts.RECEIPT_KIND_VENDOR_EVAL:
-        raise VendorGovernanceError("invalid", "仅允许绑定 vendor_eval 类型外部回执")
-
     with process_file_lock(_lock_path(data_dir, eid)):
         items = _load_submissions_raw(data_dir, eid)
         target_idx = next((i for i, it in enumerate(items) if it.get("submission_id") == sid), None)
         if target_idx is None:
             raise VendorGovernanceError("not_found", f"供应商提交不存在：{sid}")
         sub = dict(items[target_idx])
+
+        try:
+            summary = external_receipts.verify_external_receipt_integrity(
+                data_dir,
+                eid,
+                sha,
+                candidate_id=str(sub.get("candidate_id") or ""),
+            )
+        except external_receipts.ExternalReceiptError as exc:
+            # 若目标候选摘要不存在但存在其他候选摘要，明确报 candidate_mismatch 便于诊断
+            if exc.code == "not_found":
+                try:
+                    raw_probe = external_receipts._raw_receipt_path(data_dir, eid, sha)
+                    if raw_probe.is_file():
+                        raise VendorGovernanceError(
+                            "candidate_mismatch",
+                            f"回执 {sha[:12]} 未导入与提交声明匹配的候选 {sub.get('candidate_id')!r}",
+                        ) from exc
+                except external_receipts.ExternalReceiptError:
+                    pass
+            raise VendorGovernanceError(exc.code, str(exc)) from exc
+
+        if summary.get("receipt_kind") != external_receipts.RECEIPT_KIND_VENDOR_EVAL:
+            raise VendorGovernanceError("invalid", "仅允许绑定 vendor_eval 类型外部回执")
 
         if summary.get("candidate_id") != sub.get("candidate_id"):
             raise VendorGovernanceError(
@@ -390,25 +421,32 @@ def adjudicate_submission(
             raise VendorGovernanceError("not_found", f"供应商提交不存在：{sid}")
         sub = dict(items[target_idx])
 
-        # P0-7 SoD：禁止提交人自己裁决自己
-        if _norm_identity(clean_adj) == _norm_identity(str(sub.get("submitted_by") or "")):
+        # P0-7 SoD：禁止提交人自己裁决自己（NFKC + 本地别名同人归一化）
+        if _same_identity(clean_adj, str(sub.get("submitted_by") or "")):
             raise VendorGovernanceError("self_adjudication_forbidden", "SoD 红线：禁止提交人自行裁决自己的供应商提交")
 
         receipt_sha = str(sub.get("linked_receipt_sha256") or "")
         receipt_summary: dict[str, Any] | None = None
         if receipt_sha:
             try:
-                receipt_summary = external_receipts.verify_external_receipt_integrity(data_dir, eid, receipt_sha)
+                receipt_summary = external_receipts.verify_external_receipt_integrity(
+                    data_dir,
+                    eid,
+                    receipt_sha,
+                    candidate_id=str(sub.get("candidate_id") or ""),
+                )
             except external_receipts.ExternalReceiptError as exc:
                 raise VendorGovernanceError(exc.code, str(exc)) from exc
+            if receipt_summary.get("candidate_id") != sub.get("candidate_id"):
+                raise VendorGovernanceError(
+                    "candidate_mismatch",
+                    f"回执 candidate_id={receipt_summary.get('candidate_id')!r} 与提交 {sub.get('candidate_id')!r} 不一致，禁止跨候选裁决",
+                )
 
         if clean_dec == "admitted":
             if not clean_rev:
                 raise VendorGovernanceError("reviewer_required", "admitted（绿灯准入）必须指定独立复核人 reviewed_by")
-            if _norm_identity(clean_rev) in (
-                _norm_identity(clean_adj),
-                _norm_identity(str(sub.get("submitted_by") or "")),
-            ):
+            if _same_identity(clean_rev, clean_adj) or _same_identity(clean_rev, str(sub.get("submitted_by") or "")):
                 raise VendorGovernanceError(
                     "self_review_forbidden",
                     "SoD 红线：独立复核人 reviewed_by 必须与提交人和裁决人均不相同",
@@ -431,6 +469,10 @@ def adjudicate_submission(
                 )
             bench_info = receipt_summary.get("benchmark") or {}
             metrics = receipt_summary.get("metrics") or {}
+            if sub.get("bound_dataset_sha256") and bench_info.get("dataset_sha256") != sub.get("bound_dataset_sha256"):
+                raise VendorGovernanceError("admission_gate_unmet", "回执 dataset_sha256 与提交冻结绑定不一致，禁止绿灯准入")
+            if sub.get("bound_manifest_sha256") and bench_info.get("manifest_sha256") != sub.get("bound_manifest_sha256"):
+                raise VendorGovernanceError("admission_gate_unmet", "回执 manifest_sha256 与提交冻结绑定不一致，禁止绿灯准入")
             if bench_info.get("split") != "blind":
                 raise VendorGovernanceError("admission_gate_unmet", "非 blind 盲测集回执，禁止绿灯准入")
             if int(metrics.get("infra_error_count") or 0) > 0:
@@ -451,7 +493,9 @@ def adjudicate_submission(
             "decided_at": _now_iso(),
         }
 
-        # 先复用 events.jsonl 既有合法事件 signoff.recorded (scope=deliverable) 入链，损坏即 fail-closed
+        # 先备份 events.jsonl 快照再追加事件；若后续写 submissions.json 失败则原子回滚事件账，杜绝状态分裂
+        ev_log_path = fde_events.event_log_path(Path(data_dir), eid)
+        prev_ev_bytes = ev_log_path.read_bytes() if ev_log_path.is_file() else None
         event_decision = "approved" if clean_dec == "admitted" else "rejected"
         ev_payload: dict[str, Any] = {
             "scope": "deliverable",
@@ -477,10 +521,22 @@ def adjudicate_submission(
         sub["status"] = clean_dec
         sub["adjudications"] = [*list(sub.get("adjudications") or []), entry]
         items[target_idx] = sub
-        atomic_write_json(
-            _submissions_path(data_dir, eid),
-            {"schema_version": "1.0", "submissions": items},
-        )
+        try:
+            atomic_write_json(
+                _submissions_path(data_dir, eid),
+                {"schema_version": "1.0", "submissions": items},
+            )
+        except Exception:
+            try:
+                if prev_ev_bytes is None:
+                    ev_log_path.unlink(missing_ok=True)
+                else:
+                    tmp_restore = ev_log_path.parent / f".restore-{ev_log_path.name}.tmp"
+                    tmp_restore.write_bytes(prev_ev_bytes)
+                    tmp_restore.replace(ev_log_path)
+            except OSError:
+                pass
+            raise
     return sub
 
 
@@ -533,21 +589,83 @@ def evaluate_vendor_gate(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     conditional_count = 0
     returned_count = 0
     corrupt_receipts: list[str] = []
+    tampered_submissions: list[str] = []
     rejected_receipts = 0
+
+    # 仅当存在 admitted 提交时加载主事件链做防篡改反向对账（防单改 submissions.json 伪造准入）
+    approved_events_by_id: dict[str, dict[str, Any]] | None = None
+    has_admitted_sub = any(str(sub.get("status") or "") == "admitted" for sub in submissions)
+    if has_admitted_sub:
+        try:
+            ev_records = fde_events.load_events(Path(data_dir), engagement_id)
+            approved_events_by_id = {
+                str(rec.get("event_id") or ""): rec
+                for rec in ev_records
+                if rec.get("event_type") == "signoff.recorded"
+                and isinstance(rec.get("payload"), Mapping)
+                and rec["payload"].get("scope") == "deliverable"
+                and rec["payload"].get("decision") == "approved"
+            }
+        except (fde_events.EventLogError, OSError, ValueError):
+            tampered_submissions.append("event_log_corrupt")
+            approved_events_by_id = {}
 
     for sub in submissions:
         st = str(sub.get("status") or "submitted")
         sha = str(sub.get("linked_receipt_sha256") or "")
+        sub_cid = str(sub.get("candidate_id") or "")
+        sub_id = str(sub.get("submission_id") or sha[:12])
+        rec_sum: dict[str, Any] | None = None
         if sha:
             try:
-                rec_sum = external_receipts.verify_external_receipt_integrity(data_dir, engagement_id, sha)
+                rec_sum = external_receipts.verify_external_receipt_integrity(
+                    data_dir,
+                    engagement_id,
+                    sha,
+                    candidate_id=sub_cid,
+                )
                 if rec_sum.get("verification_status") == "rejected":
                     rejected_receipts += 1
             except external_receipts.ExternalReceiptError:
-                corrupt_receipts.append(str(sub.get("submission_id") or sha[:12]))
+                corrupt_receipts.append(sub_id)
                 continue
-            if st == "admitted" and rec_sum.get("verification_status") == "verified":
+
+        if st == "admitted":
+            adjs = sub.get("adjudications") if isinstance(sub.get("adjudications"), list) else []
+            last_adj = adjs[-1] if adjs and isinstance(adjs[-1], Mapping) else None
+            ev_id = str((last_adj or {}).get("event_id") or "")
+            expected_target = f"vendor:{sub.get('vendor_id')}:{sub.get('submission_id')}"
+            matched_ev = (approved_events_by_id or {}).get(ev_id)
+            ev_ok = (
+                matched_ev is not None
+                and isinstance(matched_ev.get("payload"), Mapping)
+                and matched_ev["payload"].get("target") == expected_target
+                and not _same_identity(
+                    str(matched_ev["payload"].get("actor_email") or ""),
+                    str(sub.get("submitted_by") or ""),
+                )
+            )
+            bench_info = (rec_sum or {}).get("benchmark") or {}
+            receipt_ok = (
+                rec_sum is not None
+                and rec_sum.get("verification_status") == "verified"
+                and rec_sum.get("candidate_id") == sub_cid
+                and rec_sum.get("matched_benchmark_id") == sub.get("benchmark_id")
+                and (not sub.get("bound_dataset_sha256") or bench_info.get("dataset_sha256") == sub.get("bound_dataset_sha256"))
+                and (not sub.get("bound_manifest_sha256") or bench_info.get("manifest_sha256") == sub.get("bound_manifest_sha256"))
+            )
+            sod_ok = (
+                last_adj is not None
+                and last_adj.get("decision") == "admitted"
+                and bool(str(last_adj.get("reviewed_by") or "").strip())
+                and not _same_identity(str(last_adj.get("adjudicator") or ""), str(sub.get("submitted_by") or ""))
+                and not _same_identity(str(last_adj.get("reviewed_by") or ""), str(last_adj.get("adjudicator") or ""))
+                and not _same_identity(str(last_adj.get("reviewed_by") or ""), str(sub.get("submitted_by") or ""))
+            )
+            if ev_ok and receipt_ok and sod_ok:
                 admitted_valid += 1
+            else:
+                tampered_submissions.append(sub_id)
         if st == "conditional":
             conditional_count += 1
         elif st == "returned":
@@ -556,6 +674,8 @@ def evaluate_vendor_gate(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     blockers: list[str] = []
     if corrupt_receipts:
         blockers.append("vendor_receipt_corrupt")
+    if tampered_submissions:
+        blockers.append("vendor_submission_tampered")
     if gate_required:
         if not benchmarks:
             blockers.append("vendor_benchmark_missing")
@@ -566,8 +686,9 @@ def evaluate_vendor_gate(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         if admitted_valid == 0:
             blockers.append("vendor_admission_pending")
 
-    vendor_admitted = admitted_valid > 0 and not corrupt_receipts
-    if corrupt_receipts:
+    is_corrupt = bool(corrupt_receipts or tampered_submissions)
+    vendor_admitted = admitted_valid > 0 and not is_corrupt
+    if is_corrupt:
         status = "corrupt"
     elif not gate_required and not submissions and not benchmarks:
         status = "not_required"

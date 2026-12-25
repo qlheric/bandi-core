@@ -131,7 +131,7 @@ def test_v19_compliance_pack_export_audience_isolation_verify_and_tamper_guards(
     assert ver["audience"] == "client"
     assert ver["regulatory_certification"] is False
 
-    # client 受众：严禁包含内部证据、明文 DRI 邮箱、宿主机绝对路径、未转义 XSS 或外链
+    # client 受众：全包所有成员（HTML + JSON + events-summary.json）严禁包含内部证据、原样 events.jsonl、明文邮箱、宿主机绝对路径或未转义 XSS
     html_text = out_html.read_text(encoding="utf-8")
     assert "http://" not in html_text and "https://" not in html_text
     assert "<script>" not in html_text
@@ -142,15 +142,68 @@ def test_v19_compliance_pack_export_audience_isolation_verify_and_tamper_guards(
     assert "C:/secret/" not in html_text
     assert "regulatory_certification=false" in html_text
 
-    # internal_review 受众：可见内部证据，但仍保持零外链与 regulatory_certification=false
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        client_names = set(zf.namelist())
+        assert "events.jsonl" not in client_names  # P0-1：client 受众绝不原样导出内部 events.jsonl
+        assert "events-summary.json" in client_names
+        for member_name in client_names:
+            member_text = zf.read(member_name).decode("utf-8")
+            assert "confidential-dri@pharma.local" not in member_text, member_name
+            assert "fde@local" not in member_text, member_name
+            assert "lead@local" not in member_text, member_name
+            assert "ev-internal-only" not in member_text, member_name
+            assert "C:/internal/" not in member_text, member_name
+            assert "C:/secret/" not in member_text, member_name
+
+    # internal_review 受众：可见内部证据与完整 events.jsonl，仍保持零外链与 regulatory_certification=false
     out_int = tmp_path / "out" / "alcoa-internal.zip"
     handover_bundle.export_compliance_pack(
         tmp_path, "eng-v19", out_int, profile="alcoa_plus", audience="internal_review",
     )
     with zipfile.ZipFile(out_int, "r") as zf:
+        assert "events.jsonl" in set(zf.namelist())
         int_html = zf.read("compliance-report.html").decode("utf-8")
         assert "ev-internal-only" in int_html and "ev-client-visible" in int_html
     assert handover_bundle.verify_compliance_pack(out_int)["valid"] is True
+
+    # 阴性对照 0：伪造自洽 client 合规包夹带原样 events.jsonl 或畸形 JSON → 必抛 BundleError（不泄漏原生异常）
+    forged_client_zip = tmp_path / "out" / "forged-client-with-events.zip"
+    with zipfile.ZipFile(out_int, "r") as zin:
+        raw_ev_bytes = zin.read("events.jsonl")
+        raw_html = zin.read("compliance-report.html")
+        raw_ce = zin.read("compliance-evidence.json")
+    forged_members = {
+        "compliance-evidence.json": raw_ce,
+        "compliance-report.html": raw_html,
+        "events.jsonl": raw_ev_bytes,
+    }
+    f_entries = [
+        {"path": k, "sha256": hashlib.sha256(v).hexdigest(), "bytes": len(v)}
+        for k, v in sorted(forged_members.items())
+    ]
+    f_manifest = {
+        "schema_version": handover_bundle.COMPLIANCE_PACK_SCHEMA_VERSION,
+        "engagement_id": "eng-v19",
+        "compliance_profile": "alcoa_plus",
+        "audience": "client",
+        "exported_at": "2026-12-25T00:00:00+00:00",
+        "include_internal": False,
+        "events_count": 1,
+        "file_count": len(f_entries),
+        "files": f_entries,
+        "html_sha256": hashlib.sha256(raw_html).hexdigest(),
+        "bundle_sha256": handover_bundle._compute_bundle_sha256(f_entries),
+        "regulatory_certification": False,
+        "l3_acceptance": False,
+        "dba_reviewed": False,
+    }
+    with zipfile.ZipFile(forged_client_zip, "w") as zout:
+        for k, v in forged_members.items():
+            zout.writestr(k, v)
+        zout.writestr(handover_bundle.MANIFEST_FILENAME, json.dumps(f_manifest).encode("utf-8"))
+    with pytest.raises(handover_bundle.BundleError) as ei_fc:
+        handover_bundle.verify_compliance_pack(forged_client_zip)
+    assert ei_fc.value.code == "integrity_error"
 
     # 阴性对照 1：篡改 HTML 页脚任意 1 字节（闭合原仅哈希正文区的盲区）→ 必红
     tampered_html_zip = tmp_path / "out" / "tampered-html.zip"
@@ -240,8 +293,8 @@ def test_v19_portable_template_asset_pack_export_anti_forgery_pii_and_conflict(t
         assert any(n.endswith(".md") for n in names)
         assert any(n.endswith(".json") and n.startswith("templates/") for n in names)
 
-    # 导入目标目录：外部声称 certified_solution 必须被强制降级为 pattern，且外部复用证据清空不计入本地晋升！
-    imp = template_store.import_template_pack(dst_dir, pack_zip, imported_by="buyer-fde@local")
+    # 导入目标目录：真实带 verified_by 邮箱的外部模板包应可正常导入（先清外部 reuse_evidence 再扫 PII），并强制降级 pattern
+    imp = template_store.import_template_pack(dst_dir, pack_zip, imported_by="buyer-fde@corp.com")
     assert imp["imported_count"] == 3
     imported_high = template_store.get_template(dst_dir, "claimed-certified-pack", "1.0.0")
     assert imported_high["level"] == "pattern"
@@ -249,27 +302,44 @@ def test_v19_portable_template_asset_pack_export_anti_forgery_pii_and_conflict(t
     assert imported_high["imported_provenance"]["claimed_level"] == "certified_solution"
     assert imported_high["imported_provenance"]["downgraded_to_pattern"] is True
     assert imported_high["imported_provenance"]["external_reuse_count_excluded"] == 2
+    assert "@" not in imported_high["imported_provenance"]["imported_by_ref"]
 
-    # 阴性对照 1：含明文 PII（邮箱或身份证号）的资产包 → 整包拒收，零文件写入干净目标目录
-    pii_dir = tmp_path / "pii_src"
-    pii_target = tmp_path / "pii_dst"
-    pii_tpl = {
-        **forged_high,
-        "template_id": "pii-leak-tpl",
-        "level": "pattern",
-        "reuse_evidence": [],
-        "limitations": ["联系人 alice.secret@corp.com 手机 13800138000"],
-    }
-    template_store.save_template(pii_dir, pii_tpl)
-    pii_zip = tmp_path / "packs" / "pii-pack.zip"
-    template_store.export_template_pack(pii_dir, pii_zip)
-    with pytest.raises(template_store.TemplateStoreError) as ei_pii:
-        template_store.import_template_pack(pii_target, pii_zip, imported_by="buyer-fde@local")
-    assert ei_pii.value.code == template_store.ERR_INVALID
-    assert not pii_target.exists()
+    # 幂等重放：重复导入同一资产包必须命中 already_present=True（不再因时间戳触发 version_conflict）
+    imp_again = template_store.import_template_pack(dst_dir, pack_zip, imported_by="buyer-fde@corp.com")
+    assert imp_again["imported_count"] == 3
+    assert all(t["already_present"] is True for t in imp_again["templates"])
 
-    # 阴性对照 2：同版本不同内容 → version_conflict 绝不覆盖既有版本
+    # 阴性对照 1：NFKC / 带横杠手机号 / 全角邮箱 / 键名 PII / 宿主机路径 → 整包拒收，零文件写入干净目标目录
+    pii_variants = [
+        {"limitations": ["手机 138-0013-8000"]},
+        {"limitations": ["联系 user＠evil.com"]},
+        {"product_feedback": {"knowledge_refs": ["k-1"], "component_refs": ["c-1"], "lesson_refs": ["l-1"], "13800138000": "hidden-in-key"}},
+        {"limitations": ["文件路径 C:/Users/secret/dump.csv"]},
+    ]
+    for idx_v, extra_fields in enumerate(pii_variants):
+        pii_dir = tmp_path / f"pii_src_{idx_v}"
+        pii_target = tmp_path / f"pii_dst_{idx_v}"
+        pii_tpl = {
+            **forged_high,
+            "template_id": f"pii-leak-tpl-{idx_v}",
+            "level": "pattern",
+            "reuse_evidence": [],
+            **extra_fields,
+        }
+        template_store.save_template(pii_dir, pii_tpl)
+        pii_zip = tmp_path / "packs" / f"pii-pack-{idx_v}.zip"
+        template_store.export_template_pack(pii_dir, pii_zip)
+        with pytest.raises(template_store.TemplateStoreError) as ei_pii:
+            template_store.import_template_pack(pii_target, pii_zip, imported_by="buyer-fde@local")
+        assert ei_pii.value.code == template_store.ERR_INVALID
+        assert not pii_target.exists()
+
+    # 阴性对照 2：多模板包中途 version_conflict → 整包原子拒绝，第一个新模板绝不可落盘留半成品！
     conflict_dir = tmp_path / "conflict_src"
+    template_store.save_template(
+        conflict_dir,
+        {**forged_high, "template_id": "aaa-brand-new-should-not-persist", "name": "应被整包回滚的新模板", "level": "pattern", "reuse_evidence": []},
+    )
     template_store.save_template(
         conflict_dir,
         {**forged_high, "name": "被修改过的同版本模板", "level": "pattern", "reuse_evidence": []},
@@ -279,6 +349,7 @@ def test_v19_portable_template_asset_pack_export_anti_forgery_pii_and_conflict(t
     with pytest.raises(template_store.TemplateStoreError) as ei_conf:
         template_store.import_template_pack(dst_dir, conflict_zip, imported_by="buyer-fde@local")
     assert ei_conf.value.code == template_store.ERR_VERSION_CONFLICT
+    assert not any(e["template_id"] == "aaa-brand-new-should-not-persist" for e in template_store.list_templates(dst_dir))
 
     # CLI template-export / template-import 实跑
     cli_pack = tmp_path / "packs" / "cli-pack.zip"
@@ -310,7 +381,21 @@ def test_v19_backup_drill_verifies_external_receipts_and_demo_includes_v19_packs
     assert drill_ok["drill_passed"] is True
     assert drill_ok["corrupt_items"] == []
 
-    # 篡改备份源中的外部回执原始字节后再打备份（模拟磁盘静默腐坏被备入）→ 演练必检出 external_receipt_sha_mismatch
+    # 阴性对照 A：仅篡改外部回执摘要（raw 字节不动）→ 演练必检出 corrupt
+    sum_files = list((data_dir / "fde" / "engagements" / "eng-v19" / "external-receipts" / "summaries").glob("*.json"))
+    assert len(sum_files) == 1
+    orig_sum = sum_files[0].read_bytes()
+    t_sum = json.loads(orig_sum.decode("utf-8"))
+    t_sum["verdict"] = "BLOCK"
+    sum_files[0].write_text(json.dumps(t_sum, ensure_ascii=False), encoding="utf-8")
+    bad_sum_backup = tmp_path / "backup_corrupt_summary.zip"
+    airgap_ops.create_data_backup(data_dir, bad_sum_backup)
+    drill_bad_sum = airgap_ops.verify_and_restore_drill(bad_sum_backup, tmp_path / "sandbox_bad_sum")
+    assert drill_bad_sum["drill_passed"] is False
+    assert any(it.get("item") == "external-receipts" for it in drill_bad_sum["corrupt_items"])
+    sum_files[0].write_bytes(orig_sum)
+
+    # 阴性对照 B：篡改备份源中的外部回执原始字节后再打备份 → 演练必检出 external_receipt_sha_mismatch
     raw_files = list((data_dir / "fde" / "engagements" / "eng-v19" / "external-receipts" / "raw").glob("*.json"))
     assert len(raw_files) == 1
     raw_files[0].write_bytes(raw_files[0].read_bytes() + b" ")

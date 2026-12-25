@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import shutil
@@ -746,3 +747,230 @@ def test_v18_http_scope_portal_isolation_cli_and_schema_sync(tmp_path: Path) -> 
     sync_bad = check_fde_schema_sync.check_schema_sync(fake_root)
     assert sync_bad["ok"] is False
     assert any(f["scope"] == "ui_optional_subdomains" for f in sync_bad["findings"])
+
+    # 额外负例：若有人把可选子域误塞进 Schema required → 守卫必红
+    schema_obj = json.loads((REPO_ROOT / "openspec" / "contracts" / "fde-api-v1.0.schema.json").read_text(encoding="utf-8"))
+    schema_obj["required"] = [*schema_obj["required"], "vendor_governance"]
+    (fake_root / "openspec" / "contracts" / "fde-api-v1.0.schema.json").write_text(
+        json.dumps(schema_obj, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    shutil.copy2(REPO_ROOT / "fde-ui" / "src" / "types.ts", fake_root / "fde-ui" / "src" / "types.ts")
+    sync_req_leak = check_fde_schema_sync.check_schema_sync(fake_root)
+    assert sync_req_leak["ok"] is False
+    assert any(f["scope"] == "schema_optional_in_required" for f in sync_req_leak["findings"])
+
+
+# ---------------------------------------------------------------------------
+# 5. 双跨族复审加固回归：摘要防篡改、多候选防覆盖、事件链反向对账、策略严格执行、回滚与列表一致
+# ---------------------------------------------------------------------------
+def test_v18_cross_family_review_hardening_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_engagement(tmp_path, "eng-hard")
+
+    # 1) DataQualityReceipt：PASS + dry_run=false + 缺 backup_checksum → 必判 unverified(backup_checksum_missing)
+    dq_no_bak = json.loads(_make_zhclean_receipt(verdict="PASS", dry_run=False, red=0, yellow=0, cross_violations=0).decode("utf-8"))
+    dq_no_bak["output"]["backup_checksum"] = None
+    dq_res = external_receipts.import_data_quality_receipt(
+        tmp_path,
+        "eng-hard",
+        json.dumps(dq_no_bak, ensure_ascii=False).encode("utf-8"),
+        imported_by="fde@buyer.local",
+        producer="C:\\Users\\secret\\zhclean.exe",
+    )
+    assert dq_res["verification_status"] == "unverified"
+    assert dq_res["output"]["remediation_complete"] is False
+    assert "backup_checksum_missing" in dq_res["unverified_reasons"]
+    assert "C:\\Users" not in dq_res["producer"]
+
+    # DataQualityReceipt counts 算术矛盾（green+yellow+red != total_cells）→ 拒收
+    dq_bad_cnt = json.loads(_make_zhclean_receipt(verdict="PASS", dry_run=False, red=0, yellow=0, cross_violations=0).decode("utf-8"))
+    dq_bad_cnt["counts"]["green"] = 999
+    with pytest.raises(external_receipts.ExternalReceiptError) as ei_cnt:
+        external_receipts.import_data_quality_receipt(
+            tmp_path, "eng-hard", json.dumps(dq_bad_cnt).encode("utf-8"), imported_by="fde@buyer.local"
+        )
+    assert ei_cnt.value.code == "receipt_inconsistent"
+
+    # 2) 买方冻结基准：同 benchmark_id 改 gate_policy 必报 conflict；strict max_p95_latency_ms 与 max_infra_error_rate 真生效
+    external_receipts.register_trusted_benchmark(
+        tmp_path,
+        "eng-hard",
+        benchmark_id="bench-strict",
+        scenario="pharma_compliance",
+        split="blind",
+        dataset_sha256=DATASET_SHA,
+        manifest_sha256=MANIFEST_SHA,
+        task_count=4,
+        registered_by="lead@buyer.local",
+        gate_policy={"max_p95_latency_ms": 50.0, "max_infra_error_rate": 0.05},
+    )
+    with pytest.raises(external_receipts.ExternalReceiptError) as ei_pol:
+        external_receipts.register_trusted_benchmark(
+            tmp_path,
+            "eng-hard",
+            benchmark_id="bench-strict",
+            scenario="pharma_compliance",
+            split="blind",
+            dataset_sha256=DATASET_SHA,
+            manifest_sha256=MANIFEST_SHA,
+            task_count=4,
+            registered_by="lead@buyer.local",
+            gate_policy={"max_p95_latency_ms": 99999.0},
+        )
+    assert ei_pol.value.code == "conflict"
+
+    # p95=120ms > 50ms → 降为 unverified(p95_latency_exceeded)
+    slow_rec = external_receipts.import_vendor_eval_receipt(
+        tmp_path, "eng-hard", _make_vendor_eval_receipt(), imported_by="fde@buyer.local",
+        candidate_id="vendor-alpha-v1", benchmark_id="bench-strict",
+    )
+    assert slow_rec["verification_status"] == "unverified"
+    assert "p95_latency_exceeded" in slow_rec["unverified_reasons"]
+
+    # 1/4=25% > max_infra_error_rate=0.05 → 直接 rejected(infra_error_rate_exceeded)
+    infra_bad = external_receipts.import_vendor_eval_receipt(
+        tmp_path,
+        "eng-hard",
+        _make_vendor_eval_receipt(task_count=4, passed_tasks=3, infra_errors=1, verdict="CONDITIONAL"),
+        imported_by="fde@buyer.local",
+        candidate_id="vendor-alpha-v1",
+        benchmark_id="bench-strict",
+    )
+    assert infra_bad["verification_status"] == "rejected"
+    assert "infra_error_rate_exceeded" in infra_bad["reject_reasons"]
+
+    # 3) P0-3 多候选同一回执连续导入两候选不互相覆盖 + 防跨候选串台
+    _seed_engagement(tmp_path, "eng-multi")
+    external_receipts.register_trusted_benchmark(
+        tmp_path,
+        "eng-multi",
+        benchmark_id="bench-multi",
+        scenario="pharma_compliance",
+        split="blind",
+        dataset_sha256=DATASET_SHA,
+        manifest_sha256=MANIFEST_SHA,
+        task_count=4,
+        registered_by="lead@buyer.local",
+    )
+    bad_cand = json.loads(_make_vendor_eval_receipt(candidate_id="cand-bad", passed_tasks=3, fabricated_citations=1, verdict="REJECT").decode("utf-8"))["candidates"][0]
+    good_cand = json.loads(_make_vendor_eval_receipt(candidate_id="cand-good", passed_tasks=4, fabricated_citations=0, verdict="PASS").decode("utf-8"))["candidates"][0]
+    multi_doc = json.loads(_make_vendor_eval_receipt().decode("utf-8"))
+    multi_doc["candidates"] = [bad_cand, good_cand]
+    multi_bytes = json.dumps(multi_doc, ensure_ascii=False).encode("utf-8")
+
+    r_bad = external_receipts.import_vendor_eval_receipt(
+        tmp_path, "eng-multi", multi_bytes, imported_by="fde@buyer.local", candidate_id="cand-bad", benchmark_id="bench-multi"
+    )
+    assert r_bad["verification_status"] == "rejected"
+    multi_sha = r_bad["receipt_sha256"]
+
+    vendor_governance.create_vendor_submission(
+        tmp_path, "eng-multi", submission_id="sub-bad", vendor_id="v-bad", vendor_name="BadVendor",
+        candidate_id="cand-bad", artifact_sha256=ARTIFACT_SHA, benchmark_id="bench-multi", submitted_by="ops@buyer.local",
+    )
+    vendor_governance.bind_submission_receipt(tmp_path, "eng-multi", "sub-bad", receipt_sha256=multi_sha, actor="ops@buyer.local")
+
+    # 再导入同一回执中的 cand-good（verified）→ 绝不可覆盖 cand-bad 摘要，且列表保留两条独立回执
+    r_good = external_receipts.import_vendor_eval_receipt(
+        tmp_path, "eng-multi", multi_bytes, imported_by="fde@buyer.local", candidate_id="cand-good", benchmark_id="bench-multi"
+    )
+    assert r_good["verification_status"] == "verified"
+    listed = external_receipts.list_external_receipts(tmp_path, "eng-multi", receipt_kind="vendor_eval")
+    assert len(listed) == 2
+    assert {it["candidate_id"]: it["verification_status"] for it in listed} == {"cand-bad": "rejected", "cand-good": "verified"}
+
+    # sub-bad 试图借 cand-good 蒙混准入 → 必被拦截！
+    with pytest.raises(vendor_governance.VendorGovernanceError) as ei_mix:
+        vendor_governance.adjudicate_submission(
+            tmp_path, "eng-multi", "sub-bad", decision="admitted", reason="尝试串台",
+            adjudicator="lead@buyer.local", adjudicator_role="fde_lead", reviewed_by="qa@buyer.local",
+        )
+    assert ei_mix.value.code == "admission_gate_unmet"
+
+    # 4) P0-2 仅篡改 summaries/<sha>--*.json（不动 raw）→ 读时从 raw 全量重算必捕获 corrupt！
+    bad_sum_path = external_receipts._summary_receipt_path(tmp_path, "eng-multi", multi_sha, candidate_id="cand-bad")
+    orig_bad_sum_bytes = bad_sum_path.read_bytes()
+    tampered_sum = json.loads(orig_bad_sum_bytes.decode("utf-8"))
+    tampered_sum["verification_status"] = "verified"
+    tampered_sum["verdict"] = "PASS"
+    tampered_sum["reject_reasons"] = []
+    tampered_sum["metrics"]["redline_total"] = 0
+    bad_sum_path.write_text(json.dumps(tampered_sum, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(external_receipts.ExternalReceiptError) as ei_tsum:
+        external_receipts.verify_external_receipt_integrity(tmp_path, "eng-multi", multi_sha, candidate_id="cand-bad")
+    assert ei_tsum.value.code == "corrupt"
+    bad_sum_path.write_bytes(orig_bad_sum_bytes)  # 恢复现场继续测下一条
+
+    # 5) DSH#9 裁决落盘 submissions.json 异常时 events.jsonl 原子回滚不分裂
+    vendor_governance.create_vendor_submission(
+        tmp_path, "eng-multi", submission_id="sub-good", vendor_id="v-good", vendor_name="GoodVendor",
+        candidate_id="cand-good", artifact_sha256=ARTIFACT_SHA, benchmark_id="bench-multi", submitted_by="ops@buyer.local",
+    )
+    vendor_governance.bind_submission_receipt(tmp_path, "eng-multi", "sub-good", receipt_sha256=multi_sha, actor="ops@buyer.local")
+    ev_path = fde_events.event_log_path(tmp_path, "eng-multi")
+    before_ev = ev_path.read_bytes() if ev_path.is_file() else None
+    orig_atomic = vendor_governance.atomic_write_json
+
+    def _boom(*args, **kwargs):
+        raise OSError("simulated_disk_full")
+
+    monkeypatch.setattr(vendor_governance, "atomic_write_json", _boom)
+    with pytest.raises(OSError, match="simulated_disk_full"):
+        vendor_governance.adjudicate_submission(
+            tmp_path, "eng-multi", "sub-good", decision="admitted", reason="测试回滚",
+            adjudicator="lead@buyer.local", adjudicator_role="fde_lead", reviewed_by="qa@buyer.local",
+        )
+    monkeypatch.setattr(vendor_governance, "atomic_write_json", orig_atomic)
+    after_ev = ev_path.read_bytes() if ev_path.is_file() else None
+    assert after_ev == before_ev
+
+    # 6) DSH#3 直接篡改 submissions.json 把状态改为 admitted（事件链无对应 approved 事件）→ evaluate_vendor_gate 必标 corrupt
+    sub_path = tmp_path / "fde" / "engagements" / "eng-multi" / "vendor-governance" / "submissions.json"
+    sub_doc = json.loads(sub_path.read_text(encoding="utf-8"))
+    for s in sub_doc["submissions"]:
+        if s["submission_id"] == "sub-good":
+            s["status"] = "admitted"
+    sub_path.write_text(json.dumps(sub_doc, ensure_ascii=False), encoding="utf-8")
+    tampered_gate = vendor_governance.evaluate_vendor_gate(tmp_path, "eng-multi")
+    assert tampered_gate["status"] == "corrupt"
+    assert tampered_gate["vendor_admitted"] is False
+    assert "vendor_submission_tampered" in tampered_gate["blockers"]
+
+    # 7) DSH#13 list_engagements 与 engagement_detail 在 vendor_gate_required=True 时门禁结论 100% 一致
+    vendor_governance.save_operating_profile(
+        tmp_path, "eng-hard", operating_mode="buyer_governance", compliance_profile="alcoa_plus",
+        vendor_gate_required=True, actor="lead@buyer.local",
+    )
+    list_rows = fde_api.list_engagements(tmp_path)
+    hard_row = next(r for r in list_rows if r["engagement_id"] == "eng-hard")
+    hard_detail = fde_api.engagement_detail(tmp_path, "eng-hard")
+    assert hard_row["delivery_gates"]["vendor_gate_required"] is True
+    assert hard_row["delivery_gates"]["release_ready"] == hard_detail["delivery_gates"]["release_ready"] is False
+    assert "vendor_admission_pending" in hard_row["delivery_gates"]["release_blockers"]
+
+    # 8) DSH#12 HTTP 外部回执导入：支持 >1 MiB 合法回执（1.2 MiB），超过 3 MiB 信封返回 413
+    with _running_console(tmp_path) as (host, port, app):
+        root_hdr = {"X-Console-Token": app.get_token()}
+        big_dq = json.loads(_make_zhclean_receipt(verdict="PASS", dry_run=False, red=0, yellow=0, cross_violations=0).decode("utf-8"))
+        # 构造 ~1.15 MiB 合法回执（低于 2 MiB 回执上限，高于旧 1 MiB body 截断）
+        big_dq["profile_summary"] = [{"column": f"c{i}", "category": "general", "null_rate": 0.0, "pad": "x" * 1000} for i in range(1100)]
+        big_str = json.dumps(big_dq, ensure_ascii=False)
+        assert 1_050_000 < len(big_str.encode("utf-8")) < external_receipts.MAX_RECEIPT_BYTES
+        st_big, body_big = _http_json(
+            host, port, "POST", "/api/fde/engagements/eng-hard/external-receipts",
+            headers=root_hdr,
+            body={"receipt_kind": "data_quality", "receipt_json": big_str},
+        )
+        assert st_big == 201 and body_big["receipt"]["verification_status"] == "verified"
+
+        # 超 3 MiB 信封直接返回 413 payload_too_large（不静默截断）
+        conn = http.client.HTTPConnection(host, port, timeout=10)
+        huge_payload = b'{"receipt_kind":"data_quality","receipt_json":"' + (b"a" * (3 * 1024 * 1024 + 256)) + b'"}'
+        conn.request(
+            "POST",
+            "/api/fde/engagements/eng-hard/external-receipts",
+            body=huge_payload,
+            headers={**root_hdr, "Content-Type": "application/json", "Content-Length": str(len(huge_payload))},
+        )
+        resp_413 = conn.getresponse()
+        assert resp_413.status == 413
+        conn.close()

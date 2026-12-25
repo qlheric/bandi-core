@@ -26,14 +26,14 @@
 - **本轮双版本跃迁（`v1.8.0` + `v1.9.0`，经 DeepSeek Harness `V4.1-Flash (max)` + Claude Code `Opus 5.5 (high)` 双跨族架构评审闭合全部 8 项 P0 护栏）**：
   - **`v1.8.0`**：落地独立侧挂双视角配置（`operating-profile.json`，零侵入 `engagement.json`）、买方冻结基准登记与外部只读回执三态验真存证（`DataQualityReceipt v1.0` & `VendorEvalReceipt v1.0`，精准对齐 `zhclean` / `zh-agent-bench` 真实契约并剥离 PII 与盲测题面）、轻量供应商准入治理（防串台 + SoD 独立复核 + `events.jsonl` 兼容 + 独立 `vendor_gate` 零回归）及三方可选子域 Schema 守卫与 `fde-ui` 治理面板；
   - **`v1.9.0`**：复用交接包安全原语落地 ALCOA+ 单文件离线零外链合规证据包（`fde compliance-pack-export` / `export-compliance-pack` / `compliance-pack-verify`，受众隔离 + 全量 HTML/JSON/事件链 SHA-256 验真 + 诚实标注 `regulatory_certification=false`）、框架无关便携知识资产包导出/导入（`fde template-export` / `template-import`，JSON+JSONL+Markdown+SHA-256，全量预校验/PII 拦截/强制降级 `pattern` 防伪造）、备份恢复演练外部回执完整性校验，并同步离线展示页与 5 分钟 Demo 沙箱。
-- **全仓总验实测（2026-12-25T04:07:47+08:00）**：
-  - 全仓单元测试（`uv run pytest tests/unit/ -q`）：**3,600 passed, 0 failed, 4 skipped**；
+- **全仓总验实测（复审加固后 · 2026-12-25T19:52:54+08:00）**：
+  - 全仓单元测试（`uv run pytest tests/unit/ -q`）：**3,601 passed, 0 failed, 4 skipped**；
   - 双前端生产构建：`fde-ui`（45 modules）与 `fde-portal`（32 modules）均 0 错误；
   - 真机 Chrome 端到端测试（`uv run pytest tests/e2e/ -q`）：**7 passed, 0 failed**；
   - 零外部数据 15 步内部自举与一键 Demo 沙箱（`scripts/smoke_v13_internal_dogfood.py` / `scripts/demo_v14_sandbox.py`）：**15/15 PASS**（`zero_external_customer_data=true`, `l3_acceptance=false`, `dba_reviewed=false`, `l3_real_acceptance_count=0`, `regulatory_certification=false`）；
-  - 100 项目规模/并发/R4 压测（`scripts/stress_v16_concurrency_recovery.py`）：**PASS**（D-031 SQLite 索引 `17.43ms` vs 文件直读 `1,140.58ms` 提速 **65.4×**，6 线程 30 并发 0 错 0 死锁）；
-  - 隔离 PG16 Docker 反事实联调（`scripts/smoke_v06_counterfactual_pg_docker.py`）：**PASS**（port `56433`，`-81.88%` cost，`Seq Scan → Index Scan`）；
-  - 门禁全绿：`verify.py --level policy` 5/5、`check_contract_drift.py` 48/48、`touchstone.py` 0 命中、`check_supply_chain.py` 5/5、`check_fde_schema_sync.py` 三方 0 漂移（`required=23` + 3 可选子域 + Portal 隔离）、`fde.py preflight` exit 0、`dev_gate.py --only requirements` GREEN。
+  - 100 项目规模/并发/R4 压测（`scripts/stress_v16_concurrency_recovery.py`）：**PASS**（D-031 SQLite 索引 `45.47ms` vs 文件直读 `1,456.27ms` 提速 **32.0×**，6 线程 30 并发 0 错 0 死锁）；
+  - 隔离 PG16 Docker 反事实联调（`scripts/smoke_v06_counterfactual_pg_docker.py`）：**PASS**（port `56433`，`-81.87%` cost，`Seq Scan → Index Scan`）；
+  - 门禁全绿：`verify.py --level policy` 5/5、`check_contract_drift.py` 48/48、`touchstone.py` 0 命中、`check_supply_chain.py` 5/5、`check_fde_schema_sync.py` 三方 0 漂移（`required=23` + 3 可选子域非必填守卫 + Portal 隔离）、`fde.py preflight` exit 0、`dev_gate.py --only requirements` GREEN。
 
 | 里程碑 | 核心交付能力 |
 |---|---|
@@ -154,7 +154,7 @@ v2/portal/           客户 Portal API + 邀请 / 快照 / 审批 / OTP / CR / �
 fde-ui/              内部 FDE 工作台前端（React + TypeScript + Vite）
 fde-portal/          客户验收 Portal 前端（React + TypeScript + Vite）
 docs/                release-v1.9.0.md、私有化运维总册、离线展示页与架构图、requirements-map.json、signoff.json 等
-tests/               3,600 unit tests + 7 Chrome E2E + conformance + integration
+tests/               3,601 unit tests + 7 Chrome E2E + conformance + integration
 ```
 
 ## 7. 运行账轮转（T17a）

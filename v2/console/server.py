@@ -1264,11 +1264,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     def log_message(self, *args: Any) -> None:  # noqa: A003 - 静音访问日志
         """**别打访问日志** —— 会污染调用者的终端输出。"""
 
-    def _read_body(self) -> dict[str, Any]:
+    def _read_body(self, *, max_bytes: int = 1024 * 1024) -> dict[str, Any]:
         """读请求体（JSON 对象；**读不到 / 不是对象 ⇒ 空字典**）。
 
         * **不抛**（body 坏了不该让请求 500）；
-        * **限长**（1MB）—— 免得一个坏客户端把内存吃光。
+        * **限长**（默认 1MB；外部只读回执导入路由显式放宽到 3MB 并前置 413 校验）。
         """
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -1276,7 +1276,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return {}
         if length <= 0:
             return {}
-        length = min(length, 1024 * 1024)
+        length = min(length, max_bytes)
         try:
             raw = self.rfile.read(length).decode("utf-8", errors="replace")
         except OSError:
@@ -1436,7 +1436,25 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._send_coded_error(404, "not_found", "没有这个路由")
             return
-        body = self._read_body()
+        # v1.8.0 外部回执导入允许原始 2 MiB JSON（JSON 字符串转义后留足 3 MiB 信封）；超限直接 413 且关闭连接
+        is_ext_receipt_post = (
+            method == "POST"
+            and len(parts) == 5
+            and parts[0] == "api"
+            and parts[1] == "fde"
+            and parts[2] == "engagements"
+            and parts[4] == "external-receipts"
+        )
+        body_limit = 3 * 1024 * 1024 if is_ext_receipt_post else 1024 * 1024
+        try:
+            declared_len = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            declared_len = 0
+        if is_ext_receipt_post and declared_len > body_limit:
+            self.close_connection = True
+            self._send_coded_error(413, "payload_too_large", f"外部回执请求体超过上限 {body_limit} 字节")
+            return
+        body = self._read_body(max_bytes=body_limit)
 
         try:
             if parts[:1] != ["api"]:

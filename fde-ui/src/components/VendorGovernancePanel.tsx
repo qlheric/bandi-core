@@ -68,6 +68,7 @@ export function VendorGovernancePanel({
 
   const [adjSubId, setAdjSubId] = useState('')
   const [adjDecision, setAdjDecision] = useState<'admitted' | 'conditional' | 'returned'>('returned')
+  const [adjActor, setAdjActor] = useState('')
   const [adjReviewer, setAdjReviewer] = useState('')
   const [adjReason, setAdjReason] = useState('')
   const [adjBusy, setAdjBusy] = useState(false)
@@ -124,6 +125,7 @@ export function VendorGovernancePanel({
     adjudicateVendorSubmission(eid, adjSubId, {
       decision: adjDecision,
       reason: adjReason.trim(),
+      adjudicator: adjActor.trim() || undefined,
       reviewed_by: adjReviewer.trim() || undefined,
       conditions: adjDecision === 'conditional' ? [adjReason.trim()] : undefined,
       return_reasons: adjDecision === 'returned' ? [adjReason.trim()] : undefined,
@@ -242,7 +244,7 @@ export function VendorGovernancePanel({
         <div style={{ marginBottom: '0.65rem' }}>
           <div className="muted" style={{ fontSize: '0.8rem', marginBottom: '0.25rem' }}>已入库外部只读回执（原始字节 SHA-256 验真）</div>
           {receiptItems.slice(-5).map((item) => (
-            <div key={item.receipt_sha256} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', fontSize: '0.82rem', padding: '0.25rem 0', borderBottom: '1px solid var(--line)' }}>
+            <div key={`${item.receipt_sha256}:${item.candidate_id || item.source_id || ''}`} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', fontSize: '0.82rem', padding: '0.25rem 0', borderBottom: '1px solid var(--line)' }}>
               <span>
                 <code>{item.receipt_sha256.slice(0, 12)}</code> · {item.receipt_kind} · {item.candidate_id || item.source_id || item.producer}
               </span>
@@ -279,6 +281,11 @@ export function VendorGovernancePanel({
                 <option value="conditional">黄灯留观 conditional</option>
                 <option value="returned">红灯退回 returned</option>
               </select>
+              <input
+                value={adjActor}
+                onChange={(e) => setAdjActor(e.target.value)}
+                placeholder="可选：裁决人邮箱（主令牌可用，命名操作员自动锁定）"
+              />
               <input
                 value={adjReviewer}
                 onChange={(e) => setAdjReviewer(e.target.value)}
