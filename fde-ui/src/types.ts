@@ -282,6 +282,9 @@ export interface EngagementDetail {
   operating_profile?: OperatingProfile
   external_receipts_summary?: ExternalReceiptsSummary
   vendor_governance?: VendorGovernanceSummary
+  /** v2.0.0：结构化业务上下文四层台账与 AC 级 AI 员工执行复核汇总（可选追加，严禁泄露至 Portal） */
+  context_ledger?: ContextLedgerSummary
+  ac_runs_summary?: AcRunsSummary
 }
 
 export type OperatingMode = 'delivery' | 'buyer_governance' | 'hybrid'
@@ -1257,4 +1260,217 @@ export interface TeamOperatorCreateResponse {
 export interface TemplateDetailResponse {
   template: Record<string, unknown>
   report: TemplateReport
+}
+
+// ---------------------------------------------------------------- v2.0.0：上下文四层台账、只读摄取与 AC AI 执行闭环
+
+export interface ContextRawSource {
+  source_id: string
+  kind: string
+  title: string
+  ref: string
+  sha256: string
+  bytes_size: number
+  excerpt: string
+  recorded_at: string
+  recorded_by: string
+}
+
+export interface ContextBusinessFact {
+  fact_id: string
+  category: string
+  statement: string
+  source_refs: string[]
+  linked_ac_ids: string[]
+  status: 'active' | 'superseded'
+  revision: number
+  supersedes?: string
+  superseded_by?: string
+  revision_reason?: string
+  updated_at: string
+  updated_by: string
+}
+
+export interface ContextAssumption {
+  assumption_id: string
+  statement: string
+  verification_plan: string
+  linked_ac_ids: string[]
+  status: 'open' | 'promoted' | 'refuted'
+  promoted_fact_id?: string
+  resolution_note?: string
+  recorded_at: string
+  recorded_by: string
+}
+
+export interface ContextOpenQuestion {
+  question_id: string
+  question: string
+  owner: string
+  severity: 'normal' | 'high'
+  linked_ac_ids: string[]
+  status: 'open' | 'resolved'
+  resolution?: string
+  resolved_fact_id?: string
+  recorded_at: string
+  recorded_by: string
+  resolved_at?: string
+}
+
+export interface ContextConfirmedRecord {
+  record_id: string
+  title: string
+  decision: string
+  scope_impact: string
+  confirmed_by: string
+  confirmed_at: string
+  source_refs: string[]
+  linked_ac_ids: string[]
+}
+
+export interface ContextSystemInterface {
+  interface_id: string
+  system_name: string
+  interface_ref: string
+  protocol: string
+  access_mode: 'read_only' | 'write_action'
+  data_level: DataLevel
+  approval_policy: string
+  notes: string
+  recorded_at: string
+}
+
+export interface ContextPrototypeFeedback {
+  note_id: string
+  reviewer: string
+  summary: string
+  decision_impact: string
+  recorded_at: string
+}
+
+export interface ContextPrototype {
+  prototype_id: string
+  title: string
+  artifact_ref: string
+  artifact_sha256: string
+  notes: string
+  status: 'draft' | 'reviewed' | 'archived'
+  feedback_notes: ContextPrototypeFeedback[]
+  promoted_record_id?: string
+  recorded_at: string
+  recorded_by: string
+}
+
+export interface ContextImpactAlert {
+  alert_id: string
+  trigger_kind: string
+  trigger_id: string
+  summary: string
+  impacted_ac_ids: string[]
+  status: 'open' | 'cleared'
+  created_at: string
+  cleared_by?: string
+  cleared_at?: string
+  clear_note?: string
+}
+
+export interface ContextLedgerSummary {
+  status: 'none' | 'valid' | 'corrupt'
+  schema_version?: string
+  updated_at?: string
+  raw_sources_count: number
+  active_facts_count: number
+  open_assumptions_count: number
+  open_questions_count: number
+  high_severity_open_questions: number
+  confirmed_records_count: number
+  system_interfaces_count: number
+  write_interfaces_count: number
+  prototypes_count: number
+  open_impact_alerts_count: number
+  impacted_ac_ids: string[]
+  pre_lock_warnings: string[]
+  error?: string
+  raw_sources: ContextRawSource[]
+  business_facts: ContextBusinessFact[]
+  assumptions: ContextAssumption[]
+  open_questions: ContextOpenQuestion[]
+  confirmed_records: ContextConfirmedRecord[]
+  system_interfaces: ContextSystemInterface[]
+  prototypes: ContextPrototype[]
+  impact_alerts: ContextImpactAlert[]
+}
+
+export interface RepoIntakeResult {
+  engagement_id: string
+  repo_name: string
+  read_only: boolean
+  scanned_files_count: number
+  skipped_sensitive_count: number
+  skipped_symlink_count: number
+  raw_sources_draft: Array<{ kind: string; title: string; ref: string; sha256: string; bytes_size: number; excerpt: string }>
+  ard_ac_drafts: Array<{ ac_id: string; statement: string; verification: string; source_ref: string }>
+  evidence_drafts: Array<{ kind: string; ref: string; sha256: string; summary: string }>
+  external_receipt_candidates: Array<{ receipt_kind: string; ref: string; sha256: string; summary: string }>
+  system_interface_candidates: Array<{ system_name: string; interface_ref: string; protocol: string; access_mode: string; notes: string }>
+  open_questions_draft: string[]
+  applied: boolean
+  applied_summary: {
+    raw_sources_added: number
+    assumptions_added: number
+    open_questions_added: number
+    system_interfaces_added: number
+  }
+}
+
+export interface AcWorkerReview {
+  decision: 'approved' | 'rejected'
+  review_note: string
+  reviewer_actor: string
+  reviewer_agent_id: string
+  reviewer_model_family: string
+  cross_family_verified: boolean
+  event_id: string
+  reviewed_at: string
+  new_open_questions: string[]
+}
+
+export interface AcWorkerRun {
+  schema_version?: string
+  run_id: string
+  engagement_id: string
+  ac_id: string
+  mode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'
+  effective_data_level: DataLevel
+  fde_role: string
+  builder_agent_id: string
+  builder_model_family: string
+  executor: string
+  dispatched_by: string
+  dispatched_at: string
+  instruction: string
+  context_sha256: string
+  status: 'completed' | 'failed'
+  summary: string
+  artifact_ref: string
+  artifact_sha256: string
+  execution_sha256: string
+  findings: {
+    facts_cited: string[]
+    assumptions: string[]
+    open_questions: string[]
+  }
+  review: AcWorkerReview | null
+  promoted_evidence_id: string
+}
+
+export interface AcRunsSummary {
+  status: 'none' | 'valid' | 'corrupt'
+  total_count: number
+  completed_count: number
+  approved_count: number
+  promoted_count: number
+  pending_review_count: number
+  runs: AcWorkerRun[]
+  error?: string
 }

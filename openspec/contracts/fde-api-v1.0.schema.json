@@ -544,6 +544,59 @@
         "l3_acceptance": { "type": "boolean" },
         "dba_reviewed": { "type": "boolean" }
       }
+    },
+    "context_ledger": {
+      "type": "object",
+      "required": [
+        "status",
+        "raw_sources_count",
+        "active_facts_count",
+        "open_assumptions_count",
+        "open_questions_count",
+        "confirmed_records_count",
+        "system_interfaces_count",
+        "prototypes_count",
+        "open_impact_alerts_count",
+        "pre_lock_warnings"
+      ],
+      "properties": {
+        "status": { "type": "string", "enum": ["none", "valid", "corrupt"] },
+        "schema_version": { "type": "string" },
+        "updated_at": { "type": "string" },
+        "raw_sources_count": { "type": "integer", "minimum": 0 },
+        "active_facts_count": { "type": "integer", "minimum": 0 },
+        "open_assumptions_count": { "type": "integer", "minimum": 0 },
+        "open_questions_count": { "type": "integer", "minimum": 0 },
+        "high_severity_open_questions": { "type": "integer", "minimum": 0 },
+        "confirmed_records_count": { "type": "integer", "minimum": 0 },
+        "system_interfaces_count": { "type": "integer", "minimum": 0 },
+        "write_interfaces_count": { "type": "integer", "minimum": 0 },
+        "prototypes_count": { "type": "integer", "minimum": 0 },
+        "open_impact_alerts_count": { "type": "integer", "minimum": 0 },
+        "impacted_ac_ids": { "type": "array", "items": { "type": "string" } },
+        "pre_lock_warnings": { "type": "array", "items": { "type": "string" } },
+        "raw_sources": { "type": "array" },
+        "business_facts": { "type": "array" },
+        "assumptions": { "type": "array" },
+        "open_questions": { "type": "array" },
+        "confirmed_records": { "type": "array" },
+        "system_interfaces": { "type": "array" },
+        "prototypes": { "type": "array" },
+        "impact_alerts": { "type": "array" }
+      }
+    },
+    "ac_runs_summary": {
+      "type": "object",
+      "required": ["status", "total_count", "completed_count", "approved_count", "promoted_count", "pending_review_count", "runs"],
+      "properties": {
+        "status": { "type": "string", "enum": ["none", "valid", "corrupt"] },
+        "total_count": { "type": "integer", "minimum": 0 },
+        "completed_count": { "type": "integer", "minimum": 0 },
+        "approved_count": { "type": "integer", "minimum": 0 },
+        "promoted_count": { "type": "integer", "minimum": 0 },
+        "pending_review_count": { "type": "integer", "minimum": 0 },
+        "runs": { "type": "array" }
+      }
     }
   }
 }

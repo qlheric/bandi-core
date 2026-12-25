@@ -8,6 +8,7 @@ import {
   upsertPacket,
 } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from '../components/ActionConfirmModal'
+import { AcWorkerPanel } from '../components/AcWorkerPanel'
 import {
   effectivePacketStatus,
   EmptyState,
@@ -17,7 +18,15 @@ import {
 } from '../components/shared'
 import type { EngagementDetail } from '../types'
 
-export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; onChanged?: () => void }) {
+export function EvidenceView({
+  detail,
+  initialAcId,
+  onChanged,
+}: {
+  detail: EngagementDetail
+  initialAcId?: string
+  onChanged?: () => void
+}) {
   const [promoteBusy, setPromoteBusy] = useState('')
   const [promoteErr, setPromoteErr] = useState('')
   const [promoteMsg, setPromoteMsg] = useState('')
@@ -205,6 +214,9 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
   return (
     <div className="evidence-grid">
       <ActionConfirmModal {...modalProps} />
+      <div style={{ gridColumn: '1 / -1' }}>
+        <AcWorkerPanel detail={detail} initialAcId={initialAcId} onChanged={onChanged} />
+      </div>
       <Panel
         title="EVIDENCE CHAIN"
         kicker={`${detail.evidence.length} ARTIFACTS · AC 覆盖 ${acCovered}/${acTotal} (${acPct}%)`}

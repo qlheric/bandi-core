@@ -32,8 +32,10 @@ from typing import Any
 from v2.portal import snapshots as portal_snapshots
 from v2.portal.readiness import client_readiness
 
+from . import ac_worker as fde_ac_worker
 from . import capability_matrix, discovery, handover_drill
 from . import change_quota_realism as fde_quota_realism
+from . import context_ledger as fde_context_ledger
 from . import data_opportunity as fde_data_opp
 from . import eval_evidence as fde_eval_evidence
 from . import events as fde_events
@@ -688,4 +690,7 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         "operating_profile": operating_profile,
         "external_receipts_summary": external_receipts_summary,
         "vendor_governance": vendor_governance,
+        # v2.0.0：结构化业务上下文四层台账与 AC 级 AI 员工执行复核汇总（可选追加，零破坏旧契约，严格隔离于 Portal）
+        "context_ledger": fde_context_ledger.summarize_context_ledger(data_dir, engagement_id),
+        "ac_runs_summary": fde_ac_worker.summarize_ac_runs(data_dir, engagement_id),
     }

@@ -1,13 +1,16 @@
 import type {
+  AcWorkerRun,
   ActivateEngagementInput,
   Ard,
   AssessChangeRequestInput,
   ChangeRequest,
   ChangeRequestResponse,
   ChangeRequestsResponse,
+  ContextLedgerSummary,
   CreateArdInput,
   CreateEngagementInput,
   CreateEvidenceInput,
+  DataLevel,
   DataOpportunityMap,
   DataOpportunitySource,
   DecidePocContractInput,
@@ -28,6 +31,7 @@ import type {
   PublishResponse,
   RecordShadowRunInput,
   ReleasePreview,
+  RepoIntakeResult,
   SavePocContractInput,
   SaveSolutionManifestInput,
   ScorecardDimensionEntry,
@@ -845,5 +849,176 @@ export async function getTemplate(
 ): Promise<TemplateDetailResponse> {
   return getJson<TemplateDetailResponse>(
     `/api/fde/templates/${encodeURIComponent(templateId)}/${encodeURIComponent(version)}`,
+  )
+}
+
+// ---------------------------------------------------------------- v2.0.0：上下文四层台账、只读仓库摄取与 AC AI 执行闭环
+
+export async function getContextLedger(id: string): Promise<{ context_ledger: ContextLedgerSummary }> {
+  return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger`)
+}
+
+export async function intakeRepo(
+  id: string,
+  input: { repo_path: string; apply?: boolean; max_files?: number },
+): Promise<{ intake_result: RepoIntakeResult }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/intake-repo`, input)
+}
+
+export async function addContextFact(
+  id: string,
+  input: { category: string; statement: string; source_refs?: string[]; linked_ac_ids?: string[] },
+): Promise<Record<string, unknown>> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/facts`, input)
+}
+
+export async function reviseContextFact(
+  id: string,
+  factId: string,
+  input: { new_statement: string; reason: string; linked_ac_ids?: string[] },
+): Promise<Record<string, unknown>> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/facts/${encodeURIComponent(factId)}/revise`,
+    input,
+  )
+}
+
+export async function addContextAssumption(
+  id: string,
+  input: { statement: string; verification_plan?: string; linked_ac_ids?: string[] },
+): Promise<Record<string, unknown>> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/assumptions`, input)
+}
+
+export async function resolveContextAssumption(
+  id: string,
+  assumptionId: string,
+  input: { action: 'promote' | 'refute'; note?: string },
+): Promise<Record<string, unknown>> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/assumptions/${encodeURIComponent(assumptionId)}/resolve`,
+    input,
+  )
+}
+
+export async function addContextQuestion(
+  id: string,
+  input: { question: string; owner?: string; severity?: 'normal' | 'high'; linked_ac_ids?: string[] },
+): Promise<Record<string, unknown>> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/questions`, input)
+}
+
+export async function resolveContextQuestion(
+  id: string,
+  questionId: string,
+  input: { resolution: string; promote_to_fact?: boolean; record_confirmed?: boolean },
+): Promise<Record<string, unknown>> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/questions/${encodeURIComponent(questionId)}/resolve`,
+    input,
+  )
+}
+
+export async function addContextConfirmed(
+  id: string,
+  input: { title: string; decision: string; scope_impact?: string; confirmed_by?: string; linked_ac_ids?: string[] },
+): Promise<Record<string, unknown>> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/confirmed`, input)
+}
+
+export async function addContextInterface(
+  id: string,
+  input: {
+    system_name: string
+    interface_ref: string
+    protocol: string
+    access_mode: 'read_only' | 'write_action'
+    data_level: DataLevel
+    approval_policy?: string
+    notes?: string
+  },
+): Promise<Record<string, unknown>> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/interfaces`, input)
+}
+
+export async function addContextPrototype(
+  id: string,
+  input: { title: string; artifact_ref: string; artifact_sha256?: string; notes?: string },
+): Promise<Record<string, unknown>> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/prototypes`, input)
+}
+
+export async function addContextPrototypeFeedback(
+  id: string,
+  prototypeId: string,
+  input: { reviewer: string; summary: string; decision_impact?: string; promote_to_confirmed?: boolean },
+): Promise<Record<string, unknown>> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/prototypes/${encodeURIComponent(prototypeId)}/feedback`,
+    input,
+  )
+}
+
+export async function clearContextImpactAlert(
+  id: string,
+  alertId: string,
+  note: string,
+): Promise<Record<string, unknown>> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/impacts/${encodeURIComponent(alertId)}/clear`,
+    { note },
+  )
+}
+
+export async function getAcContextPreview(
+  id: string,
+  acId: string,
+): Promise<{ context_preview: { context_sha256: string; prompt: string; bundle: Record<string, unknown> } }> {
+  return getJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/context-preview?ac_id=${encodeURIComponent(acId)}`,
+  )
+}
+
+export async function dispatchAcRun(
+  id: string,
+  input: {
+    ac_id: string
+    mode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'
+    fde_role?: string
+    instruction?: string
+    workspace?: string
+    search_query?: string
+    pinned_agent_id?: string
+    external_receipt?: Record<string, unknown>
+  },
+): Promise<{ ac_run: AcWorkerRun }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/dispatch`, input)
+}
+
+export async function reviewAcRun(
+  id: string,
+  runId: string,
+  input: {
+    decision: 'approved' | 'rejected'
+    review_note: string
+    reviewer_actor?: string
+    reviewer_agent_id?: string
+    new_open_questions?: string[]
+  },
+): Promise<{ ac_run: AcWorkerRun; synced_questions: number }> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/${encodeURIComponent(runId)}/review`,
+    input,
+  )
+}
+
+export async function promoteAcRunToEvidence(
+  id: string,
+  runId: string,
+  input?: { evidence_id?: string; kind?: string },
+): Promise<{ ac_run: AcWorkerRun; evidence: Evidence }> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/${encodeURIComponent(runId)}/promote`,
+    input ?? {},
   )
 }

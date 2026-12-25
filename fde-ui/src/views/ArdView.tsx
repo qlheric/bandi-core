@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { createArd, lockArd } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from '../components/ActionConfirmModal'
+import { ContextLedgerPanel } from '../components/ContextLedgerPanel'
 import { EmptyState, errorText, Panel } from '../components/shared'
 import type { EngagementDetail } from '../types'
 
@@ -11,7 +12,15 @@ interface AcDraftRow {
   owner: string
 }
 
-export function ArdView({ detail, onChanged }: { detail: EngagementDetail; onChanged?: () => void }) {
+export function ArdView({
+  detail,
+  onChanged,
+  onDispatchAc,
+}: {
+  detail: EngagementDetail
+  onChanged?: () => void
+  onDispatchAc?: (acId: string) => void
+}) {
   const [lockBusy, setLockBusy] = useState(false)
   const [lockErr, setLockErr] = useState('')
   const [showCreate, setShowCreate] = useState(false)
@@ -34,6 +43,22 @@ export function ArdView({ detail, onChanged }: { detail: EngagementDetail; onCha
   const { confirmAction, modalProps } = useConfirmDialog()
 
   const ard = detail.ard
+  const preLockWarnings = detail.context_ledger?.pre_lock_warnings ?? []
+  const impactedSet = new Set(detail.context_ledger?.impacted_ac_ids ?? [])
+
+  const applyIntakeAcDrafts = (drafts: Array<{ ac_id: string; statement: string; verification: string }>) => {
+    if (!drafts.length) return
+    setAcRows(
+      drafts.slice(0, 12).map((d) => ({
+        ac_id: d.ac_id,
+        statement: d.statement,
+        verification: d.verification,
+        owner: detail.intake?.client_dri || 'client_dri',
+      })),
+    )
+    setShowCreate(true)
+    setCreateMsg(`已将 ${Math.min(drafts.length, 12)} 条仓库摄取候选 AC 载入新建 ARD 草稿，请人工核对后保存。`)
+  }
 
   const onLock = async () => {
     if (!ard || lockBusy || ard.status !== 'draft') return
@@ -173,6 +198,7 @@ export function ArdView({ detail, onChanged }: { detail: EngagementDetail; onCha
     return (
       <div className="ard-grid">
         {createMsg && <p className="admin-ok">{createMsg}</p>}
+        <ContextLedgerPanel detail={detail} onChanged={onChanged} onApplyAcDrafts={applyIntakeAcDrafts} />
         {showCreate ? (
           createForm
         ) : (
@@ -185,7 +211,7 @@ export function ArdView({ detail, onChanged }: { detail: EngagementDetail; onCha
               </button>
             }
           >
-            <EmptyState title="ARD 尚未生成" body="先完成 Discovery，然后点击右上角新建 ARD v1（或使用 scripts/fde.py ard-create）。" />
+            <EmptyState title="ARD 尚未生成" body="可先在上方运行“只读摄取仓库”自动提取上下文与 AC 候选，再点击右上角新建 ARD v1。" />
           </Panel>
         )}
       </div>
@@ -196,7 +222,16 @@ export function ArdView({ detail, onChanged }: { detail: EngagementDetail; onCha
     <div className="ard-grid">
       <ActionConfirmModal {...modalProps} />
       {createMsg && <p className="admin-ok">{createMsg}</p>}
+      {preLockWarnings.length > 0 && (
+        <div className="warning" style={{ gridColumn: '1 / -1' }}>
+          <b>锁版前上下文校验提示（非阻断，建议核对）：</b>
+          {preLockWarnings.join('；')}
+        </div>
+      )}
       {showCreate && createForm}
+      <div style={{ gridColumn: '1 / -1' }}>
+        <ContextLedgerPanel detail={detail} onChanged={onChanged} onApplyAcDrafts={applyIntakeAcDrafts} />
+      </div>
       <Panel
         title={`ARD v${ard.version}`}
         kicker="REQUIREMENT CONTRACT"
@@ -246,13 +281,23 @@ export function ArdView({ detail, onChanged }: { detail: EngagementDetail; onCha
           {detail.acceptance.map((ac) => (
             <article className={`criterion ${ac.covered ? 'is-covered' : ''}`} key={ac.ac_id}>
               <header>
-                <span>{ac.ac_id}</span>
+                <span>
+                  {ac.ac_id}
+                  {impactedSet.has(ac.ac_id) ? ' · 待回查' : ''}
+                </span>
                 <span className={ac.covered ? 'ok' : 'gap'}>{ac.covered ? 'COVERED' : 'GAP'}</span>
               </header>
               <b>{ac.statement}</b>
               <p>{ac.verification}</p>
-              <footer>
-                {ac.evidence_ids.length ? ac.evidence_ids.map((id) => <code key={id}>{id}</code>) : 'NO EVIDENCE'}
+              <footer style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+                <span>
+                  {ac.evidence_ids.length ? ac.evidence_ids.map((id) => <code key={id}>{id}</code>) : 'NO EVIDENCE'}
+                </span>
+                {onDispatchAc && (
+                  <button className="admin-btn" type="button" onClick={() => onDispatchAc(ac.ac_id)}>
+                    派发 AI 员工 →
+                  </button>
+                )}
               </footer>
             </article>
           ))}

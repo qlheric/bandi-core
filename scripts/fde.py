@@ -25,11 +25,14 @@ from fde_cli import common as cli_common  # noqa: E402
 from fde_cli import core_cmds  # noqa: E402
 from fde_cli import delivery_cmds  # noqa: E402
 from fde_cli import ops_cmds  # noqa: E402
+from fde_cli import v20_cmds  # noqa: E402
 
+from v2.fde import ac_worker as fde_ac_worker  # noqa: E402
 from v2.fde import agent_routing as fde_agent_routing  # noqa: E402
 from v2.fde import airgap_ops as fde_airgap  # noqa: E402
 from v2.fde import capability_packs as fde_cap_packs  # noqa: E402
 from v2.fde import change_quota_realism as fde_quota_realism  # noqa: E402
+from v2.fde import context_ledger as fde_ctx_ledger  # noqa: E402
 from v2.fde import data_lifecycle as fde_lifecycle_ops  # noqa: E402
 from v2.fde import data_opportunity as fde_data_opp  # noqa: E402
 from v2.fde import dispatch_bridge as fde_dispatch  # noqa: E402
@@ -41,6 +44,7 @@ from v2.fde import local_executor as fde_local_exec  # noqa: E402
 from v2.fde import operate_patrol as fde_patrol  # noqa: E402
 from v2.fde import pg_readonly_intake as fde_pg_intake  # noqa: E402
 from v2.fde import poc_shadow as fde_poc_shadow  # noqa: E402
+from v2.fde import repo_intake as fde_repo_intake  # noqa: E402
 from v2.fde import shadow_dogfood as fde_dogfood  # noqa: E402
 from v2.fde import sla_triage_accelerator as fde_sla_triage  # noqa: E402
 from v2.fde import solution_manifest as fde_manifest  # noqa: E402
@@ -74,6 +78,9 @@ _DOMAIN_ERRORS: tuple[type[BaseException], ...] = (
     fde_report.HandoverReportError,
     fde_sla_triage.SlaTriageError,
     fde_dogfood.DogfoodError,
+    fde_ctx_ledger.ContextLedgerError,
+    fde_repo_intake.RepoIntakeError,
+    fde_ac_worker.AcWorkerError,
     KeyError,
     OSError,
     ValueError,
@@ -106,6 +113,7 @@ def _build_parser() -> argparse.ArgumentParser:
     core_cmds.register_parsers(sub, common)
     delivery_cmds.register_parsers(sub, common)
     ops_cmds.register_parsers(sub, common)
+    v20_cmds.register_parsers(sub, common)
     return parser
 
 
@@ -115,7 +123,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     data_dir = Path(args.data_dir)
     as_json = bool(args.json)
     try:
-        for module in (core_cmds, delivery_cmds, ops_cmds):
+        for module in (core_cmds, delivery_cmds, ops_cmds, v20_cmds):
             rc = module.dispatch(args, data_dir, as_json)
             if rc is not None:
                 return rc

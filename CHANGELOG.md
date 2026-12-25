@@ -3,6 +3,14 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v2.0.0] - 2026-12-25
+
+### Context-Engineered Repo Intake, Constrained AC AI Worker Loop & Stage-Focused Workbench
+- **Structured 4-layer business context ledger & impact back-check (`v2/fde/context_ledger.py`)**: Independent `context-ledger.json` sidecar (zero-invasive to `engagement.json`, strictly excluded from `fde-portal`) tracking `raw_sources`, three-state knowledge (`business_facts` / `assumptions` / `open_questions`), `confirmed_records`, existing `system_interfaces` (fail-closed `approval_policy_required` for `write_action`), rapid interactive `prototypes` + client feedback promotion, and automatic AC `impact_alerts` when facts are revised or questions resolved.
+- **Strictly read-only jailed repository intake (`v2/fde/repo_intake.py`, `fde intake-repo`)**: Reuses `local_readonly_tools` secret/directory blocklists and symlink-escape prevention to scan target local repos (`README`, `PRD`, `docs/specs/**`, `openspec/specs/**`, `evals/*.json`, JUnit XML, `zhclean` / `zh-agent-bench` receipts, OpenAPI/MCP contracts) into SHA-256 preview drafts or deduplicated `context-ledger.json` entries (human-in-the-loop only; never mutates target repo or auto-locks ARD).
+- **Context-constrained AC AI worker loop (`v2/fde/ac_worker.py`, mounted directly on zero-legacy `v2/fde/http_app.py`)**: Assembles deterministic `context_sha256` task bundles per AC, routes via `dispatch_bridge` (`deterministic_workspace_check` / `local_readonly_loop` / L1-only `external_cli_receipt`, fail-closed on Draft and L2/L3 cloud dispatch), enforces dual SoD (`self_review_forbidden` + `same_family_review_forbidden`) with hash-chained `events.jsonl` signoffs, verifies `execution_sha256` against tampering, and promotes only approved runs to AC-bound internal `Evidence`.
+- **Stage-focused `fde-ui` & 3-way schema sync**: Added `ContextLedgerPanel.tsx` (in `03 需求` with Repo Intake, pre-lock soft warnings & per-AC dispatch trigger), `AcWorkerPanel.tsx` (in `04 证据`), stage-focused progressive disclosure in `OverviewView.tsx` (`02 作战台`), `scripts/fde_cli/v20_cmds.py`, and 3-way schema/Portal-isolation guards in `scripts/check_fde_schema_sync.py`.
+
 ## [v1.11.0] - 2026-12-25
 
 ### Architecture Slimming & Standalone FDE Runtime (`D-041`)

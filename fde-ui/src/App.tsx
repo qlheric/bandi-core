@@ -64,6 +64,7 @@ function App() {
   const [authNotice, setAuthNotice] = useState('')
   const [authRequired, setAuthRequired] = useState(false)
   const [hasToken, setHasToken] = useState(() => hasStoredConsoleToken())
+  const [dispatchAcId, setDispatchAcId] = useState('')
   const loadedIdRef = useRef('')
   const tokenResolverRef = useRef<((value: string | null) => void) | null>(null)
   const lastPromptSubmittedRef = useRef(false)
@@ -426,8 +427,19 @@ function App() {
                   onChanged={reload}
                 />
               )}
-              {view === 'ard' && <ArdView detail={detail} onChanged={reload} />}
-              {view === 'evidence' && <EvidenceView detail={detail} onChanged={reload} />}
+              {view === 'ard' && (
+                <ArdView
+                  detail={detail}
+                  onChanged={reload}
+                  onDispatchAc={(acId) => {
+                    setDispatchAcId(acId)
+                    go(current.engagement_id, 'evidence')
+                  }}
+                />
+              )}
+              {view === 'evidence' && (
+                <EvidenceView detail={detail} initialAcId={dispatchAcId} onChanged={reload} />
+              )}
               {view === 'admin' && (
                 <AdminView
                   key={current.engagement_id}

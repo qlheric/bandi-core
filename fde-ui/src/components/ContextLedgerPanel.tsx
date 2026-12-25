@@ -1,0 +1,614 @@
+import { useState } from 'react'
+import {
+  addContextAssumption,
+  addContextConfirmed,
+  addContextFact,
+  addContextInterface,
+  addContextPrototype,
+  addContextPrototypeFeedback,
+  addContextQuestion,
+  clearContextImpactAlert,
+  intakeRepo,
+  resolveContextAssumption,
+  resolveContextQuestion,
+  reviseContextFact,
+} from '../api'
+import { ActionConfirmModal, useConfirmDialog } from './ActionConfirmModal'
+import { errorText, Panel } from './shared'
+import type { DataLevel, EngagementDetail, RepoIntakeResult } from '../types'
+
+type SubTab = 'facts' | 'triage' | 'interfaces' | 'prototypes'
+
+export function ContextLedgerPanel({
+  detail,
+  onChanged,
+  onApplyAcDrafts,
+}: {
+  detail: EngagementDetail
+  onChanged?: () => void
+  onApplyAcDrafts?: (drafts: Array<{ ac_id: string; statement: string; verification: string }>) => void
+}) {
+  const eid = detail.engagement.engagement_id
+  const ctx = detail.context_ledger
+  const [tab, setTab] = useState<SubTab>('facts')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const [msg, setMsg] = useState('')
+  const { promptAction, modalProps } = useConfirmDialog()
+
+  // Repo Intake
+  const [showIntake, setShowIntake] = useState(false)
+  const [repoPath, setRepoPath] = useState('')
+  const [intakeRes, setIntakeRes] = useState<RepoIntakeResult | null>(null)
+
+  // Add Fact
+  const [factCat, setFactCat] = useState('business_rule')
+  const [factStmt, setFactStmt] = useState('')
+  const [factSrc, setFactSrc] = useState('')
+  const [factAcs, setFactAcs] = useState('')
+
+  // Add Assumption / Question
+  const [asmStmt, setAsmStmt] = useState('')
+  const [asmPlan, setAsmPlan] = useState('')
+  const [qText, setQText] = useState('')
+  const [qOwner, setQOwner] = useState('client_dri')
+  const [qSev, setQSev] = useState<'normal' | 'high'>('normal')
+  const [qAcs, setQAcs] = useState('')
+
+  // Confirmed / Interface
+  const [cnfTitle, setCnfTitle] = useState('')
+  const [cnfDecision, setCnfDecision] = useState('')
+  const [ifcSys, setIfcSys] = useState('')
+  const [ifcRef, setIfcRef] = useState('')
+  const [ifcProto, setIfcProto] = useState('rest')
+  const [ifcMode, setIfcMode] = useState<'read_only' | 'write_action'>('read_only')
+  const [ifcLevel, setIfcLevel] = useState<DataLevel>(detail.engagement.data_level)
+  const [ifcPolicy, setIfcPolicy] = useState('')
+
+  // Prototype
+  const [protoTitle, setProtoTitle] = useState('')
+  const [protoRef, setProtoRef] = useState('')
+  const [protoSha, setProtoSha] = useState('')
+
+  const splitIds = (raw: string) =>
+    raw
+      .split(/[,\s]+/)
+      .map((x) => x.trim())
+      .filter(Boolean)
+
+  const runAction = async (fn: () => Promise<void>) => {
+    if (busy) return
+    setBusy(true)
+    setErr('')
+    setMsg('')
+    try {
+      await fn()
+    } catch (cause: unknown) {
+      setErr(errorText(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onRunIntake = (apply: boolean) => {
+    if (!repoPath.trim()) {
+      setErr('请输入目标本地只读仓库路径')
+      return
+    }
+    void runAction(async () => {
+      const res = await intakeRepo(eid, { repo_path: repoPath.trim(), apply })
+      setIntakeRes(res.intake_result)
+      setMsg(
+        apply
+          ? `只读摄取已落盘至上下文台账：新增资料 ${res.intake_result.applied_summary.raw_sources_added}、推测 ${res.intake_result.applied_summary.assumptions_added}、待确认问题 ${res.intake_result.applied_summary.open_questions_added}、接口 ${res.intake_result.applied_summary.system_interfaces_added}`
+          : `只读预览完成（扫描 ${res.intake_result.scanned_files_count} 文件，自动屏蔽敏感文件/目录 ${res.intake_result.skipped_sensitive_count} 项，零落盘）`,
+      )
+      if (apply) onChanged?.()
+    })
+  }
+
+  const onReviseFact = async (factId: string, currentStmt: string) => {
+    const newStmt = await promptAction({
+      kicker: 'FACT REVISION & AC IMPACT BACK-CHECK',
+      title: `订正业务事实 ${factId}`,
+      description: `当前内容：${currentStmt}\n输入订正后的新业务事实，系统将保留旧版并自动触发关联 AC 回查提醒。`,
+      inputPlaceholder: '输入订正后的事实描述…',
+      confirmLabel: '保存订正并回查 AC',
+    })
+    if (!newStmt) return
+    await runAction(async () => {
+      const res = await reviseContextFact(eid, factId, {
+        new_statement: newStmt,
+        reason: '客户口径订正',
+      })
+      const alert = res.impact_alert as { impacted_ac_ids?: string[] } | null
+      setMsg(
+        alert?.impacted_ac_ids?.length
+          ? `事实已订正，已自动触发 AC 影响回查提醒：${alert.impacted_ac_ids.join(', ')}`
+          : '事实已订正（旧版本已标记 superseded）',
+      )
+      onChanged?.()
+    })
+  }
+
+  const onResolveQuestion = async (questionId: string, qTitle: string) => {
+    const resolution = await promptAction({
+      kicker: 'RESOLVE OPEN QUESTION',
+      title: `确认关闭问题 ${questionId}`,
+      description: `${qTitle}\n输入客户确认结论，将自动转正为有效业务事实并记录确认结论。`,
+      inputPlaceholder: '例如：该字段指业务发生时点快照，非实时状态',
+      confirmLabel: '确认并转正为业务事实',
+    })
+    if (!resolution) return
+    await runAction(async () => {
+      await resolveContextQuestion(eid, questionId, {
+        resolution,
+        promote_to_fact: true,
+        record_confirmed: true,
+      })
+      setMsg(`问题 ${questionId} 已确认闭环并转正为业务事实`)
+      onChanged?.()
+    })
+  }
+
+  const onAddProtoFeedback = async (protoId: string, title: string) => {
+    const summary = await promptAction({
+      kicker: 'PROTOTYPE CLIENT FEEDBACK',
+      title: `登记原型试用反馈 · ${title}`,
+      description: '输入客户真实操作交互原型后的反馈，将同步沉淀为“确认记录”供修订 ARD。',
+      inputPlaceholder: '例如：审批流需先走风控复核再入账',
+      confirmLabel: '记录反馈并转确认记录',
+    })
+    if (!summary) return
+    await runAction(async () => {
+      await addContextPrototypeFeedback(eid, protoId, {
+        reviewer: detail.intake?.client_dri || 'client_dri',
+        summary,
+        decision_impact: '原型实测反推 ARD 修订',
+        promote_to_confirmed: true,
+      })
+      setMsg(`原型 ${protoId} 试用反馈已记入并沉淀为确认记录`)
+      onChanged?.()
+    })
+  }
+
+  const openAlerts = (ctx?.impact_alerts ?? []).filter((a) => a.status === 'open')
+  const activeFacts = (ctx?.business_facts ?? []).filter((f) => f.status === 'active')
+  const openAssumptions = (ctx?.assumptions ?? []).filter((a) => a.status === 'open')
+  const openQuestions = (ctx?.open_questions ?? []).filter((q) => q.status === 'open')
+
+  return (
+    <Panel
+      title="BUSINESS CONTEXT LEDGER & REPO INTAKE"
+      kicker="v2.0 · 4-LAYER CONTEXT · 3-STATE KNOWLEDGE"
+      action={
+        <button className="admin-btn admin-btn--primary" type="button" onClick={() => setShowIntake((v) => !v)}>
+          {showIntake ? '收起仓库摄取' : '只读摄取仓库'}
+        </button>
+      }
+    >
+      <ActionConfirmModal {...modalProps} />
+      {err && <p className="admin-error">{err}</p>}
+      {msg && <p className="admin-ok">{msg}</p>}
+      {ctx?.status === 'corrupt' && (
+        <p className="admin-error">context-ledger.json 损坏（fail-closed）：{ctx.error}</p>
+      )}
+
+      <div className="gate-strip" style={{ marginBottom: '0.65rem' }}>
+        <div><span>原始资料</span><b>{ctx?.raw_sources_count ?? 0}</b></div>
+        <div><span>现有事实</span><b>{ctx?.active_facts_count ?? 0}</b></div>
+        <div><span>暂时推测</span><b>{ctx?.open_assumptions_count ?? 0}</b></div>
+        <div><span>待确认问题</span><b>{ctx?.open_questions_count ?? 0}</b></div>
+        <div><span>系统接口</span><b>{ctx?.system_interfaces_count ?? 0}</b></div>
+        <div><span>交互原型</span><b>{ctx?.prototypes_count ?? 0}</b></div>
+      </div>
+
+      {openAlerts.length > 0 && (
+        <div className="warning" style={{ marginBottom: '0.65rem' }}>
+          <b>业务口径订正影响回查（{openAlerts.length} 条未清理）</b>
+          {openAlerts.map((alert) => (
+            <div key={alert.alert_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', marginTop: '0.35rem' }}>
+              <span>{alert.summary}（影响 AC：{alert.impacted_ac_ids.join(', ')}）</span>
+              <button
+                className="admin-btn"
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void runAction(async () => {
+                    await clearContextImpactAlert(eid, alert.alert_id, '已核对受影响 AC')
+                    setMsg(`已清理回查提醒 ${alert.alert_id}`)
+                    onChanged?.()
+                  })
+                }
+              >
+                标记已复核
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {showIntake && (
+        <div className="admin-form" style={{ padding: '0.65rem', border: '1px solid var(--line)', borderRadius: '6px', marginBottom: '0.75rem' }}>
+          <p className="note">
+            严格只读扫描目标本地代码库（自动屏蔽 <code>.env</code> / 密钥 / <code>.git</code> / 越界符号链接），绝不改目标仓、绝不自动锁 ARD。
+          </p>
+          <label className="admin-field">
+            <span>目标本地只读仓库路径 *</span>
+            <input
+              value={repoPath}
+              onChange={(e) => setRepoPath(e.target.value)}
+              placeholder="例如 G:\workagent1\quant-lens"
+            />
+          </label>
+          <div className="admin-row__actions">
+            <button className="admin-btn" type="button" disabled={busy} onClick={() => onRunIntake(false)}>
+              {busy ? '扫描中…' : '仅预览（零落盘）'}
+            </button>
+            <button className="admin-btn admin-btn--primary" type="button" disabled={busy} onClick={() => onRunIntake(true)}>
+              {busy ? '摄取中…' : '摄取进上下文台账'}
+            </button>
+          </div>
+          {intakeRes && (
+            <div style={{ marginTop: '0.5rem' }}>
+              <ul className="packet-list">
+                <li><span>仓库 / 扫描文件</span><b>{intakeRes.repo_name} · {intakeRes.scanned_files_count} 文件</b></li>
+                <li><span>安全屏蔽</span><b>敏感 {intakeRes.skipped_sensitive_count} · 逃逸符号链接 {intakeRes.skipped_symlink_count}</b></li>
+                <li><span>识别候选</span><b>资料 {intakeRes.raw_sources_draft.length} · AC {intakeRes.ard_ac_drafts.length} · 证据 {intakeRes.evidence_drafts.length} · 外部回执 {intakeRes.external_receipt_candidates.length}</b></li>
+              </ul>
+              {intakeRes.ard_ac_drafts.length > 0 && onApplyAcDrafts && (
+                <button
+                  className="admin-btn"
+                  type="button"
+                  style={{ marginTop: '0.4rem' }}
+                  onClick={() => onApplyAcDrafts(intakeRes.ard_ac_drafts)}
+                >
+                  将 {intakeRes.ard_ac_drafts.length} 条候选 AC 载入新建 ARD 草稿
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="admin-row__actions" style={{ marginBottom: '0.6rem', flexWrap: 'wrap' }}>
+        <button className={`admin-btn ${tab === 'facts' ? 'admin-btn--primary' : ''}`} type="button" onClick={() => setTab('facts')}>
+          现有事实 ({activeFacts.length})
+        </button>
+        <button className={`admin-btn ${tab === 'triage' ? 'admin-btn--primary' : ''}`} type="button" onClick={() => setTab('triage')}>
+          推测 ({openAssumptions.length}) &amp; 待确认 ({openQuestions.length})
+        </button>
+        <button className={`admin-btn ${tab === 'interfaces' ? 'admin-btn--primary' : ''}`} type="button" onClick={() => setTab('interfaces')}>
+          确认记录 ({ctx?.confirmed_records_count ?? 0}) &amp; 接口 ({ctx?.system_interfaces_count ?? 0})
+        </button>
+        <button className={`admin-btn ${tab === 'prototypes' ? 'admin-btn--primary' : ''}`} type="button" onClick={() => setTab('prototypes')}>
+          交互原型 ({ctx?.prototypes_count ?? 0}) &amp; 资料 ({ctx?.raw_sources_count ?? 0})
+        </button>
+      </div>
+
+      {tab === 'facts' && (
+        <div>
+          <form
+            className="admin-form"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void runAction(async () => {
+                await addContextFact(eid, {
+                  category: factCat,
+                  statement: factStmt.trim(),
+                  source_refs: splitIds(factSrc),
+                  linked_ac_ids: splitIds(factAcs),
+                })
+                setFactStmt('')
+                setFactSrc('')
+                setFactAcs('')
+                setMsg('已登记带依据业务事实')
+                onChanged?.()
+              })
+            }}
+          >
+            <div style={{ display: 'grid', gridTemplateColumns: '8rem 1fr', gap: '0.4rem' }}>
+              <select value={factCat} onChange={(e) => setFactCat(e.target.value)} aria-label="事实分类">
+                <option value="business_rule">业务规则</option>
+                <option value="terminology">术语口径</option>
+                <option value="constraint">硬约束</option>
+                <option value="workflow">流程事实</option>
+              </select>
+              <input value={factStmt} onChange={(e) => setFactStmt(e.target.value)} placeholder="登记可核查的现有业务事实 *" required />
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: '0.4rem' }}>
+              <input value={factSrc} onChange={(e) => setFactSrc(e.target.value)} placeholder="原文依据（如 PRD.md）" />
+              <input value={factAcs} onChange={(e) => setFactAcs(e.target.value)} placeholder="关联 AC（如 AC-1, AC-2）" />
+              <button className="admin-btn admin-btn--primary" type="submit" disabled={busy}>+ 登记事实</button>
+            </div>
+          </form>
+          <div className="admin-table" style={{ marginTop: '0.5rem' }}>
+            {activeFacts.map((f) => (
+              <div className="admin-row" key={f.fact_id}>
+                <div className="admin-row__main">
+                  <b>[{f.category}] {f.statement}</b>
+                  <small>{f.fact_id} · r{f.revision} · 依据：{f.source_refs.join(', ') || '—'} · AC：{f.linked_ac_ids.join(', ') || '—'}</small>
+                </div>
+                <button className="admin-btn" type="button" disabled={busy} onClick={() => void onReviseFact(f.fact_id, f.statement)}>
+                  订正并回查
+                </button>
+              </div>
+            ))}
+            {!activeFacts.length && <p className="note">暂无有效业务事实；可手工登记或先运行“只读摄取仓库”。</p>}
+          </div>
+        </div>
+      )}
+
+      {tab === 'triage' && (
+        <div style={{ display: 'grid', gap: '0.75rem' }}>
+          <form
+            className="admin-form"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void runAction(async () => {
+                await addContextQuestion(eid, {
+                  question: qText.trim(),
+                  owner: qOwner.trim() || 'client_dri',
+                  severity: qSev,
+                  linked_ac_ids: splitIds(qAcs),
+                })
+                setQText('')
+                setQAcs('')
+                setMsg('已登记待确认问题')
+                onChanged?.()
+              })
+            }}
+          >
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 6.5rem 7rem', gap: '0.4rem' }}>
+              <input value={qText} onChange={(e) => setQText(e.target.value)} placeholder="登记待确认问题（例：该字段指当前态还是历史快照？）*" required />
+              <select value={qSev} onChange={(e) => setQSev(e.target.value as 'normal' | 'high')} aria-label="问题级别">
+                <option value="normal">普通</option>
+                <option value="high">高优</option>
+              </select>
+              <input value={qOwner} onChange={(e) => setQOwner(e.target.value)} placeholder="责任人" />
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '0.4rem' }}>
+              <input value={qAcs} onChange={(e) => setQAcs(e.target.value)} placeholder="关联 AC（如 AC-1）" />
+              <button className="admin-btn admin-btn--primary" type="submit" disabled={busy}>+ 登记问题</button>
+            </div>
+          </form>
+          <div className="admin-table">
+            {openQuestions.map((q) => (
+              <div className="admin-row" key={q.question_id}>
+                <div className="admin-row__main">
+                  <b>[{q.severity === 'high' ? '高优' : '待确认'}] {q.question}</b>
+                  <small>{q.question_id} · owner={q.owner} · AC：{q.linked_ac_ids.join(', ') || '—'}</small>
+                </div>
+                <button className="admin-btn" type="button" disabled={busy} onClick={() => void onResolveQuestion(q.question_id, q.question)}>
+                  确认转正
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <form
+            className="admin-form"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void runAction(async () => {
+                await addContextAssumption(eid, {
+                  statement: asmStmt.trim(),
+                  verification_plan: asmPlan.trim(),
+                })
+                setAsmStmt('')
+                setAsmPlan('')
+                setMsg('已登记暂时推测')
+                onChanged?.()
+              })
+            }}
+          >
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: '0.4rem' }}>
+              <input value={asmStmt} onChange={(e) => setAsmStmt(e.target.value)} placeholder="登记暂时推测 *" required />
+              <input value={asmPlan} onChange={(e) => setAsmPlan(e.target.value)} placeholder="验证方式" />
+              <button className="admin-btn" type="submit" disabled={busy}>+ 登记推测</button>
+            </div>
+          </form>
+          <div className="admin-table">
+            {openAssumptions.map((a) => (
+              <div className="admin-row" key={a.assumption_id}>
+                <div className="admin-row__main">
+                  <b>[推测] {a.statement}</b>
+                  <small>{a.assumption_id} · 验证：{a.verification_plan || '—'}</small>
+                </div>
+                <div className="admin-row__actions">
+                  <button
+                    className="admin-btn"
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void runAction(async () => {
+                        await resolveContextAssumption(eid, a.assumption_id, { action: 'promote', note: '已核实转正' })
+                        setMsg(`推测 ${a.assumption_id} 已转正为业务事实`)
+                        onChanged?.()
+                      })
+                    }
+                  >
+                    转正
+                  </button>
+                  <button
+                    className="admin-btn"
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void runAction(async () => {
+                        await resolveContextAssumption(eid, a.assumption_id, { action: 'refute', note: '现场核查已证伪' })
+                        setMsg(`推测 ${a.assumption_id} 已标记证伪`)
+                        onChanged?.()
+                      })
+                    }
+                  >
+                    证伪
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === 'interfaces' && (
+        <div style={{ display: 'grid', gap: '0.75rem' }}>
+          <form
+            className="admin-form"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void runAction(async () => {
+                await addContextInterface(eid, {
+                  system_name: ifcSys.trim(),
+                  interface_ref: ifcRef.trim(),
+                  protocol: ifcProto,
+                  access_mode: ifcMode,
+                  data_level: ifcLevel,
+                  approval_policy: ifcPolicy.trim(),
+                })
+                setIfcSys('')
+                setIfcRef('')
+                setIfcPolicy('')
+                setMsg('已登记已有系统接口边界')
+                onChanged?.()
+              })
+            }}
+          >
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 6rem 8rem', gap: '0.4rem' }}>
+              <input value={ifcSys} onChange={(e) => setIfcSys(e.target.value)} placeholder="系统名（如 ERP / MCP）*" required />
+              <input value={ifcRef} onChange={(e) => setIfcRef(e.target.value)} placeholder="接口/契约路径 *" required />
+              <select value={ifcProto} onChange={(e) => setIfcProto(e.target.value)} aria-label="协议">
+                <option value="rest">REST</option>
+                <option value="mcp">MCP</option>
+                <option value="sql_readonly">SQL 只读</option>
+                <option value="file">File</option>
+                <option value="queue">Queue</option>
+              </select>
+              <select value={ifcMode} onChange={(e) => setIfcMode(e.target.value as 'read_only' | 'write_action')} aria-label="读写模式">
+                <option value="read_only">read_only</option>
+                <option value="write_action">write_action</option>
+              </select>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '6rem 1fr auto', gap: '0.4rem' }}>
+              <select value={ifcLevel} onChange={(e) => setIfcLevel(e.target.value as DataLevel)} aria-label="接口密级">
+                <option value="L1">L1</option>
+                <option value="L2">L2</option>
+                <option value="L3">L3</option>
+              </select>
+              <input
+                value={ifcPolicy}
+                onChange={(e) => setIfcPolicy(e.target.value)}
+                placeholder={ifcMode === 'write_action' ? 'write_action 必填审批与回滚策略 *' : '可选审批说明'}
+                required={ifcMode === 'write_action'}
+              />
+              <button className="admin-btn admin-btn--primary" type="submit" disabled={busy}>+ 登记接口</button>
+            </div>
+          </form>
+          <div className="admin-table">
+            {(ctx?.system_interfaces ?? []).map((ifc) => (
+              <div className="admin-row" key={ifc.interface_id}>
+                <div className="admin-row__main">
+                  <b>[{ifc.access_mode} / {ifc.protocol} / {ifc.data_level}] {ifc.system_name} · {ifc.interface_ref}</b>
+                  <small>{ifc.approval_policy ? `审批门禁：${ifc.approval_policy}` : ifc.notes || '只读查询边界'}</small>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <form
+            className="admin-form"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void runAction(async () => {
+                await addContextConfirmed(eid, {
+                  title: cnfTitle.trim(),
+                  decision: cnfDecision.trim(),
+                  confirmed_by: detail.intake?.client_dri || 'client_dri',
+                })
+                setCnfTitle('')
+                setCnfDecision('')
+                setMsg('已写入确认记录')
+                onChanged?.()
+              })
+            }}
+          >
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: '0.4rem' }}>
+              <input value={cnfTitle} onChange={(e) => setCnfTitle(e.target.value)} placeholder="确认记录标题 *" required />
+              <input value={cnfDecision} onChange={(e) => setCnfDecision(e.target.value)} placeholder="各方确认结论 *" required />
+              <button className="admin-btn" type="submit" disabled={busy}>+ 确认记录</button>
+            </div>
+          </form>
+          <div className="admin-table">
+            {(ctx?.confirmed_records ?? []).map((c) => (
+              <div className="admin-row" key={c.record_id}>
+                <div className="admin-row__main">
+                  <b>{c.title}</b>
+                  <small>{c.decision} · 确认人：{c.confirmed_by}</small>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === 'prototypes' && (
+        <div style={{ display: 'grid', gap: '0.75rem' }}>
+          <form
+            className="admin-form"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void runAction(async () => {
+                await addContextPrototype(eid, {
+                  title: protoTitle.trim(),
+                  artifact_ref: protoRef.trim(),
+                  artifact_sha256: protoSha.trim() || undefined,
+                })
+                setProtoTitle('')
+                setProtoRef('')
+                setProtoSha('')
+                setMsg('已登记交互原型验证件')
+                onChanged?.()
+              })
+            }}
+          >
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr auto', gap: '0.4rem' }}>
+              <input value={protoTitle} onChange={(e) => setProtoTitle(e.target.value)} placeholder="原型名称 *" required />
+              <input value={protoRef} onChange={(e) => setProtoRef(e.target.value)} placeholder="离线 HTML/快照路径 *" required />
+              <input value={protoSha} onChange={(e) => setProtoSha(e.target.value)} placeholder="可选 64 位 SHA-256" />
+              <button className="admin-btn admin-btn--primary" type="submit" disabled={busy}>+ 登记原型</button>
+            </div>
+          </form>
+          <div className="admin-table">
+            {(ctx?.prototypes ?? []).map((p) => (
+              <div className="admin-row" key={p.prototype_id}>
+                <div className="admin-row__main">
+                  <b>{p.title} ({p.status})</b>
+                  <small>
+                    {p.artifact_ref}
+                    {p.artifact_sha256 ? ` · sha=${p.artifact_sha256.slice(0, 12)}` : ''}
+                    {p.feedback_notes.length ? ` · 反馈 ${p.feedback_notes.length} 条` : ''}
+                    {p.promoted_record_id ? ` · 已沉淀 ${p.promoted_record_id}` : ''}
+                  </small>
+                </div>
+                <button className="admin-btn" type="button" disabled={busy} onClick={() => void onAddProtoFeedback(p.prototype_id, p.title)}>
+                  + 客户反馈
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <div className="admin-table">
+            {(ctx?.raw_sources ?? []).slice(0, 12).map((s) => (
+              <div className="admin-row" key={s.source_id}>
+                <div className="admin-row__main">
+                  <b>[{s.kind}] {s.title}</b>
+                  <small>{s.ref}{s.sha256 ? ` · sha=${s.sha256.slice(0, 12)}` : ''}</small>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </Panel>
+  )
+}

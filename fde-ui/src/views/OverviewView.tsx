@@ -115,6 +115,19 @@ export function OverviewView({
   const [reportBusy, setReportBusy] = useState(false)
   const [reportErr, setReportErr] = useState('')
   const [reportMsg, setReportMsg] = useState('')
+  // v2.0.0 阶段聚焦模式（默认按当前阶段展开必做面板，其余折叠，一键切换展开全部）
+  const [focusMode, setFocusMode] = useState(true)
+  const phaseKey = detail.lifecycle?.internal_phase?.key ?? (isDraft ? 'phase0' : 'phase1')
+  const isPhaseFocus = (panel: 'acceptance' | 'evidence' | 'gates' | 'handover' | 'intake' | 'manifest') => {
+    if (!focusMode) return true
+    if (phaseKey === 'phase0') return panel === 'intake' || panel === 'acceptance'
+    if (phaseKey === 'phase1') return panel === 'acceptance' || panel === 'gates' || panel === 'intake'
+    if (phaseKey === 'phase2') return panel === 'acceptance' || panel === 'evidence' || panel === 'gates'
+    if (phaseKey === 'phase3') return panel === 'gates' || panel === 'handover' || panel === 'manifest'
+    return panel === 'gates' || panel === 'handover' || panel === 'manifest'
+  }
+  const ctxSummary = detail.context_ledger
+  const acRunSummary = detail.ac_runs_summary
 
   const onDownloadHtmlReport = () => {
     if (reportBusy) return
@@ -247,6 +260,17 @@ export function OverviewView({
             <button type="button" onClick={onDownloadHtmlReport} disabled={reportBusy}>
               {reportBusy ? '生成报告中…' : '导出离线 HTML 报告'}
             </button>
+            <button type="button" onClick={() => setFocusMode((v) => !v)}>
+              {focusMode ? `阶段聚焦（${phaseKey.toUpperCase()}）· 点此展开全部` : '已展开全部 · 切回阶段聚焦'}
+            </button>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.6rem', marginTop: '0.45rem', fontSize: '0.78rem', opacity: 0.9 }}>
+            <span>
+              上下文台账：事实 <b>{ctxSummary?.active_facts_count ?? 0}</b> · 待确认 <b>{ctxSummary?.open_questions_count ?? 0}</b> · 回查提醒 <b>{ctxSummary?.open_impact_alerts_count ?? 0}</b>
+            </span>
+            <span>
+              AC AI 执行：总 <b>{acRunSummary?.total_count ?? 0}</b> · 待复核 <b>{acRunSummary?.pending_review_count ?? 0}</b> · 已晋升 <b>{acRunSummary?.promoted_count ?? 0}</b>
+            </span>
           </div>
           {reportErr && <p className="admin-error" style={{ marginTop: '0.4rem' }}>{reportErr}</p>}
           {reportMsg && <p className="admin-ok" style={{ marginTop: '0.4rem' }}>{reportMsg}</p>}
@@ -258,6 +282,7 @@ export function OverviewView({
       </section>
 
       <div className="overview__grid">
+        {isPhaseFocus('acceptance') && (
         <Panel title="ACCEPTANCE READINESS" kicker="CONTRACT / AC">
           <div className="ac-list">
             {detail.acceptance.map((ac) => (
@@ -277,7 +302,9 @@ export function OverviewView({
             )}
           </div>
         </Panel>
+        )}
 
+        {isPhaseFocus('evidence') && (
         <Panel title="EVIDENCE BUS" kicker="CHAIN OF CUSTODY">
           <div className="stat-line">
             <span>VALID</span>
@@ -302,7 +329,9 @@ export function OverviewView({
             {!detail.evidence.length && <p className="note">还没有证据。先跑门禁/eval，再把引用挂到 AC。</p>}
           </div>
         </Panel>
+        )}
 
+        {isPhaseFocus('gates') && (
         <Panel title="GATE / SHADOW" kicker="PROOF, NOT DEMO">
           <div className="gate-strip">
             <div><span>ARD</span><b>{detail.ard?.status === 'locked' ? 'LOCKED' : 'DRAFT'}</b></div>
@@ -347,7 +376,9 @@ export function OverviewView({
             <p className="warning">变更后有 {invalid.length} 条旧证据失效；必须重新验证，不能直接上线。</p>
           )}
         </Panel>
+        )}
 
+        {isPhaseFocus('handover') && (
         <Panel title="HANDOVER" kicker="CUSTOMER CAN RUN IT" action={
             <button className="admin-btn" type="button" onClick={onExportBundle} disabled={bundleBusy}>
               {bundleBusy ? '导出中…' : '导出交接包'}
@@ -384,7 +415,9 @@ export function OverviewView({
             </li>
           </ul>
         </Panel>
+        )}
 
+        {isPhaseFocus('intake') && (
         <Panel
           title="INTAKE GATE"
           kicker="D-003 DRAFT → ACTIVE"
@@ -424,7 +457,9 @@ export function OverviewView({
             </ul>
           )}
         </Panel>
+        )}
 
+        {isPhaseFocus('manifest') && (
         <Panel
           title="SOLUTION MANIFEST"
           kicker="D-014 / D-015 / D-038"
@@ -537,11 +572,12 @@ export function OverviewView({
             </form>
           )}
         </Panel>
+        )}
       </div>
 
-      <details open style={{ marginTop: '1rem' }}>
+      <details open={!focusMode} style={{ marginTop: '1rem' }}>
         <summary style={{ cursor: 'pointer', fontSize: '0.85rem', fontWeight: 600, opacity: 0.85, marginBottom: '0.75rem' }}>
-          进阶治理面板（POC Contract · Shadow/Rollout · Data Opportunity · Scorecard &amp; Operate · 点击折叠）
+          进阶治理面板（POC Contract · Shadow/Rollout · Data Opportunity · Scorecard &amp; Operate · 供应商治理 · 点击展开/折叠）
         </summary>
         <div className="overview__grid">
           <PocShadowPanels detail={detail} onChanged={onChanged} />

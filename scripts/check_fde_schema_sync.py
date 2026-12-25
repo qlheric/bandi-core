@@ -119,7 +119,13 @@ def check_schema_sync(repo_root: Path) -> dict[str, Any]:
             "scope": "portal_EngagementView",
             "detail": f"fde-portal EngagementView 缺失关键字段：{', '.join(miss_portal)}",
         })
-    portal_forbidden = {"vendor_governance", "external_receipts_summary", "trusted_benchmarks"}
+    portal_forbidden = {
+        "vendor_governance",
+        "external_receipts_summary",
+        "trusted_benchmarks",
+        "context_ledger",
+        "ac_runs_summary",
+    }
     leaked_portal = sorted(portal_forbidden & portal_view_fields)
     if leaked_portal:
         findings.append({
@@ -127,11 +133,13 @@ def check_schema_sync(repo_root: Path) -> dict[str, Any]:
             "detail": f"fde-portal EngagementView 违规包含内部供应商治理字段：{', '.join(leaked_portal)}",
         })
 
-    # 3.5) v1.8.0 可选子域三方一致性守卫（绝不进 required，但在 Schema properties / fde-ui / 后端必须三方对齐）
+    # 3.5) v1.8.0 / v2.0.0 可选子域三方一致性守卫（绝不进 required，但在 Schema properties / fde-ui / 后端必须三方对齐）
     optional_subdomains = {
         "operating_profile": "OperatingProfile",
         "external_receipts_summary": "ExternalReceiptsSummary",
         "vendor_governance": "VendorGovernanceSummary",
+        "context_ledger": "ContextLedgerSummary",
+        "ac_runs_summary": "AcRunsSummary",
     }
     leaked_into_required = sorted(set(optional_subdomains.keys()) & schema_required)
     if leaked_into_required:

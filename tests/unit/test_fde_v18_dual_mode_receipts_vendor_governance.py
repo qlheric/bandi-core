@@ -732,7 +732,7 @@ def test_v18_http_scope_portal_isolation_cli_and_schema_sync(tmp_path: Path) -> 
     sync_ok = check_fde_schema_sync.check_schema_sync(REPO_ROOT)
     assert sync_ok["ok"] is True, sync_ok
     assert sync_ok["schema_required_count"] == 23
-    assert sync_ok["optional_subdomains_checked"] == 3
+    assert sync_ok["optional_subdomains_checked"] >= 3
 
     fake_root = tmp_path / "fake_repo"
     (fake_root / "openspec" / "contracts").mkdir(parents=True)

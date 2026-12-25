@@ -110,6 +110,17 @@ FDE_WRITE_HTTP_STATUS: dict[str, int] = {
     "ard_not_locked": 409,
     "sanitization_required": 400,
     "l3_prerequisite_unmet": 409,
+    "approval_policy_required": 400,
+    "already_resolved": 409,
+    "already_cleared": 409,
+    "ard_missing": 409,
+    "ac_not_found": 404,
+    "not_completed": 409,
+    "already_promoted": 409,
+    "review_required": 409,
+    "local_executor_required": 403,
+    "unsafe_workspace": 400,
+    "unsafe_path": 400,
 }
 
 #: TASK-117：Template Catalog 只读错误码 → HTTP 状态。
