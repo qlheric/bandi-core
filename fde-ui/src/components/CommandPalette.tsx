@@ -19,6 +19,7 @@ export function CommandPalette({
   onClose,
   onNavigate,
   onToggleTheme,
+  onOpenAuth,
 }: {
   open: boolean
   items: EngagementSummary[]
@@ -27,6 +28,7 @@ export function CommandPalette({
   onClose: () => void
   onNavigate: (id: string, view: ViewKey) => void
   onToggleTheme: () => void
+  onOpenAuth?: () => void
 }) {
   const [query, setQuery] = useState('')
   const [activeIdx, setActiveIdx] = useState(0)
@@ -56,6 +58,17 @@ export function CommandPalette({
         meta: '双金属视觉切换（纯内存，不落盘）',
         run: onToggleTheme,
       },
+      ...(onOpenAuth
+        ? [
+            {
+              id: 'act-auth',
+              group: '鉴权',
+              title: '输入或切换内部操作令牌',
+              meta: 'X-Console-Token · 打开认证弹窗',
+              run: onOpenAuth,
+            },
+          ]
+        : []),
     ]
     if (selectedId) {
       out.push(

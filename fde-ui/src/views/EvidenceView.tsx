@@ -7,6 +7,7 @@ import {
   runEngagementPatrol,
   upsertPacket,
 } from '../api'
+import { ActionConfirmModal, useConfirmDialog } from '../components/ActionConfirmModal'
 import {
   effectivePacketStatus,
   EmptyState,
@@ -34,6 +35,10 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
 
   // 作废证据状态
   const [invBusy, setInvBusy] = useState('')
+  const { promptAction, modalProps } = useConfirmDialog()
+  const acTotal = detail.acceptance.length
+  const acCovered = detail.acceptance.filter((a) => a.covered).length
+  const acPct = acTotal > 0 ? Math.round((acCovered / acTotal) * 100) : 0
 
   // GoLivePacket 组装状态
   const [showPacketForm, setShowPacketForm] = useState(false)
@@ -147,9 +152,18 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
       .finally(() => setEvBusy(false))
   }
 
-  const onInvalidate = (evidenceId: string) => {
+  const onInvalidate = async (evidenceId: string) => {
     if (invBusy) return
-    const reason = window.prompt(`确认作废证据 ${evidenceId}？（D-039 不删文件，只标失效）\n请输入作废原因：`, 'scope_changed')
+    const reason = await promptAction({
+      kicker: 'D-039 · IMMUTABLE INVALIDATION',
+      title: `确认作废证据 ${evidenceId}`,
+      description: '依据 D-039 审计不可删除铁律，本操作仅标记该证据失效并保留原证据文件，历史账链可完整追溯。',
+      inputLabel: '作废原因',
+      inputPlaceholder: '如 scope_changed / superseded_by_new_run',
+      defaultValue: 'scope_changed',
+      confirmLabel: '确认作废证据',
+      tone: 'danger',
+    })
     if (reason === null) return
     setInvBusy(evidenceId)
     setEvErr('')
@@ -190,20 +204,26 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
 
   return (
     <div className="evidence-grid">
+      <ActionConfirmModal {...modalProps} />
       <Panel
         title="EVIDENCE CHAIN"
-        kicker={`${detail.evidence.length} ARTIFACTS`}
+        kicker={`${detail.evidence.length} ARTIFACTS · AC 覆盖 ${acCovered}/${acTotal} (${acPct}%)`}
         action={
-          <button
-            className="admin-btn admin-btn--primary"
-            type="button"
-            onClick={() => {
-              setEvErr('')
-              setShowAddEv((v) => !v)
-            }}
-          >
-            {showAddEv ? '收起' : '+ 登记内部证据'}
-          </button>
+          <div className="admin-row__actions">
+            <span className={`pill ${acTotal > 0 && acCovered === acTotal ? 'pill--ok' : 'pill--warn'}`}>
+              AC 覆盖 {acCovered}/{acTotal} ({acPct}%)
+            </span>
+            <button
+              className="admin-btn admin-btn--primary"
+              type="button"
+              onClick={() => {
+                setEvErr('')
+                setShowAddEv((v) => !v)
+              }}
+            >
+              {showAddEv ? '收起' : '+ 登记内部证据'}
+            </button>
+          </div>
         }
       >
         {evErr && <p className="admin-error">操作失败：{evErr}</p>}
@@ -259,7 +279,7 @@ export function EvidenceView({ detail, onChanged }: { detail: EngagementDetail; 
                         className="admin-btn"
                         type="button"
                         disabled={invBusy === item.evidence_id}
-                        onClick={() => onInvalidate(item.evidence_id)}
+                        onClick={() => void onInvalidate(item.evidence_id)}
                       >
                         {invBusy === item.evidence_id ? '作废中…' : '作废'}
                       </button>

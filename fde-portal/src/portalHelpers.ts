@@ -143,3 +143,26 @@ export function computeTodos(view: EngagementView, session: SessionView, d: Deri
   if (d.acIds.length && d.covered < d.acIds.length) out.push(`${d.acIds.length - d.covered} 条 AC 尚无有效证据（由 FDE 补充）`)
   return out
 }
+
+/** 从用户粘贴的完整邀请链接、路径查询串或纯令牌中提取 raw token（纯内存，不落盘）。 */
+export function extractInviteToken(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  try {
+    const parsed = new URL(trimmed, window.location.origin)
+    const fromQuery = (parsed.searchParams.get('token') || '').trim()
+    if (fromQuery) return fromQuery
+  } catch {
+    /* 纯令牌或片段查询串 ⇒ 回退正则提取 */
+  }
+  const match = trimmed.match(/(?:^|[?&#])token=([^&#\s]+)/)
+  if (match && match[1]) {
+    try {
+      return decodeURIComponent(match[1]).trim()
+    } catch {
+      /* 非法百分号编码（URIError）⇒ 安全回退为原始令牌片段，交由后端校验 */
+      return match[1].trim()
+    }
+  }
+  return trimmed
+}

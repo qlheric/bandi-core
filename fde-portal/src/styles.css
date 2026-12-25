@@ -544,6 +544,71 @@ a { color: var(--cyan); }
 .splash-card h1 { font-family: var(--display); font-weight: 700; font-style: normal; margin: 12px 0 8px; font-size: 24px; }
 .splash-card.is-bad { border-top-color: var(--red); }
 .splash-card.is-bad h1 { color: var(--red-ink); }
+.splash-actions { margin-top: 18px; display: flex; gap: 10px; flex-wrap: wrap; }
+
+/* ---------------------------------------------------------------- 邀请凭证模态弹窗 (<dialog>) */
+
+dialog.portal-dialog:modal { overscroll-behavior: contain; }
+dialog.portal-dialog::backdrop {
+  background: rgba(14, 20, 28, 0.56);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.portal-dialog {
+  width: min(520px, calc(100vw - 32px));
+  padding: 24px 26px 22px;
+  border: 1px solid var(--line);
+  border-top: 4px solid var(--cyan);
+  border-radius: 8px;
+  background: linear-gradient(180deg, var(--panel) 0%, var(--panel-2) 100%);
+  color: var(--ink);
+  box-shadow: inset 0 1px 0 var(--bevel), 0 24px 60px var(--shadow);
+}
+.portal-dialog-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+.portal-dialog-head .brand-mark { color: var(--cyan); }
+.portal-dialog-title {
+  margin: 8px 0 0;
+  font-family: var(--display);
+  font-weight: 700;
+  font-size: 20px;
+  color: var(--ink);
+}
+.portal-dialog-desc {
+  margin: 12px 0 14px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.portal-dialog-desc code {
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+  background: var(--slot);
+  color: var(--steel);
+  font-size: 12px;
+}
+.portal-dialog-err {
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border-left: 3px solid var(--red);
+  border-radius: 4px;
+  background: var(--red-soft);
+  color: var(--red-ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+.portal-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
 
 /* ---------------------------------------------------------------- 响应式 */
 

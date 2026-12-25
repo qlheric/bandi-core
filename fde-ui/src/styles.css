@@ -175,23 +175,34 @@ code { font-family: var(--mono); }
   font: 600 12.5px/1 var(--body); color: var(--steel);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.topbar__cmd, .topbar__theme {
+.topbar__cmd, .topbar__theme, .topbar__auth {
   display: inline-flex; align-items: center; gap: 8px;
   border: 1px solid var(--line); border-radius: 4px;
   background: linear-gradient(180deg, var(--slot) 0%, var(--panel-2) 100%);
   box-shadow: inset 0 1px 0 var(--bevel);
   color: var(--ink); padding: 6px 10px; cursor: pointer;
   font: 600 12px/1 var(--body); white-space: nowrap;
-  transition: border-color .15s, background .15s;
+  transition: border-color .15s, background .15s, color .15s;
 }
 .topbar__cmd kbd {
   font: 600 10.5px/1 var(--mono); color: var(--muted);
   padding: 2px 5px; border-radius: 3px; border: 1px solid var(--line); background: var(--panel);
 }
-.topbar__cmd:hover, .topbar__theme:hover { border-color: var(--line-hot); color: var(--cyan); }
+.topbar__cmd:hover, .topbar__theme:hover, .topbar__auth:hover { border-color: var(--line-hot); color: var(--cyan); }
+.topbar__auth.is-alert {
+  border-color: var(--cyan);
+  background: linear-gradient(180deg, var(--cyan-dim) 0%, var(--cyan) 100%);
+  color: #f4f8fa;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 2px 6px var(--shadow);
+}
+.topbar__auth.is-alert:hover { color: #ffffff; filter: brightness(1.06); }
 .topbar__clock { font: 600 11.5px/1 var(--mono); color: var(--muted); letter-spacing: .04em; white-space: nowrap; }
 .topbar__status { display: flex; align-items: center; gap: 6px; font: 700 11px/1 var(--mono); color: var(--green); letter-spacing: .08em; white-space: nowrap; }
 .topbar__status i { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+.topbar__status.is-auth { color: var(--amber); }
+.topbar__status.is-auth i { background: var(--amber); }
+.topbar__status.is-fault { color: var(--red); }
+.topbar__status.is-fault i { background: var(--red); }
 
 /* ── 主体与页头 ───────────────────────────────────────── */
 .main { padding: 28px 30px 68px; max-width: 1580px; margin: 0 auto; }
@@ -625,6 +636,82 @@ code { font-family: var(--mono); }
 .admin-tpl__json {
   margin: 10px 0 0; max-height: 320px; overflow: auto; padding: 11px; border: 1px solid var(--line); border-radius: 4px;
   background: var(--slot-deep); color: var(--ink); font: 500 12px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+
+/* ── 原生模态认证弹窗 (<dialog>, Modern Web Guidance) ── */
+dialog.auth-dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog.auth-dialog::backdrop {
+  background: rgba(14, 20, 28, 0.56);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.auth-dialog {
+  width: min(500px, calc(100vw - 32px));
+  padding: 24px 26px 22px;
+  border: 1px solid var(--line);
+  border-top: 4px solid var(--cyan);
+  border-radius: 8px;
+  background: linear-gradient(180deg, var(--panel) 0%, var(--panel-2) 100%);
+  color: var(--ink);
+  box-shadow: inset 0 1px 0 var(--bevel), 0 24px 60px var(--shadow-strong);
+}
+.auth-dialog__head {
+  display: flex; justify-content: space-between; align-items: flex-start; gap: 14px;
+}
+.auth-dialog__kicker {
+  display: block; font: 700 11px/1 var(--mono); letter-spacing: .14em; color: var(--cyan);
+}
+.auth-dialog__title {
+  margin: 8px 0 0; font: 700 20px/1.2 var(--display); color: var(--ink);
+}
+.auth-dialog__close { padding: 6px 10px; font-size: 12px; }
+.auth-dialog__desc {
+  margin: 12px 0 0; font-size: 13.5px; line-height: 1.6; color: var(--muted);
+}
+.auth-dialog__desc code {
+  padding: 1px 6px; border-radius: 3px; border: 1px solid var(--line); background: var(--slot);
+  color: var(--steel); font-size: 12px;
+}
+.auth-dialog__alert {
+  margin: 12px 0 0; padding: 9px 12px; border-left: 3px solid var(--red); border-radius: 4px;
+  background: var(--red-soft); color: var(--red-ink); font: 600 12.5px/1.5 var(--body);
+}
+.auth-dialog__form { margin-top: 16px; display: flex; flex-direction: column; gap: 14px; }
+.auth-dialog__field { display: flex; flex-direction: column; gap: 6px; }
+.auth-dialog__field > span { font: 700 12px/1.2 var(--body); color: var(--steel); }
+.auth-dialog__input-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.auth-dialog__input-row input {
+  width: 100%; border: 1px solid var(--line); border-radius: 4px;
+  background: var(--slot); color: var(--ink);
+  padding: 9px 11px; font: 500 13.5px/1.3 var(--mono); outline: none;
+}
+.auth-dialog__input-row input:focus {
+  border-color: var(--line-hot); box-shadow: 0 0 0 2px var(--cyan-soft);
+}
+.auth-dialog__actions {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding-top: 4px;
+}
+.auth-dialog__actions-right {
+  display: flex; gap: 8px; margin-left: auto;
+}
+.auth-dialog__clear { color: var(--red-ink); border-color: var(--red); }
+.auth-dialog--danger { border-top-color: var(--red); }
+.auth-dialog__field input[type="text"] {
+  width: 100%; border: 1px solid var(--line); border-radius: 4px;
+  background: var(--slot); color: var(--ink);
+  padding: 9px 11px; font: 500 13.5px/1.3 var(--body); outline: none;
+}
+.auth-dialog__field input[type="text"]:focus {
+  border-color: var(--line-hot); box-shadow: 0 0 0 2px var(--cyan-soft);
+}
+.file-drop-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 8px 10px; border: 1px dashed var(--line); border-radius: 4px;
+  background: var(--slot);
 }
 
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }

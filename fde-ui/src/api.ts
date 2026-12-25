@@ -65,10 +65,17 @@ import type {
 /** 与 Console 共用的内部 token 存储键（TASK-083：不新建 key、不打印 token）。 */
 const CONSOLE_TOKEN_KEY = 'bandi.console.token'
 
+export type TokenPromptReason = 'unauthorized' | 'retry_failed'
+type TokenPromptHandler = (reason: TokenPromptReason) => Promise<string | null>
+
+let tokenPromptHandler: TokenPromptHandler | null = null
+let tokenPromptPromise: Promise<string | null> | null = null
+
 function storedConsoleToken(): string {
   try {
     return window.localStorage.getItem(CONSOLE_TOKEN_KEY) || ''
   } catch {
+    /* localStorage 不可用 ⇒ 退回未存令牌状态 */
     return ''
   }
 }
@@ -83,6 +90,40 @@ function storeConsoleToken(value: string): void {
   } catch {
     /* localStorage 不可用 ⇒ 只是这次重试带得上 */
   }
+}
+
+export function hasStoredConsoleToken(): boolean {
+  return Boolean(storedConsoleToken())
+}
+
+export function setConsoleToken(value: string): void {
+  storeConsoleToken(value.trim())
+}
+
+export function clearConsoleToken(): void {
+  storeConsoleToken('')
+}
+
+/** 注册自定义模态认证弹窗处理器（替代浏览器原生 prompt，并按并发请求单例合并）。 */
+export function registerTokenPrompt(handler: TokenPromptHandler | null): void {
+  tokenPromptHandler = handler
+}
+
+export function isAuthError(cause: unknown): boolean {
+  return cause instanceof Error && cause.message === '401 Unauthorized'
+}
+
+async function promptForConsoleToken(reason: TokenPromptReason): Promise<string | null> {
+  if (!tokenPromptHandler) {
+    return null
+  }
+  if (!tokenPromptPromise) {
+    const active = tokenPromptHandler(reason).finally(() => {
+      tokenPromptPromise = null
+    })
+    tokenPromptPromise = active
+  }
+  return tokenPromptPromise
 }
 
 /** TASK-114：安全错误码（后端 `{"error":{"code","message"}}` 形状），供 UI 显示，不带 raw body。 */
@@ -145,7 +186,8 @@ async function requestJson<T>(
   const response = await fetch(path, { method, headers, body: payload })
   if (response.status === 401) {
     if (!retried) {
-      const entered = window.prompt('请输入内部操作 token（与本地控制台共用）')
+      const hadToken = Boolean(token)
+      const entered = await promptForConsoleToken(hadToken ? 'retry_failed' : 'unauthorized')
       const value = entered === null ? '' : entered.trim()
       if (value) {
         storeConsoleToken(value)

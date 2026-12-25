@@ -16,11 +16,13 @@ import type { DataLevel, EngagementSummary, PortfolioPatrolResult, PortfolioSumm
 export function ListView({
   items,
   selected,
+  authReady = true,
   onOpen,
   onCreated,
 }: {
   items: EngagementSummary[]
   selected: string
+  authReady?: boolean
   onOpen: (id: string) => void
   onCreated?: (id: string) => void
 }) {
@@ -48,8 +50,9 @@ export function ListView({
   }
 
   useEffect(() => {
+    if (!authReady) return
     refreshPortfolio()
-  }, [items.length])
+  }, [items.length, authReady])
 
   const onRunPortfolioPatrol = () => {
     if (patrolBusy) return

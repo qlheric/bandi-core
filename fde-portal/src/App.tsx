@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as api from './api'
 import { AC_STATE, approvalRoleLabel, computeNextStep, computeTodos, derivePortalMetrics, fmtTime, GO_LIVE_STATE, roleLabel } from './portalHelpers'
 import { ArdDocumentCard, ChangeRequestForm, ChangeRequestList, Empty, ErrorPanel, EvidencePage, GoLiveSteps, LoadingPanel, OverviewSummaryCards, Panel, PortalTopbar, Splash, StateChip, UploadZone } from './portalPages'
+import { PortalGateSplash } from './PortalAuthGate'
 import type { PortalAct } from './portalPages'
 import type { AcStatus, Decision, EngagementView, PageKey, SessionView } from './types'
 
@@ -35,11 +36,13 @@ function readPage(): PageKey {
 
 type Boot =
   | { phase: 'loading' }
+  | { phase: 'need_invite' }
   | { phase: 'denied'; message: string }
   | { phase: 'ready'; session: SessionView }
   | { phase: 'logged_out' }
 
 const DENIED_MESSAGE = '邀请链接无效/已过期，请联系 FDE 重发'
+const NEED_INVITE_MESSAGE = '客户交付验收门户按“一项目一邀请”隔离，请打开 FDE 发送的专属邀请链接，或在下方粘贴邀请链接/访问令牌进入。'
 
 let redeemStarted = false
 
@@ -80,6 +83,8 @@ export default function App() {
       } catch (err) {
         if (err instanceof api.PortalApiError && err.status === 0) {
           setBoot({ phase: 'denied', message: errorText(err) })
+        } else if (!token) {
+          setBoot({ phase: 'need_invite' })
         } else {
           setBoot({ phase: 'denied', message: DENIED_MESSAGE })
         }
@@ -99,14 +104,28 @@ export default function App() {
     setBoot({ phase: 'logged_out' })
   }, [])
 
+  const resolveInviteError = useCallback(
+    (err: unknown) => (err instanceof api.PortalApiError && err.status === 0 ? errorText(err) : DENIED_MESSAGE),
+    [],
+  )
+
   if (boot.phase === 'loading') {
     return <Splash title="正在验证访问凭证" text="正在建立客户交付验收会话…" />
   }
-  if (boot.phase === 'denied') {
-    return <Splash title="访问受限" text={boot.message} tone="bad" />
-  }
-  if (boot.phase === 'logged_out') {
-    return <Splash title="会话已安全退出" text="已安全退出。如需再次访问，请使用 FDE 发送的邀请链接。" />
+  if (boot.phase === 'need_invite' || boot.phase === 'denied' || boot.phase === 'logged_out') {
+    const gate =
+      boot.phase === 'need_invite'
+        ? { title: '需要项目邀请凭证', text: NEED_INVITE_MESSAGE, actionLabel: '输入邀请链接 / 令牌' }
+        : boot.phase === 'denied'
+          ? { title: '访问受限', text: boot.message, tone: 'bad' as const, actionLabel: '重新输入邀请链接 / 令牌' }
+          : { title: '会话已安全退出', text: '已安全退出。如需再次访问，请使用 FDE 发送的邀请链接。', actionLabel: '使用邀请链接 / 令牌重新进入', actionGhost: true }
+    return (
+      <PortalGateSplash
+        {...gate}
+        onRedeemed={(session) => setBoot({ phase: 'ready', session })}
+        onResolveError={resolveInviteError}
+      />
+    )
   }
   return (
     <Portal

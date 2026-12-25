@@ -1,7 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { getEngagement, listEngagements } from './api'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  clearConsoleToken,
+  getEngagement,
+  hasStoredConsoleToken,
+  isAuthError,
+  listEngagements,
+  registerTokenPrompt,
+  setConsoleToken,
+} from './api'
+import type { TokenPromptReason } from './api'
 import { CommandPalette } from './components/CommandPalette'
 import { NextActionBar } from './components/NextActionBar'
+import { TokenAuthModal } from './components/TokenAuthModal'
 import {
   DataBadge,
   EmptyState,
@@ -50,7 +60,42 @@ function App() {
   const [reloadSeq, setReloadSeq] = useState(0)
   const [theme, setTheme] = useState<'metallic' | 'dark'>('metallic')
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [authModalOpen, setAuthModalOpen] = useState(false)
+  const [authNotice, setAuthNotice] = useState('')
+  const [authRequired, setAuthRequired] = useState(false)
+  const [hasToken, setHasToken] = useState(() => hasStoredConsoleToken())
   const loadedIdRef = useRef('')
+  const tokenResolverRef = useRef<((value: string | null) => void) | null>(null)
+  const lastPromptSubmittedRef = useRef(false)
+
+  const openAuthModal = useCallback((notice = '') => {
+    setAuthNotice(notice)
+    setHasToken(hasStoredConsoleToken())
+    setAuthModalOpen(true)
+  }, [])
+
+  useEffect(() => {
+    registerTokenPrompt((reason: TokenPromptReason) => {
+      return new Promise<string | null>((resolve) => {
+        tokenResolverRef.current = resolve
+        lastPromptSubmittedRef.current = false
+        setHasToken(hasStoredConsoleToken())
+        setAuthNotice(
+          reason === 'retry_failed'
+            ? '当前已保存的令牌无效或已过期，请重新输入内部操作令牌。'
+            : '',
+        )
+        setAuthModalOpen(true)
+      })
+    })
+    return () => {
+      registerTokenPrompt(null)
+      if (tokenResolverRef.current) {
+        tokenResolverRef.current(null)
+        tokenResolverRef.current = null
+      }
+    }
+  }, [])
 
   useEffect(() => {
     const timer = window.setInterval(() => setClock(new Date()), 1000)
@@ -93,6 +138,10 @@ function App() {
     Promise.all([listEngagements(), selected ? getEngagement(selected) : Promise.resolve(null)])
       .then(([nextItems, nextDetail]) => {
         if (!alive) return
+        lastPromptSubmittedRef.current = false
+        setAuthRequired(false)
+        setAuthNotice('')
+        setHasToken(hasStoredConsoleToken())
         setItems(nextItems)
         setDetail(nextDetail)
         loadedIdRef.current = selected
@@ -104,6 +153,15 @@ function App() {
       .catch((cause: unknown) => {
         if (!alive) return
         loadedIdRef.current = selected
+        if (isAuthError(cause)) {
+          setAuthRequired(true)
+          setError('')
+          if (lastPromptSubmittedRef.current) {
+            lastPromptSubmittedRef.current = false
+            openAuthModal('令牌无效或已过期，请核对本机 var/console/token 或操作员令牌后重试。')
+          }
+          return
+        }
         setError(cause instanceof Error ? cause.message : '读取失败')
       })
       .finally(() => {
@@ -112,7 +170,7 @@ function App() {
     return () => {
       alive = false
     }
-  }, [selected, reloadSeq])
+  }, [selected, reloadSeq, openAuthModal])
 
   const selectedSummary = useMemo(
     () => items.find((item) => item.engagement_id === selected) ?? null,
@@ -126,6 +184,39 @@ function App() {
   }
 
   const reload = () => setReloadSeq((n) => n + 1)
+
+  const handleAuthSubmit = (nextToken: string) => {
+    setAuthModalOpen(false)
+    setAuthNotice('')
+    lastPromptSubmittedRef.current = true
+    if (tokenResolverRef.current) {
+      const resolve = tokenResolverRef.current
+      tokenResolverRef.current = null
+      resolve(nextToken)
+      setHasToken(true)
+      return
+    }
+    setConsoleToken(nextToken)
+    setHasToken(true)
+    setAuthRequired(false)
+    reload()
+  }
+
+  const handleAuthClear = () => {
+    clearConsoleToken()
+    setHasToken(false)
+    setAuthNotice('已清除本地保存的令牌，请输入新的内部操作令牌。')
+  }
+
+  const handleAuthDismiss = () => {
+    setAuthModalOpen(false)
+    lastPromptSubmittedRef.current = false
+    if (tokenResolverRef.current) {
+      const resolve = tokenResolverRef.current
+      tokenResolverRef.current = null
+      resolve(null)
+    }
+  }
 
   const current = detail?.engagement
   const acTotal = detail?.acceptance.length ?? 0
@@ -218,10 +309,18 @@ function App() {
             >
               {theme === 'metallic' ? '深枪铁' : '浅钛灰'}
             </button>
+            <button
+              type="button"
+              className={`topbar__auth ${authRequired ? 'is-alert' : ''}`}
+              onClick={() => openAuthModal()}
+              title="输入或切换内部控制台操作令牌（X-Console-Token）"
+            >
+              {authRequired ? '输入操作令牌' : hasToken ? '切换令牌' : '操作令牌'}
+            </button>
             <span className="topbar__clock">{formatTime(clock)} CST</span>
-            <span className="topbar__status">
+            <span className={`topbar__status ${error ? 'is-fault' : authRequired ? 'is-auth' : ''}`}>
               <i />
-              {error ? 'LINK FAULT' : 'SYSTEM NOMINAL'}
+              {error ? 'LINK FAULT' : authRequired ? 'AUTH REQUIRED' : 'SYSTEM NOMINAL'}
             </span>
           </div>
         </header>
@@ -244,7 +343,7 @@ function App() {
             <div className="fault">
               <strong>DATA LINK FAULT</strong>
               <span>{error}</span>
-              <button type="button" onClick={() => setSelected(selected)}>
+              <button type="button" onClick={reload}>
                 重试
               </button>
             </div>
@@ -261,6 +360,7 @@ function App() {
             <ListView
               items={items}
               selected={selected}
+              authReady={!authRequired && !loading}
               onOpen={(id) => go(id, 'overview')}
               onCreated={(id) => {
                 reload()
@@ -349,6 +449,16 @@ function App() {
         onClose={() => setPaletteOpen(false)}
         onNavigate={(id, nextView) => go(id, nextView)}
         onToggleTheme={() => setTheme((prev) => (prev === 'metallic' ? 'dark' : 'metallic'))}
+        onOpenAuth={() => openAuthModal()}
+      />
+
+      <TokenAuthModal
+        open={authModalOpen}
+        hasStoredToken={hasToken}
+        notice={authNotice}
+        onSubmit={handleAuthSubmit}
+        onClear={handleAuthClear}
+        onDismiss={handleAuthDismiss}
       />
     </div>
   )

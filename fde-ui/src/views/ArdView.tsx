@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { createArd, lockArd } from '../api'
+import { ActionConfirmModal, useConfirmDialog } from '../components/ActionConfirmModal'
 import { EmptyState, errorText, Panel } from '../components/shared'
 import type { EngagementDetail } from '../types'
 
@@ -30,16 +31,26 @@ export function ArdView({ detail, onChanged }: { detail: EngagementDetail; onCha
   const [createBusy, setCreateBusy] = useState(false)
   const [createErr, setCreateErr] = useState('')
   const [createMsg, setCreateMsg] = useState('')
+  const { confirmAction, modalProps } = useConfirmDialog()
 
   const ard = detail.ard
 
-  const onLock = () => {
+  const onLock = async () => {
     if (!ard || lockBusy || ard.status !== 'draft') return
-    if (!window.confirm(`确认锁定 ARD v${ard.version}？锁版后可作为客户发布候选基线。`)) return
+    const ok = await confirmAction({
+      kicker: 'ARD BASELINE LOCK',
+      title: `确认锁定 ARD v${ard.version}`,
+      description: `确认锁定 ARD v${ard.version}？锁版后将作为客户发布与验收签认的不可变基线，后续变更需走新版本修订。`,
+      confirmLabel: `锁定 ARD v${ard.version}`,
+    })
+    if (!ok) return
     setLockBusy(true)
     setLockErr('')
     lockArd(detail.engagement.engagement_id, ard.version)
-      .then(() => onChanged?.())
+      .then(() => {
+        setCreateMsg(`已锁定 ARD v${ard.version}（status=locked），可作为客户发布候选基线。`)
+        onChanged?.()
+      })
       .catch((cause: unknown) => setLockErr(errorText(cause)))
       .finally(() => setLockBusy(false))
   }
@@ -115,18 +126,21 @@ export function ArdView({ detail, onChanged }: { detail: EngagementDetail; onCha
                   <input
                     value={row.ac_id}
                     onChange={(e) => updateAcRow(idx, 'ac_id', e.target.value)}
-                    placeholder="AC-1"
+                    aria-label={`验收标准编号 ${idx + 1}`}
+                    placeholder={`AC-${idx + 1}`}
                     required
                   />
                   <input
                     value={row.statement}
                     onChange={(e) => updateAcRow(idx, 'statement', e.target.value)}
+                    aria-label={`验收描述 ${idx + 1}`}
                     placeholder="可验证的验收描述"
                     required
                   />
                   <input
                     value={row.verification}
                     onChange={(e) => updateAcRow(idx, 'verification', e.target.value)}
+                    aria-label={`验证方式 ${idx + 1}`}
                     placeholder="验证方式（命令 / 评测 / 复核）"
                     required
                   />
@@ -180,6 +194,7 @@ export function ArdView({ detail, onChanged }: { detail: EngagementDetail; onCha
 
   return (
     <div className="ard-grid">
+      <ActionConfirmModal {...modalProps} />
       {createMsg && <p className="admin-ok">{createMsg}</p>}
       {showCreate && createForm}
       <Panel
@@ -189,8 +204,8 @@ export function ArdView({ detail, onChanged }: { detail: EngagementDetail; onCha
           <div className="admin-row__actions">
             <span className={`status-chip status-chip--${ard.status}`}>{ard.status.toUpperCase()}</span>
             {ard.status === 'draft' && (
-              <button className="admin-btn admin-btn--primary" type="button" onClick={onLock} disabled={lockBusy}>
-                {lockBusy ? '锁定中…' : '锁定 AC/DoD'}
+              <button className="admin-btn admin-btn--primary" type="button" onClick={() => void onLock()} disabled={lockBusy}>
+                {lockBusy ? '锁定中…' : `锁定 ARD v${ard.version}`}
               </button>
             )}
             <button className="admin-btn" type="button" onClick={() => setShowCreate((v) => !v)}>

@@ -88,11 +88,13 @@ def test_api_exports_six_admin_functions() -> None:
 
 def test_api_keeps_existing_token_prompt_contract() -> None:
     api = _api()
-    # 原 TASK-083 契约不退化
+    # 原 TASK-083 契约不退化，并升级为自定义模态弹窗单例合并（替代浏览器原生 window.prompt）
     assert "const CONSOLE_TOKEN_KEY = 'bandi.console.token'" in api
     assert "window.localStorage.getItem(CONSOLE_TOKEN_KEY)" in api
     assert "headers['X-Console-Token'] = token" in api
-    assert "window.prompt(" in api
+    assert "window.prompt(" not in api
+    assert "registerTokenPrompt" in api and "promptForConsoleToken(" in api
+    assert "tokenPromptPromise" in api
     assert "throw new Error('401 Unauthorized')" in api
     assert "requestJson<T>(path, true)" in api
     assert "console.log" not in api and "console.error" not in api
@@ -195,9 +197,10 @@ def test_admin_view_mount_is_read_only_never_auto_publishes() -> None:
     # 整个 AdminView 里 publishRelease 只在 onPublish 里调用一次
     assert admin.count("publishRelease(") == 1
     assert "const onPublish = () => {" in admin
-    # onPublish 必须 window.confirm 确认
+    # onPublish 必须经原生 <dialog> confirmAction 确认（彻底替代 window.confirm）
     on_publish = admin[admin.index("const onPublish = () => {"):admin.index("const onIssue")]
-    assert "window.confirm(" in on_publish
+    assert "confirmAction(" in on_publish and "window.confirm(" not in on_publish
+    assert "ActionConfirmModal" in admin
     # 发布按钮是显式 onClick={onPublish}，blocker 时禁用
     assert "onClick={onPublish}" in admin
     assert "preview !== null && blockers.length > 0" in admin
@@ -238,7 +241,7 @@ def test_admin_invite_link_only_in_component_memory() -> None:
 def test_admin_invite_revoke_requires_confirm() -> None:
     admin = _admin_block()
     on_revoke = admin[admin.index("const onRevoke = (inviteId: string) => {"):admin.index("const onSetVisibility")]
-    assert "window.confirm(" in on_revoke
+    assert "confirmAction(" in on_revoke and "window.confirm(" not in on_revoke
     assert "revokeInvite(engagementId, inviteId)" in on_revoke
     assert "if (revokeBusy) return" in on_revoke
     assert "loadInvites()" in on_revoke
@@ -393,9 +396,9 @@ def test_task115_actions_require_confirm_for_lead_and_are_not_auto() -> None:
     for fn in ("assessChangeRequest", "emergencyLeadChangeRequest", "recordChangeRequestPostReview"):
         assert fn not in eff, fn
         assert admin.count(fn + "(") == 1, fn
-    # Lead 首签必须 window.confirm，并明确 FDE Lead 身份
+    # Lead 首签必须经 confirmAction 弹窗确认，并明确 FDE Lead 身份
     lead = admin[admin.index("const onEmergencyLead = (event: React.FormEvent) => {"):admin.index("const onPostReview")]
-    assert "window.confirm(" in lead
+    assert "confirmAction(" in lead and "window.confirm(" not in lead
     assert "FDE Lead 身份" in lead and "不代表客户决定" in lead
     assert "emergencyLeadChangeRequest(engagementId, selectedCr.cr_id" in lead
     # 评估/复盘/首签均防重复提交
@@ -469,8 +472,8 @@ def test_task117_api_templates_functions_are_read_only_get() -> None:
     assert "getJson<TemplateDetailResponse>" in det
     assert "/api/fde/templates/${encodeURIComponent(templateId)}/${encodeURIComponent(version)}" in det
     assert "postJson" not in det
-    # 401 仍走既有 token prompt 契约（未改 requestJson）
-    assert "window.prompt(" in api and "headers['X-Console-Token'] = token" in api
+    # 401 走统一 token 弹窗契约（带 X-Console-Token 且单次并发合并，不写 console）
+    assert "promptForConsoleToken(" in api and "headers['X-Console-Token'] = token" in api
     assert "console.log" not in api and "console.error" not in api
 
 

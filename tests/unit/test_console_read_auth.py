@@ -486,10 +486,17 @@ def test_console_cli_static_guard() -> None:
 
 def test_fde_ui_api_ts_static_guard() -> None:
     src = _strip_comments(_read("fde-ui/src/api.ts"))
+    modal_src = _strip_comments(_read("fde-ui/src/components/TokenAuthModal.tsx"))
     assert "bandi.console.token" in src
     assert "X-Console-Token" in src
     assert "window.localStorage.getItem" in src
-    assert "window.prompt(" in src
+    # v1.10+ 升级为自定义原生 <dialog> 认证弹窗 + 并发单例合并（彻底告别 window.prompt）
+    assert "window.prompt(" not in src
+    assert "registerTokenPrompt" in src
+    assert "tokenPromptPromise" in src
+    assert "promptForConsoleToken" in src
+    assert "<dialog" in modal_src and "showModal()" in modal_src
+    assert "localStorage" not in modal_src
     assert "response.status === 401" in src
     assert "requestJson<T>(path, true)" in src
     assert "throw new Error('401 Unauthorized')" in src

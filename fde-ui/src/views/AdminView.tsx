@@ -15,6 +15,7 @@ import {
   setEvidenceVisibility,
 } from '../api'
 import { errorText, Panel } from '../components/shared'
+import { ActionConfirmModal, useConfirmDialog } from '../components/ActionConfirmModal'
 import {
   crStatusLabel,
   inviteState,
@@ -114,6 +115,7 @@ export function AdminView({
   const [reviewBusy, setReviewBusy] = useState(false)
   const [reviewErr, setReviewErr] = useState('')
   const [reviewMsg, setReviewMsg] = useState('')
+  const { confirmAction, modalProps } = useConfirmDialog()
 
   const loadCrs = () => {
     setCrsBusy(true)
@@ -200,24 +202,31 @@ export function AdminView({
   }, [selectedCrId])
 
   const blockers = preview?.publish_blockers ?? []
+  const clientVisibleValidCount = detail.evidence.filter(
+    (e) => e.visibility === 'client' && !e.invalidated_by && !e.stale_after_ard_revision,
+  ).length
 
   const onPublish = () => {
     if (publishBusy) return
-    const ok = window.confirm(
-      '确认将当前白名单候选发布到客户 Portal？发布后将生成不可变快照并更新客户当前版本。',
-    )
-    if (!ok) return
-    setPublishBusy(true)
-    setPublishErr('')
-    setPublishMsg('')
-    publishRelease(engagementId)
-      .then((res) => {
-        setPublishMsg(`已发布：sha=${res.snapshot_sha256.slice(0, 12)}… captured_at=${res.captured_at}`)
-        onChanged()
-        loadPreview()
-      })
-      .catch((cause: unknown) => setPublishErr(errorText(cause)))
-      .finally(() => setPublishBusy(false))
+    void confirmAction({
+      kicker: 'PORTAL RELEASE GATE',
+      title: '确认发布到客户 Portal',
+      description: '确认将当前白名单候选发布到客户 Portal？发布后将生成不可变快照并更新客户当前版本。',
+      confirmLabel: '确认发布快照',
+    }).then((ok) => {
+      if (!ok) return
+      setPublishBusy(true)
+      setPublishErr('')
+      setPublishMsg('')
+      publishRelease(engagementId)
+        .then((res) => {
+          setPublishMsg(`已发布：sha=${res.snapshot_sha256.slice(0, 12)}… captured_at=${res.captured_at}`)
+          onChanged()
+          loadPreview()
+        })
+        .catch((cause: unknown) => setPublishErr(errorText(cause)))
+        .finally(() => setPublishBusy(false))
+    })
   }
 
   const onIssue = (event: React.FormEvent) => {
@@ -250,13 +259,21 @@ export function AdminView({
 
   const onRevoke = (inviteId: string) => {
     if (revokeBusy) return
-    if (!window.confirm('确认撤销该邀请？其未撤销会话也会一并撤销。')) return
-    setRevokeBusy(inviteId)
-    setRevokeErr('')
-    revokeInvite(engagementId, inviteId)
-      .then(() => loadInvites())
-      .catch((cause: unknown) => setRevokeErr(errorText(cause)))
-      .finally(() => setRevokeBusy(''))
+    void confirmAction({
+      kicker: 'INVITE REVOCATION',
+      title: '确认撤销该客户邀请',
+      description: '确认撤销该邀请？其关联的未撤销客户会话也会一并立即失效。',
+      confirmLabel: '确认撤销',
+      tone: 'danger',
+    }).then((ok) => {
+      if (!ok) return
+      setRevokeBusy(inviteId)
+      setRevokeErr('')
+      revokeInvite(engagementId, inviteId)
+        .then(() => loadInvites())
+        .catch((cause: unknown) => setRevokeErr(errorText(cause)))
+        .finally(() => setRevokeBusy(''))
+    })
   }
 
   const onSetVisibility = (evidenceId: string, visibility: 'client' | 'internal') => {
@@ -315,27 +332,31 @@ export function AdminView({
   const onEmergencyLead = (event: React.FormEvent) => {
     event.preventDefault()
     if (!selectedCr || leadBusy) return
-    const ok = window.confirm(
-      '确认以 FDE Lead 身份记录该紧急 CR 的首次签批？该操作由后端固定 actor_role=fde_lead，不代表客户决定。',
-    )
-    if (!ok) return
-    setLeadBusy(true)
-    setLeadErr('')
-    setLeadMsg('')
-    emergencyLeadChangeRequest(engagementId, selectedCr.cr_id, {
-      decision: leadDecision,
-      comment: leadComment,
-    })
-      .then((res) => {
-        setLeadMsg(
-          `FDE Lead 首签已记录（decision=${leadDecision}）：status=${res.change_request.status}，后续步骤由客户在 Portal 自行决定`,
-        )
-        loadCrs()
-        onChanged()
-        loadPreview()
+    void confirmAction({
+      kicker: 'EMERGENCY CR · FDE LEAD SIGNOFF',
+      title: '确认 FDE Lead 紧急首签',
+      description: '确认以 FDE Lead 身份记录该紧急 CR 的首次签批？该操作由后端固定 actor_role=fde_lead，不代表客户决定。',
+      confirmLabel: '确认记录首签',
+    }).then((ok) => {
+      if (!ok) return
+      setLeadBusy(true)
+      setLeadErr('')
+      setLeadMsg('')
+      emergencyLeadChangeRequest(engagementId, selectedCr.cr_id, {
+        decision: leadDecision,
+        comment: leadComment,
       })
-      .catch((cause: unknown) => setLeadErr(errorText(cause)))
-      .finally(() => setLeadBusy(false))
+        .then((res) => {
+          setLeadMsg(
+            `FDE Lead 首签已记录（decision=${leadDecision}）：status=${res.change_request.status}，后续步骤由客户在 Portal 自行决定`,
+          )
+          loadCrs()
+          onChanged()
+          loadPreview()
+        })
+        .catch((cause: unknown) => setLeadErr(errorText(cause)))
+        .finally(() => setLeadBusy(false))
+    })
   }
 
   const onPostReview = (event: React.FormEvent) => {
@@ -365,6 +386,7 @@ export function AdminView({
 
   return (
     <div className="admin-grid">
+      <ActionConfirmModal {...modalProps} />
       <Panel
         title="RELEASE"
         kicker="PUBLISH TO CLIENT PORTAL"
@@ -392,6 +414,16 @@ export function AdminView({
                 </>
               )}
               <li><span>候选 sha</span><b>{preview.candidate_sha256.slice(0, 12)}…</b></li>
+              <li>
+                <span>候选内容摘要</span>
+                <b>
+                  {detail.ard ? `ARD v${detail.ard.version} (${detail.ard.status})` : '无 ARD'}
+                  {' · '}
+                  客户可见有效证据 {clientVisibleValidCount} 条
+                  {' · '}
+                  GoLivePacket {detail.packet?.status ?? '未生成'}
+                </b>
+              </li>
               <li><span>是否有变化</span><b>{preview.changed ? '是（可发布新版本）' : '否（与当前发布一致）'}</b></li>
             </ul>
             {blockers.length > 0 && (

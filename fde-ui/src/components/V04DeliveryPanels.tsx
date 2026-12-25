@@ -246,7 +246,7 @@ export function V04DeliveryPanels({
           <ul className="checklist">
             {opp.top_opportunities.map((item) => (
               <li className="is-ok" key={item.source_id}>
-                <b>{item.name}</b>（{item.data_level} · 优先级 {item.priority_score}）— {item.proposed_use_case}
+                <code>{item.source_id}</code> · <b>{item.name}</b>（{item.data_level} · 优先级 {item.priority_score}）— {item.proposed_use_case}
               </li>
             ))}
           </ul>
@@ -261,10 +261,10 @@ export function V04DeliveryPanels({
               <span>数据源名称 *</span>
               <input value={srcName} onChange={(e) => setSrcName(e.target.value)} required placeholder="如 订单慢查询日志" />
             </label>
-            <label className="admin-field">
+            <div className="admin-field">
               <span>类型 / 密级 / 访问方式</span>
               <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-                <select value={srcType} onChange={(e) => setSrcType(e.target.value as OpportunitySystemType)}>
+                <select value={srcType} onChange={(e) => setSrcType(e.target.value as OpportunitySystemType)} aria-label="数据源系统类型">
                   <option value="database">database</option>
                   <option value="warehouse">warehouse</option>
                   <option value="api">api</option>
@@ -273,26 +273,26 @@ export function V04DeliveryPanels({
                   <option value="spreadsheet">spreadsheet</option>
                   <option value="other">other</option>
                 </select>
-                <select value={srcLevel} onChange={(e) => setSrcLevel(e.target.value as DataLevel)}>
+                <select value={srcLevel} onChange={(e) => setSrcLevel(e.target.value as DataLevel)} aria-label="数据源密级">
                   <option value="L1">L1</option>
                   <option value="L2">L2</option>
                   <option value="L3">L3</option>
                 </select>
-                <select value={srcAccess} onChange={(e) => setSrcAccess(e.target.value as OpportunityAccessMode)}>
+                <select value={srcAccess} onChange={(e) => setSrcAccess(e.target.value as OpportunityAccessMode)} aria-label="数据源访问方式">
                   <option value="desensitized_export">desensitized_export</option>
                   <option value="readonly_replica">readonly_replica</option>
                   <option value="api_readonly">api_readonly</option>
                   <option value="blocked">blocked</option>
                 </select>
               </div>
-            </label>
-            <label className="admin-field">
+            </div>
+            <div className="admin-field">
               <span>质量分(1-5) / 机会分(1-5)</span>
               <div style={{ display: 'flex', gap: '0.4rem' }}>
-                <input type="number" min={1} max={5} value={srcQual} onChange={(e) => setSrcQual(e.target.value)} />
-                <input type="number" min={1} max={5} value={srcVal} onChange={(e) => setSrcVal(e.target.value)} />
+                <input type="number" min={1} max={5} value={srcQual} onChange={(e) => setSrcQual(e.target.value)} aria-label="数据质量分(1-5)" />
+                <input type="number" min={1} max={5} value={srcVal} onChange={(e) => setSrcVal(e.target.value)} aria-label="业务机会分(1-5)" />
               </div>
-            </label>
+            </div>
             <label className="admin-field">
               <span>业务痛点 *</span>
               <input value={srcPain} onChange={(e) => setSrcPain(e.target.value)} required placeholder="慢查询人工排查耗时 4h" />
