@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { AnimatePresence, m } from 'motion/react'
+import { MOTION_VARIANTS } from '../motion/tokens'
 import type { EngagementSummary } from '../types'
 
 export type ViewKey = 'inbox' | 'list' | 'governance' | 'overview' | 'ard' | 'evidence' | 'admin'
@@ -143,8 +145,6 @@ export function CommandPalette({
     setActiveIdx(0)
   }, [query])
 
-  if (!open) return null
-
   const runItem = (opt: PaletteItem | undefined) => {
     if (!opt) return
     opt.run()
@@ -152,65 +152,78 @@ export function CommandPalette({
   }
 
   return (
-    <div
-      className="palette-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="快捷命令与项目检索"
-      data-testid="command-palette"
-      onClick={(ev) => {
-        if (ev.target === ev.currentTarget) onClose()
-      }}
-    >
-      <div className="palette">
-        <div className="palette__head">
-          <input
-            ref={inputRef}
-            type="text"
-            className="palette__input"
-            placeholder="搜索项目、客户、工位或全局治理…（↑↓ 选择，Enter 跳转，Esc 关闭）"
-            value={query}
-            onChange={(ev) => setQuery(ev.target.value)}
-            onKeyDown={(ev) => {
-              if (ev.key === 'Escape') {
-                ev.preventDefault()
-                onClose()
-              } else if (ev.key === 'ArrowDown') {
-                ev.preventDefault()
-                setActiveIdx((i) => (filtered.length ? (i + 1) % filtered.length : 0))
-              } else if (ev.key === 'ArrowUp') {
-                ev.preventDefault()
-                setActiveIdx((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0))
-              } else if (ev.key === 'Enter') {
-                ev.preventDefault()
-                runItem(filtered[activeIdx])
-              }
-            }}
-          />
-          <button type="button" className="ghost-btn" onClick={onClose}>
-            ESC
-          </button>
-        </div>
-        <div className="palette__list">
-          {filtered.length === 0 ? (
-            <div className="palette__empty">没有匹配的项目或命令</div>
-          ) : (
-            filtered.slice(0, 14).map((opt, idx) => (
-              <button
-                key={opt.id}
-                type="button"
-                className={`palette__item ${idx === activeIdx ? 'is-active' : ''}`}
-                onMouseEnter={() => setActiveIdx(idx)}
-                onClick={() => runItem(opt)}
-              >
-                <span className="palette__group">{opt.group}</span>
-                <span className="palette__title">{opt.title}</span>
-                <span className="palette__meta">{opt.meta}</span>
+    <AnimatePresence>
+      {open && (
+        <m.div
+          key="palette-backdrop"
+          className="palette-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="快捷命令与项目检索"
+          data-testid="command-palette"
+          initial={MOTION_VARIANTS.backdrop.initial}
+          animate={MOTION_VARIANTS.backdrop.animate}
+          exit={MOTION_VARIANTS.backdrop.exit}
+          onClick={(ev) => {
+            if (ev.target === ev.currentTarget) onClose()
+          }}
+        >
+          <m.div
+            className="palette"
+            initial={MOTION_VARIANTS.palettePanel.initial}
+            animate={MOTION_VARIANTS.palettePanel.animate}
+            exit={MOTION_VARIANTS.palettePanel.exit}
+          >
+            <div className="palette__head">
+              <input
+                ref={inputRef}
+                type="text"
+                className="palette__input"
+                placeholder="搜索项目、客户、工位或全局治理…（↑↓ 选择，Enter 跳转，Esc 关闭）"
+                value={query}
+                onChange={(ev) => setQuery(ev.target.value)}
+                onKeyDown={(ev) => {
+                  if (ev.key === 'Escape') {
+                    ev.preventDefault()
+                    onClose()
+                  } else if (ev.key === 'ArrowDown') {
+                    ev.preventDefault()
+                    setActiveIdx((i) => (filtered.length ? (i + 1) % filtered.length : 0))
+                  } else if (ev.key === 'ArrowUp') {
+                    ev.preventDefault()
+                    setActiveIdx((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0))
+                  } else if (ev.key === 'Enter') {
+                    ev.preventDefault()
+                    runItem(filtered[activeIdx])
+                  }
+                }}
+              />
+              <button type="button" className="ghost-btn" onClick={onClose}>
+                ESC
               </button>
-            ))
-          )}
-        </div>
-      </div>
-    </div>
+            </div>
+            <div className="palette__list">
+              {filtered.length === 0 ? (
+                <div className="palette__empty">没有匹配的项目或命令</div>
+              ) : (
+                filtered.slice(0, 14).map((opt, idx) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`palette__item ${idx === activeIdx ? 'is-active' : ''}`}
+                    onMouseEnter={() => setActiveIdx(idx)}
+                    onClick={() => runItem(opt)}
+                  >
+                    <span className="palette__group">{opt.group}</span>
+                    <span className="palette__title">{opt.title}</span>
+                    <span className="palette__meta">{opt.meta}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          </m.div>
+        </m.div>
+      )}
+    </AnimatePresence>
   )
 }

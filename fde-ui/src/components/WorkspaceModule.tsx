@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
 import type React from 'react'
+import { AnimatePresence, m } from 'motion/react'
+import { MOTION_VARIANTS } from '../motion/tokens'
 
 export type ModulePresentation = 'focus' | 'calm' | 'historical'
 
@@ -90,11 +92,26 @@ export function WorkspaceModule({
             data-testid={testId ? `${testId}-toggle` : undefined}
             onClick={() => setUserExpanded(!expanded)}
           >
+            <span className={`ws-module__chevron ${expanded ? 'is-open' : ''}`} aria-hidden="true">
+              ▸
+            </span>
             {expanded ? '收起' : '展开'}
           </button>
         </div>
       </header>
-      {expanded && <div className="ws-module__body">{children}</div>}
+      <AnimatePresence initial={false}>
+        {expanded && (
+          <m.div
+            key="ws-module-body"
+            className="ws-module__body"
+            initial={MOTION_VARIANTS.moduleBody.initial}
+            animate={MOTION_VARIANTS.moduleBody.animate}
+            exit={MOTION_VARIANTS.moduleBody.exit}
+          >
+            {children}
+          </m.div>
+        )}
+      </AnimatePresence>
     </section>
   )
 }

@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as api from './api'
 import { AC_STATE, approvalRoleLabel, computeNextStep, computeTodos, derivePortalMetrics, fmtTime, GO_LIVE_STATE, roleLabel, shortSha } from './portalHelpers'
-import { ArdDocumentCard, ChangeRequestForm, ChangeRequestList, Empty, ErrorPanel, EvidencePage, GoLiveSteps, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalConfirmDialog, PortalRail, PortalTopbar, Splash, StateChip, UploadZone } from './portalPages'
+import { ArdDocumentCard, ChangeRequestForm, ChangeRequestList, Empty, ErrorPanel, EvidencePage, GoLiveSteps, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalConfirmDialog, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, Splash, StateChip, UploadZone } from './portalPages'
 import { PortalGateSplash } from './PortalAuthGate'
 import type { PortalAct } from './portalPages'
 import type { AcStatus, Decision, EngagementView, PageKey, SessionView } from './types'
@@ -44,8 +44,6 @@ type Boot =
 const DENIED_MESSAGE = '邀请链接无效/已过期，请联系 FDE 重发'
 const NEED_INVITE_MESSAGE = '客户交付验收门户按“一项目一邀请”隔离，请打开 FDE 发送的专属邀请链接，或在下方粘贴邀请链接/访问令牌进入。'
 
-let redeemStarted = false
-
 function takeInviteToken(): string {
   const url = new URL(window.location.href)
   const token = url.searchParams.get('token') || ''
@@ -61,6 +59,7 @@ export default function App() {
   const [boot, setBoot] = useState<Boot>({ phase: 'loading' })
   const [page, setPage] = useState<PageKey>(readPage)
   const [theme, setTheme] = useState<'metallic' | 'dark'>('metallic')
+  const redeemStartedRef = useRef(false)
 
   useEffect(() => {
     if (theme === 'dark') document.documentElement.setAttribute('data-theme', 'dark')
@@ -68,8 +67,8 @@ export default function App() {
   }, [theme])
 
   useEffect(() => {
-    if (redeemStarted) return
-    redeemStarted = true
+    if (redeemStartedRef.current) return
+    redeemStartedRef.current = true
     const token = takeInviteToken()
     const run = async () => {
       try {
@@ -240,19 +239,12 @@ function Portal({
           onReload={() => void reload()}
         />
 
-        {flash && (
-          <div className={`flash ${flash.kind === 'ok' ? 'is-ok' : 'is-bad'}`} role="status">
-            <span>{flash.text}</span>
-            <button type="button" className="flash-close" aria-label="关闭提示" onClick={() => setFlash(null)}>
-              ×
-            </button>
-          </div>
-        )}
+        <PortalFlashToast flash={flash} onClose={() => setFlash(null)} />
 
         {loadError && !view && <ErrorPanel text={loadError} onRetry={() => void reload()} />}
         {!view && !loadError && <LoadingPanel />}
         {view && (
-          <>
+          <PortalPageFrame pageKey={page}>
             {loadError && <div className="flash is-bad">{loadError}</div>}
             {page === 'overview' && <OverviewPage view={view} session={session} />}
             {page === 'requirements' && <RequirementsPage view={view} session={session} act={act} />}
@@ -265,7 +257,7 @@ function Portal({
                 <GoLiveZone view={view} session={session} reload={reload} />
               </div>
             )}
-          </>
+          </PortalPageFrame>
         )}
       </main>
     </div>

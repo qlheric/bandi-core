@@ -29,6 +29,7 @@ export function TokenAuthModal({
   const [value, setValue] = useState('')
   const [reveal, setReveal] = useState(false)
   const [localHint, setLocalHint] = useState('')
+  const [shakeSeq, setShakeSeq] = useState(0)
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -63,6 +64,7 @@ export function TokenAuthModal({
     const trimmed = value.trim()
     if (!trimmed) {
       setLocalHint('请先输入内部操作令牌后再连接。')
+      setShakeSeq((n) => n + 1)
       inputRef.current?.focus()
       return
     }
@@ -101,7 +103,7 @@ export function TokenAuthModal({
       </p>
 
       {activeError && (
-        <p className="auth-dialog__alert">
+        <p key={shakeSeq} className="auth-dialog__alert is-shake" role="alert">
           {activeError}
         </p>
       )}

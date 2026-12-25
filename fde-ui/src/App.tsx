@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { m } from 'motion/react'
 import {
   clearConsoleToken,
   getEngagement,
@@ -17,6 +18,8 @@ import type { TargetView } from './components/NextActionBar'
 import { TokenAuthModal } from './components/TokenAuthModal'
 import { ToastHost } from './components/ToastHost'
 import type { ToastItem } from './components/ToastHost'
+import { SlidingIndicator } from './motion/SlidingIndicator'
+import { MOTION_VARIANTS } from './motion/tokens'
 import {
   DataBadge,
   EmptyState,
@@ -118,6 +121,12 @@ function App() {
   const lastReloadSeqRef = useRef(0)
   const tokenResolverRef = useRef<((value: string | null) => void) | null>(null)
   const lastPromptSubmittedRef = useRef(false)
+  const railNavRef = useRef<HTMLElement>(null)
+  const hasPaintedRef = useRef(false)
+
+  useEffect(() => {
+    hasPaintedRef.current = true
+  }, [])
 
   const dismissToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((item) => item.id !== id))
@@ -357,7 +366,8 @@ function App() {
           <span className="rail__line" />
           <span className="rail__word">班底 FDE</span>
         </div>
-        <nav className="rail__nav" aria-label="FDE 工作台导航">
+        <nav ref={railNavRef} className="rail__nav" aria-label="FDE 工作台导航">
+          <SlidingIndicator containerRef={railNavRef} activeKey={`${view}:${current?.engagement_id ?? ''}`} orientation="vertical" />
           <div className="rail__group" data-testid="rail-group-global">
             <span className="rail__group-label">全局域</span>
             <button
@@ -520,116 +530,123 @@ function App() {
             </div>
           )}
 
-          {view === 'inbox' && (
-            <AttentionInboxView
-              items={items}
-              authReady={!authRequired && initialLoaded}
-              onJump={(id, target, anchorId) => go(id, target, anchorId)}
-              onOpenProject={(id) => go(id, 'overview')}
-            />
-          )}
-
-          {view === 'list' && (
-            <ListView
-              items={items}
-              selected={selected}
-              authReady={!authRequired && initialLoaded}
-              onOpen={(id) => go(id, 'overview')}
-              onCreated={(id, anchorId) => {
-                reload()
-                go(id, 'overview', anchorId || '')
-              }}
-              onNotify={notify}
-            />
-          )}
-
-          {view === 'governance' && (
-            <GlobalGovernanceView
-              engagements={items}
-              onChanged={reload}
-            />
-          )}
-
-          {!isGlobalView(view) && !current && !refreshing && initialLoaded && (
-            <EmptyState title="未选择交付项目" body="请从「全部项目」或「待我处理」进入一个项目，或先新建草稿。" />
-          )}
-
-          {!isGlobalView(view) && current && detail && (
-            <>
-              <section className="eng-head" data-testid="engagement-header">
-                <div>
-                  <span className="eng-head__customer">{current.customer}</span>
-                  <h2>{current.title}</h2>
-                  <div className="eng-head__meta">
-                    <span>{current.engagement_id}</span>
-                    <span>{internalShort(detail.lifecycle)} · {internalLabel(detail.lifecycle)}</span>
-                    <span>
-                      客户步骤 {detail.lifecycle.customer_step?.short ?? '—'} ·{' '}
-                      {detail.lifecycle.customer_step?.label ?? '未知'}
-                    </span>
-                    <DataBadge level={current.data_level} />
-                  </div>
-                </div>
-              </section>
-
-              <StageTrack lifecycle={detail.lifecycle} />
-
-              <NextActionBar
-                detail={detail}
-                coverage={coverage}
-                currentView={view as TargetView}
-                onNavigate={(nextView, anchorId) => go(current.engagement_id, nextView, anchorId || '')}
+          <m.div
+            key={`${view}:${isGlobalView(view) ? 'global' : current?.engagement_id ?? 'empty'}`}
+            className="view-stage"
+            initial={hasPaintedRef.current ? MOTION_VARIANTS.viewSwap.initial : false}
+            animate={MOTION_VARIANTS.viewSwap.animate}
+          >
+            {view === 'inbox' && (
+              <AttentionInboxView
+                items={items}
+                authReady={!authRequired && initialLoaded}
+                onJump={(id, target, anchorId) => go(id, target, anchorId)}
+                onOpenProject={(id) => go(id, 'overview')}
               />
+            )}
 
-              {view === 'overview' && (
-                <OverviewView
-                  key={current.engagement_id}
+            {view === 'list' && (
+              <ListView
+                items={items}
+                selected={selected}
+                authReady={!authRequired && initialLoaded}
+                onOpen={(id) => go(id, 'overview')}
+                onCreated={(id, anchorId) => {
+                  reload()
+                  go(id, 'overview', anchorId || '')
+                }}
+                onNotify={notify}
+              />
+            )}
+
+            {view === 'governance' && (
+              <GlobalGovernanceView
+                engagements={items}
+                onChanged={reload}
+              />
+            )}
+
+            {!isGlobalView(view) && !current && !refreshing && initialLoaded && (
+              <EmptyState title="未选择交付项目" body="请从「全部项目」或「待我处理」进入一个项目，或先新建草稿。" />
+            )}
+
+            {!isGlobalView(view) && current && detail && (
+              <>
+                <section className="eng-head" data-testid="engagement-header">
+                  <div>
+                    <span className="eng-head__customer">{current.customer}</span>
+                    <h2>{current.title}</h2>
+                    <div className="eng-head__meta">
+                      <span>{current.engagement_id}</span>
+                      <span>{internalShort(detail.lifecycle)} · {internalLabel(detail.lifecycle)}</span>
+                      <span>
+                        客户步骤 {detail.lifecycle.customer_step?.short ?? '—'} ·{' '}
+                        {detail.lifecycle.customer_step?.label ?? '未知'}
+                      </span>
+                      <DataBadge level={current.data_level} />
+                    </div>
+                  </div>
+                </section>
+
+                <StageTrack lifecycle={detail.lifecycle} />
+
+                <NextActionBar
                   detail={detail}
-                  summary={selectedSummary}
                   coverage={coverage}
-                  validEvidence={validEvidence}
-                  highlightedAnchor={highlightedAnchor}
-                  onArd={() => go(current.engagement_id, 'ard')}
-                  onEvidence={() => go(current.engagement_id, 'evidence')}
-                  onChanged={reload}
-                  onNotify={notify}
+                  currentView={view as TargetView}
+                  onNavigate={(nextView, anchorId) => go(current.engagement_id, nextView, anchorId || '')}
                 />
-              )}
-              {view === 'ard' && (
-                <ArdView
-                  key={current.engagement_id}
-                  detail={detail}
-                  highlightedAnchor={highlightedAnchor}
-                  onChanged={reload}
-                  onNotify={notify}
-                  onDispatchAc={(acId) => {
-                    setDispatchAcId(acId)
-                    go(current.engagement_id, 'evidence', 'module-ac-worker')
-                  }}
-                />
-              )}
-              {view === 'evidence' && (
-                <EvidenceView
-                  key={current.engagement_id}
-                  detail={detail}
-                  initialAcId={dispatchAcId}
-                  highlightedAnchor={highlightedAnchor}
-                  onChanged={reload}
-                  onNotify={notify}
-                />
-              )}
-              {view === 'admin' && (
-                <AdminView
-                  key={current.engagement_id}
-                  engagementId={current.engagement_id}
-                  detail={detail}
-                  onChanged={reload}
-                  onNotify={notify}
-                  onOpenGlobalGovernance={() => go('', 'governance')}
-                />
-              )}
-            </>
-          )}
+
+                {view === 'overview' && (
+                  <OverviewView
+                    key={current.engagement_id}
+                    detail={detail}
+                    summary={selectedSummary}
+                    coverage={coverage}
+                    validEvidence={validEvidence}
+                    highlightedAnchor={highlightedAnchor}
+                    onArd={() => go(current.engagement_id, 'ard')}
+                    onEvidence={() => go(current.engagement_id, 'evidence')}
+                    onChanged={reload}
+                    onNotify={notify}
+                  />
+                )}
+                {view === 'ard' && (
+                  <ArdView
+                    key={current.engagement_id}
+                    detail={detail}
+                    highlightedAnchor={highlightedAnchor}
+                    onChanged={reload}
+                    onNotify={notify}
+                    onDispatchAc={(acId) => {
+                      setDispatchAcId(acId)
+                      go(current.engagement_id, 'evidence', 'module-ac-worker')
+                    }}
+                  />
+                )}
+                {view === 'evidence' && (
+                  <EvidenceView
+                    key={current.engagement_id}
+                    detail={detail}
+                    initialAcId={dispatchAcId}
+                    highlightedAnchor={highlightedAnchor}
+                    onChanged={reload}
+                    onNotify={notify}
+                  />
+                )}
+                {view === 'admin' && (
+                  <AdminView
+                    key={current.engagement_id}
+                    engagementId={current.engagement_id}
+                    detail={detail}
+                    onChanged={reload}
+                    onNotify={notify}
+                    onOpenGlobalGovernance={() => go('', 'governance')}
+                  />
+                )}
+              </>
+            )}
+          </m.div>
         </main>
       </div>
 

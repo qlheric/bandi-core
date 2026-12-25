@@ -23,6 +23,7 @@ export function InviteTokenModal({
   const titleId = useId()
   const [rawInput, setRawInput] = useState('')
   const [localError, setLocalError] = useState('')
+  const [shakeSeq, setShakeSeq] = useState(0)
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -49,6 +50,7 @@ export function InviteTokenModal({
     const token = extractInviteToken(rawInput)
     if (!token) {
       setLocalError('请粘贴 FDE 发送的完整邀请链接或访问令牌。')
+      setShakeSeq((n) => n + 1)
       inputRef.current?.focus()
       return
     }
@@ -85,7 +87,7 @@ export function InviteTokenModal({
         可直接粘贴 FDE 在管理台签发的完整邀请链接（含 <code>?token=</code> 参数）或纯邀请令牌；兑换成功后自动建立隔离验收会话，令牌不写入本地存储。
       </p>
       {shownError && (
-        <p className="portal-dialog-err">
+        <p key={shakeSeq} className="portal-dialog-err is-shake" role="alert">
           {shownError}
         </p>
       )}

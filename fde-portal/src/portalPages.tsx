@@ -1,6 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { DragEvent, FormEvent, ReactNode } from 'react'
+import { AnimatePresence, m } from 'motion/react'
 import * as api from './api'
+import { NumberTicker } from './motion/NumberTicker'
+import { SlidingIndicator } from './motion/SlidingIndicator'
+import { MOTION_TRANSITIONS, MOTION_VARIANTS } from './motion/tokens'
 import {
   approvalRoleLabel,
   CR_STATUS,
@@ -47,6 +51,8 @@ export function PortalRail({
   approvalRoleText: string
   onLogout: () => void
 }) {
+  const navRef = useRef<HTMLElement>(null)
+
   return (
     <aside className="rail">
       <div className="brand-mark">BANDI // 客户验收门户</div>
@@ -61,7 +67,8 @@ export function PortalRail({
           {approvalRoleText && <span className="badge badge-step">{approvalRoleText}</span>}
         </div>
       </div>
-      <nav className="rail-nav" aria-label="客户验收导航">
+      <nav ref={navRef} className="rail-nav" aria-label="客户验收导航">
+        <SlidingIndicator containerRef={navRef} activeKey={page} />
         {pages.map((p) => (
           <a key={p.key} href={`#${p.key}`} className={page === p.key ? 'is-active' : ''}>
             <span className="nav-code">{p.code}</span>
@@ -244,7 +251,69 @@ export function PortalTopbar({
           刷新
         </button>
       </div>
+      {loading && <span className="portal-progress" aria-hidden="true" />}
     </header>
+  )
+}
+
+export function PortalFlashToast({
+  flash,
+  onClose,
+}: {
+  flash: { kind: 'ok' | 'bad'; text: string } | null
+  onClose: () => void
+}) {
+  return (
+    <AnimatePresence>
+      {flash && (
+        <m.div
+          key={`${flash.kind}:${flash.text}`}
+          className={`flash ${flash.kind === 'ok' ? 'is-ok' : 'is-bad'}`}
+          role="status"
+          data-testid="portal-flash-toast"
+          initial={MOTION_VARIANTS.flash.initial}
+          animate={MOTION_VARIANTS.flash.animate}
+          exit={MOTION_VARIANTS.flash.exit}
+        >
+          <m.span
+            className="flash-glyph"
+            aria-hidden="true"
+            initial={{ scale: 0.65, opacity: 0 }}
+            animate={{ scale: 1, opacity: 1 }}
+            transition={MOTION_TRANSITIONS.snappy}
+          >
+            {flash.kind === 'ok' ? '✓' : '!'}
+          </m.span>
+          <span>{flash.text}</span>
+          <button type="button" className="flash-close" aria-label="关闭提示" onClick={onClose}>
+            ×
+          </button>
+        </m.div>
+      )}
+    </AnimatePresence>
+  )
+}
+
+export function PortalPageFrame({
+  pageKey,
+  children,
+}: {
+  pageKey: string
+  children: ReactNode
+}) {
+  const hasPaintedRef = useRef(false)
+  useEffect(() => {
+    hasPaintedRef.current = true
+  }, [])
+  return (
+    <m.div
+      key={pageKey}
+      className="portal-stage"
+      initial={hasPaintedRef.current ? MOTION_VARIANTS.pageSwap.initial : false}
+      animate={MOTION_VARIANTS.pageSwap.animate}
+    >
+      {children}
+    </m.div>
   )
 }
 
@@ -291,10 +360,18 @@ export function OverviewSummaryCards({
       </Panel>
 
       <div className="metrics">
-        <Metric label="验收标准覆盖" value={`${covered}/${acTotal}`} sub="已有有效证据的验收标准" />
-        <Metric label="有效证据" value={validEvidence} sub="客户可见且未失效" />
-        <Metric label="待我批准的验收标准" value={pendingAcCount} sub="待批准 / 需重审" />
-        <Metric label="进行中变更单" value={openCrCount} sub="变更请求" />
+        <Metric
+          label="验收标准覆盖"
+          value={
+            <>
+              <NumberTicker value={covered} />/<NumberTicker value={acTotal} />
+            </>
+          }
+          sub="已有有效证据的验收标准"
+        />
+        <Metric label="有效证据" value={<NumberTicker value={validEvidence} />} sub="客户可见且未失效" />
+        <Metric label="待我批准的验收标准" value={<NumberTicker value={pendingAcCount} />} sub="待批准 / 需重审" />
+        <Metric label="进行中变更单" value={<NumberTicker value={openCrCount} />} sub="变更请求" />
       </div>
 
       <Panel title="Go-Live 批准" code="GOL" aside={gl && <StateChip state={gl.state} label={goLiveStateLabel(gl.state)} />}>
@@ -357,7 +434,17 @@ export function ErrorPanel({ text, onRetry }: { text: string; onRetry: () => voi
 }
 
 export function StateChip({ state, label }: { state: string; label?: string }) {
-  return <span className={`chip chip-${state || 'none'}`}>{label || state || '—'}</span>
+  return (
+    <m.span
+      key={state || 'none'}
+      className={`chip chip-${state || 'none'}`}
+      initial={false}
+      animate={{ scale: 1, opacity: 1 }}
+      transition={MOTION_TRANSITIONS.snappy}
+    >
+      {label || state || '—'}
+    </m.span>
+  )
 }
 
 export function Metric({ label, value, sub }: { label: string; value: ReactNode; sub?: ReactNode }) {

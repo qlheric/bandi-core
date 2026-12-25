@@ -1,3 +1,6 @@
+import { m } from 'motion/react'
+import { NumberTicker } from '../motion/NumberTicker'
+import { MOTION_TRANSITIONS } from '../motion/tokens'
 import type { EngagementDetail } from '../types'
 
 export type TargetView = 'overview' | 'ard' | 'evidence' | 'admin'
@@ -228,14 +231,26 @@ export function NextActionBar({
           <span className="who-strip__label">{step.timeoutName}：</span>
           {step.checks.map((ck) => (
             <span key={ck.label} className={`who-chip ${ck.done ? 'is-done' : ''}`}>
-              {ck.done ? '✓' : '○'} {ck.label}
+              <m.span
+                key={ck.done ? 'done' : 'todo'}
+                className="who-chip__glyph"
+                initial={{ scale: 0.76, opacity: 0.5 }}
+                animate={{ scale: 1, opacity: 1 }}
+                transition={MOTION_TRANSITIONS.snappy}
+                aria-hidden="true"
+              >
+                {ck.done ? '✓' : '○'}
+              </m.span>
+              {ck.label}
             </span>
           ))}
         </div>
       </div>
       <div className="next-bar__actions">
         <div className="next-bar__ring" aria-label={`验收覆盖率 ${coverage}%`}>
-          <span>{coverage}%</span>
+          <span>
+            <NumberTicker value={coverage} suffix="%" />
+          </span>
           <small>验收就绪</small>
         </div>
         <button

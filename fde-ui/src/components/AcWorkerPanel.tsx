@@ -9,6 +9,7 @@ import {
 } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from './ActionConfirmModal'
 import { errorText, Panel } from './shared'
+import { NumberTicker } from '../motion/NumberTicker'
 import type { AllowedWorkspaceOption, EngagementDetail } from '../types'
 
 type WorkerMode = 'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'
@@ -44,7 +45,9 @@ export function AcWorkerPanel({
   const [previewSha, setPreviewSha] = useState('')
   const [previewPrompt, setPreviewPrompt] = useState('')
   const [busy, setBusy] = useState(false)
+  const [busyStep, setBusyStep] = useState('')
   const [err, setErr] = useState('')
+  const [errSeq, setErrSeq] = useState(0)
   const [msg, setMsg] = useState('')
   const { promptAction, modalProps } = useConfirmDialog()
 
@@ -90,26 +93,30 @@ export function AcWorkerPanel({
     }
   }, [detail.engagement.engagement_id, acOptions, acId])
 
-  const runAction = async (fn: () => Promise<void>) => {
+  const runAction = async (stepLabel: string, fn: () => Promise<void>) => {
     if (busy) return
     setBusy(true)
+    setBusyStep(stepLabel)
     setErr('')
     setMsg('')
     try {
       await fn()
     } catch (cause: unknown) {
       setErr(errorText(cause))
+      setErrSeq((n) => n + 1)
     } finally {
       setBusy(false)
+      setBusyStep('')
     }
   }
 
   const onPreviewContext = () => {
     if (!acId) {
       setErr('请先选择一个验收标准')
+      setErrSeq((n) => n + 1)
       return
     }
-    void runAction(async () => {
+    void runAction('正在装配四层上下文约束包…', async () => {
       const res = await getAcContextPreview(eid, acId)
       setPreviewSha(res.context_preview.context_sha256)
       setPreviewPrompt(res.context_preview.prompt)
@@ -121,9 +128,10 @@ export function AcWorkerPanel({
     event.preventDefault()
     if (!acId) {
       setErr('请先选择一个验收标准')
+      setErrSeq((n) => n + 1)
       return
     }
-    void runAction(async () => {
+    void runAction(`正在执行 ${acId} 受控核查并落盘产物指纹…`, async () => {
       let extReceipt: Record<string, unknown> | undefined
       if (mode === 'external_cli_receipt') {
         try {
@@ -162,7 +170,7 @@ export function AcWorkerPanel({
       confirmLabel: decision === 'approved' ? '确认独立复核通过' : '确认驳回',
     })
     if (!note) return
-    await runAction(async () => {
+    await runAction(`正在写入 ${runId} 独立复核事件账…`, async () => {
       const res = await reviewAcRun(eid, runId, {
         decision,
         review_note: note,
@@ -175,7 +183,7 @@ export function AcWorkerPanel({
   }
 
   const onPromote = (runId: string) => {
-    void runAction(async () => {
+    void runAction(`正在将 ${runId} 晋升为不可篡改内部证据…`, async () => {
       const res = await promoteAcRunToEvidence(eid, runId, { kind: 'report' })
       const text = `已转为内部验收证据 ${res.evidence.evidence_id}（默认仅内部可见，已写入事件账）`
       setMsg(text)
@@ -196,17 +204,25 @@ export function AcWorkerPanel({
       kicker="受控上下文约束执行 · 跨家族独立复核 · 晋升为证据"
     >
       <ActionConfirmModal {...modalProps} />
-      {err && <p className="admin-error">{err}</p>}
+      {err && <p key={errSeq} className="admin-error is-shake" role="alert">{err}</p>}
       {msg && <p className="admin-ok">{msg}</p>}
+      {busy && (
+        <div className="step-progress" role="status" aria-live="polite" data-testid="ac-worker-progress">
+          <span className="step-progress__label">{busyStep || '正在执行 AI 员工任务…'}</span>
+          <span className="step-progress__track" aria-hidden="true">
+            <i className="step-progress__scan" />
+          </span>
+        </div>
+      )}
       {summary?.status === 'corrupt' && (
         <p className="admin-error">AI 执行账本完整性异常（已阻断）：{summary.error}</p>
       )}
 
       <div className="gate-strip mb-sm">
-        <div><span>累计派单</span><b>{summary?.total_count ?? 0}</b></div>
-        <div><span>待独立复核</span><b>{summary?.pending_review_count ?? 0}</b></div>
-        <div><span>复核通过</span><b>{summary?.approved_count ?? 0}</b></div>
-        <div><span>已转为证据</span><b>{summary?.promoted_count ?? 0}</b></div>
+        <div><span>累计派单</span><b><NumberTicker value={summary?.total_count ?? 0} /></b></div>
+        <div><span>待独立复核</span><b><NumberTicker value={summary?.pending_review_count ?? 0} /></b></div>
+        <div><span>复核通过</span><b><NumberTicker value={summary?.approved_count ?? 0} /></b></div>
+        <div><span>已转为证据</span><b><NumberTicker value={summary?.promoted_count ?? 0} /></b></div>
       </div>
 
       {acOptions.length > 0 ? (

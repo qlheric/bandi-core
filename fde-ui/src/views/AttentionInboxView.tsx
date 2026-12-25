@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { getPortfolioSummary } from '../api'
 import { DataBadge, EmptyState, internalLabel, pendingGateLabels } from '../components/shared'
 import { WorkspaceModule } from '../components/WorkspaceModule'
+import { NumberTicker } from '../motion/NumberTicker'
 import type { EngagementSummary, PortfolioSummary } from '../types'
 
 export type InboxTargetView = 'overview' | 'ard' | 'evidence' | 'admin'
@@ -194,17 +195,23 @@ export function AttentionInboxView({
       <div className="inbox-kpis">
         <div className="inbox-kpi inbox-kpi--danger">
           <span>需你拍板</span>
-          <strong>{needsYou.length}</strong>
+          <strong>
+            <NumberTicker value={needsYou.length} />
+          </strong>
           <small>阻塞放行 / 逾期复盘 / 待准入</small>
         </div>
         <div className="inbox-kpi inbox-kpi--warn">
           <span>推进中</span>
-          <strong>{working.length}</strong>
+          <strong>
+            <NumberTicker value={working.length} />
+          </strong>
           <small>证据补齐与门禁验证中</small>
         </div>
         <div className="inbox-kpi inbox-kpi--ok">
           <span>已稳态</span>
-          <strong>{settled.length}</strong>
+          <strong>
+            <NumberTicker value={settled.length} />
+          </strong>
           <small>交付与运营门禁均已就绪</small>
         </div>
       </div>

@@ -140,19 +140,32 @@ code { font-family: var(--mono); }
   writing-mode: vertical-rl; transform: rotate(180deg);
   font: 600 10.5px/1 var(--mono); letter-spacing: 0.32em; color: var(--rail-ink);
 }
-.rail__nav { display: flex; flex-direction: column; gap: 6px; margin-top: 28px; width: 100%; }
+.rail__nav { position: relative; display: flex; flex-direction: column; gap: 6px; margin-top: 28px; width: 100%; }
 .rail__item {
   width: 100%; border: 0; background: transparent; cursor: pointer;
   display: flex; flex-direction: column; align-items: center; gap: 4px;
   padding: 12px 0 11px; color: var(--rail-muted); border-left: 3px solid transparent;
-  transition: color .16s ease, background .16s ease, border-color .16s ease;
+  transition: color .16s ease, background-color .16s ease, border-color .16s ease, transform .1s ease;
 }
+.rail__item:active:not(:disabled) { transform: scale(0.97); }
 .rail__item span { font: 600 10px/1 var(--mono); letter-spacing: .1em; opacity: .78; }
 .rail__item b { font: 600 12px/1 var(--body); letter-spacing: .04em; }
 .rail__item:hover:not(:disabled) { color: #eef3f8; background: rgba(255, 255, 255, 0.05); }
 .rail__item.is-active {
-  color: var(--rail-active); border-left-color: var(--rail-active);
+  color: var(--rail-active); border-left-color: transparent;
   background: linear-gradient(90deg, rgba(125, 211, 228, 0.16), transparent);
+}
+.sliding-indicator {
+  position: absolute; pointer-events: none; z-index: 2; will-change: transform;
+}
+.sliding-indicator--v {
+  left: 0; top: 0; width: 3px; border-radius: 0 3px 3px 0;
+  background: var(--rail-active);
+  box-shadow: 0 0 8px rgba(125, 211, 228, 0.45);
+}
+.sliding-indicator--h {
+  left: 0; bottom: 0; width: 100px; height: 2px; border-radius: 2px;
+  background: var(--cyan); transform-origin: left center;
 }
 .rail__item:disabled { opacity: .3; cursor: not-allowed; }
 .rail__foot {
@@ -323,11 +336,13 @@ code { font-family: var(--mono); }
 
 /* ── 项目列表 ────────────────────────────────────────── */
 .board__toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
-.tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+.tabs { position: relative; display: flex; gap: 4px; flex-wrap: wrap; padding-bottom: 3px; }
 .tabs button {
   border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--muted);
   padding: 7px 12px; cursor: pointer; font: 600 12.5px/1 var(--body);
+  transition: color .14s ease, background-color .14s ease, border-color .14s ease, transform .1s ease;
 }
+.tabs button:active { transform: scale(0.98); }
 .tabs button:hover { color: var(--ink); background: var(--panel-2); }
 .tabs button.is-active {
   color: var(--cyan); border-color: var(--line); background: var(--panel);
@@ -363,8 +378,13 @@ code { font-family: var(--mono); }
 
 .progress { display: flex; flex-direction: column; gap: 6px; }
 .progress__bar { height: 5px; border-radius: 3px; background: var(--slot-deep); overflow: hidden; border: 1px solid var(--line-soft); }
-.progress__bar span { display: block; height: 100%; background: linear-gradient(90deg, var(--cyan-dim), var(--cyan)); }
-.progress__text { font: 600 11.5px/1 var(--mono); color: var(--steel); }
+.progress__bar span {
+  display: block; width: 100%; height: 100%;
+  transform-origin: left center;
+  background: linear-gradient(90deg, var(--cyan-dim), var(--cyan));
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.progress__text { font: 600 11.5px/1 var(--mono); color: var(--steel); font-variant-numeric: tabular-nums; }
 
 /* ── 金属质感卡片面板 ────────────────────────────────── */
 .board__aside { display: flex; flex-direction: column; gap: 14px; }
@@ -682,15 +702,58 @@ code { font-family: var(--mono); }
   background: var(--slot-deep); color: var(--ink); font: 500 12px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
 }
 
-/* ── 原生模态认证弹窗 (<dialog>, Modern Web Guidance) ── */
+/* ── 原生模态认证弹窗 (<dialog>, Modern Web Guidance @starting-style) ── */
 dialog.auth-dialog:modal {
   overscroll-behavior: contain;
 }
+dialog.auth-dialog {
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transition-behavior: allow-discrete;
+}
+dialog.auth-dialog[open] {
+  opacity: 1;
+}
+@starting-style {
+  dialog.auth-dialog[open] {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  dialog.auth-dialog {
+    transform: scale(0.96) translateY(6px);
+  }
+  dialog.auth-dialog[open] {
+    transform: scale(1) translateY(0);
+  }
+  @starting-style {
+    dialog.auth-dialog[open] {
+      opacity: 0;
+      transform: scale(0.96) translateY(6px);
+    }
+  }
+}
 dialog.auth-dialog::backdrop {
-  background: rgba(14, 20, 28, 0.56);
-  backdrop-filter: blur(4px);
+  background-color: rgba(14, 20, 28, 0);
+  backdrop-filter: blur(0px);
   overflow: hidden;
   overscroll-behavior: contain;
+  transition-property: background-color, backdrop-filter, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
+}
+dialog.auth-dialog[open]::backdrop {
+  background-color: rgba(14, 20, 28, 0.56);
+  backdrop-filter: blur(4px);
+}
+@starting-style {
+  dialog.auth-dialog[open]::backdrop {
+    background-color: rgba(14, 20, 28, 0);
+    backdrop-filter: blur(0px);
+  }
 }
 .auth-dialog {
   width: min(500px, calc(100vw - 32px));
@@ -871,21 +934,36 @@ dialog.auth-dialog::backdrop {
   overscroll-behavior: contain;
 }
 .sheet {
+  position: relative;
   height: 100%; width: min(560px, 94vw);
   background: var(--panel); color: var(--ink);
   border-left: 1px solid var(--line);
   box-shadow: -12px 0 32px rgba(15, 23, 42, 0.24);
   display: flex; flex-direction: column;
   overscroll-behavior: contain;
-  transform: translateX(0);
-  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
 }
 .sheet--sm { width: min(440px, 94vw); }
 .sheet--lg { width: min(680px, 96vw); }
+.sheet__drag-rail {
+  position: absolute; left: 0; top: 0; bottom: 0; width: 12px;
+  cursor: ew-resize; touch-action: none; z-index: 3;
+}
+.sheet__drag-rail::after {
+  content: ""; position: absolute; left: 4px; top: 50%;
+  width: 3px; height: 42px; margin-top: -21px; border-radius: 999px;
+  background: var(--line); opacity: 0.55;
+  transition: opacity 0.15s ease, background-color 0.15s ease;
+}
+.sheet__drag-rail:hover::after, .sheet.is-dragging .sheet__drag-rail::after {
+  opacity: 1; background: var(--cyan);
+}
 .sheet__head {
   display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
   padding: 18px 20px 14px; border-bottom: 1px solid var(--line-soft);
+  cursor: grab; touch-action: pan-y; user-select: none;
 }
+.sheet.is-dragging .sheet__head { cursor: grabbing; }
 .sheet__title { margin: 4px 0 0; font-size: 18px; line-height: 1.3; }
 .sheet__sub { margin: 6px 0 0; font-size: 12.5px; color: var(--ink-dim); }
 .sheet__body { flex: 1; overflow-y: auto; padding: 18px 20px 28px; overscroll-behavior: contain; }
@@ -904,6 +982,15 @@ dialog.auth-dialog::backdrop {
   box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
   font-size: 13px; line-height: 1.4;
 }
+.toast__glyph {
+  width: 20px; height: 20px; border-radius: 50%;
+  display: grid; place-items: center; flex-shrink: 0;
+  font: 700 11px/1 var(--mono);
+}
+.toast__glyph--ok { background: var(--green-soft); color: var(--green-ink); border: 1px solid var(--green); }
+.toast__glyph--error { background: var(--red-soft); color: var(--red-ink); border: 1px solid var(--red); }
+.toast__glyph--info { background: var(--cyan-soft); color: var(--cyan); border: 1px solid var(--line-hot); }
+.toast__text { flex: 1; min-width: 0; }
 .toast--ok { border-left: 3px solid var(--ok); }
 .toast--error { border-left: 3px solid var(--red); }
 .toast--info { border-left: 3px solid var(--cyan, #2563eb); }
@@ -963,9 +1050,59 @@ dialog.auth-dialog::backdrop {
 }
 .ext-row { display: grid; grid-template-columns: 1fr 5rem 1fr 1fr auto; gap: 0.35rem; }
 
+/* ── Phase 2：动效细节 / AI 步进条 / 报错微抖 / 长列表满帧 ── */
+.view-stage { min-width: 0; }
+.num-ticker, .metric__value, .gate-strip b { font-variant-numeric: tabular-nums; }
+.who-chip, .pill, .gate-item, .stage-track__node, .next-bar {
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.who-chip__glyph { display: inline-block; margin-right: 2px; }
+.ws-module__toggle { display: inline-flex; align-items: center; gap: 5px; }
+.ws-module__chevron {
+  display: inline-block;
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.ws-module__chevron.is-open { transform: rotate(90deg); }
+
+.step-progress {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 10px 12px; margin-bottom: 10px;
+  border: 1px solid var(--line-hot); border-radius: 5px;
+  background: var(--cyan-soft);
+}
+.step-progress__label { font: 600 12px/1.3 var(--mono); color: var(--cyan); }
+.step-progress__track {
+  position: relative; display: block; height: 3px; border-radius: 999px;
+  background: var(--slot-deep); overflow: hidden;
+}
+.step-progress__scan {
+  position: absolute; inset: 0; width: 42%;
+  background: linear-gradient(90deg, transparent, var(--cyan), transparent);
+  animation: topbar-scan 1.05s ease-in-out infinite;
+}
+
+.timeline__item:nth-child(n + 8),
+.rows .row:nth-child(n + 10),
+.admin-table .admin-row:nth-child(n + 10) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 76px;
+}
+
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
 @keyframes scan { 0% { transform: translateX(-100%); } 100% { transform: translateX(200%); } }
 @keyframes topbar-scan { 0% { transform: translateX(-100%); } 100% { transform: translateX(360%); } }
+@keyframes field-shake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-4px); }
+  50% { transform: translateX(4px); }
+  75% { transform: translateX(-2px); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .is-shake {
+    animation: field-shake 0.18s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+  }
+}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
@@ -991,6 +1128,7 @@ dialog.auth-dialog::backdrop {
   .rail__nav { flex-direction: row; margin: 0; width: auto; gap: 2px; flex-wrap: wrap; }
   .rail__item { width: 58px; padding: 8px 0; border-left: 0; border-bottom: 2px solid transparent; }
   .rail__item.is-active { border-left: 0; border-bottom-color: var(--rail-active); }
+  .sliding-indicator--v { display: none; }
   .topbar { padding: 8px 16px; }
   .topbar__id > span:last-child, .topbar__clock { display: none; }
   .main { padding: 20px 16px 48px; }

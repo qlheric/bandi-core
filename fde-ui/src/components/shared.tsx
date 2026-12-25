@@ -168,7 +168,7 @@ export function Metric({
   tone = 'cyan',
 }: {
   label: string
-  value: string
+  value: React.ReactNode
   hint: string
   tone?: 'cyan' | 'amber' | 'red' | 'green'
 }) {
@@ -210,11 +210,11 @@ export function DataBadge({ level }: { level: DataLevel }) {
 }
 
 export function Progress({ covered, total }: { covered: number; total: number }) {
-  const pct = total ? Math.round((covered / total) * 100) : 0
+  const ratio = total ? Math.max(0, Math.min(1, covered / total)) : 0
   return (
     <div className="progress">
       <div className="progress__bar">
-        <span style={{ width: `${pct}%` }} />
+        <span style={{ transform: `scaleX(${ratio})` }} />
       </div>
       <span className="progress__text">
         {covered}/{total} AC

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type React from 'react'
 import { activateEngagement, createEngagement, getPortfolioSummary, runPortfolioPatrol } from '../api'
 import {
@@ -12,6 +12,8 @@ import {
   Progress,
 } from '../components/shared'
 import { SlideOverSheet } from '../components/SlideOverSheet'
+import { NumberTicker } from '../motion/NumberTicker'
+import { SlidingIndicator } from '../motion/SlidingIndicator'
 import type { DataLevel, EngagementSummary, PortfolioPatrolResult, PortfolioSummary } from '../types'
 
 function needsAttention(item: EngagementSummary): boolean {
@@ -73,6 +75,9 @@ export function ListView({
   const [compliancePath, setCompliancePath] = useState('脱敏离线包+私有化部署')
   const [createBusy, setCreateBusy] = useState(false)
   const [createErr, setCreateErr] = useState('')
+  const [errSeq, setErrSeq] = useState(0)
+  const tabsRef = useRef<HTMLDivElement>(null)
+  const createFormRef = useRef<HTMLFormElement>(null)
 
   // 多项目经营驾驶舱与批量回归巡检
   const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null)
@@ -135,6 +140,8 @@ export function ListView({
       createdId = res.engagement.engagement_id
     } catch (cause: unknown) {
       setCreateErr(`创建失败：${errorText(cause)}`)
+      setErrSeq((n) => n + 1)
+      createFormRef.current?.querySelector<HTMLElement>('input, select, textarea')?.focus()
       setCreateBusy(false)
       return
     }
@@ -196,7 +203,8 @@ export function ListView({
   return (
     <div className="board" data-testid="view-project-list">
       <div className="board__toolbar">
-        <div className="tabs">
+        <div ref={tabsRef} className="tabs">
+          <SlidingIndicator containerRef={tabsRef} activeKey={filter} orientation="horizontal" />
           {(
             [
               ['all', '全部'],
@@ -240,7 +248,7 @@ export function ListView({
         width="md"
         onClose={() => setSheetOpen(false)}
       >
-        <form className="admin-form" onSubmit={(e) => void onCreate(e)} data-testid="create-engagement-form">
+        <form ref={createFormRef} className="admin-form" onSubmit={(e) => void onCreate(e)} data-testid="create-engagement-form">
           <label className="admin-field">
             <span>租户编号</span>
             <input
@@ -324,7 +332,7 @@ export function ListView({
             </div>
           )}
 
-          {createErr && <p className="admin-error">{createErr}</p>}
+          {createErr && <p key={errSeq} className="admin-error is-shake" role="alert">{createErr}</p>}
           <div className="admin-row__actions">
             <button
               className="admin-btn admin-btn--primary"
@@ -406,18 +414,33 @@ export function ListView({
             <div className="metric-grid">
               <Metric
                 label="交付项目"
-                value={String(portfolio ? portfolio.total_engagements : items.length).padStart(2, '0')}
+                value={<NumberTicker value={portfolio ? portfolio.total_engagements : items.length} pad={2} />}
                 hint={portfolio ? `强监管实测 ${portfolio.l3_real_acceptance_count}` : '总项目数'}
               />
               <Metric
                 label="验收就绪"
-                value={`${portfolio ? Math.round(portfolio.ac_coverage_ratio * 100) : items.length ? Math.round((items.reduce((n, i) => n + i.ac_covered, 0) / Math.max(1, items.reduce((n, i) => n + i.ac_total, 0))) * 100) : 0}%`}
+                value={
+                  <NumberTicker
+                    value={
+                      portfolio
+                        ? Math.round(portfolio.ac_coverage_ratio * 100)
+                        : items.length
+                          ? Math.round(
+                              (items.reduce((n, i) => n + i.ac_covered, 0) /
+                                Math.max(1, items.reduce((n, i) => n + i.ac_total, 0))) *
+                                100,
+                            )
+                          : 0
+                    }
+                    suffix="%"
+                  />
+                }
                 hint={portfolio ? `放行就绪 ${portfolio.gates_health.release_ready_count} / 运营就绪 ${portfolio.gates_health.operate_ready_count}` : '全部项目'}
                 tone="green"
               />
               <Metric
                 label="风险告警"
-                value={String(riskSum).padStart(2, '0')}
+                value={<NumberTicker value={riskSum} pad={2} />}
                 hint={portfolio ? `回归 ${portfolio.risk_counters.eval_regression_count} · 巡检 ${portfolio.risk_counters.patrol_alert_count}` : '待处理告警'}
                 tone={riskSum > 0 ? 'red' : 'amber'}
               />
