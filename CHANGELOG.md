@@ -3,6 +3,17 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v2.1.0] - 2026-12-26
+
+### Dynamic Module Workbench, Unified Motion Language, Bounded Async WorkerRuntime & Pluggable Worker SPI
+- **Phase 0 stabilization & allowed-workspaces whitelist**: Eliminated 1Hz root re-renders (`ClockBadge`), fixed list navigation double-flash and cross-project draft bleed (`key={engagement_id}`), added `GET /api/fde/allowed-workspaces` opaque read-only workspace selector, replaced `window.confirm` with native `<dialog>` modals across `fde-ui` & `fde-portal`, and added true drag-and-drop upload in `fde-portal`.
+- **Phase 1 Dynamic Module Workbench IA & Chinese copy overhaul**: Re-architected `fde-ui` into Global Domain (`待我处理` Attention Inbox / `全部项目` / `全局治理`) + 4 Project Workstations (`01 态势总览` / `02 资料与需求` / `03 AI 工位与证据` / `04 发布与签收`), introduced Dark Cockpit `<WorkspaceModule>`, MEL gate split, WHO checklists, `SlideOverSheet` drawers, and `ToastHost`; verified via 1st Claude Code high-effort read-only UX review.
+- **Phase 2 Unified dual-frontend motion language & Node CDP perf gates**: Pinned `motion@12.43.0` offline with async `LazyMotion` (`domAnimation` + `strict`) and `<MotionConfig reducedMotion="user">`, shipped 9 state-change motion patterns (`NumberTicker`, `SlidingIndicator`, compositor progress, drag-to-dismiss sheets), and added automated contract + real-Chrome Node CDP perf gates (`fde-ui` CLS `0.000018`, P95 `2.8ms`, gzip `155.69 KiB`; `fde-portal` CLS `0.000299`, P95 `4.2ms`, gzip `97.05 KiB`).
+- **Phase 3 Bounded async `WorkerRuntime`, pluggable `Worker SPI`, cross-family AI review & sandboxed prototype preview**:
+  - Added `v2/fde/worker_runtime.py` (isolated `ThreadPoolExecutor`, disk state machine `.job.json` + monotonic `events.jsonl`, atomic cancel-before-commit & child process tree cleanup, restart orphan `interrupted` recovery, Windows NTFS locked reads, bounded short-long poll `wait_ms <= 4000` with `< 50ms` `drain_event` fast-exit) and `v2/fde/worker_spi.py` (`LocalDeterministicAdapter`, `LocalModelReadonlyAdapter`, L1-only fail-closed `ExternalL1Adapter`).
+  - Shipped read-only archaeology + draft ARD (`POST .../archaeology`), true cross-family read-only AI review (`POST .../ai-review`, `review-artifact.md` + SHA-256 + `events.jsonl` independent target + split AI/human four-eyes badges), offline safe HTML prototype preview (`HTMLParser`-based zero-external-link CSP injection + `<iframe srcDoc sandbox="allow-scripts">` with no `allow-same-origin` + quick feedback promotion), CLI `ac-job-{start,tail,cancel}`, and Alma collapsible Transcript UI.
+  - Verified with **3,646 unit tests passed (4 skipped, 0 failed)**, **9/9 real-Chrome Node CDP E2E suites passed**, 2nd Claude Code high-effort read-only audit (10/10 findings resolved), and all schema/supply-chain/policy/eight-step gates exit 0.
+
 ## [v2.0.0] - 2026-12-25
 
 ### Context-Engineered Repo Intake, Constrained AC AI Worker Loop & Stage-Focused Workbench
