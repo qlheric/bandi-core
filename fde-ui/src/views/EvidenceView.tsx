@@ -264,7 +264,13 @@ export function EvidenceView({
         id="module-ac-worker"
         className={`panel-span-full ${highlightedAnchor === 'module-ac-worker' ? 'anchor-highlight' : ''}`}
       >
-        <AcWorkerPanel detail={detail} initialAcId={initialAcId} onChanged={onChanged} onNotify={onNotify} />
+        <AcWorkerPanel
+          key={detail.engagement.engagement_id}
+          detail={detail}
+          initialAcId={initialAcId}
+          onChanged={onChanged}
+          onNotify={onNotify}
+        />
       </div>
 
       <SlideOverSheet

@@ -595,7 +595,36 @@
         "approved_count": { "type": "integer", "minimum": 0 },
         "promoted_count": { "type": "integer", "minimum": 0 },
         "pending_review_count": { "type": "integer", "minimum": 0 },
-        "runs": { "type": "array" }
+        "runs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "run_id": { "type": "string" },
+              "ac_id": { "type": "string" },
+              "status": { "type": "string" },
+              "ai_review": {
+                "anyOf": [
+                  { "type": "null" },
+                  {
+                    "type": "object",
+                    "required": ["verdict", "verifier_agent_id", "verifier_model_family", "cross_family_verified", "review_artifact_sha256", "ai_review_sha256"],
+                    "properties": {
+                      "verdict": { "type": "string", "enum": ["pass", "warn", "fail"] },
+                      "verifier_agent_id": { "type": "string" },
+                      "verifier_model_family": { "type": "string" },
+                      "verifier_mode": { "type": "string" },
+                      "cross_family_verified": { "type": "boolean" },
+                      "review_artifact_ref": { "type": "string" },
+                      "review_artifact_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                      "ai_review_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
       }
     }
   }

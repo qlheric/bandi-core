@@ -1,7 +1,11 @@
 import type {
+  AcAiReview,
+  AcWorkerJob,
+  AcWorkerJobEventsResponse,
   AcWorkerRun,
   ActivateEngagementInput,
   AllowedWorkspacesResponse,
+  ArchaeologyResult,
   Ard,
   AssessChangeRequestInput,
   ChangeRequest,
@@ -29,6 +33,7 @@ import type {
   PocContract,
   PostLaunchReview,
   PostReviewInput,
+  PrototypeSafePreview,
   PublishResponse,
   RecordShadowRunInput,
   ReleasePreview,
@@ -164,8 +169,8 @@ async function errorFromResponse(response: Response): Promise<ApiError> {
   return new ApiError(response.status, 'http_error', fallback)
 }
 
-async function getJson<T>(path: string): Promise<T> {
-  return requestJson<T>(path, false, 'GET')
+async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  return requestJson<T>(path, false, 'GET', undefined, signal)
 }
 
 async function postJson<T>(path: string, body: unknown): Promise<T> {
@@ -177,6 +182,7 @@ async function requestJson<T>(
   retried: boolean,
   method: 'GET' | 'POST' = 'GET',
   body?: unknown,
+  externalSignal?: AbortSignal,
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   const token = storedConsoleToken()
@@ -188,7 +194,23 @@ async function requestJson<T>(
     headers['Content-Type'] = 'application/json'
     payload = JSON.stringify(body ?? {})
   }
-  const response = await fetch(path, { method, headers, body: payload })
+  const controller = new AbortController()
+  const onExternalAbort = () => controller.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort()
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
+  const timeoutId = window.setTimeout(() => controller.abort(), 60000)
+  let response: Response
+  try {
+    response = await fetch(path, { method, headers, body: payload, signal: controller.signal })
+  } finally {
+    window.clearTimeout(timeoutId)
+    externalSignal?.removeEventListener('abort', onExternalAbort)
+  }
   if (response.status === 401) {
     if (!retried) {
       const hadToken = Boolean(token)
@@ -197,9 +219,13 @@ async function requestJson<T>(
       if (value) {
         storeConsoleToken(value)
         if (method === 'GET') {
-          return requestJson<T>(path, true)
+          return externalSignal
+            ? requestJson<T>(path, true, 'GET', undefined, externalSignal)
+            : requestJson<T>(path, true)
         }
-        return requestJson<T>(path, true, method, body)
+        return externalSignal
+          ? requestJson<T>(path, true, method, body, externalSignal)
+          : requestJson<T>(path, true, method, body)
       }
     }
     throw new Error('401 Unauthorized')
@@ -1032,5 +1058,80 @@ export async function promoteAcRunToEvidence(
   return postJson(
     `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/${encodeURIComponent(runId)}/promote`,
     input ?? {},
+  )
+}
+
+// ---------------------------------------------------------------- Phase 3：有界异步 Worker、跨家族实审、自动考古与安全原型试看
+
+export async function startAcJob(
+  id: string,
+  input: {
+    ac_id: string
+    mode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'
+    fde_role?: string
+    instruction?: string
+    workspace?: string
+    search_query?: string
+    pinned_agent_id?: string
+    external_receipt?: Record<string, unknown>
+    auto_ai_review?: boolean
+  },
+): Promise<{ job: AcWorkerJob; run_id: string }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/jobs`, input)
+}
+
+export async function listAcJobs(id: string): Promise<{ jobs: AcWorkerJob[] }> {
+  return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/jobs`)
+}
+
+export async function pollAcJobEvents(
+  id: string,
+  runId: string,
+  opts?: { after_seq?: number; wait_ms?: number; signal?: AbortSignal },
+): Promise<AcWorkerJobEventsResponse> {
+  const params = new URLSearchParams()
+  if (opts?.after_seq !== undefined) params.set('after_seq', String(opts.after_seq))
+  if (opts?.wait_ms !== undefined) params.set('wait_ms', String(opts.wait_ms))
+  const qs = params.toString()
+  return getJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/jobs/${encodeURIComponent(runId)}/events${qs ? `?${qs}` : ''}`,
+    opts?.signal,
+  )
+}
+
+export async function cancelAcJob(
+  id: string,
+  runId: string,
+): Promise<{ job: AcWorkerJob; idempotent: boolean }> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/jobs/${encodeURIComponent(runId)}/cancel`,
+    {},
+  )
+}
+
+export async function runAcAiReview(
+  id: string,
+  runId: string,
+  input?: { reviewer_agent_id?: string },
+): Promise<{ ac_run: AcWorkerRun; ai_review: AcAiReview }> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/${encodeURIComponent(runId)}/ai-review`,
+    input ?? {},
+  )
+}
+
+export async function runRepoArchaeology(
+  id: string,
+  input: { repo_path: string; apply?: boolean; generate_ard_draft?: boolean; max_files?: number },
+): Promise<{ archaeology: ArchaeologyResult }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/archaeology`, input)
+}
+
+export async function getPrototypeSafePreview(
+  id: string,
+  prototypeId: string,
+): Promise<{ preview: PrototypeSafePreview }> {
+  return getJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/prototypes/${encodeURIComponent(prototypeId)}/preview`,
   )
 }

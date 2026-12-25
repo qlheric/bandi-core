@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
 from v2.fde import ac_worker as fde_ac_worker
 from v2.fde import context_ledger as fde_ctx
 from v2.fde import repo_intake as fde_repo_intake
+from v2.fde import worker_runtime as fde_worker_rt
 
 from .common import emit
 
@@ -102,6 +104,31 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_ap.add_argument("--evidence-id", default="")
     p_ap.add_argument("--kind", default="report")
     p_ap.add_argument("--actor", default="fde@local")
+
+    p_js = sub.add_parser("ac-job-start", parents=[common], help="异步投递 AC 级 AI 员工有界后台作业（Phase 3）")
+    p_js.add_argument("engagement")
+    p_js.add_argument("--ac", required=True, help="目标 AC ID")
+    p_js.add_argument("--mode", default="deterministic_workspace_check", choices=fde_ac_worker.EXECUTION_MODES)
+    p_js.add_argument("--role", default="builder")
+    p_js.add_argument("--instruction", default="")
+    p_js.add_argument("--workspace", default="")
+    p_js.add_argument("--search-query", default="")
+    p_js.add_argument("--pin-agent", default="")
+    p_js.add_argument("--receipt-file", default="")
+    p_js.add_argument("--no-ai-review", action="store_true", default=False)
+    p_js.add_argument("--wait", action="store_true", default=False, help="同步等待至作业进入终态再返回")
+    p_js.add_argument("--actor", default="fde@local")
+
+    p_jt = sub.add_parser("ac-job-tail", parents=[common], help="按游标读取异步 AC 作业折叠事件流（短长轮询上限 4000ms）")
+    p_jt.add_argument("engagement")
+    p_jt.add_argument("run_id")
+    p_jt.add_argument("--after-seq", type=int, default=0)
+    p_jt.add_argument("--wait-ms", type=int, default=0)
+
+    p_jc = sub.add_parser("ac-job-cancel", parents=[common], help="幂等取消异步 AC 作业")
+    p_jc.add_argument("engagement")
+    p_jc.add_argument("run_id")
+    p_jc.add_argument("--actor", default="fde@local")
 
 
 def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | None:
@@ -274,6 +301,80 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             res,
             as_json,
             f"已晋升为内部 AC 绑定证据 {res['evidence']['evidence_id']}（ac={res['ac_run']['ac_id']}, visibility=internal）",
+        )
+        return 0
+
+    if cmd == "ac-job-start":
+        ext_rec = None
+        if args.receipt_file:
+            try:
+                raw_text = Path(args.receipt_file).read_text(encoding="utf-8")
+                parsed_rec = json.loads(raw_text)
+                if not isinstance(parsed_rec, dict):
+                    raise ValueError("回执 JSON 顶层必须是对象")
+                ext_rec = parsed_rec
+            except (OSError, ValueError) as exc:
+                print(f"[error] 读取或解析 --receipt-file 失败：{exc}", file=sys.stderr)
+                return 2
+        rt = fde_worker_rt.WorkerRuntime(data_dir)
+        timed_out = False
+        try:
+            job = rt.start_ac_job(
+                args.engagement,
+                ac_id=args.ac,
+                mode=args.mode,
+                fde_role=args.role,
+                instruction=args.instruction,
+                workspace=args.workspace or None,
+                search_query=args.search_query,
+                pinned_agent_id=args.pin_agent,
+                external_receipt=ext_rec,
+                auto_ai_review=not bool(args.no_ai_review),
+                actor=args.actor,
+            )
+            if args.wait:
+                job = rt.wait_for_job(args.engagement, job["run_id"], timeout_s=30.0)
+                if job.get("status") not in fde_worker_rt.TERMINAL_JOB_STATES:
+                    timed_out = True
+        finally:
+            rt.shutdown(wait=not timed_out)
+        emit(
+            {"job": job, "timed_out": timed_out},
+            as_json,
+            f"异步 AC 作业 {job['run_id']}（status={job['status']}, ac={job['ac_id']}, adapter={job['adapter_id']}"
+            + (", wait_timeout=30s 仍在后台执行" if timed_out else "")
+            + "）",
+        )
+        return 0
+
+    if cmd == "ac-job-tail":
+        rt = fde_worker_rt.WorkerRuntime(data_dir)
+        try:
+            res = rt.poll_job_events(
+                args.engagement,
+                args.run_id,
+                after_seq=int(args.after_seq),
+                wait_ms=int(args.wait_ms),
+            )
+        finally:
+            rt.shutdown(wait=False)
+        emit(
+            res,
+            as_json,
+            f"作业 {args.run_id}（status={res['job']['status']}，新增事件 {len(res['events'])} 条，next_seq={res['next_seq']}）",
+        )
+        return 0
+
+    if cmd == "ac-job-cancel":
+        rt = fde_worker_rt.WorkerRuntime(data_dir)
+        try:
+            res = rt.cancel_job(args.engagement, args.run_id, actor=args.actor)
+        finally:
+            rt.shutdown(wait=False)
+        emit(
+            res,
+            as_json,
+            f"已请求取消作业 {args.run_id}（status={res['job']['status']}, idempotent={res['idempotent']}）",
         )
         return 0
 

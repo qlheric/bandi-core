@@ -1,16 +1,27 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type React from 'react'
+import { m } from 'motion/react'
 import {
-  dispatchAcRun,
+  cancelAcJob,
   getAcContextPreview,
+  listAcJobs,
   listAllowedWorkspaces,
+  pollAcJobEvents,
   promoteAcRunToEvidence,
   reviewAcRun,
+  runAcAiReview,
+  startAcJob,
 } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from './ActionConfirmModal'
 import { errorText, Panel } from './shared'
 import { NumberTicker } from '../motion/NumberTicker'
-import type { AllowedWorkspaceOption, EngagementDetail } from '../types'
+import { MOTION_TRANSITIONS } from '../motion/tokens'
+import type {
+  AcWorkerJob,
+  AcWorkerJobEvent,
+  AllowedWorkspaceOption,
+  EngagementDetail,
+} from '../types'
 
 type WorkerMode = 'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'
 
@@ -19,6 +30,24 @@ const MODE_LABELS: Record<WorkerMode, string> = {
   local_readonly_loop: '私有化本地模型只读循环',
   external_cli_receipt: '外部跨家族 CLI 回执接入（仅 L1）',
 }
+
+const JOB_STATUS_LABELS: Record<AcWorkerJob['status'], string> = {
+  queued: '排队中',
+  running: '后台执行中',
+  awaiting_review: '待独立人类复核',
+  completed: '已完成复核',
+  failed: '执行失败',
+  cancelled: '已取消',
+  interrupted: '服务重启中断（可重试）',
+}
+
+const TERMINAL_STATES = new Set<AcWorkerJob['status']>([
+  'awaiting_review',
+  'completed',
+  'failed',
+  'cancelled',
+  'interrupted',
+])
 
 export function AcWorkerPanel({
   detail,
@@ -37,6 +66,7 @@ export function AcWorkerPanel({
   const acOptions = detail.acceptance
   const [acId, setAcId] = useState(initialAcId || acOptions[0]?.ac_id || '')
   const [mode, setMode] = useState<WorkerMode>('deterministic_workspace_check')
+  const [autoAiReview, setAutoAiReview] = useState(true)
   const [allowedWorkspaces, setAllowedWorkspaces] = useState<AllowedWorkspaceOption[]>([])
   const [workspace, setWorkspace] = useState('')
   const [customSubdir, setCustomSubdir] = useState('')
@@ -49,10 +79,97 @@ export function AcWorkerPanel({
   const [err, setErr] = useState('')
   const [errSeq, setErrSeq] = useState(0)
   const [msg, setMsg] = useState('')
+
+  // Phase 3：Alma 式单任务折叠 Transcript 作业态与游标短长轮询
+  const [activeJob, setActiveJob] = useState<AcWorkerJob | null>(null)
+  const [transcript, setTranscript] = useState<AcWorkerJobEvent[]>([])
+  const [recentJobs, setRecentJobs] = useState<AcWorkerJob[]>([])
+  const [cancelling, setCancelling] = useState(false)
+  const [drainingPaused, setDrainingPaused] = useState(false)
+  const pollRunRef = useRef(0)
+  const pollAbortRef = useRef<AbortController | null>(null)
+  const onChangedRef = useRef(onChanged)
+  const onNotifyRef = useRef(onNotify)
+  onChangedRef.current = onChanged
+  onNotifyRef.current = onNotify
+
   const { promptAction, modalProps } = useConfirmDialog()
+
+  const streamJobEvents = useCallback(
+    async (runId: string) => {
+      pollAbortRef.current?.abort()
+      const controller = new AbortController()
+      pollAbortRef.current = controller
+      const token = ++pollRunRef.current
+      let cursor = 0
+      setTranscript([])
+      setDrainingPaused(false)
+      while (pollRunRef.current === token) {
+        try {
+          const res = await pollAcJobEvents(eid, runId, {
+            after_seq: cursor,
+            wait_ms: 1500,
+            signal: controller.signal,
+          })
+          if (pollRunRef.current !== token) return
+          setActiveJob(res.job)
+          if (res.events.length > 0) {
+            setTranscript((prev) => {
+              const seen = new Set(prev.map((e) => e.seq))
+              const merged = [...prev]
+              for (const ev of res.events) {
+                if (!seen.has(ev.seq)) merged.push(ev)
+              }
+              return merged
+            })
+            cursor = res.next_seq
+          }
+          if (res.terminal) {
+            setDrainingPaused(false)
+            setRecentJobs((prev) => [res.job, ...prev.filter((j) => j.run_id !== res.job.run_id)].slice(0, 6))
+            if (res.job.status === 'awaiting_review') {
+              const text = `异步作业 ${res.job.run_id} 已完成并进入待独立复核${res.job.ai_review_verdict ? `（跨家族 AI 实审：${res.job.ai_review_verdict}）` : ''}`
+              setMsg(text)
+              onNotifyRef.current?.('ok', text)
+            } else if (res.job.status === 'failed') {
+              setErr(`作业执行失败：${res.job.error_message || res.job.error_code}`)
+              setErrSeq((n) => n + 1)
+            } else if (res.job.status === 'cancelled') {
+              setMsg(`作业 ${res.job.run_id} 已取消`)
+              onNotifyRef.current?.('info', `作业 ${res.job.run_id} 已取消`)
+            }
+            onChangedRef.current?.()
+            return
+          }
+          if (res.draining) {
+            setDrainingPaused(true)
+            setMsg('服务正在优雅排空重启中，实时事件流已暂停；请稍后点击「重新连接进度」或刷新页面续接。')
+            return
+          }
+        } catch (cause: unknown) {
+          if (pollRunRef.current !== token || controller.signal.aborted) return
+          setErr(`读取作业事件流失败：${errorText(cause)}`)
+          setErrSeq((n) => n + 1)
+          return
+        }
+      }
+    },
+    [eid],
+  )
 
   useEffect(() => {
     let alive = true
+    pollRunRef.current += 1
+    pollAbortRef.current?.abort()
+    setActiveJob(null)
+    setTranscript([])
+    setRecentJobs([])
+    setDrainingPaused(false)
+    setPreviewSha('')
+    setPreviewPrompt('')
+    setErr('')
+    setMsg('')
+
     listAllowedWorkspaces(eid)
       .then((res) => {
         if (!alive) return
@@ -70,10 +187,25 @@ export function AcWorkerPanel({
           },
         ])
       })
+    listAcJobs(eid)
+      .then((res) => {
+        if (!alive) return
+        const rows = res.jobs ?? []
+        setRecentJobs(rows.slice(0, 6))
+        if (rows.length > 0 && !TERMINAL_STATES.has(rows[0].status)) {
+          setActiveJob(rows[0])
+          void streamJobEvents(rows[0].run_id)
+        }
+      })
+      .catch(() => {
+        /* 无历史异步作业时不阻断主面板 */
+      })
     return () => {
       alive = false
+      pollRunRef.current += 1
+      pollAbortRef.current?.abort()
     }
-  }, [eid])
+  }, [eid, streamJobEvents])
 
   useEffect(() => {
     if (dataLevel !== 'L1' && mode === 'external_cli_receipt') {
@@ -124,39 +256,74 @@ export function AcWorkerPanel({
     })
   }
 
-  const onDispatch = (event: React.FormEvent) => {
-    event.preventDefault()
-    if (!acId) {
+  const dispatchAsyncJob = async (override?: { ac_id?: string; mode?: WorkerMode; instruction?: string }) => {
+    const targetAc = override?.ac_id || acId
+    const targetMode = override?.mode || mode
+    const targetInstr = override?.instruction !== undefined ? override.instruction : instruction
+    if (!targetAc) {
       setErr('请先选择一个验收标准')
       setErrSeq((n) => n + 1)
       return
     }
-    void runAction(`正在执行 ${acId} 受控核查并落盘产物指纹…`, async () => {
-      let extReceipt: Record<string, unknown> | undefined
-      if (mode === 'external_cli_receipt') {
-        try {
-          const parsed = JSON.parse(receiptJson)
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            throw new Error('回执必须是 JSON 对象')
-          }
-          extReceipt = parsed as Record<string, unknown>
-        } catch (parseErr: unknown) {
-          throw new Error(`外部回执 JSON 解析失败：${parseErr instanceof Error ? parseErr.message : String(parseErr)}`)
+    let extReceipt: Record<string, unknown> | undefined
+    if (targetMode === 'external_cli_receipt') {
+      try {
+        const parsed = JSON.parse(receiptJson)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('回执必须是 JSON 对象')
         }
+        extReceipt = parsed as Record<string, unknown>
+      } catch (parseErr: unknown) {
+        setErr(`外部回执 JSON 解析失败：${parseErr instanceof Error ? parseErr.message : String(parseErr)}`)
+        setErrSeq((n) => n + 1)
+        return
       }
-      const resolvedWorkspace =
-        workspace === '__custom_relative__' ? customSubdir.trim() : workspace.trim()
-      const res = await dispatchAcRun(eid, {
-        ac_id: acId,
-        mode,
+    }
+    const resolvedWorkspace =
+      workspace === '__custom_relative__' ? customSubdir.trim() : workspace.trim()
+
+    await runAction(`正在投递 ${targetAc} 异步 AI 员工后台作业…`, async () => {
+      const res = await startAcJob(eid, {
+        ac_id: targetAc,
+        mode: targetMode,
         workspace: resolvedWorkspace || undefined,
-        instruction: instruction.trim() || undefined,
+        instruction: targetInstr.trim() || undefined,
         external_receipt: extReceipt,
+        auto_ai_review: autoAiReview,
       })
-      const text = `已完成派发 ${res.ac_run.run_id}（构建员工 ${res.ac_run.builder_agent_id} · 模型家族 ${res.ac_run.builder_model_family}）`
+      setActiveJob(res.job)
+      setRecentJobs((prev) => [res.job, ...prev.filter((j) => j.run_id !== res.job.run_id)].slice(0, 6))
+      setInstruction('')
+      void streamJobEvents(res.job.run_id)
+    })
+  }
+
+  const onDispatch = (event: React.FormEvent) => {
+    event.preventDefault()
+    void dispatchAsyncJob()
+  }
+
+  const onCancelActiveJob = async () => {
+    if (!activeJob || cancelling) return
+    setCancelling(true)
+    try {
+      const res = await cancelAcJob(eid, activeJob.run_id)
+      setActiveJob(res.job)
+      setMsg(`已请求取消作业 ${res.job.run_id}`)
+    } catch (cause: unknown) {
+      setErr(`取消作业失败：${errorText(cause)}`)
+      setErrSeq((n) => n + 1)
+    } finally {
+      setCancelling(false)
+    }
+  }
+
+  const onTriggerAiReview = (runId: string) => {
+    void runAction(`正在执行 ${runId} 跨家族只读 AI 实审…`, async () => {
+      const res = await runAcAiReview(eid, runId)
+      const text = `跨家族只读 AI 实审完成：${res.ai_review.verifier_agent_id}（${res.ai_review.verifier_model_family}）· 结论 ${res.ai_review.verdict}`
       setMsg(text)
       onNotify?.('ok', text)
-      setInstruction('')
       onChanged?.()
     })
   }
@@ -197,11 +364,18 @@ export function AcWorkerPanel({
       ? `当前密级 ${dataLevel}，默认选用「${MODE_LABELS[mode]}」，可在下方高级选项切换私有化本地模型或外部跨家族回执。`
       : `当前密级 ${dataLevel}，已自动选用「${MODE_LABELS[mode]}」（严格零出网，仅允许本地核查或私有化本地模型，已禁用外部云端回执）。`
 
+  const jobIsActive = Boolean(activeJob && !TERMINAL_STATES.has(activeJob.status))
+  const jobCanRetry = Boolean(
+    activeJob && (activeJob.status === 'cancelled' || activeJob.status === 'failed' || activeJob.status === 'interrupted'),
+  )
+  const stepTotal = Math.max(1, activeJob?.step_total || 4)
+  const stepIndex = Math.min(stepTotal, Math.max(0, activeJob?.step_index || 0))
+
   return (
     <Panel
       testId="panel-ac-worker"
       title="按验收标准派发 AI 员工"
-      kicker="受控上下文约束执行 · 跨家族独立复核 · 晋升为证据"
+      kicker="有界异步后台执行 · 折叠 Transcript · 跨家族只读实审 · 晋升为证据"
     >
       <ActionConfirmModal {...modalProps} />
       {err && <p key={errSeq} className="admin-error is-shake" role="alert">{err}</p>}
@@ -251,6 +425,16 @@ export function AcWorkerPanel({
           <p className="note admin-field--full" data-testid="ac-worker-auto-route-hint">
             {autoRouteExplain}
           </p>
+
+          <label className="inline-check admin-field--full">
+            <input
+              type="checkbox"
+              checked={autoAiReview}
+              onChange={(e) => setAutoAiReview(e.target.checked)}
+              data-testid="ac-worker-auto-ai-review-toggle"
+            />
+            <span>执行完成后自动触发跨模型家族只读 AI 实审（生成 review-artifact.md + SHA-256 绑定事件账，仍须人类独立复核拍板）</span>
+          </label>
 
           <details className="admin-field--full advanced-disclosure" data-testid="ac-worker-advanced">
             <summary className="summary-toggle">高级执行选项（切换执行模式 / 挂载只读工作区）</summary>
@@ -323,8 +507,8 @@ export function AcWorkerPanel({
             <button className="admin-btn" type="button" disabled={busy} onClick={onPreviewContext}>
               预览四层上下文包
             </button>
-            <button className="admin-btn admin-btn--primary" type="submit" disabled={busy} data-testid="ac-worker-dispatch-btn">
-              {busy ? '正在执行…' : '派发 AI 员工'}
+            <button className="admin-btn admin-btn--primary" type="submit" disabled={busy || jobIsActive} data-testid="ac-worker-dispatch-btn">
+              {jobIsActive ? `正在执行（${stepIndex}/${stepTotal} 步）…` : busy ? '投递中…' : '异步派发 AI 员工'}
             </button>
           </div>
           {previewPrompt && (
@@ -341,12 +525,156 @@ export function AcWorkerPanel({
         <p className="note">请先在「02 资料与需求」创建需求契约与验收标准后再派发 AI 员工。</p>
       )}
 
+      {activeJob && (
+        <section className="transcript-card mb-md" data-testid="ac-job-transcript-card">
+          <div className="row-between row-top">
+            <div className="admin-row__main">
+              <div className="inbox-row__head">
+                <b>
+                  {activeJob.ac_id} · {activeJob.run_id}
+                </b>
+                <span
+                  className={`pill ${
+                    activeJob.status === 'awaiting_review' || activeJob.status === 'completed'
+                      ? 'pill--ok'
+                      : activeJob.status === 'failed' || activeJob.status === 'interrupted'
+                        ? 'pill--bad'
+                        : 'pill--warn'
+                  }`}
+                  data-testid="ac-job-status-pill"
+                >
+                  {JOB_STATUS_LABELS[activeJob.status] ?? activeJob.status}
+                </span>
+                <span className="pill">{activeJob.adapter_id}</span>
+              </div>
+              <small>
+                步骤 {stepIndex}/{stepTotal} · 构建员工 {activeJob.builder_agent_id}（{activeJob.builder_model_family}）
+                {activeJob.ai_review_verdict ? ` · 跨家族 AI 实审：${activeJob.ai_review_verdict}` : ''}
+              </small>
+            </div>
+            <div className="admin-row__actions">
+              {jobIsActive && drainingPaused && (
+                <button
+                  type="button"
+                  className="admin-btn admin-btn--primary"
+                  onClick={() => void streamJobEvents(activeJob.run_id)}
+                  data-testid="ac-job-reconnect-btn"
+                >
+                  重新连接进度
+                </button>
+              )}
+              {jobIsActive && (
+                <button
+                  type="button"
+                  className="admin-btn admin-btn--danger"
+                  disabled={cancelling}
+                  onClick={() => void onCancelActiveJob()}
+                  data-testid="ac-job-cancel-btn"
+                >
+                  {cancelling ? '取消中…' : '取消作业'}
+                </button>
+              )}
+              {jobCanRetry && (
+                <button
+                  type="button"
+                  className="admin-btn admin-btn--primary"
+                  disabled={busy}
+                  onClick={() =>
+                    void dispatchAsyncJob({
+                      ac_id: activeJob.ac_id,
+                      mode: activeJob.mode,
+                      instruction: activeJob.instruction,
+                    })
+                  }
+                  data-testid="ac-job-retry-btn"
+                >
+                  一键重试
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="step-segments mt-xs" role="progressbar" aria-valuenow={stepIndex} aria-valuemax={stepTotal}>
+            {Array.from({ length: stepTotal }, (_, idx) => (
+              <span
+                key={idx}
+                className={`step-segments__bar ${idx < stepIndex ? 'is-done' : ''} ${
+                  jobIsActive && idx === stepIndex ? 'is-active' : ''
+                }`}
+              />
+            ))}
+          </div>
+
+          {activeJob.ai_review_summary && (
+            <p className="note mt-xs" data-testid="ac-job-ai-review-line">
+              {activeJob.ai_review_summary}
+            </p>
+          )}
+
+          <details open className="mt-xs" data-testid="ac-job-transcript-details">
+            <summary className="summary-toggle">
+              折叠工具调用 Transcript（共 {transcript.length} 条有序事件）
+            </summary>
+            <ol className="transcript-list">
+              {transcript.map((ev) => (
+                <m.li
+                  key={ev.seq}
+                  className="transcript-item"
+                  initial={{ opacity: 0, y: 4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={MOTION_TRANSITIONS.snappy}
+                >
+                  <div className="transcript-item__head">
+                    <span className="mono">#{ev.seq}</span>
+                    {ev.tool && <span className="pill">{ev.tool}</span>}
+                    <b>{ev.title}</b>
+                  </div>
+                  {ev.detail && <small>{ev.detail}</small>}
+                  {ev.output_slice && <code className="transcript-item__slice">{ev.output_slice}</code>}
+                </m.li>
+              ))}
+              {transcript.length === 0 && <li className="transcript-item">等待后台事件流落盘…</li>}
+            </ol>
+          </details>
+        </section>
+      )}
+
+      {!activeJob && recentJobs.some((j) => j.status === 'interrupted') && (
+        <div className="warning mb-sm" data-testid="interrupted-jobs-banner">
+          <b>检测到因服务重启中断的历史作业，可一键恢复重试：</b>
+          {recentJobs
+            .filter((j) => j.status === 'interrupted')
+            .slice(0, 3)
+            .map((j) => (
+              <div key={j.run_id} className="row-between mt-xs">
+                <span>
+                  {j.ac_id} · {j.run_id}（{j.error_message || '服务重启中断'}）
+                </span>
+                <button
+                  type="button"
+                  className="admin-btn"
+                  onClick={() => void dispatchAsyncJob({ ac_id: j.ac_id, mode: j.mode, instruction: j.instruction })}
+                >
+                  重试
+                </button>
+              </div>
+            ))}
+        </div>
+      )}
+
       <div className="admin-table">
         {(summary?.runs ?? []).map((run) => {
-          const crossFamilyVerified = Boolean(
+          const humanFourEyes = Boolean(
             run.review &&
+              run.review.cross_family_verified &&
               run.review.reviewer_model_family &&
               run.review.reviewer_model_family !== run.builder_model_family,
+          )
+          const aiCrossFamily = Boolean(
+            run.ai_review &&
+              run.ai_review.cross_family_verified &&
+              run.ai_review.verifier_model_family &&
+              run.ai_review.verifier_model_family !== run.builder_model_family,
           )
           return (
             <div className="admin-row row-top" key={run.run_id} data-testid={`ac-run-row-${run.run_id}`}>
@@ -356,9 +684,22 @@ export function AcWorkerPanel({
                     {run.ac_id} · {run.run_id}
                   </b>
                   <span className="pill">{MODE_LABELS[run.mode as WorkerMode] ?? run.mode}</span>
-                  {crossFamilyVerified && (
-                    <span className="pill pill--ok" title="金融四眼原则：构建模型家族与独立复核模型家族相互回避">
-                      四眼双家族：{run.builder_model_family} ≠ {run.review?.reviewer_model_family}
+                  {aiCrossFamily && run.ai_review && (
+                    <span
+                      className="pill pill--warn"
+                      data-testid="ac-badge-ai-cross-family"
+                      title="跨模型家族只读 AI 辅助实审（不替代独立人类签认）"
+                    >
+                      AI 跨家族实审：{run.builder_model_family} ≠ {run.ai_review.verifier_model_family}
+                    </span>
+                  )}
+                  {humanFourEyes && run.review && (
+                    <span
+                      className="pill pill--ok"
+                      data-testid="ac-badge-human-four-eyes"
+                      title="金融四眼原则：构建模型家族与独立复核模型家族相互回避，且派单人与人类签认人相互独立"
+                    >
+                      人类四眼双家族签认：{run.builder_model_family} ≠ {run.review.reviewer_model_family} · 派单人 ≠ 签认人
                     </span>
                   )}
                 </div>
@@ -376,10 +717,37 @@ export function AcWorkerPanel({
                 <small>
                   三态结论：核实事实 {run.findings.facts_cited.length} · 暂时推测 {run.findings.assumptions.length} · 待确认问题 {run.findings.open_questions.length}
                 </small>
+                {run.ai_review && (
+                  <details className="ai-review-box mt-xs" data-testid={`ac-ai-review-${run.run_id}`}>
+                    <summary className="summary-toggle">
+                      跨家族 AI 实审报告（{run.ai_review.verdict} · {run.ai_review.verifier_agent_id}/{run.ai_review.verifier_model_family} · 指纹{' '}
+                      <code title={run.ai_review.review_artifact_sha256}>
+                        {run.ai_review.review_artifact_sha256.slice(0, 10)}…
+                      </code>
+                      ）
+                    </summary>
+                    <p className="note mt-xs">{run.ai_review.summary}</p>
+                    {run.ai_review.findings.length > 0 && (
+                      <ul className="admin-blockers">
+                        {run.ai_review.findings.map((f, idx) => (
+                          <li key={idx}>{f}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {run.ai_review.risks.length > 0 && (
+                      <ul className="admin-blockers">
+                        {run.ai_review.risks.map((rk, idx) => (
+                          <li key={idx}>⚠ {rk}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </details>
+                )}
                 {run.review && (
                   <small>
                     独立复核：{run.review.decision === 'approved' ? '已通过' : '已驳回'} · 复核人 {run.review.reviewer_actor}（
-                    {run.review.reviewer_agent_id}/{run.review.reviewer_model_family}） · 事件 {run.review.event_id}
+                    {run.review.reviewer_agent_id}/{run.review.reviewer_model_family}
+                    {run.review.review_mode ? ` · ${run.review.review_mode}` : ''}） · 事件 {run.review.event_id}
                   </small>
                 )}
                 {run.promoted_evidence_id && (
@@ -387,6 +755,17 @@ export function AcWorkerPanel({
                 )}
               </div>
               <div className="admin-row__actions actions-col">
+                {run.status === 'completed' && !run.ai_review && !run.promoted_evidence_id && (
+                  <button
+                    className="admin-btn"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onTriggerAiReview(run.run_id)}
+                    data-testid={`ac-run-ai-review-btn-${run.run_id}`}
+                  >
+                    跨家族 AI 实审
+                  </button>
+                )}
                 {run.status === 'completed' && !run.promoted_evidence_id && (!run.review || run.review.decision === 'rejected') && (
                   <>
                     <button

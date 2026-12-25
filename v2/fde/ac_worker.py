@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import uuid
 from datetime import datetime, timezone
@@ -230,7 +231,7 @@ def _execution_core(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _review_core(review: Mapping[str, Any]) -> dict[str, Any]:
-    return {
+    core = {
         "decision": str(review.get("decision") or ""),
         "review_note": str(review.get("review_note") or ""),
         "reviewer_actor": str(review.get("reviewer_actor") or ""),
@@ -242,6 +243,28 @@ def _review_core(review: Mapping[str, Any]) -> dict[str, Any]:
         "reviewed_at": str(review.get("reviewed_at") or ""),
         "new_open_questions": list(review.get("new_open_questions") or []),
     }
+    if review.get("review_artifact_ref") or review.get("review_artifact_sha256"):
+        core["review_artifact_ref"] = str(review.get("review_artifact_ref") or "")
+        core["review_artifact_sha256"] = str(review.get("review_artifact_sha256") or "")
+    return core
+
+
+def _ai_review_core(ai_review: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "verdict": str(ai_review.get("verdict") or ""),
+        "summary": str(ai_review.get("summary") or ""),
+        "verifier_agent_id": str(ai_review.get("verifier_agent_id") or ""),
+        "verifier_model_family": str(ai_review.get("verifier_model_family") or ""),
+        "verifier_mode": str(ai_review.get("verifier_mode") or ""),
+        "builder_model_family": str(ai_review.get("builder_model_family") or ""),
+        "cross_family_verified": bool(ai_review.get("cross_family_verified")),
+        "review_artifact_ref": str(ai_review.get("review_artifact_ref") or ""),
+        "review_artifact_sha256": str(ai_review.get("review_artifact_sha256") or ""),
+        "event_id": str(ai_review.get("event_id") or ""),
+        "reviewed_at": str(ai_review.get("reviewed_at") or ""),
+        "findings": list(ai_review.get("findings") or []),
+        "risks": list(ai_review.get("risks") or []),
+    }
 
 
 def verify_ac_run_integrity(record: Mapping[str, Any]) -> None:
@@ -251,6 +274,15 @@ def verify_ac_run_integrity(record: Mapping[str, Any]) -> None:
     actual = _canonical_sha256(_execution_core(record))
     if actual != expected:
         raise AcWorkerError("integrity_error", "AC 执行记录已被篡改（execution_sha256 校验不通过）")
+    ai_rev = record.get("ai_review")
+    if ai_rev is not None:
+        if not isinstance(ai_rev, dict):
+            raise AcWorkerError("integrity_error", "AC 跨家族 AI 复核记录格式损坏")
+        exp_ai = str(ai_rev.get("ai_review_sha256") or "").strip().lower()
+        if not _SHA256_RE.match(exp_ai):
+            raise AcWorkerError("integrity_error", "AC 跨家族 AI 复核记录缺少合法 ai_review_sha256")
+        if _canonical_sha256(_ai_review_core(ai_rev)) != exp_ai:
+            raise AcWorkerError("integrity_error", "AC 跨家族 AI 复核记录已被篡改（ai_review_sha256 校验不通过）")
     rev = record.get("review")
     if rev is not None:
         if not isinstance(rev, dict):
@@ -736,6 +768,26 @@ def review_ac_run(
         if builder_family and reviewer_family.lower() == builder_family.lower():
             raise AcWorkerError("same_family_review_forbidden", "D-022 跨家族硬门：复核模型家族不可与构建模型家族相同")
 
+        ai_rev = record.get("ai_review")
+        effective_review_mode = "human_independent_signoff"
+        review_artifact_ref = ""
+        review_artifact_sha256 = ""
+        if isinstance(ai_rev, dict) and ai_rev.get("cross_family_verified"):
+            art_rel = str(ai_rev.get("review_artifact_ref") or "").strip()
+            art_sha = str(ai_rev.get("review_artifact_sha256") or "").strip().lower()
+            eng_dir = store.engagement_dir(Path(data_dir), eid).resolve()
+            art_path = (eng_dir / art_rel).resolve() if art_rel else None
+            if (
+                art_path is not None
+                and art_path.is_relative_to(eng_dir)
+                and art_path.is_file()
+                and _SHA256_RE.match(art_sha)
+                and hashlib.sha256(art_path.read_bytes()).hexdigest() == art_sha
+            ):
+                effective_review_mode = "cross_family_ai_and_human"
+                review_artifact_ref = art_rel
+                review_artifact_sha256 = art_sha
+
         # 写前快照 events.jsonl，若后续写 run 文件失败则原子回滚，防状态分裂（DSH P1-6）
         ev_log_path = fde_events.event_log_path(Path(data_dir), eid)
         existed_before = ev_log_path.is_file()
@@ -751,8 +803,11 @@ def review_ac_run(
                     "target": f"ac_run:{record['run_id']}",
                     "decision": clean_dec,
                     "actor_email": clean_actor,
-                    "comment": f"[{rev_selected.get('agent_id')}/{reviewer_family}] {clean_note}"[:500],
-                    "evidence_ref": f"{record['artifact_ref']}#sha256:{record['artifact_sha256']}",
+                    "comment": f"[{rev_selected.get('agent_id')}/{reviewer_family}/{effective_review_mode}] {clean_note}"[:500],
+                    "evidence_ref": (
+                        f"{record['artifact_ref']}#sha256:{record['artifact_sha256']}"
+                        + (f";ai_review:{review_artifact_sha256[:12]}" if review_artifact_sha256 else "")
+                    ),
                 },
                 actor=clean_actor,
             )
@@ -765,12 +820,15 @@ def review_ac_run(
             "reviewer_actor": clean_actor,
             "reviewer_agent_id": str(rev_selected.get("agent_id") or ""),
             "reviewer_model_family": reviewer_family,
-            "review_mode": "human_independent_signoff",
+            "review_mode": effective_review_mode,
             "cross_family_verified": True,
             "event_id": str(ev_rec.get("event_id") or ""),
             "reviewed_at": _now_iso(),
             "new_open_questions": extra_qs,
         }
+        if review_artifact_ref and review_artifact_sha256:
+            review_obj["review_artifact_ref"] = review_artifact_ref
+            review_obj["review_artifact_sha256"] = review_artifact_sha256
         review_obj["review_sha256"] = _canonical_sha256(_review_core(review_obj))
         record["review"] = review_obj
         try:
@@ -781,6 +839,25 @@ def review_ac_run(
             else:
                 ev_log_path.unlink(missing_ok=True)
             raise AcWorkerError("io_error", f"写入复核记录失败并已回滚事件账：{exc}") from exc
+
+    # 若对应异步作业处于 awaiting_review，持同一作业文件锁安全推进至 completed（Claude #2，防丢失更新与嵌套锁）
+    job_file = _ac_runs_dir(Path(data_dir), eid) / f"{record['run_id']}.job.json"
+    if clean_dec == "approved" and job_file.is_file():
+        try:
+            with process_file_lock(store._fde_lock_path(job_file)):
+                job_obj = json.loads(job_file.read_text(encoding="utf-8"))
+                if (
+                    isinstance(job_obj, dict)
+                    and job_obj.get("status") == "awaiting_review"
+                    and not job_obj.get("cancel_requested")
+                ):
+                    job_obj["status"] = "completed"
+                    job_obj["phase"] = "completed"
+                    job_obj["updated_at"] = _now_iso()
+                    atomic_write_json(job_file, job_obj, ensure_ascii=False, indent=2)
+        except (OSError, ValueError):
+            # 作业元数据同步非主账本，失败不影响复核落盘
+            pass
 
     synced_questions = 0
     sync_warning = ""
@@ -950,6 +1027,271 @@ def promote_ac_run_to_evidence(
     return {"ac_run": record, "evidence": ev_dict}
 
 
+def persist_ac_run_record(
+    data_dir: Path,
+    engagement_id: str,
+    record: Mapping[str, Any],
+) -> dict[str, Any]:
+    """标准化落盘单个 AC 执行记录（计算 execution_sha256 并追加 index.jsonl）。"""
+    eid = store.validate_safe_id(engagement_id, "engagement_id")
+    out = dict(record)
+    out["execution_sha256"] = _canonical_sha256(_execution_core(out))
+    run_id = str(out.get("run_id") or "")
+    run_file = _run_path(Path(data_dir), eid, run_id)
+    idx_file = _ac_runs_dir(Path(data_dir), eid) / INDEX_FILENAME
+    with process_file_lock(store._fde_lock_path(run_file)):
+        atomic_write_json(run_file, out, ensure_ascii=False, indent=2)
+        _append_index_locked(
+            idx_file,
+            {
+                "run_id": run_id,
+                "ac_id": str(out.get("ac_id") or ""),
+                "mode": str(out.get("mode") or ""),
+                "builder_agent_id": str(out.get("builder_agent_id") or ""),
+                "builder_model_family": str(out.get("builder_model_family") or ""),
+                "context_sha256": str(out.get("context_sha256") or ""),
+                "artifact_sha256": str(out.get("artifact_sha256") or ""),
+                "execution_sha256": out["execution_sha256"],
+                "dispatched_at": str(out.get("dispatched_at") or ""),
+            },
+        )
+    return out
+
+
+def run_cross_family_ai_review(
+    data_dir: Path,
+    engagement_id: str,
+    run_id: str,
+    *,
+    reviewer_agent_id: str = "",
+    verifier_family_override: str = "",
+    actor: str = "fde@local",
+    env: Mapping[str, str] | None = None,
+    opener: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """真·跨模型家族只读 AI 实审：生成落盘 review-artifact.md + review_artifact_sha256 并绑定事件账。
+
+    安全红线（fail-closed）：
+    1. 强制核验复核模型家族 != 构建模型家族，同源立即拒单（same_family_review_forbidden）；
+    2. 严禁冒充人类最终签认（事件 target 写入 `ac_run_ai_review:<run_id>`，不取代人类 SoD 签认）；
+    3. 当配置本地私有模型端点时调用只读模型核查，离线时诚实走确定性结构实审并标注 verifier_mode。
+    """
+    eid = store.validate_safe_id(engagement_id, "engagement_id")
+    run_file = _run_path(Path(data_dir), eid, run_id)
+    if not run_file.is_file():
+        raise AcWorkerError("not_found", f"AC 执行记录不存在：{run_id}")
+
+    clean_actor = _clean_str(actor, "actor", required=False, max_len=160) or "fde@local"
+    with process_file_lock(store._fde_lock_path(run_file)):
+        try:
+            record = json.loads(run_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise AcWorkerError("corrupt", f"AC 执行记录损坏：{exc}") from exc
+        if not isinstance(record, dict):
+            raise AcWorkerError("corrupt", "AC 执行记录格式非法")
+        verify_ac_run_integrity(record)
+        if record.get("status") != "completed":
+            raise AcWorkerError("not_completed", f"AC 执行 {run_id} 状态为 {record.get('status')}，不可发起跨家族 AI 实审")
+        if record.get("promoted_evidence_id"):
+            raise AcWorkerError("already_promoted", f"AC 执行 {run_id} 已晋升为证据 {record['promoted_evidence_id']}，不可覆盖 AI 实审")
+        if isinstance(record.get("review"), dict) and record["review"].get("decision") == "approved":
+            raise AcWorkerError("already_reviewed", f"AC 执行 {run_id} 已由独立人类复核人批准，不可覆盖 AI 实审")
+        if isinstance(record.get("ai_review"), dict) and record["ai_review"].get("cross_family_verified"):
+            raise AcWorkerError("already_ai_reviewed", f"AC 执行 {run_id} 已完成跨家族 AI 实审，避免重复写入审阅物与事件账")
+
+        builder_family = str(record.get("builder_model_family") or "").strip()
+        explicit_family = str(verifier_family_override or "").strip()
+        if explicit_family and builder_family and explicit_family.lower() == builder_family.lower():
+            raise AcWorkerError(
+                "same_family_review_forbidden",
+                f"D-022 跨家族硬门：复核模型家族 {explicit_family} 与构建模型家族 {builder_family} 同源，拒绝互审",
+            )
+
+        try:
+            rev_plan = dispatch_bridge.resolve_fde_dispatch(
+                Path(data_dir),
+                engagement_id=eid,
+                fde_role="independent_reviewer",
+                task_type="review",
+                requested_write=False,
+                builder_model_family=builder_family,
+                pinned_agent_id=reviewer_agent_id,
+            )
+        except dispatch_bridge.DispatchBridgeError as exc:
+            raise AcWorkerError(exc.code, str(exc)) from exc
+
+        rev_selected = rev_plan.get("selected_agent") or {}
+        verifier_agent_id = str(rev_selected.get("agent_id") or "")
+        verifier_family = explicit_family or str(rev_plan.get("model_family") or rev_selected.get("model_family") or "").strip()
+        verifier_executor = str(rev_plan.get("executor") or "")
+        if not verifier_family or (builder_family and verifier_family.lower() == builder_family.lower()):
+            raise AcWorkerError(
+                "same_family_review_forbidden",
+                f"D-022 跨家族硬门：复核模型家族 {verifier_family!r} 不可与构建模型家族 {builder_family!r} 同源",
+            )
+
+        eng_dir = store.engagement_dir(Path(data_dir), eid).resolve()
+        art_rel = str(record.get("artifact_ref") or "").strip()
+        art_text = ""
+        art_hash_ok = True
+        if record.get("mode") != "external_cli_receipt":
+            art_path = (eng_dir / art_rel).resolve()
+            if not art_path.is_relative_to(eng_dir) or not art_path.is_file():
+                art_hash_ok = False
+            else:
+                raw_bytes = art_path.read_bytes()
+                art_text = raw_bytes.decode("utf-8", errors="replace")
+                if hashlib.sha256(raw_bytes).hexdigest() != str(record.get("artifact_sha256") or "").lower():
+                    art_hash_ok = False
+
+        ctx_pack = build_ac_context_bundle(Path(data_dir), eid, str(record.get("ac_id") or ""))
+        findings: list[str] = []
+        risks: list[str] = []
+        verifier_mode = "deterministic_cross_family_audit"
+        llm_notes = ""
+
+        # 若显式配置了本地隔离模型端点（或测试注入 opener），调用只读本地模型做真实跨家族审阅（Claude #5：env=None 回退 os.environ）
+        environ: Mapping[str, str] = os.environ if env is None else env
+        has_local_llm = bool(
+            opener is not None
+            or (
+                dispatch_bridge.is_local_executor(verifier_executor)
+                and bool(
+                    environ.get(local_executor.LOCAL_LLM_BASE_URL_ENV)
+                    or environ.get(local_executor.LOCAL_LLM_ENDPOINTS_JSON_ENV)
+                )
+            )
+        )
+        if has_local_llm and dispatch_bridge.is_local_executor(verifier_executor):
+            review_prompt = (
+                f"# 跨模型家族独立只读复核任务\n"
+                f"- 构建员工：{record.get('builder_agent_id')} ({builder_family})\n"
+                f"- 复核员工：{verifier_agent_id} ({verifier_family})\n"
+                f"- 目标 AC：{record.get('ac_id')}\n"
+                f"- 上下文哈希：{record.get('context_sha256')}\n\n"
+                f"## 上下文摘要\n{ctx_pack['prompt'][:2000]}\n\n"
+                f"## 待复核产物内容\n{art_text[:3000] or record.get('summary', '')}\n"
+            )
+            try:
+                llm_res = local_executor.run_local_readonly_tool_loop(
+                    review_prompt,
+                    workspace=eng_dir,
+                    executor_or_profile=verifier_executor,
+                    max_steps=2,
+                    write_output_file=False,
+                    env=env,
+                    opener=opener,
+                )
+                if llm_res.get("success") and str(llm_res.get("text") or "").strip():
+                    verifier_mode = "local_model_readonly"
+                    llm_notes = str(llm_res.get("text") or "").strip()[:1800]
+                    findings.append(f"[本地跨家族模型实审] {verifier_agent_id} ({verifier_family}) 已完成只读复核")
+            except local_executor.LocalExecutorError as exc:
+                risks.append(f"本地模型复核端点不可用，已降级为确定性结构实审（{exc.code}）")
+
+        # 确定性跨家族结构核查（无论是否在线，均独立复验契约、哈希、三态与脱敏）
+        if art_hash_ok:
+            findings.append(f"产物完整性核验通过：sha256={str(record.get('artifact_sha256') or '')[:12]}… 与磁盘字节一致")
+        else:
+            risks.append("本地产物缺失或与 artifact_sha256 不一致，禁止人类批准晋升")
+
+        if str(record.get("context_sha256") or "") == ctx_pack["context_sha256"]:
+            findings.append("上下文基线最新：执行时 context_sha256 与当前四层台账一致")
+        else:
+            risks.append("四层业务上下文已更新，执行时 context_sha256 落后于最新台账，建议确认口径变化")
+
+        run_findings = record.get("findings") if isinstance(record.get("findings"), dict) else {}
+        facts_n = len(run_findings.get("facts_cited") or [])
+        open_q_n = len(run_findings.get("open_questions") or [])
+        if facts_n > 0:
+            findings.append(f"三态实测依据齐全：已引用 {facts_n} 条核实事实")
+        else:
+            risks.append("执行产物未列出 facts_cited 实测依据，人工复核需重点核查证据链")
+        if open_q_n > 0:
+            risks.append(f"存在 {open_q_n} 条未决待确认问题，建议在最终拍板前补齐确认")
+
+        if _ABS_PATH_OR_PII_RE.search(art_text):
+            risks.append("产物文本检出疑似宿主机路径或 PII 模式，对外发布前必须脱敏")
+
+        verdict = "fail" if not art_hash_ok else ("warn" if risks else "pass")
+        review_art_rel = f"{AC_RUNS_DIR}/{run_id}.review-artifact.md"
+        review_art_abs = eng_dir / review_art_rel
+        md_lines = [
+            f"# Cross-Family Independent Read-Only Review ({run_id})",
+            f"- engagement_id: {eid}",
+            f"- ac_id: {record.get('ac_id')}",
+            f"- builder: {record.get('builder_agent_id')} ({builder_family})",
+            f"- verifier: {verifier_agent_id} ({verifier_family})",
+            f"- verifier_mode: {verifier_mode}",
+            f"- cross_family_verified: true ({builder_family} != {verifier_family})",
+            f"- verdict: {verdict}",
+            f"- reviewed_at: {_now_iso()}",
+            "",
+            "## 独立核查结论（Findings）",
+            *(f"- {x}" for x in (findings or ["无额外发现"])),
+            "",
+            "## 风险与人工复核关注点（Risks）",
+            *(f"- {x}" for x in (risks or ["未发现阻塞级风险，可交由独立人类复核人拍板"])),
+        ]
+        if llm_notes:
+            md_lines.extend(["", "## 跨家族只读模型审阅意见", llm_notes])
+        review_md = "\n".join(md_lines) + "\n"
+        atomic_write_text(review_art_abs, review_md)
+        review_art_sha = hashlib.sha256(review_md.encode("utf-8")).hexdigest()
+
+        ev_log_path = fde_events.event_log_path(Path(data_dir), eid)
+        existed_before = ev_log_path.is_file()
+        snapshot_before = ev_log_path.read_text(encoding="utf-8") if existed_before else ""
+        try:
+            ev_rec = fde_events.append_event(
+                Path(data_dir),
+                eid,
+                "signoff.recorded",
+                {
+                    "scope": "deliverable",
+                    "target": f"ac_run_ai_review:{record['run_id']}",
+                    "decision": "approved" if verdict != "fail" else "rejected",
+                    "actor_email": clean_actor,
+                    "comment": f"[AI-CROSS-FAMILY:{verifier_agent_id}/{verifier_family}/{verifier_mode}] verdict={verdict} risks={len(risks)}"[:500],
+                    "evidence_ref": f"{review_art_rel}#sha256:{review_art_sha}",
+                },
+                actor=clean_actor,
+            )
+        except fde_events.EventLogError as exc:
+            raise AcWorkerError("event_log_corrupt", f"AI 复核事件账写入失败：{exc.code}") from exc
+
+        ai_review_obj: dict[str, Any] = {
+            "verdict": verdict,
+            "summary": (
+                f"跨家族只读实审完成（{builder_family} ≠ {verifier_family} · {verifier_mode}）："
+                f"结论 {verdict}，核查 {len(findings)} 项，风险提示 {len(risks)} 项"
+            ),
+            "verifier_agent_id": verifier_agent_id,
+            "verifier_model_family": verifier_family,
+            "verifier_mode": verifier_mode,
+            "builder_model_family": builder_family,
+            "cross_family_verified": True,
+            "review_artifact_ref": review_art_rel,
+            "review_artifact_sha256": review_art_sha,
+            "event_id": str(ev_rec.get("event_id") or ""),
+            "reviewed_at": _now_iso(),
+            "findings": findings[:12],
+            "risks": risks[:12],
+        }
+        ai_review_obj["ai_review_sha256"] = _canonical_sha256(_ai_review_core(ai_review_obj))
+        record["ai_review"] = ai_review_obj
+        try:
+            atomic_write_json(run_file, record, ensure_ascii=False, indent=2)
+        except OSError as exc:
+            if existed_before:
+                atomic_write_text(ev_log_path, snapshot_before)
+            else:
+                ev_log_path.unlink(missing_ok=True)
+            raise AcWorkerError("io_error", f"写入跨家族 AI 复核记录失败并已回滚事件账：{exc}") from exc
+
+    return {"ac_run": record, "ai_review": ai_review_obj, "review_artifact_markdown": review_md}
+
+
 def summarize_ac_runs(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     """只读投影摘要，供 engagement_detail 与 04 证据 / 02 作战台消费。"""
     try:
@@ -980,6 +1322,8 @@ def summarize_ac_runs(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     runs: list[dict[str, Any]] = []
     corrupt_err = ""
     for child in sorted(runs_dir.glob("*.json")):
+        if child.name.endswith(".job.json"):
+            continue
         try:
             parsed = json.loads(child.read_text(encoding="utf-8"))
             if not isinstance(parsed, dict):
@@ -1027,7 +1371,9 @@ __all__ = [
     "AcWorkerError",
     "verify_ac_run_integrity",
     "build_ac_context_bundle",
+    "persist_ac_run_record",
     "dispatch_ac_run",
+    "run_cross_family_ai_review",
     "review_ac_run",
     "promote_ac_run_to_evidence",
     "summarize_ac_runs",

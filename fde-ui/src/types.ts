@@ -1423,13 +1423,33 @@ export interface RepoIntakeResult {
   }
 }
 
+export interface AcAiReview {
+  verdict: 'pass' | 'warn' | 'fail' | string
+  summary: string
+  verifier_agent_id: string
+  verifier_model_family: string
+  verifier_mode: string
+  builder_model_family: string
+  cross_family_verified: boolean
+  review_artifact_ref: string
+  review_artifact_sha256: string
+  ai_review_sha256: string
+  event_id: string
+  reviewed_at: string
+  findings: string[]
+  risks: string[]
+}
+
 export interface AcWorkerReview {
   decision: 'approved' | 'rejected'
   review_note: string
   reviewer_actor: string
   reviewer_agent_id: string
   reviewer_model_family: string
+  review_mode?: string
   cross_family_verified: boolean
+  review_artifact_ref?: string
+  review_artifact_sha256?: string
   event_id: string
   reviewed_at: string
   new_open_questions: string[]
@@ -1460,8 +1480,105 @@ export interface AcWorkerRun {
     assumptions: string[]
     open_questions: string[]
   }
+  ai_review?: AcAiReview | null
   review: AcWorkerReview | null
   promoted_evidence_id: string
+}
+
+export interface AcWorkerJob {
+  run_id: string
+  engagement_id: string
+  ac_id: string
+  mode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'
+  adapter_id: string
+  effective_data_level: DataLevel
+  fde_role: string
+  builder_agent_id: string
+  builder_model_family: string
+  executor: string
+  dispatched_by: string
+  instruction: string
+  context_sha256: string
+  auto_ai_review: boolean
+  status: 'queued' | 'running' | 'awaiting_review' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
+  phase: string
+  step_index: number
+  step_total: number
+  cancel_requested: boolean
+  created_at: string
+  started_at: string
+  finished_at: string
+  updated_at: string
+  summary: string
+  error_code: string
+  error_message: string
+  ai_review_verdict: string
+  ai_review_summary: string
+  review_artifact_sha256: string
+}
+
+export interface AcWorkerJobEvent {
+  seq: number
+  ts: string
+  run_id: string
+  engagement_id: string
+  type: string
+  phase: string
+  step_index: number
+  step_total: number
+  title: string
+  detail: string
+  tool?: string
+  output_slice?: string
+}
+
+export interface AcWorkerJobEventsResponse {
+  job: AcWorkerJob
+  events: AcWorkerJobEvent[]
+  after_seq: number
+  next_seq: number
+  terminal: boolean
+  draining: boolean
+}
+
+export interface ArchaeologyResult {
+  engagement_id: string
+  repo_name: string
+  read_only: boolean
+  structure_state: 'ready' | 'partial' | 'empty'
+  evidence_state: 'confirmed' | 'inferred' | 'unverified'
+  scanned_files_count: number
+  skipped_sensitive_count: number
+  skipped_symlink_count: number
+  confirmed_facts_added: number
+  applied: boolean
+  applied_summary: {
+    raw_sources_added: number
+    assumptions_added: number
+    open_questions_added: number
+    system_interfaces_added: number
+    confirmed_facts_added: number
+  }
+  ard_draft: {
+    problem: string
+    scope: string
+    acceptance: Array<{ ac_id: string; statement: string; verification: string; source_ref: string }>
+    requires_human_lock: boolean
+  }
+  created_ard: Record<string, unknown> | null
+  intake_result: RepoIntakeResult
+}
+
+export interface PrototypeSafePreview {
+  prototype_id: string
+  title: string
+  artifact_ref: string
+  sha256: string
+  bytes_size: number
+  sandbox_policy: 'allow-scripts'
+  csp_injected: boolean
+  csp: string
+  html: string
 }
 
 export interface AcRunsSummary {

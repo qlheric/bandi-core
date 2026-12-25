@@ -1081,6 +1081,100 @@ dialog.auth-dialog[open]::backdrop {
   animation: topbar-scan 1.05s ease-in-out infinite;
 }
 
+/* ── Phase 3：Alma 折叠 Transcript 卡 / 跨家族 AI 实审报告 / 离线原型沙箱 ── */
+.transcript-card {
+  padding: 13px 14px;
+  border: 1px solid var(--line-hot);
+  border-radius: 6px;
+  background: var(--slot);
+}
+.step-segments {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.step-segments__bar {
+  display: block;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--slot-deep);
+  transition: background-color 0.18s ease, opacity 0.18s ease;
+}
+.step-segments__bar.is-done { background: var(--cyan); }
+.step-segments__bar.is-active {
+  background: var(--cyan-dim);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+.transcript-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.transcript-item {
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12.5px;
+}
+.transcript-item__head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.transcript-item__slice {
+  display: block;
+  margin-top: 2px;
+  padding: 4px 7px;
+  border-radius: 3px;
+  background: var(--bg-subtle);
+  font-size: 11.5px;
+  color: var(--steel);
+  overflow-wrap: anywhere;
+}
+.ai-review-box {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--cyan);
+  border-radius: 4px;
+  background: var(--bg-subtle);
+}
+.proto-sandbox {
+  padding: 14px;
+  border: 1px solid var(--line-hot);
+  border-radius: 6px;
+  background: var(--panel);
+}
+.proto-sandbox__iframe {
+  width: 100%;
+  height: 360px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #ffffff;
+}
+.proto-feedback-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+.proto-feedback-bar input {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--slot);
+  color: var(--ink);
+  padding: 8px 10px;
+  font: 500 13px/1.4 var(--body);
+}
+
 .timeline__item:nth-child(n + 8),
 .rows .row:nth-child(n + 10),
 .admin-table .admin-row:nth-child(n + 10) {

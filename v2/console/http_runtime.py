@@ -106,6 +106,7 @@ class BoundedConsoleHTTPServer(ThreadingHTTPServer):
         self.max_workers: int = resolve_max_workers(max_workers)
         self.request_timeout_s: float = resolve_request_timeout(request_timeout_s)
         self._state_cond = threading.Condition()
+        self._drain_event = threading.Event()
         self._draining: bool = False
         self._inflight: int = 0
         self._closed: bool = False
@@ -127,8 +128,14 @@ class BoundedConsoleHTTPServer(ThreadingHTTPServer):
         with self._state_cond:
             return self._inflight
 
+    @property
+    def drain_event(self) -> threading.Event:
+        """排空开始时立即置位的 Event，供有界长轮询在毫秒级中断退出。"""
+        return self._drain_event
+
     def begin_drain(self) -> None:
         """进入优雅排空态：立即令就绪探针返回 503，等待在途请求完成。"""
+        self._drain_event.set()
         with self._state_cond:
             self._draining = True
             self._state_cond.notify_all()
@@ -199,6 +206,7 @@ class BoundedConsoleHTTPServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
     def server_close(self) -> None:
+        self._drain_event.set()
         with self._state_cond:
             self._draining = True
             self._closed = True
@@ -206,6 +214,12 @@ class BoundedConsoleHTTPServer(ThreadingHTTPServer):
         try:
             super().server_close()
         finally:
+            shutdown_wr = getattr(getattr(self, "app", None), "shutdown_worker_runtime", None)
+            if callable(shutdown_wr):
+                try:
+                    shutdown_wr()
+                except Exception:  # noqa: BLE001 - 关闭收尾不阻断 HTTP 线程池释放
+                    pass
             try:
                 self._pool.shutdown(wait=False, cancel_futures=False)
             except Exception:  # noqa: BLE001

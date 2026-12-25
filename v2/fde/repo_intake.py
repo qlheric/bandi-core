@@ -23,7 +23,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from . import context_ledger, local_readonly_tools, store
+from . import context_ledger, local_readonly_tools, store, writer as fde_writer
 
 MAX_SCAN_FILES = 600
 MAX_DOC_BYTES = 256 * 1024
@@ -530,8 +530,209 @@ def intake_repo(
     }
 
 
+def archaeology_intake_and_ard_draft(
+    data_dir: Path,
+    engagement_id: str,
+    repo_path: str | Path,
+    *,
+    apply: bool = True,
+    generate_ard_draft: bool = False,
+    actor: str = "fde@local",
+    max_files: int = MAX_SCAN_FILES,
+) -> dict[str, Any]:
+    """闭环 ①：自动只读仓库考古 → 显式 structure_state / evidence_state 三态事实 + 带证据指针的 ARD 草案。
+
+    Human-in-the-Loop 硬红线：
+    - 目标工作区 100% 只读，复用敏感文件与符号链接/Junction 逃逸拦截；
+    - 仅在 `generate_ard_draft=True` 时生成 `status="draft"` 草案，**绝不自动锁定 ARD**。
+    """
+    intake = intake_repo(
+        Path(data_dir),
+        engagement_id,
+        repo_path,
+        apply=apply,
+        actor=actor,
+        max_files=max_files,
+    )
+    eid = intake["engagement_id"]
+    raw_sources = intake["raw_sources_draft"]
+    ac_drafts = intake["ard_ac_drafts"]
+    open_qs = intake["open_questions_draft"]
+    ifcs = intake["system_interface_candidates"]
+    ev_drafts = intake["evidence_drafts"]
+
+    # 1) 双态判定：structure_state（结构完整度）vs evidence_state（证据确定态）
+    if raw_sources and ac_drafts and (ifcs or ev_drafts):
+        structure_state = "ready"
+    elif raw_sources or ac_drafts or ifcs:
+        structure_state = "partial"
+    else:
+        structure_state = "empty"
+
+    if raw_sources and not open_qs and ac_drafts:
+        evidence_state = "confirmed"
+    elif raw_sources or ac_drafts:
+        evidence_state = "inferred"
+    else:
+        evidence_state = "unverified"
+
+    # 2) 为发现的来源文档提炼三态标注条目（confirmed / inferred / unverified）
+    three_state_items: list[dict[str, Any]] = []
+    confirmed_facts_added = 0
+    for src in raw_sources[:12]:
+        excerpt_one_line = " ".join(str(src.get("excerpt") or "").splitlines()[:2]).strip()[:220]
+        statement = f"[只读考古:{src['ref']}] {excerpt_one_line or src['title']}"
+        three_state_items.append(
+            {
+                "kind": "fact",
+                "evidence_state": "confirmed",
+                "statement": statement,
+                "source_ref": src["ref"],
+                "sha256": src["sha256"],
+            }
+        )
+        if apply and excerpt_one_line:
+            res = context_ledger.add_business_fact(
+                Path(data_dir),
+                eid,
+                category="workflow" if src.get("kind") == "spec" else "business_rule",
+                statement=statement,
+                source_refs=[src["ref"]],
+                linked_ac_ids=[a["ac_id"] for a in ac_drafts if a.get("source_ref") == src["ref"]][:4],
+                actor=actor,
+                dedupe=True,
+            )
+            if not res.get("idempotent"):
+                confirmed_facts_added += 1
+
+    for ac in ac_drafts[:12]:
+        three_state_items.append(
+            {
+                "kind": "assumption",
+                "evidence_state": "inferred",
+                "statement": f"{ac['ac_id']}: {ac['statement']}",
+                "source_ref": ac["source_ref"],
+            }
+        )
+    for q in open_qs[:12]:
+        three_state_items.append(
+            {
+                "kind": "open_question",
+                "evidence_state": "unverified",
+                "statement": q,
+                "source_ref": "",
+            }
+        )
+
+    # 3) 组装带证据来源指针的 ARD 草案（绝不自动锁版）
+    eng = store.load_engagement(Path(data_dir), eid)
+    source_refs = [s["ref"] for s in raw_sources[:6]]
+    draft_acceptance = [
+        {
+            "ac_id": ac["ac_id"],
+            "statement": ac["statement"],
+            "verification": ac["verification"],
+            "owner": "fde",
+            "source_ref": ac["source_ref"],
+        }
+        for ac in ac_drafts[:12]
+    ]
+    if not draft_acceptance:
+        draft_acceptance = [
+            {
+                "ac_id": "AC-1",
+                "statement": f"针对 {intake['repo_name']} 核心交付路径补齐可量化验收断言与确定性验证证据",
+                "verification": "人工核对只读考古来源后补充可执行评测脚本",
+                "owner": "fde",
+                "source_ref": source_refs[0] if source_refs else intake["repo_name"],
+            }
+        ]
+
+    ard_draft_payload: dict[str, Any] = {
+        "engagement_id": eid,
+        "problem": (
+            f"基于对只读仓库 {intake['repo_name']} 的自动考古（扫描 {intake['scanned_files_count']} 文件，"
+            f"提取 {len(raw_sources)} 份原始资料与 {len(ifcs)} 个接口边界），围绕「{eng.title}」收敛可验证交付契约。"
+        ),
+        "scope": (
+            f"覆盖来源文档：{', '.join(source_refs) if source_refs else intake['repo_name']}；"
+            f"聚焦已识别接口与 {len(draft_acceptance)} 项候选验收标准。"
+        ),
+        "non_goals": [
+            "不绕过审批对客户生产环境执行未授权写操作",
+            "不跳过人类复核直接锁定 ARD 或对外签认",
+        ],
+        "assumptions": [
+            {
+                "text": f"候选来源 {s['ref']}（sha256={s['sha256'][:12]}）代表当前最新业务口径",
+                "owner": "client_dri",
+                "validate_by": "ARD 锁定前人工复核",
+                "source_ref": s["ref"],
+            }
+            for s in raw_sources[:4]
+        ],
+        "acceptance": draft_acceptance,
+        "structure_state": structure_state,
+        "evidence_state": evidence_state,
+        "requires_human_lock": True,
+    }
+
+    created_ard: dict[str, Any] | None = None
+    if generate_ard_draft:
+        try:
+            ard_obj = fde_writer.create_ard(
+                Path(data_dir),
+                eid,
+                problem=ard_draft_payload["problem"],
+                scope=ard_draft_payload["scope"],
+                non_goals=ard_draft_payload["non_goals"],
+                assumptions=[
+                    {
+                        "text": a["text"],
+                        "owner": a["owner"],
+                        "validate_by": a["validate_by"],
+                    }
+                    for a in ard_draft_payload["assumptions"]
+                ],
+                acceptance=[
+                    {
+                        "ac_id": a["ac_id"],
+                        "statement": a["statement"],
+                        "verification": a["verification"],
+                        "owner": a["owner"],
+                    }
+                    for a in draft_acceptance
+                ],
+            )
+            created_ard = ard_obj.as_dict()
+        except fde_writer.FdeWriteError as exc:
+            raise RepoIntakeError(exc.code, str(exc)) from exc
+
+    return {
+        "engagement_id": eid,
+        "repo_name": intake["repo_name"],
+        "read_only": True,
+        "structure_state": structure_state,
+        "evidence_state": evidence_state,
+        "scanned_files_count": intake["scanned_files_count"],
+        "skipped_sensitive_count": intake["skipped_sensitive_count"],
+        "skipped_symlink_count": intake["skipped_symlink_count"],
+        "three_state_items": three_state_items,
+        "confirmed_facts_added": confirmed_facts_added,
+        "applied": bool(apply),
+        "applied_summary": {
+            **intake["applied_summary"],
+            "confirmed_facts_added": confirmed_facts_added,
+        },
+        "ard_draft": ard_draft_payload,
+        "created_ard": created_ard,
+        "intake_result": intake,
+    }
+
+
 __all__ = [
     "MAX_SCAN_FILES",
     "RepoIntakeError",
     "intake_repo",
+    "archaeology_intake_and_ard_draft",
 ]

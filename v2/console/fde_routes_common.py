@@ -117,9 +117,17 @@ FDE_WRITE_HTTP_STATUS: dict[str, int] = {
     "ac_not_found": 404,
     "not_completed": 409,
     "already_promoted": 409,
+    "already_reviewed": 409,
+    "already_ai_reviewed": 409,
     "review_required": 409,
-    "local_executor_required": 403,
     "unsafe_workspace": 403,
+    "unsafe_prototype_path": 403,
+    "unsafe_prototype_html": 403,
+    "unsupported_prototype_type": 400,
+    "prototype_too_large": 413,
+    "runtime_shutting_down": 503,
+    "unsupported_capability": 400,
+    "local_executor_required": 403,
     "unsafe_path": 403,
 }
 

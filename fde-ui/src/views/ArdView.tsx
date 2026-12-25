@@ -222,7 +222,12 @@ export function ArdView({
         {createSheet}
         {createMsg && <p className="admin-ok panel-span-full">{createMsg}</p>}
         <div id="module-context-ledger" className={`panel-span-full ${highlightedAnchor === 'module-context-ledger' ? 'anchor-highlight' : ''}`}>
-          <ContextLedgerPanel detail={detail} onChanged={onChanged} onApplyAcDrafts={applyIntakeAcDrafts} />
+          <ContextLedgerPanel
+            key={`ctx-${detail.engagement.engagement_id}`}
+            detail={detail}
+            onChanged={onChanged}
+            onApplyAcDrafts={applyIntakeAcDrafts}
+          />
         </div>
         <Panel
           id="module-ard-contract"

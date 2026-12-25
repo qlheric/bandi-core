@@ -8,15 +8,24 @@ import {
   addContextPrototypeFeedback,
   addContextQuestion,
   clearContextImpactAlert,
+  getPrototypeSafePreview,
   intakeRepo,
   listAllowedWorkspaces,
   resolveContextAssumption,
   resolveContextQuestion,
   reviseContextFact,
+  runRepoArchaeology,
 } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from './ActionConfirmModal'
 import { errorText, Panel } from './shared'
-import type { AllowedWorkspaceOption, DataLevel, EngagementDetail, RepoIntakeResult } from '../types'
+import type {
+  AllowedWorkspaceOption,
+  ArchaeologyResult,
+  DataLevel,
+  EngagementDetail,
+  PrototypeSafePreview,
+  RepoIntakeResult,
+} from '../types'
 
 type SubTab = 'facts' | 'triage' | 'interfaces' | 'prototypes'
 
@@ -47,6 +56,12 @@ export function ContextLedgerPanel({
 
   useEffect(() => {
     let alive = true
+    setProtoPreview(null)
+    setQuickFeedback('')
+    setArchaeologyRes(null)
+    setIntakeRes(null)
+    setErr('')
+    setMsg('')
     listAllowedWorkspaces(eid)
       .then((res) => {
         if (!alive) return
@@ -101,10 +116,13 @@ export function ContextLedgerPanel({
   const [ifcLevel, setIfcLevel] = useState<DataLevel>(detail.engagement.data_level)
   const [ifcPolicy, setIfcPolicy] = useState('')
 
-  // Prototype
+  // Prototype + Phase 3 离线安全原型试看 & 快速反馈条
   const [protoTitle, setProtoTitle] = useState('')
   const [protoRef, setProtoRef] = useState('')
   const [protoSha, setProtoSha] = useState('')
+  const [protoPreview, setProtoPreview] = useState<PrototypeSafePreview | null>(null)
+  const [quickFeedback, setQuickFeedback] = useState('')
+  const [archaeologyRes, setArchaeologyRes] = useState<ArchaeologyResult | null>(null)
 
   const splitIds = (raw: string) =>
     raw
@@ -142,6 +160,60 @@ export function ContextLedgerPanel({
           : `只读预览完成（扫描 ${res.intake_result.scanned_files_count} 文件，自动屏蔽敏感文件/目录 ${res.intake_result.skipped_sensitive_count} 项，零落盘）`,
       )
       if (apply) onChanged?.()
+    })
+  }
+
+  const onRunArchaeology = (generateArdDraft: boolean) => {
+    if (!resolvedRepoPath) {
+      setErr('请先选择一个白名单只读工作区或填写项目内相对子目录')
+      return
+    }
+    void runAction(async () => {
+      const res = await runRepoArchaeology(eid, {
+        repo_path: resolvedRepoPath,
+        apply: true,
+        generate_ard_draft: generateArdDraft,
+      })
+      const arch = res.archaeology
+      setArchaeologyRes(arch)
+      setIntakeRes(arch.intake_result)
+      setMsg(
+        arch.created_ard
+          ? `自动考古完成（结构态=${arch.structure_state} · 证据态=${arch.evidence_state}），已写入三态台账并生成 ARD 草稿（须人工核对后锁版）`
+          : `自动考古完成（结构态=${arch.structure_state} · 证据态=${arch.evidence_state}，核实事实 +${arch.confirmed_facts_added}）`,
+      )
+      if (!arch.created_ard && arch.ard_draft.acceptance.length > 0 && onApplyAcDrafts) {
+        onApplyAcDrafts(arch.ard_draft.acceptance)
+      }
+      onChanged?.()
+    })
+  }
+
+  const onOpenProtoPreview = (protoId: string) => {
+    void runAction(async () => {
+      const res = await getPrototypeSafePreview(eid, protoId)
+      setProtoPreview(res.preview)
+      setQuickFeedback('')
+      setMsg(`已加载离线安全原型「${res.preview.title}」（强沙箱 allow-scripts · 零外链 · 零同源）`)
+    })
+  }
+
+  const onSubmitQuickProtoFeedback = (ev: React.FormEvent) => {
+    ev.preventDefault()
+    if (!protoPreview || !quickFeedback.trim()) return
+    const targetPid = protoPreview.prototype_id
+    const targetTitle = protoPreview.title
+    const text = quickFeedback.trim()
+    void runAction(async () => {
+      await addContextPrototypeFeedback(eid, targetPid, {
+        reviewer: detail.intake?.client_dri || 'client_dri',
+        summary: text,
+        decision_impact: '离线原型试看快速反馈反哺 ARD',
+        promote_to_confirmed: true,
+      })
+      setQuickFeedback('')
+      setMsg(`原型「${targetTitle}」试用反馈已沉淀为确认记录，可直接用于修订 ARD`)
+      onChanged?.()
     })
   }
 
@@ -327,7 +399,23 @@ export function ContextLedgerPanel({
             <button className="admin-btn admin-btn--primary" type="button" disabled={busy} onClick={() => onRunIntake(true)}>
               {busy ? '摄取中…' : '摄取进上下文台账'}
             </button>
+            <button
+              className="admin-btn"
+              type="button"
+              disabled={busy}
+              onClick={() => onRunArchaeology(true)}
+              data-testid="run-archaeology-ard-btn"
+            >
+              {busy ? '考古中…' : '自动考古 + 生成 ARD 草案'}
+            </button>
           </div>
+          {archaeologyRes && (
+            <p className="note admin-field--full mt-xs" data-testid="archaeology-state-summary">
+              自动考古双态评估：结构完整态 <code>{archaeologyRes.structure_state}</code> · 证据确定态{' '}
+              <code>{archaeologyRes.evidence_state}</code> · 新增核实事实 {archaeologyRes.confirmed_facts_added} 条
+              {archaeologyRes.created_ard ? ' · 已生成 ARD 草案（待人工锁版）' : ''}
+            </p>
+          )}
           {intakeRes && (
             <div className="admin-field--full mt-sm">
               <ul className="packet-list">
@@ -371,7 +459,12 @@ export function ContextLedgerPanel({
         <button className={`admin-btn ${tab === 'interfaces' ? 'admin-btn--primary' : ''}`} type="button" onClick={() => setTab('interfaces')}>
           确认记录 ({ctx?.confirmed_records_count ?? 0}) &amp; 接口 ({ctx?.system_interfaces_count ?? 0})
         </button>
-        <button className={`admin-btn ${tab === 'prototypes' ? 'admin-btn--primary' : ''}`} type="button" onClick={() => setTab('prototypes')}>
+        <button
+          className={`admin-btn ${tab === 'prototypes' ? 'admin-btn--primary' : ''}`}
+          type="button"
+          onClick={() => setTab('prototypes')}
+          data-testid="context-tab-prototypes"
+        >
           交互原型 ({ctx?.prototypes_count ?? 0}) &amp; 资料 ({ctx?.raw_sources_count ?? 0})
         </button>
       </div>
@@ -680,12 +773,76 @@ export function ContextLedgerPanel({
                     {p.promoted_record_id ? ` · 已沉淀 ${p.promoted_record_id}` : ''}
                   </small>
                 </div>
-                <button className="admin-btn" type="button" disabled={busy} onClick={() => void onAddProtoFeedback(p.prototype_id, p.title)}>
-                  + 客户反馈
-                </button>
+                <div className="admin-row__actions">
+                  <button
+                    className="admin-btn admin-btn--primary"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onOpenProtoPreview(p.prototype_id)}
+                    data-testid={`proto-preview-btn-${p.prototype_id}`}
+                  >
+                    安全离线试看
+                  </button>
+                  <button className="admin-btn" type="button" disabled={busy} onClick={() => void onAddProtoFeedback(p.prototype_id, p.title)}>
+                    + 客户反馈
+                  </button>
+                </div>
               </div>
             ))}
           </div>
+
+          {protoPreview && (
+            <section className="proto-sandbox" data-testid="prototype-sandbox-viewer">
+              <div className="row-between row-top mb-sm">
+                <div className="admin-row__main">
+                  <div className="inbox-row__head">
+                    <b>离线原型试看 · {protoPreview.title}</b>
+                    <span className="pill pill--ok">强沙箱 allow-scripts · 禁同源 · 禁外链</span>
+                  </div>
+                  <small>
+                    {protoPreview.artifact_ref} ·{' '}
+                    <span title={`完整原型 SHA-256：${protoPreview.sha256}`}>
+                      SHA-256 <code>{protoPreview.sha256.slice(0, 12)}…</code>
+                    </span>{' '}
+                    · {protoPreview.bytes_size} 字节
+                  </small>
+                </div>
+                <button type="button" className="ghost-btn" onClick={() => setProtoPreview(null)}>
+                  关闭预览
+                </button>
+              </div>
+              <iframe
+                title={`离线原型沙箱试看：${protoPreview.title}`}
+                srcDoc={protoPreview.html}
+                sandbox="allow-scripts"
+                referrerPolicy="no-referrer"
+                className="proto-sandbox__iframe"
+                data-testid="prototype-sandbox-iframe"
+              />
+              <form
+                className="proto-feedback-bar mt-sm"
+                onSubmit={onSubmitQuickProtoFeedback}
+                data-testid="prototype-quick-feedback-form"
+              >
+                <input
+                  value={quickFeedback}
+                  onChange={(e) => setQuickFeedback(e.target.value)}
+                  placeholder="记录试用反馈（一键沉淀为确认记录并反哺 ARD，例如：审批需增加风控复核节点）…"
+                  aria-label="记录原型试用反馈"
+                  data-testid="prototype-quick-feedback-input"
+                  required
+                />
+                <button
+                  type="submit"
+                  className="admin-btn admin-btn--primary"
+                  disabled={busy || !quickFeedback.trim()}
+                  data-testid="prototype-quick-feedback-submit"
+                >
+                  沉淀为确认记录
+                </button>
+              </form>
+            </section>
+          )}
 
           <div className="admin-table">
             {(ctx?.raw_sources ?? []).slice(0, 12).map((s) => (

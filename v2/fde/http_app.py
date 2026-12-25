@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler
 import importlib
 import json
 from pathlib import Path
+import threading
 import time
 import urllib.parse
 from typing import Any, Mapping
@@ -28,6 +29,7 @@ from v2.console import http_runtime as http_runtime_mod
 from v2.console import observability as observability_mod
 from v2.fde import sso_oidc as sso_oidc_mod
 from v2.fde import team_auth as team_auth_mod
+from v2.fde import worker_runtime as worker_runtime_mod
 from v2.portal import http_api as portal_http_mod
 
 # 写操作流水模块按字符串加载，保持与既有 R2 命名纪律一致
@@ -74,6 +76,24 @@ class FdeApp:
         self.fde_ui_dist = Path(self.fde_ui_dist)
         self._token: str | None = None
         self.metrics_registry = observability_mod.RequestMetricsRegistry()
+        self._worker_runtime: worker_runtime_mod.WorkerRuntime | None = None
+        self._worker_runtime_lock = threading.Lock()
+
+    def get_worker_runtime(self) -> worker_runtime_mod.WorkerRuntime:
+        """懒加载与 HTTP 池完全隔离的有界异步 Worker 运行时，并自动执行一次孤儿作业恢复。"""
+        with self._worker_runtime_lock:
+            if self._worker_runtime is None:
+                rt = worker_runtime_mod.WorkerRuntime(self.data_dir)
+                rt.recover_orphaned_jobs()
+                self._worker_runtime = rt
+            return self._worker_runtime
+
+    def shutdown_worker_runtime(self) -> None:
+        with self._worker_runtime_lock:
+            rt = self._worker_runtime
+            self._worker_runtime = None
+        if rt is not None:
+            rt.shutdown(wait=False)
 
     def get_token(self) -> str:
         """加载或生成主令牌（支持 Env / Secret File / Vault KV2 启动期托管，进程内缓存）。"""

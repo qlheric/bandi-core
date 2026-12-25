@@ -23,6 +23,8 @@ from v2.fde import ac_worker as fde_ac_worker_mod
 from v2.fde import context_ledger as fde_ctx_mod
 from v2.fde import repo_intake as fde_repo_intake_mod
 from v2.fde import store as fde_store_mod
+from v2.fde import worker_runtime as fde_worker_rt_mod
+from v2.fde import worker_spi as fde_worker_spi_mod
 
 from .fde_routes_common import (
     _actor_context,
@@ -285,12 +287,26 @@ def _resolve_http_jailed_dir(
     return target
 
 
+def _get_worker_runtime(handler: Any) -> fde_worker_rt_mod.WorkerRuntime:
+    app = getattr(handler, "app", None)
+    getter = getattr(app, "get_worker_runtime", None)
+    if callable(getter):
+        return getter()
+    rt = getattr(app, "_fallback_worker_runtime", None)
+    if rt is None:
+        rt = fde_worker_rt_mod.WorkerRuntime(Path(handler.app.data_dir))
+        rt.recover_orphaned_jobs()
+        if app is not None:
+            setattr(app, "_fallback_worker_runtime", rt)
+    return rt
+
+
 def handle_v20_get(
     handler: Any,
     parts: list[str],
     query: Mapping[str, list[str]] | None = None,
 ) -> bool:
-    """分派 v2.0 只读 GET 路由（`allowed-workspaces`、`context-ledger`、`ac-runs`、`ac-runs/context-preview`）。"""
+    """分派 v2.0 / Phase 3 只读 GET 路由（`allowed-workspaces`、`worker-adapters`、`context-ledger`、原型安全预览、`ac-runs` 及异步作业事件流）。"""
     if parts == ["fde", "allowed-workspaces"]:
         _actor_context(handler)
         eid = (((query or {}).get("engagement_id") or [""])[0] or "").strip()
@@ -304,6 +320,11 @@ def handle_v20_get(
         handler._send_json(200, payload)
         return True
 
+    if parts == ["fde", "worker-adapters"]:
+        _actor_context(handler)
+        handler._send_json(200, {"adapters": fde_worker_spi_mod.list_worker_adapters()})
+        return True
+
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "context-ledger":
         eid = urllib.parse.unquote(parts[2])
         if not _is_safe_segment(eid):
@@ -315,6 +336,40 @@ def handle_v20_get(
         handler._send_json(200, {"context_ledger": summary})
         return True
 
+    if (
+        len(parts) == 7
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3:5] == ["context-ledger", "prototypes"]
+        and parts[6] == "preview"
+    ):
+        eid = urllib.parse.unquote(parts[2])
+        pid = urllib.parse.unquote(parts[5])
+        if not _is_safe_segment(eid) or not _is_safe_segment(pid):
+            handler._send_coded_error(400, "invalid", "engagement_id 或 prototype_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        try:
+            preview = fde_ctx_mod.load_safe_prototype_preview(
+                Path(handler.app.data_dir),
+                eid,
+                pid,
+                allowed_roots=_allowed_intake_roots(),
+            )
+        except fde_ctx_mod.ContextLedgerError as exc:
+            status_map = {
+                "not_found": 404,
+                "unsafe_prototype_path": 403,
+                "unsafe_prototype_html": 403,
+                "prototype_too_large": 413,
+                "integrity_error": 409,
+                "unsupported_prototype_type": 400,
+            }
+            handler._send_coded_error(status_map.get(exc.code, 400), exc.code, str(exc))
+            return True
+        handler._send_json(200, {"preview": preview})
+        return True
+
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "ac-runs":
         eid = urllib.parse.unquote(parts[2])
         if not _is_safe_segment(eid):
@@ -324,6 +379,69 @@ def handle_v20_get(
             return True
         summary = fde_ac_worker_mod.summarize_ac_runs(Path(handler.app.data_dir), eid)
         handler._send_json(200, {"ac_runs_summary": summary})
+        return True
+
+    if (
+        len(parts) == 5
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3:] == ["ac-runs", "jobs"]
+    ):
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        rt = _get_worker_runtime(handler)
+        handler._send_json(200, {"jobs": rt.list_jobs(eid)})
+        return True
+
+    if (
+        len(parts) == 7
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3:5] == ["ac-runs", "jobs"]
+        and parts[6] == "events"
+    ):
+        eid = urllib.parse.unquote(parts[2])
+        rid = urllib.parse.unquote(parts[5])
+        if not _is_safe_segment(eid) or not _is_safe_segment(rid):
+            handler._send_coded_error(400, "invalid", "engagement_id 或 run_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        q = query or {}
+        try:
+            after_seq = _parse_int(
+                (q.get("after_seq") or ["0"])[0],
+                "after_seq",
+                default=0,
+                low=0,
+                high=10_000_000,
+                err_cls=fde_worker_rt_mod.WorkerRuntimeError,
+            )
+            wait_ms = _parse_int(
+                (q.get("wait_ms") or ["0"])[0],
+                "wait_ms",
+                default=0,
+                low=0,
+                high=fde_worker_rt_mod.MAX_POLL_WAIT_MS,
+                err_cls=fde_worker_rt_mod.WorkerRuntimeError,
+            )
+            srv = getattr(handler, "server", None)
+            rt = _get_worker_runtime(handler)
+            res = rt.poll_job_events(
+                eid,
+                rid,
+                after_seq=after_seq,
+                wait_ms=wait_ms,
+                draining_fn=lambda: bool(getattr(srv, "draining", False)),
+                drain_event=getattr(srv, "drain_event", None),
+            )
+        except fde_worker_rt_mod.WorkerRuntimeError as exc:
+            status = 404 if exc.code == "not_found" else 400
+            handler._send_coded_error(status, exc.code, str(exc))
+            return True
+        handler._send_json(200, res)
         return True
 
     if (
@@ -364,6 +482,15 @@ def handle_v20_write(handler: Any, parts: list[str], body: Mapping[str, Any]) ->
         if not _check_engagement_scope(handler, eid):
             return True
         _serve_intake_repo(handler, eid, body)
+        return True
+
+    if tail == ["archaeology"]:
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        _serve_archaeology(handler, eid, body)
         return True
 
     if tail and tail[0] == "context-ledger":
@@ -420,6 +547,47 @@ def _serve_intake_repo(handler: Any, eid: str, body: Mapping[str, Any]) -> None:
             "applied": res["applied"],
         },
         response_fn=lambda res: {"intake_result": res},
+    )
+
+
+def _serve_archaeology(handler: Any, eid: str, body: Mapping[str, Any]) -> None:
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    apply_flag = _parse_bool(data.get("apply"), default=True)
+    gen_ard = _parse_bool(data.get("generate_ard_draft"), default=False)
+    run_logged_write(
+        handler,
+        "fde.repo.archaeology",
+        {"engagement_id": eid[:120], "apply": apply_flag, "generate_ard_draft": gen_ard},
+        domain_errors=(fde_repo_intake_mod.RepoIntakeError, fde_ctx_mod.ContextLedgerError),
+        fn=lambda ctx: fde_repo_intake_mod.archaeology_intake_and_ard_draft(
+            Path(handler.app.data_dir),
+            eid,
+            _resolve_http_jailed_dir(
+                Path(handler.app.data_dir),
+                eid,
+                data.get("repo_path", ""),
+                allow_empty=False,
+                err_cls=fde_repo_intake_mod.RepoIntakeError,
+            ),
+            apply=apply_flag,
+            generate_ard_draft=gen_ard,
+            actor=_authenticated_actor(ctx),
+            max_files=_parse_int(
+                data.get("max_files"),
+                "max_files",
+                default=fde_repo_intake_mod.MAX_SCAN_FILES,
+                low=10,
+                high=1200,
+                err_cls=fde_repo_intake_mod.RepoIntakeError,
+            ),
+        ),
+        after_fn=lambda res: {
+            "engagement_id": eid[:120],
+            "structure_state": res["structure_state"],
+            "evidence_state": res["evidence_state"],
+            "created_ard": bool(res.get("created_ard")),
+        },
+        response_fn=lambda res: {"archaeology": res},
     )
 
 
@@ -696,7 +864,92 @@ def _dispatch_context_write(handler: Any, eid: str, sub: list[str], body: Mappin
 
 def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping[str, Any]) -> bool:
     data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
-    errs = (fde_ac_worker_mod.AcWorkerError, fde_ctx_mod.ContextLedgerError)
+    errs = (
+        fde_ac_worker_mod.AcWorkerError,
+        fde_ctx_mod.ContextLedgerError,
+        fde_worker_rt_mod.WorkerRuntimeError,
+        fde_worker_spi_mod.WorkerSpiError,
+    )
+
+    if sub == ["jobs"]:
+        run_logged_write(
+            handler,
+            "fde.ac_run.job.start",
+            {"engagement_id": eid[:120], "ac_id": str(data.get("ac_id") or "")[:64]},
+            domain_errors=errs,
+            fn=lambda ctx: _get_worker_runtime(handler).start_ac_job(
+                eid,
+                ac_id=data.get("ac_id", ""),
+                mode=data.get("mode", "deterministic_workspace_check"),
+                fde_role=data.get("fde_role", "builder"),
+                instruction=data.get("instruction", ""),
+                workspace=_resolve_http_jailed_dir(
+                    Path(handler.app.data_dir),
+                    eid,
+                    data.get("workspace"),
+                    allow_empty=True,
+                    err_cls=fde_worker_rt_mod.WorkerRuntimeError,
+                ),
+                search_query=data.get("search_query", ""),
+                pinned_agent_id=data.get("pinned_agent_id", ""),
+                external_receipt=data.get("external_receipt") if isinstance(data.get("external_receipt"), Mapping) else None,
+                auto_ai_review=_parse_bool(data.get("auto_ai_review"), default=True),
+                actor=_authenticated_actor(ctx),
+                max_steps=_parse_int(
+                    data.get("max_steps"), "max_steps", default=4, low=1, high=12, err_cls=fde_worker_rt_mod.WorkerRuntimeError
+                ),
+            ),
+            after_fn=lambda job: {"run_id": job["run_id"], "status": job["status"]},
+            response_fn=lambda job: {"job": job, "run_id": job["run_id"]},
+            ok_status=202,
+        )
+        return True
+
+    if len(sub) == 3 and sub[0] == "jobs" and sub[2] == "cancel":
+        rid = urllib.parse.unquote(sub[1])
+        if not _is_safe_segment(rid):
+            handler._send_coded_error(400, "invalid", "run_id 非法")
+            return True
+        run_logged_write(
+            handler,
+            "fde.ac_run.job.cancel",
+            {"engagement_id": eid[:120], "run_id": rid[:64]},
+            domain_errors=errs,
+            fn=lambda ctx: _get_worker_runtime(handler).cancel_job(
+                eid,
+                rid,
+                actor=_authenticated_actor(ctx),
+            ),
+            after_fn=lambda res: {"run_id": rid[:64], "status": res["job"]["status"], "idempotent": res["idempotent"]},
+            response_fn=lambda res: res,
+        )
+        return True
+
+    if len(sub) == 2 and sub[1] == "ai-review":
+        rid = urllib.parse.unquote(sub[0])
+        if not _is_safe_segment(rid):
+            handler._send_coded_error(400, "invalid", "run_id 非法")
+            return True
+        run_logged_write(
+            handler,
+            "fde.ac_run.ai_review",
+            {"engagement_id": eid[:120], "run_id": rid[:64]},
+            domain_errors=errs,
+            fn=lambda ctx: fde_ac_worker_mod.run_cross_family_ai_review(
+                Path(handler.app.data_dir),
+                eid,
+                rid,
+                reviewer_agent_id=data.get("reviewer_agent_id", ""),
+                actor=_authenticated_actor(ctx),
+            ),
+            after_fn=lambda res: {
+                "run_id": rid[:64],
+                "verdict": res["ai_review"]["verdict"],
+                "verifier_model_family": res["ai_review"]["verifier_model_family"],
+            },
+            response_fn=lambda res: {"ac_run": res["ac_run"], "ai_review": res["ai_review"]},
+        )
+        return True
 
     if sub == ["dispatch"]:
         run_logged_write(

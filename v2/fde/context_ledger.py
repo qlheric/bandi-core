@@ -19,6 +19,8 @@
 
 from __future__ import annotations
 
+import hashlib
+from html.parser import HTMLParser
 import json
 import re
 import uuid
@@ -357,6 +359,7 @@ def add_business_fact(
     source_refs: Sequence[str] | str = (),
     linked_ac_ids: Sequence[str] | str = (),
     actor: str = "fde@local",
+    dedupe: bool = False,
 ) -> dict[str, Any]:
     eid, eng_dir = _validate_engagement_exists(Path(data_dir), engagement_id)
     clean_cat = _clean_str(category, "category", required=True, max_len=32).lower()
@@ -370,6 +373,10 @@ def add_business_fact(
     path = eng_dir / LEDGER_FILENAME
     with process_file_lock(store._fde_lock_path(path)):
         ledger = _read_or_init_locked(path, eid)
+        if dedupe:
+            for row in ledger["business_facts"]:
+                if row.get("statement") == clean_stmt and row.get("status") == "active":
+                    return {"business_fact": row, "idempotent": True}
         item = {
             "fact_id": _new_id("fact"),
             "category": clean_cat,
@@ -385,7 +392,7 @@ def add_business_fact(
         }
         ledger["business_facts"].append(item)
         _save_locked(path, ledger)
-    return {"business_fact": item}
+    return {"business_fact": item, "idempotent": False}
 
 
 def revise_business_fact(
@@ -915,6 +922,184 @@ def add_prototype_feedback(
     return {"prototype": target, "feedback": note, "confirmed_record": confirmed_rec}
 
 
+MAX_PROTOTYPE_HTML_BYTES = 512 * 1024
+PROTOTYPE_SANDBOX_CSP = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src data:; font-src data:; connect-src 'none'; object-src 'none'; "
+    "frame-src 'none'; worker-src 'none'; child-src 'none'; form-action 'none'; base-uri 'none';"
+)
+_PROTO_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("external_url", re.compile(r"(?:https?|wss?|ftp)://|(?<![A-Za-z0-9:])//[A-Za-z0-9.-]+\.[A-Za-z]{2,}", re.IGNORECASE)),
+    ("forbidden_tag", re.compile(r"<\s*(?:base|object|embed|applet|iframe|frame|frameset)\b", re.IGNORECASE)),
+    ("external_script_src", re.compile(r"<\s*script\b[^>]*\bsrc\s*=", re.IGNORECASE)),
+    ("meta_refresh", re.compile(r"http-equiv\s*=\s*['\"]?\s*refresh\b", re.IGNORECASE)),
+    ("parent_escape", re.compile(r"\b(?:window\.parent|window\.top|parent\.location|top\.location|frameElement|window\.opener)\b", re.IGNORECASE)),
+    ("storage_or_cookie", re.compile(r"\b(?:document\.cookie|document\.domain|localStorage|sessionStorage|indexedDB)\b", re.IGNORECASE)),
+    ("network_api", re.compile(r"\b(?:fetch\s*\(|(?:XMLHttpRequest|sendBeacon|WebSocket|EventSource)\b)", re.IGNORECASE)),
+    ("csp_meta_override", re.compile(r"http-equiv\s*=\s*['\"]?\s*content-security-policy\b", re.IGNORECASE)),
+)
+
+
+def scan_prototype_html_safety(html_text: str) -> list[str]:
+    """静态扫描离线单文件 HTML 原型，拦截外链、网络调用、父窗口逃逸与存储读取（fail-closed）。"""
+    findings: list[str] = []
+    for code, pat in _PROTO_FORBIDDEN_PATTERNS:
+        if pat.search(html_text):
+            findings.append(code)
+    return findings
+
+
+class _PrototypeHeadLocator(HTMLParser):
+    """基于标准库 HTMLParser 定位首个真实 <head> 标签位置（原生跳过注释与 script/style 内容，防 <!-- <head> --> 绕过）。"""
+
+    def __init__(self, html_text: str) -> None:
+        super().__init__(convert_charrefs=False)
+        self._html = html_text
+        self._line_starts: list[int] = [0]
+        idx = 0
+        for line in html_text.splitlines(keepends=True):
+            idx += len(line)
+            self._line_starts.append(idx)
+        self.head_insert_pos: int | None = None
+        self.doctype_end_pos: int | None = None
+        self._stopped = False
+
+    def _offset(self) -> int:
+        line, col = self.getpos()
+        base = self._line_starts[line - 1] if 1 <= line <= len(self._line_starts) else len(self._html)
+        return base + col
+
+    def handle_decl(self, decl: str) -> None:
+        if self._stopped or self.doctype_end_pos is not None:
+            return
+        if decl.strip().lower().startswith("doctype"):
+            start = self._offset()
+            gt = self._html.find(">", start)
+            if gt != -1:
+                self.doctype_end_pos = gt + 1
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._stopped:
+            return
+        low = tag.lower()
+        if low == "head":
+            start = self._offset()
+            raw_tag = self.get_starttag_text() or ""
+            if raw_tag:
+                self.head_insert_pos = start + len(raw_tag)
+            else:
+                gt = self._html.find(">", start)
+                self.head_insert_pos = (gt + 1) if gt != -1 else start
+            self._stopped = True
+        elif low in ("body", "script", "style"):
+            # 若真实 <head> 尚未出现就遇到 body/script/style，立即停止，走头部前置注入，确保 CSP 先于任何脚本生效
+            self._stopped = True
+
+
+def _inject_prototype_csp(html_text: str) -> str:
+    meta_tag = f'<meta http-equiv="Content-Security-Policy" content="{PROTOTYPE_SANDBOX_CSP}">'
+    locator = _PrototypeHeadLocator(html_text)
+    locator.feed(html_text)
+    locator.close()
+    if locator.head_insert_pos is not None:
+        pos = locator.head_insert_pos
+        return html_text[:pos] + "\n  " + meta_tag + html_text[pos:]
+    if locator.doctype_end_pos is not None:
+        pos = locator.doctype_end_pos
+        return html_text[:pos] + "\n<head>" + meta_tag + "</head>" + html_text[pos:]
+    return "<head>" + meta_tag + "</head>\n" + html_text
+
+
+def load_safe_prototype_preview(
+    data_dir: Path,
+    engagement_id: str,
+    prototype_id: str,
+    *,
+    allowed_roots: Sequence[Path] = (),
+) -> dict[str, Any]:
+    """受控读取单文件离线 HTML 原型（路径囚禁 + 大小上限 + 禁外链/逃逸扫描 + 强注入 CSP）。"""
+    eid, eng_dir = _validate_engagement_exists(Path(data_dir), engagement_id)
+    clean_pid = _clean_str(prototype_id, "prototype_id", required=True, max_len=64)
+    ledger = load_context_ledger(Path(data_dir), eid)
+    if ledger is None:
+        raise ContextLedgerError("not_found", f"交互原型不存在：{clean_pid}")
+    target = next((r for r in ledger["prototypes"] if r.get("prototype_id") == clean_pid), None)
+    if target is None:
+        raise ContextLedgerError("not_found", f"交互原型不存在：{clean_pid}")
+
+    raw_ref = str(target.get("artifact_ref") or "").strip().replace("\\", "/")
+    if not raw_ref or ":" in raw_ref or raw_ref.startswith("/") or ".." in raw_ref.split("/"):
+        raise ContextLedgerError("unsafe_prototype_path", "原型路径仅允许安全相对路径（禁止盘符、绝对路径与 ..）")
+
+    roots: list[Path] = [eng_dir.resolve()]
+    for r in allowed_roots:
+        try:
+            rp = Path(r).resolve()
+            if rp.is_dir():
+                roots.append(rp)
+        except OSError:
+            continue
+
+    resolved_file: Path | None = None
+    for base in roots:
+        cand = base / raw_ref
+        try:
+            if cand.is_symlink():
+                continue
+            rp = cand.resolve()
+            if rp.is_relative_to(base) and rp.is_file():
+                resolved_file = rp
+                break
+        except OSError:
+            continue
+
+    if resolved_file is None:
+        raise ContextLedgerError("not_found", f"原型文件不存在或越出受管白名单边界：{raw_ref}")
+    if resolved_file.suffix.lower() not in (".html", ".htm"):
+        raise ContextLedgerError("unsupported_prototype_type", "离线安全试看仅支持单文件 .html / .htm 原型")
+
+    file_size = resolved_file.stat().st_size
+    if file_size > MAX_PROTOTYPE_HTML_BYTES:
+        raise ContextLedgerError(
+            "prototype_too_large",
+            f"原型文件体积 {file_size} 字节超过安全上限 {MAX_PROTOTYPE_HTML_BYTES} 字节",
+        )
+    raw_bytes = resolved_file.read_bytes()
+    if len(raw_bytes) > MAX_PROTOTYPE_HTML_BYTES:
+        raise ContextLedgerError(
+            "prototype_too_large",
+            f"原型文件体积 {len(raw_bytes)} 字节超过安全上限 {MAX_PROTOTYPE_HTML_BYTES} 字节",
+        )
+    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+    expected_sha = str(target.get("artifact_sha256") or "").strip().lower()
+    if expected_sha and actual_sha != expected_sha:
+        raise ContextLedgerError(
+            "integrity_error",
+            f"原型文件哈希已变更，拒绝预览（expected={expected_sha[:12]} actual={actual_sha[:12]}）",
+        )
+
+    html_text = raw_bytes.decode("utf-8", errors="replace")
+    violations = scan_prototype_html_safety(html_text)
+    if violations:
+        raise ContextLedgerError(
+            "unsafe_prototype_html",
+            f"离线原型未通过静态安全扫描（已拦截：{', '.join(violations)}），禁止预览",
+        )
+
+    hardened_html = _inject_prototype_csp(html_text)
+    return {
+        "prototype_id": clean_pid,
+        "title": str(target.get("title") or clean_pid),
+        "artifact_ref": raw_ref,
+        "sha256": actual_sha,
+        "bytes_size": len(raw_bytes),
+        "sandbox_policy": "allow-scripts",
+        "csp_injected": True,
+        "csp": PROTOTYPE_SANDBOX_CSP,
+        "html": hardened_html,
+    }
+
+
 def clear_impact_alert(
     data_dir: Path,
     engagement_id: str,
@@ -1082,6 +1267,10 @@ __all__ = [
     "add_system_interface",
     "add_prototype",
     "add_prototype_feedback",
+    "MAX_PROTOTYPE_HTML_BYTES",
+    "PROTOTYPE_SANDBOX_CSP",
+    "scan_prototype_html_safety",
+    "load_safe_prototype_preview",
     "clear_impact_alert",
     "summarize_context_ledger",
 ]

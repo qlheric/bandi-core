@@ -1,0 +1,708 @@
+"""标准化可插拔 Worker SPI（Phase 3 · 两代 AI 员工设计合龙）。
+
+核心架构与安全硬门（零新增第三方依赖，严格 fail-closed）：
+1. **统一 `WorkerAdapter` 协议**：声明 `capabilities`、`allowed_data_levels` 与
+   `start() / poll() / cancel() / collect_receipt()` 生命周期接口，供 `worker_runtime.py`
+   与外部私有外骨骼（Phase 4 `G:\\fde-workbench`）共享同一受控契约；
+2. **数据密级 SPI 入口硬拒（D-007）**：
+   - `LocalDeterministicAdapter` 与 `LocalModelReadonlyAdapter`：零出网本地执行，允许 `("L1", "L2", "L3")`；
+   - `ExternalL1Adapter`：仅允许 `("L1",)`，任何 `L2 / L3`（或非法/未知密级）在 SPI 入口
+     `enforce_spi_data_level` 直接 fail-closed 拒单（`data_level_blocked`）；
+   - 同时检查 `BANDI_STRICT_CLOUD_DATA_LEVEL` 策略开关（若显式置为 `local_only` / `deny_all` / `L0`，
+     连 L1 外部云端回执也一并阻断）；
+3. **绝对只读工作区与跨步取消**：所有内置适配器默认 `readonly_only=True`，不改目标仓库，
+   并在每个工具步骤前检查 `is_cancelled()`，确保随时可幂等中断；
+4. **脱敏边界**：外部回执正文统一剥离宿主机绝对路径、邮箱与手机号，禁止原始密钥/PII 落入产物与事件流。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import threading
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping, Protocol, runtime_checkable
+
+from . import local_executor, local_readonly_tools
+
+STRICT_CLOUD_DATA_LEVEL_ENV = "BANDI_STRICT_CLOUD_DATA_LEVEL"
+VALID_DATA_LEVELS: frozenset[str] = frozenset({"L1", "L2", "L3"})
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_REL_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,239}$")
+_ABS_PATH_OR_PII_RE = re.compile(
+    r"(?:[A-Za-z]:\\|\\\\|/(?:Users|home|etc|var|root|tmp)/|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\b1[3-9]\d{9}\b)",
+    re.IGNORECASE,
+)
+_SECRET_LEAK_RE = re.compile(
+    r"(?:BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})",
+    re.IGNORECASE,
+)
+
+EventEmitter = Callable[[dict[str, Any]], None]
+CancelProbe = Callable[[], bool]
+
+
+class WorkerSpiError(ValueError):
+    """Worker SPI 路由、密级门禁、取消或回执校验错误。"""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = str(code)
+        super().__init__(message)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def sanitize_slice(text: str, *, max_len: int = 400) -> str:
+    """剥离路径/PII 并截断输出切片，确保安全落入 events.jsonl。"""
+    cleaned = _ABS_PATH_OR_PII_RE.sub("[REDACTED]", str(text or ""))
+    cleaned = _SECRET_LEAK_RE.sub("[SECRET_REDACTED]", cleaned)
+    if len(cleaned) > max_len:
+        return cleaned[:max_len] + "…"
+    return cleaned
+
+
+def _clean_list(values: Any, *, max_items: int = 20, max_len: int = 360, sanitize: bool = False) -> list[str]:
+    if values is None:
+        return []
+    if isinstance(values, str):
+        raw_items = [ln.strip() for ln in values.splitlines() if ln.strip()]
+    elif isinstance(values, (list, tuple)):
+        raw_items = [str(v or "").strip() for v in values if str(v or "").strip()]
+    else:
+        return []
+    out: list[str] = []
+    for item in raw_items[:max_items]:
+        out.append(sanitize_slice(item, max_len=max_len) if sanitize else item[:max_len])
+    return out
+
+
+@dataclass(frozen=True)
+class WorkerCapabilities:
+    """适配器声明的能力与安全边界元数据。"""
+
+    adapter_id: str
+    adapter_kind: str  # local_deterministic | local_model_readonly | external_l1
+    capabilities: tuple[str, ...]
+    allowed_data_levels: tuple[str, ...]
+    readonly_only: bool = True
+    model_family: str = "deterministic"
+    executor_ref: str = "worker:local-deterministic"
+
+
+@dataclass(frozen=True)
+class WorkerTaskSpec:
+    """传入 WorkerAdapter.start 的标准化只读任务契约。"""
+
+    run_id: str
+    engagement_id: str
+    ac_id: str
+    data_level: str
+    mode: str
+    fde_role: str
+    builder_agent_id: str
+    builder_model_family: str
+    executor: str
+    instruction: str
+    context_sha256: str
+    context_prompt: str
+    context_bundle: Mapping[str, Any]
+    workspace: Path | None = None
+    search_query: str = ""
+    max_steps: int = 4
+    external_receipt: Mapping[str, Any] | None = None
+    env: Mapping[str, str] | None = None
+    opener: Callable[..., Any] | None = None
+    register_pid: Callable[[int], None] | None = None
+
+
+@dataclass
+class WorkerHandle:
+    """单个 SPI 作业执行的运行句柄。"""
+
+    handle_id: str
+    adapter_id: str
+    status: str = "running"  # running | completed | failed | cancelled
+    started_at: str = field(default_factory=_now_iso)
+    finished_at: str = ""
+    receipt: dict[str, Any] = field(default_factory=dict)
+    error_code: str = ""
+    error_message: str = ""
+    cancelled: bool = False
+
+
+@runtime_checkable
+class WorkerAdapter(Protocol):
+    """统一可插拔 Worker 适配器协议。"""
+
+    capabilities: WorkerCapabilities
+    allowed_data_levels: tuple[str, ...]
+
+    def start(
+        self,
+        spec: WorkerTaskSpec,
+        *,
+        emit_event: EventEmitter | None = None,
+        is_cancelled: CancelProbe | None = None,
+    ) -> WorkerHandle: ...
+
+    def poll(self, handle: WorkerHandle) -> dict[str, Any]: ...
+
+    def cancel(self, handle: WorkerHandle) -> bool: ...
+
+    def collect_receipt(self, handle: WorkerHandle) -> dict[str, Any]: ...
+
+
+def enforce_spi_data_level(
+    adapter: WorkerAdapter,
+    data_level: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """SPI 入口强制密级守卫：L2/L3 绝不允许进入仅支持 L1 的外部适配器（fail-closed）。"""
+    level = str(data_level or "").strip().upper()
+    if level not in VALID_DATA_LEVELS:
+        raise WorkerSpiError("data_level_blocked", f"SPI 拒单：非法或缺失数据密级 {data_level!r}")
+
+    allowed = tuple(str(x).strip().upper() for x in adapter.allowed_data_levels)
+    if level not in allowed:
+        raise WorkerSpiError(
+            "data_level_blocked",
+            f"SPI 硬门拒单：适配器 {adapter.capabilities.adapter_id} 仅允许密级 {allowed}，拒绝处理 {level} 项目数据",
+        )
+
+    if adapter.capabilities.adapter_kind == "external_l1":
+        if level != "L1":
+            raise WorkerSpiError(
+                "data_level_blocked",
+                f"D-007 红线：ExternalL1Adapter 仅允许 L1 公开/合成数据，严禁处理 {level}",
+            )
+        environ = os.environ if env is None else env
+        policy_raw = str(environ.get(STRICT_CLOUD_DATA_LEVEL_ENV, "L1") or "L1").strip().upper()
+        if policy_raw in ("0", "FALSE", "OFF", "NONE", "DENY", "DENY_ALL", "LOCAL_ONLY", "L0"):
+            raise WorkerSpiError(
+                "data_level_blocked",
+                f"环境策略 {STRICT_CLOUD_DATA_LEVEL_ENV}={policy_raw} 已关闭所有外部 L1 适配器入口",
+            )
+        if policy_raw not in ("L1", "1", "TRUE", "STRICT"):
+            raise WorkerSpiError(
+                "data_level_blocked",
+                f"环境策略 {STRICT_CLOUD_DATA_LEVEL_ENV}={policy_raw} 非法，fail-closed 拒绝外部 L1 适配器",
+            )
+    return level
+
+
+def _emit(cb: EventEmitter | None, payload: dict[str, Any]) -> None:
+    if cb is not None:
+        cb(payload)
+
+
+def _check_cancel(probe: CancelProbe | None, handle: WorkerHandle) -> bool:
+    if handle.cancelled or (probe is not None and probe()):
+        handle.cancelled = True
+        handle.status = "cancelled"
+        handle.finished_at = _now_iso()
+        return True
+    return False
+
+
+class LocalDeterministicAdapter:
+    """内置零出网确定性工作区只读核查适配器（全密级 L1/L2/L3 放行）。"""
+
+    def __init__(self) -> None:
+        self.capabilities = WorkerCapabilities(
+            adapter_id="local_deterministic",
+            adapter_kind="local_deterministic",
+            capabilities=("ac_execute", "repo_archaeology", "cross_family_review"),
+            allowed_data_levels=("L1", "L2", "L3"),
+            readonly_only=True,
+            model_family="local-deterministic",
+            executor_ref="worker:local-deterministic",
+        )
+        self.allowed_data_levels = self.capabilities.allowed_data_levels
+
+    def start(
+        self,
+        spec: WorkerTaskSpec,
+        *,
+        emit_event: EventEmitter | None = None,
+        is_cancelled: CancelProbe | None = None,
+    ) -> WorkerHandle:
+        enforce_spi_data_level(self, spec.data_level, env=spec.env)
+        handle = WorkerHandle(handle_id=f"hdl_{uuid.uuid4().hex[:10]}", adapter_id=self.capabilities.adapter_id)
+        if _check_cancel(is_cancelled, handle):
+            return handle
+
+        facts_cited: list[str] = []
+        assumptions: list[str] = []
+        open_questions: list[str] = []
+        tool_trace: list[dict[str, Any]] = []
+        md_lines = [
+            f"# AC Worker Deterministic Check ({spec.run_id})",
+            f"- engagement_id: {spec.engagement_id}",
+            f"- ac_id: {spec.ac_id}",
+            f"- context_sha256: {spec.context_sha256}",
+            f"- builder_agent_id: {spec.builder_agent_id} ({spec.builder_model_family})",
+            f"- executor: {spec.executor}",
+        ]
+
+        _emit(
+            emit_event,
+            {
+                "type": "step.progress",
+                "phase": "prepare_context",
+                "step_index": 1,
+                "step_total": 4,
+                "title": "已校验四层上下文约束包",
+                "detail": f"context_sha256={spec.context_sha256[:12]} · data_level={spec.data_level}",
+            },
+        )
+
+        if spec.workspace is not None:
+            ws = Path(spec.workspace)
+            if not ws.is_dir():
+                raise WorkerSpiError("not_found", f"workspace 目录不存在：{ws.name}")
+
+            if _check_cancel(is_cancelled, handle):
+                return handle
+            _emit(
+                emit_event,
+                {
+                    "type": "tool.call",
+                    "phase": "workspace_scan",
+                    "step_index": 2,
+                    "step_total": 4,
+                    "tool": "list_files",
+                    "title": "只读列出白名单工作区文件",
+                    "detail": "glob_pattern=* · max_results=40",
+                },
+            )
+            listed = local_readonly_tools.execute_readonly_tool(ws, "list_files", {"glob_pattern": "*", "max_results": 40})
+            if not listed.get("ok"):
+                raise WorkerSpiError("unsafe_workspace", str(listed.get("error") or listed.get("error_code") or "工作区只读扫描被拒绝"))
+            files = listed.get("files") or []
+            total_matched = int(listed.get("total_matched") or len(files))
+            tool_trace.append({"tool": "list_files", "count": len(files), "total_matched": total_matched})
+            md_lines.append(f"- workspace_files_sampled: {len(files)}")
+            facts_cited.append(f"[workspace] 囚禁只读扫描工作区安全文件 {len(files)} 项（零敏感文件泄露）")
+            _emit(
+                emit_event,
+                {
+                    "type": "tool.result",
+                    "phase": "workspace_scan",
+                    "step_index": 2,
+                    "step_total": 4,
+                    "tool": "list_files",
+                    "title": f"已采样 {len(files)} 个只读文件（匹配总计 {total_matched}）",
+                    "output_slice": sanitize_slice(", ".join(str(x) for x in files[:8])),
+                },
+            )
+
+            if _check_cancel(is_cancelled, handle):
+                return handle
+            query_text = str(spec.search_query or "").strip()[:120] or spec.ac_id
+            _emit(
+                emit_event,
+                {
+                    "type": "tool.call",
+                    "phase": "evidence_search",
+                    "step_index": 3,
+                    "step_total": 4,
+                    "tool": "search_text",
+                    "title": f"检索验收关键词：{query_text}",
+                    "detail": "max_matches=10",
+                },
+            )
+            searched = local_readonly_tools.execute_readonly_tool(
+                ws, "search_text", {"query": query_text, "max_matches": 10}
+            )
+            if searched.get("ok"):
+                matches = searched.get("matches") or []
+                tool_trace.append({"tool": "search_text", "query": query_text, "matches": len(matches)})
+                md_lines.append(f"- search_matches({query_text}): {len(matches)}")
+                for m in matches[:5]:
+                    preview = sanitize_slice(str(m.get("preview") or "").strip(), max_len=140)
+                    facts_cited.append(f"[workspace:{m.get('path')}:{m.get('line')}] {preview}")
+                if not matches:
+                    open_questions.append(f"工作区中未检索到关键词 {query_text!r}，请确认验证目标路径或补充关键词")
+                _emit(
+                    emit_event,
+                    {
+                        "type": "tool.result",
+                        "phase": "evidence_search",
+                        "step_index": 3,
+                        "step_total": 4,
+                        "tool": "search_text",
+                        "title": f"关键词检索命中 {len(matches)} 处",
+                        "output_slice": sanitize_slice("; ".join(facts_cited[1:4])),
+                    },
+                )
+        else:
+            md_lines.append("- workspace: 未挂载工作区，仅完成上下文包装配核查")
+            assumptions.append("本次未挂载代码工作区，仅基于四层上下文台账做静态契约核查")
+            _emit(
+                emit_event,
+                {
+                    "type": "step.progress",
+                    "phase": "context_only_check",
+                    "step_index": 3,
+                    "step_total": 4,
+                    "title": "未挂载外部工作区，已完成四层上下文静态核查",
+                    "detail": f"facts={len(spec.context_bundle.get('active_business_facts') or [])}",
+                },
+            )
+
+        if _check_cancel(is_cancelled, handle):
+            return handle
+
+        if spec.instruction:
+            md_lines.append(f"- instruction: {sanitize_slice(spec.instruction, max_len=400)}")
+        md_lines.extend(["", "## 本次实测发现", *(f"- {x}" for x in facts_cited[:15])])
+        if open_questions:
+            md_lines.extend(["", "## 本次新发现待确认问题", *(f"- {x}" for x in open_questions[:10])])
+        content = "\n".join(md_lines) + "\n"
+
+        handle.status = "completed"
+        handle.finished_at = _now_iso()
+        handle.receipt = {
+            "status": "completed",
+            "artifact_content": content,
+            "artifact_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            "artifact_verification": "local_disk_hashed",
+            "summary": f"完成确定性囚禁只读核查（命中 {len(facts_cited)} 条实测依据，{len(tool_trace)} 步只读工具）",
+            "findings": {
+                "facts_cited": facts_cited[:20],
+                "assumptions": assumptions[:20],
+                "open_questions": open_questions[:20],
+            },
+            "tool_trace": tool_trace,
+        }
+        return handle
+
+    def poll(self, handle: WorkerHandle) -> dict[str, Any]:
+        return {
+            "handle_id": handle.handle_id,
+            "adapter_id": handle.adapter_id,
+            "status": handle.status,
+            "cancelled": handle.cancelled,
+        }
+
+    def cancel(self, handle: WorkerHandle) -> bool:
+        handle.cancelled = True
+        if handle.status == "running":
+            handle.status = "cancelled"
+            handle.finished_at = _now_iso()
+        return True
+
+    def collect_receipt(self, handle: WorkerHandle) -> dict[str, Any]:
+        return dict(handle.receipt)
+
+
+class LocalModelReadonlyAdapter:
+    """内置私有化本地模型只读循环适配器（`worker:local-*`，零出网，允许 L1/L2/L3）。"""
+
+    def __init__(self, *, executor_ref: str = "worker:local-vllm", model_family: str = "local-model") -> None:
+        self.capabilities = WorkerCapabilities(
+            adapter_id="local_model_readonly",
+            adapter_kind="local_model_readonly",
+            capabilities=("ac_execute", "repo_archaeology", "cross_family_review"),
+            allowed_data_levels=("L1", "L2", "L3"),
+            readonly_only=True,
+            model_family=model_family or "local-model",
+            executor_ref=executor_ref or "worker:local-vllm",
+        )
+        self.allowed_data_levels = self.capabilities.allowed_data_levels
+
+    def start(
+        self,
+        spec: WorkerTaskSpec,
+        *,
+        emit_event: EventEmitter | None = None,
+        is_cancelled: CancelProbe | None = None,
+    ) -> WorkerHandle:
+        enforce_spi_data_level(self, spec.data_level, env=spec.env)
+        handle = WorkerHandle(handle_id=f"hdl_{uuid.uuid4().hex[:10]}", adapter_id=self.capabilities.adapter_id)
+        if _check_cancel(is_cancelled, handle):
+            return handle
+        if spec.workspace is None or not Path(spec.workspace).is_dir():
+            raise WorkerSpiError("invalid", "local_readonly_loop 必须提供合法只读 workspace 目录")
+
+        _emit(
+            emit_event,
+            {
+                "type": "tool.call",
+                "phase": "local_model_loop",
+                "step_index": 2,
+                "step_total": 4,
+                "tool": "local_readonly_tool_loop",
+                "title": f"调用本地隔离模型 {spec.executor}（只读工具循环）",
+                "detail": f"max_steps={spec.max_steps} · write_output_file=False",
+            },
+        )
+        prompt_full = spec.context_prompt + (f"\n\n## 补充任务指令\n{spec.instruction}" if spec.instruction else "")
+        try:
+            res = local_executor.run_local_readonly_tool_loop(
+                prompt_full,
+                workspace=Path(spec.workspace),
+                executor_or_profile=spec.executor,
+                max_steps=spec.max_steps,
+                write_output_file=False,
+                env=spec.env,
+                opener=spec.opener,
+            )
+        except local_executor.LocalExecutorError as exc:
+            raise WorkerSpiError(exc.code, str(exc)) from exc
+
+        if _check_cancel(is_cancelled, handle):
+            return handle
+
+        raw_out = str(res.get("text") or res.get("error") or "").strip()
+        tool_trace = list(res.get("tool_trace") or res.get("tool_calls") or [])[:30]
+        for idx, tc in enumerate(tool_trace[:12], start=1):
+            tname = str(tc.get("tool") or tc.get("name") or f"step-{idx}") if isinstance(tc, Mapping) else str(tc)
+            _emit(
+                emit_event,
+                {
+                    "type": "tool.result",
+                    "phase": "local_model_loop",
+                    "step_index": 3,
+                    "step_total": 4,
+                    "tool": tname[:64],
+                    "title": f"本地模型只读调用 #{idx}：{tname[:48]}",
+                    "output_slice": sanitize_slice(str(tc), max_len=240),
+                },
+            )
+
+        status = "completed" if res.get("success") else "failed"
+        content = (
+            f"# AC Worker Local Readonly Loop ({spec.run_id})\n"
+            f"- engagement_id: {spec.engagement_id}\n"
+            f"- ac_id: {spec.ac_id}\n"
+            f"- context_sha256: {spec.context_sha256}\n"
+            f"- executor: {spec.executor}\n"
+            f"- success: {bool(res.get('success'))}\n\n"
+            f"{raw_out}\n"
+        )
+        handle.status = status
+        handle.finished_at = _now_iso()
+        handle.receipt = {
+            "status": status,
+            "raw_output": raw_out,
+            "artifact_content": content,
+            "artifact_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            "artifact_verification": "local_disk_hashed",
+            "summary": sanitize_slice(raw_out, max_len=300)
+            or ("本地囚禁只读循环执行完成" if status == "completed" else "本地只读循环执行失败"),
+            "tool_trace": tool_trace,
+        }
+        return handle
+
+    def poll(self, handle: WorkerHandle) -> dict[str, Any]:
+        return {
+            "handle_id": handle.handle_id,
+            "adapter_id": handle.adapter_id,
+            "status": handle.status,
+            "cancelled": handle.cancelled,
+        }
+
+    def cancel(self, handle: WorkerHandle) -> bool:
+        handle.cancelled = True
+        if handle.status == "running":
+            handle.status = "cancelled"
+            handle.finished_at = _now_iso()
+        return True
+
+    def collect_receipt(self, handle: WorkerHandle) -> dict[str, Any]:
+        return dict(handle.receipt)
+
+
+class ExternalL1Adapter:
+    """标准化外部 L1 CLI/外骨骼受控回执适配器（仅 L1 放行，L2/L3 SPI 入口硬拒）。"""
+
+    def __init__(self, *, adapter_id: str = "external_l1_receipt", model_family: str = "external-l1") -> None:
+        self.capabilities = WorkerCapabilities(
+            adapter_id=adapter_id,
+            adapter_kind="external_l1",
+            capabilities=("ac_execute", "cross_family_review"),
+            allowed_data_levels=("L1",),
+            readonly_only=True,
+            model_family=model_family,
+            executor_ref="external:l1-cli-receipt",
+        )
+        self.allowed_data_levels = self.capabilities.allowed_data_levels
+
+    def start(
+        self,
+        spec: WorkerTaskSpec,
+        *,
+        emit_event: EventEmitter | None = None,
+        is_cancelled: CancelProbe | None = None,
+    ) -> WorkerHandle:
+        # 必须在任何回执读取前先过密级红线
+        enforce_spi_data_level(self, spec.data_level, env=spec.env)
+        handle = WorkerHandle(handle_id=f"hdl_{uuid.uuid4().hex[:10]}", adapter_id=self.capabilities.adapter_id)
+        if _check_cancel(is_cancelled, handle):
+            return handle
+        receipt = spec.external_receipt
+        if not isinstance(receipt, Mapping):
+            raise WorkerSpiError("invalid", "external_cli_receipt 模式必须提供 external_receipt 对象")
+
+        raw_summary = str(receipt.get("summary") or "").strip()
+        if not raw_summary:
+            raise WorkerSpiError("invalid", "external_receipt.summary 不能为空")
+        summary_text = sanitize_slice(raw_summary, max_len=1000)
+
+        raw_ref = str(receipt.get("artifact_ref") or "").strip().replace("\\", "/")
+        if (
+            not raw_ref
+            or raw_ref.startswith("/")
+            or ":" in raw_ref
+            or ".." in raw_ref.split("/")
+            or not _SAFE_REL_REF_RE.match(raw_ref)
+        ):
+            raise WorkerSpiError("invalid", "external_receipt.artifact_ref 必须是安全相对路径标识")
+
+        art_sha = str(receipt.get("artifact_sha256") or "").strip().lower()
+        if not _SHA256_RE.match(art_sha):
+            raise WorkerSpiError("invalid", "external_receipt.artifact_sha256 必须是 64 位小写十六进制 SHA-256")
+
+        cli_src = str(receipt.get("cli_source") or "external_cli").strip()[:80] or "external_cli"
+        _emit(
+            emit_event,
+            {
+                "type": "tool.result",
+                "phase": "external_receipt_verify",
+                "step_index": 3,
+                "step_total": 4,
+                "tool": "external_cli_receipt",
+                "title": f"已核验 L1 外部回执（{cli_src}）",
+                "output_slice": f"artifact_ref={raw_ref} · sha256={art_sha[:12]}…",
+            },
+        )
+
+        handle.status = "completed"
+        handle.finished_at = _now_iso()
+        handle.receipt = {
+            "status": "completed",
+            "artifact_ref": raw_ref,
+            "artifact_sha256": art_sha,
+            "artifact_verification": "declared_external_unverified",
+            "summary": summary_text,
+            "findings": {
+                "facts_cited": _clean_list(receipt.get("facts_cited"), sanitize=True),
+                "assumptions": _clean_list(receipt.get("assumptions"), sanitize=True),
+                "open_questions": _clean_list(receipt.get("open_questions"), sanitize=True),
+            },
+            "tool_trace": [{"tool": "external_cli_receipt", "cli_source": cli_src}],
+        }
+        return handle
+
+    def poll(self, handle: WorkerHandle) -> dict[str, Any]:
+        return {
+            "handle_id": handle.handle_id,
+            "adapter_id": handle.adapter_id,
+            "status": handle.status,
+            "cancelled": handle.cancelled,
+        }
+
+    def cancel(self, handle: WorkerHandle) -> bool:
+        handle.cancelled = True
+        if handle.status == "running":
+            handle.status = "cancelled"
+            handle.finished_at = _now_iso()
+        return True
+
+    def collect_receipt(self, handle: WorkerHandle) -> dict[str, Any]:
+        return dict(handle.receipt)
+
+
+class WorkerAdapterRegistry:
+    """线程安全的可插拔 SPI 适配器注册表（供 Phase 4 外骨骼注册扩展适配器）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._adapters: dict[str, WorkerAdapter] = {
+            "deterministic_workspace_check": LocalDeterministicAdapter(),
+            "local_readonly_loop": LocalModelReadonlyAdapter(),
+            "external_cli_receipt": ExternalL1Adapter(),
+        }
+
+    def register(self, mode: str, adapter: WorkerAdapter) -> None:
+        key = str(mode or "").strip()
+        if not key:
+            raise WorkerSpiError("invalid", "mode 不能为空")
+        with self._lock:
+            self._adapters[key] = adapter
+
+    def resolve(
+        self,
+        mode: str,
+        *,
+        data_level: str,
+        env: Mapping[str, str] | None = None,
+    ) -> WorkerAdapter:
+        key = str(mode or "").strip()
+        with self._lock:
+            adapter = self._adapters.get(key)
+        if adapter is None:
+            raise WorkerSpiError("unsupported_capability", f"未注册的 Worker SPI 模式：{key}")
+        enforce_spi_data_level(adapter, data_level, env=env)
+        return adapter
+
+    def list_capabilities(self) -> list[dict[str, Any]]:
+        with self._lock:
+            items = list(self._adapters.items())
+        return [
+            {
+                "mode": mode,
+                "adapter_id": adapter.capabilities.adapter_id,
+                "adapter_kind": adapter.capabilities.adapter_kind,
+                "capabilities": list(adapter.capabilities.capabilities),
+                "allowed_data_levels": list(adapter.allowed_data_levels),
+                "readonly_only": adapter.capabilities.readonly_only,
+                "executor_ref": adapter.capabilities.executor_ref,
+            }
+            for mode, adapter in items
+        ]
+
+
+_DEFAULT_REGISTRY = WorkerAdapterRegistry()
+
+
+def resolve_worker_adapter(
+    mode: str,
+    *,
+    data_level: str,
+    env: Mapping[str, str] | None = None,
+) -> WorkerAdapter:
+    """解析并强制通过密级门禁校验的 Worker 适配器。"""
+    return _DEFAULT_REGISTRY.resolve(mode, data_level=data_level, env=env)
+
+
+def list_worker_adapters() -> list[dict[str, Any]]:
+    """列出当前内置/已注册 Worker SPI 适配器能力清单。"""
+    return _DEFAULT_REGISTRY.list_capabilities()
+
+
+__all__ = [
+    "STRICT_CLOUD_DATA_LEVEL_ENV",
+    "VALID_DATA_LEVELS",
+    "WorkerSpiError",
+    "WorkerCapabilities",
+    "WorkerTaskSpec",
+    "WorkerHandle",
+    "WorkerAdapter",
+    "LocalDeterministicAdapter",
+    "LocalModelReadonlyAdapter",
+    "ExternalL1Adapter",
+    "WorkerAdapterRegistry",
+    "enforce_spi_data_level",
+    "resolve_worker_adapter",
+    "list_worker_adapters",
+    "sanitize_slice",
+]
