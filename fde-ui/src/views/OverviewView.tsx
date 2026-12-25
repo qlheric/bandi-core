@@ -117,6 +117,7 @@ export function OverviewView({
   const [reportMsg, setReportMsg] = useState('')
   // v2.0.0 阶段聚焦模式（默认按当前阶段展开必做面板，其余折叠，一键切换展开全部）
   const [focusMode, setFocusMode] = useState(true)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const phaseKey = detail.lifecycle?.internal_phase?.key ?? (isDraft ? 'phase0' : 'phase1')
   const isPhaseFocus = (panel: 'acceptance' | 'evidence' | 'gates' | 'handover' | 'intake' | 'manifest') => {
     if (!focusMode) return true
@@ -260,7 +261,16 @@ export function OverviewView({
             <button type="button" onClick={onDownloadHtmlReport} disabled={reportBusy}>
               {reportBusy ? '生成报告中…' : '导出离线 HTML 报告'}
             </button>
-            <button type="button" onClick={() => setFocusMode((v) => !v)}>
+            <button
+              type="button"
+              onClick={() => {
+                setFocusMode((v) => {
+                  const next = !v
+                  setAdvancedOpen(!next)
+                  return next
+                })
+              }}
+            >
               {focusMode ? `阶段聚焦（${phaseKey.toUpperCase()}）· 点此展开全部` : '已展开全部 · 切回阶段聚焦'}
             </button>
           </div>
@@ -575,7 +585,11 @@ export function OverviewView({
         )}
       </div>
 
-      <details open={!focusMode} style={{ marginTop: '1rem' }}>
+      <details
+        open={advancedOpen}
+        onToggle={(ev) => setAdvancedOpen((ev.currentTarget as HTMLDetailsElement).open)}
+        style={{ marginTop: '1rem' }}
+      >
         <summary style={{ cursor: 'pointer', fontSize: '0.85rem', fontWeight: 600, opacity: 0.85, marginBottom: '0.75rem' }}>
           进阶治理面板（POC Contract · Shadow/Rollout · Data Opportunity · Scorecard &amp; Operate · 供应商治理 · 点击展开/折叠）
         </summary>

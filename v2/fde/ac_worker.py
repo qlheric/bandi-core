@@ -1,21 +1,23 @@
-"""上下文约束下的 AC 级 AI 员工派单、跨家族独立复核与 Evidence 晋升内核（v2.0.0）。
+"""上下文约束下的 AC 级 AI 员工派单、独立复核与 Evidence 晋升内核（v2.0.0 双审加固版）。
 
 安全与架构边界（零前 FDE 1.0 遗留依赖，直接运行在独立 fde_server 上）：
-1. **文档与业务事实约束 AI**：每次派单通过 ``build_ac_context_bundle`` 自动装配四层上下文
-   （工作约定 + 原始资料索引 + 有效业务事实 + 确认记录 + 系统读写接口边界 + 目标 AC + Eval 基线）
-   并计算不可变 ``context_sha256``，拒绝裸自然语言盲派；
+1. **文档与业务事实约束 AI（哈希与送模内容完全一致）**：``build_ac_context_bundle`` 对实际送入
+   prompt 的有界上下文切片计算不可变 ``context_sha256``，显式记录截断计数；
 2. **数据密级 Fail-Closed（D-003 / D-007 / D-022）**：
    - 全程经 ``dispatch_bridge.resolve_fde_dispatch`` 路由，Draft 态硬拒；
-   - ``L2 / L3`` 项目强制仅放行 ``worker:local-*`` 本地隔离执行器，**硬拒 ``external_cli_receipt``**；
-3. **三态输出 + 执行冻结哈希**：
-   - 每次执行产出结构化三态结论（``facts_cited`` / ``assumptions`` / ``open_questions``）与
-     64 位 ``artifact_sha256``，并对执行核心字段计算 ``execution_sha256`` 防篡改；
-4. **双层 SoD 独立复核 + 不可伪造晋升**：
-   - 复核时强制同时满足：① 复核人 != 派单人（``self_review_forbidden``）；② 复核模型家族 != 执行模型家族
-     （经 ``dispatch_bridge`` ``independent_reviewer`` 路由强制校验 ``same_family_review_forbidden``）；
-   - 复核结果同步追加防篡改哈希链事件 ``events.jsonl``（``signoff.recorded`` / ``scope="deliverable"``）；
-   - 仅当执行完整、复核通过、跨家族验证为真且 ``events.jsonl`` 存在对应签认事件时，才允许经
-     ``writer.record_evidence(..., visibility="internal")`` 晋升为绑定该 AC 的内部 Evidence。
+   - ``L2 / L3`` 项目强制仅放行 ``worker:local-*`` 本地隔离执行器，硬拒 ``external_cli_receipt``；
+   - ``local_readonly_loop`` 强制 ``write_output_file=False``，绝不污染目标只读工作区；
+3. **诚实区分上下文预设与执行实测结论**：
+   - ``findings`` 仅承载本次执行真实产出的 ``facts_cited`` / ``assumptions`` / ``open_questions``，
+     ``context_seeded`` 单独计录上下文底稿，绝不把台账旧事实冒充为 AI 新结论；
+   - ``deterministic_workspace_check`` 正确读取 ``local_readonly_tools`` 的 ``files`` 与 ``preview`` 字段；
+4. **双层 SoD + 全量防篡改（execution_sha256 + review_sha256 + 磁盘产物重算 + 最新事件核验）**：
+   - SoD 身份比对复用 ``change_quota_realism._same_identity``（NFKC + 空白/邮箱本地别名归一化）；
+   - ``review`` 字段独立哈希 ``review_sha256`` 防篡改，并如实记录 ``review_mode="human_independent_signoff"``；
+   - 写 ``events.jsonl`` 与 run JSON 失败时原子回滚事件账，``sync_questions`` 异常降级为告警不 500；
+   - 晋升时强制核验：① ``execution_sha256`` 与 ``review_sha256`` 完好；② ``events.jsonl`` 中针对该 run 的
+     **最新一条** ``signoff.recorded`` 事件为 ``approved`` 且 ``actor_email`` 与 ``review.reviewer_actor`` 一致；
+     ③ 本地产物模式重新计算磁盘 artifact 文件 SHA-256 必须与记录一致；④ 崩溃重入具备幂等恢复能力。
 """
 
 from __future__ import annotations
@@ -28,9 +30,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from v2.console import policy as policy_mod
-
 from . import (
+    change_quota_realism,
     context_ledger,
     dispatch_bridge,
     eval_evidence,
@@ -53,6 +54,11 @@ EXECUTION_MODES: tuple[str, ...] = (
 REVIEW_DECISIONS: tuple[str, ...] = ("approved", "rejected")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SAFE_REL_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,239}$")
+_ABS_PATH_OR_PII_RE = re.compile(
+    r"(?:[A-Za-z]:\\|\\\\|/(?:Users|home|etc|var|root|tmp)/|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\b1[3-9]\d{9}\b)",
+    re.IGNORECASE,
+)
 
 WORKING_CONVENTIONS: tuple[str, ...] = (
     "1. 严格以本上下文包中的原始资料索引、现有事实与已确认记录为依据，严禁编造业务口径；",
@@ -97,7 +103,27 @@ def _clean_str(value: Any, label: str, *, required: bool = False, max_len: int =
     return text
 
 
-def _clean_list(values: Any, label: str, *, max_items: int = 40, max_item_len: int = 400) -> list[str]:
+def _sanitize_external_text(text: str) -> str:
+    """剥离外部回执自由文本中的宿主机绝对路径、邮箱与手机号（防 PII 流入 Evidence/事件账）。"""
+    return _ABS_PATH_OR_PII_RE.sub("[REDACTED]", text)
+
+
+def _validate_safe_external_artifact_ref(raw: Any) -> str:
+    ref = _clean_str(raw, "external_receipt.artifact_ref", required=True, max_len=240).replace("\\", "/")
+    if (
+        ref.startswith("/")
+        or ":" in ref
+        or ".." in ref.split("/")
+        or not _SAFE_REL_ARTIFACT_RE.match(ref)
+    ):
+        raise AcWorkerError(
+            "invalid",
+            "external_receipt.artifact_ref 必须是安全相对路径标识（禁止盘符、绝对路径或 ..）",
+        )
+    return ref
+
+
+def _clean_list(values: Any, label: str, *, max_items: int = 40, max_item_len: int = 400, sanitize: bool = False) -> list[str]:
     if values is None:
         return []
     if isinstance(values, str):
@@ -108,12 +134,61 @@ def _clean_list(values: Any, label: str, *, max_items: int = 40, max_item_len: i
         raise AcWorkerError("invalid", f"{label} 必须是字符串列表")
     out: list[str] = []
     for item in items:
+        if sanitize:
+            item = _sanitize_external_text(item)
         if len(item) > max_item_len:
             item = item[:max_item_len]
         out.append(item)
         if len(out) >= max_items:
             break
     return out
+
+
+def _parse_three_state_from_text(raw_text: str) -> dict[str, list[str]]:
+    """尝试从本地模型输出解析 JSON 或结构化三态段落；无法解析时诚实归入 assumptions，绝不伪造 facts_cited。"""
+    text = str(raw_text or "").strip()
+    if not text:
+        return {"facts_cited": [], "assumptions": [], "open_questions": ["本地模型返回空输出，需人工核查"]}
+    # 1) 尝试 JSON 块解析
+    m_json = re.search(r"\{[\s\S]*\}", text)
+    if m_json:
+        try:
+            obj = json.loads(m_json.group(0))
+            if isinstance(obj, dict) and any(k in obj for k in ("facts_cited", "assumptions", "open_questions")):
+                return {
+                    "facts_cited": _clean_list(obj.get("facts_cited"), "facts_cited", max_items=20),
+                    "assumptions": _clean_list(obj.get("assumptions"), "assumptions", max_items=20),
+                    "open_questions": _clean_list(obj.get("open_questions"), "open_questions", max_items=20),
+                }
+        except ValueError:
+            # 非严格 JSON 输出，回退到下方的分段解析逻辑
+            pass
+    # 2) 按标题行解析
+    buckets: dict[str, list[str]] = {"facts_cited": [], "assumptions": [], "open_questions": []}
+    current = ""
+    for line in text.splitlines():
+        s = line.strip()
+        low = s.lower()
+        if any(tok in low for tok in ("facts_cited", "现有事实")):
+            current = "facts_cited"
+            continue
+        if any(tok in low for tok in ("assumptions", "暂时推测")):
+            current = "assumptions"
+            continue
+        if any(tok in low for tok in ("open_questions", "待确认问题")):
+            current = "open_questions"
+            continue
+        if current and s.startswith(("-", "*", "•")):
+            item = s.lstrip("-*• ").strip()
+            if item and len(buckets[current]) < 20:
+                buckets[current].append(item[:300])
+    if any(buckets.values()):
+        return buckets
+    return {
+        "facts_cited": [],
+        "assumptions": [f"未结构化本地模型输出（需人工核对依据）：{text[:240]}"],
+        "open_questions": ["模型输出未按三态 JSON/分段返回，请复核人人工确认事实依据"],
+    }
 
 
 def _ac_runs_dir(data_dir: Path, engagement_id: str) -> Path:
@@ -141,11 +216,31 @@ def _execution_core(record: Mapping[str, Any]) -> dict[str, Any]:
         "builder_model_family": str(record.get("builder_model_family") or ""),
         "executor": str(record.get("executor") or ""),
         "dispatched_by": str(record.get("dispatched_by") or ""),
+        "dispatched_at": str(record.get("dispatched_at") or ""),
+        "instruction": str(record.get("instruction") or ""),
         "context_sha256": str(record.get("context_sha256") or ""),
         "status": str(record.get("status") or ""),
+        "summary": str(record.get("summary") or ""),
         "artifact_ref": str(record.get("artifact_ref") or ""),
         "artifact_sha256": str(record.get("artifact_sha256") or ""),
+        "artifact_verification": str(record.get("artifact_verification") or ""),
         "findings": record.get("findings") or {},
+        "tool_trace": record.get("tool_trace") or [],
+    }
+
+
+def _review_core(review: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "decision": str(review.get("decision") or ""),
+        "review_note": str(review.get("review_note") or ""),
+        "reviewer_actor": str(review.get("reviewer_actor") or ""),
+        "reviewer_agent_id": str(review.get("reviewer_agent_id") or ""),
+        "reviewer_model_family": str(review.get("reviewer_model_family") or ""),
+        "review_mode": str(review.get("review_mode") or ""),
+        "cross_family_verified": bool(review.get("cross_family_verified")),
+        "event_id": str(review.get("event_id") or ""),
+        "reviewed_at": str(review.get("reviewed_at") or ""),
+        "new_open_questions": list(review.get("new_open_questions") or []),
     }
 
 
@@ -156,6 +251,15 @@ def verify_ac_run_integrity(record: Mapping[str, Any]) -> None:
     actual = _canonical_sha256(_execution_core(record))
     if actual != expected:
         raise AcWorkerError("integrity_error", "AC 执行记录已被篡改（execution_sha256 校验不通过）")
+    rev = record.get("review")
+    if rev is not None:
+        if not isinstance(rev, dict):
+            raise AcWorkerError("integrity_error", "AC 复核记录格式损坏")
+        exp_rev = str(rev.get("review_sha256") or "").strip().lower()
+        if not _SHA256_RE.match(exp_rev):
+            raise AcWorkerError("integrity_error", "AC 复核记录缺少合法 review_sha256")
+        if _canonical_sha256(_review_core(rev)) != exp_rev:
+            raise AcWorkerError("integrity_error", "AC 复核记录已被篡改（review_sha256 校验不通过）")
 
 
 def _load_ard_ac(data_dir: Path, engagement_id: str, ac_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -174,7 +278,7 @@ def build_ac_context_bundle(
     engagement_id: str,
     ac_id: str,
 ) -> dict[str, Any]:
-    """为指定 AC 装配结构化四层业务上下文包 + 确定性 context_sha256。"""
+    """为指定 AC 装配结构化四层业务上下文包 + 与实际送入 prompt 完全一致的 context_sha256。"""
     try:
         eid = store.validate_safe_id(engagement_id, "engagement_id")
     except ValueError as exc:
@@ -190,7 +294,7 @@ def build_ac_context_bundle(
         raise AcWorkerError("corrupt", f"context-ledger.json 损坏，拒绝装配上下文：{ledger_summary.get('error')}")
 
     eval_summary = eval_evidence.summarize_eval_runs(Path(data_dir), eid)
-    active_facts = [
+    all_active_facts = [
         {
             "fact_id": f.get("fact_id"),
             "category": f.get("category"),
@@ -201,25 +305,25 @@ def build_ac_context_bundle(
         for f in ledger_summary.get("business_facts") or []
         if f.get("status") == "active"
     ]
-    open_assumptions = [
+    all_open_assumptions = [
         {"assumption_id": a.get("assumption_id"), "statement": a.get("statement"), "verification_plan": a.get("verification_plan")}
         for a in ledger_summary.get("assumptions") or []
         if a.get("status") == "open"
     ]
-    open_questions = [
+    all_open_questions = [
         {"question_id": q.get("question_id"), "question": q.get("question"), "severity": q.get("severity"), "owner": q.get("owner")}
         for q in ledger_summary.get("open_questions") or []
         if q.get("status") == "open"
     ]
-    raw_sources_index = [
+    all_raw_sources = [
         {"source_id": s.get("source_id"), "kind": s.get("kind"), "title": s.get("title"), "ref": s.get("ref"), "sha256": s.get("sha256")}
         for s in ledger_summary.get("raw_sources") or []
     ]
-    confirmed = [
+    all_confirmed = [
         {"record_id": c.get("record_id"), "title": c.get("title"), "decision": c.get("decision"), "confirmed_by": c.get("confirmed_by")}
         for c in ledger_summary.get("confirmed_records") or []
     ]
-    interfaces = [
+    all_interfaces = [
         {
             "interface_id": i.get("interface_id"),
             "system_name": i.get("system_name"),
@@ -230,6 +334,14 @@ def build_ac_context_bundle(
         }
         for i in ledger_summary.get("system_interfaces") or []
     ]
+
+    # Claude P2：context_sha256 严格覆盖实际送入 prompt 的切片，并显式记录截断计数
+    active_facts = all_active_facts[:20]
+    confirmed = all_confirmed[:12]
+    interfaces = all_interfaces[:12]
+    open_assumptions = all_open_assumptions[:12]
+    open_questions = all_open_questions[:12]
+    raw_sources_index = all_raw_sources[:25]
 
     bundle_core = {
         "schema_version": SCHEMA_VERSION,
@@ -250,6 +362,14 @@ def build_ac_context_bundle(
         "open_assumptions": open_assumptions,
         "open_questions": open_questions,
         "system_interfaces": interfaces,
+        "truncated": {
+            "facts": max(0, len(all_active_facts) - len(active_facts)),
+            "confirmed_records": max(0, len(all_confirmed) - len(confirmed)),
+            "system_interfaces": max(0, len(all_interfaces) - len(interfaces)),
+            "open_assumptions": max(0, len(all_open_assumptions) - len(open_assumptions)),
+            "open_questions": max(0, len(all_open_questions) - len(open_questions)),
+            "raw_sources": max(0, len(all_raw_sources) - len(raw_sources_index)),
+        },
         "latest_eval_verdict": (eval_summary.get("latest_run") or {}).get("verdict") if isinstance(eval_summary, dict) else None,
     }
     ctx_sha = _canonical_sha256(bundle_core)
@@ -263,27 +383,27 @@ def build_ac_context_bundle(
         "## 工作约定",
         *WORKING_CONVENTIONS,
         "",
-        f"## 有效业务事实（{len(active_facts)} 条）",
+        f"## 有效业务事实（{len(active_facts)}/{len(all_active_facts)} 条）",
         *(
-            [f"- [{f['fact_id']}/{f['category']}] {f['statement']} (依据: {', '.join(f['source_refs']) or '未标'})" for f in active_facts[:20]]
+            [f"- [{f['fact_id']}/{f['category']}] {f['statement']} (依据: {', '.join(f['source_refs']) or '未标'})" for f in active_facts]
             or ["- 暂无已登记业务事实，请优先核实原文并标注暂时推测/待确认问题。"]
         ),
         "",
-        f"## 已确认记录（{len(confirmed)} 条）",
+        f"## 已确认记录（{len(confirmed)}/{len(all_confirmed)} 条）",
         *(
-            [f"- [{c['record_id']}] {c['title']}: {c['decision']} ({c['confirmed_by']})" for c in confirmed[:12]]
+            [f"- [{c['record_id']}] {c['title']}: {c['decision']} ({c['confirmed_by']})" for c in confirmed]
             or ["- 暂无"]
         ),
         "",
-        f"## 已有系统读写接口边界（{len(interfaces)} 条）",
+        f"## 已有系统读写接口边界（{len(interfaces)}/{len(all_interfaces)} 条）",
         *(
-            [f"- [{i['access_mode']}/{i['protocol']}] {i['system_name']} :: {i['interface_ref']}" for i in interfaces[:12]]
+            [f"- [{i['access_mode']}/{i['protocol']}] {i['system_name']} :: {i['interface_ref']}" for i in interfaces]
             or ["- 暂无"]
         ),
         "",
-        f"## 待确认问题（{len(open_questions)} 条）",
+        f"## 待确认问题（{len(open_questions)}/{len(all_open_questions)} 条）",
         *(
-            [f"- [{q['question_id']}/{q['severity']}] {q['question']}" for q in open_questions[:12]]
+            [f"- [{q['question_id']}/{q['severity']}] {q['question']}" for q in open_questions]
             or ["- 无"]
         ),
     ]
@@ -369,20 +489,21 @@ def dispatch_ac_run(
     artifact_abs = store.engagement_dir(Path(data_dir), eid) / artifact_rel
 
     prompt_full = ctx_pack["prompt"] + (f"\n\n## 补充任务指令\n{clean_instr}" if clean_instr else "")
-    facts_cited: list[str] = [
-        f"[{f['fact_id']}] {f['statement']}" for f in (ctx_pack["bundle"].get("active_business_facts") or [])[:10]
-    ]
-    assumptions: list[str] = [
-        f"[{a['assumption_id']}] {a['statement']}" for a in (ctx_pack["bundle"].get("open_assumptions") or [])[:10]
-    ]
-    open_questions: list[str] = [
-        f"[{q['question_id']}] {q['question']}" for q in (ctx_pack["bundle"].get("open_questions") or [])[:10]
-    ]
+    context_seeded = {
+        "facts_count": len(ctx_pack["bundle"].get("active_business_facts") or []),
+        "assumptions_count": len(ctx_pack["bundle"].get("open_assumptions") or []),
+        "open_questions_count": len(ctx_pack["bundle"].get("open_questions") or []),
+    }
+    # DSH P1-9：findings 仅记录本次执行真实发现，不再把台账底稿伪装成执行产出
+    facts_cited: list[str] = []
+    assumptions: list[str] = []
+    open_questions: list[str] = []
     summary_text = ""
     tool_trace: list[dict[str, Any]] = []
     status = "completed"
     artifact_ref = artifact_rel
     artifact_sha256 = ""
+    artifact_verification = "local_disk_hashed"
 
     if clean_mode == "deterministic_workspace_check":
         md_lines = [
@@ -397,13 +518,14 @@ def dispatch_ac_run(
             ws = Path(workspace)
             if not ws.is_dir():
                 raise AcWorkerError("not_found", f"workspace 目录不存在：{workspace}")
-            listed = local_readonly_tools.execute_readonly_tool(ws, "list_files", {"path": ".", "max_entries": 40})
+            # DSH P1-4：修正为 local_readonly_tools 真实参数与返回键（glob_pattern/max_results -> files；search_text -> preview）
+            listed = local_readonly_tools.execute_readonly_tool(ws, "list_files", {"glob_pattern": "*", "max_results": 40})
             if not listed.get("ok"):
-                raise AcWorkerError("unsafe_workspace", str(listed.get("error") or "工作区只读扫描被拒绝"))
-            entries = listed.get("entries") or []
-            tool_trace.append({"tool": "list_files", "count": len(entries)})
-            md_lines.append(f"- workspace_files_sampled: {len(entries)}")
-            facts_cited.append(f"[workspace] 囚禁只读扫描工作区文件 {len(entries)} 项（零敏感文件泄露）")
+                raise AcWorkerError("unsafe_workspace", str(listed.get("error") or listed.get("error_code") or "工作区只读扫描被拒绝"))
+            files = listed.get("files") or []
+            tool_trace.append({"tool": "list_files", "count": len(files), "total_matched": int(listed.get("total_matched") or len(files))})
+            md_lines.append(f"- workspace_files_sampled: {len(files)}")
+            facts_cited.append(f"[workspace] 囚禁只读扫描工作区安全文件 {len(files)} 项（零敏感文件泄露）")
 
             query_text = _clean_str(search_query, "search_query", max_len=120) or clean_ac
             searched = local_readonly_tools.execute_readonly_tool(
@@ -414,18 +536,22 @@ def dispatch_ac_run(
                 tool_trace.append({"tool": "search_text", "query": query_text, "matches": len(matches)})
                 md_lines.append(f"- search_matches({query_text}): {len(matches)}")
                 for m in matches[:5]:
-                    facts_cited.append(f"[workspace:{m.get('path')}:{m.get('line')}] {str(m.get('text') or '')[:120]}")
+                    preview = str(m.get("preview") or "").strip()[:140]
+                    facts_cited.append(f"[workspace:{m.get('path')}:{m.get('line')}] {preview}")
+                if not matches:
+                    open_questions.append(f"工作区中未检索到关键词 {query_text!r}，请确认验证目标路径或补充关键词")
         else:
-            md_lines.append("- workspace: 未挂载外部目录，仅基于四层上下文台账与 ARD 契约执行确定性核查")
+            md_lines.append("- workspace: 未挂载工作区，仅完成上下文包装配核查")
+            assumptions.append("本次未挂载代码工作区，仅基于四层上下文台账做静态契约核查")
         if clean_instr:
             md_lines.append(f"- instruction: {clean_instr}")
-        md_lines.extend(["", "## 现有事实依据", *(f"- {x}" for x in facts_cited[:15])])
+        md_lines.extend(["", "## 本次实测发现", *(f"- {x}" for x in facts_cited[:15])])
         if open_questions:
-            md_lines.extend(["", "## 遗留待确认问题", *(f"- {x}" for x in open_questions[:10])])
+            md_lines.extend(["", "## 本次新发现待确认问题", *(f"- {x}" for x in open_questions[:10])])
         content = "\n".join(md_lines) + "\n"
         atomic_write_text(artifact_abs, content)
         artifact_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        summary_text = f"完成确定性只读上下文核查（命中 {len(facts_cited)} 条事实依据，{len(tool_trace)} 步只读工具）"
+        summary_text = f"完成确定性囚禁只读核查（命中 {len(facts_cited)} 条实测依据，{len(tool_trace)} 步只读工具）"
 
     elif clean_mode == "local_readonly_loop":
         if not dispatch_bridge.is_local_executor(executor):
@@ -433,11 +559,13 @@ def dispatch_ac_run(
         if not workspace or not Path(workspace).is_dir():
             raise AcWorkerError("invalid", "local_readonly_loop 必须提供合法只读 workspace 目录")
         try:
+            # DSH P0-1：write_output_file=False，绝不在目标只读仓库里写入 .bandi/
             res = local_executor.run_local_readonly_tool_loop(
                 prompt_full,
                 workspace=Path(workspace),
                 executor_or_profile=executor,
                 max_steps=max_steps,
+                write_output_file=False,
                 env=env,
                 opener=opener,
             )
@@ -446,7 +574,11 @@ def dispatch_ac_run(
         if not res.get("success"):
             status = "failed"
         raw_out = str(res.get("text") or res.get("error") or "").strip()
-        tool_trace = list(res.get("tool_calls") or [])[:30]
+        tool_trace = list(res.get("tool_trace") or res.get("tool_calls") or [])[:30]
+        parsed_tri = _parse_three_state_from_text(raw_out)
+        facts_cited = parsed_tri["facts_cited"]
+        assumptions = parsed_tri["assumptions"]
+        open_questions = parsed_tri["open_questions"]
         content = (
             f"# AC Worker Local Readonly Loop ({run_id})\n"
             f"- engagement_id: {eid}\n"
@@ -463,22 +595,19 @@ def dispatch_ac_run(
     else:  # external_cli_receipt (L1 only)
         if not isinstance(external_receipt, Mapping):
             raise AcWorkerError("invalid", "external_cli_receipt 模式必须提供 external_receipt 对象")
-        summary_text = _clean_str(external_receipt.get("summary"), "external_receipt.summary", required=True, max_len=1000)
-        artifact_ref = _clean_str(external_receipt.get("artifact_ref"), "external_receipt.artifact_ref", required=True, max_len=400)
+        summary_text = _sanitize_external_text(
+            _clean_str(external_receipt.get("summary"), "external_receipt.summary", required=True, max_len=1000)
+        )
+        artifact_ref = _validate_safe_external_artifact_ref(external_receipt.get("artifact_ref"))
         artifact_sha256 = _clean_str(external_receipt.get("artifact_sha256"), "external_receipt.artifact_sha256", required=True, max_len=64).lower()
         if not _SHA256_RE.match(artifact_sha256):
             raise AcWorkerError("invalid", "external_receipt.artifact_sha256 必须是 64 位小写十六进制 SHA-256")
-        ext_facts = _clean_list(external_receipt.get("facts_cited"), "external_receipt.facts_cited")
-        ext_asms = _clean_list(external_receipt.get("assumptions"), "external_receipt.assumptions")
-        ext_qs = _clean_list(external_receipt.get("open_questions"), "external_receipt.open_questions")
-        if ext_facts:
-            facts_cited = ext_facts
-        if ext_asms:
-            assumptions = ext_asms
-        if ext_qs:
-            open_questions = ext_qs
+        facts_cited = _clean_list(external_receipt.get("facts_cited"), "external_receipt.facts_cited", sanitize=True)
+        assumptions = _clean_list(external_receipt.get("assumptions"), "external_receipt.assumptions", sanitize=True)
+        open_questions = _clean_list(external_receipt.get("open_questions"), "external_receipt.open_questions", sanitize=True)
         cli_src = _clean_str(external_receipt.get("cli_source"), "external_receipt.cli_source", max_len=80) or "external_cli"
         tool_trace = [{"tool": "external_cli_receipt", "cli_source": cli_src}]
+        artifact_verification = "declared_external_unverified"
 
     record: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -495,10 +624,12 @@ def dispatch_ac_run(
         "dispatched_at": _now_iso(),
         "instruction": clean_instr,
         "context_sha256": ctx_pack["context_sha256"],
+        "context_seeded": context_seeded,
         "status": status,
         "summary": summary_text,
         "artifact_ref": artifact_ref,
         "artifact_sha256": artifact_sha256,
+        "artifact_verification": artifact_verification,
         "findings": {
             "facts_cited": facts_cited[:20],
             "assumptions": assumptions[:20],
@@ -552,7 +683,7 @@ def review_ac_run(
     new_open_questions: Sequence[str] | str = (),
     sync_questions: bool = True,
 ) -> dict[str, Any]:
-    """跨模型家族 + 独立复核人 SoD 复核，并将签认写入防篡改 events.jsonl。"""
+    """跨家族路由策略 + 独立复核人（NFKC/别名归一化）SoD 签认，落 review_sha256 与防篡改 events.jsonl。"""
     clean_dec = _clean_str(decision, "decision", required=True, max_len=16).lower()
     if clean_dec not in REVIEW_DECISIONS:
         raise AcWorkerError("invalid", f"decision 必须是 {', '.join(REVIEW_DECISIONS)}")
@@ -579,11 +710,11 @@ def review_ac_run(
         if record.get("promoted_evidence_id"):
             raise AcWorkerError("already_promoted", f"AC 执行 {run_id} 已晋升为证据 {record['promoted_evidence_id']}，不可覆盖复核")
 
-        dispatched_by = str(record.get("dispatched_by") or "").strip().lower()
-        if dispatched_by and clean_actor.lower() == dispatched_by:
+        dispatched_by = str(record.get("dispatched_by") or "").strip()
+        if dispatched_by and change_quota_realism._same_identity(clean_actor, dispatched_by):
             raise AcWorkerError(
                 "self_review_forbidden",
-                f"SoD 红线：复核人 {clean_actor} 不可与派单人 {record.get('dispatched_by')} 相同",
+                f"SoD 红线：复核人 {clean_actor} 不可与派单人 {dispatched_by} 同人或同别名",
             )
 
         builder_family = str(record.get("builder_model_family") or "").strip()
@@ -605,7 +736,11 @@ def review_ac_run(
         if builder_family and reviewer_family.lower() == builder_family.lower():
             raise AcWorkerError("same_family_review_forbidden", "D-022 跨家族硬门：复核模型家族不可与构建模型家族相同")
 
-        # 写入 hash-chained events.jsonl 签认记录
+        # 写前快照 events.jsonl，若后续写 run 文件失败则原子回滚，防状态分裂（DSH P1-6）
+        ev_log_path = fde_events.event_log_path(Path(data_dir), eid)
+        existed_before = ev_log_path.is_file()
+        snapshot_before = ev_log_path.read_text(encoding="utf-8") if existed_before else ""
+
         try:
             ev_rec = fde_events.append_event(
                 Path(data_dir),
@@ -624,41 +759,69 @@ def review_ac_run(
         except fde_events.EventLogError as exc:
             raise AcWorkerError("event_log_corrupt", f"事件账写入失败：{exc.code}") from exc
 
-        review_obj = {
+        review_obj: dict[str, Any] = {
             "decision": clean_dec,
             "review_note": clean_note,
             "reviewer_actor": clean_actor,
             "reviewer_agent_id": str(rev_selected.get("agent_id") or ""),
             "reviewer_model_family": reviewer_family,
+            "review_mode": "human_independent_signoff",
             "cross_family_verified": True,
             "event_id": str(ev_rec.get("event_id") or ""),
             "reviewed_at": _now_iso(),
             "new_open_questions": extra_qs,
         }
+        review_obj["review_sha256"] = _canonical_sha256(_review_core(review_obj))
         record["review"] = review_obj
-        atomic_write_json(run_file, record, ensure_ascii=False, indent=2)
+        try:
+            atomic_write_json(run_file, record, ensure_ascii=False, indent=2)
+        except OSError as exc:
+            if existed_before:
+                atomic_write_text(ev_log_path, snapshot_before)
+            else:
+                ev_log_path.unlink(missing_ok=True)
+            raise AcWorkerError("io_error", f"写入复核记录失败并已回滚事件账：{exc}") from exc
 
     synced_questions = 0
+    sync_warning = ""
     if sync_questions and extra_qs:
-        for q in extra_qs:
-            res = context_ledger.add_open_question(
-                Path(data_dir),
-                eid,
-                question=q,
-                owner="client_dri",
-                severity="normal",
-                linked_ac_ids=[str(record.get("ac_id") or "")],
-                actor=clean_actor,
-                dedupe=True,
-            )
-            if not res.get("idempotent"):
-                synced_questions += 1
+        try:
+            for q in extra_qs:
+                res = context_ledger.add_open_question(
+                    Path(data_dir),
+                    eid,
+                    question=q,
+                    owner="client_dri",
+                    severity="normal",
+                    linked_ac_ids=[str(record.get("ac_id") or "")],
+                    actor=clean_actor,
+                    dedupe=True,
+                )
+                if not res.get("idempotent"):
+                    synced_questions += 1
+        except context_ledger.ContextLedgerError as exc:
+            sync_warning = f"复核已落盘，但同步待确认问题到上下文台账失败：{exc}"
 
     return {
         "ac_run": record,
         "review": review_obj,
         "synced_questions": synced_questions,
+        "sync_warning": sync_warning,
     }
+
+
+def _verify_local_artifact_hash(data_dir: Path, eid: str, record: Mapping[str, Any], expected_sha: str) -> None:
+    """对本地生成的 artifact 晋升前重算磁盘 SHA-256，防止事后删改产物（DSH P1-3）。"""
+    if record.get("mode") == "external_cli_receipt":
+        return
+    eng_dir = store.engagement_dir(Path(data_dir), eid).resolve()
+    art_rel = str(record.get("artifact_ref") or "").strip()
+    art_path = (eng_dir / art_rel).resolve()
+    if not art_path.is_relative_to(eng_dir) or not art_path.is_file():
+        raise AcWorkerError("integrity_error", f"执行产物文件缺失或越界：{art_rel}")
+    actual_sha = hashlib.sha256(art_path.read_bytes()).hexdigest()
+    if actual_sha != expected_sha:
+        raise AcWorkerError("integrity_error", f"磁盘产物哈希已变更，拒绝晋升（expected={expected_sha[:12]} actual={actual_sha[:12]}）")
 
 
 def promote_ac_run_to_evidence(
@@ -670,7 +833,7 @@ def promote_ac_run_to_evidence(
     evidence_id: str = "",
     kind: str = "report",
 ) -> dict[str, Any]:
-    """fail-closed 晋升：仅已完工 + 跨家族独立复核通过 + 事件链可证 + 哈希完整的 AC Run 可晋升为内部 Evidence。"""
+    """fail-closed 晋升：核验双哈希、磁盘产物哈希、events.jsonl 最新批准事件与复核人一致，且崩溃可幂等恢复。"""
     eid = store.validate_safe_id(engagement_id, "engagement_id")
     run_file = _run_path(Path(data_dir), eid, run_id)
     if not run_file.is_file():
@@ -697,39 +860,53 @@ def promote_ac_run_to_evidence(
 
         rev = record.get("review")
         if not isinstance(rev, dict) or rev.get("decision") != "approved" or not rev.get("cross_family_verified"):
-            raise AcWorkerError("review_required", f"AC 执行 {run_id} 尚未通过跨家族独立复核，禁止晋升证据")
+            raise AcWorkerError("review_required", f"AC 执行 {run_id} 尚未通过独立复核，禁止晋升证据")
 
         art_sha = str(record.get("artifact_sha256") or "").strip().lower()
         if not _SHA256_RE.match(art_sha):
             raise AcWorkerError("integrity_error", "AC 执行缺少合法 64 位 artifact_sha256")
+        _verify_local_artifact_hash(Path(data_dir), eid, record, art_sha)
 
-        # 核验事件账中存在对应的跨家族复核签认事件
+        # Claude P1-1：核验 events.jsonl 中针对本 run 的【最新一条】签认事件为 approved 且复核人一致
         rev_event_id = str(rev.get("event_id") or "").strip()
         try:
             events_list = fde_events.load_events(Path(data_dir), eid)
         except (fde_events.EventLogError, OSError, ValueError) as exc:
             raise AcWorkerError("event_log_corrupt", f"事件账损坏无法核验复核签认：{exc}") from exc
         expected_target = f"ac_run:{record['run_id']}"
-        matched_event = any(
-            e.get("event_id") == rev_event_id
-            and e.get("event_type") == "signoff.recorded"
+        target_signoffs = [
+            e
+            for e in events_list
+            if e.get("event_type") == "signoff.recorded"
             and isinstance(e.get("payload"), dict)
             and e["payload"].get("scope") == "deliverable"
             and e["payload"].get("target") == expected_target
-            and e["payload"].get("decision") == "approved"
-            for e in events_list
-        )
-        if not matched_event:
-            raise AcWorkerError("integrity_error", f"事件账中未找到匹配的复核签认事件 {rev_event_id}，拒绝晋升")
+        ]
+        if not target_signoffs:
+            raise AcWorkerError("integrity_error", f"事件账中未找到 {expected_target} 的复核签认事件")
+        latest_signoff = target_signoffs[-1]
+        if (
+            latest_signoff.get("event_id") != rev_event_id
+            or latest_signoff["payload"].get("decision") != "approved"
+            or not change_quota_realism._same_identity(
+                str(latest_signoff["payload"].get("actor_email") or ""),
+                str(rev.get("reviewer_actor") or ""),
+            )
+        ):
+            raise AcWorkerError(
+                "integrity_error",
+                "事件账最新复核事件与当前复核记录不一致或已被驳回，拒绝晋升",
+            )
 
         target_ev_id = _clean_str(evidence_id, "evidence_id", max_len=64) or f"ev-{record['run_id']}"
+        ver_tag = "verified" if record.get("artifact_verification") == "local_disk_hashed" else "declared_external"
         ev_ref = (
             f"{record['artifact_ref']} "
             f"[ac_run={record['run_id']} ctx={str(record['context_sha256'])[:12]} "
-            f"builder={record['builder_agent_id']} reviewer={rev.get('reviewer_agent_id')}]"
+            f"builder={record['builder_agent_id']} reviewer={rev.get('reviewer_agent_id')} {ver_tag}]"
         )
 
-    # 释放外层读锁后再调用 writer.record_evidence（避免与 writer 内部锁重入死锁）
+    ev_dict: dict[str, Any]
     try:
         ev = fde_writer.record_evidence(
             Path(data_dir),
@@ -742,16 +919,35 @@ def promote_ac_run_to_evidence(
             visibility="internal",
             actor=clean_actor,
         )
+        ev_dict = ev.as_dict()
     except fde_writer.FdeWriteError as exc:
-        raise AcWorkerError(exc.code, str(exc)) from exc
+        # DSH P1-6：崩溃恢复幂等补偿 —— 若默认 ev-{run_id} 已存在且 sha256/ac_ids 完全一致，补齐 run 标记
+        if exc.code == "already_exists" and not evidence_id:
+            existing_path = store.engagement_dir(Path(data_dir), eid) / "evidence" / f"{target_ev_id}.json"
+            if existing_path.is_file():
+                existing = json.loads(existing_path.read_text(encoding="utf-8"))
+                if (
+                    existing.get("sha256") == art_sha
+                    and str(record["ac_id"]) in (existing.get("ac_ids") or [])
+                ):
+                    ev_dict = existing
+                else:
+                    raise AcWorkerError(exc.code, str(exc)) from exc
+            else:
+                raise AcWorkerError(exc.code, str(exc)) from exc
+        else:
+            raise AcWorkerError(exc.code, str(exc)) from exc
 
     with process_file_lock(store._fde_lock_path(run_file)):
-        record["promoted_evidence_id"] = ev.evidence_id
-        record["promoted_at"] = _now_iso()
-        record["promoted_by"] = clean_actor
-        atomic_write_json(run_file, record, ensure_ascii=False, indent=2)
+        fresh = json.loads(run_file.read_text(encoding="utf-8"))
+        verify_ac_run_integrity(fresh)
+        fresh["promoted_evidence_id"] = str(ev_dict["evidence_id"])
+        fresh["promoted_at"] = _now_iso()
+        fresh["promoted_by"] = clean_actor
+        atomic_write_json(run_file, fresh, ensure_ascii=False, indent=2)
+        record = fresh
 
-    return {"ac_run": record, "evidence": ev.as_dict()}
+    return {"ac_run": record, "evidence": ev_dict}
 
 
 def summarize_ac_runs(data_dir: Path, engagement_id: str) -> dict[str, Any]:

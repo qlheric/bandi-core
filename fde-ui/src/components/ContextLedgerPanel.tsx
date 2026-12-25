@@ -256,6 +256,18 @@ export function ContextLedgerPanel({
                 <li><span>安全屏蔽</span><b>敏感 {intakeRes.skipped_sensitive_count} · 逃逸符号链接 {intakeRes.skipped_symlink_count}</b></li>
                 <li><span>识别候选</span><b>资料 {intakeRes.raw_sources_draft.length} · AC {intakeRes.ard_ac_drafts.length} · 证据 {intakeRes.evidence_drafts.length} · 外部回执 {intakeRes.external_receipt_candidates.length}</b></li>
               </ul>
+              {intakeRes.raw_sources_draft.length > 0 && (
+                <div className="admin-table" style={{ marginTop: '0.4rem' }}>
+                  {intakeRes.raw_sources_draft.slice(0, 5).map((src) => (
+                    <div className="admin-row" key={src.ref}>
+                      <div className="admin-row__main">
+                        <b>[{src.kind}] {src.ref}</b>
+                        <small>{src.excerpt.slice(0, 120)} · sha={src.sha256.slice(0, 10)}</small>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
               {intakeRes.ard_ac_drafts.length > 0 && onApplyAcDrafts && (
                 <button
                   className="admin-btn"

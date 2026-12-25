@@ -179,6 +179,9 @@ function App() {
   )
 
   const go = (id: string, next: View) => {
+    if (id !== selected || next !== 'evidence') {
+      setDispatchAcId('')
+    }
     setSelected(id)
     setViewState(next)
     setRoute(id, next)

@@ -1,13 +1,19 @@
-"""v2.0.0 上下文台账、只读仓库摄取与 AC 级 AI 员工执行闭环 HTTP 处理器。
+"""v2.0.0 上下文台账、只读仓库摄取与 AC 级 AI 员工执行闭环 HTTP 处理器（双审加固版）。
 
-边界：
-- 仅由 `fde_routes_operations.py` 分派，天然同时支持零遗留独立 `v2/fde/http_app.py` 与兼容 `server.py`；
-- 强制 engagement scope 校验与 `run_logged_write` 成对审计日志；
-- 绝不在 `--portal-only` 监听（18087）暴露。
+安全边界（对齐 Claude + DSH 跨家族复审清零要求）：
+1. **HTTP 严格工作区路径囚禁（P0-1）**：绝不接受任意宿主机绝对路径！`intake-repo` 与
+   `ac-runs/dispatch` 的目录参数仅允许：① `<data_dir>/fde/engagements/<eid>/` 内安全相对子目录；
+   或 ② 显式配置环境变量 `BANDI_ALLOWED_INTAKE_ROOTS` 白名单内的只读目录；越界一律 `403 unsafe_workspace`；
+2. **身份强绑定、禁主令牌自填伪造 SoD（P0-2）**：派单人、复核人、录账人一律绑定已鉴权操作员身份
+   （`named_operator` / `sso` 取 `ctx.email`，`master_token` 绑定 `"master-token"`），拒绝请求体伪造；
+   同时放行 `reviewer` 角色专用调用 `POST .../ac-runs/{rid}/review` 执行独立复核；
+3. **布尔/整数参数安全解析（P2）**：`"false"` 正确解析为 `False`，非法整数返回 `400 invalid` 而非 500。
 """
 
 from __future__ import annotations
 
+import os
+import re
 import urllib.parse
 from pathlib import Path
 from typing import Any, Mapping
@@ -15,17 +21,128 @@ from typing import Any, Mapping
 from v2.fde import ac_worker as fde_ac_worker_mod
 from v2.fde import context_ledger as fde_ctx_mod
 from v2.fde import repo_intake as fde_repo_intake_mod
+from v2.fde import store as fde_store_mod
 
 from .fde_routes_common import (
     _check_engagement_scope,
-    _effective_email,
     run_logged_write,
 )
+
+ALLOWED_INTAKE_ROOTS_ENV = "BANDI_ALLOWED_INTAKE_ROOTS"
+_SAFE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9._/-]{1,160}$")
 
 
 def _is_safe_segment(seg: str) -> bool:
     text = str(seg or "").strip()
     return bool(text) and len(text) <= 128 and not any(bad in text for bad in ("/", "\\", "..", ":"))
+
+
+def _parse_bool(raw: Any, *, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off", ""):
+            return False
+    return default
+
+
+def _parse_int(raw: Any, label: str, *, default: int, low: int, high: int, err_cls: type[Exception]) -> int:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        raise err_cls("invalid", f"{label} 必须是整数")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise err_cls("invalid", f"{label} 必须是整数") from exc
+    return max(low, min(val, high))
+
+
+def _authenticated_actor(ctx: Any) -> str:
+    """严格绑定已鉴权操作员身份（绝不信任请求体 actor 覆盖，杜绝主令牌单人伪造 SoD）。"""
+    email = str(getattr(ctx, "email", "") or "").strip()
+    if email:
+        return email
+    return str(getattr(ctx, "actor_label", "") or "master-token").strip() or "master-token"
+
+
+def _allowed_intake_roots() -> list[Path]:
+    raw = str(os.environ.get(ALLOWED_INTAKE_ROOTS_ENV, "") or "").strip()
+    if not raw:
+        return []
+    roots: list[Path] = []
+    for chunk in raw.split(os.pathsep):
+        item = chunk.strip()
+        if not item:
+            continue
+        try:
+            p = Path(item).resolve()
+            if p.is_dir():
+                roots.append(p)
+        except OSError:
+            continue
+    return roots
+
+
+def _resolve_http_jailed_dir(
+    data_dir: Path,
+    eid: str,
+    raw_path: Any,
+    *,
+    allow_empty: bool,
+    err_cls: type[Exception],
+) -> Path | None:
+    """HTTP 入口严格目录囚禁：仅允许当前 Engagement 内相对子目录，或 BANDI_ALLOWED_INTAKE_ROOTS 白名单内目录。"""
+    text = str(raw_path or "").strip()
+    if not text:
+        if allow_empty:
+            return None
+        raise err_cls("invalid", "目录路径不能为空")
+
+    eng_dir = fde_store_mod.engagement_dir(Path(data_dir), eid).resolve()
+
+    # 1) 若命中服务端显式白名单根（BANDI_ALLOWED_INTAKE_ROOTS），仅允许白名单根及其内部目录
+    allow_roots = _allowed_intake_roots()
+    if allow_roots:
+        try:
+            cand = Path(text).resolve()
+        except OSError as exc:
+            raise err_cls("unsafe_workspace", "非法目录路径") from exc
+        for root in allow_roots:
+            if cand == root or cand.is_relative_to(root):
+                if not cand.is_dir():
+                    raise err_cls("not_found", f"目标目录不存在：{text}")
+                return cand
+
+    # 2) 默认仅允许当前 Engagement 目录内安全相对子目录（拒绝盘符、UNC、绝对路径与 ..）
+    norm = text.replace("\\", "/")
+    if norm == ".":
+        if not eng_dir.is_dir():
+            raise err_cls("not_found", f"Engagement 目录不存在：{eid}")
+        return eng_dir
+    if (
+        ":" in text
+        or text.startswith(("/", "\\"))
+        or ".." in norm.split("/")
+        or not _SAFE_SUBDIR_RE.match(norm)
+    ):
+        raise err_cls(
+            "unsafe_workspace",
+            "HTTP 入口禁止访问任意宿主机绝对路径：请传入项目目录内安全相对子目录，或由管理员配置 BANDI_ALLOWED_INTAKE_ROOTS 白名单（本机任意路径请使用 CLI scripts/fde.py）",
+        )
+    target = (eng_dir / norm).resolve()
+    if not target.is_relative_to(eng_dir):
+        raise err_cls("unsafe_workspace", "目录解析后越出当前 Engagement 边界")
+    if not target.is_dir():
+        raise err_cls("not_found", f"项目内子目录不存在：{norm}")
+    return target
 
 
 def handle_v20_get(
@@ -117,18 +234,32 @@ def handle_v20_write(handler: Any, parts: list[str], body: Mapping[str, Any]) ->
 
 def _serve_intake_repo(handler: Any, eid: str, body: Mapping[str, Any]) -> None:
     data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    apply_flag = _parse_bool(data.get("apply"), default=False)
     run_logged_write(
         handler,
         "fde.repo.intake",
-        {"engagement_id": eid[:120], "apply": bool(data.get("apply", False))},
+        {"engagement_id": eid[:120], "apply": apply_flag},
         domain_errors=(fde_repo_intake_mod.RepoIntakeError, fde_ctx_mod.ContextLedgerError),
         fn=lambda ctx: fde_repo_intake_mod.intake_repo(
             Path(handler.app.data_dir),
             eid,
-            data.get("repo_path", ""),
-            apply=bool(data.get("apply", False)),
-            actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
-            max_files=int(data.get("max_files") or fde_repo_intake_mod.MAX_SCAN_FILES),
+            _resolve_http_jailed_dir(
+                Path(handler.app.data_dir),
+                eid,
+                data.get("repo_path", ""),
+                allow_empty=False,
+                err_cls=fde_repo_intake_mod.RepoIntakeError,
+            ),
+            apply=apply_flag,
+            actor=_authenticated_actor(ctx),
+            max_files=_parse_int(
+                data.get("max_files"),
+                "max_files",
+                default=fde_repo_intake_mod.MAX_SCAN_FILES,
+                low=10,
+                high=1200,
+                err_cls=fde_repo_intake_mod.RepoIntakeError,
+            ),
         ),
         after_fn=lambda res: {
             "engagement_id": eid[:120],
@@ -156,9 +287,11 @@ def _dispatch_context_write(handler: Any, eid: str, sub: list[str], body: Mappin
                 title=data.get("title", ""),
                 ref=data.get("ref", ""),
                 sha256=data.get("sha256", ""),
-                bytes_size=int(data.get("bytes_size") or 0),
+                bytes_size=_parse_int(
+                    data.get("bytes_size"), "bytes_size", default=0, low=0, high=50_000_000, err_cls=fde_ctx_mod.ContextLedgerError
+                ),
                 excerpt=data.get("excerpt", ""),
-                actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+                actor=_authenticated_actor(ctx),
             ),
             after_fn=lambda res: {"source_id": res["raw_source"]["source_id"]},
             response_fn=lambda res: res,
@@ -179,7 +312,7 @@ def _dispatch_context_write(handler: Any, eid: str, sub: list[str], body: Mappin
                 statement=data.get("statement", ""),
                 source_refs=data.get("source_refs") or (),
                 linked_ac_ids=data.get("linked_ac_ids") or (),
-                actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+                actor=_authenticated_actor(ctx),
             ),
             after_fn=lambda res: {"fact_id": res["business_fact"]["fact_id"]},
             response_fn=lambda res: res,
@@ -202,7 +335,7 @@ def _dispatch_context_write(handler: Any, eid: str, sub: list[str], body: Mappin
                 reason=data.get("reason", ""),
                 source_refs=data.get("source_refs"),
                 linked_ac_ids=data.get("linked_ac_ids"),
-                actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+                actor=_authenticated_actor(ctx),
             ),
             after_fn=lambda res: {"fact_id": res["business_fact"]["fact_id"], "has_alert": bool(res.get("impact_alert"))},
             response_fn=lambda res: res,
@@ -221,7 +354,7 @@ def _dispatch_context_write(handler: Any, eid: str, sub: list[str], body: Mappin
                 statement=data.get("statement", ""),
                 verification_plan=data.get("verification_plan", ""),
                 linked_ac_ids=data.get("linked_ac_ids") or (),
-                actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+                actor=_authenticated_actor(ctx),
             ),
             after_fn=lambda res: {"assumption_id": res["assumption"]["assumption_id"]},
             response_fn=lambda res: res,
@@ -244,7 +377,7 @@ def _dispatch_context_write(handler: Any, eid: str, sub: list[str], body: Mappin
                 note=data.get("note", ""),
                 fact_category=data.get("fact_category", "business_rule"),
                 source_refs=data.get("source_refs") or (),
-                actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+                actor=_authenticated_actor(ctx),
             ),
             after_fn=lambda res: {"status": res["assumption"]["status"]},
             response_fn=lambda res: res,
@@ -264,7 +397,7 @@ def _dispatch_context_write(handler: Any, eid: str, sub: list[str], body: Mappin
                 owner=data.get("owner", "client_dri"),
                 severity=data.get("severity", "normal"),
                 linked_ac_ids=data.get("linked_ac_ids") or (),
-                actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+                actor=_authenticated_actor(ctx),
             ),
             after_fn=lambda res: {"question_id": res["open_question"]["question_id"]},
             response_fn=lambda res: res,
@@ -284,11 +417,11 @@ def _dispatch_context_write(handler: Any, eid: str, sub: list[str], body: Mappin
                 eid,
                 qid,
                 resolution=data.get("resolution", ""),
-                promote_to_fact=bool(data.get("promote_to_fact", True)),
-                record_confirmed=bool(data.get("record_confirmed", False)),
+                promote_to_fact=_parse_bool(data.get("promote_to_fact"), default=True),
+                record_confirmed=_parse_bool(data.get("record_confirmed"), default=False),
                 fact_category=data.get("fact_category", "business_rule"),
                 source_refs=data.get("source_refs") or (),
-                actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+                actor=_authenticated_actor(ctx),
             ),
             after_fn=lambda res: {"status": res["open_question"]["status"]},
             response_fn=lambda res: res,
@@ -307,7 +440,8 @@ def _dispatch_context_write(handler: Any, eid: str, sub: list[str], body: Mappin
                 title=data.get("title", ""),
                 decision=data.get("decision", ""),
                 scope_impact=data.get("scope_impact", ""),
-                confirmed_by=data.get("confirmed_by") or _effective_email(ctx, "", fallback="client_dri"),
+                confirmed_by=data.get("confirmed_by") or _authenticated_actor(ctx),
+                recorded_by=_authenticated_actor(ctx),
                 source_refs=data.get("source_refs") or (),
                 linked_ac_ids=data.get("linked_ac_ids") or (),
             ),
@@ -333,7 +467,7 @@ def _dispatch_context_write(handler: Any, eid: str, sub: list[str], body: Mappin
                 data_level=data.get("data_level", "L2"),
                 approval_policy=data.get("approval_policy", ""),
                 notes=data.get("notes", ""),
-                actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+                actor=_authenticated_actor(ctx),
             ),
             after_fn=lambda res: {"interface_id": res["system_interface"]["interface_id"]},
             response_fn=lambda res: res,
@@ -354,7 +488,7 @@ def _dispatch_context_write(handler: Any, eid: str, sub: list[str], body: Mappin
                 artifact_ref=data.get("artifact_ref", ""),
                 artifact_sha256=data.get("artifact_sha256", ""),
                 notes=data.get("notes", ""),
-                actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+                actor=_authenticated_actor(ctx),
             ),
             after_fn=lambda res: {"prototype_id": res["prototype"]["prototype_id"]},
             response_fn=lambda res: res,
@@ -373,10 +507,11 @@ def _dispatch_context_write(handler: Any, eid: str, sub: list[str], body: Mappin
                 Path(handler.app.data_dir),
                 eid,
                 pid,
-                reviewer=data.get("reviewer") or _effective_email(ctx, "", fallback="client_dri"),
+                reviewer=data.get("reviewer") or _authenticated_actor(ctx),
+                recorded_by=_authenticated_actor(ctx),
                 summary=data.get("summary", ""),
                 decision_impact=data.get("decision_impact", ""),
-                promote_to_confirmed=bool(data.get("promote_to_confirmed", False)),
+                promote_to_confirmed=_parse_bool(data.get("promote_to_confirmed"), default=False),
                 linked_ac_ids=data.get("linked_ac_ids") or (),
             ),
             after_fn=lambda res: {"note_id": res["feedback"]["note_id"]},
@@ -395,7 +530,7 @@ def _dispatch_context_write(handler: Any, eid: str, sub: list[str], body: Mappin
                 Path(handler.app.data_dir),
                 eid,
                 aid,
-                actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+                actor=_authenticated_actor(ctx),
                 note=data.get("note", ""),
             ),
             after_fn=lambda res: {"status": res["impact_alert"]["status"]},
@@ -408,7 +543,7 @@ def _dispatch_context_write(handler: Any, eid: str, sub: list[str], body: Mappin
 
 def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping[str, Any]) -> bool:
     data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
-    errs = (fde_ac_worker_mod.AcWorkerError,)
+    errs = (fde_ac_worker_mod.AcWorkerError, fde_ctx_mod.ContextLedgerError)
 
     if sub == ["dispatch"]:
         run_logged_write(
@@ -423,12 +558,20 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
                 mode=data.get("mode", "deterministic_workspace_check"),
                 fde_role=data.get("fde_role", "builder"),
                 instruction=data.get("instruction", ""),
-                workspace=data.get("workspace") or None,
+                workspace=_resolve_http_jailed_dir(
+                    Path(handler.app.data_dir),
+                    eid,
+                    data.get("workspace"),
+                    allow_empty=True,
+                    err_cls=fde_ac_worker_mod.AcWorkerError,
+                ),
                 search_query=data.get("search_query", ""),
                 pinned_agent_id=data.get("pinned_agent_id", ""),
                 external_receipt=data.get("external_receipt") if isinstance(data.get("external_receipt"), Mapping) else None,
-                actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
-                max_steps=int(data.get("max_steps") or 4),
+                actor=_authenticated_actor(ctx),
+                max_steps=_parse_int(
+                    data.get("max_steps"), "max_steps", default=4, low=1, high=12, err_cls=fde_ac_worker_mod.AcWorkerError
+                ),
             ),
             after_fn=lambda res: {
                 "run_id": res["ac_run"]["run_id"],
@@ -449,17 +592,8 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
             "fde.ac_run.review",
             {"engagement_id": eid[:120], "run_id": rid[:64]},
             domain_errors=errs,
-            fn=lambda ctx: fde_ac_worker_mod.review_ac_run(
-                Path(handler.app.data_dir),
-                eid,
-                rid,
-                decision=data.get("decision", ""),
-                review_note=data.get("review_note", ""),
-                reviewer_actor=_effective_email(ctx, data.get("reviewer_actor", ""), fallback="reviewer@local"),
-                reviewer_agent_id=data.get("reviewer_agent_id", ""),
-                new_open_questions=data.get("new_open_questions") or (),
-                sync_questions=bool(data.get("sync_questions", True)),
-            ),
+            allow_reviewer=True,
+            fn=lambda ctx: _checked_review(handler, ctx, eid, rid, data),
             after_fn=lambda res: {
                 "run_id": rid[:64],
                 "decision": res["review"]["decision"],
@@ -483,7 +617,7 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
                 Path(handler.app.data_dir),
                 eid,
                 rid,
-                actor=_effective_email(ctx, data.get("actor", ""), fallback="fde@local"),
+                actor=_authenticated_actor(ctx),
                 evidence_id=data.get("evidence_id", ""),
                 kind=data.get("kind", "report"),
             ),
@@ -497,3 +631,30 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
         return True
 
     return False
+
+
+def _checked_review(
+    handler: Any,
+    ctx: Any,
+    eid: str,
+    rid: str,
+    data: Mapping[str, Any],
+) -> dict[str, Any]:
+    """强制仅 reviewer / fde_lead / tenant_admin 可签认独立复核，且复核人身份强绑定已鉴权上下文。"""
+    role = str(getattr(ctx, "role", "") or "").strip()
+    if role not in ("reviewer", "fde_lead", "tenant_admin"):
+        raise fde_ac_worker_mod.AcWorkerError(
+            "forbidden",
+            f"独立复核仅限 reviewer / fde_lead / tenant_admin 角色执行，当前角色 {role} 无权批复",
+        )
+    return fde_ac_worker_mod.review_ac_run(
+        Path(handler.app.data_dir),
+        eid,
+        rid,
+        decision=data.get("decision", ""),
+        review_note=data.get("review_note", ""),
+        reviewer_actor=_authenticated_actor(ctx),
+        reviewer_agent_id=data.get("reviewer_agent_id", ""),
+        new_open_questions=data.get("new_open_questions") or (),
+        sync_questions=_parse_bool(data.get("sync_questions"), default=True),
+    )

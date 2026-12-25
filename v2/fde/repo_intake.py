@@ -28,6 +28,7 @@ from . import context_ledger, local_readonly_tools, store
 MAX_SCAN_FILES = 600
 MAX_DOC_BYTES = 256 * 1024
 MAX_RECEIPT_JSON_BYTES = 2 * 1024 * 1024
+MAX_TOTAL_JSON_BYTES = 16 * 1024 * 1024
 MAX_EXCERPT_CHARS = 360
 
 _DOC_EXTENSIONS: frozenset[str] = frozenset({".md", ".markdown", ".txt", ".rst"})
@@ -50,7 +51,8 @@ class RepoIntakeError(ValueError):
 
 def _is_blocked_dir(name: str) -> bool:
     low = name.strip().lower()
-    return low in local_readonly_tools._BLOCKED_DIR_NAMES or low.startswith(".git")
+    # 精确匹配屏蔽目录（不再用 startswith(".git") 误伤 .github）
+    return low in local_readonly_tools._BLOCKED_DIR_NAMES
 
 
 def _is_sensitive_file(path: Path) -> bool:
@@ -70,6 +72,17 @@ def _is_sensitive_file(path: Path) -> bool:
     if low.endswith((".db", ".sqlite", ".sqlite3", ".dump", ".bak", ".sql.gz")):
         return True
     return False
+
+
+def _is_sensitive_relpath(rel_posix: str) -> bool:
+    """对解析后的真实相对路径逐段复检（拦截仓内符号链接 docs/leak.md -> ../.env 或 .git/...）。"""
+    parts = [p for p in Path(rel_posix).parts if p not in ("", ".")]
+    if not parts:
+        return True
+    for seg in parts[:-1]:
+        if _is_blocked_dir(seg):
+            return True
+    return _is_sensitive_file(Path(parts[-1]))
 
 
 def _sha256_bytes(raw: bytes) -> str:
@@ -136,10 +149,17 @@ def _extract_doc_signals(rel_path: str, text: str) -> tuple[str, list[dict[str, 
 
 def _parse_junit_xml(rel_path: str, raw: bytes) -> dict[str, Any] | None:
     try:
-        # 严格禁止解析带 DOCTYPE/ENTITY 的 XML，防 XXE
-        head = raw[:4096].decode("utf-8", errors="ignore")
-        if "<!DOCTYPE" in head.upper() or "<!ENTITY" in head.upper():
+        # 全量字节（覆盖 UTF-8 及 UTF-16 LE/BE）拒绝 DOCTYPE/ENTITY，防前导注释或编码绕过（Claude/DSH P2）
+        low_raw = raw.lower()
+        if b"<!doctype" in low_raw or b"<!entity" in low_raw:
             return None
+        for enc in ("utf-8", "utf-16-le", "utf-16-be"):
+            try:
+                decoded = raw.decode(enc, errors="ignore").upper()
+            except UnicodeError:
+                continue
+            if "<!DOCTYPE" in decoded or "<!ENTITY" in decoded:
+                return None
         root = ET.fromstring(raw)
     except (ET.ParseError, ValueError):
         return None
@@ -249,6 +269,7 @@ def intake_repo(
     scanned_files = 0
     skipped_sensitive = 0
     skipped_symlink = 0
+    total_json_bytes = 0
     raw_sources_draft: list[dict[str, Any]] = []
     ard_ac_drafts: list[dict[str, str]] = []
     evidence_drafts: list[dict[str, Any]] = []
@@ -257,26 +278,32 @@ def intake_repo(
     open_questions_draft: list[str] = []
 
     seen_ac_ids: set[str] = set()
+    seen_ac_stmts: set[str] = set()
     seen_questions: set[str] = set()
     seen_interfaces: set[str] = set()
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        # 原地裁剪敏感/依赖目录，绝不进入 .git / node_modules / .venv 等
+        # 原地裁剪敏感/依赖目录，并对每个子目录无条件 resolve() 防 Windows junction 逃逸（DSH P0-1）
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
             if _is_blocked_dir(d):
                 skipped_sensitive += 1
                 continue
             cand = Path(dirpath) / d
-            if cand.is_symlink():
-                try:
-                    resolved = cand.resolve()
-                    if not resolved.is_relative_to(root):
-                        skipped_symlink += 1
-                        continue
-                except OSError:
+            try:
+                resolved = cand.resolve()
+                is_link_or_junction = cand.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(cand))
+                if not resolved.is_relative_to(root):
                     skipped_symlink += 1
                     continue
+                if is_link_or_junction:
+                    rel_dir = resolved.relative_to(root).as_posix()
+                    if any(_is_blocked_dir(seg) for seg in Path(rel_dir).parts):
+                        skipped_sensitive += 1
+                        continue
+            except OSError:
+                skipped_symlink += 1
+                continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
 
@@ -284,16 +311,17 @@ def intake_repo(
             if scanned_files >= cap:
                 break
             fpath = Path(dirpath) / fname
-            if fpath.is_symlink():
-                try:
-                    resolved_file = fpath.resolve()
-                    if not resolved_file.is_relative_to(root):
-                        skipped_symlink += 1
-                        continue
-                except OSError:
+            try:
+                resolved_file = fpath.resolve()
+                if not resolved_file.is_relative_to(root):
                     skipped_symlink += 1
                     continue
-            if _is_sensitive_file(fpath):
+                resolved_rel = resolved_file.relative_to(root).as_posix()
+            except OSError:
+                skipped_symlink += 1
+                continue
+            # Claude P0-2：对链接名与解析后真实路径双重复检敏感文件黑名单（拦截 docs/leak.md -> ../.env）
+            if _is_sensitive_file(fpath) or _is_sensitive_file(resolved_file) or _is_sensitive_relpath(resolved_rel):
                 skipped_sensitive += 1
                 continue
 
@@ -303,7 +331,7 @@ def intake_repo(
             suffix_low = fpath.suffix.lower()
 
             try:
-                st = fpath.stat()
+                st = resolved_file.stat()
             except OSError:
                 continue
             size = int(st.st_size)
@@ -311,7 +339,7 @@ def intake_repo(
             # 1) 文档与 Spec 扫描
             if suffix_low in _DOC_EXTENSIONS and size <= MAX_DOC_BYTES and _is_priority_doc(rel_posix, name_low):
                 try:
-                    raw = fpath.read_bytes()
+                    raw = resolved_file.read_bytes()
                     text = raw.decode("utf-8", errors="replace")
                 except OSError:
                     continue
@@ -329,10 +357,21 @@ def intake_repo(
                         }
                     )
                 for ac in acs:
-                    key = f"{ac['ac_id']}::{ac['statement']}"
-                    if key not in seen_ac_ids and len(ard_ac_drafts) < 25:
-                        seen_ac_ids.add(key)
-                        ard_ac_drafts.append(ac)
+                    if len(ard_ac_drafts) >= 25:
+                        break
+                    stmt_norm = ac["statement"].strip().lower()
+                    if stmt_norm in seen_ac_stmts:
+                        continue
+                    seen_ac_stmts.add(stmt_norm)
+                    # DSH P1-5：跨多份 spec/PRD 全局去重编号，避免载入新建 ARD 时触发重复 AC id
+                    cand_id = ac["ac_id"]
+                    if cand_id in seen_ac_ids:
+                        idx = len(seen_ac_ids) + 1
+                        while f"AC-{idx}" in seen_ac_ids:
+                            idx += 1
+                        cand_id = f"AC-{idx}"
+                    seen_ac_ids.add(cand_id)
+                    ard_ac_drafts.append({**ac, "ac_id": cand_id})
                 for q in qs:
                     if q not in seen_questions and len(open_questions_draft) < 20:
                         seen_questions.add(q)
@@ -351,7 +390,7 @@ def intake_repo(
             # 2) JUnit XML 测试报告扫描
             if suffix_low == ".xml" and size <= MAX_DOC_BYTES and ("junit" in name_low or "pytest" in name_low or "test" in name_low):
                 try:
-                    raw = fpath.read_bytes()
+                    raw = resolved_file.read_bytes()
                 except OSError:
                     continue
                 junit = _parse_junit_xml(rel_posix, raw)
@@ -359,7 +398,7 @@ def intake_repo(
                     evidence_drafts.append(junit)
                 continue
 
-            # 3) 外部只读回执候选（zhclean / zh-agent-bench）与接口描述文件
+            # 3) 外部只读回执候选（zhclean / zh-agent-bench）与接口描述文件（含总 JSON 字节上限防 DoS）
             if suffix_low == ".json" and size <= MAX_RECEIPT_JSON_BYTES:
                 if _INTERFACE_HINT_RE.search(rel_posix) and rel_posix not in seen_interfaces and len(system_interface_candidates) < 15:
                     seen_interfaces.add(rel_posix)
@@ -373,10 +412,13 @@ def intake_repo(
                             "notes": "仓库只读扫描发现接口定义文件（默认按 read_only 登记，写接口须人工补 approval_policy）",
                         }
                     )
+                if total_json_bytes + size > MAX_TOTAL_JSON_BYTES:
+                    continue
                 try:
-                    raw = fpath.read_bytes()
+                    raw = resolved_file.read_bytes()
                 except OSError:
                     continue
+                total_json_bytes += len(raw)
                 rec = _detect_external_receipt(rel_posix, raw)
                 if rec and len(external_receipt_candidates) < 20:
                     external_receipt_candidates.append(rec)

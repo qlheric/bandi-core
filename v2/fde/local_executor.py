@@ -388,6 +388,7 @@ def run_local_readonly_tool_loop(
     total_timeout_s: float | None = None,
     max_total_tokens: int | None = None,
     fail_on_disallowed_tool: bool = True,
+    write_output_file: bool = True,
     env: Mapping[str, str] | None = None,
     opener: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -570,16 +571,17 @@ def run_local_readonly_tool_loop(
             raise LocalExecutorError("invalid_response", "本地模型最终响应缺少 choices[0].message.content")
         output_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
         artifacts: list[str] = []
-        rel_out = _write_isolated_output(
-            ws,
-            cfg["executor"],
-            resolved_model,
-            content,
-            tool_trace=tool_trace,
-            output_sha256=output_sha256,
-        )
-        if rel_out:
-            artifacts.append(rel_out)
+        if write_output_file:
+            rel_out = _write_isolated_output(
+                ws,
+                cfg["executor"],
+                resolved_model,
+                content,
+                tool_trace=tool_trace,
+                output_sha256=output_sha256,
+            )
+            if rel_out:
+                artifacts.append(rel_out)
         return {
             "success": True,
             "reason_kind": "completed",

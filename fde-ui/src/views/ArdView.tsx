@@ -228,10 +228,15 @@ export function ArdView({
           {preLockWarnings.join('；')}
         </div>
       )}
-      {showCreate && createForm}
       <div style={{ gridColumn: '1 / -1' }}>
-        <ContextLedgerPanel detail={detail} onChanged={onChanged} onApplyAcDrafts={applyIntakeAcDrafts} />
+        <ContextLedgerPanel
+          key={`ctx-${detail.engagement.engagement_id}`}
+          detail={detail}
+          onChanged={onChanged}
+          onApplyAcDrafts={applyIntakeAcDrafts}
+        />
       </div>
+      {showCreate && createForm}
       <Panel
         title={`ARD v${ard.version}`}
         kicker="REQUIREMENT CONTRACT"

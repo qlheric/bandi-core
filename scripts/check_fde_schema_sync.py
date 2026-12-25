@@ -201,8 +201,26 @@ def check_schema_sync(repo_root: Path) -> dict[str, Any]:
         if miss_backend_opt:
             findings.append({
                 "scope": "backend_optional_subdomains",
-                "detail": f"后端 get_engagement_detail 缺失 v1.8 可选子域：{', '.join(miss_backend_opt)}",
+                "detail": f"后端 get_engagement_detail 缺失可选子域：{', '.join(miss_backend_opt)}",
             })
+        # DSH P2-14：校验 v2.0 可选子域 required 子字段在 Schema / 前端 TS / 后端真实返回三方一致
+        for sub_key, ts_iface in (("context_ledger", "ContextLedgerSummary"), ("ac_runs_summary", "AcRunsSummary")):
+            sub_req = set((props.get(sub_key) or {}).get("required") or [])
+            ts_sub_fields = _extract_ts_interface_fields(ui_types_text, ts_iface)
+            miss_ts_sub = sorted(sub_req - ts_sub_fields)
+            if miss_ts_sub:
+                findings.append({
+                    "scope": f"schema_vs_ui_{sub_key}",
+                    "detail": f"fde-ui {ts_iface} 缺失 {sub_key} 必填字段：{', '.join(miss_ts_sub)}",
+                })
+            backend_sub = detail.get(sub_key) if isinstance(detail, dict) else None
+            backend_sub_keys = set(backend_sub.keys()) if isinstance(backend_sub, dict) else set()
+            miss_be_sub = sorted(sub_req - backend_sub_keys)
+            if miss_be_sub:
+                findings.append({
+                    "scope": f"schema_vs_backend_{sub_key}",
+                    "detail": f"后端 {sub_key} 缺失必填字段：{', '.join(miss_be_sub)}",
+                })
 
     return {
         "ok": len(findings) == 0,

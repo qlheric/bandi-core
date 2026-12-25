@@ -119,8 +119,8 @@ FDE_WRITE_HTTP_STATUS: dict[str, int] = {
     "already_promoted": 409,
     "review_required": 409,
     "local_executor_required": 403,
-    "unsafe_workspace": 400,
-    "unsafe_path": 400,
+    "unsafe_workspace": 403,
+    "unsafe_path": 403,
 }
 
 #: TASK-117：Template Catalog 只读错误码 → HTTP 状态。
@@ -219,9 +219,13 @@ def run_logged_write(
     response_fn: Callable[[Any], dict[str, Any]],
     ok_status: int = 200,
     io_error_message: str = "写入失败",
+    allow_reviewer: bool = False,
 ) -> None:
     """统一写路由包装：成对记 started/ok/error 流水、统一映射域异常与 OSError。"""
-    actor_ctx = _actor_context(handler, require_write=True)
+    actor_ctx = _actor_context(handler, require_write=not allow_reviewer)
+    if allow_reviewer and not (actor_ctx.can_write or actor_ctx.role == "reviewer"):
+        handler._send_coded_error(403, "forbidden", f"当前角色 {actor_ctx.role} 无权执行该操作")
+        return
     write_log = handler.app.get_write_log()
     entry_id = write_log.append(
         action,
@@ -240,6 +244,11 @@ def run_logged_write(
     except OSError:
         handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
         handler._send_coded_error(500, "io_error", io_error_message)
+        return
+    except Exception as exc:
+        # 保证任何未预期异常也成对收尾审计流水，不留下孤立 started 记录（DSH P2-10）
+        handler._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+        raise
         return
     handler._finish_write_log(
         write_log,

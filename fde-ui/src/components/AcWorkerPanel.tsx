@@ -36,12 +36,16 @@ export function AcWorkerPanel({
   const { promptAction, modalProps } = useConfirmDialog()
 
   useEffect(() => {
-    if (initialAcId) {
+    if (initialAcId && acOptions.some((a) => a.ac_id === initialAcId)) {
       setAcId(initialAcId)
-    } else if (!acId && acOptions[0]?.ac_id) {
+    }
+  }, [initialAcId, acOptions])
+
+  useEffect(() => {
+    if (acOptions.length > 0 && !acOptions.some((a) => a.ac_id === acId)) {
       setAcId(acOptions[0].ac_id)
     }
-  }, [initialAcId, acOptions, acId])
+  }, [detail.engagement.engagement_id, acOptions, acId])
 
   const runAction = async (fn: () => Promise<void>) => {
     if (busy) return
@@ -105,22 +109,21 @@ export function AcWorkerPanel({
   }
 
   const onReview = async (runId: string, decision: 'approved' | 'rejected') => {
-    const reviewer = await promptAction({
-      kicker: 'CROSS-FAMILY INDEPENDENT REVIEW (SoD)',
+    const note = await promptAction({
+      kicker: 'INDEPENDENT REVIEW SIGN-OFF (SoD)',
       title: `${decision === 'approved' ? '批准' : '驳回'} AC 执行 ${runId}`,
-      description: '输入独立复核人标识（严禁与派单人相同；系统将同时自动校验跨模型家族复核人路由并写入防篡改 events.jsonl）。',
-      inputPlaceholder: '例如 reviewer-independent@bandi.local',
-      confirmLabel: decision === 'approved' ? '确认跨家族通过' : '确认驳回',
+      description: '输入独立复核意见（复核人身份由服务端按当前已鉴权令牌强制绑定，须使用与派单人不同的独立 reviewer/lead 账号登录）。',
+      inputPlaceholder: decision === 'approved' ? '例如：已核对工作区证据与上下文口径一致' : '例如：缺少边界验证，退回补充',
+      confirmLabel: decision === 'approved' ? '确认独立复核通过' : '确认驳回',
     })
-    if (!reviewer) return
+    if (!note) return
     await runAction(async () => {
       const res = await reviewAcRun(eid, runId, {
         decision,
-        review_note: decision === 'approved' ? '跨家族独立只读复核通过，证据与上下文口径一致' : '复核发现缺口，退回补充',
-        reviewer_actor: reviewer,
+        review_note: note,
       })
       setMsg(
-        `复核已写入事件账：${runId} (${res.ac_run.review?.decision} · ${res.ac_run.review?.reviewer_agent_id}/${res.ac_run.review?.reviewer_model_family})`,
+        `复核已写入事件账：${runId} (${res.ac_run.review?.decision} · ${res.ac_run.review?.reviewer_actor} · ${res.ac_run.review?.reviewer_agent_id}/${res.ac_run.review?.reviewer_model_family})`,
       )
       onChanged?.()
     })

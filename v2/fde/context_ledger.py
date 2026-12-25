@@ -162,6 +162,31 @@ def _validate_ledger_shape(raw: Any, engagement_id: str) -> dict[str, Any]:
         if not isinstance(val, list) or any(not isinstance(item, dict) for item in val):
             raise ContextLedgerError("corrupt", f"context-ledger.json 字段 {key} 结构损坏")
         out[key] = list(val)
+    # 逐条校验关键子字段类型，防止畸形条目触发 500 或字符级误迭代（DSH #11）
+    for f in out["business_facts"]:
+        if not isinstance(f.get("fact_id"), str) or not isinstance(f.get("statement"), str):
+            raise ContextLedgerError("corrupt", "business_facts 条目缺少合法字符串字段")
+        if not isinstance(f.get("source_refs", []), list) or not isinstance(f.get("linked_ac_ids", []), list):
+            raise ContextLedgerError("corrupt", "business_facts 列表字段结构损坏")
+        rev = f.get("revision", 1)
+        if isinstance(rev, bool) or not isinstance(rev, int) or rev < 1:
+            raise ContextLedgerError("corrupt", "business_facts.revision 必须是正整数")
+    for p in out["prototypes"]:
+        if not isinstance(p.get("feedback_notes", []), list) or any(
+            not isinstance(n, dict) for n in p.get("feedback_notes", [])
+        ):
+            raise ContextLedgerError("corrupt", "prototypes.feedback_notes 必须是对象列表")
+    for a in out["impact_alerts"]:
+        if not isinstance(a.get("impacted_ac_ids", []), list) or any(
+            not isinstance(x, str) for x in a.get("impacted_ac_ids", [])
+        ):
+            raise ContextLedgerError("corrupt", "impact_alerts.impacted_ac_ids 必须是字符串列表")
+    for q in out["open_questions"]:
+        if not isinstance(q.get("linked_ac_ids", []), list):
+            raise ContextLedgerError("corrupt", "open_questions.linked_ac_ids 必须是列表")
+    for asm in out["assumptions"]:
+        if not isinstance(asm.get("linked_ac_ids", []), list):
+            raise ContextLedgerError("corrupt", "assumptions.linked_ac_ids 必须是列表")
     return out
 
 
@@ -699,6 +724,7 @@ def add_confirmed_record(
     decision: str,
     scope_impact: str = "",
     confirmed_by: str = "client_dri",
+    recorded_by: str = "",
     source_refs: Sequence[str] | str = (),
     linked_ac_ids: Sequence[str] | str = (),
 ) -> dict[str, Any]:
@@ -707,6 +733,7 @@ def add_confirmed_record(
     clean_dec = _clean_str(decision, "decision", required=True, max_len=1500)
     clean_scope = _clean_str(scope_impact, "scope_impact", required=False, max_len=600)
     clean_by = _clean_str(confirmed_by, "confirmed_by", required=True, max_len=160)
+    clean_rec_by = _clean_str(recorded_by, "recorded_by", required=False, max_len=160) or clean_by
     clean_sources = _clean_str_list(source_refs, "source_refs")
     clean_acs = _clean_str_list(linked_ac_ids, "linked_ac_ids")
 
@@ -719,6 +746,7 @@ def add_confirmed_record(
             "decision": clean_dec,
             "scope_impact": clean_scope,
             "confirmed_by": clean_by,
+            "recorded_by": clean_rec_by,
             "confirmed_at": _now_iso(),
             "source_refs": clean_sources,
             "linked_ac_ids": clean_acs,
@@ -839,10 +867,12 @@ def add_prototype_feedback(
     decision_impact: str = "",
     promote_to_confirmed: bool = False,
     linked_ac_ids: Sequence[str] | str = (),
+    recorded_by: str = "",
 ) -> dict[str, Any]:
     eid, eng_dir = _validate_engagement_exists(Path(data_dir), engagement_id)
     clean_pid = _clean_str(prototype_id, "prototype_id", required=True, max_len=64)
     clean_rev = _clean_str(reviewer, "reviewer", required=True, max_len=160)
+    clean_rec_by = _clean_str(recorded_by, "recorded_by", required=False, max_len=160) or clean_rev
     clean_sum = _clean_str(summary, "summary", required=True, max_len=1500)
     clean_imp = _clean_str(decision_impact, "decision_impact", required=False, max_len=600)
     clean_acs = _clean_str_list(linked_ac_ids, "linked_ac_ids")
@@ -858,6 +888,7 @@ def add_prototype_feedback(
         note = {
             "note_id": _new_id("fb"),
             "reviewer": clean_rev,
+            "recorded_by": clean_rec_by,
             "summary": clean_sum,
             "decision_impact": clean_imp,
             "recorded_at": now,
@@ -873,6 +904,7 @@ def add_prototype_feedback(
                 "decision": clean_sum,
                 "scope_impact": clean_imp or "来自交互原型客户反馈",
                 "confirmed_by": clean_rev,
+                "recorded_by": clean_rec_by,
                 "confirmed_at": now,
                 "source_refs": [str(target.get("artifact_ref") or clean_pid)],
                 "linked_ac_ids": clean_acs,

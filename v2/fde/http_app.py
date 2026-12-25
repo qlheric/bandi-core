@@ -190,7 +190,14 @@ class FdeHandler(BaseHTTPRequestHandler):
     def _check_write_token(self, *, method: str, parts: list[str]) -> bool:
         actor = self._resolve_request_actor()
         if actor is not None:
-            if not actor.can_write:
+            is_ac_review_route = (
+                method == "POST"
+                and len(parts) == 7
+                and parts[:3] == ["api", "fde", "engagements"]
+                and parts[4] == "ac-runs"
+                and parts[6] == "review"
+            )
+            if not actor.can_write and not (is_ac_review_route and actor.role == "reviewer"):
                 self.app.get_write_log().append(
                     "write.denied",
                     actor=actor.actor_label,
@@ -419,6 +426,14 @@ class FdeHandler(BaseHTTPRequestHandler):
             portal_http_mod.handle_write(self, method)
             return
         if getattr(self.server, "portal_only", False):
+            # 读掉小请求体避免 Windows TCP 在未读体直接关连接时偶发 RST（WinError 10053）
+            try:
+                small_len = int(self.headers.get("Content-Length") or 0)
+                if 0 < small_len <= 4096:
+                    self.rfile.read(small_len)
+            except (TypeError, ValueError, OSError):
+                # 忽略客户端提前断开或非法长度头，直接返回 404
+                pass
             self.close_connection = True
             self._send_coded_error(404, "not_found", "没有这个路由")
             return
