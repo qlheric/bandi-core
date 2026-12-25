@@ -468,7 +468,9 @@ def test_task117_api_templates_functions_are_read_only_get() -> None:
     assert "/api/fde/templates" in lst and "getJson<TemplatesResponse>" in lst
     assert "URLSearchParams" in lst and "params.set('level'" in lst and "params.set('eligible_only'" in lst
     assert "postJson" not in lst
-    det = api[api.index("export async function getTemplate("):]
+    det_all = api[api.index("export async function getTemplate("):]
+    nxt_fn = det_all.find("export async function ", 1)
+    det = det_all if nxt_fn < 0 else det_all[:nxt_fn]
     assert "getJson<TemplateDetailResponse>" in det
     assert "/api/fde/templates/${encodeURIComponent(templateId)}/${encodeURIComponent(version)}" in det
     assert "postJson" not in det

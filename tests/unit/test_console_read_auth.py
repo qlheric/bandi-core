@@ -185,6 +185,7 @@ PROTECTED_GETS = (
     "/api/fde/engagements/e1/change-requests",   # TASK-115
     "/api/fde/templates",                        # TASK-117
     "/api/fde/templates/tpl-1/1.0.0",           # TASK-117
+    "/api/fde/allowed-workspaces",               # Phase 0
 )
 
 

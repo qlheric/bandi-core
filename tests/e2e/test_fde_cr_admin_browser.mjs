@@ -355,6 +355,28 @@ const waitCr = (conn, id, extra, timeoutMs = 20000) => waitState(
   timeoutMs,
 );
 
+async function acceptNativeConfirmModal(conn, label, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await evaluate(conn, `(() => {
+      const dlg = [...document.querySelectorAll("dialog.auth-dialog[open]")].pop();
+      if (!dlg) return null;
+      const title = String(dlg.querySelector(".auth-dialog__title")?.textContent || "").trim();
+      const desc = String(dlg.querySelector(".auth-dialog__desc")?.textContent || "").trim();
+      const btn = dlg.querySelector('form button[type="submit"]');
+      if (!btn || btn.disabled) return null;
+      btn.click();
+      return { title, desc };
+    })()`);
+    if (res) {
+      conn.dialogs.push({ type: "confirm", accept: true, message: redact(`${res.title} ${res.desc}`).slice(0, 160) });
+      return res;
+    }
+    await sleep(80);
+  }
+  throw new Error(`等待原生 <dialog> 确认弹窗超时：${label}`);
+}
+
 async function selectRow(conn, title) {
   return await evaluate(conn, `(() => {
     const rows = [...document.querySelectorAll(".panel.admin-cr .admin-table .admin-row")];
@@ -482,6 +504,7 @@ async function main() {
   conn.acceptConfirm = true;
   const r3 = await submitOp(conn, "紧急 Lead 首签", { DECISION: "approved", COMMENT: "E2E 同意热修" });
   assertTrue(r3 === "clicked", `提交 Lead 首签失败：${r3}`);
+  await acceptNativeConfirmModal(conn, "紧急 Lead 首签确认");
   s = await waitCr(conn, cfg.engagement_id, (x) => textOf(x.lead.ok).includes("FDE Lead 首签已记录")
     && x.rows.some((r) => r.title === cfg.cr_lead && r.small.includes("fde_lead:approved")));
   assertTrue(textOf(s.lead.ok).includes("后续步骤由客户在 Portal 自行决定"), "首签成功提示缺客户决定说明");

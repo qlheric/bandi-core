@@ -579,3 +579,155 @@ def test_v20_http_path_jailing_true_named_sod_bool_int_and_zero_legacy(tmp_path:
         check=True,
     )
     assert json.loads(probe.stdout.strip()) == []
+
+
+def test_allowed_workspaces_endpoint_defaults_desensitization_auth_and_jailing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase 0：验证 GET /api/fde/allowed-workspaces 未配置默认行为、脱敏格式、鉴权/Scope 隔离与不透明标识越界拦截。"""
+    data_dir = tmp_path / "var"
+    _setup_active_engagement(data_dir, eid="e-ws", data_level="L2")
+    _setup_active_engagement(data_dir, eid="e-ws-other", data_level="L2")
+
+    # 在 e-ws 内放一个受管 repo 子目录，以及测试用外部白名单目录（父目录含敏感词用于验证不泄露）
+    eng_repo = fde_store.engagement_dir(data_dir, "e-ws") / "repo"
+    eng_repo.mkdir(parents=True)
+    (eng_repo / "README.md").write_text("# Managed\nAC-1: relative repo ok\n", encoding="utf-8")
+
+    secret_parent = tmp_path / "secret_host_user_profile_999"
+    allowed_dir = secret_parent / "client_repo_alpha"
+    allowed_dir.mkdir(parents=True)
+    (allowed_dir / "README.md").write_text("# Alpha\nAC-1: allowed workspace intake ok\n", encoding="utf-8")
+    outside_dir = secret_parent / "forbidden_sibling"
+    outside_dir.mkdir(parents=True)
+    (outside_dir / "SECRET.md").write_text("TOP SECRET SIBLING\n", encoding="utf-8")
+
+    op_scoped = team_auth.create_operator(
+        data_dir,
+        operator_id="op-ws",
+        email="ws@team.test",
+        name="WS Operator",
+        role="fde",
+        engagement_scopes=["e-ws"],
+    )
+
+    app = http_app.FdeApp(data_dir=data_dir, require_read_auth=True)
+    master_token = app.get_token()
+    server = http_app.make_fde_server(app, host="127.0.0.1", port=0, portal_only=False)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    def _req(
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        tok: str | None = master_token,
+        srv_port: int = port,
+    ) -> tuple[int, str, dict[str, Any]]:
+        conn = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=10)
+        headers: dict[str, str] = {}
+        if tok is not None:
+            headers["X-Console-Token"] = tok
+        body = b""
+        if payload is not None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        conn.close()
+        return resp.status, raw, json.loads(raw) if raw else {}
+
+    try:
+        # 1) 无令牌必须 401 unauthorized
+        st_unauth, _, _ = _req("GET", "/api/fde/allowed-workspaces", tok=None)
+        assert st_unauth == 401
+
+        # 2) 未配置 BANDI_ALLOWED_INTAKE_ROOTS 时默认仅返回项目受管目录（及合法非保留子目录）
+        monkeypatch.delenv("BANDI_ALLOWED_INTAKE_ROOTS", raising=False)
+        st_def, raw_def, body_def = _req("GET", "/api/fde/allowed-workspaces?engagement_id=e-ws", tok=op_scoped["token"])
+        assert st_def == 200
+        assert body_def["configured"] is False
+        assert body_def["allowed_roots_count"] == 0
+        ws_ids_def = [w["workspace_id"] for w in body_def["workspaces"]]
+        assert "." in ws_ids_def and "repo" in ws_ids_def
+        assert "ards" not in ws_ids_def and "evidence" not in ws_ids_def
+        assert str(data_dir) not in raw_def
+
+        # 3) 越权 engagement_id scope 必须 403；非法 engagement_id 必须 400
+        st_scope, _, _ = _req("GET", "/api/fde/allowed-workspaces?engagement_id=e-ws-other", tok=op_scoped["token"])
+        assert st_scope == 403
+        st_bad_eid, _, _ = _req("GET", "/api/fde/allowed-workspaces?engagement_id=..%2Fbad", tok=op_scoped["token"])
+        assert st_bad_eid == 400
+
+        # 4) 配置 BANDI_ALLOWED_INTAKE_ROOTS（含重复与不存在目录）：去重、仅返回脱敏名称和不透明标识，绝不泄露父目录/盘符
+        nonexistent = secret_parent / "does_not_exist"
+        monkeypatch.setenv(
+            "BANDI_ALLOWED_INTAKE_ROOTS",
+            os.pathsep.join([str(allowed_dir), str(allowed_dir), str(nonexistent)]),
+        )
+        st_cfg, raw_cfg, body_cfg = _req("GET", "/api/fde/allowed-workspaces?engagement_id=e-ws", tok=op_scoped["token"])
+        assert st_cfg == 200
+        assert body_cfg["configured"] is True
+        assert body_cfg["allowed_roots_count"] == 1
+        assert "secret_host_user_profile_999" not in raw_cfg
+        assert str(allowed_dir) not in raw_cfg
+        assert ":\\" not in raw_cfg and ":/" not in raw_cfg
+        allowed_items = [w for w in body_cfg["workspaces"] if w["scope"] == "allowed_root"]
+        assert len(allowed_items) == 1
+        ws_item = allowed_items[0]
+        assert ws_item["name"] == "client_repo_alpha"
+        assert ws_item["workspace_id"].startswith("allowed:1:")
+        assert ws_item["readonly"] is True
+
+        # 5) 用返回的不透明 workspace_id 调 intake-repo 与 ac-runs/dispatch 全部成功
+        st_in, _, in_res = _req(
+            "POST",
+            "/api/fde/engagements/e-ws/intake-repo",
+            {"repo_path": ws_item["workspace_id"], "apply": False},
+            tok=op_scoped["token"],
+        )
+        assert st_in == 200 and in_res["intake_result"]["scanned_files_count"] >= 1
+        st_dp, _, dp_res = _req(
+            "POST",
+            "/api/fde/engagements/e-ws/ac-runs/dispatch",
+            {"ac_id": "AC-1", "mode": "deterministic_workspace_check", "workspace": ws_item["workspace_id"]},
+            tok=op_scoped["token"],
+        )
+        assert st_dp == 201 and dp_res["ac_run"]["status"] == "completed"
+
+        # 6) 伪造不透明标识与目录穿越一律 403 unsafe_workspace
+        for bad_ws in (
+            "allowed:1:00000000",
+            "allowed:9:deadbeef",
+            f"{ws_item['workspace_id']}/../forbidden_sibling",
+            str(outside_dir),
+        ):
+            st_bad, _, err_body = _req(
+                "POST",
+                "/api/fde/engagements/e-ws/intake-repo",
+                {"repo_path": bad_ws, "apply": False},
+                tok=op_scoped["token"],
+            )
+            assert st_bad == 403, (bad_ws, st_bad, err_body)
+            assert err_body["error"]["code"] == "unsafe_workspace"
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=5)
+
+    # 7) portal_only=True 必须 404
+    portal_srv = http_app.make_fde_server(http_app.FdeApp(data_dir=data_dir), host="127.0.0.1", port=0, portal_only=True)
+    p_port = portal_srv.server_address[1]
+    pt = threading.Thread(target=portal_srv.serve_forever, daemon=True)
+    pt.start()
+    try:
+        st_p404, _, _ = _req("GET", "/api/fde/allowed-workspaces", tok=master_token, srv_port=p_port)
+        assert st_p404 == 404
+    finally:
+        portal_srv.shutdown()
+        portal_srv.server_close()
+        pt.join(timeout=5)

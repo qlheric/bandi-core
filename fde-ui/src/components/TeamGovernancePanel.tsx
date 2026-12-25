@@ -9,6 +9,7 @@ import {
   runSystemPreflight,
   setLegalHold,
 } from '../api'
+import { ActionConfirmModal, useConfirmDialog } from './ActionConfirmModal'
 import { AgentRoutingPanel } from './AgentRoutingPanel'
 import { errorText } from './shared'
 import { TemplateLifecyclePanel } from './TemplateLifecyclePanel'
@@ -65,6 +66,7 @@ export function TeamGovernancePanel({
   const [preErr, setPreErr] = useState('')
   const [preProbeLocal, setPreProbeLocal] = useState(false)
   const [preReport, setPreReport] = useState<SystemPreflightReport | null>(null)
+  const { confirmAction, modalProps } = useConfirmDialog()
 
   const refreshOperators = () => {
     setOpListBusy(true)
@@ -131,9 +133,16 @@ export function TeamGovernancePanel({
       .finally(() => setOpBusy(false))
   }
 
-  const onRevoke = (targetId: string) => {
+  const onRevoke = async (targetId: string) => {
     if (revBusy) return
-    if (!window.confirm(`确认撤销操作员 ${targetId}？撤销后其个人令牌立即失效。`)) return
+    const ok = await confirmAction({
+      kicker: 'OPERATOR REVOCATION',
+      title: `确认撤销操作员 ${targetId}`,
+      description: '撤销后其个人令牌立即失效且不可恢复，如需再次访问须重新签发新令牌。',
+      confirmLabel: '确认撤销令牌',
+      tone: 'danger',
+    })
+    if (!ok) return
     setRevBusy(targetId)
     setOpErr('')
     revokeOperator(targetId)
@@ -142,12 +151,22 @@ export function TeamGovernancePanel({
       .finally(() => setRevBusy(''))
   }
 
-  const onLegalHold = (enabled: boolean) => {
+  const onLegalHold = async (enabled: boolean) => {
     if (lhBusy) return
     const reason = lhReason.trim()
     if (!reason) {
       setLhErr('请填写保全/解除原因')
       return
+    }
+    if (!enabled) {
+      const ok = await confirmAction({
+        kicker: 'LEGAL HOLD RELEASE · HIGH RISK',
+        title: '确认解除法务保全（Legal Hold）',
+        description: `解除原因：${reason}。解除后该项目将不再阻止受控清理/销毁流程，请确认法务或审计保全期已结束。`,
+        confirmLabel: '确认解除保全',
+        tone: 'danger',
+      })
+      if (!ok) return
     }
     setLhBusy(true)
     setLhErr('')
@@ -185,7 +204,8 @@ export function TeamGovernancePanel({
   }
 
   return (
-    <div className="admin-grid" style={{ marginTop: '1.25rem' }}>
+    <div className="admin-grid panel-spacer">
+      <ActionConfirmModal {...modalProps} />
       <div className="panel">
         <div className="panel__head">
           <div>
@@ -242,7 +262,7 @@ export function TeamGovernancePanel({
             {opBusy ? '处理中…' : '签发操作员令牌'}
           </button>
         </form>
-        <div className="admin-table" style={{ marginTop: '0.75rem' }}>
+        <div className="admin-table mt-md">
           {operators.map((op) => (
             <div className="admin-row" key={op.operator_id}>
               <div className="admin-row__main">
@@ -255,10 +275,10 @@ export function TeamGovernancePanel({
               </div>
               {!op.revoked_at && (
                 <button
-                  className="admin-btn"
+                  className="admin-btn admin-btn--danger"
                   type="button"
                   disabled={revBusy === op.operator_id}
-                  onClick={() => onRevoke(op.operator_id)}
+                  onClick={() => void onRevoke(op.operator_id)}
                 >
                   {revBusy === op.operator_id ? '撤销中…' : '撤销'}
                 </button>
@@ -286,16 +306,16 @@ export function TeamGovernancePanel({
             <input value={lhReason} onChange={(e) => setLhReason(e.target.value)} placeholder="如 监管审计期保全" />
           </label>
           <div className="admin-row__actions">
-            <button className="admin-btn admin-btn--primary" type="button" disabled={lhBusy} onClick={() => onLegalHold(true)}>
+            <button className="admin-btn admin-btn--warn" type="button" disabled={lhBusy} onClick={() => void onLegalHold(true)}>
               开启 Legal Hold
             </button>
-            <button className="admin-btn" type="button" disabled={lhBusy} onClick={() => onLegalHold(false)}>
+            <button className="admin-btn admin-btn--danger" type="button" disabled={lhBusy} onClick={() => void onLegalHold(false)}>
               解除 Legal Hold
             </button>
           </div>
         </div>
 
-        <hr style={{ margin: '1rem 0', opacity: 0.2 }} />
+        <hr className="divider-subtle" />
 
         {tplErr && <p className="admin-error">沉淀失败：{tplErr}</p>}
         {tplMsg && <p className="admin-ok">{tplMsg}</p>}
@@ -311,7 +331,7 @@ export function TeamGovernancePanel({
           </label>
           <label className="admin-field">
             <span>OWNER / VERSION</span>
-            <div style={{ display: 'flex', gap: '0.5rem' }}>
+            <div className="row-inline">
               <input value={tplOwner} onChange={(e) => setTplOwner(e.target.value)} required />
               <input value={tplVer} onChange={(e) => setTplVer(e.target.value)} required />
             </div>
@@ -336,7 +356,7 @@ export function TeamGovernancePanel({
           </p>
           {secErr && <p className="admin-error">态势读取失败：{secErr}</p>}
           {secStatus && (
-            <div className="gate-strip" style={{ marginBottom: '0.6rem' }}>
+            <div className="gate-strip mb-sm">
               <div><span>SSO 模式</span><b>{secStatus.sso.mode}</b></div>
               <div><span>主令牌来源</span><b>{secStatus.token_source}</b></div>
               <div><span>秘密后端</span><b>{secStatus.secret_provider.provider}</b></div>
@@ -348,7 +368,7 @@ export function TeamGovernancePanel({
               当前操作员：{secStatus.actor.operator_id}（{secStatus.actor.role} / {secStatus.actor.auth_kind}）
             </p>
           )}
-          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+          <div className="row-inline">
             <button className="admin-btn admin-btn--primary" type="button" disabled={bkBusy} onClick={onBackupDrill}>
               {bkBusy ? '备份与沙箱演练中…' : '生成备份并做沙箱恢复演练'}
             </button>
@@ -358,7 +378,7 @@ export function TeamGovernancePanel({
             <button className="admin-btn" type="button" disabled={preBusy} onClick={() => onRunPreflight(true)}>
               {preBusy ? '预检中…' : '严格私有化预检'}
             </button>
-            <label style={{ display: 'flex', gap: '0.3rem', alignItems: 'center', fontSize: '0.82rem' }}>
+            <label className="inline-check">
               <input
                 type="checkbox"
                 checked={preProbeLocal}
@@ -376,7 +396,7 @@ export function TeamGovernancePanel({
           )}
           {preErr && <p className="admin-error">预检失败：{preErr}</p>}
           {preReport && (
-            <div style={{ marginTop: '0.6rem' }}>
+            <div className="mt-sm">
               <p className={preReport.ready ? 'admin-ok' : 'admin-error'}>
                 v1.0 预检（{preReport.strict_privatization ? '严格私有化' : '常规'}）：
                 {preReport.ready ? '无阻断项' : '存在阻断项'} · 通过 {preReport.summary.pass} / 警告 {preReport.summary.warn} / 失败 {preReport.summary.fail}

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   addContextAssumption,
   addContextConfirmed,
@@ -9,13 +9,14 @@ import {
   addContextQuestion,
   clearContextImpactAlert,
   intakeRepo,
+  listAllowedWorkspaces,
   resolveContextAssumption,
   resolveContextQuestion,
   reviseContextFact,
 } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from './ActionConfirmModal'
 import { errorText, Panel } from './shared'
-import type { DataLevel, EngagementDetail, RepoIntakeResult } from '../types'
+import type { AllowedWorkspaceOption, DataLevel, EngagementDetail, RepoIntakeResult } from '../types'
 
 type SubTab = 'facts' | 'triage' | 'interfaces' | 'prototypes'
 
@@ -36,10 +37,45 @@ export function ContextLedgerPanel({
   const [msg, setMsg] = useState('')
   const { promptAction, modalProps } = useConfirmDialog()
 
-  // Repo Intake
+  // Repo Intake（白名单只读工作区下拉，零宿主机硬编码路径）
   const [showIntake, setShowIntake] = useState(false)
-  const [repoPath, setRepoPath] = useState('')
+  const [allowedWorkspaces, setAllowedWorkspaces] = useState<AllowedWorkspaceOption[]>([])
+  const [wsConfigured, setWsConfigured] = useState(false)
+  const [selectedWs, setSelectedWs] = useState('.')
+  const [customSubdir, setCustomSubdir] = useState('')
   const [intakeRes, setIntakeRes] = useState<RepoIntakeResult | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    listAllowedWorkspaces(eid)
+      .then((res) => {
+        if (!alive) return
+        const rows = res.workspaces ?? []
+        setAllowedWorkspaces(rows)
+        setWsConfigured(Boolean(res.configured))
+        const preferred =
+          rows.find((w) => w.scope === 'allowed_root') ??
+          rows.find((w) => w.workspace_id !== '.') ??
+          rows[0]
+        if (preferred) setSelectedWs(preferred.workspace_id)
+      })
+      .catch(() => {
+        if (!alive) return
+        setAllowedWorkspaces([
+          {
+            workspace_id: '.',
+            name: 'engagement-root',
+            label: '当前项目受管目录（.）',
+            scope: 'engagement_relative',
+            readonly: true,
+          },
+        ])
+        setWsConfigured(false)
+      })
+    return () => {
+      alive = false
+    }
+  }, [eid])
 
   // Add Fact
   const [factCat, setFactCat] = useState('business_rule')
@@ -90,13 +126,15 @@ export function ContextLedgerPanel({
     }
   }
 
+  const resolvedRepoPath = selectedWs === '__custom_relative__' ? customSubdir.trim() : selectedWs
+
   const onRunIntake = (apply: boolean) => {
-    if (!repoPath.trim()) {
-      setErr('请输入目标本地只读仓库路径')
+    if (!resolvedRepoPath) {
+      setErr('请先选择一个白名单只读工作区或填写项目内相对子目录')
       return
     }
     void runAction(async () => {
-      const res = await intakeRepo(eid, { repo_path: repoPath.trim(), apply })
+      const res = await intakeRepo(eid, { repo_path: resolvedRepoPath, apply })
       setIntakeRes(res.intake_result)
       setMsg(
         apply
@@ -194,7 +232,7 @@ export function ContextLedgerPanel({
         <p className="admin-error">context-ledger.json 损坏（fail-closed）：{ctx.error}</p>
       )}
 
-      <div className="gate-strip" style={{ marginBottom: '0.65rem' }}>
+      <div className="gate-strip mb-sm">
         <div><span>原始资料</span><b>{ctx?.raw_sources_count ?? 0}</b></div>
         <div><span>现有事实</span><b>{ctx?.active_facts_count ?? 0}</b></div>
         <div><span>暂时推测</span><b>{ctx?.open_assumptions_count ?? 0}</b></div>
@@ -204,10 +242,10 @@ export function ContextLedgerPanel({
       </div>
 
       {openAlerts.length > 0 && (
-        <div className="warning" style={{ marginBottom: '0.65rem' }}>
+        <div className="warning mb-sm">
           <b>业务口径订正影响回查（{openAlerts.length} 条未清理）</b>
           {openAlerts.map((alert) => (
-            <div key={alert.alert_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', marginTop: '0.35rem' }}>
+            <div key={alert.alert_id} className="row-between mt-xs">
               <span>{alert.summary}（影响 AC：{alert.impacted_ac_ids.join(', ')}）</span>
               <button
                 className="admin-btn"
@@ -229,19 +267,33 @@ export function ContextLedgerPanel({
       )}
 
       {showIntake && (
-        <div className="admin-form" style={{ padding: '0.65rem', border: '1px solid var(--line)', borderRadius: '6px', marginBottom: '0.75rem' }}>
-          <p className="note">
-            严格只读扫描目标本地代码库（自动屏蔽 <code>.env</code> / 密钥 / <code>.git</code> / 越界符号链接），绝不改目标仓、绝不自动锁 ARD。
+        <div className="admin-form box-framed">
+          <p className="note admin-field--full">
+            严格只读扫描白名单工作区（自动屏蔽 <code>.env</code> / 密钥 / <code>.git</code> / 越界符号链接），绝不改目标仓、绝不自动锁 ARD。
+            {!wsConfigured && ' 当前未配置外部 BANDI_ALLOWED_INTAKE_ROOTS，默认仅可选当前项目受管目录及安全相对子目录。'}
           </p>
-          <label className="admin-field">
-            <span>目标本地只读仓库路径 *</span>
-            <input
-              value={repoPath}
-              onChange={(e) => setRepoPath(e.target.value)}
-              placeholder="例如 G:\workagent1\quant-lens"
-            />
+          <label className="admin-field admin-field--full">
+            <span>白名单只读工作区 *</span>
+            <select value={selectedWs} onChange={(e) => setSelectedWs(e.target.value)} aria-label="选择白名单只读工作区">
+              {allowedWorkspaces.map((ws) => (
+                <option key={ws.workspace_id} value={ws.workspace_id}>
+                  {ws.label}
+                </option>
+              ))}
+              <option value="__custom_relative__">自定义当前项目内相对子目录…</option>
+            </select>
           </label>
-          <div className="admin-row__actions">
+          {selectedWs === '__custom_relative__' && (
+            <label className="admin-field admin-field--full">
+              <span>项目内安全相对子目录 *</span>
+              <input
+                value={customSubdir}
+                onChange={(e) => setCustomSubdir(e.target.value)}
+                placeholder="例如 repo 或 docs/specs（仅允许项目内相对路径）"
+              />
+            </label>
+          )}
+          <div className="admin-row__actions admin-field--full">
             <button className="admin-btn" type="button" disabled={busy} onClick={() => onRunIntake(false)}>
               {busy ? '扫描中…' : '仅预览（零落盘）'}
             </button>
@@ -250,14 +302,14 @@ export function ContextLedgerPanel({
             </button>
           </div>
           {intakeRes && (
-            <div style={{ marginTop: '0.5rem' }}>
+            <div className="admin-field--full mt-sm">
               <ul className="packet-list">
                 <li><span>仓库 / 扫描文件</span><b>{intakeRes.repo_name} · {intakeRes.scanned_files_count} 文件</b></li>
                 <li><span>安全屏蔽</span><b>敏感 {intakeRes.skipped_sensitive_count} · 逃逸符号链接 {intakeRes.skipped_symlink_count}</b></li>
                 <li><span>识别候选</span><b>资料 {intakeRes.raw_sources_draft.length} · AC {intakeRes.ard_ac_drafts.length} · 证据 {intakeRes.evidence_drafts.length} · 外部回执 {intakeRes.external_receipt_candidates.length}</b></li>
               </ul>
               {intakeRes.raw_sources_draft.length > 0 && (
-                <div className="admin-table" style={{ marginTop: '0.4rem' }}>
+                <div className="admin-table mt-xs">
                   {intakeRes.raw_sources_draft.slice(0, 5).map((src) => (
                     <div className="admin-row" key={src.ref}>
                       <div className="admin-row__main">
@@ -270,9 +322,8 @@ export function ContextLedgerPanel({
               )}
               {intakeRes.ard_ac_drafts.length > 0 && onApplyAcDrafts && (
                 <button
-                  className="admin-btn"
+                  className="admin-btn mt-xs"
                   type="button"
-                  style={{ marginTop: '0.4rem' }}
                   onClick={() => onApplyAcDrafts(intakeRes.ard_ac_drafts)}
                 >
                   将 {intakeRes.ard_ac_drafts.length} 条候选 AC 载入新建 ARD 草稿
@@ -283,7 +334,7 @@ export function ContextLedgerPanel({
         </div>
       )}
 
-      <div className="admin-row__actions" style={{ marginBottom: '0.6rem', flexWrap: 'wrap' }}>
+      <div className="admin-row__actions mb-sm">
         <button className={`admin-btn ${tab === 'facts' ? 'admin-btn--primary' : ''}`} type="button" onClick={() => setTab('facts')}>
           现有事实 ({activeFacts.length})
         </button>
@@ -319,7 +370,7 @@ export function ContextLedgerPanel({
               })
             }}
           >
-            <div style={{ display: 'grid', gridTemplateColumns: '8rem 1fr', gap: '0.4rem' }}>
+            <div className="form-grid-fact admin-field--full">
               <select value={factCat} onChange={(e) => setFactCat(e.target.value)} aria-label="事实分类">
                 <option value="business_rule">业务规则</option>
                 <option value="terminology">术语口径</option>
@@ -328,13 +379,13 @@ export function ContextLedgerPanel({
               </select>
               <input value={factStmt} onChange={(e) => setFactStmt(e.target.value)} placeholder="登记可核查的现有业务事实 *" required />
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: '0.4rem' }}>
+            <div className="form-grid-3-auto admin-field--full">
               <input value={factSrc} onChange={(e) => setFactSrc(e.target.value)} placeholder="原文依据（如 PRD.md）" />
               <input value={factAcs} onChange={(e) => setFactAcs(e.target.value)} placeholder="关联 AC（如 AC-1, AC-2）" />
               <button className="admin-btn admin-btn--primary" type="submit" disabled={busy}>+ 登记事实</button>
             </div>
           </form>
-          <div className="admin-table" style={{ marginTop: '0.5rem' }}>
+          <div className="admin-table mt-sm">
             {activeFacts.map((f) => (
               <div className="admin-row" key={f.fact_id}>
                 <div className="admin-row__main">
@@ -352,7 +403,7 @@ export function ContextLedgerPanel({
       )}
 
       {tab === 'triage' && (
-        <div style={{ display: 'grid', gap: '0.75rem' }}>
+        <div className="stack-md">
           <form
             className="admin-form"
             onSubmit={(e) => {
@@ -371,7 +422,7 @@ export function ContextLedgerPanel({
               })
             }}
           >
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 6.5rem 7rem', gap: '0.4rem' }}>
+            <div className="form-grid-triage admin-field--full">
               <input value={qText} onChange={(e) => setQText(e.target.value)} placeholder="登记待确认问题（例：该字段指当前态还是历史快照？）*" required />
               <select value={qSev} onChange={(e) => setQSev(e.target.value as 'normal' | 'high')} aria-label="问题级别">
                 <option value="normal">普通</option>
@@ -379,7 +430,7 @@ export function ContextLedgerPanel({
               </select>
               <input value={qOwner} onChange={(e) => setQOwner(e.target.value)} placeholder="责任人" />
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '0.4rem' }}>
+            <div className="form-grid-2-auto admin-field--full">
               <input value={qAcs} onChange={(e) => setQAcs(e.target.value)} placeholder="关联 AC（如 AC-1）" />
               <button className="admin-btn admin-btn--primary" type="submit" disabled={busy}>+ 登记问题</button>
             </div>
@@ -414,7 +465,7 @@ export function ContextLedgerPanel({
               })
             }}
           >
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: '0.4rem' }}>
+            <div className="form-grid-3-auto admin-field--full">
               <input value={asmStmt} onChange={(e) => setAsmStmt(e.target.value)} placeholder="登记暂时推测 *" required />
               <input value={asmPlan} onChange={(e) => setAsmPlan(e.target.value)} placeholder="验证方式" />
               <button className="admin-btn" type="submit" disabled={busy}>+ 登记推测</button>
@@ -464,7 +515,7 @@ export function ContextLedgerPanel({
       )}
 
       {tab === 'interfaces' && (
-        <div style={{ display: 'grid', gap: '0.75rem' }}>
+        <div className="stack-md">
           <form
             className="admin-form"
             onSubmit={(e) => {
@@ -486,7 +537,7 @@ export function ContextLedgerPanel({
               })
             }}
           >
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 6rem 8rem', gap: '0.4rem' }}>
+            <div className="form-grid-ifc admin-field--full">
               <input value={ifcSys} onChange={(e) => setIfcSys(e.target.value)} placeholder="系统名（如 ERP / MCP）*" required />
               <input value={ifcRef} onChange={(e) => setIfcRef(e.target.value)} placeholder="接口/契约路径 *" required />
               <select value={ifcProto} onChange={(e) => setIfcProto(e.target.value)} aria-label="协议">
@@ -501,7 +552,7 @@ export function ContextLedgerPanel({
                 <option value="write_action">write_action</option>
               </select>
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '6rem 1fr auto', gap: '0.4rem' }}>
+            <div className="form-grid-ifc-sub admin-field--full">
               <select value={ifcLevel} onChange={(e) => setIfcLevel(e.target.value as DataLevel)} aria-label="接口密级">
                 <option value="L1">L1</option>
                 <option value="L2">L2</option>
@@ -544,7 +595,7 @@ export function ContextLedgerPanel({
               })
             }}
           >
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: '0.4rem' }}>
+            <div className="form-grid-3-auto admin-field--full">
               <input value={cnfTitle} onChange={(e) => setCnfTitle(e.target.value)} placeholder="确认记录标题 *" required />
               <input value={cnfDecision} onChange={(e) => setCnfDecision(e.target.value)} placeholder="各方确认结论 *" required />
               <button className="admin-btn" type="submit" disabled={busy}>+ 确认记录</button>
@@ -564,7 +615,7 @@ export function ContextLedgerPanel({
       )}
 
       {tab === 'prototypes' && (
-        <div style={{ display: 'grid', gap: '0.75rem' }}>
+        <div className="stack-md">
           <form
             className="admin-form"
             onSubmit={(e) => {
@@ -583,7 +634,7 @@ export function ContextLedgerPanel({
               })
             }}
           >
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr auto', gap: '0.4rem' }}>
+            <div className="form-grid-proto admin-field--full">
               <input value={protoTitle} onChange={(e) => setProtoTitle(e.target.value)} placeholder="原型名称 *" required />
               <input value={protoRef} onChange={(e) => setProtoRef(e.target.value)} placeholder="离线 HTML/快照路径 *" required />
               <input value={protoSha} onChange={(e) => setProtoSha(e.target.value)} placeholder="可选 64 位 SHA-256" />

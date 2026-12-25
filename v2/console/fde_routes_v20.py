@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import urllib.parse
@@ -24,12 +25,31 @@ from v2.fde import repo_intake as fde_repo_intake_mod
 from v2.fde import store as fde_store_mod
 
 from .fde_routes_common import (
+    _actor_context,
     _check_engagement_scope,
     run_logged_write,
 )
 
 ALLOWED_INTAKE_ROOTS_ENV = "BANDI_ALLOWED_INTAKE_ROOTS"
 _SAFE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9._/-]{1,160}$")
+_ALLOWED_TOKEN_RE = re.compile(r"^allowed:([1-9][0-9]*):([0-9a-f]{8})(?:/(.+))?$")
+_RESERVED_ENGAGEMENT_DIRS = frozenset({
+    "ac-runs",
+    "ards",
+    "capability",
+    "discovery",
+    "eval-runs",
+    "events",
+    "evidence",
+    "exports",
+    "external-receipts",
+    "handover",
+    "patrol",
+    "portal",
+    "post-launch-reviews",
+    "shadow-runs",
+    "vendor-governance",
+})
 
 
 def _is_safe_segment(seg: str) -> bool:
@@ -78,17 +98,133 @@ def _allowed_intake_roots() -> list[Path]:
     if not raw:
         return []
     roots: list[Path] = []
+    seen: set[str] = set()
     for chunk in raw.split(os.pathsep):
         item = chunk.strip()
         if not item:
             continue
         try:
             p = Path(item).resolve()
-            if p.is_dir():
+            key = os.path.normcase(str(p))
+            if p.is_dir() and key not in seen:
+                seen.add(key)
                 roots.append(p)
         except OSError:
             continue
     return roots
+
+
+def _workspace_token_for_root(index: int, root: Path) -> str:
+    """生成不含宿主机路径信息的稳定不透明白名单工作区标识。"""
+    digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:8]
+    return f"allowed:{index}:{digest}"
+
+
+def _desensitized_workspace_name(root: Path, index: int) -> str:
+    """仅取末级目录名并脱敏，绝不暴露盘符、用户名或父目录路径。"""
+    raw = str(root.name or "").strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+", "_", raw).strip("._-")
+    if not cleaned or ":" in raw or "\\" in raw or "/" in raw:
+        return f"workspace-{index}"
+    return cleaned[:64]
+
+
+def list_allowed_workspaces(data_dir: Path, *, engagement_id: str = "") -> dict[str, Any]:
+    """返回脱敏后的只读白名单工作区列表（不泄露宿主机绝对路径）。"""
+    roots = _allowed_intake_roots()
+    workspaces: list[dict[str, Any]] = [
+        {
+            "workspace_id": ".",
+            "name": "engagement-root",
+            "label": "当前项目受管目录（.）",
+            "scope": "engagement_relative",
+            "readonly": True,
+        }
+    ]
+    if engagement_id:
+        try:
+            eng_dir = fde_store_mod.engagement_dir(Path(data_dir), engagement_id).resolve()
+            if eng_dir.is_dir():
+                sub_count = 0
+                for child in sorted(eng_dir.iterdir(), key=lambda p: p.name.lower()):
+                    if sub_count >= 20:
+                        break
+                    name = child.name
+                    if (
+                        not name
+                        or name.startswith(".")
+                        or name in _RESERVED_ENGAGEMENT_DIRS
+                        or not _SAFE_SUBDIR_RE.match(name)
+                    ):
+                        continue
+                    try:
+                        if child.is_symlink() or not child.is_dir():
+                            continue
+                        resolved = child.resolve()
+                        if not resolved.is_relative_to(eng_dir):
+                            continue
+                    except OSError:
+                        continue
+                    workspaces.append(
+                        {
+                            "workspace_id": name,
+                            "name": name,
+                            "label": f"项目子目录：{name}",
+                            "scope": "engagement_relative",
+                            "readonly": True,
+                        }
+                    )
+                    sub_count += 1
+        except (OSError, ValueError):
+            pass
+
+    for idx, root in enumerate(roots, start=1):
+        name = _desensitized_workspace_name(root, idx)
+        workspaces.append(
+            {
+                "workspace_id": _workspace_token_for_root(idx, root),
+                "name": name,
+                "label": f"{name}（白名单只读目录 #{idx}）",
+                "scope": "allowed_root",
+                "readonly": True,
+            }
+        )
+
+    return {
+        "env_var": ALLOWED_INTAKE_ROOTS_ENV,
+        "configured": len(roots) > 0,
+        "allowed_roots_count": len(roots),
+        "allow_engagement_relative": True,
+        "workspaces": workspaces,
+    }
+
+
+def _resolve_allowed_token(text: str, allow_roots: list[Path], err_cls: type[Exception]) -> Path:
+    """解析 `allowed:<idx>:<hash8>[/<safe_rel>]` 不透明标识并强校验边界。"""
+    m = _ALLOWED_TOKEN_RE.match(text.replace("\\", "/"))
+    if not m:
+        raise err_cls("unsafe_workspace", "白名单工作区标识非法或未授权")
+    idx = int(m.group(1))
+    digest = m.group(2)
+    rel = (m.group(3) or "").strip()
+    if idx < 1 or idx > len(allow_roots):
+        raise err_cls("unsafe_workspace", "白名单工作区标识无效或未配置 BANDI_ALLOWED_INTAKE_ROOTS")
+    root = allow_roots[idx - 1]
+    expected = _workspace_token_for_root(idx, root)
+    if expected != f"allowed:{idx}:{digest}":
+        raise err_cls("unsafe_workspace", "白名单工作区指纹不匹配，请刷新可用工作区列表")
+    if not rel:
+        if not root.is_dir():
+            raise err_cls("not_found", "目标白名单目录不存在")
+        return root
+    if ":" in rel or "\\" in rel or rel.startswith("/") or ".." in rel.split("/") or not _SAFE_SUBDIR_RE.match(rel):
+        raise err_cls("unsafe_workspace", "白名单工作区子路径非法")
+    target = (root / rel).resolve()
+    if not (target == root or target.is_relative_to(root)):
+        raise err_cls("unsafe_workspace", "白名单工作区子路径越界")
+    if not target.is_dir():
+        raise err_cls("not_found", f"白名单工作区子目录不存在：{rel}")
+    return target
 
 
 def _resolve_http_jailed_dir(
@@ -107,9 +243,13 @@ def _resolve_http_jailed_dir(
         raise err_cls("invalid", "目录路径不能为空")
 
     eng_dir = fde_store_mod.engagement_dir(Path(data_dir), eid).resolve()
+    allow_roots = _allowed_intake_roots()
+
+    # 0) 优先解析脱敏不透明白名单标识 `allowed:<idx>:<hash8>[/<safe_rel>]`
+    if text.startswith("allowed:"):
+        return _resolve_allowed_token(text, allow_roots, err_cls)
 
     # 1) 若命中服务端显式白名单根（BANDI_ALLOWED_INTAKE_ROOTS），仅允许白名单根及其内部目录
-    allow_roots = _allowed_intake_roots()
     if allow_roots:
         try:
             cand = Path(text).resolve()
@@ -150,7 +290,20 @@ def handle_v20_get(
     parts: list[str],
     query: Mapping[str, list[str]] | None = None,
 ) -> bool:
-    """分派 v2.0 只读 GET 路由（`context-ledger`、`ac-runs`、`ac-runs/context-preview`）。"""
+    """分派 v2.0 只读 GET 路由（`allowed-workspaces`、`context-ledger`、`ac-runs`、`ac-runs/context-preview`）。"""
+    if parts == ["fde", "allowed-workspaces"]:
+        _actor_context(handler)
+        eid = (((query or {}).get("engagement_id") or [""])[0] or "").strip()
+        if eid:
+            if not _is_safe_segment(eid):
+                handler._send_coded_error(400, "invalid", "engagement_id 非法")
+                return True
+            if not _check_engagement_scope(handler, eid):
+                return True
+        payload = list_allowed_workspaces(Path(handler.app.data_dir), engagement_id=eid)
+        handler._send_json(200, payload)
+        return True
+
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "context-ledger":
         eid = urllib.parse.unquote(parts[2])
         if not _is_safe_segment(eid):

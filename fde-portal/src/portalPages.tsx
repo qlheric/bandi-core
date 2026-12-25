@@ -1,5 +1,5 @@
-import { useRef, useState } from 'react'
-import type { FormEvent, ReactNode } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
+import type { DragEvent, FormEvent, ReactNode } from 'react'
 import * as api from './api'
 import {
   approvalRoleLabel,
@@ -23,6 +23,186 @@ import type {
 } from './types'
 
 export type PortalAct = (fn: () => Promise<unknown>, okText: string) => Promise<boolean>
+
+export function PortalRail({
+  pages,
+  page,
+  eng,
+  session,
+  isApprover,
+  logoutBusy,
+  logoutError,
+  roleText,
+  approvalRoleText,
+  onLogout,
+}: {
+  pages: Array<{ key: string; titleZh: string; label: string; code: string }>
+  page: string
+  eng: EngagementView['engagement'] | undefined
+  session: SessionView
+  isApprover: boolean
+  logoutBusy: boolean
+  logoutError: string
+  roleText: string
+  approvalRoleText: string
+  onLogout: () => void
+}) {
+  return (
+    <aside className="rail">
+      <div className="brand-mark">BANDI // 客户验收门户</div>
+      <div className="rail-id">
+        <div className="rail-customer">{eng?.customer || '—'}</div>
+        <div className="rail-title">{eng?.title || '项目加载中'}</div>
+        <div className="rail-badges">
+          <span className="badge badge-level" title="数据等级">
+            DATA {eng?.data_level || '—'}
+          </span>
+          <span className={`badge ${isApprover ? 'badge-approver' : 'badge-reviewer'}`}>{roleText}</span>
+          {approvalRoleText && <span className="badge badge-step">{approvalRoleText}</span>}
+        </div>
+      </div>
+      <nav className="rail-nav" aria-label="客户验收导航">
+        {pages.map((p) => (
+          <a key={p.key} href={`#${p.key}`} className={page === p.key ? 'is-active' : ''}>
+            <span className="nav-code">{p.code}</span>
+            <span className="nav-text">
+              <strong>{p.titleZh}</strong>
+              <small>{p.label}</small>
+            </span>
+          </a>
+        ))}
+      </nav>
+      <div className="rail-user">
+        <div className="mono dim">当前签署人</div>
+        <div className="rail-user-name">{session.name || session.email}</div>
+        <div className="mono dim small">{session.email}</div>
+        <button type="button" className="btn btn-ghost" disabled={logoutBusy} onClick={onLogout}>
+          {logoutBusy ? '退出中…' : '安全退出'}
+        </button>
+        {logoutError && (
+          <div className="warn small" role="alert">
+            退出失败：{logoutError}
+          </div>
+        )}
+      </div>
+    </aside>
+  )
+}
+
+/** 原生 <dialog> 客户签认二次确认弹窗（明示不可撤销归档与补偿路径，零 storage/外链）。 */
+export function PortalConfirmDialog({
+  open,
+  kicker,
+  title,
+  description,
+  detailNote,
+  confirmLabel,
+  tone = 'ok',
+  busy = false,
+  onConfirm,
+  onCancel,
+}: {
+  open: boolean
+  kicker?: string
+  title: string
+  description: string
+  detailNote?: string
+  confirmLabel: string
+  tone?: 'ok' | 'bad'
+  busy?: boolean
+  onConfirm: () => void
+  onCancel: () => void
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const cancelBtnRef = useRef<HTMLButtonElement>(null)
+  const titleId = useId()
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    if (open) {
+      if (!dialog.open) dialog.showModal()
+      if (tone === 'bad') cancelBtnRef.current?.focus()
+    } else if (dialog.open) {
+      dialog.close()
+    }
+  }, [open, tone])
+
+  const handleClose = () => {
+    const dialog = dialogRef.current
+    if (dialog) dialog.returnValue = ''
+    if (open) onCancel()
+  }
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className={`portal-dialog ${tone === 'bad' ? 'portal-dialog-danger' : ''}`}
+      aria-labelledby={titleId}
+      onClose={handleClose}
+    >
+      <div className="portal-dialog-head">
+        <div>
+          <div className="brand-mark">{kicker || 'BANDI // ACCEPTANCE CONFIRMATION'}</div>
+          <h1 id={titleId} className="portal-dialog-title">
+            {title}
+          </h1>
+        </div>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          disabled={busy}
+          onClick={() => dialogRef.current?.close()}
+        >
+          关闭
+        </button>
+      </div>
+      <p className="portal-dialog-desc">{description}</p>
+      {detailNote && <p className="portal-dialog-note mono small">{detailNote}</p>}
+      <div className="portal-dialog-actions">
+        <button
+          ref={cancelBtnRef}
+          type="button"
+          className="btn btn-ghost"
+          disabled={busy}
+          onClick={() => dialogRef.current?.close()}
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          className={`btn ${tone === 'bad' ? 'btn-bad' : 'btn-ok'}`}
+          disabled={busy}
+          onClick={onConfirm}
+        >
+          {busy ? '提交中…' : confirmLabel}
+        </button>
+      </div>
+    </dialog>
+  )
+}
+
+/** 邮箱 OTP 剩余有效期只读倒计时显示组件（仅作前端视觉提示，不自动重发/提交）。 */
+export function OtpCountdown({ expiresAt }: { expiresAt: number | null }) {
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!expiresAt) return
+    setNow(Date.now())
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [expiresAt])
+
+  if (!expiresAt) return null
+  const remainSec = Math.max(0, Math.ceil((expiresAt - now) / 1000))
+  const mm = String(Math.floor(remainSec / 60)).padStart(2, '0')
+  const ss = String(remainSec % 60).padStart(2, '0')
+  return (
+    <div className={`mono small ${remainSec === 0 ? 'warn' : 'dim'}`} role="timer" aria-live="off">
+      {remainSec > 0 ? `验证码剩余有效时间 ${mm}:${ss}` : '当前验证码已超时，请点击“重新发送邮箱验证码”'}
+    </div>
+  )
+}
 
 export function PortalTopbar({
   engagementId,
@@ -529,8 +709,10 @@ export function UploadZone({
   reload: () => Promise<void>
 }) {
   const [busy, setBusy] = useState(false)
+  const [dragging, setDragging] = useState(false)
   const [last, setLast] = useState<PortalUpload | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const dragDepthRef = useRef(0)
 
   const onPick = async (file: File | undefined) => {
     if (!file) return
@@ -549,9 +731,49 @@ export function UploadZone({
     }
   }
 
+  const onDragEnter = (ev: DragEvent<HTMLLabelElement>) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+    if (busy) return
+    dragDepthRef.current += 1
+    setDragging(true)
+  }
+
+  const onDragOver = (ev: DragEvent<HTMLLabelElement>) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+    if (!busy && ev.dataTransfer) {
+      ev.dataTransfer.dropEffect = 'copy'
+      if (!dragging) setDragging(true)
+    }
+  }
+
+  const onDragLeave = (ev: DragEvent<HTMLLabelElement>) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) setDragging(false)
+  }
+
+  const onDrop = (ev: DragEvent<HTMLLabelElement>) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+    dragDepthRef.current = 0
+    setDragging(false)
+    if (busy) return
+    const file = ev.dataTransfer?.files?.[0]
+    if (file) void onPick(file)
+  }
+
   return (
     <Panel title="文件上传" code="UPL" aside={<span className="mono small dim">≤25MB · {api.ALLOWED_EXTENSIONS.join(' ')}</span>}>
-      <label className={`dropzone ${busy ? 'is-busy' : ''}`}>
+      <label
+        className={`dropzone ${busy ? 'is-busy' : ''} ${dragging ? 'is-dragging' : ''}`}
+        onDragEnter={onDragEnter}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
+      >
         <input
           ref={inputRef}
           type="file"
@@ -559,7 +781,13 @@ export function UploadZone({
           disabled={busy}
           onChange={(e) => void onPick(e.target.files?.[0])}
         />
-        <span className="mono">{busy ? 'UPLOADING · SCANNING…' : '选择文件上传（上传后进入隔离区扫描）'}</span>
+        <span className="mono">
+          {busy
+            ? 'UPLOADING · SCANNING…'
+            : dragging
+              ? '松开鼠标立即上传并进入隔离区安全扫描'
+              : '拖拽文件至此或点击选择文件上传（上传后进入隔离区扫描）'}
+        </span>
       </label>
       {last && (
         <div className={`upload-result is-${last.status}`}>

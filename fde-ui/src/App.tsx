@@ -9,13 +9,13 @@ import {
   setConsoleToken,
 } from './api'
 import type { TokenPromptReason } from './api'
+import { ClockBadge } from './components/ClockBadge'
 import { CommandPalette } from './components/CommandPalette'
 import { NextActionBar } from './components/NextActionBar'
 import { TokenAuthModal } from './components/TokenAuthModal'
 import {
   DataBadge,
   EmptyState,
-  formatTime,
   internalLabel,
   internalShort,
   StageTrack,
@@ -54,9 +54,9 @@ function App() {
   const [detail, setDetail] = useState<EngagementDetail | null>(null)
   const [view, setViewState] = useState<View>(() => readRoute().view)
   const [selected, setSelected] = useState(() => readRoute().id)
-  const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(true)
+  const [initialLoaded, setInitialLoaded] = useState(false)
   const [error, setError] = useState('')
-  const [clock, setClock] = useState(() => new Date())
   const [reloadSeq, setReloadSeq] = useState(0)
   const [theme, setTheme] = useState<'metallic' | 'dark'>('metallic')
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -65,7 +65,9 @@ function App() {
   const [authRequired, setAuthRequired] = useState(false)
   const [hasToken, setHasToken] = useState(() => hasStoredConsoleToken())
   const [dispatchAcId, setDispatchAcId] = useState('')
-  const loadedIdRef = useRef('')
+  const itemsLoadedRef = useRef(false)
+  const detailRef = useRef<EngagementDetail | null>(null)
+  const lastReloadSeqRef = useRef(0)
   const tokenResolverRef = useRef<((value: string | null) => void) | null>(null)
   const lastPromptSubmittedRef = useRef(false)
 
@@ -99,11 +101,6 @@ function App() {
   }, [])
 
   useEffect(() => {
-    const timer = window.setInterval(() => setClock(new Date()), 1000)
-    return () => window.clearInterval(timer)
-  }, [])
-
-  useEffect(() => {
     if (theme === 'dark') {
       document.documentElement.setAttribute('data-theme', 'dark')
     } else {
@@ -134,26 +131,48 @@ function App() {
 
   useEffect(() => {
     let alive = true
-    if (loadedIdRef.current !== selected) setLoading(true)
+    const forceReload = reloadSeq !== lastReloadSeqRef.current
+    lastReloadSeqRef.current = reloadSeq
+    const needList = forceReload || !itemsLoadedRef.current || view === 'list'
+    const needDetail =
+      view !== 'list' &&
+      Boolean(selected) &&
+      (forceReload || detailRef.current?.engagement.engagement_id !== selected)
+
+    if (!needList && !needDetail) {
+      return
+    }
+
+    // Stale-While-Revalidate：切项目或回列表保留旧画面，仅点亮顶栏细进度条，消除整屏闪白与双请求
+    setRefreshing(true)
     setError('')
-    Promise.all([listEngagements(), selected ? getEngagement(selected) : Promise.resolve(null)])
+    Promise.all([
+      needList ? listEngagements() : Promise.resolve(null),
+      needDetail ? getEngagement(selected) : Promise.resolve(null),
+    ])
       .then(([nextItems, nextDetail]) => {
         if (!alive) return
         lastPromptSubmittedRef.current = false
         setAuthRequired(false)
         setAuthNotice('')
         setHasToken(hasStoredConsoleToken())
-        setItems(nextItems)
-        setDetail(nextDetail)
-        loadedIdRef.current = selected
-        if (!selected && nextItems.length) {
-          const first = nextItems[0].engagement_id
-          setSelected(first)
+        if (nextItems !== null) {
+          itemsLoadedRef.current = true
+          setItems(nextItems)
         }
+        if (needDetail) {
+          detailRef.current = nextDetail
+          setDetail(nextDetail)
+        }
+        setInitialLoaded(true)
       })
       .catch((cause: unknown) => {
         if (!alive) return
-        loadedIdRef.current = selected
+        if (needDetail && detailRef.current?.engagement.engagement_id !== selected) {
+          detailRef.current = null
+          setDetail(null)
+        }
+        setInitialLoaded(true)
         if (isAuthError(cause)) {
           setAuthRequired(true)
           setError('')
@@ -166,12 +185,14 @@ function App() {
         setError(cause instanceof Error ? cause.message : '读取失败')
       })
       .finally(() => {
-        if (alive) setLoading(false)
+        if (alive) setRefreshing(false)
       })
     return () => {
       alive = false
     }
-  }, [selected, reloadSeq, openAuthModal])
+  }, [selected, view, reloadSeq, openAuthModal])
+
+  const railTargetId = selected || items[0]?.engagement_id || ''
 
   const selectedSummary = useMemo(
     () => items.find((item) => item.engagement_id === selected) ?? null,
@@ -247,8 +268,8 @@ function App() {
           </button>
           <button
             className={`rail__item ${view === 'overview' ? 'is-active' : ''}`}
-            disabled={!selected}
-            onClick={() => selected && go(selected, 'overview')}
+            disabled={!railTargetId}
+            onClick={() => railTargetId && go(railTargetId, 'overview')}
             type="button"
           >
             <span>02</span>
@@ -256,8 +277,8 @@ function App() {
           </button>
           <button
             className={`rail__item ${view === 'ard' ? 'is-active' : ''}`}
-            disabled={!selected}
-            onClick={() => selected && go(selected, 'ard')}
+            disabled={!railTargetId}
+            onClick={() => railTargetId && go(railTargetId, 'ard')}
             type="button"
           >
             <span>03</span>
@@ -265,8 +286,8 @@ function App() {
           </button>
           <button
             className={`rail__item ${view === 'evidence' ? 'is-active' : ''}`}
-            disabled={!selected}
-            onClick={() => selected && go(selected, 'evidence')}
+            disabled={!railTargetId}
+            onClick={() => railTargetId && go(railTargetId, 'evidence')}
             type="button"
           >
             <span>04</span>
@@ -274,8 +295,8 @@ function App() {
           </button>
           <button
             className={`rail__item ${view === 'admin' ? 'is-active' : ''}`}
-            disabled={!selected}
-            onClick={() => selected && go(selected, 'admin')}
+            disabled={!railTargetId}
+            onClick={() => railTargetId && go(railTargetId, 'admin')}
             type="button"
           >
             <span>05</span>
@@ -321,12 +342,13 @@ function App() {
             >
               {authRequired ? '输入操作令牌' : hasToken ? '切换令牌' : '操作令牌'}
             </button>
-            <span className="topbar__clock">{formatTime(clock)} CST</span>
+            <ClockBadge />
             <span className={`topbar__status ${error ? 'is-fault' : authRequired ? 'is-auth' : ''}`}>
               <i />
               {error ? 'LINK FAULT' : authRequired ? 'AUTH REQUIRED' : 'SYSTEM NOMINAL'}
             </span>
           </div>
+          {refreshing && <span className="topbar-progress" aria-label="同步数据中" role="progressbar" />}
         </header>
 
         <main className="main">
@@ -353,18 +375,11 @@ function App() {
             </div>
           )}
 
-          {loading && (
-            <div className="loading">
-              <span className="loading__bar" />
-              <span>READING EVIDENCE BUS…</span>
-            </div>
-          )}
-
-          {!loading && view === 'list' && (
+          {view === 'list' && (
             <ListView
               items={items}
               selected={selected}
-              authReady={!authRequired && !loading}
+              authReady={!authRequired && initialLoaded}
               onOpen={(id) => go(id, 'overview')}
               onCreated={(id) => {
                 reload()
@@ -373,11 +388,11 @@ function App() {
             />
           )}
 
-          {!loading && view !== 'list' && !current && (
+          {view !== 'list' && !current && !refreshing && initialLoaded && (
             <EmptyState title="未选择项目" body="从项目列表进入一个 Engagement，或先创建草稿。" />
           )}
 
-          {!loading && view !== 'list' && current && (
+          {view !== 'list' && current && (
             <>
               <section className="eng-head">
                 <div>
@@ -421,6 +436,7 @@ function App() {
 
               {view === 'overview' && (
                 <OverviewView
+                  key={current.engagement_id}
                   detail={detail}
                   summary={selectedSummary}
                   coverage={coverage}
@@ -432,6 +448,7 @@ function App() {
               )}
               {view === 'ard' && (
                 <ArdView
+                  key={current.engagement_id}
                   detail={detail}
                   onChanged={reload}
                   onDispatchAc={(acId) => {
@@ -441,7 +458,12 @@ function App() {
                 />
               )}
               {view === 'evidence' && (
-                <EvidenceView detail={detail} initialAcId={dispatchAcId} onChanged={reload} />
+                <EvidenceView
+                  key={current.engagement_id}
+                  detail={detail}
+                  initialAcId={dispatchAcId}
+                  onChanged={reload}
+                />
               )}
               {view === 'admin' && (
                 <AdminView

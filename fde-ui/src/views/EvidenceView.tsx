@@ -178,7 +178,6 @@ export function EvidenceView({
     setEvErr('')
     setEvMsg('')
     invalidateEvidence(detail.engagement.engagement_id, evidenceId, {
-      invalidated_by: 'fde@local',
       reason: reason.trim() || 'invalidated',
     })
       .then(() => {
@@ -214,7 +213,7 @@ export function EvidenceView({
   return (
     <div className="evidence-grid">
       <ActionConfirmModal {...modalProps} />
-      <div style={{ gridColumn: '1 / -1' }}>
+      <div className="panel-span-full">
         <AcWorkerPanel detail={detail} initialAcId={initialAcId} onChanged={onChanged} />
       </div>
       <Panel
@@ -241,7 +240,7 @@ export function EvidenceView({
         {evErr && <p className="admin-error">操作失败：{evErr}</p>}
         {evMsg && <p className="admin-ok">{evMsg}</p>}
         {showAddEv && (
-          <form className="admin-form" onSubmit={onAddEvidence} style={{ marginBottom: '1rem' }}>
+          <form className="admin-form mb-lg" onSubmit={onAddEvidence}>
             <p className="note">新登记证据默认 visibility=internal，不会自动进入客户 Portal；需在管理台显式切为 client 并发布。</p>
             <label className="admin-field">
               <span>证据 ID *</span>
@@ -338,13 +337,13 @@ export function EvidenceView({
           {pktErr && <p className="admin-error">保存上线包失败：{pktErr}</p>}
           {pktMsg && <p className="admin-ok">{pktMsg}</p>}
           {showPacketForm && (
-            <form className="admin-form" onSubmit={onSavePacket} style={{ marginBottom: '0.75rem' }}>
+            <form className="admin-form mb-md" onSubmit={onSavePacket}>
               <p className="note">FDE 仅可设置 draft / ready；客户最终签认权威仍在 Portal 双签。</p>
               <div className="admin-field">
                 <span>选择纳入的有效证据</span>
                 {validEvidence.length ? (
                   validEvidence.map((e) => (
-                    <label key={e.evidence_id} style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                    <label key={e.evidence_id} className="inline-check">
                       <input
                         type="checkbox"
                         checked={selectedEvIds.includes(e.evidence_id)}
@@ -447,12 +446,12 @@ export function EvidenceView({
               {(detail.eval_summary.latest_run.failed_cases ?? 0) === 0 &&
                 (detail.eval_summary.latest_run.unknown_cases ?? 0) === 0 &&
                 !detail.eval_summary.regression_detected && (
-                  <div style={{ display: 'flex', gap: '0.4rem', marginTop: '0.5rem', flexWrap: 'wrap' }}>
+                  <div className="row-inline mt-sm">
                     <input
                       value={evalEvAcText}
                       onChange={(e) => setEvalEvAcText(e.target.value)}
                       placeholder="AC ID（如 AC-1）"
-                      style={{ flex: '1 1 120px' }}
+                      className="input-flex"
                     />
                     <button
                       className="admin-btn"
@@ -466,7 +465,7 @@ export function EvidenceView({
                 )}
               {detail.eval_summary.latest_run.failure_clusters &&
                 detail.eval_summary.latest_run.failure_clusters.length > 0 && (
-                  <div className="admin-table" style={{ marginTop: '0.5rem' }}>
+                  <div className="admin-table mt-sm">
                     {detail.eval_summary.latest_run.failure_clusters.map((fc, idx) => (
                       <div className="admin-row" key={`${fc.reason_type}-${fc.target}-${idx}`}>
                         <div className="admin-row__main">
@@ -511,7 +510,7 @@ export function EvidenceView({
                 )}
               </ul>
               {detail.patrol_summary.latest_run && detail.patrol_summary.latest_run.drift_reasons.length > 0 && (
-                <div className="warning" style={{ marginTop: '0.5rem' }}>
+                <div className="warning mt-sm">
                   巡检检出漂移/异常：{detail.patrol_summary.latest_run.drift_reasons.join('；')}
                 </div>
               )}

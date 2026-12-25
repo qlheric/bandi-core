@@ -437,6 +437,28 @@ async function clickEvidenceButton(conn, evidenceId, label) {
   })()`);
 }
 
+async function acceptNativeConfirmModal(conn, label, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await evaluate(conn, `(() => {
+      const dlg = [...document.querySelectorAll("dialog.auth-dialog[open]")].pop();
+      if (!dlg) return null;
+      const title = String(dlg.querySelector(".auth-dialog__title")?.textContent || "").trim();
+      const desc = String(dlg.querySelector(".auth-dialog__desc")?.textContent || "").trim();
+      const btn = dlg.querySelector('form button[type="submit"]');
+      if (!btn || btn.disabled) return null;
+      btn.click();
+      return { title, desc };
+    })()`);
+    if (res) {
+      conn.dialogs.push({ type: "dialog", accept: true, message: redact(`${res.title} ${res.desc}`).slice(0, 160) });
+      return res;
+    }
+    await sleep(80);
+  }
+  throw new Error(`等待原生 <dialog> 确认弹窗超时：${label}`);
+}
+
 async function clickInviteRowButton(conn, email, label) {
   return await evaluate(conn, `(() => {
     const panels = [...document.querySelectorAll("section.panel")];
@@ -540,10 +562,11 @@ async function main() {
   summary.checks.evidence_rows_initial = true;
   summary.checks.evidence_hint_present = true;
 
-  // ---------- 2) 证据可见性：internal → client（只改候选，不自动发布）
+  // ---------- 2) 证据可见性：internal → client（只改候选，不自动发布；Phase 0 需原生 <dialog> 二次确认）
   step("切换 ev-int 可见性为 client（不自动发布）");
   const candidateBefore = kv.candidate_sha;
   assertTrue(await clickEvidenceButton(conn, "ev-int", "设为 client") === "clicked", "点击 ev-int「设为 client」失败");
+  await acceptNativeConfirmModal(conn, "ev-int 设为 client 确认");
   s = await waitState(conn, "ev-int 可见性改为 client", ADMIN_STATE, (x) => {
     const k = readyKv(x);
     const r = evRow(x, "ev-int");
@@ -556,10 +579,11 @@ async function main() {
   assertTrue(s.release.publishDisabled === false, "切换后发布按钮应仍可用");
   summary.checks.evidence_toggle_updates_candidate_only = true;
 
-  // ---------- 3) 显式发布（confirm 接受）
-  step("点击「发布到客户 Portal」并接受 confirm");
+  // ---------- 3) 显式发布（原生 <dialog> 二次确认）
+  step("点击「发布到客户 Portal」并接受原生确认弹窗");
   conn.acceptConfirm = true;
   assertTrue(await clickInPanel(conn, "RELEASE", "发布到客户 Portal") === "clicked", "点击发布按钮失败");
+  await acceptNativeConfirmModal(conn, "第一次发布确认");
   s = await waitState(conn, "第一次发布成功", ADMIN_STATE, (x) => {
     const k = readyKv(x);
     return textOf(x.release.ok).includes("已发布：sha=") && k.published_sha && k.published_sha !== "（尚未发布）"
@@ -588,6 +612,7 @@ async function main() {
   // ---------- 5) 再次显式发布
   step("再次显式发布，断言已发布 sha 变化");
   assertTrue(await clickInPanel(conn, "RELEASE", "发布到客户 Portal") === "clicked", "点击第二次发布按钮失败");
+  await acceptNativeConfirmModal(conn, "第二次发布确认");
   s = await waitState(conn, "第二次发布成功", ADMIN_STATE, (x) => {
     const k = readyKv(x);
     return k.published_sha && k.published_sha !== firstPublished && k.changed.includes("否");
@@ -680,9 +705,10 @@ async function main() {
   summary.checks.invite_link_gone_after_reload = true;
 
   // ---------- 8) 撤销邀请
-  step("点击「撤销」并接受 confirm");
+  step("点击「撤销」并接受原生确认弹窗");
   conn.acceptConfirm = true;
   assertTrue(await clickInviteRowButton(conn, cfg.email, "撤销") === "clicked", "点击「撤销」失败");
+  await acceptNativeConfirmModal(conn, "撤销邀请确认");
   s = await waitState(conn, "邀请撤销成功", ADMIN_STATE, (x) => {
     const r = x.invites.rows.find((row) => row.email === cfg.email);
     return r && r.state.includes("已撤销") && r.revokeDisabled === true;

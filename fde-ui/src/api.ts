@@ -1,6 +1,7 @@
 import type {
   AcWorkerRun,
   ActivateEngagementInput,
+  AllowedWorkspacesResponse,
   Ard,
   AssessChangeRequestInput,
   ChangeRequest,
@@ -853,6 +854,17 @@ export async function getTemplate(
 }
 
 // ---------------------------------------------------------------- v2.0.0：上下文四层台账、只读仓库摄取与 AC AI 执行闭环
+
+export async function listAllowedWorkspaces(
+  engagementId?: string,
+): Promise<AllowedWorkspacesResponse> {
+  const params = new URLSearchParams()
+  if (engagementId && engagementId.trim()) {
+    params.set('engagement_id', engagementId.trim())
+  }
+  const qs = params.toString()
+  return getJson<AllowedWorkspacesResponse>(`/api/fde/allowed-workspaces${qs ? `?${qs}` : ''}`)
+}
 
 export async function getContextLedger(id: string): Promise<{ context_ledger: ContextLedgerSummary }> {
   return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger`)

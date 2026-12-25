@@ -2,12 +2,13 @@ import { useEffect, useState } from 'react'
 import {
   dispatchAcRun,
   getAcContextPreview,
+  listAllowedWorkspaces,
   promoteAcRunToEvidence,
   reviewAcRun,
 } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from './ActionConfirmModal'
 import { errorText, Panel } from './shared'
-import type { EngagementDetail } from '../types'
+import type { AllowedWorkspaceOption, EngagementDetail } from '../types'
 
 export function AcWorkerPanel({
   detail,
@@ -25,7 +26,9 @@ export function AcWorkerPanel({
   const [mode, setMode] = useState<'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'>(
     'deterministic_workspace_check',
   )
+  const [allowedWorkspaces, setAllowedWorkspaces] = useState<AllowedWorkspaceOption[]>([])
   const [workspace, setWorkspace] = useState('')
+  const [customSubdir, setCustomSubdir] = useState('')
   const [instruction, setInstruction] = useState('')
   const [receiptJson, setReceiptJson] = useState('')
   const [previewSha, setPreviewSha] = useState('')
@@ -34,6 +37,30 @@ export function AcWorkerPanel({
   const [err, setErr] = useState('')
   const [msg, setMsg] = useState('')
   const { promptAction, modalProps } = useConfirmDialog()
+
+  useEffect(() => {
+    let alive = true
+    listAllowedWorkspaces(eid)
+      .then((res) => {
+        if (!alive) return
+        setAllowedWorkspaces(res.workspaces ?? [])
+      })
+      .catch(() => {
+        if (!alive) return
+        setAllowedWorkspaces([
+          {
+            workspace_id: '.',
+            name: 'engagement-root',
+            label: '当前项目受管目录（.）',
+            scope: 'engagement_relative',
+            readonly: true,
+          },
+        ])
+      })
+    return () => {
+      alive = false
+    }
+  }, [eid])
 
   useEffect(() => {
     if (initialAcId && acOptions.some((a) => a.ac_id === initialAcId)) {
@@ -93,10 +120,12 @@ export function AcWorkerPanel({
           throw new Error(`外部回执 JSON 解析失败：${parseErr instanceof Error ? parseErr.message : String(parseErr)}`)
         }
       }
+      const resolvedWorkspace =
+        workspace === '__custom_relative__' ? customSubdir.trim() : workspace.trim()
       const res = await dispatchAcRun(eid, {
         ac_id: acId,
         mode,
-        workspace: workspace.trim() || undefined,
+        workspace: resolvedWorkspace || undefined,
         instruction: instruction.trim() || undefined,
         external_receipt: extReceipt,
       })
@@ -149,7 +178,7 @@ export function AcWorkerPanel({
         <p className="admin-error">ac-runs 账本完整性异常（fail-closed）：{summary.error}</p>
       )}
 
-      <div className="gate-strip" style={{ marginBottom: '0.65rem' }}>
+      <div className="gate-strip mb-sm">
         <div><span>总派单</span><b>{summary?.total_count ?? 0}</b></div>
         <div><span>待独立复核</span><b>{summary?.pending_review_count ?? 0}</b></div>
         <div><span>复核通过</span><b>{summary?.approved_count ?? 0}</b></div>
@@ -157,8 +186,8 @@ export function AcWorkerPanel({
       </div>
 
       {acOptions.length > 0 ? (
-        <form className="admin-form" onSubmit={onDispatch} style={{ marginBottom: '0.75rem' }}>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.4rem' }}>
+        <form className="admin-form mb-md" onSubmit={onDispatch}>
+          <div className="form-grid-2 admin-field--full">
             <label className="admin-field">
               <span>目标 AC *</span>
               <select value={acId} onChange={(e) => setAcId(e.target.value)} required>
@@ -186,23 +215,42 @@ export function AcWorkerPanel({
             </label>
           </div>
           {mode !== 'external_cli_receipt' ? (
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.4rem' }}>
+            <div className="form-grid-2 admin-field--full">
               <label className="admin-field">
-                <span>只读目标工作区（可选；local_readonly_loop 必填）</span>
-                <input
+                <span>白名单只读工作区（{mode === 'local_readonly_loop' ? '必填' : '可选'}）</span>
+                <select
                   value={workspace}
                   onChange={(e) => setWorkspace(e.target.value)}
-                  placeholder="例如 G:\workagent1\quant-lens"
                   required={mode === 'local_readonly_loop'}
-                />
+                  aria-label="选择 AC 执行只读工作区"
+                >
+                  <option value="">{mode === 'local_readonly_loop' ? '请选择白名单只读工作区…' : '（不挂载外部目录，仅按台账核查）'}</option>
+                  {allowedWorkspaces.map((ws) => (
+                    <option key={ws.workspace_id} value={ws.workspace_id}>
+                      {ws.label}
+                    </option>
+                  ))}
+                  <option value="__custom_relative__">自定义当前项目内相对子目录…</option>
+                </select>
               </label>
               <label className="admin-field">
                 <span>补充任务指令（可选）</span>
                 <input value={instruction} onChange={(e) => setInstruction(e.target.value)} placeholder="例如 核对回测无前视泄漏证据" />
               </label>
+              {workspace === '__custom_relative__' && (
+                <label className="admin-field admin-field--full">
+                  <span>项目内安全相对子目录 *</span>
+                  <input
+                    value={customSubdir}
+                    onChange={(e) => setCustomSubdir(e.target.value)}
+                    placeholder="例如 repo 或 src（仅允许项目内相对路径）"
+                    required
+                  />
+                </label>
+              )}
             </div>
           ) : (
-            <label className="admin-field">
+            <label className="admin-field admin-field--full">
               <span>L1 外部跨家族 CLI 回执 JSON（含 summary / artifact_ref / artifact_sha256）*</span>
               <textarea
                 rows={3}
@@ -213,7 +261,7 @@ export function AcWorkerPanel({
               />
             </label>
           )}
-          <div className="admin-row__actions">
+          <div className="admin-row__actions admin-field--full">
             <button className="admin-btn" type="button" disabled={busy} onClick={onPreviewContext}>
               预览四层上下文包
             </button>
@@ -222,11 +270,11 @@ export function AcWorkerPanel({
             </button>
           </div>
           {previewPrompt && (
-            <details open style={{ marginTop: '0.4rem' }}>
-              <summary style={{ cursor: 'pointer', fontSize: '0.8rem' }}>
+            <details open className="admin-field--full mt-xs">
+              <summary className="summary-toggle">
                 上下文约束包预览（context_sha256=<code>{previewSha.slice(0, 16)}…</code>）
               </summary>
-              <pre style={{ maxHeight: '180px', overflow: 'auto', fontSize: '0.75rem', padding: '0.5rem', background: 'var(--bg-subtle)' }}>
+              <pre className="code-preview">
                 {previewPrompt}
               </pre>
             </details>
@@ -238,7 +286,7 @@ export function AcWorkerPanel({
 
       <div className="admin-table">
         {(summary?.runs ?? []).map((run) => (
-          <div className="admin-row" key={run.run_id} style={{ alignItems: 'flex-start' }}>
+          <div className="admin-row row-top" key={run.run_id}>
             <div className="admin-row__main">
               <b>
                 {run.ac_id} · {run.run_id} ({run.mode})
@@ -258,12 +306,12 @@ export function AcWorkerPanel({
                 </small>
               )}
               {run.promoted_evidence_id && (
-                <small style={{ color: 'var(--ok)' }}>
+                <small className="text-ok">
                   已晋升为内部证据：{run.promoted_evidence_id}
                 </small>
               )}
             </div>
-            <div className="admin-row__actions" style={{ flexDirection: 'column', alignItems: 'flex-end' }}>
+            <div className="admin-row__actions actions-col">
               {run.status === 'completed' && !run.promoted_evidence_id && (!run.review || run.review.decision === 'rejected') && (
                 <>
                   <button className="admin-btn admin-btn--primary" type="button" disabled={busy} onClick={() => void onReview(run.run_id, 'approved')}>

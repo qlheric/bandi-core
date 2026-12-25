@@ -13,6 +13,25 @@ import {
 } from '../components/shared'
 import type { DataLevel, EngagementSummary, PortfolioPatrolResult, PortfolioSummary } from '../types'
 
+function needsAttention(item: EngagementSummary): boolean {
+  if (item.stage === 'draft') return true
+  if (pendingGateLabels(item.gates).length > 0) return true
+  if (item.ac_total === 0 || item.ac_covered < item.ac_total) return true
+  if (item.ard_revision_ahead_of_published) return true
+  if (item.readiness && (!item.readiness.ready || item.readiness.emergency_overdue)) return true
+  if (item.delivery_gates) {
+    if (
+      !item.delivery_gates.release_ready ||
+      item.delivery_gates.release_blockers.length > 0 ||
+      !item.delivery_gates.operate_ready ||
+      item.delivery_gates.operate_blockers.length > 0
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 export function ListView({
   items,
   selected,
@@ -93,7 +112,7 @@ export function ListView({
       .finally(() => setCreateBusy(false))
   }
   const visible = items.filter((item) => {
-    if (filter === 'attention') return item.next_action.includes('补') || item.next_action.includes('签')
+    if (filter === 'attention') return needsAttention(item)
     if (filter === 'active') return item.lifecycle.internal_phase?.key !== 'phase4'
     return true
   })
@@ -214,7 +233,7 @@ export function ListView({
             {patrolErr && <p className="admin-error">组合巡检失败：{patrolErr}</p>}
             {patrolMsg && <p className="admin-ok">{patrolMsg}</p>}
             {portfolio && portfolio.attention_queue.length > 0 && (
-              <div className="admin-table" style={{ marginTop: '0.65rem' }}>
+              <div className="admin-table mt-sm">
                 {portfolio.attention_queue.slice(0, 6).map((item, idx) => (
                   <div className="admin-row" key={`${item.engagement_id}-${item.code}-${idx}`}>
                     <div className="admin-row__main">

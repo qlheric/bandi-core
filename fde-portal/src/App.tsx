@@ -4,8 +4,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as api from './api'
-import { AC_STATE, approvalRoleLabel, computeNextStep, computeTodos, derivePortalMetrics, fmtTime, GO_LIVE_STATE, roleLabel } from './portalHelpers'
-import { ArdDocumentCard, ChangeRequestForm, ChangeRequestList, Empty, ErrorPanel, EvidencePage, GoLiveSteps, LoadingPanel, OverviewSummaryCards, Panel, PortalTopbar, Splash, StateChip, UploadZone } from './portalPages'
+import { AC_STATE, approvalRoleLabel, computeNextStep, computeTodos, derivePortalMetrics, fmtTime, GO_LIVE_STATE, roleLabel, shortSha } from './portalHelpers'
+import { ArdDocumentCard, ChangeRequestForm, ChangeRequestList, Empty, ErrorPanel, EvidencePage, GoLiveSteps, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalConfirmDialog, PortalRail, PortalTopbar, Splash, StateChip, UploadZone } from './portalPages'
 import { PortalGateSplash } from './PortalAuthGate'
 import type { PortalAct } from './portalPages'
 import type { AcStatus, Decision, EngagementView, PageKey, SessionView } from './types'
@@ -215,44 +215,18 @@ function Portal({
 
   return (
     <div className="shell">
-      <aside className="rail">
-        <div className="brand-mark">BANDI // 客户验收门户</div>
-        <div className="rail-id">
-          <div className="rail-customer">{eng?.customer || '—'}</div>
-          <div className="rail-title">{eng?.title || '项目加载中'}</div>
-          <div className="rail-badges">
-            <span className="badge badge-level" title="数据等级">
-              DATA {eng?.data_level || '—'}
-            </span>
-            <span className={`badge ${isApprover ? 'badge-approver' : 'badge-reviewer'}`}>{roleLabel(session.role)}</span>
-            {session.approval_role && <span className="badge badge-step">{approvalRoleLabel(session.approval_role)}</span>}
-          </div>
-        </div>
-        <nav className="rail-nav" aria-label="客户验收导航">
-          {PAGES.map((p) => (
-            <a key={p.key} href={`#${p.key}`} className={page === p.key ? 'is-active' : ''}>
-              <span className="nav-code">{p.code}</span>
-              <span className="nav-text">
-                <strong>{p.titleZh}</strong>
-                <small>{p.label}</small>
-              </span>
-            </a>
-          ))}
-        </nav>
-        <div className="rail-user">
-          <div className="mono dim">当前签署人</div>
-          <div className="rail-user-name">{session.name || session.email}</div>
-          <div className="mono dim small">{session.email}</div>
-          <button type="button" className="btn btn-ghost" disabled={logoutBusy} onClick={() => void doLogout()}>
-            {logoutBusy ? '退出中…' : '安全退出'}
-          </button>
-          {logoutError && (
-            <div className="warn small" role="alert">
-              退出失败：{logoutError}
-            </div>
-          )}
-        </div>
-      </aside>
+      <PortalRail
+        pages={PAGES}
+        page={page}
+        eng={eng}
+        session={session}
+        isApprover={isApprover}
+        logoutBusy={logoutBusy}
+        logoutError={logoutError}
+        roleText={roleLabel(session.role)}
+        approvalRoleText={session.approval_role ? approvalRoleLabel(session.approval_role) : ''}
+        onLogout={() => void doLogout()}
+      />
 
       <main className="main">
         <PortalTopbar
@@ -268,7 +242,10 @@ function Portal({
 
         {flash && (
           <div className={`flash ${flash.kind === 'ok' ? 'is-ok' : 'is-bad'}`} role="status">
-            {flash.text}
+            <span>{flash.text}</span>
+            <button type="button" className="flash-close" aria-label="关闭提示" onClick={() => setFlash(null)}>
+              ×
+            </button>
           </div>
         )}
 
@@ -397,6 +374,7 @@ function AcRow({
 }) {
   const [comment, setComment] = useState('')
   const [busy, setBusy] = useState(false)
+  const [pendingDecision, setPendingDecision] = useState<Decision | null>(null)
   const state = status?.state || 'pending'
 
   const decide = async (decision: Decision) => {
@@ -406,6 +384,7 @@ function AcRow({
       `${acId} 已${decision === 'approved' ? '批准' : '驳回'}`,
     )
     setBusy(false)
+    setPendingDecision(null)
     if (ok) setComment('')
   }
 
@@ -434,13 +413,28 @@ function AcRow({
             maxLength={2000}
           />
           <div className="btn-row">
-            <button type="button" className="btn btn-ok" disabled={busy} onClick={() => void decide('approved')}>
+            <button type="button" className="btn btn-ok" disabled={busy} onClick={() => setPendingDecision('approved')}>
               批准
             </button>
-            <button type="button" className="btn btn-bad" disabled={busy} onClick={() => void decide('rejected')}>
+            <button type="button" className="btn btn-bad" disabled={busy} onClick={() => setPendingDecision('rejected')}>
               驳回
             </button>
           </div>
+          <PortalConfirmDialog
+            open={pendingDecision !== null}
+            title={pendingDecision === 'rejected' ? `确认驳回 ${acId}` : `确认批准 ${acId}`}
+            description={
+              pendingDecision === 'rejected'
+                ? '驳回意见将绑定当前快照并写入不可篡改审批记录，无法直接撤销；需 FDE 整改并发布新版本快照后重新审阅。'
+                : '批准决定将绑定当前快照并写入不可篡改归档记录，不可直接撤销；如需调整须提交变更请求（CR）或由 FDE 发布新版本重审。'
+            }
+            detailNote={`快照指纹 ${shortSha(snapshotSha)}${comment.trim() ? ` · 备注：${comment.trim().slice(0, 80)}` : ' · 未填备注'}`}
+            confirmLabel={pendingDecision === 'rejected' ? '确认驳回并归档' : '确认批准并归档'}
+            tone={pendingDecision === 'rejected' ? 'bad' : 'ok'}
+            busy={busy}
+            onConfirm={() => pendingDecision && void decide(pendingDecision)}
+            onCancel={() => !busy && setPendingDecision(null)}
+          />
         </div>
       )}
     </div>
@@ -469,17 +463,24 @@ function GoLiveZone({
   const [otpCode, setOtpCode] = useState('')
   const [otpNote, setOtpNote] = useState('')
   const [otpError, setOtpError] = useState('')
+  const [otpExpiresAt, setOtpExpiresAt] = useState<number | null>(null)
   const [sending, setSending] = useState(false)
   const [approving, setApproving] = useState(false)
+  const otpInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     setChallengeId('')
     setOtpCode('')
     setOtpNote('')
     setOtpError('')
+    setOtpExpiresAt(null)
     setSending(false)
     setApproving(false)
   }, [view.snapshot_sha256, session.email, session.approval_role, view.smtp_ready])
+
+  useEffect(() => {
+    if (challengeId) otpInputRef.current?.focus()
+  }, [challengeId])
 
   const sendOtp = async () => {
     if (sending || approving) return
@@ -491,14 +492,18 @@ function GoLiveZone({
       const cid = res && typeof res.challenge_id === 'string' ? res.challenge_id : ''
       if (!cid) {
         setChallengeId('')
+        setOtpExpiresAt(null)
         setOtpError('验证码申请失败：服务端未返回 challenge（otp_challenge_missing）')
         return
       }
       setChallengeId(cid)
       setOtpCode('')
+      setOtpExpiresAt(Date.now() + 10 * 60 * 1000)
       setOtpNote('验证码已发送，请查收邮箱（10 分钟内有效）')
+      otpInputRef.current?.focus()
     } catch (err) {
       setChallengeId('')
+      setOtpExpiresAt(null)
       setOtpError(`发送验证码失败：${errorText(err)}`)
     } finally {
       setSending(false)
@@ -514,6 +519,7 @@ function GoLiveZone({
       await api.decideGoLive(view.snapshot_sha256, 'approved', '', challengeId, otpCode)
       setChallengeId('')
       setOtpCode('')
+      setOtpExpiresAt(null)
       await reload()
     } catch (err) {
       setOtpError(`批准失败：${errorText(err)}`)
@@ -551,9 +557,11 @@ function GoLiveZone({
                 {otpNote}
               </div>
             )}
+            {challengeId && <OtpCountdown expiresAt={otpExpiresAt} />}
             <label className="otp-input">
               <span className="mono small dim">邮箱验证码（6 位数字）</span>
               <input
+                ref={otpInputRef}
                 className="input"
                 type="password"
                 inputMode="numeric"

@@ -1474,3 +1474,19 @@ export interface AcRunsSummary {
   runs: AcWorkerRun[]
   error?: string
 }
+
+export interface AllowedWorkspaceOption {
+  workspace_id: string
+  name: string
+  label: string
+  scope: 'engagement_relative' | 'allowed_root' | string
+  readonly: boolean
+}
+
+export interface AllowedWorkspacesResponse {
+  env_var: string
+  configured: boolean
+  allowed_roots_count: number
+  allow_engagement_relative: boolean
+  workspaces: AllowedWorkspaceOption[]
+}

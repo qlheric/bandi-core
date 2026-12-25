@@ -278,19 +278,35 @@ export function AdminView({
 
   const onSetVisibility = (evidenceId: string, visibility: 'client' | 'internal') => {
     if (evidenceBusy) return
-    setEvidenceBusy(evidenceId)
-    setEvidenceErr('')
-    setEvidenceMsg('')
-    setEvidenceVisibility(engagementId, evidenceId, visibility)
-      .then((res) => {
-        setEvidenceMsg(
-          `证据 ${res.evidence.evidence_id} 可见性已改为 ${res.evidence.visibility}（仅候选；需到 Release 显式发布才进入客户 Portal 当前版本）`,
-        )
-        onChanged()
-        loadPreview()
+    const applyVisibility = () => {
+      setEvidenceBusy(evidenceId)
+      setEvidenceErr('')
+      setEvidenceMsg('')
+      setEvidenceVisibility(engagementId, evidenceId, visibility)
+        .then((res) => {
+          setEvidenceMsg(
+            `证据 ${res.evidence.evidence_id} 可见性已改为 ${res.evidence.visibility}（仅候选；需到 Release 显式发布才进入客户 Portal 当前版本）`,
+          )
+          onChanged()
+          loadPreview()
+        })
+        .catch((cause: unknown) => setEvidenceErr(errorText(cause)))
+        .finally(() => setEvidenceBusy(''))
+    }
+    if (visibility === 'client') {
+      void confirmAction({
+        kicker: 'CLIENT VISIBILITY GUARD',
+        title: `确认将证据 ${evidenceId} 设为客户可见候选`,
+        description:
+          '切换为 client 后该证据将纳入客户 Portal 发布候选清单（仍需在 Release 显式发布才会对客户生效）。请先确认该证据不包含内部敏感信息。',
+        confirmLabel: '确认设为 client',
+        tone: 'danger',
+      }).then((ok) => {
+        if (ok) applyVisibility()
       })
-      .catch((cause: unknown) => setEvidenceErr(errorText(cause)))
-      .finally(() => setEvidenceBusy(''))
+      return
+    }
+    applyVisibility()
   }
 
   const selectedCr = crs.find((row) => row.cr_id === selectedCrId) ?? null
