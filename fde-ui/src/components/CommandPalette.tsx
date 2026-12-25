@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { EngagementSummary } from '../types'
 
-type ViewKey = 'list' | 'overview' | 'ard' | 'evidence' | 'admin'
+export type ViewKey = 'inbox' | 'list' | 'governance' | 'overview' | 'ard' | 'evidence' | 'admin'
 
 interface PaletteItem {
   id: string
@@ -45,11 +45,25 @@ export function CommandPalette({
   const allOptions = useMemo<PaletteItem[]>(() => {
     const out: PaletteItem[] = [
       {
+        id: 'nav-inbox',
+        group: '全局域',
+        title: '打开「待我处理」注意力收件箱',
+        meta: '跨项目阻塞、待复核与逾期复盘聚合',
+        run: () => onNavigate('', 'inbox'),
+      },
+      {
         id: 'nav-list',
-        group: '导航',
-        title: '返回交付项目列表',
-        meta: '01 · DELIVERY BOARD',
+        group: '全局域',
+        title: '打开「全部项目」交付看板',
+        meta: '客户项目列表、组合态势与新建项目',
         run: () => onNavigate('', 'list'),
+      },
+      {
+        id: 'nav-governance',
+        group: '全局域',
+        title: '打开「全局治理」中心',
+        meta: '模板目录、团队操作员、AI 员工卡与灾备演练',
+        run: () => onNavigate('', 'governance'),
       },
       {
         id: 'act-theme',
@@ -64,7 +78,7 @@ export function CommandPalette({
               id: 'act-auth',
               group: '鉴权',
               title: '输入或切换内部操作令牌',
-              meta: 'X-Console-Token · 打开认证弹窗',
+              meta: '打开内部控制台认证弹窗',
               run: onOpenAuth,
             },
           ]
@@ -74,29 +88,29 @@ export function CommandPalette({
       out.push(
         {
           id: 'cur-overview',
-          group: '当前项目视图',
-          title: '打开交付作战台（Overview）',
+          group: '当前项目工位',
+          title: '01 态势总览',
           meta: selectedId,
           run: () => onNavigate(selectedId, 'overview'),
         },
         {
           id: 'cur-ard',
-          group: '当前项目视图',
-          title: '打开需求契约与 AC（ARD）',
+          group: '当前项目工位',
+          title: '02 资料与需求',
           meta: selectedId,
           run: () => onNavigate(selectedId, 'ard'),
         },
         {
           id: 'cur-evidence',
-          group: '当前项目视图',
-          title: '打开证据链与 EvalRun（Evidence）',
+          group: '当前项目工位',
+          title: '03 AI 工位与证据',
           meta: selectedId,
           run: () => onNavigate(selectedId, 'evidence'),
         },
         {
           id: 'cur-admin',
-          group: '当前项目视图',
-          title: '打开管理与 Portal 发布台（Admin）',
+          group: '当前项目工位',
+          title: '04 发布与签收',
           meta: selectedId,
           run: () => onNavigate(selectedId, 'admin'),
         },
@@ -112,7 +126,7 @@ export function CommandPalette({
       })
     }
     return out
-  }, [items, selectedId, theme, onNavigate, onToggleTheme])
+  }, [items, selectedId, theme, onNavigate, onToggleTheme, onOpenAuth])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -143,6 +157,7 @@ export function CommandPalette({
       role="dialog"
       aria-modal="true"
       aria-label="快捷命令与项目检索"
+      data-testid="command-palette"
       onClick={(ev) => {
         if (ev.target === ev.currentTarget) onClose()
       }}
@@ -153,7 +168,7 @@ export function CommandPalette({
             ref={inputRef}
             type="text"
             className="palette__input"
-            placeholder="搜索项目、客户、视图或切换外观…（↑↓ 选择，Enter 跳转，Esc 关闭）"
+            placeholder="搜索项目、客户、工位或全局治理…（↑↓ 选择，Enter 跳转，Esc 关闭）"
             value={query}
             onChange={(ev) => setQuery(ev.target.value)}
             onKeyDown={(ev) => {

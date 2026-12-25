@@ -300,31 +300,29 @@ const ADMIN_STATE = `(() => {
   const text = (el) => (el ? String(el.textContent || "").trim() : "");
   const collect = (scope, sel) => (scope ? [...scope.querySelectorAll(sel)].map((el) => text(el)) : []);
   const panels = [...document.querySelectorAll("section.panel")];
-  const panel = (t) => panels.find((p) => text(p.querySelector("h2")) === t) || null;
-  const rel = panel("RELEASE");
-  const inv = panel("INVITATIONS");
-  const evp = panel("EVIDENCE VISIBILITY");
+  const rel = document.querySelector('[data-testid="panel-release"]');
+  const inv = document.querySelector('[data-testid="panel-invitations"]');
+  const evp = document.querySelector('[data-testid="panel-evidence-visibility"]');
   const kv = {};
   if (rel) {
     for (const li of rel.querySelectorAll(".packet-list li")) {
       kv[text(li.querySelector("span"))] = text(li.querySelector("b"));
     }
   }
-  const onceBox = inv ? inv.querySelector(".admin-once") : null;
+  const onceBox = inv ? inv.querySelector('[data-testid="invite-once-box"]') : null;
   const ta = onceBox ? onceBox.querySelector("textarea") : null;
-  const pubBtn = rel ? rel.querySelector(".admin-actions button") : null;
+  const pubBtn = rel ? rel.querySelector('[data-testid="release-publish-btn"]') : null;
   const railActive = document.querySelector(".rail__item.is-active b");
   return {
     loading: !!document.querySelector(".loading"),
     fault: text(document.querySelector(".fault")),
     hasAdminGrid: !!document.querySelector(".admin-grid"),
-    pageTitle: text(document.querySelector(".page-head h1")),
+    pageTitle: text(document.querySelector('[data-testid="page-title"]')),
     pageSub: text(document.querySelector(".page-head p")),
     railActive: text(railActive),
     engMeta: text(document.querySelector(".eng-head__meta")),
-    railFoot: text(document.querySelector(".rail__foot")),
-    tabs: [...document.querySelectorAll(".eng-head__tabs button")].map((b) => text(b)),
-    panels: panels.map((p) => text(p.querySelector("h2"))),
+    railFoot: text(document.querySelector('[data-testid="rail-foot"]')),
+    panels: panels.map((p) => p.getAttribute("data-testid") || text(p.querySelector("h2"))),
     hint: rel ? text(rel.querySelector(".admin-hint")) : "",
     release: {
       kv,
@@ -393,7 +391,7 @@ async function waitState(conn, label, expression, check, timeoutMs = 20000) {
 
 const waitAdmin = (conn, id, extra, timeoutMs = 20000) => waitState(
   conn, `Admin(${id}) 加载完成`, ADMIN_STATE,
-  (s) => !s.loading && !s.fault && s.hasAdminGrid && s.pageTitle === "ADMIN"
+  (s) => !s.loading && !s.fault && s.hasAdminGrid && s.pageTitle === "发布与签收"
     && s.engMeta.includes(id) && s.panels.length === 3 && "candidate_sha" in readyKv(s)
     && (extra ? extra(s) : true),
   timeoutMs,
@@ -401,20 +399,12 @@ const waitAdmin = (conn, id, extra, timeoutMs = 20000) => waitState(
 
 const readyKv = (s) => {
   const kv = (s.release && s.release.kv) || {};
-  return { ...kv, candidate_sha: kv["候选 sha"] || "", published_sha: kv["当前已发布 sha"] || "", changed: kv["是否有变化"] || "" };
+  return { ...kv, candidate_sha: kv["候选快照指纹"] || "", published_sha: kv["当前已发布指纹"] || "", changed: kv["是否有变化"] || "" };
 };
 
-async function clickInPanel(conn, panelTitle, label, mode = "exact") {
+async function clickTestId(conn, testId) {
   return await evaluate(conn, `(() => {
-    const panels = [...document.querySelectorAll("section.panel")];
-    const p = panels.find((x) => { const h = x.querySelector("h2"); return h && String(h.textContent || "").trim() === ${JSON.stringify(panelTitle)}; });
-    if (!p) return "no-panel";
-    const btns = [...p.querySelectorAll("button")];
-    const want = ${JSON.stringify(label)};
-    const b = btns.find((x) => {
-      const t = String(x.textContent || "").trim();
-      return ${mode === "includes" ? "t.includes(want)" : "t === want"};
-    });
+    const b = document.querySelector(${JSON.stringify(`[data-testid="${testId}"]`)});
     if (!b) return "no-button";
     if (b.disabled) return "disabled";
     b.click();
@@ -422,19 +412,8 @@ async function clickInPanel(conn, panelTitle, label, mode = "exact") {
   })()`);
 }
 
-async function clickEvidenceButton(conn, evidenceId, label) {
-  return await evaluate(conn, `(() => {
-    const panels = [...document.querySelectorAll("section.panel")];
-    const p = panels.find((x) => { const h = x.querySelector("h2"); return h && String(h.textContent || "").trim() === "EVIDENCE VISIBILITY"; });
-    if (!p) return "no-panel";
-    const row = [...p.querySelectorAll(".admin-row")].find((r) => String(r.textContent || "").includes(${JSON.stringify(evidenceId)}));
-    if (!row) return "no-row";
-    const b = [...row.querySelectorAll("button")].find((x) => String(x.textContent || "").trim() === ${JSON.stringify(label)});
-    if (!b) return "no-button";
-    if (b.disabled) return "disabled";
-    b.click();
-    return "clicked";
-  })()`);
+async function clickEvidenceButton(conn, evidenceId, visibility) {
+  return await clickTestId(conn, `ev-vis-${visibility}-${evidenceId}`);
 }
 
 async function acceptNativeConfirmModal(conn, label, timeoutMs = 8000) {
@@ -459,22 +438,8 @@ async function acceptNativeConfirmModal(conn, label, timeoutMs = 8000) {
   throw new Error(`等待原生 <dialog> 确认弹窗超时：${label}`);
 }
 
-async function clickInviteRowButton(conn, email, label) {
-  return await evaluate(conn, `(() => {
-    const panels = [...document.querySelectorAll("section.panel")];
-    const p = panels.find((x) => { const h = x.querySelector("h2"); return h && String(h.textContent || "").trim() === "INVITATIONS"; });
-    if (!p) return "no-panel";
-    const row = [...p.querySelectorAll(".admin-row")].find((r) => {
-      const b = r.querySelector(".admin-row__main b");
-      return b && String(b.textContent || "").trim() === ${JSON.stringify(email)};
-    });
-    if (!row) return "no-row";
-    const b = [...row.querySelectorAll("button")].find((x) => String(x.textContent || "").trim() === ${JSON.stringify(label)});
-    if (!b) return "no-button";
-    if (b.disabled) return "disabled";
-    b.click();
-    return "clicked";
-  })()`);
+async function clickInviteRowButton(conn, email) {
+  return await clickTestId(conn, `invite-revoke-${email}`);
 }
 
 /** 读取存储 / cookie / URL / storage 写入记录里是否出现 raw token（含 URL 编码形态）。 */
@@ -532,11 +497,10 @@ async function main() {
   // ---------- 1) 管理页加载（只读：不自动发布）
   step("打开管理页并等待预览/邀请/证据可见性加载完成");
   await conn.send("Page.navigate", { url: adminUrl });
-  let s = await waitAdmin(conn, cfg.engagement_id, (x) => x.evidence.rows.length >= 3 && x.release.kv["候选 sha"]);
-  assertTrue(s.railActive === "管理", `rail 激活项应为「管理」，实际「${s.railActive}」`);
-  assertTrue(JSON.stringify(s.panels) === JSON.stringify(["RELEASE", "INVITATIONS", "EVIDENCE VISIBILITY"]),
+  let s = await waitAdmin(conn, cfg.engagement_id, (x) => x.evidence.rows.length >= 3 && x.release.kv["候选快照指纹"]);
+  assertTrue(s.railActive === "发布与签收", `rail 激活项应为「发布与签收」，实际「${s.railActive}」`);
+  assertTrue(JSON.stringify(s.panels) === JSON.stringify(["panel-release", "panel-invitations", "panel-evidence-visibility"]),
     `面板顺序不符：${JSON.stringify(s.panels)}`);
-  assertTrue(s.tabs.includes("管理"), `eng-head tabs 缺「管理」：${JSON.stringify(s.tabs)}`);
   assertTrue(s.railFoot.includes("TOKEN-GATED") && !s.railFoot.includes("READ-ONLY"),
     `rail 脚标应提示 TOKEN-GATED 且不再 READ-ONLY：「${s.railFoot}」`);
   summary.checks.admin_view_loads = true;
@@ -553,25 +517,25 @@ async function main() {
   const rowClient = evRow(s, "ev-client");
   const rowInt = evRow(s, "ev-int");
   const rowDead = evRow(s, "ev-dead");
-  assertTrue(!!rowClient && rowClient.small.includes("可见性：client"), `ev-client 初始应为 client：${JSON.stringify(rowClient)}`);
-  assertTrue(!!rowInt && rowInt.small.includes("可见性：internal"), `ev-int 初始应为 internal：${JSON.stringify(rowInt)}`);
+  assertTrue(!!rowClient && rowClient.small.includes("client"), `ev-client 初始应为 client：${JSON.stringify(rowClient)}`);
+  assertTrue(!!rowInt && rowInt.small.includes("internal"), `ev-int 初始应为 internal：${JSON.stringify(rowInt)}`);
   assertTrue(!!rowDead && rowDead.small.includes("已失效"), `ev-dead 应显示已失效：${JSON.stringify(rowDead)}`);
   assertTrue(rowDead.buttons.every((b) => b.disabled === true), "ev-dead 已失效，切换按钮应全部禁用");
-  assertTrue(s.evidence.hint.includes("需到 Release 显式发布才会进入客户 Portal 当前版本"), "证据面板缺「需到 Release 显式发布」提示");
+  assertTrue(s.evidence.hint.includes("需到发布面板显式发布才会进入客户门户当前版本"), "证据面板缺显式发布提示");
   assertTrue(s.evidence.hint.includes("本操作不会自动发布"), "证据面板缺「本操作不会自动发布」提示");
   summary.checks.evidence_rows_initial = true;
   summary.checks.evidence_hint_present = true;
 
-  // ---------- 2) 证据可见性：internal → client（只改候选，不自动发布；Phase 0 需原生 <dialog> 二次确认）
+  // ---------- 2) 证据可见性：internal → client（只改候选，不自动发布；原生 <dialog> 二次确认）
   step("切换 ev-int 可见性为 client（不自动发布）");
   const candidateBefore = kv.candidate_sha;
-  assertTrue(await clickEvidenceButton(conn, "ev-int", "设为 client") === "clicked", "点击 ev-int「设为 client」失败");
+  assertTrue(await clickEvidenceButton(conn, "ev-int", "client") === "clicked", "点击 ev-int「设为客户可见」失败");
   await acceptNativeConfirmModal(conn, "ev-int 设为 client 确认");
   s = await waitState(conn, "ev-int 可见性改为 client", ADMIN_STATE, (x) => {
     const k = readyKv(x);
     const r = evRow(x, "ev-int");
     return textOf(x.evidence.ok).includes("可见性已改为 client")
-      && r && r.small.includes("可见性：client")
+      && r && r.small.includes("client")
       && k.candidate_sha && k.candidate_sha !== candidateBefore;
   }, 15000);
   kv = readyKv(s);
@@ -580,13 +544,13 @@ async function main() {
   summary.checks.evidence_toggle_updates_candidate_only = true;
 
   // ---------- 3) 显式发布（原生 <dialog> 二次确认）
-  step("点击「发布到客户 Portal」并接受原生确认弹窗");
+  step("点击发布按钮并接受原生确认弹窗");
   conn.acceptConfirm = true;
-  assertTrue(await clickInPanel(conn, "RELEASE", "发布到客户 Portal") === "clicked", "点击发布按钮失败");
+  assertTrue(await clickTestId(conn, "release-publish-btn") === "clicked", "点击发布按钮失败");
   await acceptNativeConfirmModal(conn, "第一次发布确认");
   s = await waitState(conn, "第一次发布成功", ADMIN_STATE, (x) => {
     const k = readyKv(x);
-    return textOf(x.release.ok).includes("已发布：sha=") && k.published_sha && k.published_sha !== "（尚未发布）"
+    return textOf(x.release.ok).includes("已发布不可变快照") && k.published_sha && k.published_sha !== "（尚未发布）"
       && k.changed.includes("否");
   }, 15000);
   kv = readyKv(s);
@@ -597,12 +561,12 @@ async function main() {
   // ---------- 4) 发布后把 ev-client 设为 internal（不自动发布：已发布 sha 不变）
   step("发布后把 ev-client 设为 internal，断言不自动发布");
   const candidateBefore2 = kv.candidate_sha;
-  assertTrue(await clickEvidenceButton(conn, "ev-client", "设为 internal") === "clicked", "点击 ev-client「设为 internal」失败");
+  assertTrue(await clickEvidenceButton(conn, "ev-client", "internal") === "clicked", "点击 ev-client「设为仅内部」失败");
   s = await waitState(conn, "ev-client 改为 internal（候选变、已发布不变）", ADMIN_STATE, (x) => {
     const k = readyKv(x);
     const r = evRow(x, "ev-client");
     return textOf(x.evidence.ok).includes("可见性已改为 internal")
-      && r && r.small.includes("可见性：internal")
+      && r && r.small.includes("internal")
       && k.changed.includes("是") && k.candidate_sha !== candidateBefore2
       && k.published_sha === firstPublished;
   }, 15000);
@@ -611,7 +575,7 @@ async function main() {
 
   // ---------- 5) 再次显式发布
   step("再次显式发布，断言已发布 sha 变化");
-  assertTrue(await clickInPanel(conn, "RELEASE", "发布到客户 Portal") === "clicked", "点击第二次发布按钮失败");
+  assertTrue(await clickTestId(conn, "release-publish-btn") === "clicked", "点击第二次发布按钮失败");
   await acceptNativeConfirmModal(conn, "第二次发布确认");
   s = await waitState(conn, "第二次发布成功", ADMIN_STATE, (x) => {
     const k = readyKv(x);
@@ -621,10 +585,13 @@ async function main() {
   const secondPublished = kv.published_sha;
   summary.checks.publish_second_release = true;
 
-  // ---------- 6) 签发邀请：一次性链接只在内存
-  step("填写邀请表单并签发（一次性链接）");
+  // ---------- 6) 签发邀请（打开右抽屉表单）：一次性链接只在内存
+  step("打开右抽屉填写邀请表单并签发（一次性链接）");
+  assertTrue(await clickTestId(conn, "open-invite-sheet-btn") === "clicked", "打开签发邀请右抽屉失败");
+  await waitState(conn, "签发邀请抽屉打开", `!!document.querySelector('[data-testid="sheet-issue-invite"]')`, (ok) => ok === true, 8000);
   const filled = await evaluate(conn, `(() => {
-    const setVal = (el, value) => {
+    const setVal = (sel, value) => {
+      const el = document.querySelector(sel);
       if (!el) return false;
       const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
@@ -632,26 +599,15 @@ async function main() {
       el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
       return true;
     };
-    const labels = [...document.querySelectorAll(".admin-form label")];
-    const field = (name) => {
-      const l = labels.find((x) => x.querySelector("span") && String(x.querySelector("span").textContent || "").trim() === name);
-      return l ? l.querySelector("input, select") : null;
-    };
-    const a = setVal(field("EMAIL"), ${JSON.stringify(cfg.email)});
-    const b = setVal(field("NAME"), ${JSON.stringify(cfg.name)});
-    const c = setVal(field("ROLE"), "client_approver");
-    const d = setVal(field("APPROVAL_ROLE"), "business");
-    const e = setVal(field("TTL_HOURS"), "24");
+    const a = setVal('[data-testid="invite-email-input"]', ${JSON.stringify(cfg.email)});
+    const b = setVal('[data-testid="invite-name-input"]', ${JSON.stringify(cfg.name)});
+    const c = setVal('[data-testid="invite-role-select"]', "client_approver");
+    const d = setVal('[data-testid="invite-approval-role-select"]', "business");
+    const e = setVal('[data-testid="invite-ttl-input"]', "24");
     return [a, b, c, d, e].every(Boolean);
   })()`);
   assertTrue(filled === true, "邀请表单字段未全部找到/填入");
-  const submitClick = await evaluate(conn, `(() => {
-    const b = document.querySelector(".admin-form button[type=submit]");
-    if (!b) return "no-button";
-    if (b.disabled) return "disabled";
-    b.click();
-    return "clicked";
-  })()`);
+  const submitClick = await clickTestId(conn, "invite-submit-btn");
   assertTrue(submitClick === "clicked", `点击「签发邀请」失败：${submitClick}`);
   s = await waitState(conn, "邀请签发成功并显示一次性链接", ADMIN_STATE, (x) => {
     const once = x.invites.once;
@@ -682,7 +638,7 @@ async function main() {
 
   // ---------- 7) 刷新列表 → 一次性链接清空；reload 后仍不出现
   step("点击「刷新列表」并断言一次性链接清空");
-  assertTrue(await clickInPanel(conn, "INVITATIONS", "刷新列表") === "clicked", "点击「刷新列表」失败");
+  assertTrue(await clickTestId(conn, "invites-refresh-btn") === "clicked", "点击「刷新列表」失败");
   s = await waitState(conn, "刷新列表后一次性链接清空", ADMIN_STATE,
     (x) => x.invites.once === null && x.invites.rows.some((r) => r.email === cfg.email), 15000);
   const leaks2 = await storageLeaks(conn, rawInvite);
@@ -692,7 +648,7 @@ async function main() {
   step("刷新页面（reload）并断言一次性链接不再出现");
   await conn.send("Page.reload");
   s = await waitState(conn, "reload 后管理页加载完成", ADMIN_STATE,
-    (x) => !x.loading && !x.fault && x.hasAdminGrid && x.pageTitle === "ADMIN"
+    (x) => !x.loading && !x.fault && x.hasAdminGrid && x.pageTitle === "发布与签收"
       && x.panels.length === 3 && readyKv(x).candidate_sha && x.invites.rows.some((r) => r.email === cfg.email),
     20000);
   assertTrue(s.invites.once === null, "reload 后仍显示一次性邀请链接（应只在内存显示一次）");
@@ -701,13 +657,13 @@ async function main() {
   assertTrue(leaks3.hits.length === 0, `reload 后 storage 泄露：${JSON.stringify(leaks3.hits)}`);
   assertTrue(readyKv(s).published_sha === secondPublished, "reload 后已发布 sha 应与第二次发布一致");
   const evAfterReload = evRow(s, "ev-client");
-  assertTrue(!!evAfterReload && evAfterReload.small.includes("可见性：internal"), "reload 后 ev-client 应为 internal（已发布候选）");
+  assertTrue(!!evAfterReload && evAfterReload.small.includes("internal"), "reload 后 ev-client 应为 internal（已发布候选）");
   summary.checks.invite_link_gone_after_reload = true;
 
   // ---------- 8) 撤销邀请
   step("点击「撤销」并接受原生确认弹窗");
   conn.acceptConfirm = true;
-  assertTrue(await clickInviteRowButton(conn, cfg.email, "撤销") === "clicked", "点击「撤销」失败");
+  assertTrue(await clickInviteRowButton(conn, cfg.email) === "clicked", "点击「撤销」失败");
   await acceptNativeConfirmModal(conn, "撤销邀请确认");
   s = await waitState(conn, "邀请撤销成功", ADMIN_STATE, (x) => {
     const r = x.invites.rows.find((row) => row.email === cfg.email);

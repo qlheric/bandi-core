@@ -130,7 +130,8 @@ def test_app_null_gate_is_not_started_not_ready() -> None:
 
 def test_app_blocked_and_corrupt_show_reasons_never_hidden() -> None:
     app = _app()
-    assert "blocked: 'BLOCKED'" in app and "corrupt: 'CORRUPT'" in app
+    assert "blocked: '受阻'" in app and "corrupt: '损坏'" in app
+    assert "data-gate-phase={phase}" in app
     # 阻塞原因必须渲染出来（不能只留一个状态字）
     assert "gate?.blocked_reasons.join('、')" in app
     assert "门禁文件损坏（" in app
@@ -166,10 +167,10 @@ def test_app_never_treats_present_or_version_as_ready() -> None:
 
 
 def test_app_handover_panel_marks_drill_gate() -> None:
-    """HANDOVER 面板：交接恢复演练按同一语义标注，并保留原有签字/overdue 警告。"""
+    """交接准备模块：交接恢复演练按同一语义标注，并保留原有签字/overdue 警告。"""
     app = _app()
-    handover_panel = re.search(r'Panel title="HANDOVER".*?</Panel>', app, re.S)
-    assert handover_panel, "HANDOVER 面板缺失"
+    handover_panel = re.search(r'<WorkspaceModule[^>]*id="module-handover".*?</WorkspaceModule>', app, re.S)
+    assert handover_panel, "交接准备模块（module-handover）缺失"
     block = handover_panel.group(0)
     assert "交接恢复演练" in block
     assert "gateItemClass(gates.handover)" in block

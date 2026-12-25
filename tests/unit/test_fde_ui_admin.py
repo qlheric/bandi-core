@@ -55,11 +55,16 @@ def _app() -> str:
 
 
 def _admin_block() -> str:
-    """AdminView 函数体（已拆至 fde-ui/src/views/AdminView.tsx）。"""
-    admin_file = UI_SRC / "views" / "AdminView.tsx"
-    src = _strip_comments(admin_file.read_text(encoding="utf-8"))
-    start = src.index("function AdminView(")
-    return src[start:]
+    """发布与签收（AdminView）及其拆分后的子模块全量源码，确保所有安全/只读/防自动发布守护全覆盖。"""
+    parts = [
+        UI_SRC / "views" / "AdminView.tsx",
+        UI_SRC / "components" / "ReleasePanel.tsx",
+        UI_SRC / "components" / "InvitationsPanel.tsx",
+        UI_SRC / "components" / "EvidenceVisibilityPanel.tsx",
+        UI_SRC / "components" / "ChangeRequestPanel.tsx",
+        UI_SRC / "components" / "TemplateCatalogPanel.tsx",
+    ]
+    return "\n".join(_strip_comments(p.read_text(encoding="utf-8")) for p in parts)
 
 
 # ================================================================ A. api.ts
@@ -160,11 +165,12 @@ def test_types_declare_admin_shapes() -> None:
 
 def test_app_keeps_old_views_and_adds_admin_view() -> None:
     app = _app()
-    assert "type View = 'list' | 'overview' | 'ard' | 'evidence' | 'admin'" in app
-    assert "admin: { index: '05', title: 'ADMIN'" in app
+    assert "export type ViewKey = 'inbox' | 'list' | 'governance' | 'overview' | 'ard' | 'evidence' | 'admin'" in app
+    assert "admin: { index: '04', title: '发布与签收'" in app
     assert "if (view === 'ard' || view === 'evidence' || view === 'admin') return { view, id }" in app
-    # rail 有管理项（可点）
-    assert ">管理</b>" in app
+    # rail 有「发布与签收」与独立「全局治理」入口（带稳定 data-testid）
+    assert 'data-testid="nav-admin"' in app and ">发布与签收</b>" in app
+    assert 'data-testid="nav-governance"' in app and ">全局治理</b>" in app
     # 既有只读门禁页保留
     assert "const EMPTY_GATES: Gates = { discovery: null, capability: null, handover: null }" in app
     assert "if (gate.status === 'ready' && gate.ready === true) return 'ready'" in app
@@ -185,91 +191,96 @@ def test_app_imports_admin_api() -> None:
 
 
 def test_admin_view_mount_is_read_only_never_auto_publishes() -> None:
+    admin_view = _strip_comments((UI_SRC / "views" / "AdminView.tsx").read_text(encoding="utf-8"))
+    release_panel = _strip_comments((UI_SRC / "components" / "ReleasePanel.tsx").read_text(encoding="utf-8"))
     admin = _admin_block()
-    # mount 只加载 preview + invites
-    eff = re.search(r"useEffect\(\(\) => \{(.*?)\}, \[engagementId\]\)", admin, re.S)
+    # mount 只加载 preview + invites + crs
+    eff = re.search(r"useEffect\(\(\) => \{(.*?)\}, \[engagementId\]\)", admin_view, re.S)
     assert eff, "AdminView 缺少 [engagementId] useEffect"
     eff_body = eff.group(1)
-    assert "loadPreview()" in eff_body and "loadInvites()" in eff_body
+    assert "loadPreview()" in eff_body and "loadInvites()" in eff_body and "loadCrs()" in eff_body
     assert "publishRelease" not in eff_body
     assert "issueInvite" not in eff_body
     assert "setEvidenceVisibility" not in eff_body
-    # 整个 AdminView 里 publishRelease 只在 onPublish 里调用一次
+    # 整个发布管理模块里 publishRelease 只在 onPublish 里调用一次
     assert admin.count("publishRelease(") == 1
-    assert "const onPublish = () => {" in admin
+    assert "const onPublish = () => {" in release_panel
     # onPublish 必须经原生 <dialog> confirmAction 确认（彻底替代 window.confirm）
-    on_publish = admin[admin.index("const onPublish = () => {"):admin.index("const onIssue")]
+    on_publish = release_panel[release_panel.index("const onPublish = () => {"):release_panel.index("return (")]
     assert "confirmAction(" in on_publish and "window.confirm(" not in on_publish
-    assert "ActionConfirmModal" in admin
+    assert "ActionConfirmModal" in release_panel
     # 发布按钮是显式 onClick={onPublish}，blocker 时禁用
-    assert "onClick={onPublish}" in admin
-    assert "preview !== null && blockers.length > 0" in admin
+    assert "onClick={onPublish}" in release_panel
+    assert "preview !== null && blockers.length > 0" in release_panel
     # 没有 useEffect 自动调用 onPublish
-    assert "onPublish()" not in admin[admin.index("return ("):]
+    assert "onPublish()" not in release_panel[release_panel.index("return ("):]
 
 
 def test_admin_invite_link_only_in_component_memory() -> None:
+    admin_view = _strip_comments((UI_SRC / "views" / "AdminView.tsx").read_text(encoding="utf-8"))
+    inv_panel = _strip_comments((UI_SRC / "components" / "InvitationsPanel.tsx").read_text(encoding="utf-8"))
     admin = _admin_block()
     app = _app()
-    # invite_url 在 AdminView 里只出现一次：只读 textarea 的 value
+    # invite_url 在发布与签收模块里只出现一次：只读 textarea 的 value
     assert admin.count("invite_url") == 1
-    assert "value={issued.invite_url}" in admin
-    assert "<textarea readOnly" in admin
+    assert "value={issued.invite_url}" in inv_panel
+    assert "<textarea readOnly" in inv_panel
     # 一次性提示文案
-    assert "只显示一次" in admin
-    assert "不要写入仓库/日志/聊天" in admin
+    assert "只显示一次" in inv_panel
+    assert "不要写入仓库/日志/聊天" in inv_panel
     # 不持久化、不进 console、不进 URL
     for banned in ("localStorage.", "sessionStorage", "document.cookie", "console.log(",
                    "console.error(", "JSON.stringify(issued", "window.location", "history.",
                    "indexedDB", "navigator.sendBeacon"):
         assert banned not in admin, banned
-    # 整个 App.tsx 不碰 storage（token 只在 api.ts 走既有 key）
+    # 整个 App.tsx 与所有视图组件不碰 storage（token 只在 api.ts 走既有 key）
     assert "localStorage." not in app and "sessionStorage" not in app and "document.cookie" not in app
-    # 列表刷新/切走后清空：clearIssued 默认 true，刷新按钮走默认清空；签发成功后 loadInvites(false)
-    assert "const loadInvites = (clearIssued = true) => {" in admin
-    assert "if (clearIssued) setIssued(null)" in admin
-    assert "onClick={() => loadInvites()}" in admin
-    assert "loadInvites(false)" in admin
+    # 列表刷新/切走后清空：clearIssued 默认 true，刷新按钮显式传 true；签发成功后传 false
+    assert "const loadInvites = (clearIssued = true) => {" in admin_view
+    assert "if (clearIssued) setIssued(null)" in admin_view
+    assert "onReloadInvites(true)" in inv_panel
+    assert "onReloadInvites(false)" in inv_panel
     # 签发前清空旧链接；签发中防重复
-    assert "if (issueBusy) return" in admin
-    assert "disabled={issueBusy}" in admin
-    assert "setIssued(null)" in admin
+    assert "if (issueBusy) return" in inv_panel
+    assert "disabled={issueBusy}" in inv_panel
+    assert "onSetIssued(null)" in inv_panel
     # 提交不调用 window.open / location 跳转（链接由人工发送）
     assert "window.open" not in admin
 
 
 def test_admin_invite_revoke_requires_confirm() -> None:
-    admin = _admin_block()
-    on_revoke = admin[admin.index("const onRevoke = (inviteId: string) => {"):admin.index("const onSetVisibility")]
+    inv_panel = _strip_comments((UI_SRC / "components" / "InvitationsPanel.tsx").read_text(encoding="utf-8"))
+    on_revoke = inv_panel[inv_panel.index("const onRevoke = (inviteId: string) => {"):inv_panel.index("return (")]
     assert "confirmAction(" in on_revoke and "window.confirm(" not in on_revoke
     assert "revokeInvite(engagementId, inviteId)" in on_revoke
     assert "if (revokeBusy) return" in on_revoke
-    assert "loadInvites()" in on_revoke
+    assert "onReloadInvites(true)" in on_revoke
     # 已撤销/已使用不显示可撤：canRevoke 由 !revoked_at && !used_at 决定
-    assert "const canRevoke = !row.revoked_at && !row.used_at" in admin
-    assert "disabled={!canRevoke || revokeBusy === row.invite_id}" in admin
+    assert "const canRevoke = !row.revoked_at && !row.used_at" in inv_panel
+    assert "disabled={!canRevoke || revokeBusy === row.invite_id}" in inv_panel
     # 状态派生
     app = _app()
-    assert "inviteState(row)" in admin
+    assert "inviteState(row)" in inv_panel
     assert "已撤销" in app and "已使用" in app and "已过期" in app and "未使用" in app
 
 
 def test_admin_evidence_visibility_never_auto_publishes_and_has_hint() -> None:
-    admin = _admin_block()
-    assert "需到 Release 显式发布才会进入客户 Portal 当前版本" in admin
-    assert "本操作不会自动发布" in admin
-    on_vis = admin[admin.index("const onSetVisibility"):admin.index("return (")]
+    ev_panel = _strip_comments((UI_SRC / "components" / "EvidenceVisibilityPanel.tsx").read_text(encoding="utf-8"))
+    assert "需到发布面板显式发布才会进入客户门户当前版本" in ev_panel
+    assert "本操作不会自动发布" in ev_panel
+    on_vis = ev_panel[ev_panel.index("const onSetVisibility"):ev_panel.index("return (")]
     assert "setEvidenceVisibility(engagementId, evidenceId, visibility)" in on_vis
     assert "publishRelease" not in on_vis
-    assert "loadPreview()" in on_vis and "onChanged()" in on_vis
+    assert "onReloadPreview()" in on_vis and "onChanged()" in on_vis
+    assert "visibility === 'client'" in on_vis and "confirmAction(" in on_vis
     # 失效证据禁切 + 已处于该值禁用
-    assert "disabled={invalid || busy || vis === 'internal'}" in admin
-    assert "disabled={invalid || busy || vis === 'client'}" in admin
-    assert "const invalid = Boolean(item.invalidated_by)" in admin
-    assert "const vis = item.visibility ?? 'internal'" in admin
+    assert "disabled={invalid || busy || vis === 'internal'}" in ev_panel
+    assert "disabled={invalid || busy || vis === 'client'}" in ev_panel
+    assert "const invalid = Boolean(item.invalidated_by)" in ev_panel
+    assert "const vis = item.visibility ?? 'internal'" in ev_panel
     # 两个切换按钮
-    assert "onSetVisibility(item.evidence_id, 'internal')" in admin
-    assert "onSetVisibility(item.evidence_id, 'client')" in admin
+    assert "onSetVisibility(item.evidence_id, 'internal')" in ev_panel
+    assert "onSetVisibility(item.evidence_id, 'client')" in ev_panel
 
 
 def test_admin_error_display_is_safe_code_and_message() -> None:
@@ -293,7 +304,7 @@ def test_admin_error_display_is_safe_code_and_message() -> None:
 
 def test_admin_ui_copy_says_internal_console_only() -> None:
     admin = _admin_block()
-    assert "仅内部 Console" in admin
+    assert "仅内部工作台" in admin
     assert "预览只读" in admin
     assert "发布必须显式点击并确认" in admin
 
@@ -369,74 +380,78 @@ def test_task115_types_declare_cr_shapes() -> None:
 
 def test_task115_app_imports_and_panel_copy() -> None:
     app = _app()
-    admin = _admin_block()
+    admin_view = _strip_comments((UI_SRC / "views" / "AdminView.tsx").read_text(encoding="utf-8"))
+    cr_panel = _strip_comments((UI_SRC / "components" / "ChangeRequestPanel.tsx").read_text(encoding="utf-8"))
     for fn in ("listChangeRequests", "assessChangeRequest", "emergencyLeadChangeRequest",
                "recordChangeRequestPostReview"):
         assert fn in app, fn
-    # 面板标题与加载
-    assert "CHANGE REQUESTS" in admin
-    assert "loadCrs()" in admin
-    assert "useEffect(() => {\n    loadPreview()\n    loadInvites()\n    loadCrs()" in admin
+    # 面板标题与加载（data-testid 稳定锚点）
+    assert 'data-testid="panel-change-requests"' in cr_panel
+    assert "变更单治理（CR）" in cr_panel
+    assert "loadCrs()" in admin_view
+    assert "useEffect(() => {\n    loadPreview()\n    loadInvites()\n    loadCrs()" in admin_view
     # 权限/语义文案：FDE 评估不自动批准客户、Lead 首签仅 emergency、复盘不替代客户审批
-    assert "FDE 评估不自动批准客户 CR" in admin
-    assert "FDE Lead 首签仅对 emergency 档" in admin
-    assert "紧急复盘为紧急变更批准后的内部记录，不替代客户审批" in admin
-    assert "仅内部 Console" in admin
+    assert "FDE 评估不自动批准客户 CR" in cr_panel
+    assert "FDE Lead 首签仅对 emergency 档" in cr_panel
+    assert "紧急复盘为紧急变更批准后的内部记录，不替代客户审批" in cr_panel
+    assert "仅内部工作台" in cr_panel
     # CR 操作区不提供客户身份选项（不允许选择 client 身份代签）
-    cr_ops = admin[admin.index("admin-cr__ops"):]
+    cr_ops = cr_panel[cr_panel.index("admin-cr__ops"):]
     for banned in ("client_approver", "client_reviewer", "client"):
         assert banned not in cr_ops, banned
     assert "不允许选择客户身份" in cr_ops
 
 
 def test_task115_actions_require_confirm_for_lead_and_are_not_auto() -> None:
-    admin = _admin_block()
+    admin_view = _strip_comments((UI_SRC / "views" / "AdminView.tsx").read_text(encoding="utf-8"))
+    cr_panel = _strip_comments((UI_SRC / "components" / "ChangeRequestPanel.tsx").read_text(encoding="utf-8"))
     # 三类动作不自动触发（useEffect 只加载列表）
-    eff = re.search(r"useEffect\(\(\) => \{(.*?)\}, \[engagementId\]\)", admin, re.S).group(1)
+    eff = re.search(r"useEffect\(\(\) => \{(.*?)\}, \[engagementId\]\)", admin_view, re.S).group(1)
     for fn in ("assessChangeRequest", "emergencyLeadChangeRequest", "recordChangeRequestPostReview"):
         assert fn not in eff, fn
-        assert admin.count(fn + "(") == 1, fn
+        assert cr_panel.count(fn + "(") == 1, fn
     # Lead 首签必须经 confirmAction 弹窗确认，并明确 FDE Lead 身份
-    lead = admin[admin.index("const onEmergencyLead = (event: React.FormEvent) => {"):admin.index("const onPostReview")]
+    lead = cr_panel[cr_panel.index("const onEmergencyLead = (event: React.FormEvent) => {"):cr_panel.index("const onPostReview")]
     assert "confirmAction(" in lead and "window.confirm(" not in lead
     assert "FDE Lead 身份" in lead and "不代表客户决定" in lead
     assert "emergencyLeadChangeRequest(engagementId, selectedCr.cr_id" in lead
     # 评估/复盘/首签均防重复提交
     for busy in ("assessBusy", "leadBusy", "reviewBusy"):
-        assert f"if (!selectedCr || {busy}) return" in admin, busy
-    assert "disabled={assessBusy || selectedCr.status !== 'requested'}" in admin
-    assert "disabled={leadBusy || !leadCanSubmit}" in admin
-    assert "disabled={reviewBusy || !reviewCanSubmit}" in admin
+        assert f"if (!selectedCr || {busy}) return" in cr_panel, busy
+    assert "disabled={assessBusy || selectedCr.status !== 'requested'}" in cr_panel
+    assert "disabled={leadBusy || !leadCanSubmit}" in cr_panel
+    assert "disabled={reviewBusy || !reviewCanSubmit}" in cr_panel
 
 
 def test_task115_error_display_and_refs_parsing() -> None:
-    admin = _admin_block()
-    for state in ("crsErr", "assessErr", "leadErr", "reviewErr"):
-        assert state in admin, state
-    assert "setCrsErr(errorText(cause))" in admin
-    assert "setAssessErr(errorText(cause))" in admin
-    assert "setLeadErr(errorText(cause))" in admin
-    assert "setReviewErr(errorText(cause))" in admin
+    admin_view = _strip_comments((UI_SRC / "views" / "AdminView.tsx").read_text(encoding="utf-8"))
+    cr_panel = _strip_comments((UI_SRC / "components" / "ChangeRequestPanel.tsx").read_text(encoding="utf-8"))
+    assert "crsErr" in admin_view and "setCrsErr(errorText(cause))" in admin_view
+    for state in ("assessErr", "leadErr", "reviewErr"):
+        assert state in cr_panel, state
+    assert "setAssessErr(errorText(cause))" in cr_panel
+    assert "setLeadErr(errorText(cause))" in cr_panel
+    assert "setReviewErr(errorText(cause))" in cr_panel
     # evidence_refs 文本 -> string[]（过滤空值）
     assert "function parseEvidenceRefs(text: string): string[]" in _app()
-    assert "parseEvidenceRefs(" in admin
-    assert "const refs = parseEvidenceRefs(reviewRefsText)" in admin
-    assert "evidence_refs: refs" in admin
+    assert "parseEvidenceRefs(" in cr_panel
+    assert "const refs = parseEvidenceRefs(reviewRefsText)" in cr_panel
+    assert "evidence_refs: refs" in cr_panel
     # 失败不吞错、不自动重试：只在 catch 里 setErr
-    assert ".catch((cause: unknown) => setAssessErr(errorText(cause)))" in admin
+    assert ".catch((cause: unknown) => setAssessErr(errorText(cause)))" in cr_panel
 
 
 def test_task115_cr_panel_does_not_touch_storage_or_url() -> None:
-    admin = _admin_block()
+    cr_panel = _strip_comments((UI_SRC / "components" / "ChangeRequestPanel.tsx").read_text(encoding="utf-8"))
     for banned in ("localStorage.", "sessionStorage", "document.cookie", "console.log(",
                    "console.error(", "window.location", "history.", "indexedDB"):
-        assert banned not in admin, banned
+        assert banned not in cr_panel, banned
     # token 仍只经 api.ts 既有 header/localStorage key
     api = _api()
     assert "headers['X-Console-Token'] = token" in api
     assert "bandi.console.token" in api
-    # CR 面板不用 section.panel（避免改变既有 TASK-114 三块 section.panel 结构）
-    assert '<div className="panel admin-cr">' in admin
+    # CR 面板不用 section.panel（保持三块 section.panel 结构稳定）
+    assert 'className="panel admin-cr"' in cr_panel
 
 
 def test_fde_ui_dist_is_gitignored() -> None:
@@ -453,11 +468,8 @@ def test_fde_ui_dist_is_gitignored() -> None:
 # ================================================================ F. TASK-117：TEMPLATES 面板（Template Catalog 只读）
 
 def _tpl_block() -> str:
-    """App.tsx 中 TEMPLATES 面板 JSX（从 `panel admin-tpl` 所在 div 到 CR 面板 div 前）。"""
-    admin = _admin_block()
-    start = admin.index('<div className="panel admin-tpl">')
-    end = admin.index('<div className="panel admin-cr">', start)
-    return admin[start:end]
+    """独立只读 TemplateCatalogPanel 组件源码。"""
+    return _strip_comments((UI_SRC / "components" / "TemplateCatalogPanel.tsx").read_text(encoding="utf-8"))
 
 
 def test_task117_api_templates_functions_are_read_only_get() -> None:
@@ -496,50 +508,51 @@ def test_task117_types_declare_template_shapes() -> None:
 
 def test_task117_app_panel_read_only_and_semantics() -> None:
     app = _app()
-    admin = _admin_block()
     panel = _tpl_block()
     for fn in ("listTemplates", "getTemplate"):
         assert fn in app, fn
-    # 进入管理页自动加载（只读），无写操作自动触发
-    assert "    loadTemplates()\n" in admin
-    # 标题/只读说明/空状态/CLI 保存提示
-    assert "TEMPLATES" in panel
-    assert "TEMPLATE CATALOG · READ-ONLY" in panel
-    assert "仅内部 Console" in panel
-    assert "eligible 是契约级评估（evaluate_template），不等于人工认证 / 对外承诺" in panel
+    # 进入面板自动加载（只读），无写操作自动触发
+    assert "loadTemplates()" in panel
+    # 标题/只读说明/空状态/CLI 保存提示（纯只读 + data-testid）
+    assert 'data-testid="panel-template-catalog"' in panel
+    assert "复用模板目录" in panel
+    assert "仅内部工作台" in panel
+    assert "不等于人工认证或对外承诺" in panel
     assert "scripts/fde_templates.py save" in panel
-    assert "尚无模板（用 scripts/fde_templates.py save 导入）" in panel
     # 列表列：等级/版本/owner/eligible/blocked_reasons/复用统计
     for text in ("row.template_id", "row.name", "row.level", "row.version", "row.owner",
                  "row.eligible", "row.blocked_reasons", "row.successful_reuses",
                  "row.distinct_customers", "row.feedback_ref_count"):
         assert text in panel, text
     # eligible=false 不得显示成已认证/合格
-    assert "eligible=true（契约评估合格）" in panel
-    assert "eligible=false（未满足契约门禁）" in panel
-    # 过滤：level / owner / customer / eligible_only
-    for label in ("LEVEL", "OWNER", "CUSTOMER", "ELIGIBLE_ONLY"):
-        assert f"<span>{label}</span>" in panel, label
+    assert "契约评估合格（eligible=true）" in panel
+    assert "未满足契约门禁（eligible=false）" in panel
+    # 过滤：level / owner / customer / eligible_only（稳定 data-testid）
+    for tid in ("tpl-filter-level", "tpl-filter-owner", "tpl-filter-customer", "tpl-filter-eligible"):
+        assert f'data-testid="{tid}"' in panel, tid
     # 过滤调 API（listTemplates 带过滤）
-    loader = admin[admin.index("const loadTemplates = () => {"):admin.index("const onViewTemplate")]
+    loader = panel[panel.index("const loadTemplates = () => {"):panel.index("const onViewTemplate")]
     for key in ("level: tplLevel", "owner: tplOwner", "customer: tplCustomer",
                 "eligible_only: tplEligibleOnly"):
         assert key in loader, key
     assert "if (filters?.eligible_only) params.set('eligible_only', '1')" in _api()
     # 详情：安全 JSON（<pre> + JSON.stringify），无 dangerouslySetInnerHTML
-    assert "<pre className=\"admin-tpl__json\">{JSON.stringify(tplDetail.template, null, 2)}</pre>" in panel
+    assert '<pre className="admin-tpl__json">{JSON.stringify(tplDetail.template, null, 2)}</pre>' in panel
     assert "dangerouslySetInnerHTML" not in app and ".innerHTML" not in app
     # 只读：无保存/认证/升级按钮，无 POST 调用
-    cleaned = panel.replace("不等于人工认证", "").replace("certified_solution（认证方案）", "")
+    cleaned = (
+        panel.replace("不等于人工认证或对外承诺", "")
+        .replace("认证方案（certified_solution）", "")
+    )
     for banned in ("保存模板", "认证", "升级", "publishRelease", "postJson"):
         assert banned not in cleaned, banned
-    assert "本面板为纯只读展示，不提供任何写入或状态变更入口" in panel
+    assert "不提供任何写入或状态变更入口" in panel
     # 详情失败安全错误 + 不写 storage / log / URL
-    assert "setTplDetailErr(errorText(cause))" in admin
-    assert "setTemplatesErr(errorText(cause))" in admin
+    assert "setTplDetailErr(errorText(cause))" in panel
+    assert "setTemplatesErr(errorText(cause))" in panel
     for banned in ("localStorage.", "sessionStorage", "document.cookie", "console.log(",
                    "console.error(", "window.location", "history."):
-        assert banned not in panel and banned not in loader, banned
+        assert banned not in panel, banned
 
 
 def test_task117_styles_define_template_classes() -> None:

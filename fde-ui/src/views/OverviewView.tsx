@@ -1,9 +1,14 @@
 import { useState } from 'react'
+import type React from 'react'
 import { activateEngagement, exportHandoverBundle, getHandoverReportHtml, saveSolutionManifest } from '../api'
 import { PocShadowPanels } from '../components/PocShadowPanels'
+import { SlideOverSheet } from '../components/SlideOverSheet'
 import { V04DeliveryPanels } from '../components/V04DeliveryPanels'
 import { VendorGovernancePanel } from '../components/VendorGovernancePanel'
+import { WorkspaceModule } from '../components/WorkspaceModule'
+import type { ModulePresentation } from '../components/WorkspaceModule'
 import {
+  BLOCKER_LABELS,
   EMPTY_GATES,
   EmptyState,
   errorText,
@@ -13,7 +18,6 @@ import {
   gatePhase,
   GateRow,
   goLiveLabel,
-  Panel,
 } from '../components/shared'
 import type {
   CustomizationTier,
@@ -25,59 +29,41 @@ import type {
   SolutionManifestExtension,
 } from '../types'
 
-const BLOCKER_LABELS: Record<string, string> = {
-  discovery_gate_blocked: 'Discovery 门禁未通过',
-  ard_missing: '未建 ARD',
-  ard_not_locked: 'ARD 未锁定',
-  ac_uncovered: '存在未覆盖 AC',
-  ard_revision_ahead_of_published: 'ARD 已修订未重新发布',
-  packet_missing: '缺少 GoLivePacket',
-  release_unpublished: '未发布客户版本',
-  client_signoff_pending: '等待客户双签',
-  emergency_post_review_overdue: '紧急变更复盘逾期',
-  shadow_gate_unmet: 'ShadowRun 硬门未通过',
-  capability_gate_blocked: '岗位能力门禁未通过',
-  handover_gate_unmet: '交接恢复演练未通过',
-  operate_config_incomplete: 'Operate 监控/回归底线未就位',
-  operating_profile_corrupt: '双视角配置文件损坏',
-  vendor_governance_corrupt: '供应商治理账本损坏',
-  vendor_receipt_corrupt: '外部回执字节完整性篡改或损坏',
-  vendor_benchmark_missing: '缺少已登记买方冻结评测基准',
-  vendor_submission_missing: '缺少已登记外部供应商提交',
-  vendor_verdict_rejected: '外部评测回执触发红线一票否决',
-  vendor_admission_pending: '等待独立复核人完成供应商绿灯准入',
-}
-
 export function OverviewView({
   detail,
-  summary,
   coverage,
   validEvidence,
+  highlightedAnchor = '',
   onArd,
   onEvidence,
   onChanged,
+  onNotify,
 }: {
   detail: EngagementDetail
   summary: EngagementSummary | null
   coverage: number
   validEvidence: Evidence[]
+  highlightedAnchor?: string
   onArd: () => void
   onEvidence: () => void
   onChanged?: () => void
+  onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
 }) {
   const openAcs = detail.acceptance.filter((item) => !item.covered)
   const invalid = detail.evidence.filter((item) => item.invalidated_by)
   const staleEvidence = detail.evidence.filter((item) => !item.invalidated_by && item.stale_after_ard_revision)
   const overdueIds = detail.readiness.emergency_post_review_overdue
   const gates: Gates = detail.gates ?? EMPTY_GATES
+  const discoveryPhase = gatePhase(gates.discovery)
+  const capabilityPhase = gatePhase(gates.capability)
   const handoverPhase = gatePhase(gates.handover)
   const intake = detail.intake
   const manifest = detail.solution_manifest ?? null
   const isDraft = detail.engagement.stage === 'draft'
   const deliveryGates = detail.delivery_gates
-  const activeBlockers = deliveryGates?.release_blockers ?? []
+  const phaseKey = detail.lifecycle?.internal_phase?.key ?? (isDraft ? 'phase0' : 'phase1')
 
-  // D-003 准入激活表单状态
+  // 准入激活表单状态
   const [ndaRef, setNdaRef] = useState(intake?.nda_ref ?? '')
   const [sowRef, setSowRef] = useState(intake?.sow_ref ?? '')
   const [clientDri, setClientDri] = useState(intake?.client_dri ?? '')
@@ -86,8 +72,8 @@ export function OverviewView({
   const [actErr, setActErr] = useState('')
   const [actMsg, setActMsg] = useState('')
 
-  // D-014 / D-015 SolutionManifest 编辑状态（v0.7 P1-7：保留完整 extensions 数组与 repo_ref/test_ref）
-  const [manifestOpen, setManifestOpen] = useState(false)
+  // SolutionManifest 右抽屉编辑状态（保留完整 extensions 数组与 repo_ref/test_ref）
+  const [manifestSheetOpen, setManifestSheetOpen] = useState(false)
   const [mVersion, setMVersion] = useState(manifest?.version ?? '0.1.0')
   const [mCoreVersion, setMCoreVersion] = useState(manifest?.core_version ?? '0.2.0')
   const [mTier, setMTier] = useState<CustomizationTier>(manifest?.customization_tier ?? 'L0')
@@ -107,28 +93,39 @@ export function OverviewView({
   const [mErr, setMErr] = useState('')
   const [mMsg, setMMsg] = useState('')
 
-  // v0.2-c 离线交接包导出状态
+  // 离线交接包 / 单文件离线验收报告导出
   const [bundleBusy, setBundleBusy] = useState(false)
   const [bundleErr, setBundleErr] = useState('')
   const [bundleMsg, setBundleMsg] = useState('')
-  // v1.3.0 单文件离线 HTML 验收报告导出状态
   const [reportBusy, setReportBusy] = useState(false)
   const [reportErr, setReportErr] = useState('')
   const [reportMsg, setReportMsg] = useState('')
-  // v2.0.0 阶段聚焦模式（默认按当前阶段展开必做面板，其余折叠，一键切换展开全部）
-  const [focusMode, setFocusMode] = useState(true)
-  const [advancedOpen, setAdvancedOpen] = useState(false)
-  const phaseKey = detail.lifecycle?.internal_phase?.key ?? (isDraft ? 'phase0' : 'phase1')
-  const isPhaseFocus = (panel: 'acceptance' | 'evidence' | 'gates' | 'handover' | 'intake' | 'manifest') => {
-    if (!focusMode) return true
-    if (phaseKey === 'phase0') return panel === 'intake' || panel === 'acceptance'
-    if (phaseKey === 'phase1') return panel === 'acceptance' || panel === 'gates' || panel === 'intake'
-    if (phaseKey === 'phase2') return panel === 'acceptance' || panel === 'evidence' || panel === 'gates'
-    if (phaseKey === 'phase3') return panel === 'gates' || panel === 'handover' || panel === 'manifest'
-    return panel === 'gates' || panel === 'handover' || panel === 'manifest'
-  }
+
+  // 动态暗舱聚焦 vs 一键展开全部模块
+  const [expandAll, setExpandAll] = useState(false)
   const ctxSummary = detail.context_ledger
   const acRunSummary = detail.ac_runs_summary
+
+  // 空客暗舱三态自动决策：阻塞/当前阶段焦点自动展开，通过项或历史项退居安静单行胶囊
+  const intakeState: ModulePresentation = isDraft ? 'focus' : 'historical'
+  const acState: ModulePresentation =
+    openAcs.length > 0 || detail.acceptance.length === 0 ? 'focus' : 'calm'
+  const anyGateAlert =
+    discoveryPhase === 'blocked' ||
+    discoveryPhase === 'corrupt' ||
+    capabilityPhase === 'blocked' ||
+    capabilityPhase === 'corrupt' ||
+    handoverPhase === 'blocked' ||
+    handoverPhase === 'corrupt' ||
+    Boolean(deliveryGates && (!deliveryGates.release_ready || !deliveryGates.operate_ready))
+  const gatesState: ModulePresentation = anyGateAlert || phaseKey === 'phase1' || phaseKey === 'phase2' ? 'focus' : 'calm'
+  // 交接准备：若已进入交付/运营期，或交接演练门禁已处于明确态（ready/blocked/corrupt），自动置顶展开
+  const handoverState: ModulePresentation =
+    phaseKey === 'phase3' || phaseKey === 'phase4' || handoverPhase !== 'none' ? 'focus' : 'calm'
+  const evidenceState: ModulePresentation =
+    phaseKey === 'phase2' || invalid.length > 0 || staleEvidence.length > 0 ? 'focus' : 'calm'
+  const manifestState: ModulePresentation =
+    manifest?.status === 'corrupt' || phaseKey === 'phase3' || phaseKey === 'phase4' ? 'focus' : 'calm'
 
   const onDownloadHtmlReport = () => {
     if (reportBusy) return
@@ -147,7 +144,9 @@ export function OverviewView({
         a.click()
         document.body.removeChild(a)
         URL.revokeObjectURL(url)
-        setReportMsg(`已生成脱敏离线 HTML 验收报告（SHA ${rep.report_sha256.slice(0, 12)}…，零外链）`)
+        const text = `已生成脱敏离线验收报告（指纹 ${rep.report_sha256.slice(0, 12)}…，零外链）`
+        setReportMsg(text)
+        onNotify?.('ok', text)
       })
       .catch((cause: unknown) => setReportErr(errorText(cause)))
       .finally(() => setReportBusy(false))
@@ -161,9 +160,9 @@ export function OverviewView({
     exportHandoverBundle(detail.engagement.engagement_id, false)
       .then((res) => {
         const b = res.bundle
-        setBundleMsg(
-          `离线交接包已导出：${b.filename}（${b.file_count} 文件，SHA ${b.bundle_sha256.slice(0, 12)}，可用 scripts/fde.py handover-verify 离线验真）`,
-        )
+        const text = `离线交接包已导出：${b.filename}（${b.file_count} 文件，指纹 ${b.bundle_sha256.slice(0, 12)}…，支持离线验真）`
+        setBundleMsg(text)
+        onNotify?.('ok', text)
       })
       .catch((cause: unknown) => setBundleErr(errorText(cause)))
       .finally(() => setBundleBusy(false))
@@ -182,7 +181,9 @@ export function OverviewView({
       compliance_path: compliancePath.trim(),
     })
       .then(() => {
-        setActMsg('D-003 准入校验通过，已激活进入 Discovery（phase1 签认已入事件账）。')
+        const text = '四项准入校验通过，已激活进入发现阶段。'
+        setActMsg(text)
+        onNotify?.('ok', text)
         onChanged?.()
       })
       .catch((cause: unknown) => setActErr(errorText(cause)))
@@ -213,10 +214,10 @@ export function OverviewView({
       runbook_ref: mRunbook.trim(),
     })
       .then((res) => {
-        setMMsg(
-          `SolutionManifest v${res.solution_manifest.version} 已保存（${res.solution_manifest.customization_tier}，跟随核心升级：${res.solution_manifest.upgrade_supported ? '支持' : '不支持/L3 Fork'}）。`,
-        )
-        setManifestOpen(false)
+        const text = `交付物清单 v${res.solution_manifest.version} 已保存（${res.solution_manifest.customization_tier}，跟随核心升级：${res.solution_manifest.upgrade_supported ? '支持' : '不支持/独立分支'}）。`
+        setMMsg(text)
+        onNotify?.('ok', text)
+        setManifestSheetOpen(false)
         onChanged?.()
       })
       .catch((cause: unknown) => setMErr(errorText(cause)))
@@ -236,64 +237,113 @@ export function OverviewView({
   }
 
   return (
-    <div className="overview">
-      <section className="command">
-        <div className="command__beam" />
-        <div className="command__main">
-          <span className="command__label">
-            NEXT HUMAN DECISION · {detail.lifecycle?.internal_phase?.label ?? detail.engagement.stage.toUpperCase()}
+    <div className="overview" data-testid="view-overview">
+      <div className="overview-toolbar">
+        <div className="overview-toolbar__stats">
+          <span className="pill">
+            上下文事实 <b>{ctxSummary?.active_facts_count ?? 0}</b> · 待确认 <b>{ctxSummary?.open_questions_count ?? 0}</b>
           </span>
-          <h2>
-            {summary?.next_action === '进入运营复查' && deliveryGates && !deliveryGates.operate_ready
-              ? '待补齐交付与运营硬门'
-              : (summary?.next_action ?? '补齐项目基线')}
-          </h2>
-          <p>
-            {openAcs.length
-              ? `还有 ${openAcs.length} 条 AC 没有可核证据；先补证据，再谈上线。`
-              : activeBlockers.length
-                ? `当前放行阻塞（${activeBlockers.length} 项）：${activeBlockers.map((b) => BLOCKER_LABELS[b] ?? b).join('、')}。`
-                : '所有交付放行硬门已满足；请核对 Operate 监控与复盘状态。'}
-          </p>
-          <div className="command__actions">
-            <button type="button" onClick={onArd}>查看需求契约</button>
-            <button type="button" onClick={onEvidence}>检查证据链</button>
-            <button type="button" onClick={onDownloadHtmlReport} disabled={reportBusy}>
-              {reportBusy ? '生成报告中…' : '导出离线 HTML 报告'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setFocusMode((v) => {
-                  const next = !v
-                  setAdvancedOpen(!next)
-                  return next
-                })
-              }}
-            >
-              {focusMode ? `阶段聚焦（${phaseKey.toUpperCase()}）· 点此展开全部` : '已展开全部 · 切回阶段聚焦'}
-            </button>
-          </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.6rem', marginTop: '0.45rem', fontSize: '0.78rem', opacity: 0.9 }}>
-            <span>
-              上下文台账：事实 <b>{ctxSummary?.active_facts_count ?? 0}</b> · 待确认 <b>{ctxSummary?.open_questions_count ?? 0}</b> · 回查提醒 <b>{ctxSummary?.open_impact_alerts_count ?? 0}</b>
-            </span>
-            <span>
-              AC AI 执行：总 <b>{acRunSummary?.total_count ?? 0}</b> · 待复核 <b>{acRunSummary?.pending_review_count ?? 0}</b> · 已晋升 <b>{acRunSummary?.promoted_count ?? 0}</b>
-            </span>
-          </div>
-          {reportErr && <p className="admin-error" style={{ marginTop: '0.4rem' }}>{reportErr}</p>}
-          {reportMsg && <p className="admin-ok" style={{ marginTop: '0.4rem' }}>{reportMsg}</p>}
+          {(ctxSummary?.open_impact_alerts_count ?? 0) > 0 && (
+            <span className="pill pill--warn">口径回查 {ctxSummary?.open_impact_alerts_count}</span>
+          )}
+          <span className="pill">
+            AI 工位：总 <b>{acRunSummary?.total_count ?? 0}</b> · 待复核 <b>{acRunSummary?.pending_review_count ?? 0}</b> · 已转证据 <b>{acRunSummary?.promoted_count ?? 0}</b>
+          </span>
         </div>
-        <div className="command__ring">
-          <span>{coverage}%</span>
-          <small>AC READY</small>
+        <div className="overview-toolbar__actions">
+          <button className="ghost-btn" type="button" onClick={onArd}>
+            资料与需求
+          </button>
+          <button className="ghost-btn" type="button" onClick={onEvidence}>
+            AI 工位与证据
+          </button>
+          <button className="ghost-btn" type="button" onClick={onDownloadHtmlReport} disabled={reportBusy}>
+            {reportBusy ? '生成报告中…' : '导出离线验收报告'}
+          </button>
+          <button
+            className="ghost-btn"
+            type="button"
+            onClick={() => setExpandAll((v) => !v)}
+            data-testid="overview-expand-all-btn"
+          >
+            {expandAll ? '切回暗舱聚焦' : '展开全部模块'}
+          </button>
         </div>
-      </section>
+      </div>
+
+      {reportErr && <p className="admin-error">{reportErr}</p>}
+      {reportMsg && <p className="admin-ok">{reportMsg}</p>}
 
       <div className="overview__grid">
-        {isPhaseFocus('acceptance') && (
-        <Panel title="ACCEPTANCE READINESS" kicker="CONTRACT / AC">
+        <WorkspaceModule
+          id="module-intake"
+          testId="module-intake"
+          title="立项准入核对"
+          kicker="合规隔离门禁 · 草稿转激活"
+          state={intakeState}
+          forceExpanded={expandAll}
+          highlighted={highlightedAnchor === 'module-intake'}
+          badge={isDraft ? '待激活' : '已激活'}
+          badgeTone={isDraft ? 'danger' : 'ok'}
+          summary={
+            isDraft
+              ? '项目处于草稿隔离态，需补齐 NDA / SOW / 客户负责人 / 合规路径'
+              : `已激活 · 客户负责人 ${intake?.client_dri || '历史项目'} · 合规路径 ${intake?.compliance_path || '已登记'}`
+          }
+        >
+          {actErr && <p className="admin-error">激活失败：{actErr}</p>}
+          {actMsg && <p className="admin-ok">{actMsg}</p>}
+          {isDraft ? (
+            <form className="admin-form" onSubmit={onActivate} data-testid="intake-activate-form">
+              <p className="note">草稿态不可接入客户数据或派发生产任务；补齐四项准入后激活进入发现阶段。</p>
+              <label className="admin-field">
+                <span>NDA 引用 *</span>
+                <input value={ndaRef} onChange={(e) => setNdaRef(e.target.value)} placeholder="如 NDA-2026-001" required />
+              </label>
+              <label className="admin-field">
+                <span>SOW 引用 *</span>
+                <input value={sowRef} onChange={(e) => setSowRef(e.target.value)} placeholder="如 SOW-2026-001" required />
+              </label>
+              <label className="admin-field">
+                <span>客户负责人（DRI）*</span>
+                <input value={clientDri} onChange={(e) => setClientDri(e.target.value)} placeholder="如 zhang@acme.com" required />
+              </label>
+              <label className="admin-field">
+                <span>安全合规路径 *</span>
+                <input value={compliancePath} onChange={(e) => setCompliancePath(e.target.value)} placeholder="如 脱敏离线包+私有化部署" required />
+              </label>
+              <button className="admin-btn admin-btn--primary" type="submit" disabled={actBusy}>
+                {actBusy ? '校验激活中…' : '补齐准入并激活'}
+              </button>
+            </form>
+          ) : (
+            <ul className="packet-list">
+              <li><span>NDA 协议</span><b>{intake?.nda_ref || '未补录（历史项目）'}</b></li>
+              <li><span>SOW 说明书</span><b>{intake?.sow_ref || '—'}</b></li>
+              <li><span>客户负责人</span><b>{intake?.client_dri || '—'}</b></li>
+              <li><span>合规路径</span><b>{intake?.compliance_path || '—'}</b></li>
+            </ul>
+          )}
+        </WorkspaceModule>
+
+        <WorkspaceModule
+          id="module-acceptance"
+          testId="module-acceptance"
+          title="验收标准就绪"
+          kicker="契约与证据覆盖"
+          state={acState}
+          forceExpanded={expandAll}
+          highlighted={highlightedAnchor === 'module-acceptance'}
+          badge={`${coverage}%（${detail.acceptance.length - openAcs.length}/${detail.acceptance.length}）`}
+          badgeTone={openAcs.length === 0 && detail.acceptance.length > 0 ? 'ok' : 'warn'}
+          summary={
+            detail.acceptance.length === 0
+              ? '尚未锁定验收标准'
+              : openAcs.length === 0
+                ? `全部 ${detail.acceptance.length} 条验收标准均有有效证据覆盖`
+                : `还有 ${openAcs.length} 条验收标准缺证据`
+          }
+        >
           <div className="ac-list">
             {detail.acceptance.map((ac) => (
               <div className={`ac ${ac.covered ? 'is-covered' : ''}`} key={ac.ac_id}>
@@ -303,62 +353,48 @@ export function OverviewView({
                   <small>{ac.verification}</small>
                 </div>
                 <span className={`ac__state ${ac.covered ? 'ok' : 'gap'}`}>
-                  {ac.covered ? 'EVIDENCED' : 'GAP'}
+                  {ac.covered ? '有证据' : '缺证据'}
                 </span>
               </div>
             ))}
             {!detail.acceptance.length && (
-              <EmptyState title="AC 还没锁定" body="先完成 ARD 的验收标准，否则不能正式构建。" />
+              <EmptyState title="验收标准尚未锁定" body="请先在「02 资料与需求」创建并锁定需求契约（ARD）。" />
             )}
           </div>
-        </Panel>
-        )}
+        </WorkspaceModule>
 
-        {isPhaseFocus('evidence') && (
-        <Panel title="EVIDENCE BUS" kicker="CHAIN OF CUSTODY">
-          <div className="stat-line">
-            <span>VALID</span>
-            <b>{String(validEvidence.length).padStart(2, '0')}</b>
-            <span>INVALIDATED</span>
-            <b className="is-warn">{String(invalid.length).padStart(2, '0')}</b>
-          </div>
-          <div className="evidence-mini">
-            {detail.evidence.slice(0, 4).map((evidence) => (
-              <div
-                className={evidence.invalidated_by || evidence.stale_after_ard_revision ? 'is-invalid' : ''}
-                key={evidence.evidence_id}
-              >
-                <span>
-                  {evidence.kind.toUpperCase()}
-                  {evidence.stale_after_ard_revision ? ' · STALE' : ''}
-                </span>
-                <b>{evidence.ref}</b>
-                <small>{evidence.ac_ids.join(' / ')}</small>
-              </div>
-            ))}
-            {!detail.evidence.length && <p className="note">还没有证据。先跑门禁/eval，再把引用挂到 AC。</p>}
-          </div>
-        </Panel>
-        )}
-
-        {isPhaseFocus('gates') && (
-        <Panel title="GATE / SHADOW" kicker="PROOF, NOT DEMO">
+        <WorkspaceModule
+          id="module-gates"
+          testId="module-gates"
+          title="门禁与放行状态"
+          kicker="以证据为准，不凭演示放行"
+          state={gatesState}
+          forceExpanded={expandAll}
+          highlighted={highlightedAnchor === 'module-gates'}
+          badge={deliveryGates?.release_ready ? '放行就绪' : '存在阻塞'}
+          badgeTone={deliveryGates?.release_ready ? 'ok' : 'warn'}
+          summary={
+            deliveryGates?.release_ready
+              ? '三段门禁与放行条件均已通过'
+              : `当前有 ${deliveryGates?.release_blockers?.length ?? 0} 项放行阻塞待清零`
+          }
+        >
           <div className="gate-strip">
-            <div><span>ARD</span><b>{detail.ard?.status === 'locked' ? 'LOCKED' : 'DRAFT'}</b></div>
-            <div><span>EVAL</span><b>{validEvidence.some((e) => e.kind === 'eval') ? '已关联' : '未验证'}</b></div>
-            <div><span>SHADOW</span><b>{detail.shadow_summary?.shadow_gate_ready ? 'READY' : validEvidence.some((e) => e.kind === 'shadow') ? '已关联' : '未验证'}</b></div>
-            <div><span>SIGN-OFF</span><b>{detail.readiness.client_approved ? 'SIGNED' : 'WAITING'}</b></div>
+            <div><span>需求契约</span><b>{detail.ard?.status === 'locked' ? '已锁定' : '草稿'}</b></div>
+            <div><span>评测证据</span><b>{validEvidence.some((e) => e.kind === 'eval') ? '已关联' : '未验证'}</b></div>
+            <div><span>影子运行</span><b>{detail.shadow_summary?.shadow_gate_ready ? '已通过' : validEvidence.some((e) => e.kind === 'shadow') ? '已关联' : '未验证'}</b></div>
+            <div><span>客户签字</span><b>{detail.readiness.client_approved ? '已签字' : '等待签字'}</b></div>
           </div>
           <div className="gate-list">
             <GateRow label="Discovery" gate={gates.discovery} metrics={gateMetrics('discovery', gates)} />
             <GateRow label="岗位能力" gate={gates.capability} metrics={gateMetrics('capability', gates)} />
             <GateRow label="交接演练" gate={gates.handover} metrics={gateMetrics('handover', gates)} />
           </div>
-          <div className="gate-strip" style={{ marginTop: '0.5rem' }}>
-            <div><span>客户已签认</span><b>{detail.readiness.client_approved ? 'YES' : 'NO'}</b></div>
-            <div><span>Portal 双签无逾期</span><b>{detail.readiness.ready ? 'YES' : 'NO'}</b></div>
-            <div><span>交付放行就绪</span><b>{deliveryGates?.release_ready ? 'READY' : 'BLOCKED'}</b></div>
-            <div><span>生产运营就绪</span><b>{deliveryGates?.operate_ready ? 'READY' : 'BLOCKED'}</b></div>
+          <div className="gate-strip mt-xs">
+            <div><span>客户已签认</span><b>{detail.readiness.client_approved ? '是' : '否'}</b></div>
+            <div><span>双签无逾期</span><b>{detail.readiness.ready ? '是' : '否'}</b></div>
+            <div><span>交付放行</span><b>{deliveryGates?.release_ready ? '就绪' : '阻塞'}</b></div>
+            <div><span>生产运营</span><b>{deliveryGates?.operate_ready ? '就绪' : '阻塞'}</b></div>
           </div>
           {deliveryGates && !deliveryGates.operate_ready && (
             <p className="note">
@@ -367,29 +403,37 @@ export function OverviewView({
           )}
           {detail.ard_revision_ahead_of_published && (
             <p className="warning">
-              当前 ARD 已修订且领先于客户已发布快照：旧快照签认不可自动覆盖新版本，请重新发布客户版本并重新签认。
+              当前需求契约已修订且领先于客户已发布快照：旧快照签认不可自动覆盖新版本，请重新发布客户版本并重新签认。
             </p>
           )}
           {staleEvidence.length > 0 && (
             <p className="warning">
-              有 {staleEvidence.length} 条证据在 ARD 修订后已过时（AC 文本或验证方式变更），不再计入覆盖率。
+              有 {staleEvidence.length} 条证据在需求修订后已过时（验收文本或验证方式变更），不再计入覆盖率。
             </p>
           )}
           {detail.readiness.emergency_overdue && (
             <p className="warning">
               紧急变更复盘逾期（涉及 {overdueIds.length ? overdueIds.join('、') : '—'}）：
-              客户已签认且已放行不撤销；阻止进入 Operate 与下一次 release publish，
-              请先用 cr post-review 登记复盘后恢复。
+              客户已签认且已放行不撤销；阻止进入运营与下一次发布，请先在「04 发布与签收」登记复盘后恢复。
             </p>
           )}
           {invalid.length > 0 && (
-            <p className="warning">变更后有 {invalid.length} 条旧证据失效；必须重新验证，不能直接上线。</p>
+            <p className="warning">变更后有 {invalid.length} 条旧证据已标记失效；必须重新验证，不能直接上线。</p>
           )}
-        </Panel>
-        )}
+        </WorkspaceModule>
 
-        {isPhaseFocus('handover') && (
-        <Panel title="HANDOVER" kicker="CUSTOMER CAN RUN IT" action={
+        <WorkspaceModule
+          id="module-handover"
+          testId="module-handover"
+          title="交接准备"
+          kicker="确保客户接得住、跑得稳"
+          state={handoverState}
+          forceExpanded={expandAll}
+          highlighted={highlightedAnchor === 'module-handover'}
+          badge={GATE_PHASE_TEXT[handoverPhase]}
+          badgeTone={handoverPhase === 'ready' ? 'ok' : handoverPhase === 'none' ? 'neutral' : 'danger'}
+          summary={`交接恢复演练：${GATE_PHASE_TEXT[handoverPhase]} · 客户签字：${goLiveLabel(detail.readiness.go_live_state)}`}
+          action={
             <button className="admin-btn" type="button" onClick={onExportBundle} disabled={bundleBusy}>
               {bundleBusy ? '导出中…' : '导出交接包'}
             </button>
@@ -398,15 +442,15 @@ export function OverviewView({
           {bundleErr && <p className="admin-error">导出失败：{bundleErr}</p>}
           {bundleMsg && <p className="admin-ok">{bundleMsg}</p>}
           <ul className="checklist">
-            <li className={detail.packet ? 'is-ok' : ''}>GoLivePacket</li>
+            <li className={detail.packet ? 'is-ok' : ''}>上线交付包（GoLivePacket）</li>
             <li>
-              Runbook / 回滚
+              运维手册 / 回滚脚本
               {validEvidence.some((e) => e.kind === 'runbook') ? '（已关联，未验证）' : ''}
             </li>
             <li className={detail.readiness.client_approved ? 'is-ok' : ''}>
               客户 owner 签字（{goLiveLabel(detail.readiness.go_live_state)}）
             </li>
-            <li className={gateItemClass(gates.handover)}>
+            <li className={gateItemClass(gates.handover)} data-gate-phase={handoverPhase}>
               交接恢复演练（{GATE_PHASE_TEXT[handoverPhase]}）
               {handoverPhase === 'none' && '：未开始 / 未生成'}
               {handoverPhase === 'corrupt' && '：门禁文件损坏'}
@@ -424,181 +468,203 @@ export function OverviewView({
                 ` · v${gates.handover.latest_version}`}
             </li>
           </ul>
-        </Panel>
-        )}
+        </WorkspaceModule>
 
-        {isPhaseFocus('intake') && (
-        <Panel
-          title="INTAKE GATE"
-          kicker="D-003 DRAFT → ACTIVE"
-          action={<span className={`status-chip status-chip--${isDraft ? 'draft' : 'locked'}`}>{isDraft ? 'DRAFT' : 'ACTIVE'}</span>}
+        <WorkspaceModule
+          id="module-evidence-mini"
+          testId="module-evidence-mini"
+          title="近期证据动态"
+          kicker="可追溯证据账链"
+          state={evidenceState}
+          forceExpanded={expandAll}
+          highlighted={highlightedAnchor === 'module-evidence-mini'}
+          badge={`有效 ${validEvidence.length} · 失效 ${invalid.length}`}
+          badgeTone={validEvidence.length > 0 && invalid.length === 0 ? 'ok' : 'warn'}
+          summary={`当前有效证据 ${validEvidence.length} 条，已标记失效 ${invalid.length} 条`}
         >
-          {actErr && <p className="admin-error">激活失败：{actErr}</p>}
-          {actMsg && <p className="admin-ok">{actMsg}</p>}
-          {isDraft ? (
-            <form className="admin-form" onSubmit={onActivate}>
-              <p className="note">Draft 态不可接客户数据或派发生产任务；补齐四项准入后激活进入 Discovery。</p>
-              <label className="admin-field">
-                <span>NDA 引用 *</span>
-                <input value={ndaRef} onChange={(e) => setNdaRef(e.target.value)} placeholder="如 NDA-2026-001" required />
-              </label>
-              <label className="admin-field">
-                <span>SOW 引用 *</span>
-                <input value={sowRef} onChange={(e) => setSowRef(e.target.value)} placeholder="如 SOW-2026-001" required />
-              </label>
-              <label className="admin-field">
-                <span>客户 DRI *</span>
-                <input value={clientDri} onChange={(e) => setClientDri(e.target.value)} placeholder="如 zhang@acme.com" required />
-              </label>
-              <label className="admin-field">
-                <span>安全合规路径 *</span>
-                <input value={compliancePath} onChange={(e) => setCompliancePath(e.target.value)} placeholder="如 脱敏离线包+私有化部署" required />
-              </label>
-              <button className="admin-btn admin-btn--primary" type="submit" disabled={actBusy}>
-                {actBusy ? '校验激活中…' : '补齐准入并激活'}
-              </button>
-            </form>
-          ) : (
-            <ul className="packet-list">
-              <li><span>NDA</span><b>{intake?.nda_ref || '未补录（历史项目）'}</b></li>
-              <li><span>SOW</span><b>{intake?.sow_ref || '—'}</b></li>
-              <li><span>客户 DRI</span><b>{intake?.client_dri || '—'}</b></li>
-              <li><span>合规路径</span><b>{intake?.compliance_path || '—'}</b></li>
-            </ul>
-          )}
-        </Panel>
-        )}
+          <div className="stat-line">
+            <span>有效证据</span>
+            <b>{String(validEvidence.length).padStart(2, '0')}</b>
+            <span>已标记失效</span>
+            <b className="is-warn">{String(invalid.length).padStart(2, '0')}</b>
+          </div>
+          <div className="evidence-mini">
+            {detail.evidence.slice(0, 4).map((evidence) => (
+              <div
+                className={evidence.invalidated_by || evidence.stale_after_ard_revision ? 'is-invalid' : ''}
+                key={evidence.evidence_id}
+              >
+                <span>
+                  {evidence.kind.toUpperCase()}
+                  {evidence.stale_after_ard_revision ? ' · 已过时' : ''}
+                </span>
+                <b>{evidence.ref}</b>
+                <small>{evidence.ac_ids.join(' / ')}</small>
+              </div>
+            ))}
+            {!detail.evidence.length && <p className="note">还没有证据。请先在「03 AI 工位与证据」补齐可核证据。</p>}
+          </div>
+        </WorkspaceModule>
 
-        {isPhaseFocus('manifest') && (
-        <Panel
-          title="SOLUTION MANIFEST"
-          kicker="D-014 / D-015 / D-038"
+        <WorkspaceModule
+          id="module-manifest"
+          testId="module-manifest"
+          title="交付物清单（SolutionManifest）"
+          kicker="定制层级与回滚基线"
+          state={manifestState}
+          forceExpanded={expandAll}
+          highlighted={highlightedAnchor === 'module-manifest'}
+          badge={manifest?.status === 'valid' ? `v${manifest.version} · ${manifest.customization_tier}` : manifest?.status === 'corrupt' ? '文件损坏' : '未配置'}
+          badgeTone={manifest?.status === 'valid' ? 'ok' : manifest?.status === 'corrupt' ? 'danger' : 'neutral'}
+          summary={
+            manifest?.status === 'valid'
+              ? `交付版本 v${manifest.version} · 定制层级 ${manifest.customization_tier} · 回滚引用 ${manifest.rollback_ref}`
+              : '尚未声明交付物定制层级与回滚引用'
+          }
           action={
             <button
               className="admin-btn"
               type="button"
               onClick={() => {
                 setMErr('')
-                setManifestOpen((v) => !v)
+                setManifestSheetOpen(true)
               }}
+              data-testid="open-manifest-sheet-btn"
             >
-              {manifestOpen ? '收起' : manifest ? '编辑清单' : '+ 创建清单'}
+              {manifest ? '编辑清单' : '+ 创建清单'}
             </button>
           }
         >
           {mErr && <p className="admin-error">保存失败：{mErr}</p>}
           {mMsg && <p className="admin-ok">{mMsg}</p>}
           {manifest?.status === 'corrupt' && (
-            <p className="warning">solution-manifest.json 损坏（fail-closed）；请重新保存合法清单。</p>
+            <p className="warning">solution-manifest.json 损坏（已阻断）；请通过右侧抽屉重新保存合法清单。</p>
           )}
-          {manifest && manifest.status === 'valid' && !manifestOpen && (
+          {manifest && manifest.status === 'valid' && (
             <ul className="packet-list">
-              <li><span>交付版本 / Core</span><b>v{manifest.version} / core {manifest.core_version}</b></li>
+              <li><span>交付版本 / 核心版本</span><b>v{manifest.version} / core {manifest.core_version}</b></li>
               <li><span>定制层级 / 类型</span><b>{manifest.customization_tier} · {manifest.deliverable_kind}</b></li>
-              <li><span>核心升级支持</span><b>{manifest.upgrade_supported ? '支持（非 Fork）' : '不支持（L3 Fork）'}</b></li>
+              <li><span>跟随核心升级</span><b>{manifest.upgrade_supported ? '支持（非 Fork）' : '不支持（L3 Fork）'}</b></li>
               <li><span>回滚引用</span><b>{manifest.rollback_ref}</b></li>
               <li><span>扩展数量</span><b>{manifest.extensions?.length ?? 0}</b></li>
             </ul>
           )}
-          {!manifest && !manifestOpen && (
-            <p className="note">尚未配置 SolutionManifest。建议在进入交付/交接前声明 L0–L3 定制层级与回滚引用。</p>
+          {!manifest && (
+            <p className="note">尚未配置交付物清单。建议在进入交付/交接前声明 L0–L3 定制层级与回滚引用。</p>
           )}
-          {manifestOpen && (
-            <form className="admin-form" onSubmit={onSaveManifest}>
-              <label className="admin-field">
-                <span>交付物版本（SemVer）*</span>
-                <input value={mVersion} onChange={(e) => setMVersion(e.target.value)} placeholder="0.1.0" required />
-              </label>
-              <label className="admin-field">
-                <span>班底核心版本（SemVer）*</span>
-                <input value={mCoreVersion} onChange={(e) => setMCoreVersion(e.target.value)} placeholder="0.2.0" required />
-              </label>
-              <label className="admin-field">
-                <span>定制层级（D-014）</span>
-                <select value={mTier} onChange={(e) => setMTier(e.target.value as CustomizationTier)}>
-                  <option value="L0">L0 配置（推荐）</option>
-                  <option value="L1">L1 组合</option>
-                  <option value="L2">L2 扩展（需填扩展项）</option>
-                  <option value="L3">L3 Fork（不承诺跟随核心升级）</option>
-                </select>
-              </label>
-              <label className="admin-field">
-                <span>交付物类型（D-016）</span>
-                <select value={mKind} onChange={(e) => setMKind(e.target.value as DeliverableKind)}>
-                  <option value="agent_app">agent_app</option>
-                  <option value="workflow">workflow</option>
-                  <option value="integration">integration</option>
-                  <option value="mini_system">mini_system</option>
-                </select>
-              </label>
-              <label className="admin-field">
-                <span>回滚引用 / Tag *</span>
-                <input value={mRollback} onChange={(e) => setMRollback(e.target.value)} placeholder="如 git:v0.1.0 或 scripts/rollback.ps1" required />
-              </label>
-              <label className="admin-field">
-                <span>Runbook 引用</span>
-                <input value={mRunbook} onChange={(e) => setMRunbook(e.target.value)} placeholder="如 docs/runbook.md" />
-              </label>
-              <div className="admin-field">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span>扩展清单（保留全部扩展与 repo_ref / test_ref{mTier === 'L2' ? '，L2 至少 1 项' : ''}）</span>
-                  <button className="admin-btn" type="button" onClick={addExtensionRow}>
-                    + 新增扩展
-                  </button>
-                </div>
-                {mExtensions.map((ext, idx) => (
-                  <div key={idx} style={{ display: 'grid', gridTemplateColumns: '1fr 5rem 1fr 1fr auto', gap: '0.35rem', marginTop: '0.3rem' }}>
-                    <input
-                      value={ext.name}
-                      onChange={(e) => updateExtensionRow(idx, { name: e.target.value })}
-                      placeholder="扩展名"
-                      required={mTier === 'L2'}
-                    />
-                    <input
-                      value={ext.version}
-                      onChange={(e) => updateExtensionRow(idx, { version: e.target.value })}
-                      placeholder="0.1.0"
-                      required={mTier === 'L2'}
-                    />
-                    <input
-                      value={ext.repo_ref}
-                      onChange={(e) => updateExtensionRow(idx, { repo_ref: e.target.value })}
-                      placeholder="repo_ref"
-                    />
-                    <input
-                      value={ext.test_ref}
-                      onChange={(e) => updateExtensionRow(idx, { test_ref: e.target.value })}
-                      placeholder="test_ref"
-                    />
-                    <button className="admin-btn" type="button" onClick={() => removeExtensionRow(idx)}>
-                      删
-                    </button>
-                  </div>
-                ))}
-              </div>
-              <button className="admin-btn admin-btn--primary" type="submit" disabled={mBusy}>
-                {mBusy ? '保存中…' : '保存 SolutionManifest'}
-              </button>
-            </form>
-          )}
-        </Panel>
-        )}
+        </WorkspaceModule>
       </div>
 
-      <details
-        open={advancedOpen}
-        onToggle={(ev) => setAdvancedOpen((ev.currentTarget as HTMLDetailsElement).open)}
-        style={{ marginTop: '1rem' }}
+      <SlideOverSheet
+        open={manifestSheetOpen}
+        busy={mBusy}
+        title={manifest ? '编辑交付物清单' : '创建交付物清单'}
+        kicker="SolutionManifest · 定制边界与回滚基线"
+        testId="sheet-solution-manifest"
+        width="lg"
+        onClose={() => setManifestSheetOpen(false)}
       >
-        <summary style={{ cursor: 'pointer', fontSize: '0.85rem', fontWeight: 600, opacity: 0.85, marginBottom: '0.75rem' }}>
-          进阶治理面板（POC Contract · Shadow/Rollout · Data Opportunity · Scorecard &amp; Operate · 供应商治理 · 点击展开/折叠）
-        </summary>
+        <form className="admin-form" onSubmit={onSaveManifest} data-testid="manifest-form">
+          <label className="admin-field">
+            <span>交付物版本（SemVer）*</span>
+            <input value={mVersion} onChange={(e) => setMVersion(e.target.value)} placeholder="0.1.0" required />
+          </label>
+          <label className="admin-field">
+            <span>班底核心版本（SemVer）*</span>
+            <input value={mCoreVersion} onChange={(e) => setMCoreVersion(e.target.value)} placeholder="0.2.0" required />
+          </label>
+          <label className="admin-field">
+            <span>定制层级</span>
+            <select value={mTier} onChange={(e) => setMTier(e.target.value as CustomizationTier)}>
+              <option value="L0">L0 配置（推荐）</option>
+              <option value="L1">L1 组合</option>
+              <option value="L2">L2 扩展（需填扩展项）</option>
+              <option value="L3">L3 独立分支（不承诺跟随核心升级）</option>
+            </select>
+          </label>
+          <label className="admin-field">
+            <span>交付物类型</span>
+            <select value={mKind} onChange={(e) => setMKind(e.target.value as DeliverableKind)}>
+              <option value="agent_app">AI 应用（agent_app）</option>
+              <option value="workflow">工作流（workflow）</option>
+              <option value="integration">系统集成（integration）</option>
+              <option value="mini_system">轻量系统（mini_system）</option>
+            </select>
+          </label>
+          <label className="admin-field">
+            <span>回滚引用 / Tag *</span>
+            <input value={mRollback} onChange={(e) => setMRollback(e.target.value)} placeholder="如 git:v0.1.0 或 scripts/rollback.ps1" required />
+          </label>
+          <label className="admin-field">
+            <span>运维手册（Runbook）引用</span>
+            <input value={mRunbook} onChange={(e) => setMRunbook(e.target.value)} placeholder="如 docs/runbook.md" />
+          </label>
+          <div className="admin-field">
+            <div className="row-between">
+              <span>扩展清单（保留 repo_ref / test_ref{mTier === 'L2' ? '，L2 至少 1 项' : ''}）</span>
+              <button className="admin-btn" type="button" onClick={addExtensionRow}>
+                + 新增扩展
+              </button>
+            </div>
+            {mExtensions.map((ext, idx) => (
+              <div key={idx} className="ext-row mt-xs">
+                <input
+                  value={ext.name}
+                  onChange={(e) => updateExtensionRow(idx, { name: e.target.value })}
+                  placeholder="扩展名"
+                  required={mTier === 'L2'}
+                />
+                <input
+                  value={ext.version}
+                  onChange={(e) => updateExtensionRow(idx, { version: e.target.value })}
+                  placeholder="0.1.0"
+                  required={mTier === 'L2'}
+                />
+                <input
+                  value={ext.repo_ref}
+                  onChange={(e) => updateExtensionRow(idx, { repo_ref: e.target.value })}
+                  placeholder="repo_ref"
+                />
+                <input
+                  value={ext.test_ref}
+                  onChange={(e) => updateExtensionRow(idx, { test_ref: e.target.value })}
+                  placeholder="test_ref"
+                />
+                <button className="admin-btn" type="button" onClick={() => removeExtensionRow(idx)}>
+                  删
+                </button>
+              </div>
+            ))}
+          </div>
+          {mErr && <p className="admin-error">保存失败：{mErr}</p>}
+          <div className="admin-row__actions">
+            <button className="admin-btn admin-btn--primary" type="submit" disabled={mBusy}>
+              {mBusy ? '保存中…' : '保存交付物清单'}
+            </button>
+            <button className="admin-btn" type="button" onClick={() => setManifestSheetOpen(false)}>
+              取消
+            </button>
+          </div>
+        </form>
+      </SlideOverSheet>
+
+      <WorkspaceModule
+        id="module-advanced-governance"
+        testId="module-advanced-governance"
+        title="进阶治理面板"
+        kicker="POC 合同 · 影子运行 · 数据机会地图 · 七维记分卡 · 供应商治理"
+        state="calm"
+        forceExpanded={expandAll}
+        highlighted={highlightedAnchor === 'module-advanced-governance'}
+        summary="按需展开查看 POC 合同、Shadow/Rollout、Data Opportunity Map、七维记分卡与外部供应商治理"
+        className="mt-md"
+      >
         <div className="overview__grid">
           <PocShadowPanels detail={detail} onChanged={onChanged} />
           <V04DeliveryPanels detail={detail} onChanged={onChanged} />
           <VendorGovernancePanel detail={detail} onChanged={onChanged} />
         </div>
-      </details>
+      </WorkspaceModule>
     </div>
   )
 }

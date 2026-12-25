@@ -1,97 +1,197 @@
 import type { EngagementDetail } from '../types'
 
-type TargetView = 'overview' | 'ard' | 'evidence' | 'admin'
+export type TargetView = 'overview' | 'ard' | 'evidence' | 'admin'
 
-interface GuidedStep {
+export interface TimeoutCheckItem {
+  label: string
+  done: boolean
+}
+
+export interface GuidedStep {
   tone: 'ready' | 'warn' | 'blocked'
   kicker: string
   headline: string
   detail: string
   actionLabel: string
   targetView: TargetView
+  anchorId: string
+  timeoutName: string
+  checks: TimeoutCheckItem[]
 }
 
-function resolveNextStep(detail: EngagementDetail, coverage: number): GuidedStep {
+/**
+ * 唯一下一步投影函数：
+ * 将阶段聚焦、待复核 AI 执行、口径回查提醒、发布/运营阻塞与 WHO 三道核查表
+ * （立项核对 / 发布双签 / 交接接管）合并为单一权威投影，消除“指引条与主画布分裂”。
+ */
+export function resolveNextStep(detail: EngagementDetail, coverage: number): GuidedStep {
   const stage = detail.engagement.stage
   const blockers = detail.delivery_gates?.release_blockers ?? []
   const opBlockers = detail.delivery_gates?.operate_blockers ?? []
+  const pendingAiReviews = detail.ac_runs_summary?.pending_review_count ?? 0
+  const openImpactAlerts = detail.context_ledger?.open_impact_alerts_count ?? 0
+  const intake = detail.intake
+
+  const intakeChecks: TimeoutCheckItem[] = [
+    { label: 'NDA 引用', done: Boolean(intake?.nda_ref) },
+    { label: 'SOW 引用', done: Boolean(intake?.sow_ref) },
+    { label: '客户负责人', done: Boolean(intake?.client_dri) },
+    { label: '合规路径', done: Boolean(intake?.compliance_path) },
+  ]
+
+  const releaseChecks: TimeoutCheckItem[] = [
+    { label: '需求契约已锁版', done: detail.ard?.status === 'locked' },
+    { label: '验收证据全覆盖', done: detail.acceptance.length > 0 && !blockers.includes('ac_uncovered') },
+    { label: '上线交付包就绪', done: Boolean(detail.packet) && !blockers.includes('packet_missing') },
+    { label: '客户门户双签', done: Boolean(detail.readiness.client_approved) },
+  ]
+
+  const handoverChecks: TimeoutCheckItem[] = [
+    { label: '交付放行就绪', done: Boolean(detail.delivery_gates?.release_ready) },
+    {
+      label: '交接恢复演练',
+      done: Boolean(detail.gates?.handover?.status === 'ready' && detail.gates?.handover?.ready === true),
+    },
+    { label: '交付物清单与回滚', done: Boolean(detail.solution_manifest?.rollback_ref) },
+    { label: '运营监控底线', done: Boolean(detail.delivery_gates?.operate_ready) },
+  ]
 
   if (stage === 'draft') {
     return {
       tone: 'blocked',
-      kicker: 'NEXT ACTION · PHASE 0 INTAKE',
-      headline: '完成 D-003 四项合规准入激活',
-      detail: '项目当前处于草稿隔离态（禁止派单），请先补齐 NDA、SOW、客户 DRI 与合规路径。',
-      actionLabel: '前往作战台激活',
+      kicker: '下一步 · 立项准入核对',
+      headline: '补齐四项准入材料并激活项目',
+      detail: '项目当前处于草稿隔离态（禁止派发生产任务），请补齐 NDA、SOW、客户负责人与合规路径。',
+      actionLabel: '前往补齐准入',
       targetView: 'overview',
+      anchorId: 'module-intake',
+      timeoutName: '立项核对清单',
+      checks: intakeChecks,
     }
   }
+
+  if (openImpactAlerts > 0) {
+    return {
+      tone: 'warn',
+      kicker: '下一步 · 口径变更回查',
+      headline: `处理 ${openImpactAlerts} 条业务口径订正影响回查`,
+      detail: '已有业务事实发生订正并波及验收标准，请先在「02 资料与需求」完成核对确认。',
+      actionLabel: '前往核对口径',
+      targetView: 'ard',
+      anchorId: 'module-context-ledger',
+      timeoutName: '发布双签清单',
+      checks: releaseChecks,
+    }
+  }
+
   if (blockers.includes('ard_missing') || blockers.includes('ard_not_locked')) {
     return {
       tone: 'warn',
-      kicker: 'NEXT ACTION · REQUIREMENT CONTRACT',
-      headline: blockers.includes('ard_missing') ? '创建首版需求契约（ARD）' : '锁定当前 ARD 验收基线',
-      detail: '未锁定的 ARD 无法形成可追溯的 AC 覆盖与客户快照基线。',
-      actionLabel: '前往需求契约',
+      kicker: '下一步 · 需求契约锁版',
+      headline: blockers.includes('ard_missing') ? '起草首版需求契约（ARD）' : '锁定当前需求契约验收基线',
+      detail: '未锁定的需求契约无法作为验收覆盖统计与客户门户发布基线。',
+      actionLabel: '前往资料与需求',
       targetView: 'ard',
+      anchorId: 'module-ard-contract',
+      timeoutName: '发布双签清单',
+      checks: releaseChecks,
     }
   }
+
+  if (pendingAiReviews > 0) {
+    return {
+      tone: 'warn',
+      kicker: '下一步 · 独立复核（四眼原则）',
+      headline: `复核 ${pendingAiReviews} 项待审 AI 员工执行结果`,
+      detail: '已有 AI 员工完成验收任务待独立复核人审阅，复核通过后即可一键转为正式内部证据。',
+      actionLabel: '前往 AI 工位复核',
+      targetView: 'evidence',
+      anchorId: 'module-ac-worker',
+      timeoutName: '发布双签清单',
+      checks: releaseChecks,
+    }
+  }
+
   if (blockers.includes('ac_uncovered') || blockers.includes('packet_missing')) {
     return {
       tone: 'warn',
-      kicker: 'NEXT ACTION · EVIDENCE & PACKET',
+      kicker: '下一步 · 证据链与上线包',
       headline: blockers.includes('ac_uncovered')
-        ? `补齐剩余验收证据（当前 AC 覆盖 ${coverage}%）`
-        : '组装 GoLivePacket 交付清单',
-      detail: '记录确定性评测或任务证据并关联对应 AC，确保放行证据链完整。',
-      actionLabel: '前往证据链',
+        ? `补齐剩余验收证据（当前验收覆盖 ${coverage}%）`
+        : '组装上线交付包',
+      detail: '派发 AI 员工或登记确定性评测证据并关联验收标准，确保放行证据链完整。',
+      actionLabel: '前往 AI 工位与证据',
       targetView: 'evidence',
+      anchorId: blockers.includes('ac_uncovered') ? 'module-evidence-chain' : 'module-golive-packet',
+      timeoutName: '发布双签清单',
+      checks: releaseChecks,
     }
   }
+
   if (
     blockers.includes('release_unpublished') ||
     blockers.includes('ard_revision_ahead_of_published') ||
     blockers.includes('client_signoff_pending') ||
     blockers.includes('emergency_post_review_overdue')
   ) {
+    const isEmergency = blockers.includes('emergency_post_review_overdue')
     return {
-      tone: 'warn',
-      kicker: 'NEXT ACTION · PORTAL RELEASE & SIGNOFF',
-      headline: blockers.includes('client_signoff_pending')
-        ? '跟进客户 Portal 业务/风控双签'
-        : '在管理台显式发布客户可见快照',
-      detail: '先核对证据 visibility=client 白名单，再经由管理台显式发布不可变快照并签发一次性邀请链接。',
-      actionLabel: '前往管理台',
+      tone: isEmergency ? 'blocked' : 'warn',
+      kicker: '下一步 · 客户门户发布与双签',
+      headline: isEmergency
+        ? '登记逾期紧急变更复盘以恢复发布通道'
+        : blockers.includes('client_signoff_pending')
+          ? '跟进客户门户业务/风控双签'
+          : '在发布台显式发布客户可见快照',
+      detail: isEmergency
+        ? '紧急变更 24 小时复盘已逾期，请先补齐复盘结论与证据引用。'
+        : '核对证据可见性白名单后显式发布不可变快照，并签发一次性邀请链接供客户双签。',
+      actionLabel: '前往发布与签收',
       targetView: 'admin',
+      anchorId: isEmergency ? 'section-change-requests' : 'section-release',
+      timeoutName: '发布双签清单',
+      checks: releaseChecks,
     }
   }
+
   if (blockers.length > 0) {
     return {
       tone: 'blocked',
-      kicker: 'NEXT ACTION · RELEASE GATE',
+      kicker: '下一步 · 放行门禁清零',
       headline: `清零剩余 ${blockers.length} 项交付放行阻塞`,
-      detail: `当前待处理阻塞：${blockers.slice(0, 3).join('、')}`,
-      actionLabel: '查看作战台阻塞',
+      detail: `当前阻塞项：${blockers.slice(0, 3).join('、')}`,
+      actionLabel: '查看门禁阻塞',
       targetView: 'overview',
+      anchorId: 'module-gates',
+      timeoutName: '发布双签清单',
+      checks: releaseChecks,
     }
   }
+
   if (opBlockers.length > 0) {
     return {
       tone: 'warn',
-      kicker: 'NEXT ACTION · OPERATE READINESS',
-      headline: '交付放行已就绪 · 补齐 Operate 运营监控与演练',
-      detail: `可先导出离线 HTML 验收报告，同时补齐运营门禁（${opBlockers.slice(0, 2).join('、')}）。`,
-      actionLabel: '查看作战台与导出',
+      kicker: '下一步 · 交接与运营接管',
+      headline: '交付放行已就绪 · 补齐运营监控与交接演练',
+      detail: `可先导出脱敏离线验收报告，同时补齐运营接管门禁（${opBlockers.slice(0, 2).join('、')}）。`,
+      actionLabel: '查看交接准备',
       targetView: 'overview',
+      anchorId: 'module-handover',
+      timeoutName: '交接接管清单',
+      checks: handoverChecks,
     }
   }
+
   return {
     tone: 'ready',
-    kicker: 'DELIVERY GATES · READY',
-    headline: '三段交付与运营门禁均已就位',
-    detail: '可随时导出脱敏离线 HTML 交付报告或归档 ZIP，并持续运行 Operate 自动回归巡检。',
-    actionLabel: '查看交付作战台',
+    kicker: '交付与运营门禁 · 全部就绪',
+    headline: '三段交付放行与运营接管门禁均已就位',
+    detail: '可随时导出脱敏离线验收报告或交接归档包，并持续运行自动回归巡检。',
+    actionLabel: '查看交接与导出',
     targetView: 'overview',
+    anchorId: 'module-handover',
+    timeoutName: '交接接管清单',
+    checks: handoverChecks,
   }
 }
 
@@ -104,33 +204,48 @@ export function NextActionBar({
   detail: EngagementDetail
   coverage: number
   currentView: TargetView
-  onNavigate: (view: TargetView) => void
+  onNavigate: (view: TargetView, anchorId?: string) => void
 }) {
   const step = resolveNextStep(detail, coverage)
   const blockersCount = detail.delivery_gates?.release_blockers?.length ?? 0
 
   return (
-    <section className={`next-bar next-bar--${step.tone}`} aria-label="下一步推进指引">
+    <section
+      className={`next-bar next-bar--${step.tone}`}
+      aria-label="下一步推进指引"
+      data-testid="next-action-bar"
+    >
       <div className="next-bar__copy">
         <div className="next-bar__kicker">
           <span>{step.kicker}</span>
           {blockersCount > 0 && <span className="next-bar__count">阻塞 {blockersCount} 项</span>}
         </div>
-        <strong className="next-bar__title">{step.headline}</strong>
+        <strong className="next-bar__title" data-testid="next-action-headline">
+          {step.headline}
+        </strong>
         <p className="next-bar__detail">{step.detail}</p>
+        <div className="who-strip" aria-label={step.timeoutName} data-testid="who-timeout-checklist">
+          <span className="who-strip__label">{step.timeoutName}：</span>
+          {step.checks.map((ck) => (
+            <span key={ck.label} className={`who-chip ${ck.done ? 'is-done' : ''}`}>
+              {ck.done ? '✓' : '○'} {ck.label}
+            </span>
+          ))}
+        </div>
       </div>
       <div className="next-bar__actions">
-        {currentView !== step.targetView ? (
-          <button
-            type="button"
-            className="metal-btn metal-btn--accent"
-            onClick={() => onNavigate(step.targetView)}
-          >
-            {step.actionLabel} →
-          </button>
-        ) : (
-          <span className="next-bar__here">当前已处于目标视图</span>
-        )}
+        <div className="next-bar__ring" aria-label={`验收覆盖率 ${coverage}%`}>
+          <span>{coverage}%</span>
+          <small>验收就绪</small>
+        </div>
+        <button
+          type="button"
+          className="metal-btn metal-btn--accent"
+          onClick={() => onNavigate(step.targetView, step.anchorId)}
+          data-testid="next-action-cta"
+        >
+          {currentView === step.targetView ? '定位到处理区 ↓' : `${step.actionLabel} →`}
+        </button>
       </div>
     </section>
   )

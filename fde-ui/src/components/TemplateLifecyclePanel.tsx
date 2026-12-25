@@ -1,23 +1,35 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   promoteCatalogTemplate,
   recordCatalogFeedback,
   recordCatalogReuse,
   reviewCatalogTemplate,
 } from '../api'
+import type { EngagementSummary } from '../types'
 import { errorText } from './shared'
 
 export function TemplateLifecyclePanel({
-  engagementId,
+  engagementId = '',
+  engagements = [],
   onChanged,
 }: {
-  engagementId: string
+  engagementId?: string
+  engagements?: EngagementSummary[]
   onChanged?: () => void
 }) {
   const [mode, setMode] = useState<'reuse' | 'feedback' | 'review' | 'promote'>('reuse')
+  const [selectedReuseEngId, setSelectedReuseEngId] = useState(engagementId)
   const [tplId, setTplId] = useState('')
   const [baseVer, setBaseVer] = useState('0.1.0')
   const [newVer, setNewVer] = useState('0.2.0')
+
+  useEffect(() => {
+    if (engagementId) {
+      setSelectedReuseEngId(engagementId)
+    } else if (engagements.length > 0 && !engagements.some((e) => e.engagement_id === selectedReuseEngId)) {
+      setSelectedReuseEngId('')
+    }
+  }, [engagementId, engagements, selectedReuseEngId])
 
   // 复用记账字段
   const [customerRef, setCustomerRef] = useState('')
@@ -56,11 +68,17 @@ export function TemplateLifecyclePanel({
     setMsg('')
 
     if (mode === 'reuse') {
+      const targetEngagementId = (engagementId || selectedReuseEngId).trim()
+      if (!targetEngagementId) {
+        setErr('复用记账必须显式关联一个真实交付项目（不允许提交伪项目编号）')
+        setBusy(false)
+        return
+      }
       recordCatalogReuse({
         template_id: tplId.trim(),
         base_version: baseVer.trim(),
         new_version: newVer.trim(),
-        engagement_id: engagementId,
+        engagement_id: targetEngagementId,
         customer_ref: customerRef.trim(),
         success: reuseSuccess,
         evidence_ref: evidenceRef.trim(),
@@ -146,19 +164,21 @@ export function TemplateLifecyclePanel({
       .finally(() => setBusy(false))
   }
 
+  const effectiveReuseEngId = (engagementId || selectedReuseEngId).trim()
+
   return (
-    <div className="panel">
+    <div className="panel" data-testid="panel-template-lifecycle">
       <div className="panel__head">
         <div>
-          <span className="panel__kicker">D-048 / D-049 · IMMUTABLE TEMPLATE LIFECYCLE</span>
-          <h3>TEMPLATE EVOLUTION &amp; PROMOTION</h3>
+          <span className="panel__kicker">不可变模板版本演进 · 复用与升格</span>
+          <h3>模板版本演进与升格</h3>
         </div>
       </div>
       <div className="panel__body">
         <p className="admin-hint">
-          绝不覆盖既有版本：所有复用记账、回流挂接与等级升格一律派生递增 SemVer 新版本；升格仅限 fde_lead/tenant_admin、强制契约门禁与独立复核人（禁自审）。
+          绝不覆盖既有版本：所有复用记账、回流挂接与等级升格一律派生递增 SemVer 新版本；升格仅限负责人/管理员，强制满足契约门禁与独立复核人（禁止自审）。
         </p>
-        <div className="tabs" style={{ marginBottom: '0.65rem' }}>
+        <div className="tabs mb-sm">
           <button type="button" className={mode === 'reuse' ? 'is-active' : ''} onClick={() => setMode('reuse')}>
             复用记账
           </button>
@@ -176,12 +196,12 @@ export function TemplateLifecyclePanel({
         {msg && <p className="admin-ok">{msg}</p>}
         <form className="admin-form" onSubmit={onSubmit}>
           <label className="admin-field">
-            <span>TEMPLATE_ID *</span>
+            <span>模板编号 *</span>
             <input value={tplId} onChange={(e) => setTplId(e.target.value)} required placeholder="如 pg-index-advisor-pattern" />
           </label>
           <label className="admin-field">
-            <span>{mode === 'review' ? 'BASE_VERSION *' : 'BASE_VERSION → NEW_VERSION *'}</span>
-            <div style={{ display: 'flex', gap: '0.5rem' }}>
+            <span>{mode === 'review' ? '基线版本 *' : '基线版本 → 新版本 *'}</span>
+            <div className="row-inline">
               <input value={baseVer} onChange={(e) => setBaseVer(e.target.value)} required placeholder="0.1.0" />
               {mode !== 'review' && (
                 <input value={newVer} onChange={(e) => setNewVer(e.target.value)} required placeholder="0.2.0" />
@@ -191,6 +211,24 @@ export function TemplateLifecyclePanel({
 
           {mode === 'reuse' && (
             <>
+              {!engagementId && (
+                <label className="admin-field">
+                  <span>关联真实交付项目 *</span>
+                  <select
+                    value={selectedReuseEngId}
+                    onChange={(e) => setSelectedReuseEngId(e.target.value)}
+                    required
+                    data-testid="tpl-reuse-engagement-select"
+                  >
+                    <option value="">请选择一个真实交付项目…</option>
+                    {engagements.map((eng) => (
+                      <option key={eng.engagement_id} value={eng.engagement_id}>
+                        {eng.engagement_id} · {eng.customer} · {eng.title}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               <label className="admin-field">
                 <span>脱敏客户代号（customer_ref，严禁邮箱/手机号）*</span>
                 <input value={customerRef} onChange={(e) => setCustomerRef(e.target.value)} required placeholder="如 cust-fin-01" />
@@ -290,7 +328,11 @@ export function TemplateLifecyclePanel({
             </>
           )}
 
-          <button className="admin-btn admin-btn--primary" type="submit" disabled={busy}>
+          <button
+            className="admin-btn admin-btn--primary"
+            type="submit"
+            disabled={busy || (mode === 'reuse' && !effectiveReuseEngId)}
+          >
             {busy
               ? '提交中…'
               : mode === 'reuse'

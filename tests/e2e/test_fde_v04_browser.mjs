@@ -189,6 +189,12 @@ async function main() {
   await evalJs(conn, `localStorage.setItem(${JSON.stringify(TOKEN_KEY)}, ${JSON.stringify(cfg.token)}); location.reload();`);
   await waitUntil(
     conn,
+    `!!document.querySelector('[data-testid="module-advanced-governance-toggle"]')`,
+    "advanced governance module mounted",
+  );
+  await evalJs(conn, `document.querySelector('[data-testid="module-advanced-governance-toggle"]')?.click()`);
+  await waitUntil(
+    conn,
     `document.body.innerText.includes("DATA OPPORTUNITY MAP") && document.body.innerText.includes("SCORECARD & OPERATE")`,
     "v0.4 panels visible",
   );
@@ -263,8 +269,14 @@ async function main() {
   await waitUntil(conn, `document.body.innerText.includes("七维均分")`, "scorecard persisted");
   checks.scorecard_saved_in_ui = true;
 
-  // 4) 刷新页面验证持久化
+  // 4) 刷新页面验证持久化（重展开进阶治理模块）
   await evalJs(conn, `location.reload()`);
+  await waitUntil(
+    conn,
+    `!!document.querySelector('[data-testid="module-advanced-governance-toggle"]')`,
+    "advanced module mounted after reload",
+  );
+  await evalJs(conn, `document.querySelector('[data-testid="module-advanced-governance-toggle"]')?.click()`);
   await waitUntil(
     conn,
     `document.body.innerText.includes("E2E 脱敏订单慢查询") && document.body.innerText.includes("七维均分")`,
@@ -272,12 +284,12 @@ async function main() {
   );
   checks.persisted_after_reload = true;
 
-  // 5) 切换 Admin 页验证 TEAM OPERATORS 签发带 engagement_scopes 的操作员，且不破坏 3 个 section.panel
+  // 5) 切换 Admin 页验证团队操作员面板签发带 engagement_scopes 的操作员，且不破坏 3 个 section.panel
   const adminUrl = `${BASE_ARG}/fde/#/${encodeURIComponent(cfg.engagement_id)}/admin`;
   await conn.send("Page.navigate", { url: adminUrl });
   await waitUntil(
     conn,
-    `document.body.innerText.includes("TEAM OPERATORS") && document.body.innerText.includes("签发操作员令牌")`,
+    `!!document.querySelector('[data-testid="panel-team-operators"]') && document.body.innerText.includes("签发操作员令牌")`,
     "admin team panel ready",
   );
   const sectionCount = await evalJs(conn, `document.querySelectorAll("section.panel").length`);

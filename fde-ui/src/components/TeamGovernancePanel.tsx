@@ -14,6 +14,7 @@ import { AgentRoutingPanel } from './AgentRoutingPanel'
 import { errorText } from './shared'
 import { TemplateLifecyclePanel } from './TemplateLifecyclePanel'
 import type {
+  EngagementSummary,
   OperatorRole,
   SystemBackupDrillResponse,
   SystemPreflightReport,
@@ -23,10 +24,14 @@ import type {
 } from '../types'
 
 export function TeamGovernancePanel({
-  engagementId,
+  engagementId = '',
+  engagements = [],
+  globalOnly = false,
   onChanged,
 }: {
-  engagementId: string
+  engagementId?: string
+  engagements?: EngagementSummary[]
+  globalOnly?: boolean
   onChanged?: () => void
 }) {
   const [operators, setOperators] = useState<TeamOperatorMeta[]>([])
@@ -136,7 +141,7 @@ export function TeamGovernancePanel({
   const onRevoke = async (targetId: string) => {
     if (revBusy) return
     const ok = await confirmAction({
-      kicker: 'OPERATOR REVOCATION',
+      kicker: '撤销操作员令牌',
       title: `确认撤销操作员 ${targetId}`,
       description: '撤销后其个人令牌立即失效且不可恢复，如需再次访问须重新签发新令牌。',
       confirmLabel: '确认撤销令牌',
@@ -160,7 +165,7 @@ export function TeamGovernancePanel({
     }
     if (!enabled) {
       const ok = await confirmAction({
-        kicker: 'LEGAL HOLD RELEASE · HIGH RISK',
+        kicker: '解除法务保全 · 高风险确认',
         title: '确认解除法务保全（Legal Hold）',
         description: `解除原因：${reason}。解除后该项目将不再阻止受控清理/销毁流程，请确认法务或审计保全期已结束。`,
         confirmLabel: '确认解除保全',
@@ -204,22 +209,22 @@ export function TeamGovernancePanel({
   }
 
   return (
-    <div className="admin-grid panel-spacer">
+    <div className="admin-grid panel-spacer" data-testid="panel-team-governance">
       <ActionConfirmModal {...modalProps} />
-      <div className="panel">
+      <div className="panel" data-testid="panel-team-operators">
         <div className="panel__head">
           <div>
-            <span className="panel__kicker">D-012 / D-013 · ROLE-GATED (LEAD/ADMIN)</span>
-            <h3>TEAM OPERATORS</h3>
+            <span className="panel__kicker">角色权限管控 · 仅负责人 / 管理员</span>
+            <h3>团队与操作员管理</h3>
           </div>
         </div>
         <div className="panel__body">
         <p className="admin-hint">
-          命名操作员令牌仅落盘 SHA-256 哈希；auditor/reviewer 仅只读（写操作 403），普通 fde 禁止越权紧急 Lead 首签（403）。
+          命名操作员令牌仅落盘 SHA-256 哈希；审计员/复核人仅只读（写操作拦截 403），普通 FDE 禁止越权紧急 Lead 首签（403）。
         </p>
         {opErr && <p className="admin-error">操作失败：{opErr}</p>}
         {createdOp && (
-          <div className="admin-once">
+          <div className="admin-once" data-testid="operator-once-token">
             <strong>一次性操作员令牌（仅显示本次，关闭即消失，绝不写入浏览器存储）</strong>
             <textarea readOnly rows={2} value={createdOp.token} />
             <button className="admin-btn" type="button" onClick={() => setCreatedOp(null)}>
@@ -227,21 +232,21 @@ export function TeamGovernancePanel({
             </button>
           </div>
         )}
-        <form className="admin-form" onSubmit={onCreateOperator}>
+        <form className="admin-form" onSubmit={onCreateOperator} data-testid="operator-create-form">
           <label className="admin-field">
-            <span>OPERATOR_ID *</span>
+            <span>操作员编号 *</span>
             <input value={opId} onChange={(e) => setOpId(e.target.value)} required placeholder="如 fde-zhang" />
           </label>
           <label className="admin-field">
-            <span>EMAIL *</span>
+            <span>邮箱 *</span>
             <input value={opEmail} onChange={(e) => setOpEmail(e.target.value)} required placeholder="zhang@team.local" />
           </label>
           <label className="admin-field">
-            <span>NAME *</span>
+            <span>姓名 *</span>
             <input value={opName} onChange={(e) => setOpName(e.target.value)} required placeholder="张工" />
           </label>
           <label className="admin-field">
-            <span>ROLE</span>
+            <span>角色权限</span>
             <select value={opRole} onChange={(e) => setOpRole(e.target.value as OperatorRole)}>
               <option value="fde">fde（常规交付读写）</option>
               <option value="fde_lead">fde_lead（可紧急首签/成员管理）</option>
@@ -251,7 +256,7 @@ export function TeamGovernancePanel({
             </select>
           </label>
           <label className="admin-field">
-            <span>ENGAGEMENT SCOPES（可选，逗号分隔，空=全部项目，D-012）</span>
+            <span>可见项目范围（可选，逗号分隔，留空表示全部项目）</span>
             <input
               value={opScopes}
               onChange={(e) => setOpScopes(e.target.value)}
@@ -290,11 +295,12 @@ export function TeamGovernancePanel({
         </div>
       </div>
 
-      <div className="panel">
+      {!globalOnly && engagementId && (
+      <div className="panel" data-testid="panel-legal-hold">
         <div className="panel__head">
           <div>
-            <span className="panel__kicker">D-047 LEGAL HOLD / D-048 EXTRACT</span>
-            <h3>LIFECYCLE &amp; PATTERN</h3>
+            <span className="panel__kicker">法务保全与资产脱敏沉淀</span>
+            <h3>法务保全与模式沉淀</h3>
           </div>
         </div>
         <div className="panel__body">
@@ -302,15 +308,15 @@ export function TeamGovernancePanel({
         {lhMsg && <p className="admin-ok">{lhMsg}</p>}
         <div className="admin-form">
           <label className="admin-field">
-            <span>法务保全原因（D-047）</span>
+            <span>法务保全原因</span>
             <input value={lhReason} onChange={(e) => setLhReason(e.target.value)} placeholder="如 监管审计期保全" />
           </label>
           <div className="admin-row__actions">
             <button className="admin-btn admin-btn--warn" type="button" disabled={lhBusy} onClick={() => void onLegalHold(true)}>
-              开启 Legal Hold
+              开启法务保全
             </button>
             <button className="admin-btn admin-btn--danger" type="button" disabled={lhBusy} onClick={() => void onLegalHold(false)}>
-              解除 Legal Hold
+              解除法务保全
             </button>
           </div>
         </div>
@@ -320,34 +326,35 @@ export function TeamGovernancePanel({
         {tplErr && <p className="admin-error">沉淀失败：{tplErr}</p>}
         {tplMsg && <p className="admin-ok">{tplMsg}</p>}
         <form className="admin-form" onSubmit={onExtractTemplate}>
-          <p className="admin-hint">一键脱敏剥离客户名/邮箱/NDA 引用，仅生成 pattern 草案（绝不自动升格或认证）。</p>
+          <p className="admin-hint">一键脱敏剥离客户名、邮箱与协议引用，仅生成模式（pattern）草案，绝不自动升格或认证。</p>
           <label className="admin-field">
-            <span>TEMPLATE_ID *</span>
+            <span>模板编号 *</span>
             <input value={tplId} onChange={(e) => setTplId(e.target.value)} required placeholder="如 pg-index-advisor-pattern" />
           </label>
           <label className="admin-field">
-            <span>名称 *</span>
+            <span>模板名称 *</span>
             <input value={tplName} onChange={(e) => setTplName(e.target.value)} required placeholder="只读索引顾问模式" />
           </label>
           <label className="admin-field">
-            <span>OWNER / VERSION</span>
+            <span>负责人 / 初始版本</span>
             <div className="row-inline">
               <input value={tplOwner} onChange={(e) => setTplOwner(e.target.value)} required />
               <input value={tplVer} onChange={(e) => setTplVer(e.target.value)} required />
             </div>
           </label>
           <button className="admin-btn admin-btn--primary" type="submit" disabled={tplBusy}>
-            {tplBusy ? '沉淀中…' : '脱敏沉淀为 Pattern'}
+            {tplBusy ? '沉淀中…' : '脱敏沉淀为模式草案'}
           </button>
         </form>
         </div>
       </div>
+      )}
 
-      <div className="panel">
+      <div className="panel" data-testid="panel-security-backup">
         <div className="panel__head">
           <div>
-            <span className="panel__kicker">D-045 / D-047 · PRIVATIZATION &amp; SCHEMA</span>
-            <h3>SECURITY &amp; BACKUP DRILL</h3>
+            <span className="panel__kicker">私有化安全态势与契约校验</span>
+            <h3>安全态势与灾备演练</h3>
           </div>
         </div>
         <div className="panel__body">
@@ -416,8 +423,12 @@ export function TeamGovernancePanel({
         </div>
       </div>
 
-      <AgentRoutingPanel engagementId={engagementId} />
-      <TemplateLifecyclePanel engagementId={engagementId} onChanged={onChanged} />
+      <AgentRoutingPanel engagementId={globalOnly ? undefined : (engagementId || undefined)} />
+      <TemplateLifecyclePanel
+        engagementId={globalOnly ? '' : engagementId}
+        engagements={engagements}
+        onChanged={onChanged}
+      />
     </div>
   )
 }

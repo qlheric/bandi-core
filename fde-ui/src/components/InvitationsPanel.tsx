@@ -1,0 +1,264 @@
+import { useState } from 'react'
+import type React from 'react'
+import { issueInvite, revokeInvite } from '../api'
+import { ActionConfirmModal, useConfirmDialog } from './ActionConfirmModal'
+import { inviteState } from './adminHelpers'
+import { errorText, Panel } from './shared'
+import { SlideOverSheet } from './SlideOverSheet'
+import type { InviteIssueResponse, InviteMeta } from '../types'
+
+export function InvitationsPanel({
+  engagementId,
+  invites,
+  invitesBusy,
+  invitesErr,
+  issued,
+  onSetIssued,
+  onReloadInvites,
+  onNotify,
+}: {
+  engagementId: string
+  invites: InviteMeta[]
+  invitesBusy: boolean
+  invitesErr: string
+  issued: InviteIssueResponse | null
+  onSetIssued: (val: InviteIssueResponse | null) => void
+  onReloadInvites: (clearIssued?: boolean) => void
+  onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
+}) {
+  const [sheetOpen, setSheetOpen] = useState(false)
+  const [email, setEmail] = useState('')
+  const [name, setName] = useState('')
+  const [role, setRole] = useState<'client_reviewer' | 'client_approver'>('client_reviewer')
+  const [approvalRole, setApprovalRole] = useState<'' | 'business' | 'risk'>('')
+  const [ttlHours, setTtlHours] = useState('24')
+  const [issueBusy, setIssueBusy] = useState(false)
+  const [issueErr, setIssueErr] = useState('')
+  const [revokeBusy, setRevokeBusy] = useState('')
+  const [revokeErr, setRevokeErr] = useState('')
+  const { confirmAction, modalProps } = useConfirmDialog()
+
+  const onIssue = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (issueBusy) return
+    const ttl = Number(ttlHours)
+    if (!Number.isFinite(ttl) || ttl <= 0) {
+      setIssueErr('有效期小时数必须大于 0')
+      return
+    }
+    setIssueBusy(true)
+    setIssueErr('')
+    onSetIssued(null)
+    issueInvite(engagementId, {
+      email: email.trim(),
+      name: name.trim(),
+      role,
+      approval_role: role === 'client_reviewer' ? '' : approvalRole,
+      ttl_hours: ttl,
+    })
+      .then((res) => {
+        onSetIssued(res)
+        setEmail('')
+        setName('')
+        setSheetOpen(false)
+        onNotify?.('ok', `已签发一次性邀请链接（仅本次显示，请立即发送给 ${res.email}）`)
+        onReloadInvites(false)
+      })
+      .catch((cause: unknown) => setIssueErr(errorText(cause)))
+      .finally(() => setIssueBusy(false))
+  }
+
+  const onRevoke = (inviteId: string) => {
+    if (revokeBusy) return
+    void confirmAction({
+      kicker: '撤销客户邀请',
+      title: '确认撤销该客户邀请',
+      description: '确认撤销该邀请？其关联的未撤销客户会话也会一并立即失效。',
+      confirmLabel: '确认撤销',
+      tone: 'danger',
+    }).then((ok) => {
+      if (!ok) return
+      setRevokeBusy(inviteId)
+      setRevokeErr('')
+      revokeInvite(engagementId, inviteId)
+        .then(() => {
+          onNotify?.('ok', '客户邀请与关联会话已撤销')
+          onReloadInvites(true)
+        })
+        .catch((cause: unknown) => setRevokeErr(errorText(cause)))
+        .finally(() => setRevokeBusy(''))
+    })
+  }
+
+  return (
+    <Panel
+      id="section-invitations"
+      testId="panel-invitations"
+      title="客户邀请管理"
+      kicker="一次性邀请链接 · 仅驻留内存"
+      action={
+        <div className="admin-row__actions">
+          <button
+            className="admin-btn admin-btn--primary"
+            type="button"
+            onClick={() => {
+              setIssueErr('')
+              setSheetOpen(true)
+            }}
+            data-testid="open-invite-sheet-btn"
+          >
+            + 签发邀请
+          </button>
+          <button
+            className="ghost-btn"
+            type="button"
+            onClick={() => onReloadInvites(true)}
+            disabled={invitesBusy}
+            data-testid="invites-refresh-btn"
+          >
+            {invitesBusy ? '读取中…' : '刷新列表'}
+          </button>
+        </div>
+      }
+    >
+      <ActionConfirmModal {...modalProps} />
+      <SlideOverSheet
+        open={sheetOpen}
+        busy={issueBusy}
+        title="签发客户一次性邀请"
+        kicker="一项目一邀请 · 零持久化"
+        subtitle="生成后链接仅在页面内存展示一次，刷新或切走即消失。"
+        testId="sheet-issue-invite"
+        width="sm"
+        onClose={() => setSheetOpen(false)}
+      >
+        <form className="admin-form" onSubmit={onIssue} data-testid="invite-issue-form">
+          <label className="admin-field">
+            <span>客户邮箱 *</span>
+            <input
+              type="text"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="client@example.com"
+              autoComplete="off"
+              data-testid="invite-email-input"
+              required
+            />
+          </label>
+          <label className="admin-field">
+            <span>联系人姓名 *</span>
+            <input
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="客户联系人"
+              autoComplete="off"
+              data-testid="invite-name-input"
+              required
+            />
+          </label>
+          <label className="admin-field">
+            <span>门户角色</span>
+            <select
+              value={role}
+              onChange={(e) => {
+                const next = e.target.value as 'client_reviewer' | 'client_approver'
+                setRole(next)
+                if (next === 'client_reviewer') setApprovalRole('')
+              }}
+              data-testid="invite-role-select"
+            >
+              <option value="client_reviewer">审阅人（仅评论 · client_reviewer）</option>
+              <option value="client_approver">批准人（可签收 · client_approver）</option>
+            </select>
+          </label>
+          <label className="admin-field">
+            <span>双签职能</span>
+            <select
+              value={approvalRole}
+              onChange={(e) => setApprovalRole(e.target.value as '' | 'business' | 'risk')}
+              disabled={role === 'client_reviewer'}
+              data-testid="invite-approval-role-select"
+            >
+              <option value="">（无）</option>
+              <option value="business">业务批准人（business）</option>
+              <option value="risk">风控批准人（risk）</option>
+            </select>
+          </label>
+          <label className="admin-field">
+            <span>有效时长（小时）</span>
+            <input
+              type="number"
+              min="1"
+              value={ttlHours}
+              onChange={(e) => setTtlHours(e.target.value)}
+              data-testid="invite-ttl-input"
+            />
+          </label>
+          {issueErr && <p className="admin-error">签发失败：{issueErr}</p>}
+          <div className="admin-row__actions">
+            <button
+              className="admin-btn admin-btn--primary"
+              type="submit"
+              disabled={issueBusy}
+              data-testid="invite-submit-btn"
+            >
+              {issueBusy ? '签发中…' : '签发邀请'}
+            </button>
+            <button className="admin-btn" type="button" onClick={() => setSheetOpen(false)}>
+              取消
+            </button>
+          </div>
+        </form>
+      </SlideOverSheet>
+
+      {issued && (
+        <div className="admin-once" role="status" data-testid="invite-once-box">
+          <strong>一次性邀请链接（仅本次显示）</strong>
+          <p className="admin-hint">
+            只显示一次，刷新/切走后不再显示，请立即发送；不要写入仓库/日志/聊天。
+            链接只在当前页面内存中，未写入浏览器本地存储、Cookie 或地址栏。
+          </p>
+          <textarea readOnly rows={3} value={issued.invite_url} aria-label="一次性邀请链接" />
+          <small>
+            {issued.email} · {issued.role}
+            {issued.approval_role ? ` / ${issued.approval_role}` : ''} · 过期 {issued.expires_at}
+          </small>
+        </div>
+      )}
+      {revokeErr && <p className="admin-error">撤销失败：{revokeErr}</p>}
+      {invitesErr && <p className="admin-error">读取邀请失败：{invitesErr}</p>}
+      {invites.length > 0 ? (
+        <div className="admin-table">
+          {invites.map((row) => {
+            const state = inviteState(row)
+            const canRevoke = !row.revoked_at && !row.used_at
+            return (
+              <div className="admin-row" key={row.invite_id} data-testid={`invite-row-${row.email}`}>
+                <div className="admin-row__main">
+                  <b>{row.email}</b>
+                  <small>
+                    {row.name} · {row.role}
+                    {row.approval_role ? ` / ${row.approval_role}` : ''} · {state} · 过期 {row.expires_at || '—'}
+                  </small>
+                  <code>{row.invite_id}</code>
+                </div>
+                <button
+                  className="admin-btn"
+                  type="button"
+                  disabled={!canRevoke || revokeBusy === row.invite_id}
+                  onClick={() => onRevoke(row.invite_id)}
+                  data-testid={`invite-revoke-${row.email}`}
+                >
+                  {revokeBusy === row.invite_id ? '撤销中…' : '撤销'}
+                </button>
+              </div>
+            )
+          })}
+        </div>
+      ) : (
+        <p className="note">还没有邀请记录。点击右上角「+ 签发邀请」生成客户专属链接。</p>
+      )}
+    </Panel>
+  )
+}

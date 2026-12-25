@@ -9,6 +9,29 @@ import type {
   Readiness,
 } from '../types'
 
+export const BLOCKER_LABELS: Record<string, string> = {
+  discovery_gate_blocked: '发现阶段门禁未通过',
+  ard_missing: '未建需求契约（ARD）',
+  ard_not_locked: '需求契约未锁定',
+  ac_uncovered: '存在未覆盖验收标准',
+  ard_revision_ahead_of_published: '需求契约已修订未重新发布',
+  packet_missing: '缺少上线交付包',
+  release_unpublished: '未发布客户版本',
+  client_signoff_pending: '等待客户业务/风控双签',
+  emergency_post_review_overdue: '紧急变更 24 小时复盘已逾期',
+  shadow_gate_unmet: '影子运行硬门未通过',
+  capability_gate_blocked: '岗位能力门禁未通过',
+  handover_gate_unmet: '交接恢复演练未通过',
+  operate_config_incomplete: '运营监控/回归底线未就位',
+  operating_profile_corrupt: '双视角配置文件损坏',
+  vendor_governance_corrupt: '供应商治理账本损坏',
+  vendor_receipt_corrupt: '外部回执字节完整性篡改或损坏',
+  vendor_benchmark_missing: '缺少已登记买方冻结评测基准',
+  vendor_submission_missing: '缺少已登记外部供应商提交',
+  vendor_verdict_rejected: '外部评测回执触发红线一票否决',
+  vendor_admission_pending: '等待独立复核人完成供应商绿灯准入',
+}
+
 export function dataTone(level: DataLevel) {
   return level === 'L1' ? 'safe' : level === 'L2' ? 'warn' : 'danger'
 }
@@ -61,9 +84,9 @@ export function gatePhase(gate: GateSummary | null): GatePhase {
 
 export const GATE_PHASE_TEXT: Record<GatePhase, string> = {
   none: '未开始',
-  ready: 'READY',
-  blocked: 'BLOCKED',
-  corrupt: 'CORRUPT',
+  ready: '已通过',
+  blocked: '受阻',
+  corrupt: '损坏',
 }
 
 /** 列表项样式：只有明确 ready 才 is-ok；blocked/corrupt 单独着色；null 保持普通项 */
@@ -201,12 +224,16 @@ export function Progress({ covered, total }: { covered: number; total: number })
 }
 
 export function Panel({
+  id,
+  testId,
   title,
   kicker,
   children,
   className = '',
   action,
 }: {
+  id?: string
+  testId?: string
   title: string
   kicker: string
   children: React.ReactNode
@@ -214,7 +241,7 @@ export function Panel({
   action?: React.ReactNode
 }) {
   return (
-    <section className={`panel ${className}`}>
+    <section id={id} data-testid={testId} className={`panel ${className}`}>
       <header className="panel__head">
         <div>
           <span className="panel__kicker">{kicker}</span>
@@ -237,7 +264,7 @@ export function EmptyState({ title, body }: { title: string; body: string }) {
   )
 }
 
-/** TASK-103：单块门禁——未开始 / READY / BLOCKED / CORRUPT，阻塞原因不隐藏 */
+/** 门禁行——未开始 / 已通过 / 受阻 / 损坏，阻塞原因不隐藏 */
 export function GateRow({
   label,
   gate,
@@ -249,7 +276,7 @@ export function GateRow({
 }) {
   const phase = gatePhase(gate)
   return (
-    <div className={`gate-item gate-item--${phase}`}>
+    <div className={`gate-item gate-item--${phase}`} data-gate-phase={phase} data-gate-label={label}>
       <div className="gate-item__head">
         <span>{label}</span>
         <b>{GATE_PHASE_TEXT[phase]}</b>

@@ -251,12 +251,8 @@ async function waitTpl(conn, label, check, timeoutMs = 20000) {
   throw new Error(`等待超时：${label}${lastErr ? `（${lastErr}）` : ""}${detail}`);
 }
 
-const clickFilter = (conn, labelText, value) => evaluate(conn, `(() => {
-  const labels = [...document.querySelectorAll(".panel.admin-tpl .admin-tpl__filters label")];
-  const l = labels.find((x) => textIn(x.querySelector("span")) === ${JSON.stringify(labelText)});
-  function textIn(el) { return el ? String(el.textContent || "").trim() : ""; }
-  if (!l) return "no-label";
-  const sel = l.querySelector("select");
+const clickFilter = (conn, testId, value) => evaluate(conn, `(() => {
+  const sel = document.querySelector(${JSON.stringify(`[data-testid="${testId}"]`)});
   if (!sel) return "no-select";
   const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set;
   setter.call(sel, ${JSON.stringify(value)});
@@ -306,11 +302,11 @@ async function main() {
   step("打开管理页并等待 TEMPLATES 面板加载");
   await conn.send("Page.navigate", { url: adminUrl });
   // 先等 3 个模板加载完毕（面板/过滤在同一页）
-  let s = await waitTpl(conn, "TEMPLATES 面板加载 3 个模板", (x) => x.pageTitle === "ADMIN" && x.hasPanel && x.rows.length === 3 && !x.busy);
-  assertTrue(s.railActive === "管理", `rail 激活项应为「管理」，实际「${s.railActive}」`);
-  assertTrue(s.hint.includes("仅内部 Console"), "TEMPLATES 面板缺仅内部 Console 文案");
-  assertTrue(s.hint.includes("不等于人工认证 / 对外承诺"), "TEMPLATES 面板缺 eligible 语义说明");
-  assertTrue(s.hint.includes("scripts/fde_templates.py save"), "TEMPLATES 面板缺 CLI 保存提示");
+  let s = await waitTpl(conn, "模板目录面板加载 3 个模板", (x) => x.pageTitle === "发布与签收" && x.hasPanel && x.rows.length === 3 && !x.busy);
+  assertTrue(s.railActive === "发布与签收", `rail 激活项应为「发布与签收」，实际「${s.railActive}」`);
+  assertTrue(s.hint.includes("仅内部工作台"), "模板目录面板缺仅内部工作台文案");
+  assertTrue(s.hint.includes("不等于人工认证或对外承诺"), "模板目录面板缺 eligible 语义说明");
+  assertTrue(s.hint.includes("scripts/fde_templates.py save"), "模板目录面板缺 CLI 保存提示");
   assertTrue(s.err.length === 0, `初始不应有模板错误：${JSON.stringify(s.err)}`);
   const byId = Object.fromEntries(s.rows.map((r) => [r.id, r]));
   assertTrue(byId["tpl-pattern@1.0.0"] && byId["tpl-accelerator@1.1.0"] && byId["tpl-cert-blocked@2.0.0"],
@@ -321,28 +317,28 @@ async function main() {
   assertTrue(!/已认证|合格/.test(byId["tpl-cert-blocked@2.0.0"].badge), "eligible=false 不得显示为已认证/合格");
   summary.checks.tpl_panel_loads = true;
 
-  step("断言 TEMPLATES 面板无写/认证/升级按钮");
+  step("断言模板目录面板无写/认证/升级按钮");
   const bannedButtons = s.buttons.filter((t) => /保存|认证|升级|发布|签发|撤销/i.test(t));
   assertTrue(bannedButtons.length === 0, `出现禁止的写按钮：${JSON.stringify(bannedButtons)}`);
   summary.checks.tpl_no_write_buttons = true;
 
   step("过滤 level=accelerator");
-  assertTrue(await clickFilter(conn, "LEVEL", "accelerator") === "set", "设置 LEVEL 过滤失败");
+  assertTrue(await clickFilter(conn, "tpl-filter-level", "accelerator") === "set", "设置等级过滤失败");
   assertTrue(await clickButton(conn, "应用过滤") === "clicked", "点击应用过滤失败");
   s = await waitTpl(conn, "LEVEL=accelerator 过滤结果", (x) => !x.busy && x.rows.length === 1 && x.rows[0].id === "tpl-accelerator@1.1.0");
   assertTrue(s.err.length === 0, `过滤后不应有错误：${JSON.stringify(s.err)}`);
   summary.checks.tpl_filter_level = true;
 
   step("过滤 eligible_only=1（level 重置为全部）");
-  assertTrue(await clickFilter(conn, "LEVEL", "") === "set", "重置 LEVEL 失败");
-  assertTrue(await clickFilter(conn, "ELIGIBLE_ONLY", "1") === "set", "设置 ELIGIBLE_ONLY 失败");
+  assertTrue(await clickFilter(conn, "tpl-filter-level", "") === "set", "重置等级失败");
+  assertTrue(await clickFilter(conn, "tpl-filter-eligible", "1") === "set", "设置门禁筛选失败");
   assertTrue(await clickButton(conn, "应用过滤") === "clicked", "点击应用过滤失败");
   s = await waitTpl(conn, "eligible_only=1 过滤结果", (x) => !x.busy && x.rows.length === 2 && x.rows.every((r) => r.badge.includes("eligible=true")));
   assertTrue(!s.rows.some((r) => r.id === "tpl-cert-blocked@2.0.0"), "不合格 certified 不应出现在 eligible_only=1 结果中");
   summary.checks.tpl_filter_eligible_only = true;
 
   step("查看被阻塞 certified 模板详情（先重置过滤）");
-  assertTrue(await clickFilter(conn, "ELIGIBLE_ONLY", "0") === "set", "重置 ELIGIBLE_ONLY 失败");
+  assertTrue(await clickFilter(conn, "tpl-filter-eligible", "0") === "set", "重置门禁筛选失败");
   assertTrue(await clickButton(conn, "应用过滤") === "clicked", "点击应用过滤失败");
   s = await waitTpl(conn, "全部模板恢复", (x) => !x.busy && x.rows.length === 3);
   assertTrue(await clickRowDetail(conn, "tpl-cert-blocked@2.0.0") === "clicked", "点击查看详情失败");

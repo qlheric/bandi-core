@@ -350,7 +350,7 @@ async function waitState(conn, label, expression, check, timeoutMs = 20000) {
 
 const waitCr = (conn, id, extra, timeoutMs = 20000) => waitState(
   conn, `CR Admin(${id}) 加载完成`, CR_STATE,
-  (s) => !s.loading && !s.fault && s.pageTitle === "ADMIN" && s.hasCrPanel
+  (s) => !s.loading && !s.fault && s.pageTitle === "发布与签收" && s.hasCrPanel
     && s.rows.length >= 3 && s.assess.present && (extra ? extra(s) : true),
   timeoutMs,
 );
@@ -390,12 +390,10 @@ async function selectRow(conn, title) {
   })()`);
 }
 
-async function submitOp(conn, opTitle, values) {
+async function submitOpByTestIds(conn, submitTestId, fieldsByTestId) {
   return await evaluate(conn, `(() => {
-    const ops = [...document.querySelectorAll(".panel.admin-cr .admin-cr__op")];
-    const op = ops.find((x) => { const s = x.querySelector("strong"); return s && String(s.textContent || "").includes(${JSON.stringify(opTitle)}); });
-    if (!op) return "no-op";
-    const setVal = (el, value) => {
+    const setVal = (sel, value) => {
+      const el = document.querySelector(sel);
       if (!el) return false;
       const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype
         : el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -404,16 +402,11 @@ async function submitOp(conn, opTitle, values) {
       el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
       return true;
     };
-    const labels = [...op.querySelectorAll(".admin-form label")];
-    const field = (name) => {
-      const l = labels.find((x) => x.querySelector("span") && String(x.querySelector("span").textContent || "").trim() === name);
-      return l ? l.querySelector("input, select, textarea") : null;
-    };
-    const values = ${JSON.stringify(values)};
-    for (const [k, v] of Object.entries(values)) {
-      if (!setVal(field(k), v)) return "no-field:" + k;
+    const fields = ${JSON.stringify(fieldsByTestId)};
+    for (const [tid, v] of Object.entries(fields)) {
+      if (!setVal('[data-testid="' + tid + '"]', v)) return "no-field:" + tid;
     }
-    const b = op.querySelector("button[type=submit]");
+    const b = document.querySelector(${JSON.stringify(`[data-testid="${submitTestId}"]`)});
     if (!b) return "no-button";
     if (b.disabled) return "disabled";
     b.click();
@@ -451,14 +444,14 @@ async function main() {
   const adminUrl = `${cfg.base}/fde/#/${encodeURIComponent(cfg.engagement_id)}/admin`;
 
   // ---------- 1) 加载 CR 面板
-  step("打开管理页并等待 CHANGE REQUESTS 面板加载");
+  step("打开管理页并等待变更单治理面板加载");
   await conn.send("Page.navigate", { url: adminUrl });
   let s = await waitCr(conn, cfg.engagement_id);
-  assertTrue(s.railActive === "管理", `rail 激活项应为「管理」，实际「${s.railActive}」`);
+  assertTrue(s.railActive === "发布与签收", `rail 激活项应为「发布与签收」，实际「${s.railActive}」`);
   assertTrue(s.hint.includes("FDE 评估不自动批准客户 CR"), `CR 面板缺权限文案：「${s.hint}」`);
   assertTrue(s.hint.includes("FDE Lead 首签仅对 emergency 档"), "CR 面板缺 Lead 首签仅 emergency 文案");
   assertTrue(s.hint.includes("不替代客户审批"), "CR 面板缺复盘不替代客户审批文案");
-  assertTrue(s.hint.includes("仅内部 Console"), "CR 面板缺仅内部 Console 文案");
+  assertTrue(s.hint.includes("仅内部工作台"), "CR 面板缺仅内部工作台文案");
   assertTrue(s.crErr.length === 0, `初始不应有 CR 错误：${JSON.stringify(s.crErr)}`);
   for (const t of [cfg.cr_assess, cfg.cr_lead, cfg.cr_review]) {
     assertTrue(s.rows.some((r) => r.title === t), `CR 列表缺行：${t}`);
@@ -470,9 +463,9 @@ async function main() {
   assertTrue(await selectRow(conn, cfg.cr_assess) === "clicked", "选择 cr_assess 行失败");
   s = await waitCr(conn, cfg.engagement_id, (x) => x.selectedHint.includes(cfg.cr_assess));
   assertTrue(s.assess.submitDisabled === false, "requested 状态的 CR 评估按钮应可用");
-  const r1 = await submitOp(conn, "FDE 评估", {
-    RISK_TIER: "high",
-    IMPACT_ANALYSIS: "E2E 评估：影响 AC-1，+1 人日",
+  const r1 = await submitOpByTestIds(conn, "cr-assess-submit", {
+    "cr-assess-tier": "high",
+    "cr-assess-impact": "E2E 评估：影响 AC-1，+1 人日",
   });
   assertTrue(r1 === "clicked", `提交 FDE 评估失败：${r1}`);
   s = await waitCr(conn, cfg.engagement_id, (x) => textOf(x.assess.ok).includes("评估已记录")
@@ -489,9 +482,9 @@ async function main() {
   assertTrue(await selectRow(conn, cfg.cr_lead) === "clicked", "选择 cr_lead 行失败");
   s = await waitCr(conn, cfg.engagement_id, (x) => x.selectedHint.includes(cfg.cr_lead));
   assertTrue(s.lead.present === false, "未评估为 emergency 前不应显示 Lead 首签");
-  const r2 = await submitOp(conn, "FDE 评估", {
-    RISK_TIER: "emergency",
-    IMPACT_ANALYSIS: "E2E 紧急热修",
+  const r2 = await submitOpByTestIds(conn, "cr-assess-submit", {
+    "cr-assess-tier": "emergency",
+    "cr-assess-impact": "E2E 紧急热修",
   });
   assertTrue(r2 === "clicked", `提交 emergency 评估失败：${r2}`);
   s = await waitCr(conn, cfg.engagement_id, (x) => x.lead.present === true
@@ -502,12 +495,15 @@ async function main() {
   assertTrue(s.lead.hasIdentitySelect === false, "Lead 首签不得出现 client 身份选项");
   assertTrue(s.lead.submitDisabled === false, "待批准且未首签时首签按钮应可用");
   conn.acceptConfirm = true;
-  const r3 = await submitOp(conn, "紧急 Lead 首签", { DECISION: "approved", COMMENT: "E2E 同意热修" });
+  const r3 = await submitOpByTestIds(conn, "cr-lead-submit", {
+    "cr-lead-decision": "approved",
+    "cr-lead-comment": "E2E 同意热修",
+  });
   assertTrue(r3 === "clicked", `提交 Lead 首签失败：${r3}`);
   await acceptNativeConfirmModal(conn, "紧急 Lead 首签确认");
   s = await waitCr(conn, cfg.engagement_id, (x) => textOf(x.lead.ok).includes("FDE Lead 首签已记录")
     && x.rows.some((r) => r.title === cfg.cr_lead && r.small.includes("fde_lead:approved")));
-  assertTrue(textOf(s.lead.ok).includes("后续步骤由客户在 Portal 自行决定"), "首签成功提示缺客户决定说明");
+  assertTrue(textOf(s.lead.ok).includes("后续步骤由客户在门户自行决定"), "首签成功提示缺客户决定说明");
   assertTrue(s.lead.submitDisabled === true, "首签后按钮应禁用");
   const leadDialog = conn.dialogs.find((d) => d.type === "confirm" && d.accept && d.message.includes("FDE Lead"));
   assertTrue(!!leadDialog, `缺少 FDE Lead 身份确认框：${JSON.stringify(conn.dialogs)}`);
@@ -522,9 +518,9 @@ async function main() {
   assertTrue(s.rows.find((r) => r.title === cfg.cr_review).small.includes("未复盘"),
     "批准后的 emergency 行应显示未复盘");
   assertTrue(s.review.submitDisabled === false, "可复盘时登记按钮应可用");
-  const r4 = await submitOp(conn, "紧急复盘登记", {
-    SUMMARY: "E2E 复盘结论：已回滚并验证",
-    EVIDENCE_REFS: "incident-e2e-1,\npostmortem-e2e-2",
+  const r4 = await submitOpByTestIds(conn, "cr-review-submit", {
+    "cr-review-summary": "E2E 复盘结论：已回滚并验证",
+    "cr-review-refs": "incident-e2e-1,\npostmortem-e2e-2",
   });
   assertTrue(r4 === "clicked", `提交紧急复盘登记失败：${r4}`);
   s = await waitCr(conn, cfg.engagement_id, (x) => textOf(x.review.ok).includes("复盘已登记")

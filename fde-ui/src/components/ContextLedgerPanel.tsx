@@ -215,10 +215,26 @@ export function ContextLedgerPanel({
   const openAssumptions = (ctx?.assumptions ?? []).filter((a) => a.status === 'open')
   const openQuestions = (ctx?.open_questions ?? []).filter((q) => q.status === 'open')
 
+  // 双态证据指示（借鉴 FF-FDE-Delivery-Workbench：structureState 结构完整度 vs evidenceState 证据确定态）
+  const structureReady =
+    (ctx?.raw_sources_count ?? 0) > 0 &&
+    activeFacts.length > 0 &&
+    Boolean(detail.ard)
+  const structureStateLabel = structureReady
+    ? '结构齐备（资料 + 事实 + ARD 已贯通）'
+    : (ctx?.raw_sources_count ?? 0) > 0 || activeFacts.length > 0
+      ? '结构建设中（待补齐资料/事实或 ARD）'
+      : '尚未摄取资料与上下文'
+  const evidenceStateLabel =
+    openQuestions.length === 0 && openAssumptions.length === 0 && activeFacts.length > 0
+      ? '事实已核实（无未决推测与疑问）'
+      : `已核实 ${activeFacts.length} · 暂时推测 ${openAssumptions.length} · 待确认 ${openQuestions.length}`
+
   return (
     <Panel
-      title="BUSINESS CONTEXT LEDGER & REPO INTAKE"
-      kicker="v2.0 · 4-LAYER CONTEXT · 3-STATE KNOWLEDGE"
+      testId="panel-context-ledger"
+      title="业务上下文台账与仓库只读摄取"
+      kicker="四层上下文 · 三态事实 · 双态完备度指示"
       action={
         <button className="admin-btn admin-btn--primary" type="button" onClick={() => setShowIntake((v) => !v)}>
           {showIntake ? '收起仓库摄取' : '只读摄取仓库'}
@@ -229,8 +245,19 @@ export function ContextLedgerPanel({
       {err && <p className="admin-error">{err}</p>}
       {msg && <p className="admin-ok">{msg}</p>}
       {ctx?.status === 'corrupt' && (
-        <p className="admin-error">context-ledger.json 损坏（fail-closed）：{ctx.error}</p>
+        <p className="admin-error">context-ledger.json 损坏（已阻断）：{ctx.error}</p>
       )}
+
+      <div className="dual-state-bar mb-sm" data-testid="context-dual-state">
+        <div className="dual-state-item">
+          <span>结构完整态</span>
+          <b className={structureReady ? 'text-ok' : ''}>{structureStateLabel}</b>
+        </div>
+        <div className="dual-state-item">
+          <span>证据确定态</span>
+          <b>{evidenceStateLabel}</b>
+        </div>
+      </div>
 
       <div className="gate-strip mb-sm">
         <div><span>原始资料</span><b>{ctx?.raw_sources_count ?? 0}</b></div>

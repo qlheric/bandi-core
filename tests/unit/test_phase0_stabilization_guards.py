@@ -35,7 +35,9 @@ def test_phase0_fde_ui_clock_swr_keys_css_and_guards() -> None:
     app = _strip_comments((FDE_UI_SRC / "App.tsx").read_text(encoding="utf-8"))
     clock = _strip_comments((FDE_UI_SRC / "components" / "ClockBadge.tsx").read_text(encoding="utf-8"))
     list_view = _strip_comments((FDE_UI_SRC / "views" / "ListView.tsx").read_text(encoding="utf-8"))
-    admin_view = _strip_comments((FDE_UI_SRC / "views" / "AdminView.tsx").read_text(encoding="utf-8"))
+    ev_vis_panel = _strip_comments(
+        (FDE_UI_SRC / "components" / "EvidenceVisibilityPanel.tsx").read_text(encoding="utf-8")
+    )
     team_panel = _strip_comments((FDE_UI_SRC / "components" / "TeamGovernancePanel.tsx").read_text(encoding="utf-8"))
     ctx_panel = _strip_comments((FDE_UI_SRC / "components" / "ContextLedgerPanel.tsx").read_text(encoding="utf-8"))
     ac_panel = _strip_comments((FDE_UI_SRC / "components" / "AcWorkerPanel.tsx").read_text(encoding="utf-8"))
@@ -70,8 +72,8 @@ def test_phase0_fde_ui_clock_swr_keys_css_and_guards() -> None:
     # 5) TeamGovernancePanel 接入 ActionConfirmModal 且 Legal Hold 视觉危险分级
     assert "ActionConfirmModal" in team_panel and "admin-btn--danger" in team_panel
 
-    # 6) AdminView client 可见性切入二次确认
-    on_vis = admin_view[admin_view.index("const onSetVisibility"):admin_view.index("const selectedCr")]
+    # 6) EvidenceVisibilityPanel client 可见性切入二次确认
+    on_vis = ev_vis_panel[ev_vis_panel.index("const onSetVisibility"):ev_vis_panel.index("return (")]
     assert "visibility === 'client'" in on_vis and "confirmAction(" in on_vis
 
     # 7) ListView 筛选基于结构化门禁字段，不匹配 next_action 文本

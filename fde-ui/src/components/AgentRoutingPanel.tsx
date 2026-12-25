@@ -152,16 +152,16 @@ export function AgentRoutingPanel({ engagementId }: { engagementId?: string } = 
   }
 
   return (
-    <div className="panel">
+    <div className="panel" data-testid="panel-agent-routing">
       <div className="panel__head">
         <div>
-          <span className="panel__kicker">D-022 / D-023 / D-024 · CAPABILITY PACKS &amp; CROSS-FAMILY SOD</span>
-          <h3>AI AGENT ROUTING</h3>
+          <span className="panel__kicker">五岗位能力包 · 密级隔离与跨家族复核</span>
+          <h3>AI 员工卡与路由总览</h3>
         </div>
       </div>
       <div className="panel__body">
         <p className="admin-hint">
-          按 D-023 五岗位能力包 + 数据密级（L2/L3 强制 worker:local-* 本地隔离执行器）+ 跨模型家族回避选人；candidate 员工可凭已验真 EvalRun 或 64 位 SHA-256 与独立复核人晋级 verified 后再审批 active。
+          按五岗位能力包、数据密级（L2/L3 强制本地隔离执行器）与跨模型家族回避规则自动选人；候选员工凭已验真评测记录与独立复核人晋级通过后，方可审批进入生产路由。
         </p>
         {packs.length > 0 && (
           <div className="gate-strip" style={{ marginBottom: '0.65rem' }}>

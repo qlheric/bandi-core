@@ -179,7 +179,9 @@ def test_fde_ui_consumes_lifecycle_static_guard() -> None:
                    "lifecycle.customer_step"):
         assert needle in app, needle
     assert "const STAGES" not in app
-    for legacy in ("'草稿'", "'发现'", "'构建'", "'验证'", "'上线'", "'运营'"):
+    assert "STAGE_LABELS" not in app
+    # 旧七段硬编码阶段标签（发现/构建/验证/上线/运营）不得残留为前端自维护阶段表
+    for legacy in ("'发现'", "'构建'", "'验证'", "'上线'", "'运营'"):
         assert legacy not in app, legacy
 
 

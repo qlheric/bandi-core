@@ -599,12 +599,12 @@ def test_fde_gates_browser_e2e(tmp_path: Path, seeded: Path) -> None:
         f"出现非预期 network 错误日志：{summary.get('unexpected_network_logs')}\n{context}"
     )
 
-    # summary 核心：四态的 GATE / SHADOW 三门禁状态与 HANDOVER 演练项
+    # summary 核心：四态的三门禁状态与交接准备演练项（中文状态词）
     views = summary.get("views") or {}
     expected_status = {
-        "ready": ["READY", "READY", "READY"],
-        "blocked": ["BLOCKED", "BLOCKED", "BLOCKED"],
-        "corrupt": ["CORRUPT", "CORRUPT", "CORRUPT"],
+        "ready": ["已通过", "已通过", "已通过"],
+        "blocked": ["受阻", "受阻", "受阻"],
+        "corrupt": ["损坏", "损坏", "损坏"],
         "none": ["未开始", "未开始", "未开始"],
     }
     for key, statuses in expected_status.items():

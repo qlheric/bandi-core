@@ -320,13 +320,13 @@ const LIST_STATE = `(() => {
 const OVERVIEW_STATE = `(() => {
   const text = (el) => (el ? String(el.textContent || "").trim() : "");
   const panels = [...document.querySelectorAll("section.panel")];
-  const panelByTitle = (t) => panels.find((p) => text(p.querySelector("h2")) === t) || null;
-  const gatePanel = panelByTitle("GATE / SHADOW");
-  const handoverPanel = panelByTitle("HANDOVER");
+  const gatePanel = document.querySelector('[data-testid="module-gates"]');
+  const handoverPanel = document.querySelector('[data-testid="module-handover"]');
   const gateList = gatePanel ? gatePanel.querySelector(".gate-list") : null;
   const rows = gateList ? [...gateList.querySelectorAll(".gate-item")].map((el) => ({
     label: text(el.querySelector(".gate-item__head > span")),
     status: text(el.querySelector(".gate-item__head b")),
+    phase: String(el.getAttribute("data-gate-phase") || ""),
     version: text(el.querySelector(".gate-item__head small")),
     reasons: text(el.querySelector(".gate-item__reasons")),
     metrics: text(el.querySelector(".gate-item__metrics")),
@@ -341,12 +341,14 @@ const OVERVIEW_STATE = `(() => {
     loading: !!document.querySelector(".loading"),
     fault: text(document.querySelector(".fault")),
     engMeta: text(document.querySelector(".eng-head__meta")),
-    commandH2: text(document.querySelector(".command h2")),
+    commandH2: text(document.querySelector('[data-testid="next-action-headline"]')),
+    panelTestIds: panels.map((p) => p.getAttribute("data-testid") || ""),
     panelTitles: panels.map((p) => text(p.querySelector("h2"))),
     acCount: document.querySelectorAll(".ac-list .ac").length,
     evidenceCount: document.querySelectorAll(".evidence-mini > div").length,
     gateListText: gateList ? String(gateList.innerText || "") : "",
     gateRows: rows,
+    handoverCollapsed: handoverPanel ? handoverPanel.classList.contains("is-collapsed") : false,
     handover: handoverLi ? {
       text: text(handoverLi),
       cls,
@@ -380,13 +382,25 @@ async function waitState(conn, label, expression, check, timeoutMs = 15000) {
 }
 
 /** 切到某 Engagement 的 Overview，等新详情加载完成（非 loading、无 fault、meta 含 id、门禁行 3 条）。 */
-async function openOverview(conn, id) {
+async function openOverview(conn, id, expandAll = false) {
   await evaluate(conn, `(() => { window.location.hash = ${JSON.stringify(`#/${encodeURIComponent(id)}/overview`)}; return true; })()`);
-  return await waitState(
+  let st = await waitState(
     conn, `Overview(${id}) 加载完成`, OVERVIEW_STATE,
-    (s) => !s.loading && !s.fault && s.engMeta.includes(id) && s.gateRows.length === 3,
+    (s) => !s.loading && !s.fault && s.engMeta.includes(id) && s.panelTestIds.includes("module-gates"),
     15000,
   );
+  if (expandAll || st.gateRows.length < 3 || st.handoverCollapsed) {
+    await evaluate(conn, `(() => {
+      const btn = document.querySelector('[data-testid="overview-expand-all-btn"]');
+      if (btn && btn.textContent && btn.textContent.includes("展开全部")) btn.click();
+    })()`);
+    st = await waitState(
+      conn, `Overview(${id}) 全部模块展开`, OVERVIEW_STATE,
+      (s) => !s.loading && !s.fault && s.engMeta.includes(id) && s.gateRows.length === 3 && !!s.handover,
+      15000,
+    );
+  }
+  return st;
 }
 
 /** 校验 GATE / SHADOW 门禁区恰有固定三行、标签顺序固定；返回按标签索引的 map。 */
@@ -493,37 +507,38 @@ async function main() {
   summary.checks.list_ready_none_no_gate_hint = true;
 
   // ---------- 2) ready
-  step("打开 ready 的 Overview 并断言三门禁 READY");
-  const ready = await openOverview(conn, cfg.ready_id);
+  step("打开 ready 的 Overview 并断言三门禁已通过");
+  const ready = await openOverview(conn, cfg.ready_id, true);
   const readyRows = indexGateRows(ready, "ready");
   for (const label of GATE_LABELS) {
     const row = readyRows[label];
-    assertTrue(row.status === "READY", `ready: ${label} 应显示 READY，实际 ${row.status}`);
+    assertTrue(row.phase === "ready" && row.status === "已通过", `ready: ${label} 应显示已通过，实际 ${row.status}`);
     assertTrue(hasClass(row.cls, "gate-item--ready"), `ready: ${label} 缺 gate-item--ready 类（${row.cls}）`);
     assertTrue(row.version === "v1", `ready: ${label} 应显示 v1，实际「${row.version}」`);
   }
-  assertTrue(!/BLOCKED|CORRUPT|未开始/.test(ready.gateListText), "ready: GATE / SHADOW 门禁区不应出现 BLOCKED/CORRUPT/未开始");
-  assertTrue((ready.gateListText.match(/READY/g) || []).length === 3, "ready: 三门禁状态应恰有 3 个 READY");
-  assertTrue(!!ready.handover, "ready: HANDOVER 面板缺「交接恢复演练」项");
-  assertTrue(ready.handover.text.includes("交接恢复演练（READY）"), `ready: HANDOVER 交接演练文案不符：「${ready.handover.text}」`);
-  assertTrue(ready.handover.is_ok && !ready.handover.is_blocked && !ready.handover.is_corrupt, `ready: HANDOVER 交接演练应为 is-ok（cls=${ready.handover.cls}）`);
-  if (cfg.next_action.ready) {
-    assertTrue(ready.commandH2 === cfg.next_action.ready, `ready: next_action 不符：「${ready.commandH2}」`);
-  }
+  assertTrue(!/受阻|损坏|未开始/.test(ready.gateListText), "ready: 门禁区不应出现 受阻/损坏/未开始");
+  assertTrue((ready.gateListText.match(/已通过/g) || []).length === 3, "ready: 三门禁状态应恰有 3 个 已通过");
+  assertTrue(!!ready.handover, "ready: 交接准备模块缺「交接恢复演练」项");
+  assertTrue(ready.handover.text.includes("交接恢复演练（已通过）"), `ready: 交接演练文案不符：「${ready.handover.text}」`);
+  assertTrue(ready.handover.is_ok && !ready.handover.is_blocked && !ready.handover.is_corrupt, `ready: 交接演练应为 is-ok（cls=${ready.handover.cls}）`);
+  assertTrue(
+    ready.commandH2 === "补齐剩余验收证据（当前验收覆盖 50%）",
+    `ready: 下一步投影标题应精确匹配验收缺口：「${ready.commandH2}」`,
+  );
   summary.checks.ready_all_gates_ready = true;
   summary.checks.ready_handover_is_ok = true;
 
   // ---------- 3) blocked
-  step("打开 blocked 的 Overview 并断言 BLOCKED + 阻塞原因 + 缺失动作");
-  const blocked = await openOverview(conn, cfg.blocked_id);
+  step("打开 blocked 的 Overview 并断言受阻 + 阻塞原因 + 缺失动作");
+  const blocked = await openOverview(conn, cfg.blocked_id, true);
   const blockedRows = indexGateRows(blocked, "blocked");
   for (const label of GATE_LABELS) {
     const row = blockedRows[label];
-    assertTrue(row.status === "BLOCKED", `blocked: ${label} 应显示 BLOCKED，实际 ${row.status}`);
+    assertTrue(row.phase === "blocked" && row.status === "受阻", `blocked: ${label} 应显示受阻，实际 ${row.status}`);
     assertTrue(hasClass(row.cls, "gate-item--blocked"), `blocked: ${label} 缺 gate-item--blocked 类（${row.cls}）`);
     assertTrue(!hasClass(row.cls, "gate-item--ready"), `blocked: ${label} 不应带 gate-item--ready`);
   }
-  assertTrue(!/READY|CORRUPT|未开始/.test(blocked.gateListText), "blocked: GATE / SHADOW 门禁区不应出现 READY/CORRUPT/未开始");
+  assertTrue(!/已通过|损坏|未开始/.test(blocked.gateListText), "blocked: 门禁区不应出现 已通过/损坏/未开始");
   assertTrue(cfg.blocked_markers.length > 0, "blocked: stdin 未提供 blocked_markers");
   for (const marker of cfg.blocked_markers) {
     assertTrue(blocked.gateListText.includes(marker), `blocked: 门禁区缺少阻塞原因 ${marker}`);
@@ -531,64 +546,66 @@ async function main() {
   for (const action of cfg.handover_missing_actions) {
     assertTrue(blockedRows["交接演练"].reasons.includes(`missing_action:${action}`), `blocked: 交接演练行缺 missing_action:${action}`);
   }
-  assertTrue(!!blocked.handover, "blocked: HANDOVER 面板缺「交接恢复演练」项");
-  assertTrue(blocked.handover.text.includes("交接恢复演练（BLOCKED）"), `blocked: HANDOVER 交接演练文案不符：「${blocked.handover.text}」`);
+  assertTrue(!!blocked.handover, "blocked: 交接准备模块缺「交接恢复演练」项");
+  assertTrue(blocked.handover.text.includes("交接恢复演练（受阻）"), `blocked: 交接演练文案不符：「${blocked.handover.text}」`);
   if (cfg.handover_missing_actions.length) {
-    assertTrue(blocked.handover.text.includes(`缺动作 ${cfg.handover_missing_actions.join("、")}`), `blocked: HANDOVER 未显示缺失动作：「${blocked.handover.text}」`);
+    assertTrue(blocked.handover.text.includes(`缺动作 ${cfg.handover_missing_actions.join("、")}`), `blocked: 交接准备未显示缺失动作：「${blocked.handover.text}」`);
   }
-  assertTrue(blocked.handover.is_blocked && !blocked.handover.is_ok, `blocked: HANDOVER 交接演练应为 is-blocked 且非 is-ok（cls=${blocked.handover.cls}）`);
-  if (cfg.next_action.blocked) {
-    assertTrue(blocked.commandH2 === cfg.next_action.blocked, `blocked: next_action 不符：「${blocked.commandH2}」`);
-  }
-  assertTrue(blocked.acCount >= 1 && blocked.evidenceCount >= 1, "blocked: 概述其它面板未正常显示（AC / 证据）");
-  assertTrue(blocked.panelTitles.includes("ACCEPTANCE READINESS") && blocked.panelTitles.includes("EVIDENCE BUS"), "blocked: 概述面板不完整");
+  assertTrue(blocked.handover.is_blocked && !blocked.handover.is_ok, `blocked: 交接演练应为 is-blocked 且非 is-ok（cls=${blocked.handover.cls}）`);
+  assertTrue(
+    blocked.commandH2 === "补齐剩余验收证据（当前验收覆盖 50%）",
+    `blocked: 下一步投影标题应精确匹配验收缺口：「${blocked.commandH2}」`,
+  );
+  assertTrue(blocked.acCount >= 1 && blocked.evidenceCount >= 1, "blocked: 概述其它模块未正常显示（验收标准 / 近期证据）");
+  assertTrue(blocked.panelTestIds.includes("module-acceptance") && blocked.panelTestIds.includes("module-evidence-mini"), "blocked: 概述模块不完整");
   summary.checks.blocked_all_blocked_with_reasons = true;
   summary.checks.blocked_handover_not_ok = true;
   summary.checks.blocked_overview_intact = true;
 
   // ---------- 4) corrupt
-  step("打开 corrupt 的 Overview 并断言 CORRUPT + 门禁文件损坏");
-  const corrupt = await openOverview(conn, cfg.corrupt_id);
+  step("打开 corrupt 的 Overview 并断言损坏 + 门禁文件损坏");
+  const corrupt = await openOverview(conn, cfg.corrupt_id, true);
   const corruptRows = indexGateRows(corrupt, "corrupt");
   for (const label of GATE_LABELS) {
     const row = corruptRows[label];
-    assertTrue(row.status === "CORRUPT", `corrupt: ${label} 应显示 CORRUPT，实际 ${row.status}`);
+    assertTrue(row.phase === "corrupt" && row.status === "损坏", `corrupt: ${label} 应显示损坏，实际 ${row.status}`);
     assertTrue(hasClass(row.cls, "gate-item--corrupt"), `corrupt: ${label} 缺 gate-item--corrupt 类（${row.cls}）`);
     assertTrue(!hasClass(row.cls, "gate-item--ready"), `corrupt: ${label} 不应带 gate-item--ready`);
     assertTrue(row.reasons.includes("门禁文件损坏") && row.reasons.includes("gate_file_corrupt"), `corrupt: ${label} 未显示损坏原因：「${row.reasons}」`);
   }
-  assertTrue(!/READY|BLOCKED|未开始/.test(corrupt.gateListText), "corrupt: GATE / SHADOW 门禁区不应出现 READY/BLOCKED/未开始");
-  assertTrue(!!corrupt.handover, "corrupt: HANDOVER 面板缺「交接恢复演练」项");
-  assertTrue(corrupt.handover.text.includes("交接恢复演练（CORRUPT）") && corrupt.handover.text.includes("门禁文件损坏"), `corrupt: HANDOVER 交接演练文案不符：「${corrupt.handover.text}」`);
-  assertTrue(corrupt.handover.is_corrupt && !corrupt.handover.is_ok, `corrupt: HANDOVER 交接演练应为 is-corrupt 且非 is-ok（cls=${corrupt.handover.cls}）`);
-  assertTrue(!corrupt.fault, "corrupt: Overview 出现 DATA LINK FAULT");
-  assertTrue(!!corrupt.commandH2, "corrupt: 未显示 next_action");
-  if (cfg.next_action.corrupt) {
-    assertTrue(corrupt.commandH2 === cfg.next_action.corrupt, `corrupt: next_action 不符：「${corrupt.commandH2}」`);
-  }
-  assertTrue(corrupt.acCount >= 1 && corrupt.panelTitles.includes("GATE / SHADOW") && corrupt.panelTitles.includes("HANDOVER"), "corrupt: 页面疑似白屏 / 面板缺失");
+  assertTrue(!/已通过|受阻|未开始/.test(corrupt.gateListText), "corrupt: 门禁区不应出现 已通过/受阻/未开始");
+  assertTrue(!!corrupt.handover, "corrupt: 交接准备模块缺「交接恢复演练」项");
+  assertTrue(corrupt.handover.text.includes("交接恢复演练（损坏）") && corrupt.handover.text.includes("门禁文件损坏"), `corrupt: 交接演练文案不符：「${corrupt.handover.text}」`);
+  assertTrue(corrupt.handover.is_corrupt && !corrupt.handover.is_ok, `corrupt: 交接演练应为 is-corrupt 且非 is-ok（cls=${corrupt.handover.cls}）`);
+  assertTrue(!corrupt.fault, "corrupt: Overview 出现连接错误");
+  assertTrue(
+    corrupt.commandH2 === "补齐剩余验收证据（当前验收覆盖 50%）",
+    `corrupt: 下一步投影标题应精确匹配验收缺口：「${corrupt.commandH2}」`,
+  );
+  assertTrue(corrupt.acCount >= 1 && corrupt.panelTestIds.includes("module-gates") && corrupt.panelTestIds.includes("module-handover"), "corrupt: 页面疑似白屏 / 模块缺失");
   summary.checks.corrupt_all_corrupt_no_ready = true;
   summary.checks.corrupt_handover_not_ok = true;
   summary.checks.corrupt_not_blank = true;
 
   // ---------- 5) none
-  step("打开 none 的 Overview 并断言 未开始 / 未生成，绝不 READY");
-  const none = await openOverview(conn, cfg.none_id);
+  step("打开 none 的 Overview 并断言未开始 / 未生成，绝不通过");
+  const none = await openOverview(conn, cfg.none_id, true);
   const noneRows = indexGateRows(none, "none");
   for (const label of GATE_LABELS) {
     const row = noneRows[label];
-    assertTrue(row.status === "未开始", `none: ${label} 应显示 未开始，实际 ${row.status}`);
+    assertTrue(row.phase === "none" && row.status === "未开始", `none: ${label} 应显示未开始，实际 ${row.status}`);
     assertTrue(hasClass(row.cls, "gate-item--none"), `none: ${label} 缺 gate-item--none 类（${row.cls}）`);
     assertTrue(row.reasons.includes("未生成") && row.reasons.includes("未开始"), `none: ${label} 未显示未开始/未生成：「${row.reasons}」`);
     assertTrue(row.version === "", `none: ${label} 不应显示版本号（「${row.version}」）`);
   }
-  assertTrue(!/READY|BLOCKED|CORRUPT/.test(none.gateListText), "none: GATE / SHADOW 门禁区不应出现 READY/BLOCKED/CORRUPT");
-  assertTrue(!!none.handover, "none: HANDOVER 面板缺「交接恢复演练」项");
-  assertTrue(none.handover.text.includes("交接恢复演练（未开始）") && none.handover.text.includes("未开始 / 未生成"), `none: HANDOVER 交接演练文案不符：「${none.handover.text}」`);
-  assertTrue(!none.handover.is_ok && !none.handover.is_blocked && !none.handover.is_corrupt, `none: HANDOVER 交接演练不应带状态类（cls=${none.handover.cls}）`);
-  if (cfg.next_action.none) {
-    assertTrue(none.commandH2 === cfg.next_action.none, `none: next_action 不符：「${none.commandH2}」`);
-  }
+  assertTrue(!/已通过|受阻|损坏/.test(none.gateListText), "none: 门禁区不应出现 已通过/受阻/损坏");
+  assertTrue(!!none.handover, "none: 交接准备模块缺「交接恢复演练」项");
+  assertTrue(none.handover.text.includes("交接恢复演练（未开始）") && none.handover.text.includes("未开始 / 未生成"), `none: 交接演练文案不符：「${none.handover.text}」`);
+  assertTrue(!none.handover.is_ok && !none.handover.is_blocked && !none.handover.is_corrupt, `none: 交接演练不应带状态类（cls=${none.handover.cls}）`);
+  assertTrue(
+    none.commandH2 === "补齐剩余验收证据（当前验收覆盖 50%）",
+    `none: 下一步投影标题应精确匹配验收缺口：「${none.commandH2}」`,
+  );
   summary.checks.none_not_started_no_ready = true;
   summary.checks.none_handover_not_ok = true;
 

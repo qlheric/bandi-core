@@ -1,8 +1,10 @@
 import { useState } from 'react'
+import type React from 'react'
 import { createArd, lockArd } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from '../components/ActionConfirmModal'
 import { ContextLedgerPanel } from '../components/ContextLedgerPanel'
 import { EmptyState, errorText, Panel } from '../components/shared'
+import { SlideOverSheet } from '../components/SlideOverSheet'
 import type { EngagementDetail } from '../types'
 
 interface AcDraftRow {
@@ -14,12 +16,16 @@ interface AcDraftRow {
 
 export function ArdView({
   detail,
+  highlightedAnchor = '',
   onChanged,
   onDispatchAc,
+  onNotify,
 }: {
   detail: EngagementDetail
+  highlightedAnchor?: string
   onChanged?: () => void
   onDispatchAc?: (acId: string) => void
+  onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
 }) {
   const [lockBusy, setLockBusy] = useState(false)
   const [lockErr, setLockErr] = useState('')
@@ -57,13 +63,15 @@ export function ArdView({
       })),
     )
     setShowCreate(true)
-    setCreateMsg(`已将 ${Math.min(drafts.length, 12)} 条仓库摄取候选 AC 载入新建 ARD 草稿，请人工核对后保存。`)
+    const text = `已将 ${Math.min(drafts.length, 12)} 条仓库摄取候选验收标准载入新版本草稿，请人工核对后保存。`
+    setCreateMsg(text)
+    onNotify?.('info', text)
   }
 
   const onLock = async () => {
     if (!ard || lockBusy || ard.status !== 'draft') return
     const ok = await confirmAction({
-      kicker: 'ARD BASELINE LOCK',
+      kicker: '需求契约锁版确认',
       title: `确认锁定 ARD v${ard.version}`,
       description: `确认锁定 ARD v${ard.version}？锁版后将作为客户发布与验收签认的不可变基线，后续变更需走新版本修订。`,
       confirmLabel: `锁定 ARD v${ard.version}`,
@@ -73,7 +81,9 @@ export function ArdView({
     setLockErr('')
     lockArd(detail.engagement.engagement_id, ard.version)
       .then(() => {
-        setCreateMsg(`已锁定 ARD v${ard.version}（status=locked），可作为客户发布候选基线。`)
+        const text = `已锁定 ARD v${ard.version}（已锁版），可作为客户发布候选基线。`
+        setCreateMsg(text)
+        onNotify?.('ok', text)
         onChanged?.()
       })
       .catch((cause: unknown) => setLockErr(errorText(cause)))
@@ -118,7 +128,9 @@ export function ArdView({
       acceptance,
     })
       .then((res) => {
-        setCreateMsg(`已创建 ARD v${res.ard.version}（status=${res.ard.status}）`)
+        const text = `已创建需求契约 ARD v${res.ard.version}（草稿态，核对无误后请点击锁定基线）`
+        setCreateMsg(text)
+        onNotify?.('ok', text)
         setShowCreate(false)
         onChanged?.()
       })
@@ -126,10 +138,19 @@ export function ArdView({
       .finally(() => setCreateBusy(false))
   }
 
-  const createForm = (
-    <Panel title="DRAFT NEW ARD VERSION" kicker="REQUIREMENT AUTHORING">
-      {createErr && <p className="admin-error">创建 ARD 失败：{createErr}</p>}
-      <form className="admin-form" onSubmit={onCreateArd}>
+  const createSheet = (
+    <SlideOverSheet
+      open={showCreate}
+      busy={createBusy}
+      title={ard ? `起草新版本需求契约（v${ard.version + 1}）` : '起草首版需求契约（v1）'}
+      kicker="需求契约起草 · 人工核对后锁版"
+      subtitle="明确业务问题、交付边界、非目标与可验证的验收标准（AC）。"
+      testId="sheet-create-ard"
+      width="lg"
+      onClose={() => setShowCreate(false)}
+    >
+      {createErr && <p className="admin-error">创建需求契约失败：{createErr}</p>}
+      <form className="admin-form" onSubmit={onCreateArd} data-testid="create-ard-form">
         <label className="admin-field">
           <span>业务问题（Problem）*</span>
           <textarea rows={2} value={problem} onChange={(e) => setProblem(e.target.value)} required placeholder="描述客户当前核心痛点与现状基线" />
@@ -139,15 +160,15 @@ export function ArdView({
           <textarea rows={2} value={scope} onChange={(e) => setScope(e.target.value)} required placeholder="明确本阶段交付边界" />
         </label>
         <label className="admin-field">
-          <span>非目标（Non-Goals，每行一条）*</span>
+          <span>非目标（每行一条）*</span>
           <textarea rows={2} value={nonGoalsText} onChange={(e) => setNonGoalsText(e.target.value)} required />
         </label>
         <div className="admin-field">
-          <span>验收标准（AC / DoD）*</span>
+          <span>验收标准（AC）*</span>
           <div className="admin-table">
             {acRows.map((row, idx) => (
               <div className="admin-row" key={idx}>
-                <div className="admin-row__main" style={{ width: '100%' }}>
+                <div className="admin-row__main w-full">
                   <input
                     value={row.ac_id}
                     onChange={(e) => updateAcRow(idx, 'ac_id', e.target.value)}
@@ -179,56 +200,71 @@ export function ArdView({
             ))}
           </div>
           <button className="admin-btn" type="button" onClick={addAcRow}>
-            + 添加 AC
+            + 添加验收标准
           </button>
         </div>
         <div className="admin-row__actions">
           <button className="admin-btn admin-btn--primary" type="submit" disabled={createBusy}>
-            {createBusy ? '保存中…' : '保存新 ARD 草稿'}
+            {createBusy ? '保存中…' : '保存新需求契约草稿'}
           </button>
           <button className="admin-btn" type="button" onClick={() => setShowCreate(false)}>
             取消
           </button>
         </div>
       </form>
-    </Panel>
+    </SlideOverSheet>
   )
 
   if (!ard) {
     return (
-      <div className="ard-grid">
-        {createMsg && <p className="admin-ok">{createMsg}</p>}
-        <ContextLedgerPanel detail={detail} onChanged={onChanged} onApplyAcDrafts={applyIntakeAcDrafts} />
-        {showCreate ? (
-          createForm
-        ) : (
-          <Panel
-            title="ARD 尚未生成"
-            kicker="REQUIREMENT CONTRACT"
-            action={
-              <button className="admin-btn admin-btn--primary" type="button" onClick={() => setShowCreate(true)}>
-                + 新建 ARD v1
-              </button>
-            }
-          >
-            <EmptyState title="ARD 尚未生成" body="可先在上方运行“只读摄取仓库”自动提取上下文与 AC 候选，再点击右上角新建 ARD v1。" />
-          </Panel>
-        )}
+      <div className="ard-grid" data-testid="view-ard">
+        <ActionConfirmModal {...modalProps} />
+        {createSheet}
+        {createMsg && <p className="admin-ok panel-span-full">{createMsg}</p>}
+        <div id="module-context-ledger" className={`panel-span-full ${highlightedAnchor === 'module-context-ledger' ? 'anchor-highlight' : ''}`}>
+          <ContextLedgerPanel detail={detail} onChanged={onChanged} onApplyAcDrafts={applyIntakeAcDrafts} />
+        </div>
+        <Panel
+          id="module-ard-contract"
+          testId="module-ard-contract"
+          title="需求契约尚未生成"
+          kicker="需求基线 · 锁版前校验"
+          className={`panel-span-full ${highlightedAnchor === 'module-ard-contract' ? 'anchor-highlight' : ''}`}
+          action={
+            <button
+              className="admin-btn admin-btn--primary"
+              type="button"
+              onClick={() => setShowCreate(true)}
+              data-testid="open-create-ard-btn"
+            >
+              + 起草首版 ARD
+            </button>
+          }
+        >
+          <EmptyState
+            title="需求契约（ARD）尚未生成"
+            body="建议先在上方运行「只读摄取仓库」提取原始资料与候选验收标准，再点击右上角「+ 起草首版 ARD」。"
+          />
+        </Panel>
       </div>
     )
   }
 
   return (
-    <div className="ard-grid">
+    <div className="ard-grid" data-testid="view-ard">
       <ActionConfirmModal {...modalProps} />
-      {createMsg && <p className="admin-ok">{createMsg}</p>}
+      {createSheet}
+      {createMsg && <p className="admin-ok panel-span-full">{createMsg}</p>}
       {preLockWarnings.length > 0 && (
-        <div className="warning" style={{ gridColumn: '1 / -1' }}>
+        <div className="warning panel-span-full">
           <b>锁版前上下文校验提示（非阻断，建议核对）：</b>
           {preLockWarnings.join('；')}
         </div>
       )}
-      <div style={{ gridColumn: '1 / -1' }}>
+      <div
+        id="module-context-ledger"
+        className={`panel-span-full ${highlightedAnchor === 'module-context-ledger' ? 'anchor-highlight' : ''}`}
+      >
         <ContextLedgerPanel
           key={`ctx-${detail.engagement.engagement_id}`}
           detail={detail}
@@ -236,40 +272,56 @@ export function ArdView({
           onApplyAcDrafts={applyIntakeAcDrafts}
         />
       </div>
-      {showCreate && createForm}
+
       <Panel
-        title={`ARD v${ard.version}`}
-        kicker="REQUIREMENT CONTRACT"
+        id="module-ard-contract"
+        testId="module-ard-contract"
+        title={`需求契约 ARD v${ard.version}`}
+        kicker="需求基线 · 变更留痕"
+        className={highlightedAnchor === 'module-ard-contract' ? 'anchor-highlight' : ''}
         action={
           <div className="admin-row__actions">
-            <span className={`status-chip status-chip--${ard.status}`}>{ard.status.toUpperCase()}</span>
+            <span className={`status-chip status-chip--${ard.status}`}>
+              {ard.status === 'locked' ? '已锁定' : '草稿'}
+            </span>
             {ard.status === 'draft' && (
-              <button className="admin-btn admin-btn--primary" type="button" onClick={() => void onLock()} disabled={lockBusy}>
+              <button
+                className="admin-btn admin-btn--primary"
+                type="button"
+                onClick={() => void onLock()}
+                disabled={lockBusy}
+                data-testid="lock-ard-btn"
+              >
                 {lockBusy ? '锁定中…' : `锁定 ARD v${ard.version}`}
               </button>
             )}
-            <button className="admin-btn" type="button" onClick={() => setShowCreate((v) => !v)}>
-              {showCreate ? '收起新建' : `+ 新建 v${ard.version + 1}`}
+            <button
+              className="admin-btn"
+              type="button"
+              onClick={() => setShowCreate(true)}
+              data-testid="open-create-ard-btn"
+            >
+              + 新建 v{ard.version + 1}
             </button>
           </div>
         }
       >
         {lockErr && <p className="admin-error">锁定失败：{lockErr}</p>}
         <div className="ard-block">
-          <span>PROBLEM</span>
+          <span>业务问题</span>
           <p>{ard.problem}</p>
         </div>
         <div className="ard-block">
-          <span>SCOPE</span>
+          <span>交付范围</span>
           <p>{ard.scope}</p>
         </div>
         <div className="ard-split">
           <div>
-            <span>NON-GOALS</span>
+            <span>非目标边界</span>
             <ul>{ard.non_goals.map((item) => <li key={item}>{item}</li>)}</ul>
           </div>
           <div>
-            <span>ASSUMPTIONS</span>
+            <span>关键假设</span>
             <ul>
               {ard.assumptions.map((item, index) => (
                 <li key={index}>
@@ -281,25 +333,30 @@ export function ArdView({
         </div>
       </Panel>
 
-      <Panel title="ACCEPTANCE CRITERIA" kicker="AC / DEFINITION OF DONE">
+      <Panel testId="module-ard-ac" title="验收标准清单（AC）" kicker="逐条可核 · 可一键派发 AI 员工">
         <div className="criteria">
           {detail.acceptance.map((ac) => (
             <article className={`criterion ${ac.covered ? 'is-covered' : ''}`} key={ac.ac_id}>
               <header>
                 <span>
                   {ac.ac_id}
-                  {impactedSet.has(ac.ac_id) ? ' · 待回查' : ''}
+                  {impactedSet.has(ac.ac_id) ? ' · 口径变更待回查' : ''}
                 </span>
-                <span className={ac.covered ? 'ok' : 'gap'}>{ac.covered ? 'COVERED' : 'GAP'}</span>
+                <span className={ac.covered ? 'ok' : 'gap'}>{ac.covered ? '有证据' : '缺证据'}</span>
               </header>
               <b>{ac.statement}</b>
               <p>{ac.verification}</p>
-              <footer style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+              <footer className="row-between">
                 <span>
-                  {ac.evidence_ids.length ? ac.evidence_ids.map((id) => <code key={id}>{id}</code>) : 'NO EVIDENCE'}
+                  {ac.evidence_ids.length ? ac.evidence_ids.map((id) => <code key={id}>{id}</code>) : '暂无关联证据'}
                 </span>
                 {onDispatchAc && (
-                  <button className="admin-btn" type="button" onClick={() => onDispatchAc(ac.ac_id)}>
+                  <button
+                    className="admin-btn"
+                    type="button"
+                    onClick={() => onDispatchAc(ac.ac_id)}
+                    data-testid={`dispatch-ac-${ac.ac_id}`}
+                  >
                     派发 AI 员工 →
                   </button>
                 )}

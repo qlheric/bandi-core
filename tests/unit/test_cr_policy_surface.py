@@ -104,10 +104,11 @@ def test_fde_ui_app_uses_client_approved_and_overdue_hint() -> None:
     assert "emergency_post_review_overdue" in app
     # 客户签认展示不再以 ready 判定（仅保留可进入运营的说明行）
     assert "readiness.ready ? 'SIGNED' : 'WAITING'" not in app
+    assert "readiness.ready ? '已签字' : '等待签字'" not in app
     assert "ready ? 'is-ok' : ''" not in app
     # 签认清单两项都改为 client_approved
     assert app.count("client_approved ? 'is-ok' : ''") == 2
-    assert "client_approved ? 'SIGNED' : 'WAITING'" in app
+    assert "client_approved ? '已签字' : '等待签字'" in app
 
 
 def test_portal_only_list_includes_post_review_path() -> None:

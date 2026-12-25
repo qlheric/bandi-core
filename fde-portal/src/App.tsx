@@ -19,7 +19,7 @@ const PAGES: Array<{ key: PageKey; titleZh: string; label: string; code: string 
 
 function errorText(err: unknown): string {
   if (err instanceof api.PortalApiError) {
-    if (err.code === 'snapshot_stale') return '内容已更新，请刷新后重新审阅（snapshot_stale）'
+    if (err.code === 'snapshot_stale') return '当前版本已更新，点击刷新最新快照（snapshot_stale）'
     if (err.code === 'csrf_failed') return '写操作凭证缺失或失效，请重新打开 FDE 发送的邀请链接（csrf_failed）'
     if (err.code === 'unauthenticated') return '会话已失效，请重新打开 FDE 发送的邀请链接（unauthenticated）'
     if (err.code === 'smtp_send_failed') return '验证码邮件发送失败，请稍后重试（smtp_send_failed）'

@@ -227,8 +227,8 @@ export function PortalTopbar({
     <header className="topbar">
       <div>
         <div className="mono dim small">
-          ENGAGEMENT · {engagementId}
-          {snapshotSha ? ` · 快照 ${shortSha(snapshotSha)}` : ''}
+          项目编号 · {engagementId}
+          {snapshotSha ? ` · 当前快照 ${shortSha(snapshotSha)}` : ''}
         </div>
         <div className="page-title-row">
           <span className="page-title__zh">{titleZh}</span>
@@ -291,10 +291,10 @@ export function OverviewSummaryCards({
       </Panel>
 
       <div className="metrics">
-        <Metric label="AC 覆盖" value={`${covered}/${acTotal}`} sub="有有效证据的验收标准" />
-        <Metric label="有效证据" value={validEvidence} sub="客户可见且未作废" />
-        <Metric label="待批 AC" value={pendingAcCount} sub="待批准 / 需重审" />
-        <Metric label="进行中 CR" value={openCrCount} sub="变更请求" />
+        <Metric label="验收标准覆盖" value={`${covered}/${acTotal}`} sub="已有有效证据的验收标准" />
+        <Metric label="有效证据" value={validEvidence} sub="客户可见且未失效" />
+        <Metric label="待我批准的验收标准" value={pendingAcCount} sub="待批准 / 需重审" />
+        <Metric label="进行中变更单" value={openCrCount} sub="变更请求" />
       </div>
 
       <Panel title="Go-Live 批准" code="GOL" aside={gl && <StateChip state={gl.state} label={goLiveStateLabel(gl.state)} />}>
@@ -783,7 +783,7 @@ export function UploadZone({
         />
         <span className="mono">
           {busy
-            ? 'UPLOADING · SCANNING…'
+            ? '上传并安全扫描中…'
             : dragging
               ? '松开鼠标立即上传并进入隔离区安全扫描'
               : '拖拽文件至此或点击选择文件上传（上传后进入隔离区扫描）'}

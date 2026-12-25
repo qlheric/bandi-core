@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import type React from 'react'
 import {
   invalidateEvidence,
   promoteTaskToEvidence,
@@ -16,40 +17,58 @@ import {
   goLiveLabel,
   Panel,
 } from '../components/shared'
+import { SlideOverSheet } from '../components/SlideOverSheet'
 import type { EngagementDetail } from '../types'
+
+const PACKET_STATUS_ZH: Record<string, string> = {
+  missing: '未生成',
+  draft: '草稿',
+  ready: '已就绪待发布',
+  signed: '客户已双签',
+}
 
 export function EvidenceView({
   detail,
   initialAcId,
+  highlightedAnchor = '',
   onChanged,
+  onNotify,
 }: {
   detail: EngagementDetail
   initialAcId?: string
+  highlightedAnchor?: string
   onChanged?: () => void
+  onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
 }) {
   const [promoteBusy, setPromoteBusy] = useState('')
   const [promoteErr, setPromoteErr] = useState('')
   const [promoteMsg, setPromoteMsg] = useState('')
 
-  // 登记内部证据表单状态
+  // 登记内部证据右抽屉状态（UX③：支持点选未覆盖 AC 芯片）
   const [showAddEv, setShowAddEv] = useState(false)
   const [evId, setEvId] = useState('')
   const [evKind, setEvKind] = useState('eval')
-  const [evAcText, setEvAcText] = useState(detail.acceptance[0]?.ac_id ?? '')
+  const uncoveredAcs = detail.acceptance.filter((a) => !a.covered)
+  const [selectedAcIds, setSelectedAcIds] = useState<string[]>(() =>
+    uncoveredAcs.length ? [uncoveredAcs[0].ac_id] : detail.acceptance[0] ? [detail.acceptance[0].ac_id] : [],
+  )
+  const [evAcText, setEvAcText] = useState(() =>
+    uncoveredAcs.length ? uncoveredAcs[0].ac_id : (detail.acceptance[0]?.ac_id ?? ''),
+  )
   const [evRef, setEvRef] = useState('')
   const [evSha, setEvSha] = useState('')
   const [evBusy, setEvBusy] = useState(false)
   const [evErr, setEvErr] = useState('')
   const [evMsg, setEvMsg] = useState('')
 
-  // 作废证据状态
+  // 标记失效状态
   const [invBusy, setInvBusy] = useState('')
   const { promptAction, modalProps } = useConfirmDialog()
   const acTotal = detail.acceptance.length
   const acCovered = detail.acceptance.filter((a) => a.covered).length
   const acPct = acTotal > 0 ? Math.round((acCovered / acTotal) * 100) : 0
 
-  // GoLivePacket 组装状态
+  // 上线交付包右抽屉状态
   const [showPacketForm, setShowPacketForm] = useState(false)
   const packet = detail.packet
   const readiness = detail.readiness
@@ -68,16 +87,33 @@ export function EvidenceView({
   const [pktErr, setPktErr] = useState('')
   const [pktMsg, setPktMsg] = useState('')
 
-  // v0.9 Operate 自动回归巡检
+  // 自动回归巡检
   const [patrolBusy, setPatrolBusy] = useState(false)
   const [patrolErr, setPatrolErr] = useState('')
   const [patrolMsg, setPatrolMsg] = useState('')
 
-  // v1.1 凭已验真 EvalRun 独立补登记内部 AC 证据
+  // 凭已验真 EvalRun 独立补登记内部 AC 证据
   const [evalEvAcText, setEvalEvAcText] = useState(detail.acceptance[0]?.ac_id ?? '')
   const [evalEvBusy, setEvalEvBusy] = useState(false)
   const [evalEvErr, setEvalEvErr] = useState('')
   const [evalEvMsg, setEvalEvMsg] = useState('')
+
+  const toggleAcChip = (acId: string) => {
+    setSelectedAcIds((prev) => {
+      const next = prev.includes(acId) ? prev.filter((id) => id !== acId) : [...prev, acId]
+      setEvAcText(next.join(', '))
+      return next
+    })
+  }
+
+  const onAcTextChange = (val: string) => {
+    setEvAcText(val)
+    const parsed = val
+      .split(/[,\s/]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    setSelectedAcIds(parsed)
+  }
 
   const onRecordEvalEvidence = (runId: string) => {
     if (evalEvBusy) return
@@ -86,7 +122,7 @@ export function EvidenceView({
       .map((item) => item.trim())
       .filter(Boolean)
     if (!acIds.length) {
-      setEvalEvErr('请填写至少 1 个 AC ID')
+      setEvalEvErr('请填写至少 1 个验收标准编号')
       return
     }
     setEvalEvBusy(true)
@@ -94,7 +130,9 @@ export function EvidenceView({
     setEvalEvMsg('')
     recordEvidenceFromEvalRun(detail.engagement.engagement_id, runId, acIds)
       .then((res) => {
-        setEvalEvMsg(`已凭 EvalRun ${runId} 补登记内部证据 ${res.evidence.evidence_id}（visibility=internal）`)
+        const text = `已凭评测批次 ${runId} 补登记内部证据 ${res.evidence.evidence_id}（仅内部可见）`
+        setEvalEvMsg(text)
+        onNotify?.('ok', text)
         onChanged?.()
       })
       .catch((cause: unknown) => setEvalEvErr(errorText(cause)))
@@ -109,9 +147,9 @@ export function EvidenceView({
     runEngagementPatrol(detail.engagement.engagement_id)
       .then((res) => {
         const pr = res.patrol_run
-        setPatrolMsg(
-          `巡检 ${pr.patrol_id} 完成：${pr.status === 'healthy' ? '健康' : '检出告警'}（通过率 ${(pr.pass_rate * 100).toFixed(1)}%，sha256=${pr.artifact_sha256.slice(0, 12)}）`,
-        )
+        const text = `巡检 ${pr.patrol_id} 完成：${pr.status === 'healthy' ? '健康' : '检出告警'}（通过率 ${(pr.pass_rate * 100).toFixed(1)}%，产物指纹 ${pr.artifact_sha256.slice(0, 12)}…）`
+        setPatrolMsg(text)
+        onNotify?.('ok', text)
         onChanged?.()
       })
       .catch((cause: unknown) => setPatrolErr(errorText(cause)))
@@ -125,7 +163,9 @@ export function EvidenceView({
     setPromoteMsg('')
     promoteTaskToEvidence(detail.engagement.engagement_id, taskId)
       .then((res) => {
-        setPromoteMsg(`已将任务 ${taskId} 转为内部证据 ${res.evidence.evidence_id}（visibility=internal，不自动发布）`)
+        const text = `已将任务 ${taskId} 转为内部证据 ${res.evidence.evidence_id}（仅内部可见，不自动发布）`
+        setPromoteMsg(text)
+        onNotify?.('ok', text)
         onChanged?.()
       })
       .catch((cause: unknown) => setPromoteErr(errorText(cause)))
@@ -150,7 +190,9 @@ export function EvidenceView({
       sha256: evSha.trim() || undefined,
     })
       .then((res) => {
-        setEvMsg(`已登记内部证据 ${res.evidence.evidence_id}（visibility=internal，已写入事件账）。`)
+        const text = `已登记内部证据 ${res.evidence.evidence_id}（默认仅内部可见，已写入事件账）。`
+        setEvMsg(text)
+        onNotify?.('ok', text)
         setEvId('')
         setEvRef('')
         setEvSha('')
@@ -164,13 +206,13 @@ export function EvidenceView({
   const onInvalidate = async (evidenceId: string) => {
     if (invBusy) return
     const reason = await promptAction({
-      kicker: 'D-039 · IMMUTABLE INVALIDATION',
-      title: `确认作废证据 ${evidenceId}`,
-      description: '依据 D-039 审计不可删除铁律，本操作仅标记该证据失效并保留原证据文件，历史账链可完整追溯。',
-      inputLabel: '作废原因',
-      inputPlaceholder: '如 scope_changed / superseded_by_new_run',
+      kicker: '审计不可删除 · 标记失效',
+      title: `标记失效（原记录保留，可追溯）· ${evidenceId}`,
+      description: '依据审计不可删除原则，本操作仅将证据标记为失效并完整保留原记录，历史账链可追溯。',
+      inputLabel: '失效原因',
+      inputPlaceholder: '如 需求范围变更 / 已被新评测结果替代',
       defaultValue: 'scope_changed',
-      confirmLabel: '确认作废证据',
+      confirmLabel: '确认标记失效',
       tone: 'danger',
     })
     if (reason === null) return
@@ -181,7 +223,9 @@ export function EvidenceView({
       reason: reason.trim() || 'invalidated',
     })
       .then(() => {
-        setEvMsg(`证据 ${evidenceId} 已作废（原文件保留）。`)
+        const text = `证据 ${evidenceId} 已标记失效（原记录保留，可追溯）。`
+        setEvMsg(text)
+        onNotify?.('ok', text)
         onChanged?.()
       })
       .catch((cause: unknown) => setEvErr(errorText(cause)))
@@ -202,7 +246,9 @@ export function EvidenceView({
     setPktMsg('')
     upsertPacket(detail.engagement.engagement_id, selectedEvIds, pktStatus)
       .then((res) => {
-        setPktMsg(`GoLivePacket 已保存（status=${res.packet.status}，包含 ${res.packet.evidence_ids.length} 条有效证据）。`)
+        const text = `上线交付包已保存（状态=${res.packet.status}，包含 ${res.packet.evidence_ids.length} 条有效证据）。`
+        setPktMsg(text)
+        onNotify?.('ok', text)
         setShowPacketForm(false)
         onChanged?.()
       })
@@ -211,69 +257,164 @@ export function EvidenceView({
   }
 
   return (
-    <div className="evidence-grid">
+    <div className="evidence-grid" data-testid="view-evidence">
       <ActionConfirmModal {...modalProps} />
-      <div className="panel-span-full">
-        <AcWorkerPanel detail={detail} initialAcId={initialAcId} onChanged={onChanged} />
+
+      <div
+        id="module-ac-worker"
+        className={`panel-span-full ${highlightedAnchor === 'module-ac-worker' ? 'anchor-highlight' : ''}`}
+      >
+        <AcWorkerPanel detail={detail} initialAcId={initialAcId} onChanged={onChanged} onNotify={onNotify} />
       </div>
+
+      <SlideOverSheet
+        open={showAddEv}
+        busy={evBusy}
+        title="登记内部验收证据"
+        kicker="默认仅内部可见 · 写入不可篡改事件账"
+        subtitle="点击下方验收标准芯片即可快速关联，无需手敲编号。"
+        testId="sheet-add-evidence"
+        width="md"
+        onClose={() => setShowAddEv(false)}
+      >
+        <form className="admin-form" onSubmit={onAddEvidence} data-testid="add-evidence-form">
+          <p className="note">新登记证据默认仅内部可见，不会自动暴露给客户门户；需在「04 发布与签收」显式切为客户可见并发布。</p>
+          <label className="admin-field">
+            <span>证据编号 *</span>
+            <input value={evId} onChange={(e) => setEvId(e.target.value)} placeholder="如 ev-eval-01" required />
+          </label>
+          <label className="admin-field">
+            <span>证据类型 *</span>
+            <select value={evKind} onChange={(e) => setEvKind(e.target.value)}>
+              <option value="eval">评测结果（eval）</option>
+              <option value="gate">门禁核查（gate）</option>
+              <option value="shadow">影子运行（shadow）</option>
+              <option value="runbook">运维手册（runbook）</option>
+              <option value="training">培训记录（training）</option>
+              <option value="report">独立报告（report）</option>
+            </select>
+          </label>
+          {detail.acceptance.length > 0 && (
+            <div className="admin-field">
+              <span>快速点选关联验收标准（优先展示缺证据项）</span>
+              <div className="chip-picker" data-testid="evidence-ac-chips">
+                {[...uncoveredAcs, ...detail.acceptance.filter((a) => a.covered)].map((ac) => {
+                  const active = selectedAcIds.includes(ac.ac_id)
+                  return (
+                    <button
+                      key={ac.ac_id}
+                      type="button"
+                      className={`ac-chip ${active ? 'is-selected' : ''} ${ac.covered ? 'is-covered' : 'is-gap'}`}
+                      onClick={() => toggleAcChip(ac.ac_id)}
+                      title={ac.statement}
+                    >
+                      {active ? '✓ ' : '+ '}
+                      {ac.ac_id}（{ac.covered ? '有证据' : '缺证据'}）
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+          <label className="admin-field">
+            <span>关联验收标准编号（逗号分隔）*</span>
+            <input value={evAcText} onChange={(e) => onAcTextChange(e.target.value)} placeholder="如 AC-1, AC-2" required />
+          </label>
+          <label className="admin-field">
+            <span>可核证据引用（路径或报告标识）*</span>
+            <input value={evRef} onChange={(e) => setEvRef(e.target.value)} placeholder="如 reports/eval-01.md" required />
+          </label>
+          <label className="admin-field">
+            <span>产物 SHA-256 指纹（可选）</span>
+            <input value={evSha} onChange={(e) => setEvSha(e.target.value)} placeholder="64 位摘要（可选）" />
+          </label>
+          {evErr && <p className="admin-error">登记失败：{evErr}</p>}
+          <div className="admin-row__actions">
+            <button className="admin-btn admin-btn--primary" type="submit" disabled={evBusy}>
+              {evBusy ? '登记中…' : '保存内部证据'}
+            </button>
+            <button className="admin-btn" type="button" onClick={() => setShowAddEv(false)}>
+              取消
+            </button>
+          </div>
+        </form>
+      </SlideOverSheet>
+
+      <SlideOverSheet
+        open={showPacketForm}
+        busy={pktBusy}
+        title={packet ? '更新上线交付包' : '组装上线交付包'}
+        kicker="GoLivePacket · 客户最终签认仍在客户门户完成"
+        testId="sheet-golive-packet"
+        width="md"
+        onClose={() => setShowPacketForm(false)}
+      >
+        <form className="admin-form" onSubmit={onSavePacket} data-testid="golive-packet-form">
+          <p className="note">FDE 仅可设置草稿或就绪态；客户最终签认权威仍在客户门户双签。</p>
+          <div className="admin-field">
+            <span>选择纳入的有效证据</span>
+            {validEvidence.length ? (
+              validEvidence.map((e) => (
+                <label key={e.evidence_id} className="inline-check">
+                  <input
+                    type="checkbox"
+                    checked={selectedEvIds.includes(e.evidence_id)}
+                    onChange={() => togglePacketEv(e.evidence_id)}
+                  />
+                  <code>{e.evidence_id}</code>
+                  <small>{e.kind} · {e.ac_ids.join('/')}</small>
+                </label>
+              ))
+            ) : (
+              <p className="note">尚无有效证据（设为就绪态至少需纳入 1 条）。</p>
+            )}
+          </div>
+          <label className="admin-field">
+            <span>交付包准备状态</span>
+            <select value={pktStatus} onChange={(e) => setPktStatus(e.target.value as 'draft' | 'ready')}>
+              <option value="draft">草稿（draft）</option>
+              <option value="ready">已备齐待发（ready）</option>
+            </select>
+          </label>
+          {pktErr && <p className="admin-error">保存上线包失败：{pktErr}</p>}
+          <div className="admin-row__actions">
+            <button className="admin-btn admin-btn--primary" type="submit" disabled={pktBusy}>
+              {pktBusy ? '保存中…' : '保存上线交付包'}
+            </button>
+            <button className="admin-btn" type="button" onClick={() => setShowPacketForm(false)}>
+              取消
+            </button>
+          </div>
+        </form>
+      </SlideOverSheet>
+
       <Panel
-        title="EVIDENCE CHAIN"
-        kicker={`${detail.evidence.length} ARTIFACTS · AC 覆盖 ${acCovered}/${acTotal} (${acPct}%)`}
+        id="module-evidence-chain"
+        testId="module-evidence-chain"
+        title="证据链账本"
+        kicker={`共 ${detail.evidence.length} 条产物 · 验收覆盖 ${acCovered}/${acTotal} (${acPct}%)`}
+        className={highlightedAnchor === 'module-evidence-chain' ? 'anchor-highlight' : ''}
         action={
           <div className="admin-row__actions">
             <span className={`pill ${acTotal > 0 && acCovered === acTotal ? 'pill--ok' : 'pill--warn'}`}>
-              AC 覆盖 {acCovered}/{acTotal} ({acPct}%)
+              验收覆盖 {acCovered}/{acTotal} ({acPct}%)
             </span>
             <button
               className="admin-btn admin-btn--primary"
               type="button"
               onClick={() => {
                 setEvErr('')
-                setShowAddEv((v) => !v)
+                setShowAddEv(true)
               }}
+              data-testid="open-add-evidence-btn"
             >
-              {showAddEv ? '收起' : '+ 登记内部证据'}
+              + 登记内部证据
             </button>
           </div>
         }
       >
         {evErr && <p className="admin-error">操作失败：{evErr}</p>}
         {evMsg && <p className="admin-ok">{evMsg}</p>}
-        {showAddEv && (
-          <form className="admin-form mb-lg" onSubmit={onAddEvidence}>
-            <p className="note">新登记证据默认 visibility=internal，不会自动进入客户 Portal；需在管理台显式切为 client 并发布。</p>
-            <label className="admin-field">
-              <span>证据 ID *</span>
-              <input value={evId} onChange={(e) => setEvId(e.target.value)} placeholder="如 ev-eval-01" required />
-            </label>
-            <label className="admin-field">
-              <span>类型（kind）*</span>
-              <select value={evKind} onChange={(e) => setEvKind(e.target.value)}>
-                <option value="eval">eval</option>
-                <option value="gate">gate</option>
-                <option value="shadow">shadow</option>
-                <option value="runbook">runbook</option>
-                <option value="training">training</option>
-                <option value="report">report</option>
-              </select>
-            </label>
-            <label className="admin-field">
-              <span>关联 AC ID（逗号分隔）*</span>
-              <input value={evAcText} onChange={(e) => setEvAcText(e.target.value)} placeholder="如 AC-1, AC-2" required />
-            </label>
-            <label className="admin-field">
-              <span>可核引用（ref）*</span>
-              <input value={evRef} onChange={(e) => setEvRef(e.target.value)} placeholder="如 reports/eval-01.md" required />
-            </label>
-            <label className="admin-field">
-              <span>SHA-256（可选）</span>
-              <input value={evSha} onChange={(e) => setEvSha(e.target.value)} placeholder="产物摘要（可选）" />
-            </label>
-            <button className="admin-btn admin-btn--primary" type="submit" disabled={evBusy}>
-              {evBusy ? '登记中…' : '保存内部证据'}
-            </button>
-          </form>
-        )}
         {detail.evidence.length ? (
           <div className="timeline">
             {detail.evidence.map((item) => (
@@ -284,106 +425,80 @@ export function EvidenceView({
                     <b>{item.kind.toUpperCase()}</b>
                     <code>{item.evidence_id}</code>
                     {item.invalidated_by ? (
-                      <span className="chip chip--red">INVALIDATED</span>
+                      <span className="chip chip--red">已标记失效</span>
                     ) : (
                       <button
                         className="admin-btn"
                         type="button"
                         disabled={invBusy === item.evidence_id}
                         onClick={() => void onInvalidate(item.evidence_id)}
+                        data-testid={`invalidate-ev-${item.evidence_id}`}
                       >
-                        {invBusy === item.evidence_id ? '作废中…' : '作废'}
+                        {invBusy === item.evidence_id ? '处理中…' : '标记失效'}
                       </button>
                     )}
                   </header>
                   <p>{item.ref}</p>
                   <footer>
-                    <span>AC {item.ac_ids.join(' / ')}</span>
-                    <span>{item.sha256 ? item.sha256.slice(0, 12) : 'NO HASH'}</span>
+                    <span>验收标准 {item.ac_ids.join(' / ')}</span>
+                    <span title={item.sha256 || '未提供指纹'}>
+                      {item.sha256 ? `产物指纹 ${item.sha256.slice(0, 12)}…` : '未提供指纹'}
+                    </span>
                   </footer>
                 </div>
               </article>
             ))}
           </div>
         ) : (
-          <EmptyState title="证据链为空" body="跑一次门禁/eval/shadow，把可核引用挂到 AC。" />
+          <EmptyState title="证据链为空" body="请先在上方派发 AI 员工，或点击右上角「+ 登记内部证据」。" />
         )}
       </Panel>
 
       <div className="evidence-side">
         <Panel
-          title="GO-LIVE PACKET"
-          kicker="SIGN-OFF"
+          id="module-golive-packet"
+          testId="module-golive-packet"
+          title="上线交付包"
+          kicker="发布前封装 · 双签权威在门户"
+          className={highlightedAnchor === 'module-golive-packet' ? 'anchor-highlight' : ''}
           action={
             <button
               className="admin-btn"
               type="button"
               onClick={() => {
                 setPktErr('')
-                if (!showPacketForm) {
-                  setSelectedEvIds(
-                    packet?.evidence_ids?.length
-                      ? packet.evidence_ids
-                      : validEvidence.map((e) => e.evidence_id),
-                  )
-                }
-                setShowPacketForm((v) => !v)
+                setSelectedEvIds(
+                  packet?.evidence_ids?.length
+                    ? packet.evidence_ids
+                    : validEvidence.map((e) => e.evidence_id),
+                )
+                setShowPacketForm(true)
               }}
+              data-testid="open-packet-sheet-btn"
             >
-              {showPacketForm ? '收起' : packet ? '更新上线包' : '+ 组装上线包'}
+              {packet ? '更新上线包' : '+ 组装上线包'}
             </button>
           }
         >
-          {pktErr && <p className="admin-error">保存上线包失败：{pktErr}</p>}
           {pktMsg && <p className="admin-ok">{pktMsg}</p>}
-          {showPacketForm && (
-            <form className="admin-form mb-md" onSubmit={onSavePacket}>
-              <p className="note">FDE 仅可设置 draft / ready；客户最终签认权威仍在 Portal 双签。</p>
-              <div className="admin-field">
-                <span>选择纳入的有效证据</span>
-                {validEvidence.length ? (
-                  validEvidence.map((e) => (
-                    <label key={e.evidence_id} className="inline-check">
-                      <input
-                        type="checkbox"
-                        checked={selectedEvIds.includes(e.evidence_id)}
-                        onChange={() => togglePacketEv(e.evidence_id)}
-                      />
-                      <code>{e.evidence_id}</code>
-                      <small>{e.kind} · {e.ac_ids.join('/')}</small>
-                    </label>
-                  ))
-                ) : (
-                  <p className="note">尚无有效证据（ready 态至少需 1 条）。</p>
-                )}
-              </div>
-              <label className="admin-field">
-                <span>FDE 准备状态</span>
-                <select value={pktStatus} onChange={(e) => setPktStatus(e.target.value as 'draft' | 'ready')}>
-                  <option value="draft">draft（草稿）</option>
-                  <option value="ready">ready（已备齐待发）</option>
-                </select>
-              </label>
-              <button className="admin-btn admin-btn--primary" type="submit" disabled={pktBusy}>
-                {pktBusy ? '保存中…' : '保存 GoLivePacket'}
-              </button>
-            </form>
-          )}
           {packet ? (
             <>
-              <div className={`packet-status packet-status--${effective}`}>{effective.toUpperCase()}</div>
+              <div className={`packet-status packet-status--${effective}`}>
+                {PACKET_STATUS_ZH[effective] ?? effective}
+              </div>
               <ul className="packet-list">
-                <li><span>Evidence</span><b>{packet.evidence_ids.length}</b></li>
-                <li><span>客户 AC 批准</span><b>{readiness.ac_approved}/{readiness.ac_total}</b></li>
-                <li><span>客户 Go-Live 双签</span><b>{goLiveLabel(readiness.go_live_state)}</b></li>
-                <li><span>FDE 准备状态</span><b>{effective === 'draft' ? 'draft' : 'ready'}</b></li>
+                <li><span>纳入证据</span><b>{packet.evidence_ids.length} 条</b></li>
+                <li><span>客户验收批准</span><b>{readiness.ac_approved}/{readiness.ac_total}</b></li>
+                <li><span>客户上线双签</span><b>{goLiveLabel(readiness.go_live_state)}</b></li>
+                <li><span>准备状态</span><b>{effective === 'draft' ? '草稿' : '已就绪'}</b></li>
               </ul>
             </>
           ) : (
-            <EmptyState title="未生成上线包" body="AC 和证据齐了，再生成 GoLivePacket。" />
+            <EmptyState title="尚未生成上线交付包" body="验收证据补齐后，点击右上角「+ 组装上线包」。" />
           )}
         </Panel>
-        <Panel title="LINKED TASKS" kicker="BANDI EXECUTION TRACE">
+
+        <Panel title="关联执行任务" kicker="班底任务回溯">
           {promoteErr && <p className="admin-error">转证据失败：{promoteErr}</p>}
           {promoteMsg && <p className="admin-ok">{promoteMsg}</p>}
           {linkedTasks.length > 0 ? (
@@ -395,8 +510,8 @@ export function EvidenceView({
                     <div className="admin-row__main">
                       <b>{task.title || task.task_id}</b>
                       <small>
-                        状态 {task.status} · AC {task.ac_ids.join(' / ') || '未绑定'}
-                        {task.artifact_hash ? ` · SHA ${task.artifact_hash.slice(0, 12)}` : ''}
+                        状态 {task.status} · 验收标准 {task.ac_ids.join(' / ') || '未绑定'}
+                        {task.artifact_hash ? ` · 产物指纹 ${task.artifact_hash.slice(0, 12)}…` : ''}
                       </small>
                       <code>{task.task_id}</code>
                     </div>
@@ -406,24 +521,25 @@ export function EvidenceView({
                       disabled={!promotable || promoteBusy === task.task_id}
                       onClick={() => onPromoteTask(task.task_id)}
                     >
-                      {promoteBusy === task.task_id ? '转换中…' : '转为内部证据'}
+                      {promoteBusy === task.task_id ? '转换中…' : '转为证据'}
                     </button>
                   </div>
                 )
               })}
             </div>
           ) : (
-            <p className="note">尚无绑定到该 Engagement 的班底任务。</p>
+            <p className="note">尚无绑定到该项目的班底执行任务。</p>
           )}
         </Panel>
-        <Panel title="EVAL RUNS" kicker="D-022 / D-028 · VERSIONED EVAL LEDGER">
+
+        <Panel title="确定性评测批次（EvalRun）" kicker="版本化评测账本">
           {detail.eval_summary && detail.eval_summary.status === 'corrupt' ? (
-            <p className="admin-error">评测索引已损坏（fail-closed）：{detail.eval_summary.error || 'corrupt'}</p>
+            <p className="admin-error">评测索引已损坏（已阻断）：{detail.eval_summary.error || 'corrupt'}</p>
           ) : detail.eval_summary && detail.eval_summary.latest_run ? (
             <>
               <ul className="packet-list">
-                <li><span>运行批次</span><b>{detail.eval_summary.run_count}</b></li>
-                <li><span>最新 Run</span><b>{detail.eval_summary.latest_run.run_id}</b></li>
+                <li><span>运行批次</span><b>{detail.eval_summary.run_count} 次</b></li>
+                <li><span>最新批次</span><b>{detail.eval_summary.latest_run.run_id}</b></li>
                 <li>
                   <span>最新通过率</span>
                   <b>
@@ -435,7 +551,12 @@ export function EvidenceView({
                     ）
                   </b>
                 </li>
-                <li><span>SHA-256</span><b><code>{detail.eval_summary.latest_run.artifact_sha256.slice(0, 12)}</code></b></li>
+                <li>
+                  <span>产物指纹</span>
+                  <b title={detail.eval_summary.latest_run.artifact_sha256}>
+                    <code>{detail.eval_summary.latest_run.artifact_sha256.slice(0, 12)}…</code>
+                  </b>
+                </li>
                 <li>
                   <span>回归监测</span>
                   <b>{detail.eval_summary.regression_detected ? '检测到回归（阻断晋级）' : '无回归'}</b>
@@ -450,7 +571,7 @@ export function EvidenceView({
                     <input
                       value={evalEvAcText}
                       onChange={(e) => setEvalEvAcText(e.target.value)}
-                      placeholder="AC ID（如 AC-1）"
+                      placeholder="验收标准编号（如 AC-1）"
                       className="input-flex"
                     />
                     <button
@@ -459,7 +580,7 @@ export function EvidenceView({
                       disabled={evalEvBusy}
                       onClick={() => onRecordEvalEvidence(detail.eval_summary!.latest_run!.run_id)}
                     >
-                      {evalEvBusy ? '登记中…' : '补登记内部证据'}
+                      {evalEvBusy ? '登记中…' : '补登记为证据'}
                     </button>
                   </div>
                 )}
@@ -478,12 +599,13 @@ export function EvidenceView({
                 )}
             </>
           ) : (
-            <p className="note">尚无版本化确定性 EvalRun 记录（可通过 CLI `fde.py eval-run` 或 API 执行）。</p>
+            <p className="note">尚无版本化确定性评测记录（可通过命令行 `fde.py eval-run` 或接口执行）。</p>
           )}
         </Panel>
+
         <Panel
-          title="OPERATE PATROL"
-          kicker="D-028 / D-037 · AUTO REGRESSION PATROL"
+          title="运营自动回归巡检"
+          kicker="上线后持续漂移哨兵"
           action={
             detail.patrol_summary?.configured ? (
               <button className="admin-btn" type="button" disabled={patrolBusy} onClick={onRunPatrol}>
@@ -495,17 +617,22 @@ export function EvidenceView({
           {patrolErr && <p className="admin-error">巡检失败：{patrolErr}</p>}
           {patrolMsg && <p className="admin-ok">{patrolMsg}</p>}
           {detail.patrol_summary && detail.patrol_summary.status === 'corrupt' ? (
-            <p className="admin-error">巡检配置或记录损坏（fail-closed）：{detail.patrol_summary.error || 'corrupt'}</p>
+            <p className="admin-error">巡检配置或记录损坏（已阻断）：{detail.patrol_summary.error || 'corrupt'}</p>
           ) : detail.patrol_summary && detail.patrol_summary.configured ? (
             <>
               <ul className="packet-list">
                 <li><span>套件 / 周期</span><b>{detail.patrol_summary.suite_name} · {detail.patrol_summary.schedule}</b></li>
-                <li><span>巡检状态</span><b>{detail.patrol_summary.alert_active ? '告警中（阻断健康态）' : detail.patrol_summary.status}</b></li>
+                <li><span>巡检状态</span><b>{detail.patrol_summary.alert_active ? '告警中（阻断健康态）' : '健康'}</b></li>
                 <li><span>累计巡检</span><b>{detail.patrol_summary.run_count} 次</b></li>
                 {detail.patrol_summary.latest_run && (
                   <>
                     <li><span>最近通过率</span><b>{(detail.patrol_summary.latest_run.pass_rate * 100).toFixed(1)}%</b></li>
-                    <li><span>产物 SHA-256</span><b><code>{detail.patrol_summary.latest_run.artifact_sha256.slice(0, 12)}</code></b></li>
+                    <li>
+                      <span>产物指纹</span>
+                      <b title={detail.patrol_summary.latest_run.artifact_sha256}>
+                        <code>{detail.patrol_summary.latest_run.artifact_sha256.slice(0, 12)}…</code>
+                      </b>
+                    </li>
                   </>
                 )}
               </ul>
@@ -516,23 +643,24 @@ export function EvidenceView({
               )}
             </>
           ) : (
-            <p className="note">尚未配置自动回归巡检（可通过 CLI `fde.py patrol-config` 或 API 配置）。</p>
+            <p className="note">尚未配置自动回归巡检（可通过命令行 `fde.py patrol-config` 或接口配置）。</p>
           )}
         </Panel>
-        <Panel title="HANDOVER TRIAD" kicker="CUSTOMER OWNS IT">
+
+        <Panel title="交接三件套核查" kicker="确保客户可独立接管">
           <ul className="checklist">
             <li>
-              Runbook 实测
+              运维手册实测
               {validEvidence.some((e) => e.kind === 'runbook') ? '（已关联，未验证）' : '（未验证）'}
             </li>
             <li className={readiness.client_approved ? 'is-ok' : ''}>
-              客户 owner 签字（{goLiveLabel(readiness.go_live_state)}）
+              客户负责人签字（{goLiveLabel(readiness.go_live_state)}）
             </li>
             <li>
-              培训 / 独立操作
+              客户培训与独立操作
               {validEvidence.some((e) => e.kind === 'training') ? '（已关联，未验证）' : '（未验证）'}
             </li>
-            <li>回滚演练</li>
+            <li>回滚演练验证</li>
           </ul>
         </Panel>
       </div>

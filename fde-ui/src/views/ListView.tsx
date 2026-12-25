@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type React from 'react'
-import { createEngagement, getPortfolioSummary, runPortfolioPatrol } from '../api'
+import { activateEngagement, createEngagement, getPortfolioSummary, runPortfolioPatrol } from '../api'
 import {
   DataBadge,
   EmptyState,
@@ -11,6 +11,7 @@ import {
   pendingGateLabels,
   Progress,
 } from '../components/shared'
+import { SlideOverSheet } from '../components/SlideOverSheet'
 import type { DataLevel, EngagementSummary, PortfolioPatrolResult, PortfolioSummary } from '../types'
 
 function needsAttention(item: EngagementSummary): boolean {
@@ -32,29 +33,48 @@ function needsAttention(item: EngagementSummary): boolean {
   return false
 }
 
+function suggestEngagementId(existing: EngagementSummary[]): string {
+  const year = new Date().getFullYear()
+  const used = new Set(existing.map((e) => e.engagement_id))
+  for (let i = existing.length + 1; i <= existing.length + 50; i += 1) {
+    const candidate = `eng-${year}-${String(i).padStart(2, '0')}`
+    if (!used.has(candidate)) return candidate
+  }
+  return `eng-${year}-new`
+}
+
 export function ListView({
   items,
   selected,
   authReady = true,
   onOpen,
   onCreated,
+  onNotify,
 }: {
   items: EngagementSummary[]
   selected: string
   authReady?: boolean
   onOpen: (id: string) => void
-  onCreated?: (id: string) => void
+  onCreated?: (id: string, anchorId?: string) => void
+  onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
 }) {
   const [filter, setFilter] = useState<'all' | 'attention' | 'active'>('all')
+  const [sheetOpen, setSheetOpen] = useState(false)
   const [tenantId, setTenantId] = useState('default')
   const [engId, setEngId] = useState('')
   const [customer, setCustomer] = useState('')
   const [title, setTitle] = useState('')
   const [dataLevel, setDataLevel] = useState<DataLevel>('L3')
+  // UX③：可选一步补齐准入材料并直接激活，免除建项后再跳去激活的二次往返
+  const [activateNow, setActivateNow] = useState(false)
+  const [ndaRef, setNdaRef] = useState('')
+  const [sowRef, setSowRef] = useState('')
+  const [clientDri, setClientDri] = useState('')
+  const [compliancePath, setCompliancePath] = useState('脱敏离线包+私有化部署')
   const [createBusy, setCreateBusy] = useState(false)
   const [createErr, setCreateErr] = useState('')
 
-  // v0.9 多项目经营驾驶舱与批量回归巡检
+  // 多项目经营驾驶舱与批量回归巡检
   const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null)
   const [patrolBusy, setPatrolBusy] = useState(false)
   const [patrolMsg, setPatrolMsg] = useState('')
@@ -73,6 +93,14 @@ export function ListView({
     refreshPortfolio()
   }, [items.length, authReady])
 
+  const openCreateSheet = () => {
+    setCreateErr('')
+    if (!engId.trim()) {
+      setEngId(suggestEngagementId(items))
+    }
+    setSheetOpen(true)
+  }
+
   const onRunPortfolioPatrol = () => {
     if (patrolBusy) return
     setPatrolBusy(true)
@@ -81,36 +109,78 @@ export function ListView({
     runPortfolioPatrol()
       .then((res) => {
         const r: PortfolioPatrolResult = res.portfolio_patrol
-        setPatrolMsg(
-          `组合巡检完成：执行 ${r.executed_count} 个（健康 ${r.healthy_count} / 告警 ${r.alert_count} / 跳过 ${r.skipped_count}）`,
-        )
+        const text = `组合巡检完成：执行 ${r.executed_count} 个（健康 ${r.healthy_count} / 告警 ${r.alert_count} / 跳过 ${r.skipped_count}）`
+        setPatrolMsg(text)
+        onNotify?.('ok', text)
         refreshPortfolio()
       })
       .catch((cause: unknown) => setPatrolErr(errorText(cause)))
       .finally(() => setPatrolBusy(false))
   }
 
-  const onCreate = (event: React.FormEvent) => {
+  const onCreate = async (event: React.FormEvent) => {
     event.preventDefault()
     if (createBusy) return
     setCreateBusy(true)
     setCreateErr('')
-    createEngagement({
-      tenant_id: tenantId.trim(),
-      engagement_id: engId.trim(),
-      customer: customer.trim(),
-      title: title.trim(),
-      data_level: dataLevel,
-    })
-      .then((res) => {
-        setEngId('')
-        setCustomer('')
-        setTitle('')
-        onCreated?.(res.engagement.engagement_id)
+    let createdId = ''
+    try {
+      const res = await createEngagement({
+        tenant_id: tenantId.trim() || 'default',
+        engagement_id: engId.trim(),
+        customer: customer.trim(),
+        title: title.trim(),
+        data_level: dataLevel,
       })
-      .catch((cause: unknown) => setCreateErr(errorText(cause)))
-      .finally(() => setCreateBusy(false))
+      createdId = res.engagement.engagement_id
+    } catch (cause: unknown) {
+      setCreateErr(`创建失败：${errorText(cause)}`)
+      setCreateBusy(false)
+      return
+    }
+
+    // 项目草稿已落库：若勾选一步激活，单独捕获激活失败，绝不误报“创建失败”或导致重试撞号
+    let activated = false
+    let activationErr = ''
+    if (activateNow && ndaRef.trim() && sowRef.trim() && clientDri.trim() && compliancePath.trim()) {
+      try {
+        await activateEngagement(createdId, {
+          nda_ref: ndaRef.trim(),
+          sow_ref: sowRef.trim(),
+          client_dri: clientDri.trim(),
+          compliance_path: compliancePath.trim(),
+        })
+        activated = true
+      } catch (cause: unknown) {
+        activationErr = errorText(cause)
+      }
+    }
+
+    setEngId('')
+    setCustomer('')
+    setTitle('')
+    setNdaRef('')
+    setSowRef('')
+    setClientDri('')
+    setActivateNow(false)
+    setSheetOpen(false)
+    setCreateBusy(false)
+
+    if (activationErr) {
+      onNotify?.(
+        'error',
+        `项目 ${createdId} 草稿已创建，但一步激活未通过（${activationErr}）；已自动定位到立项准入区，请修正材料后继续激活。`,
+      )
+      onCreated?.(createdId, 'module-intake')
+      return
+    }
+    onNotify?.(
+      'ok',
+      activated ? `项目 ${createdId} 已创建并一步完成准入激活` : `已创建项目草稿 ${createdId}`,
+    )
+    onCreated?.(createdId)
   }
+
   const visible = items.filter((item) => {
     if (filter === 'attention') return needsAttention(item)
     if (filter === 'active') return item.lifecycle.internal_phase?.key !== 'phase4'
@@ -122,8 +192,9 @@ export function ListView({
       portfolio.risk_counters.emergency_overdue_count +
       portfolio.risk_counters.quota_renegotiation_count
     : 0
+
   return (
-    <div className="board">
+    <div className="board" data-testid="view-project-list">
       <div className="board__toolbar">
         <div className="tabs">
           {(
@@ -138,22 +209,146 @@ export function ListView({
               className={filter === key ? 'is-active' : ''}
               onClick={() => setFilter(key)}
               type="button"
+              data-testid={`list-filter-${key}`}
             >
               {label}
             </button>
           ))}
         </div>
-        <span className="board__count">{visible.length} ENGAGEMENTS</span>
+        <div className="board__toolbar-right">
+          <span className="board__count" data-testid="list-count">
+            共 {visible.length} 个交付项目
+          </span>
+          <button
+            className="admin-btn admin-btn--primary"
+            type="button"
+            onClick={openCreateSheet}
+            data-testid="open-create-engagement-btn"
+          >
+            + 新建项目
+          </button>
+        </div>
       </div>
 
+      <SlideOverSheet
+        open={sheetOpen}
+        busy={createBusy}
+        title="新建客户交付项目"
+        kicker="默认强隔离 L3 · 可一步完成准入激活"
+        subtitle="已自动填充默认租户与建议编号；如需立项即开工，可展开下方准入材料区一步激活。"
+        testId="sheet-create-engagement"
+        width="md"
+        onClose={() => setSheetOpen(false)}
+      >
+        <form className="admin-form" onSubmit={(e) => void onCreate(e)} data-testid="create-engagement-form">
+          <label className="admin-field">
+            <span>租户编号</span>
+            <input
+              type="text"
+              value={tenantId}
+              onChange={(e) => setTenantId(e.target.value)}
+              autoComplete="off"
+              required
+            />
+          </label>
+          <label className="admin-field">
+            <span>项目编号 *</span>
+            <input
+              type="text"
+              value={engId}
+              onChange={(e) => setEngId(e.target.value)}
+              placeholder="如 eng-acme-01"
+              autoComplete="off"
+              required
+            />
+          </label>
+          <label className="admin-field">
+            <span>客户名称 *</span>
+            <input
+              type="text"
+              value={customer}
+              onChange={(e) => setCustomer(e.target.value)}
+              placeholder="输入客户简称或脱敏代号"
+              autoComplete="off"
+              required
+            />
+          </label>
+          <label className="admin-field">
+            <span>交付项目标题 *</span>
+            <input
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="如 慢查询只读索引诊断交付"
+              autoComplete="off"
+              required
+            />
+          </label>
+          <label className="admin-field">
+            <span>数据密级</span>
+            <select value={dataLevel} onChange={(e) => setDataLevel(e.target.value as DataLevel)}>
+              <option value="L3">L3（强监管 · 默认禁止云端模型）</option>
+              <option value="L2">L2（客户机密 · 仅本地执行）</option>
+              <option value="L1">L1（公开 / 合成数据）</option>
+            </select>
+          </label>
+
+          <label className="inline-check">
+            <input
+              type="checkbox"
+              checked={activateNow}
+              onChange={(e) => setActivateNow(e.target.checked)}
+              data-testid="create-activate-now-toggle"
+            />
+            <span>同时补齐四项准入材料并直接激活（免二次往返）</span>
+          </label>
+
+          {activateNow && (
+            <div className="box-framed stack-sm">
+              <label className="admin-field">
+                <span>NDA 协议编号 *</span>
+                <input value={ndaRef} onChange={(e) => setNdaRef(e.target.value)} placeholder="如 NDA-2026-001" required />
+              </label>
+              <label className="admin-field">
+                <span>SOW 工作说明书编号 *</span>
+                <input value={sowRef} onChange={(e) => setSowRef(e.target.value)} placeholder="如 SOW-2026-001" required />
+              </label>
+              <label className="admin-field">
+                <span>客户负责人（DRI）*</span>
+                <input value={clientDri} onChange={(e) => setClientDri(e.target.value)} placeholder="如 zhang@acme.com" required />
+              </label>
+              <label className="admin-field">
+                <span>安全合规路径 *</span>
+                <input value={compliancePath} onChange={(e) => setCompliancePath(e.target.value)} required />
+              </label>
+            </div>
+          )}
+
+          {createErr && <p className="admin-error">{createErr}</p>}
+          <div className="admin-row__actions">
+            <button
+              className="admin-btn admin-btn--primary"
+              type="submit"
+              disabled={createBusy}
+              data-testid="create-engagement-submit"
+            >
+              {createBusy ? '提交中…' : activateNow ? '创建并直接激活' : '创建项目草稿'}
+            </button>
+            <button className="admin-btn" type="button" onClick={() => setSheetOpen(false)}>
+              取消
+            </button>
+          </div>
+        </form>
+      </SlideOverSheet>
+
       <div className="board__grid">
-        <div className="rows">
+        <div className="rows" data-testid="project-rows">
           <div className="rows__head">
-            <span>CLIENT / PROJECT</span>
-            <span>STAGE</span>
-            <span>AC READINESS</span>
-            <span>NEXT ACTION</span>
-            <span>LEVEL</span>
+            <span>客户 / 项目</span>
+            <span>阶段</span>
+            <span>验收就绪</span>
+            <span>下一步</span>
+            <span>密级</span>
           </div>
           {visible.map((item) => {
             const blockedGates = pendingGateLabels(item.gates)
@@ -163,6 +358,7 @@ export function ListView({
                 key={item.engagement_id}
                 onClick={() => onOpen(item.engagement_id)}
                 type="button"
+                data-testid={`project-row-${item.engagement_id}`}
               >
                 <span className="row__identity">
                   <b>{item.title}</b>
@@ -186,20 +382,22 @@ export function ListView({
             )
           })}
           {!visible.length && (
-            <EmptyState title="没有匹配项目" body="切换筛选，或先创建一个 Engagement 草稿。" />
+            <EmptyState title="没有匹配项目" body="切换筛选条件，或点击右上角「+ 新建项目」创建交付草稿。" />
           )}
         </div>
 
         <aside className="board__aside">
           <Panel
-            title="PORTFOLIO TELEMETRY"
-            kicker={portfolio?.scoped ? 'D-011 / D-012 · SCOPED FLEET' : 'D-011 / D-035 · FLEET OVERVIEW'}
+            testId="panel-portfolio-telemetry"
+            title="组合态势"
+            kicker={portfolio?.scoped ? '按权限范围聚合' : '跨项目健康概览'}
             action={
               <button
                 className="ghost-btn"
                 type="button"
                 disabled={patrolBusy}
                 onClick={onRunPortfolioPatrol}
+                data-testid="portfolio-patrol-btn"
               >
                 {patrolBusy ? '巡检中…' : '批量回归巡检'}
               </button>
@@ -207,26 +405,26 @@ export function ListView({
           >
             <div className="metric-grid">
               <Metric
-                label="ENGAGEMENTS"
+                label="交付项目"
                 value={String(portfolio ? portfolio.total_engagements : items.length).padStart(2, '0')}
-                hint={portfolio ? `L3实测 ${portfolio.l3_real_acceptance_count}` : 'engagements'}
+                hint={portfolio ? `强监管实测 ${portfolio.l3_real_acceptance_count}` : '总项目数'}
               />
               <Metric
-                label="AC COVERAGE"
+                label="验收就绪"
                 value={`${portfolio ? Math.round(portfolio.ac_coverage_ratio * 100) : items.length ? Math.round((items.reduce((n, i) => n + i.ac_covered, 0) / Math.max(1, items.reduce((n, i) => n + i.ac_total, 0))) * 100) : 0}%`}
-                hint={portfolio ? `release ${portfolio.gates_health.release_ready_count} / op ${portfolio.gates_health.operate_ready_count}` : 'all projects'}
+                hint={portfolio ? `放行就绪 ${portfolio.gates_health.release_ready_count} / 运营就绪 ${portfolio.gates_health.operate_ready_count}` : '全部项目'}
                 tone="green"
               />
               <Metric
-                label="RISK ALERTS"
+                label="风险告警"
                 value={String(riskSum).padStart(2, '0')}
-                hint={portfolio ? `回归 ${portfolio.risk_counters.eval_regression_count} · 巡检 ${portfolio.risk_counters.patrol_alert_count}` : 'sign-off queue'}
+                hint={portfolio ? `回归 ${portfolio.risk_counters.eval_regression_count} · 巡检 ${portfolio.risk_counters.patrol_alert_count}` : '待处理告警'}
                 tone={riskSum > 0 ? 'red' : 'amber'}
               />
               <Metric
-                label="DATA POLICY"
-                value="FAIL-CLOSED"
-                hint={portfolio ? `L3:${portfolio.by_data_level.L3 ?? 0} L2:${portfolio.by_data_level.L2 ?? 0} L1:${portfolio.by_data_level.L1 ?? 0}` : 'L2/L3 blocked'}
+                label="密级策略"
+                value="默认闭环"
+                hint={portfolio ? `L3:${portfolio.by_data_level.L3 ?? 0} L2:${portfolio.by_data_level.L2 ?? 0} L1:${portfolio.by_data_level.L1 ?? 0}` : 'L2/L3 本地隔离'}
                 tone="red"
               />
             </div>
@@ -248,47 +446,15 @@ export function ListView({
               </div>
             )}
           </Panel>
-          <Panel title="NEW ENGAGEMENT" kicker="DRAFT · FAIL-CLOSED L3">
-            <form className="admin-form" onSubmit={onCreate}>
-              <label>
-                <span>TENANT_ID</span>
-                <input type="text" value={tenantId} onChange={(e) => setTenantId(e.target.value)} autoComplete="off" />
-              </label>
-              <label>
-                <span>ENGAGEMENT_ID</span>
-                <input type="text" value={engId} onChange={(e) => setEngId(e.target.value)} placeholder="eng-acme-01" autoComplete="off" />
-              </label>
-              <label>
-                <span>CUSTOMER</span>
-                <input type="text" value={customer} onChange={(e) => setCustomer(e.target.value)} placeholder="客户名称" autoComplete="off" />
-              </label>
-              <label>
-                <span>TITLE</span>
-                <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="交付项目标题" autoComplete="off" />
-              </label>
-              <label>
-                <span>DATA_LEVEL</span>
-                <select value={dataLevel} onChange={(e) => setDataLevel(e.target.value as DataLevel)}>
-                  <option value="L3">L3（强监管/默认拒绝云端）</option>
-                  <option value="L2">L2（客户机密）</option>
-                  <option value="L1">L1（公开/合成）</option>
-                </select>
-              </label>
-              <button className="admin-btn admin-btn--primary" type="submit" disabled={createBusy}>
-                {createBusy ? '创建中…' : '创建 Draft 项目'}
-              </button>
-            </form>
-            {createErr && <p className="admin-error">创建失败：{createErr}</p>}
-          </Panel>
-          <Panel title="OPERATING NOTE" kicker="DOCTRINE">
+
+          <Panel title="交付铁律" kicker="证据驱动 · 签字生效">
             <p className="note">
-              项目先看“卡在哪、下一步谁做什么”。没有证据的完成，不算完成；没有签字的
-              GoLive，不算上线。
+              先看“卡在哪、下一步谁拍板”。没有可核证据的完成不算完成；没有客户双签的上线不算放行。
             </p>
             <div className="mini-legend">
               <span><i className="dot dot--design" />阶段推进</span>
               <span><i className="dot dot--prove" />证据验证</span>
-              <span><i className="dot dot--go_live" />人签字</span>
+              <span><i className="dot dot--go_live" />客户双签</span>
             </div>
           </Panel>
         </aside>

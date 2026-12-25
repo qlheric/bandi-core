@@ -153,13 +153,23 @@ def test_pilot_ux_polish_full_vendor_ui_file_upload_and_native_confirm_modals() 
         (REPO_ROOT / "fde-ui" / "src" / "components" / "V04DeliveryPanels.tsx").read_text(encoding="utf-8")
     )
 
+    admin_panels = "\n".join(
+        _strip_comments((REPO_ROOT / "fde-ui" / "src" / "components" / fn).read_text(encoding="utf-8"))
+        for fn in (
+            "ReleasePanel.tsx",
+            "InvitationsPanel.tsx",
+            "EvidenceVisibilityPanel.tsx",
+            "ChangeRequestPanel.tsx",
+        )
+    )
     # 统一原生 <dialog> 确认/输入弹窗替代所有 window.confirm / window.prompt
     assert "<dialog" in confirm_modal and "showModal()" in confirm_modal
     assert "localStorage" not in confirm_modal and not re.search(r"https?://", confirm_modal)
-    for name, src in (("ArdView", ard_view), ("EvidenceView", ev_view), ("AdminView", admin_view)):
+    for name, src in (("ArdView", ard_view), ("EvidenceView", ev_view), ("AdminPanels", admin_panels)):
         assert "window.confirm(" not in src, name
         assert "window.prompt(" not in src, name
         assert "ActionConfirmModal" in src, name
+    assert "window.confirm(" not in admin_view and "window.prompt(" not in admin_view
 
     # #1 + #2：VendorGovernancePanel 文件上传 + 基准登记 + 供应商提交 + 绑定回执全 UI 闭环
     assert 'type="file"' in vg_panel and "accept=\".json,application/json\"" in vg_panel
@@ -180,6 +190,6 @@ def test_pilot_ux_polish_full_vendor_ui_file_upload_and_native_confirm_modals() 
     assert 'aria-label="数据质量分(1-5)"' in v04_panels
     assert 'aria-label="业务机会分(1-5)"' in v04_panels
 
-    # #5：EvidenceView 顶部 AC 覆盖率徽标 & AdminView 候选内容摘要
-    assert "AC 覆盖 {acCovered}/{acTotal}" in ev_view
-    assert "候选内容摘要" in admin_view
+    # #5：EvidenceView 顶部验收覆盖率徽标 & ReleasePanel 候选内容摘要
+    assert "验收覆盖 {acCovered}/{acTotal}" in ev_view
+    assert "候选内容摘要" in admin_panels
