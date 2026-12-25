@@ -106,7 +106,10 @@ FDE_WRITE_HTTP_STATUS: dict[str, int] = {
     "reviewer_required": 400,
     "admission_gate_unmet": 409,
     "version_conflict": 409,
-    "conflict": 409,
+    "evidence_hash_mismatch": 409,
+    "ard_not_locked": 409,
+    "sanitization_required": 400,
+    "l3_prerequisite_unmet": 409,
 }
 
 #: TASK-117：Template Catalog 只读错误码 → HTTP 状态。

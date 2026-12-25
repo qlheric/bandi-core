@@ -192,6 +192,24 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_qr.add_argument("--note", required=True)
     p_qr.add_argument("--ratio", type=float, default=0.10)
 
+    p_l3 = sub.add_parser("l3-accept", parents=[common], help="登记带 SoD 与证据哈希绑定的 L3 独立复核签认（D-019）")
+    p_l3.add_argument("engagement")
+    p_l3.add_argument("--track", required=True, choices=("db_replay", "domain_replay"), help="db_replay(强制独立DBA) 或 domain_replay(非DB独立QA/架构师)")
+    p_l3.add_argument("--evidence-id", required=True, help="已登记且未作废的回放证据 evidence_id")
+    p_l3.add_argument("--evidence-sha256", required=True, help="回放证据的 64 位 SHA-256（与已登记证据精确核对）")
+    p_l3.add_argument("--dataset-sha256", required=True, help="脱敏历史回放数据集的 64 位 SHA-256")
+    p_l3.add_argument("--submitted-by", required=True, help="准备回放包的实施人（禁止与复核人同人）")
+    p_l3.add_argument("--reviewer", required=True, help="独立人类复核人（禁止自审）")
+    p_l3.add_argument(
+        "--reviewer-role",
+        required=True,
+        choices=("independent_dba", "independent_qa", "independent_architect", "independent_domain_reviewer"),
+    )
+    p_l3.add_argument("--approved-by", required=True, help="签认登记的 fde_lead / tenant_admin")
+    p_l3.add_argument("--approved-role", default="fde_lead", choices=("fde_lead", "tenant_admin"))
+    p_l3.add_argument("--note", required=True, help="独立复核结论说明")
+    p_l3.add_argument("--sanitization-verified", action="store_true", default=False, help="显式确认历史回放数据已完成脱敏（必填）")
+
     # v1.2.0 D-031 可丢弃 SQLite 只读索引投影管理
     sub.add_parser("index-status", parents=[common], help="查看 D-031 可丢弃 SQLite 只读索引状态（只读）")
     sub.add_parser("index-rebuild", parents=[common], help="从文件真源原子重建 D-031 可丢弃 SQLite 只读索引")
@@ -518,6 +536,29 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             data_dir, args.engagement, ac_total=cfg["baseline_points"],
         )
         emit({"change_quota": quota}, as_json, f"已刷新 {args.engagement} 变更配额基线={quota['baseline_points']}（上限 {quota['quota_limit']}）")
+        return 0
+
+    if cmd == "l3-accept":
+        rec = fde_quota_realism.record_l3_acceptance(
+            data_dir,
+            args.engagement,
+            review_track=args.track,
+            replay_evidence_id=args.evidence_id,
+            replay_evidence_sha256=args.evidence_sha256,
+            replay_dataset_sha256=args.dataset_sha256,
+            submitted_by=args.submitted_by,
+            reviewer=args.reviewer,
+            reviewer_role=args.reviewer_role,
+            approved_by=args.approved_by,
+            approved_by_role=args.approved_role,
+            note=args.note,
+            sanitization_verified=bool(args.sanitization_verified),
+        )
+        emit(
+            {"l3_acceptance": rec},
+            as_json,
+            f"已登记 {args.engagement} L3 独立复核签认（track={rec['review_track']}, reviewer={rec['reviewer']}, dba_reviewed={rec['dba_reviewed']}, event={rec['event_id']}）",
+        )
         return 0
 
     if cmd == "index-status":

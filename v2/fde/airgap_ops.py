@@ -453,6 +453,16 @@ def verify_and_restore_drill(backup_zip: Path, sandbox_dir: Path) -> dict[str, A
                         }
                     )
 
+            l3_file = eng_dir / "l3-acceptance.json"
+            if l3_file.is_file():
+                from . import change_quota_realism as fde_quota_realism
+
+                l3_ok, _dba_ok, l3_note, _l3_meta = fde_quota_realism.verify_l3_acceptance_file(sandbox, eid)
+                if not l3_ok:
+                    corrupt_items.append(
+                        {"engagement_id": eid, "item": "l3-acceptance.json", "error": l3_note[:120]}
+                    )
+
             restored_engagements.append(eid)
 
     return {

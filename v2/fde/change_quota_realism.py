@@ -28,13 +28,23 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+import unicodedata
 
 from v2.portal import change_requests as portal_cr
 
+from . import events as fde_events
 from . import store
 from .fs_lock import atomic_write_json, process_file_lock
 
 DEFAULT_MAX_CHANGE_RATIO = 0.10
+L3_SCHEMA_VERSION = "2.0"
+L3_REVIEW_TRACKS: tuple[str, ...] = ("db_replay", "domain_replay")
+L3_DB_REVIEWER_ROLES: frozenset[str] = frozenset({"independent_dba"})
+L3_DOMAIN_REVIEWER_ROLES: frozenset[str] = frozenset(
+    {"independent_qa", "independent_architect", "independent_domain_reviewer"}
+)
+L3_APPROVER_ROLES: frozenset[str] = frozenset({"fde_lead", "tenant_admin"})
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 REALISM_LEVELS: tuple[tuple[str, str], ...] = (
     ("L0", "单测与需求基线"),
     ("L1", "脚本回放与证据登记"),
@@ -254,24 +264,359 @@ def evaluate_change_quota(
     }
 
 
-def _check_real_l3_acceptance(data_dir: Path, engagement_id: str) -> tuple[bool, str]:
-    """严守 L3 诚实口径：仅显式且完好的 l3-acceptance.json 确认 l3_acceptance=True & dba_reviewed=True。"""
-    path = _l3_acceptance_marker_path(Path(data_dir), engagement_id)
+def _norm_identity(value: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", str(value or ""))
+    return "".join(ch for ch in nfkc if not ch.isspace()).lower()
+
+
+def _same_identity(a: str, b: str) -> bool:
+    na = _norm_identity(a)
+    nb = _norm_identity(b)
+    if not na or not nb:
+        return True
+    if na == nb:
+        return True
+    if ("@" in na) != ("@" in nb) and na.split("@", 1)[0] == nb.split("@", 1)[0]:
+        return True
+    return False
+
+
+def _clean_l3_str(value: Any, label: str, *, required: bool = True, max_len: int = 240) -> str:
+    if value is None:
+        text = ""
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        raise QuotaRealismError("invalid", f"{label} 必须是字符串")
+    if required and not text:
+        raise QuotaRealismError("invalid", f"{label} 不能为空")
+    if len(text) > max_len:
+        raise QuotaRealismError("invalid", f"{label} 超过长度上限 {max_len}")
+    return text
+
+
+def _require_l3_sha256(value: Any, label: str) -> str:
+    text = _clean_l3_str(value, label, required=True, max_len=64).lower()
+    if not _SHA256_HEX_RE.match(text):
+        raise QuotaRealismError("invalid", f"{label} 必须是 64 位小写十六进制 SHA-256")
+    return text
+
+
+def record_l3_acceptance(
+    data_dir: Path,
+    engagement_id: str,
+    *,
+    review_track: str,
+    replay_evidence_id: str,
+    replay_evidence_sha256: str,
+    replay_dataset_sha256: str,
+    submitted_by: str,
+    reviewer: str,
+    reviewer_role: str,
+    approved_by: str,
+    approved_by_role: str = "fde_lead",
+    note: str = "",
+    sanitization_verified: bool = False,
+) -> dict[str, Any]:
+    """登记带 SoD 职责分离、证据 SHA-256 绑定与主事件链镜像的 L3 独立复核签认（绝不自动改绿）。"""
+    eid = _check_eid(engagement_id)
+    track = _clean_l3_str(review_track, "review_track", max_len=32).lower()
+    if track not in L3_REVIEW_TRACKS:
+        raise QuotaRealismError("invalid", f"review_track 必须是 {L3_REVIEW_TRACKS}")
+
+    clean_rev_role = _clean_l3_str(reviewer_role, "reviewer_role", max_len=40).lower()
+    if track == "db_replay":
+        if clean_rev_role not in L3_DB_REVIEWER_ROLES:
+            raise QuotaRealismError("invalid", f"db_replay 轨道的 reviewer_role 必须是 {sorted(L3_DB_REVIEWER_ROLES)}")
+    else:
+        if clean_rev_role not in L3_DOMAIN_REVIEWER_ROLES:
+            raise QuotaRealismError(
+                "invalid",
+                f"domain_replay 轨道的 reviewer_role 必须是 {sorted(L3_DOMAIN_REVIEWER_ROLES)}",
+            )
+
+    clean_app_role = _clean_l3_str(approved_by_role, "approved_by_role", max_len=32).lower()
+    if clean_app_role not in L3_APPROVER_ROLES:
+        raise QuotaRealismError(
+            "forbidden",
+            f"权限不足：仅 {sorted(L3_APPROVER_ROLES)} 可登记 L3 独立复核签认（当前 {clean_app_role}）",
+        )
+
+    if sanitization_verified is not True:
+        raise QuotaRealismError(
+            "sanitization_required",
+            "登记 L3 必须显式确认 sanitization_verified=true（已完成历史数据脱敏且零原始 PII）",
+        )
+
+    try:
+        ev_id = store.validate_safe_id(replay_evidence_id, "replay_evidence_id")
+    except ValueError as exc:
+        raise QuotaRealismError("invalid", str(exc)) from exc
+    ev_sha = _require_l3_sha256(replay_evidence_sha256, "replay_evidence_sha256")
+    ds_sha = _require_l3_sha256(replay_dataset_sha256, "replay_dataset_sha256")
+    clean_sub = _clean_l3_str(submitted_by, "submitted_by", max_len=120)
+    clean_rev = _clean_l3_str(reviewer, "reviewer", max_len=120)
+    clean_app = _clean_l3_str(approved_by, "approved_by", max_len=120)
+    clean_note = _clean_l3_str(note, "note", required=True, max_len=500)
+
+    # SoD 硬红线：独立复核人不得与提交人或签认负责人为同一人（NFKC + 邮箱本地别名归一化）
+    if _same_identity(clean_rev, clean_sub):
+        raise QuotaRealismError("self_review_forbidden", "SoD 红线：独立复核人 reviewer 不得与回放提交人 submitted_by 相同")
+    if _same_identity(clean_rev, clean_app):
+        raise QuotaRealismError("self_review_forbidden", "SoD 红线：独立复核人 reviewer 不得与签认人 approved_by 相同")
+
+    root = Path(data_dir)
+    path = _l3_acceptance_marker_path(root, eid)
+    with process_file_lock(store._fde_lock_path(path)):
+        try:
+            eng = store.load_engagement(root, eid)
+        except ValueError as exc:
+            raise QuotaRealismError("not_found", f"Engagement 不存在：{eid}") from exc
+        if str(eng.stage or "").strip().lower() == "draft":
+            raise QuotaRealismError("l3_prerequisite_unmet", "draft 未激活项目禁止登记 L3 签认")
+
+        eng_dir = store.engagement_dir(root, eid)
+        ard_versions: list[int] = []
+        for p in eng_dir.glob("ard-v*.json"):
+            m = re.fullmatch(r"ard-v(\d+)\.json", p.name)
+            if m:
+                ard_versions.append(int(m.group(1)))
+        if not ard_versions:
+            raise QuotaRealismError("ard_not_locked", "ARD 必须处于 locked 状态方可登记 L3 签认")
+        try:
+            ard = store.load_ard(root, eid, max(ard_versions))
+        except ValueError as exc:
+            raise QuotaRealismError("corrupt", f"最新 ARD 损坏：{exc}") from exc
+        if str(ard.status or "").strip().lower() != "locked":
+            raise QuotaRealismError("ard_not_locked", "ARD 必须处于 locked 状态方可登记 L3 签认")
+
+        try:
+            matched_ev = store.load_evidence(root, eid, ev_id)
+        except ValueError as exc:
+            raise QuotaRealismError("not_found", f"绑定的回放证据不存在：{ev_id}") from exc
+        if str(matched_ev.invalidated_by or "").strip():
+            raise QuotaRealismError("l3_prerequisite_unmet", f"绑定的回放证据 {ev_id} 已作废，禁止用于 L3 签认")
+        actual_ev_sha = str(matched_ev.sha256 or "").strip().lower()
+        if not actual_ev_sha or actual_ev_sha != ev_sha:
+            raise QuotaRealismError(
+                "evidence_hash_mismatch",
+                f"证据 {ev_id} 的登记 SHA-256（{actual_ev_sha[:12] or 'missing'}）与入参（{ev_sha[:12]}）不一致",
+            )
+
+        history: list[dict[str, Any]] = []
+        if path.is_file():
+            try:
+                prev_doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise QuotaRealismError("corrupt", f"既有 l3-acceptance.json 已损坏，拒绝覆盖：{exc}") from exc
+            if not isinstance(prev_doc, dict) or prev_doc.get("engagement_id") != eid:
+                raise QuotaRealismError("corrupt", "既有 l3-acceptance.json 结构非法，拒绝覆盖")
+            prev_hist = prev_doc.get("history") if isinstance(prev_doc.get("history"), list) else []
+            history = [dict(h) for h in prev_hist if isinstance(h, Mapping)]
+            prev_snap = {k: v for k, v in prev_doc.items() if k != "history"}
+            if prev_snap:
+                history.append(prev_snap)
+
+        dba_reviewed = track == "db_replay"
+        ev_log_path = fde_events.event_log_path(root, eid)
+        prev_ev_bytes = ev_log_path.read_bytes() if ev_log_path.is_file() else None
+        ev_payload: dict[str, Any] = {
+            "scope": "deliverable",
+            "target": f"l3-acceptance:{eid}",
+            "decision": "approved",
+            "actor_email": clean_app,
+            "evidence_ref": f"l3:{ev_id}:{ev_sha[:16]}",
+            "comment": (
+                f"l3_track={track}; reviewer={clean_rev}({clean_rev_role}); "
+                f"dba_reviewed={str(dba_reviewed).lower()}; dataset={ds_sha[:16]}; note={clean_note[:100]}"
+            ),
+        }
+        try:
+            ev_rec = fde_events.append_event(
+                root,
+                eid,
+                "signoff.recorded",
+                actor=clean_app,
+                payload=ev_payload,
+            )
+        except fde_events.EventError as exc:
+            raise QuotaRealismError(exc.code, f"写入 L3 主事件哈希链失败：{exc}") from exc
+
+        now = _now_iso()
+        record: dict[str, Any] = {
+            "schema_version": L3_SCHEMA_VERSION,
+            "engagement_id": eid,
+            "review_track": track,
+            "l3_acceptance": True,
+            "dba_reviewed": dba_reviewed,
+            "dba_reviewer": clean_rev if dba_reviewed else "",
+            "reviewer": clean_rev,
+            "reviewer_role": clean_rev_role,
+            "submitted_by": clean_sub,
+            "approved_by": clean_app,
+            "approved_by_role": clean_app_role,
+            "replay_evidence_id": ev_id,
+            "replay_evidence_sha256": ev_sha,
+            "replay_dataset_sha256": ds_sha,
+            "sanitization_verified": True,
+            "note": clean_note,
+            "event_id": ev_rec["event_id"],
+            "signed_at": now,
+            "history": history,
+        }
+        try:
+            atomic_write_json(path, record, ensure_ascii=False, indent=2)
+        except Exception:
+            try:
+                if prev_ev_bytes is None:
+                    ev_log_path.unlink(missing_ok=True)
+                else:
+                    tmp_restore = ev_log_path.parent / f".restore-{ev_log_path.name}.tmp"
+                    tmp_restore.write_bytes(prev_ev_bytes)
+                    tmp_restore.replace(ev_log_path)
+            except OSError:
+                pass
+            raise
+    return record
+
+
+def verify_l3_acceptance_file(
+    data_dir: Path,
+    engagement_id: str,
+    *,
+    evidence: list[dict[str, Any]] | None = None,
+) -> tuple[bool, bool, str, dict[str, Any] | None]:
+    """严守 L3 诚实口径与反篡改校验，返回 (l3_ok, dba_reviewed, note, summary)。"""
+    root = Path(data_dir)
+    path = _l3_acceptance_marker_path(root, engagement_id)
     if not path.is_file():
-        return False, "待外部脱敏真实回放与独立 DBA 复核（l3_acceptance=false）"
+        return False, False, "待外部脱敏真实回放与独立复核（l3_acceptance=false）", None
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False, "l3-acceptance.json 损坏（fail-closed）"
-    if (
-        isinstance(raw, dict)
-        and raw.get("engagement_id") == engagement_id
-        and raw.get("l3_acceptance") is True
-        and raw.get("dba_reviewed") is True
-        and bool(str(raw.get("dba_reviewer") or "").strip())
-    ):
-        return True, f"独立 DBA({raw['dba_reviewer']})已签认脱敏历史回放"
-    return False, "l3_acceptance 或 dba_reviewed 尚未签认为 true"
+        return False, False, "l3-acceptance.json 损坏（fail-closed）", None
+    if not isinstance(raw, dict) or raw.get("engagement_id") != engagement_id:
+        return False, False, "l3-acceptance.json 结构非法（fail-closed）", None
+
+    # 兼容既有 v1 简洁格式（须显式 l3_acceptance=True & dba_reviewed=True & 非空 dba_reviewer）
+    if str(raw.get("schema_version") or "") != L3_SCHEMA_VERSION:
+        if (
+            raw.get("l3_acceptance") is True
+            and raw.get("dba_reviewed") is True
+            and bool(str(raw.get("dba_reviewer") or "").strip())
+        ):
+            dba_name = str(raw["dba_reviewer"]).strip()
+            return (
+                True,
+                True,
+                f"独立 DBA({dba_name})已签认脱敏历史回放",
+                {
+                    "schema_version": "1.0",
+                    "review_track": "db_replay",
+                    "reviewer": dba_name,
+                    "reviewer_role": "independent_dba",
+                    "dba_reviewed": True,
+                },
+            )
+        return False, False, "l3_acceptance 或 dba_reviewed 尚未签认为 true", None
+
+    # v2 结构化签认：强验轨道、SoD、绑定证据未作废与 SHA-256、以及 events.jsonl 哈希链反向对账
+    track = str(raw.get("review_track") or "").strip().lower()
+    rev = str(raw.get("reviewer") or "").strip()
+    rev_role = str(raw.get("reviewer_role") or "").strip().lower()
+    sub_by = str(raw.get("submitted_by") or "").strip()
+    app_by = str(raw.get("approved_by") or "").strip()
+    ev_id = str(raw.get("replay_evidence_id") or "").strip()
+    ev_sha = str(raw.get("replay_evidence_sha256") or "").strip().lower()
+    ds_sha = str(raw.get("replay_dataset_sha256") or "").strip().lower()
+    ev_log_id = str(raw.get("event_id") or "").strip()
+    dba_flag = raw.get("dba_reviewed")
+
+    if raw.get("l3_acceptance") is not True or raw.get("sanitization_verified") is not True:
+        return False, False, "l3-acceptance.json 未完成有效脱敏与签认确认（fail-closed）", None
+    if track not in L3_REVIEW_TRACKS:
+        return False, False, "l3-acceptance.json review_track 非法（fail-closed）", None
+    if track == "db_replay" and (dba_flag is not True or rev_role not in L3_DB_REVIEWER_ROLES):
+        return False, False, "db_replay 轨道缺少合法 independent_dba 复核标记（fail-closed）", None
+    if track == "domain_replay" and (dba_flag is not False or rev_role not in L3_DOMAIN_REVIEWER_ROLES):
+        return False, False, "domain_replay 轨道复核人角色或 dba_reviewed 口径不一致（fail-closed）", None
+    if not (_SHA256_HEX_RE.match(ev_sha) and _SHA256_HEX_RE.match(ds_sha) and ev_id and ev_log_id):
+        return False, False, "l3-acceptance.json 缺少合法 64 位证据/数据集哈希或事件 ID（fail-closed）", None
+    if _same_identity(rev, sub_by) or _same_identity(rev, app_by):
+        return False, False, "l3-acceptance.json 违反 SoD 独立复核红线（fail-closed）", None
+
+    # 校验绑定 Evidence 仍在位、未作废且 SHA-256 未变
+    bound_ev: Mapping[str, Any] | None = None
+    if evidence is not None:
+        bound_ev = next((item for item in evidence if str(item.get("evidence_id") or "") == ev_id), None)
+    else:
+        try:
+            bound_ev = store.load_evidence(root, engagement_id, ev_id).as_dict()
+        except ValueError:
+            bound_ev = None
+    if bound_ev is None or str(bound_ev.get("invalidated_by") or "").strip():
+        return False, False, f"L3 绑定的回放证据 {ev_id} 已缺失或被作废（fail-closed 撤销 L3）", None
+    if str(bound_ev.get("sha256") or "").strip().lower() != ev_sha:
+        return False, False, f"L3 绑定的回放证据 {ev_id} 哈希不匹配（fail-closed）", None
+
+    # 反向核验主事件哈希链 events.jsonl（防手工改盘伪造 l3-acceptance.json）
+    try:
+        ev_records = fde_events.load_events(root, engagement_id)
+    except (fde_events.EventLogError, OSError, ValueError):
+        return False, False, "events.jsonl 损坏，无法验证 L3 签认哈希链（fail-closed）", None
+    matched_chain = next(
+        (
+            rec
+            for rec in ev_records
+            if str(rec.get("event_id") or "") == ev_log_id
+            and rec.get("event_type") == "signoff.recorded"
+            and isinstance(rec.get("payload"), Mapping)
+            and rec["payload"].get("scope") == "deliverable"
+            and rec["payload"].get("target") == f"l3-acceptance:{engagement_id}"
+            and rec["payload"].get("decision") == "approved"
+            and _same_identity(str(rec["payload"].get("actor_email") or ""), app_by)
+            and not _same_identity(str(rec["payload"].get("actor_email") or ""), rev)
+        ),
+        None,
+    )
+    if matched_chain is None:
+        return False, False, "l3-acceptance.json 缺少主事件链 events.jsonl 对应的签认记录（疑似篡改，fail-closed）", None
+
+    note = (
+        f"独立 DBA({rev})已签认脱敏历史回放（证据 {ev_id} / sha={ev_sha[:12]}）"
+        if track == "db_replay"
+        else f"独立复核人({rev}, {rev_role})已签认脱敏历史回放（非 DB 路径，dba_reviewed=false，证据 {ev_id} / sha={ev_sha[:12]}）"
+    )
+    return (
+        True,
+        bool(dba_flag),
+        note,
+        {
+            "schema_version": L3_SCHEMA_VERSION,
+            "review_track": track,
+            "reviewer": rev,
+            "reviewer_role": rev_role,
+            "submitted_by": sub_by,
+            "approved_by": app_by,
+            "dba_reviewed": bool(dba_flag),
+            "replay_evidence_id": ev_id,
+            "replay_evidence_sha256": ev_sha,
+            "replay_dataset_sha256": ds_sha,
+            "event_id": ev_log_id,
+            "signed_at": str(raw.get("signed_at") or ""),
+        },
+    )
+
+
+def _check_real_l3_acceptance(
+    data_dir: Path,
+    engagement_id: str,
+    *,
+    evidence: list[dict[str, Any]] | None = None,
+) -> tuple[bool, str]:
+    """向后兼容封装：返回 (l3_ok, l3_note)。"""
+    ok, _dba, note, _meta = verify_l3_acceptance_file(data_dir, engagement_id, evidence=evidence)
+    return ok, note
 
 
 def derive_realism_ladder(
@@ -298,7 +643,7 @@ def derive_realism_ladder(
         for k in ("discovery", "capability", "handover")
     ) or bool(data_opportunity and data_opportunity.get("ready_for_ard") is True)
 
-    l3_ok, l3_note = _check_real_l3_acceptance(Path(data_dir), engagement_id)
+    l3_ok, dba_ok, l3_note, l3_meta = verify_l3_acceptance_file(Path(data_dir), engagement_id, evidence=evidence)
     rollout = (shadow_summary or {}).get("rollout") if isinstance(shadow_summary, Mapping) else None
     shadow_ready = bool((shadow_summary or {}).get("shadow_gate_ready"))
     canary_ready = bool(isinstance(rollout, Mapping) and rollout.get("canary_ready"))
@@ -362,6 +707,8 @@ def derive_realism_ladder(
         "next_level": next_level,
         "next_blocker": next_blocker,
         "l3_acceptance": l3_ok,
+        "dba_reviewed": dba_ok,
+        "l3_signoff": l3_meta,
         "shadow_ready_independent": shadow_ready,
         "steps": steps,
     }
@@ -369,10 +716,17 @@ def derive_realism_ladder(
 
 __all__ = [
     "DEFAULT_MAX_CHANGE_RATIO",
+    "L3_APPROVER_ROLES",
+    "L3_DB_REVIEWER_ROLES",
+    "L3_DOMAIN_REVIEWER_ROLES",
+    "L3_REVIEW_TRACKS",
+    "L3_SCHEMA_VERSION",
     "REALISM_LEVELS",
     "QuotaRealismError",
     "change_quota_path",
     "record_quota_renegotiation",
+    "record_l3_acceptance",
+    "verify_l3_acceptance_file",
     "evaluate_change_quota",
     "derive_realism_ladder",
 ]

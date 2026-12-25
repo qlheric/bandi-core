@@ -519,6 +519,57 @@ def serve_change_quota_renegotiate(handler: Any, engagement_id: str, body: Mappi
     )
 
 
+def serve_l3_acceptance_record(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/l3-acceptance` —— 登记带 SoD 与证据哈希绑定的 L3 独立复核签认。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.l3_acceptance.record"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"engagement_id": engagement_id[:120]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可登记 L3 独立复核签认")
+        return
+
+    def _do(ctx: Any) -> dict[str, Any]:
+        return fde_quota_mod.record_l3_acceptance(
+            Path(handler.app.data_dir),
+            engagement_id,
+            review_track=str(data.get("review_track") or ""),
+            replay_evidence_id=str(data.get("replay_evidence_id") or ""),
+            replay_evidence_sha256=str(data.get("replay_evidence_sha256") or ""),
+            replay_dataset_sha256=str(data.get("replay_dataset_sha256") or ""),
+            submitted_by=str(data.get("submitted_by") or ""),
+            reviewer=str(data.get("reviewer") or ""),
+            reviewer_role=str(data.get("reviewer_role") or ""),
+            approved_by=_effective_email(ctx, data.get("approved_by", ""), fallback=ctx.email),
+            approved_by_role=ctx.role,
+            note=str(data.get("note") or ""),
+            sanitization_verified=bool(data.get("sanitization_verified", False)),
+        )
+
+    run_logged_write(
+        handler,
+        action,
+        {"engagement_id": engagement_id[:120], "review_track": str(data.get("review_track") or "")[:32]},
+        domain_errors=(fde_quota_mod.QuotaRealismError,),
+        fn=_do,
+        after_fn=lambda rec: {
+            "engagement_id": engagement_id[:120],
+            "review_track": rec["review_track"],
+            "dba_reviewed": rec["dba_reviewed"],
+            "replay_evidence_id": rec["replay_evidence_id"],
+        },
+        response_fn=lambda rec: {"l3_acceptance": rec},
+        ok_status=201,
+    )
+
+
 def serve_eval_runs_list(handler: Any, engagement_id: str) -> None:
     """`GET /api/fde/engagements/{eid}/eval-runs` —— 列出某项目的版本化 EvalRun 与回归态势（只读）。"""
     summary = fde_eval_evidence_mod.summarize_eval_runs(Path(handler.app.data_dir), engagement_id)
@@ -674,6 +725,7 @@ def handle_delivery_write(handler: Any, parts: list[str], body: Mapping[str, Any
             "scorecard": serve_scorecard_save,
             "post-launch-review": serve_post_launch_review_record,
             "eval-runs": serve_eval_run_execute,
+            "l3-acceptance": serve_l3_acceptance_record,
         }
         fn = action_map.get(parts[3])
         if fn is not None:

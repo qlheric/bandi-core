@@ -2511,6 +2511,37 @@
         "test_v19_portable_template_asset_pack_export_anti_forgery_pii_and_conflict",
         "test_v19_backup_drill_verifies_external_receipts_and_demo_includes_v19_packs"
       ]
+    },
+    {
+      "id": "R-FDE-L3-INDEPENDENT-SIGNOFF-SOD",
+      "text": "带 SoD 职责分离与证据 SHA-256 绑定的 L3 独立复核签认入口（区分 db_replay 强制 independent_dba 且 dba_reviewed=true 与 domain_replay 允许独立 QA/架构师且诚实保持 dba_reviewed=false；前置已激活/ARD 锁定/脱敏确认/未作废证据哈希一致；镜像入主事件链 events.jsonl 并在落盘失败时原子回滚；读时与备份恢复演练反向核对事件链与证据有效性）",
+      "refs": [
+        {
+          "file": "v2/fde/change_quota_realism.py",
+          "line": 280
+        },
+        {
+          "file": "v2/console/fde_routes_delivery.py",
+          "line": 520
+        },
+        {
+          "file": "v2/console/fde_routes_common.py",
+          "line": 107
+        },
+        {
+          "file": "scripts/fde_cli/core_cmds.py",
+          "line": 195
+        },
+        {
+          "file": "v2/fde/airgap_ops.py",
+          "line": 446
+        }
+      ],
+      "testIds": [
+        "test_l3_independent_signoff_domain_and_db_tracks_and_portfolio_count",
+        "test_l3_signoff_sod_hash_binding_invalidation_tamper_and_rollback",
+        "test_l3_signoff_http_rbac_scope_portal_isolation_and_cli"
+      ]
     }
   ]
 }

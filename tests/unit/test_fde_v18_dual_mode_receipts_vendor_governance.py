@@ -962,15 +962,14 @@ def test_v18_cross_family_review_hardening_guards(tmp_path: Path, monkeypatch: p
         )
         assert st_big == 201 and body_big["receipt"]["verification_status"] == "verified"
 
-        # 超 3 MiB 信封直接返回 413 payload_too_large（不静默截断）
+        # 超 3 MiB 信封直接返回 413 payload_too_large（仅声明超限 Content-Length，避免 Windows 提前关连接触发 TCP RST 竞态）
         conn = http.client.HTTPConnection(host, port, timeout=10)
-        huge_payload = b'{"receipt_kind":"data_quality","receipt_json":"' + (b"a" * (3 * 1024 * 1024 + 256)) + b'"}'
-        conn.request(
-            "POST",
-            "/api/fde/engagements/eng-hard/external-receipts",
-            body=huge_payload,
-            headers={**root_hdr, "Content-Type": "application/json", "Content-Length": str(len(huge_payload))},
-        )
+        conn.putrequest("POST", "/api/fde/engagements/eng-hard/external-receipts")
+        for hk, hv in root_hdr.items():
+            conn.putheader(hk, hv)
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(3 * 1024 * 1024 + 512))
+        conn.endheaders()
         resp_413 = conn.getresponse()
         assert resp_413.status == 413
         conn.close()
