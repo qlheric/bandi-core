@@ -471,6 +471,16 @@ def _render_compliance_html(evidence_doc: Mapping[str, Any]) -> str:
         else "<p>无未清阻塞项。</p>"
     )
 
+    l3_flag = "true" if evidence_doc.get("l3_acceptance") else "false"
+    dba_flag = "true" if evidence_doc.get("dba_reviewed") else "false"
+    l3_signoff = evidence_doc.get("l3_signoff") if isinstance(evidence_doc.get("l3_signoff"), Mapping) else None
+    l3_extra = (
+        f"（已验真轨道：<code>{esc(l3_signoff.get('review_track', ''))}</code>，"
+        f"证据摘要 <code>{esc(str(l3_signoff.get('replay_evidence_sha256') or '')[:12])}</code>）"
+        if l3_signoff
+        else ""
+    )
+
     return (
         "<!DOCTYPE html>\n"
         '<html lang="zh-CN">\n<head>\n<meta charset="utf-8" />\n'
@@ -490,8 +500,9 @@ def _render_compliance_html(evidence_doc: Mapping[str, Any]) -> str:
         "</div>\n</div>\n"
         "<div class=\"honesty\"><strong>诚实合规声明：</strong>"
         "本报告为 ALCOA+ 九维映射的离线证据索引，<strong>不构成监管机构合规认证</strong>；"
-        "始终如实标注 <code>regulatory_certification=false</code>、"
-        "<code>l3_acceptance=false</code>、<code>dba_reviewed=false</code>。"
+        "始终如实标注 <code>regulatory_certification=false</code>，"
+        f"并实时反映独立复核状态：<code>l3_acceptance={l3_flag}</code>、"
+        f"<code>dba_reviewed={dba_flag}</code>{l3_extra}。"
         "</div>\n"
         "<div class=\"card\"><h2>1. 核心门禁与外部回执态势</h2><div class=\"grid\">"
         f"<div class=\"kpi\"><div class=\"kpi__label\">客户双签 client_approved</div><div class=\"kpi__val\">{handover_report._bool_badge(bool(gates.get('client_approved')))}</div></div>"
@@ -631,6 +642,40 @@ def export_compliance_pack(
         "intake": _sanitize_intake(detail.get("intake") or {}, include_internal=include_internal),
     }
 
+    from . import change_quota_realism as fde_realism
+
+    l3_marker_exists = fde_realism._l3_acceptance_marker_path(Path(data_dir), eid).is_file()
+    l3_ok, l3_dba_ok, l3_note, l3_summary = fde_realism.verify_l3_acceptance_file(
+        Path(data_dir), eid, evidence=list(detail.get("evidence") or [])
+    )
+    if l3_marker_exists and not l3_ok and "fail-closed" in l3_note:
+        raise BundleError("corrupt", f"l3-acceptance.json 验真失败，拒绝导出合规证据包：{l3_note}")
+    l3_verified = bool(
+        l3_ok
+        and isinstance(l3_summary, Mapping)
+        and _SHA256_RE.match(str(l3_summary.get("replay_evidence_sha256") or ""))
+        and _SHA256_RE.match(str(l3_summary.get("replay_dataset_sha256") or ""))
+        and str(l3_summary.get("event_id") or "").strip()
+    )
+    l3_dba_reviewed = bool(l3_dba_ok) if l3_verified else False
+    l3_signoff_summary: dict[str, Any] | None = None
+    if l3_verified and isinstance(l3_summary, Mapping):
+        l3_signoff_summary = {
+            "review_track": str(l3_summary.get("review_track") or ""),
+            "reviewer_role": str(l3_summary.get("reviewer_role") or ""),
+            "dba_reviewed": l3_dba_reviewed,
+            "replay_evidence_id": str(l3_summary.get("replay_evidence_id") or ""),
+            "replay_evidence_sha256": str(l3_summary.get("replay_evidence_sha256") or ""),
+            "replay_dataset_sha256": str(l3_summary.get("replay_dataset_sha256") or ""),
+            "sanitization_verified": True,
+            "event_id": str(l3_summary.get("event_id") or ""),
+            "signed_at": str(l3_summary.get("signed_at") or ""),
+        }
+        if include_internal:
+            l3_signoff_summary["reviewer"] = str(l3_summary.get("reviewer") or "")
+            l3_signoff_summary["approved_by"] = str(l3_summary.get("approved_by") or "")
+            l3_signoff_summary["note"] = str(l3_note)[:300]
+
     evidence_doc: dict[str, Any] = {
         "schema_version": COMPLIANCE_PACK_SCHEMA_VERSION,
         "compliance_profile": clean_profile,
@@ -639,11 +684,12 @@ def export_compliance_pack(
         "operating_mode": str(op_profile.get("operating_mode") or "delivery"),
         "exported_at": exported_at,
         "regulatory_certification": False,
-        "l3_acceptance": False,
-        "dba_reviewed": False,
+        "l3_acceptance": l3_verified,
+        "dba_reviewed": l3_dba_reviewed,
+        "l3_signoff": l3_signoff_summary,
         "non_claims": [
             "本合规证据包为 ALCOA+ 维度映射证据索引，不替代监管机构或独立 QA/DBA 签认（regulatory_certification=false）",
-            "外部回执的 rollback_commands 仅作只读计数展示，绝不自动执行；l3_acceptance=false, dba_reviewed=false",
+            f"外部回执的 rollback_commands 仅作只读计数展示，绝不自动执行；当前实测态 l3_acceptance={str(l3_verified).lower()}, dba_reviewed={str(l3_dba_reviewed).lower()}",
         ],
         "engagement": whitelisted_engagement,
         "ard_summary": (
@@ -742,8 +788,8 @@ def export_compliance_pack(
         "html_sha256": _sha256_bytes(html_bytes),
         "bundle_sha256": bundle_sha,
         "regulatory_certification": False,
-        "l3_acceptance": False,
-        "dba_reviewed": False,
+        "l3_acceptance": l3_verified,
+        "dba_reviewed": l3_dba_reviewed,
     }
     manifest_bytes = _canonical_bytes(pack_manifest)
 
@@ -778,8 +824,8 @@ def export_compliance_pack(
         "filename": target.name,
         "bytes": target.stat().st_size,
         "regulatory_certification": False,
-        "l3_acceptance": False,
-        "dba_reviewed": False,
+        "l3_acceptance": l3_verified,
+        "dba_reviewed": l3_dba_reviewed,
     }
 
 
@@ -854,6 +900,10 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
 
         events_verified = False
         html_sha = ""
+        verified_l3_acceptance = False
+        verified_dba_reviewed = False
+        claimed_l3_event_id = ""
+        observed_event_ids: set[str] = set()
         declared_audience = str(manifest.get("audience") or "").strip().lower()
         if declared_audience not in COMPLIANCE_AUDIENCES:
             raise BundleError("corrupt", f"manifest audience 非法：{declared_audience!r}")
@@ -887,8 +937,43 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
                     raise BundleError("integrity_error", "compliance-evidence.json 结构非法")
                 if str(ev_doc.get("audience") or "") != declared_audience:
                     raise BundleError("integrity_error", "compliance-evidence.json 与 manifest 受众不一致")
-                if ev_doc.get("regulatory_certification") is not False or ev_doc.get("l3_acceptance") is not False:
+                if ev_doc.get("regulatory_certification") is not False:
                     raise BundleError("integrity_error", "compliance-evidence.json 违反诚实合规声明边界")
+                raw_l3 = ev_doc.get("l3_acceptance")
+                raw_dba = ev_doc.get("dba_reviewed")
+                if not isinstance(raw_l3, bool) or not isinstance(raw_dba, bool):
+                    raise BundleError("integrity_error", "compliance-evidence.json 的 l3_acceptance/dba_reviewed 必须为布尔值")
+                if raw_l3 is True:
+                    l3_sig = ev_doc.get("l3_signoff")
+                    if not isinstance(l3_sig, Mapping):
+                        raise BundleError("integrity_error", "声称 l3_acceptance=true 但缺少合法 l3_signoff 验真块")
+                    track = str(l3_sig.get("review_track") or "")
+                    if track not in ("db_replay", "domain_replay"):
+                        raise BundleError("integrity_error", "l3_signoff.review_track 非法")
+                    if track == "domain_replay" and raw_dba is not False:
+                        raise BundleError("integrity_error", "domain_replay 轨道不得声称 dba_reviewed=true")
+                    if track == "db_replay" and (
+                        raw_dba is not True or str(l3_sig.get("reviewer_role") or "") != "independent_dba"
+                    ):
+                        raise BundleError("integrity_error", "db_replay 轨道必须由 independent_dba 签认且 dba_reviewed=true")
+                    if l3_sig.get("sanitization_verified") is not True:
+                        raise BundleError("integrity_error", "l3_signoff.sanitization_verified 必须为 true")
+                    if not _SHA256_RE.match(str(l3_sig.get("replay_evidence_sha256") or "")) or not _SHA256_RE.match(
+                        str(l3_sig.get("replay_dataset_sha256") or "")
+                    ):
+                        raise BundleError("integrity_error", "l3_signoff 缺少合法 64 位证据或数据集 SHA-256")
+                    claimed_l3_event_id = str(l3_sig.get("event_id") or "").strip()
+                    if not claimed_l3_event_id:
+                        raise BundleError("integrity_error", "l3_signoff 缺少绑定主哈希链 event_id")
+                    if manifest.get("l3_acceptance") is not True or bool(manifest.get("dba_reviewed")) != raw_dba:
+                        raise BundleError("integrity_error", "manifest 与 compliance-evidence.json 的 L3 声明不一致")
+                else:
+                    if raw_dba is not False:
+                        raise BundleError("integrity_error", "l3_acceptance=false 时不得声称 dba_reviewed=true")
+                    if manifest.get("l3_acceptance") is not False or manifest.get("dba_reviewed") is not False:
+                        raise BundleError("integrity_error", "manifest 与 compliance-evidence.json 的 L3 声明不一致")
+                verified_l3_acceptance = raw_l3
+                verified_dba_reviewed = raw_dba
                 if declared_audience == "client":
                     if ev_doc.get("include_internal") is not False:
                         raise BundleError("integrity_error", "client 合规证据包不得设置 include_internal=true")
@@ -907,6 +992,9 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
                     raise BundleError("integrity_error", "归档内 events.jsonl JSON 解析失败") from exc
                 if not fde_events.verify_events(parsed, eid):
                     raise BundleError("integrity_error", "归档内 events.jsonl 哈希链校验失败")
+                for rec in parsed:
+                    if isinstance(rec, Mapping) and rec.get("event_id"):
+                        observed_event_ids.add(str(rec["event_id"]))
                 events_verified = True
             elif entry["path"] == "events-summary.json":
                 try:
@@ -923,6 +1011,8 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
                     if str(node.get("prev_hash") or "") != prev_h or not _SHA256_RE.match(str(node.get("hash") or "")):
                         raise BundleError("integrity_error", "events-summary.json 哈希链指针断裂")
                     prev_h = str(node.get("hash"))
+                    if node.get("event_id"):
+                        observed_event_ids.add(str(node["event_id"]))
                 if timeline and (
                     str(es.get("head_hash") or "") != str(timeline[0].get("hash"))
                     or str(es.get("tail_hash") or "") != prev_h
@@ -936,6 +1026,9 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
                 except (ValueError, fde_manifest.ManifestError) as exc:
                     raise BundleError("integrity_error", f"solution-manifest.json 校验失败：{exc}") from exc
 
+        if verified_l3_acceptance and claimed_l3_event_id not in observed_event_ids:
+            raise BundleError("integrity_error", "l3_signoff.event_id 未在归档事件哈希链中命中，疑似伪造 L3 签认")
+
     return {
         "valid": True,
         "schema_version": COMPLIANCE_PACK_SCHEMA_VERSION,
@@ -948,8 +1041,8 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
         "bundle_sha256": computed_bundle_sha,
         "events_verified": events_verified,
         "regulatory_certification": False,
-        "l3_acceptance": False,
-        "dba_reviewed": False,
+        "l3_acceptance": verified_l3_acceptance,
+        "dba_reviewed": verified_dba_reviewed,
     }
 
 

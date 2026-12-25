@@ -4,9 +4,9 @@
 
 | 快捷方式 | 启动器 | 端口 / 路径 | 用途 |
 | --- | --- | --- | --- |
-| `%USERPROFILE%\Desktop\班底FDE工作台.lnk` | `scripts/bandi_fde_open.vbs` | `http://127.0.0.1:18086/fde/` | 内部 FDE 交付工作台（探测 `/healthz`，未运行则无窗拉起 `scripts/console.py --no-open`） |
-| `%USERPROFILE%\Desktop\班底客户验收Portal.lnk` | `scripts/bandi_portal_open.vbs` | `http://127.0.0.1:18087/portal/` | 客户外部验收门户（探测 `/portal/healthz`，未运行则无窗拉起 `scripts/console.py --portal-only --port 18087 --no-open`，与内部台物理双监听隔离） |
-| `%USERPROFILE%\Desktop\班底控制台.lnk` | `scripts/bandi_open.vbs` | `http://127.0.0.1:18086/` | 传统班底控制台入口（保留兼容） |
+| `%USERPROFILE%\Desktop\班底FDE工作台.lnk` | `scripts/bandi_fde_open.vbs` | `http://127.0.0.1:18086/fde/` | 内部 FDE 交付工作台（探测 `/healthz`，未运行则无窗拉起零旧依赖的 `scripts/fde_server.py --no-open`） |
+| `%USERPROFILE%\Desktop\班底客户验收Portal.lnk` | `scripts/bandi_portal_open.vbs` | `http://127.0.0.1:18087/portal/` | 客户外部验收门户（探测 `/portal/healthz`，未运行则无窗拉起 `scripts/fde_server.py --portal-only --port 18087 --no-open`，与内部台物理双监听隔离） |
+| `%USERPROFILE%\Desktop\班底控制台.lnk` | `scripts/bandi_open.vbs` | `http://127.0.0.1:18086/` | 传统班底控制台入口（保留兼容旧飞书/M1 面板） |
 
 - 共同行为：
   1. 先探测对应健康检查端点；

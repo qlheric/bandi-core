@@ -1,0 +1,507 @@
+"""班底 FDE 独立 HTTP 运行时（v1.11.0 · D-041 零旧依赖解耦）。
+
+职责边界：
+- 仅承载 FDE 工作台（`/fde/`、`/api/fde/*`）、客户验收 Portal（`/portal/`、`/api/portal/*`）、
+  令牌校验（`POST /api/auth/check`）与云原生探针（`/healthz`、`/readyz`、`/metrics`）；
+- **严禁导入前 FDE 1.0 遗留模块**：绝不触碰 `v2.console.server`、`v2.console.orca`、
+  `v2.touch`（飞书）、`v2.bridge`（M1）、`v2.chain`、`v2.console.schedules`、
+  `v2.console.executors_adapters`、`v2.console.jobs` 或旧版 3D 剧院静态页；
+- 复用既有安全与运行时原语：`BoundedConsoleHTTPServer`（有界线程池 + 优雅排空）、
+  `v2.console.auth`、`v2.console.fde_routes`、`v2.portal.http_api`、`v2.console.observability`、
+  `v2.fde.team_auth`、`v2.fde.sso_oidc`。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler
+import importlib
+import json
+from pathlib import Path
+import time
+import urllib.parse
+from typing import Any, Mapping
+
+from v2.console import auth as auth_mod
+from v2.console import fde_routes as fde_routes_mod
+from v2.console import http_runtime as http_runtime_mod
+from v2.console import observability as observability_mod
+from v2.fde import sso_oidc as sso_oidc_mod
+from v2.fde import team_auth as team_auth_mod
+from v2.portal import http_api as portal_http_mod
+
+# 写操作流水模块按字符串加载，保持与既有 R2 命名纪律一致
+_WRITE_LOG_MODULE = importlib.import_module("v2.console.audit")
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DATA_DIR = REPO_ROOT / "var"
+FDE_UI_DIST = REPO_ROOT / "fde-ui" / "dist"
+BIND_HOST = "127.0.0.1"
+DEFAULT_PORT = 18086
+FORBIDDEN_PORTS = frozenset({18080, 18085})
+CONSOLE_DIR = "console"
+FDE_SERVER_BUILD = "2026-12-25-v1.11-fde-standalone"
+
+
+def validate_port(port: int) -> int:
+    """校验监听端口（拒绝 18080/18085 M1 保留端口及越界端口）。"""
+    if isinstance(port, bool) or not isinstance(port, int):
+        raise ValueError(f"端口必须是整数：{port!r}")
+    if port < 0 or port > 65535:
+        raise ValueError(f"端口越界：{port}")
+    if port in FORBIDDEN_PORTS:
+        raise ValueError(f"端口 {port} 属于 M1 保留端口，严禁占用")
+    return port
+
+
+@dataclass
+class FdeApp:
+    """独立 FDE + Portal 运行时应用状态（零旧控制台/飞书/M1 依赖）。"""
+
+    data_dir: Path = field(default_factory=lambda: DEFAULT_DATA_DIR)
+    token_path: Path | None = None
+    require_read_auth: bool = True
+    write_log: Any = None
+    portal_upload_scanner: Any = None
+    fde_ui_dist: Path = field(default_factory=lambda: FDE_UI_DIST)
+
+    def __post_init__(self) -> None:
+        self.data_dir = Path(self.data_dir)
+        if self.token_path is None:
+            self.token_path = self.data_dir / CONSOLE_DIR / "token"
+        else:
+            self.token_path = Path(self.token_path)
+        self.fde_ui_dist = Path(self.fde_ui_dist)
+        self._token: str | None = None
+        self.metrics_registry = observability_mod.RequestMetricsRegistry()
+
+    def get_token(self) -> str:
+        """加载或生成主令牌（支持 Env / Secret File / Vault KV2 启动期托管，进程内缓存）。"""
+        if self._token is None:
+            self._token = auth_mod.load_or_create_token(Path(self.token_path))
+        return self._token
+
+    def get_write_log(self) -> Any:
+        """获取操作流水实例（复用既有 console/audit.jsonl 路径，零迁库成本）。"""
+        if self.write_log is None:
+            self.write_log = _WRITE_LOG_MODULE.WriteLog(
+                Path(self.data_dir) / CONSOLE_DIR / "audit.jsonl"
+            )
+        return self.write_log
+
+
+class FdeHandler(BaseHTTPRequestHandler):
+    """独立 FDE + Client Portal HTTP 请求处理器。"""
+
+    server_version = "BandiFDE/1.11"
+    protocol_version = "HTTP/1.1"
+    _FDE_CR_HTTP_STATUS = fde_routes_mod.FDE_CR_HTTP_STATUS
+    _FDE_ADMIN_HTTP_STATUS = fde_routes_mod.FDE_ADMIN_HTTP_STATUS
+
+    @property
+    def app(self) -> FdeApp:
+        return getattr(self.server, "app")
+
+    def _is_canonical_target(self, parsed: urllib.parse.SplitResult) -> bool:
+        """强制规范 origin-form 目标路径，防止 `api/...`、`//...` 或反斜杠绕过鉴权。"""
+        raw_target = self.path
+        requestline = getattr(self, "requestline", "") or ""
+        words = requestline.split()
+        if len(words) >= 2:
+            raw_target = words[1]
+        raw = urllib.parse.urlsplit(raw_target)
+        path = raw.path
+        if not raw_target.startswith("/") or raw_target.startswith("//"):
+            return False
+        if raw.scheme or raw.netloc:
+            return False
+        if not path.startswith("/") or path.startswith("//") or path == "":
+            return False
+        if "\\" in path or "\\" in raw_target:
+            return False
+        return True
+
+    def _send(self, status: int, body: bytes, content_type: str, *, cache: bool = False) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if cache:
+            self.send_header("Cache-Control", "private, max-age=300")
+        else:
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
+        self.send_header("X-FDE-Server-Build", FDE_SERVER_BUILD)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        app_ref = getattr(getattr(self, "server", None), "app", None)
+        reg = getattr(app_ref, "metrics_registry", None)
+        if reg is not None:
+            reg.record(getattr(self, "command", "GET"), status)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):  # pragma: no cover - 客户端提前断开
+            pass
+
+    def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+        self._send(status, body, "application/json; charset=utf-8")
+
+    def _send_error(self, status: int, message: str) -> None:
+        self._send_json(status, {"error": message})
+
+    def _send_coded_error(self, status: int, code: str, message: str) -> None:
+        self._send_json(status, {"error": {"code": str(code), "message": str(message)}})
+
+    def log_message(self, *args: Any) -> None:  # noqa: A003 - 静音访问日志，防止泄露路径/污染终端
+        return
+
+    def _read_body(self, *, max_bytes: int = 1024 * 1024) -> dict[str, Any]:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            return {}
+        if length <= 0:
+            return {}
+        length = min(length, max_bytes)
+        try:
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        except OSError:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return dict(parsed) if isinstance(parsed, dict) else {}
+
+    def _extract_console_token(self) -> str:
+        return str(self.headers.get(auth_mod.TOKEN_HEADER) or "").strip()
+
+    def _resolve_request_actor(self) -> team_auth_mod.ActorContext | None:
+        token = self.app.get_token()
+        provided = self._extract_console_token()
+        actor = team_auth_mod.resolve_console_actor(self.app.data_dir, provided, token)
+        if actor is not None:
+            return actor
+        return sso_oidc_mod.resolve_sso_actor(self.headers)
+
+    def _check_write_token(self, *, method: str, parts: list[str]) -> bool:
+        actor = self._resolve_request_actor()
+        if actor is not None:
+            if not actor.can_write:
+                self.app.get_write_log().append(
+                    "write.denied",
+                    actor=actor.actor_label,
+                    target={"method": method, "path": "/" + "/".join(parts)},
+                    result=_WRITE_LOG_MODULE.RESULT_DENIED,
+                    error="role_forbidden",
+                )
+                self._send_coded_error(
+                    403,
+                    "forbidden",
+                    f"当前角色 {actor.role} 仅允许只读访问，禁止写操作。",
+                )
+                return False
+            self._console_actor = actor
+            return True
+        self.app.get_write_log().append(
+            "write.denied",
+            actor="anonymous",
+            target={"method": method, "path": "/" + "/".join(parts)},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="token 缺失或不对",
+        )
+        self._send_coded_error(401, "unauthorized", "缺少或错误的 X-Console-Token。")
+        return False
+
+    def _check_read_token(self, path: str) -> bool:
+        actor = self._resolve_request_actor()
+        if actor is not None:
+            self._console_actor = actor
+            return True
+        self.app.get_write_log().append(
+            "read.denied",
+            actor="anonymous",
+            target={"method": "GET", "path": path},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="token 缺失或不对",
+        )
+        self._send_coded_error(401, "unauthorized", "缺少或错误的 X-Console-Token。")
+        return False
+
+    def _check_metrics_token(self, path: str) -> bool:
+        actor = self._resolve_request_actor()
+        if actor is None:
+            auth_header = str(self.headers.get("Authorization") or "").strip()
+            if auth_header.lower().startswith("bearer "):
+                bearer = auth_header[7:].strip()
+                if bearer:
+                    actor = team_auth_mod.resolve_console_actor(
+                        self.app.data_dir, bearer, self.app.get_token()
+                    )
+        if actor is not None:
+            self._console_actor = actor
+            return True
+        self.app.get_write_log().append(
+            "read.denied",
+            actor="anonymous",
+            target={"method": "GET", "path": path},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="metrics token 缺失或不对",
+        )
+        self._send_coded_error(401, "unauthorized", "缺少或错误的内部指标访问令牌。")
+        return False
+
+    def _finish_write_log(
+        self,
+        write_log: Any,
+        entry_id: str,
+        action: str,
+        started: float,
+        result: str,
+        error: str | None,
+        *,
+        before: Mapping[str, Any] | None = None,
+        after: Mapping[str, Any] | None = None,
+    ) -> None:
+        duration_ms = int((time.monotonic() - started) * 1000)
+        write_log.append(
+            action,
+            actor="console-token",
+            target={},
+            before=before,
+            after=after,
+            result=result,
+            error=error,
+            duration_ms=duration_ms,
+            entry_id=entry_id,
+        )
+
+    def _serve_fde_ui(self, relative: str = "") -> None:
+        root = self.app.fde_ui_dist.resolve()
+        target = (root / (relative or "index.html")).resolve()
+        if root not in target.parents and target != root:
+            self._send_error(404, "not found")
+            return
+        if not target.is_file():
+            target = root / "index.html"
+        try:
+            body = target.read_bytes()
+        except OSError:
+            self._send_error(404, "FDE UI 未构建：先运行 fde-ui/npm run build")
+            return
+        suffix = target.suffix.lower()
+        content_type = {
+            ".html": "text/html; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".json": "application/json; charset=utf-8",
+        }.get(suffix, "application/octet-stream")
+        self._send(200, body, content_type, cache=suffix != ".html")
+
+    def _serve_auth_check(self, body: Mapping[str, Any]) -> None:
+        provided = self._extract_console_token() or str(body.get("token") or "").strip()
+        actor = team_auth_mod.resolve_console_actor(self.app.data_dir, provided, self.app.get_token())
+        if actor is None:
+            actor = sso_oidc_mod.resolve_sso_actor(self.headers)
+        if actor is None:
+            self._send_coded_error(401, "unauthorized", "令牌无效或已撤销。")
+            return
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "role": actor.role,
+                "can_write": actor.can_write,
+                "auth_kind": actor.auth_kind,
+            },
+        )
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
+        parsed = urllib.parse.urlsplit(self.path)
+        if not self._is_canonical_target(parsed):
+            self.close_connection = True
+            self._send_coded_error(400, "bad_request", "非规范请求目标")
+            return
+        parts = [part for part in parsed.path.split("/") if part != ""]
+
+        try:
+            if portal_http_mod.is_portal_api(parsed.path):
+                portal_http_mod.handle_get(self)
+                return
+            if portal_http_mod.is_portal_static(parsed.path):
+                portal_http_mod.serve_static(self, parsed.path)
+                return
+            if getattr(self.server, "portal_only", False):
+                self._send_coded_error(404, "not_found", "没有这个路由")
+                return
+            if parts == ["healthz"]:
+                self._send_json(
+                    200,
+                    observability_mod.build_healthz_payload(
+                        service="bandi-fde-server",
+                        build=FDE_SERVER_BUILD,
+                    ),
+                )
+                return
+            if parts == ["readyz"]:
+                code, payload = observability_mod.build_readyz_payload(
+                    Path(self.app.data_dir),
+                    portal_only=False,
+                    service="bandi-fde-server",
+                    draining=bool(getattr(self.server, "draining", False)),
+                )
+                self._send_json(code, payload)
+                return
+            if parts == ["metrics"]:
+                if not self._check_metrics_token(parsed.path):
+                    return
+                body = observability_mod.render_prometheus_metrics(
+                    Path(self.app.data_dir),
+                    app=self.app,
+                    registry=getattr(self.app, "metrics_registry", None),
+                    build=FDE_SERVER_BUILD,
+                    server=self.server,
+                ).encode("utf-8")
+                self._send(200, body, observability_mod.PROMETHEUS_CONTENT_TYPE)
+                return
+            if parts == [] or parts == ["index.html"]:
+                self.send_response(302)
+                self.send_header("Location", "/fde/")
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            if parsed.path in ("/fde", "/fde/"):
+                self._serve_fde_ui()
+                return
+            if parsed.path.startswith("/fde/"):
+                self._serve_fde_ui(parsed.path[len("/fde/"):])
+                return
+            if parts[:1] == ["api"]:
+                if self.app.require_read_auth and not self._check_read_token(parsed.path):
+                    return
+                if parts[1:2] == ["fde"] and fde_routes_mod.handle_fde_get(
+                    self, parts[1:], urllib.parse.parse_qs(parsed.query)
+                ):
+                    return
+                self._send_coded_error(404, "not_found", f"没有这个 API 路由：{parsed.path}")
+                return
+        except Exception as exc:  # noqa: BLE001 - 兜底返回安全 JSON，不泄露路径或堆栈
+            self._send_error(500, f"FDE 服务内部错误：{type(exc).__name__}")
+            return
+        self._send_coded_error(404, "not_found", f"没有这个路由：{parsed.path}")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._handle_write("POST")
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._handle_write("PUT")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._handle_write("DELETE")
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._handle_write("PATCH")
+
+    def _handle_write(self, method: str) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        if not self._is_canonical_target(parsed):
+            self.close_connection = True
+            self._send_coded_error(400, "bad_request", "非规范请求目标")
+            return
+        parts = [part for part in parsed.path.split("/") if part != ""]
+        if portal_http_mod.is_portal_api(parsed.path):
+            portal_http_mod.handle_write(self, method)
+            return
+        if getattr(self.server, "portal_only", False):
+            self.close_connection = True
+            self._send_coded_error(404, "not_found", "没有这个路由")
+            return
+
+        is_ext_receipt_post = (
+            method == "POST"
+            and len(parts) == 5
+            and parts[0] == "api"
+            and parts[1] == "fde"
+            and parts[2] == "engagements"
+            and parts[4] == "external-receipts"
+        )
+        body_limit = 3 * 1024 * 1024 if is_ext_receipt_post else 1024 * 1024
+        try:
+            declared_len = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            declared_len = 0
+        if is_ext_receipt_post and declared_len > body_limit:
+            self.close_connection = True
+            self._send_coded_error(413, "payload_too_large", f"外部回执请求体超过上限 {body_limit} 字节")
+            return
+        body = self._read_body(max_bytes=body_limit)
+
+        try:
+            if parts[:1] != ["api"]:
+                self._send_coded_error(404, "not_found", f"没有这个路由：{parsed.path}")
+                return
+            if parts[1:] == ["auth", "check"] and method == "POST":
+                self._serve_auth_check(body)
+                return
+            if not self._check_write_token(method=method, parts=parts):
+                return
+            if parts[1:2] == ["fde"] and fde_routes_mod.handle_fde_write(
+                self, method, parts[1:], body
+            ):
+                return
+            self._send_coded_error(
+                501,
+                "not_implemented",
+                f"FDE 独立运行时不支持该写端点（{method} /api/{'/'.join(parts[1:])}）。",
+            )
+        except Exception as exc:  # noqa: BLE001 - 兜底返回安全 JSON，不泄露堆栈
+            self._send_error(500, f"FDE 服务内部错误：{type(exc).__name__}")
+
+
+def make_fde_server(
+    app: FdeApp,
+    *,
+    host: str = BIND_HOST,
+    port: int = DEFAULT_PORT,
+    portal_only: bool = False,
+    allow_non_loopback: bool = False,
+    max_workers: int | None = None,
+    request_timeout_s: float | None = None,
+) -> http_runtime_mod.BoundedConsoleHTTPServer:
+    """构造独立 FDE + Portal 服务器（不自动启动）。"""
+    allowed_hosts = (
+        ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+        if allow_non_loopback
+        else ("127.0.0.1", "localhost", "::1")
+    )
+    if host not in allowed_hosts:
+        raise ValueError(f"FDE 服务仅允许绑定回环地址，收到：{host!r}")
+    checked = validate_port(port)
+    return http_runtime_mod.BoundedConsoleHTTPServer(
+        (host, checked),
+        FdeHandler,
+        app,
+        portal_only=portal_only,
+        max_workers=max_workers,
+        request_timeout_s=request_timeout_s,
+    )
+
+
+__all__ = [
+    "BIND_HOST",
+    "DEFAULT_DATA_DIR",
+    "DEFAULT_PORT",
+    "FDE_SERVER_BUILD",
+    "FDE_UI_DIST",
+    "FORBIDDEN_PORTS",
+    "FdeApp",
+    "FdeHandler",
+    "make_fde_server",
+    "validate_port",
+]

@@ -16,6 +16,7 @@
 !AGENTS.md
 !CLAUDE.md
 !README.md
+!CHANGELOG.md
 !SECURITY.md
 !CONTRIBUTING.md
 !pyproject.toml
@@ -35,8 +36,6 @@
 !fde-ui/**
 # Client Portal（独立前端；node_modules/dist 由 fde-portal/.gitignore 排除）
 !fde-portal/**
-# Tauri 本地控制台壳（T16b；源码入库，构建产物/依赖不入库——见下方硬排除）
-!console/**
 
 # 手脑交接单据（没落库 = 没发生）
 !.handoff/**
@@ -65,8 +64,6 @@ deploy/.env
 deploy/.env.*
 !deploy/.env.example
 deploy/k8s/secret.yaml
-console/**/node_modules/
-console/**/target/
 
 # ── 说明 ─────────────────────────────────────────────────────
 # .venv/ __pycache__/ .pytest_cache/ var/ 日志 等运行产物一律不入库。

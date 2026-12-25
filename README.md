@@ -1,9 +1,9 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.9.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角交付 OS：从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单（支持本地私有化 OpenAI-compatible 囚禁只读工具循环与跨家族独立评审）、买方冻结基准与外部只读回执验真（`DataQualityReceipt v1.0` / `VendorEvalReceipt v1.0`）、轻量供应商红黄绿准入治理、单文件离线 ALCOA+ 合规证据包与框架无关便携知识资产包，到企业 OIDC RS256/JWKS 与 K8s/Helm 气隙私有化交付，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v1.11.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角交付 OS：从客户立项准入、需求考古与契约锁定、五岗位 AI 员工隔离派单（支持本地私有化 OpenAI-compatible 囚禁只读工具循环与跨家族独立评审）、买方冻结基准与外部只读回执验真（`DataQualityReceipt v1.0` / `VendorEvalReceipt v1.0`）、轻量供应商红黄绿准入治理、带 SoD 与证据哈希绑定的 L3 独立复核签认、单文件离线 ALCOA+ 合规证据包与框架无关便携知识资产包，到零旧依赖独立 `fde_server` 运行时与企业 OIDC/K8s/Helm 气隙私有化交付，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角 FDE 交付 OS（`v1.9.0`）**。
-> 品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
+> 本仓是**引擎与 FDE 交付工作台**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角 FDE 交付 OS（`v1.11.0`）**。
+> 完整版本演进见 [`CHANGELOG.md`](CHANGELOG.md)；品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 > 快速体验：离线双击打开 [`docs/showcase/index.html`](docs/showcase/index.html)（交互展示页与策略仿真台）或 [`docs/showcase/architecture.html`](docs/showcase/architecture.html)（全屏架构图谱），或按 [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) 运行 5 分钟零外部客户数据现场 Demo。
 
 ## 1. 定位与边界
@@ -20,9 +20,12 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v1.9.0`）
+## 2. 当前版本与里程碑进度（`v1.11.0`）
 
-- **当前正式版本**：**`v1.9.0`**（2026-12-25，承接 `v1.8.0` `a021934` 与 `v1.7.0` `50d13d9`，详见 [`docs/release-v1.9.0.md`](docs/release-v1.9.0.md)、[`docs/release-v1.8.0.md`](docs/release-v1.8.0.md) 与 [`docs/release-v1.7.0.md`](docs/release-v1.7.0.md)）。
+- **当前正式版本**：**`v1.11.0`**（2026-12-25，承接 `v1.10.0` `3cff376` 与 `v1.9.0` `d7cbaeb`，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
+- **最新两版核心跃迁（`v1.10.0` + `v1.11.0`）**：
+  - **`v1.11.0`**：架构减肥与 `D-041` 终局剪脐带——抽出零前 FDE 1.0 遗留依赖的独立 FDE + Portal 运行时（`v2/fde/http_app.py` + `scripts/fde_server.py`，干净子进程验证 0 导入 `server`/`orca`/`v2.touch`/`v2.bridge`/`v2.chain`），切换私有化 `deploy/Dockerfile`（去除非必需 `lark-oapi`）与桌面双启动器；清理 `console/tauri/`（16.5 MB）与零引用历史包袱，归档 2026-11 历史日志至 `docs/archive/` 并建立单一 `CHANGELOG.md`；合规证据包 `export-compliance-pack` 与 `verify_l3_acceptance_file` 实时联动并加固防伪验真。
+  - **`v1.10.0`**：补齐带 SoD 与证据哈希绑定的双轨 L3 独立复核签认入口（`db_replay` / `domain_replay`），完成 Stage 0 真实只读项目（`quant-lens` v2.1）端到端试点，双前端全面升级原生 `<dialog>` 模态体系与甲方采管全 UI 闭环 + `.json` 本地文件直传。
 - **本轮双版本跃迁（`v1.8.0` + `v1.9.0`，经 DeepSeek Harness `V4.1-Flash (max)` + Claude Code `Opus 5.5 (high)` 双跨族架构评审闭合全部 8 项 P0 护栏）**：
   - **`v1.8.0`**：落地独立侧挂双视角配置（`operating-profile.json`，零侵入 `engagement.json`）、买方冻结基准登记与外部只读回执三态验真存证（`DataQualityReceipt v1.0` & `VendorEvalReceipt v1.0`，精准对齐 `zhclean` / `zh-agent-bench` 真实契约并剥离 PII 与盲测题面）、轻量供应商准入治理（防串台 + SoD 独立复核 + `events.jsonl` 兼容 + 独立 `vendor_gate` 零回归）及三方可选子域 Schema 守卫与 `fde-ui` 治理面板；
   - **`v1.9.0`**：复用交接包安全原语落地 ALCOA+ 单文件离线零外链合规证据包（`fde compliance-pack-export` / `export-compliance-pack` / `compliance-pack-verify`，受众隔离 + 全量 HTML/JSON/事件链 SHA-256 验真 + 诚实标注 `regulatory_certification=false`）、框架无关便携知识资产包导出/导入（`fde template-export` / `template-import`，JSON+JSONL+Markdown+SHA-256，全量预校验/PII 拦截/强制降级 `pattern` 防伪造）、备份恢复演练外部回执完整性校验，并同步离线展示页与 5 分钟 Demo 沙箱。
@@ -91,9 +94,10 @@ uv run python scripts/touchstone.py
 Push-Location fde-ui; npm run build; Pop-Location
 Push-Location fde-portal; npm run build; Pop-Location
 
-# 4) 启动内部 FDE Console（只绑 127.0.0.1:18086）与客户 Portal-only（只绑 127.0.0.1:18087）
-uv run python scripts/console.py --no-open
-uv run python scripts/console.py --portal-only --port 18087 --no-open
+# 4) 启动独立纯净 FDE 工作台（只绑 127.0.0.1:18086）与客户 Portal-only（只绑 127.0.0.1:18087）
+uv run python scripts/fde_server.py --no-open
+uv run python scripts/fde_server.py --portal-only --port 18087 --no-open
+# （如需传统飞书/M1 老控制台，仍保留向后兼容入口 scripts/console.py）
 
 # 5) 或使用非 root 只读双容器编排部署（参考 deploy/.env.example 与私有化运维总册）
 docker compose -f deploy/docker-compose.yml up -d
