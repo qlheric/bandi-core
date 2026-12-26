@@ -3,6 +3,14 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v2.2.0] - 2026-12-26
+
+### Minimal Core Plugin Mount Slots, ToolReceipt v1.0 & System-Prompt Rubric Review
+- **Kernel plugin mount & four-eyes trust registry (`v2/fde/plugin_mount.py`)**: Added kernel-side `trusted-plugins.json` (`reviewed_by != actor` SoD), single-lock immutable `plugins/snapshots/<sha>.json` + atomic `plugins/active-mount.json` pointer (immune to UI `SolutionManifest` overwrites), fail-closed raw-byte SHA-256 verification, monotonic `requires_local_only` enforcement across `dispatch_bridge`/`worker_spi`/`worker_runtime`, physical `local_executor` tool schema & execution clamping, 3-tier Rubric byte caps (`3 KB / 12 KB / 16 KB`), four-eyes `plugins-unmount`, and `GET /api/fde/engagements/<eid>/plugins`.
+- **Anti-fake-green `ToolReceipt v1.0` (`v2/fde/external_receipts.py`)**: Added `tool_run` receipt ingestion (`receipt-import --kind tool_run --run-scope ...`) with pre-write strict JSON (no duplicate keys) and recursive key+value PII/secret/host-path rejection before writing `raw/`, canonical `command_digest` recomputation, structured `negative_control` verification against trusted plugins, `WARN`→`unverified` & `BLOCK`/redline→`rejected` release gate blocking, and frozen import-time binding snapshots for historical stability after unmounts/upgrades.
+- **System-prompt Rubric injection & explicit `ac-ai-review` (`v2/fde/ac_worker.py`)**: Injects mounted Rubrics strictly via dedicated `system_prompt` (never mixed into `<untrusted_artifact>` user payloads), adds `scripts/fde.py ac-ai-review [--require-llm]`, detects execution-vs-review `active_bundle_sha256` drift, and preserves 100% golden v2.1.0 backward compatibility for unmounted engagements.
+- **Compliance, backup & CI hardening**: Wired plugin snapshots and `tool_run` receipts into `handover_bundle.py` ALCOA+ packs and `airgap_ops.py` backup drills; pinned `qlheric/dsh-eight-step-gate` in `.github/workflows/ci.yml` and achieved `71/71` (100%) requirements traceability coverage; verified with **3,654 unit tests passed (4 skipped, 0 failed)** and zero new third-party dependencies.
+
 ## [v2.1.0] - 2026-12-26
 
 ### Dynamic Module Workbench, Unified Motion Language, Bounded Async WorkerRuntime & Pluggable Worker SPI
