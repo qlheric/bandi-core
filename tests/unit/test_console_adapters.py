@@ -833,16 +833,31 @@ def test_make_adapter_rejects_unknown_kind() -> None:
         adapters_mod.make_adapter("robot")
 
 
-def test_adapter_timeout_is_failure() -> None:
+def test_adapter_timeout_is_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """判据 1：超时 ⇒ **失败** + 超时文案（**不假 ok**）。
 
-    * 用一个**极小**的超时 ⇒ 不用真等。
-    * 真跑 `claude` 子进程（会慢）⇒ 靠超时把它掐掉。
+    * 离线注入假线路 + 跨平台慢 Python 子进程（不依赖本机私盘配置或真实 `claude` CLI）；
+    * 真走 `_run_process` 超时强杀路径，确保超时后返回 `ok=False` 与中文超时文案。
     """
+    monkeypatch.setattr(
+        adapters_mod,
+        "claude_provider",
+        lambda *_args, **_kwargs: {
+            "id": "synthetic-timeout-test",
+            "baseUrl": "https://example.invalid",
+        },
+    )
+    monkeypatch.setattr(
+        adapters_mod,
+        "_prepare_command",
+        lambda _cmd: [sys.executable, "-c", "import time; time.sleep(5)"],
+    )
+
     result = adapters_mod.run_claude(
-        "慢一点", model="claude-opus-5-5", timeout_s=0.001
+        "慢一点", model="claude-opus-5-5", timeout_s=0.1
     )
     assert result.ok is False
+    assert result.exit is None
     assert "秒" in result.error
 
 

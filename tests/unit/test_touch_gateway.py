@@ -1674,11 +1674,11 @@ def test_old_key_is_deduped_in_a_new_gateway_instance(tmp_path: Path) -> None:
     for i in range(20):
         gw1.handle_message(_msg(event_id=f"evt-fill-{i}", message_id=f"om-fill-{i}"))
 
-    backups = list(tmp_path.glob("feishu-events.jsonl.*.bak"))
+    backups = sorted(tmp_path.glob("feishu-events.jsonl.*.bak"))
     assert backups, "文件超阈值 ⇒ 必须产生备份（否则本用例没测到东西）"
-    assert "event:evt-rot" in backups[0].read_text(encoding="utf-8"), (
-        "旧键必须被挪进 .bak（否则轮转没生效）"
-    )
+    assert any(
+        "event:evt-rot" in backup.read_text(encoding="utf-8") for backup in backups
+    ), "旧键必须被挪进 .bak（否则轮转没生效）"
 
     # ── **新进程**：第二个网关实例（内存里什么都没）──
     gw2 = _bak_gateway(tmp_path, dedupe_max_bytes=200, keep_days=7)

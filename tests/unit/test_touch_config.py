@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,13 @@ from typing import Any
 import pytest
 
 from v2.touch import cards, config as touch_config, events, gateway, ws
+
+#: `lark-oapi` 在 pyproject.toml 中属于可选 extra `[legacy-feishu]`；
+#: 未安装该可选依赖的最小环境 / CI 显式跳过依赖真 SDK 反序列化的 14 条旧飞书用例。
+_REQUIRES_LARK_OAPI = pytest.mark.skipif(
+    importlib.util.find_spec("lark_oapi") is None,
+    reason="optional extra [legacy-feishu] (lark-oapi) not installed",
+)
 
 
 # ────────────────────────── 测试替身 ──────────────────────────
@@ -688,6 +696,7 @@ def test_mask_open_id_keeps_short_value():
 # ────────────────────────── 1. SDK 对象 → 摊平 dict ──────────────────────────
 
 
+@_REQUIRES_LARK_OAPI
 def test_flatten_message_event_reads_sdk_object():
     """SDK 的 `P2ImMessageReceiveV1` → 摊平 dict（字段名照 webhook 形状）。"""
     sdk_event = ws.make_sdk_event(_message_payload())
@@ -704,6 +713,7 @@ def test_flatten_message_event_reads_sdk_object():
     assert "待办" in flat["event"]["message"]["content"]
 
 
+@_REQUIRES_LARK_OAPI
 def test_flatten_card_action_event_adds_operator_id_layer():
     """卡片：`operator` 摊平成 `operator.operator_id.open_id`（webhook 形状）。"""
     sdk_event = ws.make_sdk_event(_card_payload())
@@ -725,6 +735,7 @@ def test_flatten_handles_plain_dicts_too():
 # ────────────────────────── 2. 适配 ⇒ 内部结构 ──────────────────────────
 
 
+@_REQUIRES_LARK_OAPI
 def test_message_event_becomes_inbound_message():
     """SDK 消息事件 ⇒ `InboundMessage`（走 `events.parse_message_event`）。"""
     sdk_event = ws.make_sdk_event(_message_payload())
@@ -741,6 +752,7 @@ def test_message_event_becomes_inbound_message():
     assert msg.is_p2p is True
 
 
+@_REQUIRES_LARK_OAPI
 def test_card_event_becomes_approval_click_with_run_id():
     """SDK 卡片事件 ⇒ `ApprovalClick`，**带 run_id**（TASK-022 §3.0）。"""
     payload = _card_payload()
@@ -757,6 +769,7 @@ def test_card_event_becomes_approval_click_with_run_id():
     assert click.run_id == "run-77"
 
 
+@_REQUIRES_LARK_OAPI
 def test_bot_message_is_ignored():
     """机器人自己发的消息（`sender_type == "app"`）⇒ 忽略（防自环）。"""
     sdk_event = ws.make_sdk_event(_message_payload(sender_type="app"))
@@ -768,6 +781,7 @@ def test_bot_message_is_ignored():
 # ────────────────────────── 3. 回调行为（走真机路径） ──────────────────────────
 
 
+@_REQUIRES_LARK_OAPI
 def test_message_handler_calls_gateway():
     """消息回调 ⇒ 调 `gateway.handle_message`。"""
     gw = FakeGateway()
@@ -779,6 +793,7 @@ def test_message_handler_calls_gateway():
     assert gw.messages[0].text == "帮我看下今天有没有待办"
 
 
+@_REQUIRES_LARK_OAPI
 def test_card_handler_returns_toast_response():
     """卡片回调**必须**返回带 toast 的响应（真机：返回 None ⇒ 按钮转圈）。"""
     gw = FakeGateway()
@@ -792,6 +807,7 @@ def test_card_handler_returns_toast_response():
     assert "继续" in response.toast.content
 
 
+@_REQUIRES_LARK_OAPI
 def test_card_handler_recovers_operator_open_id():
     """SDK 会丢掉 `operator.operator_id` 嵌套层 ⇒ **仍要**拿到操作者 open_id。
 
@@ -806,6 +822,7 @@ def test_card_handler_recovers_operator_open_id():
     assert gw.clicks[0].open_id == "ou_real_boss"
 
 
+@_REQUIRES_LARK_OAPI
 def test_card_handler_never_returns_none_on_exception():
     """网关抛异常 ⇒ **仍然返回**一个 error toast（绝不让 SDK 线程死掉）。"""
     class BoomGateway(FakeGateway):
@@ -822,6 +839,7 @@ def test_card_handler_never_returns_none_on_exception():
     assert "炸了" in response.toast.content
 
 
+@_REQUIRES_LARK_OAPI
 def test_message_handler_swallows_exception():
     """网关抛异常 ⇒ 消息回调**不抛**（SDK 线程必须活着）。"""
     class BoomGateway(FakeGateway):
@@ -834,6 +852,7 @@ def test_message_handler_swallows_exception():
     _dispatch(handler, _message_payload())
 
 
+@_REQUIRES_LARK_OAPI
 def test_unparsable_card_action_returns_error_toast():
     """`value` 里的 choice 非法 ⇒ 回 error toast（**不是 None**）。"""
     gw = FakeGateway()
@@ -854,6 +873,7 @@ def test_unparsable_card_action_returns_error_toast():
 # ────────────────────────── 4. 入站闸（会话白名单） ──────────────────────────
 
 
+@_REQUIRES_LARK_OAPI
 def test_admit_hook_blocks_message_from_other_chat():
     """入站闸返回 `False` ⇒ **这条消息不进门**（网关压根没被调）。"""
     gw = FakeGateway()
@@ -864,6 +884,7 @@ def test_admit_hook_blocks_message_from_other_chat():
     assert gw.messages == []
 
 
+@_REQUIRES_LARK_OAPI
 def test_admit_hook_lets_allowed_message_through():
     """入站闸返回 `True` ⇒ 消息**进门**。"""
     gw = FakeGateway()
@@ -877,6 +898,7 @@ def test_admit_hook_lets_allowed_message_through():
 # ────────────────────────── 5. 审批链：run_id 传到 resolver ──────────────────────────
 
 
+@_REQUIRES_LARK_OAPI
 def test_resolver_with_run_id_receives_run_id(tmp_path):
     """给了 `resolver_with_run_id` ⇒ 点击时**带上 run_id**（真审批要它）。"""
     calls: list[tuple[int, str, bool, str]] = []

@@ -59,6 +59,7 @@ import json
 import logging
 import os
 import re
+import stat
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -216,11 +217,14 @@ def rotate_if_needed(
         return RotateResult(rotated=False, backup=None, pruned=pruned)
 
     try:
-        size = target.stat().st_size
+        st = target.stat()
     except OSError:
         # 文件不存在 / 读不到 ⇒ 没东西可轮转（**不是错误**）。
         return RotateResult(rotated=False, backup=None, pruned=pruned)
-    if size <= max_bytes:
+    if not stat.S_ISREG(st.st_mode):
+        # 路径是目录或非常规文件 ⇒ 不碰（Linux 目录 st_size 通常为 4096，不可误轮转）。
+        return RotateResult(rotated=False, backup=None, pruned=pruned)
+    if st.st_size <= max_bytes:
         return RotateResult(rotated=False, backup=None, pruned=pruned)
 
     day = datetime.fromtimestamp(float(now)).strftime("%Y-%m-%d")

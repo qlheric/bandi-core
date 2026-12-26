@@ -184,6 +184,37 @@ def test_rotate_on_directory_path_does_not_crash(tmp_path: Path) -> None:
     assert target.is_dir()
 
 
+def test_rotate_on_directory_with_linux_stat_size_does_not_rotate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """回归：Linux 目录 `st_size` 通常为 4096（> max_bytes）⇒ 仍绝不轮转目录。"""
+    import pathlib
+    import stat as stat_mod
+
+    target = tmp_path / "linux_dir"
+    target.mkdir()
+    real_stat = pathlib.Path.stat
+
+    class _FakeDirStat:
+        st_mode = stat_mod.S_IFDIR | 0o755
+        st_size = 4096
+
+    def _fake_stat(self: Path, *args, **kwargs):
+        if self == target:
+            return _FakeDirStat()
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "stat", _fake_stat)
+
+    result = rotation.rotate_if_needed(
+        target, max_bytes=10, keep_days=7, now=FIXED_NOW
+    )
+
+    assert result.rotated is False
+    assert result.backup is None
+    assert target.is_dir()
+
+
 def test_prune_survives_unreadable_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
