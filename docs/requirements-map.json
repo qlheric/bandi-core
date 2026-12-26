@@ -836,7 +836,7 @@
           "line": 1
         },
         {
-          "file": "docs/first-run-2026-11-15.md",
+          "file": "docs/archive/first-run-2026-11-15.md",
           "line": 1
         }
       ],
@@ -854,7 +854,7 @@
           "line": 1
         },
         {
-          "file": "docs/cleanup-2026-11-15.md",
+          "file": "docs/archive/cleanup-2026-11-15.md",
           "line": 1
         }
       ],
@@ -2541,6 +2541,38 @@
         "test_l3_independent_signoff_domain_and_db_tracks_and_portfolio_count",
         "test_l3_signoff_sod_hash_binding_invalidation_tamper_and_rollback",
         "test_l3_signoff_http_rbac_scope_portal_isolation_and_cli"
+      ]
+    },
+    {
+      "id": "R-FDE-V22-PLUGIN-SLOTS",
+      "text": "v2.2.0 内核最小三槽位：内核四眼信任白名单与单入口不可变插件快照挂载（单调收紧 requires_local_only 与物理工具白名单钳制）、ToolReceipt v1.0 落盘前 PII 拦截与读时绑定冻结、ac_worker system_prompt 独立通道 Rubric 注入与显式 ac-ai-review CLI",
+      "refs": [
+        {
+          "file": "v2/fde/plugin_mount.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/external_receipts.py",
+          "line": 1300
+        },
+        {
+          "file": "v2/fde/ac_worker.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/worker_runtime.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde_cli/ops_cmds.py",
+          "line": 180
+        }
+      ],
+      "testIds": [
+        "test_golden_v21_legacy_backward_compat_zero_drift",
+        "test_plugin_mount_ui_immunity_tamper_monotonic_and_unmount",
+        "test_tool_receipt_v1_anti_fake_green_pii_prewrite_historical_stability_and_release_gate",
+        "test_ac_worker_system_prompt_rubric_require_llm_drift_alcoa_and_backup_drill"
       ]
     }
   ]
