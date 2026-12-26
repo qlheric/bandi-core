@@ -231,8 +231,21 @@ def _ard_files(root: Path) -> list[tuple[int, Path]]:
     return found
 
 
-def _latest_locked_ard(root: Path) -> tuple[int, dict[str, Any]] | None:
+def _latest_locked_ard(data_dir: Path, root: Path, engagement_id: str) -> tuple[int, dict[str, Any]] | None:
     """版本号最大的 status == "locked" 的 ARD；draft / superseded / 未知状态一律跳过。"""
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        best: tuple[int, dict[str, Any]] | None = None
+        for key, raw in repo.list_documents("ard", engagement_id=engagement_id):
+            if not isinstance(raw, dict) or raw.get("status") != "locked":
+                continue
+            try:
+                ver = int(raw.get("version") or str(key).rsplit(":", 1)[-1].lstrip("v"))
+            except (TypeError, ValueError):
+                continue
+            if best is None or ver > best[0]:
+                best = (ver, raw)
+        return best
     for version, path in _ard_files(root):
         raw = _read_json(path)
         if raw is not None and raw.get("status") == "locked":
@@ -240,9 +253,21 @@ def _latest_locked_ard(root: Path) -> tuple[int, dict[str, Any]] | None:
     return None
 
 
-def _client_evidence(root: Path) -> list[dict[str, Any]]:
+def _client_evidence(data_dir: Path, root: Path, engagement_id: str) -> list[dict[str, Any]]:
     """只取 visibility == client 且未作废的证据（白名单投影）；旧数据缺 visibility 视为 internal。"""
     items: list[dict[str, Any]] = []
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        for _key, row in repo.list_documents("evidence", engagement_id=engagement_id):
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("visibility") or "internal") != "client":
+                continue
+            if row.get("invalidated_by"):
+                continue
+            items.append(_evidence_view(row))
+        items.sort(key=lambda r: r["evidence_id"])
+        return items
     for path in sorted((root / "evidence").glob("*.json")):
         row = _read_json(path)
         if not row:
@@ -256,11 +281,25 @@ def _client_evidence(root: Path) -> list[dict[str, Any]]:
     return items
 
 
-def _load_engagement(root: Path, engagement_id: str) -> dict[str, Any]:
+def _load_engagement(data_dir: Path, root: Path, engagement_id: str) -> dict[str, Any]:
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        engagement = repo.get_document("engagement", engagement_id)
+        if not isinstance(engagement, dict):
+            raise SnapshotError("engagement_missing", f"engagement 不存在：{engagement_id}")
+        return engagement
     engagement = _read_json(root / "engagement.json")
     if engagement is None:
         raise SnapshotError("engagement_missing", f"engagement 不存在：{engagement_id}")
     return engagement
+
+
+def _load_packet_raw(data_dir: Path, root: Path, engagement_id: str) -> dict[str, Any] | None:
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        raw = repo.get_document("packet", engagement_id)
+        return raw if isinstance(raw, dict) else None
+    return _read_json(root / "go-live-packet.json")
 
 
 # ---------------------------------------------------------------- 公开 API：组装
@@ -271,13 +310,13 @@ def build_snapshot_payload(data_dir: Path, engagement_id: str) -> dict:
     注意：这是给 publish_release 用的；客户视图绝不能直接调用它（未发布内容不外泄）。
     """
     root = _safe_root(data_dir, engagement_id)
-    engagement = _load_engagement(root, engagement_id)
+    engagement = _load_engagement(data_dir, root, engagement_id)
 
-    locked = _latest_locked_ard(root)
+    locked = _latest_locked_ard(data_dir, root, engagement_id)
     ard = _ard_view(locked[1], locked[0]) if locked else None
     acceptance = list(ard["acceptance"]) if ard else []     # 与 ard.acceptance 同源
-    evidence = _client_evidence(root)
-    packet = _packet_view(_read_json(root / "go-live-packet.json"),
+    evidence = _client_evidence(data_dir, root, engagement_id)
+    packet = _packet_view(_load_packet_raw(data_dir, root, engagement_id),
                           [row["evidence_id"] for row in evidence])
 
     payload = {
@@ -293,7 +332,7 @@ def build_snapshot_payload(data_dir: Path, engagement_id: str) -> dict:
 def unpublished_payload(data_dir: Path, engagement_id: str) -> dict:
     """无发布时的客户安全壳：只有 whitelisted engagement 基本字段，其余全空。engagement 不存在抛错。"""
     root = _safe_root(data_dir, engagement_id)
-    engagement = _load_engagement(root, engagement_id)
+    engagement = _load_engagement(data_dir, root, engagement_id)
     return {
         "engagement": _engagement_view(engagement),
         "ard": None,
@@ -305,9 +344,27 @@ def unpublished_payload(data_dir: Path, engagement_id: str) -> dict:
 
 # ---------------------------------------------------------------- 公开 API：发布 / 读取
 
-def _store_snapshot(path: Path, sha: str, payload: dict, now: datetime | None) -> Snapshot:
-    """写不可变快照文件；已存在且合法 → 复用原 captured_at；已存在但损坏 → corrupt，绝不覆盖。
+def _store_snapshot(
+    data_dir: Path,
+    engagement_id: str,
+    path: Path,
+    sha: str,
+    payload: dict,
+    now: datetime | None,
+) -> Snapshot:
+    """写不可变快照文件（或 HA 仓储文档）；已存在且合法 → 复用原 captured_at；已存在但损坏 → corrupt，绝不覆盖。
     调用方须持有 store.LOCK。"""
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        doc_key = f"{engagement_id}:{sha}"
+        existing = repo.get_document("portal_snapshot", doc_key)
+        if existing is not None:
+            if not isinstance(existing.get("payload"), dict) or _sha(existing["payload"]) != sha:
+                raise SnapshotError("corrupt", f"已封存快照文件损坏，拒绝覆盖：{sha}")
+            return Snapshot(sha, sha, existing["payload"], str(existing.get("captured_at") or ""))
+        captured_at = _iso(_now(now))
+        repo.put_document("portal_snapshot", doc_key, engagement_id, {"payload": payload, "captured_at": captured_at})
+        return Snapshot(sha, sha, payload, captured_at)
     if path.exists():
         existing = _read_json(path)   # 读失败 / 坏 JSON / 非对象 → None
         if existing is None or not isinstance(existing.get("payload"), dict) \
@@ -321,6 +378,14 @@ def _store_snapshot(path: Path, sha: str, payload: dict, now: datetime | None) -
 
 def _read_pointer(data_dir: Path, engagement_id: str) -> dict[str, Any] | None:
     """读发布指针：不存在 → None；存在但格式坏 → SnapshotError("corrupt")。"""
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        data = repo.get_document("portal_release_pointer", engagement_id)
+        if data is None:
+            return None
+        if not isinstance(data, dict) or not is_sha256_hex(data.get("snapshot_sha256")):
+            raise SnapshotError("corrupt", "发布指针损坏")
+        return data
     path = release_pointer_path(data_dir, engagement_id)
     if not path.exists():
         return None
@@ -356,17 +421,29 @@ def publish_release(
                 f"存在逾期未复盘的紧急变更：{', '.join(overdue_ids)}；登记复盘后方可发布下一版本",
             )
         sha = _sha(payload)
-        snap = _store_snapshot(snapshots_dir(data_dir, engagement_id) / f"{sha}.json", sha, payload, now)
+        snap = _store_snapshot(
+            data_dir,
+            engagement_id,
+            snapshots_dir(data_dir, engagement_id) / f"{sha}.json",
+            sha,
+            payload,
+            now,
+        )
         try:
             pointer = _read_pointer(data_dir, engagement_id)
         except SnapshotError:
             pointer = None     # 指针是可变元数据：显式发布时坏指针直接重写
         if pointer is None or pointer.get("snapshot_sha256") != sha:
-            store._write_json(release_pointer_path(data_dir, engagement_id), {
+            ptr_payload = {
                 "snapshot_sha256": sha,
                 "published_at": _iso(_now(now)),
                 "published_by": str(published_by or "")[:PUBLISHED_BY_MAX],
-            })
+            }
+            repo = store._ha_repo(data_dir)
+            if repo is not None:
+                repo.put_document("portal_release_pointer", engagement_id, engagement_id, ptr_payload)
+            else:
+                store._write_json(release_pointer_path(data_dir, engagement_id), ptr_payload)
     return snap
 
 
@@ -392,7 +469,11 @@ def published_snapshot(data_dir: Path, engagement_id: str) -> Snapshot | None:
     if pointer is None:
         return None
     sha = str(pointer["snapshot_sha256"])
-    data = _read_json(snapshots_dir(data_dir, engagement_id) / f"{sha}.json")
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        data = repo.get_document("portal_snapshot", f"{engagement_id}:{sha}")
+    else:
+        data = _read_json(snapshots_dir(data_dir, engagement_id) / f"{sha}.json")
     if data is None or not isinstance(data.get("payload"), dict):
         raise SnapshotError("corrupt", f"已发布快照缺失或损坏：{sha}")
     if _sha(data["payload"]) != sha:
@@ -422,6 +503,17 @@ def load_snapshot(data_dir: Path, snapshot_id: str) -> Snapshot:
     """按 sha 读取已封存快照（跨 engagement 查找）；不存在 not_found，哈希不符 corrupt。"""
     sid = str(snapshot_id or "").strip().lower()
     if not _SHA_RE.match(sid):
+        raise SnapshotError("not_found", "快照不存在")
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        suffix = f":{sid}"
+        for key, data in repo.list_documents("portal_snapshot"):
+            if str(key).endswith(suffix):
+                if not isinstance(data, dict) or not isinstance(data.get("payload"), dict):
+                    raise SnapshotError("corrupt", f"快照文件损坏：{sid}")
+                if _sha(data["payload"]) != sid:
+                    raise SnapshotError("corrupt", f"快照内容与哈希不符：{sid}")
+                return Snapshot(sid, sid, data["payload"], str(data.get("captured_at") or ""))
         raise SnapshotError("not_found", "快照不存在")
     root = Path(data_dir) / "fde" / "engagements"
     for path in sorted(root.glob(f"*/portal/snapshots/{sid}.json")):

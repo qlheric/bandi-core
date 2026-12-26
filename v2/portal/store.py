@@ -201,7 +201,7 @@ def load_invite(data_dir: Path, invite_id: str) -> Invite | None:
 def iter_invites(data_dir: Path) -> Iterator[Invite]:
     repo = _ha_repo(data_dir)
     if repo is not None:
-        for _k, data in repo.list_documents("portal_invite"):
+        for _k, data in repo.list_documents("portal_invite", skip_corrupt=True):
             yield Invite.from_dict(data)
         return
     folder = invites_dir(data_dir)
@@ -219,7 +219,7 @@ def find_invite_by_hash(data_dir: Path, token_hash: str) -> Invite | None:
         return None
     repo = _ha_repo(data_dir)
     if repo is not None:
-        for _k, data in repo.list_documents("portal_invite"):
+        for _k, data in repo.list_documents("portal_invite", skip_corrupt=True):
             invite = Invite.from_dict(data)
             if invite.token_hash == token_hash:
                 return invite
@@ -400,12 +400,13 @@ def list_pending_events(data_dir: Path) -> list[tuple[Path, dict[str, Any] | Non
     return [(path, _read_json(path)) for path in sorted(folder.glob("*.json"))]
 
 
-def remove_pending_event(path: Path) -> None:
+def remove_pending_event(path: Path, *, data_dir: Path | None = None) -> None:
     """删除一条已补写（或已确认存在）的 pending 文件；不存在视为已删。"""
     raw = str(path).replace("\\", "/")
     if raw.startswith("pg:/portal_outbox/") or raw.startswith("pg://portal_outbox/"):
         key = raw.rsplit("/", 1)[-1]
-        repo = _ha_repo(Path("."))
+        base = Path(data_dir) if data_dir is not None else Path(".")
+        repo = _ha_repo(base)
         if repo is not None:
             repo.delete_document("portal_outbox", key)
         return

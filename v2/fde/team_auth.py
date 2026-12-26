@@ -96,7 +96,18 @@ def _operators_lock_path(data_dir: Path) -> Path:
     return Path(data_dir) / "fde" / ".fde.lock"
 
 
+def _ha_repo(data_dir: Path) -> Any:
+    from . import repository as fde_repo
+
+    return fde_repo.active_ha_repository(Path(data_dir))
+
+
 def _read_operators_raw(data_dir: Path) -> list[dict[str, Any]]:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        doc = repo.get_document("team_operators", "registry")
+        rows = doc.get("operators") if isinstance(doc, dict) else None
+        return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
     path = operators_path(Path(data_dir))
     if not path.is_file():
         return []
@@ -170,6 +181,41 @@ def create_operator(
 
     raw_token = "op_" + secrets.token_urlsafe(32)
     token_hash = _sha256_hex(raw_token)
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        from .pg_repository import HaStorageError
+
+        for _attempt in range(8):
+            doc, ver = repo.get_document_with_version("team_operators", "registry")
+            rows = list(doc.get("operators") or []) if isinstance(doc, dict) else []
+            rows = [r for r in rows if isinstance(r, dict)]
+            if any(str(r.get("operator_id") or "") == oid for r in rows):
+                raise TeamAuthError("already_exists", f"操作员已存在：{oid}")
+            record = {
+                "operator_id": oid,
+                "email": clean_email,
+                "name": clean_name,
+                "role": clean_role,
+                "engagement_scopes": clean_scopes,
+                "token_hash": token_hash,
+                "created_at": _now_iso(),
+                "revoked_at": "",
+            }
+            rows.append(record)
+            try:
+                repo.put_document(
+                    "team_operators",
+                    "registry",
+                    "__team__",
+                    {"version": 1, "operators": rows},
+                    expected_version=ver,
+                )
+                return {"operator": _public_operator(record), "token": raw_token}
+            except HaStorageError as exc:
+                if exc.code != "version_conflict":
+                    raise
+        raise TeamAuthError("conflict", "操作员注册并发冲突，请重试")
+
     path = operators_path(Path(data_dir))
 
     with process_file_lock(_operators_lock_path(data_dir)):
@@ -256,6 +302,38 @@ def revoke_operator(data_dir: Path, operator_id: str) -> dict[str, Any]:
     oid = str(operator_id or "").strip()
     if not oid or not _SAFE_ID_RE.match(oid):
         raise TeamAuthError("invalid", "operator_id 非法")
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        from .pg_repository import HaStorageError
+
+        for _attempt in range(8):
+            doc, ver = repo.get_document_with_version("team_operators", "registry")
+            rows = list(doc.get("operators") or []) if isinstance(doc, dict) else []
+            rows = [r for r in rows if isinstance(r, dict)]
+            target: dict[str, Any] | None = None
+            for row in rows:
+                if str(row.get("operator_id") or "") == oid:
+                    target = row
+                    break
+            if target is None:
+                raise TeamAuthError("not_found", f"操作员不存在：{oid}")
+            if target.get("revoked_at"):
+                return _public_operator(target)
+            target["revoked_at"] = _now_iso()
+            try:
+                repo.put_document(
+                    "team_operators",
+                    "registry",
+                    "__team__",
+                    {"version": 1, "operators": rows},
+                    expected_version=ver,
+                )
+                return _public_operator(target)
+            except HaStorageError as exc:
+                if exc.code != "version_conflict":
+                    raise
+        raise TeamAuthError("conflict", "操作员撤销并发冲突，请重试")
+
     path = operators_path(Path(data_dir))
     with process_file_lock(_operators_lock_path(data_dir)):
         rows = _read_operators_raw(data_dir)

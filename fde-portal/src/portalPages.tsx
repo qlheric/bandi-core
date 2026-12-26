@@ -218,6 +218,7 @@ export function PortalTopbar({
   titleZh,
   titleEn,
   loading,
+  streamState = 'connecting',
   theme,
   onToggleTheme,
   onReload,
@@ -227,10 +228,12 @@ export function PortalTopbar({
   titleZh: string
   titleEn: string
   loading: boolean
+  streamState?: 'connecting' | 'live' | 'fallback'
   theme: 'metallic' | 'dark'
   onToggleTheme: () => void
   onReload: () => void
 }) {
+  const streamLabel = streamState === 'live' ? '实时推送中' : streamState === 'fallback' ? '自动同步中' : '连接实时流…'
   return (
     <header className="topbar">
       <div>
@@ -244,6 +247,9 @@ export function PortalTopbar({
         </div>
       </div>
       <div className="topbar-actions">
+        <span className="mono small dim" data-testid="portal-stream-status" aria-live="off">
+          {streamLabel}
+        </span>
         {loading && <span className="pulse mono">同步中…</span>}
         <button type="button" className="btn btn-ghost" onClick={onToggleTheme}>
           {theme === 'metallic' ? '深枪铁' : '浅钛灰'}
@@ -644,6 +650,14 @@ export function EvidencePage({ view }: { view: EngagementView }) {
           </table>
         </div>
       )}
+      <details className="offline-verify-guide" data-testid="portal-offline-verify-guide">
+        <summary className="mono small dim">审计师离线验签指引（断网独立核验交付包）</summary>
+        <p className="small dim">
+          收到 FDE 导出的脱敏交接包或 ALCOA+ 合规包后，可在完全断网的机器上用零依赖原生 Rust 单二进制独立核验
+          SHA-256 清单、事件哈希链与零外链纯度：
+        </p>
+        <pre className="mono small">bandi-edge verify-bundle handover-pack.zip</pre>
+      </details>
     </Panel>
   )
 }
@@ -1017,6 +1031,14 @@ export function UploadZone({
           </table>
         </div>
       )}
+      <details className="offline-verify-guide" data-testid="portal-offline-verify-guide">
+        <summary className="mono small dim">审计师离线验签指引（断网独立核验交付包）</summary>
+        <p className="small dim">
+          收到 FDE 导出的脱敏交接包或 ALCOA+ 合规包后，可在完全断网的机器上用零依赖原生 Rust 单二进制独立核验
+          SHA-256 清单、事件哈希链与零外链纯度：
+        </p>
+        <pre className="mono small">bandi-edge verify-bundle handover-pack.zip</pre>
+      </details>
     </Panel>
   )
 }

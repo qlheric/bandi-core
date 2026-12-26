@@ -430,6 +430,7 @@ def run_readonly_tool(
     *,
     workspace_root: Path,
     actor: str = "fde@local",
+    record_metric: bool = True,
 ) -> dict[str, Any]:
     """执行策略收口的只读工具并返回脱敏结果 + 规范 ToolReceipt 预览信封。"""
     eng, mount = _load_engagement_and_mount(data_dir, engagement_id)
@@ -548,12 +549,13 @@ def run_readonly_tool(
         output_payload=result,
         verdict=verdict,
     )
-    otel_genai_metrics.METRICS.record_mcp_tool(
-        tool_name=clean_tool_id,
-        status="ok",
-        duration_s=0.0,
-        transport="http_rest",
-    )
+    if record_metric:
+        otel_genai_metrics.METRICS.record_mcp_tool(
+            tool_name=clean_tool_id,
+            status="ok",
+            duration_s=0.0,
+            transport="http_rest",
+        )
     return {
         "ok": True,
         "engagement_id": eng.engagement_id,

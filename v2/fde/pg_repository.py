@@ -220,6 +220,11 @@ class PostgresStateRepository:
             conn.execute("BEGIN IMMEDIATE")
         return conn
 
+    def _pg_xact_lock(self, cur: Any, lock_key: str) -> None:
+        """在 PostgreSQL READ COMMITTED 事务内获取事务级咨询锁，彻底消除空表与尾行竞态。"""
+        if self.dialect == "postgres":
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (str(lock_key),))
+
     def _close_tx(self, conn: Any, *, commit: bool) -> None:
         try:
             if commit:
@@ -271,6 +276,7 @@ class PostgresStateRepository:
         conn = self._open_tx()
         try:
             cur = conn.cursor()
+            self._pg_xact_lock(cur, f"kv:{namespace}:{doc_key}")
             cur.execute(
                 self._sql(
                     "SELECT version FROM bandi_kv_documents WHERE namespace = ? AND doc_key = ? FOR UPDATE"
@@ -361,11 +367,53 @@ class PostgresStateRepository:
         found = self._get_doc(str(namespace), str(doc_key))
         return dict(found[0]) if found is not None else None
 
+    def get_document_with_version(self, namespace: str, doc_key: str) -> tuple[dict[str, Any] | None, int]:
+        """读取文档与其乐观锁版本号，缺失返回 `(None, 0)`。"""
+        found = self._get_doc(str(namespace), str(doc_key))
+        if found is None:
+            return None, 0
+        return dict(found[0]), int(found[1])
+
+    def pop_document(self, namespace: str, doc_key: str) -> dict[str, Any] | None:
+        """在单事务咨询锁内原子读取并删除一次性文档（彻底消除跨 Pod 令牌重放竞态）。"""
+        ns, key = str(namespace), str(doc_key)
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            self._pg_xact_lock(cur, f"kv:{ns}:{key}")
+            cur.execute(
+                self._sql(
+                    "SELECT payload_json, sha256 FROM bandi_kv_documents "
+                    "WHERE namespace = ? AND doc_key = ? FOR UPDATE"
+                ),
+                (ns, key),
+            )
+            row = cur.fetchone()
+            if row is None:
+                self._close_tx(conn, commit=True)
+                return None
+            raw_text, stored_sha = str(row[0]), str(row[1])
+            if _sha256_text(raw_text) != stored_sha:
+                raise HaStorageError("corrupt", f"{ns}/{key} 存储校验和被篡改")
+            cur.execute(
+                self._sql("DELETE FROM bandi_kv_documents WHERE namespace = ? AND doc_key = ?"),
+                (ns, key),
+            )
+            self._close_tx(conn, commit=True)
+            otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="pop_doc", status="ok")
+            parsed = json.loads(raw_text)
+            return dict(parsed) if isinstance(parsed, dict) else None
+        except Exception:
+            self._close_tx(conn, commit=False)
+            otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="pop_doc", status="error")
+            raise
+
     def list_documents(
         self,
         namespace: str,
         *,
         engagement_id: str = "",
+        skip_corrupt: bool = False,
     ) -> list[tuple[str, dict[str, Any]]]:
         """按 doc_key 升序列出指定命名空间下全部已校验文档。"""
         conn = self._connect_fn()
@@ -394,8 +442,15 @@ class PostgresStateRepository:
         for dkey, raw_text, stored_sha in rows:
             raw_str = str(raw_text)
             if _sha256_text(raw_str) != str(stored_sha):
+                if skip_corrupt:
+                    continue
                 raise HaStorageError("corrupt", f"{namespace}/{dkey} 存储校验和被篡改")
-            parsed = json.loads(raw_str)
+            try:
+                parsed = json.loads(raw_str)
+            except ValueError:
+                if skip_corrupt:
+                    continue
+                raise HaStorageError("corrupt", f"{namespace}/{dkey} JSON 损坏") from None
             if isinstance(parsed, dict):
                 out.append((str(dkey), parsed))
         return out
@@ -609,6 +664,7 @@ class PostgresStateRepository:
         conn = self._open_tx()
         try:
             cur = conn.cursor()
+            self._pg_xact_lock(cur, f"evt_chain:{eid}")
             cur.execute(
                 self._sql(
                     "SELECT last_sequence, last_hash FROM bandi_event_heads "
@@ -721,6 +777,7 @@ class PostgresStateRepository:
         conn = self._open_tx()
         try:
             cur = conn.cursor()
+            self._pg_xact_lock(cur, f"evt_chain:{eid}")
             cur.execute(
                 self._sql(
                     "SELECT last_sequence, last_hash FROM bandi_event_heads "
@@ -815,6 +872,7 @@ class PostgresStateRepository:
         conn = self._open_tx()
         try:
             cur = conn.cursor()
+            self._pg_xact_lock(cur, f"run_evt:{eid}:{rid}")
             cur.execute(
                 self._sql(
                     "SELECT seq FROM bandi_run_events "

@@ -155,10 +155,7 @@ def _get_auth_doc(data_dir: Path, doc_key: str) -> dict[str, Any] | None:
 def _pop_auth_doc(data_dir: Path, doc_key: str) -> dict[str, Any] | None:
     repo = _ha_repo(data_dir)
     if repo is not None:
-        doc = repo.get_document("browser_auth", doc_key)
-        if doc is not None:
-            repo.delete_document("browser_auth", doc_key)
-        return doc
+        return repo.pop_document("browser_auth", doc_key)
     path = _sessions_dir(data_dir) / f"{doc_key}.json"
     with process_file_lock(_auth_lock_path(data_dir)):
         if not path.is_file():
@@ -279,14 +276,24 @@ def rotate_browser_csrf(data_dir: Path, headers: Any) -> tuple[ActorContext, str
     sid = f"bs_{token_hash[:24]}"
     repo = _ha_repo(data_dir)
     if repo is not None:
-        doc = repo.get_document("browser_auth", sid)
-        if not doc or not hmac.compare_digest(str(doc.get("token_hash") or ""), token_hash):
+        from .pg_repository import HaStorageError
+
+        for _attempt in range(5):
+            doc, ver = repo.get_document_with_version("browser_auth", sid)
+            if not doc or not hmac.compare_digest(str(doc.get("token_hash") or ""), token_hash):
+                return None
+            if doc.get("revoked_at") or _is_expired(str(doc.get("expires_at") or "")):
+                return None
+            new_csrf = secrets.token_urlsafe(32)
+            doc["csrf_hash"] = _hash_secret(new_csrf)
+            try:
+                repo.put_document("browser_auth", sid, "__auth__", doc, expected_version=ver)
+                break
+            except HaStorageError as exc:
+                if exc.code != "version_conflict":
+                    raise
+        else:
             return None
-        if doc.get("revoked_at") or _is_expired(str(doc.get("expires_at") or "")):
-            return None
-        new_csrf = secrets.token_urlsafe(32)
-        doc["csrf_hash"] = _hash_secret(new_csrf)
-        repo.put_document("browser_auth", sid, "__auth__", doc)
     else:
         path = _sessions_dir(data_dir) / f"{sid}.json"
         with process_file_lock(_auth_lock_path(data_dir)):
@@ -320,12 +327,22 @@ def revoke_browser_session(data_dir: Path, headers: Any) -> bool:
     sid = f"bs_{token_hash[:24]}"
     repo = _ha_repo(data_dir)
     if repo is not None:
-        doc = repo.get_document("browser_auth", sid)
-        if not doc or not hmac.compare_digest(str(doc.get("token_hash") or ""), token_hash):
-            return False
-        doc["revoked_at"] = _now().isoformat(timespec="seconds")
-        repo.put_document("browser_auth", sid, "__auth__", doc)
-        return True
+        from .pg_repository import HaStorageError
+
+        for _attempt in range(5):
+            doc, ver = repo.get_document_with_version("browser_auth", sid)
+            if not doc or not hmac.compare_digest(str(doc.get("token_hash") or ""), token_hash):
+                return False
+            if doc.get("revoked_at"):
+                return True
+            doc["revoked_at"] = _now().isoformat(timespec="seconds")
+            try:
+                repo.put_document("browser_auth", sid, "__auth__", doc, expected_version=ver)
+                return True
+            except HaStorageError as exc:
+                if exc.code != "version_conflict":
+                    raise
+        return False
     path = _sessions_dir(data_dir) / f"{sid}.json"
     with process_file_lock(_auth_lock_path(data_dir)):
         if not path.is_file():

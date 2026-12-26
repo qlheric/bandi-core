@@ -51,6 +51,11 @@ export function OverviewView({
   coverage,
   validEvidence,
   highlightedAnchor = '',
+  uiMode = 'guided',
+  externalDrawer = '',
+  onClearExternalDrawer,
+  onToggleUiMode,
+  onOpenCopilot,
   onArd,
   onEvidence,
   onChanged,
@@ -61,6 +66,11 @@ export function OverviewView({
   coverage: number
   validEvidence: Evidence[]
   highlightedAnchor?: string
+  uiMode?: 'guided' | 'expert'
+  externalDrawer?: 'readonly_tools' | 'quick_wizard' | ''
+  onClearExternalDrawer?: () => void
+  onToggleUiMode?: () => void
+  onOpenCopilot?: () => void
   onArd: () => void
   onEvidence: () => void
   onChanged?: () => void
@@ -127,6 +137,17 @@ export function OverviewView({
     setClientDri(intake?.client_dri ?? '')
     setCompliancePath(intake?.compliance_path ?? '')
   }, [intake?.nda_ref, intake?.sow_ref, intake?.client_dri, intake?.compliance_path])
+
+  // v3.2.0：支持副驾直接拉起 3 步向导或只读工具抽屉
+  useEffect(() => {
+    if (externalDrawer === 'readonly_tools') {
+      setToolsDrawerOpen(true)
+      onClearExternalDrawer?.()
+    } else if (externalDrawer === 'quick_wizard') {
+      setWizardOpen(true)
+      onClearExternalDrawer?.()
+    }
+  }, [externalDrawer, onClearExternalDrawer])
 
   useEffect(() => {
     if (!manifest) return
@@ -307,8 +328,38 @@ export function OverviewView({
     setMExtensions((prev) => prev.filter((_, idx) => idx !== index))
   }
 
+  const effectiveExpandAll = expandAll || uiMode === 'expert'
+
   return (
-    <div className="overview" data-testid="view-overview">
+    <div className="overview" data-testid="view-overview" data-ui-mode={uiMode}>
+      {uiMode === 'guided' && (
+        <section className="guided-banner" data-testid="guided-mode-banner" aria-label="极简交付引导">
+          <div>
+            <strong>极简交付模式已开启</strong>
+            <p className="muted">
+              聚焦当前唯一阻塞与核心验收进度，次级工程治理面板已自动折叠降低干扰；离线 FDE 副驾在断网环境同样可用。
+            </p>
+          </div>
+          <div className="guided-banner__actions">
+            <button type="button" className="admin-btn admin-btn--primary" onClick={() => setWizardOpen(true)}>
+              3 步极速向导
+            </button>
+            {onOpenCopilot && (
+              <button type="button" className="admin-btn" onClick={onOpenCopilot} data-testid="guided-open-copilot-btn">
+                问离线副驾
+              </button>
+            )}
+            <button type="button" className="ghost-btn" onClick={() => setToolsDrawerOpen(true)}>
+              只读体检工具
+            </button>
+            {onToggleUiMode && (
+              <button type="button" className="ghost-btn" onClick={onToggleUiMode} data-testid="guided-switch-expert-btn">
+                切至专家全量视图
+              </button>
+            )}
+          </div>
+        </section>
+      )}
       <div className="overview-toolbar">
         <div className="overview-toolbar__stats">
           <span className="pill">
@@ -347,6 +398,16 @@ export function OverviewView({
           >
             只读工具沙箱
           </button>
+          {onOpenCopilot && (
+            <button
+              className="ghost-btn"
+              type="button"
+              onClick={onOpenCopilot}
+              data-testid="overview-open-copilot-btn"
+            >
+              离线 FDE 副驾
+            </button>
+          )}
           <button className="ghost-btn" type="button" onClick={onArd}>
             资料与需求
           </button>
@@ -595,8 +656,8 @@ export function OverviewView({
           testId="module-evidence-mini"
           title="近期证据动态"
           kicker="可追溯证据账链"
-          state={evidenceState}
-          forceExpanded={expandAll}
+          state={uiMode === 'guided' ? 'calm' : evidenceState}
+          forceExpanded={effectiveExpandAll}
           highlighted={highlightedAnchor === 'module-evidence-mini'}
           badge={`有效 ${validEvidence.length} · 失效 ${invalid.length}`}
           badgeTone={validEvidence.length > 0 && invalid.length === 0 ? 'ok' : 'warn'}
@@ -631,8 +692,8 @@ export function OverviewView({
           testId="module-manifest"
           title="交付物清单（SolutionManifest）"
           kicker="定制层级与回滚基线"
-          state={manifestState}
-          forceExpanded={expandAll}
+          state={uiMode === 'guided' ? 'calm' : manifestState}
+          forceExpanded={effectiveExpandAll}
           highlighted={highlightedAnchor === 'module-manifest'}
           badge={manifest?.status === 'valid' ? `v${manifest.version} · ${manifest.customization_tier}` : manifest?.status === 'corrupt' ? '文件损坏' : '未配置'}
           badgeTone={manifest?.status === 'valid' ? 'ok' : manifest?.status === 'corrupt' ? 'danger' : 'neutral'}
@@ -679,8 +740,8 @@ export function OverviewView({
           testId="module-plugin-mount"
           title="能力包与工具治理（Plugin Slots）"
           kicker="不可变挂载快照 · 本地隔离锁 · ToolReceipt"
-          state={pluginMountState}
-          forceExpanded={expandAll}
+          state={uiMode === 'guided' ? 'calm' : pluginMountState}
+          forceExpanded={effectiveExpandAll}
           highlighted={highlightedAnchor === 'module-plugin-mount'}
           badge={
             pluginMount?.status === 'corrupt'
@@ -807,7 +868,7 @@ export function OverviewView({
         title="进阶治理面板"
         kicker="POC 合同 · 影子运行 · 数据机会地图 · 七维记分卡 · 供应商治理"
         state="calm"
-        forceExpanded={expandAll}
+        forceExpanded={effectiveExpandAll}
         highlighted={highlightedAnchor === 'module-advanced-governance'}
         summary="按需展开查看 POC 合同、Shadow/Rollout、Data Opportunity Map、七维记分卡与外部供应商治理"
         className="mt-md"

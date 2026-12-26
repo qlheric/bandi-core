@@ -4,6 +4,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as api from './api'
+import { usePortalStream } from './usePortalStream'
 import { AC_STATE, approvalRoleLabel, computeNextStep, computeTodos, derivePortalMetrics, fmtTime, GO_LIVE_STATE, roleLabel, shortSha } from './portalHelpers'
 import { ArdDocumentCard, ChangeRequestForm, ChangeRequestList, Empty, ErrorPanel, EvidencePage, GoLiveRejectBox, GoLiveSteps, GovernanceAttestationCard, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalConfirmDialog, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, Splash, StateChip, UploadZone } from './portalPages'
 import { PortalGateSplash } from './PortalAuthGate'
@@ -187,6 +188,9 @@ function Portal({
   useEffect(() => {
     void reload()
   }, [reload])
+  const streamState = usePortalStream(true, () => {
+    void reload()
+  })
 
   const notify = useCallback((kind: 'ok' | 'bad', text: string) => {
     setFlash({ kind, text })
@@ -247,6 +251,7 @@ function Portal({
           titleZh={activePage.titleZh}
           titleEn={activePage.label}
           loading={loading}
+          streamState={streamState}
           theme={theme}
           onToggleTheme={onToggleTheme}
           onReload={() => void reload()}
@@ -546,11 +551,7 @@ function GoLiveZone({ view, session, reload, act }: { view: EngagementView; sess
                 {sending ? '发送中…' : challengeId ? '重新发送邮箱验证码' : '发送邮箱验证码'}
               </button>
             </div>
-            {otpNote && (
-              <div className="dim small" role="status">
-                {otpNote}
-              </div>
-            )}
+            {otpNote && <div className="dim small" role="status">{otpNote}</div>}
             {challengeId && <OtpCountdown expiresAt={otpExpiresAt} />}
             <label className="otp-input">
               <span className="mono small dim">邮箱验证码（6 位数字）</span>
@@ -568,26 +569,15 @@ function GoLiveZone({ view, session, reload, act }: { view: EngagementView; sess
               />
             </label>
             <div className="btn-row">
-              <button
-                type="button"
-                className="btn btn-ok"
-                disabled={approving || sending || !challengeId || !api.isOtpCode(otpCode)}
-                onClick={() => void approve()}
-              >
+              <button type="button" className="btn btn-ok" disabled={approving || sending || !challengeId || !api.isOtpCode(otpCode)} onClick={() => void approve()}>
                 {approving ? '批准中…' : `以${approvalRoleLabel(myStep)}身份批准 Go-Live`}
               </button>
             </div>
             {!challengeId && <div className="dim small">请先发送验证码并查收邮箱，再输入验证码完成批准。</div>}
-            {otpError && (
-              <div className="warn small" role="alert">
-                {otpError}
-              </div>
-            )}
+            {otpError && <div className="warn small" role="alert">{otpError}</div>}
           </div>
         )}
-        {isApprover && myStep && myTurn && (
-          <GoLiveRejectBox snapshotSha={view.snapshot_sha256} stepLabel={approvalRoleLabel(myStep)} act={act} />
-        )}
+        {isApprover && myStep && myTurn && <GoLiveRejectBox snapshotSha={view.snapshot_sha256} stepLabel={approvalRoleLabel(myStep)} act={act} />}
         <div className="dim small">说明：此处为业务流程批准记录，不构成法律电子签名。</div>
       </div>
     </Panel>

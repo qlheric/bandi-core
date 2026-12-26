@@ -1,8 +1,8 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v3.1.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角企业级交付 OS：已完成「真·生产闭环」跃迁——将 6 大核心热状态（项目/ARD/证据/交接包、严序哈希事件链、浏览器会话、Portal 邀请/会话/日志、跨 Pod Worker SSE 追流与双规模治理档位）全量接入 **PostgreSQL Active-Active 无脑裂多活仓储**与极薄 **BlobStore（Local / 零依赖 AWS SigV4 S3/MinIO）**，容器多阶段镜像内置零外部 crate 原生 Rust `bandi-edge` v2.0.0（`475 KB`、`#![forbid(unsafe_code)]`，开箱即用 WASM 沙箱与高速 PII/ZIP 验真）并附一键全栈 `docker-compose.ha.yml`，对外提供四重安全闸门保护的 **标准只读 MCP Streamable HTTP (`POST /mcp`)** 与 **OpenTelemetry GenAI (`gen_ai.*` · `NO_CONTENT`) 低基数 `/metrics`**，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v3.2.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角企业级交付 OS：已完成 Plan A《真·生产闭环 × 非技术双擎》全量落地——后端将 6 大核心热状态全量接入 **PostgreSQL Active-Active 无脑裂多活仓储**与极薄 **BlobStore**，容器内置零外部 crate 原生 Rust `bandi-edge` v2.0.0（`475 KB`、`#![forbid(unsafe_code)]`，WASM 沙箱 + 离线验签），对外提供四重安全闸门保护的 **标准只读 MCP Streamable HTTP (`POST /mcp`)** 与 **OpenTelemetry GenAI (`NO_CONTENT`) 低基数 `/metrics`**；前端推出面向非技术人员的 **「引导 / 专家」双模式视图**、气隙内网零幻觉 **确定性 FDE 副驾抽屉（铁守 R3 绝不直写）**、客户门户 **实时 SSE 状态流（`GET /api/portal/stream`）** 与审计师一键离线验签指引，并完成 `pytest -m legacy` 并行 CI 分片与 AST 遗留迁移台账，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v3.1.0`）**。
+> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v3.2.0`）**。
 > 完整版本演进见 [`CHANGELOG.md`](CHANGELOG.md)；品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 > 快速体验：离线双击打开 [`docs/showcase/index.html`](docs/showcase/index.html)（交互展示页与策略仿真台）或 [`docs/showcase/architecture.html`](docs/showcase/architecture.html)（全屏架构图谱），或按 [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) 运行 5 分钟零外部客户数据现场 Demo。
 
@@ -20,10 +20,15 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v3.1.0`）
+## 2. 当前版本与里程碑进度（`v3.2.0`）
 
-- **当前开发/预发布版本**：**`v3.1.0`**（2026-12-27，承接 `v3.0.0` + CI 通杀修复 `2475b44`；落地 Plan A《真·生产闭环 × 非技术双擎》第一阶段：6 大核心热状态全量切入 PostgreSQL Active-Active 消灭多副本脑裂、极薄 `BlobStore`、`Dockerfile` 离线 Rust 多阶段内置 `bandi-edge` + 一键 `docker-compose.ha.yml`、标准只读 MCP Streamable HTTP (`POST /mcp`) 与 OpenTelemetry GenAI 低基数 `/metrics`，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
-- **最新里程碑跃迁（`v3.1.0` + `v3.0.0` + `v2.5.0` + `v2.4.0`）**：
+- **当前开发/预发布版本**：**`v3.2.0`**（2026-12-27，承接 `v3.1.0`；落地 Plan A《真·生产闭环 × 非技术双擎》第二阶段：双视角引导/专家模式与离线零幻觉确定性 FDE 副驾、客户门户实时 SSE 推送与审计师离线验签指引、`pytest -m legacy` 并行 CI 分片与 AST 遗留测试迁移台账，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
+- **最新里程碑跃迁（`v3.2.0` + `v3.1.0` + `v3.0.0` + `v2.5.0` + `v2.4.0`）**：
+  - **`v3.2.0`（Plan A Stage 2：非技术双擎 · 确定性 FDE 副驾 · 客户门户实时 SSE · 遗留测试并行分片）**：
+    - **离线零幻觉确定性 FDE 副驾（`v2/fde/copilot_engine.py` + `POST /api/fde/engagements/{eid}/copilot/ask` + `FdeCopilotDrawer.tsx`）**：纯只读气隙可用（零云端 LLM 依赖，L1/L2/L3 涉密内网 100% 离线运行），覆盖阻塞排查、AC 缺口盘点、老板/客户简报草稿、离线交接验签与可用只读工具 6 类诊断，每条回答附结构化证据引用（`citations`）；铁守 R3 遇到“帮我批准/放行/删除/关闭铁箍”等写意图时硬拒直写并返回 `requires_human_confirm=True` 人工导航动作，输入落盘前脱敏并记录 OTel GenAI 低基数计数；
+    - **非技术「引导 / 专家」双模式视图（`fde-ui/src/App.tsx` + `OverviewView.tsx`）**：新增顶栏一键切换（零 `localStorage` 内存会话态，严守浏览器零落盘红线），引导模式保留主线任务条、门禁健康卡与高频快捷入口并将次级工程面板静默折叠为 `calm` 态（保留 DOM 兼容性与零 CLS），专家模式一键展开全量治理模块；
+    - **Client Portal 实时 SSE 状态流与审计师离线验签指引（`GET /api/portal/stream` + `usePortalStream.ts` + `portalPages.tsx`）**：基于客户可见快照/审批/变更单/上传扫描指纹实时推送 `event: ready` / `event: update`（兼容 File 与 Active-Active HA，定期复核会话防撤销僵尸连接，弱网自动指数退避并平滑降级 30s 静默轮询）；验收证据页内嵌原生 `<details>` 审计师断网验真命令指引（`bandi-edge verify-bundle`），`fde-portal/src/App.tsx` 保持 `< 600` 行；
+    - **遗留测试并行分片与 AST 精确迁移台账（`pyproject.toml` + `.github/workflows/ci.yml` + `scripts/audit_legacy_retirement.py --migration-ledger`）**：零修改 50+ 历史测试文件、零丢测将 `tests/unit/` 100% 精准切分为核心 FDE/Portal (`-m "not legacy"`) 与历史 M1/飞书兼容 (`-m legacy`) 双并行 CI Job，并提供基于 Python AST 导入分析的逐文件迁移台账为后续 `v3.3` 安全归档铺路。
   - **`v3.1.0`（Plan A Stage 1：真·生产闭环 · 容器内置 Rust · 标准只读 MCP Streamable HTTP · OTel GenAI）**：
     - **6 大核心热状态收敛接入 Active-Active 仓储 + 跨 Pod SSE 追流（`v2/fde/store.py` / `api.py` / `events.py` / `portal_events.py` / `browser_auth.py` / `governance_tier.py` / `worker_runtime.py` / `asgi_app.py` / `v2/portal/store.py`）**：启用 `BANDI_STORAGE_BACKEND=postgres` 时核心读写全部走 `PostgresStateRepository` 并旁路每 Pod 本地 SQLite 缓存，新增第 5 张表 `bandi_run_events` 支持 Pod A 跑工单、Pod B 实时推送 SSE，双后端契约同测与真 Docker PG16 实跑证明多副本 0 脑裂；
     - **极薄大文件 `BlobStore`（`v2/fde/blob_store.py`）**：默认本地/Shared RWX PVC，可选纯标准库 AWS SigV4 S3/MinIO 兼容对象存储（零 `boto3` 依赖，默认拦截未授权公网与明文 HTTP），避免 25 MiB 上传件或交接 ZIP 灌爆 PostgreSQL WAL；

@@ -88,6 +88,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="回退使用纯标准库 http.server 线程服务器（默认使用现代 ASGI Uvicorn 运行时）",
     )
+    parser.add_argument(
+        "--allow-multi-replica",
+        action="store_true",
+        help="允许同数据目录多副本并行运行（BANDI_STORAGE_BACKEND=postgres 或 --portal-only 默认自动放行）",
+    )
     return parser
 
 
@@ -113,15 +118,22 @@ def main(argv: list[str] | None = None) -> int:
     data_dir = Path(data_dir_raw) if data_dir_raw else fde_http_app.DEFAULT_DATA_DIR
     allow_container_bind = os.environ.get(ALLOW_CONTAINER_BIND_ENV, "").strip() == "1"
 
-    lock_name = PORTAL_LOCK_NAME if portal_only else CONSOLE_LOCK_NAME
-    instance_lock = InstanceLock(data_dir / "console" / lock_name)
-    try:
-        instance_lock.acquire()
-    except InstanceLocked as exc:
-        label = "门户监听（portal-only）" if portal_only else "FDE 工作台"
-        print(f"{label}已在跑：{exc}", file=sys.stderr)
-        return 1
-    atexit.register(instance_lock.release)
+    storage_backend = os.environ.get("BANDI_STORAGE_BACKEND", "file").strip().lower()
+    allow_multi_replica = (
+        bool(args.allow_multi_replica)
+        or portal_only
+        or storage_backend in ("postgres", "sqlite_ha")
+    )
+    if not allow_multi_replica:
+        lock_name = PORTAL_LOCK_NAME if portal_only else CONSOLE_LOCK_NAME
+        instance_lock = InstanceLock(data_dir / "console" / lock_name)
+        try:
+            instance_lock.acquire()
+        except InstanceLocked as exc:
+            label = "门户监听（portal-only）" if portal_only else "FDE 工作台"
+            print(f"{label}已在跑：{exc}", file=sys.stderr)
+            return 1
+        atexit.register(instance_lock.release)
 
     app = fde_http_app.FdeApp(
         data_dir=data_dir,

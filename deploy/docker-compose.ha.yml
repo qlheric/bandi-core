@@ -1,14 +1,16 @@
-# Bandi FDE Active-Active 多副本企业高可用叠层编排（v3.1.0）
-# 启动方式（零破坏默认单机 compose）：
+# Bandi FDE Active-Active 多副本企业高可用叠层编排（v3.2.0）
+# 启动方式（零破坏默认单机 compose，要求 Docker Compose v2.24+ 支持 !reset）：
 #   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.ha.yml up -d
-# 可选能力叠层：
+# 说明：
+# - 移除了固定 container_name 与宿主机独占端口映射（交由内网反代 / Compose DNS 负载均衡至 2 副本 Console 与 2 副本 Portal）；
+# - BANDI_STORAGE_BACKEND=postgres 自动放行 scripts/fde_server.py 多副本启动（不抢单实例文件锁）；
+# - 可选能力叠层：
 #   --profile docling        启用 MIT Docling 离线重型文档解析 Sidecar
-#   --profile observability  启用 Prometheus 抓取 OpenTelemetry GenAI (/metrics) 指标
+#   --profile observability  启用 Prometheus 抓取 OpenTelemetry GenAI (/metrics) 指标（需提供 BANDI_METRICS_TOKEN_FILE）
 
 services:
   bandi-postgres:
     image: postgres:16-alpine
-    container_name: bandi-postgres
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
@@ -26,8 +28,9 @@ services:
       - bandi_pgdata:/var/lib/postgresql/data
 
   bandi-console:
-    image: bandi-fde:v3.1
-    container_name: ""
+    image: bandi-fde:v3.2
+    container_name: !reset null
+    ports: !reset []
     deploy:
       replicas: 2
     depends_on:
@@ -43,10 +46,13 @@ services:
       BANDI_S3_SECRET_KEY: "${BANDI_S3_SECRET_KEY:-}"
       BANDI_DOCLING_URL: "${BANDI_DOCLING_URL:-}"
       BANDI_EDGE_BIN: "/app/bin/bandi-edge"
-    ports: []
 
   bandi-portal:
-    image: bandi-fde:v3.1
+    image: bandi-fde:v3.2
+    container_name: !reset null
+    ports: !reset []
+    deploy:
+      replicas: 2
     depends_on:
       bandi-postgres:
         condition: service_healthy
@@ -54,12 +60,15 @@ services:
       BANDI_STORAGE_BACKEND: "postgres"
       BANDI_POSTGRES_DSN: "postgresql://${BANDI_PG_USER:-bandi}:${BANDI_PG_PASSWORD:?必须设置 PostgreSQL 密码}@bandi-postgres:5432/${BANDI_PG_DB:-bandi}?sslmode=disable"
       BANDI_BLOB_BACKEND: "${BANDI_BLOB_BACKEND:-local}"
+      BANDI_S3_ENDPOINT: "${BANDI_S3_ENDPOINT:-}"
+      BANDI_S3_BUCKET: "${BANDI_S3_BUCKET:-}"
+      BANDI_S3_ACCESS_KEY: "${BANDI_S3_ACCESS_KEY:-}"
+      BANDI_S3_SECRET_KEY: "${BANDI_S3_SECRET_KEY:-}"
       BANDI_EDGE_BIN: "/app/bin/bandi-edge"
 
   bandi-docling:
     profiles: ["docling"]
     image: quay.io/docling-project/docling-serve:v0.14.0
-    container_name: bandi-docling
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
@@ -76,7 +85,6 @@ services:
   bandi-prometheus:
     profiles: ["observability"]
     image: prom/prometheus:v3.2.1
-    container_name: bandi-prometheus
     restart: unless-stopped
     read_only: true
     security_opt:
@@ -87,6 +95,7 @@ services:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - "${BANDI_METRICS_TOKEN_FILE:?启用 observability 需挂载只读 metrics token 文件}:/run/secrets/bandi_metrics_token:ro"
       - bandi_promdata:/prometheus
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/healthy"]

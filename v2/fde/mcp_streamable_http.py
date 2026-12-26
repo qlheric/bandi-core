@@ -41,11 +41,12 @@ from .team_auth import ActorContext
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "bandi-fde-core"
-MCP_SERVER_VERSION = "3.1.0"
+MCP_SERVER_VERSION = "3.2.0"
 MCP_SESSION_HEADER = "Mcp-Session-Id"
 MCP_ALLOWED_ORIGINS_ENV = "BANDI_MCP_ALLOWED_ORIGINS"
 MCP_SESSION_TTL_SECONDS = 4 * 3600
 _MAX_SESSIONS = 512
+_MAX_SESSIONS_PER_OPERATOR = 32
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -60,16 +61,32 @@ class _McpSession:
 
 
 class McpSessionRegistry:
-    """进程内有界 MCP 会话注册表（强绑定操作员身份，过期自动裁剪）。"""
+    """支持 Active-Active 跨 Pod 共享（PG/sqlite_ha）与按操作员隔离裁剪的 MCP 会话注册表。"""
 
-    def __init__(self) -> None:
+    def __init__(self, data_dir: Path | None = None) -> None:
         self._lock = threading.Lock()
         self._sessions: dict[str, _McpSession] = {}
+        self._data_dir = Path(data_dir) if data_dir is not None else None
 
-    def _prune_unlocked(self, now: datetime) -> None:
+    def _ha_repo(self) -> Any:
+        if self._data_dir is None:
+            return None
+        from . import repository as fde_repo
+
+        return fde_repo.active_ha_repository(self._data_dir)
+
+    def _prune_unlocked(self, now: datetime, *, operator_id: str = "") -> None:
         expired = [sid for sid, item in self._sessions.items() if item.expires_at <= now]
         for sid in expired:
             self._sessions.pop(sid, None)
+        if operator_id:
+            mine = sorted(
+                ((sid, item) for sid, item in self._sessions.items() if item.operator_id == operator_id),
+                key=lambda kv: kv[1].expires_at,
+            )
+            if len(mine) >= _MAX_SESSIONS_PER_OPERATOR:
+                for sid, _ in mine[: len(mine) - _MAX_SESSIONS_PER_OPERATOR + 1]:
+                    self._sessions.pop(sid, None)
         if len(self._sessions) >= _MAX_SESSIONS:
             oldest = sorted(self._sessions.items(), key=lambda kv: kv[1].expires_at)
             for sid, _ in oldest[: len(self._sessions) - _MAX_SESSIONS + 1]:
@@ -77,16 +94,32 @@ class McpSessionRegistry:
 
     def create(self, actor: ActorContext) -> str:
         now = datetime.now(timezone.utc)
+        expires = now + timedelta(seconds=MCP_SESSION_TTL_SECONDS)
         sid = f"mcp_{secrets.token_urlsafe(24)}"
+        repo = self._ha_repo()
+        if repo is not None:
+            repo.put_document(
+                "mcp_session",
+                sid,
+                "__mcp__",
+                {
+                    "session_id": sid,
+                    "operator_id": actor.operator_id,
+                    "email": actor.email,
+                    "role": actor.role,
+                    "expires_at": expires.isoformat(timespec="seconds"),
+                },
+            )
+            return sid
         sess = _McpSession(
             session_id=sid,
             operator_id=actor.operator_id,
             email=actor.email,
             role=actor.role,
-            expires_at=now + timedelta(seconds=MCP_SESSION_TTL_SECONDS),
+            expires_at=expires,
         )
         with self._lock:
-            self._prune_unlocked(now)
+            self._prune_unlocked(now, operator_id=actor.operator_id)
             self._sessions[sid] = sess
         return sid
 
@@ -95,6 +128,24 @@ class McpSessionRegistry:
         if not sid:
             return False, "missing_session"
         now = datetime.now(timezone.utc)
+        repo = self._ha_repo()
+        if repo is not None:
+            doc = repo.get_document("mcp_session", sid)
+            if not isinstance(doc, dict):
+                return False, "session_not_found"
+            try:
+                exp = datetime.fromisoformat(str(doc.get("expires_at") or ""))
+                if exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=timezone.utc)
+            except ValueError:
+                repo.delete_document("mcp_session", sid)
+                return False, "session_not_found"
+            if exp <= now:
+                repo.delete_document("mcp_session", sid)
+                return False, "session_not_found"
+            if str(doc.get("operator_id") or "") != actor.operator_id:
+                return False, "session_actor_mismatch"
+            return True, "ok"
         with self._lock:
             self._prune_unlocked(now)
             sess = self._sessions.get(sid)
@@ -108,6 +159,12 @@ class McpSessionRegistry:
         sid = str(session_id or "").strip()
         if not sid:
             return False
+        repo = self._ha_repo()
+        if repo is not None:
+            doc = repo.get_document("mcp_session", sid)
+            if not isinstance(doc, dict) or str(doc.get("operator_id") or "") != actor.operator_id:
+                return False
+            return bool(repo.delete_document("mcp_session", sid))
         with self._lock:
             sess = self._sessions.get(sid)
             if sess is None or sess.operator_id != actor.operator_id:
@@ -350,6 +407,7 @@ def handle_mcp_jsonrpc(
                     tool_args,
                     workspace_root=ws_root,
                     actor=actor.email or actor.operator_id,
+                    record_metric=False,
                 )
             elapsed = time.monotonic() - started
             otel_genai_metrics.METRICS.record_mcp_tool(

@@ -194,6 +194,10 @@ def load_standard_catalog(data_dir: Path) -> dict[str, Any] | None:
 
 
 def _save(data_dir: Path, cr: ChangeRequest) -> None:
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        repo.put_document("portal_cr", f"{cr.engagement_id}:{cr.cr_id}", cr.engagement_id, cr.as_dict())
+        return
     store._write_json(_path(data_dir, cr.engagement_id, cr.cr_id), cr.as_dict())
 
 
@@ -202,6 +206,15 @@ def load_change_request(data_dir: Path, engagement_id: str, cr_id: str) -> Chang
     eid = _check_engagement(engagement_id)
     if not store.is_safe_id(str(cr_id or "")):
         raise ChangeRequestError("not_found", f"CR 不存在：{cr_id}")
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        data = repo.get_document("portal_cr", f"{eid}:{cr_id}")
+        if data is None:
+            raise ChangeRequestError("not_found", f"CR 不存在：{cr_id}")
+        try:
+            return ChangeRequest.from_dict(data)
+        except TypeError as exc:
+            raise ChangeRequestError("corrupt", f"CR 字段缺失：{cr_id}") from exc
     path = _path(data_dir, eid, cr_id)
     if not path.is_file():
         raise ChangeRequestError("not_found", f"CR 不存在：{cr_id}")
@@ -219,8 +232,22 @@ def list_change_requests(data_dir: Path, engagement_id: str, status: str | None 
     eid = _check_engagement(engagement_id)
     if status is not None and status not in STATUSES:
         raise ChangeRequestError("invalid", f"status 必须是 {STATUSES} 之一")
-    folder = change_requests_dir(data_dir, eid)
     rows: list[ChangeRequest] = []
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        for _key, data in repo.list_documents("portal_cr", engagement_id=eid):
+            if not isinstance(data, dict):
+                continue
+            try:
+                cr = ChangeRequest.from_dict(data)
+            except TypeError:
+                continue
+            if status is not None and cr.status != status:
+                continue
+            rows.append(cr)
+        rows.sort(key=lambda c: (c.created_at, c.cr_id))
+        return rows
+    folder = change_requests_dir(data_dir, eid)
     if folder.is_dir():
         for path in folder.glob("*.json"):
             data = store._read_json(path)

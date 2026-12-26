@@ -24,6 +24,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "httpx>=0.27"]
+postgres = ["psycopg[binary]>=3.2"]
 legacy-feishu = ["lark-oapi>=1.7.5"]
 # Cursor CLI 在 Windows 无 TTY 下会卡住；pywinpty 只在本机启用。
 pty = ["pywinpty>=3.1.2; sys_platform == 'win32'"]
@@ -38,3 +39,7 @@ exclude = ["tests*", "vendor*"]
 # 让 `pytest tests/conformance -q` 在仓根直接跑，不需要 pip install -e .
 pythonpath = ["."]
 testpaths = ["tests"]
+addopts = ["-p", "scripts.audit_legacy_retirement"]
+markers = [
+    "legacy: 遗留 M1/飞书/旧控制台回归测试（与核心 FDE 单元测试并行分片运行，零丢测）",
+]

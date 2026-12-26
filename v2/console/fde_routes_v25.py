@@ -15,6 +15,7 @@ from typing import Any, Mapping
 import urllib.parse
 
 from v2.fde import context_ledger as fde_ctx_mod
+from v2.fde import copilot_engine as fde_copilot_mod
 from v2.fde import docling_bridge as fde_docling_mod
 from v2.fde import edge_bridge as fde_edge_mod
 from v2.fde import governance_tier as fde_tier_mod
@@ -132,6 +133,15 @@ def handle_v25_write(
             return True
         serve_intake_document(handler, eid, body)
         return True
+    if len(parts) == 5 and parts[:2] == ["fde", "engagements"] and parts[3:] == ["copilot", "ask"]:
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        serve_copilot_ask(handler, eid, body)
+        return True
     return False
 
 
@@ -238,6 +248,25 @@ def serve_tools_run(handler: Any, engagement_id: str, body: Mapping[str, Any]) -
         handler._send_coded_error(_status_for_code(exc.code), exc.code, str(exc))
         return
     handler._send_json(200, out)
+
+
+def serve_copilot_ask(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/copilot/ask` —— 离线确定性只读 FDE 副驾诊断（铁守 R3 绝不直写）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    ctx = _actor_context(handler, require_write=False)
+    actor = fde_v20._authenticated_actor(ctx)
+    question = str(data.get("question") or "").strip()
+    try:
+        res = fde_copilot_mod.ask_copilot(
+            Path(handler.app.data_dir),
+            engagement_id,
+            question,
+            actor=actor,
+        )
+    except fde_copilot_mod.CopilotError as exc:
+        handler._send_coded_error(_status_for_code(exc.code), exc.code, str(exc))
+        return
+    handler._send_json(200, {"copilot": res})
 
 
 def serve_intake_document(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:

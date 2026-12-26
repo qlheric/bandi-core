@@ -1464,6 +1464,51 @@ export async function runReadonlyTool(
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/tools/run`, input)
 }
 
+export interface CopilotCitation {
+  kind: string
+  ref: string
+  detail: string
+}
+
+export interface CopilotSuggestedAction {
+  action_id: string
+  label: string
+  target_view: 'overview' | 'ard' | 'evidence' | 'admin'
+  reason: string
+  requires_human_confirm: boolean
+  drawer?: 'readonly_tools' | 'quick_wizard' | ''
+}
+
+export interface CopilotQuickPrompt {
+  id: string
+  label: string
+  question: string
+}
+
+export interface CopilotAnswer {
+  schema_version: string
+  engagement_id: string
+  engine: string
+  llm_required: boolean
+  data_level: string
+  intent: string
+  write_action_blocked: boolean
+  question_scrubbed: string
+  answer: string
+  citations: CopilotCitation[]
+  suggested_actions: CopilotSuggestedAction[]
+  quick_prompts: CopilotQuickPrompt[]
+  actor: string
+  answered_at: string
+}
+
+export async function askFdeCopilot(
+  id: string,
+  question: string,
+): Promise<{ copilot: CopilotAnswer }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/copilot/ask`, { question })
+}
+
 export async function intakeDocument(
   id: string,
   input: {

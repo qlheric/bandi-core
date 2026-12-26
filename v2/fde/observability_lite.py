@@ -21,7 +21,7 @@ from v2.fde import otel_genai_metrics
 from v2.fde import secret_provider
 from v2.fde import sso_oidc
 
-SERVICE_VERSION = "3.1.0"
+SERVICE_VERSION = "3.2.0"
 PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
 STRICT_CLOUD_DATA_LEVEL_ENV = "BANDI_STRICT_CLOUD_DATA_LEVEL"

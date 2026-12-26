@@ -189,7 +189,26 @@ def _write_bytes_atomic(path: Path, content: bytes) -> None:
 
 
 def _save(data_dir: Path, up: PortalUpload) -> None:
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        repo.put_document("portal_upload", f"{up.engagement_id}:{up.upload_id}", up.engagement_id, up.as_dict())
+        return
     store._write_json(_meta_path(data_dir, up.engagement_id, up.upload_id), up.as_dict())
+
+
+def _use_blob_store(data_dir: Path) -> bool:
+    """在显式配置 S3 对象存储或启用 Active-Active HA 仓储时，将上传字节同步接入 BlobStore。"""
+    backend = str(os.environ.get("BANDI_BLOB_BACKEND", "local") or "local").strip().lower()
+    return backend == "s3" or store._ha_repo(data_dir) is not None
+
+
+def _persist_upload_blob(data_dir: Path, upload_id: str, local_blob: Path, content_type: str) -> None:
+    if not _use_blob_store(data_dir):
+        return
+    from v2.fde import blob_store as fde_blob_store
+
+    bs = fde_blob_store.resolve_blob_store(Path(data_dir))
+    bs.put_file("portal_uploads", f"{upload_id}.bin", local_blob, content_type=content_type or "application/octet-stream")
 
 
 # ---------------------------------------------------------------- 文件名 / 内容校验
@@ -469,6 +488,7 @@ def receive_upload(
         stamp = _iso(ts)
         blob = _blob_path(data_dir, upload_id)
         _write_bytes_atomic(blob, content)
+        _persist_upload_blob(data_dir, upload_id, blob, ctype)
         up = PortalUpload(
             upload_id=upload_id, engagement_id=eid, uploaded_by_email=email,
             original_filename=safe_name, stored_name=f"{upload_id}.bin", byte_size=len(content),
@@ -548,6 +568,7 @@ def receive_upload_from_path(
         blob = _blob_path(data_dir, upload_id)
         blob.parent.mkdir(parents=True, exist_ok=True)
         os.replace(src, blob)
+        _persist_upload_blob(data_dir, upload_id, blob, ctype)
         up = PortalUpload(
             upload_id=upload_id, engagement_id=eid, uploaded_by_email=email,
             original_filename=safe_name, stored_name=f"{upload_id}.bin", byte_size=size,
@@ -587,6 +608,15 @@ def load_upload(data_dir: Path, engagement_id: str, upload_id: str) -> PortalUpl
     eid = _check_engagement(engagement_id)
     if not store.is_safe_id(str(upload_id or "")):
         raise UploadError("not_found", f"上传不存在：{upload_id}")
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        data = repo.get_document("portal_upload", f"{eid}:{upload_id}")
+        if data is None:
+            raise UploadError("not_found", f"上传不存在：{upload_id}")
+        try:
+            return PortalUpload.from_dict(data)
+        except TypeError as exc:
+            raise UploadError("corrupt", f"上传元数据字段缺失：{upload_id}") from exc
     path = _meta_path(data_dir, eid, upload_id)
     if not path.is_file():
         raise UploadError("not_found", f"上传不存在：{upload_id}")
@@ -605,9 +635,23 @@ def read_upload_bytes(data_dir: Path, engagement_id: str, upload_id: str) -> byt
     if up.status != "clean":
         raise UploadError("not_clean", f"文件未通过扫描（{up.status}），不可读取")
     blob = _blob_path(data_dir, up.upload_id)
-    if not blob.is_file():
-        raise UploadError("not_found", f"文件字节缺失：{upload_id}")
-    data = blob.read_bytes()
+    if _use_blob_store(data_dir):
+        from v2.fde import blob_store as fde_blob_store
+
+        bs = fde_blob_store.resolve_blob_store(Path(data_dir))
+        try:
+            data = bs.get_bytes("portal_uploads", f"{up.upload_id}.bin")
+        except fde_blob_store.BlobStoreError as exc:
+            if exc.code == "not_found" and blob.is_file():
+                data = blob.read_bytes()
+            elif exc.code == "not_found":
+                raise UploadError("not_found", f"文件字节缺失：{upload_id}") from None
+            else:
+                raise UploadError("storage_error", str(exc)) from None
+    else:
+        if not blob.is_file():
+            raise UploadError("not_found", f"文件字节缺失：{upload_id}")
+        data = blob.read_bytes()
     if hashlib.sha256(data).hexdigest() != up.sha256:
         raise UploadError("corrupt", f"文件校验和不符：{upload_id}")
     return data
@@ -618,8 +662,20 @@ def list_uploads(data_dir: Path, engagement_id: str, status: str | None = None) 
     eid = _check_engagement(engagement_id)
     if status is not None and status not in STATUSES:
         raise UploadError("invalid", f"status 必须是 {STATUSES} 之一")
-    folder = uploads_meta_dir(data_dir, eid)
     rows: list[PortalUpload] = []
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        for _key, data in repo.list_documents("portal_upload", engagement_id=eid, skip_corrupt=True):
+            try:
+                up = PortalUpload.from_dict(data)
+            except TypeError:
+                continue
+            if status is not None and up.status != status:
+                continue
+            rows.append(up)
+        rows.sort(key=lambda u: (u.created_at, u.upload_id))
+        return rows
+    folder = uploads_meta_dir(data_dir, eid)
     if folder.is_dir():
         for path in folder.glob("*.json"):
             data = store._read_json(path)

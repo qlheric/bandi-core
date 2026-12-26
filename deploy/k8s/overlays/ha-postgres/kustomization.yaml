@@ -5,3 +5,4 @@ resources:
   - ../..
 patches:
   - path: deployment-console-ha-patch.yaml
+  - path: deployment-portal-ha-patch.yaml

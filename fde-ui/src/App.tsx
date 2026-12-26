@@ -47,6 +47,11 @@ const GlobalGovernanceView = lazy(() =>
 const AttentionInboxView = lazy(() =>
   import('./views/AttentionInboxView').then((mod) => ({ default: mod.AttentionInboxView })),
 )
+const FdeCopilotDrawer = lazy(() =>
+  import('./components/FdeCopilotDrawer').then((mod) => ({ default: mod.FdeCopilotDrawer })),
+)
+
+type UiMode = 'guided' | 'expert'
 
 type View = ViewKey
 
@@ -118,6 +123,9 @@ function App() {
   const [error, setError] = useState('')
   const [reloadSeq, setReloadSeq] = useState(0)
   const [theme, setTheme] = useState<'metallic' | 'dark'>('metallic')
+  const [uiMode, setUiMode] = useState<UiMode>('guided')
+  const [copilotOpen, setCopilotOpen] = useState(false)
+  const [externalOverviewDrawer, setExternalOverviewDrawer] = useState<'readonly_tools' | 'quick_wizard' | ''>('')
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [authModalOpen, setAuthModalOpen] = useState(false)
   const [authNotice, setAuthNotice] = useState('')
@@ -346,6 +354,9 @@ function App() {
       if (id !== selected || next !== 'evidence') {
         setDispatchAcId('')
       }
+      if (id !== selected || isGlobalView(next)) {
+        setCopilotOpen(false)
+      }
       if (!isGlobalView(next)) {
         setSelected(id)
       } else if (next === 'list') {
@@ -515,6 +526,29 @@ function App() {
           <div className="topbar__right">
             <button
               type="button"
+              className={`topbar__mode ${uiMode === 'guided' ? 'is-guided' : 'is-expert'}`}
+              aria-pressed={uiMode === 'expert'}
+              onClick={() => setUiMode((prev) => (prev === 'guided' ? 'expert' : 'guided'))}
+              title="在极简交付视图（非技术友好）与全量专家控制台之间切换"
+              data-testid="topbar-uimode-btn"
+            >
+              {uiMode === 'guided' ? '极简引导' : '专家全量'}
+            </button>
+            {current && (
+              <button
+                type="button"
+                className="topbar__cmd"
+                aria-expanded={copilotOpen}
+                aria-controls="sheet-fde-copilot"
+                onClick={() => setCopilotOpen(true)}
+                title="打开离线零幻觉确定性 FDE 副驾"
+                data-testid="topbar-copilot-btn"
+              >
+                <span>FDE 副驾</span>
+              </button>
+            )}
+            <button
+              type="button"
               className="topbar__cmd"
               onClick={() => setPaletteOpen(true)}
               title="打开快捷项目与工位检索（Ctrl+K）"
@@ -653,6 +687,11 @@ function App() {
                     coverage={coverage}
                     validEvidence={validEvidence}
                     highlightedAnchor={highlightedAnchor}
+                    uiMode={uiMode}
+                    externalDrawer={externalOverviewDrawer}
+                    onClearExternalDrawer={() => setExternalOverviewDrawer('')}
+                    onToggleUiMode={() => setUiMode((prev) => (prev === 'guided' ? 'expert' : 'guided'))}
+                    onOpenCopilot={() => setCopilotOpen(true)}
                     onArd={() => go(current.engagement_id, 'ard')}
                     onEvidence={() => go(current.engagement_id, 'evidence')}
                     onChanged={reload}
@@ -700,6 +739,23 @@ function App() {
       </div>
 
       <ToastHost items={toasts} onDismiss={dismissToast} />
+
+      {copilotOpen && current && (
+        <Suspense fallback={null}>
+          <FdeCopilotDrawer
+            open={copilotOpen}
+            engagementId={current.engagement_id}
+            customer={current.customer}
+            onClose={() => setCopilotOpen(false)}
+            onNavigate={(nextView) => go(current.engagement_id, nextView)}
+            onOpenDrawer={(drawerKind) => {
+              go(current.engagement_id, 'overview')
+              setExternalOverviewDrawer(drawerKind)
+            }}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
 
       <CommandPalette
         open={paletteOpen}

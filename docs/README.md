@@ -2,8 +2,8 @@
 
 ## 当前口径（先读）
 
-- [README](../README.md)：项目定位（`v3.1.0` 全链路 PostgreSQL Active-Active 无脑裂多活、极薄 BlobStore、容器内置 Rust WASM 沙箱、标准只读 MCP Streamable HTTP 与 OpenTelemetry GenAI 观测）、里程碑总览、运行入口与实测口径。
-- [CHANGELOG](../CHANGELOG.md)：全版本单一变更总账（`v1.0.0` → `v3.1.0`）。
+- [README](../README.md)：项目定位（`v3.2.0` 全链路 PostgreSQL Active-Active 无脑裂多活、极薄 BlobStore、容器内置 Rust WASM 沙箱、标准只读 MCP Streamable HTTP、OTel GenAI 观测、引导/专家双模式与确定性离线 FDE 副驾、客户门户实时 SSE）、里程碑总览、运行入口与实测口径。
+- [CHANGELOG](../CHANGELOG.md)：全版本单一变更总账（`v1.0.0` → `v3.2.0`）。
 - [release-v1.9.0.md](release-v1.9.0.md)：`v1.9.0` ALCOA+ 单文件离线合规证据包、框架无关便携知识资产包导出/防伪造导入与备份演练外部回执核验发布说明。
 - [release-v1.8.0.md](release-v1.8.0.md)：`v1.8.0` 独立双视角配置、外部只读回执三态验真（`DataQualityReceipt` / `VendorEvalReceipt`）与轻量供应商准入治理发布说明。
 - [release-v1.7.0.md](release-v1.7.0.md)：`v1.7.0` 本地受控只读多步工具循环、`pg_stat_statements` 写放大/存储上限排序、Nginx/Envoy/JSONL 去 PII 日志排障与多渠道 SSRF 脱敏告警发布说明。

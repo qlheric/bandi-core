@@ -28,6 +28,19 @@ _ALLOWED_GENAI_OPS: frozenset[str] = frozenset(
 _ALLOWED_STATUSES: frozenset[str] = frozenset({"ok", "error", "blocked", "timeout"})
 _ALLOWED_TRANSPORTS: frozenset[str] = frozenset({"http_rest", "mcp_streamable_http", "cli", "internal"})
 _ALLOWED_BACKENDS: frozenset[str] = frozenset({"file", "postgres", "sqlite", "local_blob", "s3_blob"})
+_ALLOWED_MCP_TOOLS: frozenset[str] = frozenset(
+    {
+        "edge_pii_csv_scan",
+        "readonly_sqlite_inspect",
+        "readonly_git_inspect",
+        "readonly_docling_parse",
+        "wasm_sandbox_exec",
+        "bandi_engagement_health_summary",
+        "list_engagements",
+        "get_engagement_summary",
+    }
+)
+_MAX_GENAI_SYSTEM_LABELS = 32
 
 
 def _clean_slug(raw: str, *, default: str = "unknown", max_len: int = 32) -> str:
@@ -126,7 +139,9 @@ class OTelGenAIMetricsRegistry:
         duration_s: float = 0.0,
         transport: str = "http_rest",
     ) -> None:
-        tool_lbl = _clean_slug(tool_name, default="unknown_tool", max_len=40)
+        raw_slug = _clean_slug(tool_name, default="unknown_tool", max_len=40)
+        # 严格白名单归一化，杜绝任意未知工具名导致 Prometheus 标签高基数/内存膨胀 DoS
+        tool_lbl = raw_slug if raw_slug in _ALLOWED_MCP_TOOLS else "unknown_tool"
         st_lbl = _norm_enum(status, _ALLOWED_STATUSES, "error")
         tr_lbl = _norm_enum(transport, _ALLOWED_TRANSPORTS, "http_rest")
         with self._lock:

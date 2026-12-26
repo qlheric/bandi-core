@@ -183,15 +183,15 @@ def _flush_locked(data_dir: Path) -> int:
             continue  # 损坏 / 非法 pending：保留原文件，不猜、不删
         if event_id in known:
             # 崩溃窗口：audit 已写但 outbox 未删 ⇒ 只删，不重复追加
-            store.remove_pending_event(path)
+            store.remove_pending_event(path, data_dir=data_dir)
             continue
         store.append_audit_line(data_dir, record)   # OSError 上抛，pending 保留
         known = store.read_event_ids(data_dir)
         if event_id not in known:
             continue   # 写了但读不到（不可读行）：保留 pending，不谎报成功
         written += 1
-        with contextlib.suppress(OSError):
-            store.remove_pending_event(path)   # 删失败也无妨：下次按 event_id 判重只删不追加
+        with contextlib.suppress(OSError, RuntimeError):
+            store.remove_pending_event(path, data_dir=data_dir)   # 删失败也无妨：下次按 event_id 判重只删不追加
     return written
 
 
@@ -254,22 +254,22 @@ def append_audit(
             "user_agent": mask_user_agent(raw_ua),
             "detail": _redact(dict(detail or {})),
         }
-        # 先补旧 pending（保持时间顺序）；它的 OSError 不影响本次事件进 outbox
-        with contextlib.suppress(OSError):
+        # 先补旧 pending（保持时间顺序）；它的 OSError/HA 存储异常不影响本次事件进 outbox
+        with contextlib.suppress(OSError, RuntimeError):
             _flush_locked(data_dir)
         pending_path = store.write_pending_event(data_dir, record)   # 这一步失败才抛
         try:
             store.append_audit_line(data_dir, record)
-        except OSError:
+        except (OSError, RuntimeError):
             return record   # 审计未丢：outbox 保留，待 flush / 下次 append / read 恢复
         try:
             visible = record["event_id"] in store.read_event_ids(data_dir)
-        except OSError:
+        except (OSError, RuntimeError):
             visible = False
         if not visible:
             return record   # TASK-079：追加后读不到 ⇒ 保留 outbox、不删、不抛
-        with contextlib.suppress(OSError):
-            store.remove_pending_event(pending_path)
+        with contextlib.suppress(OSError, RuntimeError):
+            store.remove_pending_event(pending_path, data_dir=data_dir)
     return record
 
 
@@ -411,7 +411,31 @@ def redeem_invite(
 
         # 先落“已使用”，再建会话：即使后续失败也不会让同一令牌被二次兑换（fail-closed）
         invite.used_at = _iso(ts)
-        store.save_invite(data_dir, invite)
+        ha_repo = store._ha_repo(data_dir)
+        if ha_repo is not None:
+            from v2.fde.pg_repository import HaStorageError
+
+            cur_doc, ver = ha_repo.get_document_with_version("portal_invite", invite.invite_id)
+            if cur_doc is None:
+                raise InviteError("not_found", "邀请不存在")
+            if cur_doc.get("revoked_at"):
+                raise InviteError("revoked", "邀请已撤销")
+            if cur_doc.get("used_at"):
+                raise InviteError("used", "邀请已使用")
+            try:
+                ha_repo.put_document(
+                    "portal_invite",
+                    invite.invite_id,
+                    invite.engagement_id,
+                    invite.as_dict(),
+                    expected_version=ver,
+                )
+            except HaStorageError as exc:
+                if exc.code == "version_conflict":
+                    raise InviteError("used", "邀请已被并发兑换，拒绝重复使用") from None
+                raise
+        else:
+            store.save_invite(data_dir, invite)
 
         session_token = _new_token()
         csrf_token = _new_token()
@@ -463,7 +487,7 @@ def authenticate_session(
     if not isinstance(raw_session_token, str) or not raw_session_token:
         raise SessionError("not_found", "会话不存在")
 
-    if not store.portal_root(data_dir).is_dir():
+    if store._ha_repo(data_dir) is None and not store.portal_root(data_dir).is_dir():
         raise SessionError("not_found", "会话不存在")
     with store.portal_process_lock(data_dir):
         session = store.find_session_by_hash(data_dir, hash_token(raw_session_token))

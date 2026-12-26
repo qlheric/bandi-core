@@ -36,10 +36,23 @@ WIRED_HA_MODULES: tuple[str, ...] = (
     "v2.fde.store",
     "v2.fde.api",
     "v2.fde.events",
+    "v2.fde.portal_events",
     "v2.fde.browser_auth",
-    "v2.portal.store",
-    "v2.fde.worker_runtime",
+    "v2.fde.team_auth",
     "v2.fde.governance_tier",
+    "v2.fde.worker_runtime",
+    "v2.fde.mcp_streamable_http",
+    "v2.portal.store",
+    "v2.portal.snapshots",
+    "v2.portal.approvals",
+    "v2.portal.change_requests",
+    "v2.portal.otp",
+    "v2.portal.uploads",
+)
+COLD_ARTIFACT_DOMAINS_SHARED_VOLUME: tuple[str, ...] = (
+    "plugin_mount",
+    "context_ledger",
+    "ac_runs_workspace",
 )
 
 _REPO_CACHE_LOCK = threading.Lock()
@@ -224,6 +237,7 @@ def storage_backend_status(
             "ha_mode": "active_active_multi_replica" if backend == "postgres" else "sqlite_ha_emulation",
             "active_active_wiring": "full_hot_state",
             "wired_modules": list(WIRED_HA_MODULES),
+            "shared_volume_required_for_cold_artifacts": list(COLD_ARTIFACT_DOMAINS_SHARED_VOLUME),
             "supports_multi_replica_console": backend == "postgres",
             "supports_multi_replica_portal": True,
             "postgres": dsn_info,

@@ -299,6 +299,13 @@ def build_sigv4_headers(
     return out
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止 S3 请求自动跟随 3xx 重定向，防止 SigV4 授权头外泄或重定向 SSRF。"""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise BlobStoreError("s3_redirect_blocked", f"安全拦截：S3 端点返回非法重定向 HTTP {code}")
+
+
 class S3CompatBlobStore:
     """零依赖 S3 / MinIO Path-Style AWS SigV4 对象存储适配器。"""
 
@@ -362,7 +369,21 @@ class S3CompatBlobStore:
         )
         url = f"{self._endpoint}{canonical_uri}"
         req = urllib.request.Request(url, data=data, method=method.upper(), headers=headers)
-        open_fn = self._opener or security_primitives.build_enterprise_opener(target_url=url, env=self._env)
+        if self._opener is not None:
+            open_fn = self._opener
+        else:
+            environ = os.environ if self._env is None else self._env
+            ssl_ctx = security_primitives.resolve_ssl_context(env=environ)
+            env_allow_proxy = str(
+                environ.get(security_primitives.ALLOW_HTTP_PROXY_ENV, "") or ""
+            ).strip().lower() in ("1", "true", "yes", "on")
+            handlers: list[Any] = [_NoRedirectHandler()]
+            if security_primitives.is_loopback_or_private_url(url) and not env_allow_proxy:
+                handlers.append(urllib.request.ProxyHandler({}))
+            if ssl_ctx is not None:
+                handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+            opener = urllib.request.build_opener(*handlers)
+            open_fn = opener.open
         try:
             with open_fn(req, timeout=_S3_TIMEOUT_S) as resp:
                 status = int(getattr(resp, "status", 200))

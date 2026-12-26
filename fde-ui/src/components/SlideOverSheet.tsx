@@ -170,6 +170,7 @@ export function SlideOverSheet({
       {open && (
         <m.div
           key="sheet-backdrop"
+          id={testId}
           className="sheet-backdrop"
           role="dialog"
           aria-modal="true"

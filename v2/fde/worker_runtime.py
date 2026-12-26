@@ -277,20 +277,35 @@ class WorkerRuntime:
         """更新作业状态文件；可选在落盘终态前先写终态事件，消除状态/事件可见性竞态。"""
         repo = self._ha_repo()
         if repo is not None:
+            from .pg_repository import HaStorageError
+
             doc_key = self._job_key(engagement_id, run_id)
-            job = repo.get_document("worker_job", doc_key)
-            if job is None:
-                raise WorkerRuntimeError("not_found", f"异步作业不存在：{run_id}")
-            updater(job)
-            job["updated_at"] = _now_iso()
-            if pre_commit_event is not None:
-                ev_payload = pre_commit_event(job)
+            for _attempt in range(8):
+                job, ver = repo.get_document_with_version("worker_job", doc_key)
+                if job is None:
+                    raise WorkerRuntimeError("not_found", f"异步作业不存在：{run_id}")
+                updated = dict(job)
+                updater(updated)
+                # 防止并发进度更新覆盖掉另一 Pod 已写入的 cancel_requested=True
+                if job.get("cancel_requested"):
+                    updated["cancel_requested"] = True
+                updated["updated_at"] = _now_iso()
+                if pre_commit_event is not None:
+                    ev_payload = pre_commit_event(updated)
+                else:
+                    ev_payload = None
+                try:
+                    repo.put_document("worker_job", doc_key, engagement_id, updated, expected_version=ver)
+                except HaStorageError as exc:
+                    if exc.code == "version_conflict":
+                        continue
+                    raise
                 if ev_payload is not None:
                     self._append_event(engagement_id, run_id, ev_payload, notify=False)
-            repo.put_document("worker_job", doc_key, engagement_id, job)
-            with self._cond:
-                self._cond.notify_all()
-            return job
+                with self._cond:
+                    self._cond.notify_all()
+                return updated
+            raise WorkerRuntimeError("conflict", f"异步作业并发更新冲突：{run_id}")
         jpath = _job_file(self.data_dir, engagement_id, run_id)
         jpath.parent.mkdir(parents=True, exist_ok=True)
         with process_file_lock(store._fde_lock_path(jpath)):
@@ -322,8 +337,49 @@ class WorkerRuntime:
         return bool(job and job.get("cancel_requested"))
 
     def recover_orphaned_jobs(self, engagement_id: str = "") -> list[dict[str, Any]]:
-        """重启恢复：将磁盘上残留的 queued/running 孤儿作业确定性标记为 interrupted。"""
+        """重启恢复：将磁盘或 HA 仓储上残留的 queued/running 孤儿作业确定性标记为 interrupted。"""
         recovered: list[dict[str, Any]] = []
+        repo = self._ha_repo()
+        if repo is not None:
+            from .pg_repository import HaStorageError
+
+            target_eid = store.validate_safe_id(engagement_id, "engagement_id") if engagement_id else ""
+            rows = repo.list_documents("worker_job", engagement_id=target_eid)
+            for doc_key, _doc in rows:
+                job, ver = repo.get_document_with_version("worker_job", doc_key)
+                if not job:
+                    continue
+                eid = str(job.get("engagement_id") or "")
+                rid = str(job.get("run_id") or "")
+                status = str(job.get("status") or "")
+                if status not in ACTIVE_JOB_STATES or not eid or not rid:
+                    continue
+                with self._lock:
+                    fut = self._live_futures.get(doc_key)
+                    if fut is not None and not fut.done():
+                        continue
+                job["status"] = "interrupted"
+                job["finished_at"] = _now_iso()
+                job["updated_at"] = job["finished_at"]
+                job["error_code"] = "server_restarted"
+                job["error_message"] = "服务重启检测到未完成孤儿作业，已标记为 interrupted，可一键重试"
+                try:
+                    repo.put_document("worker_job", doc_key, eid, job, expected_version=ver)
+                except HaStorageError as exc:
+                    if exc.code == "version_conflict":
+                        continue
+                    raise
+                self._append_event(
+                    eid,
+                    rid,
+                    {
+                        "type": "job.interrupted",
+                        "status": "interrupted",
+                        "message": "服务重启检测到未完成孤儿作业，已按 R4 安全中止（未自动重试）",
+                    },
+                )
+                recovered.append(job)
+            return recovered
         eng_root = self.data_dir / "fde" / "engagements"
         if not eng_root.is_dir():
             return recovered
@@ -1087,13 +1143,12 @@ class WorkerRuntime:
         while True:
             if repo is not None:
                 job = repo.get_document("worker_job", self._job_key(eid, run_id))
-                events, last_seq = repo.read_run_events_after(eid, run_id, after_seq=cursor)
+                events, next_seq = repo.read_run_events_after(eid, run_id, after_seq=cursor)
             else:
                 job = self._read_job_locked(jpath)
-                events, last_seq = self._read_events_after(ev_path, cursor)
+                events, next_seq = self._read_events_after(ev_path, cursor)
             if job is None:
                 raise WorkerRuntimeError("not_found", f"异步作业不存在：{run_id}")
-            events, next_seq = self._read_events_after(ev_path, cursor)
             draining = is_draining()
             terminal = str(job.get("status") or "") in TERMINAL_JOB_STATES
             remaining = deadline - time.monotonic()

@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import threading
+import time
 import urllib.parse
 import uuid
 from typing import Any, AsyncIterator
@@ -188,8 +189,10 @@ def _resolve_asgi_fde_actor(
 def _build_portal_session_from_request(
     data_dir: Path,
     request: Request,
+    *,
+    require_csrf: bool = True,
 ) -> Any:
-    """校验 Portal 会话 Cookie 与 X-Portal-CSRF（用于流式 multipart 上传前置拦截）。"""
+    """校验 Portal 会话 Cookie（写接口强制校验 X-Portal-CSRF，只读 SSE 仅校验会话 Cookie）。"""
     raw_sess = request.cookies.get(portal_http_support.SESSION_COOKIE, "").strip()
     if not raw_sess:
         raise portal_http_support.HttpError(401, "unauthenticated", "请先通过邀请链接登录 Portal")
@@ -197,10 +200,77 @@ def _build_portal_session_from_request(
         session = portal_auth_mod.authenticate_session(data_dir, raw_sess)
     except portal_http_api.SessionError as exc:
         raise portal_http_support.HttpError(401, str(exc.code or "unauthenticated"), str(exc)) from None
-    provided_csrf = str(request.headers.get(portal_http_support.CSRF_HEADER) or "").strip()
-    if not provided_csrf or not portal_auth_mod.verify_csrf(session, provided_csrf):
-        raise portal_http_support.HttpError(403, "csrf_invalid", "缺少或无效的 X-Portal-CSRF 请求头")
+    if require_csrf:
+        provided_csrf = str(request.headers.get(portal_http_support.CSRF_HEADER) or "").strip()
+        if not provided_csrf or not portal_auth_mod.verify_csrf(session, provided_csrf):
+            raise portal_http_support.HttpError(403, "csrf_invalid", "缺少或无效的 X-Portal-CSRF 请求头")
     return session
+
+
+_MAX_PORTAL_SSE_CONNS = 64
+_PORTAL_FP_CACHE_TTL_S = 1.0
+_PORTAL_FP_CACHE_LOCK = threading.Lock()
+_PORTAL_FP_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+
+
+def _compute_portal_view_fingerprint(
+    data_dir: Path,
+    engagement_id: str,
+    *,
+    use_cache: bool = False,
+) -> dict[str, Any]:
+    """计算客户可见视图的稳定指纹（覆盖快照、双签、AC 审批、变更单含审票与复盘、上传扫描态与生命周期）。"""
+    cache_key = (str(Path(data_dir).resolve()), str(engagement_id))
+    now_mono = time.monotonic()
+    if use_cache:
+        with _PORTAL_FP_CACHE_LOCK:
+            cached = _PORTAL_FP_CACHE.get(cache_key)
+            if cached is not None and (now_mono - cached[0]) < _PORTAL_FP_CACHE_TTL_S:
+                return dict(cached[1])
+
+    view = portal_http_api.engagement_view(data_dir, engagement_id)
+    lc = view.get("lifecycle") or {}
+    summary = {
+        "engagement_id": engagement_id,
+        "snapshot_sha256": str(view.get("snapshot_sha256") or ""),
+        "go_live_state": str(((view.get("approvals") or {}).get("go_live") or {}).get("state") or ""),
+        "go_live_approved": list(((view.get("approvals") or {}).get("go_live") or {}).get("approved_by") or []),
+        "ac_states": {
+            str(k): str((v or {}).get("state") or "")
+            for k, v in sorted(((view.get("approvals") or {}).get("ac_statuses") or {}).items())
+        },
+        "cr_states": [
+            (
+                str((c or {}).get("cr_id") or ""),
+                str((c or {}).get("status") or ""),
+                len((c or {}).get("approvals") or []),
+                bool((c or {}).get("post_review")),
+                str((c or {}).get("updated_at") or ""),
+            )
+            for c in (view.get("change_requests") or [])
+        ],
+        "upload_states": [
+            (str((u or {}).get("upload_id") or ""), str((u or {}).get("status") or ""))
+            for u in (view.get("uploads") or [])
+        ],
+        "lifecycle": {
+            "customer_index": lc.get("customer_index"),
+            "customer_stage": str((lc.get("customer_step") or {}).get("id") or ""),
+        },
+        "evidence_count": len(view.get("evidence") or []),
+    }
+    raw = json.dumps(summary, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    result = {
+        "fingerprint": digest,
+        "snapshot_sha256": summary["snapshot_sha256"],
+        "go_live_state": summary["go_live_state"],
+    }
+    with _PORTAL_FP_CACHE_LOCK:
+        if len(_PORTAL_FP_CACHE) > 256:
+            _PORTAL_FP_CACHE.clear()
+        _PORTAL_FP_CACHE[cache_key] = (now_mono, dict(result))
+    return result
 
 
 def create_asgi_app(
@@ -221,18 +291,117 @@ def create_asgi_app(
 
     fastapi_app = FastAPI(
         title="Bandi FDE Core API",
-        version="3.1.0",
+        version="3.2.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None if portal_only else "/api/fde/openapi.json",
         lifespan=_lifespan,
     )
-    mcp_sessions = mcp_http_mod.McpSessionRegistry()
+    mcp_sessions = mcp_http_mod.McpSessionRegistry(data_dir=Path(app.data_dir))
+    portal_sse_lock = threading.Lock()
+    portal_sse_active = [0]
     fastapi_app.state.fde_app = app
     fastapi_app.state.runtime_state = runtime_state
     fastapi_app.state.portal_only = bool(portal_only)
     fastapi_app.state.mcp_sessions = mcp_sessions
     fastapi_app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1024)
+
+    @fastapi_app.get(
+        "/api/portal/stream",
+        tags=["portal"],
+        summary="客户门户实时 SSE 状态流（仅推送客户可见快照指纹变更，兼容 File 与 Active-Active PG）",
+    )
+    async def portal_live_stream(request: Request) -> Response:
+        data_dir = Path(app.data_dir)
+        try:
+            session = await anyio.to_thread.run_sync(
+                lambda: _build_portal_session_from_request(data_dir, request, require_csrf=False)
+            )
+        except portal_http_support.HttpError as exc:
+            return JSONResponse(
+                status_code=exc.status,
+                content={"error": {"code": exc.code, "message": str(exc)}},
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
+        with portal_sse_lock:
+            if portal_sse_active[0] >= _MAX_PORTAL_SSE_CONNS:
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": {"code": "too_many_streams", "message": "当前实时连接数已达上限，请稍后重试"}},
+                    headers={"Cache-Control": "no-store", "Retry-After": "5"},
+                )
+            portal_sse_active[0] += 1
+
+        eid = str(session.engagement_id)
+        raw_sess = request.cookies.get(portal_http_support.SESSION_COOKIE, "").strip()
+        once_only = str(request.query_params.get("once") or "").strip().lower() in ("1", "true", "yes")
+        last_fp = str(request.headers.get("last-event-id") or request.query_params.get("since") or "").strip()
+
+        async def _portal_events() -> AsyncIterator[bytes]:
+            nonlocal last_fp
+            ticks = 0
+            try:
+                try:
+                    initial = await anyio.to_thread.run_sync(
+                        lambda: _compute_portal_view_fingerprint(data_dir, eid, use_cache=False)
+                    )
+                except (portal_http_support.HttpError, portal_http_api.PortalError, ValueError, OSError, RuntimeError):
+                    yield b'event: error\ndata: {"code":"view_unavailable"}\n\n'
+                    return
+                cur_fp = str(initial["fingerprint"])
+                ready_evt = "update" if (last_fp and last_fp != cur_fp) else "ready"
+                last_fp = cur_fp
+                yield (
+                    f"id: {cur_fp}\nevent: {ready_evt}\ndata: "
+                    f"{json.dumps(initial, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                ).encode("utf-8")
+                if once_only:
+                    return
+                while True:
+                    await asyncio.sleep(1.5)
+                    if runtime_state.draining or await request.is_disconnected():
+                        break
+                    ticks += 1
+                    if ticks % 10 == 0:
+                        # 定期复核 Portal 会话是否被撤销或过期（touch=False 严禁被动 SSE 无限续命空闲超时）
+                        try:
+                            await anyio.to_thread.run_sync(
+                                lambda: portal_auth_mod.authenticate_session(data_dir, raw_sess, touch=False)
+                            )
+                        except portal_http_api.SessionError:
+                            yield b'event: session_expired\ndata: {"code":"session_expired"}\n\n'
+                            break
+                        except (OSError, RuntimeError):
+                            yield b'event: error\ndata: {"code":"storage_unavailable"}\n\n'
+                            break
+                        yield b": heartbeat\n\n"
+                    try:
+                        snap = await anyio.to_thread.run_sync(
+                            lambda: _compute_portal_view_fingerprint(data_dir, eid, use_cache=True)
+                        )
+                    except (portal_http_support.HttpError, portal_http_api.PortalError, ValueError, OSError, RuntimeError):
+                        # 瞬时存储或快照重建竞争，下一周期继续检测
+                        continue
+                    next_fp = str(snap["fingerprint"])
+                    if next_fp != last_fp:
+                        last_fp = next_fp
+                        yield (
+                            f"id: {next_fp}\nevent: update\ndata: "
+                            f"{json.dumps(snap, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                        ).encode("utf-8")
+            finally:
+                with portal_sse_lock:
+                    portal_sse_active[0] = max(0, portal_sse_active[0] - 1)
+
+        return StreamingResponse(
+            _portal_events(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "X-Accel-Buffering": "no",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @fastapi_app.post(
         "/api/portal/uploads/stream",
@@ -364,13 +533,36 @@ def create_asgi_app(
                     content={"error": {"code": "unauthorized", "message": "MCP 请求缺少有效认证令牌或会话"}},
                     headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
                 )
-            body_bytes = await request.body()
-            if len(body_bytes) > 1024 * 1024:
-                return JSONResponse(
-                    status_code=413,
-                    content={"error": {"code": "payload_too_large", "message": "MCP 请求体超过 1 MiB 上限"}},
-                    headers={"Cache-Control": "no-store"},
-                )
+            max_mcp_bytes = 1024 * 1024
+            raw_cl = str(request.headers.get("content-length") or "").strip()
+            if raw_cl:
+                try:
+                    if int(raw_cl) > max_mcp_bytes:
+                        return JSONResponse(
+                            status_code=413,
+                            content={"error": {"code": "payload_too_large", "message": "MCP 请求体超过 1 MiB 上限"}},
+                            headers={"Cache-Control": "no-store"},
+                        )
+                except ValueError:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"error": {"code": "invalid_content_length", "message": "Content-Length 非法"}},
+                        headers={"Cache-Control": "no-store"},
+                    )
+            chunks: list[bytes] = []
+            total_read = 0
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total_read += len(chunk)
+                if total_read > max_mcp_bytes:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"error": {"code": "payload_too_large", "message": "MCP 请求体超过 1 MiB 上限"}},
+                        headers={"Cache-Control": "no-store"},
+                    )
+                chunks.append(chunk)
+            body_bytes = b"".join(chunks)
             try:
                 payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else None
             except ValueError:

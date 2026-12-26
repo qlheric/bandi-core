@@ -108,8 +108,14 @@ def otp_dir(data_dir: Path, engagement_id: str) -> Path:
 
 
 def _find_challenge(data_dir: Path, challenge_id: str) -> tuple[Path, dict[str, Any]] | None:
-    """按 challenge_id 跨 engagement 查找（id 白名单校验防路径穿越）。"""
+    """按 challenge_id 跨 engagement 查找（id 白名单校验防路径穿越；支持 HA 仓储与文件模式）。"""
     if not store.is_safe_id(challenge_id):
+        return None
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        doc = repo.get_document("portal_otp", challenge_id)
+        if isinstance(doc, dict):
+            return Path(f"pg://portal_otp/{challenge_id}"), doc
         return None
     root = Path(data_dir) / "fde" / "engagements"
     for path in sorted(root.glob(f"*/portal/otp/{challenge_id}.json")):
@@ -121,8 +127,15 @@ def _find_challenge(data_dir: Path, challenge_id: str) -> tuple[Path, dict[str, 
 
 def _email_challenges(data_dir: Path, engagement_id: str, email: str) -> list[tuple[Path, dict[str, Any]]]:
     """该 engagement 下属于该（已规范化）邮箱的全部 challenge 记录（含已消费 / 作废 / 过期）。"""
-    folder = otp_dir(data_dir, engagement_id)
     rows: list[tuple[Path, dict[str, Any]]] = []
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        for cid, data in repo.list_documents("portal_otp", engagement_id=engagement_id, skip_corrupt=True):
+            if str(data.get("email") or "") != email:
+                continue
+            rows.append((Path(f"pg://portal_otp/{cid}"), data))
+        return rows
+    folder = otp_dir(data_dir, engagement_id)
     if not folder.is_dir():
         return rows
     for path in sorted(folder.glob("*.json")):
@@ -131,6 +144,16 @@ def _email_challenges(data_dir: Path, engagement_id: str, email: str) -> list[tu
             continue
         rows.append((path, data))
     return rows
+
+
+def _save_challenge(data_dir: Path, path: Path, rec: dict[str, Any], *, expected_version: int | None = None) -> None:
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        cid = str(rec.get("challenge_id") or "")
+        eid = str(rec.get("engagement_id") or "")
+        repo.put_document("portal_otp", cid, eid, rec, expected_version=expected_version)
+        return
+    store._write_json(path, rec)
 
 
 def _check_rate(rows: list[tuple[Path, dict[str, Any]]], ts: datetime) -> None:
@@ -201,9 +224,9 @@ def request_otp(
             if old.get("consumed_at") or old.get("superseded_at"):
                 continue
             old["superseded_at"] = _iso(ts)
-            store._write_json(path, old)
+            _save_challenge(data_dir, path, old)
             superseded += 1
-        store._write_json(otp_dir(data_dir, engagement_id) / f"{challenge_id}.json", record)
+        _save_challenge(data_dir, otp_dir(data_dir, engagement_id) / f"{challenge_id}.json", record)
         append_audit(
             data_dir, action="otp_issued", engagement_id=engagement_id,
             actor_email=clean_email, actor_role="client_approver",
@@ -236,10 +259,21 @@ def verify_otp(
     ts = _now(now)
     sha, clean_step = _check_binding(snapshot_sha256, step)
     with store.portal_process_lock(data_dir):
-        found = _find_challenge(data_dir, str(challenge_id or ""))
-        if found is None:
-            raise OtpError("not_found", "验证码不存在")
-        path, rec = found
+        ha_repo = store._ha_repo(data_dir)
+        expected_ver: int | None = None
+        if ha_repo is not None:
+            cid_clean = str(challenge_id or "")
+            if not store.is_safe_id(cid_clean):
+                raise OtpError("not_found", "验证码不存在")
+            rec_loaded, ver = ha_repo.get_document_with_version("portal_otp", cid_clean)
+            if not isinstance(rec_loaded, dict):
+                raise OtpError("not_found", "验证码不存在")
+            path, rec, expected_ver = Path(f"pg://portal_otp/{cid_clean}"), rec_loaded, ver
+        else:
+            found = _find_challenge(data_dir, str(challenge_id or ""))
+            if found is None:
+                raise OtpError("not_found", "验证码不存在")
+            path, rec = found
         eid = str(rec.get("engagement_id") or "")
         if engagement_id is not None and eid != engagement_id:
             raise OtpError("mismatch", "验证码不属于该项目")
@@ -273,14 +307,19 @@ def verify_otp(
             rec["failed_attempts"] = int(rec.get("failed_attempts") or 0) + 1
             if rec["failed_attempts"] >= OTP_MAX_FAILURES:
                 rec["locked_at"] = _iso(ts)
-            store._write_json(path, rec)
+            _save_challenge(data_dir, path, rec)
             append_audit(data_dir, action="otp_failed", result="failed",
                          detail={"failed_attempts": rec["failed_attempts"],
                                  "locked": bool(rec["locked_at"])}, **common)
             raise OtpError("invalid_code", "验证码错误")
 
-        rec["consumed_at"] = _iso(ts)   # 一次性消费
-        store._write_json(path, rec)
+        rec["consumed_at"] = _iso(ts)   # 一次性消费（HA 模式带 CAS 防并发重放）
+        try:
+            _save_challenge(data_dir, path, rec, expected_version=expected_ver)
+        except Exception as exc:
+            if getattr(exc, "code", "") == "version_conflict":
+                raise OtpError("used", "验证码已被并发消费，拒绝重复使用") from None
+            raise
         append_audit(data_dir, action="otp_verified", **common)
     return dict(rec)
 
@@ -308,13 +347,20 @@ def invalidate_otp_challenge(
     except (ValueError, TypeError):
         return False
     with store.portal_process_lock(data_dir):
-        path = folder / f"{challenge_id}.json"
-        rec = store._read_json(path)
-        if rec is None:
-            return False
+        ha_repo = store._ha_repo(data_dir)
+        if ha_repo is not None:
+            rec = ha_repo.get_document("portal_otp", str(challenge_id))
+            if not isinstance(rec, dict) or str(rec.get("engagement_id") or "") != engagement_id:
+                return False
+            path = Path(f"pg://portal_otp/{challenge_id}")
+        else:
+            path = folder / f"{challenge_id}.json"
+            rec = store._read_json(path)
+            if rec is None:
+                return False
         if not rec.get("superseded_at"):
             rec["superseded_at"] = _iso(ts)
-            store._write_json(path, rec)
+            _save_challenge(data_dir, path, rec)
         append_audit(
             data_dir, action="otp_delivery_failed", engagement_id=engagement_id,
             actor_email=str(rec.get("email") or ""), actor_role="client_approver",

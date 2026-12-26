@@ -2733,6 +2733,78 @@
         "test_pg_repository_distributed_job_queue_and_dsn_sanitization",
         "test_v30_ha_status_wasm_tool_route_portal_isolation_and_legacy_audit"
       ]
+    },
+    {
+      "id": "R-FDE-V31-HA-WIRING-MCP-BLOB-OTEL",
+      "text": "v3.1.0 6 大核心热状态全量接入 PostgreSQL Active-Active 无脑裂多活与跨 Pod SSE 追流、极薄 BlobStore（Local/零依赖 AWS SigV4 S3）、容器内置 Rust bandi-edge + 一键 HA Compose、四重安全闸门标准只读 MCP Streamable HTTP (`POST /mcp`) 与 OpenTelemetry GenAI (`NO_CONTENT`) 低基数 `/metrics`",
+      "refs": [
+        {
+          "file": "v2/fde/pg_repository.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/blob_store.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/mcp_streamable_http.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/otel_genai_metrics.py",
+          "line": 1
+        },
+        {
+          "file": "deploy/docker-compose.ha.yml",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_dual_backend_parity_six_hot_state_domains",
+        "test_cross_pod_zero_split_brain_and_cross_pod_sse_stream",
+        "test_blob_store_local_and_s3_sigv4_with_negative_controls",
+        "test_mcp_streamable_http_protocol_and_four_security_gates",
+        "test_otel_genai_metrics_exposed_on_prometheus_endpoint_and_no_pii_leak",
+        "test_v31_dockerfile_ha_compose_and_supply_chain_baseline"
+      ]
+    },
+    {
+      "id": "R-FDE-V32-GUIDED-UX-COPILOT-PORTAL-SSE",
+      "text": "v3.2.0 引导/专家双视图减噪体验、离线零幻觉确定性 FDE 副驾（铁守 R3 绝不直写状态 + PII 脱敏 + OTel GenAI 观测）、Client Portal 实时 SSE 状态流（`GET /api/portal/stream`，支持会话撤销检测与审计师离线验签指引）以及 `pytest -m legacy` 并行分片与 AST 精确迁移台账",
+      "refs": [
+        {
+          "file": "v2/fde/copilot_engine.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/asgi_app.py",
+          "line": 205
+        },
+        {
+          "file": "fde-ui/src/components/FdeCopilotDrawer.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-portal/src/usePortalStream.ts",
+          "line": 1
+        },
+        {
+          "file": "pyproject.toml",
+          "line": 35
+        },
+        {
+          "file": "scripts/audit_legacy_retirement.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_copilot_engine_intents_citations_r3_write_guard_and_pii_scrub",
+        "test_copilot_http_route_auth_scope_portal_isolation_and_validation",
+        "test_portal_live_sse_stream_auth_ready_and_cr_update_on_both_backends",
+        "test_legacy_pytest_partition_and_ast_migration_ledger",
+        "test_v32_frontend_guided_ux_copilot_sse_and_portal_line_budget",
+        "test_cross_review_ha_cross_pod_parity_and_security_closures"
+      ]
     }
   ]
 }

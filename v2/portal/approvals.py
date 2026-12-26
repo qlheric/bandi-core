@@ -88,6 +88,13 @@ def _new_approval_id(ts: datetime) -> str:
 
 
 def _save(data_dir: Path, rec: ApprovalRecord) -> None:
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        doc_key = f"{rec.engagement_id}:{rec.approval_id}"
+        if repo.get_document("portal_approval", doc_key) is not None:
+            raise ApprovalError("invalid", f"审批记录已存在：{rec.approval_id}")
+        repo.put_document("portal_approval", doc_key, rec.engagement_id, rec.as_dict())
+        return
     path = approvals_dir(data_dir, rec.engagement_id) / f"{rec.approval_id}.json"
     if path.exists():  # append-only：绝不覆盖
         raise ApprovalError("invalid", f"审批记录已存在：{rec.approval_id}")
@@ -96,6 +103,13 @@ def _save(data_dir: Path, rec: ApprovalRecord) -> None:
 
 def _rollback_new_record(data_dir: Path, rec: ApprovalRecord) -> None:
     """TASK-118：事件同步失败时只删除本次新建的这一条 ApprovalRecord（不碰旧记录）。"""
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        try:
+            repo.delete_document("portal_approval", f"{rec.engagement_id}:{rec.approval_id}")
+        except Exception:  # noqa: BLE001
+            pass  # 回滚失败不掩盖原始 event_log_error
+        return
     path = approvals_dir(data_dir, rec.engagement_id) / f"{rec.approval_id}.json"
     try:
         if path.is_file():
@@ -122,10 +136,26 @@ def list_approvals(
     subject_id: str | None = None,
 ) -> list[ApprovalRecord]:
     """读出该 engagement 的全部审批记录（按 created_at, approval_id 排序），可按 kind/subject 过滤。"""
-    folder = approvals_dir(data_dir, engagement_id)
     rows: list[ApprovalRecord] = []
+    names = {f for f in ApprovalRecord.__dataclass_fields__}
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        for _key, data in repo.list_documents("portal_approval", engagement_id=engagement_id):
+            if not isinstance(data, dict):
+                continue
+            try:
+                rec = ApprovalRecord(**{k: v for k, v in data.items() if k in names})
+            except TypeError:
+                continue
+            if kind is not None and rec.kind != kind:
+                continue
+            if subject_id is not None and rec.subject_id != subject_id:
+                continue
+            rows.append(rec)
+        rows.sort(key=lambda r: (r.created_at, r.approval_id))
+        return rows
+    folder = approvals_dir(data_dir, engagement_id)
     if folder.is_dir():
-        names = {f for f in ApprovalRecord.__dataclass_fields__}
         for path in folder.glob("*.json"):
             data = store._read_json(path)
             if data is None:
