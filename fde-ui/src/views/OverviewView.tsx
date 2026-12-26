@@ -1,9 +1,16 @@
-import { lazy, Suspense, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import type React from 'react'
-import { activateEngagement, exportHandoverBundle, getHandoverReportHtml, saveSolutionManifest } from '../api'
+import {
+  activateEngagement,
+  downloadHandoverBundleZip,
+  exportHandoverBundle,
+  getHandoverReportHtml,
+  saveSolutionManifest,
+} from '../api'
 import { PluginMountPanel } from '../components/PluginMountPanel'
 import { PocShadowPanels } from '../components/PocShadowPanels'
 import { SlideOverSheet } from '../components/SlideOverSheet'
+import { CopyShaChip, CoverageRingCard } from '../components/TelemetryCharts'
 import { V04DeliveryPanels } from '../components/V04DeliveryPanels'
 import { WorkspaceModule } from '../components/WorkspaceModule'
 
@@ -101,9 +108,37 @@ export function OverviewView({
   const [bundleBusy, setBundleBusy] = useState(false)
   const [bundleErr, setBundleErr] = useState('')
   const [bundleMsg, setBundleMsg] = useState('')
+  const [bundleSha, setBundleSha] = useState('')
+  const [zipBusy, setZipBusy] = useState(false)
   const [reportBusy, setReportBusy] = useState(false)
   const [reportErr, setReportErr] = useState('')
   const [reportMsg, setReportMsg] = useState('')
+
+  // v2.4.0：detail 经 reload() 刷新后同步表单初值，避免用户看到陈旧表单缓存
+  useEffect(() => {
+    setNdaRef(intake?.nda_ref ?? '')
+    setSowRef(intake?.sow_ref ?? '')
+    setClientDri(intake?.client_dri ?? '')
+    setCompliancePath(intake?.compliance_path ?? '')
+  }, [intake?.nda_ref, intake?.sow_ref, intake?.client_dri, intake?.compliance_path])
+
+  useEffect(() => {
+    if (!manifest) return
+    setMVersion(manifest.version ?? '0.1.0')
+    setMCoreVersion(manifest.core_version ?? '0.2.0')
+    setMTier(manifest.customization_tier ?? 'L0')
+    setMKind(manifest.deliverable_kind ?? 'agent_app')
+    setMRollback(manifest.rollback_ref ?? '')
+    setMRunbook(manifest.runbook_ref ?? '')
+    setMExtensions(
+      (manifest.extensions ?? []).map((ext) => ({
+        name: ext.name ?? '',
+        version: ext.version ?? '0.1.0',
+        repo_ref: ext.repo_ref ?? '',
+        test_ref: ext.test_ref ?? '',
+      })),
+    )
+  }, [manifest?.version, manifest?.core_version, manifest?.customization_tier, manifest?.deliverable_kind, manifest?.rollback_ref, manifest?.runbook_ref])
 
   // 动态暗舱聚焦 vs 一键展开全部模块
   const [expandAll, setExpandAll] = useState(false)
@@ -173,12 +208,27 @@ export function OverviewView({
     exportHandoverBundle(detail.engagement.engagement_id, false)
       .then((res) => {
         const b = res.bundle
-        const text = `离线交接包已导出：${b.filename}（${b.file_count} 文件，指纹 ${b.bundle_sha256.slice(0, 12)}…，支持离线验真）`
+        setBundleSha(b.bundle_sha256 || '')
+        const text = `离线交接包已导出：${b.filename}（${b.file_count} 文件，支持离线验真）`
         setBundleMsg(text)
         onNotify?.('ok', text)
       })
       .catch((cause: unknown) => setBundleErr(errorText(cause)))
       .finally(() => setBundleBusy(false))
+  }
+
+  const onDownloadBundleZip = () => {
+    if (zipBusy) return
+    setZipBusy(true)
+    setBundleErr('')
+    downloadHandoverBundleZip(detail.engagement.engagement_id, false)
+      .then((res) => {
+        const text = `已下载脱敏交付归档包 ${res.filename}（${Math.max(1, Math.round(res.bytes / 1024))} KB）`
+        setBundleMsg(text)
+        onNotify?.('ok', text)
+      })
+      .catch((cause: unknown) => setBundleErr(errorText(cause)))
+      .finally(() => setZipBusy(false))
   }
 
   const onActivate = (event: React.FormEvent) => {
@@ -366,6 +416,15 @@ export function OverviewView({
                 : `还有 ${openAcs.length} 条验收标准缺证据`
           }
         >
+          <div className="svg-telemetry">
+            <CoverageRingCard
+              pct={coverage}
+              covered={detail.acceptance.length - openAcs.length}
+              total={detail.acceptance.length}
+              releaseReady={Boolean(deliveryGates?.release_ready)}
+              blockersCount={deliveryGates?.release_blockers?.length ?? 0}
+            />
+          </div>
           <div className="ac-list">
             {detail.acceptance.map((ac) => (
               <div className={`ac ${ac.covered ? 'is-covered' : ''}`} key={ac.ac_id}>
@@ -456,13 +515,28 @@ export function OverviewView({
           badgeTone={handoverPhase === 'ready' ? 'ok' : handoverPhase === 'none' ? 'neutral' : 'danger'}
           summary={`交接恢复演练：${GATE_PHASE_TEXT[handoverPhase]} · 客户签字：${goLiveLabel(detail.readiness.go_live_state)}`}
           action={
-            <button className="admin-btn" type="button" onClick={onExportBundle} disabled={bundleBusy}>
-              {bundleBusy ? '导出中…' : '导出交接包'}
-            </button>
+            <div className="admin-row__actions">
+              <button className="admin-btn" type="button" onClick={onExportBundle} disabled={bundleBusy}>
+                {bundleBusy ? '导出中…' : '落盘交接包'}
+              </button>
+              <button
+                className="admin-btn admin-btn--primary"
+                type="button"
+                onClick={onDownloadBundleZip}
+                disabled={zipBusy}
+                data-testid="download-handover-zip-btn"
+              >
+                {zipBusy ? '打包下载中…' : '下载 ZIP 归档'}
+              </button>
+            </div>
           }
         >
           {bundleErr && <p className="admin-error">导出失败：{bundleErr}</p>}
-          {bundleMsg && <p className="admin-ok">{bundleMsg}</p>}
+          {bundleMsg && (
+            <p className="admin-ok">
+              {bundleMsg} {bundleSha && <CopyShaChip label="ZIP SHA" sha={bundleSha} />}
+            </p>
+          )}
           <ul className="checklist">
             <li className={detail.packet ? 'is-ok' : ''}>上线交付包（GoLivePacket）</li>
             <li>
@@ -606,7 +680,7 @@ export function OverviewView({
                 : '未挂载外部能力包（兼容 v2.1.0 零漂移模式）'
           }
         >
-          <PluginMountPanel detail={detail} />
+          <PluginMountPanel detail={detail} embedded />
         </WorkspaceModule>
       </div>
 

@@ -46,11 +46,44 @@ STATIC_TYPES: dict[str, str] = {
 class HttpError(Exception):
     """HTTP 层错误：直接映射成 `{"error":{"code","message"}}` + 状态码。"""
 
-    def __init__(self, status: int, code: str, message: str = "", *, close: bool = False) -> None:
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str = "",
+        *,
+        close: bool = False,
+        headers: list[tuple[str, str]] | None = None,
+    ) -> None:
         self.status = int(status)
         self.code = str(code)
         self.close = bool(close)
+        self.headers = list(headers or [])
         super().__init__(message or code)
+
+
+def enforce_portal_redeem_rate_limit(handler: Any, data_dir: Path) -> None:
+    """检查并拦截 Portal 邀请兑换暴力尝试（429 rate_limited + Retry-After）。"""
+    from v2.fde import rate_limit as _rl
+
+    allowed, retry_after = _rl.get_auth_limiter().check("portal_redeem", client_ip(handler), data_dir=data_dir)
+    if not allowed:
+        raise HttpError(
+            429,
+            "rate_limited",
+            f"邀请验证失败次数过多，请 {retry_after} 秒后再试",
+            close=True,
+            headers=[("Retry-After", str(retry_after))],
+        )
+
+
+def record_portal_redeem_result(handler: Any, data_dir: Path, *, ok: bool) -> None:
+    from v2.fde import rate_limit as _rl
+
+    if ok:
+        _rl.get_auth_limiter().reset_success("portal_redeem", client_ip(handler), data_dir=data_dir)
+    else:
+        _rl.get_auth_limiter().record_failure("portal_redeem", client_ip(handler), data_dir=data_dir)
 
 
 def env_flag(name: str) -> bool:

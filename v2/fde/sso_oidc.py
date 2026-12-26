@@ -36,7 +36,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from . import secret_provider
+from . import secret_provider, security_primitives
 from .team_auth import INTERNAL_ROLES, ActorContext
 
 SSO_MODE_ENV = "BANDI_SSO_MODE"
@@ -307,6 +307,213 @@ def mint_rs256_jwt(claims: Mapping[str, Any], *, n: int, d: int, kid: str = "") 
     return f"{h_b64}.{p_b64}.{_b64url_encode(sig_bytes)}"
 
 
+def parse_ec_jwks(jwks_doc: Any) -> list[dict[str, Any]]:
+    """解析 JWKS 文档中的合法 P-256 EC ES256 验签公钥（v2.4.0，使用 cryptography 验签）。"""
+    if not isinstance(jwks_doc, Mapping):
+        return []
+    raw_keys = jwks_doc.get("keys")
+    if not isinstance(raw_keys, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_keys:
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("kty") or "").upper() != "EC":
+            continue
+        if str(item.get("crv") or "").strip() != "P-256":
+            continue
+        use = str(item.get("use") or "").strip().lower()
+        if use and use != "sig":
+            continue
+        alg = str(item.get("alg") or "").strip()
+        if alg and alg != "ES256":
+            continue
+        x_int = _b64url_to_int(str(item.get("x") or ""))
+        y_int = _b64url_to_int(str(item.get("y") or ""))
+        if x_int is None or y_int is None:
+            continue
+        out.append(
+            {
+                "kty": "EC",
+                "alg": "ES256",
+                "crv": "P-256",
+                "kid": str(item.get("kid") or "").strip(),
+                "x": x_int,
+                "y": y_int,
+            }
+        )
+    return out
+
+
+def parse_jwks(jwks_doc: Any) -> list[dict[str, Any]]:
+    """解析 JWKS 文档中全部受信任的非对称验签公钥（RSA RS256 + EC P-256 ES256）。"""
+    rsa_keys = [{"kty": "RSA", "alg": "RS256", **k} for k in parse_rsa_jwks(jwks_doc)]
+    ec_keys = parse_ec_jwks(jwks_doc)
+    return rsa_keys + ec_keys
+
+
+def _ec_verify_es256(signing_input: bytes, signature: bytes, key: Mapping[str, Any]) -> bool:
+    """使用 cryptography 校验 RFC 7518 §3.4 ES256 签名（64 字节原始 r||s → DER）。"""
+    if len(signature) != 64:
+        return False
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+
+        r = int.from_bytes(signature[:32], "big")
+        s = int.from_bytes(signature[32:], "big")
+        if r <= 0 or s <= 0:
+            return False
+        pub_numbers = ec.EllipticCurvePublicNumbers(int(key["x"]), int(key["y"]), ec.SECP256R1())
+        pub_key = pub_numbers.public_key()
+        der_sig = encode_dss_signature(r, s)
+        pub_key.verify(der_sig, signing_input, ec.ECDSA(hashes.SHA256()))
+        return True
+    except (InvalidSignature, ValueError, TypeError, ImportError):
+        return False
+
+
+def verify_es256_jwt(
+    token: str,
+    *,
+    jwks_keys: Sequence[Mapping[str, Any]],
+    expected_issuer: str = "",
+    expected_audience: str = "",
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """严格校验 ES256 (P-256) JWT（抗 alg=none / HS256 混淆、按 kid 匹配 EC 公钥）。"""
+    ec_keys = [k for k in jwks_keys if str(k.get("kty") or "").upper() == "EC"]
+    if not ec_keys:
+        return None
+    parsed = _split_jwt(token)
+    if parsed is None:
+        return None
+    h_b64, p_b64, header, claims, s_raw = parsed
+    if header.get("alg") != "ES256":
+        return None
+    token_kid = str(header.get("kid") or "").strip()
+    if token_kid:
+        candidates = [k for k in ec_keys if str(k.get("kid") or "") == token_kid]
+    else:
+        candidates = [k for k in ec_keys if not str(k.get("kid") or "")]
+        if not candidates and len(ec_keys) == 1:
+            candidates = list(ec_keys)
+    if not candidates:
+        return None
+    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
+    if not any(_ec_verify_es256(signing_input, s_raw, k) for k in candidates):
+        return None
+    if not _validate_jwt_claims(
+        claims,
+        expected_issuer=expected_issuer,
+        expected_audience=expected_audience,
+        now_ts=now_ts,
+    ):
+        return None
+    return claims
+
+
+def verify_jwks_jwt(
+    token: str,
+    *,
+    jwks_keys: Sequence[Mapping[str, Any]],
+    allowed_algs: frozenset[str] = frozenset({"RS256", "ES256"}),
+    expected_issuer: str = "",
+    expected_audience: str = "",
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """按白名单算法安全分派 RS256 / ES256 校验（严拒 alg=none / HS256 等算法混淆）。"""
+    parsed = _split_jwt(token)
+    if parsed is None:
+        return None
+    alg = str(parsed[2].get("alg") or "")
+    if alg not in allowed_algs:
+        return None
+    if alg == "RS256":
+        rsa_keys = [k for k in jwks_keys if str(k.get("kty") or "RSA").upper() == "RSA" and "n" in k and "e" in k]
+        return verify_rs256_jwt(
+            token,
+            jwks_keys=rsa_keys,
+            expected_issuer=expected_issuer,
+            expected_audience=expected_audience,
+            now_ts=now_ts,
+        )
+    if alg == "ES256":
+        return verify_es256_jwt(
+            token,
+            jwks_keys=jwks_keys,
+            expected_issuer=expected_issuer,
+            expected_audience=expected_audience,
+            now_ts=now_ts,
+        )
+    return None
+
+
+def load_all_jwks_from_file(file_path: str | Path) -> list[dict[str, Any]]:
+    """从静态 JWKS 文件加载 RSA + EC (ES256) 公钥。"""
+    raw_str = str(file_path or "").strip()
+    if not raw_str:
+        return []
+    path = Path(raw_str)
+    if not path.is_absolute() or not path.is_file():
+        return []
+    try:
+        size = path.stat().st_size
+        if size <= 0 or size > MAX_JWKS_BYTES:
+            return []
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return []
+    return parse_jwks(doc)
+
+
+def load_all_jwks_from_url(
+    raw_url: str,
+    *,
+    ttl_s: float = DEFAULT_JWKS_TTL_S,
+    force_refresh: bool = False,
+    timeout_s: float = 5.0,
+    opener: Callable[..., Any] | None = None,
+) -> list[dict[str, Any]]:
+    """从受控 JWKS URL 加载 RSA + EC (ES256) 公钥（复用独立缓存键与企业 CA）。"""
+    url = validate_jwks_url(raw_url)
+    if not url:
+        return []
+    cache_key = "all::" + url
+    now_mono = time.monotonic()
+    with _JWKS_CACHE_LOCK:
+        cached = _JWKS_URL_CACHE.get(cache_key)
+        if cached is not None:
+            age = now_mono - cached[0]
+            if not force_refresh and age < ttl_s:
+                return list(cached[1])
+            if force_refresh and age < MIN_JWKS_REFRESH_INTERVAL_S:
+                return list(cached[1])
+    req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
+    try:
+        open_fn = opener or security_primitives.build_enterprise_opener(target_url=url)
+    except security_primitives.EnterpriseSecurityError:
+        return []
+    try:
+        with open_fn(req, timeout=timeout_s) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            if status != 200:
+                return []
+            raw = resp.read(MAX_JWKS_BYTES + 1)
+            if len(raw) > MAX_JWKS_BYTES:
+                return []
+            doc = json.loads(raw.decode("utf-8"))
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, UnicodeDecodeError, ValueError):
+        return []
+    keys = parse_jwks(doc)
+    if keys:
+        with _JWKS_CACHE_LOCK:
+            _JWKS_URL_CACHE[cache_key] = (time.monotonic(), list(keys))
+    return keys
+
+
 def parse_rsa_jwks(jwks_doc: Any) -> list[dict[str, Any]]:
     """解析 JWKS 文档并仅保留合法的 >=2048 位 RSA RS256 验签公钥。"""
     if not isinstance(jwks_doc, Mapping):
@@ -421,7 +628,10 @@ def load_jwks_from_url(
                 return list(cached[1])
 
     req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
-    open_fn = opener or urllib.request.urlopen
+    try:
+        open_fn = opener or security_primitives.build_enterprise_opener(target_url=url)
+    except security_primitives.EnterpriseSecurityError:
+        return []
     try:
         with open_fn(req, timeout=timeout_s) as resp:
             status = int(getattr(resp, "status", 200) or 200)
@@ -588,7 +798,7 @@ def resolve_sso_actor(
     if not role_map:
         return None
 
-    if mode == "oidc_rs256":
+    if mode in ("oidc_rs256", "oidc_es256", "oidc_jwks"):
         authz = _header_get(headers, "Authorization")
         if not authz.lower().startswith("bearer "):
             return None
@@ -598,36 +808,51 @@ def resolve_sso_actor(
         if not issuer or not audience:
             return None
 
+        allowed_algs = (
+            frozenset({"RS256"})
+            if mode == "oidc_rs256"
+            else (frozenset({"ES256"}) if mode == "oidc_es256" else frozenset({"RS256", "ES256"}))
+        )
         jwks_file = str(environ.get(SSO_JWKS_FILE_ENV, "") or "").strip()
         jwks_url = str(environ.get(SSO_JWKS_URL_ENV, "") or "").strip()
         keys: list[dict[str, Any]] = []
         used_url = False
         if jwks_file:
-            keys = load_jwks_from_file(jwks_file)
+            keys = load_jwks_from_file(jwks_file) if mode == "oidc_rs256" else load_all_jwks_from_file(jwks_file)
         elif jwks_url:
             used_url = True
             try:
                 ttl_s = float(environ.get(SSO_JWKS_TTL_ENV, DEFAULT_JWKS_TTL_S) or DEFAULT_JWKS_TTL_S)
             except (TypeError, ValueError):
                 ttl_s = DEFAULT_JWKS_TTL_S
-            keys = load_jwks_from_url(jwks_url, ttl_s=ttl_s, opener=opener)
+            keys = (
+                load_jwks_from_url(jwks_url, ttl_s=ttl_s, opener=opener)
+                if mode == "oidc_rs256"
+                else load_all_jwks_from_url(jwks_url, ttl_s=ttl_s, opener=opener)
+            )
         if not keys:
             return None
 
-        claims = verify_rs256_jwt(
+        claims = verify_jwks_jwt(
             raw_jwt,
             jwks_keys=keys,
+            allowed_algs=allowed_algs,
             expected_issuer=issuer,
             expected_audience=audience,
             now_ts=now_ts,
         )
         # 若使用 JWKS URL 且可能发生 kid 密钥轮换，限速强制刷新一次重试
         if claims is None and used_url:
-            refreshed = load_jwks_from_url(jwks_url, force_refresh=True, opener=opener)
+            refreshed = (
+                load_jwks_from_url(jwks_url, force_refresh=True, opener=opener)
+                if mode == "oidc_rs256"
+                else load_all_jwks_from_url(jwks_url, force_refresh=True, opener=opener)
+            )
             if refreshed:
-                claims = verify_rs256_jwt(
+                claims = verify_jwks_jwt(
                     raw_jwt,
                     jwks_keys=refreshed,
+                    allowed_algs=allowed_algs,
                     expected_issuer=issuer,
                     expected_audience=audience,
                     now_ts=now_ts,

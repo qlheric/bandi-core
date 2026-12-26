@@ -1,6 +1,6 @@
 image:
   repository: bandi-fde
-  tag: "v1.2"
+  tag: "v2.4"
   pullPolicy: IfNotPresent
 
 securityContext:
@@ -41,6 +41,7 @@ console:
       memory: "1Gi"
 
 portal:
+  replicas: 2
   port: 18087
   resources:
     requests:

@@ -27,20 +27,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 
-from . import local_executor, local_readonly_tools
+from . import local_executor, local_readonly_tools, security_primitives
 
 STRICT_CLOUD_DATA_LEVEL_ENV = "BANDI_STRICT_CLOUD_DATA_LEVEL"
 VALID_DATA_LEVELS: frozenset[str] = frozenset({"L1", "L2", "L3"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_REL_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,239}$")
-_ABS_PATH_OR_PII_RE = re.compile(
-    r"(?:[A-Za-z]:\\|\\\\|/(?:Users|home|etc|var|root|tmp)/|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\b1[3-9]\d{9}\b)",
-    re.IGNORECASE,
-)
-_SECRET_LEAK_RE = re.compile(
-    r"(?:BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})",
-    re.IGNORECASE,
-)
+_ABS_PATH_OR_PII_RE = security_primitives.ABS_PATH_ANYWHERE_RE
+_SECRET_LEAK_RE = security_primitives.SECRET_PATTERN_RE
 
 EventEmitter = Callable[[dict[str, Any]], None]
 CancelProbe = Callable[[], bool]
@@ -59,12 +53,8 @@ def _now_iso() -> str:
 
 
 def sanitize_slice(text: str, *, max_len: int = 400) -> str:
-    """剥离路径/PII 并截断输出切片，确保安全落入 events.jsonl。"""
-    cleaned = _ABS_PATH_OR_PII_RE.sub("[REDACTED]", str(text or ""))
-    cleaned = _SECRET_LEAK_RE.sub("[SECRET_REDACTED]", cleaned)
-    if len(cleaned) > max_len:
-        return cleaned[:max_len] + "…"
-    return cleaned
+    """剥离路径/PII/密钥（含中文紧贴手机号）并截断输出切片，确保安全落入 events.jsonl。"""
+    return security_primitives.scrub_text_pii_and_secrets(str(text or ""), max_len=max_len)
 
 
 def _clean_list(values: Any, *, max_items: int = 20, max_len: int = 360, sanitize: bool = False) -> list[str]:

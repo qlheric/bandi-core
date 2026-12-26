@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as api from './api'
 import { AC_STATE, approvalRoleLabel, computeNextStep, computeTodos, derivePortalMetrics, fmtTime, GO_LIVE_STATE, roleLabel, shortSha } from './portalHelpers'
-import { ArdDocumentCard, ChangeRequestForm, ChangeRequestList, Empty, ErrorPanel, EvidencePage, GoLiveSteps, GovernanceAttestationCard, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalConfirmDialog, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, Splash, StateChip, UploadZone } from './portalPages'
+import { ArdDocumentCard, ChangeRequestForm, ChangeRequestList, Empty, ErrorPanel, EvidencePage, GoLiveRejectBox, GoLiveSteps, GovernanceAttestationCard, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalConfirmDialog, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, Splash, StateChip, UploadZone } from './portalPages'
 import { PortalGateSplash } from './PortalAuthGate'
 import type { PortalAct } from './portalPages'
 import type { AcStatus, Decision, EngagementView, PageKey, PortalAttestation, SessionView } from './types'
@@ -133,6 +133,7 @@ export default function App() {
       theme={theme}
       onToggleTheme={() => setTheme((prev) => (prev === 'metallic' ? 'dark' : 'metallic'))}
       onLogout={onLogout}
+      onSessionExpired={() => setBoot({ phase: 'need_invite' })}
     />
   )
 }
@@ -143,12 +144,14 @@ function Portal({
   theme,
   onToggleTheme,
   onLogout,
+  onSessionExpired,
 }: {
   session: SessionView
   page: PageKey
   theme: 'metallic' | 'dark'
   onToggleTheme: () => void
   onLogout: () => Promise<void>
+  onSessionExpired: () => void
 }) {
   const [view, setView] = useState<EngagementView | null>(null)
   const [attestation, setAttestation] = useState<PortalAttestation | null>(null)
@@ -170,11 +173,16 @@ function Portal({
       setAttestation(attRes)
       setLoadError('')
     } catch (err) {
+      if (err instanceof api.PortalApiError && (err.status === 401 || err.code === 'unauthenticated' || err.code === 'session_changed')) {
+        api.clearCsrf()
+        onSessionExpired()
+        return
+      }
       setLoadError(errorText(err))
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [onSessionExpired])
 
   useEffect(() => {
     void reload()
@@ -259,7 +267,7 @@ function Portal({
                 <ChangeRequestList view={view} session={session} act={act} />
                 <ChangeRequestForm view={view} act={act} />
                 <UploadZone view={view} notify={notify} reload={reload} />
-                <GoLiveZone view={view} session={session} reload={reload} />
+                <GoLiveZone view={view} session={session} reload={reload} act={act} />
               </div>
             )}
           </PortalPageFrame>
@@ -435,15 +443,7 @@ function AcRow({
   )
 }
 
-function GoLiveZone({
-  view,
-  session,
-  reload,
-}: {
-  view: EngagementView
-  session: SessionView
-  reload: () => Promise<void>
-}) {
+function GoLiveZone({ view, session, reload, act }: { view: EngagementView; session: SessionView; reload: () => Promise<void>; act: PortalAct }) {
   const gl = view.approvals?.go_live
   const isApprover = session.role === 'client_approver'
   const myStep = session.approval_role
@@ -584,6 +584,9 @@ function GoLiveZone({
               </div>
             )}
           </div>
+        )}
+        {isApprover && myStep && myTurn && (
+          <GoLiveRejectBox snapshotSha={view.snapshot_sha256} stepLabel={approvalRoleLabel(myStep)} act={act} />
         )}
         <div className="dim small">说明：此处为业务流程批准记录，不构成法律电子签名。</div>
       </div>

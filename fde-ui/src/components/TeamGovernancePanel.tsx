@@ -38,6 +38,7 @@ export function TeamGovernancePanel({
   const [, setOpListBusy] = useState(false)
   const [opBusy, setOpBusy] = useState(false)
   const [opErr, setOpErr] = useState('')
+  const [opRestricted, setOpRestricted] = useState(false)
   const [opId, setOpId] = useState('')
   const [opEmail, setOpEmail] = useState('')
   const [opName, setOpName] = useState('')
@@ -76,9 +77,18 @@ export function TeamGovernancePanel({
   const refreshOperators = () => {
     setOpListBusy(true)
     setOpErr('')
+    setOpRestricted(false)
     listOperators()
       .then((rows) => setOperators(rows))
-      .catch((cause: unknown) => setOpErr(errorText(cause)))
+      .catch((cause: unknown) => {
+        const msg = errorText(cause)
+        if (msg.includes('403') || msg.includes('forbidden') || msg.includes('仅限') || msg.includes('无权')) {
+          setOpRestricted(true)
+          setOperators([])
+        } else {
+          setOpErr(msg)
+        }
+      })
       .finally(() => setOpListBusy(false))
   }
 
@@ -222,6 +232,11 @@ export function TeamGovernancePanel({
         <p className="admin-hint">
           命名操作员令牌仅落盘 SHA-256 哈希；审计员/复核人仅只读（写操作拦截 403），普通 FDE 禁止越权紧急 Lead 首签（403）。
         </p>
+        {opRestricted && (
+          <p className="note" data-testid="team-operators-restricted">
+            当前账号角色无权查看或签发团队操作员（仅 fde_lead / tenant_admin 可管理操作员）。
+          </p>
+        )}
         {opErr && <p className="admin-error">操作失败：{opErr}</p>}
         {createdOp && (
           <div className="admin-once" data-testid="operator-once-token">

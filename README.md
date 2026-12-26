@@ -1,8 +1,8 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v2.3.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角交付 OS：具备**内核最小三槽位可插拔能力包体系**（内核四眼信任登记表 + 单入口原子不可变插件快照 + 单调收紧 `requires_local_only` + 物理工具白名单钳制 + `ToolReceipt v1.0` 落盘前 PII 硬拦截与读时绑定冻结 + `ac_worker` `system_prompt` 独立通道 Rubric 注入与本地推理模型 `<think>` 剥离 / `reasoning_effort` 标准化适配）、双前端可插拔能力包与只读脱敏客户治理证明（`PluginMountPanel`、`AcWorkerPanel` `verifier_mode`/Rubric/漂移徽章、`VendorGovernancePanel` `ToolReceipt` 接入 + `fde-portal` 独立只读 `GET /api/portal/attestation` 零改动审批快照 SHA）、全局「待我处理」注意力收件箱与 4 动态工位工作台（`fde-ui` + `fde-portal` 双端统一 `motion/react` `LazyMotion` 动效与 Node CDP CLS/帧预算门禁）、有界异步 `WorkerRuntime` + 可插拔标准化 `WorkerAdapter` SPI（L2/L3 入口 fail-closed 强锁本地，L1 开放受控插件契约）、只读自动仓库考古生成三态事实与 ARD 草案、上下文约束下 AC 级 AI 员工后台执行 + 折叠 Transcript + 真·跨模型家族只读 AI 实审（`review-artifact.md` + SHA-256 绑定事件账）与独立人类四眼签认晋升 Evidence、离线单文件安全 HTML 原型沙箱试看（`<iframe srcDoc sandbox="allow-scripts">` 禁同源 + HTMLParser 零外链 CSP 注入）、买方冻结基准与外部只读回执验真（`DataQualityReceipt v1.0` / `VendorEvalReceipt v1.0` / `ToolReceipt v1.0`）、供应商红黄绿准入治理、带 SoD 的 L3 独立复核签认、单文件离线 ALCOA+ 合规证据包与框架无关便携知识资产包，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v2.4.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角交付 OS：具备**企业级安全与高可用现代 Python ASGI 运行底座**（`FastAPI/Starlette + Uvicorn` 原生流式 Multipart 上传峰值内存 < 2 MiB、选择性 GZip、真 SSE 事件流、OpenAPI 3.1、`HttpOnly` 会话 Cookie + CSRF / 企业 OIDC Auth Code PKCE + `ES256` / 本机一次性回环引导、`BANDI_CA_BUNDLE` 企业自签 CA 与私网代理隔离、统一 CJK 紧贴 PII/密钥原语、认证滑动窗口限流 `429`、可选脱敏 SIEM 外发、O(1) 增量索引与 `StateRepository` 薄仓储接缝）、**内核最小三槽位可插拔能力包体系**（内核四眼信任登记表 + 单入口原子不可变插件快照 + 单调收紧 `requires_local_only` + 物理工具白名单钳制 + `ToolReceipt v1.0` 落盘前 PII 硬拦截与读时绑定冻结 + `ac_worker` `system_prompt` 独立通道 Rubric 注入与本地推理模型 `<think>` 剥离 / `reasoning_effort` 标准化适配）、双前端路由级代码拆分（`fde-ui` 主包 `108.61 kB` gzip）与全治理界面闭环（`EvalRun` / `Patrol Config` / `L3 独立复核` / `变更额度协商` / 浏览器 ZIP 归档下载 / `fde-portal` 三重护栏 Go-Live 驳回与 CR 二次确认）、全局「待我处理」注意力收件箱与 4 动态工位工作台、有界异步 `WorkerRuntime` + 可插拔标准化 `WorkerAdapter` SPI，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v2.3.0`）**。
+> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v2.4.0`）**。
 > 完整版本演进见 [`CHANGELOG.md`](CHANGELOG.md)；品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 > 快速体验：离线双击打开 [`docs/showcase/index.html`](docs/showcase/index.html)（交互展示页与策略仿真台）或 [`docs/showcase/architecture.html`](docs/showcase/architecture.html)（全屏架构图谱），或按 [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) 运行 5 分钟零外部客户数据现场 Demo。
 
@@ -20,10 +20,15 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v2.3.0`）
+## 2. 当前版本与里程碑进度（`v2.4.0`）
 
-- **当前开发/预发布版本**：**`v2.3.0`**（2026-12-26，承接 `v2.2.0` `84b65a0`；零新增第三方依赖，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
-- **最新里程碑跃迁（`v2.3.0` + `v2.2.0` + `v2.1.0`）**：
+- **当前开发/预发布版本**：**`v2.4.0`**（2026-12-26，承接 `v2.3.0` `dd02f4e`；渐进引入最小现代 ASGI/PKI 依赖 `fastapi`/`uvicorn`/`python-multipart`/`cryptography` 且将 `lark-oapi` 迁入可选 extra `[legacy-feishu]`，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
+- **最新里程碑跃迁（`v2.4.0` + `v2.3.0` + `v2.2.0` + `v2.1.0`）**：
+  - **`v2.4.0`（「磐石 × 利刃」企业级安全基座 · 现代 Python ASGI · 双前端体验质变）**：
+    - **全仓安全原语统一与 P0 缺陷清零**：新增 `v2/fde/security_primitives.py` 统一 CJK 紧贴手机号/密钥/无锚点路径脱敏与 `BANDI_CA_BUNDLE` 企业自签 CA + 私网代理隔离（`ProxyHandler({})`），同步修清 `GET /api/fde/engagements/{eid}/plugins` `NameError`、写流水真实操作人归属、全路由超限 413 防 Keep-Alive 污染、Keep-Alive 空闲排空解耦、主令牌文件热重载、流式 `search_text` 降内存与 `v2/fde/observability_lite.py` 斩断对旧 `v2.console.tasks`/`policy` 耦合；
+    - **企业安全高可用基础设施**：新增 `v2/fde/rate_limit.py`（认证/邀请兑换 429 滑动窗口限流）、`v2/fde/siem_sink.py`（可选脱敏 JSONL/Webhook fail-open SIEM 导出）、Windows 文件锁退避与有界超时、精确指纹收窄 + O(1) 增量索引 `upsert_engagement_index`、`v2/fde/repository.py`（`StateRepository` 薄接缝）以及 K8s/Helm `portal replicas: 2` + `preStop` 优雅排空；
+    - **现代 Python ASGI 运行时与零 `localStorage` 认证（`v2/fde/asgi_app.py` + `v2/fde/browser_auth.py` + `ES256`）**：默认由 `Uvicorn + FastAPI` 驱动，提供流式 64 KiB 分块 Multipart 上传（`POST /api/portal/uploads/stream`，峰值内存 < 2 MiB）、选择性 GZip、原生真 SSE 作业事件流（`GET .../jobs/{run_id}/stream`）、浏览器归档 ZIP 下载（`POST .../handover-bundle/download`）、OpenAPI 3.1（`GET /api/fde/openapi.json`）、`HttpOnly` 会话 Cookie + `X-FDE-CSRF`、企业 OIDC Auth Code + PKCE (`S256`) + `ES256` 验签与本机一次性回环一键引导链接；
+    - **双前端 P0 修复、路由级懒加载与全界面闭环**：`fde-ui` 补齐 `--ink-dim`/`.error-banner`/820px 响应式网格，经 `React.lazy` 路由拆分将主包由 `158.38 kB` 压至 **`108.61 kB` gzip**，新增搜索筛选条、纯 SVG 遥测图、一键 ZIP 下载与 `GovernanceExtrasPanel`（补齐 `EvalRun`、`Patrol Config`、`L3 独立复核`、`变更额度协商` UI）；`fde-portal` 切换流式上传、新增三重护栏 Go-Live 驳回、修复 401 死循环、CR 二次确认弹窗与中文化高管证明卡（`App.tsx` 保持 `595` 行 < 600，`101.77 kB` gzip）。
   - **`v2.3.0`（私有化本地模型 L3 实测闭环 · 双前端治理可见性 · 独立 Portal 脱敏证明）**：
     - **本地 OpenAI-compatible 推理模型标准化适配（`v2/fde/local_executor.py` + `v2/fde/ac_worker.py`）**：纯标准库支持 `<think>...</think>` 思考块自动剥离与 `BANDI_LOCAL_LLM_REASONING_EFFORT`（`none|low|medium|high`）透传（零 `ollama` Python 依赖），并在本机单卡 RTX 5070 8GB（`qwen3:8b`）跑通真实 `ac-ai-review --require-llm`（8 份 Rubric 注入、`max_steps=4` 多步只读循环）与 32 题药企封存盲测对拍（裸跑 `12/32=37.50%`/5 红线 → 搭配外骨骼 ToolForge 2 件 AST 只读微工具升至 `27/32=84.38%`/**0 红线**）；
     - **双前端轻量高价值治理可见性（`fde-ui` + `fde-portal`）**：`fde-ui` 新增 `PluginMountPanel.tsx`（可插拔能力包快照哈希、`requires_local_only` 隔离锁、`ToolReceipt` 验真账与损坏/未信任阻断告警）、升级 `AcWorkerPanel.tsx`（展示 `verifier_mode`、`applied_rubric_ids` 与 `plugin_drift_between_exec_and_review` 漂移徽章）与 `VendorGovernancePanel.tsx`（支持 `ToolReceipt v1.0` 导入与挂载态显示），懒加载重型面板确保主包 `158.38 kB` gzip（≤ `163.02 kB` 预算）；

@@ -754,7 +754,4 @@ def handle_delivery_write(handler: Any, parts: list[str], body: Mapping[str, Any
         if parts[3] == "eval-runs" and parts[5] == "promote-agent":
             serve_eval_run_promote_agent(handler, eid, sub_id, body)
             return True
-        if parts[3] == "eval-runs" and parts[5] == "record-evidence":
-            serve_eval_run_record_evidence(handler, eid, sub_id, body)
-            return True
     return False

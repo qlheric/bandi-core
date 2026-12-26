@@ -17,6 +17,7 @@ import urllib.parse
 from typing import Any, Mapping
 
 from v2.fde import api as fde_api_mod
+from v2.fde import store as fde_store_mod
 from v2.fde import team_auth as fde_team_auth_mod
 from v2.fde import template_catalog as template_catalog_mod
 from v2.fde import template_store as template_store_mod

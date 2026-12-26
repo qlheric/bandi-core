@@ -12,6 +12,7 @@ import {
   Progress,
 } from '../components/shared'
 import { SlideOverSheet } from '../components/SlideOverSheet'
+import { PortfolioStageChart } from '../components/TelemetryCharts'
 import { NumberTicker } from '../motion/NumberTicker'
 import { SlidingIndicator } from '../motion/SlidingIndicator'
 import type { DataLevel, EngagementSummary, PortfolioPatrolResult, PortfolioSummary } from '../types'
@@ -61,6 +62,9 @@ export function ListView({
   onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
 }) {
   const [filter, setFilter] = useState<'all' | 'attention' | 'active'>('all')
+  const [searchQuery, setSearchQuery] = useState('')
+  const [stageFilter, setStageFilter] = useState('')
+  const [levelFilter, setLevelFilter] = useState('')
   const [sheetOpen, setSheetOpen] = useState(false)
   const [tenantId, setTenantId] = useState('default')
   const [engId, setEngId] = useState('')
@@ -189,8 +193,15 @@ export function ListView({
   }
 
   const visible = items.filter((item) => {
-    if (filter === 'attention') return needsAttention(item)
-    if (filter === 'active') return item.lifecycle.internal_phase?.key !== 'phase4'
+    if (filter === 'attention' && !needsAttention(item)) return false
+    if (filter === 'active' && item.lifecycle.internal_phase?.key === 'phase4') return false
+    if (stageFilter && item.stage !== stageFilter) return false
+    if (levelFilter && item.data_level !== levelFilter) return false
+    const needle = searchQuery.trim().toLowerCase()
+    if (needle) {
+      const hay = `${item.engagement_id} ${item.customer} ${item.title} ${item.tenant_id}`.toLowerCase()
+      if (!hay.includes(needle)) return false
+    }
     return true
   })
   const riskSum = portfolio
@@ -236,6 +247,55 @@ export function ListView({
             + 新建项目
           </button>
         </div>
+      </div>
+
+      <div className="filter-bar" data-testid="list-search-filter-bar">
+        <input
+          type="search"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder="搜索项目编号、客户名或交付标题…"
+          aria-label="搜索项目"
+          data-testid="list-search-input"
+        />
+        <select
+          value={stageFilter}
+          onChange={(e) => setStageFilter(e.target.value)}
+          aria-label="按阶段筛选"
+          data-testid="list-stage-filter"
+        >
+          <option value="">全部阶段</option>
+          <option value="draft">草稿（draft）</option>
+          <option value="discovery">发现（discovery）</option>
+          <option value="poc">验证（poc）</option>
+          <option value="implementation">实施（implementation）</option>
+          <option value="handover">交接（handover）</option>
+          <option value="operate">运营（operate）</option>
+        </select>
+        <select
+          value={levelFilter}
+          onChange={(e) => setLevelFilter(e.target.value)}
+          aria-label="按密级筛选"
+          data-testid="list-level-filter"
+        >
+          <option value="">全部密级</option>
+          <option value="L3">L3 强监管</option>
+          <option value="L2">L2 机密</option>
+          <option value="L1">L1 公开</option>
+        </select>
+        {(searchQuery || stageFilter || levelFilter) && (
+          <button
+            type="button"
+            className="ghost-btn"
+            onClick={() => {
+              setSearchQuery('')
+              setStageFilter('')
+              setLevelFilter('')
+            }}
+          >
+            清空筛选
+          </button>
+        )}
       </div>
 
       <SlideOverSheet
@@ -480,6 +540,7 @@ export function ListView({
               <span><i className="dot dot--go_live" />客户双签</span>
             </div>
           </Panel>
+          <PortfolioStageChart items={items} />
         </aside>
       </div>
     </div>

@@ -50,6 +50,25 @@ export class PortalApiError extends Error {
 
 /** 本页面启动 / 兑换时绑定的会话身份；仅模块内存，刷新即重建。 */
 let activeSession: SessionView | null = null
+const STREAM_CAP_KEY = 'portal_stream_upload'
+const REQUEST_TIMEOUT_MS = 60_000
+
+function isStreamUploadEnabled(): boolean {
+  try {
+    return window.sessionStorage.getItem(STREAM_CAP_KEY) === '1'
+  } catch {
+    /* sessionStorage 不可用时安全回退默认 JSON 上传路径 */
+    return false
+  }
+}
+
+function markStreamUploadSupported(): void {
+  try {
+    window.sessionStorage.setItem(STREAM_CAP_KEY, '1')
+  } catch {
+    /* 隐私模式无法写入标记时跳过缓存，不阻断主请求 */
+  }
+}
 
 // ---------------------------------------------------------------- CSRF 存取
 
@@ -57,6 +76,7 @@ export function getCsrf(): string {
   try {
     return window.sessionStorage.getItem(CSRF_KEY) || ''
   } catch {
+    /* sessionStorage 不可用时返回空串，由写请求 403 提示重新打开邀请链接 */
     return ''
   }
 }
@@ -109,6 +129,7 @@ async function recoverCsrf(): Promise<string> {
   try {
     res = await request<{ csrf_token?: string; session?: SessionView }>('GET', '/session')
   } catch {
+    /* 会话查询失败时停止自动重放，由调用方按未认证处理 */
     return ''
   }
   const current = res && res.session ? res.session : null
@@ -139,16 +160,24 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown,
   // TASK-080：非 GET 写请求统一注入页面预期归属；重试沿用同一已附加的 outgoing
   const outgoing = method !== 'GET' ? withExpectedEngagement(body, opts) : body
   let res: Response
+  const controller = new AbortController()
+  const timeoutId = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
   try {
     res = await fetch(API_BASE + path, {
       method,
       headers,
       credentials: 'same-origin',
       cache: 'no-store',
+      signal: controller.signal,
       body: outgoing === undefined ? undefined : JSON.stringify(outgoing),
     })
   } catch {
     throw new PortalApiError(0, 'network_error', '无法连接 Portal 服务，请检查网络后重试')
+  } finally {
+    window.clearTimeout(timeoutId)
+  }
+  if (res.headers.get('X-Bandi-Stream-Upload') === '1') {
+    markStreamUploadSupported()
   }
   const text = await res.text()
   let data: unknown = null
@@ -156,6 +185,7 @@ async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown,
     try {
       data = JSON.parse(text)
     } catch {
+      /* 非 JSON 响应体回退为空对象，后续按 HTTP 状态码处理 */
       data = null
     }
   }
@@ -290,6 +320,52 @@ function fileToBase64(file: File): Promise<string> {
 export async function uploadFile(file: File): Promise<{ upload: PortalUpload }> {
   if (file.size > MAX_UPLOAD_BYTES) {
     throw new PortalApiError(413, 'too_large', `文件超过 ${MAX_UPLOAD_BYTES / 1024 / 1024}MB 上限`)
+  }
+  // v2.4.0：当 ASGI 运行时宣告支持流式 multipart（X-Bandi-Stream-Upload: 1）时直走流式上传（峰值内存 < 2 MiB），
+  // 旧版标准库运行时直走 base64 JSON，零冗余 404 与零 TCP 复位风险。
+  if (isStreamUploadEnabled()) {
+    const form = new FormData()
+    form.append('file', file, file.name)
+    form.append('filename', file.name)
+    form.append('content_type', file.type || 'application/octet-stream')
+    if (activeSession?.engagement_id) {
+      form.append('engagement_id', activeSession.engagement_id)
+    }
+    const headers: Record<string, string> = { Accept: 'application/json' }
+    const csrf = getCsrf()
+    if (csrf) headers[CSRF_HEADER] = csrf
+    const streamController = new AbortController()
+    const streamTimeout = window.setTimeout(() => streamController.abort(), REQUEST_TIMEOUT_MS)
+    let streamRes: Response
+    try {
+      streamRes = await fetch(API_BASE + '/uploads/stream', {
+        method: 'POST',
+        headers,
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal: streamController.signal,
+        body: form,
+      })
+    } finally {
+      window.clearTimeout(streamTimeout)
+    }
+    const rawText = await streamRes.text()
+    let parsed: unknown = null
+    try {
+      parsed = rawText ? JSON.parse(rawText) : null
+    } catch {
+      /* 响应非 JSON 文本时回退使用 HTTP 状态码构造 PortalApiError */
+      parsed = null
+    }
+    if (streamRes.ok) {
+      return parsed as { upload: PortalUpload }
+    }
+    const errObj = (parsed as { error?: { code?: string; message?: string } } | null)?.error
+    throw new PortalApiError(
+      streamRes.status,
+      errObj?.code || 'upload_error',
+      errObj?.message || `上传失败（HTTP ${streamRes.status}）`,
+    )
   }
   const content_base64 = await fileToBase64(file)
   return request('POST', '/uploads', {

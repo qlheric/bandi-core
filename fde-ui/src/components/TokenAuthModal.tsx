@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type React from 'react'
+import { getAuthConfig } from '../api'
+import type { BrowserAuthConfig } from '../api'
 
 export interface TokenAuthModalProps {
   open: boolean
@@ -30,6 +32,7 @@ export function TokenAuthModal({
   const [reveal, setReveal] = useState(false)
   const [localHint, setLocalHint] = useState('')
   const [shakeSeq, setShakeSeq] = useState(0)
+  const [authCfg, setAuthCfg] = useState<BrowserAuthConfig | null>(null)
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -38,6 +41,7 @@ export function TokenAuthModal({
       setValue('')
       setReveal(false)
       setLocalHint('')
+      void getAuthConfig().then((cfg) => setAuthCfg(cfg))
       if (!dialog.open) {
         dialog.showModal()
       }
@@ -99,8 +103,20 @@ export function TokenAuthModal({
       </div>
 
       <p className="auth-dialog__desc">
-        请输入本地控制台内部操作令牌（默认与本地控制台共用，路径为本机 <code>var/console/token</code>，也可输入管理员签发的命名操作员令牌）。
+        认证后将自动兑换为 <code>HttpOnly</code> 安全会话 Cookie（不在浏览器本地明文落盘）。
+        可点击企业 SSO 一键登录，或粘贴控制台/命名操作员令牌（本机默认位于 <code>var/console/token</code>）。
       </p>
+
+      {authCfg?.oidc_pkce?.enabled && (
+        <div className="box-framed" style={{ marginBottom: '0.75rem' }}>
+          <div className="row-between">
+            <span>企业统一身份认证（OIDC Auth Code + PKCE S256）</span>
+            <a className="metal-btn metal-btn--accent" href="/api/fde/auth/oidc/login" data-testid="oidc-pkce-login-btn">
+              企业 SSO 登录
+            </a>
+          </div>
+        </div>
+      )}
 
       {activeError && (
         <p key={shakeSeq} className="auth-dialog__alert is-shake" role="alert">

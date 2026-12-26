@@ -83,6 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="客户门户专用监听：仅暴露 /portal/ 与 /api/portal/*，其余路径一律 404",
     )
+    parser.add_argument(
+        "--legacy-http",
+        action="store_true",
+        help="回退使用纯标准库 http.server 线程服务器（默认使用现代 ASGI Uvicorn 运行时）",
+    )
     return parser
 
 
@@ -122,6 +127,54 @@ def main(argv: list[str] | None = None) -> int:
         data_dir=data_dir,
         require_read_auth=not portal_only,
     )
+    is_loopback_host = args.host in ("127.0.0.1", "localhost", "::1")
+    if not is_loopback_host and not allow_container_bind:
+        print(f"起不来：FDE 服务仅允许绑定回环地址，收到：{args.host!r}", file=sys.stderr)
+        return 1
+
+    # 默认启用现代 Python ASGI 运行时（FastAPI + Uvicorn：支持流式上传/GZip/真 SSE/OpenAPI 3.1）
+    if not args.legacy_http:
+        try:
+            import uvicorn
+            from v2.fde import asgi_app as fde_asgi_app
+            from v2.fde import browser_auth as fde_browser_auth
+        except ImportError as exc:
+            print(f"现代 ASGI 依赖未就绪（{exc}），自动回退标准库运行时。", file=sys.stderr)
+        else:
+            asgi = fde_asgi_app.create_asgi_app(app, portal_only=portal_only)
+            base_url = f"http://{args.host}:{port}/"
+            open_url = base_url + ("portal/" if portal_only else "fde/")
+            if portal_only:
+                print(f"班底客户门户（ASGI portal-only 运行时）已启动： {open_url}")
+                print("  仅暴露 /portal/ 与 /api/portal/*（含流式 multipart 上传）；其余路径一律 404。")
+            else:
+                print(f"班底 FDE 工作台（v2.4 现代 ASGI 运行时）已启动： {open_url}")
+                print("  已启用 HttpOnly 会话 Cookie + CSRF / OIDC PKCE / X-Console-Token / 实时 SSE / OpenAPI 3.1。")
+                if is_loopback_host:
+                    boot_tok = fde_browser_auth.issue_loopback_bootstrap_token(data_dir)
+                    open_url = f"{base_url}fde/?bootstrap={boot_tok}"
+                    print(f"  本机一键安全登录链接（15 分钟单次有效）： {open_url}")
+            print("  Ctrl-C 停。")
+            if not args.no_open:
+                try:
+                    webbrowser.open(open_url)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  （浏览器未打开：{type(exc).__name__} —— 请手工打开 {open_url}）")
+            try:
+                uvicorn.run(
+                    asgi,
+                    host=args.host,
+                    port=port,
+                    log_level="warning",
+                    access_log=False,
+                    timeout_graceful_shutdown=10,
+                )
+            except KeyboardInterrupt:
+                pass
+            finally:
+                app.shutdown_worker_runtime()
+            return 0
+
     try:
         server_kwargs: dict[str, Any] = {
             "host": args.host,

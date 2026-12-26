@@ -33,7 +33,7 @@ import re
 from typing import Any, Mapping, Sequence
 import unicodedata
 
-from . import capability_packs, events as fde_events, local_readonly_tools, store
+from . import capability_packs, events as fde_events, local_readonly_tools, security_primitives, store
 from .fs_lock import atomic_write_json, atomic_write_text, process_file_lock
 
 PLUGIN_MOUNT_SCHEMA_VERSION = "bandi-plugin-mount/1.0"
@@ -64,42 +64,14 @@ _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
     {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
 )
 
-# 硬化脱敏与安全扫描正则：无 ^ 锚点（命中文本任意位置路径）、支持中文紧贴手机号
-_EMAIL_RE = re.compile(r"[^\s@<>\"']+@[^\s@<>\"']+\.[A-Za-z]{2,}")
-_CN_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?!\d)")
-_CN_ID_RE = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
-_ABS_PATH_ANYWHERE_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|]{1,180}|\\\\[A-Za-z0-9_.-]+\\[^\s\"'<>|]{1,180}|(?<![A-Za-z0-9_./])/(?:Users|home|etc|var|opt|root|tmp|mnt|srv)/[^\s\"'<>|]{1,180})",
-    re.IGNORECASE,
-)
-_SECRET_PATTERN_RE = re.compile(
-    r"(?:BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,})",
-    re.IGNORECASE,
-)
-_FENCE_TAG_RE = re.compile(
-    r"</?\s*(?:rubric_checklist|untrusted_artifact|system_policy|bandi_guard)\b",
-    re.IGNORECASE,
-)
-_HASH_FIELD_NAMES: frozenset[str] = frozenset(
-    {
-        "sha256",
-        "hash",
-        "prev_hash",
-        "content_sha256",
-        "package_sha256",
-        "bundle_sha256",
-        "active_bundle_sha256",
-        "source_sha256",
-        "input_sha256",
-        "artifact_sha256",
-        "command_digest",
-        "fixture_sha256",
-        "eval_attestation_sha256",
-        "receipt_sha256",
-        "context_sha256",
-        "mounted_plugins_sha256",
-    }
-)
+# 硬化脱敏与安全扫描正则（统一委托自 v2.fde.security_primitives，消除四处正则漂移）
+_EMAIL_RE = security_primitives.EMAIL_RE
+_CN_PHONE_RE = security_primitives.CN_PHONE_RE
+_CN_ID_RE = security_primitives.CN_ID_RE
+_ABS_PATH_ANYWHERE_RE = security_primitives.ABS_PATH_ANYWHERE_RE
+_SECRET_PATTERN_RE = security_primitives.SECRET_PATTERN_RE
+_FENCE_TAG_RE = security_primitives.FENCE_TAG_RE
+_HASH_FIELD_NAMES = security_primitives.HASH_FIELD_NAMES
 
 
 class PluginMountError(ValueError):
@@ -154,20 +126,11 @@ def validate_sha256(value: Any, label: str) -> str:
 
 
 def _normalize_identity(raw: str) -> str:
-    nfkc = unicodedata.normalize("NFKC", str(raw or ""))
-    return "".join(ch for ch in nfkc if not ch.isspace()).lower()
+    return security_primitives.normalize_identity(raw)
 
 
 def _same_actor_identity(actor: str, reviewer: str) -> bool:
-    norm_a = _normalize_identity(actor)
-    norm_r = _normalize_identity(reviewer)
-    if not norm_a or not norm_r or norm_a == norm_r:
-        return True
-    a_local = norm_a.split("@", 1)[0]
-    r_local = norm_r.split("@", 1)[0]
-    if ("@" in norm_a) != ("@" in norm_r) and a_local == r_local:
-        return True
-    return False
+    return security_primitives.same_actor_identity(actor, reviewer)
 
 
 def parse_strict_json_bytes(raw_bytes: bytes, *, max_bytes: int = MAX_SNAPSHOT_BYTES, label: str = "json") -> dict[str, Any]:
@@ -205,22 +168,7 @@ def parse_strict_json_bytes(raw_bytes: bytes, *, max_bytes: int = MAX_SNAPSHOT_B
 
 def scan_string_for_pii_or_secret(text: str, *, field_name: str = "") -> list[str]:
     """检测单个字符串中的密钥、邮箱、手机号（含中文紧贴）、身份证号或宿主机绝对路径。"""
-    if not text:
-        return []
-    norm = unicodedata.normalize("NFKC", str(text))
-    hits: list[str] = []
-    is_hash_field = field_name.lower() in _HASH_FIELD_NAMES or field_name.lower().endswith(("_sha256", "_digest"))
-    if not is_hash_field and _SECRET_PATTERN_RE.search(norm):
-        hits.append("secret_token")
-    if _EMAIL_RE.search(norm):
-        hits.append("email")
-    if _CN_PHONE_RE.search(norm):
-        hits.append("cn_phone")
-    if _CN_ID_RE.search(norm):
-        hits.append("cn_id")
-    if _ABS_PATH_ANYWHERE_RE.search(norm):
-        hits.append("abs_path")
-    return hits
+    return security_primitives.scan_string_for_pii_or_secret(text, field_name=field_name)
 
 
 def scan_payload_for_pii_or_secret(
@@ -230,32 +178,12 @@ def scan_payload_for_pii_or_secret(
     max_depth: int = MAX_SCAN_DEPTH,
 ) -> list[dict[str, str]]:
     """递归扫描任意 JSON 结构的全部键名与字符串值，返回脱敏命中列表（绝不回显敏感原文）。"""
-    findings: list[dict[str, str]] = []
-
-    def _walk(node: Any, path: str, field_name: str, depth: int) -> None:
-        if depth > max_depth:
-            raise PluginMountError("invalid", f"JSON 嵌套深度超过上限 {max_depth}：{path}")
-        if isinstance(node, Mapping):
-            for k, v in node.items():
-                key_str = str(k)
-                key_hits = scan_string_for_pii_or_secret(key_str, field_name="")
-                for h in key_hits:
-                    findings.append({"path": f"{path}.<key>", "kind": h})
-                _walk(v, f"{path}.{key_str}" if path else key_str, key_str, depth + 1)
-        elif isinstance(node, list):
-            for idx, item in enumerate(node):
-                _walk(item, f"{path}[{idx}]", field_name, depth + 1)
-        elif isinstance(node, str):
-            hits = scan_string_for_pii_or_secret(node, field_name=field_name)
-            for h in hits:
-                if h == "email" and field_name in allow_email_fields:
-                    continue
-                findings.append({"path": path or "<root>", "kind": h})
-        elif isinstance(node, float) and not math.isfinite(node):
-            raise PluginMountError("invalid", f"{path} 包含非有限浮点数")
-
-    _walk(payload, "", "", 0)
-    return findings
+    try:
+        return security_primitives.scan_payload_for_pii_or_secret(
+            payload, allow_email_fields=allow_email_fields, max_depth=max_depth
+        )
+    except ValueError as exc:
+        raise PluginMountError("invalid", str(exc)) from exc
 
 
 def scrub_text_pii_and_paths(text: str) -> str:

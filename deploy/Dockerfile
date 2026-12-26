@@ -27,7 +27,8 @@ RUN groupadd --system bandi \
 
 COPY pyproject.toml ./
 COPY v2 ./v2
-RUN pip install --no-cache-dir --no-build-isolation --disable-pip-version-check "jsonschema>=4.20" "tzdata>=2024.1"
+RUN pip install --no-cache-dir --no-build-isolation --disable-pip-version-check \
+    "jsonschema>=4.20" "tzdata>=2024.1" "fastapi>=0.115" "uvicorn>=0.32" "python-multipart>=0.0.18" "cryptography>=44.0"
 COPY scripts ./scripts
 COPY docs ./docs
 COPY vendor ./vendor

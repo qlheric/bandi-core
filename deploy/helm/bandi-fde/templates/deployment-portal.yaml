@@ -6,7 +6,7 @@ metadata:
     app.kubernetes.io/name: bandi-portal
     {{- include "bandi-fde.labels" . | nindent 4 }}
 spec:
-  replicas: 1
+  replicas: {{ .Values.portal.replicas | default 2 }}
   selector:
     matchLabels:
       app.kubernetes.io/name: bandi-portal
@@ -29,6 +29,10 @@ spec:
         - name: portal
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 3"]
           args:
             - "--host"
             - "0.0.0.0"

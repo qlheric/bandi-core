@@ -20,6 +20,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from . import security_primitives
+
 SECRET_PROVIDER_ENV = "BANDI_SECRET_PROVIDER"
 VAULT_ADDR_ENV = "VAULT_ADDR"
 VAULT_TOKEN_ENV = "VAULT_TOKEN"
@@ -112,7 +114,10 @@ def load_secret_from_vault_kv2(
     if ns:
         headers["X-Vault-Namespace"] = ns
     req = urllib.request.Request(url, method="GET", headers=headers)
-    open_fn = opener or urllib.request.urlopen
+    try:
+        open_fn = opener or security_primitives.build_enterprise_opener(target_url=url, env=environ)
+    except security_primitives.EnterpriseSecurityError as exc:
+        raise SecretProviderError(exc.code, str(exc)) from None
 
     try:
         with open_fn(req, timeout=timeout_s) as resp:

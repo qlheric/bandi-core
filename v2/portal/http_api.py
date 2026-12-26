@@ -430,8 +430,10 @@ def handle_get(handler: Any) -> None:
         except PortalError as exc:
             err = _map_kernel_error(exc)
             _error(handler, err.status, err.code, str(err))
-        except Exception as exc:  # noqa: BLE001 - 兜底：不吐栈、不泄内部细节
-            _error(handler, 500, "internal_error", f"Portal 内部错误：{type(exc).__name__}")
+        except Exception as exc:  # noqa: BLE001 - 兜底：不吐栈、不泄内部细节，记录脱敏 error_id
+            from v2.fde import security_primitives as _sp
+            err_id = _sp.log_sanitized_internal_error("portal.get", exc, path=parsed.path)
+            _error(handler, 500, "internal_error", f"Portal 内部错误：{type(exc).__name__} ({err_id})")
 
 
 def attestation_view(data_dir: Path, engagement_id: str) -> dict[str, Any]:
@@ -589,16 +591,18 @@ def handle_write(handler: Any, method: str) -> None:
         try:
             _dispatch_write(handler, method, parts)
         except HttpError as exc:
-            # 413/411 或认证 / CSRF 失败（body 未读）⇒ 必须断开连接
-            close = exc.close or exc.status in (411, 413)
+            # 413/411 或认证 / CSRF / 限流失败（body 未读）⇒ 必须断开连接
+            close = exc.close or exc.status in (411, 413, 429)
             if close:
                 handler.close_connection = True
-            _error(handler, exc.status, exc.code, str(exc), close=close)
+            _error(handler, exc.status, exc.code, str(exc), close=close, headers=exc.headers or None)
         except PortalError as exc:
             err = _map_kernel_error(exc)
             _error(handler, err.status, err.code, str(err))
-        except Exception as exc:  # noqa: BLE001 - 兜底：不吐栈、不泄内部细节
-            _error(handler, 500, "internal_error", f"Portal 内部错误：{type(exc).__name__}")
+        except Exception as exc:  # noqa: BLE001 - 兜底：不吐栈、不泄内部细节，记录脱敏 error_id
+            from v2.fde import security_primitives as _sp
+            err_id = _sp.log_sanitized_internal_error("portal.write", exc, path=parsed.path)
+            _error(handler, 500, "internal_error", f"Portal 内部错误：{type(exc).__name__} ({err_id})")
 
 
 def _is_write_route(parts: list[str]) -> bool:
@@ -685,16 +689,19 @@ def _dispatch_write_route(handler: Any, parts: list[str], data_dir: Path, sessio
 
 
 def _route_redeem(handler: Any, body: Mapping[str, Any]) -> None:
+    data_dir = _data_dir(handler)
+    portal_http_support.enforce_portal_redeem_rate_limit(handler, data_dir)
     token = body.get("token")
     if not isinstance(token, str) or not token.strip():
+        portal_http_support.record_portal_redeem_result(handler, data_dir, ok=False)
         _record(handler, "invite_redeem_failed", result="invalid", object_type="invite")
         raise HttpError(400, "invalid", "token 不能为空")
-    data_dir = _data_dir(handler)
     try:
         red = portal_auth.redeem_invite(
             data_dir, token.strip(), ip=_client_ip(handler), user_agent=_user_agent(handler),
         )
     except InviteError as exc:
+        portal_http_support.record_portal_redeem_result(handler, data_dir, ok=False)
         status = 400 if exc.code == "invalid" else 401
         code = f"invite_{exc.code}"
         # 只读反查邀请做归属（used / expired / revoked 时可知 engagement / 邮箱）；绝不记录 raw token
@@ -707,6 +714,7 @@ def _route_redeem(handler: Any, body: Mapping[str, Any]) -> None:
                 actor_role=invite.role if invite else "",
                 object_id=invite.invite_id if invite else "")
         raise HttpError(status, code, "邀请无效或已失效") from exc
+    portal_http_support.record_portal_redeem_result(handler, data_dir, ok=True)
     _json(handler, 200, {
         "ok": True,
         "session": session_view(red.session),

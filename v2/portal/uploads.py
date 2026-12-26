@@ -296,7 +296,7 @@ def _stream_entry_actual_size(
     return counted
 
 
-def _check_ooxml_zip(zf: zipfile.ZipFile, content: bytes) -> None:
+def _check_ooxml_zip(zf: zipfile.ZipFile, content_size: int) -> None:
     infos = zf.infolist()
     if len(infos) > MAX_OOXML_ENTRIES:
         raise UploadError("invalid_content", "OOXML 条目数量异常")
@@ -339,7 +339,7 @@ def _check_ooxml_zip(zf: zipfile.ZipFile, content: bytes) -> None:
         raise UploadError("macro_not_allowed", "文档包含宏或 ActiveX 内容类型")
 
     # 实际流式解压计数（不保存内容、不写盘）：单条 / 总量 / 压缩比 / 声明一致
-    ratio_limit = max(len(content), 1) * MAX_OOXML_COMPRESSION_RATIO
+    ratio_limit = max(int(content_size), 1) * MAX_OOXML_COMPRESSION_RATIO
     actual_total = 0
     for info in infos:
         norm = _normalize_ooxml_name(str(info.filename or ""))
@@ -360,11 +360,35 @@ def _check_ooxml(content: bytes) -> None:
         raise UploadError("invalid_content", "OOXML 文件不是 zip 结构")
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as zf:
-            _check_ooxml_zip(zf, content)
+            _check_ooxml_zip(zf, len(content))
     except UploadError:
         raise
     except Exception as exc:   # noqa: BLE001 —— BadZipFile/EOFError/zlib.error/ValueError 等统一 invalid_content
         raise UploadError("invalid_content", "OOXML 文件损坏") from exc
+
+
+def _check_content_file(path: Path, byte_size: int, ext: str) -> None:
+    """零整文件内存缓冲的磁盘流式内容校验（v2.4.0，用于 multipart 流式上传防 512Mi OOM）。"""
+    with path.open("rb") as fh:
+        head = fh.read(1024)
+    if ext in OOXML_EXTENSIONS:
+        if not head.startswith(b"PK"):
+            raise UploadError("invalid_content", "OOXML 文件不是 zip 结构")
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
+                _check_ooxml_zip(zf, byte_size)
+        except UploadError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise UploadError("invalid_content", "OOXML 文件损坏") from exc
+        return
+    if any(head.startswith(magic) for magic in _EXEC_MAGICS):
+        raise UploadError("invalid_content", "文件头像可执行文件或压缩包")
+    if ext == ".pdf" and b"%PDF-" not in head:
+        raise UploadError("invalid_content", "不是有效的 PDF")
+    magics = _TYPE_MAGICS.get(ext)
+    if magics and not any(head.startswith(m) for m in magics):
+        raise UploadError("invalid_content", f"文件内容与扩展名 {ext} 不符")
 
 
 def _check_content(content: bytes, ext: str) -> None:
@@ -471,6 +495,81 @@ def receive_upload(
     try:
         status, detail = _normalize_scan(scanner(blob))
     except Exception as exc:   # noqa: BLE001 —— 扫描器任何异常都 fail-closed
+        status, detail = "failed", f"scanner_error:{type(exc).__name__}"[:MAX_SCANNER_DETAIL_LEN]
+
+    with store.portal_process_lock(data_dir):
+        up = replace(up, status=status, scanner_detail=detail, updated_at=_iso(ts))
+        _save(data_dir, up)
+        _audit(data_dir, action="upload_scanned", up=up, result=status,
+               detail={"scanner_detail": detail, "sha256": digest}, ts=ts)
+    return up
+
+
+def receive_upload_from_path(
+    data_dir: Path,
+    *,
+    engagement_id: str,
+    uploader_email: str,
+    filename: str,
+    temp_file_path: Path,
+    byte_size: int,
+    sha256: str,
+    content_type: str = "",
+    scanner: Callable[[Path], "str | UploadScanResult"] | None = None,
+    now: datetime | None = None,
+) -> PortalUpload:
+    """零整文件内存缓冲的流式上传接收：校验落盘临时文件 → 原子移入隔离区 → 扫描（v2.4.0）。"""
+    ts = _now(now)
+    email = _clean_email(uploader_email)
+    eid = _check_engagement(engagement_id)
+    _require_engagement(data_dir, eid)
+    safe_name, ext = validate_filename(filename)
+    if ext not in ALLOWED_EXTENSIONS:
+        raise UploadError("type_not_allowed", f"不允许的文件类型：{ext or '(无扩展名)'}")
+    src = Path(temp_file_path)
+    if not src.is_file():
+        raise UploadError("invalid", "临时上传文件不存在")
+    size = int(byte_size)
+    if size <= 0:
+        raise UploadError("empty", "文件为空")
+    if size > MAX_UPLOAD_BYTES:
+        raise UploadError("too_large", f"文件超过 {MAX_UPLOAD_BYTES} 字节上限")
+    digest = str(sha256 or "").strip().lower()
+    if len(digest) != 64:
+        raise UploadError("invalid", "sha256 摘要非法")
+    _check_content_file(src, size, ext)
+    ctype = str(content_type or "").strip()[:MAX_CONTENT_TYPE_LEN]
+
+    with store.portal_process_lock(data_dir):
+        upload_id = _new_upload_id()
+        while _meta_path(data_dir, eid, upload_id).exists() or _blob_path(data_dir, upload_id).exists():
+            upload_id = _new_upload_id()
+        stamp = _iso(ts)
+        blob = _blob_path(data_dir, upload_id)
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(src, blob)
+        up = PortalUpload(
+            upload_id=upload_id, engagement_id=eid, uploaded_by_email=email,
+            original_filename=safe_name, stored_name=f"{upload_id}.bin", byte_size=size,
+            extension=ext, content_type=ctype, status="received", scanner_detail="",
+            sha256=digest, created_at=stamp, updated_at=stamp,
+        )
+        _save(data_dir, up)
+        _audit(data_dir, action="upload_received", up=up, result="received",
+               detail={"original_filename": safe_name, "extension": ext,
+                       "byte_size": size, "sha256": digest, "transport": "multipart_stream"}, ts=ts)
+        if scanner is None:
+            up = replace(up, status="failed", scanner_detail=SCANNER_UNAVAILABLE)
+            _save(data_dir, up)
+            _audit(data_dir, action="upload_scan_failed", up=up, result="failed",
+                   detail={"scanner_detail": SCANNER_UNAVAILABLE}, ts=ts)
+            return up
+        up = replace(up, status="scanning")
+        _save(data_dir, up)
+
+    try:
+        status, detail = _normalize_scan(scanner(blob))
+    except Exception as exc:  # noqa: BLE001
         status, detail = "failed", f"scanner_error:{type(exc).__name__}"[:MAX_SCANNER_DETAIL_LEN]
 
     with store.portal_process_lock(data_dir):

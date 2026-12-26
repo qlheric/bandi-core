@@ -9,7 +9,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: bandi-fde:v1.2
+    image: bandi-fde:v2.4
     container_name: bandi-console
     restart: unless-stopped
     read_only: true
@@ -46,7 +46,7 @@ services:
       - "--no-open"
 
   bandi-portal:
-    image: bandi-fde:v1.2
+    image: bandi-fde:v2.4
     container_name: bandi-portal
     restart: unless-stopped
     read_only: true

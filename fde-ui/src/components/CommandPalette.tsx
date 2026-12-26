@@ -35,14 +35,46 @@ export function CommandPalette({
   const [query, setQuery] = useState('')
   const [activeIdx, setActiveIdx] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const prevFocusRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
     if (!open) return
+    prevFocusRef.current = document.activeElement as HTMLElement | null
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
     setQuery('')
     setActiveIdx(0)
     const t = window.setTimeout(() => inputRef.current?.focus(), 20)
-    return () => window.clearTimeout(t)
-  }, [open])
+    const onTrapKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault()
+        onClose()
+        return
+      }
+      if (ev.key !== 'Tab' || !panelRef.current) return
+      const focusables = panelRef.current.querySelectorAll<HTMLElement>(
+        'input, button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      )
+      if (focusables.length === 0) return
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      if (ev.shiftKey && document.activeElement === first) {
+        ev.preventDefault()
+        last.focus()
+      } else if (!ev.shiftKey && document.activeElement === last) {
+        ev.preventDefault()
+        first.focus()
+      }
+    }
+    window.addEventListener('keydown', onTrapKey)
+    return () => {
+      window.clearTimeout(t)
+      window.removeEventListener('keydown', onTrapKey)
+      document.body.style.overflow = prevOverflow
+      prevFocusRef.current?.focus?.()
+    }
+  }, [open, onClose])
 
   const allOptions = useMemo<PaletteItem[]>(() => {
     const out: PaletteItem[] = [
@@ -169,6 +201,7 @@ export function CommandPalette({
           }}
         >
           <m.div
+            ref={panelRef}
             className="palette"
             initial={MOTION_VARIANTS.palettePanel.initial}
             animate={MOTION_VARIANTS.palettePanel.animate}

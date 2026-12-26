@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import signal
@@ -20,7 +21,7 @@ import socket
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 
 MAX_WORKERS_ENV = "BANDI_HTTP_MAX_WORKERS"
 REQUEST_TIMEOUT_ENV = "BANDI_HTTP_REQUEST_TIMEOUT_S"
@@ -109,6 +110,8 @@ class BoundedConsoleHTTPServer(ThreadingHTTPServer):
         self._drain_event = threading.Event()
         self._draining: bool = False
         self._inflight: int = 0
+        self._active_requests: int = 0
+        self._uses_active_tracking: bool = False
         self._closed: bool = False
         self._pool = ThreadPoolExecutor(
             max_workers=self.max_workers,
@@ -126,7 +129,21 @@ class BoundedConsoleHTTPServer(ThreadingHTTPServer):
     @property
     def inflight_requests(self) -> int:
         with self._state_cond:
-            return self._inflight
+            return self._active_requests if self._uses_active_tracking else self._inflight
+
+    @contextlib.contextmanager
+    def track_active_request(self) -> Iterator[None]:
+        """精确追踪正在执行业务处理的 HTTP 请求（不把空闲 Keep-Alive 等候算作在途请求）。"""
+        with self._state_cond:
+            self._uses_active_tracking = True
+            self._active_requests += 1
+        try:
+            yield
+        finally:
+            with self._state_cond:
+                self._active_requests = max(0, self._active_requests - 1)
+                if self._active_requests == 0:
+                    self._state_cond.notify_all()
 
     @property
     def drain_event(self) -> threading.Event:
@@ -141,15 +158,15 @@ class BoundedConsoleHTTPServer(ThreadingHTTPServer):
             self._state_cond.notify_all()
 
     def wait_for_drain(self, timeout_s: float | None = None) -> bool:
-        """阻塞等待全部在途请求结束；超时返回 False，归零返回 True。"""
+        """阻塞等待全部在途活跃请求结束（不被空闲 Keep-Alive 连接卡死）；超时返回 False，归零返回 True。"""
         wait_limit = resolve_drain_timeout(timeout_s)
         deadline = time.monotonic() + wait_limit
         with self._state_cond:
-            while self._inflight > 0:
+            while (self._active_requests if self._uses_active_tracking else self._inflight) > 0:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
-                self._state_cond.wait(timeout=min(remaining, 0.2))
+                self._state_cond.wait(timeout=min(remaining, 0.1))
             return True
 
     def shutdown_gracefully(self, timeout_s: float | None = None) -> bool:

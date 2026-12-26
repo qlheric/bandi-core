@@ -445,6 +445,73 @@ def _next_action(
     return "等待客户验收签字"   # 兜底：理论不可达（ready ⇔ ac_ready ∧ approved）
 
 
+def _build_engagement_list_item(data_dir: Path, folder: Path) -> dict[str, Any] | None:
+    """构造单项目列表投影对象（供全量文件直读与 D-031 单行增量索引复用）。"""
+    engagement = _read_json(folder / "engagement.json")
+    if not engagement:
+        return None
+    engagement_id = str(engagement.get("engagement_id") or folder.name)
+    ard = _latest_ard(data_dir, engagement_id)
+    evidence = _evidence(data_dir, engagement_id)
+    packet = _packet(data_dir, engagement_id)
+    readiness = client_readiness(data_dir, engagement_id)
+    # TASK-102：三份门禁文件的只读摘要（无文件 → 三块 None，旧行为不变）
+    gates = _derive_gates(data_dir, engagement_id)
+    acs = list((ard or {}).get("acceptance") or [])
+    current_ac_digests = {
+        str(ac.get("ac_id") or ""): ac_content_digest(ac)
+        for ac in acs
+        if isinstance(ac, dict) and ac.get("ac_id")
+    }
+    valid_ac: set[str] = set()
+    for item in evidence:
+        if item.get("invalidated_by"):
+            continue
+        for ac in item.get("ac_ids") or []:
+            ac_key = str(ac)
+            if not _is_evidence_stale_for_ac(item, ac_key, current_ac_digests):
+                valid_ac.add(ac_key)
+    covered = sum(1 for ac in acs if str(ac.get("ac_id") or "") in valid_ac)
+    ard_ahead = _ard_revision_ahead_of_published(data_dir, engagement_id, ard)
+    shadow_summary = fde_poc_shadow.summarize_shadow_readiness(data_dir, engagement_id)
+    value_operate = fde_value_op.summarize_value_operate(data_dir, engagement_id)
+    vendor_gate = fde_vendor_gov.evaluate_vendor_gate(data_dir, engagement_id)
+    delivery_gates = _derive_delivery_gates(
+        ard=ard,
+        packet=packet,
+        covered=covered,
+        total=len(acs),
+        readiness=readiness,
+        gates=gates,
+        shadow_summary=shadow_summary,
+        value_operate=value_operate,
+        ard_revision_ahead_of_published=ard_ahead,
+        vendor_gate=vendor_gate,
+    )
+    return {
+        **engagement,
+        "latest_ard_version": int(ard.get("version") or 0) if ard else 0,
+        "ac_total": len(acs),
+        "ac_covered": covered,
+        "packet_status": _packet_status(packet, readiness),
+        "next_action": _next_action(
+            ard=ard, packet=packet, covered=covered, total=len(acs),
+            readiness=readiness, gates=gates,
+            ard_revision_ahead_of_published=ard_ahead,
+            shadow_summary=shadow_summary,
+            value_operate=value_operate,
+        ),
+        "readiness": readiness,
+        "delivery_gates": delivery_gates,
+        "ard_revision_ahead_of_published": ard_ahead,
+        # TASK-089/TASK-094：D-043 生命周期投影（派生字段，不改 raw engagement 字段）；
+        # 存在非空合法事件账时用 event_log 投影，否则回退 legacy stage 映射
+        "lifecycle": _engagement_lifecycle(data_dir, engagement, engagement_id),
+        # TASK-102：派生门禁摘要（只读；不写文件；损坏 fail-closed）
+        "gates": gates,
+    }
+
+
 def _list_engagements_from_files(data_dir: Path) -> list[dict[str, Any]]:
     """文件优先真源直读（D-031 SSOT）：始终直接遍历 `<data_dir>/fde/engagements/`。"""
     root = _engagement_root(data_dir)
@@ -454,71 +521,9 @@ def _list_engagements_from_files(data_dir: Path) -> list[dict[str, Any]]:
     for folder in sorted(root.iterdir(), key=lambda p: p.name):
         if not folder.is_dir():
             continue
-        engagement = _read_json(folder / "engagement.json")
-        if not engagement:
-            continue
-        engagement_id = str(engagement.get("engagement_id") or folder.name)
-        ard = _latest_ard(data_dir, engagement_id)
-        evidence = _evidence(data_dir, engagement_id)
-        packet = _packet(data_dir, engagement_id)
-        readiness = client_readiness(data_dir, engagement_id)
-        # TASK-102：三份门禁文件的只读摘要（无文件 → 三块 None，旧行为不变）
-        gates = _derive_gates(data_dir, engagement_id)
-        acs = list((ard or {}).get("acceptance") or [])
-        current_ac_digests = {
-            str(ac.get("ac_id") or ""): ac_content_digest(ac)
-            for ac in acs
-            if isinstance(ac, dict) and ac.get("ac_id")
-        }
-        valid_ac: set[str] = set()
-        for item in evidence:
-            if item.get("invalidated_by"):
-                continue
-            for ac in item.get("ac_ids") or []:
-                ac_key = str(ac)
-                if not _is_evidence_stale_for_ac(item, ac_key, current_ac_digests):
-                    valid_ac.add(ac_key)
-        covered = sum(1 for ac in acs if str(ac.get("ac_id") or "") in valid_ac)
-        ard_ahead = _ard_revision_ahead_of_published(data_dir, engagement_id, ard)
-        shadow_summary = fde_poc_shadow.summarize_shadow_readiness(data_dir, engagement_id)
-        value_operate = fde_value_op.summarize_value_operate(data_dir, engagement_id)
-        vendor_gate = fde_vendor_gov.evaluate_vendor_gate(data_dir, engagement_id)
-        delivery_gates = _derive_delivery_gates(
-            ard=ard,
-            packet=packet,
-            covered=covered,
-            total=len(acs),
-            readiness=readiness,
-            gates=gates,
-            shadow_summary=shadow_summary,
-            value_operate=value_operate,
-            ard_revision_ahead_of_published=ard_ahead,
-            vendor_gate=vendor_gate,
-        )
-        items.append(
-            {
-                **engagement,
-                "latest_ard_version": int(ard.get("version") or 0) if ard else 0,
-                "ac_total": len(acs),
-                "ac_covered": covered,
-                "packet_status": _packet_status(packet, readiness),
-                "next_action": _next_action(
-                    ard=ard, packet=packet, covered=covered, total=len(acs),
-                    readiness=readiness, gates=gates,
-                    ard_revision_ahead_of_published=ard_ahead,
-                    shadow_summary=shadow_summary,
-                    value_operate=value_operate,
-                ),
-                "readiness": readiness,
-                "delivery_gates": delivery_gates,
-                "ard_revision_ahead_of_published": ard_ahead,
-                # TASK-089/TASK-094：D-043 生命周期投影（派生字段，不改 raw engagement 字段）；
-                # 存在非空合法事件账时用 event_log 投影，否则回退 legacy stage 映射
-                "lifecycle": _engagement_lifecycle(data_dir, engagement, engagement_id),
-                # TASK-102：派生门禁摘要（只读；不写文件；损坏 fail-closed）
-                "gates": gates,
-            }
-        )
+        item = _build_engagement_list_item(data_dir, folder)
+        if item is not None:
+            items.append(item)
     return items
 
 

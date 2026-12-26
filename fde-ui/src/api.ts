@@ -80,6 +80,33 @@ type TokenPromptHandler = (reason: TokenPromptReason) => Promise<string | null>
 
 let tokenPromptHandler: TokenPromptHandler | null = null
 let tokenPromptPromise: Promise<string | null> | null = null
+/** v2.4.0：浏览器 HttpOnly Cookie 会话对应的内存态容器（绝不落 localStorage）。 */
+const browserAuthState: {
+  csrfToken: string
+  actor: { role: string; email: string; auth_kind: string; can_write: boolean } | null
+} = {
+  csrfToken: '',
+  actor: null,
+}
+
+export interface BrowserAuthConfig {
+  cookie_auth: boolean
+  csrf_header: string
+  oidc_pkce: {
+    enabled: boolean
+    client_id: string
+    scope: string
+    pkce_method: string
+  }
+}
+
+export function getBrowserAuthActor() {
+  return browserAuthState.actor
+}
+
+export function hasActiveBrowserAuth(): boolean {
+  return Boolean(browserAuthState.actor || storedConsoleToken())
+}
 
 function storedConsoleToken(): string {
   try {
@@ -189,6 +216,9 @@ async function requestJson<T>(
   if (token) {
     headers['X-Console-Token'] = token
   }
+  if (method !== 'GET' && browserAuthState.csrfToken) {
+    headers['X-FDE-CSRF'] = browserAuthState.csrfToken
+  }
   let payload: string | undefined
   if (method === 'POST') {
     headers['Content-Type'] = 'application/json'
@@ -206,18 +236,28 @@ async function requestJson<T>(
   const timeoutId = window.setTimeout(() => controller.abort(), 60000)
   let response: Response
   try {
-    response = await fetch(path, { method, headers, body: payload, signal: controller.signal })
+    response = await fetch(path, {
+      method,
+      headers,
+      credentials: 'same-origin',
+      body: payload,
+      signal: controller.signal,
+    })
   } finally {
     window.clearTimeout(timeoutId)
     externalSignal?.removeEventListener('abort', onExternalAbort)
   }
   if (response.status === 401) {
     if (!retried) {
-      const hadToken = Boolean(token)
+      const hadToken = Boolean(token || browserAuthState.actor)
       const entered = await promptForConsoleToken(hadToken ? 'retry_failed' : 'unauthorized')
       const value = entered === null ? '' : entered.trim()
       if (value) {
-        storeConsoleToken(value)
+        // 优先兑换为 HttpOnly Cookie 会话，旧后端 404 时无缝回退 header 令牌
+        const cookieOk = await loginWithConsoleTokenCookie(value)
+        if (!cookieOk) {
+          storeConsoleToken(value)
+        }
         if (method === 'GET') {
           return externalSignal
             ? requestJson<T>(path, true, 'GET', undefined, externalSignal)
@@ -239,8 +279,165 @@ async function requestJson<T>(
   return (await response.json()) as T
 }
 
-export async function listEngagements(): Promise<EngagementSummary[]> {
-  const payload = await getJson<{ items: EngagementSummary[] }>('/api/fde/engagements')
+export async function getAuthConfig(): Promise<BrowserAuthConfig | null> {
+  try {
+    const res = await fetch('/api/fde/auth/config', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    })
+    if (!res.ok) return null
+    return (await res.json()) as BrowserAuthConfig
+  } catch {
+    /* 认证配置探测失败时降级为标准控制台令牌弹窗 */
+    return null
+  }
+}
+
+export async function checkBrowserSession(): Promise<boolean> {
+  try {
+    const res = await fetch('/api/fde/auth/session', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    })
+    if (!res.ok) {
+      browserAuthState.csrfToken = ''
+      browserAuthState.actor = null
+      return false
+    }
+    const data = (await res.json()) as {
+      authenticated?: boolean
+      role?: string
+      email?: string
+      auth_kind?: string
+      can_write?: boolean
+      csrf_token?: string
+    }
+    if (data.authenticated) {
+      browserAuthState.csrfToken = String(data.csrf_token || '')
+      browserAuthState.actor = {
+        role: String(data.role || 'fde_lead'),
+        email: String(data.email || ''),
+        auth_kind: String(data.auth_kind || 'browser_cookie'),
+        can_write: Boolean(data.can_write),
+      }
+      return true
+    }
+    return false
+  } catch {
+    /* 会话探活失败时按未登录处理，由主请求触发认证流程 */
+    return false
+  }
+}
+
+export async function loginWithConsoleTokenCookie(token: string): Promise<boolean> {
+  try {
+    const res = await fetch('/api/fde/auth/session-login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'X-Console-Token': token,
+      },
+      body: '{}',
+    })
+    if (!res.ok) return false
+    const data = (await res.json()) as {
+      ok?: boolean
+      role?: string
+      email?: string
+      auth_kind?: string
+      can_write?: boolean
+      csrf_token?: string
+    }
+    if (data.ok) {
+      browserAuthState.csrfToken = String(data.csrf_token || '')
+      browserAuthState.actor = {
+        role: String(data.role || 'fde_lead'),
+        email: String(data.email || ''),
+        auth_kind: String(data.auth_kind || 'browser_cookie'),
+        can_write: Boolean(data.can_write),
+      }
+      // 成功换取 HttpOnly Cookie 后清掉浏览器明文 localStorage 令牌
+      storeConsoleToken('')
+      return true
+    }
+    return false
+  } catch {
+    /* 旧后端无 Cookie 兑换端点时返回 false，由调用方安全回退 header 令牌 */
+    return false
+  }
+}
+
+export async function redeemLoopbackBootstrap(rawToken: string): Promise<boolean> {
+  try {
+    const res = await fetch('/api/fde/auth/bootstrap-redeem', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: rawToken }),
+    })
+    if (!res.ok) return false
+    const data = (await res.json()) as {
+      ok?: boolean
+      role?: string
+      email?: string
+      auth_kind?: string
+      can_write?: boolean
+      csrf_token?: string
+    }
+    if (data.ok) {
+      browserAuthState.csrfToken = String(data.csrf_token || '')
+      browserAuthState.actor = {
+        role: String(data.role || 'fde_lead'),
+        email: String(data.email || ''),
+        auth_kind: String(data.auth_kind || 'loopback_bootstrap'),
+        can_write: Boolean(data.can_write),
+      }
+      storeConsoleToken('')
+      return true
+    }
+    return false
+  } catch {
+    /* 回环引导核销失败时回退常规令牌登录 */
+    return false
+  }
+}
+
+export async function logoutBrowserSession(): Promise<void> {
+  try {
+    const headers: Record<string, string> = { Accept: 'application/json' }
+    if (browserAuthState.csrfToken) headers['X-FDE-CSRF'] = browserAuthState.csrfToken
+    await fetch('/api/fde/auth/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers,
+      body: '{}',
+    })
+  } catch {
+    /* 静默清理本地状态 */
+  } finally {
+    browserAuthState.csrfToken = ''
+    browserAuthState.actor = null
+    storeConsoleToken('')
+  }
+}
+
+export async function listEngagements(filters?: {
+  q?: string
+  stage?: string
+  data_level?: string
+}): Promise<EngagementSummary[]> {
+  const params = new URLSearchParams()
+  if (filters?.q?.trim()) params.set('q', filters.q.trim())
+  if (filters?.stage?.trim()) params.set('stage', filters.stage.trim())
+  if (filters?.data_level?.trim()) params.set('data_level', filters.data_level.trim())
+  const qs = params.toString()
+  const payload = await getJson<{ items: EngagementSummary[] }>(
+    `/api/fde/engagements${qs ? `?${qs}` : ''}`,
+  )
   return payload.items ?? []
 }
 
@@ -1135,4 +1332,97 @@ export async function getPrototypeSafePreview(
   return getJson(
     `/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/prototypes/${encodeURIComponent(prototypeId)}/preview`,
   )
+}
+
+// ---------------------------------------------------------------- v2.4.0：补齐核心治理 UI 与浏览器 ZIP 下载
+
+export async function downloadHandoverBundleZip(
+  id: string,
+  includeInternal = false,
+): Promise<{ filename: string; bytes: number }> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  const token = storedConsoleToken()
+  if (token) headers['X-Console-Token'] = token
+  if (browserAuthState.csrfToken) headers['X-FDE-CSRF'] = browserAuthState.csrfToken
+  const res = await fetch(
+    `/api/fde/engagements/${encodeURIComponent(id)}/handover-bundle/download`,
+    {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers,
+      body: JSON.stringify({ include_internal: includeInternal }),
+    },
+  )
+  if (!res.ok) {
+    throw await errorFromResponse(res)
+  }
+  const blob = await res.blob()
+  const filename = `bandi-handover-${id}.zip`
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+  return { filename, bytes: blob.size }
+}
+
+export async function recordL3Acceptance(
+  id: string,
+  input: {
+    review_track: 'domain_replay' | 'dba_readiness'
+    replay_evidence_id: string
+    replay_evidence_sha256: string
+    replay_dataset_sha256: string
+    submitted_by: string
+    reviewer: string
+    reviewer_role: string
+    notes?: string
+  },
+): Promise<{ l3_acceptance: Record<string, unknown> }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/l3-acceptance`, input)
+}
+
+export async function renegotiateChangeQuota(
+  id: string,
+  input: {
+    new_max_free_changes: number
+    approved_by_client: string
+    sow_amendment_ref: string
+    reason: string
+  },
+): Promise<{ change_quota: Record<string, unknown> }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/change-quota/renegotiate`, input)
+}
+
+export async function executeEvalRun(
+  id: string,
+  input: {
+    suite_name: string
+    target_agent?: string
+    cases: Array<{
+      case_id: string
+      prompt?: string
+      output_text?: string
+      expected_substrings?: string[]
+      forbidden_substrings?: string[]
+    }>
+    record_evidence_ac_ids?: string[]
+  },
+): Promise<{ eval_run: Record<string, unknown> }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/eval-runs`, input)
+}
+
+export async function savePatrolConfig(
+  id: string,
+  input: {
+    suite_name: string
+    schedule: string
+    min_pass_rate: number
+    alert_webhook_ref?: string
+  },
+): Promise<{ patrol_config: Record<string, unknown> }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/patrol/config`, input)
 }

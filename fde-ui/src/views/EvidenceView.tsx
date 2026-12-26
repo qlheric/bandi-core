@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import type React from 'react'
 import {
   invalidateEvidence,
@@ -10,6 +10,10 @@ import {
 } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from '../components/ActionConfirmModal'
 import { AcWorkerPanel } from '../components/AcWorkerPanel'
+
+const GovernanceExtrasPanel = lazy(() =>
+  import('../components/GovernanceExtrasPanel').then((mod) => ({ default: mod.GovernanceExtrasPanel })),
+)
 import {
   effectivePacketStatus,
   EmptyState,
@@ -669,6 +673,10 @@ export function EvidenceView({
             <li>回滚演练验证</li>
           </ul>
         </Panel>
+
+        <Suspense fallback={<p className="note">正在加载进阶治理操作台…</p>}>
+          <GovernanceExtrasPanel detail={detail} onChanged={onChanged} onNotify={onNotify} />
+        </Suspense>
       </div>
     </div>
   )

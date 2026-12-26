@@ -38,6 +38,15 @@ def _fde_lock_path(target: Path) -> Path:
     return resolved.parent / ".fde.lock"
 
 
+def engagement_lock_path(data_dir: Path, engagement_id: str) -> Path:
+    """单项目级跨进程锁（存放在 `<data_dir>/fde/.locks/<eid>.lock`，不污染项目业务目录）。
+
+    严格锁序约定：`portal.lock` → `.fde.lock` → `.locks/<eid>.lock`。
+    """
+    clean = validate_safe_id(engagement_id, "engagement_id")
+    return Path(data_dir) / "fde" / ".locks" / f"{clean}.lock"
+
+
 def engagements_root(data_dir: Path) -> Path:
     return Path(data_dir) / "fde" / "engagements"
 
@@ -71,7 +80,7 @@ def save_engagement(data_dir: Path, item: Engagement) -> Path:
     _write(path, item.as_dict())
     from . import index_cache
 
-    index_cache.maybe_refresh_index_after_write(Path(data_dir))
+    index_cache.maybe_refresh_index_after_write(Path(data_dir), engagement_id=item.engagement_id)
     return path
 
 
@@ -85,7 +94,7 @@ def save_ard(data_dir: Path, item: ARD) -> Path:
     _write(path, item.as_dict())
     from . import index_cache
 
-    index_cache.maybe_refresh_index_after_write(Path(data_dir))
+    index_cache.maybe_refresh_index_after_write(Path(data_dir), engagement_id=item.engagement_id)
     return path
 
 
@@ -103,7 +112,7 @@ def save_evidence(data_dir: Path, item: Evidence) -> Path:
     _write(path, item.as_dict())
     from . import index_cache
 
-    index_cache.maybe_refresh_index_after_write(Path(data_dir))
+    index_cache.maybe_refresh_index_after_write(Path(data_dir), engagement_id=item.engagement_id)
     return path
 
 
@@ -123,7 +132,7 @@ def save_packet(data_dir: Path, item: GoLivePacket) -> Path:
     _write(path, item.as_dict())
     from . import index_cache
 
-    index_cache.maybe_refresh_index_after_write(Path(data_dir))
+    index_cache.maybe_refresh_index_after_write(Path(data_dir), engagement_id=item.engagement_id)
     return path
 
 

@@ -33,6 +33,29 @@ AUTO_REFRESH_ENV = "BANDI_FDE_INDEX_AUTO_REFRESH"
 _TRUTHY_FLAGS = frozenset({"1", "true", "yes", "on"})
 _CONTENT_HASH_MAX_BYTES = 32 * 1024
 _SKIP_SUFFIXES = (".lock", ".tmp")
+# 高频变动但不影响 list_engagements 列表投影的子目录（v2.4.0 精确收窄指纹范围，避免 AC 作业/台账写入导致缓存失效）
+_FINGERPRINT_SKIP_FIRST_SUBDIRS: frozenset[str] = frozenset(
+    {"ac-runs", "context-ledger", "eval-runs", "worker-jobs"}
+)
+_FINGERPRINT_SKIP_NESTED_PREFIXES: tuple[str, ...] = (
+    "external-receipts/raw/",
+    "plugins/snapshots/",
+)
+
+
+def _is_list_projection_rel(rel_posix: str) -> bool:
+    """判断 `<eid>/<subpath>` 是否会影响 `list_engagements` 列表投影。"""
+    parts = rel_posix.split("/")
+    if len(parts) < 2:
+        return True
+    sub_parts = parts[1:]
+    if sub_parts[0] in _FINGERPRINT_SKIP_FIRST_SUBDIRS:
+        return False
+    sub_rel = "/".join(sub_parts)
+    for prefix in _FINGERPRINT_SKIP_NESTED_PREFIXES:
+        if sub_rel.startswith(prefix):
+            return False
+    return True
 
 
 class IndexCacheError(ValueError):
@@ -79,6 +102,8 @@ def compute_source_fingerprint(data_dir: Path) -> str:
         if any(name_low.endswith(suf) for suf in _SKIP_SUFFIXES):
             continue
         rel = path.relative_to(eng_root).as_posix()
+        if not _is_list_projection_rel(rel):
+            continue
         files.append((rel, path))
     files.sort(key=lambda item: item[0])
 
@@ -435,12 +460,112 @@ def verify_index_parity(data_dir: Path) -> dict[str, Any]:
     }
 
 
-def maybe_refresh_index_after_write(data_dir: Path) -> None:
-    """写路径可选钩子：仅在启用 BANDI_FDE_INDEX_AUTO_REFRESH=1 时安全刷新索引，失败不阻断真源写入。"""
+def _item_to_row(item: dict[str, Any]) -> tuple[Any, ...]:
+    dg = item.get("delivery_gates") if isinstance(item.get("delivery_gates"), dict) else {}
+    return (
+        str(item.get("engagement_id") or ""),
+        str(item.get("tenant_id") or ""),
+        str(item.get("customer") or ""),
+        str(item.get("title") or ""),
+        str(item.get("stage") or ""),
+        str(item.get("data_level") or "L3"),
+        str(item.get("packet_status") or "missing"),
+        str(item.get("next_action") or ""),
+        int(item.get("ac_total") or 0),
+        int(item.get("ac_covered") or 0),
+        1 if dg.get("release_ready") else 0,
+        1 if dg.get("operate_ready") else 0,
+        1 if dg.get("client_approved") else 0,
+        json.dumps(item, ensure_ascii=False, sort_keys=True),
+    )
+
+
+def upsert_engagement_index(data_dir: Path, engagement_id: str) -> dict[str, Any]:
+    """O(1) 单项目增量刷新可丢弃 SQLite 索引（若索引不存在或损坏则自动回退全量 rebuild_index）。"""
+    from . import api as fde_api
+    from . import store as fde_store
+
+    root = Path(data_dir)
+    target = index_path(root)
+    if not target.is_file():
+        return rebuild_index(root)
+
+    with process_file_lock(_lock_path(root)):
+        if not target.is_file():
+            return rebuild_index(root)
+        eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        folder = fde_store.engagement_dir(root, eid)
+        item = fde_api._build_engagement_list_item(root, folder) if folder.is_dir() else None
+        fp = compute_source_fingerprint(root)
+        rebuilt_at = _now_iso()
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(target), timeout=5.0)
+            meta = _read_meta(conn)
+            if meta.get("schema_version") != str(SCHEMA_VERSION):
+                conn.close()
+                conn = None
+                return rebuild_index(root)
+            if item is None:
+                conn.execute("DELETE FROM engagements_index WHERE engagement_id = ?", (eid,))
+            else:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO engagements_index (
+                        engagement_id, tenant_id, customer, title, stage, data_level,
+                        packet_status, next_action, ac_total, ac_covered,
+                        release_ready, operate_ready, client_approved, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    _item_to_row(item),
+                )
+            cnt_row = conn.execute("SELECT COUNT(1) FROM engagements_index").fetchone()
+            cnt = int(cnt_row[0]) if cnt_row and cnt_row[0] is not None else 0
+            conn.executemany(
+                "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
+                [
+                    ("schema_version", str(SCHEMA_VERSION)),
+                    ("source_fingerprint", fp),
+                    ("rebuilt_at", rebuilt_at),
+                    ("engagement_count", str(cnt)),
+                ],
+            )
+            conn.commit()
+            return {
+                "index_file": str(target),
+                "schema_version": SCHEMA_VERSION,
+                "source_fingerprint": fp,
+                "engagement_count": cnt,
+                "rebuilt_at": rebuilt_at,
+                "incremental": True,
+                "engagement_id": eid,
+                "disposable": True,
+            }
+        except (sqlite3.Error, OSError, ValueError):
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+                conn = None
+            return rebuild_index(root)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+
+def maybe_refresh_index_after_write(data_dir: Path, *, engagement_id: str = "") -> None:
+    """写路径可选钩子：启用 BANDI_FDE_INDEX_AUTO_REFRESH=1 时优先 O(1) 增量更新单行，失败不阻断真源写入。"""
     if not is_auto_refresh_enabled():
         return
     try:
-        rebuild_index(Path(data_dir))
+        if engagement_id and index_path(Path(data_dir)).is_file():
+            upsert_engagement_index(Path(data_dir), engagement_id)
+        else:
+            rebuild_index(Path(data_dir))
     except Exception:  # noqa: BLE001 - 派生索引刷新失败绝不掩盖已落盘的文件真源
         pass
 
@@ -460,5 +585,6 @@ __all__ = [
     "maybe_refresh_index_after_write",
     "query_engagements_index",
     "rebuild_index",
+    "upsert_engagement_index",
     "verify_index_parity",
 ]

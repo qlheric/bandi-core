@@ -40,6 +40,7 @@ from . import (
     local_executor,
     local_readonly_tools,
     plugin_mount,
+    security_primitives,
     store,
     writer as fde_writer,
 )
@@ -57,10 +58,7 @@ REVIEW_DECISIONS: tuple[str, ...] = ("approved", "rejected")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SAFE_REL_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,239}$")
-_ABS_PATH_OR_PII_RE = re.compile(
-    r"(?:[A-Za-z]:\\|\\\\|/(?:Users|home|etc|var|root|tmp)/|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\b1[3-9]\d{9}\b)",
-    re.IGNORECASE,
-)
+_ABS_PATH_OR_PII_RE = security_primitives.ABS_PATH_ANYWHERE_RE
 
 WORKING_CONVENTIONS: tuple[str, ...] = (
     "1. 严格以本上下文包中的原始资料索引、现有事实与已确认记录为依据，严禁编造业务口径；",
@@ -106,8 +104,8 @@ def _clean_str(value: Any, label: str, *, required: bool = False, max_len: int =
 
 
 def _sanitize_external_text(text: str) -> str:
-    """剥离外部回执自由文本中的宿主机绝对路径、邮箱与手机号（防 PII 流入 Evidence/事件账）。"""
-    return _ABS_PATH_OR_PII_RE.sub("[REDACTED]", text)
+    """统一剥离外部回执自由文本中的密钥、宿主机绝对路径、邮箱、手机号（含中文紧贴）与身份证号。"""
+    return security_primitives.scrub_text_pii_and_secrets(text)
 
 
 def _validate_safe_external_artifact_ref(raw: Any) -> str:

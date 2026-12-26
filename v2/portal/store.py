@@ -30,7 +30,7 @@ if os.name == "nt":  # 跨进程锁：标准库实现（Windows msvcrt / 其它�
 else:
     import fcntl
 
-from v2.fde.fs_lock import atomic_write_json, process_file_lock
+from v2.fde.fs_lock import _os_lock as _fde_os_lock, _os_unlock as _fde_os_unlock, atomic_write_json, process_file_lock
 
 from .models import Invite, Session
 
@@ -102,24 +102,12 @@ _PROCESS_LOCKS: dict[str, list[int]] = {}
 
 
 def _os_lock(fd: int) -> None:
-    """阻塞获取 fd 上第 0 字节的排它锁（Windows LK_LOCK 约 10s 超时抛 OSError，循环重试直到拿到）。"""
-    if os.name == "nt":
-        while True:
-            os.lseek(fd, 0, os.SEEK_SET)
-            try:
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                return
-            except OSError:
-                continue  # 另一进程仍持锁：继续等待（持锁进程退出时 OS 自动释放）
-    fcntl.flock(fd, fcntl.LOCK_EX)
+    """复用统一跨进程文件锁（含 Windows 退避与有界超时，避免死循环占满 CPU）。"""
+    _fde_os_lock(fd)
 
 
 def _os_unlock(fd: int) -> None:
-    if os.name == "nt":
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-    else:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+    _fde_os_unlock(fd)
 
 
 @contextlib.contextmanager

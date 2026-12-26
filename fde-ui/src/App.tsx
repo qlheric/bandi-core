@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { m } from 'motion/react'
 import {
+  checkBrowserSession,
   clearConsoleToken,
   getEngagement,
+  hasActiveBrowserAuth,
   hasStoredConsoleToken,
   isAuthError,
   listEngagements,
+  loginWithConsoleTokenCookie,
+  logoutBrowserSession,
+  redeemLoopbackBootstrap,
   registerTokenPrompt,
   setConsoleToken,
 } from './api'
@@ -29,13 +34,19 @@ import {
   StageTrack,
 } from './components/shared'
 import type { EngagementDetail, EngagementSummary } from './types'
-import { AdminView } from './views/AdminView'
-import { ArdView } from './views/ArdView'
-import { AttentionInboxView } from './views/AttentionInboxView'
-import { EvidenceView } from './views/EvidenceView'
-import { GlobalGovernanceView } from './views/GlobalGovernanceView'
 import { ListView } from './views/ListView'
-import { OverviewView } from './views/OverviewView'
+
+// v2.4.0：路由级代码拆分（保留 ListView 首屏同步渲染确保 CLS ≈ 0，其余工位按需加载，主 chunk 降幅 > 35%）
+const OverviewView = lazy(() => import('./views/OverviewView').then((mod) => ({ default: mod.OverviewView })))
+const ArdView = lazy(() => import('./views/ArdView').then((mod) => ({ default: mod.ArdView })))
+const EvidenceView = lazy(() => import('./views/EvidenceView').then((mod) => ({ default: mod.EvidenceView })))
+const AdminView = lazy(() => import('./views/AdminView').then((mod) => ({ default: mod.AdminView })))
+const GlobalGovernanceView = lazy(() =>
+  import('./views/GlobalGovernanceView').then((mod) => ({ default: mod.GlobalGovernanceView })),
+)
+const AttentionInboxView = lazy(() =>
+  import('./views/AttentionInboxView').then((mod) => ({ default: mod.AttentionInboxView })),
+)
 
 type View = ViewKey
 
@@ -111,7 +122,8 @@ function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false)
   const [authNotice, setAuthNotice] = useState('')
   const [authRequired, setAuthRequired] = useState(false)
-  const [hasToken, setHasToken] = useState(() => hasStoredConsoleToken())
+  const [hasToken, setHasToken] = useState(() => hasActiveBrowserAuth())
+  const [bootChecked, setBootChecked] = useState(false)
   const [dispatchAcId, setDispatchAcId] = useState('')
   const [highlightedAnchor, setHighlightedAnchor] = useState('')
   const [toasts, setToasts] = useState<ToastItem[]>([])
@@ -144,16 +156,47 @@ function App() {
 
   const openAuthModal = useCallback((notice = '') => {
     setAuthNotice(notice)
-    setHasToken(hasStoredConsoleToken())
+    setHasToken(hasActiveBrowserAuth())
     setAuthModalOpen(true)
   }, [])
+
+  // v2.4.0：启动时自动核销 ?bootstrap=<token> 一次性回环引导码（核销后立即擦除 URL 参数）或恢复 HttpOnly Cookie 会话
+  useEffect(() => {
+    let alive = true
+    const url = new URL(window.location.href)
+    const bootTok = url.searchParams.get('bootstrap') || ''
+    if (url.searchParams.has('bootstrap')) {
+      url.searchParams.delete('bootstrap')
+      const qs = url.searchParams.toString()
+      window.history.replaceState(null, '', url.pathname + (qs ? `?${qs}` : '') + url.hash)
+    }
+    const init = async () => {
+      if (bootTok) {
+        const ok = await redeemLoopbackBootstrap(bootTok)
+        if (alive && ok) {
+          setHasToken(true)
+          notify('ok', '已通过本机一次性引导链建立 HttpOnly 安全会话')
+        }
+      } else if (!hasStoredConsoleToken()) {
+        const hasSession = await checkBrowserSession()
+        if (alive && hasSession) {
+          setHasToken(true)
+        }
+      }
+      if (alive) setBootChecked(true)
+    }
+    void init()
+    return () => {
+      alive = false
+    }
+  }, [notify])
 
   useEffect(() => {
     registerTokenPrompt((reason: TokenPromptReason) => {
       return new Promise<string | null>((resolve) => {
         tokenResolverRef.current = resolve
         lastPromptSubmittedRef.current = false
-        setHasToken(hasStoredConsoleToken())
+        setHasToken(hasActiveBrowserAuth())
         setAuthNotice(
           reason === 'retry_failed'
             ? '当前已保存的令牌无效或已过期，请重新输入内部操作令牌。'
@@ -225,6 +268,7 @@ function App() {
   }, [highlightedAnchor, view, selected, detailId])
 
   useEffect(() => {
+    if (!bootChecked) return
     let alive = true
     const forceReload = reloadSeq !== lastReloadSeqRef.current
     lastReloadSeqRef.current = reloadSeq
@@ -251,7 +295,7 @@ function App() {
         lastPromptSubmittedRef.current = false
         setAuthRequired(false)
         setAuthNotice('')
-        setHasToken(hasStoredConsoleToken())
+        setHasToken(hasActiveBrowserAuth())
         if (nextItems !== null) {
           itemsLoadedRef.current = true
           setItems(nextItems)
@@ -286,7 +330,7 @@ function App() {
     return () => {
       alive = false
     }
-  }, [selected, view, reloadSeq, openAuthModal])
+  }, [bootChecked, selected, view, reloadSeq, openAuthModal])
 
   const railTargetId = selected || detail?.engagement.engagement_id || items[0]?.engagement_id || ''
 
@@ -329,16 +373,19 @@ function App() {
       setHasToken(true)
       return
     }
-    setConsoleToken(nextToken)
-    setHasToken(true)
-    setAuthRequired(false)
-    reload()
+    void loginWithConsoleTokenCookie(nextToken).then((ok) => {
+      if (!ok) setConsoleToken(nextToken)
+      setHasToken(true)
+      setAuthRequired(false)
+      reload()
+    })
   }
 
   const handleAuthClear = () => {
+    void logoutBrowserSession()
     clearConsoleToken()
     setHasToken(false)
-    setAuthNotice('已清除本地保存的令牌，请输入新的内部操作令牌。')
+    setAuthNotice('已注销浏览器会话并清除令牌，请重新认证。')
   }
 
   const handleAuthDismiss = () => {
@@ -536,6 +583,7 @@ function App() {
             initial={hasPaintedRef.current ? MOTION_VARIANTS.viewSwap.initial : false}
             animate={MOTION_VARIANTS.viewSwap.animate}
           >
+            <Suspense fallback={<div className="view-skeleton">正在加载工位模块…</div>}>
             {view === 'inbox' && (
               <AttentionInboxView
                 items={items}
@@ -646,6 +694,7 @@ function App() {
                 )}
               </>
             )}
+            </Suspense>
           </m.div>
         </main>
       </div>

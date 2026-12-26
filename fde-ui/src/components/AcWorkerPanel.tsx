@@ -102,18 +102,100 @@ export function AcWorkerPanel({
       pollAbortRef.current = controller
       const token = ++pollRunRef.current
       let cursor = 0
+      let backoffMs = 1500
+      let lastJobSig = ''
       setTranscript([])
       setDrainingPaused(false)
+
+      // v2.4.0：优先订阅原生 ASGI SSE 事件流（EventSource 自动携带 HttpOnly Cookie），失败或不支持时平滑退回有界游标轮询
+      const trySse = async (): Promise<boolean> => {
+        if (typeof window.EventSource !== 'function') return false
+        return new Promise<boolean>((resolve) => {
+          const url = `/api/fde/engagements/${encodeURIComponent(eid)}/ac-runs/jobs/${encodeURIComponent(runId)}/stream`
+          const es = new EventSource(url)
+          let gotAnyEvent = false
+          const cleanup = () => {
+            es.close()
+            controller.signal.removeEventListener('abort', onAbort)
+          }
+          const onAbort = () => {
+            cleanup()
+            resolve(true)
+          }
+          controller.signal.addEventListener('abort', onAbort, { once: true })
+          es.addEventListener('step', (ev: MessageEvent) => {
+            if (pollRunRef.current !== token) {
+              cleanup()
+              resolve(true)
+              return
+            }
+            gotAnyEvent = true
+            try {
+              const parsed = JSON.parse(String(ev.data || '{}')) as AcWorkerJobEvent
+              if (typeof parsed.seq === 'number') {
+                cursor = Math.max(cursor, parsed.seq)
+                setTranscript((prev) => (prev.some((x) => x.seq === parsed.seq) ? prev : [...prev, parsed]))
+              }
+            } catch {
+              /* 忽略单条坏帧 */
+            }
+          })
+          es.addEventListener('done', (ev: MessageEvent) => {
+            gotAnyEvent = true
+            try {
+              const payload = JSON.parse(String(ev.data || '{}')) as { job?: AcWorkerJob }
+              if (payload.job) {
+                const job = payload.job
+                setActiveJob(job)
+                setRecentJobs((prev) => [job, ...prev.filter((j) => j.run_id !== job.run_id)].slice(0, 6))
+                if (job.status === 'awaiting_review') {
+                  const text = `异步作业 ${job.run_id} 已完成并进入待独立复核${job.ai_review_verdict ? `（跨家族 AI 实审：${job.ai_review_verdict}）` : ''}`
+                  setMsg(text)
+                  onNotifyRef.current?.('ok', text)
+                } else if (job.status === 'failed') {
+                  setErr(`作业执行失败：${job.error_message || job.error_code}`)
+                  setErrSeq((n) => n + 1)
+                } else if (job.status === 'cancelled') {
+                  setMsg(`作业 ${job.run_id} 已取消`)
+                  onNotifyRef.current?.('info', `作业 ${job.run_id} 已取消`)
+                }
+                onChangedRef.current?.()
+              }
+            } catch {
+              /* done 事件 JSON 解析失败时仍触发父级刷新以同步终态 */
+              onChangedRef.current?.()
+            }
+            cleanup()
+            resolve(true)
+          })
+          es.onerror = () => {
+            cleanup()
+            resolve(gotAnyEvent)
+          }
+        })
+      }
+
+      const sseFinished = await trySse()
+      if (sseFinished && pollRunRef.current === token) {
+        // 若 SSE 仅推送了部分步骤后断线，继续由有界轮询从 cursor 续传直到终态
+        if (controller.signal.aborted) return
+      }
+
       while (pollRunRef.current === token) {
         try {
           const res = await pollAcJobEvents(eid, runId, {
             after_seq: cursor,
-            wait_ms: 1500,
+            wait_ms: backoffMs,
             signal: controller.signal,
           })
           if (pollRunRef.current !== token) return
-          setActiveJob(res.job)
+          const jobSig = `${res.job.status}|${res.job.updated_at || ''}|${res.next_seq}`
+          if (jobSig !== lastJobSig) {
+            lastJobSig = jobSig
+            setActiveJob(res.job)
+          }
           if (res.events.length > 0) {
+            backoffMs = 1500
             setTranscript((prev) => {
               const seen = new Set(prev.map((e) => e.seq))
               const merged = [...prev]
@@ -123,6 +205,8 @@ export function AcWorkerPanel({
               return merged
             })
             cursor = res.next_seq
+          } else {
+            backoffMs = Math.min(3500, backoffMs + 500)
           }
           if (res.terminal) {
             setDrainingPaused(false)

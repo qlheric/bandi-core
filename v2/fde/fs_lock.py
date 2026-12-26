@@ -10,12 +10,20 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterator
+
+FILE_LOCK_TIMEOUT_ENV = "BANDI_FILE_LOCK_TIMEOUT_S"
+DEFAULT_FILE_LOCK_TIMEOUT_S = 30.0
+_WIN_LOCK_RETRY_ERRNOS: frozenset[int] = frozenset(
+    {errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLK", 36)}
+)
 
 if os.name == "nt":
     import msvcrt
@@ -39,16 +47,35 @@ def _key_rlock(key: str) -> threading.RLock:
         return lock
 
 
-def _os_lock(fd: int) -> None:
-    """阻塞获取 fd 第 0 字节的排它锁（Windows LK_LOCK 约 10s 超时重试）。"""
+def _resolve_lock_timeout(explicit: float | None = None) -> float:
+    raw = explicit if explicit is not None else os.environ.get(FILE_LOCK_TIMEOUT_ENV, "")
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_FILE_LOCK_TIMEOUT_S
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        return DEFAULT_FILE_LOCK_TIMEOUT_S
+    if val != val:
+        return DEFAULT_FILE_LOCK_TIMEOUT_S
+    return max(0.2, min(300.0, val))
+
+
+def _os_lock(fd: int, *, timeout_s: float | None = None) -> None:
+    """阻塞获取 fd 第 0 字节排它锁（Windows 区分暂态争用与致命 IO 错误，带 5ms 退避与有界超时）。"""
     if os.name == "nt":
+        deadline = time.monotonic() + _resolve_lock_timeout(timeout_s)
         while True:
             os.lseek(fd, 0, os.SEEK_SET)
             try:
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                 return
-            except OSError:
-                continue
+            except OSError as exc:
+                err_no = getattr(exc, "errno", None)
+                if err_no is not None and err_no not in _WIN_LOCK_RETRY_ERRNOS:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("获取跨进程文件锁超时") from exc
+                time.sleep(0.005)
     fcntl.flock(fd, fcntl.LOCK_EX)
 
 

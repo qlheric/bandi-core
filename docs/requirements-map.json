@@ -2605,6 +2605,50 @@
         "test_ac_ai_review_multi_step_local_model_succeeds_within_4_steps",
         "test_portal_attestation_isolation_auth_and_snapshot_stability"
       ]
+    },
+    {
+      "id": "R-FDE-V24-ENTERPRISE-SECURITY-ASGI",
+      "text": "v2.4.0 企业级安全原语（统一 CJK 脱敏/企业 CA/私网代理隔离/认证限流 429/脱敏 SIEM/令牌热重载/Keep-Alive 排空）、现代 Python ASGI 运行时（流式 Multipart 上传/GZip/真 SSE/OpenAPI 3.1/HttpOnly Cookie + OIDC PKCE + ES256）、O(1) 增量索引与双前端路由懒加载和治理 UI 闭环",
+      "refs": [
+        {
+          "file": "v2/fde/security_primitives.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/rate_limit.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/siem_sink.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/browser_auth.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/asgi_app.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/repository.py",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/GovernanceExtrasPanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-portal/src/portalPages.tsx",
+          "line": 1020
+        }
+      ],
+      "testIds": [
+        "test_v24_security_primitives_cjk_phone_secret_pki_and_siem",
+        "test_v24_plugins_endpoint_actor_attribution_rate_limit_hot_reload_and_drain",
+        "test_v24_incremental_index_cache_and_state_repository",
+        "test_v24_es256_oidc_and_asgi_streaming_upload_sse_cookie_openapi"
+      ]
     }
   ]
 }

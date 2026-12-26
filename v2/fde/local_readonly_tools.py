@@ -428,27 +428,25 @@ def _tool_search_text(workspace: Path, args: Mapping[str, Any], max_bytes: int) 
             st = fpath.stat()
             if st.st_size > MAX_SEARCH_FILE_BYTES:
                 continue
-            raw = fpath.read_bytes()
-        except OSError:
+            with fpath.open("rb") as bin_fh:
+                head = bin_fh.read(4096)
+            if b"\x00" in head:
+                continue
+            files_scanned += 1
+            with fpath.open("r", encoding="utf-8") as txt_fh:
+                for lineno, line in enumerate(txt_fh, start=1):
+                    hay = line if case_sensitive else line.lower()
+                    if needle in hay:
+                        preview = line.strip()[:160]
+                        item = {"path": rel, "line": lineno, "preview": preview}
+                        est = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+                        if len(matches) >= max_matches or used_bytes + est > max_bytes:
+                            truncated = True
+                            break
+                        matches.append(item)
+                        used_bytes += est
+        except (OSError, UnicodeDecodeError):
             continue
-        if b"\x00" in raw[:4096]:
-            continue
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        files_scanned += 1
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            hay = line if case_sensitive else line.lower()
-            if needle in hay:
-                preview = line.strip()[:160]
-                item = {"path": rel, "line": lineno, "preview": preview}
-                est = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
-                if len(matches) >= max_matches or used_bytes + est > max_bytes:
-                    truncated = True
-                    break
-                matches.append(item)
-                used_bytes += est
         if truncated:
             break
 

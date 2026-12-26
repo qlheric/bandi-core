@@ -202,6 +202,13 @@ class WriteLog:
         except OSError as exc:
             # 记账失败**不许**拖垮业务 ⇒ 只记 warning。
             LOGGER.warning("写操作流水落盘失败（已放弃这一条）：%s（%s）", self.path, exc)
+        # v2.4.0：可选脱敏 SIEM 外发（仅配置环境变量时激活，严格 fail-open）
+        try:
+            from v2.fde import siem_sink as _siem
+
+            _siem.emit_siem_event(row)
+        except Exception:  # noqa: BLE001 - SIEM 外发异常绝不阻断主链路
+            pass
         return rid
 
     # ─── 读 ──────────────────────────────────────────────────────────────

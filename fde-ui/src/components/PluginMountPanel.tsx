@@ -13,7 +13,13 @@ const STATUS_PILL: Record<string, string> = {
   corrupt: 'pill--bad',
 }
 
-export function PluginMountPanel({ detail }: { detail: EngagementDetail }) {
+export function PluginMountPanel({
+  detail,
+  embedded = false,
+}: {
+  detail: EngagementDetail
+  embedded?: boolean
+}) {
   const pm: PluginMountSummary | undefined = detail.plugin_mount
   const receipts = detail.external_receipts_summary
   const status = pm?.status ?? 'none'
@@ -22,8 +28,8 @@ export function PluginMountPanel({ detail }: { detail: EngagementDetail }) {
   const toolRunVerified = receipts?.verified_tool_run_count ?? 0
   const toolRunBlocking = receipts?.tool_run_blocking_count ?? 0
 
-  return (
-    <Panel kicker="PLUGIN SLOTS · LOCAL ONLY · TOOL RECEIPT" title="可插拔能力包与 ToolReceipt 治理态（v2.2+）">
+  const content = (
+    <>
       <div className="row-between" style={{ flexWrap: 'wrap', gap: '0.45rem', marginBottom: '0.55rem' }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem', alignItems: 'center' }}>
           <span className={`pill ${STATUS_PILL[status] ?? ''}`} data-testid="plugin-mount-status">
@@ -118,6 +124,13 @@ export function PluginMountPanel({ detail }: { detail: EngagementDetail }) {
           )}
         </>
       )}
+    </>
+  )
+
+  if (embedded) return content
+  return (
+    <Panel kicker="PLUGIN SLOTS · LOCAL ONLY · TOOL RECEIPT" title="可插拔能力包与 ToolReceipt 治理态（v2.2+）">
+      {content}
     </Panel>
   )
 }

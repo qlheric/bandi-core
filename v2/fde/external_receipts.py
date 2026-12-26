@@ -34,13 +34,13 @@ import re
 from typing import Any, Mapping, Sequence
 import unicodedata
 
-from . import plugin_mount, store
+from . import plugin_mount, security_primitives, store
 from .fs_lock import atomic_write_json, atomic_write_text, process_file_lock
 
 MAX_RECEIPT_BYTES = 2 * 1024 * 1024  # 2 MiB 硬上限
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_EMAIL_STRIP_RE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
-_ABS_PATH_RE = re.compile(r"(?:^[A-Za-z]:[\\/]|^/(?:Users|home|etc|var|opt|root|tmp|mnt|srv)/)", re.IGNORECASE)
+_EMAIL_STRIP_RE = security_primitives.EMAIL_RE
+_ABS_PATH_RE = security_primitives.ABS_PATH_ANYWHERE_RE
 
 RECEIPT_KIND_DATA_QUALITY = "data_quality"
 RECEIPT_KIND_VENDOR_EVAL = "vendor_eval"
@@ -153,17 +153,19 @@ def _sanitize_free_label(
     required: bool = False,
     max_len: int = 120,
 ) -> str:
-    """清洗外部回执自由文本标签：剥离宿主机绝对路径与明显邮箱，防经摘要或合规包外泄。"""
+    """清洗外部回执自由文本标签：剥离任意位置宿主机绝对路径、密钥与 PII，防经摘要或合规包外泄。"""
     text = _clean_str(value, label, required=required, max_len=max_len)
     if not text:
         return ""
     norm = unicodedata.normalize("NFKC", text)
-    if _ABS_PATH_RE.search(norm) or "\\" in norm:
+    if (
+        norm.startswith("/")
+        or (len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha())
+        or "\\" in norm
+    ):
         text = _safe_basename(norm)
-    norm2 = unicodedata.normalize("NFKC", text)
-    if _EMAIL_STRIP_RE.search(norm2):
-        text = _EMAIL_STRIP_RE.sub("redacted", norm2)
-    return text[:max_len]
+    cleaned = security_primitives.scrub_text_pii_and_secrets(text, max_len=None)
+    return cleaned[:max_len]
 
 
 def _optional_pos_float(value: Any, label: str) -> float | None:

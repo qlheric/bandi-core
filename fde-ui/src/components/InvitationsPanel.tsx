@@ -32,6 +32,7 @@ export function InvitationsPanel({
   const [role, setRole] = useState<'client_reviewer' | 'client_approver'>('client_reviewer')
   const [approvalRole, setApprovalRole] = useState<'' | 'business' | 'risk'>('')
   const [ttlHours, setTtlHours] = useState('24')
+  const [portalBaseUrl, setPortalBaseUrl] = useState('')
   const [issueBusy, setIssueBusy] = useState(false)
   const [issueErr, setIssueErr] = useState('')
   const [revokeBusy, setRevokeBusy] = useState('')
@@ -55,6 +56,7 @@ export function InvitationsPanel({
       role,
       approval_role: role === 'client_reviewer' ? '' : approvalRole,
       ttl_hours: ttl,
+      ...(portalBaseUrl.trim() ? { portal_base_url: portalBaseUrl.trim() } : {}),
     })
       .then((res) => {
         onSetIssued(res)
@@ -193,6 +195,17 @@ export function InvitationsPanel({
               value={ttlHours}
               onChange={(e) => setTtlHours(e.target.value)}
               data-testid="invite-ttl-input"
+            />
+          </label>
+          <label className="admin-field">
+            <span>客户门户公网地址（可选，留空用服务端默认）</span>
+            <input
+              type="url"
+              value={portalBaseUrl}
+              onChange={(e) => setPortalBaseUrl(e.target.value)}
+              placeholder="如 https://portal.customer.example"
+              autoComplete="off"
+              data-testid="invite-portal-base-url-input"
             />
           </label>
           {issueErr && <p className="admin-error">签发失败：{issueErr}</p>}

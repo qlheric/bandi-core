@@ -428,8 +428,8 @@ export function GovernanceAttestationCard({ attestation }: { attestation: Portal
       <div className="mono small dim" style={{ marginBottom: '0.6rem' }}>
         合规口径：{COMPLIANCE_PROFILE_LABEL[attestation.compliance_profile] || attestation.compliance_profile}
         {pm.active_bundle_sha256 ? ` · 能力快照 ${shortSha(pm.active_bundle_sha256)}` : ''}
-        {pm.requires_local_only ? ' · LOCAL ONLY' : ''}
-        {` · l3_acceptance=${String(rc.l3_acceptance)} · dba_reviewed=${String(rc.dba_reviewed)}`}
+        {pm.requires_local_only ? ' · 仅本地模型隔离' : ''}
+        {` · L3 独立复核：${rc.l3_acceptance ? '已签认' : '待签认'} · DBA 复核：${rc.dba_reviewed ? '已确认' : '待复核'}`}
       </div>
       {pm.status === 'corrupt' && (
         <div className="warn small" style={{ marginBottom: '0.6rem' }}>
@@ -676,6 +676,7 @@ export function ChangeRequestList({
 function CrCard({ cr, session, act }: { cr: ChangeRequest; session: SessionView; act: PortalAct }) {
   const [comment, setComment] = useState('')
   const [busy, setBusy] = useState(false)
+  const [pendingDecision, setPendingDecision] = useState<Decision | null>(null)
   const isApprover = session.role === 'client_approver'
   const ownCr = cr.submitted_by_email === session.email
   const canDecide = isApprover && cr.status === 'pending_approval' && !ownCr
@@ -687,6 +688,7 @@ function CrCard({ cr, session, act }: { cr: ChangeRequest; session: SessionView;
       `CR「${cr.title}」已${decision === 'approved' ? '批准' : '驳回'}`,
     )
     setBusy(false)
+    setPendingDecision(null)
     if (ok) setComment('')
   }
 
@@ -748,13 +750,28 @@ function CrCard({ cr, session, act }: { cr: ChangeRequest; session: SessionView;
             maxLength={2000}
           />
           <div className="btn-row">
-            <button type="button" className="btn btn-ok" disabled={busy} onClick={() => void decide('approved')}>
+            <button type="button" className="btn btn-ok" disabled={busy} onClick={() => setPendingDecision('approved')}>
               批准{session.approval_role ? `（${approvalRoleLabel(session.approval_role)}）` : ''}
             </button>
-            <button type="button" className="btn btn-bad" disabled={busy} onClick={() => void decide('rejected')}>
+            <button type="button" className="btn btn-bad" disabled={busy} onClick={() => setPendingDecision('rejected')}>
               驳回
             </button>
           </div>
+          <PortalConfirmDialog
+            open={pendingDecision !== null}
+            title={pendingDecision === 'rejected' ? `确认驳回变更单 ${cr.cr_id}` : `确认批准变更单 ${cr.cr_id}`}
+            description={
+              pendingDecision === 'rejected'
+                ? '驳回意见将写入不可篡改审批账本，不可直接撤销；变更请求将终止。'
+                : '批准决定将写入不可篡改审批账本，并按风险档位推进变更单生效。'
+            }
+            detailNote={`${cr.title}${comment.trim() ? ` · 备注：${comment.trim().slice(0, 80)}` : ' · 未填备注'}`}
+            confirmLabel={pendingDecision === 'rejected' ? '确认驳回变更单' : '确认批准变更单'}
+            tone={pendingDecision === 'rejected' ? 'bad' : 'ok'}
+            busy={busy}
+            onConfirm={() => pendingDecision && void decide(pendingDecision)}
+            onCancel={() => !busy && setPendingDecision(null)}
+          />
         </div>
       )}
       {isApprover && cr.status === 'pending_approval' && ownCr && (
@@ -1001,5 +1018,93 @@ export function UploadZone({
         </div>
       )}
     </Panel>
+  )
+}
+
+/** v2.4.0 三重防误操作 Go-Live 驳回区：仅轮到当前审批人时可见 + 必填理由≥10字 + 不可逆快照终结二次弹窗。 */
+export function GoLiveRejectBox({
+  snapshotSha,
+  stepLabel,
+  act,
+}: {
+  snapshotSha: string
+  stepLabel: string
+  act: PortalAct
+}) {
+  const [openForm, setOpenForm] = useState(false)
+  const [reason, setReason] = useState('')
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const trimmed = reason.trim()
+  const validReason = trimmed.length >= 10
+
+  const doReject = async () => {
+    if (busy || !validReason) return
+    setBusy(true)
+    const ok = await act(
+      () => api.decideGoLive(snapshotSha, 'rejected', trimmed),
+      `已以${stepLabel}身份驳回当前快照的 Go-Live 申请`,
+    )
+    setBusy(false)
+    setConfirmOpen(false)
+    if (ok) {
+      setReason('')
+      setOpenForm(false)
+    }
+  }
+
+  return (
+    <div style={{ marginTop: '0.75rem', paddingTop: '0.65rem', borderTop: '1px dashed var(--line)' }}>
+      {!openForm ? (
+        <button
+          type="button"
+          className="btn btn-ghost"
+          onClick={() => setOpenForm(true)}
+          data-testid="golive-open-reject-btn"
+        >
+          以{stepLabel}身份驳回本次上线（需填原因）
+        </button>
+      ) : (
+        <div className="otp-flow" data-testid="golive-reject-box">
+          <label className="otp-input">
+            <span className="mono small dim">驳回原因（必填，至少 10 个字；将永久记入不可篡改审批账本）</span>
+            <input
+              className="input"
+              placeholder="请写明整改要求或风险阻断项（≥10字）…"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              maxLength={2000}
+              disabled={busy}
+              data-testid="golive-reject-reason-input"
+            />
+          </label>
+          <div className="btn-row">
+            <button
+              type="button"
+              className="btn btn-bad"
+              disabled={busy || !validReason}
+              onClick={() => setConfirmOpen(true)}
+              data-testid="golive-reject-submit-btn"
+            >
+              {busy ? '提交中…' : `确认驳回（${trimmed.length}/10 字）`}
+            </button>
+            <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => setOpenForm(false)}>
+              取消
+            </button>
+          </div>
+          <PortalConfirmDialog
+            open={confirmOpen}
+            title={`不可逆操作：以${stepLabel}身份驳回 Go-Live`}
+            description="驳回后当前已发布快照（Snapshot）的上线审批流将立即终止且无法恢复；FDE 团队必须完成整改并重新发布新版本快照后方可重新发起审批。"
+            detailNote={`快照指纹 ${shortSha(snapshotSha)} · 驳回原因：${trimmed.slice(0, 100)}`}
+            confirmLabel="确认永久驳回本次快照"
+            tone="bad"
+            busy={busy}
+            onConfirm={() => void doReject()}
+            onCancel={() => !busy && setConfirmOpen(false)}
+          />
+        </div>
+      )}
+    </div>
   )
 }

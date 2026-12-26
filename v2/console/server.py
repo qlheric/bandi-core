@@ -452,6 +452,26 @@ class ConsoleApp:
         self._approvals_lock = threading.Lock()
         # v1.2.0：云原生脱敏 Prometheus 请求计数注册表（低基数 method + status_class）
         self.metrics_registry = observability_mod.RequestMetricsRegistry()
+        self._worker_runtime: Any = None
+        self._worker_runtime_lock = threading.Lock()
+
+    def get_worker_runtime(self) -> Any:
+        """与 FdeApp 对齐：懒加载 FDE 隔离异步 Worker 运行时。"""
+        from v2.fde import worker_runtime as _wr
+
+        with self._worker_runtime_lock:
+            if self._worker_runtime is None:
+                rt = _wr.WorkerRuntime(Path(self.data_dir))
+                rt.recover_orphaned_jobs()
+                self._worker_runtime = rt
+            return self._worker_runtime
+
+    def shutdown_worker_runtime(self) -> None:
+        with self._worker_runtime_lock:
+            rt = self._worker_runtime
+            self._worker_runtime = None
+        if rt is not None:
+            rt.shutdown(wait=False)
 
     def pending_approvals(self) -> tuple[list[dict[str, Any]], list[str]]:
         """待审批列表（本地∪M1；30 秒缓存；health 与 /api/approvals 共用同一次抓取）。"""
@@ -1602,7 +1622,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         """
         actor = self._resolve_request_actor()
         if actor is not None:
-            if not actor.can_write:
+            is_ac_review_route = (
+                method == "POST"
+                and len(parts) == 7
+                and parts[:3] == ["api", "fde", "engagements"]
+                and parts[4] == "ac-runs"
+                and parts[6] == "review"
+            )
+            if not actor.can_write and not (is_ac_review_route and actor.role == "reviewer"):
                 self.app.get_write_log().append(
                     "write.denied",
                     actor=actor.actor_label,
@@ -3137,9 +3164,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         * `before` / `after` —— 前后状态（**只放业务字段，不放任何凭据**）。
         """
         duration_ms = int((time.monotonic() - started) * 1000)
+        actor_ctx = getattr(self, "_console_actor", None)
+        actor_label = (
+            str(actor_ctx.actor_label)
+            if isinstance(actor_ctx, team_auth_mod.ActorContext) and actor_ctx.actor_label
+            else "console-token"
+        )
         write_log.append(
             action,
-            actor="console-token",
+            actor=actor_label,
             target={},
             before=before,
             after=after,

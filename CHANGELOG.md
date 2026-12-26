@@ -3,6 +3,20 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v2.4.0] - 2026-12-26
+
+### Enterprise Security Base, Modern Python ASGI Runtime & Dual-Frontend UX Overhaul
+- **Unified security primitives & P0 bug elimination (`v2/fde/security_primitives.py`, `v2/fde/observability_lite.py`, `v2/fde/http_app.py`)**:
+  - Unified CJK-safe phone/ID/secret/unanchored-path scrubbing across `plugin_mount`, `worker_spi`, `ac_worker`, and `external_receipts`; added `BANDI_CA_BUNDLE` enterprise custom CA support (fail-closed on missing/invalid bundle) and automatic loopback/private-net `ProxyHandler({})` isolation.
+  - Fixed `GET /api/fde/engagements/{eid}/plugins` HTTP 500 `NameError`, preserved real authenticated `actor.actor_label` in write-log completions, enforced universal `413 payload_too_large` + `Connection: close` on oversize POST bodies, decoupled `BoundedConsoleHTTPServer.wait_for_drain()` from idle Keep-Alive sockets, added mtime-based token file hot-reload, converted `local_readonly_tools._tool_search_text` to line-by-line streaming, removed shadowed duplicate `record-evidence` route, and decoupled `v2/fde/http_app.py` from legacy `v2.console.tasks`/`policy` via `observability_lite.py`.
+- **Enterprise HA, rate-limiting, SIEM, incremental index & storage seam**:
+  - Added `v2/fde/rate_limit.py` (per-IP sliding-window 429 + `Retry-After` on auth & Portal invite brute-force), `v2/fde/siem_sink.py` (optional fail-open scrubbed JSONL/Webhook SIEM emitter), Windows lock backoff/timeout in `fs_lock.py`, narrowed `index_cache.compute_source_fingerprint` (ignoring high-churn `ac-runs`/`context-ledger`/`eval-runs`) + O(1) `upsert_engagement_index`, thin `v2/fde/repository.py` (`StateRepository` / `FileStateRepository`), K8s/Helm `portal replicas: 2` + `preStop` hooks, and moved `lark-oapi` to optional `[legacy-feishu]` extra.
+- **Modern Python ASGI runtime, streaming upload, real SSE & OIDC PKCE + ES256 (`v2/fde/asgi_app.py`, `v2/fde/browser_auth.py`, `v2/fde/sso_oidc.py`)**:
+  - Added FastAPI/Starlette + Uvicorn ASGI runtime (`scripts/fde_server.py` default, `--legacy-http` fallback) with selective GZip, zero-OOM 64 KiB streaming multipart Portal upload (`POST /api/portal/uploads/stream` + `receive_upload_from_path`), native real SSE worker event stream (`GET .../jobs/{run_id}/stream`), browser handover ZIP download (`POST .../handover-bundle/download`), OpenAPI 3.1 (`GET /api/fde/openapi.json`), `ES256` ECDSA JWKS verification, `HttpOnly` cookie sessions + `X-FDE-CSRF`, Enterprise OIDC Auth Code + PKCE (`S256`), and SMB single-use loopback bootstrap URLs.
+- **Dual-frontend polish, route code-splitting & missing UI closure (`fde-ui/`, `fde-portal/`)**:
+  - `fde-ui`: Fixed missing `--ink-dim`/`.error-banner`/`.kv`/`.muted`/`.mono`/`.toast__action` CSS tokens & `@media (max-width: 820px)` breakpoints, removed duplicate `<Panel>` wrapper on `PluginMountPanel`, added `CommandPalette` focus trap + scroll lock, role-gated `TeamGovernancePanel` operator fetch, added `portal_base_url` in `InvitationsPanel`, split routes via `React.lazy` reducing main bundle from `158.38 kB` to **`108.61 kB` gzip**, upgraded `AcWorkerPanel` to native SSE + polling backoff, added search/filter bar, pure-SVG telemetry charts, browser ZIP download, and lazy `GovernanceExtrasPanel` (`EvalRun`, `Patrol Config`, `L3 Acceptance`, `Change Quota`).
+  - `fde-portal`: Switched uploads to streaming multipart with automatic fallback, added 3-guardrail `GoLiveRejectBox` (approver turn + ≥10-char reason + irreversible confirm modal), fixed 401 session-expired loop, added CR approve/reject confirm modal, replaced raw `l3_acceptance=false` strings with executive Chinese status labels, and kept `App.tsx` at `595` lines (`< 600`) and `101.77 kB` gzip (`<= 107.17 kB`).
+
 ## [v2.3.0] - 2026-12-26
 
 ### Local L3 Reasoning Adapter, Dual-Frontend Plugin/Governance Visibility & Client Portal Sanitized Attestation

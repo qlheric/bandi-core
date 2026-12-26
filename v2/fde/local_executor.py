@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from . import local_readonly_tools as readonly_tools
-from . import secret_provider
+from . import secret_provider, security_primitives
 from .fs_lock import atomic_write_text
 
 LOCAL_LLM_BASE_URL_ENV = "BANDI_LOCAL_LLM_BASE_URL"
@@ -375,7 +375,13 @@ def _post_chat_completions(
         headers["Authorization"] = f"Bearer {cfg['api_key']}"
     body = json.dumps(request_payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST", headers=headers)
-    open_fn = opener or urllib.request.urlopen
+    try:
+        open_fn = opener or security_primitives.build_enterprise_opener(
+            target_url=url,
+            allow_proxy=False,
+        )
+    except security_primitives.EnterpriseSecurityError as exc:
+        raise LocalExecutorError(exc.code, str(exc)) from None
     try:
         with open_fn(req, timeout=timeout_s) as resp:
             status = int(getattr(resp, "status", 200) or 200)
@@ -829,7 +835,23 @@ def probe_local_endpoint(
     if cfg["api_key"]:
         headers["Authorization"] = f"Bearer {cfg['api_key']}"
     req = urllib.request.Request(url, method="GET", headers=headers)
-    open_fn = opener or urllib.request.urlopen
+    try:
+        open_fn = opener or security_primitives.build_enterprise_opener(
+            target_url=url,
+            allow_proxy=False,
+            env=env,
+        )
+    except security_primitives.EnterpriseSecurityError as exc:
+        return {
+            "configured": True,
+            "reachable": False,
+            "executor": cfg["executor"],
+            "base_url_host": cfg["base_url_host"],
+            "model": cfg["model"],
+            "models_count": 0,
+            "error_code": exc.code,
+            "error": str(exc),
+        }
 
     try:
         with open_fn(req, timeout=min(float(timeout_s), cfg["timeout_s"])) as resp:
