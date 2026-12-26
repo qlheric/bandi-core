@@ -504,9 +504,35 @@ def authenticate_session(
             raise SessionError("expired", "会话已过期")
 
         if touch:
-            session.last_seen_at = _iso(ts)
-            session.idle_expires_at = _iso(min(ts + SESSION_IDLE_DELTA, absolute))
-            store.save_session(data_dir, session)
+            ha_repo = store._ha_repo(data_dir)
+            if ha_repo is not None:
+                from v2.fde.pg_repository import HaStorageError
+
+                for _attempt in range(3):
+                    cur_doc, ver = ha_repo.get_document_with_version("portal_session", session.session_id)
+                    if not isinstance(cur_doc, dict) or ver <= 0:
+                        raise SessionError("not_found", "会话不存在")
+                    fresh = Session.from_dict(cur_doc)
+                    if fresh.revoked_at:
+                        raise SessionError("revoked", "会话已撤销")
+                    fresh.last_seen_at = _iso(ts)
+                    fresh.idle_expires_at = _iso(min(ts + SESSION_IDLE_DELTA, _parse(fresh.absolute_expires_at)))
+                    try:
+                        store.save_session(data_dir, fresh, expected_version=ver)
+                        session = fresh
+                        break
+                    except HaStorageError as exc:
+                        if exc.code == "version_conflict" and _attempt < 2:
+                            continue
+                        # 冲突后复查是否已被并发撤销，严禁覆盖撤销态复活会话
+                        latest = ha_repo.get_document("portal_session", session.session_id)
+                        if isinstance(latest, dict) and latest.get("revoked_at"):
+                            raise SessionError("revoked", "会话已撤销") from None
+                        break
+            else:
+                session.last_seen_at = _iso(ts)
+                session.idle_expires_at = _iso(min(ts + SESSION_IDLE_DELTA, absolute))
+                store.save_session(data_dir, session)
     return session
 
 
@@ -531,13 +557,35 @@ def revoke_invite(
     """撤销邀请及其全部未撤销会话；幂等（已撤销不改 revoked_at、不重复写 invite_revoked）。"""
     ts = _now(now)
     with store.portal_process_lock(data_dir):
+        ha_repo = store._ha_repo(data_dir)
+        from v2.fde.pg_repository import HaStorageError
+
         invite = store.load_invite(data_dir, invite_id)
         if invite is None:
             raise InviteError("not_found", f"邀请不存在：{invite_id}")
 
         if not invite.revoked_at:
-            invite.revoked_at = _iso(ts)
-            store.save_invite(data_dir, invite)
+            if ha_repo is not None:
+                for _attempt in range(4):
+                    cur_doc, ver = ha_repo.get_document_with_version("portal_invite", invite_id)
+                    if not isinstance(cur_doc, dict) or ver <= 0:
+                        raise InviteError("not_found", f"邀请不存在：{invite_id}")
+                    fresh_inv = Invite.from_dict(cur_doc)
+                    if fresh_inv.revoked_at:
+                        invite = fresh_inv
+                        break
+                    fresh_inv.revoked_at = _iso(ts)
+                    try:
+                        store.save_invite(data_dir, fresh_inv, expected_version=ver)
+                        invite = fresh_inv
+                        break
+                    except HaStorageError as exc:
+                        if exc.code == "version_conflict" and _attempt < 3:
+                            continue
+                        raise
+            else:
+                invite.revoked_at = _iso(ts)
+                store.save_invite(data_dir, invite)
             append_audit(
                 data_dir,
                 action="invite_revoked",
@@ -550,12 +598,33 @@ def revoke_invite(
                 now=ts,
             )
 
-        # 无论邀请是否本次才撤销，都把名下仍有效的会话补撤（D-053）
+        # 无论邀请是否本次才撤销，都把名下仍有效的会话补撤（D-053，HA 模式走 CAS 重试防与 touch 冲突）
         for session in list(store.iter_sessions(data_dir)):
             if session.invite_id != invite.invite_id or session.revoked_at:
                 continue
-            session.revoked_at = _iso(ts)
-            store.save_session(data_dir, session)
+            if ha_repo is not None:
+                revoked_now = False
+                for _attempt in range(4):
+                    cur_s, s_ver = ha_repo.get_document_with_version("portal_session", session.session_id)
+                    if not isinstance(cur_s, dict) or s_ver <= 0:
+                        break
+                    fresh_s = Session.from_dict(cur_s)
+                    if fresh_s.revoked_at:
+                        break
+                    fresh_s.revoked_at = _iso(ts)
+                    try:
+                        store.save_session(data_dir, fresh_s, expected_version=s_ver)
+                        revoked_now = True
+                        break
+                    except HaStorageError as exc:
+                        if exc.code == "version_conflict" and _attempt < 3:
+                            continue
+                        raise
+                if not revoked_now:
+                    continue
+            else:
+                session.revoked_at = _iso(ts)
+                store.save_session(data_dir, session)
             append_audit(
                 data_dir,
                 action="session_revoked",

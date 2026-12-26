@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import threading
 import urllib.parse
 import uuid
 from typing import Any, Callable, Mapping
@@ -259,6 +260,8 @@ class PostgresStateRepository:
         self._sqlite_path = Path(sqlite_path) if sqlite_path is not None else None
         self._pool: Any = None
         self._pool_timeouts: int = 0
+        self._tx_lock = threading.Lock()
+        self._active_tx_conns: set[int] = set()
         self._pool_min_size = max(1, min(16, int(pool_min_size))) if pool_min_size is not None else _env_int(PG_POOL_MIN_ENV, 1, 1, 16)
         raw_max = int(pool_max_size) if pool_max_size is not None else _env_int(PG_POOL_MAX_ENV, 8, 1, 64)
         self._pool_max_size = max(self._pool_min_size, min(64, raw_max))
@@ -404,6 +407,8 @@ class PostgresStateRepository:
             except Exception:
                 self._release_conn(conn, rollback_if_pooled=True)
                 raise
+        with self._tx_lock:
+            self._active_tx_conns.add(id(conn))
         return conn
 
     def _open_read(self) -> Any:
@@ -426,9 +431,21 @@ class PostgresStateRepository:
             cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(lock_key),))
 
     def _close_tx(self, conn: Any, *, commit: bool) -> None:
+        cid = id(conn)
+        with self._tx_lock:
+            if cid not in self._active_tx_conns:
+                return
+            self._active_tx_conns.discard(cid)
         try:
             if commit:
-                conn.commit()
+                try:
+                    conn.commit()
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise
             else:
                 conn.rollback()
         finally:
@@ -903,10 +920,10 @@ class PostgresStateRepository:
             out.append({**doc, "storage_version": int(ver), "updated_at": str(upd)})
         return out
 
-    def save_ard(self, item: ARD) -> Path:
+    def save_ard(self, item: ARD, *, expected_version: int | None = None) -> Path:
         eid = fde_store.validate_safe_id(item.engagement_id, "engagement_id")
         key = f"{eid}:v{int(item.version)}"
-        self._put_doc("ard", key, eid, asdict(item))
+        self._put_doc("ard", key, eid, asdict(item), expected_version=expected_version)
         return Path(f"pg://ard/{key}")
 
     def load_ard(self, engagement_id: str, version: int) -> ARD:
@@ -924,11 +941,11 @@ class PostgresStateRepository:
         )
         return ARD(**data)
 
-    def save_evidence(self, item: Evidence) -> Path:
+    def save_evidence(self, item: Evidence, *, expected_version: int | None = None) -> Path:
         eid = fde_store.validate_safe_id(item.engagement_id, "engagement_id")
         ev_id = fde_store.validate_safe_id(item.evidence_id, "evidence_id")
         key = f"{eid}:{ev_id}"
-        self._put_doc("evidence", key, eid, asdict(item))
+        self._put_doc("evidence", key, eid, asdict(item), expected_version=expected_version)
         return Path(f"pg://evidence/{key}")
 
     def load_evidence(self, engagement_id: str, evidence_id: str) -> Evidence:
@@ -1313,6 +1330,38 @@ class PostgresStateRepository:
             if isinstance(parsed, dict):
                 out.append(parsed)
         return out, last_seq
+
+    def read_recent_run_events(
+        self,
+        engagement_id: str,
+        run_id: str,
+        *,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """按 seq 倒序有界分页读取最近事件（SQL LIMIT，杜绝全表扫入内存）。"""
+        eid = str(engagement_id or "").strip()
+        rid = str(run_id or "").strip()
+        cap = max(1, min(2000, int(limit)))
+        conn = self._open_read()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT payload_json FROM bandi_run_events "
+                    "WHERE engagement_id = ? AND run_id = ? "
+                    "ORDER BY seq DESC LIMIT ?"
+                ),
+                (eid, rid, cap),
+            )
+            rows = cur.fetchall()
+        finally:
+            self._close_read(conn)
+        out: list[dict[str, Any]] = []
+        for (raw_json,) in rows:
+            parsed = json.loads(str(raw_json))
+            if isinstance(parsed, dict):
+                out.append(parsed)
+        return out
 
     def verify_event_chain(self, engagement_id: str) -> dict[str, Any]:
         """全链逐条重算 SHA-256 与 prev_hash 连续性校验（与 v2/fde/events.py 100% 同构）。"""

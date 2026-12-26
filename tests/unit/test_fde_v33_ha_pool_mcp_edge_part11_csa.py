@@ -212,7 +212,8 @@ def test_pg_repository_pool_lookup_hash_ttl_gc_and_portal_cas(
         signer_display_name="张质控",
     )
     assert rec.signature_meaning == "qa_release"
-    assert repo.get_document("portal_approval_fence", f"eng-ha-zero-disk:ac:AC-1:{sha}") is not None
+    # AC 原子租约锁在成功提交后必须释放，不留孤儿锁
+    assert repo.get_document("portal_ac_lease", f"eng-ha-zero-disk:ac:AC-1:{sha}") is None
     repo.close()
 
 
@@ -551,3 +552,223 @@ def test_v33_frontend_budgets_part11_csa_ha_telemetry_and_retired_clean() -> Non
 
     clean_report = audit_legacy_retirement.verify_retired_clean(REPO_ROOT)
     assert clean_report["ok"] is True, f"检出遗留残留：{clean_report['findings']}"
+
+
+# =====================================================================
+# 6. 双模型红队复审回归测试（Claude + DSH 全部 P0/P1/P2 发现实测闭环）
+# =====================================================================
+
+
+def test_redteam_v33_dispatch_approval_gate_scope_queue_and_part11_attribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import concurrent.futures
+    from v2.console import tasks as tasks_mod
+    from v2.fde import team_auth
+
+    monkeypatch.setenv("BANDI_CONSOLE_TOKEN", _TEST_TOKEN)
+    db_file = tmp_path / "ha_redteam.sqlite"
+    monkeypatch.setenv("BANDI_STORAGE_BACKEND", "sqlite_ha")
+    monkeypatch.setenv("BANDI_SQLITE_HA_PATH", str(db_file))
+    fde_repo.reset_active_repository_cache()
+    try:
+        eid = "eng-redteam-v33"
+        sha = _seed_pharma_engagement(tmp_path, eid)
+
+        # 1) [P0] 高风险未批准任务 POST /api/dispatch 必须 409 approval_required（R3/PEP 审批门）
+        high_task = tasks_mod.create_task(
+            tmp_path,
+            title="生产配置变更",
+            risk="high",
+            engagement_id=eid,
+            data_level="L3",
+        )["task"]
+        assert high_task.get("approved") is not True
+
+        app = fde_http.FdeApp(
+            data_dir=tmp_path,
+            job_worker_factory=lambda _prof: (lambda _p: {"ok": True, "text": "done"}),
+        )
+        client = TestClient(fde_asgi.create_asgi_app(app, portal_only=False))
+        hdrs = {"X-Console-Token": _TEST_TOKEN}
+
+        r_high = client.post(
+            "/api/dispatch",
+            headers=hdrs,
+            json={"task_id": high_task["id"], "prompt": "run high risk", "data_level": "L1"},
+        )
+        assert r_high.status_code == 409
+        assert r_high.json()["error"]["code"] == "approval_required"
+
+        # 2) [P1] 绑定任务密级不可被请求体降级（L3 任务传 body data_level=L1 仍被同步 403 阻断）
+        l3_task = tasks_mod.create_task(
+            tmp_path,
+            title="低风险但L3任务",
+            risk="low",
+            engagement_id=eid,
+            data_level="L3",
+        )["task"]
+        r_downgrade = client.post(
+            "/api/dispatch",
+            headers=hdrs,
+            json={"task_id": l3_task["id"], "prompt": "try downgrade", "data_level": "L1"},
+        )
+        assert r_downgrade.status_code == 403
+        assert r_downgrade.json()["error"]["code"] == "data_level_blocked"
+
+        # 3) [P1] GET /api/jobs/{job_id} 受操作员 engagement_scopes 隔离（跨项目 403）
+        fde_writer.create_engagement(
+            tmp_path,
+            tenant_id="tenant-l1",
+            engagement_id="eng-l1-open",
+            customer="演示",
+            title="L1",
+            data_level="L1",
+        )
+        r_ok_disp = client.post(
+            "/api/dispatch",
+            headers=hdrs,
+            json={"engagement_id": "eng-l1-open", "prompt": "hello l1", "data_level": "L1"},
+        )
+        assert r_ok_disp.status_code == 202
+        job_id = r_ok_disp.json()["job_id"]
+        op_scoped = team_auth.create_operator(
+            tmp_path,
+            operator_id="op-scoped-v33",
+            name="受限操作员",
+            email="scoped@bandi.example",
+            role="fde",
+            engagement_scopes=[eid],
+        )
+        r_job_forbid = client.get(f"/api/jobs/{job_id}", headers={"X-Console-Token": op_scoped["token"]})
+        assert r_job_forbid.status_code == 403
+        assert r_job_forbid.json()["error"]["code"] == "engagement_scope_forbidden"
+
+        # 4) [P1] Part 11 签署人显示名防伪造：即使请求体传伪造姓名 "QA Director"，服务端严格绑定 session.name
+        inv = portal_auth.issue_invite(
+            tmp_path,
+            engagement_id=eid,
+            email="real.signer@pharma.example",
+            name="王真实签署人",
+            role="client_approver",
+            approval_role="business",
+            created_by="fde@bandi.example",
+        )
+        r_red = client.post("/api/portal/auth/redeem", json={"token": inv.token})
+        assert r_red.status_code == 200
+        p_hdrs = {"X-Portal-CSRF": r_red.json()["csrf_token"]}
+        r_spoof = client.post(
+            "/api/portal/approvals/ac",
+            headers=p_hdrs,
+            json={
+                "ac_id": "AC-1",
+                "decision": "approved",
+                "snapshot_sha256": sha,
+                "signature_meaning": "approval",
+                "signer_display_name": "伪造的质量总监",
+            },
+        )
+        assert r_spoof.status_code == 200
+        assert r_spoof.json()["approval"]["signer_display_name"] == "王真实签署人"
+
+        # 5) [P1] 并发 Go-Live 槽位 `expected_version=0` 强互斥（2 个不同 business 审批人并发抢步，精确 1 胜 1 败）
+        from v2.portal import otp as portal_otp
+
+        otp_a = portal_otp.request_otp(
+            tmp_path, engagement_id=eid, email="biz1@pharma.example", snapshot_sha256=sha, step="business"
+        )
+        otp_b = portal_otp.request_otp(
+            tmp_path, engagement_id=eid, email="biz2@pharma.example", snapshot_sha256=sha, step="business"
+        )
+
+        def _try_gl(args: tuple[str, Any]) -> bool:
+            em, issued = args
+            try:
+                portal_approvals.approve_go_live(
+                    tmp_path,
+                    engagement_id=eid,
+                    actor_email=em,
+                    actor_role="client_approver",
+                    approval_role="business",
+                    snapshot_sha256=sha,
+                    decision="approved",
+                    otp_challenge_id=issued.challenge_id,
+                    otp_code=issued.code,
+                    signature_meaning="approval",
+                    signer_display_name=em.split("@")[0],
+                )
+                return True
+            except (portal_approvals.ApprovalError, portal_otp.OtpError):
+                return False
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            gl_wins = sum(1 for ok in pool.map(_try_gl, [("biz1@pharma.example", otp_a), ("biz2@pharma.example", otp_b)]) if ok)
+        assert gl_wins == 1
+        gl_records = [
+            r for r in portal_approvals.list_approvals(tmp_path, eid, kind="go_live", subject_id="go_live")
+            if r.snapshot_sha256 == sha and r.step == "business"
+        ]
+        assert len(gl_records) == 1
+
+        # 6) [P1] Portal save_session 惰性触发过期 TTL 清理
+        ha_repo = fde_repo.active_ha_repository(tmp_path)
+        assert ha_repo is not None
+        ha_repo.put_document(
+            "portal_session",
+            "ses_expired_gc_probe",
+            eid,
+            {"session_id": "ses_expired_gc_probe", "token_hash": "h_exp"},
+            lookup_hash="h_exp",
+            expires_at="2020-01-01T00:00:00+00:00",
+        )
+        inv2 = portal_auth.issue_invite(
+            tmp_path,
+            engagement_id=eid,
+            email="gc.trigger@pharma.example",
+            name="触发者",
+            role="client_reviewer",
+            created_by="fde@bandi.example",
+        )
+        assert ha_repo.get_document("portal_session", "ses_expired_gc_probe") is None
+        _ = inv2
+
+        # 7) [P1] RFC 9728 配置 BANDI_MCP_RESOURCE_URL 时免疫伪造 Host 头注入
+        monkeypatch.setenv("BANDI_MCP_RESOURCE_URL", "https://trusted.bandi.internal/mcp")
+        r_meta_host = client.get("/.well-known/oauth-protected-resource", headers={"Host": "evil.attacker.example"})
+        assert r_meta_host.status_code == 200
+        meta_body = r_meta_host.json()
+        assert meta_body["resource"] == "https://trusted.bandi.internal/mcp"
+        assert meta_body["resource_documentation"] == "https://trusted.bandi.internal/api/fde/openapi.json"
+        r_401_host = client.post(
+            "/mcp",
+            headers={"Host": "evil.attacker.example"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        )
+        assert r_401_host.status_code == 401
+        assert "https://trusted.bandi.internal/.well-known/oauth-protected-resource" in r_401_host.headers.get("www-authenticate", "")
+        assert "evil.attacker.example" not in r_401_host.headers.get("www-authenticate", "")
+
+        # 8) [P1] support-bundle 排除业务 events.jsonl 且擦除多行 PEM 私钥正文（Python 回退引擎实测）
+        sb_root = tmp_path / "sb_redteam"
+        sb_root.mkdir()
+        eng_ev = sb_root / "fde" / "engagements" / "e1"
+        eng_ev.mkdir(parents=True)
+        (eng_ev / "events.jsonl").write_text('{"signer_display_name":"陈机密"}\n', encoding="utf-8")
+        pem_b = "-----BEGIN " + "PRIVATE KEY-----"
+        pem_e = "-----END " + "PRIVATE KEY-----"
+        (sb_root / "diag.log").write_text(
+            f"INFO start\n{pem_b}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n{pem_e}\nINFO end\n",
+            encoding="utf-8",
+        )
+        sb_zip = tmp_path / "sb_redteam.zip"
+        edge_bridge.build_edge_support_bundle(sb_root, sb_zip, prefer_rust=False)
+        with zipfile.ZipFile(sb_zip, "r") as zf:
+            znames = set(zf.namelist())
+            assert not any("events.jsonl" in n for n in znames)
+            ztext = "\n".join(zf.read(n).decode("utf-8", errors="replace") for n in znames)
+            assert "陈机密" not in ztext
+            assert "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC" not in ztext
+            assert "INFO end" in ztext
+    finally:
+        fde_repo.reset_active_repository_cache()
+

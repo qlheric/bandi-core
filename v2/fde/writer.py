@@ -289,7 +289,14 @@ def create_engagement(
             stage="draft",
             data_level=level,
         )
-        store.save_engagement(Path(data_dir), eng)
+        from . import pg_repository as fde_pg_repo
+
+        try:
+            store.save_engagement(Path(data_dir), eng, expected_version=0)
+        except fde_pg_repo.HaStorageError as exc:
+            if exc.code == "version_conflict":
+                raise FdeWriteError("already_exists", f"Engagement 已存在：{eid}") from None
+            raise
         if any(intake[k] for k in INTAKE_REQUIRED_FIELDS):
             _save_intake(Path(data_dir), eid, intake)
     return {"engagement": eng.as_dict(), "intake": intake}
@@ -426,22 +433,31 @@ def create_ard(
             clean_assumptions.append({"text": text, "owner": owner, "validate_by": val_by})
 
     root = store.engagement_dir(Path(data_dir), eid)
+    from . import pg_repository as fde_pg_repo
+
     with process_file_lock(store._fde_lock_path(root / "engagement.json")):
         _require_engagement(data_dir, eid)
-        versions = _list_ard_versions(data_dir, eid)
-        next_ver = (versions[-1] + 1) if versions else 1
-        ard = ARD(
-            engagement_id=eid,
-            version=next_ver,
-            problem=clean_problem,
-            scope=clean_scope,
-            non_goals=clean_non_goals,
-            acceptance=tuple(acs),
-            assumptions=tuple(clean_assumptions),
-            status="draft",
-        )
-        store.save_ard(Path(data_dir), ard)
-    return ard
+        for _attempt in range(5):
+            versions = _list_ard_versions(data_dir, eid)
+            next_ver = (versions[-1] + 1) if versions else 1
+            ard = ARD(
+                engagement_id=eid,
+                version=next_ver,
+                problem=clean_problem,
+                scope=clean_scope,
+                non_goals=clean_non_goals,
+                acceptance=tuple(acs),
+                assumptions=tuple(clean_assumptions),
+                status="draft",
+            )
+            try:
+                store.save_ard(Path(data_dir), ard, expected_version=0)
+                return ard
+            except fde_pg_repo.HaStorageError as exc:
+                if exc.code == "version_conflict" and _attempt < 4:
+                    continue
+                raise FdeWriteError("conflict", f"并发创建 ARD v{next_ver} 冲突，请重试") from None
+    raise FdeWriteError("conflict", "并发创建 ARD 冲突，请重试")
 
 
 def lock_ard(data_dir: Path, engagement_id: str, version: int | None = None) -> ARD:
@@ -558,7 +574,14 @@ def record_evidence(
             ard_version=ard_ver,
             ac_digests=ac_digests,
         )
-        store.save_evidence(Path(data_dir), ev)
+        from . import pg_repository as fde_pg_repo
+
+        try:
+            store.save_evidence(Path(data_dir), ev, expected_version=0)
+        except fde_pg_repo.HaStorageError as exc:
+            if exc.code == "version_conflict":
+                raise FdeWriteError("already_exists", f"Evidence 已存在：{ev_id}") from None
+            raise
         # v0.7 P1-5：锁内同步事件账，若追加失败立即回滚新写证据文件
         try:
             _sync_evidence_recorded_event(data_dir, ev, actor=actor_clean)
@@ -612,7 +635,14 @@ def invalidate_evidence(
         try:
             _sync_evidence_invalidated_event(data_dir, updated, reason=clean_reason)
         except Exception:
-            store.save_evidence(Path(data_dir), ev)
+            from . import pg_repository as fde_pg_repo
+
+        try:
+            store.save_evidence(Path(data_dir), ev, expected_version=0)
+        except fde_pg_repo.HaStorageError as exc:
+            if exc.code == "version_conflict":
+                raise FdeWriteError("already_exists", f"Evidence 已存在：{ev_id}") from None
+            raise
             raise
     return updated
 

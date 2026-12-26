@@ -140,10 +140,14 @@ class FdeApp:
             return "执行前复核：Engagement 不存在或无法读取，按 L3 处理，禁止派云模型"
         effective = policy_mod.effective_data_level(engagement.data_level, job.get("data_level"))
         effective = policy_mod.effective_data_level(effective, (task or {}).get("data_level"))
+        if task is not None and policy_mod.requires_approval(task) and not task.get("approved"):
+            return "执行前复核：高风险任务尚未完成人工审批（approval_required），拒绝执行"
         if str(job.get("fde_role") or "").strip() and engagement.stage == "draft":
             return "执行前复核：Engagement 处于 draft 态，D-003 禁止执行交付任务"
         job_exec = str(job.get("executor") or "").strip()
-        if fde_dispatch_mod.is_local_executor(job_exec) and str(job.get("selected_deployment") or "") == "local":
+        if fde_dispatch_mod.is_local_executor(job_exec) and (
+            str(job.get("selected_deployment") or "") == "local" or self.job_worker_factory is None
+        ):
             listing = fde_ar_mod.list_agent_cards(Path(self.data_dir))
             if listing.get("status") != "valid":
                 return "执行前复核：员工卡注册表已损坏，fail-closed 拒绝本地执行"
@@ -176,8 +180,19 @@ class FdeApp:
             return fde_local_exec_mod.make_local_worker(f"worker:{profile}", cwd=workspace)
         raise RuntimeError(f"独立 FDE 运行时未配置非本地执行器工厂：{executor}")
 
-    def submit_fde_dispatch_job(self, job_spec: Mapping[str, Any]) -> dict[str, Any]:
-        """将通过 FDE 密级与岗位校验的派单作业入队并在后台守护线程中执行。"""
+    def _persist_dispatch_job_ha(self, rec: Mapping[str, Any]) -> None:
+        try:
+            from v2.fde import repository as fde_repo_mod
+
+            repo = fde_repo_mod.active_ha_repository(Path(self.data_dir))
+            if repo is not None:
+                eid = str(rec.get("engagement_id") or "__global__")
+                repo.put_document("dispatch_job", str(rec["job_id"]), eid, dict(rec))
+        except Exception:  # noqa: BLE001 - HA 同步失败不掩盖本地状态
+            pass
+
+    def submit_fde_dispatch_job(self, job_spec: Mapping[str, Any]) -> dict[str, Any] | None:
+        """将通过 FDE 密级与岗位校验的派单作业入队（有界队列，满则返回 None 触发 429 queue_full）。"""
         job_id = f"job-{uuid.uuid4().hex[:12]}"
         record: dict[str, Any] = {
             **dict(job_spec),
@@ -188,26 +203,40 @@ class FdeApp:
             "output": "",
             "error": "",
         }
+        max_jobs = max(1, int(self.max_dispatch_jobs))
+        max_active = max(1, min(max_jobs, 16))
         with self._dispatch_lock:
-            if len(self._dispatch_jobs) >= max(1, int(self.max_dispatch_jobs)):
-                # 清理最早终态条目，防止内存无界增长
+            active_count = sum(
+                1 for item in self._dispatch_jobs.values()
+                if item.get("status") in ("queued", "running")
+            )
+            if active_count >= max_active:
+                return None
+            if len(self._dispatch_jobs) >= max_jobs:
                 finished_keys = [
                     jid for jid, item in self._dispatch_jobs.items()
                     if item.get("status") in ("ok", "failed", "timeout")
                 ]
+                if not finished_keys:
+                    return None
                 for old_jid in finished_keys[: max(1, len(finished_keys) // 2)]:
                     self._dispatch_jobs.pop(old_jid, None)
             self._dispatch_jobs[job_id] = record
+        self._persist_dispatch_job_ha(record)
 
         def _run_job() -> None:
             with self._dispatch_lock:
                 self._dispatch_jobs[job_id]["status"] = "running"
+                running_snap = dict(self._dispatch_jobs[job_id])
+            self._persist_dispatch_job_ha(running_snap)
             blocker = self._execution_data_level_blocker(record)
             if blocker:
                 with self._dispatch_lock:
                     self._dispatch_jobs[job_id]["status"] = "failed"
                     self._dispatch_jobs[job_id]["error"] = blocker
                     self._dispatch_jobs[job_id]["finished_at"] = time.time()
+                    done_snap = dict(self._dispatch_jobs[job_id])
+                self._persist_dispatch_job_ha(done_snap)
                 return
             try:
                 ws_path: str | None = None
@@ -233,19 +262,36 @@ class FdeApp:
                     self._dispatch_jobs[job_id]["output"] = text
                     self._dispatch_jobs[job_id]["error"] = err
                     self._dispatch_jobs[job_id]["finished_at"] = time.time()
+                    done_snap = dict(self._dispatch_jobs[job_id])
+                self._persist_dispatch_job_ha(done_snap)
             except Exception as exc:  # noqa: BLE001
                 with self._dispatch_lock:
                     self._dispatch_jobs[job_id]["status"] = "failed"
                     self._dispatch_jobs[job_id]["error"] = f"{type(exc).__name__}: {exc}"
                     self._dispatch_jobs[job_id]["finished_at"] = time.time()
+                    done_snap = dict(self._dispatch_jobs[job_id])
+                self._persist_dispatch_job_ha(done_snap)
 
         threading.Thread(target=_run_job, name=f"fde-dispatch-{job_id}", daemon=True).start()
         return dict(record)
 
     def get_fde_dispatch_job(self, job_id: str) -> dict[str, Any] | None:
+        clean_id = str(job_id or "")
         with self._dispatch_lock:
-            found = self._dispatch_jobs.get(str(job_id or ""))
-            return dict(found) if found is not None else None
+            found = self._dispatch_jobs.get(clean_id)
+            if found is not None:
+                return dict(found)
+        try:
+            from v2.fde import repository as fde_repo_mod
+
+            repo = fde_repo_mod.active_ha_repository(Path(self.data_dir))
+            if repo is not None:
+                ha_doc = repo.get_document("dispatch_job", clean_id)
+                if isinstance(ha_doc, dict):
+                    return dict(ha_doc)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
 
     def get_worker_runtime(self) -> worker_runtime_mod.WorkerRuntime:
         """懒加载与 HTTP 池完全隔离的有界异步 Worker 运行时，并自动执行一次孤儿作业恢复。"""
@@ -925,6 +971,12 @@ class FdeHandler(BaseHTTPRequestHandler):
                     if job is None:
                         self._send_coded_error(404, "not_found", f"作业不存在：{parts[2]}")
                     else:
+                        actor = getattr(self, "_console_actor", None)
+                        job_eid = str(job.get("engagement_id") or "").strip()
+                        if actor is not None and actor.engagement_scopes:
+                            if not job_eid or not actor.allows_engagement(job_eid):
+                                self._send_coded_error(403, "engagement_scope_forbidden", "当前操作员无权查看该作业")
+                                return
                         self._send_json(200, {"job": job})
                     return
                 self._send_coded_error(404, "not_found", f"没有这个 API 路由：{parsed.path}")
@@ -972,35 +1024,84 @@ class FdeHandler(BaseHTTPRequestHandler):
         prompt = str(payload.get("prompt") or "")
         executor = str(payload.get("executor") or "").strip()
         actor = getattr(self, "_console_actor", None)
+        actor_label = actor.actor_label if actor is not None else "console"
+        wlog = self.app.get_write_log()
+        wlog_target = {
+            "engagement_id": str(payload.get("engagement_id") or ""),
+            "task_id": str(payload.get("task_id") or ""),
+            "fde_role": str(payload.get("fde_role") or ""),
+            "executor": executor,
+        }
+        wlog_started = time.monotonic()
+        wlog_id = wlog.append(
+            "dispatch.submit",
+            actor=actor_label,
+            target=wlog_target,
+            result="started",
+        )
+
+        def _fail_dispatch(status: int, code: str, msg: str) -> None:
+            wlog.append(
+                "dispatch.submit",
+                actor=actor_label,
+                target=wlog_target,
+                result="denied" if status in (403, 409) else "error",
+                error=code,
+                duration_ms=int((time.monotonic() - wlog_started) * 1000),
+                entry_id=wlog_id,
+            )
+            self._send_coded_error(status, code, msg)
 
         bound_task_id = str(payload.get("task_id") or "").strip()
         bound_task: dict[str, Any] | None = None
         if bound_task_id:
             bound_task = tasks_mod.get_task(Path(self.app.data_dir), bound_task_id)
             if bound_task is None:
-                self._send_coded_error(404, "task_not_found", f"绑定任务不存在：{bound_task_id}")
+                _fail_dispatch(404, "task_not_found", f"绑定任务不存在：{bound_task_id}")
                 return
             if str(bound_task.get("status") or "") in ("done", "blocked", "dead_letter", "rejected"):
-                self._send_coded_error(400, "task_terminal", f"任务已终态：{bound_task.get('status')}")
+                _fail_dispatch(400, "task_terminal", f"任务已终态：{bound_task.get('status')}")
+                return
+            # R3/PEP 危险动作人工审批门：未批准高风险任务一律 409 阻断并记 needs_human 事件
+            if policy_mod.requires_approval(bound_task) and not bound_task.get("approved"):
+                try:
+                    tasks_mod._append_event(
+                        Path(self.app.data_dir),
+                        bound_task_id,
+                        "needs_human",
+                        actor=actor_label,
+                        note="高风险任务派单被人工审批门拦截（approval_required）",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                _fail_dispatch(409, "approval_required", f"任务 {bound_task_id} 属高风险待审批项，须先经人工批准方可派单")
                 return
 
         bound_eid = str((bound_task or {}).get("engagement_id") or "").strip()
         body_eid = str(payload.get("engagement_id") or "").strip()
         if bound_eid and body_eid and body_eid != bound_eid:
-            self._send_coded_error(403, "engagement_mismatch", "请求体 engagement_id 与绑定任务不一致")
+            _fail_dispatch(403, "engagement_mismatch", "请求体 engagement_id 与绑定任务不一致")
             return
         engagement_id = bound_eid or body_eid
-        if engagement_id and actor is not None and not actor.allows_engagement(engagement_id):
-            self._send_coded_error(403, "engagement_scope_forbidden", f"当前操作员无权向 Engagement {engagement_id} 派单")
-            return
+        if actor is not None and actor.engagement_scopes:
+            if not engagement_id or not actor.allows_engagement(engagement_id):
+                _fail_dispatch(403, "engagement_scope_forbidden", f"当前操作员无权向 Engagement {engagement_id or '(global)'} 派单")
+                return
 
         raw_fde_role = str(payload.get("fde_role") or "").strip()
         if raw_fde_role and not engagement_id:
-            self._send_coded_error(400, "invalid", "指定 fde_role 派单时必须绑定 engagement_id")
+            _fail_dispatch(400, "invalid", "指定 fde_role 派单时必须绑定 engagement_id")
             return
 
+        # 密级合并原则：绑定 task 优先且与 body 取最严，绝不允许请求体把高密任务降级
+        task_level = str((bound_task or {}).get("data_level") or "").strip()
+        body_level = str(payload.get("data_level") or "").strip()
+        if task_level and body_level:
+            effective_data_level = policy_mod.effective_data_level(task_level, body_level)
+        else:
+            effective_data_level = task_level or body_level
+
         fde_dispatch_plan: dict[str, Any] | None = None
-        effective_data_level = str(payload.get("data_level") or (bound_task or {}).get("data_level") or "").strip()
         if raw_fde_role and engagement_id:
             inferred_builder_family = str(
                 payload.get("builder_model_family")
@@ -1035,11 +1136,11 @@ class FdeHandler(BaseHTTPRequestHandler):
                     "pinned_agent_ineligible": 409,
                     "no_eligible_agent": 409,
                 }
-                self._send_coded_error(status_map.get(exc.code, 400), exc.code, str(exc))
+                _fail_dispatch(status_map.get(exc.code, 400), exc.code, str(exc))
                 return
             planned_executor = str(fde_dispatch_plan["executor"])
             if executor and executor != planned_executor:
-                self._send_coded_error(
+                _fail_dispatch(
                     409,
                     "executor_conflict",
                     f"显式 executor={executor!r} 与 FDE 路由计划 {planned_executor!r} 冲突，禁止绕过路由规则",
@@ -1052,9 +1153,11 @@ class FdeHandler(BaseHTTPRequestHandler):
                 try:
                     eng = fde_store_mod.load_engagement(Path(self.app.data_dir), engagement_id)
                 except Exception:  # noqa: BLE001 - fail-closed
-                    self._send_coded_error(403, "data_level_blocked", f"无法读取 Engagement {engagement_id}，按 L3 拦截")
+                    _fail_dispatch(403, "data_level_blocked", f"无法读取 Engagement {engagement_id}，按 L3 拦截")
                     return
                 effective_data_level = policy_mod.effective_data_level(eng.data_level, effective_data_level)
+                if task_level:
+                    effective_data_level = policy_mod.effective_data_level(effective_data_level, task_level)
             blocker = policy_mod.cloud_dispatch_blocker(
                 {
                     "engagement_id": engagement_id,
@@ -1064,10 +1167,29 @@ class FdeHandler(BaseHTTPRequestHandler):
                 }
             )
             if blocker:
-                self._send_coded_error(403, "data_level_blocked", blocker)
+                _fail_dispatch(403, "data_level_blocked", blocker)
                 return
             if not executor:
                 executor = "worker:default"
+            # 直接指定 worker:local-* 且未注入测试工厂时，强制校验 active 本地员工卡白名单
+            if fde_dispatch_mod.is_local_executor(executor) and self.app.job_worker_factory is None:
+                local_blocker = self.app._execution_data_level_blocker(
+                    {
+                        "engagement_id": engagement_id,
+                        "task_id": bound_task_id,
+                        "data_level": effective_data_level,
+                        "executor": executor,
+                        "selected_deployment": "local",
+                    }
+                )
+                if local_blocker:
+                    _fail_dispatch(403, "executor_not_admitted", local_blocker)
+                    return
+
+        # 若未配置非本地执行器工厂且执行器不是 local-*，入队前立即 400 拒绝（不返回假 202）
+        if self.app.job_worker_factory is None and not fde_dispatch_mod.is_local_executor(executor):
+            _fail_dispatch(400, "executor_unavailable", f"当前独立 FDE 运行时未配置非本地执行器工厂：{executor}")
+            return
 
         selected_agent = (fde_dispatch_plan or {}).get("selected_agent") or {}
         selected_agent_id = str(selected_agent.get("agent_id") or "")
@@ -1082,10 +1204,23 @@ class FdeHandler(BaseHTTPRequestHandler):
             "selected_agent_id": selected_agent_id,
         }
         job = self.app.submit_fde_dispatch_job(job_spec)
+        if job is None:
+            _fail_dispatch(429, "queue_full", "派单并发队列已满，请稍后重试")
+            return
+        wlog.append(
+            "dispatch.submit",
+            actor=actor_label,
+            target=wlog_target,
+            after={"job_id": job["job_id"], "executor": executor, "data_level": effective_data_level},
+            result="ok",
+            duration_ms=int((time.monotonic() - wlog_started) * 1000),
+            entry_id=wlog_id,
+        )
         resp_body: dict[str, Any] = {
             "job_id": job["job_id"],
             "status": job["status"],
             "executor": executor,
+            "data_level": effective_data_level,
         }
         if fde_dispatch_plan is not None:
             resp_body["fde_dispatch"] = {

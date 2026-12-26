@@ -114,8 +114,8 @@ def prepare_demo_sandbox(
             for s in report.get("steps", [])
         ],
         "next_commands": [
-            "uv run python scripts/console.py --data-dir <SANDBOX_DATA_DIR> --no-open",
-            "uv run python scripts/console.py --data-dir <SANDBOX_DATA_DIR> --portal-only --port 18087 --no-open",
+            "uv run python scripts/fde_server.py --data-dir <SANDBOX_DATA_DIR> --no-open",
+            "uv run python scripts/fde_server.py --data-dir <SANDBOX_DATA_DIR> --portal-only --port 18087 --no-open",
             "uv run python scripts/fde.py handover-report-verify <SANDBOX_HTML_REPORT> --json",
             "uv run python scripts/fde.py compliance-pack-verify <SANDBOX_COMPLIANCE_PACK> --json",
             "uv run python scripts/fde.py --data-dir <SANDBOX_DATA_DIR> preflight --json",

@@ -384,31 +384,15 @@ def compose(
 
 
 def send_feishu(card: dict[str, Any]) -> str:
-    """用班底飞书机器人把卡片发给老大（复用 v2 的 FeishuApi，只读用）。"""
-    sys.path.insert(0, str(REPO))
-    from v2.touch.config import load_config_with_dir
-    from v2.touch.feishu_api import FeishuApi
-
-    config = load_config_with_dir(data_dir=VAR, credentials=CREDENTIALS)
-    chats = sorted(config.allowed_chat_ids)
-    if not chats:
-        raise RuntimeError("var/feishu-allow.json 里没有 allowed_chat_ids")
-    api = FeishuApi(config.app_id, config.app_secret)
-    return api.send_card(chats[0], card)
+    """历史飞书直连入口（v3.3.0 起 v2.touch 已正式退役，请改用 --no-send 或多渠道 Webhook）。"""
+    _ = card
+    raise RuntimeError("v2.touch 飞书触达模块已于 v3.3.0 正式退役，请使用 --no-send 或配置 BANDI_ALERT_WEBHOOK_URL")
 
 
 def send_feishu_text(text: str) -> str:
-    """发一条纯文本给老大（**失败也要报出来**：AIHOT 挂了时用它报原因）。"""
-    sys.path.insert(0, str(REPO))
-    from v2.touch.config import load_config_with_dir
-    from v2.touch.feishu_api import FeishuApi
-
-    config = load_config_with_dir(data_dir=VAR, credentials=CREDENTIALS)
-    chats = sorted(config.allowed_chat_ids)
-    if not chats:
-        raise RuntimeError("var/feishu-allow.json 里没有 allowed_chat_ids")
-    api = FeishuApi(config.app_id, config.app_secret)
-    return api.send_text(chats[0], text)
+    """历史飞书纯文本入口（v3.3.0 起 v2.touch 已正式退役，请改用 --no-send 或多渠道 Webhook）。"""
+    _ = text
+    raise RuntimeError("v2.touch 飞书触达模块已于 v3.3.0 正式退役，请使用 --no-send 或配置 BANDI_ALERT_WEBHOOK_URL")
 
 
 # ────────────────────────── 主流程 ──────────────────────────

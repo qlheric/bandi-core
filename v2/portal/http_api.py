@@ -257,6 +257,8 @@ def _approval_view(rec: Any, names: Mapping[str, str]) -> dict[str, Any] | None:
     email = str(data.get("email") or "")
     display_name = str(data.get("signer_display_name") or "").strip() or names.get(email) or email.split("@", 1)[0]
     meaning = str(data.get("signature_meaning") or "").strip()
+    if not meaning and str(data.get("decision") or "") == "rejected":
+        meaning = "rejection"
     view: dict[str, Any] = {
         "approval_id": str(data.get("approval_id") or ""),
         "kind": str(data.get("kind") or ""),
@@ -812,12 +814,14 @@ def _route_ac(handler: Any, data_dir: Path, session: Session, body: Mapping[str,
         raise HttpError(400, "invalid", "ac_id 不能为空")
     # TASK-069：不再由服务端封存“当前”代替客户签；客户提交的 SHA 原样交内核校验
     snapshot_sha256 = _body_snapshot(body)
+    # 21 CFR Part 11 §11.50 归属防伪造：签署人显示名严格绑定已认证会话身份，绝不采信请求体伪造姓名
+    bound_signer_name = (session.name or "").strip() or session.email.split("@", 1)[0]
     rec = portal_approvals.approve_ac(
         data_dir, engagement_id=session.engagement_id, ac_id=ac_id,
         actor_email=session.email, actor_role=session.role, snapshot_sha256=snapshot_sha256,
         decision=_str(body, "decision") or "approved", comment=_str(body, "comment"),
         signature_meaning=_str(body, "signature_meaning"),
-        signer_display_name=_str(body, "signer_display_name") or session.name,
+        signer_display_name=bound_signer_name,
     )
     portal_notifier.notify_portal_action(
         engagement_id=session.engagement_id,
@@ -873,13 +877,14 @@ def _route_go_live(handler: Any, data_dir: Path, session: Session, body: Mapping
     _require_current_snapshot(data_dir, session.engagement_id, snapshot_sha256)
     if decision == "approved" and not smtp_ready():
         raise HttpError(503, "smtp_not_configured", "邮件服务未配置，无法完成 Go-Live 批准")
+    bound_signer_name = (session.name or "").strip() or session.email.split("@", 1)[0]
     rec = portal_approvals.approve_go_live(
         data_dir, engagement_id=session.engagement_id,
         actor_email=session.email, actor_role=session.role, approval_role=session.approval_role,
         snapshot_sha256=snapshot_sha256, decision=decision, comment=_str(body, "comment"),
         otp_challenge_id=_str(body, "otp_challenge_id"), otp_code=_str(body, "otp_code"),
         signature_meaning=_str(body, "signature_meaning"),
-        signer_display_name=_str(body, "signer_display_name") or session.name,
+        signer_display_name=bound_signer_name,
     )
     portal_notifier.notify_portal_action(
         engagement_id=session.engagement_id,

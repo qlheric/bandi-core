@@ -570,10 +570,15 @@ def build_edge_support_bundle(
     skip_dirs = {
         ".git", "node_modules", ".venv", "__pycache__", "raw",
         "uploads", "sessions", "invites", "otp", ".sessions", ".locks",
+        "engagements", "portal", "external-receipts", "eval-runs", "eval_runs",
+        "context-ledger", "ac-runs", "snapshots", "approvals", "change-requests",
     }
-    forbidden_names = {".env", "token", "id_rsa", "id_ed25519"}
+    forbidden_names = {
+        ".env", "token", "id_rsa", "id_ed25519",
+        "events.jsonl", "audit.jsonl", "deletion-ledger.jsonl", "index.jsonl",
+    }
     forbidden_exts = (".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3", ".db", ".zip")
-    sensitive_kws = ("password", "secret", "token=", "authorization:", "postgresql://", "postgres://", "-----begin")
+    sensitive_kws = ("password", "secret", "token=", "authorization:", "postgresql://", "postgres://", "-----end")
     logs_collected = 0
     redacted_lines = 0
     if dd.is_dir():
@@ -601,11 +606,28 @@ def build_edge_support_bundle(
             except OSError:
                 continue
             if len(raw_bytes) > 32 * 1024:
-                raw_bytes = raw_bytes[-32 * 1024 :]
+                # 行对齐截断：丢弃首条被腰斩的不完整残行，防密钥前缀被截导致尾段逃逸
+                tail = raw_bytes[-32 * 1024 :]
+                nl_idx = tail.find(b"\n")
+                raw_bytes = tail[nl_idx + 1 :] if nl_idx >= 0 else b""
             text = raw_bytes.decode("utf-8", errors="replace")
             out_lines: list[str] = []
+            in_pem_block = False
             for ln in text.splitlines():
                 low_ln = ln.lower()
+                if "-----begin" in low_ln:
+                    in_pem_block = True
+                    out_lines.append("[REDACTED_SENSITIVE_LINE]")
+                    redacted_lines += 1
+                    if "-----end" in low_ln:
+                        in_pem_block = False
+                    continue
+                if in_pem_block:
+                    out_lines.append("[REDACTED_SENSITIVE_LINE]")
+                    redacted_lines += 1
+                    if "-----end" in low_ln:
+                        in_pem_block = False
+                    continue
                 if any(kw in low_ln for kw in sensitive_kws) or security_primitives.scan_string_for_pii_or_secret(ln):
                     out_lines.append("[REDACTED_SENSITIVE_LINE]")
                     redacted_lines += 1

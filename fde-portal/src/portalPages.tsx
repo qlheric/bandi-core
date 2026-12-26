@@ -1124,7 +1124,7 @@ export function GoLiveRejectBox({
     if (busy || !validReason) return
     setBusy(true)
     const ok = await act(
-      () => api.decideGoLive(snapshotSha, 'rejected', trimmed),
+      () => api.decideGoLive(snapshotSha, 'rejected', trimmed, '', '', 'rejection'),
       `已以${stepLabel}身份驳回当前快照的 Go-Live 申请`,
     )
     setBusy(false)
@@ -1178,7 +1178,7 @@ export function GoLiveRejectBox({
             open={confirmOpen}
             title={`不可逆操作：以${stepLabel}身份驳回 Go-Live`}
             description="驳回后当前已发布快照（Snapshot）的上线审批流将立即终止且无法恢复；FDE 团队必须完成整改并重新发布新版本快照后方可重新发起审批。"
-            detailNote={`快照指纹 ${shortSha(snapshotSha)} · 驳回原因：${trimmed.slice(0, 100)}`}
+            detailNote={`快照指纹 ${shortSha(snapshotSha)} · 签名含义：${SIGNATURE_MEANING_LABELS.rejection} · 驳回原因：${trimmed.slice(0, 100)}`}
             confirmLabel="确认永久驳回本次快照"
             tone="bad"
             busy={busy}

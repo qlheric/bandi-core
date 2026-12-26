@@ -332,7 +332,18 @@ RETIRED_IMPORT_PREFIXES: tuple[str, ...] = (
     "v2.console.orca",
     "v2.console.orca_watch",
     "v2.console.agent_adapters",
+    "v2.console.agent_contract",
+    "v2.console.api_misc",
+    "v2.console.capabilities",
+    "v2.console.dispatch_routes",
+    "v2.console.executors_adapters",
+    "v2.console.model_catalog",
     "v2.console.orchestrator",
+    "v2.console.orchestrator_roles",
+    "v2.console.router",
+    "v2.console.run_labels",
+    "v2.console.runtime_probes",
+    "v2.console.trace",
     "v2.console.zai_api",
     "lark_oapi",
 )
@@ -343,7 +354,7 @@ def verify_retired_clean(repo_root: Path) -> dict[str, Any]:
     root = Path(repo_root).resolve()
     lingering_paths = [rel for rel in RETIRED_LEGACY_PATHS if (root / rel).exists()]
     import_violations: list[dict[str, Any]] = []
-    for scan_dir in ("v2", "scripts", "tests"):
+    for scan_dir in ("v2", "scripts", "tests", "var/ai-briefs"):
         base = root / scan_dir
         if not base.is_dir():
             continue
@@ -365,18 +376,18 @@ def verify_retired_clean(repo_root: Path) -> dict[str, Any]:
                     mod_name = str(node.module or "")
                     if node.level > 0:
                         rel_parts = list(py_file.relative_to(root).with_suffix("").parts)
-                        pkg_parts = rel_parts[:-1] if rel_parts and rel_parts[-1] != "__init__" else rel_parts[:-1]
+                        pkg_parts = rel_parts[:-1]
                         base_parts = pkg_parts[: max(0, len(pkg_parts) - node.level + 1)]
                         mod_name = ".".join(base_parts + ([mod_name] if mod_name else []))
                     if mod_name:
                         for pref in RETIRED_IMPORT_PREFIXES:
                             if mod_name == pref or mod_name.startswith(pref + "."):
                                 hits.add(pref)
-                        for alias in node.names:
-                            full = f"{mod_name}.{alias.name}"
-                            for pref in RETIRED_IMPORT_PREFIXES:
-                                if full == pref or full.startswith(pref + "."):
-                                    hits.add(pref)
+                    for alias in node.names:
+                        full = f"{mod_name}.{alias.name}" if mod_name else str(alias.name)
+                        for pref in RETIRED_IMPORT_PREFIXES:
+                            if full == pref or full.startswith(pref + "."):
+                                hits.add(pref)
             if hits:
                 import_violations.append({"file": py_file.relative_to(root).as_posix(), "imports": sorted(hits)})
     has_feishu_extra = False

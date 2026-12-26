@@ -172,7 +172,7 @@ def _ha_repo(data_dir: Path) -> Any:
 
 # ---------------------------------------------------------------- 邀请
 
-def save_invite(data_dir: Path, invite: Invite) -> Path:
+def save_invite(data_dir: Path, invite: Invite, *, expected_version: int | None = None) -> Path:
     if not is_safe_id(invite.invite_id):
         raise ValueError("invite_id 非法")
     repo = _ha_repo(data_dir)
@@ -182,9 +182,14 @@ def save_invite(data_dir: Path, invite: Invite) -> Path:
             invite.invite_id,
             invite.engagement_id,
             invite.as_dict(),
+            expected_version=expected_version,
             lookup_hash=invite.token_hash,
             expires_at=invite.expires_at,
         )
+        try:
+            purge_expired_portal_auth(data_dir, limit=16)
+        except Exception:  # noqa: BLE001 - 惰性 TTL 清理失败不阻断主流程
+            pass
         return Path(f"pg://portal_invite/{invite.invite_id}")
     folder = invites_dir(data_dir)
     path = folder / f"{invite.invite_id}.json"
@@ -231,21 +236,28 @@ def find_invite_by_hash(data_dir: Path, token_hash: str) -> Invite | None:
             invite = Invite.from_dict(indexed[1])
             if invite.token_hash == token_hash:
                 return invite
-        # 向后兼容 v3.1/v3.2 升级前尚未回填 lookup_hash 的存量行，命中后自动回填索引
+        # 向后兼容 v3.1/v3.2 升级前尚未回填 lookup_hash 的存量行，命中后以 CAS 乐观锁安全回填（冲突则放弃，绝不覆盖新 used_at/revoked_at）
         for _k, data in repo.list_documents("portal_invite", skip_corrupt=True):
             invite = Invite.from_dict(data)
             if invite.token_hash == token_hash:
                 try:
-                    repo.put_document(
-                        "portal_invite",
-                        invite.invite_id,
-                        invite.engagement_id,
-                        invite.as_dict(),
-                        lookup_hash=invite.token_hash,
-                        expires_at=invite.expires_at,
-                    )
-                except Exception:  # noqa: BLE001 - 回填失败不阻断读取
-                    pass
+                    cur_doc, ver = repo.get_document_with_version("portal_invite", invite.invite_id)
+                    if isinstance(cur_doc, dict) and ver > 0:
+                        fresh = Invite.from_dict(cur_doc)
+                        repo.put_document(
+                            "portal_invite",
+                            fresh.invite_id,
+                            fresh.engagement_id,
+                            fresh.as_dict(),
+                            expected_version=ver,
+                            lookup_hash=fresh.token_hash,
+                            expires_at=fresh.expires_at,
+                        )
+                        return fresh
+                except Exception:  # noqa: BLE001 - 冲突或异常时直接重读最新记录
+                    latest = repo.get_document("portal_invite", invite.invite_id)
+                    if isinstance(latest, dict):
+                        return Invite.from_dict(latest)
                 return invite
         return None
     folder = invites_dir(data_dir)
@@ -275,7 +287,7 @@ def find_invite_by_hash(data_dir: Path, token_hash: str) -> Invite | None:
 
 # ---------------------------------------------------------------- 会话
 
-def save_session(data_dir: Path, session: Session) -> Path:
+def save_session(data_dir: Path, session: Session, *, expected_version: int | None = None) -> Path:
     if not is_safe_id(session.session_id):
         raise ValueError("session_id 非法")
     repo = _ha_repo(data_dir)
@@ -285,9 +297,14 @@ def save_session(data_dir: Path, session: Session) -> Path:
             session.session_id,
             session.engagement_id,
             session.as_dict(),
+            expected_version=expected_version,
             lookup_hash=session.token_hash,
             expires_at=session.absolute_expires_at,
         )
+        try:
+            purge_expired_portal_auth(data_dir, limit=16)
+        except Exception:  # noqa: BLE001 - 惰性 TTL 清理失败不阻断主流程
+            pass
         return Path(f"pg://portal_session/{session.session_id}")
     folder = sessions_dir(data_dir)
     path = folder / f"{session.session_id}.json"
@@ -327,16 +344,23 @@ def find_session_by_hash(data_dir: Path, token_hash: str) -> Session | None:
             session = Session.from_dict(data)
             if session.token_hash == token_hash:
                 try:
-                    repo.put_document(
-                        "portal_session",
-                        session.session_id,
-                        session.engagement_id,
-                        session.as_dict(),
-                        lookup_hash=session.token_hash,
-                        expires_at=session.absolute_expires_at,
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+                    cur_doc, ver = repo.get_document_with_version("portal_session", session.session_id)
+                    if isinstance(cur_doc, dict) and ver > 0:
+                        fresh = Session.from_dict(cur_doc)
+                        repo.put_document(
+                            "portal_session",
+                            fresh.session_id,
+                            fresh.engagement_id,
+                            fresh.as_dict(),
+                            expected_version=ver,
+                            lookup_hash=fresh.token_hash,
+                            expires_at=fresh.absolute_expires_at,
+                        )
+                        return fresh
+                except Exception:  # noqa: BLE001 - 冲突时放弃回填并重读防覆盖 revoked_at
+                    latest = repo.get_document("portal_session", session.session_id)
+                    if isinstance(latest, dict):
+                        return Session.from_dict(latest)
                 return session
         return None
     folder = sessions_dir(data_dir)

@@ -209,6 +209,12 @@ def build_oauth_protected_resource_metadata(
     environ = os.environ if env is None else env
     clean_base = str(base_url or "http://127.0.0.1:18086").strip().rstrip("/")
     resource = str(environ.get(MCP_RESOURCE_URL_ENV, "") or "").strip() or f"{clean_base}/mcp"
+    parsed_res = urllib.parse.urlsplit(resource)
+    trusted_origin = (
+        f"{parsed_res.scheme}://{parsed_res.netloc}"
+        if parsed_res.scheme in ("http", "https") and parsed_res.netloc
+        else clean_base
+    )
     issuer = str(environ.get("BANDI_SSO_ISSUER", "") or "").strip()
     auth_servers = [issuer] if issuer else []
     return {
@@ -217,7 +223,7 @@ def build_oauth_protected_resource_metadata(
         "bearer_methods_supported": ["header"],
         "scopes_supported": ["bandi:mcp:read"],
         "resource_name": "Bandi FDE Core Read-Only MCP",
-        "resource_documentation": f"{clean_base}/api/fde/openapi.json",
+        "resource_documentation": f"{trusted_origin}/api/fde/openapi.json",
         "bandi_readonly_only": True,
         "mcp_protocol_version": MCP_PROTOCOL_VERSION,
     }
@@ -290,12 +296,20 @@ def list_mcp_invocations(
 
         repo = fde_repo.active_ha_repository(Path(data_dir))
         if repo is not None:
-            raw_rows, _ = repo.read_run_events_after("__mcp__", "invocations", after_seq=0)
+            fetch_lim = min(2000, cap * 4)
+            raw_rows = repo.read_recent_run_events("__mcp__", "invocations", limit=fetch_lim)
             rows = [{k: v for k, v in r.items() if k != "seq"} for r in raw_rows if isinstance(r, dict)]
         else:
             log_path = _mcp_invocations_path(Path(data_dir))
             if log_path.is_file():
-                for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                max_tail = 256 * 1024
+                raw_bytes = log_path.read_bytes()
+                if len(raw_bytes) > max_tail:
+                    raw_bytes = raw_bytes[-max_tail:]
+                    nl_idx = raw_bytes.find(b"\n")
+                    if nl_idx >= 0:
+                        raw_bytes = raw_bytes[nl_idx + 1 :]
+                for line in reversed(raw_bytes.decode("utf-8", errors="replace").splitlines()):
                     line = line.strip()
                     if not line:
                         continue
@@ -308,7 +322,7 @@ def list_mcp_invocations(
     except Exception:  # noqa: BLE001
         return []
     filtered: list[dict[str, Any]] = []
-    for item in reversed(rows):
+    for item in rows:
         item_eid = str(item.get("engagement_id") or "")
         if engagement_id and item_eid != engagement_id:
             continue

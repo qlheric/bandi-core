@@ -109,10 +109,10 @@ def list_engagement_ids(data_dir: Path) -> list[str]:
     return out
 
 
-def save_engagement(data_dir: Path, item: Engagement) -> Path:
+def save_engagement(data_dir: Path, item: Engagement, *, expected_version: int | None = None) -> Path:
     repo = _ha_repo(data_dir)
     if repo is not None:
-        return repo.save_engagement(item)
+        return repo.save_engagement(item, expected_version=expected_version)
     path = engagement_dir(data_dir, item.engagement_id) / "engagement.json"
     _write(path, item.as_dict())
     from . import index_cache
@@ -132,10 +132,10 @@ def load_engagement(data_dir: Path, engagement_id: str) -> Engagement:
     return Engagement(**data)
 
 
-def save_ard(data_dir: Path, item: ARD) -> Path:
+def save_ard(data_dir: Path, item: ARD, *, expected_version: int | None = None) -> Path:
     repo = _ha_repo(data_dir)
     if repo is not None:
-        return repo.save_ard(item)
+        return repo.save_ard(item, expected_version=expected_version)
     path = engagement_dir(data_dir, item.engagement_id) / f"ard-v{item.version}.json"
     _write(path, item.as_dict())
     from . import index_cache
@@ -163,10 +163,10 @@ def load_ard(data_dir: Path, engagement_id: str, version: int) -> ARD:
     return ARD(**data)
 
 
-def save_evidence(data_dir: Path, item: Evidence) -> Path:
+def save_evidence(data_dir: Path, item: Evidence, *, expected_version: int | None = None) -> Path:
     repo = _ha_repo(data_dir)
     if repo is not None:
-        return repo.save_evidence(item)
+        return repo.save_evidence(item, expected_version=expected_version)
     path = engagement_dir(data_dir, item.engagement_id) / "evidence" / f"{item.evidence_id}.json"
     _write(path, item.as_dict())
     from . import index_cache

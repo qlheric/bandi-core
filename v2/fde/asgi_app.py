@@ -511,9 +511,16 @@ def create_asgi_app(
 
     if not portal_only:
         def _request_origin(request: Request) -> str:
+            # 优先使用可信显式配置（BANDI_MCP_RESOURCE_URL / BANDI_PUBLIC_BASE_URL），严防伪造 Host 头元数据投毒
+            for env_key in (mcp_http_mod.MCP_RESOURCE_URL_ENV, "BANDI_PUBLIC_BASE_URL"):
+                configured = str(os.environ.get(env_key, "") or "").strip()
+                if configured:
+                    parsed = urllib.parse.urlsplit(configured)
+                    if parsed.scheme in ("http", "https") and parsed.netloc:
+                        return f"{parsed.scheme}://{parsed.netloc}"
             scheme = str(request.url.scheme or "http")
             host_hdr = str(request.headers.get("host") or "").strip()
-            if host_hdr:
+            if host_hdr and all(ch.isalnum() or ch in ".-:[]" for ch in host_hdr) and len(host_hdr) <= 255:
                 return f"{scheme}://{host_hdr}"
             return str(request.base_url).rstrip("/")
 
@@ -847,6 +854,20 @@ def create_asgi_app(
         query_bytes = request.scope.get("query_string") or b""
         query_str = query_bytes.decode("latin-1") if isinstance(query_bytes, (bytes, bytearray)) else ""
         raw_target = f"{decoded_path}?{query_str}" if query_str else decoded_path
+
+        # ASGI portal_only 物理隔离前置（在读取 request.body() 前即 404 + close，彻底堵死慢速连接 slowloris）
+        if portal_only:
+            allowed_portal_path = (
+                portal_http_api.is_portal_api(decoded_path)
+                or decoded_path in ("/portal", "/portal/", "/portal/healthz", "/portal/readyz")
+                or decoded_path.startswith("/portal/")
+            )
+            if not allowed_portal_path:
+                return JSONResponse(
+                    status_code=404,
+                    content={"error": {"code": "not_found", "message": "没有这个路由"}},
+                    headers={"Cache-Control": "no-store", "Connection": "close"},
+                )
 
         # 提前拦截过大写请求体（避免无界吞内存）
         is_portal_upload = decoded_path == "/api/portal/uploads"

@@ -35,8 +35,27 @@ const SKIP_DIR_NAMES: &[&str] = &[
     "otp",
     ".sessions",
     ".locks",
+    "engagements",
+    "portal",
+    "external-receipts",
+    "eval-runs",
+    "eval_runs",
+    "context-ledger",
+    "ac-runs",
+    "snapshots",
+    "approvals",
+    "change-requests",
 ];
-const FORBIDDEN_FILENAMES: &[&str] = &[".env", "token", "id_rsa", "id_ed25519"];
+const FORBIDDEN_FILENAMES: &[&str] = &[
+    ".env",
+    "token",
+    "id_rsa",
+    "id_ed25519",
+    "events.jsonl",
+    "audit.jsonl",
+    "deletion-ledger.jsonl",
+    "index.jsonl",
+];
 const FORBIDDEN_EXTS: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3", ".db", ".zip"];
 
 fn is_allowed_log_file(path: &Path) -> bool {
@@ -53,20 +72,39 @@ fn is_allowed_log_file(path: &Path) -> bool {
     fname.ends_with(".log") || fname.ends_with(".jsonl")
 }
 
-/// Line-level fail-closed sanitizer: any line containing email, CN phone, CN ID, secret token,
+/// Line-level fail-closed sanitizer with multi-line PEM private-key block state machine:
+/// any PEM block (BEGIN..END) or line containing email, CN phone, CN ID, secret token,
 /// or host absolute path is replaced with a redaction marker before entering the support bundle.
 pub fn sanitize_diagnostic_text(raw: &str) -> (String, usize) {
     let mut out = Vec::new();
     let mut redacted_lines = 0usize;
+    let mut in_pem_block = false;
     for line in raw.lines() {
         let lower = line.to_ascii_lowercase();
+        if lower.contains("-----begin") {
+            in_pem_block = true;
+            out.push("[REDACTED_SENSITIVE_LINE]");
+            redacted_lines += 1;
+            if lower.contains("-----end") {
+                in_pem_block = false;
+            }
+            continue;
+        }
+        if in_pem_block {
+            out.push("[REDACTED_SENSITIVE_LINE]");
+            redacted_lines += 1;
+            if lower.contains("-----end") {
+                in_pem_block = false;
+            }
+            continue;
+        }
         let has_sensitive_kw = lower.contains("password")
             || lower.contains("secret")
             || lower.contains("token=")
             || lower.contains("authorization:")
             || lower.contains("postgresql://")
             || lower.contains("postgres://")
-            || lower.contains("-----begin");
+            || lower.contains("-----end");
         if has_sensitive_kw
             || contains_email(line)
             || contains_cn_phone(line)
@@ -216,7 +254,12 @@ pub fn run_support_bundle(
             continue;
         };
         let slice = if raw_bytes.len() > MAX_TAIL_BYTES {
-            &raw_bytes[raw_bytes.len() - MAX_TAIL_BYTES..]
+            // 按换行对齐截断，丢弃首条被腰斩的不完整残行（防 Authorization/password 前缀被切导致密钥尾段泄露）
+            let tail = &raw_bytes[raw_bytes.len() - MAX_TAIL_BYTES..];
+            match tail.iter().position(|&b| b == b'\n') {
+                Some(idx) => &tail[idx + 1..],
+                None => &[],
+            }
         } else {
             &raw_bytes[..]
         };
@@ -282,16 +325,22 @@ mod tests {
             .join(format!("bandi_sb_test_{}", process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
-        // Safe log with PII and synthetic secret mixed in (assembled dynamically to keep DP-02 clean)
+        // Safe log with PII, synthetic secret, and multi-line PEM block mixed in (DP-02 clean)
         let synth_key = ["sk", "-", "1234567890abcdefghijklmnop"].concat();
+        let pem_begin = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let pem_end = ["-----END ", "PRIVATE KEY-----"].concat();
         fs::write(
             base.join("app.log"),
             format!(
-                "INFO server started ok\nWARN user email alice@pharma.example phone 13812345678\nERROR bearer {}\n",
-                synth_key
+                "INFO server started ok\nWARN user email alice@pharma.example phone 13812345678\nERROR bearer {}\n{}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n{}\nINFO after pem ok\n",
+                synth_key, pem_begin, pem_end
             ),
         )
         .unwrap();
+        // Business event/audit ledgers must NEVER enter support bundle
+        let eng_dir = base.join("fde").join("engagements").join("e1");
+        fs::create_dir_all(&eng_dir).unwrap();
+        fs::write(eng_dir.join("events.jsonl"), "{\"signer_display_name\":\"张三机密姓名\"}\n").unwrap();
         // Forbidden secret files must be completely excluded
         fs::write(base.join(".env"), "BANDI_CONSOLE_TOKEN=super-secret-value\n").unwrap();
         fs::write(base.join("token"), "raw-token-must-never-enter-zip\n").unwrap();
@@ -304,6 +353,10 @@ mod tests {
         assert!(raw_str.contains("doctor-report.json"));
         assert!(raw_str.contains("support-manifest.json"));
         assert!(raw_str.contains("[REDACTED_SENSITIVE_LINE]"));
+        assert!(raw_str.contains("INFO after pem ok"));
+        assert!(!raw_str.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"));
+        assert!(!raw_str.contains("张三机密姓名"));
+        assert!(!raw_str.contains("events.jsonl"));
         assert!(!raw_str.contains("alice@pharma.example"));
         assert!(!raw_str.contains("13812345678"));
         assert!(!raw_str.contains("super-secret-value"));

@@ -649,9 +649,7 @@ def mount_plugins(
     """内核单入口原子挂载插件集合：信任校验 + 落盘前 PII 硬拒 + 不可变快照 + 原子生效指针 + 事件记账。"""
     eid = store.validate_safe_id(engagement_id, "engagement_id")
     clean_actor = _clean_str(actor, "actor", required=True, max_len=160)
-    eng_dir = store.engagement_dir(Path(data_dir), eid)
-    eng_file = eng_dir / "engagement.json"
-    if not eng_file.is_file():
+    if not store.engagement_exists(Path(data_dir), eid):
         raise PluginMountError("not_found", f"Engagement 不存在：{eid}")
 
     if isinstance(bundle_payload, (bytes, bytearray)):

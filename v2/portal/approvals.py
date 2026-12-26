@@ -226,26 +226,114 @@ def _clean_signer_name(raw: Any) -> str:
     return str(raw or "").strip()[:120]
 
 
-def _advance_ha_approval_fence(
+def _acquire_ha_ac_lease(
     data_dir: Path,
     engagement_id: str,
-    fence_key: str,
-    expected_version: int,
+    lease_key: str,
+    owner_id: str,
     *,
-    last_approval_id: str,
     ts: datetime,
-) -> None:
-    """HA 模式下以乐观锁哨兵原子序列化多 Pod 并发审批写操作，彻底防双签竞态。"""
+) -> bool:
+    """HA 模式下以 `expected_version=0` 原子租约锁序列化同一 (engagement, ac, snapshot) 并发签认。"""
+    import time
+    from datetime import timedelta
+    from v2.fde import pg_repository as fde_pg_repo
+
+    repo = store._ha_repo(data_dir)
+    if repo is None:
+        return False
+    expires = _iso(ts + timedelta(seconds=15))
+    for _attempt in range(12):
+        try:
+            repo.put_document(
+                "portal_ac_lease",
+                lease_key,
+                engagement_id,
+                {"owner_id": owner_id, "acquired_at": _iso(ts)},
+                expected_version=0,
+                expires_at=expires,
+            )
+            return True
+        except fde_pg_repo.HaStorageError as exc:
+            if exc.code != "version_conflict":
+                raise
+            # 清理异常遗留的过期租约（幂等有界）
+            try:
+                repo.purge_expired_documents("portal_ac_lease", now_iso=_iso(_now()), limit=8)
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.02)
+    raise ApprovalError("invalid", "并发审批冲突，请刷新后重试")
+
+
+def _release_ha_ac_lease(data_dir: Path, lease_key: str, owner_id: str) -> None:
     repo = store._ha_repo(data_dir)
     if repo is None:
         return
-    repo.put_document(
-        "portal_approval_fence",
-        fence_key,
-        engagement_id,
-        {"last_approval_id": last_approval_id, "updated_at": _iso(ts)},
-        expected_version=expected_version,
-    )
+    try:
+        doc = repo.get_document("portal_ac_lease", lease_key)
+        if isinstance(doc, dict) and doc.get("owner_id") == owner_id:
+            repo.delete_document("portal_ac_lease", lease_key)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _claim_ha_go_live_slot(
+    data_dir: Path,
+    engagement_id: str,
+    slot_key: str,
+    approval_id: str,
+    email: str,
+    *,
+    ts: datetime,
+) -> bool:
+    """HA 模式下以 `expected_version=0` 唯一建槽防多 Pod 同一步骤双签（绝不靠非原子版本号递增）。"""
+    from v2.fde import pg_repository as fde_pg_repo
+
+    repo = store._ha_repo(data_dir)
+    if repo is None:
+        return False
+    try:
+        repo.put_document(
+            "portal_go_live_slot",
+            slot_key,
+            engagement_id,
+            {"approval_id": approval_id, "email": email, "state": "claimed", "at": _iso(ts)},
+            expected_version=0,
+        )
+        return True
+    except fde_pg_repo.HaStorageError as exc:
+        if exc.code == "version_conflict":
+            raise ApprovalError("wrong_step", "并发 Go-Live 签认冲突，当前步骤已被占用，请刷新核对") from None
+        raise
+
+
+def _release_ha_go_live_slot_if_owner(data_dir: Path, slot_key: str, approval_id: str) -> None:
+    """仅当 OTP 失败或事件同步失败回滚时释放本请求占用的 Go-Live 槽位（绝不误删已提交槽位）。"""
+    repo = store._ha_repo(data_dir)
+    if repo is None:
+        return
+    try:
+        doc = repo.get_document("portal_go_live_slot", slot_key)
+        if isinstance(doc, dict) and doc.get("approval_id") == approval_id and doc.get("state") == "claimed":
+            repo.delete_document("portal_go_live_slot", slot_key)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _commit_ha_go_live_slot(data_dir: Path, engagement_id: str, slot_key: str, approval_id: str, email: str, ts: datetime) -> None:
+    repo = store._ha_repo(data_dir)
+    if repo is None:
+        return
+    try:
+        repo.put_document(
+            "portal_go_live_slot",
+            slot_key,
+            engagement_id,
+            {"approval_id": approval_id, "email": email, "state": "committed", "at": _iso(ts)},
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _check_current(data_dir: Path, engagement_id: str, snapshot_sha256: Any) -> Snapshot:
@@ -293,19 +381,19 @@ def approve_ac(
     signer_display_name: str = "",
     now: datetime | None = None,
 ) -> ApprovalRecord:
-    """AC 单签（TASK-076 幂等 / 改票语义 + v3.3 HA 乐观锁哨兵 + 21 CFR Part 11 三要素绑定）。"""
-    from v2.fde import pg_repository as fde_pg_repo
-
+    """AC 单签（TASK-076 幂等 / 改票语义 + v3.3 HA 原子租约互斥 + 21 CFR Part 11 三要素绑定）。"""
     ts = _now(now)
     email = _check_actor(actor_email, actor_role)
     _check_decision(decision)
     meaning = _check_signature_meaning(signature_meaning, decision)
+    if decision == "rejected" and not meaning:
+        meaning = "rejection"
     signer_name = _clean_signer_name(signer_display_name)
-    fence_key = f"{engagement_id}:ac:{ac_id}:{snapshot_sha256}"
+    lease_key = f"{engagement_id}:ac:{ac_id}:{snapshot_sha256}"
+    new_id = _new_approval_id(ts)
     with store.portal_process_lock(data_dir):
-        for _attempt in range(3):
-            repo = store._ha_repo(data_dir)
-            fence_ver = repo.get_document_with_version("portal_approval_fence", fence_key)[1] if repo is not None else 0
+        acquired_lease = _acquire_ha_ac_lease(data_dir, engagement_id, lease_key, new_id, ts=ts)
+        try:
             # TASK-071：先校验版本（缺失 / 过期先报 snapshot_stale），再按该已发布版本校验 ac_id
             snap = _require_current(data_dir, engagement_id, snapshot_sha256)
             if ac_id not in ac_ids_of(snap.payload):
@@ -313,28 +401,24 @@ def approve_ac(
             current = [r for r in list_approvals(data_dir, engagement_id, kind="ac", subject_id=ac_id)
                        if r.snapshot_sha256 == snapshot_sha256]
             if current and current[-1].email == email and current[-1].decision == decision:
-                return current[-1]  # 幂等：只认“当前有效决定”的同值重试，不重复写、不重复审计
+                # 若本次显式声明了不同的 Part 11 signature_meaning，绝不静默丢弃；否则按幂等返回当前记录
+                prev_meaning = current[-1].effective_signature_meaning()
+                if not meaning or prev_meaning == meaning:
+                    return current[-1]
             rec = ApprovalRecord(
-                approval_id=_new_approval_id(ts), engagement_id=engagement_id, kind="ac",
+                approval_id=new_id, engagement_id=engagement_id, kind="ac",
                 subject_id=ac_id, snapshot_sha256=snapshot_sha256, step="ac", email=email,
                 role=APPROVER_ROLE, decision=decision, comment=str(comment or ""),
                 otp_verified=False, created_at=_iso(ts),
                 signature_meaning=meaning, signer_display_name=signer_name,
             )
-            try:
-                _advance_ha_approval_fence(
-                    data_dir, engagement_id, fence_key, fence_ver,
-                    last_approval_id=rec.approval_id, ts=ts,
-                )
-            except fde_pg_repo.HaStorageError as exc:
-                if exc.code == "version_conflict" and _attempt < 2:
-                    continue
-                raise ApprovalError("invalid", "并发审批冲突，请刷新后重试") from None
             # TASK-118：先保存新记录 + 写事件账，二者都成功后才写审计
             _save_and_sync_event(data_dir, rec)
             _audit(data_dir, rec, ts)
             return rec
-    raise ApprovalError("invalid", "并发审批冲突，请刷新后重试")
+        finally:
+            if acquired_lease:
+                _release_ha_ac_lease(data_dir, lease_key, new_id)
 
 
 # ---------------------------------------------------------------- Go-Live 双签
@@ -424,46 +508,37 @@ def approve_go_live(
     signer_display_name: str = "",
     now: datetime | None = None,
 ) -> ApprovalRecord:
-    """Go-Live 串行双签的一票（含 v3.3 HA 乐观锁哨兵防多 Pod 竞态 + Part 11 三要素绑定）。"""
-    from v2.fde import pg_repository as fde_pg_repo
-
+    """Go-Live 串行双签的一票（v3.3 HA 唯一槽位 `expected_version=0` 彻底防多 Pod 并发双签 + Part 11 三要素绑定）。"""
     ts = _now(now)
     email = _check_actor(actor_email, actor_role)
     _check_decision(decision)
     meaning = _check_signature_meaning(signature_meaning, decision)
+    if decision == "rejected" and not meaning:
+        meaning = "rejection"
     signer_name = _clean_signer_name(signer_display_name)
     if approval_role not in GO_LIVE_STEPS:
         raise ApprovalError("approval_role_invalid", f"approval_role 必须是 {GO_LIVE_STEPS} 之一")
     if decision == "rejected" and not str(comment or "").strip():
         raise ApprovalError("comment_required", "拒绝必须填写原因")
 
-    fence_key = f"{engagement_id}:go_live:{snapshot_sha256}"
+    slot_key = f"{engagement_id}:go_live:{snapshot_sha256}:{approval_role}"
     with store.portal_process_lock(data_dir):
-        for _attempt in range(3):
-            repo = store._ha_repo(data_dir)
-            fence_ver = repo.get_document_with_version("portal_approval_fence", fence_key)[1] if repo is not None else 0
-            _require_current(data_dir, engagement_id, snapshot_sha256)
-            records = _go_live_records(data_dir, engagement_id, snapshot_sha256)
-            _check_go_live_turn(records, approval_role, email)
+        _require_current(data_dir, engagement_id, snapshot_sha256)
+        records = _go_live_records(data_dir, engagement_id, snapshot_sha256)
+        _check_go_live_turn(records, approval_role, email)
 
-            new_id = _new_approval_id(ts)
-            if decision == "approved" and (not otp_challenge_id or not otp_code):
-                raise OtpError("invalid", "批准 Go-Live 必须提供邮箱验证码")
+        new_id = _new_approval_id(ts)
+        if decision == "approved" and (not otp_challenge_id or not otp_code):
+            raise OtpError("invalid", "批准 Go-Live 必须提供邮箱验证码")
 
-            # 先抢占 HA 审批槽位（未消费 OTP 前先 CAS 序列化，避免败者平白烧掉 OTP）
-            try:
-                _advance_ha_approval_fence(
-                    data_dir, engagement_id, fence_key, fence_ver,
-                    last_approval_id=new_id, ts=ts,
-                )
-            except fde_pg_repo.HaStorageError as exc:
-                if exc.code == "version_conflict" and _attempt < 2:
-                    continue
-                raise ApprovalError("wrong_step", "并发 Go-Live 签认冲突，请刷新后确认当前步骤") from None
-
+        # 先以 expected_version=0 唯一建槽抢占本步骤（每快照每步骤全局仅允许 1 个胜者，彻底消除跨 Pod 双占坑）
+        claimed_slot = _claim_ha_go_live_slot(data_dir, engagement_id, slot_key, new_id, email, ts=ts)
+        try:
+            # 抢槽后再复查一次已有记录，确保在跨 Pod 窗口内未被另一步骤拒绝/占用
+            _check_go_live_turn(_go_live_records(data_dir, engagement_id, snapshot_sha256), approval_role, email)
             otp_verified = False
             if decision == "approved":
-                # 失败抛 OtpError，不写批准记录；OTP 必须绑定同一快照 + 同一步骤 + 同一邮箱
+                # 失败抛 OtpError，自动释放槽位且不写批准记录；OTP 必须绑定同一快照 + 同一步骤 + 同一邮箱
                 verify_otp(data_dir, challenge_id=otp_challenge_id, code=otp_code,
                            engagement_id=engagement_id, email=email,
                            snapshot_sha256=snapshot_sha256, step=approval_role, now=ts)
@@ -476,11 +551,16 @@ def approve_go_live(
                 otp_verified=otp_verified, created_at=_iso(ts),
                 signature_meaning=meaning, signer_display_name=signer_name,
             )
-            # TASK-118：先保存新记录 + 写事件账，二者都成功后才写审计；
+            # TASK-118：先保存新记录 + 写事件账，二者都成功后才提交槽位与写审计
             _save_and_sync_event(data_dir, rec)
+            if claimed_slot:
+                _commit_ha_go_live_slot(data_dir, engagement_id, slot_key, new_id, email, ts)
             _audit(data_dir, rec, ts)
             return rec
-    raise ApprovalError("wrong_step", "并发 Go-Live 签认冲突，请刷新后重试")
+        except Exception:
+            if claimed_slot:
+                _release_ha_go_live_slot_if_owner(data_dir, slot_key, new_id)
+            raise
 
 
 def go_live_status(

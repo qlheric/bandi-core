@@ -2132,7 +2132,8 @@
         "test_mcp_rfc9728_discovery_401_www_authenticate_and_invocation_trail",
         "test_rust_edge_doctor_and_support_bundle_pii_redaction_and_preflight",
         "test_part11_signature_meanings_csa_tiers_and_compliance_pack_honesty",
-        "test_v33_frontend_budgets_part11_csa_ha_telemetry_and_retired_clean"
+        "test_v33_frontend_budgets_part11_csa_ha_telemetry_and_retired_clean",
+        "test_redteam_v33_dispatch_approval_gate_scope_queue_and_part11_attribution"
       ]
     }
   ]
