@@ -459,10 +459,15 @@ def create_asgi_app(
         # 提前拦截过大写请求体（避免无界吞内存）
         is_portal_upload = decoded_path == "/api/portal/uploads"
         is_ext_receipt = decoded_path.endswith("/external-receipts") and decoded_path.startswith("/api/fde/engagements/")
+        is_doc_intake = decoded_path.endswith("/intake/document") and decoded_path.startswith("/api/fde/engagements/")
         max_body = (
             portal_http_api.MAX_UPLOAD_BODY_BYTES
             if is_portal_upload
-            else (3 * 1024 * 1024 if is_ext_receipt else 1024 * 1024)
+            else (
+                16 * 1024 * 1024
+                if is_doc_intake
+                else (3 * 1024 * 1024 if is_ext_receipt else 1024 * 1024)
+            )
         )
         content_len_hdr = request.headers.get("content-length")
         if content_len_hdr is not None:

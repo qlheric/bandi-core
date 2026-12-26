@@ -2649,6 +2649,53 @@
         "test_v24_incremental_index_cache_and_state_repository",
         "test_v24_es256_oidc_and_asgi_streaming_upload_sse_cookie_openapi"
       ]
+    },
+    {
+      "id": "R-FDE-V25-RUST-EDGE-MCP-DOCLING",
+      "text": "v2.5.0 零外部 crate 原生 Rust bandi-edge 离线归档验真与流式 PII/CSV 加速二进制（含纯 Python 透明回退）、策略收口只读 MCP 工具宿主、可选 MIT Docling Sidecar 桥接与防 XXE 办公文档解析、双规模治理档位（四条不可豁免铁箍）及 fde-ui 3 步开干向导与只读工具抽屉",
+      "refs": [
+        {
+          "file": "rust/bandi-edge/src/main.rs",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/edge_bridge.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/mcp_readonly_host.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/docling_bridge.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/governance_tier.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_v25.py",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/QuickDeliveryWizard.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/ReadonlyToolsDrawer.tsx",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_edge_pii_csv_and_sha256_parity_rust_and_python",
+        "test_edge_verify_bundle_handover_compliance_and_tamper_negative",
+        "test_mcp_readonly_sqlite_blocks_writes_and_scrubs_pii",
+        "test_mcp_readonly_blocks_traversal_secrets_and_policy_clamped_tools",
+        "test_docling_bridge_parses_docx_xlsx_and_blocks_l3_cloud_and_xxe",
+        "test_governance_tier_switching_and_iron_guardrails_immutable",
+        "test_v25_http_routes_and_portal_only_isolation"
+      ]
     }
   ]
 }

@@ -17,6 +17,12 @@ import { WorkspaceModule } from '../components/WorkspaceModule'
 const VendorGovernancePanel = lazy(() =>
   import('../components/VendorGovernancePanel').then((mod) => ({ default: mod.VendorGovernancePanel })),
 )
+const QuickDeliveryWizard = lazy(() =>
+  import('../components/QuickDeliveryWizard').then((mod) => ({ default: mod.QuickDeliveryWizard })),
+)
+const ReadonlyToolsDrawer = lazy(() =>
+  import('../components/ReadonlyToolsDrawer').then((mod) => ({ default: mod.ReadonlyToolsDrawer })),
+)
 import type { ModulePresentation } from '../components/WorkspaceModule'
 import {
   BLOCKER_LABELS,
@@ -142,6 +148,8 @@ export function OverviewView({
 
   // 动态暗舱聚焦 vs 一键展开全部模块
   const [expandAll, setExpandAll] = useState(false)
+  const [toolsDrawerOpen, setToolsDrawerOpen] = useState(false)
+  const [wizardOpen, setWizardOpen] = useState(false)
   const ctxSummary = detail.context_ledger
   const acRunSummary = detail.ac_runs_summary
   const pluginMount = detail.plugin_mount
@@ -323,6 +331,22 @@ export function OverviewView({
           )}
         </div>
         <div className="overview-toolbar__actions">
+          <button
+            className="ghost-btn"
+            type="button"
+            onClick={() => setWizardOpen(true)}
+            data-testid="overview-open-wizard-btn"
+          >
+            3 步向导
+          </button>
+          <button
+            className="ghost-btn"
+            type="button"
+            onClick={() => setToolsDrawerOpen(true)}
+            data-testid="overview-open-tools-btn"
+          >
+            只读工具沙箱
+          </button>
           <button className="ghost-btn" type="button" onClick={onArd}>
             资料与需求
           </button>
@@ -796,6 +820,37 @@ export function OverviewView({
           </Suspense>
         </div>
       </WorkspaceModule>
+
+      {toolsDrawerOpen && (
+        <Suspense fallback={null}>
+          <ReadonlyToolsDrawer
+            open={toolsDrawerOpen}
+            engagementId={detail.engagement.engagement_id}
+            onClose={() => setToolsDrawerOpen(false)}
+            onNotify={onNotify}
+          />
+        </Suspense>
+      )}
+
+      {wizardOpen && (
+        <Suspense fallback={null}>
+          <QuickDeliveryWizard
+            open={wizardOpen}
+            items={[
+              {
+                engagement_id: detail.engagement.engagement_id,
+                customer: detail.engagement.customer,
+                title: detail.engagement.title,
+                data_level: detail.engagement.data_level,
+              },
+            ]}
+            defaultEngagementId={detail.engagement.engagement_id}
+            onClose={() => setWizardOpen(false)}
+            onChanged={onChanged}
+            onNotify={onNotify}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

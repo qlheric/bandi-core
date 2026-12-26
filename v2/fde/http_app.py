@@ -814,7 +814,19 @@ class FdeHandler(BaseHTTPRequestHandler):
             and parts[2] == "engagements"
             and parts[4] == "external-receipts"
         )
-        body_limit = 3 * 1024 * 1024 if is_ext_receipt_post else 1024 * 1024
+        is_doc_intake_post = (
+            method == "POST"
+            and len(parts) == 6
+            and parts[0] == "api"
+            and parts[1] == "fde"
+            and parts[2] == "engagements"
+            and parts[4:] == ["intake", "document"]
+        )
+        body_limit = (
+            16 * 1024 * 1024
+            if is_doc_intake_post
+            else (3 * 1024 * 1024 if is_ext_receipt_post else 1024 * 1024)
+        )
         try:
             declared_len = int(self.headers.get("Content-Length") or 0)
         except (TypeError, ValueError):

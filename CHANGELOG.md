@@ -3,6 +3,19 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v2.5.0] - 2026-12-26
+
+### Zero-Crate Rust `bandi-edge` Binary, Policy-Clamped Read-Only MCP Host, Docling MIT Bridge & Dual-Scale UX
+- **Zero-dependency native Rust edge binary (`rust/bandi-edge/`, `v2/fde/edge_bridge.py`)**:
+  - Built `#![forbid(unsafe_code)]`, zero-external-crate (`404 KB` LTO-stripped native executable, zero PyO3/FFI) CLI providing air-gapped offline verification of `fde-handover-bundle-v1` & ALCOA+ `fde-compliance-pack-v1` ZIPs (`verify-bundle` with pure-Rust FIPS 180-4 SHA-256, RFC 1951 DEFLATE, CRC-32, Zip Slip/Bomb caps, `events.jsonl` hash-chain & zero-external-link HTML validation), streaming SHA-256 (`sha256`), streaming CJK-safe PII/secret/path scanning (`scan-pii`, zero raw PII echoed), and streaming CSV preflight (`scan-csv` with honest `sampled_only`).
+  - Added `v2/fde/edge_bridge.py` with 100% schema-identical pure-Python stdlib fallback whenever the native binary is absent, plus `GET /api/fde/system/edge-status`.
+- **Policy-clamped read-only MCP tool host & optional MIT Docling bridge (`v2/fde/mcp_readonly_host.py`, `v2/fde/docling_bridge.py`, `v2/console/fde_routes_v25.py`)**:
+  - Added 4 strictly jailed, plugin-policy-clamped read-only tools (`edge_pii_csv_scan`, `readonly_sqlite_inspect` with `?mode=ro` + `PRAGMA query_only=ON` + write/DDL blocking, `readonly_git_inspect`, `readonly_docling_parse`) exposed via `GET .../tools/catalog` & `POST .../tools/run`, automatically emitting canonical `ToolReceipt v1.0` previews (`command_digest` + `artifact_sha256`).
+  - Added optional local MIT Docling sidecar bridge (`BANDI_DOCLING_URL`, fail-closed on public URLs for L2/L3 engagements) with zero-ML pure-stdlib fallback for `.docx`/`.xlsx`/`.pptx`/`.pdf`/`.md`/`.csv`/`.json` (anti-XXE & Zip Bomb guarded, pre-write PII scrubbed, optional `apply_to_ledger=True` via `POST .../intake/document`).
+- **Dual-scale governance tier & non-dev 3-step delivery wizard (`v2/fde/governance_tier.py`, `fde-ui/src/components/QuickDeliveryWizard.tsx`, `fde-ui/src/components/ReadonlyToolsDrawer.tsx`)**:
+  - Added `solo_fast` ↔ `enterprise_strict` per-engagement switching (`GET/POST .../governance-tier`) with 4 hard-coded immutable `IRON_GUARDRAILS` (attempting to disable any raises `403 iron_guardrail_immutable`).
+  - Added lazy-loaded 3-step delivery wizard (`4.77 kB` gzip) and read-only tools sandbox drawer (`2.72 kB` gzip) in `fde-ui`, keeping the main bundle at **`108.91 kB` gzip** (`<= 163.02 kB` budget) with zero CLS impact.
+
 ## [v2.4.0] - 2026-12-26
 
 ### Enterprise Security Base, Modern Python ASGI Runtime & Dual-Frontend UX Overhaul

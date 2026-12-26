@@ -1,8 +1,8 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v2.4.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角交付 OS：具备**企业级安全与高可用现代 Python ASGI 运行底座**（`FastAPI/Starlette + Uvicorn` 原生流式 Multipart 上传峰值内存 < 2 MiB、选择性 GZip、真 SSE 事件流、OpenAPI 3.1、`HttpOnly` 会话 Cookie + CSRF / 企业 OIDC Auth Code PKCE + `ES256` / 本机一次性回环引导、`BANDI_CA_BUNDLE` 企业自签 CA 与私网代理隔离、统一 CJK 紧贴 PII/密钥原语、认证滑动窗口限流 `429`、可选脱敏 SIEM 外发、O(1) 增量索引与 `StateRepository` 薄仓储接缝）、**内核最小三槽位可插拔能力包体系**（内核四眼信任登记表 + 单入口原子不可变插件快照 + 单调收紧 `requires_local_only` + 物理工具白名单钳制 + `ToolReceipt v1.0` 落盘前 PII 硬拦截与读时绑定冻结 + `ac_worker` `system_prompt` 独立通道 Rubric 注入与本地推理模型 `<think>` 剥离 / `reasoning_effort` 标准化适配）、双前端路由级代码拆分（`fde-ui` 主包 `108.61 kB` gzip）与全治理界面闭环（`EvalRun` / `Patrol Config` / `L3 独立复核` / `变更额度协商` / 浏览器 ZIP 归档下载 / `fde-portal` 三重护栏 Go-Live 驳回与 CR 二次确认）、全局「待我处理」注意力收件箱与 4 动态工位工作台、有界异步 `WorkerRuntime` + 可插拔标准化 `WorkerAdapter` SPI，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v2.5.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角交付 OS：在 `v2.4.0` 企业级安全高可用 ASGI 运行底座之上，进一步落地**零外部 crate 的原生 Rust 单二进制边缘加速与离线验真工具（`rust/bandi-edge` · `404 KB` · `#![forbid(unsafe_code)]` + 100% 纯 Python 透明回退 `v2/fde/edge_bridge.py`）**、**策略收口只读 MCP 工具宿主（`v2/fde/mcp_readonly_host.py` · 统一挂载 Rust PII/CSV 预检、只读 SQLite `?mode=ro`、只读 Git 与 Docling 文档解析并自动产出 `ToolReceipt v1.0`）**、**可选 MIT Docling Sidecar 桥接与纯标准库离线办公文档解析（`v2/fde/docling_bridge.py`，L2/L3 严禁外发公网 + 防 XXE/Zip Bomb）**、**双规模自适应治理档位（`v2/fde/governance_tier.py` · `solo_fast` 四铁箍极速版 ↔ `enterprise_strict` 企业严控版）**以及 `fde-ui` **非开发 3 步开干向导**与**隔离只读工具沙箱抽屉**（路由与组件全量 `React.lazy` 懒加载，`fde-ui` 主包 `108.91 kB` gzip），且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v2.4.0`）**。
+> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v2.5.0`）**。
 > 完整版本演进见 [`CHANGELOG.md`](CHANGELOG.md)；品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 > 快速体验：离线双击打开 [`docs/showcase/index.html`](docs/showcase/index.html)（交互展示页与策略仿真台）或 [`docs/showcase/architecture.html`](docs/showcase/architecture.html)（全屏架构图谱），或按 [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) 运行 5 分钟零外部客户数据现场 Demo。
 
@@ -20,10 +20,14 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v2.4.0`）
+## 2. 当前版本与里程碑进度（`v2.5.0`）
 
-- **当前开发/预发布版本**：**`v2.4.0`**（2026-12-26，承接 `v2.3.0` `dd02f4e`；渐进引入最小现代 ASGI/PKI 依赖 `fastapi`/`uvicorn`/`python-multipart`/`cryptography` 且将 `lark-oapi` 迁入可选 extra `[legacy-feishu]`，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
-- **最新里程碑跃迁（`v2.4.0` + `v2.3.0` + `v2.2.0` + `v2.1.0`）**：
+- **当前开发/预发布版本**：**`v2.5.0`**（2026-12-26，承接 `v2.4.0` `18cbb28`；新增零外部 crate 原生 Rust `bandi-edge` 单二进制 + 纯 Python 回退、只读 MCP 宿主、可选 MIT Docling 桥接与双规模自适应治理档位，主仓 `pyproject.toml` 保持零 PyTorch/ML 与零 `ollama` 依赖，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
+- **最新里程碑跃迁（`v2.5.0` + `v2.4.0` + `v2.3.0` + `v2.2.0`）**：
+  - **`v2.5.0`（「磐石 × 利刃」Rust 边缘单二进制 · 只读 MCP 宿主 · Docling 桥接 · 双规模治理与 3 步开干向导）**：
+    - **零外部 crate 原生 Rust 边缘单二进制（`rust/bandi-edge` + `v2/fde/edge_bridge.py`）**：`#![forbid(unsafe_code)]`、零 PyO3/FFI、零第三方 crate，编译产出 `< 500 KB`（实测 `404 KB`）单文件可执行程序，支持气隙离线验证 `fde-handover-bundle-v1` 与 ALCOA+ `fde-compliance-pack-v1` ZIP（内置纯安全 Rust FIPS 180-4 SHA-256、RFC 1951 DEFLATE 解压、CRC-32、防 Zip Slip/Bomb、`events.jsonl` 加密哈希链与零外链 HTML 校验）、流式 CJK 紧贴 PII/密钥/宿主机路径扫描与流式 CSV 预检（诚实 `sampled_only`）；未编译或无二进制环境 100% 透明回退纯 Python 标准库；
+    - **策略收口只读 MCP 宿主与可选 MIT Docling 桥接（`v2/fde/mcp_readonly_host.py` + `v2/fde/docling_bridge.py` + `v2/console/fde_routes_v25.py`）**：提供 4 项严格路径囚禁与策略钳制的只读工具（`edge_pii_csv_scan`、`readonly_sqlite_inspect` `?mode=ro` + `PRAGMA query_only=ON` 拦截一切写/DDL SQL、`readonly_git_inspect`、`readonly_docling_parse`），每次执行自动生成规范 `ToolReceipt v1.0`（`command_digest` + `artifact_sha256`）；文档解析优先对接可选本地 MIT Docling Sidecar（`BANDI_DOCLING_URL`，L2/L3 严禁外发公网）并内置纯标准库 `.docx`/`.xlsx`/`.pptx`/`.pdf`/`.md`/`.csv` 防 XXE/Zip Bomb 脱敏回退解析与上下文台账一键入账；
+    - **双规模自适应治理档位与非开发 3 步开干向导（`v2/fde/governance_tier.py` + `QuickDeliveryWizard.tsx` + `ReadonlyToolsDrawer.tsx`）**：支持 `solo_fast`（小团队四铁箍极速版）与 `enterprise_strict`（企业严控双人四眼版）随时切换，内核硬编码锁死四条不可豁免铁箍（L2/L3 密级断路 / 禁写生产库 / SHA-256 不可变证据链 / 落盘前 PII 脱敏）；`fde-ui` 懒加载新增「3 步开干向导」与「隔离只读工具沙箱」抽屉，主包仅 `108.91 kB` gzip。
   - **`v2.4.0`（「磐石 × 利刃」企业级安全基座 · 现代 Python ASGI · 双前端体验质变）**：
     - **全仓安全原语统一与 P0 缺陷清零**：新增 `v2/fde/security_primitives.py` 统一 CJK 紧贴手机号/密钥/无锚点路径脱敏与 `BANDI_CA_BUNDLE` 企业自签 CA + 私网代理隔离（`ProxyHandler({})`），同步修清 `GET /api/fde/engagements/{eid}/plugins` `NameError`、写流水真实操作人归属、全路由超限 413 防 Keep-Alive 污染、Keep-Alive 空闲排空解耦、主令牌文件热重载、流式 `search_text` 降内存与 `v2/fde/observability_lite.py` 斩断对旧 `v2.console.tasks`/`policy` 耦合；
     - **企业安全高可用基础设施**：新增 `v2/fde/rate_limit.py`（认证/邀请兑换 429 滑动窗口限流）、`v2/fde/siem_sink.py`（可选脱敏 JSONL/Webhook fail-open SIEM 导出）、Windows 文件锁退避与有界超时、精确指纹收窄 + O(1) 增量索引 `upsert_engagement_index`、`v2/fde/repository.py`（`StateRepository` 薄接缝）以及 K8s/Helm `portal replicas: 2` + `preStop` 优雅排空；

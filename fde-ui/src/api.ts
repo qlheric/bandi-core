@@ -19,13 +19,19 @@ import type {
   DataOpportunityMap,
   DataOpportunitySource,
   DecidePocContractInput,
+  DocumentIntakeResponse,
+  EdgeSystemStatus,
   EmergencyLeadInput,
   EngagementDetail,
   EngagementIntake,
   EngagementSummary,
   Evidence,
+  GovernanceTierMode,
+  GovernanceTierView,
   GoLivePacket,
   HandoverBundleMeta,
+  ReadonlyToolRunResponse,
+  ReadonlyToolsCatalogResponse,
   InviteIssueInput,
   InviteIssueResponse,
   InvitesResponse,
@@ -1425,4 +1431,44 @@ export async function savePatrolConfig(
   },
 ): Promise<{ patrol_config: Record<string, unknown> }> {
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/patrol/config`, input)
+}
+
+export async function getSystemEdgeStatus(): Promise<EdgeSystemStatus> {
+  return getJson('/api/fde/system/edge-status')
+}
+
+export async function getGovernanceTier(id: string): Promise<{ governance_tier: GovernanceTierView }> {
+  return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/governance-tier`)
+}
+
+export async function setGovernanceTier(
+  id: string,
+  input: { mode: GovernanceTierMode; note?: string },
+): Promise<{ governance_tier: GovernanceTierView }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/governance-tier`, input)
+}
+
+export async function getReadonlyToolsCatalog(id: string): Promise<ReadonlyToolsCatalogResponse> {
+  return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/tools/catalog`)
+}
+
+export async function runReadonlyTool(
+  id: string,
+  input: { tool_id: string; workspace_dir?: string; args?: Record<string, unknown> },
+): Promise<ReadonlyToolRunResponse> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/tools/run`, input)
+}
+
+export async function intakeDocument(
+  id: string,
+  input: {
+    filename?: string
+    content_base64?: string
+    workspace_dir?: string
+    rel_path?: string
+    apply_to_ledger?: boolean
+    title?: string
+  },
+): Promise<DocumentIntakeResponse> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/intake/document`, input)
 }

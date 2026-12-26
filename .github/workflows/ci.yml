@@ -91,3 +91,17 @@ jobs:
         run: |
           npm --prefix fde-ui audit --omit=dev --audit-level=high
           npm --prefix fde-portal audit --omit=dev --audit-level=high
+
+  rust-bandi-edge:
+    name: Rust bandi-edge Build & Tests (Zero Crates)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Test and build zero-dependency bandi-edge binary
+        working-directory: rust/bandi-edge
+        run: |
+          cargo test --offline
+          cargo build --release --offline
+          ./target/release/bandi-edge version

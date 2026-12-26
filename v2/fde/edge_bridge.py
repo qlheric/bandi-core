@@ -1,0 +1,409 @@
+"""班底 FDE Rust 边缘单二进制桥接与透明纯 Python 回退层（v2.5.0）。
+
+设计原则（零 PyO3 / 零 FFI / 零外部依赖）：
+- 主引擎：`rust/bandi-edge`（零外部 crate 编译的 `< 1 MB` 原生单二进制，`#![forbid(unsafe_code)]`）；
+- 回退引擎：当 `bandi-edge` 二进制未编译或气隙环境仅有 Python 运行时，100% 透明回退到纯 Python 标准库实现，
+  输出同构 JSON 契约，并如实标注 `engine="rust_bandi_edge"` 或 `"python_fallback"`；
+- 协议边界：仅通过子进程 `stdout` JSON 契约通信（不读取进程错误流判成败），绝不回显原始 PII、密钥或宿主机绝对路径。
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import subprocess
+import zipfile
+import zlib
+from pathlib import Path
+from typing import Any
+
+from . import handover_bundle
+from . import security_primitives
+
+BANDI_EDGE_BIN_ENV = "BANDI_EDGE_BIN"
+_DEFAULT_SUBPROCESS_TIMEOUT_S = 30.0
+_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "target",
+        ".pytest_cache",
+        "dist",
+        "build",
+    }
+)
+_MAX_FINDINGS = 200
+_MAX_FILE_SCAN_BYTES = 32 * 1024 * 1024
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def locate_bandi_edge_binary(repo_root: Path | None = None) -> Path | None:
+    """定位 `bandi-edge` 原生单二进制（优先环境变量，其次仓库 release/debug 构建目录）。"""
+    env_val = str(os.environ.get(BANDI_EDGE_BIN_ENV, "") or "").strip()
+    if env_val:
+        candidate = Path(env_val)
+        if candidate.is_file():
+            return candidate
+        return None
+    root = Path(repo_root) if repo_root is not None else _repo_root()
+    exe_name = "bandi-edge.exe" if os.name == "nt" else "bandi-edge"
+    for profile in ("release", "debug"):
+        cand = root / "rust" / "bandi-edge" / "target" / profile / exe_name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _run_edge_json(
+    args: list[str],
+    *,
+    binary: Path,
+    timeout_s: float = _DEFAULT_SUBPROCESS_TIMEOUT_S,
+) -> dict[str, Any] | None:
+    """执行 `bandi-edge` 并仅解析 stdout 规范 JSON（超时/非法输出返回 None 触发 fail-safe）。"""
+    try:
+        completed = subprocess.run(
+            [str(binary), *args],
+            stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    raw = (completed.stdout or b"").decode("utf-8", errors="replace").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def edge_status(repo_root: Path | None = None) -> dict[str, Any]:
+    """返回当前运行时边缘引擎就绪状态（绝不泄露宿主机绝对路径）。"""
+    binary = locate_bandi_edge_binary(repo_root=repo_root)
+    if binary is None:
+        return {
+            "available": False,
+            "engine": "python_fallback",
+            "version": "python-stdlib",
+            "binary_present": False,
+            "zero_external_crates": False,
+            "capabilities": ["sha256", "scan-pii", "scan-csv", "verify-bundle"],
+        }
+    info = _run_edge_json(["version"], binary=binary, timeout_s=5.0)
+    if isinstance(info, dict) and info.get("ok") is True:
+        return {
+            "available": True,
+            "engine": "rust_bandi_edge",
+            "version": str(info.get("version") or "1.0.0"),
+            "binary_present": True,
+            "binary_name": binary.name,
+            "zero_external_crates": bool(info.get("zero_external_crates", True)),
+            "capabilities": ["sha256", "scan-pii", "scan-csv", "verify-bundle"],
+        }
+    return {
+        "available": False,
+        "engine": "python_fallback",
+        "version": "python-stdlib",
+        "binary_present": True,
+        "zero_external_crates": False,
+        "capabilities": ["sha256", "scan-pii", "scan-csv", "verify-bundle"],
+    }
+
+
+def _hash_file_py(path: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    total = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+    return h.hexdigest(), total
+
+
+def _collect_files_py(root: Path, max_files: int) -> list[Path]:
+    if root.is_file():
+        return [root]
+    if not root.is_dir():
+        raise FileNotFoundError("目标路径不存在")
+    out: list[Path] = []
+    for cur_dir, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for fname in sorted(filenames):
+            if len(out) >= max_files:
+                return sorted(out)
+            cand = Path(cur_dir) / fname
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            out.append(cand)
+    return sorted(out)
+
+
+def sha256_fast(
+    target: Path,
+    *,
+    prefer_rust: bool = True,
+    max_files: int = 5000,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """流式计算单文件或目录的确定性 SHA-256（优先 Rust 原生引擎，自动回退纯 Python）。"""
+    path = Path(target)
+    if prefer_rust:
+        binary = locate_bandi_edge_binary(repo_root=repo_root)
+        if binary is not None:
+            res = _run_edge_json(
+                ["sha256", str(path), "--max-files", str(int(max_files))],
+                binary=binary,
+            )
+            if isinstance(res, dict) and res.get("ok") is True:
+                return res
+
+    if path.is_file():
+        digest, size = _hash_file_py(path)
+        return {
+            "ok": True,
+            "engine": "python_fallback",
+            "kind": "file",
+            "bytes": size,
+            "sha256": digest,
+        }
+    files = _collect_files_py(path, max_files)
+    entries: list[dict[str, Any]] = []
+    total_bytes = 0
+    for f in files:
+        rel = f.relative_to(path).as_posix()
+        digest, size = _hash_file_py(f)
+        total_bytes += size
+        entries.append({"bytes": size, "path": rel, "sha256": digest})
+    canonical = json.dumps(entries, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "kind": "directory",
+        "file_count": len(entries),
+        "total_bytes": total_bytes,
+        "bundle_sha256": hashlib.sha256(canonical).hexdigest(),
+        "files": entries,
+    }
+
+
+def scan_pii_fast(
+    target: Path,
+    *,
+    prefer_rust: bool = True,
+    max_files: int = 2000,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """流式 CJK 安全 PII/密钥/宿主机路径扫描（绝不回显原始敏感原文）。"""
+    path = Path(target)
+    if prefer_rust:
+        binary = locate_bandi_edge_binary(repo_root=repo_root)
+        if binary is not None:
+            res = _run_edge_json(
+                ["scan-pii", str(path), "--max-files", str(int(max_files))],
+                binary=binary,
+            )
+            if isinstance(res, dict) and res.get("ok") is True:
+                return res
+
+    files = _collect_files_py(path, max_files)
+    base_dir = path if path.is_dir() else path.parent
+    counts: dict[str, int] = {}
+    findings: list[dict[str, Any]] = []
+    total_findings = 0
+    files_scanned = 0
+    skipped = 0
+    truncated = False
+
+    for f in files:
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        if st.st_size > _MAX_FILE_SCAN_BYTES:
+            skipped += 1
+            continue
+        try:
+            with f.open("rb") as probe:
+                head = probe.read(4096)
+        except OSError:
+            continue
+        if b"\x00" in head:
+            skipped += 1
+            continue
+        rel = f.relative_to(base_dir).as_posix()
+        files_scanned += 1
+        try:
+            with f.open("r", encoding="utf-8", errors="replace") as fh:
+                for line_no, line in enumerate(fh, start=1):
+                    for kind in security_primitives.scan_string_for_pii_or_secret(line):
+                        total_findings += 1
+                        counts[kind] = counts.get(kind, 0) + 1
+                        if len(findings) < _MAX_FINDINGS:
+                            findings.append({"kind": kind, "line": line_no, "rel_path": rel})
+                        else:
+                            truncated = True
+        except OSError:
+            continue
+
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "files_scanned": files_scanned,
+        "skipped_binary_or_large": skipped,
+        "total_findings": total_findings,
+        "counts_by_kind": dict(sorted(counts.items())),
+        "findings": findings,
+        "truncated": truncated,
+    }
+
+
+def scan_csv_fast(
+    csv_path: Path,
+    *,
+    prefer_rust: bool = True,
+    max_rows: int = 50_000,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """流式 CSV 预检（列统计/空值/首列去重/PII 计数 + 诚实 `sampled_only` 标记）。"""
+    path = Path(csv_path)
+    limit = max(1, min(int(max_rows), 500_000))
+    if prefer_rust:
+        binary = locate_bandi_edge_binary(repo_root=repo_root)
+        if binary is not None:
+            res = _run_edge_json(
+                ["scan-csv", str(path), "--max-rows", str(limit)],
+                binary=binary,
+            )
+            if isinstance(res, dict) and res.get("ok") is True:
+                return res
+
+    if not path.is_file():
+        raise FileNotFoundError("CSV 文件不存在")
+    digest, file_bytes = _hash_file_py(path)
+    pii_counts: dict[str, int] = {}
+    rows_scanned = 0
+    malformed_rows = 0
+    duplicate_first_col = 0
+    sampled_only = False
+    seen_keys: set[str] = set()
+
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+        reader = csv.reader(fh)
+        try:
+            raw_headers = next(reader)
+        except StopIteration as exc:
+            raise ValueError("CSV 文件为空") from exc
+        headers = [h.strip() for h in raw_headers]
+        col_count = len(headers)
+        if col_count == 0:
+            raise ValueError("CSV 缺少表头列")
+        null_counts = [0] * col_count
+        for row in reader:
+            if not any(cell.strip() for cell in row):
+                continue
+            if rows_scanned >= limit:
+                sampled_only = True
+                break
+            rows_scanned += 1
+            joined = ",".join(row)
+            for kind in security_primitives.scan_string_for_pii_or_secret(joined):
+                pii_counts[kind] = pii_counts.get(kind, 0) + 1
+            if len(row) != col_count:
+                malformed_rows += 1
+            for idx in range(col_count):
+                val = row[idx].strip() if idx < len(row) else ""
+                if not val or val.lower() in {"null", "na", "n/a"}:
+                    null_counts[idx] += 1
+            first_val = row[0].strip() if row else ""
+            if first_val and len(seen_keys) < 100_000:
+                if first_val in seen_keys:
+                    duplicate_first_col += 1
+                else:
+                    seen_keys.add(first_val)
+
+    null_map = {
+        (headers[idx] or f"col_{idx}"): null_counts[idx] for idx in range(col_count)
+    }
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "bytes": file_bytes,
+        "sha256": digest,
+        "column_count": col_count,
+        "columns": headers,
+        "rows_scanned": rows_scanned,
+        "max_rows": limit,
+        "sampled_only": sampled_only,
+        "malformed_rows": malformed_rows,
+        "duplicate_first_col_count": duplicate_first_col,
+        "null_counts": null_map,
+        "pii_counts_by_kind": dict(sorted(pii_counts.items())),
+    }
+
+
+def verify_bundle_fast(
+    zip_path: Path,
+    *,
+    prefer_rust: bool = True,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """独立离线验真交接包或 ALCOA+ 合规证据包（优先 Rust 单二进制，缺失时自动回退 Python 验真）。"""
+    path = Path(zip_path)
+    if prefer_rust:
+        binary = locate_bandi_edge_binary(repo_root=repo_root)
+        if binary is not None:
+            res = _run_edge_json(["verify-bundle", str(path)], binary=binary)
+            if isinstance(res, dict) and "valid" in res:
+                return res
+
+    # Python fallback: detect schema_version from bundle-manifest.json and route cleanly
+    try:
+        schema_version = ""
+        if path.is_file():
+            with zipfile.ZipFile(path, mode="r") as zf:
+                if handover_bundle.MANIFEST_FILENAME in zf.namelist():
+                    m_doc = json.loads(
+                        zf.read(handover_bundle.MANIFEST_FILENAME).decode("utf-8")
+                    )
+                    if isinstance(m_doc, dict):
+                        schema_version = str(m_doc.get("schema_version") or "")
+        if schema_version == handover_bundle.COMPLIANCE_PACK_SCHEMA_VERSION:
+            verified = handover_bundle.verify_compliance_pack(path)
+        else:
+            verified = handover_bundle.verify_handover_bundle(path)
+        return {"ok": True, "engine": "python_fallback", **verified}
+    except (handover_bundle.BundleError, zipfile.BadZipFile, zlib.error, OSError, ValueError) as exc:
+        code = getattr(exc, "code", "corrupt")
+        return {
+            "ok": False,
+            "valid": False,
+            "engine": "python_fallback",
+            "code": str(code),
+            "error": str(exc),
+        }
+
+
+__all__ = [
+    "BANDI_EDGE_BIN_ENV",
+    "edge_status",
+    "locate_bandi_edge_binary",
+    "scan_csv_fast",
+    "scan_pii_fast",
+    "sha256_fast",
+    "verify_bundle_fast",
+]

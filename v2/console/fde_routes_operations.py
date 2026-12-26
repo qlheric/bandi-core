@@ -17,6 +17,7 @@ from v2.fde import template_lifecycle as fde_tpl_life_mod
 from v2.fde import vendor_governance as fde_vendor_gov_mod
 
 from . import fde_routes_v20 as fde_v20_routes
+from . import fde_routes_v25 as fde_v25_routes
 from .fde_routes_common import (
     _WRITE_LOG_MODULE,
     _actor_context,
@@ -86,6 +87,8 @@ def handle_operations_get(
         serve_vendor_governance_get(handler, eid)
         return True
     if fde_v20_routes.handle_v20_get(handler, parts, query):
+        return True
+    if fde_v25_routes.handle_v25_get(handler, parts, query):
         return True
     return False
 
@@ -216,6 +219,8 @@ def handle_operations_write(handler: Any, parts: list[str], body: Mapping[str, A
         serve_vendor_submission_adjudicate(handler, eid, sid, body)
         return True
     if fde_v20_routes.handle_v20_write(handler, parts, body):
+        return True
+    if fde_v25_routes.handle_v25_write(handler, parts, body):
         return True
     return False
 

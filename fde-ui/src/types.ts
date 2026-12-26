@@ -1658,3 +1658,112 @@ export interface AllowedWorkspacesResponse {
   allow_engagement_relative: boolean
   workspaces: AllowedWorkspaceOption[]
 }
+
+export type GovernanceTierMode = 'solo_fast' | 'enterprise_strict'
+
+export interface GovernanceIronGuardrail {
+  id: string
+  label: string
+  enforced: boolean
+  immutable: boolean
+}
+
+export interface GovernanceTierView {
+  schema_version: string
+  engagement_id: string
+  mode: GovernanceTierMode
+  label: string
+  tagline: string
+  persisted: boolean
+  updated_at: string
+  updated_by: string
+  note: string
+  iron_guardrails: GovernanceIronGuardrail[]
+  recommended_workflow_steps: string[]
+  relaxable_ceremonies: Record<string, boolean>
+}
+
+export interface EdgeSystemStatus {
+  edge: {
+    available: boolean
+    engine: 'rust_bandi_edge' | 'python_fallback' | string
+    version: string
+    binary_present: boolean
+    binary_name?: string
+    zero_external_crates: boolean
+    capabilities: string[]
+  }
+  docling: {
+    sidecar_configured: boolean
+    sidecar_private_network: boolean
+    fallback_available: boolean
+    supported_extensions: string[]
+    license_target: string
+  }
+}
+
+export interface ReadonlyToolMeta {
+  tool_id: string
+  title: string
+  description: string
+  readonly: boolean
+  supports_l3_airgap: boolean
+  enabled: boolean
+  blocked_reason: string
+  input_schema: Record<string, string>
+}
+
+export interface ReadonlyToolsCatalogResponse {
+  schema_version: string
+  engagement_id: string
+  data_level: DataLevel
+  edge_engine: EdgeSystemStatus['edge']
+  docling_bridge: EdgeSystemStatus['docling']
+  tools: ReadonlyToolMeta[]
+}
+
+export interface ReadonlyToolRunResponse {
+  ok: boolean
+  engagement_id: string
+  data_level: DataLevel
+  tool_id: string
+  actor: string
+  verdict: 'PASS' | 'WARN' | 'BLOCK' | string
+  result: Record<string, unknown>
+  tool_receipt_preview: {
+    schema_version: string
+    tool_id: string
+    command_digest: string
+    input_sha256: string
+    artifact_sha256: string
+    verdict: string
+    pii_scrubbed: boolean
+    generated_at: string
+  }
+}
+
+export interface DocumentIntakeResponse {
+  document: {
+    ok: boolean
+    parser_backend: 'docling_mit' | 'stdlib_fallback' | string
+    filename: string
+    extension: string
+    bytes: number
+    source_sha256: string
+    output_sha256: string
+    sections_count: number
+    chunks_count: number
+    chunks: Array<{
+      chunk_id: string
+      heading: string
+      chars: number
+      sha256: string
+      excerpt: string
+    }>
+    markdown_preview: string
+    pii_scrubbed: boolean
+    pii_detected_kinds: string[]
+  }
+  applied_to_ledger: boolean
+  raw_source: Record<string, unknown> | null
+}

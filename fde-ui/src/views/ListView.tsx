@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import type React from 'react'
 import { activateEngagement, createEngagement, getPortfolioSummary, runPortfolioPatrol } from '../api'
 import {
@@ -13,6 +13,10 @@ import {
 } from '../components/shared'
 import { SlideOverSheet } from '../components/SlideOverSheet'
 import { PortfolioStageChart } from '../components/TelemetryCharts'
+
+const QuickDeliveryWizard = lazy(() =>
+  import('../components/QuickDeliveryWizard').then((mod) => ({ default: mod.QuickDeliveryWizard })),
+)
 import { NumberTicker } from '../motion/NumberTicker'
 import { SlidingIndicator } from '../motion/SlidingIndicator'
 import type { DataLevel, EngagementSummary, PortfolioPatrolResult, PortfolioSummary } from '../types'
@@ -66,6 +70,7 @@ export function ListView({
   const [stageFilter, setStageFilter] = useState('')
   const [levelFilter, setLevelFilter] = useState('')
   const [sheetOpen, setSheetOpen] = useState(false)
+  const [wizardOpen, setWizardOpen] = useState(false)
   const [tenantId, setTenantId] = useState('default')
   const [engId, setEngId] = useState('')
   const [customer, setCustomer] = useState('')
@@ -238,6 +243,14 @@ export function ListView({
           <span className="board__count" data-testid="list-count">
             共 {visible.length} 个交付项目
           </span>
+          <button
+            className="admin-btn"
+            type="button"
+            onClick={() => setWizardOpen(true)}
+            data-testid="open-quick-wizard-btn"
+          >
+            3 步开干向导
+          </button>
           <button
             className="admin-btn admin-btn--primary"
             type="button"
@@ -543,6 +556,19 @@ export function ListView({
           <PortfolioStageChart items={items} />
         </aside>
       </div>
+      {wizardOpen && (
+        <Suspense fallback={null}>
+          <QuickDeliveryWizard
+            open={wizardOpen}
+            items={items}
+            defaultEngagementId={selected}
+            onClose={() => setWizardOpen(false)}
+            onOpenEngagement={(id) => onOpen(id)}
+            onChanged={refreshPortfolio}
+            onNotify={onNotify}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }
