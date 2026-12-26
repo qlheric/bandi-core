@@ -463,6 +463,45 @@ def verify_and_restore_drill(backup_zip: Path, sandbox_dir: Path) -> dict[str, A
                         {"engagement_id": eid, "item": "l3-acceptance.json", "error": l3_note[:120]}
                     )
 
+            # v2.2：闭环校验已挂载 Agent Plugin 生效指针与不可变快照 SHA-256 完整性
+            plugins_sub = eng_dir / "plugins"
+            if plugins_sub.is_dir():
+                from . import plugin_mount as fde_plugin_mount
+
+                pm_sum = fde_plugin_mount.summarize_plugin_mount(sandbox, eid)
+                if pm_sum.get("status") == "corrupt":
+                    corrupt_items.append(
+                        {
+                            "engagement_id": eid,
+                            "item": "plugins/active-mount.json",
+                            "error": str(pm_sum.get("error") or "corrupt")[:120],
+                        }
+                    )
+                snaps_sub = plugins_sub / "snapshots"
+                if snaps_sub.is_dir():
+                    for p_snap in sorted(snaps_sub.glob("*.json")):
+                        exp_sha = p_snap.stem.lower()
+                        if not portal_snapshots.is_sha256_hex(exp_sha):
+                            corrupt_items.append(
+                                {
+                                    "engagement_id": eid,
+                                    "item": f"plugins/snapshots/{p_snap.name}",
+                                    "error": "invalid_sha_filename",
+                                }
+                            )
+                            continue
+                        try:
+                            if hashlib.sha256(p_snap.read_bytes()).hexdigest() != exp_sha:
+                                raise ValueError("plugin_snapshot_sha_mismatch")
+                        except (OSError, ValueError) as exc:
+                            corrupt_items.append(
+                                {
+                                    "engagement_id": eid,
+                                    "item": f"plugins/snapshots/{p_snap.name}",
+                                    "error": str(exc)[:120],
+                                }
+                            )
+
             restored_engagements.append(eid)
 
     return {

@@ -738,6 +738,15 @@ def serve_external_receipt_import(handler: Any, engagement_id: str, body: Mappin
                 benchmark_id=str(data.get("benchmark_id") or ""),
                 producer=str(data.get("producer") or ""),
             )
+        if kind == fde_ext_receipts_mod.RECEIPT_KIND_TOOL_RUN:
+            return fde_ext_receipts_mod.import_tool_run_receipt(
+                Path(handler.app.data_dir),
+                engagement_id,
+                raw_bytes,
+                imported_by=importer,
+                producer=str(data.get("producer") or ""),
+                run_scope=str(data.get("run_scope") or ""),
+            )
         raise fde_ext_receipts_mod.ExternalReceiptError(
             "invalid", f"receipt_kind 必须是 {fde_ext_receipts_mod.VALID_RECEIPT_KINDS}"
         )

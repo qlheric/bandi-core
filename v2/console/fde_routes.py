@@ -115,6 +115,9 @@ def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "eval-runs":
         serve_eval_runs_list(handler, urllib.parse.unquote(parts[2]))
         return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "plugins":
+        serve_engagement_plugins(handler, urllib.parse.unquote(parts[2]))
+        return True
     if parts == ["fde", "templates"]:
         serve_templates_list(handler, query)
         return True
@@ -265,6 +268,23 @@ def serve_engagement(handler: Any, engagement_id: str) -> None:
         handler._send_coded_error(500, "fde_read_error", "读取 Engagement 失败")
         return
     handler._send_json(200, payload)
+
+
+def serve_engagement_plugins(handler: Any, engagement_id: str) -> None:
+    """`GET /api/fde/engagements/{eid}/plugins` —— 只读查询项目已挂载 Agent Plugin 摘要（v2.2）。"""
+    from v2.fde import plugin_mount as fde_plugin_mount_mod
+
+    try:
+        eid = fde_store_mod.validate_safe_id(engagement_id, "engagement_id")
+    except ValueError as exc:
+        handler._send_coded_error(400, "invalid", str(exc))
+        return
+    eng_file = fde_store_mod.engagement_dir(Path(handler.app.data_dir), eid) / "engagement.json"
+    if not eng_file.is_file():
+        handler._send_coded_error(404, "not_found", f"没有这个 Engagement：{eid}")
+        return
+    summary = fde_plugin_mount_mod.summarize_plugin_mount(Path(handler.app.data_dir), eid)
+    handler._send_json(200, {"engagement_id": eid, "plugin_mount": summary})
 
 
 def serve_portal_preview(handler: Any, engagement_id: str) -> None:

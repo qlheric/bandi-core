@@ -98,6 +98,13 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_ar.add_argument("--reviewer-agent", default="")
     p_ar.add_argument("--question", action="append", default=[])
 
+    p_aai = sub.add_parser("ac-ai-review", parents=[common], help="对 AC 执行记录发起跨模型家族只读 AI 实审并注入挂载插件 Rubric（v2.2）")
+    p_aai.add_argument("engagement")
+    p_aai.add_argument("run_id")
+    p_aai.add_argument("--reviewer-agent", default="")
+    p_aai.add_argument("--require-llm", action="store_true", default=False, help="强制要求真实本地隔离模型响应（禁用确定性结构降级）")
+    p_aai.add_argument("--actor", default="fde@local")
+
     p_ap = sub.add_parser("ac-promote", parents=[common], help="将已通过跨家族复核的 AC 执行记录晋升为内部 AC 绑定 Evidence")
     p_ap.add_argument("engagement")
     p_ap.add_argument("run_id")
@@ -285,6 +292,23 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             res,
             as_json,
             f"AC 复核完成 {args.run_id}（decision={rv['decision']}, reviewer_agent={rv['reviewer_agent_id']}, event={rv['event_id']}）",
+        )
+        return 0
+
+    if cmd == "ac-ai-review":
+        res = fde_ac_worker.run_cross_family_ai_review(
+            data_dir,
+            args.engagement,
+            args.run_id,
+            reviewer_agent_id=args.reviewer_agent,
+            actor=args.actor,
+            require_llm=bool(args.require_llm),
+        )
+        rv = res["ai_review"]
+        emit(
+            res,
+            as_json,
+            f"AC 跨家族 AI 实审完成 {args.run_id}（mode={rv['verifier_mode']}, verdict={rv['verdict']}, verifier={rv['verifier_agent_id']}）",
         )
         return 0
 

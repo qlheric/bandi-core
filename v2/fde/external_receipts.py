@@ -34,7 +34,7 @@ import re
 from typing import Any, Mapping, Sequence
 import unicodedata
 
-from . import store
+from . import plugin_mount, store
 from .fs_lock import atomic_write_json, atomic_write_text, process_file_lock
 
 MAX_RECEIPT_BYTES = 2 * 1024 * 1024  # 2 MiB 硬上限
@@ -44,7 +44,10 @@ _ABS_PATH_RE = re.compile(r"(?:^[A-Za-z]:[\\/]|^/(?:Users|home|etc|var|opt|root|
 
 RECEIPT_KIND_DATA_QUALITY = "data_quality"
 RECEIPT_KIND_VENDOR_EVAL = "vendor_eval"
-VALID_RECEIPT_KINDS = (RECEIPT_KIND_DATA_QUALITY, RECEIPT_KIND_VENDOR_EVAL)
+RECEIPT_KIND_TOOL_RUN = "tool_run"
+VALID_RECEIPT_KINDS = (RECEIPT_KIND_DATA_QUALITY, RECEIPT_KIND_VENDOR_EVAL, RECEIPT_KIND_TOOL_RUN)
+TOOL_RECEIPT_SCHEMA = "tool_receipt/1.0"
+TOOL_VERDICTS = ("PASS", "WARN", "BLOCK")
 
 DQ_VERDICTS = ("PASS", "WARN", "BLOCK")
 DQ_REQUIRED_COUNT_KEYS = (
@@ -600,6 +603,47 @@ def verify_external_receipt_integrity(
                 or summary.get("metrics") != recomputed["metrics"]
             ):
                 raise ExternalReceiptError("corrupt", "VendorEvalReceipt 摘要与原始字节重算结果不一致（疑似摘要被篡改）")
+        elif kind == RECEIPT_KIND_TOOL_RUN:
+            binding_snap = summary.get("import_binding_snapshot")
+            if not isinstance(binding_snap, Mapping):
+                raise ExternalReceiptError("corrupt", "ToolReceipt 摘要缺少不可变 import_binding_snapshot")
+            strict_doc = _parse_strict_tool_receipt_bytes(raw_bytes)
+            recomputed = _evaluate_tool_run_doc(
+                engagement_id,
+                strict_doc,
+                receipt_sha256=sha,
+                raw_bytes_len=len(raw_bytes),
+                imported_by=str(summary.get("imported_by") or "reader@local"),
+                producer=str(summary.get("producer") or ""),
+                run_scope=str(summary.get("source_id") or summary.get("run_scope") or ""),
+                binding_snapshot=binding_snap,
+            )
+            if (
+                summary.get("tool_id") != recomputed["tool_id"]
+                or summary.get("tool_version") != recomputed["tool_version"]
+                or summary.get("plugin_id") != recomputed["plugin_id"]
+                or summary.get("plugin_version") != recomputed["plugin_version"]
+                or summary.get("plugin_content_sha256") != recomputed["plugin_content_sha256"]
+                or summary.get("command_digest") != recomputed["command_digest"]
+                or summary.get("verdict") != recomputed["verdict"]
+                or summary.get("verification_status") != recomputed["verification_status"]
+                or bool(summary.get("blocking")) != bool(recomputed["blocking"])
+                or list(summary.get("unverified_reasons") or []) != recomputed["unverified_reasons"]
+                or list(summary.get("reject_reasons") or []) != recomputed["reject_reasons"]
+                or summary.get("metrics") != recomputed["metrics"]
+            ):
+                raise ExternalReceiptError("corrupt", "ToolReceipt 摘要与原始字节重算结果不一致（疑似摘要被篡改）")
+            # 附加只读派生的当前挂载状态，不参与历史摘要一致性判定（防换包/卸载致历史回执误报 corrupt）
+            summary = {
+                **summary,
+                "current_plugin_binding": _derive_current_plugin_binding(
+                    data_dir,
+                    engagement_id,
+                    plugin_id=str(summary.get("plugin_id") or ""),
+                    plugin_version=str(summary.get("plugin_version") or ""),
+                    plugin_content_sha256=str(summary.get("plugin_content_sha256") or ""),
+                ),
+            }
         else:
             raise ExternalReceiptError("corrupt", f"外部回执摘要 receipt_kind 非法：{kind!r}")
     except ExternalReceiptError as exc:
@@ -1257,6 +1301,363 @@ def import_vendor_eval_receipt(
 
 
 # ---------------------------------------------------------------------------
+# 4B. ToolReceipt v1.0（通用插件工具防伪回执信封：落盘前 PII 硬拒 + 重算 command_digest + 绑定快照冻结）
+# ---------------------------------------------------------------------------
+def compute_tool_command_digest(command_spec: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
+    """按固定规范 JSON 计算 command_spec 摘要（防外部自填伪造 command_digest）。"""
+    if not isinstance(command_spec, Mapping):
+        raise ExternalReceiptError("invalid_schema", "command_spec 必须是对象")
+    tid = _clean_str(command_spec.get("tool_id"), "command_spec.tool_id", required=True, max_len=64)
+    action = _clean_str(command_spec.get("action"), "command_spec.action", required=True, max_len=80)
+    raw_args = command_spec.get("args_redacted")
+    if raw_args is None:
+        args_list: list[str] = []
+    elif isinstance(raw_args, list):
+        if len(raw_args) > 32:
+            raise ExternalReceiptError("invalid_schema", "command_spec.args_redacted 超过 32 项上限")
+        args_list = [_clean_str(a, "command_spec.args_redacted[]", required=True, max_len=160) for a in raw_args]
+    else:
+        raise ExternalReceiptError("invalid_schema", "command_spec.args_redacted 必须是字符串列表")
+    norm = {"tool_id": tid, "action": action, "args_redacted": args_list}
+    canonical = json.dumps(norm, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return norm, hashlib.sha256(canonical).hexdigest()
+
+
+def _parse_strict_tool_receipt_bytes(raw_bytes: bytes) -> dict[str, Any]:
+    try:
+        doc = plugin_mount.parse_strict_json_bytes(
+            raw_bytes, max_bytes=MAX_RECEIPT_BYTES, label="ToolReceipt"
+        )
+    except plugin_mount.PluginMountError as exc:
+        raise ExternalReceiptError("invalid" if exc.code != "duplicate_json_key" else "invalid_schema", str(exc)) from exc
+    pii_hits = plugin_mount.scan_payload_for_pii_or_secret(doc)
+    if pii_hits:
+        raise ExternalReceiptError(
+            "pii_or_secret_in_receipt",
+            f"ToolReceipt 在落盘前检出敏感信息、密钥或宿主机路径（{pii_hits[0]['kind']} @ {pii_hits[0]['path']}），拒绝写入 raw",
+        )
+    return doc
+
+
+def _derive_current_plugin_binding(
+    data_dir: Path,
+    engagement_id: str,
+    *,
+    plugin_id: str,
+    plugin_version: str,
+    plugin_content_sha256: str,
+) -> str:
+    try:
+        loaded = plugin_mount.load_active_mount(Path(data_dir), engagement_id)
+    except (plugin_mount.PluginMountError, ValueError, OSError):
+        return "corrupt_mount"
+    if loaded is None:
+        return "unmounted"
+    plugins = (loaded.get("snapshot") or {}).get("plugins") or []
+    for p in plugins:
+        if p.get("plugin_id") == plugin_id:
+            if p.get("version") == plugin_version and p.get("content_sha256") == plugin_content_sha256:
+                return "current"
+            return "superseded"
+    return "unmounted"
+
+
+def _evaluate_tool_run_doc(
+    engagement_id: str,
+    doc: Mapping[str, Any],
+    *,
+    receipt_sha256: str,
+    raw_bytes_len: int,
+    imported_by: str,
+    producer: str,
+    run_scope: str,
+    binding_snapshot: Mapping[str, Any],
+) -> dict[str, Any]:
+    schema_ver = _clean_str(doc.get("schema_version"), "schema_version", required=True, max_len=40)
+    if schema_ver != TOOL_RECEIPT_SCHEMA:
+        raise ExternalReceiptError("invalid_schema", f"ToolReceipt schema_version 必须是 {TOOL_RECEIPT_SCHEMA!r}")
+
+    tool_id = _clean_str(doc.get("tool_id"), "tool_id", required=True, max_len=64)
+    try:
+        tool_version = plugin_mount.validate_semver(doc.get("tool_version"), "tool_version")
+        plugin_id = plugin_mount.validate_plugin_id(doc.get("plugin_id"), "plugin_id")
+        plugin_version = plugin_mount.validate_semver(doc.get("plugin_version"), "plugin_version")
+        plugin_content_sha = plugin_mount.validate_sha256(doc.get("plugin_content_sha256"), "plugin_content_sha256")
+    except plugin_mount.PluginMountError as exc:
+        raise ExternalReceiptError("invalid_schema", str(exc)) from exc
+
+    input_sha = _require_sha256(doc.get("input_sha256"), "input_sha256")
+    artifact_sha = _require_sha256(doc.get("artifact_sha256"), "artifact_sha256")
+    cmd_spec_norm, recomputed_cmd_digest = compute_tool_command_digest(doc.get("command_spec"))  # type: ignore[arg-type]
+    if cmd_spec_norm["tool_id"] != tool_id:
+        raise ExternalReceiptError("receipt_inconsistent", "command_spec.tool_id 与顶层 tool_id 不一致")
+    claimed_cmd_digest = _require_sha256(doc.get("command_digest"), "command_digest")
+    if claimed_cmd_digest != recomputed_cmd_digest:
+        raise ExternalReceiptError("receipt_inconsistent", "command_digest 与 command_spec 规范重算摘要不一致")
+
+    verdict = _clean_str(doc.get("verdict"), "verdict", required=True, max_len=16).upper()
+    if verdict not in TOOL_VERDICTS:
+        raise ExternalReceiptError("invalid_schema", f"ToolReceipt verdict 必须是 {TOOL_VERDICTS}")
+
+    if not isinstance(doc.get("pii_scrubbed"), bool):
+        raise ExternalReceiptError("invalid_schema", "pii_scrubbed 必须是布尔值")
+    pii_scrubbed = bool(doc["pii_scrubbed"])
+
+    # 结构化阴性对照对象校验（防单布尔自报）
+    neg_raw = doc.get("negative_control")
+    if not isinstance(neg_raw, Mapping):
+        raise ExternalReceiptError("invalid_schema", "negative_control 必须是结构化对象")
+    nc_id = _clean_str(neg_raw.get("control_id"), "negative_control.control_id", required=True, max_len=80)
+    nc_fixture = _require_sha256(neg_raw.get("fixture_sha256"), "negative_control.fixture_sha256")
+    nc_expected = _clean_str(neg_raw.get("expected_failure_code"), "negative_control.expected_failure_code", required=True, max_len=80)
+    nc_observed = _clean_str(neg_raw.get("observed_failure_code"), "negative_control.observed_failure_code", required=True, max_len=80)
+    if not isinstance(neg_raw.get("passed"), bool):
+        raise ExternalReceiptError("invalid_schema", "negative_control.passed 必须是布尔值")
+    nc_passed = bool(neg_raw["passed"])
+    if nc_passed and nc_observed != nc_expected:
+        raise ExternalReceiptError(
+            "receipt_inconsistent",
+            f"negative_control.passed=True 但 observed_failure_code({nc_observed}) != expected_failure_code({nc_expected})",
+        )
+    neg_norm = {
+        "control_id": nc_id,
+        "fixture_sha256": nc_fixture,
+        "expected_failure_code": nc_expected,
+        "observed_failure_code": nc_observed,
+        "passed": nc_passed,
+    }
+
+    # 红线违例列表（上限 64 条）
+    raw_rl = doc.get("redline_violations")
+    if not isinstance(raw_rl, list) or len(raw_rl) > 64:
+        raise ExternalReceiptError("invalid_schema", "redline_violations 必须是长度 ≤ 64 的列表")
+    redlines_norm: list[dict[str, str]] = []
+    for idx, item in enumerate(raw_rl):
+        if not isinstance(item, Mapping):
+            raise ExternalReceiptError("invalid_schema", f"redline_violations[{idx}] 必须是对象")
+        redlines_norm.append(
+            {
+                "code": _clean_str(item.get("code"), f"redline_violations[{idx}].code", required=True, max_len=80),
+                "severity": _clean_str(item.get("severity") or "critical", f"redline_violations[{idx}].severity", required=True, max_len=24).lower(),
+                "summary": _sanitize_free_label(item.get("summary"), f"redline_violations[{idx}].summary", required=True, max_len=200),
+            }
+        )
+
+    # 扁平标量 metrics（上限 32 键，禁 NaN/Infinity 与嵌套）
+    raw_metrics = doc.get("metrics")
+    if raw_metrics is None:
+        metrics_norm: dict[str, Any] = {}
+    elif isinstance(raw_metrics, Mapping):
+        if len(raw_metrics) > 32:
+            raise ExternalReceiptError("invalid_schema", "metrics 键数超过 32 上限")
+        metrics_norm = {}
+        for mk, mv in raw_metrics.items():
+            key_clean = _clean_str(mk, "metrics.key", required=True, max_len=64)
+            if isinstance(mv, bool):
+                metrics_norm[key_clean] = mv
+            elif isinstance(mv, int):
+                metrics_norm[key_clean] = mv
+            elif isinstance(mv, float):
+                if not math.isfinite(mv):
+                    raise ExternalReceiptError("invalid_schema", f"metrics.{key_clean} 不可为 NaN/Infinity")
+                metrics_norm[key_clean] = round(mv, 4)
+            elif isinstance(mv, str):
+                metrics_norm[key_clean] = _sanitize_free_label(mv, f"metrics.{key_clean}", max_len=160)
+            else:
+                raise ExternalReceiptError("invalid_schema", f"metrics.{key_clean} 仅允许扁平标量值")
+    else:
+        raise ExternalReceiptError("invalid_schema", "metrics 必须是扁平对象")
+
+    # 双维诚实判定（彻底杜绝自报假绿）
+    reject_reasons: list[str] = []
+    unverified_reasons: list[str] = []
+    blocking = False
+    if verdict == "BLOCK":
+        reject_reasons.append("tool_verdict_block")
+        blocking = True
+    if redlines_norm:
+        reject_reasons.append(f"redline_violations:{len(redlines_norm)}")
+        blocking = True
+
+    mounted_ok = bool(binding_snapshot.get("mounted_at_import"))
+    trusted_ok = bool(binding_snapshot.get("trusted_at_import"))
+    tool_ok = bool(binding_snapshot.get("declared_tool_matched"))
+    control_ok = bool(binding_snapshot.get("negative_control_matched"))
+
+    if reject_reasons:
+        verification_status = "rejected"
+    else:
+        if verdict == "WARN":
+            unverified_reasons.append("warn_requires_human_review")
+        if not mounted_ok:
+            unverified_reasons.append("plugin_not_mounted_or_hash_mismatch")
+        if not trusted_ok:
+            unverified_reasons.append("plugin_not_trusted_in_kernel")
+        if not tool_ok:
+            unverified_reasons.append("tool_not_declared_in_plugin")
+        if not nc_passed:
+            unverified_reasons.append("negative_control_not_passed")
+        if not control_ok:
+            unverified_reasons.append("negative_control_not_registered_in_plugin")
+        if not pii_scrubbed:
+            unverified_reasons.append("pii_scrubbed_false")
+        verification_status = "verified" if not unverified_reasons else "unverified"
+
+    clean_scope = _sanitize_free_label(run_scope, "run_scope", max_len=80)
+    clean_producer = _sanitize_free_label(producer or f"{plugin_id}:{tool_id}", "producer", max_len=120)
+    actor = _clean_str(imported_by, "imported_by", required=True, max_len=160)
+
+    frozen_binding = {
+        "active_bundle_sha256": str(binding_snapshot.get("active_bundle_sha256") or ""),
+        "mounted_at_import": mounted_ok,
+        "trusted_at_import": trusted_ok,
+        "trust_record_sha256": str(binding_snapshot.get("trust_record_sha256") or ""),
+        "declared_tool_matched": tool_ok,
+        "negative_control_matched": control_ok,
+    }
+    return {
+        "schema_version": "1.0",
+        "receipt_kind": RECEIPT_KIND_TOOL_RUN,
+        "engagement_id": engagement_id,
+        "receipt_sha256": receipt_sha256,
+        "raw_bytes": raw_bytes_len,
+        "producer": clean_producer,
+        "source_id": clean_scope,
+        "run_scope": clean_scope,
+        "candidate_id": "",
+        "tool_id": tool_id,
+        "tool_version": tool_version,
+        "plugin_id": plugin_id,
+        "plugin_version": plugin_version,
+        "plugin_content_sha256": plugin_content_sha,
+        "input_sha256": input_sha,
+        "artifact_sha256": artifact_sha,
+        "command_spec": cmd_spec_norm,
+        "command_digest": recomputed_cmd_digest,
+        "verdict": verdict,
+        "blocking": blocking,
+        "integrity_status": "intact",
+        "verification_status": verification_status,
+        "reject_reasons": reject_reasons,
+        "unverified_reasons": unverified_reasons,
+        "redline_violations": redlines_norm,
+        "negative_control": neg_norm,
+        "metrics": metrics_norm,
+        "pii_scrubbed": pii_scrubbed,
+        "import_binding_snapshot": frozen_binding,
+        "imported_at": _now_iso(),
+        "imported_by": actor,
+        "external_receipt": True,
+        "l3_acceptance": False,
+        "dba_reviewed": False,
+    }
+
+
+def import_tool_run_receipt(
+    data_dir: Path,
+    engagement_id: str,
+    raw_bytes: bytes,
+    *,
+    imported_by: str,
+    producer: str = "",
+    run_scope: str = "",
+) -> dict[str, Any]:
+    """验真并不可变导入 ToolReceipt v1.0（落盘前硬拒 PII/密钥/重复键 + 冻结导入时插件信任绑定快照）。"""
+    _ensure_engagement_exists(data_dir, engagement_id)
+    doc = _parse_strict_tool_receipt_bytes(raw_bytes)
+    receipt_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+    # 提取插件标识并在导入时刻冻结内核信任表 + 项目当前挂载态绑定快照
+    try:
+        pid = plugin_mount.validate_plugin_id(doc.get("plugin_id"), "plugin_id")
+        pver = plugin_mount.validate_semver(doc.get("plugin_version"), "plugin_version")
+        pcontent = plugin_mount.validate_sha256(doc.get("plugin_content_sha256"), "plugin_content_sha256")
+        tid = _clean_str(doc.get("tool_id"), "tool_id", required=True, max_len=64)
+        tver = plugin_mount.validate_semver(doc.get("tool_version"), "tool_version")
+    except plugin_mount.PluginMountError as exc:
+        raise ExternalReceiptError("invalid_schema", str(exc)) from exc
+
+    try:
+        trusted = plugin_mount.get_trusted_plugin(Path(data_dir), pid, pver)
+    except plugin_mount.PluginMountError as exc:
+        raise ExternalReceiptError("corrupt", f"trusted-plugins.json 损坏：{exc}") from exc
+    trusted_matched = bool(
+        isinstance(trusted, Mapping) and str(trusted.get("content_sha256") or "") == pcontent
+    )
+    trust_record_sha = str(trusted.get("trust_record_sha256") or "") if trusted_matched and isinstance(trusted, Mapping) else ""
+
+    try:
+        mount_loaded = plugin_mount.load_active_mount(Path(data_dir), engagement_id)
+    except plugin_mount.PluginMountError as exc:
+        raise ExternalReceiptError("corrupt", f"项目插件挂载快照损坏：{exc}") from exc
+
+    active_sha = str((mount_loaded or {}).get("active_bundle_sha256") or "")
+    mounted_plugin: Mapping[str, Any] | None = None
+    if mount_loaded is not None:
+        for mp in (mount_loaded.get("snapshot") or {}).get("plugins") or []:
+            if mp.get("plugin_id") == pid and mp.get("version") == pver and mp.get("content_sha256") == pcontent:
+                mounted_plugin = mp
+                break
+
+    # 仅信任内核 trusted-plugins.json 中的 declared_tools 与 negative_controls
+    tool_matched = False
+    control_matched = False
+    neg_raw = doc.get("negative_control") if isinstance(doc.get("negative_control"), Mapping) else {}
+    nc_id = str(neg_raw.get("control_id") or "").strip()
+    nc_fix = str(neg_raw.get("fixture_sha256") or "").strip().lower()
+    nc_exp = str(neg_raw.get("expected_failure_code") or "").strip()
+    if trusted_matched and isinstance(trusted, Mapping):
+        for dt in trusted.get("declared_tools") or []:
+            if dt.get("tool_id") == tid and dt.get("tool_version") == tver:
+                tool_matched = True
+                break
+        for nc in trusted.get("negative_controls") or []:
+            if (
+                nc.get("control_id") == nc_id
+                and str(nc.get("fixture_sha256") or "").lower() == nc_fix
+                and nc.get("expected_failure_code") == nc_exp
+            ):
+                control_matched = True
+                break
+
+    binding_snapshot = {
+        "active_bundle_sha256": active_sha,
+        "mounted_at_import": mounted_plugin is not None,
+        "trusted_at_import": trusted_matched,
+        "trust_record_sha256": trust_record_sha,
+        "declared_tool_matched": tool_matched,
+        "negative_control_matched": control_matched,
+    }
+    summary = _evaluate_tool_run_doc(
+        engagement_id,
+        doc,
+        receipt_sha256=receipt_sha256,
+        raw_bytes_len=len(raw_bytes),
+        imported_by=imported_by,
+        producer=producer,
+        run_scope=run_scope,
+        binding_snapshot=binding_snapshot,
+    )
+    saved = _persist_immutable_receipt(
+        data_dir,
+        engagement_id,
+        raw_bytes=raw_bytes,
+        receipt_sha256=receipt_sha256,
+        summary=summary,
+    )
+    return {
+        **saved,
+        "current_plugin_binding": _derive_current_plugin_binding(
+            data_dir,
+            engagement_id,
+            plugin_id=pid,
+            plugin_version=pver,
+            plugin_content_sha256=pcontent,
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
 # 5. 只读查询与聚合（零写盘，每次汇总验真磁盘完整性）
 # ---------------------------------------------------------------------------
 def list_external_receipts(
@@ -1316,8 +1717,11 @@ def summarize_external_receipts(data_dir: Path, engagement_id: str) -> dict[str,
             "total_count": 0,
             "data_quality_count": 0,
             "vendor_eval_count": 0,
+            "tool_run_count": 0,
             "data_quality_blocking_count": 0,
             "verified_vendor_eval_count": 0,
+            "verified_tool_run_count": 0,
+            "tool_run_blocking_count": 0,
             "rejected_count": 0,
             "items": [],
             "l3_acceptance": False,
@@ -1326,14 +1730,18 @@ def summarize_external_receipts(data_dir: Path, engagement_id: str) -> dict[str,
 
     dq_items = [x for x in items if x.get("receipt_kind") == RECEIPT_KIND_DATA_QUALITY]
     ve_items = [x for x in items if x.get("receipt_kind") == RECEIPT_KIND_VENDOR_EVAL]
+    tr_items = [x for x in items if x.get("receipt_kind") == RECEIPT_KIND_TOOL_RUN]
     return {
         "status": "ok",
         "trusted_benchmarks_count": len(benchmarks),
         "total_count": len(items),
         "data_quality_count": len(dq_items),
         "vendor_eval_count": len(ve_items),
+        "tool_run_count": len(tr_items),
         "data_quality_blocking_count": sum(1 for x in dq_items if x.get("blocking")),
         "verified_vendor_eval_count": sum(1 for x in ve_items if x.get("verification_status") == "verified"),
+        "verified_tool_run_count": sum(1 for x in tr_items if x.get("verification_status") == "verified"),
+        "tool_run_blocking_count": sum(1 for x in tr_items if x.get("blocking")),
         "rejected_count": sum(1 for x in items if x.get("verification_status") == "rejected"),
         "items": items,
         "l3_acceptance": False,
@@ -1374,14 +1782,19 @@ __all__ = [
     "ExternalReceiptError",
     "MAX_RECEIPT_BYTES",
     "RECEIPT_KIND_DATA_QUALITY",
+    "RECEIPT_KIND_TOOL_RUN",
     "RECEIPT_KIND_VENDOR_EVAL",
+    "TOOL_RECEIPT_SCHEMA",
+    "TOOL_VERDICTS",
     "VALID_RECEIPT_KINDS",
     "VENDOR_BUSINESS_REDLINES",
     "VENDOR_SPLITS",
     "VENDOR_VERDICTS",
+    "compute_tool_command_digest",
     "data_quality_receipts_by_source",
     "get_trusted_benchmark",
     "import_data_quality_receipt",
+    "import_tool_run_receipt",
     "import_vendor_eval_receipt",
     "list_external_receipts",
     "list_trusted_benchmarks",

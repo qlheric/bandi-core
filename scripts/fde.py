@@ -43,7 +43,9 @@ from v2.fde import index_cache as fde_index_cache  # noqa: E402
 from v2.fde import local_executor as fde_local_exec  # noqa: E402
 from v2.fde import operate_patrol as fde_patrol  # noqa: E402
 from v2.fde import pg_readonly_intake as fde_pg_intake  # noqa: E402
+from v2.fde import plugin_mount as fde_plugin_mount  # noqa: E402
 from v2.fde import poc_shadow as fde_poc_shadow  # noqa: E402
+from v2.fde import external_receipts as fde_ext_receipts  # noqa: E402
 from v2.fde import repo_intake as fde_repo_intake  # noqa: E402
 from v2.fde import shadow_dogfood as fde_dogfood  # noqa: E402
 from v2.fde import sla_triage_accelerator as fde_sla_triage  # noqa: E402
@@ -81,6 +83,8 @@ _DOMAIN_ERRORS: tuple[type[BaseException], ...] = (
     fde_ctx_ledger.ContextLedgerError,
     fde_repo_intake.RepoIntakeError,
     fde_ac_worker.AcWorkerError,
+    fde_plugin_mount.PluginMountError,
+    fde_ext_receipts.ExternalReceiptError,
     KeyError,
     OSError,
     ValueError,

@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from . import ac_worker, dispatch_bridge, store, worker_spi
+from . import ac_worker, dispatch_bridge, plugin_mount, store, worker_spi
 from .fs_lock import atomic_write_json, atomic_write_text, process_file_lock
 
 WORKER_MAX_WORKERS_ENV = "BANDI_WORKER_MAX_WORKERS"
@@ -387,16 +387,31 @@ class WorkerRuntime:
         builder_agent_id = str(selected.get("agent_id") or "")
         builder_family = str(plan.get("model_family") or selected.get("model_family") or "")
         executor = str(plan.get("executor") or "")
+        pm_info = plan.get("plugin_mount") if isinstance(plan.get("plugin_mount"), Mapping) else {}
+        req_local_only = bool(pm_info.get("requires_local_only", False))
+        expected_bundle_sha = str(pm_info.get("active_bundle_sha256") or "")
+        allowed_local_tools = (
+            tuple(str(t) for t in (pm_info.get("allowed_local_tools") or []))
+            if pm_info.get("allowed_local_tools")
+            else None
+        )
 
-        if effective_level in ("L2", "L3") and not dispatch_bridge.is_local_executor(executor):
-            raise WorkerRuntimeError("data_level_blocked", f"D-007 红线：密级 {effective_level} 仅允许 worker:local-* 执行器")
+        if (effective_level in ("L2", "L3") or req_local_only) and not dispatch_bridge.is_local_executor(executor):
+            raise WorkerRuntimeError(
+                "data_level_blocked",
+                f"D-007 红线：密级 {effective_level} / requires_local_only={req_local_only} 仅允许 worker:local-* 执行器",
+            )
 
-        # SPI 入口强校验（L2/L3 越界请求在投递前直接 fail-closed 拒单！）
+        # SPI 入口强校验（L2/L3 与 requires_local_only 越界请求在投递前直接 fail-closed 拒单！）
         try:
             adapter = (
-                self._registry.resolve(clean_mode, data_level=effective_level, env=env)
+                self._registry.resolve(
+                    clean_mode, data_level=effective_level, require_local_only=req_local_only, env=env
+                )
                 if self._registry is not None
-                else worker_spi.resolve_worker_adapter(clean_mode, data_level=effective_level, env=env)
+                else worker_spi.resolve_worker_adapter(
+                    clean_mode, data_level=effective_level, require_local_only=req_local_only, env=env
+                )
             )
         except worker_spi.WorkerSpiError as exc:
             raise WorkerRuntimeError(exc.code, str(exc)) from exc
@@ -484,6 +499,8 @@ class WorkerRuntime:
             env=env,
             opener=opener,
             register_pid=lambda pid: self.register_child_pid(run_id, pid),
+            require_local_only=req_local_only,
+            allowed_local_tools=allowed_local_tools,
         )
 
         key = self._job_key(eid, run_id)
@@ -500,6 +517,7 @@ class WorkerRuntime:
                 bool(auto_ai_review),
                 clean_actor,
                 cancel_ev,
+                expected_bundle_sha,
             )
             self._live_futures[key] = fut
 
@@ -515,6 +533,7 @@ class WorkerRuntime:
         auto_ai_review: bool,
         actor: str,
         cancel_ev: threading.Event,
+        expected_bundle_sha: str = "",
     ) -> None:
         key = self._job_key(eid, run_id)
 
@@ -557,6 +576,31 @@ class WorkerRuntime:
                     "detail": f"执行器={spec.executor}",
                 },
             )
+
+            # 排队后启动前二次复核插件挂载版本与 requires_local_only（防排队期间换包/卸包绕过）
+            try:
+                live_mount = plugin_mount.load_active_mount(self.data_dir, eid)
+            except plugin_mount.PluginMountError as exc:
+                self._mark_failed(eid, run_id, exc.code, f"启动前复核插件挂载失败：{exc}")
+                return
+            live_sha = str((live_mount or {}).get("active_bundle_sha256") or "")
+            live_req_local = bool(((live_mount or {}).get("snapshot") or {}).get("effective_requires_local_only", False))
+            if expected_bundle_sha and live_sha != expected_bundle_sha:
+                self._mark_failed(
+                    eid,
+                    run_id,
+                    "plugin_mount_changed",
+                    f"排队期间插件挂载快照发生变更（预期 {expected_bundle_sha[:12]} 实际 {live_sha[:12] or 'unmounted'}），已中止执行",
+                )
+                return
+            if live_req_local and adapter.capabilities.adapter_kind == "external_l1":
+                self._mark_failed(
+                    eid,
+                    run_id,
+                    "data_level_blocked",
+                    "启动前复核命中 requires_local_only=True，拒绝执行 ExternalL1Adapter",
+                )
+                return
 
             handle = adapter.start(spec, emit_event=emit_event, is_cancelled=is_cancelled)
             with self._lock:
@@ -657,6 +701,9 @@ class WorkerRuntime:
                 "review": None,
                 "promoted_evidence_id": "",
             }
+            if expected_bundle_sha:
+                record["binding_schema_version"] = "2.2"
+                record["execution_bundle_sha256"] = expected_bundle_sha
             ac_worker.persist_ac_run_record(self.data_dir, eid, record)
 
             if record["status"] != "completed":

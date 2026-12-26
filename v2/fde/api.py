@@ -33,6 +33,7 @@ from v2.portal import snapshots as portal_snapshots
 from v2.portal.readiness import client_readiness
 
 from . import ac_worker as fde_ac_worker
+from . import plugin_mount as fde_plugin_mount
 from . import capability_matrix, discovery, handover_drill
 from . import change_quota_realism as fde_quota_realism
 from . import context_ledger as fde_context_ledger
@@ -312,6 +313,8 @@ def _derive_delivery_gates(
     value_operate: dict[str, Any] | None,
     ard_revision_ahead_of_published: bool,
     vendor_gate: dict[str, Any] | None = None,
+    external_receipts_summary: dict[str, Any] | None = None,
+    plugin_mount_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """v0.7 P0-6 + v1.8.0：三段交付门禁真相（client_approved / release_ready / operate_ready）与可选独立 vendor_gate。"""
     client_approved = bool(readiness.get("client_approved"))
@@ -351,6 +354,19 @@ def _derive_delivery_gates(
         for blk in vendor_blockers:
             if blk not in release_blockers:
                 release_blockers.append(blk)
+
+    # v2.2：插件挂载损坏、非生产 untrusted_dev 插件或存在 BLOCK 工具回执时阻断发布（旧项目零影响）
+    pm = plugin_mount_summary or {}
+    if pm.get("status") == "corrupt":
+        release_blockers.append("plugin_mount_corrupt")
+    elif pm.get("status") == "active" and pm.get("trust_tier") == "untrusted_dev":
+        release_blockers.append("plugin_untrusted_dev_mounted")
+    ext_sum = external_receipts_summary or {}
+    if ext_sum.get("status") == "corrupt":
+        if "external_receipts_corrupt" not in release_blockers:
+            release_blockers.append("external_receipts_corrupt")
+    elif int(ext_sum.get("tool_run_blocking_count") or 0) > 0:
+        release_blockers.append("tool_run_receipt_blocked")
 
     release_ready = len(release_blockers) == 0
     operate_config_ready = bool(value_operate and value_operate.get("operate_readiness"))
@@ -620,6 +636,7 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     value_operate = fde_value_op.summarize_value_operate(data_dir, engagement_id)
     operating_profile = fde_vendor_gov.load_operating_profile(data_dir, engagement_id)
     external_receipts_summary = fde_ext_receipts.summarize_external_receipts(data_dir, engagement_id)
+    plugin_mount_summary = fde_plugin_mount.summarize_plugin_mount(data_dir, engagement_id)
     vendor_governance = fde_vendor_gov.summarize_vendor_governance(data_dir, engagement_id)
     ard_ahead = _ard_revision_ahead_of_published(data_dir, engagement_id, ard)
     covered_count = sum(1 for item in ac_status if item.get("covered"))
@@ -634,6 +651,8 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         value_operate=value_operate,
         ard_revision_ahead_of_published=ard_ahead,
         vendor_gate=vendor_governance.get("vendor_gate"),
+        external_receipts_summary=external_receipts_summary,
+        plugin_mount_summary=plugin_mount_summary,
     )
     change_quota = fde_quota_realism.evaluate_change_quota(
         data_dir, engagement_id, ac_total=len(ac_status),
@@ -693,4 +712,6 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         # v2.0.0：结构化业务上下文四层台账与 AC 级 AI 员工执行复核汇总（可选追加，零破坏旧契约，严格隔离于 Portal）
         "context_ledger": fde_context_ledger.summarize_context_ledger(data_dir, engagement_id),
         "ac_runs_summary": fde_ac_worker.summarize_ac_runs(data_dir, engagement_id),
+        # v2.2：受控 Agent Plugin 挂载摘要（只读，未挂载时 status="none"，零破坏旧契约）
+        "plugin_mount": plugin_mount_summary,
     }

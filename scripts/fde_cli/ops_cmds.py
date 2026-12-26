@@ -14,6 +14,7 @@ from v2.fde import external_receipts as fde_ext_receipts
 from v2.fde import handover_bundle as fde_handover_bundle
 from v2.fde import index_advisor as fde_index_advisor
 from v2.fde import local_executor as fde_local_exec
+from v2.fde import plugin_mount as fde_plugin_mount
 from v2.fde import preflight as fde_preflight
 from v2.fde import shadow_dogfood as fde_dogfood
 from v2.fde import sla_triage_accelerator as fde_sla_triage
@@ -172,15 +173,38 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_breg.add_argument("--actor", default="lead@local")
     p_breg.add_argument("--note", default="")
 
-    p_rimp = sub.add_parser("receipt-import", parents=[common], help="验真并不可变导入外部只读回执（DataQualityReceipt / VendorEvalReceipt v1.0）")
+    p_rimp = sub.add_parser("receipt-import", parents=[common], help="验真并不可变导入外部只读回执（DataQuality / VendorEval / ToolReceipt v1.0）")
     p_rimp.add_argument("engagement")
-    p_rimp.add_argument("--kind", required=True, choices=("data_quality", "vendor_eval"))
+    p_rimp.add_argument("--kind", required=True, choices=("data_quality", "vendor_eval", "tool_run"))
     p_rimp.add_argument("--file", required=True, help="待导入回执 JSON 文件路径")
     p_rimp.add_argument("--source-id", default="", help="可选（data_quality）：关联 Data Opportunity Map source_id")
+    p_rimp.add_argument("--run-scope", default="", help="可选（tool_run）：区分同原文不同执行批次的作用域标识")
     p_rimp.add_argument("--candidate-id", default="", help="多候选 vendor_eval 必填：目标 candidate_id")
     p_rimp.add_argument("--benchmark-id", default="", help="可选（vendor_eval）：显式比对的冻结基准 ID")
     p_rimp.add_argument("--producer", default="")
     p_rimp.add_argument("--actor", default="fde@local")
+
+    # v2.2：受控 Agent Plugin 四眼信任登记、单入口原子挂载、只读查询与四眼卸载
+    p_pt = sub.add_parser("plugin-trust", parents=[common], help="D-022 四眼签认登记已批准 Agent Plugin 至内核信任白名单（v2.2）")
+    p_pt.add_argument("--manifest", required=True, help="待登记插件信任清单 JSON 文件路径")
+    p_pt.add_argument("--actor", required=True, help="提交人")
+    p_pt.add_argument("--reviewed-by", required=True, help="独立复核人（严禁与 actor 同人）")
+    p_pt.add_argument("--note", default="")
+
+    p_pm = sub.add_parser("plugins-mount", parents=[common], help="内核单入口原子挂载 Agent Plugin 快照并更新生效指针（v2.2）")
+    p_pm.add_argument("engagement")
+    p_pm.add_argument("--bundle", required=True, help="外骨骼组装的插件挂载快照 JSON 文件路径")
+    p_pm.add_argument("--actor", default="fde@local")
+    p_pm.add_argument("--allow-untrusted-dev", action="store_true", default=False, help="仅限 L1 开发演练项目使用未登记插件（阻断发布）")
+
+    p_ps = sub.add_parser("plugins-show", parents=[common], help="只读查询项目当前生效 Agent Plugin 挂载摘要与完整性")
+    p_ps.add_argument("engagement")
+
+    p_pu = sub.add_parser("plugins-unmount", parents=[common], help="四眼签认卸载项目当前插件指针（保留历史不可变快照）")
+    p_pu.add_argument("engagement")
+    p_pu.add_argument("--actor", required=True)
+    p_pu.add_argument("--reviewed-by", required=True)
+    p_pu.add_argument("--reason", default="")
 
     p_vsub = sub.add_parser("vendor-submit", parents=[common], help="登记外部供应商/候选提交与制品 SHA-256（v1.8.0）")
     p_vsub.add_argument("engagement")
@@ -595,6 +619,15 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
                 source_id=args.source_id,
                 producer=args.producer,
             )
+        elif args.kind == "tool_run":
+            rec = fde_ext_receipts.import_tool_run_receipt(
+                data_dir,
+                args.engagement,
+                raw_bytes,
+                imported_by=args.actor,
+                producer=args.producer,
+                run_scope=args.run_scope,
+            )
         else:
             rec = fde_ext_receipts.import_vendor_eval_receipt(
                 data_dir,
@@ -609,6 +642,63 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             {"receipt": rec},
             as_json,
             f"外部回执导入完成（{rec['receipt_kind']}）：status={rec['verification_status']} verdict={rec['verdict']} sha={rec['receipt_sha256'][:12]}",
+        )
+        return 0
+
+    if cmd == "plugin-trust":
+        manifest_doc = fde_plugin_mount.parse_strict_json_bytes(
+            Path(args.manifest).read_bytes(), label="plugin_trust_manifest"
+        )
+        entry = fde_plugin_mount.register_trusted_plugin(
+            data_dir,
+            manifest_doc,
+            actor=args.actor,
+            reviewed_by=args.reviewed_by,
+            note=args.note,
+        )
+        emit(
+            {"trusted_plugin": entry},
+            as_json,
+            f"已四眼登记信任插件 {entry['plugin_id']}@{entry['version']}（content={entry['content_sha256'][:12]}, local_only={entry['requires_local_only']}）",
+        )
+        return 0
+
+    if cmd == "plugins-mount":
+        res = fde_plugin_mount.mount_plugins(
+            data_dir,
+            args.engagement,
+            Path(args.bundle).read_bytes(),
+            actor=args.actor,
+            allow_untrusted_dev=bool(args.allow_untrusted_dev),
+        )
+        emit(
+            {"plugin_mount": res},
+            as_json,
+            f"已原子挂载插件快照 {res['active_bundle_sha256'][:12]}（plugins={len(res['pointer']['plugins'])}, tier={res['pointer']['trust_tier']}, local_only={res['pointer']['effective_requires_local_only']}）",
+        )
+        return 0
+
+    if cmd == "plugins-show":
+        summary = fde_plugin_mount.summarize_plugin_mount(data_dir, args.engagement)
+        emit(
+            {"plugin_mount": summary},
+            as_json,
+            f"插件挂载态势（{args.engagement}）：status={summary['status']} bundle={summary['active_bundle_sha256'][:12] or 'none'} plugins={len(summary['plugins'])} local_only={summary['requires_local_only']}",
+        )
+        return 0
+
+    if cmd == "plugins-unmount":
+        res = fde_plugin_mount.unmount_plugins(
+            data_dir,
+            args.engagement,
+            actor=args.actor,
+            reviewed_by=args.reviewed_by,
+            reason=args.reason,
+        )
+        emit(
+            {"unmount": res},
+            as_json,
+            f"已四眼卸载插件指针（{res['engagement_id']}，保留历史快照 {res['unmounted_bundle_sha256'][:12]}）",
         )
         return 0
 

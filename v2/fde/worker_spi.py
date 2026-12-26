@@ -119,6 +119,9 @@ class WorkerTaskSpec:
     env: Mapping[str, str] | None = None
     opener: Callable[..., Any] | None = None
     register_pid: Callable[[int], None] | None = None
+    require_local_only: bool = False
+    allowed_local_tools: tuple[str, ...] | None = None
+    system_prompt: str = ""
 
 
 @dataclass
@@ -162,9 +165,10 @@ def enforce_spi_data_level(
     adapter: WorkerAdapter,
     data_level: str,
     *,
+    require_local_only: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> str:
-    """SPI 入口强制密级守卫：L2/L3 绝不允许进入仅支持 L1 的外部适配器（fail-closed）。"""
+    """SPI 入口强制密级守卫：L2/L3 或插件声明 requires_local_only 时绝不允许进入外部 L1 适配器（fail-closed）。"""
     level = str(data_level or "").strip().upper()
     if level not in VALID_DATA_LEVELS:
         raise WorkerSpiError("data_level_blocked", f"SPI 拒单：非法或缺失数据密级 {data_level!r}")
@@ -177,6 +181,11 @@ def enforce_spi_data_level(
         )
 
     if adapter.capabilities.adapter_kind == "external_l1":
+        if require_local_only:
+            raise WorkerSpiError(
+                "data_level_blocked",
+                "D-007 插件红线：项目已挂载 requires_local_only=True 插件，SPI 硬拒 ExternalL1Adapter",
+            )
         if level != "L1":
             raise WorkerSpiError(
                 "data_level_blocked",
@@ -450,6 +459,8 @@ class LocalModelReadonlyAdapter:
                 prompt_full,
                 workspace=Path(spec.workspace),
                 executor_or_profile=spec.executor,
+                system_prompt=spec.system_prompt,
+                allowed_tool_names=spec.allowed_local_tools,
                 max_steps=spec.max_steps,
                 write_output_file=False,
                 env=spec.env,
@@ -543,8 +554,8 @@ class ExternalL1Adapter:
         emit_event: EventEmitter | None = None,
         is_cancelled: CancelProbe | None = None,
     ) -> WorkerHandle:
-        # 必须在任何回执读取前先过密级红线
-        enforce_spi_data_level(self, spec.data_level, env=spec.env)
+        # 必须在任何回执读取前先过密级红线（含挂载插件 requires_local_only 守卫）
+        enforce_spi_data_level(self, spec.data_level, require_local_only=spec.require_local_only, env=spec.env)
         handle = WorkerHandle(handle_id=f"hdl_{uuid.uuid4().hex[:10]}", adapter_id=self.capabilities.adapter_id)
         if _check_cancel(is_cancelled, handle):
             return handle
@@ -644,6 +655,7 @@ class WorkerAdapterRegistry:
         mode: str,
         *,
         data_level: str,
+        require_local_only: bool = False,
         env: Mapping[str, str] | None = None,
     ) -> WorkerAdapter:
         key = str(mode or "").strip()
@@ -651,7 +663,7 @@ class WorkerAdapterRegistry:
             adapter = self._adapters.get(key)
         if adapter is None:
             raise WorkerSpiError("unsupported_capability", f"未注册的 Worker SPI 模式：{key}")
-        enforce_spi_data_level(adapter, data_level, env=env)
+        enforce_spi_data_level(adapter, data_level, require_local_only=require_local_only, env=env)
         return adapter
 
     def list_capabilities(self) -> list[dict[str, Any]]:
@@ -678,10 +690,11 @@ def resolve_worker_adapter(
     mode: str,
     *,
     data_level: str,
+    require_local_only: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> WorkerAdapter:
     """解析并强制通过密级门禁校验的 Worker 适配器。"""
-    return _DEFAULT_REGISTRY.resolve(mode, data_level=data_level, env=env)
+    return _DEFAULT_REGISTRY.resolve(mode, data_level=data_level, require_local_only=require_local_only, env=env)
 
 
 def list_worker_adapters() -> list[dict[str, Any]]:

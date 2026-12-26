@@ -27,7 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from . import local_readonly_tools as readonly_tools
 from . import secret_provider
@@ -383,6 +383,7 @@ def run_local_readonly_tool_loop(
     workspace: Path | str,
     executor_or_profile: str = "worker:local-qwen-airgap",
     system_prompt: str = "",
+    allowed_tool_names: Sequence[str] | None = None,
     max_steps: int | None = None,
     max_tool_bytes: int | None = None,
     total_timeout_s: float | None = None,
@@ -429,11 +430,34 @@ def run_local_readonly_tool_loop(
     if deadline_s <= 0.0:
         raise LocalExecutorError("invalid_config", "total_timeout_s 必须大于 0")
 
-    sys_msg = (
-        str(system_prompt or "").strip()
-        or "你是班底 FDE 私有化本地只读执行器。仅允许调用提供的只读工作区工具检索证据，"
+    base_guard = (
+        "你是班底 FDE 私有化本地只读执行器。仅允许调用提供的只读工作区工具检索证据，"
         "严禁越界路径、严禁读取密钥/.env、严禁假设写权限，最终输出结构化只读结论。"
     )
+    extra_sys = str(system_prompt or "").strip()
+    sys_msg = f"{base_guard}\n\n{extra_sys}" if extra_sys else base_guard
+
+    if allowed_tool_names is None:
+        active_allowed: frozenset[str] = frozenset(readonly_tools.ALLOWED_TOOL_NAMES)
+    else:
+        cleaned_tools: list[str] = []
+        for raw_t in allowed_tool_names:
+            tname = str(raw_t or "").strip()
+            if not tname or tname not in readonly_tools.ALLOWED_TOOL_NAMES:
+                raise LocalExecutorError(
+                    "invalid_config",
+                    f"allowed_tool_names 包含非内置只读工具：{raw_t!r}",
+                )
+            if tname not in cleaned_tools:
+                cleaned_tools.append(tname)
+        if not cleaned_tools:
+            raise LocalExecutorError("invalid_config", "allowed_tool_names 不能为空")
+        active_allowed = frozenset(cleaned_tools)
+    active_tool_schemas = [
+        schema
+        for schema in readonly_tools.READONLY_TOOL_SCHEMAS
+        if str((schema.get("function") or {}).get("name") or "") in active_allowed
+    ]
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": sys_msg},
         {"role": "user", "content": clean_prompt},
@@ -454,7 +478,7 @@ def run_local_readonly_tool_loop(
             {
                 "model": cfg["model"],
                 "messages": messages,
-                "tools": list(readonly_tools.READONLY_TOOL_SCHEMAS),
+                "tools": active_tool_schemas,
                 "tool_choice": "auto",
                 "temperature": 0.0,
                 "stream": False,
@@ -514,7 +538,7 @@ def run_local_readonly_tool_loop(
                     except ValueError:
                         args_error = "invalid_arguments"
 
-                if tool_name not in readonly_tools.ALLOWED_TOOL_NAMES:
+                if tool_name not in active_allowed:
                     tool_trace.append(
                         {
                             "step": step,
@@ -545,7 +569,7 @@ def run_local_readonly_tool_loop(
                     )
 
                 serialized = json.dumps(tool_result, ensure_ascii=False)
-                if tool_name in readonly_tools.ALLOWED_TOOL_NAMES:
+                if tool_name in active_allowed:
                     tool_trace.append(
                         {
                             "step": step,

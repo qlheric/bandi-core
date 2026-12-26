@@ -21,7 +21,7 @@ from typing import Any, Sequence
 
 from v2.console import policy as policy_mod
 
-from . import agent_routing, capability_packs, store
+from . import agent_routing, capability_packs, plugin_mount, store
 
 
 class DispatchBridgeError(ValueError):
@@ -79,6 +79,34 @@ def resolve_fde_dispatch(
             f"D-007 红线：未知或非法数据密级 {effective_level!r}，fail-closed 拒绝派单",
         )
 
+    # v2.2 统一门禁汇流口：加载已挂载插件快照，强制校验密级交集与 requires_local_only
+    try:
+        mount_loaded = plugin_mount.load_active_mount(Path(data_dir), eid)
+    except plugin_mount.PluginMountError as exc:
+        raise DispatchBridgeError(exc.code, str(exc)) from exc
+
+    requires_local_only = False
+    mount_meta: dict[str, Any] | None = None
+    if mount_loaded is not None:
+        msnap = mount_loaded["snapshot"]
+        allowed_lv = list(msnap.get("effective_allowed_data_levels") or [])
+        if effective_level not in allowed_lv:
+            raise DispatchBridgeError(
+                "plugin_data_level_incompatible",
+                f"有效密级 {effective_level} 不在已挂载插件允许交集 {allowed_lv} 内，fail-closed 拒单",
+            )
+        requires_local_only = bool(msnap.get("effective_requires_local_only", False))
+        mount_meta = {
+            "active_bundle_sha256": mount_loaded["active_bundle_sha256"],
+            "trust_tier": str(msnap.get("trust_tier") or ""),
+            "requires_local_only": requires_local_only,
+            "allowed_data_levels": allowed_lv,
+            "allowed_local_tools": list(plugin_mount.resolve_allowed_local_tools(fde_role, mount_loaded)),
+            "effective_forbidden_actions": list(plugin_mount.effective_forbidden_actions_for_role(fde_role, mount_loaded)),
+        }
+
+    routing_level = "L2" if (requires_local_only and effective_level == "L1") else effective_level
+
     try:
         role_guard = capability_packs.validate_role_dispatch(
             fde_role,
@@ -106,7 +134,7 @@ def resolve_fde_dispatch(
         routed = agent_routing.select_agent_for_role(
             Path(data_dir),
             role=fde_role,
-            data_level=effective_level,
+            data_level=routing_level,
             builder_model_family=clean_builder_family,
             exclude_families=clean_excludes or None,
             pinned_agent_id=pinned_agent_id,
@@ -132,14 +160,14 @@ def resolve_fde_dispatch(
             f"岗位 {role_guard['role']} 严禁路由至非只读员工 {agent_id}",
         )
 
-    # 双重兜底（fail-closed）：非 L1 密级绝不允许任何非本地隔离执行器流出
-    if effective_level != "L1" and (deployment != "local" or not is_local_executor(executor)):
+    # 双重兜底（fail-closed）：非 L1 密级或已挂载插件强制 requires_local_only 时绝不允许非本地执行器流出
+    if (effective_level != "L1" or requires_local_only) and (deployment != "local" or not is_local_executor(executor)):
         raise DispatchBridgeError(
             "data_level_blocked",
-            f"D-007 红线：effective_data_level={effective_level} 严禁派发非本地执行器 {executor}",
+            f"D-007 红线：effective_data_level={effective_level}, requires_local_only={requires_local_only} 严禁派发非本地执行器 {executor}",
         )
 
-    return {
+    result_payload = {
         "engagement_id": eid,
         "engagement_stage": engagement.stage,
         "effective_data_level": effective_level,
@@ -164,6 +192,9 @@ def resolve_fde_dispatch(
         "excluded": routed["excluded"],
         "forbidden_families": routed["forbidden_families"],
     }
+    if mount_meta is not None:
+        result_payload["plugin_mount"] = mount_meta
+    return result_payload
 
 
 __all__ = [

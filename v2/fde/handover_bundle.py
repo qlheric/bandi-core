@@ -556,6 +556,10 @@ def export_compliance_pack(
     if ext_summary.get("status") == "corrupt":
         raise BundleError("corrupt", "外部只读回执存在磁盘篡改或损坏，拒绝导出合规证据包")
 
+    pm_summary = detail.get("plugin_mount") or {}
+    if pm_summary.get("status") == "corrupt":
+        raise BundleError("corrupt", "已挂载 Agent Plugin 快照已损坏，拒绝导出合规证据包")
+
     vg_summary = detail.get("vendor_governance") or {}
     if (vg_summary.get("vendor_gate") or {}).get("status") == "corrupt":
         raise BundleError("corrupt", "供应商治理账本已损坏，拒绝导出合规证据包")
@@ -581,6 +585,7 @@ def export_compliance_pack(
         if not text:
             return ""
         text = handover_report._safe_ref_label(text)
+        text = re.sub(r"https?://[^\s<>\"']+", "redacted-url", text, flags=re.IGNORECASE)
         text = re.sub(r"[^\s@]+@[^\s@]+\.[^\s@]+", "redacted", text)
         return text[:max_len]
 
@@ -606,8 +611,11 @@ def export_compliance_pack(
             for it in raw_sanitized_evidence
         ]
     # 剥离外部回执任何多余字段，只保留严格白名单脱敏摘要（绝不含 task_catalog、宿主机路径或原始 PII）
-    sanitized_ext_items = [
-        {
+    sanitized_ext_items = []
+    for it in (ext_summary.get("items") or []):
+        if not isinstance(it, Mapping):
+            continue
+        row: dict[str, Any] = {
             "receipt_kind": str(it.get("receipt_kind") or ""),
             "receipt_sha256": str(it.get("receipt_sha256") or ""),
             "producer": _safe_client_label(it.get("producer"), max_len=80),
@@ -616,9 +624,31 @@ def export_compliance_pack(
             "imported_at": str(it.get("imported_at") or ""),
             "rollback_commands_count": int(it.get("rollback_commands_count") or 0),
         }
-        for it in (ext_summary.get("items") or [])
-        if isinstance(it, Mapping)
-    ]
+        if it.get("receipt_kind") == "tool_run":
+            row["tool_id"] = _safe_client_label(it.get("tool_id"), max_len=64)
+            row["tool_version"] = _safe_client_label(it.get("tool_version"), max_len=32)
+            row["plugin_id"] = _safe_client_label(it.get("plugin_id"), max_len=64)
+            row["plugin_version"] = _safe_client_label(it.get("plugin_version"), max_len=32)
+            row["integrity_status"] = str(it.get("integrity_status") or "intact")
+            row["current_plugin_binding"] = str(it.get("current_plugin_binding") or "")
+        sanitized_ext_items.append(row)
+
+    sanitized_mounted_plugins: dict[str, Any] = {
+        "status": str(pm_summary.get("status") or "none"),
+        "active_bundle_sha256": str(pm_summary.get("active_bundle_sha256") or ""),
+        "trust_tier": str(pm_summary.get("trust_tier") or ""),
+        "requires_local_only": bool(pm_summary.get("requires_local_only", False)),
+        "plugins": [
+            {
+                "plugin_id": _safe_client_label(p.get("plugin_id"), max_len=64),
+                "version": _safe_client_label(p.get("version"), max_len=32),
+                "plugin_kind": str(p.get("plugin_kind") or ""),
+                "content_sha256": str(p.get("content_sha256") or ""),
+            }
+            for p in (pm_summary.get("plugins") or [])
+            if isinstance(p, Mapping)
+        ],
+    }
 
     exported_at = _now_iso()
     op_profile = detail.get("operating_profile") or {}
@@ -713,9 +743,14 @@ def export_compliance_pack(
             "total_count": int(ext_summary.get("total_count") or 0),
             "data_quality_count": int(ext_summary.get("data_quality_count") or 0),
             "vendor_eval_count": int(ext_summary.get("vendor_eval_count") or 0),
+            "tool_run_count": int(ext_summary.get("tool_run_count") or 0),
             "verified_vendor_eval_count": int(ext_summary.get("verified_vendor_eval_count") or 0),
+            "verified_tool_run_count": int(ext_summary.get("verified_tool_run_count") or 0),
+            "tool_run_blocking_count": int(ext_summary.get("tool_run_blocking_count") or 0),
+            "verification_note": "工具回执 verified 仅表示绑定与契约完整且阴性对照通过，不替代独立人工签认",
             "items": sanitized_ext_items,
         },
+        "mounted_plugins": sanitized_mounted_plugins,
         "vendor_governance": {
             "vendor_gate": dict(vg_summary.get("vendor_gate") or {}),
             "trusted_benchmarks_count": len(vg_summary.get("trusted_benchmarks") or []),
