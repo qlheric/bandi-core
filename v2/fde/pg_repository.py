@@ -1,0 +1,855 @@
+"""可选 PostgreSQL Active-Active 多副本高可用仓储与 SKIP LOCKED 分布式作业队列（v3.0.0）。
+
+架构边界（严守反证 1 结论与 R1/R2/R6 红线）：
+1. **双模平滑切换**：默认仍为零数据库 `FileStateRepository`（小公司/气隙单机零负担）；
+   大企业通过 `BANDI_STORAGE_BACKEND=postgres` + `BANDI_POSTGRES_DSN` 无缝启用真 Active-Active 多活；
+2. **零分叉事件哈希链**：使用 `bandi_event_heads` 行级悲观锁（PostgreSQL `SELECT ... FOR UPDATE`）
+   在单 ACID 事务内严格递增 `sequence` 并按 `v2.fde.events` 完全一致的规范 JSON 算法计算
+   `sha256(record_without_hash)`，多 Pod 并发写入绝不分叉；
+3. **跨 Pod 分布式作业队列**：使用 PostgreSQL `SELECT ... FOR UPDATE SKIP LOCKED` 实现无双领、
+   跨 Pod 心跳续约、跨 Pod 原子取消标志与宕机租约自动回收；
+4. **纯参数化静态 SQL（零 f-string 拼接）**，支持任意标准 DB-API 2.0 PostgreSQL 驱动（`psycopg` /
+   `psycopg2`）及本地零网络事务型 SQLite 协议同构后端（用于离线单测与单机验证）；
+5. **双向无损迁出/迁入**：支持将 PostgreSQL 活跃项目导出回标准 File-First 目录，无缝对接离线 ALCOA+
+   合规包与 `bandi-edge verify-bundle` 验真。
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import urllib.parse
+import uuid
+from typing import Any, Callable, Mapping
+
+from . import events as fde_events
+from . import store as fde_store
+from .models import ARD, Engagement, Evidence, GoLivePacket
+
+STORAGE_BACKEND_ENV = "BANDI_STORAGE_BACKEND"
+POSTGRES_DSN_ENV = "BANDI_POSTGRES_DSN"
+SCHEMA_VERSION = "bandi-pg-ha/1.0"
+
+# PostgreSQL 生产 DDL（Active-Active：FOR UPDATE 哈希链序列化 + FOR UPDATE SKIP LOCKED 分布式队列）
+POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS bandi_kv_documents (
+        namespace TEXT NOT NULL,
+        doc_key TEXT NOT NULL,
+        engagement_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        version BIGINT NOT NULL DEFAULT 1,
+        sha256 TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (namespace, doc_key)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_bandi_kv_eng
+    ON bandi_kv_documents (engagement_id, namespace)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS bandi_event_heads (
+        engagement_id TEXT PRIMARY KEY,
+        last_sequence BIGINT NOT NULL DEFAULT 0,
+        last_hash TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS bandi_event_chain (
+        engagement_id TEXT NOT NULL,
+        sequence BIGINT NOT NULL,
+        event_id TEXT NOT NULL UNIQUE,
+        event_type TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        prev_hash TEXT NOT NULL,
+        hash TEXT NOT NULL,
+        PRIMARY KEY (engagement_id, sequence)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS bandi_distributed_jobs (
+        job_id TEXT PRIMARY KEY,
+        engagement_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        job_phase TEXT NOT NULL,
+        worker_id TEXT NOT NULL DEFAULT '',
+        lease_expires_at TEXT NOT NULL DEFAULT '',
+        cancel_requested INTEGER NOT NULL DEFAULT 0,
+        result_json TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_bandi_jobs_claim
+    ON bandi_distributed_jobs (job_phase, created_at)
+    """,
+)
+
+
+class HaStorageError(RuntimeError):
+    """高可用仓储配置、乐观锁冲突、事务或哈希链校验错误。"""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = str(code)
+        super().__init__(message)
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _now_iso() -> str:
+    return _now_utc().isoformat(timespec="seconds")
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sanitize_dsn_summary(dsn: str) -> dict[str, Any]:
+    """脱敏提取 PostgreSQL DSN 主机/端口/库名摘要（严禁回显用户名或密码）。"""
+    raw = str(dsn or "").strip()
+    if not raw:
+        return {"configured": False, "host": "", "port": 0, "database": "", "sslmode": ""}
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        qs = urllib.parse.parse_qs(parsed.query)
+        return {
+            "configured": True,
+            "host": str(parsed.hostname or ""),
+            "port": int(parsed.port or 5432),
+            "database": parsed.path.lstrip("/"),
+            "sslmode": str((qs.get("sslmode") or [""])[0]),
+        }
+    except ValueError:
+        return {"configured": True, "host": "redacted", "port": 0, "database": "", "sslmode": ""}
+
+
+def _default_pg_connect(dsn: str) -> Any:
+    """优先使用 psycopg v3，其次 psycopg2（均不强绑主仓核心依赖）。"""
+    for mod_name in ("psycopg", "psycopg2"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        return mod.connect(dsn)
+    raise HaStorageError(
+        "postgres_driver_missing",
+        "未安装 PostgreSQL 驱动（请安装可选扩展：uv pip install 'bandi-core[postgres]' 或 psycopg）",
+    )
+
+
+class PostgresStateRepository:
+    """满足 StateRepository 协议的高可用关系型仓储（PostgreSQL Active-Active + 离线 SQLite 同构测试模式）。"""
+
+    def __init__(
+        self,
+        *,
+        dsn: str = "",
+        dialect: str = "postgres",
+        connect_fn: Callable[[], Any] | None = None,
+        sqlite_path: Path | None = None,
+    ) -> None:
+        clean_dialect = str(dialect or "postgres").strip().lower()
+        if clean_dialect not in ("postgres", "sqlite"):
+            raise HaStorageError("invalid_dialect", f"不支持的仓储方言：{clean_dialect}")
+        self.dialect = clean_dialect
+        self._dsn = str(dsn or "").strip()
+        self._sqlite_path = Path(sqlite_path) if sqlite_path is not None else None
+        if connect_fn is not None:
+            self._connect_fn = connect_fn
+        elif clean_dialect == "sqlite":
+            if self._sqlite_path is None:
+                raise HaStorageError("invalid_config", "sqlite 同构模式必须提供 sqlite_path")
+            self._sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+            db_path_str = str(self._sqlite_path)
+
+            def _open_sqlite() -> sqlite3.Connection:
+                conn = sqlite3.connect(db_path_str, timeout=15.0, isolation_level=None)
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = NORMAL")
+                return conn
+
+            self._connect_fn = _open_sqlite
+        else:
+            if not self._dsn:
+                raise HaStorageError("missing_dsn", f"PostgreSQL 模式必须设置 {POSTGRES_DSN_ENV}")
+            dsn_val = self._dsn
+            self._connect_fn = lambda: _default_pg_connect(dsn_val)
+        self._ph = "%s" if self.dialect == "postgres" else "?"
+
+    def _sql(self, base_sql: str) -> str:
+        """将标准参数化静态 SQL 映射到目标方言（PostgreSQL 用 %s，SQLite 去行锁子句）。"""
+        if self.dialect == "postgres":
+            return base_sql.replace("?", "%s")
+        return base_sql.replace(" FOR UPDATE SKIP LOCKED", "").replace(" FOR UPDATE", "")
+
+    def _open_tx(self) -> Any:
+        conn = self._connect_fn()
+        if self.dialect == "sqlite":
+            conn.execute("BEGIN IMMEDIATE")
+        return conn
+
+    def _close_tx(self, conn: Any, *, commit: bool) -> None:
+        try:
+            if commit:
+                conn.commit()
+            else:
+                conn.rollback()
+        finally:
+            conn.close()
+
+    def ensure_schema(self) -> dict[str, Any]:
+        """幂等初始化 Active-Active 仓储与分布式队列全部表结构。"""
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            for stmt in POSTGRES_DDL_STATEMENTS:
+                cur.execute(self._sql(stmt))
+            self._close_tx(conn, commit=True)
+        except Exception:
+            self._close_tx(conn, commit=False)
+            raise
+        return {
+            "ok": True,
+            "schema_version": SCHEMA_VERSION,
+            "dialect": self.dialect,
+            "tables": ["bandi_kv_documents", "bandi_event_heads", "bandi_event_chain", "bandi_distributed_jobs"],
+        }
+
+    # ------------------------------------------------------------------
+    # 通用带版本乐观锁的文档 KV 读写
+    # ------------------------------------------------------------------
+    def _put_doc(
+        self,
+        namespace: str,
+        doc_key: str,
+        engagement_id: str,
+        payload: Mapping[str, Any],
+        *,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        raw = _canonical_json(payload)
+        digest = _sha256_text(raw)
+        now = _now_iso()
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT version FROM bandi_kv_documents WHERE namespace = ? AND doc_key = ? FOR UPDATE"
+                ),
+                (namespace, doc_key),
+            )
+            row = cur.fetchone()
+            if row is None:
+                if expected_version is not None and expected_version != 0:
+                    raise HaStorageError("version_conflict", f"{namespace}/{doc_key} 预期版本 {expected_version} 但文档不存在")
+                new_ver = 1
+                cur.execute(
+                    self._sql(
+                        "INSERT INTO bandi_kv_documents "
+                        "(namespace, doc_key, engagement_id, payload_json, version, sha256, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    (namespace, doc_key, engagement_id, raw, new_ver, digest, now),
+                )
+            else:
+                cur_ver = int(row[0])
+                if expected_version is not None and cur_ver != expected_version:
+                    raise HaStorageError(
+                        "version_conflict",
+                        f"{namespace}/{doc_key} 乐观锁冲突（当前版本 {cur_ver} != 预期 {expected_version}）",
+                    )
+                new_ver = cur_ver + 1
+                cur.execute(
+                    self._sql(
+                        "UPDATE bandi_kv_documents "
+                        "SET payload_json = ?, version = ?, sha256 = ?, updated_at = ? "
+                        "WHERE namespace = ? AND doc_key = ?"
+                    ),
+                    (raw, new_ver, digest, now, namespace, doc_key),
+                )
+            self._close_tx(conn, commit=True)
+            return {"version": new_ver, "sha256": digest, "updated_at": now}
+        except Exception:
+            self._close_tx(conn, commit=False)
+            raise
+
+    def _get_doc(self, namespace: str, doc_key: str) -> tuple[dict[str, Any], int, str] | None:
+        conn = self._connect_fn()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT payload_json, version, sha256 FROM bandi_kv_documents "
+                    "WHERE namespace = ? AND doc_key = ?"
+                ),
+                (namespace, doc_key),
+            )
+            row = cur.fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        raw_text, ver, stored_sha = str(row[0]), int(row[1]), str(row[2])
+        if _sha256_text(raw_text) != stored_sha:
+            raise HaStorageError("corrupt", f"{namespace}/{doc_key} 存储校验和被篡改")
+        parsed = json.loads(raw_text)
+        return parsed, ver, stored_sha
+
+    # ------------------------------------------------------------------
+    # StateRepository 核心领域接口实现
+    # ------------------------------------------------------------------
+    def save_engagement(self, item: Engagement, *, expected_version: int | None = None) -> Path:
+        eid = fde_store.validate_safe_id(item.engagement_id, "engagement_id")
+        self._put_doc("engagement", eid, eid, asdict(item), expected_version=expected_version)
+        return Path(f"pg://engagement/{eid}")
+
+    def load_engagement(self, engagement_id: str) -> Engagement:
+        eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        found = self._get_doc("engagement", eid)
+        if found is None:
+            raise KeyError(f"Engagement 不存在：{eid}")
+        return Engagement(**found[0])
+
+    def list_engagements(
+        self,
+        *,
+        tenant_id: str = "",
+        stage: str = "",
+        data_level: str = "",
+        customer: str = "",
+        q: str = "",
+    ) -> list[dict[str, Any]]:
+        conn = self._connect_fn()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT payload_json, version, sha256, updated_at FROM bandi_kv_documents "
+                    "WHERE namespace = ? ORDER BY doc_key ASC"
+                ),
+                ("engagement",),
+            )
+            rows = cur.fetchall()
+        finally:
+            conn.close()
+        needle = str(q or "").strip().lower()
+        out: list[dict[str, Any]] = []
+        for raw_text, ver, sha, upd in rows:
+            if _sha256_text(str(raw_text)) != str(sha):
+                raise HaStorageError("corrupt", "engagement 存储校验和异常")
+            doc = json.loads(str(raw_text))
+            if tenant_id and doc.get("tenant_id") != tenant_id:
+                continue
+            if stage and doc.get("stage") != stage:
+                continue
+            if data_level and doc.get("data_level") != data_level:
+                continue
+            if customer and str(customer).lower() not in str(doc.get("customer") or "").lower():
+                continue
+            if needle:
+                hay = f"{doc.get('engagement_id','')} {doc.get('customer','')} {doc.get('title','')}".lower()
+                if needle not in hay:
+                    continue
+            out.append({**doc, "storage_version": int(ver), "updated_at": str(upd)})
+        return out
+
+    def save_ard(self, item: ARD) -> Path:
+        eid = fde_store.validate_safe_id(item.engagement_id, "engagement_id")
+        key = f"{eid}:v{int(item.version)}"
+        self._put_doc("ard", key, eid, asdict(item))
+        return Path(f"pg://ard/{key}")
+
+    def load_ard(self, engagement_id: str, version: int) -> ARD:
+        eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        found = self._get_doc("ard", f"{eid}:v{int(version)}")
+        if found is None:
+            raise KeyError(f"ARD 不存在：{eid} v{version}")
+        return ARD(**found[0])
+
+    def save_evidence(self, item: Evidence) -> Path:
+        eid = fde_store.validate_safe_id(item.engagement_id, "engagement_id")
+        ev_id = fde_store.validate_safe_id(item.evidence_id, "evidence_id")
+        key = f"{eid}:{ev_id}"
+        self._put_doc("evidence", key, eid, asdict(item))
+        return Path(f"pg://evidence/{key}")
+
+    def load_evidence(self, engagement_id: str, evidence_id: str) -> Evidence:
+        eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        ev_id = fde_store.validate_safe_id(evidence_id, "evidence_id")
+        found = self._get_doc("evidence", f"{eid}:{ev_id}")
+        if found is None:
+            raise KeyError(f"Evidence 不存在：{eid}/{ev_id}")
+        return Evidence(**found[0])
+
+    def save_packet(self, item: GoLivePacket) -> Path:
+        eid = fde_store.validate_safe_id(item.engagement_id, "engagement_id")
+        self._put_doc("packet", eid, eid, asdict(item))
+        return Path(f"pg://packet/{eid}")
+
+    def load_packet(self, engagement_id: str) -> GoLivePacket:
+        eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        found = self._get_doc("packet", eid)
+        if found is None:
+            raise KeyError(f"GoLivePacket 不存在：{eid}")
+        return GoLivePacket(**found[0])
+
+    def get_engagement_detail(self, engagement_id: str) -> dict[str, Any]:
+        eng = self.load_engagement(engagement_id)
+        eid = eng.engagement_id
+        conn = self._connect_fn()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT namespace, payload_json FROM bandi_kv_documents "
+                    "WHERE engagement_id = ? ORDER BY namespace, doc_key"
+                ),
+                (eid,),
+            )
+            docs = cur.fetchall()
+            cur.execute(
+                self._sql(
+                    "SELECT COUNT(*) FROM bandi_event_chain WHERE engagement_id = ?"
+                ),
+                (eid,),
+            )
+            ev_count = int((cur.fetchone() or (0,))[0])
+        finally:
+            conn.close()
+        ards = [json.loads(str(p)) for ns, p in docs if ns == "ard"]
+        evidences = [json.loads(str(p)) for ns, p in docs if ns == "evidence"]
+        packets = [json.loads(str(p)) for ns, p in docs if ns == "packet"]
+        return {
+            "engagement": asdict(eng),
+            "ard": ards[-1] if ards else None,
+            "evidence": evidences,
+            "packet": packets[-1] if packets else None,
+            "events_count": ev_count,
+            "storage_backend": f"{self.dialect}_active_active",
+        }
+
+    def index_status(self) -> dict[str, Any]:
+        conn = self._connect_fn()
+        try:
+            cur = conn.cursor()
+            cur.execute(self._sql("SELECT COUNT(*) FROM bandi_kv_documents WHERE namespace = ?"), ("engagement",))
+            eng_cnt = int((cur.fetchone() or (0,))[0])
+            cur.execute(self._sql("SELECT COUNT(*) FROM bandi_event_chain"))
+            evt_cnt = int((cur.fetchone() or (0,))[0])
+            cur.execute(self._sql("SELECT COUNT(*) FROM bandi_distributed_jobs"))
+            job_cnt = int((cur.fetchone() or (0,))[0])
+        finally:
+            conn.close()
+        return {
+            "backend": f"{self.dialect}_active_active",
+            "schema_version": SCHEMA_VERSION,
+            "engagements_count": eng_cnt,
+            "events_count": evt_cnt,
+            "distributed_jobs_count": job_cnt,
+            "active_active_ready": self.dialect == "postgres",
+        }
+
+    # ------------------------------------------------------------------
+    # Active-Active 严序事件哈希链（SELECT ... FOR UPDATE 零分叉）
+    # ------------------------------------------------------------------
+    def append_event_chain(
+        self,
+        engagement_id: str,
+        event_type: str,
+        payload: Mapping[str, Any],
+        *,
+        actor: str = "fde@local",
+        occurred_at: str = "",
+    ) -> dict[str, Any]:
+        eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        if event_type not in fde_events.EVENT_TYPES:
+            raise HaStorageError("invalid_event_type", f"未知事件类型：{event_type}")
+        ts = str(occurred_at or _now_iso())
+        event_id = f"evt_{uuid.uuid4().hex[:16]}"
+        clean_actor = str(actor or "fde@local").strip() or "fde@local"
+        payload_dict = dict(payload)
+
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT last_sequence, last_hash FROM bandi_event_heads "
+                    "WHERE engagement_id = ? FOR UPDATE"
+                ),
+                (eid,),
+            )
+            head = cur.fetchone()
+            if head is None:
+                prev_seq = 0
+                prev_hash = fde_events.ZERO_HASH
+            else:
+                prev_seq = int(head[0])
+                prev_hash = str(head[1])
+
+            next_seq = prev_seq + 1
+            body = {
+                "sequence": next_seq,
+                "event_id": event_id,
+                "engagement_id": eid,
+                "event_type": event_type,
+                "actor": clean_actor,
+                "occurred_at": ts,
+                "payload": payload_dict,
+                "prev_hash": prev_hash,
+            }
+            rec_hash = _sha256_text(_canonical_json(body))
+            record = {**body, "hash": rec_hash}
+
+            cur.execute(
+                self._sql(
+                    "INSERT INTO bandi_event_chain "
+                    "(engagement_id, sequence, event_id, event_type, actor, occurred_at, payload_json, prev_hash, hash) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                (
+                    eid,
+                    next_seq,
+                    event_id,
+                    event_type,
+                    clean_actor,
+                    ts,
+                    _canonical_json(payload_dict),
+                    prev_hash,
+                    rec_hash,
+                ),
+            )
+            if head is None:
+                cur.execute(
+                    self._sql(
+                        "INSERT INTO bandi_event_heads (engagement_id, last_sequence, last_hash) "
+                        "VALUES (?, ?, ?)"
+                    ),
+                    (eid, next_seq, rec_hash),
+                )
+            else:
+                cur.execute(
+                    self._sql(
+                        "UPDATE bandi_event_heads SET last_sequence = ?, last_hash = ? "
+                        "WHERE engagement_id = ?"
+                    ),
+                    (next_seq, rec_hash, eid),
+                )
+            self._close_tx(conn, commit=True)
+            return record
+        except Exception:
+            self._close_tx(conn, commit=False)
+            raise
+
+    def load_event_chain(self, engagement_id: str) -> list[dict[str, Any]]:
+        eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        conn = self._connect_fn()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT sequence, event_id, engagement_id, event_type, actor, occurred_at, "
+                    "payload_json, prev_hash, hash "
+                    "FROM bandi_event_chain WHERE engagement_id = ? ORDER BY sequence ASC"
+                ),
+                (eid,),
+            )
+            rows = cur.fetchall()
+        finally:
+            conn.close()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "sequence": int(r[0]),
+                    "event_id": str(r[1]),
+                    "engagement_id": str(r[2]),
+                    "event_type": str(r[3]),
+                    "actor": str(r[4]),
+                    "occurred_at": str(r[5]),
+                    "payload": json.loads(str(r[6])),
+                    "prev_hash": str(r[7]),
+                    "hash": str(r[8]),
+                }
+            )
+        return out
+
+    def verify_event_chain(self, engagement_id: str) -> dict[str, Any]:
+        """全链逐条重算 SHA-256 与 prev_hash 连续性校验（与 v2/fde/events.py 100% 同构）。"""
+        eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        records = self.load_event_chain(eid)
+        prev = fde_events.ZERO_HASH
+        for idx, rec in enumerate(records, start=1):
+            if int(rec["sequence"]) != idx or rec["prev_hash"] != prev:
+                return {"valid": False, "count": len(records), "broken_at_sequence": idx}
+            body = {k: v for k, v in rec.items() if k != "hash"}
+            if _sha256_text(_canonical_json(body)) != rec["hash"]:
+                return {"valid": False, "count": len(records), "broken_at_sequence": idx}
+            prev = str(rec["hash"])
+        return {"valid": True, "count": len(records), "tail_hash": prev}
+
+    # ------------------------------------------------------------------
+    # Active-Active SKIP LOCKED 分布式作业队列（跨 Pod 无双领 + 跨 Pod 取消 + 租约回收）
+    # ------------------------------------------------------------------
+    def enqueue_job(
+        self,
+        engagement_id: str,
+        kind: str,
+        payload: Mapping[str, Any],
+        *,
+        job_id: str = "",
+    ) -> dict[str, Any]:
+        eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        jid = str(job_id or f"job_{uuid.uuid4().hex[:16]}").strip()
+        now = _now_iso()
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "INSERT INTO bandi_distributed_jobs "
+                    "(job_id, engagement_id, kind, payload_json, job_phase, worker_id, "
+                    "lease_expires_at, cancel_requested, result_json, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                (jid, eid, str(kind), _canonical_json(dict(payload)), "queued", "", "", 0, "", now, now),
+            )
+            self._close_tx(conn, commit=True)
+        except Exception:
+            self._close_tx(conn, commit=False)
+            raise
+        return {"job_id": jid, "engagement_id": eid, "kind": str(kind), "job_phase": "queued", "created_at": now}
+
+    def claim_next_job(self, worker_id: str, *, lease_seconds: int = 60) -> dict[str, Any] | None:
+        """原子认领下一个待执行作业（PostgreSQL 使用 FOR UPDATE SKIP LOCKED 避免多 Pod 冲突）。"""
+        wid = str(worker_id or "").strip()
+        if not wid:
+            raise HaStorageError("invalid", "worker_id 不能为空")
+        now_dt = _now_utc()
+        now = now_dt.isoformat(timespec="seconds")
+        lease_until = (now_dt + timedelta(seconds=max(5, int(lease_seconds)))).isoformat(timespec="seconds")
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT job_id, engagement_id, kind, payload_json, cancel_requested "
+                    "FROM bandi_distributed_jobs WHERE job_phase = ? "
+                    "ORDER BY created_at ASC, job_id ASC LIMIT 1 FOR UPDATE SKIP LOCKED"
+                ),
+                ("queued",),
+            )
+            row = cur.fetchone()
+            if row is None:
+                self._close_tx(conn, commit=True)
+                return None
+            jid, eid, kind, pjson, cancel_req = str(row[0]), str(row[1]), str(row[2]), str(row[3]), int(row[4])
+            cur.execute(
+                self._sql(
+                    "UPDATE bandi_distributed_jobs "
+                    "SET job_phase = ?, worker_id = ?, lease_expires_at = ?, updated_at = ? "
+                    "WHERE job_id = ?"
+                ),
+                ("running", wid, lease_until, now, jid),
+            )
+            self._close_tx(conn, commit=True)
+            return {
+                "job_id": jid,
+                "engagement_id": eid,
+                "kind": kind,
+                "payload": json.loads(pjson),
+                "job_phase": "running",
+                "worker_id": wid,
+                "lease_expires_at": lease_until,
+                "cancel_requested": bool(cancel_req),
+            }
+        except Exception:
+            self._close_tx(conn, commit=False)
+            raise
+
+    def request_cancel_job(self, job_id: str) -> dict[str, Any]:
+        """跨 Pod 原子设置取消标志（若仍在 queued 则直接置 cancelled）。"""
+        now = _now_iso()
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql("SELECT job_phase FROM bandi_distributed_jobs WHERE job_id = ? FOR UPDATE"),
+                (job_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise HaStorageError("not_found", f"作业不存在：{job_id}")
+            phase = str(row[0])
+            new_phase = "cancelled" if phase == "queued" else phase
+            cur.execute(
+                self._sql(
+                    "UPDATE bandi_distributed_jobs "
+                    "SET cancel_requested = ?, job_phase = ?, updated_at = ? WHERE job_id = ?"
+                ),
+                (1, new_phase, now, job_id),
+            )
+            self._close_tx(conn, commit=True)
+            return {"job_id": job_id, "job_phase": new_phase, "cancel_requested": True}
+        except Exception:
+            self._close_tx(conn, commit=False)
+            raise
+
+    def heartbeat_job(self, job_id: str, worker_id: str, *, lease_seconds: int = 60) -> dict[str, Any]:
+        """续约正在运行作业的租约并返回跨 Pod 取消信号。"""
+        now_dt = _now_utc()
+        now = now_dt.isoformat(timespec="seconds")
+        lease_until = (now_dt + timedelta(seconds=max(5, int(lease_seconds)))).isoformat(timespec="seconds")
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT worker_id, job_phase, cancel_requested FROM bandi_distributed_jobs "
+                    "WHERE job_id = ? FOR UPDATE"
+                ),
+                (job_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise HaStorageError("not_found", f"作业不存在：{job_id}")
+            if str(row[0]) != worker_id or str(row[1]) != "running":
+                raise HaStorageError("lease_lost", "作业租约已丢失或不再属于当前工作节点")
+            cur.execute(
+                self._sql(
+                    "UPDATE bandi_distributed_jobs SET lease_expires_at = ?, updated_at = ? WHERE job_id = ?"
+                ),
+                (lease_until, now, job_id),
+            )
+            self._close_tx(conn, commit=True)
+            return {"job_id": job_id, "lease_expires_at": lease_until, "cancel_requested": bool(int(row[2]))}
+        except Exception:
+            self._close_tx(conn, commit=False)
+            raise
+
+    def complete_job(
+        self,
+        job_id: str,
+        worker_id: str,
+        final_phase: str,
+        result: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if final_phase not in ("succeeded", "failed", "cancelled", "interrupted"):
+            raise HaStorageError("invalid", f"非法终态：{final_phase}")
+        now = _now_iso()
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT worker_id, job_phase FROM bandi_distributed_jobs WHERE job_id = ? FOR UPDATE"
+                ),
+                (job_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise HaStorageError("not_found", f"作业不存在：{job_id}")
+            if str(row[0]) != worker_id:
+                raise HaStorageError("lease_lost", "仅持租约节点可写终态")
+            cur.execute(
+                self._sql(
+                    "UPDATE bandi_distributed_jobs "
+                    "SET job_phase = ?, result_json = ?, updated_at = ? WHERE job_id = ?"
+                ),
+                (final_phase, _canonical_json(dict(result or {})), now, job_id),
+            )
+            self._close_tx(conn, commit=True)
+            return {"job_id": job_id, "job_phase": final_phase, "updated_at": now}
+        except Exception:
+            self._close_tx(conn, commit=False)
+            raise
+
+    def reclaim_expired_leases(self, *, now_iso: str = "") -> list[str]:
+        """回收宕机 Pod 遗留的过期租约作业（标记为 interrupted，绝不悄悄重跑破坏 R4）。"""
+        cutoff = str(now_iso or _now_iso())
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT job_id FROM bandi_distributed_jobs "
+                    "WHERE job_phase = ? AND lease_expires_at <> ? AND lease_expires_at < ? "
+                    "FOR UPDATE SKIP LOCKED"
+                ),
+                ("running", "", cutoff),
+            )
+            expired_ids = [str(r[0]) for r in cur.fetchall()]
+            for jid in expired_ids:
+                cur.execute(
+                    self._sql(
+                        "UPDATE bandi_distributed_jobs "
+                        "SET job_phase = ?, updated_at = ? WHERE job_id = ?"
+                    ),
+                    ("interrupted", cutoff, jid),
+                )
+            self._close_tx(conn, commit=True)
+            return expired_ids
+        except Exception:
+            self._close_tx(conn, commit=False)
+            raise
+
+    # ------------------------------------------------------------------
+    # 无损导出到标准 File-First 目录（对接离线 ALCOA+ 归档与 bandi-edge 验真）
+    # ------------------------------------------------------------------
+    def export_engagement_to_files(self, engagement_id: str, out_data_dir: Path) -> dict[str, Any]:
+        """将关系型库内指定项目及事件哈希链无损导出至 File-First 目录，供离线归档验真。"""
+        eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        eng = self.load_engagement(eid)
+        target_root = Path(out_data_dir)
+        fde_store.save_engagement(target_root, eng)
+
+        detail = self.get_engagement_detail(eid)
+        if isinstance(detail.get("ard"), dict):
+            fde_store.save_ard(target_root, ARD(**detail["ard"]))
+        for ev_dict in detail.get("evidence") or []:
+            fde_store.save_evidence(target_root, Evidence(**ev_dict))
+        if isinstance(detail.get("packet"), dict):
+            fde_store.save_packet(target_root, GoLivePacket(**detail["packet"]))
+
+        chain = self.load_event_chain(eid)
+        if chain:
+            log_path = fde_events.event_log_path(target_root, eid)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            lines = [_canonical_json(rec) for rec in chain]
+            log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        return {
+            "ok": True,
+            "engagement_id": eid,
+            "events_exported": len(chain),
+            "evidence_exported": len(detail.get("evidence") or []),
+        }
+
+
+__all__ = [
+    "POSTGRES_DDL_STATEMENTS",
+    "POSTGRES_DSN_ENV",
+    "SCHEMA_VERSION",
+    "STORAGE_BACKEND_ENV",
+    "HaStorageError",
+    "PostgresStateRepository",
+    "sanitize_dsn_summary",
+]

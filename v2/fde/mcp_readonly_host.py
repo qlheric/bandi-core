@@ -31,6 +31,7 @@ from . import local_readonly_tools
 from . import plugin_mount
 from . import security_primitives
 from . import store
+from . import wasm_sandbox
 
 MCP_HOST_SCHEMA_VERSION = "bandi-mcp-readonly-host/1.0"
 DEFAULT_MAX_SQL_ROWS = 100
@@ -108,6 +109,19 @@ BUILTIN_TOOL_CATALOG: tuple[dict[str, Any], ...] = (
         "supports_l3_airgap": True,
         "input_schema": {
             "rel_path": "工作区相对文档路径",
+        },
+    },
+    {
+        "tool_id": "wasm_sandbox_exec",
+        "title": "Rust 零导入燃料计量 WASM 微工具沙箱（v3.0）",
+        "description": "在 bandi-edge v2.0.0 零文件系统/零网络/有界内存（≤4MiB）/指令燃料计量 WASM 沙箱中执行工作区内 .wasm 微工具。",
+        "readonly": True,
+        "supports_l3_airgap": True,
+        "input_schema": {
+            "rel_path": "工作区相对 .wasm 路径",
+            "func": "导出函数名（必填）",
+            "int_args": "可选整数参数列表（如 [19, 23]）",
+            "fuel_limit": "指令燃料上限（1-2000000，默认 200000）",
         },
     },
 )
@@ -491,6 +505,36 @@ def run_readonly_tool(
             verdict = "WARN"
         action_label = "parse_document"
         args_redacted = [f"rel_path={safe_rel}", f"backend={result.get('parser_backend')}"]
+    elif clean_tool_id == "wasm_sandbox_exec":
+        rel_arg = str(params.get("rel_path") or "")
+        wasm_target, safe_rel = _resolve_jailed_target(ws_root, rel_arg, allow_root_dir=False)
+        if wasm_target.suffix.lower() != ".wasm":
+            raise McpReadonlyError("invalid", "wasm_sandbox_exec 仅允许执行 .wasm 文件")
+        func_name = str(params.get("func") or "").strip()
+        raw_int_args = params.get("int_args") or []
+        if not isinstance(raw_int_args, list) or len(raw_int_args) > 16:
+            raise McpReadonlyError("invalid", "int_args 必须是长度 ≤ 16 的整数列表")
+        try:
+            int_args = [int(v) for v in raw_int_args]
+            fuel_limit = int(params.get("fuel_limit") or wasm_sandbox.DEFAULT_FUEL_LIMIT)
+        except (TypeError, ValueError) as exc:
+            raise McpReadonlyError("invalid", "int_args 与 fuel_limit 必须是整数") from exc
+        input_text = params.get("input_text")
+        in_bytes = str(input_text).encode("utf-8") if isinstance(input_text, str) and input_text else None
+        try:
+            wasm_out = wasm_sandbox.execute_wasm_module(
+                wasm_target,
+                func=func_name,
+                int_args=int_args,
+                input_bytes=in_bytes,
+                fuel_limit=fuel_limit,
+            )
+        except wasm_sandbox.WasmSandboxError as exc:
+            raise McpReadonlyError(exc.code, str(exc)) from exc
+        result = {k: v for k, v in wasm_out.items() if k != "tool_receipt_preview"}
+        input_sha = str(wasm_out.get("module_sha256") or input_sha)
+        action_label = f"wasm:{func_name}"
+        args_redacted = [f"rel_path={safe_rel}", f"func={func_name}", f"fuel={fuel_limit}"]
     else:
         raise McpReadonlyError("tool_not_allowed", f"不支持的工具：{clean_tool_id}")
 

@@ -99,7 +99,7 @@ def edge_status(repo_root: Path | None = None) -> dict[str, Any]:
             "version": "python-stdlib",
             "binary_present": False,
             "zero_external_crates": False,
-            "capabilities": ["sha256", "scan-pii", "scan-csv", "verify-bundle"],
+            "capabilities": ["sha256", "scan-pii", "scan-csv", "verify-bundle", "wasm-inspect", "wasm-exec"],
         }
     info = _run_edge_json(["version"], binary=binary, timeout_s=5.0)
     if isinstance(info, dict) and info.get("ok") is True:
@@ -110,7 +110,7 @@ def edge_status(repo_root: Path | None = None) -> dict[str, Any]:
             "binary_present": True,
             "binary_name": binary.name,
             "zero_external_crates": bool(info.get("zero_external_crates", True)),
-            "capabilities": ["sha256", "scan-pii", "scan-csv", "verify-bundle"],
+            "capabilities": ["sha256", "scan-pii", "scan-csv", "verify-bundle", "wasm-inspect", "wasm-exec"],
         }
     return {
         "available": False,

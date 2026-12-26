@@ -470,7 +470,7 @@ def test_v25_http_routes_and_portal_only_isolation(tmp_path: Path, monkeypatch: 
         assert st == 200 and tier_set["governance_tier"]["mode"] == "solo_fast"
 
         st, cat = _http_req(base, "GET", f"/api/fde/engagements/{eid}/tools/catalog", token=token)
-        assert st == 200 and len(cat["tools"]) == 4
+        assert st == 200 and len(cat["tools"]) >= 4
 
         st, run_out = _http_req(
             base,

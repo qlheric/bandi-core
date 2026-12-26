@@ -1693,6 +1693,19 @@ export interface EdgeSystemStatus {
     zero_external_crates: boolean
     capabilities: string[]
   }
+  wasm_sandbox?: {
+    available: boolean
+    engine: string
+    bandi_edge_version: string
+    guarantees: {
+      zero_imports: boolean
+      zero_fs: boolean
+      zero_network: boolean
+      fuel_metered: boolean
+      max_memory_mib: number
+      max_fuel_instructions: number
+    }
+  }
   docling: {
     sidecar_configured: boolean
     sidecar_private_network: boolean
@@ -1700,6 +1713,23 @@ export interface EdgeSystemStatus {
     supported_extensions: string[]
     license_target: string
   }
+}
+
+export interface HaSystemStatus {
+  storage: {
+    active_backend: 'file' | 'postgres' | string
+    ha_mode: string
+    supports_multi_replica_console: boolean
+    supports_multi_replica_portal: boolean
+    postgres: {
+      configured: boolean
+      host: string
+      port: number
+      database: string
+      sslmode: string
+    }
+  }
+  wasm_sandbox: NonNullable<EdgeSystemStatus['wasm_sandbox']>
 }
 
 export interface ReadonlyToolMeta {

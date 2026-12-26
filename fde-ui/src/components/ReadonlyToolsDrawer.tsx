@@ -1,11 +1,12 @@
 import { useEffect, useId, useState } from 'react'
 import type React from 'react'
-import { getReadonlyToolsCatalog, listAllowedWorkspaces, runReadonlyTool } from '../api'
+import { getReadonlyToolsCatalog, getSystemHaStatus, listAllowedWorkspaces, runReadonlyTool } from '../api'
 import { errorText } from './shared'
 import { SlideOverSheet } from './SlideOverSheet'
 import { CopyShaChip } from './TelemetryCharts'
 import type {
   AllowedWorkspaceOption,
+  HaSystemStatus,
   ReadonlyToolRunResponse,
   ReadonlyToolsCatalogResponse,
 } from '../types'
@@ -31,6 +32,10 @@ export function ReadonlyToolsDrawer({
   const [sqlAction, setSqlAction] = useState('schema')
   const [sqlQuery, setSqlQuery] = useState('SELECT name FROM sqlite_master LIMIT 10')
   const [gitAction, setGitAction] = useState('status')
+  const [wasmFunc, setWasmFunc] = useState('add')
+  const [wasmArgs, setWasmArgs] = useState('19,23')
+  const [wasmFuel, setWasmFuel] = useState('200000')
+  const [haStatus, setHaStatus] = useState<HaSystemStatus | null>(null)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [runRes, setRunRes] = useState<ReadonlyToolRunResponse | null>(null)
@@ -51,6 +56,12 @@ export function ReadonlyToolsDrawer({
       .then((res) => setWorkspaces(res.workspaces))
       .catch(() => {
         /* 回退默认受管目录 '.' */
+      })
+
+    getSystemHaStatus()
+      .then((res) => setHaStatus(res))
+      .catch(() => {
+        /* HA 状态仅辅助展示，不影响只读工具运行 */
       })
   }, [open, engagementId])
 
@@ -76,6 +87,19 @@ export function ReadonlyToolsDrawer({
       args = { action: gitAction, limit: 10 }
     } else if (selectedTool === 'readonly_docling_parse') {
       args = { rel_path: relPath.trim() }
+    } else if (selectedTool === 'wasm_sandbox_exec') {
+      const parsedArgs = wasmArgs
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0)
+        .map((s) => Number.parseInt(s, 10))
+        .filter((n) => Number.isFinite(n))
+      args = {
+        rel_path: relPath.trim(),
+        func: wasmFunc.trim(),
+        int_args: parsedArgs,
+        fuel_limit: Number.parseInt(wasmFuel, 10) || 200000,
+      }
     }
     try {
       const res = await runReadonlyTool(engagementId, {
@@ -119,6 +143,22 @@ export function ReadonlyToolsDrawer({
           <span className="pill">
             文档引擎：<b>{catalog.docling_bridge.sidecar_configured ? 'Docling MIT' : '标准库离线回退'}</b>
           </span>
+          {haStatus && (
+            <>
+              <span className="pill">
+                存储架构：
+                <b>
+                  {haStatus.storage.active_backend === 'postgres'
+                    ? 'PostgreSQL Active-Active 多活'
+                    : 'File-First 单写 + Portal 无状态 HA'}
+                </b>
+              </span>
+              <span className="pill">
+                WASM 沙箱：
+                <b>{haStatus.wasm_sandbox.available ? 'Rust 零导入燃料计量就绪' : '未编译二进制'}</b>
+              </span>
+            </>
+          )}
         </div>
       )}
 
@@ -164,7 +204,8 @@ export function ReadonlyToolsDrawer({
 
         {(selectedTool === 'edge_pii_csv_scan' ||
           selectedTool === 'readonly_sqlite_inspect' ||
-          selectedTool === 'readonly_docling_parse') && (
+          selectedTool === 'readonly_docling_parse' ||
+          selectedTool === 'wasm_sandbox_exec') && (
           <label htmlFor={`${idPrefix}-rel`}>
             工作区内相对路径（严禁绝对路径或 ..）
             <input
@@ -176,11 +217,47 @@ export function ReadonlyToolsDrawer({
                   ? '例如：sample.db'
                   : selectedTool === 'readonly_docling_parse'
                     ? '例如：spec.docx'
-                    : '默认 .（扫描整个工作区）或 data.csv'
+                    : selectedTool === 'wasm_sandbox_exec'
+                      ? '例如：rule.wasm'
+                      : '默认 .（扫描整个工作区）或 data.csv'
               }
               required={selectedTool !== 'edge_pii_csv_scan'}
             />
           </label>
+        )}
+
+        {selectedTool === 'wasm_sandbox_exec' && (
+          <div className="admin-grid">
+            <label htmlFor={`${idPrefix}-wasm-fn`}>
+              导出函数名
+              <input
+                id={`${idPrefix}-wasm-fn`}
+                value={wasmFunc}
+                onChange={(e) => setWasmFunc(e.target.value)}
+                required
+              />
+            </label>
+            <label htmlFor={`${idPrefix}-wasm-args`}>
+              整数参数（逗号分隔）
+              <input
+                id={`${idPrefix}-wasm-args`}
+                value={wasmArgs}
+                onChange={(e) => setWasmArgs(e.target.value)}
+                placeholder="19,23"
+              />
+            </label>
+            <label htmlFor={`${idPrefix}-wasm-fuel`}>
+              指令燃料上限（防死循环）
+              <input
+                id={`${idPrefix}-wasm-fuel`}
+                type="number"
+                min={1}
+                max={2000000}
+                value={wasmFuel}
+                onChange={(e) => setWasmFuel(e.target.value)}
+              />
+            </label>
+          </div>
         )}
 
         {selectedTool === 'edge_pii_csv_scan' && (

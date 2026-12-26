@@ -610,6 +610,7 @@ def test_cancel_after_receipt_before_commit_never_leaves_promotable_run(tmp_path
         def start(self, spec, *, emit_event=None, is_cancelled=None):
             h = worker_spi.WorkerHandle(handle_id="h-late", adapter_id="late_cancel_subproc")
             # 同时覆盖 Claude #8：通过 spec.register_pid 注册真实子进程，验证 cancel_job 终止子进程树
+            # 同时覆盖同进程组子进程（无 start_new_session）在 POSIX/Linux 下绝不误杀当前进程组
             proc = subprocess.Popen(
                 [sys.executable, "-c", "import time; time.sleep(20)"],
                 stdout=subprocess.DEVNULL,
@@ -790,3 +791,46 @@ def test_concurrent_polling_during_rapid_job_writes_never_spurious_404(tmp_path:
         assert not errors, f"高并发轮询出现异常：{errors}"
     finally:
         rt.shutdown(wait=True)
+
+
+def test_terminate_process_tree_posix_guards_caller_pgid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """POSIX/Linux 回归：当子进程共享当前进程组（target_pgid == self_pgid）时严禁 killpg 误杀整个服务/CI Runner。"""
+    killed_pg: list[tuple[int, int]] = []
+    killed_pid: list[tuple[int, int]] = []
+
+    monkeypatch.setattr(worker_runtime.os, "name", "posix", raising=False)
+    monkeypatch.setattr(worker_runtime.os, "getpid", lambda: 1000)
+    monkeypatch.setattr(worker_runtime.os, "getpgrp", lambda: 5000, raising=False)
+    monkeypatch.setattr(worker_runtime.signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(
+        worker_runtime.os,
+        "killpg",
+        lambda pgid, sig: killed_pg.append((pgid, sig)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        worker_runtime.os,
+        "kill",
+        lambda pid, sig: killed_pid.append((pid, sig)),
+        raising=False,
+    )
+
+    # 场景 1：子进程未 start_new_session（共享 PGID 5000）→ 严禁调用 killpg，只能单杀 pid=2001
+    monkeypatch.setattr(worker_runtime.os, "getpgid", lambda _p: 5000, raising=False)
+    worker_runtime.terminate_process_tree(2001)
+    assert killed_pg == []
+    assert killed_pid == [(2001, 9)]
+
+    # 场景 2：子进程拥有独立 PGID（6002 != 5000）→ 允许 killpg 清理整个子进程树
+    killed_pg.clear()
+    killed_pid.clear()
+    monkeypatch.setattr(worker_runtime.os, "getpgid", lambda _p: 6002, raising=False)
+    worker_runtime.terminate_process_tree(2002)
+    assert killed_pg == [(6002, 9)]
+    assert killed_pid == []
+
+    # 场景 3：传入自身 pid（1000）→ 直接安全忽略
+    killed_pg.clear()
+    killed_pid.clear()
+    worker_runtime.terminate_process_tree(1000)
+    assert killed_pg == [] and killed_pid == []

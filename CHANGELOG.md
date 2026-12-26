@@ -3,6 +3,20 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v3.0.0] - 2026-12-26
+
+### PostgreSQL Active-Active HA Repository, Zero-Crate Rust WASM Sandbox & Legacy Retirement Audit
+- **Zero-crate fuel-metered WebAssembly sandbox (`rust/bandi-edge/` v2.0.0, `v2/fde/wasm_sandbox.py`, `v2/fde/mcp_readonly_host.py`)**:
+  - Upgraded `bandi-edge` (`475 KB`, `#![forbid(unsafe_code)]`, 0 external crates, air-gapped `--offline` build) with a native WebAssembly 1.0 MVP binary decoder & deterministic fuel-metered interpreter (`wasm-inspect`, `wasm-exec`): rejects any host import fail-closed (`forbidden_import`), enforces `<= 4 MiB` bounded linear memory (`memory_out_of_bounds`), caps instruction fuel (`fuel_exhausted` against infinite loops) & call stack depth (`<= 64`), and supports both numeric and linear-memory payload ABIs.
+  - Wired `wasm_sandbox_exec` as the 5th policy-clamped read-only tool in `mcp_readonly_host.py` and `fde-ui/src/components/ReadonlyToolsDrawer.tsx`, failing closed (`sandbox_binary_missing`) if the native binary is absent (never degrading to host Python `exec()`).
+- **Optional PostgreSQL Active-Active `StateRepository` & `SKIP LOCKED` distributed job queue (`v2/fde/pg_repository.py`, `v2/fde/repository.py`, `deploy/k8s/overlays/ha-postgres/`)**:
+  - Implemented `PostgresStateRepository` (enabled via `BANDI_STORAGE_BACKEND=postgres` + `BANDI_POSTGRES_DSN`, keeping zero-DB `FileStateRepository` as default) with optimistic-lock KV documents (`bandi_kv_documents`), `SELECT ... FOR UPDATE` fork-proof hash-chained event ledger (`bandi_event_chain` + `bandi_event_heads`), `FOR UPDATE SKIP LOCKED` multi-pod distributed job queue (`bandi_distributed_jobs` with cross-pod cancellation & R4-safe expired-lease `interrupted` reclamation), and lossless export to File-First format for offline ALCOA+ verification.
+  - Added `GET /api/fde/system/ha-status` (`portal_only=True` 404 isolated), Kustomize Active-Active PostgreSQL overlay (`replicas: 2`, `RollingUpdate`, PSS Restricted preserved), and HA topology badges in `fde-ui`.
+- **POSIX process-group kill safety fix (`v2/fde/worker_runtime.py`)**:
+  - Fixed P0 Linux/POSIX bug in `terminate_process_tree(pid)` where calling `os.killpg(os.getpgid(pid), SIGKILL)` on a child sharing the caller's process group killed the entire console server / GitHub Actions runner process group; now checks `target_pgid > 1 and target_pgid != os.getpgrp()` before calling `os.killpg`, falling back safely to `os.kill(pid, SIGKILL)`.
+- **Read-only legacy retirement audit (`scripts/audit_legacy_retirement.py`)**:
+  - Added non-destructive inventory script quantifying legacy M1/Feishu surface and anchored conformance tests ahead of explicit owner sign-off.
+
 ## [v2.5.0] - 2026-12-26
 
 ### Zero-Crate Rust `bandi-edge` Binary, Policy-Clamped Read-Only MCP Host, Docling MIT Bridge & Dual-Scale UX

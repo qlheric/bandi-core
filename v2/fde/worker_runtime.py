@@ -82,8 +82,8 @@ def _events_file(data_dir: Path, engagement_id: str, run_id: str) -> Path:
 
 
 def terminate_process_tree(pid: int) -> None:
-    """安全终止作业衍生的子进程树（Windows taskkill /T /F；POSIX killpg/SIGKILL）。"""
-    if not isinstance(pid, int) or pid <= 0:
+    """安全终止作业衍生的子进程树（Windows taskkill /T /F；POSIX 仅在子进程拥有独立 PGID 时 killpg，严禁误杀本进程组）。"""
+    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
         return
     if os.name == "nt":
         try:
@@ -99,7 +99,13 @@ def terminate_process_tree(pid: int) -> None:
             return
         return
     try:
-        os.killpg(os.getpgid(pid), signal.SIGKILL)
+        target_pgid = os.getpgid(pid)
+        self_pgid = os.getpgrp()
+        # 若子进程未独立建组（target_pgid == self_pgid），严禁 killpg 误杀当前服务/CI Runner 整个进程组！
+        if target_pgid > 1 and target_pgid != self_pgid:
+            os.killpg(target_pgid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
     except (OSError, ProcessLookupError):
         try:
             os.kill(pid, signal.SIGKILL)

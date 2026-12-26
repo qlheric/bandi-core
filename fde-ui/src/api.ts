@@ -29,6 +29,7 @@ import type {
   GovernanceTierMode,
   GovernanceTierView,
   GoLivePacket,
+  HaSystemStatus,
   HandoverBundleMeta,
   ReadonlyToolRunResponse,
   ReadonlyToolsCatalogResponse,
@@ -1435,6 +1436,10 @@ export async function savePatrolConfig(
 
 export async function getSystemEdgeStatus(): Promise<EdgeSystemStatus> {
   return getJson('/api/fde/system/edge-status')
+}
+
+export async function getSystemHaStatus(): Promise<HaSystemStatus> {
+  return getJson('/api/fde/system/ha-status')
 }
 
 export async function getGovernanceTier(id: string): Promise<{ governance_tier: GovernanceTierView }> {

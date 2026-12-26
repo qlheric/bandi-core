@@ -2,8 +2,8 @@
 
 ## 当前口径（先读）
 
-- [README](../README.md)：项目定位（`v2.5.0` Rust 边缘单二进制、只读 MCP 工具宿主、Docling 桥接、双规模治理与企业级 ASGI FDE 交付 OS）、里程碑总览、运行入口与实测口径。
-- [CHANGELOG](../CHANGELOG.md)：全版本单一变更总账（`v1.0.0` → `v2.5.0`）。
+- [README](../README.md)：项目定位（`v3.0.0` PostgreSQL Active-Active 多活仓储、Rust 零导入燃料计量 WASM 沙箱、只读 MCP 宿主、Docling 桥接与企业级 ASGI FDE 交付 OS）、里程碑总览、运行入口与实测口径。
+- [CHANGELOG](../CHANGELOG.md)：全版本单一变更总账（`v1.0.0` → `v3.0.0`）。
 - [release-v1.9.0.md](release-v1.9.0.md)：`v1.9.0` ALCOA+ 单文件离线合规证据包、框架无关便携知识资产包导出/防伪造导入与备份演练外部回执核验发布说明。
 - [release-v1.8.0.md](release-v1.8.0.md)：`v1.8.0` 独立双视角配置、外部只读回执三态验真（`DataQualityReceipt` / `VendorEvalReceipt`）与轻量供应商准入治理发布说明。
 - [release-v1.7.0.md](release-v1.7.0.md)：`v1.7.0` 本地受控只读多步工具循环、`pg_stat_statements` 写放大/存储上限排序、Nginx/Envoy/JSONL 去 PII 日志排障与多渠道 SSRF 脱敏告警发布说明。

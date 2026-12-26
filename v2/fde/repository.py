@@ -8,11 +8,13 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Mapping, Protocol, runtime_checkable
 
 from . import api as fde_api
 from . import index_cache as fde_index_cache
+from . import pg_repository as fde_pg_repo
 from . import store as fde_store
 from .models import ARD, Engagement, Evidence, GoLivePacket
 
@@ -112,8 +114,63 @@ def default_repository(data_dir: Path | str) -> FileStateRepository:
     return FileStateRepository(Path(data_dir))
 
 
+def resolve_repository(
+    data_dir: Path | str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> StateRepository:
+    """按环境变量选择 FileStateRepository（默认）或可选 PostgreSQL Active-Active 仓储。"""
+    environ = os.environ if env is None else env
+    backend = str(environ.get(fde_pg_repo.STORAGE_BACKEND_ENV, "file") or "file").strip().lower()
+    if backend == "postgres":
+        dsn = str(environ.get(fde_pg_repo.POSTGRES_DSN_ENV, "") or "").strip()
+        return fde_pg_repo.PostgresStateRepository(dsn=dsn, dialect="postgres")
+    if backend != "file":
+        raise fde_pg_repo.HaStorageError(
+            "invalid_backend",
+            f"不支持的 {fde_pg_repo.STORAGE_BACKEND_ENV}={backend!r}（仅支持 file 或 postgres）",
+        )
+    return FileStateRepository(Path(data_dir))
+
+
+def storage_backend_status(
+    data_dir: Path | str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """返回当前存储后端与 Active-Active 高可用态势（严禁泄露 DSN 密钥）。"""
+    environ = os.environ if env is None else env
+    backend = str(environ.get(fde_pg_repo.STORAGE_BACKEND_ENV, "file") or "file").strip().lower()
+    dsn_raw = str(environ.get(fde_pg_repo.POSTGRES_DSN_ENV, "") or "").strip()
+    dsn_info = fde_pg_repo.sanitize_dsn_summary(dsn_raw)
+    if backend == "postgres":
+        return {
+            "active_backend": "postgres",
+            "ha_mode": "active_active_multi_replica",
+            "supports_multi_replica_console": True,
+            "supports_multi_replica_portal": True,
+            "postgres": dsn_info,
+            "ddl_tables": [
+                "bandi_kv_documents",
+                "bandi_event_heads",
+                "bandi_event_chain",
+                "bandi_distributed_jobs",
+            ],
+        }
+    return {
+        "active_backend": "file",
+        "ha_mode": "single_writer_console_plus_stateless_portal_ha",
+        "supports_multi_replica_console": False,
+        "supports_multi_replica_portal": True,
+        "postgres": dsn_info,
+        "index_status": fde_index_cache.index_status(Path(data_dir)),
+    }
+
+
 __all__ = [
     "FileStateRepository",
     "StateRepository",
     "default_repository",
+    "resolve_repository",
+    "storage_backend_status",
 ]

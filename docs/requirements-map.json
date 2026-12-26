@@ -2696,6 +2696,43 @@
         "test_governance_tier_switching_and_iron_guardrails_immutable",
         "test_v25_http_routes_and_portal_only_isolation"
       ]
+    },
+    {
+      "id": "R-FDE-V30-PG-ACTIVE-ACTIVE-WASM-SANDBOX",
+      "text": "v3.0.0 零外部 crate 原生 Rust 燃料计量零导入 WASM 沙箱（bandi-edge v2.0.0 + wasm_sandbox_exec）、可选 PostgreSQL Active-Active 多副本 StateRepository（FOR UPDATE 零分叉事件链 + FOR UPDATE SKIP LOCKED 分布式作业队列 + K8s HA Overlay）、GET /api/fde/system/ha-status 与只读遗留退役清点清单",
+      "refs": [
+        {
+          "file": "rust/bandi-edge/src/wasm_sandbox.rs",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/wasm_sandbox.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/pg_repository.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/repository.py",
+          "line": 115
+        },
+        {
+          "file": "deploy/k8s/overlays/ha-postgres/deployment-console-ha-patch.yaml",
+          "line": 1
+        },
+        {
+          "file": "scripts/audit_legacy_retirement.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_wasm_sandbox_pure_precheck_and_missing_binary_fail_closed",
+        "test_wasm_sandbox_rust_execution_memory_buffer_and_security_traps",
+        "test_pg_repository_crud_optimistic_lock_concurrent_hash_chain_and_file_export",
+        "test_pg_repository_distributed_job_queue_and_dsn_sanitization",
+        "test_v30_ha_status_wasm_tool_route_portal_isolation_and_legacy_audit"
+      ]
     }
   ]
 }

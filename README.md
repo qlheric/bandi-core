@@ -1,8 +1,8 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v2.5.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角交付 OS：在 `v2.4.0` 企业级安全高可用 ASGI 运行底座之上，进一步落地**零外部 crate 的原生 Rust 单二进制边缘加速与离线验真工具（`rust/bandi-edge` · `404 KB` · `#![forbid(unsafe_code)]` + 100% 纯 Python 透明回退 `v2/fde/edge_bridge.py`）**、**策略收口只读 MCP 工具宿主（`v2/fde/mcp_readonly_host.py` · 统一挂载 Rust PII/CSV 预检、只读 SQLite `?mode=ro`、只读 Git 与 Docling 文档解析并自动产出 `ToolReceipt v1.0`）**、**可选 MIT Docling Sidecar 桥接与纯标准库离线办公文档解析（`v2/fde/docling_bridge.py`，L2/L3 严禁外发公网 + 防 XXE/Zip Bomb）**、**双规模自适应治理档位（`v2/fde/governance_tier.py` · `solo_fast` 四铁箍极速版 ↔ `enterprise_strict` 企业严控版）**以及 `fde-ui` **非开发 3 步开干向导**与**隔离只读工具沙箱抽屉**（路由与组件全量 `React.lazy` 懒加载，`fde-ui` 主包 `108.91 kB` gzip），且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v3.0.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角企业级交付 OS：已完成「磐石 × 利刃」三阶段生产跃迁——具备**现代 Python ASGI 安全高可用底座**（`FastAPI/Starlette + Uvicorn`、OIDC PKCE + `ES256`、`HttpOnly` 会话 Cookie、流式上传与真 SSE）、**可选 PostgreSQL Active-Active 多副本仓储与 `SKIP LOCKED` 分布式作业队列**（`v2/fde/pg_repository.py` + `deploy/k8s/overlays/ha-postgres/`，小公司继续零数据库秒跑、大企业一键切多活且事件哈希链 `FOR UPDATE` 严序零分叉）、**零外部 crate 原生 Rust `bandi-edge` v2.0.0 单二进制（`475 KB` · `#![forbid(unsafe_code)]`）**（内置离线 ALCOA+ 验真、流式 CJK-PII/CSV 预检与**零导入燃料计量 WebAssembly 1.0 MVP 微工具真沙箱**）、**策略收口只读 MCP 工具宿主与可选 MIT Docling 办公文档桥接**、**双规模自适应治理档位（四铁箍不可豁免）**以及 `fde-ui` 懒加载 3 步开干向导与隔离只读工具抽屉（主包 `< 110 kB` gzip），且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v2.5.0`）**。
+> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v3.0.0`）**。
 > 完整版本演进见 [`CHANGELOG.md`](CHANGELOG.md)；品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 > 快速体验：离线双击打开 [`docs/showcase/index.html`](docs/showcase/index.html)（交互展示页与策略仿真台）或 [`docs/showcase/architecture.html`](docs/showcase/architecture.html)（全屏架构图谱），或按 [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) 运行 5 分钟零外部客户数据现场 Demo。
 
@@ -20,10 +20,14 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v2.5.0`）
+## 2. 当前版本与里程碑进度（`v3.0.0`）
 
-- **当前开发/预发布版本**：**`v2.5.0`**（2026-12-26，承接 `v2.4.0` `18cbb28`；新增零外部 crate 原生 Rust `bandi-edge` 单二进制 + 纯 Python 回退、只读 MCP 宿主、可选 MIT Docling 桥接与双规模自适应治理档位，主仓 `pyproject.toml` 保持零 PyTorch/ML 与零 `ollama` 依赖，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
-- **最新里程碑跃迁（`v2.5.0` + `v2.4.0` + `v2.3.0` + `v2.2.0`）**：
+- **当前开发/预发布版本**：**`v3.0.0`**（2026-12-26，承接 `v2.5.0` `405f6da`；补齐方案 A「磐石 × 利刃」第三阶段全部生产级能力：零外部 crate 原生 Rust 燃料计量 WASM 沙箱 `bandi-edge v2.0.0`、可选 PostgreSQL Active-Active `StateRepository` + `SKIP LOCKED` 分布式作业队列 + K8s HA Overlay 与只读遗留退役清点清单，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
+- **最新里程碑跃迁（`v3.0.0` + `v2.5.0` + `v2.4.0` + `v2.3.0`）**：
+  - **`v3.0.0`（「磐石 × 利刃」收官：PostgreSQL Active-Active 真多活 · Rust 零导入 WASM 真沙箱 · 遗留退役只读盘点）**：
+    - **零外部 crate 原生 Rust 燃料计量 WASM 沙箱（`rust/bandi-edge` v2.0.0 + `v2/fde/wasm_sandbox.py`）**：在 `bandi-edge`（`475 KB`、`#![forbid(unsafe_code)]`、零第三方 crate、支持气隙 `--offline` 构建）内原生实现 WebAssembly 1.0 MVP 二进制解码器与指令燃料计量解释器（`wasm-inspect` / `wasm-exec`），硬拒绝任何宿主导入（`forbidden_import`）、零文件系统/零网络、有界线性内存（`<= 4 MiB` 逐访问越界检查）与指令燃料熔断（防死循环 `fuel_exhausted`），并接入 `mcp_readonly_host`（第 5 工具 `wasm_sandbox_exec`）与 `fde-ui` 只读工具抽屉；二进制缺失时严格 fail-closed 绝不降级宿主机 `exec()`；
+    - **可选 PostgreSQL Active-Active 多副本仓储与 `SKIP LOCKED` 分布式队列（`v2/fde/pg_repository.py` + `v2/fde/repository.py` + `deploy/k8s/overlays/ha-postgres/`）**：通过 `BANDI_STORAGE_BACKEND=postgres` + `BANDI_POSTGRES_DSN` 一键开启真多活（默认仍为零数据库 `FileStateRepository`），提供带乐观锁的 `bandi_kv_documents`、`SELECT ... FOR UPDATE` 严序零分叉 `bandi_event_chain`、`FOR UPDATE SKIP LOCKED` 无双领/跨 Pod 取消/租约回收 `bandi_distributed_jobs` 与无损迁出 File-First 离线 ALCOA+ 验真能力；新增 `GET /api/fde/system/ha-status` 与 K8s Active-Active 2 副本 RollingUpdate Overlay；
+    - **历史 M1/飞书遗留层只读退役清点（`scripts/audit_legacy_retirement.py`）**：只读量化 42% 遗留面（文件数/字节/行数及锚定契约测试），严格遵守零破坏性删除底线，待正式签认修订 `AGENTS.md` 后再于独立 PR 归档。
   - **`v2.5.0`（「磐石 × 利刃」Rust 边缘单二进制 · 只读 MCP 宿主 · Docling 桥接 · 双规模治理与 3 步开干向导）**：
     - **零外部 crate 原生 Rust 边缘单二进制（`rust/bandi-edge` + `v2/fde/edge_bridge.py`）**：`#![forbid(unsafe_code)]`、零 PyO3/FFI、零第三方 crate，编译产出 `< 500 KB`（实测 `404 KB`）单文件可执行程序，支持气隙离线验证 `fde-handover-bundle-v1` 与 ALCOA+ `fde-compliance-pack-v1` ZIP（内置纯安全 Rust FIPS 180-4 SHA-256、RFC 1951 DEFLATE 解压、CRC-32、防 Zip Slip/Bomb、`events.jsonl` 加密哈希链与零外链 HTML 校验）、流式 CJK 紧贴 PII/密钥/宿主机路径扫描与流式 CSV 预检（诚实 `sampled_only`）；未编译或无二进制环境 100% 透明回退纯 Python 标准库；
     - **策略收口只读 MCP 宿主与可选 MIT Docling 桥接（`v2/fde/mcp_readonly_host.py` + `v2/fde/docling_bridge.py` + `v2/console/fde_routes_v25.py`）**：提供 4 项严格路径囚禁与策略钳制的只读工具（`edge_pii_csv_scan`、`readonly_sqlite_inspect` `?mode=ro` + `PRAGMA query_only=ON` 拦截一切写/DDL SQL、`readonly_git_inspect`、`readonly_docling_parse`），每次执行自动生成规范 `ToolReceipt v1.0`（`command_digest` + `artifact_sha256`）；文档解析优先对接可选本地 MIT Docling Sidecar（`BANDI_DOCLING_URL`，L2/L3 严禁外发公网）并内置纯标准库 `.docx`/`.xlsx`/`.pptx`/`.pdf`/`.md`/`.csv` 防 XXE/Zip Bomb 脱敏回退解析与上下文台账一键入账；

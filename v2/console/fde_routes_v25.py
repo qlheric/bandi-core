@@ -19,7 +19,9 @@ from v2.fde import docling_bridge as fde_docling_mod
 from v2.fde import edge_bridge as fde_edge_mod
 from v2.fde import governance_tier as fde_tier_mod
 from v2.fde import mcp_readonly_host as fde_mcp_mod
+from v2.fde import repository as fde_repo_mod
 from v2.fde import store as fde_store_mod
+from v2.fde import wasm_sandbox as fde_wasm_mod
 
 from . import fde_routes_v20 as fde_v20
 from .fde_routes_common import (
@@ -47,6 +49,11 @@ def _status_for_code(code: str) -> int:
         "iron_guardrail_immutable",
         "unsafe_archive",
         "unsafe_xml",
+        "forbidden_import",
+        "fuel_exhausted",
+        "memory_out_of_bounds",
+        "memory_limit_exceeded",
+        "sandbox_binary_missing",
     ):
         return 403
     if c in ("corrupt", "corrupt_mount", "corrupt_document"):
@@ -67,6 +74,9 @@ def handle_v25_get(
     _ = query
     if parts == ["fde", "system", "edge-status"]:
         serve_system_edge_status(handler)
+        return True
+    if parts == ["fde", "system", "ha-status"]:
+        serve_system_ha_status(handler)
         return True
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "governance-tier":
         eid = urllib.parse.unquote(parts[2])
@@ -126,12 +136,24 @@ def handle_v25_write(
 
 
 def serve_system_edge_status(handler: Any) -> None:
-    """`GET /api/fde/system/edge-status` —— 返回 Rust 边缘二进制与 Docling 桥接状态。"""
+    """`GET /api/fde/system/edge-status` —— 返回 Rust 边缘二进制、WASM 沙箱与 Docling 桥接状态。"""
     handler._send_json(
         200,
         {
             "edge": fde_edge_mod.edge_status(),
+            "wasm_sandbox": fde_wasm_mod.sandbox_status(),
             "docling": fde_docling_mod.docling_status(),
+        },
+    )
+
+
+def serve_system_ha_status(handler: Any) -> None:
+    """`GET /api/fde/system/ha-status` —— 返回存储后端（File-First vs PostgreSQL Active-Active）与 WASM 沙箱态势。"""
+    handler._send_json(
+        200,
+        {
+            "storage": fde_repo_mod.storage_backend_status(Path(handler.app.data_dir)),
+            "wasm_sandbox": fde_wasm_mod.sandbox_status(),
         },
     )
 

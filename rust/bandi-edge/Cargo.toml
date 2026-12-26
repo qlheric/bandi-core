@@ -1,8 +1,8 @@
 [package]
 name = "bandi-edge"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
-description = "Zero-dependency standalone offline verifier & high-speed PII/CSV/SHA-256 edge CLI for Bandi FDE"
+description = "Zero-dependency standalone offline verifier, high-speed PII/CSV/SHA-256 CLI & fuel-metered WebAssembly micro-tool sandbox for Bandi FDE"
 license = "Apache-2.0"
 
 [dependencies]

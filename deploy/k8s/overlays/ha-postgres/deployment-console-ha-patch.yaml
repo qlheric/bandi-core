@@ -1,0 +1,25 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bandi-console
+  namespace: bandi-fde
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    spec:
+      containers:
+        - name: console
+          env:
+            - name: BANDI_STORAGE_BACKEND
+              value: "postgres"
+            - name: BANDI_POSTGRES_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: bandi-fde-postgres-secret
+                  key: dsn
+                  optional: false
