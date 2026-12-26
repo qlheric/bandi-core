@@ -125,7 +125,7 @@ def process_file_lock(lock_path: Path) -> Iterator[None]:
 
 
 def atomic_write_text(path: Path, text: str) -> None:
-    """原子写 UTF-8 文本（UUID 临时文件 + fsync + os.replace）。"""
+    """原子写 UTF-8 文本（UUID 临时文件 + fsync + os.replace；Windows 处理并发读瞬态共享冲突）。"""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     raw = text.encode("utf-8")
@@ -135,7 +135,17 @@ def atomic_write_text(path: Path, text: str) -> None:
             fh.write(raw)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, target)
+        if os.name == "nt":
+            for attempt in range(12):
+                try:
+                    os.replace(tmp, target)
+                    break
+                except PermissionError:
+                    if attempt >= 11:
+                        raise
+                    time.sleep(0.005 * (attempt + 1))
+        else:
+            os.replace(tmp, target)
     finally:
         if tmp.exists():
             tmp.unlink(missing_ok=True)

@@ -93,7 +93,20 @@ def _engagement_lifecycle(
     return _engagement_lifecycle_selection(data_dir, engagement, engagement_id)["selected"]
 
 
+def _ha_repo(data_dir: Path) -> Any:
+    from . import repository as fde_repo
+
+    return fde_repo.active_ha_repository(Path(data_dir))
+
+
 def _latest_ard(data_dir: Path, engagement_id: str) -> dict[str, Any] | None:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        docs = repo.list_documents("ard", engagement_id=engagement_id)
+        if not docs:
+            return None
+        best = max(docs, key=lambda kv: int(kv[1].get("version") or 0))
+        return dict(best[1])
     root = store.engagement_dir(data_dir, engagement_id)
     candidates: list[tuple[int, Path]] = []
     for path in root.glob("ard-v*.json"):
@@ -109,6 +122,9 @@ def _latest_ard(data_dir: Path, engagement_id: str) -> dict[str, Any] | None:
 
 
 def _evidence(data_dir: Path, engagement_id: str) -> list[dict[str, Any]]:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        return [dict(doc) for _k, doc in repo.list_documents("evidence", engagement_id=engagement_id)]
     root = store.engagement_dir(data_dir, engagement_id) / "evidence"
     items: list[dict[str, Any]] = []
     for path in sorted(root.glob("*.json")):
@@ -119,6 +135,10 @@ def _evidence(data_dir: Path, engagement_id: str) -> list[dict[str, Any]]:
 
 
 def _packet(data_dir: Path, engagement_id: str) -> dict[str, Any] | None:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        doc = repo.get_document("packet", engagement_id)
+        return dict(doc) if doc is not None else None
     return _read_json(store.engagement_dir(data_dir, engagement_id) / "go-live-packet.json")
 
 
@@ -445,12 +465,12 @@ def _next_action(
     return "等待客户验收签字"   # 兜底：理论不可达（ready ⇔ ac_ready ∧ approved）
 
 
-def _build_engagement_list_item(data_dir: Path, folder: Path) -> dict[str, Any] | None:
-    """构造单项目列表投影对象（供全量文件直读与 D-031 单行增量索引复用）。"""
-    engagement = _read_json(folder / "engagement.json")
-    if not engagement:
-        return None
-    engagement_id = str(engagement.get("engagement_id") or folder.name)
+def _build_engagement_list_item_from_dict(
+    data_dir: Path,
+    engagement: dict[str, Any],
+    fallback_id: str = "",
+) -> dict[str, Any]:
+    engagement_id = str(engagement.get("engagement_id") or fallback_id)
     ard = _latest_ard(data_dir, engagement_id)
     evidence = _evidence(data_dir, engagement_id)
     packet = _packet(data_dir, engagement_id)
@@ -512,6 +532,14 @@ def _build_engagement_list_item(data_dir: Path, folder: Path) -> dict[str, Any] 
     }
 
 
+def _build_engagement_list_item(data_dir: Path, folder: Path) -> dict[str, Any] | None:
+    """构造单项目列表投影对象（供全量文件直读与 D-031 单行增量索引复用）。"""
+    engagement = _read_json(folder / "engagement.json")
+    if not engagement:
+        return None
+    return _build_engagement_list_item_from_dict(data_dir, engagement, fallback_id=folder.name)
+
+
 def _list_engagements_from_files(data_dir: Path) -> list[dict[str, Any]]:
     """文件优先真源直读（D-031 SSOT）：始终直接遍历 `<data_dir>/fde/engagements/`。"""
     root = _engagement_root(data_dir)
@@ -536,7 +564,25 @@ def list_engagements(
     customer: str = "",
     q: str = "",
 ) -> list[dict[str, Any]]:
-    """列出 Engagement 投影（D-031：命中新鲜可丢弃 SQLite 索引时只读加速，否则透明回退文件直读）。"""
+    """列出 Engagement 投影（HA 模式直查关系型库旁路本地 SQLite 缓存；文件模式走 D-031 索引/直读）。"""
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        raw_docs = repo.list_engagements(
+            tenant_id=tenant_id,
+            stage=stage,
+            data_level=data_level,
+            customer=customer,
+            q=q,
+        )
+        return [
+            _build_engagement_list_item_from_dict(
+                Path(data_dir),
+                {k: v for k, v in doc.items() if k not in ("storage_version", "updated_at")},
+                fallback_id=str(doc.get("engagement_id") or ""),
+            )
+            for doc in raw_docs
+        ]
+
     from . import index_cache
 
     cached = index_cache.query_engagements_index(
@@ -579,10 +625,17 @@ def list_engagements(
 
 
 def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
-    root = store.engagement_dir(data_dir, engagement_id)
-    engagement = _read_json(root / "engagement.json")
-    if not engagement:
-        raise KeyError(engagement_id)
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        eid = store.validate_safe_id(engagement_id, "engagement_id")
+        engagement = repo.get_document("engagement", eid)
+        if not engagement:
+            raise KeyError(engagement_id)
+    else:
+        root = store.engagement_dir(data_dir, engagement_id)
+        engagement = _read_json(root / "engagement.json")
+        if not engagement:
+            raise KeyError(engagement_id)
     ard = _latest_ard(data_dir, engagement_id)
     evidence = _evidence(data_dir, engagement_id)
     packet = _packet(data_dir, engagement_id)

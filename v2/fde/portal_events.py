@@ -191,6 +191,38 @@ def select_lifecycle(data_dir: Path, engagement_id: Any, legacy_stage: Any) -> d
 
     if not isinstance(engagement_id, str) or not engagement_id.strip():
         return _fallback("legacy_fallback", "invalid_engagement_id")
+    from . import repository as fde_repo
+
+    ha_repo = fde_repo.active_ha_repository(Path(data_dir))
+    if ha_repo is not None:
+        try:
+            records = fde_events.load_events(Path(data_dir), engagement_id)
+        except fde_events.EventLogError as exc:
+            return _fallback("corrupt", str(getattr(exc, "code", "") or "event_log_error"))
+        except (OSError, ValueError, TypeError):
+            return _fallback("corrupt", "event_log_error")
+        if not records:
+            return _fallback("no_event_log")
+        shadow["event_log_present"] = True
+        try:
+            projection = fde_events.project_events(engagement_id.strip(), records)
+        except fde_events.EventLogError as exc:
+            return _fallback("corrupt", str(getattr(exc, "code", "") or "event_log_error"))
+        except (OSError, ValueError, TypeError):
+            return _fallback("corrupt", "event_log_error")
+        event_phase = _phase_key(projection)
+        if not event_phase:
+            return _fallback("corrupt", "invalid_projection")
+        event_lifecycle = lifecycle_for_phase(event_phase, source=SOURCE_EVENT_LOG)
+        shadow["event_log"] = event_lifecycle
+        shadow["event_phase"] = event_phase
+        shadow["phase_match"] = event_phase == legacy_phase
+        if shadow["phase_match"]:
+            shadow["status"] = "event_log_selected"
+            return {"selected": event_lifecycle, "source": SOURCE_EVENT_LOG, "shadow": shadow}
+        shadow["status"] = "mismatch"
+        return {"selected": legacy, "source": SOURCE_LEGACY_MAPPING, "shadow": shadow}
+
     try:
         log_path = fde_events.event_log_path(Path(data_dir), engagement_id)
     except (ValueError, TypeError):

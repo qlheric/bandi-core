@@ -38,6 +38,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from v2.fde import browser_auth as browser_auth_mod
 from v2.fde import http_app as fde_http_app
+from v2.fde import mcp_streamable_http as mcp_http_mod
+from v2.fde import repository as fde_repo_mod
 from v2.fde import security_primitives as security_primitives_mod
 from v2.fde import sso_oidc as sso_oidc_mod
 from v2.fde import store as fde_store_mod
@@ -219,15 +221,17 @@ def create_asgi_app(
 
     fastapi_app = FastAPI(
         title="Bandi FDE Core API",
-        version="2.4.0",
+        version="3.1.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None if portal_only else "/api/fde/openapi.json",
         lifespan=_lifespan,
     )
+    mcp_sessions = mcp_http_mod.McpSessionRegistry()
     fastapi_app.state.fde_app = app
     fastapi_app.state.runtime_state = runtime_state
     fastapi_app.state.portal_only = bool(portal_only)
+    fastapi_app.state.mcp_sessions = mcp_sessions
     fastapi_app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1024)
 
     @fastapi_app.post(
@@ -337,10 +341,97 @@ def create_asgi_app(
             tmp_path.unlink(missing_ok=True)
 
     if not portal_only:
+        @fastapi_app.post(
+            "/mcp",
+            tags=["mcp"],
+            summary="标准受控只读 MCP Streamable HTTP 端点（JSON-RPC 2.0，Origin + 鉴权 + 密级四重门禁）",
+        )
+        async def mcp_streamable_endpoint(request: Request) -> Response:
+            origin = str(request.headers.get("origin") or "").strip()
+            if not mcp_http_mod.is_origin_allowed(origin):
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": {"code": "forbidden_origin", "message": "Origin 不在 MCP 允许白名单内"}},
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+                )
+            has_cookie = bool(request.cookies.get(browser_auth_mod.FDE_SESSION_COOKIE))
+            actor = await anyio.to_thread.run_sync(
+                lambda: _resolve_asgi_fde_actor(app, request.headers, require_csrf=has_cookie)
+            )
+            if actor is None:
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": {"code": "unauthorized", "message": "MCP 请求缺少有效认证令牌或会话"}},
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+                )
+            body_bytes = await request.body()
+            if len(body_bytes) > 1024 * 1024:
+                return JSONResponse(
+                    status_code=413,
+                    content={"error": {"code": "payload_too_large", "message": "MCP 请求体超过 1 MiB 上限"}},
+                    headers={"Cache-Control": "no-store"},
+                )
+            try:
+                payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else None
+            except ValueError:
+                return JSONResponse(
+                    status_code=400,
+                    content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+                    headers={"Cache-Control": "no-store"},
+                )
+            session_id = str(request.headers.get(mcp_http_mod.MCP_SESSION_HEADER) or "").strip()
+            status_code, resp_body, extra_headers = await anyio.to_thread.run_sync(
+                lambda: mcp_http_mod.handle_mcp_jsonrpc(
+                    Path(app.data_dir),
+                    payload,
+                    actor=actor,
+                    session_registry=mcp_sessions,
+                    session_id=session_id,
+                )
+            )
+            hdrs = {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                **extra_headers,
+            }
+            if resp_body is None:
+                return Response(status_code=status_code, headers=hdrs)
+            return JSONResponse(status_code=status_code, content=resp_body, headers=hdrs)
+
+        @fastapi_app.delete(
+            "/mcp",
+            tags=["mcp"],
+            summary="销毁当前操作员的 MCP Streamable HTTP 会话",
+        )
+        async def mcp_streamable_delete(request: Request) -> Response:
+            origin = str(request.headers.get("origin") or "").strip()
+            if not mcp_http_mod.is_origin_allowed(origin):
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": {"code": "forbidden_origin", "message": "Origin 不在 MCP 允许白名单内"}},
+                )
+            has_cookie = bool(request.cookies.get(browser_auth_mod.FDE_SESSION_COOKIE))
+            actor = await anyio.to_thread.run_sync(
+                lambda: _resolve_asgi_fde_actor(app, request.headers, require_csrf=has_cookie)
+            )
+            if actor is None:
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": {"code": "unauthorized", "message": "缺少有效认证令牌或会话"}},
+                )
+            session_id = str(request.headers.get(mcp_http_mod.MCP_SESSION_HEADER) or "").strip()
+            revoked = mcp_sessions.revoke(session_id, actor)
+            if not revoked:
+                return JSONResponse(
+                    status_code=404,
+                    content={"error": {"code": "session_not_found", "message": "MCP 会话不存在或无权撤销"}},
+                )
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
         @fastapi_app.get(
             "/api/fde/engagements/{engagement_id}/ac-runs/jobs/{run_id}/stream",
             tags=["fde-worker"],
-            summary="实时 SSE 事件流（按字节偏移增量推送 AC Worker 步骤事件，终态或排空秒退）",
+            summary="实时 SSE 事件流（兼容 File-First 字节偏移与 Active-Active 跨 Pod seq 追流）",
         )
         async def stream_ac_worker_job(engagement_id: str, run_id: str, request: Request) -> Response:
             if app.require_read_auth:
@@ -362,7 +453,15 @@ def create_asgi_app(
             except (ValueError, worker_runtime_mod.WorkerRuntimeError) as exc:
                 return JSONResponse(status_code=400, content={"error": {"code": "invalid", "message": str(exc)}})
 
-            if not job_path.is_file():
+            ha_repo = fde_repo_mod.active_ha_repository(Path(app.data_dir))
+            if ha_repo is not None:
+                ha_job = await anyio.to_thread.run_sync(ha_repo.get_document, "worker_job", f"{eid}:{run_id}")
+                if ha_job is None:
+                    return JSONResponse(
+                        status_code=404,
+                        content={"error": {"code": "not_found", "message": f"未找到作业：{run_id}"}},
+                    )
+            elif not job_path.is_file():
                 return JSONResponse(
                     status_code=404,
                     content={"error": {"code": "not_found", "message": f"未找到作业：{run_id}"}},
@@ -378,12 +477,18 @@ def create_asgi_app(
 
             async def _event_generator() -> AsyncIterator[bytes]:
                 byte_offset = 0
+                cursor_seq = after_seq
                 ticks = 0
                 while True:
                     if runtime_state.draining or await request.is_disconnected():
                         break
                     chunk_lines: list[dict[str, Any]] = []
-                    if ev_path.is_file():
+                    if ha_repo is not None:
+                        ha_events, cursor_seq = await anyio.to_thread.run_sync(
+                            lambda: ha_repo.read_run_events_after(eid, run_id, after_seq=cursor_seq)
+                        )
+                        chunk_lines = list(ha_events)
+                    elif ev_path.is_file():
                         try:
                             with ev_path.open("rb") as fh:
                                 fh.seek(byte_offset)
@@ -399,9 +504,11 @@ def create_asgi_app(
                                     continue
                                 if isinstance(parsed_ev, dict):
                                     seq = int(parsed_ev.get("seq") or 0)
-                                    if seq > after_seq:
+                                    if seq > cursor_seq:
+                                        cursor_seq = seq
                                         chunk_lines.append(parsed_ev)
                         except OSError:
+                            # 轮询读取瞬时 IO 竞争：下个周期继续追流
                             pass
 
                     for ev in chunk_lines:
@@ -410,11 +517,16 @@ def create_asgi_app(
                         yield f"id: {seq_val}\nevent: step\ndata: {data_str}\n\n".encode("utf-8")
 
                     job_doc: dict[str, Any] | None = None
-                    try:
-                        if job_path.is_file():
-                            job_doc = json.loads(job_path.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        job_doc = None
+                    if ha_repo is not None:
+                        job_doc = await anyio.to_thread.run_sync(
+                            ha_repo.get_document, "worker_job", f"{eid}:{run_id}"
+                        )
+                    else:
+                        try:
+                            if job_path.is_file():
+                                job_doc = json.loads(job_path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            job_doc = None
                     status = str((job_doc or {}).get("status") or "")
                     if status in worker_runtime_mod.TERMINAL_JOB_STATES:
                         done_str = json.dumps(

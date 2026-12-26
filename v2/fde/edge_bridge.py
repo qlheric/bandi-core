@@ -13,6 +13,7 @@ import csv
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import zipfile
 import zlib
@@ -46,7 +47,7 @@ def _repo_root() -> Path:
 
 
 def locate_bandi_edge_binary(repo_root: Path | None = None) -> Path | None:
-    """定位 `bandi-edge` 原生单二进制（优先环境变量，其次仓库 release/debug 构建目录）。"""
+    """定位 `bandi-edge` 原生单二进制（优先环境变量，其次仓库 release/debug、容器 /app/bin 与 PATH）。"""
     env_val = str(os.environ.get(BANDI_EDGE_BIN_ENV, "") or "").strip()
     if env_val:
         candidate = Path(env_val)
@@ -59,6 +60,14 @@ def locate_bandi_edge_binary(repo_root: Path | None = None) -> Path | None:
         cand = root / "rust" / "bandi-edge" / "target" / profile / exe_name
         if cand.is_file():
             return cand
+    container_bin = Path("/app/bin") / exe_name
+    if container_bin.is_file():
+        return container_bin
+    in_path = shutil.which(exe_name)
+    if in_path:
+        p = Path(in_path)
+        if p.is_file():
+            return p
     return None
 
 

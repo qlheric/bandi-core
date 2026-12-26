@@ -180,6 +180,8 @@ def _check_container_baseline(root: Path) -> tuple[bool, list[str], dict[str, An
         df_text = dockerfile.read_text(encoding="utf-8")
         if not re.search(r"(?m)^\s*USER\s+(?!root\b)\S+", df_text):
             issues.append("deploy/Dockerfile 缺少非 root USER 指令")
+        if "rust-builder" not in df_text or "/app/bin/bandi-edge" not in df_text:
+            issues.append("deploy/Dockerfile 缺少零依赖 Rust bandi-edge 多阶段构建产物")
 
     if not compose.is_file():
         issues.append("缺少 deploy/docker-compose.yml")
@@ -194,6 +196,17 @@ def _check_container_baseline(root: Path) -> tuple[bool, list[str], dict[str, An
         ):
             if token not in cp_text:
                 issues.append(f"deploy/docker-compose.yml 缺少安全基线项：{token}")
+
+    compose_ha = root / "deploy" / "docker-compose.ha.yml"
+    if compose_ha.is_file():
+        ha_text = compose_ha.read_text(encoding="utf-8")
+        for token in (
+            "BANDI_STORAGE_BACKEND",
+            "no-new-privileges:true",
+            "healthcheck:",
+        ):
+            if token not in ha_text:
+                issues.append(f"deploy/docker-compose.ha.yml 缺少安全/高可用基线项：{token}")
     return len(issues) == 0, issues, {}
 
 

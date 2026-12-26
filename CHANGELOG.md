@@ -3,6 +3,22 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v3.1.0] - 2026-12-27
+
+### True Active-Active PG Wiring, Zero-Dependency BlobStore, Containerized Rust Edge, Standard MCP Streamable HTTP & OTel GenAI
+- **Full 6-domain Active-Active storage wiring & cross-pod SSE (`v2/fde/pg_repository.py`, `v2/fde/repository.py`, `v2/fde/store.py`, `v2/fde/api.py`, `v2/fde/events.py`, `v2/fde/portal_events.py`, `v2/fde/browser_auth.py`, `v2/fde/governance_tier.py`, `v2/fde/worker_runtime.py`, `v2/fde/asgi_app.py`, `v2/portal/store.py`)**:
+  - Wired all 6 hot-state domains into `active_ha_repository(data_dir)` so multi-replica `BANDI_STORAGE_BACKEND=postgres` runs with zero split-brain and bypasses per-pod local `index_cache.sqlite` on `list_engagements`.
+  - Added `bandi_run_events` DDL table and atomic `append_validated_event` / `append_run_event` / `read_run_events_after` methods so Pod A worker steps stream live over Pod B ASGI SSE (`GET .../ac-runs/jobs/{run_id}/stream`).
+  - Fixed tuple/dataclass deserialization parity in `PostgresStateRepository.load_ard`/`load_evidence`/`load_packet` and verified File vs HA parity + live Docker PostgreSQL 16 DDL/SKIP LOCKED execution.
+- **Zero-dependency large-file `BlobStore` (`v2/fde/blob_store.py`)**:
+  - Added `LocalBlobStore` (jailed atomic writes) and pure-stdlib AWS Signature Version 4 `S3CompatBlobStore` (zero `boto3`, fail-closed against unauthorized public endpoints and plaintext public HTTP, zero credential echo in status).
+- **Containerized Rust `bandi-edge`, one-command HA Compose & Node 24 CI actions (`deploy/Dockerfile`, `deploy/docker-compose.yml`, `deploy/docker-compose.ha.yml`, `deploy/prometheus.yml`, `scripts/check_supply_chain.py`, `.github/workflows/ci.yml`)**:
+  - Added offline 0-crate `rust:1.85-slim AS rust-builder` stage to `deploy/Dockerfile`, bundling `/app/bin/bandi-edge` and setting `BANDI_EDGE_BIN=/app/bin/bandi-edge` with automatic discovery in `v2/fde/edge_bridge.py`.
+  - Added `deploy/docker-compose.ha.yml` overlay (PostgreSQL 16 + 2-replica Console + Portal + optional `docling` & `observability` profiles) and upgraded CI workflow actions to Node 24 majors (`checkout@v5`, `setup-node@v5`, `setup-uv@v6`).
+- **Standard read-only MCP Streamable HTTP (`POST /mcp`, `DELETE /mcp`) & OpenTelemetry GenAI `/metrics` (`v2/fde/mcp_streamable_http.py`, `v2/fde/otel_genai_metrics.py`, `v2/fde/observability_lite.py`)**:
+  - Exposed JSON-RPC 2.0 MCP Streamable HTTP (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) protected by 4 hard gates (`portal_only` 404 isolation, `Origin` DNS-rebinding allowlist, operator auth + scope + `Mcp-Session-Id` actor binding, and strict read-only policy clamping).
+  - Appended low-cardinality OpenTelemetry GenAI (`otel-genai/1.28`, `capture_content=NO_CONTENT`) Prometheus metrics (`gen_ai_client_*`, `bandi_mcp_tool_*`, `bandi_wasm_sandbox_*`, `bandi_storage_operations_total`) to `/metrics`.
+
 ## [v3.0.0] - 2026-12-26
 
 ### PostgreSQL Active-Active HA Repository, Zero-Crate Rust WASM Sandbox & Legacy Retirement Audit

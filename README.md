@@ -1,8 +1,8 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v3.0.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角企业级交付 OS：已完成「磐石 × 利刃」三阶段生产跃迁——具备**现代 Python ASGI 安全高可用底座**（`FastAPI/Starlette + Uvicorn`、OIDC PKCE + `ES256`、`HttpOnly` 会话 Cookie、流式上传与真 SSE）、**可选 PostgreSQL Active-Active 多副本仓储与 `SKIP LOCKED` 分布式作业队列**（`v2/fde/pg_repository.py` + `deploy/k8s/overlays/ha-postgres/`，小公司继续零数据库秒跑、大企业一键切多活且事件哈希链 `FOR UPDATE` 严序零分叉）、**零外部 crate 原生 Rust `bandi-edge` v2.0.0 单二进制（`475 KB` · `#![forbid(unsafe_code)]`）**（内置离线 ALCOA+ 验真、流式 CJK-PII/CSV 预检与**零导入燃料计量 WebAssembly 1.0 MVP 微工具真沙箱**）、**策略收口只读 MCP 工具宿主与可选 MIT Docling 办公文档桥接**、**双规模自适应治理档位（四铁箍不可豁免）**以及 `fde-ui` 懒加载 3 步开干向导与隔离只读工具抽屉（主包 `< 110 kB` gzip），且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v3.1.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角企业级交付 OS：已完成「真·生产闭环」跃迁——将 6 大核心热状态（项目/ARD/证据/交接包、严序哈希事件链、浏览器会话、Portal 邀请/会话/日志、跨 Pod Worker SSE 追流与双规模治理档位）全量接入 **PostgreSQL Active-Active 无脑裂多活仓储**与极薄 **BlobStore（Local / 零依赖 AWS SigV4 S3/MinIO）**，容器多阶段镜像内置零外部 crate 原生 Rust `bandi-edge` v2.0.0（`475 KB`、`#![forbid(unsafe_code)]`，开箱即用 WASM 沙箱与高速 PII/ZIP 验真）并附一键全栈 `docker-compose.ha.yml`，对外提供四重安全闸门保护的 **标准只读 MCP Streamable HTTP (`POST /mcp`)** 与 **OpenTelemetry GenAI (`gen_ai.*` · `NO_CONTENT`) 低基数 `/metrics`**，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v3.0.0`）**。
+> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v3.1.0`）**。
 > 完整版本演进见 [`CHANGELOG.md`](CHANGELOG.md)；品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 > 快速体验：离线双击打开 [`docs/showcase/index.html`](docs/showcase/index.html)（交互展示页与策略仿真台）或 [`docs/showcase/architecture.html`](docs/showcase/architecture.html)（全屏架构图谱），或按 [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) 运行 5 分钟零外部客户数据现场 Demo。
 
@@ -20,10 +20,15 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v3.0.0`）
+## 2. 当前版本与里程碑进度（`v3.1.0`）
 
-- **当前开发/预发布版本**：**`v3.0.0`**（2026-12-26，承接 `v2.5.0` `405f6da`；补齐方案 A「磐石 × 利刃」第三阶段全部生产级能力：零外部 crate 原生 Rust 燃料计量 WASM 沙箱 `bandi-edge v2.0.0`、可选 PostgreSQL Active-Active `StateRepository` + `SKIP LOCKED` 分布式作业队列 + K8s HA Overlay 与只读遗留退役清点清单，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
-- **最新里程碑跃迁（`v3.0.0` + `v2.5.0` + `v2.4.0` + `v2.3.0`）**：
+- **当前开发/预发布版本**：**`v3.1.0`**（2026-12-27，承接 `v3.0.0` + CI 通杀修复 `2475b44`；落地 Plan A《真·生产闭环 × 非技术双擎》第一阶段：6 大核心热状态全量切入 PostgreSQL Active-Active 消灭多副本脑裂、极薄 `BlobStore`、`Dockerfile` 离线 Rust 多阶段内置 `bandi-edge` + 一键 `docker-compose.ha.yml`、标准只读 MCP Streamable HTTP (`POST /mcp`) 与 OpenTelemetry GenAI 低基数 `/metrics`，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
+- **最新里程碑跃迁（`v3.1.0` + `v3.0.0` + `v2.5.0` + `v2.4.0`）**：
+  - **`v3.1.0`（Plan A Stage 1：真·生产闭环 · 容器内置 Rust · 标准只读 MCP Streamable HTTP · OTel GenAI）**：
+    - **6 大核心热状态收敛接入 Active-Active 仓储 + 跨 Pod SSE 追流（`v2/fde/store.py` / `api.py` / `events.py` / `portal_events.py` / `browser_auth.py` / `governance_tier.py` / `worker_runtime.py` / `asgi_app.py` / `v2/portal/store.py`）**：启用 `BANDI_STORAGE_BACKEND=postgres` 时核心读写全部走 `PostgresStateRepository` 并旁路每 Pod 本地 SQLite 缓存，新增第 5 张表 `bandi_run_events` 支持 Pod A 跑工单、Pod B 实时推送 SSE，双后端契约同测与真 Docker PG16 实跑证明多副本 0 脑裂；
+    - **极薄大文件 `BlobStore`（`v2/fde/blob_store.py`）**：默认本地/Shared RWX PVC，可选纯标准库 AWS SigV4 S3/MinIO 兼容对象存储（零 `boto3` 依赖，默认拦截未授权公网与明文 HTTP），避免 25 MiB 上传件或交接 ZIP 灌爆 PostgreSQL WAL；
+    - **容器内置 Rust `bandi-edge` 与一键全栈 HA Compose（`deploy/Dockerfile` / `deploy/docker-compose.ha.yml` / `deploy/prometheus.yml`）**：`Dockerfile` 新增 0-crate 离线 `rust-builder` 阶段将 `bandi-edge` 预置到 `/app/bin/bandi-edge`；新增 HA 叠层编排一键拉起 PG16 + 双副本 Console + Portal + 可选 `--profile docling` / `--profile observability`；同步升级 GitHub Actions 至 Node 24 主版本；
+    - **标准只读 MCP Streamable HTTP (`POST /mcp`) 与 OpenTelemetry GenAI `/metrics`（`v2/fde/mcp_streamable_http.py` / `v2/fde/otel_genai_metrics.py`）**：四重安全闸门（`portal_only` 404 / Origin 防 DNS Rebinding / 操作员与项目 Scope 鉴权 + `Mcp-Session-Id` 绑定 / 纯只读与密级钳制）开放 6 大只读受控工具；`/metrics` 按 `otel-genai/1.28`（`NO_CONTENT` 隐私默认）暴露 `gen_ai.*`、`bandi_mcp_*`、`bandi_wasm_*`、`bandi_storage_*` 低基数指标。
   - **`v3.0.0`（「磐石 × 利刃」收官：PostgreSQL Active-Active 真多活 · Rust 零导入 WASM 真沙箱 · 遗留退役只读盘点）**：
     - **零外部 crate 原生 Rust 燃料计量 WASM 沙箱（`rust/bandi-edge` v2.0.0 + `v2/fde/wasm_sandbox.py`）**：在 `bandi-edge`（`475 KB`、`#![forbid(unsafe_code)]`、零第三方 crate、支持气隙 `--offline` 构建）内原生实现 WebAssembly 1.0 MVP 二进制解码器与指令燃料计量解释器（`wasm-inspect` / `wasm-exec`），硬拒绝任何宿主导入（`forbidden_import`）、零文件系统/零网络、有界线性内存（`<= 4 MiB` 逐访问越界检查）与指令燃料熔断（防死循环 `fuel_exhausted`），并接入 `mcp_readonly_host`（第 5 工具 `wasm_sandbox_exec`）与 `fde-ui` 只读工具抽屉；二进制缺失时严格 fail-closed 绝不降级宿主机 `exec()`；
     - **可选 PostgreSQL Active-Active 多副本仓储与 `SKIP LOCKED` 分布式队列（`v2/fde/pg_repository.py` + `v2/fde/repository.py` + `deploy/k8s/overlays/ha-postgres/`）**：通过 `BANDI_STORAGE_BACKEND=postgres` + `BANDI_POSTGRES_DSN` 一键开启真多活（默认仍为零数据库 `FileStateRepository`），提供带乐观锁的 `bandi_kv_documents`、`SELECT ... FOR UPDATE` 严序零分叉 `bandi_event_chain`、`FOR UPDATE SKIP LOCKED` 无双领/跨 Pod 取消/租约回收 `bandi_distributed_jobs` 与无损迁出 File-First 离线 ALCOA+ 验真能力；新增 `GET /api/fde/system/ha-status` 与 K8s Active-Active 2 副本 RollingUpdate Overlay；
