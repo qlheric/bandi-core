@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 from scripts import fde as fde_cli
-from v2.console import server as console_server
+from v2.fde import http_app as console_server
 from v2.fde import events as fde_events
 from v2.fde import handover_bundle
 from v2.fde import handover_report
@@ -120,12 +120,12 @@ def _fake_clamd_tcp_server():
 
 @contextmanager
 def _running_server(data_dir: Path, *, portal_only: bool = False, require_read_auth: bool = True):
-    app = console_server.ConsoleApp(
+    app = console_server.FdeApp(
         data_dir=data_dir,
         token_path=data_dir / "console" / "token",
         require_read_auth=require_read_auth,
     )
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0, portal_only=portal_only)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0, portal_only=portal_only)
     host, port = httpd.server_address[:2]
     th = threading.Thread(target=httpd.serve_forever, daemon=True)
     th.start()

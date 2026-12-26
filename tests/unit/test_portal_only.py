@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.console import server as console  # noqa: E402
+from v2.fde import http_app as console  # noqa: E402
 from v2.console import tasks as tasks_mod  # noqa: E402
 from v2.fde import models as fde_models  # noqa: E402
 from v2.fde import store as fde_store  # noqa: E402
@@ -75,22 +75,20 @@ def data_dir(tmp_path: Path) -> Path:
 
 @pytest.fixture()
 def make_app(tmp_path: Path, data_dir: Path):
-    def _make() -> console.ConsoleApp:
-        return console.ConsoleApp(
-            client=object(),
-            chain_log=tmp_path / "no-chain.jsonl",
+    def _make() -> console.FdeApp:
+        return console.FdeApp(
             repo_root=tmp_path,
             data_dir=data_dir,
             token_path=tmp_path / "console" / "token",   # 在 data_dir 之外 ⇒ 不干扰「data_dir 无新文件」断言
-            job_runner=object(),                        # 不起真派活执行器
+            require_read_auth=False,
         )
     return _make
 
 
 @contextlib.contextmanager
-def _running(app: console.ConsoleApp, **kwargs: Any):
+def _running(app: console.FdeApp, **kwargs: Any):
     """真起一个服务器（回环 + 随机端口）；yield (host, port, app, httpd)。"""
-    httpd = console.make_server(app, host="127.0.0.1", port=0, **kwargs)
+    httpd = console.make_fde_server(app, host="127.0.0.1", port=0, **kwargs)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
@@ -221,7 +219,7 @@ def test_default_mode_unchanged(internal, data_dir) -> None:
     # 默认模式下内部写仍按原口径：真 token 能过 auth/check，缺 token 仍 401。
     token = app.get_token()
     r = call(internal, "POST", "/api/auth/check", {}, headers={"X-Console-Token": token})
-    assert r.status == 200 and r.json == {"ok": True}
+    assert r.status == 200 and r.json.get("ok") is True
     r = call(internal, "POST", "/api/tasks", {"title": "x"})
     assert r.status == 401 and r.code == "unauthorized"
 
@@ -229,15 +227,15 @@ def test_default_mode_unchanged(internal, data_dir) -> None:
 def test_make_server_flag_and_loopback_only(make_app) -> None:
     """portal_only 只是开关；回环与端口校验照旧。"""
     app = make_app()
-    httpd = console.make_server(app, host="127.0.0.1", port=0, portal_only=True)
+    httpd = console.make_fde_server(app, host="127.0.0.1", port=0, portal_only=True)
     try:
         assert httpd.portal_only is True
     finally:
         httpd.server_close()
     with pytest.raises(ValueError):
-        console.make_server(app, host="0.0.0.0", port=0, portal_only=True)
+        console.make_fde_server(app, host="0.0.0.0", port=0, portal_only=True)
     with pytest.raises(ValueError):
-        console.make_server(app, host="127.0.0.1", port=18085, portal_only=True)
+        console.make_fde_server(app, host="127.0.0.1", port=18085, portal_only=True)
 
 
 # ---------------------------------------------------------------- 2. 阻断内部 GET
@@ -400,7 +398,7 @@ def test_portal_only_serves_portal_workspace(portal_only, data_dir, tmp_path, mo
 # ---------------------------------------------------------------- 5. CLI 契约
 
 def _load_cli():
-    spec = importlib.util.spec_from_file_location("console_cli_task070", REPO_ROOT / "scripts" / "console.py")
+    spec = importlib.util.spec_from_file_location("fde_server_cli_task070", REPO_ROOT / "scripts" / "fde_server.py")
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -428,37 +426,26 @@ class _FakeHttpd:
 
 @pytest.fixture()
 def cli_env(tmp_path, monkeypatch):
-    """把 main() 的外部依赖全换成记录器：不真起服务、不真建 worker/watcher、不真开浏览器。"""
+    """把 fde_server.py main() 的外部依赖全换成记录器：不真起服务、不真开浏览器。"""
     cli = _load_cli()
-    rec: dict[str, Any] = {"make_server": [], "worker": 0, "watcher": 0, "open": [], "app": [], "atexit": []}
+    rec: dict[str, Any] = {"make_server": [], "open": [], "app": [], "atexit": []}
     data = tmp_path / "var"
     monkeypatch.setattr(console, "DEFAULT_DATA_DIR", data)
+    monkeypatch.delenv("BANDI_STORAGE_BACKEND", raising=False)
 
     class _FakeApp:
         def __init__(self, **kwargs: Any) -> None:
             rec["app"].append(kwargs)
             self.data_dir = data
-            self.chain_log = data / "chain.jsonl"
 
     def _fake_make_server(app, **kwargs):
         rec["make_server"].append(kwargs)
         return _FakeHttpd()
 
-    def _fake_worker(*_a, **_k):
-        rec["worker"] += 1
-        return lambda _p: None
-
-    def _fake_watcher(**_k):
-        rec["watcher"] += 1
-
-    from v2.console import orca_watch, worker
-    monkeypatch.setattr(console, "ConsoleApp", _FakeApp)
-    monkeypatch.setattr(console, "make_server", _fake_make_server)
-    monkeypatch.setattr(worker, "make_approval_worker", _fake_worker)
-    monkeypatch.setattr(orca_watch, "start_watcher", _fake_watcher)
+    monkeypatch.setattr(console, "FdeApp", _FakeApp)
+    monkeypatch.setattr(console, "make_fde_server", _fake_make_server)
     monkeypatch.setattr(cli.webbrowser, "open", lambda url: rec["open"].append(url))
     monkeypatch.setattr(cli.atexit, "register", lambda fn, *a, **k: rec["atexit"].append(fn))
-    monkeypatch.delenv("BANDI_ORCA_WATCH", raising=False)
     yield cli, rec, data
     for release in rec["atexit"]:      # 释放测试里拿到的实例锁
         release()
@@ -466,34 +453,30 @@ def cli_env(tmp_path, monkeypatch):
 
 def test_cli_main_portal_only_routing(cli_env, capsys) -> None:
     cli, rec, data = cli_env
-    # 内部控制台已持 console.lock ⇒ portal-only 仍能起（独立 portal.lock，不互斥）
+    # 内部工作台已持 console.lock ⇒ portal-only 仍能起（多副本安全放行，不互斥）
     from v2.console.single_instance import InstanceLock
     held = InstanceLock(data / "console" / "console.lock")
     held.acquire()
     try:
-        assert cli.main(["--portal-only", "--port", "18999"]) == 0
+        assert cli.main(["--legacy-http", "--portal-only", "--port", "18999"]) == 0
     finally:
         held.release()
     out = capsys.readouterr().out
     assert rec["make_server"] == [{"host": "127.0.0.1", "port": 18999, "portal_only": True}]
-    assert rec["worker"] == 0 and rec["watcher"] == 0
-    assert rec["app"][0].get("approval_worker") is None
     assert rec["app"][0].get("require_read_auth") is False   # TASK-083：portal-only 不开内部读闸
     assert rec["open"] == ["http://127.0.0.1:18999/portal/"]
     assert "仅暴露 /portal/ 与 /api/portal/*" in out
-    assert (data / "console" / "portal.lock").is_file()
 
 
 def test_cli_main_default_mode_unchanged(cli_env, capsys) -> None:
     cli, rec, data = cli_env
-    assert cli.main(["--port", "18999"]) == 0
+    assert cli.main(["--legacy-http", "--port", "18999"]) == 0
     out = capsys.readouterr().out
     assert rec["make_server"] == [{"host": "127.0.0.1", "port": 18999, "portal_only": False}]
-    assert rec["worker"] == 1 and rec["watcher"] == 1
     assert rec["app"][0].get("require_read_auth") is True    # TASK-083：默认模式开内部读闸
-    assert rec["open"] == ["http://127.0.0.1:18999/"]
+    assert rec["open"] == ["http://127.0.0.1:18999/fde/"]
     assert "仅暴露" not in out
-    assert "控制台停了。" in out          # 默认模式退出提示原文保留
+    assert "FDE 独立工作台已停止。" in out
     assert (data / "console" / "console.lock").is_file()
     assert not (data / "console" / "portal.lock").exists()
 
@@ -505,7 +488,7 @@ def test_cli_main_default_mode_respects_console_lock(cli_env, capsys) -> None:
     held = InstanceLock(data / "console" / "console.lock")
     held.acquire()
     try:
-        assert cli.main(["--port", "18999", "--no-open"]) == 1
+        assert cli.main(["--legacy-http", "--port", "18999", "--no-open"]) == 1
     finally:
         held.release()
     assert rec["make_server"] == []

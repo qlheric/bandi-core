@@ -22,7 +22,8 @@ from pathlib import Path
 import threading
 import time
 import urllib.parse
-from typing import Any, Mapping
+import uuid
+from typing import Any, Callable, Mapping
 
 from v2.console import auth as auth_mod
 from v2.console import fde_routes as fde_routes_mod
@@ -70,9 +71,14 @@ class FdeApp:
     write_log: Any = None
     portal_upload_scanner: Any = None
     fde_ui_dist: Path = field(default_factory=lambda: FDE_UI_DIST)
+    repo_root: Path = field(default_factory=lambda: REPO_ROOT)
+    job_worker_factory: Callable[[str], Callable[[str], Any]] | None = None
+    workspace_fn: Callable[[Mapping[str, Any]], Any] | None = None
+    max_dispatch_jobs: int = 64
 
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir)
+        self.repo_root = Path(self.repo_root)
         if self.token_path is None:
             self.token_path = self.data_dir / CONSOLE_DIR / "token"
         else:
@@ -84,6 +90,162 @@ class FdeApp:
         self.metrics_registry = observability_mod.RequestMetricsRegistry()
         self._worker_runtime: worker_runtime_mod.WorkerRuntime | None = None
         self._worker_runtime_lock = threading.Lock()
+        self._dispatch_lock = threading.Lock()
+        self._dispatch_jobs: dict[str, dict[str, Any]] = {}
+
+    def _worker_profiles(self) -> tuple[str, ...]:
+        """返回允许执行的 active 本地隔离 worker profile 列表（candidate/degraded/retired 严禁暴露）。"""
+        from v2.fde import agent_routing as fde_ar_mod
+        from v2.fde import dispatch_bridge as fde_dispatch_mod
+
+        listing = fde_ar_mod.list_agent_cards(Path(self.data_dir))
+        if listing.get("status") != "valid":
+            return ()
+        profiles: list[str] = []
+        for card in listing.get("agents") or []:
+            if card.get("status") != "active" or card.get("deployment") != "local":
+                continue
+            ref = str(card.get("executor_ref") or "").strip()
+            if fde_dispatch_mod.is_local_executor(ref):
+                prof = ref.split(":", 1)[1].strip()
+                if prof and prof not in profiles:
+                    profiles.append(prof)
+        return tuple(sorted(profiles))
+
+    def _execution_data_level_blocker(self, job: Mapping[str, Any]) -> str:
+        """执行前复核权威数据密级与 active 本地隔离员工卡（fail-closed：空串=放行）。"""
+        from v2.console import policy as policy_mod
+        from v2.console import tasks as tasks_mod
+        from v2.fde import agent_routing as fde_ar_mod
+        from v2.fde import dispatch_bridge as fde_dispatch_mod
+        from v2.fde import store as fde_store_mod
+
+        job_eid = str(job.get("engagement_id") or "").strip()
+        task_id = str(job.get("task_id") or "").strip()
+        task: Mapping[str, Any] | None = None
+        if task_id:
+            try:
+                task = tasks_mod.get_task(Path(self.data_dir), task_id)
+            except Exception as exc:  # noqa: BLE001 - fail-closed
+                return f"执行前读取绑定任务失败（{type(exc).__name__}）：无法复核密级，按 L3 拒绝"
+        task_eid = str((task or {}).get("engagement_id") or "").strip()
+        if job_eid and task_eid and job_eid != task_eid:
+            return "job 与绑定任务的 engagement_id 不一致：无法确认权威密级，按 L3 拒绝"
+        engagement_id = job_eid or task_eid
+        if not engagement_id:
+            return policy_mod.cloud_dispatch_blocker(job)
+        try:
+            engagement = fde_store_mod.load_engagement(Path(self.data_dir), engagement_id)
+        except Exception:  # noqa: BLE001 - fail-closed
+            return "执行前复核：Engagement 不存在或无法读取，按 L3 处理，禁止派云模型"
+        effective = policy_mod.effective_data_level(engagement.data_level, job.get("data_level"))
+        effective = policy_mod.effective_data_level(effective, (task or {}).get("data_level"))
+        if str(job.get("fde_role") or "").strip() and engagement.stage == "draft":
+            return "执行前复核：Engagement 处于 draft 态，D-003 禁止执行交付任务"
+        job_exec = str(job.get("executor") or "").strip()
+        if fde_dispatch_mod.is_local_executor(job_exec) and str(job.get("selected_deployment") or "") == "local":
+            listing = fde_ar_mod.list_agent_cards(Path(self.data_dir))
+            if listing.get("status") != "valid":
+                return "执行前复核：员工卡注册表已损坏，fail-closed 拒绝本地执行"
+            level_rank = {"L1": 1, "L2": 2, "L3": 3}
+            req_rank = level_rank.get(effective, 3)
+            selected_aid = str(job.get("selected_agent_id") or "").strip()
+            for card in listing.get("agents") or []:
+                if card.get("status") != "active" or card.get("deployment") != "local":
+                    continue
+                if str(card.get("executor_ref") or "").strip() != job_exec:
+                    continue
+                if selected_aid and str(card.get("agent_id") or "").strip() != selected_aid:
+                    continue
+                if level_rank.get(str(card.get("max_data_level") or "L1"), 1) < req_rank:
+                    continue
+                return ""
+            return "执行前复核：本地隔离执行器未匹配到满足密级的 active 员工卡，拒绝执行"
+        return policy_mod.cloud_dispatch_blocker(
+            {"engagement_id": engagement_id, "data_level": effective}
+        )
+
+    def _make_dispatch_worker(self, executor: str, workspace: str | None = None) -> Callable[[str], Any]:
+        """构造 FDE 派单执行器函数（本地 worker:local-* 直走私有化 OpenAI-compatible 桥）。"""
+        profile = executor.split(":", 1)[1].strip() if ":" in executor else executor.strip()
+        if self.job_worker_factory is not None:
+            return self.job_worker_factory(profile)
+        if profile.lower().startswith("local-"):
+            from v2.fde import local_executor as fde_local_exec_mod
+
+            return fde_local_exec_mod.make_local_worker(f"worker:{profile}", cwd=workspace)
+        raise RuntimeError(f"独立 FDE 运行时未配置非本地执行器工厂：{executor}")
+
+    def submit_fde_dispatch_job(self, job_spec: Mapping[str, Any]) -> dict[str, Any]:
+        """将通过 FDE 密级与岗位校验的派单作业入队并在后台守护线程中执行。"""
+        job_id = f"job-{uuid.uuid4().hex[:12]}"
+        record: dict[str, Any] = {
+            **dict(job_spec),
+            "job_id": job_id,
+            "status": "queued",
+            "created_at": time.time(),
+            "finished_at": None,
+            "output": "",
+            "error": "",
+        }
+        with self._dispatch_lock:
+            if len(self._dispatch_jobs) >= max(1, int(self.max_dispatch_jobs)):
+                # 清理最早终态条目，防止内存无界增长
+                finished_keys = [
+                    jid for jid, item in self._dispatch_jobs.items()
+                    if item.get("status") in ("ok", "failed", "timeout")
+                ]
+                for old_jid in finished_keys[: max(1, len(finished_keys) // 2)]:
+                    self._dispatch_jobs.pop(old_jid, None)
+            self._dispatch_jobs[job_id] = record
+
+        def _run_job() -> None:
+            with self._dispatch_lock:
+                self._dispatch_jobs[job_id]["status"] = "running"
+            blocker = self._execution_data_level_blocker(record)
+            if blocker:
+                with self._dispatch_lock:
+                    self._dispatch_jobs[job_id]["status"] = "failed"
+                    self._dispatch_jobs[job_id]["error"] = blocker
+                    self._dispatch_jobs[job_id]["finished_at"] = time.time()
+                return
+            try:
+                ws_path: str | None = None
+                if callable(self.workspace_fn):
+                    ws_info = self.workspace_fn(record)
+                    if isinstance(ws_info, Mapping):
+                        ws_path = str(ws_info.get("path") or "") or None
+                    elif isinstance(ws_info, (str, Path)):
+                        ws_path = str(ws_info) or None
+                worker_fn = self._make_dispatch_worker(str(record.get("executor") or ""), workspace=ws_path)
+                res = worker_fn(str(record.get("prompt") or ""))
+                if isinstance(res, Mapping):
+                    reason_kind = str(res.get("reason_kind") or "")
+                    ok = reason_kind in ("ok", "completed") or (reason_kind == "" and bool(res.get("ok", True)))
+                    text = str(res.get("text") or res.get("output") or "")
+                    err = "" if ok else str(res.get("error") or reason_kind or "worker_failed")
+                else:
+                    ok = True
+                    text = str(res or "")
+                    err = ""
+                with self._dispatch_lock:
+                    self._dispatch_jobs[job_id]["status"] = "ok" if ok else "failed"
+                    self._dispatch_jobs[job_id]["output"] = text
+                    self._dispatch_jobs[job_id]["error"] = err
+                    self._dispatch_jobs[job_id]["finished_at"] = time.time()
+            except Exception as exc:  # noqa: BLE001
+                with self._dispatch_lock:
+                    self._dispatch_jobs[job_id]["status"] = "failed"
+                    self._dispatch_jobs[job_id]["error"] = f"{type(exc).__name__}: {exc}"
+                    self._dispatch_jobs[job_id]["finished_at"] = time.time()
+
+        threading.Thread(target=_run_job, name=f"fde-dispatch-{job_id}", daemon=True).start()
+        return dict(record)
+
+    def get_fde_dispatch_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._dispatch_lock:
+            found = self._dispatch_jobs.get(str(job_id or ""))
+            return dict(found) if found is not None else None
 
     def get_worker_runtime(self) -> worker_runtime_mod.WorkerRuntime:
         """懒加载与 HTTP 池完全隔离的有界异步 Worker 运行时，并自动执行一次孤儿作业恢复。"""
@@ -758,6 +920,13 @@ class FdeHandler(BaseHTTPRequestHandler):
                     self, parts[1:], urllib.parse.parse_qs(parsed.query)
                 ):
                     return
+                if len(parts) == 3 and parts[1] == "jobs":
+                    job = self.app.get_fde_dispatch_job(urllib.parse.unquote(parts[2]))
+                    if job is None:
+                        self._send_coded_error(404, "not_found", f"作业不存在：{parts[2]}")
+                    else:
+                        self._send_json(200, {"job": job})
+                    return
                 self._send_coded_error(404, "not_found", f"没有这个 API 路由：{parsed.path}")
                 return
         except Exception as exc:  # noqa: BLE001 - 兜底返回安全 JSON，脱敏记错误 ID，不泄露堆栈
@@ -792,6 +961,139 @@ class FdeHandler(BaseHTTPRequestHandler):
         else:
             self._handle_write_inner(method)
 
+    def _serve_fde_dispatch(self, body: Mapping[str, Any]) -> None:
+        """`POST /api/dispatch` —— 纯净 FDE 路由真派单入口（D-001/D-003/D-022 密级与岗位硬门）。"""
+        from v2.console import policy as policy_mod
+        from v2.console import tasks as tasks_mod
+        from v2.fde import dispatch_bridge as fde_dispatch_mod
+        from v2.fde import store as fde_store_mod
+
+        payload = dict(body or {})
+        prompt = str(payload.get("prompt") or "")
+        executor = str(payload.get("executor") or "").strip()
+        actor = getattr(self, "_console_actor", None)
+
+        bound_task_id = str(payload.get("task_id") or "").strip()
+        bound_task: dict[str, Any] | None = None
+        if bound_task_id:
+            bound_task = tasks_mod.get_task(Path(self.app.data_dir), bound_task_id)
+            if bound_task is None:
+                self._send_coded_error(404, "task_not_found", f"绑定任务不存在：{bound_task_id}")
+                return
+            if str(bound_task.get("status") or "") in ("done", "blocked", "dead_letter", "rejected"):
+                self._send_coded_error(400, "task_terminal", f"任务已终态：{bound_task.get('status')}")
+                return
+
+        bound_eid = str((bound_task or {}).get("engagement_id") or "").strip()
+        body_eid = str(payload.get("engagement_id") or "").strip()
+        if bound_eid and body_eid and body_eid != bound_eid:
+            self._send_coded_error(403, "engagement_mismatch", "请求体 engagement_id 与绑定任务不一致")
+            return
+        engagement_id = bound_eid or body_eid
+        if engagement_id and actor is not None and not actor.allows_engagement(engagement_id):
+            self._send_coded_error(403, "engagement_scope_forbidden", f"当前操作员无权向 Engagement {engagement_id} 派单")
+            return
+
+        raw_fde_role = str(payload.get("fde_role") or "").strip()
+        if raw_fde_role and not engagement_id:
+            self._send_coded_error(400, "invalid", "指定 fde_role 派单时必须绑定 engagement_id")
+            return
+
+        fde_dispatch_plan: dict[str, Any] | None = None
+        effective_data_level = str(payload.get("data_level") or (bound_task or {}).get("data_level") or "").strip()
+        if raw_fde_role and engagement_id:
+            inferred_builder_family = str(
+                payload.get("builder_model_family")
+                or (bound_task or {}).get("selected_model_family")
+                or (bound_task or {}).get("builder_model_family")
+                or ""
+            ).strip()
+            try:
+                fde_dispatch_plan = fde_dispatch_mod.resolve_fde_dispatch(
+                    Path(self.app.data_dir),
+                    engagement_id=engagement_id,
+                    fde_role=raw_fde_role,
+                    task_type=str((bound_task or {}).get("task_type") or payload.get("task_type") or ""),
+                    requested_write=bool(payload.get("requested_write", False)),
+                    task_data_level=effective_data_level,
+                    builder_model_family=inferred_builder_family,
+                    exclude_families=payload.get("exclude_families") if isinstance(payload.get("exclude_families"), list) else None,
+                    pinned_agent_id=str(payload.get("pinned_agent_id") or ""),
+                    prefer_low_cost=bool(payload.get("prefer_low_cost", False)),
+                )
+            except fde_dispatch_mod.DispatchBridgeError as exc:
+                status_map = {
+                    "not_found": 404,
+                    "invalid": 400,
+                    "invalid_role": 400,
+                    "builder_family_required": 400,
+                    "corrupt": 409,
+                    "draft_engagement_dispatch_forbidden": 403,
+                    "role_readonly_violation": 403,
+                    "data_level_blocked": 403,
+                    "same_family_review_forbidden": 409,
+                    "pinned_agent_ineligible": 409,
+                    "no_eligible_agent": 409,
+                }
+                self._send_coded_error(status_map.get(exc.code, 400), exc.code, str(exc))
+                return
+            planned_executor = str(fde_dispatch_plan["executor"])
+            if executor and executor != planned_executor:
+                self._send_coded_error(
+                    409,
+                    "executor_conflict",
+                    f"显式 executor={executor!r} 与 FDE 路由计划 {planned_executor!r} 冲突，禁止绕过路由规则",
+                )
+                return
+            executor = planned_executor
+            effective_data_level = str(fde_dispatch_plan.get("effective_data_level") or effective_data_level)
+        else:
+            if engagement_id:
+                try:
+                    eng = fde_store_mod.load_engagement(Path(self.app.data_dir), engagement_id)
+                except Exception:  # noqa: BLE001 - fail-closed
+                    self._send_coded_error(403, "data_level_blocked", f"无法读取 Engagement {engagement_id}，按 L3 拦截")
+                    return
+                effective_data_level = policy_mod.effective_data_level(eng.data_level, effective_data_level)
+            blocker = policy_mod.cloud_dispatch_blocker(
+                {
+                    "engagement_id": engagement_id,
+                    "data_level": effective_data_level,
+                    "tenant_id": str(payload.get("tenant_id") or ""),
+                    "customer": str(payload.get("customer") or ""),
+                }
+            )
+            if blocker:
+                self._send_coded_error(403, "data_level_blocked", blocker)
+                return
+            if not executor:
+                executor = "worker:default"
+
+        selected_agent = (fde_dispatch_plan or {}).get("selected_agent") or {}
+        selected_agent_id = str(selected_agent.get("agent_id") or "")
+        job_spec: dict[str, Any] = {
+            "prompt": prompt,
+            "executor": executor,
+            "engagement_id": engagement_id,
+            "task_id": bound_task_id,
+            "fde_role": raw_fde_role,
+            "data_level": effective_data_level,
+            "selected_deployment": str((fde_dispatch_plan or {}).get("deployment") or ""),
+            "selected_agent_id": selected_agent_id,
+        }
+        job = self.app.submit_fde_dispatch_job(job_spec)
+        resp_body: dict[str, Any] = {
+            "job_id": job["job_id"],
+            "status": job["status"],
+            "executor": executor,
+        }
+        if fde_dispatch_plan is not None:
+            resp_body["fde_dispatch"] = {
+                **fde_dispatch_plan,
+                "selected_agent_id": selected_agent_id,
+            }
+        self._send_json(202, resp_body)
+
     def _handle_write_inner(self, method: str) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         if not self._is_canonical_target(parsed):
@@ -803,14 +1105,7 @@ class FdeHandler(BaseHTTPRequestHandler):
             portal_http_mod.handle_write(self, method)
             return
         if getattr(self.server, "portal_only", False):
-            # 读掉小请求体避免 Windows TCP 在未读体直接关连接时偶发 RST（WinError 10053）
-            try:
-                small_len = int(self.headers.get("Content-Length") or 0)
-                if 0 < small_len <= 4096:
-                    self.rfile.read(small_len)
-            except (TypeError, ValueError, OSError):
-                # 忽略客户端提前断开或非法长度头，直接返回 404
-                pass
+            # 绝不阻塞读取未受信任请求体（防慢速连接挂死与流水线注入），立即置 close_connection 并 404
             self.close_connection = True
             self._send_coded_error(404, "not_found", "没有这个路由")
             return
@@ -864,6 +1159,9 @@ class FdeHandler(BaseHTTPRequestHandler):
                 and parts[4:] == ["handover-bundle", "download"]
             ):
                 self._serve_handover_bundle_download(urllib.parse.unquote(parts[3]), body)
+                return
+            if method == "POST" and parts[1:] == ["dispatch"]:
+                self._serve_fde_dispatch(body)
                 return
             if parts[1:2] == ["fde"] and fde_routes_mod.handle_fde_write(
                 self, method, parts[1:], body

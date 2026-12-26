@@ -41,7 +41,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.console import server as console  # noqa: E402
+from v2.fde import http_app as console  # noqa: E402
 from v2.fde import api as fde_api  # noqa: E402
 from v2.fde import capability_matrix as cm  # noqa: E402
 from v2.fde import discovery as dis  # noqa: E402
@@ -427,17 +427,14 @@ def _running_fde(tmp_path: Path, data_dir: Path):
 
     yield (base_url, token)；token 只供调用方放进 Node stdin，绝不打印/落盘。
     """
-    app = console.ConsoleApp(
-        client=object(),
-        chain_log=tmp_path / "no-chain.jsonl",
+    app = console.FdeApp(
         repo_root=tmp_path,
         data_dir=data_dir,
         token_path=tmp_path / "console" / "token",
-        job_runner=object(),
         require_read_auth=True,
     )
     token = app.get_token()
-    httpd = console.make_server(app, host="127.0.0.1", port=0, portal_only=False)
+    httpd = console.make_fde_server(app, host="127.0.0.1", port=0, portal_only=False)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:

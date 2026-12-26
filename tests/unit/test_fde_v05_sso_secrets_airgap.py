@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 
 from v2.console import auth as console_auth
-from v2.console import server as console_server
+from v2.fde import http_app as console_server
 from v2.fde import airgap_ops, secret_provider, solution_manifest, sso_oidc, writer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -130,8 +130,8 @@ def test_sso_oidc_hs256_negative_controls_and_http_enforcement(tmp_path: Path, m
         )
     for k, v in env_cfg.items():
         monkeypatch.setenv(k, v)
-    app = console_server.ConsoleApp(data_dir=tmp_path, require_read_auth=True)
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+    app = console_server.FdeApp(data_dir=tmp_path, require_read_auth=True)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:
@@ -297,9 +297,9 @@ def test_system_security_status_and_backup_drill_http_endpoints(tmp_path: Path) 
     fde_op = team_auth.create_operator(
         tmp_path, operator_id="fde-sys-1", email="fde@sys.local", name="普通FDE", role="fde",
     )
-    app = console_server.ConsoleApp(data_dir=tmp_path, require_read_auth=True)
+    app = console_server.FdeApp(data_dir=tmp_path, require_read_auth=True)
     master = app.get_token()
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:

@@ -346,7 +346,7 @@ def test_portal_live_sse_stream_auth_ready_and_cr_update_on_both_backends(
 
 
 def test_legacy_pytest_partition_and_ast_migration_ledger() -> None:
-    # 精准分片：遗留文件归 legacy，FDE/Portal 核心文件保留 unmarked
+    # 精准分类函数保持向后兼容
     assert audit_legacy_retirement.is_legacy_unit_file("tests/unit/test_touch_cards.py") is True
     assert audit_legacy_retirement.is_legacy_unit_file("tests/unit/test_console_jobs.py") is True
     assert audit_legacy_retirement.is_legacy_unit_file("tests/unit/test_m1_client_list_runs.py") is True
@@ -354,15 +354,19 @@ def test_legacy_pytest_partition_and_ast_migration_ledger() -> None:
     assert audit_legacy_retirement.is_legacy_unit_file("tests/unit/test_portal_http.py") is False
     assert audit_legacy_retirement.is_legacy_unit_file("tests/unit/test_console_fde_admin.py") is False
 
-    # AST 迁移台账（只读、零破坏、无字符串假阳性）
+    # v3.3.0 正式退役完成：零 FDE/Portal 测试再依赖 v2.console.server，防回流守卫全绿
+    guard = audit_legacy_retirement.verify_retired_clean(REPO_ROOT)
+    assert guard["ok"] is True, guard
+    assert guard["lingering_paths"] == []
+    assert guard["import_violations"] == []
+    assert guard["has_legacy_feishu_extra"] is False
+
+    # AST 迁移台账仍保持 schema 兼容，确认 FDE/Portal 待迁移宿主数清零，仅保留 1 个 conformance (v2.bridge)
     ledger = audit_legacy_retirement.build_migration_ledger(REPO_ROOT)
     assert ledger["schema_version"] == "bandi-legacy-migration-ledger/1.0"
     assert ledger["destructive_action_taken"] is False
     summary = ledger["summary"]
-    assert summary["fde_portal_tests_needing_harness_migration"] >= 20
-    assert summary["pure_legacy_unit_tests_retirable_with_modules"] >= 40
-    assert summary["conformance_tests_count"] >= 1
-    # test_fde_v111 仅在静态断言字符串中提及 v2.bridge，不应被 AST 误报
+    assert summary["conformance_tests_count"] == 1
     flagged_files = {e["file"] for e in ledger["fde_portal_tests_needing_harness_migration"]}
     assert "tests/unit/test_fde_v111_slimming_and_standalone_server.py" not in flagged_files
 

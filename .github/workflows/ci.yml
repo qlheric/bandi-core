@@ -55,33 +55,16 @@ jobs:
       - name: Offline supply-chain & K8s/Helm security baseline
         run: uv run python scripts/check_supply_chain.py
 
+      - name: Retired legacy layer anti-regression guard
+        run: uv run python scripts/audit_legacy_retirement.py --check-retired-clean
+
       - name: Requirements traceability gate
         env:
           ESG_HOME: ${{ runner.temp }}/dsh-eight-step-gate
         run: uv run python scripts/dev_gate.py --only requirements --map docs/requirements-map.json --scope tracked
 
-      - name: Run core FDE & Portal unit test suite
-        run: uv run pytest tests/unit/ -m "not legacy" -q
-
-  python-legacy-unit:
-    name: Legacy M1/Feishu Compatibility Unit Tests
-    runs-on: ubuntu-latest
-    env:
-      OPENSPEC_TELEMETRY: "0"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Set up uv and Python 3.12
-        uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-
-      - name: Sync locked environment
-        run: uv sync --locked --extra dev
-
-      - name: Run legacy compatibility unit test suite
-        run: uv run pytest tests/unit/ -m legacy -q
+      - name: Run full core FDE, Portal & Conformance test suite
+        run: uv run pytest tests/unit/ tests/conformance/ -q
 
   frontend-builds:
     name: Dual Frontend Builds & Lockfile Audit

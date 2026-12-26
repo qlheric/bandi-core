@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.console.server import ConsoleApp, make_server  # noqa: E402
+from v2.fde.http_app import FdeApp, make_fde_server  # noqa: E402
 from v2.fde import data_lifecycle  # noqa: E402
 from v2.fde import l3_replay  # noqa: E402
 from v2.fde import pg_readonly_intake as pg_intake  # noqa: E402
@@ -253,10 +253,10 @@ def test_v02d_cli_and_http_isolation_and_deploy_artifacts(tmp_path: Path) -> Non
     fde_writer.create_engagement(
         tmp_path, tenant_id="t1", engagement_id="e-v02d", customer="ACME", title="HTTP测试",
     )
-    app = ConsoleApp(data_dir=tmp_path, require_read_auth=True)
+    app = FdeApp(data_dir=tmp_path, require_read_auth=True)
     token = app.get_token()
-    internal = make_server(app, host="127.0.0.1", port=0, portal_only=False)
-    portal = make_server(app, host="127.0.0.1", port=0, portal_only=True)
+    internal = make_fde_server(app, host="127.0.0.1", port=0, portal_only=False)
+    portal = make_fde_server(app, host="127.0.0.1", port=0, portal_only=True)
     threading.Thread(target=internal.serve_forever, daemon=True).start()
     threading.Thread(target=portal.serve_forever, daemon=True).start()
     try:

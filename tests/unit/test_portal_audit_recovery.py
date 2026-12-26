@@ -33,7 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.console import server as console  # noqa: E402
+from v2.fde import http_app as console  # noqa: E402
 from v2.fde import models as fde_models  # noqa: E402
 from v2.fde import store as fde_store  # noqa: E402
 from v2.portal import approvals, auth, http_api, otp, snapshots, store  # noqa: E402
@@ -524,11 +524,10 @@ def test_request_context_is_thread_isolated(data_dir: Path) -> None:
 
 @pytest.fixture()
 def portal(tmp_path: Path, data_dir: Path):
-    app = console.ConsoleApp(
-        client=object(), chain_log=tmp_path / "no-chain.jsonl", repo_root=tmp_path,
-        data_dir=data_dir, token_path=tmp_path / "console" / "token", job_runner=object(),
+    app = console.FdeApp(
+        data_dir=data_dir, token_path=tmp_path / "console" / "token",
     )
-    httpd = console.make_server(app, host="127.0.0.1", port=0)
+    httpd = console.make_fde_server(app, host="127.0.0.1", port=0)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:

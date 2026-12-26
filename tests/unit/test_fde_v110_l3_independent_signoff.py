@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.console import server as console_server  # noqa: E402
+from v2.fde import http_app as console_server  # noqa: E402
 from v2.fde import airgap_ops  # noqa: E402
 from v2.fde import api as fde_api  # noqa: E402
 from v2.fde import change_quota_realism  # noqa: E402
@@ -90,13 +90,12 @@ def _seed_l2_ready(data_dir: Path, eid: str = "eng-l3") -> None:
 
 
 @contextlib.contextmanager
-def _running_console(data_dir: Path, *, portal_only: bool = False) -> Iterator[tuple[str, int, console_server.ConsoleApp]]:
-    app = console_server.ConsoleApp(
-        m1_base_url="http://127.0.0.1:19999",
+def _running_console(data_dir: Path, *, portal_only: bool = False) -> Iterator[tuple[str, int, console_server.FdeApp]]:
+    app = console_server.FdeApp(
         data_dir=data_dir,
         require_read_auth=not portal_only,
     )
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0, portal_only=portal_only)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0, portal_only=portal_only)
     host, port = httpd.server_address[:2]
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()

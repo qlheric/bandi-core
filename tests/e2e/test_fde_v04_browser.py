@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from v2.console import server as console
+from v2.fde import http_app as console
 from v2.fde import writer as fde_writer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -75,9 +75,9 @@ def test_fde_v04_panels_browser_e2e(tmp_path: Path) -> None:
         compliance_path="脱敏离线",
     )
 
-    app = console.ConsoleApp(data_dir=tmp_path, require_read_auth=True)
+    app = console.FdeApp(data_dir=tmp_path, require_read_auth=True)
     token = app.get_token()
-    httpd = console.make_server(app, host="127.0.0.1", port=0, portal_only=False)
+    httpd = console.make_fde_server(app, host="127.0.0.1", port=0, portal_only=False)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base_url = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:

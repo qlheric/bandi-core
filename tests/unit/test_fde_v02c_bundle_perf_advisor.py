@@ -16,7 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.console.server import ConsoleApp, make_server  # noqa: E402
+from v2.fde.http_app import FdeApp, make_fde_server  # noqa: E402
 from v2.fde import events as fde_events  # noqa: E402
 from v2.fde import handover_bundle as fde_bundle  # noqa: E402
 from v2.fde import index_advisor  # noqa: E402
@@ -161,10 +161,10 @@ def test_handover_bundle_cli_and_http_isolation(tmp_path: Path) -> None:
     assert r_ver.returncode == 0, r_ver.stderr
     assert json.loads(r_ver.stdout)["verification"]["valid"] is True
 
-    app = ConsoleApp(data_dir=tmp_path, require_read_auth=True)
+    app = FdeApp(data_dir=tmp_path, require_read_auth=True)
     token = app.get_token()
-    internal = make_server(app, host="127.0.0.1", port=0, portal_only=False)
-    portal = make_server(app, host="127.0.0.1", port=0, portal_only=True)
+    internal = make_fde_server(app, host="127.0.0.1", port=0, portal_only=False)
+    portal = make_fde_server(app, host="127.0.0.1", port=0, portal_only=True)
     threading.Thread(target=internal.serve_forever, daemon=True).start()
     threading.Thread(target=portal.serve_forever, daemon=True).start()
     try:

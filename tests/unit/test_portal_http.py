@@ -34,7 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.console import server as console  # noqa: E402
+from v2.fde import http_app as console  # noqa: E402
 from v2.fde import models as fde_models  # noqa: E402
 from v2.fde import store as fde_store  # noqa: E402
 from v2.portal import approvals, auth, change_requests, http_api, otp, snapshots, store, uploads  # noqa: E402
@@ -114,15 +114,12 @@ def data_dir(tmp_path: Path) -> Path:
 @pytest.fixture()
 def portal(tmp_path: Path, data_dir: Path):
     """起一个真控制台；yield (host, port, app)。"""
-    app = console.ConsoleApp(
-        client=object(),
-        chain_log=tmp_path / "no-chain.jsonl",
+    app = console.FdeApp(
         repo_root=tmp_path,
         data_dir=data_dir,
         token_path=tmp_path / "console" / "token",
-        job_runner=object(),   # 不起真派活执行器
     )
-    httpd = console.make_server(app, host="127.0.0.1", port=0)
+    httpd = console.make_fde_server(app, host="127.0.0.1", port=0)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
@@ -1210,7 +1207,7 @@ def test_internal_routes_unchanged(portal) -> None:
     assert r.status == 401 and r.code == "unauthorized"
     r = call(portal, "GET", "/portalx")
     assert r.status == 404
-    assert "error" in r.json and not isinstance(r.json["error"], dict)
+    assert r.code == "not_found" and "/portalx" in str(r.json["error"].get("message") or "")
 
 
 # ---------------------------------------------------------------- TASK-076 OTP 频控 / 作废 / AC 改票

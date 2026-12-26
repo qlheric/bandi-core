@@ -123,7 +123,10 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import logging
+import os
+import stat
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -135,7 +138,6 @@ from .bridge.client import M1Client, M1ClientError
 from .domain.event import event_from_dispatch
 from .governance import metrics
 from .governance.state import Governor, Switch
-from .touch import rotation
 from .worker.headless import WorkerResult
 
 #: 本模块的日志器（**不打印 secret**）。
@@ -304,6 +306,77 @@ def _now_iso_utc() -> str:
     )
 
 
+def _rotate_fact_log(fact_log: Path, *, max_bytes: int, keep_days: int, now: float) -> None:
+    """纯标准库事实日志轮转：超 max_bytes 后归档并按 keep_days 清理过期备份。"""
+    try:
+        st = fact_log.stat()
+    except OSError:
+        return
+    if not stat.S_ISREG(st.st_mode) or st.st_size < max_bytes:
+        return
+    day = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+    seq = 1
+    while True:
+        archived = fact_log.with_name(f"{fact_log.name}.{day}.{seq}.bak")
+        if not archived.exists():
+            break
+        seq += 1
+    try:
+        os.replace(fact_log, archived)
+    except OSError:
+        return
+    cutoff = now - max(1, int(keep_days)) * 86400
+    prefix = f"{fact_log.name}."
+    for sibling in fact_log.parent.iterdir():
+        if not (sibling.name.startswith(prefix) and sibling.name.endswith(".bak")) or sibling == archived:
+            continue
+        try:
+            sst = sibling.stat()
+            if stat.S_ISREG(sst.st_mode) and sst.st_mtime < cutoff:
+                sibling.unlink()
+        except OSError:
+            continue
+
+
+def _read_fact_log_lines(fact_log: Path, *, keep_days: int) -> list[dict[str, Any]]:
+    """按备份旧→新、当前文件最后的顺序读取近 keep_days 天的 JSONL 记录，跳过坏行。"""
+    cutoff = time.time() - max(1, int(keep_days)) * 86400
+    files: list[Path] = []
+    if fact_log.parent.is_dir():
+        prefix = f"{fact_log.name}."
+        baks: list[tuple[float, str, Path]] = []
+        for sibling in fact_log.parent.iterdir():
+            if not (sibling.name.startswith(prefix) and sibling.name.endswith(".bak")):
+                continue
+            try:
+                sst = sibling.stat()
+                if stat.S_ISREG(sst.st_mode) and sst.st_mtime >= cutoff:
+                    baks.append((sst.st_mtime, sibling.name, sibling))
+            except OSError:
+                continue
+        baks.sort()
+        files.extend(p for _, _, p in baks)
+    if fact_log.is_file():
+        files.append(fact_log)
+    rows: list[dict[str, Any]] = []
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                rows.append(parsed)
+    return rows
+
+
 def append_fact(
     fact_log: Path,
     record: Mapping[str, Any],
@@ -331,9 +404,9 @@ def append_fact(
     row.update({key: record.get(key) for key in fields if key != "ts"})
     fact_log.parent.mkdir(parents=True, exist_ok=True)
 
-    # 轮转（超限才动）⇒ **失败也不抛**（`rotate_if_needed` 内部兜住）。
+    # 轮转（超限才动）⇒ **失败也不抛**。
     try:
-        rotation.rotate_if_needed(
+        _rotate_fact_log(
             fact_log,
             max_bytes=int(rotate_max_bytes),
             keep_days=int(rotate_keep_days),
@@ -355,7 +428,7 @@ def read_facts(fact_log: Path) -> list[dict[str, Any]]:
 
     **坏行跳过**（一行脏数据不该让整份历史读不出来）。
     """
-    return rotation.read_fact_log_lines(fact_log, keep_days=FACT_LOG_ROTATE_KEEP_DAYS)
+    return _read_fact_log_lines(fact_log, keep_days=FACT_LOG_ROTATE_KEEP_DAYS)
 
 
 def _notify_dispatched(

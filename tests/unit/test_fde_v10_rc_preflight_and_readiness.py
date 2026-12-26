@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from scripts import fde as fde_cli
-from v2.console import server as console_server
+from v2.fde import http_app as console_server
 from v2.fde import agent_routing, events, preflight, store, team_auth, writer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -176,8 +176,8 @@ def test_http_preflight_rbac_scope_and_cli_exit_codes(
         engagement_scopes=["eng-scope-a"],
     )
 
-    app = console_server.ConsoleApp(data_dir=tmp_path, repo_root=REPO_ROOT, require_read_auth=True)
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+    app = console_server.FdeApp(data_dir=tmp_path, repo_root=REPO_ROOT, require_read_auth=True)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:

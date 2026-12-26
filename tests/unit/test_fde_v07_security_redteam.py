@@ -20,7 +20,8 @@ from typing import Any
 
 import pytest
 
-from v2.console import fde_routes, server as console_server
+from v2.console import fde_routes
+from v2.fde import http_app as console_server
 from v2.fde import index_advisor, pg_readonly_intake, sso_oidc, store, team_auth, writer
 from v2.portal import change_requests as portal_cr
 
@@ -72,8 +73,8 @@ def test_p0_1_operator_escalation_and_scope_escape_blocked(tmp_path: Path) -> No
         role="tenant_admin",
     )
 
-    app = console_server.ConsoleApp(data_dir=tmp_path, require_read_auth=True)
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+    app = console_server.FdeApp(data_dir=tmp_path, require_read_auth=True)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:
@@ -187,8 +188,8 @@ def test_p0_3_and_p1_6_p1_10_actor_spoofing_and_role_restrictions(tmp_path: Path
         tmp_path, operator_id="aud-1", email="aud@corp.local", name="Aud", role="auditor",
     )
 
-    app = console_server.ConsoleApp(data_dir=tmp_path, require_read_auth=True)
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+    app = console_server.FdeApp(data_dir=tmp_path, require_read_auth=True)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:

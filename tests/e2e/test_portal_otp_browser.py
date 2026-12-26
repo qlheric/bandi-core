@@ -43,7 +43,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.console import server as console  # noqa: E402
+from v2.fde import http_app as console  # noqa: E402
 from v2.fde import models as fde_models  # noqa: E402
 from v2.fde import store as fde_store  # noqa: E402
 from v2.portal import approvals, auth, http_api, snapshots  # noqa: E402
@@ -233,19 +233,16 @@ def _seed_engagement(data_dir: Path, eid: str) -> None:
 @contextlib.contextmanager
 def _running_portal(tmp_path: Path, data_dir: Path):
     """真起 ConsoleApp + portal-only 服务器（回环 + 随机端口），PORTAL_DIST 指向仓库 fde-portal/dist。"""
-    app = console.ConsoleApp(
-        client=object(),
-        chain_log=tmp_path / "no-chain.jsonl",
+    app = console.FdeApp(
         repo_root=tmp_path,
         data_dir=data_dir,
         token_path=tmp_path / "console" / "token",
-        job_runner=object(),
     )
     old_dist = http_api.PORTAL_DIST
     old_scanner = http_api.UPLOAD_SCANNER
     http_api.PORTAL_DIST = PORTAL_DIST
     http_api.UPLOAD_SCANNER = None
-    httpd = console.make_server(app, host="127.0.0.1", port=0, portal_only=True)
+    httpd = console.make_fde_server(app, host="127.0.0.1", port=0, portal_only=True)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:

@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from v2.console import server as console
+from v2.fde import http_app as console
 from v2.fde import (
     ac_worker,
     external_receipts,
@@ -361,15 +361,12 @@ def test_portal_attestation_isolation_auth_and_snapshot_stability(tmp_path: Path
     pub_sha_before = _seed_portal_attestation_data(data_dir, "e-att-1")
     _seed_portal_attestation_data(data_dir, "e-att-2")
 
-    app = console.ConsoleApp(
-        client=object(),
-        chain_log=tmp_path / "no-chain.jsonl",
+    app = console.FdeApp(
         repo_root=tmp_path,
         data_dir=data_dir,
         token_path=tmp_path / "console" / "token",
-        job_runner=object(),
     )
-    httpd = console.make_server(app, host="127.0.0.1", port=0)
+    httpd = console.make_fde_server(app, host="127.0.0.1", port=0)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     host, port = httpd.server_address[0], httpd.server_address[1]

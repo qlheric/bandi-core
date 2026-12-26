@@ -22,7 +22,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts import check_fde_schema_sync  # noqa: E402
-from v2.console import server as console_server  # noqa: E402
+from v2.fde import http_app as console_server  # noqa: E402
 from v2.fde import api as fde_api  # noqa: E402
 from v2.fde import data_opportunity as fde_data_opp  # noqa: E402
 from v2.fde import events as fde_events  # noqa: E402
@@ -266,12 +266,11 @@ def _make_vendor_eval_receipt(
 
 @contextlib.contextmanager
 def _running_console(data_dir: Path, *, portal_only: bool = False) -> Iterator[tuple[str, int, Any]]:
-    app = console_server.ConsoleApp(
-        m1_base_url="http://127.0.0.1:19999",
+    app = console_server.FdeApp(
         data_dir=data_dir,
         require_read_auth=not portal_only,
     )
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0, portal_only=portal_only)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0, portal_only=portal_only)
     host, port = httpd.server_address[0], httpd.server_address[1]
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
