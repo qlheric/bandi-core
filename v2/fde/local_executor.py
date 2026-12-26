@@ -22,6 +22,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -47,6 +48,24 @@ LOCAL_LLM_READONLY_TOOLS_ENV = "BANDI_LOCAL_LLM_READONLY_TOOLS"
 LOCAL_LLM_MAX_STEPS_ENV = "BANDI_LOCAL_LLM_MAX_STEPS"
 LOCAL_LLM_TOOL_MAX_BYTES_ENV = "BANDI_LOCAL_LLM_TOOL_MAX_BYTES"
 LOCAL_LLM_MAX_TOTAL_TOKENS_ENV = "BANDI_LOCAL_LLM_MAX_TOTAL_TOKENS"
+LOCAL_LLM_REASONING_EFFORT_ENV = "BANDI_LOCAL_LLM_REASONING_EFFORT"
+_VALID_REASONING_EFFORTS: frozenset[str] = frozenset({"none", "low", "medium", "high"})
+_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+
+
+def strip_reasoning_blocks(text: str) -> tuple[str, bool]:
+    """剥离本地推理模型（如 Qwen3 / DeepSeek-R1）内嵌的 <think>...</think> 思考块，避免破坏结构化 JSON 解析。"""
+    raw = str(text or "")
+    if "<think>" not in raw.lower():
+        return raw, False
+    cleaned = _THINK_BLOCK_RE.sub("", raw)
+    low_idx = cleaned.lower().find("<think>")
+    if low_idx != -1:
+        prefix = cleaned[:low_idx].strip()
+        if prefix:
+            cleaned = prefix
+    cleaned = cleaned.strip()
+    return (cleaned if cleaned else raw.strip()), True
 
 DEFAULT_TIMEOUT_S = 120.0
 DEFAULT_PROBE_TIMEOUT_S = 3.0
@@ -259,6 +278,15 @@ def resolve_local_endpoint(
         except (TypeError, ValueError) as exc:
             raise LocalExecutorError("invalid_config", "timeout_s 必须是 (0, 600] 数值") from exc
 
+    reasoning_raw = str(
+        endpoint_cfg.get("reasoning_effort") or environ.get(LOCAL_LLM_REASONING_EFFORT_ENV, "") or ""
+    ).strip().lower()
+    if reasoning_raw and reasoning_raw not in _VALID_REASONING_EFFORTS:
+        raise LocalExecutorError(
+            "invalid_config",
+            f"reasoning_effort 必须是 {sorted(_VALID_REASONING_EFFORTS)} 之一，收到：{reasoning_raw!r}",
+        )
+
     api_key = _resolve_api_key(endpoint_cfg, env=environ, opener=opener)
     return {
         "profile": profile,
@@ -267,6 +295,7 @@ def resolve_local_endpoint(
         "base_url_host": urllib.parse.urlsplit(base_url).netloc,
         "model": model,
         "timeout_s": timeout_s,
+        "reasoning_effort": reasoning_raw,
         "api_key": api_key,
     }
 
@@ -473,16 +502,19 @@ def run_local_readonly_tool_loop(
         if remaining <= 0.0:
             raise LocalExecutorError("timeout_exceeded", f"本地只读工具循环超过总时限 {deadline_s:.1f}s")
 
+        req_body: dict[str, Any] = {
+            "model": cfg["model"],
+            "messages": messages,
+            "tools": active_tool_schemas,
+            "tool_choice": "auto",
+            "temperature": 0.0,
+            "stream": False,
+        }
+        if cfg.get("reasoning_effort"):
+            req_body["reasoning_effort"] = cfg["reasoning_effort"]
         payload = _post_chat_completions(
             cfg,
-            {
-                "model": cfg["model"],
-                "messages": messages,
-                "tools": active_tool_schemas,
-                "tool_choice": "auto",
-                "temperature": 0.0,
-                "stream": False,
-            },
+            req_body,
             timeout_s=min(float(cfg["timeout_s"]), max(0.5, remaining)),
             opener=opener,
         )
@@ -590,9 +622,10 @@ def run_local_readonly_tool_loop(
                 )
             continue
 
-        content = message.get("content")
-        if not isinstance(content, str):
+        raw_content = message.get("content")
+        if not isinstance(raw_content, str):
             raise LocalExecutorError("invalid_response", "本地模型最终响应缺少 choices[0].message.content")
+        content, reasoning_stripped = strip_reasoning_blocks(raw_content)
         output_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
         artifacts: list[str] = []
         if write_output_file:
@@ -614,6 +647,7 @@ def run_local_readonly_tool_loop(
             "base_url_host": cfg["base_url_host"],
             "local_isolated": True,
             "readonly_only": True,
+            "reasoning_stripped": reasoning_stripped,
             "steps_used": step,
             "max_steps": bounded_steps,
             "tool_calls_count": len(tool_trace),
@@ -649,18 +683,18 @@ def run_local_chat_completion(
         str(system_prompt or "").strip()
         or "你是班底 FDE 私有化本地隔离执行器。严格遵守数据不出网边界，仅输出结构化分析、补丁建议或评审结论，不假装执行外部命令。"
     )
-    body = json.dumps(
-        {
-            "model": cfg["model"],
-            "messages": [
-                {"role": "system", "content": sys_msg},
-                {"role": "user", "content": clean_prompt},
-            ],
-            "temperature": 0.0,
-            "stream": False,
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
+    req_obj: dict[str, Any] = {
+        "model": cfg["model"],
+        "messages": [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": clean_prompt},
+        ],
+        "temperature": 0.0,
+        "stream": False,
+    }
+    if cfg.get("reasoning_effort"):
+        req_obj["reasoning_effort"] = cfg["reasoning_effort"]
+    body = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
 
     url = f"{cfg['base_url']}/chat/completions"
     headers = {
@@ -691,7 +725,7 @@ def run_local_chat_completion(
     message = choices[0].get("message")
     if not isinstance(message, dict) or not isinstance(message.get("content"), str):
         raise LocalExecutorError("invalid_response", "本地模型响应缺少 choices[0].message.content")
-    content = message["content"]
+    content, reasoning_stripped = strip_reasoning_blocks(message["content"])
 
     artifacts: list[str] = []
     rel_out = _write_isolated_output(cwd, cfg["executor"], cfg["model"], content)
@@ -706,6 +740,7 @@ def run_local_chat_completion(
         "model": str(payload.get("model") or cfg["model"]),
         "base_url_host": cfg["base_url_host"],
         "local_isolated": True,
+        "reasoning_stripped": reasoning_stripped,
         "text": content,
         "artifacts": artifacts,
         "usage": {

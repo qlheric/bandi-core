@@ -2574,6 +2574,37 @@
         "test_tool_receipt_v1_anti_fake_green_pii_prewrite_historical_stability_and_release_gate",
         "test_ac_worker_system_prompt_rubric_require_llm_drift_alcoa_and_backup_drill"
       ]
+    },
+    {
+      "id": "R-FDE-V23-LOCAL-ATTESTATION",
+      "text": "v2.3.0 本地推理模型 reasoning 块剥离与 BANDI_LOCAL_LLM_REASONING_EFFORT 透传、AC 跨家族本地多步复核步数预算加固、以及 Client Portal 独立脱敏只读治理证明接口 GET /api/portal/attestation（零 Rubric 正文与供应商域泄露、不改动客户审批快照 SHA）",
+      "refs": [
+        {
+          "file": "v2/fde/local_executor.py",
+          "line": 55
+        },
+        {
+          "file": "v2/fde/ac_worker.py",
+          "line": 1220
+        },
+        {
+          "file": "v2/portal/http_api.py",
+          "line": 360
+        },
+        {
+          "file": "fde-ui/src/components/PluginMountPanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-portal/src/portalPages.tsx",
+          "line": 360
+        }
+      ],
+      "testIds": [
+        "test_strip_reasoning_blocks_and_reasoning_effort_payload",
+        "test_ac_ai_review_multi_step_local_model_succeeds_within_4_steps",
+        "test_portal_attestation_isolation_auth_and_snapshot_stability"
+      ]
     }
   ]
 }

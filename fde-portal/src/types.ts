@@ -199,4 +199,40 @@ export interface CrDraft {
 
 export type Decision = 'approved' | 'rejected'
 
+/** GET /api/portal/attestation：独立脱敏只读治理与能力包证明（绝不并入 EngagementView 审批快照） */
+export interface PortalAttestationPluginItem {
+  plugin_id: string
+  version: string
+  plugin_kind: string
+  content_sha256: string
+  requires_local_only: boolean
+  rubrics_count: number
+}
+
+export interface PortalAttestation {
+  schema_version: string
+  engagement_id: string
+  compliance_profile: string
+  plugin_mount: {
+    status: 'none' | 'active' | 'corrupt' | string
+    active_bundle_sha256: string
+    trust_tier: string
+    requires_local_only: boolean
+    allowed_data_levels: string[]
+    rubrics_count: number
+    redlines_count: number
+    plugins: PortalAttestationPluginItem[]
+  }
+  receipts_attestation: {
+    status: string
+    data_quality_count: number
+    data_quality_blocking_count: number
+    tool_run_count: number
+    verified_tool_run_count: number
+    tool_run_blocking_count: number
+    l3_acceptance: boolean
+    dba_reviewed: boolean
+  }
+}
+
 export type PageKey = 'overview' | 'requirements' | 'evidence' | 'requests'

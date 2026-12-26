@@ -17,6 +17,7 @@ import type {
   CrDraft,
   Decision,
   EngagementView,
+  PortalAttestation,
   PortalUpload,
   RedeemResponse,
   SessionResponse,
@@ -208,6 +209,16 @@ export async function logout(): Promise<void> {
 
 export function getEngagement(): Promise<EngagementView> {
   return request<EngagementView>('GET', '/engagement')
+}
+
+/** GET /api/portal/attestation：读取客户侧脱敏能力与治理证明（旧后端 404 时静默降级为 null） */
+export async function getAttestation(): Promise<PortalAttestation | null> {
+  try {
+    return await request<PortalAttestation>('GET', '/attestation')
+  } catch (err) {
+    if (err instanceof PortalApiError && err.status === 404) return null
+    throw err
+  }
 }
 
 // ---------------------------------------------------------------- 写

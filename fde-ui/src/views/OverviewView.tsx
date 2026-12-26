@@ -1,11 +1,15 @@
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import type React from 'react'
 import { activateEngagement, exportHandoverBundle, getHandoverReportHtml, saveSolutionManifest } from '../api'
+import { PluginMountPanel } from '../components/PluginMountPanel'
 import { PocShadowPanels } from '../components/PocShadowPanels'
 import { SlideOverSheet } from '../components/SlideOverSheet'
 import { V04DeliveryPanels } from '../components/V04DeliveryPanels'
-import { VendorGovernancePanel } from '../components/VendorGovernancePanel'
 import { WorkspaceModule } from '../components/WorkspaceModule'
+
+const VendorGovernancePanel = lazy(() =>
+  import('../components/VendorGovernancePanel').then((mod) => ({ default: mod.VendorGovernancePanel })),
+)
 import type { ModulePresentation } from '../components/WorkspaceModule'
 import {
   BLOCKER_LABELS,
@@ -105,6 +109,15 @@ export function OverviewView({
   const [expandAll, setExpandAll] = useState(false)
   const ctxSummary = detail.context_ledger
   const acRunSummary = detail.ac_runs_summary
+  const pluginMount = detail.plugin_mount
+  const toolRunBlocking = detail.external_receipts_summary?.tool_run_blocking_count ?? 0
+  const pluginMountState: ModulePresentation =
+    pluginMount?.status === 'corrupt' ||
+    pluginMount?.trust_tier === 'untrusted_dev' ||
+    toolRunBlocking > 0 ||
+    pluginMount?.status === 'active'
+      ? 'focus'
+      : 'calm'
 
   // 空客暗舱三态自动决策：阻塞/当前阶段焦点自动展开，通过项或历史项退居安静单行胶囊
   const intakeState: ModulePresentation = isDraft ? 'focus' : 'historical'
@@ -249,6 +262,15 @@ export function OverviewView({
           <span className="pill">
             AI 工位：总 <b>{acRunSummary?.total_count ?? 0}</b> · 待复核 <b>{acRunSummary?.pending_review_count ?? 0}</b> · 已转证据 <b>{acRunSummary?.promoted_count ?? 0}</b>
           </span>
+          {pluginMount?.status === 'active' && (
+            <span className={`pill ${pluginMount.trust_tier === 'untrusted_dev' ? 'pill--warn' : 'pill--ok'}`}>
+              能力包 <b>{pluginMount.plugins.length}</b> · Rubric <b>{pluginMount.rubrics_count}</b>
+              {pluginMount.requires_local_only ? ' · 本地隔离' : ''}
+            </span>
+          )}
+          {pluginMount?.status === 'corrupt' && (
+            <span className="pill pill--bad">能力包快照损坏</span>
+          )}
         </div>
         <div className="overview-toolbar__actions">
           <button className="ghost-btn" type="button" onClick={onArd}>
@@ -553,6 +575,39 @@ export function OverviewView({
             <p className="note">尚未配置交付物清单。建议在进入交付/交接前声明 L0–L3 定制层级与回滚引用。</p>
           )}
         </WorkspaceModule>
+
+        <WorkspaceModule
+          id="module-plugin-mount"
+          testId="module-plugin-mount"
+          title="能力包与工具治理（Plugin Slots）"
+          kicker="不可变挂载快照 · 本地隔离锁 · ToolReceipt"
+          state={pluginMountState}
+          forceExpanded={expandAll}
+          highlighted={highlightedAnchor === 'module-plugin-mount'}
+          badge={
+            pluginMount?.status === 'corrupt'
+              ? '快照损坏'
+              : pluginMount?.status === 'active'
+                ? `${pluginMount.plugins.length} 包 · ${pluginMount.requires_local_only ? 'LOCAL ONLY' : '已挂载'}`
+                : '未挂载'
+          }
+          badgeTone={
+            pluginMount?.status === 'corrupt' || pluginMount?.trust_tier === 'untrusted_dev' || toolRunBlocking > 0
+              ? 'danger'
+              : pluginMount?.status === 'active'
+                ? 'ok'
+                : 'neutral'
+          }
+          summary={
+            pluginMount?.status === 'active'
+              ? `已挂载 ${pluginMount.plugins.length} 个能力包（${pluginMount.rubrics_count} 份 Rubric / ${pluginMount.redlines_count} 条红线），ToolReceipt 已验真 ${detail.external_receipts_summary?.verified_tool_run_count ?? 0}/${detail.external_receipts_summary?.tool_run_count ?? 0}`
+              : pluginMount?.status === 'corrupt'
+                ? '插件挂载快照验真失败（已阻断发布）'
+                : '未挂载外部能力包（兼容 v2.1.0 零漂移模式）'
+          }
+        >
+          <PluginMountPanel detail={detail} />
+        </WorkspaceModule>
       </div>
 
       <SlideOverSheet
@@ -662,7 +717,9 @@ export function OverviewView({
         <div className="overview__grid">
           <PocShadowPanels detail={detail} onChanged={onChanged} />
           <V04DeliveryPanels detail={detail} onChanged={onChanged} />
-          <VendorGovernancePanel detail={detail} onChanged={onChanged} />
+          <Suspense fallback={<p className="note">正在加载供应商治理面板…</p>}>
+            <VendorGovernancePanel detail={detail} onChanged={onChanged} />
+          </Suspense>
         </div>
       </WorkspaceModule>
     </div>

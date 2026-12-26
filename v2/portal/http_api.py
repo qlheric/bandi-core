@@ -84,6 +84,9 @@ from .http_support import (
 from .models import InviteError, PortalError, Session, SessionError
 from v2.fde.lifecycle import lifecycle_for   # TASK-089：D-043 生命周期投影（唯一映射源）
 from v2.fde.portal_events import select_lifecycle as _select_lifecycle  # TASK-118：双投影安全选源
+from v2.fde import external_receipts as fde_ext_receipts
+from v2.fde import plugin_mount as fde_plugin_mount
+from v2.fde import vendor_governance as fde_vendor_gov
 
 # ---------------------------------------------------------------- 常量 / 可注入点
 
@@ -431,8 +434,64 @@ def handle_get(handler: Any) -> None:
             _error(handler, 500, "internal_error", f"Portal 内部错误：{type(exc).__name__}")
 
 
+def attestation_view(data_dir: Path, engagement_id: str) -> dict[str, Any]:
+    """v2.3：客户侧只读脱敏治理与能力包证明（独立于 /engagement，不改动客户审批快照 SHA）。
+
+    严格白名单隔离：
+    - 仅暴露已挂载能力包标识/版本/content_sha256/requires_local_only/计数与脱敏回执统计；
+    - 严禁泄露 Rubric 正文、宿主机路径、内部员工邮箱、供应商名单、candidate_id、benchmark 或 task_catalog；
+    - l3_acceptance / dba_reviewed 如实呈现，绝不自动抬升。
+    """
+    try:
+        portal_snapshots.unpublished_payload(data_dir, engagement_id)
+    except portal_snapshots.SnapshotError as exc:
+        raise HttpError(404, "not_found", "Engagement 不存在") from exc
+
+    pm = fde_plugin_mount.summarize_plugin_mount(data_dir, engagement_id)
+    profile = fde_vendor_gov.load_operating_profile(data_dir, engagement_id)
+    receipts = fde_ext_receipts.summarize_external_receipts(data_dir, engagement_id)
+
+    sanitized_plugins = [
+        {
+            "plugin_id": str(item.get("plugin_id") or ""),
+            "version": str(item.get("version") or ""),
+            "plugin_kind": str(item.get("plugin_kind") or ""),
+            "content_sha256": str(item.get("content_sha256") or ""),
+            "requires_local_only": bool(item.get("requires_local_only")),
+            "rubrics_count": int(item.get("rubrics_count") or 0),
+        }
+        for item in (pm.get("plugins") or [])
+        if isinstance(item, Mapping)
+    ]
+    return {
+        "schema_version": "1.0",
+        "engagement_id": engagement_id,
+        "compliance_profile": str(profile.get("compliance_profile") or "standard"),
+        "plugin_mount": {
+            "status": str(pm.get("status") or "none"),
+            "active_bundle_sha256": str(pm.get("active_bundle_sha256") or ""),
+            "trust_tier": str(pm.get("trust_tier") or ""),
+            "requires_local_only": bool(pm.get("requires_local_only")),
+            "allowed_data_levels": [str(x) for x in (pm.get("allowed_data_levels") or [])],
+            "rubrics_count": int(pm.get("rubrics_count") or 0),
+            "redlines_count": int(pm.get("redlines_count") or 0),
+            "plugins": sanitized_plugins,
+        },
+        "receipts_attestation": {
+            "status": str(receipts.get("status") or "ok"),
+            "data_quality_count": int(receipts.get("data_quality_count") or 0),
+            "data_quality_blocking_count": int(receipts.get("data_quality_blocking_count") or 0),
+            "tool_run_count": int(receipts.get("tool_run_count") or 0),
+            "verified_tool_run_count": int(receipts.get("verified_tool_run_count") or 0),
+            "tool_run_blocking_count": int(receipts.get("tool_run_blocking_count") or 0),
+            "l3_acceptance": bool(receipts.get("l3_acceptance", False)),
+            "dba_reviewed": bool(receipts.get("dba_reviewed", False)),
+        },
+    }
+
+
 def _dispatch_get(handler: Any, parts: list[str], query: Mapping[str, list[str]]) -> None:
-    known = (parts == ["session"] or parts == ["engagement"]
+    known = (parts == ["session"] or parts == ["engagement"] or parts == ["attestation"]
              or (len(parts) in (2, 3) and parts[0] == "uploads"))
     if not known:
         if parts in (["auth", "redeem"], ["auth", "logout"], ["change-requests"],
@@ -455,6 +514,15 @@ def _dispatch_get(handler: Any, parts: list[str], query: Mapping[str, list[str]]
                 object_id=session.engagement_id, detail={"snapshot_sha256": view["snapshot_sha256"]},
                 strict=True)
         _json(handler, 200, view)
+        return
+    if parts == ["attestation"]:
+        att = attestation_view(data_dir, session.engagement_id)
+        _record(handler, "attestation_viewed", session=session, object_type="engagement",
+                object_id=session.engagement_id,
+                detail={"plugin_status": att["plugin_mount"]["status"],
+                        "bundle_sha256": att["plugin_mount"]["active_bundle_sha256"][:16]},
+                strict=True)
+        _json(handler, 200, att)
         return
     if len(parts) == 2:   # uploads/{id}
         up = portal_uploads.load_upload(data_dir, session.engagement_id, parts[1])
@@ -546,7 +614,7 @@ def _dispatch_write(handler: Any, method: str, parts: list[str]) -> None:
     # 直接 404/405 + Connection: close（body 未读，必须断开，避免残留字节污染 keep-alive）。
     if not _is_write_route(parts):
         handler.close_connection = True
-        if parts in (["session"], ["engagement"]) or (len(parts) in (2, 3) and parts[0] == "uploads"):
+        if parts in (["session"], ["engagement"], ["attestation"]) or (len(parts) in (2, 3) and parts[0] == "uploads"):
             raise HttpError(405, "method_not_allowed", f"该路由不支持 {method}", close=True)
         raise HttpError(404, "not_found", "没有这个 Portal 路由", close=True)
     if method != "POST":

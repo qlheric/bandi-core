@@ -78,11 +78,12 @@ export function VendorGovernancePanel({
 
   // 外部回执导入（支持本地 .json 文件直读 + 粘贴双模式）
   const [receiptOpen, setReceiptOpen] = useState(false)
-  const [receiptKind, setReceiptKind] = useState<'data_quality' | 'vendor_eval'>('vendor_eval')
+  const [receiptKind, setReceiptKind] = useState<'data_quality' | 'vendor_eval' | 'tool_run'>('vendor_eval')
   const [receiptJson, setReceiptJson] = useState('')
   const [receiptFileName, setReceiptFileName] = useState('')
   const [candidateId, setCandidateId] = useState('')
   const [sourceId, setSourceId] = useState('')
+  const [runScope, setRunScope] = useState('')
   const [receiptBenchmarkId, setReceiptBenchmarkId] = useState('')
   const [impBusy, setImpBusy] = useState(false)
   const [impErr, setImpErr] = useState('')
@@ -203,6 +204,7 @@ export function VendorGovernancePanel({
       candidate_id: receiptKind === 'vendor_eval' ? (candidateId.trim() || undefined) : undefined,
       benchmark_id: receiptKind === 'vendor_eval' ? (receiptBenchmarkId.trim() || undefined) : undefined,
       source_id: receiptKind === 'data_quality' ? (sourceId.trim() || undefined) : undefined,
+      run_scope: receiptKind === 'tool_run' ? (runScope.trim() || undefined) : undefined,
     })
       .then((res) => {
         const rec = res.receipt as { receipt_sha256?: string; verification_status?: string }
@@ -308,7 +310,7 @@ export function VendorGovernancePanel({
         <span>{COMPLIANCE_LABELS[profile?.compliance_profile ?? 'standard']}</span>
         <span>冻结基准 / 外部回执</span>
         <span>
-          基准 {benchmarks.length} 份 · 数据体检 {receipts?.data_quality_count ?? 0} 份 · 供应商评测 {receipts?.vendor_eval_count ?? 0} 份（已核验 {receipts?.verified_vendor_eval_count ?? 0}）
+          基准 {benchmarks.length} 份 · 数据体检 {receipts?.data_quality_count ?? 0} 份 · 供应商评测 {receipts?.vendor_eval_count ?? 0} 份（已核验 {receipts?.verified_vendor_eval_count ?? 0}） · 工具回执 {receipts?.tool_run_count ?? 0} 份（已验真 {receipts?.verified_tool_run_count ?? 0}）
         </span>
         <span>准入提交统计</span>
         <span>
@@ -406,11 +408,12 @@ export function VendorGovernancePanel({
           <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
             <select
               value={receiptKind}
-              onChange={(e) => setReceiptKind(e.target.value as 'data_quality' | 'vendor_eval')}
+              onChange={(e) => setReceiptKind(e.target.value as 'data_quality' | 'vendor_eval' | 'tool_run')}
               aria-label="外部回执类型"
             >
               <option value="vendor_eval">VendorEvalReceipt v1.0（zh-agent-bench）</option>
               <option value="data_quality">DataQualityReceipt v1.0（zhclean）</option>
+              <option value="tool_run">ToolReceipt v1.0（外部只读微工具 / WF）</option>
             </select>
             {receiptKind === 'vendor_eval' ? (
               <>
@@ -435,6 +438,13 @@ export function VendorGovernancePanel({
                   </select>
                 )}
               </>
+            ) : receiptKind === 'tool_run' ? (
+              <input
+                value={runScope}
+                onChange={(e) => setRunScope(e.target.value)}
+                aria-label="工具执行范围"
+                placeholder="可选：run_scope（如 ac-1 / wf-9）"
+              />
             ) : (
               <>
                 <input
@@ -560,9 +570,12 @@ export function VendorGovernancePanel({
         <div style={{ marginBottom: '0.65rem' }}>
           <div className="muted" style={{ fontSize: '0.8rem', marginBottom: '0.25rem' }}>已入库外部只读回执（原始字节 SHA-256 验真）</div>
           {receiptItems.slice(-6).map((item) => (
-            <div key={`${item.receipt_sha256}:${item.candidate_id || item.source_id || ''}`} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', fontSize: '0.82rem', padding: '0.25rem 0', borderBottom: '1px solid var(--line)' }}>
+            <div key={`${item.receipt_sha256}:${item.candidate_id || item.source_id || item.tool_id || ''}`} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', fontSize: '0.82rem', padding: '0.25rem 0', borderBottom: '1px solid var(--line)' }}>
               <span>
-                <code>{item.receipt_sha256.slice(0, 12)}</code> · {item.receipt_kind} · {item.candidate_id || item.source_id || item.producer}
+                <code>{item.receipt_sha256.slice(0, 12)}</code> · {item.receipt_kind} ·{' '}
+                {item.receipt_kind === 'tool_run'
+                  ? `${item.tool_id || item.producer}${item.plugin_id ? ` (${item.plugin_id})` : ''}${item.current_plugin_binding ? ` [${item.current_plugin_binding}]` : ''}`
+                  : item.candidate_id || item.source_id || item.producer}
               </span>
               <span className={`pill pill--${STATUS_BADGE[item.verification_status] ?? 'warn'}`}>
                 {item.verification_status} / {item.verdict}

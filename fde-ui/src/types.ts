@@ -285,6 +285,36 @@ export interface EngagementDetail {
   /** v2.0.0：结构化业务上下文四层台账与 AC 级 AI 员工执行复核汇总（可选追加，严禁泄露至 Portal） */
   context_ledger?: ContextLedgerSummary
   ac_runs_summary?: AcRunsSummary
+  /** v2.2：受控 Agent Plugin 挂载摘要（只读，未挂载时 status="none"） */
+  plugin_mount?: PluginMountSummary
+}
+
+export interface PluginMountItem {
+  plugin_id: string
+  version: string
+  plugin_kind: 'horizontal' | 'vertical' | string
+  content_sha256: string
+  package_sha256: string
+  requires_local_only: boolean
+  allowed_data_levels: string[]
+  rubrics_count: number
+}
+
+export interface PluginMountSummary {
+  status: 'none' | 'active' | 'corrupt'
+  error?: string
+  active_bundle_sha256: string
+  trust_tier: string
+  mounted_at?: string
+  mounted_by?: string
+  requires_local_only: boolean
+  allowed_data_levels: string[]
+  allowed_local_tools: string[]
+  forbidden_actions?: string[]
+  redlines_count: number
+  rubrics_count: number
+  total_rubric_bytes?: number
+  plugins: PluginMountItem[]
 }
 
 export type OperatingMode = 'delivery' | 'buyer_governance' | 'hybrid'
@@ -305,7 +335,7 @@ export interface OperatingProfile {
 }
 
 export interface ExternalReceiptItem {
-  receipt_kind: 'data_quality' | 'vendor_eval'
+  receipt_kind: 'data_quality' | 'vendor_eval' | 'tool_run'
   receipt_sha256: string
   producer: string
   verdict: string
@@ -313,6 +343,13 @@ export interface ExternalReceiptItem {
   source_id?: string
   candidate_id?: string
   matched_benchmark_id?: string
+  tool_id?: string
+  tool_version?: string
+  plugin_id?: string
+  plugin_version?: string
+  plugin_content_sha256?: string
+  current_plugin_binding?: string
+  run_scope?: string
   imported_at: string
   imported_by: string
   unverified_reasons?: string[]
@@ -326,8 +363,11 @@ export interface ExternalReceiptsSummary {
   total_count: number
   data_quality_count: number
   vendor_eval_count: number
+  tool_run_count?: number
   data_quality_blocking_count: number
   verified_vendor_eval_count: number
+  verified_tool_run_count?: number
+  tool_run_blocking_count?: number
   rejected_count: number
   items: ExternalReceiptItem[]
   l3_acceptance: boolean
@@ -1423,6 +1463,15 @@ export interface RepoIntakeResult {
   }
 }
 
+export interface AcAiReviewRubricBinding {
+  schema_version?: string
+  execution_bundle_sha256: string
+  review_bundle_sha256: string
+  plugin_drift_between_exec_and_review: boolean
+  applied_rubric_ids: string[]
+  applied_redline_codes: string[]
+}
+
 export interface AcAiReview {
   verdict: 'pass' | 'warn' | 'fail' | string
   summary: string
@@ -1438,6 +1487,8 @@ export interface AcAiReview {
   reviewed_at: string
   findings: string[]
   risks: string[]
+  binding_schema_version?: string
+  rubric_binding?: AcAiReviewRubricBinding
 }
 
 export interface AcWorkerReview {

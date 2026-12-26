@@ -800,11 +800,12 @@ export async function registerVendorBenchmark(
 export async function importExternalReceipt(
   id: string,
   input: {
-    receipt_kind: 'data_quality' | 'vendor_eval'
+    receipt_kind: 'data_quality' | 'vendor_eval' | 'tool_run'
     receipt_json: string
     source_id?: string
     candidate_id?: string
     benchmark_id?: string
+    run_scope?: string
     producer?: string
   },
 ): Promise<{ receipt: Record<string, unknown> }> {

@@ -691,6 +691,25 @@ export function AcWorkerPanel({
                       title="跨模型家族只读 AI 辅助实审（不替代独立人类签认）"
                     >
                       AI 跨家族实审：{run.builder_model_family} ≠ {run.ai_review.verifier_model_family}
+                      {run.ai_review.verifier_mode === 'local_model_readonly' ? ' · 本地模型实审' : ''}
+                    </span>
+                  )}
+                  {run.ai_review?.rubric_binding?.plugin_drift_between_exec_and_review && (
+                    <span
+                      className="pill pill--bad"
+                      data-testid="ac-badge-plugin-drift"
+                      title="执行与复核期间挂载的能力包快照发生变化，建议重新执行或复核"
+                    >
+                      ⚠ 插件快照漂移
+                    </span>
+                  )}
+                  {run.ai_review?.rubric_binding && !run.ai_review.rubric_binding.plugin_drift_between_exec_and_review && run.ai_review.rubric_binding.applied_rubric_ids.length > 0 && (
+                    <span
+                      className="pill pill--ok"
+                      data-testid="ac-badge-rubrics-applied"
+                      title={`已注入 Rubric：${run.ai_review.rubric_binding.applied_rubric_ids.join(', ')}`}
+                    >
+                      Rubric ×{run.ai_review.rubric_binding.applied_rubric_ids.length}
                     </span>
                   )}
                   {humanFourEyes && run.review && (
@@ -720,13 +739,26 @@ export function AcWorkerPanel({
                 {run.ai_review && (
                   <details className="ai-review-box mt-xs" data-testid={`ac-ai-review-${run.run_id}`}>
                     <summary className="summary-toggle">
-                      跨家族 AI 实审报告（{run.ai_review.verdict} · {run.ai_review.verifier_agent_id}/{run.ai_review.verifier_model_family} · 指纹{' '}
+                      跨家族 AI 实审报告（{run.ai_review.verdict} · {run.ai_review.verifier_agent_id}/{run.ai_review.verifier_model_family} · {run.ai_review.verifier_mode} · 指纹{' '}
                       <code title={run.ai_review.review_artifact_sha256}>
                         {run.ai_review.review_artifact_sha256.slice(0, 10)}…
                       </code>
                       ）
                     </summary>
                     <p className="note mt-xs">{run.ai_review.summary}</p>
+                    {run.ai_review.rubric_binding && (
+                      <div className="note mt-xs" data-testid={`ac-ai-rubrics-${run.run_id}`}>
+                        <b>插件 Rubric 绑定：</b>
+                        已应用 {run.ai_review.rubric_binding.applied_rubric_ids.length} 份（
+                        {run.ai_review.rubric_binding.applied_rubric_ids.join(', ') || '无'}）
+                        {run.ai_review.rubric_binding.applied_redline_codes.length > 0 && (
+                          <> · 红线 {run.ai_review.rubric_binding.applied_redline_codes.join(', ')}</>
+                        )}
+                        {run.ai_review.rubric_binding.plugin_drift_between_exec_and_review && (
+                          <> · <b>检测到执行与复核间插件漂移</b></>
+                        )}
+                      </div>
+                    )}
                     {run.ai_review.findings.length > 0 && (
                       <ul className="admin-blockers">
                         {run.ai_review.findings.map((f, idx) => (

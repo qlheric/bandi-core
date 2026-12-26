@@ -3,6 +3,15 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v2.3.0] - 2026-12-26
+
+### Local L3 Reasoning Adapter, Dual-Frontend Plugin/Governance Visibility & Client Portal Sanitized Attestation
+- **Local OpenAI-compatible reasoning model hardening (`v2/fde/local_executor.py`, `v2/fde/ac_worker.py`)**: Added stdlib `<think>...</think>` reasoning-block stripping (`strip_reasoning_blocks`) and `BANDI_LOCAL_LLM_REASONING_EFFORT` (`none | low | medium | high`) passthrough with zero `ollama` Python dependency, plus raised `ac-ai-review` read-only tool loop `max_steps` from 2 to 4 for real multi-step local models (verified live on single-GPU RTX 5070 8 GB `qwen3:8b` with 8 mounted Rubrics via `ac-ai-review --require-llm`, and paired with external ToolForge deterministic pharma micro-tools reducing sealed 32-task blind redlines from `5 -> 0` and raising pass rate `37.50% -> 84.38%`).
+- **Dual-frontend lightweight governance visibility (`fde-ui/`, `fde-portal/`)**:
+  - `fde-ui`: Added `PluginMountPanel.tsx` inside `OverviewView.tsx` (mounted pack hashes, `requires_local_only` lock, `ToolReceipt v1.0` verified/blocking counts, corrupt/untrusted alerts), enhanced `AcWorkerPanel.tsx` (`verifier_mode`, `applied_rubric_ids`, and `plugin_drift_between_exec_and_review` badges), and extended `VendorGovernancePanel.tsx` for `tool_run` receipt import & display; lazy-loaded `VendorGovernancePanel` to keep main chunk at `158.38 kB` gzip (`<= 163.02 kB` budget).
+  - `fde-portal`: Added separate read-only sanitized endpoint `GET /api/portal/attestation` (`v2/portal/http_api.py`) + calm `GovernanceAttestationCard` (`fde-portal/src/portalPages.tsx`), exposing strictly whitelisted pack IDs/versions/hashes, `LOCAL ONLY` lock, compliance profile, and aggregate receipt counts while leaving `GET /api/portal/engagement` and client approval `snapshot_sha256` 100% untouched (zero internal Rubric body or vendor governance leaks; main chunk `100.78 kB` gzip `<= 107.17 kB`).
+- **3-way schema sync & traceability**: Extended `openspec/contracts/fde-api-v1.0.schema.json` and `scripts/check_fde_schema_sync.py` with optional `plugin_mount` subdomain and Portal `EngagementView` isolation guard; added `R-FDE-V23-LOCAL-ATTESTATION` to `docs/requirements-map.json` (`72/72` 100% tracked coverage).
+
 ## [v2.2.0] - 2026-12-26
 
 ### Minimal Core Plugin Mount Slots, ToolReceipt v1.0 & System-Prompt Rubric Review

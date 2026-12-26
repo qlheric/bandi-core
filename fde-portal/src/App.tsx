@@ -5,10 +5,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as api from './api'
 import { AC_STATE, approvalRoleLabel, computeNextStep, computeTodos, derivePortalMetrics, fmtTime, GO_LIVE_STATE, roleLabel, shortSha } from './portalHelpers'
-import { ArdDocumentCard, ChangeRequestForm, ChangeRequestList, Empty, ErrorPanel, EvidencePage, GoLiveSteps, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalConfirmDialog, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, Splash, StateChip, UploadZone } from './portalPages'
+import { ArdDocumentCard, ChangeRequestForm, ChangeRequestList, Empty, ErrorPanel, EvidencePage, GoLiveSteps, GovernanceAttestationCard, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalConfirmDialog, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, Splash, StateChip, UploadZone } from './portalPages'
 import { PortalGateSplash } from './PortalAuthGate'
 import type { PortalAct } from './portalPages'
-import type { AcStatus, Decision, EngagementView, PageKey, SessionView } from './types'
+import type { AcStatus, Decision, EngagementView, PageKey, PortalAttestation, SessionView } from './types'
 
 const PAGES: Array<{ key: PageKey; titleZh: string; label: string; code: string }> = [
   { key: 'overview', titleZh: '项目概览', label: 'Overview', code: '01' },
@@ -151,6 +151,7 @@ function Portal({
   onLogout: () => Promise<void>
 }) {
   const [view, setView] = useState<EngagementView | null>(null)
+  const [attestation, setAttestation] = useState<PortalAttestation | null>(null)
   const [logoutBusy, setLogoutBusy] = useState(false)
   const [logoutError, setLogoutError] = useState('')
   const [loadError, setLoadError] = useState('')
@@ -161,8 +162,12 @@ function Portal({
   const reload = useCallback(async () => {
     setLoading(true)
     try {
-      const v = await api.getEngagement()
+      const [v, attRes] = await Promise.all([
+        api.getEngagement(),
+        api.getAttestation().catch(() => null),
+      ])
       setView(v)
+      setAttestation(attRes)
       setLoadError('')
     } catch (err) {
       setLoadError(errorText(err))
@@ -246,7 +251,7 @@ function Portal({
         {view && (
           <PortalPageFrame pageKey={page}>
             {loadError && <div className="flash is-bad">{loadError}</div>}
-            {page === 'overview' && <OverviewPage view={view} session={session} />}
+            {page === 'overview' && <OverviewPage view={view} session={session} attestation={attestation} />}
             {page === 'requirements' && <RequirementsPage view={view} session={session} act={act} />}
             {page === 'evidence' && <EvidencePage view={view} />}
             {page === 'requests' && (
@@ -264,12 +269,10 @@ function Portal({
   )
 }
 
-function OverviewPage({ view, session }: { view: EngagementView; session: SessionView }) {
+function OverviewPage({ view, session, attestation }: { view: EngagementView; session: SessionView; attestation: PortalAttestation | null }) {
   const d = useMemo(() => derivePortalMetrics(view), [view])
   const steps = view.lifecycle?.customer_steps ?? []
   const stepIdx = view.lifecycle?.customer_index ?? -1
-  const list = computeTodos(view, session, d)
-
   return (
     <div className="grid">
       <Panel title="交付阶段" code="STG">
@@ -283,9 +286,7 @@ function OverviewPage({ view, session }: { view: EngagementView; session: Sessio
               </li>
             ))}
           </ol>
-        ) : (
-          <Empty text="交付阶段未知" />
-        )}
+        ) : <Empty text="交付阶段未知" />}
         {stepIdx < 0 && <Empty text="交付阶段未知：当前步骤未映射" />}
       </Panel>
       <OverviewSummaryCards
@@ -296,9 +297,10 @@ function OverviewPage({ view, session }: { view: EngagementView; session: Sessio
         acTotal={d.acIds.length}
         validEvidence={d.validEvidence}
         pendingAcCount={d.pendingAc.length}
-        todoList={list}
+        todoList={computeTodos(view, session, d)}
         goLiveStateLabel={(st) => GO_LIVE_STATE[st] || st}
       />
+      <GovernanceAttestationCard attestation={attestation} />
     </div>
   )
 }

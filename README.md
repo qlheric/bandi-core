@@ -1,8 +1,8 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v2.2.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角交付 OS：具备**内核最小三槽位可插拔能力包体系**（内核四眼信任登记表 + 单入口原子不可变插件快照 + 单调收紧 `requires_local_only` + 物理工具白名单钳制 + `ToolReceipt v1.0` 落盘前 PII 硬拦截与读时绑定冻结 + `ac_worker` `system_prompt` 独立通道 Rubric 注入与显式 `ac-ai-review`）、全局「待我处理」注意力收件箱与 4 动态工位工作台（`fde-ui` + `fde-portal` 双端统一 `motion/react` `LazyMotion` 动效与 Node CDP CLS/帧预算门禁）、有界异步 `WorkerRuntime` + 可插拔标准化 `WorkerAdapter` SPI（L2/L3 入口 fail-closed 强锁本地，L1 开放受控插件契约）、只读自动仓库考古生成三态事实与 ARD 草案、上下文约束下 AC 级 AI 员工后台执行 + 折叠 Transcript + 真·跨模型家族只读 AI 实审（`review-artifact.md` + SHA-256 绑定事件账）与独立人类四眼签认晋升 Evidence、离线单文件安全 HTML 原型沙箱试看（`<iframe srcDoc sandbox="allow-scripts">` 禁同源 + HTMLParser 零外链 CSP 注入）、买方冻结基准与外部只读回执验真（`DataQualityReceipt v1.0` / `VendorEvalReceipt v1.0` / `ToolReceipt v1.0`）、供应商红黄绿准入治理、带 SoD 的 L3 独立复核签认、单文件离线 ALCOA+ 合规证据包与框架无关便携知识资产包，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v2.3.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角交付 OS：具备**内核最小三槽位可插拔能力包体系**（内核四眼信任登记表 + 单入口原子不可变插件快照 + 单调收紧 `requires_local_only` + 物理工具白名单钳制 + `ToolReceipt v1.0` 落盘前 PII 硬拦截与读时绑定冻结 + `ac_worker` `system_prompt` 独立通道 Rubric 注入与本地推理模型 `<think>` 剥离 / `reasoning_effort` 标准化适配）、双前端可插拔能力包与只读脱敏客户治理证明（`PluginMountPanel`、`AcWorkerPanel` `verifier_mode`/Rubric/漂移徽章、`VendorGovernancePanel` `ToolReceipt` 接入 + `fde-portal` 独立只读 `GET /api/portal/attestation` 零改动审批快照 SHA）、全局「待我处理」注意力收件箱与 4 动态工位工作台（`fde-ui` + `fde-portal` 双端统一 `motion/react` `LazyMotion` 动效与 Node CDP CLS/帧预算门禁）、有界异步 `WorkerRuntime` + 可插拔标准化 `WorkerAdapter` SPI（L2/L3 入口 fail-closed 强锁本地，L1 开放受控插件契约）、只读自动仓库考古生成三态事实与 ARD 草案、上下文约束下 AC 级 AI 员工后台执行 + 折叠 Transcript + 真·跨模型家族只读 AI 实审（`review-artifact.md` + SHA-256 绑定事件账）与独立人类四眼签认晋升 Evidence、离线单文件安全 HTML 原型沙箱试看（`<iframe srcDoc sandbox="allow-scripts">` 禁同源 + HTMLParser 零外链 CSP 注入）、买方冻结基准与外部只读回执验真（`DataQualityReceipt v1.0` / `VendorEvalReceipt v1.0` / `ToolReceipt v1.0`）、供应商红黄绿准入治理、带 SoD 的 L3 独立复核签认、单文件离线 ALCOA+ 合规证据包与框架无关便携知识资产包，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v2.2.0`）**。
+> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v2.3.0`）**。
 > 完整版本演进见 [`CHANGELOG.md`](CHANGELOG.md)；品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 > 快速体验：离线双击打开 [`docs/showcase/index.html`](docs/showcase/index.html)（交互展示页与策略仿真台）或 [`docs/showcase/architecture.html`](docs/showcase/architecture.html)（全屏架构图谱），或按 [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) 运行 5 分钟零外部客户数据现场 Demo。
 
@@ -20,10 +20,14 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v2.2.0`）
+## 2. 当前版本与里程碑进度（`v2.3.0`）
 
-- **当前正式版本**：**`v2.2.0`**（2026-12-26，tag `v2.2.0` 指向 `a2e49fc`，承接 `v2.1.0` `529a191`；零新增第三方依赖，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
-- **最新里程碑跃迁（`v2.2.0` + `v2.1.0` + `v2.0.0`）**：
+- **当前开发/预发布版本**：**`v2.3.0`**（2026-12-26，承接 `v2.2.0` `84b65a0`；零新增第三方依赖，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
+- **最新里程碑跃迁（`v2.3.0` + `v2.2.0` + `v2.1.0`）**：
+  - **`v2.3.0`（私有化本地模型 L3 实测闭环 · 双前端治理可见性 · 独立 Portal 脱敏证明）**：
+    - **本地 OpenAI-compatible 推理模型标准化适配（`v2/fde/local_executor.py` + `v2/fde/ac_worker.py`）**：纯标准库支持 `<think>...</think>` 思考块自动剥离与 `BANDI_LOCAL_LLM_REASONING_EFFORT`（`none|low|medium|high`）透传（零 `ollama` Python 依赖），并在本机单卡 RTX 5070 8GB（`qwen3:8b`）跑通真实 `ac-ai-review --require-llm`（8 份 Rubric 注入、`max_steps=4` 多步只读循环）与 32 题药企封存盲测对拍（裸跑 `12/32=37.50%`/5 红线 → 搭配外骨骼 ToolForge 2 件 AST 只读微工具升至 `27/32=84.38%`/**0 红线**）；
+    - **双前端轻量高价值治理可见性（`fde-ui` + `fde-portal`）**：`fde-ui` 新增 `PluginMountPanel.tsx`（可插拔能力包快照哈希、`requires_local_only` 隔离锁、`ToolReceipt` 验真账与损坏/未信任阻断告警）、升级 `AcWorkerPanel.tsx`（展示 `verifier_mode`、`applied_rubric_ids` 与 `plugin_drift_between_exec_and_review` 漂移徽章）与 `VendorGovernancePanel.tsx`（支持 `ToolReceipt v1.0` 导入与挂载态显示），懒加载重型面板确保主包 `158.38 kB` gzip（≤ `163.02 kB` 预算）；
+    - **Client Portal 独立脱敏只读治理证明（`GET /api/portal/attestation`）**：严格独立于 `GET /api/portal/engagement`（客户审批快照 SHA 100% 零漂移），仅暴露能力包 ID/版本/`content_sha256`/`requires_local_only`、合规口径与脱敏回执聚合计数，严禁泄露内部 Rubric 正文、宿主机路径或供应商治理域；`fde-portal` 主包 `100.78 kB` gzip（≤ `107.17 kB` 预算），三方 Schema 契约同步锁入 `plugin_mount` 可选子域（`72/72` 需求追溯全覆盖）。
   - **`v2.2.0`（内核最小三槽位 · 可插拔能力包底座）**：
     - **Slot 2 · 内核四眼信任白名单与单入口不可变插件快照（`v2/fde/plugin_mount.py`）**：内核侧独立维护 `trusted-plugins.json`（强制 `reviewed_by != actor` 四眼登记）、单锁不可变 `plugins/snapshots/<sha>.json` + 原子 `plugins/active-mount.json`（彻底免疫 UI 保存 `SolutionManifest` 覆写），单调收紧 `requires_local_only`（统一接管 `dispatch_bridge`、`worker_spi` 与 `worker_runtime` 入队/启动双重复核）、物理工具白名单钳制（`local_executor` schema+执行双拦截）、3 档 Rubric 字节上限（3 KB / 12 KB / 16 KB）与四眼卸载保留历史快照；
     - **Slot 1 · `ToolReceipt v1.0` 防伪通用工具回执（`v2/fde/external_receipts.py`）**：落盘 `raw/` 前执行严格 JSON（禁重复键）与递归键+值 PII/密钥/宿主机路径硬拦截、规范 `command_digest` 重算、结构化 `negative_control` 对照、`WARN→unverified` / `BLOCK→rejected` 阻断发布、以及导入时绑定快照冻结（卸载/升级后历史回执不假崩）；
