@@ -158,12 +158,13 @@ def serve_system_edge_status(handler: Any) -> None:
 
 
 def serve_system_ha_status(handler: Any) -> None:
-    """`GET /api/fde/system/ha-status` —— 返回存储后端（File-First vs PostgreSQL Active-Active）与 WASM 沙箱态势。"""
+    """`GET /api/fde/system/ha-status` —— 返回存储后端（File-First vs PostgreSQL Active-Active）、WASM 沙箱与边缘宿主机体检态势。"""
     handler._send_json(
         200,
         {
             "storage": fde_repo_mod.storage_backend_status(Path(handler.app.data_dir)),
             "wasm_sandbox": fde_wasm_mod.sandbox_status(),
+            "edge_doctor": fde_edge_mod.run_edge_doctor(data_dir=None, ports=(), airgap=False),
         },
     )
 

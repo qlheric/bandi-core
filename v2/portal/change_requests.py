@@ -193,12 +193,34 @@ def load_standard_catalog(data_dir: Path) -> dict[str, Any] | None:
     return {"version": version.strip(), "entries": entries}
 
 
-def _save(data_dir: Path, cr: ChangeRequest) -> None:
+def _save(data_dir: Path, cr: ChangeRequest, *, expected_version: int | None = None) -> None:
     repo = store._ha_repo(data_dir)
     if repo is not None:
-        repo.put_document("portal_cr", f"{cr.engagement_id}:{cr.cr_id}", cr.engagement_id, cr.as_dict())
+        repo.put_document(
+            "portal_cr",
+            f"{cr.engagement_id}:{cr.cr_id}",
+            cr.engagement_id,
+            cr.as_dict(),
+            expected_version=expected_version,
+        )
         return
     store._write_json(_path(data_dir, cr.engagement_id, cr.cr_id), cr.as_dict())
+
+
+def _load_cr_with_version(data_dir: Path, engagement_id: str, cr_id: str) -> tuple[ChangeRequest, int | None]:
+    eid = _check_engagement(engagement_id)
+    if not store.is_safe_id(str(cr_id or "")):
+        raise ChangeRequestError("not_found", f"CR 不存在：{cr_id}")
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        data, ver = repo.get_document_with_version("portal_cr", f"{eid}:{cr_id}")
+        if data is None:
+            raise ChangeRequestError("not_found", f"CR 不存在：{cr_id}")
+        try:
+            return ChangeRequest.from_dict(data), ver
+        except TypeError as exc:
+            raise ChangeRequestError("corrupt", f"CR 字段缺失：{cr_id}") from exc
+    return load_change_request(data_dir, engagement_id, cr_id), None
 
 
 def load_change_request(data_dir: Path, engagement_id: str, cr_id: str) -> ChangeRequest:
@@ -367,43 +389,52 @@ def assess_change_request(
     if not impact:
         raise ChangeRequestError("invalid", "impact_analysis 不能为空")
 
+    from v2.fde import pg_repository as fde_pg_repo
+
     with store.portal_process_lock(data_dir):
-        cr = load_change_request(data_dir, engagement_id, cr_id)
-        if cr.status != "requested":
-            raise ChangeRequestError("invalid_state", f"仅 requested 可评估，当前 {cr.status}")
-        stamp = _iso(ts)
-        if risk_tier == "standard":
-            ref = catalog_ref.strip() if isinstance(catalog_ref, str) else ""
-            ver = catalog_version.strip() if isinstance(catalog_version, str) else ""
-            if not ref or not ver:
-                raise ChangeRequestError("standard_not_preauthorized",
-                                         "standard 档必须提供 catalog_ref 与 catalog_version")
-            catalog = load_standard_catalog(data_dir)   # 损坏 → corrupt 上抛（fail-closed）
-            if catalog is None:
-                raise ChangeRequestError("standard_not_preauthorized",
-                                         "标准预授权目录不存在，standard 档不可预授权")
-            if catalog["version"] != ver:
-                raise ChangeRequestError("standard_not_preauthorized",
-                                         "catalog_version 与标准预授权目录版本不符")
-            if not any(e["id"] == ref and e.get("enabled") is not False
-                       for e in catalog["entries"]):
-                raise ChangeRequestError("standard_not_preauthorized",
-                                         f"catalog_ref 未命中已启用的预授权条目：{ref}")
-            entry = {"step": "preauthorized", "email": email, "role": ASSESSOR_ROLE,
-                     "approval_role": "", "decision": "approved", "comment": "", "at": stamp,
-                     "catalog_ref": ref, "catalog_version": ver}
-            cr = replace(cr, status="approved", risk_tier=risk_tier, impact_analysis=impact,
-                         assessed_by=email, updated_at=stamp, catalog_ref=ref,
-                         catalog_version=ver, approvals=cr.approvals + (entry,))
-            action = "change_request_preapproved"
-        else:
-            cr = replace(cr, status="pending_approval", risk_tier=risk_tier, impact_analysis=impact,
-                         assessed_by=email, updated_at=stamp)
-            action = "change_request_assessed"
-        _save(data_dir, cr)
-        _audit(data_dir, action=action, cr=cr, actor_email=email, actor_role=actor_role,
-               result=cr.status, detail={"risk_tier": risk_tier}, ts=ts)
-    return cr
+        for _attempt in range(3):
+            cr, ver = _load_cr_with_version(data_dir, engagement_id, cr_id)
+            if cr.status != "requested":
+                raise ChangeRequestError("invalid_state", f"仅 requested 可评估，当前 {cr.status}")
+            stamp = _iso(ts)
+            if risk_tier == "standard":
+                ref = catalog_ref.strip() if isinstance(catalog_ref, str) else ""
+                ver_s = catalog_version.strip() if isinstance(catalog_version, str) else ""
+                if not ref or not ver_s:
+                    raise ChangeRequestError("standard_not_preauthorized",
+                                             "standard 档必须提供 catalog_ref 与 catalog_version")
+                catalog = load_standard_catalog(data_dir)   # 损坏 → corrupt 上抛（fail-closed）
+                if catalog is None:
+                    raise ChangeRequestError("standard_not_preauthorized",
+                                             "标准预授权目录不存在，standard 档不可预授权")
+                if catalog["version"] != ver_s:
+                    raise ChangeRequestError("standard_not_preauthorized",
+                                             "catalog_version 与标准预授权目录版本不符")
+                if not any(e["id"] == ref and e.get("enabled") is not False
+                           for e in catalog["entries"]):
+                    raise ChangeRequestError("standard_not_preauthorized",
+                                             f"catalog_ref 未命中已启用的预授权条目：{ref}")
+                entry = {"step": "preauthorized", "email": email, "role": ASSESSOR_ROLE,
+                         "approval_role": "", "decision": "approved", "comment": "", "at": stamp,
+                         "catalog_ref": ref, "catalog_version": ver_s}
+                cr = replace(cr, status="approved", risk_tier=risk_tier, impact_analysis=impact,
+                             assessed_by=email, updated_at=stamp, catalog_ref=ref,
+                             catalog_version=ver_s, approvals=cr.approvals + (entry,))
+                action = "change_request_preapproved"
+            else:
+                cr = replace(cr, status="pending_approval", risk_tier=risk_tier, impact_analysis=impact,
+                             assessed_by=email, updated_at=stamp)
+                action = "change_request_assessed"
+            try:
+                _save(data_dir, cr, expected_version=ver)
+            except fde_pg_repo.HaStorageError as exc:
+                if exc.code == "version_conflict" and _attempt < 2:
+                    continue
+                raise ChangeRequestError("invalid_state", "变更单状态发生并发冲突，请刷新后重试") from None
+            _audit(data_dir, action=action, cr=cr, actor_email=email, actor_role=actor_role,
+                   result=cr.status, detail={"risk_tier": risk_tier}, ts=ts)
+            return cr
+    raise ChangeRequestError("invalid_state", "变更单评估发生并发冲突")
 
 
 # ---------------------------------------------------------------- 决定
@@ -465,38 +496,47 @@ def decide_change_request(
     email = _clean_email(actor_email)
     approval_role = str(approval_role or "").strip()
 
-    with store.portal_process_lock(data_dir):
-        cr = load_change_request(data_dir, engagement_id, cr_id)
-        if cr.status in TERMINAL_STATUSES:
-            raise ChangeRequestError("already_decided", f"CR 已是终态：{cr.status}")
-        if cr.status != "pending_approval":
-            raise ChangeRequestError("invalid_state", f"仅 pending_approval 可决定，当前 {cr.status}")
-        if email == cr.submitted_by_email:
-            raise ChangeRequestError("self_approval_forbidden", "提交人不能决定自己的 CR")
-        step, completes = _resolve_step(cr, email, actor_role, approval_role)
+    from v2.fde import pg_repository as fde_pg_repo
 
-        stamp = _iso(ts)
-        entry = {"step": step, "email": email, "role": actor_role, "approval_role": approval_role,
-                 "decision": decision, "comment": str(comment or ""), "at": stamp}
-        if decision == "rejected":
-            new_status = "rejected"
-        elif completes:
-            new_status = "approved"
-        else:
-            new_status = "pending_approval"
-        updates: dict[str, Any] = {"status": new_status, "updated_at": stamp,
-                                   "approvals": cr.approvals + (entry,)}
-        # TASK-087：紧急 CR 最终批准（客户票完成）时记录放行时间 + 24h 复盘期限；已有 due 不改写
-        if new_status == "approved" and cr.risk_tier == "emergency" and not cr.post_review_due_at:
-            updates["post_review_due_at"] = _iso(ts + timedelta(hours=POST_REVIEW_HOURS))
-        cr = replace(cr, **updates)
-        _save(data_dir, cr)
-        _audit(data_dir, action="change_request_decision", cr=cr, actor_email=email,
-               actor_role=actor_role, result=decision,
-               detail={"step": step, "approval_role": approval_role, "risk_tier": cr.risk_tier,
-                       "status": new_status},
-               ts=ts)
-    return cr
+    with store.portal_process_lock(data_dir):
+        for _attempt in range(3):
+            cr, ver = _load_cr_with_version(data_dir, engagement_id, cr_id)
+            if cr.status in TERMINAL_STATUSES:
+                raise ChangeRequestError("already_decided", f"CR 已是终态：{cr.status}")
+            if cr.status != "pending_approval":
+                raise ChangeRequestError("invalid_state", f"仅 pending_approval 可决定，当前 {cr.status}")
+            if email == cr.submitted_by_email:
+                raise ChangeRequestError("self_approval_forbidden", "提交人不能决定自己的 CR")
+            step, completes = _resolve_step(cr, email, actor_role, approval_role)
+
+            stamp = _iso(ts)
+            entry = {"step": step, "email": email, "role": actor_role, "approval_role": approval_role,
+                     "decision": decision, "comment": str(comment or ""), "at": stamp}
+            if decision == "rejected":
+                new_status = "rejected"
+            elif completes:
+                new_status = "approved"
+            else:
+                new_status = "pending_approval"
+            updates: dict[str, Any] = {"status": new_status, "updated_at": stamp,
+                                       "approvals": cr.approvals + (entry,)}
+            # TASK-087：紧急 CR 最终批准（客户票完成）时记录放行时间 + 24h 复盘期限；已有 due 不改写
+            if new_status == "approved" and cr.risk_tier == "emergency" and not cr.post_review_due_at:
+                updates["post_review_due_at"] = _iso(ts + timedelta(hours=POST_REVIEW_HOURS))
+            cr = replace(cr, **updates)
+            try:
+                _save(data_dir, cr, expected_version=ver)
+            except fde_pg_repo.HaStorageError as exc:
+                if exc.code == "version_conflict" and _attempt < 2:
+                    continue
+                raise ChangeRequestError("invalid_state", "变更单审批发生并发冲突，请刷新后重试") from None
+            _audit(data_dir, action="change_request_decision", cr=cr, actor_email=email,
+                   actor_role=actor_role, result=decision,
+                   detail={"step": step, "approval_role": approval_role, "risk_tier": cr.risk_tier,
+                           "status": new_status},
+                   ts=ts)
+            return cr
+    raise ChangeRequestError("invalid_state", "变更单审批发生并发冲突")
 
 
 # ---------------------------------------------------------------- 紧急变更 24h 复盘（TASK-087）
@@ -562,25 +602,34 @@ def record_post_review(
     if not refs:
         raise ChangeRequestError("invalid", "evidence_refs 至少需要一条非空引用")
 
+    from v2.fde import pg_repository as fde_pg_repo
+
     with store.portal_process_lock(data_dir):
-        cr = load_change_request(data_dir, engagement_id, cr_id)
-        if cr.risk_tier != "emergency" or cr.status != "approved" or not cr.post_review_due_at:
-            raise ChangeRequestError(
-                "invalid_state", "仅已批准且带复盘期限的 emergency CR 可登记复盘")
-        if cr.post_review:
-            raise ChangeRequestError("invalid_state", "该紧急 CR 已登记过复盘，不可重复覆盖")
-        stamp = _iso(ts)
-        post_review = {"summary": summary_s, "evidence_refs": list(refs),
-                       "reviewed_by": email, "reviewed_at": stamp}
-        cr = replace(cr, post_review=post_review, updated_at=stamp)
-        _save(data_dir, cr)
-        _audit(data_dir, action="emergency_post_review_recorded", cr=cr, actor_email=email,
-               actor_role=actor_role, result="ok",
-               detail={"evidence_ref_count": len(refs),
-                       "post_review_due_at": cr.post_review_due_at,
-                       "overdue": _due_overdue(cr.post_review_due_at, ts)},
-               ts=ts)
-    return cr
+        for _attempt in range(3):
+            cr, ver = _load_cr_with_version(data_dir, engagement_id, cr_id)
+            if cr.risk_tier != "emergency" or cr.status != "approved" or not cr.post_review_due_at:
+                raise ChangeRequestError(
+                    "invalid_state", "仅已批准且带复盘期限的 emergency CR 可登记复盘")
+            if cr.post_review:
+                raise ChangeRequestError("invalid_state", "该紧急 CR 已登记过复盘，不可重复覆盖")
+            stamp = _iso(ts)
+            post_review = {"summary": summary_s, "evidence_refs": list(refs),
+                           "reviewed_by": email, "reviewed_at": stamp}
+            cr = replace(cr, post_review=post_review, updated_at=stamp)
+            try:
+                _save(data_dir, cr, expected_version=ver)
+            except fde_pg_repo.HaStorageError as exc:
+                if exc.code == "version_conflict" and _attempt < 2:
+                    continue
+                raise ChangeRequestError("invalid_state", "紧急变更复盘登记发生并发冲突，请重试") from None
+            _audit(data_dir, action="emergency_post_review_recorded", cr=cr, actor_email=email,
+                   actor_role=actor_role, result="ok",
+                   detail={"evidence_ref_count": len(refs),
+                           "post_review_due_at": cr.post_review_due_at,
+                           "overdue": _due_overdue(cr.post_review_due_at, ts)},
+                   ts=ts)
+            return cr
+    raise ChangeRequestError("invalid_state", "紧急变更复盘登记发生并发冲突")
 
 
 def emergency_post_review_state(

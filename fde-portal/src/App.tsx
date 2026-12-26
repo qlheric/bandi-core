@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as api from './api'
 import { usePortalStream } from './usePortalStream'
 import { AC_STATE, approvalRoleLabel, computeNextStep, computeTodos, derivePortalMetrics, fmtTime, GO_LIVE_STATE, roleLabel, shortSha } from './portalHelpers'
-import { ArdDocumentCard, ChangeRequestForm, ChangeRequestList, Empty, ErrorPanel, EvidencePage, GoLiveRejectBox, GoLiveSteps, GovernanceAttestationCard, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalConfirmDialog, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, Splash, StateChip, UploadZone } from './portalPages'
+import { ArdDocumentCard, ChangeRequestForm, ChangeRequestList, Empty, ErrorPanel, EvidencePage, GoLiveRejectBox, GoLiveSteps, GovernanceAttestationCard, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalConfirmDialog, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, SIGNATURE_MEANING_LABELS, SignatureMeaningField, Splash, StateChip, UploadZone } from './portalPages'
 import { PortalGateSplash } from './PortalAuthGate'
 import type { PortalAct } from './portalPages'
 import type { AcStatus, Decision, EngagementView, PageKey, PortalAttestation, SessionView } from './types'
@@ -351,6 +351,7 @@ function RequirementsPage({ view, session, act }: { view: EngagementView; sessio
                 verification={ac.verification}
                 status={statuses[ac.ac_id]}
                 canDecide={isApprover}
+                signerName={session.name || session.email}
                 act={act}
                 snapshotSha={view.snapshot_sha256}
               />
@@ -368,6 +369,7 @@ function AcRow({
   verification,
   status,
   canDecide,
+  signerName,
   act,
   snapshotSha,
 }: {
@@ -376,18 +378,21 @@ function AcRow({
   verification: string
   status?: AcStatus
   canDecide: boolean
+  signerName: string
   act: PortalAct
   snapshotSha: string
 }) {
   const [comment, setComment] = useState('')
+  const [meaning, setMeaning] = useState('approval')
   const [busy, setBusy] = useState(false)
   const [pendingDecision, setPendingDecision] = useState<Decision | null>(null)
   const state = status?.state || 'pending'
 
   const decide = async (decision: Decision) => {
     setBusy(true)
+    const chosenMeaning = decision === 'rejected' ? 'rejection' : meaning
     const ok = await act(
-      () => api.decideAc(acId, snapshotSha, decision, comment.trim()),
+      () => api.decideAc(acId, snapshotSha, decision, comment.trim(), chosenMeaning, signerName),
       `${acId} 已${decision === 'approved' ? '批准' : '驳回'}`,
     )
     setBusy(false)
@@ -405,7 +410,8 @@ function AcRow({
           <StateChip state={state} label={AC_STATE[state] || state} />{' '}
           {status?.latest && (
             <span className="mono small dim">
-              {status.latest.approver} · {fmtTime(status.latest.at)}
+              {status.latest.signer_display_name || status.latest.approver} · {fmtTime(status.latest.at)}
+              {status.latest.signature_meaning ? ` · ${SIGNATURE_MEANING_LABELS[status.latest.signature_meaning] || status.latest.signature_meaning}` : ''}
             </span>
           )}
         </div>
@@ -435,6 +441,9 @@ function AcRow({
                 ? '驳回意见将绑定当前快照并写入不可篡改审批记录，无法直接撤销；需 FDE 整改并发布新版本快照后重新审阅。'
                 : '批准决定将绑定当前快照并写入不可篡改归档记录，不可直接撤销；如需调整须提交变更请求（CR）或由 FDE 发布新版本重审。'
             }
+            extraContent={pendingDecision && (
+              <SignatureMeaningField value={meaning} onChange={setMeaning} signerName={signerName} decision={pendingDecision} disabled={busy} />
+            )}
             detailNote={`快照指纹 ${shortSha(snapshotSha)}${comment.trim() ? ` · 备注：${comment.trim().slice(0, 80)}` : ' · 未填备注'}`}
             confirmLabel={pendingDecision === 'rejected' ? '确认驳回并归档' : '确认批准并归档'}
             tone={pendingDecision === 'rejected' ? 'bad' : 'ok'}
@@ -460,6 +469,7 @@ function GoLiveZone({ view, session, reload, act }: { view: EngagementView; sess
 
   const [challengeId, setChallengeId] = useState('')
   const [otpCode, setOtpCode] = useState('')
+  const [goLiveMeaning, setGoLiveMeaning] = useState(() => (myStep === 'risk' ? 'risk_signoff' : 'approval'))
   const [otpNote, setOtpNote] = useState('')
   const [otpError, setOtpError] = useState('')
   const [otpExpiresAt, setOtpExpiresAt] = useState<number | null>(null)
@@ -515,7 +525,7 @@ function GoLiveZone({ view, session, reload, act }: { view: EngagementView; sess
     setOtpError('')
     setOtpNote('')
     try {
-      await api.decideGoLive(view.snapshot_sha256, 'approved', '', challengeId, otpCode)
+      await api.decideGoLive(view.snapshot_sha256, 'approved', '', challengeId, otpCode, goLiveMeaning, session.name || session.email)
       setChallengeId('')
       setOtpCode('')
       setOtpExpiresAt(null)
@@ -568,6 +578,7 @@ function GoLiveZone({ view, session, reload, act }: { view: EngagementView; sess
                 onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
               />
             </label>
+            <SignatureMeaningField value={goLiveMeaning} onChange={setGoLiveMeaning} signerName={session.name || session.email} disabled={approving} />
             <div className="btn-row">
               <button type="button" className="btn btn-ok" disabled={approving || sending || !challengeId || !api.isOtpCode(otpCode)} onClick={() => void approve()}>
                 {approving ? '批准中…' : `以${approvalRoleLabel(myStep)}身份批准 Go-Live`}
@@ -578,7 +589,7 @@ function GoLiveZone({ view, session, reload, act }: { view: EngagementView; sess
           </div>
         )}
         {isApprover && myStep && myTurn && <GoLiveRejectBox snapshotSha={view.snapshot_sha256} stepLabel={approvalRoleLabel(myStep)} act={act} />}
-        <div className="dim small">说明：此处为业务流程批准记录，不构成法律电子签名。</div>
+        <div className="dim small">说明：本门户提供 21 CFR Part 11 §11.50 签名含义与三要素显现技术控制，须配合甲方 QMS SOP 使用，不构成法定监管认证。</div>
       </div>
     </Panel>
   )

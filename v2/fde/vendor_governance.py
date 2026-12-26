@@ -81,7 +81,7 @@ def _same_identity(a: str, b: str) -> bool:
 
 def _ensure_engagement_exists(data_dir: Path, engagement_id: str) -> str:
     eid = store.validate_safe_id(engagement_id, "engagement_id")
-    if not (store.engagement_dir(Path(data_dir), eid) / "engagement.json").is_file():
+    if not store.engagement_exists(Path(data_dir), eid):
         raise VendorGovernanceError("not_found", f"Engagement 不存在：{eid}")
     return eid
 

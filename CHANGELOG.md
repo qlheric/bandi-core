@@ -3,6 +3,25 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v3.3.0] - 2026-12-27
+
+### Legacy Retirement & Weight Loss, PostgreSQL Pool & HA Hardening, Enterprise MCP, Rust Edge Ops & Pharma Part 11/CSA
+- **Legacy Feishu & Old Console Formal Retirement (`v2/fde/http_app.py`, `scripts/audit_legacy_retirement.py`, `.github/workflows/ci.yml`, `AGENTS.md`)**:
+  - Migrated all 31 FDE/Portal unit tests and 7 browser E2E tests off `v2.console.server` onto pure `v2.fde.http_app` (`FdeApp`/`make_fde_server`), adding native FDE-routed `POST /api/dispatch` + `GET /api/jobs/{job_id}` and fixing a blocking-read slowloris defect in `portal_only` write rejection.
+  - Formally retired 126 legacy files (~50,500+ LOC): `v2/touch/`, 35 unused `v2/console/*.py` (including `server.py`), 7 legacy static console UI assets, 15 legacy scripts, 58 pure-legacy unit tests, and optional `[legacy-feishu]` (`lark-oapi`), while keeping minimal `v2/bridge/` + `v2/chain.py` so `vendor/**` (`48/48`), `tests/conformance/`, and `tests/integration/` remain 100% intact.
+  - Consolidated CI into a single fast job guarded by `scripts/audit_legacy_retirement.py --check-retired-clean` (AST guard catching both absolute and relative imports of retired modules).
+- **PostgreSQL Connection Pool, Composite Indexes, TTL GC, Portal CAS & 12 HA Leak Fixes (`v2/fde/pg_repository.py`, `v2/fde/otel_genai_metrics.py`, `v2/portal/*`, `v2/fde/*`)**:
+  - Added `psycopg-pool>=3.2` strictly to optional `[postgres]` extra and `deploy/Dockerfile` (zero impact on default `file` mode), with bounded `ConnectionPool` (`min_size=1, max_size=8` tunable via env), transaction-local parameterized `statement_timeout`, clean rollback on read release, `PoolTimeout` handling, and Prometheus `bandi_pg_pool_connections` / `bandi_pg_pool_timeouts_total` metrics.
+  - Evolved PostgreSQL schema to `bandi-pg-ha/1.2` with 64-bit `pg_advisory_xact_lock(hashtextextended(...))`, idempotent `lookup_hash` & `expires_at` columns + `fillfactor=85` + composite indexes (`idx_bandi_kv_lookup`, `idx_bandi_kv_expires`), O(1) Portal session/snapshot lookups with self-healing backfill, bounded TTL GC, optimistic CAS loops on Portal snapshots/CRs/approvals (`portal_approval_fence`), and HA-aware `store.engagement_exists()` / `list_engagement_ids()` closing all 12 local `engagement.json.is_file()` disk-check leaks.
+- **Enterprise MCP Streamable HTTP (`v2/fde/mcp_streamable_http.py`, `v2/fde/asgi_app.py`)**:
+  - Added RFC 9728 `GET /.well-known/oauth-protected-resource` (and `/mcp` alias, 404 when `portal_only=True`) and `401 WWW-Authenticate: Bearer resource_metadata=...` challenges on `/mcp`.
+  - Added `expires_at` + bounded TTL GC on `mcp_session`, plus `NO_CONTENT` sanitized invocation logging (`record_mcp_invocation`, `list_mcp_invocations`) exposed via `GET /api/fde/system/mcp-invocations` (auth + `engagement_scopes` filtered).
+- **Zero-Crate Native Rust `bandi-edge v2.1.0` (`rust/bandi-edge/`, `v2/fde/edge_bridge.py`, `v2/fde/preflight.py`, `v2/console/fde_routes_v25.py`)**:
+  - Maintained **0 external crates**, `#![forbid(unsafe_code)]`, and `< 600 KB` release size (`567 KiB`), adding `bandi-edge doctor` (read-only host/air-gap/storage/port diagnostics wired into zero-write `preflight` and `/api/fde/system/ha-status`) and `bandi-edge support-bundle` (pure-Rust CRC-32 STORE ZIP with fail-closed `.env`/`*.key`/`*.pem`/`raw/`/`uploads/` exclusion and line-level PII/secret scrubbing).
+- **Pharma 21 CFR Part 11 §11.50 Electronic Signature Controls, FDA CSA Risk Tiers & Dual-Frontend Synergy (`v2/portal/approvals.py`, `v2/portal/http_api.py`, `v2/fde/models.py`, `v2/fde/writer.py`, `v2/fde/handover_bundle.py`, `fde-portal/`, `fde-ui/`)**:
+  - Added validated `signature_meaning` enum (`review|approval|qa_release|risk_signoff|rejection`) and `signer_display_name` to AC & Go-Live sign-offs (mapping invalid values to `400 signature_meaning_invalid`), HA-aware event export & `part11_technical_controls` + `csa_risk_summary` sections in ALCOA+ compliance packs (honestly preserving `regulatory_certification=false`), and optional `csa_risk_tier` (`direct_gxp_high|indirect_medium|support_low`) on `AcceptanceCriterion`.
+  - Updated `fde-portal` with semantic Part 11 signature meaning picker & three-element manifestation inside native `<dialog>` confirmation (`103.74 kB` gzip, `App.tsx` `596` lines `< 600`) and lazy-loaded CSA selectors/badges + PG pool & `bandi-edge doctor` telemetry in `fde-ui` (`109.35 kB` gzip, zero `localStorage`, zero schema drift).
+
 ## [v3.2.0] - 2026-12-27
 
 ### Guided/Expert Dual UX, Deterministic Offline FDE Copilot, Portal Live SSE & Parallel Legacy Test Partition

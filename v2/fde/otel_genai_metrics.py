@@ -88,6 +88,13 @@ class OTelGenAIMetricsRegistry:
         self._wasm_fuel_total: int = 0
         self._wasm_dur: _HistogramEntry = _HistogramEntry()
         self._storage_ops: dict[tuple[str, str, str], int] = {}
+        self._pg_pool_gauges: dict[str, int] = {
+            "pool_size": 0,
+            "pool_available": 0,
+            "requests_waiting": 0,
+            "max_size": 0,
+        }
+        self._pg_pool_timeouts: int = 0
 
     def reset(self) -> None:
         with self._lock:
@@ -100,6 +107,13 @@ class OTelGenAIMetricsRegistry:
             self._wasm_fuel_total = 0
             self._wasm_dur = _HistogramEntry()
             self._storage_ops.clear()
+            self._pg_pool_gauges = {
+                "pool_size": 0,
+                "pool_available": 0,
+                "requests_waiting": 0,
+                "max_size": 0,
+            }
+            self._pg_pool_timeouts = 0
 
     def record_genai_operation(
         self,
@@ -181,6 +195,24 @@ class OTelGenAIMetricsRegistry:
             key = (bk_lbl, op_lbl, st_lbl)
             self._storage_ops[key] = self._storage_ops.get(key, 0) + 1
 
+    def record_pg_pool_snapshot(
+        self,
+        *,
+        pool_size: int = 0,
+        pool_available: int = 0,
+        requests_waiting: int = 0,
+        max_size: int = 0,
+    ) -> None:
+        with self._lock:
+            self._pg_pool_gauges["pool_size"] = max(0, int(pool_size))
+            self._pg_pool_gauges["pool_available"] = max(0, int(pool_available))
+            self._pg_pool_gauges["requests_waiting"] = max(0, int(requests_waiting))
+            self._pg_pool_gauges["max_size"] = max(0, int(max_size))
+
+    def record_pg_pool_timeout(self) -> None:
+        with self._lock:
+            self._pg_pool_timeouts += 1
+
     def snapshot_summary(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -192,6 +224,7 @@ class OTelGenAIMetricsRegistry:
                 "wasm_executions_total": sum(self._wasm_execs.values()),
                 "wasm_fuel_consumed_total": self._wasm_fuel_total,
                 "storage_operations_total": sum(self._storage_ops.values()),
+                "pg_pool_timeouts_total": self._pg_pool_timeouts,
             }
 
     def render_prometheus(self) -> str:
@@ -291,6 +324,18 @@ class OTelGenAIMetricsRegistry:
                     f'bandi_storage_operations_total{{backend="{_esc(bk_lbl)}",'
                     f'operation="{_esc(op_lbl)}",status="{_esc(st_lbl)}"}} {cnt}'
                 )
+
+            lines.extend([
+                "# HELP bandi_pg_pool_connections Current PostgreSQL connection pool state gauges.",
+                "# TYPE bandi_pg_pool_connections gauge",
+                f'bandi_pg_pool_connections{{state="size"}} {self._pg_pool_gauges["pool_size"]}',
+                f'bandi_pg_pool_connections{{state="available"}} {self._pg_pool_gauges["pool_available"]}',
+                f'bandi_pg_pool_connections{{state="waiting"}} {self._pg_pool_gauges["requests_waiting"]}',
+                f'bandi_pg_pool_connections{{state="max"}} {self._pg_pool_gauges["max_size"]}',
+                "# HELP bandi_pg_pool_timeouts_total Total PostgreSQL connection pool acquisition timeouts.",
+                "# TYPE bandi_pg_pool_timeouts_total counter",
+                f"bandi_pg_pool_timeouts_total {self._pg_pool_timeouts}",
+            ])
         return "\n".join(lines) + "\n"
 
 

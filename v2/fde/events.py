@@ -130,7 +130,9 @@ _STEP_BY_KEY: dict[str, dict[str, str]] = {item["key"]: item for item in lifecyc
 _RECORD_KEYS = frozenset(
     {"sequence", "event_id", "engagement_id", "event_type", "actor", "occurred_at", "payload", "prev_hash", "hash"}
 )
-_SIGNOFF_KEYS = frozenset({"scope", "target", "decision", "actor_email", "comment", "evidence_ref"})
+_SIGNOFF_KEYS = frozenset(
+    {"scope", "target", "decision", "actor_email", "comment", "evidence_ref", "signature_meaning", "signer_display_name"}
+)
 _EVIDENCE_RECORDED_KEYS = frozenset({"evidence_id", "ac_ids", "kind", "ref", "sha256", "visibility"})
 _EVIDENCE_INVALIDATED_KEYS = frozenset({"evidence_id", "reason", "invalidated_by"})
 _DECISION_KEYS = frozenset({"decision", "reason", "owner", "evidence_ref", "resume_condition"})
@@ -304,6 +306,10 @@ def _apply_signoff(state: dict[str, Any], payload: dict[str, Any], *, sequence: 
         raise EventError("invalid_payload", "comment 必须是字符串")
     if "evidence_ref" in payload and not isinstance(payload["evidence_ref"], str):
         raise EventError("invalid_payload", "evidence_ref 必须是字符串")
+    if "signature_meaning" in payload and not isinstance(payload["signature_meaning"], str):
+        raise EventError("invalid_payload", "signature_meaning 必须是字符串")
+    if "signer_display_name" in payload and not isinstance(payload["signer_display_name"], str):
+        raise EventError("invalid_payload", "signer_display_name 必须是字符串")
     if scope == "phase":
         if decision == "approved":
             # 决策阻断：stop 终态优先于 pause 阻断；二者都不改变 internal_phase

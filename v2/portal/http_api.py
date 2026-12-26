@@ -250,20 +250,27 @@ def _display_names(data_dir: Path, engagement_id: str) -> dict[str, str]:
 
 
 def _approval_view(rec: Any, names: Mapping[str, str]) -> dict[str, Any] | None:
-    """审批记录只给：状态/批准人显示名/时间/decision（+ 步骤、主体），不原样外泄内部文件。"""
+    """审批记录只给：状态/批准人显示名/时间/decision（+ 步骤、主体、Part 11 签名含义），不原样外泄内部文件。"""
     if rec is None:
         return None
     data = rec if isinstance(rec, Mapping) else rec.as_dict()
     email = str(data.get("email") or "")
-    return {
+    display_name = str(data.get("signer_display_name") or "").strip() or names.get(email) or email.split("@", 1)[0]
+    meaning = str(data.get("signature_meaning") or "").strip()
+    view: dict[str, Any] = {
         "approval_id": str(data.get("approval_id") or ""),
         "kind": str(data.get("kind") or ""),
         "subject_id": str(data.get("subject_id") or ""),
         "step": str(data.get("step") or ""),
         "decision": str(data.get("decision") or ""),
-        "approver": names.get(email) or email.split("@", 1)[0],
+        "approver": display_name,
         "at": str(data.get("created_at") or ""),
     }
+    if meaning:
+        view["signature_meaning"] = meaning
+    if str(data.get("signer_display_name") or "").strip():
+        view["signer_display_name"] = str(data.get("signer_display_name") or "").strip()
+    return view
 
 
 def _ac_status(records: list[Any], current_sha: str, names: Mapping[str, str]) -> dict[str, Any]:
@@ -384,7 +391,7 @@ _APPROVAL_STATUS = {
     "forbidden": 403, "approval_role_invalid": 403,
     "ac_not_found": 404,
     "wrong_step": 409, "already_rejected": 409, "already_approved": 409, "same_email": 409,
-    "invalid": 400, "decision_invalid": 400, "comment_required": 400,
+    "invalid": 400, "decision_invalid": 400, "signature_meaning_invalid": 400, "comment_required": 400,
     "event_log_error": 503,   # TASK-118：签认事件账同步失败（新记录已回滚），安全 503
 }
 _UPLOAD_STATUS = {
@@ -809,6 +816,8 @@ def _route_ac(handler: Any, data_dir: Path, session: Session, body: Mapping[str,
         data_dir, engagement_id=session.engagement_id, ac_id=ac_id,
         actor_email=session.email, actor_role=session.role, snapshot_sha256=snapshot_sha256,
         decision=_str(body, "decision") or "approved", comment=_str(body, "comment"),
+        signature_meaning=_str(body, "signature_meaning"),
+        signer_display_name=_str(body, "signer_display_name") or session.name,
     )
     portal_notifier.notify_portal_action(
         engagement_id=session.engagement_id,
@@ -869,6 +878,8 @@ def _route_go_live(handler: Any, data_dir: Path, session: Session, body: Mapping
         actor_email=session.email, actor_role=session.role, approval_role=session.approval_role,
         snapshot_sha256=snapshot_sha256, decision=decision, comment=_str(body, "comment"),
         otp_challenge_id=_str(body, "otp_challenge_id"), otp_code=_str(body, "otp_code"),
+        signature_meaning=_str(body, "signature_meaning"),
+        signer_display_name=_str(body, "signer_display_name") or session.name,
     )
     portal_notifier.notify_portal_action(
         engagement_id=session.engagement_id,

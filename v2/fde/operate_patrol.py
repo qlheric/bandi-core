@@ -454,15 +454,7 @@ def run_portfolio_patrol(
         else None
     )
     root = store.engagements_root(Path(data_dir))
-    eids = (
-        [
-            child.name
-            for child in sorted(root.iterdir(), key=lambda p: p.name)
-            if child.is_dir() and (child / "engagement.json").is_file()
-        ]
-        if root.is_dir()
-        else []
-    )
+    eids = store.list_engagement_ids(Path(data_dir))
     executed: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     errors: list[dict[str, str]] = []

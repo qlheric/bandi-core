@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import os
 from pathlib import Path
@@ -155,9 +156,18 @@ def default_repository(data_dir: Path | str) -> FileStateRepository:
 
 
 def reset_active_repository_cache() -> None:
-    """清空进程内 Active-Active 仓储缓存（供测试隔离与热切换使用）。"""
+    """清空进程内 Active-Active 仓储缓存并优雅关闭连接池（供测试隔离、热切换与进程优雅退出使用）。"""
     with _REPO_CACHE_LOCK:
+        repos = list(_REPO_CACHE.values())
         _REPO_CACHE.clear()
+    for repo in repos:
+        try:
+            repo.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+atexit.register(reset_active_repository_cache)
 
 
 def active_ha_repository(
@@ -180,8 +190,16 @@ def active_ha_repository(
             if cached is not None:
                 return cached
         repo = fde_pg_repo.PostgresStateRepository(dsn=dsn, dialect="postgres")
-        repo.ensure_schema()
+        try:
+            repo.ensure_schema()
+        except Exception:
+            repo.close()
+            raise
         with _REPO_CACHE_LOCK:
+            existing = _REPO_CACHE.get(cache_key)
+            if existing is not None:
+                repo.close()
+                return existing
             _REPO_CACHE[cache_key] = repo
         return repo
     if backend == "sqlite_ha":
@@ -232,6 +250,12 @@ def storage_backend_status(
     blob_info = fde_blob_store.blob_store_status(data_dir, env=environ)
     otel_info = otel_genai_metrics.METRICS.snapshot_summary()
     if backend in ("postgres", "sqlite_ha"):
+        pool_info: dict[str, Any] = {"pooled": False}
+        with _REPO_CACHE_LOCK:
+            for (b_name, _key), cached_repo in _REPO_CACHE.items():
+                if b_name == backend:
+                    pool_info = cached_repo.pool_stats()
+                    break
         return {
             "active_backend": backend,
             "ha_mode": "active_active_multi_replica" if backend == "postgres" else "sqlite_ha_emulation",
@@ -241,6 +265,8 @@ def storage_backend_status(
             "supports_multi_replica_console": backend == "postgres",
             "supports_multi_replica_portal": True,
             "postgres": dsn_info,
+            "pg_pool": pool_info,
+            "schema_version": fde_pg_repo.SCHEMA_VERSION,
             "blob_store": blob_info,
             "otel_genai": otel_info,
             "ddl_tables": [

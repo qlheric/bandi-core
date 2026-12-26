@@ -177,7 +177,14 @@ def save_invite(data_dir: Path, invite: Invite) -> Path:
         raise ValueError("invite_id 非法")
     repo = _ha_repo(data_dir)
     if repo is not None:
-        repo.put_document("portal_invite", invite.invite_id, invite.engagement_id, invite.as_dict())
+        repo.put_document(
+            "portal_invite",
+            invite.invite_id,
+            invite.engagement_id,
+            invite.as_dict(),
+            lookup_hash=invite.token_hash,
+            expires_at=invite.expires_at,
+        )
         return Path(f"pg://portal_invite/{invite.invite_id}")
     folder = invites_dir(data_dir)
     path = folder / f"{invite.invite_id}.json"
@@ -214,14 +221,31 @@ def iter_invites(data_dir: Path) -> Iterator[Invite]:
 
 
 def find_invite_by_hash(data_dir: Path, token_hash: str) -> Invite | None:
-    """按哈希查找邀请：HA 模式直查关系型库；文件模式优先 O(1) 索引直读磁盘最新文件。"""
+    """按哈希查找邀请：HA 模式优先 O(1) lookup_hash 复合索引直查（未命中自动兼容旧行并自愈回填）。"""
     if not token_hash:
         return None
     repo = _ha_repo(data_dir)
     if repo is not None:
+        indexed = repo.find_document_by_lookup_hash("portal_invite", token_hash, skip_corrupt=True)
+        if indexed is not None:
+            invite = Invite.from_dict(indexed[1])
+            if invite.token_hash == token_hash:
+                return invite
+        # 向后兼容 v3.1/v3.2 升级前尚未回填 lookup_hash 的存量行，命中后自动回填索引
         for _k, data in repo.list_documents("portal_invite", skip_corrupt=True):
             invite = Invite.from_dict(data)
             if invite.token_hash == token_hash:
+                try:
+                    repo.put_document(
+                        "portal_invite",
+                        invite.invite_id,
+                        invite.engagement_id,
+                        invite.as_dict(),
+                        lookup_hash=invite.token_hash,
+                        expires_at=invite.expires_at,
+                    )
+                except Exception:  # noqa: BLE001 - 回填失败不阻断读取
+                    pass
                 return invite
         return None
     folder = invites_dir(data_dir)
@@ -256,7 +280,14 @@ def save_session(data_dir: Path, session: Session) -> Path:
         raise ValueError("session_id 非法")
     repo = _ha_repo(data_dir)
     if repo is not None:
-        repo.put_document("portal_session", session.session_id, session.engagement_id, session.as_dict())
+        repo.put_document(
+            "portal_session",
+            session.session_id,
+            session.engagement_id,
+            session.as_dict(),
+            lookup_hash=session.token_hash,
+            expires_at=session.absolute_expires_at,
+        )
         return Path(f"pg://portal_session/{session.session_id}")
     folder = sessions_dir(data_dir)
     path = folder / f"{session.session_id}.json"
@@ -282,14 +313,30 @@ def iter_sessions(data_dir: Path) -> Iterator[Session]:
 
 
 def find_session_by_hash(data_dir: Path, token_hash: str) -> Session | None:
-    """按哈希查找会话：HA 模式直查关系型库；文件模式优先 O(1) 索引直读磁盘最新文件。"""
+    """按哈希查找会话：HA 模式优先 O(1) lookup_hash 复合索引直查（未命中自动兼容旧行并自愈回填）。"""
     if not token_hash:
         return None
     repo = _ha_repo(data_dir)
     if repo is not None:
-        for _k, data in repo.list_documents("portal_session"):
+        indexed = repo.find_document_by_lookup_hash("portal_session", token_hash, skip_corrupt=True)
+        if indexed is not None:
+            session = Session.from_dict(indexed[1])
+            if session.token_hash == token_hash:
+                return session
+        for _k, data in repo.list_documents("portal_session", skip_corrupt=True):
             session = Session.from_dict(data)
             if session.token_hash == token_hash:
+                try:
+                    repo.put_document(
+                        "portal_session",
+                        session.session_id,
+                        session.engagement_id,
+                        session.as_dict(),
+                        lookup_hash=session.token_hash,
+                        expires_at=session.absolute_expires_at,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
                 return session
         return None
     folder = sessions_dir(data_dir)
@@ -413,6 +460,16 @@ def remove_pending_event(path: Path, *, data_dir: Path | None = None) -> None:
     Path(path).unlink(missing_ok=True)
 
 
+def purge_expired_portal_auth(data_dir: Path, *, now_iso: str = "", limit: int = 200) -> dict[str, int]:
+    """HA 模式下有界分批清理过期的客户会话与邀请，防止长期运行表膨胀。"""
+    repo = _ha_repo(data_dir)
+    if repo is None:
+        return {"sessions_purged": 0, "invites_purged": 0}
+    purged_sessions = repo.purge_expired_documents("portal_session", now_iso, limit=limit)
+    purged_invites = repo.purge_expired_documents("portal_invite", now_iso, limit=limit)
+    return {"sessions_purged": purged_sessions, "invites_purged": purged_invites}
+
+
 __all__ = [
     "LOCK",
     "portal_root",
@@ -432,6 +489,7 @@ __all__ = [
     "save_session",
     "iter_sessions",
     "find_session_by_hash",
+    "purge_expired_portal_auth",
     "append_audit_line",
     "read_audit_lines",
     "read_event_ids",

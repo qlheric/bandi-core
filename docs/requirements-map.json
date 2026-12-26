@@ -2089,6 +2089,51 @@
         "test_v32_frontend_guided_ux_copilot_sse_and_portal_line_budget",
         "test_cross_review_ha_cross_pod_parity_and_security_closures"
       ]
+    },
+    {
+      "id": "R-FDE-V33-RETIREMENT-HA-POOL-MCP-EDGE-PART11-CSA",
+      "text": "v3.3.0 历史飞书与老控制台正式清障退场与 AST 防回归守卫、PostgreSQL Active-Active 连接池与 lookup_hash/TTL/Portal CAS/12 处 HA 漏网清理、MCP RFC 9728 发现与 NO_CONTENT 调用留痕、零外部 crate Rust bandi-edge v2.1.0 doctor/support-bundle、21 CFR Part 11 §11.50 电子签名技术控制与 FDA CSA 风险分级",
+      "refs": [
+        {
+          "file": "v2/fde/pg_repository.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/mcp_streamable_http.py",
+          "line": 1
+        },
+        {
+          "file": "rust/bandi-edge/src/doctor.rs",
+          "line": 1
+        },
+        {
+          "file": "rust/bandi-edge/src/support_bundle.rs",
+          "line": 1
+        },
+        {
+          "file": "v2/portal/approvals.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/handover_bundle.py",
+          "line": 460
+        },
+        {
+          "file": "fde-portal/src/portalPages.tsx",
+          "line": 95
+        },
+        {
+          "file": "fde-ui/src/components/GovernanceExtrasPanel.tsx",
+          "line": 290
+        }
+      ],
+      "testIds": [
+        "test_pg_repository_pool_lookup_hash_ttl_gc_and_portal_cas",
+        "test_mcp_rfc9728_discovery_401_www_authenticate_and_invocation_trail",
+        "test_rust_edge_doctor_and_support_bundle_pii_redaction_and_preflight",
+        "test_part11_signature_meanings_csa_tiers_and_compliance_pack_honesty",
+        "test_v33_frontend_budgets_part11_csa_ha_telemetry_and_retired_clean"
+      ]
     }
   ]
 }

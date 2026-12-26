@@ -48,12 +48,21 @@ from .snapshots import (Snapshot, SnapshotStale, ac_ids_of, current_snapshot_sha
 APPROVER_ROLE = "client_approver"
 DECISIONS: tuple[str, ...] = ("approved", "rejected")
 GO_LIVE_STEPS: tuple[str, ...] = ("business", "risk")   # 串行顺序
+# 21 CFR Part 11 §11.50 电子签名含义枚举（技术控制就绪，需配合甲方 QMS SOP 使用）
+SIGNATURE_MEANINGS: tuple[str, ...] = ("review", "approval", "qa_release", "risk_signoff", "rejection")
+SIGNATURE_MEANING_LABELS: dict[str, str] = {
+    "review": "技术/业务审阅确认（Review）",
+    "approval": "正式验收批准（Approval）",
+    "qa_release": "质量保证放行（QA Release）",
+    "risk_signoff": "风控/合规双签放行（Risk Sign-Off）",
+    "rejection": "明确驳回并留痕（Rejection）",
+}
 
 
 class ApprovalError(PortalError):
-    """审批错误：forbidden / invalid / decision_invalid / ac_not_found / approval_role_invalid /
-    wrong_step / already_rejected / already_approved / same_email / comment_required /
-    event_log_error（TASK-118：签认事件同步失败，新记录已回滚）。"""
+    """审批错误：forbidden / invalid / decision_invalid / signature_meaning_invalid / ac_not_found /
+    approval_role_invalid / wrong_step / already_rejected / already_approved / same_email /
+    comment_required / event_log_error（TASK-118：签认事件同步失败，新记录已回滚）。"""
 
 
 @dataclass(frozen=True)
@@ -70,9 +79,20 @@ class ApprovalRecord:
     comment: str
     otp_verified: bool
     created_at: str
+    signature_meaning: str = ""
+    signer_display_name: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def effective_signature_meaning(self) -> str:
+        if self.signature_meaning in SIGNATURE_MEANINGS:
+            return self.signature_meaning
+        if self.decision == "rejected":
+            return "rejection"
+        if self.kind == "go_live" and self.step == "risk":
+            return "risk_signoff"
+        return "approval"
 
 
 # ---------------------------------------------------------------- 存储
@@ -189,6 +209,45 @@ def _check_decision(decision: str) -> None:
         raise ApprovalError("decision_invalid", f"decision 必须是 {DECISIONS} 之一")
 
 
+def _check_signature_meaning(raw: Any, decision: str) -> str:
+    clean = str(raw or "").strip().lower()
+    if not clean:
+        return ""
+    if clean not in SIGNATURE_MEANINGS:
+        raise ApprovalError("signature_meaning_invalid", f"signature_meaning 必须是 {SIGNATURE_MEANINGS} 之一")
+    if decision == "rejected" and clean != "rejection":
+        raise ApprovalError("signature_meaning_invalid", "拒绝决定只能使用 signature_meaning='rejection'")
+    if decision == "approved" and clean == "rejection":
+        raise ApprovalError("signature_meaning_invalid", "批准决定不可使用 signature_meaning='rejection'")
+    return clean
+
+
+def _clean_signer_name(raw: Any) -> str:
+    return str(raw or "").strip()[:120]
+
+
+def _advance_ha_approval_fence(
+    data_dir: Path,
+    engagement_id: str,
+    fence_key: str,
+    expected_version: int,
+    *,
+    last_approval_id: str,
+    ts: datetime,
+) -> None:
+    """HA 模式下以乐观锁哨兵原子序列化多 Pod 并发审批写操作，彻底防双签竞态。"""
+    repo = store._ha_repo(data_dir)
+    if repo is None:
+        return
+    repo.put_document(
+        "portal_approval_fence",
+        fence_key,
+        engagement_id,
+        {"last_approval_id": last_approval_id, "updated_at": _iso(ts)},
+        expected_version=expected_version,
+    )
+
+
 def _check_current(data_dir: Path, engagement_id: str, snapshot_sha256: Any) -> Snapshot:
     """只校验不写盘（TASK-071：以已发布版本为唯一当前客户版本）：
     提交的 SHA 必须是 64 位小写 hex，且存在已发布版本并与其 SHA 相等，否则 SnapshotStale；
@@ -230,35 +289,52 @@ def approve_ac(
     snapshot_sha256: str,
     decision: str = "approved",
     comment: str = "",
+    signature_meaning: str = "",
+    signer_display_name: str = "",
     now: datetime | None = None,
 ) -> ApprovalRecord:
-    """AC 单签（TASK-076 幂等 / 改票语义）。
+    """AC 单签（TASK-076 幂等 / 改票语义 + v3.3 HA 乐观锁哨兵 + 21 CFR Part 11 三要素绑定）。"""
+    from v2.fde import pg_repository as fde_pg_repo
 
-    幂等只看该 AC + 当前快照上**最新一条**记录：其 email 与 decision 都与本次请求相同 → 原样返回它
-    （不新增记录 / 审计）；否则（同邮箱改票、他人追加、approve→reject→approve 等）一律追加新记录，
-    历史 append-only 不改，最终状态以最新一条为准。旧快照记录不参与当前版本幂等。"""
     ts = _now(now)
     email = _check_actor(actor_email, actor_role)
     _check_decision(decision)
+    meaning = _check_signature_meaning(signature_meaning, decision)
+    signer_name = _clean_signer_name(signer_display_name)
+    fence_key = f"{engagement_id}:ac:{ac_id}:{snapshot_sha256}"
     with store.portal_process_lock(data_dir):
-        # TASK-071：先校验版本（缺失 / 过期先报 snapshot_stale），再按该已发布版本校验 ac_id
-        snap = _require_current(data_dir, engagement_id, snapshot_sha256)
-        if ac_id not in ac_ids_of(snap.payload):
-            raise ApprovalError("ac_not_found", f"AC 不存在于已发布版本：{ac_id}")
-        current = [r for r in list_approvals(data_dir, engagement_id, kind="ac", subject_id=ac_id)
-                   if r.snapshot_sha256 == snapshot_sha256]
-        if current and current[-1].email == email and current[-1].decision == decision:
-            return current[-1]  # 幂等：只认“当前有效决定”的同值重试，不重复写、不重复审计
-        rec = ApprovalRecord(
-            approval_id=_new_approval_id(ts), engagement_id=engagement_id, kind="ac",
-            subject_id=ac_id, snapshot_sha256=snapshot_sha256, step="ac", email=email,
-            role=APPROVER_ROLE, decision=decision, comment=str(comment or ""),
-            otp_verified=False, created_at=_iso(ts),
-        )
-        # TASK-118：先保存新记录 + 写事件账，二者都成功后才写审计
-        _save_and_sync_event(data_dir, rec)
-        _audit(data_dir, rec, ts)
-    return rec
+        for _attempt in range(3):
+            repo = store._ha_repo(data_dir)
+            fence_ver = repo.get_document_with_version("portal_approval_fence", fence_key)[1] if repo is not None else 0
+            # TASK-071：先校验版本（缺失 / 过期先报 snapshot_stale），再按该已发布版本校验 ac_id
+            snap = _require_current(data_dir, engagement_id, snapshot_sha256)
+            if ac_id not in ac_ids_of(snap.payload):
+                raise ApprovalError("ac_not_found", f"AC 不存在于已发布版本：{ac_id}")
+            current = [r for r in list_approvals(data_dir, engagement_id, kind="ac", subject_id=ac_id)
+                       if r.snapshot_sha256 == snapshot_sha256]
+            if current and current[-1].email == email and current[-1].decision == decision:
+                return current[-1]  # 幂等：只认“当前有效决定”的同值重试，不重复写、不重复审计
+            rec = ApprovalRecord(
+                approval_id=_new_approval_id(ts), engagement_id=engagement_id, kind="ac",
+                subject_id=ac_id, snapshot_sha256=snapshot_sha256, step="ac", email=email,
+                role=APPROVER_ROLE, decision=decision, comment=str(comment or ""),
+                otp_verified=False, created_at=_iso(ts),
+                signature_meaning=meaning, signer_display_name=signer_name,
+            )
+            try:
+                _advance_ha_approval_fence(
+                    data_dir, engagement_id, fence_key, fence_ver,
+                    last_approval_id=rec.approval_id, ts=ts,
+                )
+            except fde_pg_repo.HaStorageError as exc:
+                if exc.code == "version_conflict" and _attempt < 2:
+                    continue
+                raise ApprovalError("invalid", "并发审批冲突，请刷新后重试") from None
+            # TASK-118：先保存新记录 + 写事件账，二者都成功后才写审计
+            _save_and_sync_event(data_dir, rec)
+            _audit(data_dir, rec, ts)
+            return rec
+    raise ApprovalError("invalid", "并发审批冲突，请刷新后重试")
 
 
 # ---------------------------------------------------------------- Go-Live 双签
@@ -344,43 +420,67 @@ def approve_go_live(
     comment: str = "",
     otp_challenge_id: str = "",
     otp_code: str = "",
+    signature_meaning: str = "",
+    signer_display_name: str = "",
     now: datetime | None = None,
 ) -> ApprovalRecord:
-    """Go-Live 串行双签的一票。前置校验全过 → （批准时）校验并消费 OTP → 写记录 + 审计。"""
+    """Go-Live 串行双签的一票（含 v3.3 HA 乐观锁哨兵防多 Pod 竞态 + Part 11 三要素绑定）。"""
+    from v2.fde import pg_repository as fde_pg_repo
+
     ts = _now(now)
     email = _check_actor(actor_email, actor_role)
     _check_decision(decision)
+    meaning = _check_signature_meaning(signature_meaning, decision)
+    signer_name = _clean_signer_name(signer_display_name)
     if approval_role not in GO_LIVE_STEPS:
         raise ApprovalError("approval_role_invalid", f"approval_role 必须是 {GO_LIVE_STEPS} 之一")
     if decision == "rejected" and not str(comment or "").strip():
         raise ApprovalError("comment_required", "拒绝必须填写原因")
 
+    fence_key = f"{engagement_id}:go_live:{snapshot_sha256}"
     with store.portal_process_lock(data_dir):
-        _require_current(data_dir, engagement_id, snapshot_sha256)
-        records = _go_live_records(data_dir, engagement_id, snapshot_sha256)
-        _check_go_live_turn(records, approval_role, email)
+        for _attempt in range(3):
+            repo = store._ha_repo(data_dir)
+            fence_ver = repo.get_document_with_version("portal_approval_fence", fence_key)[1] if repo is not None else 0
+            _require_current(data_dir, engagement_id, snapshot_sha256)
+            records = _go_live_records(data_dir, engagement_id, snapshot_sha256)
+            _check_go_live_turn(records, approval_role, email)
 
-        otp_verified = False
-        if decision == "approved":
-            if not otp_challenge_id or not otp_code:
+            new_id = _new_approval_id(ts)
+            if decision == "approved" and (not otp_challenge_id or not otp_code):
                 raise OtpError("invalid", "批准 Go-Live 必须提供邮箱验证码")
-            # 失败抛 OtpError，不写批准记录；OTP 必须绑定同一快照 + 同一步骤 + 同一邮箱
-            verify_otp(data_dir, challenge_id=otp_challenge_id, code=otp_code,
-                       engagement_id=engagement_id, email=email,
-                       snapshot_sha256=snapshot_sha256, step=approval_role, now=ts)
-            otp_verified = True
 
-        rec = ApprovalRecord(
-            approval_id=_new_approval_id(ts), engagement_id=engagement_id, kind="go_live",
-            subject_id="go_live", snapshot_sha256=snapshot_sha256, step=approval_role,
-            email=email, role=APPROVER_ROLE, decision=decision, comment=str(comment or ""),
-            otp_verified=otp_verified, created_at=_iso(ts),
-        )
-        # TASK-118：先保存新记录 + 写事件账，二者都成功后才写审计；
-        # 事件失败会回滚本次新记录并抛 event_log_error（OTP 已消费不可恢复，需重新申请）
-        _save_and_sync_event(data_dir, rec)
-        _audit(data_dir, rec, ts)
-    return rec
+            # 先抢占 HA 审批槽位（未消费 OTP 前先 CAS 序列化，避免败者平白烧掉 OTP）
+            try:
+                _advance_ha_approval_fence(
+                    data_dir, engagement_id, fence_key, fence_ver,
+                    last_approval_id=new_id, ts=ts,
+                )
+            except fde_pg_repo.HaStorageError as exc:
+                if exc.code == "version_conflict" and _attempt < 2:
+                    continue
+                raise ApprovalError("wrong_step", "并发 Go-Live 签认冲突，请刷新后确认当前步骤") from None
+
+            otp_verified = False
+            if decision == "approved":
+                # 失败抛 OtpError，不写批准记录；OTP 必须绑定同一快照 + 同一步骤 + 同一邮箱
+                verify_otp(data_dir, challenge_id=otp_challenge_id, code=otp_code,
+                           engagement_id=engagement_id, email=email,
+                           snapshot_sha256=snapshot_sha256, step=approval_role, now=ts)
+                otp_verified = True
+
+            rec = ApprovalRecord(
+                approval_id=new_id, engagement_id=engagement_id, kind="go_live",
+                subject_id="go_live", snapshot_sha256=snapshot_sha256, step=approval_role,
+                email=email, role=APPROVER_ROLE, decision=decision, comment=str(comment or ""),
+                otp_verified=otp_verified, created_at=_iso(ts),
+                signature_meaning=meaning, signer_display_name=signer_name,
+            )
+            # TASK-118：先保存新记录 + 写事件账，二者都成功后才写审计；
+            _save_and_sync_event(data_dir, rec)
+            _audit(data_dir, rec, ts)
+            return rec
+    raise ApprovalError("wrong_step", "并发 Go-Live 签认冲突，请刷新后重试")
 
 
 def go_live_status(
@@ -426,6 +526,8 @@ __all__ = [
     "APPROVER_ROLE",
     "DECISIONS",
     "GO_LIVE_STEPS",
+    "SIGNATURE_MEANINGS",
+    "SIGNATURE_MEANING_LABELS",
     "ApprovalError",
     "ApprovalRecord",
     "SnapshotStale",

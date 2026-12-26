@@ -115,6 +115,31 @@ def _collect_published_snapshot(data_dir: Path, engagement_id: str) -> dict[str,
     }
 
 
+def _load_events_for_export(data_dir: Path, eid: str, *, err_msg: str) -> tuple[list[dict[str, Any]], bytes | None]:
+    """HA 感知加载事件账（兼容 file 与 PostgreSQL Active-Active 模式，损坏时 fail-closed）。"""
+    repo = fde_events._ha_repo(Path(data_dir))
+    if repo is not None:
+        try:
+            records = fde_events.load_events(Path(data_dir), eid)
+        except (fde_events.EventLogError, OSError, ValueError) as exc:
+            raise BundleError("event_log_corrupt", err_msg) from exc
+        if not records:
+            return [], None
+        lines = [fde_events._canonical_json(rec) for rec in records]
+        return list(records), ("\n".join(lines) + "\n").encode("utf-8")
+
+    log_path = fde_events.event_log_path(Path(data_dir), eid)
+    if not log_path.is_file():
+        return [], None
+    try:
+        records = fde_events.load_events(Path(data_dir), eid)
+    except (fde_events.EventLogError, OSError, ValueError) as exc:
+        raise BundleError("event_log_corrupt", err_msg) from exc
+    if not records:
+        return [], None
+    return list(records), log_path.read_bytes()
+
+
 def export_handover_bundle(
     data_dir: Path,
     engagement_id: str,
@@ -137,18 +162,11 @@ def export_handover_bundle(
     if isinstance(manifest, dict) and manifest.get("status") == "corrupt":
         raise BundleError("manifest_corrupt", "SolutionManifest 已损坏，拒绝导出交接包")
 
-    # 校验 events.jsonl（若存在但损坏 → fail-closed）
-    log_path = fde_events.event_log_path(Path(data_dir), eid)
-    events_bytes: bytes | None = None
-    events_count = 0
-    if log_path.is_file():
-        try:
-            records = fde_events.load_events(Path(data_dir), eid)
-        except (fde_events.EventLogError, OSError, ValueError) as exc:
-            raise BundleError("event_log_corrupt", "事件账已损坏，拒绝导出交接包") from exc
-        if records:
-            events_bytes = log_path.read_bytes()
-            events_count = len(records)
+    # 校验事件账（支持 File-First 与 HA PostgreSQL；存在但损坏 → fail-closed）
+    events_records, events_bytes = _load_events_for_export(
+        Path(data_dir), eid, err_msg="事件账已损坏，拒绝导出交接包"
+    )
+    events_count = len(events_records)
 
     members: dict[str, bytes] = {}
     eng_payload = {
@@ -437,6 +455,103 @@ def _build_alcoa_matrix(
     ]
 
 
+def _build_part11_summary(
+    data_dir: Path,
+    engagement_id: str,
+    *,
+    include_internal: bool,
+    safe_label: Any,
+) -> dict[str, Any]:
+    """21 CFR Part 11 §11.50 电子签名技术控制摘要（诚实声明：仅技术控制就绪，不构成监管认证）。"""
+    from v2.portal import approvals as portal_approvals
+
+    records = portal_approvals.list_approvals(Path(data_dir), engagement_id)
+    manifestations: list[dict[str, Any]] = []
+    for rec in records:
+        meaning = rec.effective_signature_meaning()
+        raw_signer = str(rec.signer_display_name or "").strip()
+        if not raw_signer:
+            raw_signer = str(rec.email or "").split("@", 1)[0]
+        signer = safe_label(raw_signer, max_len=80) if not include_internal else raw_signer[:120]
+        manifestations.append(
+            {
+                "approval_id": str(rec.approval_id),
+                "kind": str(rec.kind),
+                "subject_id": str(rec.subject_id),
+                "step": str(rec.step),
+                "decision": str(rec.decision),
+                "signer_display_name": signer,
+                "signed_at": str(rec.created_at),
+                "signature_meaning": meaning,
+                "signature_meaning_label": portal_approvals.SIGNATURE_MEANING_LABELS.get(meaning, meaning),
+                "otp_verified": bool(rec.otp_verified),
+                "snapshot_sha256_prefix": str(rec.snapshot_sha256 or "")[:16],
+            }
+        )
+    return {
+        "ready": True,
+        "regulatory_certification": False,
+        "non_claim": "21 CFR Part 11 技术控制就绪（§11.50 签名含义与三要素显现、不可篡改哈希链与独立 OTP），不替代甲方 QMS SOP 或监管机构验证",
+        "signature_manifestations_count": len(manifestations),
+        "signature_manifestations": manifestations,
+    }
+
+
+def _build_csa_risk_summary(ard: Any) -> dict[str, Any]:
+    """FDA CSA（Computer Software Assurance）风险分级汇总。"""
+    counts: dict[str, int] = {
+        "direct_gxp_high": 0,
+        "indirect_medium": 0,
+        "support_low": 0,
+        "unclassified": 0,
+    }
+    acs = (ard.get("acceptance") or []) if isinstance(ard, Mapping) else []
+    for ac in acs:
+        if not isinstance(ac, Mapping):
+            continue
+        tier = str(ac.get("csa_risk_tier") or "").strip().lower()
+        if tier in ("direct_gxp_high", "indirect_medium", "support_low"):
+            counts[tier] += 1
+        else:
+            counts["unclassified"] += 1
+    return {
+        "total_ac": sum(counts.values()),
+        "by_tier": counts,
+        "guidance_note": "FDA CSA 风险分级仅作验证力度参考（Direct GxP High 推荐脚本化验证，Support Low 推荐非脚本测试），最终由 QA 审批确定",
+    }
+
+
+def _render_part11_csa_html(evidence_doc: Mapping[str, Any]) -> str:
+    """渲染零脚本、零外链的 21 CFR Part 11 签名显现与 FDA CSA 风险分级节。"""
+    from . import handover_report
+
+    esc = handover_report._esc
+    p11 = evidence_doc.get("part11_technical_controls") or {}
+    csa = evidence_doc.get("csa_risk_summary") or {}
+    by_tier = csa.get("by_tier") or {}
+    sigs = p11.get("signature_manifestations") or []
+    sig_rows = "".join(
+        f"<tr><td><code>{esc(s.get('kind'))}:{esc(s.get('subject_id'))}</code></td>"
+        f"<td>{esc(s.get('signer_display_name'))}</td>"
+        f"<td>{esc(s.get('signature_meaning_label') or s.get('signature_meaning'))}</td>"
+        f"<td>{esc(s.get('decision'))}</td>"
+        f"<td><code>{esc(s.get('signed_at'))}</code></td></tr>"
+        for s in sigs
+    ) or '<tr><td colspan="5">尚无 Portal 电子签认记录</td></tr>'
+    return (
+        "<div class=\"card\"><h2>4. 21 CFR Part 11 技术控制与 FDA CSA 风险分级</h2>"
+        f"<p>{esc(p11.get('non_claim') or '')}</p>"
+        "<div class=\"grid\">"
+        f"<div class=\"kpi\"><div class=\"kpi__label\">Direct GxP High</div><div class=\"kpi__val\">{esc(by_tier.get('direct_gxp_high', 0))}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi__label\">Indirect Medium</div><div class=\"kpi__val\">{esc(by_tier.get('indirect_medium', 0))}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi__label\">Support Low</div><div class=\"kpi__val\">{esc(by_tier.get('support_low', 0))}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi__label\">电子签认显现数</div><div class=\"kpi__val\">{esc(p11.get('signature_manifestations_count', 0))}</div></div>"
+        "</div>"
+        "<table><thead><tr><th>签认对象</th><th>签署人</th><th>签名含义（§11.50）</th><th>决定</th><th>UTC 时间</th></tr></thead>"
+        f"<tbody>{sig_rows}</tbody></table></div>\n"
+    )
+
+
 def _render_compliance_html(evidence_doc: Mapping[str, Any]) -> str:
     """复用 handover_report 的转义与内联 CSS，渲染零外链、零脚本、防 XSS 的离线合规证据 HTML。"""
     from . import handover_report
@@ -516,7 +631,8 @@ def _render_compliance_html(evidence_doc: Mapping[str, Any]) -> str:
         "<div class=\"card\"><h2>3. 脱敏证据索引（受众白名单过滤）</h2>"
         "<table><thead><tr><th>Evidence ID</th><th>类型</th><th>可见性</th><th>SHA-256 前缀</th><th>逻辑引用</th></tr></thead>"
         f"<tbody>{ev_html}</tbody></table></div>\n"
-        "<div class=\"footer\">班底 Bandi FDE · 纯离线零外链合规证据包 · 请使用 "
+        + _render_part11_csa_html(evidence_doc)
+        + "<div class=\"footer\">班底 Bandi FDE · 纯离线零外链合规证据包 · 请使用 "
         "<code>fde.py compliance-pack-verify &lt;pack.zip&gt;</code> 独立核验全包 SHA-256 与事件哈希链</div>\n"
         "</div>\n</body>\n</html>\n"
     )
@@ -564,19 +680,10 @@ def export_compliance_pack(
     if (vg_summary.get("vendor_gate") or {}).get("status") == "corrupt":
         raise BundleError("corrupt", "供应商治理账本已损坏，拒绝导出合规证据包")
 
-    log_path = fde_events.event_log_path(Path(data_dir), eid)
-    events_bytes: bytes | None = None
-    events_records: list[dict[str, Any]] = []
-    events_count = 0
-    if log_path.is_file():
-        try:
-            records = fde_events.load_events(Path(data_dir), eid)
-        except (fde_events.EventLogError, OSError, ValueError) as exc:
-            raise BundleError("event_log_corrupt", "事件账已损坏，拒绝导出合规证据包") from exc
-        if records:
-            events_records = list(records)
-            events_bytes = log_path.read_bytes()
-            events_count = len(records)
+    events_records, events_bytes = _load_events_for_export(
+        Path(data_dir), eid, err_msg="事件账已损坏，拒绝导出合规证据包"
+    )
+    events_count = len(events_records)
 
     from . import handover_report
 
@@ -756,6 +863,10 @@ def export_compliance_pack(
             "trusted_benchmarks_count": len(vg_summary.get("trusted_benchmarks") or []),
             "submissions_count": len(vg_summary.get("submissions") or []),
         },
+        "part11_technical_controls": _build_part11_summary(
+            Path(data_dir), eid, include_internal=include_internal, safe_label=_safe_client_label
+        ),
+        "csa_risk_summary": _build_csa_risk_summary(detail.get("ard")),
         "alcoa_matrix": alcoa_matrix,
     }
 

@@ -26,6 +26,13 @@ ARD_STATUSES = ("draft", "locked", "superseded")
 PACKET_STATUSES = ("draft", "ready", "signed")
 # 证据可见性（TASK-063 / D-066）：默认 internal；只有 client 才可能进入客户快照
 EVIDENCE_VISIBILITIES = ("internal", "client")
+# FDA CSA（Computer Software Assurance）风险分级（向后兼容空串 = 未分级）
+CSA_RISK_TIERS = ("", "direct_gxp_high", "indirect_medium", "support_low")
+CSA_RISK_TIER_LABELS: dict[str, str] = {
+    "direct_gxp_high": "Direct GxP High（脚本化严格验证）",
+    "indirect_medium": "Indirect Medium（半脚本/抽样验证）",
+    "support_low": "Support Low（非脚本探索测试）",
+}
 
 
 def _now() -> str:
@@ -64,11 +71,13 @@ class AcceptanceCriterion:
     statement: str
     verification: str
     owner: str = ""
+    csa_risk_tier: str = ""
 
     def __post_init__(self) -> None:
         _require(bool(self.ac_id.strip()), "ac_id 不能为空")
         _require(bool(self.statement.strip()), "AC statement 不能为空")
         _require(bool(self.verification.strip()), "AC verification 不能为空")
+        _require(self.csa_risk_tier in CSA_RISK_TIERS, f"csa_risk_tier 必须是 {CSA_RISK_TIERS}")
 
 
 @dataclass(frozen=True)
@@ -178,6 +187,8 @@ __all__ = [
     "ARD_STATUSES",
     "PACKET_STATUSES",
     "EVIDENCE_VISIBILITIES",
+    "CSA_RISK_TIERS",
+    "CSA_RISK_TIER_LABELS",
     "Engagement",
     "AcceptanceCriterion",
     "ARD",

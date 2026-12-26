@@ -82,6 +82,33 @@ def _ha_repo(data_dir: Path) -> Any:
     return fde_repo.active_ha_repository(Path(data_dir))
 
 
+def engagement_exists(data_dir: Path, engagement_id: str) -> bool:
+    """HA 感知的项目存在性判定（PG/sqlite_ha 模式查关系型仓储，file 模式查 engagement.json）。"""
+    try:
+        eid = validate_safe_id(engagement_id, "engagement_id")
+    except ValueError:
+        return False
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        return repo.get_document("engagement", eid) is not None
+    return (engagement_dir(data_dir, eid) / "engagement.json").is_file()
+
+
+def list_engagement_ids(data_dir: Path) -> list[str]:
+    """HA 感知的全量项目 ID 升序列表（PG/sqlite_ha 查仓储，file 扫目录）。"""
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        return sorted(doc_key for doc_key, _ in repo.list_documents("engagement", skip_corrupt=True))
+    root = engagements_root(data_dir)
+    if not root.is_dir():
+        return []
+    out: list[str] = []
+    for child in sorted(root.iterdir(), key=lambda p: p.name):
+        if child.is_dir() and (child / "engagement.json").is_file():
+            out.append(child.name)
+    return out
+
+
 def save_engagement(data_dir: Path, item: Engagement) -> Path:
     repo = _ha_repo(data_dir)
     if repo is not None:
@@ -128,7 +155,11 @@ def load_ard(data_dir: Path, engagement_id: str, version: int) -> ARD:
     data["non_goals"] = tuple(data.get("non_goals") or ())
     data["assumptions"] = tuple(data.get("assumptions") or ())
     from .models import AcceptanceCriterion
-    data["acceptance"] = tuple(AcceptanceCriterion(**row) for row in data.get("acceptance") or ())
+    ac_fields = set(AcceptanceCriterion.__dataclass_fields__)
+    data["acceptance"] = tuple(
+        AcceptanceCriterion(**{k: v for k, v in row.items() if k in ac_fields})
+        for row in data.get("acceptance") or ()
+    )
     return ARD(**data)
 
 

@@ -914,7 +914,7 @@ def unmount_plugins(
 
     root = Path(data_dir)
     eng_file = store.engagement_dir(root, eid) / "engagement.json"
-    if not eng_file.is_file():
+    if not store.engagement_exists(root, eid):
         raise PluginMountError("not_found", f"Engagement 不存在：{eid}")
 
     with process_file_lock(store._fde_lock_path(eng_file)):

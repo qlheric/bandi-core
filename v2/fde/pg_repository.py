@@ -35,9 +35,14 @@ from .models import ARD, AcceptanceCriterion, Engagement, Evidence, GoLivePacket
 
 STORAGE_BACKEND_ENV = "BANDI_STORAGE_BACKEND"
 POSTGRES_DSN_ENV = "BANDI_POSTGRES_DSN"
-SCHEMA_VERSION = "bandi-pg-ha/1.1"
+PG_POOL_ENABLED_ENV = "BANDI_PG_POOL_ENABLED"
+PG_POOL_MIN_ENV = "BANDI_PG_POOL_MIN"
+PG_POOL_MAX_ENV = "BANDI_PG_POOL_MAX"
+PG_POOL_TIMEOUT_ENV = "BANDI_PG_POOL_TIMEOUT_S"
+PG_STATEMENT_TIMEOUT_MS_ENV = "BANDI_PG_STATEMENT_TIMEOUT_MS"
+SCHEMA_VERSION = "bandi-pg-ha/1.2"
 
-# PostgreSQL 生产 DDL（Active-Active：FOR UPDATE 哈希链序列化 + FOR UPDATE SKIP LOCKED 分布式队列）
+# PostgreSQL 生产 DDL（Active-Active：FOR UPDATE 哈希链序列化 + FOR UPDATE SKIP LOCKED 分布式队列 + 混合索引列）
 POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS bandi_kv_documents (
@@ -48,6 +53,8 @@ POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
         version BIGINT NOT NULL DEFAULT 1,
         sha256 TEXT NOT NULL,
         updated_at TEXT NOT NULL,
+        lookup_hash TEXT NOT NULL DEFAULT '',
+        expires_at TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (namespace, doc_key)
     )
     """,
@@ -111,6 +118,24 @@ POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+# 向后兼容幂等 Schema 升级（旧库补列 + HOT fillfactor + 复合索引）
+POSTGRES_V12_MIGRATION_STATEMENTS: tuple[str, ...] = (
+    "ALTER TABLE bandi_kv_documents ADD COLUMN IF NOT EXISTS lookup_hash TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE bandi_kv_documents ADD COLUMN IF NOT EXISTS expires_at TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE bandi_kv_documents SET (fillfactor = 85)",
+)
+
+KV_SECONDARY_INDEX_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE INDEX IF NOT EXISTS idx_bandi_kv_lookup
+    ON bandi_kv_documents (namespace, lookup_hash)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_bandi_kv_expires
+    ON bandi_kv_documents (namespace, expires_at)
+    """,
+)
+
 
 class HaStorageError(RuntimeError):
     """高可用仓储配置、乐观锁冲突、事务或哈希链校验错误。"""
@@ -169,8 +194,50 @@ def _default_pg_connect(dsn: str) -> Any:
     )
 
 
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    raw = str(os.environ.get(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(lo, min(hi, int(raw)))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    raw = str(os.environ.get(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(lo, min(hi, float(raw)))
+    except ValueError:
+        return default
+
+
+def _try_create_pg_pool(dsn: str, *, min_size: int, max_size: int, timeout_s: float) -> Any:
+    """若已安装可选 psycopg_pool，构建有界保守连接池（防多副本打爆 PG max_connections）。"""
+    enabled = str(os.environ.get(PG_POOL_ENABLED_ENV, "1") or "1").strip().lower()
+    if enabled in ("0", "false", "no", "off"):
+        return None
+    try:
+        pool_mod = importlib.import_module("psycopg_pool")
+    except ImportError:
+        return None
+    pool_cls = getattr(pool_mod, "ConnectionPool", None)
+    if pool_cls is None:
+        return None
+    return pool_cls(
+        conninfo=dsn,
+        min_size=min_size,
+        max_size=max_size,
+        timeout=timeout_s,
+        max_lifetime=1800.0,
+        open=True,
+    )
+
+
 class PostgresStateRepository:
-    """满足 StateRepository 协议的高可用关系型仓储（PostgreSQL Active-Active + 离线 SQLite 同构测试模式）。"""
+    """满足 StateRepository 协议的高可用关系型仓储（PostgreSQL Active-Active + 连接池 + 离线 SQLite 同构模式）。"""
 
     def __init__(
         self,
@@ -179,6 +246,10 @@ class PostgresStateRepository:
         dialect: str = "postgres",
         connect_fn: Callable[[], Any] | None = None,
         sqlite_path: Path | None = None,
+        pool_min_size: int | None = None,
+        pool_max_size: int | None = None,
+        pool_timeout_s: float | None = None,
+        statement_timeout_ms: int | None = None,
     ) -> None:
         clean_dialect = str(dialect or "postgres").strip().lower()
         if clean_dialect not in ("postgres", "sqlite"):
@@ -186,6 +257,17 @@ class PostgresStateRepository:
         self.dialect = clean_dialect
         self._dsn = str(dsn or "").strip()
         self._sqlite_path = Path(sqlite_path) if sqlite_path is not None else None
+        self._pool: Any = None
+        self._pool_timeouts: int = 0
+        self._pool_min_size = max(1, min(16, int(pool_min_size))) if pool_min_size is not None else _env_int(PG_POOL_MIN_ENV, 1, 1, 16)
+        raw_max = int(pool_max_size) if pool_max_size is not None else _env_int(PG_POOL_MAX_ENV, 8, 1, 64)
+        self._pool_max_size = max(self._pool_min_size, min(64, raw_max))
+        self._pool_timeout_s = max(0.2, min(60.0, float(pool_timeout_s))) if pool_timeout_s is not None else _env_float(PG_POOL_TIMEOUT_ENV, 5.0, 0.5, 60.0)
+        self._statement_timeout_ms = (
+            max(500, min(120000, int(statement_timeout_ms)))
+            if statement_timeout_ms is not None
+            else _env_int(PG_STATEMENT_TIMEOUT_MS_ENV, 10000, 500, 120000)
+        )
         if connect_fn is not None:
             self._connect_fn = connect_fn
         elif clean_dialect == "sqlite":
@@ -205,8 +287,63 @@ class PostgresStateRepository:
             if not self._dsn:
                 raise HaStorageError("missing_dsn", f"PostgreSQL 模式必须设置 {POSTGRES_DSN_ENV}")
             dsn_val = self._dsn
+            self._pool = _try_create_pg_pool(
+                dsn_val,
+                min_size=self._pool_min_size,
+                max_size=self._pool_max_size,
+                timeout_s=self._pool_timeout_s,
+            )
             self._connect_fn = lambda: _default_pg_connect(dsn_val)
         self._ph = "%s" if self.dialect == "postgres" else "?"
+
+    def close(self) -> None:
+        """关闭连接池（幂等，释放 PG 连接避免进程/测试退出泄露）。"""
+        pool = self._pool
+        self._pool = None
+        if pool is not None:
+            try:
+                pool.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def pool_stats(self) -> dict[str, Any]:
+        """返回低基数脱敏连接池态势并同步刷新 Prometheus 指标。"""
+        if self._pool is None:
+            return {
+                "pooled": False,
+                "dialect": self.dialect,
+                "min_size": 0,
+                "max_size": 0,
+                "pool_size": 0,
+                "pool_available": 0,
+                "requests_waiting": 0,
+                "requests_num": 0,
+                "pool_timeouts": self._pool_timeouts,
+                "statement_timeout_ms": self._statement_timeout_ms,
+            }
+        raw_stats = self._pool.get_stats() if hasattr(self._pool, "get_stats") else {}
+        pool_size = int(raw_stats.get("pool_size", 0) or 0)
+        pool_avail = int(raw_stats.get("pool_available", 0) or 0)
+        waiting = int(raw_stats.get("requests_waiting", 0) or 0)
+        reqs = int(raw_stats.get("requests_num", 0) or 0)
+        otel_genai_metrics.METRICS.record_pg_pool_snapshot(
+            pool_size=pool_size,
+            pool_available=pool_avail,
+            requests_waiting=waiting,
+            max_size=self._pool_max_size,
+        )
+        return {
+            "pooled": True,
+            "dialect": self.dialect,
+            "min_size": self._pool_min_size,
+            "max_size": self._pool_max_size,
+            "pool_size": pool_size,
+            "pool_available": pool_avail,
+            "requests_waiting": waiting,
+            "requests_num": reqs,
+            "pool_timeouts": self._pool_timeouts,
+            "statement_timeout_ms": self._statement_timeout_ms,
+        }
 
     def _sql(self, base_sql: str) -> str:
         """将标准参数化静态 SQL 映射到目标方言（PostgreSQL 用 %s，SQLite 去行锁子句）。"""
@@ -214,16 +351,79 @@ class PostgresStateRepository:
             return base_sql.replace("?", "%s")
         return base_sql.replace(" FOR UPDATE SKIP LOCKED", "").replace(" FOR UPDATE", "")
 
+    def _acquire_conn(self) -> Any:
+        if self._pool is not None:
+            try:
+                conn = self._pool.getconn(timeout=self._pool_timeout_s)
+            except Exception as exc:  # noqa: BLE001
+                if "timeout" in type(exc).__name__.lower() or "timeout" in str(exc).lower():
+                    self._pool_timeouts += 1
+                    otel_genai_metrics.METRICS.record_pg_pool_timeout()
+                    raise HaStorageError(
+                        "pool_timeout",
+                        f"PostgreSQL 连接池繁忙（max={self._pool_max_size}，等待超 {self._pool_timeout_s}s）",
+                    ) from None
+                raise
+            self.pool_stats()
+            return conn
+        return self._connect_fn()
+
+    def _release_conn(self, conn: Any, *, rollback_if_pooled: bool = False) -> None:
+        if self._pool is not None:
+            try:
+                if rollback_if_pooled:
+                    conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._pool.putconn(conn)
+            except Exception:  # noqa: BLE001
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _apply_local_timeouts(self, cur: Any) -> None:
+        """PostgreSQL 下强制事务级 statement_timeout（is_local=true，归还连接池绝不污染状态）。"""
+        if self.dialect == "postgres":
+            cur.execute("SELECT set_config('statement_timeout', %s, true)", (f"{self._statement_timeout_ms}ms",))
+
     def _open_tx(self) -> Any:
-        conn = self._connect_fn()
+        conn = self._acquire_conn()
         if self.dialect == "sqlite":
             conn.execute("BEGIN IMMEDIATE")
+        elif self.dialect == "postgres":
+            try:
+                with conn.cursor() as cur:
+                    self._apply_local_timeouts(cur)
+            except Exception:
+                self._release_conn(conn, rollback_if_pooled=True)
+                raise
         return conn
 
-    def _pg_xact_lock(self, cur: Any, lock_key: str) -> None:
-        """在 PostgreSQL READ COMMITTED 事务内获取事务级咨询锁，彻底消除空表与尾行竞态。"""
+    def _open_read(self) -> Any:
+        conn = self._acquire_conn()
         if self.dialect == "postgres":
-            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (str(lock_key),))
+            try:
+                with conn.cursor() as cur:
+                    self._apply_local_timeouts(cur)
+            except Exception:
+                self._release_conn(conn, rollback_if_pooled=True)
+                raise
+        return conn
+
+    def _close_read(self, conn: Any) -> None:
+        self._release_conn(conn, rollback_if_pooled=True)
+
+    def _pg_xact_lock(self, cur: Any, lock_key: str) -> None:
+        """在 PostgreSQL 事务内获取 64 位事务级咨询锁（hashtextextended 防 32 位哈希碰撞）。"""
+        if self.dialect == "postgres":
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(lock_key),))
 
     def _close_tx(self, conn: Any, *, commit: bool) -> None:
         try:
@@ -232,15 +432,97 @@ class PostgresStateRepository:
             else:
                 conn.rollback()
         finally:
-            conn.close()
+            self._release_conn(conn, rollback_if_pooled=False)
+
+    def _pg_schema_ready(self, cur: Any) -> tuple[bool, set[str], bool]:
+        """纯只读探测 PostgreSQL 是否已具备全部 5 张表、v1.2 列及 fillfactor（绝不拿 AccessExclusiveLock）。"""
+        cur.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = current_schema() AND table_name IN ("
+            "'bandi_kv_documents','bandi_event_heads','bandi_event_chain',"
+            "'bandi_distributed_jobs','bandi_run_events')"
+        )
+        tables = {str(r[0]) for r in cur.fetchall()}
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = 'bandi_kv_documents'"
+        )
+        kv_cols = {str(r[0]) for r in cur.fetchall()}
+        cur.execute(
+            "SELECT indexname FROM pg_indexes "
+            "WHERE schemaname = current_schema() AND tablename = 'bandi_kv_documents' "
+            "AND indexname IN ('idx_bandi_kv_lookup', 'idx_bandi_kv_expires')"
+        )
+        kv_indexes = {str(r[0]) for r in cur.fetchall()}
+        cur.execute(
+            "SELECT COALESCE(array_to_string(c.reloptions, ','), '') "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = current_schema() AND c.relname = 'bandi_kv_documents'"
+        )
+        opt_row = cur.fetchone()
+        has_fillfactor = bool(opt_row and "fillfactor=85" in str(opt_row[0] or ""))
+        all_ready = (
+            len(tables) == 5
+            and {"lookup_hash", "expires_at"} <= kv_cols
+            and len(kv_indexes) == 2
+            and has_fillfactor
+        )
+        return all_ready, kv_cols, has_fillfactor
 
     def ensure_schema(self) -> dict[str, Any]:
-        """幂等初始化 Active-Active 仓储与分布式队列全部表结构。"""
+        """幂等初始化 Active-Active 仓储与分布式队列全部表结构，并按需零锁升级 v1.2 混合索引列。"""
+        if self.dialect == "postgres":
+            # 快速只读路径：滚动升级 / 多副本扩容时若表与 v1.2 列均已就绪，零 DDL 零 AccessExclusiveLock 直接返回
+            r_conn = self._open_read()
+            try:
+                r_cur = r_conn.cursor()
+                ready, _cols, _ff = self._pg_schema_ready(r_cur)
+            finally:
+                self._close_read(r_conn)
+            if ready:
+                return {
+                    "ok": True,
+                    "schema_version": SCHEMA_VERSION,
+                    "dialect": self.dialect,
+                    "tables": [
+                        "bandi_kv_documents",
+                        "bandi_event_heads",
+                        "bandi_event_chain",
+                        "bandi_distributed_jobs",
+                        "bandi_run_events",
+                    ],
+                }
+
         conn = self._open_tx()
         try:
             cur = conn.cursor()
-            for stmt in POSTGRES_DDL_STATEMENTS:
-                cur.execute(self._sql(stmt))
+            if self.dialect == "postgres":
+                # 多 Pod 同时冷启动时串行化 DDL，并在锁内双检，避免重复 ALTER TABLE 触发 AccessExclusiveLock 死锁
+                self._pg_xact_lock(cur, "schema_bootstrap:bandi_ha")
+                ready, kv_cols, has_fillfactor = self._pg_schema_ready(cur)
+                if not ready:
+                    for stmt in POSTGRES_DDL_STATEMENTS:
+                        cur.execute(self._sql(stmt))
+                    _r2, kv_cols, has_fillfactor = self._pg_schema_ready(cur)
+                    if "lookup_hash" not in kv_cols:
+                        cur.execute(POSTGRES_V12_MIGRATION_STATEMENTS[0])
+                    if "expires_at" not in kv_cols:
+                        cur.execute(POSTGRES_V12_MIGRATION_STATEMENTS[1])
+                    if not has_fillfactor:
+                        cur.execute(POSTGRES_V12_MIGRATION_STATEMENTS[2])
+                    for idx_stmt in KV_SECONDARY_INDEX_STATEMENTS:
+                        cur.execute(self._sql(idx_stmt))
+            else:
+                for stmt in POSTGRES_DDL_STATEMENTS:
+                    cur.execute(self._sql(stmt))
+                cur.execute("PRAGMA table_info(bandi_kv_documents)")
+                existing_cols = {str(r[1]) for r in cur.fetchall()}
+                if "lookup_hash" not in existing_cols:
+                    cur.execute("ALTER TABLE bandi_kv_documents ADD COLUMN lookup_hash TEXT NOT NULL DEFAULT ''")
+                if "expires_at" not in existing_cols:
+                    cur.execute("ALTER TABLE bandi_kv_documents ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''")
+                for idx_stmt in KV_SECONDARY_INDEX_STATEMENTS:
+                    cur.execute(self._sql(idx_stmt))
             self._close_tx(conn, commit=True)
         except Exception:
             self._close_tx(conn, commit=False)
@@ -259,7 +541,7 @@ class PostgresStateRepository:
         }
 
     # ------------------------------------------------------------------
-    # 通用带版本乐观锁的文档 KV 读写
+    # 通用带版本乐观锁与混合索引列的文档 KV 读写
     # ------------------------------------------------------------------
     def _put_doc(
         self,
@@ -269,6 +551,8 @@ class PostgresStateRepository:
         payload: Mapping[str, Any],
         *,
         expected_version: int | None = None,
+        lookup_hash: str | None = None,
+        expires_at: str | None = None,
     ) -> dict[str, Any]:
         raw = _canonical_json(payload)
         digest = _sha256_text(raw)
@@ -279,7 +563,8 @@ class PostgresStateRepository:
             self._pg_xact_lock(cur, f"kv:{namespace}:{doc_key}")
             cur.execute(
                 self._sql(
-                    "SELECT version FROM bandi_kv_documents WHERE namespace = ? AND doc_key = ? FOR UPDATE"
+                    "SELECT version, lookup_hash, expires_at FROM bandi_kv_documents "
+                    "WHERE namespace = ? AND doc_key = ? FOR UPDATE"
                 ),
                 (namespace, doc_key),
             )
@@ -288,13 +573,15 @@ class PostgresStateRepository:
                 if expected_version is not None and expected_version != 0:
                     raise HaStorageError("version_conflict", f"{namespace}/{doc_key} 预期版本 {expected_version} 但文档不存在")
                 new_ver = 1
+                lh_val = "" if lookup_hash is None else str(lookup_hash)
+                exp_val = "" if expires_at is None else str(expires_at)
                 cur.execute(
                     self._sql(
                         "INSERT INTO bandi_kv_documents "
-                        "(namespace, doc_key, engagement_id, payload_json, version, sha256, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)"
+                        "(namespace, doc_key, engagement_id, payload_json, version, sha256, updated_at, lookup_hash, expires_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
                     ),
-                    (namespace, doc_key, engagement_id, raw, new_ver, digest, now),
+                    (namespace, doc_key, engagement_id, raw, new_ver, digest, now, lh_val, exp_val),
                 )
             else:
                 cur_ver = int(row[0])
@@ -304,13 +591,15 @@ class PostgresStateRepository:
                         f"{namespace}/{doc_key} 乐观锁冲突（当前版本 {cur_ver} != 预期 {expected_version}）",
                     )
                 new_ver = cur_ver + 1
+                lh_val = str(row[1] or "") if lookup_hash is None else str(lookup_hash)
+                exp_val = str(row[2] or "") if expires_at is None else str(expires_at)
                 cur.execute(
                     self._sql(
                         "UPDATE bandi_kv_documents "
-                        "SET payload_json = ?, version = ?, sha256 = ?, updated_at = ? "
+                        "SET payload_json = ?, version = ?, sha256 = ?, updated_at = ?, lookup_hash = ?, expires_at = ? "
                         "WHERE namespace = ? AND doc_key = ?"
                     ),
-                    (raw, new_ver, digest, now, namespace, doc_key),
+                    (raw, new_ver, digest, now, lh_val, exp_val, namespace, doc_key),
                 )
             self._close_tx(conn, commit=True)
             otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="put_doc", status="ok")
@@ -321,7 +610,7 @@ class PostgresStateRepository:
             raise
 
     def _get_doc(self, namespace: str, doc_key: str) -> tuple[dict[str, Any], int, str] | None:
-        conn = self._connect_fn()
+        conn = self._open_read()
         try:
             cur = conn.cursor()
             cur.execute(
@@ -333,7 +622,7 @@ class PostgresStateRepository:
             )
             row = cur.fetchone()
         finally:
-            conn.close()
+            self._close_read(conn)
         if row is None:
             return None
         raw_text, ver, stored_sha = str(row[0]), int(row[1]), str(row[2])
@@ -352,15 +641,98 @@ class PostgresStateRepository:
         payload: Mapping[str, Any],
         *,
         expected_version: int | None = None,
+        lookup_hash: str | None = None,
+        expires_at: str | None = None,
     ) -> dict[str, Any]:
-        """写入带 SHA-256 完整性校验与可选乐观锁的通用 JSON 文档。"""
+        """写入带 SHA-256 完整性校验、可选乐观锁及可选二级索引列的通用 JSON 文档。"""
         return self._put_doc(
             str(namespace),
             str(doc_key),
             str(engagement_id),
             dict(payload),
             expected_version=expected_version,
+            lookup_hash=lookup_hash,
+            expires_at=expires_at,
         )
+
+    def find_document_by_lookup_hash(
+        self,
+        namespace: str,
+        lookup_hash: str,
+        *,
+        skip_corrupt: bool = False,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """通过 (namespace, lookup_hash) 复合索引 O(1) 定位文档并校验 SHA-256。"""
+        clean_hash = str(lookup_hash or "").strip()
+        if not clean_hash:
+            return None
+        conn = self._open_read()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT doc_key, payload_json, sha256 FROM bandi_kv_documents "
+                    "WHERE namespace = ? AND lookup_hash = ? LIMIT 1"
+                ),
+                (str(namespace), clean_hash),
+            )
+            row = cur.fetchone()
+        finally:
+            self._close_read(conn)
+        if row is None:
+            return None
+        dkey, raw_text, stored_sha = str(row[0]), str(row[1]), str(row[2])
+        if _sha256_text(raw_text) != stored_sha:
+            if skip_corrupt:
+                return None
+            raise HaStorageError("corrupt", f"{namespace}/{dkey} 存储校验和被篡改")
+        try:
+            parsed = json.loads(raw_text)
+        except ValueError:
+            if skip_corrupt:
+                return None
+            raise HaStorageError("corrupt", f"{namespace}/{dkey} JSON 损坏") from None
+        if not isinstance(parsed, dict):
+            return None
+        otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="lookup_hash", status="ok")
+        return dkey, parsed
+
+    def purge_expired_documents(
+        self,
+        namespace: str,
+        now_iso: str = "",
+        *,
+        limit: int = 200,
+    ) -> int:
+        """有界分批清理指定命名空间内已过期文档（按 expires_at <= now_iso 限额删除，避免长事务锁表）。"""
+        cutoff = str(now_iso or _now_iso())
+        batch_limit = max(1, min(1000, int(limit)))
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT doc_key FROM bandi_kv_documents "
+                    "WHERE namespace = ? AND expires_at <> '' AND expires_at <= ? "
+                    "ORDER BY expires_at ASC LIMIT ?"
+                ),
+                (str(namespace), cutoff, batch_limit),
+            )
+            keys = [str(r[0]) for r in cur.fetchall()]
+            deleted = 0
+            for dkey in keys:
+                cur.execute(
+                    self._sql("DELETE FROM bandi_kv_documents WHERE namespace = ? AND doc_key = ?"),
+                    (str(namespace), dkey),
+                )
+                deleted += int(getattr(cur, "rowcount", 0) or 0)
+            self._close_tx(conn, commit=True)
+            if deleted > 0:
+                otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="purge_ttl", status="ok")
+            return deleted
+        except Exception:
+            self._close_tx(conn, commit=False)
+            raise
 
     def get_document(self, namespace: str, doc_key: str) -> dict[str, Any] | None:
         """读取指定命名空间下的 JSON 文档，校验 SHA-256，缺失返回 None。"""
@@ -416,7 +788,7 @@ class PostgresStateRepository:
         skip_corrupt: bool = False,
     ) -> list[tuple[str, dict[str, Any]]]:
         """按 doc_key 升序列出指定命名空间下全部已校验文档。"""
-        conn = self._connect_fn()
+        conn = self._open_read()
         try:
             cur = conn.cursor()
             if engagement_id:
@@ -437,7 +809,7 @@ class PostgresStateRepository:
                 )
             rows = cur.fetchall()
         finally:
-            conn.close()
+            self._close_read(conn)
         out: list[tuple[str, dict[str, Any]]] = []
         for dkey, raw_text, stored_sha in rows:
             raw_str = str(raw_text)
@@ -497,7 +869,7 @@ class PostgresStateRepository:
         customer: str = "",
         q: str = "",
     ) -> list[dict[str, Any]]:
-        conn = self._connect_fn()
+        conn = self._open_read()
         try:
             cur = conn.cursor()
             cur.execute(
@@ -509,7 +881,7 @@ class PostgresStateRepository:
             )
             rows = cur.fetchall()
         finally:
-            conn.close()
+            self._close_read(conn)
         needle = str(q or "").strip().lower()
         out: list[dict[str, Any]] = []
         for raw_text, ver, sha, upd in rows:
@@ -545,7 +917,11 @@ class PostgresStateRepository:
         data = dict(found[0])
         data["non_goals"] = tuple(data.get("non_goals") or ())
         data["assumptions"] = tuple(data.get("assumptions") or ())
-        data["acceptance"] = tuple(AcceptanceCriterion(**row) for row in data.get("acceptance") or ())
+        ac_fields = set(AcceptanceCriterion.__dataclass_fields__)
+        data["acceptance"] = tuple(
+            AcceptanceCriterion(**{k: v for k, v in row.items() if k in ac_fields})
+            for row in data.get("acceptance") or ()
+        )
         return ARD(**data)
 
     def save_evidence(self, item: Evidence) -> Path:
@@ -588,7 +964,7 @@ class PostgresStateRepository:
     def get_engagement_detail(self, engagement_id: str) -> dict[str, Any]:
         eng = self.load_engagement(engagement_id)
         eid = eng.engagement_id
-        conn = self._connect_fn()
+        conn = self._open_read()
         try:
             cur = conn.cursor()
             cur.execute(
@@ -607,7 +983,7 @@ class PostgresStateRepository:
             )
             ev_count = int((cur.fetchone() or (0,))[0])
         finally:
-            conn.close()
+            self._close_read(conn)
         ards = [json.loads(str(p)) for ns, p in docs if ns == "ard"]
         evidences = [json.loads(str(p)) for ns, p in docs if ns == "evidence"]
         packets = [json.loads(str(p)) for ns, p in docs if ns == "packet"]
@@ -621,7 +997,7 @@ class PostgresStateRepository:
         }
 
     def index_status(self) -> dict[str, Any]:
-        conn = self._connect_fn()
+        conn = self._open_read()
         try:
             cur = conn.cursor()
             cur.execute(self._sql("SELECT COUNT(*) FROM bandi_kv_documents WHERE namespace = ?"), ("engagement",))
@@ -631,7 +1007,7 @@ class PostgresStateRepository:
             cur.execute(self._sql("SELECT COUNT(*) FROM bandi_distributed_jobs"))
             job_cnt = int((cur.fetchone() or (0,))[0])
         finally:
-            conn.close()
+            self._close_read(conn)
         return {
             "backend": f"{self.dialect}_active_active",
             "schema_version": SCHEMA_VERSION,
@@ -736,7 +1112,7 @@ class PostgresStateRepository:
 
     def load_event_chain(self, engagement_id: str) -> list[dict[str, Any]]:
         eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
-        conn = self._connect_fn()
+        conn = self._open_read()
         try:
             cur = conn.cursor()
             cur.execute(
@@ -749,7 +1125,7 @@ class PostgresStateRepository:
             )
             rows = cur.fetchall()
         finally:
-            conn.close()
+            self._close_read(conn)
         out: list[dict[str, Any]] = []
         for r in rows:
             out.append(
@@ -914,7 +1290,7 @@ class PostgresStateRepository:
         eid = str(engagement_id or "").strip()
         rid = str(run_id or "").strip()
         cursor = max(0, int(after_seq))
-        conn = self._connect_fn()
+        conn = self._open_read()
         try:
             cur = conn.cursor()
             cur.execute(
@@ -926,7 +1302,7 @@ class PostgresStateRepository:
             )
             rows = cur.fetchall()
         finally:
-            conn.close()
+            self._close_read(conn)
         out: list[dict[str, Any]] = []
         last_seq = cursor
         for seq_val, raw_json in rows:

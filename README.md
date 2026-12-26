@@ -1,8 +1,8 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v3.2.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角企业级交付 OS：已完成 Plan A《真·生产闭环 × 非技术双擎》全量落地——后端将 6 大核心热状态全量接入 **PostgreSQL Active-Active 无脑裂多活仓储**与极薄 **BlobStore**，容器内置零外部 crate 原生 Rust `bandi-edge` v2.0.0（`475 KB`、`#![forbid(unsafe_code)]`，WASM 沙箱 + 离线验签），对外提供四重安全闸门保护的 **标准只读 MCP Streamable HTTP (`POST /mcp`)** 与 **OpenTelemetry GenAI (`NO_CONTENT`) 低基数 `/metrics`**；前端推出面向非技术人员的 **「引导 / 专家」双模式视图**、气隙内网零幻觉 **确定性 FDE 副驾抽屉（铁守 R3 绝不直写）**、客户门户 **实时 SSE 状态流（`GET /api/portal/stream`）** 与审计师一键离线验签指引，并完成 `pytest -m legacy` 并行 CI 分片与 AST 遗留迁移台账，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v3.3.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角企业级交付 OS：已完成 Plan A《清障减重 × 磐石加压》全量落地——后端完成历史飞书/老控制台 126 文件（~50,500+ 行）正式清障退场、升级 **PostgreSQL Active-Active 连接池（`psycopg_pool`）+ `lookup_hash` O(1) 索引 + TTL 清理 + 64 位咨询锁 + Portal CAS 哨兵**并清零 12 处 HA 磁盘漏网，升级 **标准只读 MCP Streamable HTTP（RFC 9728 发现 + 401 `WWW-Authenticate` + `NO_CONTENT` 调用留痕）**，将零外部 crate 原生 Rust `bandi-edge` 升级至 **`v2.1.0`（`< 600 KB`、`#![forbid(unsafe_code)]`，新增现场体检 `doctor` 与一键脱敏诊断包 `support-bundle`）**，并在双前端与合规证据包落地 **21 CFR Part 11 §11.50 电子签名含义/三要素显现与 FDA CSA 风险分级**，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v3.2.0`）**。
+> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v3.3.0`）**。
 > 完整版本演进见 [`CHANGELOG.md`](CHANGELOG.md)；品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 > 快速体验：离线双击打开 [`docs/showcase/index.html`](docs/showcase/index.html)（交互展示页与策略仿真台）或 [`docs/showcase/architecture.html`](docs/showcase/architecture.html)（全屏架构图谱），或按 [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) 运行 5 分钟零外部客户数据现场 Demo。
 
@@ -20,10 +20,16 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v3.2.0`）
+## 2. 当前版本与里程碑进度（`v3.3.0`）
 
-- **当前开发/预发布版本**：**`v3.2.0`**（2026-12-27，承接 `v3.1.0`；落地 Plan A《真·生产闭环 × 非技术双擎》第二阶段：双视角引导/专家模式与离线零幻觉确定性 FDE 副驾、客户门户实时 SSE 推送与审计师离线验签指引、`pytest -m legacy` 并行 CI 分片与 AST 遗留测试迁移台账，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
-- **最新里程碑跃迁（`v3.2.0` + `v3.1.0` + `v3.0.0` + `v2.5.0` + `v2.4.0`）**：
+- **当前开发/预发布版本**：**`v3.3.0`**（2026-12-27，承接 `v3.2.0`；落地 Plan A《清障减重 × 磐石加压》：历史飞书与老控制台 126 文件正式退役清障、PostgreSQL Active-Active 连接池与 O(1) 索引/TTL/CAS 全面加固、MCP RFC 9728 发现与调用留痕、零依赖 Rust `bandi-edge v2.1.0` 现场体检 `doctor` 与脱敏诊断支持包 `support-bundle`、21 CFR Part 11 电子签名技术控制与 FDA CSA 风险分级，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
+- **最新里程碑跃迁（`v3.3.0` + `v3.2.0` + `v3.1.0` + `v3.0.0` + `v2.5.0` + `v2.4.0`）**：
+  - **`v3.3.0`（Plan A《清障减重 × 磐石加压》：历史清障瘦身 · PG 连接池与 HA 加固 · MCP 企业化 · Rust 边缘运维工具 · 药企 Part 11/CSA）**：
+    - **历史遗留正式清障退役与 AST 防回归守卫**：将 38 套 FDE/Portal 单元与 E2E 测试全部迁离 `v2.console.server` 至纯净 `v2.fde.http_app`，正式退役 `v2/touch/`（飞书适配器）、35 个旧控制台模块与静态旧 UI、15 个旧脚本、58 个纯遗留单测与 `[legacy-feishu]` 依赖（共计 126 文件 / ~50,500+ 行），保留最小 `v2/bridge/` + `v2/chain.py` 维持 100% 冻结契约（`48/48`）与 `conformance`（`12/12`）零破坏；CI 合并为单高速通道并挂入 `audit_legacy_retirement.py --check-retired-clean` AST 静态防回归守卫；
+    - **PostgreSQL Active-Active 连接池、复合索引、TTL 清理、Portal CAS 与 12 处 HA 漏网清零（`v2/fde/pg_repository.py` + `v2/portal/*` + `v2/fde/*`）**：可选 `[postgres]` 依赖接入 `psycopg-pool>=3.2`（`min=1, max=8`，事务级参数化 `statement_timeout`、释放前干净回滚、`PoolTimeout` 计数与 Prometheus 连接池指标），升级 64 位咨询锁 `hashtextextended`，Schema 幂等演进至 `bandi-pg-ha/1.2` 新增 `lookup_hash` / `expires_at` 列、`fillfactor=85` 与复合索引，实现 Portal 会话/快照 O(1) 查找、有界 TTL 清理与快照/CR/审批哨兵 CAS 并发防护，并彻底清除全仓 12 处 `engagement.json.is_file()` 本地磁盘漏网；
+    - **企业级 MCP Streamable HTTP（`v2/fde/mcp_streamable_http.py` + `v2/fde/asgi_app.py`）**：新增 RFC 9728 `GET /.well-known/oauth-protected-resource`（`portal_only` 404 隔离）与 `401 WWW-Authenticate: Bearer resource_metadata=...`，MCP 会话增加 `expires_at` 与 TTL 清理，新增 `NO_CONTENT` 脱敏调用留痕与 `GET /api/fde/system/mcp-invocations`（操作员鉴权 + `engagement_scopes` 过滤）；
+    - **零外部 crate 原生 Rust `bandi-edge v2.1.0`（`rust/bandi-edge/` + `v2/fde/edge_bridge.py` + `v2/fde/preflight.py`）**：保持 **0 外部 crate / `#![forbid(unsafe_code)]` / `< 600 KB`**（实测 `567 KiB`），新增现场开箱诊断 `bandi-edge doctor`（接入零落盘 `preflight` 与 `/api/fde/system/ha-status`）与脱敏支持诊断包 `bandi-edge support-bundle`（纯安全 Rust CRC-32 STORE ZIP + fail-closed 排除 `.env`/`*.key`/`*.pem`/`raw/`/`uploads/` 并逐行擦除 PII/密钥）；
+    - **药企 21 CFR Part 11 §11.50 电子签名技术控制、FDA CSA 风险分级与双前端协同**：AC/Go-Live 签认新增受校验 `signature_meaning` 枚举与签署人显示名三要素显现（合规证据包与离线 HTML 诚实标注 `regulatory_certification=false` 且兼容 PG HA 导出）；`AcceptanceCriterion` 新增向后兼容 `csa_risk_tier`（`direct_gxp_high` / `indirect_medium` / `support_low`）；`fde-portal`（主包 `103.74 kB` gzip，`App.tsx` `596` 行 < 600）与 `fde-ui`（主包 `109.35 kB` gzip，零 `localStorage`，懒加载 HA 连接池与边缘体检态势面板）同步上线。
   - **`v3.2.0`（Plan A Stage 2：非技术双擎 · 确定性 FDE 副驾 · 客户门户实时 SSE · 遗留测试并行分片）**：
     - **离线零幻觉确定性 FDE 副驾（`v2/fde/copilot_engine.py` + `POST /api/fde/engagements/{eid}/copilot/ask` + `FdeCopilotDrawer.tsx`）**：纯只读气隙可用（零云端 LLM 依赖，L1/L2/L3 涉密内网 100% 离线运行），覆盖阻塞排查、AC 缺口盘点、老板/客户简报草稿、离线交接验签与可用只读工具 6 类诊断，每条回答附结构化证据引用（`citations`）；铁守 R3 遇到“帮我批准/放行/删除/关闭铁箍”等写意图时硬拒直写并返回 `requires_human_confirm=True` 人工导航动作，输入落盘前脱敏并记录 OTel GenAI 低基数计数；
     - **非技术「引导 / 专家」双模式视图（`fde-ui/src/App.tsx` + `OverviewView.tsx`）**：新增顶栏一键切换（零 `localStorage` 内存会话态，严守浏览器零落盘红线），引导模式保留主线任务条、门禁健康卡与高频快捷入口并将次级工程面板静默折叠为 `calm` 态（保留 DOM 兼容性与零 CLS），专家模式一键展开全量治理模块；
@@ -62,14 +68,7 @@
   - **`v2.0.0`**：新增独立侧挂四层业务上下文与三态台账（`v2/fde/context_ledger.py`）、严格只读零抄表仓库摄取引擎（`v2/fde/repo_intake.py` + `fde intake-repo`）与上下文约束 AC 级 AI 员工执行复核晋升闭环（`v2/fde/ac_worker.py`）。
   - **`v1.11.0`**：架构减肥与 `D-041` 终局剪脐带——抽出零前 FDE 1.0 遗留依赖的独立 FDE + Portal 运行时（`v2/fde/http_app.py` + `scripts/fde_server.py`），合规证据包 `export-compliance-pack` 与 `verify_l3_acceptance_file` 实时联动并加固防伪验真。
   - **`v1.10.0`**：补齐带 SoD 与证据哈希绑定的双轨 L3 独立复核签认入口（`db_replay` / `domain_replay`），双前端升级原生 `<dialog>` 模态体系与甲方采管全 UI 闭环 + `.json` 本地文件直传。
-- **全仓总验实测（`v2.2.0` · 2026-12-26）**：
-  - 全仓单元测试（`uv run pytest tests/unit/ -q`）：**3,654 passed, 0 failed, 4 skipped**（含 `test_fde_v22_plugin_slots.py` 8 项正/阴性对照与 v2.1.0 历史零漂移金样本）；
-  - 双前端生产构建：`fde-ui`（gzip `155.69 KiB`）与 `fde-portal`（gzip `97.05 KiB`）均 0 错误、零外网请求；
-  - 真机 Chrome Node CDP 端到端测试（`uv run pytest tests/e2e/ -q`）：**9 passed, 0 failed**（含动效/CLS/帧耗量化门禁 + 异步 Transcript/跨家族实审/安全原型沙箱全链路 E2E）；
-  - 零外部数据 15 步内部自举与一键 Demo 沙箱（`scripts/smoke_v13_internal_dogfood.py` / `scripts/demo_v14_sandbox.py`）：**15/15 PASS**（`zero_external_customer_data=true`, `l3_acceptance=false`, `dba_reviewed=false`, `l3_real_acceptance_count=0`, `regulatory_certification=false`）；
-  - 100 项目规模/并发/R4 压测（`scripts/stress_v16_concurrency_recovery.py`）：**PASS**（D-031 SQLite 索引提速 **32.0×–70.8×**，并发 0 错 0 死锁）；
-  - 隔离 PG16 Docker 反事实联调（`scripts/smoke_v06_counterfactual_pg_docker.py`）：**PASS**（port `56433`，`-81.87%` cost，`Seq Scan → Index Scan`）；
-  - 门禁全绿：`verify.py --level policy` 5/5、`check_contract_drift.py` 48/48、`touchstone.py` 0 命中、`check_supply_chain.py` 5/5、`check_fde_schema_sync.py` 三方 0 漂移（`required=23` + Portal 隔离）、`dsh-eight-step-gate` exit 0。
+- **全仓实测基准**：本仓持续执行单元测试、契约一致性（`48/48`）、`tests/conformance/`、`tests/integration/`、真机 Chrome E2E、双前端 gzip 预算、Rust 离线单测、隔离 Docker PG16 多进程混沌加压实战与八步安全门禁；最新 `v3.3.0` 完整验证记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 | 里程碑 | 核心交付能力 |
 |---|---|
@@ -133,7 +132,6 @@ Push-Location fde-portal; npm run build; Pop-Location
 # 4) 启动独立纯净 FDE 工作台（只绑 127.0.0.1:18086）与客户 Portal-only（只绑 127.0.0.1:18087）
 uv run python scripts/fde_server.py --no-open
 uv run python scripts/fde_server.py --portal-only --port 18087 --no-open
-# （如需传统飞书/M1 老控制台，仍保留向后兼容入口 scripts/console.py）
 
 # 5) 或使用非 root 只读双容器编排部署（参考 deploy/.env.example 与私有化运维总册）
 docker compose -f deploy/docker-compose.yml up -d

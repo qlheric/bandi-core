@@ -94,6 +94,9 @@ export interface Packet {
   evidence_ids: string[]
 }
 
+/** 21 CFR Part 11 §11.50 签名含义枚举 */
+export type SignatureMeaning = 'review' | 'approval' | 'qa_release' | 'risk_signoff' | 'rejection'
+
 /** _approval_view()：审批记录对客户的投影 */
 export interface ApprovalView {
   approval_id: string
@@ -103,6 +106,8 @@ export interface ApprovalView {
   decision: string
   approver: string
   at: string
+  signature_meaning?: SignatureMeaning | string
+  signer_display_name?: string
 }
 
 /** 单个 AC 的审批状态：pending / approved / rejected / outdated */

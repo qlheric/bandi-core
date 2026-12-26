@@ -182,7 +182,7 @@ def _optional_pos_float(value: Any, label: str) -> float | None:
 def _ensure_engagement_exists(data_dir: Path, engagement_id: str) -> Path:
     eid = store.validate_safe_id(engagement_id, "engagement_id")
     eng_dir = store.engagement_dir(Path(data_dir), eid)
-    if not (eng_dir / "engagement.json").is_file():
+    if not store.engagement_exists(Path(data_dir), eid):
         raise ExternalReceiptError("not_found", f"Engagement 不存在：{eid}")
     return eng_dir
 

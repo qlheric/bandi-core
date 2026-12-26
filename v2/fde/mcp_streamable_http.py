@@ -36,17 +36,20 @@ from . import governance_tier as fde_tier
 from . import mcp_readonly_host as fde_mcp_host
 from . import otel_genai_metrics
 from . import plugin_mount as fde_plugin_mount
+from . import siem_sink as fde_siem
 from . import store as fde_store
 from .team_auth import ActorContext
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "bandi-fde-core"
-MCP_SERVER_VERSION = "3.2.0"
+MCP_SERVER_VERSION = "3.3.0"
 MCP_SESSION_HEADER = "Mcp-Session-Id"
 MCP_ALLOWED_ORIGINS_ENV = "BANDI_MCP_ALLOWED_ORIGINS"
+MCP_RESOURCE_URL_ENV = "BANDI_MCP_RESOURCE_URL"
 MCP_SESSION_TTL_SECONDS = 4 * 3600
 _MAX_SESSIONS = 512
 _MAX_SESSIONS_PER_OPERATOR = 32
+_INVOCATION_LOG_LOCK = threading.Lock()
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -98,6 +101,7 @@ class McpSessionRegistry:
         sid = f"mcp_{secrets.token_urlsafe(24)}"
         repo = self._ha_repo()
         if repo is not None:
+            exp_iso = expires.isoformat(timespec="seconds")
             repo.put_document(
                 "mcp_session",
                 sid,
@@ -107,9 +111,14 @@ class McpSessionRegistry:
                     "operator_id": actor.operator_id,
                     "email": actor.email,
                     "role": actor.role,
-                    "expires_at": expires.isoformat(timespec="seconds"),
+                    "expires_at": exp_iso,
                 },
+                expires_at=exp_iso,
             )
+            try:
+                repo.purge_expired_documents("mcp_session", limit=16)
+            except Exception:  # noqa: BLE001
+                pass
             return sid
         sess = _McpSession(
             session_id=sid,
@@ -189,6 +198,126 @@ def is_origin_allowed(origin: str, *, env: Mapping[str, str] | None = None) -> b
     allowed = {item.strip().rstrip("/").lower() for item in allow_raw.split(",") if item.strip()}
     norm_origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
     return norm_origin in allowed
+
+
+def build_oauth_protected_resource_metadata(
+    base_url: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """生成符合 RFC 9728 的 OAuth 2.1 Protected Resource Metadata（MCP 2025/2026 企业发现标准）。"""
+    environ = os.environ if env is None else env
+    clean_base = str(base_url or "http://127.0.0.1:18086").strip().rstrip("/")
+    resource = str(environ.get(MCP_RESOURCE_URL_ENV, "") or "").strip() or f"{clean_base}/mcp"
+    issuer = str(environ.get("BANDI_SSO_ISSUER", "") or "").strip()
+    auth_servers = [issuer] if issuer else []
+    return {
+        "resource": resource,
+        "authorization_servers": auth_servers,
+        "bearer_methods_supported": ["header"],
+        "scopes_supported": ["bandi:mcp:read"],
+        "resource_name": "Bandi FDE Core Read-Only MCP",
+        "resource_documentation": f"{clean_base}/api/fde/openapi.json",
+        "bandi_readonly_only": True,
+        "mcp_protocol_version": MCP_PROTOCOL_VERSION,
+    }
+
+
+def _mcp_invocations_path(data_dir: Path) -> Path:
+    return Path(data_dir) / "fde" / ".mcp-invocations.jsonl"
+
+
+def record_mcp_invocation(
+    data_dir: Path,
+    *,
+    actor: ActorContext,
+    session_id: str,
+    engagement_id: str,
+    tool_name: str,
+    status: str,
+    duration_ms: int,
+    error_code: str = "",
+) -> dict[str, Any]:
+    """记录脱敏上下文级 MCP 只读调用流水（NO_CONTENT：不落参数原文/正文，同步 fail-open 发 SIEM）。"""
+    sid_clean = str(session_id or "").strip()
+    rec: dict[str, Any] = {
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "transport": "mcp_streamable_http",
+        "operator_id": str(actor.operator_id or ""),
+        "role": str(actor.role or ""),
+        "auth_kind": str(actor.auth_kind or ""),
+        "session_prefix": sid_clean[:12] if sid_clean else "",
+        "engagement_id": str(engagement_id or ""),
+        "tool_name": str(tool_name or ""),
+        "status": str(status or ""),
+        "error_code": str(error_code or ""),
+        "duration_ms": max(0, int(duration_ms)),
+        "capture_content_policy": otel_genai_metrics.CAPTURE_CONTENT_POLICY,
+    }
+    try:
+        from . import repository as fde_repo
+
+        repo = fde_repo.active_ha_repository(Path(data_dir))
+        if repo is not None:
+            repo.append_run_event("__mcp__", "invocations", rec)
+        else:
+            log_path = _mcp_invocations_path(Path(data_dir))
+            with _INVOCATION_LOG_LOCK:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except Exception:  # noqa: BLE001 - 流水落盘失败不阻断只读调用
+        pass
+    try:
+        fde_siem.emit_siem_event({"action": "mcp.tool.call", **rec})
+    except Exception:  # noqa: BLE001 - SIEM fail-open
+        pass
+    return rec
+
+
+def list_mcp_invocations(
+    data_dir: Path,
+    *,
+    engagement_id: str = "",
+    allowed_engagements: set[str] | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """只读查询最近脱敏 MCP 工具调用流水（最新在前，严格受项目 Scope 过滤）。"""
+    cap = max(1, min(500, int(limit)))
+    rows: list[dict[str, Any]] = []
+    try:
+        from . import repository as fde_repo
+
+        repo = fde_repo.active_ha_repository(Path(data_dir))
+        if repo is not None:
+            raw_rows, _ = repo.read_run_events_after("__mcp__", "invocations", after_seq=0)
+            rows = [{k: v for k, v in r.items() if k != "seq"} for r in raw_rows if isinstance(r, dict)]
+        else:
+            log_path = _mcp_invocations_path(Path(data_dir))
+            if log_path.is_file():
+                for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        parsed = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(parsed, dict):
+                        rows.append(parsed)
+    except Exception:  # noqa: BLE001
+        return []
+    filtered: list[dict[str, Any]] = []
+    for item in reversed(rows):
+        item_eid = str(item.get("engagement_id") or "")
+        if engagement_id and item_eid != engagement_id:
+            continue
+        if allowed_engagements is not None and item_eid not in allowed_engagements:
+            continue
+        filtered.append(item)
+        if len(filtered) >= cap:
+            break
+    return filtered
 
 
 def _jsonrpc_ok(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
@@ -378,6 +507,16 @@ def handle_mcp_jsonrpc(
             otel_genai_metrics.METRICS.record_mcp_tool(
                 tool_name=tool_name, status="blocked", duration_s=0.0, transport="mcp_streamable_http"
             )
+            record_mcp_invocation(
+                Path(data_dir),
+                actor=actor,
+                session_id=session_id,
+                engagement_id=str(raw_args.get("engagement_id") or ""),
+                tool_name="unknown_tool",
+                status="blocked",
+                duration_ms=0,
+                error_code="unknown_tool",
+            )
             return 200, _jsonrpc_error(req_id, -32601, f"未知或禁止调用的 MCP 工具：{tool_name}"), {}
 
         eid = str(raw_args.get("engagement_id") or "").strip()
@@ -386,6 +525,16 @@ def handle_mcp_jsonrpc(
         if actor.engagement_scopes and not actor.allows_engagement(eid):
             otel_genai_metrics.METRICS.record_mcp_tool(
                 tool_name=tool_name, status="blocked", duration_s=0.0, transport="mcp_streamable_http"
+            )
+            record_mcp_invocation(
+                Path(data_dir),
+                actor=actor,
+                session_id=session_id,
+                engagement_id=eid,
+                tool_name=tool_name,
+                status="blocked",
+                duration_ms=0,
+                error_code="engagement_scope_forbidden",
             )
             return 403, _jsonrpc_error(req_id, -32003, "操作员无权访问该 engagement_id"), {}
 
@@ -412,6 +561,15 @@ def handle_mcp_jsonrpc(
             elapsed = time.monotonic() - started
             otel_genai_metrics.METRICS.record_mcp_tool(
                 tool_name=tool_name, status="ok", duration_s=elapsed, transport="mcp_streamable_http"
+            )
+            record_mcp_invocation(
+                Path(data_dir),
+                actor=actor,
+                session_id=session_id,
+                engagement_id=eid,
+                tool_name=tool_name,
+                status="ok",
+                duration_ms=int(elapsed * 1000),
             )
             text_out = json.dumps(structured, ensure_ascii=False, indent=2)
             return (
@@ -441,6 +599,16 @@ def handle_mcp_jsonrpc(
             otel_genai_metrics.METRICS.record_mcp_tool(
                 tool_name=tool_name, status=st, duration_s=elapsed, transport="mcp_streamable_http"
             )
+            record_mcp_invocation(
+                Path(data_dir),
+                actor=actor,
+                session_id=session_id,
+                engagement_id=eid,
+                tool_name=tool_name,
+                status=st,
+                duration_ms=int(elapsed * 1000),
+                error_code=exc.code,
+            )
             return (
                 200,
                 _jsonrpc_ok(
@@ -460,11 +628,15 @@ def handle_mcp_jsonrpc(
 __all__ = [
     "MCP_ALLOWED_ORIGINS_ENV",
     "MCP_PROTOCOL_VERSION",
+    "MCP_RESOURCE_URL_ENV",
     "MCP_SERVER_NAME",
     "MCP_SERVER_VERSION",
     "MCP_SESSION_HEADER",
     "McpSessionRegistry",
     "build_mcp_tool_definitions",
+    "build_oauth_protected_resource_metadata",
     "handle_mcp_jsonrpc",
     "is_origin_allowed",
+    "list_mcp_invocations",
+    "record_mcp_invocation",
 ]

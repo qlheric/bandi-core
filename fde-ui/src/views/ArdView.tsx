@@ -5,13 +5,20 @@ import { ActionConfirmModal, useConfirmDialog } from '../components/ActionConfir
 import { ContextLedgerPanel } from '../components/ContextLedgerPanel'
 import { EmptyState, errorText, Panel } from '../components/shared'
 import { SlideOverSheet } from '../components/SlideOverSheet'
-import type { EngagementDetail } from '../types'
+import type { CsaRiskTier, EngagementDetail } from '../types'
+
+const CSA_TIER_LABEL: Record<string, string> = {
+  direct_gxp_high: 'CSA 高风险 · Direct GxP（脚本化验证）',
+  indirect_medium: 'CSA 中风险 · Indirect（半脚本/抽样）',
+  support_low: 'CSA 低风险 · Support（非脚本测试）',
+}
 
 interface AcDraftRow {
   ac_id: string
   statement: string
   verification: string
   owner: string
+  csa_risk_tier: CsaRiskTier
 }
 
 export function ArdView({
@@ -40,8 +47,9 @@ export function ArdView({
           statement: a.statement,
           verification: a.verification,
           owner: a.owner || 'client_dri',
+          csa_risk_tier: (a.csa_risk_tier as CsaRiskTier) || '',
         }))
-      : [{ ac_id: 'AC-1', statement: '', verification: '', owner: 'client_dri' }],
+      : [{ ac_id: 'AC-1', statement: '', verification: '', owner: 'client_dri', csa_risk_tier: '' }],
   )
   const [createBusy, setCreateBusy] = useState(false)
   const [createErr, setCreateErr] = useState('')
@@ -60,6 +68,7 @@ export function ArdView({
         statement: d.statement,
         verification: d.verification,
         owner: detail.intake?.client_dri || 'client_dri',
+        csa_risk_tier: '',
       })),
     )
     setShowCreate(true)
@@ -97,7 +106,7 @@ export function ArdView({
   const addAcRow = () => {
     setAcRows((prev) => [
       ...prev,
-      { ac_id: `AC-${prev.length + 1}`, statement: '', verification: '', owner: 'client_dri' },
+      { ac_id: `AC-${prev.length + 1}`, statement: '', verification: '', owner: 'client_dri', csa_risk_tier: '' },
     ])
   }
 
@@ -117,6 +126,7 @@ export function ArdView({
       statement: row.statement.trim(),
       verification: row.verification.trim(),
       owner: row.owner.trim(),
+      ...(row.csa_risk_tier ? { csa_risk_tier: row.csa_risk_tier } : {}),
     }))
     setCreateBusy(true)
     setCreateErr('')
@@ -190,6 +200,16 @@ export function ArdView({
                     placeholder="验证方式（命令 / 评测 / 复核）"
                     required
                   />
+                  <select
+                    value={row.csa_risk_tier}
+                    onChange={(e) => updateAcRow(idx, 'csa_risk_tier', e.target.value)}
+                    aria-label={`CSA 风险分级 ${idx + 1}`}
+                  >
+                    <option value="">CSA 风险分级（可选）</option>
+                    <option value="direct_gxp_high">Direct GxP High（脚本化严格验证）</option>
+                    <option value="indirect_medium">Indirect Medium（半脚本/抽样验证）</option>
+                    <option value="support_low">Support Low（非脚本探索测试）</option>
+                  </select>
                 </div>
                 {acRows.length > 1 && (
                   <button className="admin-btn" type="button" onClick={() => removeAcRow(idx)}>
@@ -345,6 +365,7 @@ export function ArdView({
               <header>
                 <span>
                   {ac.ac_id}
+                  {ac.csa_risk_tier ? ` · ${CSA_TIER_LABEL[ac.csa_risk_tier] || ac.csa_risk_tier}` : ''}
                   {impactedSet.has(ac.ac_id) ? ' · 口径变更待回查' : ''}
                 </span>
                 <span className={ac.covered ? 'ok' : 'gap'}>{ac.covered ? '有证据' : '缺证据'}</span>
