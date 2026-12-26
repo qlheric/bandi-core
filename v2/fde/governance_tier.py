@@ -89,12 +89,25 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _ha_repo(data_dir: Path) -> Any:
+    from . import repository as fde_repo
+
+    return fde_repo.active_ha_repository(Path(data_dir))
+
+
 def _ensure_engagement(data_dir: Path, engagement_id: str) -> tuple[str, Path]:
     try:
         eid = store.validate_safe_id(engagement_id, "engagement_id")
     except ValueError as exc:
         raise GovernanceTierError("invalid", str(exc)) from exc
     eng_dir = store.engagement_dir(Path(data_dir), eid)
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        try:
+            store.load_engagement(Path(data_dir), eid)
+        except (ValueError, KeyError):
+            raise GovernanceTierError("not_found", f"Engagement 不存在：{eid}") from None
+        return eid, eng_dir
     if not (eng_dir / "engagement.json").is_file():
         raise GovernanceTierError("not_found", f"Engagement 不存在：{eid}")
     return eid, eng_dir
@@ -137,13 +150,19 @@ def _build_view(
 def get_governance_tier(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     """读取项目治理档位；无配置文件时默认返回 enterprise_strict。"""
     eid, eng_dir = _ensure_engagement(data_dir, engagement_id)
-    fp = eng_dir / TIER_FILENAME
-    if not fp.is_file():
-        return _build_view(engagement_id=eid, mode=DEFAULT_MODE, persisted=False)
-    try:
-        raw = json.loads(fp.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise GovernanceTierError("corrupt", "governance-tier.json 解析失败") from exc
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        raw = repo.get_document("governance_tier", eid)
+        if raw is None:
+            return _build_view(engagement_id=eid, mode=DEFAULT_MODE, persisted=False)
+    else:
+        fp = eng_dir / TIER_FILENAME
+        if not fp.is_file():
+            return _build_view(engagement_id=eid, mode=DEFAULT_MODE, persisted=False)
+        try:
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise GovernanceTierError("corrupt", "governance-tier.json 解析失败") from exc
     if not isinstance(raw, dict):
         raise GovernanceTierError("corrupt", "governance-tier.json 必须是对象")
     mode = str(raw.get("mode") or "").strip()
@@ -198,10 +217,14 @@ def set_governance_tier(
         "updated_by": actor,
         "note": clean_note,
     }
-    fp = eng_dir / TIER_FILENAME
-    lock_fp = eng_dir / "governance-tier.lock"
-    with process_file_lock(lock_fp):
-        atomic_write_json(fp, record)
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        repo.put_document("governance_tier", eid, eid, record)
+    else:
+        fp = eng_dir / TIER_FILENAME
+        lock_fp = eng_dir / "governance-tier.lock"
+        with process_file_lock(lock_fp):
+            atomic_write_json(fp, record)
     return _build_view(
         engagement_id=eid,
         mode=clean_mode,

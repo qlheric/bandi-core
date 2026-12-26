@@ -1,6 +1,7 @@
-# Bandi FDE Self-Hosted Multi-Stage Image (D-045)
-# - 前端产物在 builder 阶段构建，运行镜像不含 Node/源码构建工具链
-# - 非 root 用户运行，不内置任何密钥/token/SMTP 凭据
+# Bandi FDE Self-Hosted Multi-Stage Image (D-045 · v3.1.0)
+# - 前端产物在 ui-builder 阶段构建；零外部 crate 的原生 Rust bandi-edge 在 rust-builder 阶段离线编译；
+# - 运行镜像不含 Node / Rust 工具链，仅携带 ~480 KB 原生 bandi-edge（支撑容器内开箱即用 WASM 沙箱与高速 PII/ZIP）；
+# - 非 root 用户运行，不内置任何密钥/token/SMTP 凭据。
 
 FROM node:22-alpine AS ui-builder
 WORKDIR /build
@@ -13,17 +14,26 @@ COPY fde-portal ./fde-portal
 RUN cd fde-ui && npm run build \
  && cd ../fde-portal && npm run build
 
+FROM rust:1.85-slim AS rust-builder
+WORKDIR /build
+COPY rust/bandi-edge ./rust/bandi-edge
+RUN cd rust/bandi-edge \
+ && cargo test --offline \
+ && cargo build --release --offline \
+ && ./target/release/bandi-edge version
+
 FROM python:3.12-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     BANDI_DATA_DIR=/var/lib/bandi \
-    BANDI_ALLOW_CONTAINER_BIND=1
+    BANDI_ALLOW_CONTAINER_BIND=1 \
+    BANDI_EDGE_BIN=/app/bin/bandi-edge
 WORKDIR /app
 
 RUN groupadd --system bandi \
  && useradd --system --gid bandi --home-dir /app --shell /usr/sbin/nologin bandi \
- && mkdir -p /var/lib/bandi \
- && chown -R bandi:bandi /var/lib/bandi
+ && mkdir -p /var/lib/bandi /app/bin \
+ && chown -R bandi:bandi /var/lib/bandi /app/bin
 
 COPY pyproject.toml ./
 COPY v2 ./v2
@@ -36,8 +46,10 @@ COPY openspec/contracts ./openspec/contracts
 COPY openspec/specs ./openspec/specs
 COPY --from=ui-builder /build/fde-ui/dist ./fde-ui/dist
 COPY --from=ui-builder /build/fde-portal/dist ./fde-portal/dist
+COPY --from=rust-builder /build/rust/bandi-edge/target/release/bandi-edge /app/bin/bandi-edge
 
-RUN chown -R bandi:bandi /app
+RUN chmod 0755 /app/bin/bandi-edge \
+ && chown -R bandi:bandi /app
 USER bandi
 
 EXPOSE 18086 18087

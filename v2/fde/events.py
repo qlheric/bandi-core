@@ -754,6 +754,12 @@ def _read_log_unlocked(directory: Path, engagement_id: str) -> tuple[list[dict[s
 # ================================================================ 公共 API
 
 
+def _ha_repo(data_dir: Path) -> Any:
+    from . import repository as fde_repo
+
+    return fde_repo.active_ha_repository(Path(data_dir))
+
+
 def append_event(
     data_dir: Path,
     engagement_id: str,
@@ -784,9 +790,8 @@ def append_event(
     if not isinstance(payload, dict):
         raise EventError("invalid_payload", "payload 必须是 JSON 对象")
 
-    path = directory / "events.jsonl"
-    with _ledger_lock(directory / "events.lock"):
-        existing, state = _read_log_unlocked(directory, clean)  # 损坏 → EventLogError，拒绝写入
+    def _build_next(existing: list[dict[str, Any]]) -> dict[str, Any]:
+        state = _validate_events(clean, existing)
         sequence = len(existing) + 1
         prev_hash = existing[-1]["hash"] if existing else ZERO_HASH
         normalized = _apply_event(state, event_type, payload, sequence=sequence, occurred_at=occurred_value)
@@ -802,11 +807,22 @@ def append_event(
         }
         try:
             record_hash = _event_hash(body)
-            record = dict(body)
-            record["hash"] = record_hash
-            out_line = _canonical_json(record) + "\n"
+            rec = dict(body)
+            rec["hash"] = record_hash
+            _canonical_json(rec)
         except (TypeError, ValueError):
             raise EventError("invalid_payload", "事件记录无法序列化") from None
+        return rec
+
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        return repo.append_validated_event(clean, _build_next)
+
+    path = directory / "events.jsonl"
+    with _ledger_lock(directory / "events.lock"):
+        existing, _state = _read_log_unlocked(directory, clean)  # 损坏 → EventLogError，拒绝写入
+        record = _build_next(existing)
+        out_line = _canonical_json(record) + "\n"
         try:
             with open(path, "a", encoding="utf-8", newline="\n") as handle:
                 handle.write(out_line)
@@ -820,6 +836,11 @@ def append_event(
 def load_events(data_dir: Path, engagement_id: str) -> list[dict[str, Any]]:
     """加载并完整校验事件账；文件缺失 → []；任何损坏/篡改 → EventLogError。"""
     clean, directory = _resolve_engagement(data_dir, engagement_id)
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        records = repo.load_event_chain(clean)
+        _validate_events(clean, records)
+        return records
     with _ledger_lock(directory / "events.lock"):
         records, _state = _read_log_unlocked(directory, clean)
         return records
@@ -858,6 +879,10 @@ def project_events(engagement_id: str, events: Any) -> dict[str, Any]:
 def project_engagement(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     """= load_events + project_events（只读投影，不修改日志文件）。"""
     clean, directory = _resolve_engagement(data_dir, engagement_id)
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        records = repo.load_event_chain(clean)
+        return project_events(clean, records)
     with _ledger_lock(directory / "events.lock"):
         records, _state = _read_log_unlocked(directory, clean)
     return project_events(clean, records)

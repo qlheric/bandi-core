@@ -29,12 +29,13 @@ import uuid
 from typing import Any, Callable, Mapping
 
 from . import events as fde_events
+from . import otel_genai_metrics
 from . import store as fde_store
-from .models import ARD, Engagement, Evidence, GoLivePacket
+from .models import ARD, AcceptanceCriterion, Engagement, Evidence, GoLivePacket
 
 STORAGE_BACKEND_ENV = "BANDI_STORAGE_BACKEND"
 POSTGRES_DSN_ENV = "BANDI_POSTGRES_DSN"
-SCHEMA_VERSION = "bandi-pg-ha/1.0"
+SCHEMA_VERSION = "bandi-pg-ha/1.1"
 
 # PostgreSQL 生产 DDL（Active-Active：FOR UPDATE 哈希链序列化 + FOR UPDATE SKIP LOCKED 分布式队列）
 POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
@@ -93,6 +94,20 @@ POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS idx_bandi_jobs_claim
     ON bandi_distributed_jobs (job_phase, created_at)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS bandi_run_events (
+        engagement_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        seq BIGINT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (engagement_id, run_id, seq)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_bandi_run_events_lookup
+    ON bandi_run_events (engagement_id, run_id, seq)
     """,
 )
 
@@ -229,7 +244,13 @@ class PostgresStateRepository:
             "ok": True,
             "schema_version": SCHEMA_VERSION,
             "dialect": self.dialect,
-            "tables": ["bandi_kv_documents", "bandi_event_heads", "bandi_event_chain", "bandi_distributed_jobs"],
+            "tables": [
+                "bandi_kv_documents",
+                "bandi_event_heads",
+                "bandi_event_chain",
+                "bandi_distributed_jobs",
+                "bandi_run_events",
+            ],
         }
 
     # ------------------------------------------------------------------
@@ -286,9 +307,11 @@ class PostgresStateRepository:
                     (raw, new_ver, digest, now, namespace, doc_key),
                 )
             self._close_tx(conn, commit=True)
+            otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="put_doc", status="ok")
             return {"version": new_ver, "sha256": digest, "updated_at": now}
         except Exception:
             self._close_tx(conn, commit=False)
+            otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="put_doc", status="error")
             raise
 
     def _get_doc(self, namespace: str, doc_key: str) -> tuple[dict[str, Any], int, str] | None:
@@ -309,9 +332,91 @@ class PostgresStateRepository:
             return None
         raw_text, ver, stored_sha = str(row[0]), int(row[1]), str(row[2])
         if _sha256_text(raw_text) != stored_sha:
+            otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="get_doc", status="error")
             raise HaStorageError("corrupt", f"{namespace}/{doc_key} 存储校验和被篡改")
+        otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="get_doc", status="ok")
         parsed = json.loads(raw_text)
         return parsed, ver, stored_sha
+
+    def put_document(
+        self,
+        namespace: str,
+        doc_key: str,
+        engagement_id: str,
+        payload: Mapping[str, Any],
+        *,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        """写入带 SHA-256 完整性校验与可选乐观锁的通用 JSON 文档。"""
+        return self._put_doc(
+            str(namespace),
+            str(doc_key),
+            str(engagement_id),
+            dict(payload),
+            expected_version=expected_version,
+        )
+
+    def get_document(self, namespace: str, doc_key: str) -> dict[str, Any] | None:
+        """读取指定命名空间下的 JSON 文档，校验 SHA-256，缺失返回 None。"""
+        found = self._get_doc(str(namespace), str(doc_key))
+        return dict(found[0]) if found is not None else None
+
+    def list_documents(
+        self,
+        namespace: str,
+        *,
+        engagement_id: str = "",
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """按 doc_key 升序列出指定命名空间下全部已校验文档。"""
+        conn = self._connect_fn()
+        try:
+            cur = conn.cursor()
+            if engagement_id:
+                cur.execute(
+                    self._sql(
+                        "SELECT doc_key, payload_json, sha256 FROM bandi_kv_documents "
+                        "WHERE namespace = ? AND engagement_id = ? ORDER BY doc_key ASC"
+                    ),
+                    (str(namespace), str(engagement_id)),
+                )
+            else:
+                cur.execute(
+                    self._sql(
+                        "SELECT doc_key, payload_json, sha256 FROM bandi_kv_documents "
+                        "WHERE namespace = ? ORDER BY doc_key ASC"
+                    ),
+                    (str(namespace),),
+                )
+            rows = cur.fetchall()
+        finally:
+            conn.close()
+        out: list[tuple[str, dict[str, Any]]] = []
+        for dkey, raw_text, stored_sha in rows:
+            raw_str = str(raw_text)
+            if _sha256_text(raw_str) != str(stored_sha):
+                raise HaStorageError("corrupt", f"{namespace}/{dkey} 存储校验和被篡改")
+            parsed = json.loads(raw_str)
+            if isinstance(parsed, dict):
+                out.append((str(dkey), parsed))
+        return out
+
+    def delete_document(self, namespace: str, doc_key: str) -> bool:
+        """原子删除指定命名空间下的 JSON 文档。"""
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql("DELETE FROM bandi_kv_documents WHERE namespace = ? AND doc_key = ?"),
+                (str(namespace), str(doc_key)),
+            )
+            deleted = int(getattr(cur, "rowcount", 0) or 0) > 0
+            self._close_tx(conn, commit=True)
+            otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="delete_doc", status="ok")
+            return deleted
+        except Exception:
+            self._close_tx(conn, commit=False)
+            otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="delete_doc", status="error")
+            raise
 
     # ------------------------------------------------------------------
     # StateRepository 核心领域接口实现
@@ -382,7 +487,11 @@ class PostgresStateRepository:
         found = self._get_doc("ard", f"{eid}:v{int(version)}")
         if found is None:
             raise KeyError(f"ARD 不存在：{eid} v{version}")
-        return ARD(**found[0])
+        data = dict(found[0])
+        data["non_goals"] = tuple(data.get("non_goals") or ())
+        data["assumptions"] = tuple(data.get("assumptions") or ())
+        data["acceptance"] = tuple(AcceptanceCriterion(**row) for row in data.get("acceptance") or ())
+        return ARD(**data)
 
     def save_evidence(self, item: Evidence) -> Path:
         eid = fde_store.validate_safe_id(item.engagement_id, "engagement_id")
@@ -397,7 +506,14 @@ class PostgresStateRepository:
         found = self._get_doc("evidence", f"{eid}:{ev_id}")
         if found is None:
             raise KeyError(f"Evidence 不存在：{eid}/{ev_id}")
-        return Evidence(**found[0])
+        data = dict(found[0])
+        data["ac_ids"] = tuple(data.get("ac_ids") or ())
+        if "ard_version" in data:
+            data["ard_version"] = int(data.get("ard_version") or 0)
+        if "ac_digests" in data:
+            raw_digests = data.get("ac_digests")
+            data["ac_digests"] = dict(raw_digests) if isinstance(raw_digests, dict) else {}
+        return Evidence(**data)
 
     def save_packet(self, item: GoLivePacket) -> Path:
         eid = fde_store.validate_safe_id(item.engagement_id, "engagement_id")
@@ -409,7 +525,10 @@ class PostgresStateRepository:
         found = self._get_doc("packet", eid)
         if found is None:
             raise KeyError(f"GoLivePacket 不存在：{eid}")
-        return GoLivePacket(**found[0])
+        data = dict(found[0])
+        data["evidence_ids"] = tuple(data.get("evidence_ids") or ())
+        data["signoffs"] = tuple(data.get("signoffs") or ())
+        return GoLivePacket(**data)
 
     def get_engagement_detail(self, engagement_id: str) -> dict[str, Any]:
         eng = self.load_engagement(engagement_id)
@@ -591,6 +710,175 @@ class PostgresStateRepository:
                 }
             )
         return out
+
+    def append_validated_event(
+        self,
+        engagement_id: str,
+        builder_fn: Callable[[list[dict[str, Any]]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """在单 ACID 行锁事务内执行领域语义校验并原子追加事件哈希链（与 events.py 单一真相源）。"""
+        eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT last_sequence, last_hash FROM bandi_event_heads "
+                    "WHERE engagement_id = ? FOR UPDATE"
+                ),
+                (eid,),
+            )
+            head = cur.fetchone()
+            cur.execute(
+                self._sql(
+                    "SELECT sequence, event_id, engagement_id, event_type, actor, occurred_at, "
+                    "payload_json, prev_hash, hash "
+                    "FROM bandi_event_chain WHERE engagement_id = ? ORDER BY sequence ASC"
+                ),
+                (eid,),
+            )
+            rows = cur.fetchall()
+            existing: list[dict[str, Any]] = [
+                {
+                    "sequence": int(r[0]),
+                    "event_id": str(r[1]),
+                    "engagement_id": str(r[2]),
+                    "event_type": str(r[3]),
+                    "actor": str(r[4]),
+                    "occurred_at": str(r[5]),
+                    "payload": json.loads(str(r[6])),
+                    "prev_hash": str(r[7]),
+                    "hash": str(r[8]),
+                }
+                for r in rows
+            ]
+            record = builder_fn(existing)
+            next_seq = int(record["sequence"])
+            rec_hash = str(record["hash"])
+            cur.execute(
+                self._sql(
+                    "INSERT INTO bandi_event_chain "
+                    "(engagement_id, sequence, event_id, event_type, actor, occurred_at, payload_json, prev_hash, hash) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                (
+                    eid,
+                    next_seq,
+                    str(record["event_id"]),
+                    str(record["event_type"]),
+                    str(record["actor"]),
+                    str(record["occurred_at"]),
+                    _canonical_json(record["payload"]),
+                    str(record["prev_hash"]),
+                    rec_hash,
+                ),
+            )
+            if head is None:
+                cur.execute(
+                    self._sql(
+                        "INSERT INTO bandi_event_heads (engagement_id, last_sequence, last_hash) "
+                        "VALUES (?, ?, ?)"
+                    ),
+                    (eid, next_seq, rec_hash),
+                )
+            else:
+                cur.execute(
+                    self._sql(
+                        "UPDATE bandi_event_heads SET last_sequence = ?, last_hash = ? "
+                        "WHERE engagement_id = ?"
+                    ),
+                    (next_seq, rec_hash, eid),
+                )
+            self._close_tx(conn, commit=True)
+            otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="append_event", status="ok")
+            return record
+        except Exception:
+            self._close_tx(conn, commit=False)
+            otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="append_event", status="error")
+            raise
+
+    # ------------------------------------------------------------------
+    # Active-Active 跨 Pod 实时事件流（bandi_run_events：Pod A 写，Pod B SSE 追流）
+    # ------------------------------------------------------------------
+    def append_run_event(
+        self,
+        engagement_id: str,
+        run_id: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """原子递增 seq 写入分布式步进事件流（同时支撑 AC Worker 跨 Pod SSE 与 Portal 顺序日志）。"""
+        eid = str(engagement_id or "").strip()
+        rid = str(run_id or "").strip()
+        if not eid or not rid:
+            raise HaStorageError("invalid", "engagement_id 与 run_id 不能为空")
+        now = _now_iso()
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT seq FROM bandi_run_events "
+                    "WHERE engagement_id = ? AND run_id = ? ORDER BY seq DESC LIMIT 1 FOR UPDATE"
+                ),
+                (eid, rid),
+            )
+            last_row = cur.fetchone()
+            next_seq = (int(last_row[0]) if last_row is not None else 0) + 1
+            event_doc = dict(payload)
+            if "seq" not in event_doc or int(event_doc.get("seq") or 0) <= 0:
+                event_doc["seq"] = next_seq
+            else:
+                next_seq = max(next_seq, int(event_doc["seq"]))
+                event_doc["seq"] = next_seq
+            cur.execute(
+                self._sql(
+                    "INSERT INTO bandi_run_events (engagement_id, run_id, seq, payload_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)"
+                ),
+                (eid, rid, next_seq, _canonical_json(event_doc), now),
+            )
+            self._close_tx(conn, commit=True)
+            otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="append_stream", status="ok")
+            return event_doc
+        except Exception:
+            self._close_tx(conn, commit=False)
+            otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="append_stream", status="error")
+            raise
+
+    def read_run_events_after(
+        self,
+        engagement_id: str,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """按 seq > after_seq 顺序拉取跨 Pod 分布式事件切片，返回 `(events, last_seq)`。"""
+        eid = str(engagement_id or "").strip()
+        rid = str(run_id or "").strip()
+        cursor = max(0, int(after_seq))
+        conn = self._connect_fn()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._sql(
+                    "SELECT seq, payload_json FROM bandi_run_events "
+                    "WHERE engagement_id = ? AND run_id = ? AND seq > ? ORDER BY seq ASC"
+                ),
+                (eid, rid, cursor),
+            )
+            rows = cur.fetchall()
+        finally:
+            conn.close()
+        out: list[dict[str, Any]] = []
+        last_seq = cursor
+        for seq_val, raw_json in rows:
+            s_int = int(seq_val)
+            if s_int > last_seq:
+                last_seq = s_int
+            parsed = json.loads(str(raw_json))
+            if isinstance(parsed, dict):
+                out.append(parsed)
+        return out, last_seq
 
     def verify_event_chain(self, engagement_id: str) -> dict[str, Any]:
         """全链逐条重算 SHA-256 与 prev_hash 连续性校验（与 v2/fde/events.py 100% 同构）。"""

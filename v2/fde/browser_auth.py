@@ -124,13 +124,57 @@ def _prune_stale_files(folder: Path, *, max_keep: int = 256) -> None:
             old.unlink(missing_ok=True)
 
 
+def _ha_repo(data_dir: Path) -> Any:
+    from . import repository as fde_repo
+
+    return fde_repo.active_ha_repository(Path(data_dir))
+
+
+def _put_auth_doc(data_dir: Path, doc_key: str, payload: dict[str, Any]) -> None:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        repo.put_document("browser_auth", doc_key, "__auth__", payload)
+        return
+    folder = _sessions_dir(data_dir)
+    with process_file_lock(_auth_lock_path(data_dir)):
+        folder.mkdir(parents=True, exist_ok=True)
+        _prune_stale_files(folder)
+        atomic_write_json(folder / f"{doc_key}.json", payload)
+
+
+def _get_auth_doc(data_dir: Path, doc_key: str) -> dict[str, Any] | None:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        return repo.get_document("browser_auth", doc_key)
+    path = _sessions_dir(data_dir) / f"{doc_key}.json"
+    if not path.is_file():
+        return None
+    return _read_json(path)
+
+
+def _pop_auth_doc(data_dir: Path, doc_key: str) -> dict[str, Any] | None:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        doc = repo.get_document("browser_auth", doc_key)
+        if doc is not None:
+            repo.delete_document("browser_auth", doc_key)
+        return doc
+    path = _sessions_dir(data_dir) / f"{doc_key}.json"
+    with process_file_lock(_auth_lock_path(data_dir)):
+        if not path.is_file():
+            return None
+        doc = _read_json(path)
+        path.unlink(missing_ok=True)
+        return doc
+
+
 def mint_browser_session(
     data_dir: Path,
     actor: ActorContext,
     *,
     ttl_seconds: int = SESSION_TTL_SECONDS,
 ) -> BrowserSessionMint:
-    """签发持久化 HttpOnly 浏览器会话（磁盘仅存令牌 SHA-256，不存明文）。"""
+    """签发持久化 HttpOnly 浏览器会话（磁盘/PG 仅存令牌 SHA-256，不存明文）。"""
     now = _now()
     expires_at = (now + timedelta(seconds=max(60, int(ttl_seconds)))).isoformat(timespec="seconds")
     raw_session = secrets.token_urlsafe(32)
@@ -150,11 +194,7 @@ def mint_browser_session(
         "expires_at": expires_at,
         "revoked_at": "",
     }
-    folder = _sessions_dir(data_dir)
-    with process_file_lock(_auth_lock_path(data_dir)):
-        folder.mkdir(parents=True, exist_ok=True)
-        _prune_stale_files(folder)
-        atomic_write_json(folder / f"{sid}.json", record)
+    _put_auth_doc(data_dir, sid, record)
     return BrowserSessionMint(
         session_id=sid,
         session_token=raw_session,
@@ -207,10 +247,7 @@ def resolve_browser_session(
         return None
     token_hash = _hash_secret(raw_session)
     sid = f"bs_{token_hash[:24]}"
-    path = _sessions_dir(data_dir) / f"{sid}.json"
-    if not path.is_file():
-        return None
-    doc = _read_json(path)
+    doc = _get_auth_doc(data_dir, sid)
     if not doc:
         return None
     if not hmac.compare_digest(str(doc.get("token_hash") or ""), token_hash):
@@ -240,18 +277,29 @@ def rotate_browser_csrf(data_dir: Path, headers: Any) -> tuple[ActorContext, str
         return None
     token_hash = _hash_secret(raw_session)
     sid = f"bs_{token_hash[:24]}"
-    path = _sessions_dir(data_dir) / f"{sid}.json"
-    with process_file_lock(_auth_lock_path(data_dir)):
-        if not path.is_file():
-            return None
-        doc = _read_json(path)
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        doc = repo.get_document("browser_auth", sid)
         if not doc or not hmac.compare_digest(str(doc.get("token_hash") or ""), token_hash):
             return None
         if doc.get("revoked_at") or _is_expired(str(doc.get("expires_at") or "")):
             return None
         new_csrf = secrets.token_urlsafe(32)
         doc["csrf_hash"] = _hash_secret(new_csrf)
-        atomic_write_json(path, doc)
+        repo.put_document("browser_auth", sid, "__auth__", doc)
+    else:
+        path = _sessions_dir(data_dir) / f"{sid}.json"
+        with process_file_lock(_auth_lock_path(data_dir)):
+            if not path.is_file():
+                return None
+            doc = _read_json(path)
+            if not doc or not hmac.compare_digest(str(doc.get("token_hash") or ""), token_hash):
+                return None
+            if doc.get("revoked_at") or _is_expired(str(doc.get("expires_at") or "")):
+                return None
+            new_csrf = secrets.token_urlsafe(32)
+            doc["csrf_hash"] = _hash_secret(new_csrf)
+            atomic_write_json(path, doc)
     scopes = tuple(str(x) for x in (doc.get("engagement_scopes") or []) if isinstance(x, str) and x.strip())
     actor = ActorContext(
         operator_id=str(doc.get("operator_id") or "browser-session"),
@@ -270,6 +318,14 @@ def revoke_browser_session(data_dir: Path, headers: Any) -> bool:
         return False
     token_hash = _hash_secret(raw_session)
     sid = f"bs_{token_hash[:24]}"
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        doc = repo.get_document("browser_auth", sid)
+        if not doc or not hmac.compare_digest(str(doc.get("token_hash") or ""), token_hash):
+            return False
+        doc["revoked_at"] = _now().isoformat(timespec="seconds")
+        repo.put_document("browser_auth", sid, "__auth__", doc)
+        return True
     path = _sessions_dir(data_dir) / f"{sid}.json"
     with process_file_lock(_auth_lock_path(data_dir)):
         if not path.is_file():
@@ -311,40 +367,33 @@ def issue_loopback_bootstrap_token(
     raw_token = secrets.token_urlsafe(32)
     token_hash = _hash_secret(raw_token)
     expires_at = (_now() + timedelta(seconds=max(30, int(ttl_seconds)))).isoformat(timespec="seconds")
-    folder = _sessions_dir(data_dir)
-    with process_file_lock(_auth_lock_path(data_dir)):
-        folder.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(
-            folder / f"boot_{token_hash[:24]}.json",
-            {
-                "kind": "loopback_bootstrap",
-                "token_hash": token_hash,
-                "created_at": _now().isoformat(timespec="seconds"),
-                "expires_at": expires_at,
-                "used": False,
-            },
-        )
+    _put_auth_doc(
+        data_dir,
+        f"boot_{token_hash[:24]}",
+        {
+            "kind": "loopback_bootstrap",
+            "token_hash": token_hash,
+            "created_at": _now().isoformat(timespec="seconds"),
+            "expires_at": expires_at,
+            "used": False,
+        },
+    )
     return raw_token
 
 
 def redeem_loopback_bootstrap_token(data_dir: Path, raw_token: str) -> BrowserSessionMint:
-    """单次核销回环引导令牌并签发 HttpOnly Cookie 会话（核销后立即删除原引导文件）。"""
+    """单次核销回环引导令牌并签发 HttpOnly Cookie 会话（核销后立即销毁）。"""
     cleaned = str(raw_token or "").strip()
     if len(cleaned) < 20:
         raise BrowserAuthError("invalid_bootstrap", "一次性引导令牌格式无效")
     token_hash = _hash_secret(cleaned)
-    path = _sessions_dir(data_dir) / f"boot_{token_hash[:24]}.json"
-    with process_file_lock(_auth_lock_path(data_dir)):
-        if not path.is_file():
-            raise BrowserAuthError("invalid_bootstrap", "一次性引导令牌不存在或已被使用")
-        doc = _read_json(path)
-        path.unlink(missing_ok=True)
-        if not doc or doc.get("used"):
-            raise BrowserAuthError("invalid_bootstrap", "一次性引导令牌已被消耗")
-        if not hmac.compare_digest(str(doc.get("token_hash") or ""), token_hash):
-            raise BrowserAuthError("invalid_bootstrap", "一次性引导令牌不匹配")
-        if _is_expired(str(doc.get("expires_at") or "")):
-            raise BrowserAuthError("expired_bootstrap", "一次性引导令牌已过期，请重启服务或使用控制台令牌登录")
+    doc = _pop_auth_doc(data_dir, f"boot_{token_hash[:24]}")
+    if not doc or doc.get("used"):
+        raise BrowserAuthError("invalid_bootstrap", "一次性引导令牌不存在或已被使用")
+    if not hmac.compare_digest(str(doc.get("token_hash") or ""), token_hash):
+        raise BrowserAuthError("invalid_bootstrap", "一次性引导令牌不匹配")
+    if _is_expired(str(doc.get("expires_at") or "")):
+        raise BrowserAuthError("expired_bootstrap", "一次性引导令牌已过期，请重启服务或使用控制台令牌登录")
     actor = ActorContext(
         operator_id="local-bootstrap",
         email="local-lead@bandi.local",
@@ -407,19 +456,17 @@ def start_oidc_pkce_login(
     state_hash = _hash_secret(state)
     expires_at = (_now() + timedelta(seconds=PKCE_STATE_TTL_SECONDS)).isoformat(timespec="seconds")
 
-    folder = _sessions_dir(data_dir)
-    with process_file_lock(_auth_lock_path(data_dir)):
-        folder.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(
-            folder / f"pkce_{state_hash[:24]}.json",
-            {
-                "kind": "oidc_pkce_state",
-                "state_hash": state_hash,
-                "code_verifier": verifier,
-                "nonce": nonce,
-                "expires_at": expires_at,
-            },
-        )
+    _put_auth_doc(
+        data_dir,
+        f"pkce_{state_hash[:24]}",
+        {
+            "kind": "oidc_pkce_state",
+            "state_hash": state_hash,
+            "code_verifier": verifier,
+            "nonce": nonce,
+            "expires_at": expires_at,
+        },
+    )
     params = urllib.parse.urlencode(
         {
             "response_type": "code",
@@ -463,16 +510,11 @@ def complete_oidc_pkce_callback(
         raise BrowserAuthError("invalid_callback", "缺少 code 或 state 参数")
 
     state_hash = _hash_secret(clean_state)
-    state_path = _sessions_dir(data_dir) / f"pkce_{state_hash[:24]}.json"
-    with process_file_lock(_auth_lock_path(data_dir)):
-        if not state_path.is_file():
-            raise BrowserAuthError("invalid_state", "OIDC 登录状态无效或已过期")
-        st_doc = _read_json(state_path)
-        state_path.unlink(missing_ok=True)
-        if not st_doc or not hmac.compare_digest(str(st_doc.get("state_hash") or ""), state_hash):
-            raise BrowserAuthError("invalid_state", "OIDC state 校验失败")
-        if _is_expired(str(st_doc.get("expires_at") or "")):
-            raise BrowserAuthError("expired_state", "OIDC 登录已超时，请重新发起")
+    st_doc = _pop_auth_doc(data_dir, f"pkce_{state_hash[:24]}")
+    if not st_doc or not hmac.compare_digest(str(st_doc.get("state_hash") or ""), state_hash):
+        raise BrowserAuthError("invalid_state", "OIDC 登录状态无效或已过期")
+    if _is_expired(str(st_doc.get("expires_at") or "")):
+        raise BrowserAuthError("expired_state", "OIDC 登录已超时，请重新发起")
 
     token_url = str(environ.get(OIDC_TOKEN_URL_ENV, "") or "").strip()
     client_id = str(environ.get(OIDC_CLIENT_ID_ENV, "") or "").strip()

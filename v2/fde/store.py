@@ -75,7 +75,17 @@ def _read(path: Path) -> dict[str, Any]:
     return payload
 
 
+def _ha_repo(data_dir: Path) -> Any:
+    """延迟解析活跃关系型 HA 仓储；默认 file 模式返回 None（零开销直走本地文件真源）。"""
+    from . import repository as fde_repo
+
+    return fde_repo.active_ha_repository(Path(data_dir))
+
+
 def save_engagement(data_dir: Path, item: Engagement) -> Path:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        return repo.save_engagement(item)
     path = engagement_dir(data_dir, item.engagement_id) / "engagement.json"
     _write(path, item.as_dict())
     from . import index_cache
@@ -85,11 +95,20 @@ def save_engagement(data_dir: Path, item: Engagement) -> Path:
 
 
 def load_engagement(data_dir: Path, engagement_id: str) -> Engagement:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        try:
+            return repo.load_engagement(engagement_id)
+        except KeyError as exc:
+            raise ValueError(f"读取 Engagement 失败：{exc}") from exc
     data = _read(engagement_dir(data_dir, engagement_id) / "engagement.json")
     return Engagement(**data)
 
 
 def save_ard(data_dir: Path, item: ARD) -> Path:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        return repo.save_ard(item)
     path = engagement_dir(data_dir, item.engagement_id) / f"ard-v{item.version}.json"
     _write(path, item.as_dict())
     from . import index_cache
@@ -99,6 +118,12 @@ def save_ard(data_dir: Path, item: ARD) -> Path:
 
 
 def load_ard(data_dir: Path, engagement_id: str, version: int) -> ARD:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        try:
+            return repo.load_ard(engagement_id, int(version))
+        except KeyError as exc:
+            raise ValueError(f"读取 ARD 失败：{exc}") from exc
     data = _read(engagement_dir(data_dir, engagement_id) / f"ard-v{int(version)}.json")
     data["non_goals"] = tuple(data.get("non_goals") or ())
     data["assumptions"] = tuple(data.get("assumptions") or ())
@@ -108,6 +133,9 @@ def load_ard(data_dir: Path, engagement_id: str, version: int) -> ARD:
 
 
 def save_evidence(data_dir: Path, item: Evidence) -> Path:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        return repo.save_evidence(item)
     path = engagement_dir(data_dir, item.engagement_id) / "evidence" / f"{item.evidence_id}.json"
     _write(path, item.as_dict())
     from . import index_cache
@@ -117,6 +145,12 @@ def save_evidence(data_dir: Path, item: Evidence) -> Path:
 
 
 def load_evidence(data_dir: Path, engagement_id: str, evidence_id: str) -> Evidence:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        try:
+            return repo.load_evidence(engagement_id, evidence_id)
+        except KeyError as exc:
+            raise ValueError(f"读取 Evidence 失败：{exc}") from exc
     data = _read(engagement_dir(data_dir, engagement_id) / "evidence" / f"{evidence_id}.json")
     data["ac_ids"] = tuple(data.get("ac_ids") or ())
     if "ard_version" in data:
@@ -128,6 +162,9 @@ def load_evidence(data_dir: Path, engagement_id: str, evidence_id: str) -> Evide
 
 
 def save_packet(data_dir: Path, item: GoLivePacket) -> Path:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        return repo.save_packet(item)
     path = engagement_dir(data_dir, item.engagement_id) / "go-live-packet.json"
     _write(path, item.as_dict())
     from . import index_cache
@@ -137,6 +174,12 @@ def save_packet(data_dir: Path, item: GoLivePacket) -> Path:
 
 
 def load_packet(data_dir: Path, engagement_id: str) -> GoLivePacket:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        try:
+            return repo.load_packet(engagement_id)
+        except KeyError as exc:
+            raise ValueError(f"读取 GoLivePacket 失败：{exc}") from exc
     data = _read(engagement_dir(data_dir, engagement_id) / "go-live-packet.json")
     data["evidence_ids"] = tuple(data.get("evidence_ids") or ())
     data["signoffs"] = tuple(data.get("signoffs") or ())

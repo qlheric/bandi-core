@@ -143,6 +143,11 @@ class WorkerRuntime:
         with self._lock:
             self._active_pids.setdefault(run_id, []).append(int(pid))
 
+    def _ha_repo(self) -> Any:
+        from . import repository as fde_repo
+
+        return fde_repo.active_ha_repository(self.data_dir)
+
     def _job_key(self, engagement_id: str, run_id: str) -> str:
         return f"{engagement_id}:{run_id}"
 
@@ -217,6 +222,30 @@ class WorkerRuntime:
         *,
         notify: bool = True,
     ) -> dict[str, Any]:
+        repo = self._ha_repo()
+        base_event: dict[str, Any] = {
+            "ts": _now_iso(),
+            "run_id": run_id,
+            "engagement_id": engagement_id,
+            "type": str(payload.get("type") or "step.progress"),
+            "phase": str(payload.get("phase") or ""),
+            "step_index": int(payload.get("step_index") or 0),
+            "step_total": int(payload.get("step_total") or 4),
+            "title": worker_spi.sanitize_slice(str(payload.get("title") or ""), max_len=240),
+            "detail": worker_spi.sanitize_slice(str(payload.get("detail") or ""), max_len=400),
+        }
+        if payload.get("tool"):
+            base_event["tool"] = str(payload.get("tool"))[:64]
+        if payload.get("output_slice"):
+            base_event["output_slice"] = worker_spi.sanitize_slice(str(payload.get("output_slice")), max_len=600)
+
+        if repo is not None:
+            event = repo.append_run_event(engagement_id, run_id, base_event)
+            if notify:
+                with self._cond:
+                    self._cond.notify_all()
+            return event
+
         ev_path = _events_file(self.data_dir, engagement_id, run_id)
         ev_path.parent.mkdir(parents=True, exist_ok=True)
         with process_file_lock(store._fde_lock_path(ev_path)):
@@ -229,22 +258,7 @@ class WorkerRuntime:
                         next_seq = int(last.get("seq") or len(existing)) + 1
                 except (OSError, ValueError):
                     next_seq = 1
-            event: dict[str, Any] = {
-                "seq": next_seq,
-                "ts": _now_iso(),
-                "run_id": run_id,
-                "engagement_id": engagement_id,
-                "type": str(payload.get("type") or "step.progress"),
-                "phase": str(payload.get("phase") or ""),
-                "step_index": int(payload.get("step_index") or 0),
-                "step_total": int(payload.get("step_total") or 4),
-                "title": worker_spi.sanitize_slice(str(payload.get("title") or ""), max_len=240),
-                "detail": worker_spi.sanitize_slice(str(payload.get("detail") or ""), max_len=400),
-            }
-            if payload.get("tool"):
-                event["tool"] = str(payload.get("tool"))[:64]
-            if payload.get("output_slice"):
-                event["output_slice"] = worker_spi.sanitize_slice(str(payload.get("output_slice")), max_len=600)
+            event = {"seq": next_seq, **base_event}
             with ev_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
         if notify:
@@ -261,6 +275,22 @@ class WorkerRuntime:
         pre_commit_event: Callable[[dict[str, Any]], Mapping[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         """更新作业状态文件；可选在落盘终态前先写终态事件，消除状态/事件可见性竞态。"""
+        repo = self._ha_repo()
+        if repo is not None:
+            doc_key = self._job_key(engagement_id, run_id)
+            job = repo.get_document("worker_job", doc_key)
+            if job is None:
+                raise WorkerRuntimeError("not_found", f"异步作业不存在：{run_id}")
+            updater(job)
+            job["updated_at"] = _now_iso()
+            if pre_commit_event is not None:
+                ev_payload = pre_commit_event(job)
+                if ev_payload is not None:
+                    self._append_event(engagement_id, run_id, ev_payload, notify=False)
+            repo.put_document("worker_job", doc_key, engagement_id, job)
+            with self._cond:
+                self._cond.notify_all()
+            return job
         jpath = _job_file(self.data_dir, engagement_id, run_id)
         jpath.parent.mkdir(parents=True, exist_ok=True)
         with process_file_lock(store._fde_lock_path(jpath)):
@@ -284,6 +314,10 @@ class WorkerRuntime:
             ev = self._cancel_events.get(key)
             if ev is not None and ev.is_set():
                 return True
+        repo = self._ha_repo()
+        if repo is not None:
+            job = repo.get_document("worker_job", key)
+            return bool(job and job.get("cancel_requested"))
         job = self._read_job_unlocked(_job_file(self.data_dir, engagement_id, run_id))
         return bool(job and job.get("cancel_requested"))
 
@@ -466,10 +500,14 @@ class WorkerRuntime:
             "ai_review_summary": "",
             "review_artifact_sha256": "",
         }
-        jpath = _job_file(self.data_dir, eid, run_id)
-        jpath.parent.mkdir(parents=True, exist_ok=True)
-        with process_file_lock(store._fde_lock_path(jpath)):
-            atomic_write_json(jpath, job_doc, ensure_ascii=False, indent=2)
+        repo = self._ha_repo()
+        if repo is not None:
+            repo.put_document("worker_job", self._job_key(eid, run_id), eid, job_doc)
+        else:
+            jpath = _job_file(self.data_dir, eid, run_id)
+            jpath.parent.mkdir(parents=True, exist_ok=True)
+            with process_file_lock(store._fde_lock_path(jpath)):
+                atomic_write_json(jpath, job_doc, ensure_ascii=False, indent=2)
 
         self._append_event(
             eid,
@@ -921,9 +959,14 @@ class WorkerRuntime:
     ) -> dict[str, Any]:
         """幂等取消异步作业（持久化 cancel_requested + 触发取消事件 + 终止派生进程树）。"""
         eid = store.validate_safe_id(engagement_id, "engagement_id")
-        jpath = _job_file(self.data_dir, eid, run_id)
-        if not jpath.is_file():
-            raise WorkerRuntimeError("not_found", f"异步作业不存在：{run_id}")
+        repo = self._ha_repo()
+        if repo is not None:
+            if repo.get_document("worker_job", self._job_key(eid, run_id)) is None:
+                raise WorkerRuntimeError("not_found", f"异步作业不存在：{run_id}")
+        else:
+            jpath = _job_file(self.data_dir, eid, run_id)
+            if not jpath.is_file():
+                raise WorkerRuntimeError("not_found", f"异步作业不存在：{run_id}")
 
         clean_actor = ac_worker._clean_str(actor, "actor", required=False, max_len=160) or "fde@local"
         already_cancelled = False
@@ -979,6 +1022,12 @@ class WorkerRuntime:
 
     def get_job(self, engagement_id: str, run_id: str) -> dict[str, Any]:
         eid = store.validate_safe_id(engagement_id, "engagement_id")
+        repo = self._ha_repo()
+        if repo is not None:
+            job = repo.get_document("worker_job", self._job_key(eid, run_id))
+            if job is None:
+                raise WorkerRuntimeError("not_found", f"异步作业不存在：{run_id}")
+            return job
         jpath = _job_file(self.data_dir, eid, run_id)
         job = self._read_job_locked(jpath)
         if job is None:
@@ -987,10 +1036,15 @@ class WorkerRuntime:
 
     def list_jobs(self, engagement_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
         eid = store.validate_safe_id(engagement_id, "engagement_id")
+        repo = self._ha_repo()
+        if repo is not None:
+            jobs = [doc for _k, doc in repo.list_documents("worker_job", engagement_id=eid)]
+            jobs.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+            return jobs[: max(1, min(limit, 100))]
         runs_dir = ac_worker._ac_runs_dir(self.data_dir, eid)
         if not runs_dir.is_dir():
             return []
-        jobs: list[dict[str, Any]] = []
+        jobs = []
         for jpath in sorted(runs_dir.glob("*.job.json")):
             job = self._read_job_locked(jpath)
             if job is not None:
@@ -1010,9 +1064,13 @@ class WorkerRuntime:
     ) -> dict[str, Any]:
         """有界游标短长轮询（wait_ms 硬上限 4000ms；server.draining 触发时 ≤50ms 立刻返回）。"""
         eid = store.validate_safe_id(engagement_id, "engagement_id")
+        repo = self._ha_repo()
         jpath = _job_file(self.data_dir, eid, run_id)
         ev_path = _events_file(self.data_dir, eid, run_id)
-        if not jpath.is_file():
+        if repo is not None:
+            if repo.get_document("worker_job", self._job_key(eid, run_id)) is None:
+                raise WorkerRuntimeError("not_found", f"异步作业不存在：{run_id}")
+        elif not jpath.is_file():
             raise WorkerRuntimeError("not_found", f"异步作业不存在：{run_id}")
 
         cursor = max(0, int(after_seq))
@@ -1027,7 +1085,12 @@ class WorkerRuntime:
             return self._shutdown
 
         while True:
-            job = self._read_job_locked(jpath)
+            if repo is not None:
+                job = repo.get_document("worker_job", self._job_key(eid, run_id))
+                events, last_seq = repo.read_run_events_after(eid, run_id, after_seq=cursor)
+            else:
+                job = self._read_job_locked(jpath)
+                events, last_seq = self._read_events_after(ev_path, cursor)
             if job is None:
                 raise WorkerRuntimeError("not_found", f"异步作业不存在：{run_id}")
             events, next_seq = self._read_events_after(ev_path, cursor)

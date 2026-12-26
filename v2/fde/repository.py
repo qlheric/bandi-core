@@ -1,22 +1,49 @@
-"""轻量状态仓储接口与 file-first 默认实现（v2.4.0 · v3.0 PostgreSQL 扩展接缝）。
+"""轻量状态仓储接口、Active-Active 运行时解析器与态势汇总（v3.1.0）。
 
-架构原则（严守 D-031）：
-- 当前 `FileStateRepository` 100% 委托给既有文件真源（`v2.fde.store` + `v2.fde.api` +
-  可丢弃 SQLite 只读索引 `v2.fde.index_cache`），零额外状态机、零额外外部数据库依赖；
-- 为 v3.0 多副本企业版（PostgreSQL `StateRepository` 实现）提前定义薄且稳定的协议契约。
+架构原则（严守 D-031 与红队反例 1 收敛策略）：
+1. 默认 `BANDI_STORAGE_BACKEND=file`：零外部 DB 依赖，`active_ha_repository()` 返回 `None`，
+   100% 走既有本地 File-First 真源，零性能损耗；
+2. 启用 `BANDI_STORAGE_BACKEND=postgres`（或离线双后端测试模式 `sqlite_ha`）：
+   `active_ha_repository()` 返回带缓存且已自动 `ensure_schema()` 的 `PostgresStateRepository`，
+   由 6 大核心热状态入口统一收口写入关系型 Active-Active 存储，彻底消除多副本脑裂：
+   - `v2.fde.store` / `v2.fde.api`（领域对象与直查列表，旁路每 Pod 本地 SQLite 索引）
+   - `v2.fde.events`（`FOR UPDATE` 零分叉事件哈希链）
+   - `v2.fde.browser_auth`（HttpOnly 会话、一次性引导码、OIDC PKCE state）
+   - `v2.portal.store`（客户邀请、客户会话、顺序日志与补写队列）
+   - `v2.fde.worker_runtime` / `v2.fde.asgi_app`（AC 作业状态与跨 Pod `bandi_run_events` SSE 追流）
+   - `v2.fde.governance_tier`（双规模治理档位配置）
+3. 大文件二进制（客户上传件 / 交接 ZIP）通过 `v2.fde.blob_store` 独立存储，不进入 PostgreSQL WAL。
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
+import threading
 from typing import Any, Mapping, Protocol, runtime_checkable
 
 from . import api as fde_api
+from . import blob_store as fde_blob_store
 from . import index_cache as fde_index_cache
+from . import otel_genai_metrics
 from . import pg_repository as fde_pg_repo
 from . import store as fde_store
 from .models import ARD, Engagement, Evidence, GoLivePacket
+
+SQLITE_HA_PATH_ENV = "BANDI_SQLITE_HA_PATH"
+WIRED_HA_MODULES: tuple[str, ...] = (
+    "v2.fde.store",
+    "v2.fde.api",
+    "v2.fde.events",
+    "v2.fde.browser_auth",
+    "v2.portal.store",
+    "v2.fde.worker_runtime",
+    "v2.fde.governance_tier",
+)
+
+_REPO_CACHE_LOCK = threading.Lock()
+_REPO_CACHE: dict[tuple[str, str], fde_pg_repo.PostgresStateRepository] = {}
 
 
 @runtime_checkable
@@ -114,22 +141,68 @@ def default_repository(data_dir: Path | str) -> FileStateRepository:
     return FileStateRepository(Path(data_dir))
 
 
+def reset_active_repository_cache() -> None:
+    """清空进程内 Active-Active 仓储缓存（供测试隔离与热切换使用）。"""
+    with _REPO_CACHE_LOCK:
+        _REPO_CACHE.clear()
+
+
+def active_ha_repository(
+    data_dir: Path | str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> fde_pg_repo.PostgresStateRepository | None:
+    """返回当前生效的关系型 HA 仓储；默认 `file` 模式返回 `None` 零开销直走文件真源。"""
+    environ = os.environ if env is None else env
+    backend = str(environ.get(fde_pg_repo.STORAGE_BACKEND_ENV, "file") or "file").strip().lower()
+    if not backend or backend == "file":
+        return None
+    if backend == "postgres":
+        dsn = str(environ.get(fde_pg_repo.POSTGRES_DSN_ENV, "") or "").strip()
+        if not dsn:
+            raise fde_pg_repo.HaStorageError("missing_dsn", f"PostgreSQL 模式必须设置 {fde_pg_repo.POSTGRES_DSN_ENV}")
+        cache_key = ("postgres", hashlib.sha256(dsn.encode("utf-8")).hexdigest())
+        with _REPO_CACHE_LOCK:
+            cached = _REPO_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+        repo = fde_pg_repo.PostgresStateRepository(dsn=dsn, dialect="postgres")
+        repo.ensure_schema()
+        with _REPO_CACHE_LOCK:
+            _REPO_CACHE[cache_key] = repo
+        return repo
+    if backend == "sqlite_ha":
+        explicit_path = str(environ.get(SQLITE_HA_PATH_ENV, "") or "").strip()
+        db_path = (
+            Path(explicit_path).resolve()
+            if explicit_path
+            else (Path(data_dir).resolve() / "fde" / ".ha_state.sqlite3")
+        )
+        cache_key = ("sqlite_ha", os.path.normcase(str(db_path)))
+        with _REPO_CACHE_LOCK:
+            cached = _REPO_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+        repo = fde_pg_repo.PostgresStateRepository(dialect="sqlite", sqlite_path=db_path)
+        repo.ensure_schema()
+        with _REPO_CACHE_LOCK:
+            _REPO_CACHE[cache_key] = repo
+        return repo
+    raise fde_pg_repo.HaStorageError(
+        "invalid_backend",
+        f"不支持的 {fde_pg_repo.STORAGE_BACKEND_ENV}={backend!r}（仅支持 file、postgres 或 sqlite_ha）",
+    )
+
+
 def resolve_repository(
     data_dir: Path | str,
     *,
     env: Mapping[str, str] | None = None,
 ) -> StateRepository:
-    """按环境变量选择 FileStateRepository（默认）或可选 PostgreSQL Active-Active 仓储。"""
-    environ = os.environ if env is None else env
-    backend = str(environ.get(fde_pg_repo.STORAGE_BACKEND_ENV, "file") or "file").strip().lower()
-    if backend == "postgres":
-        dsn = str(environ.get(fde_pg_repo.POSTGRES_DSN_ENV, "") or "").strip()
-        return fde_pg_repo.PostgresStateRepository(dsn=dsn, dialect="postgres")
-    if backend != "file":
-        raise fde_pg_repo.HaStorageError(
-            "invalid_backend",
-            f"不支持的 {fde_pg_repo.STORAGE_BACKEND_ENV}={backend!r}（仅支持 file 或 postgres）",
-        )
+    """按环境变量选择 FileStateRepository（默认）或可选关系型 Active-Active 仓储。"""
+    ha = active_ha_repository(data_dir, env=env)
+    if ha is not None:
+        return ha
     return FileStateRepository(Path(data_dir))
 
 
@@ -138,39 +211,54 @@ def storage_backend_status(
     *,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """返回当前存储后端与 Active-Active 高可用态势（严禁泄露 DSN 密钥）。"""
+    """返回当前存储后端、BlobStore 与 Active-Active 高可用态势（严禁泄露 DSN 或 S3 密钥）。"""
     environ = os.environ if env is None else env
     backend = str(environ.get(fde_pg_repo.STORAGE_BACKEND_ENV, "file") or "file").strip().lower()
     dsn_raw = str(environ.get(fde_pg_repo.POSTGRES_DSN_ENV, "") or "").strip()
     dsn_info = fde_pg_repo.sanitize_dsn_summary(dsn_raw)
-    if backend == "postgres":
+    blob_info = fde_blob_store.blob_store_status(data_dir, env=environ)
+    otel_info = otel_genai_metrics.METRICS.snapshot_summary()
+    if backend in ("postgres", "sqlite_ha"):
         return {
-            "active_backend": "postgres",
-            "ha_mode": "active_active_multi_replica",
-            "supports_multi_replica_console": True,
+            "active_backend": backend,
+            "ha_mode": "active_active_multi_replica" if backend == "postgres" else "sqlite_ha_emulation",
+            "active_active_wiring": "full_hot_state",
+            "wired_modules": list(WIRED_HA_MODULES),
+            "supports_multi_replica_console": backend == "postgres",
             "supports_multi_replica_portal": True,
             "postgres": dsn_info,
+            "blob_store": blob_info,
+            "otel_genai": otel_info,
             "ddl_tables": [
                 "bandi_kv_documents",
                 "bandi_event_heads",
                 "bandi_event_chain",
                 "bandi_distributed_jobs",
+                "bandi_run_events",
             ],
         }
     return {
         "active_backend": "file",
         "ha_mode": "single_writer_console_plus_stateless_portal_ha",
+        "active_active_wiring": "file_first_default",
+        "wired_modules": list(WIRED_HA_MODULES),
         "supports_multi_replica_console": False,
         "supports_multi_replica_portal": True,
         "postgres": dsn_info,
+        "blob_store": blob_info,
+        "otel_genai": otel_info,
         "index_status": fde_index_cache.index_status(Path(data_dir)),
     }
 
 
 __all__ = [
     "FileStateRepository",
+    "SQLITE_HA_PATH_ENV",
     "StateRepository",
+    "WIRED_HA_MODULES",
+    "active_ha_repository",
     "default_repository",
+    "reset_active_repository_cache",
     "resolve_repository",
     "storage_backend_status",
 ]

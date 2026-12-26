@@ -1,0 +1,99 @@
+# Bandi FDE Active-Active 多副本企业高可用叠层编排（v3.1.0）
+# 启动方式（零破坏默认单机 compose）：
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.ha.yml up -d
+# 可选能力叠层：
+#   --profile docling        启用 MIT Docling 离线重型文档解析 Sidecar
+#   --profile observability  启用 Prometheus 抓取 OpenTelemetry GenAI (/metrics) 指标
+
+services:
+  bandi-postgres:
+    image: postgres:16-alpine
+    container_name: bandi-postgres
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_DB: "${BANDI_PG_DB:-bandi}"
+      POSTGRES_USER: "${BANDI_PG_USER:-bandi}"
+      POSTGRES_PASSWORD: "${BANDI_PG_PASSWORD:?必须通过环境变量注入 PostgreSQL 密码}"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${BANDI_PG_USER:-bandi} -d ${BANDI_PG_DB:-bandi}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    volumes:
+      - bandi_pgdata:/var/lib/postgresql/data
+
+  bandi-console:
+    image: bandi-fde:v3.1
+    container_name: ""
+    deploy:
+      replicas: 2
+    depends_on:
+      bandi-postgres:
+        condition: service_healthy
+    environment:
+      BANDI_STORAGE_BACKEND: "postgres"
+      BANDI_POSTGRES_DSN: "postgresql://${BANDI_PG_USER:-bandi}:${BANDI_PG_PASSWORD:?必须设置 PostgreSQL 密码}@bandi-postgres:5432/${BANDI_PG_DB:-bandi}?sslmode=disable"
+      BANDI_BLOB_BACKEND: "${BANDI_BLOB_BACKEND:-local}"
+      BANDI_S3_ENDPOINT: "${BANDI_S3_ENDPOINT:-}"
+      BANDI_S3_BUCKET: "${BANDI_S3_BUCKET:-}"
+      BANDI_S3_ACCESS_KEY: "${BANDI_S3_ACCESS_KEY:-}"
+      BANDI_S3_SECRET_KEY: "${BANDI_S3_SECRET_KEY:-}"
+      BANDI_DOCLING_URL: "${BANDI_DOCLING_URL:-}"
+      BANDI_EDGE_BIN: "/app/bin/bandi-edge"
+    ports: []
+
+  bandi-portal:
+    image: bandi-fde:v3.1
+    depends_on:
+      bandi-postgres:
+        condition: service_healthy
+    environment:
+      BANDI_STORAGE_BACKEND: "postgres"
+      BANDI_POSTGRES_DSN: "postgresql://${BANDI_PG_USER:-bandi}:${BANDI_PG_PASSWORD:?必须设置 PostgreSQL 密码}@bandi-postgres:5432/${BANDI_PG_DB:-bandi}?sslmode=disable"
+      BANDI_BLOB_BACKEND: "${BANDI_BLOB_BACKEND:-local}"
+      BANDI_EDGE_BIN: "/app/bin/bandi-edge"
+
+  bandi-docling:
+    profiles: ["docling"]
+    image: quay.io/docling-project/docling-serve:v0.14.0
+    container_name: bandi-docling
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:5001:5001"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  bandi-prometheus:
+    profiles: ["observability"]
+    image: prom/prometheus:v3.2.1
+    container_name: bandi-prometheus
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - bandi_promdata:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/healthy"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  bandi_pgdata:
+  bandi_promdata:

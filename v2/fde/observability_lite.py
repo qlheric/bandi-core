@@ -17,10 +17,11 @@ from typing import Any
 
 from v2.console import auth as console_auth_mod
 from v2.fde import api as fde_api_mod
+from v2.fde import otel_genai_metrics
 from v2.fde import secret_provider
 from v2.fde import sso_oidc
 
-SERVICE_VERSION = "2.4.0"
+SERVICE_VERSION = "3.1.0"
 PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
 STRICT_CLOUD_DATA_LEVEL_ENV = "BANDI_STRICT_CLOUD_DATA_LEVEL"
@@ -269,7 +270,7 @@ def render_prometheus_metrics(
             lines.append(
                 f'bandi_http_requests_total{{method="{_esc_label(method)}",status_class="{_esc_label(status_cls)}"}} {count}'
             )
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n" + otel_genai_metrics.METRICS.render_prometheus()
 
 
 __all__ = [

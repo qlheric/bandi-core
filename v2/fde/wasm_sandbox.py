@@ -15,10 +15,12 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 from typing import Any, Sequence
 
 from . import edge_bridge
 from . import external_receipts
+from . import otel_genai_metrics
 
 MAX_WASM_BYTES = 2 * 1024 * 1024
 DEFAULT_FUEL_LIMIT = 200_000
@@ -155,6 +157,7 @@ def execute_wasm_module(
     if int_args:
         cmd_args.extend(["--args", ",".join(str(int(a)) for a in int_args)])
 
+    started = time.monotonic()
     tmp_input_path: Path | None = None
     try:
         if input_bytes is not None:
@@ -168,12 +171,21 @@ def execute_wasm_module(
     finally:
         if tmp_input_path is not None:
             tmp_input_path.unlink(missing_ok=True)
+    elapsed = time.monotonic() - started
 
     if out.get("ok") is not True:
+        code = str(out.get("code") or "wasm_trap")
+        st = "blocked" if code in ("forbidden_import", "fuel_exhausted", "memory_out_of_bounds") else "error"
+        otel_genai_metrics.METRICS.record_wasm_execution(
+            status=st, fuel_consumed=int(out.get("fuel_consumed") or 0), duration_s=elapsed
+        )
         raise WasmSandboxError(
-            str(out.get("code") or "wasm_trap"),
+            code,
             str(out.get("error") or "WASM 沙箱执行触发保护性中止"),
         )
+    otel_genai_metrics.METRICS.record_wasm_execution(
+        status="ok", fuel_consumed=int(out.get("fuel_consumed") or 0), duration_s=elapsed
+    )
 
     cmd_spec, cmd_digest = external_receipts.compute_tool_command_digest(
         {

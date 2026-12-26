@@ -164,11 +164,21 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _ha_repo(data_dir: Path) -> Any:
+    from v2.fde import repository as fde_repo
+
+    return fde_repo.active_ha_repository(Path(data_dir))
+
+
 # ---------------------------------------------------------------- 邀请
 
 def save_invite(data_dir: Path, invite: Invite) -> Path:
     if not is_safe_id(invite.invite_id):
         raise ValueError("invite_id 非法")
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        repo.put_document("portal_invite", invite.invite_id, invite.engagement_id, invite.as_dict())
+        return Path(f"pg://portal_invite/{invite.invite_id}")
     folder = invites_dir(data_dir)
     path = folder / f"{invite.invite_id}.json"
     with LOCK:
@@ -180,11 +190,20 @@ def save_invite(data_dir: Path, invite: Invite) -> Path:
 def load_invite(data_dir: Path, invite_id: str) -> Invite | None:
     if not is_safe_id(invite_id):
         return None
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        data = repo.get_document("portal_invite", invite_id)
+        return Invite.from_dict(data) if data is not None else None
     data = _read_json(invites_dir(data_dir) / f"{invite_id}.json")
     return Invite.from_dict(data) if data is not None else None
 
 
 def iter_invites(data_dir: Path) -> Iterator[Invite]:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        for _k, data in repo.list_documents("portal_invite"):
+            yield Invite.from_dict(data)
+        return
     folder = invites_dir(data_dir)
     if not folder.is_dir():
         return
@@ -195,8 +214,15 @@ def iter_invites(data_dir: Path) -> Iterator[Invite]:
 
 
 def find_invite_by_hash(data_dir: Path, token_hash: str) -> Invite | None:
-    """按哈希查找邀请：优先 O(1) 内存索引直读磁盘最新文件，未命中回退目录扫描并回填索引。"""
+    """按哈希查找邀请：HA 模式直查关系型库；文件模式优先 O(1) 索引直读磁盘最新文件。"""
     if not token_hash:
+        return None
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        for _k, data in repo.list_documents("portal_invite"):
+            invite = Invite.from_dict(data)
+            if invite.token_hash == token_hash:
+                return invite
         return None
     folder = invites_dir(data_dir)
     key = (_dir_key(folder), token_hash)
@@ -228,6 +254,10 @@ def find_invite_by_hash(data_dir: Path, token_hash: str) -> Invite | None:
 def save_session(data_dir: Path, session: Session) -> Path:
     if not is_safe_id(session.session_id):
         raise ValueError("session_id 非法")
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        repo.put_document("portal_session", session.session_id, session.engagement_id, session.as_dict())
+        return Path(f"pg://portal_session/{session.session_id}")
     folder = sessions_dir(data_dir)
     path = folder / f"{session.session_id}.json"
     with LOCK:
@@ -237,6 +267,11 @@ def save_session(data_dir: Path, session: Session) -> Path:
 
 
 def iter_sessions(data_dir: Path) -> Iterator[Session]:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        for _k, data in repo.list_documents("portal_session"):
+            yield Session.from_dict(data)
+        return
     folder = sessions_dir(data_dir)
     if not folder.is_dir():
         return
@@ -247,8 +282,15 @@ def iter_sessions(data_dir: Path) -> Iterator[Session]:
 
 
 def find_session_by_hash(data_dir: Path, token_hash: str) -> Session | None:
-    """按哈希查找会话：优先 O(1) 内存索引直读磁盘最新文件，未命中回退目录扫描并回填索引。"""
+    """按哈希查找会话：HA 模式直查关系型库；文件模式优先 O(1) 索引直读磁盘最新文件。"""
     if not token_hash:
+        return None
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        for _k, data in repo.list_documents("portal_session"):
+            session = Session.from_dict(data)
+            if session.token_hash == token_hash:
+                return session
         return None
     folder = sessions_dir(data_dir)
     key = (_dir_key(folder), token_hash)
@@ -283,6 +325,10 @@ def append_audit_line(data_dir: Path, record: dict[str, Any]) -> None:
     TASK-079：若已有文件非空且末字节不是换行（上次半行写入），先补一个 "\\n" 让半行成为独立坏行，
     再追加完整新行——保留历史字节为新文件前缀（append-only），新事件是可读的合法行。
     """
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        repo.append_run_event("__portal__", "audit_log", dict(record))
+        return
     path = audit_path(data_dir)
     line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
     with LOCK:
@@ -298,6 +344,13 @@ def append_audit_line(data_dir: Path, record: dict[str, Any]) -> None:
 
 
 def read_audit_lines(data_dir: Path) -> list[str]:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        rows, _last = repo.read_run_events_after("__portal__", "audit_log", after_seq=0)
+        return [
+            json.dumps({k: v for k, v in row.items() if k != "seq"}, ensure_ascii=False, separators=(",", ":"))
+            for row in rows
+        ]
     path = audit_path(data_dir)
     if not path.is_file():
         return []
@@ -322,7 +375,12 @@ def write_pending_event(data_dir: Path, record: dict[str, Any]) -> Path:
     event_id = record.get("event_id")
     if not is_safe_id(event_id):
         raise ValueError("event_id 非法")
-    path = audit_outbox_dir(data_dir) / f"{time.time_ns():020d}_{event_id}.json"
+    key = f"{time.time_ns():020d}_{event_id}"
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        repo.put_document("portal_outbox", key, "__portal__", dict(record))
+        return Path(f"pg://portal_outbox/{key}")
+    path = audit_outbox_dir(data_dir) / f"{key}.json"
     with LOCK:
         _write_json(path, record)
     return path
@@ -330,6 +388,12 @@ def write_pending_event(data_dir: Path, record: dict[str, Any]) -> Path:
 
 def list_pending_events(data_dir: Path) -> list[tuple[Path, dict[str, Any] | None]]:
     """按写入顺序列出 outbox 中的 (路径, 记录)；损坏文件记录为 None（调用方保留不删）。"""
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        return [
+            (Path(f"pg://portal_outbox/{k}"), doc)
+            for k, doc in repo.list_documents("portal_outbox")
+        ]
     folder = audit_outbox_dir(data_dir)
     if not folder.is_dir():
         return []
@@ -338,6 +402,13 @@ def list_pending_events(data_dir: Path) -> list[tuple[Path, dict[str, Any] | Non
 
 def remove_pending_event(path: Path) -> None:
     """删除一条已补写（或已确认存在）的 pending 文件；不存在视为已删。"""
+    raw = str(path).replace("\\", "/")
+    if raw.startswith("pg:/portal_outbox/") or raw.startswith("pg://portal_outbox/"):
+        key = raw.rsplit("/", 1)[-1]
+        repo = _ha_repo(Path("."))
+        if repo is not None:
+            repo.delete_document("portal_outbox", key)
+        return
     Path(path).unlink(missing_ok=True)
 
 

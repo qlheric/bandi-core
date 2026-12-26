@@ -1,0 +1,14 @@
+# Bandi FDE Prometheus 采集配置（v3.1.0 · OpenTelemetry GenAI 低基数指标）
+# 注意：生产环境请通过文件注入 BANDI_CONSOLE_TOKEN，勿在配置文件写明文令牌。
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "bandi-fde-console"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["bandi-console:18086"]
+        labels:
+          service: "bandi-fde"
+          telemetry_schema: "otel-genai-1.28"

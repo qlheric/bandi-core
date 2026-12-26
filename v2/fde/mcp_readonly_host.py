@@ -22,12 +22,14 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import time
 from typing import Any, Mapping
 
 from . import docling_bridge
 from . import edge_bridge
 from . import external_receipts
 from . import local_readonly_tools
+from . import otel_genai_metrics
 from . import plugin_mount
 from . import security_primitives
 from . import store
@@ -545,6 +547,12 @@ def run_readonly_tool(
         input_sha256=input_sha,
         output_payload=result,
         verdict=verdict,
+    )
+    otel_genai_metrics.METRICS.record_mcp_tool(
+        tool_name=clean_tool_id,
+        status="ok",
+        duration_s=0.0,
+        transport="http_rest",
     )
     return {
         "ok": True,
