@@ -1394,10 +1394,47 @@ dialog.auth-dialog[open]::backdrop {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+.ops-pane-shell {
+  height: 460px;
+  overflow-y: auto;
+  contain: layout;
+  padding-right: 4px;
+}
 .ops-pane {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+.ops-inline-input {
+  flex: 1 1 220px;
+  min-width: 180px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+}
+.ops-inline-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ops-inline-form select,
+.ops-inline-form input {
+  width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+}
+.tpl-list-slot {
+  min-height: 160px;
+}
+.sec-status-slot {
+  min-height: 92px;
 }
 .ops-actions {
   display: flex;
@@ -1499,5 +1536,11 @@ dialog.auth-dialog[open]::backdrop {
   }
   .ops-grid {
     grid-template-columns: 1fr;
+  }
+  .ops-pane-shell {
+    height: auto;
+    min-height: 360px;
+    overflow-y: visible;
+    padding-right: 0;
   }
 }

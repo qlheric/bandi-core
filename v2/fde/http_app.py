@@ -530,6 +530,12 @@ class FdeHandler(BaseHTTPRequestHandler):
                 and parts[4] == "ac-runs"
                 and parts[6] == "review"
             )
+            is_trail_review_route = (
+                method == "POST"
+                and len(parts) == 5
+                and parts[:3] == ["api", "fde", "engagements"]
+                and parts[4] == "trail-reviews"
+            )
             is_readonly_diagnostic_post = (
                 method == "POST"
                 and len(parts) == 6
@@ -537,7 +543,7 @@ class FdeHandler(BaseHTTPRequestHandler):
                 and parts[4:] in (["copilot", "ask"], ["tools", "run"])
             )
             if not actor.can_write and not (
-                (is_ac_review_route and actor.role == "reviewer")
+                ((is_ac_review_route or is_trail_review_route) and actor.role == "reviewer")
                 or is_readonly_diagnostic_post
             ):
                 self.app.get_write_log().append(

@@ -487,7 +487,13 @@ pub fn verify_bundle_file(zip_path: &Path) -> Result<JsonValue, VerifyFailure> {
     let mut verified_l3 = false;
     let mut verified_dba = false;
     let mut claimed_l3_event_id = String::new();
+    // (review_id, event_id, seq_from, seq_to, event_head_hash, signature_meaning)
+    let mut claimed_trail_reviews: Vec<(String, String, u64, u64, String, String)> = Vec::new();
     let mut observed_event_ids: BTreeSet<String> = BTreeSet::new();
+    // event_id -> (event_type, sequence, hash, Option<payload_target>, Option<payload_meaning>)
+    let mut observed_events_by_id: BTreeMap<String, (String, u64, String, Option<String>, Option<String>)> =
+        BTreeMap::new();
+    let mut observed_hash_by_seq: BTreeMap<u64, String> = BTreeMap::new();
 
     let declared_audience = manifest
         .get("audience")
@@ -533,9 +539,29 @@ pub fn verify_bundle_file(zip_path: &Path) -> Result<JsonValue, VerifyFailure> {
             let cnt = verify_events_jsonl(text, eid)?;
             for line in text.lines() {
                 if let Ok(v) = parse_json(line.trim()) {
+                    let seq_n = v.get("sequence").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let rec_h = v.get("hash").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let ev_type = v.get("event_type").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    if seq_n > 0 && !rec_h.is_empty() {
+                        observed_hash_by_seq.insert(seq_n, rec_h.clone());
+                    }
                     if let Some(ev_id) = v.get("event_id").and_then(|x| x.as_str()) {
                         if !ev_id.is_empty() {
                             observed_event_ids.insert(ev_id.to_string());
+                            let pl_target = v
+                                .get("payload")
+                                .and_then(|p| p.get("target"))
+                                .and_then(|x| x.as_str())
+                                .map(|s| s.to_string());
+                            let pl_meaning = v
+                                .get("payload")
+                                .and_then(|p| p.get("signature_meaning"))
+                                .and_then(|x| x.as_str())
+                                .map(|s| s.to_string());
+                            observed_events_by_id.insert(
+                                ev_id.to_string(),
+                                (ev_type, seq_n, rec_h, pl_target, pl_meaning),
+                            );
                         }
                     }
                 }
@@ -655,6 +681,77 @@ pub fn verify_bundle_file(zip_path: &Path) -> Result<JsonValue, VerifyFailure> {
             }
             verified_l3 = raw_l3;
             verified_dba = raw_dba;
+            // 校验嵌套诚实合规边界（防止仅篡改嵌套块内的 regulatory_certification）
+            for nested_key in ["eu_ai_act_annex_iv_crosswalk", "part11_technical_controls"] {
+                if let Some(nested_val) = ev_doc.get(nested_key) {
+                    if nested_val.get("regulatory_certification").and_then(|v| v.as_bool()) != Some(false) {
+                        return Err(VerifyFailure::new(
+                            "integrity_error",
+                            format!("{}.regulatory_certification 违反诚实声明边界", nested_key),
+                        ));
+                    }
+                }
+            }
+            // v3.5.0：离线严格核验 21 CFR Part 11 周期性留痕复核签认范围、链头哈希与 event_id 锚定
+            if let Some(tr_val) = ev_doc.get("part11_trail_reviews") {
+                let tr_arr = tr_val.as_array().ok_or_else(|| {
+                    VerifyFailure::new("integrity_error", "part11_trail_reviews 必须是数组")
+                })?;
+                let mut seen_tr_eids: BTreeSet<String> = BTreeSet::new();
+                for item in tr_arr {
+                    let review_id = item
+                        .get("review_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let head_h = item
+                        .get("event_head_hash")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let seq_from = item
+                        .get("event_seq_from")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| {
+                            VerifyFailure::new("integrity_error", "part11_trail_reviews event_seq_from 非法或缺失")
+                        })?;
+                    let seq_to = item
+                        .get("event_seq_to")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| {
+                            VerifyFailure::new("integrity_error", "part11_trail_reviews event_seq_to 非法或缺失")
+                        })?;
+                    let meaning = item
+                        .get("signature_meaning")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let tr_ev_id = item
+                        .get("event_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if review_id.is_empty()
+                        || !is_sha256_hex(head_h)
+                        || seq_from < 1
+                        || seq_to < seq_from
+                        || (meaning != "review" && meaning != "qa_release")
+                        || tr_ev_id.is_empty()
+                        || !seen_tr_eids.insert(tr_ev_id.to_string())
+                    {
+                        return Err(VerifyFailure::new(
+                            "integrity_error",
+                            "part11_trail_reviews 条目缺少合法 review_id、链头哈希、序号范围、签认含义或唯一 event_id",
+                        ));
+                    }
+                    claimed_trail_reviews.push((
+                        review_id.to_string(),
+                        tr_ev_id.to_string(),
+                        seq_from,
+                        seq_to,
+                        head_h.to_string(),
+                        meaning.to_string(),
+                    ));
+                }
+            }
             if declared_audience == "client" {
                 if ev_doc.get("include_internal").and_then(|v| v.as_bool()) != Some(false) {
                     return Err(VerifyFailure::new(
@@ -703,9 +800,20 @@ pub fn verify_bundle_file(zip_path: &Path) -> Result<JsonValue, VerifyFailure> {
                     ));
                 }
                 prev_h = nh.to_string();
+                let seq_u = (idx + 1) as u64;
+                observed_hash_by_seq.insert(seq_u, prev_h.clone());
                 if let Some(ev_id) = node.get("event_id").and_then(|v| v.as_str()) {
                     if !ev_id.is_empty() {
                         observed_event_ids.insert(ev_id.to_string());
+                        let ev_type = node
+                            .get("event_type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        observed_events_by_id.insert(
+                            ev_id.to_string(),
+                            (ev_type, seq_u, prev_h.clone(), None, None),
+                        );
                     }
                 }
             }
@@ -729,6 +837,49 @@ pub fn verify_bundle_file(zip_path: &Path) -> Result<JsonValue, VerifyFailure> {
             "integrity_error",
             "l3_signoff.event_id 未在归档事件哈希链中命中",
         ));
+    }
+    if is_compliance && !claimed_trail_reviews.is_empty() {
+        for (review_id, tr_ev_id, _seq_from, seq_to, head_h, meaning) in &claimed_trail_reviews {
+            let Some((ev_type, ev_seq, _ev_h, pl_target, pl_meaning)) = observed_events_by_id.get(tr_ev_id) else {
+                return Err(VerifyFailure::new(
+                    "integrity_error",
+                    format!("part11_trail_reviews event_id 未在归档事件哈希链中命中：{}", tr_ev_id),
+                ));
+            };
+            if ev_type != "signoff.recorded" {
+                return Err(VerifyFailure::new(
+                    "integrity_error",
+                    format!("part11_trail_reviews event_id 非签认事件类型：{}", tr_ev_id),
+                ));
+            }
+            if *ev_seq <= *seq_to {
+                return Err(VerifyFailure::new(
+                    "integrity_error",
+                    format!("part11_trail_reviews 签认事件序号早于复核上限：{}", tr_ev_id),
+                ));
+            }
+            if observed_hash_by_seq.get(seq_to).map(|s| s.as_str()) != Some(head_h.as_str()) {
+                return Err(VerifyFailure::new(
+                    "integrity_error",
+                    format!("part11_trail_reviews event_head_hash 与事件链 seq={} 哈希不匹配", seq_to),
+                ));
+            }
+            if let Some(target_s) = pl_target {
+                let expected_target = format!("trail-review:{}", review_id);
+                if target_s != &expected_target {
+                    return Err(VerifyFailure::new(
+                        "integrity_error",
+                        format!("part11_trail_reviews 签认事件 target 不匹配：{}", review_id),
+                    ));
+                }
+                if pl_meaning.as_deref() != Some(meaning.as_str()) {
+                    return Err(VerifyFailure::new(
+                        "integrity_error",
+                        "part11_trail_reviews signature_meaning 与事件链不匹配",
+                    ));
+                }
+            }
+        }
     }
 
     let mut res = BTreeMap::new();

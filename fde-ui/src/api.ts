@@ -1,4 +1,6 @@
 import type {
+  A2aAgentCard,
+  A2aTaskProjection,
   AcAiReview,
   AcWorkerJob,
   AcWorkerJobEventsResponse,
@@ -33,10 +35,13 @@ import type {
   HaSystemStatus,
   HandoverBundleMeta,
   McpInvocationsResponse,
+  McpProposalDecideResponse,
   ReadonlyToolRunResponse,
   ReadonlyToolsCatalogResponse,
   SupportBundleResponse,
   SystemIndexStatusResponse,
+  TrailReviewCreateResponse,
+  TrailReviewsResponse,
   InviteIssueInput,
   InviteIssueResponse,
   InvitesResponse,
@@ -1536,6 +1541,46 @@ export async function getMcpInvocations(params?: {
   if (typeof params?.limit === 'number') qs.set('limit', String(params.limit))
   const suffix = qs.toString() ? `?${qs.toString()}` : ''
   return getJson(`/api/fde/system/mcp-invocations${suffix}`)
+}
+
+export async function decideMcpProposal(
+  proposalId: string,
+  input: { decision: 'approved' | 'rejected'; note?: string },
+): Promise<McpProposalDecideResponse> {
+  return postJson(`/api/fde/system/mcp-proposals/${encodeURIComponent(proposalId)}/decide`, input)
+}
+
+export async function listTrailReviews(
+  engagementId: string,
+  limit = 50,
+): Promise<TrailReviewsResponse> {
+  return getJson(
+    `/api/fde/engagements/${encodeURIComponent(engagementId)}/trail-reviews?limit=${encodeURIComponent(String(limit))}`,
+  )
+}
+
+export async function recordTrailReview(
+  engagementId: string,
+  input: {
+    signature_meaning: 'review' | 'qa_release'
+    reviewer_display_name?: string
+    note: string
+  },
+): Promise<TrailReviewCreateResponse> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(engagementId)}/trail-reviews`, input)
+}
+
+export async function getA2aAgentCard(): Promise<A2aAgentCard> {
+  return getJson('/.well-known/agent-card.json')
+}
+
+export async function getA2aTask(
+  engagementId: string,
+  runId: string,
+): Promise<{ task: A2aTaskProjection }> {
+  return getJson(
+    `/api/fde/a2a/tasks/${encodeURIComponent(engagementId)}/${encodeURIComponent(runId)}`,
+  )
 }
 
 export async function createSystemSupportBundle(input?: {

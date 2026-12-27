@@ -1863,6 +1863,90 @@ export interface McpProposalRecord {
   role: string
   created_at: string
   review_route: string
+  version?: number
+  decided_by?: string
+  decided_role?: string
+  decided_at?: string
+  decision_note?: string
+  decision_event_id?: string
+}
+
+export interface McpProposalDecideResponse {
+  proposal: McpProposalRecord
+}
+
+export interface TrailReviewRecord {
+  schema_version: string
+  review_id: string
+  engagement_id: string
+  signature_meaning: 'review' | 'qa_release' | string
+  signature_meaning_label?: string
+  event_seq_from: number
+  event_seq_to: number
+  events_total_at_review: number
+  event_head_hash: string
+  chain_verified: boolean
+  mcp_invocations_count?: number
+  mcp_proposals_decided_count?: number
+  reviewer_actor?: string
+  reviewer_role: string
+  reviewer_display_name: string
+  note: string
+  reviewed_at: string
+  event_id: string
+  regulatory_certification: boolean
+}
+
+export interface TrailReviewsResponse {
+  engagement_id: string
+  reviews: TrailReviewRecord[]
+  count: number
+  regulatory_certification: boolean
+}
+
+export interface TrailReviewCreateResponse {
+  review: TrailReviewRecord
+}
+
+export interface A2aAgentCard {
+  schemaVersion: string
+  protocolVersion: string
+  name: string
+  description: string
+  url?: string
+  version: string
+  capabilities: {
+    streaming?: boolean
+    pushNotifications?: boolean
+    stateTransitionHistory?: boolean
+    readOnlyTaskProjection?: boolean
+  }
+  skills: Array<{
+    id: string
+    name: string
+    description: string
+    tags?: string[]
+  }>
+  honestBoundaries?: {
+    mutatesCoreDeliveryState: boolean
+    regulatoryCertification: boolean
+    secondStateMachine: boolean
+  }
+}
+
+export interface A2aTaskProjection {
+  schemaVersion: string
+  id: string
+  contextId: string
+  runId: string
+  acId?: string
+  status: {
+    state: string
+    sourceWorkerStatus: string
+    timestamp: string
+    requiresHumanReview: boolean
+  }
+  readOnlyProjection: boolean
 }
 
 export interface McpProtectedResourceMeta {

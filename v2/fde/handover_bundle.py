@@ -522,7 +522,7 @@ def _build_csa_risk_summary(ard: Any) -> dict[str, Any]:
 
 
 def _render_part11_csa_html(evidence_doc: Mapping[str, Any]) -> str:
-    """渲染零脚本、零外链的 21 CFR Part 11 签名显现与 FDA CSA 风险分级节。"""
+    """渲染零脚本、零外链的 21 CFR Part 11 签名显现、周期留痕复核、FDA CSA 与 EU AI Act Annex IV 映射节。"""
     from . import handover_report
 
     esc = handover_report._esc
@@ -538,6 +538,27 @@ def _render_part11_csa_html(evidence_doc: Mapping[str, Any]) -> str:
         f"<td><code>{esc(s.get('signed_at'))}</code></td></tr>"
         for s in sigs
     ) or '<tr><td colspan="5">尚无 Portal 电子签认记录</td></tr>'
+
+    trails = evidence_doc.get("part11_trail_reviews") or []
+    trail_rows = "".join(
+        f"<tr><td><code>{esc(r.get('review_id'))}</code></td>"
+        f"<td><code>#{esc(r.get('event_seq_from'))}..#{esc(r.get('event_seq_to'))}</code></td>"
+        f"<td><code>{esc(str(r.get('event_head_hash') or '')[:16])}</code></td>"
+        f"<td>{esc(r.get('reviewer_display_name'))}</td>"
+        f"<td>{esc(r.get('signature_meaning_label') or r.get('signature_meaning'))}</td>"
+        f"<td><code>{esc(r.get('reviewed_at'))}</code></td></tr>"
+        for r in trails
+    ) or '<tr><td colspan="6">尚无周期性留痕复核签认</td></tr>'
+
+    eu_doc = evidence_doc.get("eu_ai_act_annex_iv_crosswalk") or {}
+    eu_secs = eu_doc.get("sections") or []
+    eu_rows = "".join(
+        f"<tr><td><strong>{esc(sec.get('annex_iv_section'))}</strong></td>"
+        f"<td>{handover_report._badge(str(sec.get('status') or 'partial'), 'ok' if sec.get('status') == 'evidenced' else 'warn')}</td>"
+        f"<td>{esc('；'.join(sec.get('mapped_artifacts') or []))}</td></tr>"
+        for sec in eu_secs
+    )
+
     return (
         "<div class=\"card\"><h2>4. 21 CFR Part 11 技术控制与 FDA CSA 风险分级</h2>"
         f"<p>{esc(p11.get('non_claim') or '')}</p>"
@@ -549,6 +570,12 @@ def _render_part11_csa_html(evidence_doc: Mapping[str, Any]) -> str:
         "</div>"
         "<table><thead><tr><th>签认对象</th><th>签署人</th><th>签名含义（§11.50）</th><th>决定</th><th>UTC 时间</th></tr></thead>"
         f"<tbody>{sig_rows}</tbody></table></div>\n"
+        "<div class=\"card\"><h2>5. 21 CFR Part 11 周期性留痕复核签认与 EU AI Act Annex IV 交叉映射</h2>"
+        f"<p>{esc(eu_doc.get('honest_note') or '')}</p>"
+        "<table><thead><tr><th>复核编号</th><th>事件序号范围</th><th>链头哈希前缀</th><th>复核人</th><th>签认含义</th><th>UTC 时间</th></tr></thead>"
+        f"<tbody>{trail_rows}</tbody></table>"
+        "<table><thead><tr><th>EU AI Act Annex IV 条款</th><th>状态</th><th>映射技术控制与证据</th></tr></thead>"
+        f"<tbody>{eu_rows}</tbody></table></div>\n"
     )
 
 
@@ -813,6 +840,74 @@ def export_compliance_pack(
             l3_signoff_summary["approved_by"] = str(l3_summary.get("approved_by") or "")
             l3_signoff_summary["note"] = str(l3_note)[:300]
 
+    from . import ledger_review as fde_ledger_review
+
+    part11_summary = _build_part11_summary(
+        Path(data_dir), eid, include_internal=include_internal, safe_label=_safe_client_label
+    )
+    csa_summary = _build_csa_risk_summary(detail.get("ard"))
+    raw_trail_reviews = fde_ledger_review.list_trail_reviews(
+        Path(data_dir), engagement_id=eid, limit=2000, strict=True
+    )
+    sanitized_trail_reviews = [
+        {
+            "review_id": str(r.get("review_id") or ""),
+            "event_seq_from": int(r.get("event_seq_from") or 0),
+            "event_seq_to": int(r.get("event_seq_to") or 0),
+            "events_total_at_review": int(r.get("events_total_at_review") or r.get("event_seq_to") or 0),
+            "event_head_hash": str(r.get("event_head_hash") or ""),
+            "chain_verified": bool(r.get("chain_verified", False)),
+            "mcp_invocations_count": int(r.get("mcp_invocations_count") or 0),
+            "mcp_proposals_decided_count": int(r.get("mcp_proposals_decided_count") or 0),
+            "signature_meaning": str(r.get("signature_meaning") or "review"),
+            "signature_meaning_label": str(r.get("signature_meaning_label") or ""),
+            "reviewer_role": str(r.get("reviewer_role") or ""),
+            "reviewer_actor_ref": (
+                str(r.get("reviewer_actor") or "")[:120]
+                if include_internal
+                else str(
+                    r.get("reviewer_actor_ref")
+                    or (
+                        "actor:"
+                        + hashlib.sha256(str(r.get("reviewer_actor") or "").lower().encode("utf-8")).hexdigest()[:12]
+                    )
+                )
+            ),
+            "reviewer_display_name": (
+                str(r.get("reviewer_display_name") or "")[:96]
+                if include_internal
+                else _safe_client_label(r.get("reviewer_display_name"), max_len=72)
+            ),
+            "note": (
+                str(r.get("note") or "")[:300]
+                if include_internal
+                else _safe_client_label(r.get("note"), max_len=160)
+            ),
+            "event_id": str(r.get("event_id") or ""),
+            "reviewed_at": str(r.get("reviewed_at") or ""),
+        }
+        for r in raw_trail_reviews
+    ]
+    ard_summary_obj = (
+        {
+            "version": detail["ard"].get("version"),
+            "status": detail["ard"].get("status"),
+            "ac_count": len(detail["ard"].get("acceptance") or []),
+        }
+        if isinstance(detail.get("ard"), Mapping)
+        else None
+    )
+    eu_crosswalk = fde_ledger_review.build_eu_ai_act_annex_iv_crosswalk(
+        engagement=whitelisted_engagement,
+        ard_summary=ard_summary_obj,
+        delivery_gates=detail["delivery_gates"],
+        mounted_plugins=sanitized_mounted_plugins,
+        part11_summary=part11_summary,
+        csa_summary=csa_summary,
+        trail_reviews=sanitized_trail_reviews,
+        events_count=events_count,
+    )
+
     evidence_doc: dict[str, Any] = {
         "schema_version": COMPLIANCE_PACK_SCHEMA_VERSION,
         "compliance_profile": clean_profile,
@@ -829,15 +924,7 @@ def export_compliance_pack(
             f"外部回执的 rollback_commands 仅作只读计数展示，绝不自动执行；当前实测态 l3_acceptance={str(l3_verified).lower()}, dba_reviewed={str(l3_dba_reviewed).lower()}",
         ],
         "engagement": whitelisted_engagement,
-        "ard_summary": (
-            {
-                "version": detail["ard"].get("version"),
-                "status": detail["ard"].get("status"),
-                "ac_count": len(detail["ard"].get("acceptance") or []),
-            }
-            if isinstance(detail.get("ard"), Mapping)
-            else None
-        ),
+        "ard_summary": ard_summary_obj,
         "delivery_gates": detail["delivery_gates"],
         "readiness_summary": {
             "published": bool((detail.get("readiness") or {}).get("published")),
@@ -863,10 +950,10 @@ def export_compliance_pack(
             "trusted_benchmarks_count": len(vg_summary.get("trusted_benchmarks") or []),
             "submissions_count": len(vg_summary.get("submissions") or []),
         },
-        "part11_technical_controls": _build_part11_summary(
-            Path(data_dir), eid, include_internal=include_internal, safe_label=_safe_client_label
-        ),
-        "csa_risk_summary": _build_csa_risk_summary(detail.get("ard")),
+        "part11_technical_controls": part11_summary,
+        "csa_risk_summary": csa_summary,
+        "part11_trail_reviews": sanitized_trail_reviews,
+        "eu_ai_act_annex_iv_crosswalk": eu_crosswalk,
         "alcoa_matrix": alcoa_matrix,
     }
 
@@ -1049,7 +1136,10 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
         verified_l3_acceptance = False
         verified_dba_reviewed = False
         claimed_l3_event_id = ""
+        claimed_trail_reviews: list[dict[str, Any]] = []
         observed_event_ids: set[str] = set()
+        observed_events_by_id: dict[str, dict[str, Any]] = {}
+        observed_hash_by_seq: dict[int, str] = {}
         declared_audience = str(manifest.get("audience") or "").strip().lower()
         if declared_audience not in COMPLIANCE_AUDIENCES:
             raise BundleError("corrupt", f"manifest audience 非法：{declared_audience!r}")
@@ -1120,6 +1210,52 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
                         raise BundleError("integrity_error", "manifest 与 compliance-evidence.json 的 L3 声明不一致")
                 verified_l3_acceptance = raw_l3
                 verified_dba_reviewed = raw_dba
+                # 校验嵌套诚实声明边界，防止仅篡改嵌套块内的 regulatory_certification
+                for nested_key in ("eu_ai_act_annex_iv_crosswalk", "part11_technical_controls"):
+                    nested_obj = ev_doc.get(nested_key)
+                    if nested_obj is not None:
+                        if not isinstance(nested_obj, Mapping) or nested_obj.get("regulatory_certification") is not False:
+                            raise BundleError("integrity_error", f"{nested_key}.regulatory_certification 违反诚实声明边界")
+                raw_trail_reviews = ev_doc.get("part11_trail_reviews")
+                if raw_trail_reviews is not None:
+                    if not isinstance(raw_trail_reviews, list):
+                        raise BundleError("integrity_error", "part11_trail_reviews 必须为列表")
+                    seen_tr_eids: set[str] = set()
+                    for idx_tr, tr_item in enumerate(raw_trail_reviews):
+                        if not isinstance(tr_item, Mapping):
+                            raise BundleError("integrity_error", f"part11_trail_reviews[{idx_tr}] 必须为对象")
+                        tr_rid = str(tr_item.get("review_id") or "").strip()
+                        tr_eid = str(tr_item.get("event_id") or "").strip()
+                        tr_head = str(tr_item.get("event_head_hash") or "").strip()
+                        tr_meaning = str(tr_item.get("signature_meaning") or "").strip()
+                        seq_from = tr_item.get("event_seq_from")
+                        seq_to = tr_item.get("event_seq_to")
+                        if not tr_rid:
+                            raise BundleError("integrity_error", f"part11_trail_reviews[{idx_tr}] 缺少 review_id")
+                        if not tr_eid or tr_eid in seen_tr_eids:
+                            raise BundleError("integrity_error", f"part11_trail_reviews[{idx_tr}] 缺少或重复 event_id")
+                        seen_tr_eids.add(tr_eid)
+                        if not _SHA256_RE.match(tr_head):
+                            raise BundleError("integrity_error", f"part11_trail_reviews[{idx_tr}] event_head_hash 非法")
+                        if tr_meaning not in ("review", "qa_release"):
+                            raise BundleError("integrity_error", f"part11_trail_reviews[{idx_tr}] signature_meaning 非法")
+                        if (
+                            type(seq_from) is not int
+                            or type(seq_to) is not int
+                            or seq_from < 1
+                            or seq_to < seq_from
+                        ):
+                            raise BundleError("integrity_error", f"part11_trail_reviews[{idx_tr}] 事件序号范围非法")
+                        claimed_trail_reviews.append(
+                            {
+                                "review_id": tr_rid,
+                                "event_id": tr_eid,
+                                "seq_from": seq_from,
+                                "seq_to": seq_to,
+                                "head_hash": tr_head,
+                                "signature_meaning": tr_meaning,
+                            }
+                        )
                 if declared_audience == "client":
                     if ev_doc.get("include_internal") is not False:
                         raise BundleError("integrity_error", "client 合规证据包不得设置 include_internal=true")
@@ -1139,8 +1275,22 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
                 if not fde_events.verify_events(parsed, eid):
                     raise BundleError("integrity_error", "归档内 events.jsonl 哈希链校验失败")
                 for rec in parsed:
-                    if isinstance(rec, Mapping) and rec.get("event_id"):
-                        observed_event_ids.add(str(rec["event_id"]))
+                    if isinstance(rec, Mapping):
+                        seq_n = int(rec.get("sequence") or 0)
+                        rec_h = str(rec.get("hash") or "")
+                        if seq_n > 0 and rec_h:
+                            observed_hash_by_seq[seq_n] = rec_h
+                        if rec.get("event_id"):
+                            ev_id_s = str(rec["event_id"])
+                            observed_event_ids.add(ev_id_s)
+                            pl = rec.get("payload") if isinstance(rec.get("payload"), Mapping) else None
+                            observed_events_by_id[ev_id_s] = {
+                                "event_type": str(rec.get("event_type") or ""),
+                                "sequence": seq_n,
+                                "hash": rec_h,
+                                "payload_target": str(pl.get("target") or "") if pl is not None else None,
+                                "payload_meaning": str(pl.get("signature_meaning") or "") if pl is not None else None,
+                            }
                 events_verified = True
             elif entry["path"] == "events-summary.json":
                 try:
@@ -1157,8 +1307,17 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
                     if str(node.get("prev_hash") or "") != prev_h or not _SHA256_RE.match(str(node.get("hash") or "")):
                         raise BundleError("integrity_error", "events-summary.json 哈希链指针断裂")
                     prev_h = str(node.get("hash"))
+                    observed_hash_by_seq[idx_t] = prev_h
                     if node.get("event_id"):
-                        observed_event_ids.add(str(node["event_id"]))
+                        ev_id_s = str(node["event_id"])
+                        observed_event_ids.add(ev_id_s)
+                        observed_events_by_id[ev_id_s] = {
+                            "event_type": str(node.get("event_type") or ""),
+                            "sequence": idx_t,
+                            "hash": prev_h,
+                            "payload_target": None,
+                            "payload_meaning": None,
+                        }
                 if timeline and (
                     str(es.get("head_hash") or "") != str(timeline[0].get("hash"))
                     or str(es.get("tail_hash") or "") != prev_h
@@ -1174,6 +1333,27 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
 
         if verified_l3_acceptance and claimed_l3_event_id not in observed_event_ids:
             raise BundleError("integrity_error", "l3_signoff.event_id 未在归档事件哈希链中命中，疑似伪造 L3 签认")
+        for tr_claim in claimed_trail_reviews:
+            tr_eid = tr_claim["event_id"]
+            ev_meta = observed_events_by_id.get(tr_eid)
+            if ev_meta is None:
+                raise BundleError("integrity_error", f"part11_trail_reviews.event_id 未在归档事件哈希链中命中：{tr_eid}")
+            if ev_meta["event_type"] != "signoff.recorded":
+                raise BundleError("integrity_error", f"part11_trail_reviews.event_id 非签认事件类型：{tr_eid}")
+            if int(ev_meta["sequence"]) <= int(tr_claim["seq_to"]):
+                raise BundleError("integrity_error", f"part11_trail_reviews 签认事件序号早于复核上限：{tr_eid}")
+            anchored_hash = observed_hash_by_seq.get(int(tr_claim["seq_to"]))
+            if anchored_hash != tr_claim["head_hash"]:
+                raise BundleError(
+                    "integrity_error",
+                    f"part11_trail_reviews.event_head_hash 与事件链 seq={tr_claim['seq_to']} 哈希不匹配",
+                )
+            if ev_meta["payload_target"] is not None:
+                expected_target = f"trail-review:{tr_claim['review_id']}"
+                if ev_meta["payload_target"] != expected_target:
+                    raise BundleError("integrity_error", f"part11_trail_reviews 签认事件 target 不匹配：{tr_claim['review_id']}")
+                if ev_meta["payload_meaning"] != tr_claim["signature_meaning"]:
+                    raise BundleError("integrity_error", f"part11_trail_reviews signature_meaning 与事件链不匹配")
 
     return {
         "valid": True,

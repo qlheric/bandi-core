@@ -766,6 +766,54 @@ def _ha_repo(data_dir: Path) -> Any:
     return fde_repo.active_ha_repository(Path(data_dir))
 
 
+def build_validated_event_record(
+    existing: list[dict[str, Any]],
+    engagement_id: str,
+    event_type: str,
+    payload: dict[str, Any],
+    *,
+    actor: str = "fde@local",
+    occurred_at: str | None = None,
+) -> dict[str, Any]:
+    """在内存已加载的完整事件链基础上做语义校验并构造下一条哈希链记录（供单事务原子写入复用）。"""
+    clean = fde_store.validate_safe_id(engagement_id, "engagement_id")
+    if not isinstance(actor, str) or not actor.strip():
+        raise EventError("invalid_actor", "actor 必须是非空字符串")
+    if occurred_at is None:
+        occurred_value = datetime.now(timezone.utc).isoformat()
+    else:
+        if not _is_iso_timestamp(occurred_at):
+            raise EventError("invalid_occurred_at", "occurred_at 必须是可解析的 ISO 时间字符串")
+        occurred_value = occurred_at
+    if not isinstance(event_type, str) or event_type not in EVENT_TYPES:
+        raise EventError("unknown_event_type", "未知事件类型")
+    if not isinstance(payload, dict):
+        raise EventError("invalid_payload", "payload 必须是 JSON 对象")
+
+    state = _validate_events(clean, existing)
+    sequence = len(existing) + 1
+    prev_hash = existing[-1]["hash"] if existing else ZERO_HASH
+    normalized = _apply_event(state, event_type, payload, sequence=sequence, occurred_at=occurred_value)
+    body: dict[str, Any] = {
+        "sequence": sequence,
+        "event_id": "evt_" + uuid.uuid4().hex,
+        "engagement_id": clean,
+        "event_type": event_type,
+        "actor": actor,
+        "occurred_at": occurred_value,
+        "payload": normalized,
+        "prev_hash": prev_hash,
+    }
+    try:
+        record_hash = _event_hash(body)
+        rec = dict(body)
+        rec["hash"] = record_hash
+        _canonical_json(rec)
+    except (TypeError, ValueError):
+        raise EventError("invalid_payload", "事件记录无法序列化") from None
+    return rec
+
+
 def append_event(
     data_dir: Path,
     engagement_id: str,
@@ -783,42 +831,16 @@ def append_event(
     返回新写入的事件 dict。
     """
     clean, directory = _resolve_engagement(data_dir, engagement_id, EventError)
-    if not isinstance(actor, str) or not actor.strip():
-        raise EventError("invalid_actor", "actor 必须是非空字符串")
-    if occurred_at is None:
-        occurred_value = datetime.now(timezone.utc).isoformat()
-    else:
-        if not _is_iso_timestamp(occurred_at):
-            raise EventError("invalid_occurred_at", "occurred_at 必须是可解析的 ISO 时间字符串")
-        occurred_value = occurred_at
-    if not isinstance(event_type, str) or event_type not in EVENT_TYPES:
-        raise EventError("unknown_event_type", "未知事件类型")
-    if not isinstance(payload, dict):
-        raise EventError("invalid_payload", "payload 必须是 JSON 对象")
 
     def _build_next(existing: list[dict[str, Any]]) -> dict[str, Any]:
-        state = _validate_events(clean, existing)
-        sequence = len(existing) + 1
-        prev_hash = existing[-1]["hash"] if existing else ZERO_HASH
-        normalized = _apply_event(state, event_type, payload, sequence=sequence, occurred_at=occurred_value)
-        body: dict[str, Any] = {
-            "sequence": sequence,
-            "event_id": "evt_" + uuid.uuid4().hex,
-            "engagement_id": clean,
-            "event_type": event_type,
-            "actor": actor,
-            "occurred_at": occurred_value,
-            "payload": normalized,
-            "prev_hash": prev_hash,
-        }
-        try:
-            record_hash = _event_hash(body)
-            rec = dict(body)
-            rec["hash"] = record_hash
-            _canonical_json(rec)
-        except (TypeError, ValueError):
-            raise EventError("invalid_payload", "事件记录无法序列化") from None
-        return rec
+        return build_validated_event_record(
+            existing,
+            clean,
+            event_type,
+            payload,
+            actor=actor,
+            occurred_at=occurred_at,
+        )
 
     repo = _ha_repo(data_dir)
     if repo is not None:

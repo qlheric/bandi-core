@@ -628,6 +628,7 @@ function App() {
                 authReady={!authRequired && initialLoaded}
                 onJump={(id, target, anchorId) => go(id, target, anchorId)}
                 onOpenProject={(id) => go(id, 'overview')}
+                onOpenGovernance={() => go('', 'governance')}
               />
             )}
 
@@ -648,6 +649,7 @@ function App() {
             {view === 'governance' && (
               <GlobalGovernanceView
                 engagements={items}
+                uiMode={uiMode}
                 onChanged={reload}
                 onOpenProject={(id) => go(id, 'overview')}
               />

@@ -295,7 +295,7 @@ def create_asgi_app(
 
     fastapi_app = FastAPI(
         title="Bandi FDE Core API",
-        version="3.4.0",
+        version="3.5.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None if portal_only else "/api/fde/openapi.json",
@@ -543,6 +543,59 @@ def create_asgi_app(
             return JSONResponse(
                 status_code=200,
                 content=meta,
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
+
+        @fastapi_app.get(
+            "/.well-known/agent-card.json",
+            tags=["a2a"],
+            summary="标准只读 A2A Agent Card 发现元数据（portal_only 404 隔离，零客户/项目/路径泄露）",
+        )
+        async def a2a_agent_card(request: Request) -> Response:
+            card = mcp_http_mod.build_a2a_agent_card(_request_origin(request))
+            return JSONResponse(
+                status_code=200,
+                content=card,
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
+
+        @fastapi_app.get(
+            "/api/fde/a2a/tasks/{engagement_id}/{run_id}",
+            tags=["a2a"],
+            summary="既有 WorkerRuntime 异步作业的只读 A2A Task 投影（强鉴权 + Scope 隔离，零第二状态机）",
+        )
+        async def a2a_task_projection(engagement_id: str, run_id: str, request: Request) -> Response:
+            actor = await anyio.to_thread.run_sync(
+                lambda: _resolve_asgi_fde_actor(app, request.headers, require_csrf=False)
+            )
+            if actor is None:
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": {"code": "unauthorized", "message": "缺少有效认证令牌或会话"}},
+                    headers={"Cache-Control": "no-store"},
+                )
+            if actor.engagement_scopes and not actor.allows_engagement(engagement_id):
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": {"code": "engagement_scope_forbidden", "message": "无权查看该项目作业"}},
+                    headers={"Cache-Control": "no-store"},
+                )
+            from v2.fde import mcp_readonly_host as mcp_host_mod
+
+            try:
+                task_view = await anyio.to_thread.run_sync(
+                    lambda: mcp_http_mod.project_worker_job_to_a2a_task(Path(app.data_dir), engagement_id, run_id)
+                )
+            except mcp_host_mod.McpReadonlyError as exc:
+                status = 404 if exc.code == "not_found" else (409 if exc.code == "corrupt" else 400)
+                return JSONResponse(
+                    status_code=status,
+                    content={"error": {"code": exc.code, "message": str(exc)}},
+                    headers={"Cache-Control": "no-store"},
+                )
+            return JSONResponse(
+                status_code=200,
+                content={"task": task_view},
                 headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
             )
 
