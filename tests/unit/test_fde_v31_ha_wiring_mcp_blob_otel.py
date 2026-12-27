@@ -448,7 +448,11 @@ def test_mcp_streamable_http_protocol_and_four_security_gates(
     tools = list_r.json()["result"]["tools"]
     names = {t["name"] for t in tools}
     assert {"bandi_engagement_health_summary", "edge_pii_csv_scan", "wasm_sandbox_exec"} <= names
-    assert all(t["annotations"]["readOnlyHint"] is True and t["annotations"]["destructiveHint"] is False for t in tools)
+    assert all(t["annotations"]["destructiveHint"] is False for t in tools)
+    assert all(
+        t["annotations"]["readOnlyHint"] is (t["name"] != "bandi_propose_delivery_action")
+        for t in tools
+    )
 
     health_r = client.post(
         "/mcp",

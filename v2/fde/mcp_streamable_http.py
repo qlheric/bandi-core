@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -36,20 +37,32 @@ from . import governance_tier as fde_tier
 from . import mcp_readonly_host as fde_mcp_host
 from . import otel_genai_metrics
 from . import plugin_mount as fde_plugin_mount
+from . import rate_limit as fde_rate_limit
+from . import security_primitives as fde_sec
 from . import siem_sink as fde_siem
 from . import store as fde_store
 from .team_auth import ActorContext
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
+MCP_SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-03-26", "2026-07-28")
 MCP_SERVER_NAME = "bandi-fde-core"
-MCP_SERVER_VERSION = "3.3.0"
+MCP_SERVER_VERSION = "3.4.0"
 MCP_SESSION_HEADER = "Mcp-Session-Id"
+MCP_METHOD_HEADER = "Mcp-Method"
+MCP_NAME_HEADER = "Mcp-Name"
+MCP_MODE_HEADER = "X-Bandi-Mcp-Mode"
 MCP_ALLOWED_ORIGINS_ENV = "BANDI_MCP_ALLOWED_ORIGINS"
 MCP_RESOURCE_URL_ENV = "BANDI_MCP_RESOURCE_URL"
+MCP_ALLOW_CONSOLE_AUD_ENV = "BANDI_MCP_ALLOW_CONSOLE_AUD"
 MCP_SESSION_TTL_SECONDS = 4 * 3600
 _MAX_SESSIONS = 512
 _MAX_SESSIONS_PER_OPERATOR = 32
 _INVOCATION_LOG_LOCK = threading.Lock()
+_PROPOSAL_RATE_LIMITER = fde_rate_limit.SlidingWindowRateLimiter()
+_PROPOSAL_RATE_LIMIT_PER_MIN = 20
+_PROPOSAL_ALLOWED_ACTIONS: frozenset[str] = frozenset(
+    {"request_go_live_review", "request_evidence_review", "request_change_proposal"}
+)
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -221,12 +234,62 @@ def build_oauth_protected_resource_metadata(
         "resource": resource,
         "authorization_servers": auth_servers,
         "bearer_methods_supported": ["header"],
-        "scopes_supported": ["bandi:mcp:read"],
-        "resource_name": "Bandi FDE Core Read-Only MCP",
+        "scopes_supported": ["bandi:mcp:read", "bandi:mcp:propose"],
+        "resource_name": "Bandi FDE Core Read-Only & PEP-Gated MCP",
         "resource_documentation": f"{trusted_origin}/api/fde/openapi.json",
         "bandi_readonly_only": True,
+        "stateless_core": True,
+        "elicitation_supported": True,
         "mcp_protocol_version": MCP_PROTOCOL_VERSION,
+        "supported_protocol_versions": list(MCP_SUPPORTED_PROTOCOL_VERSIONS),
     }
+
+
+def verify_mcp_bearer_audience(
+    headers: Mapping[str, str],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, str]:
+    """RFC 8707 受众（aud）强校验：仅当配置 BANDI_MCP_RESOURCE_URL 且传入 JWT Bearer 时生效。"""
+    environ = os.environ if env is None else env
+    expected_resource = str(environ.get(MCP_RESOURCE_URL_ENV, "") or "").strip().rstrip("/")
+    if not expected_resource:
+        return True, "not_configured"
+    auth_raw = ""
+    for k, v in headers.items():
+        if str(k).lower() == "authorization":
+            auth_raw = str(v or "").strip()
+            break
+    if not auth_raw.lower().startswith("bearer "):
+        return True, "non_bearer"
+    token = auth_raw[7:].strip()
+    parts = token.split(".")
+    if len(parts) != 3:
+        return True, "opaque_token"
+    try:
+        padded = parts[1] + ("=" * (-len(parts[1]) % 4))
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False, "invalid_jwt_claims"
+    if not isinstance(claims, Mapping):
+        return False, "invalid_jwt_claims"
+    raw_aud = claims.get("aud")
+    aud_values: list[str] = []
+    if isinstance(raw_aud, str) and raw_aud.strip():
+        aud_values.append(raw_aud.strip().rstrip("/"))
+    elif isinstance(raw_aud, list):
+        for item in raw_aud:
+            if isinstance(item, str) and item.strip():
+                aud_values.append(item.strip().rstrip("/"))
+    accepted = {expected_resource}
+    allow_console = str(environ.get(MCP_ALLOW_CONSOLE_AUD_ENV, "") or "").strip().lower() in ("1", "true", "yes", "on")
+    if allow_console:
+        sso_aud = str(environ.get("BANDI_SSO_AUDIENCE", "") or "").strip().rstrip("/")
+        if sso_aud:
+            accepted.add(sso_aud)
+    if any(val in accepted for val in aud_values):
+        return True, "ok"
+    return False, "audience_mismatch"
 
 
 def _mcp_invocations_path(data_dir: Path) -> Path:
@@ -334,6 +397,146 @@ def list_mcp_invocations(
     return filtered
 
 
+def _mcp_proposals_dir(data_dir: Path, engagement_id: str) -> Path:
+    return fde_store.engagement_dir(Path(data_dir), engagement_id) / "mcp-proposals"
+
+
+def record_mcp_proposal(
+    data_dir: Path,
+    *,
+    actor: ActorContext,
+    engagement_id: str,
+    action_type: str,
+    summary: str,
+    session_id: str = "",
+) -> dict[str, Any]:
+    """记录受 R3/PEP 门控的 MCP 人类审批提案（绝不直接修改交付状态，返回 Elicitation 回执）。"""
+    eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+    if not fde_store.engagement_exists(Path(data_dir), eid):
+        raise fde_mcp_host.McpReadonlyError("not_found", f"Engagement 不存在：{eid}")
+    act = str(action_type or "").strip()
+    if act not in _PROPOSAL_ALLOWED_ACTIONS:
+        raise fde_mcp_host.McpReadonlyError(
+            "invalid",
+            f"不支持的提案类型：{act}（允许：{', '.join(sorted(_PROPOSAL_ALLOWED_ACTIONS))}）",
+        )
+    clean_summary = fde_sec.scrub_text_pii_and_secrets(str(summary or "").strip(), max_len=240)
+    if not clean_summary:
+        raise fde_mcp_host.McpReadonlyError("invalid", "summary 不能为空")
+
+    proposal_id = f"prop_{secrets.token_hex(8)}"
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    ticket = {
+        "proposal_id": proposal_id,
+        "engagement_id": eid,
+        "action_type": act,
+        "summary": clean_summary,
+        "status": "pending_human_approval",
+        "mutated_delivery_state": False,
+        "requested_by": str(actor.email or actor.operator_id or "mcp_actor"),
+        "operator_id": str(actor.operator_id or ""),
+        "role": str(actor.role or ""),
+        "session_prefix": str(session_id or "")[:12],
+        "created_at": now_iso,
+        "review_route": f"/#/{eid}/overview",
+    }
+
+    from . import repository as fde_repo
+
+    repo = fde_repo.active_ha_repository(Path(data_dir))
+    if repo is not None:
+        repo.put_document("mcp_proposal", proposal_id, eid, ticket, expected_version=0)
+    else:
+        pdir = _mcp_proposals_dir(Path(data_dir), eid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / f"{proposal_id}.json").write_text(
+            json.dumps(ticket, ensure_ascii=False, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+    try:
+        fde_siem.emit_siem_event(
+            {
+                "action": "mcp.proposal.created",
+                "engagement_id": eid,
+                "proposal_id": proposal_id,
+                "action_type": act,
+                "operator_id": str(actor.operator_id or ""),
+            }
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {
+        "status": "input_required",
+        "requires_human_approval": True,
+        "mutated_delivery_state": False,
+        "proposal_id": proposal_id,
+        "engagement_id": eid,
+        "action_type": act,
+        "summary": clean_summary,
+        "created_at": now_iso,
+        "review_route": ticket["review_route"],
+        "elicitation": {
+            "mode": "form",
+            "message": (
+                "该动作涉及交付门禁/验收决策，受 R3/PEP 规则约束禁止 MCP 直接写入；"
+                "已登记待审提案，请授权人员在班底工作台或客户门户确认审批。"
+            ),
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "decision": {"type": "string", "enum": ["approve", "reject"]},
+                    "reviewer_note": {"type": "string", "maxLength": 240},
+                },
+                "required": ["decision"],
+            },
+        },
+    }
+
+
+def list_mcp_proposals(
+    data_dir: Path,
+    *,
+    engagement_id: str = "",
+    allowed_engagements: set[str] | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """只读查询最近受 PEP 门控登记的 MCP 待审提案（最新在前，受项目 Scope 过滤）。"""
+    cap = max(1, min(200, int(limit)))
+    rows: list[dict[str, Any]] = []
+    try:
+        from . import repository as fde_repo
+
+        repo = fde_repo.active_ha_repository(Path(data_dir))
+        if repo is not None:
+            docs = repo.list_documents("mcp_proposal", engagement_id=engagement_id or "")
+            rows = [dict(doc) for _dk, doc in docs if isinstance(doc, dict)]
+        else:
+            eng_root = Path(data_dir) / "fde" / "engagements"
+            if eng_root.is_dir():
+                for p_file in eng_root.glob("*/mcp-proposals/prop_*.json"):
+                    try:
+                        parsed = json.loads(p_file.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if isinstance(parsed, dict):
+                        rows.append(parsed)
+    except Exception:  # noqa: BLE001
+        return []
+    rows.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    out: list[dict[str, Any]] = []
+    for item in rows:
+        item_eid = str(item.get("engagement_id") or "")
+        if engagement_id and item_eid != engagement_id:
+            continue
+        if allowed_engagements is not None and item_eid not in allowed_engagements:
+            continue
+        out.append(item)
+        if len(out) >= cap:
+            break
+    return out
+
+
 def _jsonrpc_ok(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
@@ -360,7 +563,35 @@ def build_mcp_tool_definitions() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
-        }
+        },
+        {
+            "name": "bandi_propose_delivery_action",
+            "description": (
+                "受 R3/PEP 门控的非写入提案工具：针对交付上线复核、证据复核或变更建议提交待审提案，"
+                "绝不直接修改交付状态，强制返回 MCP 2026 Elicitation（input_required）人审表单。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "engagement_id": {"type": "string", "description": "目标项目 ID"},
+                    "action_type": {
+                        "type": "string",
+                        "enum": sorted(_PROPOSAL_ALLOWED_ACTIONS),
+                        "description": "提案类型",
+                    },
+                    "summary": {"type": "string", "maxLength": 240, "description": "脱敏简述提案缘由"},
+                },
+                "required": ["engagement_id", "action_type", "summary"],
+                "additionalProperties": False,
+            },
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "openWorldHint": False,
+                "requiresHumanApproval": True,
+                "elicitationMode": "form",
+            },
+        },
     ]
     for spec in fde_mcp_host.BUILTIN_TOOL_CATALOG:
         props: dict[str, Any] = {
@@ -465,8 +696,10 @@ def handle_mcp_jsonrpc(
     actor: ActorContext,
     session_registry: McpSessionRegistry,
     session_id: str = "",
+    header_method: str = "",
+    header_name: str = "",
 ) -> tuple[int, dict[str, Any] | None, dict[str, str]]:
-    """处理单条 MCP Streamable HTTP JSON-RPC 2.0 消息，返回 `(http_status, json_body_or_None, extra_headers)`。"""
+    """处理单条 MCP Streamable HTTP JSON-RPC 2.0 消息（兼容会话模式与 2026 无状态核心）。"""
     if not isinstance(payload, Mapping) or payload.get("jsonrpc") != "2.0":
         return 400, _jsonrpc_error(None, -32600, "Invalid JSON-RPC 2.0 request"), {}
 
@@ -476,45 +709,66 @@ def handle_mcp_jsonrpc(
     if not method:
         return 400, _jsonrpc_error(req_id, -32600, "Missing JSON-RPC method"), {}
 
+    # 防网关路由头走私：若客户端显式声明了 Mcp-Method / Mcp-Name，必须与 JSON-RPC 载荷严格一致
+    clean_hdr_method = str(header_method or "").strip()
+    if clean_hdr_method and clean_hdr_method != method:
+        return 400, _jsonrpc_error(req_id, -32600, "Mcp-Method 请求头与 JSON-RPC method 不一致"), {}
+    clean_hdr_name = str(header_name or "").strip()
+    if clean_hdr_name:
+        if method != "tools/call":
+            return 400, _jsonrpc_error(req_id, -32600, "非 tools/call 请求禁止携带 Mcp-Name 请求头"), {}
+        body_tool_name = str(params.get("name") or "").strip()
+        if clean_hdr_name != body_tool_name:
+            return 400, _jsonrpc_error(req_id, -32600, "Mcp-Name 请求头与 tools/call params.name 不一致"), {}
+
+    mode_lbl = "session" if session_id else "stateless"
+    base_hdrs = {MCP_METHOD_HEADER: method, MCP_MODE_HEADER: mode_lbl}
+
     if method == "initialize":
         new_sid = session_registry.create(actor)
         result = {
             "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": {"tools": {"listChanged": False}},
+            "supportedProtocolVersions": list(MCP_SUPPORTED_PROTOCOL_VERSIONS),
+            "capabilities": {
+                "tools": {"listChanged": False},
+                "elicitation": {"modes": ["form"]},
+                "statelessCore": True,
+            },
             "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
             "instructions": (
-                "Bandi FDE Core 只读受控 MCP Server：所有工具严格遵循只读与 L2/L3 密级闸门，"
-                "绝不执行写操作或绕过 PEP。"
+                "Bandi FDE Core 受控 MCP Server（支持 2026 无状态直调与会话双模）："
+                "所有工具严格遵循只读与 L2/L3 密级闸门，提案动作强制走 Elicitation 人工审批，绝不绕过 PEP。"
             ),
         }
-        return 200, _jsonrpc_ok(req_id, result), {MCP_SESSION_HEADER: new_sid}
+        return 200, _jsonrpc_ok(req_id, result), {**base_hdrs, MCP_SESSION_HEADER: new_sid, MCP_MODE_HEADER: "session"}
 
     if method == "notifications/initialized":
         if session_id:
             ok, reason = session_registry.validate(session_id, actor)
             if not ok:
-                return 403, _jsonrpc_error(req_id, -32001, f"MCP 会话校验失败：{reason}"), {}
-        return 202, None, {}
+                return 403, _jsonrpc_error(req_id, -32001, f"MCP 会话校验失败：{reason}"), base_hdrs
+        return 202, None, base_hdrs
 
     if session_id:
         ok, reason = session_registry.validate(session_id, actor)
         if not ok:
             status_code = 404 if reason == "session_not_found" else 403
-            return status_code, _jsonrpc_error(req_id, -32001, f"MCP 会话无效：{reason}"), {}
+            return status_code, _jsonrpc_error(req_id, -32001, f"MCP 会话无效：{reason}"), base_hdrs
 
     if method == "ping":
-        return 200, _jsonrpc_ok(req_id, {}), {}
+        return 200, _jsonrpc_ok(req_id, {}), base_hdrs
 
     if method == "tools/list":
-        return 200, _jsonrpc_ok(req_id, {"tools": build_mcp_tool_definitions()}), {}
+        return 200, _jsonrpc_ok(req_id, {"tools": build_mcp_tool_definitions()}), base_hdrs
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "").strip()
         raw_args = params.get("arguments")
         if not tool_name:
-            return 200, _jsonrpc_error(req_id, -32602, "tools/call 缺少 params.name"), {}
+            return 200, _jsonrpc_error(req_id, -32602, "tools/call 缺少 params.name"), base_hdrs
+        call_hdrs = {**base_hdrs, MCP_NAME_HEADER: tool_name}
         if not isinstance(raw_args, Mapping):
-            return 200, _jsonrpc_error(req_id, -32602, "tools/call params.arguments 必须是对象"), {}
+            return 200, _jsonrpc_error(req_id, -32602, "tools/call params.arguments 必须是对象"), call_hdrs
 
         known_names = {t["name"] for t in build_mcp_tool_definitions()}
         if tool_name not in known_names:
@@ -531,11 +785,11 @@ def handle_mcp_jsonrpc(
                 duration_ms=0,
                 error_code="unknown_tool",
             )
-            return 200, _jsonrpc_error(req_id, -32601, f"未知或禁止调用的 MCP 工具：{tool_name}"), {}
+            return 200, _jsonrpc_error(req_id, -32601, f"未知或禁止调用的 MCP 工具：{tool_name}"), call_hdrs
 
         eid = str(raw_args.get("engagement_id") or "").strip()
         if not eid:
-            return 200, _jsonrpc_error(req_id, -32602, "arguments 缺少 engagement_id"), {}
+            return 200, _jsonrpc_error(req_id, -32602, "arguments 缺少 engagement_id"), call_hdrs
         if actor.engagement_scopes and not actor.allows_engagement(eid):
             otel_genai_metrics.METRICS.record_mcp_tool(
                 tool_name=tool_name, status="blocked", duration_s=0.0, transport="mcp_streamable_http"
@@ -550,12 +804,59 @@ def handle_mcp_jsonrpc(
                 duration_ms=0,
                 error_code="engagement_scope_forbidden",
             )
-            return 403, _jsonrpc_error(req_id, -32003, "操作员无权访问该 engagement_id"), {}
+            return 403, _jsonrpc_error(req_id, -32003, "操作员无权访问该 engagement_id"), call_hdrs
 
         started = time.monotonic()
         try:
             if tool_name == "bandi_engagement_health_summary":
                 structured = _run_engagement_health_summary(Path(data_dir), eid)
+            elif tool_name == "bandi_propose_delivery_action":
+                if not actor.can_write:
+                    otel_genai_metrics.METRICS.record_mcp_tool(
+                        tool_name=tool_name, status="blocked", duration_s=0.0, transport="mcp_streamable_http"
+                    )
+                    record_mcp_invocation(
+                        Path(data_dir),
+                        actor=actor,
+                        session_id=session_id,
+                        engagement_id=eid,
+                        tool_name=tool_name,
+                        status="blocked",
+                        duration_ms=0,
+                        error_code="write_role_required",
+                    )
+                    return 403, _jsonrpc_error(req_id, -32003, "只读角色无权发起 MCP 审批提案"), call_hdrs
+                actor_rl_key = str(actor.operator_id or actor.email or "anon")
+                allowed_rl, _retry_after = _PROPOSAL_RATE_LIMITER.check(
+                    "mcp_propose",
+                    actor_rl_key,
+                    data_dir=data_dir,
+                    limit=_PROPOSAL_RATE_LIMIT_PER_MIN,
+                )
+                if not allowed_rl:
+                    otel_genai_metrics.METRICS.record_mcp_tool(
+                        tool_name=tool_name, status="blocked", duration_s=0.0, transport="mcp_streamable_http"
+                    )
+                    record_mcp_invocation(
+                        Path(data_dir),
+                        actor=actor,
+                        session_id=session_id,
+                        engagement_id=eid,
+                        tool_name=tool_name,
+                        status="blocked",
+                        duration_ms=0,
+                        error_code="rate_limited",
+                    )
+                    return 429, _jsonrpc_error(req_id, -32029, "提案提交过于频繁，请稍后再试"), call_hdrs
+                _PROPOSAL_RATE_LIMITER.record_failure("mcp_propose", actor_rl_key, data_dir=data_dir)
+                structured = record_mcp_proposal(
+                    Path(data_dir),
+                    actor=actor,
+                    engagement_id=eid,
+                    action_type=str(raw_args.get("action_type") or ""),
+                    summary=str(raw_args.get("summary") or ""),
+                    session_id=session_id,
+                )
             else:
                 ws_root = _resolve_mcp_workspace_root(
                     Path(data_dir), eid, str(raw_args.get("workspace_dir") or ".")
@@ -596,7 +897,7 @@ def handle_mcp_jsonrpc(
                         "isError": False,
                     },
                 ),
-                {},
+                call_hdrs,
             )
         except fde_mcp_host.McpReadonlyError as exc:
             elapsed = time.monotonic() - started
@@ -633,24 +934,51 @@ def handle_mcp_jsonrpc(
                         "isError": True,
                     },
                 ),
-                {},
+                call_hdrs,
+            )
+        except Exception:  # noqa: BLE001 - 严禁存储/IO 异常冒泡为非 JSON-RPC 500 并漏记调用流水
+            elapsed = time.monotonic() - started
+            otel_genai_metrics.METRICS.record_mcp_tool(
+                tool_name=tool_name, status="error", duration_s=elapsed, transport="mcp_streamable_http"
+            )
+            record_mcp_invocation(
+                Path(data_dir),
+                actor=actor,
+                session_id=session_id,
+                engagement_id=eid,
+                tool_name=tool_name,
+                status="error",
+                duration_ms=int(elapsed * 1000),
+                error_code="internal_error",
+            )
+            return (
+                200,
+                _jsonrpc_error(req_id, -32603, "Internal MCP execution error"),
+                call_hdrs,
             )
 
-    return 200, _jsonrpc_error(req_id, -32601, f"Unsupported MCP method: {method}"), {}
+    return 200, _jsonrpc_error(req_id, -32601, f"Unsupported MCP method: {method}"), base_hdrs
 
 
 __all__ = [
     "MCP_ALLOWED_ORIGINS_ENV",
+    "MCP_METHOD_HEADER",
+    "MCP_MODE_HEADER",
+    "MCP_NAME_HEADER",
     "MCP_PROTOCOL_VERSION",
     "MCP_RESOURCE_URL_ENV",
     "MCP_SERVER_NAME",
     "MCP_SERVER_VERSION",
     "MCP_SESSION_HEADER",
+    "MCP_SUPPORTED_PROTOCOL_VERSIONS",
     "McpSessionRegistry",
     "build_mcp_tool_definitions",
     "build_oauth_protected_resource_metadata",
     "handle_mcp_jsonrpc",
     "is_origin_allowed",
     "list_mcp_invocations",
+    "list_mcp_proposals",
     "record_mcp_invocation",
+    "record_mcp_proposal",
+    "verify_mcp_bearer_audience",
 ]

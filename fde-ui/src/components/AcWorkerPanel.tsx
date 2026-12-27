@@ -86,6 +86,7 @@ export function AcWorkerPanel({
   const [recentJobs, setRecentJobs] = useState<AcWorkerJob[]>([])
   const [cancelling, setCancelling] = useState(false)
   const [drainingPaused, setDrainingPaused] = useState(false)
+  const [streamTransport, setStreamTransport] = useState<'idle' | 'sse' | 'polling'>('idle')
   const pollRunRef = useRef(0)
   const pollAbortRef = useRef<AbortController | null>(null)
   const onChangedRef = useRef(onChanged)
@@ -107,29 +108,61 @@ export function AcWorkerPanel({
       setTranscript([])
       setDrainingPaused(false)
 
-      // v2.4.0：优先订阅原生 ASGI SSE 事件流（EventSource 自动携带 HttpOnly Cookie），失败或不支持时平滑退回有界游标轮询
-      const trySse = async (): Promise<boolean> => {
-        if (typeof window.EventSource !== 'function') return false
+      // v3.4.0：优先订阅原生 ASGI SSE 事件流（携带 after_seq 断点续流 + 页签隐藏真正暂停并释放连接槽）
+      const waitUntilVisible = (): Promise<boolean> => {
+        if (typeof document === 'undefined' || !document.hidden) return Promise.resolve(true)
+        setStreamTransport('idle')
         return new Promise<boolean>((resolve) => {
-          const url = `/api/fde/engagements/${encodeURIComponent(eid)}/ac-runs/jobs/${encodeURIComponent(runId)}/stream`
+          const finish = (ok: boolean) => {
+            document.removeEventListener('visibilitychange', onVis)
+            controller.signal.removeEventListener('abort', onAb)
+            resolve(ok)
+          }
+          const onVis = () => {
+            if (!document.hidden) finish(true)
+          }
+          const onAb = () => finish(false)
+          document.addEventListener('visibilitychange', onVis)
+          controller.signal.addEventListener('abort', onAb, { once: true })
+        })
+      }
+
+      const trySse = async (): Promise<'completed' | 'partial' | 'hidden' | 'aborted'> => {
+        if (typeof document !== 'undefined' && document.hidden) return 'hidden'
+        if (typeof window.EventSource !== 'function') return 'partial'
+        return new Promise<'completed' | 'partial' | 'hidden' | 'aborted'>((resolve) => {
+          const url = `/api/fde/engagements/${encodeURIComponent(eid)}/ac-runs/jobs/${encodeURIComponent(runId)}/stream?after_seq=${cursor}`
           const es = new EventSource(url)
-          let gotAnyEvent = false
+          setStreamTransport('sse')
+          const onVisibility = () => {
+            if (typeof document !== 'undefined' && document.hidden) {
+              setStreamTransport('idle')
+              cleanup()
+              resolve('hidden')
+            }
+          }
           const cleanup = () => {
             es.close()
             controller.signal.removeEventListener('abort', onAbort)
+            if (typeof document !== 'undefined') {
+              document.removeEventListener('visibilitychange', onVisibility)
+            }
           }
           const onAbort = () => {
+            setStreamTransport('idle')
             cleanup()
-            resolve(true)
+            resolve('aborted')
           }
           controller.signal.addEventListener('abort', onAbort, { once: true })
+          if (typeof document !== 'undefined') {
+            document.addEventListener('visibilitychange', onVisibility)
+          }
           es.addEventListener('step', (ev: MessageEvent) => {
             if (pollRunRef.current !== token) {
               cleanup()
-              resolve(true)
+              resolve('aborted')
               return
             }
-            gotAnyEvent = true
             try {
               const parsed = JSON.parse(String(ev.data || '{}')) as AcWorkerJobEvent
               if (typeof parsed.seq === 'number') {
@@ -141,7 +174,6 @@ export function AcWorkerPanel({
             }
           })
           es.addEventListener('done', (ev: MessageEvent) => {
-            gotAnyEvent = true
             try {
               const payload = JSON.parse(String(ev.data || '{}')) as { job?: AcWorkerJob }
               if (payload.job) {
@@ -165,76 +197,99 @@ export function AcWorkerPanel({
               /* done 事件 JSON 解析失败时仍触发父级刷新以同步终态 */
               onChangedRef.current?.()
             }
+            setStreamTransport('idle')
             cleanup()
-            resolve(true)
+            resolve('completed')
           })
           es.onerror = () => {
             cleanup()
-            resolve(gotAnyEvent)
+            resolve('partial')
           }
         })
       }
 
-      const sseFinished = await trySse()
-      if (sseFinished && pollRunRef.current === token) {
-        // 若 SSE 仅推送了部分步骤后断线，继续由有界轮询从 cursor 续传直到终态
-        if (controller.signal.aborted) return
-      }
-
-      while (pollRunRef.current === token) {
-        try {
-          const res = await pollAcJobEvents(eid, runId, {
-            after_seq: cursor,
-            wait_ms: backoffMs,
-            signal: controller.signal,
-          })
-          if (pollRunRef.current !== token) return
-          const jobSig = `${res.job.status}|${res.job.updated_at || ''}|${res.next_seq}`
-          if (jobSig !== lastJobSig) {
-            lastJobSig = jobSig
-            setActiveJob(res.job)
-          }
-          if (res.events.length > 0) {
-            backoffMs = 1500
-            setTranscript((prev) => {
-              const seen = new Set(prev.map((e) => e.seq))
-              const merged = [...prev]
-              for (const ev of res.events) {
-                if (!seen.has(ev.seq)) merged.push(ev)
-              }
-              return merged
-            })
-            cursor = res.next_seq
-          } else {
-            backoffMs = Math.min(3500, backoffMs + 500)
-          }
-          if (res.terminal) {
-            setDrainingPaused(false)
-            setRecentJobs((prev) => [res.job, ...prev.filter((j) => j.run_id !== res.job.run_id)].slice(0, 6))
-            if (res.job.status === 'awaiting_review') {
-              const text = `异步作业 ${res.job.run_id} 已完成并进入待独立复核${res.job.ai_review_verdict ? `（跨家族 AI 实审：${res.job.ai_review_verdict}）` : ''}`
-              setMsg(text)
-              onNotifyRef.current?.('ok', text)
-            } else if (res.job.status === 'failed') {
-              setErr(`作业执行失败：${res.job.error_message || res.job.error_code}`)
-              setErrSeq((n) => n + 1)
-            } else if (res.job.status === 'cancelled') {
-              setMsg(`作业 ${res.job.run_id} 已取消`)
-              onNotifyRef.current?.('info', `作业 ${res.job.run_id} 已取消`)
-            }
-            onChangedRef.current?.()
-            return
-          }
-          if (res.draining) {
-            setDrainingPaused(true)
-            setMsg('服务正在优雅排空重启中，实时事件流已暂停；请稍后点击「重新连接进度」或刷新页面续接。')
-            return
-          }
-        } catch (cause: unknown) {
-          if (pollRunRef.current !== token || controller.signal.aborted) return
-          setErr(`读取作业事件流失败：${errorText(cause)}`)
-          setErrSeq((n) => n + 1)
+      while (pollRunRef.current === token && !controller.signal.aborted) {
+        if (typeof document !== 'undefined' && document.hidden) {
+          const resumed = await waitUntilVisible()
+          if (!resumed || pollRunRef.current !== token || controller.signal.aborted) return
+        }
+        const sseOutcome = await trySse()
+        if (
+          sseOutcome === 'completed' ||
+          sseOutcome === 'aborted' ||
+          pollRunRef.current !== token ||
+          controller.signal.aborted
+        ) {
           return
+        }
+        if (sseOutcome === 'hidden') {
+          continue
+        }
+
+        while (pollRunRef.current === token && !controller.signal.aborted) {
+          if (typeof document !== 'undefined' && document.hidden) {
+            const resumed = await waitUntilVisible()
+            if (!resumed || pollRunRef.current !== token || controller.signal.aborted) return
+            break
+          }
+          setStreamTransport('polling')
+          try {
+            const res = await pollAcJobEvents(eid, runId, {
+              after_seq: cursor,
+              wait_ms: backoffMs,
+              signal: controller.signal,
+            })
+            if (pollRunRef.current !== token) return
+            const jobSig = `${res.job.status}|${res.job.updated_at || ''}|${res.next_seq}`
+            if (jobSig !== lastJobSig) {
+              lastJobSig = jobSig
+              setActiveJob(res.job)
+            }
+            if (res.events.length > 0) {
+              backoffMs = 1500
+              setTranscript((prev) => {
+                const seen = new Set(prev.map((e) => e.seq))
+                const merged = [...prev]
+                for (const ev of res.events) {
+                  if (!seen.has(ev.seq)) merged.push(ev)
+                }
+                return merged
+              })
+              cursor = res.next_seq
+            } else {
+              backoffMs = Math.min(3500, backoffMs + 500)
+            }
+            if (res.terminal) {
+              setStreamTransport('idle')
+              setDrainingPaused(false)
+              setRecentJobs((prev) => [res.job, ...prev.filter((j) => j.run_id !== res.job.run_id)].slice(0, 6))
+              if (res.job.status === 'awaiting_review') {
+                const text = `异步作业 ${res.job.run_id} 已完成并进入待独立复核${res.job.ai_review_verdict ? `（跨家族 AI 实审：${res.job.ai_review_verdict}）` : ''}`
+                setMsg(text)
+                onNotifyRef.current?.('ok', text)
+              } else if (res.job.status === 'failed') {
+                setErr(`作业执行失败：${res.job.error_message || res.job.error_code}`)
+                setErrSeq((n) => n + 1)
+              } else if (res.job.status === 'cancelled') {
+                setMsg(`作业 ${res.job.run_id} 已取消`)
+                onNotifyRef.current?.('info', `作业 ${res.job.run_id} 已取消`)
+              }
+              onChangedRef.current?.()
+              return
+            }
+            if (res.draining) {
+              setStreamTransport('idle')
+              setDrainingPaused(true)
+              setMsg('服务正在优雅排空重启中，实时事件流已暂停；请稍后点击「重新连接进度」或刷新页面续接。')
+              return
+            }
+          } catch (cause: unknown) {
+            if (pollRunRef.current !== token || controller.signal.aborted) return
+            setStreamTransport('idle')
+            setErr(`读取作业事件流失败：${errorText(cause)}`)
+            setErrSeq((n) => n + 1)
+            return
+          }
         }
       }
     },
@@ -630,6 +685,14 @@ export function AcWorkerPanel({
                   {JOB_STATUS_LABELS[activeJob.status] ?? activeJob.status}
                 </span>
                 <span className="pill">{activeJob.adapter_id}</span>
+                {jobIsActive && streamTransport !== 'idle' && (
+                  <span
+                    className={`pill ${streamTransport === 'sse' ? 'pill--ok sse-pill' : ''}`}
+                    data-testid="ac-job-transport-pill"
+                  >
+                    {streamTransport === 'sse' ? '实时 SSE 推流' : '有界轮询续传'}
+                  </span>
+                )}
               </div>
               <small>
                 步骤 {stepIndex}/{stepTotal} · 构建员工 {activeJob.builder_agent_id}（{activeJob.builder_model_family}）

@@ -175,12 +175,16 @@ def _resolve_asgi_fde_actor(
     headers: Any,
     *,
     require_csrf: bool = False,
+    sso_audience_override: str = "",
+    allow_console_aud_fallback: bool = False,
 ) -> team_auth_mod.ActorContext | None:
     provided = str(headers.get("x-console-token") or "").strip()
     actor = team_auth_mod.resolve_console_actor(app.data_dir, provided, app.get_token())
     if actor is not None:
         return actor
-    sso_actor = sso_oidc_mod.resolve_sso_actor(headers)
+    sso_actor = sso_oidc_mod.resolve_sso_actor(headers, audience_override=sso_audience_override)
+    if sso_actor is None and sso_audience_override and allow_console_aud_fallback:
+        sso_actor = sso_oidc_mod.resolve_sso_actor(headers)
     if sso_actor is not None:
         return sso_actor
     return browser_auth_mod.resolve_browser_session(app.data_dir, headers, require_csrf=require_csrf)
@@ -291,7 +295,7 @@ def create_asgi_app(
 
     fastapi_app = FastAPI(
         title="Bandi FDE Core API",
-        version="3.3.0",
+        version="3.4.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None if portal_only else "/api/fde/openapi.json",
@@ -584,13 +588,26 @@ def create_asgi_app(
                     limit=limit_q,
                 )
             )
+            proposals = await anyio.to_thread.run_sync(
+                lambda: mcp_http_mod.list_mcp_proposals(
+                    Path(app.data_dir),
+                    engagement_id=eid_q,
+                    allowed_engagements=allowed,
+                    limit=limit_q,
+                )
+            )
             return JSONResponse(
                 status_code=200,
                 content={
-                    "schema_version": "bandi-mcp-invocations/1.0",
+                    "schema_version": "bandi-mcp-invocations/1.1",
                     "capture_content": "NO_CONTENT",
                     "invocations": rows,
                     "count": len(rows),
+                    "proposals": proposals,
+                    "proposals_count": len(proposals),
+                    "protected_resource": mcp_http_mod.build_oauth_protected_resource_metadata(
+                        _request_origin(request)
+                    ),
                 },
                 headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
             )
@@ -609,8 +626,19 @@ def create_asgi_app(
                     headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
                 )
             has_cookie = bool(request.cookies.get(browser_auth_mod.FDE_SESSION_COOKIE))
+            mcp_resource_url = str(os.environ.get(mcp_http_mod.MCP_RESOURCE_URL_ENV, "") or "").strip()
+            allow_console_aud = (
+                str(os.environ.get(mcp_http_mod.MCP_ALLOW_CONSOLE_AUD_ENV, "") or "").strip().lower()
+                in ("1", "true", "yes", "on")
+            )
             actor = await anyio.to_thread.run_sync(
-                lambda: _resolve_asgi_fde_actor(app, request.headers, require_csrf=has_cookie)
+                lambda: _resolve_asgi_fde_actor(
+                    app,
+                    request.headers,
+                    require_csrf=has_cookie,
+                    sso_audience_override=mcp_resource_url,
+                    allow_console_aud_fallback=allow_console_aud,
+                )
             )
             if actor is None:
                 res_meta_url = f"{_request_origin(request)}/.well-known/oauth-protected-resource"
@@ -621,6 +649,21 @@ def create_asgi_app(
                         "Cache-Control": "no-store",
                         "X-Content-Type-Options": "nosniff",
                         "WWW-Authenticate": f'Bearer resource_metadata="{res_meta_url}"',
+                    },
+                )
+            aud_ok, aud_reason = mcp_http_mod.verify_mcp_bearer_audience(request.headers)
+            if not aud_ok:
+                res_meta_url = f"{_request_origin(request)}/.well-known/oauth-protected-resource"
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": {"code": aud_reason, "message": "Bearer JWT 受众（aud）与当前 MCP 资源不匹配"}},
+                    headers={
+                        "Cache-Control": "no-store",
+                        "X-Content-Type-Options": "nosniff",
+                        "WWW-Authenticate": (
+                            f'Bearer error="invalid_token", error_description="{aud_reason}", '
+                            f'resource_metadata="{res_meta_url}"'
+                        ),
                     },
                 )
             max_mcp_bytes = 1024 * 1024
@@ -662,6 +705,8 @@ def create_asgi_app(
                     headers={"Cache-Control": "no-store"},
                 )
             session_id = str(request.headers.get(mcp_http_mod.MCP_SESSION_HEADER) or "").strip()
+            hdr_method = str(request.headers.get(mcp_http_mod.MCP_METHOD_HEADER) or "").strip()
+            hdr_name = str(request.headers.get(mcp_http_mod.MCP_NAME_HEADER) or "").strip()
             status_code, resp_body, extra_headers = await anyio.to_thread.run_sync(
                 lambda: mcp_http_mod.handle_mcp_jsonrpc(
                     Path(app.data_dir),
@@ -669,6 +714,8 @@ def create_asgi_app(
                     actor=actor,
                     session_registry=mcp_sessions,
                     session_id=session_id,
+                    header_method=hdr_method,
+                    header_name=hdr_name,
                 )
             )
             hdrs = {
@@ -693,8 +740,19 @@ def create_asgi_app(
                     content={"error": {"code": "forbidden_origin", "message": "Origin 不在 MCP 允许白名单内"}},
                 )
             has_cookie = bool(request.cookies.get(browser_auth_mod.FDE_SESSION_COOKIE))
+            mcp_resource_url = str(os.environ.get(mcp_http_mod.MCP_RESOURCE_URL_ENV, "") or "").strip()
+            allow_console_aud = (
+                str(os.environ.get(mcp_http_mod.MCP_ALLOW_CONSOLE_AUD_ENV, "") or "").strip().lower()
+                in ("1", "true", "yes", "on")
+            )
             actor = await anyio.to_thread.run_sync(
-                lambda: _resolve_asgi_fde_actor(app, request.headers, require_csrf=has_cookie)
+                lambda: _resolve_asgi_fde_actor(
+                    app,
+                    request.headers,
+                    require_csrf=has_cookie,
+                    sso_audience_override=mcp_resource_url,
+                    allow_console_aud_fallback=allow_console_aud,
+                )
             )
             if actor is None:
                 res_meta_url = f"{_request_origin(request)}/.well-known/oauth-protected-resource"
@@ -704,6 +762,20 @@ def create_asgi_app(
                     headers={
                         "Cache-Control": "no-store",
                         "WWW-Authenticate": f'Bearer resource_metadata="{res_meta_url}"',
+                    },
+                )
+            aud_ok, aud_reason = mcp_http_mod.verify_mcp_bearer_audience(request.headers)
+            if not aud_ok:
+                res_meta_url = f"{_request_origin(request)}/.well-known/oauth-protected-resource"
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": {"code": aud_reason, "message": "Bearer JWT 受众（aud）与当前 MCP 资源不匹配"}},
+                    headers={
+                        "Cache-Control": "no-store",
+                        "WWW-Authenticate": (
+                            f'Bearer error="invalid_token", error_description="{aud_reason}", '
+                            f'resource_metadata="{res_meta_url}"'
+                        ),
                     },
                 )
             session_id = str(request.headers.get(mcp_http_mod.MCP_SESSION_HEADER) or "").strip()
@@ -872,14 +944,19 @@ def create_asgi_app(
         # 提前拦截过大写请求体（避免无界吞内存）
         is_portal_upload = decoded_path == "/api/portal/uploads"
         is_ext_receipt = decoded_path.endswith("/external-receipts") and decoded_path.startswith("/api/fde/engagements/")
+        is_verify_archive = decoded_path == "/api/fde/system/verify-archive"
         is_doc_intake = decoded_path.endswith("/intake/document") and decoded_path.startswith("/api/fde/engagements/")
         max_body = (
             portal_http_api.MAX_UPLOAD_BODY_BYTES
             if is_portal_upload
             else (
-                16 * 1024 * 1024
-                if is_doc_intake
-                else (3 * 1024 * 1024 if is_ext_receipt else 1024 * 1024)
+                17 * 1024 * 1024
+                if is_verify_archive
+                else (
+                    16 * 1024 * 1024
+                    if is_doc_intake
+                    else (3 * 1024 * 1024 if is_ext_receipt else 1024 * 1024)
+                )
             )
         )
         content_len_hdr = request.headers.get("content-length")

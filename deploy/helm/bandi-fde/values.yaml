@@ -1,7 +1,12 @@
 image:
   repository: bandi-fde
-  tag: "v2.4"
+  tag: "v3.4.0"
   pullPolicy: IfNotPresent
+
+# v3.4.0: Default remains "file" (zero-breaking-change single-node File-First).
+# For Active-Active multi-replica HA (PostgreSQL + S3 + persistent backup PVC), deploy with:
+#   helm upgrade --install bandi deploy/helm/bandi-fde -f deploy/helm/bandi-fde/values-ha-postgres.yaml
+storageBackend: "file"
 
 securityContext:
   runAsNonRoot: true
@@ -12,13 +17,53 @@ securityContext:
   allowPrivilegeEscalation: false
 
 storage:
+  enabled: true
   existingClaim: ""
   accessMode: ReadWriteMany
   size: 20Gi
   storageClassName: ""
 
+backupStorage:
+  enabled: false
+  existingClaim: ""
+  accessMode: ReadWriteOnce
+  size: 20Gi
+  storageClassName: ""
+
 secrets:
   existingSecretName: bandi-fde-secrets
+  postgresDsnKey: "postgres-dsn"
+
+supportBundle:
+  hmacKeySecretKey: ""
+
+postgres:
+  port: 5432
+  poolEnabled: "1"
+  poolMin: "2"
+  poolMax: "8"
+  poolTimeoutSeconds: "10"
+  statementTimeoutMs: "15000"
+
+blobStore:
+  backend: "local"
+  port: 9000
+  s3Endpoint: ""
+  s3Bucket: ""
+
+mcp:
+  resourceUrl: ""
+  allowedOrigins: ""
+
+otel:
+  enabled: "1"
+
+airgap:
+  mode: "0"
+
+siem:
+  webhookUrl: ""
+  queueMax: "256"
 
 config:
   strictCloudDataLevel: "1"
@@ -31,6 +76,7 @@ config:
   portalTrustProxy: "1"
 
 console:
+  replicas: 2
   port: 18086
   resources:
     requests:
@@ -50,6 +96,10 @@ portal:
     limits:
       cpu: "500m"
       memory: "512Mi"
+
+pdb:
+  enabled: true
+  minAvailable: 1
 
 networkPolicy:
   enabled: true

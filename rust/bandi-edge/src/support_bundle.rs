@@ -13,13 +13,13 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::doctor::run_doctor;
 use crate::json_util::{json_bool, json_str, json_u64, JsonValue};
 use crate::pii_scan::{contains_abs_path, contains_cn_id, contains_cn_phone, contains_email, contains_secret_token};
-use crate::sha256::{crc32, sha256_hex};
+use crate::sha256::{crc32, hmac_sha256_hex, sha256_hex};
 
 const MAX_LOG_FILES: usize = 24;
 const MAX_TAIL_BYTES: usize = 32 * 1024;
@@ -72,11 +72,49 @@ fn is_allowed_log_file(path: &Path) -> bool {
     fname.ends_with(".log") || fname.ends_with(".jsonl")
 }
 
+fn looks_like_pem_base64_body(line: &str) -> bool {
+    let s = line.trim();
+    if s.len() < 48 || s.len() > 256 {
+        return false;
+    }
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_digit_or_sym = false;
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' => has_upper = true,
+            b'a'..=b'z' => has_lower = true,
+            b'0'..=b'9' | b'+' | b'/' | b'=' => has_digit_or_sym = true,
+            _ => return false,
+        }
+    }
+    has_upper && has_lower && has_digit_or_sym
+}
+
+/// Read at most the last `max_bytes` of a file using bounded Seek (never loads huge logs into RAM),
+/// dropping any truncated leading partial line when truncated.
+fn read_bounded_tail(fpath: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut f = File::open(fpath)?;
+    let file_len = f.metadata()?.len();
+    let mut buf = Vec::new();
+    if file_len > max_bytes as u64 {
+        f.seek(SeekFrom::End(-(max_bytes as i64)))?;
+        f.take(max_bytes as u64).read_to_end(&mut buf)?;
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(idx) => Ok(buf[idx + 1..].to_vec()),
+            None => Ok(Vec::new()),
+        }
+    } else {
+        f.take(max_bytes as u64).read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
+
 /// Line-level fail-closed sanitizer with multi-line PEM private-key block state machine:
-/// any PEM block (BEGIN..END) or line containing email, CN phone, CN ID, secret token,
-/// or host absolute path is replaced with a redaction marker before entering the support bundle.
+/// any PEM block (BEGIN..END), orphan END after 32 KiB tail truncation, standalone base64 key line,
+/// or line containing email, CN phone, CN ID, secret token, or host absolute path is replaced.
 pub fn sanitize_diagnostic_text(raw: &str) -> (String, usize) {
-    let mut out = Vec::new();
+    let mut out: Vec<&str> = Vec::new();
     let mut redacted_lines = 0usize;
     let mut in_pem_block = false;
     for line in raw.lines() {
@@ -98,14 +136,27 @@ pub fn sanitize_diagnostic_text(raw: &str) -> (String, usize) {
             }
             continue;
         }
+        if lower.contains("-----end") {
+            // Orphan -----END means -----BEGIN fell before the 32 KiB tail window:
+            // retroactively scrub every prior line in this tail buffer so zero PEM body leaks.
+            for prev in &mut out {
+                if *prev != "[REDACTED_SENSITIVE_LINE]" {
+                    *prev = "[REDACTED_SENSITIVE_LINE]";
+                    redacted_lines += 1;
+                }
+            }
+            out.push("[REDACTED_SENSITIVE_LINE]");
+            redacted_lines += 1;
+            continue;
+        }
         let has_sensitive_kw = lower.contains("password")
             || lower.contains("secret")
             || lower.contains("token=")
             || lower.contains("authorization:")
             || lower.contains("postgresql://")
-            || lower.contains("postgres://")
-            || lower.contains("-----end");
+            || lower.contains("postgres://");
         if has_sensitive_kw
+            || looks_like_pem_base64_body(line)
             || contains_email(line)
             || contains_cn_phone(line)
             || contains_cn_id(line)
@@ -236,6 +287,7 @@ pub fn run_support_bundle(
     ports: &[u16],
     airgap_mode: bool,
     version: &str,
+    hmac_key: Option<&[u8]>,
 ) -> Result<JsonValue, String> {
     let report = run_doctor(Some(data_dir), ports, airgap_mode, version);
     let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -250,20 +302,10 @@ pub fn run_support_bundle(
     }
     let mut total_redacted_lines: usize = 0;
     for (zip_name, fpath) in &logs {
-        let Ok(raw_bytes) = fs::read(fpath) else {
+        let Ok(tail_bytes) = read_bounded_tail(fpath, MAX_TAIL_BYTES) else {
             continue;
         };
-        let slice = if raw_bytes.len() > MAX_TAIL_BYTES {
-            // 按换行对齐截断，丢弃首条被腰斩的不完整残行（防 Authorization/password 前缀被切导致密钥尾段泄露）
-            let tail = &raw_bytes[raw_bytes.len() - MAX_TAIL_BYTES..];
-            match tail.iter().position(|&b| b == b'\n') {
-                Some(idx) => &tail[idx + 1..],
-                None => &[],
-            }
-        } else {
-            &raw_bytes[..]
-        };
-        let text = String::from_utf8_lossy(slice);
+        let text = String::from_utf8_lossy(&tail_bytes);
         let (clean, redacted) = sanitize_diagnostic_text(&text);
         total_redacted_lines += redacted;
         entries.insert(zip_name.clone(), clean.into_bytes());
@@ -280,6 +322,10 @@ pub fn run_support_bundle(
     let files_json_str = JsonValue::Object(files_meta.clone()).to_canonical_json();
     let bundle_sha = sha256_hex(files_json_str.as_bytes());
 
+    let hmac_sig = hmac_key
+        .filter(|k| !k.is_empty())
+        .map(|k| hmac_sha256_hex(k, bundle_sha.as_bytes()));
+
     let mut manifest = BTreeMap::new();
     manifest.insert("schema_version".to_string(), json_str("bandi-support-bundle/1.0"));
     manifest.insert("engine".to_string(), json_str("rust_bandi_edge"));
@@ -288,6 +334,11 @@ pub fn run_support_bundle(
     manifest.insert("redacted_lines".to_string(), json_u64(total_redacted_lines as u64));
     manifest.insert("file_count".to_string(), json_u64(entries.len() as u64));
     manifest.insert("bundle_sha256".to_string(), json_str(&bundle_sha));
+    manifest.insert("signed".to_string(), json_bool(hmac_sig.is_some()));
+    if let Some(ref sig) = hmac_sig {
+        manifest.insert("hmac_alg".to_string(), json_str("HMAC-SHA256"));
+        manifest.insert("bundle_hmac_sha256".to_string(), json_str(sig));
+    }
     manifest.insert("files".to_string(), JsonValue::Object(files_meta));
 
     entries.insert(
@@ -307,6 +358,11 @@ pub fn run_support_bundle(
     summary.insert("logs_collected".to_string(), json_u64(logs.len() as u64));
     summary.insert("redacted_lines".to_string(), json_u64(total_redacted_lines as u64));
     summary.insert("bundle_sha256".to_string(), json_str(&bundle_sha));
+    summary.insert("signed".to_string(), json_bool(hmac_sig.is_some()));
+    if let Some(ref sig) = hmac_sig {
+        summary.insert("hmac_alg".to_string(), json_str("HMAC-SHA256"));
+        summary.insert("bundle_hmac_sha256".to_string(), json_str(sig));
+    }
     summary.insert("zip_bytes".to_string(), json_u64(zip_bytes));
     Ok(JsonValue::Object(summary))
 }
@@ -346,12 +402,16 @@ mod tests {
         fs::write(base.join("token"), "raw-token-must-never-enter-zip\n").unwrap();
 
         let out_zip = base.join("support.zip");
-        let res = run_support_bundle(&base, &out_zip, &[], false, "2.1.0").unwrap();
+        let hmac_secret = b"unit-test-hmac-signing-key";
+        let res = run_support_bundle(&base, &out_zip, &[], false, "2.2.0", Some(hmac_secret)).unwrap();
         let raw_zip = fs::read(&out_zip).unwrap();
         let raw_str = String::from_utf8_lossy(&raw_zip);
         assert!(raw_str.starts_with("PK\x03\x04"));
         assert!(raw_str.contains("doctor-report.json"));
         assert!(raw_str.contains("support-manifest.json"));
+        assert!(raw_str.contains("\"signed\":true"));
+        assert!(raw_str.contains("\"hmac_alg\":\"HMAC-SHA256\""));
+        assert!(!raw_str.contains("unit-test-hmac-signing-key"));
         assert!(raw_str.contains("[REDACTED_SENSITIVE_LINE]"));
         assert!(raw_str.contains("INFO after pem ok"));
         assert!(!raw_str.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"));
@@ -362,7 +422,37 @@ mod tests {
         assert!(!raw_str.contains("super-secret-value"));
         assert!(!raw_str.contains("raw-token-must-never-enter-zip"));
         assert!(res.to_canonical_json().contains("\"ok\":true"));
+        assert!(res.to_canonical_json().contains("\"signed\":true"));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_support_bundle_redacts_mid_pem_across_32k_tail_boundary() {
+        let base = env::current_dir()
+            .unwrap_or_else(|_| env::temp_dir())
+            .join("target")
+            .join(format!("bandi_sb_pem32k_{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let pem_begin = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let pem_end = ["-----END ", "PRIVATE KEY-----"].concat();
+        // Write > 40 KiB of PEM body lines so BEGIN falls before the 32 KiB tail window
+        let mut content = format!("INFO preamble\n{}\n", pem_begin);
+        for i in 0..700 {
+            content.push_str(&format!("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj{:04}oIBAQC\n", i));
+        }
+        content.push_str(&format!("{}\nINFO safe_after_huge_pem\n", pem_end));
+        fs::write(base.join("huge.log"), content).unwrap();
+
+        let out_zip = base.join("support32k.zip");
+        let res = run_support_bundle(&base, &out_zip, &[], false, "2.2.0", None).unwrap();
+        let raw_zip = fs::read(&out_zip).unwrap();
+        let raw_str = String::from_utf8_lossy(&raw_zip);
+        assert!(res.to_canonical_json().contains("\"ok\":true"));
+        assert!(raw_str.contains("INFO safe_after_huge_pem"));
+        assert!(!raw_str.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj"));
         let _ = fs::remove_dir_all(&base);
     }
 }

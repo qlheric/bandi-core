@@ -56,6 +56,10 @@ spec:
         - protocol: TCP
           port: 443
         - protocol: TCP
+          port: {{ .Values.postgres.port | default 5432 }}
+        - protocol: TCP
+          port: {{ .Values.blobStore.port | default 9000 }}
+        - protocol: TCP
           port: 8000
         - protocol: TCP
           port: 8200
@@ -103,9 +107,57 @@ spec:
             cidr: 192.168.0.0/16
       ports:
         - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: {{ .Values.postgres.port | default 5432 }}
+        - protocol: TCP
+          port: {{ .Values.blobStore.port | default 9000 }}
+        - protocol: TCP
           port: 465
         - protocol: TCP
           port: 587
         - protocol: TCP
           port: 3310
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "bandi-fde.fullname" . }}-cronjobs-net
+  labels:
+    {{- include "bandi-fde.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: cronjob
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+            except:
+              - 169.254.0.0/16
+        - ipBlock:
+            cidr: 172.16.0.0/12
+        - ipBlock:
+            cidr: 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: {{ .Values.postgres.port | default 5432 }}
+        - protocol: TCP
+          port: {{ .Values.blobStore.port | default 9000 }}
+        - protocol: TCP
+          port: 8200
 {{- end }}

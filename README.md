@@ -1,8 +1,8 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v3.3.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角企业级交付 OS：已完成 Plan A《清障减重 × 磐石加压》全量落地——后端完成历史飞书/老控制台 126 文件（~50,500+ 行）正式清障退场、升级 **PostgreSQL Active-Active 连接池（`psycopg_pool`）+ `lookup_hash` O(1) 索引 + TTL 清理 + 64 位咨询锁 + Portal CAS 哨兵**并清零 12 处 HA 磁盘漏网，升级 **标准只读 MCP Streamable HTTP（RFC 9728 发现 + 401 `WWW-Authenticate` + `NO_CONTENT` 调用留痕）**，将零外部 crate 原生 Rust `bandi-edge` 升级至 **`v2.1.0`（`< 600 KB`、`#![forbid(unsafe_code)]`，新增现场体检 `doctor` 与一键脱敏诊断包 `support-bundle`）**，并在双前端与合规证据包落地 **21 CFR Part 11 §11.50 电子签名含义/三要素显现与 FDA CSA 风险分级**，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v3.4.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角企业级交付 OS：已完成 Plan A《磐石灾备 × 无界 MCP × 零门槛双模工作台》全量落地——后端打通 **PostgreSQL Active-Active 分页流式逻辑快照（`bandi_ha_logical_backup/2.0`）与隔离沙箱恢复演练**、**异步有界 SIEM Webhook 队列**（防 302 SSRF 跳转，零阻塞 API 延迟）、**MCP 2026 双模无状态核心（`Mcp-Method`/`Mcp-Name` 路由防走私 + RFC 8707 `aud` 严格隔离 + 受 PEP 门控 `input_required` Elicitation 零写提案）**、零外部 crate 原生 Rust **`bandi-edge v2.2.0`（`< 750 KB` / `#![forbid(unsafe_code)]`，新增 RFC 2104 HMAC-SHA256 诊断包签名 + 离线 `verify-backup` + 流式 `scan-log`）**、**统一 `scripts/bandi.py` 小微/企业双预设 CLI** 与 **Helm v3.4 零破坏默认 + `values-ha-postgres.yaml` HA 生产预设**，并将 5 大生产运维能力与业务白话双模体验全量接入双前端，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v3.3.0`）**。
+> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v3.4.0`）**。
 > 完整版本演进见 [`CHANGELOG.md`](CHANGELOG.md)；品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 > 快速体验：离线双击打开 [`docs/showcase/index.html`](docs/showcase/index.html)（交互展示页与策略仿真台）或 [`docs/showcase/architecture.html`](docs/showcase/architecture.html)（全屏架构图谱），或按 [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) 运行 5 分钟零外部客户数据现场 Demo。
 
@@ -20,10 +20,16 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v3.3.0`）
+## 2. 当前版本与里程碑进度（`v3.4.0`）
 
-- **当前开发/预发布版本**：**`v3.3.0`**（2026-12-27，承接 `v3.2.0`；落地 Plan A《清障减重 × 磐石加压》：历史飞书与老控制台 126 文件正式退役清障、PostgreSQL Active-Active 连接池与 O(1) 索引/TTL/CAS 全面加固、MCP RFC 9728 发现与调用留痕、零依赖 Rust `bandi-edge v2.1.0` 现场体检 `doctor` 与脱敏诊断支持包 `support-bundle`、21 CFR Part 11 电子签名技术控制与 FDA CSA 风险分级，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
-- **最新里程碑跃迁（`v3.3.0` + `v3.2.0` + `v3.1.0` + `v3.0.0` + `v2.5.0` + `v2.4.0`）**：
+- **当前开发/预发布版本**：**`v3.4.0`**（2026-12-27，承接 `v3.3.0`；落地 Plan A《磐石灾备 × 无界 MCP × 零门槛双模工作台》：PostgreSQL Active-Active 分页流式逻辑快照与沙箱恢复演练、异步非阻塞 SIEM Webhook 队列、MCP 2026 双模无状态核心与受 PEP 门控 Elicitation 提案、零外部 crate Rust `bandi-edge v2.2.0` HMAC-SHA256 诊断包与离线验包/扫日志、Helm v3.4 零破坏默认与 `values-ha-postgres.yaml` 生产 HA 预设、统一 `scripts/bandi.py` 小微/企业入口以及双前端运维中心与移动端深修，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
+- **最新里程碑跃迁（`v3.4.0` + `v3.3.0` + `v3.2.0` + `v3.1.0` + `v3.0.0` + `v2.5.0` + `v2.4.0`）**：
+  - **`v3.4.0`（Plan A《磐石灾备 × 无界 MCP × 零门槛双模工作台》：PG-HA 逻辑灾备 · 异步 SIEM · MCP 2026 无状态+Elicitation · Rust v2.2.0 · 双前端运维中心）**：
+    - **PostgreSQL Active-Active 分页流式逻辑快照与隔离沙箱恢复演练（`v2/fde/pg_repository.py` + `v2/fde/airgap_ops.py` + `deploy/helm/bandi-fde/`）**：在 `REPEATABLE READ` 单只读快照事务内按主键游标分批流式导出 4 张核心表（`bandi_ha_logical_backup/2.0`，恒定低内存防 1Gi Pod OOM），强制排除 `browser_auth`/`portal_session`/`portal_invite`/`portal_otp`/`mcp_session`/`oidc_state` 易失凭据命名空间与 `.sessions/`/`blobs/` 目录；沙箱演练强制校验 `format_version` 严防降级绕过、实际解压字节数防 Zip Bomb、逐行外层列与 `event_payload_json` 一致性、`table_counts` 精确对齐及事件哈希链真验签；Helm 保持 `storageBackend: "file"` 零破坏默认并提供 `values-ha-postgres.yaml`（PG + S3 + 持久化备份 PVC + `cronjobs-net` / PG 5432 / S3 9000 `NetworkPolicy` + `BANDI_SUPPORT_BUNDLE_HMAC_KEY` + 模板级 fail-closed 护栏）；
+    - **异步有界 SIEM Webhook 队列（`v2/fde/siem_sink.py` + `v2/fde/otel_genai_metrics.py`）**：后台守护线程消费有界队列，慢速/黑洞接收端零阻塞主请求延迟，拦截 301/302/307/308 重定向防 SSRF，失败指标暴露至 Prometheus `/metrics`（`bandi_siem_webhook_events_total`）；
+    - **MCP 2026 双模无状态核心与受 PEP 门控 Elicitation（`v2/fde/mcp_streamable_http.py` + `v2/fde/asgi_app.py` + `v2/fde/sso_oidc.py`）**：原生支持无状态直调（`X-Bandi-Mcp-Mode: stateless`）并兼容有状态会话，严格校验 `Mcp-Method`/`Mcp-Name` 防路由头走私，实施严格 RFC 8707 `aud` 受众隔离（Console JWT 默认不可跨访 MCP），新增 `bandi_propose_delivery_action`（诚实 `readOnlyHint=false`、写角色 403 + 20/min 429 限流、零改交付态、返回 `input_required` Elicitation 表单）；
+    - **零外部 crate 原生 Rust `bandi-edge v2.2.0` 与统一 `scripts/bandi.py` CLI（`rust/bandi-edge/` + `v2/fde/edge_bridge.py` + `v2/console/fde_routes_governance.py`）**：保持 **0 外部 crate / `#![forbid(unsafe_code)]` / `< 750 KB`**（实测 `664 KiB`，22/22 离线单测通过），新增 RFC 2104 HMAC-SHA256 诊断包签名（防 32 KiB 截断窗跨界 PEM 泄露与无界读内存）、离线备份验真 `verify-backup`（含降级拦截、外层列校验与 `table_counts` 核对）与恒定内存流式 `scan-log`（支持非 UTF-8 与超长行有界读取）；暴露 `POST /api/fde/system/support-bundle`（固定签名键防环境变量名 oracle）与 `POST /api/fde/system/verify-archive`（lead/admin 门禁 + 并发信号量 + WriteLog）；新增 `scripts/bandi.py` 统一 `up --profile solo|enterprise` / `doctor` / `backup --drill` / `verify`；
+    - **双前端运维中心、业务白话与移动端深修（`fde-ui/` + `fde-portal/`）**：`fde-ui`（主包 `110.01 kB` gzip）新增懒加载 `OpsObservabilityPanel.tsx`（一键贯通 HA 灾备演练、MCP 2026 审计与待审提案、Rust 签名诊断包下载与浏览器端离线归档验真、系统索引重建）、`plainLanguage.ts` 业务白话模式与 `AcWorkerPanel.tsx` 真 SSE 断点续流 + 页签隐藏暂停（零重复轮询/双 toast）；`fde-portal`（主包 `103.75 kB` gzip，`App.tsx` `596` 行 `< 600`，零 `localStorage`）补齐 390px 移动端零横向溢出与触控体验；通过真机 Docker PG16 10 场景混沌实战（`10/10`）、Headless Chromium CDP 视觉/移动端审计（`ok: true`）与 Claude + DSH 双模型红队交叉审查 16 项实证缺陷全闭环。
   - **`v3.3.0`（Plan A《清障减重 × 磐石加压》：历史清障瘦身 · PG 连接池与 HA 加固 · MCP 企业化 · Rust 边缘运维工具 · 药企 Part 11/CSA）**：
     - **历史遗留正式清障退役与 AST 防回归守卫**：将 38 套 FDE/Portal 单元与 E2E 测试全部迁离 `v2.console.server` 至纯净 `v2.fde.http_app`，正式退役 `v2/touch/`（飞书适配器）、35 个旧控制台模块与静态旧 UI、15 个旧脚本、58 个纯遗留单测与 `[legacy-feishu]` 依赖（共计 126 文件 / ~50,500+ 行），保留最小 `v2/bridge/` + `v2/chain.py` 维持 100% 冻结契约（`48/48`）与 `conformance`（`12/12`）零破坏；CI 合并为单高速通道并挂入 `audit_legacy_retirement.py --check-retired-clean` AST 静态防回归守卫；
     - **PostgreSQL Active-Active 连接池、复合索引、TTL 清理、Portal CAS 与 12 处 HA 漏网清零（`v2/fde/pg_repository.py` + `v2/portal/*` + `v2/fde/*`）**：可选 `[postgres]` 依赖接入 `psycopg-pool>=3.2`（`min=1, max=8`，事务级参数化 `statement_timeout`、释放前干净回滚、`PoolTimeout` 计数与 Prometheus 连接池指标），升级 64 位咨询锁 `hashtextextended`，Schema 幂等演进至 `bandi-pg-ha/1.2` 新增 `lookup_hash` / `expires_at` 列、`fillfactor=85` 与复合索引，实现 Portal 会话/快照 O(1) 查找、有界 TTL 清理与快照/CR/审批哨兵 CAS 并发防护，并彻底清除全仓 12 处 `engagement.json.is_file()` 本地磁盘漏网；
@@ -68,7 +74,7 @@
   - **`v2.0.0`**：新增独立侧挂四层业务上下文与三态台账（`v2/fde/context_ledger.py`）、严格只读零抄表仓库摄取引擎（`v2/fde/repo_intake.py` + `fde intake-repo`）与上下文约束 AC 级 AI 员工执行复核晋升闭环（`v2/fde/ac_worker.py`）。
   - **`v1.11.0`**：架构减肥与 `D-041` 终局剪脐带——抽出零前 FDE 1.0 遗留依赖的独立 FDE + Portal 运行时（`v2/fde/http_app.py` + `scripts/fde_server.py`），合规证据包 `export-compliance-pack` 与 `verify_l3_acceptance_file` 实时联动并加固防伪验真。
   - **`v1.10.0`**：补齐带 SoD 与证据哈希绑定的双轨 L3 独立复核签认入口（`db_replay` / `domain_replay`），双前端升级原生 `<dialog>` 模态体系与甲方采管全 UI 闭环 + `.json` 本地文件直传。
-- **全仓实测基准**：本仓持续执行单元测试、契约一致性（`48/48`）、`tests/conformance/`、`tests/integration/`、真机 Chrome E2E、双前端 gzip 预算、Rust 离线单测、隔离 Docker PG16 多进程混沌加压实战与八步安全门禁；最新 `v3.3.0` 完整验证记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+- **全仓实测基准**：本仓持续执行单元测试、契约一致性（`48/48`）、`tests/conformance/`、`tests/integration/`、真机 Chrome E2E、双前端 gzip 预算、Rust 离线单测、隔离 Docker PG16 多进程混沌加压实战、Headless Chromium CDP 视觉/移动端审计与八步安全门禁；最新 `v3.4.0` 完整验证记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 | 里程碑 | 核心交付能力 |
 |---|---|

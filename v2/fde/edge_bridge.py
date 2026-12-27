@@ -11,19 +11,23 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import hmac
 import json
 import os
 import shutil
 import subprocess
+import tempfile
 import zipfile
 import zlib
 from pathlib import Path
 from typing import Any
 
+from . import airgap_ops
 from . import handover_bundle
 from . import security_primitives
 
 BANDI_EDGE_BIN_ENV = "BANDI_EDGE_BIN"
+SUPPORT_BUNDLE_HMAC_KEY_ENV = "BANDI_SUPPORT_BUNDLE_HMAC_KEY"
 _DEFAULT_SUBPROCESS_TIMEOUT_S = 30.0
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -112,7 +116,9 @@ def edge_status(repo_root: Path | None = None) -> dict[str, Any]:
                 "sha256",
                 "scan-pii",
                 "scan-csv",
+                "scan-log",
                 "verify-bundle",
+                "verify-backup",
                 "wasm-inspect",
                 "wasm-exec",
                 "doctor",
@@ -132,7 +138,9 @@ def edge_status(repo_root: Path | None = None) -> dict[str, Any]:
                 "sha256",
                 "scan-pii",
                 "scan-csv",
+                "scan-log",
                 "verify-bundle",
+                "verify-backup",
                 "wasm-inspect",
                 "wasm-exec",
                 "doctor",
@@ -545,12 +553,14 @@ def build_edge_support_bundle(
     *,
     ports: list[int] | tuple[int, ...] = (),
     airgap: bool = False,
+    hmac_key_env: str = "",
     prefer_rust: bool = True,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """生成脱敏现场排障支持包 ZIP（优先原生 Rust `bandi-edge support-bundle`，缺失时纯 Python 回退）。"""
+    """生成脱敏现场排障支持包 ZIP（优先原生 Rust `bandi-edge support-bundle`，支持可选 RFC 2104 HMAC-SHA256 签名）。"""
     dd = Path(data_dir)
     out_p = Path(out_zip)
+    clean_hmac_env = str(hmac_key_env or "").strip()
     if prefer_rust:
         binary = locate_bandi_edge_binary(repo_root=repo_root)
         if binary is not None:
@@ -559,6 +569,8 @@ def build_edge_support_bundle(
                 args.extend(["--ports", ",".join(str(int(p)) for p in ports if int(p) > 0)])
             if airgap:
                 args.append("--airgap")
+            if clean_hmac_env:
+                args.extend(["--hmac-key-env", clean_hmac_env])
             res = _run_edge_json(args, binary=binary, timeout_s=20.0)
             if isinstance(res, dict) and res.get("ok") is True:
                 return res
@@ -600,16 +612,32 @@ def build_edge_support_bundle(
                 collected.append((f"logs/{rel}", fp))
             if len(collected) >= 24:
                 break
+        def _looks_like_pem_base64_body(line_str: str) -> bool:
+            s = line_str.strip()
+            if len(s) < 48 or len(s) > 256:
+                return False
+            if any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=" for ch in s):
+                return False
+            has_upper = any("A" <= ch <= "Z" for ch in s)
+            has_lower = any("a" <= ch <= "z" for ch in s)
+            has_digit_or_sym = any(ch.isdigit() or ch in "+/=" for ch in s)
+            return has_upper and has_lower and has_digit_or_sym
+
         for arc_name, fp in collected:
             try:
-                raw_bytes = fp.read_bytes()
+                with fp.open("rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    file_size = fh.tell()
+                    if file_size > 32 * 1024:
+                        fh.seek(file_size - 32 * 1024, os.SEEK_SET)
+                        tail = fh.read(32 * 1024)
+                        nl_idx = tail.find(b"\n")
+                        raw_bytes = tail[nl_idx + 1 :] if nl_idx >= 0 else b""
+                    else:
+                        fh.seek(0, os.SEEK_SET)
+                        raw_bytes = fh.read(32 * 1024)
             except OSError:
                 continue
-            if len(raw_bytes) > 32 * 1024:
-                # 行对齐截断：丢弃首条被腰斩的不完整残行，防密钥前缀被截导致尾段逃逸
-                tail = raw_bytes[-32 * 1024 :]
-                nl_idx = tail.find(b"\n")
-                raw_bytes = tail[nl_idx + 1 :] if nl_idx >= 0 else b""
             text = raw_bytes.decode("utf-8", errors="replace")
             out_lines: list[str] = []
             in_pem_block = False
@@ -628,7 +656,20 @@ def build_edge_support_bundle(
                     if "-----end" in low_ln:
                         in_pem_block = False
                     continue
-                if any(kw in low_ln for kw in sensitive_kws) or security_primitives.scan_string_for_pii_or_secret(ln):
+                if "-----end" in low_ln:
+                    # 孤立 -----END：说明 -----BEGIN 落在 32 KiB 截断窗之前，回溯清洗此前全部行
+                    for idx_prev in range(len(out_lines)):
+                        if out_lines[idx_prev] != "[REDACTED_SENSITIVE_LINE]":
+                            out_lines[idx_prev] = "[REDACTED_SENSITIVE_LINE]"
+                            redacted_lines += 1
+                    out_lines.append("[REDACTED_SENSITIVE_LINE]")
+                    redacted_lines += 1
+                    continue
+                if (
+                    any(kw in low_ln for kw in sensitive_kws)
+                    or _looks_like_pem_base64_body(ln)
+                    or security_primitives.scan_string_for_pii_or_secret(ln)
+                ):
                     out_lines.append("[REDACTED_SENSITIVE_LINE]")
                     redacted_lines += 1
                 else:
@@ -643,21 +684,31 @@ def build_edge_support_bundle(
     bundle_sha = hashlib.sha256(
         json.dumps(files_meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
-    manifest = {
+    hmac_raw = str(os.environ.get(clean_hmac_env, "") or "") if clean_hmac_env else ""
+    hmac_sig = (
+        hmac.new(hmac_raw.encode("utf-8"), bundle_sha.encode("utf-8"), hashlib.sha256).hexdigest()
+        if hmac_raw
+        else ""
+    )
+    manifest: dict[str, Any] = {
         "schema_version": "bandi-support-bundle/1.0",
         "engine": "python_fallback",
         "doctor_ok": bool(report.get("ok")),
         "redacted_lines": redacted_lines,
         "file_count": len(members),
         "bundle_sha256": bundle_sha,
+        "signed": bool(hmac_sig),
         "files": files_meta,
     }
+    if hmac_sig:
+        manifest["hmac_alg"] = "HMAC-SHA256"
+        manifest["bundle_hmac_sha256"] = hmac_sig
     out_p.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out_p, "w", compression=zipfile.ZIP_STORED) as zf:
         for name, blob in sorted(members.items()):
             zf.writestr(name, blob)
         zf.writestr("support-manifest.json", json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
-    return {
+    summary: dict[str, Any] = {
         "ok": True,
         "schema_version": "bandi-support-bundle/1.0",
         "engine": "python_fallback",
@@ -666,18 +717,162 @@ def build_edge_support_bundle(
         "logs_collected": logs_collected,
         "redacted_lines": redacted_lines,
         "bundle_sha256": bundle_sha,
+        "signed": bool(hmac_sig),
         "zip_bytes": out_p.stat().st_size,
     }
+    if hmac_sig:
+        summary["hmac_alg"] = "HMAC-SHA256"
+        summary["bundle_hmac_sha256"] = hmac_sig
+    return summary
+
+
+def verify_backup_archive(
+    backup_zip: Path,
+    *,
+    prefer_rust: bool = True,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """离线验真 File-First v1 或 HA 逻辑快照 v2 备份 ZIP（优先 Rust `bandi-edge verify-backup`）。"""
+    zp = Path(backup_zip)
+    if prefer_rust:
+        binary = locate_bandi_edge_binary(repo_root=repo_root)
+        if binary is not None:
+            res = _run_edge_json(["verify-backup", str(zp)], binary=binary, timeout_s=30.0)
+            if isinstance(res, dict) and "ok" in res:
+                return res
+
+    sandbox = Path(tempfile.mkdtemp(prefix="bandi-bk-verify-"))
+    try:
+        drill = airgap_ops.verify_and_restore_drill(zp, sandbox / "restored")
+        ok = bool(drill.get("drill_passed"))
+        return {
+            "ok": ok,
+            "valid": ok,
+            "engine": "python_fallback",
+            "format_version": int(drill.get("format_version") or 1),
+            "schema_version": str(drill.get("schema_version") or "bandi_fde_file_backup/1.0"),
+            "storage_backend": str(drill.get("storage_backend") or "file"),
+            "file_count": int(drill.get("file_count") or 0),
+            "bundle_sha256": str(drill.get("bundle_sha256") or ""),
+            "engagements_verified": len(drill.get("restored_engagements") or []),
+            "corrupt_items": list(drill.get("corrupt_items") or []),
+        }
+    except (airgap_ops.AirgapOpsError, zipfile.BadZipFile, NotImplementedError, zlib.error, OSError, ValueError) as exc:
+        return {
+            "ok": False,
+            "valid": False,
+            "engine": "python_fallback",
+            "code": str(getattr(exc, "code", "corrupt")),
+            "error": str(exc),
+        }
+    finally:
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+
+def scan_log_stream(
+    log_path: Path,
+    *,
+    max_lines: int = 50000,
+    prefer_rust: bool = True,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """恒定内存流式扫描日志文件 PII/密钥/PEM/路径（绝不回显原文；优先 Rust `scan-log`）。"""
+    lp = Path(log_path)
+    cap = max(1, min(500_000, int(max_lines)))
+    if prefer_rust:
+        binary = locate_bandi_edge_binary(repo_root=repo_root)
+        if binary is not None:
+            res = _run_edge_json(["scan-log", str(lp), "--max-lines", str(cap)], binary=binary, timeout_s=30.0)
+            if isinstance(res, dict) and res.get("ok") is True:
+                return res
+
+    if not lp.is_file():
+        return {"ok": False, "engine": "python_fallback", "code": "not_found", "error": "目标日志文件不存在"}
+    lines_scanned = 0
+    sensitive_lines = 0
+    truncated = False
+    in_pem = False
+    counts: dict[str, int] = {}
+    sample_lines: list[int] = []
+    kws = ("password=", "secret=", "token=", "authorization:", "postgresql://", "postgres://")
+    max_line_bytes = 64 * 1024
+    kind_map = {
+        "email": "email",
+        "cn_phone": "cn_mobile",
+        "cn_id": "cn_id",
+        "secret_token": "secret_or_dsn",
+        "abs_path": "abs_path",
+    }
+    with lp.open("rb") as fh:
+        while True:
+            raw_ln = fh.readline(max_line_bytes + 1)
+            if not raw_ln:
+                break
+            if len(raw_ln) > max_line_bytes and not raw_ln.endswith(b"\n"):
+                # 丢弃超长单行剩余字节直至换行，保证恒定低内存
+                while True:
+                    discard = fh.readline(max_line_bytes)
+                    if not discard or discard.endswith(b"\n"):
+                        break
+                raw_ln = raw_ln[:max_line_bytes]
+            if lines_scanned >= cap:
+                truncated = True
+                break
+            lines_scanned += 1
+            ln = raw_ln.decode("utf-8", errors="replace").rstrip("\r\n")
+            low = ln.lower()
+            hit = False
+            if "-----begin" in low:
+                in_pem = True
+                counts["pem_block"] = counts.get("pem_block", 0) + 1
+                hit = True
+                if "-----end" in low:
+                    in_pem = False
+            elif in_pem:
+                counts["pem_block"] = counts.get("pem_block", 0) + 1
+                hit = True
+                if "-----end" in low:
+                    in_pem = False
+            line_kinds: set[str] = set()
+            for raw_kind in security_primitives.scan_string_for_pii_or_secret(ln):
+                mapped = kind_map.get(raw_kind, raw_kind)
+                line_kinds.add(mapped)
+            if any(kw in low for kw in kws):
+                line_kinds.add("secret_or_dsn")
+            for k in line_kinds:
+                counts[k] = counts.get(k, 0) + 1
+                hit = True
+            if hit:
+                sensitive_lines += 1
+                if len(sample_lines) < 50:
+                    sample_lines.append(lines_scanned)
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "clean": sensitive_lines == 0,
+        "lines_scanned": lines_scanned,
+        "sensitive_lines": sensitive_lines,
+        "truncated": truncated,
+        "counts": dict(sorted(counts.items())),
+        "sample_line_numbers": sample_lines,
+    }
+
+
+verify_compliance_bundle = verify_bundle_fast
 
 
 __all__ = [
     "BANDI_EDGE_BIN_ENV",
+    "SUPPORT_BUNDLE_HMAC_KEY_ENV",
     "build_edge_support_bundle",
     "edge_status",
     "locate_bandi_edge_binary",
     "run_edge_doctor",
     "scan_csv_fast",
+    "scan_log_stream",
     "scan_pii_fast",
     "sha256_fast",
+    "verify_backup_archive",
     "verify_bundle_fast",
+    "verify_compliance_bundle",
 ]

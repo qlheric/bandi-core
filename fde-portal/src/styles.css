@@ -795,3 +795,12 @@ dialog.portal-dialog[open]::backdrop {
   .stagebar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ac-row { grid-template-columns: 1fr; }
 }
+
+@media (max-width: 520px) {
+  .main { padding: 14px 12px 32px; }
+  .metrics,
+  .stagebar { grid-template-columns: 1fr; }
+  .table { display: block; overflow-x: auto; max-width: 100%; }
+  .btn { min-height: 40px; }
+  .portal-dialog-actions { flex-direction: column-reverse; align-items: stretch; }
+}

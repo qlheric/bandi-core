@@ -13,6 +13,11 @@ spec:
     spec:
       backoffLimit: 1
       template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: bandi-fde-patrol
+            app.kubernetes.io/component: cronjob
+            {{- include "bandi-fde.labels" . | nindent 12 }}
         spec:
           restartPolicy: OnFailure
           automountServiceAccountToken: false
@@ -34,6 +39,17 @@ spec:
                 - "/var/lib/bandi"
                 - "--json"
                 - "patrol-portfolio"
+              envFrom:
+                - configMapRef:
+                    name: {{ include "bandi-fde.fullname" . }}-config
+              {{- if eq .Values.storageBackend "postgres" }}
+              env:
+                - name: BANDI_POSTGRES_DSN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.secrets.existingSecretName }}
+                      key: {{ .Values.secrets.postgresDsnKey | default "postgres-dsn" }}
+              {{- end }}
               securityContext:
                 runAsNonRoot: true
                 readOnlyRootFilesystem: {{ .Values.securityContext.readOnlyRootFilesystem }}
@@ -48,14 +64,22 @@ spec:
                   mountPath: /tmp
           volumes:
             - name: data
+              {{- if or (eq .Values.storageBackend "file") .Values.storage.enabled }}
               persistentVolumeClaim:
                 claimName: {{ include "bandi-fde.claimName" . }}
+              {{- else }}
+              emptyDir:
+                sizeLimit: 256Mi
+              {{- end }}
             - name: tmp
               emptyDir:
                 sizeLimit: 64Mi
 {{- end }}
 ---
 {{- if .Values.cronjobs.backup.enabled }}
+{{- if and (eq .Values.storageBackend "postgres") (not .Values.storage.enabled) (not .Values.backupStorage.enabled) }}
+{{- fail "cronjobs.backup.enabled=true in postgres mode requires backupStorage.enabled=true or storage.enabled=true so backups persist beyond Job exit" }}
+{{- end }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -70,6 +94,11 @@ spec:
     spec:
       backoffLimit: 1
       template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: bandi-fde-backup
+            app.kubernetes.io/component: cronjob
+            {{- include "bandi-fde.labels" . | nindent 12 }}
         spec:
           restartPolicy: OnFailure
           automountServiceAccountToken: false
@@ -86,8 +115,23 @@ spec:
               imagePullPolicy: {{ .Values.image.pullPolicy }}
               command:
                 - "python"
-                - "-c"
-                - "import datetime, pathlib, subprocess, sys; ts = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ'); out = pathlib.Path('/var/lib/bandi/fde/backups') / f'backup-{ts}.zip'; raise SystemExit(subprocess.call([sys.executable, 'scripts/fde.py', '--data-dir', '/var/lib/bandi', '--json', 'backup-create', '--out', str(out)]))"
+                - "scripts/bandi.py"
+                - "backup"
+                - "--data-dir"
+                - "/var/lib/bandi"
+                - "--drill"
+                - "--json"
+              envFrom:
+                - configMapRef:
+                    name: {{ include "bandi-fde.fullname" . }}-config
+              {{- if eq .Values.storageBackend "postgres" }}
+              env:
+                - name: BANDI_POSTGRES_DSN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.secrets.existingSecretName }}
+                      key: {{ .Values.secrets.postgresDsnKey | default "postgres-dsn" }}
+              {{- end }}
               securityContext:
                 runAsNonRoot: true
                 readOnlyRootFilesystem: {{ .Values.securityContext.readOnlyRootFilesystem }}
@@ -102,9 +146,17 @@ spec:
                   mountPath: /tmp
           volumes:
             - name: data
+              {{- if .Values.backupStorage.enabled }}
+              persistentVolumeClaim:
+                claimName: {{ include "bandi-fde.backupClaimName" . }}
+              {{- else if or (eq .Values.storageBackend "file") .Values.storage.enabled }}
               persistentVolumeClaim:
                 claimName: {{ include "bandi-fde.claimName" . }}
+              {{- else }}
+              emptyDir:
+                sizeLimit: 256Mi
+              {{- end }}
             - name: tmp
               emptyDir:
-                sizeLimit: 64Mi
+                sizeLimit: 256Mi
 {{- end }}

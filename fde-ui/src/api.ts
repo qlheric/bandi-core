@@ -6,6 +6,7 @@ import type {
   ActivateEngagementInput,
   AllowedWorkspacesResponse,
   ArchaeologyResult,
+  ArchiveVerifyResponse,
   Ard,
   AssessChangeRequestInput,
   ChangeRequest,
@@ -31,8 +32,11 @@ import type {
   GoLivePacket,
   HaSystemStatus,
   HandoverBundleMeta,
+  McpInvocationsResponse,
   ReadonlyToolRunResponse,
   ReadonlyToolsCatalogResponse,
+  SupportBundleResponse,
+  SystemIndexStatusResponse,
   InviteIssueInput,
   InviteIssueResponse,
   InvitesResponse,
@@ -1521,4 +1525,37 @@ export async function intakeDocument(
   },
 ): Promise<DocumentIntakeResponse> {
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/intake/document`, input)
+}
+
+export async function getMcpInvocations(params?: {
+  engagement_id?: string
+  limit?: number
+}): Promise<McpInvocationsResponse> {
+  const qs = new URLSearchParams()
+  if (params?.engagement_id) qs.set('engagement_id', params.engagement_id)
+  if (typeof params?.limit === 'number') qs.set('limit', String(params.limit))
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  return getJson(`/api/fde/system/mcp-invocations${suffix}`)
+}
+
+export async function createSystemSupportBundle(input?: {
+  sign?: boolean
+  airgap?: boolean
+}): Promise<SupportBundleResponse> {
+  return postJson('/api/fde/system/support-bundle', input ?? { sign: true })
+}
+
+export async function verifySystemArchive(input: {
+  filename: string
+  content_base64: string
+}): Promise<ArchiveVerifyResponse> {
+  return postJson('/api/fde/system/verify-archive', input)
+}
+
+export async function getSystemIndexStatus(): Promise<SystemIndexStatusResponse> {
+  return getJson('/api/fde/system/index')
+}
+
+export async function rebuildSystemIndex(): Promise<SystemIndexStatusResponse> {
+  return postJson('/api/fde/system/index/rebuild', {})
 }

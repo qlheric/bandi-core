@@ -1,4 +1,4 @@
-{{- if not .Values.storage.existingClaim }}
+{{- if and (or (eq .Values.storageBackend "file") .Values.storage.enabled) (not .Values.storage.existingClaim) }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -14,4 +14,23 @@ spec:
   resources:
     requests:
       storage: {{ .Values.storage.size }}
+{{- end }}
+{{- if and .Values.backupStorage.enabled (not .Values.backupStorage.existingClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "bandi-fde.backupClaimName" . }}
+  labels:
+    app.kubernetes.io/component: backup-storage
+    {{- include "bandi-fde.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - {{ .Values.backupStorage.accessMode | default "ReadWriteOnce" }}
+  {{- if .Values.backupStorage.storageClassName }}
+  storageClassName: {{ .Values.backupStorage.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.backupStorage.size | default "20Gi" }}
 {{- end }}

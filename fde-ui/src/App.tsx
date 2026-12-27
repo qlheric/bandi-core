@@ -17,6 +17,7 @@ import {
 import type { TokenPromptReason } from './api'
 import { ClockBadge } from './components/ClockBadge'
 import { CommandPalette } from './components/CommandPalette'
+import { resolveViewMeta, type UiMode, type ViewMetaCopy } from './copy/plainLanguage'
 import type { ViewKey } from './components/CommandPalette'
 import { NextActionBar } from './components/NextActionBar'
 import type { TargetView } from './components/NextActionBar'
@@ -51,18 +52,16 @@ const FdeCopilotDrawer = lazy(() =>
   import('./components/FdeCopilotDrawer').then((mod) => ({ default: mod.FdeCopilotDrawer })),
 )
 
-type UiMode = 'guided' | 'expert'
-
 type View = ViewKey
 
-const VIEW_META: Record<View, { index: string; title: string; sub: string }> = {
+const VIEW_META: Record<View, ViewMetaCopy> = {
   inbox: { index: '全局', title: '待我处理', sub: '跨项目阻塞、待复核与逾期复盘聚合收件箱' },
   list: { index: '全局', title: '全部项目', sub: '客户交付看板、组合态势与新建项目' },
-  governance: { index: '全局', title: '全局治理', sub: '模板资产库、团队操作员、AI 员工卡与安全灾备（不依赖选中项目）' },
+  governance: { index: '全局', title: '全局治理', sub: '模板资产库、团队操作员、AI 员工卡、MCP 2026 审计台与 HA 灾备中心' },
   overview: { index: '01', title: '态势总览', sub: '阶段聚焦、验收就绪、门禁放行与交接准备' },
-  ard: { index: '02', title: '资料与需求', sub: '仓库只读摄取、业务上下文台账、需求契约与验收标准' },
-  evidence: { index: '03', title: 'AI 工位与证据', sub: '按验收标准派发 AI 员工、独立复核、证据账本与上线包' },
-  admin: { index: '04', title: '发布与签收', sub: '不可变门户快照、一次性邀请、证据白名单与变更单（仅内部工作台）' },
+  ard: { index: '02', title: '资料与需求', sub: '仓库只读摄取、业务上下文台账、需求契约（ARD/CSA）与验收标准' },
+  evidence: { index: '03', title: 'AI 工位与证据', sub: '按验收标准派发 AI 员工（实时 SSE 推流）、独立复核、证据账本与上线包' },
+  admin: { index: '04', title: '发布与签收', sub: '不可变门户快照、Part 11 签署追踪、一次性邀请、证据白名单与变更单' },
 }
 
 function isGlobalView(v: View): boolean {
@@ -588,18 +587,23 @@ function App() {
         </header>
 
         <main className="main">
-          <div className="page-head">
-            <div>
-              <span className="page-head__index">{VIEW_META[view].index}</span>
-              <h1 data-testid="page-title">{VIEW_META[view].title}</h1>
-              <p>{VIEW_META[view].sub}</p>
-            </div>
-            {!isGlobalView(view) && current && (
-              <button className="ghost-btn" onClick={() => go('', 'list')} type="button">
-                ← 返回全部项目
-              </button>
-            )}
-          </div>
+          {(() => {
+            const activeMeta = resolveViewMeta(view, uiMode, VIEW_META)
+            return (
+              <div className="page-head">
+                <div>
+                  <span className="page-head__index">{activeMeta.index}</span>
+                  <h1 data-testid="page-title">{activeMeta.title}</h1>
+                  <p>{activeMeta.sub}</p>
+                </div>
+                {!isGlobalView(view) && current && (
+                  <button className="ghost-btn" onClick={() => go('', 'list')} type="button">
+                    ← 返回全部项目
+                  </button>
+                )}
+              </div>
+            )
+          })()}
 
           {error && (
             <div className="fault" data-testid="fault-banner">
@@ -645,6 +649,7 @@ function App() {
               <GlobalGovernanceView
                 engagements={items}
                 onChanged={reload}
+                onOpenProject={(id) => go(id, 'overview')}
               />
             )}
 
