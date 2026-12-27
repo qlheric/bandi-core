@@ -35,8 +35,16 @@ const GUIDED_VIEW_META: Record<ViewKey, ViewMetaCopy> = {
   admin: { index: '04', title: '发布与签收', sub: '发链接请客户线上签字验收、管理变更单并导出最终交接包' },
 }
 
+export function resolveViewMeta(
+  view: ViewKey,
+  mode: UiMode,
+  expertMeta: Record<ViewKey, ViewMetaCopy>,
+): ViewMetaCopy {
+  return mode === 'guided' ? GUIDED_VIEW_META[view] : expertMeta[view]
+}
+
 export function getViewMeta(view: ViewKey, mode: UiMode): ViewMetaCopy {
-  return mode === 'guided' ? GUIDED_VIEW_META[view] : EXPERT_VIEW_META[view]
+  return resolveViewMeta(view, mode, EXPERT_VIEW_META)
 }
 
 export const PLAIN_GLOSSARY: ReadonlyArray<{ expert: string; plain: string }> = [
