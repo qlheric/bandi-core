@@ -56,10 +56,13 @@ export const PLAIN_GLOSSARY: ReadonlyArray<{ expert: string; plain: string }> = 
   { expert: 'MCP 提案审批', plain: '外部 AI 发起动作前必须经负责人四眼拍板' },
   { expert: 'Part 11 留痕复核', plain: '定期核对操作防篡改链条并由独立复核人签认' },
   { expert: 'A2A 只读名片', plain: '对外声明只读协作能力与任务进度的标准发现接口' },
+  { expert: '零共享盘 HA', plain: '全部业务状态落 PostgreSQL、大文件落对象存储，多台机器免挂载共享网盘同时接流量' },
+  { expert: '边缘防注入扫描', plain: '客户文档与仓库进 AI 前自动剥离隐藏字符与标签逃逸攻击，不误伤正常安全规范' },
 ]
 
 export const GUIDED_TOOLTIPS: Readonly<Record<string, string>> = {
   mcp_approval: '外部 AI 工具绝不会直接修改交付状态；只有经过独立负责人点击“批准”后才会留痕归档，且发起人不能自批。',
   trail_review: '签署前系统会自动重算整条事件哈希链，只要发现任何篡改会立即阻断签认；合规包同步带出 EU AI Act 技术映射表。',
-  ha_dr: '支持一键将本地目录无损迁移至高可用数据库，并可从历史逻辑备份恢复至全新空库（绝不静默清空非空库）。',
+  ha_dr: '支持一键将本地目录无损迁移至高可用数据库，并可从历史逻辑备份恢复至全新空库（绝不静默清空非空库）。全部持久化状态域已支持零共享盘双活。',
+  injection_guard: '客户上传的文档、代码库和 AI 回执在进入模型上下文前，自动由 Rust 边缘引擎中和隐藏字符与边界逃逸标签，同时对正常安全文档保持零误报。',
 }

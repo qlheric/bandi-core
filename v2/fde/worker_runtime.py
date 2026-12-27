@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from . import ac_worker, dispatch_bridge, plugin_mount, store, worker_spi
+from . import ac_worker, dispatch_bridge, plugin_mount, state_io, store, worker_spi
 from .fs_lock import atomic_write_json, atomic_write_text, process_file_lock
 
 WORKER_MAX_WORKERS_ENV = "BANDI_WORKER_MAX_WORKERS"
@@ -757,8 +757,15 @@ class WorkerRuntime:
             else:
                 artifact_ref = f"{ac_worker.AC_RUNS_DIR}/{run_id}.artifact.md"
                 artifact_content = str(receipt.get("artifact_content") or "")
-                atomic_write_text(eng_dir / artifact_ref, artifact_content)
-                artifact_sha = str(receipt.get("artifact_sha256") or "")
+                blob_meta = state_io.put_verified_blob(
+                    self.data_dir,
+                    blob_namespace=ac_worker.AC_ARTIFACT_BLOB_NS,
+                    blob_key=ac_worker._artifact_blob_key(eid, artifact_ref),
+                    raw_bytes=artifact_content.encode("utf-8"),
+                    file_path=eng_dir / artifact_ref,
+                    content_type="text/markdown; charset=utf-8",
+                )
+                artifact_sha = str(receipt.get("artifact_sha256") or blob_meta["sha256"])
                 artifact_verification = str(receipt.get("artifact_verification") or "local_disk_hashed")
 
             if spec.mode == "local_readonly_loop":
@@ -937,11 +944,14 @@ class WorkerRuntime:
     def _mark_ac_run_cancelled(self, eid: str, run_id: str) -> None:
         """若取消落在产物已落盘之后，强制将未复核的 ac_run 记录降级为 cancelled，阻断复核与晋升。"""
         run_file = ac_worker._run_path(self.data_dir, eid, run_id)
-        if not run_file.is_file():
-            return
         try:
             with process_file_lock(store._fde_lock_path(run_file)):
-                record = json.loads(run_file.read_text(encoding="utf-8"))
+                record = state_io.read_json_doc(
+                    self.data_dir,
+                    namespace="ac_run_doc",
+                    doc_key=f"{eid}:{run_id}",
+                    file_path=run_file,
+                )
                 if not isinstance(record, dict):
                     return
                 if record.get("review") or record.get("promoted_evidence_id"):
@@ -950,8 +960,17 @@ class WorkerRuntime:
                     return
                 record["status"] = "cancelled"
                 record["execution_sha256"] = ac_worker._canonical_sha256(ac_worker._execution_core(record))
-                atomic_write_json(run_file, record, ensure_ascii=False, indent=2)
-        except (OSError, ValueError):
+                state_io.write_json_doc(
+                    self.data_dir,
+                    namespace="ac_run_doc",
+                    doc_key=f"{eid}:{run_id}",
+                    engagement_id=eid,
+                    file_path=run_file,
+                    payload=record,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+        except (OSError, ValueError, state_io.StateIoError):
             pass
 
     def _mark_cancelled(self, eid: str, run_id: str) -> None:

@@ -13,11 +13,13 @@
 //! - `bandi-edge support-bundle --data-dir <path> --out <zip_path> [--ports 18086,18087] [--airgap] [--hmac-key-env <ENV>]`
 //! - `bandi-edge verify-backup <zip_path>`
 //! - `bandi-edge scan-log <log_path> [--max-lines N]`
+//! - `bandi-edge scan-injection <file_path> [--max-bytes N]`
 
 mod backup_verify;
 mod csv_scan;
 mod doctor;
 mod inflate;
+mod injection_scan;
 mod json_util;
 mod log_scan;
 mod pii_scan;
@@ -34,7 +36,7 @@ use std::process;
 
 use json_util::{json_bool, json_str, JsonValue};
 
-const VERSION: &str = "2.2.0";
+const VERSION: &str = "2.3.0";
 
 fn emit_json(val: &JsonValue) {
     println!("{}", val.to_canonical_json());
@@ -97,7 +99,7 @@ fn main() {
     if args.is_empty() {
         emit_error(
             "usage",
-            "用法：bandi-edge <version|sha256|scan-pii|scan-csv|scan-log|verify-bundle|verify-backup|wasm-inspect|wasm-exec|doctor|support-bundle> [args]",
+            "用法：bandi-edge <version|sha256|scan-pii|scan-csv|scan-log|scan-injection|verify-bundle|verify-backup|wasm-inspect|wasm-exec|doctor|support-bundle> [args]",
         );
     }
 
@@ -276,6 +278,17 @@ fn main() {
             match log_scan::run_scan_log_command(&target, max_lines) {
                 Ok(val) => emit_json(&val),
                 Err(msg) => emit_error("scan_log_error", &msg),
+            }
+        }
+        "scan-injection" => {
+            let target = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| emit_error("usage", "缺少扫描文件路径参数"));
+            let max_bytes = parse_usize_flag(&args[2..], "--max-bytes");
+            match injection_scan::run_scan_injection_command(&target, max_bytes) {
+                Ok(val) => emit_json(&val),
+                Err(msg) => emit_error("scan_injection_error", &msg),
             }
         }
         other => emit_error("unknown_command", &format!("未知子命令：{}", other)),

@@ -29,7 +29,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Mapping
 
-from . import security_primitives
+from . import edge_bridge, security_primitives
 
 DOCLING_URL_ENV = "BANDI_DOCLING_URL"
 MAX_DOC_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MiB raw input cap
@@ -390,11 +390,13 @@ def parse_document_bytes(
         elif ext == ".pdf":
             raw_md, sections_count = _extract_pdf_fallback(data)
 
-    # 先扫描原始文本统计 PII 命中类型，再做全量脱敏（绝不输出任何原文 PII）
+    # 先扫描原始文本统计 PII 命中类型，再做全量脱敏与执行层间接提示注入中和（绝不输出任何原文 PII）
     pii_kinds = security_primitives.scan_string_for_pii_or_secret(raw_md)
     scrubbed_md = security_primitives.scrub_text_pii_and_secrets(raw_md, max_len=MAX_PREVIEW_CHARS)
-    chunks = _chunk_markdown(scrubbed_md)
-    output_sha = hashlib.sha256(scrubbed_md.encode("utf-8")).hexdigest()
+    inj_res = edge_bridge.scan_and_neutralize_text(scrubbed_md, source="docling")
+    guarded_md = str(inj_res["text"])
+    chunks = _chunk_markdown(guarded_md)
+    output_sha = hashlib.sha256(guarded_md.encode("utf-8")).hexdigest()
 
     return {
         "ok": True,
@@ -407,9 +409,10 @@ def parse_document_bytes(
         "sections_count": sections_count,
         "chunks_count": len(chunks),
         "chunks": chunks,
-        "markdown_preview": scrubbed_md,
+        "markdown_preview": guarded_md,
         "pii_scrubbed": True,
         "pii_detected_kinds": sorted(set(pii_kinds)),
+        "injection_guard": inj_res["injection_guard"],
     }
 
 

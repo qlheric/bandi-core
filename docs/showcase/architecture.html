@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta name="description" content="班底 Bandi FDE 交付 OS（v3.5.0）离线可探索系统架构与隔离边界图谱" />
-<title>班底 Bandi · 离线可探索架构图谱（v3.5.0）</title>
+<meta name="description" content="班底 Bandi FDE 交付 OS（v3.6.0）离线可探索系统架构与隔离边界图谱" />
+<title>班底 Bandi · 离线可探索架构图谱（v3.6.0）</title>
 <style>
 /* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5
  * offline standalone explorable SVG architecture blueprint (zero external CDN/fonts)
@@ -254,7 +254,7 @@ svg.arch-svg {
 <header class="toolbar">
   <div class="toolbar__left">
     <a class="btn" href="index.html">← 返回展示页</a>
-    <h1 class="title-tag">班底 FDE 交付 OS · 离线系统架构图谱（v3.5.0）</h1>
+    <h1 class="title-tag">班底 FDE 交付 OS · 离线系统架构图谱（v3.6.0）</h1>
   </div>
   <div class="toolbar__right">
     <button type="button" class="btn" id="zoomOutBtn" aria-label="缩小">−</button>
@@ -302,7 +302,7 @@ svg.arch-svg {
         <text x="36" y="340" fill="var(--ok)" font-size="12" font-weight="700" font-family="Consolas, monospace">ZONE C · EXECUTION &amp; PRIVATE LOCAL INFERENCE (R1 / D-007 / TASK-059)</text>
 
         <rect x="555" y="316" width="505" height="145" rx="10" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1.5" />
-        <text x="571" y="340" fill="var(--ink-muted)" font-size="12" font-weight="700" font-family="Consolas, monospace">ZONE D · FILE-FIRST ↔ PG16 ACTIVE-ACTIVE HA &amp; RUST EDGE v2.2.1</text>
+        <text x="571" y="340" fill="var(--ink-muted)" font-size="12" font-weight="700" font-family="Consolas, monospace">ZONE D · ZERO-SHARED-DISK PG16 HA + S3 BLOB &amp; RUST EDGE v2.3.0</text>
 
         <rect x="20" y="486" width="1040" height="142" rx="10" fill="var(--bg-surface)" stroke="var(--warn)" stroke-width="1.5" />
         <text x="36" y="510" fill="var(--warn)" font-size="12" font-weight="700" font-family="Consolas, monospace">ZONE E · PRIVATIZATION OPS, K8S RESTRICTED, OBSERVABILITY &amp; 15-STEP DOGFOODING</text>
@@ -340,7 +340,7 @@ svg.arch-svg {
         <g class="arch-node" data-id="handover-report" data-layer="control" tabindex="0">
           <rect class="node-box" x="36" y="218" width="472" height="54" rx="6" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.4" />
           <text x="48" y="241" fill="var(--ink)" font-size="13.5" font-weight="700">ALCOA+ 合规包 · Part 11 周期留痕复核 · MCP 2026 四眼审批 &amp; A2A 只读名片</text>
-          <text x="48" y="259" fill="var(--ink-muted)" font-size="11">零外链零脚本 · EU AI Act Annex IV 映射 · Rust bandi-edge v2.2.1 离线验真 · regulatory_certification=false</text>
+          <text x="48" y="259" fill="var(--ink-muted)" font-size="11">零外链零脚本 · EU AI Act Annex IV 映射 · Rust bandi-edge v2.3.0 防注入与离线验真 · regulatory_certification=false</text>
         </g>
 
         <!-- ZONE B Nodes -->
@@ -392,15 +392,15 @@ svg.arch-svg {
         <!-- ZONE D Nodes -->
         <g class="arch-node" data-id="file-truth" data-layer="storage" tabindex="0">
           <rect class="node-box" x="571" y="356" width="228" height="86" rx="6" fill="var(--bg-surface-alt)" stroke="var(--border-strong)" stroke-width="1.4" />
-          <text x="583" y="381" fill="var(--ink)" font-size="13.5" font-weight="700">双模真源 · 无损迁移与真恢复</text>
-          <text x="583" y="401" fill="var(--ink-muted)" font-size="11.5">File-First ↔ PG16 Active-Active</text>
-          <text x="583" y="419" fill="var(--ink-muted)" font-size="11.5">16 域 migrate · 三道硬锁 restore</text>
+          <text x="583" y="381" fill="var(--ink)" font-size="13.5" font-weight="700">全 49 域零共享盘真源 · 迁恢</text>
+          <text x="583" y="401" fill="var(--ink-muted)" font-size="11.5">state_io.py · PG16 + S3 BlobStore</text>
+          <text x="583" y="419" fill="var(--ink-muted)" font-size="11.5">全声明式 migrate · 三道硬锁 restore</text>
         </g>
 
         <g class="arch-node" data-id="d031-index" data-layer="storage" tabindex="0">
           <rect class="node-box" x="815" y="356" width="228" height="86" rx="6" fill="var(--bg-surface-alt)" stroke="var(--border-strong)" stroke-width="1.4" />
-          <text x="827" y="381" fill="var(--ink)" font-size="13.5" font-weight="700">Rust bandi-edge + D-031 索引</text>
-          <text x="827" y="401" fill="var(--ink-muted)" font-size="11.5">零外部 crate · HMAC 诊断/验真</text>
+          <text x="827" y="381" fill="var(--ink)" font-size="13.5" font-weight="700">Rust bandi-edge v2.3 + D-031</text>
+          <text x="827" y="401" fill="var(--ink-muted)" font-size="11.5">420 KiB 零 crate · scan-injection</text>
           <text x="827" y="419" fill="var(--ink-muted)" font-size="11.5">SQLite mode=ro · 漂移即回退</text>
         </g>
 
@@ -698,7 +698,7 @@ svg.arch-svg {
     var url = URL.createObjectURL(blob);
     var a = document.createElement("a");
     a.href = url;
-    a.download = "bandi-fde-architecture-v3.5.0.svg";
+    a.download = "bandi-fde-architecture-v3.6.0.svg";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);

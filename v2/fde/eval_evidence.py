@@ -29,7 +29,7 @@ from typing import Any, Mapping, Sequence
 
 from v2.eval import runner as eval_runner
 
-from . import agent_routing, store, writer
+from . import agent_routing, state_io, store, writer
 from .fs_lock import atomic_write_json, atomic_write_text, process_file_lock
 
 EVAL_RUN_SCHEMA_VERSION = "0.8.0"
@@ -165,15 +165,18 @@ def _compute_regression_diff(
 
 def _read_index_unlocked(data_dir: Path, engagement_id: str) -> tuple[str, list[dict[str, Any]]]:
     idx_path = eval_index_path(data_dir, engagement_id)
-    if not idx_path.is_file():
-        return "none", []
     rows: list[dict[str, Any]] = []
     seen_rids: set[str] = set()
     try:
-        for line in idx_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            item = json.loads(line)
+        existed, raw_items = state_io.read_jsonl_records(
+            Path(data_dir),
+            namespace="eval_runs_index",
+            file_path=idx_path,
+            engagement_id=engagement_id,
+        )
+        if not existed:
+            return "none", []
+        for item in raw_items:
             if not isinstance(item, dict) or item.get("engagement_id") != engagement_id:
                 raise ValueError("invalid eval index entry")
             rid = str(item.get("run_id") or "").strip()
@@ -183,7 +186,7 @@ def _read_index_unlocked(data_dir: Path, engagement_id: str) -> tuple[str, list[
             seen_rids.add(rid)
             rows.append(item)
         return "valid", rows
-    except (OSError, ValueError):
+    except (OSError, ValueError, state_io.StateIoError):
         return "corrupt", []
 
 
@@ -193,7 +196,7 @@ def _verify_eval_run_unlocked(
     rid: str,
     rows: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """在已持有锁且已读索引的前提下，单次读盘完成字节 SHA-256 校验与 JSON 解析（消除 TOCTOU）。"""
+    """在已持有锁且已读索引的前提下，单次读取完成字节 SHA-256 校验与 JSON 解析（消除 TOCTOU）。"""
     entry = next((r for r in rows if r.get("run_id") == rid), None)
     if entry is None:
         raise EvalEvidenceError("not_found", f"EvalRun 未在索引中登记：{rid}")
@@ -201,12 +204,17 @@ def _verify_eval_run_unlocked(
         run_file = eval_run_path(data_dir, eid, rid)
     except ValueError as exc:
         raise EvalEvidenceError("invalid", str(exc)) from exc
-    if not run_file.is_file():
-        raise EvalEvidenceError("corrupt", f"EvalRun 产物文件缺失：{rid}")
     try:
-        raw_bytes = run_file.read_bytes()
-    except OSError as exc:
-        raise EvalEvidenceError("corrupt", f"无法读取 EvalRun 产物：{rid}") from exc
+        raw_bytes = state_io.read_raw_bytes_doc(
+            Path(data_dir),
+            namespace="eval_run_doc",
+            doc_key=f"{eid}:{rid}",
+            file_path=run_file,
+        )
+    except state_io.StateIoError as exc:
+        raise EvalEvidenceError("corrupt", f"无法读取 EvalRun 产物：{rid}（{exc}）") from exc
+    if raw_bytes is None:
+        raise EvalEvidenceError("corrupt", f"EvalRun 产物文件缺失：{rid}")
     actual_sha = hashlib.sha256(raw_bytes).hexdigest()
     expected_sha = str(entry.get("artifact_sha256") or "")
     if not expected_sha or actual_sha != expected_sha:
@@ -325,7 +333,13 @@ def execute_eval_run(
         idx_status, existing_index = _read_index_unlocked(data_dir, eid)
         if idx_status == "corrupt":
             raise EvalEvidenceError("corrupt", "eval-runs/index.jsonl 已损坏（fail-closed）")
-        if run_file.exists() or any(r.get("run_id") == rid for r in existing_index):
+        existing_run_bytes = state_io.read_raw_bytes_doc(
+            Path(data_dir),
+            namespace="eval_run_doc",
+            doc_key=f"{eid}:{rid}",
+            file_path=run_file,
+        )
+        if existing_run_bytes is not None or any(r.get("run_id") == rid for r in existing_index):
             raise EvalEvidenceError("already_exists", f"EvalRun 已存在（不可覆盖）：{rid}")
 
         # P1-4：指定基线与自动同套件基线一律走统一字节 SHA-256 验真，损坏即 fail-closed 绝不降级为空
@@ -362,8 +376,15 @@ def execute_eval_run(
             "regression_diff": regression_diff,
             "results": results,
         }
-        atomic_write_json(run_file, run_doc, ensure_ascii=False, indent=2)
-        artifact_sha256 = _sha256_file(run_file)
+        run_raw_bytes = (json.dumps(run_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        artifact_sha256 = state_io.write_raw_bytes_doc(
+            Path(data_dir),
+            namespace="eval_run_doc",
+            doc_key=f"{eid}:{rid}",
+            engagement_id=eid,
+            file_path=run_file,
+            raw_bytes=run_raw_bytes,
+        )
 
         index_entry: dict[str, Any] = {
             "run_id": rid,
@@ -384,9 +405,23 @@ def execute_eval_run(
             "recorded_at": recorded_at,
         }
         try:
-            _write_index_atomic(idx_file, [*existing_index, index_entry])
-        except OSError as exc:
-            run_file.unlink(missing_ok=True)
+            if state_io.is_ha_mode(Path(data_dir)):
+                state_io.append_jsonl_record(
+                    Path(data_dir),
+                    namespace="eval_runs_index",
+                    file_path=idx_file,
+                    record=index_entry,
+                    engagement_id=eid,
+                )
+            else:
+                _write_index_atomic(idx_file, [*existing_index, index_entry])
+        except (OSError, state_io.StateIoError) as exc:
+            state_io.delete_json_doc(
+                Path(data_dir),
+                namespace="eval_run_doc",
+                doc_key=f"{eid}:{rid}",
+                file_path=run_file,
+            )
             raise EvalEvidenceError("io_error", "原子写入 eval-runs/index.jsonl 失败，已回滚产物") from exc
 
     recorded_evidence: dict[str, Any] | None = None

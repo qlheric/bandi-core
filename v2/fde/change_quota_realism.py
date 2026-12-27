@@ -33,6 +33,7 @@ import unicodedata
 from v2.portal import change_requests as portal_cr
 
 from . import events as fde_events
+from . import state_io
 from . import store
 from .fs_lock import atomic_write_json, process_file_lock
 
@@ -102,17 +103,22 @@ def _l3_acceptance_marker_path(data_dir: Path, engagement_id: str) -> Path:
 
 def _load_quota_config(data_dir: Path, engagement_id: str) -> tuple[str, dict[str, Any] | None]:
     path = change_quota_path(Path(data_dir), engagement_id)
-    if not path.is_file():
-        return "default", None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("engagement_id") != engagement_id:
+        raw = state_io.read_json_doc(
+            Path(data_dir),
+            namespace="change_quota",
+            doc_key=engagement_id,
+            file_path=path,
+        )
+        if raw is None:
+            return "default", None
+        if raw.get("engagement_id") != engagement_id:
             raise ValueError("invalid change-quota.json")
         ratio = raw.get("max_change_ratio", DEFAULT_MAX_CHANGE_RATIO)
         if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not (0.01 <= float(ratio) <= 0.50):
             raise ValueError("invalid ratio")
         return "valid", raw
-    except (OSError, ValueError):
+    except (OSError, ValueError, state_io.StateIoError):
         return "corrupt", None
 
 
@@ -154,7 +160,16 @@ def record_quota_renegotiation(
             "note": clean_note,
             "updated_at": now,
         }
-        atomic_write_json(path, payload, ensure_ascii=False, indent=2)
+        state_io.write_json_doc(
+            Path(data_dir),
+            namespace="change_quota",
+            doc_key=eid,
+            engagement_id=eid,
+            file_path=path,
+            payload=payload,
+            ensure_ascii=False,
+            indent=2,
+        )
     return payload
 
 
@@ -375,12 +390,19 @@ def record_l3_acceptance(
         if str(eng.stage or "").strip().lower() == "draft":
             raise QuotaRealismError("l3_prerequisite_unmet", "draft 未激活项目禁止登记 L3 签认")
 
-        eng_dir = store.engagement_dir(root, eid)
         ard_versions: list[int] = []
-        for p in eng_dir.glob("ard-v*.json"):
-            m = re.fullmatch(r"ard-v(\d+)\.json", p.name)
-            if m:
-                ard_versions.append(int(m.group(1)))
+        ha_repo = state_io.active_repo(root)
+        if ha_repo is not None:
+            for _dk, doc in ha_repo.list_documents("ard", engagement_id=eid, skip_corrupt=False):
+                ver_v = doc.get("version")
+                if isinstance(ver_v, int) and not isinstance(ver_v, bool) and ver_v > 0:
+                    ard_versions.append(ver_v)
+        else:
+            eng_dir = store.engagement_dir(root, eid)
+            for p in eng_dir.glob("ard-v*.json"):
+                m = re.fullmatch(r"ard-v(\d+)\.json", p.name)
+                if m:
+                    ard_versions.append(int(m.group(1)))
         if not ard_versions:
             raise QuotaRealismError("ard_not_locked", "ARD 必须处于 locked 状态方可登记 L3 签认")
         try:
@@ -404,12 +426,17 @@ def record_l3_acceptance(
             )
 
         history: list[dict[str, Any]] = []
-        if path.is_file():
-            try:
-                prev_doc = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise QuotaRealismError("corrupt", f"既有 l3-acceptance.json 已损坏，拒绝覆盖：{exc}") from exc
-            if not isinstance(prev_doc, dict) or prev_doc.get("engagement_id") != eid:
+        try:
+            prev_doc = state_io.read_json_doc(
+                root,
+                namespace="l3_acceptance",
+                doc_key=eid,
+                file_path=path,
+            )
+        except state_io.StateIoError as exc:
+            raise QuotaRealismError("corrupt", f"既有 l3-acceptance.json 已损坏，拒绝覆盖：{exc}") from exc
+        if prev_doc is not None:
+            if prev_doc.get("engagement_id") != eid:
                 raise QuotaRealismError("corrupt", "既有 l3-acceptance.json 结构非法，拒绝覆盖")
             prev_hist = prev_doc.get("history") if isinstance(prev_doc.get("history"), list) else []
             history = [dict(h) for h in prev_hist if isinstance(h, Mapping)]
@@ -419,7 +446,7 @@ def record_l3_acceptance(
 
         dba_reviewed = track == "db_replay"
         ev_log_path = fde_events.event_log_path(root, eid)
-        prev_ev_bytes = ev_log_path.read_bytes() if ev_log_path.is_file() else None
+        prev_ev_bytes = ev_log_path.read_bytes() if (ha_repo is None and ev_log_path.is_file()) else None
         ev_payload: dict[str, Any] = {
             "scope": "deliverable",
             "target": f"l3-acceptance:{eid}",
@@ -465,17 +492,28 @@ def record_l3_acceptance(
             "history": history,
         }
         try:
-            atomic_write_json(path, record, ensure_ascii=False, indent=2)
+            state_io.write_json_doc(
+                root,
+                namespace="l3_acceptance",
+                doc_key=eid,
+                engagement_id=eid,
+                file_path=path,
+                payload=record,
+                ensure_ascii=False,
+                indent=2,
+                file_writer=atomic_write_json,
+            )
         except Exception:
-            try:
-                if prev_ev_bytes is None:
-                    ev_log_path.unlink(missing_ok=True)
-                else:
-                    tmp_restore = ev_log_path.parent / f".restore-{ev_log_path.name}.tmp"
-                    tmp_restore.write_bytes(prev_ev_bytes)
-                    tmp_restore.replace(ev_log_path)
-            except OSError:
-                pass
+            if ha_repo is None:
+                try:
+                    if prev_ev_bytes is None:
+                        ev_log_path.unlink(missing_ok=True)
+                    else:
+                        tmp_restore = ev_log_path.parent / f".restore-{ev_log_path.name}.tmp"
+                        tmp_restore.write_bytes(prev_ev_bytes)
+                        tmp_restore.replace(ev_log_path)
+                except OSError:
+                    pass
             raise
     return record
 
@@ -489,13 +527,18 @@ def verify_l3_acceptance_file(
     """严守 L3 诚实口径与反篡改校验，返回 (l3_ok, dba_reviewed, note, summary)。"""
     root = Path(data_dir)
     path = _l3_acceptance_marker_path(root, engagement_id)
-    if not path.is_file():
-        return False, False, "待外部脱敏真实回放与独立复核（l3_acceptance=false）", None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = state_io.read_json_doc(
+            root,
+            namespace="l3_acceptance",
+            doc_key=engagement_id,
+            file_path=path,
+        )
+    except (OSError, ValueError, state_io.StateIoError):
         return False, False, "l3-acceptance.json 损坏（fail-closed）", None
-    if not isinstance(raw, dict) or raw.get("engagement_id") != engagement_id:
+    if raw is None:
+        return False, False, "待外部脱敏真实回放与独立复核（l3_acceptance=false）", None
+    if raw.get("engagement_id") != engagement_id:
         return False, False, "l3-acceptance.json 结构非法（fail-closed）", None
 
     # 兼容既有 v1 简洁格式（须显式 l3_acceptance=True & dba_reviewed=True & 非空 dba_reviewer）

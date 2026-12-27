@@ -23,7 +23,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from . import context_ledger, local_readonly_tools, store, writer as fde_writer
+from . import context_ledger, edge_bridge, local_readonly_tools, store, writer as fde_writer
 
 MAX_SCAN_FILES = 600
 MAX_DOC_BYTES = 256 * 1024
@@ -280,6 +280,13 @@ def intake_repo(
     seen_ac_stmts: set[str] = set()
     seen_questions: set[str] = set()
     seen_interfaces: set[str] = set()
+    injection_stats: dict[str, Any] = {
+        "scanned_docs": 0,
+        "blocked_sanitized_docs": 0,
+        "warn_docs": 0,
+        "sanitized_elements": 0,
+        "flagged_refs": [],
+    }
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         # 原地裁剪敏感/依赖目录，并对每个子目录无条件 resolve() 防 Windows junction 逃逸（DSH P0-1）
@@ -342,7 +349,19 @@ def intake_repo(
                     text = raw.decode("utf-8", errors="replace")
                 except OSError:
                     continue
-                excerpt, acs, qs = _extract_doc_signals(rel_posix, text)
+                inj_res = edge_bridge.scan_and_neutralize_text(text, source="repo_intake")
+                inj_info = inj_res["injection_guard"]
+                injection_stats["scanned_docs"] += 1
+                injection_stats["sanitized_elements"] += int(inj_info.get("sanitized_elements") or 0)
+                if inj_info.get("verdict") == "blocked_sanitized":
+                    injection_stats["blocked_sanitized_docs"] += 1
+                    if len(injection_stats["flagged_refs"]) < 20:
+                        injection_stats["flagged_refs"].append({"ref": rel_posix, "verdict": "blocked_sanitized"})
+                elif inj_info.get("verdict") == "warn":
+                    injection_stats["warn_docs"] += 1
+                    if len(injection_stats["flagged_refs"]) < 20:
+                        injection_stats["flagged_refs"].append({"ref": rel_posix, "verdict": "warn"})
+                excerpt, acs, qs = _extract_doc_signals(rel_posix, str(inj_res["text"]))
                 kind = "spec" if ("openspec" in rel_posix.lower() or "spec" in name_low) else "repo_doc"
                 if len(raw_sources_draft) < 40:
                     raw_sources_draft.append(
@@ -524,6 +543,7 @@ def intake_repo(
         "external_receipt_candidates": external_receipt_candidates,
         "system_interface_candidates": system_interface_candidates,
         "open_questions_draft": open_questions_draft,
+        "injection_guard": injection_stats,
         "applied": bool(apply),
         "applied_summary": applied_summary,
     }

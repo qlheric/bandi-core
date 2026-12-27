@@ -1,14 +1,15 @@
 [package]
 name = "bandi-edge"
-version = "2.2.1"
+version = "2.3.0"
 edition = "2021"
-description = "Zero-dependency standalone offline verifier, high-speed PII/CSV/SHA-256 CLI & fuel-metered WebAssembly micro-tool sandbox for Bandi FDE"
+description = "Zero-dependency standalone offline verifier, high-speed PII/CSV/Injection/SHA-256 CLI & fuel-metered WebAssembly micro-tool sandbox for Bandi FDE"
 license = "Apache-2.0"
 
 [dependencies]
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+panic = "abort"

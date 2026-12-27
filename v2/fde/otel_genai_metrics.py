@@ -42,6 +42,9 @@ _ALLOWED_MCP_TOOLS: frozenset[str] = frozenset(
     }
 )
 _ALLOWED_SIEM_STATUSES: frozenset[str] = frozenset({"enqueued", "delivered", "failed", "dropped"})
+_ALLOWED_INJECTION_SOURCES: frozenset[str] = frozenset({"docling", "repo_intake", "ac_worker", "api"})
+_ALLOWED_INJECTION_VERDICTS: frozenset[str] = frozenset({"clean", "warn", "blocked_sanitized"})
+_ALLOWED_INJECTION_ENGINES: frozenset[str] = frozenset({"rust_bandi_edge", "python_fallback"})
 _MAX_GENAI_SYSTEM_LABELS = 32
 
 
@@ -99,6 +102,7 @@ class OTelGenAIMetricsRegistry:
         self._pg_pool_timeouts: int = 0
         self._siem_events: dict[str, int] = {}
         self._siem_queue_depth: int = 0
+        self._injection_scans: dict[tuple[str, str, str], int] = {}
 
     def reset(self) -> None:
         with self._lock:
@@ -120,6 +124,7 @@ class OTelGenAIMetricsRegistry:
             self._pg_pool_timeouts = 0
             self._siem_events.clear()
             self._siem_queue_depth = 0
+            self._injection_scans.clear()
 
     def record_genai_operation(
         self,
@@ -225,7 +230,43 @@ class OTelGenAIMetricsRegistry:
             self._siem_events[st_lbl] = self._siem_events.get(st_lbl, 0) + 1
             self._siem_queue_depth = max(0, int(queue_depth))
 
+    def record_injection_scan(
+        self,
+        *,
+        source: str,
+        verdict: str,
+        engine: str,
+    ) -> None:
+        src_lbl = _norm_enum(source, _ALLOWED_INJECTION_SOURCES, "api")
+        ver_lbl = _norm_enum(verdict, _ALLOWED_INJECTION_VERDICTS, "clean")
+        eng_lbl = _norm_enum(engine, _ALLOWED_INJECTION_ENGINES, "python_fallback")
+        with self._lock:
+            key = (src_lbl, ver_lbl, eng_lbl)
+            self._injection_scans[key] = self._injection_scans.get(key, 0) + 1
+
+    def injection_guard_summary(self) -> dict[str, Any]:
+        with self._lock:
+            total = sum(self._injection_scans.values())
+            blocked = sum(v for (_s, verd, _e), v in self._injection_scans.items() if verd == "blocked_sanitized")
+            warned = sum(v for (_s, verd, _e), v in self._injection_scans.items() if verd == "warn")
+            clean = sum(v for (_s, verd, _e), v in self._injection_scans.items() if verd == "clean")
+            by_source: dict[str, int] = {}
+            by_engine: dict[str, int] = {}
+            for (src, _verd, eng), cnt in self._injection_scans.items():
+                by_source[src] = by_source.get(src, 0) + cnt
+                by_engine[eng] = by_engine.get(eng, 0) + cnt
+            return {
+                "scans_total": total,
+                "clean_total": clean,
+                "warn_total": warned,
+                "blocked_sanitized_total": blocked,
+                "by_source": dict(sorted(by_source.items())),
+                "by_engine": dict(sorted(by_engine.items())),
+                "policy": "two_tier_structural_zero_false_positive",
+            }
+
     def snapshot_summary(self) -> dict[str, Any]:
+        inj = self.injection_guard_summary()
         with self._lock:
             return {
                 "semconv_version": SEMCONV_VERSION,
@@ -239,6 +280,9 @@ class OTelGenAIMetricsRegistry:
                 "pg_pool_timeouts_total": self._pg_pool_timeouts,
                 "siem_webhook_events_total": sum(self._siem_events.values()),
                 "siem_webhook_queue_depth": self._siem_queue_depth,
+                "injection_scans_total": inj["scans_total"],
+                "injection_blocked_sanitized_total": inj["blocked_sanitized_total"],
+                "injection_warn_total": inj["warn_total"],
             }
 
     def render_prometheus(self) -> str:
@@ -358,7 +402,14 @@ class OTelGenAIMetricsRegistry:
                 "# HELP bandi_siem_webhook_queue_depth Current pending async SIEM webhook queue depth.",
                 "# TYPE bandi_siem_webhook_queue_depth gauge",
                 f"bandi_siem_webhook_queue_depth {self._siem_queue_depth}",
+                "# HELP bandi_injection_scans_total Total execution-layer indirect prompt injection scans by source, verdict, and engine.",
+                "# TYPE bandi_injection_scans_total counter",
             ])
+            for (src_lbl, ver_lbl, eng_lbl), cnt in sorted(self._injection_scans.items()):
+                lines.append(
+                    f'bandi_injection_scans_total{{source="{_esc(src_lbl)}",'
+                    f'verdict="{_esc(ver_lbl)}",engine="{_esc(eng_lbl)}"}} {cnt}'
+                )
         return "\n".join(lines) + "\n"
 
 

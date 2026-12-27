@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from . import state_io
 from .fs_lock import atomic_write_json, process_file_lock
 
 FDE_ROLES: tuple[str, ...] = (
@@ -276,15 +277,20 @@ def _normalize_card(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 def _read_cards_unlocked(data_dir: Path) -> tuple[str, list[dict[str, Any]]]:
     path = agent_cards_path(Path(data_dir))
-    if not path.is_file():
-        return "default", default_agent_cards()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = state_io.read_json_doc(
+            Path(data_dir),
+            namespace="agent_cards",
+            doc_key="registry",
+            file_path=path,
+        )
+        if raw is None:
+            return "default", default_agent_cards()
         rows = raw.get("agents") if isinstance(raw, dict) else None
         if not isinstance(rows, list):
             raise ValueError("agents must be list")
         return "custom", [_normalize_card(r) for r in rows]
-    except (OSError, ValueError, AgentRoutingError):
+    except (OSError, ValueError, AgentRoutingError, state_io.StateIoError):
         return "corrupt", []
 
 
@@ -337,7 +343,16 @@ def register_agent_card(
         if any(c["agent_id"] == card["agent_id"] for c in cards):
             raise AgentRoutingError("already_exists", f"员工卡已存在：{card['agent_id']}")
         cards.append(card)
-        atomic_write_json(path, {"version": 1, "agents": cards}, ensure_ascii=False, indent=2)
+        state_io.write_json_doc(
+            Path(data_dir),
+            namespace="agent_cards",
+            doc_key="registry",
+            engagement_id=state_io.GLOBAL_SCOPE_EID,
+            file_path=path,
+            payload={"version": 1, "agents": cards},
+            ensure_ascii=False,
+            indent=2,
+        )
     return card
 
 
@@ -453,7 +468,16 @@ def transition_agent_status(
             "reason": clean_reason,
             "at": target_card["updated_at"],
         }
-        atomic_write_json(path, {"version": 1, "agents": cards}, ensure_ascii=False, indent=2)
+        state_io.write_json_doc(
+            Path(data_dir),
+            namespace="agent_cards",
+            doc_key="registry",
+            engagement_id=state_io.GLOBAL_SCOPE_EID,
+            file_path=path,
+            payload={"version": 1, "agents": cards},
+            ensure_ascii=False,
+            indent=2,
+        )
     return target_card
 
 

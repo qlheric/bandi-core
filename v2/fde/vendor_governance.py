@@ -25,6 +25,7 @@ import unicodedata
 
 from . import events as fde_events
 from . import external_receipts
+from . import state_io
 from . import store
 from .fs_lock import atomic_write_json, process_file_lock
 
@@ -108,7 +109,25 @@ def load_operating_profile(data_dir: Path, engagement_id: str) -> dict[str, Any]
     """只读加载双视角配置（无文件时零副作用返回默认 delivery/standard/vendor_gate_required=False）。"""
     eid = store.validate_safe_id(engagement_id, "engagement_id")
     path = _profile_path(data_dir, eid)
-    if not path.is_file():
+    try:
+        doc = state_io.read_json_doc(
+            Path(data_dir),
+            namespace="vendor_operating_profile",
+            doc_key=eid,
+            file_path=path,
+        )
+    except (OSError, ValueError, state_io.StateIoError) as exc:
+        return {
+            "schema_version": "1.0",
+            "status": "corrupt",
+            "configured": True,
+            "engagement_id": eid,
+            "operating_mode": "delivery",
+            "compliance_profile": "standard",
+            "vendor_gate_required": True,  # 损坏时 fail-closed 阻断
+            "error": f"operating-profile.json 已损坏：{exc}",
+        }
+    if doc is None:
         return {
             "schema_version": "1.0",
             "status": "default",
@@ -120,19 +139,6 @@ def load_operating_profile(data_dir: Path, engagement_id: str) -> dict[str, Any]
             "updated_at": "",
             "updated_by": "",
             "note": "",
-        }
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return {
-            "schema_version": "1.0",
-            "status": "corrupt",
-            "configured": True,
-            "engagement_id": eid,
-            "operating_mode": "delivery",
-            "compliance_profile": "standard",
-            "vendor_gate_required": True,  # 损坏时 fail-closed 阻断
-            "error": f"operating-profile.json 已损坏：{exc}",
         }
     if not isinstance(doc, Mapping):
         return {
@@ -204,7 +210,14 @@ def save_operating_profile(
         "note": clean_note,
     }
     with process_file_lock(_lock_path(data_dir, eid)):
-        atomic_write_json(_profile_path(data_dir, eid), payload)
+        state_io.write_json_doc(
+            Path(data_dir),
+            namespace="vendor_operating_profile",
+            doc_key=eid,
+            engagement_id=eid,
+            file_path=_profile_path(data_dir, eid),
+            payload=payload,
+        )
     return {**payload, "status": "valid", "configured": True}
 
 
@@ -212,13 +225,19 @@ def save_operating_profile(
 # 2. 候选/供应商提交、回执不可改绑与 SoD 独立裁决
 # ---------------------------------------------------------------------------
 def _load_submissions_raw(data_dir: Path, engagement_id: str) -> list[dict[str, Any]]:
-    path = _submissions_path(data_dir, engagement_id)
-    if not path.is_file():
-        return []
+    eid = store.validate_safe_id(engagement_id, "engagement_id")
+    path = _submissions_path(data_dir, eid)
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        doc = state_io.read_json_doc(
+            Path(data_dir),
+            namespace="vendor_submissions",
+            doc_key=eid,
+            file_path=path,
+        )
+    except (OSError, ValueError, state_io.StateIoError) as exc:
         raise VendorGovernanceError("corrupt", f"submissions.json 已损坏：{exc}") from exc
+    if doc is None:
+        return []
     rows = doc.get("submissions") if isinstance(doc, Mapping) else None
     if not isinstance(rows, list):
         raise VendorGovernanceError("corrupt", "submissions.json 结构非法")
@@ -287,9 +306,13 @@ def create_vendor_submission(
         if any(item.get("submission_id") == sid for item in items):
             raise VendorGovernanceError("conflict", f"submission_id 已存在：{sid}（不可覆写，请使用新提交号）")
         items.append(record)
-        atomic_write_json(
-            _submissions_path(data_dir, eid),
-            {"schema_version": "1.0", "submissions": items},
+        state_io.write_json_doc(
+            Path(data_dir),
+            namespace="vendor_submissions",
+            doc_key=eid,
+            engagement_id=eid,
+            file_path=_submissions_path(data_dir, eid),
+            payload={"schema_version": "1.0", "submissions": items},
         )
     return record
 
@@ -329,7 +352,13 @@ def bind_submission_receipt(
             if exc.code == "not_found":
                 try:
                     raw_probe = external_receipts._raw_receipt_path(data_dir, eid, sha)
-                    if raw_probe.is_file():
+                    has_raw = state_io.blob_exists(
+                        Path(data_dir),
+                        blob_namespace="external_receipts_raw",
+                        blob_key=f"{eid}/{sha}.json",
+                        file_path=raw_probe,
+                    )
+                    if has_raw:
                         raise VendorGovernanceError(
                             "candidate_mismatch",
                             f"回执 {sha[:12]} 未导入与提交声明匹配的候选 {sub.get('candidate_id')!r}",
@@ -370,9 +399,13 @@ def bind_submission_receipt(
         sub["receipt_bound_at"] = _now_iso()
         sub["receipt_bound_by"] = clean_actor
         items[target_idx] = sub
-        atomic_write_json(
-            _submissions_path(data_dir, eid),
-            {"schema_version": "1.0", "submissions": items},
+        state_io.write_json_doc(
+            Path(data_dir),
+            namespace="vendor_submissions",
+            doc_key=eid,
+            engagement_id=eid,
+            file_path=_submissions_path(data_dir, eid),
+            payload={"schema_version": "1.0", "submissions": items},
         )
     return sub
 
@@ -494,8 +527,9 @@ def adjudicate_submission(
         }
 
         # 先备份 events.jsonl 快照再追加事件；若后续写 submissions.json 失败则原子回滚事件账，杜绝状态分裂
+        ha_active = state_io.is_ha_mode(Path(data_dir))
         ev_log_path = fde_events.event_log_path(Path(data_dir), eid)
-        prev_ev_bytes = ev_log_path.read_bytes() if ev_log_path.is_file() else None
+        prev_ev_bytes = ev_log_path.read_bytes() if (not ha_active and ev_log_path.is_file()) else None
         event_decision = "approved" if clean_dec == "admitted" else "rejected"
         ev_payload: dict[str, Any] = {
             "scope": "deliverable",
@@ -522,20 +556,26 @@ def adjudicate_submission(
         sub["adjudications"] = [*list(sub.get("adjudications") or []), entry]
         items[target_idx] = sub
         try:
-            atomic_write_json(
-                _submissions_path(data_dir, eid),
-                {"schema_version": "1.0", "submissions": items},
+            state_io.write_json_doc(
+                Path(data_dir),
+                namespace="vendor_submissions",
+                doc_key=eid,
+                engagement_id=eid,
+                file_path=_submissions_path(data_dir, eid),
+                payload={"schema_version": "1.0", "submissions": items},
+                file_writer=atomic_write_json,
             )
         except Exception:
-            try:
-                if prev_ev_bytes is None:
-                    ev_log_path.unlink(missing_ok=True)
-                else:
-                    tmp_restore = ev_log_path.parent / f".restore-{ev_log_path.name}.tmp"
-                    tmp_restore.write_bytes(prev_ev_bytes)
-                    tmp_restore.replace(ev_log_path)
-            except OSError:
-                pass
+            if not ha_active:
+                try:
+                    if prev_ev_bytes is None:
+                        ev_log_path.unlink(missing_ok=True)
+                    else:
+                        tmp_restore = ev_log_path.parent / f".restore-{ev_log_path.name}.tmp"
+                        tmp_restore.write_bytes(prev_ev_bytes)
+                        tmp_restore.replace(ev_log_path)
+                except OSError:
+                    pass
             raise
     return sub
 

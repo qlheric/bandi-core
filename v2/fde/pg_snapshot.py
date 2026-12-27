@@ -32,7 +32,9 @@ from v2.portal import snapshots as portal_snapshots
 from v2.portal import store as portal_store
 
 from . import airgap_ops
+from . import blob_store as fde_blob_store
 from . import events as fde_events
+from . import state_io
 from . import store as fde_store
 from .fs_lock import process_file_lock
 from .models import ARD, Evidence, GoLivePacket
@@ -831,22 +833,105 @@ def _collect_file_first_migration_plan(source_root: Path) -> dict[str, Any]:
                     tid = str(t_doc.get("review_id") or tf.stem)
                     _add_kv("trail_review", f"{eid}:{tid}", eid, t_doc)
 
-            # 收集需随冷目录/对象存储同步保留的项目级冷产物
-            for cold_name in (
-                "context-ledger.json",
-                "operating-profile.json",
-                "solution-manifest.json",
-                "l3-acceptance.json",
-            ):
-                cf = eng_dir / cold_name
-                if cf.is_file():
-                    cold_files.append(cf.relative_to(root).as_posix())
-            for cold_sub in ("external-receipts", "vendor-governance", "plugins", "eval-runs"):
-                sub_p = eng_dir / cold_sub
-                if sub_p.is_dir():
-                    for f in sorted(sub_p.rglob("*")):
-                        if f.is_file():
-                            cold_files.append(f.relative_to(root).as_posix())
+            # v3.6.0 统一注册表驱动：迁移全部 18 个原本地盘持久化状态域（零漏域、零硬编码文件名漂移）
+            def _add_raw_file(ns: str, dkey: str, raw_file: Path, label: str) -> None:
+                try:
+                    raw_bytes = raw_file.read_bytes()
+                    raw_text = raw_bytes.decode("utf-8")
+                    # 校验合法 JSON 结构
+                    parsed = json.loads(raw_text)
+                    if not isinstance(parsed, dict):
+                        raise ValueError("JSON 顶层非对象")
+                except (OSError, UnicodeDecodeError, ValueError) as exc:
+                    raise HaStorageError("corrupt", f"源文件损坏（{label}）：{exc}") from exc
+                _add_kv(
+                    ns,
+                    dkey,
+                    eid,
+                    {
+                        "_raw_utf8": raw_text,
+                        "_raw_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                    },
+                )
+
+            def _add_jsonl_stream(ns: str, jfile: Path, label: str, *, scope_eid: str = "") -> None:
+                if not jfile.is_file():
+                    return
+                s_eid = scope_eid or eid
+                s_rid = f"{state_io.STREAM_PREFIX}{ns}:default"
+                seq_num = 0
+                for ln_no, raw_ln in enumerate(jfile.read_text(encoding="utf-8").splitlines(), start=1):
+                    txt = raw_ln.strip()
+                    if not txt:
+                        continue
+                    try:
+                        obj = json.loads(txt)
+                    except ValueError as exc:
+                        raise HaStorageError("corrupt", f"{label}:{ln_no} JSON 损坏") from exc
+                    if not isinstance(obj, dict):
+                        raise HaStorageError("corrupt", f"{label}:{ln_no} 非对象")
+                    seq_num += 1
+                    run_event_rows.append(
+                        {
+                            "engagement_id": s_eid,
+                            "run_id": s_rid,
+                            "seq": seq_num,
+                            "payload_json": _canonical_json({"_item": obj}),
+                            "created_at": str(obj.get("recorded_at") or obj.get("created_at") or obj.get("ts") or now_ts),
+                        }
+                    )
+
+            for spec in state_io.REGISTRY_MIGRATED_SPECS:
+                if spec.scope != "engagement":
+                    continue
+                if spec.kind == "json_doc":
+                    fp = eng_dir / spec.rel_path
+                    if fp.is_file():
+                        _add_kv(spec.namespace, eid, eid, _safe_load_json_dict(fp, label=f"{eid}/{spec.rel_path}"))
+                elif spec.kind == "jsonl_stream":
+                    _add_jsonl_stream(spec.namespace, eng_dir / spec.rel_path, f"{eid}/{spec.rel_path}")
+                elif spec.kind == "raw_json_collection":
+                    parent_rel, pattern = spec.rel_path.rsplit("/", 1)
+                    col_dir = eng_dir / parent_rel
+                    if col_dir.is_dir():
+                        for cf in sorted(col_dir.glob(pattern)):
+                            if not cf.is_file():
+                                continue
+                            if spec.domain_id == "discovery_brief":
+                                stem_ver = cf.stem.removeprefix("brief-")
+                                dkey = f"{eid}:v{stem_ver}"
+                            else:
+                                dkey = f"{eid}:{cf.stem}"
+                            _add_raw_file(spec.namespace, dkey, cf, f"{eid}/{parent_rel}/{cf.name}")
+                elif spec.kind == "keyed_json":
+                    parent_rel, pattern = spec.rel_path.rsplit("/", 1)
+                    col_dir = eng_dir / parent_rel
+                    if col_dir.is_dir():
+                        for cf in sorted(col_dir.glob(pattern)):
+                            if not cf.is_file() or cf.name.endswith(".job.json"):
+                                continue
+                            _add_kv(
+                                spec.namespace,
+                                f"{eid}:{cf.stem}",
+                                eid,
+                                _safe_load_json_dict(cf, label=f"{eid}/{parent_rel}/{cf.name}"),
+                            )
+                elif spec.kind == "blob_backed":
+                    parent_rel, pattern = spec.rel_path.rsplit("/", 1)
+                    b_dir = eng_dir / parent_rel
+                    if b_dir.is_dir():
+                        for bf in sorted(b_dir.glob(pattern)):
+                            if bf.is_file():
+                                rel_b = bf.relative_to(root).as_posix()
+                                cold_files.append(rel_b)
+                                upload_blob_files.append(rel_b)
+            # AC run 根目录下的 Markdown/文本候选产物同样归入 Blob 迁移清单
+            if ac_dir.is_dir():
+                for af in sorted(ac_dir.glob("acrun_*.*")):
+                    if af.is_file() and not af.name.endswith((".json", ".jsonl")):
+                        rel_a = af.relative_to(root).as_posix()
+                        cold_files.append(rel_a)
+                        upload_blob_files.append(rel_a)
 
     # 迁移历史 MCP 只读调用流水（fde/.mcp-invocations.jsonl → bandi_run_events("__mcp__", "invocations")）
     mcp_inv_log = fde_dir / ".mcp-invocations.jsonl"
@@ -873,22 +958,100 @@ def _collect_file_first_migration_plan(source_root: Path) -> dict[str, Any]:
                 }
             )
 
-    # 收集全局冷资产、上传字节文件与未刷盘 Portal outbox
-    for global_cold in ("agent-cards.json", "trusted-plugins.json", "deletion-ledger.jsonl"):
-        gf = fde_dir / global_cold
-        if gf.is_file():
-            cold_files.append(gf.relative_to(root).as_posix())
+    # v3.6.0 全局注册表域迁移（trusted-plugins / agent-cards / deletion-ledger / template-catalog）
+    for spec in state_io.REGISTRY_MIGRATED_SPECS:
+        if spec.scope != "global":
+            continue
+        if spec.kind == "json_doc":
+            gf = fde_dir / spec.rel_path
+            if gf.is_file():
+                _add_kv(
+                    spec.namespace,
+                    "registry",
+                    state_io.GLOBAL_SCOPE_EID,
+                    _safe_load_json_dict(gf, label=f"fde/{spec.rel_path}"),
+                )
+        elif spec.kind == "jsonl_stream":
+            gf = fde_dir / spec.rel_path
+            if gf.is_file():
+                g_seq = 0
+                s_rid = f"{state_io.STREAM_PREFIX}{spec.namespace}:default"
+                for ln_no, raw_ln in enumerate(gf.read_text(encoding="utf-8").splitlines(), start=1):
+                    txt = raw_ln.strip()
+                    if not txt:
+                        continue
+                    try:
+                        obj = json.loads(txt)
+                    except ValueError as exc:
+                        raise HaStorageError("corrupt", f"fde/{spec.rel_path}:{ln_no} JSON 损坏") from exc
+                    if not isinstance(obj, dict):
+                        raise HaStorageError("corrupt", f"fde/{spec.rel_path}:{ln_no} 非对象")
+                    g_seq += 1
+                    run_event_rows.append(
+                        {
+                            "engagement_id": state_io.GLOBAL_SCOPE_EID,
+                            "run_id": s_rid,
+                            "seq": g_seq,
+                            "payload_json": _canonical_json({"_item": obj}),
+                            "created_at": str(obj.get("deleted_at") or obj.get("ts") or now_ts),
+                        }
+                    )
+        elif spec.kind == "raw_json_collection":
+            if spec.domain_id == "template_catalog_entry":
+                t_root = fde_dir / "template-catalog" / "templates"
+                if t_root.is_dir():
+                    for tid_dir in sorted(p for p in t_root.iterdir() if p.is_dir()):
+                        for tf in sorted(tid_dir.glob("*.json")):
+                            if not tf.is_file():
+                                continue
+                            raw_b = tf.read_bytes()
+                            raw_t = raw_b.decode("utf-8")
+                            parsed_t = json.loads(raw_t)
+                            if not isinstance(parsed_t, dict):
+                                raise HaStorageError("corrupt", f"模板文件非对象：{tf.name}")
+                            _add_kv(
+                                spec.namespace,
+                                f"{tid_dir.name}:{tf.stem}",
+                                state_io.GLOBAL_SCOPE_EID,
+                                {
+                                    "_raw_utf8": raw_t,
+                                    "_raw_sha256": hashlib.sha256(raw_b).hexdigest(),
+                                },
+                            )
+            elif spec.domain_id == "template_promotion_review":
+                r_root = fde_dir / "template-catalog" / "reviews"
+                if r_root.is_dir():
+                    for rf in sorted(r_root.glob("*.json")):
+                        if not rf.is_file():
+                            continue
+                        raw_b = rf.read_bytes()
+                        raw_t = raw_b.decode("utf-8")
+                        parsed_r = json.loads(raw_t)
+                        if not isinstance(parsed_r, dict):
+                            raise HaStorageError("corrupt", f"模板复核文件非对象：{rf.name}")
+                        _add_kv(
+                            spec.namespace,
+                            rf.stem,
+                            state_io.GLOBAL_SCOPE_EID,
+                            {
+                                "_raw_utf8": raw_t,
+                                "_raw_sha256": hashlib.sha256(raw_b).hexdigest(),
+                            },
+                        )
+
+    # 收集仍需同步至对象存储/冷目录的二进制大文件与未刷盘 Portal outbox
     for global_dir in (
-        fde_dir / "template-catalog",
         fde_dir / "portal" / "audit-outbox",
         fde_dir / "blobs" / "portal_uploads",
+        fde_dir / "blobs" / "external_receipts_raw",
+        fde_dir / "blobs" / "ac_run_artifacts",
     ):
         if global_dir.is_dir():
             for f in sorted(global_dir.rglob("*")):
                 if f.is_file():
                     rel_f = f.relative_to(root).as_posix()
                     cold_files.append(rel_f)
-                    if rel_f.startswith("fde/blobs/portal_uploads/"):
+                    if rel_f.startswith("fde/blobs/"):
                         upload_blob_files.append(rel_f)
     portal_uploads_dir = fde_dir / "portal" / "uploads"
     if portal_uploads_dir.is_dir():
@@ -918,7 +1081,7 @@ def _collect_file_first_migration_plan(source_root: Path) -> dict[str, Any]:
 
 
 def _stage_cold_files_to_dir(source_root: Path, rel_paths: list[str], target_dir: Path) -> int:
-    """将源目录中的冷产物与上传字节同步至空目标目录，并自动镜像上传字节到 HA 本地 blob 目录。"""
+    """将源目录中的重型大对象与上传字节同步至空目标目录，并自动镜像至 HA BlobStore 命名空间路径。"""
     target_resolved = target_dir.resolve()
     target_resolved.mkdir(parents=True, exist_ok=True)
     copied = 0
@@ -932,14 +1095,57 @@ def _stage_cold_files_to_dir(source_root: Path, rel_paths: list[str], target_dir
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         copied += 1
-        # 将 File-First 上传字节同步镜像至 HA 本地 BlobStore 路径（fde/blobs/portal_uploads/<uid>.bin）
+        # 将 File-First 上传字节与重型原始回执/AC 产物镜像至 HA 本地 BlobStore 规范路径
+        blob_rel = ""
         if rel.startswith("fde/portal/uploads/") and rel.endswith(".bin"):
             blob_rel = f"fde/blobs/portal_uploads/{src.name}"
+        elif rel.startswith("fde/engagements/"):
+            parts = rel.split("/")
+            if len(parts) == 6 and parts[3] == "external-receipts" and parts[4] == "raw":
+                blob_rel = f"fde/blobs/external_receipts_raw/{parts[2]}/{parts[5]}"
+            elif len(parts) >= 5 and parts[3] == "ac-runs":
+                tail = "/".join(parts[4:])
+                if not tail.endswith((".json", ".jsonl")):
+                    blob_rel = f"fde/blobs/ac_run_artifacts/{parts[2]}/{tail}"
+        if blob_rel:
             blob_dst = (target_resolved / blob_rel).resolve()
             if blob_dst.is_relative_to(target_resolved) and not blob_dst.exists():
                 blob_dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, blob_dst)
     return copied
+
+
+def _stage_blobs_to_active_s3(source_root: Path, rel_paths: list[str], *, env: Mapping[str, str] | None = None) -> int:
+    """当环境已启用 BANDI_BLOB_BACKEND=s3 时，将重型大文件直接搬迁至 S3/MinIO 对象存储。"""
+    blob_info = fde_blob_store.blob_store_status(source_root, env=env)
+    if blob_info.get("backend") != "s3" or not blob_info.get("ready"):
+        return 0
+    store_obj = fde_blob_store.resolve_blob_store(source_root, env=env)
+    uploaded = 0
+    for rel in rel_paths:
+        src = (source_root / rel).resolve()
+        if not src.is_file() or not src.is_relative_to(source_root):
+            continue
+        ns = ""
+        bkey = ""
+        if rel.startswith("fde/portal/uploads/") and rel.endswith(".bin"):
+            ns, bkey = "portal_uploads", src.name
+        elif rel.startswith("fde/blobs/"):
+            rest = rel[len("fde/blobs/") :]
+            if "/" in rest:
+                ns, bkey = rest.split("/", 1)
+        elif rel.startswith("fde/engagements/"):
+            parts = rel.split("/")
+            if len(parts) == 6 and parts[3] == "external-receipts" and parts[4] == "raw":
+                ns, bkey = "external_receipts_raw", f"{parts[2]}/{parts[5]}"
+            elif len(parts) >= 5 and parts[3] == "ac-runs":
+                tail = "/".join(parts[4:])
+                if not tail.endswith((".json", ".jsonl")):
+                    ns, bkey = "ac_run_artifacts", f"{parts[2]}/{tail}"
+        if ns and bkey:
+            store_obj.put_file(ns, bkey, src)
+            uploaded += 1
+    return uploaded
 
 
 def migrate_file_to_ha_repository(
@@ -1002,8 +1208,9 @@ def migrate_file_to_ha_repository(
             "post_verify_passed": False,
         }
 
-    # 先拷贝冷产物/上传字节（确保磁盘满/权限错时不会污染已提交数据库）
+    # 先拷贝冷产物/上传字节（确保磁盘满/权限错时不会污染已提交数据库）；若启用 S3 则同时直推对象存储
     cold_copied = 0
+    s3_blobs_uploaded = 0
     created_target_dir = False
     if target_dir_resolved is not None and cold_files:
         created_target_dir = not target_dir_resolved.exists()
@@ -1013,6 +1220,8 @@ def migrate_file_to_ha_repository(
             if created_target_dir:
                 shutil.rmtree(target_dir_resolved, ignore_errors=True)
             raise
+    if upload_blobs:
+        s3_blobs_uploaded = _stage_blobs_to_active_s3(root, upload_blobs)
 
     # 单事务全量写入 + 提交前行数核对：任何失败完整回滚并清理已写冷目录
     conn = target_repo._open_tx()
@@ -1083,6 +1292,7 @@ def migrate_file_to_ha_repository(
         "run_events_migrated": re_written,
         "cold_files_noted": len(cold_files),
         "cold_files_copied": cold_copied,
+        "s3_blobs_uploaded": s3_blobs_uploaded,
         "cold_files_skipped_count": len(cold_files) if target_dir_resolved is None else 0,
         "cold_files_skipped_sample": cold_files[:20] if target_dir_resolved is None else [],
         "cold_files_warning": cold_warning,

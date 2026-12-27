@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import store
+from . import state_io, store
 from .fs_lock import atomic_write_json, process_file_lock
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -69,18 +69,23 @@ def get_legal_hold(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     """只读读取 Legal Hold 状态；文件损坏时按 fail-closed 视作启用保全（防止误删）。"""
     eid = _check_eid(engagement_id)
     path = legal_hold_path(Path(data_dir), eid)
-    if not path.is_file():
-        return {
-            "engagement_id": eid,
-            "enabled": False,
-            "reason": "",
-            "actor": "",
-            "updated_at": "",
-            "corrupt": False,
-        }
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or not isinstance(raw.get("enabled"), bool):
+        raw = state_io.read_json_doc(
+            Path(data_dir),
+            namespace="legal_hold",
+            doc_key=eid,
+            file_path=path,
+        )
+        if raw is None:
+            return {
+                "engagement_id": eid,
+                "enabled": False,
+                "reason": "",
+                "actor": "",
+                "updated_at": "",
+                "corrupt": False,
+            }
+        if not isinstance(raw.get("enabled"), bool):
             raise ValueError("invalid legal hold")
         return {
             "engagement_id": eid,
@@ -90,7 +95,7 @@ def get_legal_hold(data_dir: Path, engagement_id: str) -> dict[str, Any]:
             "updated_at": str(raw.get("updated_at") or ""),
             "corrupt": False,
         }
-    except (OSError, ValueError):
+    except (OSError, ValueError, state_io.StateIoError):
         # fail-closed：法务保全文件损坏时宁可阻塞删除，绝不放行
         return {
             "engagement_id": eid,
@@ -110,7 +115,7 @@ def set_legal_hold(
     reason: str,
     actor: str = "fde@local",
 ) -> dict[str, Any]:
-    """开启或解除 Engagement 的 Legal Hold（跨进程锁原子写）。"""
+    """开启或解除 Engagement 的 Legal Hold（跨进程锁原子写 / HA 双模同步）。"""
     eid = _check_eid(engagement_id)
     if not isinstance(enabled, bool):
         raise LifecycleError("invalid", "enabled 必须是布尔值")
@@ -130,8 +135,28 @@ def set_legal_hold(
             "actor": clean_actor,
             "updated_at": _now_iso(),
         }
-        atomic_write_json(path, payload, ensure_ascii=False, indent=2)
+        state_io.write_json_doc(
+            Path(data_dir),
+            namespace="legal_hold",
+            doc_key=eid,
+            engagement_id=eid,
+            file_path=path,
+            payload=payload,
+            ensure_ascii=False,
+            indent=2,
+        )
     return {**payload, "corrupt": False}
+
+
+def list_deletion_ledger(data_dir: Path) -> list[dict[str, Any]]:
+    """只读读取全局删除存证账本（双模兼容 File-First 与 HA bandi_run_events）。"""
+    _, rows = state_io.read_jsonl_records(
+        Path(data_dir),
+        namespace="deletion_ledger",
+        file_path=deletion_ledger_path(Path(data_dir)),
+        engagement_id=state_io.GLOBAL_SCOPE_EID,
+    )
+    return rows
 
 
 def purge_engagement(
@@ -142,7 +167,7 @@ def purge_engagement(
     reason: str,
     actor: str = "fde@local",
 ) -> dict[str, Any]:
-    """D-047 受控彻底删除：校验二次确认与 Legal Hold，清理目录并写脱敏删除存证。"""
+    """D-047 受控彻底删除：校验二次确认与 Legal Hold，清理目录/HA 库并写脱敏删除存证。"""
     eid = _check_eid(engagement_id)
     if str(confirm_engagement_id or "").strip() != eid:
         raise LifecycleError("confirm_mismatch", "二次确认 confirm_engagement_id 与目标不匹配，拒绝删除")
@@ -152,25 +177,36 @@ def purge_engagement(
     eng_dir = store.engagement_dir(Path(data_dir), eid)
     export_dir = Path(data_dir) / "fde" / "exports" / eid
     lock_path = store._fde_lock_path(eng_dir / "engagement.json")
+    repo = state_io.active_repo(Path(data_dir))
 
     with process_file_lock(lock_path):
-        if not eng_dir.is_dir():
-            raise LifecycleError("not_found", f"Engagement 不存在：{eid}")
+        customer_hash = ""
+        if repo is not None:
+            try:
+                eng = store.load_engagement(Path(data_dir), eid)
+                customer_hash = hashlib.sha256(eng.customer.encode("utf-8")).hexdigest()[:16]
+            except (ValueError, KeyError) as exc:
+                raise LifecycleError("not_found", f"Engagement 不存在：{eid}") from exc
+        else:
+            if not eng_dir.is_dir():
+                raise LifecycleError("not_found", f"Engagement 不存在：{eid}")
+            try:
+                eng = store.load_engagement(Path(data_dir), eid)
+                customer_hash = hashlib.sha256(eng.customer.encode("utf-8")).hexdigest()[:16]
+            except ValueError:
+                customer_hash = ""
+
         hold = get_legal_hold(Path(data_dir), eid)
         if hold["enabled"]:
             code = "legal_hold_corrupt" if hold["corrupt"] else "legal_hold_active"
             raise LifecycleError(code, f"Engagement 处于 Legal Hold 状态，禁止删除：{eid}")
 
-        customer_hash = ""
-        try:
-            eng = store.load_engagement(Path(data_dir), eid)
-            customer_hash = hashlib.sha256(eng.customer.encode("utf-8")).hexdigest()[:16]
-        except ValueError:
-            customer_hash = ""
-
         removed_dirs = 0
-        shutil.rmtree(eng_dir)
-        removed_dirs += 1
+        if repo is not None:
+            repo.delete_all_engagement_records(eid)
+        if eng_dir.is_dir():
+            shutil.rmtree(eng_dir)
+            removed_dirs += 1
         if export_dir.is_dir():
             shutil.rmtree(export_dir)
             removed_dirs += 1
@@ -183,13 +219,13 @@ def purge_engagement(
             "removed_dirs": removed_dirs,
             "purged_at": _now_iso(),
         }
-        ledger = deletion_ledger_path(Path(data_dir))
-        ledger.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
-        with open(ledger, "a", encoding="utf-8", newline="\n") as handle:
-            handle.write(line)
-            handle.flush()
-            os.fsync(handle.fileno())
+        state_io.append_jsonl_record(
+            Path(data_dir),
+            namespace="deletion_ledger",
+            file_path=deletion_ledger_path(Path(data_dir)),
+            record=record,
+            engagement_id=state_io.GLOBAL_SCOPE_EID,
+        )
     return record
 
 
@@ -199,5 +235,6 @@ __all__ = [
     "deletion_ledger_path",
     "get_legal_hold",
     "set_legal_hold",
+    "list_deletion_ledger",
     "purge_engagement",
 ]

@@ -39,6 +39,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from . import state_io as fde_state_io
 from . import store as fde_store
 from .models import DATA_LEVELS
 
@@ -641,6 +642,45 @@ def save_brief(data_dir: str | Path, brief: Any, *, now: Any = None) -> Path:
     root = fde_store.engagement_dir(Path(data_dir), engagement.engagement_id)
 
     path = _brief_path(root, version)
+    doc_key = f"{engagement.engagement_id}:v{version}"
+    payload_bytes = (canonical + "\n").encode("utf-8")
+
+    if fde_state_io.is_ha_mode(Path(data_dir)):
+        try:
+            existing_bytes = fde_state_io.read_raw_bytes_doc(
+                Path(data_dir),
+                namespace="discovery_brief",
+                doc_key=doc_key,
+                file_path=path,
+            )
+        except fde_state_io.StateIoError as exc:
+            raise DiscoveryError("brief 版本文件损坏，拒绝覆盖", _ERROR_CODE_CORRUPT) from exc
+        if existing_bytes is not None:
+            try:
+                existing = json.loads(existing_bytes.decode("utf-8"))
+                if not isinstance(existing, dict):
+                    raise ValueError("not an object")
+                existing_canonical = _canonical_json(existing)
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise DiscoveryError("brief 版本文件损坏，拒绝覆盖", _ERROR_CODE_CORRUPT) from exc
+            if existing_canonical == canonical:
+                return path
+            raise DiscoveryError(
+                f"version_conflict: 版本 {version} 已存在且内容不同（不覆盖旧版本）",
+                _ERROR_CODE_VERSION_CONFLICT,
+            )
+        try:
+            fde_state_io.write_raw_bytes_doc(
+                Path(data_dir),
+                namespace="discovery_brief",
+                doc_key=doc_key,
+                engagement_id=engagement.engagement_id,
+                file_path=path,
+                raw_bytes=payload_bytes,
+            )
+        except fde_state_io.StateIoError as exc:
+            raise DiscoveryError(f"io_error: 写入 Brief 失败（{exc}）", _ERROR_CODE_IO) from exc
+        return path
 
     # 4) 已有同版本：同内容幂等 / 不同内容 conflict（不写盘）
     if path.exists():
@@ -668,7 +708,6 @@ def save_brief(data_dir: str | Path, brief: Any, *, now: Any = None) -> Path:
     except OSError as exc:
         raise DiscoveryError("io_error: 无法创建 discovery 目录", _ERROR_CODE_IO) from exc
 
-    payload_bytes = (canonical + "\n").encode("utf-8")
     tmp_path = _unique_tmp_path(path)
     try:
         tmp_path.write_bytes(payload_bytes)  # 同目录唯一临时名
@@ -694,14 +733,31 @@ def load_brief(data_dir: str | Path, engagement_id: Any, version: Any) -> dict:
     root = _engagement_root(data_dir, engagement_id)
     ver = _require_version(version)
     path = _brief_path(root, ver)
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError as exc:
-        raise DiscoveryError(f"brief 版本 {ver} 不存在", _ERROR_CODE_NOT_FOUND) from exc
-    except UnicodeDecodeError as exc:
-        raise DiscoveryError("brief 文件损坏（编码非法）", _ERROR_CODE_CORRUPT) from exc
-    except OSError as exc:
-        raise DiscoveryError(f"brief 版本 {ver} 不存在或不可读", _ERROR_CODE_NOT_FOUND) from exc
+    if fde_state_io.is_ha_mode(Path(data_dir)):
+        try:
+            raw_bytes = fde_state_io.read_raw_bytes_doc(
+                Path(data_dir),
+                namespace="discovery_brief",
+                doc_key=f"{root.name}:v{ver}",
+                file_path=path,
+            )
+        except fde_state_io.StateIoError as exc:
+            raise DiscoveryError(f"brief 文件损坏（{exc}）", _ERROR_CODE_CORRUPT) from exc
+        if raw_bytes is None:
+            raise DiscoveryError(f"brief 版本 {ver} 不存在", _ERROR_CODE_NOT_FOUND)
+        try:
+            raw = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise DiscoveryError("brief 文件损坏（编码非法）", _ERROR_CODE_CORRUPT) from exc
+    else:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise DiscoveryError(f"brief 版本 {ver} 不存在", _ERROR_CODE_NOT_FOUND) from exc
+        except UnicodeDecodeError as exc:
+            raise DiscoveryError("brief 文件损坏（编码非法）", _ERROR_CODE_CORRUPT) from exc
+        except OSError as exc:
+            raise DiscoveryError(f"brief 版本 {ver} 不存在或不可读", _ERROR_CODE_NOT_FOUND) from exc
 
     try:
         data = json.loads(raw)
@@ -729,6 +785,23 @@ def list_brief_versions(data_dir: str | Path, engagement_id: Any) -> list[int]:
     - 仅识别常规文件 ``brief-<正整数>.json``（无前导零）；忽略无关文件/坏文件名/子目录。
     """
     root = _engagement_root(data_dir, engagement_id)
+    if fde_state_io.is_ha_mode(Path(data_dir)):
+        rows = fde_state_io.list_raw_bytes_docs(
+            Path(data_dir),
+            namespace="discovery_brief",
+            engagement_id=root.name,
+            skip_corrupt=True,
+        )
+        prefix = f"{root.name}:v"
+        ha_versions: list[int] = []
+        for dkey, _raw, _meta in rows:
+            if not dkey.startswith(prefix):
+                continue
+            parsed = _parse_brief_version(f"brief-{dkey[len(prefix):]}.json")
+            if parsed is not None:
+                ha_versions.append(parsed)
+        return sorted(ha_versions)
+
     disc_dir = root / _DISCOVERY_DIRNAME
     try:
         if not disc_dir.is_dir():

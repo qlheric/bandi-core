@@ -183,11 +183,20 @@ def _cached_edge_doctor() -> dict[str, Any]:
 
 
 def serve_system_ha_status(handler: Any) -> None:
-    """`GET /api/fde/system/ha-status` —— 返回存储后端（File-First vs PostgreSQL Active-Active）、WASM 沙箱与边缘宿主机体检态势。"""
+    """`GET /api/fde/system/ha-status` —— 返回存储后端、全域零共享盘覆盖账、防注入遥测、WASM 沙箱与宿主机体检态势。"""
+    from v2.fde import otel_genai_metrics as _otel_metrics
+
+    storage_info = fde_repo_mod.storage_backend_status(Path(handler.app.data_dir))
     handler._send_json(
         200,
         {
-            "storage": fde_repo_mod.storage_backend_status(Path(handler.app.data_dir)),
+            "storage": storage_info,
+            "ha_domain_coverage": storage_info.get("ha_domain_coverage"),
+            "injection_guard": {
+                **_otel_metrics.METRICS.injection_guard_summary(),
+                "edge_engine": fde_edge_mod.edge_status().get("engine", "python_fallback"),
+                "scan_injection_available": "scan-injection" in (fde_edge_mod.edge_status().get("capabilities") or []),
+            },
             "wasm_sandbox": fde_wasm_mod.sandbox_status(),
             "edge_doctor": _cached_edge_doctor(),
         },

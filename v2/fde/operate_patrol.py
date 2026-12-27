@@ -28,7 +28,7 @@ from v2.eval import runner as eval_runner
 from v2.portal import notifier as portal_notifier
 from v2.portal import readiness as portal_readiness
 
-from . import eval_evidence, store, value_operate
+from . import eval_evidence, state_io, store, value_operate
 from .fs_lock import atomic_write_json, atomic_write_text, process_file_lock
 
 PATROL_SCHEMA_VERSION = "0.9.0"
@@ -180,7 +180,16 @@ def save_patrol_config(
             "updated_by": clean_actor,
             "updated_at": _now_iso(),
         }
-        atomic_write_json(cfg_file, doc, ensure_ascii=False, indent=2)
+        state_io.write_json_doc(
+            Path(data_dir),
+            namespace="patrol_config",
+            doc_key=eid,
+            engagement_id=eid,
+            file_path=cfg_file,
+            payload=doc,
+            ensure_ascii=False,
+            indent=2,
+        )
     return doc
 
 
@@ -191,11 +200,16 @@ def load_patrol_config(data_dir: Path, engagement_id: str) -> tuple[str, dict[st
     except ValueError:
         return "corrupt", None
     cfg_file = patrol_config_path(data_dir, eid)
-    if not cfg_file.is_file():
-        return "none", None
     try:
-        raw = json.loads(cfg_file.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("engagement_id") != eid:
+        raw = state_io.read_json_doc(
+            Path(data_dir),
+            namespace="patrol_config",
+            doc_key=eid,
+            file_path=cfg_file,
+        )
+        if raw is None:
+            return "none", None
+        if raw.get("engagement_id") != eid:
             return "corrupt", None
         if not isinstance(raw.get("schema_version"), str) or not raw["schema_version"].strip():
             return "corrupt", None
@@ -211,7 +225,7 @@ def load_patrol_config(data_dir: Path, engagement_id: str) -> tuple[str, dict[st
         resolve_jailed_workspace(data_dir, eid, str(raw.get("workspace_subdir") or ""))
         _normalize_cases(raw.get("cases"), eid)
         return "valid", raw
-    except (OSError, ValueError, OperatePatrolError):
+    except (OSError, ValueError, OperatePatrolError, state_io.StateIoError):
         return "corrupt", None
 
 
@@ -260,22 +274,33 @@ def _validate_patrol_run_item(item: Any, engagement_id: str) -> dict[str, Any]:
 
 def _read_patrol_runs_unlocked(data_dir: Path, engagement_id: str) -> tuple[str, list[dict[str, Any]]]:
     runs_file = patrol_runs_path(data_dir, engagement_id)
-    if not runs_file.is_file():
-        return "none", []
     rows: list[dict[str, Any]] = []
     seen_pids: set[str] = set()
+    by_pid: dict[str, dict[str, Any]] = {}
     try:
-        for line in runs_file.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
+        existed, raw_items = state_io.read_jsonl_records(
+            Path(data_dir),
+            namespace="patrol_runs",
+            file_path=runs_file,
+            engagement_id=engagement_id,
+        )
+        if not existed:
+            return "none", []
+        for raw_obj in raw_items:
+            if isinstance(raw_obj, dict) and "_patch_patrol_id" in raw_obj:
+                target_pid = str(raw_obj.get("_patch_patrol_id") or "")
+                if target_pid in by_pid and isinstance(raw_obj.get("alert_sent"), bool):
+                    by_pid[target_pid]["alert_sent"] = raw_obj["alert_sent"]
                 continue
-            item = _validate_patrol_run_item(json.loads(line), engagement_id)
+            item = _validate_patrol_run_item(raw_obj, engagement_id)
             pid = str(item["patrol_id"])
             if pid in seen_pids:
                 raise ValueError("duplicate patrol_id")
             seen_pids.add(pid)
             rows.append(item)
+            by_pid[pid] = item
         return "valid", rows
-    except (OSError, ValueError):
+    except (OSError, ValueError, state_io.StateIoError):
         return "corrupt", []
 
 
@@ -402,8 +427,17 @@ def run_engagement_patrol(
 
         # v1.0.0 GA P0/P1-4：先原子持久化巡检记录，再在锁外执行 fail-open 脱敏通知（通知异常绝不丢账）
         try:
-            _write_patrol_runs_atomic(runs_file, [*existing_runs, record])
-        except OSError as exc:
+            if state_io.is_ha_mode(Path(data_dir)):
+                state_io.append_jsonl_record(
+                    Path(data_dir),
+                    namespace="patrol_runs",
+                    file_path=runs_file,
+                    record=record,
+                    engagement_id=eid,
+                )
+            else:
+                _write_patrol_runs_atomic(runs_file, [*existing_runs, record])
+        except (OSError, state_io.StateIoError) as exc:
             raise OperatePatrolError("io_error", "原子写入 patrol-runs.jsonl 失败") from exc
 
     if status == "alert" and should_notify:
@@ -423,16 +457,28 @@ def run_engagement_patrol(
         if alert_sent:
             record["alert_sent"] = True
             with process_file_lock(store._fde_lock_path(runs_file)):
-                cur_status, cur_rows = _read_patrol_runs_unlocked(data_dir, eid)
-                if cur_status == "valid":
-                    for row in cur_rows:
-                        if row.get("patrol_id") == pid:
-                            row["alert_sent"] = True
-                            break
+                if state_io.is_ha_mode(Path(data_dir)):
                     try:
-                        _write_patrol_runs_atomic(runs_file, cur_rows)
-                    except OSError:
+                        state_io.append_jsonl_record(
+                            Path(data_dir),
+                            namespace="patrol_runs",
+                            file_path=runs_file,
+                            record={"_patch_patrol_id": pid, "alert_sent": True},
+                            engagement_id=eid,
+                        )
+                    except state_io.StateIoError:
                         pass
+                else:
+                    cur_status, cur_rows = _read_patrol_runs_unlocked(data_dir, eid)
+                    if cur_status == "valid":
+                        for row in cur_rows:
+                            if row.get("patrol_id") == pid:
+                                row["alert_sent"] = True
+                                break
+                        try:
+                            _write_patrol_runs_atomic(runs_file, cur_rows)
+                        except OSError:
+                            pass
 
     return {
         "patrol_run": record,

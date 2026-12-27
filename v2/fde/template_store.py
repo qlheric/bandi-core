@@ -37,6 +37,7 @@ if os.name == "nt":  # 跨进程锁：标准库实现（Windows msvcrt / 其它�
 else:
     import fcntl
 
+from . import state_io
 from .template_catalog import (
     TemplateCatalogError,
     evaluate_template,
@@ -143,12 +144,10 @@ def _loads_strict(text: str) -> Any:
     return json.loads(text, parse_constant=_reject_constant)
 
 
-def _read_existing(path: Path, rel: str) -> dict:
-    """读取并校验既有版本文件；损坏（坏 JSON/非对象/不合契约）→ corrupt。"""
+def _read_existing_bytes(raw_bytes: bytes, rel: str) -> dict:
+    """从精确原始字节校验既有版本；损坏（坏 UTF-8/坏 JSON/非对象/不合契约）→ corrupt。"""
     try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise TemplateStoreError(f"{rel}: 文件不可读（{type(exc).__name__}）", ERR_IO) from exc
+        raw = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise TemplateStoreError(f"{rel}: 不是合法 UTF-8", ERR_CORRUPT) from exc
     try:
@@ -162,6 +161,15 @@ def _read_existing(path: Path, rel: str) -> dict:
     except TemplateCatalogError as exc:
         raise TemplateStoreError(f"{rel}: 不符合模板契约（{exc}）", ERR_CORRUPT) from exc
     return payload
+
+
+def _read_existing(path: Path, rel: str) -> dict:
+    """读取并校验既有版本文件；损坏（坏 JSON/非对象/不合契约）→ corrupt。"""
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        raise TemplateStoreError(f"{rel}: 文件不可读（{type(exc).__name__}）", ERR_IO) from exc
+    return _read_existing_bytes(raw_bytes, rel)
 
 
 def _report(payload: dict) -> dict:
@@ -290,10 +298,47 @@ def save_template(data_dir: Path, data: dict) -> dict:
     version = data["version"]
     path = _template_path(Path(data_dir), template_id, version)
     new_bytes = _canonical_bytes(data)
-    rel = f"{_token(template_id)[:12]}/{_token(version)[:12]}.json"
+    tid_tok = _token(template_id)
+    ver_tok = _token(version)
+    doc_key = f"{tid_tok}:{ver_tok}"
+    rel = f"{tid_tok[:12]}/{ver_tok[:12]}.json"
 
     with _store_lock(store_root(Path(data_dir))):
-        if path.exists():
+        if state_io.is_ha_mode(Path(data_dir)):
+            try:
+                existing_bytes = state_io.read_raw_bytes_doc(
+                    Path(data_dir),
+                    namespace="template_catalog_entry",
+                    doc_key=doc_key,
+                    file_path=path,
+                )
+            except state_io.StateIoError as exc:
+                raise TemplateStoreError(f"{rel}: 既有模板校验失败（{exc}）", ERR_CORRUPT) from exc
+            if existing_bytes is not None:
+                existing = _read_existing_bytes(existing_bytes, rel)
+                if existing.get("template_id") != template_id or existing.get("version") != version:
+                    raise TemplateStoreError(f"{rel}: 内容与路径不匹配", ERR_CORRUPT)
+                if _canonical_bytes(existing) == new_bytes:
+                    idempotent = True
+                else:
+                    raise TemplateStoreError(
+                        f"模板 {template_id}@{version} 已存在且内容不同（version_conflict，未覆盖）",
+                        ERR_VERSION_CONFLICT,
+                    )
+            else:
+                try:
+                    state_io.write_raw_bytes_doc(
+                        Path(data_dir),
+                        namespace="template_catalog_entry",
+                        doc_key=doc_key,
+                        engagement_id=state_io.GLOBAL_SCOPE_EID,
+                        file_path=path,
+                        raw_bytes=new_bytes,
+                    )
+                except state_io.StateIoError as exc:
+                    raise TemplateStoreError(f"{STORE_SCHEMA}: 写入失败（{exc}）", ERR_IO) from exc
+                idempotent = False
+        elif path.exists():
             existing = _read_existing(path, rel)
             # 既有文件内容必须与路径哈希对应（防止手放错位文件）
             if existing.get("template_id") != template_id or existing.get("version") != version:
@@ -327,10 +372,26 @@ def get_template(data_dir: Path, template_id: str, version: str) -> dict:
     tid = _require_id_str(template_id, "template_id")
     ver = _require_id_str(version, "version")
     path = _template_path(Path(data_dir), tid, ver)
-    rel = f"{_token(tid)[:12]}/{_token(ver)[:12]}.json"
-    if not path.exists():
-        raise TemplateStoreError(f"模板 {tid}@{ver} 不存在（not_found）", ERR_NOT_FOUND)
-    payload = _read_existing(path, rel)
+    tid_tok = _token(tid)
+    ver_tok = _token(ver)
+    rel = f"{tid_tok[:12]}/{ver_tok[:12]}.json"
+    if state_io.is_ha_mode(Path(data_dir)):
+        try:
+            raw_bytes = state_io.read_raw_bytes_doc(
+                Path(data_dir),
+                namespace="template_catalog_entry",
+                doc_key=f"{tid_tok}:{ver_tok}",
+                file_path=path,
+            )
+        except state_io.StateIoError as exc:
+            raise TemplateStoreError(f"{rel}: 存储校验失败（{exc}）", ERR_CORRUPT) from exc
+        if raw_bytes is None:
+            raise TemplateStoreError(f"模板 {tid}@{ver} 不存在（not_found）", ERR_NOT_FOUND)
+        payload = _read_existing_bytes(raw_bytes, rel)
+    else:
+        if not path.exists():
+            raise TemplateStoreError(f"模板 {tid}@{ver} 不存在（not_found）", ERR_NOT_FOUND)
+        payload = _read_existing(path, rel)
     if payload.get("template_id") != tid or payload.get("version") != ver:
         raise TemplateStoreError(f"{rel}: 内容与请求的 template_id/version 不匹配", ERR_CORRUPT)
     return payload
@@ -374,11 +435,41 @@ def list_templates(
     - 每条至少含 ``template_id, name, level, owner, version, measured_at, eligible,
       blocked_reasons, successful_reuses, distinct_customers, path`` 等字段。
     """
+    if state_io.is_ha_mode(Path(data_dir)):
+        try:
+            raw_rows = state_io.list_raw_bytes_docs(
+                Path(data_dir),
+                namespace="template_catalog_entry",
+                engagement_id=state_io.GLOBAL_SCOPE_EID,
+                skip_corrupt=False,
+            )
+        except state_io.StateIoError as exc:
+            raise TemplateStoreError(f"{STORE_SCHEMA}: 模板目录存储损坏（{exc}）", ERR_CORRUPT) from exc
+        items: list[dict] = []
+        for dkey, raw_bytes, _meta in raw_rows:
+            rel = dkey[:25]
+            payload = _read_existing_bytes(raw_bytes, rel)
+            expected_key = f"{_token(payload['template_id'])}:{_token(payload['version'])}"
+            if dkey != expected_key:
+                raise TemplateStoreError(f"{rel}: 内容与存储键不匹配", ERR_CORRUPT)
+            entry = _entry(payload, _template_path(Path(data_dir), payload["template_id"], payload["version"]))
+            if level and entry["level"] != level:
+                continue
+            if owner and entry["owner"] != owner:
+                continue
+            if customer and customer not in entry["distinct_customers"]:
+                continue
+            if eligible_only and not entry["eligible"]:
+                continue
+            items.append(entry)
+        items.sort(key=lambda e: (e["template_id"], e["version"]))
+        return items
+
     templates_root = _templates_root(Path(data_dir))
     if not templates_root.is_dir():
         return []
 
-    items: list[dict] = []
+    items = []
     try:
         id_dirs = sorted(p for p in templates_root.iterdir() if p.is_dir())
     except OSError as exc:

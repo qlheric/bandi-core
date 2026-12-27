@@ -33,7 +33,7 @@ import re
 from typing import Any, Mapping, Sequence
 import unicodedata
 
-from . import capability_packs, events as fde_events, local_readonly_tools, security_primitives, store
+from . import capability_packs, events as fde_events, local_readonly_tools, security_primitives, state_io, store
 from .fs_lock import atomic_write_json, atomic_write_text, process_file_lock
 
 PLUGIN_MOUNT_SCHEMA_VERSION = "bandi-plugin-mount/1.0"
@@ -481,9 +481,22 @@ def _trusted_entry_core(entry: Mapping[str, Any]) -> dict[str, Any]:
 
 def _read_trusted_plugins_unlocked(data_dir: Path) -> list[dict[str, Any]]:
     path = trusted_plugins_path(Path(data_dir))
-    if not path.is_file():
-        return []
-    doc = parse_strict_json_bytes(path.read_bytes(), max_bytes=MAX_SNAPSHOT_BYTES, label="trusted-plugins.json")
+    if state_io.is_ha_mode(Path(data_dir)):
+        try:
+            doc = state_io.read_json_doc(
+                Path(data_dir),
+                namespace="trusted_plugins",
+                doc_key="registry",
+                file_path=path,
+            )
+        except state_io.StateIoError as exc:
+            raise PluginMountError("corrupt", f"trusted-plugins.json 损坏：{exc}") from exc
+        if doc is None:
+            return []
+    else:
+        if not path.is_file():
+            return []
+        doc = parse_strict_json_bytes(path.read_bytes(), max_bytes=MAX_SNAPSHOT_BYTES, label="trusted-plugins.json")
     if doc.get("schema_version") != TRUSTED_PLUGINS_SCHEMA_VERSION or not isinstance(doc.get("plugins"), list):
         raise PluginMountError("corrupt", "trusted-plugins.json 结构损坏")
     return [dict(item) for item in doc["plugins"] if isinstance(item, Mapping)]
@@ -579,7 +592,17 @@ def register_trusted_plugin(
             "updated_at": _now_iso(),
             "plugins": rows,
         }
-        atomic_write_json(trusted_plugins_path(root), doc, ensure_ascii=False, indent=2, sort_keys=True)
+        state_io.write_json_doc(
+            root,
+            namespace="trusted_plugins",
+            doc_key="registry",
+            engagement_id=state_io.GLOBAL_SCOPE_EID,
+            file_path=trusted_plugins_path(root),
+            payload=doc,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
     return entry
 
 
@@ -629,9 +652,22 @@ def _compute_effective_policy(plugins: Sequence[Mapping[str, Any]]) -> dict[str,
 
 def _read_policy_state_unlocked(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     path = mount_history_path(data_dir, engagement_id)
-    if not path.is_file():
-        return {"locked_local_only": False, "history_count": 0}
-    doc = parse_strict_json_bytes(path.read_bytes(), max_bytes=64 * 1024, label="mount-policy-state.json")
+    if state_io.is_ha_mode(Path(data_dir)):
+        try:
+            doc = state_io.read_json_doc(
+                Path(data_dir),
+                namespace="plugin_policy_state",
+                doc_key=engagement_id,
+                file_path=path,
+            )
+        except state_io.StateIoError as exc:
+            raise PluginMountError("corrupt", f"mount-policy-state.json 损坏：{exc}") from exc
+        if doc is None:
+            return {"locked_local_only": False, "history_count": 0}
+    else:
+        if not path.is_file():
+            return {"locked_local_only": False, "history_count": 0}
+        doc = parse_strict_json_bytes(path.read_bytes(), max_bytes=64 * 1024, label="mount-policy-state.json")
     return {
         "locked_local_only": bool(doc.get("locked_local_only", False)),
         "history_count": int(doc.get("history_count") or 0),
@@ -814,12 +850,28 @@ def mount_plugins(
         bundle_sha = hashlib.sha256(snapshot_bytes).hexdigest()
 
         snap_path = snapshot_file_path(root, eid, bundle_sha)
-        snap_path.parent.mkdir(parents=True, exist_ok=True)
-        if snap_path.is_file():
-            if hashlib.sha256(snap_path.read_bytes()).hexdigest() != bundle_sha:
+        snap_key = f"{eid}:{bundle_sha}"
+        try:
+            existing_snap = state_io.read_raw_bytes_doc(
+                root,
+                namespace="plugin_snapshot",
+                doc_key=snap_key,
+                file_path=snap_path,
+            )
+        except state_io.StateIoError as exc:
+            raise PluginMountError("corrupt", f"既有不可变快照 {bundle_sha[:12]} 校验损坏：{exc}") from exc
+        if existing_snap is not None:
+            if hashlib.sha256(existing_snap).hexdigest() != bundle_sha:
                 raise PluginMountError("corrupt", f"既有不可变快照 {bundle_sha[:12]} 校验损坏")
         else:
-            atomic_write_text(snap_path, snapshot_bytes.decode("utf-8"))
+            state_io.write_raw_bytes_doc(
+                root,
+                namespace="plugin_snapshot",
+                doc_key=snap_key,
+                engagement_id=eid,
+                file_path=snap_path,
+                raw_bytes=snapshot_bytes,
+            )
 
         pointer_doc = {
             "schema_version": PLUGIN_MOUNT_SCHEMA_VERSION,
@@ -843,9 +895,20 @@ def mount_plugins(
             ],
         }
         ptr_path = active_mount_path(root, eid)
-        prev_ptr_bytes = ptr_path.read_bytes() if ptr_path.is_file() else None
         state_path = mount_history_path(root, eid)
-        prev_state_bytes = state_path.read_bytes() if state_path.is_file() else None
+        ha_active = state_io.is_ha_mode(root)
+        prev_ptr_doc = (
+            state_io.read_json_doc(root, namespace="plugin_active_mount", doc_key=eid, file_path=ptr_path)
+            if ha_active
+            else None
+        )
+        prev_state_doc = (
+            state_io.read_json_doc(root, namespace="plugin_policy_state", doc_key=eid, file_path=state_path)
+            if ha_active
+            else None
+        )
+        prev_ptr_bytes = ptr_path.read_bytes() if (not ha_active and ptr_path.is_file()) else None
+        prev_state_bytes = state_path.read_bytes() if (not ha_active and state_path.is_file()) else None
 
         new_state = {
             "locked_local_only": bool(pol_state["locked_local_only"] or effective["effective_requires_local_only"]),
@@ -854,8 +917,28 @@ def mount_plugins(
             "updated_at": mounted_at,
         }
 
-        atomic_write_json(ptr_path, pointer_doc, ensure_ascii=False, indent=2, sort_keys=True)
-        atomic_write_json(state_path, new_state, ensure_ascii=False, indent=2, sort_keys=True)
+        state_io.write_json_doc(
+            root,
+            namespace="plugin_active_mount",
+            doc_key=eid,
+            engagement_id=eid,
+            file_path=ptr_path,
+            payload=pointer_doc,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        state_io.write_json_doc(
+            root,
+            namespace="plugin_policy_state",
+            doc_key=eid,
+            engagement_id=eid,
+            file_path=state_path,
+            payload=new_state,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
 
         try:
             fde_events.append_event(
@@ -877,14 +960,24 @@ def mount_plugins(
             )
         except (fde_events.EventLogError, OSError) as exc:
             # 事件账写入失败则回滚指针与策略状态，严防双文件脱节
-            if prev_ptr_bytes is not None:
-                atomic_write_text(ptr_path, prev_ptr_bytes.decode("utf-8"))
+            if ha_active:
+                if prev_ptr_doc is not None:
+                    state_io.write_json_doc(root, namespace="plugin_active_mount", doc_key=eid, engagement_id=eid, file_path=ptr_path, payload=prev_ptr_doc)
+                else:
+                    state_io.delete_json_doc(root, namespace="plugin_active_mount", doc_key=eid, file_path=ptr_path)
+                if prev_state_doc is not None:
+                    state_io.write_json_doc(root, namespace="plugin_policy_state", doc_key=eid, engagement_id=eid, file_path=state_path, payload=prev_state_doc)
+                else:
+                    state_io.delete_json_doc(root, namespace="plugin_policy_state", doc_key=eid, file_path=state_path)
             else:
-                ptr_path.unlink(missing_ok=True)
-            if prev_state_bytes is not None:
-                atomic_write_text(state_path, prev_state_bytes.decode("utf-8"))
-            else:
-                state_path.unlink(missing_ok=True)
+                if prev_ptr_bytes is not None:
+                    atomic_write_text(ptr_path, prev_ptr_bytes.decode("utf-8"))
+                else:
+                    ptr_path.unlink(missing_ok=True)
+                if prev_state_bytes is not None:
+                    atomic_write_text(state_path, prev_state_bytes.decode("utf-8"))
+                else:
+                    state_path.unlink(missing_ok=True)
             raise PluginMountError("event_log_corrupt", f"插件挂载事件账写入失败并已回滚：{exc}") from exc
 
     return {
@@ -919,9 +1012,17 @@ def unmount_plugins(
 
     with process_file_lock(store._fde_lock_path(eng_file)):
         ptr_path = active_mount_path(root, eid)
-        if not ptr_path.is_file():
-            raise PluginMountError("not_found", f"Engagement {eid} 当前未挂载任何插件")
-        ptr_doc = parse_strict_json_bytes(ptr_path.read_bytes(), max_bytes=64 * 1024, label="active-mount.json")
+        if state_io.is_ha_mode(root):
+            try:
+                ptr_doc = state_io.read_json_doc(root, namespace="plugin_active_mount", doc_key=eid, file_path=ptr_path)
+            except state_io.StateIoError as exc:
+                raise PluginMountError("corrupt", f"active-mount.json 损坏：{exc}") from exc
+            if ptr_doc is None:
+                raise PluginMountError("not_found", f"Engagement {eid} 当前未挂载任何插件")
+        else:
+            if not ptr_path.is_file():
+                raise PluginMountError("not_found", f"Engagement {eid} 当前未挂载任何插件")
+            ptr_doc = parse_strict_json_bytes(ptr_path.read_bytes(), max_bytes=64 * 1024, label="active-mount.json")
         prev_sha = str(ptr_doc.get("active_bundle_sha256") or "")
         pol_state = _read_policy_state_unlocked(root, eid)
         state_path = mount_history_path(root, eid)
@@ -940,10 +1041,14 @@ def unmount_plugins(
             },
             actor=clean_reviewer,
         )
-        ptr_path.unlink(missing_ok=True)
-        atomic_write_json(
-            state_path,
-            {
+        state_io.delete_json_doc(root, namespace="plugin_active_mount", doc_key=eid, file_path=ptr_path)
+        state_io.write_json_doc(
+            root,
+            namespace="plugin_policy_state",
+            doc_key=eid,
+            engagement_id=eid,
+            file_path=state_path,
+            payload={
                 "locked_local_only": False,
                 "history_count": pol_state["history_count"] + 1,
                 "last_unmounted_bundle_sha256": prev_sha,
@@ -968,12 +1073,20 @@ def load_active_mount(data_dir: Path, engagement_id: str) -> dict[str, Any] | No
     eid = store.validate_safe_id(engagement_id, "engagement_id")
     root = Path(data_dir)
     ptr_path = active_mount_path(root, eid)
-    if not ptr_path.is_file():
-        return None
-    try:
-        ptr = parse_strict_json_bytes(ptr_path.read_bytes(), max_bytes=64 * 1024, label="active-mount.json")
-    except (PluginMountError, OSError) as exc:
-        raise PluginMountError("corrupt", f"active-mount.json 损坏：{exc}") from exc
+    if state_io.is_ha_mode(root):
+        try:
+            ptr = state_io.read_json_doc(root, namespace="plugin_active_mount", doc_key=eid, file_path=ptr_path)
+        except state_io.StateIoError as exc:
+            raise PluginMountError("corrupt", f"active-mount.json 损坏：{exc}") from exc
+        if ptr is None:
+            return None
+    else:
+        if not ptr_path.is_file():
+            return None
+        try:
+            ptr = parse_strict_json_bytes(ptr_path.read_bytes(), max_bytes=64 * 1024, label="active-mount.json")
+        except (PluginMountError, OSError) as exc:
+            raise PluginMountError("corrupt", f"active-mount.json 损坏：{exc}") from exc
     if ptr.get("schema_version") != PLUGIN_MOUNT_SCHEMA_VERSION or ptr.get("engagement_id") != eid:
         raise PluginMountError("corrupt", "active-mount.json 元数据损坏或 engagement_id 不匹配")
     bundle_sha = str(ptr.get("active_bundle_sha256") or "").strip().lower()
@@ -981,9 +1094,17 @@ def load_active_mount(data_dir: Path, engagement_id: str) -> dict[str, Any] | No
         raise PluginMountError("corrupt", "active-mount.json 缺少合法 active_bundle_sha256")
 
     snap_path = snapshot_file_path(root, eid, bundle_sha)
-    if not snap_path.is_file():
+    try:
+        raw_bytes = state_io.read_raw_bytes_doc(
+            root,
+            namespace="plugin_snapshot",
+            doc_key=f"{eid}:{bundle_sha}",
+            file_path=snap_path,
+        )
+    except state_io.StateIoError as exc:
+        raise PluginMountError("corrupt", f"插件挂载快照读取或校验失败：{exc}") from exc
+    if raw_bytes is None:
         raise PluginMountError("corrupt", f"生效指针指向的不可变快照缺失：{bundle_sha[:12]}")
-    raw_bytes = snap_path.read_bytes()
     actual_sha = hashlib.sha256(raw_bytes).hexdigest()
     if actual_sha != bundle_sha:
         raise PluginMountError("corrupt", f"插件挂载快照原始字节已被篡改（预期 {bundle_sha[:12]} 实际 {actual_sha[:12]}）")
