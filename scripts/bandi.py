@@ -215,8 +215,91 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0 if out.get("ok") else 2
 
 
+def _open_target_ha_repo(dsn_env: str, sqlite_path: str) -> Any:
+    """按环境变量名或 SQLite-HA 路径打开目标仓储（绝不接受命令行明文 DSN 防 ps 泄露）。"""
+    from v2.fde import pg_repository as pg_repo_mod
+
+    clean_sqlite = str(sqlite_path or "").strip()
+    if clean_sqlite:
+        repo = pg_repo_mod.PostgresStateRepository(dialect="sqlite", sqlite_path=Path(clean_sqlite).resolve())
+        repo.ensure_schema()
+        return repo
+    env_name = str(dsn_env or pg_repo_mod.POSTGRES_DSN_ENV).strip() or pg_repo_mod.POSTGRES_DSN_ENV
+    dsn = str(os.environ.get(env_name) or "").strip()
+    if not dsn:
+        raise ValueError(f"目标 PostgreSQL DSN 环境变量 {env_name} 未设置")
+    repo = pg_repo_mod.PostgresStateRepository(dialect="postgres", dsn=dsn)
+    repo.ensure_schema()
+    return repo
+
+
+def _cmd_migrate(args: argparse.Namespace) -> int:
+    from v2.fde import pg_repository as pg_repo_mod, pg_snapshot
+
+    src_dir = Path(args.source_data_dir).resolve()
+    target_repo = None
+    try:
+        target_repo = _open_target_ha_repo(args.target_dsn_env, args.target_sqlite)
+        res = pg_snapshot.migrate_file_to_ha_repository(
+            src_dir,
+            target_repo,
+            dry_run=bool(args.dry_run),
+            verify=True,
+        )
+    except (pg_repo_mod.HaStorageError, ValueError, OSError) as exc:
+        err = {"ok": False, "code": str(getattr(exc, "code", "migrate_failed")), "message": str(exc)}
+        print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi migrate] 失败: {exc}")
+        return 2
+    finally:
+        if target_repo is not None:
+            target_repo.close()
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[bandi migrate] dry_run={res['dry_run']} dialect={res['target_dialect']} "
+            f"engagements={len(res['migrated_engagements'])} kv={res['kv_rows']} "
+            f"events={res['events_migrated']} post_verify={res['post_verify_passed']}"
+        )
+    return 0
+
+
+def _cmd_restore(args: argparse.Namespace) -> int:
+    from v2.fde import airgap_ops, pg_repository as pg_repo_mod, pg_snapshot
+
+    archive = Path(args.archive).resolve()
+    target_repo = None
+    target_dir = Path(args.target_data_dir).resolve() if str(args.target_data_dir or "").strip() else None
+    try:
+        use_ha = bool(str(args.target_sqlite or "").strip() or str(args.target_dsn_env or "").strip())
+        if use_ha:
+            target_repo = _open_target_ha_repo(args.target_dsn_env, args.target_sqlite)
+        res = pg_snapshot.restore_backup_to_target(
+            archive,
+            target_repo=target_repo,
+            target_data_dir=target_dir,
+            dry_run=bool(args.dry_run),
+        )
+    except (airgap_ops.AirgapOpsError, pg_repo_mod.HaStorageError, ValueError, OSError) as exc:
+        err = {"ok": False, "code": str(getattr(exc, "code", "restore_failed")), "message": str(exc)}
+        print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi restore] 失败: {exc}")
+        return 2
+    finally:
+        if target_repo is not None:
+            target_repo.close()
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[bandi restore] dry_run={res['dry_run']} format=v{res['format_version']} "
+            f"dialect={res['target_dialect']} engagements={len(res['restored_engagements'])} "
+            f"post_verify={res['post_verify_passed']}"
+        )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="bandi", description="Bandi FDE 统一启动与现场运维 CLI（v3.4.0）")
+    parser = argparse.ArgumentParser(prog="bandi", description="Bandi FDE 统一启动与现场运维 CLI（v3.5.0）")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_up = sub.add_parser("up", help="按小微 solo 或企业 enterprise 预设一键启动 Bandi FDE")
@@ -245,6 +328,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_vf.add_argument("archive")
     p_vf.add_argument("--json", action="store_true", default=False)
 
+    p_mig = sub.add_parser("migrate", help="将 File-First 数据目录无损迁移至全新空 PostgreSQL / SQLite-HA 库")
+    p_mig.add_argument("--source-data-dir", required=True, help="源 File-First 数据目录")
+    p_mig.add_argument("--target-dsn-env", default="BANDI_POSTGRES_DSN", help="目标 PG DSN 环境变量名（不接明文）")
+    p_mig.add_argument("--target-sqlite", default="", help="可选目标 SQLite-HA 文件路径（本地离线验证）")
+    p_mig.add_argument("--dry-run", action="store_true", default=False)
+    p_mig.add_argument("--json", action="store_true", default=False)
+
+    p_res = sub.add_parser("restore", help="将已验真备份包恢复至全新空 PostgreSQL / SQLite-HA 或空数据目录")
+    p_res.add_argument("archive", help="备份包 ZIP 路径")
+    p_res.add_argument("--target-dsn-env", default="", help="目标 PG DSN 环境变量名（恢复至 PG 时指定）")
+    p_res.add_argument("--target-sqlite", default="", help="目标 SQLite-HA 路径（本地离线验证）")
+    p_res.add_argument("--target-data-dir", default="", help="目标空本地数据目录（恢复冷产物或 File-First）")
+    p_res.add_argument("--dry-run", action="store_true", default=False)
+    p_res.add_argument("--json", action="store_true", default=False)
+
     args = parser.parse_args(argv)
     if args.command == "up":
         return _cmd_up(args)
@@ -254,6 +352,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_backup(args)
     if args.command == "verify":
         return _cmd_verify(args)
+    if args.command == "migrate":
+        return _cmd_migrate(args)
+    if args.command == "restore":
+        return _cmd_restore(args)
     return 1
 
 

@@ -119,6 +119,9 @@ def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "plugins":
         serve_engagement_plugins(handler, urllib.parse.unquote(parts[2]))
         return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "trail-reviews":
+        fde_gov_routes.serve_trail_reviews_list(handler, urllib.parse.unquote(parts[2]), query)
+        return True
     if parts == ["fde", "templates"]:
         serve_templates_list(handler, query)
         return True

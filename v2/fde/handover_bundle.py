@@ -522,7 +522,7 @@ def _build_csa_risk_summary(ard: Any) -> dict[str, Any]:
 
 
 def _render_part11_csa_html(evidence_doc: Mapping[str, Any]) -> str:
-    """渲染零脚本、零外链的 21 CFR Part 11 签名显现与 FDA CSA 风险分级节。"""
+    """渲染零脚本、零外链的 21 CFR Part 11 签名显现、周期留痕复核、FDA CSA 与 EU AI Act Annex IV 映射节。"""
     from . import handover_report
 
     esc = handover_report._esc
@@ -538,6 +538,27 @@ def _render_part11_csa_html(evidence_doc: Mapping[str, Any]) -> str:
         f"<td><code>{esc(s.get('signed_at'))}</code></td></tr>"
         for s in sigs
     ) or '<tr><td colspan="5">尚无 Portal 电子签认记录</td></tr>'
+
+    trails = evidence_doc.get("part11_trail_reviews") or []
+    trail_rows = "".join(
+        f"<tr><td><code>{esc(r.get('review_id'))}</code></td>"
+        f"<td><code>#{esc(r.get('event_seq_from'))}..#{esc(r.get('event_seq_to'))}</code></td>"
+        f"<td><code>{esc(str(r.get('event_head_hash') or '')[:16])}</code></td>"
+        f"<td>{esc(r.get('reviewer_display_name'))}</td>"
+        f"<td>{esc(r.get('signature_meaning_label') or r.get('signature_meaning'))}</td>"
+        f"<td><code>{esc(r.get('reviewed_at'))}</code></td></tr>"
+        for r in trails
+    ) or '<tr><td colspan="6">尚无周期性留痕复核签认</td></tr>'
+
+    eu_doc = evidence_doc.get("eu_ai_act_annex_iv_crosswalk") or {}
+    eu_secs = eu_doc.get("sections") or []
+    eu_rows = "".join(
+        f"<tr><td><strong>{esc(sec.get('annex_iv_section'))}</strong></td>"
+        f"<td>{handover_report._badge(str(sec.get('status') or 'partial'), 'ok' if sec.get('status') == 'evidenced' else 'warn')}</td>"
+        f"<td>{esc('；'.join(sec.get('mapped_artifacts') or []))}</td></tr>"
+        for sec in eu_secs
+    )
+
     return (
         "<div class=\"card\"><h2>4. 21 CFR Part 11 技术控制与 FDA CSA 风险分级</h2>"
         f"<p>{esc(p11.get('non_claim') or '')}</p>"
@@ -549,6 +570,12 @@ def _render_part11_csa_html(evidence_doc: Mapping[str, Any]) -> str:
         "</div>"
         "<table><thead><tr><th>签认对象</th><th>签署人</th><th>签名含义（§11.50）</th><th>决定</th><th>UTC 时间</th></tr></thead>"
         f"<tbody>{sig_rows}</tbody></table></div>\n"
+        "<div class=\"card\"><h2>5. 21 CFR Part 11 周期性留痕复核签认与 EU AI Act Annex IV 交叉映射</h2>"
+        f"<p>{esc(eu_doc.get('honest_note') or '')}</p>"
+        "<table><thead><tr><th>复核编号</th><th>事件序号范围</th><th>链头哈希前缀</th><th>复核人</th><th>签认含义</th><th>UTC 时间</th></tr></thead>"
+        f"<tbody>{trail_rows}</tbody></table>"
+        "<table><thead><tr><th>EU AI Act Annex IV 条款</th><th>状态</th><th>映射技术控制与证据</th></tr></thead>"
+        f"<tbody>{eu_rows}</tbody></table></div>\n"
     )
 
 
@@ -813,6 +840,59 @@ def export_compliance_pack(
             l3_signoff_summary["approved_by"] = str(l3_summary.get("approved_by") or "")
             l3_signoff_summary["note"] = str(l3_note)[:300]
 
+    from . import ledger_review as fde_ledger_review
+
+    part11_summary = _build_part11_summary(
+        Path(data_dir), eid, include_internal=include_internal, safe_label=_safe_client_label
+    )
+    csa_summary = _build_csa_risk_summary(detail.get("ard"))
+    raw_trail_reviews = fde_ledger_review.list_trail_reviews(Path(data_dir), engagement_id=eid, limit=100)
+    sanitized_trail_reviews = [
+        {
+            "review_id": str(r.get("review_id") or ""),
+            "event_seq_from": int(r.get("event_seq_from") or 0),
+            "event_seq_to": int(r.get("event_seq_to") or 0),
+            "event_head_hash": str(r.get("event_head_hash") or ""),
+            "chain_verified": bool(r.get("chain_verified", False)),
+            "mcp_invocations_count": int(r.get("mcp_invocations_count") or 0),
+            "mcp_proposals_decided_count": int(r.get("mcp_proposals_decided_count") or 0),
+            "signature_meaning": str(r.get("signature_meaning") or "review"),
+            "signature_meaning_label": str(r.get("signature_meaning_label") or ""),
+            "reviewer_display_name": (
+                str(r.get("reviewer_display_name") or "")[:80]
+                if include_internal
+                else _safe_client_label(r.get("reviewer_display_name"), max_len=60)
+            ),
+            "note": (
+                str(r.get("note") or "")[:300]
+                if include_internal
+                else _safe_client_label(r.get("note"), max_len=160)
+            ),
+            "event_id": str(r.get("event_id") or ""),
+            "reviewed_at": str(r.get("reviewed_at") or ""),
+        }
+        for r in raw_trail_reviews
+    ]
+    ard_summary_obj = (
+        {
+            "version": detail["ard"].get("version"),
+            "status": detail["ard"].get("status"),
+            "ac_count": len(detail["ard"].get("acceptance") or []),
+        }
+        if isinstance(detail.get("ard"), Mapping)
+        else None
+    )
+    eu_crosswalk = fde_ledger_review.build_eu_ai_act_annex_iv_crosswalk(
+        engagement=whitelisted_engagement,
+        ard_summary=ard_summary_obj,
+        delivery_gates=detail["delivery_gates"],
+        mounted_plugins=sanitized_mounted_plugins,
+        part11_summary=part11_summary,
+        csa_summary=csa_summary,
+        trail_reviews=sanitized_trail_reviews,
+        events_count=events_count,
+    )
+
     evidence_doc: dict[str, Any] = {
         "schema_version": COMPLIANCE_PACK_SCHEMA_VERSION,
         "compliance_profile": clean_profile,
@@ -829,15 +909,7 @@ def export_compliance_pack(
             f"外部回执的 rollback_commands 仅作只读计数展示，绝不自动执行；当前实测态 l3_acceptance={str(l3_verified).lower()}, dba_reviewed={str(l3_dba_reviewed).lower()}",
         ],
         "engagement": whitelisted_engagement,
-        "ard_summary": (
-            {
-                "version": detail["ard"].get("version"),
-                "status": detail["ard"].get("status"),
-                "ac_count": len(detail["ard"].get("acceptance") or []),
-            }
-            if isinstance(detail.get("ard"), Mapping)
-            else None
-        ),
+        "ard_summary": ard_summary_obj,
         "delivery_gates": detail["delivery_gates"],
         "readiness_summary": {
             "published": bool((detail.get("readiness") or {}).get("published")),
@@ -863,10 +935,10 @@ def export_compliance_pack(
             "trusted_benchmarks_count": len(vg_summary.get("trusted_benchmarks") or []),
             "submissions_count": len(vg_summary.get("submissions") or []),
         },
-        "part11_technical_controls": _build_part11_summary(
-            Path(data_dir), eid, include_internal=include_internal, safe_label=_safe_client_label
-        ),
-        "csa_risk_summary": _build_csa_risk_summary(detail.get("ard")),
+        "part11_technical_controls": part11_summary,
+        "csa_risk_summary": csa_summary,
+        "part11_trail_reviews": sanitized_trail_reviews,
+        "eu_ai_act_annex_iv_crosswalk": eu_crosswalk,
         "alcoa_matrix": alcoa_matrix,
     }
 
@@ -1049,6 +1121,7 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
         verified_l3_acceptance = False
         verified_dba_reviewed = False
         claimed_l3_event_id = ""
+        claimed_trail_review_event_ids: list[str] = []
         observed_event_ids: set[str] = set()
         declared_audience = str(manifest.get("audience") or "").strip().lower()
         if declared_audience not in COMPLIANCE_AUDIENCES:
@@ -1120,6 +1193,32 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
                         raise BundleError("integrity_error", "manifest 与 compliance-evidence.json 的 L3 声明不一致")
                 verified_l3_acceptance = raw_l3
                 verified_dba_reviewed = raw_dba
+                raw_trail_reviews = ev_doc.get("part11_trail_reviews")
+                if raw_trail_reviews is not None:
+                    if not isinstance(raw_trail_reviews, list):
+                        raise BundleError("integrity_error", "part11_trail_reviews 必须为列表")
+                    for idx_tr, tr_item in enumerate(raw_trail_reviews):
+                        if not isinstance(tr_item, Mapping):
+                            raise BundleError("integrity_error", f"part11_trail_reviews[{idx_tr}] 必须为对象")
+                        tr_eid = str(tr_item.get("event_id") or "").strip()
+                        tr_head = str(tr_item.get("event_head_hash") or "").strip()
+                        tr_meaning = str(tr_item.get("signature_meaning") or "").strip()
+                        seq_from = tr_item.get("event_seq_from")
+                        seq_to = tr_item.get("event_seq_to")
+                        if not tr_eid:
+                            raise BundleError("integrity_error", f"part11_trail_reviews[{idx_tr}] 缺少 event_id")
+                        if not _SHA256_RE.match(tr_head):
+                            raise BundleError("integrity_error", f"part11_trail_reviews[{idx_tr}] event_head_hash 非法")
+                        if tr_meaning not in ("review", "qa_release"):
+                            raise BundleError("integrity_error", f"part11_trail_reviews[{idx_tr}] signature_meaning 非法")
+                        if (
+                            not isinstance(seq_from, int)
+                            or not isinstance(seq_to, int)
+                            or seq_from < 0
+                            or seq_to < seq_from
+                        ):
+                            raise BundleError("integrity_error", f"part11_trail_reviews[{idx_tr}] 事件序号范围非法")
+                        claimed_trail_review_event_ids.append(tr_eid)
                 if declared_audience == "client":
                     if ev_doc.get("include_internal") is not False:
                         raise BundleError("integrity_error", "client 合规证据包不得设置 include_internal=true")
@@ -1174,6 +1273,9 @@ def verify_compliance_pack(zip_path: Path) -> dict[str, Any]:
 
         if verified_l3_acceptance and claimed_l3_event_id not in observed_event_ids:
             raise BundleError("integrity_error", "l3_signoff.event_id 未在归档事件哈希链中命中，疑似伪造 L3 签认")
+        for tr_eid in claimed_trail_review_event_ids:
+            if tr_eid not in observed_event_ids:
+                raise BundleError("integrity_error", f"part11_trail_reviews.event_id 未在归档事件哈希链中命中：{tr_eid}")
 
     return {
         "valid": True,

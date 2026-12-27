@@ -487,6 +487,7 @@ pub fn verify_bundle_file(zip_path: &Path) -> Result<JsonValue, VerifyFailure> {
     let mut verified_l3 = false;
     let mut verified_dba = false;
     let mut claimed_l3_event_id = String::new();
+    let mut claimed_trail_review_event_ids: Vec<String> = Vec::new();
     let mut observed_event_ids: BTreeSet<String> = BTreeSet::new();
 
     let declared_audience = manifest
@@ -655,6 +656,40 @@ pub fn verify_bundle_file(zip_path: &Path) -> Result<JsonValue, VerifyFailure> {
             }
             verified_l3 = raw_l3;
             verified_dba = raw_dba;
+            // v3.5.0：离线核验 21 CFR Part 11 周期性留痕复核签认范围与 event_id 锚定
+            if let Some(tr_val) = ev_doc.get("part11_trail_reviews") {
+                let tr_arr = tr_val.as_array().ok_or_else(|| {
+                    VerifyFailure::new("integrity_error", "part11_trail_reviews 必须是数组")
+                })?;
+                for item in tr_arr {
+                    let head_h = item
+                        .get("event_head_hash")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let seq_from = item.get("event_seq_from").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let seq_to = item.get("event_seq_to").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let meaning = item
+                        .get("signature_meaning")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let tr_ev_id = item
+                        .get("event_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !is_sha256_hex(head_h)
+                        || seq_to < seq_from
+                        || (meaning != "review" && meaning != "qa_release")
+                        || tr_ev_id.is_empty()
+                    {
+                        return Err(VerifyFailure::new(
+                            "integrity_error",
+                            "part11_trail_reviews 条目缺少合法链头哈希、序号范围、签认含义或 event_id",
+                        ));
+                    }
+                    claimed_trail_review_event_ids.push(tr_ev_id.to_string());
+                }
+            }
             if declared_audience == "client" {
                 if ev_doc.get("include_internal").and_then(|v| v.as_bool()) != Some(false) {
                     return Err(VerifyFailure::new(
@@ -729,6 +764,16 @@ pub fn verify_bundle_file(zip_path: &Path) -> Result<JsonValue, VerifyFailure> {
             "integrity_error",
             "l3_signoff.event_id 未在归档事件哈希链中命中",
         ));
+    }
+    if is_compliance && !claimed_trail_review_event_ids.is_empty() {
+        for tr_ev_id in &claimed_trail_review_event_ids {
+            if !observed_event_ids.contains(tr_ev_id) {
+                return Err(VerifyFailure::new(
+                    "integrity_error",
+                    format!("part11_trail_reviews event_id 未在归档事件哈希链中命中：{}", tr_ev_id),
+                ));
+            }
+        }
     }
 
     let mut res = BTreeMap::new();

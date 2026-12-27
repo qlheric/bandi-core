@@ -24,6 +24,9 @@ from v2.fde import capability_packs as fde_cap_packs_mod
 from v2.fde import data_lifecycle as fde_lifecycle_ops_mod
 from v2.fde import dispatch_bridge as fde_dispatch_mod
 from v2.fde import edge_bridge as fde_edge_mod
+from v2.fde import ledger_review as fde_ledger_review_mod
+from v2.fde import mcp_readonly_host as fde_mcp_host_mod
+from v2.fde import mcp_streamable_http as fde_mcp_http_mod
 from v2.fde import secret_provider as fde_secret_mod
 from v2.fde import sso_oidc as fde_sso_mod
 from v2.fde import team_auth as fde_team_auth_mod
@@ -641,6 +644,160 @@ def serve_engagement_dispatch_plan(handler: Any, engagement_id: str, body: Mappi
     handler._send_json(200, {"dispatch_plan": plan})
 
 
+def serve_mcp_proposal_decide(handler: Any, proposal_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/system/mcp-proposals/{proposal_id}/decide` —— 四眼审批/驳回 MCP Elicitation 待审提案。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.mcp.proposal.decide"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"proposal_id": proposal_id[:64]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可审批 MCP 提案")
+        return
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"proposal_id": proposal_id[:64], "decision": str(data.get("decision") or "")[:32]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        decided = fde_mcp_http_mod.decide_mcp_proposal(
+            Path(handler.app.data_dir),
+            proposal_id,
+            actor=actor_ctx,
+            decision=str(data.get("decision") or ""),
+            note=str(data.get("note") or ""),
+            engagement_id=str(data.get("engagement_id") or ""),
+        )
+    except fde_mcp_host_mod.McpReadonlyError as exc:
+        status_map = {
+            "invalid": 400,
+            "forbidden": 403,
+            "engagement_scope_forbidden": 403,
+            "not_found": 404,
+            "already_decided": 409,
+            "sod_violation": 409,
+            "corrupt": 409,
+        }
+        st = status_map.get(exc.code, 400)
+        handler._finish_write_log(
+            write_log,
+            entry_id,
+            action,
+            started,
+            _WRITE_LOG_MODULE.RESULT_DENIED if st in (403, 409) else "error",
+            exc.code,
+        )
+        handler._send_coded_error(st, exc.code, str(exc))
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={
+            "proposal_id": decided["proposal_id"],
+            "engagement_id": decided["engagement_id"],
+            "status": decided["status"],
+            "event_id": decided.get("decision_event_id"),
+        },
+    )
+    handler._send_json(200, {"proposal": decided})
+
+
+def serve_trail_reviews_list(handler: Any, engagement_id: str, query: Mapping[str, list[str]]) -> None:
+    """`GET /api/fde/engagements/{eid}/trail-reviews` —— 只读查询 21 CFR Part 11 周期性留痕复核签认记录。"""
+    actor_ctx = _actor_context(handler)
+    allowed = set(actor_ctx.engagement_scopes) if actor_ctx.engagement_scopes else None
+    try:
+        limit = int((query.get("limit") or ["50"])[0])
+    except ValueError:
+        limit = 50
+    try:
+        rows = fde_ledger_review_mod.list_trail_reviews(
+            Path(handler.app.data_dir),
+            engagement_id=engagement_id,
+            allowed_engagements=allowed,
+            limit=limit,
+        )
+    except fde_ledger_review_mod.LedgerReviewError as exc:
+        handler._send_coded_error(FDE_WRITE_HTTP_STATUS.get(exc.code, 400), exc.code, str(exc))
+        return
+    handler._send_json(
+        200,
+        {
+            "engagement_id": engagement_id,
+            "reviews": rows,
+            "count": len(rows),
+            "regulatory_certification": False,
+        },
+    )
+
+
+def serve_trail_review_create(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/trail-reviews` —— 签认 21 CFR Part 11 周期性留痕复核（仅 lead/admin/reviewer）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=False)
+    action = "fde.trail_review.record"
+    write_log = handler.app.get_write_log()
+    if not (actor_ctx.can_emergency_lead or actor_ctx.role == "reviewer"):
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"engagement_id": engagement_id[:120]},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="reviewer_or_lead_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin / reviewer 可签署周期性留痕复核")
+        return
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        rec = fde_ledger_review_mod.record_trail_review(
+            Path(handler.app.data_dir),
+            engagement_id,
+            reviewer_actor=_effective_email(actor_ctx, "", fallback="fde@local"),
+            reviewer_role=actor_ctx.role,
+            reviewer_display_name=str(data.get("reviewer_display_name") or ""),
+            signature_meaning=str(data.get("signature_meaning") or "review"),
+            note=str(data.get("note") or ""),
+        )
+    except fde_ledger_review_mod.LedgerReviewError as exc:
+        st = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        handler._send_coded_error(st, exc.code, str(exc))
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={
+            "engagement_id": engagement_id[:120],
+            "review_id": rec["review_id"],
+            "event_seq_to": rec["event_seq_to"],
+            "event_id": rec["event_id"],
+        },
+    )
+    handler._send_json(201, {"review": rec})
+
+
 def handle_governance_write(handler: Any, parts: list[str], body: Mapping[str, Any]) -> bool:
     """分派治理/操作员/员工卡/法务保全 POST 写路由（v1.2.0 从 fde_routes.py 下沉瘦身）。"""
     import urllib.parse
@@ -656,6 +813,9 @@ def handle_governance_write(handler: Any, parts: list[str], body: Mapping[str, A
         return True
     if parts == ["fde", "system", "verify-archive"]:
         serve_system_verify_archive(handler, body)
+        return True
+    if len(parts) == 5 and parts[:3] == ["fde", "system", "mcp-proposals"] and parts[4] == "decide":
+        serve_mcp_proposal_decide(handler, urllib.parse.unquote(parts[3]), body)
         return True
     if parts == ["fde", "agents"]:
         serve_agent_register(handler, body)
@@ -679,5 +839,8 @@ def handle_governance_write(handler: Any, parts: list[str], body: Mapping[str, A
             return True
         if parts[3] == "dispatch-plan":
             serve_engagement_dispatch_plan(handler, eid, body)
+            return True
+        if parts[3] == "trail-reviews":
+            serve_trail_review_create(handler, eid, body)
             return True
     return False

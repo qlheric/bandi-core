@@ -537,6 +537,295 @@ def list_mcp_proposals(
     return out
 
 
+def decide_mcp_proposal(
+    data_dir: Path,
+    proposal_id: str,
+    *,
+    actor: ActorContext,
+    decision: str,
+    note: str = "",
+    engagement_id: str = "",
+) -> dict[str, Any]:
+    """受四眼原则与 CAS 保护的人工审批 MCP 提案闭环（绝不绕过 PEP 直接改写交付状态）。"""
+    clean_pid = str(proposal_id or "").strip()
+    if not clean_pid or not clean_pid.startswith("prop_") or len(clean_pid) > 64 or any(c in clean_pid for c in "/\\.."):
+        raise fde_mcp_host.McpReadonlyError("invalid", f"proposal_id 非法：{clean_pid}")
+    clean_dec = str(decision or "").strip().lower()
+    if clean_dec not in ("approved", "rejected"):
+        raise fde_mcp_host.McpReadonlyError("invalid", "decision 必须是 approved 或 rejected")
+    if not actor.can_emergency_lead:
+        raise fde_mcp_host.McpReadonlyError("forbidden", "仅 fde_lead / tenant_admin 可审批 MCP 提案")
+
+    clean_note = fde_sec.scrub_text_pii_and_secrets(str(note or "").strip(), max_len=240)
+    if not clean_note:
+        raise fde_mcp_host.McpReadonlyError("invalid", "审批意见 note 不能为空")
+    actor_email = str(actor.email or actor.operator_id or "fde@local").strip()
+
+    from . import events as fde_events
+    from . import pg_repository as fde_pg_repo
+    from . import repository as fde_repo
+    from .fs_lock import atomic_write_json, process_file_lock
+
+    root = Path(data_dir)
+    repo = fde_repo.active_ha_repository(root)
+    decided_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    if repo is not None:
+        doc, ver = repo.get_document_with_version("mcp_proposal", clean_pid)
+        if not isinstance(doc, dict):
+            raise fde_mcp_host.McpReadonlyError("not_found", f"MCP 提案不存在：{clean_pid}")
+        eid = str(doc.get("engagement_id") or "")
+        if engagement_id and eid != engagement_id:
+            raise fde_mcp_host.McpReadonlyError("not_found", f"项目 {engagement_id} 下不存在提案 {clean_pid}")
+        if actor.engagement_scopes and not actor.allows_engagement(eid):
+            raise fde_mcp_host.McpReadonlyError("engagement_scope_forbidden", "无权审批该项目的 MCP 提案")
+        if str(doc.get("status") or "") != "pending_human_approval":
+            raise fde_mcp_host.McpReadonlyError("already_decided", f"提案 {clean_pid} 已裁决，禁止重复审批")
+        if fde_sec.same_actor_identity(str(doc.get("requested_by") or ""), actor_email):
+            raise fde_mcp_host.McpReadonlyError("sod_violation", "四眼原则：提案发起人不得审批自己提交的 MCP 提案")
+
+        updated = {
+            **doc,
+            "status": clean_dec,
+            "decided_by": actor_email,
+            "decided_role": str(actor.role or ""),
+            "decision_note": clean_note,
+            "decided_at": decided_at,
+            "mutated_delivery_state": False,
+        }
+        try:
+            repo.put_document("mcp_proposal", clean_pid, eid, updated, expected_version=ver)
+        except fde_pg_repo.HaStorageError as exc:
+            if exc.code == "version_conflict":
+                raise fde_mcp_host.McpReadonlyError("already_decided", "并发审批冲突：提案已被其他审批人处理") from None
+            raise
+        ev = fde_events.append_event(
+            root,
+            eid,
+            "signoff.recorded",
+            {
+                "scope": "deliverable",
+                "target": f"mcp-proposal:{clean_pid}",
+                "decision": clean_dec,
+                "signature_meaning": "approval" if clean_dec == "approved" else "rejection",
+                "comment": f"[{doc.get('action_type', '')}] {clean_note}"[:480],
+            },
+            actor=actor_email,
+        )
+        updated["decision_event_id"] = str(ev.get("event_id") or "")
+        repo.put_document("mcp_proposal", clean_pid, eid, updated)
+    else:
+        lock_path = root / "fde" / ".fde.lock"
+        with process_file_lock(lock_path):
+            target_file: Path | None = None
+            if engagement_id:
+                cand_eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+                cand = _mcp_proposals_dir(root, cand_eid) / f"{clean_pid}.json"
+                if cand.is_file():
+                    target_file = cand
+            else:
+                eng_root = root / "fde" / "engagements"
+                if eng_root.is_dir():
+                    for cand in sorted(eng_root.glob(f"*/mcp-proposals/{clean_pid}.json")):
+                        if cand.is_file():
+                            target_file = cand
+                            break
+            if target_file is None:
+                raise fde_mcp_host.McpReadonlyError("not_found", f"MCP 提案不存在：{clean_pid}")
+            try:
+                doc = json.loads(target_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise fde_mcp_host.McpReadonlyError("corrupt", f"提案文件损坏：{clean_pid}") from exc
+            if not isinstance(doc, dict):
+                raise fde_mcp_host.McpReadonlyError("corrupt", f"提案格式非法：{clean_pid}")
+            eid = str(doc.get("engagement_id") or "")
+            if actor.engagement_scopes and not actor.allows_engagement(eid):
+                raise fde_mcp_host.McpReadonlyError("engagement_scope_forbidden", "无权审批该项目的 MCP 提案")
+            if str(doc.get("status") or "") != "pending_human_approval":
+                raise fde_mcp_host.McpReadonlyError("already_decided", f"提案 {clean_pid} 已裁决，禁止重复审批")
+            if fde_sec.same_actor_identity(str(doc.get("requested_by") or ""), actor_email):
+                raise fde_mcp_host.McpReadonlyError("sod_violation", "四眼原则：提案发起人不得审批自己提交的 MCP 提案")
+            ev = fde_events.append_event(
+                root,
+                eid,
+                "signoff.recorded",
+                {
+                    "scope": "deliverable",
+                    "target": f"mcp-proposal:{clean_pid}",
+                    "decision": clean_dec,
+                    "signature_meaning": "approval" if clean_dec == "approved" else "rejection",
+                    "comment": f"[{doc.get('action_type', '')}] {clean_note}"[:480],
+                },
+                actor=actor_email,
+            )
+            updated = {
+                **doc,
+                "status": clean_dec,
+                "decided_by": actor_email,
+                "decided_role": str(actor.role or ""),
+                "decision_note": clean_note,
+                "decided_at": decided_at,
+                "decision_event_id": str(ev.get("event_id") or ""),
+                "mutated_delivery_state": False,
+            }
+            atomic_write_json(target_file, updated, ensure_ascii=False, indent=2)
+
+    try:
+        fde_siem.emit_siem_event(
+            {
+                "action": "mcp.proposal.decided",
+                "engagement_id": eid,
+                "proposal_id": clean_pid,
+                "decision": clean_dec,
+                "operator_id": str(actor.operator_id or ""),
+                "event_id": str(updated.get("decision_event_id") or ""),
+            }
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return updated
+
+
+_WORKER_TO_A2A_STATE: dict[str, str] = {
+    "queued": "submitted",
+    "running": "working",
+    "awaiting_review": "input-required",
+    "completed": "completed",
+    "approved": "completed",
+    "failed": "failed",
+    "rejected": "rejected",
+    "cancelled": "canceled",
+    "interrupted": "canceled",
+}
+
+
+def build_a2a_agent_card(origin: str) -> dict[str, Any]:
+    """生成只读标准 A2A `/.well-known/agent-card.json`（零客户名/零项目 ID/零宿主机路径）。"""
+    base = str(origin or "").rstrip("/")
+    res_url = str(os.environ.get(MCP_RESOURCE_URL_ENV, "") or "").strip() or (f"{base}/mcp" if base else "/mcp")
+    return {
+        "schemaVersion": "a2a-agent-card/1.0",
+        "protocolVersion": "0.3.0",
+        "name": "Bandi FDE Core Delivery OS",
+        "description": (
+            "受监管私有化 FDE 交付操作系统：提供零越权只读诊断工具（MCP 2026）、"
+            "受 PEP 门控的 Elicitation 人工审批提案与不可篡改交付事件链观测。"
+        ),
+        "url": f"{base}/api/fde" if base else "/api/fde",
+        "version": "3.5.0",
+        "capabilities": {
+            "streaming": True,
+            "pushNotifications": False,
+            "stateTransitionHistory": True,
+            "readOnlyTaskProjection": True,
+        },
+        "defaultInputModes": ["application/json"],
+        "defaultOutputModes": ["application/json"],
+        "securitySchemes": {
+            "oauth2_bearer": {
+                "type": "oauth2",
+                "resourceMetadataUrl": f"{base}/.well-known/oauth-protected-resource" if base else "/.well-known/oauth-protected-resource",
+                "resource": res_url,
+            },
+            "console_token": {
+                "type": "apiKey",
+                "in": "header",
+                "name": "X-Console-Token",
+            },
+        },
+        "mcp": {
+            "endpoint": res_url,
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "statelessCore": True,
+            "elicitationSupported": True,
+        },
+        "skills": [
+            {
+                "id": "fde_health_and_readiness",
+                "name": "FDE 交付态势与门禁只读观测",
+                "description": "只读查询项目门禁状态、阻塞项、AC 覆盖与客户签收就绪度。",
+                "tags": ["readonly", "governance", "fde"],
+            },
+            {
+                "id": "edge_pii_and_sandbox_inspect",
+                "name": "离线 PII/CSV/SQLite/Git/WASM 隔离预检",
+                "description": "在严格路径囚禁与策略钳制下运行只读边缘检查与确定性 WASM 沙箱。",
+                "tags": ["readonly", "airgap", "rust-edge", "wasm"],
+            },
+            {
+                "id": "pep_delivery_action_proposal",
+                "name": "PEP 门控交付动作提案（需人类四眼审批）",
+                "description": "提交上线复核、证据复核或变更提案，绝不直接改写交付态。",
+                "tags": ["pep", "elicitation", "four-eyes"],
+            },
+        ],
+        "honestBoundaries": {
+            "mutatesCoreDeliveryState": False,
+            "regulatoryCertification": False,
+            "secondStateMachine": False,
+        },
+    }
+
+
+def project_worker_job_to_a2a_task(
+    data_dir: Path,
+    engagement_id: str,
+    run_id: str,
+) -> dict[str, Any]:
+    """将既有 WorkerRuntime 作业纯只读投影为 A2A / MCP Task 标准视图（严守 R1 不造第二状态机）。"""
+    from . import repository as fde_repo
+    from . import worker_runtime as fde_wr
+
+    try:
+        eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        job_path = fde_wr._job_file(Path(data_dir), eid, run_id)
+    except (ValueError, fde_wr.WorkerRuntimeError) as exc:
+        raise fde_mcp_host.McpReadonlyError("invalid", str(exc)) from exc
+
+    ha_repo = fde_repo.active_ha_repository(Path(data_dir))
+    job_doc: dict[str, Any] | None = None
+    if ha_repo is not None:
+        raw = ha_repo.get_document("worker_job", f"{eid}:{run_id}")
+        if isinstance(raw, dict):
+            job_doc = raw
+    elif job_path.is_file():
+        try:
+            raw = json.loads(job_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                job_doc = raw
+        except (OSError, ValueError) as exc:
+            raise fde_mcp_host.McpReadonlyError("corrupt", f"作业记录损坏：{run_id}") from exc
+
+    if job_doc is None:
+        raise fde_mcp_host.McpReadonlyError("not_found", f"未找到作业：{eid}/{run_id}")
+
+    raw_status = str(job_doc.get("status") or "queued").strip().lower()
+    a2a_state = _WORKER_TO_A2A_STATE.get(raw_status, "working")
+    return {
+        "schemaVersion": "bandi-a2a-task-projection/1.0",
+        "id": f"{eid}:{run_id}",
+        "contextId": eid,
+        "runId": str(job_doc.get("run_id") or run_id),
+        "acId": str(job_doc.get("ac_id") or ""),
+        "status": {
+            "state": a2a_state,
+            "sourceWorkerStatus": raw_status,
+            "timestamp": str(job_doc.get("updated_at") or job_doc.get("created_at") or ""),
+            "requiresHumanReview": raw_status == "awaiting_review",
+        },
+        "artifacts": [
+            {
+                "name": "execution_record",
+                "sha256": str(job_doc.get("execution_sha256") or ""),
+                "aiReviewVerdict": str(job_doc.get("ai_review_verdict") or ""),
+            }
+        ]
+        if job_doc.get("execution_sha256")
+        else [],
+        "readOnlyProjection": True,
+    }
+
+
 def _jsonrpc_ok(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
@@ -732,6 +1021,7 @@ def handle_mcp_jsonrpc(
             "capabilities": {
                 "tools": {"listChanged": False},
                 "elicitation": {"modes": ["form"]},
+                "tasks": {"readOnlyProjection": True},
                 "statelessCore": True,
             },
             "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
@@ -760,6 +1050,20 @@ def handle_mcp_jsonrpc(
 
     if method == "tools/list":
         return 200, _jsonrpc_ok(req_id, {"tools": build_mcp_tool_definitions()}), base_hdrs
+
+    if method == "tasks/get":
+        eid = str(params.get("engagement_id") or "").strip()
+        rid = str(params.get("run_id") or "").strip()
+        if not eid or not rid:
+            return 200, _jsonrpc_error(req_id, -32602, "tasks/get 缺少 engagement_id 或 run_id"), base_hdrs
+        if actor.engagement_scopes and not actor.allows_engagement(eid):
+            return 403, _jsonrpc_error(req_id, -32003, "操作员无权查看该 engagement_id 作业"), base_hdrs
+        try:
+            task_view = project_worker_job_to_a2a_task(Path(data_dir), eid, rid)
+        except fde_mcp_host.McpReadonlyError as exc:
+            code_num = -32004 if exc.code == "not_found" else -32602
+            return 200, _jsonrpc_error(req_id, code_num, str(exc), {"code": exc.code}), base_hdrs
+        return 200, _jsonrpc_ok(req_id, {"task": task_view}), base_hdrs
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "").strip()
@@ -972,12 +1276,15 @@ __all__ = [
     "MCP_SESSION_HEADER",
     "MCP_SUPPORTED_PROTOCOL_VERSIONS",
     "McpSessionRegistry",
+    "build_a2a_agent_card",
     "build_mcp_tool_definitions",
     "build_oauth_protected_resource_metadata",
+    "decide_mcp_proposal",
     "handle_mcp_jsonrpc",
     "is_origin_allowed",
     "list_mcp_invocations",
     "list_mcp_proposals",
+    "project_worker_job_to_a2a_task",
     "record_mcp_invocation",
     "record_mcp_proposal",
     "verify_mcp_bearer_audience",
