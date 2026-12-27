@@ -276,9 +276,29 @@ fn verify_ha_event_chain_jsonl(text: &str) -> Result<usize, BackupVerifyFailure>
         let seq = obj
             .get("seq")
             .and_then(|v| v.as_u64())
-            .ok_or_else(|| BackupVerifyFailure::new("corrupt", "event_chain 缺少 seq"))?;
+            .ok_or_else(|| BackupVerifyFailure::new("corrupt", "event_chain 缺少合法整数 seq"))?;
         let prev_h = obj.get("prev_hash").and_then(|v| v.as_str()).unwrap_or("");
         let ev_h = obj.get("event_hash").and_then(|v| v.as_str()).unwrap_or("");
+        let outer_ev_id = obj
+            .get("event_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| BackupVerifyFailure::new("corrupt", "event_chain 缺少 event_id"))?;
+        let outer_ev_type = obj
+            .get("event_type")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| BackupVerifyFailure::new("corrupt", "event_chain 缺少 event_type"))?;
+        let outer_actor = obj
+            .get("actor")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| BackupVerifyFailure::new("corrupt", "event_chain 缺少 actor"))?;
+        let outer_occurred_at = obj
+            .get("occurred_at")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| BackupVerifyFailure::new("corrupt", "event_chain 缺少 occurred_at"))?;
+        let ev_payload_str = obj
+            .get("event_payload_json")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| BackupVerifyFailure::new("corrupt", "event_chain 缺少 event_payload_json"))?;
         let payload_str = obj
             .get("payload_json")
             .and_then(|v| v.as_str())
@@ -301,11 +321,27 @@ fn verify_ha_event_chain_jsonl(text: &str) -> Result<usize, BackupVerifyFailure>
         let rec_obj = rec_val
             .as_object()
             .ok_or_else(|| BackupVerifyFailure::new("corrupt", "event_chain 载荷非对象"))?;
-        let rec_hash = rec_obj.get("hash").and_then(|v| v.as_str()).unwrap_or("");
-        if rec_hash != ev_h {
+        let ev_payload_val = parse_json(ev_payload_str)
+            .map_err(|_| BackupVerifyFailure::new("corrupt", "event_chain event_payload_json 损坏"))?;
+
+        // 强校验外层列与规范 payload_json 载荷完全一致（拦截只改外层列或 event_payload_json 的绕过攻击）
+        let rec_payload_canon = rec_obj
+            .get("payload")
+            .map(JsonValue::to_canonical_json)
+            .unwrap_or_default();
+        if rec_obj.get("sequence").and_then(|v| v.as_u64()) != Some(seq)
+            || rec_obj.get("engagement_id").and_then(|v| v.as_str()) != Some(eid.as_str())
+            || rec_obj.get("event_id").and_then(|v| v.as_str()) != Some(outer_ev_id)
+            || rec_obj.get("event_type").and_then(|v| v.as_str()) != Some(outer_ev_type)
+            || rec_obj.get("actor").and_then(|v| v.as_str()) != Some(outer_actor)
+            || rec_obj.get("occurred_at").and_then(|v| v.as_str()) != Some(outer_occurred_at)
+            || rec_obj.get("prev_hash").and_then(|v| v.as_str()) != Some(prev_h)
+            || rec_obj.get("hash").and_then(|v| v.as_str()) != Some(ev_h)
+            || rec_payload_canon != ev_payload_val.to_canonical_json()
+        {
             return Err(BackupVerifyFailure::new(
                 "integrity_error",
-                format!("bandi_event_chain 项目 {} seq={} event_hash 与载荷不一致", eid, seq),
+                format!("bandi_event_chain 项目 {} seq={} 外层列或 event_payload_json 与规范事件不一致", eid, seq),
             ));
         }
         let mut without_hash = rec_obj.clone();
@@ -322,6 +358,23 @@ fn verify_ha_event_chain_jsonl(text: &str) -> Result<usize, BackupVerifyFailure>
         last_hash_by_eid.insert(eid, ev_h.to_string());
     }
     Ok(count)
+}
+
+fn count_valid_jsonl_objects(text: &str, label: &str) -> Result<usize, BackupVerifyFailure> {
+    let mut rows = 0usize;
+    for (idx, line) in text.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        rows += 1;
+        let val = parse_json(t)
+            .map_err(|_| BackupVerifyFailure::new("corrupt", format!("{} 第 {} 行 JSON 损坏", label, idx + 1)))?;
+        if val.as_object().is_none() {
+            return Err(BackupVerifyFailure::new("corrupt", format!("{} 第 {} 行非对象", label, idx + 1)));
+        }
+    }
+    Ok(rows)
 }
 
 pub fn verify_backup_file(path: &Path) -> Result<JsonValue, BackupVerifyFailure> {
@@ -397,11 +450,34 @@ pub fn verify_backup_file(path: &Path) -> Result<JsonValue, BackupVerifyFailure>
     let format_version = manifest_obj
         .get("format_version")
         .and_then(|v| v.as_u64())
-        .unwrap_or(1);
+        .ok_or_else(|| BackupVerifyFailure::new("corrupt", "备份清单缺少合法整数 format_version"))?;
+    if format_version != 1 && format_version != 2 {
+        return Err(BackupVerifyFailure::new(
+            "corrupt",
+            format!("不支持的备份清单 format_version：{}", format_version),
+        ));
+    }
+    let has_ha_logical = members.keys().any(|k| k.starts_with("ha_logical/"));
     let schema_version = manifest_obj
         .get("schema_version")
         .and_then(|v| v.as_str())
-        .unwrap_or("bandi_fde_file_backup/1.0");
+        .unwrap_or(if format_version == 1 {
+            "bandi_fde_file_backup/1.0"
+        } else {
+            ""
+        });
+    if has_ha_logical && !(format_version == 2 && schema_version == HA_LOGICAL_SCHEMA) {
+        return Err(BackupVerifyFailure::new(
+            "corrupt",
+            "检测到 ha_logical/ 成员但清单版本/契约非 v2 HA 逻辑快照（拦截降级绕过）",
+        ));
+    }
+    if format_version == 2 && schema_version != HA_LOGICAL_SCHEMA {
+        return Err(BackupVerifyFailure::new(
+            "corrupt",
+            "format_version=2 缺少合法 HA 逻辑快照 schema_version",
+        ));
+    }
     let storage_backend = manifest_obj
         .get("storage_backend")
         .and_then(|v| v.as_str())
@@ -411,7 +487,7 @@ pub fn verify_backup_file(path: &Path) -> Result<JsonValue, BackupVerifyFailure>
     let mut events_verified = 0usize;
     let mut engagements_count = 0usize;
 
-    if format_version == 2 && schema_version == HA_LOGICAL_SCHEMA {
+    if format_version == 2 {
         for req_tbl in REQUIRED_HA_TABLES {
             if !members.contains_key(*req_tbl) {
                 return Err(BackupVerifyFailure::new(
@@ -429,6 +505,39 @@ pub fn verify_backup_file(path: &Path) -> Result<JsonValue, BackupVerifyFailure>
         let ev_text = std::str::from_utf8(members.get("ha_logical/bandi_event_chain.jsonl").unwrap())
             .map_err(|_| BackupVerifyFailure::new("corrupt", "event_chain JSONL 非 UTF-8"))?;
         events_verified = verify_ha_event_chain_jsonl(ev_text)?;
+
+        let jobs_text = std::str::from_utf8(members.get("ha_logical/bandi_distributed_jobs.jsonl").unwrap())
+            .map_err(|_| BackupVerifyFailure::new("corrupt", "distributed_jobs JSONL 非 UTF-8"))?;
+        let jobs_rows = count_valid_jsonl_objects(jobs_text, "bandi_distributed_jobs")?;
+
+        let run_ev_text = std::str::from_utf8(members.get("ha_logical/bandi_run_events.jsonl").unwrap())
+            .map_err(|_| BackupVerifyFailure::new("corrupt", "run_events JSONL 非 UTF-8"))?;
+        let run_ev_rows = count_valid_jsonl_objects(run_ev_text, "bandi_run_events")?;
+
+        // 若清单携带 table_counts，强校验四表行数完全一致
+        if let Some(tc_val) = manifest_obj.get("table_counts") {
+            let tc_obj = tc_val
+                .as_object()
+                .ok_or_else(|| BackupVerifyFailure::new("corrupt", "table_counts 非对象"))?;
+            let actual_counts: [(&str, usize); 4] = [
+                ("bandi_kv_documents", kv_rows),
+                ("bandi_event_chain", events_verified),
+                ("bandi_distributed_jobs", jobs_rows),
+                ("bandi_run_events", run_ev_rows),
+            ];
+            for (tbl_name, actual_n) in actual_counts {
+                let decl_n = tc_obj
+                    .get(tbl_name)
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| BackupVerifyFailure::new("integrity_error", format!("table_counts 缺少 {}", tbl_name)))?;
+                if decl_n != actual_n as u64 {
+                    return Err(BackupVerifyFailure::new(
+                        "integrity_error",
+                        format!("table_counts.{} 不一致：声明 {} 实际 {}", tbl_name, decl_n, actual_n),
+                    ));
+                }
+            }
+        }
     }
 
     let mut out = BTreeMap::new();
@@ -527,8 +636,17 @@ mod tests {
             eng_sha
         );
 
+        let mut ev_inner = BTreeMap::new();
+        ev_inner.insert("note".to_string(), json_str("created"));
+        let ev_inner_json = JsonValue::Object(ev_inner.clone()).to_canonical_json();
+
         let mut ev_no_hash = BTreeMap::new();
+        ev_no_hash.insert("actor".to_string(), json_str("lead@pharma.example"));
         ev_no_hash.insert("engagement_id".to_string(), json_str("e1"));
+        ev_no_hash.insert("event_id".to_string(), json_str("evt_001"));
+        ev_no_hash.insert("event_type".to_string(), json_str("engagement_created"));
+        ev_no_hash.insert("occurred_at".to_string(), json_str("2026-12-27T00:00:00Z"));
+        ev_no_hash.insert("payload".to_string(), JsonValue::Object(ev_inner));
         ev_no_hash.insert("prev_hash".to_string(), json_str(ZERO_HASH));
         ev_no_hash.insert("sequence".to_string(), json_u64(1));
         let ev_hash = sha256_hex(JsonValue::Object(ev_no_hash.clone()).to_canonical_json().as_bytes());
@@ -536,12 +654,17 @@ mod tests {
         ev_with_hash.insert("hash".to_string(), json_str(&ev_hash));
         let ev_payload_json = JsonValue::Object(ev_with_hash).to_canonical_json();
         let mut ev_row = BTreeMap::new();
+        ev_row.insert("actor".to_string(), json_str("lead@pharma.example"));
         ev_row.insert("engagement_id".to_string(), json_str("e1"));
         ev_row.insert("event_hash".to_string(), json_str(&ev_hash));
+        ev_row.insert("event_id".to_string(), json_str("evt_001"));
+        ev_row.insert("event_payload_json".to_string(), json_str(&ev_inner_json));
+        ev_row.insert("event_type".to_string(), json_str("engagement_created"));
+        ev_row.insert("occurred_at".to_string(), json_str("2026-12-27T00:00:00Z"));
         ev_row.insert("payload_json".to_string(), json_str(&ev_payload_json));
         ev_row.insert("prev_hash".to_string(), json_str(ZERO_HASH));
         ev_row.insert("seq".to_string(), json_u64(1));
-        let ev_line = format!("{}\n", JsonValue::Object(ev_row).to_canonical_json());
+        let ev_line = format!("{}\n", JsonValue::Object(ev_row.clone()).to_canonical_json());
 
         let mut members: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         members.insert("ha_logical/bandi_kv_documents.jsonl".to_string(), kv_line.into_bytes());
@@ -549,65 +672,84 @@ mod tests {
         members.insert("ha_logical/bandi_distributed_jobs.jsonl".to_string(), Vec::new());
         members.insert("ha_logical/bandi_run_events.jsonl".to_string(), Vec::new());
 
-        let mut files_meta = BTreeMap::new();
-        for (k, v) in &members {
+        let build_zip = |m_in: &BTreeMap<String, Vec<u8>>, fmt_val: JsonValue, tc_override: Option<u64>| -> Vec<u8> {
+            let mut m = m_in.clone();
+            m.remove(BACKUP_MANIFEST);
             let mut fm = BTreeMap::new();
-            fm.insert("bytes".to_string(), json_u64(v.len() as u64));
-            fm.insert("sha256".to_string(), json_str(&sha256_hex(v)));
-            files_meta.insert(k.clone(), JsonValue::Object(fm));
-        }
-        let bundle_sha = sha256_hex(JsonValue::Object(files_meta.clone()).to_canonical_json().as_bytes());
-        let mut man = BTreeMap::new();
-        man.insert("bundle_sha256".to_string(), json_str(&bundle_sha));
-        man.insert("files".to_string(), JsonValue::Object(files_meta));
-        man.insert("format_version".to_string(), json_u64(2));
-        man.insert("kind".to_string(), json_str("bandi_fde_data_backup"));
-        man.insert("schema_version".to_string(), json_str(HA_LOGICAL_SCHEMA));
-        man.insert("storage_backend".to_string(), json_str("postgres"));
-        members.insert(
-            BACKUP_MANIFEST.to_string(),
-            JsonValue::Object(man).to_canonical_json().into_bytes(),
-        );
+            for (k, v) in &m {
+                let mut f = BTreeMap::new();
+                f.insert("bytes".to_string(), json_u64(v.len() as u64));
+                f.insert("sha256".to_string(), json_str(&sha256_hex(v)));
+                fm.insert(k.clone(), JsonValue::Object(f));
+            }
+            let bsha = sha256_hex(JsonValue::Object(fm.clone()).to_canonical_json().as_bytes());
+            let mut tc = BTreeMap::new();
+            tc.insert("bandi_kv_documents".to_string(), json_u64(tc_override.unwrap_or(1)));
+            tc.insert("bandi_event_chain".to_string(), json_u64(1));
+            tc.insert("bandi_distributed_jobs".to_string(), json_u64(0));
+            tc.insert("bandi_run_events".to_string(), json_u64(0));
+            let mut man = BTreeMap::new();
+            man.insert("bundle_sha256".to_string(), json_str(&bsha));
+            man.insert("files".to_string(), JsonValue::Object(fm));
+            man.insert("format_version".to_string(), fmt_val);
+            man.insert("kind".to_string(), json_str("bandi_fde_data_backup"));
+            man.insert("schema_version".to_string(), json_str(HA_LOGICAL_SCHEMA));
+            man.insert("storage_backend".to_string(), json_str("postgres"));
+            man.insert("table_counts".to_string(), JsonValue::Object(tc));
+            m.insert(
+                BACKUP_MANIFEST.to_string(),
+                JsonValue::Object(man).to_canonical_json().into_bytes(),
+            );
+            make_store_zip(&m)
+        };
 
         let zip_ok = base.join("ok.zip");
-        fs::File::create(&zip_ok).unwrap().write_all(&make_store_zip(&members)).unwrap();
+        fs::File::create(&zip_ok).unwrap().write_all(&build_zip(&members, json_u64(2), None)).unwrap();
         let res = verify_backup_file(&zip_ok).unwrap();
         let js = res.to_canonical_json();
         assert!(js.contains("\"ok\":true"));
         assert!(js.contains("\"kv_rows_verified\":1"));
         assert!(js.contains("\"events_verified\":1"));
 
-        // Tamper kv payload_json while re-signing manifest -> must fail payload_sha256 check!
+        // 1) Tamper kv payload_json while re-signing manifest -> must fail payload_sha256 check!
         let mut tampered_members = members.clone();
-        tampered_members.remove(BACKUP_MANIFEST);
         let bad_kv = format!(
             "{{\"doc_key\":\"e1\",\"engagement_id\":\"e1\",\"namespace\":\"engagement\",\"payload_json\":\"{{\\\"engagement_id\\\":\\\"e1\\\",\\\"title\\\":\\\"HACKED\\\"}}\",\"payload_sha256\":\"{}\",\"version\":1}}\n",
             eng_sha
         );
         tampered_members.insert("ha_logical/bandi_kv_documents.jsonl".to_string(), bad_kv.into_bytes());
-        let mut fm2 = BTreeMap::new();
-        for (k, v) in &tampered_members {
-            let mut m = BTreeMap::new();
-            m.insert("bytes".to_string(), json_u64(v.len() as u64));
-            m.insert("sha256".to_string(), json_str(&sha256_hex(v)));
-            fm2.insert(k.clone(), JsonValue::Object(m));
-        }
-        let bsha2 = sha256_hex(JsonValue::Object(fm2.clone()).to_canonical_json().as_bytes());
-        let mut man2 = BTreeMap::new();
-        man2.insert("bundle_sha256".to_string(), json_str(&bsha2));
-        man2.insert("files".to_string(), JsonValue::Object(fm2));
-        man2.insert("format_version".to_string(), json_u64(2));
-        man2.insert("kind".to_string(), json_str("bandi_fde_data_backup"));
-        man2.insert("schema_version".to_string(), json_str(HA_LOGICAL_SCHEMA));
-        man2.insert("storage_backend".to_string(), json_str("postgres"));
-        tampered_members.insert(
-            BACKUP_MANIFEST.to_string(),
-            JsonValue::Object(man2).to_canonical_json().into_bytes(),
+        let zip_bad = base.join("bad_kv.zip");
+        fs::File::create(&zip_bad).unwrap().write_all(&build_zip(&tampered_members, json_u64(2), None)).unwrap();
+        assert_eq!(verify_backup_file(&zip_bad).unwrap_err().code, "integrity_error");
+
+        // 2) Downgrade format_version to 1 or float 2.0 on ha_logical backup -> MUST reject (corrupt)!
+        let zip_down1 = base.join("downgrade_v1.zip");
+        fs::File::create(&zip_down1).unwrap().write_all(&build_zip(&members, json_u64(1), None)).unwrap();
+        assert_eq!(verify_backup_file(&zip_down1).unwrap_err().code, "corrupt");
+
+        let zip_down_float = base.join("downgrade_float.zip");
+        fs::File::create(&zip_down_float)
+            .unwrap()
+            .write_all(&build_zip(&members, JsonValue::Number("2.0".to_string()), None))
+            .unwrap();
+        assert_eq!(verify_backup_file(&zip_down_float).unwrap_err().code, "corrupt");
+
+        // 3) Tamper outer event_payload_json while leaving payload_json intact -> MUST reject!
+        let mut bad_ev_row = ev_row;
+        bad_ev_row.insert("event_payload_json".to_string(), json_str("{\"note\":\"FORGED\"}"));
+        let mut tampered_ev = members.clone();
+        tampered_ev.insert(
+            "ha_logical/bandi_event_chain.jsonl".to_string(),
+            format!("{}\n", JsonValue::Object(bad_ev_row).to_canonical_json()).into_bytes(),
         );
-        let zip_bad = base.join("bad.zip");
-        fs::File::create(&zip_bad).unwrap().write_all(&make_store_zip(&tampered_members)).unwrap();
-        let err = verify_backup_file(&zip_bad).unwrap_err();
-        assert_eq!(err.code, "integrity_error");
+        let zip_bad_ev = base.join("bad_ev_outer.zip");
+        fs::File::create(&zip_bad_ev).unwrap().write_all(&build_zip(&tampered_ev, json_u64(2), None)).unwrap();
+        assert_eq!(verify_backup_file(&zip_bad_ev).unwrap_err().code, "integrity_error");
+
+        // 4) Forged table_counts -> MUST reject!
+        let zip_bad_tc = base.join("bad_tc.zip");
+        fs::File::create(&zip_bad_tc).unwrap().write_all(&build_zip(&members, json_u64(2), Some(99))).unwrap();
+        assert_eq!(verify_backup_file(&zip_bad_tc).unwrap_err().code, "integrity_error");
 
         let _ = fs::remove_dir_all(&base);
     }

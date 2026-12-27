@@ -37,6 +37,7 @@ from . import governance_tier as fde_tier
 from . import mcp_readonly_host as fde_mcp_host
 from . import otel_genai_metrics
 from . import plugin_mount as fde_plugin_mount
+from . import rate_limit as fde_rate_limit
 from . import security_primitives as fde_sec
 from . import siem_sink as fde_siem
 from . import store as fde_store
@@ -52,10 +53,13 @@ MCP_NAME_HEADER = "Mcp-Name"
 MCP_MODE_HEADER = "X-Bandi-Mcp-Mode"
 MCP_ALLOWED_ORIGINS_ENV = "BANDI_MCP_ALLOWED_ORIGINS"
 MCP_RESOURCE_URL_ENV = "BANDI_MCP_RESOURCE_URL"
+MCP_ALLOW_CONSOLE_AUD_ENV = "BANDI_MCP_ALLOW_CONSOLE_AUD"
 MCP_SESSION_TTL_SECONDS = 4 * 3600
 _MAX_SESSIONS = 512
 _MAX_SESSIONS_PER_OPERATOR = 32
 _INVOCATION_LOG_LOCK = threading.Lock()
+_PROPOSAL_RATE_LIMITER = fde_rate_limit.SlidingWindowRateLimiter()
+_PROPOSAL_RATE_LIMIT_PER_MIN = 20
 _PROPOSAL_ALLOWED_ACTIONS: frozenset[str] = frozenset(
     {"request_go_live_review", "request_evidence_review", "request_change_proposal"}
 )
@@ -278,9 +282,11 @@ def verify_mcp_bearer_audience(
             if isinstance(item, str) and item.strip():
                 aud_values.append(item.strip().rstrip("/"))
     accepted = {expected_resource}
-    sso_aud = str(environ.get("BANDI_SSO_AUDIENCE", "") or "").strip().rstrip("/")
-    if sso_aud:
-        accepted.add(sso_aud)
+    allow_console = str(environ.get(MCP_ALLOW_CONSOLE_AUD_ENV, "") or "").strip().lower() in ("1", "true", "yes", "on")
+    if allow_console:
+        sso_aud = str(environ.get("BANDI_SSO_AUDIENCE", "") or "").strip().rstrip("/")
+        if sso_aud:
+            accepted.add(sso_aud)
     if any(val in accepted for val in aud_values):
         return True, "ok"
     return False, "audience_mismatch"
@@ -579,7 +585,7 @@ def build_mcp_tool_definitions() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
             "annotations": {
-                "readOnlyHint": True,
+                "readOnlyHint": False,
                 "destructiveHint": False,
                 "openWorldHint": False,
                 "requiresHumanApproval": True,
@@ -708,7 +714,9 @@ def handle_mcp_jsonrpc(
     if clean_hdr_method and clean_hdr_method != method:
         return 400, _jsonrpc_error(req_id, -32600, "Mcp-Method 请求头与 JSON-RPC method 不一致"), {}
     clean_hdr_name = str(header_name or "").strip()
-    if clean_hdr_name and method == "tools/call":
+    if clean_hdr_name:
+        if method != "tools/call":
+            return 400, _jsonrpc_error(req_id, -32600, "非 tools/call 请求禁止携带 Mcp-Name 请求头"), {}
         body_tool_name = str(params.get("name") or "").strip()
         if clean_hdr_name != body_tool_name:
             return 400, _jsonrpc_error(req_id, -32600, "Mcp-Name 请求头与 tools/call params.name 不一致"), {}
@@ -803,6 +811,44 @@ def handle_mcp_jsonrpc(
             if tool_name == "bandi_engagement_health_summary":
                 structured = _run_engagement_health_summary(Path(data_dir), eid)
             elif tool_name == "bandi_propose_delivery_action":
+                if not actor.can_write:
+                    otel_genai_metrics.METRICS.record_mcp_tool(
+                        tool_name=tool_name, status="blocked", duration_s=0.0, transport="mcp_streamable_http"
+                    )
+                    record_mcp_invocation(
+                        Path(data_dir),
+                        actor=actor,
+                        session_id=session_id,
+                        engagement_id=eid,
+                        tool_name=tool_name,
+                        status="blocked",
+                        duration_ms=0,
+                        error_code="write_role_required",
+                    )
+                    return 403, _jsonrpc_error(req_id, -32003, "只读角色无权发起 MCP 审批提案"), call_hdrs
+                actor_rl_key = str(actor.operator_id or actor.email or "anon")
+                allowed_rl, _retry_after = _PROPOSAL_RATE_LIMITER.check(
+                    "mcp_propose",
+                    actor_rl_key,
+                    data_dir=data_dir,
+                    limit=_PROPOSAL_RATE_LIMIT_PER_MIN,
+                )
+                if not allowed_rl:
+                    otel_genai_metrics.METRICS.record_mcp_tool(
+                        tool_name=tool_name, status="blocked", duration_s=0.0, transport="mcp_streamable_http"
+                    )
+                    record_mcp_invocation(
+                        Path(data_dir),
+                        actor=actor,
+                        session_id=session_id,
+                        engagement_id=eid,
+                        tool_name=tool_name,
+                        status="blocked",
+                        duration_ms=0,
+                        error_code="rate_limited",
+                    )
+                    return 429, _jsonrpc_error(req_id, -32029, "提案提交过于频繁，请稍后再试"), call_hdrs
+                _PROPOSAL_RATE_LIMITER.record_failure("mcp_propose", actor_rl_key, data_dir=data_dir)
                 structured = record_mcp_proposal(
                     Path(data_dir),
                     actor=actor,
@@ -888,6 +934,26 @@ def handle_mcp_jsonrpc(
                         "isError": True,
                     },
                 ),
+                call_hdrs,
+            )
+        except Exception:  # noqa: BLE001 - 严禁存储/IO 异常冒泡为非 JSON-RPC 500 并漏记调用流水
+            elapsed = time.monotonic() - started
+            otel_genai_metrics.METRICS.record_mcp_tool(
+                tool_name=tool_name, status="error", duration_s=elapsed, transport="mcp_streamable_http"
+            )
+            record_mcp_invocation(
+                Path(data_dir),
+                actor=actor,
+                session_id=session_id,
+                engagement_id=eid,
+                tool_name=tool_name,
+                status="error",
+                duration_ms=int(elapsed * 1000),
+                error_code="internal_error",
+            )
+            return (
+                200,
+                _jsonrpc_error(req_id, -32603, "Internal MCP execution error"),
                 call_hdrs,
             )
 

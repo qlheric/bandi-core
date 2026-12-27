@@ -13,6 +13,11 @@ spec:
     spec:
       backoffLimit: 1
       template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: bandi-fde-patrol
+            app.kubernetes.io/component: cronjob
+            {{- include "bandi-fde.labels" . | nindent 12 }}
         spec:
           restartPolicy: OnFailure
           automountServiceAccountToken: false
@@ -72,6 +77,9 @@ spec:
 {{- end }}
 ---
 {{- if .Values.cronjobs.backup.enabled }}
+{{- if and (eq .Values.storageBackend "postgres") (not .Values.storage.enabled) (not .Values.backupStorage.enabled) }}
+{{- fail "cronjobs.backup.enabled=true in postgres mode requires backupStorage.enabled=true or storage.enabled=true so backups persist beyond Job exit" }}
+{{- end }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -86,6 +94,11 @@ spec:
     spec:
       backoffLimit: 1
       template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: bandi-fde-backup
+            app.kubernetes.io/component: cronjob
+            {{- include "bandi-fde.labels" . | nindent 12 }}
         spec:
           restartPolicy: OnFailure
           automountServiceAccountToken: false
@@ -133,7 +146,10 @@ spec:
                   mountPath: /tmp
           volumes:
             - name: data
-              {{- if or (eq .Values.storageBackend "file") .Values.storage.enabled }}
+              {{- if .Values.backupStorage.enabled }}
+              persistentVolumeClaim:
+                claimName: {{ include "bandi-fde.backupClaimName" . }}
+              {{- else if or (eq .Values.storageBackend "file") .Values.storage.enabled }}
               persistentVolumeClaim:
                 claimName: {{ include "bandi-fde.claimName" . }}
               {{- else }}
@@ -142,5 +158,5 @@ spec:
               {{- end }}
             - name: tmp
               emptyDir:
-                sizeLimit: 64Mi
+                sizeLimit: 256Mi
 {{- end }}

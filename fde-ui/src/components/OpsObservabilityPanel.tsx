@@ -21,7 +21,7 @@ import type {
 
 type OpsTab = 'dr' | 'mcp' | 'edge' | 'index'
 
-const MAX_VERIFY_FILE_BYTES = 12 * 1024 * 1024
+const MAX_VERIFY_FILE_BYTES = 11 * 1024 * 1024
 
 function bytesToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer)
@@ -139,7 +139,7 @@ export function OpsObservabilityPanel({
     ev.target.value = ''
     if (!file) return
     if (file.size === 0 || file.size > MAX_VERIFY_FILE_BYTES) {
-      setVerifyErr('归档体积须在 1 字节至 12 MiB 之间')
+      setVerifyErr('归档体积须在 1 字节至 11 MiB 之间（适配 Base64 传输上限）')
       return
     }
     setVerifyBusy(true)

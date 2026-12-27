@@ -100,8 +100,13 @@ def test_ha_streaming_logical_backup_restore_drill_and_tamper_negative(
 
         repo = fde_repo.active_ha_repository(data_dir)
         assert repo is not None
-        # 写入一条易失会话（绝不可进入离线逻辑备份 ZIP）
-        repo.put_document("browser_session", "sess-live-secret", "__auth__", {"secret_marker": "live-session-no-export"})
+        # 写入真实易失会话与邀请令牌（browser_auth / portal_invite）及本地 blobs/.sessions，绝不可进入离线逻辑备份 ZIP
+        repo.put_document("browser_auth", "sess-live-secret", "__auth__", {"token_hash": "live-session-no-export"})
+        repo.put_document("portal_invite", "inv-live-secret", "eng-v34-dr", {"invite_hash": "live-invite-no-export"})
+        (data_dir / "fde" / ".sessions").mkdir(parents=True, exist_ok=True)
+        (data_dir / "fde" / ".sessions" / "ephemeral.json").write_text('{"secret":"no-export"}', encoding="utf-8")
+        (data_dir / "fde" / "blobs").mkdir(parents=True, exist_ok=True)
+        (data_dir / "fde" / "blobs" / "large.bin").write_bytes(b"blob-data-excluded-from-logical-zip")
         repo.enqueue_job(
             "eng-v34-dr",
             "drill",
@@ -119,11 +124,15 @@ def test_ha_streaming_logical_backup_restore_drill_and_tamper_negative(
         assert bk["table_counts"]["bandi_distributed_jobs"] == 1
         assert bk["table_counts"]["bandi_run_events"] == 1
 
-        # 断言易失会话绝未落入备份 ZIP
+        # 断言真实易失会话、邀请令牌与 .sessions/blobs 绝未落入备份 ZIP
         with zipfile.ZipFile(out_zip, "r") as zf:
+            names_in_zip = set(zf.namelist())
             kv_raw = zf.read("ha_logical/bandi_kv_documents.jsonl").decode("utf-8")
             assert "live-session-no-export" not in kv_raw
-            assert "browser_session" not in kv_raw
+            assert "live-invite-no-export" not in kv_raw
+            assert "browser_auth" not in kv_raw
+            assert "portal_invite" not in kv_raw
+            assert not any(n.startswith("fde/.sessions/") or n.startswith("fde/blobs/") for n in names_in_zip)
 
         # 沙箱恢复演练必须全绿
         drill = airgap_ops.verify_and_restore_drill(out_zip, tmp_path / "sandbox_ok")
@@ -168,6 +177,48 @@ def test_ha_streaming_logical_backup_restore_drill_and_tamper_negative(
         assert bad_drill["corrupt_items"]
         bad_ver = edge_bridge.verify_backup_archive(tampered_zip)
         assert bad_ver["ok"] is False
+
+        # 阴性对照 2：HA 逻辑备份降级伪装为 format_version=1 或浮点 2.0 -> Python 演练与 Rust 验真均必须 fail-closed
+        for bad_tag, bad_fmt in (("v1_downgrade", 1), ("float_downgrade", 2.0)):
+            dg_zip = tmp_path / f"ha_backup_{bad_tag}.zip"
+            with zipfile.ZipFile(out_zip, "r") as src_zf:
+                dg_members = {n: src_zf.read(n) for n in src_zf.namelist()}
+            dg_man = json.loads(dg_members[airgap_ops.BACKUP_MANIFEST].decode("utf-8"))
+            dg_man["format_version"] = bad_fmt
+            dg_members[airgap_ops.BACKUP_MANIFEST] = json.dumps(dg_man, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            with zipfile.ZipFile(dg_zip, "w", compression=zipfile.ZIP_DEFLATED) as dst_zf:
+                for k, v in dg_members.items():
+                    dst_zf.writestr(k, v)
+            with pytest.raises(airgap_ops.AirgapOpsError) as exc_info:
+                airgap_ops.verify_and_restore_drill(dg_zip, tmp_path / f"sandbox_{bad_tag}")
+            assert exc_info.value.code == "corrupt"
+            assert edge_bridge.verify_backup_archive(dg_zip)["ok"] is False
+
+        # 阴性对照 3：仅篡改 event_chain 外层 event_payload_json（不动 payload_json）-> Python 演练与 Rust 验真均必须拒绝
+        ev_outer_zip = tmp_path / "ha_backup_ev_outer.zip"
+        with zipfile.ZipFile(out_zip, "r") as src_zf:
+            eo_members = {n: src_zf.read(n) for n in src_zf.namelist()}
+        eo_man = json.loads(eo_members[airgap_ops.BACKUP_MANIFEST].decode("utf-8"))
+        eo_lines = eo_members["ha_logical/bandi_event_chain.jsonl"].decode("utf-8").splitlines()
+        eo_row = json.loads(eo_lines[0])
+        eo_row["event_payload_json"] = json.dumps({"forged": True}, separators=(",", ":"))
+        eo_lines[0] = json.dumps(eo_row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        new_eo_bytes = ("\n".join(eo_lines) + "\n").encode("utf-8")
+        eo_members["ha_logical/bandi_event_chain.jsonl"] = new_eo_bytes
+        eo_man["files"]["ha_logical/bandi_event_chain.jsonl"] = {
+            "sha256": hashlib.sha256(new_eo_bytes).hexdigest(),
+            "bytes": len(new_eo_bytes),
+        }
+        eo_man["bundle_sha256"] = hashlib.sha256(
+            json.dumps(eo_man["files"], sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        eo_members[airgap_ops.BACKUP_MANIFEST] = json.dumps(eo_man, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        with zipfile.ZipFile(ev_outer_zip, "w", compression=zipfile.ZIP_DEFLATED) as dst_zf:
+            for k, v in eo_members.items():
+                dst_zf.writestr(k, v)
+        eo_drill = airgap_ops.verify_and_restore_drill(ev_outer_zip, tmp_path / "sandbox_ev_outer")
+        assert eo_drill["drill_passed"] is False
+        assert edge_bridge.verify_backup_archive(ev_outer_zip)["ok"] is False
     finally:
         fde_repo.reset_active_repository_cache()
 
@@ -425,3 +476,234 @@ def test_rust_edge_v22_hmac_support_bundle_scan_log_and_system_api(
     )
     assert r_cli_vf.returncode == 0
     assert json.loads(r_cli_vf.stdout)["ok"] is True
+
+    # 5) scripts/bandi.py up --profile enterprise --dry-run（实跑 run_preflight）与 backup 异常码实测（闭合双模型红队发现 #1/#5）
+    r_pre = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts" / "bandi.py"),
+            "up",
+            "--profile",
+            "enterprise",
+            "--data-dir",
+            str(tmp_path),
+            "--dry-run",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_pre.returncode in (0, 2)
+    pre_payload = json.loads(r_pre.stdout)
+    assert pre_payload.get("profile") == "enterprise"
+    if r_pre.returncode == 2:
+        assert pre_payload.get("error") == "enterprise_preflight_failed"
+        assert "checks" in (pre_payload.get("preflight") or {})
+
+    empty_dir = tmp_path / "empty_no_fde"
+    empty_dir.mkdir()
+    r_bk_err = subprocess.run(
+        [sys.executable, str(repo_root / "scripts" / "bandi.py"), "backup", "--data-dir", str(empty_dir), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_bk_err.returncode == 2
+    assert json.loads(r_bk_err.stdout)["ok"] is False
+
+
+def test_v34_redteam_hardening_rfc8707_rbac_ssrf_pem_helm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """双模型红队全闭环专项回归：纯 RFC 8707 JWT 隔离、只读角色阻断、SIEM 重定向拦截、跨 32K PEM 脱敏与 Helm 契约。"""
+    _seed_ha_engagement(tmp_path, "eng-rt34")
+    tok_path = tmp_path / "console" / "token"
+    tok_path.parent.mkdir(parents=True, exist_ok=True)
+    tok_path.write_text("tok-rt34-master", encoding="utf-8")
+
+    hs_secret = "unit-test-hs256-secret-key-for-rt34-32b"
+    monkeypatch.setenv("BANDI_SSO_MODE", "oidc_hs256")
+    monkeypatch.setenv("BANDI_SSO_HS256_SECRET", hs_secret)
+    monkeypatch.setenv("BANDI_SSO_ISSUER", "https://idp.pharma.example")
+    monkeypatch.setenv("BANDI_SSO_AUDIENCE", "bandi-fde-console")
+    monkeypatch.setenv(fde_mcp_http.MCP_RESOURCE_URL_ENV, "https://bandi.pharma.example/mcp")
+
+    app = http_app.FdeApp(data_dir=tmp_path, token_path=tok_path, require_read_auth=True)
+    client = TestClient(asgi_app.create_asgi_app(app, portal_only=False))
+
+    # 1) 纯 RFC 8707 MCP 受众 JWT（不带 X-Console-Token）可直通 /mcp，而普通 Console 受众 JWT 被严格 401 隔离
+    mcp_only_jwt = sso_oidc.mint_hs256_jwt(
+        {
+            "sub": "u-mcp-only",
+            "email": "lead@pharma.example",
+            "role": "fde_lead",
+            "iss": "https://idp.pharma.example",
+            "aud": "https://bandi.pharma.example/mcp",
+            "exp": int(time.time()) + 300,
+        },
+        hs_secret,
+    )
+    console_only_jwt = sso_oidc.mint_hs256_jwt(
+        {
+            "sub": "u-console-only",
+            "email": "lead@pharma.example",
+            "role": "fde_lead",
+            "iss": "https://idp.pharma.example",
+            "aud": "bandi-fde-console",
+            "exp": int(time.time()) + 300,
+        },
+        hs_secret,
+    )
+    reviewer_mcp_jwt = sso_oidc.mint_hs256_jwt(
+        {
+            "sub": "u-rev-mcp",
+            "email": "reviewer@pharma.example",
+            "role": "reviewer",
+            "iss": "https://idp.pharma.example",
+            "aud": "https://bandi.pharma.example/mcp",
+            "exp": int(time.time()) + 300,
+        },
+        hs_secret,
+    )
+
+    r_mcp_ok = client.post(
+        "/mcp",
+        headers={"Authorization": f"Bearer {mcp_only_jwt}"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+    )
+    assert r_mcp_ok.status_code == 200
+
+    r_console_denied = client.post(
+        "/mcp",
+        headers={"Authorization": f"Bearer {console_only_jwt}"},
+        json={"jsonrpc": "2.0", "id": 2, "method": "ping"},
+    )
+    assert r_console_denied.status_code == 401
+
+    # 2) 非 tools/call 方法携带 Mcp-Name 路由头必须 400 阻断
+    r_bad_name_hdr = client.post(
+        "/mcp",
+        headers={"Authorization": f"Bearer {mcp_only_jwt}", "Mcp-Method": "ping", "Mcp-Name": "bandi_propose_delivery_action"},
+        json={"jsonrpc": "2.0", "id": 3, "method": "ping"},
+    )
+    assert r_bad_name_hdr.status_code == 400
+
+    # 3) 只读 reviewer 角色调用 bandi_propose_delivery_action 必须 403 阻断；同时验证 /api/fde/system/verify-archive 403 门禁
+    r_rev_prop = client.post(
+        "/mcp",
+        headers={"Authorization": f"Bearer {reviewer_mcp_jwt}"},
+        json={
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "bandi_propose_delivery_action",
+                "arguments": {"engagement_id": "eng-rt34", "action_type": "request_go_live_review", "summary": "test"},
+            },
+        },
+    )
+    assert r_rev_prop.status_code == 403
+
+    r_rev_verify = client.post(
+        "/api/fde/system/verify-archive",
+        headers={"Authorization": f"Bearer {console_only_jwt}"},
+        json={"filename": "x.zip", "content_base64": base64.b64encode(b"notazip").decode("ascii")},
+    )
+    # console_only_jwt 是 fde_lead 可通过；reviewer 角色不可通过
+    assert r_rev_verify.status_code == 200
+    reviewer_console_jwt = sso_oidc.mint_hs256_jwt(
+        {
+            "sub": "u-rev-con",
+            "email": "reviewer@pharma.example",
+            "role": "reviewer",
+            "iss": "https://idp.pharma.example",
+            "aud": "bandi-fde-console",
+            "exp": int(time.time()) + 300,
+        },
+        hs_secret,
+    )
+    r_rev_verify_403 = client.post(
+        "/api/fde/system/verify-archive",
+        headers={"Authorization": f"Bearer {reviewer_console_jwt}"},
+        json={"filename": "x.zip", "content_base64": base64.b64encode(b"notazip").decode("ascii")},
+    )
+    assert r_rev_verify_403.status_code == 403
+
+    # 4) SIEM Webhook 302 重定向拦截（防 SSRF 跳转）
+    redirect_hits: list[str] = []
+
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            redirect_hits.append(self.path)
+            if self.path == "/start":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/secret-target")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
+
+    rsrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    rport = rsrv.server_address[1]
+    rth = threading.Thread(target=rsrv.serve_forever, daemon=True)
+    rth.start()
+    try:
+        siem_sink._DISPATCHER.reset_for_tests()
+        ok = siem_sink.emit_siem_event(
+            {"action": "v34.ssrf.redirect"},
+            env={"BANDI_SIEM_WEBHOOK_URL": f"http://127.0.0.1:{rport}/start", "BANDI_SIEM_ASYNC": "0"},
+        )
+        assert ok is False
+        assert redirect_hits and all(p == "/start" for p in redirect_hits)
+        assert "/secret-target" not in redirect_hits
+    finally:
+        rsrv.shutdown()
+        rsrv.server_close()
+
+    # 5) Python fallback 支持包跨 32 KiB 截断窗 PEM 回溯脱敏 + scan_log_stream 键名与非 UTF-8 兼容性
+    pem_dir = tmp_path / "pem32k"
+    pem_dir.mkdir()
+    pem_begin = "-----BEGIN " + "PRIVATE KEY-----"
+    pem_end = "-----END " + "PRIVATE KEY-----"
+    huge_pem = [f"INFO start\n{pem_begin}\n"]
+    for idx in range(700):
+        huge_pem.append(f"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj{idx:04d}oIBAQC\n")
+    huge_pem.append(f"{pem_end}\nINFO safe_tail_ok\n")
+    (pem_dir / "huge.log").write_text("".join(huge_pem), encoding="utf-8")
+    out_py_sb = tmp_path / "py_sb.zip"
+    py_sb = edge_bridge.build_edge_support_bundle(pem_dir, out_py_sb, prefer_rust=False)
+    assert py_sb["ok"] is True
+    with zipfile.ZipFile(out_py_sb, "r") as zf:
+        cleaned = zf.read("logs/huge.log").decode("utf-8")
+        assert "INFO safe_tail_ok" in cleaned
+        assert "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj" not in cleaned
+
+    bin_log = tmp_path / "mixed_bin.log"
+    bin_log.write_bytes(b"WARN \xff\xfe bob@pharma.example 13812345678\n" + (b"X" * 100_000) + b"\nINFO end\n")
+    py_scan = edge_bridge.scan_log_stream(bin_log, prefer_rust=False)
+    rs_scan = edge_bridge.scan_log_stream(bin_log, prefer_rust=True)
+    assert py_scan["ok"] is True and rs_scan["ok"] is True
+    assert py_scan["counts"].get("email") == 1 and rs_scan["counts"].get("email") == 1
+    assert py_scan["counts"].get("cn_mobile") == 1 and rs_scan["counts"].get("cn_mobile") == 1
+
+    # 6) Helm v3.4 零破坏默认与 HA 生产预设契约静态核验
+    repo_root = Path(__file__).resolve().parents[2]
+    helm_root = repo_root / "deploy" / "helm" / "bandi-fde"
+    default_vals = (helm_root / "values.yaml").read_text(encoding="utf-8")
+    ha_vals = (helm_root / "values-ha-postgres.yaml").read_text(encoding="utf-8")
+    netpol_tpl = (helm_root / "templates" / "networkpolicy.yaml").read_text(encoding="utf-8")
+    pdb_tpl = (helm_root / "templates" / "poddisruptionbudget.yaml").read_text(encoding="utf-8")
+    con_tpl = (helm_root / "templates" / "deployment-console.yaml").read_text(encoding="utf-8")
+    cron_tpl = (helm_root / "templates" / "cronjobs.yaml").read_text(encoding="utf-8")
+    assert 'storageBackend: "file"' in default_vals
+    assert 'storageBackend: "postgres"' in ha_vals
+    assert 'backend: "s3"' in ha_vals
+    assert "backupStorage:" in ha_vals and "enabled: true" in ha_vals
+    assert "cronjobs-net" in netpol_tpl and "5432" in netpol_tpl and "9000" in netpol_tpl
+    assert "hasKey .Values.pdb" in pdb_tpl
+    assert "BANDI_SUPPORT_BUNDLE_HMAC_KEY" in con_tpl and "fail " in con_tpl
+    assert "bandi-fde.backupClaimName" in cron_tpl and "app.kubernetes.io/component: cronjob" in cron_tpl

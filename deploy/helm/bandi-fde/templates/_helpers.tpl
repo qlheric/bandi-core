@@ -16,3 +16,11 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{ include "bandi-fde.fullname" . }}-data
 {{- end -}}
 {{- end -}}
+
+{{- define "bandi-fde.backupClaimName" -}}
+{{- if .Values.backupStorage.existingClaim -}}
+{{ .Values.backupStorage.existingClaim }}
+{{- else -}}
+{{ include "bandi-fde.fullname" . }}-backups
+{{- end -}}
+{{- end -}}

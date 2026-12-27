@@ -3,9 +3,10 @@ image:
   tag: "v3.4.0"
   pullPolicy: IfNotPresent
 
-# v3.4.0: "postgres" enables stateless multi-replica Active-Active HA (no RWX PVC required).
-# Set "file" (or storage.enabled=true) for single-node File-First deployments.
-storageBackend: "postgres"
+# v3.4.0: Default remains "file" (zero-breaking-change single-node File-First).
+# For Active-Active multi-replica HA (PostgreSQL + S3 + persistent backup PVC), deploy with:
+#   helm upgrade --install bandi deploy/helm/bandi-fde -f deploy/helm/bandi-fde/values-ha-postgres.yaml
+storageBackend: "file"
 
 securityContext:
   runAsNonRoot: true
@@ -16,9 +17,16 @@ securityContext:
   allowPrivilegeEscalation: false
 
 storage:
-  enabled: false
+  enabled: true
   existingClaim: ""
   accessMode: ReadWriteMany
+  size: 20Gi
+  storageClassName: ""
+
+backupStorage:
+  enabled: false
+  existingClaim: ""
+  accessMode: ReadWriteOnce
   size: 20Gi
   storageClassName: ""
 
@@ -26,7 +34,11 @@ secrets:
   existingSecretName: bandi-fde-secrets
   postgresDsnKey: "postgres-dsn"
 
+supportBundle:
+  hmacKeySecretKey: ""
+
 postgres:
+  port: 5432
   poolEnabled: "1"
   poolMin: "2"
   poolMax: "8"
@@ -35,6 +47,7 @@ postgres:
 
 blobStore:
   backend: "local"
+  port: 9000
   s3Endpoint: ""
   s3Bucket: ""
 

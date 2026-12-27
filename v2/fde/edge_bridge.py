@@ -612,16 +612,32 @@ def build_edge_support_bundle(
                 collected.append((f"logs/{rel}", fp))
             if len(collected) >= 24:
                 break
+        def _looks_like_pem_base64_body(line_str: str) -> bool:
+            s = line_str.strip()
+            if len(s) < 48 or len(s) > 256:
+                return False
+            if any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=" for ch in s):
+                return False
+            has_upper = any("A" <= ch <= "Z" for ch in s)
+            has_lower = any("a" <= ch <= "z" for ch in s)
+            has_digit_or_sym = any(ch.isdigit() or ch in "+/=" for ch in s)
+            return has_upper and has_lower and has_digit_or_sym
+
         for arc_name, fp in collected:
             try:
-                raw_bytes = fp.read_bytes()
+                with fp.open("rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    file_size = fh.tell()
+                    if file_size > 32 * 1024:
+                        fh.seek(file_size - 32 * 1024, os.SEEK_SET)
+                        tail = fh.read(32 * 1024)
+                        nl_idx = tail.find(b"\n")
+                        raw_bytes = tail[nl_idx + 1 :] if nl_idx >= 0 else b""
+                    else:
+                        fh.seek(0, os.SEEK_SET)
+                        raw_bytes = fh.read(32 * 1024)
             except OSError:
                 continue
-            if len(raw_bytes) > 32 * 1024:
-                # 行对齐截断：丢弃首条被腰斩的不完整残行，防密钥前缀被截导致尾段逃逸
-                tail = raw_bytes[-32 * 1024 :]
-                nl_idx = tail.find(b"\n")
-                raw_bytes = tail[nl_idx + 1 :] if nl_idx >= 0 else b""
             text = raw_bytes.decode("utf-8", errors="replace")
             out_lines: list[str] = []
             in_pem_block = False
@@ -640,7 +656,20 @@ def build_edge_support_bundle(
                     if "-----end" in low_ln:
                         in_pem_block = False
                     continue
-                if any(kw in low_ln for kw in sensitive_kws) or security_primitives.scan_string_for_pii_or_secret(ln):
+                if "-----end" in low_ln:
+                    # 孤立 -----END：说明 -----BEGIN 落在 32 KiB 截断窗之前，回溯清洗此前全部行
+                    for idx_prev in range(len(out_lines)):
+                        if out_lines[idx_prev] != "[REDACTED_SENSITIVE_LINE]":
+                            out_lines[idx_prev] = "[REDACTED_SENSITIVE_LINE]"
+                            redacted_lines += 1
+                    out_lines.append("[REDACTED_SENSITIVE_LINE]")
+                    redacted_lines += 1
+                    continue
+                if (
+                    any(kw in low_ln for kw in sensitive_kws)
+                    or _looks_like_pem_base64_body(ln)
+                    or security_primitives.scan_string_for_pii_or_secret(ln)
+                ):
                     out_lines.append("[REDACTED_SENSITIVE_LINE]")
                     redacted_lines += 1
                 else:
@@ -728,12 +757,12 @@ def verify_backup_archive(
             "engagements_verified": len(drill.get("restored_engagements") or []),
             "corrupt_items": list(drill.get("corrupt_items") or []),
         }
-    except airgap_ops.AirgapOpsError as exc:
+    except (airgap_ops.AirgapOpsError, zipfile.BadZipFile, NotImplementedError, zlib.error, OSError, ValueError) as exc:
         return {
             "ok": False,
             "valid": False,
             "engine": "python_fallback",
-            "code": exc.code,
+            "code": str(getattr(exc, "code", "corrupt")),
             "error": str(exc),
         }
     finally:
@@ -766,13 +795,31 @@ def scan_log_stream(
     counts: dict[str, int] = {}
     sample_lines: list[int] = []
     kws = ("password=", "secret=", "token=", "authorization:", "postgresql://", "postgres://")
-    with lp.open("r", encoding="utf-8", errors="replace") as fh:
-        for raw_ln in fh:
+    max_line_bytes = 64 * 1024
+    kind_map = {
+        "email": "email",
+        "cn_phone": "cn_mobile",
+        "cn_id": "cn_id",
+        "secret_token": "secret_or_dsn",
+        "abs_path": "abs_path",
+    }
+    with lp.open("rb") as fh:
+        while True:
+            raw_ln = fh.readline(max_line_bytes + 1)
+            if not raw_ln:
+                break
+            if len(raw_ln) > max_line_bytes and not raw_ln.endswith(b"\n"):
+                # 丢弃超长单行剩余字节直至换行，保证恒定低内存
+                while True:
+                    discard = fh.readline(max_line_bytes)
+                    if not discard or discard.endswith(b"\n"):
+                        break
+                raw_ln = raw_ln[:max_line_bytes]
             if lines_scanned >= cap:
                 truncated = True
                 break
             lines_scanned += 1
-            ln = raw_ln.rstrip("\r\n")
+            ln = raw_ln.decode("utf-8", errors="replace").rstrip("\r\n")
             low = ln.lower()
             hit = False
             if "-----begin" in low:
@@ -786,8 +833,14 @@ def scan_log_stream(
                 hit = True
                 if "-----end" in low:
                     in_pem = False
-            if any(kw in low for kw in kws) or security_primitives.scan_string_for_pii_or_secret(ln):
-                counts["secret_or_pii"] = counts.get("secret_or_pii", 0) + 1
+            line_kinds: set[str] = set()
+            for raw_kind in security_primitives.scan_string_for_pii_or_secret(ln):
+                mapped = kind_map.get(raw_kind, raw_kind)
+                line_kinds.add(mapped)
+            if any(kw in low for kw in kws):
+                line_kinds.add("secret_or_dsn")
+            for k in line_kinds:
+                counts[k] = counts.get(k, 0) + 1
                 hit = True
             if hit:
                 sensitive_lines += 1
@@ -800,7 +853,7 @@ def scan_log_stream(
         "lines_scanned": lines_scanned,
         "sensitive_lines": sensitive_lines,
         "truncated": truncated,
-        "counts": counts,
+        "counts": dict(sorted(counts.items())),
         "sample_line_numbers": sample_lines,
     }
 

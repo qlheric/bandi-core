@@ -56,11 +56,13 @@ def _cmd_up(args: argparse.Namespace) -> int:
         from v2.fde import preflight as fde_preflight
 
         preflight_summary = fde_preflight.run_preflight(
+            REPO_ROOT,
             data_dir,
             strict_privatization=True,
-            env=child_env,
         )
-        if not preflight_summary.get("ready_for_enterprise_go_live", False) and not args.allow_degraded:
+        pf_ready = bool(preflight_summary.get("ready", False))
+        pf_fail_count = int((preflight_summary.get("summary") or {}).get("fail", 0))
+        if not pf_ready and not args.allow_degraded:
             payload = {
                 "ok": False,
                 "profile": profile,
@@ -71,7 +73,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
             if args.json:
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
             else:
-                print(f"[bandi] 企业模式预检未通过（blocking={preflight_summary.get('blocking_count')}），已中止启动。")
+                print(f"[bandi] 企业模式预检未通过（fail={pf_fail_count}），已中止启动。")
             return 2
 
     launch_cmd = [
@@ -96,7 +98,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
         "data_dir": str(data_dir),
         "console_url": f"http://{host}:{port}/",
         "portal_url": f"http://{host}:{port}/portal/",
-        "preflight_passed": True if preflight_summary is None else bool(preflight_summary.get("ready_for_enterprise_go_live")),
+        "preflight_passed": True if preflight_summary is None else bool(preflight_summary.get("ready", False)),
         "command": launch_cmd,
     }
     if args.dry_run:
@@ -153,6 +155,10 @@ def _cmd_backup(args: argparse.Namespace) -> int:
         sandbox = Path(tempfile.mkdtemp(prefix="bandi-cli-drill-"))
         try:
             drill_res = airgap_ops.verify_and_restore_drill(out_zip, sandbox / "restored")
+        except airgap_ops.AirgapOpsError as exc:
+            err = {"ok": False, "code": exc.code, "message": str(exc), "backup": bk}
+            print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi backup] 演练失败: {exc}")
+            return 2
         finally:
             shutil.rmtree(sandbox, ignore_errors=True)
 

@@ -449,7 +449,7 @@ def main() -> int:
         assert all(ok_flags)
         all_evs = fde_events.load_events(pod_b_dir, eid)
         assert len(all_evs) == base_cnt + 100
-        fde_events.verify_events(all_evs, eid)
+        assert fde_events.verify_events(all_evs, eid) is True
         report["scenarios"]["3_hash_chain_100_concurrent_events"] = {
             "ok": True,
             "total_verified": len(all_evs),
@@ -521,8 +521,9 @@ def main() -> int:
         # ------------------------------------------------------------------
         from v2.fde import airgap_ops, edge_bridge
 
-        # 写入一条易失会话确认逻辑备份绝不外带
-        repo.put_document("browser_session", "sess-chaos-live", "__auth__", {"marker": "DO_NOT_EXPORT_SESSION"})
+        # 写入真实易失会话与邀请令牌命名空间（browser_auth / portal_invite）确认逻辑备份绝不外带
+        repo.put_document("browser_auth", "sess-chaos-live", "__auth__", {"marker": "DO_NOT_EXPORT_SESSION"})
+        repo.put_document("portal_invite", "inv-chaos-live", eid, {"marker": "DO_NOT_EXPORT_INVITE"})
         st, _, bk_resp = _http_call("POST", f"{url_b}/api/fde/system/backup", headers=auth_hdr, body={})
         assert st == 200
         assert bk_resp["backup"]["format_version"] == 2
@@ -536,6 +537,7 @@ def main() -> int:
         with zipfile.ZipFile(bk_file, "r") as zf:
             kv_text = zf.read("ha_logical/bandi_kv_documents.jsonl").decode("utf-8")
             assert "DO_NOT_EXPORT_SESSION" not in kv_text
+            assert "DO_NOT_EXPORT_INVITE" not in kv_text
 
         rust_bk_ver = edge_bridge.verify_backup_archive(bk_file, prefer_rust=True, repo_root=REPO_ROOT)
         assert rust_bk_ver["ok"] is True

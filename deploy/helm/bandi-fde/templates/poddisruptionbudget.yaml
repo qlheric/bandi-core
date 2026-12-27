@@ -8,7 +8,7 @@ metadata:
     app.kubernetes.io/name: bandi-console
     {{- include "bandi-fde.labels" . | nindent 4 }}
 spec:
-  minAvailable: {{ .Values.pdb.minAvailable | default 1 }}
+  minAvailable: {{ if hasKey .Values.pdb "minAvailable" }}{{ .Values.pdb.minAvailable }}{{ else }}1{{ end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: bandi-console
@@ -23,7 +23,7 @@ metadata:
     app.kubernetes.io/name: bandi-portal
     {{- include "bandi-fde.labels" . | nindent 4 }}
 spec:
-  minAvailable: {{ .Values.pdb.minAvailable | default 1 }}
+  minAvailable: {{ if hasKey .Values.pdb "minAvailable" }}{{ .Values.pdb.minAvailable }}{{ else }}1{{ end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: bandi-portal

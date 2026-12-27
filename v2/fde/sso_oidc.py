@@ -787,6 +787,7 @@ def resolve_sso_actor(
     env: Mapping[str, str] | None = None,
     now_ts: float | None = None,
     opener: Callable[..., Any] | None = None,
+    audience_override: str = "",
 ) -> ActorContext | None:
     """根据受控环境配置从请求头解析私有化 SSO 操作员上下文；默认关闭或任一异常返回 None。"""
     environ = os.environ if env is None else env
@@ -804,7 +805,7 @@ def resolve_sso_actor(
             return None
         raw_jwt = authz[7:].strip()
         issuer = str(environ.get(SSO_ISSUER_ENV, "") or "").strip()
-        audience = str(environ.get(SSO_AUDIENCE_ENV, "") or "").strip()
+        audience = str(audience_override or environ.get(SSO_AUDIENCE_ENV, "") or "").strip()
         if not issuer or not audience:
             return None
 
@@ -868,7 +869,7 @@ def resolve_sso_actor(
         raw_jwt = authz[7:].strip()
         secret = _resolve_hs256_secret(environ, opener=opener)
         issuer = str(environ.get(SSO_ISSUER_ENV, "") or "").strip()
-        audience = str(environ.get(SSO_AUDIENCE_ENV, "") or "").strip()
+        audience = str(audience_override or environ.get(SSO_AUDIENCE_ENV, "") or "").strip()
         # v0.7 P1-3：严格遵守 OpenSpec，oidc_hs256 必须同时配置 issuer 与 audience，缺任一项 fail-closed
         if not issuer or not audience:
             return None

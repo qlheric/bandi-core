@@ -8,7 +8,7 @@ data:
   BANDI_ALLOW_CONTAINER_BIND: "1"
   BANDI_DATA_DIR: "/var/lib/bandi"
   BANDI_EDGE_BIN: "/app/bin/bandi-edge"
-  BANDI_STORAGE_BACKEND: {{ .Values.storageBackend | default "postgres" | quote }}
+  BANDI_STORAGE_BACKEND: {{ .Values.storageBackend | default "file" | quote }}
   BANDI_PG_POOL_ENABLED: {{ .Values.postgres.poolEnabled | default "1" | quote }}
   BANDI_PG_POOL_MIN: {{ .Values.postgres.poolMin | default "2" | quote }}
   BANDI_PG_POOL_MAX: {{ .Values.postgres.poolMax | default "8" | quote }}

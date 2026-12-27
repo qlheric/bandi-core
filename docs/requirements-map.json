@@ -2135,6 +2135,51 @@
         "test_v33_frontend_budgets_part11_csa_ha_telemetry_and_retired_clean",
         "test_redteam_v33_dispatch_approval_gate_scope_queue_and_part11_attribution"
       ]
+    },
+    {
+      "id": "R-FDE-V34-HA-DR-SIEM-MCP2026-EDGE22-OPS-UX",
+      "text": "v3.4.0 PostgreSQL Active-Active 流式逻辑灾备快照（bandi_ha_logical_backup/2.0）与隔离沙箱恢复演练（防版本降级/Zip Bomb/外层列篡改与易失凭据剔除）、异步有界防 SSRF 重定向 SIEM 队列、MCP 2026 双模无状态核心与 RFC 8707 aud 隔离及受 PEP 门控 Elicitation 提案、零外部 crate Rust bandi-edge v2.2.0（HMAC-SHA256 诊断包/离线验包/流式扫日志）、Helm v3.4 零破坏默认与 HA 生产预设、统一 scripts/bandi.py 与双前端运维工作台",
+      "refs": [
+        {
+          "file": "v2/fde/pg_repository.py",
+          "line": 1650
+        },
+        {
+          "file": "v2/fde/airgap_ops.py",
+          "line": 225
+        },
+        {
+          "file": "v2/fde/siem_sink.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/mcp_streamable_http.py",
+          "line": 1
+        },
+        {
+          "file": "rust/bandi-edge/src/backup_verify.rs",
+          "line": 1
+        },
+        {
+          "file": "rust/bandi-edge/src/log_scan.rs",
+          "line": 1
+        },
+        {
+          "file": "scripts/bandi.py",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/OpsObservabilityPanel.tsx",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_ha_streaming_logical_backup_restore_drill_and_tamper_negative",
+        "test_async_siem_webhook_non_blocking_under_slow_endpoint",
+        "test_mcp_2026_stateless_header_guard_aud_and_pep_elicitation",
+        "test_rust_edge_v22_hmac_support_bundle_scan_log_and_system_api",
+        "test_v34_redteam_hardening_rfc8707_rbac_ssrf_pem_helm"
+      ]
     }
   ]
 }

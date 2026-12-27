@@ -48,12 +48,12 @@ LOGICAL_BACKUP_TABLES: tuple[str, ...] = (
     "bandi_distributed_jobs",
     "bandi_run_events",
 )
-# 逻辑备份严禁外带在线易失凭据/会话（防离线备份包被重放窃取在线会话）
+# 逻辑备份严禁外带在线易失凭据/会话/邀请令牌（防离线备份包被重放窃取在线会话）
 LOGICAL_BACKUP_EXCLUDED_NAMESPACES: frozenset[str] = frozenset(
     {
-        "browser_session",
-        "bootstrap_code",
+        "browser_auth",
         "portal_session",
+        "portal_invite",
         "portal_otp",
         "mcp_session",
         "oidc_state",
@@ -1945,7 +1945,10 @@ class PostgresStateRepository:
                 heads: dict[str, tuple[int, str]] = {}
                 for row in rows:
                     eid = str(row.get("engagement_id") or "")
-                    seq = int(row.get("seq") or 0)
+                    raw_seq = row.get("seq")
+                    if isinstance(raw_seq, bool):
+                        raise HaStorageError("corrupt", f"bandi_event_chain seq 类型非法：{eid}")
+                    seq = int(raw_seq or 0)
                     prev_h = str(row.get("prev_hash") or "")
                     ev_h = str(row.get("event_hash") or "")
                     ev_id = str(row.get("event_id") or "")
@@ -2012,7 +2015,10 @@ class PostgresStateRepository:
                 for row in rows:
                     eid = str(row.get("engagement_id") or "")
                     rid = str(row.get("run_id") or "")
-                    seq = int(row.get("seq") or 0)
+                    raw_rseq = row.get("seq")
+                    if isinstance(raw_rseq, bool):
+                        raise HaStorageError("corrupt", "bandi_run_events seq 类型非法")
+                    seq = int(raw_rseq or 0)
                     if not eid or not rid or seq <= 0:
                         raise HaStorageError("corrupt", "bandi_run_events 行非法")
                     cur.execute(
@@ -2026,6 +2032,9 @@ class PostgresStateRepository:
                     inserted += 1
             self._close_tx(conn, commit=True)
             return inserted
+        except (TypeError, ValueError, OverflowError, sqlite3.IntegrityError) as exc:
+            self._close_tx(conn, commit=False)
+            raise HaStorageError("corrupt", f"逻辑备份行数据非法：{exc}") from exc
         except Exception:
             self._close_tx(conn, commit=False)
             raise

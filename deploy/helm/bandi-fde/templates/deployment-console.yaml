@@ -1,3 +1,6 @@
+{{- if and (eq .Values.storageBackend "postgres") (eq (.Values.blobStore.backend | default "local") "local") (not .Values.storage.enabled) }}
+{{- fail "storageBackend=postgres with blobStore.backend=local requires storage.enabled=true (shared PVC) or blobStore.backend=s3 to avoid cross-pod blob loss" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -53,13 +56,23 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "bandi-fde.fullname" . }}-config
-          {{- if eq .Values.storageBackend "postgres" }}
+          {{- if or (eq .Values.storageBackend "postgres") .Values.supportBundle.hmacKeySecretKey }}
           env:
+            {{- if eq .Values.storageBackend "postgres" }}
             - name: BANDI_POSTGRES_DSN
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecretName }}
                   key: {{ .Values.secrets.postgresDsnKey | default "postgres-dsn" }}
+            {{- end }}
+            {{- if .Values.supportBundle.hmacKeySecretKey }}
+            - name: BANDI_SUPPORT_BUNDLE_HMAC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecretName }}
+                  key: {{ .Values.supportBundle.hmacKeySecretKey }}
+                  optional: true
+            {{- end }}
           {{- end }}
           securityContext:
             runAsNonRoot: true

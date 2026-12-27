@@ -51,6 +51,13 @@ _FORBIDDEN_KEYS: frozenset[str] = frozenset(
 _FILE_LOCK = threading.Lock()
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止 SIEM Webhook 跟随 301/302/307/308 重定向，彻底封堵重定向跳向内网/云元数据 SSRF。"""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.HTTPError(req.full_url, code, "siem_redirect_blocked", headers, fp)
+
+
 class _AsyncWebhookDispatcher:
     """有界后台 Webhook 异步投递器（单守护线程 + 失败短退避重试 + 满队显式计数丢弃）。"""
 
@@ -91,10 +98,26 @@ class _AsyncWebhookDispatcher:
     ) -> bool:
         for attempt in range(2):
             try:
-                open_fn = opener or security_primitives.build_enterprise_opener(
-                    target_url=webhook_url,
-                    env=env_copy,
-                )
+                if opener is not None:
+                    open_fn = opener
+                else:
+                    # 复用企业 CA / 私网代理策略，但强制叠加禁止重定向处理器（防 SSRF 重定向绕过）
+                    base_open = security_primitives.build_enterprise_opener(
+                        target_url=webhook_url,
+                        env=env_copy,
+                    )
+                    base_self = getattr(base_open, "__self__", None)
+                    if isinstance(base_self, urllib.request.OpenerDirector):
+                        filtered_handlers = [
+                            h for h in base_self.handlers if not isinstance(h, urllib.request.HTTPRedirectHandler)
+                        ]
+                        filtered_handlers.append(_NoRedirectHandler())
+                        safe_dir = urllib.request.OpenerDirector()
+                        for h in filtered_handlers:
+                            safe_dir.add_handler(h)
+                        open_fn = safe_dir.open
+                    else:
+                        open_fn = base_open
                 req = urllib.request.Request(
                     webhook_url,
                     data=payload_bytes,
@@ -122,8 +145,12 @@ class _AsyncWebhookDispatcher:
         while True:
             item = q_ref.get()
             try:
-                url, body, env_copy, opener = item
-                ok = self._deliver_one(url, body, env_copy, opener)
+                ok = False
+                try:
+                    url, body, env_copy, opener = item
+                    ok = self._deliver_one(url, body, env_copy, opener)
+                except Exception:  # noqa: BLE001 - 单后台线程严禁因意外异常退出导致队列永久停滞
+                    ok = False
                 with self._lock:
                     key = "delivered" if ok else "failed"
                     self._stats[key] += 1

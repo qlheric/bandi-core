@@ -1,0 +1,32 @@
+# Bandi FDE v3.4.0 Production Active-Active HA Preset (PostgreSQL 16 + S3/MinIO + Persistent Backup PVC)
+# Usage:
+#   helm upgrade --install bandi deploy/helm/bandi-fde -f deploy/helm/bandi-fde/values-ha-postgres.yaml
+
+storageBackend: "postgres"
+
+storage:
+  enabled: false
+
+backupStorage:
+  enabled: true
+  accessMode: ReadWriteOnce
+  size: 20Gi
+
+blobStore:
+  backend: "s3"
+  port: 9000
+  s3Endpoint: "https://s3.internal.example:9000"
+  s3Bucket: "bandi-fde-blobs"
+
+supportBundle:
+  hmacKeySecretKey: "support-bundle-hmac-key"
+
+console:
+  replicas: 2
+
+portal:
+  replicas: 2
+
+pdb:
+  enabled: true
+  minAvailable: 1
