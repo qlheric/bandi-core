@@ -86,6 +86,7 @@ export function AcWorkerPanel({
   const [recentJobs, setRecentJobs] = useState<AcWorkerJob[]>([])
   const [cancelling, setCancelling] = useState(false)
   const [drainingPaused, setDrainingPaused] = useState(false)
+  const [streamTransport, setStreamTransport] = useState<'idle' | 'sse' | 'polling'>('idle')
   const pollRunRef = useRef(0)
   const pollAbortRef = useRef<AbortController | null>(null)
   const onChangedRef = useRef(onChanged)
@@ -107,22 +108,37 @@ export function AcWorkerPanel({
       setTranscript([])
       setDrainingPaused(false)
 
-      // v2.4.0：优先订阅原生 ASGI SSE 事件流（EventSource 自动携带 HttpOnly Cookie），失败或不支持时平滑退回有界游标轮询
+      // v3.4.0：优先订阅原生 ASGI SSE 事件流（携带 after_seq 断点续流 + 页签隐藏自动断流释放 HTTP/1.1 连接槽）
       const trySse = async (): Promise<boolean> => {
         if (typeof window.EventSource !== 'function') return false
+        if (typeof document !== 'undefined' && document.hidden) return false
         return new Promise<boolean>((resolve) => {
-          const url = `/api/fde/engagements/${encodeURIComponent(eid)}/ac-runs/jobs/${encodeURIComponent(runId)}/stream`
+          const url = `/api/fde/engagements/${encodeURIComponent(eid)}/ac-runs/jobs/${encodeURIComponent(runId)}/stream?after_seq=${cursor}`
           const es = new EventSource(url)
+          setStreamTransport('sse')
           let gotAnyEvent = false
+          const onVisibility = () => {
+            if (typeof document !== 'undefined' && document.hidden) {
+              cleanup()
+              resolve(false)
+            }
+          }
           const cleanup = () => {
             es.close()
             controller.signal.removeEventListener('abort', onAbort)
+            if (typeof document !== 'undefined') {
+              document.removeEventListener('visibilitychange', onVisibility)
+            }
           }
           const onAbort = () => {
+            setStreamTransport('idle')
             cleanup()
             resolve(true)
           }
           controller.signal.addEventListener('abort', onAbort, { once: true })
+          if (typeof document !== 'undefined') {
+            document.addEventListener('visibilitychange', onVisibility)
+          }
           es.addEventListener('step', (ev: MessageEvent) => {
             if (pollRunRef.current !== token) {
               cleanup()
@@ -182,6 +198,7 @@ export function AcWorkerPanel({
       }
 
       while (pollRunRef.current === token) {
+        setStreamTransport('polling')
         try {
           const res = await pollAcJobEvents(eid, runId, {
             after_seq: cursor,
@@ -630,6 +647,14 @@ export function AcWorkerPanel({
                   {JOB_STATUS_LABELS[activeJob.status] ?? activeJob.status}
                 </span>
                 <span className="pill">{activeJob.adapter_id}</span>
+                {jobIsActive && streamTransport !== 'idle' && (
+                  <span
+                    className={`pill ${streamTransport === 'sse' ? 'pill--ok sse-pill' : ''}`}
+                    data-testid="ac-job-transport-pill"
+                  >
+                    {streamTransport === 'sse' ? '实时 SSE 推流' : '有界轮询续传'}
+                  </span>
+                )}
               </div>
               <small>
                 步骤 {stepIndex}/{stepTotal} · 构建员工 {activeJob.builder_agent_id}（{activeJob.builder_model_family}）

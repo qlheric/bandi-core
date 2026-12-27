@@ -1365,3 +1365,139 @@ dialog.auth-dialog[open]::backdrop {
   gap: 6px;
   margin-top: 8px;
 }
+
+/* v3.4.0：生产运维工作台（HA 灾备 / MCP 2026 / Rust Edge / 索引）与窄屏防溢出 */
+.ops-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--line-soft);
+  padding-bottom: 10px;
+}
+.ops-tab {
+  border: 1px solid var(--line);
+  background: var(--surface-2, var(--surface));
+  color: var(--ink);
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ops-tab.is-active {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+}
+.ops-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.ops-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ops-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.ops-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+.ops-card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.ops-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ops-verdict {
+  border: 1px solid var(--line);
+  border-left-width: 3px;
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--surface);
+}
+.ops-verdict.is-ok { border-left-color: var(--ok, #15803d); }
+.ops-verdict.is-bad { border-left-color: var(--bad, #b91c1c); }
+.ops-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ops-list__row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+}
+.table-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+.compact-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.compact-table th,
+.compact-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line-soft);
+  text-align: left;
+  white-space: nowrap;
+}
+.ops-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-2, rgba(15, 23, 42, 0.04));
+  font-size: 11.5px;
+  overflow-x: auto;
+}
+.sse-pill {
+  font-weight: 600;
+}
+
+@media (max-width: 640px) {
+  .topbar {
+    flex-wrap: wrap;
+    height: auto;
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  .topbar__right {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .main {
+    padding: 14px 12px 32px;
+  }
+  .stage-track {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ops-grid {
+    grid-template-columns: 1fr;
+  }
+}

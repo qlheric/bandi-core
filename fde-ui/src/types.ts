@@ -1018,11 +1018,17 @@ export interface SystemBackupDrillResponse {
     file_count: number
     bundle_sha256: string
     bytes: number
+    format_version?: number
+    storage_backend?: string
+    table_counts?: Record<string, number>
   }
   drill: {
     drill_passed: boolean
     restored_engagements: string[]
     corrupt_items: Array<{ engagement_id: string; item: string; error: string }>
+    format_version?: number
+    storage_backend?: string
+    table_counts?: Record<string, number>
   }
 }
 
@@ -1828,4 +1834,108 @@ export interface DocumentIntakeResponse {
   }
   applied_to_ledger: boolean
   raw_source: Record<string, unknown> | null
+}
+
+export interface McpInvocationRecord {
+  ts: string
+  transport: string
+  operator_id: string
+  role: string
+  auth_kind: string
+  session_prefix: string
+  engagement_id: string
+  tool_name: string
+  status: string
+  error_code: string
+  duration_ms: number
+  capture_content_policy: string
+}
+
+export interface McpProposalRecord {
+  proposal_id: string
+  engagement_id: string
+  action_type: string
+  summary: string
+  status: string
+  mutated_delivery_state: boolean
+  requested_by: string
+  operator_id: string
+  role: string
+  created_at: string
+  review_route: string
+}
+
+export interface McpProtectedResourceMeta {
+  resource: string
+  authorization_servers: string[]
+  bearer_methods_supported: string[]
+  scopes_supported: string[]
+  resource_name: string
+  bandi_readonly_only: boolean
+  stateless_core?: boolean
+  elicitation_supported?: boolean
+  mcp_protocol_version: string
+  supported_protocol_versions?: string[]
+}
+
+export interface McpInvocationsResponse {
+  schema_version: string
+  capture_content: string
+  invocations: McpInvocationRecord[]
+  count: number
+  proposals?: McpProposalRecord[]
+  proposals_count?: number
+  protected_resource?: McpProtectedResourceMeta
+}
+
+export interface SupportBundleResponse {
+  filename: string
+  support_bundle: {
+    ok: boolean
+    schema_version: string
+    engine: string
+    doctor_ok: boolean
+    file_count: number
+    logs_collected: number
+    redacted_lines: number
+    bundle_sha256: string
+    signed?: boolean
+    hmac_alg?: string
+    bundle_hmac_sha256?: string
+    zip_bytes: number
+  }
+  content_base64: string
+}
+
+export interface ArchiveVerifyResponse {
+  filename: string
+  kind: 'backup' | 'airgap' | 'compliance_pack' | 'invalid_zip' | string
+  verification: {
+    ok: boolean
+    valid?: boolean
+    engine?: string
+    code?: string
+    error?: string
+    format_version?: number
+    schema_version?: string
+    storage_backend?: string
+    file_count?: number
+    bundle_sha256?: string
+    kv_rows_verified?: number
+    events_verified?: number
+    engagements_verified?: number
+    corrupt_items?: Array<{ engagement_id: string; item: string; error: string }>
+  }
+}
+
+export interface SystemIndexStatusResponse {
+  index: {
+    backend?: string
+    present?: boolean
+    fresh?: boolean
+    engagement_count?: number
+    db_path?: string
+    rebuilt_at?: string
+    [key: string]: unknown
+  }
 }
