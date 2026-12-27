@@ -1545,7 +1545,7 @@ export async function getMcpInvocations(params?: {
 
 export async function decideMcpProposal(
   proposalId: string,
-  input: { decision: 'approve' | 'reject'; note?: string; expected_version?: number },
+  input: { decision: 'approved' | 'rejected'; note?: string },
 ): Promise<McpProposalDecideResponse> {
   return postJson(`/api/fde/system/mcp-proposals/${encodeURIComponent(proposalId)}/decide`, input)
 }
@@ -1577,7 +1577,7 @@ export async function getA2aAgentCard(): Promise<A2aAgentCard> {
 export async function getA2aTask(
   engagementId: string,
   runId: string,
-): Promise<A2aTaskProjection> {
+): Promise<{ task: A2aTaskProjection }> {
   return getJson(
     `/api/fde/a2a/tasks/${encodeURIComponent(engagementId)}/${encodeURIComponent(runId)}`,
   )

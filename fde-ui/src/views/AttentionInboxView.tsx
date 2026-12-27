@@ -205,7 +205,7 @@ export function AttentionInboxView({
 
   const handleInboxDecideProposal = (
     prop: McpProposalRecord,
-    decision: 'approve' | 'reject',
+    decision: 'approved' | 'rejected',
   ) => {
     if (mcpBusyId) return
     setMcpBusyId(prop.proposal_id)
@@ -213,8 +213,7 @@ export function AttentionInboxView({
     setMcpFeedback('')
     decideMcpProposal(prop.proposal_id, {
       decision,
-      note: decision === 'approve' ? '收件箱快速批准留痕' : '收件箱审核驳回',
-      expected_version: prop.version,
+      note: decision === 'approved' ? '收件箱快速批准留痕' : '收件箱审核驳回',
     })
       .then((res) => {
         setMcpFeedback(`MCP 提案 ${res.proposal.proposal_id} 已置为 ${res.proposal.status}`)
@@ -292,7 +291,7 @@ export function AttentionInboxView({
                     className="admin-btn admin-btn--primary"
                     type="button"
                     disabled={Boolean(mcpBusyId)}
-                    onClick={() => handleInboxDecideProposal(prop, 'approve')}
+                    onClick={() => handleInboxDecideProposal(prop, 'approved')}
                     data-testid={`inbox-mcp-approve-${prop.proposal_id}`}
                   >
                     批准
@@ -301,7 +300,7 @@ export function AttentionInboxView({
                     className="admin-btn admin-btn--danger"
                     type="button"
                     disabled={Boolean(mcpBusyId)}
-                    onClick={() => handleInboxDecideProposal(prop, 'reject')}
+                    onClick={() => handleInboxDecideProposal(prop, 'rejected')}
                     data-testid={`inbox-mcp-reject-${prop.proposal_id}`}
                   >
                     驳回

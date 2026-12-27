@@ -1873,7 +1873,6 @@ export interface McpProposalRecord {
 
 export interface McpProposalDecideResponse {
   proposal: McpProposalRecord
-  mutated_delivery_state: boolean
 }
 
 export interface TrailReviewRecord {
@@ -1907,39 +1906,47 @@ export interface TrailReviewsResponse {
 
 export interface TrailReviewCreateResponse {
   review: TrailReviewRecord
-  regulatory_certification: boolean
 }
 
 export interface A2aAgentCard {
-  schema_version: string
-  protocol: string
+  schemaVersion: string
+  protocolVersion: string
   name: string
   description: string
+  url?: string
   version: string
-  readonly_only: boolean
-  capabilities: Record<string, boolean>
+  capabilities: {
+    streaming?: boolean
+    pushNotifications?: boolean
+    stateTransitionHistory?: boolean
+    readOnlyTaskProjection?: boolean
+  }
   skills: Array<{
     id: string
     name: string
     description: string
-    readonly: boolean
+    tags?: string[]
   }>
-  endpoints: Record<string, string>
-  non_claims?: Record<string, unknown>
+  honestBoundaries?: {
+    mutatesCoreDeliveryState: boolean
+    regulatoryCertification: boolean
+    secondStateMachine: boolean
+  }
 }
 
 export interface A2aTaskProjection {
-  schema_version: string
-  protocol: string
-  task_id: string
-  engagement_id: string
-  run_id: string
-  readonly_projection: boolean
-  state: string
-  raw_status: string
-  role?: string
-  worker_id?: string
-  updated_at?: string
+  schemaVersion: string
+  id: string
+  contextId: string
+  runId: string
+  acId?: string
+  status: {
+    state: string
+    sourceWorkerStatus: string
+    timestamp: string
+    requiresHumanReview: boolean
+  }
+  readOnlyProjection: boolean
 }
 
 export interface McpProtectedResourceMeta {

@@ -155,8 +155,7 @@ export function OpsObservabilityPanel({
 
   const handleDecideProposal = (
     proposalId: string,
-    decision: 'approve' | 'reject',
-    expectedVersion?: number,
+    decision: 'approved' | 'rejected',
   ) => {
     if (mcpDecideBusy) return
     setMcpDecideBusy(proposalId)
@@ -164,12 +163,11 @@ export function OpsObservabilityPanel({
     setMcpDecideMsg('')
     decideMcpProposal(proposalId, {
       decision,
-      note: mcpNote.trim() || (decision === 'approve' ? '负责人已核对并同意留痕' : '负责人审核驳回'),
-      expected_version: typeof expectedVersion === 'number' ? expectedVersion : undefined,
+      note: mcpNote.trim() || (decision === 'approved' ? '负责人已核对并同意留痕' : '负责人审核驳回'),
     })
       .then((res) => {
         setMcpDecideMsg(
-          `提案 ${res.proposal.proposal_id} 已置为 ${res.proposal.status}（mutated_delivery_state=${String(res.mutated_delivery_state)}，已写入事件哈希链）`,
+          `提案 ${res.proposal.proposal_id} 已置为 ${res.proposal.status}（mutated_delivery_state=${String(res.proposal.mutated_delivery_state)}，已写入事件哈希链）`,
         )
         setMcpNote('')
         loadMcp()
@@ -369,7 +367,7 @@ export function OpsObservabilityPanel({
           </div>
           <p className="note">
             无损升配与空库真恢复 CLI：<code>bandi migrate --source-data-dir &lt;dir&gt; --target-dsn-env PG_DSN</code> ·{' '}
-            <code>bandi restore --backup &lt;zip&gt; --target-dsn-env PG_DSN</code>（三道硬锁：先沙箱验真 + 目标非空拒写 + 单事务落盘）。
+            <code>bandi restore &lt;zip&gt; --target-dsn-env PG_DSN</code>（三道硬锁：先沙箱验真 + 目标非空拒写 + 单事务落盘）。
           </p>
           {backupErr && <p className="inline-err" role="alert">{backupErr}</p>}
           {backupRes && (
@@ -483,7 +481,7 @@ export function OpsObservabilityPanel({
                                   type="button"
                                   className="admin-btn admin-btn--primary"
                                   disabled={Boolean(mcpDecideBusy)}
-                                  onClick={() => handleDecideProposal(prop.proposal_id, 'approve', prop.version)}
+                                  onClick={() => handleDecideProposal(prop.proposal_id, 'approved')}
                                   data-testid={`ops-mcp-approve-${prop.proposal_id}`}
                                 >
                                   {busyThis ? '提交中…' : '批准'}
@@ -492,7 +490,7 @@ export function OpsObservabilityPanel({
                                   type="button"
                                   className="admin-btn admin-btn--danger"
                                   disabled={Boolean(mcpDecideBusy)}
-                                  onClick={() => handleDecideProposal(prop.proposal_id, 'reject', prop.version)}
+                                  onClick={() => handleDecideProposal(prop.proposal_id, 'rejected')}
                                   data-testid={`ops-mcp-reject-${prop.proposal_id}`}
                                 >
                                   驳回
@@ -664,9 +662,11 @@ export function OpsObservabilityPanel({
               {a2aCard && (
                 <div data-testid="ops-a2a-card">
                   <div className="ops-chips">
-                    <span className="pill pill--ok">{a2aCard.protocol}</span>
-                    <span className="pill">v{a2aCard.version}</span>
-                    <span className="pill pill--ok">只读：{String(a2aCard.readonly_only)}</span>
+                    <span className="pill pill--ok">{a2aCard.schemaVersion}</span>
+                    <span className="pill">A2A {a2aCard.protocolVersion} · v{a2aCard.version}</span>
+                    <span className="pill pill--ok">
+                      只读投影：{String(Boolean(a2aCard.capabilities?.readOnlyTaskProjection))}
+                    </span>
                   </div>
                   <ul className="ops-list mt-sm">
                     {a2aCard.skills.map((sk) => (
