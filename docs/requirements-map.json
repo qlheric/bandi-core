@@ -2180,6 +2180,53 @@
         "test_rust_edge_v22_hmac_support_bundle_scan_log_and_system_api",
         "test_v34_redteam_hardening_rfc8707_rbac_ssrf_pem_helm"
       ]
+    },
+    {
+      "id": "R-FDE-V35-MIGRATE-RESTORE-MCP-APPROVAL-PART11-A2A-UX",
+      "text": "v3.5.0 抽离 pg_snapshot.py 减重与 16 域 File-First→PG/SQLite-HA 无损迁移（含 go-live-packet/上传字节/历史 MCP 流水与零 DDL dry-run）及三道硬锁真恢复（File 隔离沙箱验真+空库硬锁+先落冷产物再单事务提交）、MCP 2026 四眼审批单事务闭环（CAS+禁自批 SoD+signoff.recorded+零直改交付态）、21 CFR Part 11 周期性留痕复核 & EU AI Act Annex IV 诚实映射与 Rust bandi-edge v2.2.1 密码学链头锚定离线验真、极薄只读 A2A 名片（Portal 物理 404）与任务投影（零第二状态机 R1）、全局治理零抖动 postNavCls < 0.05 及离线 Showcase v3.5.0 同步",
+      "refs": [
+        {
+          "file": "v2/fde/pg_snapshot.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/ledger_review.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/mcp_streamable_http.py",
+          "line": 540
+        },
+        {
+          "file": "v2/fde/asgi_app.py",
+          "line": 530
+        },
+        {
+          "file": "v2/fde/handover_bundle.py",
+          "line": 845
+        },
+        {
+          "file": "rust/bandi-edge/src/zip_verify.rs",
+          "line": 680
+        },
+        {
+          "file": "scripts/bandi.py",
+          "line": 218
+        },
+        {
+          "file": "fde-ui/src/components/OpsObservabilityPanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "docs/showcase/index.html",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_file_to_ha_migration_and_real_target_restore_with_empty_locks",
+        "test_mcp_proposal_four_eyes_approval_cas_and_a2a_readonly_views",
+        "test_part11_trail_review_eu_ai_act_compliance_pack_and_rust_verify"
+      ]
     }
   ]
 }

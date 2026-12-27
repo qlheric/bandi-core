@@ -562,21 +562,36 @@ def restore_logical_snapshot_rows(
 # ==============================================================================
 
 
-def inspect_ha_table_counts(repo: Any) -> dict[str, int]:
-    """查询 HA 目标库 5 张表当前行数（纯静态 SQL）。"""
-    repo.ensure_schema()
+def inspect_ha_table_counts(repo: Any, *, create_schema: bool = True) -> dict[str, int]:
+    """查询 HA 目标库 5 张表当前行数（纯静态 SQL；create_schema=False 时零 DDL，适配 dry-run）。"""
+    queries = (
+        ("bandi_kv_documents", "SELECT COUNT(*) FROM bandi_kv_documents"),
+        ("bandi_event_chain", "SELECT COUNT(*) FROM bandi_event_chain"),
+        ("bandi_event_heads", "SELECT COUNT(*) FROM bandi_event_heads"),
+        ("bandi_distributed_jobs", "SELECT COUNT(*) FROM bandi_distributed_jobs"),
+        ("bandi_run_events", "SELECT COUNT(*) FROM bandi_run_events"),
+    )
+    if create_schema:
+        repo.ensure_schema()
     conn = repo._open_read()
     try:
         cur = conn.cursor()
-        queries = (
-            ("bandi_kv_documents", "SELECT COUNT(*) FROM bandi_kv_documents"),
-            ("bandi_event_chain", "SELECT COUNT(*) FROM bandi_event_chain"),
-            ("bandi_event_heads", "SELECT COUNT(*) FROM bandi_event_heads"),
-            ("bandi_distributed_jobs", "SELECT COUNT(*) FROM bandi_distributed_jobs"),
-            ("bandi_run_events", "SELECT COUNT(*) FROM bandi_run_events"),
-        )
+        existing_tables: set[str] | None = None
+        if not create_schema:
+            if str(repo.dialect) == "sqlite":
+                cur.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+                existing_tables = {str(r[0]) for r in cur.fetchall()}
+            else:
+                cur.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = current_schema()"
+                )
+                existing_tables = {str(r[0]) for r in cur.fetchall()}
         out: dict[str, int] = {}
         for tbl, sql in queries:
+            if existing_tables is not None and tbl not in existing_tables:
+                out[tbl] = 0
+                continue
             cur.execute(repo._sql(sql))
             out[tbl] = int((cur.fetchone() or (0,))[0])
         return out
@@ -584,11 +599,11 @@ def inspect_ha_table_counts(repo: Any) -> dict[str, int]:
         repo._close_read(conn)
 
 
-def assert_ha_target_empty(repo: Any) -> dict[str, int]:
+def assert_ha_target_empty(repo: Any, *, create_schema: bool = True) -> dict[str, int]:
     """防误覆写生产库硬锁：目标 PG/SQLite-HA 任意核心表非空立即 fail-closed。"""
     from .pg_repository import HaStorageError
 
-    counts = inspect_ha_table_counts(repo)
+    counts = inspect_ha_table_counts(repo, create_schema=create_schema)
     non_empty = {k: v for k, v in counts.items() if v > 0}
     if non_empty:
         summary = ", ".join(f"{k}={v}" for k, v in sorted(non_empty.items()))
@@ -613,7 +628,9 @@ def _collect_file_first_migration_plan(source_root: Path) -> dict[str, Any]:
     run_event_rows: list[dict[str, Any]] = []
     ns_counts: dict[str, int] = {}
     engagements: list[str] = []
-    cold_files_count = 0
+    engagements_with_packet: list[str] = []
+    cold_files: list[str] = []
+    upload_blob_files: list[str] = []
     now_ts = _now_iso()
 
     def _add_kv(
@@ -682,15 +699,17 @@ def _collect_file_first_migration_plan(source_root: Path) -> dict[str, Any]:
                     fde_store.validate_safe_id(ev_id, "evidence_id")
                     _add_kv("evidence", f"{eid}:{ev_id}", eid, ev_doc)
 
-            # GoLivePacket / Intake / Governance Tier
+            # GoLivePacket（实际文件名 go-live-packet.json）/ Intake / Governance Tier
             for fname, ns in (
-                ("packet.json", "packet"),
+                ("go-live-packet.json", "packet"),
                 ("intake.json", "intake"),
                 ("governance-tier.json", "governance_tier"),
             ):
                 p = eng_dir / fname
                 if p.is_file():
                     _add_kv(ns, eid, eid, _safe_load_json_dict(p, label=f"{eid}/{fname}"))
+                    if ns == "packet":
+                        engagements_with_packet.append(eid)
 
             # Events 哈希链（强制完整验签，损坏即阻断）
             ev_log = eng_dir / "events.jsonl"
@@ -775,24 +794,28 @@ def _collect_file_first_migration_plan(source_root: Path) -> dict[str, Any]:
                     _add_kv("worker_job", f"{eid}:{rid}", eid, j_doc)
                 for ef in sorted(ac_dir.glob("*.events.jsonl")):
                     rid = ef.name[: -len(".events.jsonl")]
-                    for raw_ln in ef.read_text(encoding="utf-8", errors="replace").splitlines():
+                    for line_no, raw_ln in enumerate(ef.read_text(encoding="utf-8").splitlines(), start=1):
                         t = raw_ln.strip()
                         if not t:
                             continue
                         try:
                             ev_obj = json.loads(t)
-                        except ValueError:
-                            continue
-                        if isinstance(ev_obj, dict) and int(ev_obj.get("seq") or 0) > 0:
-                            run_event_rows.append(
-                                {
-                                    "engagement_id": eid,
-                                    "run_id": rid,
-                                    "seq": int(ev_obj["seq"]),
-                                    "payload_json": _canonical_json(ev_obj),
-                                    "created_at": str(ev_obj.get("ts") or now_ts),
-                                }
-                            )
+                        except ValueError as exc:
+                            raise HaStorageError("corrupt", f"{eid}/ac-runs/{ef.name}:{line_no} JSON 损坏") from exc
+                        if not isinstance(ev_obj, dict):
+                            raise HaStorageError("corrupt", f"{eid}/ac-runs/{ef.name}:{line_no} 非对象")
+                        raw_seq = ev_obj.get("seq")
+                        if isinstance(raw_seq, bool) or not isinstance(raw_seq, int) or raw_seq <= 0:
+                            raise HaStorageError("corrupt", f"{eid}/ac-runs/{ef.name}:{line_no} seq 非法")
+                        run_event_rows.append(
+                            {
+                                "engagement_id": eid,
+                                "run_id": rid,
+                                "seq": raw_seq,
+                                "payload_json": _canonical_json(ev_obj),
+                                "created_at": str(ev_obj.get("ts") or now_ts),
+                            }
+                        )
 
             # MCP 待审提案 + 周期留痕复核（trail-reviews）
             mp_dir = eng_dir / "mcp-proposals"
@@ -808,40 +831,129 @@ def _collect_file_first_migration_plan(source_root: Path) -> dict[str, Any]:
                     tid = str(t_doc.get("review_id") or tf.stem)
                     _add_kv("trail_review", f"{eid}:{tid}", eid, t_doc)
 
-            # 统计随目录保留的冷文件（context-ledger / external-receipts / plugins / vendor-governance 等）
+            # 收集需随冷目录/对象存储同步保留的项目级冷产物
             for cold_name in (
                 "context-ledger.json",
                 "operating-profile.json",
                 "solution-manifest.json",
                 "l3-acceptance.json",
             ):
-                if (eng_dir / cold_name).is_file():
-                    cold_files_count += 1
+                cf = eng_dir / cold_name
+                if cf.is_file():
+                    cold_files.append(cf.relative_to(root).as_posix())
             for cold_sub in ("external-receipts", "vendor-governance", "plugins", "eval-runs"):
                 sub_p = eng_dir / cold_sub
                 if sub_p.is_dir():
-                    cold_files_count += sum(1 for f in sub_p.rglob("*") if f.is_file())
+                    for f in sorted(sub_p.rglob("*")):
+                        if f.is_file():
+                            cold_files.append(f.relative_to(root).as_posix())
+
+    # 迁移历史 MCP 只读调用流水（fde/.mcp-invocations.jsonl → bandi_run_events("__mcp__", "invocations")）
+    mcp_inv_log = fde_dir / ".mcp-invocations.jsonl"
+    if mcp_inv_log.is_file():
+        mcp_seq = 0
+        for line_no, raw_ln in enumerate(mcp_inv_log.read_text(encoding="utf-8").splitlines(), start=1):
+            t = raw_ln.strip()
+            if not t:
+                continue
+            try:
+                inv_obj = json.loads(t)
+            except ValueError as exc:
+                raise HaStorageError("corrupt", f"fde/.mcp-invocations.jsonl:{line_no} JSON 损坏") from exc
+            if not isinstance(inv_obj, dict):
+                raise HaStorageError("corrupt", f"fde/.mcp-invocations.jsonl:{line_no} 非对象")
+            mcp_seq += 1
+            run_event_rows.append(
+                {
+                    "engagement_id": "__mcp__",
+                    "run_id": "invocations",
+                    "seq": mcp_seq,
+                    "payload_json": _canonical_json(inv_obj),
+                    "created_at": str(inv_obj.get("ts") or now_ts),
+                }
+            )
+
+    # 收集全局冷资产、上传字节文件与未刷盘 Portal outbox
+    for global_cold in ("agent-cards.json", "trusted-plugins.json", "deletion-ledger.jsonl"):
+        gf = fde_dir / global_cold
+        if gf.is_file():
+            cold_files.append(gf.relative_to(root).as_posix())
+    for global_dir in (
+        fde_dir / "template-catalog",
+        fde_dir / "portal" / "audit-outbox",
+        fde_dir / "blobs" / "portal_uploads",
+    ):
+        if global_dir.is_dir():
+            for f in sorted(global_dir.rglob("*")):
+                if f.is_file():
+                    rel_f = f.relative_to(root).as_posix()
+                    cold_files.append(rel_f)
+                    if rel_f.startswith("fde/blobs/portal_uploads/"):
+                        upload_blob_files.append(rel_f)
+    portal_uploads_dir = fde_dir / "portal" / "uploads"
+    if portal_uploads_dir.is_dir():
+        for f in sorted(portal_uploads_dir.glob("*.bin")):
+            if f.is_file():
+                rel_f = f.relative_to(root).as_posix()
+                cold_files.append(rel_f)
+                upload_blob_files.append(rel_f)
+    portal_audit_log = fde_dir / "portal" / "audit.jsonl"
+    if portal_audit_log.is_file():
+        cold_files.append(portal_audit_log.relative_to(root).as_posix())
+
+    cold_files = sorted(set(cold_files))
+    upload_blob_files = sorted(set(upload_blob_files))
 
     return {
         "engagements": engagements,
+        "engagements_with_packet": engagements_with_packet,
         "kv_rows": kv_rows,
         "event_rows": event_rows,
         "run_event_rows": run_event_rows,
         "ns_counts": dict(sorted(ns_counts.items())),
-        "cold_files_noted": cold_files_count,
+        "cold_files": cold_files,
+        "upload_blob_files": upload_blob_files,
+        "cold_files_noted": len(cold_files),
     }
+
+
+def _stage_cold_files_to_dir(source_root: Path, rel_paths: list[str], target_dir: Path) -> int:
+    """将源目录中的冷产物与上传字节同步至空目标目录，并自动镜像上传字节到 HA 本地 blob 目录。"""
+    target_resolved = target_dir.resolve()
+    target_resolved.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for rel in rel_paths:
+        src = (source_root / rel).resolve()
+        if not src.is_file() or not src.is_relative_to(source_root):
+            continue
+        dst = (target_resolved / rel).resolve()
+        if not dst.is_relative_to(target_resolved):
+            raise ValueError(f"冷产物路径越界：{rel}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        copied += 1
+        # 将 File-First 上传字节同步镜像至 HA 本地 BlobStore 路径（fde/blobs/portal_uploads/<uid>.bin）
+        if rel.startswith("fde/portal/uploads/") and rel.endswith(".bin"):
+            blob_rel = f"fde/blobs/portal_uploads/{src.name}"
+            blob_dst = (target_resolved / blob_rel).resolve()
+            if blob_dst.is_relative_to(target_resolved) and not blob_dst.exists():
+                blob_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, blob_dst)
+    return copied
 
 
 def migrate_file_to_ha_repository(
     source_data_dir: Path,
     target_repo: Any,
     *,
+    target_data_dir: Path | None = None,
     dry_run: bool = False,
     verify: bool = True,
 ) -> dict[str, Any]:
     """将 File-First 数据目录全量无损迁移至全新空的 PostgreSQL / SQLite-HA 仓储。
 
-    遵循 `portal.lock → .fde.lock` 统一锁序防死锁；先全量校验、再验空库硬锁、单事务写入并做迁后复验。
+    遵循 `portal.lock → .fde.lock` 统一锁序防死锁；dry-run 零 DDL；
+    真实迁移先校验空库/空冷目录、预写冷产物与上传字节、单事务入库并在提交前完成行数核对。
     """
     from .pg_repository import HaStorageError
 
@@ -850,8 +962,26 @@ def migrate_file_to_ha_repository(
     with portal_store.portal_process_lock(root), process_file_lock(lock_path):
         plan = _collect_file_first_migration_plan(root)
 
-    # 校验目标库必须为空（即便 dry_run 也暴露目标库是否就绪）
-    assert_ha_target_empty(target_repo)
+    # 校验目标库必须为空（dry-run 下零 DDL 只读查询）
+    assert_ha_target_empty(target_repo, create_schema=not dry_run)
+
+    target_dir_resolved: Path | None = None
+    if target_data_dir is not None:
+        target_dir_resolved = Path(target_data_dir).resolve()
+        if target_dir_resolved.exists() and any(target_dir_resolved.iterdir()):
+            raise HaStorageError(
+                "target_not_empty",
+                f"目标冷产物目录非空（{target_dir_resolved}），为防止覆写现有文件已硬拦截",
+            )
+
+    cold_files: list[str] = list(plan["cold_files"])
+    upload_blobs: list[str] = list(plan["upload_blob_files"])
+    cold_warning = ""
+    if target_dir_resolved is None and cold_files:
+        cold_warning = (
+            f"源目录含 {len(cold_files)} 个本地冷产物/上传字节（其中上传字节 {len(upload_blobs)} 个），"
+            "未指定 target_data_dir，请通过 --target-data-dir 或外部对象存储同步，避免附件/冷资产缺失。"
+        )
 
     if dry_run:
         return {
@@ -864,11 +994,27 @@ def migrate_file_to_ha_repository(
             "kv_rows": len(plan["kv_rows"]),
             "events_migrated": len(plan["event_rows"]),
             "run_events_migrated": len(plan["run_event_rows"]),
-            "cold_files_noted": plan["cold_files_noted"],
+            "cold_files_noted": len(cold_files),
+            "cold_files_copied": 0,
+            "cold_files_skipped_count": len(cold_files) if target_dir_resolved is None else 0,
+            "cold_files_skipped_sample": cold_files[:20] if target_dir_resolved is None else [],
+            "cold_files_warning": cold_warning,
             "post_verify_passed": False,
         }
 
-    # 单事务全量写入：任何行失败自动完整回滚，绝不留下半截迁库状态
+    # 先拷贝冷产物/上传字节（确保磁盘满/权限错时不会污染已提交数据库）
+    cold_copied = 0
+    created_target_dir = False
+    if target_dir_resolved is not None and cold_files:
+        created_target_dir = not target_dir_resolved.exists()
+        try:
+            cold_copied = _stage_cold_files_to_dir(root, cold_files, target_dir_resolved)
+        except Exception:
+            if created_target_dir:
+                shutil.rmtree(target_dir_resolved, ignore_errors=True)
+            raise
+
+    # 单事务全量写入 + 提交前行数核对：任何失败完整回滚并清理已写冷目录
     conn = target_repo._open_tx()
     try:
         kv_written = 0
@@ -886,20 +1032,40 @@ def migrate_file_to_ha_repository(
             re_written += restore_logical_snapshot_rows(
                 target_repo, "bandi_run_events", plan["run_event_rows"][idx : idx + 200], conn=conn
             )
+        if kv_written != len(plan["kv_rows"]) or ev_written != len(plan["event_rows"]) or re_written != len(plan["run_event_rows"]):
+            raise HaStorageError("corrupt", "事务提交前写入行数与迁移计划不一致")
         target_repo._close_tx(conn, commit=True)
     except Exception:
         target_repo._close_tx(conn, commit=False)
+        if target_dir_resolved is not None and cold_copied > 0:
+            if created_target_dir:
+                shutil.rmtree(target_dir_resolved, ignore_errors=True)
+            else:
+                for child in list(target_dir_resolved.iterdir()):
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
         raise
 
     post_verify_passed = False
     if verify:
         after_counts = inspect_ha_table_counts(target_repo)
-        if after_counts["bandi_kv_documents"] != kv_written or after_counts["bandi_event_chain"] != ev_written:
+        if (
+            after_counts["bandi_kv_documents"] != kv_written
+            or after_counts["bandi_event_chain"] != ev_written
+            or after_counts["bandi_run_events"] != re_written
+        ):
             raise HaStorageError("corrupt", "迁后目标库行数对账不一致")
+        packet_eids = set(plan["engagements_with_packet"])
         for eid in plan["engagements"]:
             eng = target_repo.load_engagement(eid)
             if eng.engagement_id != eid:
                 raise HaStorageError("corrupt", f"迁后项目读取不匹配：{eid}")
+            if eid in packet_eids:
+                pkt = target_repo.load_packet(eid)
+                if pkt.engagement_id != eid:
+                    raise HaStorageError("corrupt", f"迁后 GoLivePacket 校验失败：{eid}")
             chain = target_repo.load_event_chain(eid)
             if chain and not fde_events.verify_events(chain, eid):
                 raise HaStorageError("corrupt", f"迁后事件链复核失败：{eid}")
@@ -915,7 +1081,11 @@ def migrate_file_to_ha_repository(
         "kv_rows": kv_written,
         "events_migrated": ev_written,
         "run_events_migrated": re_written,
-        "cold_files_noted": plan["cold_files_noted"],
+        "cold_files_noted": len(cold_files),
+        "cold_files_copied": cold_copied,
+        "cold_files_skipped_count": len(cold_files) if target_dir_resolved is None else 0,
+        "cold_files_skipped_sample": cold_files[:20] if target_dir_resolved is None else [],
+        "cold_files_warning": cold_warning,
         "post_verify_passed": post_verify_passed,
     }
 
@@ -935,9 +1105,9 @@ def restore_backup_to_target(
     """将已验真的备份包真正恢复至全新空目标（PostgreSQL / SQLite-HA 或空数据目录）。
 
     三道安全护栏：
-    1. 写入目标前，先在隔离临时沙箱完整跑通 `airgap_ops.verify_and_restore_drill`（验签/降级/哈希链）；
-    2. 目标库/目标目录非空一律 fail-closed 拒写（绝不提供清空生产库开关）；
-    3. 目标库写入走单一 ACID 事务，落库后再逐项目复核 `load_engagement` + `verify_events`。
+    1. 写入目标前，先在隔离临时沙箱完整跑通 `airgap_ops.verify_and_restore_drill`（强制 File 隔离验签）；
+    2. 目标库/目标目录非空一律 fail-closed 拒写（dry-run 零 DDL）；
+    3. 冷产物与上传字节先安全解压再提交单一 ACID 事务，任何错误原子回滚并清理目录，确保可重试。
     """
     from .pg_repository import HaStorageError, LOGICAL_BACKUP_TABLES
 
@@ -960,9 +1130,9 @@ def restore_backup_to_target(
             )
         fmt_ver = int(drill.get("format_version") or 1)
 
-        # 护栏 2：检查目标库与目标目录非空硬锁
+        # 护栏 2：检查目标库与目标目录非空硬锁（dry-run 零 DDL）
         if target_repo is not None:
-            assert_ha_target_empty(target_repo)
+            assert_ha_target_empty(target_repo, create_schema=not dry_run)
         target_dir_resolved: Path | None = None
         if target_data_dir is not None:
             target_dir_resolved = Path(target_data_dir).resolve()
@@ -985,14 +1155,15 @@ def restore_backup_to_target(
                 "post_verify_passed": False,
             }
 
-        # 分支 A：v1 File-First 备份恢复至 HA 目标库（无缝升级路径）
+        # 分支 A：v1 File-First 备份恢复至 HA 目标库（无缝升级路径，冷产物前置落盘防半提交）
         if fmt_ver == 1 and target_repo is not None:
-            mig = migrate_file_to_ha_repository(sandbox_root, target_repo, dry_run=False, verify=True)
-            cold_copied = 0
-            if target_dir_resolved is not None:
-                target_dir_resolved.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(sandbox_root, target_dir_resolved, dirs_exist_ok=True)
-                cold_copied = sum(1 for p in target_dir_resolved.rglob("*") if p.is_file())
+            mig = migrate_file_to_ha_repository(
+                sandbox_root,
+                target_repo,
+                target_data_dir=target_dir_resolved,
+                dry_run=False,
+                verify=True,
+            )
             return {
                 "ok": True,
                 "dry_run": False,
@@ -1007,7 +1178,9 @@ def restore_backup_to_target(
                     "bandi_distributed_jobs": 0,
                     "bandi_run_events": mig["run_events_migrated"],
                 },
-                "cold_files_restored": cold_copied,
+                "cold_files_restored": int(mig.get("cold_files_copied") or 0),
+                "unrestored_cold_files_count": int(mig.get("cold_files_skipped_count") or 0),
+                "cold_files_warning": str(mig.get("cold_files_warning") or ""),
                 "post_verify_passed": bool(mig["post_verify_passed"]),
             }
 
@@ -1025,10 +1198,12 @@ def restore_backup_to_target(
                 "restored_engagements": list(drill.get("restored_engagements") or []),
                 "table_counts": {},
                 "cold_files_restored": sum(1 for p in target_dir_resolved.rglob("*") if p.is_file()),
+                "unrestored_cold_files_count": 0,
+                "cold_files_warning": "",
                 "post_verify_passed": True,
             }
 
-        # 分支 C：v2 HA 逻辑备份恢复至真实空 PostgreSQL / SQLite-HA 库（单 ACID 事务 + 复核）
+        # 分支 C：v2 HA 逻辑备份恢复至真实空 PostgreSQL / SQLite-HA 库（先解压冷产物与上传字节，再单 ACID 事务提交）
         if target_repo is None:
             raise airgap_ops.AirgapOpsError(
                 "invalid",
@@ -1037,7 +1212,46 @@ def restore_backup_to_target(
 
         restored_counts: dict[str, int] = {t: 0 for t in LOGICAL_BACKUP_TABLES}
         cold_files_restored = 0
+        cold_members: list[tuple[str, zipfile.ZipInfo]] = []
+        created_target_dir = target_dir_resolved is not None and not target_dir_resolved.exists()
         with zipfile.ZipFile(zp, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                rel = airgap_ops._validate_zip_member_name(info.filename)
+                if (
+                    rel == airgap_ops.BACKUP_MANIFEST
+                    or rel.startswith("ha_logical/")
+                    or rel.startswith(("fde/.sessions/", "fde/.index/", "fde/backups/"))
+                ):
+                    continue
+                if rel.startswith("fde/blobs/") and not rel.startswith("fde/blobs/portal_uploads/"):
+                    continue
+                cold_members.append((rel, info))
+
+            # 先解压冷产物与本地上传字节（解压失败时数据库尚未提交，保持空库可重试）
+            if target_dir_resolved is not None and cold_members:
+                try:
+                    target_dir_resolved.mkdir(parents=True, exist_ok=True)
+                    for rel, info in cold_members:
+                        dest = (target_dir_resolved / rel).resolve()
+                        if not dest.is_relative_to(target_dir_resolved) or dest == target_dir_resolved:
+                            raise airgap_ops.AirgapOpsError("unsafe_archive", f"冷产物恢复路径越界：{rel}")
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        raw_cold = airgap_ops._read_zip_member_bounded(zf, info, airgap_ops.MAX_ARCHIVE_BYTES)
+                        dest.write_bytes(raw_cold)
+                        cold_files_restored += 1
+                except Exception:
+                    if created_target_dir:
+                        shutil.rmtree(target_dir_resolved, ignore_errors=True)
+                    else:
+                        for child in list(target_dir_resolved.iterdir()):
+                            if child.is_dir():
+                                shutil.rmtree(child, ignore_errors=True)
+                            else:
+                                child.unlink(missing_ok=True)
+                    raise
+
             conn = target_repo._open_tx()
             try:
                 for tbl in LOGICAL_BACKUP_TABLES:
@@ -1061,28 +1275,16 @@ def restore_backup_to_target(
                 target_repo._close_tx(conn, commit=True)
             except Exception:
                 target_repo._close_tx(conn, commit=False)
+                if target_dir_resolved is not None and cold_files_restored > 0:
+                    if created_target_dir:
+                        shutil.rmtree(target_dir_resolved, ignore_errors=True)
+                    else:
+                        for child in list(target_dir_resolved.iterdir()):
+                            if child.is_dir():
+                                shutil.rmtree(child, ignore_errors=True)
+                            else:
+                                child.unlink(missing_ok=True)
                 raise
-
-            # 若同时提供空冷目录，安全解压冷产物（跳过 ha_logical / manifest / .sessions / blobs）
-            if target_dir_resolved is not None:
-                target_dir_resolved.mkdir(parents=True, exist_ok=True)
-                for info in zf.infolist():
-                    if info.is_dir():
-                        continue
-                    rel = airgap_ops._validate_zip_member_name(info.filename)
-                    if (
-                        rel == airgap_ops.BACKUP_MANIFEST
-                        or rel.startswith("ha_logical/")
-                        or rel.startswith(("fde/.sessions/", "fde/blobs/"))
-                    ):
-                        continue
-                    dest = (target_dir_resolved / rel).resolve()
-                    if not dest.is_relative_to(target_dir_resolved) or dest == target_dir_resolved:
-                        raise airgap_ops.AirgapOpsError("unsafe_archive", f"冷产物恢复路径越界：{rel}")
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    raw_cold = airgap_ops._read_zip_member_bounded(zf, info, airgap_ops.MAX_ARCHIVE_BYTES)
-                    dest.write_bytes(raw_cold)
-                    cold_files_restored += 1
 
         # 护栏 3：恢复后直接在真实目标库上重跑对账与逐项目哈希链验证
         live_counts = inspect_ha_table_counts(target_repo)
@@ -1098,6 +1300,13 @@ def restore_backup_to_target(
             if chain and not fde_events.verify_events(chain, eid):
                 raise HaStorageError("corrupt", f"恢复后事件哈希链校验失败：{eid}")
 
+        unrestored_cold = [rel for rel, _ in cold_members] if target_dir_resolved is None else []
+        cold_warning = (
+            f"备份包包含 {len(unrestored_cold)} 个冷产物/上传字节文件，因未提供 --target-data-dir 未落盘恢复。"
+            if unrestored_cold
+            else ""
+        )
+
         return {
             "ok": True,
             "dry_run": False,
@@ -1109,6 +1318,9 @@ def restore_backup_to_target(
             "restored_engagements": restored_engagements,
             "table_counts": restored_counts,
             "cold_files_restored": cold_files_restored,
+            "unrestored_cold_files_count": len(unrestored_cold),
+            "unrestored_cold_files_sample": unrestored_cold[:20],
+            "cold_files_warning": cold_warning,
             "post_verify_passed": True,
         }
     finally:

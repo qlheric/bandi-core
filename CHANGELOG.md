@@ -3,6 +3,29 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v3.5.0] - 2026-12-27
+
+### Lossless File→HA Migration & Triple-Locked DR Restore, MCP Four-Eyes Approval, Part 11 Periodic Trail Review + EU AI Act Annex IV, Thin Read-Only A2A & Zero-Jitter Dual UX
+- **Modular Weight-Loss, 16-Domain Lossless `File-First → HA` Migration & Triple-Locked Real Restore (`v2/fde/pg_snapshot.py`, `v2/fde/pg_repository.py`, `v2/fde/airgap_ops.py`, `scripts/bandi.py`)**:
+  - Extracted snapshot/migration/restore engine into dedicated `v2/fde/pg_snapshot.py` (slimming `pg_repository.py` by ~408 lines while maintaining 100% API compatibility).
+  - Implemented `migrate_file_to_ha_repository` + `scripts/bandi.py migrate` (`--source-data-dir`, `--target-dsn-env`, `--target-sqlite`, `--target-data-dir`, `--dry-run`; never accepts plaintext DSN on argv). `--dry-run` performs strictly read-only zero-DDL table inspection; live migration preserves all 16 persistent domains including `go-live-packet.json`, Portal snapshots/approvals/CRs/upload metadata + mirrored `.bin` blob bytes, historical `fde/.mcp-invocations.jsonl` (into `bandi_run_events("__mcp__", "invocations")`), team operators, Part 11 trail reviews, and unbroken event hash chains, with fail-closed non-empty target lock and explicit reporting of any skipped cold assets when `--target-data-dir` is omitted.
+  - Implemented `restore_backup_to_target` + `scripts/bandi.py restore` with three hard locks: (1) pre-sandbox verification isolated to `file` mode (preventing HA env bleed into production PG), (2) empty-target hard lock (zero destructive overwrite flags), and (3) pre-commit cold/blob staging (including `fde/blobs/portal_uploads/`) + single ACID transaction + post-restore live verification (`v2→PG/SQLite-HA`, `v1→PG/SQLite-HA`, `v1→File`).
+- **Atomic MCP 2026 Elicitation Human Approval Loop (`v2/fde/mcp_streamable_http.py`, `v2/fde/pg_repository.py`, `v2/console/fde_routes_governance.py`)**:
+  - Added `POST /api/fde/system/mcp-proposals/{proposal_id}/decide` enforcing `fde_lead`/`tenant_admin` RBAC, `engagement_scopes`, dual Four-Eyes SoD (`requested_by` email + `operator_id`), CAS concurrency protection, and single-transaction ACID persistence (`append_validated_event_with_document`) combining status transition, standard `signoff.recorded` event chain append, and `decision_event_id` binding with `mutated_delivery_state=False`; bumped `MCP_SERVER_VERSION = "3.5.0"` and ensured catch-all `WriteLog` completion.
+- **21 CFR Part 11 Periodic Trail Review, EU AI Act Annex IV Honest Crosswalk & Dual-Engine Cryptographic Verification (`v2/fde/ledger_review.py`, `v2/fde/http_app.py`, `v2/fde/handover_bundle.py`, `rust/bandi-edge/src/zip_verify.rs`)**:
+  - Added `GET/POST /api/fde/engagements/{eid}/trail-reviews` (allowing independent read-only `reviewer` alongside `fde_lead`/`tenant_admin`), rejecting empty or corrupt event chains fail-closed, executing atomic single-transaction range anchoring (`event_seq_from..to`, `event_head_hash`, `events_total_at_review`), binding authenticated actor identity against display-name spoofing, and embedding `part11_trail_reviews` + `eu_ai_act_annex_iv_crosswalk` (`regulatory_certification=false`) into ALCOA+ compliance packs.
+  - Upgraded both Python `verify_compliance_pack` and Rust `bandi-edge v2.2.1` (0 external crates, `#![forbid(unsafe_code)]`, `691.5 KiB < 750 KB`, `22/22` offline Cargo tests) with identical cryptographic checks: strict non-bool positive integer `event_seq_from..to`, unique `event_id`, `event_type == "signoff.recorded"`, `ev_seq > event_seq_to`, exact `event_head_hash == hash(event_seq_to)`, `payload.target` & `signature_meaning` binding on internal packs, and nested `regulatory_certification == false` checks.
+- **Thin Read-Only A2A Discovery & Task Projection (`v2/fde/asgi_app.py`, `v2/fde/mcp_streamable_http.py`)**:
+  - Added `GET /.well-known/agent-card.json` (physically 404 when `portal_only=True`, zero customer/engagement/host path leakage) and authenticated read-only `GET /api/fde/a2a/tasks/{engagement_id}/{run_id}` + MCP `tasks/get` projecting existing `WorkerRuntime` jobs without introducing a second state machine (R1).
+- **Zero-Jitter Dual Frontend, Offline Showcase `v3.5.0` & Live Dual-Red-Team Verification (`fde-ui/`, `docs/showcase/`, `scripts/stress_v35_migrate_restore_mcp_a2a_chaos.py`, `scripts/v35_visual_cdp_audit.mjs`)**:
+  - Wired inline MCP Four-Eyes approval into `AttentionInboxView` (with explicit error banner on read failure, never masking as 0 items) and `OpsObservabilityPanel` (adding Part 11 trail review & A2A discovery tab, request-sequence race protection on engagement switching, and fixed-height `.ops-pane-shell` crushing `GlobalGovernanceView` `postNavCls` from `0.2575` to `0.029 < 0.05`; `fde-ui` main chunk `110.63 kB` gzip, `fde-portal` `103.75 kB` gzip).
+  - Synced offline `docs/showcase/{index,architecture}.html` to `v3.5.0` (verified 0 static & dynamic external links).
+  - Passed 12/12 live Docker PG16 chaos & real-destroy-restore scenarios, Headless Chromium CDP audit (`ok: true`, `firstPaintCls: 0.0101`, `postNavCls: 0.029`, 390px mobile `overflowPx=0`), and closed 100% of verified findings from Claude (13 findings) + DeepSeek Harness (12 findings) dual adversarial red-team reviews.
+
+## [v3.4.1] - 2026-12-27
+
+- Fixed non-Rust CI fallback parity in `edge_bridge.verify_backup_archive` (`kv_rows_verified` & `events_verified`) and dynamic engine assertion in `test_fde_v34_ha_dr_mcp2026_edge.py` so GitHub Actions CI passes 3/3 cleanly without pre-compiled Rust binaries.
+
 ## [v3.4.0] - 2026-12-27
 
 ### Bedrock HA DR, Async SIEM, MCP 2026 Stateless Core + Elicitation, Rust `bandi-edge v2.2.0` & Unified Ops/Plain-Language UX

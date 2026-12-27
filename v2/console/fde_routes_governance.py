@@ -697,6 +697,10 @@ def serve_mcp_proposal_decide(handler: Any, proposal_id: str, body: Mapping[str,
         )
         handler._send_coded_error(st, exc.code, str(exc))
         return
+    except Exception as exc:  # noqa: BLE001
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "internal_error")
+        handler._send_coded_error(500, "internal_error", f"MCP 提案审批发生未预期异常：{str(exc)[:160]}")
+        return
     handler._finish_write_log(
         write_log,
         entry_id,
@@ -772,6 +776,8 @@ def serve_trail_review_create(handler: Any, engagement_id: str, body: Mapping[st
             engagement_id,
             reviewer_actor=_effective_email(actor_ctx, "", fallback="fde@local"),
             reviewer_role=actor_ctx.role,
+            reviewer_operator_id=actor_ctx.operator_id,
+            reviewer_auth_kind=actor_ctx.auth_kind,
             reviewer_display_name=str(data.get("reviewer_display_name") or ""),
             signature_meaning=str(data.get("signature_meaning") or "review"),
             note=str(data.get("note") or ""),
@@ -780,6 +786,10 @@ def serve_trail_review_create(handler: Any, engagement_id: str, body: Mapping[st
         st = FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
         handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
         handler._send_coded_error(st, exc.code, str(exc))
+        return
+    except Exception as exc:  # noqa: BLE001
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "internal_error")
+        handler._send_coded_error(500, "internal_error", f"周期性留痕复核发生未预期异常：{str(exc)[:160]}")
         return
     handler._finish_write_log(
         write_log,

@@ -68,6 +68,12 @@ def _seed_full_file_first_engagement(data_dir: Path, eid: str) -> str:
         ref="reports/v35-eval.json",
         sha256="a" * 64,
     )
+    fde_writer.upsert_packet(
+        data_dir,
+        eid,
+        evidence_ids=["ev-v35-01"],
+        status="ready",
+    )
     from v2.portal import admin as portal_admin
 
     portal_admin.set_evidence_visibility(
@@ -76,6 +82,41 @@ def _seed_full_file_first_engagement(data_dir: Path, eid: str) -> str:
         evidence_id="ev-v35-01",
         visibility="client",
         actor_email="fde@pharma.example",
+    )
+    # 写入 Portal 上传元数据 + 本地上传字节 + 历史 MCP 只读调用流水 + 冷资产，验证 100% 迁恢无丢失
+    up_meta_dir = data_dir / "fde" / "engagements" / eid / "portal" / "uploads"
+    up_meta_dir.mkdir(parents=True, exist_ok=True)
+    (up_meta_dir / "up_v35_01.json").write_text(
+        json.dumps(
+            {
+                "upload_id": "up_v35_01",
+                "engagement_id": eid,
+                "filename": "qa-evidence.txt",
+                "sha256": hashlib.sha256(b"v35-upload-blob-payload").hexdigest(),
+                "bytes": len(b"v35-upload-blob-payload"),
+                "scan_status": "clean",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    up_blob_dir = data_dir / "fde" / "portal" / "uploads"
+    up_blob_dir.mkdir(parents=True, exist_ok=True)
+    (up_blob_dir / "up_v35_01.bin").write_bytes(b"v35-upload-blob-payload")
+    (data_dir / "fde" / ".mcp-invocations.jsonl").write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-27T10:00:00+00:00",
+                "engagement_id": eid,
+                "tool_name": "bandi_engagement_health_summary",
+                "operator_id": "op-qa-lead",
+                "status": "ok",
+                "duration_ms": 12,
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
     )
     snap = portal_snapshots.publish_release(data_dir, eid, published_by="fde@pharma.example")
     governance_tier.set_governance_tier(data_dir, eid, mode="enterprise_strict", updated_by="fde@pharma.example")
@@ -116,26 +157,41 @@ def test_file_to_ha_migration_and_real_target_restore_with_empty_locks(
     eid = "eng-v35-mig"
     snap_sha = _seed_full_file_first_engagement(src_dir, eid)
 
-    # 1) dry-run 迁移预演（目标库零写入）
+    # 1) dry-run 迁移预演（零 DDL、零写入验证）
     ha_db_1 = tmp_path / "ha_target_1.sqlite3"
     repo_1 = fde_pg_repo.PostgresStateRepository(dialect="sqlite", sqlite_path=ha_db_1)
-    repo_1.ensure_schema()
     try:
         dry = pg_snapshot.migrate_file_to_ha_repository(src_dir, repo_1, dry_run=True)
         assert dry["ok"] is True and dry["dry_run"] is True
         assert eid in dry["migrated_engagements"]
+        assert dry["migrated_counts_by_namespace"]["packet"] == 1
         assert dry["migrated_counts_by_namespace"]["portal_snapshot"] == 1
         assert dry["migrated_counts_by_namespace"]["portal_release_pointer"] == 1
+        assert dry["migrated_counts_by_namespace"]["portal_upload"] == 1
         assert dry["migrated_counts_by_namespace"]["team_operators"] == 1
         assert dry["migrated_counts_by_namespace"]["trail_review"] == 1
-        assert pg_snapshot.inspect_ha_table_counts(repo_1)["bandi_kv_documents"] == 0
+        assert dry["run_events_migrated"] == 1
+        assert dry["cold_files_skipped_count"] >= 1 and dry["cold_files_warning"]
+        # 确认 dry-run 未在目标库建表（零 DDL）
+        import sqlite3 as _sqlite3
 
-        # 2) 真迁移并迁后复验
-        mig = pg_snapshot.migrate_file_to_ha_repository(src_dir, repo_1, dry_run=False, verify=True)
+        with _sqlite3.connect(str(ha_db_1)) as chk_conn:
+            tbls = [r[0] for r in chk_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+            assert tbls == []
+
+        # 2) 真迁移（含 --target-data-dir 同步上传字节与冷产物）并迁后复验
+        repo_1.ensure_schema()
+        mig_cold_dir = tmp_path / "ha_cold_1"
+        mig = pg_snapshot.migrate_file_to_ha_repository(
+            src_dir, repo_1, target_data_dir=mig_cold_dir, dry_run=False, verify=True
+        )
         assert mig["ok"] is True and mig["post_verify_passed"] is True
         assert repo_1.load_engagement(eid).customer == "合成生物制药 v3.5"
+        assert repo_1.load_packet(eid).evidence_ids == ("ev-v35-01",)
         assert repo_1.get_document("portal_release_pointer", eid)["snapshot_sha256"] == snap_sha
         assert len(repo_1.load_event_chain(eid)) >= 2
+        assert len(repo_1.read_recent_run_events("__mcp__", "invocations", limit=10)) == 1
+        assert (mig_cold_dir / "fde" / "blobs" / "portal_uploads" / "up_v35_01.bin").read_bytes() == b"v35-upload-blob-payload"
 
         # 3) 阴性对照：对非空目标库二次迁移必须 fail-closed target_not_empty
         with pytest.raises(fde_pg_repo.HaStorageError) as exc_non_empty:
@@ -144,13 +200,37 @@ def test_file_to_ha_migration_and_real_target_restore_with_empty_locks(
     finally:
         repo_1.close()
 
-    # 4) 从迁移后的 HA 库做 v2 流式逻辑备份 -> 恢复进全新空 HA 库 ha_target_2
+    # 3b) 回归：在已配置 HA 环境变量（sqlite_ha）下对 v1 File-First 备份执行恢复，沙箱验真绝不串读 HA 目标库
+    bk_v1 = tmp_path / "file_v1_backup.zip"
+    monkeypatch.setenv(fde_pg_repo.STORAGE_BACKEND_ENV, "file")
+    fde_repo.reset_active_repository_cache()
+    airgap_ops.create_data_backup(src_dir, bk_v1)
+
+    monkeypatch.setenv(fde_pg_repo.STORAGE_BACKEND_ENV, "sqlite_ha")
+    monkeypatch.setenv(fde_repo.SQLITE_HA_PATH_ENV, str(ha_db_1))
+    fde_repo.reset_active_repository_cache()
+    v1_to_ha_db = tmp_path / "v1_to_ha.sqlite3"
+    repo_v1_ha = fde_pg_repo.PostgresStateRepository(dialect="sqlite", sqlite_path=v1_to_ha_db)
+    repo_v1_ha.ensure_schema()
+    v1_cold_dir = tmp_path / "v1_to_ha_cold"
+    try:
+        res_v1 = pg_snapshot.restore_backup_to_target(
+            bk_v1, target_repo=repo_v1_ha, target_data_dir=v1_cold_dir, dry_run=False
+        )
+        assert res_v1["ok"] is True and res_v1["post_verify_passed"] is True
+        assert repo_v1_ha.load_packet(eid).evidence_ids == ("ev-v35-01",)
+        assert (v1_cold_dir / "fde" / "blobs" / "portal_uploads" / "up_v35_01.bin").read_bytes() == b"v35-upload-blob-payload"
+    finally:
+        repo_v1_ha.close()
+        fde_repo.reset_active_repository_cache()
+
+    # 4) 从迁移后的 HA 库（含本地上传字节冷目录）做 v2 流式逻辑备份 -> 恢复进全新空 HA 库 ha_target_2
     monkeypatch.setenv(fde_pg_repo.STORAGE_BACKEND_ENV, "sqlite_ha")
     monkeypatch.setenv(fde_repo.SQLITE_HA_PATH_ENV, str(ha_db_1))
     fde_repo.reset_active_repository_cache()
     bk_v2 = tmp_path / "ha_v2_backup.zip"
     try:
-        bk_meta = airgap_ops.create_data_backup(src_dir, bk_v2)
+        bk_meta = airgap_ops.create_data_backup(mig_cold_dir, bk_v2)
         assert bk_meta["format_version"] == 2
     finally:
         fde_repo.reset_active_repository_cache()
@@ -166,8 +246,10 @@ def test_file_to_ha_migration_and_real_target_restore_with_empty_locks(
         assert res["ok"] is True and res["post_verify_passed"] is True
         assert eid in res["restored_engagements"]
         assert repo_2.load_engagement(eid).title == "File 到 HA 无损迁移与真恢复验证"
+        assert repo_2.load_packet(eid).evidence_ids == ("ev-v35-01",)
         assert repo_2.get_document("portal_release_pointer", eid)["snapshot_sha256"] == snap_sha
         assert fde_events.verify_events(repo_2.load_event_chain(eid), eid) is True
+        assert (cold_restore_dir / "fde" / "blobs" / "portal_uploads" / "up_v35_01.bin").read_bytes() == b"v35-upload-blob-payload"
 
         # 5) 阴性对照：非空库恢复必须 fail-closed target_not_empty
         with pytest.raises(fde_pg_repo.HaStorageError) as exc_r_non_empty:
@@ -450,33 +532,99 @@ def test_part11_trail_review_eu_ai_act_compliance_pack_and_rust_verify(
     ver_pack = edge_bridge.verify_bundle_fast(pack_zip)
     assert ver_pack["valid"] is True and ver_pack["ok"] is True
 
-    # 阴性对照：篡改合规包中 part11_trail_reviews.event_id 并重签清单 -> Rust verify-bundle 必须拦截
-    tampered_pack = tmp_path / "alcoa_v35_forged_tr.zip"
-    with zipfile.ZipFile(pack_zip, "r") as src_zf:
-        mems = {n: src_zf.read(n) for n in src_zf.namelist()}
-    ce = json.loads(mems["compliance-evidence.json"].decode("utf-8"))
-    ce["part11_trail_reviews"][0]["event_id"] = "evt_forged_not_in_chain"
-    new_ce_bytes = json.dumps(ce, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    mems["compliance-evidence.json"] = new_ce_bytes
-    man = json.loads(mems[handover_bundle.MANIFEST_FILENAME].decode("utf-8"))
-    for entry in man["files"]:
-        if entry["path"] == "compliance-evidence.json":
-            entry["sha256"] = hashlib.sha256(new_ce_bytes).hexdigest()
-            entry["bytes"] = len(new_ce_bytes)
-    man["files"].sort(key=lambda x: x["path"])
-    man["bundle_sha256"] = hashlib.sha256(
-        json.dumps(man["files"], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    mems[handover_bundle.MANIFEST_FILENAME] = json.dumps(man, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    with zipfile.ZipFile(tampered_pack, "w", compression=zipfile.ZIP_DEFLATED) as dst_zf:
-        for k, v in mems.items():
-            dst_zf.writestr(k, v)
-    # 阴性对照：无论走 Rust 还是 Python 降级，篡改 part11_trail_reviews.event_id 均必须拦截
-    bad_ver_py = edge_bridge.verify_bundle_fast(tampered_pack, prefer_rust=False)
-    assert bad_ver_py["valid"] is False
-    if edge_bridge.locate_bandi_edge_binary() is not None:
-        bad_ver_rs = edge_bridge.verify_bundle_fast(tampered_pack, prefer_rust=True)
-        assert bad_ver_rs["valid"] is False
+    # 阴性对照集合：无论走 Rust 还是 Python 降级，以下 4 种高级伪造均必须硬拦截！
+    def _repack_ce(mutator_fn, out_name: str) -> Path:
+        out_p = tmp_path / out_name
+        with zipfile.ZipFile(pack_zip, "r") as src_zf:
+            mems_local = {n: src_zf.read(n) for n in src_zf.namelist()}
+        ce_local = json.loads(mems_local["compliance-evidence.json"].decode("utf-8"))
+        es_local = json.loads(mems_local["events-summary.json"].decode("utf-8"))
+        mutator_fn(ce_local, es_local)
+        new_ce = json.dumps(ce_local, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        mems_local["compliance-evidence.json"] = new_ce
+        man_local = json.loads(mems_local[handover_bundle.MANIFEST_FILENAME].decode("utf-8"))
+        for entry in man_local["files"]:
+            if entry["path"] == "compliance-evidence.json":
+                entry["sha256"] = hashlib.sha256(new_ce).hexdigest()
+                entry["bytes"] = len(new_ce)
+        man_local["files"].sort(key=lambda x: x["path"])
+        man_local["bundle_sha256"] = hashlib.sha256(
+            json.dumps(man_local["files"], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        mems_local[handover_bundle.MANIFEST_FILENAME] = json.dumps(
+            man_local, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        with zipfile.ZipFile(out_p, "w", compression=zipfile.ZIP_DEFLATED) as dst_zf:
+            for k, v in mems_local.items():
+                dst_zf.writestr(k, v)
+        return out_p
+
+    def _assert_both_engines_reject(zip_file: Path) -> None:
+        assert edge_bridge.verify_bundle_fast(zip_file, prefer_rust=False)["valid"] is False
+        if edge_bridge.locate_bandi_edge_binary() is not None:
+            assert edge_bridge.verify_bundle_fast(zip_file, prefer_rust=True)["valid"] is False
+
+    # (a) 伪造不存在的 event_id
+    _assert_both_engines_reject(
+        _repack_ce(
+            lambda ce_d, _es: ce_d["part11_trail_reviews"][0].__setitem__("event_id", "evt_forged_not_in_chain"),
+            "alcoa_v35_forged_tr_missing.zip",
+        )
+    )
+    # (b) 偷换链上真实非签认事件（decision.recorded）的 event_id
+    _assert_both_engines_reject(
+        _repack_ce(
+            lambda ce_d, es_d: ce_d["part11_trail_reviews"][0].__setitem__(
+                "event_id",
+                next(n["event_id"] for n in es_d["timeline"] if n["event_type"] != "signoff.recorded"),
+            ),
+            "alcoa_v35_forged_tr_wrong_type.zip",
+        )
+    )
+    # (c) 保留合法 signoff.recorded event_id 但篡改 event_head_hash
+    _assert_both_engines_reject(
+        _repack_ce(
+            lambda ce_d, _es: ce_d["part11_trail_reviews"][0].__setitem__("event_head_hash", "f" * 64),
+            "alcoa_v35_forged_tr_head.zip",
+        )
+    )
+    # (d) 负数/缺失/布尔型 event_seq_from 与篡改嵌套 regulatory_certification=true
+    _assert_both_engines_reject(
+        _repack_ce(
+            lambda ce_d, _es: ce_d["part11_trail_reviews"][0].__setitem__("event_seq_from", -1),
+            "alcoa_v35_forged_tr_negseq.zip",
+        )
+    )
+    _assert_both_engines_reject(
+        _repack_ce(
+            lambda ce_d, _es: ce_d["part11_trail_reviews"][0].__setitem__("event_seq_from", True),
+            "alcoa_v35_forged_tr_boolseq.zip",
+        )
+    )
+    _assert_both_engines_reject(
+        _repack_ce(
+            lambda ce_d, _es: ce_d["eu_ai_act_annex_iv_crosswalk"].__setitem__("regulatory_certification", True),
+            "alcoa_v35_forged_nested_reg.zip",
+        )
+    )
+
+    # 阴性对照：空事件链项目禁止签署周期性留痕复核
+    empty_eid = "eng-v35-empty-chain"
+    fde_writer.create_engagement(
+        tmp_path,
+        tenant_id="tenant-v35",
+        engagement_id=empty_eid,
+        customer="空链检验",
+        title="无事件不得签认",
+        data_level="L2",
+    )
+    r_empty = client.post(
+        f"/api/fde/engagements/{empty_eid}/trail-reviews",
+        headers={"Authorization": f"Bearer {reviewer_jwt}"},
+        json={"signature_meaning": "review", "note": "空链应被拒"},
+    )
+    assert r_empty.status_code == 400
+    assert r_empty.json()["error"]["code"] == "invalid"
 
     # 阴性对照：磁盘篡改 events.jsonl 后尝试签署留痕复核 -> 必须 409 corrupt 硬阻断
     ev_path = fde_events.event_log_path(tmp_path, eid)

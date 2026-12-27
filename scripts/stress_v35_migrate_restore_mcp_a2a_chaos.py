@@ -181,12 +181,53 @@ def _seed_file_first_workspace(src_dir: Path, eid: str) -> dict[str, str]:
         ref="reports/v35-chaos-eval.json",
         sha256="c" * 64,
     )
+    fde_writer.upsert_packet(
+        src_dir,
+        eid,
+        evidence_ids=["ev-chaos-01"],
+        status="ready",
+    )
     portal_admin.set_evidence_visibility(
         src_dir,
         engagement_id=eid,
         evidence_id="ev-chaos-01",
         visibility="client",
         actor_email="fde.author@pharma.example",
+    )
+    # 补充上传元数据 + 本地上传字节 + 历史 MCP 调用流水，验证迁恢 100% 零丢失
+    up_meta_dir = src_dir / "fde" / "engagements" / eid / "portal" / "uploads"
+    up_meta_dir.mkdir(parents=True, exist_ok=True)
+    (up_meta_dir / "up_chaos_01.json").write_text(
+        json.dumps(
+            {
+                "upload_id": "up_chaos_01",
+                "engagement_id": eid,
+                "filename": "chaos-upload.txt",
+                "sha256": hashlib.sha256(b"pg16-chaos-blob-bytes").hexdigest(),
+                "bytes": len(b"pg16-chaos-blob-bytes"),
+                "scan_status": "clean",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    up_blob_dir = src_dir / "fde" / "portal" / "uploads"
+    up_blob_dir.mkdir(parents=True, exist_ok=True)
+    (up_blob_dir / "up_chaos_01.bin").write_bytes(b"pg16-chaos-blob-bytes")
+    (src_dir / "fde" / ".mcp-invocations.jsonl").write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-27T11:00:00+00:00",
+                "engagement_id": eid,
+                "tool_name": "bandi_engagement_health_summary",
+                "operator_id": "op-lead",
+                "status": "ok",
+                "duration_ms": 9,
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
     )
     snap = portal_snapshots.publish_release(src_dir, eid, published_by="fde.author@pharma.example")
     governance_tier.set_governance_tier(src_dir, eid, mode="enterprise_strict", updated_by="fde.author@pharma.example")
@@ -196,6 +237,13 @@ def _seed_file_first_workspace(src_dir: Path, eid: str) -> dict[str, str]:
         name="研发提案人",
         email="author@pharma.example",
         role="fde",
+    )
+    op_lead_author = team_auth.create_operator(
+        src_dir,
+        operator_id="op-lead-author",
+        name="自批测试负责人",
+        email="lead.author@pharma.example",
+        role="fde_lead",
     )
     op_lead = team_auth.create_operator(
         src_dir,
@@ -249,6 +297,7 @@ def _seed_file_first_workspace(src_dir: Path, eid: str) -> dict[str, str]:
     return {
         "snapshot_sha": snap.sha256,
         "author_token": op_author["token"],
+        "lead_author_token": op_lead_author["token"],
         "lead_token": op_lead["token"],
         "qa_token": op_qa["token"],
         "run_id": run_id,
@@ -359,6 +408,7 @@ def main() -> int:
         dry_doc = json.loads(cp_dry.stdout)
         assert dry_doc["dry_run"] is True and dry_doc["ok"] is True
 
+        mig_cold_dir = tmp_root / "migrated_cold"
         cp_mig = subprocess.run(
             [
                 sys.executable,
@@ -368,6 +418,8 @@ def main() -> int:
                 str(src_file_dir),
                 "--target-dsn-env",
                 "BANDI_CHAOS_PG_DSN",
+                "--target-data-dir",
+                str(mig_cold_dir),
                 "--json",
             ],
             capture_output=True,
@@ -378,11 +430,15 @@ def main() -> int:
         assert cp_mig.returncode == 0, cp_mig.stderr or cp_mig.stdout
         mig_doc = json.loads(cp_mig.stdout)
         assert mig_doc["ok"] is True and mig_doc["post_verify_passed"] is True, mig_doc
-        assert mig_doc["kv_rows"] >= 8 and mig_doc["events_migrated"] >= 2, mig_doc
+        assert mig_doc["kv_rows"] >= 10 and mig_doc["events_migrated"] >= 2, mig_doc
+        assert mig_doc["migrated_counts_by_namespace"]["packet"] == 1
+        assert (mig_cold_dir / "fde" / "blobs" / "portal_uploads" / "up_chaos_01.bin").read_bytes() == b"pg16-chaos-blob-bytes"
         results["s1_file_to_pg16_migrate"] = {
             "ok": True,
             "kv_rows": mig_doc["kv_rows"],
             "events": mig_doc["events_migrated"],
+            "packet_migrated": True,
+            "cold_files_copied": mig_doc["cold_files_copied"],
         }
 
         # Scenario 2: 非空 PG16 重复迁移硬锁（必须拒写）
@@ -407,11 +463,11 @@ def main() -> int:
         assert mig2_err["code"] == "target_not_empty", mig2_err
         results["s2_non_empty_migrate_lock"] = {"ok": True, "exit_code": cp_mig2.returncode, "code": mig2_err["code"]}
 
-        # Scenario 3: 启动双无共享盘 Pod A + Pod B + Portal-only Pod 直连 PG16
+        # Scenario 3: 启动双无共享盘 Pod A（挂迁移冷目录）+ Pod B + Portal-only Pod 直连 PG16
         port_a, port_b, port_portal = _free_port(), _free_port(), _free_port()
-        pod_a_dir, pod_b_dir, pod_p_dir = tmp_root / "pod_a", tmp_root / "pod_b", tmp_root / "pod_p"
+        pod_a_dir, pod_b_dir, pod_p_dir = mig_cold_dir, tmp_root / "pod_b", tmp_root / "pod_p"
         for d in (pod_a_dir, pod_b_dir, pod_p_dir):
-            d.mkdir(parents=True)
+            d.mkdir(parents=True, exist_ok=True)
 
         base_pod_env = {
             "BANDI_CONSOLE_TOKEN": console_token,
@@ -458,15 +514,16 @@ def main() -> int:
         st_b, det_b = _http_req("GET", f"{url_b}/api/fde/engagements/{eid}", headers={"X-Console-Token": seeded["lead_token"]})
         assert st_a == 200 and st_b == 200
         assert det_a["engagement"]["customer"] == "华瑞精准生物制药"
+        assert det_a["packet"] is not None and det_a["packet"]["evidence_ids"] == ["ev-chaos-01"]
         assert det_b["readiness"]["published"] is True
-        results["s3_dual_pod_migrated_pg16"] = {"ok": True, "published": True}
+        results["s3_dual_pod_migrated_pg16"] = {"ok": True, "published": True, "packet_preserved": True}
 
-        # Scenario 4: MCP 2026 四眼审批 + 并发 CAS 竞态
+        # Scenario 4: MCP 2026 四眼审批（由 fde_lead 发起以严格验证 409 sod_violation 而非 403 角色拒签）+ 并发 CAS 竞态
         st_prop, prop_body = _http_req(
             "POST",
             f"{url_a}/mcp",
             headers={
-                "X-Console-Token": seeded["author_token"],
+                "X-Console-Token": seeded["lead_author_token"],
                 "Mcp-Method": "tools/call",
                 "Mcp-Name": "bandi_propose_delivery_action",
             },
@@ -484,14 +541,23 @@ def main() -> int:
         prop_payload = json.loads(prop_body["result"]["content"][0]["text"])
         prop_id = prop_payload["proposal_id"]
 
-        # 自批/越权必须 403/409
-        st_self, _ = _http_req(
+        # 普通 fde 越权必须 403
+        st_role_forbid, _ = _http_req(
             "POST",
             f"{url_b}/api/fde/system/mcp-proposals/{prop_id}/decide",
             headers={"X-Console-Token": seeded["author_token"]},
+            payload={"decision": "approved", "note": "普通 fde 越权"},
+        )
+        assert st_role_forbid == 403
+
+        # 提案发起人（即使本身是 fde_lead）自批必须严格 409 + sod_violation
+        st_self, self_body = _http_req(
+            "POST",
+            f"{url_b}/api/fde/system/mcp-proposals/{prop_id}/decide",
+            headers={"X-Console-Token": seeded["lead_author_token"]},
             payload={"decision": "approved", "note": "试图自批"},
         )
-        assert st_self in (403, 409)
+        assert st_self == 409 and self_body["error"]["code"] == "sod_violation", (st_self, self_body)
 
         # 并发双 lead 批准（跨 Pod A 与 Pod B）：严格 1 次 200、1 次 409
         def _decide(base: str) -> int:
@@ -542,7 +608,7 @@ def main() -> int:
         ver_pack = edge_bridge.verify_bundle_fast(pack_zip)
         assert ver_pack["valid"] is True and ver_pack["ok"] is True
 
-        # Scenario 6: 伪造 part11_trail_reviews.event_id -> Rust 与 Python 双拦截
+        # Scenario 6: 保留合法 signoff.recorded event_id 但篡改 event_head_hash -> Rust 与 Python 双拦截
         forged_zip = tmp_root / "alcoa_forged.zip"
         with zipfile.ZipFile(pack_zip, "r") as zf:
             mems = {n: zf.read(n) for n in zf.namelist()}
@@ -550,7 +616,7 @@ def main() -> int:
         assert len(ce["part11_trail_reviews"]) >= 2
         assert ce["eu_ai_act_annex_iv_crosswalk"]["regulatory_certification"] is False
         assert "qa.reviewer@pharma.example" not in json.dumps(ce)
-        ce["part11_trail_reviews"][0]["event_id"] = "evt_forged_chaos"
+        ce["part11_trail_reviews"][0]["event_head_hash"] = "e" * 64
         ce_b = json.dumps(ce, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         mems["compliance-evidence.json"] = ce_b
         man = json.loads(mems[handover_bundle.MANIFEST_FILENAME].decode("utf-8"))
@@ -638,6 +704,7 @@ def main() -> int:
         _run_psql(f"DROP DATABASE {pg_db_primary} WITH (FORCE);")
 
         dr_env = _clean_env({"BANDI_DR_PG_DSN": _pg_dsn(pg_db_fresh)})
+        pod_c_dir = tmp_root / "pod_c"
         cp_restore = subprocess.run(
             [
                 sys.executable,
@@ -646,6 +713,8 @@ def main() -> int:
                 str(backup_path),
                 "--target-dsn-env",
                 "BANDI_DR_PG_DSN",
+                "--target-data-dir",
+                str(pod_c_dir),
                 "--json",
             ],
             capture_output=True,
@@ -656,11 +725,11 @@ def main() -> int:
         assert cp_restore.returncode == 0, cp_restore.stderr or cp_restore.stdout
         res_doc = json.loads(cp_restore.stdout)
         assert res_doc["ok"] is True and res_doc["post_verify_passed"] is True
+        assert (pod_c_dir / "fde" / "blobs" / "portal_uploads" / "up_chaos_01.bin").read_bytes() == b"pg16-chaos-blob-bytes"
 
-        # 启动全新无盘 Pod C 直连恢复后的 PG16 库
+        # 启动全新 Pod C 直连恢复后的 PG16 库与冷产物目录
         port_c = _free_port()
-        pod_c_dir = tmp_root / "pod_c"
-        pod_c_dir.mkdir(parents=True)
+        pod_c_dir.mkdir(parents=True, exist_ok=True)
         pod_c_env = dict(base_pod_env)
         pod_c_env["BANDI_POSTGRES_DSN"] = _pg_dsn(pg_db_fresh)
         proc_c = subprocess.Popen(
@@ -678,12 +747,16 @@ def main() -> int:
         st_c_tr, c_tr = _http_req("GET", f"{url_c}/api/fde/engagements/{eid}/trail-reviews", headers={"X-Console-Token": seeded["qa_token"]})
         st_c_mcp, c_mcp = _http_req("GET", f"{url_c}/api/fde/system/mcp-invocations?limit=20", headers={"X-Console-Token": seeded["lead_token"]})
         assert st_c_det == 200 and c_det["engagement"]["customer"] == "华瑞精准生物制药" and c_det["readiness"]["published"] is True
+        assert c_det["packet"] is not None and c_det["packet"]["evidence_ids"] == ["ev-chaos-01"]
         assert st_c_tr == 200 and c_tr["count"] >= 2
         assert st_c_mcp == 200 and any(p["proposal_id"] == prop_id and p["status"] == "approved" for p in (c_mcp.get("proposals") or []))
         results["s10_destroy_and_triple_locked_restore"] = {
             "ok": True,
             "restored_kv": (res_doc.get("table_counts") or {}).get("bandi_kv_documents"),
             "restored_events": (res_doc.get("table_counts") or {}).get("bandi_event_chain"),
+            "cold_files_restored": res_doc.get("cold_files_restored"),
+            "packet_restored": True,
+            "upload_blob_restored": True,
             "trail_reviews_after_restore": c_tr["count"],
         }
 

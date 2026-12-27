@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type React from 'react'
 import {
   createSystemSupportBundle,
@@ -92,6 +92,8 @@ export function OpsObservabilityPanel({
 
   // 3) Part 11 Periodic Trail Review & A2A Read-only Card
   const [trailEngId, setTrailEngId] = useState(() => engagements[0]?.engagement_id || '')
+  const trailEngIdRef = useRef(trailEngId)
+  const trailReqSeqRef = useRef(0)
   const [trailRows, setTrailRows] = useState<TrailReviewRecord[]>([])
   const [trailBusy, setTrailBusy] = useState(false)
   const [trailErr, setTrailErr] = useState('')
@@ -116,6 +118,10 @@ export function OpsObservabilityPanel({
   const [idxData, setIdxData] = useState<SystemIndexStatusResponse | null>(null)
   const [idxBusy, setIdxBusy] = useState(false)
   const [idxErr, setIdxErr] = useState('')
+
+  useEffect(() => {
+    trailEngIdRef.current = trailEngId
+  }, [trailEngId])
 
   useEffect(() => {
     if (!trailEngId && engagements.length > 0) {
@@ -177,23 +183,39 @@ export function OpsObservabilityPanel({
   }
 
   const loadTrail = (targetEid?: string) => {
-    const eid = (targetEid ?? trailEngId).trim()
-    if (!eid || trailBusy) return
+    const eid = (targetEid ?? trailEngIdRef.current).trim()
+    const seq = ++trailReqSeqRef.current
+    if (!eid) {
+      setTrailRows([])
+      setTrailErr('')
+      setTrailBusy(false)
+      return
+    }
     setTrailBusy(true)
     setTrailErr('')
     listTrailReviews(eid, 30)
-      .then((res) => setTrailRows(res.reviews ?? []))
-      .catch((cause: unknown) => setTrailErr(errorText(cause)))
-      .finally(() => setTrailBusy(false))
+      .then((res) => {
+        if (trailReqSeqRef.current !== seq) return
+        setTrailRows(res.reviews ?? [])
+      })
+      .catch((cause: unknown) => {
+        if (trailReqSeqRef.current !== seq) return
+        setTrailRows([])
+        setTrailErr(errorText(cause))
+      })
+      .finally(() => {
+        if (trailReqSeqRef.current === seq) setTrailBusy(false)
+      })
   }
 
   const handleSubmitTrailReview = (ev: React.FormEvent) => {
     ev.preventDefault()
-    if (!trailEngId || trailSubmitBusy) return
+    const submitEid = trailEngIdRef.current.trim()
+    if (!submitEid || trailSubmitBusy) return
     setTrailSubmitBusy(true)
     setTrailErr('')
     setTrailMsg('')
-    recordTrailReview(trailEngId, {
+    recordTrailReview(submitEid, {
       signature_meaning: trailMeaning,
       reviewer_display_name: trailDisplayName.trim() || undefined,
       note: trailNote.trim() || '周期性核对事件哈希链与留痕无篡改',
@@ -203,7 +225,9 @@ export function OpsObservabilityPanel({
           `✓ 已签认留痕复核 ${res.review.review_id}（范围 #${res.review.event_seq_from}..#${res.review.event_seq_to}，链头 ${res.review.event_head_hash.slice(0, 12)}…，regulatory_certification=false）`,
         )
         setTrailNote('')
-        loadTrail(trailEngId)
+        if (trailEngIdRef.current.trim() === submitEid) {
+          loadTrail(submitEid)
+        }
       })
       .catch((cause: unknown) => setTrailErr(errorText(cause)))
       .finally(() => setTrailSubmitBusy(false))
@@ -565,8 +589,12 @@ export function OpsObservabilityPanel({
                 <select
                   value={trailEngId}
                   onChange={(e) => {
-                    setTrailEngId(e.target.value)
-                    loadTrail(e.target.value)
+                    const nextEid = e.target.value
+                    trailEngIdRef.current = nextEid
+                    setTrailEngId(nextEid)
+                    setTrailRows([])
+                    setTrailMsg('')
+                    loadTrail(nextEid)
                   }}
                   data-testid="ops-trail-eng-select"
                 >

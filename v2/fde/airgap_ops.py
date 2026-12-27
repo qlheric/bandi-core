@@ -358,7 +358,9 @@ def _create_ha_logical_backup(root: Path, out_zip: Path, ha_repo: Any) -> dict[s
                     if not file_path.is_file():
                         continue
                     rel_posix = file_path.relative_to(root).as_posix()
-                    if rel_posix.startswith(("fde/backups/", "fde/.index/", "fde/.sessions/", "fde/blobs/")):
+                    if rel_posix.startswith(("fde/backups/", "fde/.index/", "fde/.sessions/")):
+                        continue
+                    if rel_posix.startswith("fde/blobs/") and not rel_posix.startswith("fde/blobs/portal_uploads/"):
                         continue
                     name = file_path.name.lower()
                     if (
@@ -774,7 +776,34 @@ def verify_and_restore_drill(backup_zip: Path, sandbox_dir: Path) -> dict[str, A
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(raw)
 
-    # 逐项校验恢复后的 Engagement 数据完整性
+    # 逐项校验恢复后的 Engagement 数据完整性（强制隔离为 File-First 读取，避免 HA 宿主环境变量串读生产库）
+    from . import pg_repository as _pg_repo_mod
+    from . import repository as _fde_repo_mod
+
+    prev_backend_env = os.environ.get(_pg_repo_mod.STORAGE_BACKEND_ENV)
+    os.environ[_pg_repo_mod.STORAGE_BACKEND_ENV] = "file"
+    _fde_repo_mod.reset_active_repository_cache()
+    try:
+        restored_engagements, corrupt_items = _verify_v1_sandbox_engagements(sandbox)
+    finally:
+        if prev_backend_env is None:
+            os.environ.pop(_pg_repo_mod.STORAGE_BACKEND_ENV, None)
+        else:
+            os.environ[_pg_repo_mod.STORAGE_BACKEND_ENV] = prev_backend_env
+        _fde_repo_mod.reset_active_repository_cache()
+
+    return {
+        "drill_passed": len(corrupt_items) == 0,
+        "sandbox_dir": str(sandbox),
+        "file_count": len(members),
+        "bundle_sha256": str(manifest.get("bundle_sha256") or ""),
+        "restored_engagements": restored_engagements,
+        "corrupt_items": corrupt_items,
+    }
+
+
+def _verify_v1_sandbox_engagements(sandbox: Path) -> tuple[list[str], list[dict[str, str]]]:
+    """在 File-First 隔离模式下逐项校验 v1 沙箱中的 Engagement 数据完整性。"""
     restored_engagements: list[str] = []
     corrupt_items: list[dict[str, str]] = []
     eng_root = sandbox / "fde" / "engagements"
@@ -980,14 +1009,7 @@ def verify_and_restore_drill(backup_zip: Path, sandbox_dir: Path) -> dict[str, A
 
             restored_engagements.append(eid)
 
-    return {
-        "drill_passed": len(corrupt_items) == 0,
-        "sandbox_dir": str(sandbox),
-        "file_count": len(members),
-        "bundle_sha256": str(manifest.get("bundle_sha256") or ""),
-        "restored_engagements": restored_engagements,
-        "corrupt_items": corrupt_items,
-    }
+    return restored_engagements, corrupt_items
 
 
 __all__ = [

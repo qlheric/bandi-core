@@ -1264,6 +1264,173 @@ class PostgresStateRepository:
             otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="append_event", status="error")
             raise
 
+    def append_validated_event_with_document(
+        self,
+        engagement_id: str,
+        namespace: str,
+        doc_key: str,
+        builder_fn: Callable[
+            [list[dict[str, Any]], dict[str, Any] | None, int, list[dict[str, Any]]],
+            tuple[dict[str, Any], dict[str, Any]],
+        ],
+        *,
+        load_namespace_docs: bool = False,
+        expected_version: int | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """在单一 ACID 事务内原子校验事件链 + 追加事件 + 写入/CAS 更新 KV 文档（杜绝孤儿事件与部分提交）。"""
+        eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        ns, key = str(namespace), str(doc_key)
+        now = _now_iso()
+        conn = self._open_tx()
+        try:
+            cur = conn.cursor()
+            # 固定全局锁序防死锁：evt_chain → kv_ns → kv
+            self._pg_xact_lock(cur, f"evt_chain:{eid}")
+            if load_namespace_docs:
+                self._pg_xact_lock(cur, f"kv_ns:{ns}:{eid}")
+            self._pg_xact_lock(cur, f"kv:{ns}:{key}")
+
+            cur.execute(
+                self._sql(
+                    "SELECT last_sequence, last_hash FROM bandi_event_heads "
+                    "WHERE engagement_id = ? FOR UPDATE"
+                ),
+                (eid,),
+            )
+            head = cur.fetchone()
+            cur.execute(
+                self._sql(
+                    "SELECT sequence, event_id, engagement_id, event_type, actor, occurred_at, "
+                    "payload_json, prev_hash, hash "
+                    "FROM bandi_event_chain WHERE engagement_id = ? ORDER BY sequence ASC"
+                ),
+                (eid,),
+            )
+            existing_events: list[dict[str, Any]] = [
+                {
+                    "sequence": int(r[0]),
+                    "event_id": str(r[1]),
+                    "engagement_id": str(r[2]),
+                    "event_type": str(r[3]),
+                    "actor": str(r[4]),
+                    "occurred_at": str(r[5]),
+                    "payload": json.loads(str(r[6])),
+                    "prev_hash": str(r[7]),
+                    "hash": str(r[8]),
+                }
+                for r in cur.fetchall()
+            ]
+
+            cur.execute(
+                self._sql(
+                    "SELECT payload_json, sha256, version FROM bandi_kv_documents "
+                    "WHERE namespace = ? AND doc_key = ? FOR UPDATE"
+                ),
+                (ns, key),
+            )
+            doc_row = cur.fetchone()
+            existing_doc: dict[str, Any] | None = None
+            existing_ver = 0
+            if doc_row is not None:
+                raw_txt, stored_sha, ver_val = str(doc_row[0]), str(doc_row[1]), int(doc_row[2])
+                if _sha256_text(raw_txt) != stored_sha:
+                    raise HaStorageError("corrupt", f"{ns}/{key} 存储校验和被篡改")
+                parsed_doc = json.loads(raw_txt)
+                if not isinstance(parsed_doc, dict):
+                    raise HaStorageError("corrupt", f"{ns}/{key} JSON 非对象")
+                existing_doc = parsed_doc
+                existing_ver = ver_val
+
+            ns_docs: list[dict[str, Any]] = []
+            if load_namespace_docs:
+                cur.execute(
+                    self._sql(
+                        "SELECT doc_key, payload_json, sha256 FROM bandi_kv_documents "
+                        "WHERE namespace = ? AND engagement_id = ? ORDER BY doc_key ASC"
+                    ),
+                    (ns, eid),
+                )
+                for dk_i, raw_i, sha_i in cur.fetchall():
+                    raw_s = str(raw_i)
+                    if _sha256_text(raw_s) != str(sha_i):
+                        raise HaStorageError("corrupt", f"{ns}/{dk_i} 存储校验和被篡改")
+                    p_i = json.loads(raw_s)
+                    if isinstance(p_i, dict):
+                        ns_docs.append(p_i)
+
+            if expected_version is not None and existing_ver != int(expected_version):
+                raise HaStorageError("version_conflict", f"{ns}/{key} 并发写入版本冲突")
+
+            record, updated_doc = builder_fn(existing_events, existing_doc, existing_ver, ns_docs)
+
+            next_seq = int(record["sequence"])
+            rec_hash = str(record["hash"])
+            cur.execute(
+                self._sql(
+                    "INSERT INTO bandi_event_chain "
+                    "(engagement_id, sequence, event_id, event_type, actor, occurred_at, payload_json, prev_hash, hash) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                (
+                    eid,
+                    next_seq,
+                    str(record["event_id"]),
+                    str(record["event_type"]),
+                    str(record["actor"]),
+                    str(record["occurred_at"]),
+                    _canonical_json(record["payload"]),
+                    str(record["prev_hash"]),
+                    rec_hash,
+                ),
+            )
+            if head is None:
+                cur.execute(
+                    self._sql(
+                        "INSERT INTO bandi_event_heads (engagement_id, last_sequence, last_hash) "
+                        "VALUES (?, ?, ?)"
+                    ),
+                    (eid, next_seq, rec_hash),
+                )
+            else:
+                cur.execute(
+                    self._sql(
+                        "UPDATE bandi_event_heads SET last_sequence = ?, last_hash = ? "
+                        "WHERE engagement_id = ?"
+                    ),
+                    (next_seq, rec_hash, eid),
+                )
+
+            payload_text = _canonical_json(updated_doc)
+            payload_sha = _sha256_text(payload_text)
+            if doc_row is None:
+                cur.execute(
+                    self._sql(
+                        "INSERT INTO bandi_kv_documents "
+                        "(namespace, doc_key, engagement_id, lookup_hash, payload_json, sha256, version, updated_at, expires_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 1, ?, '')"
+                    ),
+                    (ns, key, eid, "", payload_text, payload_sha, now),
+                )
+            else:
+                cur.execute(
+                    self._sql(
+                        "UPDATE bandi_kv_documents "
+                        "SET engagement_id = ?, payload_json = ?, sha256 = ?, version = version + 1, updated_at = ? "
+                        "WHERE namespace = ? AND doc_key = ? AND version = ?"
+                    ),
+                    (eid, payload_text, payload_sha, now, ns, key, existing_ver),
+                )
+                if int(getattr(cur, "rowcount", 0) or 0) != 1:
+                    raise HaStorageError("version_conflict", f"{ns}/{key} 并发写入版本冲突")
+
+            self._close_tx(conn, commit=True)
+            otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="append_event_with_doc", status="ok")
+            return record, dict(updated_doc)
+        except Exception:
+            self._close_tx(conn, commit=False)
+            otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="append_event_with_doc", status="error")
+            raise
+
     # ------------------------------------------------------------------
     # Active-Active 跨 Pod 实时事件流（bandi_run_events：Pod A 写，Pod B SSE 追流）
     # ------------------------------------------------------------------

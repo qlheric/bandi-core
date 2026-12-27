@@ -178,18 +178,21 @@ export function AttentionInboxView({
 }) {
   const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null)
   const [pendingProposals, setPendingProposals] = useState<McpProposalRecord[]>([])
+  const [mcpLoadErr, setMcpLoadErr] = useState('')
   const [mcpBusyId, setMcpBusyId] = useState('')
   const [mcpFeedback, setMcpFeedback] = useState('')
   const [mcpErr, setMcpErr] = useState('')
 
   const refreshPendingProposals = () => {
-    getMcpInvocations({ limit: 20 })
+    setMcpLoadErr('')
+    getMcpInvocations({ limit: 50 })
       .then((res) => {
         const pending = (res.proposals ?? []).filter((p) => p.status === 'pending_human_approval')
         setPendingProposals(pending)
       })
-      .catch(() => {
-        /* 提案队列读取失败不阻塞主收件箱 */
+      .catch((cause: unknown) => {
+        setPendingProposals([])
+        setMcpLoadErr(`MCP 待审提案读取失败（请勿当作 0 项）：${errorText(cause)}`)
       })
   }
 
@@ -268,6 +271,7 @@ export function AttentionInboxView({
             : '当前没有需要紧急拍板的事项'
         }
       >
+        {mcpLoadErr && <p className="inline-err" role="alert" data-testid="inbox-mcp-load-err">{mcpLoadErr}</p>}
         {mcpErr && <p className="inline-err" role="alert">{mcpErr}</p>}
         {mcpFeedback && <p className="admin-ok">{mcpFeedback}</p>}
         {totalNeedsYou > 0 ? (

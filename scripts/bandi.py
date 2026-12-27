@@ -215,21 +215,23 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0 if out.get("ok") else 2
 
 
-def _open_target_ha_repo(dsn_env: str, sqlite_path: str) -> Any:
+def _open_target_ha_repo(dsn_env: str, sqlite_path: str, *, ensure_schema: bool = True) -> Any:
     """按环境变量名或 SQLite-HA 路径打开目标仓储（绝不接受命令行明文 DSN 防 ps 泄露）。"""
     from v2.fde import pg_repository as pg_repo_mod
 
     clean_sqlite = str(sqlite_path or "").strip()
     if clean_sqlite:
         repo = pg_repo_mod.PostgresStateRepository(dialect="sqlite", sqlite_path=Path(clean_sqlite).resolve())
-        repo.ensure_schema()
+        if ensure_schema:
+            repo.ensure_schema()
         return repo
     env_name = str(dsn_env or pg_repo_mod.POSTGRES_DSN_ENV).strip() or pg_repo_mod.POSTGRES_DSN_ENV
     dsn = str(os.environ.get(env_name) or "").strip()
     if not dsn:
         raise ValueError(f"目标 PostgreSQL DSN 环境变量 {env_name} 未设置")
     repo = pg_repo_mod.PostgresStateRepository(dialect="postgres", dsn=dsn)
-    repo.ensure_schema()
+    if ensure_schema:
+        repo.ensure_schema()
     return repo
 
 
@@ -237,12 +239,18 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
     from v2.fde import pg_repository as pg_repo_mod, pg_snapshot
 
     src_dir = Path(args.source_data_dir).resolve()
+    target_dir = Path(args.target_data_dir).resolve() if str(getattr(args, "target_data_dir", "") or "").strip() else None
     target_repo = None
     try:
-        target_repo = _open_target_ha_repo(args.target_dsn_env, args.target_sqlite)
+        target_repo = _open_target_ha_repo(
+            args.target_dsn_env,
+            args.target_sqlite,
+            ensure_schema=not bool(args.dry_run),
+        )
         res = pg_snapshot.migrate_file_to_ha_repository(
             src_dir,
             target_repo,
+            target_data_dir=target_dir,
             dry_run=bool(args.dry_run),
             verify=True,
         )
@@ -259,7 +267,8 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
         print(
             f"[bandi migrate] dry_run={res['dry_run']} dialect={res['target_dialect']} "
             f"engagements={len(res['migrated_engagements'])} kv={res['kv_rows']} "
-            f"events={res['events_migrated']} post_verify={res['post_verify_passed']}"
+            f"events={res['events_migrated']} cold_copied={res.get('cold_files_copied', 0)} "
+            f"post_verify={res['post_verify_passed']}"
         )
     return 0
 
@@ -273,7 +282,11 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     try:
         use_ha = bool(str(args.target_sqlite or "").strip() or str(args.target_dsn_env or "").strip())
         if use_ha:
-            target_repo = _open_target_ha_repo(args.target_dsn_env, args.target_sqlite)
+            target_repo = _open_target_ha_repo(
+                args.target_dsn_env,
+                args.target_sqlite,
+                ensure_schema=not bool(args.dry_run),
+            )
         res = pg_snapshot.restore_backup_to_target(
             archive,
             target_repo=target_repo,
@@ -332,6 +345,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_mig.add_argument("--source-data-dir", required=True, help="源 File-First 数据目录")
     p_mig.add_argument("--target-dsn-env", default="BANDI_POSTGRES_DSN", help="目标 PG DSN 环境变量名（不接明文）")
     p_mig.add_argument("--target-sqlite", default="", help="可选目标 SQLite-HA 文件路径（本地离线验证）")
+    p_mig.add_argument("--target-data-dir", default="", help="可选目标空冷目录（同步上传字节、冷产物与模板资产）")
     p_mig.add_argument("--dry-run", action="store_true", default=False)
     p_mig.add_argument("--json", action="store_true", default=False)
 

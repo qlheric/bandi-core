@@ -46,7 +46,7 @@ from .team_auth import ActorContext
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-03-26", "2026-07-28")
 MCP_SERVER_NAME = "bandi-fde-core"
-MCP_SERVER_VERSION = "3.4.0"
+MCP_SERVER_VERSION = "3.5.0"
 MCP_SESSION_HEADER = "Mcp-Session-Id"
 MCP_METHOD_HEADER = "Mcp-Method"
 MCP_NAME_HEADER = "Mcp-Name"
@@ -571,104 +571,140 @@ def decide_mcp_proposal(
     decided_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     if repo is not None:
-        doc, ver = repo.get_document_with_version("mcp_proposal", clean_pid)
-        if not isinstance(doc, dict):
-            raise fde_mcp_host.McpReadonlyError("not_found", f"MCP 提案不存在：{clean_pid}")
-        eid = str(doc.get("engagement_id") or "")
-        if engagement_id and eid != engagement_id:
-            raise fde_mcp_host.McpReadonlyError("not_found", f"项目 {engagement_id} 下不存在提案 {clean_pid}")
-        if actor.engagement_scopes and not actor.allows_engagement(eid):
-            raise fde_mcp_host.McpReadonlyError("engagement_scope_forbidden", "无权审批该项目的 MCP 提案")
-        if str(doc.get("status") or "") != "pending_human_approval":
-            raise fde_mcp_host.McpReadonlyError("already_decided", f"提案 {clean_pid} 已裁决，禁止重复审批")
-        if fde_sec.same_actor_identity(str(doc.get("requested_by") or ""), actor_email):
-            raise fde_mcp_host.McpReadonlyError("sod_violation", "四眼原则：提案发起人不得审批自己提交的 MCP 提案")
-
-        updated = {
-            **doc,
-            "status": clean_dec,
-            "decided_by": actor_email,
-            "decided_role": str(actor.role or ""),
-            "decision_note": clean_note,
-            "decided_at": decided_at,
-            "mutated_delivery_state": False,
-        }
         try:
-            repo.put_document("mcp_proposal", clean_pid, eid, updated, expected_version=ver)
+            doc, ver = repo.get_document_with_version("mcp_proposal", clean_pid)
+            if not isinstance(doc, dict):
+                raise fde_mcp_host.McpReadonlyError("not_found", f"MCP 提案不存在：{clean_pid}")
+            eid = str(doc.get("engagement_id") or "")
+            if engagement_id and eid != engagement_id:
+                raise fde_mcp_host.McpReadonlyError("not_found", f"项目 {engagement_id} 下不存在提案 {clean_pid}")
+            if actor.engagement_scopes and not actor.allows_engagement(eid):
+                raise fde_mcp_host.McpReadonlyError("engagement_scope_forbidden", "无权审批该项目的 MCP 提案")
+
+            def _build_atomic(
+                existing_events: list[dict[str, Any]],
+                existing_doc: dict[str, Any] | None,
+                _existing_ver: int,
+                _ns_docs: list[dict[str, Any]],
+            ) -> tuple[dict[str, Any], dict[str, Any]]:
+                if not isinstance(existing_doc, dict):
+                    raise fde_mcp_host.McpReadonlyError("not_found", f"MCP 提案不存在：{clean_pid}")
+                if str(existing_doc.get("status") or "") != "pending_human_approval":
+                    raise fde_mcp_host.McpReadonlyError("already_decided", f"提案 {clean_pid} 已裁决，禁止重复审批")
+                req_by = str(existing_doc.get("requested_by") or "")
+                req_op = str(existing_doc.get("operator_id") or "")
+                if fde_sec.same_actor_identity(req_by, actor_email) or (
+                    req_op and actor.operator_id and fde_sec.same_actor_identity(req_op, actor.operator_id)
+                ):
+                    raise fde_mcp_host.McpReadonlyError("sod_violation", "四眼原则：提案发起人不得审批自己提交的 MCP 提案")
+                ev = fde_events.build_validated_event_record(
+                    existing_events,
+                    eid,
+                    "signoff.recorded",
+                    {
+                        "scope": "deliverable",
+                        "target": f"mcp-proposal:{clean_pid}",
+                        "decision": clean_dec,
+                        "actor_email": actor_email,
+                        "signature_meaning": "approval" if clean_dec == "approved" else "rejection",
+                        "comment": f"[{existing_doc.get('action_type', '')}] {clean_note}"[:480],
+                    },
+                    actor=actor_email,
+                )
+                next_doc = {
+                    **existing_doc,
+                    "status": clean_dec,
+                    "decided_by": actor_email,
+                    "decided_operator_id": str(actor.operator_id or ""),
+                    "decided_role": str(actor.role or ""),
+                    "decision_note": clean_note,
+                    "decided_at": decided_at,
+                    "decision_event_id": str(ev.get("event_id") or ""),
+                    "mutated_delivery_state": False,
+                }
+                return ev, next_doc
+
+            _ev, updated = repo.append_validated_event_with_document(
+                eid,
+                "mcp_proposal",
+                clean_pid,
+                _build_atomic,
+                expected_version=ver,
+            )
+        except fde_mcp_host.McpReadonlyError:
+            raise
         except fde_pg_repo.HaStorageError as exc:
             if exc.code == "version_conflict":
                 raise fde_mcp_host.McpReadonlyError("already_decided", "并发审批冲突：提案已被其他审批人处理") from None
-            raise
-        ev = fde_events.append_event(
-            root,
-            eid,
-            "signoff.recorded",
-            {
-                "scope": "deliverable",
-                "target": f"mcp-proposal:{clean_pid}",
-                "decision": clean_dec,
-                "signature_meaning": "approval" if clean_dec == "approved" else "rejection",
-                "comment": f"[{doc.get('action_type', '')}] {clean_note}"[:480],
-            },
-            actor=actor_email,
-        )
-        updated["decision_event_id"] = str(ev.get("event_id") or "")
-        repo.put_document("mcp_proposal", clean_pid, eid, updated)
+            raise fde_mcp_host.McpReadonlyError("corrupt", f"提案原子落库失败：{exc}") from exc
+        except (fde_events.EventError, fde_events.EventLogError, ValueError) as exc:
+            raise fde_mcp_host.McpReadonlyError("corrupt", f"签认事件校验或写入失败：{exc}") from exc
     else:
         lock_path = root / "fde" / ".fde.lock"
         with process_file_lock(lock_path):
-            target_file: Path | None = None
-            if engagement_id:
-                cand_eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
-                cand = _mcp_proposals_dir(root, cand_eid) / f"{clean_pid}.json"
-                if cand.is_file():
-                    target_file = cand
-            else:
-                eng_root = root / "fde" / "engagements"
-                if eng_root.is_dir():
-                    for cand in sorted(eng_root.glob(f"*/mcp-proposals/{clean_pid}.json")):
-                        if cand.is_file():
-                            target_file = cand
-                            break
-            if target_file is None:
-                raise fde_mcp_host.McpReadonlyError("not_found", f"MCP 提案不存在：{clean_pid}")
             try:
-                doc = json.loads(target_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise fde_mcp_host.McpReadonlyError("corrupt", f"提案文件损坏：{clean_pid}") from exc
-            if not isinstance(doc, dict):
-                raise fde_mcp_host.McpReadonlyError("corrupt", f"提案格式非法：{clean_pid}")
-            eid = str(doc.get("engagement_id") or "")
-            if actor.engagement_scopes and not actor.allows_engagement(eid):
-                raise fde_mcp_host.McpReadonlyError("engagement_scope_forbidden", "无权审批该项目的 MCP 提案")
-            if str(doc.get("status") or "") != "pending_human_approval":
-                raise fde_mcp_host.McpReadonlyError("already_decided", f"提案 {clean_pid} 已裁决，禁止重复审批")
-            if fde_sec.same_actor_identity(str(doc.get("requested_by") or ""), actor_email):
-                raise fde_mcp_host.McpReadonlyError("sod_violation", "四眼原则：提案发起人不得审批自己提交的 MCP 提案")
-            ev = fde_events.append_event(
-                root,
-                eid,
-                "signoff.recorded",
-                {
-                    "scope": "deliverable",
-                    "target": f"mcp-proposal:{clean_pid}",
-                    "decision": clean_dec,
-                    "signature_meaning": "approval" if clean_dec == "approved" else "rejection",
-                    "comment": f"[{doc.get('action_type', '')}] {clean_note}"[:480],
-                },
-                actor=actor_email,
-            )
-            updated = {
-                **doc,
-                "status": clean_dec,
-                "decided_by": actor_email,
-                "decided_role": str(actor.role or ""),
-                "decision_note": clean_note,
-                "decided_at": decided_at,
-                "decision_event_id": str(ev.get("event_id") or ""),
-                "mutated_delivery_state": False,
-            }
-            atomic_write_json(target_file, updated, ensure_ascii=False, indent=2)
+                target_file: Path | None = None
+                if engagement_id:
+                    cand_eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+                    cand = _mcp_proposals_dir(root, cand_eid) / f"{clean_pid}.json"
+                    if cand.is_file():
+                        target_file = cand
+                else:
+                    eng_root = root / "fde" / "engagements"
+                    if eng_root.is_dir():
+                        for cand in sorted(eng_root.glob(f"*/mcp-proposals/{clean_pid}.json")):
+                            if cand.is_file():
+                                target_file = cand
+                                break
+                if target_file is None:
+                    raise fde_mcp_host.McpReadonlyError("not_found", f"MCP 提案不存在：{clean_pid}")
+                try:
+                    doc = json.loads(target_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise fde_mcp_host.McpReadonlyError("corrupt", f"提案文件损坏：{clean_pid}") from exc
+                if not isinstance(doc, dict):
+                    raise fde_mcp_host.McpReadonlyError("corrupt", f"提案格式非法：{clean_pid}")
+                eid = str(doc.get("engagement_id") or "")
+                if actor.engagement_scopes and not actor.allows_engagement(eid):
+                    raise fde_mcp_host.McpReadonlyError("engagement_scope_forbidden", "无权审批该项目的 MCP 提案")
+                if str(doc.get("status") or "") != "pending_human_approval":
+                    raise fde_mcp_host.McpReadonlyError("already_decided", f"提案 {clean_pid} 已裁决，禁止重复审批")
+                req_by = str(doc.get("requested_by") or "")
+                req_op = str(doc.get("operator_id") or "")
+                if fde_sec.same_actor_identity(req_by, actor_email) or (
+                    req_op and actor.operator_id and fde_sec.same_actor_identity(req_op, actor.operator_id)
+                ):
+                    raise fde_mcp_host.McpReadonlyError("sod_violation", "四眼原则：提案发起人不得审批自己提交的 MCP 提案")
+                ev = fde_events.append_event(
+                    root,
+                    eid,
+                    "signoff.recorded",
+                    {
+                        "scope": "deliverable",
+                        "target": f"mcp-proposal:{clean_pid}",
+                        "decision": clean_dec,
+                        "actor_email": actor_email,
+                        "signature_meaning": "approval" if clean_dec == "approved" else "rejection",
+                        "comment": f"[{doc.get('action_type', '')}] {clean_note}"[:480],
+                    },
+                    actor=actor_email,
+                )
+                updated = {
+                    **doc,
+                    "status": clean_dec,
+                    "decided_by": actor_email,
+                    "decided_operator_id": str(actor.operator_id or ""),
+                    "decided_role": str(actor.role or ""),
+                    "decision_note": clean_note,
+                    "decided_at": decided_at,
+                    "decision_event_id": str(ev.get("event_id") or ""),
+                    "mutated_delivery_state": False,
+                }
+                atomic_write_json(target_file, updated, ensure_ascii=False, indent=2)
+            except fde_mcp_host.McpReadonlyError:
+                raise
+            except (fde_events.EventError, fde_events.EventLogError, ValueError, OSError) as exc:
+                raise fde_mcp_host.McpReadonlyError("corrupt", f"提案审批落盘失败：{exc}") from exc
 
     try:
         fde_siem.emit_siem_event(

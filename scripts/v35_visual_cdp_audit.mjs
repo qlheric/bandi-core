@@ -485,6 +485,9 @@ async function main() {
       `({
         version: document.querySelector('.brand__ver')?.textContent?.trim() || '',
         overflowPx: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+        staticExternalLinks: Array.from(document.querySelectorAll('a[href],link[href],script[src],img[src]'))
+          .map((el) => el.getAttribute('href') || el.getAttribute('src') || '')
+          .filter((u) => /^https?:\\/\\//i.test(u)),
       })`
     );
 
@@ -497,6 +500,9 @@ async function main() {
       `({
         title: document.querySelector('.title-tag')?.textContent?.trim() || '',
         overflowPx: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+        staticExternalLinks: Array.from(document.querySelectorAll('a[href],link[href],script[src],img[src]'))
+          .map((el) => el.getAttribute('href') || el.getAttribute('src') || '')
+          .filter((u) => /^https?:\\/\\//i.test(u)),
       })`
     );
 
@@ -522,8 +528,10 @@ async function main() {
         portalMobileOverflow === 0 &&
         showcaseIndex.version === "v3.5.0" &&
         showcaseIndex.overflowPx === 0 &&
+        showcaseIndex.staticExternalLinks.length === 0 &&
         showcaseArch.title.includes("v3.5.0") &&
         showcaseArch.overflowPx === 0 &&
+        showcaseArch.staticExternalLinks.length === 0 &&
         conn.jsErrors.length === 0 &&
         conn.consoleErrors.length === 0 &&
         conn.externalUrls.length === 0,

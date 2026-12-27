@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import secrets
@@ -56,9 +57,10 @@ def list_trail_reviews(
     engagement_id: str = "",
     allowed_engagements: set[str] | None = None,
     limit: int = 50,
+    strict: bool = False,
 ) -> list[dict[str, Any]]:
-    """只读查询周期性留痕复核签认列表（最新在前，兼容 File-First 与 PG/SQLite-HA）。"""
-    cap = max(1, min(200, int(limit)))
+    """只读查询周期性留痕复核签认列表（最新在前，兼容 File-First 与 PG/SQLite-HA；strict=True 时遇损坏立即报错）。"""
+    cap = max(1, min(2000, int(limit)))
     clean_eid = str(engagement_id or "").strip()
     if clean_eid:
         try:
@@ -66,33 +68,38 @@ def list_trail_reviews(
         except ValueError as exc:
             raise LedgerReviewError("invalid", str(exc)) from exc
 
+    from . import pg_repository as fde_pg_repo
     from . import repository as fde_repo
 
     rows: list[dict[str, Any]] = []
     repo = fde_repo.active_ha_repository(Path(data_dir))
     if repo is not None:
-        docs = repo.list_documents("trail_review", engagement_id=clean_eid, skip_corrupt=True)
+        try:
+            docs = repo.list_documents("trail_review", engagement_id=clean_eid, skip_corrupt=not strict)
+        except fde_pg_repo.HaStorageError as exc:
+            raise LedgerReviewError("corrupt", f"周期性留痕复核仓储校验失败：{exc}") from exc
         rows = [dict(doc) for _dk, doc in docs if isinstance(doc, dict)]
     else:
         eng_root = Path(data_dir) / "fde" / "engagements"
+        target_files: list[Path] = []
         if clean_eid:
             rdir = _reviews_dir(Path(data_dir), clean_eid)
             if rdir.is_dir():
-                for rf in sorted(rdir.glob("rev_*.json")):
-                    try:
-                        parsed = json.loads(rf.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        continue
-                    if isinstance(parsed, dict):
-                        rows.append(parsed)
+                target_files = sorted(rdir.glob("rev_*.json"))
         elif eng_root.is_dir():
-            for rf in eng_root.glob("*/trail-reviews/rev_*.json"):
-                try:
-                    parsed = json.loads(rf.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                if isinstance(parsed, dict):
-                    rows.append(parsed)
+            target_files = sorted(eng_root.glob("*/trail-reviews/rev_*.json"))
+        for rf in target_files:
+            try:
+                parsed = json.loads(rf.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                if strict:
+                    raise LedgerReviewError("corrupt", f"留痕复核文件损坏：{rf.name}") from exc
+                continue
+            if not isinstance(parsed, dict):
+                if strict:
+                    raise LedgerReviewError("corrupt", f"留痕复核格式非法：{rf.name}")
+                continue
+            rows.append(parsed)
 
     rows.sort(key=lambda r: (str(r.get("reviewed_at") or ""), str(r.get("review_id") or "")), reverse=True)
     out: list[dict[str, Any]] = []
@@ -114,11 +121,13 @@ def record_trail_review(
     *,
     reviewer_actor: str,
     reviewer_role: str = "",
+    reviewer_operator_id: str = "",
+    reviewer_auth_kind: str = "",
     reviewer_display_name: str = "",
     signature_meaning: str = "review",
     note: str = "",
 ) -> dict[str, Any]:
-    """实时验签事件哈希链并签认当前范围的 21 CFR Part 11 周期性留痕复核。"""
+    """实时验签事件哈希链并原子签认当前范围的 21 CFR Part 11 周期性留痕复核。"""
     try:
         eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
     except ValueError as exc:
@@ -137,94 +146,154 @@ def record_trail_review(
     clean_actor = str(reviewer_actor or "").strip()
     if not clean_actor:
         raise LedgerReviewError("invalid", "reviewer_actor 不能为空")
-    clean_display = fde_sec.scrub_text_pii_and_secrets(
+    clean_op_id = str(reviewer_operator_id or "").strip()
+    actor_hash = hashlib.sha256(clean_actor.lower().encode("utf-8")).hexdigest()[:12]
+    actor_ref = f"op:{clean_op_id}" if clean_op_id and clean_op_id != "console-token" else f"actor:{actor_hash}"
+
+    raw_display = fde_sec.scrub_text_pii_and_secrets(
         str(reviewer_display_name or clean_actor.split("@", 1)[0]).strip(),
         max_len=80,
     )
+    # 防冒名：非主控台令牌场景绑定已鉴权操作员/身份指纹后缀，避免请求体伪造他人署名
+    if reviewer_auth_kind and reviewer_auth_kind != "master_token" and actor_ref not in raw_display:
+        clean_display = f"{raw_display} [{actor_ref}]"[:96]
+    else:
+        clean_display = raw_display
+
     clean_note = fde_sec.scrub_text_pii_and_secrets(str(note or "").strip(), max_len=300)
     if not clean_note:
         raise LedgerReviewError("invalid", "请填写复核结论摘要（note）")
 
-    # 1) 强制实时验证事件链完整性（链损坏或伪造绝不允许签认）
-    try:
-        records = fde_events.load_events(root, eid)
-        chain_ok = fde_events.verify_events(records, eid)
-    except (fde_events.EventLogError, OSError, ValueError) as exc:
-        raise LedgerReviewError("corrupt", f"事件链读取或校验失败，拒绝签认：{exc}") from exc
-    if not chain_ok:
-        raise LedgerReviewError("corrupt", "事件哈希链完整性校验失败，禁止签署周期性留痕复核")
-
-    existing_reviews = list_trail_reviews(root, engagement_id=eid, limit=200)
-    prev_max_seq = max((int(r.get("event_seq_to") or 0) for r in existing_reviews), default=0)
-    latest_seq = int(records[-1]["sequence"]) if records else 0
-    head_hash = str(records[-1]["hash"]) if records else fde_events.ZERO_HASH
-    seq_from = (prev_max_seq + 1) if latest_seq > prev_max_seq else latest_seq
-    seq_to = latest_seq
-
-    # 2) 汇总当前项目 MCP 调用与提案裁决统计（零内容暴露）
+    # 汇总当前项目 MCP 调用与提案裁决统计（零内容暴露）
     from . import mcp_streamable_http as fde_mcp_http
+    from . import pg_repository as fde_pg_repo
+    from . import repository as fde_repo
 
-    inv_rows = fde_mcp_http.list_mcp_invocations(root, engagement_id=eid, limit=200)
-    prop_rows = fde_mcp_http.list_mcp_proposals(root, engagement_id=eid, limit=200)
+    inv_rows = fde_mcp_http.list_mcp_invocations(root, engagement_id=eid, limit=2000)
+    prop_rows = fde_mcp_http.list_mcp_proposals(root, engagement_id=eid, limit=2000)
     decided_props = sum(1 for p in prop_rows if str(p.get("status") or "") in ("approved", "rejected"))
     pending_props = sum(1 for p in prop_rows if str(p.get("status") or "") == "pending_human_approval")
 
     review_id = f"rev_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{secrets.token_hex(4)}"
     reviewed_at = _now_iso()
 
-    # 3) 写入既有不可变事件账（复用标准 signoff.recorded + §11.50 字段，绝不引入第二状态机）
-    ev = fde_events.append_event(
-        root,
-        eid,
-        "signoff.recorded",
-        {
+    def _assemble_event_and_record(
+        records: list[dict[str, Any]],
+        existing_reviews: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if not records:
+            raise LedgerReviewError("invalid", "当前项目尚无事件记录，无法签署周期性留痕复核")
+        if not fde_events.verify_events(records, eid):
+            raise LedgerReviewError("corrupt", "事件哈希链完整性校验失败，禁止签署周期性留痕复核")
+        prev_max_seq = max((int(r.get("event_seq_to") or 0) for r in existing_reviews), default=0)
+        latest_seq = int(records[-1]["sequence"])
+        head_hash = str(records[-1]["hash"])
+        seq_from = (prev_max_seq + 1) if latest_seq > prev_max_seq else latest_seq
+        seq_to = latest_seq
+        if seq_from <= 0 or seq_to < seq_from:
+            raise LedgerReviewError("invalid", "待复核事件序号范围非法")
+
+        ev_payload = {
             "scope": "deliverable",
             "target": f"trail-review:{review_id}",
             "decision": "approved",
+            "actor_email": clean_actor,
             "signature_meaning": clean_meaning,
             "signer_display_name": clean_display,
             "comment": (
                 f"[{clean_meaning}] seq={seq_from}..{seq_to} head={head_hash[:16]} "
                 f"mcp_inv={len(inv_rows)} props_decided={decided_props} | {clean_note}"
             )[:480],
-        },
-        actor=clean_actor,
-    )
-    event_id = str(ev.get("event_id") or "")
-
-    record: dict[str, Any] = {
-        "schema_version": "bandi-trail-review/1.0",
-        "review_id": review_id,
-        "engagement_id": eid,
-        "event_seq_from": seq_from,
-        "event_seq_to": seq_to,
-        "event_head_hash": head_hash,
-        "chain_verified": True,
-        "mcp_invocations_count": len(inv_rows),
-        "mcp_proposals_decided_count": decided_props,
-        "mcp_proposals_pending_count": pending_props,
-        "signature_meaning": clean_meaning,
-        "signature_meaning_label": REVIEW_MEANING_LABELS.get(clean_meaning, clean_meaning),
-        "reviewer_actor": clean_actor,
-        "reviewer_role": str(reviewer_role or ""),
-        "reviewer_display_name": clean_display,
-        "note": clean_note,
-        "event_id": event_id,
-        "reviewed_at": reviewed_at,
-        "regulatory_certification": False,
-    }
-
-    from . import repository as fde_repo
+        }
+        ev_rec = fde_events.build_validated_event_record(
+            records,
+            eid,
+            "signoff.recorded",
+            ev_payload,
+            actor=clean_actor,
+        )
+        doc: dict[str, Any] = {
+            "schema_version": "bandi-trail-review/1.0",
+            "review_id": review_id,
+            "engagement_id": eid,
+            "event_seq_from": seq_from,
+            "event_seq_to": seq_to,
+            "events_total_at_review": len(records),
+            "event_head_hash": head_hash,
+            "chain_verified": True,
+            "mcp_invocations_count": len(inv_rows),
+            "mcp_proposals_decided_count": decided_props,
+            "mcp_proposals_pending_count": pending_props,
+            "signature_meaning": clean_meaning,
+            "signature_meaning_label": REVIEW_MEANING_LABELS.get(clean_meaning, clean_meaning),
+            "reviewer_actor": clean_actor,
+            "reviewer_actor_ref": actor_ref,
+            "reviewer_role": str(reviewer_role or ""),
+            "reviewer_display_name": clean_display,
+            "note": clean_note,
+            "event_id": str(ev_rec.get("event_id") or ""),
+            "reviewed_at": reviewed_at,
+            "regulatory_certification": False,
+        }
+        return ev_rec, doc
 
     repo = fde_repo.active_ha_repository(root)
     if repo is not None:
-        repo.put_document("trail_review", f"{eid}:{review_id}", eid, record, expected_version=0)
+        try:
+            def _ha_builder(
+                existing_events: list[dict[str, Any]],
+                _existing_doc: dict[str, Any] | None,
+                _existing_ver: int,
+                ns_docs: list[dict[str, Any]],
+            ) -> tuple[dict[str, Any], dict[str, Any]]:
+                return _assemble_event_and_record(existing_events, ns_docs)
+
+            _ev, record = repo.append_validated_event_with_document(
+                eid,
+                "trail_review",
+                f"{eid}:{review_id}",
+                _ha_builder,
+                load_namespace_docs=True,
+                expected_version=0,
+            )
+        except LedgerReviewError:
+            raise
+        except (fde_pg_repo.HaStorageError, fde_events.EventError, fde_events.EventLogError, ValueError) as exc:
+            raise LedgerReviewError("corrupt", f"周期性留痕复核原子落库失败：{exc}") from exc
     else:
         lock_path = root / "fde" / ".fde.lock"
         with process_file_lock(lock_path):
-            rdir = _reviews_dir(root, eid)
-            rdir.mkdir(parents=True, exist_ok=True)
-            atomic_write_json(rdir / f"{review_id}.json", record, ensure_ascii=False, indent=2)
+            try:
+                records = fde_events.load_events(root, eid)
+                existing_reviews = list_trail_reviews(root, engagement_id=eid, limit=2000, strict=True)
+                _ev_preview, record = _assemble_event_and_record(records, existing_reviews)
+                ev = fde_events.append_event(
+                    root,
+                    eid,
+                    "signoff.recorded",
+                    {
+                        "scope": "deliverable",
+                        "target": f"trail-review:{review_id}",
+                        "decision": "approved",
+                        "actor_email": clean_actor,
+                        "signature_meaning": clean_meaning,
+                        "signer_display_name": clean_display,
+                        "comment": (
+                            f"[{clean_meaning}] seq={record['event_seq_from']}..{record['event_seq_to']} "
+                            f"head={record['event_head_hash'][:16]} "
+                            f"mcp_inv={len(inv_rows)} props_decided={decided_props} | {clean_note}"
+                        )[:480],
+                    },
+                    actor=clean_actor,
+                )
+                record["event_id"] = str(ev.get("event_id") or "")
+                rdir = _reviews_dir(root, eid)
+                rdir.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(rdir / f"{review_id}.json", record, ensure_ascii=False, indent=2)
+            except LedgerReviewError:
+                raise
+            except (fde_events.EventError, fde_events.EventLogError, ValueError, OSError) as exc:
+                raise LedgerReviewError("corrupt", f"周期性留痕复核落盘失败：{exc}") from exc
 
     try:
         fde_siem.emit_siem_event(
@@ -232,9 +301,9 @@ def record_trail_review(
                 "action": "ledger.trail_review.recorded",
                 "engagement_id": eid,
                 "review_id": review_id,
-                "event_seq_from": seq_from,
-                "event_seq_to": seq_to,
-                "event_head_hash_prefix": head_hash[:16],
+                "event_seq_from": record["event_seq_from"],
+                "event_seq_to": record["event_seq_to"],
+                "event_head_hash_prefix": str(record["event_head_hash"])[:16],
                 "signature_meaning": clean_meaning,
             }
         )
