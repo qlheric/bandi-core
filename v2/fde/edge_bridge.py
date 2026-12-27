@@ -745,6 +745,7 @@ def verify_backup_archive(
     try:
         drill = airgap_ops.verify_and_restore_drill(zp, sandbox / "restored")
         ok = bool(drill.get("drill_passed"))
+        table_counts = drill.get("table_counts") or {}
         return {
             "ok": ok,
             "valid": ok,
@@ -754,6 +755,8 @@ def verify_backup_archive(
             "storage_backend": str(drill.get("storage_backend") or "file"),
             "file_count": int(drill.get("file_count") or 0),
             "bundle_sha256": str(drill.get("bundle_sha256") or ""),
+            "kv_rows_verified": int(table_counts.get("bandi_kv_documents") or 0),
+            "events_verified": int(table_counts.get("bandi_event_chain") or 0),
             "engagements_verified": len(drill.get("restored_engagements") or []),
             "corrupt_items": list(drill.get("corrupt_items") or []),
         }

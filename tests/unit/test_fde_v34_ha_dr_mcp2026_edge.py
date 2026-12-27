@@ -141,11 +141,17 @@ def test_ha_streaming_logical_backup_restore_drill_and_tamper_negative(
         assert "eng-v34-dr" in drill["restored_engagements"]
         assert drill["corrupt_items"] == []
 
-        # Rust bandi-edge verify-backup 离线验真（在 target/ 之外只读完全可用）
+        # Rust bandi-edge verify-backup 与纯 Python 回退同构离线验真（双引擎必须均含 kv_rows_verified / events_verified）
         ver = edge_bridge.verify_backup_archive(out_zip)
         assert ver["ok"] is True
         assert ver["format_version"] == 2
+        assert ver["kv_rows_verified"] >= 2
         assert ver["events_verified"] >= 2
+        ver_py = edge_bridge.verify_backup_archive(out_zip, prefer_rust=False)
+        assert ver_py["ok"] is True
+        assert ver_py["engine"] == "python_fallback"
+        assert ver_py["kv_rows_verified"] >= 2
+        assert ver_py["events_verified"] >= 2
 
         # 阴性对照：篡改 kv JSONL 内 payload_json 并重签 manifest -> 沙箱演练与 Rust 验真均必须失败
         tampered_zip = tmp_path / "ha_backup_tampered.zip"
@@ -450,13 +456,19 @@ def test_rust_edge_v22_hmac_support_bundle_scan_log_and_system_api(
     assert vf_body["kind"] == "backup"
     assert vf_body["verification"]["ok"] is True
 
-    # 4) scripts/bandi.py CLI 闭环：doctor（在 target 内验证 Rust 真实写探针）/ verify
+    # 4) scripts/bandi.py CLI 闭环：doctor（有原生二进制时在 target 内验证 Rust 写探针；CI 无 Rust 构建产物时自动验证 python_fallback）/ verify
     repo_root = Path(__file__).resolve().parents[2]
-    rust_probe_dir = repo_root / "rust" / "bandi-edge" / "target" / f".tmp_v34_doc_{os.getpid()}"
-    rust_probe_dir.mkdir(parents=True, exist_ok=True)
+    has_rust_bin = edge_bridge.locate_bandi_edge_binary(repo_root=repo_root) is not None
+    expected_engine = "rust_bandi_edge" if has_rust_bin else "python_fallback"
+    probe_dir = (
+        repo_root / "rust" / "bandi-edge" / "target" / f".tmp_v34_doc_{os.getpid()}"
+        if has_rust_bin
+        else tmp_path / "doc_probe"
+    )
+    probe_dir.mkdir(parents=True, exist_ok=True)
     try:
         r_doc = subprocess.run(
-            [sys.executable, str(repo_root / "scripts" / "bandi.py"), "doctor", "--data-dir", str(rust_probe_dir), "--json"],
+            [sys.executable, str(repo_root / "scripts" / "bandi.py"), "doctor", "--data-dir", str(probe_dir), "--json"],
             capture_output=True,
             text=True,
             check=False,
@@ -464,9 +476,10 @@ def test_rust_edge_v22_hmac_support_bundle_scan_log_and_system_api(
         assert r_doc.returncode == 0
         doc_json = json.loads(r_doc.stdout)
         assert doc_json["ok"] is True
-        assert doc_json["engine"] == "rust_bandi_edge"
+        assert doc_json["engine"] == expected_engine
     finally:
-        shutil.rmtree(rust_probe_dir, ignore_errors=True)
+        if has_rust_bin:
+            shutil.rmtree(probe_dir, ignore_errors=True)
 
     r_cli_vf = subprocess.run(
         [sys.executable, str(repo_root / "scripts" / "bandi.py"), "verify", str(bk_zip), "--json"],
