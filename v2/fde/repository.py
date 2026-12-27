@@ -29,6 +29,7 @@ from . import blob_store as fde_blob_store
 from . import index_cache as fde_index_cache
 from . import otel_genai_metrics
 from . import pg_repository as fde_pg_repo
+from . import state_io as fde_state_io
 from . import store as fde_store
 from .models import ARD, Engagement, Evidence, GoLivePacket
 
@@ -43,6 +44,25 @@ WIRED_HA_MODULES: tuple[str, ...] = (
     "v2.fde.governance_tier",
     "v2.fde.worker_runtime",
     "v2.fde.mcp_streamable_http",
+    "v2.fde.ledger_review",
+    "v2.fde.solution_manifest",
+    "v2.fde.context_ledger",
+    "v2.fde.vendor_governance",
+    "v2.fde.plugin_mount",
+    "v2.fde.change_quota_realism",
+    "v2.fde.poc_shadow",
+    "v2.fde.data_opportunity",
+    "v2.fde.value_operate",
+    "v2.fde.operate_patrol",
+    "v2.fde.data_lifecycle",
+    "v2.fde.agent_routing",
+    "v2.fde.template_store",
+    "v2.fde.template_lifecycle",
+    "v2.fde.eval_evidence",
+    "v2.fde.external_receipts",
+    "v2.fde.ac_worker",
+    "v2.fde.discovery",
+    "v2.fde.index_review",
     "v2.portal.store",
     "v2.portal.snapshots",
     "v2.portal.approvals",
@@ -50,11 +70,7 @@ WIRED_HA_MODULES: tuple[str, ...] = (
     "v2.portal.otp",
     "v2.portal.uploads",
 )
-COLD_ARTIFACT_DOMAINS_SHARED_VOLUME: tuple[str, ...] = (
-    "plugin_mount",
-    "context_ledger",
-    "ac_runs_workspace",
-)
+COLD_ARTIFACT_DOMAINS_SHARED_VOLUME: tuple[str, ...] = ()
 
 _REPO_CACHE_LOCK = threading.Lock()
 _REPO_CACHE: dict[tuple[str, str], fde_pg_repo.PostgresStateRepository] = {}
@@ -249,6 +265,7 @@ def storage_backend_status(
     dsn_info = fde_pg_repo.sanitize_dsn_summary(dsn_raw)
     blob_info = fde_blob_store.blob_store_status(data_dir, env=environ)
     otel_info = otel_genai_metrics.METRICS.snapshot_summary()
+    coverage_info = fde_state_io.ha_domain_coverage_report(data_dir, env=environ)
     if backend in ("postgres", "sqlite_ha"):
         pool_info: dict[str, Any] = {"pooled": False}
         with _REPO_CACHE_LOCK:
@@ -259,9 +276,10 @@ def storage_backend_status(
         return {
             "active_backend": backend,
             "ha_mode": "active_active_multi_replica" if backend == "postgres" else "sqlite_ha_emulation",
-            "active_active_wiring": "full_hot_state",
+            "active_active_wiring": "zero_shared_disk_full_domain",
             "wired_modules": list(WIRED_HA_MODULES),
             "shared_volume_required_for_cold_artifacts": list(COLD_ARTIFACT_DOMAINS_SHARED_VOLUME),
+            "ha_domain_coverage": coverage_info,
             "supports_multi_replica_console": backend == "postgres",
             "supports_multi_replica_portal": True,
             "postgres": dsn_info,
@@ -282,6 +300,8 @@ def storage_backend_status(
         "ha_mode": "single_writer_console_plus_stateless_portal_ha",
         "active_active_wiring": "file_first_default",
         "wired_modules": list(WIRED_HA_MODULES),
+        "shared_volume_required_for_cold_artifacts": list(COLD_ARTIFACT_DOMAINS_SHARED_VOLUME),
+        "ha_domain_coverage": coverage_info,
         "supports_multi_replica_console": False,
         "supports_multi_replica_portal": True,
         "postgres": dsn_info,

@@ -24,7 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import store
+from . import state_io, store
 from .fs_lock import atomic_write_json, process_file_lock
 
 DEFAULT_POC_MAX_DAYS = 14
@@ -139,7 +139,16 @@ def save_poc_contract(
             "decided_at": "",
             "updated_at": _now_iso(),
         }
-        atomic_write_json(path, payload, ensure_ascii=False, indent=2)
+        state_io.write_json_doc(
+            Path(data_dir),
+            namespace="poc_contract",
+            doc_key=eid,
+            engagement_id=eid,
+            file_path=path,
+            payload=payload,
+            ensure_ascii=False,
+            indent=2,
+        )
     return payload
 
 
@@ -163,14 +172,17 @@ def decide_poc_contract(
 
     path = poc_contract_path(Path(data_dir), eid)
     with process_file_lock(store._fde_lock_path(path)):
-        if not path.is_file():
-            raise PocShadowError("not_found", f"尚未创建 POC Contract：{eid}")
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            raw = state_io.read_json_doc(
+                Path(data_dir),
+                namespace="poc_contract",
+                doc_key=eid,
+                file_path=path,
+            )
+        except state_io.StateIoError as exc:
             raise PocShadowError("corrupt", "poc-contract.json 已损坏") from exc
-        if not isinstance(raw, dict):
-            raise PocShadowError("corrupt", "poc-contract.json 格式非法")
+        if raw is None:
+            raise PocShadowError("not_found", f"尚未创建 POC Contract：{eid}")
         raw["decision"] = clean_dec
         raw["client_dri_signoff"] = clean_dri
         raw["client_signoff_source"] = "fde_recorded_external_ref"
@@ -178,7 +190,16 @@ def decide_poc_contract(
         raw["decision_note"] = clean_note
         raw["decided_at"] = _now_iso()
         raw["updated_at"] = _now_iso()
-        atomic_write_json(path, raw, ensure_ascii=False, indent=2)
+        state_io.write_json_doc(
+            Path(data_dir),
+            namespace="poc_contract",
+            doc_key=eid,
+            engagement_id=eid,
+            file_path=path,
+            payload=raw,
+            ensure_ascii=False,
+            indent=2,
+        )
     return raw
 
 
@@ -188,16 +209,21 @@ def load_poc_contract(data_dir: Path, engagement_id: str) -> dict[str, Any] | No
         path = poc_contract_path(Path(data_dir), engagement_id)
     except PocShadowError:
         return None
-    if not path.is_file():
-        return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("engagement_id") != engagement_id:
+        raw = state_io.read_json_doc(
+            Path(data_dir),
+            namespace="poc_contract",
+            doc_key=engagement_id,
+            file_path=path,
+        )
+        if raw is None:
+            return None
+        if raw.get("engagement_id") != engagement_id:
             raise ValueError("invalid poc contract")
         if raw.get("decision") not in POC_DECISIONS:
             raise ValueError("invalid poc decision")
         return {"present": True, "status": "valid", **raw}
-    except (OSError, ValueError):
+    except (OSError, ValueError, state_io.StateIoError):
         return {
             "present": True,
             "status": "corrupt",
@@ -301,19 +327,19 @@ def record_shadow_run(
             raise PocShadowError("not_found", f"Engagement 不存在：{eid}") from exc
         existing_runs: list[dict[str, Any]] = []
         # 校验既有行不损坏且 run_id 不重复
-        if path.is_file():
-            for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-                if not line.strip():
-                    continue
-                try:
-                    existing = json.loads(line)
-                except ValueError as exc:
-                    raise PocShadowError("corrupt", f"shadow-runs.jsonl 第 {line_no} 行损坏") from exc
-                if not isinstance(existing, dict):
-                    raise PocShadowError("corrupt", f"shadow-runs.jsonl 第 {line_no} 行非对象")
-                if existing.get("run_id") == rid:
-                    raise PocShadowError("already_exists", f"run_id 已存在：{rid}")
-                existing_runs.append(existing)
+        try:
+            _, prev_runs = state_io.read_jsonl_records(
+                Path(data_dir),
+                namespace="poc_shadow_runs",
+                file_path=path,
+                engagement_id=eid,
+            )
+        except state_io.StateIoError as exc:
+            raise PocShadowError("corrupt", f"shadow-runs.jsonl 损坏：{exc}") from exc
+        for existing in prev_runs:
+            if existing.get("run_id") == rid:
+                raise PocShadowError("already_exists", f"run_id 已存在：{rid}")
+            existing_runs.append(existing)
 
         # D-046 渐进晋级防跳段与高风险不可逆红线
         any_irreversible = high_risk_irreversible or any(
@@ -357,11 +383,13 @@ def record_shadow_run(
             record["canary_pct"] = canary_pct
         if clean_stop_conditions:
             record["stop_conditions"] = clean_stop_conditions
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+        state_io.append_jsonl_record(
+            Path(data_dir),
+            namespace="poc_shadow_runs",
+            file_path=path,
+            record=record,
+            engagement_id=eid,
+        )
     return record
 
 
@@ -419,25 +447,28 @@ def summarize_shadow_readiness(data_dir: Path, engagement_id: str) -> dict[str, 
             "latest_run": None,
             "rollout": empty_rollout,
         }
-    if not path.is_file():
-        return {
-            "present": False,
-            "status": "none",
-            "run_count": 0,
-            "shadow_gate_ready": False,
-            "latest_run": None,
-            "rollout": empty_rollout,
-        }
-    runs: list[dict[str, Any]] = []
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
+        existed, raw_runs = state_io.read_jsonl_records(
+            Path(data_dir),
+            namespace="poc_shadow_runs",
+            file_path=path,
+            engagement_id=engagement_id,
+        )
+        if not existed:
+            return {
+                "present": False,
+                "status": "none",
+                "run_count": 0,
+                "shadow_gate_ready": False,
+                "latest_run": None,
+                "rollout": empty_rollout,
+            }
+        runs: list[dict[str, Any]] = []
+        for row in raw_runs:
             if not isinstance(row, dict) or row.get("engagement_id") != engagement_id:
                 raise ValueError("corrupt shadow run")
             runs.append(row)
-    except (OSError, ValueError):
+    except (OSError, ValueError, state_io.StateIoError):
         return {
             "present": True,
             "status": "corrupt",

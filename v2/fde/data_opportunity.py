@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from . import store
+from . import state_io, store
 from .fs_lock import atomic_write_json, process_file_lock
 
 SYSTEM_TYPES: tuple[str, ...] = (
@@ -243,13 +243,17 @@ def save_data_opportunity_map(
             raise DataOpportunityError("not_found", f"Engagement 不存在：{eid}") from exc
 
         next_version = 1
-        if path.is_file():
-            try:
-                prev = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(prev, dict) and isinstance(prev.get("version"), int) and prev["version"] >= 1:
-                    next_version = prev["version"] + 1
-            except (OSError, ValueError) as exc:
-                raise DataOpportunityError("corrupt", "既有 data-opportunity-map.json 已损坏") from exc
+        try:
+            prev = state_io.read_json_doc(
+                Path(data_dir),
+                namespace="data_opportunity_map",
+                doc_key=eid,
+                file_path=path,
+            )
+        except state_io.StateIoError as exc:
+            raise DataOpportunityError("corrupt", "既有 data-opportunity-map.json 已损坏") from exc
+        if isinstance(prev, dict) and isinstance(prev.get("version"), int) and prev["version"] >= 1:
+            next_version = prev["version"] + 1
 
         payload = {
             "engagement_id": eid,
@@ -259,7 +263,16 @@ def save_data_opportunity_map(
             "assessed_at": _now_iso(),
             "sources": normalized,
         }
-        atomic_write_json(path, payload, ensure_ascii=False, indent=2)
+        state_io.write_json_doc(
+            Path(data_dir),
+            namespace="data_opportunity_map",
+            doc_key=eid,
+            engagement_id=eid,
+            file_path=path,
+            payload=payload,
+            ensure_ascii=False,
+            indent=2,
+        )
 
     evaluation = evaluate_data_opportunity(payload)
     return {"present": True, **payload, **evaluation}
@@ -271,11 +284,16 @@ def load_data_opportunity_map(data_dir: Path, engagement_id: str) -> dict[str, A
         path = data_opportunity_path(Path(data_dir), engagement_id)
     except DataOpportunityError:
         return None
-    if not path.is_file():
-        return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("engagement_id") != engagement_id:
+        raw = state_io.read_json_doc(
+            Path(data_dir),
+            namespace="data_opportunity_map",
+            doc_key=engagement_id,
+            file_path=path,
+        )
+        if raw is None:
+            return None
+        if raw.get("engagement_id") != engagement_id:
             raise ValueError("invalid engagement_id")
         if not isinstance(raw.get("version"), int) or raw["version"] < 1:
             raise ValueError("invalid version")
@@ -286,7 +304,7 @@ def load_data_opportunity_map(data_dir: Path, engagement_id: str) -> dict[str, A
         clean = {**raw, "sources": normalized}
         evaluation = evaluate_data_opportunity(clean)
         return {"present": True, **clean, **evaluation}
-    except (OSError, ValueError, DataOpportunityError):
+    except (OSError, ValueError, DataOpportunityError, state_io.StateIoError):
         return {
             "present": True,
             "status": "corrupt",

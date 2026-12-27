@@ -709,8 +709,8 @@
           "line": 420
         },
         {
-          "file": "fde-ui/src/types.ts",
-          "line": 830
+          "file": "fde-ui/src/types/plugins.ts",
+          "line": 1
         }
       ],
       "testIds": [
@@ -1766,7 +1766,7 @@
         },
         {
           "file": "fde-ui/src/api.ts",
-          "line": 767
+          "line": 565
         },
         {
           "file": "fde-ui/src/types.ts",
@@ -1840,7 +1840,7 @@
         },
         {
           "file": "v2/fde/external_receipts.py",
-          "line": 1300
+          "line": 736
         },
         {
           "file": "v2/fde/ac_worker.py",
@@ -2226,6 +2226,47 @@
         "test_file_to_ha_migration_and_real_target_restore_with_empty_locks",
         "test_mcp_proposal_four_eyes_approval_cas_and_a2a_readonly_views",
         "test_part11_trail_review_eu_ai_act_compliance_pack_and_rust_verify"
+      ]
+    },
+    {
+      "id": "R-FDE-V36-ZERO-SHARED-DISK-HA-INJECTION-DEFENSE-FACADE",
+      "text": "v3.6.0 声明式统一状态层 state_io.py（全 49 项持久化状态域 100% 接入 PG16 Active-Active 零新增表 + 3 类重型载荷 S3/本地 BlobStore 卸载防篡改/D-047 彻底删库/v2 备份与跨 S3 前缀恢复闭环）、Rust bandi-edge v2.3.0 体积瘦身（420 KiB / 0 外部 crate / forbid unsafe）与双引擎执行层防间接提示注入（Docling/仓库考古/同步与异步 AC Worker/低基数 Prometheus 指标，反引号绕过拦截与 0-FP 阴性对照）、前后端 4 处大文件零破坏 Facade 减重、Ops 全域 HA 与防注入遥测面板、CI Node 24 升级与离线 Showcase v3.6.0 同步",
+      "refs": [
+        {
+          "file": "v2/fde/state_io.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/pg_schema.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/receipt_validators.py",
+          "line": 1
+        },
+        {
+          "file": "rust/bandi-edge/src/injection_scan.rs",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/edge_bridge.py",
+          "line": 910
+        },
+        {
+          "file": "fde-ui/src/components/OpsObservabilityPanel.tsx",
+          "line": 1
+        },
+        {
+          "file": ".github/workflows/ci.yml",
+          "line": 25
+        }
+      ],
+      "testIds": [
+        "test_persistent_state_registry_uniqueness_and_coverage_report",
+        "test_all_18_domains_roam_across_zero_shared_disk_pods_with_s3_blob_offload",
+        "test_scan_injection_dual_engine_parity_and_negative_controls",
+        "test_execution_layer_wiring_docling_repo_intake_ac_worker_and_metrics",
+        "test_ha_status_http_exposes_full_domain_coverage_and_injection_guard"
       ]
     }
   ]

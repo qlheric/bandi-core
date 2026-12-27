@@ -25,6 +25,7 @@ from typing import Any
 
 from . import events as fde_events
 from . import index_advisor as ia
+from . import state_io as fde_state_io
 from . import store as fde_store
 from .models import Evidence, ac_content_digest
 
@@ -689,18 +690,31 @@ def save_review(
     report_sha256 = hashlib.sha256(payload_bytes).hexdigest()
 
     report_path = eng_dir / "index-reviews" / f"{review_id}.json"
-    tmp_path = report_path.with_name(report_path.name + ".tmp")
-    try:
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path.write_bytes(payload_bytes)
-        tmp_path.replace(report_path)  # 原子写：temp + replace
-    except OSError as exc:
+    if fde_state_io.is_ha_mode(data_dir):
         try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
-        raise IndexReviewError("io_error", f"写入报告失败 {report_path}: {exc}") from exc
+            fde_state_io.write_raw_bytes_doc(
+                data_dir,
+                namespace="index_review_report",
+                doc_key=f"{eid}:{review_id}",
+                engagement_id=eid,
+                file_path=report_path,
+                raw_bytes=payload_bytes,
+            )
+        except fde_state_io.StateIoError as exc:
+            raise IndexReviewError("io_error", f"写入报告失败：{exc}") from exc
+    else:
+        tmp_path = report_path.with_name(report_path.name + ".tmp")
+        try:
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_bytes(payload_bytes)
+            tmp_path.replace(report_path)  # 原子写：temp + replace
+        except OSError as exc:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            raise IndexReviewError("io_error", f"写入报告失败 {report_path}: {exc}") from exc
 
     evidence_id = ""
     if ac_list:
@@ -731,14 +745,21 @@ def save_review(
             ard_ver = 0
             ac_digests: dict[str, str] = {}
             eng_dir = fde_store.engagement_dir(data_dir, eid)
+            ha_repo = fde_state_io.active_repo(data_dir)
             ard_versions: list[int] = []
-            for p in eng_dir.glob("ard-v*.json"):
-                try:
-                    v = int(p.stem.split("-v", 1)[1])
-                except (IndexError, ValueError):
-                    continue
-                if v >= 1:
-                    ard_versions.append(v)
+            if ha_repo is not None:
+                for _dk, doc in ha_repo.list_documents("ard", engagement_id=eid, skip_corrupt=True):
+                    v = doc.get("version")
+                    if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
+                        ard_versions.append(v)
+            else:
+                for p in eng_dir.glob("ard-v*.json"):
+                    try:
+                        v = int(p.stem.split("-v", 1)[1])
+                    except (IndexError, ValueError):
+                        continue
+                    if v >= 1:
+                        ard_versions.append(v)
             if ard_versions:
                 try:
                     latest_ard = fde_store.load_ard(data_dir, eid, max(ard_versions))
@@ -764,7 +785,12 @@ def save_review(
             try:
                 with fde_store.process_file_lock(fde_store._fde_lock_path(ev_path)):
                     fde_store.save_evidence(data_dir, item)
-                    if (eng_dir / "events.jsonl").is_file():
+                    has_events = (
+                        bool(ha_repo.load_event_chain(eid))
+                        if ha_repo is not None
+                        else (eng_dir / "events.jsonl").is_file()
+                    )
+                    if has_events:
                         try:
                             ev_payload: dict[str, Any] = {
                                 "evidence_id": item.evidence_id,
@@ -783,7 +809,10 @@ def save_review(
                                 actor="fde@local",
                             )
                         except fde_events.EventLogError as exc:
-                            ev_path.unlink(missing_ok=True)
+                            if ha_repo is not None:
+                                ha_repo.delete_document("evidence", f"{eid}:{evidence_id}")
+                            else:
+                                ev_path.unlink(missing_ok=True)
                             raise IndexReviewError("io_error", f"事件账同步失败：{exc.code}") from exc
             except OSError as exc:
                 raise IndexReviewError("io_error", f"写入 Evidence 失败：{exc}") from exc

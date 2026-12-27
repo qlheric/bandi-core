@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from . import store
+from . import state_io, store
 from .fs_lock import atomic_write_json, process_file_lock
 
 CUSTOMIZATION_TIERS: tuple[str, ...] = ("L0", "L1", "L2", "L3")
@@ -175,7 +175,16 @@ def save_solution_manifest(
             store.load_engagement(Path(data_dir), eid)
         except ValueError as exc:
             raise ManifestError("not_found", f"Engagement 不存在：{eid}") from exc
-        atomic_write_json(path, normalized, ensure_ascii=False, indent=2)
+        state_io.write_json_doc(
+            Path(data_dir),
+            namespace="solution_manifest",
+            doc_key=eid,
+            engagement_id=eid,
+            file_path=path,
+            payload=normalized,
+            ensure_ascii=False,
+            indent=2,
+        )
     return normalized
 
 
@@ -185,17 +194,20 @@ def load_solution_manifest(data_dir: Path, engagement_id: str) -> dict[str, Any]
         path = manifest_path(Path(data_dir), engagement_id)
     except ManifestError:
         return None
-    if not path.is_file():
-        return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ManifestError("corrupt", "manifest 根节点不是对象")
+        raw = state_io.read_json_doc(
+            Path(data_dir),
+            namespace="solution_manifest",
+            doc_key=engagement_id,
+            file_path=path,
+        )
+        if raw is None:
+            return None
         validated = validate_solution_manifest(raw)
         if validated["engagement_id"] != engagement_id:
             raise ManifestError("corrupt", "manifest engagement_id 不匹配")
         return {"present": True, "status": "valid", **validated}
-    except (OSError, ValueError, ManifestError):
+    except (OSError, ValueError, ManifestError, state_io.StateIoError):
         return {
             "present": True,
             "status": "corrupt",

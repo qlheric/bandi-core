@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from . import store
+from . import state_io, store
 from .fs_lock import atomic_write_json, process_file_lock
 
 SCHEMA_VERSION = "1.0"
@@ -192,34 +192,69 @@ def _validate_ledger_shape(raw: Any, engagement_id: str) -> dict[str, Any]:
     return out
 
 
+def _data_dir_from_ledger_path(path: Path) -> Path:
+    return Path(path).parents[3]
+
+
 def load_context_ledger(data_dir: Path, engagement_id: str) -> dict[str, Any] | None:
     """只读加载 context-ledger.json；不存在返回 None，损坏抛 ContextLedgerError(corrupt)。"""
-    path = context_ledger_path(Path(data_dir), engagement_id)
-    if not path.is_file():
-        return None
+    eid = store.validate_safe_id(engagement_id, "engagement_id")
+    path = context_ledger_path(Path(data_dir), eid)
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        parsed = state_io.read_json_doc(
+            Path(data_dir),
+            namespace="context_ledger",
+            doc_key=eid,
+            file_path=path,
+        )
+    except (OSError, ValueError, state_io.StateIoError) as exc:
         raise ContextLedgerError("corrupt", f"context-ledger.json 损坏：{exc}") from exc
-    return _validate_ledger_shape(parsed, store.validate_safe_id(engagement_id, "engagement_id"))
+    if parsed is None:
+        return None
+    return _validate_ledger_shape(parsed, eid)
 
 
 def _read_or_init_locked(path: Path, engagement_id: str) -> dict[str, Any]:
-    if not path.is_file():
-        return _empty_ledger(engagement_id)
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        parsed = state_io.read_json_doc(
+            _data_dir_from_ledger_path(path),
+            namespace="context_ledger",
+            doc_key=engagement_id,
+            file_path=path,
+        )
+    except (OSError, ValueError, state_io.StateIoError) as exc:
         raise ContextLedgerError("corrupt", f"context-ledger.json 损坏，拒绝覆写：{exc}") from exc
+    if parsed is None:
+        return _empty_ledger(engagement_id)
     return _validate_ledger_shape(parsed, engagement_id)
 
 
 def _save_locked(path: Path, ledger: dict[str, Any]) -> None:
     ledger["updated_at"] = _now_iso()
-    atomic_write_json(path, ledger, ensure_ascii=False, indent=2)
+    eid = str(ledger.get("engagement_id") or path.parent.name)
+    state_io.write_json_doc(
+        _data_dir_from_ledger_path(path),
+        namespace="context_ledger",
+        doc_key=eid,
+        engagement_id=eid,
+        file_path=path,
+        payload=ledger,
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
 def _latest_ard_dict(data_dir: Path, engagement_id: str) -> dict[str, Any] | None:
+    ha_repo = state_io.active_repo(Path(data_dir))
+    if ha_repo is not None:
+        best_ver = -1
+        best_doc: dict[str, Any] | None = None
+        for _dk, doc in ha_repo.list_documents("ard", engagement_id=engagement_id, skip_corrupt=True):
+            ver = doc.get("version")
+            if isinstance(ver, int) and not isinstance(ver, bool) and ver > best_ver:
+                best_ver = ver
+                best_doc = doc
+        return best_doc
     eng_dir = store.engagement_dir(Path(data_dir), engagement_id)
     if not eng_dir.is_dir():
         return None

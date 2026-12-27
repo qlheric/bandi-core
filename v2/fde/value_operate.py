@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from . import store
+from . import state_io, store
 from .fs_lock import atomic_write_json, process_file_lock
 
 SCORECARD_DIMENSIONS: tuple[str, ...] = (
@@ -237,7 +237,16 @@ def save_scorecard(
             "updated_by": clean_by,
             "updated_at": _now_iso(),
         }
-        atomic_write_json(path, payload, ensure_ascii=False, indent=2)
+        state_io.write_json_doc(
+            Path(data_dir),
+            namespace="value_scorecard",
+            doc_key=eid,
+            engagement_id=eid,
+            file_path=path,
+            payload=payload,
+            ensure_ascii=False,
+            indent=2,
+        )
     return {"present": True, "status": "valid", **payload}
 
 
@@ -306,22 +315,25 @@ def record_post_launch_review(
             store.load_engagement(Path(data_dir), eid)
         except ValueError as exc:
             raise ValueOperateError("not_found", f"Engagement 不存在：{eid}") from exc
-        if path.is_file():
-            for line in path.read_text(encoding="utf-8").splitlines():
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    existing = json.loads(stripped)
-                except ValueError as exc:
-                    raise ValueOperateError("corrupt", "post-launch-reviews.jsonl 已损坏") from exc
-                if isinstance(existing, dict) and existing.get("review_id") == rid:
-                    raise ValueOperateError("already_exists", f"review_id 已存在：{rid}")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        try:
+            _, prev_reviews = state_io.read_jsonl_records(
+                Path(data_dir),
+                namespace="post_launch_reviews",
+                file_path=path,
+                engagement_id=eid,
+            )
+        except state_io.StateIoError as exc:
+            raise ValueOperateError("corrupt", "post-launch-reviews.jsonl 已损坏") from exc
+        for existing in prev_reviews:
+            if existing.get("review_id") == rid:
+                raise ValueOperateError("already_exists", f"review_id 已存在：{rid}")
+        state_io.append_jsonl_record(
+            Path(data_dir),
+            namespace="post_launch_reviews",
+            file_path=path,
+            record=record,
+            engagement_id=eid,
+        )
     return record
 
 
@@ -331,11 +343,16 @@ def load_scorecard(data_dir: Path, engagement_id: str) -> dict[str, Any] | None:
         path = scorecard_path(Path(data_dir), engagement_id)
     except ValueOperateError:
         return None
-    if not path.is_file():
-        return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("engagement_id") != engagement_id:
+        raw = state_io.read_json_doc(
+            Path(data_dir),
+            namespace="value_scorecard",
+            doc_key=engagement_id,
+            file_path=path,
+        )
+        if raw is None:
+            return None
+        if raw.get("engagement_id") != engagement_id:
             raise ValueError("invalid scorecard")
         dims = _normalize_dimensions(raw.get("dimensions"))
         guardrails = raw.get("goodhart_guardrails")
@@ -359,7 +376,7 @@ def load_scorecard(data_dir: Path, engagement_id: str) -> dict[str, Any] | None:
             "updated_by": str(raw.get("updated_by") or ""),
             "updated_at": str(raw.get("updated_at") or ""),
         }
-    except (OSError, ValueError, ValueOperateError):
+    except (OSError, ValueError, ValueOperateError, state_io.StateIoError):
         return {
             "present": True,
             "status": "corrupt",
@@ -376,15 +393,17 @@ def load_post_launch_reviews(data_dir: Path, engagement_id: str) -> tuple[str, l
         path = post_launch_reviews_path(Path(data_dir), engagement_id)
     except ValueOperateError:
         return "invalid", []
-    if not path.is_file():
-        return "empty", []
     rows: list[dict[str, Any]] = []
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            item = json.loads(stripped)
+        existed, raw_rows = state_io.read_jsonl_records(
+            Path(data_dir),
+            namespace="post_launch_reviews",
+            file_path=path,
+            engagement_id=engagement_id,
+        )
+        if not existed:
+            return "empty", []
+        for item in raw_rows:
             if (
                 not isinstance(item, dict)
                 or item.get("engagement_id") != engagement_id
@@ -393,7 +412,7 @@ def load_post_launch_reviews(data_dir: Path, engagement_id: str) -> tuple[str, l
             ):
                 raise ValueError("invalid post launch review line")
             rows.append(item)
-    except (OSError, ValueError):
+    except (OSError, ValueError, state_io.StateIoError):
         return "corrupt", []
     return ("valid" if rows else "empty"), rows
 

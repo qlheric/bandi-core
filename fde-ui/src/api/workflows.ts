@@ -1,0 +1,496 @@
+import { buildJsonAuthHeaders, errorFromResponse, getJson, postJson } from '../api'
+import type {
+  AcAiReview,
+  AcWorkerJob,
+  AcWorkerJobEventsResponse,
+  AcWorkerRun,
+  AdoptionPlan,
+  AllowedWorkspacesResponse,
+  ArchaeologyResult,
+  ContextLedgerSummary,
+  DataLevel,
+  DataOpportunityMap,
+  DataOpportunitySource,
+  DecidePocContractInput,
+  DocumentIntakeResponse,
+  Evidence,
+  OperateConfig,
+  PocContract,
+  PostLaunchReview,
+  PrototypeSafePreview,
+  RecordShadowRunInput,
+  RepoIntakeResult,
+  SavePocContractInput,
+  ScorecardDimensionEntry,
+  ScorecardDimensionKey,
+  ScorecardRecord,
+  ShadowRunRecord,
+} from '../types'
+
+export async function savePocContract(
+  id: string,
+  input: SavePocContractInput,
+): Promise<{ poc_contract: PocContract }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/poc-contract`, input)
+}
+
+export async function decidePocContract(
+  id: string,
+  input: DecidePocContractInput,
+): Promise<{ poc_contract: PocContract }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/poc-contract/decide`, input)
+}
+
+export async function recordShadowRun(
+  id: string,
+  input: RecordShadowRunInput,
+): Promise<{ shadow_run: ShadowRunRecord }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/shadow-runs`, input)
+}
+
+export async function setLegalHold(
+  id: string,
+  input: { enabled: boolean; reason: string; actor?: string },
+): Promise<{
+  legal_hold: { engagement_id: string; enabled: boolean; reason: string; updated_at: string }
+}> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/legal-hold`, input)
+}
+
+export async function extractPatternTemplate(
+  id: string,
+  input: { template_id: string; name: string; owner: string; version?: string },
+): Promise<{ template: Record<string, unknown>; saved: Record<string, unknown> }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/extract-template`, input)
+}
+
+export async function saveDataOpportunityMap(
+  id: string,
+  input: { sources: DataOpportunitySource[]; summary?: string },
+): Promise<{ data_opportunity: DataOpportunityMap }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/data-opportunity`, input)
+}
+
+export async function saveScorecard(
+  id: string,
+  input: {
+    dimensions: Record<ScorecardDimensionKey, ScorecardDimensionEntry>
+    goodhart_guardrails: string[]
+    adoption_plan: AdoptionPlan
+    operate_config: OperateConfig
+  },
+): Promise<{ scorecard: ScorecardRecord }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/scorecard`, input)
+}
+
+export async function recordPostLaunchReview(
+  id: string,
+  input: {
+    review_id: string
+    window: '30d' | '60d' | '90d'
+    actual_adoption_rate: number
+    value_summary: string
+    regression_passed: boolean
+    drift_detected: boolean
+    incidents?: { p0: number; p1: number; p2: number; p3: number }
+    decision: 'continue' | 'tune' | 'rollback'
+  },
+): Promise<{ review: PostLaunchReview }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/post-launch-review`, input)
+}
+
+export async function promoteTaskToEvidence(
+  id: string,
+  taskId: string,
+  acIds?: string[],
+): Promise<{ evidence: Evidence }> {
+  const body: Record<string, unknown> = {}
+  if (acIds && acIds.length > 0) body.ac_ids = acIds
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/tasks/${encodeURIComponent(taskId)}/promote`,
+    body,
+  )
+}
+
+export async function listAllowedWorkspaces(
+  engagementId?: string,
+): Promise<AllowedWorkspacesResponse> {
+  const params = new URLSearchParams()
+  if (engagementId && engagementId.trim()) {
+    params.set('engagement_id', engagementId.trim())
+  }
+  const qs = params.toString()
+  return getJson<AllowedWorkspacesResponse>(`/api/fde/allowed-workspaces${qs ? `?${qs}` : ''}`)
+}
+
+export async function getContextLedger(id: string): Promise<{ context_ledger: ContextLedgerSummary }> {
+  return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger`)
+}
+
+export async function intakeRepo(
+  id: string,
+  input: { repo_path: string; apply?: boolean; max_files?: number },
+): Promise<{ intake_result: RepoIntakeResult }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/intake-repo`, input)
+}
+
+export async function addContextFact(
+  id: string,
+  input: { category: string; statement: string; source_refs?: string[]; linked_ac_ids?: string[] },
+): Promise<Record<string, unknown>> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/facts`, input)
+}
+
+export async function reviseContextFact(
+  id: string,
+  factId: string,
+  input: { new_statement: string; reason: string; linked_ac_ids?: string[] },
+): Promise<Record<string, unknown>> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/facts/${encodeURIComponent(factId)}/revise`,
+    input,
+  )
+}
+
+export async function addContextAssumption(
+  id: string,
+  input: { statement: string; verification_plan?: string; linked_ac_ids?: string[] },
+): Promise<Record<string, unknown>> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/assumptions`, input)
+}
+
+export async function resolveContextAssumption(
+  id: string,
+  assumptionId: string,
+  input: { action: 'promote' | 'refute'; note?: string },
+): Promise<Record<string, unknown>> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/assumptions/${encodeURIComponent(assumptionId)}/resolve`,
+    input,
+  )
+}
+
+export async function addContextQuestion(
+  id: string,
+  input: { question: string; owner?: string; severity?: 'normal' | 'high'; linked_ac_ids?: string[] },
+): Promise<Record<string, unknown>> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/questions`, input)
+}
+
+export async function resolveContextQuestion(
+  id: string,
+  questionId: string,
+  input: { resolution: string; promote_to_fact?: boolean; record_confirmed?: boolean },
+): Promise<Record<string, unknown>> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/questions/${encodeURIComponent(questionId)}/resolve`,
+    input,
+  )
+}
+
+export async function addContextConfirmed(
+  id: string,
+  input: {
+    title: string
+    decision: string
+    scope_impact?: string
+    confirmed_by?: string
+    linked_ac_ids?: string[]
+  },
+): Promise<Record<string, unknown>> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/confirmed`, input)
+}
+
+export async function addContextInterface(
+  id: string,
+  input: {
+    system_name: string
+    interface_ref: string
+    protocol: string
+    access_mode: 'read_only' | 'write_action'
+    data_level: DataLevel
+    approval_policy?: string
+    notes?: string
+  },
+): Promise<Record<string, unknown>> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/interfaces`, input)
+}
+
+export async function addContextPrototype(
+  id: string,
+  input: { title: string; artifact_ref: string; artifact_sha256?: string; notes?: string },
+): Promise<Record<string, unknown>> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/prototypes`, input)
+}
+
+export async function addContextPrototypeFeedback(
+  id: string,
+  prototypeId: string,
+  input: {
+    reviewer: string
+    summary: string
+    decision_impact?: string
+    promote_to_confirmed?: boolean
+  },
+): Promise<Record<string, unknown>> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/prototypes/${encodeURIComponent(prototypeId)}/feedback`,
+    input,
+  )
+}
+
+export async function clearContextImpactAlert(
+  id: string,
+  alertId: string,
+  note: string,
+): Promise<Record<string, unknown>> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/impacts/${encodeURIComponent(alertId)}/clear`,
+    { note },
+  )
+}
+
+export async function getAcContextPreview(
+  id: string,
+  acId: string,
+): Promise<{
+  context_preview: { context_sha256: string; prompt: string; bundle: Record<string, unknown> }
+}> {
+  return getJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/context-preview?ac_id=${encodeURIComponent(acId)}`,
+  )
+}
+
+export async function dispatchAcRun(
+  id: string,
+  input: {
+    ac_id: string
+    mode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'
+    fde_role?: string
+    instruction?: string
+    workspace?: string
+    search_query?: string
+    pinned_agent_id?: string
+    external_receipt?: Record<string, unknown>
+  },
+): Promise<{ ac_run: AcWorkerRun }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/dispatch`, input)
+}
+
+export async function reviewAcRun(
+  id: string,
+  runId: string,
+  input: {
+    decision: 'approved' | 'rejected'
+    review_note: string
+    reviewer_actor?: string
+    reviewer_agent_id?: string
+    new_open_questions?: string[]
+  },
+): Promise<{ ac_run: AcWorkerRun; synced_questions: number }> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/${encodeURIComponent(runId)}/review`,
+    input,
+  )
+}
+
+export async function promoteAcRunToEvidence(
+  id: string,
+  runId: string,
+  input?: { evidence_id?: string; kind?: string },
+): Promise<{ ac_run: AcWorkerRun; evidence: Evidence }> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/${encodeURIComponent(runId)}/promote`,
+    input ?? {},
+  )
+}
+
+export async function startAcJob(
+  id: string,
+  input: {
+    ac_id: string
+    mode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'
+    fde_role?: string
+    instruction?: string
+    workspace?: string
+    search_query?: string
+    pinned_agent_id?: string
+    external_receipt?: Record<string, unknown>
+    auto_ai_review?: boolean
+  },
+): Promise<{ job: AcWorkerJob; run_id: string }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/jobs`, input)
+}
+
+export async function listAcJobs(id: string): Promise<{ jobs: AcWorkerJob[] }> {
+  return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/jobs`)
+}
+
+export async function pollAcJobEvents(
+  id: string,
+  runId: string,
+  opts?: { after_seq?: number; wait_ms?: number; signal?: AbortSignal },
+): Promise<AcWorkerJobEventsResponse> {
+  const params = new URLSearchParams()
+  if (opts?.after_seq !== undefined) params.set('after_seq', String(opts.after_seq))
+  if (opts?.wait_ms !== undefined) params.set('wait_ms', String(opts.wait_ms))
+  const qs = params.toString()
+  return getJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/jobs/${encodeURIComponent(runId)}/events${qs ? `?${qs}` : ''}`,
+    opts?.signal,
+  )
+}
+
+export async function cancelAcJob(
+  id: string,
+  runId: string,
+): Promise<{ job: AcWorkerJob; idempotent: boolean }> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/jobs/${encodeURIComponent(runId)}/cancel`,
+    {},
+  )
+}
+
+export async function runAcAiReview(
+  id: string,
+  runId: string,
+  input?: { reviewer_agent_id?: string },
+): Promise<{ ac_run: AcWorkerRun; ai_review: AcAiReview }> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/${encodeURIComponent(runId)}/ai-review`,
+    input ?? {},
+  )
+}
+
+export async function runRepoArchaeology(
+  id: string,
+  input: { repo_path: string; apply?: boolean; generate_ard_draft?: boolean; max_files?: number },
+): Promise<{ archaeology: ArchaeologyResult }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/archaeology`, input)
+}
+
+export async function getPrototypeSafePreview(
+  id: string,
+  prototypeId: string,
+): Promise<{ preview: PrototypeSafePreview }> {
+  return getJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/context-ledger/prototypes/${encodeURIComponent(prototypeId)}/preview`,
+  )
+}
+
+export async function downloadHandoverBundleZip(
+  id: string,
+  includeInternal = false,
+): Promise<{ filename: string; bytes: number }> {
+  const headers = buildJsonAuthHeaders()
+  const res = await fetch(
+    `/api/fde/engagements/${encodeURIComponent(id)}/handover-bundle/download`,
+    {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers,
+      body: JSON.stringify({ include_internal: includeInternal }),
+    },
+  )
+  if (!res.ok) {
+    throw await errorFromResponse(res)
+  }
+  const blob = await res.blob()
+  const filename = `bandi-handover-${id}.zip`
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+  return { filename, bytes: blob.size }
+}
+
+export async function recordL3Acceptance(
+  id: string,
+  input: {
+    review_track: 'domain_replay' | 'dba_readiness'
+    replay_evidence_id: string
+    replay_evidence_sha256: string
+    replay_dataset_sha256: string
+    submitted_by: string
+    reviewer: string
+    reviewer_role: string
+    notes?: string
+  },
+): Promise<{ l3_acceptance: Record<string, unknown> }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/l3-acceptance`, input)
+}
+
+export async function renegotiateChangeQuota(
+  id: string,
+  input: {
+    new_max_free_changes: number
+    approved_by_client: string
+    sow_amendment_ref: string
+    reason: string
+  },
+): Promise<{ change_quota: Record<string, unknown> }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/change-quota/renegotiate`, input)
+}
+
+export interface CopilotCitation {
+  kind: string
+  ref: string
+  detail: string
+}
+
+export interface CopilotSuggestedAction {
+  action_id: string
+  label: string
+  target_view: 'overview' | 'ard' | 'evidence' | 'admin'
+  reason: string
+  requires_human_confirm: boolean
+  drawer?: 'readonly_tools' | 'quick_wizard' | ''
+}
+
+export interface CopilotQuickPrompt {
+  id: string
+  label: string
+  question: string
+}
+
+export interface CopilotAnswer {
+  schema_version: string
+  engagement_id: string
+  engine: string
+  llm_required: boolean
+  data_level: string
+  intent: string
+  write_action_blocked: boolean
+  question_scrubbed: string
+  answer: string
+  citations: CopilotCitation[]
+  suggested_actions: CopilotSuggestedAction[]
+  quick_prompts: CopilotQuickPrompt[]
+  actor: string
+  answered_at: string
+}
+
+export async function askFdeCopilot(
+  id: string,
+  question: string,
+): Promise<{ copilot: CopilotAnswer }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/copilot/ask`, { question })
+}
+
+export async function intakeDocument(
+  id: string,
+  input: {
+    filename?: string
+    content_base64?: string
+    workspace_dir?: string
+    rel_path?: string
+    apply_to_ledger?: boolean
+    title?: string
+  },
+): Promise<DocumentIntakeResponse> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/intake/document`, input)
+}

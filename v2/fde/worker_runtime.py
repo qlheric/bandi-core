@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from . import ac_worker, dispatch_bridge, plugin_mount, store, worker_spi
+from . import ac_worker, dispatch_bridge, plugin_mount, state_io, store, worker_spi
 from .fs_lock import atomic_write_json, atomic_write_text, process_file_lock
 
 WORKER_MAX_WORKERS_ENV = "BANDI_WORKER_MAX_WORKERS"
@@ -750,21 +750,54 @@ class WorkerRuntime:
                 return
 
             eng_dir = store.engagement_dir(self.data_dir, eid)
+            raw_summary_text = str(receipt.get("summary") or "")
+            if spec.mode == "local_readonly_loop":
+                findings = ac_worker._parse_three_state_from_text(str(receipt.get("raw_output") or ""))
+            else:
+                findings = receipt.get("findings") or {"facts_cited": [], "assumptions": [], "open_questions": []}
+            facts_list = [str(x) for x in list(findings.get("facts_cited") or [])[:20]]
+            assump_list = [str(x) for x in list(findings.get("assumptions") or [])[:20]]
+            open_q_list = [str(x) for x in list(findings.get("open_questions") or [])[:20]]
+
+            # v3.6.0（DSH 红队 #5）：异步作业主入口与同步派单对齐，对 external_cli_receipt 与 local_readonly_loop 产出统一过执行层防注入
+            from . import edge_bridge as fde_edge_bridge
+
             if spec.mode == "external_cli_receipt":
+                combined_ext = "\n".join([raw_summary_text, *facts_list, *assump_list, *open_q_list])
+                ext_guard = fde_edge_bridge.scan_and_neutralize_text(combined_ext, source="ac_worker", record_metric=True)
+                if ext_guard["injection_guard"].get("verdict") == "blocked_sanitized":
+                    raw_summary_text = fde_edge_bridge.neutralize_high_risk_text(raw_summary_text)
+                    facts_list = [fde_edge_bridge.neutralize_high_risk_text(x) for x in facts_list]
+                    assump_list = [fde_edge_bridge.neutralize_high_risk_text(x) for x in assump_list]
+                    open_q_list = [fde_edge_bridge.neutralize_high_risk_text(x) for x in open_q_list]
                 artifact_ref = str(receipt.get("artifact_ref") or "")
                 artifact_sha = str(receipt.get("artifact_sha256") or "")
                 artifact_verification = str(receipt.get("artifact_verification") or "declared_external_unverified")
             else:
                 artifact_ref = f"{ac_worker.AC_RUNS_DIR}/{run_id}.artifact.md"
                 artifact_content = str(receipt.get("artifact_content") or "")
-                atomic_write_text(eng_dir / artifact_ref, artifact_content)
-                artifact_sha = str(receipt.get("artifact_sha256") or "")
+                if spec.mode == "local_readonly_loop":
+                    art_guard = fde_edge_bridge.scan_and_neutralize_text(
+                        artifact_content,
+                        source="ac_worker",
+                        record_metric=True,
+                    )
+                    if art_guard["injection_guard"].get("verdict") == "blocked_sanitized":
+                        artifact_content = str(art_guard["text"])
+                        raw_summary_text = fde_edge_bridge.neutralize_high_risk_text(raw_summary_text)
+                        facts_list = [fde_edge_bridge.neutralize_high_risk_text(x) for x in facts_list]
+                        assump_list = [fde_edge_bridge.neutralize_high_risk_text(x) for x in assump_list]
+                        open_q_list = [fde_edge_bridge.neutralize_high_risk_text(x) for x in open_q_list]
+                blob_meta = state_io.put_verified_blob(
+                    self.data_dir,
+                    blob_namespace=ac_worker.AC_ARTIFACT_BLOB_NS,
+                    blob_key=ac_worker._artifact_blob_key(eid, artifact_ref),
+                    raw_bytes=artifact_content.encode("utf-8"),
+                    file_path=eng_dir / artifact_ref,
+                    content_type="text/markdown; charset=utf-8",
+                )
+                artifact_sha = str(blob_meta["sha256"])
                 artifact_verification = str(receipt.get("artifact_verification") or "local_disk_hashed")
-
-            if spec.mode == "local_readonly_loop":
-                findings = ac_worker._parse_three_state_from_text(str(receipt.get("raw_output") or ""))
-            else:
-                findings = receipt.get("findings") or {"facts_cited": [], "assumptions": [], "open_questions": []}
 
             context_seeded = {
                 "facts_count": len(ctx_pack["bundle"].get("active_business_facts") or []),
@@ -788,14 +821,14 @@ class WorkerRuntime:
                 "context_sha256": spec.context_sha256,
                 "context_seeded": context_seeded,
                 "status": "completed" if rec_status == "completed" else "failed",
-                "summary": str(receipt.get("summary") or ""),
+                "summary": raw_summary_text,
                 "artifact_ref": artifact_ref,
                 "artifact_sha256": artifact_sha,
                 "artifact_verification": artifact_verification,
                 "findings": {
-                    "facts_cited": list(findings.get("facts_cited") or [])[:20],
-                    "assumptions": list(findings.get("assumptions") or [])[:20],
-                    "open_questions": list(findings.get("open_questions") or [])[:20],
+                    "facts_cited": facts_list,
+                    "assumptions": assump_list,
+                    "open_questions": open_q_list,
                 },
                 "tool_trace": list(receipt.get("tool_trace") or [])[:30],
                 "review": None,
@@ -937,11 +970,14 @@ class WorkerRuntime:
     def _mark_ac_run_cancelled(self, eid: str, run_id: str) -> None:
         """若取消落在产物已落盘之后，强制将未复核的 ac_run 记录降级为 cancelled，阻断复核与晋升。"""
         run_file = ac_worker._run_path(self.data_dir, eid, run_id)
-        if not run_file.is_file():
-            return
         try:
             with process_file_lock(store._fde_lock_path(run_file)):
-                record = json.loads(run_file.read_text(encoding="utf-8"))
+                record = state_io.read_json_doc(
+                    self.data_dir,
+                    namespace="ac_run_doc",
+                    doc_key=f"{eid}:{run_id}",
+                    file_path=run_file,
+                )
                 if not isinstance(record, dict):
                     return
                 if record.get("review") or record.get("promoted_evidence_id"):
@@ -950,8 +986,17 @@ class WorkerRuntime:
                     return
                 record["status"] = "cancelled"
                 record["execution_sha256"] = ac_worker._canonical_sha256(ac_worker._execution_core(record))
-                atomic_write_json(run_file, record, ensure_ascii=False, indent=2)
-        except (OSError, ValueError):
+                state_io.write_json_doc(
+                    self.data_dir,
+                    namespace="ac_run_doc",
+                    doc_key=f"{eid}:{run_id}",
+                    engagement_id=eid,
+                    file_path=run_file,
+                    payload=record,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+        except (OSError, ValueError, state_io.StateIoError):
             pass
 
     def _mark_cancelled(self, eid: str, run_id: str) -> None:

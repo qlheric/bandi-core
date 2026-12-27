@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import template_catalog, template_store
+from . import state_io, template_catalog, template_store
 from .fs_lock import atomic_write_json
 
 # v1.0.0 GA：严格 SemVer（禁止前导零与超大整数）
@@ -238,8 +238,18 @@ def record_promotion_review(
             "reviewed_at": _now_iso(),
         }
         path = _review_attestation_path(data_dir, tid, bver, clean_target)
-        atomic_write_json(path, review_doc, sort_keys=True, ensure_ascii=False, indent=2)
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        review_key = path.stem
+        raw_bytes = (
+            json.dumps(review_doc, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+        digest = state_io.write_raw_bytes_doc(
+            Path(data_dir),
+            namespace="template_promotion_review",
+            doc_key=review_key,
+            engagement_id=state_io.GLOBAL_SCOPE_EID,
+            file_path=path,
+            raw_bytes=raw_bytes,
+        )
     return {**review_doc, "attestation_sha256": digest}
 
 
@@ -392,11 +402,19 @@ def promote_template_level(
         att_path = _review_attestation_path(data_dir, tid, str(base["version"]), clean_target)
         attestation_mode = "lead_recorded_independent_ref"
         attestation_sha = ""
-        if att_path.is_file():
+        try:
+            raw_att = state_io.read_raw_bytes_doc(
+                Path(data_dir),
+                namespace="template_promotion_review",
+                doc_key=att_path.stem,
+                file_path=att_path,
+            )
+        except state_io.StateIoError as exc:
+            raise TemplateLifecycleError("corrupt", "独立复核审批凭证损坏") from exc
+        if raw_att is not None:
             try:
-                raw_att = att_path.read_bytes()
                 att = json.loads(raw_att.decode("utf-8"))
-            except (OSError, ValueError) as exc:
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
                 raise TemplateLifecycleError("corrupt", "独立复核审批凭证损坏") from exc
             if (
                 att.get("decision") == "approved"

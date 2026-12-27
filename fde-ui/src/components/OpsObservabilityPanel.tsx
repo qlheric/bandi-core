@@ -59,7 +59,7 @@ function triggerBase64ZipDownload(filename: string, b64: string): void {
 }
 
 /**
- * v3.5.0 生产运维、MCP 四眼审批、Part 11 周期留痕复核、A2A 只读名片与 Rust 边缘验真中心。
+ * v3.6.0 生产运维、全状态域零共享盘 HA 覆盖、执行层防注入态势、MCP 四眼审批、Part 11 周期留痕复核、A2A 只读名片与 Rust 边缘验真中心。
  * 严格懒加载于 GlobalGovernanceView，内部采用固定高度滚动槽位 `.ops-pane-shell` 消除 Tab 切换导致的垂直布局偏移（CLS ≈ 0）。
  */
 export function OpsObservabilityPanel({
@@ -298,9 +298,9 @@ export function OpsObservabilityPanel({
   return (
     <Panel
       id="panel-ops-observability"
-      kicker="OPS · V3.5"
-      title="生产运维 · 灾备演练 · MCP 四眼审批 · Part 11 留痕与 Rust 验真中心"
-      action={<span className="pill">v3.5.0 · 零布局抖动</span>}
+      kicker="OPS · V3.6"
+      title="生产运维 · 全域零共享盘 HA · 防注入态势 · MCP 四眼审批与 Rust 验真中心"
+      action={<span className="pill">v3.6.0 · 零布局抖动</span>}
     >
       <div className="ops-tabs" role="tablist" aria-label="生产运维工作台" data-testid="ops-observability-panel">
         <button
@@ -345,10 +345,13 @@ export function OpsObservabilityPanel({
           role="tab"
           aria-selected={tab === 'edge'}
           className={`ops-tab ${tab === 'edge' ? 'is-active' : ''}`}
-          onClick={() => setTab('edge')}
+          onClick={() => {
+            setTab('edge')
+            if (!haStatus && !haBusy) loadHa()
+          }}
           data-testid="ops-tab-edge"
         >
-          Edge 诊断与验包
+          Edge 防注入与验包
         </button>
         <button
           type="button"
@@ -435,6 +438,39 @@ export function OpsObservabilityPanel({
                   {haStatus.edge_doctor?.summary.warned ?? 0} / 失败 {haStatus.edge_doctor?.summary.failed ?? 0}
                 </p>
               </div>
+              {(() => {
+                const cov = haStatus.ha_domain_coverage ?? haStatus.storage.ha_domain_coverage
+                if (!cov) return null
+                return (
+                  <div className="ops-card" data-testid="ops-ha-coverage-card">
+                    <strong>全域持久化状态 HA 零共享盘覆盖矩阵</strong>
+                    <div className="ops-chips">
+                      <span className="pill pill--ok">
+                        HA 覆盖：{cov.ha_wired_domains}/{cov.total_persistent_domains}（{cov.coverage_percent}%）
+                      </span>
+                      <span className={`pill ${cov.zero_shared_disk_ready ? 'pill--ok' : 'pill--warn'}`}>
+                        {cov.zero_shared_disk_ready ? '真·零共享盘就绪 (PG + S3)' : `当前 ${cov.storage_backend} + ${cov.blob_backend}`}
+                      </span>
+                      <span className="pill">
+                        BlobStore 卸载域：{cov.blob_offloaded_domains.length} 项
+                      </span>
+                    </div>
+                    <p className="note">{cov.zero_shared_disk_note}</p>
+                    {cov.domains && cov.domains.length > 0 && (
+                      <details className="mt-sm">
+                        <summary className="note">查看 {cov.domains.length} 个状态域接线清单</summary>
+                        <div className="ops-chips mt-sm">
+                          {cov.domains.map((d) => (
+                            <span className="pill" key={d.domain_id} title={`${d.module} (${d.kind}/${d.scope})`}>
+                              {d.domain_id}{d.blob_offload ? ' · Blob' : ''}
+                            </span>
+                          ))}
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                )
+              })()}
             </div>
           )}
         </div>
@@ -715,9 +751,54 @@ export function OpsObservabilityPanel({
 
       {tab === 'edge' && (
         <div className="ops-pane" data-testid="ops-pane-edge">
+          {uiMode === 'guided' && <p className="note">{GUIDED_TOOLTIPS.injection_guard}</p>}
           <div className="ops-grid">
+            <div className="ops-card" data-testid="ops-injection-guard-card">
+              <strong>执行层间接提示注入防御态势（Rust Edge v2.3.0）</strong>
+              <p className="note">
+                双分级扫描（高危隐藏字符/边界逃逸实时中和 · 中危仅告警 · 正常安全文档零误报），已接入 Docling 摄取、仓库考古与 AC Worker 上下文三入口。
+              </p>
+              <div className="ops-actions">
+                <button
+                  type="button"
+                  className="admin-btn"
+                  disabled={haBusy}
+                  onClick={loadHa}
+                  data-testid="ops-refresh-injection-btn"
+                >
+                  {haBusy ? '刷新中…' : '刷新防注入遥测'}
+                </button>
+              </div>
+              {haStatus?.injection_guard && (
+                <div className="mt-sm">
+                  <div className="ops-chips">
+                    <span className="pill pill--ok">
+                      扫描引擎：{haStatus.injection_guard.edge_engine}
+                    </span>
+                    <span className="pill">累计扫描：{haStatus.injection_guard.scans_total}</span>
+                    <span
+                      className={`pill ${haStatus.injection_guard.blocked_sanitized_total > 0 ? 'pill--warn' : 'pill--ok'}`}
+                    >
+                      高危中和：{haStatus.injection_guard.blocked_sanitized_total}
+                    </span>
+                    <span className="pill">中危告警：{haStatus.injection_guard.warn_total}</span>
+                    <span className="pill pill--ok">洁净放行：{haStatus.injection_guard.clean_total}</span>
+                  </div>
+                  {Object.keys(haStatus.injection_guard.by_source ?? {}).length > 0 && (
+                    <div className="ops-chips mt-sm">
+                      {Object.entries(haStatus.injection_guard.by_source).map(([src, cnt]) => (
+                        <span className="pill" key={src}>
+                          {src}: {cnt}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             <div className="ops-card">
-              <strong>一键导出脱敏现场诊断包（Rust Edge v2.2.1）</strong>
+              <strong>一键导出脱敏现场诊断包（Rust Edge v2.3.0）</strong>
               <p className="note">
                 自动剥离客户事件账本、凭据与多行 PEM 私钥；若服务器配置了专用签名键，自动附带 RFC 2104 HMAC-SHA256 防篡改签名。
               </p>
