@@ -709,8 +709,8 @@
           "line": 420
         },
         {
-          "file": "fde-ui/src/types.ts",
-          "line": 830
+          "file": "fde-ui/src/types/plugins.ts",
+          "line": 1
         }
       ],
       "testIds": [
@@ -1766,7 +1766,7 @@
         },
         {
           "file": "fde-ui/src/api.ts",
-          "line": 767
+          "line": 565
         },
         {
           "file": "fde-ui/src/types.ts",
@@ -1840,7 +1840,7 @@
         },
         {
           "file": "v2/fde/external_receipts.py",
-          "line": 1300
+          "line": 736
         },
         {
           "file": "v2/fde/ac_worker.py",
@@ -2262,7 +2262,7 @@
         }
       ],
       "testIds": [
-        "test_state_io_registry_covers_all_persistent_domains_without_duplicates",
+        "test_persistent_state_registry_uniqueness_and_coverage_report",
         "test_all_18_domains_roam_across_zero_shared_disk_pods_with_s3_blob_offload",
         "test_scan_injection_dual_engine_parity_and_negative_controls",
         "test_execution_layer_wiring_docling_repo_intake_ac_worker_and_metrics",
