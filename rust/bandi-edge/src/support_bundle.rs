@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use crate::doctor::run_doctor;
 use crate::json_util::{json_bool, json_str, json_u64, JsonValue};
 use crate::pii_scan::{contains_abs_path, contains_cn_id, contains_cn_phone, contains_email, contains_secret_token};
-use crate::sha256::{crc32, sha256_hex};
+use crate::sha256::{crc32, hmac_sha256_hex, sha256_hex};
 
 const MAX_LOG_FILES: usize = 24;
 const MAX_TAIL_BYTES: usize = 32 * 1024;
@@ -236,6 +236,7 @@ pub fn run_support_bundle(
     ports: &[u16],
     airgap_mode: bool,
     version: &str,
+    hmac_key: Option<&[u8]>,
 ) -> Result<JsonValue, String> {
     let report = run_doctor(Some(data_dir), ports, airgap_mode, version);
     let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -280,6 +281,10 @@ pub fn run_support_bundle(
     let files_json_str = JsonValue::Object(files_meta.clone()).to_canonical_json();
     let bundle_sha = sha256_hex(files_json_str.as_bytes());
 
+    let hmac_sig = hmac_key
+        .filter(|k| !k.is_empty())
+        .map(|k| hmac_sha256_hex(k, bundle_sha.as_bytes()));
+
     let mut manifest = BTreeMap::new();
     manifest.insert("schema_version".to_string(), json_str("bandi-support-bundle/1.0"));
     manifest.insert("engine".to_string(), json_str("rust_bandi_edge"));
@@ -288,6 +293,11 @@ pub fn run_support_bundle(
     manifest.insert("redacted_lines".to_string(), json_u64(total_redacted_lines as u64));
     manifest.insert("file_count".to_string(), json_u64(entries.len() as u64));
     manifest.insert("bundle_sha256".to_string(), json_str(&bundle_sha));
+    manifest.insert("signed".to_string(), json_bool(hmac_sig.is_some()));
+    if let Some(ref sig) = hmac_sig {
+        manifest.insert("hmac_alg".to_string(), json_str("HMAC-SHA256"));
+        manifest.insert("bundle_hmac_sha256".to_string(), json_str(sig));
+    }
     manifest.insert("files".to_string(), JsonValue::Object(files_meta));
 
     entries.insert(
@@ -307,6 +317,11 @@ pub fn run_support_bundle(
     summary.insert("logs_collected".to_string(), json_u64(logs.len() as u64));
     summary.insert("redacted_lines".to_string(), json_u64(total_redacted_lines as u64));
     summary.insert("bundle_sha256".to_string(), json_str(&bundle_sha));
+    summary.insert("signed".to_string(), json_bool(hmac_sig.is_some()));
+    if let Some(ref sig) = hmac_sig {
+        summary.insert("hmac_alg".to_string(), json_str("HMAC-SHA256"));
+        summary.insert("bundle_hmac_sha256".to_string(), json_str(sig));
+    }
     summary.insert("zip_bytes".to_string(), json_u64(zip_bytes));
     Ok(JsonValue::Object(summary))
 }
@@ -346,12 +361,16 @@ mod tests {
         fs::write(base.join("token"), "raw-token-must-never-enter-zip\n").unwrap();
 
         let out_zip = base.join("support.zip");
-        let res = run_support_bundle(&base, &out_zip, &[], false, "2.1.0").unwrap();
+        let hmac_secret = b"unit-test-hmac-signing-key";
+        let res = run_support_bundle(&base, &out_zip, &[], false, "2.2.0", Some(hmac_secret)).unwrap();
         let raw_zip = fs::read(&out_zip).unwrap();
         let raw_str = String::from_utf8_lossy(&raw_zip);
         assert!(raw_str.starts_with("PK\x03\x04"));
         assert!(raw_str.contains("doctor-report.json"));
         assert!(raw_str.contains("support-manifest.json"));
+        assert!(raw_str.contains("\"signed\":true"));
+        assert!(raw_str.contains("\"hmac_alg\":\"HMAC-SHA256\""));
+        assert!(!raw_str.contains("unit-test-hmac-signing-key"));
         assert!(raw_str.contains("[REDACTED_SENSITIVE_LINE]"));
         assert!(raw_str.contains("INFO after pem ok"));
         assert!(!raw_str.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"));
@@ -362,6 +381,7 @@ mod tests {
         assert!(!raw_str.contains("super-secret-value"));
         assert!(!raw_str.contains("raw-token-must-never-enter-zip"));
         assert!(res.to_canonical_json().contains("\"ok\":true"));
+        assert!(res.to_canonical_json().contains("\"signed\":true"));
 
         let _ = fs::remove_dir_all(&base);
     }

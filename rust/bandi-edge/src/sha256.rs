@@ -58,7 +58,7 @@ impl Sha256 {
         }
     }
 
-    pub fn finalize_hex(mut self) -> String {
+    pub fn finalize_bytes(mut self) -> [u8; 32] {
         let bit_len = self.total_len.wrapping_mul(8);
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -77,12 +77,16 @@ impl Sha256 {
         let block = self.buf;
         self.compress(&block);
 
-        let mut out = String::with_capacity(64);
-        for word in &self.state {
-            use std::fmt::Write;
-            let _ = write!(&mut out, "{:08x}", word);
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            let bytes = word.to_be_bytes();
+            out[i * 4..i * 4 + 4].copy_from_slice(&bytes);
         }
         out
+    }
+
+    pub fn finalize_hex(self) -> String {
+        bytes_to_hex(&self.finalize_bytes())
     }
 
     fn compress(&mut self, block: &[u8; 64]) {
@@ -138,10 +142,49 @@ impl Sha256 {
     }
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{:02x}", b);
+    }
+    out
+}
+
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(data);
-    h.finalize_hex()
+    h.finalize_bytes()
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    bytes_to_hex(&sha256_bytes(data))
+}
+
+/// Pure safe Rust RFC 2104 HMAC-SHA256 (0 external crates).
+pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256_bytes(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut i_pad = [0u8; 64];
+    let mut o_pad = [0u8; 64];
+    for i in 0..64 {
+        i_pad[i] = key_block[i] ^ 0x36;
+        o_pad[i] = key_block[i] ^ 0x5c;
+    }
+    let mut inner = Sha256::new();
+    inner.update(&i_pad);
+    inner.update(msg);
+    let inner_digest = inner.finalize_bytes();
+
+    let mut outer = Sha256::new();
+    outer.update(&o_pad);
+    outer.update(&inner_digest);
+    outer.finalize_hex()
 }
 
 pub fn crc32(data: &[u8]) -> u32 {
@@ -173,6 +216,28 @@ mod tests {
         assert_eq!(
             sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn rfc4231_hmac_sha256_vectors() {
+        // RFC 4231 Test Case 1
+        assert_eq!(
+            hmac_sha256_hex(&[0x0b; 20], b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // RFC 4231 Test Case 2
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Key > 64 bytes (RFC 4231 Test Case 6)
+        assert_eq!(
+            hmac_sha256_hex(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
     }
 

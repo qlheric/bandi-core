@@ -1,4 +1,4 @@
-{{- if not .Values.storage.existingClaim }}
+{{- if and (or (eq .Values.storageBackend "file") .Values.storage.enabled) (not .Values.storage.existingClaim) }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

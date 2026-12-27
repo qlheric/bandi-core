@@ -7,6 +7,22 @@ metadata:
 data:
   BANDI_ALLOW_CONTAINER_BIND: "1"
   BANDI_DATA_DIR: "/var/lib/bandi"
+  BANDI_EDGE_BIN: "/app/bin/bandi-edge"
+  BANDI_STORAGE_BACKEND: {{ .Values.storageBackend | default "postgres" | quote }}
+  BANDI_PG_POOL_ENABLED: {{ .Values.postgres.poolEnabled | default "1" | quote }}
+  BANDI_PG_POOL_MIN: {{ .Values.postgres.poolMin | default "2" | quote }}
+  BANDI_PG_POOL_MAX: {{ .Values.postgres.poolMax | default "8" | quote }}
+  BANDI_PG_POOL_TIMEOUT_S: {{ .Values.postgres.poolTimeoutSeconds | default "10" | quote }}
+  BANDI_PG_STATEMENT_TIMEOUT_MS: {{ .Values.postgres.statementTimeoutMs | default "15000" | quote }}
+  BANDI_BLOB_BACKEND: {{ .Values.blobStore.backend | default "local" | quote }}
+  BANDI_S3_ENDPOINT: {{ .Values.blobStore.s3Endpoint | default "" | quote }}
+  BANDI_S3_BUCKET: {{ .Values.blobStore.s3Bucket | default "" | quote }}
+  BANDI_MCP_RESOURCE_URL: {{ .Values.mcp.resourceUrl | default "" | quote }}
+  BANDI_MCP_ALLOWED_ORIGINS: {{ .Values.mcp.allowedOrigins | default "" | quote }}
+  BANDI_OTEL_ENABLED: {{ .Values.otel.enabled | default "1" | quote }}
+  BANDI_AIRGAP_MODE: {{ .Values.airgap.mode | default "0" | quote }}
+  BANDI_SIEM_WEBHOOK_URL: {{ .Values.siem.webhookUrl | default "" | quote }}
+  BANDI_SIEM_QUEUE_MAX: {{ .Values.siem.queueMax | default "256" | quote }}
   BANDI_STRICT_CLOUD_DATA_LEVEL: {{ .Values.config.strictCloudDataLevel | quote }}
   BANDI_FDE_INDEX_AUTO_REFRESH: {{ .Values.config.indexAutoRefresh | quote }}
   BANDI_CONSOLE_TOKEN_FILE: "/run/secrets/bandi/console-token"

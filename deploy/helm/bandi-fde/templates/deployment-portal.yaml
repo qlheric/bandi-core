@@ -45,13 +45,17 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.portal.port }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "bandi-fde.fullname" . }}-config
+          {{- if eq .Values.storageBackend "postgres" }}
           env:
-            - name: BANDI_ALLOW_CONTAINER_BIND
-              value: "1"
-            - name: PORTAL_COOKIE_SECURE
-              value: {{ .Values.config.portalCookieSecure | quote }}
-            - name: PORTAL_TRUST_PROXY
-              value: {{ .Values.config.portalTrustProxy | quote }}
+            - name: BANDI_POSTGRES_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecretName }}
+                  key: {{ .Values.secrets.postgresDsnKey | default "postgres-dsn" }}
+          {{- end }}
           securityContext:
             runAsNonRoot: true
             readOnlyRootFilesystem: {{ .Values.securityContext.readOnlyRootFilesystem }}
@@ -80,8 +84,13 @@ spec:
               mountPath: /tmp
       volumes:
         - name: data
+          {{- if or (eq .Values.storageBackend "file") .Values.storage.enabled }}
           persistentVolumeClaim:
             claimName: {{ include "bandi-fde.claimName" . }}
+          {{- else }}
+          emptyDir:
+            sizeLimit: 256Mi
+          {{- end }}
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi

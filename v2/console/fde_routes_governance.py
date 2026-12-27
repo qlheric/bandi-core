@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import base64
 import hashlib
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import tempfile
 import time
 from typing import Any, Mapping
 import uuid
+import zipfile
 
 from v2.console import auth as console_auth_mod
 from v2.fde import agent_routing as fde_agent_routing_mod
@@ -18,6 +20,7 @@ from v2.fde import airgap_ops as fde_airgap_mod
 from v2.fde import capability_packs as fde_cap_packs_mod
 from v2.fde import data_lifecycle as fde_lifecycle_ops_mod
 from v2.fde import dispatch_bridge as fde_dispatch_mod
+from v2.fde import edge_bridge as fde_edge_mod
 from v2.fde import secret_provider as fde_secret_mod
 from v2.fde import sso_oidc as fde_sso_mod
 from v2.fde import team_auth as fde_team_auth_mod
@@ -308,12 +311,153 @@ def serve_system_backup_drill(handler: Any) -> None:
                 "file_count": bk["file_count"],
                 "bundle_sha256": bk["bundle_sha256"],
                 "bytes": out_zip.stat().st_size,
+                "format_version": int(bk.get("format_version") or 1),
+                "storage_backend": str(bk.get("storage_backend") or "file"),
+                "table_counts": dict(bk.get("table_counts") or {}),
             },
             "drill": {
                 "drill_passed": drill["drill_passed"],
                 "restored_engagements": drill["restored_engagements"],
                 "corrupt_items": drill["corrupt_items"],
+                "format_version": int(drill.get("format_version") or 1),
+                "storage_backend": str(drill.get("storage_backend") or "file"),
+                "table_counts": dict(drill.get("table_counts") or {}),
             },
+        },
+    )
+
+
+def serve_system_support_bundle(handler: Any, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/system/support-bundle` —— 生成脱敏排障支持包并可附带 HMAC-SHA256 签名（仅 lead/admin）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.system.support_bundle"
+    write_log = handler.app.get_write_log()
+    if not actor_ctx.can_emergency_lead:
+        write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"scope": "system"},
+            result=_WRITE_LOG_MODULE.RESULT_DENIED,
+            error="lead_role_required",
+        )
+        handler._send_coded_error(403, "forbidden", "仅 fde_lead / tenant_admin 可导出脱敏诊断支持包")
+        return
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"scope": "system"},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    data_dir = Path(handler.app.data_dir)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    airgap_flag = bool(
+        data.get("airgap")
+        if "airgap" in data
+        else str(os.environ.get("BANDI_AIRGAP_MODE", "") or "").strip().lower() in ("1", "true", "yes", "on")
+    )
+    # 严禁客户端传入任意环境变量名（防密钥枚举 oracle），仅允许固定专用签名键
+    sign_requested = bool(data.get("sign", True))
+    hmac_env = fde_edge_mod.SUPPORT_BUNDLE_HMAC_KEY_ENV if sign_requested else ""
+    tmp_dir = Path(tempfile.mkdtemp(prefix="bandi-sb-api-"))
+    try:
+        out_zip = tmp_dir / f"bandi-support-{stamp}.zip"
+        summary = fde_edge_mod.build_edge_support_bundle(
+            data_dir,
+            out_zip,
+            airgap=airgap_flag,
+            hmac_key_env=hmac_env,
+        )
+        raw_bytes = out_zip.read_bytes()
+        if len(raw_bytes) > 8 * 1024 * 1024:
+            handler._finish_write_log(write_log, entry_id, action, started, "error", "bundle_too_large")
+            handler._send_coded_error(413, "bundle_too_large", "支持包超出 8 MiB 下载上限")
+            return
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+    except OSError:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+        handler._send_coded_error(500, "io_error", "生成支持包失败")
+        return
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"filename": f"bandi-support-{stamp}.zip", "engine": summary.get("engine"), "signed": bool(summary.get("signed"))},
+    )
+    handler._send_json(
+        200,
+        {
+            "filename": f"bandi-support-{stamp}.zip",
+            "support_bundle": summary,
+            "content_base64": b64,
+        },
+    )
+
+
+def serve_system_verify_archive(handler: Any, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/system/verify-archive` —— 离线验真上传的合规包、气隙包或 HA 逻辑备份 ZIP（只读无落盘副作用）。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    _actor_context(handler, require_write=False)
+    raw_b64 = str(data.get("content_base64") or "").strip()
+    filename = str(data.get("filename") or "archive.zip").strip()[:120]
+    if not raw_b64:
+        handler._send_coded_error(400, "invalid", "缺少 content_base64 归档内容")
+        return
+    try:
+        raw_bytes = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError):
+        handler._send_coded_error(400, "invalid_base64", "归档内容不是合法 Base64")
+        return
+    if not raw_bytes or len(raw_bytes) > 12 * 1024 * 1024:
+        handler._send_coded_error(413, "payload_too_large", "待验真归档大小必须在 1 字节至 12 MiB 之间")
+        return
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="bandi-verify-api-"))
+    try:
+        tmp_zip = tmp_dir / "upload.zip"
+        tmp_zip.write_bytes(raw_bytes)
+        try:
+            with zipfile.ZipFile(tmp_zip, "r") as zf:
+                names = set(zf.namelist())
+        except zipfile.BadZipFile:
+            handler._send_json(
+                200,
+                {
+                    "filename": filename,
+                    "kind": "invalid_zip",
+                    "verification": {"ok": False, "valid": False, "code": "corrupt", "error": "文件不是合法 ZIP 归档"},
+                },
+            )
+            return
+
+        if fde_airgap_mod.BACKUP_MANIFEST in names:
+            kind = "backup"
+            verdict = fde_edge_mod.verify_backup_archive(tmp_zip)
+        elif fde_airgap_mod.AIRGAP_MANIFEST in names:
+            kind = "airgap"
+            try:
+                verdict = {"ok": True, "valid": True, "engine": "python_airgap", **fde_airgap_mod.verify_airgap_bundle(tmp_zip)}
+            except fde_airgap_mod.AirgapOpsError as exc:
+                verdict = {"ok": False, "valid": False, "engine": "python_airgap", "code": exc.code, "error": str(exc)}
+        else:
+            kind = "compliance_pack"
+            verdict = fde_edge_mod.verify_compliance_bundle(tmp_zip)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    handler._send_json(
+        200,
+        {
+            "filename": filename,
+            "kind": kind,
+            "verification": verdict,
         },
     )
 
@@ -460,6 +604,12 @@ def handle_governance_write(handler: Any, parts: list[str], body: Mapping[str, A
         return True
     if parts == ["fde", "system", "backup"]:
         serve_system_backup_drill(handler)
+        return True
+    if parts == ["fde", "system", "support-bundle"]:
+        serve_system_support_bundle(handler, body)
+        return True
+    if parts == ["fde", "system", "verify-archive"]:
+        serve_system_verify_archive(handler, body)
         return True
     if parts == ["fde", "agents"]:
         serve_agent_register(handler, body)

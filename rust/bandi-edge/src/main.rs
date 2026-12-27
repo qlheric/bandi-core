@@ -10,12 +10,16 @@
 //! - `bandi-edge wasm-inspect <module.wasm>`
 //! - `bandi-edge wasm-exec <module.wasm> --func <name> [--args 1,2] [--input-file <path>] [--fuel N]`
 //! - `bandi-edge doctor [--data-dir <path>] [--ports 18086,18087] [--airgap] [--format json|text] [--no-color]`
-//! - `bandi-edge support-bundle --data-dir <path> --out <zip_path> [--ports 18086,18087] [--airgap]`
+//! - `bandi-edge support-bundle --data-dir <path> --out <zip_path> [--ports 18086,18087] [--airgap] [--hmac-key-env <ENV>]`
+//! - `bandi-edge verify-backup <zip_path>`
+//! - `bandi-edge scan-log <log_path> [--max-lines N]`
 
+mod backup_verify;
 mod csv_scan;
 mod doctor;
 mod inflate;
 mod json_util;
+mod log_scan;
 mod pii_scan;
 mod sha256;
 mod support_bundle;
@@ -30,7 +34,7 @@ use std::process;
 
 use json_util::{json_bool, json_str, JsonValue};
 
-const VERSION: &str = "2.1.0";
+const VERSION: &str = "2.2.0";
 
 fn emit_json(val: &JsonValue) {
     println!("{}", val.to_canonical_json());
@@ -93,7 +97,7 @@ fn main() {
     if args.is_empty() {
         emit_error(
             "usage",
-            "用法：bandi-edge <version|sha256|scan-pii|scan-csv|verify-bundle|wasm-inspect|wasm-exec|doctor|support-bundle> [args]",
+            "用法：bandi-edge <version|sha256|scan-pii|scan-csv|scan-log|verify-bundle|verify-backup|wasm-inspect|wasm-exec|doctor|support-bundle> [args]",
         );
     }
 
@@ -233,9 +237,45 @@ fn main() {
                 .unwrap_or_else(|| emit_error("usage", "缺少 --out 参数"));
             let ports = parse_ports_flag(flags);
             let airgap = has_flag(flags, "--airgap");
-            match support_bundle::run_support_bundle(&data_dir, &out_zip, &ports, airgap, VERSION) {
+            let hmac_key = parse_str_flag(flags, "--hmac-key-env").and_then(|env_name| {
+                let clean = env_name.trim();
+                if clean.is_empty() {
+                    None
+                } else {
+                    env::var(clean).ok().filter(|v| !v.is_empty()).map(|v| v.into_bytes())
+                }
+            });
+            match support_bundle::run_support_bundle(
+                &data_dir,
+                &out_zip,
+                &ports,
+                airgap,
+                VERSION,
+                hmac_key.as_deref(),
+            ) {
                 Ok(val) => emit_json(&val),
                 Err(msg) => emit_error("support_bundle_error", &msg),
+            }
+        }
+        "verify-backup" => {
+            let target = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| emit_error("usage", "缺少备份 ZIP 路径参数"));
+            match backup_verify::verify_backup_file(&target) {
+                Ok(val) => emit_json(&val),
+                Err(fail) => emit_error(fail.code, &fail.message),
+            }
+        }
+        "scan-log" => {
+            let target = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| emit_error("usage", "缺少日志文件路径参数"));
+            let max_lines = parse_usize_flag(&args[2..], "--max-lines");
+            match log_scan::run_scan_log_command(&target, max_lines) {
+                Ok(val) => emit_json(&val),
+                Err(msg) => emit_error("scan_log_error", &msg),
             }
         }
         other => emit_error("unknown_command", &format!("未知子命令：{}", other)),

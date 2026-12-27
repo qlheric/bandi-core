@@ -34,6 +34,17 @@ spec:
                 - "/var/lib/bandi"
                 - "--json"
                 - "patrol-portfolio"
+              envFrom:
+                - configMapRef:
+                    name: {{ include "bandi-fde.fullname" . }}-config
+              {{- if eq .Values.storageBackend "postgres" }}
+              env:
+                - name: BANDI_POSTGRES_DSN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.secrets.existingSecretName }}
+                      key: {{ .Values.secrets.postgresDsnKey | default "postgres-dsn" }}
+              {{- end }}
               securityContext:
                 runAsNonRoot: true
                 readOnlyRootFilesystem: {{ .Values.securityContext.readOnlyRootFilesystem }}
@@ -48,8 +59,13 @@ spec:
                   mountPath: /tmp
           volumes:
             - name: data
+              {{- if or (eq .Values.storageBackend "file") .Values.storage.enabled }}
               persistentVolumeClaim:
                 claimName: {{ include "bandi-fde.claimName" . }}
+              {{- else }}
+              emptyDir:
+                sizeLimit: 256Mi
+              {{- end }}
             - name: tmp
               emptyDir:
                 sizeLimit: 64Mi
@@ -86,8 +102,23 @@ spec:
               imagePullPolicy: {{ .Values.image.pullPolicy }}
               command:
                 - "python"
-                - "-c"
-                - "import datetime, pathlib, subprocess, sys; ts = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ'); out = pathlib.Path('/var/lib/bandi/fde/backups') / f'backup-{ts}.zip'; raise SystemExit(subprocess.call([sys.executable, 'scripts/fde.py', '--data-dir', '/var/lib/bandi', '--json', 'backup-create', '--out', str(out)]))"
+                - "scripts/bandi.py"
+                - "backup"
+                - "--data-dir"
+                - "/var/lib/bandi"
+                - "--drill"
+                - "--json"
+              envFrom:
+                - configMapRef:
+                    name: {{ include "bandi-fde.fullname" . }}-config
+              {{- if eq .Values.storageBackend "postgres" }}
+              env:
+                - name: BANDI_POSTGRES_DSN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.secrets.existingSecretName }}
+                      key: {{ .Values.secrets.postgresDsnKey | default "postgres-dsn" }}
+              {{- end }}
               securityContext:
                 runAsNonRoot: true
                 readOnlyRootFilesystem: {{ .Values.securityContext.readOnlyRootFilesystem }}
@@ -102,8 +133,13 @@ spec:
                   mountPath: /tmp
           volumes:
             - name: data
+              {{- if or (eq .Values.storageBackend "file") .Values.storage.enabled }}
               persistentVolumeClaim:
                 claimName: {{ include "bandi-fde.claimName" . }}
+              {{- else }}
+              emptyDir:
+                sizeLimit: 256Mi
+              {{- end }}
             - name: tmp
               emptyDir:
                 sizeLimit: 64Mi

@@ -36,10 +36,12 @@ _ALLOWED_MCP_TOOLS: frozenset[str] = frozenset(
         "readonly_docling_parse",
         "wasm_sandbox_exec",
         "bandi_engagement_health_summary",
+        "bandi_propose_delivery_action",
         "list_engagements",
         "get_engagement_summary",
     }
 )
+_ALLOWED_SIEM_STATUSES: frozenset[str] = frozenset({"enqueued", "delivered", "failed", "dropped"})
 _MAX_GENAI_SYSTEM_LABELS = 32
 
 
@@ -95,6 +97,8 @@ class OTelGenAIMetricsRegistry:
             "max_size": 0,
         }
         self._pg_pool_timeouts: int = 0
+        self._siem_events: dict[str, int] = {}
+        self._siem_queue_depth: int = 0
 
     def reset(self) -> None:
         with self._lock:
@@ -114,6 +118,8 @@ class OTelGenAIMetricsRegistry:
                 "max_size": 0,
             }
             self._pg_pool_timeouts = 0
+            self._siem_events.clear()
+            self._siem_queue_depth = 0
 
     def record_genai_operation(
         self,
@@ -213,6 +219,12 @@ class OTelGenAIMetricsRegistry:
         with self._lock:
             self._pg_pool_timeouts += 1
 
+    def record_siem_webhook_event(self, *, status: str, queue_depth: int = 0) -> None:
+        st_lbl = _norm_enum(status, _ALLOWED_SIEM_STATUSES, "failed")
+        with self._lock:
+            self._siem_events[st_lbl] = self._siem_events.get(st_lbl, 0) + 1
+            self._siem_queue_depth = max(0, int(queue_depth))
+
     def snapshot_summary(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -225,6 +237,8 @@ class OTelGenAIMetricsRegistry:
                 "wasm_fuel_consumed_total": self._wasm_fuel_total,
                 "storage_operations_total": sum(self._storage_ops.values()),
                 "pg_pool_timeouts_total": self._pg_pool_timeouts,
+                "siem_webhook_events_total": sum(self._siem_events.values()),
+                "siem_webhook_queue_depth": self._siem_queue_depth,
             }
 
     def render_prometheus(self) -> str:
@@ -335,6 +349,15 @@ class OTelGenAIMetricsRegistry:
                 "# HELP bandi_pg_pool_timeouts_total Total PostgreSQL connection pool acquisition timeouts.",
                 "# TYPE bandi_pg_pool_timeouts_total counter",
                 f"bandi_pg_pool_timeouts_total {self._pg_pool_timeouts}",
+                "# HELP bandi_siem_webhook_events_total Total async SIEM webhook pipeline events by status.",
+                "# TYPE bandi_siem_webhook_events_total counter",
+            ])
+            for st_lbl, cnt in sorted(self._siem_events.items()):
+                lines.append(f'bandi_siem_webhook_events_total{{status="{_esc(st_lbl)}"}} {cnt}')
+            lines.extend([
+                "# HELP bandi_siem_webhook_queue_depth Current pending async SIEM webhook queue depth.",
+                "# TYPE bandi_siem_webhook_queue_depth gauge",
+                f"bandi_siem_webhook_queue_depth {self._siem_queue_depth}",
             ])
         return "\n".join(lines) + "\n"
 

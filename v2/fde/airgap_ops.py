@@ -35,11 +35,14 @@ from .fs_lock import process_file_lock
 
 AIRGAP_MANIFEST = "airgap-manifest.json"
 BACKUP_MANIFEST = "backup-manifest.json"
+HA_LOGICAL_BACKUP_FORMAT_VERSION = 2
+HA_LOGICAL_BACKUP_SCHEMA = "bandi_ha_logical_backup/2.0"
 MAX_ARCHIVE_ENTRIES = 5000
 MAX_ARCHIVE_BYTES = 200 * 1024 * 1024
 
 _FORBIDDEN_BASENAMES = frozenset({".env", "token", "id_rsa", "id_ed25519"})
 _FORBIDDEN_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".tmp", ".lock")
+_HA_LOCAL_SKIP_SUFFIXES = (".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm", ".db", ".db-wal", ".db-shm")
 
 _AIRGAP_DIRS: tuple[str, ...] = (
     "deploy",
@@ -245,13 +248,311 @@ def verify_airgap_bundle(bundle_zip: Path) -> dict[str, Any]:
 # ================================================================ 2. Backup & Restore Drill (D-047)
 
 
-def create_data_backup(data_dir: Path, out_zip: Path) -> dict[str, Any]:
-    """在跨进程双锁保护下创建 `<data_dir>/fde`（含 `<data_dir>/fde/portal`）的一致性校验备份包。
+def _create_ha_logical_backup(root: Path, out_zip: Path, ha_repo: Any) -> dict[str, Any]:
+    """v3.4.0：HA 模式（PostgreSQL / SQLite-HA）分页流式逻辑快照备份（恒定低内存，防 1Gi Pod OOM）。"""
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_zip.with_name(f"{out_zip.name}.{os.getpid()}.tmp")
+    files_meta: dict[str, dict[str, Any]] = {}
+    table_counts: dict[str, int] = {}
+    excluded_ns: list[str] = []
 
-    v0.7 P1-6：与 Portal 写路径严格统一锁序 `portal.lock` → `.fde.lock`（杜绝 ABBA 死锁），
-    并移除无效顶层 `portal/` 分支。
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            # ZipFile 同一时刻仅允许打开 1 个写句柄；export_logical_snapshot_stream 按表严格顺序分页，
+            # 因此单活跃句柄顺序切换即可保持恒定低内存，绝不整库进 RAM。
+            active: dict[str, Any] = {"tbl": "", "fh": None, "hasher": None, "bytes": 0}
+            written_tables: set[str] = set()
+
+            def _close_active() -> None:
+                if active["fh"] is not None:
+                    active["fh"].close()
+                    rel = f"ha_logical/{active['tbl']}.jsonl"
+                    files_meta[rel] = {
+                        "sha256": active["hasher"].hexdigest(),
+                        "bytes": active["bytes"],
+                    }
+                    written_tables.add(active["tbl"])
+                    active["tbl"] = ""
+                    active["fh"] = None
+                    active["hasher"] = None
+                    active["bytes"] = 0
+
+            def _on_page(tbl: str, page_rows: list[dict[str, Any]]) -> None:
+                if active["tbl"] != tbl:
+                    _close_active()
+                    active["tbl"] = tbl
+                    active["fh"] = zf.open(f"ha_logical/{tbl}.jsonl", "w")
+                    active["hasher"] = hashlib.sha256()
+                    active["bytes"] = 0
+                fh = active["fh"]
+                hasher = active["hasher"]
+                for row in page_rows:
+                    line_bytes = (
+                        json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+                    ).encode("utf-8")
+                    fh.write(line_bytes)
+                    hasher.update(line_bytes)
+                    active["bytes"] += len(line_bytes)
+
+            try:
+                from . import pg_repository as pg_repo_mod
+
+                snap_meta = ha_repo.export_logical_snapshot_stream(_on_page, page_size=500)
+                table_counts = dict(snap_meta.get("table_counts") or {})
+                excluded_ns = list(snap_meta.get("excluded_namespaces") or [])
+            finally:
+                _close_active()
+
+            # 为空表补齐确定性 0 字节 JSONL 成员，确保离线验真四表齐备
+            for tbl in pg_repo_mod.LOGICAL_BACKUP_TABLES:
+                if tbl not in written_tables:
+                    rel = f"ha_logical/{tbl}.jsonl"
+                    zf.writestr(rel, b"")
+                    files_meta[rel] = {"sha256": _sha256_bytes(b""), "bytes": 0}
+
+            # 同步补录本地非敏感冷产物（跳过 backups / .index / sqlite 文件 / 敏感扩展名）
+            sub = root / "fde"
+            if sub.is_dir():
+                for file_path in sorted(sub.rglob("*")):
+                    if not file_path.is_file():
+                        continue
+                    rel_posix = file_path.relative_to(root).as_posix()
+                    if rel_posix.startswith("fde/backups/") or rel_posix.startswith("fde/.index/"):
+                        continue
+                    name = file_path.name.lower()
+                    if (
+                        name in _FORBIDDEN_BASENAMES
+                        or any(name.endswith(suf) for suf in _FORBIDDEN_SUFFIXES)
+                        or any(name.endswith(suf) for suf in _HA_LOCAL_SKIP_SUFFIXES)
+                    ):
+                        continue
+                    hasher = hashlib.sha256()
+                    total_bytes = 0
+                    with zf.open(rel_posix, "w") as out_fh, file_path.open("rb") as in_fh:
+                        while True:
+                            chunk = in_fh.read(65536)
+                            if not chunk:
+                                break
+                            out_fh.write(chunk)
+                            hasher.update(chunk)
+                            total_bytes += len(chunk)
+                    files_meta[rel_posix] = {"sha256": hasher.hexdigest(), "bytes": total_bytes}
+
+            bundle_sha = _compute_bundle_sha(files_meta)
+            manifest = {
+                "format_version": HA_LOGICAL_BACKUP_FORMAT_VERSION,
+                "schema_version": HA_LOGICAL_BACKUP_SCHEMA,
+                "kind": "bandi_fde_data_backup",
+                "storage_backend": str(ha_repo.dialect),
+                "table_counts": table_counts,
+                "excluded_namespaces": excluded_ns,
+                "generated_at": _now_iso(),
+                "file_count": len(files_meta),
+                "bundle_sha256": bundle_sha,
+                "files": files_meta,
+            }
+            zf.writestr(BACKUP_MANIFEST, json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True))
+        os.replace(tmp_path, out_zip)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    return {
+        "path": str(out_zip),
+        "format_version": HA_LOGICAL_BACKUP_FORMAT_VERSION,
+        "schema_version": HA_LOGICAL_BACKUP_SCHEMA,
+        "storage_backend": str(ha_repo.dialect),
+        "table_counts": table_counts,
+        "file_count": len(files_meta),
+        "bundle_sha256": bundle_sha,
+        "bytes": out_zip.stat().st_size,
+    }
+
+
+def _verify_and_drill_ha_logical_backup(zip_path: Path, sandbox: Path) -> dict[str, Any]:
+    """v3.4.0：流式验真 HA 逻辑备份包并实际恢复至隔离 SQLite-HA 沙箱库校验对象与哈希链。"""
+    from . import pg_repository as pg_repo_mod
+
+    try:
+        zf = zipfile.ZipFile(zip_path, "r")
+    except zipfile.BadZipFile as exc:
+        raise AirgapOpsError("corrupt", "ZIP 文件损坏") from exc
+
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_ARCHIVE_ENTRIES:
+            raise AirgapOpsError("unsafe_archive", "归档条目数超出安全上限")
+        seen_names: set[str] = set()
+        total_uncompressed = 0
+        info_map: dict[str, zipfile.ZipInfo] = {}
+        for info in infos:
+            rel = _validate_zip_member_name(info.filename)
+            if info.is_dir():
+                continue
+            if rel in seen_names:
+                raise AirgapOpsError("unsafe_archive", f"存在重复归档条目：{rel}")
+            seen_names.add(rel)
+            total_uncompressed += int(info.file_size)
+            if total_uncompressed > MAX_ARCHIVE_BYTES:
+                raise AirgapOpsError("unsafe_archive", "归档解压体积超出安全上限（防 Zip Bomb）")
+            info_map[rel] = info
+
+        if BACKUP_MANIFEST not in info_map:
+            raise AirgapOpsError("corrupt", f"缺少清单文件：{BACKUP_MANIFEST}")
+        try:
+            manifest = json.loads(zf.read(info_map[BACKUP_MANIFEST]).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise AirgapOpsError("corrupt", f"{BACKUP_MANIFEST} JSON 损坏") from exc
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
+            raise AirgapOpsError("corrupt", f"{BACKUP_MANIFEST} 结构非法")
+        if manifest.get("kind") != "bandi_fde_data_backup":
+            raise AirgapOpsError("corrupt", "清单类型非 bandi_fde_data_backup")
+
+        declared = manifest["files"]
+        actual_names = {k for k in info_map.keys() if k != BACKUP_MANIFEST}
+        if actual_names != set(declared.keys()):
+            raise AirgapOpsError("integrity_error", "归档成员集合与清单不一致（可能存在夹带或缺失文件）")
+
+        # 流式校验每个成员的 SHA-256 与字节长度（不整包入内存）
+        for rel in sorted(actual_names):
+            meta = declared.get(rel)
+            if not isinstance(meta, dict):
+                raise AirgapOpsError("integrity_error", f"成员清单元信息缺失：{rel}")
+            hasher = hashlib.sha256()
+            nbytes = 0
+            with zf.open(info_map[rel], "r") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    nbytes += len(chunk)
+            if hasher.hexdigest() != meta.get("sha256") or nbytes != meta.get("bytes"):
+                raise AirgapOpsError("integrity_error", f"成员哈希校验失败：{rel}")
+
+        if _compute_bundle_sha(declared) != manifest.get("bundle_sha256"):
+            raise AirgapOpsError("integrity_error", "整包 bundle_sha256 校验失败")
+
+        sandbox.mkdir(parents=True, exist_ok=True)
+        drill_db = sandbox / "ha-restore-drill.sqlite3"
+        drill_repo = pg_repo_mod.PostgresStateRepository(dialect="sqlite", sqlite_path=drill_db)
+        drill_repo.ensure_schema()
+
+        corrupt_items: list[dict[str, str]] = []
+        restored_counts: dict[str, int] = {t: 0 for t in pg_repo_mod.LOGICAL_BACKUP_TABLES}
+        engagement_ids: set[str] = set()
+        chain_by_eid: dict[str, list[dict[str, Any]]] = {}
+
+        try:
+            for tbl in pg_repo_mod.LOGICAL_BACKUP_TABLES:
+                member_rel = f"ha_logical/{tbl}.jsonl"
+                if member_rel not in info_map:
+                    corrupt_items.append({"engagement_id": "*", "item": member_rel, "error": "missing_table_export"})
+                    continue
+                batch: list[dict[str, Any]] = []
+                line_no = 0
+                with zf.open(info_map[member_rel], "r") as fh:
+                    for raw_line in fh:
+                        line_no += 1
+                        text = raw_line.decode("utf-8", errors="replace").strip()
+                        if not text:
+                            continue
+                        try:
+                            row = json.loads(text)
+                        except ValueError:
+                            corrupt_items.append(
+                                {"engagement_id": "*", "item": f"{member_rel}:{line_no}", "error": "invalid_json"}
+                            )
+                            continue
+                        if not isinstance(row, dict):
+                            corrupt_items.append(
+                                {"engagement_id": "*", "item": f"{member_rel}:{line_no}", "error": "row_not_object"}
+                            )
+                            continue
+                        if tbl == "bandi_kv_documents" and row.get("namespace") == "engagement":
+                            eid = str(row.get("engagement_id") or row.get("doc_key") or "")
+                            if eid:
+                                engagement_ids.add(eid)
+                        if tbl == "bandi_event_chain":
+                            eid = str(row.get("engagement_id") or "")
+                            try:
+                                payload_obj = json.loads(str(row.get("payload_json") or "{}"))
+                            except ValueError:
+                                corrupt_items.append(
+                                    {"engagement_id": eid or "*", "item": f"{member_rel}:{line_no}", "error": "event_json_corrupt"}
+                                )
+                                continue
+                            if not isinstance(payload_obj, dict):
+                                corrupt_items.append(
+                                    {"engagement_id": eid or "*", "item": f"{member_rel}:{line_no}", "error": "event_not_object"}
+                                )
+                                continue
+                            chain_by_eid.setdefault(eid, []).append(payload_obj)
+                        batch.append(row)
+                        if len(batch) >= 200:
+                            try:
+                                restored_counts[tbl] += drill_repo.restore_logical_snapshot_rows(tbl, batch)
+                            except pg_repo_mod.HaStorageError as exc:
+                                corrupt_items.append(
+                                    {"engagement_id": "*", "item": member_rel, "error": str(exc)[:120]}
+                                )
+                            batch.clear()
+                if batch:
+                    try:
+                        restored_counts[tbl] += drill_repo.restore_logical_snapshot_rows(tbl, batch)
+                    except pg_repo_mod.HaStorageError as exc:
+                        corrupt_items.append({"engagement_id": "*", "item": member_rel, "error": str(exc)[:120]})
+
+            # 逐项目验证恢复后的事件哈希链与核心对象可读性
+            for eid, records in sorted(chain_by_eid.items()):
+                try:
+                    fde_events.verify_events(records, eid)
+                except Exception as exc:  # noqa: BLE001
+                    corrupt_items.append({"engagement_id": eid, "item": "bandi_event_chain", "error": str(exc)[:120]})
+
+            restored_engagements: list[str] = []
+            for eid in sorted(engagement_ids):
+                try:
+                    eng = drill_repo.load_engagement(eid)
+                    if eng.engagement_id != eid:
+                        raise ValueError("engagement_id_mismatch")
+                    drill_repo.load_event_chain(eid)
+                    restored_engagements.append(eid)
+                except Exception as exc:  # noqa: BLE001
+                    corrupt_items.append({"engagement_id": eid, "item": "engagement", "error": str(exc)[:120]})
+        finally:
+            drill_repo.close()
+
+    return {
+        "drill_passed": len(corrupt_items) == 0,
+        "format_version": HA_LOGICAL_BACKUP_FORMAT_VERSION,
+        "schema_version": HA_LOGICAL_BACKUP_SCHEMA,
+        "storage_backend": str(manifest.get("storage_backend") or "unknown"),
+        "table_counts": restored_counts,
+        "sandbox_dir": str(sandbox),
+        "file_count": len(declared),
+        "bundle_sha256": str(manifest.get("bundle_sha256") or ""),
+        "restored_engagements": restored_engagements,
+        "corrupt_items": corrupt_items,
+    }
+
+
+def create_data_backup(data_dir: Path, out_zip: Path) -> dict[str, Any]:
+    """创建一致性校验备份包：自动适配 File-First v1 与 PostgreSQL/SQLite-HA 流式逻辑快照 v2。
+
+    v0.7 P1-6：File-First 模式统一锁序 `portal.lock` → `.fde.lock`（杜绝 ABBA 死锁）；
+    v3.4.0：HA 模式在单事务 REPEATABLE READ 只读快照内流式导出四表，避免 1Gi Pod OOM。
     """
     root = Path(data_dir).resolve()
+    from . import repository as fde_repository
+
+    ha_repo = fde_repository.active_ha_repository(root)
+    if ha_repo is not None:
+        return _create_ha_logical_backup(root, Path(out_zip), ha_repo)
+
     lock_path = root / "fde" / ".fde.lock"
     members: dict[str, bytes] = {}
     with portal_store.portal_process_lock(root), process_file_lock(lock_path):
@@ -271,7 +572,7 @@ def create_data_backup(data_dir: Path, out_zip: Path) -> dict[str, Any]:
     if not members:
         raise AirgapOpsError("empty_backup", "数据目录下尚无可备份的 fde/portal 文件")
 
-    return _write_verified_zip(
+    res = _write_verified_zip(
         Path(out_zip),
         members,
         BACKUP_MANIFEST,
@@ -280,15 +581,35 @@ def create_data_backup(data_dir: Path, out_zip: Path) -> dict[str, Any]:
             "kind": "bandi_fde_data_backup",
         },
     )
+    res["format_version"] = 1
+    res["storage_backend"] = "file"
+    return res
 
 
 def verify_and_restore_drill(backup_zip: Path, sandbox_dir: Path) -> dict[str, Any]:
-    """D-047 备份可恢复演练：验签解压到空沙箱目录，逐项验证事件链与核心对象完整性。"""
+    """D-047 备份可恢复演练：支持 File-First v1 与 HA 逻辑快照 v2，验签恢复至隔离空沙箱。"""
     sandbox = Path(sandbox_dir).resolve()
     if sandbox.exists() and any(sandbox.iterdir()):
         raise AirgapOpsError("sandbox_not_empty", "恢复演练目标目录必须为空，禁止覆盖已有数据目录")
 
-    manifest, members = _inspect_and_verify_zip(Path(backup_zip), BACKUP_MANIFEST)
+    zip_path = Path(backup_zip)
+    if not zip_path.is_file():
+        raise AirgapOpsError("not_found", f"归档文件不存在：{zip_path}")
+    # 探测是否为 v2 HA 逻辑快照（避免先整包读入内存）
+    try:
+        with zipfile.ZipFile(zip_path, "r") as probe_zf:
+            if BACKUP_MANIFEST in probe_zf.namelist():
+                probe_manifest = json.loads(probe_zf.read(BACKUP_MANIFEST).decode("utf-8"))
+                if (
+                    isinstance(probe_manifest, dict)
+                    and probe_manifest.get("format_version") == HA_LOGICAL_BACKUP_FORMAT_VERSION
+                    and probe_manifest.get("schema_version") == HA_LOGICAL_BACKUP_SCHEMA
+                ):
+                    return _verify_and_drill_ha_logical_backup(zip_path, sandbox)
+    except (zipfile.BadZipFile, UnicodeDecodeError, ValueError):
+        pass
+
+    manifest, members = _inspect_and_verify_zip(zip_path, BACKUP_MANIFEST)
     if manifest.get("kind") != "bandi_fde_data_backup":
         raise AirgapOpsError("corrupt", "清单类型非 bandi_fde_data_backup")
 
@@ -517,6 +838,8 @@ def verify_and_restore_drill(backup_zip: Path, sandbox_dir: Path) -> dict[str, A
 __all__ = [
     "AIRGAP_MANIFEST",
     "BACKUP_MANIFEST",
+    "HA_LOGICAL_BACKUP_FORMAT_VERSION",
+    "HA_LOGICAL_BACKUP_SCHEMA",
     "AirgapOpsError",
     "build_airgap_bundle",
     "verify_airgap_bundle",

@@ -27,7 +27,7 @@ import sqlite3
 import threading
 import urllib.parse
 import uuid
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from . import events as fde_events
 from . import otel_genai_metrics
@@ -42,6 +42,23 @@ PG_POOL_MAX_ENV = "BANDI_PG_POOL_MAX"
 PG_POOL_TIMEOUT_ENV = "BANDI_PG_POOL_TIMEOUT_S"
 PG_STATEMENT_TIMEOUT_MS_ENV = "BANDI_PG_STATEMENT_TIMEOUT_MS"
 SCHEMA_VERSION = "bandi-pg-ha/1.2"
+LOGICAL_BACKUP_TABLES: tuple[str, ...] = (
+    "bandi_kv_documents",
+    "bandi_event_chain",
+    "bandi_distributed_jobs",
+    "bandi_run_events",
+)
+# 逻辑备份严禁外带在线易失凭据/会话（防离线备份包被重放窃取在线会话）
+LOGICAL_BACKUP_EXCLUDED_NAMESPACES: frozenset[str] = frozenset(
+    {
+        "browser_session",
+        "bootstrap_code",
+        "portal_session",
+        "portal_otp",
+        "mcp_session",
+        "oidc_state",
+    }
+)
 
 # PostgreSQL 生产 DDL（Active-Active：FOR UPDATE 哈希链序列化 + FOR UPDATE SKIP LOCKED 分布式队列 + 混合索引列）
 POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
@@ -1614,8 +1631,409 @@ class PostgresStateRepository:
             "evidence_exported": len(detail.get("evidence") or []),
         }
 
+    # ------------------------------------------------------------------
+    # v3.4.0：流式一致性逻辑快照导出 & 隔离沙箱恢复（防 1Gi K8s Pod OOM）
+    # ------------------------------------------------------------------
+    def export_logical_snapshot_stream(
+        self,
+        on_table_page: Callable[[str, list[dict[str, Any]]], None],
+        *,
+        page_size: int = 500,
+    ) -> dict[str, Any]:
+        """在单一只读一致快照事务内按主键游标分页流式导出 4 张 HA 核心表（恒定低内存）。"""
+        limit = max(50, min(2000, int(page_size)))
+        counts: dict[str, int] = {t: 0 for t in LOGICAL_BACKUP_TABLES}
+        conn = self._acquire_conn()
+        try:
+            cur = conn.cursor()
+            if self.dialect == "postgres":
+                # 必须作为事务首条语句设置快照隔离级，确保 4 张表跨表时间点严格一致
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                export_timeout_ms = max(self._statement_timeout_ms, 60000)
+                cur.execute(
+                    "SELECT set_config('statement_timeout', %s, true)",
+                    (f"{export_timeout_ms}ms",),
+                )
+            else:
+                conn.execute("BEGIN")
+
+            # 1) bandi_kv_documents（keyset 分页，跳过在线易失会话命名空间）
+            last_ns = ""
+            last_key = ""
+            first_page = True
+            while True:
+                if first_page:
+                    cur.execute(
+                        self._sql(
+                            "SELECT namespace, doc_key, engagement_id, version, payload_json, "
+                            "sha256, updated_at, lookup_hash, expires_at "
+                            "FROM bandi_kv_documents ORDER BY namespace, doc_key LIMIT ?"
+                        ),
+                        (limit,),
+                    )
+                    first_page = False
+                else:
+                    cur.execute(
+                        self._sql(
+                            "SELECT namespace, doc_key, engagement_id, version, payload_json, "
+                            "sha256, updated_at, lookup_hash, expires_at "
+                            "FROM bandi_kv_documents "
+                            "WHERE (namespace > ?) OR (namespace = ? AND doc_key > ?) "
+                            "ORDER BY namespace, doc_key LIMIT ?"
+                        ),
+                        (last_ns, last_ns, last_key, limit),
+                    )
+                raw_rows = cur.fetchall()
+                if not raw_rows:
+                    break
+                page_items: list[dict[str, Any]] = []
+                for row in raw_rows:
+                    ns = str(row[0])
+                    dk = str(row[1])
+                    last_ns, last_key = ns, dk
+                    if ns in LOGICAL_BACKUP_EXCLUDED_NAMESPACES:
+                        continue
+                    page_items.append(
+                        {
+                            "namespace": ns,
+                            "doc_key": dk,
+                            "engagement_id": str(row[2] or ""),
+                            "version": int(row[3] or 1),
+                            "payload_json": str(row[4]),
+                            "payload_sha256": str(row[5]),
+                            "updated_at": str(row[6] or ""),
+                            "lookup_hash": str(row[7] or ""),
+                            "expires_at": str(row[8] or ""),
+                        }
+                    )
+                if page_items:
+                    counts["bandi_kv_documents"] += len(page_items)
+                    on_table_page("bandi_kv_documents", page_items)
+                if len(raw_rows) < limit:
+                    break
+
+            # 2) bandi_event_chain（按 engagement_id, sequence 严序导出，含完整规范记录供离线哈希链验真）
+            last_eid = ""
+            last_seq = -1
+            first_page = True
+            while True:
+                if first_page:
+                    cur.execute(
+                        self._sql(
+                            "SELECT engagement_id, sequence, event_id, event_type, actor, occurred_at, "
+                            "payload_json, prev_hash, hash "
+                            "FROM bandi_event_chain ORDER BY engagement_id, sequence LIMIT ?"
+                        ),
+                        (limit,),
+                    )
+                    first_page = False
+                else:
+                    cur.execute(
+                        self._sql(
+                            "SELECT engagement_id, sequence, event_id, event_type, actor, occurred_at, "
+                            "payload_json, prev_hash, hash "
+                            "FROM bandi_event_chain "
+                            "WHERE (engagement_id > ?) OR (engagement_id = ? AND sequence > ?) "
+                            "ORDER BY engagement_id, sequence LIMIT ?"
+                        ),
+                        (last_eid, last_eid, last_seq, limit),
+                    )
+                raw_rows = cur.fetchall()
+                if not raw_rows:
+                    break
+                page_items = []
+                for row in raw_rows:
+                    eid = str(row[0])
+                    seq = int(row[1])
+                    ev_id = str(row[2])
+                    ev_type = str(row[3])
+                    ev_actor = str(row[4])
+                    occurred_at = str(row[5])
+                    raw_ev_payload = str(row[6])
+                    prev_h = str(row[7])
+                    ev_h = str(row[8])
+                    last_eid, last_seq = eid, seq
+                    full_rec = {
+                        "sequence": seq,
+                        "event_id": ev_id,
+                        "engagement_id": eid,
+                        "event_type": ev_type,
+                        "actor": ev_actor,
+                        "occurred_at": occurred_at,
+                        "payload": json.loads(raw_ev_payload),
+                        "prev_hash": prev_h,
+                        "hash": ev_h,
+                    }
+                    page_items.append(
+                        {
+                            "engagement_id": eid,
+                            "seq": seq,
+                            "event_id": ev_id,
+                            "event_type": ev_type,
+                            "actor": ev_actor,
+                            "occurred_at": occurred_at,
+                            "event_payload_json": raw_ev_payload,
+                            "prev_hash": prev_h,
+                            "event_hash": ev_h,
+                            "payload_json": _canonical_json(full_rec),
+                        }
+                    )
+                counts["bandi_event_chain"] += len(page_items)
+                on_table_page("bandi_event_chain", page_items)
+                if len(raw_rows) < limit:
+                    break
+
+            # 3) bandi_distributed_jobs（按 job_id 游标导出）
+            last_jid = ""
+            first_page = True
+            while True:
+                if first_page:
+                    cur.execute(
+                        self._sql(
+                            "SELECT job_id, engagement_id, kind, job_phase, worker_id, lease_expires_at, "
+                            "cancel_requested, payload_json, result_json, created_at, updated_at "
+                            "FROM bandi_distributed_jobs ORDER BY job_id LIMIT ?"
+                        ),
+                        (limit,),
+                    )
+                    first_page = False
+                else:
+                    cur.execute(
+                        self._sql(
+                            "SELECT job_id, engagement_id, kind, job_phase, worker_id, lease_expires_at, "
+                            "cancel_requested, payload_json, result_json, created_at, updated_at "
+                            "FROM bandi_distributed_jobs WHERE job_id > ? ORDER BY job_id LIMIT ?"
+                        ),
+                        (last_jid, limit),
+                    )
+                raw_rows = cur.fetchall()
+                if not raw_rows:
+                    break
+                page_items = []
+                for row in raw_rows:
+                    jid = str(row[0])
+                    last_jid = jid
+                    page_items.append(
+                        {
+                            "job_id": jid,
+                            "engagement_id": str(row[1] or ""),
+                            "kind": str(row[2] or ""),
+                            "job_phase": str(row[3] or ""),
+                            "worker_id": str(row[4] or ""),
+                            "lease_expires_at": str(row[5] or ""),
+                            "cancel_requested": int(row[6] or 0),
+                            "payload_json": str(row[7] or "{}"),
+                            "result_json": str(row[8] or ""),
+                            "created_at": str(row[9] or ""),
+                            "updated_at": str(row[10] or ""),
+                        }
+                    )
+                counts["bandi_distributed_jobs"] += len(page_items)
+                on_table_page("bandi_distributed_jobs", page_items)
+                if len(raw_rows) < limit:
+                    break
+
+            # 4) bandi_run_events（按 engagement_id, run_id, seq 游标导出）
+            last_reid = ""
+            last_rid = ""
+            last_rseq = -1
+            first_page = True
+            while True:
+                if first_page:
+                    cur.execute(
+                        self._sql(
+                            "SELECT engagement_id, run_id, seq, payload_json, created_at "
+                            "FROM bandi_run_events ORDER BY engagement_id, run_id, seq LIMIT ?"
+                        ),
+                        (limit,),
+                    )
+                    first_page = False
+                else:
+                    cur.execute(
+                        self._sql(
+                            "SELECT engagement_id, run_id, seq, payload_json, created_at "
+                            "FROM bandi_run_events "
+                            "WHERE (engagement_id > ?) OR (engagement_id = ? AND run_id > ?) "
+                            "OR (engagement_id = ? AND run_id = ? AND seq > ?) "
+                            "ORDER BY engagement_id, run_id, seq LIMIT ?"
+                        ),
+                        (last_reid, last_reid, last_rid, last_reid, last_rid, last_rseq, limit),
+                    )
+                raw_rows = cur.fetchall()
+                if not raw_rows:
+                    break
+                page_items = []
+                for row in raw_rows:
+                    reid = str(row[0])
+                    rid = str(row[1])
+                    rseq = int(row[2])
+                    last_reid, last_rid, last_rseq = reid, rid, rseq
+                    page_items.append(
+                        {
+                            "engagement_id": reid,
+                            "run_id": rid,
+                            "seq": rseq,
+                            "payload_json": str(row[3] or "{}"),
+                            "created_at": str(row[4] or ""),
+                        }
+                    )
+                counts["bandi_run_events"] += len(page_items)
+                on_table_page("bandi_run_events", page_items)
+                if len(raw_rows) < limit:
+                    break
+
+            return {
+                "dialect": self.dialect,
+                "schema_version": SCHEMA_VERSION,
+                "table_counts": counts,
+                "excluded_namespaces": sorted(LOGICAL_BACKUP_EXCLUDED_NAMESPACES),
+            }
+        finally:
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            self._release_conn(conn, rollback_if_pooled=False)
+
+    def restore_logical_snapshot_rows(self, table_name: str, rows: Sequence[Mapping[str, Any]]) -> int:
+        """向隔离沙箱库写入一页逻辑备份行（强校验表白名单与 payload_sha256，防篡改恢复）。"""
+        if table_name not in LOGICAL_BACKUP_TABLES:
+            raise HaStorageError("invalid_table", f"非法备份表名：{table_name}")
+        if not rows:
+            return 0
+        conn = self._open_tx()
+        inserted = 0
+        try:
+            cur = conn.cursor()
+            if table_name == "bandi_kv_documents":
+                for row in rows:
+                    ns = str(row.get("namespace") or "")
+                    dk = str(row.get("doc_key") or "")
+                    if not ns or not dk:
+                        raise HaStorageError("corrupt", "bandi_kv_documents 缺少主键")
+                    if ns in LOGICAL_BACKUP_EXCLUDED_NAMESPACES:
+                        continue
+                    payload_json = str(row.get("payload_json") or "")
+                    expected_sha = str(row.get("payload_sha256") or "")
+                    if _sha256_text(payload_json) != expected_sha:
+                        raise HaStorageError("corrupt", f"逻辑备份行摘要校验失败：{ns}/{dk}")
+                    try:
+                        json.loads(payload_json)
+                    except ValueError as exc:
+                        raise HaStorageError("corrupt", f"逻辑备份 JSON 损坏：{ns}/{dk}") from exc
+                    cur.execute(
+                        self._sql(
+                            "INSERT INTO bandi_kv_documents "
+                            "(namespace, doc_key, engagement_id, version, payload_json, "
+                            "sha256, updated_at, lookup_hash, expires_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        ),
+                        (
+                            ns,
+                            dk,
+                            str(row.get("engagement_id") or ""),
+                            int(row.get("version") or 1),
+                            payload_json,
+                            expected_sha,
+                            str(row.get("updated_at") or _now_iso()),
+                            str(row.get("lookup_hash") or ""),
+                            str(row.get("expires_at") or ""),
+                        ),
+                    )
+                    inserted += 1
+            elif table_name == "bandi_event_chain":
+                heads: dict[str, tuple[int, str]] = {}
+                for row in rows:
+                    eid = str(row.get("engagement_id") or "")
+                    seq = int(row.get("seq") or 0)
+                    prev_h = str(row.get("prev_hash") or "")
+                    ev_h = str(row.get("event_hash") or "")
+                    ev_id = str(row.get("event_id") or "")
+                    ev_type = str(row.get("event_type") or "")
+                    ev_actor = str(row.get("actor") or "")
+                    occurred_at = str(row.get("occurred_at") or _now_iso())
+                    ev_payload_json = str(row.get("event_payload_json") or "{}")
+                    if not eid or seq <= 0 or not ev_h or not ev_id:
+                        raise HaStorageError("corrupt", f"bandi_event_chain 行非法：{eid}#{seq}")
+                    cur.execute(
+                        self._sql(
+                            "INSERT INTO bandi_event_chain "
+                            "(engagement_id, sequence, event_id, event_type, actor, occurred_at, "
+                            "payload_json, prev_hash, hash) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        ),
+                        (eid, seq, ev_id, ev_type, ev_actor, occurred_at, ev_payload_json, prev_h, ev_h),
+                    )
+                    prev_head = heads.get(eid)
+                    if prev_head is None or seq > prev_head[0]:
+                        heads[eid] = (seq, ev_h)
+                    inserted += 1
+                for eid, (h_seq, h_hash) in heads.items():
+                    cur.execute(
+                        self._sql(
+                            "INSERT INTO bandi_event_heads (engagement_id, last_sequence, last_hash) "
+                            "VALUES (?, ?, ?) "
+                            "ON CONFLICT (engagement_id) DO UPDATE SET "
+                            "last_sequence = CASE WHEN excluded.last_sequence > bandi_event_heads.last_sequence "
+                            "THEN excluded.last_sequence ELSE bandi_event_heads.last_sequence END, "
+                            "last_hash = CASE WHEN excluded.last_sequence > bandi_event_heads.last_sequence "
+                            "THEN excluded.last_hash ELSE bandi_event_heads.last_hash END"
+                        ),
+                        (eid, h_seq, h_hash),
+                    )
+            elif table_name == "bandi_distributed_jobs":
+                for row in rows:
+                    jid = str(row.get("job_id") or "")
+                    if not jid:
+                        raise HaStorageError("corrupt", "bandi_distributed_jobs 缺少 job_id")
+                    cur.execute(
+                        self._sql(
+                            "INSERT INTO bandi_distributed_jobs "
+                            "(job_id, engagement_id, kind, job_phase, worker_id, lease_expires_at, "
+                            "cancel_requested, payload_json, result_json, created_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        ),
+                        (
+                            jid,
+                            str(row.get("engagement_id") or ""),
+                            str(row.get("kind") or row.get("task_id") or ""),
+                            str(row.get("job_phase") or "queued"),
+                            str(row.get("worker_id") or ""),
+                            str(row.get("lease_expires_at") or ""),
+                            int(row.get("cancel_requested") or 0),
+                            str(row.get("payload_json") or "{}"),
+                            str(row.get("result_json") or ""),
+                            str(row.get("created_at") or _now_iso()),
+                            str(row.get("updated_at") or _now_iso()),
+                        ),
+                    )
+                    inserted += 1
+            elif table_name == "bandi_run_events":
+                for row in rows:
+                    eid = str(row.get("engagement_id") or "")
+                    rid = str(row.get("run_id") or "")
+                    seq = int(row.get("seq") or 0)
+                    if not eid or not rid or seq <= 0:
+                        raise HaStorageError("corrupt", "bandi_run_events 行非法")
+                    cur.execute(
+                        self._sql(
+                            "INSERT INTO bandi_run_events "
+                            "(engagement_id, run_id, seq, payload_json, created_at) "
+                            "VALUES (?, ?, ?, ?, ?)"
+                        ),
+                        (eid, rid, seq, str(row.get("payload_json") or "{}"), str(row.get("created_at") or _now_iso())),
+                    )
+                    inserted += 1
+            self._close_tx(conn, commit=True)
+            return inserted
+        except Exception:
+            self._close_tx(conn, commit=False)
+            raise
+
 
 __all__ = [
+    "LOGICAL_BACKUP_EXCLUDED_NAMESPACES",
+    "LOGICAL_BACKUP_TABLES",
     "POSTGRES_DDL_STATEMENTS",
     "POSTGRES_DSN_ENV",
     "SCHEMA_VERSION",

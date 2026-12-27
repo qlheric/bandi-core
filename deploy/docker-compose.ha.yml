@@ -1,4 +1,4 @@
-# Bandi FDE Active-Active 多副本企业高可用叠层编排（v3.2.0）
+# Bandi FDE Active-Active 多副本企业高可用叠层编排（v3.4.0）
 # 启动方式（零破坏默认单机 compose，要求 Docker Compose v2.24+ 支持 !reset）：
 #   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.ha.yml up -d
 # 说明：
@@ -28,7 +28,7 @@ services:
       - bandi_pgdata:/var/lib/postgresql/data
 
   bandi-console:
-    image: bandi-fde:v3.2
+    image: bandi-fde:v3.4.0
     container_name: !reset null
     ports: !reset []
     deploy:
@@ -39,16 +39,23 @@ services:
     environment:
       BANDI_STORAGE_BACKEND: "postgres"
       BANDI_POSTGRES_DSN: "postgresql://${BANDI_PG_USER:-bandi}:${BANDI_PG_PASSWORD:?必须设置 PostgreSQL 密码}@bandi-postgres:5432/${BANDI_PG_DB:-bandi}?sslmode=disable"
+      BANDI_PG_POOL_ENABLED: "1"
+      BANDI_PG_POOL_MIN: "${BANDI_PG_POOL_MIN:-2}"
+      BANDI_PG_POOL_MAX: "${BANDI_PG_POOL_MAX:-8}"
       BANDI_BLOB_BACKEND: "${BANDI_BLOB_BACKEND:-local}"
       BANDI_S3_ENDPOINT: "${BANDI_S3_ENDPOINT:-}"
       BANDI_S3_BUCKET: "${BANDI_S3_BUCKET:-}"
       BANDI_S3_ACCESS_KEY: "${BANDI_S3_ACCESS_KEY:-}"
       BANDI_S3_SECRET_KEY: "${BANDI_S3_SECRET_KEY:-}"
+      BANDI_MCP_RESOURCE_URL: "${BANDI_MCP_RESOURCE_URL:-}"
+      BANDI_AIRGAP_MODE: "${BANDI_AIRGAP_MODE:-0}"
+      BANDI_SIEM_WEBHOOK_URL: "${BANDI_SIEM_WEBHOOK_URL:-}"
+      BANDI_SIEM_QUEUE_MAX: "${BANDI_SIEM_QUEUE_MAX:-256}"
       BANDI_DOCLING_URL: "${BANDI_DOCLING_URL:-}"
       BANDI_EDGE_BIN: "/app/bin/bandi-edge"
 
   bandi-portal:
-    image: bandi-fde:v3.2
+    image: bandi-fde:v3.4.0
     container_name: !reset null
     ports: !reset []
     deploy:
@@ -59,11 +66,15 @@ services:
     environment:
       BANDI_STORAGE_BACKEND: "postgres"
       BANDI_POSTGRES_DSN: "postgresql://${BANDI_PG_USER:-bandi}:${BANDI_PG_PASSWORD:?必须设置 PostgreSQL 密码}@bandi-postgres:5432/${BANDI_PG_DB:-bandi}?sslmode=disable"
+      BANDI_PG_POOL_ENABLED: "1"
+      BANDI_PG_POOL_MIN: "${BANDI_PG_POOL_MIN:-2}"
+      BANDI_PG_POOL_MAX: "${BANDI_PG_POOL_MAX:-8}"
       BANDI_BLOB_BACKEND: "${BANDI_BLOB_BACKEND:-local}"
       BANDI_S3_ENDPOINT: "${BANDI_S3_ENDPOINT:-}"
       BANDI_S3_BUCKET: "${BANDI_S3_BUCKET:-}"
       BANDI_S3_ACCESS_KEY: "${BANDI_S3_ACCESS_KEY:-}"
       BANDI_S3_SECRET_KEY: "${BANDI_S3_SECRET_KEY:-}"
+      BANDI_AIRGAP_MODE: "${BANDI_AIRGAP_MODE:-0}"
       BANDI_EDGE_BIN: "/app/bin/bandi-edge"
 
   bandi-docling:

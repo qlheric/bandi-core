@@ -1259,11 +1259,16 @@ class FdeHandler(BaseHTTPRequestHandler):
         )
         is_doc_intake_post = (
             method == "POST"
-            and len(parts) == 6
-            and parts[0] == "api"
-            and parts[1] == "fde"
-            and parts[2] == "engagements"
-            and parts[4:] == ["intake", "document"]
+            and (
+                (
+                    len(parts) == 6
+                    and parts[0] == "api"
+                    and parts[1] == "fde"
+                    and parts[2] == "engagements"
+                    and parts[4:] == ["intake", "document"]
+                )
+                or (parts == ["api", "fde", "system", "verify-archive"])
+            )
         )
         body_limit = (
             16 * 1024 * 1024

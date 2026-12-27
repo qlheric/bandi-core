@@ -1,0 +1,31 @@
+{{- if .Values.pdb.enabled }}
+{{- if ne .Values.storageBackend "file" }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "bandi-fde.fullname" . }}-console-pdb
+  labels:
+    app.kubernetes.io/name: bandi-console
+    {{- include "bandi-fde.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.pdb.minAvailable | default 1 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bandi-console
+      app.kubernetes.io/instance: {{ .Release.Name }}
+---
+{{- end }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "bandi-fde.fullname" . }}-portal-pdb
+  labels:
+    app.kubernetes.io/name: bandi-portal
+    {{- include "bandi-fde.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.pdb.minAvailable | default 1 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bandi-portal
+      app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
