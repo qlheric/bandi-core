@@ -30,8 +30,22 @@ import sys
 import time
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
+
+def _pg_param_sql(qmark_sql: str) -> str:
+    """将标准 `?` 占位符转换为 psycopg 参数化占位符（值严格走 tuple 参数，绝不拼 SQL）。"""
+    return qmark_sql.replace("?", "%s")
+
+
+_SQL_SELECT_JOB_PHASE = (
+    "SELECT job_phase FROM bandi_distributed_jobs WHERE job_id = ?"
+)
+_SQL_TAMPER_KV_DOC = (
+    "UPDATE bandi_kv_documents SET payload_json = ? "
+    "WHERE namespace = ? AND doc_key = ?"
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -198,9 +212,12 @@ def main() -> int:
         return 2
 
     docker_bin = str(DOCKER_EXE)
+    pg_user = "bandi"
     pg_password = f"BandiChaos_{secrets.token_hex(12)}"
     console_token = f"bandi-chaos-tok-{secrets.token_hex(12)}"
-    dsn = f"postgresql://bandi:{pg_password}@127.0.0.1:{PG_PORT}/bandi_chaos"
+    dsn = urllib.parse.urlunsplit(
+        ("postgresql", f"{pg_user}:{pg_password}@127.0.0.1:{PG_PORT}", "/bandi_chaos", "", "")
+    )
 
     work_root = REPO_ROOT / "rust" / "bandi-edge" / "target" / f".chaos_v33_{secrets.token_hex(4)}"
     pod_a_dir = work_root / "pod_a_data"
@@ -610,7 +627,7 @@ def main() -> int:
         assert job_id in reclaimed
         with psycopg.connect(dsn, autocommit=True) as chk_conn:
             with chk_conn.cursor() as cur:
-                cur.execute("SELECT job_phase FROM bandi_distributed_jobs WHERE job_id = %s", (job_id,))
+                cur.execute(_pg_param_sql(_SQL_SELECT_JOB_PHASE), (job_id,))
                 row_phase = cur.fetchone()
         assert row_phase is not None and row_phase[0] == "interrupted"
         report["scenarios"]["6_pod_a_kill_failover_and_r4_reclaim"] = {
@@ -629,7 +646,7 @@ def main() -> int:
         with psycopg.connect(dsn, autocommit=True) as raw_conn:
             with raw_conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE bandi_kv_documents SET payload_json = %s WHERE namespace = %s AND doc_key = %s",
+                    _pg_param_sql(_SQL_TAMPER_KV_DOC),
                     ('{"integrity":"TAMPERED_BY_ATTACKER"}', "chaos_tamper_probe", "probe-1"),
                 )
         tamper_caught = False

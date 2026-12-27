@@ -1186,8 +1186,12 @@ class FdeHandler(BaseHTTPRequestHandler):
                     _fail_dispatch(403, "executor_not_admitted", local_blocker)
                     return
 
-        # 若未配置非本地执行器工厂且执行器不是 local-*，入队前立即 400 拒绝（不返回假 202）
-        if self.app.job_worker_factory is None and not fde_dispatch_mod.is_local_executor(executor):
+        # 若未配置非本地执行器工厂且显式指定了非默认非本地执行器，入队前立即 400 拒绝（保留 L1 worker:default 兼容契约）
+        if (
+            self.app.job_worker_factory is None
+            and executor != "worker:default"
+            and not fde_dispatch_mod.is_local_executor(executor)
+        ):
             _fail_dispatch(400, "executor_unavailable", f"当前独立 FDE 运行时未配置非本地执行器工厂：{executor}")
             return
 

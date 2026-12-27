@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import http.client
 import json
 from pathlib import Path
@@ -87,12 +87,10 @@ def _fake_clamd_tcp_server():
                 else:
                     conn.sendall(b"stream: OK\x00")
         except OSError:
-            pass
+            return
         finally:
-            try:
+            with suppress(OSError):
                 conn.close()
-            except OSError:
-                pass
 
     def _serve() -> None:
         srv.settimeout(0.2)
@@ -111,10 +109,8 @@ def _fake_clamd_tcp_server():
         yield "127.0.0.1", port
     finally:
         stop.set()
-        try:
+        with suppress(OSError):
             srv.close()
-        except OSError:
-            pass
         th.join(timeout=3)
 
 

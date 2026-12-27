@@ -140,6 +140,7 @@ def _seed(data_dir: Path) -> None:
 def _running_fde(tmp_path: Path, data_dir: Path):
     app = console.FdeApp(
         data_dir=data_dir, token_path=tmp_path / "console" / "token",
+    )
     token = app.get_token()
     httpd = console.make_fde_server(app, host="127.0.0.1", port=0, portal_only=False)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)

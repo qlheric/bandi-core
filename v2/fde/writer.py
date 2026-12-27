@@ -635,14 +635,7 @@ def invalidate_evidence(
         try:
             _sync_evidence_invalidated_event(data_dir, updated, reason=clean_reason)
         except Exception:
-            from . import pg_repository as fde_pg_repo
-
-        try:
-            store.save_evidence(Path(data_dir), ev, expected_version=0)
-        except fde_pg_repo.HaStorageError as exc:
-            if exc.code == "version_conflict":
-                raise FdeWriteError("already_exists", f"Evidence 已存在：{ev_id}") from None
-            raise
+            store.save_evidence(Path(data_dir), ev)
             raise
     return updated
 

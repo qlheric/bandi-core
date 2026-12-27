@@ -386,8 +386,6 @@ def approve_ac(
     email = _check_actor(actor_email, actor_role)
     _check_decision(decision)
     meaning = _check_signature_meaning(signature_meaning, decision)
-    if decision == "rejected" and not meaning:
-        meaning = "rejection"
     signer_name = _clean_signer_name(signer_display_name)
     lease_key = f"{engagement_id}:ac:{ac_id}:{snapshot_sha256}"
     new_id = _new_approval_id(ts)
@@ -513,8 +511,6 @@ def approve_go_live(
     email = _check_actor(actor_email, actor_role)
     _check_decision(decision)
     meaning = _check_signature_meaning(signature_meaning, decision)
-    if decision == "rejected" and not meaning:
-        meaning = "rejection"
     signer_name = _clean_signer_name(signer_display_name)
     if approval_role not in GO_LIVE_STEPS:
         raise ApprovalError("approval_role_invalid", f"approval_role 必须是 {GO_LIVE_STEPS} 之一")
