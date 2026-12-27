@@ -897,15 +897,15 @@ def mount_plugins(
         ptr_path = active_mount_path(root, eid)
         state_path = mount_history_path(root, eid)
         ha_active = state_io.is_ha_mode(root)
-        prev_ptr_doc = (
-            state_io.read_json_doc(root, namespace="plugin_active_mount", doc_key=eid, file_path=ptr_path)
+        prev_ptr_doc, prev_ptr_ver = (
+            state_io.read_json_doc_with_version(root, namespace="plugin_active_mount", doc_key=eid, file_path=ptr_path)
             if ha_active
-            else None
+            else (None, 0)
         )
-        prev_state_doc = (
-            state_io.read_json_doc(root, namespace="plugin_policy_state", doc_key=eid, file_path=state_path)
+        prev_state_doc, prev_state_ver = (
+            state_io.read_json_doc_with_version(root, namespace="plugin_policy_state", doc_key=eid, file_path=state_path)
             if ha_active
-            else None
+            else (None, 0)
         )
         prev_ptr_bytes = ptr_path.read_bytes() if (not ha_active and ptr_path.is_file()) else None
         prev_state_bytes = state_path.read_bytes() if (not ha_active and state_path.is_file()) else None
@@ -917,28 +917,35 @@ def mount_plugins(
             "updated_at": mounted_at,
         }
 
-        state_io.write_json_doc(
-            root,
-            namespace="plugin_active_mount",
-            doc_key=eid,
-            engagement_id=eid,
-            file_path=ptr_path,
-            payload=pointer_doc,
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-        )
-        state_io.write_json_doc(
-            root,
-            namespace="plugin_policy_state",
-            doc_key=eid,
-            engagement_id=eid,
-            file_path=state_path,
-            payload=new_state,
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-        )
+        try:
+            state_io.write_json_doc(
+                root,
+                namespace="plugin_active_mount",
+                doc_key=eid,
+                engagement_id=eid,
+                file_path=ptr_path,
+                payload=pointer_doc,
+                expected_version=prev_ptr_ver if ha_active else None,
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+            state_io.write_json_doc(
+                root,
+                namespace="plugin_policy_state",
+                doc_key=eid,
+                engagement_id=eid,
+                file_path=state_path,
+                payload=new_state,
+                expected_version=prev_state_ver if ha_active else None,
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+        except state_io.StateIoError as exc:
+            if exc.code == "version_conflict":
+                raise PluginMountError("version_conflict", f"插件挂载并发版本冲突，请重试：{exc}") from exc
+            raise PluginMountError(exc.code, f"插件挂载写入失败：{exc}") from exc
 
         try:
             fde_events.append_event(
@@ -1026,6 +1033,12 @@ def unmount_plugins(
         prev_sha = str(ptr_doc.get("active_bundle_sha256") or "")
         pol_state = _read_policy_state_unlocked(root, eid)
         state_path = mount_history_path(root, eid)
+        ha_active = state_io.is_ha_mode(root)
+        _, state_ver = (
+            state_io.read_json_doc_with_version(root, namespace="plugin_policy_state", doc_key=eid, file_path=state_path)
+            if ha_active
+            else (None, 0)
+        )
 
         fde_events.append_event(
             root,
@@ -1042,24 +1055,30 @@ def unmount_plugins(
             actor=clean_reviewer,
         )
         state_io.delete_json_doc(root, namespace="plugin_active_mount", doc_key=eid, file_path=ptr_path)
-        state_io.write_json_doc(
-            root,
-            namespace="plugin_policy_state",
-            doc_key=eid,
-            engagement_id=eid,
-            file_path=state_path,
-            payload={
-                "locked_local_only": False,
-                "history_count": pol_state["history_count"] + 1,
-                "last_unmounted_bundle_sha256": prev_sha,
-                "unmounted_by": clean_actor,
-                "reviewed_by": clean_reviewer,
-                "updated_at": _now_iso(),
-            },
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-        )
+        try:
+            state_io.write_json_doc(
+                root,
+                namespace="plugin_policy_state",
+                doc_key=eid,
+                engagement_id=eid,
+                file_path=state_path,
+                payload={
+                    "locked_local_only": False,
+                    "history_count": pol_state["history_count"] + 1,
+                    "last_unmounted_bundle_sha256": prev_sha,
+                    "unmounted_by": clean_actor,
+                    "reviewed_by": clean_reviewer,
+                    "updated_at": _now_iso(),
+                },
+                expected_version=state_ver if ha_active else None,
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+        except state_io.StateIoError as exc:
+            if exc.code == "version_conflict":
+                raise PluginMountError("version_conflict", f"插件卸载并发版本冲突，请重试：{exc}") from exc
+            raise PluginMountError(exc.code, f"插件卸载状态写入失败：{exc}") from exc
     return {
         "engagement_id": eid,
         "unmounted_bundle_sha256": prev_sha,

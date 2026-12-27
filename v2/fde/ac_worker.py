@@ -320,7 +320,7 @@ def build_ac_context_bundle(
     engagement_id: str,
     ac_id: str,
 ) -> dict[str, Any]:
-    """为指定 AC 装配结构化四层业务上下文包 + 与实际送入 prompt 完全一致的 context_sha256。"""
+    """为指定 AC 装配结构化四层业务上下文包：返回结构化 bundle_core 的 context_sha256 与中和后最终 prompt 的 prompt_sha256。"""
     try:
         eid = store.validate_safe_id(engagement_id, "engagement_id")
     except ValueError as exc:
@@ -467,10 +467,12 @@ def build_ac_context_bundle(
     ]
     raw_prompt = "\n".join(prompt_lines)
     inj_res = edge_bridge.scan_and_neutralize_text(raw_prompt, source="ac_worker")
+    final_prompt = str(inj_res["text"])
     return {
         "context_sha256": ctx_sha,
+        "prompt_sha256": hashlib.sha256(final_prompt.encode("utf-8")).hexdigest(),
         "bundle": bundle_core,
-        "prompt": str(inj_res["text"]),
+        "prompt": final_prompt,
         "injection_guard": inj_res["injection_guard"],
     }
 
@@ -712,14 +714,14 @@ def dispatch_ac_run(
         facts_cited = _clean_list(external_receipt.get("facts_cited"), "external_receipt.facts_cited", sanitize=True)
         assumptions = _clean_list(external_receipt.get("assumptions"), "external_receipt.assumptions", sanitize=True)
         open_questions = _clean_list(external_receipt.get("open_questions"), "external_receipt.open_questions", sanitize=True)
-        # v3.6.0：对外部 CLI 回执自由文本一并执行间接提示注入扫描与高危中和（一次低基数记账）
+        # v3.6.0：对外部 CLI 回执自由文本一并执行间接提示注入扫描与高危中和（一次低基数记账，严格返回 str）
         combined_ext = "\n".join([summary_text, *facts_cited, *assumptions, *open_questions])
         ext_guard = edge_bridge.scan_and_neutralize_text(combined_ext, source="ac_worker", record_metric=True)
         if ext_guard["injection_guard"].get("verdict") == "blocked_sanitized":
-            summary_text = edge_bridge._neutralize_high_risk_injection(summary_text)
-            facts_cited = [edge_bridge._neutralize_high_risk_injection(x) for x in facts_cited]
-            assumptions = [edge_bridge._neutralize_high_risk_injection(x) for x in assumptions]
-            open_questions = [edge_bridge._neutralize_high_risk_injection(x) for x in open_questions]
+            summary_text = edge_bridge.neutralize_high_risk_text(summary_text)
+            facts_cited = [edge_bridge.neutralize_high_risk_text(x) for x in facts_cited]
+            assumptions = [edge_bridge.neutralize_high_risk_text(x) for x in assumptions]
+            open_questions = [edge_bridge.neutralize_high_risk_text(x) for x in open_questions]
         cli_src = _clean_str(external_receipt.get("cli_source"), "external_receipt.cli_source", max_len=80) or "external_cli"
         tool_trace = [{"tool": "external_cli_receipt", "cli_source": cli_src}]
         artifact_verification = "declared_external_unverified"
@@ -825,7 +827,7 @@ def review_ac_run(
     ha_active = state_io.is_ha_mode(Path(data_dir))
     with process_file_lock(store._fde_lock_path(run_file)):
         try:
-            record = state_io.read_json_doc(
+            record, record_ver = state_io.read_json_doc_with_version(
                 Path(data_dir),
                 namespace="ac_run_doc",
                 doc_key=f"{eid}:{run_id}",
@@ -944,6 +946,7 @@ def review_ac_run(
                 engagement_id=eid,
                 file_path=run_file,
                 payload=record,
+                expected_version=record_ver if ha_active else None,
                 ensure_ascii=False,
                 indent=2,
                 file_writer=atomic_write_json,
@@ -954,7 +957,23 @@ def review_ac_run(
                     atomic_write_text(ev_log_path, snapshot_before)
                 else:
                     ev_log_path.unlink(missing_ok=True)
-            raise AcWorkerError("io_error", f"写入复核记录失败并已回滚事件账：{exc}") from exc
+            else:
+                try:
+                    fde_events.append_event(
+                        Path(data_dir),
+                        eid,
+                        "decision.recorded",
+                        {
+                            "decision": "rollback",
+                            "reason": f"ac_review_kv_write_failed:{ev_rec.get('event_id', '')}:{getattr(exc, 'code', 'io_error')}",
+                            "owner": clean_actor,
+                        },
+                        actor=clean_actor,
+                    )
+                except fde_events.EventLogError:
+                    pass
+            code = "version_conflict" if isinstance(exc, state_io.StateIoError) and exc.code == "version_conflict" else "io_error"
+            raise AcWorkerError(code, f"写入复核记录失败并已记录回滚/补偿：{exc}") from exc
 
     # 若对应异步作业处于 awaiting_review，持同一作业锁安全推进至 completed（支持 File-First 与 HA 双模）
     job_file = _ac_runs_dir(Path(data_dir), eid) / f"{record['run_id']}.job.json"
@@ -1060,7 +1079,7 @@ def promote_ac_run_to_evidence(
 
     with process_file_lock(store._fde_lock_path(run_file)):
         try:
-            record = state_io.read_json_doc(
+            record, record_ver = state_io.read_json_doc_with_version(
                 Path(data_dir),
                 namespace="ac_run_doc",
                 doc_key=f"{eid}:{run_id}",
@@ -1254,7 +1273,7 @@ def run_cross_family_ai_review(
     clean_actor = _clean_str(actor, "actor", required=False, max_len=160) or "fde@local"
     with process_file_lock(store._fde_lock_path(run_file)):
         try:
-            record = state_io.read_json_doc(
+            record, record_ver = state_io.read_json_doc_with_version(
                 Path(data_dir),
                 namespace="ac_run_doc",
                 doc_key=f"{eid}:{run_id}",
@@ -1544,6 +1563,7 @@ def run_cross_family_ai_review(
                 engagement_id=eid,
                 file_path=run_file,
                 payload=record,
+                expected_version=record_ver if ha_active else None,
                 ensure_ascii=False,
                 indent=2,
                 file_writer=atomic_write_json,
@@ -1554,7 +1574,23 @@ def run_cross_family_ai_review(
                     atomic_write_text(ev_log_path, snapshot_before)
                 else:
                     ev_log_path.unlink(missing_ok=True)
-            raise AcWorkerError("io_error", f"写入跨家族 AI 复核记录失败并已回滚事件账：{exc}") from exc
+            else:
+                try:
+                    fde_events.append_event(
+                        Path(data_dir),
+                        eid,
+                        "decision.recorded",
+                        {
+                            "decision": "rollback",
+                            "reason": f"ac_ai_review_kv_write_failed:{ev_rec.get('event_id', '')}:{getattr(exc, 'code', 'io_error')}",
+                            "owner": clean_actor,
+                        },
+                        actor=clean_actor,
+                    )
+                except fde_events.EventLogError:
+                    pass
+            code = "version_conflict" if isinstance(exc, state_io.StateIoError) and exc.code == "version_conflict" else "io_error"
+            raise AcWorkerError(code, f"写入跨家族 AI 复核记录失败并已记录回滚/补偿：{exc}") from exc
 
     return {"ac_run": record, "ai_review": ai_review_obj, "review_artifact_markdown": review_md}
 

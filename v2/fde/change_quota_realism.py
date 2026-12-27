@@ -427,7 +427,7 @@ def record_l3_acceptance(
 
         history: list[dict[str, Any]] = []
         try:
-            prev_doc = state_io.read_json_doc(
+            prev_doc, prev_ver = state_io.read_json_doc_with_version(
                 root,
                 namespace="l3_acceptance",
                 doc_key=eid,
@@ -499,11 +499,12 @@ def record_l3_acceptance(
                 engagement_id=eid,
                 file_path=path,
                 payload=record,
+                expected_version=prev_ver if ha_repo is not None else None,
                 ensure_ascii=False,
                 indent=2,
                 file_writer=atomic_write_json,
             )
-        except Exception:
+        except Exception as exc:
             if ha_repo is None:
                 try:
                     if prev_ev_bytes is None:
@@ -514,6 +515,23 @@ def record_l3_acceptance(
                         tmp_restore.replace(ev_log_path)
                 except OSError:
                     pass
+            else:
+                try:
+                    fde_events.append_event(
+                        root,
+                        eid,
+                        "decision.recorded",
+                        actor=clean_app,
+                        payload={
+                            "decision": "rollback",
+                            "reason": f"l3_acceptance_kv_write_failed:{ev_rec.get('event_id', '')}:{getattr(exc, 'code', 'io_error')}",
+                            "owner": clean_app,
+                        },
+                    )
+                except fde_events.EventError:
+                    pass
+                if isinstance(exc, state_io.StateIoError) and exc.code == "version_conflict":
+                    raise QuotaRealismError("version_conflict", f"L3 验收签认并发冲突，已记补偿事件：{exc}") from exc
             raise
     return record
 

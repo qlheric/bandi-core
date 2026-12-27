@@ -2,8 +2,8 @@
 
 ## 当前口径（先读）
 
-- [README](../README.md)：项目定位（`v3.5.0` 16 域 `File-First → PG/SQLite-HA` 无损迁移与三道硬锁真恢复、MCP 2026 四眼审批单事务闭环、21 CFR Part 11 周期性留痕复核 & EU AI Act Annex IV 诚实映射、Rust `bandi-edge v2.2.1` 密码学锚定离线验真、极薄只读 A2A 名片与任务投影、全局治理零抖动 `postNavCls < 0.05` 与离线 Showcase `v3.5.0`）、里程碑总览、运行入口与实测口径。
-- [CHANGELOG](../CHANGELOG.md)：全版本单一变更总账（`v1.0.0` → `v3.5.0`）。
+- [README](../README.md)：项目定位（`v3.6.0` 全 49 项持久化状态域 100% PG16 + S3 零共享盘双活、Rust `bandi-edge v2.3.0` 瘦身至 420 KiB 与执行层防间接提示注入三入口接线、前后端 4 处大文件零破坏 Facade 减重、Ops 观测台全域 HA 覆盖与防注入遥测、CI Node 24 升级与离线 Showcase `v3.6.0`）、里程碑总览、运行入口与实测口径。
+- [CHANGELOG](../CHANGELOG.md)：全版本单一变更总账（`v1.0.0` → `v3.6.0`）。
 - [release-v1.9.0.md](release-v1.9.0.md)：`v1.9.0` ALCOA+ 单文件离线合规证据包、框架无关便携知识资产包导出/防伪造导入与备份演练外部回执核验发布说明。
 - [release-v1.8.0.md](release-v1.8.0.md)：`v1.8.0` 独立双视角配置、外部只读回执三态验真（`DataQualityReceipt` / `VendorEvalReceipt`）与轻量供应商准入治理发布说明。
 - [release-v1.7.0.md](release-v1.7.0.md)：`v1.7.0` 本地受控只读多步工具循环、`pg_stat_statements` 写放大/存储上限排序、Nginx/Envoy/JSONL 去 PII 日志排障与多渠道 SSRF 脱敏告警发布说明。

@@ -201,9 +201,55 @@ def purge_engagement(
             code = "legal_hold_corrupt" if hold["corrupt"] else "legal_hold_active"
             raise LifecycleError(code, f"Engagement 处于 Legal Hold 状态，禁止删除：{eid}")
 
+        # D-047 彻底清理前先收集该 engagement 名下全部重型 BlobStore 对象键（本地与 S3 双路径零残留）
+        blob_targets: list[tuple[str, str]] = []
+        if repo is not None:
+            for _dk, doc in repo.list_documents("external_receipt_summary", engagement_id=eid, skip_corrupt=True):
+                sha = str(doc.get("receipt_sha256") or "").strip().lower()
+                if sha:
+                    blob_targets.append(("external_receipts_raw", f"{eid}/{sha}.json"))
+            for _dk, doc in repo.list_documents("ac_run_doc", engagement_id=eid, skip_corrupt=True):
+                for ref_key in (
+                    str(doc.get("artifact_ref") or ""),
+                    str((doc.get("ai_review") or {}).get("review_artifact_ref") or "")
+                    if isinstance(doc.get("ai_review"), dict)
+                    else "",
+                ):
+                    clean_rel = ref_key.strip().replace("\\", "/").lstrip("/")
+                    if clean_rel and not clean_rel.startswith("/") and ".." not in clean_rel.split("/"):
+                        tail = clean_rel[len("ac-runs/") :] if clean_rel.startswith("ac-runs/") else clean_rel
+                        if tail and "/" not in tail:
+                            blob_targets.append(("ac_run_artifacts", f"{eid}/{tail}"))
+            for dk, doc in repo.list_documents("portal_upload", engagement_id=eid, skip_corrupt=True):
+                up_id = str(doc.get("upload_id") or dk.split(":")[-1]).strip()
+                if up_id:
+                    blob_targets.append(("portal_uploads", f"{up_id}.bin"))
+
         removed_dirs = 0
+        purged_blobs = 0
+        blob_cleanup_warnings: list[str] = []
         if repo is not None:
             repo.delete_all_engagement_records(eid)
+        if blob_targets:
+            from . import blob_store as fde_blob_store
+
+            try:
+                bstore = fde_blob_store.resolve_blob_store(Path(data_dir))
+                for b_ns, b_key in sorted(set(blob_targets)):
+                    try:
+                        if bstore.delete(b_ns, b_key):
+                            purged_blobs += 1
+                    except fde_blob_store.BlobStoreError as exc:
+                        blob_cleanup_warnings.append(f"{b_ns}/{b_key}: {exc.code}")
+            except fde_blob_store.BlobStoreError as exc:
+                blob_cleanup_warnings.append(f"blob_store_init: {exc.code}")
+        for local_blob_dir in (
+            Path(data_dir) / "fde" / "blobs" / "external_receipts_raw" / eid,
+            Path(data_dir) / "fde" / "blobs" / "ac_run_artifacts" / eid,
+        ):
+            if local_blob_dir.is_dir():
+                shutil.rmtree(local_blob_dir)
+                removed_dirs += 1
         if eng_dir.is_dir():
             shutil.rmtree(eng_dir)
             removed_dirs += 1
@@ -217,6 +263,8 @@ def purge_engagement(
             "actor": clean_actor,
             "reason": clean_reason,
             "removed_dirs": removed_dirs,
+            "purged_blobs_count": purged_blobs,
+            "blob_cleanup_warnings": blob_cleanup_warnings,
             "purged_at": _now_iso(),
         }
         state_io.append_jsonl_record(

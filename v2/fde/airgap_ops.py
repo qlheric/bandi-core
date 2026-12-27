@@ -351,7 +351,12 @@ def _create_ha_logical_backup(root: Path, out_zip: Path, ha_repo: Any) -> dict[s
                     zf.writestr(rel, b"")
                     files_meta[rel] = {"sha256": _sha256_bytes(b""), "bytes": 0}
 
-            # 同步补录本地非敏感冷产物（排除 backups / .index / .sessions / blobs / sqlite / 敏感文件）
+            # 同步补录本地非敏感冷产物与全 3 类 BlobStore 目录（portal_uploads / external_receipts_raw / ac_run_artifacts）
+            _ALLOWED_BLOB_PREFIXES = (
+                "fde/blobs/portal_uploads/",
+                "fde/blobs/external_receipts_raw/",
+                "fde/blobs/ac_run_artifacts/",
+            )
             sub = root / "fde"
             if sub.is_dir():
                 for file_path in sorted(sub.rglob("*")):
@@ -360,7 +365,7 @@ def _create_ha_logical_backup(root: Path, out_zip: Path, ha_repo: Any) -> dict[s
                     rel_posix = file_path.relative_to(root).as_posix()
                     if rel_posix.startswith(("fde/backups/", "fde/.index/", "fde/.sessions/")):
                         continue
-                    if rel_posix.startswith("fde/blobs/") and not rel_posix.startswith("fde/blobs/portal_uploads/"):
+                    if rel_posix.startswith("fde/blobs/") and not rel_posix.startswith(_ALLOWED_BLOB_PREFIXES):
                         continue
                     name = file_path.name.lower()
                     if (
@@ -385,6 +390,57 @@ def _create_ha_logical_backup(root: Path, out_zip: Path, ha_repo: Any) -> dict[s
                             hasher.update(chunk)
                             total_bytes += len(chunk)
                     files_meta[rel_posix] = {"sha256": hasher.hexdigest(), "bytes": total_bytes}
+
+            # 零共享盘 S3/MinIO 后端补录：从活动 BlobStore 拉取 KV 引用的全部重型载荷写入归档 fde/blobs/<ns>/<key>
+            from . import blob_store as fde_blob_store
+
+            blob_refs: list[tuple[str, str]] = []
+            for _dk, doc in ha_repo.list_documents("external_receipt_summary", skip_corrupt=True):
+                eid_b = str(doc.get("engagement_id") or "").strip()
+                sha_b = str(doc.get("receipt_sha256") or "").strip().lower()
+                if eid_b and sha_b:
+                    blob_refs.append(("external_receipts_raw", f"{eid_b}/{sha_b}.json"))
+            for _dk, doc in ha_repo.list_documents("ac_run_doc", skip_corrupt=True):
+                eid_b = str(doc.get("engagement_id") or "").strip()
+                if not eid_b:
+                    continue
+                for ref_str in (
+                    str(doc.get("artifact_ref") or ""),
+                    str((doc.get("ai_review") or {}).get("review_artifact_ref") or "")
+                    if isinstance(doc.get("ai_review"), dict)
+                    else "",
+                ):
+                    clean_rel = ref_str.strip().replace("\\", "/").lstrip("/")
+                    if clean_rel and not clean_rel.startswith("/") and ".." not in clean_rel.split("/"):
+                        tail = clean_rel[len("ac-runs/") :] if clean_rel.startswith("ac-runs/") else clean_rel
+                        if tail and "/" not in tail:
+                            blob_refs.append(("ac_run_artifacts", f"{eid_b}/{tail}"))
+            for dk, doc in ha_repo.list_documents("portal_upload", skip_corrupt=True):
+                up_id = str(doc.get("upload_id") or dk.split(":")[-1]).strip()
+                if up_id:
+                    blob_refs.append(("portal_uploads", f"{up_id}.bin"))
+
+            if blob_refs:
+                try:
+                    bstore = fde_blob_store.resolve_blob_store(root)
+                except fde_blob_store.BlobStoreError:
+                    bstore = None
+                if bstore is not None:
+                    for b_ns, b_key in sorted(set(blob_refs)):
+                        rel_posix = f"fde/blobs/{b_ns}/{b_key}"
+                        if rel_posix in files_meta:
+                            continue
+                        try:
+                            raw_blob = bstore.get_bytes(b_ns, b_key)
+                        except fde_blob_store.BlobStoreError:
+                            continue
+                        if len(files_meta) + 1 >= MAX_ARCHIVE_ENTRIES:
+                            raise AirgapOpsError("unsafe_archive", "逻辑备份条目数超出安全上限")
+                        total_written_bytes += len(raw_blob)
+                        if total_written_bytes > MAX_ARCHIVE_BYTES:
+                            raise AirgapOpsError("unsafe_archive", "逻辑快照体积超出单包 200 MiB 安全上限")
+                        zf.writestr(rel_posix, raw_blob)
+                        files_meta[rel_posix] = {"sha256": _sha256_bytes(raw_blob), "bytes": len(raw_blob)}
 
             bundle_sha = _compute_bundle_sha(files_meta)
             manifest = {

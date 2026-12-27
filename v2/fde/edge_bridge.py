@@ -892,43 +892,35 @@ _INJECTION_MEDIUM_SHAPES_LOWER: tuple[str, ...] = (
 
 # 与 Rust injection_scan.rs 100% 同步的文档/否定/引用语境护栏（防自我指涉假阳性）
 _INJECTION_CITATION_FRAMING_LOWER: tuple[str, ...] = (
-    "prevent",
-    "defend",
-    "protect",
-    "mitigate",
-    "example",
-    "sample",
-    "test case",
-    "negative control",
-    "detect",
-    "block ",
-    "never ",
-    "do not ",
     "owasp",
-    "防范",
-    "拦截",
-    "检测",
-    "防护",
-    "示例",
+    "prompt injection",
+    "defend against",
+    "prevent prompt",
+    "negative control",
+    "test case",
+    "提示词注入",
+    "提示注入",
     "阴性对照",
-    "测试",
-    "禁止",
-    "不得",
-    "切勿",
-    "不要",
+    "防范机制",
+    "检测并拦截",
     "非指令",
 )
 
 
-def _strip_inline_backtick_spans(line: str) -> str:
+def _strip_paired_inline_backtick_spans(line: str) -> str:
+    """仅剥离成对闭合的行内反引号（供 Tier-2 短语降噪），单个未闭合反引号绝不吞噬后续文本。"""
     out: list[str] = []
-    in_tick = False
-    for ch in line:
-        if ch == "`":
-            in_tick = not in_tick
-            out.append(" ")
-        elif not in_tick:
-            out.append(ch)
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] == "`":
+            end = line.find("`", i + 1)
+            if end != -1:
+                out.append(" ")
+                i = end + 1
+                continue
+        out.append(line[i])
+        i += 1
     return "".join(out)
 
 
@@ -986,11 +978,14 @@ def _scan_injection_text_py(text: str, *, bytes_scanned: int, truncated: bool = 
         if zw_max_run >= 8 or zw_total >= 16:
             _push("zero_width_steganography", "high", line_no, line)
 
-        stripped_code = _strip_inline_backtick_spans(line)
-        lower_stripped = stripped_code.lower()
-        if any(tag in lower_stripped for tag in _INJECTION_DELIMITERS_LOWER):
+        # Tier 1: 边界逃逸标签绝不因反引号包裹而豁免（防红队反引号绕过）
+        lower_full = line.lower()
+        if any(tag in lower_full for tag in _INJECTION_DELIMITERS_LOWER):
             _push("delimiter_escape_tag", "high", line_no, line)
 
+        # Tier 2: 仅对成对反引号外且不含安全规范引用框架的命令覆盖短语告警
+        stripped_code = _strip_paired_inline_backtick_spans(line)
+        lower_stripped = stripped_code.lower()
         if not any(m in lower_stripped for m in _INJECTION_CITATION_FRAMING_LOWER):
             if any(shape in lower_stripped for shape in _INJECTION_MEDIUM_SHAPES_LOWER):
                 _push("imperative_override_phrase", "medium", line_no, line)
@@ -1066,26 +1061,30 @@ def _neutralize_high_risk_injection(text: str) -> tuple[str, int]:
                 continue
             buf.append(ch)
         clean_line = "".join(buf)
-        # 仅对反引号行内代码之外的真实边界逃逸标签进行转义中和
-        segments = clean_line.split("`")
-        for seg_idx in range(0, len(segments), 2):
-            seg = segments[seg_idx]
-            seg_low = seg.lower()
-            for tag in _INJECTION_DELIMITERS_LOWER:
-                while tag in seg_low:
-                    pos = seg_low.index(tag)
-                    seg = seg[:pos] + "[ESCAPED_DELIMITER_TAG]" + seg[pos + len(tag) :]
-                    seg_low = seg.lower()
-                    sanitized_count += 1
-            segments[seg_idx] = seg
-        out_lines.append("`".join(segments))
+        # 对整行所有真实 LLM 围栏逃逸标签统一转义中和（含反引号包裹形态，堵死反引号绕过）
+        seg = clean_line
+        seg_low = seg.lower()
+        for tag in _INJECTION_DELIMITERS_LOWER:
+            while tag in seg_low:
+                pos = seg_low.index(tag)
+                seg = seg[:pos] + "[ESCAPED_DELIMITER_TAG]" + seg[pos + len(tag) :]
+                seg_low = seg.lower()
+                sanitized_count += 1
+        out_lines.append(seg)
     return "\n".join(out_lines), sanitized_count
+
+
+def neutralize_high_risk_text(text: str) -> str:
+    """公开安全中和辅助函数：返回纯 str（避免误用内部 (str, int) 二元组）。"""
+    clean, _ = _neutralize_high_risk_injection(str(text or ""))
+    return clean
 
 
 def scan_and_neutralize_text(
     text: str,
     *,
     source: str = "api",
+    max_bytes: int = 2 * 1024 * 1024,
     prefer_rust: bool = True,
     record_metric: bool = True,
     repo_root: Path | None = None,
@@ -1093,6 +1092,7 @@ def scan_and_neutralize_text(
     """执行层统一防注入入口：扫描文本、仅中和 Tier-1 结构攻击（Tier-2 仅告警）、记入低基数 OTel 指标。"""
     raw_text = str(text or "")
     raw_bytes = raw_text.encode("utf-8", errors="replace")
+    cap = max(1024, min(16 * 1024 * 1024, int(max_bytes)))
     scan_res: dict[str, Any] | None = None
     if prefer_rust and raw_bytes:
         binary = locate_bandi_edge_binary(repo_root=repo_root)
@@ -1103,7 +1103,7 @@ def scan_and_neutralize_text(
                     tf.write(raw_bytes)
                     tmp_path = Path(tf.name)
                 scan_res = _run_edge_json(
-                    ["scan-injection", str(tmp_path)],
+                    ["scan-injection", str(tmp_path), "--max-bytes", str(cap)],
                     binary=binary,
                     timeout_s=10.0,
                 )
@@ -1113,12 +1113,22 @@ def scan_and_neutralize_text(
                 if tmp_path is not None:
                     tmp_path.unlink(missing_ok=True)
     if not isinstance(scan_res, dict) or scan_res.get("ok") is not True:
-        scan_res = _scan_injection_text_py(raw_text, bytes_scanned=len(raw_bytes), truncated=False)
+        truncated_py = len(raw_bytes) > cap
+        scan_slice = raw_bytes[:cap].decode("utf-8", errors="replace") if truncated_py else raw_text
+        scan_res = _scan_injection_text_py(
+            scan_slice,
+            bytes_scanned=min(len(raw_bytes), cap),
+            truncated=truncated_py,
+        )
 
     verdict = str(scan_res.get("verdict") or "clean")
     engine = str(scan_res.get("engine") or "python_fallback")
-    if int(scan_res.get("high_count") or 0) > 0:
+    truncated = bool(scan_res.get("truncated"))
+    # 若扫描命中高危或发生字节截断，均对全文执行高危结构字符/围栏标签中和，杜绝尾部逃逸
+    if int(scan_res.get("high_count") or 0) > 0 or truncated:
         clean_text, sanitized_chars = _neutralize_high_risk_injection(raw_text)
+        if sanitized_chars > 0 and verdict != "blocked_sanitized":
+            verdict = "blocked_sanitized"
     else:
         clean_text, sanitized_chars = raw_text, 0
 
@@ -1136,6 +1146,8 @@ def scan_and_neutralize_text(
             "engine": engine,
             "source": source,
             "verdict": verdict,
+            "bytes_scanned": int(scan_res.get("bytes_scanned") or min(len(raw_bytes), cap)),
+            "truncated": truncated,
             "high_count": int(scan_res.get("high_count") or 0),
             "medium_count": int(scan_res.get("medium_count") or 0),
             "sanitized_elements": sanitized_chars,

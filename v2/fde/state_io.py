@@ -176,6 +176,25 @@ def read_json_doc(
     return parsed
 
 
+def read_json_doc_with_version(
+    data_dir: Path | str,
+    *,
+    namespace: str,
+    doc_key: str,
+    file_path: Path,
+) -> tuple[dict[str, Any] | None, int]:
+    """读取 JSON 对象文档并返回 `(doc, version)`（不存在时返回 `(None, 0)`），供 HA 跨 Pod 乐观锁 CAS。"""
+    repo = active_repo(data_dir)
+    if repo is not None:
+        try:
+            doc, ver = repo.get_document_with_version(namespace, doc_key)
+        except pg_schema.HaStorageError as exc:
+            raise StateIoError(exc.code, str(exc)) from exc
+        return (dict(doc) if isinstance(doc, dict) else None), int(ver or 0)
+    doc = read_json_doc(data_dir, namespace=namespace, doc_key=doc_key, file_path=file_path)
+    return doc, (1 if doc is not None else 0)
+
+
 def write_json_doc(
     data_dir: Path | str,
     *,
@@ -313,8 +332,9 @@ def write_raw_bytes_doc(
     file_path: Path,
     raw_bytes: bytes,
     metadata: Mapping[str, Any] | None = None,
+    expected_version: int | None = None,
 ) -> str:
-    """精确按 UTF-8 原始字节写入不可变文档并返回 64 位 SHA-256。"""
+    """精确按 UTF-8 原始字节写入不可变文档并返回 64 位 SHA-256（支持 HA 乐观锁 expected_version）。"""
     raw = bytes(raw_bytes)
     digest = _sha256_bytes(raw)
     repo = active_repo(data_dir)
@@ -331,6 +351,7 @@ def write_raw_bytes_doc(
                 doc_key,
                 engagement_id or GLOBAL_SCOPE_EID,
                 payload,
+                expected_version=expected_version,
             )
         except pg_schema.HaStorageError as exc:
             raise StateIoError(exc.code, str(exc)) from exc
@@ -338,6 +359,58 @@ def write_raw_bytes_doc(
     p = Path(file_path)
     atomic_write_text(p, raw.decode("utf-8"))
     return digest
+
+
+def mutate_json_doc_cas(
+    data_dir: Path | str,
+    *,
+    namespace: str,
+    doc_key: str,
+    engagement_id: str,
+    file_path: Path,
+    mutator: Any,
+    max_retries: int = 6,
+    ensure_ascii: bool = False,
+    indent: int | None = 2,
+    sort_keys: bool = False,
+    file_writer: Any = None,
+) -> tuple[dict[str, Any], Any]:
+    """HA 跨 Pod 乐观锁 CAS 读-改-写原语（冲突自动重试，防止多 Pod 丢更新）；File-First 退化为单次读写。
+
+    ``mutator(current_doc_or_none)`` 返回 ``(new_payload_dict, extra_result)``；
+    若 ``new_payload_dict is None`` 则表示无需写入直接返回 ``(current_doc, extra_result)``。
+    """
+    attempts = max(1, int(max_retries) + 1) if is_ha_mode(data_dir) else 1
+    for attempt in range(attempts):
+        cur_doc, ver = read_json_doc_with_version(
+            data_dir,
+            namespace=namespace,
+            doc_key=doc_key,
+            file_path=file_path,
+        )
+        new_payload, extra = mutator(cur_doc)
+        if new_payload is None:
+            return (cur_doc or {}), extra
+        try:
+            write_json_doc(
+                data_dir,
+                namespace=namespace,
+                doc_key=doc_key,
+                engagement_id=engagement_id,
+                file_path=file_path,
+                payload=new_payload,
+                expected_version=ver if is_ha_mode(data_dir) else None,
+                ensure_ascii=ensure_ascii,
+                indent=indent,
+                sort_keys=sort_keys,
+                file_writer=file_writer,
+            )
+            return dict(new_payload), extra
+        except StateIoError as exc:
+            if exc.code == "version_conflict" and attempt + 1 < attempts:
+                continue
+            raise
+    raise StateIoError("version_conflict", f"{namespace}/{doc_key} 并发写入冲突，超过最大重试次数")
 
 
 def list_raw_bytes_docs(
@@ -620,6 +693,9 @@ def ha_domain_coverage_report(
                 f"全部 {total} 个持久化状态域代码已支持 HA；若需跨节点完全零共享盘，请同时启用 BANDI_STORAGE_BACKEND=postgres 与 BANDI_BLOB_BACKEND=s3"
             )
         ),
+        "local_workspace_execution_note": (
+            "说明：49/49 覆盖指 Bandi OS 自身持久化状态域零共享盘；针对目标只读代码仓库/本地沙箱的巡检、评测或外部 HTML 原型预览，执行节点仍需可访问对应只读工作区目录。"
+        ),
         "domains": [
             {
                 "domain_id": spec.domain_id,
@@ -652,8 +728,10 @@ __all__ = [
     "is_ha_mode",
     "list_json_docs",
     "list_raw_bytes_docs",
+    "mutate_json_doc_cas",
     "put_verified_blob",
     "read_json_doc",
+    "read_json_doc_with_version",
     "read_jsonl_records",
     "read_raw_bytes_doc",
     "write_json_doc",

@@ -302,6 +302,13 @@ def create_vendor_submission(
     }
 
     with process_file_lock(_lock_path(data_dir, eid)):
+        ha_active = state_io.is_ha_mode(Path(data_dir))
+        _, sub_doc_ver = state_io.read_json_doc_with_version(
+            Path(data_dir),
+            namespace="vendor_submissions",
+            doc_key=eid,
+            file_path=_submissions_path(data_dir, eid),
+        )
         items = _load_submissions_raw(data_dir, eid)
         if any(item.get("submission_id") == sid for item in items):
             raise VendorGovernanceError("conflict", f"submission_id 已存在：{sid}（不可覆写，请使用新提交号）")
@@ -334,6 +341,13 @@ def bind_submission_receipt(
     clean_actor = _clean_str(actor, "actor", required=True, max_len=120)
 
     with process_file_lock(_lock_path(data_dir, eid)):
+        ha_active = state_io.is_ha_mode(Path(data_dir))
+        _, sub_doc_ver = state_io.read_json_doc_with_version(
+            Path(data_dir),
+            namespace="vendor_submissions",
+            doc_key=eid,
+            file_path=_submissions_path(data_dir, eid),
+        )
         items = _load_submissions_raw(data_dir, eid)
         target_idx = next((i for i, it in enumerate(items) if it.get("submission_id") == sid), None)
         if target_idx is None:
@@ -448,6 +462,13 @@ def adjudicate_submission(
         ret_list = [clean_reason]
 
     with process_file_lock(_lock_path(data_dir, eid)):
+        ha_active = state_io.is_ha_mode(Path(data_dir))
+        _, sub_doc_ver = state_io.read_json_doc_with_version(
+            Path(data_dir),
+            namespace="vendor_submissions",
+            doc_key=eid,
+            file_path=_submissions_path(data_dir, eid),
+        )
         items = _load_submissions_raw(data_dir, eid)
         target_idx = next((i for i, it in enumerate(items) if it.get("submission_id") == sid), None)
         if target_idx is None:
@@ -526,8 +547,7 @@ def adjudicate_submission(
             "decided_at": _now_iso(),
         }
 
-        # 先备份 events.jsonl 快照再追加事件；若后续写 submissions.json 失败则原子回滚事件账，杜绝状态分裂
-        ha_active = state_io.is_ha_mode(Path(data_dir))
+        # 先备份 events.jsonl 快照再追加事件；若后续写 submissions.json 失败则原子回滚/补偿事件账，杜绝状态分裂
         ev_log_path = fde_events.event_log_path(Path(data_dir), eid)
         prev_ev_bytes = ev_log_path.read_bytes() if (not ha_active and ev_log_path.is_file()) else None
         event_decision = "approved" if clean_dec == "admitted" else "rejected"
@@ -563,9 +583,10 @@ def adjudicate_submission(
                 engagement_id=eid,
                 file_path=_submissions_path(data_dir, eid),
                 payload={"schema_version": "1.0", "submissions": items},
+                expected_version=sub_doc_ver if ha_active else None,
                 file_writer=atomic_write_json,
             )
-        except Exception:
+        except Exception as exc:
             if not ha_active:
                 try:
                     if prev_ev_bytes is None:
@@ -576,6 +597,23 @@ def adjudicate_submission(
                         tmp_restore.replace(ev_log_path)
                 except OSError:
                     pass
+            else:
+                try:
+                    fde_events.append_event(
+                        data_dir,
+                        eid,
+                        "decision.recorded",
+                        actor=clean_adj,
+                        payload={
+                            "decision": "rollback",
+                            "reason": f"vendor_adjudication_kv_write_failed:{ev_rec.get('event_id', '')}:{getattr(exc, 'code', 'io_error')}",
+                            "owner": clean_adj,
+                        },
+                    )
+                except fde_events.EventError:
+                    pass
+                if isinstance(exc, state_io.StateIoError) and exc.code == "version_conflict":
+                    raise VendorGovernanceError("version_conflict", f"供应商裁决并发冲突，已记补偿事件：{exc}") from exc
             raise
     return sub
 

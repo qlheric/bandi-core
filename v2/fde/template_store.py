@@ -334,8 +334,14 @@ def save_template(data_dir: Path, data: dict) -> dict:
                         engagement_id=state_io.GLOBAL_SCOPE_EID,
                         file_path=path,
                         raw_bytes=new_bytes,
+                        expected_version=0,
                     )
                 except state_io.StateIoError as exc:
+                    if exc.code == "version_conflict":
+                        raise TemplateStoreError(
+                            f"模板 {template_id}@{version} 并发写入冲突（version_conflict，未覆盖不可变版本）",
+                            ERR_VERSION_CONFLICT,
+                        ) from exc
                     raise TemplateStoreError(f"{STORE_SCHEMA}: 写入失败（{exc}）", ERR_IO) from exc
                 idempotent = False
         elif path.exists():
@@ -802,11 +808,12 @@ def import_template_pack(
     if not parsed_templates:
         raise TemplateStoreError("模板资产包不含任何可导入模板 JSON", ERR_INVALID)
 
-    # 第二阶段：在单把目录锁内先全量预检冲突（包内重复 + 本地已有版本），全过后再原子落盘并在异常时回滚本次新建文件
+    # 第二阶段：在单把目录锁内先全量预检冲突（包内重复 + 本地/HA 已有版本），全过后再原子落盘并在异常时回滚本次新建项
     root = store_root(Path(data_dir))
+    ha_active = state_io.is_ha_mode(Path(data_dir))
     imported_results: list[dict[str, Any]] = []
     with _store_lock(root):
-        planned: list[tuple[dict[str, Any], Path, bytes, bool]] = []
+        planned: list[tuple[dict[str, Any], Path, str, bytes, bool]] = []
         seen_in_pack: dict[tuple[str, str], bytes] = {}
         for tpl in parsed_templates:
             tid = tpl["template_id"]
@@ -823,27 +830,72 @@ def import_template_pack(
             seen_in_pack[key] = new_bytes
 
             dest = _template_path(Path(data_dir), tid, ver)
+            doc_key = f"{_token(tid)}:{_token(ver)}"
             rel = f"{_token(tid)[:12]}/{_token(ver)[:12]}.json"
-            if dest.exists():
+            if ha_active:
+                try:
+                    existing_bytes = state_io.read_raw_bytes_doc(
+                        Path(data_dir),
+                        namespace="template_catalog_entry",
+                        doc_key=doc_key,
+                        file_path=dest,
+                    )
+                except state_io.StateIoError as exc:
+                    raise TemplateStoreError(f"{rel}: 既有模板校验失败（{exc}）", ERR_CORRUPT) from exc
+                if existing_bytes is not None:
+                    existing = _read_existing_bytes(existing_bytes, rel)
+                    if existing.get("template_id") != tid or existing.get("version") != ver:
+                        raise TemplateStoreError(f"{rel}: 内容与路径不匹配", ERR_CORRUPT)
+                    if _canonical_bytes(existing) == new_bytes:
+                        planned.append((tpl, dest, doc_key, new_bytes, True))
+                    else:
+                        raise TemplateStoreError(
+                            f"模板 {tid}@{ver} 已存在且内容不同（version_conflict，整包拒绝未落盘）",
+                            ERR_VERSION_CONFLICT,
+                        )
+                else:
+                    planned.append((tpl, dest, doc_key, new_bytes, False))
+            elif dest.exists():
                 existing = _read_existing(dest, rel)
                 if existing.get("template_id") != tid or existing.get("version") != ver:
                     raise TemplateStoreError(f"{rel}: 内容与路径不匹配", ERR_CORRUPT)
                 if _canonical_bytes(existing) == new_bytes:
-                    planned.append((tpl, dest, new_bytes, True))
+                    planned.append((tpl, dest, doc_key, new_bytes, True))
                 else:
                     raise TemplateStoreError(
                         f"模板 {tid}@{ver} 已存在且内容不同（version_conflict，整包拒绝未落盘）",
                         ERR_VERSION_CONFLICT,
                     )
             else:
-                planned.append((tpl, dest, new_bytes, False))
+                planned.append((tpl, dest, doc_key, new_bytes, False))
 
         created_paths: list[Path] = []
+        created_doc_keys: list[tuple[str, Path]] = []
         try:
-            for tpl, dest, new_bytes, already_exists in planned:
+            for tpl, dest, doc_key, new_bytes, already_exists in planned:
                 if not already_exists:
-                    _atomic_write(dest, new_bytes)
-                    created_paths.append(dest)
+                    if ha_active:
+                        try:
+                            state_io.write_raw_bytes_doc(
+                                Path(data_dir),
+                                namespace="template_catalog_entry",
+                                doc_key=doc_key,
+                                engagement_id=state_io.GLOBAL_SCOPE_EID,
+                                file_path=dest,
+                                raw_bytes=new_bytes,
+                                expected_version=0,
+                            )
+                        except state_io.StateIoError as exc:
+                            if exc.code == "version_conflict":
+                                raise TemplateStoreError(
+                                    f"模板 {tpl['template_id']}@{tpl['version']} 并发导入冲突（version_conflict，已回滚）",
+                                    ERR_VERSION_CONFLICT,
+                                ) from exc
+                            raise TemplateStoreError(f"HA 写入模板失败：{exc}", ERR_IO) from exc
+                        created_doc_keys.append((doc_key, dest))
+                    else:
+                        _atomic_write(dest, new_bytes)
+                        created_paths.append(dest)
                 imported_results.append(
                     {
                         "template_id": tpl["template_id"],
@@ -855,6 +907,16 @@ def import_template_pack(
                     }
                 )
         except Exception:
+            for dk, p in created_doc_keys:
+                try:
+                    state_io.delete_json_doc(
+                        Path(data_dir),
+                        namespace="template_catalog_entry",
+                        doc_key=dk,
+                        file_path=p,
+                    )
+                except state_io.StateIoError:
+                    pass
             for p in created_paths:
                 try:
                     p.unlink(missing_ok=True)

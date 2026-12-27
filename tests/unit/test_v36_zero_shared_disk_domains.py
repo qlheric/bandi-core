@@ -135,6 +135,7 @@ def test_all_18_domains_roam_across_zero_shared_disk_pods_with_s3_blob_offload(
     monkeypatch.setenv(blob_store.BLOB_BACKEND_ENV, "s3")
     monkeypatch.setenv(blob_store.S3_ENDPOINT_ENV, f"http://127.0.0.1:{s3.port}")
     monkeypatch.setenv(blob_store.S3_BUCKET_ENV, "bandi-zsd")
+    monkeypatch.setenv(blob_store.S3_PREFIX_ENV, "zsdtest")
     monkeypatch.setenv(blob_store.S3_ACCESS_KEY_ENV, "test-ak")
     monkeypatch.setenv(blob_store.S3_SECRET_KEY_ENV, "test-sk")
     fde_repo.reset_active_repository_cache()
@@ -576,7 +577,66 @@ def test_all_18_domains_roam_across_zero_shared_disk_pods_with_s3_blob_offload(
         saved_ir = index_review.save_review(pod_a, eid, rev_report, ac_ids=["AC-1"])
         assert saved_ir["saved"] is True
 
-        # 18) data_lifecycle (legal-hold + purge across Pod A & Pod B + global deletion-ledger)
+        # 红队回归（DSH #10）：HA 重复导入相同外部回执不膨胀 external_receipts_index
+        from v2.fde import state_io
+
+        idx_before = state_io.read_jsonl_records(
+            pod_b,
+            namespace="external_receipts_index",
+            file_path=pod_b / "fde" / "engagements" / eid / "external-receipts" / "index.jsonl",
+            engagement_id=eid,
+        )
+        external_receipts.import_data_quality_receipt(
+            pod_b,
+            eid,
+            dq_bytes,
+            imported_by="lead@zsd.example",
+            source_id="src-lims",
+        )
+        idx_after = state_io.read_jsonl_records(
+            pod_b,
+            namespace="external_receipts_index",
+            file_path=pod_b / "fde" / "engagements" / eid / "external-receipts" / "index.jsonl",
+            engagement_id=eid,
+        )
+        assert len(idx_after) == len(idx_before)
+
+        # 红队回归（DSH #6）：template_store.import_template_pack 在 HA 模式跨 Pod 写入并可见
+        # 用独立源目录生成合法模板资产包，再在 HA 模式经 Pod A 导入、Pod B 实时读到
+        pack_src = tmp_path / "pack_src_file"
+        pack_src.mkdir()
+        monkeypatch.setenv(fde_pg_repo.STORAGE_BACKEND_ENV, "file")
+        fde_repo.reset_active_repository_cache()
+        tpl_imp = {**tpl, "template_id": "tpl.zsd.imported", "version": "2.0.0", "name": "HA 跨Pod导入模板", "reuse_evidence": []}
+        template_store.save_template(pack_src, tpl_imp)
+        pack_zip = tmp_path / "tpl_pack_ha.zip"
+        template_store.export_template_pack(pack_src, pack_zip, template_id="tpl.zsd.imported")
+        monkeypatch.setenv(fde_pg_repo.STORAGE_BACKEND_ENV, "sqlite_ha")
+        fde_repo.reset_active_repository_cache()
+        imp_res = template_store.import_template_pack(pod_a, pack_zip, imported_by="lead@zsd.example")
+        assert imp_res["imported_count"] == 1
+        assert template_store.get_template(pod_b, "tpl.zsd.imported", "2.0.0")["name"] == "HA 跨Pod导入模板"
+
+        # 红队回归（Claude #3 / DSH #2）：HA v2 备份打包 S3 重型载荷 + 恢复到全新空库与全新 S3 前缀后验真通过！
+        from v2.fde import airgap_ops, pg_snapshot
+
+        bk_zip = tmp_path / "ha_with_s3_blobs.zip"
+        airgap_ops.create_data_backup(pod_a, bk_zip)
+        dr_db = tmp_path / "dr_restore_blobs.db"
+        dr_repo = fde_pg_repo.PostgresStateRepository(dialect="sqlite", sqlite_path=dr_db)
+        monkeypatch.setenv("BANDI_S3_PREFIX", "zsd-dr-fresh-prefix")
+        try:
+            dr_res = pg_snapshot.restore_backup_to_target(bk_zip, target_repo=dr_repo, target_data_dir=None)
+            assert dr_res["ok"] is True and dr_res["blobs_restored_to_s3"] >= 2, dr_res
+            assert any("zsd-dr-fresh-prefix/external_receipts_raw/" in k for k in s3.objects)
+            assert any("zsd-dr-fresh-prefix/ac_run_artifacts/" in k for k in s3.objects)
+        finally:
+            dr_repo.close()
+            monkeypatch.setenv("BANDI_S3_PREFIX", "zsdtest")
+
+        # 18) data_lifecycle (legal-hold + purge across Pod A & Pod B + global deletion-ledger + S3 Blob 彻底清理！)
+        assert any(f"zsdtest/external_receipts_raw/{eid}/" in k for k in s3.objects)
+        assert any(f"zsdtest/ac_run_artifacts/{eid}/" in k for k in s3.objects)
         data_lifecycle.set_legal_hold(pod_a, eid, enabled=True, reason="审计保全", actor="legal@zsd.example")
         assert data_lifecycle.get_legal_hold(pod_b, eid)["enabled"] is True
         with pytest.raises(data_lifecycle.LifecycleError) as exc_hold:
@@ -585,6 +645,11 @@ def test_all_18_domains_roam_across_zero_shared_disk_pods_with_s3_blob_offload(
         data_lifecycle.set_legal_hold(pod_b, eid, enabled=False, reason="解除保全", actor="legal@zsd.example")
         purged = data_lifecycle.purge_engagement(pod_a, eid, confirm_engagement_id=eid, reason="归档清理", actor="admin@zsd.example")
         assert purged["engagement_id"] == eid
+        assert purged["purged_blobs_count"] >= 2
+        assert purged["blob_cleanup_warnings"] == []
+        # 红队回归（Claude #2 / DSH #2）：确认 S3 中该 engagement 的全部重型载荷已 0 残留！
+        assert not any(f"zsdtest/external_receipts_raw/{eid}/" in k for k in s3.objects)
+        assert not any(f"zsdtest/ac_run_artifacts/{eid}/" in k for k in s3.objects)
         ledger_b = data_lifecycle.list_deletion_ledger(pod_b)
         assert len(ledger_b) == 1 and ledger_b[0]["engagement_id"] == eid
     finally:

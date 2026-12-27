@@ -1420,8 +1420,14 @@ def restore_backup_to_target(
                 "v2 HA 逻辑备份恢复需要指定 target_repo（PostgreSQL DSN 或 SQLite-HA 路径）",
             )
 
+        _ALLOWED_RESTORE_BLOB_PREFIXES = (
+            "fde/blobs/portal_uploads/",
+            "fde/blobs/external_receipts_raw/",
+            "fde/blobs/ac_run_artifacts/",
+        )
         restored_counts: dict[str, int] = {t: 0 for t in LOGICAL_BACKUP_TABLES}
         cold_files_restored = 0
+        blobs_restored_to_s3 = 0
         cold_members: list[tuple[str, zipfile.ZipInfo]] = []
         created_target_dir = target_dir_resolved is not None and not target_dir_resolved.exists()
         with zipfile.ZipFile(zp, "r") as zf:
@@ -1435,11 +1441,27 @@ def restore_backup_to_target(
                     or rel.startswith(("fde/.sessions/", "fde/.index/", "fde/backups/"))
                 ):
                     continue
-                if rel.startswith("fde/blobs/") and not rel.startswith("fde/blobs/portal_uploads/"):
+                if rel.startswith("fde/blobs/") and not rel.startswith(_ALLOWED_RESTORE_BLOB_PREFIXES):
                     continue
                 cold_members.append((rel, info))
 
-            # 先解压冷产物与本地上传字节（解压失败时数据库尚未提交，保持空库可重试）
+            # 若目标环境已开启 S3/MinIO BlobStore，先将备份中的全部 fde/blobs/<ns>/<key> 还原到活动 S3 桶
+            s3_probe_root = target_dir_resolved if target_dir_resolved is not None else zp.parent
+            s3_status = fde_blob_store.blob_store_status(s3_probe_root)
+            if s3_status.get("backend") == "s3" and s3_status.get("ready") and cold_members:
+                s3_store = fde_blob_store.resolve_blob_store(s3_probe_root)
+                for rel, info in cold_members:
+                    if not rel.startswith("fde/blobs/"):
+                        continue
+                    rest_path = rel[len("fde/blobs/") :]
+                    if "/" not in rest_path:
+                        continue
+                    b_ns, b_key = rest_path.split("/", 1)
+                    raw_blob = airgap_ops._read_zip_member_bounded(zf, info, airgap_ops.MAX_ARCHIVE_BYTES)
+                    s3_store.put_bytes(b_ns, b_key, raw_blob)
+                    blobs_restored_to_s3 += 1
+
+            # 先解压冷产物与本地上传/重型载荷字节（解压失败时数据库尚未提交，保持空库可重试）
             if target_dir_resolved is not None and cold_members:
                 try:
                     target_dir_resolved.mkdir(parents=True, exist_ok=True)
@@ -1510,7 +1532,15 @@ def restore_backup_to_target(
             if chain and not fde_events.verify_events(chain, eid):
                 raise HaStorageError("corrupt", f"恢复后事件哈希链校验失败：{eid}")
 
-        unrestored_cold = [rel for rel, _ in cold_members] if target_dir_resolved is None else []
+        unrestored_cold = (
+            [
+                rel
+                for rel, _ in cold_members
+                if not (blobs_restored_to_s3 > 0 and rel.startswith("fde/blobs/"))
+            ]
+            if target_dir_resolved is None
+            else []
+        )
         cold_warning = (
             f"备份包包含 {len(unrestored_cold)} 个冷产物/上传字节文件，因未提供 --target-data-dir 未落盘恢复。"
             if unrestored_cold
@@ -1528,6 +1558,7 @@ def restore_backup_to_target(
             "restored_engagements": restored_engagements,
             "table_counts": restored_counts,
             "cold_files_restored": cold_files_restored,
+            "blobs_restored_to_s3": blobs_restored_to_s3,
             "unrestored_cold_files_count": len(unrestored_cold),
             "unrestored_cold_files_sample": unrestored_cold[:20],
             "cold_files_warning": cold_warning,

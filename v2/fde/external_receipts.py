@@ -432,13 +432,29 @@ def _persist_immutable_receipt(
             "imported_by": summary["imported_by"],
         }
         if state_io.is_ha_mode(Path(data_dir)):
-            state_io.append_jsonl_record(
+            existing_rows = state_io.read_jsonl_records(
                 Path(data_dir),
                 namespace="external_receipts_index",
                 file_path=idx_path,
-                record=new_entry,
                 engagement_id=eid,
             )
+            already_indexed = any(
+                str(r.get("receipt_sha256") or "") == receipt_sha256
+                and str(r.get("candidate_id") or "") == str(summary.get("candidate_id") or "")
+                and str(r.get("source_id") or "") == str(summary.get("source_id") or "")
+                and str(r.get("verdict") or "") == str(summary.get("verdict") or "")
+                and str(r.get("verification_status") or "") == str(summary.get("verification_status") or "")
+                for r in existing_rows
+                if isinstance(r, Mapping)
+            )
+            if not already_indexed:
+                state_io.append_jsonl_record(
+                    Path(data_dir),
+                    namespace="external_receipts_index",
+                    file_path=idx_path,
+                    record=new_entry,
+                    engagement_id=eid,
+                )
         else:
             updated_rows: list[str] = []
             replaced = False
