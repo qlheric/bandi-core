@@ -253,8 +253,7 @@ def intake_repo(
         eid = store.validate_safe_id(engagement_id, "engagement_id")
     except ValueError as exc:
         raise RepoIntakeError("invalid", str(exc)) from exc
-    eng_file = store.engagement_dir(Path(data_dir), eid) / "engagement.json"
-    if not eng_file.is_file():
+    if not store.engagement_exists(Path(data_dir), eid):
         raise RepoIntakeError("not_found", f"Engagement 不存在：{eid}")
 
     raw_repo = str(repo_path or "").strip()

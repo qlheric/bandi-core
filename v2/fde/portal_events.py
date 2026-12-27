@@ -104,7 +104,7 @@ def approval_event_payload(rec: Any) -> dict[str, Any]:
         raise PortalEventError("event_log_error", "签认结论非法")
     if not isinstance(email, str) or not email.strip():
         raise PortalEventError("event_log_error", "签认人非法")
-    return {
+    payload: dict[str, Any] = {
         "scope": scope,
         "target": target,
         "decision": decision,
@@ -112,6 +112,17 @@ def approval_event_payload(rec: Any) -> dict[str, Any]:
         "comment": comment if isinstance(comment, str) else str(comment or ""),
         "evidence_ref": f"{EVIDENCE_REF_PREFIX}{approval_id}",
     }
+    sig_meaning = str(_approval_field(rec, "signature_meaning") or "").strip() if (
+        isinstance(rec, dict) or hasattr(rec, "signature_meaning")
+    ) else ""
+    signer_name = str(_approval_field(rec, "signer_display_name") or "").strip() if (
+        isinstance(rec, dict) or hasattr(rec, "signer_display_name")
+    ) else ""
+    if sig_meaning:
+        payload["signature_meaning"] = sig_meaning
+    if signer_name:
+        payload["signer_display_name"] = signer_name
+    return payload
 
 
 def _find_synced(records: list[dict[str, Any]], evidence_ref: str) -> dict[str, Any] | None:

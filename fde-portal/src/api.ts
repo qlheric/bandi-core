@@ -253,11 +253,25 @@ export async function getAttestation(): Promise<PortalAttestation | null> {
 
 // ---------------------------------------------------------------- 写
 
-/** AC 批准 / 驳回（仅 client_approver；后端校验）。
+/** AC 批准 / 驳回（仅 client_approver；后端校验；支持 21 CFR Part 11 §11.50 签名含义与签署人显示名）。
  *  snapshotSha 必须是当前 EngagementView 顶层 snapshot_sha256（客户审阅的版本）。 */
-export function decideAc(acId: string, snapshotSha: string, decision: Decision,
-  comment: string): Promise<unknown> {
-  return request('POST', '/approvals/ac', { ac_id: acId, decision, comment, snapshot_sha256: snapshotSha })
+export function decideAc(
+  acId: string,
+  snapshotSha: string,
+  decision: Decision,
+  comment: string,
+  signatureMeaning = '',
+  signerDisplayName = '',
+): Promise<unknown> {
+  const payload: Record<string, unknown> = {
+    ac_id: acId,
+    decision,
+    comment,
+    snapshot_sha256: snapshotSha,
+  }
+  if (signatureMeaning) payload.signature_meaning = signatureMeaning
+  if (signerDisplayName) payload.signer_display_name = signerDisplayName
+  return request('POST', '/approvals/ac', payload)
 }
 
 /** TASK-113：OTP 验证码形状（6 位纯数字，与后端签发口径一致）；用于输入过滤与按钮禁用判断。 */
@@ -272,15 +286,25 @@ export function requestGoLiveOtp(snapshotSha: string): Promise<{ challenge_id: s
 }
 
 /** Go-Live 一票：批准需 otpChallengeId + otpCode；驳回需 comment。snapshotSha 取顶层，不要用 go_live.snapshot_sha256。 */
-export function decideGoLive(snapshotSha: string, decision: Decision, comment: string,
-  otpChallengeId = '', otpCode = ''): Promise<unknown> {
-  return request('POST', '/approvals/go-live', {
+export function decideGoLive(
+  snapshotSha: string,
+  decision: Decision,
+  comment: string,
+  otpChallengeId = '',
+  otpCode = '',
+  signatureMeaning = '',
+  signerDisplayName = '',
+): Promise<unknown> {
+  const payload: Record<string, unknown> = {
     snapshot_sha256: snapshotSha,
     decision,
     comment,
     otp_challenge_id: otpChallengeId,
     otp_code: otpCode,
-  })
+  }
+  if (signatureMeaning) payload.signature_meaning = signatureMeaning
+  if (signerDisplayName) payload.signer_display_name = signerDisplayName
+  return request('POST', '/approvals/go-live', payload)
 }
 
 export function submitChangeRequest(draft: CrDraft): Promise<{ change_request: ChangeRequest }> {

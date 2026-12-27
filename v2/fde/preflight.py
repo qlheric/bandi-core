@@ -29,6 +29,7 @@ from . import (
     api as fde_api,
     capability_packs,
     dispatch_bridge,
+    edge_bridge,
     events as fde_events,
     index_cache,
     local_executor,
@@ -567,6 +568,46 @@ def _check_local_llm_runtime(strict_privatization: bool) -> dict[str, Any]:
     )
 
 
+def _check_edge_host_doctor(repo_root: Path, strict_privatization: bool) -> dict[str, Any]:
+    """只读聚合 Rust bandi-edge doctor 宿主机/气隙前置体检（绝不写探针文件破坏只读预检纪律）。"""
+    _ = strict_privatization
+    airgap_mode = str(os.environ.get("BANDI_AIRGAP_MODE", "") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    rep = edge_bridge.run_edge_doctor(
+        data_dir=None,
+        ports=(),
+        airgap=airgap_mode,
+        prefer_rust=True,
+        repo_root=repo_root,
+    )
+    eng = str(rep.get("engine") or "python_fallback")
+    if int(rep.get("failed") or 0) > 0:
+        first_fail = next((c for c in rep.get("checks") or [] if c.get("status") == "fail"), {})
+        return _check(
+            "edge_host_doctor",
+            "fail",
+            f"宿主机/气隙前置体检未通过（engine={eng}，{first_fail.get('name')}: {first_fail.get('detail')}）",
+            str(first_fail.get("remediation") or "运行 bandi-edge doctor --airgap --format text 排查阻塞项"),
+        )
+    if int(rep.get("warned") or 0) > 0:
+        first_warn = next((c for c in rep.get("checks") or [] if c.get("status") == "warn"), {})
+        return _check(
+            "edge_host_doctor",
+            "warn",
+            f"宿主机前置体检存在告警（engine={eng}，{first_warn.get('name')}: {first_warn.get('detail')}）",
+            str(first_warn.get("remediation") or ""),
+        )
+    return _check(
+        "edge_host_doctor",
+        "pass",
+        f"宿主机/气隙前置体检全绿（engine={eng}，passed={rep.get('passed', 0)}）",
+    )
+
+
 def run_preflight(
     repo_root: Path,
     data_dir: Path,
@@ -589,6 +630,10 @@ def run_preflight(
             lambda: _check_cloud_data_level_policy(bool(strict_privatization)),
         ),
         _safe_run_check("index_projection", lambda: _check_index_projection(Path(data_dir))),
+        _safe_run_check(
+            "edge_host_doctor",
+            lambda: _check_edge_host_doctor(Path(repo_root), bool(strict_privatization)),
+        ),
     ]
     if probe_local_llm:
         checks.append(

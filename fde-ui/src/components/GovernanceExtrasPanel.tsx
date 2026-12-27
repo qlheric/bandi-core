@@ -2,12 +2,13 @@ import { useState } from 'react'
 import type React from 'react'
 import {
   executeEvalRun,
+  getSystemHaStatus,
   recordL3Acceptance,
   renegotiateChangeQuota,
   savePatrolConfig,
 } from '../api'
 import { errorText, Panel } from './shared'
-import type { EngagementDetail } from '../types'
+import type { EngagementDetail, HaSystemStatus } from '../types'
 
 /**
  * v2.4.0 治理能力补齐面板（懒加载，不增大主 chunk）：
@@ -65,6 +66,21 @@ export function GovernanceExtrasPanel({
   const [quotaBusy, setQuotaBusy] = useState(false)
   const [quotaErr, setQuotaErr] = useState('')
   const [quotaMsg, setQuotaMsg] = useState('')
+
+  // 5) v3.3.0 高可用连接池与 Rust 边缘宿主机体检（按需加载，零首屏开销）
+  const [haStatus, setHaStatus] = useState<HaSystemStatus | null>(null)
+  const [haBusy, setHaBusy] = useState(false)
+  const [haErr, setHaErr] = useState('')
+
+  const loadHaTelemetry = () => {
+    if (haBusy) return
+    setHaBusy(true)
+    setHaErr('')
+    getSystemHaStatus()
+      .then((res) => setHaStatus(res))
+      .catch((cause: unknown) => setHaErr(errorText(cause)))
+      .finally(() => setHaBusy(false))
+  }
 
   const onRunEval = (ev: React.FormEvent) => {
     ev.preventDefault()
@@ -284,6 +300,49 @@ export function GovernanceExtrasPanel({
               {quotaBusy ? '提交中…' : '更新变更额度'}
             </button>
           </form>
+        </details>
+
+        <details
+          className="advanced-disclosure"
+          data-testid="disclosure-ha-edge-doctor"
+          onToggle={(ev) => {
+            if ((ev.currentTarget as HTMLDetailsElement).open && !haStatus && !haBusy) {
+              loadHaTelemetry()
+            }
+          }}
+        >
+          <summary className="summary-toggle">▶ 高可用存储池与边缘体检态势（PG Pool · bandi-edge doctor）</summary>
+          <div className="admin-form mt-sm">
+            <div className="admin-row__actions">
+              <button className="admin-btn" type="button" onClick={loadHaTelemetry} disabled={haBusy}>
+                {haBusy ? '体检刷新中…' : '刷新 HA 与边缘体检'}
+              </button>
+            </div>
+            {haErr && <p className="error-banner">{haErr}</p>}
+            {haStatus && (
+              <div className="stack-sm">
+                <p className="small">
+                  存储引擎：<code>{haStatus.storage.active_backend}</code>
+                  {haStatus.storage.schema_version ? <> · Schema <code>{haStatus.storage.schema_version}</code></> : null}
+                  {haStatus.storage.pg_pool ? (
+                    <>
+                      {' '}· 连接池 <code>{haStatus.storage.pg_pool.pool_size}/{haStatus.storage.pg_pool.max_size}</code>
+                      （可用 {haStatus.storage.pg_pool.pool_available} / 等待 {haStatus.storage.pg_pool.requests_waiting} / 超时 {haStatus.storage.pg_pool.pool_timeouts}）
+                    </>
+                  ) : (
+                    <> · File-First 本地模式</>
+                  )}
+                </p>
+                {haStatus.edge_doctor && (
+                  <p className="small">
+                    边缘体检（<code>{haStatus.edge_doctor.engine}</code>）：
+                    通过 {haStatus.edge_doctor.summary.passed} · 提醒 {haStatus.edge_doctor.summary.warned} · 失败 {haStatus.edge_doctor.summary.failed}
+                    （共 {haStatus.edge_doctor.summary.total} 项）
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
         </details>
       </div>
     </Panel>

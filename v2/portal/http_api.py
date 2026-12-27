@@ -250,20 +250,23 @@ def _display_names(data_dir: Path, engagement_id: str) -> dict[str, str]:
 
 
 def _approval_view(rec: Any, names: Mapping[str, str]) -> dict[str, Any] | None:
-    """审批记录只给：状态/批准人显示名/时间/decision（+ 步骤、主体），不原样外泄内部文件。"""
+    """审批记录客户投影（不含内部字段，含 Part 11 签名含义与显示名）。"""
     if rec is None:
         return None
     data = rec if isinstance(rec, Mapping) else rec.as_dict()
     email = str(data.get("email") or "")
-    return {
-        "approval_id": str(data.get("approval_id") or ""),
-        "kind": str(data.get("kind") or ""),
-        "subject_id": str(data.get("subject_id") or ""),
-        "step": str(data.get("step") or ""),
-        "decision": str(data.get("decision") or ""),
-        "approver": names.get(email) or email.split("@", 1)[0],
-        "at": str(data.get("created_at") or ""),
+    display_name = str(data.get("signer_display_name") or "").strip() or names.get(email) or email.split("@", 1)[0]
+    meaning = str(data.get("signature_meaning") or "").strip() or ("rejection" if str(data.get("decision") or "") == "rejected" else "")
+    view: dict[str, Any] = {
+        "approval_id": str(data.get("approval_id") or ""), "kind": str(data.get("kind") or ""),
+        "subject_id": str(data.get("subject_id") or ""), "step": str(data.get("step") or ""),
+        "decision": str(data.get("decision") or ""), "approver": display_name, "at": str(data.get("created_at") or ""),
     }
+    if meaning:
+        view["signature_meaning"] = meaning
+    if str(data.get("signer_display_name") or "").strip():
+        view["signer_display_name"] = str(data.get("signer_display_name") or "").strip()
+    return view
 
 
 def _ac_status(records: list[Any], current_sha: str, names: Mapping[str, str]) -> dict[str, Any]:
@@ -384,7 +387,7 @@ _APPROVAL_STATUS = {
     "forbidden": 403, "approval_role_invalid": 403,
     "ac_not_found": 404,
     "wrong_step": 409, "already_rejected": 409, "already_approved": 409, "same_email": 409,
-    "invalid": 400, "decision_invalid": 400, "comment_required": 400,
+    "invalid": 400, "decision_invalid": 400, "signature_meaning_invalid": 400, "comment_required": 400,
     "event_log_error": 503,   # TASK-118：签认事件账同步失败（新记录已回滚），安全 503
 }
 _UPLOAD_STATUS = {
@@ -803,31 +806,24 @@ def _route_ac(handler: Any, data_dir: Path, session: Session, body: Mapping[str,
     ac_id = _str(body, "ac_id").strip()
     if not ac_id:
         raise HttpError(400, "invalid", "ac_id 不能为空")
-    # TASK-069：不再由服务端封存“当前”代替客户签；客户提交的 SHA 原样交内核校验
-    snapshot_sha256 = _body_snapshot(body)
+    bound_signer_name = (session.name or "").strip() or session.email.split("@", 1)[0]
     rec = portal_approvals.approve_ac(
         data_dir, engagement_id=session.engagement_id, ac_id=ac_id,
-        actor_email=session.email, actor_role=session.role, snapshot_sha256=snapshot_sha256,
+        actor_email=session.email, actor_role=session.role, snapshot_sha256=_body_snapshot(body),
         decision=_str(body, "decision") or "approved", comment=_str(body, "comment"),
+        signature_meaning=_str(body, "signature_meaning"), signer_display_name=bound_signer_name,
     )
     portal_notifier.notify_portal_action(
-        engagement_id=session.engagement_id,
-        action="ac_signoff",
-        object_id=ac_id,
-        result=rec.decision,
-        actor_role=session.role,
+        engagement_id=session.engagement_id, action="ac_signoff",
+        object_id=ac_id, result=rec.decision, actor_role=session.role,
     )
     names = _display_names(data_dir, session.engagement_id)
     records = portal_approvals.list_approvals(data_dir, session.engagement_id, kind="ac", subject_id=ac_id)
-    _json(handler, 200, {
-        "approval": _approval_view(rec, names),
-        "status": _ac_status(records, rec.snapshot_sha256, names),
-    })
+    _json(handler, 200, {"approval": _approval_view(rec, names), "status": _ac_status(records, rec.snapshot_sha256, names)})
 
 
 def _route_otp(handler: Any, data_dir: Path, session: Session, body: Mapping[str, Any]) -> None:
-    """申请 Go-Live OTP：先快照（409）→ 再 SMTP（503）→ 再角色/身份（403）→ 内核绑定签发
-    → 真实 SMTP 发信（失败作废 challenge + 503 smtp_send_failed）；成功只返回 challenge_id。"""
+    """申请 Go-Live OTP：快照(409)→SMTP(503)→角色(403)→签发→SMTP 发信（失败作废+503）。"""
     snapshot_sha256 = _body_snapshot(body)
     _require_current_snapshot(data_dir, session.engagement_id, snapshot_sha256)
     if not smtp_ready():
@@ -840,48 +836,37 @@ def _route_otp(handler: Any, data_dir: Path, session: Session, body: Mapping[str
         data_dir, engagement_id=session.engagement_id, email=session.email,
         snapshot_sha256=snapshot_sha256, step=session.approval_role,
     )
-    # TASK-109：签发后用真实 SMTP 适配器发信。若配置恰在签发后失效或发送失败（任何 MailerError），
-    # 立即作废刚签发的 challenge（写 superseded_at + otp_delivery_failed 审计），返回固定安全 503；
-    # 不泄漏 provider 原文 / 密码 / code，不创建批准记录。
     try:
-        config = portal_mailer.SmtpConfig.from_env()
-        portal_mailer.send_go_live_otp(config, to_email=session.email, code=issued.code,
-                                       expires_minutes=10)
+        portal_mailer.send_go_live_otp(portal_mailer.SmtpConfig.from_env(), to_email=session.email, code=issued.code, expires_minutes=10)
     except portal_mailer.MailerError as exc:
         portal_otp.invalidate_otp_challenge(
             data_dir, engagement_id=session.engagement_id,
             challenge_id=issued.challenge_id, reason=str(getattr(exc, "code", "") or "send_failed"),
         )
         raise HttpError(503, "smtp_send_failed", "验证码邮件发送失败，请稍后重试") from None
-    # 成功响应只含 challenge_id：code 绝不回给客户端、不落日志
     _json(handler, 200, {"challenge_id": issued.challenge_id})
 
 
 def _route_go_live(handler: Any, data_dir: Path, session: Session, body: Mapping[str, Any]) -> None:
     decision = _str(body, "decision") or "approved"
-    # TASK-069：不再 seal 当前；先校验客户提交的快照（409 先于 SMTP 503），再交内核
     snapshot_sha256 = _body_snapshot(body)
     _require_current_snapshot(data_dir, session.engagement_id, snapshot_sha256)
     if decision == "approved" and not smtp_ready():
         raise HttpError(503, "smtp_not_configured", "邮件服务未配置，无法完成 Go-Live 批准")
+    bound_signer_name = (session.name or "").strip() or session.email.split("@", 1)[0]
     rec = portal_approvals.approve_go_live(
         data_dir, engagement_id=session.engagement_id,
         actor_email=session.email, actor_role=session.role, approval_role=session.approval_role,
         snapshot_sha256=snapshot_sha256, decision=decision, comment=_str(body, "comment"),
         otp_challenge_id=_str(body, "otp_challenge_id"), otp_code=_str(body, "otp_code"),
+        signature_meaning=_str(body, "signature_meaning"), signer_display_name=bound_signer_name,
     )
     portal_notifier.notify_portal_action(
-        engagement_id=session.engagement_id,
-        action=f"go_live_{rec.step}",
-        object_id=rec.approval_id,
-        result=rec.decision,
-        actor_role=session.approval_role or session.role,
+        engagement_id=session.engagement_id, action=f"go_live_{rec.step}",
+        object_id=rec.approval_id, result=rec.decision, actor_role=session.approval_role or session.role,
     )
     names = _display_names(data_dir, session.engagement_id)
-    _json(handler, 200, {
-        "approval": _approval_view(rec, names),
-        "status": _go_live_view(data_dir, session.engagement_id, rec.snapshot_sha256, names),
-    })
+    _json(handler, 200, {"approval": _approval_view(rec, names), "status": _go_live_view(data_dir, session.engagement_id, rec.snapshot_sha256, names)})
 
 
 def _route_upload(handler: Any, data_dir: Path, session: Session, body: Mapping[str, Any]) -> None:

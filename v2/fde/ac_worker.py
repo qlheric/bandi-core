@@ -322,8 +322,7 @@ def build_ac_context_bundle(
         eid = store.validate_safe_id(engagement_id, "engagement_id")
     except ValueError as exc:
         raise AcWorkerError("invalid", str(exc)) from exc
-    eng_file = store.engagement_dir(Path(data_dir), eid) / "engagement.json"
-    if not eng_file.is_file():
+    if not store.engagement_exists(Path(data_dir), eid):
         raise AcWorkerError("not_found", f"Engagement 不存在：{eid}")
     engagement = store.load_engagement(Path(data_dir), eid)
     ard, ac = _load_ard_ac(Path(data_dir), eid, ac_id)

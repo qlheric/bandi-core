@@ -651,7 +651,7 @@ def mount_plugins(
     clean_actor = _clean_str(actor, "actor", required=True, max_len=160)
     eng_dir = store.engagement_dir(Path(data_dir), eid)
     eng_file = eng_dir / "engagement.json"
-    if not eng_file.is_file():
+    if not store.engagement_exists(Path(data_dir), eid):
         raise PluginMountError("not_found", f"Engagement 不存在：{eid}")
 
     if isinstance(bundle_payload, (bytes, bytearray)):
@@ -914,7 +914,7 @@ def unmount_plugins(
 
     root = Path(data_dir)
     eng_file = store.engagement_dir(root, eid) / "engagement.json"
-    if not eng_file.is_file():
+    if not store.engagement_exists(root, eid):
         raise PluginMountError("not_found", f"Engagement 不存在：{eid}")
 
     with process_file_lock(store._fde_lock_path(eng_file)):

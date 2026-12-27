@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from v2.console import server as console_server
+from v2.fde import http_app as console_server
 from v2.fde import api as fde_api
 from v2.fde import change_quota_realism, data_opportunity, poc_shadow, team_auth, value_operate, writer
 from v2.portal import change_requests as portal_cr
@@ -367,13 +367,12 @@ def test_four_stage_rollout_prevents_skip_and_blocks_irreversible_full_cutover(t
 
 def test_http_engagement_scope_isolation_and_v04_endpoints(tmp_path: Path) -> None:
     _seed_engagements(tmp_path, ("eng-a", "eng-b"))
-    app = console_server.ConsoleApp(
-        m1_base_url="http://127.0.0.1:18080",
+    app = console_server.FdeApp(
         data_dir=tmp_path,
         require_read_auth=True,
     )
     master_token = app.get_token()
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
     import threading
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
@@ -695,12 +694,12 @@ def test_change_quota_renegotiation_and_realism_ladder_honesty(tmp_path: Path) -
     assert quota_over["renegotiation_required"] is True
 
     # 通过 HTTP 路由测试：普通 fde 禁止签认重谈（403），fde_lead / master_token 可重谈并恢复
-    app = console_server.ConsoleApp(data_dir=tmp_path, require_read_auth=True)
+    app = console_server.FdeApp(data_dir=tmp_path, require_read_auth=True)
     master_token = app.get_token()
     fde_op = team_auth.create_operator(
         tmp_path, operator_id="fde-no-reneg", email="fde@qr.local", name="普通FDE", role="fde",
     )
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
     import threading
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"

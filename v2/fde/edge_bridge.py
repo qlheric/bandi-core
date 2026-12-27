@@ -108,7 +108,16 @@ def edge_status(repo_root: Path | None = None) -> dict[str, Any]:
             "version": "python-stdlib",
             "binary_present": False,
             "zero_external_crates": False,
-            "capabilities": ["sha256", "scan-pii", "scan-csv", "verify-bundle", "wasm-inspect", "wasm-exec"],
+            "capabilities": [
+                "sha256",
+                "scan-pii",
+                "scan-csv",
+                "verify-bundle",
+                "wasm-inspect",
+                "wasm-exec",
+                "doctor",
+                "support-bundle",
+            ],
         }
     info = _run_edge_json(["version"], binary=binary, timeout_s=5.0)
     if isinstance(info, dict) and info.get("ok") is True:
@@ -119,7 +128,16 @@ def edge_status(repo_root: Path | None = None) -> dict[str, Any]:
             "binary_present": True,
             "binary_name": binary.name,
             "zero_external_crates": bool(info.get("zero_external_crates", True)),
-            "capabilities": ["sha256", "scan-pii", "scan-csv", "verify-bundle", "wasm-inspect", "wasm-exec"],
+            "capabilities": [
+                "sha256",
+                "scan-pii",
+                "scan-csv",
+                "verify-bundle",
+                "wasm-inspect",
+                "wasm-exec",
+                "doctor",
+                "support-bundle",
+            ],
         }
     return {
         "available": False,
@@ -407,10 +425,257 @@ def verify_bundle_fast(
         }
 
 
+def _with_doctor_summary(report: dict[str, Any]) -> dict[str, Any]:
+    passed = int(report.get("passed") or 0)
+    warned = int(report.get("warned") or 0)
+    failed = int(report.get("failed") or 0)
+    checks = report.get("checks") or []
+    return {
+        **report,
+        "summary": {
+            "passed": passed,
+            "warned": warned,
+            "failed": failed,
+            "total": len(checks) if isinstance(checks, list) else (passed + warned + failed),
+        },
+    }
+
+
+def run_edge_doctor(
+    *,
+    data_dir: Path | None = None,
+    ports: list[int] | tuple[int, ...] = (),
+    airgap: bool = False,
+    prefer_rust: bool = True,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """执行宿主机/气隙前置体检（优先零外部 crate Rust `bandi-edge doctor`，缺失时透明回退纯 Python）。"""
+    if prefer_rust:
+        binary = locate_bandi_edge_binary(repo_root=repo_root)
+        if binary is not None:
+            args = ["doctor", "--format", "json"]
+            if data_dir is not None:
+                args.extend(["--data-dir", str(Path(data_dir))])
+            if ports:
+                args.extend(["--ports", ",".join(str(int(p)) for p in ports if int(p) > 0)])
+            if airgap:
+                args.append("--airgap")
+            res = _run_edge_json(args, binary=binary, timeout_s=10.0)
+            if isinstance(res, dict) and "checks" in res:
+                return _with_doctor_summary(res)
+
+    # Pure Python transparent fallback (strictly zero external deps, zero secret echo)
+    checks: list[dict[str, str]] = [
+        {
+            "name": "binary_self_check",
+            "status": "warn",
+            "detail": "未检测到原生 Rust bandi-edge，使用纯 Python 标准库回退模式",
+            "remediation": "在生产容器或离线发布包中编译 rust/bandi-edge 获取原生单二进制",
+        }
+    ]
+    proxy_vars = [
+        k for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+        if str(os.environ.get(k, "") or "").strip()
+    ]
+    if not proxy_vars:
+        checks.append({
+            "name": "airgap_proxy_egress",
+            "status": "pass",
+            "detail": "未检测到 HTTP(S)_PROXY / ALL_PROXY 隐式代理环境变量",
+            "remediation": "",
+        })
+    else:
+        checks.append({
+            "name": "airgap_proxy_egress",
+            "status": "fail" if airgap else "warn",
+            "detail": f"检测到代理环境变量（仅列变量名）：{', '.join(proxy_vars)}",
+            "remediation": "气隙内网启动前请清空代理环境变量",
+        })
+    if data_dir is not None:
+        dd = Path(data_dir)
+        if not dd.is_dir():
+            checks.append({
+                "name": "data_dir_rw",
+                "status": "fail",
+                "detail": "目标数据目录不存在",
+                "remediation": "创建并授权目标数据目录",
+            })
+        else:
+            checks.append({
+                "name": "data_dir_rw",
+                "status": "pass",
+                "detail": "目标数据目录存在",
+                "remediation": "",
+            })
+    backend = str(os.environ.get("BANDI_STORAGE_BACKEND", "file") or "file").strip().lower()
+    if backend == "postgres" and not str(os.environ.get("BANDI_POSTGRES_DSN", "") or "").strip():
+        checks.append({
+            "name": "storage_env_hygiene",
+            "status": "fail",
+            "detail": "BANDI_STORAGE_BACKEND=postgres 但未设置 BANDI_POSTGRES_DSN",
+            "remediation": "注入 BANDI_POSTGRES_DSN 或切回 file",
+        })
+    else:
+        checks.append({
+            "name": "storage_env_hygiene",
+            "status": "pass",
+            "detail": f"存储后端配置为 {backend or 'file'}",
+            "remediation": "",
+        })
+    passed = sum(1 for c in checks if c["status"] == "pass")
+    warned = sum(1 for c in checks if c["status"] == "warn")
+    failed = sum(1 for c in checks if c["status"] == "fail")
+    return _with_doctor_summary({
+        "ok": failed == 0,
+        "schema_version": "bandi-edge-doctor/1.0",
+        "engine": "python_fallback",
+        "version": "python-stdlib",
+        "zero_external_crates": False,
+        "airgap_mode": bool(airgap),
+        "passed": passed,
+        "warned": warned,
+        "failed": failed,
+        "checks": checks,
+    })
+
+
+def build_edge_support_bundle(
+    data_dir: Path,
+    out_zip: Path,
+    *,
+    ports: list[int] | tuple[int, ...] = (),
+    airgap: bool = False,
+    prefer_rust: bool = True,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """生成脱敏现场排障支持包 ZIP（优先原生 Rust `bandi-edge support-bundle`，缺失时纯 Python 回退）。"""
+    dd = Path(data_dir)
+    out_p = Path(out_zip)
+    if prefer_rust:
+        binary = locate_bandi_edge_binary(repo_root=repo_root)
+        if binary is not None:
+            args = ["support-bundle", "--data-dir", str(dd), "--out", str(out_p)]
+            if ports:
+                args.extend(["--ports", ",".join(str(int(p)) for p in ports if int(p) > 0)])
+            if airgap:
+                args.append("--airgap")
+            res = _run_edge_json(args, binary=binary, timeout_s=20.0)
+            if isinstance(res, dict) and res.get("ok") is True:
+                return res
+
+    # Pure Python fallback: 100% parity with Rust support_bundle.rs (doctor-report.json + redacted logs + support-manifest.json)
+    report = run_edge_doctor(data_dir=dd, ports=ports, airgap=airgap, prefer_rust=False, repo_root=repo_root)
+    doc_bytes = json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    members: dict[str, bytes] = {"doctor-report.json": doc_bytes}
+    skip_dirs = {
+        ".git", "node_modules", ".venv", "__pycache__", "raw",
+        "uploads", "sessions", "invites", "otp", ".sessions", ".locks",
+        "engagements", "portal", "external-receipts", "eval-runs", "eval_runs",
+        "context-ledger", "ac-runs", "snapshots", "approvals", "change-requests",
+    }
+    forbidden_names = {
+        ".env", "token", "id_rsa", "id_ed25519",
+        "events.jsonl", "audit.jsonl", "deletion-ledger.jsonl", "index.jsonl",
+    }
+    forbidden_exts = (".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3", ".db", ".zip")
+    sensitive_kws = ("password", "secret", "token=", "authorization:", "postgresql://", "postgres://", "-----end")
+    logs_collected = 0
+    redacted_lines = 0
+    if dd.is_dir():
+        collected: list[tuple[str, Path]] = []
+        for root_str, dirnames, filenames in os.walk(dd):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and not (Path(root_str) / d).is_symlink())
+            for fname in sorted(filenames):
+                if len(collected) >= 24:
+                    break
+                low = fname.lower()
+                if low in forbidden_names or low.endswith(forbidden_exts):
+                    continue
+                if not (low.endswith(".log") or low.endswith(".jsonl")):
+                    continue
+                fp = Path(root_str) / fname
+                if fp.is_symlink() or not fp.is_file():
+                    continue
+                rel = fp.relative_to(dd).as_posix()
+                collected.append((f"logs/{rel}", fp))
+            if len(collected) >= 24:
+                break
+        for arc_name, fp in collected:
+            try:
+                raw_bytes = fp.read_bytes()
+            except OSError:
+                continue
+            if len(raw_bytes) > 32 * 1024:
+                # 行对齐截断：丢弃首条被腰斩的不完整残行，防密钥前缀被截导致尾段逃逸
+                tail = raw_bytes[-32 * 1024 :]
+                nl_idx = tail.find(b"\n")
+                raw_bytes = tail[nl_idx + 1 :] if nl_idx >= 0 else b""
+            text = raw_bytes.decode("utf-8", errors="replace")
+            out_lines: list[str] = []
+            in_pem_block = False
+            for ln in text.splitlines():
+                low_ln = ln.lower()
+                if "-----begin" in low_ln:
+                    in_pem_block = True
+                    out_lines.append("[REDACTED_SENSITIVE_LINE]")
+                    redacted_lines += 1
+                    if "-----end" in low_ln:
+                        in_pem_block = False
+                    continue
+                if in_pem_block:
+                    out_lines.append("[REDACTED_SENSITIVE_LINE]")
+                    redacted_lines += 1
+                    if "-----end" in low_ln:
+                        in_pem_block = False
+                    continue
+                if any(kw in low_ln for kw in sensitive_kws) or security_primitives.scan_string_for_pii_or_secret(ln):
+                    out_lines.append("[REDACTED_SENSITIVE_LINE]")
+                    redacted_lines += 1
+                else:
+                    out_lines.append(ln)
+            members[arc_name] = "\n".join(out_lines).encode("utf-8")
+            logs_collected += 1
+
+    files_meta = {
+        name: {"bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}
+        for name, blob in sorted(members.items())
+    }
+    bundle_sha = hashlib.sha256(
+        json.dumps(files_meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    manifest = {
+        "schema_version": "bandi-support-bundle/1.0",
+        "engine": "python_fallback",
+        "doctor_ok": bool(report.get("ok")),
+        "redacted_lines": redacted_lines,
+        "file_count": len(members),
+        "bundle_sha256": bundle_sha,
+        "files": files_meta,
+    }
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out_p, "w", compression=zipfile.ZIP_STORED) as zf:
+        for name, blob in sorted(members.items()):
+            zf.writestr(name, blob)
+        zf.writestr("support-manifest.json", json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    return {
+        "ok": True,
+        "schema_version": "bandi-support-bundle/1.0",
+        "engine": "python_fallback",
+        "doctor_ok": bool(report.get("ok")),
+        "file_count": len(members) + 1,
+        "logs_collected": logs_collected,
+        "redacted_lines": redacted_lines,
+        "bundle_sha256": bundle_sha,
+        "zip_bytes": out_p.stat().st_size,
+    }
+
+
 __all__ = [
     "BANDI_EDGE_BIN_ENV",
+    "build_edge_support_bundle",
     "edge_status",
     "locate_bandi_edge_binary",
+    "run_edge_doctor",
     "scan_csv_fast",
     "scan_pii_fast",
     "sha256_fast",

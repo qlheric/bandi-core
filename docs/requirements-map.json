@@ -1,98 +1,6 @@
 {
   "requirements": [
     {
-      "id": "R-TOKEN",
-      "text": "控制台所有写接口必须校 X-Console-Token，失败 401 并写审计",
-      "refs": [
-        {
-          "file": "v2/console/server.py",
-          "line": 500
-        }
-      ],
-      "testIds": [
-        "test_write_without_token_returns_401"
-      ]
-    },
-    {
-      "id": "R-QUEUE",
-      "text": "派活提交进 FIFO 队列（上限 20），忙不再 409",
-      "refs": [
-        {
-          "file": "v2/console/jobs.py",
-          "line": 300
-        }
-      ],
-      "testIds": [
-        "test_queue_fifo_order",
-        "test_queue_full_returns_429"
-      ]
-    },
-    {
-      "id": "R-MODELS",
-      "text": "派活模型收敛为 6 档（含 DeepSeek Flash，去 ollama）",
-      "refs": [
-        {
-          "file": "v2/console/registry.py",
-          "line": 120
-        }
-      ],
-      "testIds": [
-        "test_curated_models_are_six"
-      ]
-    },
-    {
-      "id": "R-DAILY-DEDUPE",
-      "text": "日报同日只发一次（已发标记跳过）",
-      "refs": [
-        {
-          "file": "scripts/daily_report.py",
-          "line": 470
-        }
-      ],
-      "testIds": [
-        "test_loop_skips_today_when_marker_matches"
-      ]
-    },
-    {
-      "id": "R-ROUTING",
-      "text": "开发任务按 kind 自动路由，失败按链路回退（最多 2 次）",
-      "refs": [
-        {
-          "file": "v2/console/router.py",
-          "line": 30
-        },
-        {
-          "file": "v2/console/jobs.py",
-          "line": 700
-        }
-      ],
-      "testIds": [
-        "test_routes_shape",
-        "test_fallback_enqueues_next_step"
-      ]
-    },
-    {
-      "id": "R-DASH",
-      "text": "驾驶舱 /api/health 返回简报下次运行时间与待审批数（探不到写未知，不假 0）",
-      "refs": [
-        {
-          "file": "v2/console/server.py",
-          "line": 532
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1184
-        },
-        {
-          "file": "v2/console/index.html",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_health_includes_brief_and_pending_approvals"
-      ]
-    },
-    {
       "id": "R-L2",
       "text": "L2 三件留痕有唯一入口：缺件/未执行无原因 ⇒ exit 2；替代件标 substituted 不冒充 executed",
       "refs": [
@@ -112,159 +20,17 @@
       ]
     },
     {
-      "id": "R-SCHED",
-      "text": "调度页可启停单条 cron 任务：token 鉴权 + 写前快照 + 原子写 + 审计 started/ok；DSH 内置只读",
-      "refs": [
-        {
-          "file": "v2/console/schedules.py",
-          "line": 302
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1502
-        },
-        {
-          "file": "v2/console/index.html",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_set_cron_status_snapshots_and_is_idempotent",
-        "test_schedule_toggle_requires_token_and_pauses"
-      ]
-    },
-    {
-      "id": "R-AGENT",
-      "text": "Agent Hub：只读 AgentCard 注册表（运行时/能力/模型/权限/是否亲验），未验证不假可用；API + 员工页",
-      "refs": [
-        {
-          "file": "v2/console/agenthub.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/index.html",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_agent_cards_have_runtime_and_capabilities",
-        "test_unverified_agents_are_not_faked_as_ok",
-        "test_agents_endpoints"
-      ]
-    },
-    {
-      "id": "R-BOARD",
-      "text": "业务看板：job/run/审批聚合成五列进度带（待开始/进行中/等我拍板/已完成/异常），只读、去重、错误不吞",
-      "refs": [
-        {
-          "file": "v2/console/board.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/index.html",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_board_lanes_and_dedup",
-        "test_board_endpoint"
-      ]
-    },
-    {
       "id": "R-TASK",
       "text": "统一任务账：Task/Event 追加式账本，建任务+进度事件，幂等；看板优先展示任务卡；API token 闸+审计",
       "refs": [
         {
           "file": "v2/console/tasks.py",
           "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/index.html",
-          "line": 1
         }
       ],
       "testIds": [
         "test_create_and_fold_status",
-        "test_tasks_endpoints",
-        "test_four_way_separation_and_ack_evidence",
-        "test_tasks_four_way_endpoint"
-      ]
-    },
-    {
-      "id": "R-FEISHU-TASK",
-      "text": "飞书消息自动落统一任务账：created + assigned/needs_human/completed/failed/answered 回写；账本失败不阻塞飞书",
-      "refs": [
-        {
-          "file": "v2/touch/gateway.py",
-          "line": 1
-        },
-        {
-          "file": "scripts/feishu_gateway.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/tasks.py",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_gateway_records_task_created_and_event",
-        "test_gateway_recorder_failure_does_not_break_message"
-      ]
-    },
-    {
-      "id": "R-JOB-TASK",
-      "text": "控制台派活自动落任务账：job queued/running/ok/failed/timeout 同步 assigned/started/completed/failed；看板按 job_id 去重",
-      "refs": [
-        {
-          "file": "v2/console/jobs.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/tasks.py",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_dispatch_syncs_task_ledger"
-      ]
-    },
-    {
-      "id": "R-RUN-TASK",
-      "text": "M1 run 拉取同步任务账：活动 run 无任务则建（source=m1），已有任务按状态回写；同 run 同状态幂等；历史终态不追建",
-      "refs": [
-        {
-          "file": "v2/console/run_sync.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/tasks.py",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_active_run_creates_task_and_terminal_updates",
-        "test_terminal_history_without_task_is_not_created"
+        "test_four_way_separation_and_ack_evidence"
       ]
     },
     {
@@ -274,19 +40,10 @@
         {
           "file": "v2/console/tasks.py",
           "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/index.html",
-          "line": 1
         }
       ],
       "testIds": [
-        "test_four_way_separation_and_ack_evidence",
-        "test_tasks_four_way_endpoint"
+        "test_four_way_separation_and_ack_evidence"
       ]
     },
     {
@@ -296,15 +53,10 @@
         {
           "file": "v2/console/tasks.py",
           "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
         }
       ],
       "testIds": [
-        "test_a2a_export_and_artifact",
-        "test_tasks_a2a_endpoint"
+        "test_a2a_export_and_artifact"
       ]
     },
     {
@@ -312,42 +64,12 @@
       "text": "每任务工作区与租约：git worktree 生命周期、repo lease（TTL/心跳/冲突/过期回收）、任务账 append 跨进程锁",
       "refs": [
         {
-          "file": "v2/console/leases.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/worktrees.py",
-          "line": 1
-        },
-        {
           "file": "v2/console/tasks.py",
           "line": 1
         }
       ],
       "testIds": [
-        "test_acquire_conflict_heartbeat_release",
-        "test_create_list_remove_worktree",
-        "test_concurrent_appends_keep_lines_valid",
-        "test_dispatch_runs_in_task_worktree_and_releases_lease"
-      ]
-    },
-    {
-      "id": "R-MERGE",
-      "text": "合并队列：worktree 分支入队、顺序合并、冲突 merge --abort 标记 conflict、脏仓拒绝合并、doctor 预检",
-      "refs": [
-        {
-          "file": "v2/console/merge_queue.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/worktrees.py",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_enqueue_and_merge_clean",
-        "test_conflict_aborts_and_marks",
-        "test_doctor_ok"
+        "test_concurrent_appends_keep_lines_valid"
       ]
     },
     {
@@ -357,19 +79,10 @@
         {
           "file": "v2/console/tasks.py",
           "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/index.html",
-          "line": 1
         }
       ],
       "testIds": [
-        "test_parent_waits_for_all_children",
-        "test_task_delegate_endpoint"
+        "test_parent_waits_for_all_children"
       ]
     },
     {
@@ -379,134 +92,10 @@
         {
           "file": "v2/console/tasks.py",
           "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
         }
       ],
       "testIds": [
-        "test_result_envelope_validation_and_status",
-        "test_test_failure_auto_creates_fix_task"
-      ]
-    },
-    {
-      "id": "R-AGENT-EXEC",
-      "text": "Agent 适配器执行：probe/run/readonly 拒绝/artifact 收集；agent:<id> 执行器；job 产物落账",
-      "refs": [
-        {
-          "file": "v2/console/agent_adapters.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/jobs.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_adapters_registered",
-        "test_readonly_requires_capable_adapter",
-        "test_job_runner_can_dispatch_agent_executor",
-        "test_unsupported_agent_fails_cleanly"
-      ]
-    },
-    {
-      "id": "R-T5",
-      "text": "看板 T5：待验收/死信列、WIP、交付回执、验证/签署按钮、MergeQueue 列表与合并下一条",
-      "refs": [
-        {
-          "file": "v2/console/board.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/index.html",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_board_endpoint",
-        "test_merge_queue_endpoints",
-        "test_page_has_merge_and_verify_controls"
-      ]
-    },
-    {
-      "id": "R-CAP",
-      "text": "Capability Packs：白名单技能发现、清单/哈希、工作区装配到 harness 技能目录、dispatch capabilities、只读 API",
-      "refs": [
-        {
-          "file": "v2/console/capabilities.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_discover_and_mount",
-        "test_unknown_and_unsafe_ids",
-        "test_capabilities_endpoint"
-      ]
-    },
-    {
-      "id": "R-OPS",
-      "text": "T7 运维：单实例锁、指标（验收/一次通过/返工/死信/人工/四权冲突）、doctor 自检、runbook",
-      "refs": [
-        {
-          "file": "v2/console/single_instance.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/metrics.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/ops.py",
-          "line": 1
-        },
-        {
-          "file": "docs/ops-runbook.md",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_single_instance_lock",
-        "test_metrics_rates",
-        "test_doctor_reports_checks",
-        "test_metrics_and_doctor_endpoints"
-      ]
-    },
-    {
-      "id": "R-WAR",
-      "text": "作战室 3D v2：活跃优先、HTML overlay 标签、线框/光点材质、高角度相机、数据驱动脉冲、reduced-motion",
-      "refs": [
-        {
-          "file": "v2/console/index.html",
-          "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/vendor/three.min.js",
-          "line": 1
-        },
-        {
-          "file": "docs/war-room-design.md",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_theater_assets_are_local"
+        "test_result_envelope_validation_and_status"
       ]
     },
     {
@@ -518,41 +107,13 @@
           "line": 1
         },
         {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/index.html",
-          "line": 1
-        },
-        {
           "file": "docs/war-room-design.md",
           "line": 1
         }
       ],
       "testIds": [
         "test_create_task_validates_depends_on",
-        "test_delegate_accepts_depends_on",
-        "test_theater_assets_are_local",
-        "test_set_dependencies_and_cycle",
-        "test_dependency_edit_endpoint"
-      ]
-    },
-    {
-      "id": "R-SSE",
-      "text": "SSE 实时状态流：任务/流水 revision 推送，前端 EventSource 刷新，失败回落 15s 轮询",
-      "refs": [
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/index.html",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_sse_events_stream"
+        "test_set_dependencies_and_cycle"
       ]
     },
     {
@@ -564,19 +125,11 @@
           "line": 1
         },
         {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
           "file": "scripts/memory.py",
           "line": 1
         },
         {
           "file": "scripts/memory_mcp.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/index.html",
           "line": 1
         },
         {
@@ -586,59 +139,11 @@
       ],
       "testIds": [
         "test_repo_scope_search_and_brief",
-        "test_memory_api_flow",
         "test_cli_remember_and_search",
         "test_mcp_tools",
-        "test_sse_events_stream",
         "test_context_delta_validation",
-        "test_result_delta_writes_candidates",
         "test_consolidation_generates_playbook_candidate",
-        "test_audit_and_project_close",
-        "test_memory_project_lifecycle_api",
-        "test_memory_end_to_end_project_playbook"
-      ]
-    },
-    {
-      "id": "R-SCHED-EDIT",
-      "text": "调度参数编辑与立即运行请求：update_cron/request_cron_run_now、HTTP/UI、快照与审计",
-      "refs": [
-        {
-          "file": "v2/console/schedules.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/index.html",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_update_cron_and_run_now"
-      ]
-    },
-    {
-      "id": "R-TASK-PACK",
-      "text": "任务级 Context Pack：Task project_id、dispatch task_id、worktree Brief 带任务/项目、项目整理自动收任务",
-      "refs": [
-        {
-          "file": "v2/console/tasks.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/memory/store.py",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_dispatch_runs_in_task_worktree_and_releases_lease",
-        "test_memory_end_to_end_project_playbook"
+        "test_audit_and_project_close"
       ]
     },
     {
@@ -646,32 +151,11 @@
       "text": "首跑前 P0：dispatch task_id 校验、Agent 写/只读能力守卫、Codex 参数、worktree 回收、备份恢复、记忆密钥拒写",
       "refs": [
         {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/agent_adapters.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/backup.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/ops.py",
-          "line": 1
-        },
-        {
           "file": "v2/memory/store.py",
           "line": 1
         }
       ],
       "testIds": [
-        "test_dispatch_rejects_bad_or_terminal_task",
-        "test_dispatch_agent_capability_guard",
-        "test_codex_args_readonly_and_write",
-        "test_backup_verify_restore",
-        "test_memory_rejects_secrets",
         "test_concurrent_appends_keep_lines_valid"
       ]
     },
@@ -681,10 +165,6 @@
       "refs": [
         {
           "file": "v2/console/tasks.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/index.html",
           "line": 1
         },
         {
@@ -705,10 +185,6 @@
           "line": 1
         },
         {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
           "file": "scripts/superbrain.py",
           "line": 1
         },
@@ -724,76 +200,7 @@
       "testIds": [
         "test_catalog_filters_live_and_stale",
         "test_read_hash_and_pointer",
-        "test_mcp_superbrain_tools",
-        "test_superbrain_api_readonly"
-      ]
-    },
-    {
-      "id": "R-M2-CONTRACT",
-      "text": "M2 编排契约：TaskContext/StageEvent、单 Task 单 run 边界、reviewer 独立、UNKNOWN 必须 escalate、freeze_stage 只读哈希",
-      "refs": [
-        {
-          "file": "v2/console/agent_contract.py",
-          "line": 1
-        },
-        {
-          "file": "docs/m2-m3-superbrain-plan.md",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_task_context_from_task",
-        "test_reviewer_must_be_independent",
-        "test_unknown_must_escalate",
-        "test_freeze_stage_is_deterministic_and_bounded"
-      ]
-    },
-    {
-      "id": "R-TRACE",
-      "text": "M3 本地 trace：W3C traceparent、JSONL span、dispatch/job 状态点、fail-open、读取 API",
-      "refs": [
-        {
-          "file": "v2/console/trace.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "docs/m2-m3-superbrain-plan.md",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_traceparent_roundtrip",
-        "test_jsonl_span_and_read",
-        "test_trace_fail_open",
-        "test_codex_args_readonly_and_write"
-      ]
-    },
-    {
-      "id": "R-M2-ORCH",
-      "text": "M2 编排适配器骨架：四角色协议 + Fake 实现、pass/fail/unknown、reviewer 独立、UNKNOWN 升级、artifact 冻结",
-      "refs": [
-        {
-          "file": "v2/console/orchestrator.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/agent_contract.py",
-          "line": 1
-        },
-        {
-          "file": "docs/m2-m3-superbrain-plan.md",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_pass_path_and_stage_replay",
-        "test_fail_routes_and_unknown_escalates",
-        "test_unknown_retry_is_rejected",
-        "test_reviewer_must_be_independent"
+        "test_mcp_superbrain_tools"
       ]
     },
     {
@@ -817,70 +224,6 @@
         "test_freeze_and_pass_deterministic",
         "test_mutated_workspace_fails_frozen_hash",
         "test_ledger_append"
-      ]
-    },
-    {
-      "id": "R-FIRST-RUN",
-      "text": "首跑：隔离 repo/console、Agent 改 README、Task Kernel 自动提交、MergeQueue 合并、trace/eval；Codex 线路与 Feishu 待",
-      "refs": [
-        {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/tasks.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/agent_adapters.py",
-          "line": 1
-        },
-        {
-          "file": "docs/archive/first-run-2026-11-15.md",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_dispatch_runs_in_task_worktree_and_releases_lease",
-        "test_codex_args_readonly_and_write"
-      ]
-    },
-    {
-      "id": "R-CLEAN",
-      "text": "测试旧数据清理：备份后可恢复、tasks/jobs/audit 清零、first-run/trace/snapshots 清除、旧 run 不回填",
-      "refs": [
-        {
-          "file": "v2/console/run_sync.py",
-          "line": 1
-        },
-        {
-          "file": "docs/archive/cleanup-2026-11-15.md",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_ignored_run_is_not_recreated"
-      ]
-    },
-    {
-      "id": "R-M2-ROLES",
-      "text": "M2 真实角色桥：Codex 执行、MiniMax 独立评审、artifact workspace、reviewer 独立性",
-      "refs": [
-        {
-          "file": "v2/console/orchestrator_roles.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/orchestrator.py",
-          "line": 1
-        },
-        {
-          "file": "docs/m2-m3-superbrain-plan.md",
-          "line": 1
-        }
-      ],
-      "testIds": [
-        "test_real_role_bridge"
       ]
     },
     {
@@ -917,10 +260,6 @@
         {
           "file": "v2/console/fde_routes.py",
           "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1735
         }
       ],
       "testIds": [
@@ -1175,10 +514,6 @@
           "line": 1
         },
         {
-          "file": "v2/console/server.py",
-          "line": 1825
-        },
-        {
           "file": "v2/console/fde_routes.py",
           "line": 500
         },
@@ -1189,10 +524,6 @@
         {
           "file": "fde-ui/src/components/TeamGovernancePanel.tsx",
           "line": 1
-        },
-        {
-          "file": "scripts/console.py",
-          "line": 100
         }
       ],
       "testIds": [
@@ -1295,10 +626,6 @@
         {
           "file": "v2/fde/airgap_ops.py",
           "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1830
         },
         {
           "file": "v2/console/auth.py",
@@ -1461,10 +788,6 @@
           "line": 1
         },
         {
-          "file": "v2/console/server.py",
-          "line": 1
-        },
-        {
           "file": "v2/console/fde_routes.py",
           "line": 1
         },
@@ -1565,10 +888,6 @@
         },
         {
           "file": "v2/eval/runner.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
           "line": 1
         },
         {
@@ -1779,10 +1098,6 @@
           "line": 1
         },
         {
-          "file": "v2/console/server.py",
-          "line": 945
-        },
-        {
           "file": "v2/eval/runner.py",
           "line": 62
         },
@@ -1839,10 +1154,6 @@
         {
           "file": "v2/fde/local_executor.py",
           "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
-          "line": 1184
         },
         {
           "file": "v2/fde/sso_oidc.py",
@@ -1914,18 +1225,6 @@
       "refs": [
         {
           "file": "v2/console/observability.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/runtime_probes.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/dispatch_routes.py",
-          "line": 1
-        },
-        {
-          "file": "v2/console/server.py",
           "line": 1
         },
         {
@@ -2308,16 +1607,8 @@
           "line": 1
         },
         {
-          "file": "v2/console/server.py",
-          "line": 1320
-        },
-        {
           "file": "v2/console/observability.py",
           "line": 115
-        },
-        {
-          "file": "scripts/console.py",
-          "line": 244
         },
         {
           "file": "v2/portal/http_support.py",
@@ -2474,10 +1765,6 @@
           "line": 285
         },
         {
-          "file": "v2/console/server.py",
-          "line": 1267
-        },
-        {
           "file": "fde-ui/src/api.ts",
           "line": 767
         },
@@ -2569,10 +1856,7 @@
         }
       ],
       "testIds": [
-        "test_golden_v21_legacy_backward_compat_zero_drift",
-        "test_plugin_mount_ui_immunity_tamper_monotonic_and_unmount",
-        "test_tool_receipt_v1_anti_fake_green_pii_prewrite_historical_stability_and_release_gate",
-        "test_ac_worker_system_prompt_rubric_require_llm_drift_alcoa_and_backup_drill"
+        "test_tool_receipt_v1_anti_fake_green_pii_prewrite_historical_stability_and_release_gate"
       ]
     },
     {
@@ -2804,6 +2088,52 @@
         "test_legacy_pytest_partition_and_ast_migration_ledger",
         "test_v32_frontend_guided_ux_copilot_sse_and_portal_line_budget",
         "test_cross_review_ha_cross_pod_parity_and_security_closures"
+      ]
+    },
+    {
+      "id": "R-FDE-V33-RETIREMENT-HA-POOL-MCP-EDGE-PART11-CSA",
+      "text": "v3.3.0 历史飞书与老控制台正式清障退场与 AST 防回归守卫、PostgreSQL Active-Active 连接池与 lookup_hash/TTL/Portal CAS/12 处 HA 漏网清理、MCP RFC 9728 发现与 NO_CONTENT 调用留痕、零外部 crate Rust bandi-edge v2.1.0 doctor/support-bundle、21 CFR Part 11 §11.50 电子签名技术控制与 FDA CSA 风险分级",
+      "refs": [
+        {
+          "file": "v2/fde/pg_repository.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/mcp_streamable_http.py",
+          "line": 1
+        },
+        {
+          "file": "rust/bandi-edge/src/doctor.rs",
+          "line": 1
+        },
+        {
+          "file": "rust/bandi-edge/src/support_bundle.rs",
+          "line": 1
+        },
+        {
+          "file": "v2/portal/approvals.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/handover_bundle.py",
+          "line": 460
+        },
+        {
+          "file": "fde-portal/src/portalPages.tsx",
+          "line": 95
+        },
+        {
+          "file": "fde-ui/src/components/GovernanceExtrasPanel.tsx",
+          "line": 290
+        }
+      ],
+      "testIds": [
+        "test_pg_repository_pool_lookup_hash_ttl_gc_and_portal_cas",
+        "test_mcp_rfc9728_discovery_401_www_authenticate_and_invocation_trail",
+        "test_rust_edge_doctor_and_support_bundle_pii_redaction_and_preflight",
+        "test_part11_signature_meanings_csa_tiers_and_compliance_pack_honesty",
+        "test_v33_frontend_budgets_part11_csa_ha_telemetry_and_retired_clean",
+        "test_redteam_v33_dispatch_approval_gate_scope_queue_and_part11_attribution"
       ]
     }
   ]

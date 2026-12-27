@@ -104,8 +104,8 @@ def test_otp_send_and_approve_wiring() -> None:
     # 成功提示 + 失败不伪造 challenge
     assert "验证码已发送，请查收邮箱（10 分钟内有效）" in zone
     assert "setChallengeId('')" in zone
-    # 批准：decideGoLive(view.snapshot_sha256, 'approved', '', challengeId, otpCode)
-    assert "api.decideGoLive(view.snapshot_sha256, 'approved', '', challengeId, otpCode)" in zone
+    # 批准：decideGoLive(view.snapshot_sha256, 'approved', '', challengeId, otpCode, goLiveMeaning, ...)
+    assert "api.decideGoLive(view.snapshot_sha256, 'approved', '', challengeId, otpCode, goLiveMeaning" in zone
     # 按钮文案「以…身份批准 Go-Live」
     assert "以{approvalRoleLabel(myStep)}身份批准 Go-Live" in zone
     # 未发送 challenge / 码不足 6 位时批准按钮禁用

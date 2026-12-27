@@ -356,6 +356,8 @@ def _store_snapshot(
     调用方须持有 store.LOCK。"""
     repo = store._ha_repo(data_dir)
     if repo is not None:
+        from v2.fde import pg_repository as fde_pg_repo
+
         doc_key = f"{engagement_id}:{sha}"
         existing = repo.get_document("portal_snapshot", doc_key)
         if existing is not None:
@@ -363,8 +365,23 @@ def _store_snapshot(
                 raise SnapshotError("corrupt", f"已封存快照文件损坏，拒绝覆盖：{sha}")
             return Snapshot(sha, sha, existing["payload"], str(existing.get("captured_at") or ""))
         captured_at = _iso(_now(now))
-        repo.put_document("portal_snapshot", doc_key, engagement_id, {"payload": payload, "captured_at": captured_at})
-        return Snapshot(sha, sha, payload, captured_at)
+        try:
+            repo.put_document(
+                "portal_snapshot",
+                doc_key,
+                engagement_id,
+                {"payload": payload, "captured_at": captured_at},
+                expected_version=0,
+                lookup_hash=sha,
+            )
+            return Snapshot(sha, sha, payload, captured_at)
+        except fde_pg_repo.HaStorageError as exc:
+            if exc.code != "version_conflict":
+                raise
+            reread = repo.get_document("portal_snapshot", doc_key)
+            if reread is None or not isinstance(reread.get("payload"), dict) or _sha(reread["payload"]) != sha:
+                raise SnapshotError("corrupt", f"已封存快照文件损坏，拒绝覆盖：{sha}") from None
+            return Snapshot(sha, sha, reread["payload"], str(reread.get("captured_at") or ""))
     if path.exists():
         existing = _read_json(path)   # 读失败 / 坏 JSON / 非对象 → None
         if existing is None or not isinstance(existing.get("payload"), dict) \
@@ -429,20 +446,48 @@ def publish_release(
             payload,
             now,
         )
-        try:
-            pointer = _read_pointer(data_dir, engagement_id)
-        except SnapshotError:
-            pointer = None     # 指针是可变元数据：显式发布时坏指针直接重写
-        if pointer is None or pointer.get("snapshot_sha256") != sha:
-            ptr_payload = {
-                "snapshot_sha256": sha,
-                "published_at": _iso(_now(now)),
-                "published_by": str(published_by or "")[:PUBLISHED_BY_MAX],
-            }
-            repo = store._ha_repo(data_dir)
-            if repo is not None:
-                repo.put_document("portal_release_pointer", engagement_id, engagement_id, ptr_payload)
-            else:
+        repo = store._ha_repo(data_dir)
+        if repo is not None:
+            from v2.fde import pg_repository as fde_pg_repo
+
+            for _attempt in range(3):
+                ptr_doc, ptr_ver = repo.get_document_with_version("portal_release_pointer", engagement_id)
+                cur_sha = (
+                    str(ptr_doc.get("snapshot_sha256") or "")
+                    if isinstance(ptr_doc, dict) and is_sha256_hex(ptr_doc.get("snapshot_sha256"))
+                    else ""
+                )
+                if cur_sha == sha:
+                    break
+                ptr_payload = {
+                    "snapshot_sha256": sha,
+                    "published_at": _iso(_now(now)),
+                    "published_by": str(published_by or "")[:PUBLISHED_BY_MAX],
+                }
+                try:
+                    repo.put_document(
+                        "portal_release_pointer",
+                        engagement_id,
+                        engagement_id,
+                        ptr_payload,
+                        expected_version=ptr_ver,
+                    )
+                    break
+                except fde_pg_repo.HaStorageError as exc:
+                    if exc.code == "version_conflict" and _attempt < 2:
+                        continue
+                    raise SnapshotError("corrupt", "并发发布指针更新冲突，请重试") from None
+        else:
+            try:
+                pointer = _read_pointer(data_dir, engagement_id)
+            except SnapshotError:
+                pointer = None     # 指针是可变元数据：显式发布时坏指针直接重写
+            if pointer is None or pointer.get("snapshot_sha256") != sha:
+                ptr_payload = {
+                    "snapshot_sha256": sha,
+                    "published_at": _iso(_now(now)),
+                    "published_by": str(published_by or "")[:PUBLISHED_BY_MAX],
+                }
                 store._write_json(release_pointer_path(data_dir, engagement_id), ptr_payload)
     return snap
 
@@ -506,6 +551,14 @@ def load_snapshot(data_dir: Path, snapshot_id: str) -> Snapshot:
         raise SnapshotError("not_found", "快照不存在")
     repo = store._ha_repo(data_dir)
     if repo is not None:
+        indexed = repo.find_document_by_lookup_hash("portal_snapshot", sid)
+        if indexed is not None:
+            data = indexed[1]
+            if not isinstance(data, dict) or not isinstance(data.get("payload"), dict):
+                raise SnapshotError("corrupt", f"快照文件损坏：{sid}")
+            if _sha(data["payload"]) != sid:
+                raise SnapshotError("corrupt", f"快照内容与哈希不符：{sid}")
+            return Snapshot(sid, sid, data["payload"], str(data.get("captured_at") or ""))
         suffix = f":{sid}"
         for key, data in repo.list_documents("portal_snapshot"):
             if str(key).endswith(suffix):

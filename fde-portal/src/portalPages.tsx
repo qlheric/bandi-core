@@ -97,6 +97,61 @@ export function PortalRail({
   )
 }
 
+export const SIGNATURE_MEANING_LABELS: Record<string, string> = {
+  review: '技术/业务审阅确认（Review）',
+  approval: '正式验收批准（Approval）',
+  qa_release: '质量保证放行（QA Release）',
+  risk_signoff: '风控/合规双签放行（Risk Sign-Off）',
+  rejection: '明确驳回并留痕（Rejection）',
+}
+
+/** 21 CFR Part 11 §11.50 签名含义与三要素显现字段（遵循原生 label/select 语义绑定）。 */
+export function SignatureMeaningField({
+  value,
+  onChange,
+  signerName,
+  decision = 'approved',
+  disabled = false,
+}: {
+  value: string
+  onChange: (next: string) => void
+  signerName: string
+  decision?: Decision
+  disabled?: boolean
+}) {
+  const selectId = useId()
+  const isReject = decision === 'rejected'
+  const effective = isReject ? 'rejection' : value || 'approval'
+  return (
+    <div className="otp-flow" data-testid="part11-signature-manifestation">
+      <label className="otp-input" htmlFor={selectId}>
+        <span className="mono small dim">签名含义（21 CFR Part 11 §11.50）</span>
+        <select
+          id={selectId}
+          className="input"
+          value={effective}
+          disabled={disabled || isReject}
+          onChange={(e) => onChange(e.target.value)}
+        >
+          {isReject ? (
+            <option value="rejection">{SIGNATURE_MEANING_LABELS.rejection}</option>
+          ) : (
+            <>
+              <option value="approval">{SIGNATURE_MEANING_LABELS.approval}</option>
+              <option value="review">{SIGNATURE_MEANING_LABELS.review}</option>
+              <option value="qa_release">{SIGNATURE_MEANING_LABELS.qa_release}</option>
+              <option value="risk_signoff">{SIGNATURE_MEANING_LABELS.risk_signoff}</option>
+            </>
+          )}
+        </select>
+      </label>
+      <div className="mono small dim">
+        三要素显现：签署人「{signerName || '当前签署人'}」 · 含义「{SIGNATURE_MEANING_LABELS[effective] || effective}」 · 提交时锚定 UTC 时间戳与快照 SHA
+      </div>
+    </div>
+  )
+}
+
 /** 原生 <dialog> 客户签认二次确认弹窗（明示不可撤销归档与补偿路径，零 storage/外链）。 */
 export function PortalConfirmDialog({
   open,
@@ -104,6 +159,7 @@ export function PortalConfirmDialog({
   title,
   description,
   detailNote,
+  extraContent,
   confirmLabel,
   tone = 'ok',
   busy = false,
@@ -115,6 +171,7 @@ export function PortalConfirmDialog({
   title: string
   description: string
   detailNote?: string
+  extraContent?: ReactNode
   confirmLabel: string
   tone?: 'ok' | 'bad'
   busy?: boolean
@@ -166,6 +223,7 @@ export function PortalConfirmDialog({
         </button>
       </div>
       <p className="portal-dialog-desc">{description}</p>
+      {extraContent}
       {detailNote && <p className="portal-dialog-note mono small">{detailNote}</p>}
       <div className="portal-dialog-actions">
         <button
@@ -540,11 +598,13 @@ export function Metric({ label, value, sub }: { label: string; value: ReactNode;
 
 export function ApprovalLine({ a }: { a: ApprovalView | null }) {
   if (!a) return <span className="dim">尚无决定</span>
+  const meaningText = a.signature_meaning ? SIGNATURE_MEANING_LABELS[a.signature_meaning] || a.signature_meaning : ''
   return (
     <span>
       <StateChip state={a.decision} label={a.decision === 'approved' ? '批准' : '驳回'} />{' '}
       <span className="mono small">
-        {a.approver} · {fmtTime(a.at)}
+        {a.signer_display_name || a.approver} · {fmtTime(a.at)}
+        {meaningText ? ` · ${meaningText}` : ''}
       </span>
     </span>
   )
@@ -1064,7 +1124,7 @@ export function GoLiveRejectBox({
     if (busy || !validReason) return
     setBusy(true)
     const ok = await act(
-      () => api.decideGoLive(snapshotSha, 'rejected', trimmed),
+      () => api.decideGoLive(snapshotSha, 'rejected', trimmed, '', '', 'rejection'),
       `已以${stepLabel}身份驳回当前快照的 Go-Live 申请`,
     )
     setBusy(false)
@@ -1118,7 +1178,7 @@ export function GoLiveRejectBox({
             open={confirmOpen}
             title={`不可逆操作：以${stepLabel}身份驳回 Go-Live`}
             description="驳回后当前已发布快照（Snapshot）的上线审批流将立即终止且无法恢复；FDE 团队必须完成整改并重新发布新版本快照后方可重新发起审批。"
-            detailNote={`快照指纹 ${shortSha(snapshotSha)} · 驳回原因：${trimmed.slice(0, 100)}`}
+            detailNote={`快照指纹 ${shortSha(snapshotSha)} · 签名含义：${SIGNATURE_MEANING_LABELS.rejection} · 驳回原因：${trimmed.slice(0, 100)}`}
             confirmLabel="确认永久驳回本次快照"
             tone="bad"
             busy={busy}

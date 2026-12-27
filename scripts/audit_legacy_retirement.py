@@ -293,8 +293,125 @@ def build_retirement_inventory(repo_root: Path) -> dict[str, Any]:
     }
 
 
+RETIRED_LEGACY_PATHS: tuple[str, ...] = (
+    "v2/touch",
+    "v2/console/server.py",
+    "v2/console/console.js",
+    "v2/console/console-theater.js",
+    "v2/console/index.html",
+    "v2/console/jobs.py",
+    "v2/console/orca.py",
+    "v2/console/schedules.py",
+    "scripts/console.py",
+    "scripts/feishu_gateway.py",
+    "scripts/daily_report.py",
+)
+
+RETIRED_IMPORT_PREFIXES: tuple[str, ...] = (
+    "v2.touch",
+    "v2.console.server",
+    "v2.console.jobs",
+    "v2.console.lanes",
+    "v2.console.leases",
+    "v2.console.merge_queue",
+    "v2.console.schedules",
+    "v2.console.spawn",
+    "v2.console.worktrees",
+    "v2.console.agenthub",
+    "v2.console.board",
+    "v2.console.executors",
+    "v2.console.hygiene",
+    "v2.console.registry",
+    "v2.console.run_sync",
+    "v2.console.worker",
+    "v2.console.approvals",
+    "v2.console.artifacts",
+    "v2.console.backup",
+    "v2.console.metrics",
+    "v2.console.ops",
+    "v2.console.orca",
+    "v2.console.orca_watch",
+    "v2.console.agent_adapters",
+    "v2.console.agent_contract",
+    "v2.console.api_misc",
+    "v2.console.capabilities",
+    "v2.console.dispatch_routes",
+    "v2.console.executors_adapters",
+    "v2.console.model_catalog",
+    "v2.console.orchestrator",
+    "v2.console.orchestrator_roles",
+    "v2.console.router",
+    "v2.console.run_labels",
+    "v2.console.runtime_probes",
+    "v2.console.trace",
+    "v2.console.zai_api",
+    "lark_oapi",
+)
+
+
+def verify_retired_clean(repo_root: Path) -> dict[str, Any]:
+    """v3.3.0 退役防回流守卫：验证已退役飞书/旧控制台路径彻底不存在且无任何活跃文件导入。"""
+    root = Path(repo_root).resolve()
+    lingering_paths = [rel for rel in RETIRED_LEGACY_PATHS if (root / rel).exists()]
+    import_violations: list[dict[str, Any]] = []
+    for scan_dir in ("v2", "scripts", "tests", "var/ai-briefs"):
+        base = root / scan_dir
+        if not base.is_dir():
+            continue
+        for py_file in sorted(base.rglob("*.py")):
+            if "__pycache__" in py_file.parts:
+                continue
+            try:
+                tree = ast.parse(py_file.read_text(encoding="utf-8", errors="replace"), filename=str(py_file))
+            except SyntaxError:
+                continue
+            hits: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        for pref in RETIRED_IMPORT_PREFIXES:
+                            if alias.name == pref or alias.name.startswith(pref + "."):
+                                hits.add(pref)
+                elif isinstance(node, ast.ImportFrom):
+                    mod_name = str(node.module or "")
+                    if node.level > 0:
+                        rel_parts = list(py_file.relative_to(root).with_suffix("").parts)
+                        pkg_parts = rel_parts[:-1]
+                        base_parts = pkg_parts[: max(0, len(pkg_parts) - node.level + 1)]
+                        mod_name = ".".join(base_parts + ([mod_name] if mod_name else []))
+                    if mod_name:
+                        for pref in RETIRED_IMPORT_PREFIXES:
+                            if mod_name == pref or mod_name.startswith(pref + "."):
+                                hits.add(pref)
+                    for alias in node.names:
+                        full = f"{mod_name}.{alias.name}" if mod_name else str(alias.name)
+                        for pref in RETIRED_IMPORT_PREFIXES:
+                            if full == pref or full.startswith(pref + "."):
+                                hits.add(pref)
+            if hits:
+                import_violations.append({"file": py_file.relative_to(root).as_posix(), "imports": sorted(hits)})
+    has_feishu_extra = False
+    pyproject_path = root / "pyproject.toml"
+    if pyproject_path.is_file():
+        import tomllib
+
+        parsed_proj = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        opt_deps = (parsed_proj.get("project") or {}).get("optional-dependencies") or {}
+        deps = list((parsed_proj.get("project") or {}).get("dependencies") or [])
+        all_specs = deps + [s for items in opt_deps.values() for s in (items or [])]
+        has_feishu_extra = ("legacy-feishu" in opt_deps) or any("lark-oapi" in str(s).lower() for s in all_specs)
+    ok = not lingering_paths and not import_violations and not has_feishu_extra
+    return {
+        "schema_version": "bandi-legacy-retired-guard/1.0",
+        "ok": ok,
+        "lingering_paths": lingering_paths,
+        "import_violations": import_violations,
+        "has_legacy_feishu_extra": has_feishu_extra,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="只读盘点历史 M1/飞书遗留层与测试迁移台账")
+    parser = argparse.ArgumentParser(description="只读盘点历史 M1/飞书遗留层、迁移台账与 v3.3 退役防回流守卫")
     parser.add_argument(
         "--migration-ledger",
         action="store_true",
@@ -305,8 +422,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="在默认退役清单中附加 migration_ledger 字段",
     )
+    parser.add_argument(
+        "--check-retired-clean",
+        action="store_true",
+        help="校验 v3.3.0 已退役飞书/旧控制台模块无残留、无回流导入（不洁返回退出码 2）",
+    )
     args = parser.parse_args(argv)
     repo_root = Path(__file__).resolve().parent.parent
+    if args.check_retired_clean:
+        guard = verify_retired_clean(repo_root)
+        print(json.dumps(guard, ensure_ascii=False, indent=2))
+        return 0 if guard["ok"] else 2
     if args.migration_ledger:
         payload: dict[str, Any] = build_migration_ledger(repo_root)
     else:

@@ -30,7 +30,7 @@ import pytest
 
 from scripts import fde as fde_cli
 from v2.console import auth as console_auth
-from v2.console import server as console_server
+from v2.fde import http_app as console_server
 from v2.fde import (
     eval_evidence,
     local_executor,
@@ -295,12 +295,12 @@ def test_local_executor_ssrf_guards_and_real_console_dispatch_loop(
         lead = team_auth.create_operator(
             tmp_path, operator_id="lead-l", email="lead@v11.local", name="Lead", role="fde_lead",
         )
-        app = console_server.ConsoleApp(
+        app = console_server.FdeApp(
             data_dir=tmp_path,
             require_read_auth=True,
             workspace_fn=lambda _job: {"path": str(ws)},
         )
-        httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+        httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
@@ -365,8 +365,6 @@ def test_local_executor_ssrf_guards_and_real_console_dispatch_loop(
         finally:
             httpd.shutdown()
             httpd.server_close()
-            if app.job_runner is not None and hasattr(app.job_runner, "stop"):
-                app.job_runner.stop(timeout=3.0)
     finally:
         srv.shutdown()
         srv.server_close()
@@ -483,8 +481,8 @@ def test_oidc_rs256_jwks_file_url_rotation_and_security_redteam(
         monkeypatch.setenv(sso_oidc.SSO_AUDIENCE_ENV, "bandi-fde")
         monkeypatch.setenv("BANDI_CONSOLE_TOKEN", "MASTER-TOK-FOR-RS256-TEST")
 
-        app = console_server.ConsoleApp(data_dir=tmp_path, repo_root=REPO_ROOT, require_read_auth=True)
-        httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+        app = console_server.FdeApp(data_dir=tmp_path, repo_root=REPO_ROOT, require_read_auth=True)
+        httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
@@ -622,8 +620,8 @@ def test_v11_http_cli_parity_eval_record_evidence_template_review_and_local_prob
         monkeypatch.setenv(local_executor.LOCAL_LLM_BASE_URL_ENV, base_v1)
         monkeypatch.setenv(local_executor.LOCAL_LLM_MODEL_ENV, "qwen2.5-coder-local")
 
-        app = console_server.ConsoleApp(data_dir=tmp_path, repo_root=REPO_ROOT, require_read_auth=True)
-        httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+        app = console_server.FdeApp(data_dir=tmp_path, repo_root=REPO_ROOT, require_read_auth=True)
+        httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:

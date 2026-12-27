@@ -30,13 +30,7 @@ def _now_iso() -> str:
 
 def _discover_engagement_ids(data_dir: Path) -> list[str]:
     root = store.engagements_root(Path(data_dir))
-    if not root.is_dir():
-        return []
-    ids: list[str] = []
-    for child in sorted(root.iterdir(), key=lambda p: p.name):
-        if child.is_dir() and (child / "engagement.json").is_file():
-            ids.append(child.name)
-    return ids
+    return store.list_engagement_ids(Path(data_dir))
 
 
 def build_portfolio_summary(

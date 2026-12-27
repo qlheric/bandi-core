@@ -50,7 +50,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 import threading
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -181,13 +183,9 @@ class WriteLog:
         line = json.dumps(row, ensure_ascii=False) + "\n"
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            # 流水也轮转（8MB / 7 天），避免长跑无界增长
+            # 流水也轮转（8MB / 7 天），纯标准库原地实现，避免长跑无界增长
             try:
-                from v2.touch import rotation as _rotation
-
-                _rotation.rotate_if_needed(
-                    self.path, max_bytes=8 * 1024 * 1024, keep_days=7
-                )
+                _rotate_log_if_needed(self.path, max_bytes=8 * 1024 * 1024, keep_days=7)
             except Exception:  # noqa: BLE001 - 轮转失败不许拖垮写操作
                 pass
             with self._lock:
@@ -250,6 +248,36 @@ class WriteLog:
         # 追加式日志 ⇒ **末尾最新** ⇒ 倒序返回。
         rows.reverse()
         return rows[:count]
+
+
+def _rotate_log_if_needed(path: Path, *, max_bytes: int, keep_days: int) -> None:
+    """当普通日志文件超过 max_bytes 时按日期戳轮转，并清理早于 keep_days 的历史归档。"""
+    try:
+        st = path.stat()
+    except OSError:
+        return
+    if not stat.S_ISREG(st.st_mode) or st.st_size < max_bytes:
+        return
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    archived = path.with_name(f"{path.name}.{stamp}")
+    try:
+        os.replace(path, archived)
+    except OSError:
+        return
+    cutoff = time.time() - max(1, int(keep_days)) * 86400
+    prefix = f"{path.name}."
+    try:
+        for sibling in path.parent.iterdir():
+            if not sibling.name.startswith(prefix) or sibling == archived:
+                continue
+            try:
+                sst = sibling.stat()
+                if stat.S_ISREG(sst.st_mode) and sst.st_mtime < cutoff:
+                    sibling.unlink()
+            except OSError:
+                continue
+    except OSError:
+        pass
 
 
 __all__ = [

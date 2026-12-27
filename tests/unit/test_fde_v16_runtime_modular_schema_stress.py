@@ -14,7 +14,7 @@ from typing import Any, Iterator
 from scripts import check_fde_schema_sync
 from scripts import stress_v16_concurrency_recovery as stress_v16
 from v2.console import http_runtime
-from v2.console import server as console_server
+from v2.fde import http_app as console_server
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -26,9 +26,9 @@ def _running_bounded_server(
     portal_only: bool = False,
     max_workers: int = 8,
     request_timeout_s: float = 5.0,
-) -> Iterator[tuple[str, int, console_server.ConsoleHTTPServer, console_server.ConsoleApp]]:
-    app = console_server.ConsoleApp(data_dir=data_dir, require_read_auth=True)
-    srv = console_server.make_server(
+) -> Iterator[tuple[str, int, http_runtime.BoundedConsoleHTTPServer, console_server.FdeApp]]:
+    app = console_server.FdeApp(data_dir=data_dir, require_read_auth=True)
+    srv = console_server.make_fde_server(
         app,
         host="127.0.0.1",
         port=0,

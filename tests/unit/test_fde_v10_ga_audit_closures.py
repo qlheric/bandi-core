@@ -26,7 +26,7 @@ from typing import Any
 
 import pytest
 
-from v2.console import server as console_server
+from v2.fde import http_app as console_server
 from v2.eval import runner as eval_runner
 from v2.fde import (
     agent_routing,
@@ -170,7 +170,7 @@ def test_dispatch_executor_conflict_readonly_allowlist_and_execution_gate_reveri
     lead = team_auth.create_operator(
         tmp_path, operator_id="lead-ga", email="lead@ga.local", name="Lead", role="fde_lead",
     )
-    app = console_server.ConsoleApp(
+    app = console_server.FdeApp(
         data_dir=tmp_path,
         require_read_auth=True,
         job_worker_factory=lambda _p: (lambda _prompt: {"success": True, "reason_kind": "ok", "text": "ok"}),
@@ -178,7 +178,7 @@ def test_dispatch_executor_conflict_readonly_allowlist_and_execution_gate_reveri
     )
     assert "local-cand-hidden" not in app._worker_profiles()
 
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:
@@ -235,8 +235,6 @@ def test_dispatch_executor_conflict_readonly_allowlist_and_execution_gate_reveri
     finally:
         httpd.shutdown()
         httpd.server_close()
-        if app.job_runner is not None and hasattr(app.job_runner, "stop"):
-            app.job_runner.stop(timeout=3.0)
 
 
 # ---------------------------------------------------------------- 2. 能力包知识范围守卫
@@ -661,8 +659,8 @@ def test_template_lifecycle_semver_cas_pii_dedupe_and_two_party_review(tmp_path:
     rev_op = team_auth.create_operator(
         tmp_path, operator_id="rev-1", email="rev@ga.local", name="Reviewer1", role="fde_lead",
     )
-    app = console_server.ConsoleApp(data_dir=tmp_path, require_read_auth=True)
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+    app = console_server.FdeApp(data_dir=tmp_path, require_read_auth=True)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:

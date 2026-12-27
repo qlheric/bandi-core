@@ -484,7 +484,7 @@ def test_reaudit_closures_visibility_anchor_abba_lock_index_review_legacy_canary
     import threading
     import urllib.error
     import urllib.request
-    from v2.console import server as console_server
+    from v2.fde import http_app as console_server
     from v2.fde import index_review
     from v2.portal import admin as portal_admin
 
@@ -581,9 +581,9 @@ def test_reaudit_closures_visibility_anchor_abba_lock_index_review_legacy_canary
     # 5) Claude P2：HTTP /api/fde/agents/{id}/transition 禁止通过 eval_artifact_path 探测宿主本地文件
     probe_file = tmp_path / "secret-probe.txt"
     probe_file.write_text("host-file", encoding="utf-8")
-    app = console_server.ConsoleApp(data_dir=tmp_path, require_read_auth=True)
+    app = console_server.FdeApp(data_dir=tmp_path, require_read_auth=True)
     master = app.get_token()
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:

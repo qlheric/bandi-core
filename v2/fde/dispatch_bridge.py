@@ -58,8 +58,7 @@ def resolve_fde_dispatch(
     except ValueError as exc:
         raise DispatchBridgeError("invalid", str(exc)) from exc
 
-    eng_file = store.engagement_dir(Path(data_dir), eid) / "engagement.json"
-    if not eng_file.is_file():
+    if not store.engagement_exists(Path(data_dir), eid):
         raise DispatchBridgeError("not_found", f"Engagement 不存在：{eid}")
     try:
         engagement = store.load_engagement(Path(data_dir), eid)

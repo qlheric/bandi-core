@@ -145,12 +145,7 @@ R2_KEYWORDS: tuple[str, ...] = ("idempot", "budget", "audit")
 #: 只豁免本地任务账去重、控制台/记忆审计、摘要预算，以及给 M1 的预算透传；
 #: run 级 `run_idempotency` / `run_budget` / `run_audit` 不在此列，仍会红。
 R2_ALLOWED: dict[str, dict[str, str]] = {
-    "v2/console/agent_contract.py": {"budget": "预算字段透传，不扣减"},
-    "v2/console/metrics.py": {"_read_audit": "控制台审计只读", "audit": "控制台审计只读", "audit_errors": "审计错误统计"},
     "v2/console/policy.py": {"run_budget": "生成给 M1 的预算请求"},
-    "v2/console/run_sync.py": {"idempotency_key": "run→task 同步去重，非 run 级幂等"},
-    "v2/console/orca.py": {"idempotency_key": "本地 Orca 任务事件去重，非 run 级幂等"},
-    "v2/console/server.py": {"audit_id": "本地写操作审计", "idempotency_key": "任务/事件本地去重", "list_audit": "审计列表只读", "token_budget": "记忆摘要预算"},
     "v2/console/tasks.py": {"idempotency_key": "任务账事件去重，非 run 级幂等"},
     "v2/fde/template_store.py": {
         "idempotent": "Template Catalog 不可变版本同内容保存返回标志，非 M1 run 级幂等",
@@ -195,22 +190,15 @@ R2_ALLOWED: dict[str, dict[str, str]] = {
         "_audit": "Client Portal 上传隔离业务审计封装（D-065），非 M1 run 审计链",
         "append_audit": "Client Portal 上传隔离业务审计写入（D-065），非 M1 run 审计链",
     },
-    "v2/touch/gateway.py": {"run_budget": "预算透传给 M1"},
 }
 
 #: R6 **显式白名单**：本地 CLI / git 子进程没有 DSH 的 turn_end，不能按 Agent 判定口径算。
 R6_ALLOWED: dict[str, str] = {
-    "v2/console/merge_queue.py": "git 子进程，不是 Agent 判定",
-    "v2/console/ops.py": "git/运维子进程，不是 Agent 判定",
-    "v2/console/server.py": "git 子进程，不是 Agent 判定",
-    "v2/console/worktrees.py": "git worktree 子进程，不是 Agent 判定",
-    "v2/console/orca.py": "本地 Orca CLI/git 子进程，不是 Agent turn_end 判定",
     "v2/portal/scanner.py": "ClamAV CLI 病毒扫描子进程（退出码 0/1 判定），不是 Agent turn_end 判定",
 }
 
 
-#: R6 **明确不覆盖**的本地 Agent 路径。这里不是白名单：不宣称绿，只标明
-#: 「R6 的 turn_end 口径不适用于它」。门禁报告会单独列出，不能被当成已覆盖。
+#: R6 **明确不覆盖**的本地 Agent 路径（历史契约兼容项；该文件已于 v3.3.0 退役，实际仓内不触发）。
 R6_OUT_OF_SCOPE: dict[str, str] = {
     "v2/console/agent_adapters.py": "本地 CLI Agent 无 DSH turn_end；R6 不覆盖，不能用 returncode 宣称绿",
 }

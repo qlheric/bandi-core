@@ -126,11 +126,14 @@ export interface EngagementSummary {
   gates: Gates
 }
 
+export type CsaRiskTier = '' | 'direct_gxp_high' | 'indirect_medium' | 'support_low'
+
 export interface AcceptanceCriterion {
   ac_id: string
   statement: string
   verification: string
   owner: string
+  csa_risk_tier?: CsaRiskTier | string
   covered: boolean
   evidence_ids: string[]
 }
@@ -685,6 +688,7 @@ export interface CreateArdInput {
     statement: string
     verification: string
     owner?: string
+    csa_risk_tier?: CsaRiskTier
   }>
   assumptions?: Array<{
     text: string
@@ -1719,6 +1723,7 @@ export interface HaSystemStatus {
   storage: {
     active_backend: 'file' | 'postgres' | string
     ha_mode: string
+    schema_version?: string
     supports_multi_replica_console: boolean
     supports_multi_replica_portal: boolean
     postgres: {
@@ -1728,8 +1733,35 @@ export interface HaSystemStatus {
       database: string
       sslmode: string
     }
+    pg_pool?: {
+      pooled: boolean
+      dialect: string
+      min_size: number
+      max_size: number
+      pool_size: number
+      pool_available: number
+      requests_waiting: number
+      requests_num: number
+      pool_timeouts: number
+      statement_timeout_ms: number
+    } | null
   }
   wasm_sandbox: NonNullable<EdgeSystemStatus['wasm_sandbox']>
+  edge_doctor?: {
+    ok: boolean
+    engine: string
+    summary: {
+      passed: number
+      warned: number
+      failed: number
+      total: number
+    }
+    checks: Array<{
+      id: string
+      status: string
+      message: string
+    }>
+  }
 }
 
 export interface ReadonlyToolMeta {

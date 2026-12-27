@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.console import server as console_server  # noqa: E402
+from v2.fde import http_app as console_server  # noqa: E402
 from v2.console import tasks as console_tasks  # noqa: E402
 from v2.fde import api as fde_api  # noqa: E402
 from v2.fde import data_lifecycle  # noqa: E402
@@ -70,8 +70,8 @@ def test_team_auth_roles_sod_revocation_and_emergency_lead_enforcement(tmp_path:
     for tok in (auditor["token"], fde["token"], lead["token"]):
         assert tok not in disk_text
 
-    app = console_server.ConsoleApp(data_dir=tmp_path, require_read_auth=True)
-    srv = console_server.make_server(app, host="127.0.0.1", port=0, portal_only=False)
+    app = console_server.FdeApp(data_dir=tmp_path, require_read_auth=True)
+    srv = console_server.make_fde_server(app, host="127.0.0.1", port=0, portal_only=False)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         base = f"http://127.0.0.1:{srv.server_address[1]}"

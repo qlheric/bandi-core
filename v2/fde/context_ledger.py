@@ -112,7 +112,7 @@ def _validate_engagement_exists(data_dir: Path, engagement_id: str) -> tuple[str
     except ValueError as exc:
         raise ContextLedgerError("invalid", str(exc)) from exc
     eng_dir = store.engagement_dir(Path(data_dir), eid)
-    if not (eng_dir / "engagement.json").is_file():
+    if not store.engagement_exists(Path(data_dir), eid):
         raise ContextLedgerError("not_found", f"Engagement 不存在：{eid}")
     return eid, eng_dir
 

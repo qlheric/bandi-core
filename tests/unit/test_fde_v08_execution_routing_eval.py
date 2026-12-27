@@ -24,7 +24,7 @@ from typing import Any
 import pytest
 
 from scripts import fde as fde_cli
-from v2.console import server as console_server
+from v2.fde import http_app as console_server
 from v2.eval import runner as eval_runner
 from v2.fde import (
     agent_routing,
@@ -212,13 +212,13 @@ def test_dispatch_bridge_and_console_post_dispatch_enforcement(tmp_path: Path) -
     )
     headers = {"X-Console-Token": lead["token"]}
 
-    app = console_server.ConsoleApp(
+    app = console_server.FdeApp(
         data_dir=tmp_path,
         require_read_auth=True,
         job_worker_factory=lambda _profile: (lambda _prompt: {"success": True, "reason_kind": "ok", "text": "done"}),
         workspace_fn=lambda _job: None,
     )
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:
@@ -334,8 +334,6 @@ def test_dispatch_bridge_and_console_post_dispatch_enforcement(tmp_path: Path) -
     finally:
         httpd.shutdown()
         httpd.server_close()
-        if app.job_runner is not None and hasattr(app.job_runner, "stop"):
-            app.job_runner.stop(timeout=3.0)
 
 
 # ---------------------------------------------------------------- 3. 版本化 EvalRun 账本、证据链、员工晋级与红队
@@ -546,8 +544,8 @@ def test_http_eval_runs_workspace_jail_and_rbac_and_runner_path_hardening(tmp_pa
         tmp_path, operator_id="lead-1", email="lead@corp.local", name="Lead", role="fde_lead",
     )
 
-    app = console_server.ConsoleApp(data_dir=tmp_path, require_read_auth=True)
-    httpd = console_server.make_server(app, host="127.0.0.1", port=0)
+    app = console_server.FdeApp(data_dir=tmp_path, require_read_auth=True)
+    httpd = console_server.make_fde_server(app, host="127.0.0.1", port=0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:

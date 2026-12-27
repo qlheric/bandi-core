@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.console import server as console_server  # noqa: E402
+from v2.fde import http_app as console_server  # noqa: E402
 from v2.console import tasks as tasks_mod  # noqa: E402
 from v2.fde import api as fde_api  # noqa: E402
 from v2.fde import trace as fde_trace  # noqa: E402
@@ -91,13 +91,13 @@ def _http_call(port: int, method: str, path: str, body: dict | None = None, head
 
 
 def test_http_fde_write_routes_token_gate_and_portal_only_404(tmp_path: Path) -> None:
-    app = console_server.ConsoleApp(data_dir=tmp_path, require_read_auth=True)
-    srv = console_server.make_server(app, host="127.0.0.1", port=0, portal_only=False)
+    app = console_server.FdeApp(data_dir=tmp_path, require_read_auth=True)
+    srv = console_server.make_fde_server(app, host="127.0.0.1", port=0, portal_only=False)
     port = srv.server_address[1]
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
 
-    portal_srv = console_server.make_server(app, host="127.0.0.1", port=0, portal_only=True)
+    portal_srv = console_server.make_fde_server(app, host="127.0.0.1", port=0, portal_only=True)
     portal_port = portal_srv.server_address[1]
     p_thread = threading.Thread(target=portal_srv.serve_forever, daemon=True)
     p_thread.start()

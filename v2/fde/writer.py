@@ -21,6 +21,7 @@ from . import store
 from .fs_lock import atomic_write_json, process_file_lock
 from .models import (
     ARD,
+    CSA_RISK_TIERS,
     DATA_LEVELS,
     EVIDENCE_VISIBILITIES,
     AcceptanceCriterion,
@@ -76,8 +77,7 @@ def _intake_path(data_dir: Path, engagement_id: str) -> Path:
 
 
 def load_intake(data_dir: Path, engagement_id: str) -> dict[str, Any]:
-    """只读加载 D-003 准入元数据；不存在返回空结构（不建文件）。"""
-    path = _intake_path(Path(data_dir), engagement_id)
+    """只读加载 D-003 准入元数据（HA 感知；不存在返回空结构，不建文件）。"""
     default = {
         "nda_ref": "",
         "sow_ref": "",
@@ -86,6 +86,13 @@ def load_intake(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         "activated_at": "",
         "activated_by": "",
     }
+    repo = store._ha_repo(Path(data_dir))
+    if repo is not None:
+        raw = repo.get_document("intake", engagement_id)
+        if not isinstance(raw, dict):
+            return default
+        return {k: str(raw.get(k) or "") for k in default}
+    path = _intake_path(Path(data_dir), engagement_id)
     if not path.is_file():
         return default
     try:
@@ -96,6 +103,10 @@ def load_intake(data_dir: Path, engagement_id: str) -> dict[str, Any]:
 
 
 def _save_intake(data_dir: Path, engagement_id: str, payload: dict[str, Any]) -> Path:
+    repo = store._ha_repo(Path(data_dir))
+    if repo is not None:
+        repo.put_document("intake", engagement_id, engagement_id, dict(payload))
+        return Path(f"pg://intake/{engagement_id}")
     path = _intake_path(Path(data_dir), engagement_id)
     with process_file_lock(store._fde_lock_path(path)):
         atomic_write_json(path, payload, ensure_ascii=False, indent=2)
@@ -103,7 +114,12 @@ def _save_intake(data_dir: Path, engagement_id: str, payload: dict[str, Any]) ->
 
 
 def _check_event_log_healthy(data_dir: Path, engagement_id: str) -> list[dict[str, Any]]:
-    """写前检查：若 events.jsonl 存在且损坏，拒绝写入（fail-closed，不覆盖坏账）。"""
+    """写前检查（HA 感知）：若事件账存在且损坏，拒绝写入（fail-closed，不覆盖坏账）。"""
+    if fde_events._ha_repo(Path(data_dir)) is not None:
+        try:
+            return fde_events.load_events(Path(data_dir), engagement_id)
+        except (fde_events.EventLogError, OSError, ValueError) as exc:
+            raise FdeWriteError("event_log_corrupt", "事件账已损坏，拒绝写入以防覆盖现场") from exc
     path = fde_events.event_log_path(Path(data_dir), engagement_id)
     if not path.is_file():
         return []
@@ -170,11 +186,10 @@ def _sync_evidence_invalidated_event(
     *,
     reason: str,
 ) -> None:
-    """D-039 / v0.7 P1-4：作废证据同步追加 evidence.invalidated（未进事件账的历史证据安全跳过）。"""
-    path = fde_events.event_log_path(Path(data_dir), ev.engagement_id)
-    if not path.is_file():
-        return
+    """D-039 / v0.7 P1-4：作废证据同步追加 evidence.invalidated（HA 感知；未进事件账的历史证据安全跳过）。"""
     records = _check_event_log_healthy(data_dir, ev.engagement_id)
+    if not records:
+        return
     proj = fde_events.project_events(ev.engagement_id, records)
     entry = proj["evidence"].get(ev.evidence_id)
     if entry is None or not entry.get("valid"):
@@ -204,6 +219,15 @@ def _require_engagement(data_dir: Path, engagement_id: str) -> Engagement:
 
 
 def _list_ard_versions(data_dir: Path, engagement_id: str) -> list[int]:
+    repo = store._ha_repo(Path(data_dir))
+    if repo is not None:
+        versions_ha: list[int] = []
+        for _key, doc in repo.list_documents("ard", engagement_id=engagement_id):
+            ver = int(doc.get("version") or 0)
+            if ver >= 1:
+                versions_ha.append(ver)
+        versions_ha.sort()
+        return versions_ha
     root = store.engagement_dir(Path(data_dir), engagement_id)
     versions: list[int] = []
     if not root.is_dir():
@@ -255,7 +279,7 @@ def create_engagement(
 
     target = store.engagement_dir(Path(data_dir), eid) / "engagement.json"
     with process_file_lock(store._fde_lock_path(target)):
-        if target.exists():
+        if store.engagement_exists(Path(data_dir), eid):
             raise FdeWriteError("already_exists", f"Engagement 已存在：{eid}")
         eng = Engagement(
             tenant_id=tid,
@@ -265,7 +289,14 @@ def create_engagement(
             stage="draft",
             data_level=level,
         )
-        store.save_engagement(Path(data_dir), eng)
+        from . import pg_repository as fde_pg_repo
+
+        try:
+            store.save_engagement(Path(data_dir), eng, expected_version=0)
+        except fde_pg_repo.HaStorageError as exc:
+            if exc.code == "version_conflict":
+                raise FdeWriteError("already_exists", f"Engagement 已存在：{eid}") from None
+            raise
         if any(intake[k] for k in INTAKE_REQUIRED_FIELDS):
             _save_intake(Path(data_dir), eid, intake)
     return {"engagement": eng.as_dict(), "intake": intake}
@@ -291,7 +322,8 @@ def activate_engagement(
         eng = _require_engagement(data_dir, eid)
         if eng.stage != "draft":
             raise FdeWriteError("invalid_state", f"当前 stage={eng.stage}，仅 draft 可激活")
-        prev_intake_exists = intake_file.is_file()
+        repo = store._ha_repo(Path(data_dir))
+        prev_intake_exists = (repo.get_document("intake", eid) is not None) if repo is not None else intake_file.is_file()
         prev_intake = load_intake(data_dir, eid)
         intake = dict(prev_intake)
         updates = {
@@ -330,7 +362,10 @@ def activate_engagement(
             if prev_intake_exists:
                 _save_intake(Path(data_dir), eid, prev_intake)
             else:
-                intake_file.unlink(missing_ok=True)
+                if repo is not None:
+                    repo.delete_document("intake", eid)
+                else:
+                    intake_file.unlink(missing_ok=True)
             raise
     return {"engagement": updated.as_dict(), "intake": intake}
 
@@ -372,7 +407,18 @@ def create_ard(
         stmt = _clean_str(row.get("statement"), f"acceptance[{i}].statement", required=True)
         ver = _clean_str(row.get("verification"), f"acceptance[{i}].verification", required=True)
         owner = _clean_str(row.get("owner", ""), f"acceptance[{i}].owner", max_len=200)
-        acs.append(AcceptanceCriterion(ac_id=ac_id, statement=stmt, verification=ver, owner=owner))
+        csa_tier = _clean_str(row.get("csa_risk_tier", ""), f"acceptance[{i}].csa_risk_tier", max_len=32).lower()
+        if csa_tier not in CSA_RISK_TIERS:
+            raise FdeWriteError("invalid", f"acceptance[{i}].csa_risk_tier 必须是 {CSA_RISK_TIERS} 之一")
+        acs.append(
+            AcceptanceCriterion(
+                ac_id=ac_id,
+                statement=stmt,
+                verification=ver,
+                owner=owner,
+                csa_risk_tier=csa_tier,
+            )
+        )
 
     clean_assumptions: list[dict[str, Any]] = []
     if assumptions:
@@ -387,22 +433,31 @@ def create_ard(
             clean_assumptions.append({"text": text, "owner": owner, "validate_by": val_by})
 
     root = store.engagement_dir(Path(data_dir), eid)
+    from . import pg_repository as fde_pg_repo
+
     with process_file_lock(store._fde_lock_path(root / "engagement.json")):
         _require_engagement(data_dir, eid)
-        versions = _list_ard_versions(data_dir, eid)
-        next_ver = (versions[-1] + 1) if versions else 1
-        ard = ARD(
-            engagement_id=eid,
-            version=next_ver,
-            problem=clean_problem,
-            scope=clean_scope,
-            non_goals=clean_non_goals,
-            acceptance=tuple(acs),
-            assumptions=tuple(clean_assumptions),
-            status="draft",
-        )
-        store.save_ard(Path(data_dir), ard)
-    return ard
+        for _attempt in range(5):
+            versions = _list_ard_versions(data_dir, eid)
+            next_ver = (versions[-1] + 1) if versions else 1
+            ard = ARD(
+                engagement_id=eid,
+                version=next_ver,
+                problem=clean_problem,
+                scope=clean_scope,
+                non_goals=clean_non_goals,
+                acceptance=tuple(acs),
+                assumptions=tuple(clean_assumptions),
+                status="draft",
+            )
+            try:
+                store.save_ard(Path(data_dir), ard, expected_version=0)
+                return ard
+            except fde_pg_repo.HaStorageError as exc:
+                if exc.code == "version_conflict" and _attempt < 4:
+                    continue
+                raise FdeWriteError("conflict", f"并发创建 ARD v{next_ver} 冲突，请重试") from None
+    raise FdeWriteError("conflict", "并发创建 ARD 冲突，请重试")
 
 
 def lock_ard(data_dir: Path, engagement_id: str, version: int | None = None) -> ARD:
@@ -493,7 +548,9 @@ def record_evidence(
     with process_file_lock(store._fde_lock_path(ev_path)):
         _check_event_log_healthy(data_dir, eid)
         _require_engagement(data_dir, eid)
-        if ev_path.exists():
+        repo = store._ha_repo(Path(data_dir))
+        ev_exists = (repo.get_document("evidence", f"{eid}:{ev_id}") is not None) if repo is not None else ev_path.exists()
+        if ev_exists:
             raise FdeWriteError("already_exists", f"Evidence 已存在：{ev_id}")
         versions = _list_ard_versions(data_dir, eid)
         ard_ver = 0
@@ -517,12 +574,22 @@ def record_evidence(
             ard_version=ard_ver,
             ac_digests=ac_digests,
         )
-        store.save_evidence(Path(data_dir), ev)
+        from . import pg_repository as fde_pg_repo
+
+        try:
+            store.save_evidence(Path(data_dir), ev, expected_version=0)
+        except fde_pg_repo.HaStorageError as exc:
+            if exc.code == "version_conflict":
+                raise FdeWriteError("already_exists", f"Evidence 已存在：{ev_id}") from None
+            raise
         # v0.7 P1-5：锁内同步事件账，若追加失败立即回滚新写证据文件
         try:
             _sync_evidence_recorded_event(data_dir, ev, actor=actor_clean)
         except Exception:
-            ev_path.unlink(missing_ok=True)
+            if repo is not None:
+                repo.delete_document("evidence", f"{eid}:{ev_id}")
+            else:
+                ev_path.unlink(missing_ok=True)
             raise
     return ev
 

@@ -291,7 +291,7 @@ def create_asgi_app(
 
     fastapi_app = FastAPI(
         title="Bandi FDE Core API",
-        version="3.2.0",
+        version="3.3.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None if portal_only else "/api/fde/openapi.json",
@@ -510,6 +510,91 @@ def create_asgi_app(
             tmp_path.unlink(missing_ok=True)
 
     if not portal_only:
+        def _request_origin(request: Request) -> str:
+            # 优先使用可信显式配置（BANDI_MCP_RESOURCE_URL / BANDI_PUBLIC_BASE_URL），严防伪造 Host 头元数据投毒
+            for env_key in (mcp_http_mod.MCP_RESOURCE_URL_ENV, "BANDI_PUBLIC_BASE_URL"):
+                configured = str(os.environ.get(env_key, "") or "").strip()
+                if configured:
+                    parsed = urllib.parse.urlsplit(configured)
+                    if parsed.scheme in ("http", "https") and parsed.netloc:
+                        return f"{parsed.scheme}://{parsed.netloc}"
+            scheme = str(request.url.scheme or "http")
+            host_hdr = str(request.headers.get("host") or "").strip()
+            if host_hdr and all(ch.isalnum() or ch in ".-:[]" for ch in host_hdr) and len(host_hdr) <= 255:
+                return f"{scheme}://{host_hdr}"
+            return str(request.base_url).rstrip("/")
+
+        @fastapi_app.get(
+            "/.well-known/oauth-protected-resource",
+            tags=["mcp"],
+            summary="RFC 9728 OAuth 2.1 Protected Resource Metadata（企业 MCP 客户端自动发现）",
+        )
+        @fastapi_app.get(
+            "/.well-known/oauth-protected-resource/mcp",
+            tags=["mcp"],
+            include_in_schema=False,
+        )
+        async def mcp_protected_resource_metadata(request: Request) -> Response:
+            meta = mcp_http_mod.build_oauth_protected_resource_metadata(_request_origin(request))
+            return JSONResponse(
+                status_code=200,
+                content=meta,
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
+
+        @fastapi_app.get(
+            "/api/fde/system/mcp-invocations",
+            tags=["mcp"],
+            summary="只读查询脱敏上下文级 MCP 工具调用流水（NO_CONTENT，受操作员项目 Scope 过滤）",
+        )
+        async def mcp_invocations_list(request: Request) -> Response:
+            has_cookie = bool(request.cookies.get(browser_auth_mod.FDE_SESSION_COOKIE))
+            actor = await anyio.to_thread.run_sync(
+                lambda: _resolve_asgi_fde_actor(app, request.headers, require_csrf=False)
+            )
+            if actor is None and not has_cookie:
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": {"code": "unauthorized", "message": "缺少有效认证令牌或会话"}},
+                    headers={"Cache-Control": "no-store"},
+                )
+            if actor is None:
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": {"code": "unauthorized", "message": "浏览器会话已过期或无效"}},
+                    headers={"Cache-Control": "no-store"},
+                )
+            eid_q = str(request.query_params.get("engagement_id") or "").strip()
+            try:
+                limit_q = int(request.query_params.get("limit") or 50)
+            except ValueError:
+                limit_q = 50
+            allowed = set(actor.engagement_scopes) if actor.engagement_scopes else None
+            if eid_q and allowed is not None and eid_q not in allowed:
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": {"code": "engagement_scope_forbidden", "message": "无权查询该项目调用记录"}},
+                    headers={"Cache-Control": "no-store"},
+                )
+            rows = await anyio.to_thread.run_sync(
+                lambda: mcp_http_mod.list_mcp_invocations(
+                    Path(app.data_dir),
+                    engagement_id=eid_q,
+                    allowed_engagements=allowed,
+                    limit=limit_q,
+                )
+            )
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "schema_version": "bandi-mcp-invocations/1.0",
+                    "capture_content": "NO_CONTENT",
+                    "invocations": rows,
+                    "count": len(rows),
+                },
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
+
         @fastapi_app.post(
             "/mcp",
             tags=["mcp"],
@@ -528,10 +613,15 @@ def create_asgi_app(
                 lambda: _resolve_asgi_fde_actor(app, request.headers, require_csrf=has_cookie)
             )
             if actor is None:
+                res_meta_url = f"{_request_origin(request)}/.well-known/oauth-protected-resource"
                 return JSONResponse(
                     status_code=401,
                     content={"error": {"code": "unauthorized", "message": "MCP 请求缺少有效认证令牌或会话"}},
-                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+                    headers={
+                        "Cache-Control": "no-store",
+                        "X-Content-Type-Options": "nosniff",
+                        "WWW-Authenticate": f'Bearer resource_metadata="{res_meta_url}"',
+                    },
                 )
             max_mcp_bytes = 1024 * 1024
             raw_cl = str(request.headers.get("content-length") or "").strip()
@@ -607,9 +697,14 @@ def create_asgi_app(
                 lambda: _resolve_asgi_fde_actor(app, request.headers, require_csrf=has_cookie)
             )
             if actor is None:
+                res_meta_url = f"{_request_origin(request)}/.well-known/oauth-protected-resource"
                 return JSONResponse(
                     status_code=401,
                     content={"error": {"code": "unauthorized", "message": "缺少有效认证令牌或会话"}},
+                    headers={
+                        "Cache-Control": "no-store",
+                        "WWW-Authenticate": f'Bearer resource_metadata="{res_meta_url}"',
+                    },
                 )
             session_id = str(request.headers.get(mcp_http_mod.MCP_SESSION_HEADER) or "").strip()
             revoked = mcp_sessions.revoke(session_id, actor)
@@ -759,6 +854,20 @@ def create_asgi_app(
         query_bytes = request.scope.get("query_string") or b""
         query_str = query_bytes.decode("latin-1") if isinstance(query_bytes, (bytes, bytearray)) else ""
         raw_target = f"{decoded_path}?{query_str}" if query_str else decoded_path
+
+        # ASGI portal_only 物理隔离前置（在读取 request.body() 前即 404 + close，彻底堵死慢速连接 slowloris）
+        if portal_only:
+            allowed_portal_path = (
+                portal_http_api.is_portal_api(decoded_path)
+                or decoded_path in ("/portal", "/portal/", "/portal/healthz", "/portal/readyz")
+                or decoded_path.startswith("/portal/")
+            )
+            if not allowed_portal_path:
+                return JSONResponse(
+                    status_code=404,
+                    content={"error": {"code": "not_found", "message": "没有这个路由"}},
+                    headers={"Cache-Control": "no-store", "Connection": "close"},
+                )
 
         # 提前拦截过大写请求体（避免无界吞内存）
         is_portal_upload = decoded_path == "/api/portal/uploads"

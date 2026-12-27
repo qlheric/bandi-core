@@ -9,12 +9,16 @@
 //! - `bandi-edge verify-bundle <zip_path>`
 //! - `bandi-edge wasm-inspect <module.wasm>`
 //! - `bandi-edge wasm-exec <module.wasm> --func <name> [--args 1,2] [--input-file <path>] [--fuel N]`
+//! - `bandi-edge doctor [--data-dir <path>] [--ports 18086,18087] [--airgap] [--format json|text] [--no-color]`
+//! - `bandi-edge support-bundle --data-dir <path> --out <zip_path> [--ports 18086,18087] [--airgap]`
 
 mod csv_scan;
+mod doctor;
 mod inflate;
 mod json_util;
 mod pii_scan;
 mod sha256;
+mod support_bundle;
 mod wasm_sandbox;
 mod zip_verify;
 
@@ -26,7 +30,7 @@ use std::process;
 
 use json_util::{json_bool, json_str, JsonValue};
 
-const VERSION: &str = "2.0.0";
+const VERSION: &str = "2.1.0";
 
 fn emit_json(val: &JsonValue) {
     println!("{}", val.to_canonical_json());
@@ -65,12 +69,31 @@ fn parse_str_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     None
 }
 
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn parse_ports_flag(args: &[String]) -> Vec<u16> {
+    let mut out = Vec::new();
+    if let Some(raw) = parse_str_flag(args, "--ports") {
+        for tok in raw.split(',') {
+            let t = tok.trim();
+            if let Ok(p) = t.parse::<u16>() {
+                if p > 0 {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         emit_error(
             "usage",
-            "用法：bandi-edge <version|sha256|scan-pii|scan-csv|verify-bundle> [path] [flags]",
+            "用法：bandi-edge <version|sha256|scan-pii|scan-csv|verify-bundle|wasm-inspect|wasm-exec|doctor|support-bundle> [args]",
         );
     }
 
@@ -181,6 +204,38 @@ fn main() {
             ) {
                 Ok(val) => emit_json(&val),
                 Err(trap) => emit_error(trap.code, &trap.message),
+            }
+        }
+        "doctor" => {
+            let flags = &args[1..];
+            let data_dir = parse_str_flag(flags, "--data-dir").map(PathBuf::from);
+            let ports = parse_ports_flag(flags);
+            let airgap = has_flag(flags, "--airgap");
+            let fmt = parse_str_flag(flags, "--format").unwrap_or("json");
+            let no_color = has_flag(flags, "--no-color") || env::var("NO_COLOR").is_ok();
+            let report = doctor::run_doctor(data_dir.as_deref(), &ports, airgap, VERSION);
+            if fmt.eq_ignore_ascii_case("text") {
+                println!("{}", report.format_text(VERSION, !no_color));
+            } else {
+                emit_json(&report.to_json(VERSION));
+            }
+            if !report.ok {
+                process::exit(2);
+            }
+        }
+        "support-bundle" => {
+            let flags = &args[1..];
+            let data_dir = parse_str_flag(flags, "--data-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| emit_error("usage", "缺少 --data-dir 参数"));
+            let out_zip = parse_str_flag(flags, "--out")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| emit_error("usage", "缺少 --out 参数"));
+            let ports = parse_ports_flag(flags);
+            let airgap = has_flag(flags, "--airgap");
+            match support_bundle::run_support_bundle(&data_dir, &out_zip, &ports, airgap, VERSION) {
+                Ok(val) => emit_json(&val),
+                Err(msg) => emit_error("support_bundle_error", &msg),
             }
         }
         other => emit_error("unknown_command", &format!("未知子命令：{}", other)),

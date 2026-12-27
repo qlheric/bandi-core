@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.console import server as console  # noqa: E402
+from v2.fde import http_app as console  # noqa: E402
 from v2.fde import models as fde_models  # noqa: E402
 from v2.fde import store as fde_store  # noqa: E402
 from v2.portal import approvals, auth, http_api, otp, snapshots  # noqa: E402
@@ -158,16 +158,15 @@ def data_dir(tmp_path: Path) -> Path:
     return root
 
 
-def _make_app(tmp_path: Path, data_dir: Path) -> console.ConsoleApp:
-    return console.ConsoleApp(
-        client=object(), chain_log=tmp_path / "no-chain.jsonl", repo_root=tmp_path,
-        data_dir=data_dir, token_path=tmp_path / "console" / "token", job_runner=object(),
+def _make_app(tmp_path: Path, data_dir: Path) -> console.FdeApp:
+    return console.FdeApp(
+        data_dir=data_dir, token_path=tmp_path / "console" / "token",
     )
 
 
 @contextmanager
-def _running(app: console.ConsoleApp, **kwargs: Any):
-    httpd = console.make_server(app, host="127.0.0.1", port=0, **kwargs)
+def _running(app: console.FdeApp, **kwargs: Any):
+    httpd = console.make_fde_server(app, host="127.0.0.1", port=0, **kwargs)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:

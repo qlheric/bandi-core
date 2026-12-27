@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from v2.console import server as console  # noqa: E402
+from v2.fde import http_app as console  # noqa: E402
 from v2.fde import models as fde_models  # noqa: E402
 from v2.fde import store as fde_store  # noqa: E402
 from v2.portal import auth, change_requests, http_api  # noqa: E402
@@ -65,22 +65,19 @@ def data_dir(tmp_path: Path) -> Path:
 
 @pytest.fixture()
 def make_app(tmp_path: Path, data_dir: Path):
-    def _make() -> console.ConsoleApp:
-        return console.ConsoleApp(
-            client=object(),
-            chain_log=tmp_path / "no-chain.jsonl",
+    def _make() -> console.FdeApp:
+        return console.FdeApp(
             repo_root=tmp_path,
             data_dir=data_dir,
             token_path=tmp_path / "console" / "token",   # 在 data_dir 之外
-            job_runner=object(),                        # 不起真派活执行器
         )
     return _make
 
 
 @contextlib.contextmanager
-def _running(app: console.ConsoleApp, **kwargs: Any):
+def _running(app: console.FdeApp, **kwargs: Any):
     """真起服务器（回环 + 随机端口）；yield (host, port, app, httpd)。"""
-    httpd = console.make_server(app, host="127.0.0.1", port=0, **kwargs)
+    httpd = console.make_fde_server(app, host="127.0.0.1", port=0, **kwargs)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
@@ -524,7 +521,7 @@ def _overdue_emergency(data_dir: Path, *, approve_at) -> str:
 
 
 def test_status_mapping_includes_standard_not_preauthorized() -> None:
-    mapping = console.ConsoleHandler._FDE_CR_HTTP_STATUS
+    mapping = console.FdeHandler._FDE_CR_HTTP_STATUS
     assert mapping["standard_not_preauthorized"] == 409
     assert mapping["invalid_state"] == 409 and mapping["invalid"] == 400
     assert mapping["forbidden"] == 403 and mapping["not_found"] == 404

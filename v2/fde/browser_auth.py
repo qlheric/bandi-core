@@ -133,7 +133,18 @@ def _ha_repo(data_dir: Path) -> Any:
 def _put_auth_doc(data_dir: Path, doc_key: str, payload: dict[str, Any]) -> None:
     repo = _ha_repo(data_dir)
     if repo is not None:
-        repo.put_document("browser_auth", doc_key, "__auth__", payload)
+        repo.put_document(
+            "browser_auth",
+            doc_key,
+            "__auth__",
+            payload,
+            lookup_hash=str(payload.get("token_hash") or ""),
+            expires_at=str(payload.get("expires_at") or ""),
+        )
+        try:
+            repo.purge_expired_documents("browser_auth", limit=16)
+        except Exception:  # noqa: BLE001 - 惰性批量清理失败绝不阻断登录
+            pass
         return
     folder = _sessions_dir(data_dir)
     with process_file_lock(_auth_lock_path(data_dir)):
