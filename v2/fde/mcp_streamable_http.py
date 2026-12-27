@@ -503,8 +503,8 @@ def list_mcp_proposals(
 
         repo = fde_repo.active_ha_repository(Path(data_dir))
         if repo is not None:
-            docs = repo.list_documents("mcp_proposal", engagement_id=engagement_id or None)
-            rows = [dict(d) for d in docs if isinstance(d, dict)]
+            docs = repo.list_documents("mcp_proposal", engagement_id=engagement_id or "")
+            rows = [dict(doc) for _dk, doc in docs if isinstance(doc, dict)]
         else:
             eng_root = Path(data_dir) / "fde" / "engagements"
             if eng_root.is_dir():

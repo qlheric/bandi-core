@@ -506,10 +506,13 @@ def _verify_and_drill_ha_logical_backup(zip_path: Path, sandbox: Path) -> dict[s
                     except pg_repo_mod.HaStorageError as exc:
                         corrupt_items.append({"engagement_id": "*", "item": member_rel, "error": str(exc)[:120]})
 
-            # 逐项目验证恢复后的事件哈希链与核心对象可读性
+            # 逐项目验证导出的规范事件链 + 恢复入沙箱库后的事件链双重哈希一致性（verify_events 返回 bool！）
             for eid, records in sorted(chain_by_eid.items()):
                 try:
-                    fde_events.verify_events(records, eid)
+                    if not fde_events.verify_events(records, eid):
+                        corrupt_items.append(
+                            {"engagement_id": eid, "item": "bandi_event_chain", "error": "event_chain_hash_invalid"}
+                        )
                 except Exception as exc:  # noqa: BLE001
                     corrupt_items.append({"engagement_id": eid, "item": "bandi_event_chain", "error": str(exc)[:120]})
 
@@ -519,7 +522,12 @@ def _verify_and_drill_ha_logical_backup(zip_path: Path, sandbox: Path) -> dict[s
                     eng = drill_repo.load_engagement(eid)
                     if eng.engagement_id != eid:
                         raise ValueError("engagement_id_mismatch")
-                    drill_repo.load_event_chain(eid)
+                    restored_chain = drill_repo.load_event_chain(eid)
+                    if restored_chain and not fde_events.verify_events(restored_chain, eid):
+                        corrupt_items.append(
+                            {"engagement_id": eid, "item": "restored_event_chain", "error": "restored_hash_invalid"}
+                        )
+                        continue
                     restored_engagements.append(eid)
                 except Exception as exc:  # noqa: BLE001
                     corrupt_items.append({"engagement_id": eid, "item": "engagement", "error": str(exc)[:120]})
@@ -643,12 +651,15 @@ def verify_and_restore_drill(backup_zip: Path, sandbox_dir: Path) -> dict[str, A
                 corrupt_items.append({"engagement_id": eid, "item": "engagement.json", "error": "corrupt"})
                 continue
 
-            # 验证事件账哈希链
+            # 验证事件账哈希链（verify_events 返回 bool，必须显式判 False）
             ev_path = eng_dir / "events.jsonl"
             if ev_path.is_file():
                 try:
                     records = fde_events.load_events(sandbox, eid)
-                    fde_events.verify_events(records, eid)
+                    if not fde_events.verify_events(records, eid):
+                        corrupt_items.append(
+                            {"engagement_id": eid, "item": "events.jsonl", "error": "event_chain_hash_invalid"}
+                        )
                 except Exception as exc:  # noqa: BLE001
                     corrupt_items.append({"engagement_id": eid, "item": "events.jsonl", "error": str(exc)[:120]})
 

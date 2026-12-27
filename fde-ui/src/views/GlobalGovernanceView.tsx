@@ -1,14 +1,10 @@
-import { lazy, Suspense } from 'react'
+import { OpsObservabilityPanel } from '../components/OpsObservabilityPanel'
 import { TemplateCatalogPanel } from '../components/TemplateCatalogPanel'
 import { TeamGovernancePanel } from '../components/TeamGovernancePanel'
 import type { EngagementSummary } from '../types'
 
-const OpsObservabilityPanel = lazy(() =>
-  import('../components/OpsObservabilityPanel').then((mod) => ({ default: mod.OpsObservabilityPanel })),
-)
-
 /**
- * 全局治理视图（完全解绑对“先选某个项目”的假依赖）：
+ * 全局治理视图（已由 App.tsx 整体 React.lazy() 按需加载，内部面板同帧挂载以保持 CLS ≈ 0）：
  * 汇集复用模板目录（只读）、团队操作员与权限、AI 员工卡与五岗位能力包总览、MCP 2026 审计台、
  * Rust 边缘诊断/离线验包、系统索引维护及 HA 逻辑灾备演练。
  * 严禁隐式绑定上一次查看的项目或提交伪项目编号（模板复用记账须由用户显式选择真实项目）。
@@ -34,9 +30,7 @@ export function GlobalGovernanceView({
         </div>
       </div>
 
-      <Suspense fallback={<div className="view-skeleton">正在加载运维与灾备工作台…</div>}>
-        <OpsObservabilityPanel onOpenProject={onOpenProject} />
-      </Suspense>
+      <OpsObservabilityPanel onOpenProject={onOpenProject} />
 
       <TemplateCatalogPanel />
 
