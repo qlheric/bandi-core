@@ -1863,6 +1863,83 @@ export interface McpProposalRecord {
   role: string
   created_at: string
   review_route: string
+  version?: number
+  decided_by?: string
+  decided_role?: string
+  decided_at?: string
+  decision_note?: string
+  decision_event_id?: string
+}
+
+export interface McpProposalDecideResponse {
+  proposal: McpProposalRecord
+  mutated_delivery_state: boolean
+}
+
+export interface TrailReviewRecord {
+  schema_version: string
+  review_id: string
+  engagement_id: string
+  signature_meaning: 'review' | 'qa_release' | string
+  signature_meaning_label?: string
+  event_seq_from: number
+  event_seq_to: number
+  events_total_at_review: number
+  event_head_hash: string
+  chain_verified: boolean
+  mcp_invocations_count?: number
+  mcp_proposals_decided_count?: number
+  reviewer_actor?: string
+  reviewer_role: string
+  reviewer_display_name: string
+  note: string
+  reviewed_at: string
+  event_id: string
+  regulatory_certification: boolean
+}
+
+export interface TrailReviewsResponse {
+  engagement_id: string
+  reviews: TrailReviewRecord[]
+  count: number
+  regulatory_certification: boolean
+}
+
+export interface TrailReviewCreateResponse {
+  review: TrailReviewRecord
+  regulatory_certification: boolean
+}
+
+export interface A2aAgentCard {
+  schema_version: string
+  protocol: string
+  name: string
+  description: string
+  version: string
+  readonly_only: boolean
+  capabilities: Record<string, boolean>
+  skills: Array<{
+    id: string
+    name: string
+    description: string
+    readonly: boolean
+  }>
+  endpoints: Record<string, string>
+  non_claims?: Record<string, unknown>
+}
+
+export interface A2aTaskProjection {
+  schema_version: string
+  protocol: string
+  task_id: string
+  engagement_id: string
+  run_id: string
+  readonly_projection: boolean
+  state: string
+  raw_status: string
+  role?: string
+  worker_id?: string
+  updated_at?: string
 }
 
 export interface McpProtectedResourceMeta {

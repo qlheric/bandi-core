@@ -134,6 +134,7 @@ export function TemplateCatalogPanel({ refreshKey = '' }: { refreshKey?: string 
         </button>
       </div>
       {templatesErr && <p className="admin-error">读取模板目录失败：{templatesErr}</p>}
+      <div className="tpl-list-slot">
       {templates.length > 0 ? (
         <div className="admin-table">
           {templates.map((row) => {
@@ -185,6 +186,7 @@ export function TemplateCatalogPanel({ refreshKey = '' }: { refreshKey?: string 
       ) : (
         <p className="note">{templatesBusy ? '正在读取模板目录…' : '尚无模板（请通过命令行 scripts/fde_templates.py save 导入）'}</p>
       )}
+      </div>
       {tplDetailErr && <p className="admin-error">读取模板详情失败：{tplDetailErr}</p>}
       {tplDetailBusy && <p className="note">正在读取模板详情…</p>}
       {tplDetail && (

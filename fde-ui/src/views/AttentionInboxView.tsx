@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
-import { getPortfolioSummary } from '../api'
-import { DataBadge, EmptyState, internalLabel, pendingGateLabels } from '../components/shared'
+import { decideMcpProposal, getMcpInvocations, getPortfolioSummary } from '../api'
+import { DataBadge, EmptyState, errorText, internalLabel, pendingGateLabels } from '../components/shared'
 import { WorkspaceModule } from '../components/WorkspaceModule'
 import { NumberTicker } from '../motion/NumberTicker'
-import type { EngagementSummary, PortfolioSummary } from '../types'
+import type { EngagementSummary, McpProposalRecord, PortfolioSummary } from '../types'
 
 export type InboxTargetView = 'overview' | 'ard' | 'evidence' | 'admin'
 
@@ -168,13 +168,30 @@ export function AttentionInboxView({
   authReady,
   onJump,
   onOpenProject,
+  onOpenGovernance,
 }: {
   items: EngagementSummary[]
   authReady: boolean
   onJump: (engagementId: string, view: InboxTargetView, anchorId?: string) => void
   onOpenProject: (engagementId: string) => void
+  onOpenGovernance?: () => void
 }) {
   const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null)
+  const [pendingProposals, setPendingProposals] = useState<McpProposalRecord[]>([])
+  const [mcpBusyId, setMcpBusyId] = useState('')
+  const [mcpFeedback, setMcpFeedback] = useState('')
+  const [mcpErr, setMcpErr] = useState('')
+
+  const refreshPendingProposals = () => {
+    getMcpInvocations({ limit: 20 })
+      .then((res) => {
+        const pending = (res.proposals ?? []).filter((p) => p.status === 'pending_human_approval')
+        setPendingProposals(pending)
+      })
+      .catch(() => {
+        /* 提案队列读取失败不阻塞主收件箱 */
+      })
+  }
 
   useEffect(() => {
     if (!authReady) return
@@ -183,12 +200,35 @@ export function AttentionInboxView({
       .catch(() => {
         /* 组合态势读取失败不阻塞基础项目推导 */
       })
+    refreshPendingProposals()
   }, [items.length, authReady])
+
+  const handleInboxDecideProposal = (
+    prop: McpProposalRecord,
+    decision: 'approve' | 'reject',
+  ) => {
+    if (mcpBusyId) return
+    setMcpBusyId(prop.proposal_id)
+    setMcpErr('')
+    setMcpFeedback('')
+    decideMcpProposal(prop.proposal_id, {
+      decision,
+      note: decision === 'approve' ? '收件箱快速批准留痕' : '收件箱审核驳回',
+      expected_version: prop.version,
+    })
+      .then((res) => {
+        setMcpFeedback(`MCP 提案 ${res.proposal.proposal_id} 已置为 ${res.proposal.status}`)
+        refreshPendingProposals()
+      })
+      .catch((cause: unknown) => setMcpErr(errorText(cause)))
+      .finally(() => setMcpBusyId(''))
+  }
 
   const { needsYou, working, settled } = useMemo(
     () => buildAttentionQueue(items, portfolio),
     [items, portfolio],
   )
+  const totalNeedsYou = needsYou.length + pendingProposals.length
 
   return (
     <div className="inbox-stack" data-testid="view-attention-inbox">
@@ -196,9 +236,9 @@ export function AttentionInboxView({
         <div className="inbox-kpi inbox-kpi--danger">
           <span>需你拍板</span>
           <strong>
-            <NumberTicker value={needsYou.length} />
+            <NumberTicker value={totalNeedsYou} />
           </strong>
-          <small>阻塞放行 / 逾期复盘 / 待准入</small>
+          <small>阻塞放行 / MCP 提案 / 逾期复盘</small>
         </div>
         <div className="inbox-kpi inbox-kpi--warn">
           <span>推进中</span>
@@ -221,12 +261,59 @@ export function AttentionInboxView({
         title="需你拍板（按严重度排序 · 已抑制次生噪声）"
         kicker="待你拍板 · 唯一主动作"
         state="focus"
-        badge={`${needsYou.length} 项`}
-        badgeTone={needsYou.length > 0 ? 'danger' : 'ok'}
-        summary={needsYou.length > 0 ? `${needsYou.length} 个项目存在阻塞或待签决策` : '当前没有需要紧急拍板的事项'}
+        badge={`${totalNeedsYou} 项`}
+        badgeTone={totalNeedsYou > 0 ? 'danger' : 'ok'}
+        summary={
+          totalNeedsYou > 0
+            ? `${needsYou.length} 个项目阻塞 + ${pendingProposals.length} 条 MCP 待审提案`
+            : '当前没有需要紧急拍板的事项'
+        }
       >
-        {needsYou.length > 0 ? (
+        {mcpErr && <p className="inline-err" role="alert">{mcpErr}</p>}
+        {mcpFeedback && <p className="admin-ok">{mcpFeedback}</p>}
+        {totalNeedsYou > 0 ? (
           <div className="admin-table">
+            {pendingProposals.map((prop) => (
+              <div className="admin-row inbox-row" key={prop.proposal_id} data-testid={`inbox-mcp-${prop.proposal_id}`}>
+                <div className="admin-row__main">
+                  <div className="inbox-row__head">
+                    <span className="pill pill--warn">MCP 待审提案</span>
+                    <b>
+                      {prop.engagement_id} · <code>{prop.action_type}</code>
+                    </b>
+                  </div>
+                  <p className="inbox-row__headline">{prop.summary}</p>
+                  <small>
+                    发起人：{prop.requested_by} · 审批仅留痕不直写交付态（四眼禁自批）
+                  </small>
+                </div>
+                <div className="admin-row__actions">
+                  <button
+                    className="admin-btn admin-btn--primary"
+                    type="button"
+                    disabled={Boolean(mcpBusyId)}
+                    onClick={() => handleInboxDecideProposal(prop, 'approve')}
+                    data-testid={`inbox-mcp-approve-${prop.proposal_id}`}
+                  >
+                    批准
+                  </button>
+                  <button
+                    className="admin-btn admin-btn--danger"
+                    type="button"
+                    disabled={Boolean(mcpBusyId)}
+                    onClick={() => handleInboxDecideProposal(prop, 'reject')}
+                    data-testid={`inbox-mcp-reject-${prop.proposal_id}`}
+                  >
+                    驳回
+                  </button>
+                  {onOpenGovernance && (
+                    <button className="ghost-btn" type="button" onClick={onOpenGovernance}>
+                      审计台 →
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
             {needsYou.map((task) => (
               <div className="admin-row inbox-row" key={task.key} data-testid={`inbox-item-${task.engagementId}`}>
                 <div className="admin-row__main">

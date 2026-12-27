@@ -1,20 +1,22 @@
 import { OpsObservabilityPanel } from '../components/OpsObservabilityPanel'
 import { TemplateCatalogPanel } from '../components/TemplateCatalogPanel'
 import { TeamGovernancePanel } from '../components/TeamGovernancePanel'
+import { GUIDED_TOOLTIPS, type UiMode } from '../copy/plainLanguage'
 import type { EngagementSummary } from '../types'
 
 /**
- * 全局治理视图（已由 App.tsx 整体 React.lazy() 按需加载，内部面板同帧挂载以保持 CLS ≈ 0）：
- * 汇集复用模板目录（只读）、团队操作员与权限、AI 员工卡与五岗位能力包总览、MCP 2026 审计台、
- * Rust 边缘诊断/离线验包、系统索引维护及 HA 逻辑灾备演练。
- * 严禁隐式绑定上一次查看的项目或提交伪项目编号（模板复用记账须由用户显式选择真实项目）。
+ * 全局治理视图（已由 App.tsx 整体 React.lazy() 按需加载，内部面板同帧挂载 + 稳定高度槽位以保持 postNavCls < 0.05）：
+ * 汇集生产运维（HA 灾备、MCP 2026 四眼提案审批、Part 11 周期留痕复核 & A2A 只读名片、Rust Edge 诊断与验包、系统索引）、
+ * 复用模板目录（只读）、团队操作员与权限及 AI 员工卡总览。
  */
 export function GlobalGovernanceView({
   engagements,
+  uiMode = 'guided',
   onChanged,
   onOpenProject,
 }: {
   engagements: EngagementSummary[]
+  uiMode?: UiMode
   onChanged?: () => void
   onOpenProject?: (engagementId: string) => void
 }) {
@@ -24,13 +26,18 @@ export function GlobalGovernanceView({
         <div>
           <strong>全局治理中心（独立于单个项目）</strong>
           <p className="note">
-            管理跨项目共享的模板资产库、命名操作员权限、AI 员工卡与五岗位能力包路由、MCP 2026 审计台及 HA 流式灾备演练。
-            若需对模板登记项目级复用记账，请在下方表单显式选择真实交付项目。
+            {uiMode === 'guided'
+              ? `${GUIDED_TOOLTIPS.mcp_approval} ${GUIDED_TOOLTIPS.ha_dr}`
+              : '管理跨项目共享的模板资产库、命名操作员权限、AI 员工卡、MCP 2026 四眼提案审批、Part 11 周期留痕复核、A2A 只读发现及 HA 灾备演练。若需对模板登记项目级复用记账，请在下方表单显式选择真实交付项目。'}
           </p>
         </div>
       </div>
 
-      <OpsObservabilityPanel onOpenProject={onOpenProject} />
+      <OpsObservabilityPanel
+        engagements={engagements}
+        uiMode={uiMode}
+        onOpenProject={onOpenProject}
+      />
 
       <TemplateCatalogPanel />
 

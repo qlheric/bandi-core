@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta name="description" content="班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（v2.1.0）离线零外链交互展示页" />
-<title>班底 Bandi · 专属 FDE 交付 OS 与执行内核（v2.1.0）</title>
+<meta name="description" content="班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（v3.5.0）离线零外链交互展示页" />
+<title>班底 Bandi · 专属 FDE 交付 OS 与执行内核（v3.5.0）</title>
 <style>
 /* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5
  * macrostructure: Asymmetric Technical Editorial + Interactive Blueprint
@@ -970,7 +970,7 @@ tbody tr:last-child td { border-bottom: 0; }
     <a class="brand" href="#top">
       <span class="brand__seal" aria-hidden="true">班</span>
       <span>班底 Bandi · FDE 交付 OS</span>
-      <span class="brand__ver">v2.1.0</span>
+      <span class="brand__ver">v3.5.0</span>
     </a>
     <nav class="nav" aria-label="主导航">
       <a href="#architecture">架构与策略</a>
@@ -994,7 +994,7 @@ tbody tr:last-child td { border-bottom: 0; }
             缺的不是聊天框，而是<span class="accent-underline">未验真绝不假绿</span>的交付 OS
           </h1>
           <p class="hero__lead">
-            <strong>班底（bandi-core）</strong>覆盖企业私有化交付全链路：从 D-003 准入立项、ARD 契约锁版、五岗位隔离派单（L2/L3 锁死本地 OpenAI-compatible 推理）、确定性版本化 EvalRun 与跨家族独立评审，到物理隔离的 Client Portal 双签、K8s Restricted 气隙部署与离线防篡改 HTML 交付报告。
+            <strong>班底（bandi-core v3.5.0）</strong>以 <strong>Active-Active PG16 / File-First 双模无损迁移与三道硬锁真恢复</strong>、<strong>FastAPI 异步并发 + SSE</strong>、<strong>Rust <code>bandi-edge v2.2.1</code> 零依赖边缘安全引擎</strong>（<code>&lt;750 KB</code>）、<strong>MCP 2026 四眼提案审批 + A2A 只读名片</strong>、<strong>21 CFR Part 11 周期留痕复核 &amp; EU AI Act Annex IV 诚实映射</strong>及<strong>物理隔离双前端</strong>贯通企业私有化 FDE 交付全生命周期。
           </p>
           <div class="hero__actions">
             <a class="btn btn--primary" href="#demo">运行 5 分钟零客户数据 Demo</a>
@@ -1027,19 +1027,19 @@ tbody tr:last-child td { border-bottom: 0; }
           </div>
           <div class="metric-list">
             <div class="metric-item">
-              <div class="metric-item__val metric-item__val--ok">3,646</div>
-              <div class="metric-item__label">全仓单元测试 0 失败</div>
-              <div class="metric-item__src">pytest tests/unit/ -q</div>
+              <div class="metric-item__val metric-item__val--ok">3,860+</div>
+              <div class="metric-item__label">全仓单元与集成测试 0 失败</div>
+              <div class="metric-item__src">pytest tests/ -q</div>
             </div>
             <div class="metric-item">
-              <div class="metric-item__val metric-item__val--accent">15 / 15</div>
-              <div class="metric-item__label">零客户数据内部自举</div>
-              <div class="metric-item__src">smoke_v13_internal_dogfood.py</div>
+              <div class="metric-item__val metric-item__val--accent">12 / 12</div>
+              <div class="metric-item__label">真 PG16 多 Pod 迁恢与混沌压测</div>
+              <div class="metric-item__src">stress_v35_migrate_restore_mcp_a2a_chaos.py</div>
             </div>
             <div class="metric-item">
-              <div class="metric-item__val metric-item__val--ok">9 / 9</div>
-              <div class="metric-item__label">真机 Chrome Node CDP E2E</div>
-              <div class="metric-item__src">pytest tests/e2e/ -q</div>
+              <div class="metric-item__val metric-item__val--ok">666 KiB</div>
+              <div class="metric-item__label">Rust bandi-edge 零外部 Crate</div>
+              <div class="metric-item__src">v2.2.1 · #![forbid(unsafe_code)]</div>
             </div>
             <div class="metric-item">
               <div class="metric-item__val metric-item__val--accent">48 / 48</div>
@@ -1054,7 +1054,7 @@ tbody tr:last-child td { border-bottom: 0; }
             <div class="metric-item">
               <div class="metric-item__val metric-item__val--warn">0</div>
               <div class="metric-item__label">外部真实客户试点（诚实）</div>
-              <div class="metric-item__src">l3_real_acceptance_count=0</div>
+              <div class="metric-item__src">l3_acceptance=false · reg_cert=false</div>
             </div>
           </div>
         </aside>
@@ -1420,7 +1420,7 @@ uv run python scripts/check_supply_chain.py</pre>
       <div class="section__head">
         <div>
           <div class="section__num">05 / RELEASE LINEAGE</div>
-          <h2 class="section__title">里程碑演进路线（v0.1.0 → v2.1.0）</h2>
+          <h2 class="section__title">里程碑演进路线（v0.1.0 → v3.5.0）</h2>
           <p class="section__sub">每个版本均经 OpenSpec SDD 活规格校验、红队负例测试与确定性门禁封板。</p>
         </div>
       </div>
@@ -1498,7 +1498,22 @@ uv run python scripts/check_supply_chain.py</pre>
             <tr>
               <td><code>v2.1.0</code></td>
               <td>双前端动态模块指挥舱重塑（全局待办收件箱 + 4 工位 + 右抽屉 + 全中文人话）、双端统一 <code>motion/react</code> <code>LazyMotion</code> 动效与 Node CDP CLS/P95 门禁、有界异步 <code>WorkerRuntime</code> + 可插拔 <code>Worker SPI</code> + 折叠 Transcript + 真跨家族只读 AI 实审 + 离线安全 HTML 原型沙箱试看</td>
-              <td>3,646 单测 · 9/9 Chrome CDP E2E · CLS <code>0.000018</code> / P95 <code>2.8ms</code> · 两轮 Claude 只读终审全清零</td>
+              <td>3,646 单测 · 9/9 Chrome CDP E2E · CLS <code>0.000018</code> / P95 <code>2.8ms</code></td>
+            </tr>
+            <tr>
+              <td><code>v2.2.0 – v3.1.0</code></td>
+              <td>可插拔受控能力包治理、FastAPI + Uvicorn 异步运行时与 SSE 实时推流、PostgreSQL 16 Active-Active HA 多 Pod 乐观锁存储（<code>bandi_kv_documents</code> + <code>bandi_event_chain</code>）、Rust <code>bandi-edge</code> 零依赖单二进制安全引擎（PII 脱敏/ZIP 离线验真/事件哈希链）、21 CFR Part 11 与 FDA CSA 风险控制</td>
+              <td>真 PG16 多 Pod 混沌压测全绿 · Rust <code>#![forbid(unsafe_code)]</code> 0 外部 crate</td>
+            </tr>
+            <tr>
+              <td><code>v3.2.0 – v3.4.1</code></td>
+              <td>大小企业单内核双档治理（<code>guided</code> 白话 / <code>expert</code> 专家）、离线零 LLM FDE 副驾、MCP 2026 无状态流式 HTTP + RFC 9728 OAuth 2.1 + Elicitation 受控提案队列、PG 流式逻辑备份 v2 与跨 Pod 沙箱恢复演练、<code>bandi-edge v2.2.0</code> HMAC 签名诊断包与主机 <code>doctor</code>、异步 SIEM 落盘转发与 GitHub CI 3/3 全绿</td>
+              <td>10/10 真 PG16 混沌压测 · <code>fde-ui</code> / <code>fde-portal</code> 双端 390px 零溢出</td>
+            </tr>
+            <tr>
+              <td><code>v3.5.0</code></td>
+              <td>16 域 <code>File-First → PG16/SQLite-HA</code> 无损升配迁移（<code>bandi migrate</code>）与三道硬锁真恢复（<code>bandi restore</code>：先沙箱验真 + 空库硬锁 + 单事务落盘）、MCP Elicitation 四眼审批闭环（防自批 SoD + CAS 并发防重放）、21 CFR Part 11 周期性留痕复核签认 + EU AI Act Annex IV 诚实映射 + Rust <code>bandi-edge v2.2.1</code> 链锚点验真、极薄只读 A2A 名片（<code>/.well-known/agent-card.json</code>）与任务投影、全局治理零抖动 <code>postNavCls &lt; 0.05</code></td>
+              <td>12/12 真 PG16 迁恢与混沌压测 · Claude + DSH 双跨族红队终审清零 · <code>regulatory_certification=false</code></td>
             </tr>
           </tbody>
         </table>
@@ -1512,7 +1527,7 @@ uv run python scripts/check_supply_chain.py</pre>
     <div>
       <div class="footer__statement">崩了能续，重复不会扣两次钱，未验真绝不假绿。</div>
       <div class="footer__meta">
-        班底 Bandi · <code>qlheric/bandi-core</code>（v2.1.0）· 纯离线单文件展示页（零外部 CDN / 零第三方追踪）· <code>l3_acceptance=false</code> · <code>dba_reviewed=false</code>
+        班底 Bandi · <code>qlheric/bandi-core</code>（v3.5.0）· 纯离线单文件展示页（零外部 CDN / 零第三方追踪）· <code>l3_acceptance=false</code> · <code>dba_reviewed=false</code> · <code>regulatory_certification=false</code>
       </div>
     </div>
     <div class="footer__links">
