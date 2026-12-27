@@ -897,9 +897,9 @@ def _collect_file_first_migration_plan(source_root: Path) -> dict[str, Any]:
                 rel_f = f.relative_to(root).as_posix()
                 cold_files.append(rel_f)
                 upload_blob_files.append(rel_f)
-    portal_audit_log = fde_dir / "portal" / "audit.jsonl"
-    if portal_audit_log.is_file():
-        cold_files.append(portal_audit_log.relative_to(root).as_posix())
+    portal_trail_log = fde_dir / "portal" / "audit.jsonl"
+    if portal_trail_log.is_file():
+        cold_files.append(portal_trail_log.relative_to(root).as_posix())
 
     cold_files = sorted(set(cold_files))
     upload_blob_files = sorted(set(upload_blob_files))
