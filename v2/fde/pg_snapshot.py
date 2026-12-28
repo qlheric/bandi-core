@@ -900,6 +900,12 @@ def _collect_file_first_migration_plan(source_root: Path) -> dict[str, Any]:
                             if spec.domain_id == "discovery_brief":
                                 stem_ver = cf.stem.removeprefix("brief-")
                                 dkey = f"{eid}:v{stem_ver}"
+                            elif spec.domain_id == "capability_matrix":
+                                stem_ver = cf.stem.removeprefix("matrix-")
+                                dkey = f"{eid}:v{stem_ver}"
+                            elif spec.domain_id == "handover_drill":
+                                stem_ver = cf.stem.removeprefix("drill-")
+                                dkey = f"{eid}:v{stem_ver}"
                             else:
                                 dkey = f"{eid}:{cf.stem}"
                             _add_raw_file(spec.namespace, dkey, cf, f"{eid}/{parent_rel}/{cf.name}")

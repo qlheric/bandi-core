@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from datetime import datetime, timezone
@@ -33,9 +34,12 @@ import unicodedata
 from v2.portal import change_requests as portal_cr
 
 from . import events as fde_events
+from . import pg_schema
 from . import state_io
 from . import store
 from .fs_lock import atomic_write_json, process_file_lock
+
+_LOGGER = logging.getLogger(__name__)
 
 DEFAULT_MAX_CHANGE_RATIO = 0.10
 L3_SCHEMA_VERSION = "2.0"
@@ -445,8 +449,6 @@ def record_l3_acceptance(
                 history.append(prev_snap)
 
         dba_reviewed = track == "db_replay"
-        ev_log_path = fde_events.event_log_path(root, eid)
-        prev_ev_bytes = ev_log_path.read_bytes() if (ha_repo is None and ev_log_path.is_file()) else None
         ev_payload: dict[str, Any] = {
             "scope": "deliverable",
             "target": f"l3-acceptance:{eid}",
@@ -458,54 +460,88 @@ def record_l3_acceptance(
                 f"dba_reviewed={str(dba_reviewed).lower()}; dataset={ds_sha[:16]}; note={clean_note[:100]}"
             ),
         }
-        try:
-            ev_rec = fde_events.append_event(
-                root,
-                eid,
-                "signoff.recorded",
-                actor=clean_app,
-                payload=ev_payload,
-            )
-        except fde_events.EventError as exc:
-            raise QuotaRealismError(exc.code, f"写入 L3 主事件哈希链失败：{exc}") from exc
 
-        now = _now_iso()
-        record: dict[str, Any] = {
-            "schema_version": L3_SCHEMA_VERSION,
-            "engagement_id": eid,
-            "review_track": track,
-            "l3_acceptance": True,
-            "dba_reviewed": dba_reviewed,
-            "dba_reviewer": clean_rev if dba_reviewed else "",
-            "reviewer": clean_rev,
-            "reviewer_role": clean_rev_role,
-            "submitted_by": clean_sub,
-            "approved_by": clean_app,
-            "approved_by_role": clean_app_role,
-            "replay_evidence_id": ev_id,
-            "replay_evidence_sha256": ev_sha,
-            "replay_dataset_sha256": ds_sha,
-            "sanitization_verified": True,
-            "note": clean_note,
-            "event_id": ev_rec["event_id"],
-            "signed_at": now,
-            "history": history,
-        }
-        try:
-            state_io.write_json_doc(
-                root,
-                namespace="l3_acceptance",
-                doc_key=eid,
-                engagement_id=eid,
-                file_path=path,
-                payload=record,
-                expected_version=prev_ver if ha_repo is not None else None,
-                ensure_ascii=False,
-                indent=2,
-                file_writer=atomic_write_json,
-            )
-        except Exception as exc:
-            if ha_repo is None:
+        def _make_l3_record(event_id: str) -> dict[str, Any]:
+            return {
+                "schema_version": L3_SCHEMA_VERSION,
+                "engagement_id": eid,
+                "review_track": track,
+                "l3_acceptance": True,
+                "dba_reviewed": dba_reviewed,
+                "dba_reviewer": clean_rev if dba_reviewed else "",
+                "reviewer": clean_rev,
+                "reviewer_role": clean_rev_role,
+                "submitted_by": clean_sub,
+                "approved_by": clean_app,
+                "approved_by_role": clean_app_role,
+                "replay_evidence_id": ev_id,
+                "replay_evidence_sha256": ev_sha,
+                "replay_dataset_sha256": ds_sha,
+                "sanitization_verified": True,
+                "note": clean_note,
+                "event_id": event_id,
+                "signed_at": _now_iso(),
+                "history": history,
+            }
+
+        if ha_repo is not None:
+            try:
+                def _ha_l3_builder(
+                    existing_events: list[dict[str, Any]],
+                    _existing_doc: dict[str, Any] | None,
+                    _existing_ver: int,
+                    _ns_docs: list[dict[str, Any]],
+                ) -> tuple[dict[str, Any], dict[str, Any]]:
+                    ev_built = fde_events.build_validated_event_record(
+                        existing_events,
+                        eid,
+                        "signoff.recorded",
+                        ev_payload,
+                        actor=clean_app,
+                    )
+                    return ev_built, _make_l3_record(str(ev_built["event_id"]))
+
+                _ev_rec, record = ha_repo.append_validated_event_with_document(
+                    eid,
+                    "l3_acceptance",
+                    eid,
+                    _ha_l3_builder,
+                    expected_version=prev_ver,
+                )
+            except fde_events.EventLogError as exc:
+                raise QuotaRealismError(exc.code, f"写入 L3 主事件哈希链失败：{exc}") from exc
+            except pg_schema.HaStorageError as exc:
+                code = "version_conflict" if exc.code == "version_conflict" else "io_error"
+                raise QuotaRealismError(code, f"L3 验收签认单事务落库失败并已原子回滚：{exc}") from exc
+        else:
+            ev_log_path = fde_events.event_log_path(root, eid)
+            prev_ev_bytes = ev_log_path.read_bytes() if ev_log_path.is_file() else None
+            try:
+                ev_rec = fde_events.append_event(
+                    root,
+                    eid,
+                    "signoff.recorded",
+                    actor=clean_app,
+                    payload=ev_payload,
+                )
+            except fde_events.EventError as exc:
+                raise QuotaRealismError(exc.code, f"写入 L3 主事件哈希链失败：{exc}") from exc
+
+            record = _make_l3_record(str(ev_rec["event_id"]))
+            try:
+                state_io.write_json_doc(
+                    root,
+                    namespace="l3_acceptance",
+                    doc_key=eid,
+                    engagement_id=eid,
+                    file_path=path,
+                    payload=record,
+                    expected_version=None,
+                    ensure_ascii=False,
+                    indent=2,
+                    file_writer=atomic_write_json,
+                )
+            except Exception:
                 try:
                     if prev_ev_bytes is None:
                         ev_log_path.unlink(missing_ok=True)
@@ -513,26 +549,9 @@ def record_l3_acceptance(
                         tmp_restore = ev_log_path.parent / f".restore-{ev_log_path.name}.tmp"
                         tmp_restore.write_bytes(prev_ev_bytes)
                         tmp_restore.replace(ev_log_path)
-                except OSError:
-                    pass
-            else:
-                try:
-                    fde_events.append_event(
-                        root,
-                        eid,
-                        "decision.recorded",
-                        actor=clean_app,
-                        payload={
-                            "decision": "rollback",
-                            "reason": f"l3_acceptance_kv_write_failed:{ev_rec.get('event_id', '')}:{getattr(exc, 'code', 'io_error')}",
-                            "owner": clean_app,
-                        },
-                    )
-                except fde_events.EventError:
-                    pass
-                if isinstance(exc, state_io.StateIoError) and exc.code == "version_conflict":
-                    raise QuotaRealismError("version_conflict", f"L3 验收签认并发冲突，已记补偿事件：{exc}") from exc
-            raise
+                except OSError as restore_exc:
+                    _LOGGER.warning("回滚 File-First L3 验收事件账失败 eid=%s err=%s", eid, type(restore_exc).__name__)
+                raise
     return record
 
 

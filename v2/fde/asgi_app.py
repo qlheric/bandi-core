@@ -465,9 +465,7 @@ def create_asgi_app(
             sha256_hex = hasher.hexdigest()
 
             def _finalize_upload() -> dict[str, Any]:
-                scanner = getattr(app, "portal_upload_scanner", None)
-                if scanner is None:
-                    scanner = portal_http_api.PORTAL_UPLOAD_SCANNER
+                scanner = portal_http_api.resolve_upload_scanner_for_app(app)
                 with portal_http_api._REQUEST_SCOPE(client_host, user_agent):
                     up = portal_uploads_mod.receive_upload_from_path(
                         data_dir,

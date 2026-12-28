@@ -1397,6 +1397,7 @@ dialog.auth-dialog[open]::backdrop {
 .ops-pane-shell {
   height: 460px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   contain: layout;
   padding-right: 4px;
 }
@@ -1441,6 +1442,12 @@ dialog.auth-dialog[open]::backdrop {
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
+}
+.ops-btn-stable {
+  width: 176px;
+  flex-shrink: 0;
+  text-align: center;
+  white-space: nowrap;
 }
 .ops-grid {
   display: grid;

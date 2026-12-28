@@ -163,6 +163,17 @@ def _scanner(handler: Any) -> Callable[[Path], Any] | None:
     return portal_scanner.clamav_scanner(config)
 
 
+def resolve_upload_scanner_for_app(app: Any) -> Callable[[Path], Any] | None:
+    """供 ASGI 流式上传复用 _scanner 解析链（不重复实现配置读取）。"""
+    class _AppCarrier:
+        __slots__ = ("app",)
+
+        def __init__(self, target_app: Any) -> None:
+            self.app = target_app
+
+    return _scanner(_AppCarrier(app))
+
+
 def _record(handler: Any, action: str, *, session: Session | None = None, engagement_id: str = "",
             actor_email: str = "", actor_role: str = "", object_type: str = "", object_id: str = "",
             result: str = "ok", detail: Mapping[str, Any] | None = None, strict: bool = False) -> None:

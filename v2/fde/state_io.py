@@ -72,7 +72,7 @@ PERSISTENT_STATE_REGISTRY: tuple[StateDomainSpec, ...] = (
     StateDomainSpec("mcp_proposal", "v2.fde.mcp_streamable_http", "mcp_proposal", "keyed_json", "engagement", "mcp-proposals/prop_*.json", migrated_by_registry=False),
     StateDomainSpec("trail_review", "v2.fde.ledger_review", "trail_review", "keyed_json", "engagement", "trail-reviews/rev_*.json", migrated_by_registry=False),
     StateDomainSpec("portal_snapshot", "v2.portal.snapshots", "portal_snapshot", "keyed_json", "engagement", "portal/snapshots/*.json", migrated_by_registry=False),
-    StateDomainSpec("portal_release_pointer", "v2.portal.snapshots", "portal_release_pointer", "json_doc", "engagement", "portal/release.json", migrated_by_registry=False),
+    StateDomainSpec("portal_release_pointer", "v2.portal.snapshots", "portal_release_pointer", "json_doc", "engagement", "portal/current-release.json", migrated_by_registry=False),
     StateDomainSpec("portal_approval", "v2.portal.approvals", "portal_approval", "keyed_json", "engagement", "portal/approvals/*.json", migrated_by_registry=False),
     StateDomainSpec("portal_cr", "v2.portal.change_requests", "portal_cr", "keyed_json", "engagement", "portal/change-requests/*.json", migrated_by_registry=False),
     StateDomainSpec("portal_upload", "v2.portal.uploads", "portal_upload", "blob_backed", "engagement", "portal/uploads/*.json", blob_namespace="portal_uploads", migrated_by_registry=False),
@@ -111,6 +111,8 @@ PERSISTENT_STATE_REGISTRY: tuple[StateDomainSpec, ...] = (
     StateDomainSpec("ac_runs_index", "v2.fde.ac_worker", "ac_runs_index", "jsonl_stream", "engagement", "ac-runs/index.jsonl"),
     StateDomainSpec("ac_run_artifacts", "v2.fde.ac_worker", "ac_run_artifacts", "blob_backed", "engagement", "ac-runs/artifacts/*", blob_namespace="ac_run_artifacts"),
     StateDomainSpec("discovery_brief", "v2.fde.discovery", "discovery_brief", "raw_json_collection", "engagement", "discovery/brief-*.json"),
+    StateDomainSpec("capability_matrix", "v2.fde.capability_matrix", "capability_matrix", "raw_json_collection", "engagement", "capability/matrix-*.json"),
+    StateDomainSpec("handover_drill", "v2.fde.handover_drill", "handover_drill", "raw_json_collection", "engagement", "handover/drill-*.json"),
     StateDomainSpec("index_review_report", "v2.fde.index_review", "index_review_report", "raw_json_collection", "engagement", "index-reviews/*.json"),
 )
 
@@ -630,8 +632,8 @@ def blob_exists(
         store_obj = fde_blob_store.resolve_blob_store(Path(data_dir), env=env)
         try:
             return bool(store_obj.exists(blob_namespace, blob_key))
-        except fde_blob_store.BlobStoreError:
-            return False
+        except fde_blob_store.BlobStoreError as exc:
+            raise StateIoError(exc.code, f"检查 Blob 存在性失败（{blob_namespace}/{blob_key}）：{exc}") from exc
     return file_path is not None and Path(file_path).is_file()
 
 
@@ -647,8 +649,8 @@ def delete_verified_blob(
         store_obj = fde_blob_store.resolve_blob_store(Path(data_dir), env=env)
         try:
             return bool(store_obj.delete(blob_namespace, blob_key))
-        except fde_blob_store.BlobStoreError:
-            return False
+        except fde_blob_store.BlobStoreError as exc:
+            raise StateIoError(exc.code, f"删除 Blob 失败（{blob_namespace}/{blob_key}）：{exc}") from exc
     if file_path is not None and Path(file_path).is_file():
         Path(file_path).unlink(missing_ok=True)
         return True
@@ -694,7 +696,7 @@ def ha_domain_coverage_report(
             )
         ),
         "local_workspace_execution_note": (
-            "说明：49/49 覆盖指 Bandi OS 自身持久化状态域零共享盘；针对目标只读代码仓库/本地沙箱的巡检、评测或外部 HTML 原型预览，执行节点仍需可访问对应只读工作区目录。"
+            f"说明：{total}/{total} 覆盖指 Bandi OS 自身持久化状态域零共享盘；针对目标只读代码仓库/本地沙箱的巡检、评测或外部 HTML 原型预览，执行节点仍需可访问对应只读工作区目录。"
         ),
         "domains": [
             {

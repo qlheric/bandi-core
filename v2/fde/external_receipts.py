@@ -432,7 +432,7 @@ def _persist_immutable_receipt(
             "imported_by": summary["imported_by"],
         }
         if state_io.is_ha_mode(Path(data_dir)):
-            existing_rows = state_io.read_jsonl_records(
+            _existed, existing_rows = state_io.read_jsonl_records(
                 Path(data_dir),
                 namespace="external_receipts_index",
                 file_path=idx_path,

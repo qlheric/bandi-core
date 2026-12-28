@@ -63,8 +63,8 @@ _MAX_PACK_FILES = 512
 _MAX_PACK_BYTES = 20 * 1024 * 1024
 _SAFE_PACK_MEMBER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@-]{0,160}$")
 _SHA256_PACK_RE = re.compile(r"^[0-9a-f]{64}$")
-# 与 template_lifecycle 保持一致的 NFKC 强 PII 与宿主机绝对路径拦截规则
-_PII_EMAIL_RE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+# 与 security_primitives 保持一致的 NFKC 强 PII 与宿主机绝对路径拦截规则（有界量词防 ReDoS）
+_PII_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}")
 _PII_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?!\d)")
 _PII_IDCARD_RE = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
 _PII_HOST_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/(?:Users|home|etc|var|opt|root)/)", re.IGNORECASE)

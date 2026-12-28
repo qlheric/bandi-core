@@ -693,7 +693,7 @@ def test_real_loopback_plain_send_with_auth_and_reply_to() -> None:
 # ================================================================ D. 错误路径
 
 def test_connect_failed_on_unused_loopback_port() -> None:
-    cfg = SmtpConfig.from_env(_plain_env(_unused_port(), **{"PORTAL_SMTP_TIMEOUT_SECONDS": "1"}))
+    cfg = SmtpConfig.from_env(_plain_env(_unused_port(), **{"PORTAL_SMTP_TIMEOUT_SECONDS": "0.08"}))
     with pytest.raises(MailerError) as ei:
         send_go_live_otp(cfg, to_email=RECIPIENT, code=OTP_CODE)
     exc = ei.value

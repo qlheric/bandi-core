@@ -774,6 +774,7 @@ def build_validated_event_record(
     *,
     actor: str = "fde@local",
     occurred_at: str | None = None,
+    prevalidated_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """在内存已加载的完整事件链基础上做语义校验并构造下一条哈希链记录（供单事务原子写入复用）。"""
     clean = fde_store.validate_safe_id(engagement_id, "engagement_id")
@@ -790,7 +791,7 @@ def build_validated_event_record(
     if not isinstance(payload, dict):
         raise EventError("invalid_payload", "payload 必须是 JSON 对象")
 
-    state = _validate_events(clean, existing)
+    state = prevalidated_state if prevalidated_state is not None else _validate_events(clean, existing)
     sequence = len(existing) + 1
     prev_hash = existing[-1]["hash"] if existing else ZERO_HASH
     normalized = _apply_event(state, event_type, payload, sequence=sequence, occurred_at=occurred_value)
@@ -848,8 +849,16 @@ def append_event(
 
     path = directory / "events.jsonl"
     with _ledger_lock(directory / "events.lock"):
-        existing, _state = _read_log_unlocked(directory, clean)  # 损坏 → EventLogError，拒绝写入
-        record = _build_next(existing)
+        existing, pre_state = _read_log_unlocked(directory, clean)  # 损坏 → EventLogError，拒绝写入
+        record = build_validated_event_record(
+            existing,
+            clean,
+            event_type,
+            payload,
+            actor=actor,
+            occurred_at=occurred_at,
+            prevalidated_state=pre_state,
+        )
         out_line = _canonical_json(record) + "\n"
         try:
             with open(path, "a", encoding="utf-8", newline="\n") as handle:
@@ -912,5 +921,5 @@ def project_engagement(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         records = repo.load_event_chain(clean)
         return project_events(clean, records)
     with _ledger_lock(directory / "events.lock"):
-        records, _state = _read_log_unlocked(directory, clean)
-    return project_events(clean, records)
+        _records, state = _read_log_unlocked(directory, clean)
+    return _projection_from_state(state)

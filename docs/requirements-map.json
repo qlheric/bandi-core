@@ -2268,6 +2268,49 @@
         "test_execution_layer_wiring_docling_repo_intake_ac_worker_and_metrics",
         "test_ha_status_http_exposes_full_domain_coverage_and_injection_guard"
       ]
+    },
+    {
+      "id": "R-FDE-V361-WAVE0-HOTFIX-51HA-FAST-TESTS-ZERO-CLS",
+      "text": "v3.6.1 Wave 0 现网正确性止血（ASGI 流式上传扫描器符号修复、EMAIL_RE 零 ReDoS、外部回执 HA 幂等解包、AC/供应商/L3 签认 HA 单事务原子化与 6 处 AT-04 吞错清理）、File-First 事件链单遍校验与 WorkerRuntime O(1) 尾指针、capability_matrix 与 handover_drill 补全真实 51/51 零共享盘 HA、touchstone 构建目录剪枝（严守 .agents 纳管全扫）与 pytest-xdist 测试加速，以及 ListView/OpsObservabilityPanel 零抖动（postNavCls <= 0.005）",
+      "refs": [
+        {
+          "file": "v2/fde/asgi_app.py",
+          "line": 467
+        },
+        {
+          "file": "v2/fde/security_primitives.py",
+          "line": 39
+        },
+        {
+          "file": "v2/fde/capability_matrix.py",
+          "line": 388
+        },
+        {
+          "file": "v2/fde/handover_drill.py",
+          "line": 348
+        },
+        {
+          "file": "scripts/touchstone.py",
+          "line": 103
+        },
+        {
+          "file": "tests/conftest.py",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/OpsObservabilityPanel.tsx",
+          "line": 480
+        }
+      ],
+      "testIds": [
+        "test_asgi_portal_stream_upload_default_scanner_no_attribute_error_and_fail_closed",
+        "test_email_re_no_redos_on_100kb_line_and_still_detects_real_emails",
+        "test_external_receipts_ha_duplicate_import_is_idempotent",
+        "test_ha_single_tx_signoffs_atomic_and_zero_orphan_events_on_version_conflict",
+        "test_events_single_validation_row0_tamper_red_and_worker_runtime_o1_tail_seq",
+        "test_51_persistent_domains_capability_handover_cross_pod_ha_and_blob_exists_fail_closed",
+        "test_touchstone_skips_build_dirs_but_catches_secret_in_tracked_agents_dir"
+      ]
     }
   ]
 }

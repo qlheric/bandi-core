@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import uuid
@@ -40,6 +41,7 @@ from . import (
     events as fde_events,
     local_executor,
     local_readonly_tools,
+    pg_schema,
     plugin_mount,
     security_primitives,
     state_io,
@@ -59,6 +61,7 @@ EXECUTION_MODES: tuple[str, ...] = (
 )
 REVIEW_DECISIONS: tuple[str, ...] = ("approved", "rejected")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_LOGGER = logging.getLogger(__name__)
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SAFE_REL_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,239}$")
 _ABS_PATH_OR_PII_RE = security_primitives.ABS_PATH_ANYWHERE_RE
@@ -892,88 +895,121 @@ def review_ac_run(
                         effective_review_mode = "cross_family_ai_and_human"
                         review_artifact_ref = art_rel
                         review_artifact_sha256 = art_sha
-                    except state_io.StateIoError:
-                        pass
+                    except state_io.StateIoError as exc:
+                        _LOGGER.warning(
+                            "核验跨家族 AI 复核产物失败，降级为纯人工独立签认 eid=%s run_id=%s err=%s",
+                            eid,
+                            record.get("run_id"),
+                            exc.code,
+                        )
 
-        # 写前快照 events.jsonl，若后续写 run 文件失败则原子回滚，防状态分裂（DSH P1-6）
-        ev_log_path = fde_events.event_log_path(Path(data_dir), eid)
-        existed_before = (not ha_active) and ev_log_path.is_file()
-        snapshot_before = ev_log_path.read_text(encoding="utf-8") if existed_before else ""
-
-        try:
-            ev_rec = fde_events.append_event(
-                Path(data_dir),
-                eid,
-                "signoff.recorded",
-                {
-                    "scope": "deliverable",
-                    "target": f"ac_run:{record['run_id']}",
-                    "decision": clean_dec,
-                    "actor_email": clean_actor,
-                    "comment": f"[{rev_selected.get('agent_id')}/{reviewer_family}/{effective_review_mode}] {clean_note}"[:500],
-                    "evidence_ref": (
-                        f"{record['artifact_ref']}#sha256:{record['artifact_sha256']}"
-                        + (f";ai_review:{review_artifact_sha256[:12]}" if review_artifact_sha256 else "")
-                    ),
-                },
-                actor=clean_actor,
-            )
-        except fde_events.EventLogError as exc:
-            raise AcWorkerError("event_log_corrupt", f"事件账写入失败：{exc.code}") from exc
-
-        review_obj: dict[str, Any] = {
+        ev_payload = {
+            "scope": "deliverable",
+            "target": f"ac_run:{record['run_id']}",
             "decision": clean_dec,
-            "review_note": clean_note,
-            "reviewer_actor": clean_actor,
-            "reviewer_agent_id": str(rev_selected.get("agent_id") or ""),
-            "reviewer_model_family": reviewer_family,
-            "review_mode": effective_review_mode,
-            "cross_family_verified": True,
-            "event_id": str(ev_rec.get("event_id") or ""),
-            "reviewed_at": _now_iso(),
-            "new_open_questions": extra_qs,
+            "actor_email": clean_actor,
+            "comment": f"[{rev_selected.get('agent_id')}/{reviewer_family}/{effective_review_mode}] {clean_note}"[:500],
+            "evidence_ref": (
+                f"{record['artifact_ref']}#sha256:{record['artifact_sha256']}"
+                + (f";ai_review:{review_artifact_sha256[:12]}" if review_artifact_sha256 else "")
+            ),
         }
-        if review_artifact_ref and review_artifact_sha256:
-            review_obj["review_artifact_ref"] = review_artifact_ref
-            review_obj["review_artifact_sha256"] = review_artifact_sha256
-        review_obj["review_sha256"] = _canonical_sha256(_review_core(review_obj))
-        record["review"] = review_obj
-        try:
-            state_io.write_json_doc(
-                Path(data_dir),
-                namespace="ac_run_doc",
-                doc_key=f"{eid}:{record['run_id']}",
-                engagement_id=eid,
-                file_path=run_file,
-                payload=record,
-                expected_version=record_ver if ha_active else None,
-                ensure_ascii=False,
-                indent=2,
-                file_writer=atomic_write_json,
-            )
-        except (OSError, state_io.StateIoError) as exc:
-            if not ha_active:
-                if existed_before:
-                    atomic_write_text(ev_log_path, snapshot_before)
-                else:
-                    ev_log_path.unlink(missing_ok=True)
-            else:
-                try:
-                    fde_events.append_event(
-                        Path(data_dir),
+
+        def _make_review_obj(event_id: str) -> dict[str, Any]:
+            robj: dict[str, Any] = {
+                "decision": clean_dec,
+                "review_note": clean_note,
+                "reviewer_actor": clean_actor,
+                "reviewer_agent_id": str(rev_selected.get("agent_id") or ""),
+                "reviewer_model_family": reviewer_family,
+                "review_mode": effective_review_mode,
+                "cross_family_verified": True,
+                "event_id": event_id,
+                "reviewed_at": _now_iso(),
+                "new_open_questions": extra_qs,
+            }
+            if review_artifact_ref and review_artifact_sha256:
+                robj["review_artifact_ref"] = review_artifact_ref
+                robj["review_artifact_sha256"] = review_artifact_sha256
+            robj["review_sha256"] = _canonical_sha256(_review_core(robj))
+            return robj
+
+        ha_repo = state_io.active_repo(Path(data_dir))
+        if ha_repo is not None:
+            try:
+                def _ha_review_builder(
+                    existing_events: list[dict[str, Any]],
+                    _existing_doc: dict[str, Any] | None,
+                    _existing_ver: int,
+                    _ns_docs: list[dict[str, Any]],
+                ) -> tuple[dict[str, Any], dict[str, Any]]:
+                    ev_built = fde_events.build_validated_event_record(
+                        existing_events,
                         eid,
-                        "decision.recorded",
-                        {
-                            "decision": "rollback",
-                            "reason": f"ac_review_kv_write_failed:{ev_rec.get('event_id', '')}:{getattr(exc, 'code', 'io_error')}",
-                            "owner": clean_actor,
-                        },
+                        "signoff.recorded",
+                        ev_payload,
                         actor=clean_actor,
                     )
-                except fde_events.EventLogError:
-                    pass
-            code = "version_conflict" if isinstance(exc, state_io.StateIoError) and exc.code == "version_conflict" else "io_error"
-            raise AcWorkerError(code, f"写入复核记录失败并已记录回滚/补偿：{exc}") from exc
+                    robj = _make_review_obj(str(ev_built.get("event_id") or ""))
+                    updated = dict(record)
+                    updated["review"] = robj
+                    return ev_built, updated
+
+                _ev_rec, updated_record = ha_repo.append_validated_event_with_document(
+                    eid,
+                    "ac_run_doc",
+                    f"{eid}:{record['run_id']}",
+                    _ha_review_builder,
+                    expected_version=record_ver,
+                )
+                record = updated_record
+                review_obj = dict(record["review"])
+            except fde_events.EventLogError as exc:
+                raise AcWorkerError("event_log_corrupt", f"事件账写入失败：{exc.code}") from exc
+            except pg_schema.HaStorageError as exc:
+                code = "version_conflict" if exc.code == "version_conflict" else "io_error"
+                raise AcWorkerError(code, f"单事务写入复核记录失败并已原子回滚：{exc}") from exc
+        else:
+            # File-First：写前快照 events.jsonl，若后续写 run 文件失败则原子回滚，防状态分裂（DSH P1-6）
+            ev_log_path = fde_events.event_log_path(Path(data_dir), eid)
+            existed_before = ev_log_path.is_file()
+            snapshot_before = ev_log_path.read_text(encoding="utf-8") if existed_before else ""
+
+            try:
+                ev_rec = fde_events.append_event(
+                    Path(data_dir),
+                    eid,
+                    "signoff.recorded",
+                    ev_payload,
+                    actor=clean_actor,
+                )
+            except fde_events.EventLogError as exc:
+                raise AcWorkerError("event_log_corrupt", f"事件账写入失败：{exc.code}") from exc
+
+            review_obj = _make_review_obj(str(ev_rec.get("event_id") or ""))
+            record["review"] = review_obj
+            try:
+                state_io.write_json_doc(
+                    Path(data_dir),
+                    namespace="ac_run_doc",
+                    doc_key=f"{eid}:{record['run_id']}",
+                    engagement_id=eid,
+                    file_path=run_file,
+                    payload=record,
+                    expected_version=None,
+                    ensure_ascii=False,
+                    indent=2,
+                    file_writer=atomic_write_json,
+                )
+            except (OSError, state_io.StateIoError) as exc:
+                try:
+                    if existed_before:
+                        atomic_write_text(ev_log_path, snapshot_before)
+                    else:
+                        ev_log_path.unlink(missing_ok=True)
+                except OSError as restore_exc:
+                    _LOGGER.warning("回滚 File-First 事件账快照失败 eid=%s err=%s", eid, type(restore_exc).__name__)
+                raise AcWorkerError("io_error", f"写入复核记录失败并已回滚事件账：{exc}") from exc
 
     # 若对应异步作业处于 awaiting_review，持同一作业锁安全推进至 completed（支持 File-First 与 HA 双模）
     job_file = _ac_runs_dir(Path(data_dir), eid) / f"{record['run_id']}.job.json"
@@ -1004,9 +1040,14 @@ def review_ac_run(
                         ensure_ascii=False,
                         indent=2,
                     )
-        except (OSError, ValueError, state_io.StateIoError):
-            # 作业元数据同步非主账本，失败不影响复核落盘
-            pass
+        except (OSError, ValueError, state_io.StateIoError) as exc:
+            # 作业元数据同步非主账本，失败不影响复核落盘，但必须记录告警
+            _LOGGER.warning(
+                "复核后同步推进 worker_job 失败 eid=%s run_id=%s err=%s",
+                eid,
+                record.get("run_id"),
+                type(exc).__name__,
+            )
 
     synced_questions = 0
     sync_warning = ""
@@ -1504,93 +1545,121 @@ def run_cross_family_ai_review(
         )
         review_art_sha = str(rev_blob_meta["sha256"])
 
-        ev_log_path = fde_events.event_log_path(Path(data_dir), eid)
-        existed_before = (not ha_active) and ev_log_path.is_file()
-        snapshot_before = ev_log_path.read_text(encoding="utf-8") if existed_before else ""
-        try:
-            ev_rec = fde_events.append_event(
-                Path(data_dir),
-                eid,
-                "signoff.recorded",
-                {
-                    "scope": "deliverable",
-                    "target": f"ac_run_ai_review:{record['run_id']}",
-                    "decision": "approved" if verdict != "fail" else "rejected",
-                    "actor_email": clean_actor,
-                    "comment": f"[AI-CROSS-FAMILY:{verifier_agent_id}/{verifier_family}/{verifier_mode}] verdict={verdict} risks={len(risks)}"[:500],
-                    "evidence_ref": f"{review_art_rel}#sha256:{review_art_sha}",
-                },
-                actor=clean_actor,
-            )
-        except fde_events.EventLogError as exc:
-            raise AcWorkerError("event_log_corrupt", f"AI 复核事件账写入失败：{exc.code}") from exc
-
-        ai_review_obj: dict[str, Any] = {
-            "verdict": verdict,
-            "summary": (
-                f"跨家族只读实审完成（{builder_family} ≠ {verifier_family} · {verifier_mode}）："
-                f"结论 {verdict}，核查 {len(findings)} 项，风险提示 {len(risks)} 项"
-            ),
-            "verifier_agent_id": verifier_agent_id,
-            "verifier_model_family": verifier_family,
-            "verifier_mode": verifier_mode,
-            "builder_model_family": builder_family,
-            "cross_family_verified": True,
-            "review_artifact_ref": review_art_rel,
-            "review_artifact_sha256": review_art_sha,
-            "event_id": str(ev_rec.get("event_id") or ""),
-            "reviewed_at": _now_iso(),
-            "findings": findings[:12],
-            "risks": risks[:12],
+        ai_ev_payload = {
+            "scope": "deliverable",
+            "target": f"ac_run_ai_review:{record['run_id']}",
+            "decision": "approved" if verdict != "fail" else "rejected",
+            "actor_email": clean_actor,
+            "comment": f"[AI-CROSS-FAMILY:{verifier_agent_id}/{verifier_family}/{verifier_mode}] verdict={verdict} risks={len(risks)}"[:500],
+            "evidence_ref": f"{review_art_rel}#sha256:{review_art_sha}",
         }
-        if rev_bundle_sha or exec_bundle_sha:
-            ai_review_obj["binding_schema_version"] = "2.2"
-            ai_review_obj["rubric_binding"] = {
-                "schema_version": "1.0",
-                "execution_bundle_sha256": exec_bundle_sha,
-                "review_bundle_sha256": rev_bundle_sha,
-                "plugin_drift_between_exec_and_review": plugin_drift,
-                "applied_rubric_ids": list(rubric_pack["applied_rubric_ids"]),
-                "applied_redline_codes": list(rubric_pack["applied_redline_codes"]),
+
+        def _make_ai_review_obj(event_id: str) -> dict[str, Any]:
+            aobj: dict[str, Any] = {
+                "verdict": verdict,
+                "summary": (
+                    f"跨家族只读实审完成（{builder_family} ≠ {verifier_family} · {verifier_mode}）："
+                    f"结论 {verdict}，核查 {len(findings)} 项，风险提示 {len(risks)} 项"
+                ),
+                "verifier_agent_id": verifier_agent_id,
+                "verifier_model_family": verifier_family,
+                "verifier_mode": verifier_mode,
+                "builder_model_family": builder_family,
+                "cross_family_verified": True,
+                "review_artifact_ref": review_art_rel,
+                "review_artifact_sha256": review_art_sha,
+                "event_id": event_id,
+                "reviewed_at": _now_iso(),
+                "findings": findings[:12],
+                "risks": risks[:12],
             }
-        ai_review_obj["ai_review_sha256"] = _canonical_sha256(_ai_review_core(ai_review_obj))
-        record["ai_review"] = ai_review_obj
-        try:
-            state_io.write_json_doc(
-                Path(data_dir),
-                namespace="ac_run_doc",
-                doc_key=f"{eid}:{record['run_id']}",
-                engagement_id=eid,
-                file_path=run_file,
-                payload=record,
-                expected_version=record_ver if ha_active else None,
-                ensure_ascii=False,
-                indent=2,
-                file_writer=atomic_write_json,
-            )
-        except (OSError, state_io.StateIoError) as exc:
-            if not ha_active:
-                if existed_before:
-                    atomic_write_text(ev_log_path, snapshot_before)
-                else:
-                    ev_log_path.unlink(missing_ok=True)
-            else:
-                try:
-                    fde_events.append_event(
-                        Path(data_dir),
+            if rev_bundle_sha or exec_bundle_sha:
+                aobj["binding_schema_version"] = "2.2"
+                aobj["rubric_binding"] = {
+                    "schema_version": "1.0",
+                    "execution_bundle_sha256": exec_bundle_sha,
+                    "review_bundle_sha256": rev_bundle_sha,
+                    "plugin_drift_between_exec_and_review": plugin_drift,
+                    "applied_rubric_ids": list(rubric_pack["applied_rubric_ids"]),
+                    "applied_redline_codes": list(rubric_pack["applied_redline_codes"]),
+                }
+            aobj["ai_review_sha256"] = _canonical_sha256(_ai_review_core(aobj))
+            return aobj
+
+        ha_repo = state_io.active_repo(Path(data_dir))
+        if ha_repo is not None:
+            try:
+                def _ha_ai_review_builder(
+                    existing_events: list[dict[str, Any]],
+                    _existing_doc: dict[str, Any] | None,
+                    _existing_ver: int,
+                    _ns_docs: list[dict[str, Any]],
+                ) -> tuple[dict[str, Any], dict[str, Any]]:
+                    ev_built = fde_events.build_validated_event_record(
+                        existing_events,
                         eid,
-                        "decision.recorded",
-                        {
-                            "decision": "rollback",
-                            "reason": f"ac_ai_review_kv_write_failed:{ev_rec.get('event_id', '')}:{getattr(exc, 'code', 'io_error')}",
-                            "owner": clean_actor,
-                        },
+                        "signoff.recorded",
+                        ai_ev_payload,
                         actor=clean_actor,
                     )
-                except fde_events.EventLogError:
-                    pass
-            code = "version_conflict" if isinstance(exc, state_io.StateIoError) and exc.code == "version_conflict" else "io_error"
-            raise AcWorkerError(code, f"写入跨家族 AI 复核记录失败并已记录回滚/补偿：{exc}") from exc
+                    aobj = _make_ai_review_obj(str(ev_built.get("event_id") or ""))
+                    updated = dict(record)
+                    updated["ai_review"] = aobj
+                    return ev_built, updated
+
+                _ev_rec, updated_record = ha_repo.append_validated_event_with_document(
+                    eid,
+                    "ac_run_doc",
+                    f"{eid}:{record['run_id']}",
+                    _ha_ai_review_builder,
+                    expected_version=record_ver,
+                )
+                record = updated_record
+                ai_review_obj = dict(record["ai_review"])
+            except fde_events.EventLogError as exc:
+                raise AcWorkerError("event_log_corrupt", f"AI 复核事件账写入失败：{exc.code}") from exc
+            except pg_schema.HaStorageError as exc:
+                code = "version_conflict" if exc.code == "version_conflict" else "io_error"
+                raise AcWorkerError(code, f"单事务写入跨家族 AI 复核记录失败并已原子回滚：{exc}") from exc
+        else:
+            ev_log_path = fde_events.event_log_path(Path(data_dir), eid)
+            existed_before = ev_log_path.is_file()
+            snapshot_before = ev_log_path.read_text(encoding="utf-8") if existed_before else ""
+            try:
+                ev_rec = fde_events.append_event(
+                    Path(data_dir),
+                    eid,
+                    "signoff.recorded",
+                    ai_ev_payload,
+                    actor=clean_actor,
+                )
+            except fde_events.EventLogError as exc:
+                raise AcWorkerError("event_log_corrupt", f"AI 复核事件账写入失败：{exc.code}") from exc
+
+            ai_review_obj = _make_ai_review_obj(str(ev_rec.get("event_id") or ""))
+            record["ai_review"] = ai_review_obj
+            try:
+                state_io.write_json_doc(
+                    Path(data_dir),
+                    namespace="ac_run_doc",
+                    doc_key=f"{eid}:{record['run_id']}",
+                    engagement_id=eid,
+                    file_path=run_file,
+                    payload=record,
+                    expected_version=None,
+                    ensure_ascii=False,
+                    indent=2,
+                    file_writer=atomic_write_json,
+                )
+            except (OSError, state_io.StateIoError) as exc:
+                try:
+                    if existed_before:
+                        atomic_write_text(ev_log_path, snapshot_before)
+                    else:
+                        ev_log_path.unlink(missing_ok=True)
+                except OSError as restore_exc:
+                    _LOGGER.warning("回滚 File-First AI 复核事件账快照失败 eid=%s err=%s", eid, type(restore_exc).__name__)
+                raise AcWorkerError("io_error", f"写入跨家族 AI 复核记录失败并已回滚事件账：{exc}") from exc
 
     return {"ac_run": record, "ai_review": ai_review_obj, "review_artifact_markdown": review_md}
 
