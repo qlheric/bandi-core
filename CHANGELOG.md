@@ -3,6 +3,23 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [Unreleased - v4.0.0 Wave 1] - 2026-12-28
+
+### Wave 1: Rust `bandi-edge v3.0.0` Dual-Isolated `serve-stdio` Pool × 51-Domain HA 3-Table Batching (`<= 3 SQL`) × Tamper-Proof `O(1)` Events × S3 Keep-Alive & Crypto Acceleration
+- **Rust `bandi-edge v3.0.0` Persistent Binary RPC & Multi-Core Workspace Engine (`rust/bandi-edge/`, `v2/fde/edge_bridge.py`, `v2/fde/wasm_sandbox.py`, `v2/fde/local_readonly_tools.py`)**:
+  - Kept **0 external crates**, `#![forbid(unsafe_code)]`, `--offline`, and slim **`518 KiB`** (`< 650 KiB`) release binary (`28/28` offline Cargo tests), adding length-prefixed binary `serve-stdio --mode scan|wasm|all`, multi-core `search-workspace` / `list-symbols` / D-031 `hash-fingerprint`, compile-time 256-entry CRC32 table, decode-time precomputed WASM jump maps, and ASCII fast-path one-pass `scan_and_neutralize_inline`.
+  - Wired physically isolated `EdgeStdioPool` singletons (`_SCAN_POOL` vs `_WASM_POOL`) with shared zero-idle-CPU timeout watchdog, auto-respawn self-healing, `BANDI_EDGE_DISABLE_POOL=1` differential toggle, OpenSSL `hashlib` single-file `sha256_fast`, cached `edge_status()`, v3.x `wasm_sandbox.sandbox_status()` support, and unclipped 5,000+-file `local_readonly_tools.search_text`.
+- **51-Domain HA 3-Table Read Batching & Connection/RTT Elimination (`v2/fde/pg_schema.py`, `v2/fde/pg_repository.py`, `v2/fde/api.py`, `v2/fde/portfolio.py`, `v2/fde/portal_events.py`)**:
+  - Added re-entrant thread-local `PostgresStateRepository.scoped_read_batch(...)` (pipelined on `psycopg` v3 PG16), reducing `engagement_detail`, `list_engagements(N)`, and `build_portfolio_summary(N)` from `36` / `1,501–3,601` SQL queries to **`<= 3 SQL`** while covering all 51 persistent domains and preserving per-engagement `corrupt_engagements` fail-closed isolation.
+  - Added thread-local persistent SQLite connections for `sqlite_ha`, PostgreSQL pool `configure=` one-time `autocommit=True` + session `statement_timeout` (3 RTT → 1 RTT per read), on-demand `pool_stats()`, and single-pass HA chain-digest-anchored lifecycle projection caching in `portal_events.py`.
+- **Tamper-Proof `O(1)` Event Checkpoints, D-031 Multi-Core Fingerprint, Sharded Locks & CAS Backoff (`v2/fde/events.py`, `v2/fde/index_cache.py`, `v2/fde/store.py`, `v2/fde/state_io.py`)**:
+  - Anchored File-First `O(1)` event state checkpoints on OpenSSL full-file `raw_file_sha256` (zero extra files in `<engagement_dir>`, immediate fallback to full-chain validation on any 1-byte tamper including row 0); added `BANDI_EVENT_VERIFY_MODE=auto|strict|trigger_verified` with PG immutability trigger/privilege probing (`POSTGRES_IMMUTABILITY_TRIGGER_DDL`).
+  - Upgraded `index_cache.compute_source_fingerprint` to Rust multi-core `hash-fingerprint` + pruned `os.scandir` fallback (bit-for-bit identical digest, preserving D-031 same-byte-length edit detection).
+  - Sharded File-First `store.py` writes onto per-engagement `.locks/<eid>.lock` and upgraded `state_io.mutate_json_doc_cas` to 16 retries with exponential jitter backoff (8 threads × 120 concurrent ops = 0 failures).
+- **S3 Keep-Alive Pool, `cryptography` RS256 & `team_auth` O(1) Token Index (`v2/fde/blob_store.py`, `v2/fde/sso_oidc.py`, `v2/fde/team_auth.py`)**:
+  - Added bounded stdlib `http.client` Keep-Alive pool + 64 KiB streaming `put_file` + idempotent transient retry (`GET`/`HEAD`/`PUT` only, preserving R4 & 3xx redirect blocking) in `S3CompatBlobStore`.
+  - Accelerated `sso_oidc._rsa_verify_pkcs1_sha256` with cached OpenSSL `cryptography` `RSAPublicNumbers` + mtime-cached JWKS file & role-map caches, and upgraded `team_auth.resolve_console_actor` to an invalidated O(1) token-hash index.
+
 ## [v3.6.1] - 2026-12-28
 
 ### Wave 0 Hardening: Live Bug Hotfixes, True 51/51 Zero-Shared-Disk HA, 7.5×–25× Test/Gate Acceleration & Zero-Jitter UI (`postNavCls 0.0016`)

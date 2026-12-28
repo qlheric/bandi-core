@@ -36,15 +36,24 @@ class WasmSandboxError(ValueError):
         super().__init__(message)
 
 
+def _edge_major_version(ver: str) -> int:
+    head = str(ver or "").strip().split(".", 1)[0]
+    try:
+        return int(head)
+    except ValueError:
+        return 0
+
+
 def sandbox_status(repo_root: Path | None = None) -> dict[str, Any]:
-    """返回 Rust WASM 沙箱运行时状态。"""
+    """返回 Rust WASM 沙箱运行时状态（兼容 bandi-edge v2.x / v3.x+）。"""
     edge = edge_bridge.edge_status(repo_root=repo_root)
     ver = str(edge.get("version") or "")
-    wasm_ready = bool(edge.get("available")) and ver.startswith("2.")
+    wasm_ready = bool(edge.get("available")) and _edge_major_version(ver) >= 2
     return {
         "available": wasm_ready,
         "engine": "rust_bandi_edge_wasm" if wasm_ready else "unavailable",
         "bandi_edge_version": ver,
+        "serve_stdio_pool": bool(edge.get("serve_stdio", False)),
         "guarantees": {
             "zero_imports": True,
             "zero_fs": True,
@@ -153,24 +162,39 @@ def execute_wasm_module(
             "未找到 bandi-edge v2.0.0 原生二进制；安全策略禁止回退到宿主机 Python 进程执行",
         )
 
-    cmd_args = ["wasm-exec", str(p), "--func", clean_func, "--fuel", str(capped_fuel)]
-    if int_args:
-        cmd_args.extend(["--args", ",".join(str(int(a)) for a in int_args)])
-
     started = time.monotonic()
-    tmp_input_path: Path | None = None
+    out: dict[str, Any] | None = None
+    if input_bytes is not None and len(input_bytes) > MAX_WASM_BYTES:
+        raise WasmSandboxError("input_too_large", "输入载荷超过 2 MiB 上限")
+
     try:
-        if input_bytes is not None:
-            if len(input_bytes) > MAX_WASM_BYTES:
-                raise WasmSandboxError("input_too_large", "输入载荷超过 2 MiB 上限")
-            with tempfile.NamedTemporaryFile(prefix="bandi-wasm-in-", delete=False) as tf:
-                tf.write(input_bytes)
-                tmp_input_path = Path(tf.name)
-            cmd_args.extend(["--input-file", str(tmp_input_path)])
-        out = _invoke_edge(binary, cmd_args)
-    finally:
-        if tmp_input_path is not None:
-            tmp_input_path.unlink(missing_ok=True)
+        out = edge_bridge.wasm_exec_via_pool(
+            binary=binary,
+            wasm_path=p,
+            func=clean_func,
+            int_args=int_args,
+            input_bytes=input_bytes,
+            fuel_limit=capped_fuel,
+            timeout_s=WASM_EXEC_TIMEOUT_S,
+        )
+    except TimeoutError as exc:
+        raise WasmSandboxError("timeout", "WASM 沙箱隔离进程执行超时并已强制回收") from exc
+
+    if out is None:
+        cmd_args = ["wasm-exec", str(p), "--func", clean_func, "--fuel", str(capped_fuel)]
+        if int_args:
+            cmd_args.extend(["--args", ",".join(str(int(a)) for a in int_args)])
+        tmp_input_path: Path | None = None
+        try:
+            if input_bytes is not None:
+                with tempfile.NamedTemporaryFile(prefix="bandi-wasm-in-", delete=False) as tf:
+                    tf.write(input_bytes)
+                    tmp_input_path = Path(tf.name)
+                cmd_args.extend(["--input-file", str(tmp_input_path)])
+            out = _invoke_edge(binary, cmd_args)
+        finally:
+            if tmp_input_path is not None:
+                tmp_input_path.unlink(missing_ok=True)
     elapsed = time.monotonic() - started
 
     if out.get("ok") is not True:

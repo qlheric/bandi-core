@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import threading
 from pathlib import Path
@@ -49,6 +51,7 @@ __all__ = [
 # 只缓存合法非空账本，任何写入改变 mtime_ns 或 size 立即穿透重验，纯内存零落盘。
 _LIFECYCLE_CACHE_LOCK = threading.Lock()
 _LIFECYCLE_CACHE: dict[str, tuple[int, int, str]] = {}
+_HA_LIFECYCLE_CACHE: dict[str, tuple[str, str]] = {}
 _LIFECYCLE_CACHE_MAX = 256
 
 
@@ -56,6 +59,7 @@ def clear_lifecycle_cache() -> None:
     """清空进程内事件账生命周期投影缓存（纯内存，供测试或手动刷新使用）。"""
     with _LIFECYCLE_CACHE_LOCK:
         _LIFECYCLE_CACHE.clear()
+        _HA_LIFECYCLE_CACHE.clear()
 
 #: Portal 写入事件的 actor 固定值
 EVENT_ACTOR = "portal"
@@ -206,8 +210,11 @@ def select_lifecycle(data_dir: Path, engagement_id: Any, legacy_stage: Any) -> d
 
     ha_repo = fde_repo.active_ha_repository(Path(data_dir))
     if ha_repo is not None:
+        clean_eid = engagement_id.strip()
         try:
-            records = fde_events.load_events(Path(data_dir), engagement_id)
+            if ha_repo.get_document("engagement", clean_eid) is None:
+                return _fallback("corrupt", "not_found")
+            records = ha_repo.load_event_chain(clean_eid)
         except fde_events.EventLogError as exc:
             return _fallback("corrupt", str(getattr(exc, "code", "") or "event_log_error"))
         except (OSError, ValueError, TypeError):
@@ -215,15 +222,35 @@ def select_lifecycle(data_dir: Path, engagement_id: Any, legacy_stage: Any) -> d
         if not records:
             return _fallback("no_event_log")
         shadow["event_log_present"] = True
+        # 锚定整链内容摘要（OpenSSL SHA-256）：既消除双重 _validate_events，又保证任意单字节 SQL 篡改立刻穿透重验
         try:
-            projection = fde_events.project_events(engagement_id.strip(), records)
-        except fde_events.EventLogError as exc:
-            return _fallback("corrupt", str(getattr(exc, "code", "") or "event_log_error"))
-        except (OSError, ValueError, TypeError):
-            return _fallback("corrupt", "event_log_error")
-        event_phase = _phase_key(projection)
+            chain_fp = hashlib.sha256(
+                json.dumps(records, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+        except (TypeError, ValueError):
+            chain_fp = ""
+        ha_cache_key = f"{id(ha_repo)}:{clean_eid}"
+        event_phase = ""
+        if chain_fp:
+            with _LIFECYCLE_CACHE_LOCK:
+                hit = _HA_LIFECYCLE_CACHE.get(ha_cache_key)
+                if hit is not None and hit[0] == chain_fp:
+                    event_phase = hit[1]
         if not event_phase:
-            return _fallback("corrupt", "invalid_projection")
+            try:
+                projection = fde_events.project_events(clean_eid, records)
+            except fde_events.EventLogError as exc:
+                return _fallback("corrupt", str(getattr(exc, "code", "") or "event_log_error"))
+            except (OSError, ValueError, TypeError):
+                return _fallback("corrupt", "event_log_error")
+            event_phase = _phase_key(projection)
+            if not event_phase:
+                return _fallback("corrupt", "invalid_projection")
+            if chain_fp:
+                with _LIFECYCLE_CACHE_LOCK:
+                    if len(_HA_LIFECYCLE_CACHE) >= _LIFECYCLE_CACHE_MAX:
+                        _HA_LIFECYCLE_CACHE.clear()
+                    _HA_LIFECYCLE_CACHE[ha_cache_key] = (chain_fp, event_phase)
         event_lifecycle = lifecycle_for_phase(event_phase, source=SOURCE_EVENT_LOG)
         shadow["event_log"] = event_lifecycle
         shadow["event_phase"] = event_phase

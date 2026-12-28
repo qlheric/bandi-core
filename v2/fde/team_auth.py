@@ -17,8 +17,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -94,6 +96,93 @@ def operators_path(data_dir: Path) -> Path:
 
 def _operators_lock_path(data_dir: Path) -> Path:
     return Path(data_dir) / "fde" / ".fde.lock"
+
+
+_OP_INDEX_LOCK = threading.Lock()
+# norm_abs_path -> (mtime_ns, size, {token_hash: ActorContext})
+_FILE_OP_INDEX_CACHE: dict[str, tuple[int, int, dict[str, ActorContext]]] = {}
+# id(repo) -> (version, {token_hash: ActorContext})
+_HA_OP_INDEX_CACHE: dict[int, tuple[int, dict[str, ActorContext]]] = {}
+
+
+def clear_operator_cache(data_dir: Path | None = None) -> None:
+    """清空进程内操作员 token_hash -> ActorContext O(1) 索引缓存。"""
+    with _OP_INDEX_LOCK:
+        if data_dir is None:
+            _FILE_OP_INDEX_CACHE.clear()
+            _HA_OP_INDEX_CACHE.clear()
+        else:
+            key = os.path.normcase(os.path.abspath(operators_path(Path(data_dir))))
+            _FILE_OP_INDEX_CACHE.pop(key, None)
+
+
+def _build_token_index(rows: Sequence[Mapping[str, Any]]) -> dict[str, ActorContext]:
+    index: dict[str, ActorContext] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get("revoked_at") or "").strip():
+            continue
+        stored_hash = str(row.get("token_hash") or "").strip()
+        role = str(row.get("role") or "")
+        if not stored_hash or role not in INTERNAL_ROLES:
+            continue
+        raw_scopes = row.get("engagement_scopes")
+        scopes = tuple(
+            str(s).strip()
+            for s in (raw_scopes if isinstance(raw_scopes, list) else [])
+            if isinstance(s, str) and s.strip()
+        )
+        index[stored_hash] = ActorContext(
+            operator_id=str(row.get("operator_id") or ""),
+            email=str(row.get("email") or "fde@local"),
+            role=role,
+            auth_kind="operator_token",
+            engagement_scopes=scopes,
+        )
+    return index
+
+
+def _get_operator_token_index(data_dir: Path) -> dict[str, ActorContext]:
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        doc, ver = repo.get_document_with_version("team_operators", "registry")
+        if doc is None or not isinstance(doc, dict):
+            return {}
+        rkey = id(repo)
+        with _OP_INDEX_LOCK:
+            hit = _HA_OP_INDEX_CACHE.get(rkey)
+            if hit is not None and hit[0] == ver:
+                return hit[1]
+        rows = doc.get("operators")
+        idx = _build_token_index(rows if isinstance(rows, list) else [])
+        with _OP_INDEX_LOCK:
+            if len(_HA_OP_INDEX_CACHE) >= 32:
+                _HA_OP_INDEX_CACHE.clear()
+            _HA_OP_INDEX_CACHE[rkey] = (ver, idx)
+        return idx
+
+    path = operators_path(Path(data_dir))
+    if not path.is_file():
+        return {}
+    try:
+        st = path.stat()
+        mtime_ns = int(st.st_mtime_ns)
+        size = int(st.st_size)
+    except OSError:
+        return {}
+    ckey = os.path.normcase(os.path.abspath(path))
+    with _OP_INDEX_LOCK:
+        hit_f = _FILE_OP_INDEX_CACHE.get(ckey)
+        if hit_f is not None and hit_f[0] == mtime_ns and hit_f[1] == size:
+            return hit_f[2]
+    rows = _read_operators_raw(data_dir)
+    idx = _build_token_index(rows)
+    with _OP_INDEX_LOCK:
+        if len(_FILE_OP_INDEX_CACHE) >= 64:
+            _FILE_OP_INDEX_CACHE.clear()
+        _FILE_OP_INDEX_CACHE[ckey] = (mtime_ns, size, idx)
+    return idx
 
 
 def _ha_repo(data_dir: Path) -> Any:
@@ -234,6 +323,7 @@ def create_operator(
         }
         rows.append(record)
         atomic_write_json(path, {"version": 1, "operators": rows}, ensure_ascii=False, indent=2)
+    clear_operator_cache(data_dir)
 
     return {"operator": _public_operator(record), "token": raw_token}
 
@@ -347,6 +437,7 @@ def revoke_operator(data_dir: Path, operator_id: str) -> dict[str, Any]:
         if not target.get("revoked_at"):
             target["revoked_at"] = _now_iso()
             atomic_write_json(path, {"version": 1, "operators": rows}, ensure_ascii=False, indent=2)
+            clear_operator_cache(data_dir)
     return _public_operator(target)
 
 
@@ -355,7 +446,7 @@ def resolve_console_actor(
     provided_token: str,
     master_token: str,
 ) -> ActorContext | None:
-    """常量时间校验 `X-Console-Token`：优先比对主 token，其次比对未撤销的命名操作员令牌。"""
+    """常量时间 O(1) 校验 `X-Console-Token`：优先比对主 token，其次查未撤销操作员哈希索引。"""
     cand = str(provided_token or "").strip()
     if not cand:
         return None
@@ -367,31 +458,11 @@ def resolve_console_actor(
             auth_kind="master_token",
         )
     cand_hash = _sha256_hex(cand)
-    matched: dict[str, Any] | None = None
-    for row in _read_operators_raw(data_dir):
-        stored_hash = str(row.get("token_hash") or "")
-        if stored_hash and hmac.compare_digest(cand_hash, stored_hash):
-            matched = row
-    if matched is None:
+    token_index = _get_operator_token_index(data_dir)
+    actor = token_index.get(cand_hash)
+    if actor is None:
         return None
-    if str(matched.get("revoked_at") or "").strip():
-        return None
-    role = str(matched.get("role") or "")
-    if role not in INTERNAL_ROLES:
-        return None
-    raw_scopes = matched.get("engagement_scopes")
-    scopes = tuple(
-        str(s).strip()
-        for s in (raw_scopes if isinstance(raw_scopes, list) else [])
-        if isinstance(s, str) and s.strip()
-    )
-    return ActorContext(
-        operator_id=str(matched.get("operator_id") or ""),
-        email=str(matched.get("email") or "fde@local"),
-        role=role,
-        auth_kind="operator_token",
-        engagement_scopes=scopes,
-    )
+    return actor
 
 
 __all__ = [
@@ -401,6 +472,7 @@ __all__ = [
     "LEAD_MANAGEABLE_ROLES",
     "TeamAuthError",
     "ActorContext",
+    "clear_operator_cache",
     "operators_path",
     "create_operator",
     "get_operator",

@@ -95,6 +95,8 @@ struct DataSeg {
 struct FuncBody {
     locals: Vec<ValType>,
     code: Vec<u8>,
+    end_map: BTreeMap<usize, usize>,
+    else_map: BTreeMap<usize, usize>,
 }
 
 #[derive(Debug)]
@@ -373,7 +375,13 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, WasmTrap> {
                         }
                     }
                     let code = br.data[br.pos..].to_vec();
-                    bodies.push(FuncBody { locals, code });
+                    let (end_map, else_map) = precompute_control_targets(&code)?;
+                    bodies.push(FuncBody {
+                        locals,
+                        code,
+                        end_map,
+                        else_map,
+                    });
                 }
             }
             11 => {
@@ -526,7 +534,13 @@ impl<'a> SandboxVm<'a> {
         }
 
         self.depth += 1;
-        let res = self.exec_body(&body.code, &mut locals, ftype.results.len());
+        let res = self.exec_body(
+            &body.code,
+            &body.end_map,
+            &body.else_map,
+            &mut locals,
+            ftype.results.len(),
+        );
         self.depth -= 1;
         res
     }
@@ -534,10 +548,11 @@ impl<'a> SandboxVm<'a> {
     fn exec_body(
         &mut self,
         code: &[u8],
+        end_map: &BTreeMap<usize, usize>,
+        else_map: &BTreeMap<usize, usize>,
         locals: &mut [Val],
         func_arity: usize,
     ) -> Result<Vec<Val>, WasmTrap> {
-        let (end_map, else_map) = precompute_control_targets(code)?;
         let mut stack: Vec<Val> = Vec::new();
         let mut frames: Vec<LabelFrame> = vec![LabelFrame {
             kind: BlockKind::Block,

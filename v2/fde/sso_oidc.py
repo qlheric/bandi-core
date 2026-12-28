@@ -76,6 +76,12 @@ _DEFAULT_ROLE_MAPPING: dict[str, str] = {
 _JWKS_CACHE_LOCK = threading.Lock()
 # url -> (fetched_monotonic, keys_list)
 _JWKS_URL_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+# (kind, norm_abs_path) -> (mtime_ns, size, keys_list)
+_JWKS_FILE_CACHE: dict[tuple[str, str], tuple[int, int, list[dict[str, Any]]]] = {}
+# (n, e) -> cryptography RSAPublicKey (bounded LRU)
+_RSA_PUBKEY_CACHE: dict[tuple[int, int], Any] = {}
+# raw_json -> parsed role_map
+_ROLE_MAP_CACHE: dict[str, dict[str, str]] = {}
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -122,10 +128,13 @@ def _header_get(headers: Any, name: str) -> str:
 
 
 def _parse_role_map(raw_json: str) -> dict[str, str]:
-    mapping = dict(_DEFAULT_ROLE_MAPPING)
     text = str(raw_json or "").strip()
     if not text:
-        return mapping
+        return dict(_DEFAULT_ROLE_MAPPING)
+    with _JWKS_CACHE_LOCK:
+        cached = _ROLE_MAP_CACHE.get(text)
+        if cached is not None:
+            return dict(cached)
     try:
         parsed = json.loads(text)
     except ValueError:
@@ -136,6 +145,10 @@ def _parse_role_map(raw_json: str) -> dict[str, str]:
     for ext_name, internal_role in parsed.items():
         if isinstance(ext_name, str) and isinstance(internal_role, str) and internal_role in INTERNAL_ROLES:
             out[ext_name.strip()] = internal_role
+    with _JWKS_CACHE_LOCK:
+        if len(_ROLE_MAP_CACHE) >= 64:
+            _ROLE_MAP_CACHE.clear()
+        _ROLE_MAP_CACHE[text] = dict(out)
     return out
 
 
@@ -452,7 +465,7 @@ def verify_jwks_jwt(
 
 
 def load_all_jwks_from_file(file_path: str | Path) -> list[dict[str, Any]]:
-    """从静态 JWKS 文件加载 RSA + EC (ES256) 公钥。"""
+    """从静态 JWKS 文件加载 RSA + EC (ES256) 公钥（按 (path, mtime_ns, size) 缓存）。"""
     raw_str = str(file_path or "").strip()
     if not raw_str:
         return []
@@ -460,13 +473,25 @@ def load_all_jwks_from_file(file_path: str | Path) -> list[dict[str, Any]]:
     if not path.is_absolute() or not path.is_file():
         return []
     try:
-        size = path.stat().st_size
+        st = path.stat()
+        size = int(st.st_size)
         if size <= 0 or size > MAX_JWKS_BYTES:
             return []
+        mtime_ns = int(st.st_mtime_ns)
+        ckey = ("all", os.path.normcase(os.path.abspath(path)))
+        with _JWKS_CACHE_LOCK:
+            hit = _JWKS_FILE_CACHE.get(ckey)
+            if hit is not None and hit[0] == mtime_ns and hit[1] == size:
+                return list(hit[2])
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):
         return []
-    return parse_jwks(doc)
+    keys = parse_jwks(doc)
+    with _JWKS_CACHE_LOCK:
+        if len(_JWKS_FILE_CACHE) >= 64:
+            _JWKS_FILE_CACHE.clear()
+        _JWKS_FILE_CACHE[ckey] = (mtime_ns, size, list(keys))
+    return keys
 
 
 def load_all_jwks_from_url(
@@ -583,7 +608,7 @@ def validate_jwks_url(raw_url: str) -> str | None:
 
 
 def load_jwks_from_file(file_path: str | Path) -> list[dict[str, Any]]:
-    """从绝对路径静态 JWKS 文件加载 RSA 公钥（<= 256KB，离线气隙推荐，失败返回空列表）。"""
+    """从绝对路径静态 JWKS 文件加载 RSA 公钥（<= 256KB，按 (path, mtime_ns, size) 缓存，失败返回空列表）。"""
     raw_str = str(file_path or "").strip()
     if not raw_str:
         return []
@@ -591,18 +616,33 @@ def load_jwks_from_file(file_path: str | Path) -> list[dict[str, Any]]:
     if not path.is_absolute() or not path.is_file():
         return []
     try:
-        size = path.stat().st_size
+        st = path.stat()
+        size = int(st.st_size)
         if size <= 0 or size > MAX_JWKS_BYTES:
             return []
+        mtime_ns = int(st.st_mtime_ns)
+        ckey = ("rsa", os.path.normcase(os.path.abspath(path)))
+        with _JWKS_CACHE_LOCK:
+            hit = _JWKS_FILE_CACHE.get(ckey)
+            if hit is not None and hit[0] == mtime_ns and hit[1] == size:
+                return list(hit[2])
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):
         return []
-    return parse_rsa_jwks(doc)
+    keys = parse_rsa_jwks(doc)
+    with _JWKS_CACHE_LOCK:
+        if len(_JWKS_FILE_CACHE) >= 64:
+            _JWKS_FILE_CACHE.clear()
+        _JWKS_FILE_CACHE[ckey] = (mtime_ns, size, list(keys))
+    return keys
 
 
 def clear_jwks_cache() -> None:
     with _JWKS_CACHE_LOCK:
         _JWKS_URL_CACHE.clear()
+        _JWKS_FILE_CACHE.clear()
+        _RSA_PUBKEY_CACHE.clear()
+        _ROLE_MAP_CACHE.clear()
 
 
 def load_jwks_from_url(
@@ -650,12 +690,44 @@ def load_jwks_from_url(
     return keys
 
 
+def _get_crypto_rsa_pubkey(n: int, e: int) -> Any | None:
+    ckey = (n, e)
+    with _JWKS_CACHE_LOCK:
+        cached = _RSA_PUBKEY_CACHE.get(ckey)
+        if cached is not None:
+            return cached
+    try:
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        pub = rsa.RSAPublicNumbers(e, n).public_key()
+    except (ImportError, ValueError, TypeError):
+        return None
+    with _JWKS_CACHE_LOCK:
+        if len(_RSA_PUBKEY_CACHE) >= 64:
+            _RSA_PUBKEY_CACHE.clear()
+        _RSA_PUBKEY_CACHE[ckey] = pub
+    return pub
+
+
 def _rsa_verify_pkcs1_sha256(signing_input: bytes, signature: bytes, key: Mapping[str, Any]) -> bool:
     k = int(key["key_bytes"])
     n = int(key["n"])
     e = int(key["e"])
     if len(signature) != k:
         return False
+    pub = _get_crypto_rsa_pubkey(n, e)
+    if pub is not None:
+        try:
+            from cryptography.exceptions import InvalidSignature
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.hazmat.primitives.asymmetric import padding
+
+            pub.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
+            return True
+        except InvalidSignature:
+            return False
+        except (ImportError, ValueError, TypeError) as exc:
+            _ = exc  # 罕见无 cryptography 或特殊模数时回落纯标准库常量时间验证
     sig_int = int.from_bytes(signature, "big")
     if sig_int <= 0 or sig_int >= n:
         return False

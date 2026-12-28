@@ -135,6 +135,26 @@ KV_SECONDARY_INDEX_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+# 可选企业级 PostgreSQL 事件链不可变触发器 DDL（启用后 BANDI_EVENT_VERIFY_MODE=auto 可安全解锁 O(1) 追加）
+POSTGRES_IMMUTABILITY_TRIGGER_DDL: tuple[str, ...] = (
+    """
+    CREATE OR REPLACE FUNCTION bandi_prevent_event_chain_mutation()
+    RETURNS trigger AS $$
+    BEGIN
+        RAISE EXCEPTION 'bandi_event_chain is append-only (ALCOA+ immutability enforced)';
+    END;
+    $$ LANGUAGE plpgsql
+    """,
+    """
+    DROP TRIGGER IF EXISTS trg_bandi_event_chain_immutable ON bandi_event_chain
+    """,
+    """
+    CREATE TRIGGER trg_bandi_event_chain_immutable
+    BEFORE UPDATE OR DELETE ON bandi_event_chain
+    FOR EACH ROW EXECUTE FUNCTION bandi_prevent_event_chain_mutation()
+    """,
+)
+
 
 class HaStorageError(RuntimeError):
     """高可用仓储配置、乐观锁冲突、事务或哈希链校验错误。"""
@@ -197,8 +217,15 @@ def _env_float(name: str, default: float, lo: float, hi: float) -> float:
         return default
 
 
-def _try_create_pg_pool(dsn: str, *, min_size: int, max_size: int, timeout_s: float) -> Any:
-    """若已安装可选 psycopg_pool，构建有界保守连接池（防多副本打爆 PG max_connections）。"""
+def _try_create_pg_pool(
+    dsn: str,
+    *,
+    min_size: int,
+    max_size: int,
+    timeout_s: float,
+    statement_timeout_ms: int = 10000,
+) -> Any:
+    """若已安装可选 psycopg_pool，构建有界保守连接池（建连时一次配置 autocommit+statement_timeout，省 2 次 RTT）。"""
     enabled = str(os.environ.get(PG_POOL_ENABLED_ENV, "1") or "1").strip().lower()
     if enabled in ("0", "false", "no", "off"):
         return None
@@ -209,12 +236,20 @@ def _try_create_pg_pool(dsn: str, *, min_size: int, max_size: int, timeout_s: fl
     pool_cls = getattr(pool_mod, "ConnectionPool", None)
     if pool_cls is None:
         return None
+    timeout_arg = f"{max(500, min(120000, int(statement_timeout_ms)))}ms"
+
+    def _configure_conn(conn: Any) -> None:
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute("SELECT set_config('statement_timeout', %s, false)", (timeout_arg,))
+
     return pool_cls(
         conninfo=dsn,
         min_size=min_size,
         max_size=max_size,
         timeout=timeout_s,
         max_lifetime=1800.0,
+        configure=_configure_conn,
         open=True,
     )
 
@@ -231,6 +266,7 @@ __all__ = [
     "PG_STATEMENT_TIMEOUT_MS_ENV",
     "POSTGRES_DDL_STATEMENTS",
     "POSTGRES_DSN_ENV",
+    "POSTGRES_IMMUTABILITY_TRIGGER_DDL",
     "POSTGRES_V12_MIGRATION_STATEMENTS",
     "SCHEMA_VERSION",
     "STORAGE_BACKEND_ENV",

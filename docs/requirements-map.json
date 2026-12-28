@@ -2311,6 +2311,58 @@
         "test_51_persistent_domains_capability_handover_cross_pod_ha_and_blob_exists_fail_closed",
         "test_touchstone_skips_build_dirs_but_catches_secret_in_tracked_agents_dir"
       ]
+    },
+    {
+      "id": "R-FDE-V40-WAVE1-EDGE-STDIO-STORAGE-100X",
+      "text": "v4.0.0 Wave 1 百倍性能重构：Rust bandi-edge v3.0.0 双物理隔离 serve-stdio 常驻池与多核 5,000+ 文件检索/D-031 指纹、51 域 HA 3 表批读（<= 3 SQL）与 PG/SQLite 连接 RTT 消除、全文件 SHA-256 锚定 O(1) 防篡改事件检查点、分片锁与 CAS 指数抖动退避、S3 Keep-Alive 连接池、cryptography RS256 与 team_auth O(1) 令牌索引",
+      "refs": [
+        {
+          "file": "rust/bandi-edge/src/serve_stdio.rs",
+          "line": 1
+        },
+        {
+          "file": "rust/bandi-edge/src/workspace_search.rs",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/edge_bridge.py",
+          "line": 50
+        },
+        {
+          "file": "v2/fde/pg_repository.py",
+          "line": 70
+        },
+        {
+          "file": "v2/fde/events.py",
+          "line": 75
+        },
+        {
+          "file": "v2/fde/index_cache.py",
+          "line": 90
+        },
+        {
+          "file": "v2/fde/blob_store.py",
+          "line": 50
+        },
+        {
+          "file": "v2/fde/sso_oidc.py",
+          "line": 680
+        },
+        {
+          "file": "v2/fde/team_auth.py",
+          "line": 100
+        }
+      ],
+      "testIds": [
+        "test_serve_stdio_differential_100_samples_and_fast_latency",
+        "test_dual_pool_physical_isolation_wasm_kill_and_auto_respawn",
+        "test_rust_5000_file_search_workspace_and_list_symbols_unclipped",
+        "test_ha_3table_batching_sql_count_and_corrupt_isolation",
+        "test_events_o1_checkpoint_speedup_and_row0_tamper_negative_control",
+        "test_d031_rust_multicore_fingerprint_parity_and_same_byte_edit_negative",
+        "test_cas_exponential_backoff_8_threads_120_ops_and_sharded_locks",
+        "test_s3_keepalive_pool_rs256_crypto_and_o1_team_auth"
+      ]
     }
   ]
 }

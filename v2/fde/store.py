@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -53,15 +54,25 @@ def engagements_root(data_dir: Path) -> Path:
 
 def engagement_dir(data_dir: Path, engagement_id: str) -> Path:
     clean = validate_safe_id(engagement_id, "engagement_id")
-    root = engagements_root(data_dir).resolve()
-    target = (root / clean).resolve()
-    if not target.is_relative_to(root) or target == root:
-        raise ValueError("engagement_id 路径越界")
-    return engagements_root(data_dir) / clean
+    root = engagements_root(data_dir)
+    target = root / clean
+    # validate_safe_id 已排除斜杠/.. /盘符；仅当存在符号链接时才调用昂贵的 OS resolve() 防越界
+    if os.path.islink(target):
+        root_res = root.resolve()
+        target_res = target.resolve()
+        if not target_res.is_relative_to(root_res) or target_res == root_res:
+            raise ValueError("engagement_id 路径越界")
+    return target
 
 
 def _write(path: Path, payload: dict[str, Any]) -> None:
     with process_file_lock(_fde_lock_path(Path(path))):
+        atomic_write_json(Path(path), payload, ensure_ascii=False, indent=2)
+
+
+def _write_engagement_file(data_dir: Path, engagement_id: str, path: Path, payload: dict[str, Any]) -> None:
+    """按单项目分片锁原子落盘（不同项目并行零竞争；落盘释放后再由调用方按需更新索引）。"""
+    with process_file_lock(engagement_lock_path(Path(data_dir), engagement_id)):
         atomic_write_json(Path(path), payload, ensure_ascii=False, indent=2)
 
 
@@ -137,7 +148,7 @@ def save_ard(data_dir: Path, item: ARD, *, expected_version: int | None = None) 
     if repo is not None:
         return repo.save_ard(item, expected_version=expected_version)
     path = engagement_dir(data_dir, item.engagement_id) / f"ard-v{item.version}.json"
-    _write(path, item.as_dict())
+    _write_engagement_file(Path(data_dir), item.engagement_id, path, item.as_dict())
     from . import index_cache
 
     index_cache.maybe_refresh_index_after_write(Path(data_dir), engagement_id=item.engagement_id)
@@ -168,7 +179,7 @@ def save_evidence(data_dir: Path, item: Evidence, *, expected_version: int | Non
     if repo is not None:
         return repo.save_evidence(item, expected_version=expected_version)
     path = engagement_dir(data_dir, item.engagement_id) / "evidence" / f"{item.evidence_id}.json"
-    _write(path, item.as_dict())
+    _write_engagement_file(Path(data_dir), item.engagement_id, path, item.as_dict())
     from . import index_cache
 
     index_cache.maybe_refresh_index_after_write(Path(data_dir), engagement_id=item.engagement_id)
@@ -197,7 +208,7 @@ def save_packet(data_dir: Path, item: GoLivePacket) -> Path:
     if repo is not None:
         return repo.save_packet(item)
     path = engagement_dir(data_dir, item.engagement_id) / "go-live-packet.json"
-    _write(path, item.as_dict())
+    _write_engagement_file(Path(data_dir), item.engagement_id, path, item.as_dict())
     from . import index_cache
 
     index_cache.maybe_refresh_index_after_write(Path(data_dir), engagement_id=item.engagement_id)

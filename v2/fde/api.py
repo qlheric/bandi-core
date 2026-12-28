@@ -564,24 +564,25 @@ def list_engagements(
     customer: str = "",
     q: str = "",
 ) -> list[dict[str, Any]]:
-    """列出 Engagement 投影（HA 模式直查关系型库旁路本地 SQLite 缓存；文件模式走 D-031 索引/直读）。"""
+    """列出 Engagement 投影（HA 模式 3 表批量预取 <= 3 SQL 旁路本地缓存；文件模式走 D-031 索引/直读）。"""
     repo = _ha_repo(data_dir)
     if repo is not None:
-        raw_docs = repo.list_engagements(
-            tenant_id=tenant_id,
-            stage=stage,
-            data_level=data_level,
-            customer=customer,
-            q=q,
-        )
-        return [
-            _build_engagement_list_item_from_dict(
-                Path(data_dir),
-                {k: v for k, v in doc.items() if k not in ("storage_version", "updated_at")},
-                fallback_id=str(doc.get("engagement_id") or ""),
+        with repo.scoped_read_batch(all_engagements=True):
+            raw_docs = repo.list_engagements(
+                tenant_id=tenant_id,
+                stage=stage,
+                data_level=data_level,
+                customer=customer,
+                q=q,
             )
-            for doc in raw_docs
-        ]
+            return [
+                _build_engagement_list_item_from_dict(
+                    Path(data_dir),
+                    {k: v for k, v in doc.items() if k not in ("storage_version", "updated_at")},
+                    fallback_id=str(doc.get("engagement_id") or ""),
+                )
+                for doc in raw_docs
+            ]
 
     from . import index_cache
 
@@ -628,14 +629,23 @@ def engagement_detail(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     repo = _ha_repo(data_dir)
     if repo is not None:
         eid = store.validate_safe_id(engagement_id, "engagement_id")
-        engagement = repo.get_document("engagement", eid)
-        if not engagement:
-            raise KeyError(engagement_id)
-    else:
-        root = store.engagement_dir(data_dir, engagement_id)
-        engagement = _read_json(root / "engagement.json")
-        if not engagement:
-            raise KeyError(engagement_id)
+        with repo.scoped_read_batch(engagement_id=eid):
+            engagement = repo.get_document("engagement", eid)
+            if not engagement:
+                raise KeyError(engagement_id)
+            return _engagement_detail_body(data_dir, eid, engagement)
+    root = store.engagement_dir(data_dir, engagement_id)
+    engagement = _read_json(root / "engagement.json")
+    if not engagement:
+        raise KeyError(engagement_id)
+    return _engagement_detail_body(data_dir, engagement_id, engagement)
+
+
+def _engagement_detail_body(
+    data_dir: Path,
+    engagement_id: str,
+    engagement: dict[str, Any],
+) -> dict[str, Any]:
     ard = _latest_ard(data_dir, engagement_id)
     evidence = _evidence(data_dir, engagement_id)
     packet = _packet(data_dir, engagement_id)

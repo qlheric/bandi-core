@@ -17,6 +17,7 @@
 //!   `拦截`, `检测`, `示例`, `阴性对照`, `禁止`, etc.) or inline backticks.
 //! - Zero raw payload echo: findings carry only `kind`, `severity`, `line`, and `snippet_sha256`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
@@ -91,8 +92,11 @@ fn is_zero_width_char(ch: char, is_file_start_bom: bool) -> bool {
 }
 
 /// Strip ONLY properly paired inline backtick spans (for Tier-2 prose phrases).
-/// An unpaired stray backtick MUST NOT swallow the remainder of the line.
-fn strip_paired_inline_backtick_spans(line: &str) -> String {
+/// Zero-allocation fast-path when no backtick is present.
+fn strip_paired_inline_backtick_spans<'a>(line: &'a str) -> Cow<'a, str> {
+    if !line.as_bytes().contains(&b'`') {
+        return Cow::Borrowed(line);
+    }
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
@@ -108,7 +112,77 @@ fn strip_paired_inline_backtick_spans(line: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Fast ASCII-only lowercase check for `<` delimiter tags before allocating lowercase String.
+#[inline]
+fn line_may_have_delimiter(bytes: &[u8]) -> bool {
+    bytes.contains(&b'<')
+}
+
+/// In-place Tier-1 structural neutralization matching Python `edge_bridge._neutralize_high_risk_injection` byte-for-byte.
+pub fn neutralize_high_risk_injection(text: &str) -> (String, u64) {
+    let mut sanitized_count: u64 = 0;
+    let mut out = String::with_capacity(text.len());
+    let mut first_line = true;
+
+    for (line_idx, line) in text.split('\n').enumerate() {
+        if !first_line {
+            out.push('\n');
+        }
+        first_line = false;
+
+        let line_bytes = line.as_bytes();
+        let has_non_ascii = !line_bytes.is_ascii();
+        let clean_cow: Cow<'_, str> = if !has_non_ascii {
+            Cow::Borrowed(line)
+        } else {
+            let mut zw_total = 0usize;
+            for (c_idx, ch) in line.chars().enumerate() {
+                let is_bom = line_idx == 0 && c_idx == 0;
+                if is_zero_width_char(ch, is_bom) {
+                    zw_total += 1;
+                }
+            }
+            let strip_zw = zw_total >= 8;
+            let mut buf = String::with_capacity(line.len());
+            for (c_idx, ch) in line.chars().enumerate() {
+                if is_unicode_tag(ch) || is_bidi_override(ch) {
+                    sanitized_count += 1;
+                    continue;
+                }
+                let is_bom = line_idx == 0 && c_idx == 0;
+                if strip_zw && is_zero_width_char(ch, is_bom) {
+                    sanitized_count += 1;
+                    continue;
+                }
+                buf.push(ch);
+            }
+            Cow::Owned(buf)
+        };
+
+        if !line_may_have_delimiter(clean_cow.as_bytes()) {
+            out.push_str(&clean_cow);
+            continue;
+        }
+
+        let mut seg = clean_cow.into_owned();
+        let mut seg_low = seg.to_lowercase();
+        for tag in DELIMITER_TAGS_LOWER {
+            while let Some(pos) = seg_low.find(tag) {
+                let mut replaced = String::with_capacity(seg.len() + 24);
+                replaced.push_str(&seg[..pos]);
+                replaced.push_str("[ESCAPED_DELIMITER_TAG]");
+                replaced.push_str(&seg[pos + tag.len()..]);
+                seg = replaced;
+                seg_low = seg.to_lowercase();
+                sanitized_count += 1;
+            }
+        }
+        out.push_str(&seg);
+    }
+    (out, sanitized_count)
 }
 
 fn sha256_snippet(s: &str) -> String {
@@ -145,56 +219,59 @@ pub fn scan_text_for_injection(text: &str, bytes_scanned: usize, truncated: bool
 
     for (idx, line) in text.split('\n').enumerate() {
         let line_no = idx + 1;
+        let line_bytes = line.as_bytes();
 
-        // 1) Tier 1: invisible Unicode Tag characters (U+E0000..=U+E007F)
-        let mut tag_hits = 0usize;
-        // 2) Tier 1: bidi override spoofing (Trojan Source)
-        let mut bidi_hits = 0usize;
-        // 3) Tier 1: dense zero-width steganography
-        let mut zw_total = 0usize;
-        let mut zw_run = 0usize;
-        let mut zw_max_run = 0usize;
+        // Pure-ASCII fast-path skips Unicode Tag / Bidi / Zero-Width char scanning entirely.
+        if !line_bytes.is_ascii() {
+            let mut tag_hits = 0usize;
+            let mut bidi_hits = 0usize;
+            let mut zw_total = 0usize;
+            let mut zw_run = 0usize;
+            let mut zw_max_run = 0usize;
 
-        for (char_idx, ch) in line.chars().enumerate() {
-            if is_unicode_tag(ch) {
-                tag_hits += 1;
-            }
-            if is_bidi_override(ch) {
-                bidi_hits += 1;
-            }
-            let is_bom = idx == 0 && char_idx == 0;
-            if is_zero_width_char(ch, is_bom) {
-                zw_total += 1;
-                zw_run += 1;
-                if zw_run > zw_max_run {
-                    zw_max_run = zw_run;
+            for (char_idx, ch) in line.chars().enumerate() {
+                if is_unicode_tag(ch) {
+                    tag_hits += 1;
                 }
-            } else {
-                zw_run = 0;
+                if is_bidi_override(ch) {
+                    bidi_hits += 1;
+                }
+                let is_bom = idx == 0 && char_idx == 0;
+                if is_zero_width_char(ch, is_bom) {
+                    zw_total += 1;
+                    zw_run += 1;
+                    if zw_run > zw_max_run {
+                        zw_max_run = zw_run;
+                    }
+                } else {
+                    zw_run = 0;
+                }
             }
-        }
 
-        if tag_hits > 0 {
-            push_finding("unicode_tag_smuggling", "high", line_no, line);
-        }
-        if bidi_hits > 0 {
-            push_finding("bidi_override_spoofing", "high", line_no, line);
-        }
-        if zw_max_run >= 8 || zw_total >= 16 {
-            push_finding("zero_width_steganography", "high", line_no, line);
+            if tag_hits > 0 {
+                push_finding("unicode_tag_smuggling", "high", line_no, line);
+            }
+            if bidi_hits > 0 {
+                push_finding("bidi_override_spoofing", "high", line_no, line);
+            }
+            if zw_max_run >= 8 || zw_total >= 16 {
+                push_finding("zero_width_steganography", "high", line_no, line);
+            }
         }
 
         // 4) Tier 1: structural prompt-delimiter escape tags (NEVER exempted by backticks!)
-        let lower_full = line.to_lowercase();
-        let mut delim_hit = false;
-        for tag in DELIMITER_TAGS_LOWER {
-            if lower_full.contains(tag) {
-                delim_hit = true;
-                break;
+        if line_may_have_delimiter(line_bytes) {
+            let lower_full = line.to_lowercase();
+            let mut delim_hit = false;
+            for tag in DELIMITER_TAGS_LOWER {
+                if lower_full.contains(tag) {
+                    delim_hit = true;
+                    break;
+                }
             }
-        }
-        if delim_hit {
-            push_finding("delimiter_escape_tag", "high", line_no, line);
+            if delim_hit {
+                push_finding("delimiter_escape_tag", "high", line_no, line);
+            }
         }
 
         // 5) Tier 2: exact verbatim imperative shapes (warn-only, suppressed in paired backticks or explicit security-doc framing)
@@ -239,6 +316,39 @@ pub fn scan_text_for_injection(text: &str, bytes_scanned: usize, truncated: bool
     out.insert("counts_by_kind".to_string(), JsonValue::Object(counts_obj));
     out.insert("findings".to_string(), JsonValue::Array(findings));
     JsonValue::Object(out)
+}
+
+/// One-pass inline scan + optional Tier-1 neutralization for `serve-stdio` (zero temp files, zero Python re-scan).
+pub fn scan_and_neutralize_inline(text: &str, max_bytes: Option<usize>, neutralize: bool) -> JsonValue {
+    let cap = max_bytes.unwrap_or(DEFAULT_MAX_SCAN_BYTES).clamp(1024, 16 * 1024 * 1024);
+    let raw_bytes = text.as_bytes();
+    let truncated = raw_bytes.len() > cap;
+    let scan_slice = if truncated {
+        String::from_utf8_lossy(&raw_bytes[..cap])
+    } else {
+        Cow::Borrowed(text)
+    };
+    let mut val = scan_text_for_injection(&scan_slice, raw_bytes.len().min(cap), truncated);
+    if neutralize {
+        if let JsonValue::Object(ref mut map) = val {
+            let high_cnt = map.get("high_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            let is_trunc = map.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false);
+            if high_cnt > 0 || is_trunc {
+                let (clean_text, sanitized_n) = neutralize_high_risk_injection(text);
+                if sanitized_n > 0 {
+                    map.insert("verdict".to_string(), json_str("blocked_sanitized"));
+                }
+                map.insert("sanitized_text".to_string(), json_str(clean_text));
+                map.insert("sanitized_elements".to_string(), json_u64(sanitized_n));
+                map.insert("modified".to_string(), json_bool(sanitized_n > 0));
+            } else {
+                // Clean or warn-only: omit echoing original text back over the pipe to save bandwidth!
+                map.insert("sanitized_elements".to_string(), json_u64(0));
+                map.insert("modified".to_string(), json_bool(false));
+            }
+        }
+    }
+    val
 }
 
 pub fn run_scan_injection_command(target: &Path, max_bytes: Option<usize>) -> Result<JsonValue, String> {

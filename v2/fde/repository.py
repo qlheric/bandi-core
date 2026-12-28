@@ -76,6 +76,7 @@ COLD_ARTIFACT_DOMAINS_SHARED_VOLUME: tuple[str, ...] = ()
 
 _REPO_CACHE_LOCK = threading.Lock()
 _REPO_CACHE: dict[tuple[str, str], fde_pg_repo.PostgresStateRepository] = {}
+_DSN_HASH_CACHE: dict[str, str] = {}
 
 
 @runtime_checkable
@@ -202,7 +203,13 @@ def active_ha_repository(
         dsn = str(environ.get(fde_pg_repo.POSTGRES_DSN_ENV, "") or "").strip()
         if not dsn:
             raise fde_pg_repo.HaStorageError("missing_dsn", f"PostgreSQL 模式必须设置 {fde_pg_repo.POSTGRES_DSN_ENV}")
-        cache_key = ("postgres", hashlib.sha256(dsn.encode("utf-8")).hexdigest())
+        dsn_hash = _DSN_HASH_CACHE.get(dsn)
+        if dsn_hash is None:
+            dsn_hash = hashlib.sha256(dsn.encode("utf-8")).hexdigest()
+            if len(_DSN_HASH_CACHE) >= 32:
+                _DSN_HASH_CACHE.clear()
+            _DSN_HASH_CACHE[dsn] = dsn_hash
+        cache_key = ("postgres", dsn_hash)
         with _REPO_CACHE_LOCK:
             cached = _REPO_CACHE.get(cache_key)
             if cached is not None:
@@ -222,21 +229,21 @@ def active_ha_repository(
         return repo
     if backend == "sqlite_ha":
         explicit_path = str(environ.get(SQLITE_HA_PATH_ENV, "") or "").strip()
-        db_path = (
-            Path(explicit_path).resolve()
-            if explicit_path
-            else (Path(data_dir).resolve() / "fde" / ".ha_state.sqlite3")
-        )
-        cache_key = ("sqlite_ha", os.path.normcase(str(db_path)))
+        raw_db_str = explicit_path if explicit_path else os.path.join(str(data_dir), "fde", ".ha_state.sqlite3")
+        norm_db_key = os.path.normcase(os.path.abspath(raw_db_str))
+        cache_key = ("sqlite_ha", norm_db_key)
         with _REPO_CACHE_LOCK:
             cached = _REPO_CACHE.get(cache_key)
             if cached is not None:
                 return cached
-        repo = fde_pg_repo.PostgresStateRepository(dialect="sqlite", sqlite_path=db_path)
-        repo.ensure_schema()
-        with _REPO_CACHE_LOCK:
+            repo = fde_pg_repo.PostgresStateRepository(dialect="sqlite", sqlite_path=Path(norm_db_key))
+            try:
+                repo.ensure_schema()
+            except Exception:
+                repo.close()
+                raise
             _REPO_CACHE[cache_key] = repo
-        return repo
+            return repo
     raise fde_pg_repo.HaStorageError(
         "invalid_backend",
         f"不支持的 {fde_pg_repo.STORAGE_BACKEND_ENV}={backend!r}（仅支持 file、postgres 或 sqlite_ha）",

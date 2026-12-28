@@ -23,6 +23,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
+import time
 from typing import Any, Mapping
 
 from . import blob_store as fde_blob_store
@@ -371,18 +373,19 @@ def mutate_json_doc_cas(
     engagement_id: str,
     file_path: Path,
     mutator: Any,
-    max_retries: int = 6,
+    max_retries: int = 16,
     ensure_ascii: bool = False,
     indent: int | None = 2,
     sort_keys: bool = False,
     file_writer: Any = None,
 ) -> tuple[dict[str, Any], Any]:
-    """HA 跨 Pod 乐观锁 CAS 读-改-写原语（冲突自动重试，防止多 Pod 丢更新）；File-First 退化为单次读写。
+    """HA 跨 Pod 乐观锁 CAS 读-改-写原语（指数抖动退避防高并发活锁）；File-First 退化为单次读写。
 
     ``mutator(current_doc_or_none)`` 返回 ``(new_payload_dict, extra_result)``；
     若 ``new_payload_dict is None`` 则表示无需写入直接返回 ``(current_doc, extra_result)``。
     """
-    attempts = max(1, int(max_retries) + 1) if is_ha_mode(data_dir) else 1
+    ha = is_ha_mode(data_dir)
+    attempts = max(1, int(max_retries) + 1) if ha else 1
     for attempt in range(attempts):
         cur_doc, ver = read_json_doc_with_version(
             data_dir,
@@ -401,7 +404,7 @@ def mutate_json_doc_cas(
                 engagement_id=engagement_id,
                 file_path=file_path,
                 payload=new_payload,
-                expected_version=ver if is_ha_mode(data_dir) else None,
+                expected_version=ver if ha else None,
                 ensure_ascii=ensure_ascii,
                 indent=indent,
                 sort_keys=sort_keys,
@@ -410,6 +413,8 @@ def mutate_json_doc_cas(
             return dict(new_payload), extra
         except StateIoError as exc:
             if exc.code == "version_conflict" and attempt + 1 < attempts:
+                base_delay = min(0.05, 0.001 * (2 ** min(attempt, 6)))
+                time.sleep(base_delay * random.uniform(0.5, 1.5))
                 continue
             raise
     raise StateIoError("version_conflict", f"{namespace}/{doc_key} 并发写入冲突，超过最大重试次数")

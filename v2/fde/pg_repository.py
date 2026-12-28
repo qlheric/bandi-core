@@ -16,15 +16,17 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import hashlib
+import importlib
 import json
 from pathlib import Path
 import sqlite3
 import threading
 import uuid
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from . import events as fde_events
 from . import otel_genai_metrics
@@ -70,6 +72,70 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _pg_pipeline_supported() -> bool:
+    try:
+        mod = importlib.import_module("psycopg")
+        pipe_cls = getattr(mod, "Pipeline", None)
+        if pipe_cls is not None and callable(getattr(pipe_cls, "is_supported", None)):
+            return bool(pipe_cls.is_supported())
+    except ImportError:
+        return False
+    return False
+
+
+class _ReadBatchState:
+    """线程局部单次请求级 3 表只读快照（覆盖全量 51 持久域，不跨请求缓存，零陈旧读风险）。"""
+
+    __slots__ = (
+        "engagement_id",
+        "all_engagements",
+        "kv_by_key",
+        "kv_by_ns_eid",
+        "kv_by_ns",
+        "streams",
+        "event_rows_by_eid",
+    )
+
+    def __init__(self, *, engagement_id: str, all_engagements: bool) -> None:
+        self.engagement_id = engagement_id
+        self.all_engagements = all_engagements
+        self.kv_by_key: dict[tuple[str, str], tuple[str, int, str, str]] = {}
+        self.kv_by_ns_eid: dict[tuple[str, str], list[tuple[str, str, int, str, str]]] = {}
+        self.kv_by_ns: dict[str, list[tuple[str, str, int, str, str]]] = {}
+        self.streams: dict[tuple[str, str], list[tuple[int, str]]] = {}
+        self.event_rows_by_eid: dict[str, list[tuple[Any, ...]]] = {}
+
+    def covers_doc(self, namespace: str, doc_key: str) -> bool:
+        if namespace in LOGICAL_BACKUP_EXCLUDED_NAMESPACES:
+            return False
+        if self.all_engagements:
+            return True
+        if namespace == "team_operators":
+            return False
+        if namespace == "engagement":
+            return doc_key == self.engagement_id
+        return True
+
+    def covers_list(self, namespace: str, engagement_id: str) -> bool:
+        if namespace in LOGICAL_BACKUP_EXCLUDED_NAMESPACES:
+            return False
+        if self.all_engagements:
+            return True
+        if engagement_id in (self.engagement_id, "__global__"):
+            return True
+        return False
+
+    def covers_stream(self, engagement_id: str, run_id: str) -> bool:
+        if not run_id.startswith("stream:"):
+            return False
+        if self.all_engagements:
+            return True
+        return engagement_id == self.engagement_id
+
+    def covers_events(self, engagement_id: str) -> bool:
+        return self.all_engagements or engagement_id == self.engagement_id
+
+
 class PostgresStateRepository:
     """满足 StateRepository 协议的高可用关系型仓储（PostgreSQL Active-Active + 连接池 + 离线 SQLite 同构模式）。"""
 
@@ -95,6 +161,17 @@ class PostgresStateRepository:
         self._pool_timeouts: int = 0
         self._tx_lock = threading.Lock()
         self._active_tx_conns: set[int] = set()
+        self._uses_persistent_sqlite: bool = False
+        self._sqlite_local = threading.local()
+        self._sqlite_conns_lock = threading.Lock()
+        self._sqlite_conns: list[sqlite3.Connection] = []
+        self._batch_local = threading.local()
+        self._sql_count_lock = threading.Lock()
+        self._sql_exec_count: int = 0
+        self._pg_immutability_verified: bool | None = None
+        self._ha_event_state_lock = threading.Lock()
+        # eid -> (last_sequence, last_hash, validated_state)
+        self._ha_event_state_cache: dict[str, tuple[int, str, dict[str, Any]]] = {}
         self._pool_min_size = max(1, min(16, int(pool_min_size))) if pool_min_size is not None else _env_int(PG_POOL_MIN_ENV, 1, 1, 16)
         raw_max = int(pool_max_size) if pool_max_size is not None else _env_int(PG_POOL_MAX_ENV, 8, 1, 64)
         self._pool_max_size = max(self._pool_min_size, min(64, raw_max))
@@ -110,12 +187,15 @@ class PostgresStateRepository:
             if self._sqlite_path is None:
                 raise HaStorageError("invalid_config", "sqlite 同构模式必须提供 sqlite_path")
             self._sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+            self._uses_persistent_sqlite = True
             db_path_str = str(self._sqlite_path)
 
             def _open_sqlite() -> sqlite3.Connection:
                 conn = sqlite3.connect(db_path_str, timeout=15.0, isolation_level=None)
-                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA busy_timeout = 15000")
                 conn.execute("PRAGMA synchronous = NORMAL")
+                conn.execute("PRAGMA temp_store = MEMORY")
+                conn.execute("PRAGMA cache_size = -16000")
                 return conn
 
             self._connect_fn = _open_sqlite
@@ -128,19 +208,159 @@ class PostgresStateRepository:
                 min_size=self._pool_min_size,
                 max_size=self._pool_max_size,
                 timeout_s=self._pool_timeout_s,
+                statement_timeout_ms=self._statement_timeout_ms,
             )
             self._connect_fn = lambda: _default_pg_connect(dsn_val)
         self._ph = "%s" if self.dialect == "postgres" else "?"
 
     def close(self) -> None:
-        """关闭连接池（幂等，释放 PG 连接避免进程/测试退出泄露）。"""
+        """关闭连接池与全部线程局部 SQLite 持久连接（幂等，防止 Windows 文件句柄残留）。"""
         pool = self._pool
         self._pool = None
         if pool is not None:
             try:
                 pool.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _ = exc
+        with self._sqlite_conns_lock:
+            conns = list(self._sqlite_conns)
+            self._sqlite_conns.clear()
+        self._sqlite_local = threading.local()
+        for sc in conns:
+            try:
+                sc.close()
+            except sqlite3.Error as exc:
+                _ = exc
+
+    def _bump_sql_count(self, n: int = 1) -> None:
+        with self._sql_count_lock:
+            self._sql_exec_count += n
+
+    @property
+    def sql_query_count(self) -> int:
+        with self._sql_count_lock:
+            return self._sql_exec_count
+
+    def reset_sql_query_count(self) -> None:
+        with self._sql_count_lock:
+            self._sql_exec_count = 0
+
+    def _clear_thread_batch(self) -> None:
+        self._batch_local.batch = None
+
+    def _active_batch(self) -> _ReadBatchState | None:
+        return getattr(self._batch_local, "batch", None)
+
+    @contextlib.contextmanager
+    def scoped_read_batch(
+        self,
+        *,
+        engagement_id: str = "",
+        all_engagements: bool = False,
+    ) -> Iterator[None]:
+        """单次请求级 3 表只读批量预取（覆盖全量 51 域；嵌套调用零成本复用外层批次；退出自动销毁）。"""
+        clean_eid = fde_store.validate_safe_id(engagement_id, "engagement_id") if engagement_id else ""
+        existing = self._active_batch()
+        if existing is not None:
+            if existing.all_engagements or (clean_eid and existing.engagement_id == clean_eid):
+                yield
+                return
+
+        batch = _ReadBatchState(engagement_id=clean_eid, all_engagements=bool(all_engagements or not clean_eid))
+        excluded = tuple(sorted(LOGICAL_BACKUP_EXCLUDED_NAMESPACES))
+        if batch.all_engagements:
+            q_kv = self._sql(
+                "SELECT namespace, doc_key, engagement_id, payload_json, version, sha256, updated_at "
+                "FROM bandi_kv_documents "
+                "WHERE namespace NOT IN (?, ?, ?, ?, ?, ?) "
+                "ORDER BY namespace ASC, doc_key ASC"
+            )
+            p_kv: tuple[Any, ...] = excluded
+            q_st = self._sql(
+                "SELECT engagement_id, run_id, seq, payload_json "
+                "FROM bandi_run_events WHERE run_id LIKE ? "
+                "ORDER BY engagement_id ASC, run_id ASC, seq ASC"
+            )
+            p_st: tuple[Any, ...] = ("stream:%",)
+            q_ev = self._sql(
+                "SELECT engagement_id, sequence, event_id, event_type, actor, occurred_at, "
+                "payload_json, prev_hash, hash "
+                "FROM bandi_event_chain ORDER BY engagement_id ASC, sequence ASC"
+            )
+            p_ev: tuple[Any, ...] = ()
+        else:
+            q_kv = self._sql(
+                "SELECT namespace, doc_key, engagement_id, payload_json, version, sha256, updated_at "
+                "FROM bandi_kv_documents WHERE engagement_id IN (?, ?) "
+                "ORDER BY namespace ASC, doc_key ASC"
+            )
+            p_kv = (clean_eid, "__global__")
+            q_st = self._sql(
+                "SELECT engagement_id, run_id, seq, payload_json "
+                "FROM bandi_run_events WHERE engagement_id = ? AND run_id LIKE ? "
+                "ORDER BY run_id ASC, seq ASC"
+            )
+            p_st = (clean_eid, "stream:%")
+            q_ev = self._sql(
+                "SELECT engagement_id, sequence, event_id, event_type, actor, occurred_at, "
+                "payload_json, prev_hash, hash "
+                "FROM bandi_event_chain WHERE engagement_id = ? ORDER BY sequence ASC"
+            )
+            p_ev = (clean_eid,)
+
+        conn = self._open_read()
+        try:
+            use_pipe = (
+                self.dialect == "postgres"
+                and callable(getattr(conn, "pipeline", None))
+                and _pg_pipeline_supported()
+            )
+            if use_pipe:
+                with conn.pipeline():
+                    with conn.cursor() as c1, conn.cursor() as c2, conn.cursor() as c3:
+                        c1.execute(q_kv, p_kv)
+                        c2.execute(q_st, p_st)
+                        c3.execute(q_ev, p_ev)
+                        kv_rows = c1.fetchall()
+                        st_rows = c2.fetchall()
+                        ev_rows = c3.fetchall()
+            else:
+                cur = conn.cursor()
+                cur.execute(q_kv, p_kv)
+                kv_rows = cur.fetchall()
+                cur.execute(q_st, p_st)
+                st_rows = cur.fetchall()
+                cur.execute(q_ev, p_ev)
+                ev_rows = cur.fetchall()
+            self._bump_sql_count(3)
+        finally:
+            self._close_read(conn)
+
+        for r in kv_rows:
+            ns_v = str(r[0])
+            dk_v = str(r[1])
+            eid_v = str(r[2])
+            raw_v = str(r[3])
+            ver_v = int(r[4])
+            sha_v = str(r[5])
+            upd_v = str(r[6])
+            batch.kv_by_key[(ns_v, dk_v)] = (raw_v, ver_v, sha_v, upd_v)
+            entry = (dk_v, raw_v, ver_v, sha_v, upd_v)
+            batch.kv_by_ns_eid.setdefault((ns_v, eid_v), []).append(entry)
+            batch.kv_by_ns.setdefault(ns_v, []).append(entry)
+
+        for r in st_rows:
+            batch.streams.setdefault((str(r[0]), str(r[1])), []).append((int(r[2]), str(r[3])))
+
+        for r in ev_rows:
+            batch.event_rows_by_eid.setdefault(str(r[0]), []).append(tuple(r))
+
+        prev = existing
+        self._batch_local.batch = batch
+        try:
+            yield
+        finally:
+            self._batch_local.batch = prev
 
     def pool_stats(self) -> dict[str, Any]:
         """返回低基数脱敏连接池态势并同步刷新 Prometheus 指标。"""
@@ -200,7 +420,15 @@ class PostgresStateRepository:
                         f"PostgreSQL 连接池繁忙（max={self._pool_max_size}，等待超 {self._pool_timeout_s}s）",
                     ) from None
                 raise
-            self.pool_stats()
+            return conn
+        if self._uses_persistent_sqlite:
+            conn = getattr(self._sqlite_local, "conn", None)
+            if conn is not None:
+                return conn
+            conn = self._connect_fn()
+            self._sqlite_local.conn = conn
+            with self._sqlite_conns_lock:
+                self._sqlite_conns.append(conn)
             return conn
         return self._connect_fn()
 
@@ -209,44 +437,61 @@ class PostgresStateRepository:
             try:
                 if rollback_if_pooled:
                     conn.rollback()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _ = exc
             try:
                 self._pool.putconn(conn)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                _ = exc
                 try:
                     conn.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as close_exc:  # noqa: BLE001
+                    _ = close_exc
+            return
+        if self._uses_persistent_sqlite:
+            try:
+                if getattr(conn, "in_transaction", False):
+                    conn.rollback()
+            except sqlite3.Error as exc:
+                _ = exc
             return
         try:
             conn.close()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _ = exc
 
     def _apply_local_timeouts(self, cur: Any) -> None:
-        """PostgreSQL 下强制事务级 statement_timeout（is_local=true，归还连接池绝不污染状态）。"""
+        """PostgreSQL 非池化直连模式下强制事务级 statement_timeout。"""
         if self.dialect == "postgres":
             cur.execute("SELECT set_config('statement_timeout', %s, true)", (f"{self._statement_timeout_ms}ms",))
 
     def _open_tx(self) -> Any:
+        self._clear_thread_batch()
         conn = self._acquire_conn()
         if self.dialect == "sqlite":
             conn.execute("BEGIN IMMEDIATE")
         elif self.dialect == "postgres":
-            try:
-                with conn.cursor() as cur:
-                    self._apply_local_timeouts(cur)
-            except Exception:
-                self._release_conn(conn, rollback_if_pooled=True)
-                raise
+            if self._pool is not None:
+                try:
+                    if getattr(conn, "autocommit", False):
+                        conn.autocommit = False
+                except Exception:
+                    self._release_conn(conn, rollback_if_pooled=True)
+                    raise
+            else:
+                try:
+                    with conn.cursor() as cur:
+                        self._apply_local_timeouts(cur)
+                except Exception:
+                    self._release_conn(conn, rollback_if_pooled=True)
+                    raise
         with self._tx_lock:
             self._active_tx_conns.add(id(conn))
         return conn
 
     def _open_read(self) -> Any:
         conn = self._acquire_conn()
-        if self.dialect == "postgres":
+        if self.dialect == "postgres" and self._pool is None:
             try:
                 with conn.cursor() as cur:
                     self._apply_local_timeouts(cur)
@@ -256,6 +501,9 @@ class PostgresStateRepository:
         return conn
 
     def _close_read(self, conn: Any) -> None:
+        if self.dialect == "postgres" and self._pool is not None and getattr(conn, "autocommit", False):
+            self._release_conn(conn, rollback_if_pooled=False)
+            return
         self._release_conn(conn, rollback_if_pooled=True)
 
     def _pg_xact_lock(self, cur: Any, lock_key: str) -> None:
@@ -276,12 +524,17 @@ class PostgresStateRepository:
                 except Exception:
                     try:
                         conn.rollback()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as rb_exc:  # noqa: BLE001
+                        _ = rb_exc
                     raise
             else:
                 conn.rollback()
         finally:
+            if self.dialect == "postgres" and self._pool is not None:
+                try:
+                    conn.autocommit = True
+                except Exception as ac_exc:  # noqa: BLE001
+                    _ = ac_exc
             self._release_conn(conn, rollback_if_pooled=False)
 
     def _pg_schema_ready(self, cur: Any) -> tuple[bool, set[str], bool]:
@@ -342,6 +595,14 @@ class PostgresStateRepository:
                         "bandi_run_events",
                     ],
                 }
+
+        if self.dialect == "sqlite":
+            # 仅在建表阶段开启一次 WAL 模式（持久化在 DB 头），避免多线程并发建连抢库头锁
+            w_conn = self._acquire_conn()
+            try:
+                w_conn.execute("PRAGMA journal_mode = WAL")
+            finally:
+                self._release_conn(w_conn)
 
         conn = self._open_tx()
         try:
@@ -460,6 +721,18 @@ class PostgresStateRepository:
             raise
 
     def _get_doc(self, namespace: str, doc_key: str) -> tuple[dict[str, Any], int, str] | None:
+        batch = self._active_batch()
+        if batch is not None and batch.covers_doc(namespace, doc_key):
+            hit = batch.kv_by_key.get((namespace, doc_key))
+            if hit is None:
+                return None
+            raw_text, ver, stored_sha, _upd = hit
+            if _sha256_text(raw_text) != stored_sha:
+                otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="get_doc", status="error")
+                raise HaStorageError("corrupt", f"{namespace}/{doc_key} 存储校验和被篡改")
+            otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="get_doc", status="ok")
+            return json.loads(raw_text), ver, stored_sha
+
         conn = self._open_read()
         try:
             cur = conn.cursor()
@@ -470,6 +743,7 @@ class PostgresStateRepository:
                 ),
                 (namespace, doc_key),
             )
+            self._bump_sql_count(1)
             row = cur.fetchone()
         finally:
             self._close_read(conn)
@@ -638,28 +912,40 @@ class PostgresStateRepository:
         skip_corrupt: bool = False,
     ) -> list[tuple[str, dict[str, Any]]]:
         """按 doc_key 升序列出指定命名空间下全部已校验文档。"""
-        conn = self._open_read()
-        try:
-            cur = conn.cursor()
-            if engagement_id:
-                cur.execute(
-                    self._sql(
-                        "SELECT doc_key, payload_json, sha256 FROM bandi_kv_documents "
-                        "WHERE namespace = ? AND engagement_id = ? ORDER BY doc_key ASC"
-                    ),
-                    (str(namespace), str(engagement_id)),
-                )
-            else:
-                cur.execute(
-                    self._sql(
-                        "SELECT doc_key, payload_json, sha256 FROM bandi_kv_documents "
-                        "WHERE namespace = ? ORDER BY doc_key ASC"
-                    ),
-                    (str(namespace),),
-                )
-            rows = cur.fetchall()
-        finally:
-            self._close_read(conn)
+        ns_str = str(namespace)
+        eid_str = str(engagement_id)
+        batch = self._active_batch()
+        if batch is not None and batch.covers_list(ns_str, eid_str):
+            raw_entries = (
+                batch.kv_by_ns_eid.get((ns_str, eid_str), ())
+                if eid_str
+                else batch.kv_by_ns.get(ns_str, ())
+            )
+            rows: Sequence[tuple[Any, ...]] = [(dk, raw_s, sha_s) for dk, raw_s, _v, sha_s, _u in raw_entries]
+        else:
+            conn = self._open_read()
+            try:
+                cur = conn.cursor()
+                if eid_str:
+                    cur.execute(
+                        self._sql(
+                            "SELECT doc_key, payload_json, sha256 FROM bandi_kv_documents "
+                            "WHERE namespace = ? AND engagement_id = ? ORDER BY doc_key ASC"
+                        ),
+                        (ns_str, eid_str),
+                    )
+                else:
+                    cur.execute(
+                        self._sql(
+                            "SELECT doc_key, payload_json, sha256 FROM bandi_kv_documents "
+                            "WHERE namespace = ? ORDER BY doc_key ASC"
+                        ),
+                        (ns_str,),
+                    )
+                self._bump_sql_count(1)
+                rows = cur.fetchall()
+            finally:
+                self._close_read(conn)
         out: list[tuple[str, dict[str, Any]]] = []
         for dkey, raw_text, stored_sha in rows:
             raw_str = str(raw_text)
@@ -761,19 +1047,27 @@ class PostgresStateRepository:
         customer: str = "",
         q: str = "",
     ) -> list[dict[str, Any]]:
-        conn = self._open_read()
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                self._sql(
-                    "SELECT payload_json, version, sha256, updated_at FROM bandi_kv_documents "
-                    "WHERE namespace = ? ORDER BY doc_key ASC"
-                ),
-                ("engagement",),
-            )
-            rows = cur.fetchall()
-        finally:
-            self._close_read(conn)
+        batch = self._active_batch()
+        if batch is not None and batch.all_engagements:
+            rows: Sequence[tuple[Any, ...]] = [
+                (raw_s, ver_v, sha_s, upd_s)
+                for _dk, raw_s, ver_v, sha_s, upd_s in batch.kv_by_ns.get("engagement", ())
+            ]
+        else:
+            conn = self._open_read()
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    self._sql(
+                        "SELECT payload_json, version, sha256, updated_at FROM bandi_kv_documents "
+                        "WHERE namespace = ? ORDER BY doc_key ASC"
+                    ),
+                    ("engagement",),
+                )
+                self._bump_sql_count(1)
+                rows = cur.fetchall()
+            finally:
+                self._close_read(conn)
         needle = str(q or "").strip().lower()
         out: list[dict[str, Any]] = []
         for raw_text, ver, sha, upd in rows:
@@ -1004,6 +1298,26 @@ class PostgresStateRepository:
 
     def load_event_chain(self, engagement_id: str) -> list[dict[str, Any]]:
         eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        batch = self._active_batch()
+        if batch is not None and batch.covers_events(eid):
+            out_b: list[dict[str, Any]] = []
+            for r in batch.event_rows_by_eid.get(eid, ()):
+                # batch tuple layout: (engagement_id, sequence, event_id, event_type, actor, occurred_at, payload_json, prev_hash, hash)
+                out_b.append(
+                    {
+                        "sequence": int(r[1]),
+                        "event_id": str(r[2]),
+                        "engagement_id": str(r[0]),
+                        "event_type": str(r[3]),
+                        "actor": str(r[4]),
+                        "occurred_at": str(r[5]),
+                        "payload": json.loads(str(r[6])),
+                        "prev_hash": str(r[7]),
+                        "hash": str(r[8]),
+                    }
+                )
+            return out_b
+
         conn = self._open_read()
         try:
             cur = conn.cursor()
@@ -1015,6 +1329,7 @@ class PostgresStateRepository:
                 ),
                 (eid,),
             )
+            self._bump_sql_count(1)
             rows = cur.fetchall()
         finally:
             self._close_read(conn)
@@ -1035,13 +1350,58 @@ class PostgresStateRepository:
             )
         return out
 
+    def probe_pg_event_chain_immutability(self, *, force_refresh: bool = False) -> bool:
+        """探测 PostgreSQL `bandi_event_chain` 是否具备 BEFORE UPDATE/DELETE 不可变触发器且当前用户无改删权限。"""
+        if self.dialect != "postgres":
+            return False
+        if not force_refresh and self._pg_immutability_verified is not None:
+            return self._pg_immutability_verified
+        verified = False
+        conn = self._open_read()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT EXISTS ("
+                "  SELECT 1 FROM pg_trigger t "
+                "  JOIN pg_class c ON c.oid = t.tgrelid "
+                "  JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "  WHERE n.nspname = current_schema() "
+                "    AND c.relname = 'bandi_event_chain' "
+                "    AND NOT t.tgisinternal "
+                "    AND t.tgenabled <> 'D' "
+                "    AND (t.tgtype & 2) <> 0 "
+                "    AND ((t.tgtype & 8) <> 0 AND (t.tgtype & 16) <> 0)"
+                "), "
+                "NOT has_table_privilege(current_user, 'bandi_event_chain', 'UPDATE'), "
+                "NOT has_table_privilege(current_user, 'bandi_event_chain', 'DELETE')"
+            )
+            row = cur.fetchone()
+            if row is not None:
+                verified = bool(row[0]) and bool(row[1]) and bool(row[2])
+        except Exception as exc:  # noqa: BLE001
+            _ = exc
+            verified = False
+        finally:
+            self._close_read(conn)
+        self._pg_immutability_verified = verified
+        return verified
+
+    def _can_use_o1_event_append(self) -> bool:
+        mode = fde_events.event_verify_mode()
+        if mode == "strict":
+            return False
+        if mode == "trigger_verified":
+            return True
+        return self.dialect == "postgres" and self.probe_pg_event_chain_immutability()
+
     def append_validated_event(
         self,
         engagement_id: str,
-        builder_fn: Callable[[list[dict[str, Any]]], dict[str, Any]],
+        builder_fn: Callable[..., dict[str, Any]],
     ) -> dict[str, Any]:
-        """在单 ACID 行锁事务内执行领域语义校验并原子追加事件哈希链（与 events.py 单一真相源）。"""
+        """在单 ACID 行锁事务内执行领域语义校验并原子追加事件哈希链（支持门控 O(1) 检查点与全链降级）。"""
         eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
+        use_o1 = self._can_use_o1_event_append()
         conn = self._open_tx()
         try:
             cur = conn.cursor()
@@ -1054,30 +1414,52 @@ class PostgresStateRepository:
                 (eid,),
             )
             head = cur.fetchone()
-            cur.execute(
-                self._sql(
-                    "SELECT sequence, event_id, engagement_id, event_type, actor, occurred_at, "
-                    "payload_json, prev_hash, hash "
-                    "FROM bandi_event_chain WHERE engagement_id = ? ORDER BY sequence ASC"
-                ),
-                (eid,),
-            )
-            rows = cur.fetchall()
-            existing: list[dict[str, Any]] = [
-                {
-                    "sequence": int(r[0]),
-                    "event_id": str(r[1]),
-                    "engagement_id": str(r[2]),
-                    "event_type": str(r[3]),
-                    "actor": str(r[4]),
-                    "occurred_at": str(r[5]),
-                    "payload": json.loads(str(r[6])),
-                    "prev_hash": str(r[7]),
-                    "hash": str(r[8]),
-                }
-                for r in rows
-            ]
-            record = builder_fn(existing)
+            head_seq = int(head[0]) if head is not None else 0
+            head_hash = str(head[1]) if head is not None else fde_events.ZERO_HASH
+
+            cached_state: dict[str, Any] | None = None
+            if use_o1:
+                if head is None or head_seq == 0:
+                    cached_state = fde_events._new_state(eid)
+                else:
+                    with self._ha_event_state_lock:
+                        hit = self._ha_event_state_cache.get(eid)
+                        if hit is not None and hit[0] == head_seq and hit[1] == head_hash:
+                            cached_state = fde_events._clone_state(hit[2])
+
+            if cached_state is not None:
+                record = builder_fn([], cached_state)
+                final_state = cached_state
+            else:
+                cur.execute(
+                    self._sql(
+                        "SELECT sequence, event_id, engagement_id, event_type, actor, occurred_at, "
+                        "payload_json, prev_hash, hash "
+                        "FROM bandi_event_chain WHERE engagement_id = ? ORDER BY sequence ASC"
+                    ),
+                    (eid,),
+                )
+                rows = cur.fetchall()
+                existing: list[dict[str, Any]] = [
+                    {
+                        "sequence": int(r[0]),
+                        "event_id": str(r[1]),
+                        "engagement_id": str(r[2]),
+                        "event_type": str(r[3]),
+                        "actor": str(r[4]),
+                        "occurred_at": str(r[5]),
+                        "payload": json.loads(str(r[6])),
+                        "prev_hash": str(r[7]),
+                        "hash": str(r[8]),
+                    }
+                    for r in rows
+                ]
+                final_state = fde_events._validate_events(eid, existing)
+                try:
+                    record = builder_fn(existing, final_state)
+                except TypeError:
+                    record = builder_fn(existing)
+                    final_state = None
             next_seq = int(record["sequence"])
             rec_hash = str(record["hash"])
             cur.execute(
@@ -1115,6 +1497,11 @@ class PostgresStateRepository:
                     (next_seq, rec_hash, eid),
                 )
             self._close_tx(conn, commit=True)
+            if use_o1 and final_state is not None:
+                with self._ha_event_state_lock:
+                    if len(self._ha_event_state_cache) >= 256 and eid not in self._ha_event_state_cache:
+                        self._ha_event_state_cache.clear()
+                    self._ha_event_state_cache[eid] = (next_seq, rec_hash, fde_events._clone_state(final_state))
             otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="append_event", status="ok")
             return record
         except Exception:
@@ -1349,19 +1736,26 @@ class PostgresStateRepository:
         eid = str(engagement_id or "").strip()
         rid = str(run_id or "").strip()
         cursor = max(0, int(after_seq))
-        conn = self._open_read()
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                self._sql(
-                    "SELECT seq, payload_json FROM bandi_run_events "
-                    "WHERE engagement_id = ? AND run_id = ? AND seq > ? ORDER BY seq ASC"
-                ),
-                (eid, rid, cursor),
-            )
-            rows = cur.fetchall()
-        finally:
-            self._close_read(conn)
+        batch = self._active_batch()
+        if batch is not None and batch.covers_stream(eid, rid):
+            rows: Sequence[tuple[int, str]] = [
+                (s_v, raw_j) for s_v, raw_j in batch.streams.get((eid, rid), ()) if s_v > cursor
+            ]
+        else:
+            conn = self._open_read()
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    self._sql(
+                        "SELECT seq, payload_json FROM bandi_run_events "
+                        "WHERE engagement_id = ? AND run_id = ? AND seq > ? ORDER BY seq ASC"
+                    ),
+                    (eid, rid, cursor),
+                )
+                self._bump_sql_count(1)
+                rows = cur.fetchall()
+            finally:
+                self._close_read(conn)
         out: list[dict[str, Any]] = []
         last_seq = cursor
         for seq_val, raw_json in rows:

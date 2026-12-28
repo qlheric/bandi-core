@@ -23,9 +23,11 @@ mod injection_scan;
 mod json_util;
 mod log_scan;
 mod pii_scan;
+mod serve_stdio;
 mod sha256;
 mod support_bundle;
 mod wasm_sandbox;
+mod workspace_search;
 mod zip_verify;
 
 use std::collections::BTreeMap;
@@ -36,7 +38,7 @@ use std::process;
 
 use json_util::{json_bool, json_str, JsonValue};
 
-const VERSION: &str = "2.3.0";
+const VERSION: &str = "3.0.0";
 
 fn emit_json(val: &JsonValue) {
     println!("{}", val.to_canonical_json());
@@ -289,6 +291,58 @@ fn main() {
             match injection_scan::run_scan_injection_command(&target, max_bytes) {
                 Ok(val) => emit_json(&val),
                 Err(msg) => emit_error("scan_injection_error", &msg),
+            }
+        }
+        "search-workspace" => {
+            let target = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| emit_error("usage", "缺少工作区路径参数"));
+            let flags = &args[2..];
+            let query = parse_str_flag(flags, "--query")
+                .unwrap_or_else(|| emit_error("usage", "缺少 --query 参数"));
+            let case_sensitive = has_flag(flags, "--case-sensitive");
+            let max_files = parse_usize_flag(flags, "--max-files");
+            let max_matches = parse_usize_flag(flags, "--max-matches");
+            match workspace_search::run_search_workspace_command(
+                &target,
+                query,
+                case_sensitive,
+                max_files,
+                max_matches,
+            ) {
+                Ok(val) => emit_json(&val),
+                Err(msg) => emit_error("search_error", &msg),
+            }
+        }
+        "list-symbols" => {
+            let target = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| emit_error("usage", "缺少工作区路径参数"));
+            let flags = &args[2..];
+            let max_files = parse_usize_flag(flags, "--max-files");
+            let max_symbols = parse_usize_flag(flags, "--max-symbols");
+            match workspace_search::run_list_symbols_command(&target, max_files, max_symbols) {
+                Ok(val) => emit_json(&val),
+                Err(msg) => emit_error("symbols_error", &msg),
+            }
+        }
+        "hash-fingerprint" => {
+            let target = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| emit_error("usage", "缺少 engagements 目录参数"));
+            let cap = parse_usize_flag(&args[2..], "--max-content-bytes").map(|n| n as u64);
+            match workspace_search::run_hash_fingerprint_command(&target, cap) {
+                Ok(val) => emit_json(&val),
+                Err(msg) => emit_error("fingerprint_error", &msg),
+            }
+        }
+        "serve-stdio" => {
+            let mode = serve_stdio::WorkerMode::from_str_opt(parse_str_flag(&args[1..], "--mode"));
+            if let Err(err) = serve_stdio::run_serve_stdio(mode, VERSION) {
+                emit_error("serve_stdio_error", &format!("常驻管道异常退出：{}", err));
             }
         }
         other => emit_error("unknown_command", &format!("未知子命令：{}", other)),
