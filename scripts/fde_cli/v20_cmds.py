@@ -8,12 +8,26 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from v2.fde import ac_worker as fde_ac_worker
-from v2.fde import context_ledger as fde_ctx
-from v2.fde import repo_intake as fde_repo_intake
-from v2.fde import worker_runtime as fde_worker_rt
+from .common import emit, lazy_module
 
-from .common import emit
+fde_ac_worker = lazy_module("v2.fde.ac_worker")
+fde_ctx = lazy_module("v2.fde.context_ledger")
+fde_repo_intake = lazy_module("v2.fde.repo_intake")
+fde_worker_rt = lazy_module("v2.fde.worker_runtime")
+
+# 内联轻量参数枚举（与 v2.fde.context_ledger / ac_worker / repo_intake 同步，避免 --help 触发重模块导入）
+_MAX_SCAN_FILES = 600
+_FACT_CATEGORIES: tuple[str, ...] = ("terminology", "business_rule", "constraint", "workflow")
+_QUESTION_SEVERITIES: tuple[str, ...] = ("normal", "high")
+_INTERFACE_PROTOCOLS: tuple[str, ...] = ("rest", "mcp", "sql_readonly", "file", "queue", "other")
+_INTERFACE_ACCESS_MODES: tuple[str, ...] = ("read_only", "write_action")
+_DATA_LEVELS: tuple[str, ...] = ("L1", "L2", "L3")
+_EXECUTION_MODES: tuple[str, ...] = (
+    "deterministic_workspace_check",
+    "local_readonly_loop",
+    "external_cli_receipt",
+)
+_REVIEW_DECISIONS: tuple[str, ...] = ("approved", "rejected")
 
 
 def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
@@ -22,14 +36,14 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_ir.add_argument("--repo", required=True, help="目标本地只读仓库目录路径")
     p_ir.add_argument("--apply", action="store_true", default=False, help="将去重候选写入 context-ledger.json（绝不自动锁 ARD）")
     p_ir.add_argument("--actor", default="fde@local")
-    p_ir.add_argument("--max-files", type=int, default=fde_repo_intake.MAX_SCAN_FILES)
+    p_ir.add_argument("--max-files", type=int, default=_MAX_SCAN_FILES)
 
     p_cs = sub.add_parser("context-show", parents=[common], help="查看项目四层业务上下文与三态台账摘要")
     p_cs.add_argument("engagement")
 
     p_cf = sub.add_parser("context-add-fact", parents=[common], help="登记一条带依据的业务事实（现有事实）")
     p_cf.add_argument("engagement")
-    p_cf.add_argument("--category", default="business_rule", choices=fde_ctx.FACT_CATEGORIES)
+    p_cf.add_argument("--category", default="business_rule", choices=_FACT_CATEGORIES)
     p_cf.add_argument("--statement", required=True)
     p_cf.add_argument("--source", action="append", default=[])
     p_cf.add_argument("--ac", action="append", default=[])
@@ -46,7 +60,7 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_cq.add_argument("engagement")
     p_cq.add_argument("--question", required=True)
     p_cq.add_argument("--owner", default="client_dri")
-    p_cq.add_argument("--severity", default="normal", choices=fde_ctx.QUESTION_SEVERITIES)
+    p_cq.add_argument("--severity", default="normal", choices=_QUESTION_SEVERITIES)
     p_cq.add_argument("--ac", action="append", default=[])
     p_cq.add_argument("--actor", default="fde@local")
 
@@ -62,9 +76,9 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_ci.add_argument("engagement")
     p_ci.add_argument("--system", required=True)
     p_ci.add_argument("--ref", required=True)
-    p_ci.add_argument("--protocol", default="rest", choices=fde_ctx.INTERFACE_PROTOCOLS)
-    p_ci.add_argument("--access-mode", default="read_only", choices=fde_ctx.INTERFACE_ACCESS_MODES)
-    p_ci.add_argument("--data-level", default="L2", choices=fde_ctx.DATA_LEVELS)
+    p_ci.add_argument("--protocol", default="rest", choices=_INTERFACE_PROTOCOLS)
+    p_ci.add_argument("--access-mode", default="read_only", choices=_INTERFACE_ACCESS_MODES)
+    p_ci.add_argument("--data-level", default="L2", choices=_DATA_LEVELS)
     p_ci.add_argument("--approval-policy", default="")
     p_ci.add_argument("--notes", default="")
     p_ci.add_argument("--actor", default="fde@local")
@@ -80,7 +94,7 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_ad = sub.add_parser("ac-dispatch", parents=[common], help="装配四层上下文并按 AC 派发受控 AI 员工执行（v2.0.0）")
     p_ad.add_argument("engagement")
     p_ad.add_argument("--ac", required=True, help="目标 AC ID")
-    p_ad.add_argument("--mode", default="deterministic_workspace_check", choices=fde_ac_worker.EXECUTION_MODES)
+    p_ad.add_argument("--mode", default="deterministic_workspace_check", choices=_EXECUTION_MODES)
     p_ad.add_argument("--role", default="builder")
     p_ad.add_argument("--instruction", default="")
     p_ad.add_argument("--workspace", default="")
@@ -92,7 +106,7 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_ar = sub.add_parser("ac-review", parents=[common], help="对 AC 执行记录进行跨模型家族 + 独立复核人 SoD 复核")
     p_ar.add_argument("engagement")
     p_ar.add_argument("run_id")
-    p_ar.add_argument("--decision", required=True, choices=fde_ac_worker.REVIEW_DECISIONS)
+    p_ar.add_argument("--decision", required=True, choices=_REVIEW_DECISIONS)
     p_ar.add_argument("--note", required=True)
     p_ar.add_argument("--reviewer", required=True, help="独立复核人标识（不可与派单人相同）")
     p_ar.add_argument("--reviewer-agent", default="")
@@ -115,7 +129,7 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_js = sub.add_parser("ac-job-start", parents=[common], help="异步投递 AC 级 AI 员工有界后台作业（Phase 3）")
     p_js.add_argument("engagement")
     p_js.add_argument("--ac", required=True, help="目标 AC ID")
-    p_js.add_argument("--mode", default="deterministic_workspace_check", choices=fde_ac_worker.EXECUTION_MODES)
+    p_js.add_argument("--mode", default="deterministic_workspace_check", choices=_EXECUTION_MODES)
     p_js.add_argument("--role", default="builder")
     p_js.add_argument("--instruction", default="")
     p_js.add_argument("--workspace", default="")

@@ -1,8 +1,24 @@
 import { useEffect, useRef, useState } from 'react'
-import { useReducedMotion } from 'motion/react'
+
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  })
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const onChange = () => setReduced(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+
+  return reduced
+}
 
 /**
- * 客户门户等宽滚数原语（tabular-nums + 轻量 rAF 缓出）：
+ * 客户门户等宽滚数原语（零外部动效依赖，tabular-nums + 轻量 rAF 缓出）：
  * - 首次挂载直接落定终值，零 CLS 与静置零重渲染；
  * - reduced-motion 开启时瞬时切值。
  */
@@ -17,7 +33,7 @@ export function NumberTicker({
   suffix?: string
   className?: string
 }) {
-  const reduced = useReducedMotion()
+  const reduced = usePrefersReducedMotion()
   const [display, setDisplay] = useState(value)
   const currentRef = useRef(value)
 

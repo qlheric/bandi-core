@@ -762,8 +762,25 @@ dialog.portal-dialog[open]::backdrop {
   50% { transform: translateX(4px); }
   75% { transform: translateX(-2px); }
 }
+@keyframes portal-flash-in {
+  from { opacity: 0; transform: translateY(-8px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes portal-stage-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
 
 @media (prefers-reduced-motion: no-preference) {
+  .sliding-indicator.is-animated {
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), height 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .flash-enter {
+    animation: portal-flash-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .portal-stage-enter {
+    animation: portal-stage-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
   .dropzone.is-dragging {
     animation: dropzone-breathe 1.2s ease-in-out infinite;
   }

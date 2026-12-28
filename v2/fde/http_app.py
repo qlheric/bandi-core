@@ -562,9 +562,14 @@ class FdeHandler(BaseHTTPRequestHandler):
             )
             is_readonly_diagnostic_post = (
                 method == "POST"
-                and len(parts) == 6
-                and parts[:3] == ["api", "fde", "engagements"]
-                and parts[4:] in (["copilot", "ask"], ["tools", "run"])
+                and (
+                    (
+                        len(parts) == 6
+                        and parts[:3] == ["api", "fde", "engagements"]
+                        and parts[4:] in (["copilot", "ask"], ["tools", "run"])
+                    )
+                    or parts == ["api", "fde", "portfolio", "copilot", "ask"]
+                )
             )
             if not actor.can_write and not (
                 ((is_ac_review_route or is_trail_review_route) and actor.role == "reviewer")
@@ -673,6 +678,8 @@ class FdeHandler(BaseHTTPRequestHandler):
         )
 
     def _serve_fde_ui(self, relative: str = "") -> None:
+        from v2.fde import static_assets as static_assets_mod
+
         root = self.app.fde_ui_dist.resolve()
         target = (root / (relative or "index.html")).resolve()
         if root not in target.parents and target != root:
@@ -680,8 +687,14 @@ class FdeHandler(BaseHTTPRequestHandler):
             return
         if not target.is_file():
             target = root / "index.html"
+        req_headers = getattr(self, "headers", None)
         try:
-            body = target.read_bytes()
+            resolved_resp = static_assets_mod.resolve_static_response(
+                root,
+                target,
+                accept_encoding=str(req_headers.get("Accept-Encoding") or "") if req_headers is not None else "",
+                if_none_match=str(req_headers.get("If-None-Match") or "") if req_headers is not None else "",
+            )
         except OSError:
             self._send_error(404, "FDE UI 未构建：先运行 fde-ui/npm run build")
             return
@@ -689,12 +702,44 @@ class FdeHandler(BaseHTTPRequestHandler):
         content_type = {
             ".html": "text/html; charset=utf-8",
             ".js": "text/javascript; charset=utf-8",
+            ".mjs": "text/javascript; charset=utf-8",
             ".css": "text/css; charset=utf-8",
             ".svg": "image/svg+xml",
             ".png": "image/png",
             ".json": "application/json; charset=utf-8",
+            ".woff2": "font/woff2",
         }.get(suffix, "application/octet-stream")
-        self._send(200, body, content_type, cache=suffix != ".html")
+        status = int(resolved_resp["status"])
+        body = bytes(resolved_resp["body"])
+        extra = list(resolved_resp["headers"])
+        if status == 304:
+            self.send_response(304)
+            self.send_header("Cache-Control", str(resolved_resp["cache_control"]))
+            for hk, hv in extra:
+                self.send_header(hk, hv)
+            self.send_header("X-FDE-Server-Build", FDE_SERVER_BUILD)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            return
+        if suffix != ".html" and "immutable" in str(resolved_resp["cache_control"]):
+            # 覆盖默认 max-age=300 为哈希资产 1 年不可变缓存
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", str(resolved_resp["cache_control"]))
+            for hk, hv in extra:
+                self.send_header(hk, hv)
+            self.send_header("X-FDE-Server-Build", FDE_SERVER_BUILD)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):  # pragma: no cover
+                pass
+            return
+        self._send(status, body, content_type, cache=suffix != ".html", extra_headers=extra)
 
     def _serve_browser_auth_get(self, parts: list[str], query: Mapping[str, list[str]]) -> bool:
         """处理无需前置令牌的浏览器会话与 OIDC PKCE GET 路由（`/api/fde/auth/*`）。"""

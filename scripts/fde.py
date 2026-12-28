@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""FDE 统一交付主干 CLI 薄入口（v1.2.0 拆分至 scripts/fde_cli/ 模块包，保持 100% 命令与参数兼容）。
+"""FDE 统一交付主干 CLI 薄入口（v4.0 Wave 3 惰性加载：< 60ms 启动，保持 100% 命令与参数兼容）。
 
 用法示例：
     python scripts/fde.py create --tenant t1 --engagement e1 --customer ACME --title 索引顾问 --data-level L2
@@ -27,69 +27,6 @@ from fde_cli import delivery_cmds  # noqa: E402
 from fde_cli import ops_cmds  # noqa: E402
 from fde_cli import v20_cmds  # noqa: E402
 
-from v2.fde import ac_worker as fde_ac_worker  # noqa: E402
-from v2.fde import agent_routing as fde_agent_routing  # noqa: E402
-from v2.fde import airgap_ops as fde_airgap  # noqa: E402
-from v2.fde import capability_packs as fde_cap_packs  # noqa: E402
-from v2.fde import change_quota_realism as fde_quota_realism  # noqa: E402
-from v2.fde import context_ledger as fde_ctx_ledger  # noqa: E402
-from v2.fde import data_lifecycle as fde_lifecycle_ops  # noqa: E402
-from v2.fde import data_opportunity as fde_data_opp  # noqa: E402
-from v2.fde import dispatch_bridge as fde_dispatch  # noqa: E402
-from v2.fde import eval_evidence as fde_eval_evidence  # noqa: E402
-from v2.fde import handover_bundle as fde_bundle  # noqa: E402
-from v2.fde import handover_report as fde_report  # noqa: E402
-from v2.fde import index_cache as fde_index_cache  # noqa: E402
-from v2.fde import local_executor as fde_local_exec  # noqa: E402
-from v2.fde import operate_patrol as fde_patrol  # noqa: E402
-from v2.fde import pg_readonly_intake as fde_pg_intake  # noqa: E402
-from v2.fde import plugin_mount as fde_plugin_mount  # noqa: E402
-from v2.fde import poc_shadow as fde_poc_shadow  # noqa: E402
-from v2.fde import external_receipts as fde_ext_receipts  # noqa: E402
-from v2.fde import repo_intake as fde_repo_intake  # noqa: E402
-from v2.fde import shadow_dogfood as fde_dogfood  # noqa: E402
-from v2.fde import sla_triage_accelerator as fde_sla_triage  # noqa: E402
-from v2.fde import solution_manifest as fde_manifest  # noqa: E402
-from v2.fde import team_auth as fde_team_auth  # noqa: E402
-from v2.fde import template_extract as fde_tpl_extract  # noqa: E402
-from v2.fde import template_lifecycle as fde_tpl_life  # noqa: E402
-from v2.fde import value_operate as fde_value_op  # noqa: E402
-from v2.fde import writer as fde_writer  # noqa: E402
-
-_DOMAIN_ERRORS: tuple[type[BaseException], ...] = (
-    fde_writer.FdeWriteError,
-    fde_manifest.ManifestError,
-    fde_bundle.BundleError,
-    fde_pg_intake.PgIntakeError,
-    fde_lifecycle_ops.LifecycleError,
-    fde_tpl_extract.TemplateExtractError,
-    fde_tpl_life.TemplateLifecycleError,
-    fde_team_auth.TeamAuthError,
-    fde_poc_shadow.PocShadowError,
-    fde_data_opp.DataOpportunityError,
-    fde_value_op.ValueOperateError,
-    fde_quota_realism.QuotaRealismError,
-    fde_airgap.AirgapOpsError,
-    fde_agent_routing.AgentRoutingError,
-    fde_cap_packs.CapabilityPackError,
-    fde_dispatch.DispatchBridgeError,
-    fde_eval_evidence.EvalEvidenceError,
-    fde_patrol.OperatePatrolError,
-    fde_local_exec.LocalExecutorError,
-    fde_index_cache.IndexCacheError,
-    fde_report.HandoverReportError,
-    fde_sla_triage.SlaTriageError,
-    fde_dogfood.DogfoodError,
-    fde_ctx_ledger.ContextLedgerError,
-    fde_repo_intake.RepoIntakeError,
-    fde_ac_worker.AcWorkerError,
-    fde_plugin_mount.PluginMountError,
-    fde_ext_receipts.ExternalReceiptError,
-    KeyError,
-    OSError,
-    ValueError,
-)
-
 
 def _default_data_dir() -> Path:
     return cli_common.default_data_dir()
@@ -97,6 +34,15 @@ def _default_data_dir() -> Path:
 
 def _emit(payload: dict[str, Any], as_json: bool, summary: str) -> None:
     cli_common.emit(payload, as_json, summary)
+
+
+def _is_domain_cli_error(exc: BaseException) -> bool:
+    if isinstance(exc, (KeyError, OSError, ValueError)):
+        return True
+    if isinstance(exc, RuntimeError) and hasattr(exc, "code"):
+        return True
+    mod = str(getattr(type(exc), "__module__", "") or "")
+    return mod.startswith("v2.") and hasattr(exc, "code")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -131,10 +77,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             rc = module.dispatch(args, data_dir, as_json)
             if rc is not None:
                 return rc
-    except _DOMAIN_ERRORS as exc:
-        code = getattr(exc, "code", "error")
-        print(f"错误：{code}: {exc}", file=sys.stderr)
-        return 2
+    except Exception as exc:  # noqa: BLE001
+        if _is_domain_cli_error(exc):
+            code = getattr(exc, "code", "error")
+            print(f"错误：{code}: {exc}", file=sys.stderr)
+            return 2
+        raise
     return 0
 
 

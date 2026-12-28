@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta name="description" content="班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（v3.6.0）离线零外链交互展示页" />
-<title>班底 Bandi · 专属 FDE 交付 OS 与执行内核（v3.6.0）</title>
+<meta name="description" content="班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（v4.0.0）离线零外链交互展示页" />
+<title>班底 Bandi · 专属 FDE 交付 OS 与执行内核（v4.0.0）</title>
 <style>
 /* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5
  * macrostructure: Asymmetric Technical Editorial + Interactive Blueprint
@@ -970,7 +970,7 @@ tbody tr:last-child td { border-bottom: 0; }
     <a class="brand" href="#top">
       <span class="brand__seal" aria-hidden="true">班</span>
       <span>班底 Bandi · FDE 交付 OS</span>
-      <span class="brand__ver">v3.6.0</span>
+      <span class="brand__ver">v4.0.0</span>
     </a>
     <nav class="nav" aria-label="主导航">
       <a href="#architecture">架构与策略</a>
@@ -994,7 +994,7 @@ tbody tr:last-child td { border-bottom: 0; }
             缺的不是聊天框，而是<span class="accent-underline">未验真绝不假绿</span>的交付 OS
           </h1>
           <p class="hero__lead">
-            <strong>班底（bandi-core v3.6.0）</strong>以 <strong>真·零共享盘 Active-Active PG16 + S3/MinIO BlobStore（全 49 项持久化状态域 100% 接线，零新增表）</strong>、<strong>FastAPI 异步并发 + SSE</strong>、<strong>Rust <code>bandi-edge v2.3.0</code> 零依赖边缘防注入与验真引擎</strong>（<code>420.0 KiB</code>）、<strong>MCP 2026 四眼提案审批 + A2A 只读名片</strong>、<strong>21 CFR Part 11 周期留痕复核 &amp; EU AI Act Annex IV 诚实映射</strong>及<strong>物理隔离双前端</strong>贯通企业私有化 FDE 交付全生命周期。
+            <strong>班底（bandi-core v4.0.0）</strong>以 <strong>真·零共享盘 51/51 域 Active-Active PG16 + S3/MinIO BlobStore（3 表批读 <code>&lt;= 3 SQL</code>）</strong>、<strong>原生 FastAPI 异步路由 + PgBouncer 安全 EventBroker 零空闲查询 SSE + 分布式 <code>SKIP LOCKED</code> DAG 批派发</strong>、<strong>Rust <code>bandi-edge v3.0.0</code> 双物理隔离 <code>serve-stdio</code> 池与 5,000+ 文件多核引擎</strong>（<code>521.5 KiB</code>，0 外部 crate）、<strong>MCP 2026 四眼提案审批 + A2A 只读名片 + 组合级只读副驾</strong>、<strong>21 CFR Part 11 周期留痕复核 &amp; EU AI Act Annex IV 诚实映射</strong>及<strong>物理隔离零抖动双前端（<code>fde-portal</code> <code>84.08 kB</code> gzip，<code>postNavCls 0.0016</code>）</strong>贯通企业私有化 FDE 交付全生命周期。
           </p>
           <div class="hero__actions">
             <a class="btn btn--primary" href="#demo">运行 5 分钟零客户数据 Demo</a>
@@ -1420,7 +1420,7 @@ uv run python scripts/check_supply_chain.py</pre>
       <div class="section__head">
         <div>
           <div class="section__num">05 / RELEASE LINEAGE</div>
-          <h2 class="section__title">里程碑演进路线（v0.1.0 → v3.6.0）</h2>
+          <h2 class="section__title">里程碑演进路线（v0.1.0 → v4.0.0）</h2>
           <p class="section__sub">每个版本均经 OpenSpec SDD 活规格校验、红队负例测试与确定性门禁封板。</p>
         </div>
       </div>
@@ -1516,9 +1516,14 @@ uv run python scripts/check_supply_chain.py</pre>
               <td>12/12 真 PG16 迁恢与混沌压测 · Claude + DSH 双跨族红队终审清零 · <code>regulatory_certification=false</code></td>
             </tr>
             <tr>
-              <td><code>v3.6.0</code></td>
-              <td>声明式状态抽象层（<code>state_io.py</code>）统一收口全 49 项持久化状态域（覆盖所有 33 组 <code>v2/fde</code> 域）至 PG16 Active-Active + S3/MinIO BlobStore（SHA-256 防篡改 fail-closed，零新增 PG 表，实现真·零共享盘 HA）、Rust <code>bandi-edge v2.3.0</code> 体积暴降 39% 至 <code>420.0 KiB</code> 并新增双分级防间接提示注入扫描（<code>scan-injection</code>）接入 Docling/仓库考古/AC Worker 三入口、前后端 4 处大文件零破坏 Facade 减重、Ops 观测台全域 HA 覆盖与防注入遥测面板、GitHub CI Node 24 升级</td>
-              <td>14/14 真 PG16 零共享盘 + S3 混沌压测 · 双引擎 0 假阳性阴性对照 · 双跨族红队终审</td>
+              <td><code>v3.6.0 – v3.6.1</code></td>
+              <td>声明式状态抽象层（<code>state_io.py</code>）统一收口全 51 项持久化状态域至 PG16 Active-Active + S3/MinIO BlobStore（SHA-256 防篡改 fail-closed，零新增 PG 表，达成真·零共享盘 HA）、Rust <code>bandi-edge v2.3.0</code> 防间接提示注入扫描（<code>scan-injection</code>）接入 Docling/仓库考古/AC Worker 三入口、前后端 4 处大文件零破坏 Facade 减重、Wave 0 现网 4 大缺陷止血与 <code>postNavCls=0.0016</code> 零抖动</td>
+              <td>14/14 真 PG16 零共享盘 + S3 混沌压测 · 双引擎 0 假阳性阴性对照 · <code>postNavCls=0.0016</code></td>
+            </tr>
+            <tr>
+              <td><code>v4.0.0</code></td>
+              <td>第一性原理百倍架构跃迁（Waves 1–3）：Rust <code>bandi-edge v3.0.0</code>（<code>521.5 KiB</code>，0 crate）双物理隔离 <code>serve-stdio</code> 池与 5,000+ 文件多核检索；51 域 HA 3 表批读（<code>&lt;= 3 SQL</code>）与全文件 SHA-256 锚定 <code>O(1)</code> 防篡改事件检查点；PgBouncer 安全 <code>EventBroker</code>（PG <code>LISTEN/NOTIFY</code> + 空闲 SSE 0 次 DB 查询）+ 原生 FastAPI <code>APIRouter</code> 流式二进制归档；Active-Active <code>SKIP LOCKED</code> 分布式队列（0 双领/跨 Pod 取消/R4 仅标 <code>interrupted</code>）与 DAG 批量 AC 扇出；KV-Cache 跨 AC 逐字节一致前缀 + <code>local_executor</code> 接入受控 <code>wasm_sandbox_exec</code>/Keep-Alive/流式回调；单 RTT <code>/bootstrap</code> + <code>/authority</code> + 组合级只读副驾 + <code>.br</code>/<code>.gz</code>/<code>304</code> 静态加速；<code>fde-portal</code> 去 <code>motion</code> 降至 <code>84.08 kB</code> gzip 与统一懒加载 <code>bandi</code> CLI（<code>--help</code> 0 <code>v2.*</code> 导入）</td>
+              <td>7 项仓库硬门全绿 · 28/28 Rust 离线单测 · 真 PG16 + S3 14/14 混沌压测 · <code>fde-portal</code> <code>84.08 kB</code> gzip</td>
             </tr>
           </tbody>
         </table>
@@ -1532,7 +1537,7 @@ uv run python scripts/check_supply_chain.py</pre>
     <div>
       <div class="footer__statement">崩了能续，重复不会扣两次钱，未验真绝不假绿。</div>
       <div class="footer__meta">
-        班底 Bandi · <code>qlheric/bandi-core</code>（v3.6.0）· 纯离线单文件展示页（零外部 CDN / 零第三方追踪）· <code>l3_acceptance=false</code> · <code>dba_reviewed=false</code> · <code>regulatory_certification=false</code>
+        班底 Bandi · <code>qlheric/bandi-core</code>（v4.0.0）· 纯离线单文件展示页（零外部 CDN / 零第三方追踪）· <code>l3_acceptance=false</code> · <code>dba_reviewed=false</code> · <code>regulatory_certification=false</code>
       </div>
     </div>
     <div class="footer__links">

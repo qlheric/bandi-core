@@ -7,20 +7,20 @@ import json
 from pathlib import Path
 from typing import Any
 
-from v2.fde import api as fde_api
-from v2.fde import change_quota_realism as fde_quota_realism
-from v2.fde import data_opportunity as fde_data_opp
-from v2.fde import handover_bundle as fde_bundle
-from v2.fde import handover_report as fde_report
-from v2.fde import index_cache as fde_index_cache
-from v2.fde import pg_readonly_intake as fde_pg_intake
-from v2.fde import poc_shadow as fde_poc_shadow
-from v2.fde import solution_manifest as fde_manifest
-from v2.fde import trace as fde_trace
-from v2.fde import value_operate as fde_value_op
-from v2.fde import writer as fde_writer
+from .common import emit, lazy_module
 
-from .common import emit
+fde_api = lazy_module("v2.fde.api")
+fde_quota_realism = lazy_module("v2.fde.change_quota_realism")
+fde_data_opp = lazy_module("v2.fde.data_opportunity")
+fde_bundle = lazy_module("v2.fde.handover_bundle")
+fde_report = lazy_module("v2.fde.handover_report")
+fde_index_cache = lazy_module("v2.fde.index_cache")
+fde_pg_intake = lazy_module("v2.fde.pg_readonly_intake")
+fde_poc_shadow = lazy_module("v2.fde.poc_shadow")
+fde_manifest = lazy_module("v2.fde.solution_manifest")
+fde_trace = lazy_module("v2.fde.trace")
+fde_value_op = lazy_module("v2.fde.value_operate")
+fde_writer = lazy_module("v2.fde.writer")
 
 
 def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:

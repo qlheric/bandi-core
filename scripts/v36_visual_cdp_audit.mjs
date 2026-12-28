@@ -497,19 +497,19 @@ async function main() {
         injCardText.includes("累计扫描：") &&
         injCardText.includes("高危中和：") &&
         sbText.includes("已导出") &&
-        uiDesktopMetrics.firstPaintCls <= 0.02 &&
-        uiDesktopMetrics.postNavCls < 0.05 &&
+        uiDesktopMetrics.firstPaintCls <= 0.005 &&
+        uiDesktopMetrics.postNavCls <= 0.005 &&
         uiDesktopMetrics.idleMutations === 0 &&
         uiDesktopMetrics.overflowPx === 0 &&
         uiMobileOverflow === 0 &&
-        portalDesktop.cls <= 0.05 &&
+        portalDesktop.cls <= 0.005 &&
         portalDesktop.overflowPx === 0 &&
         portalDesktop.hasLocalStorage === 0 &&
         portalMobileOverflow === 0 &&
-        showcaseIndex.version === "v3.6.0" &&
+        showcaseIndex.version === "v4.0.0" &&
         showcaseIndex.overflowPx === 0 &&
         showcaseIndex.staticExternalLinks.length === 0 &&
-        showcaseArch.title.includes("v3.6.0") &&
+        showcaseArch.title.includes("v4.0.0") &&
         showcaseArch.overflowPx === 0 &&
         showcaseArch.staticExternalLinks.length === 0 &&
         conn.jsErrors.length === 0 &&

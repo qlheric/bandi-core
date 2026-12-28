@@ -3,6 +3,7 @@ import { m } from 'motion/react'
 import {
   checkBrowserSession,
   clearConsoleToken,
+  fetchBootstrap,
   getEngagement,
   hasActiveBrowserAuth,
   hasStoredConsoleToken,
@@ -291,12 +292,20 @@ function App() {
     }
 
     // Stale-While-Revalidate：保留旧画面，仅点亮顶栏细进度条，零整屏闪白
+    // v4.0 Wave 3：首次加载优先走单次往返 /api/fde/bootstrap 消除首屏串行瀑布
+    const useBootstrap = !itemsLoadedRef.current && needList
     setRefreshing(true)
     setError('')
-    Promise.all([
-      needList ? listEngagements() : Promise.resolve(null),
-      needDetail ? getEngagement(selected) : Promise.resolve(null),
-    ])
+    const loadPromise: Promise<[EngagementSummary[] | null, EngagementDetail | null]> = useBootstrap
+      ? fetchBootstrap(needDetail ? selected : '').then((boot) => [
+          boot.items ?? [],
+          needDetail ? (boot.selected_detail ?? null) : null,
+        ])
+      : Promise.all([
+          needList ? listEngagements() : Promise.resolve(null),
+          needDetail ? getEngagement(selected) : Promise.resolve(null),
+        ])
+    loadPromise
       .then(([nextItems, nextDetail]) => {
         if (!alive) return
         lastPromptSubmittedRef.current = false

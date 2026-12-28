@@ -100,7 +100,9 @@ def test_phase1_chinese_copy_and_dual_state_context_guards() -> None:
     ac_panel = _strip_comments((FDE_UI_SRC / "components" / "AcWorkerPanel.tsx").read_text(encoding="utf-8"))
     ctx_panel = _strip_comments((FDE_UI_SRC / "components" / "ContextLedgerPanel.tsx").read_text(encoding="utf-8"))
     ev_view = _strip_comments((FDE_UI_SRC / "views" / "EvidenceView.tsx").read_text(encoding="utf-8"))
-    portal_pages = _strip_comments((FDE_PORTAL_SRC / "portalPages.tsx").read_text(encoding="utf-8"))
+    portal_pages = _strip_comments((FDE_PORTAL_SRC / "portalPages.tsx").read_text(encoding="utf-8")) + "\n" + _strip_comments(
+        (FDE_PORTAL_SRC / "portalRequestsPanels.tsx").read_text(encoding="utf-8")
+    )
     portal_app = _strip_comments((FDE_PORTAL_SRC / "App.tsx").read_text(encoding="utf-8"))
 
     # 附录 A 关键中文化检查（旧英文机器腔清零）

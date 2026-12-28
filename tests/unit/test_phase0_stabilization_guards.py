@@ -88,13 +88,15 @@ def test_phase0_fde_ui_clock_swr_keys_css_and_guards() -> None:
 def test_phase0_fde_portal_confirm_dragdrop_toast_otp_and_a11y() -> None:
     app = _strip_comments((FDE_PORTAL_SRC / "App.tsx").read_text(encoding="utf-8"))
     pages = _strip_comments((FDE_PORTAL_SRC / "portalPages.tsx").read_text(encoding="utf-8"))
+    req_panels = _strip_comments((FDE_PORTAL_SRC / "portalRequestsPanels.tsx").read_text(encoding="utf-8"))
+    combined_pages = pages + "\n" + req_panels
     css = (FDE_PORTAL_SRC / "styles.css").read_text(encoding="utf-8")
 
-    assert "PortalConfirmDialog" in app and "PortalConfirmDialog" in pages
-    assert "OtpCountdown" in app and "OtpCountdown" in pages
+    assert "PortalConfirmDialog" in app and "PortalConfirmDialog" in combined_pages
+    assert "OtpCountdown" in app and "OtpCountdown" in combined_pages
     assert "otpInputRef" in app
     for handler in ("onDragEnter", "onDragOver", "onDragLeave", "onDrop"):
-        assert handler in pages, f"UploadZone 缺少 {handler}"
+        assert handler in combined_pages, f"UploadZone 缺少 {handler}"
     assert "position: fixed;" in css
     assert ".dropzone.is-dragging" in css
     assert ":active" in css

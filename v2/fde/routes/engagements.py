@@ -14,7 +14,11 @@ from v2.console import fde_routes_v20 as fde_v20
 from v2.fde import ac_worker as fde_ac_worker_mod
 from v2.fde import api as fde_api_mod
 from v2.fde import context_ledger as fde_ctx_mod
+from v2.fde import copilot_engine as fde_copilot_mod
+from v2.fde import governance_tier as fde_tier_mod
+from v2.fde import plugin_mount as fde_plugin_mount_mod
 from v2.fde import portfolio as fde_portfolio_mod
+from v2.fde import repository as fde_repo_mod
 from v2.fde import team_auth as team_auth_mod
 from v2.fde import worker_runtime as fde_worker_rt_mod
 from v2.fde import worker_spi as fde_worker_spi_mod
@@ -22,6 +26,205 @@ from v2.fde import worker_spi as fde_worker_spi_mod
 from . import deps
 
 router = APIRouter(prefix="/api/fde", tags=["fde-core"])
+
+
+def collect_bootstrap_payload(
+    data_dir: Path,
+    actor: team_auth_mod.ActorContext,
+    *,
+    selected_eid: str = "",
+) -> dict[str, Any]:
+    """构建单次往返首屏初始化响应（支持 HA 3 表全量批读，供 FastAPI 与 stdlib 路由共用）。"""
+    ha_repo = fde_repo_mod.active_ha_repository(data_dir)
+    if ha_repo is not None:
+        with ha_repo.scoped_read_batch(all_engagements=True):
+            items = fde_api_mod.list_engagements(data_dir)
+            if actor.engagement_scopes:
+                items = [row for row in items if actor.allows_engagement(str(row.get("engagement_id") or ""))]
+            selected_detail: dict[str, Any] | None = None
+            if selected_eid:
+                try:
+                    selected_detail = fde_api_mod.engagement_detail(data_dir, selected_eid)
+                except (KeyError, ValueError):
+                    selected_detail = None
+    else:
+        items = fde_api_mod.list_engagements(data_dir)
+        if actor.engagement_scopes:
+            items = [row for row in items if actor.allows_engagement(str(row.get("engagement_id") or ""))]
+        selected_detail = None
+        if selected_eid:
+            try:
+                selected_detail = fde_api_mod.engagement_detail(data_dir, selected_eid)
+            except (KeyError, ValueError):
+                selected_detail = None
+
+    return {
+        "schema_version": "bandi-bootstrap/1.0",
+        "actor": {
+            "operator_id": actor.operator_id,
+            "email": actor.email,
+            "role": actor.role,
+            "can_write": actor.can_write,
+            "can_emergency_lead": actor.can_emergency_lead,
+            "auth_kind": actor.auth_kind,
+        },
+        "items": items,
+        "count": len(items),
+        "selected_detail": selected_detail,
+        "allowed_workspaces": fde_v20.list_allowed_workspaces(data_dir, engagement_id=selected_eid),
+        "worker_adapters": fde_worker_spi_mod.list_worker_adapters(),
+    }
+
+
+def collect_engagement_authority(data_dir: Path, engagement_id: str) -> dict[str, Any]:
+    """构建轻量项目权威治理快照（含密级、ARD/AC、门禁与已挂载能力包摘要，供 workbench/CLI 零冗余单跳读取）。"""
+    ha_repo = fde_repo_mod.active_ha_repository(data_dir)
+    if ha_repo is not None:
+        with ha_repo.scoped_read_batch(engagement_id=engagement_id):
+            detail = fde_api_mod.engagement_detail(data_dir, engagement_id)
+            tier = fde_tier_mod.get_governance_tier(data_dir, engagement_id)
+            mount = fde_plugin_mount_mod.load_active_mount(data_dir, engagement_id)
+    else:
+        detail = fde_api_mod.engagement_detail(data_dir, engagement_id)
+        tier = fde_tier_mod.get_governance_tier(data_dir, engagement_id)
+        mount = fde_plugin_mount_mod.load_active_mount(data_dir, engagement_id)
+
+    eng = detail.get("engagement") or {}
+    ard = detail.get("ard") or {}
+    dg = detail.get("delivery_gates") or {}
+    acc = list(detail.get("acceptance") or [])
+    mount_dict = mount if isinstance(mount, dict) else {}
+    msnap = mount_dict.get("snapshot") if isinstance(mount_dict.get("snapshot"), dict) else {}
+    raw_plugins = list(msnap.get("plugins") or mount_dict.get("plugins") or [])
+    mounted_plugins: list[dict[str, Any]] = []
+    mounted_rubric_ids: list[str] = []
+    for p in raw_plugins:
+        if not isinstance(p, dict):
+            continue
+        rids = [
+            str(r.get("rubric_id") or r)
+            for r in (p.get("rubrics") or p.get("rubric_ids") or [])
+            if (isinstance(r, dict) and r.get("rubric_id")) or isinstance(r, str)
+        ]
+        for rid in rids:
+            if rid and rid not in mounted_rubric_ids:
+                mounted_rubric_ids.append(rid)
+        mounted_plugins.append(
+            {
+                "plugin_id": str(p.get("plugin_id") or ""),
+                "version": str(p.get("version") or ""),
+                "plugin_kind": str(p.get("plugin_kind") or ""),
+                "content_sha256": str(p.get("content_sha256") or ""),
+                "requires_local_only": bool(p.get("requires_local_only", False)),
+                "rubric_ids": rids,
+            }
+        )
+    return {
+        "schema_version": "bandi-authority/1.0",
+        "engagement_id": str(eng.get("engagement_id") or engagement_id),
+        "tenant_id": str(eng.get("tenant_id") or ""),
+        "customer": str(eng.get("customer") or ""),
+        "title": str(eng.get("title") or ""),
+        "stage": str(eng.get("stage") or ""),
+        "data_level": str(eng.get("data_level") or "L3"),
+        "ard_version": ard.get("version"),
+        "ard_status": str(ard.get("status") or ""),
+        "ac_ids": [str(a.get("ac_id") or "") for a in acc if a.get("ac_id")],
+        "covered_ac_ids": [str(a.get("ac_id") or "") for a in acc if a.get("covered") and a.get("ac_id")],
+        "open_ac_ids": [str(a.get("ac_id") or "") for a in acc if not a.get("covered") and a.get("ac_id")],
+        "release_ready": bool(dg.get("release_ready", False)),
+        "release_blockers": list(dg.get("release_blockers") or []),
+        "governance_tier_mode": str(tier.get("mode") or "enterprise_strict"),
+        "plugin_mount_status": str(mount_dict.get("status") or "unmounted"),
+        "requires_local_only": bool(msnap.get("effective_requires_local_only", False)),
+        "active_plugin_bundle_sha256": str(mount_dict.get("active_bundle_sha256") or ""),
+        "mounted_plugins": mounted_plugins,
+        "mounted_rubric_ids": mounted_rubric_ids,
+        "legal_hold_active": bool(((detail.get("legal_hold") or {}).get("active")) or False),
+    }
+
+
+@router.get(
+    "/bootstrap",
+    summary="单次往返首屏初始化（合并操作员身份、项目列表、可选当前项目详情、白名单工作区与 Worker 适配器）",
+)
+async def bootstrap_route(
+    request: Request,
+    engagement_id: str = Query(default=""),
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_read_actor),
+) -> Response:
+    app = deps.get_fde_app(request)
+    data_dir = Path(app.data_dir)
+    selected_eid = engagement_id.strip()
+    if selected_eid:
+        if not fde_v20._is_safe_segment(selected_eid):
+            return deps.fde_error_response(request, 400, "invalid", "engagement_id 非法")
+        deps.check_engagement_scope(actor, selected_eid)
+
+    try:
+        payload = await anyio.to_thread.run_sync(
+            lambda: collect_bootstrap_payload(data_dir, actor, selected_eid=selected_eid)
+        )
+    except (OSError, ValueError):
+        return deps.fde_error_response(request, 500, "fde_read_error", "读取首屏初始化数据失败")
+    return deps.fde_json_response(request, 200, payload)
+
+
+@router.get(
+    "/engagements/{engagement_id}/authority",
+    summary="轻量项目权威治理真相端点（< 2ms 决策字段，供 workbench/CLI/Agent 零冗余读取）",
+)
+async def engagement_authority_route(
+    engagement_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_read_actor),
+) -> Response:
+    if not fde_v20._is_safe_segment(engagement_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    app = deps.get_fde_app(request)
+    data_dir = Path(app.data_dir)
+
+    try:
+        payload = await anyio.to_thread.run_sync(
+            lambda: collect_engagement_authority(data_dir, engagement_id)
+        )
+    except KeyError:
+        return deps.fde_error_response(request, 404, "not_found", f"没有这个 Engagement：{engagement_id}")
+    except ValueError as exc:
+        return deps.fde_error_response(request, 400, "invalid", str(exc))
+    except OSError:
+        return deps.fde_error_response(request, 500, "fde_read_error", "读取项目权威状态失败")
+    return deps.fde_json_response(request, 200, {"authority": payload})
+
+
+@router.post(
+    "/portfolio/copilot/ask",
+    summary="跨项目组合级离线只读 FDE 副驾诊断（铁守 R3 零直写，可选本地隔离模型润色）",
+)
+async def portfolio_copilot_ask_route(
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_read_actor),
+) -> Response:
+    app = deps.get_fde_app(request)
+    data = await deps.read_json_body_bounded(request, max_bytes=64 * 1024)
+    question = str(data.get("question") or "").strip()
+    use_local_llm = fde_v20._parse_bool(data.get("use_local_llm"), default=False)
+    scopes = list(actor.engagement_scopes) if actor.engagement_scopes else None
+    try:
+        res = await anyio.to_thread.run_sync(
+            lambda: fde_copilot_mod.ask_portfolio_copilot(
+                Path(app.data_dir),
+                question,
+                allowed_engagements=scopes,
+                actor=deps.authenticated_actor_identity(actor),
+                use_local_llm=use_local_llm,
+            )
+        )
+    except fde_copilot_mod.CopilotError as exc:
+        status = 404 if exc.code == "not_found" else 400
+        return deps.fde_error_response(request, status, exc.code, str(exc))
+    return deps.fde_json_response(request, 200, {"copilot": res})
 
 
 @router.get(

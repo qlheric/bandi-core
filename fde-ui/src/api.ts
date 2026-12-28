@@ -393,6 +393,35 @@ export async function logoutBrowserSession(): Promise<void> {
   }
 }
 
+export interface BootstrapPayload {
+  schema_version: string
+  items: EngagementSummary[]
+  count: number
+  selected_detail?: EngagementDetail | null
+}
+
+/** v4.0 Wave 3：单次往返合并首屏列表与可选当前项目详情（老后端 404 时无缝回退 listEngagements + getEngagement）。 */
+export async function fetchBootstrap(engagementId = ''): Promise<BootstrapPayload> {
+  const qs = engagementId.trim() ? `?engagement_id=${encodeURIComponent(engagementId.trim())}` : ''
+  try {
+    return await getJson<BootstrapPayload>(`/api/fde/bootstrap${qs}`)
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      const [items, selectedDetail] = await Promise.all([
+        listEngagements(),
+        engagementId.trim() ? getEngagement(engagementId.trim()) : Promise.resolve(null),
+      ])
+      return {
+        schema_version: 'bandi-bootstrap/fallback',
+        items,
+        count: items.length,
+        selected_detail: selectedDetail,
+      }
+    }
+    throw err
+  }
+}
+
 export async function listEngagements(filters?: {
   q?: string
   stage?: string

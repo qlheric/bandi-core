@@ -2,8 +2,8 @@
 
 ## 当前口径（先读）
 
-- [README](../README.md)：项目定位（`v3.6.1` + `v4.0.0 Wave 1`：Rust `bandi-edge v3.0.0` 双物理隔离 `serve-stdio` 池与多核检索、51 域 HA 3 表批读 `<= 3 SQL`、防篡改 `O(1)` 事件检查点、S3 Keep-Alive 池与 `cryptography` RS256；承接 `v3.6.1` Wave 0 真实 **51/51** 零共享盘双活与 `fde-ui` `postNavCls=0.0016` 零抖动）、里程碑总览、运行入口与实测口径。
-- [CHANGELOG](../CHANGELOG.md)：全版本单一变更总账（`v1.0.0` → `v3.6.1`）。
+- [README](../README.md)：项目定位（`v4.0.0` 第一性原理百倍架构跃迁：Rust `bandi-edge v3.0.0` 双物理隔离 `serve-stdio` 池与多核检索、51/51 域零共享盘 HA 3 表批读 `<= 3 SQL`、防篡改 `O(1)` 事件检查点、PgBouncer 安全 `EventBroker` 零空闲查询 SSE、原生 FastAPI `APIRouter` + 流式二进制归档、Active-Active `SKIP LOCKED` 分布式作业与 DAG 批量 AC 扇出、KV-Cache 项目前缀与 `local_executor` WASM/Keep-Alive/流式升级、单 RTT `/bootstrap` + `/authority` + 组合只读副驾、`.br`/`.gz`/`304` 静态加速、零 `motion` `fde-portal` `84.08 kB` gzip、`postNavCls=0.0016` 与统一懒加载 `bandi` CLI）、里程碑总览、运行入口与实测口径。
+- [CHANGELOG](../CHANGELOG.md)：全版本单一变更总账（`v1.0.0` → `v4.0.0`）。
 - [release-v1.9.0.md](release-v1.9.0.md)：`v1.9.0` ALCOA+ 单文件离线合规证据包、框架无关便携知识资产包导出/防伪造导入与备份演练外部回执核验发布说明。
 - [release-v1.8.0.md](release-v1.8.0.md)：`v1.8.0` 独立双视角配置、外部只读回执三态验真（`DataQualityReceipt` / `VendorEvalReceipt`）与轻量供应商准入治理发布说明。
 - [release-v1.7.0.md](release-v1.7.0.md)：`v1.7.0` 本地受控只读多步工具循环、`pg_stat_statements` 写放大/存储上限排序、Nginx/Envoy/JSONL 去 PII 日志排障与多渠道 SSRF 脱敏告警发布说明。
