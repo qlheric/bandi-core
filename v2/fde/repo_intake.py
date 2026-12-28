@@ -25,11 +25,15 @@ from typing import Any
 
 from . import context_ledger, edge_bridge, local_readonly_tools, store, writer as fde_writer
 
-MAX_SCAN_FILES = 600
+MAX_SCAN_FILES = 5000
 MAX_DOC_BYTES = 256 * 1024
 MAX_RECEIPT_JSON_BYTES = 2 * 1024 * 1024
 MAX_TOTAL_JSON_BYTES = 16 * 1024 * 1024
 MAX_EXCERPT_CHARS = 360
+
+_EXTRA_BLOCKED_DIRS: frozenset[str] = frozenset({".docker", ".kube", "target", "dist", "build", ".next"})
+_EXTRA_SENSITIVE_EXACT: frozenset[str] = frozenset({".git", "kubeconfig"})
+_EXTRA_SENSITIVE_SUFFIXES: tuple[str, ...] = (".p8", ".ppk", ".tfstate", ".tfstate.backup", ".tfvars", ".tfvars.json")
 
 _DOC_EXTENSIONS: frozenset[str] = frozenset({".md", ".markdown", ".txt", ".rst"})
 _OPEN_QUESTION_RE = re.compile(r"(?:待确认|TBD|TODO|OPEN QUESTION|[?？]$)", re.IGNORECASE)
@@ -39,6 +43,84 @@ _INTERFACE_HINT_RE = re.compile(
     r"(?:openapi|swagger|mcp|routes?|endpoints?|api[_-]?spec|graphql|schema\.json)",
     re.IGNORECASE,
 )
+
+# 跨文档口径/SLA/阈值确定性冲突提取规则（纯静态正则，零 LLM 幻觉）
+_CONFLICT_TOPIC_SPECS: tuple[tuple[str, str, re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        "sla_response",
+        "SLA / 响应时限",
+        re.compile(r"(?:SLA|响应|处置|处理时限|恢复时限|RTO|RPO|response\s+time)", re.IGNORECASE),
+        re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(小时|分钟|天|hours?|hrs?|h|minutes?|mins?|days?)(?![A-Za-z0-9])", re.IGNORECASE),
+    ),
+    (
+        "latency_p95",
+        "接口 P95/P99 延迟阈值",
+        re.compile(r"(?:P95|P99|延迟|响应耗时|latency|timeout|超时)", re.IGNORECASE),
+        re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(毫秒|ms|秒|sec(?:ond)?s?|s)(?![A-Za-z0-9])", re.IGNORECASE),
+    ),
+    (
+        "discount_limit",
+        "折扣/折让上限",
+        re.compile(r"(?:折扣|折让|优惠上限|让利|discount|rebate)", re.IGNORECASE),
+        re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(%|％|百分比|percent)", re.IGNORECASE),
+    ),
+    (
+        "retention_period",
+        "记录留存/归档周期",
+        re.compile(r"(?:留存|保留|归档|保存期限|保存周期|retention|archive)", re.IGNORECASE),
+        re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(年|个月|月|天|years?|yrs?|months?|days?)(?![A-Za-z0-9])", re.IGNORECASE),
+    ),
+    (
+        "availability_slo",
+        "服务可用性 SLO",
+        re.compile(r"(?:可用性|可用率|availability|uptime|SLO)", re.IGNORECASE),
+        re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(%|％)", re.IGNORECASE),
+    ),
+    (
+        "excursion_threshold",
+        "超温/异常阈值时长",
+        re.compile(r"(?:超温|温控异常|偏离阈值|excursion)", re.IGNORECASE),
+        re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(分钟|小时|minutes?|mins?|hours?|hrs?)(?![A-Za-z0-9])", re.IGNORECASE),
+    ),
+)
+
+_UNIT_CANONICAL: dict[str, str] = {
+    "小时": "h",
+    "hour": "h",
+    "hours": "h",
+    "hr": "h",
+    "hrs": "h",
+    "h": "h",
+    "分钟": "min",
+    "minute": "min",
+    "minutes": "min",
+    "min": "min",
+    "mins": "min",
+    "毫秒": "ms",
+    "ms": "ms",
+    "秒": "s",
+    "sec": "s",
+    "secs": "s",
+    "second": "s",
+    "seconds": "s",
+    "s": "s",
+    "天": "day",
+    "day": "day",
+    "days": "day",
+    "月": "month",
+    "个月": "month",
+    "month": "month",
+    "months": "month",
+    "年": "year",
+    "year": "year",
+    "years": "year",
+    "yr": "year",
+    "yrs": "year",
+    "%": "%",
+    "％": "%",
+    "百分比": "%",
+    "percent": "%",
+}
 
 
 class RepoIntakeError(ValueError):
@@ -52,19 +134,21 @@ class RepoIntakeError(ValueError):
 def _is_blocked_dir(name: str) -> bool:
     low = name.strip().lower()
     # 精确匹配屏蔽目录（不再用 startswith(".git") 误伤 .github）
-    return low in local_readonly_tools._BLOCKED_DIR_NAMES
+    return low in local_readonly_tools._BLOCKED_DIR_NAMES or low in _EXTRA_BLOCKED_DIRS
 
 
 def _is_sensitive_file(path: Path) -> bool:
     name = path.name
     low = name.lower()
-    if low in local_readonly_tools._SENSITIVE_EXACT_NAMES:
+    if low in local_readonly_tools._SENSITIVE_EXACT_NAMES or low in _EXTRA_SENSITIVE_EXACT:
         return True
     if low == ".env" or low.startswith(".env."):
         # 仅允许明显的模板示例（如 .env.example / .env.sample / .env.template）
         if not any(low.endswith(safe) for safe in (".example", ".sample", ".template")):
             return True
     if any(low.endswith(sfx) for sfx in local_readonly_tools._SENSITIVE_SUFFIXES):
+        return True
+    if any(low.endswith(sfx) for sfx in _EXTRA_SENSITIVE_SUFFIXES):
         return True
     if local_readonly_tools._SENSITIVE_NAME_RE.search(name):
         return True
@@ -227,6 +311,180 @@ def _detect_external_receipt(rel_path: str, raw: bytes) -> dict[str, Any] | None
     return None
 
 
+_CLAUSE_SPLIT_RE = re.compile(r"[，,；;。|\n]+")
+
+# 将同类可换算单位统一到共同基准量纲，避免 "4 小时" vs "1 天" 或 "800 ms" vs "1 s" 因单位写法不同漏检
+_UNIT_DIMENSION_SCALE: dict[str, tuple[str, float]] = {
+    "ms": ("duration_ms", 1.0),
+    "s": ("duration_ms", 1000.0),
+    "min": ("duration_ms", 60_000.0),
+    "h": ("duration_ms", 3_600_000.0),
+    "day": ("duration_ms", 86_400_000.0),
+    "month": ("retention_days", 30.0),
+    "year": ("retention_days", 365.0),
+    "%": ("percent", 1.0),
+}
+
+
+def _normalize_dimension_value(topic: str, unit: str, value: float) -> tuple[str, float]:
+    if topic == "retention_period" and unit == "day":
+        return "retention_days", float(value)
+    dim, scale = _UNIT_DIMENSION_SCALE.get(unit, (unit, 1.0))
+    return dim, round(float(value) * scale, 4)
+
+
+def _extract_doc_claims(rel_path: str, text: str) -> list[dict[str, Any]]:
+    """按子句就近绑定从 SOP/需求文档中确定性提取关键指标声明，杜绝跨子句无关数字误匹配。"""
+    claims: list[dict[str, Any]] = []
+    seen_local: set[tuple[str, str, float]] = set()
+    for lineno, raw_line in enumerate(text.splitlines()[:500], start=1):
+        line = raw_line.strip()
+        if not line or len(line) > 320 or line.startswith("```"):
+            continue
+        clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(line) if c.strip()]
+        for clause in clauses:
+            for topic, topic_label, topic_re, val_re in _CONFLICT_TOPIC_SPECS:
+                m_topic = topic_re.search(clause)
+                if not m_topic:
+                    continue
+                # 优先在主题词之后的子句文本中匹配最近数值；若无则回退整个子句（仅限短子句 <=48 字符）
+                tail_after = clause[m_topic.end() :]
+                m_val = val_re.search(tail_after)
+                if m_val is None and len(clause) <= 48:
+                    m_val = val_re.search(clause)
+                if not m_val:
+                    continue
+                num_raw = m_val.group(1)
+                unit_raw = m_val.group(2).strip().lower()
+                unit = _UNIT_CANONICAL.get(unit_raw, unit_raw)
+                try:
+                    num_val = float(num_raw)
+                except ValueError:
+                    continue
+                dim_key, canonical_val = _normalize_dimension_value(topic, unit, num_val)
+                val_label = f"{int(num_val) if num_val.is_integer() else num_val}{unit}"
+                dedupe_key = (topic, dim_key, canonical_val)
+                if dedupe_key in seen_local:
+                    continue
+                seen_local.add(dedupe_key)
+                claims.append(
+                    {
+                        "topic": topic,
+                        "topic_label": topic_label,
+                        "unit": unit,
+                        "dimension": dim_key,
+                        "value": num_val,
+                        "canonical_value": canonical_val,
+                        "value_label": val_label,
+                        "ref": rel_path,
+                        "line": lineno,
+                        "snippet": clause[:160],
+                    }
+                )
+    return claims
+
+
+def _detect_sop_conflicts(claims: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """跨多份文档按主题+统一量纲聚合比对，检出不同文档之间的真实数值/SLA 口径冲突（含跨单位换算）。"""
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for c in claims:
+        dim = str(c.get("dimension") or c.get("unit") or "")
+        grouped.setdefault((str(c["topic"]), dim), []).append(c)
+
+    conflicts: list[dict[str, Any]] = []
+    for (topic, dim), items in sorted(grouped.items()):
+        by_ref: dict[str, list[dict[str, Any]]] = {}
+        for it in items:
+            by_ref.setdefault(str(it["ref"]), []).append(it)
+        if len(by_ref) < 2:
+            continue
+        distinct_canon = sorted({float(it.get("canonical_value", it["value"])) for it in items})
+        if len(distinct_canon) < 2:
+            continue
+        # 仅当至少两份不同文档持有不同基准量纲数值时判定为跨文档冲突
+        ref_val_sets = {
+            ref: {float(x.get("canonical_value", x["value"])) for x in xs}
+            for ref, xs in by_ref.items()
+        }
+        if len({frozenset(vs) for vs in ref_val_sets.values()}) <= 1:
+            continue
+        topic_label = str(items[0].get("topic_label") or topic)
+        label_by_canon: dict[float, str] = {}
+        for it in items:
+            cv = float(it.get("canonical_value", it["value"]))
+            label_by_canon.setdefault(cv, str(it["value_label"]))
+        val_labels = [label_by_canon[cv] for cv in distinct_canon]
+        refs = sorted(by_ref.keys())
+        evidence = [
+            {
+                "ref": str(it["ref"]),
+                "line": int(it["line"]),
+                "value_label": str(it["value_label"]),
+                "snippet": str(it["snippet"]),
+            }
+            for it in items[:8]
+        ]
+        conflicts.append(
+            {
+                "topic": topic,
+                "topic_label": topic_label,
+                "unit": str(items[0].get("unit") or dim),
+                "dimension": dim,
+                "severity": "high",
+                "values": val_labels,
+                "refs": refs,
+                "evidence": evidence,
+                "summary": f"跨文档「{topic_label}」口径冲突：{' vs '.join(val_labels)}（涉及 {', '.join(refs[:4])}）",
+                "recommended_action": "ARD 锁定前请客户业务 DRI 书面裁定唯一权威口径，并在 Context Ledger 登记冲突决议",
+            }
+        )
+    return conflicts[:20]
+
+
+def _summarize_code_symbols(root: Path, *, max_files: int) -> dict[str, Any]:
+    """优先调用 Rust `bandi-edge v3.0` 多核引擎提取代码符号并聚合摘要（缺失无缝回退 Python）。"""
+    sym_res = edge_bridge.list_symbols_fast(
+        root,
+        max_files=max(100, min(int(max_files), 20_000)),
+        max_symbols=1000,
+    )
+    symbols = list(sym_res.get("symbols") or [])
+    by_kind: dict[str, int] = {}
+    by_file: dict[str, int] = {}
+    by_ext: dict[str, int] = {}
+    for s in symbols:
+        kind = str(s.get("kind") or "symbol")
+        rel = str(s.get("path") or "")
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+        if rel:
+            by_file[rel] = by_file.get(rel, 0) + 1
+            ext = Path(rel).suffix.lower() or "other"
+            by_ext[ext] = by_ext.get(ext, 0) + 1
+    top_files = [
+        {"path": p, "symbol_count": cnt}
+        for p, cnt in sorted(by_file.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+    ]
+    sample_symbols = [
+        {
+            "path": str(s.get("path") or ""),
+            "line": int(s.get("line") or 0),
+            "kind": str(s.get("kind") or ""),
+            "name": str(s.get("name") or ""),
+        }
+        for s in symbols[:25]
+    ]
+    return {
+        "engine": str(sym_res.get("engine") or "python_fallback"),
+        "files_scanned": int(sym_res.get("files_scanned") or 0),
+        "symbol_count": int(sym_res.get("symbol_count") or len(symbols)),
+        "truncated": bool(sym_res.get("truncated", False)),
+        "by_kind": dict(sorted(by_kind.items())),
+        "by_extension": dict(sorted(by_ext.items())),
+        "top_files": top_files,
+        "sample_symbols": sample_symbols,
+    }
+
+
 def _is_priority_doc(rel_posix: str, name_low: str) -> bool:
     if name_low.startswith(("readme", "prd", "ard", "spec", "changelog", "architecture", "design")):
         return True
@@ -263,7 +521,7 @@ def intake_repo(
     if not target.exists() or not target.is_dir():
         raise RepoIntakeError("not_found", f"目标仓库目录不存在或不是目录：{raw_repo}")
     root = target.resolve()
-    cap = max(10, min(int(max_files or MAX_SCAN_FILES), 1200))
+    cap = max(10, min(int(max_files or MAX_SCAN_FILES), 10_000))
 
     scanned_files = 0
     skipped_sensitive = 0
@@ -275,6 +533,7 @@ def intake_repo(
     external_receipt_candidates: list[dict[str, Any]] = []
     system_interface_candidates: list[dict[str, str]] = []
     open_questions_draft: list[str] = []
+    doc_claims: list[dict[str, Any]] = []
 
     seen_ac_ids: set[str] = set()
     seen_ac_stmts: set[str] = set()
@@ -361,7 +620,9 @@ def intake_repo(
                     injection_stats["warn_docs"] += 1
                     if len(injection_stats["flagged_refs"]) < 20:
                         injection_stats["flagged_refs"].append({"ref": rel_posix, "verdict": "warn"})
-                excerpt, acs, qs = _extract_doc_signals(rel_posix, str(inj_res["text"]))
+                clean_doc_text = str(inj_res["text"])
+                excerpt, acs, qs = _extract_doc_signals(rel_posix, clean_doc_text)
+                doc_claims.extend(_extract_doc_claims(rel_posix, clean_doc_text))
                 kind = "spec" if ("openspec" in rel_posix.lower() or "spec" in name_low) else "repo_doc"
                 if len(raw_sources_draft) < 40:
                     raw_sources_draft.append(
@@ -469,6 +730,14 @@ def intake_repo(
         if scanned_files >= cap:
             break
 
+    conflict_signals = _detect_sop_conflicts(doc_claims)
+    for cf in conflict_signals:
+        q_text = f"[口径冲突] {cf['summary']}"
+        if q_text not in seen_questions and len(open_questions_draft) < 25:
+            seen_questions.add(q_text)
+            open_questions_draft.append(q_text)
+    code_symbols_summary = _summarize_code_symbols(root, max_files=cap)
+
     applied_summary = {
         "raw_sources_added": 0,
         "assumptions_added": 0,
@@ -543,6 +812,8 @@ def intake_repo(
         "external_receipt_candidates": external_receipt_candidates,
         "system_interface_candidates": system_interface_candidates,
         "open_questions_draft": open_questions_draft,
+        "code_symbols_summary": code_symbols_summary,
+        "conflict_signals": conflict_signals,
         "injection_guard": injection_stats,
         "applied": bool(apply),
         "applied_summary": applied_summary,

@@ -15,6 +15,7 @@ import type {
   DecidePocContractInput,
   DocumentIntakeResponse,
   Evidence,
+  FieldDiscoveryReport,
   OperateConfig,
   PocContract,
   PostLaunchReview,
@@ -575,4 +576,16 @@ export async function intakeDocument(
   },
 ): Promise<DocumentIntakeResponse> {
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/intake/document`, input)
+}
+
+export async function runFieldDiscovery(
+  id: string,
+  input: {
+    workspace?: string
+    apply?: boolean
+    include_sqlite_schema?: boolean
+    max_files?: number
+  },
+): Promise<{ discovery: FieldDiscoveryReport }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/field-discovery`, input)
 }

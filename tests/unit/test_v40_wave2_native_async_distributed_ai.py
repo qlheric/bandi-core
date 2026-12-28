@@ -925,12 +925,24 @@ def test_local_executor_mcp_wasm_concurrent_tools_keepalive_and_streaming(
     assert clamped_exc.value.code == "tool_not_allowed"
     monkeypatch.undo()
 
-    # 4) 同轮多 tool_calls 并发执行 + 确定性顺序回归
+    # 4) 同轮多 tool_calls 并发执行 + 确定性顺序回归（用 Barrier(4) 确定性证明真并发，免疫多核 CPU 调度抖动）
     orig_exec = local_executor.readonly_tools.execute_readonly_tool
+    conc_barrier = threading.Barrier(4, timeout=3.0)
+    conc_lock = threading.Lock()
+    in_flight = [0]
+    max_in_flight = [0]
 
     def _delayed_exec(workspace: Path, name: str, args: Any, *, max_bytes: int) -> dict[str, Any]:
-        time.sleep(0.06)
-        return orig_exec(workspace, name, args, max_bytes=max_bytes)
+        with conc_lock:
+            in_flight[0] += 1
+            if in_flight[0] > max_in_flight[0]:
+                max_in_flight[0] = in_flight[0]
+        try:
+            conc_barrier.wait()
+            return orig_exec(workspace, name, args, max_bytes=max_bytes)
+        finally:
+            with conc_lock:
+                in_flight[0] -= 1
 
     monkeypatch.setattr(local_executor.readonly_tools, "execute_readonly_tool", _delayed_exec)
     p_turn = [0]
@@ -974,7 +986,6 @@ def test_local_executor_mcp_wasm_concurrent_tools_keepalive_and_streaming(
             ).encode("utf-8")
         )
 
-    t0 = time.perf_counter()
     res_par = local_executor.run_local_readonly_tool_loop(
         "read 4 files concurrently",
         workspace=ws,
@@ -982,7 +993,6 @@ def test_local_executor_mcp_wasm_concurrent_tools_keepalive_and_streaming(
         env=env,
         opener=_parallel_opener,
     )
-    elapsed_par = time.perf_counter() - t0
     monkeypatch.undo()
     assert res_par["success"] is True
     assert [t["args_summary"]["path"] for t in res_par["tool_trace"]] == [
@@ -992,7 +1002,7 @@ def test_local_executor_mcp_wasm_concurrent_tools_keepalive_and_streaming(
         "mod_3.txt",
     ]
     assert all(t["ok"] is True for t in res_par["tool_trace"])
-    assert elapsed_par < 0.21, f"4 路并发工具调用耗时应显著低于串行 0.24s，实测 {elapsed_par:.3f}s"
+    assert max_in_flight[0] == 4, f"4 路只读工具调用必须在同一批次真并发执行，实测峰值并发 {max_in_flight[0]}"
 
     # 5) 真实回环 Keep-Alive TCP 复用 + stream=True SSE 逐 token 回调
     accepted_conns = [0]

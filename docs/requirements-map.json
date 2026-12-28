@@ -2470,6 +2470,140 @@
         "test_lazy_bandi_and_fde_cli_zero_eager_v2_imports_and_parity",
         "test_dual_frontend_bundle_budgets_zero_motion_in_portal_and_zero_external_links"
       ]
+    },
+    {
+      "id": "R-FDE-V41-WAVE1-LIGHTUP-AND-TOKEN-SSE",
+      "text": "v4.1.0 Wave 1 核心模块零破坏减重（ac_worker 与 worker_runtime 拆分）、零 DB WAL 写放大实时 Token SSE 瞬时环形总线（TransientTokenHub + 跨分片截留脱敏 + after_tseq 去重）、MCP 只读工具全链路策略透传与 fde-ui 全 6 项 v4.0 暗引擎点亮",
+      "refs": [
+        {
+          "file": "v2/fde/ac_worker.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/ac_worker_context.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/ac_worker_review.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/worker_runtime.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/worker_distributed.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/worker_dag.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/worker_event_io.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/worker_token_stream.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/asgi_app.py",
+          "line": 990
+        },
+        {
+          "file": "fde-ui/src/components/FdeCopilotDrawer.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/views/AttentionInboxView.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/AcWorkerPanel.tsx",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_modular_split_line_budgets_and_compat_exports",
+        "test_batch_auto_discovers_ard_acs_when_ac_ids_omitted",
+        "test_mcp_readonly_tool_passthrough_and_fail_closed_negative_control",
+        "test_live_token_sse_zero_wal_amplification_and_scrubbing",
+        "test_fde_ui_dark_engines_are_wired"
+      ]
+    },
+    {
+      "id": "R-FDE-V41-WAVE2-SANDBOXED-PATCH-PROPOSAL",
+      "text": "v4.1.0 Wave 2 无痕沙箱可验证代码补丁提案引擎（.git-stripped 影子树零污染原仓 + 唯一匹配 SEARCH/REPLACE + 1 次自修 + Tier-0 AST/Rust/WASM 验真 + Opt-In Tier-1 非 root 只读隔离 Docker 单测 + BlobStore SHA-256 读时防篡改 + 懒加载 PatchDiffViewer 与 Portal SSE 探测防 501 风暴）",
+      "refs": [
+        {
+          "file": "v2/fde/patch_sandbox.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/worker_spi.py",
+          "line": 680
+        },
+        {
+          "file": "v2/fde/routes/engagements.py",
+          "line": 1
+        },
+        {
+          "file": "v2/console/fde_routes_v20.py",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/PatchDiffViewer.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-portal/src/usePortalStream.ts",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_clean_shadow_zero_mutation_and_escape_negative_controls",
+        "test_tier0_redlines_block_real_violations_and_avoid_comment_false_positives",
+        "test_patch_spi_self_repair_ha_api_and_tamper_rejection",
+        "test_tier1_docker_disabled_by_default_image_whitelist_and_live_container",
+        "test_redteam_hardening_plus_prefix_delete_only_ast_bypasses_crlf_junction_and_token_dlp",
+        "test_patch_diff_viewer_is_lazy_chunk_outside_initial_bundle"
+      ]
+    },
+    {
+      "id": "R-FDE-V41-WAVE3-FIELD-DISCOVERY-AUTOPILOT",
+      "text": "v4.1.0 Wave 3 Day-1 混合源只读现场摸底引擎（代码+Rust 符号+跨单位 SOP 冲突+无表头脏 CSV/JSONL 全行匿名化与单文件容错+SQLite mode=ro&immutable=1 零副作用 Schema+防注入+增量不自动锁 ARD+HTTP/CLI/Wizard 全贯通）",
+      "refs": [
+        {
+          "file": "v2/fde/field_discovery.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/repo_intake.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/local_readonly_tools.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/local_executor.py",
+          "line": 230
+        },
+        {
+          "file": "scripts/bandi.py",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/QuickDeliveryWizard.tsx",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_field_discovery_detects_conflicts_dirty_data_sqlite_schema_injection_and_zero_leak",
+        "test_field_discovery_http_api_jail_and_cli_lazy_import",
+        "test_wave3_redteam_wal_immutable_headerless_csv_isolation_junction_and_conflict_units"
+      ]
     }
   ]
 }

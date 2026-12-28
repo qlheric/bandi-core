@@ -311,8 +311,43 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_discover(args: argparse.Namespace) -> int:
+    from v2.fde import field_discovery
+
+    ws = Path(args.workspace).resolve()
+    eid = str(args.engagement or "").strip()
+    data_dir = Path(args.data_dir).resolve() if args.data_dir else (_default_data_dir("solo") if eid else None)
+    try:
+        report = field_discovery.run_field_discovery(
+            ws,
+            data_dir=data_dir,
+            engagement_id=eid,
+            apply=bool(args.apply),
+            include_sqlite_schema=not bool(args.no_sqlite_schema),
+            max_files=int(args.max_files or field_discovery.MAX_DISCOVERY_FILES),
+            actor=str(args.actor or "fde-cli@local"),
+        )
+    except field_discovery.FieldDiscoveryError as exc:
+        err = {"ok": False, "code": exc.code, "message": str(exc)}
+        print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi discover] 失败 ({exc.code}): {exc}")
+        return 2
+    if args.json:
+        print(json.dumps({"ok": True, "discovery": report}, ensure_ascii=False, indent=2))
+    else:
+        hm = report["risk_heatmap"]
+        cats = hm["categories"]
+        print(
+            f"[bandi discover] repo={report['repo_name']} files={report['scanned_files_count']} "
+            f"symbols={report['code_symbols_summary'].get('symbol_count', 0)} "
+            f"risk={hm['overall_level']} sop_conflicts={cats['sop_conflicts']} "
+            f"pii_datasets={cats['pii_exposures']} injection_alerts={cats['injection_alerts']} "
+            f"sha={report['discovery_sha256'][:12]}"
+        )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="bandi", description="Bandi FDE 统一启动与现场运维 CLI（v3.5.0）")
+    parser = argparse.ArgumentParser(prog="bandi", description="Bandi FDE 统一启动与现场运维 CLI（v4.1.0）")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_up = sub.add_parser("up", help="按小微 solo 或企业 enterprise 预设一键启动 Bandi FDE")
@@ -357,6 +392,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_res.add_argument("--dry-run", action="store_true", default=False)
     p_res.add_argument("--json", action="store_true", default=False)
 
+    p_disc = sub.add_parser("discover", help="Day-1 多源混合现场只读摸底（代码+SOP冲突+脏表/PII+只读SQLite+防投毒）")
+    p_disc.add_argument("--workspace", required=True, help="目标只读工作区目录路径")
+    p_disc.add_argument("--engagement", default="", help="可选绑定 Engagement ID（apply 时必填）")
+    p_disc.add_argument("--data-dir", default="", help="可选数据目录（绑定 Engagement 时使用）")
+    p_disc.add_argument("--apply", action="store_true", default=False, help="增量入账 Context Ledger 与数据机会地图（绝不自动锁 ARD）")
+    p_disc.add_argument("--no-sqlite-schema", action="store_true", default=False, help="跳过只读 SQLite 表结构提取")
+    p_disc.add_argument("--max-files", type=int, default=5000, help="最大扫描文件数（默认 5000）")
+    p_disc.add_argument("--actor", default="fde-cli@local")
+    p_disc.add_argument("--json", action="store_true", default=False)
+
     p_fde = sub.add_parser("fde", help="转发至班底 FDE 交付主干子命令（懒加载，零全仓导入开销）")
     p_fde.add_argument("fde_args", nargs=argparse.REMAINDER, help="传给 scripts/fde.py 的子命令与参数")
 
@@ -383,6 +428,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_migrate(args)
     if args.command == "restore":
         return _cmd_restore(args)
+    if args.command == "discover":
+        return _cmd_discover(args)
     return 1
 
 

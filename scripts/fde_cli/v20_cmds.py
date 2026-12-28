@@ -16,7 +16,7 @@ fde_repo_intake = lazy_module("v2.fde.repo_intake")
 fde_worker_rt = lazy_module("v2.fde.worker_runtime")
 
 # 内联轻量参数枚举（与 v2.fde.context_ledger / ac_worker / repo_intake 同步，避免 --help 触发重模块导入）
-_MAX_SCAN_FILES = 600
+_MAX_SCAN_FILES = 5000
 _FACT_CATEGORIES: tuple[str, ...] = ("terminology", "business_rule", "constraint", "workflow")
 _QUESTION_SEVERITIES: tuple[str, ...] = ("normal", "high")
 _INTERFACE_PROTOCOLS: tuple[str, ...] = ("rest", "mcp", "sql_readonly", "file", "queue", "other")

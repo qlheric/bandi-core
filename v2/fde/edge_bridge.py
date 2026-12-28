@@ -1818,7 +1818,7 @@ def search_workspace_fast(
                     "max_matches": m_cap,
                 },
                 binary=binary,
-                timeout_s=30.0,
+                timeout_s=60.0,
             )
             if res is None:
                 cli_args = [
@@ -1833,7 +1833,7 @@ def search_workspace_fast(
                 ]
                 if case_sensitive:
                     cli_args.append("--case-sensitive")
-                res = _run_edge_json(cli_args, binary=binary, timeout_s=30.0)
+                res = _run_edge_json(cli_args, binary=binary, timeout_s=60.0)
             if isinstance(res, dict) and res.get("ok") is True:
                 return res
 
@@ -1903,13 +1903,13 @@ def list_symbols_fast(
                     "max_symbols": s_cap,
                 },
                 binary=binary,
-                timeout_s=30.0,
+                timeout_s=60.0,
             )
             if res is None:
                 res = _run_edge_json(
                     ["list-symbols", str(ws), "--max-files", str(f_cap), "--max-symbols", str(s_cap)],
                     binary=binary,
-                    timeout_s=30.0,
+                    timeout_s=60.0,
                 )
             if isinstance(res, dict) and res.get("ok") is True:
                 return res

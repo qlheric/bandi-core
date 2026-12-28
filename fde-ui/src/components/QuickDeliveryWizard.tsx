@@ -1,19 +1,23 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type React from 'react'
 import {
   createEngagement,
   getGovernanceTier,
   getSystemEdgeStatus,
   intakeDocument,
+  listAllowedWorkspaces,
+  runFieldDiscovery,
   setGovernanceTier,
 } from '../api'
 import { errorText } from './shared'
 import { SlideOverSheet } from './SlideOverSheet'
 import { CopyShaChip } from './TelemetryCharts'
 import type {
+  AllowedWorkspaceOption,
   DataLevel,
   DocumentIntakeResponse,
   EdgeSystemStatus,
+  FieldDiscoveryReport,
   GovernanceTierMode,
   GovernanceTierView,
 } from '../types'
@@ -74,10 +78,21 @@ export function QuickDeliveryWizard({
   const [docResult, setDocResult] = useState<DocumentIntakeResponse | null>(null)
   const [dragActive, setDragActive] = useState(false)
 
+  const [workspaces, setWorkspaces] = useState<AllowedWorkspaceOption[]>([])
+  const [selectedWs, setSelectedWs] = useState('.')
+  const [includeSqliteSchema, setIncludeSqliteSchema] = useState(true)
+  const [discBusy, setDiscBusy] = useState(false)
+  const [discErr, setDiscErr] = useState('')
+  const [discResult, setDiscResult] = useState<FieldDiscoveryReport | null>(null)
+  const wsReqRef = useRef(0)
+  const discReqRef = useRef(0)
+
   useEffect(() => {
     if (!open) return
     setStep1Err('')
     setDocErr('')
+    setDiscErr('')
+    setDiscResult(null)
     const chosen = defaultEngagementId || items[0]?.engagement_id || ''
     setTargetId(chosen)
     setCreateNewMode(!chosen)
@@ -89,14 +104,37 @@ export function QuickDeliveryWizard({
   }, [open, defaultEngagementId, items])
 
   useEffect(() => {
-    if (!open || !targetId || createNewMode) return
+    if (!open) return
+    // 切换项目或新建项目时立即清空上个项目的摸底与白名单状态，防止跨项目串台
+    discReqRef.current += 1
+    setDiscBusy(false)
+    setDiscErr('')
+    setDiscResult(null)
+    setWorkspaces([])
+    setSelectedWs('.')
+    if (!targetId || createNewMode) return
+    const reqId = ++wsReqRef.current
     getGovernanceTier(targetId)
       .then((res) => {
+        if (wsReqRef.current !== reqId) return
         setTierView(res.governance_tier)
         setTierMode(res.governance_tier.mode)
       })
       .catch(() => {
         /* 无历史配置时保留向导默认选项 */
+      })
+    listAllowedWorkspaces(targetId)
+      .then((res) => {
+        if (wsReqRef.current !== reqId) return
+        const list = res.workspaces ?? []
+        setWorkspaces(list)
+        setSelectedWs(list.length > 0 ? list[0].workspace_id : '.')
+      })
+      .catch(() => {
+        if (wsReqRef.current !== reqId) return
+        /* 白名单工作区拉取失败时显式重置为当前项目受管目录（.） */
+        setWorkspaces([])
+        setSelectedWs('.')
       })
   }, [open, targetId, createNewMode])
 
@@ -190,6 +228,34 @@ export function QuickDeliveryWizard({
     }
   }
 
+  const onRunFieldDiscovery = async () => {
+    if (!targetId || discBusy) return
+    const reqId = ++discReqRef.current
+    const activeTarget = targetId
+    setDiscBusy(true)
+    setDiscErr('')
+    try {
+      const res = await runFieldDiscovery(activeTarget, {
+        workspace: selectedWs || '.',
+        apply: applyToLedger,
+        include_sqlite_schema: includeSqliteSchema,
+      })
+      if (discReqRef.current !== reqId) return
+      setDiscResult(res.discovery)
+      const cats = res.discovery.risk_heatmap.categories
+      onNotify?.(
+        'ok',
+        `Day-1 混合源现场摸底完成（扫描 ${res.discovery.scanned_files_count} 文件 · SOP冲突 ${cats.sop_conflicts} · PII源 ${cats.pii_exposures} · 注入预警 ${cats.injection_alerts}）`,
+      )
+      if (applyToLedger) onChanged?.()
+    } catch (cause: unknown) {
+      if (discReqRef.current !== reqId) return
+      setDiscErr(errorText(cause))
+    } finally {
+      if (discReqRef.current === reqId) setDiscBusy(false)
+    }
+  }
+
   const finishWizard = () => {
     const chosen = targetId.trim()
     onClose()
@@ -201,11 +267,11 @@ export function QuickDeliveryWizard({
   return (
     <SlideOverSheet
       open={open}
-      busy={step1Busy || docBusy}
+      busy={step1Busy || docBusy || discBusy}
       width="lg"
-      kicker="非开发 3 步开干向导 · v2.5.0"
+      kicker="非开发 3 步开干向导 · v4.1.0"
       title="三步完成受控交付冷启动"
-      subtitle="选规模模式 → 拖入文档或表格脱敏体检 → 直达客户签收与离线验真；四条安全铁箍全程锁死。"
+      subtitle="选规模模式 → 拖文档或一键混合源摸底（代码+SOP冲突+脏表+防投毒） → 直达客户签收与离线验真。"
       testId="quick-delivery-wizard-sheet"
       onClose={onClose}
     >
@@ -458,6 +524,109 @@ export function QuickDeliveryWizard({
               </pre>
             </div>
           )}
+
+          <fieldset
+            style={{ border: '1px solid var(--border)', borderRadius: '8px', padding: '12px', marginTop: '12px' }}
+            data-testid="wizard-field-discovery-box"
+          >
+            <legend>Day-1 一键混合源现场摸底（代码 + SOP 冲突 + 脏数据 + 注入预警）</legend>
+            <p className="note" style={{ marginTop: 0 }}>
+              单次只读扫描白名单工作区（最高 5,000 文件 Rust 符号提取），自动识别跨 SOP 数值冲突、CSV/JSONL 脏表与 PII、只读 SQLite 表结构（零明细读取）与提示注入陷阱；<strong>绝不自动锁定 ARD</strong>。
+            </p>
+            <div className="admin-grid">
+              <label htmlFor={`${idPrefix}-disc-ws`}>
+                受控只读白名单工作区
+                <select
+                  id={`${idPrefix}-disc-ws`}
+                  value={selectedWs}
+                  onChange={(e) => setSelectedWs(e.target.value)}
+                  data-testid="wizard-discovery-workspace"
+                >
+                  {(workspaces.length > 0
+                    ? workspaces
+                    : [{ workspace_id: '.', name: 'engagement-root', label: '当前项目受管目录（.）', scope: 'engagement_relative', readonly: true }]
+                  ).map((w) => (
+                    <option key={w.workspace_id} value={w.workspace_id}>
+                      {w.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label htmlFor={`${idPrefix}-disc-sqlite`} style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <input
+                  id={`${idPrefix}-disc-sqlite`}
+                  type="checkbox"
+                  checked={includeSqliteSchema}
+                  onChange={(e) => setIncludeSqliteSchema(e.target.checked)}
+                />
+                只读提取 SQLite 表结构与行数（零明细行读取）
+              </label>
+            </div>
+            <div className="admin-row__actions" style={{ marginTop: '8px' }}>
+              <button
+                type="button"
+                className="admin-btn admin-btn--primary"
+                disabled={discBusy}
+                onClick={() => void onRunFieldDiscovery()}
+                data-testid="wizard-run-field-discovery-btn"
+              >
+                {discBusy ? '混合源摸底扫描中…' : '一键混合源现场摸底'}
+              </button>
+            </div>
+            {discErr && (
+              <p className="admin-error" role="alert">
+                现场摸底失败：{discErr}
+              </p>
+            )}
+            {discResult && (
+              <div className="admin-table" style={{ marginTop: '10px' }} aria-live="polite" data-testid="wizard-discovery-result">
+                <div className="admin-row">
+                  <div className="admin-row__main">
+                    <b>
+                      {discResult.repo_name} · 风险等级：{discResult.risk_heatmap.overall_level.toUpperCase()}
+                    </b>
+                    <small>
+                      扫描 {discResult.scanned_files_count} 文件 · 符号 {discResult.code_symbols_summary.symbol_count ?? 0}（{discResult.code_symbols_summary.engine || 'fallback'}） · 候选 AC {discResult.ard_draft_candidates.length} 条
+                    </small>
+                  </div>
+                  <CopyShaChip sha={discResult.discovery_sha256} label="摸底报告 SHA" />
+                </div>
+                <div className="admin-row__actions" style={{ flexWrap: 'wrap', gap: '6px', marginTop: '6px' }}>
+                  <span className="pill">SOP 冲突：{discResult.risk_heatmap.categories.sop_conflicts}</span>
+                  <span className="pill">含 PII 数据源：{discResult.risk_heatmap.categories.pii_exposures}</span>
+                  <span className="pill">提示注入预警：{discResult.risk_heatmap.categories.injection_alerts}</span>
+                  <span className="pill">已跳过敏感文件：{discResult.risk_heatmap.categories.sensitive_files_skipped}</span>
+                </div>
+                {discResult.sop_conflicts.length > 0 && (
+                  <ul className="admin-blockers" style={{ marginTop: '6px' }}>
+                    {discResult.sop_conflicts.slice(0, 4).map((c, idx) => (
+                      <li key={idx}>
+                        <b>[SOP 冲突]</b> {c.summary}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {discResult.injection_alerts.length > 0 && (
+                  <ul className="admin-blockers" style={{ marginTop: '6px' }}>
+                    {discResult.injection_alerts.slice(0, 4).map((a, idx) => (
+                      <li key={idx}>
+                        <b>[注入预警 · {a.verdict}]</b> {a.ref} — {a.action}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {discResult.data_quality_findings.length > 0 && (
+                  <div className="note" style={{ marginTop: '6px' }}>
+                    数据表体检（{discResult.data_quality_findings.length} 份，零明文外泄）：
+                    {discResult.data_quality_findings
+                      .slice(0, 4)
+                      .map((d) => `${d.rel_path}(评分 ${d.quality_score}/5${d.has_pii ? ',含PII' : ''})`)
+                      .join(' · ')}
+                  </div>
+                )}
+              </div>
+            )}
+          </fieldset>
 
           <div className="admin-row__actions">
             <button className="admin-btn" type="button" onClick={() => setStep(1)}>

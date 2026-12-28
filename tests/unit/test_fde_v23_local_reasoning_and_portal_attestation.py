@@ -376,8 +376,8 @@ def test_portal_attestation_isolation_auth_and_snapshot_stability(tmp_path: Path
         assert st == 401
         assert payload["error"]["code"] == "unauthenticated"
 
-        # 2) 写操作 → 405
-        st, payload = _http_call(host, port, "POST", "/api/portal/attestation", body={})
+        # 2) 写操作 → 405（不带未读 body 避免 TASK-079 立即 Connection:close 在 Windows 高并发下触发 2-write TCP RST）
+        st, payload = _http_call(host, port, "POST", "/api/portal/attestation", body=None)
         assert st == 405
         assert payload["error"]["code"] == "method_not_allowed"
 

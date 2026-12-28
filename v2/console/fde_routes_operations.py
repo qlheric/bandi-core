@@ -178,6 +178,15 @@ def handle_operations_write(handler: Any, parts: list[str], body: Mapping[str, A
     if parts == ["fde", "system", "index", "rebuild"]:
         serve_system_index_rebuild(handler)
         return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "field-discovery":
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        serve_field_discovery(handler, eid, body)
+        return True
     if (
         len(parts) == 5
         and parts[:2] == ["fde", "engagements"]
@@ -936,6 +945,56 @@ def serve_vendor_submission_adjudicate(
             "status": res["status"],
         },
         response_fn=lambda res: {"submission": res},
+        ok_status=200,
+    )
+
+
+def serve_field_discovery(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/field-discovery` —— Day-1 多源混合现场摸底（与 FastAPI 同构）。"""
+    from v2.fde import field_discovery as fde_field_disc_mod
+
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    apply_flag = fde_v20_routes._parse_bool(data.get("apply"), default=False)
+
+    def _run(ctx: Any) -> dict[str, Any]:
+        ws = fde_v20_routes._resolve_http_jailed_dir(
+            Path(handler.app.data_dir),
+            engagement_id,
+            data.get("workspace") or data.get("repo_path") or ".",
+            allow_empty=False,
+            err_cls=fde_field_disc_mod.FieldDiscoveryError,
+        )
+        max_files = fde_v20_routes._parse_int(
+            data.get("max_files"),
+            "max_files",
+            default=fde_field_disc_mod.MAX_DISCOVERY_FILES,
+            low=10,
+            high=10_000,
+            err_cls=fde_field_disc_mod.FieldDiscoveryError,
+        )
+        return fde_field_disc_mod.run_field_discovery(
+            ws,
+            data_dir=Path(handler.app.data_dir),
+            engagement_id=engagement_id,
+            apply=apply_flag,
+            include_sqlite_schema=fde_v20_routes._parse_bool(data.get("include_sqlite_schema"), default=True),
+            max_files=max_files,
+            actor=fde_v20_routes._authenticated_actor(ctx),
+        )
+
+    run_logged_write(
+        handler,
+        "fde.field_discovery.run",
+        {"engagement_id": engagement_id[:120], "apply": apply_flag},
+        domain_errors=(fde_field_disc_mod.FieldDiscoveryError,),
+        fn=_run,
+        after_fn=lambda res: {
+            "discovery_sha256": res["discovery_sha256"][:16],
+            "sop_conflicts": len(res["sop_conflicts"]),
+            "injection_alerts": len(res["injection_alerts"]),
+            "applied": bool(res["applied"]),
+        },
+        response_fn=lambda res: {"discovery": res},
         ok_status=200,
     )
 

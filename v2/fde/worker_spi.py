@@ -913,6 +913,12 @@ class LocalPatchProposalAdapter:
         status = "completed" if proposal["passed"] else "failed"
         handle.status = status
         handle.finished_at = _now_iso()
+        tier1_fail_detail = (
+            f"Tier-1 Docker 拦截（status={tier1.get('status')}，"
+            f"{tier1.get('reason') or ('exit=' + str(tier1.get('exit_code')))}）"
+            if tier0["passed"] and isinstance(tier1, dict) and not tier1.get("passed")
+            else f"Tier-0 blockers={tier0['blocker_count']}"
+        )
         handle.receipt = {
             "status": status,
             "raw_output": raw_model_out,
@@ -929,7 +935,7 @@ class LocalPatchProposalAdapter:
             "summary": (
                 f"沙箱补丁提案已生成并验真通过（{len(proposal['changed_files'])} 文件，patch={proposal['patch_sha256'][:12]}…）"
                 if proposal["passed"]
-                else f"沙箱补丁提案被安全/验证门禁拦截（Tier-0 blockers={tier0['blocker_count']}）"
+                else f"沙箱补丁提案被安全/验证门禁拦截（{tier1_fail_detail}）"
             ),
             "tool_trace": tool_trace,
         }
