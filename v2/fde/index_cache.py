@@ -86,30 +86,75 @@ def is_auto_refresh_enabled() -> bool:
     return str(os.environ.get(AUTO_REFRESH_ENV, "")).strip().lower() in _TRUTHY_FLAGS
 
 
-def compute_source_fingerprint(data_dir: Path) -> str:
-    """计算 `<data_dir>/fde/engagements/` 文件真源的确定性 SHA-256 指纹（只读）。"""
+def _is_list_projection_dir(rel_posix: str) -> bool:
+    """剪枝判断目录是否需要深入遍历（跳过高频不影响列表投影的子树，避免无谓 syscall）。"""
+    parts = rel_posix.split("/")
+    if len(parts) < 2:
+        return True
+    sub_parts = parts[1:]
+    if sub_parts[0] in _FINGERPRINT_SKIP_FIRST_SUBDIRS:
+        return False
+    sub_dir = "/".join(sub_parts) + "/"
+    for prefix in _FINGERPRINT_SKIP_NESTED_PREFIXES:
+        if sub_dir.startswith(prefix):
+            return False
+    return True
+
+
+def _collect_fingerprint_files_scandir(eng_root: Path) -> list[tuple[str, str]]:
+    """剪枝版 `os.scandir` 目录遍历（绝不进入 ac-runs/context-ledger 等跳过子树，与 Rust 100% 同构）。"""
+    out: list[tuple[str, str]] = []
+    stack: list[tuple[str, str]] = [("", str(eng_root))]
+    while stack:
+        rel_prefix, cur_dir = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    try:
+                        if entry.is_dir(follow_symlinks=True):
+                            if _is_list_projection_dir(rel):
+                                stack.append((rel, entry.path))
+                        elif entry.is_file(follow_symlinks=True):
+                            name_low = name.lower()
+                            if any(name_low.endswith(suf) for suf in _SKIP_SUFFIXES):
+                                continue
+                            if not _is_list_projection_rel(rel):
+                                continue
+                            out.append((rel, entry.path))
+                    except OSError as exc:
+                        _ = exc
+        except OSError as exc:
+            _ = exc
+    out.sort(key=lambda item: item[0])
+    return out
+
+
+def compute_source_fingerprint(data_dir: Path, *, prefer_rust: bool = True) -> str:
+    """计算 `<data_dir>/fde/engagements/` 文件真源的确定性 SHA-256 指纹（只读；优先 Rust 多核，剪枝 scandir 回退）。"""
     eng_root = Path(data_dir) / "fde" / "engagements"
     if not eng_root.is_dir():
         return hashlib.sha256(b"empty-engagements-v1").hexdigest()
 
+    if prefer_rust:
+        from . import edge_bridge as fde_edge
+
+        ru_fp = fde_edge.hash_fingerprint_fast(
+            eng_root,
+            max_content_bytes=_CONTENT_HASH_MAX_BYTES,
+            prefer_rust=True,
+        )
+        if ru_fp:
+            return ru_fp
+
     hasher = hashlib.sha256()
     hasher.update(b"bandi-fde-engagements-fp-v1\n")
-    files: list[tuple[str, Path]] = []
-    for path in eng_root.rglob("*"):
-        if not path.is_file():
-            continue
-        name_low = path.name.lower()
-        if any(name_low.endswith(suf) for suf in _SKIP_SUFFIXES):
-            continue
-        rel = path.relative_to(eng_root).as_posix()
-        if not _is_list_projection_rel(rel):
-            continue
-        files.append((rel, path))
-    files.sort(key=lambda item: item[0])
+    files = _collect_fingerprint_files_scandir(eng_root)
 
-    for rel, path in files:
+    for rel, full_path in files:
         try:
-            st = path.stat()
+            st = os.stat(full_path)
         except OSError:
             continue
         hasher.update(rel.encode("utf-8"))
@@ -117,7 +162,8 @@ def compute_source_fingerprint(data_dir: Path) -> str:
         hasher.update(f"{st.st_size}:".encode("ascii"))
         if st.st_size <= _CONTENT_HASH_MAX_BYTES:
             try:
-                content_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+                with open(full_path, "rb") as fh:
+                    content_sha = hashlib.sha256(fh.read()).hexdigest()
                 hasher.update(content_sha.encode("ascii"))
             except OSError:
                 hasher.update(f"mtime:{st.st_mtime_ns}".encode("ascii"))

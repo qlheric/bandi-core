@@ -9,18 +9,24 @@
 
 from __future__ import annotations
 
+import atexit
+import base64
 import csv
 import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
+import struct
 import subprocess
 import tempfile
+import threading
+import time
 import zipfile
 import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from . import airgap_ops
 from . import handover_bundle
@@ -28,8 +34,12 @@ from . import otel_genai_metrics
 from . import security_primitives
 
 BANDI_EDGE_BIN_ENV = "BANDI_EDGE_BIN"
+BANDI_EDGE_DISABLE_POOL_ENV = "BANDI_EDGE_DISABLE_POOL"
+BANDI_EDGE_SCAN_WORKERS_ENV = "BANDI_EDGE_SCAN_WORKERS"
+BANDI_EDGE_WASM_WORKERS_ENV = "BANDI_EDGE_WASM_WORKERS"
 SUPPORT_BUNDLE_HMAC_KEY_ENV = "BANDI_SUPPORT_BUNDLE_HMAC_KEY"
 _DEFAULT_SUBPROCESS_TIMEOUT_S = 30.0
+_MAX_RPC_FRAME_BYTES = 32 * 1024 * 1024
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
         ".git",
@@ -45,6 +55,422 @@ _SKIP_DIRS: frozenset[str] = frozenset(
 )
 _MAX_FINDINGS = 200
 _MAX_FILE_SCAN_BYTES = 32 * 1024 * 1024
+_TRUTHY_FLAGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+
+_EDGE_STATUS_CACHE_LOCK = threading.Lock()
+_EDGE_STATUS_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
+def _is_pool_disabled() -> bool:
+    return str(os.environ.get(BANDI_EDGE_DISABLE_POOL_ENV, "") or "").strip().lower() in _TRUTHY_FLAGS
+
+
+def _env_worker_count(env_name: str, default: int, lo: int, hi: int) -> int:
+    raw = str(os.environ.get(env_name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(lo, min(hi, int(raw)))
+    except ValueError:
+        return default
+
+
+def _binary_stat_key(binary: Path) -> tuple[str, int, int] | None:
+    try:
+        resolved = binary.resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    return (os.path.normcase(str(resolved)), int(st.st_mtime_ns), int(st.st_size))
+
+
+def _read_exact(stream: Any, n: int) -> bytes:
+    if n <= 0:
+        return b""
+    chunks: list[bytes] = []
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            return b""
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+def _terminate_proc_clean(proc: subprocess.Popen[bytes] | None) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+    except OSError as exc:
+        _ = exc  # 进程已退出时管道关闭失败属预期
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=0.35)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=0.5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        _ = exc
+        try:
+            proc.kill()
+        except OSError as kill_exc:
+            _ = kill_exc
+    try:
+        if proc.stdout is not None and not proc.stdout.closed:
+            proc.stdout.close()
+    except OSError as exc:
+        _ = exc
+
+
+class _StdioWorkerSlot:
+    """单个常驻 `bandi-edge serve-stdio` 子进程槽位（严格物理隔离 mode=scan vs mode=wasm）。"""
+
+    def __init__(self, slot_id: int, mode: str) -> None:
+        self.slot_id = slot_id
+        self.mode = mode
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.binary_key: tuple[str, int, int] | None = None
+        self.deadline: float = 0.0
+        self.timed_out: bool = False
+        self.requests: int = 0
+        self.restarts: int = 0
+
+    def close(self) -> None:
+        proc = self.proc
+        self.proc = None
+        self.binary_key = None
+        self.deadline = 0.0
+        self.timed_out = False
+        _terminate_proc_clean(proc)
+
+    def ensure_started(self, binary: Path, bin_key: tuple[str, int, int]) -> subprocess.Popen[bytes] | None:
+        if (
+            self.proc is not None
+            and self.binary_key == bin_key
+            and self.proc.poll() is None
+            and self.proc.stdin is not None
+            and self.proc.stdout is not None
+        ):
+            return self.proc
+        if self.proc is not None:
+            self.restarts += 1
+            self.close()
+        try:
+            proc = subprocess.Popen(
+                [str(binary), "serve-stdio", "--mode", self.mode],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=65536,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        self.proc = proc
+        self.binary_key = bin_key
+        return proc
+
+
+class EdgeStdioPool:
+    """常驻 Rust `bandi-edge serve-stdio` 双隔离池（4 字节大端帧二进制 RPC + 共享看门狗超时强杀）。"""
+
+    def __init__(self, *, mode: str, max_workers: int) -> None:
+        self.mode = mode
+        self._max_workers = max(1, int(max_workers))
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._slots: list[_StdioWorkerSlot] = [
+            _StdioWorkerSlot(i, mode) for i in range(self._max_workers)
+        ]
+        self._free: list[_StdioWorkerSlot] = list(reversed(self._slots))
+        self._in_flight: int = 0
+        self._binary_key: tuple[str, int, int] | None = None
+        self._unsupported_keys: set[tuple[str, int, int]] = set()
+        self._watchdog_started: bool = False
+        self._closed: bool = False
+        self._total_calls: int = 0
+        self._total_timeouts: int = 0
+        self._total_errors: int = 0
+
+    def _ensure_watchdog_locked(self) -> None:
+        if self._watchdog_started or self._closed:
+            return
+        self._watchdog_started = True
+        t = threading.Thread(
+            target=self._watchdog_loop,
+            name=f"bandi-edge-{self.mode}-watchdog",
+            daemon=True,
+        )
+        t.start()
+
+    def _watchdog_loop(self) -> None:
+        while True:
+            to_kill: list[subprocess.Popen[bytes]] = []
+            with self._lock:
+                while not self._closed and self._in_flight == 0:
+                    self._cv.wait()
+                if self._closed:
+                    return
+                now = time.monotonic()
+                next_dl: float | None = None
+                for slot in self._slots:
+                    dl = slot.deadline
+                    if dl <= 0.0:
+                        continue
+                    if now >= dl:
+                        slot.timed_out = True
+                        slot.deadline = 0.0
+                        if slot.proc is not None:
+                            to_kill.append(slot.proc)
+                    elif next_dl is None or dl < next_dl:
+                        next_dl = dl
+                if not to_kill and next_dl is not None:
+                    wait_s = max(0.005, min(next_dl - now, 0.25))
+                    self._cv.wait(timeout=wait_s)
+            for proc in to_kill:
+                try:
+                    proc.kill()
+                except OSError as exc:
+                    _ = exc
+
+    def _checkout_slot(self, bin_key: tuple[str, int, int], timeout_s: float) -> _StdioWorkerSlot | None:
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+        with self._lock:
+            if self._closed:
+                return None
+            if self._binary_key is not None and self._binary_key != bin_key:
+                for s in self._free:
+                    s.close()
+            self._binary_key = bin_key
+            while not self._free and not self._closed:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return None
+                self._cv.wait(timeout=rem)
+            if self._closed or not self._free:
+                return None
+            return self._free.pop()
+
+    def _return_slot(self, slot: _StdioWorkerSlot) -> None:
+        with self._lock:
+            if self._closed:
+                slot.close()
+                return
+            self._free.append(slot)
+            self._cv.notify_all()
+
+    def call(
+        self,
+        req: dict[str, Any],
+        *,
+        binary: Path,
+        timeout_s: float = _DEFAULT_SUBPROCESS_TIMEOUT_S,
+        raise_on_timeout: bool = False,
+    ) -> dict[str, Any] | None:
+        if _is_pool_disabled():
+            return None
+        bin_key = _binary_stat_key(binary)
+        if bin_key is None:
+            return None
+        with self._lock:
+            if bin_key in self._unsupported_keys:
+                return None
+
+        payload_bytes = json.dumps(req, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(payload_bytes) > _MAX_RPC_FRAME_BYTES:
+            return None
+        frame = struct.pack(">I", len(payload_bytes)) + payload_bytes
+
+        # Allow 1 automatic transparent retry when an idle pre-existing worker died before this call
+        for attempt in range(2):
+            slot = self._checkout_slot(bin_key, timeout_s=timeout_s)
+            if slot is None:
+                if raise_on_timeout:
+                    raise TimeoutError(f"bandi-edge {self.mode} pool saturated")
+                return None
+            try:
+                was_existing = slot.proc is not None and slot.binary_key == bin_key
+                proc = slot.ensure_started(binary, bin_key)
+                if proc is None or proc.stdin is None or proc.stdout is None:
+                    return None
+
+                with self._lock:
+                    self._ensure_watchdog_locked()
+                    slot.timed_out = False
+                    slot.deadline = time.monotonic() + max(0.05, float(timeout_s))
+                    self._in_flight += 1
+                    self._cv.notify_all()
+
+                raw_resp = b""
+                protocol_mismatch = False
+                try:
+                    proc.stdin.write(frame)
+                    proc.stdin.flush()
+                    hdr = _read_exact(proc.stdout, 4)
+                    if len(hdr) == 4:
+                        resp_len = struct.unpack(">I", hdr)[0]
+                        if resp_len == 0 or resp_len > _MAX_RPC_FRAME_BYTES:
+                            protocol_mismatch = True
+                        else:
+                            raw_resp = _read_exact(proc.stdout, resp_len)
+                except (OSError, ValueError):
+                    raw_resp = b""
+                finally:
+                    with self._lock:
+                        slot.deadline = 0.0
+                        self._in_flight = max(0, self._in_flight - 1)
+                        was_timeout = slot.timed_out
+                        slot.timed_out = False
+
+                if was_timeout:
+                    slot.restarts += 1
+                    slot.close()
+                    with self._lock:
+                        self._total_timeouts += 1
+                    if raise_on_timeout:
+                        raise TimeoutError(f"bandi-edge {self.mode} worker timed out after {timeout_s}s")
+                    return None
+
+                if protocol_mismatch:
+                    slot.close()
+                    with self._lock:
+                        self._unsupported_keys.add(bin_key)
+                        self._total_errors += 1
+                    return None
+
+                if not raw_resp:
+                    exit_code = proc.poll()
+                    slot.restarts += 1
+                    slot.close()
+                    with self._lock:
+                        self._total_errors += 1
+                        if not was_existing and exit_code is not None and exit_code != 0:
+                            self._unsupported_keys.add(bin_key)
+                            return None
+                    if was_existing and attempt == 0:
+                        continue
+                    return None
+
+                try:
+                    parsed = json.loads(raw_resp.decode("utf-8", errors="replace"))
+                except ValueError:
+                    slot.restarts += 1
+                    slot.close()
+                    with self._lock:
+                        self._total_errors += 1
+                    return None
+
+                if not isinstance(parsed, dict):
+                    return None
+                slot.requests += 1
+                with self._lock:
+                    self._total_calls += 1
+                return parsed
+            finally:
+                self._return_slot(slot)
+        return None
+
+    def kill_active_workers_for_test(self) -> int:
+        """测试辅助：向当前存活子进程发强杀信号，验证物理隔离与自动自愈。"""
+        killed = 0
+        with self._lock:
+            procs = [s.proc for s in self._slots if s.proc is not None and s.proc.poll() is None]
+        for p in procs:
+            try:
+                p.kill()
+                p.wait(timeout=1.0)
+                killed += 1
+            except (OSError, subprocess.SubprocessError) as exc:
+                _ = exc
+        return killed
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            alive = sum(1 for s in self._slots if s.proc is not None and s.proc.poll() is None)
+            pids = [int(s.proc.pid) for s in self._slots if s.proc is not None and s.proc.poll() is None]
+            restarts = sum(s.restarts for s in self._slots)
+            return {
+                "mode": self.mode,
+                "max_workers": self._max_workers,
+                "alive_workers": alive,
+                "pids": pids,
+                "total_calls": self._total_calls,
+                "total_timeouts": self._total_timeouts,
+                "total_errors": self._total_errors,
+                "total_restarts": restarts,
+            }
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+            slots = list(self._slots)
+            self._cv.notify_all()
+        for slot in slots:
+            slot.close()
+
+
+_POOLS_INIT_LOCK = threading.Lock()
+_SCAN_POOL: EdgeStdioPool | None = None
+_WASM_POOL: EdgeStdioPool | None = None
+
+
+def _get_scan_pool() -> EdgeStdioPool:
+    global _SCAN_POOL
+    if _SCAN_POOL is not None and not _SCAN_POOL._closed:
+        return _SCAN_POOL
+    with _POOLS_INIT_LOCK:
+        if _SCAN_POOL is None or _SCAN_POOL._closed:
+            _SCAN_POOL = EdgeStdioPool(
+                mode="scan",
+                max_workers=_env_worker_count(BANDI_EDGE_SCAN_WORKERS_ENV, 2, 1, 8),
+            )
+        return _SCAN_POOL
+
+
+def _get_wasm_pool() -> EdgeStdioPool:
+    global _WASM_POOL
+    if _WASM_POOL is not None and not _WASM_POOL._closed:
+        return _WASM_POOL
+    with _POOLS_INIT_LOCK:
+        if _WASM_POOL is None or _WASM_POOL._closed:
+            _WASM_POOL = EdgeStdioPool(
+                mode="wasm",
+                max_workers=_env_worker_count(BANDI_EDGE_WASM_WORKERS_ENV, 2, 1, 4),
+            )
+        return _WASM_POOL
+
+
+def shutdown_edge_pools() -> None:
+    """优雅关闭常驻 scan 与 wasm 物理隔离进程池并清空状态缓存（用于退出/测试隔离）。"""
+    global _SCAN_POOL, _WASM_POOL
+    with _POOLS_INIT_LOCK:
+        sp, wp = _SCAN_POOL, _WASM_POOL
+        _SCAN_POOL = None
+        _WASM_POOL = None
+    if sp is not None:
+        sp.shutdown()
+    if wp is not None:
+        wp.shutdown()
+    with _EDGE_STATUS_CACHE_LOCK:
+        _EDGE_STATUS_CACHE.clear()
+
+
+def edge_pool_stats() -> dict[str, Any]:
+    """返回 scan / wasm 双物理隔离池运行时指标（绝不含敏感正文或绝对路径）。"""
+    sp = _SCAN_POOL
+    wp = _WASM_POOL
+    return {
+        "pool_disabled": _is_pool_disabled(),
+        "scan_pool": sp.stats() if sp is not None else {"mode": "scan", "alive_workers": 0, "pids": [], "total_calls": 0, "total_timeouts": 0, "total_errors": 0, "total_restarts": 0},
+        "wasm_pool": wp.stats() if wp is not None else {"mode": "wasm", "alive_workers": 0, "pids": [], "total_calls": 0, "total_timeouts": 0, "total_errors": 0, "total_restarts": 0},
+    }
+
+
+atexit.register(shutdown_edge_pools)
 
 
 def _repo_root() -> Path:
@@ -104,7 +530,7 @@ def _run_edge_json(
 
 
 def edge_status(repo_root: Path | None = None) -> dict[str, Any]:
-    """返回当前运行时边缘引擎就绪状态（绝不泄露宿主机绝对路径）。"""
+    """返回当前运行时边缘引擎就绪状态（按 (path, mtime_ns, size) 缓存，绝不泄露宿主机绝对路径）。"""
     binary = locate_bandi_edge_binary(repo_root=repo_root)
     if binary is None:
         return {
@@ -113,6 +539,7 @@ def edge_status(repo_root: Path | None = None) -> dict[str, Any]:
             "version": "python-stdlib",
             "binary_present": False,
             "zero_external_crates": False,
+            "serve_stdio": False,
             "capabilities": [
                 "sha256",
                 "scan-pii",
@@ -123,39 +550,64 @@ def edge_status(repo_root: Path | None = None) -> dict[str, Any]:
                 "verify-backup",
                 "wasm-inspect",
                 "wasm-exec",
+                "search-workspace",
+                "list-symbols",
+                "hash-fingerprint",
                 "doctor",
                 "support-bundle",
             ],
         }
-    info = _run_edge_json(["version"], binary=binary, timeout_s=5.0)
+    stat_key = _binary_stat_key(binary)
+    if stat_key is not None:
+        with _EDGE_STATUS_CACHE_LOCK:
+            cached = _EDGE_STATUS_CACHE.get(stat_key)
+            if cached is not None:
+                return {**cached, "capabilities": list(cached["capabilities"])}
+
+    info = _get_scan_pool().call({"op": "version"}, binary=binary, timeout_s=5.0)
+    used_stdio = isinstance(info, dict) and info.get("ok") is True
+    if not used_stdio:
+        info = _run_edge_json(["version"], binary=binary, timeout_s=5.0)
     if isinstance(info, dict) and info.get("ok") is True:
-        return {
+        ver = str(info.get("version") or "1.0.0")
+        caps = [
+            "sha256",
+            "scan-pii",
+            "scan-csv",
+            "scan-log",
+            "scan-injection",
+            "verify-bundle",
+            "verify-backup",
+            "wasm-inspect",
+            "wasm-exec",
+            "doctor",
+            "support-bundle",
+        ]
+        if used_stdio or ver.startswith("3."):
+            caps.extend(["search-workspace", "list-symbols", "hash-fingerprint", "serve-stdio"])
+        status_doc = {
             "available": True,
             "engine": "rust_bandi_edge",
-            "version": str(info.get("version") or "1.0.0"),
+            "version": ver,
             "binary_present": True,
             "binary_name": binary.name,
             "zero_external_crates": bool(info.get("zero_external_crates", True)),
-            "capabilities": [
-                "sha256",
-                "scan-pii",
-                "scan-csv",
-                "scan-log",
-                "scan-injection",
-                "verify-bundle",
-                "verify-backup",
-                "wasm-inspect",
-                "wasm-exec",
-                "doctor",
-                "support-bundle",
-            ],
+            "serve_stdio": bool(used_stdio or info.get("serve_stdio", False)),
+            "capabilities": caps,
         }
+        if stat_key is not None:
+            with _EDGE_STATUS_CACHE_LOCK:
+                if len(_EDGE_STATUS_CACHE) >= 32:
+                    _EDGE_STATUS_CACHE.clear()
+                _EDGE_STATUS_CACHE[stat_key] = status_doc
+        return {**status_doc, "capabilities": list(caps)}
     return {
         "available": False,
         "engine": "python_fallback",
         "version": "python-stdlib",
         "binary_present": True,
         "zero_external_crates": False,
+        "serve_stdio": False,
         "capabilities": ["sha256", "scan-pii", "scan-csv", "verify-bundle"],
     }
 
@@ -198,8 +650,18 @@ def sha256_fast(
     max_files: int = 5000,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """流式计算单文件或目录的确定性 SHA-256（优先 Rust 原生引擎，自动回退纯 Python）。"""
+    """流式计算单文件或目录的确定性 SHA-256（单文件直走 OpenSSL 硬件 SHA-NI 零进程开销，目录按需走 Rust/OpenSSL）。"""
     path = Path(target)
+    if path.is_file():
+        # 单文件场景 Python hashlib 直调 OpenSSL SHA-NI，比拉子进程快 50x–500x 且零内存膨胀
+        digest, size = _hash_file_py(path)
+        return {
+            "ok": True,
+            "engine": "openssl_hashlib" if prefer_rust else "python_fallback",
+            "kind": "file",
+            "bytes": size,
+            "sha256": digest,
+        }
     if prefer_rust:
         binary = locate_bandi_edge_binary(repo_root=repo_root)
         if binary is not None:
@@ -210,15 +672,6 @@ def sha256_fast(
             if isinstance(res, dict) and res.get("ok") is True:
                 return res
 
-    if path.is_file():
-        digest, size = _hash_file_py(path)
-        return {
-            "ok": True,
-            "engine": "python_fallback",
-            "kind": "file",
-            "bytes": size,
-            "sha256": digest,
-        }
     files = _collect_files_py(path, max_files)
     entries: list[dict[str, Any]] = []
     total_bytes = 0
@@ -251,10 +704,16 @@ def scan_pii_fast(
     if prefer_rust:
         binary = locate_bandi_edge_binary(repo_root=repo_root)
         if binary is not None:
-            res = _run_edge_json(
-                ["scan-pii", str(path), "--max-files", str(int(max_files))],
+            res = _get_scan_pool().call(
+                {"op": "scan_pii", "path": str(path), "max_files": int(max_files)},
                 binary=binary,
+                timeout_s=_DEFAULT_SUBPROCESS_TIMEOUT_S,
             )
+            if res is None:
+                res = _run_edge_json(
+                    ["scan-pii", str(path), "--max-files", str(int(max_files))],
+                    binary=binary,
+                )
             if isinstance(res, dict) and res.get("ok") is True:
                 return res
 
@@ -323,10 +782,16 @@ def scan_csv_fast(
     if prefer_rust:
         binary = locate_bandi_edge_binary(repo_root=repo_root)
         if binary is not None:
-            res = _run_edge_json(
-                ["scan-csv", str(path), "--max-rows", str(limit)],
+            res = _get_scan_pool().call(
+                {"op": "scan_csv", "path": str(path), "max_rows": limit},
                 binary=binary,
+                timeout_s=_DEFAULT_SUBPROCESS_TIMEOUT_S,
             )
+            if res is None:
+                res = _run_edge_json(
+                    ["scan-csv", str(path), "--max-rows", str(limit)],
+                    binary=binary,
+                )
             if isinstance(res, dict) and res.get("ok") is True:
                 return res
 
@@ -405,7 +870,13 @@ def verify_bundle_fast(
     if prefer_rust:
         binary = locate_bandi_edge_binary(repo_root=repo_root)
         if binary is not None:
-            res = _run_edge_json(["verify-bundle", str(path)], binary=binary)
+            res = _get_scan_pool().call(
+                {"op": "verify_bundle", "path": str(path)},
+                binary=binary,
+                timeout_s=_DEFAULT_SUBPROCESS_TIMEOUT_S,
+            )
+            if res is None:
+                res = _run_edge_json(["verify-bundle", str(path)], binary=binary)
             if isinstance(res, dict) and "valid" in res:
                 return res
 
@@ -740,7 +1211,13 @@ def verify_backup_archive(
     if prefer_rust:
         binary = locate_bandi_edge_binary(repo_root=repo_root)
         if binary is not None:
-            res = _run_edge_json(["verify-backup", str(zp)], binary=binary, timeout_s=30.0)
+            res = _get_scan_pool().call(
+                {"op": "verify_backup", "path": str(zp)},
+                binary=binary,
+                timeout_s=30.0,
+            )
+            if res is None:
+                res = _run_edge_json(["verify-backup", str(zp)], binary=binary, timeout_s=30.0)
             if isinstance(res, dict) and "ok" in res:
                 return res
 
@@ -788,7 +1265,13 @@ def scan_log_stream(
     if prefer_rust:
         binary = locate_bandi_edge_binary(repo_root=repo_root)
         if binary is not None:
-            res = _run_edge_json(["scan-log", str(lp), "--max-lines", str(cap)], binary=binary, timeout_s=30.0)
+            res = _get_scan_pool().call(
+                {"op": "scan_log", "path": str(lp), "max_lines": cap},
+                binary=binary,
+                timeout_s=30.0,
+            )
+            if res is None:
+                res = _run_edge_json(["scan-log", str(lp), "--max-lines", str(cap)], binary=binary, timeout_s=30.0)
             if isinstance(res, dict) and res.get("ok") is True:
                 return res
 
@@ -1019,11 +1502,17 @@ def scan_injection_fast(
     if prefer_rust:
         binary = locate_bandi_edge_binary(repo_root=repo_root)
         if binary is not None:
-            res = _run_edge_json(
-                ["scan-injection", str(p), "--max-bytes", str(cap)],
+            res = _get_scan_pool().call(
+                {"op": "scan_injection", "path": str(p), "max_bytes": cap},
                 binary=binary,
                 timeout_s=15.0,
             )
+            if res is None:
+                res = _run_edge_json(
+                    ["scan-injection", str(p), "--max-bytes", str(cap)],
+                    binary=binary,
+                    timeout_s=15.0,
+                )
             if isinstance(res, dict) and res.get("ok") is True:
                 return res
     if not p.is_file():
@@ -1089,29 +1578,44 @@ def scan_and_neutralize_text(
     record_metric: bool = True,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """执行层统一防注入入口：扫描文本、仅中和 Tier-1 结构攻击（Tier-2 仅告警）、记入低基数 OTel 指标。"""
+    """执行层统一防注入入口：优先经 `serve-stdio` 常驻池单往返零临时文件扫描+中和，缺失时无缝回退。"""
     raw_text = str(text or "")
     raw_bytes = raw_text.encode("utf-8", errors="replace")
     cap = max(1024, min(16 * 1024 * 1024, int(max_bytes)))
     scan_res: dict[str, Any] | None = None
+    used_inline_stdio = False
     if prefer_rust and raw_bytes:
         binary = locate_bandi_edge_binary(repo_root=repo_root)
         if binary is not None:
-            tmp_path: Path | None = None
-            try:
-                with tempfile.NamedTemporaryFile(prefix="bandi-inj-", suffix=".txt", delete=False) as tf:
-                    tf.write(raw_bytes)
-                    tmp_path = Path(tf.name)
-                scan_res = _run_edge_json(
-                    ["scan-injection", str(tmp_path), "--max-bytes", str(cap)],
-                    binary=binary,
-                    timeout_s=10.0,
-                )
-            except OSError:
-                scan_res = None
-            finally:
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
+            pool_res = _get_scan_pool().call(
+                {
+                    "op": "scan_injection",
+                    "text": raw_text,
+                    "max_bytes": cap,
+                    "neutralize": True,
+                },
+                binary=binary,
+                timeout_s=10.0,
+            )
+            if isinstance(pool_res, dict) and pool_res.get("ok") is True:
+                scan_res = pool_res
+                used_inline_stdio = True
+            else:
+                tmp_path: Path | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(prefix="bandi-inj-", suffix=".txt", delete=False) as tf:
+                        tf.write(raw_bytes)
+                        tmp_path = Path(tf.name)
+                    scan_res = _run_edge_json(
+                        ["scan-injection", str(tmp_path), "--max-bytes", str(cap)],
+                        binary=binary,
+                        timeout_s=10.0,
+                    )
+                except OSError:
+                    scan_res = None
+                finally:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
     if not isinstance(scan_res, dict) or scan_res.get("ok") is not True:
         truncated_py = len(raw_bytes) > cap
         scan_slice = raw_bytes[:cap].decode("utf-8", errors="replace") if truncated_py else raw_text
@@ -1124,8 +1628,13 @@ def scan_and_neutralize_text(
     verdict = str(scan_res.get("verdict") or "clean")
     engine = str(scan_res.get("engine") or "python_fallback")
     truncated = bool(scan_res.get("truncated"))
-    # 若扫描命中高危或发生字节截断，均对全文执行高危结构字符/围栏标签中和，杜绝尾部逃逸
-    if int(scan_res.get("high_count") or 0) > 0 or truncated:
+    if used_inline_stdio and "sanitized_elements" in scan_res:
+        sanitized_chars = int(scan_res.get("sanitized_elements") or 0)
+        if scan_res.get("modified") and isinstance(scan_res.get("sanitized_text"), str):
+            clean_text = str(scan_res["sanitized_text"])
+        else:
+            clean_text = raw_text
+    elif int(scan_res.get("high_count") or 0) > 0 or truncated:
         clean_text, sanitized_chars = _neutralize_high_risk_injection(raw_text)
         if sanitized_chars > 0 and verdict != "blocked_sanitized":
             verdict = "blocked_sanitized"
@@ -1157,23 +1666,291 @@ def scan_and_neutralize_text(
     }
 
 
+def wasm_inspect_via_pool(
+    *,
+    binary: Path,
+    wasm_path: Path,
+    timeout_s: float = 10.0,
+) -> dict[str, Any] | None:
+    """在物理隔离的 WASM 池执行 `wasm_inspect`；池禁用或不可用时返回 None 由调用方回退 CLI。"""
+    return _get_wasm_pool().call(
+        {"op": "wasm_inspect", "path": str(Path(wasm_path))},
+        binary=binary,
+        timeout_s=timeout_s,
+        raise_on_timeout=True,
+    )
+
+
+def wasm_exec_via_pool(
+    *,
+    binary: Path,
+    wasm_path: Path,
+    func: str,
+    int_args: Sequence[int] = (),
+    input_bytes: bytes | None = None,
+    fuel_limit: int = 200_000,
+    timeout_s: float = 15.0,
+) -> dict[str, Any] | None:
+    """在物理隔离的 WASM 池执行 `wasm_exec`（输入直传 Base64 零临时文件，超时强杀仅该 WASM 槽位）。"""
+    req: dict[str, Any] = {
+        "op": "wasm_exec",
+        "path": str(Path(wasm_path)),
+        "func": str(func),
+        "args": [int(a) for a in int_args],
+        "fuel": int(fuel_limit),
+    }
+    if input_bytes is not None:
+        req["input_b64"] = base64.b64encode(bytes(input_bytes)).decode("ascii")
+    return _get_wasm_pool().call(
+        req,
+        binary=binary,
+        timeout_s=timeout_s,
+        raise_on_timeout=True,
+    )
+
+
+def hash_fingerprint_fast(
+    engagements_root: Path,
+    *,
+    max_content_bytes: int = 32 * 1024,
+    prefer_rust: bool = True,
+    repo_root: Path | None = None,
+) -> str | None:
+    """委托 Rust 多核 `hash-fingerprint` 计算与 D-031 逐比特一致的 engagements 目录指纹；不可用返回 None。"""
+    if not prefer_rust:
+        return None
+    binary = locate_bandi_edge_binary(repo_root=repo_root)
+    if binary is None:
+        return None
+    p = Path(engagements_root)
+    cap = max(1024, int(max_content_bytes))
+    res = _get_scan_pool().call(
+        {"op": "hash_fingerprint", "path": str(p), "max_content_bytes": cap},
+        binary=binary,
+        timeout_s=15.0,
+    )
+    if res is None:
+        res = _run_edge_json(
+            ["hash-fingerprint", str(p), "--max-content-bytes", str(cap)],
+            binary=binary,
+            timeout_s=15.0,
+        )
+    if isinstance(res, dict) and res.get("ok") is True and isinstance(res.get("fingerprint"), str):
+        return str(res["fingerprint"])
+    return None
+
+
+_PY_SYMBOL_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("function", re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")),
+    ("class", re.compile(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    ("function", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    ("struct", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    ("enum", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    ("function", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)")),
+    ("interface", re.compile(r"^\s*(?:export\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)")),
+    ("function", re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)")),
+)
+
+
+def search_workspace_fast(
+    workspace: Path,
+    query: str,
+    *,
+    case_sensitive: bool = False,
+    max_files: int = 20_000,
+    max_matches: int = 100,
+    prefer_rust: bool = True,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """多核只读代码库全文搜索（优先 Rust `search-workspace`，支持 5,000+ 文件零截断，缺失自动回退纯 Python）。"""
+    ws = Path(workspace)
+    q = str(query or "")
+    if not q.strip():
+        return {"ok": False, "engine": "python_fallback", "code": "invalid_query", "error": "query 不能为空"}
+    f_cap = max(1, min(int(max_files), 100_000))
+    m_cap = max(1, min(int(max_matches), 2_000))
+    if prefer_rust:
+        binary = locate_bandi_edge_binary(repo_root=repo_root)
+        if binary is not None:
+            res = _get_scan_pool().call(
+                {
+                    "op": "search_workspace",
+                    "path": str(ws),
+                    "query": q,
+                    "case_sensitive": bool(case_sensitive),
+                    "max_files": f_cap,
+                    "max_matches": m_cap,
+                },
+                binary=binary,
+                timeout_s=30.0,
+            )
+            if res is None:
+                cli_args = [
+                    "search-workspace",
+                    str(ws),
+                    "--query",
+                    q,
+                    "--max-files",
+                    str(f_cap),
+                    "--max-matches",
+                    str(m_cap),
+                ]
+                if case_sensitive:
+                    cli_args.append("--case-sensitive")
+                res = _run_edge_json(cli_args, binary=binary, timeout_s=30.0)
+            if isinstance(res, dict) and res.get("ok") is True:
+                return res
+
+    from . import local_readonly_tools
+
+    if not ws.is_dir():
+        return {"ok": False, "engine": "python_fallback", "code": "not_found", "error": "工作区目录不存在"}
+    needle = q if case_sensitive else q.lower()
+    matches: list[dict[str, Any]] = []
+    files_scanned = 0
+    truncated = False
+    for fpath, rel in local_readonly_tools._iter_safe_workspace_files(ws):
+        if files_scanned >= f_cap:
+            truncated = True
+            break
+        try:
+            st = fpath.stat()
+            if st.st_size > 1024 * 1024:
+                continue
+            with fpath.open("rb") as bin_fh:
+                head = bin_fh.read(4096)
+            if b"\x00" in head:
+                continue
+            files_scanned += 1
+            with fpath.open("r", encoding="utf-8", errors="replace") as txt_fh:
+                for lineno, line in enumerate(txt_fh, start=1):
+                    hay = line if case_sensitive else line.lower()
+                    if needle in hay:
+                        if len(matches) >= m_cap:
+                            truncated = True
+                            break
+                        matches.append({"path": rel, "line": lineno, "preview": line.strip()[:160]})
+        except OSError:
+            continue
+        if truncated:
+            break
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "files_scanned": files_scanned,
+        "match_count": len(matches),
+        "truncated": truncated,
+        "matches": matches,
+    }
+
+
+def list_symbols_fast(
+    workspace: Path,
+    *,
+    max_files: int = 20_000,
+    max_symbols: int = 500,
+    prefer_rust: bool = True,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """多核只读代码符号提取（Py/TS/JS/Rust/Go；优先 Rust `list-symbols`，缺失自动回退纯 Python）。"""
+    ws = Path(workspace)
+    f_cap = max(1, min(int(max_files), 100_000))
+    s_cap = max(1, min(int(max_symbols), 5_000))
+    if prefer_rust:
+        binary = locate_bandi_edge_binary(repo_root=repo_root)
+        if binary is not None:
+            res = _get_scan_pool().call(
+                {
+                    "op": "list_symbols",
+                    "path": str(ws),
+                    "max_files": f_cap,
+                    "max_symbols": s_cap,
+                },
+                binary=binary,
+                timeout_s=30.0,
+            )
+            if res is None:
+                res = _run_edge_json(
+                    ["list-symbols", str(ws), "--max-files", str(f_cap), "--max-symbols", str(s_cap)],
+                    binary=binary,
+                    timeout_s=30.0,
+                )
+            if isinstance(res, dict) and res.get("ok") is True:
+                return res
+
+    from . import local_readonly_tools
+
+    if not ws.is_dir():
+        return {"ok": False, "engine": "python_fallback", "code": "not_found", "error": "工作区目录不存在"}
+    code_exts = (".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".go")
+    symbols: list[dict[str, Any]] = []
+    files_scanned = 0
+    truncated = False
+    for fpath, rel in local_readonly_tools._iter_safe_workspace_files(ws):
+        if not rel.lower().endswith(code_exts):
+            continue
+        if files_scanned >= f_cap:
+            truncated = True
+            break
+        try:
+            if fpath.stat().st_size > 1024 * 1024:
+                continue
+            files_scanned += 1
+            with fpath.open("r", encoding="utf-8", errors="replace") as txt_fh:
+                for lineno, line in enumerate(txt_fh, start=1):
+                    for kind, pat in _PY_SYMBOL_RES:
+                        m = pat.match(line)
+                        if m:
+                            if len(symbols) >= s_cap:
+                                truncated = True
+                                break
+                            symbols.append({"path": rel, "line": lineno, "kind": kind, "name": m.group(1)})
+                            break
+                    if truncated:
+                        break
+        except OSError:
+            continue
+        if truncated:
+            break
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "files_scanned": files_scanned,
+        "symbol_count": len(symbols),
+        "truncated": truncated,
+        "symbols": symbols,
+    }
+
+
 verify_compliance_bundle = verify_bundle_fast
 
 
 __all__ = [
     "BANDI_EDGE_BIN_ENV",
+    "BANDI_EDGE_DISABLE_POOL_ENV",
+    "BANDI_EDGE_SCAN_WORKERS_ENV",
+    "BANDI_EDGE_WASM_WORKERS_ENV",
+    "EdgeStdioPool",
     "SUPPORT_BUNDLE_HMAC_KEY_ENV",
     "build_edge_support_bundle",
+    "edge_pool_stats",
     "edge_status",
+    "hash_fingerprint_fast",
+    "list_symbols_fast",
     "locate_bandi_edge_binary",
+    "neutralize_high_risk_text",
     "run_edge_doctor",
     "scan_and_neutralize_text",
     "scan_csv_fast",
     "scan_injection_fast",
     "scan_log_stream",
     "scan_pii_fast",
+    "search_workspace_fast",
     "sha256_fast",
+    "shutdown_edge_pools",
     "verify_backup_archive",
     "verify_bundle_fast",
     "verify_compliance_bundle",
+    "wasm_exec_via_pool",
+    "wasm_inspect_via_pool",
 ]

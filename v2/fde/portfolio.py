@@ -38,7 +38,27 @@ def build_portfolio_summary(
     *,
     allowed_engagements: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """跨授权 Engagement 聚合真实经营指标与确定性优先行动队列（只读）。"""
+    """跨授权 Engagement 聚合真实经营指标与确定性优先行动队列（只读；HA 模式下 <= 3 SQL 批量预取）。"""
+    from . import repository as fde_repo
+
+    repo = fde_repo.active_ha_repository(Path(data_dir))
+    if repo is not None:
+        with repo.scoped_read_batch(all_engagements=True):
+            return _build_portfolio_summary_inner(
+                data_dir,
+                allowed_engagements=allowed_engagements,
+            )
+    return _build_portfolio_summary_inner(
+        data_dir,
+        allowed_engagements=allowed_engagements,
+    )
+
+
+def _build_portfolio_summary_inner(
+    data_dir: Path,
+    *,
+    allowed_engagements: Sequence[str] | None = None,
+) -> dict[str, Any]:
     # v1.0.0 GA fail-closed：None=全范围授权；空列表 []=零项目授权（绝不回落全量）
     allowed_set = (
         {str(x).strip() for x in allowed_engagements if str(x).strip()}

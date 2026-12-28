@@ -59,12 +59,15 @@ from . import store as fde_store
 __all__ = [
     "EventLogError",
     "EventError",
+    "EVENT_VERIFY_MODE_ENV",
     "ZERO_HASH",
     "MAX_PAYLOAD_BYTES",
     "EVENT_TYPES",
     "SIGNOFF_SCOPES",
     "DECISION_VALUES",
     "HANDOVER_ACTIONS",
+    "clear_event_checkpoint_cache",
+    "event_verify_mode",
     "event_log_path",
     "append_event",
     "load_events",
@@ -72,6 +75,46 @@ __all__ = [
     "project_events",
     "project_engagement",
 ]
+
+EVENT_VERIFY_MODE_ENV = "BANDI_EVENT_VERIFY_MODE"
+_EVENT_VERIFY_MODES = frozenset({"auto", "strict", "trigger_verified"})
+_FILE_EVENT_CACHE_LOCK = threading.Lock()
+# norm_abs_path -> (raw_file_sha256, validated_state)
+_FILE_EVENT_CACHE: dict[str, tuple[str, dict[str, Any]]] = {}
+_FILE_EVENT_CACHE_MAX = 256
+
+
+def event_verify_mode() -> str:
+    """读取事件链校验模式（auto|strict|trigger_verified；非法值回退 auto）。"""
+    raw = str(os.environ.get(EVENT_VERIFY_MODE_ENV, "auto") or "auto").strip().lower()
+    return raw if raw in _EVENT_VERIFY_MODES else "auto"
+
+
+def clear_event_checkpoint_cache() -> None:
+    """清空进程内基于全文件 SHA-256 锚定的事件状态检查点缓存（纯内存，零落盘）。"""
+    with _FILE_EVENT_CACHE_LOCK:
+        _FILE_EVENT_CACHE.clear()
+
+
+def _clone_state(state: dict[str, Any]) -> dict[str, Any]:
+    """深拷贝紧凑事件投影状态字典（供 O(1) 增量追加使用，保证失败写入绝不污染缓存）。"""
+    return {
+        "engagement_id": state["engagement_id"],
+        "phase_idx": int(state["phase_idx"]),
+        "evidence": {
+            eid: {**entry, "ac_ids": list(entry["ac_ids"])}
+            for eid, entry in state["evidence"].items()
+        },
+        "signoff_count": int(state["signoff_count"]),
+        "last_sequence": int(state["last_sequence"]),
+        "last_hash": str(state["last_hash"]),
+        "decisions": [dict(d) for d in state["decisions"]],
+        "deliverables": {k: dict(v) for k, v in state["deliverables"].items()},
+        "adoption_records": [dict(r) for r in state["adoption_records"]],
+        "handover_records": [
+            {**r, "performed": list(r["performed"])} for r in state["handover_records"]
+        ],
+    }
 
 
 # ================================================================ 错误类型
@@ -724,18 +767,7 @@ def _resolve_engagement(data_dir: Path, engagement_id: Any,
 # ================================================================ 读账本（调用方需持锁）
 
 
-def _read_log_unlocked(directory: Path, engagement_id: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """读取并完整校验事件账；文件缺失/空文件视为合法空账。损坏一律抛 EventLogError。"""
-    path = directory / "events.jsonl"
-    if not path.exists():
-        state = _new_state(engagement_id)
-        return [], state
-    if not path.is_file():
-        raise EventLogError("corrupt_log", "events.jsonl 不是普通文件")
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        raise EventLogError("io_error", "读取事件账失败") from None
+def _parse_and_validate_raw(raw: bytes, engagement_id: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if not raw:
         raise EventLogError("corrupt_log", "事件账为空文件（可能被截断）")
     try:
@@ -754,6 +786,73 @@ def _read_log_unlocked(directory: Path, engagement_id: str) -> tuple[list[dict[s
             raise EventLogError("corrupt_log", f"第 {index} 行不是 JSON 对象")
         records.append(parsed)
     state = _validate_events(engagement_id, records)
+    return records, state
+
+
+def _cache_put(cache_key: str, raw_sha: str, state: dict[str, Any]) -> None:
+    with _FILE_EVENT_CACHE_LOCK:
+        if len(_FILE_EVENT_CACHE) >= _FILE_EVENT_CACHE_MAX and cache_key not in _FILE_EVENT_CACHE:
+            _FILE_EVENT_CACHE.clear()
+        _FILE_EVENT_CACHE[cache_key] = (raw_sha, _clone_state(state))
+
+
+def _cache_get(cache_key: str, raw_sha: str) -> dict[str, Any] | None:
+    if event_verify_mode() == "strict":
+        return None
+    with _FILE_EVENT_CACHE_LOCK:
+        hit = _FILE_EVENT_CACHE.get(cache_key)
+        if hit is not None and hit[0] == raw_sha:
+            return _clone_state(hit[1])
+    return None
+
+
+def _read_raw_for_log(path: Path) -> bytes | None:
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise EventLogError("corrupt_log", "events.jsonl 不是普通文件")
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        raise EventLogError("io_error", "读取事件账失败") from None
+    if not raw:
+        raise EventLogError("corrupt_log", "事件账为空文件（可能被截断）")
+    return raw
+
+
+def _read_state_unlocked(directory: Path, engagement_id: str) -> tuple[bytes, Any, dict[str, Any]]:
+    """读取事件账状态（优先 OpenSSL 全文件 SHA-256 锚定 O(1) 检查点；任意 1 字节篡改立刻回落全链重验）。"""
+    path = directory / "events.jsonl"
+    raw = _read_raw_for_log(path)
+    if raw is None:
+        return b"", hashlib.sha256(), _new_state(engagement_id)
+    h = hashlib.sha256(raw)
+    raw_sha = h.hexdigest()
+    cache_key = os.path.normcase(os.path.abspath(path))
+    cached = _cache_get(cache_key, raw_sha)
+    if cached is not None:
+        return raw, h, cached
+    _records, state = _parse_and_validate_raw(raw, engagement_id)
+    _cache_put(cache_key, raw_sha, state)
+    return raw, h, _clone_state(state)
+
+
+def _read_log_unlocked(directory: Path, engagement_id: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """读取并完整校验事件账；文件缺失视为合法空账。损坏一律抛 EventLogError。"""
+    path = directory / "events.jsonl"
+    raw = _read_raw_for_log(path)
+    if raw is None:
+        return [], _new_state(engagement_id)
+    raw_sha = hashlib.sha256(raw).hexdigest()
+    cache_key = os.path.normcase(os.path.abspath(path))
+    cached = _cache_get(cache_key, raw_sha)
+    if cached is not None:
+        # 整文件 SHA-256 逐比特命中已验检查点：跳过 O(E) 规范序列化重算，仍返回完整记录副本
+        lines = raw[:-1].decode("utf-8").split("\n")
+        records = [json.loads(line) for line in lines]
+        return records, cached
+    records, state = _parse_and_validate_raw(raw, engagement_id)
+    _cache_put(cache_key, raw_sha, state)
     return records, state
 
 
@@ -792,8 +891,12 @@ def build_validated_event_record(
         raise EventError("invalid_payload", "payload 必须是 JSON 对象")
 
     state = prevalidated_state if prevalidated_state is not None else _validate_events(clean, existing)
-    sequence = len(existing) + 1
-    prev_hash = existing[-1]["hash"] if existing else ZERO_HASH
+    if prevalidated_state is not None and not existing and int(state.get("last_sequence") or 0) > 0:
+        sequence = int(state["last_sequence"]) + 1
+        prev_hash = str(state["last_hash"])
+    else:
+        sequence = len(existing) + 1
+        prev_hash = existing[-1]["hash"] if existing else ZERO_HASH
     normalized = _apply_event(state, event_type, payload, sequence=sequence, occurred_at=occurred_value)
     body: dict[str, Any] = {
         "sequence": sequence,
@@ -812,6 +915,8 @@ def build_validated_event_record(
         _canonical_json(rec)
     except (TypeError, ValueError):
         raise EventError("invalid_payload", "事件记录无法序列化") from None
+    state["last_sequence"] = sequence
+    state["last_hash"] = record_hash
     return rec
 
 
@@ -824,33 +929,17 @@ def append_event(
     actor: str = "fde@local",
     occurred_at: str | None = None,
 ) -> dict[str, Any]:
-    """追加一条事件：锁内 读全量校验 → 语义校验 → 计算哈希 → 只 append 新行。
+    """追加一条事件：锁内 读校验（或全文件 SHA-256 锚定 O(1) 检查点）→ 语义校验 → 计算哈希 → 只 append 新行。
 
     - Engagement 不存在/非法 → EventError("not_found")，不建目录/文件；
-    - 现有账本损坏 → EventLogError（拒绝写入，不覆盖/不修复）；
+    - 现有账本损坏（含第 0 行任意 1 字节篡改）→ EventLogError（拒绝写入，不覆盖/不修复）；
     - 事件非法（未知类型 / payload 非法 / 阶段乱序 / 重复证据 / 决策阻断等）→ EventError，不写。
     返回新写入的事件 dict。
     """
     clean, directory = _resolve_engagement(data_dir, engagement_id, EventError)
 
-    def _build_next(existing: list[dict[str, Any]]) -> dict[str, Any]:
+    def _build_next(existing: list[dict[str, Any]], pre_state: dict[str, Any] | None = None) -> dict[str, Any]:
         return build_validated_event_record(
-            existing,
-            clean,
-            event_type,
-            payload,
-            actor=actor,
-            occurred_at=occurred_at,
-        )
-
-    repo = _ha_repo(data_dir)
-    if repo is not None:
-        return repo.append_validated_event(clean, _build_next)
-
-    path = directory / "events.jsonl"
-    with _ledger_lock(directory / "events.lock"):
-        existing, pre_state = _read_log_unlocked(directory, clean)  # 损坏 → EventLogError，拒绝写入
-        record = build_validated_event_record(
             existing,
             clean,
             event_type,
@@ -859,14 +948,35 @@ def append_event(
             occurred_at=occurred_at,
             prevalidated_state=pre_state,
         )
+
+    repo = _ha_repo(data_dir)
+    if repo is not None:
+        return repo.append_validated_event(clean, _build_next)
+
+    path = directory / "events.jsonl"
+    with _ledger_lock(directory / "events.lock"):
+        _raw, hasher, pre_state = _read_state_unlocked(directory, clean)  # 损坏 → EventLogError，拒绝写入
+        record = build_validated_event_record(
+            [],
+            clean,
+            event_type,
+            payload,
+            actor=actor,
+            occurred_at=occurred_at,
+            prevalidated_state=pre_state,
+        )
         out_line = _canonical_json(record) + "\n"
+        out_bytes = out_line.encode("utf-8")
         try:
-            with open(path, "a", encoding="utf-8", newline="\n") as handle:
-                handle.write(out_line)
+            with open(path, "ab") as handle:
+                handle.write(out_bytes)
                 handle.flush()
                 os.fsync(handle.fileno())
         except OSError:
             raise EventLogError("io_error", "写入事件账失败") from None
+        hasher.update(out_bytes)
+        cache_key = os.path.normcase(os.path.abspath(path))
+        _cache_put(cache_key, hasher.hexdigest(), pre_state)
         return record
 
 
@@ -914,12 +1024,12 @@ def project_events(engagement_id: str, events: Any) -> dict[str, Any]:
 
 
 def project_engagement(data_dir: Path, engagement_id: str) -> dict[str, Any]:
-    """= load_events + project_events（只读投影，不修改日志文件）。"""
+    """= load_events + project_events（只读投影，不修改日志文件；全文件 SHA-256 锚定 O(1) 检查点）。"""
     clean, directory = _resolve_engagement(data_dir, engagement_id)
     repo = _ha_repo(data_dir)
     if repo is not None:
         records = repo.load_event_chain(clean)
         return project_events(clean, records)
     with _ledger_lock(directory / "events.lock"):
-        _records, state = _read_log_unlocked(directory, clean)
+        _raw, _hasher, state = _read_state_unlocked(directory, clean)
     return _projection_from_state(state)

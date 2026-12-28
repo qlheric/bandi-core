@@ -418,6 +418,45 @@ def _tool_search_text(workspace: Path, args: Mapping[str, Any], max_bytes: int) 
     used_bytes = 0
     truncated = False
 
+    # 当通配符为全仓 '*' 时优先委托 Rust 多核 search-workspace（突破 500 文件上限），并做敏感路径二次防线过滤
+    if pattern == "*":
+        from . import edge_bridge as fde_edge
+
+        ru = fde_edge.search_workspace_fast(
+            workspace.resolve(),
+            query,
+            case_sensitive=case_sensitive,
+            max_files=20_000,
+            max_matches=max_matches * 2,
+        )
+        if isinstance(ru, dict) and ru.get("ok") is True and ru.get("engine") == "rust_bandi_edge":
+            files_scanned = int(ru.get("files_scanned") or 0)
+            truncated = bool(ru.get("truncated"))
+            for raw_item in ru.get("matches") or []:
+                if not isinstance(raw_item, dict):
+                    continue
+                rel = str(raw_item.get("path") or "")
+                if not rel or is_sensitive_relpath(rel):
+                    continue
+                item = {
+                    "path": rel,
+                    "line": int(raw_item.get("line") or 0),
+                    "preview": str(raw_item.get("preview") or "")[:160],
+                }
+                est = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+                if len(matches) >= max_matches or used_bytes + est > max_bytes:
+                    truncated = True
+                    break
+                matches.append(item)
+                used_bytes += est
+            return {
+                "ok": True,
+                "query": query[:80],
+                "files_scanned": files_scanned,
+                "matches": matches,
+                "truncated": truncated,
+            }
+
     for fpath, rel in _iter_safe_workspace_files(workspace):
         if not _matches_glob(rel, pattern):
             continue

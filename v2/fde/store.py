@@ -65,6 +65,12 @@ def _write(path: Path, payload: dict[str, Any]) -> None:
         atomic_write_json(Path(path), payload, ensure_ascii=False, indent=2)
 
 
+def _write_engagement_file(data_dir: Path, engagement_id: str, path: Path, payload: dict[str, Any]) -> None:
+    """按单项目分片锁原子落盘（不同项目并行零竞争；落盘释放后再由调用方按需更新索引）。"""
+    with process_file_lock(engagement_lock_path(Path(data_dir), engagement_id)):
+        atomic_write_json(Path(path), payload, ensure_ascii=False, indent=2)
+
+
 def _read(path: Path) -> dict[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -114,7 +120,7 @@ def save_engagement(data_dir: Path, item: Engagement, *, expected_version: int |
     if repo is not None:
         return repo.save_engagement(item, expected_version=expected_version)
     path = engagement_dir(data_dir, item.engagement_id) / "engagement.json"
-    _write(path, item.as_dict())
+    _write_engagement_file(Path(data_dir), item.engagement_id, path, item.as_dict())
     from . import index_cache
 
     index_cache.maybe_refresh_index_after_write(Path(data_dir), engagement_id=item.engagement_id)
@@ -137,7 +143,7 @@ def save_ard(data_dir: Path, item: ARD, *, expected_version: int | None = None) 
     if repo is not None:
         return repo.save_ard(item, expected_version=expected_version)
     path = engagement_dir(data_dir, item.engagement_id) / f"ard-v{item.version}.json"
-    _write(path, item.as_dict())
+    _write_engagement_file(Path(data_dir), item.engagement_id, path, item.as_dict())
     from . import index_cache
 
     index_cache.maybe_refresh_index_after_write(Path(data_dir), engagement_id=item.engagement_id)
@@ -168,7 +174,7 @@ def save_evidence(data_dir: Path, item: Evidence, *, expected_version: int | Non
     if repo is not None:
         return repo.save_evidence(item, expected_version=expected_version)
     path = engagement_dir(data_dir, item.engagement_id) / "evidence" / f"{item.evidence_id}.json"
-    _write(path, item.as_dict())
+    _write_engagement_file(Path(data_dir), item.engagement_id, path, item.as_dict())
     from . import index_cache
 
     index_cache.maybe_refresh_index_after_write(Path(data_dir), engagement_id=item.engagement_id)
@@ -197,7 +203,7 @@ def save_packet(data_dir: Path, item: GoLivePacket) -> Path:
     if repo is not None:
         return repo.save_packet(item)
     path = engagement_dir(data_dir, item.engagement_id) / "go-live-packet.json"
-    _write(path, item.as_dict())
+    _write_engagement_file(Path(data_dir), item.engagement_id, path, item.as_dict())
     from . import index_cache
 
     index_cache.maybe_refresh_index_after_write(Path(data_dir), engagement_id=item.engagement_id)

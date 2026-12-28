@@ -349,6 +349,8 @@ def test_events_single_validation_row0_tamper_red_and_worker_runtime_o1_tail_seq
 
     monkeypatch.setattr(fde_events, "_validate_events", _counting_validate)
 
+    # 严格模式下强制单次全链校验（不重复双跑），默认 auto 模式下 O(1) 检查点可低至 0 次全链重扫
+    monkeypatch.setenv(fde_events.EVENT_VERIFY_MODE_ENV, "strict")
     calls["n"] = 0
     fde_events.append_event(
         tmp_path,
@@ -363,6 +365,7 @@ def test_events_single_validation_row0_tamper_red_and_worker_runtime_o1_tail_seq
     proj = fde_events.project_engagement(tmp_path, "eng-ev")
     assert calls["n"] == 1
     assert proj["engagement_id"] == "eng-ev"
+    monkeypatch.delenv(fde_events.EVENT_VERIFY_MODE_ENV, raising=False)
 
     # 阴性对照：篡改第 0 行（不动链尾）必须继续 fail-closed 抛 EventLogError
     log_path = fde_events.event_log_path(tmp_path, "eng-ev")

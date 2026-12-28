@@ -13,14 +13,18 @@
 
 from __future__ import annotations
 
+import atexit
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import os
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 import urllib.error
 import urllib.parse
@@ -44,6 +48,135 @@ S3_ALLOW_PUBLIC_ENV = "BANDI_S3_ALLOW_PUBLIC"
 _SAFE_NS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SAFE_KEY_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _S3_TIMEOUT_S = 15.0
+_S3_STREAM_CHUNK_BYTES = 64 * 1024
+_S3_POOL_MAX_PER_KEY = 8
+_S3_POOL_IDLE_TTL_S = 45.0
+_S3_TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({502, 503, 504})
+
+
+class _S3KeepAlivePool:
+    """有界标准库 http.client Keep-Alive 连接池（消除每请求 TCP/TLS 握手，按 (scheme, host, port, ssl_ctx_id) 隔离）。"""
+
+    def __init__(self, max_per_key: int = _S3_POOL_MAX_PER_KEY, idle_ttl_s: float = _S3_POOL_IDLE_TTL_S) -> None:
+        self._max_per_key = max(1, int(max_per_key))
+        self._idle_ttl_s = max(5.0, float(idle_ttl_s))
+        self._lock = threading.Lock()
+        self._idle: dict[tuple[str, str, int, int], list[tuple[float, http.client.HTTPConnection]]] = {}
+        self._reused_count: int = 0
+        self._created_count: int = 0
+
+    def acquire(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        *,
+        ssl_ctx: Any = None,
+        timeout_s: float = _S3_TIMEOUT_S,
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, int(port), id(ssl_ctx) if ssl_ctx is not None else 0)
+        now = time.monotonic()
+        stale: list[http.client.HTTPConnection] = []
+        chosen: http.client.HTTPConnection | None = None
+        with self._lock:
+            bucket = self._idle.get(key)
+            while bucket:
+                last_used, conn = bucket.pop()
+                if (now - last_used) <= self._idle_ttl_s and conn.sock is not None:
+                    chosen = conn
+                    self._reused_count += 1
+                    break
+                stale.append(conn)
+            if chosen is None:
+                self._created_count += 1
+        for dead in stale:
+            try:
+                dead.close()
+            except OSError as exc:
+                _ = exc
+        if chosen is not None:
+            return chosen, True
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, int(port), timeout=timeout_s, context=ssl_ctx), False
+        return http.client.HTTPConnection(host, int(port), timeout=timeout_s), False
+
+    def release(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        conn: http.client.HTTPConnection,
+        *,
+        ssl_ctx: Any = None,
+        reusable: bool = True,
+    ) -> None:
+        if not reusable or conn.sock is None:
+            try:
+                conn.close()
+            except OSError as exc:
+                _ = exc
+            return
+        key = (scheme, host, int(port), id(ssl_ctx) if ssl_ctx is not None else 0)
+        now = time.monotonic()
+        evicted: http.client.HTTPConnection | None = None
+        with self._lock:
+            bucket = self._idle.setdefault(key, [])
+            if len(bucket) >= self._max_per_key:
+                evicted = bucket.pop(0)[1]
+            bucket.append((now, conn))
+        if evicted is not None:
+            try:
+                evicted.close()
+            except OSError as exc:
+                _ = exc
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            idle_total = sum(len(v) for v in self._idle.values())
+            return {
+                "idle_connections": idle_total,
+                "created_connections": self._created_count,
+                "reused_connections": self._reused_count,
+            }
+
+    def close_all(self) -> None:
+        with self._lock:
+            all_conns = [c for bucket in self._idle.values() for _ts, c in bucket]
+            self._idle.clear()
+        for conn in all_conns:
+            try:
+                conn.close()
+            except OSError as exc:
+                _ = exc
+
+
+_S3_KEEPALIVE_POOL = _S3KeepAlivePool()
+
+
+def close_s3_connection_pools() -> None:
+    """优雅关闭 S3 Keep-Alive 连接池中所有空闲套接字。"""
+    _S3_KEEPALIVE_POOL.close_all()
+
+
+def s3_pool_stats() -> dict[str, int]:
+    """返回 S3 Keep-Alive 连接池统计（创建数/复用数/空闲数）。"""
+    return _S3_KEEPALIVE_POOL.stats()
+
+
+atexit.register(close_s3_connection_pools)
+
+
+def _sha256_file_stream(path: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    total = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(_S3_STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+    return h.hexdigest(), total
 
 
 class BlobStoreError(RuntimeError):
@@ -329,7 +462,9 @@ class S3CompatBlobStore:
         if not str(access_key or "").strip() or not str(secret_key or "").strip():
             raise BlobStoreError("missing_credentials", "S3 模式缺少 access_key 或 secret_key")
         self._endpoint = f"{parsed.scheme}://{parsed.netloc}"
+        self._scheme = parsed.scheme
         self._host = str(parsed.hostname or "")
+        self._port = int(parsed.port or (443 if parsed.scheme == "https" else 80))
         self._bucket = clean_bucket
         self._region = str(region or "us-east-1").strip() or "us-east-1"
         self._prefix = str(prefix or "bandi").strip().strip("/")
@@ -347,6 +482,105 @@ class S3CompatBlobStore:
         canonical_uri = f"/{urllib.parse.quote(self._bucket, safe='-_.~')}/{quoted}"
         return ns, clean_key, canonical_uri
 
+    def _should_use_keepalive_pool(self, url: str) -> bool:
+        if self._opener is not None:
+            return False
+        environ = os.environ if self._env is None else self._env
+        env_allow_proxy = str(
+            environ.get(security_primitives.ALLOW_HTTP_PROXY_ENV, "") or ""
+        ).strip().lower() in ("1", "true", "yes", "on")
+        if security_primitives.is_loopback_or_private_url(url) and not env_allow_proxy:
+            return True
+        has_proxy = any(
+            str(environ.get(k, "") or "").strip()
+            for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+        )
+        return not has_proxy
+
+    def _request_keepalive(
+        self,
+        method: str,
+        canonical_uri: str,
+        *,
+        headers: dict[str, str],
+        data: bytes | None = None,
+        file_path: Path | None = None,
+        file_size: int = 0,
+    ) -> tuple[int, bytes]:
+        upper_m = method.upper()
+        environ = os.environ if self._env is None else self._env
+        ssl_ctx = security_primitives.resolve_ssl_context(env=environ) if self._scheme == "https" else None
+        req_headers = dict(headers)
+        req_headers["Connection"] = "keep-alive"
+        if file_path is not None:
+            req_headers["Content-Length"] = str(int(file_size))
+        elif data is not None:
+            req_headers["Content-Length"] = str(len(data))
+
+        can_retry_transport = upper_m in ("GET", "HEAD", "PUT")
+        max_attempts = 3 if can_retry_transport else 1
+
+        for attempt in range(max_attempts):
+            conn, was_reused = _S3_KEEPALIVE_POOL.acquire(
+                self._scheme,
+                self._host,
+                self._port,
+                ssl_ctx=ssl_ctx,
+                timeout_s=_S3_TIMEOUT_S,
+            )
+            reusable = False
+            try:
+                if file_path is not None:
+                    conn.putrequest(upper_m, canonical_uri, skip_host=True, skip_accept_encoding=True)
+                    for hk, hv in req_headers.items():
+                        conn.putheader(hk, hv)
+                    conn.endheaders()
+                    with file_path.open("rb") as fh:
+                        while True:
+                            chunk = fh.read(_S3_STREAM_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            conn.send(chunk)
+                else:
+                    conn.request(upper_m, canonical_uri, body=data, headers=req_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                body = resp.read() if upper_m != "HEAD" else b""
+                if upper_m == "HEAD":
+                    resp.read()
+                conn_hdr = str(resp.getheader("Connection") or "").lower()
+                reusable = (not resp.will_close) and ("close" not in conn_hdr)
+                if 300 <= status < 400:
+                    raise BlobStoreError("s3_redirect_blocked", f"安全拦截：S3 端点返回非法重定向 HTTP {status}")
+                if status == 404:
+                    return 404, b""
+                if status in _S3_TRANSIENT_HTTP_CODES and can_retry_transport and attempt + 1 < max_attempts:
+                    reusable = False
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                if status >= 400:
+                    raise BlobStoreError("s3_http_error", f"S3 对象存储返回 HTTP {status}")
+                return status, body
+            except BlobStoreError:
+                raise
+            except (http.client.HTTPException, TimeoutError, OSError) as exc:
+                reusable = False
+                if attempt + 1 < max_attempts and (was_reused or can_retry_transport):
+                    if not was_reused:
+                        time.sleep(0.05 * (attempt + 1))
+                    continue
+                raise BlobStoreError("s3_network_error", f"连接 S3 对象存储失败：{type(exc).__name__}") from None
+            finally:
+                _S3_KEEPALIVE_POOL.release(
+                    self._scheme,
+                    self._host,
+                    self._port,
+                    conn,
+                    ssl_ctx=ssl_ctx,
+                    reusable=reusable,
+                )
+        raise BlobStoreError("s3_network_error", "连接 S3 对象存储重试耗尽")
+
     def _request(
         self,
         method: str,
@@ -354,9 +588,15 @@ class S3CompatBlobStore:
         *,
         data: bytes | None = None,
         content_type: str = "",
+        payload_sha256: str = "",
+        file_path: Path | None = None,
+        file_size: int = 0,
     ) -> tuple[int, bytes]:
-        payload = b"" if data is None else bytes(data)
-        payload_hash = _sha256_bytes(payload)
+        if payload_sha256:
+            payload_hash = payload_sha256
+        else:
+            payload = b"" if data is None else bytes(data)
+            payload_hash = _sha256_bytes(payload)
         headers = build_sigv4_headers(
             method=method,
             endpoint=self._endpoint,
@@ -368,7 +608,17 @@ class S3CompatBlobStore:
             content_type=content_type,
         )
         url = f"{self._endpoint}{canonical_uri}"
-        req = urllib.request.Request(url, data=data, method=method.upper(), headers=headers)
+        if self._should_use_keepalive_pool(url):
+            return self._request_keepalive(
+                method,
+                canonical_uri,
+                headers=headers,
+                data=data,
+                file_path=file_path,
+                file_size=file_size,
+            )
+        req_data = file_path.read_bytes() if (file_path is not None and data is None) else data
+        req = urllib.request.Request(url, data=req_data, method=method.upper(), headers=headers)
         if self._opener is not None:
             open_fn = self._opener
         else:
@@ -406,8 +656,9 @@ class S3CompatBlobStore:
     ) -> BlobMetadata:
         ns, clean_key, uri = self._object_uri(namespace, blob_key)
         raw = bytes(data)
+        digest = _sha256_bytes(raw)
         try:
-            status, _ = self._request("PUT", uri, data=raw, content_type=content_type)
+            status, _ = self._request("PUT", uri, data=raw, content_type=content_type, payload_sha256=digest)
             if status not in (200, 201, 204):
                 raise BlobStoreError("s3_put_failed", f"S3 PUT 返回异常状态 {status}")
             otel_genai_metrics.METRICS.record_storage_op(backend="s3_blob", operation="put", status="ok")
@@ -418,7 +669,7 @@ class S3CompatBlobStore:
             backend="s3",
             namespace=ns,
             blob_key=clean_key,
-            sha256=_sha256_bytes(raw),
+            sha256=digest,
             size_bytes=len(raw),
             locator=f"s3://{self._bucket}/{self._prefix}/{ns}/{clean_key}",
         )
@@ -434,7 +685,31 @@ class S3CompatBlobStore:
         p = Path(src_path)
         if not p.is_file():
             raise BlobStoreError("not_found", "源大文件不存在")
-        return self.put_bytes(namespace, blob_key, p.read_bytes(), content_type=content_type)
+        ns, clean_key, uri = self._object_uri(namespace, blob_key)
+        digest, size_bytes = _sha256_file_stream(p)
+        try:
+            status, _ = self._request(
+                "PUT",
+                uri,
+                content_type=content_type,
+                payload_sha256=digest,
+                file_path=p,
+                file_size=size_bytes,
+            )
+            if status not in (200, 201, 204):
+                raise BlobStoreError("s3_put_failed", f"S3 PUT 返回异常状态 {status}")
+            otel_genai_metrics.METRICS.record_storage_op(backend="s3_blob", operation="put", status="ok")
+        except BlobStoreError:
+            otel_genai_metrics.METRICS.record_storage_op(backend="s3_blob", operation="put", status="error")
+            raise
+        return BlobMetadata(
+            backend="s3",
+            namespace=ns,
+            blob_key=clean_key,
+            sha256=digest,
+            size_bytes=size_bytes,
+            locator=f"s3://{self._bucket}/{self._prefix}/{ns}/{clean_key}",
+        )
 
     def get_bytes(self, namespace: str, blob_key: str) -> bytes:
         _, _, uri = self._object_uri(namespace, blob_key)
@@ -552,5 +827,7 @@ __all__ = [
     "S3_SECRET_KEY_FILE_ENV",
     "blob_store_status",
     "build_sigv4_headers",
+    "close_s3_connection_pools",
     "resolve_blob_store",
+    "s3_pool_stats",
 ]

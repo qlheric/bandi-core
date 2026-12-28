@@ -22,7 +22,7 @@
 
 ## 2. 当前版本与里程碑进度（`v3.6.0`）
 
-- **当前开发/预发布版本**：**`v3.6.1`**（2026-12-28，Wave 0 现网止血 × 真实 **51/51** 零共享盘 HA × 测试/门禁加速 × `postNavCls=0.0016` 零抖动；承接 `v3.6.0` Plan A，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
+- **当前开发/预发布版本**：**`v3.6.1` + `v4.0.0 Wave 1`**（2026-12-28，Wave 1 已落地 Rust `bandi-edge v3.0.0` `518 KiB` 双物理隔离 `serve-stdio` 池与 5,000+ 文件多核检索、51 域 HA 3 表批读 `<= 3 SQL`、全文件 SHA-256 锚定 `O(1)` 防篡改事件检查点、D-031 多核指纹、分片锁与 CAS 指数抖动退避、S3 Keep-Alive 池、`cryptography` RS256 与 `team_auth` O(1) 令牌索引；承接 `v3.6.1` Wave 0 与 `v3.6.0` Plan A，完整演进记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
 - **最新里程碑跃迁（`v3.6.1` + `v3.6.0` + `v3.5.0` + `v3.4.1` + `v3.4.0` + `v3.3.0` + `v3.2.0` + `v3.1.0` + `v3.0.0`）**：
   - **`v3.6.1`（Wave 0 现网正确性止血 · 真 51/51 零共享盘 HA · 验证闭环加速 · `postNavCls 0.0016`）**：修复 ASGI Portal 流式上传 `PORTAL_UPLOAD_SCANNER` 符号失配 500 崩溃、`EMAIL_RE`/`_PII_EMAIL_RE` ReDoS、`external_receipts` HA 索引去重漏解包、`ac_worker`/`vendor_governance`/`change_quota_realism` HA 单事务原子化（根除非法 rollback 与孤儿事件）及 6 处 AT-04 静默吞错；消除 File-First `events.py` 双校验与 `worker_runtime.py` `O(M²)` 整文件重读；补齐 `capability_matrix` 与 `handover_drill` 接入 `state_io` / `pg_snapshot` 达成真实 **51/51** 零共享盘 HA；`touchstone.py` 剪枝构建目录（严守 `.agents/` 全扫）、接入 `pytest-xdist` 并行与 `conftest.py` 加速测试闭环；根治 `ListView` 与 `OpsObservabilityPanel` 布局抖动（CDP `firstPaintCls=0.0015`、`postNavCls=0.0016`）。
   - **`v3.6.0`（Plan A《真·零共享盘 × 边缘防注入 × 声明式减重》：49 域 100% 零共享盘 HA · Rust v2.3.0 瘦身与防注入 · 4 处大文件 Facade 减重 · Ops 观测升级）**：

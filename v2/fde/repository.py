@@ -232,11 +232,14 @@ def active_ha_repository(
             cached = _REPO_CACHE.get(cache_key)
             if cached is not None:
                 return cached
-        repo = fde_pg_repo.PostgresStateRepository(dialect="sqlite", sqlite_path=db_path)
-        repo.ensure_schema()
-        with _REPO_CACHE_LOCK:
+            repo = fde_pg_repo.PostgresStateRepository(dialect="sqlite", sqlite_path=db_path)
+            try:
+                repo.ensure_schema()
+            except Exception:
+                repo.close()
+                raise
             _REPO_CACHE[cache_key] = repo
-        return repo
+            return repo
     raise fde_pg_repo.HaStorageError(
         "invalid_backend",
         f"不支持的 {fde_pg_repo.STORAGE_BACKEND_ENV}={backend!r}（仅支持 file、postgres 或 sqlite_ha）",
