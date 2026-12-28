@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -131,8 +132,8 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _safe_path(workspace: Path, relative: str) -> Path:
-    base = Path(workspace).resolve()
+def _safe_path(workspace: Path, relative: str, *, resolved_base: Path | None = None) -> Path:
+    base = resolved_base if resolved_base is not None else Path(workspace).resolve()
     rel_text = str(relative or "").strip()
     if not rel_text or ":" in rel_text:
         raise EvalError(f"路径非法：{relative}")
@@ -142,28 +143,60 @@ def _safe_path(workspace: Path, relative: str) -> Path:
     return path
 
 
-def run_case(case: EvalCase, workspace: Path) -> EvalResult:
+def _cached_sha256(
+    path: Path,
+    sha_cache: dict[Path, str] | None,
+    cache_lock: threading.Lock | None,
+) -> str:
+    if sha_cache is None:
+        return _sha256(path)
+    if cache_lock is not None:
+        with cache_lock:
+            hit = sha_cache.get(path)
+        if hit is not None:
+            return hit
+        digest = _sha256(path)
+        with cache_lock:
+            sha_cache[path] = digest
+        return digest
+    hit = sha_cache.get(path)
+    if hit is not None:
+        return hit
+    digest = _sha256(path)
+    sha_cache[path] = digest
+    return digest
+
+
+def run_case(
+    case: EvalCase,
+    workspace: Path,
+    *,
+    resolved_workspace: Path | None = None,
+    sha_cache: dict[Path, str] | None = None,
+    cache_lock: threading.Lock | None = None,
+) -> EvalResult:
     """只读执行；除非全部确定性断言通过，否则不判 PASS。"""
     case.validate()
+    base = resolved_workspace if resolved_workspace is not None else Path(workspace).resolve()
     checks: list[dict[str, Any]] = []
     artifact_hash = ""
     try:
         # 冻结清单：实际文件 hash 必须与 case 记录一致，避免“改工作区后再评测”。
         for relative, expected in sorted(case.artifacts.items()):
-            path = _safe_path(workspace, relative)
-            actual = _sha256(path) if path.is_file() else ""
+            path = _safe_path(base, relative, resolved_base=base)
+            actual = _cached_sha256(path, sha_cache, cache_lock) if path.is_file() else ""
             checks.append({"name": "artifact_hash", "path": relative,
                            "ok": bool(actual and actual == expected)})
             if actual and actual != expected:
                 checks[-1]["actual"] = actual
         for assertion in case.assertions:
-            path = _safe_path(workspace, assertion.path)
+            path = _safe_path(base, assertion.path, resolved_base=base)
             if assertion.type == "file_exists":
                 ok = path.is_file()
             elif assertion.type == "file_contains":
                 ok = path.is_file() and assertion.contains in path.read_text(encoding="utf-8", errors="replace")
             else:
-                ok = path.is_file() and _sha256(path) == assertion.sha256
+                ok = path.is_file() and _cached_sha256(path, sha_cache, cache_lock) == assertion.sha256
             checks.append({"name": assertion.type, "path": assertion.path, "ok": bool(ok)})
         verdict = "PASS" if checks and all(item["ok"] for item in checks) else "FAIL"
         artifact_hash = hashlib.sha256(

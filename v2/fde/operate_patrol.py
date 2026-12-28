@@ -500,10 +500,12 @@ def run_portfolio_patrol(
         else None
     )
     root = store.engagements_root(Path(data_dir))
+    _ = root
     eids = store.list_engagement_ids(Path(data_dir))
     executed: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     errors: list[dict[str, str]] = []
+    eligible: list[tuple[int, str, str]] = []
 
     for idx, eid in enumerate(eids, start=1):
         if allowed_set is not None and eid not in allowed_set:
@@ -520,17 +522,35 @@ def run_portfolio_patrol(
             continue
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
         pid = f"batch-{stamp}-{idx}-{uuid.uuid4().hex[:6]}"
+        eligible.append((idx, eid, pid))
+
+    def _run_one(item: tuple[int, str, str]) -> tuple[str, dict[str, Any]]:
+        _i, target_eid, target_pid = item
         try:
             res = run_engagement_patrol(
                 data_dir,
-                eid,
-                patrol_id=pid,
+                target_eid,
+                patrol_id=target_pid,
                 actor=actor,
                 notify=notify,
             )
-            executed.append(res["patrol_run"])
+            return "ok", res["patrol_run"]
         except OperatePatrolError as exc:
-            errors.append({"engagement_id": eid, "code": exc.code, "message": str(exc)})
+            return "error", {"engagement_id": target_eid, "code": exc.code, "message": str(exc)}
+
+    if len(eligible) >= 2:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(4, len(eligible)), thread_name_prefix="bandi-patrol") as pool:
+            outcomes = list(pool.map(_run_one, eligible))
+    else:
+        outcomes = [_run_one(item) for item in eligible]
+
+    for status_tag, payload in outcomes:
+        if status_tag == "ok":
+            executed.append(payload)
+        else:
+            errors.append(payload)
 
     alerts = [r for r in executed if r["status"] == "alert"]
     return {

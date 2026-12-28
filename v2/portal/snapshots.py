@@ -489,6 +489,9 @@ def publish_release(
                     "published_by": str(published_by or "")[:PUBLISHED_BY_MAX],
                 }
                 store._write_json(release_pointer_path(data_dir, engagement_id), ptr_payload)
+                from v2.fde import event_broker as fde_event_broker
+
+                fde_event_broker.publish_portal_update(data_dir, engagement_id, kind="portal_release_pointer")
     return snap
 
 

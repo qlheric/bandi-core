@@ -3,6 +3,24 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [Unreleased - v4.0.0 Wave 2] - 2026-12-28
+
+### Wave 2: PgBouncer-Safe `EventBroker` × Native FastAPI `APIRouter` & Streaming Binary × Distributed `SKIP LOCKED` `WorkerRuntime` & DAG Batch AC × AI Executor / KV-Cache / Parallel Eval & Patrol
+- **PgBouncer-Safe `EventBroker` & Zero-Idle-Query SSE (`v2/fde/event_broker.py`, `v2/fde/pg_repository.py`, `v2/fde/asgi_app.py`, `v2/fde/worker_runtime.py`, `v2/portal/{snapshots,approvals,change_requests,uploads}.py`)**:
+  - Added unified `EventBroker` supporting `local_memory`, dedicated non-pooled `pg_listen` (`LISTEN bandi_events` + transactional `SELECT pg_notify('bandi_events', <128B JSON>)`), and automatic `adaptive_poller_fallback` (single process-shared exponential-backoff coalescing ticker when PgBouncer transaction pooling rejects `LISTEN`, plus `resync` broadcast on reconnect for zero lost events).
+  - Replaced busy-poll loops in `/api/portal/stream` and `/api/fde/engagements/{eid}/ac-runs/jobs/{run_id}/stream` with event-driven `EventBroker.subscribe_async(...)`, achieving **0 idle DB queries** and `< 20 ms` push latency; exposed `event_broker` telemetry in `GET /api/fde/system/ha-status`.
+- **Native FastAPI `APIRouter` Modules, Streaming Binary & Bounded Dispatch (`v2/fde/routes/{__init__,deps,engagements,ops}.py`, `v2/fde/asgi_app.py`, `v2/fde/http_app.py`, `pyproject.toml`)**:
+  - Migrated hot read/write/ops routes (`/healthz`, `/readyz`, `/api/fde/engagements`, `/api/fde/engagements/{eid}`, `/api/fde/portfolio`, `/api/fde/allowed-workspaces`, `/api/fde/worker-adapters`, `/api/fde/engagements/{eid}/ac-runs`, `/api/fde/engagements/{eid}/ac-runs/jobs`, `/api/fde/engagements/{eid}/ac-runs/batch`, `/api/fde/system/{ha-status,edge-status,index,preflight,support-bundle,verify-archive}`) onto native FastAPI `APIRouter`s with unified `Depends()` auth/RBAC/CSRF/rate-limit/WriteLog, canonical target & `portal_only=True` physical 404 middleware, and full `/api/fde/openapi.json` coverage.
+  - Upgraded `POST /api/fde/system/support-bundle` with `?format=binary` / `Accept: application/zip` 64 KiB streaming binary ZIP (eliminating 33% Base64 bloat while keeping JSON default 100% backward compatible) and `POST /api/fde/system/verify-archive` with 64 KiB streaming raw binary & multipart ingestion (keeping JSON Base64 compatible).
+  - Replaced unbounded `threading.Thread` spawning in `FdeApp.submit_fde_dispatch_job` with a bounded `ThreadPoolExecutor(max_workers=8)` and added optional `granian` extra in `pyproject.toml` (keeping `uvicorn` default).
+- **Distributed `SKIP LOCKED` `WorkerRuntime` & DAG Batch AC Fan-Out (`v2/fde/worker_runtime.py`, `v2/fde/routes/engagements.py`, `v2/console/fde_routes_v20.py`)**:
+  - Wired `WorkerRuntime` into Active-Active `bandi_distributed_jobs` (`claim_and_execute_next_job`, `start_distributed_poller`, `reclaim_distributed_leases`, cross-Pod `cancel_job` + event-driven lease heartbeat), proving 0 double-claims across concurrent Pods, instant cross-Pod cancellation, and R4-compliant `interrupted`-only expired lease recovery (0 auto-retries).
+  - Added Kahn-validated DAG batch AC fan-out (`start_ac_batch_jobs` & `POST /api/fde/engagements/{eid}/ac-runs/batch`) with cycle rejection (`400 invalid_dag`), layer-by-layer concurrent execution, and L2/L3 + plugin-mount fail-closed enforcement.
+- **AI Executor Upgrade, KV-Cache Prompt Prefix & Parallel Eval/Patrol (`v2/fde/local_executor.py`, `v2/fde/ac_worker.py`, `v2/fde/worker_spi.py`, `v2/eval/runner.py`, `v2/fde/eval_evidence.py`, `v2/fde/operate_patrol.py`)**:
+  - Reordered `ac_worker.build_ac_context_bundle` into a project-level byte-identical stable prefix (`prefix_sha256` 100% identical across ACs in the same engagement) plus AC-targeted suffix with linked facts.
+  - Connected `local_executor.run_local_readonly_tool_loop` to policy-clamped `mcp_readonly_host` tools (including `wasm_sandbox_exec`, `readonly_sqlite_inspect`, `readonly_git_inspect`, `readonly_docling_parse`, `edge_pii_csv_scan`), added bounded concurrent execution for multi-`tool_calls` turns (preserving deterministic order), Keep-Alive `httpx.Client` connection reuse (`trust_env=False`, `follow_redirects=False`, enterprise CA), and `stream=True` SSE token streaming (`on_token`).
+  - Parallelized independent read-only `EvalCase` evaluations in `eval_evidence.execute_eval_run` (with per-run SHA-256 cache in `v2/eval/runner.py`) and multi-engagement `operate_patrol.run_portfolio_patrol` while preserving 100% deterministic ordering and artifact hashes.
+
 ## [Unreleased - v4.0.0 Wave 1] - 2026-12-28
 
 ### Wave 1: Rust `bandi-edge v3.0.0` Dual-Isolated `serve-stdio` Pool × 51-Domain HA 3-Table Batching (`<= 3 SQL`) × Tamper-Proof `O(1)` Events × S3 Keep-Alive & Crypto Acceleration

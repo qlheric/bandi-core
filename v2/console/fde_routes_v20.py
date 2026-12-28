@@ -871,6 +871,46 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
         fde_worker_spi_mod.WorkerSpiError,
     )
 
+    if sub == ["batch"]:
+        run_logged_write(
+            handler,
+            "fde.ac_run.job.batch_start",
+            {
+                "engagement_id": eid[:120],
+                "ac_count": len(data.get("ac_ids")) if isinstance(data.get("ac_ids"), list) else 0,
+            },
+            domain_errors=errs,
+            fn=lambda ctx: _get_worker_runtime(handler).start_ac_batch_jobs(
+                eid,
+                ac_ids=data.get("ac_ids") if isinstance(data.get("ac_ids"), list) else None,
+                depends_on=data.get("depends_on") if isinstance(data.get("depends_on"), Mapping) else None,
+                mode=data.get("mode", "deterministic_workspace_check"),
+                fde_role=data.get("fde_role", "builder"),
+                instruction=data.get("instruction", ""),
+                workspace=_resolve_http_jailed_dir(
+                    Path(handler.app.data_dir),
+                    eid,
+                    data.get("workspace"),
+                    allow_empty=True,
+                    err_cls=fde_worker_rt_mod.WorkerRuntimeError,
+                ),
+                search_query=data.get("search_query", ""),
+                pinned_agent_id=data.get("pinned_agent_id", ""),
+                auto_ai_review=_parse_bool(data.get("auto_ai_review"), default=True),
+                actor=_authenticated_actor(ctx),
+                max_steps=_parse_int(
+                    data.get("max_steps"), "max_steps", default=4, low=1, high=12, err_cls=fde_worker_rt_mod.WorkerRuntimeError
+                ),
+                max_concurrency=_parse_int(
+                    data.get("max_concurrency"), "max_concurrency", default=4, low=1, high=8, err_cls=fde_worker_rt_mod.WorkerRuntimeError
+                ),
+            ),
+            after_fn=lambda res: {"batch_id": res["batch_id"], "count": res["count"], "layers": len(res["layers"])},
+            response_fn=lambda res: res,
+            ok_status=202,
+        )
+        return True
+
     if sub == ["jobs"]:
         run_logged_write(
             handler,

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 import importlib
@@ -94,6 +95,7 @@ class FdeApp:
         self._worker_runtime_lock = threading.Lock()
         self._dispatch_lock = threading.Lock()
         self._dispatch_jobs: dict[str, dict[str, Any]] = {}
+        self._dispatch_pool: ThreadPoolExecutor | None = None
 
     def _worker_profiles(self) -> tuple[str, ...]:
         """返回允许执行的 active 本地隔离 worker profile 列表（candidate/degraded/retired 严禁暴露）。"""
@@ -278,7 +280,14 @@ class FdeApp:
                     done_snap = dict(self._dispatch_jobs[job_id])
                 self._persist_dispatch_job_ha(done_snap)
 
-        threading.Thread(target=_run_job, name=f"fde-dispatch-{job_id}", daemon=True).start()
+        with self._dispatch_lock:
+            if self._dispatch_pool is None:
+                self._dispatch_pool = ThreadPoolExecutor(
+                    max_workers=8,
+                    thread_name_prefix="fde-dispatch",
+                )
+            pool = self._dispatch_pool
+        pool.submit(_run_job)
         return dict(record)
 
     def get_fde_dispatch_job(self, job_id: str) -> dict[str, Any] | None:
@@ -318,6 +327,11 @@ class FdeApp:
             self._worker_runtime = None
         if rt is not None:
             rt.shutdown(wait=False)
+        with self._dispatch_lock:
+            dpool = self._dispatch_pool
+            self._dispatch_pool = None
+        if dpool is not None:
+            dpool.shutdown(wait=False, cancel_futures=False)
 
     def _active_token_file(self) -> Path | None:
         if os.environ.get(auth_mod.TOKEN_ENV, "").strip():

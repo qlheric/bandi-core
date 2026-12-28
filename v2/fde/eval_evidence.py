@@ -21,8 +21,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -313,7 +315,34 @@ def execute_eval_run(
         seen_case_ids.add(case.case_id)
         parsed_cases.append(case)
 
-    results = [eval_runner.run_case(case, ws).as_dict() for case in parsed_cases]
+    sha_cache: dict[Path, str] = {}
+    cache_lock = threading.Lock()
+    if len(parsed_cases) >= 2:
+        max_workers = min(8, len(parsed_cases))
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="bandi-eval") as pool:
+            results = list(
+                pool.map(
+                    lambda c: eval_runner.run_case(
+                        c,
+                        ws,
+                        resolved_workspace=ws,
+                        sha_cache=sha_cache,
+                        cache_lock=cache_lock,
+                    ).as_dict(),
+                    parsed_cases,
+                )
+            )
+    else:
+        results = [
+            eval_runner.run_case(
+                case,
+                ws,
+                resolved_workspace=ws,
+                sha_cache=sha_cache,
+                cache_lock=cache_lock,
+            ).as_dict()
+            for case in parsed_cases
+        ]
     total = len(results)
     passed = sum(1 for r in results if r["verdict"] == "PASS")
     failed = sum(1 for r in results if r["verdict"] == "FAIL")
