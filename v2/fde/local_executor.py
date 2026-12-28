@@ -18,17 +18,20 @@
 
 from __future__ import annotations
 
+import atexit
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import ipaddress
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from . import local_readonly_tools as readonly_tools
 from . import secret_provider, security_primitives
@@ -49,8 +52,238 @@ LOCAL_LLM_MAX_STEPS_ENV = "BANDI_LOCAL_LLM_MAX_STEPS"
 LOCAL_LLM_TOOL_MAX_BYTES_ENV = "BANDI_LOCAL_LLM_TOOL_MAX_BYTES"
 LOCAL_LLM_MAX_TOTAL_TOKENS_ENV = "BANDI_LOCAL_LLM_MAX_TOTAL_TOKENS"
 LOCAL_LLM_REASONING_EFFORT_ENV = "BANDI_LOCAL_LLM_REASONING_EFFORT"
+LOCAL_LLM_DISABLE_KEEPALIVE_ENV = "BANDI_LOCAL_LLM_DISABLE_KEEPALIVE"
 _VALID_REASONING_EFFORTS: frozenset[str] = frozenset({"none", "low", "medium", "high"})
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+
+# 策略收口只读 MCP 工具 OpenAI function-calling schema（与 v2/fde/mcp_readonly_host.BUILTIN_TOOL_CATALOG 对齐）
+MCP_READONLY_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "function",
+        "function": {
+            "name": "edge_pii_csv_scan",
+            "description": "只读扫描工作区目录/文件的 PII、密钥、宿主机路径或 CSV 结构质量（Rust bandi-edge 优先）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["auto", "pii", "csv"]},
+                    "rel_path": {"type": "string"},
+                    "max_rows": {"type": "integer"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "readonly_sqlite_inspect",
+            "description": "只读检查隔离 SQLite 数据库 schema 或执行单条 SELECT/WITH/EXPLAIN 查询（结果自动脱敏）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "rel_path": {"type": "string"},
+                    "action": {"type": "string", "enum": ["schema", "query"]},
+                    "sql": {"type": "string"},
+                    "max_rows": {"type": "integer"},
+                },
+                "required": ["rel_path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "readonly_git_inspect",
+            "description": "白名单执行只读 git status / log / diff_stat。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["status", "log", "diff_stat"]},
+                    "limit": {"type": "integer"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "readonly_docling_parse",
+            "description": "只读解析工作区内办公文档（DOCX/XLSX/PPTX/PDF/MD/CSV）为脱敏 Markdown 预览与 SHA-256。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "rel_path": {"type": "string"},
+                },
+                "required": ["rel_path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "wasm_sandbox_exec",
+            "description": "在零文件系统/零网络/燃料计量 Rust WASM 沙箱中执行工作区内 .wasm 微工具。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "rel_path": {"type": "string"},
+                    "func": {"type": "string"},
+                    "int_args": {"type": "array", "items": {"type": "integer"}},
+                    "fuel_limit": {"type": "integer"},
+                    "input_text": {"type": "string"},
+                },
+                "required": ["rel_path", "func"],
+                "additionalProperties": False,
+            },
+        },
+    },
+)
+_MCP_TOOL_NAMES: frozenset[str] = frozenset(
+    str((s.get("function") or {}).get("name") or "") for s in MCP_READONLY_TOOL_SCHEMAS
+)
+_HTTPX_CLIENTS_LOCK = threading.Lock()
+_HTTPX_CLIENTS: dict[tuple[str, str], Any] = {}
+
+
+def close_local_http_clients() -> None:
+    """优雅关闭进程内缓存的本地模型 Keep-Alive HTTP 客户端池。"""
+    with _HTTPX_CLIENTS_LOCK:
+        clients = list(_HTTPX_CLIENTS.values())
+        _HTTPX_CLIENTS.clear()
+    for client in clients:
+        try:
+            client.close()
+        except Exception as exc:  # noqa: BLE001
+            _ = exc
+
+
+atexit.register(close_local_http_clients)
+
+
+def _get_keepalive_httpx_client(
+    base_url: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Any | None:
+    """复用有界 Keep-Alive httpx.Client（trust_env=False 强制绕代理、follow_redirects=False 防 SSRF 重定向）。"""
+    environ = os.environ if env is None else env
+    if _is_truthy(str(environ.get(LOCAL_LLM_DISABLE_KEEPALIVE_ENV, ""))):
+        return None
+    try:
+        import httpx  # noqa: PLC0415
+    except ImportError:
+        return None
+    ca_raw = str(environ.get(security_primitives.CA_BUNDLE_ENV, "") or "").strip()
+    ssl_ctx = security_primitives.resolve_ssl_context(ca_bundle=ca_raw, env=environ)
+    key = (str(base_url).rstrip("/"), ca_raw)
+    with _HTTPX_CLIENTS_LOCK:
+        existing = _HTTPX_CLIENTS.get(key)
+        if existing is not None and not getattr(existing, "is_closed", False):
+            return existing
+        if len(_HTTPX_CLIENTS) >= 16:
+            stale = list(_HTTPX_CLIENTS.values())
+            _HTTPX_CLIENTS.clear()
+            for sc in stale:
+                try:
+                    sc.close()
+                except Exception as exc:  # noqa: BLE001
+                    _ = exc
+        client = httpx.Client(
+            verify=ssl_ctx if ssl_ctx is not None else True,
+            trust_env=False,
+            follow_redirects=False,
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=60.0),
+        )
+        _HTTPX_CLIENTS[key] = client
+        return client
+
+
+def _parse_openai_sse_stream(
+    lines_iter: Iterable[str],
+    *,
+    on_token: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """解析标准 OpenAI-compatible SSE 流（含 content delta 与 tool_calls 增量拼接），输出规范响应对象。"""
+    content_parts: list[str] = []
+    tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+    model_name = ""
+    usage: dict[str, Any] = {}
+    total_bytes = 0
+    saw_data = False
+    saw_done = False
+
+    for raw_line in lines_iter:
+        if saw_done:
+            # 消费 [DONE] 后的收尾空行，确保 HTTP Keep-Alive 连接完整归还连接池
+            continue
+        line = str(raw_line or "").strip()
+        if not line or line.startswith(":"):
+            continue
+        if not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        total_bytes += len(data_str.encode("utf-8"))
+        if total_bytes > MAX_RESPONSE_BYTES:
+            raise LocalExecutorError("response_too_large", "本地模型流式响应超过 2MB 上限")
+        if data_str == "[DONE]":
+            saw_done = True
+            continue
+        try:
+            chunk = json.loads(data_str)
+        except ValueError as exc:
+            raise LocalExecutorError("invalid_response", "本地模型 SSE 流包含非法 JSON 分片") from exc
+        if not isinstance(chunk, dict):
+            continue
+        saw_data = True
+        if chunk.get("model"):
+            model_name = str(chunk["model"])
+        if isinstance(chunk.get("usage"), dict):
+            usage = dict(chunk["usage"])
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            continue
+        delta = choices[0].get("delta")
+        if not isinstance(delta, dict):
+            continue
+        delta_content = delta.get("content")
+        if isinstance(delta_content, str) and delta_content:
+            content_parts.append(delta_content)
+            if on_token is not None:
+                on_token(delta_content)
+        delta_tcs = delta.get("tool_calls")
+        if isinstance(delta_tcs, list):
+            for tc_delta in delta_tcs:
+                if not isinstance(tc_delta, dict):
+                    continue
+                idx = int(tc_delta.get("index") or 0)
+                entry = tool_calls_by_idx.setdefault(
+                    idx,
+                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                )
+                if tc_delta.get("id"):
+                    entry["id"] = str(tc_delta["id"])
+                fn_delta = tc_delta.get("function")
+                if isinstance(fn_delta, dict):
+                    if fn_delta.get("name"):
+                        entry["function"]["name"] += str(fn_delta["name"])
+                    if fn_delta.get("arguments"):
+                        entry["function"]["arguments"] += str(fn_delta["arguments"])
+
+    if not saw_data:
+        raise LocalExecutorError("invalid_response", "本地模型 SSE 流未返回任何有效数据分片")
+
+    msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+    if tool_calls_by_idx:
+        msg["tool_calls"] = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx.keys())]
+    return {
+        "model": model_name,
+        "choices": [{"index": 0, "message": msg}],
+        "usage": usage,
+    }
 
 
 def strip_reasoning_blocks(text: str) -> tuple[str, bool]:
@@ -365,20 +598,67 @@ def _post_chat_completions(
     *,
     timeout_s: float,
     opener: Callable[..., Any] | None = None,
+    env: Mapping[str, str] | None = None,
+    stream: bool = False,
+    on_token: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     url = f"{cfg['base_url']}/chat/completions"
     headers = {
         "Content-Type": "application/json",
-        "Accept": "application/json",
+        "Accept": "text/event-stream" if stream else "application/json",
     }
     if cfg["api_key"]:
         headers["Authorization"] = f"Bearer {cfg['api_key']}"
     body = json.dumps(request_payload, ensure_ascii=False).encode("utf-8")
+
+    # 优先复用 Keep-Alive httpx.Client（当调用方未注入自定义 opener 且 httpx 可用时）
+    if opener is None:
+        try:
+            client = _get_keepalive_httpx_client(str(cfg["base_url"]), env=env)
+        except security_primitives.EnterpriseSecurityError as exc:
+            raise LocalExecutorError(exc.code, str(exc)) from None
+        if client is not None:
+            import httpx  # noqa: PLC0415
+
+            try:
+                if stream:
+                    with client.stream("POST", url, content=body, headers=headers, timeout=timeout_s) as resp:
+                        if resp.status_code != 200:
+                            raise LocalExecutorError("http_error", f"本地模型服务返回 HTTP {resp.status_code}")
+                        ctype = str(resp.headers.get("content-type") or "").lower()
+                        if "text/event-stream" not in ctype:
+                            raw_bytes = resp.read()
+                            if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                                raise LocalExecutorError("response_too_large", "本地模型响应超过 2MB 上限")
+                            parsed = json.loads(raw_bytes.decode("utf-8"))
+                            if not isinstance(parsed, dict):
+                                raise LocalExecutorError("invalid_response", "本地模型响应顶层必须是 JSON 对象")
+                            return parsed
+                        return _parse_openai_sse_stream(resp.iter_lines(), on_token=on_token)
+                resp = client.post(url, content=body, headers=headers, timeout=timeout_s)
+                if resp.status_code != 200:
+                    raise LocalExecutorError("http_error", f"本地模型服务返回 HTTP {resp.status_code}")
+                raw_bytes = resp.content
+                if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                    raise LocalExecutorError("response_too_large", "本地模型响应超过 2MB 上限")
+                try:
+                    parsed = json.loads(raw_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    raise LocalExecutorError("invalid_response", "本地模型返回的不是合法 UTF-8 JSON") from exc
+                if not isinstance(parsed, dict):
+                    raise LocalExecutorError("invalid_response", "本地模型响应顶层必须是 JSON 对象")
+                return parsed
+            except LocalExecutorError:
+                raise
+            except (httpx.TimeoutException, httpx.HTTPError, OSError):
+                raise LocalExecutorError("unreachable", f"无法连接本地隔离模型端点（{cfg['base_url_host']}）") from None
+
     req = urllib.request.Request(url, data=body, method="POST", headers=headers)
     try:
         open_fn = opener or security_primitives.build_enterprise_opener(
             target_url=url,
             allow_proxy=False,
+            env=env,
         )
     except security_primitives.EnterpriseSecurityError as exc:
         raise LocalExecutorError(exc.code, str(exc)) from None
@@ -387,6 +667,20 @@ def _post_chat_completions(
             status = int(getattr(resp, "status", 200) or 200)
             if status != 200:
                 raise LocalExecutorError("http_error", f"本地模型服务返回 HTTP {status}")
+            if stream:
+                raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                    raise LocalExecutorError("response_too_large", "本地模型流式响应超过 2MB 上限")
+                decoded_text = raw_bytes.decode("utf-8", errors="replace")
+                if "data:" in decoded_text:
+                    return _parse_openai_sse_stream(decoded_text.splitlines(), on_token=on_token)
+                try:
+                    parsed = json.loads(decoded_text)
+                except ValueError as exc:
+                    raise LocalExecutorError("invalid_response", "本地模型返回的不是合法 UTF-8 JSON") from exc
+                if not isinstance(parsed, dict):
+                    raise LocalExecutorError("invalid_response", "本地模型响应顶层必须是 JSON 对象")
+                return parsed
             return _read_bounded_json(resp)
     except LocalExecutorError:
         raise
@@ -425,6 +719,12 @@ def run_local_readonly_tool_loop(
     max_total_tokens: int | None = None,
     fail_on_disallowed_tool: bool = True,
     write_output_file: bool = True,
+    data_dir: Path | str | None = None,
+    engagement_id: str = "",
+    enable_mcp_readonly_tools: bool = False,
+    actor: str = "fde@local",
+    stream: bool = False,
+    on_token: Callable[[str], None] | None = None,
     env: Mapping[str, str] | None = None,
     opener: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -472,25 +772,67 @@ def run_local_readonly_tool_loop(
     extra_sys = str(system_prompt or "").strip()
     sys_msg = f"{base_guard}\n\n{extra_sys}" if extra_sys else base_guard
 
+    all_known_tools = frozenset(readonly_tools.ALLOWED_TOOL_NAMES) | _MCP_TOOL_NAMES
+    wants_mcp_tools = bool(enable_mcp_readonly_tools)
     if allowed_tool_names is None:
-        active_allowed: frozenset[str] = frozenset(readonly_tools.ALLOWED_TOOL_NAMES)
+        selected_names: list[str] = list(readonly_tools.ALLOWED_TOOL_NAMES)
+        if wants_mcp_tools:
+            selected_names.extend(sorted(_MCP_TOOL_NAMES))
     else:
-        cleaned_tools: list[str] = []
+        selected_names = []
         for raw_t in allowed_tool_names:
             tname = str(raw_t or "").strip()
-            if not tname or tname not in readonly_tools.ALLOWED_TOOL_NAMES:
+            if not tname or tname not in all_known_tools:
                 raise LocalExecutorError(
                     "invalid_config",
                     f"allowed_tool_names 包含非内置只读工具：{raw_t!r}",
                 )
-            if tname not in cleaned_tools:
-                cleaned_tools.append(tname)
-        if not cleaned_tools:
+            if tname in _MCP_TOOL_NAMES:
+                wants_mcp_tools = True
+            if tname not in selected_names:
+                selected_names.append(tname)
+        if not selected_names:
             raise LocalExecutorError("invalid_config", "allowed_tool_names 不能为空")
-        active_allowed = frozenset(cleaned_tools)
+
+    # 接入策略收口只读 MCP 工具时强制经过 mcp_readonly_host 校验项目密级与插件钳制策略（fail-closed）
+    mcp_enabled_ids: set[str] = set()
+    mcp_host_mod: Any = None
+    if wants_mcp_tools:
+        if data_dir is None or not str(engagement_id or "").strip():
+            raise LocalExecutorError(
+                "invalid_config",
+                "启用策略收口只读 MCP/WASM 工具时必须提供 data_dir 与 engagement_id 以执行密级与插件策略钳制",
+            )
+        from . import mcp_readonly_host as _mcp_host
+
+        mcp_host_mod = _mcp_host
+        try:
+            catalog = mcp_host_mod.list_readonly_tools(Path(data_dir), str(engagement_id).strip())
+        except mcp_host_mod.McpReadonlyError as exc:
+            raise LocalExecutorError(exc.code, str(exc)) from None
+        policy_enabled = {
+            str(item.get("tool_id") or "")
+            for item in (catalog.get("tools") or [])
+            if isinstance(item, Mapping) and item.get("enabled")
+        }
+        filtered_names: list[str] = []
+        for tname in selected_names:
+            if tname in _MCP_TOOL_NAMES:
+                if tname in policy_enabled:
+                    filtered_names.append(tname)
+                    mcp_enabled_ids.add(tname)
+            else:
+                filtered_names.append(tname)
+        if not filtered_names:
+            raise LocalExecutorError("policy_clamped", "所有请求的只读 MCP 工具均被当前项目插件策略禁用")
+        active_allowed: frozenset[str] = frozenset(filtered_names)
+    else:
+        active_allowed = frozenset(selected_names)
+
+    all_schemas = (*readonly_tools.READONLY_TOOL_SCHEMAS, *MCP_READONLY_TOOL_SCHEMAS)
     active_tool_schemas = [
         schema
-        for schema in readonly_tools.READONLY_TOOL_SCHEMAS
+        for schema in all_schemas
         if str((schema.get("function") or {}).get("name") or "") in active_allowed
     ]
     messages: list[dict[str, Any]] = [
@@ -501,6 +843,42 @@ def run_local_readonly_tool_loop(
     usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     started = time.monotonic()
     resolved_model = str(cfg["model"])
+
+    def _summarize_any_tool_args(tname: str, pargs: Mapping[str, Any]) -> dict[str, Any]:
+        if tname in readonly_tools.ALLOWED_TOOL_NAMES:
+            return readonly_tools.summarize_tool_args(tname, pargs)
+        out_sum: dict[str, Any] = {}
+        for k in ("rel_path", "mode", "action", "func", "fuel_limit", "max_rows", "limit"):
+            if k in pargs and pargs[k] not in (None, ""):
+                out_sum[k] = str(pargs[k])[:120]
+        return out_sum
+
+    def _run_single_tool(tname: str, pargs: dict[str, Any]) -> dict[str, Any]:
+        if tname in mcp_enabled_ids and mcp_host_mod is not None:
+            try:
+                res_obj = mcp_host_mod.run_readonly_tool(
+                    Path(data_dir),  # type: ignore[arg-type]
+                    str(engagement_id).strip(),
+                    tname,
+                    pargs,
+                    workspace_root=ws,
+                    actor=actor,
+                )
+                return {
+                    "ok": True,
+                    "tool_id": tname,
+                    "verdict": res_obj.get("verdict", "PASS"),
+                    "result": res_obj.get("result"),
+                    "tool_receipt_preview": res_obj.get("tool_receipt_preview"),
+                }
+            except mcp_host_mod.McpReadonlyError as exc:
+                return {"ok": False, "error_code": exc.code, "error": str(exc)}
+        return readonly_tools.execute_readonly_tool(
+            ws,
+            tname,
+            pargs,
+            max_bytes=bounded_tool_bytes,
+        )
 
     for step in range(1, bounded_steps + 1):
         elapsed = time.monotonic() - started
@@ -514,7 +892,7 @@ def run_local_readonly_tool_loop(
             "tools": active_tool_schemas,
             "tool_choice": "auto",
             "temperature": 0.0,
-            "stream": False,
+            "stream": bool(stream),
         }
         if cfg.get("reasoning_effort"):
             req_body["reasoning_effort"] = cfg["reasoning_effort"]
@@ -523,6 +901,9 @@ def run_local_readonly_tool_loop(
             req_body,
             timeout_s=min(float(cfg["timeout_s"]), max(0.5, remaining)),
             opener=opener,
+            env=environ,
+            stream=bool(stream),
+            on_token=on_token,
         )
         if payload.get("model"):
             resolved_model = str(payload["model"])
@@ -557,6 +938,8 @@ def run_local_readonly_tool_loop(
                     "tool_calls": bounded_calls,
                 }
             )
+            # 先按原序完成参数解析与白名单/策略硬门校验（违规立即 fail-closed 拦截）
+            prepared: list[tuple[int, str, str, dict[str, Any], str, bool]] = []
             for idx, call in enumerate(bounded_calls):
                 call_id = str(call.get("id") or f"call_{step}_{idx}")
                 fn_obj = call.get("function") if isinstance(call.get("function"), dict) else {}
@@ -575,8 +958,8 @@ def run_local_readonly_tool_loop(
                             args_error = "invalid_arguments"
                     except ValueError:
                         args_error = "invalid_arguments"
-
-                if tool_name not in active_allowed:
+                is_allowed = tool_name in active_allowed
+                if not is_allowed and fail_on_disallowed_tool:
                     tool_trace.append(
                         {
                             "step": step,
@@ -587,35 +970,61 @@ def run_local_readonly_tool_loop(
                             "bytes_returned": 0,
                         }
                     )
-                    if fail_on_disallowed_tool:
-                        raise LocalExecutorError(
-                            "tool_not_allowed",
-                            f"D-007 只读工具红线：拒绝调用非白名单工具 {tool_name!r}",
-                        )
-                    tool_result: dict[str, Any] = {
-                        "ok": False,
-                        "error_code": "tool_not_allowed",
-                    }
+                    raise LocalExecutorError(
+                        "tool_not_allowed",
+                        f"D-007 只读工具红线：拒绝调用非白名单工具 {tool_name!r}",
+                    )
+                prepared.append((idx, call_id, tool_name, parsed_args, args_error, is_allowed))
+
+            # 同轮多个合法只读工具并发执行（有界 max_workers=4），结果严格按原索引顺序回填保证确定性
+            runnable = [(idx, tname, pargs) for idx, _cid, tname, pargs, aerr, ok in prepared if ok and not aerr]
+            exec_results: dict[int, dict[str, Any]] = {}
+            if len(runnable) >= 2:
+                with ThreadPoolExecutor(max_workers=min(4, len(runnable)), thread_name_prefix="bandi-rotool") as tpool:
+                    futs = {tpool.submit(_run_single_tool, tname, pargs): idx for idx, tname, pargs in runnable}
+                    for fut, idx in futs.items():
+                        exec_results[idx] = fut.result()
+            elif len(runnable) == 1:
+                r_idx, r_name, r_args = runnable[0]
+                exec_results[r_idx] = _run_single_tool(r_name, r_args)
+
+            for idx, call_id, tool_name, parsed_args, args_error, is_allowed in prepared:
+                if not is_allowed:
+                    tool_trace.append(
+                        {
+                            "step": step,
+                            "tool": tool_name or "<empty>",
+                            "args_summary": {},
+                            "ok": False,
+                            "error_code": "tool_not_allowed",
+                            "bytes_returned": 0,
+                        }
+                    )
+                    tool_result: dict[str, Any] = {"ok": False, "error_code": "tool_not_allowed"}
                 elif args_error:
                     tool_result = {"ok": False, "error_code": args_error}
                 else:
-                    tool_result = readonly_tools.execute_readonly_tool(
-                        ws,
-                        tool_name,
-                        parsed_args,
-                        max_bytes=bounded_tool_bytes,
-                    )
+                    tool_result = exec_results[idx]
 
                 serialized = json.dumps(tool_result, ensure_ascii=False)
-                if tool_name in active_allowed:
+                ser_bytes = serialized.encode("utf-8")
+                if len(ser_bytes) > bounded_tool_bytes:
+                    truncated_res = {
+                        "ok": bool(tool_result.get("ok", False)),
+                        "truncated": True,
+                        "preview": serialized[: max(256, bounded_tool_bytes // 2)],
+                    }
+                    serialized = json.dumps(truncated_res, ensure_ascii=False)
+                    ser_bytes = serialized.encode("utf-8")
+                if is_allowed:
                     tool_trace.append(
                         {
                             "step": step,
                             "tool": tool_name,
-                            "args_summary": readonly_tools.summarize_tool_args(tool_name, parsed_args),
+                            "args_summary": _summarize_any_tool_args(tool_name, parsed_args),
                             "ok": bool(tool_result.get("ok", False)),
                             "error_code": str(tool_result.get("error_code") or ""),
-                            "bytes_returned": len(serialized.encode("utf-8")),
+                            "bytes_returned": len(ser_bytes),
                         }
                     )
                 messages.append(
@@ -676,10 +1085,12 @@ def run_local_chat_completion(
     executor_or_profile: str = "worker:local-qwen-airgap",
     system_prompt: str = "",
     cwd: Path | str | None = None,
+    stream: bool = False,
+    on_token: Callable[[str], None] | None = None,
     env: Mapping[str, str] | None = None,
     opener: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """向已校验的私有化本地 OpenAI-compatible 端点发送确定性推理请求（绝不执行模型输出）。"""
+    """向已校验的私有化本地 OpenAI-compatible 端点发送确定性推理请求（支持 Keep-Alive 与流式输出，绝不执行模型输出）。"""
     clean_prompt = str(prompt or "").strip()
     if not clean_prompt:
         raise LocalExecutorError("invalid", "prompt 不能为空")
@@ -696,34 +1107,20 @@ def run_local_chat_completion(
             {"role": "user", "content": clean_prompt},
         ],
         "temperature": 0.0,
-        "stream": False,
+        "stream": bool(stream),
     }
     if cfg.get("reasoning_effort"):
         req_obj["reasoning_effort"] = cfg["reasoning_effort"]
-    body = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
 
-    url = f"{cfg['base_url']}/chat/completions"
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    }
-    if cfg["api_key"]:
-        headers["Authorization"] = f"Bearer {cfg['api_key']}"
-    req = urllib.request.Request(url, data=body, method="POST", headers=headers)
-    open_fn = opener or urllib.request.urlopen
-
-    try:
-        with open_fn(req, timeout=cfg["timeout_s"]) as resp:
-            status = int(getattr(resp, "status", 200) or 200)
-            if status != 200:
-                raise LocalExecutorError("http_error", f"本地模型服务返回 HTTP {status}")
-            payload = _read_bounded_json(resp)
-    except LocalExecutorError:
-        raise
-    except urllib.error.HTTPError as exc:
-        raise LocalExecutorError("http_error", f"本地模型服务拒绝请求：HTTP {exc.code}") from None
-    except (urllib.error.URLError, TimeoutError, OSError):
-        raise LocalExecutorError("unreachable", f"无法连接本地隔离模型端点（{cfg['base_url_host']}）") from None
+    payload = _post_chat_completions(
+        cfg,
+        req_obj,
+        timeout_s=float(cfg["timeout_s"]),
+        opener=opener,
+        env=env,
+        stream=bool(stream),
+        on_token=on_token,
+    )
 
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -923,7 +1320,10 @@ __all__ = [
     "LOCAL_LLM_MAX_STEPS_ENV",
     "LOCAL_LLM_TOOL_MAX_BYTES_ENV",
     "LOCAL_LLM_MAX_TOTAL_TOKENS_ENV",
+    "LOCAL_LLM_DISABLE_KEEPALIVE_ENV",
+    "MCP_READONLY_TOOL_SCHEMAS",
     "LocalExecutorError",
+    "close_local_http_clients",
     "validate_local_base_url",
     "resolve_local_endpoint",
     "run_local_chat_completion",

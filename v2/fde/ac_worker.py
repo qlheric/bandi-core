@@ -434,12 +434,18 @@ def build_ac_context_bundle(
         ]
         bundle_core["effective_redlines_count"] = len(msnap.get("effective_redlines") or [])
     ctx_sha = _canonical_sha256(bundle_core)
-    prompt_lines = [
-        f"# 班底 FDE 受控 AC 任务上下文包（{eid} / {ac.get('ac_id')}）",
-        f"- context_sha256: {ctx_sha}",
+    # Wave 2 KV-Cache 前缀稳定性重排：
+    # 项目级稳定前缀（工作约定/业务事实/已确认记录/系统接口/待确认问题）置顶，
+    # 保证同项目内不同 AC 的 prompt 共享 >= 80% 逐字节一致的前缀（prefix_sha256 100% 相同），
+    # 目标 AC 规格、context_sha256 及本 AC 优先关联事实置于尾部后缀。
+    prefix_lines = [
+        f"# 班底 FDE 受控项目上下文稳定前缀（{eid}）",
         f"- data_level: {engagement.data_level} | ARD v{ard.get('version')} ({ard.get('status')})",
-        f"- 目标 AC：{ac.get('ac_id')} — {ac.get('statement')}",
-        f"- 验证方式：{ac.get('verification')}",
+        *(
+            [f"- mounted_plugins_sha256: {bundle_core['mounted_plugins_sha256']}"]
+            if "mounted_plugins_sha256" in bundle_core
+            else []
+        ),
         "",
         "## 工作约定",
         *WORKING_CONVENTIONS,
@@ -468,15 +474,58 @@ def build_ac_context_bundle(
             or ["- 无"]
         ),
     ]
-    raw_prompt = "\n".join(prompt_lines)
-    inj_res = edge_bridge.scan_and_neutralize_text(raw_prompt, source="ac_worker")
-    final_prompt = str(inj_res["text"])
+    target_ac_id = str(ac.get("ac_id") or "")
+    linked_facts = [
+        f for f in all_active_facts
+        if target_ac_id and target_ac_id in (f.get("linked_ac_ids") or [])
+    ][:10]
+    suffix_lines = [
+        "",
+        "---",
+        f"## 目标 AC 任务上下文（{eid} / {target_ac_id}）",
+        f"- context_sha256: {ctx_sha}",
+        f"- 目标 AC：{target_ac_id} — {ac.get('statement')}",
+        f"- 验证方式：{ac.get('verification')}",
+    ]
+    if linked_facts:
+        suffix_lines.append("")
+        suffix_lines.append(f"### 本 AC 优先关联事实（{len(linked_facts)} 条）")
+        suffix_lines.extend(
+            f"- [{f['fact_id']}/{f['category']}] {f['statement']}" for f in linked_facts
+        )
+
+    raw_prefix = "\n".join(prefix_lines)
+    raw_suffix = "\n".join(suffix_lines)
+    prefix_inj = edge_bridge.scan_and_neutralize_text(raw_prefix, source="ac_worker")
+    suffix_inj = edge_bridge.scan_and_neutralize_text(raw_suffix, source="ac_worker")
+    final_prefix = str(prefix_inj["text"])
+    final_suffix = str(suffix_inj["text"])
+    final_prompt = final_prefix + final_suffix
+
+    verdict_rank = {"clean": 0, "warn": 1, "blocked_sanitized": 2}
+    pg_g = dict(prefix_inj["injection_guard"])
+    sg_g = dict(suffix_inj["injection_guard"])
+    combined_verdict = (
+        str(pg_g.get("verdict") or "clean")
+        if verdict_rank.get(str(pg_g.get("verdict") or "clean"), 0)
+        >= verdict_rank.get(str(sg_g.get("verdict") or "clean"), 0)
+        else str(sg_g.get("verdict") or "clean")
+    )
+    combined_guard = {
+        **pg_g,
+        "verdict": combined_verdict,
+        "neutralized": bool(pg_g.get("neutralized") or sg_g.get("neutralized")),
+        "findings_count": int(pg_g.get("findings_count") or 0) + int(sg_g.get("findings_count") or 0),
+    }
+    prefix_sha = hashlib.sha256(final_prefix.encode("utf-8")).hexdigest()
     return {
         "context_sha256": ctx_sha,
+        "prefix_sha256": prefix_sha,
+        "prefix_chars": len(final_prefix),
         "prompt_sha256": hashlib.sha256(final_prompt.encode("utf-8")).hexdigest(),
         "bundle": bundle_core,
         "prompt": final_prompt,
-        "injection_guard": inj_res["injection_guard"],
+        "injection_guard": combined_guard,
     }
 
 

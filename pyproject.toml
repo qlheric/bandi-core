@@ -24,6 +24,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-xdist>=3.6", "httpx>=0.27"]
 postgres = ["psycopg[binary]>=3.2", "psycopg-pool>=3.2"]
+granian = ["granian>=1.7"]
 # Cursor CLI 在 Windows 无 TTY 下会卡住；pywinpty 只在本机启用。
 pty = ["pywinpty>=3.1.2; sys_platform == 'win32'"]
 

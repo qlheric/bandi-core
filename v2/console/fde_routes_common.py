@@ -140,6 +140,8 @@ FDE_WRITE_HTTP_STATUS: dict[str, int] = {
     "runtime_shutting_down": 503,
     "unsupported_capability": 400,
     "local_executor_required": 403,
+    "invalid_dag": 400,
+    "ha_required": 409,
     "unsafe_path": 403,
 }
 

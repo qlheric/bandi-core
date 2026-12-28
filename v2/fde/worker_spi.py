@@ -112,6 +112,8 @@ class WorkerTaskSpec:
     require_local_only: bool = False
     allowed_local_tools: tuple[str, ...] | None = None
     system_prompt: str = ""
+    data_dir: Path | None = None
+    enable_mcp_readonly_tools: bool = False
 
 
 @dataclass
@@ -453,6 +455,9 @@ class LocalModelReadonlyAdapter:
                 allowed_tool_names=spec.allowed_local_tools,
                 max_steps=spec.max_steps,
                 write_output_file=False,
+                data_dir=spec.data_dir,
+                engagement_id=spec.engagement_id,
+                enable_mcp_readonly_tools=bool(spec.enable_mcp_readonly_tools),
                 env=spec.env,
                 opener=spec.opener,
             )

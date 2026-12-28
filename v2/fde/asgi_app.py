@@ -38,9 +38,13 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from v2.fde import browser_auth as browser_auth_mod
+from v2.fde import event_broker as fde_event_broker_mod
 from v2.fde import http_app as fde_http_app
 from v2.fde import mcp_streamable_http as mcp_http_mod
 from v2.fde import repository as fde_repo_mod
+from v2.fde.routes import deps as fde_route_deps
+from v2.fde.routes import engagements_router as fde_engagements_router
+from v2.fde.routes import ops_router as fde_ops_router
 from v2.fde import security_primitives as security_primitives_mod
 from v2.fde import sso_oidc as sso_oidc_mod
 from v2.fde import store as fde_store_mod
@@ -55,6 +59,20 @@ from v2.portal import uploads as portal_uploads_mod
 STREAM_UPLOAD_CHUNK_BYTES = 64 * 1024  # 64 KiB
 SSE_POLL_INTERVAL_S = 0.15
 SSE_HEARTBEAT_EVERY_TICKS = 40  # ~6s
+SSE_AC_HEARTBEAT_S_ENV = "BANDI_AC_SSE_HEARTBEAT_S"
+SSE_PORTAL_HEARTBEAT_S_ENV = "BANDI_PORTAL_SSE_HEARTBEAT_S"
+SSE_PORTAL_SESSION_CHECK_S_ENV = "BANDI_PORTAL_SSE_SESSION_CHECK_S"
+
+
+def _sse_env_float(name: str, default: float, low: float, high: float) -> float:
+    raw = str(os.environ.get(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    return max(low, min(high, val))
 
 
 class _SelectiveGZipMiddleware:
@@ -67,10 +85,50 @@ class _SelectiveGZipMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") == "http":
             path = str(scope.get("path") or "")
-            if path.endswith("/stream") or path.endswith("/download"):
+            if path.endswith("/stream") or path.endswith("/download") or path.endswith("/support-bundle"):
                 await self._inner(scope, receive, send)
                 return
         await self._gzip(scope, receive, send)
+
+
+class _CanonicalTargetAndPortalGuardMiddleware:
+    """前置规范路径校验（拒 `//` 与 `\\`）与 `portal_only` 物理隔离（在读请求体与路由匹配前直接拦截）。"""
+
+    def __init__(self, app: ASGIApp, *, portal_only: bool = False) -> None:
+        self._inner = app
+        self._portal_only = bool(portal_only)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") == "http":
+            raw_path = scope.get("raw_path")
+            decoded_path = (
+                raw_path.decode("latin-1")
+                if isinstance(raw_path, (bytes, bytearray)) and raw_path
+                else str(scope.get("path") or "")
+            )
+            if not decoded_path.startswith("/") or decoded_path.startswith("//") or "\\" in decoded_path:
+                resp = JSONResponse(
+                    status_code=400,
+                    content={"error": {"code": "bad_request", "message": "非规范请求目标"}},
+                    headers={"Cache-Control": "no-store", "Connection": "close"},
+                )
+                await resp(scope, receive, send)
+                return
+            if self._portal_only:
+                allowed = (
+                    portal_http_api.is_portal_api(decoded_path)
+                    or decoded_path in ("/portal", "/portal/", "/portal/healthz", "/portal/readyz")
+                    or decoded_path.startswith("/portal/")
+                )
+                if not allowed:
+                    resp = JSONResponse(
+                        status_code=404,
+                        content={"error": {"code": "not_found", "message": "没有这个路由"}},
+                        headers={"Cache-Control": "no-store", "Connection": "close"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+        await self._inner(scope, receive, send)
 
 
 class _AsgiRuntimeState:
@@ -217,6 +275,31 @@ _PORTAL_FP_CACHE_LOCK = threading.Lock()
 _PORTAL_FP_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
 
+def _invalidate_portal_fp_cache(data_dir: Path, engagement_id: str) -> None:
+    cache_key = (str(Path(data_dir).resolve()), str(engagement_id))
+    with _PORTAL_FP_CACHE_LOCK:
+        _PORTAL_FP_CACHE.pop(cache_key, None)
+
+
+def _portal_disk_mtime_sig(data_dir: Path, engagement_id: str) -> tuple[int, int]:
+    """File-First 外部进程旁路写检测：纯 stat 检查 portal 目录与发布指针 mtime，零 DB 查询。"""
+    try:
+        pdir = fde_store_mod.engagement_dir(Path(data_dir), engagement_id) / "portal"
+        ptr = pdir / "current-release.json"
+        ptr_mt = ptr.stat().st_mtime_ns if ptr.is_file() else 0
+        latest_mt = ptr_mt
+        count = 0
+        for sub_name in ("approvals", "change-requests", "uploads"):
+            sub = pdir / sub_name
+            if sub.is_dir():
+                st = sub.stat()
+                latest_mt = max(latest_mt, int(st.st_mtime_ns))
+                count += sum(1 for _ in os.scandir(sub))
+        return latest_mt, count
+    except OSError:
+        return 0, 0
+
+
 def _compute_portal_view_fingerprint(
     data_dir: Path,
     engagement_id: str,
@@ -295,7 +378,7 @@ def create_asgi_app(
 
     fastapi_app = FastAPI(
         title="Bandi FDE Core API",
-        version="3.5.0",
+        version="4.0.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None if portal_only else "/api/fde/openapi.json",
@@ -309,6 +392,21 @@ def create_asgi_app(
     fastapi_app.state.portal_only = bool(portal_only)
     fastapi_app.state.mcp_sessions = mcp_sessions
     fastapi_app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1024)
+    fastapi_app.add_middleware(_CanonicalTargetAndPortalGuardMiddleware, portal_only=bool(portal_only))
+
+    @fastapi_app.exception_handler(fde_route_deps.NativeHttpError)
+    async def _native_http_error_handler(request: Request, exc: fde_route_deps.NativeHttpError) -> Response:
+        return fde_route_deps.fde_error_response(
+            request,
+            exc.status,
+            exc.code,
+            exc.message,
+            extra_headers=exc.extra_headers,
+        )
+
+    if not portal_only:
+        fastapi_app.include_router(fde_ops_router)
+        fastapi_app.include_router(fde_engagements_router)
 
     @fastapi_app.get(
         "/api/portal/stream",
@@ -343,7 +441,18 @@ def create_asgi_app(
 
         async def _portal_events() -> AsyncIterator[bytes]:
             nonlocal last_fp
-            ticks = 0
+            ha_repo = fde_repo_mod.active_ha_repository(data_dir)
+            broker = (
+                fde_event_broker_mod.get_event_broker_for_repo(ha_repo)
+                if ha_repo is not None
+                else fde_event_broker_mod.get_event_broker(data_dir)
+            )
+            heartbeat_s = _sse_env_float(SSE_PORTAL_HEARTBEAT_S_ENV, 5.0, 0.05, 30.0)
+            session_check_s = _sse_env_float(SSE_PORTAL_SESSION_CHECK_S_ENV, 15.0, 0.2, 120.0)
+            last_session_check = time.monotonic()
+            disk_sig = _portal_disk_mtime_sig(data_dir, eid) if ha_repo is None else (0, 0)
+            # 先订阅再拉初始态，彻底消灭首帧与首条事件之间的丢唤醒窗口
+            sub = broker.subscribe_async(f"portal:{eid}")
             try:
                 try:
                     initial = await anyio.to_thread.run_sync(
@@ -362,11 +471,12 @@ def create_asgi_app(
                 if once_only:
                     return
                 while True:
-                    await asyncio.sleep(1.5)
+                    reason = await sub.wait(timeout=heartbeat_s)
                     if runtime_state.draining or await request.is_disconnected():
                         break
-                    ticks += 1
-                    if ticks % 10 == 0:
+                    now_mono = time.monotonic()
+                    if (now_mono - last_session_check) >= session_check_s:
+                        last_session_check = now_mono
                         # 定期复核 Portal 会话是否被撤销或过期（touch=False 严禁被动 SSE 无限续命空闲超时）
                         try:
                             await anyio.to_thread.run_sync(
@@ -378,14 +488,25 @@ def create_asgi_app(
                         except (OSError, RuntimeError):
                             yield b'event: error\ndata: {"code":"storage_unavailable"}\n\n'
                             break
+                    if reason == "timeout":
                         yield b": heartbeat\n\n"
+                        if ha_repo is not None:
+                            # HA 模式（PG LISTEN 或本进程推送）空闲心跳 0 次 DB 查询
+                            continue
+                        new_sig = _portal_disk_mtime_sig(data_dir, eid)
+                        if new_sig == disk_sig:
+                            continue
+                        disk_sig = new_sig
                     try:
+                        _invalidate_portal_fp_cache(data_dir, eid)
                         snap = await anyio.to_thread.run_sync(
-                            lambda: _compute_portal_view_fingerprint(data_dir, eid, use_cache=True)
+                            lambda: _compute_portal_view_fingerprint(data_dir, eid, use_cache=False)
                         )
                     except (portal_http_support.HttpError, portal_http_api.PortalError, ValueError, OSError, RuntimeError):
-                        # 瞬时存储或快照重建竞争，下一周期继续检测
+                        # 瞬时存储或快照重建竞争，下一事件继续检测
                         continue
+                    if ha_repo is None:
+                        disk_sig = _portal_disk_mtime_sig(data_dir, eid)
                     next_fp = str(snap["fingerprint"])
                     if next_fp != last_fp:
                         last_fp = next_fp
@@ -394,6 +515,7 @@ def create_asgi_app(
                             f"{json.dumps(snap, ensure_ascii=False, separators=(',', ':'))}\n\n"
                         ).encode("utf-8")
             finally:
+                sub.close()
                 with portal_sse_lock:
                     portal_sse_active[0] = max(0, portal_sse_active[0] - 1)
 
@@ -888,69 +1010,102 @@ def create_asgi_app(
             async def _event_generator() -> AsyncIterator[bytes]:
                 byte_offset = 0
                 cursor_seq = after_seq
-                ticks = 0
-                while True:
-                    if runtime_state.draining or await request.is_disconnected():
-                        break
-                    chunk_lines: list[dict[str, Any]] = []
-                    if ha_repo is not None:
-                        ha_events, cursor_seq = await anyio.to_thread.run_sync(
-                            lambda: ha_repo.read_run_events_after(eid, run_id, after_seq=cursor_seq)
-                        )
-                        chunk_lines = list(ha_events)
-                    elif ev_path.is_file():
-                        try:
-                            with ev_path.open("rb") as fh:
-                                fh.seek(byte_offset)
-                                raw_new = fh.read()
-                                byte_offset += len(raw_new)
-                            for raw_ln in raw_new.splitlines():
-                                text_ln = raw_ln.decode("utf-8", errors="replace").strip()
-                                if not text_ln:
+                broker = (
+                    fde_event_broker_mod.get_event_broker_for_repo(ha_repo)
+                    if ha_repo is not None
+                    else fde_event_broker_mod.get_event_broker(Path(app.data_dir))
+                )
+                heartbeat_s = _sse_env_float(SSE_AC_HEARTBEAT_S_ENV, 6.0, 0.05, 30.0)
+                # 先订阅再做首次追流，彻底消除事件到达窗口
+                sub = broker.subscribe_async(f"run:{eid}:{run_id}")
+
+                def _file_stat_sig() -> tuple[int, int]:
+                    try:
+                        ev_sz = ev_path.stat().st_size if ev_path.is_file() else 0
+                        jb_mt = job_path.stat().st_mtime_ns if job_path.is_file() else 0
+                        return ev_sz, jb_mt
+                    except OSError:
+                        return 0, 0
+
+                last_file_sig = (0, 0)
+                try:
+                    while True:
+                        if runtime_state.draining or await request.is_disconnected():
+                            break
+                        chunk_lines: list[dict[str, Any]] = []
+                        if ha_repo is not None:
+                            ha_events, cursor_seq = await anyio.to_thread.run_sync(
+                                lambda: ha_repo.read_run_events_after(eid, run_id, after_seq=cursor_seq)
+                            )
+                            chunk_lines = list(ha_events)
+                        elif ev_path.is_file():
+                            try:
+                                with ev_path.open("rb") as fh:
+                                    fh.seek(byte_offset)
+                                    raw_new = fh.read()
+                                    byte_offset += len(raw_new)
+                                for raw_ln in raw_new.splitlines():
+                                    text_ln = raw_ln.decode("utf-8", errors="replace").strip()
+                                    if not text_ln:
+                                        continue
+                                    try:
+                                        parsed_ev = json.loads(text_ln)
+                                    except ValueError:
+                                        continue
+                                    if isinstance(parsed_ev, dict):
+                                        seq = int(parsed_ev.get("seq") or 0)
+                                        if seq > cursor_seq:
+                                            cursor_seq = seq
+                                            chunk_lines.append(parsed_ev)
+                            except OSError:
+                                # 瞬时 IO 竞争：等待下一次通知或心跳重试
+                                pass
+
+                        for ev in chunk_lines:
+                            seq_val = int(ev.get("seq") or 0)
+                            data_str = json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
+                            yield f"id: {seq_val}\nevent: step\ndata: {data_str}\n\n".encode("utf-8")
+
+                        job_doc: dict[str, Any] | None = None
+                        if ha_repo is not None:
+                            job_doc = await anyio.to_thread.run_sync(
+                                ha_repo.get_document, "worker_job", f"{eid}:{run_id}"
+                            )
+                        else:
+                            try:
+                                if job_path.is_file():
+                                    job_doc = json.loads(job_path.read_text(encoding="utf-8"))
+                            except (OSError, ValueError):
+                                job_doc = None
+                            last_file_sig = _file_stat_sig()
+                        status = str((job_doc or {}).get("status") or "")
+                        if status in worker_runtime_mod.TERMINAL_JOB_STATES:
+                            done_str = json.dumps(
+                                {"run_id": run_id, "status": status, "job": job_doc},
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            )
+                            yield f"event: done\ndata: {done_str}\n\n".encode("utf-8")
+                            break
+
+                        # 事件驱动等待：空闲期间 0 次 DB 查询，收到通知 < 20ms 立即唤醒
+                        while True:
+                            reason = await sub.wait(timeout=heartbeat_s)
+                            if runtime_state.draining or await request.is_disconnected():
+                                return
+                            if reason == "timeout":
+                                yield b": heartbeat\n\n"
+                                if ha_repo is not None:
+                                    # HA 模式（PG LISTEN / 本地总线）空闲不打 DB，静待事件/resync/fallback_tick
                                     continue
-                                try:
-                                    parsed_ev = json.loads(text_ln)
-                                except ValueError:
+                                new_sig = _file_stat_sig()
+                                if new_sig == last_file_sig:
                                     continue
-                                if isinstance(parsed_ev, dict):
-                                    seq = int(parsed_ev.get("seq") or 0)
-                                    if seq > cursor_seq:
-                                        cursor_seq = seq
-                                        chunk_lines.append(parsed_ev)
-                        except OSError:
-                            # 轮询读取瞬时 IO 竞争：下个周期继续追流
-                            pass
-
-                    for ev in chunk_lines:
-                        seq_val = int(ev.get("seq") or 0)
-                        data_str = json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
-                        yield f"id: {seq_val}\nevent: step\ndata: {data_str}\n\n".encode("utf-8")
-
-                    job_doc: dict[str, Any] | None = None
-                    if ha_repo is not None:
-                        job_doc = await anyio.to_thread.run_sync(
-                            ha_repo.get_document, "worker_job", f"{eid}:{run_id}"
-                        )
-                    else:
-                        try:
-                            if job_path.is_file():
-                                job_doc = json.loads(job_path.read_text(encoding="utf-8"))
-                        except (OSError, ValueError):
-                            job_doc = None
-                    status = str((job_doc or {}).get("status") or "")
-                    if status in worker_runtime_mod.TERMINAL_JOB_STATES:
-                        done_str = json.dumps(
-                            {"run_id": run_id, "status": status, "job": job_doc},
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        )
-                        yield f"event: done\ndata: {done_str}\n\n".encode("utf-8")
-                        break
-
-                    ticks += 1
-                    if ticks % SSE_HEARTBEAT_EVERY_TICKS == 0:
-                        yield b": heartbeat\n\n"
-                    await asyncio.sleep(SSE_POLL_INTERVAL_S)
+                                last_file_sig = new_sig
+                                break
+                            break
+                finally:
+                    sub.close()
 
             return StreamingResponse(
                 _event_generator(),

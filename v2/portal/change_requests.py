@@ -205,6 +205,9 @@ def _save(data_dir: Path, cr: ChangeRequest, *, expected_version: int | None = N
         )
         return
     store._write_json(_path(data_dir, cr.engagement_id, cr.cr_id), cr.as_dict())
+    from v2.fde import event_broker as fde_event_broker
+
+    fde_event_broker.publish_portal_update(data_dir, cr.engagement_id, kind="portal_cr")
 
 
 def _load_cr_with_version(data_dir: Path, engagement_id: str, cr_id: str) -> tuple[ChangeRequest, int | None]:

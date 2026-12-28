@@ -2363,6 +2363,60 @@
         "test_cas_exponential_backoff_8_threads_120_ops_and_sharded_locks",
         "test_s3_keepalive_pool_rs256_crypto_and_o1_team_auth"
       ]
+    },
+    {
+      "id": "R-FDE-V40-WAVE2-NATIVE-ASYNC-DISTRIBUTED-AI",
+      "text": "v4.0.0 Wave 2 原生异步与分布式引擎升级：PgBouncer 安全 EventBroker（PG LISTEN/NOTIFY + 共享退避降级 + resync 零丢事件 + 空闲 SSE 0 次 DB 查询）、原生 FastAPI APIRouter 与流式二进制 support-bundle/verify-archive 及有界派单线程池、Active-Active SKIP LOCKED 分布式 WorkerRuntime（零双领 + 跨 Pod 取消 + R4 过期租约仅标 interrupted）与 DAG 批量 AC 扇出、KV-Cache 跨 AC 逐字节一致项目前缀、local_executor 策略收口接入 mcp_readonly_host/wasm_sandbox_exec + 单轮并发 tool_calls + Keep-Alive/SSE 流式，以及并行 eval_evidence 与 operate_patrol",
+      "refs": [
+        {
+          "file": "v2/fde/event_broker.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/routes/deps.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/routes/engagements.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/routes/ops.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/asgi_app.py",
+          "line": 290
+        },
+        {
+          "file": "v2/fde/worker_runtime.py",
+          "line": 75
+        },
+        {
+          "file": "v2/fde/ac_worker.py",
+          "line": 436
+        },
+        {
+          "file": "v2/fde/local_executor.py",
+          "line": 65
+        },
+        {
+          "file": "v2/fde/eval_evidence.py",
+          "line": 315
+        },
+        {
+          "file": "v2/fde/operate_patrol.py",
+          "line": 500
+        }
+      ],
+      "testIds": [
+        "test_event_broker_zero_idle_queries_instant_push_and_pgbouncer_fallback",
+        "test_native_fastapi_routes_openapi_streaming_binary_and_portal_isolation",
+        "test_distributed_skip_locked_worker_zero_double_claim_cross_pod_cancel_and_r4_lease",
+        "test_kv_cache_prefix_byte_identical_across_acs",
+        "test_local_executor_mcp_wasm_concurrent_tools_keepalive_and_streaming",
+        "test_parallel_eval_evidence_and_portfolio_patrol_deterministic"
+      ]
     }
   ]
 }

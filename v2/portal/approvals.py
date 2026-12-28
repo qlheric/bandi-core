@@ -119,6 +119,9 @@ def _save(data_dir: Path, rec: ApprovalRecord) -> None:
     if path.exists():  # append-only：绝不覆盖
         raise ApprovalError("invalid", f"审批记录已存在：{rec.approval_id}")
     store._write_json(path, rec.as_dict())
+    from v2.fde import event_broker as fde_event_broker
+
+    fde_event_broker.publish_portal_update(data_dir, rec.engagement_id, kind="portal_approval")
 
 
 def _rollback_new_record(data_dir: Path, rec: ApprovalRecord) -> None:

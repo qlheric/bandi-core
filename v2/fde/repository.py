@@ -26,6 +26,7 @@ from typing import Any, Mapping, Protocol, runtime_checkable
 
 from . import api as fde_api
 from . import blob_store as fde_blob_store
+from . import event_broker as fde_event_broker
 from . import index_cache as fde_index_cache
 from . import otel_genai_metrics
 from . import pg_repository as fde_pg_repo
@@ -184,6 +185,7 @@ def reset_active_repository_cache() -> None:
             repo.close()
         except Exception:  # noqa: BLE001
             pass
+    fde_event_broker.reset_event_brokers()
 
 
 atexit.register(reset_active_repository_cache)

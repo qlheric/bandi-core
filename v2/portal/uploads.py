@@ -194,6 +194,9 @@ def _save(data_dir: Path, up: PortalUpload) -> None:
         repo.put_document("portal_upload", f"{up.engagement_id}:{up.upload_id}", up.engagement_id, up.as_dict())
         return
     store._write_json(_meta_path(data_dir, up.engagement_id, up.upload_id), up.as_dict())
+    from v2.fde import event_broker as fde_event_broker
+
+    fde_event_broker.publish_portal_update(data_dir, up.engagement_id, kind="portal_upload")
 
 
 def _use_blob_store(data_dir: Path) -> bool:

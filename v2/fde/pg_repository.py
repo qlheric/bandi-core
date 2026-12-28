@@ -28,6 +28,7 @@ import threading
 import uuid
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
+from . import event_broker as fde_event_broker
 from . import events as fde_events
 from . import otel_genai_metrics
 from . import pg_schema
@@ -162,6 +163,7 @@ class PostgresStateRepository:
         self._tx_lock = threading.Lock()
         self._active_tx_conns: set[int] = set()
         self._uses_persistent_sqlite: bool = False
+        self._uses_real_postgres: bool = bool(clean_dialect == "postgres" and connect_fn is None and bool(self._dsn))
         self._sqlite_local = threading.local()
         self._sqlite_conns_lock = threading.Lock()
         self._sqlite_conns: list[sqlite3.Connection] = []
@@ -511,6 +513,36 @@ class PostgresStateRepository:
         if self.dialect == "postgres":
             cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(lock_key),))
 
+    def _pg_notify_tx(
+        self,
+        cur: Any,
+        topic: str,
+        meta: Mapping[str, Any] | None = None,
+    ) -> None:
+        """在真实 PostgreSQL 事务内发送轻量 <128B pg_notify（仅在 COMMIT 时投递，ROLLBACK 自动丢弃）。"""
+        if not self._uses_real_postgres or not topic:
+            return
+        payload = fde_event_broker.build_notify_payload(topic, meta)
+        cur.execute("SELECT pg_notify(%s, %s)", (fde_event_broker.EVENT_CHANNEL, payload))
+
+    @staticmethod
+    def _notify_topic_for_doc(namespace: str, doc_key: str, engagement_id: str) -> tuple[str, dict[str, Any]] | None:
+        if namespace == "worker_job" and ":" in doc_key:
+            eid_part, rid_part = doc_key.split(":", 1)
+            if eid_part and rid_part:
+                return f"run:{eid_part}:{rid_part}", {"k": "job"}
+        if namespace in (
+            "portal_release_pointer",
+            "portal_snapshot",
+            "portal_approval",
+            "portal_cr",
+            "portal_upload",
+            "engagement",
+            "packet",
+        ) and engagement_id and engagement_id != "__global__":
+            return f"portal:{engagement_id}", {"k": namespace}
+        return None
+
     def _close_tx(self, conn: Any, *, commit: bool) -> None:
         cid = id(conn)
         with self._tx_lock:
@@ -712,7 +744,12 @@ class PostgresStateRepository:
                     ),
                     (raw, new_ver, digest, now, lh_val, exp_val, namespace, doc_key),
                 )
+            notify_info = self._notify_topic_for_doc(namespace, doc_key, engagement_id)
+            if notify_info is not None:
+                self._pg_notify_tx(cur, notify_info[0], notify_info[1])
             self._close_tx(conn, commit=True)
+            if notify_info is not None:
+                fde_event_broker.publish_for_repo(self, notify_info[0], notify_info[1])
             otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="put_doc", status="ok")
             return {"version": new_ver, "sha256": digest, "updated_at": now}
         except Exception:
@@ -1717,7 +1754,12 @@ class PostgresStateRepository:
                 ),
                 (eid, rid, next_seq, _canonical_json(event_doc), now),
             )
+            notify_run = not rid.startswith("stream:")
+            if notify_run:
+                self._pg_notify_tx(cur, f"run:{eid}:{rid}", {"s": next_seq})
             self._close_tx(conn, commit=True)
+            if notify_run:
+                fde_event_broker.publish_for_repo(self, f"run:{eid}:{rid}", {"s": next_seq})
             otel_genai_metrics.METRICS.record_storage_op(backend=self.dialect, operation="append_stream", status="ok")
             return event_doc
         except Exception:
@@ -1839,7 +1881,9 @@ class PostgresStateRepository:
                 ),
                 (jid, eid, str(kind), _canonical_json(dict(payload)), "queued", "", "", 0, "", now, now),
             )
+            self._pg_notify_tx(cur, "jobs:queue", {"k": "enqueue"})
             self._close_tx(conn, commit=True)
+            fde_event_broker.publish_for_repo(self, "jobs:queue", {"k": "enqueue"})
         except Exception:
             self._close_tx(conn, commit=False)
             raise
@@ -1914,7 +1958,9 @@ class PostgresStateRepository:
                 ),
                 (1, new_phase, now, job_id),
             )
+            self._pg_notify_tx(cur, "jobs:cancel", {"k": "cancel"})
             self._close_tx(conn, commit=True)
+            fde_event_broker.publish_for_repo(self, "jobs:cancel", {"k": "cancel"})
             return {"job_id": job_id, "job_phase": new_phase, "cancel_requested": True}
         except Exception:
             self._close_tx(conn, commit=False)
