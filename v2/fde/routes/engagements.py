@@ -377,6 +377,30 @@ async def list_ac_jobs_route(
     return deps.fde_json_response(request, 200, {"jobs": jobs})
 
 
+@router.get(
+    "/engagements/{engagement_id}/ac-runs/{run_id}/patch",
+    summary="只读获取沙箱化可验证补丁提案 unified.diff 与双层验真报告（每次读时强制重算 patch_sha256）",
+)
+async def get_ac_run_patch_route(
+    engagement_id: str,
+    run_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_read_actor),
+) -> Response:
+    if not fde_v20._is_safe_segment(engagement_id) or not fde_v20._is_safe_segment(run_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 或 run_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    app = deps.get_fde_app(request)
+    try:
+        patch_doc = await anyio.to_thread.run_sync(
+            lambda: fde_ac_worker_mod.get_ac_run_patch(Path(app.data_dir), engagement_id, run_id)
+        )
+    except fde_ac_worker_mod.AcWorkerError as exc:
+        status = common_mod.FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        return deps.fde_error_response(request, status, exc.code, str(exc))
+    return deps.fde_json_response(request, 200, {"patch": patch_doc})
+
+
 @router.post(
     "/engagements/{engagement_id}/ac-runs/batch",
     summary="批量/DAG 并行派发多个 AC Worker 异步作业（v4.0 Wave 2，支持依赖分层扇出与跨家族自动实审）",
@@ -446,6 +470,15 @@ async def start_ac_batch_route(
                 actor=deps.authenticated_actor_identity(actor),
                 max_steps=max_steps,
                 max_concurrency=max_conc,
+                enable_mcp_readonly_tools=fde_v20._parse_bool(data.get("enable_mcp_readonly_tools"), default=False),
+                stream_tokens=fde_v20._parse_bool(data.get("stream_tokens"), default=False),
+                run_docker_tests=fde_v20._parse_bool(data.get("run_docker_tests"), default=False),
+                docker_runner=str(data.get("docker_runner") or "unittest"),
+                docker_test_targets=(
+                    [str(x) for x in data.get("docker_test_targets")]
+                    if isinstance(data.get("docker_test_targets"), list)
+                    else ()
+                ),
             )
         except (
             fde_ac_worker_mod.AcWorkerError,
@@ -479,6 +512,87 @@ async def start_ac_batch_route(
 
     result = await anyio.to_thread.run_sync(_run_batch)
     return deps.fde_json_response(request, 202, result)
+
+
+@router.post(
+    "/engagements/{engagement_id}/field-discovery",
+    summary="Day-1 多源混合现场摸底（代码+5,000文件Rust符号+SOP冲突+脏CSV/JSONL+只读SQLite结构+防注入预警）",
+)
+async def field_discovery_route(
+    engagement_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_write_actor),
+) -> Response:
+    if not fde_v20._is_safe_segment(engagement_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    data = await deps.read_json_body_bounded(request, max_bytes=256 * 1024)
+    app = deps.get_fde_app(request)
+    action = "fde.field_discovery.run"
+    started = time.monotonic()
+
+    def _run_discovery() -> dict[str, Any]:
+        from v2.fde import field_discovery as fde_field_disc_mod
+
+        wlog = app.get_write_log()
+        apply_flag = fde_v20._parse_bool(data.get("apply"), default=False)
+        entry_id = wlog.append(
+            action,
+            actor=actor.actor_label,
+            target={"engagement_id": engagement_id[:120], "apply": apply_flag},
+            result=deps._WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        try:
+            ws = fde_v20._resolve_http_jailed_dir(
+                Path(app.data_dir),
+                engagement_id,
+                data.get("workspace") or data.get("repo_path") or ".",
+                allow_empty=False,
+                err_cls=fde_field_disc_mod.FieldDiscoveryError,
+            )
+            max_files = fde_v20._parse_int(
+                data.get("max_files"),
+                "max_files",
+                default=fde_field_disc_mod.MAX_DISCOVERY_FILES,
+                low=10,
+                high=10_000,
+                err_cls=fde_field_disc_mod.FieldDiscoveryError,
+            )
+            res = fde_field_disc_mod.run_field_discovery(
+                ws,
+                data_dir=Path(app.data_dir),
+                engagement_id=engagement_id,
+                apply=apply_flag,
+                include_sqlite_schema=fde_v20._parse_bool(data.get("include_sqlite_schema"), default=True),
+                max_files=max_files,
+                actor=deps.authenticated_actor_identity(actor),
+            )
+        except fde_field_disc_mod.FieldDiscoveryError as exc:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", exc.code)
+            status = common_mod.FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+            raise deps.NativeHttpError(status, exc.code, str(exc)) from None
+        except Exception:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", "internal_error")
+            raise
+        deps.finish_write_log_sync(
+            app,
+            entry_id,
+            action,
+            actor,
+            started,
+            deps._WRITE_LOG_MODULE.RESULT_OK,
+            None,
+            after={
+                "discovery_sha256": res["discovery_sha256"][:16],
+                "sop_conflicts": len(res["sop_conflicts"]),
+                "injection_alerts": len(res["injection_alerts"]),
+                "applied": bool(res["applied"]),
+            },
+        )
+        return res
+
+    result = await anyio.to_thread.run_sync(_run_discovery)
+    return deps.fde_json_response(request, 200, {"discovery": result})
 
 
 __all__ = ["router"]

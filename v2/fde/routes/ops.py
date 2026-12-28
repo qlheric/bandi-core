@@ -36,10 +36,12 @@ from v2.fde import http_app as fde_http_app
 from v2.fde import index_cache as fde_index_cache_mod
 from v2.fde import observability_lite as observability_mod
 from v2.fde import otel_genai_metrics
+from v2.fde import patch_sandbox as fde_patch_sandbox_mod
 from v2.fde import preflight as fde_preflight_mod
 from v2.fde import repository as fde_repo_mod
 from v2.fde import team_auth as team_auth_mod
 from v2.fde import wasm_sandbox as fde_wasm_mod
+from v2.fde import worker_dag as fde_worker_dag_mod
 
 from . import deps
 
@@ -119,12 +121,16 @@ async def ha_status_route(
             "storage": storage_info,
             "ha_domain_coverage": storage_info.get("ha_domain_coverage"),
             "event_broker": broker.status(),
+            "distributed_worker": fde_worker_dag_mod.build_distributed_worker_status(
+                data_dir, getattr(app, "_worker_runtime", None)
+            ),
             "injection_guard": {
                 **otel_genai_metrics.METRICS.injection_guard_summary(),
                 "edge_engine": edge_info.get("engine", "python_fallback"),
                 "scan_injection_available": "scan-injection" in (edge_info.get("capabilities") or []),
             },
             "wasm_sandbox": fde_wasm_mod.sandbox_status(),
+            "patch_docker_verifier": fde_patch_sandbox_mod.patch_docker_verifier_status(),
             "edge_doctor": fde_v25_routes._cached_edge_doctor(),
         }
 

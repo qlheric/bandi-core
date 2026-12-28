@@ -478,12 +478,72 @@ export interface AcWorkerReview {
   new_open_questions: string[]
 }
 
+export interface PatchFinding {
+  rule: string
+  severity: 'error' | 'warn' | string
+  path: string
+  line: number
+  message: string
+}
+
+export interface PatchTier0Report {
+  schema_version: string
+  verification_tier: string
+  runtime_tests_executed: boolean
+  passed: boolean
+  blocker_count: number
+  warning_count: number
+  blockers: PatchFinding[]
+  warnings: PatchFinding[]
+  honest_note?: string
+}
+
+export interface PatchTier1Report {
+  schema_version: string
+  verification_tier: string
+  status: 'disabled' | 'docker_unavailable' | 'passed' | 'failed' | 'timeout' | 'skipped_tier0_failed' | string
+  executed: boolean
+  passed: boolean
+  exit_code?: number
+  duration_ms?: number
+  image?: string
+  runner?: string
+  reason?: string
+  output_excerpt?: string
+}
+
+export interface PatchProposalSummary {
+  schema_version?: string
+  patch_ref: string
+  patch_sha256: string
+  changed_files: string[]
+  diff_stats: {
+    files_changed: number
+    lines_added: number
+    lines_removed: number
+    diff_bytes: number
+  }
+  readonly_original_workspace: boolean
+  auto_applied: boolean
+  passed: boolean
+  tier0_report?: PatchTier0Report | null
+  tier1_report?: PatchTier1Report | null
+  apply_command_hint?: string
+}
+
+export interface AcPatchDetail extends PatchProposalSummary {
+  engagement_id: string
+  run_id: string
+  ac_id: string
+  unified_diff: string
+}
+
 export interface AcWorkerRun {
   schema_version?: string
   run_id: string
   engagement_id: string
   ac_id: string
-  mode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'
+  mode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'local_patch_proposal' | 'external_cli_receipt'
   effective_data_level: DataLevel
   fde_role: string
   builder_agent_id: string
@@ -503,6 +563,7 @@ export interface AcWorkerRun {
     assumptions: string[]
     open_questions: string[]
   }
+  patch_proposal?: PatchProposalSummary | null
   ai_review?: AcAiReview | null
   review: AcWorkerReview | null
   promoted_evidence_id: string
@@ -512,7 +573,7 @@ export interface AcWorkerJob {
   run_id: string
   engagement_id: string
   ac_id: string
-  mode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'
+  mode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'local_patch_proposal' | 'external_cli_receipt'
   adapter_id: string
   effective_data_level: DataLevel
   fde_role: string
@@ -618,4 +679,85 @@ export interface AllowedWorkspacesResponse {
   allowed_roots_count: number
   allow_engagement_relative: boolean
   workspaces: AllowedWorkspaceOption[]
+}
+
+export interface FieldDiscoveryConflictSignal {
+  topic: string
+  topic_label: string
+  unit: string
+  severity: string
+  values: string[]
+  refs: string[]
+  summary: string
+  recommended_action: string
+}
+
+export interface FieldDiscoveryDataFinding {
+  kind: 'csv' | 'jsonl' | 'sqlite_schema' | string
+  rel_path: string
+  sha256: string
+  engine?: string
+  rows_scanned?: number
+  total_rows?: number
+  table_count?: number
+  columns_count?: number
+  empty_cell_count?: number
+  duplicate_first_col_count?: number
+  malformed_lines?: number
+  pii_counts_by_kind?: Record<string, number>
+  pii_column_hints?: string[]
+  has_pii: boolean
+  quality_score: number
+  issues: string[]
+}
+
+export interface FieldDiscoveryInjectionAlert {
+  ref: string
+  source_type: string
+  verdict: string
+  severity: string
+  action: string
+}
+
+export interface FieldDiscoveryReport {
+  schema_version: string
+  engagement_id: string
+  repo_name: string
+  read_only: boolean
+  ard_auto_locked: boolean
+  discovery_sha256: string
+  scanned_files_count: number
+  code_symbols_summary: {
+    engine?: string
+    files_scanned?: number
+    symbol_count?: number
+    truncated?: boolean
+    by_kind?: Record<string, number>
+  }
+  risk_heatmap: {
+    overall_level: 'high' | 'medium' | 'low' | string
+    high_count: number
+    medium_count: number
+    categories: {
+      sop_conflicts: number
+      pii_exposures: number
+      injection_alerts: number
+      dirty_datasets: number
+      sensitive_files_skipped: number
+      symlinks_skipped: number
+    }
+  }
+  sop_conflicts: FieldDiscoveryConflictSignal[]
+  data_quality_findings: FieldDiscoveryDataFinding[]
+  injection_alerts: FieldDiscoveryInjectionAlert[]
+  ard_draft_candidates: Array<{ ac_id: string; statement: string; verification: string; source_ref: string }>
+  next_actions: string[]
+  applied: boolean
+  applied_summary: {
+    raw_sources_added: number
+    assumptions_added: number
+    open_questions_added: number
+    system_interfaces_added: number
+    data_sources_merged: number
+  }
 }

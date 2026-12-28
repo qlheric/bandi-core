@@ -516,6 +516,7 @@ async function main() {
   step("导航 Requests 并断言 Reviewer 无 Go-Live 批准按钮");
   await clickNav(connA, "requests");
   await waitState(connA, "Requests 页渲染", (s) => s.pageTitle === "Requests & Approvals" && s.body.includes("Reviewer 无 Go-Live 批准权限"), 8000);
+  await waitExpr(connA, "Requests 懒加载表单与上传区就绪", `!!document.querySelector("form.form") && !!document.querySelector('input[type="file"]')`, 8000);
   const reqs = await evaluate(connA, `(() => {
     const body = document.body ? document.body.innerText : "";
     const buttons = [...document.querySelectorAll("button")].map((b) => ({ text: (b.textContent || "").trim(), disabled: !!b.disabled }));

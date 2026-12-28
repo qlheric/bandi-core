@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import type React from 'react'
 import { m } from 'motion/react'
 import {
@@ -10,8 +10,10 @@ import {
   promoteAcRunToEvidence,
   reviewAcRun,
   runAcAiReview,
+  startAcBatchJobs,
   startAcJob,
 } from '../api'
+import type { AcBatchDispatchResponse } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from './ActionConfirmModal'
 import { errorText, Panel } from './shared'
 import { NumberTicker } from '../motion/NumberTicker'
@@ -23,11 +25,14 @@ import type {
   EngagementDetail,
 } from '../types'
 
-type WorkerMode = 'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'
+const PatchDiffViewer = lazy(() => import('./PatchDiffViewer'))
+
+type WorkerMode = 'deterministic_workspace_check' | 'local_readonly_loop' | 'local_patch_proposal' | 'external_cli_receipt'
 
 const MODE_LABELS: Record<WorkerMode, string> = {
   deterministic_workspace_check: '本地确定性工作区核查',
   local_readonly_loop: '私有化本地模型只读循环',
+  local_patch_proposal: '沙箱化可验证代码补丁提案（R3 零改原仓）',
   external_cli_receipt: '外部跨家族 CLI 回执接入（仅 L1）',
 }
 
@@ -65,8 +70,19 @@ export function AcWorkerPanel({
   const summary = detail.ac_runs_summary
   const acOptions = detail.acceptance
   const [acId, setAcId] = useState(initialAcId || acOptions[0]?.ac_id || '')
+  const [dispatchKind, setDispatchKind] = useState<'single' | 'batch'>('single')
+  const [batchAcIds, setBatchAcIds] = useState<string[]>([])
+  const [batchDependsText, setBatchDependsText] = useState('')
+  const [batchConcurrency, setBatchConcurrency] = useState(4)
+  const [batchResult, setBatchResult] = useState<AcBatchDispatchResponse | null>(null)
   const [mode, setMode] = useState<WorkerMode>('deterministic_workspace_check')
   const [autoAiReview, setAutoAiReview] = useState(true)
+  const [enableMcpTools, setEnableMcpTools] = useState(false)
+  const [streamTokens, setStreamTokens] = useState(true)
+  const [runDockerTests, setRunDockerTests] = useState(false)
+  const [dockerRunner, setDockerRunner] = useState<'unittest' | 'pytest'>('unittest')
+  const [dockerTargetsText, setDockerTargetsText] = useState('')
+  const [expandedPatchRunId, setExpandedPatchRunId] = useState('')
   const [allowedWorkspaces, setAllowedWorkspaces] = useState<AllowedWorkspaceOption[]>([])
   const [workspace, setWorkspace] = useState('')
   const [customSubdir, setCustomSubdir] = useState('')
@@ -80,9 +96,10 @@ export function AcWorkerPanel({
   const [errSeq, setErrSeq] = useState(0)
   const [msg, setMsg] = useState('')
 
-  // Phase 3：Alma 式单任务折叠 Transcript 作业态与游标短长轮询
+  // Phase 3 + v4.1：Alma 式单任务折叠 Transcript 作业态与实时瞬时 Token 流
   const [activeJob, setActiveJob] = useState<AcWorkerJob | null>(null)
   const [transcript, setTranscript] = useState<AcWorkerJobEvent[]>([])
+  const [liveTokens, setLiveTokens] = useState('')
   const [recentJobs, setRecentJobs] = useState<AcWorkerJob[]>([])
   const [cancelling, setCancelling] = useState(false)
   const [drainingPaused, setDrainingPaused] = useState(false)
@@ -103,9 +120,11 @@ export function AcWorkerPanel({
       pollAbortRef.current = controller
       const token = ++pollRunRef.current
       let cursor = 0
+      let tokenCursor = 0
       let backoffMs = 1500
       let lastJobSig = ''
       setTranscript([])
+      setLiveTokens('')
       setDrainingPaused(false)
 
       // v3.4.0：优先订阅原生 ASGI SSE 事件流（携带 after_seq 断点续流 + 页签隐藏真正暂停并释放连接槽）
@@ -131,7 +150,7 @@ export function AcWorkerPanel({
         if (typeof document !== 'undefined' && document.hidden) return 'hidden'
         if (typeof window.EventSource !== 'function') return 'partial'
         return new Promise<'completed' | 'partial' | 'hidden' | 'aborted'>((resolve) => {
-          const url = `/api/fde/engagements/${encodeURIComponent(eid)}/ac-runs/jobs/${encodeURIComponent(runId)}/stream?after_seq=${cursor}`
+          const url = `/api/fde/engagements/${encodeURIComponent(eid)}/ac-runs/jobs/${encodeURIComponent(runId)}/stream?after_seq=${cursor}&after_tseq=${tokenCursor}`
           const es = new EventSource(url)
           setStreamTransport('sse')
           const onVisibility = () => {
@@ -171,6 +190,21 @@ export function AcWorkerPanel({
               }
             } catch {
               /* 忽略单条坏帧 */
+            }
+          })
+          es.addEventListener('token', (ev: MessageEvent) => {
+            if (pollRunRef.current !== token) return
+            try {
+              const parsed = JSON.parse(String(ev.data || '{}')) as { tseq?: number; text?: string }
+              if (typeof parsed.tseq === 'number') {
+                if (parsed.tseq <= tokenCursor) return
+                tokenCursor = parsed.tseq
+              }
+              if (typeof parsed.text === 'string' && parsed.text) {
+                setLiveTokens((prev) => (prev + parsed.text).slice(-8000))
+              }
+            } catch {
+              /* 忽略单条坏 token 帧 */
             }
           })
           es.addEventListener('done', (ev: MessageEvent) => {
@@ -302,7 +336,9 @@ export function AcWorkerPanel({
     pollAbortRef.current?.abort()
     setActiveJob(null)
     setTranscript([])
+    setLiveTokens('')
     setRecentJobs([])
+    setBatchResult(null)
     setDrainingPaused(false)
     setPreviewSha('')
     setPreviewPrompt('')
@@ -421,6 +457,11 @@ export function AcWorkerPanel({
     const resolvedWorkspace =
       workspace === '__custom_relative__' ? customSubdir.trim() : workspace.trim()
 
+    const usesLocalModel = targetMode === 'local_readonly_loop' || targetMode === 'local_patch_proposal'
+    const parsedDockerTargets = dockerTargetsText
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
     await runAction(`正在投递 ${targetAc} 异步 AI 员工后台作业…`, async () => {
       const res = await startAcJob(eid, {
         ac_id: targetAc,
@@ -429,6 +470,14 @@ export function AcWorkerPanel({
         instruction: targetInstr.trim() || undefined,
         external_receipt: extReceipt,
         auto_ai_review: autoAiReview,
+        enable_mcp_readonly_tools: usesLocalModel ? enableMcpTools : false,
+        stream_tokens: usesLocalModel ? streamTokens : false,
+        run_docker_tests: targetMode === 'local_patch_proposal' ? runDockerTests : false,
+        docker_runner: targetMode === 'local_patch_proposal' ? dockerRunner : undefined,
+        docker_test_targets:
+          targetMode === 'local_patch_proposal' && parsedDockerTargets.length > 0
+            ? parsedDockerTargets
+            : undefined,
       })
       setActiveJob(res.job)
       setRecentJobs((prev) => [res.job, ...prev.filter((j) => j.run_id !== res.job.run_id)].slice(0, 6))
@@ -437,8 +486,82 @@ export function AcWorkerPanel({
     })
   }
 
+  const parseBatchDepends = (): Record<string, string[]> | undefined => {
+    const raw = batchDependsText.trim()
+    if (!raw) return undefined
+    const deps: Record<string, string[]> = {}
+    for (const part of raw.split(/[;\n]+/)) {
+      const seg = part.trim()
+      if (!seg || !seg.includes(':')) continue
+      const [lhs, rhs] = seg.split(':', 2)
+      const target = lhs.trim()
+      const prereqs = rhs
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean)
+      if (target && prereqs.length > 0) {
+        deps[target] = prereqs
+      }
+    }
+    return Object.keys(deps).length > 0 ? deps : undefined
+  }
+
+  const dispatchBatchJobs = async () => {
+    const selectedAcs = batchAcIds.length > 0 ? batchAcIds : acOptions.map((a) => a.ac_id)
+    if (selectedAcs.length === 0) {
+      setErr('请至少勾选 1 个验收标准')
+      setErrSeq((n) => n + 1)
+      return
+    }
+    const batchMode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'local_patch_proposal' =
+      mode === 'local_readonly_loop' || mode === 'local_patch_proposal'
+        ? mode
+        : 'deterministic_workspace_check'
+    const resolvedWorkspace =
+      workspace === '__custom_relative__' ? customSubdir.trim() : workspace.trim()
+    const parsedDockerTargets = dockerTargetsText
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    await runAction(`正在 DAG 批量扇出 ${selectedAcs.length} 条 AC 作业…`, async () => {
+      const res = await startAcBatchJobs(eid, {
+        ac_ids: selectedAcs,
+        depends_on: parseBatchDepends(),
+        mode: batchMode,
+        workspace: resolvedWorkspace || undefined,
+        instruction: instruction.trim() || undefined,
+        auto_ai_review: autoAiReview,
+        max_concurrency: batchConcurrency,
+        enable_mcp_readonly_tools: batchMode !== 'deterministic_workspace_check' ? enableMcpTools : false,
+        stream_tokens: batchMode !== 'deterministic_workspace_check' ? streamTokens : false,
+        run_docker_tests: batchMode === 'local_patch_proposal' ? runDockerTests : false,
+        docker_runner: batchMode === 'local_patch_proposal' ? dockerRunner : undefined,
+        docker_test_targets:
+          batchMode === 'local_patch_proposal' && parsedDockerTargets.length > 0
+            ? parsedDockerTargets
+            : undefined,
+      })
+      setBatchResult(res)
+      if (res.jobs.length > 0) {
+        setActiveJob(res.jobs[0])
+        setRecentJobs((prev) => {
+          const merged = [...res.jobs, ...prev.filter((j) => !res.run_ids.includes(j.run_id))]
+          return merged.slice(0, 8)
+        })
+        void streamJobEvents(res.jobs[0].run_id)
+      }
+      const notice = `已扇出 DAG 批次 ${res.batch_id}：共 ${res.count} 条 AC，分 ${res.layers.length} 层并行执行`
+      setMsg(notice)
+      onNotify?.('ok', notice)
+    })
+  }
+
   const onDispatch = (event: React.FormEvent) => {
     event.preventDefault()
+    if (dispatchKind === 'batch') {
+      void dispatchBatchJobs()
+      return
+    }
     void dispatchAsyncJob()
   }
 
@@ -540,26 +663,103 @@ export function AcWorkerPanel({
 
       {acOptions.length > 0 ? (
         <form className="admin-form mb-md" onSubmit={onDispatch} data-testid="ac-worker-form">
-          <div className="form-grid-2 admin-field--full">
-            <label className="admin-field">
-              <span>目标验收标准 *</span>
-              <select value={acId} onChange={(e) => setAcId(e.target.value)} required data-testid="ac-worker-ac-select">
-                {acOptions.map((ac) => (
-                  <option key={ac.ac_id} value={ac.ac_id}>
-                    {ac.ac_id} · {ac.statement.slice(0, 36)}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="admin-field">
-              <span>补充任务指令（可选）</span>
-              <input
-                value={instruction}
-                onChange={(e) => setInstruction(e.target.value)}
-                placeholder="例如：核对回测是否存在前视数据泄漏"
-              />
-            </label>
+          <div className="ops-actions admin-field--full" role="group" aria-label="派单模式切换">
+            <button
+              type="button"
+              className={`admin-btn ${dispatchKind === 'single' ? 'admin-btn--primary' : ''}`}
+              onClick={() => setDispatchKind('single')}
+              data-testid="ac-worker-kind-single"
+            >
+              单 AC 精准派发
+            </button>
+            <button
+              type="button"
+              className={`admin-btn ${dispatchKind === 'batch' ? 'admin-btn--primary' : ''}`}
+              onClick={() => {
+                setDispatchKind('batch')
+                if (batchAcIds.length === 0) {
+                  setBatchAcIds(acOptions.map((a) => a.ac_id))
+                }
+              }}
+              data-testid="ac-worker-kind-batch"
+            >
+              多 AC DAG 批量扇出（{acOptions.length} 条）
+            </button>
           </div>
+
+          {dispatchKind === 'single' ? (
+            <div className="form-grid-2 admin-field--full">
+              <label className="admin-field">
+                <span>目标验收标准 *</span>
+                <select value={acId} onChange={(e) => setAcId(e.target.value)} required data-testid="ac-worker-ac-select">
+                  {acOptions.map((ac) => (
+                    <option key={ac.ac_id} value={ac.ac_id}>
+                      {ac.ac_id} · {ac.statement.slice(0, 36)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="admin-field">
+                <span>补充任务指令（可选）</span>
+                <input
+                  value={instruction}
+                  onChange={(e) => setInstruction(e.target.value)}
+                  placeholder="例如：核对回测是否存在前视数据泄漏"
+                />
+              </label>
+            </div>
+          ) : (
+            <div className="admin-field--full" data-testid="ac-worker-batch-panel">
+              <div className="ops-chips mb-xs">
+                {acOptions.map((ac) => {
+                  const checked = batchAcIds.includes(ac.ac_id)
+                  return (
+                    <label key={ac.ac_id} className="inline-check" style={{ marginRight: 10 }}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) =>
+                          setBatchAcIds((prev) =>
+                            e.target.checked ? [...prev, ac.ac_id] : prev.filter((x) => x !== ac.ac_id),
+                          )
+                        }
+                      />
+                      <span>{ac.ac_id}</span>
+                    </label>
+                  )
+                })}
+              </div>
+              <div className="form-grid-2">
+                <label className="admin-field">
+                  <span>拓扑前置依赖（可选，格式 AC-3:AC-1,AC-2）</span>
+                  <input
+                    value={batchDependsText}
+                    onChange={(e) => setBatchDependsText(e.target.value)}
+                    placeholder="留空则全量第 0 层并发扇出"
+                    data-testid="ac-batch-depends-input"
+                  />
+                </label>
+                <label className="admin-field">
+                  <span>同层并发度（1–8）</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={8}
+                    value={batchConcurrency}
+                    onChange={(e) => setBatchConcurrency(Math.max(1, Math.min(8, Number(e.target.value) || 4)))}
+                  />
+                </label>
+              </div>
+              <label className="admin-field mt-xs">
+                <span>共享批次任务指令（可选）</span>
+                <input
+                  value={instruction}
+                  onChange={(e) => setInstruction(e.target.value)}
+                  placeholder="例如：共享前缀 KV-Cache 批量核查全部验收标准"
+                />
+              </label>
+            </div>
+          )}
 
           <p className="note admin-field--full" data-testid="ac-worker-auto-route-hint">
             {autoRouteExplain}
@@ -587,6 +787,7 @@ export function AcWorkerPanel({
                 >
                   <option value="deterministic_workspace_check">本地确定性工作区核查（全密级）</option>
                   <option value="local_readonly_loop">私有化本地模型只读循环（零出网）</option>
+                  <option value="local_patch_proposal">沙箱化可验证代码补丁提案（R3 零修改原仓）</option>
                   <option value="external_cli_receipt" disabled={dataLevel !== 'L1'}>
                     外部跨家族 CLI 回执接入（仅 L1 允许）
                   </option>
@@ -595,15 +796,17 @@ export function AcWorkerPanel({
 
               {mode !== 'external_cli_receipt' && (
                 <label className="admin-field">
-                  <span>白名单只读工作区（{mode === 'local_readonly_loop' ? '必填' : '可选'}）</span>
+                  <span>白名单只读工作区（{mode === 'local_readonly_loop' || mode === 'local_patch_proposal' ? '必填' : '可选'}）</span>
                   <select
                     value={workspace}
                     onChange={(e) => setWorkspace(e.target.value)}
-                    required={mode === 'local_readonly_loop'}
+                    required={mode === 'local_readonly_loop' || mode === 'local_patch_proposal'}
                     aria-label="选择 AC 执行只读工作区"
                   >
                     <option value="">
-                      {mode === 'local_readonly_loop' ? '请选择白名单只读工作区…' : '（不挂载外部目录，仅按台账核查）'}
+                      {mode === 'local_readonly_loop' || mode === 'local_patch_proposal'
+                        ? '请选择白名单只读工作区…'
+                        : '（不挂载外部目录，仅按台账核查）'}
                     </option>
                     {allowedWorkspaces.map((ws) => (
                       <option key={ws.workspace_id} value={ws.workspace_id}>
@@ -627,6 +830,64 @@ export function AcWorkerPanel({
                 </label>
               )}
 
+              {(mode === 'local_readonly_loop' || mode === 'local_patch_proposal') && (
+                <div className="admin-field admin-field--full">
+                  <label className="inline-check">
+                    <input
+                      type="checkbox"
+                      checked={enableMcpTools}
+                      onChange={(e) => setEnableMcpTools(e.target.checked)}
+                      data-testid="ac-worker-mcp-tools-toggle"
+                    />
+                    <span>启用受控只读 MCP 工具（SQLite/CSV/Git/Docling/Rust WASM 沙箱，策略收口防越权）</span>
+                  </label>
+                  <label className="inline-check mt-xs">
+                    <input
+                      type="checkbox"
+                      checked={streamTokens}
+                      onChange={(e) => setStreamTokens(e.target.checked)}
+                      data-testid="ac-worker-stream-tokens-toggle"
+                    />
+                    <span>开启实时 Token SSE 流（仅内存有界环形推送，零 DB 写放大）</span>
+                  </label>
+                  {mode === 'local_patch_proposal' && (
+                    <div className="mt-xs" data-testid="ac-worker-patch-docker-box">
+                      <label className="inline-check">
+                        <input
+                          type="checkbox"
+                          checked={runDockerTests}
+                          onChange={(e) => setRunDockerTests(e.target.checked)}
+                          data-testid="ac-worker-docker-verify-toggle"
+                        />
+                        <span>可选：在 Tier-1 隔离 Docker 容器运行单测（需服务端启用 BANDI_PATCH_DOCKER_VERIFIER=1；默认仅运行 Tier-0 零 RCE 静态验真）</span>
+                      </label>
+                      {runDockerTests && (
+                        <div className="form-grid-2 mt-xs">
+                          <label className="admin-field">
+                            <span>隔离容器测试框架</span>
+                            <select
+                              value={dockerRunner}
+                              onChange={(e) => setDockerRunner(e.target.value as 'unittest' | 'pytest')}
+                            >
+                              <option value="unittest">python -m unittest（零额外依赖）</option>
+                              <option value="pytest">python -m pytest（需验证镜像内建 pytest）</option>
+                            </select>
+                          </label>
+                          <label className="admin-field">
+                            <span>指定安全相对测试路径（可选，空格/逗号分隔）</span>
+                            <input
+                              value={dockerTargetsText}
+                              onChange={(e) => setDockerTargetsText(e.target.value)}
+                              placeholder="留空则默认发现 test_*.py"
+                            />
+                          </label>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {mode === 'external_cli_receipt' && (
                 <label className="admin-field admin-field--full">
                   <span>L1 外部跨家族回执 JSON（含 summary / artifact_ref / artifact_sha256）*</span>
@@ -646,10 +907,47 @@ export function AcWorkerPanel({
             <button className="admin-btn" type="button" disabled={busy} onClick={onPreviewContext}>
               预览四层上下文包
             </button>
-            <button className="admin-btn admin-btn--primary" type="submit" disabled={busy || jobIsActive} data-testid="ac-worker-dispatch-btn">
-              {jobIsActive ? `正在执行（${stepIndex}/${stepTotal} 步）…` : busy ? '投递中…' : '异步派发 AI 员工'}
+            <button className="admin-btn admin-btn--primary" type="submit" disabled={busy || (dispatchKind === 'single' && jobIsActive)} data-testid="ac-worker-dispatch-btn">
+              {dispatchKind === 'batch'
+                ? busy
+                  ? 'DAG 扇出中…'
+                  : `DAG 批量派发（${batchAcIds.length || acOptions.length} 条 AC）`
+                : jobIsActive
+                  ? `正在执行（${stepIndex}/${stepTotal} 步）…`
+                  : busy
+                    ? '投递中…'
+                    : '异步派发 AI 员工'}
             </button>
           </div>
+          {batchResult && (
+            <div className="ops-card admin-field--full mt-xs" data-testid="ac-batch-result-card">
+              <strong>
+                DAG 批次 {batchResult.batch_id}（共 {batchResult.count} 条 AC · {batchResult.layers.length} 层）
+              </strong>
+              <div className="ops-chips mt-xs">
+                {batchResult.layers.map((layer, idx) => (
+                  <span key={idx} className="pill">
+                    L{idx}: {layer.join(' + ')}
+                  </span>
+                ))}
+              </div>
+              <div className="ops-chips mt-xs">
+                {batchResult.jobs.map((j) => (
+                  <button
+                    key={j.run_id}
+                    type="button"
+                    className="ghost-btn"
+                    onClick={() => {
+                      setActiveJob(j)
+                      void streamJobEvents(j.run_id)
+                    }}
+                  >
+                    观测 {j.ac_id} ({j.run_id.slice(-6)})
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           {previewPrompt && (
             <details open className="admin-field--full mt-xs">
               <summary className="summary-toggle">
@@ -756,6 +1054,15 @@ export function AcWorkerPanel({
             <p className="note mt-xs" data-testid="ac-job-ai-review-line">
               {activeJob.ai_review_summary}
             </p>
+          )}
+
+          {liveTokens && (
+            <div className="mt-xs" data-testid="ac-job-live-tokens">
+              <small className="muted mono">实时 Token 流（已脱敏 · 仅内存瞬时推流）</small>
+              <pre className="code-preview" style={{ maxHeight: 160, overflowY: 'auto', marginTop: 4 }}>
+                {liveTokens}
+              </pre>
+            </div>
           )}
 
           <details open className="mt-xs" data-testid="ac-job-transcript-details">
@@ -931,6 +1238,32 @@ export function AcWorkerPanel({
                 )}
                 {run.promoted_evidence_id && (
                   <small className="text-ok">已转为内部证据：{run.promoted_evidence_id}</small>
+                )}
+                {run.patch_proposal && (
+                  <div className="mt-xs">
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={() =>
+                        setExpandedPatchRunId((prev) => (prev === run.run_id ? '' : run.run_id))
+                      }
+                      data-testid={`ac-run-patch-toggle-${run.run_id}`}
+                    >
+                      {expandedPatchRunId === run.run_id
+                        ? '收起补丁 Diff 审阅器'
+                        : `查看沙箱补丁 Diff（${run.patch_proposal.changed_files.length} 文件 · +${run.patch_proposal.diff_stats.lines_added}/-${run.patch_proposal.diff_stats.lines_removed}）`}
+                    </button>
+                    {expandedPatchRunId === run.run_id && (
+                      <Suspense fallback={<p className="note mt-xs">正在加载补丁 Diff 审阅器…</p>}>
+                        <PatchDiffViewer
+                          engagementId={eid}
+                          runId={run.run_id}
+                          onClose={() => setExpandedPatchRunId('')}
+                          onNotify={onNotify}
+                        />
+                      </Suspense>
+                    )}
+                  </div>
                 )}
               </div>
               <div className="admin-row__actions actions-col">

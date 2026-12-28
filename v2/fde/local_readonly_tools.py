@@ -280,44 +280,76 @@ def resolve_jailed_file(workspace: Path, raw_path: str) -> tuple[Path | None, st
     return resolved, rel_posix, ""
 
 
-def _iter_safe_workspace_files(workspace: Path) -> list[tuple[Path, str]]:
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junc = getattr(os.path, "isjunction", None)
+    if callable(is_junc):
+        try:
+            if is_junc(path):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+_EXTRA_SKIP_DIRS: frozenset[str] = frozenset({".docker", ".kube", "target", "dist", "build", ".next"})
+
+
+def _iter_safe_workspace_files(workspace: Path, *, max_visits: int = 50_000):
+    """流式安全遍历工作区非敏感普通文件（逐级拒绝软链/NTFS Junction 与逃逸根，防大仓全量驻留内存）。"""
     ws = workspace.resolve()
-    collected: list[tuple[Path, str]] = []
+    visited = 0
     for root, dirs, files in os.walk(ws, followlinks=False):
         root_path = Path(root)
-        # 原地裁剪被禁目录与越界符号链接目录
+        if _is_reparse_or_symlink(root_path):
+            dirs[:] = []
+            continue
+        try:
+            if not root_path.resolve().is_relative_to(ws):
+                dirs[:] = []
+                continue
+        except OSError:
+            dirs[:] = []
+            continue
+        # 原地裁剪被禁/构建目录与越界符号链接/NTFS Junction 目录
         kept_dirs: list[str] = []
         for d in sorted(dirs):
-            if d.lower() in _BLOCKED_DIR_NAMES:
+            low = d.lower()
+            if low in _BLOCKED_DIR_NAMES or low in _EXTRA_SKIP_DIRS:
                 continue
             cand = root_path / d
-            if cand.is_symlink():
+            if _is_reparse_or_symlink(cand):
+                continue
+            try:
+                if not cand.resolve().is_relative_to(ws):
+                    continue
+            except OSError:
                 continue
             kept_dirs.append(d)
         dirs[:] = kept_dirs
 
         for fname in sorted(files):
+            if visited >= max_visits:
+                return
+            visited += 1
             fpath = root_path / fname
-            if fpath.is_symlink():
-                try:
-                    resolved = fpath.resolve(strict=True)
-                except OSError:
-                    continue
+            if _is_reparse_or_symlink(fpath):
+                continue
+            try:
+                resolved = fpath.resolve()
                 if not resolved.is_relative_to(ws) or not resolved.is_file():
                     continue
-                target_rel = resolved.relative_to(ws).as_posix()
-                if is_sensitive_relpath(target_rel):
-                    continue
-            else:
-                resolved = fpath
-            try:
                 rel_posix = fpath.relative_to(ws).as_posix()
-            except ValueError:
+                real_rel = resolved.relative_to(ws).as_posix()
+            except OSError:
                 continue
-            if is_sensitive_relpath(rel_posix):
+            if is_sensitive_relpath(rel_posix) or is_sensitive_relpath(real_rel):
                 continue
-            collected.append((resolved, rel_posix))
-    return collected
+            yield (resolved, rel_posix)
 
 
 def _matches_glob(rel_posix: str, pattern: str) -> bool:

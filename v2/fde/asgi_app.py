@@ -50,6 +50,7 @@ from v2.fde import sso_oidc as sso_oidc_mod
 from v2.fde import store as fde_store_mod
 from v2.fde import team_auth as team_auth_mod
 from v2.fde import worker_runtime as worker_runtime_mod
+from v2.fde import worker_token_stream as worker_token_stream_mod
 from v2.portal import auth as portal_auth_mod
 from v2.portal import http_api as portal_http_api
 from v2.portal import http_support as portal_http_support
@@ -1006,17 +1007,23 @@ def create_asgi_app(
                 after_seq = max(0, int(last_event_id_raw))
             except ValueError:
                 after_seq = 0
+            try:
+                after_tseq_initial = max(0, int(str(request.query_params.get("after_tseq") or "0").strip()))
+            except ValueError:
+                after_tseq_initial = 0
 
             async def _event_generator() -> AsyncIterator[bytes]:
                 byte_offset = 0
                 cursor_seq = after_seq
+                token_cursor = after_tseq_initial
+                token_hub = worker_token_stream_mod.get_transient_token_hub()
                 broker = (
                     fde_event_broker_mod.get_event_broker_for_repo(ha_repo)
                     if ha_repo is not None
                     else fde_event_broker_mod.get_event_broker(Path(app.data_dir))
                 )
                 heartbeat_s = _sse_env_float(SSE_AC_HEARTBEAT_S_ENV, 6.0, 0.05, 30.0)
-                # 先订阅再做首次追流，彻底消除事件到达窗口
+                # 先订阅再做首次追流，彻底消除事件与瞬时 Token 到达窗口
                 sub = broker.subscribe_async(f"run:{eid}:{run_id}")
 
                 def _file_stat_sig() -> tuple[int, int]:
@@ -1066,6 +1073,17 @@ def create_asgi_app(
                             data_str = json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
                             yield f"id: {seq_val}\nevent: step\ndata: {data_str}\n\n".encode("utf-8")
 
+                        # 瞬时 Token 增量推送（仅读进程内有界环形缓冲，零 DB/磁盘写放大）
+                        token_chunks, token_cursor = token_hub.read_after(
+                            Path(app.data_dir),
+                            eid,
+                            run_id,
+                            after_tseq=token_cursor,
+                        )
+                        for tk in token_chunks:
+                            tk_str = json.dumps(tk, ensure_ascii=False, separators=(",", ":"))
+                            yield f"event: token\ndata: {tk_str}\n\n".encode("utf-8")
+
                         job_doc: dict[str, Any] | None = None
                         if ha_repo is not None:
                             job_doc = await anyio.to_thread.run_sync(
@@ -1080,6 +1098,16 @@ def create_asgi_app(
                             last_file_sig = _file_stat_sig()
                         status = str((job_doc or {}).get("status") or "")
                         if status in worker_runtime_mod.TERMINAL_JOB_STATES:
+                            # 终态前做末次 token 排空，确保尾片不丢
+                            tail_tokens, token_cursor = token_hub.read_after(
+                                Path(app.data_dir),
+                                eid,
+                                run_id,
+                                after_tseq=token_cursor,
+                            )
+                            for tk in tail_tokens:
+                                tk_str = json.dumps(tk, ensure_ascii=False, separators=(",", ":"))
+                                yield f"event: token\ndata: {tk_str}\n\n".encode("utf-8")
                             done_str = json.dumps(
                                 {"run_id": run_id, "status": status, "job": job_doc},
                                 ensure_ascii=False,
@@ -1088,7 +1116,7 @@ def create_asgi_app(
                             yield f"event: done\ndata: {done_str}\n\n".encode("utf-8")
                             break
 
-                        # 事件驱动等待：空闲期间 0 次 DB 查询，收到通知 < 20ms 立即唤醒
+                        # 事件驱动等待：空闲期间 0 次 DB 查询，收到通知或 Token 推送 < 20ms 立即唤醒
                         while True:
                             reason = await sub.wait(timeout=heartbeat_s)
                             if runtime_state.draining or await request.is_disconnected():

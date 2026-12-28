@@ -1,4 +1,4 @@
-import { getJson, postJson } from '../api'
+import { buildJsonAuthHeaders, errorFromResponse, getJson, postJson } from '../api'
 import type {
   A2aAgentCard,
   A2aTaskProjection,
@@ -178,11 +178,132 @@ export async function createSystemSupportBundle(input?: {
   return postJson('/api/fde/system/support-bundle', input ?? { sign: true })
 }
 
+export interface BinarySupportBundleResult {
+  filename: string
+  bytes: number
+  transport: 'binary_stream' | 'json_base64'
+  engine: string
+  signed: boolean
+  sha256: string
+  file_count?: number
+  redacted_lines?: number
+  hmac_alg?: string
+}
+
+const BINARY_TRANSFER_TIMEOUT_MS = 60_000
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number = BINARY_TRANSFER_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController()
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...init, signal: controller.signal })
+  } finally {
+    window.clearTimeout(timeoutId)
+  }
+}
+
+/** 优先以 `?format=binary` 流式直出 ZIP（零 33% Base64 膨胀）；兼容旧 stdlib 后端 JSON 回退。 */
+export async function downloadSupportBundleBinary(input?: {
+  sign?: boolean
+  airgap?: boolean
+}): Promise<{ blob: Blob; meta: BinarySupportBundleResult }> {
+  const headers: Record<string, string> = {
+    ...buildJsonAuthHeaders(),
+    Accept: 'application/zip, application/json',
+  }
+  const res = await fetchWithTimeout('/api/fde/system/support-bundle?format=binary', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: JSON.stringify(input ?? { sign: true }),
+  })
+  if (!res.ok) {
+    throw await errorFromResponse(res)
+  }
+  const ctype = (res.headers.get('content-type') || '').toLowerCase()
+  if (ctype.includes('application/zip') || ctype.includes('application/octet-stream')) {
+    const blob = await res.blob()
+    let parsedMeta: Record<string, unknown> = {}
+    const rawMeta = res.headers.get('x-support-bundle-meta') || ''
+    if (rawMeta) {
+      try {
+        parsedMeta = JSON.parse(rawMeta) as Record<string, unknown>
+      } catch (parseErr) {
+        // 响应头元数据 JSON 非预期格式时降级默认文件名，记录告警便于排查
+        console.warn('[bandi-ops] invalid X-Support-Bundle-Meta header:', parseErr)
+        parsedMeta = {}
+      }
+    }
+    const filename = String(parsedMeta.filename || 'bandi-support-bundle.zip')
+    return {
+      blob,
+      meta: {
+        filename,
+        bytes: Number(parsedMeta.bytes || blob.size),
+        transport: 'binary_stream',
+        engine: String(parsedMeta.engine || 'bandi-edge'),
+        signed: Boolean(parsedMeta.signed),
+        sha256: String(parsedMeta.sha256 || ''),
+      },
+    }
+  }
+  const jsonPayload = (await res.json()) as SupportBundleResponse
+  const binary = window.atob(jsonPayload.content_base64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  const blob = new Blob([bytes], { type: 'application/zip' })
+  return {
+    blob,
+    meta: {
+      filename: jsonPayload.filename,
+      bytes: jsonPayload.support_bundle.zip_bytes || blob.size,
+      transport: 'json_base64',
+      engine: jsonPayload.support_bundle.engine,
+      signed: Boolean(jsonPayload.support_bundle.signed),
+      sha256: jsonPayload.support_bundle.bundle_sha256,
+      file_count: jsonPayload.support_bundle.file_count,
+      redacted_lines: jsonPayload.support_bundle.redacted_lines,
+      hmac_alg: jsonPayload.support_bundle.hmac_alg,
+    },
+  }
+}
+
 export async function verifySystemArchive(input: {
   filename: string
   content_base64: string
 }): Promise<ArchiveVerifyResponse> {
   return postJson('/api/fde/system/verify-archive', input)
+}
+
+/** 优先以原始二进制流直传 ZIP 归档验真（64 KiB 服务端分块落盘，消除 33% Base64 膨胀）。 */
+export async function verifySystemArchiveBinary(file: File): Promise<ArchiveVerifyResponse> {
+  const authHeaders = buildJsonAuthHeaders()
+  delete authHeaders['Content-Type']
+  const headers: Record<string, string> = {
+    ...authHeaders,
+    'Content-Type': 'application/zip',
+    Accept: 'application/json',
+    'X-Archive-Filename': encodeURIComponent(file.name),
+  }
+  const res = await fetchWithTimeout(
+    `/api/fde/system/verify-archive?filename=${encodeURIComponent(file.name)}`,
+    {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers,
+      body: file,
+    },
+  )
+  if (!res.ok) {
+    throw await errorFromResponse(res)
+  }
+  return (await res.json()) as ArchiveVerifyResponse
 }
 
 export async function getSystemIndexStatus(): Promise<SystemIndexStatusResponse> {

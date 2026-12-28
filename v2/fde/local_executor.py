@@ -254,6 +254,12 @@ def _parse_openai_sse_stream(
             content_parts.append(delta_content)
             if on_token is not None:
                 on_token(delta_content)
+        else:
+            # 兼容 Ollama Qwen3 / DeepSeek-R1 等推理模型的流式 reasoning 片段：
+            # 仅实时推送思考流给 on_token（保障亚秒级 TTFT），绝不混入最终 content_parts 以防破坏结构化 JSON 解析
+            delta_reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+            if isinstance(delta_reasoning, str) and delta_reasoning and on_token is not None:
+                on_token(delta_reasoning)
         delta_tcs = delta.get("tool_calls")
         if isinstance(delta_tcs, list):
             for tc_delta in delta_tcs:
@@ -886,13 +892,14 @@ def run_local_readonly_tool_loop(
         if remaining <= 0.0:
             raise LocalExecutorError("timeout_exceeded", f"本地只读工具循环超过总时限 {deadline_s:.1f}s")
 
+        effective_stream = bool(stream or on_token is not None)
         req_body: dict[str, Any] = {
             "model": cfg["model"],
             "messages": messages,
             "tools": active_tool_schemas,
             "tool_choice": "auto",
             "temperature": 0.0,
-            "stream": bool(stream),
+            "stream": effective_stream,
         }
         if cfg.get("reasoning_effort"):
             req_body["reasoning_effort"] = cfg["reasoning_effort"]
@@ -902,7 +909,7 @@ def run_local_readonly_tool_loop(
             timeout_s=min(float(cfg["timeout_s"]), max(0.5, remaining)),
             opener=opener,
             env=environ,
-            stream=bool(stream),
+            stream=effective_stream,
             on_token=on_token,
         )
         if payload.get("model"):

@@ -31,7 +31,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from . import ac_worker, dispatch_bridge, event_broker, plugin_mount, state_io, store, worker_spi
+from . import (
+    ac_worker,
+    dispatch_bridge,
+    event_broker,
+    plugin_mount,
+    state_io,
+    store,
+    worker_dag,
+    worker_distributed,
+    worker_event_io,
+    worker_spi,
+    worker_token_stream,
+)
 from .fs_lock import atomic_write_json, atomic_write_text, process_file_lock
 
 WORKER_MAX_WORKERS_ENV = "BANDI_WORKER_MAX_WORKERS"
@@ -54,65 +66,8 @@ def compute_ac_dag_layers(
     ac_ids: list[str],
     depends_on: Mapping[str, Any] | None = None,
 ) -> list[list[str]]:
-    """对批量 AC 执行依赖图执行 Kahn 拓扑分层；存在环或未知依赖节点时 fail-closed 报错。"""
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for raw in ac_ids:
-        cid = str(raw or "").strip()
-        if not cid:
-            continue
-        if cid not in seen:
-            seen.add(cid)
-            ordered.append(cid)
-    if not ordered:
-        raise WorkerRuntimeError("invalid", "批量派发至少需要 1 个有效 ac_id")
-    if len(ordered) > 32:
-        raise WorkerRuntimeError("invalid", "单次批量派发最多支持 32 个 AC")
-
-    deps_map: dict[str, set[str]] = {cid: set() for cid in ordered}
-    dependents: dict[str, list[str]] = {cid: [] for cid in ordered}
-    if depends_on is not None:
-        if not isinstance(depends_on, Mapping):
-            raise WorkerRuntimeError("invalid", "depends_on 必须是对象映射 {ac_id: [dep_ac_id, ...]}")
-        for raw_target, raw_prereqs in depends_on.items():
-            target = str(raw_target or "").strip()
-            if target not in seen:
-                raise WorkerRuntimeError("invalid_dag", f"depends_on 包含不在本次批次内的目标 AC：{target}")
-            if isinstance(raw_prereqs, (str, bytes)) or not isinstance(raw_prereqs, (list, tuple)):
-                raise WorkerRuntimeError("invalid_dag", f"depends_on[{target}] 必须是字符串列表")
-            for raw_dep in raw_prereqs:
-                dep = str(raw_dep or "").strip()
-                if not dep:
-                    continue
-                if dep == target:
-                    raise WorkerRuntimeError("invalid_dag", f"AC 依赖图存在自环：{target}")
-                if dep not in seen:
-                    raise WorkerRuntimeError("invalid_dag", f"depends_on[{target}] 引用了不在批次内的前置 AC：{dep}")
-                if dep not in deps_map[target]:
-                    deps_map[target].add(dep)
-                    dependents[dep].append(target)
-
-    in_degree = {cid: len(deps_map[cid]) for cid in ordered}
-    layers: list[list[str]] = []
-    visited = 0
-    ready = [cid for cid in ordered if in_degree[cid] == 0]
-    while ready:
-        layers.append(list(ready))
-        visited += len(ready)
-        next_ready: list[str] = []
-        for node in ready:
-            for nxt in dependents[node]:
-                in_degree[nxt] -= 1
-                if in_degree[nxt] == 0:
-                    next_ready.append(nxt)
-        # 按原顺序稳定排序，保证确定性
-        order_idx = {cid: i for i, cid in enumerate(ordered)}
-        next_ready.sort(key=lambda c: order_idx[c])
-        ready = next_ready
-
-    if visited != len(ordered):
-        raise WorkerRuntimeError("invalid_dag", "AC 依赖图存在循环依赖，拒绝派发")
-    return layers
+    """对批量 AC 执行依赖图执行 Kahn 拓扑分层（向后兼容导出自 worker_dag）。"""
+    return worker_dag.compute_ac_dag_layers(ac_ids, depends_on, error_cls=WorkerRuntimeError)
 
 
 class WorkerRuntimeError(ValueError):
@@ -155,36 +110,8 @@ def _events_file(data_dir: Path, engagement_id: str, run_id: str) -> Path:
 
 
 def terminate_process_tree(pid: int) -> None:
-    """安全终止作业衍生的子进程树（Windows taskkill /T /F；POSIX 仅在子进程拥有独立 PGID 时 killpg，严禁误杀本进程组）。"""
-    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
-        return
-    if os.name == "nt":
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            # 目标进程可能已先行退出
-            return
-        return
-    try:
-        target_pgid = os.getpgid(pid)
-        self_pgid = os.getpgrp()
-        # 若子进程未独立建组（target_pgid == self_pgid），严禁 killpg 误杀当前服务/CI Runner 整个进程组！
-        if target_pgid > 1 and target_pgid != self_pgid:
-            os.killpg(target_pgid, signal.SIGKILL)
-        else:
-            os.kill(pid, signal.SIGKILL)
-    except (OSError, ProcessLookupError):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except (OSError, ProcessLookupError):
-            # 进程已结束，忽略清理竞态
-            return
+    """安全终止作业衍生的子进程树（委托 worker_distributed）。"""
+    worker_distributed.terminate_process_tree(pid)
 
 
 class WorkerRuntime:
@@ -233,67 +160,13 @@ class WorkerRuntime:
         return f"{engagement_id}:{run_id}"
 
     def _read_job_unlocked(self, job_path: Path) -> dict[str, Any] | None:
-        """读取作业状态文件；对 Windows NTFS 下 os.replace 瞬时共享冲突做有界退避重试，避免误判 404。"""
-        for attempt in range(8):
-            try:
-                parsed = json.loads(job_path.read_text(encoding="utf-8"))
-                return parsed if isinstance(parsed, dict) else None
-            except FileNotFoundError:
-                return None
-            except PermissionError:
-                if attempt < 7:
-                    time.sleep(0.005 * (attempt + 1))
-                    continue
-                return None
-            except (OSError, ValueError):
-                if attempt < 3 and job_path.is_file():
-                    time.sleep(0.005)
-                    continue
-                return None
-        return None
+        return worker_event_io.read_job_unlocked(job_path)
 
     def _read_job_locked(self, job_path: Path) -> dict[str, Any] | None:
-        """持同文件跨进程锁读取已存在的作业状态文件，彻底消除与 atomic_write_json 的读写竞态。"""
-        if not job_path.is_file():
-            return None
-        with process_file_lock(store._fde_lock_path(job_path)):
-            return self._read_job_unlocked(job_path)
+        return worker_event_io.read_job_locked(job_path)
 
     def _read_events_after(self, ev_path: Path, after_seq: int) -> tuple[list[dict[str, Any]], int]:
-        if not ev_path.is_file():
-            return [], after_seq
-        events_out: list[dict[str, Any]] = []
-        last_seq = after_seq
-        lines: list[str] = []
-        for attempt in range(6):
-            try:
-                lines = ev_path.read_text(encoding="utf-8").splitlines()
-                break
-            except FileNotFoundError:
-                return [], after_seq
-            except PermissionError:
-                if attempt < 5:
-                    time.sleep(0.005 * (attempt + 1))
-                    continue
-                return [], after_seq
-            except OSError:
-                return [], after_seq
-        for raw in lines:
-            text = raw.strip()
-            if not text:
-                continue
-            try:
-                item = json.loads(text)
-            except ValueError:
-                continue
-            if not isinstance(item, dict):
-                continue
-            seq = int(item.get("seq") or 0)
-            if seq > last_seq:
-                last_seq = seq
-            if seq > after_seq:
-                events_out.append(item)
-        return events_out, last_seq
+        return worker_event_io.read_events_after(ev_path, after_seq)
 
     def _append_event(
         self,
@@ -303,73 +176,15 @@ class WorkerRuntime:
         *,
         notify: bool = True,
     ) -> dict[str, Any]:
-        repo = self._ha_repo()
-        base_event: dict[str, Any] = {
-            "ts": _now_iso(),
-            "run_id": run_id,
-            "engagement_id": engagement_id,
-            "type": str(payload.get("type") or "step.progress"),
-            "phase": str(payload.get("phase") or ""),
-            "step_index": int(payload.get("step_index") or 0),
-            "step_total": int(payload.get("step_total") or 4),
-            "title": worker_spi.sanitize_slice(str(payload.get("title") or ""), max_len=240),
-            "detail": worker_spi.sanitize_slice(str(payload.get("detail") or ""), max_len=400),
-        }
-        if payload.get("tool"):
-            base_event["tool"] = str(payload.get("tool"))[:64]
-        if payload.get("output_slice"):
-            base_event["output_slice"] = worker_spi.sanitize_slice(str(payload.get("output_slice")), max_len=600)
-
-        if repo is not None:
-            event = repo.append_run_event(engagement_id, run_id, base_event)
-            if notify:
-                with self._cond:
-                    self._cond.notify_all()
-            return event
-
-        ev_path = _events_file(self.data_dir, engagement_id, run_id)
-        ev_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_key = (engagement_id, run_id)
-        with process_file_lock(store._fde_lock_path(ev_path)):
-            with self._lock:
-                cached_seq = self._run_seq_cache.get(cache_key)
-            if cached_seq is not None and ev_path.is_file():
-                next_seq = cached_seq + 1
-            else:
-                next_seq = 1
-                if ev_path.is_file():
-                    try:
-                        # 仅读取文件尾部窗口恢复末行 seq，消除 O(M²) 整文件重读
-                        with ev_path.open("rb") as rfh:
-                            rfh.seek(0, os.SEEK_END)
-                            size = rfh.tell()
-                            tail_bytes = min(size, 4096)
-                            if tail_bytes > 0:
-                                rfh.seek(size - tail_bytes, os.SEEK_SET)
-                                tail = rfh.read(tail_bytes).decode("utf-8", errors="ignore")
-                                lines = [ln for ln in tail.splitlines() if ln.strip()]
-                                if lines:
-                                    last = json.loads(lines[-1])
-                                    if isinstance(last, dict) and last.get("seq") is not None:
-                                        next_seq = int(last["seq"]) + 1
-                    except (OSError, ValueError):
-                        try:
-                            existing = [ln for ln in ev_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                            if existing:
-                                last = json.loads(existing[-1])
-                                next_seq = int(last.get("seq") or len(existing)) + 1
-                        except (OSError, ValueError):
-                            next_seq = 1
-            event = {"seq": next_seq, **base_event}
-            with ev_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
-            with self._lock:
-                self._run_seq_cache[cache_key] = next_seq
-        if notify:
-            with self._cond:
-                self._cond.notify_all()
-            event_broker.publish_run_update(self.data_dir, engagement_id, run_id, seq=next_seq)
-        return event
+        return worker_event_io.append_run_event(
+            self,
+            engagement_id,
+            run_id,
+            payload,
+            now_iso=_now_iso(),
+            ev_path=_events_file(self.data_dir, engagement_id, run_id),
+            notify=notify,
+        )
 
     def _update_job(
         self,
@@ -444,102 +259,7 @@ class WorkerRuntime:
 
     def recover_orphaned_jobs(self, engagement_id: str = "") -> list[dict[str, Any]]:
         """重启恢复：将磁盘或 HA 仓储上残留的 queued/running 孤儿作业确定性标记为 interrupted。"""
-        recovered: list[dict[str, Any]] = []
-        repo = self._ha_repo()
-        if repo is not None:
-            from .pg_repository import HaStorageError
-
-            # 先回收 bandi_distributed_jobs 中租约已过期的宕机 Pod 作业（严格标记 interrupted，绝不自动重试）
-            self.reclaim_distributed_leases()
-
-            target_eid = store.validate_safe_id(engagement_id, "engagement_id") if engagement_id else ""
-            rows = repo.list_documents("worker_job", engagement_id=target_eid)
-            for doc_key, _doc in rows:
-                job, ver = repo.get_document_with_version("worker_job", doc_key)
-                if not job:
-                    continue
-                eid = str(job.get("engagement_id") or "")
-                rid = str(job.get("run_id") or "")
-                status = str(job.get("status") or "")
-                if status not in ACTIVE_JOB_STATES or not eid or not rid:
-                    continue
-                # 分布式队列中尚未过期的 queued/running 作业由租约机制管理，不误杀其他存活 Pod 的作业
-                if job.get("distributed"):
-                    continue
-                with self._lock:
-                    fut = self._live_futures.get(doc_key)
-                    if fut is not None and not fut.done():
-                        continue
-                job["status"] = "interrupted"
-                job["finished_at"] = _now_iso()
-                job["updated_at"] = job["finished_at"]
-                job["error_code"] = "server_restarted"
-                job["error_message"] = "服务重启检测到未完成孤儿作业，已标记为 interrupted，可一键重试"
-                try:
-                    repo.put_document("worker_job", doc_key, eid, job, expected_version=ver)
-                except HaStorageError as exc:
-                    if exc.code == "version_conflict":
-                        continue
-                    raise
-                self._append_event(
-                    eid,
-                    rid,
-                    {
-                        "type": "job.interrupted",
-                        "status": "interrupted",
-                        "message": "服务重启检测到未完成孤儿作业，已按 R4 安全中止（未自动重试）",
-                    },
-                )
-                recovered.append(job)
-            return recovered
-        eng_root = self.data_dir / "fde" / "engagements"
-        if not eng_root.is_dir():
-            return recovered
-        if engagement_id:
-            eid = store.validate_safe_id(engagement_id, "engagement_id")
-            eng_dirs = [store.engagement_dir(self.data_dir, eid)]
-        else:
-            eng_dirs = [p for p in sorted(eng_root.iterdir()) if p.is_dir()]
-
-        for ed in eng_dirs:
-            runs_dir = ed / ac_worker.AC_RUNS_DIR
-            if not runs_dir.is_dir():
-                continue
-            eid = ed.name
-            for jpath in sorted(runs_dir.glob("*.job.json")):
-                with process_file_lock(store._fde_lock_path(jpath)):
-                    job = self._read_job_unlocked(jpath)
-                    if not job:
-                        continue
-                    rid = str(job.get("run_id") or "")
-                    status = str(job.get("status") or "")
-                    if status not in ACTIVE_JOB_STATES or not rid:
-                        continue
-                    key = self._job_key(eid, rid)
-                    with self._lock:
-                        fut = self._live_futures.get(key)
-                        if fut is not None and not fut.done():
-                            continue
-                    job["status"] = "interrupted"
-                    job["finished_at"] = _now_iso()
-                    job["updated_at"] = job["finished_at"]
-                    job["error_code"] = "server_restarted"
-                    job["error_message"] = "服务重启检测到未完成孤儿作业，已标记为 interrupted，可一键重试"
-                    atomic_write_json(jpath, job, ensure_ascii=False, indent=2)
-                self._append_event(
-                    eid,
-                    rid,
-                    {
-                        "type": "job.interrupted",
-                        "phase": "recovery",
-                        "step_index": int(job.get("step_index") or 0),
-                        "step_total": int(job.get("step_total") or 4),
-                        "title": "作业因服务重启中断（interrupted）",
-                        "detail": "孤儿作业已确定性收口，可在工作台一键重试",
-                    },
-                )
-                recovered.append(job)
-        return recovered
+        return worker_distributed.recover_orphaned_jobs(self, engagement_id=engagement_id)
 
     def start_ac_job(
         self,
@@ -556,6 +276,12 @@ class WorkerRuntime:
         auto_ai_review: bool = True,
         actor: str = "fde@local",
         max_steps: int = 4,
+        enable_mcp_readonly_tools: bool = False,
+        stream_tokens: bool = False,
+        patch_edits: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...] | None = None,
+        run_docker_tests: bool = False,
+        docker_runner: str = "unittest",
+        docker_test_targets: list[str] | tuple[str, ...] = (),
         env: Mapping[str, str] | None = None,
         opener: Callable[..., Any] | None = None,
         distributed: bool | None = None,
@@ -630,8 +356,8 @@ class WorkerRuntime:
             ws_path = Path(workspace)
             if not ws_path.is_dir():
                 raise WorkerRuntimeError("not_found", f"workspace 目录不存在：{ws_path.name}")
-        elif clean_mode == "local_readonly_loop":
-            raise WorkerRuntimeError("invalid", "local_readonly_loop 必须提供合法只读 workspace 目录")
+        elif clean_mode in ("local_readonly_loop", "local_patch_proposal"):
+            raise WorkerRuntimeError("invalid", f"{clean_mode} 必须提供合法只读 workspace 目录")
 
         repo = self._ha_repo()
         use_distributed = (
@@ -660,6 +386,9 @@ class WorkerRuntime:
             "instruction": clean_instr,
             "context_sha256": ctx_pack["context_sha256"],
             "auto_ai_review": bool(auto_ai_review),
+            "enable_mcp_readonly_tools": bool(enable_mcp_readonly_tools),
+            "stream_tokens": bool(stream_tokens),
+            "run_docker_tests": bool(run_docker_tests),
             "distributed": bool(use_distributed),
             "worker_id": "",
             "status": "queued",
@@ -701,7 +430,21 @@ class WorkerRuntime:
             },
         )
 
+        validated_patch_edits: list[dict[str, Any]] | None = None
+        if patch_edits is not None:
+            if isinstance(patch_edits, (str, bytes)) or not isinstance(patch_edits, Sequence):
+                raise WorkerRuntimeError("invalid", "patch_edits 必须是编辑对象列表")
+            validated_patch_edits = []
+            for idx, item in enumerate(patch_edits):
+                if not isinstance(item, Mapping):
+                    raise WorkerRuntimeError("invalid", f"patch_edits[{idx}] 必须是 JSON 对象")
+                validated_patch_edits.append(dict(item))
+
         if use_distributed and repo is not None:
+            if stream_tokens:
+                job_doc["stream_tokens"] = False
+                job_doc["stream_tokens_note"] = "distributed 跨进程模式下不启用进程内瞬时 Token 流（step/done 经数据库事件表正常推送）"
+                self._write_job(eid, run_id, job_doc)
             queue_payload: dict[str, Any] = {
                 "run_id": run_id,
                 "engagement_id": eid,
@@ -714,6 +457,12 @@ class WorkerRuntime:
                 "pinned_agent_id": str(pinned_agent_id or ""),
                 "external_receipt": dict(external_receipt) if isinstance(external_receipt, Mapping) else None,
                 "auto_ai_review": bool(auto_ai_review),
+                "enable_mcp_readonly_tools": bool(enable_mcp_readonly_tools),
+                "stream_tokens": False,
+                "patch_edits": validated_patch_edits,
+                "run_docker_tests": bool(run_docker_tests),
+                "docker_runner": str(docker_runner or "unittest"),
+                "docker_test_targets": [str(t) for t in docker_test_targets],
                 "actor": clean_actor,
                 "max_steps": int(max_steps),
                 "expected_bundle_sha": expected_bundle_sha,
@@ -726,6 +475,14 @@ class WorkerRuntime:
             }
             repo.enqueue_job(eid, "ac_worker", queue_payload, job_id=run_id)
             return job_doc
+
+        token_forwarder: worker_token_stream.ThrottledTokenForwarder | None = None
+        if stream_tokens:
+            token_forwarder = worker_token_stream.ThrottledTokenForwarder(
+                data_dir=self.data_dir,
+                engagement_id=eid,
+                run_id=run_id,
+            )
 
         spec = worker_spi.WorkerTaskSpec(
             run_id=run_id,
@@ -751,6 +508,13 @@ class WorkerRuntime:
             require_local_only=req_local_only,
             allowed_local_tools=allowed_local_tools,
             data_dir=self.data_dir,
+            enable_mcp_readonly_tools=bool(enable_mcp_readonly_tools),
+            stream_tokens=bool(stream_tokens),
+            on_token=token_forwarder,
+            patch_edits=tuple(patch_edits) if patch_edits else None,
+            run_docker_tests=bool(run_docker_tests),
+            docker_runner=str(docker_runner or "unittest"),
+            docker_test_targets=tuple(str(t) for t in docker_test_targets),
         )
 
         key = self._job_key(eid, run_id)
@@ -768,6 +532,7 @@ class WorkerRuntime:
                 clean_actor,
                 cancel_ev,
                 expected_bundle_sha,
+                token_forwarder,
             )
             self._live_futures[key] = fut
 
@@ -784,6 +549,7 @@ class WorkerRuntime:
         actor: str,
         cancel_ev: threading.Event,
         expected_bundle_sha: str = "",
+        token_forwarder: worker_token_stream.ThrottledTokenForwarder | None = None,
     ) -> None:
         key = self._job_key(eid, run_id)
 
@@ -926,7 +692,7 @@ class WorkerRuntime:
             else:
                 artifact_ref = f"{ac_worker.AC_RUNS_DIR}/{run_id}.artifact.md"
                 artifact_content = str(receipt.get("artifact_content") or "")
-                if spec.mode == "local_readonly_loop":
+                if spec.mode in ("local_readonly_loop", "local_patch_proposal"):
                     art_guard = fde_edge_bridge.scan_and_neutralize_text(
                         artifact_content,
                         source="ac_worker",
@@ -948,6 +714,23 @@ class WorkerRuntime:
                 )
                 artifact_sha = str(blob_meta["sha256"])
                 artifact_verification = str(receipt.get("artifact_verification") or "local_disk_hashed")
+
+            patch_proposal_meta: dict[str, Any] | None = None
+            raw_patch_meta = receipt.get("patch_proposal")
+            raw_patch_diff = str(receipt.get("patch_diff") or "")
+            if isinstance(raw_patch_meta, Mapping) and raw_patch_diff:
+                p_rel = str(raw_patch_meta.get("patch_ref") or f"{ac_worker.AC_RUNS_DIR}/{run_id}.patch.diff")
+                p_blob = state_io.put_verified_blob(
+                    self.data_dir,
+                    blob_namespace=ac_worker.AC_ARTIFACT_BLOB_NS,
+                    blob_key=ac_worker._artifact_blob_key(eid, p_rel),
+                    raw_bytes=raw_patch_diff.encode("utf-8"),
+                    file_path=eng_dir / p_rel,
+                    content_type="text/x-diff; charset=utf-8",
+                )
+                patch_proposal_meta = dict(raw_patch_meta)
+                patch_proposal_meta["patch_ref"] = p_rel
+                patch_proposal_meta["patch_sha256"] = str(p_blob["sha256"])
 
             context_seeded = {
                 "facts_count": len(ctx_pack["bundle"].get("active_business_facts") or []),
@@ -987,6 +770,8 @@ class WorkerRuntime:
             if expected_bundle_sha:
                 record["binding_schema_version"] = "2.2"
                 record["execution_bundle_sha256"] = expected_bundle_sha
+            if patch_proposal_meta is not None:
+                record["patch_proposal"] = patch_proposal_meta
             ac_worker.persist_ac_run_record(self.data_dir, eid, record)
 
             if record["status"] != "completed":
@@ -1110,6 +895,8 @@ class WorkerRuntime:
         except Exception as exc:  # noqa: BLE001 - 后台线程兜底，绝不让异常静默消失
             self._mark_failed(eid, run_id, "internal_error", f"{type(exc).__name__}: {exc}")
         finally:
+            if token_forwarder is not None:
+                token_forwarder.close()
             with self._lock:
                 self._active_handles.pop(key, None)
                 self._active_pids.pop(run_id, None)
@@ -1386,50 +1173,13 @@ class WorkerRuntime:
                 self._cond.wait(timeout=0.05)
         return self.get_job(engagement_id, run_id)
 
+    def distributed_queue_status(self) -> dict[str, Any]:
+        """返回分布式队列与瞬时 Token 推送缓冲遥测摘要（供 /api/fde/system/ha-status 消费）。"""
+        return worker_dag.build_distributed_worker_status(self.data_dir, self)
+
     def reclaim_distributed_leases(self, *, now_iso: str = "") -> list[str]:
         """回收宕机 Pod 遗留的过期租约作业（标记为 interrupted，严格遵守 R4 绝不自动重跑）。"""
-        repo = self._ha_repo()
-        if repo is None:
-            return []
-        from .pg_repository import HaStorageError
-
-        expired_ids = repo.reclaim_expired_leases(now_iso=now_iso)
-        if not expired_ids:
-            return []
-        expired_set = set(expired_ids)
-        rows = repo.list_documents("worker_job")
-        for doc_key, doc in rows:
-            rid = str(doc.get("run_id") or "")
-            eid = str(doc.get("engagement_id") or "")
-            if rid not in expired_set or not eid:
-                continue
-            job, ver = repo.get_document_with_version("worker_job", doc_key)
-            if not job or str(job.get("status") or "") not in ACTIVE_JOB_STATES:
-                continue
-            ts = str(now_iso or _now_iso())
-            job["status"] = "interrupted"
-            job["phase"] = "interrupted"
-            job["finished_at"] = ts
-            job["updated_at"] = ts
-            job["error_code"] = "lease_expired"
-            job["error_message"] = "分布式工作节点租约超时，已按 R4 安全标记为 interrupted（未自动重试）"
-            try:
-                repo.put_document("worker_job", doc_key, eid, job, expected_version=ver)
-            except HaStorageError as exc:
-                if exc.code == "version_conflict":
-                    continue
-                raise
-            self._append_event(
-                eid,
-                rid,
-                {
-                    "type": "job.interrupted",
-                    "phase": "interrupted",
-                    "title": "分布式作业租约过期（interrupted）",
-                    "detail": "原执行 Pod 失联，已按 R4 禁止自动重跑，可在工作台人工重派",
-                },
-            )
-        return expired_ids
+        return worker_distributed.reclaim_distributed_leases(self, now_iso=now_iso)
 
     def claim_and_execute_next_job(
         self,
@@ -1441,17 +1191,9 @@ class WorkerRuntime:
         opener: Callable[..., Any] | None = None,
     ) -> dict[str, Any] | None:
         """从 Active-Active `bandi_distributed_jobs` 原子认领并执行 1 条作业（SKIP LOCKED 零双领）。"""
-        repo = self._ha_repo()
-        if repo is None:
-            return None
-        wid = str(worker_id or self._worker_id).strip() or self._worker_id
-        claimed = repo.claim_next_job(wid, lease_seconds=lease_seconds)
-        if claimed is None:
-            return None
-        return self._run_claimed_distributed_job(
-            repo,
-            claimed,
-            worker_id=wid,
+        return worker_distributed.claim_and_execute_next_job(
+            self,
+            worker_id=worker_id,
             lease_seconds=lease_seconds,
             heartbeat_interval_s=heartbeat_interval_s,
             env=env,
@@ -1469,166 +1211,16 @@ class WorkerRuntime:
         env: Mapping[str, str] | None = None,
         opener: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
-        from .pg_repository import HaStorageError
-
-        run_id = str(claimed["job_id"])
-        eid = str(claimed["engagement_id"])
-        payload = claimed.get("payload") if isinstance(claimed.get("payload"), Mapping) else {}
-        key = self._job_key(eid, run_id)
-
-        cancel_ev = threading.Event()
-        with self._lock:
-            self._cancel_events[key] = cancel_ev
-
-        if claimed.get("cancel_requested") or self._is_cancel_requested(eid, run_id):
-            cancel_ev.set()
-            self._mark_cancelled(eid, run_id)
-            try:
-                repo.complete_job(run_id, worker_id, "cancelled", {"reason": "cancelled_before_start"})
-            except HaStorageError:
-                pass
-            return self.get_job(eid, run_id)
-
-        try:
-            self._update_job(eid, run_id, lambda j: j.update({"worker_id": worker_id}))
-        except WorkerRuntimeError:
-            pass
-
-        hb_done = threading.Event()
-        hb_interval = (
-            max(0.02, float(heartbeat_interval_s))
-            if heartbeat_interval_s is not None
-            else max(0.2, min(float(lease_seconds) / 3.0, 10.0))
+        return worker_distributed.run_claimed_distributed_job(
+            self,
+            repo,
+            claimed,
+            worker_id=worker_id,
+            lease_seconds=lease_seconds,
+            heartbeat_interval_s=heartbeat_interval_s,
+            env=env,
+            opener=opener,
         )
-        broker = event_broker.get_event_broker_for_repo(repo)
-
-        def _heartbeat_loop() -> None:
-            sub = broker.subscribe_sync("jobs:cancel")
-            try:
-                while not hb_done.is_set() and not self._shutdown:
-                    sub.wait(timeout=hb_interval)
-                    if hb_done.is_set() or self._shutdown:
-                        break
-                    try:
-                        hb = repo.heartbeat_job(run_id, worker_id, lease_seconds=lease_seconds)
-                    except HaStorageError:
-                        # 租约丢失或已被终结：安全触发取消避免僵尸续跑
-                        cancel_ev.set()
-                        break
-                    if hb.get("cancel_requested"):
-                        cancel_ev.set()
-                        with self._lock:
-                            pair = self._active_handles.get(key)
-                            pids = list(self._active_pids.get(run_id) or [])
-                        if pair is not None:
-                            pair[0].cancel(pair[1])
-                        for pid in pids:
-                            terminate_process_tree(pid)
-                        break
-            finally:
-                sub.close()
-
-        hb_thread = threading.Thread(
-            target=_heartbeat_loop,
-            name=f"bandi-hb-{run_id[:10]}",
-            daemon=True,
-        )
-        hb_thread.start()
-
-        try:
-            ac_id = str(payload.get("ac_id") or "")
-            mode = str(payload.get("mode") or "deterministic_workspace_check")
-            fde_role = str(payload.get("fde_role") or "builder")
-            instruction = str(payload.get("instruction") or "")
-            ws_raw = str(payload.get("workspace") or "").strip()
-            ws_path = Path(ws_raw) if ws_raw else None
-            search_query = str(payload.get("search_query") or "")
-            auto_ai_review = bool(payload.get("auto_ai_review", True))
-            actor = str(payload.get("actor") or "fde@local")
-            max_steps = int(payload.get("max_steps") or 4)
-            expected_bundle_sha = str(payload.get("expected_bundle_sha") or "")
-            effective_level = str(payload.get("effective_data_level") or "L3")
-            builder_agent_id = str(payload.get("builder_agent_id") or "")
-            builder_family = str(payload.get("builder_model_family") or "")
-            executor = str(payload.get("executor") or "")
-            req_local_only = bool(payload.get("require_local_only", False))
-            raw_tools = payload.get("allowed_local_tools")
-            allowed_local_tools = tuple(str(t) for t in raw_tools) if isinstance(raw_tools, list) else None
-            ext_receipt = payload.get("external_receipt") if isinstance(payload.get("external_receipt"), Mapping) else None
-
-            ctx_pack = ac_worker.build_ac_context_bundle(self.data_dir, eid, ac_id)
-            adapter = (
-                self._registry.resolve(
-                    mode, data_level=effective_level, require_local_only=req_local_only, env=env
-                )
-                if self._registry is not None
-                else worker_spi.resolve_worker_adapter(
-                    mode, data_level=effective_level, require_local_only=req_local_only, env=env
-                )
-            )
-            spec = worker_spi.WorkerTaskSpec(
-                run_id=run_id,
-                engagement_id=eid,
-                ac_id=ac_id,
-                data_level=effective_level,
-                mode=mode,
-                fde_role=fde_role,
-                builder_agent_id=builder_agent_id,
-                builder_model_family=builder_family,
-                executor=executor,
-                instruction=instruction,
-                context_sha256=ctx_pack["context_sha256"],
-                context_prompt=ctx_pack["prompt"],
-                context_bundle=ctx_pack["bundle"],
-                workspace=ws_path,
-                search_query=search_query,
-                max_steps=max_steps,
-                external_receipt=ext_receipt,
-                env=env,
-                opener=opener,
-                register_pid=lambda pid: self.register_child_pid(run_id, pid),
-                require_local_only=req_local_only,
-                allowed_local_tools=allowed_local_tools,
-                data_dir=self.data_dir,
-            )
-            self._execute_job(
-                eid,
-                run_id,
-                adapter,
-                spec,
-                ctx_pack,
-                auto_ai_review,
-                actor,
-                cancel_ev,
-                expected_bundle_sha,
-            )
-        except (ac_worker.AcWorkerError, worker_spi.WorkerSpiError, WorkerRuntimeError) as exc:
-            self._mark_failed(eid, run_id, str(getattr(exc, "code", "worker_error")), str(exc))
-        except Exception as exc:  # noqa: BLE001
-            self._mark_failed(eid, run_id, "internal_error", f"{type(exc).__name__}: {exc}")
-        finally:
-            hb_done.set()
-            hb_thread.join(timeout=1.5)
-
-        final_job = self.get_job(eid, run_id)
-        final_status = str(final_job.get("status") or "failed")
-        phase_map = {
-            "awaiting_review": "succeeded",
-            "completed": "succeeded",
-            "cancelled": "cancelled",
-            "interrupted": "interrupted",
-        }
-        queue_phase = phase_map.get(final_status, "failed")
-        try:
-            repo.complete_job(
-                run_id,
-                worker_id,
-                queue_phase,
-                {"run_id": run_id, "status": final_status, "worker_id": worker_id},
-            )
-        except HaStorageError:
-            pass
-        return final_job
 
     def start_distributed_poller(
         self,
@@ -1641,67 +1233,18 @@ class WorkerRuntime:
         opener: Callable[..., Any] | None = None,
     ) -> str:
         """启动基于 EventBroker + SKIP LOCKED 的后台分布式拉取器（跨 Pod 零双领、空闲零轮询风暴）。"""
-        repo = self._ha_repo()
-        if repo is None:
-            raise WorkerRuntimeError("ha_required", "分布式拉取器需要启用 Active-Active HA 仓储")
-        wid = str(worker_id or self._worker_id).strip() or self._worker_id
-        with self._lock:
-            if self._poller_thread is not None and self._poller_thread.is_alive():
-                return wid
-            self._poller_stop.clear()
-            broker = event_broker.get_event_broker_for_repo(repo)
-
-            def _loop() -> None:
-                sub = broker.subscribe_sync("jobs:queue")
-                try:
-                    while not self._poller_stop.is_set() and not self._shutdown:
-                        with self._lock:
-                            busy_slots = len(self._poller_inflight)
-                        if busy_slots >= self.max_workers:
-                            self._poller_stop.wait(timeout=0.05)
-                            continue
-                        claimed = repo.claim_next_job(wid, lease_seconds=lease_seconds)
-                        if claimed is None:
-                            sub.wait(timeout=max(0.05, float(poll_timeout_s)))
-                            continue
-                        jid = str(claimed["job_id"])
-                        with self._lock:
-                            self._poller_inflight.add(jid)
-
-                        def _exec_one(c_doc: dict[str, Any] = claimed, c_jid: str = jid) -> None:
-                            try:
-                                self._run_claimed_distributed_job(
-                                    repo,
-                                    c_doc,
-                                    worker_id=wid,
-                                    lease_seconds=lease_seconds,
-                                    heartbeat_interval_s=heartbeat_interval_s,
-                                    env=env,
-                                    opener=opener,
-                                )
-                            finally:
-                                with self._lock:
-                                    self._poller_inflight.discard(c_jid)
-
-                        self._pool.submit(_exec_one)
-                finally:
-                    sub.close()
-
-            t = threading.Thread(target=_loop, name=f"bandi-dist-poller-{wid[:12]}", daemon=True)
-            self._poller_thread = t
-            t.start()
-        return wid
+        return worker_distributed.start_distributed_poller(
+            self,
+            worker_id=worker_id,
+            lease_seconds=lease_seconds,
+            heartbeat_interval_s=heartbeat_interval_s,
+            poll_timeout_s=poll_timeout_s,
+            env=env,
+            opener=opener,
+        )
 
     def stop_distributed_poller(self, *, timeout_s: float = 2.0) -> None:
-        self._poller_stop.set()
-        repo = self._ha_repo()
-        if repo is not None:
-            event_broker.publish_for_repo(repo, "jobs:queue", {"k": "stop"})
-        with self._lock:
-            t = self._poller_thread
-            self._poller_thread = None
-        if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=timeout_s)
+        worker_distributed.stop_distributed_poller(self, timeout_s=timeout_s)
 
     def start_ac_batch_jobs(
         self,
@@ -1719,172 +1262,44 @@ class WorkerRuntime:
         actor: str = "fde@local",
         max_steps: int = 4,
         max_concurrency: int = 4,
+        enable_mcp_readonly_tools: bool = False,
+        stream_tokens: bool = False,
+        run_docker_tests: bool = False,
+        docker_runner: str = "unittest",
+        docker_test_targets: list[str] | tuple[str, ...] = (),
         env: Mapping[str, str] | None = None,
         opener: Callable[..., Any] | None = None,
         distributed: bool | None = None,
     ) -> dict[str, Any]:
-        """批量/DAG 并行派发多个 AC 作业（第 0 层并发扇出，后续层按拓扑依赖自动接力）。"""
-        eid = store.validate_safe_id(engagement_id, "engagement_id")
-        target_ac_ids = list(ac_ids or [])
-        if not target_ac_ids:
-            ard = ac_worker._latest_ard_dict(self.data_dir, eid)
-            if not ard:
-                raise WorkerRuntimeError("ard_missing", f"Engagement {eid} 尚未创建 ARD，无法自动发现 AC 列表")
-            target_ac_ids = [
-                str(item.get("ac_id") or "").strip()
-                for item in (ard.get("acceptance") or [])
-                if isinstance(item, Mapping) and str(item.get("ac_id") or "").strip()
-            ]
-        layers = compute_ac_dag_layers(target_ac_ids, depends_on)
-        # 启动前校验所有 AC 在 ARD 中均存在，避免派发一半才报错
-        for layer in layers:
-            for cid in layer:
-                try:
-                    ac_worker.build_ac_context_bundle(self.data_dir, eid, cid)
-                except ac_worker.AcWorkerError as exc:
-                    raise WorkerRuntimeError(exc.code, str(exc)) from exc
-
-        batch_id = f"batch_{uuid.uuid4().hex[:12]}"
-        bounded_conc = max(1, min(int(max_concurrency), 8))
-        batch_state: dict[str, Any] = {
-            "batch_id": batch_id,
-            "engagement_id": eid,
-            "layers": layers,
-            "count": sum(len(layer) for layer in layers),
-            "max_concurrency": bounded_conc,
-            "status": "running",
-            "jobs_by_ac": {},
-            "run_ids": [],
-            "skipped_ac_ids": [],
-            "created_at": _now_iso(),
-            "finished_at": "",
-        }
-        with self._lock:
-            self._batches[batch_id] = batch_state
-
-        def _launch_layer(layer_acs: list[str]) -> list[dict[str, Any]]:
-            launched: list[dict[str, Any]] = []
-            for cid in layer_acs:
-                job = self.start_ac_job(
-                    eid,
-                    ac_id=cid,
-                    mode=mode,
-                    fde_role=fde_role,
-                    instruction=instruction,
-                    workspace=workspace,
-                    search_query=search_query,
-                    pinned_agent_id=pinned_agent_id,
-                    auto_ai_review=auto_ai_review,
-                    actor=actor,
-                    max_steps=max_steps,
-                    env=env,
-                    opener=opener,
-                    distributed=distributed,
-                )
-                launched.append(job)
-                with self._lock:
-                    batch_state["jobs_by_ac"][cid] = job
-                    batch_state["run_ids"].append(job["run_id"])
-            return launched
-
-        first_jobs = _launch_layer(layers[0])
-
-        if len(layers) == 1:
-            with self._lock:
-                batch_state["status"] = "dispatched"
-                self._batch_cond.notify_all()
-            return {
-                "batch_id": batch_id,
-                "engagement_id": eid,
-                "count": batch_state["count"],
-                "layers": layers,
-                "jobs": first_jobs,
-                "run_ids": [j["run_id"] for j in first_jobs],
-                "pending_ac_ids": [],
-            }
-
-        # 多层 DAG：后台轻量协调线程等待上一层全部成功（awaiting_review/completed）后再派发下一层
-        def _coordinate_dag() -> None:
-            current_layer_jobs = list(first_jobs)
-            try:
-                for next_layer in layers[1:]:
-                    layer_ok = True
-                    for job_item in current_layer_jobs:
-                        done = self.wait_for_job(eid, job_item["run_id"], timeout_s=300.0)
-                        with self._lock:
-                            batch_state["jobs_by_ac"][job_item["ac_id"]] = done
-                        if str(done.get("status") or "") not in ("awaiting_review", "completed"):
-                            layer_ok = False
-                    if not layer_ok or self._shutdown:
-                        with self._lock:
-                            rem = [cid for ly in layers[layers.index(next_layer) :] for cid in ly]
-                            batch_state["skipped_ac_ids"].extend(rem)
-                            batch_state["status"] = "failed"
-                            batch_state["finished_at"] = _now_iso()
-                            self._batch_cond.notify_all()
-                        return
-                    current_layer_jobs = _launch_layer(next_layer)
-
-                # 等待最后一层全部进入终态
-                final_ok = True
-                for job_item in current_layer_jobs:
-                    done = self.wait_for_job(eid, job_item["run_id"], timeout_s=300.0)
-                    with self._lock:
-                        batch_state["jobs_by_ac"][job_item["ac_id"]] = done
-                    if str(done.get("status") or "") not in ("awaiting_review", "completed"):
-                        final_ok = False
-                with self._lock:
-                    batch_state["status"] = "completed" if final_ok else "failed"
-                    batch_state["finished_at"] = _now_iso()
-                    self._batch_cond.notify_all()
-            except Exception as exc:  # noqa: BLE001
-                _LOGGER.warning("DAG 批量协调异常 batch_id=%s err=%s", batch_id, type(exc).__name__)
-                with self._lock:
-                    batch_state["status"] = "failed"
-                    batch_state["finished_at"] = _now_iso()
-                    self._batch_cond.notify_all()
-
-        threading.Thread(target=_coordinate_dag, name=f"bandi-dag-{batch_id[:10]}", daemon=True).start()
-        pending = [cid for ly in layers[1:] for cid in ly]
-        return {
-            "batch_id": batch_id,
-            "engagement_id": eid,
-            "count": batch_state["count"],
-            "layers": layers,
-            "jobs": first_jobs,
-            "run_ids": [j["run_id"] for j in first_jobs],
-            "pending_ac_ids": pending,
-        }
+        """批量/DAG 并行派发多个 AC 作业（委托 worker_dag 拓扑调度）。"""
+        return worker_dag.start_ac_batch_dag(
+            self,
+            engagement_id,
+            ac_ids=ac_ids,
+            depends_on=depends_on,
+            mode=mode,
+            fde_role=fde_role,
+            instruction=instruction,
+            workspace=workspace,
+            search_query=search_query,
+            pinned_agent_id=pinned_agent_id,
+            auto_ai_review=auto_ai_review,
+            actor=actor,
+            max_steps=max_steps,
+            max_concurrency=max_concurrency,
+            enable_mcp_readonly_tools=enable_mcp_readonly_tools,
+            stream_tokens=stream_tokens,
+            run_docker_tests=run_docker_tests,
+            docker_runner=docker_runner,
+            docker_test_targets=docker_test_targets,
+            env=env,
+            opener=opener,
+            distributed=distributed,
+        )
 
     def wait_for_batch(self, batch_id: str, *, timeout_s: float = 30.0) -> dict[str, Any]:
         """阻塞等待批量/DAG 作业全部进入终态（供测试与编排使用）。"""
-        deadline = time.monotonic() + max(0.1, float(timeout_s))
-        with self._lock:
-            state = self._batches.get(batch_id)
-            if state is None:
-                raise WorkerRuntimeError("not_found", f"批量作业不存在：{batch_id}")
-            eid = str(state["engagement_id"])
-            is_single_layer = len(state["layers"]) == 1
-
-        if is_single_layer:
-            with self._lock:
-                run_ids = list(state["run_ids"])
-            final_jobs = [self.wait_for_job(eid, rid, timeout_s=max(0.1, deadline - time.monotonic())) for rid in run_ids]
-            all_ok = all(str(j.get("status") or "") in ("awaiting_review", "completed") for j in final_jobs)
-            with self._lock:
-                for j in final_jobs:
-                    state["jobs_by_ac"][j["ac_id"]] = j
-                state["status"] = "completed" if all_ok else "failed"
-                state["finished_at"] = _now_iso()
-                return {**state, "jobs": final_jobs}
-
-        while time.monotonic() < deadline:
-            with self._lock:
-                if state["status"] in ("completed", "failed"):
-                    return {**state, "jobs": list(state["jobs_by_ac"].values())}
-                self._batch_cond.wait(timeout=0.05)
-        with self._lock:
-            return {**state, "jobs": list(state["jobs_by_ac"].values())}
+        return worker_dag.wait_for_batch_dag(self, batch_id, timeout_s=timeout_s)
 
     def shutdown(self, *, wait: bool = False) -> None:
         self._poller_stop.set()

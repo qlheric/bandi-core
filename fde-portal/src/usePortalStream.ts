@@ -120,6 +120,37 @@ export function usePortalStream(
           enterFallback()
           return
         }
+        if (failures === 1 && typeof window.fetch === 'function') {
+          const probeController = new AbortController()
+          const probeTimeoutId = window.setTimeout(() => probeController.abort(), 3_000)
+          window
+            .fetch('/api/portal/stream', {
+              method: 'GET',
+              credentials: 'same-origin',
+              headers: { Accept: 'text/event-stream' },
+              signal: probeController.signal,
+            })
+            .then((res) => {
+              const status = res.status
+              probeController.abort()
+              if (closed) return
+              if (status === 404 || status === 405 || status === 501) {
+                enterFallback()
+                return
+              }
+              reconnectTimer = window.setTimeout(connect, 1500)
+            })
+            .catch(() => {
+              /* 探测超时或网络抖动时按标准退避继续重连 */
+              if (!closed) {
+                reconnectTimer = window.setTimeout(connect, 1500)
+              }
+            })
+            .finally(() => {
+              window.clearTimeout(probeTimeoutId)
+            })
+          return
+        }
         const delayMs = Math.min(16_000, 1500 * 2 ** (failures - 1))
         reconnectTimer = window.setTimeout(connect, delayMs)
       }

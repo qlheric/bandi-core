@@ -1,8 +1,8 @@
-**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v4.0.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角企业级交付 OS：以第一性原理完成全栈百倍架构跃迁（**`v4.0.0`**），涵盖 **Rust `bandi-edge v3.0.0`（`521.5 KiB` / `< 650 KiB` / 0 外部 crate / `#![forbid(unsafe_code)]`）双物理隔离 `serve-stdio` 池与 5,000+ 文件多核检索**、**51/51 持久化域 100% PG16 + S3 零共享盘双活 3 表批读（`<= 3 SQL`）**、**全文件 SHA-256 锚定 `O(1)` 防篡改事件检查点**、**PgBouncer 安全 `EventBroker`（PG `LISTEN/NOTIFY` + 空闲 SSE 0 次 DB 查询）**、**原生 FastAPI `APIRouter` + 流式二进制归档 + Active-Active `SKIP LOCKED` 分布式作业与 DAG 批量 AC 扇出**、**KV-Cache 项目级逐字节一致前缀 + `local_executor` 接入受控 `wasm_sandbox_exec`/Keep-Alive/SSE 流式**、**单 RTT `/api/fde/bootstrap` + `/authority` + 组合级只读副驾 + `.br`/`.gz` + `304` 静态加速**、**零 `motion` 客户端门户（`84.08 kB` gzip，`postNavCls=0.0016`）**与**统一懒加载 `bandi` CLI**，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
+**班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（`v4.1.0`）** —— 同时服务**乙方交付团队**与**甲方治理/采购方**的双视角企业级交付 OS：在 `v4.0.0` 百倍架构底座之上完成实战闭环升级（**`v4.1.0`**），打通 **Day-1 混合源只读现场摸底（`field-discovery`：代码/Rust 符号/跨单位 SOP 冲突/无表头脏 CSV+JSONL/只读零副作用 SQLite Schema/防提示注入）**、**全 6 项 `v4.0` 引擎前端点亮与零 WAL 写放大实时 Token SSE 流（`TransientTokenHub`）**、**无痕沙箱可验证代码补丁提案引擎（`.git`-stripped 影子树 + Tier-0 AST/Rust/WASM + Opt-In Tier-1 非 root 只读隔离 Docker 单测 + 1 次自修，原仓零修改）**，叠加 **Rust `bandi-edge v3.0.0`（`521.5 KiB` / `< 650 KiB` / 0 外部 crate / `#![forbid(unsafe_code)]`）双物理隔离 `serve-stdio` 池**、**51/51 域 PG16 + S3 零共享盘双活 3 表批读（`<= 3 SQL`）**、**PgBouncer 安全 `EventBroker` 零空闲查询 SSE**、**零 `motion` 客户端门户（`84.20 kB` gzip）**与**统一懒加载 `bandi` CLI**，且**崩了能续、重复不会扣两次钱、未验真绝不假绿**。
 
 # 班底 · FDE 交付 OS 与执行内核（bandi-core）
 
-> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v4.0.0`）**。
+> 本仓是**纯净企业级 FDE 交付 OS 与执行内核**（原名 Agentwork V2）：以 `dispatch ⇄ run` 翻译层、八步交付门禁与治理底座为核心，升级为面向 Forward Deployed Engineer（FDE）交付团队与受监管私有化客户现场的 **双视角动态工作台 FDE 交付 OS（`v4.1.0`）**。
 > 完整版本演进见 [`CHANGELOG.md`](CHANGELOG.md)；品牌名「班底」；协议层历史名「点将台」仅存于冻结契约（`vendor/djt-contract`，**不改**）。
 > 快速体验：离线双击打开 [`docs/showcase/index.html`](docs/showcase/index.html)（交互展示页与策略仿真台）或 [`docs/showcase/architecture.html`](docs/showcase/architecture.html)（全屏架构图谱），或按 [`docs/showcase/demo-playbook.md`](docs/showcase/demo-playbook.md) 运行 5 分钟零外部客户数据现场 Demo。
 
@@ -20,10 +20,14 @@
 
 **明确不做**：通用 agent 框架、第二个 run 状态机、多租户公有云 SaaS 平台、自动向客户生产库执行 DDL/DML、或用主观 LLM Judge 替代确定性硬门。
 
-## 2. 当前版本与里程碑进度（`v4.0.0`）
+## 2. 当前版本与里程碑进度（`v4.1.0`）
 
-- **当前正式版本**：**`v4.0.0`**（2026-12-28，完成第一性原理百倍架构升级全部 Wave 0–3，完整演进记录与实测数据见 [`CHANGELOG.md`](CHANGELOG.md)）。
-- **最新里程碑跃迁（`v4.0.0` + `v3.6.1` + `v3.6.0` + `v3.5.0` + `v3.4.1` + `v3.4.0` + `v3.3.0` + `v3.2.0` + `v3.1.0` + `v3.0.0`）**：
+- **当前正式版本**：**`v4.1.0`**（2026-12-28，完成一线实战闭环 Wave 1–3、Claude + DSH 29 项双跨族红队加固清零与真机 RTX 5070 + Docker 盲盒遗留业务全链路实战，完整演进记录与实测数据见 [`CHANGELOG.md`](CHANGELOG.md)）。
+- **最新里程碑跃迁（`v4.1.0` + `v4.0.0` + `v3.6.1` + `v3.6.0` + `v3.5.0` + `v3.4.1` + `v3.4.0` + `v3.3.0` + `v3.2.0` + `v3.1.0` + `v3.0.0`）**：
+  - **`v4.1.0`（一线现场实战闭环 Wave 1–3 · 暗引擎点亮与零 WAL Token SSE · 无痕沙箱补丁提案 · Day-1 混合源摸底 · 真机 RTX 5070 + Docker 盲盒实战）**：
+    - **Wave 1 · 核心模块化瘦身、零 WAL 实时 Token SSE 与 `v4.0` 6 大暗引擎全量点亮**：`ac_worker.py`（1,466 → 647 行）与 `worker_runtime.py`（1,510 → 1,331 行）零破坏 Facade 拆分；新增进程内有界 `TransientTokenHub` + `ThrottledTokenForwarder`（80ms 节流合并 + 跨片截留窗密钥/PII 脱敏 + `after_tseq` 去重 + **0 行 DB WAL 写放大**）；贯通 `enable_mcp_readonly_tools` 全链路策略钳制；在 `fde-ui` 点亮组合级只读副驾、DAG 批量 AC 扇出、实时 Token 流式终端、MCP 只读开关、EventBroker/分布式队列态势及 64 KiB 流式二进制诊断包下载；
+    - **Wave 2 · 沙箱化可验证代码补丁提案引擎（`v2/fde/patch_sandbox.py` + `LocalPatchProposalAdapter` + `PatchDiffViewer.tsx`）**：`.git`-stripped 洁净临时影子树零污染原仓（拦截符号链接/NTFS Junction/敏感后缀），支持严格唯一匹配 SEARCH/REPLACE 与 1 次模型自修；Tier-0 零宿主机 RCE（AST 污点/别名/SQL/`AT-04`/`subprocess` 核验 + Rust 新增行 PII/注入扫描 + 符号影响面 + 可选 WASM）；Opt-In Tier-1 强隔离 Docker 单测（`--user 65534:65534 --network=none --read-only --cap-drop=ALL` + 镜像白名单 + 拒 `Ran 0 tests` 伪绿）；复用 `ac_run_artifacts` BlobStore（0 新增 PG 表）与读时 SHA-256 防篡改验真；同步修复 `fde-portal` SSE 探测 501 重试风暴；
+    - **Wave 3 · Day-1 混合源只读现场摸底（`v2/fde/field_discovery.py` + `bandi discover` + `QuickDeliveryWizard`）与双红队盲盒真机实战**：`repo_intake` 扩至 5,000/10,000 文件并接入 Rust 多核符号摘要与子句绑定跨单位 SOP 指标冲突检测；四通道混合源只读摸底（代码/符号/SOP 冲突 + 无表头脏 CSV/JSONL 全行匿名化与单文件容错隔离 + `mode=ro&immutable=1` 零 `-wal`/`-shm` 副作用 SQLite Schema/行数 + 文档/代码提示注入告警），`apply=True` 加锁增量入账且**绝不自动锁版 ARD**；完成 Claude（16/16）+ DeepSeek Harness（13/13）共 29 项双跨族红队清零，并在 DSH 独立构建的医药冷链与财务对账盲盒遗留仓上一次性跑通真机 RTX 5070 `qwen3:8b` + 真 Docker `15/15` 单测通过 + 原仓 0 字节改动 + 四眼签收 + Rust 离线验签全闭环。
   - **`v4.0.0`（第一性原理百倍架构跃迁 Wave 1–3 · Rust `bandi-edge v3.0.0` 双隔离池 · 51 域 3 表批读 · 原生异步/事件总线/分布式队列 · 零 `motion` 门户与懒加载 `bandi` CLI）**：
     - **Wave 1 · 边缘加速与存储引擎重构**：Rust `bandi-edge v3.0.0`（0 外部 crate / `#![forbid(unsafe_code)]` / `521.5 KiB < 650 KiB` / 28 离线单测）新增长度前缀二进制 `serve-stdio` 物理双隔离池（`_SCAN_POOL` vs `_WASM_POOL`）与 5,000+ 文件多核 `search-workspace`/`list-symbols`/D-031 `hash-fingerprint`；51 域 HA 3 表批读 `scoped_read_batch` 将 `portfolio`/`detail` 由 `1,501–3,601 SQL` 压至 **`<= 3 SQL`**；File-First 全文件 SHA-256 锚定 `O(1)` 防篡改检查点（第 0 行篡改 100% fail-closed）与 PG 不可变触发器探测；分片锁 + CAS 16 次指数抖动退避；S3 Keep-Alive 连接池 + `cryptography` RS256 缓存 + `team_auth` O(1) 令牌索引；
     - **Wave 2 · 原生异步、事件总线、分布式执行与 AI 引擎提速**：新增 PgBouncer 安全 `EventBroker`（专用非池化 `PG LISTEN/NOTIFY` + 共享退避降级 + 断连 `resync` 零丢事件，空闲 SSE **0 次 DB 查询**、跨 Pod 推流 p99 `< 10 ms`）；核心热点路由迁入原生 FastAPI `APIRouter` 并支持 64 KiB 流式二进制 `support-bundle`/`verify-archive` 与有界派单线程池；`WorkerRuntime` 接通 Active-Active `SKIP LOCKED` 分布式队列（40 作业双 Pod 0 双领、跨 Pod 瞬时取消、R4 过期租约仅标 `interrupted` 绝不自动重试）与 Kahn 拓扑校验 DAG 批量 AC 扇出；`ac_worker` 构造项目级 100% 逐字节一致 KV-Cache 前缀、`local_executor` 策略收口接入 `mcp_readonly_host`/`wasm_sandbox_exec` + 单轮并发 `tool_calls` + Keep-Alive 复用 + `stream=True` SSE 流式回调；并行加速 `eval_evidence` 与 `operate_patrol`；
@@ -89,7 +93,7 @@
   - **`v2.0.0`**：新增独立侧挂四层业务上下文与三态台账（`v2/fde/context_ledger.py`）、严格只读零抄表仓库摄取引擎（`v2/fde/repo_intake.py` + `fde intake-repo`）与上下文约束 AC 级 AI 员工执行复核晋升闭环（`v2/fde/ac_worker.py`）。
   - **`v1.11.0`**：架构减肥与 `D-041` 终局剪脐带——抽出零前 FDE 1.0 遗留依赖的独立 FDE + Portal 运行时（`v2/fde/http_app.py` + `scripts/fde_server.py`），合规证据包 `export-compliance-pack` 与 `verify_l3_acceptance_file` 实时联动并加固防伪验真。
   - **`v1.10.0`**：补齐带 SoD 与证据哈希绑定的双轨 L3 独立复核签认入口（`db_replay` / `domain_replay`），双前端升级原生 `<dialog>` 模态体系与甲方采管全 UI 闭环 + `.json` 本地文件直传。
-- **全仓实测基准**：本仓持续执行单元测试、契约一致性（`48/48`）、`tests/conformance/`、`tests/integration/`、真机 Chrome E2E、双前端 gzip 预算、Rust 离线单测、隔离 Docker PG16 多进程混沌加压实战、Headless Chromium CDP 视觉/移动端审计与八步安全门禁；最新 `v3.4.0` 完整验证记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+- **全仓实测基准**：本仓持续执行单元测试、契约一致性（`48/48`）、`tests/conformance/`、`tests/integration/`、真机 Chrome E2E、双前端 gzip 预算、Rust 离线单测、隔离 Docker PG16 多进程混沌加压实战、Headless Chromium CDP 视觉/移动端审计与八步安全门禁；最新 `v4.1.0` 完整验证记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 | 里程碑 | 核心交付能力 |
 |---|---|
