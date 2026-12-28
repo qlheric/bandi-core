@@ -317,9 +317,42 @@ export async function startAcJob(
     pinned_agent_id?: string
     external_receipt?: Record<string, unknown>
     auto_ai_review?: boolean
+    enable_mcp_readonly_tools?: boolean
+    stream_tokens?: boolean
   },
 ): Promise<{ job: AcWorkerJob; run_id: string }> {
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/jobs`, input)
+}
+
+export interface AcBatchDispatchResponse {
+  batch_id: string
+  engagement_id: string
+  count: number
+  layers: string[][]
+  jobs: AcWorkerJob[]
+  run_ids: string[]
+  pending_ac_ids: string[]
+}
+
+export async function startAcBatchJobs(
+  id: string,
+  input: {
+    ac_ids?: string[]
+    depends_on?: Record<string, string[]>
+    mode: 'deterministic_workspace_check' | 'local_readonly_loop'
+    fde_role?: string
+    instruction?: string
+    workspace?: string
+    search_query?: string
+    pinned_agent_id?: string
+    auto_ai_review?: boolean
+    max_steps?: number
+    max_concurrency?: number
+    enable_mcp_readonly_tools?: boolean
+    stream_tokens?: boolean
+  },
+): Promise<AcBatchDispatchResponse> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/batch`, input)
 }
 
 export async function listAcJobs(id: string): Promise<{ jobs: AcWorkerJob[] }> {
@@ -474,11 +507,44 @@ export interface CopilotAnswer {
   answered_at: string
 }
 
+export interface PortfolioCopilotAnswer {
+  schema_version: string
+  scope: string
+  engine: string
+  llm_required: boolean
+  intent: string
+  write_action_blocked: boolean
+  projects_count: number
+  question_scrubbed: string
+  answer: string
+  citations: CopilotCitation[]
+  suggested_actions: Array<{
+    action_id: string
+    label: string
+    engagement_id?: string
+    target_view?: 'overview' | 'ard' | 'evidence' | 'admin'
+    reason: string
+    requires_human_confirm: boolean
+  }>
+  actor: string
+  answered_at: string
+}
+
 export async function askFdeCopilot(
   id: string,
   question: string,
 ): Promise<{ copilot: CopilotAnswer }> {
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/copilot/ask`, { question })
+}
+
+export async function askPortfolioCopilot(
+  question: string,
+  options?: { use_local_llm?: boolean },
+): Promise<{ copilot: PortfolioCopilotAnswer }> {
+  return postJson('/api/fde/portfolio/copilot/ask', {
+    question,
+    use_local_llm: Boolean(options?.use_local_llm),
+  })
 }
 
 export async function intakeDocument(

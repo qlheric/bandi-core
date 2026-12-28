@@ -40,6 +40,7 @@ from v2.fde import preflight as fde_preflight_mod
 from v2.fde import repository as fde_repo_mod
 from v2.fde import team_auth as team_auth_mod
 from v2.fde import wasm_sandbox as fde_wasm_mod
+from v2.fde import worker_dag as fde_worker_dag_mod
 
 from . import deps
 
@@ -119,6 +120,9 @@ async def ha_status_route(
             "storage": storage_info,
             "ha_domain_coverage": storage_info.get("ha_domain_coverage"),
             "event_broker": broker.status(),
+            "distributed_worker": fde_worker_dag_mod.build_distributed_worker_status(
+                data_dir, getattr(app, "_worker_runtime", None)
+            ),
             "injection_guard": {
                 **otel_genai_metrics.METRICS.injection_guard_summary(),
                 "edge_engine": edge_info.get("engine", "python_fallback"),

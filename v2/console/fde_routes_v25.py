@@ -186,6 +186,7 @@ def serve_system_ha_status(handler: Any) -> None:
     """`GET /api/fde/system/ha-status` —— 返回存储后端、全域零共享盘覆盖账、事件总线、防注入遥测、WASM 沙箱与宿主机体检态势。"""
     from v2.fde import event_broker as _event_broker
     from v2.fde import otel_genai_metrics as _otel_metrics
+    from v2.fde import worker_dag as _worker_dag
 
     data_dir = Path(handler.app.data_dir)
     storage_info = fde_repo_mod.storage_backend_status(data_dir)
@@ -195,6 +196,9 @@ def serve_system_ha_status(handler: Any) -> None:
             "storage": storage_info,
             "ha_domain_coverage": storage_info.get("ha_domain_coverage"),
             "event_broker": _event_broker.get_event_broker(data_dir).status(),
+            "distributed_worker": _worker_dag.build_distributed_worker_status(
+                data_dir, getattr(handler.app, "_worker_runtime", None)
+            ),
             "injection_guard": {
                 **_otel_metrics.METRICS.injection_guard_summary(),
                 "edge_engine": fde_edge_mod.edge_status().get("engine", "python_fallback"),

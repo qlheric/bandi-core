@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type React from 'react'
-import { askFdeCopilot } from '../api'
+import { askFdeCopilot, askPortfolioCopilot } from '../api'
 import type { CopilotAnswer, CopilotSuggestedAction } from '../api'
 import { SlideOverSheet } from './SlideOverSheet'
 import { errorText } from './shared'
@@ -31,6 +31,7 @@ export function FdeCopilotDrawer({
   onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
 }) {
   const inputId = useId()
+  const [scope, setScope] = useState<'engagement' | 'portfolio'>('engagement')
   const [question, setQuestion] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
@@ -49,8 +50,9 @@ export function FdeCopilotDrawer({
 
   const runAsk = (text: string) => {
     const clean = text.trim()
-    if (!clean || busy || !engagementId) return
+    if (!clean || busy || (scope === 'engagement' && !engagementId)) return
     const targetEid = engagementId
+    const targetScope = scope
     const seq = ++reqSeqRef.current
     setBusy(true)
     setErr('')
@@ -61,14 +63,35 @@ export function FdeCopilotDrawer({
         setErr('副驾诊断响应超时，请稍后重试。')
       }
     }, 15_000)
-    askFdeCopilot(targetEid, clean)
+    const req =
+      targetScope === 'portfolio'
+        ? askPortfolioCopilot(clean).then((res) => ({
+            copilot: {
+              schema_version: res.copilot.schema_version,
+              engagement_id: 'portfolio',
+              engine: res.copilot.engine,
+              llm_required: res.copilot.llm_required,
+              data_level: `组合(${res.copilot.projects_count}项)`,
+              intent: res.copilot.intent,
+              write_action_blocked: res.copilot.write_action_blocked,
+              question_scrubbed: res.copilot.question_scrubbed,
+              answer: res.copilot.answer,
+              citations: res.copilot.citations,
+              suggested_actions: [],
+              quick_prompts: [],
+              actor: res.copilot.actor,
+              answered_at: res.copilot.answered_at,
+            } satisfies CopilotAnswer,
+          }))
+        : askFdeCopilot(targetEid, clean)
+    req
       .then((res) => {
-        if (reqSeqRef.current !== seq || activeEidRef.current !== targetEid) return
+        if (reqSeqRef.current !== seq || (targetScope === 'engagement' && activeEidRef.current !== targetEid)) return
         setHistory((prev) => [res.copilot, ...prev].slice(0, 12))
         setQuestion('')
       })
       .catch((cause: unknown) => {
-        if (reqSeqRef.current !== seq || activeEidRef.current !== targetEid) return
+        if (reqSeqRef.current !== seq || (targetScope === 'engagement' && activeEidRef.current !== targetEid)) return
         setErr(errorText(cause))
       })
       .finally(() => {
@@ -122,6 +145,24 @@ export function FdeCopilotDrawer({
       onClose={onClose}
     >
       <div className="copilot-shell" data-testid="fde-copilot-panel">
+        <div className="ops-actions mb-xs" role="group" aria-label="副驾作用域">
+          <button
+            type="button"
+            className={`admin-btn ${scope === 'engagement' ? 'admin-btn--primary' : ''}`}
+            onClick={() => setScope('engagement')}
+            data-testid="copilot-scope-engagement"
+          >
+            当前项目（{customer || engagementId || '未选'}）
+          </button>
+          <button
+            type="button"
+            className={`admin-btn ${scope === 'portfolio' ? 'admin-btn--primary' : ''}`}
+            onClick={() => setScope('portfolio')}
+            data-testid="copilot-scope-portfolio"
+          >
+            跨项目全局组合
+          </button>
+        </div>
         <div className="copilot-prompts" role="group" aria-label="快捷诊断问题">
           {DEFAULT_PROMPTS.map((item) => (
             <button

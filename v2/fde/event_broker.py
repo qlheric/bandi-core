@@ -24,6 +24,7 @@ import time
 from typing import Any, Callable, Mapping
 
 EVENT_CHANNEL = "bandi_events"
+_LISTEN_BANDI_EVENTS_SQL = "LISTEN bandi_events"
 FORCE_FALLBACK_ENV = "BANDI_EVENT_BROKER_FORCE_FALLBACK"
 RETRY_BASE_S_ENV = "BANDI_EVENT_BROKER_RETRY_S"
 FALLBACK_MIN_S_ENV = "BANDI_EVENT_BROKER_FALLBACK_MIN_S"
@@ -303,9 +304,9 @@ class EventBroker:
             conn = pg_schema._default_pg_connect(self._pg_dsn)
         try:
             conn.autocommit = True
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
             # 某些自定义测试连接对象不支持 autocommit 属性，后续 LISTEN 若失败则走降级
-            pass
+            _LOGGER.debug("设置 LISTEN 连接 autocommit 失败 err=%s", type(exc).__name__)
         return conn
 
     def _pg_listener_loop(self) -> None:
@@ -317,7 +318,7 @@ class EventBroker:
             try:
                 conn = self._open_listen_conn()
                 with conn.cursor() as cur:
-                    cur.execute(f"LISTEN {EVENT_CHANNEL}")
+                    cur.execute(_LISTEN_BANDI_EVENTS_SQL)
                 with self._lock:
                     prev_mode = self._mode
                     self._mode = "pg_listen"
@@ -596,11 +597,18 @@ def get_event_broker_for_repo(repo: Any) -> EventBroker:
         return broker
 
 
-def publish_run_update(data_dir: Path | str, engagement_id: str, run_id: str, *, seq: int = 0) -> None:
-    """本地发布 AC 作业步进或状态变更事件（零异常外泄）。"""
+def publish_run_update(
+    data_dir: Path | str,
+    engagement_id: str,
+    run_id: str,
+    *,
+    seq: int = 0,
+    kind: str = "job",
+) -> None:
+    """本地发布 AC 作业步进、状态变更或瞬时 Token 唤醒事件（零异常外泄，不写入数据库）。"""
     try:
         broker = get_event_broker(data_dir)
-        meta = {"s": int(seq)} if seq else {"k": "job"}
+        meta = {"s": int(seq)} if seq else {"k": str(kind or "job")[:24]}
         broker.publish_local(f"run:{engagement_id}:{run_id}", meta)
     except Exception as exc:  # noqa: BLE001
         _LOGGER.debug("publish_run_update 失败 err=%s", type(exc).__name__)

@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type React from 'react'
 import {
-  createSystemSupportBundle,
   decideMcpProposal,
+  downloadSupportBundleBinary,
   getA2aAgentCard,
   getMcpInvocations,
   getSystemHaStatus,
@@ -11,8 +11,9 @@ import {
   rebuildSystemIndex,
   recordTrailReview,
   runSystemBackupDrill,
-  verifySystemArchive,
+  verifySystemArchiveBinary,
 } from '../api'
+import type { BinarySupportBundleResult } from '../api'
 import { GUIDED_TOOLTIPS, type UiMode } from '../copy/plainLanguage'
 import { errorText, Panel } from './shared'
 import type {
@@ -21,7 +22,6 @@ import type {
   EngagementSummary,
   HaSystemStatus,
   McpInvocationsResponse,
-  SupportBundleResponse,
   SystemBackupDrillResponse,
   SystemIndexStatusResponse,
   TrailReviewRecord,
@@ -29,25 +29,9 @@ import type {
 
 type OpsTab = 'dr' | 'mcp' | 'trail' | 'edge' | 'index'
 
-const MAX_VERIFY_FILE_BYTES = 11 * 1024 * 1024
+const MAX_VERIFY_FILE_BYTES = 12 * 1024 * 1024
 
-function bytesToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer)
-  const chunk = 0x8000
-  let binary = ''
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
-  }
-  return window.btoa(binary)
-}
-
-function triggerBase64ZipDownload(filename: string, b64: string): void {
-  const binary = window.atob(b64)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i)
-  }
-  const blob = new Blob([bytes], { type: 'application/zip' })
+function triggerBlobDownload(filename: string, blob: Blob): void {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -106,10 +90,10 @@ export function OpsObservabilityPanel({
   const [a2aBusy, setA2aBusy] = useState(false)
   const [a2aErr, setA2aErr] = useState('')
 
-  // 4) Rust Edge Support Bundle & Offline Archive Verify
+  // 4) Rust Edge Support Bundle & Offline Archive Verify (Binary Stream)
   const [sbBusy, setSbBusy] = useState(false)
   const [sbErr, setSbErr] = useState('')
-  const [sbRes, setSbRes] = useState<SupportBundleResponse['support_bundle'] | null>(null)
+  const [sbRes, setSbRes] = useState<BinarySupportBundleResult | null>(null)
   const [verifyBusy, setVerifyBusy] = useState(false)
   const [verifyErr, setVerifyErr] = useState('')
   const [verifyRes, setVerifyRes] = useState<ArchiveVerifyResponse | null>(null)
@@ -247,10 +231,10 @@ export function OpsObservabilityPanel({
     if (sbBusy) return
     setSbBusy(true)
     setSbErr('')
-    createSystemSupportBundle({ sign: true })
-      .then((res) => {
-        setSbRes(res.support_bundle)
-        triggerBase64ZipDownload(res.filename, res.content_base64)
+    downloadSupportBundleBinary({ sign: true })
+      .then(({ blob, meta }) => {
+        setSbRes(meta)
+        triggerBlobDownload(meta.filename, blob)
       })
       .catch((cause: unknown) => setSbErr(errorText(cause)))
       .finally(() => setSbBusy(false))
@@ -261,15 +245,13 @@ export function OpsObservabilityPanel({
     ev.target.value = ''
     if (!file) return
     if (file.size === 0 || file.size > MAX_VERIFY_FILE_BYTES) {
-      setVerifyErr('归档体积须在 1 字节至 11 MiB 之间（适配 Base64 传输上限）')
+      setVerifyErr('归档体积须在 1 字节至 12 MiB 之间（二进制分块流式上传）')
       return
     }
     setVerifyBusy(true)
     setVerifyErr('')
     setVerifyRes(null)
-    file
-      .arrayBuffer()
-      .then((buf) => verifySystemArchive({ filename: file.name, content_base64: bytesToBase64(buf) }))
+    verifySystemArchiveBinary(file)
       .then((res) => setVerifyRes(res))
       .catch((cause: unknown) => setVerifyErr(errorText(cause)))
       .finally(() => setVerifyBusy(false))
@@ -415,6 +397,40 @@ export function OpsObservabilityPanel({
                   {haStatus.edge_doctor?.summary.warned ?? 0} / 失败 {haStatus.edge_doctor?.summary.failed ?? 0}
                 </p>
               </div>
+              {haStatus.event_broker && (
+                <div className="ops-card" data-testid="ops-event-broker-card">
+                  <strong>EventBroker 实时事件总线（PgBouncer 安全）</strong>
+                  <div className="ops-chips">
+                    <span className="pill pill--ok">传输模式：{haStatus.event_broker.mode}</span>
+                    <span className="pill">活跃订阅：{haStatus.event_broker.active_subscribers}</span>
+                    <span className="pill">本地推送：{haStatus.event_broker.local_publishes}</span>
+                    <span className="pill">PG 通知：{haStatus.event_broker.pg_notifications_received}</span>
+                  </div>
+                  <p className="note">
+                    通道：<code>{haStatus.event_broker.channel}</code> · 降级切换 {haStatus.event_broker.fallback_activations} 次 · 重连{' '}
+                    {haStatus.event_broker.reconnects} 次
+                  </p>
+                </div>
+              )}
+              {haStatus.distributed_worker && (
+                <div className="ops-card" data-testid="ops-distributed-worker-card">
+                  <strong>分布式 Worker 队列与瞬时 Token 缓冲</strong>
+                  <div className="ops-chips">
+                    <span className={`pill ${haStatus.distributed_worker.enabled ? 'pill--ok' : ''}`}>
+                      模式：{haStatus.distributed_worker.mode}
+                    </span>
+                    <span className="pill">最大并发：{haStatus.distributed_worker.max_workers}</span>
+                    <span className="pill">排队/运行：{haStatus.distributed_worker.queued_jobs}/{haStatus.distributed_worker.running_jobs}</span>
+                    <span className="pill">
+                      Token 活跃流：{haStatus.distributed_worker.token_stream?.active_runs ?? 0}
+                    </span>
+                  </div>
+                  <p className="note">
+                    拉取器：{haStatus.distributed_worker.poller_running ? '运行中' : '未启用'} · 在途作业：
+                    {haStatus.distributed_worker.local_inflight + haStatus.distributed_worker.poller_inflight}
+                  </p>
+                </div>
+              )}
               {(() => {
                 const cov = haStatus.ha_domain_coverage ?? haStatus.storage.ha_domain_coverage
                 if (!cov) return null
@@ -834,10 +850,11 @@ export function OpsObservabilityPanel({
           {sbErr && <p className="inline-err" role="alert">{sbErr}</p>}
           {sbRes && (
             <div className="ops-verdict is-ok" data-testid="ops-support-bundle-result">
-              <strong>✓ 已导出（引擎：{sbRes.engine}）</strong>
+              <strong>✓ 已导出（引擎：{sbRes.engine} · 通道：{sbRes.transport}）</strong>
               <p className="note">
-                文件 {sbRes.file_count} 个 · 脱敏 {sbRes.redacted_lines} 行 · HMAC 签名：
-                {sbRes.signed ? `已签名 (${sbRes.hmac_alg})` : '未配置专用密钥（仅 SHA-256 清单）'}
+                文件 {sbRes.filename} · {Math.max(1, Math.round(sbRes.bytes / 1024))} KiB · SHA-256{' '}
+                <code>{sbRes.sha256 ? `${sbRes.sha256.slice(0, 14)}…` : '—'}</code> · HMAC 签名：
+                {sbRes.signed ? `已签名${sbRes.hmac_alg ? ` (${sbRes.hmac_alg})` : ''}` : '未配置专用密钥（仅 SHA-256 清单）'}
               </p>
             </div>
           )}

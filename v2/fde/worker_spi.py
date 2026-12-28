@@ -114,6 +114,8 @@ class WorkerTaskSpec:
     system_prompt: str = ""
     data_dir: Path | None = None
     enable_mcp_readonly_tools: bool = False
+    stream_tokens: bool = False
+    on_token: Callable[[str], None] | None = None
 
 
 @dataclass
@@ -458,6 +460,8 @@ class LocalModelReadonlyAdapter:
                 data_dir=spec.data_dir,
                 engagement_id=spec.engagement_id,
                 enable_mcp_readonly_tools=bool(spec.enable_mcp_readonly_tools),
+                stream=bool(spec.stream_tokens),
+                on_token=spec.on_token if spec.stream_tokens else None,
                 env=spec.env,
                 opener=spec.opener,
             )

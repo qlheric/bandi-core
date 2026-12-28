@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import { decideMcpProposal, getMcpInvocations, getPortfolioSummary } from '../api'
+import { askPortfolioCopilot, decideMcpProposal, getMcpInvocations, getPortfolioSummary } from '../api'
+import type { PortfolioCopilotAnswer } from '../api'
 import { DataBadge, EmptyState, errorText, internalLabel, pendingGateLabels } from '../components/shared'
 import { WorkspaceModule } from '../components/WorkspaceModule'
 import { NumberTicker } from '../motion/NumberTicker'
@@ -182,6 +183,25 @@ export function AttentionInboxView({
   const [mcpBusyId, setMcpBusyId] = useState('')
   const [mcpFeedback, setMcpFeedback] = useState('')
   const [mcpErr, setMcpErr] = useState('')
+  const [copilotQ, setCopilotQ] = useState('')
+  const [copilotUseLlm, setCopilotUseLlm] = useState(false)
+  const [copilotBusy, setCopilotBusy] = useState(false)
+  const [copilotErr, setCopilotErr] = useState('')
+  const [copilotAns, setCopilotAns] = useState<PortfolioCopilotAnswer | null>(null)
+
+  const runPortfolioAsk = (text: string) => {
+    const clean = text.trim()
+    if (!clean || copilotBusy) return
+    setCopilotBusy(true)
+    setCopilotErr('')
+    askPortfolioCopilot(clean, { use_local_llm: copilotUseLlm })
+      .then((res) => {
+        setCopilotAns(res.copilot)
+        setCopilotQ('')
+      })
+      .catch((cause: unknown) => setCopilotErr(errorText(cause)))
+      .finally(() => setCopilotBusy(false))
+  }
 
   const refreshPendingProposals = () => {
     setMcpLoadErr('')
@@ -257,6 +277,109 @@ export function AttentionInboxView({
           <small>交付与运营门禁均已就绪</small>
         </div>
       </div>
+
+      <WorkspaceModule
+        testId="inbox-portfolio-copilot"
+        title="全局组合 FDE 副驾（跨项目只读诊断 · R3 零直写）"
+        kicker="PORTFOLIO COPILOT · 离线零幻觉"
+        state="calm"
+        badge={copilotAns ? `${copilotAns.projects_count} 个项目` : '零 LLM 可用'}
+        badgeTone="ok"
+        summary="一句中文排查全组合阻塞排名、高风险门禁与周报摘要；可选开启本地隔离模型润色"
+      >
+        <div className="ops-actions mb-xs">
+          <button
+            type="button"
+            className="ghost-btn"
+            disabled={copilotBusy}
+            onClick={() => runPortfolioAsk('列出当前最紧迫的跨项目阻塞项与优先处理顺序')}
+            data-testid="inbox-copilot-quick-blockers"
+          >
+            全组合阻塞排名
+          </button>
+          <button
+            type="button"
+            className="ghost-btn"
+            disabled={copilotBusy}
+            onClick={() => runPortfolioAsk('汇总所有项目的门禁健康度与高风险预警')}
+          >
+            高风险门禁排查
+          </button>
+          <button
+            type="button"
+            className="ghost-btn"
+            disabled={copilotBusy}
+            onClick={() => runPortfolioAsk('生成一份面向管理层的跨项目中文交付周报摘要')}
+          >
+            管理层周报摘要
+          </button>
+        </div>
+        <form
+          className="ops-actions"
+          onSubmit={(e) => {
+            e.preventDefault()
+            runPortfolioAsk(copilotQ)
+          }}
+        >
+          <input
+            type="text"
+            className="ops-inline-input"
+            value={copilotQ}
+            onChange={(e) => setCopilotQ(e.target.value)}
+            placeholder="例如：哪些项目验收覆盖率偏低或有逾期紧急复盘？"
+            disabled={copilotBusy}
+            data-testid="inbox-copilot-input"
+          />
+          <label className="inline-check">
+            <input
+              type="checkbox"
+              checked={copilotUseLlm}
+              onChange={(e) => setCopilotUseLlm(e.target.checked)}
+            />
+            <span>本地模型润色</span>
+          </label>
+          <button
+            type="submit"
+            className="admin-btn admin-btn--primary"
+            disabled={copilotBusy || !copilotQ.trim()}
+            data-testid="inbox-copilot-submit"
+          >
+            {copilotBusy ? '诊断中…' : '组合诊断'}
+          </button>
+        </form>
+        {copilotErr && <p className="inline-err mt-xs" role="alert">{copilotErr}</p>}
+        {copilotAns && (
+          <div className="ops-card mt-xs" data-testid="inbox-copilot-answer">
+            <div className="row-between">
+              <span className="mono muted">
+                引擎：{copilotAns.engine} · 覆盖 {copilotAns.projects_count} 个项目
+                {copilotAns.write_action_blocked ? ' · R3 写拦截' : ''}
+              </span>
+            </div>
+            <pre className="copilot-answer" style={{ maxHeight: 200, overflowY: 'auto' }}>
+              {copilotAns.answer}
+            </pre>
+            {copilotAns.suggested_actions.length > 0 && (
+              <div className="ops-chips mt-xs">
+                {copilotAns.suggested_actions.slice(0, 4).map((act) => (
+                  <button
+                    key={act.action_id}
+                    type="button"
+                    className="admin-btn"
+                    onClick={() => {
+                      if (act.engagement_id) {
+                        onJump(act.engagement_id, act.target_view || 'overview')
+                      }
+                    }}
+                  >
+                    {act.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </WorkspaceModule>
 
       <WorkspaceModule
         testId="inbox-needs-you"

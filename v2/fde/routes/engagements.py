@@ -446,6 +446,8 @@ async def start_ac_batch_route(
                 actor=deps.authenticated_actor_identity(actor),
                 max_steps=max_steps,
                 max_concurrency=max_conc,
+                enable_mcp_readonly_tools=fde_v20._parse_bool(data.get("enable_mcp_readonly_tools"), default=False),
+                stream_tokens=fde_v20._parse_bool(data.get("stream_tokens"), default=False),
             )
         except (
             fde_ac_worker_mod.AcWorkerError,

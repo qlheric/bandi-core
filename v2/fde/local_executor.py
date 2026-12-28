@@ -886,13 +886,14 @@ def run_local_readonly_tool_loop(
         if remaining <= 0.0:
             raise LocalExecutorError("timeout_exceeded", f"本地只读工具循环超过总时限 {deadline_s:.1f}s")
 
+        effective_stream = bool(stream or on_token is not None)
         req_body: dict[str, Any] = {
             "model": cfg["model"],
             "messages": messages,
             "tools": active_tool_schemas,
             "tool_choice": "auto",
             "temperature": 0.0,
-            "stream": bool(stream),
+            "stream": effective_stream,
         }
         if cfg.get("reasoning_effort"):
             req_body["reasoning_effort"] = cfg["reasoning_effort"]
@@ -902,7 +903,7 @@ def run_local_readonly_tool_loop(
             timeout_s=min(float(cfg["timeout_s"]), max(0.5, remaining)),
             opener=opener,
             env=environ,
-            stream=bool(stream),
+            stream=effective_stream,
             on_token=on_token,
         )
         if payload.get("model"):

@@ -232,6 +232,36 @@ export interface HaDomainCoverageReport {
   domains?: HaDomainEntry[]
 }
 
+export interface EventBrokerStatus {
+  mode: 'local_memory' | 'pg_listen' | 'adaptive_poller_fallback' | string
+  channel: string
+  pg_enabled: boolean
+  active_subscribers: number
+  local_publishes: number
+  pg_notifications_received: number
+  fallback_activations: number
+  reconnects: number
+  last_error: string
+}
+
+export interface DistributedWorkerStatus {
+  enabled: boolean
+  env_flag_enabled: boolean
+  ha_backend_active: boolean
+  mode: 'skip_locked_distributed' | 'ha_local_pool' | 'local_thread_pool' | string
+  max_workers: number
+  worker_id: string
+  poller_running: boolean
+  poller_inflight: number
+  local_inflight: number
+  queued_jobs: number
+  running_jobs: number
+  token_stream?: {
+    active_runs: number
+    buffered_chunks: number
+  }
+}
+
 export interface HaSystemStatus {
   storage: {
     active_backend: 'file' | 'postgres' | string
@@ -262,6 +292,8 @@ export interface HaSystemStatus {
     ha_domain_coverage?: HaDomainCoverageReport | null
   }
   ha_domain_coverage?: HaDomainCoverageReport | null
+  event_broker?: EventBrokerStatus | null
+  distributed_worker?: DistributedWorkerStatus | null
   injection_guard?: InjectionGuardStatus | null
   wasm_sandbox: NonNullable<EdgeSystemStatus['wasm_sandbox']>
   edge_doctor?: {

@@ -904,6 +904,8 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
                 max_concurrency=_parse_int(
                     data.get("max_concurrency"), "max_concurrency", default=4, low=1, high=8, err_cls=fde_worker_rt_mod.WorkerRuntimeError
                 ),
+                enable_mcp_readonly_tools=_parse_bool(data.get("enable_mcp_readonly_tools"), default=False),
+                stream_tokens=_parse_bool(data.get("stream_tokens"), default=False),
             ),
             after_fn=lambda res: {"batch_id": res["batch_id"], "count": res["count"], "layers": len(res["layers"])},
             response_fn=lambda res: res,
@@ -938,6 +940,8 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
                 max_steps=_parse_int(
                     data.get("max_steps"), "max_steps", default=4, low=1, high=12, err_cls=fde_worker_rt_mod.WorkerRuntimeError
                 ),
+                enable_mcp_readonly_tools=_parse_bool(data.get("enable_mcp_readonly_tools"), default=False),
+                stream_tokens=_parse_bool(data.get("stream_tokens"), default=False),
             ),
             after_fn=lambda job: {"run_id": job["run_id"], "status": job["status"]},
             response_fn=lambda job: {"job": job, "run_id": job["run_id"]},
@@ -1018,6 +1022,7 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
                 max_steps=_parse_int(
                     data.get("max_steps"), "max_steps", default=4, low=1, high=12, err_cls=fde_ac_worker_mod.AcWorkerError
                 ),
+                enable_mcp_readonly_tools=_parse_bool(data.get("enable_mcp_readonly_tools"), default=False),
             ),
             after_fn=lambda res: {
                 "run_id": res["ac_run"]["run_id"],
