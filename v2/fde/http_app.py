@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 import importlib
 import json
+import logging
 import os
 from pathlib import Path
 import threading
@@ -39,6 +40,7 @@ from v2.portal import http_api as portal_http_mod
 
 # 写操作流水模块按字符串加载，保持与既有 R2 命名纪律一致
 _WRITE_LOG_MODULE = importlib.import_module("v2.console.audit")
+_LOGGER = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA_DIR = REPO_ROOT / "var"
@@ -188,8 +190,12 @@ class FdeApp:
             if repo is not None:
                 eid = str(rec.get("engagement_id") or "__global__")
                 repo.put_document("dispatch_job", str(rec["job_id"]), eid, dict(rec))
-        except Exception:  # noqa: BLE001 - HA 同步失败不掩盖本地状态
-            pass
+        except Exception as exc:  # noqa: BLE001 - HA 同步失败不掩盖本地状态，但必须留痕告警
+            _LOGGER.warning(
+                "dispatch_job HA 持久化失败 job_id=%s err=%s",
+                rec.get("job_id"),
+                type(exc).__name__,
+            )
 
     def submit_fde_dispatch_job(self, job_spec: Mapping[str, Any]) -> dict[str, Any] | None:
         """将通过 FDE 密级与岗位校验的派单作业入队（有界队列，满则返回 None 触发 429 queue_full）。"""
@@ -282,6 +288,7 @@ class FdeApp:
             if found is not None:
                 return dict(found)
         try:
+            from v2.fde import pg_schema as fde_pg_schema_mod
             from v2.fde import repository as fde_repo_mod
 
             repo = fde_repo_mod.active_ha_repository(Path(self.data_dir))
@@ -289,8 +296,11 @@ class FdeApp:
                 ha_doc = repo.get_document("dispatch_job", clean_id)
                 if isinstance(ha_doc, dict):
                     return dict(ha_doc)
-        except Exception:  # noqa: BLE001
-            pass
+        except fde_pg_schema_mod.HaStorageError:
+            _LOGGER.warning("dispatch_job HA 查询异常 job_id=%s", clean_id)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("dispatch_job HA 查询失败 job_id=%s err=%s", clean_id, type(exc).__name__)
         return None
 
     def get_worker_runtime(self) -> worker_runtime_mod.WorkerRuntime:
@@ -1078,8 +1088,12 @@ class FdeHandler(BaseHTTPRequestHandler):
                         actor=actor_label,
                         note="高风险任务派单被人工审批门拦截（approval_required）",
                     )
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.warning(
+                        "记录 needs_human 审批拦截事件失败 task_id=%s err=%s",
+                        bound_task_id,
+                        type(exc).__name__,
+                    )
                 _fail_dispatch(409, "approval_required", f"任务 {bound_task_id} 属高风险待审批项，须先经人工批准方可派单")
                 return
 

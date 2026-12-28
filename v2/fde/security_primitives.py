@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 import ssl
 import sys
+import threading
 from typing import Any, Callable, Mapping
 import unicodedata
 import urllib.parse
@@ -34,8 +35,9 @@ ALLOW_HTTP_PROXY_ENV = "BANDI_ALLOW_HTTP_PROXY"
 
 MAX_SCAN_DEPTH = 24
 
-# 统一硬化脱敏与安全扫描正则：无 ^ 锚点（命中任意位置路径）、支持中文紧贴手机号
-EMAIL_RE = re.compile(r"[^\s@<>\"']+@[^\s@<>\"']+\.[A-Za-z]{2,}")
+# 统一硬化脱敏与安全扫描正则：无 ^ 锚点（命中任意位置路径）、支持中文紧贴手机号；
+# 邮箱采用有界字符类与量词，杜绝无 @ 长行上的 O(N²) ReDoS 回溯。
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}")
 CN_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?!\d)")
 CN_ID_RE = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
 ABS_PATH_ANYWHERE_RE = re.compile(
@@ -119,7 +121,7 @@ def scan_string_for_pii_or_secret(text: str, *, field_name: str = "") -> list[st
     is_hash_field = fld in HASH_FIELD_NAMES or fld.endswith(("_sha256", "_digest"))
     if not is_hash_field and SECRET_PATTERN_RE.search(norm):
         hits.append("secret_token")
-    if EMAIL_RE.search(norm):
+    if "@" in norm and EMAIL_RE.search(norm):
         hits.append("email")
     if CN_PHONE_RE.search(norm):
         hits.append("cn_phone")
@@ -173,7 +175,7 @@ def scrub_text_pii_and_secrets(
     cleaned = unicodedata.normalize("NFKC", str(text or ""))
     cleaned = SECRET_PATTERN_RE.sub("[SECRET_REDACTED]", cleaned)
     cleaned = ABS_PATH_ANYWHERE_RE.sub("[REDACTED]", cleaned)
-    if mask_email:
+    if mask_email and "@" in cleaned:
         cleaned = EMAIL_RE.sub("[REDACTED]", cleaned)
     cleaned = CN_PHONE_RE.sub("[REDACTED]", cleaned)
     cleaned = CN_ID_RE.sub("[REDACTED]", cleaned)
@@ -205,29 +207,50 @@ def is_loopback_or_private_url(raw_url: str) -> bool:
         return host.endswith(".local") or host.endswith(".internal")
 
 
+_SSL_CTX_CACHE_LOCK = threading.Lock()
+_SSL_CTX_CACHE: dict[tuple[str, int, int], ssl.SSLContext] = {}
+
+
 def resolve_ssl_context(
     *,
     ca_bundle: str = "",
     env: Mapping[str, str] | None = None,
 ) -> ssl.SSLContext | None:
-    """根据 `BANDI_CA_BUNDLE` 构造企业自定义信任库 SSLContext；路径无效时 fail-closed 报错。"""
+    """根据 `BANDI_CA_BUNDLE` 构造企业自定义信任库 SSLContext；按 (path, mtime_ns, size) 缓存，路径无效时 fail-closed 报错。"""
     environ = os.environ if env is None else env
     raw_ca = str(ca_bundle or environ.get(CA_BUNDLE_ENV, "") or "").strip()
     if not raw_ca:
         return None
     ca_path = Path(raw_ca)
+    try:
+        st = ca_path.stat()
+    except OSError:
+        raise EnterpriseSecurityError(
+            "ca_bundle_missing",
+            f"企业自定义 CA 证书包文件不存在或不可读（{CA_BUNDLE_ENV}）",
+        ) from None
     if not ca_path.is_file():
         raise EnterpriseSecurityError(
             "ca_bundle_missing",
             f"企业自定义 CA 证书包文件不存在或不可读（{CA_BUNDLE_ENV}）",
         )
+    cache_key = (str(ca_path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    with _SSL_CTX_CACHE_LOCK:
+        cached = _SSL_CTX_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     try:
-        return ssl.create_default_context(cafile=str(ca_path))
+        ctx = ssl.create_default_context(cafile=str(ca_path))
     except (OSError, ssl.SSLError, ValueError) as exc:
         raise EnterpriseSecurityError(
             "ca_bundle_invalid",
             f"加载企业自定义 CA 证书包失败：{type(exc).__name__}",
         ) from None
+    with _SSL_CTX_CACHE_LOCK:
+        if len(_SSL_CTX_CACHE) >= 32:
+            _SSL_CTX_CACHE.clear()
+        _SSL_CTX_CACHE[cache_key] = ctx
+    return ctx
 
 
 def build_enterprise_opener(

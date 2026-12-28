@@ -3,6 +3,24 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v3.6.1] - 2026-12-28
+
+### Wave 0 Hardening: Live Bug Hotfixes, True 51/51 Zero-Shared-Disk HA, 7.5×–25× Test/Gate Acceleration & Zero-Jitter UI (`postNavCls 0.0016`)
+- **4 Live Production/Correctness Bug Fixes & AT-04 Silent-Swallow Cleanup**:
+  - Fixed `v2/fde/asgi_app.py` streaming upload (`POST /api/portal/uploads/stream`) referencing nonexistent `PORTAL_UPLOAD_SCANNER` (causing 500 `AttributeError` under default config); unified scanner resolution through `v2/portal/http_api.py:resolve_upload_scanner_for_app` while preserving fail-closed `None` semantics and static AST hygiene.
+  - Eliminated `O(N²)` ReDoS in `v2/fde/security_primitives.py` `EMAIL_RE` and `v2/fde/template_store.py` `_PII_EMAIL_RE` (100 KiB non-`@` line dropped from `13.19s` to `< 5 ms`) and added `(path, mtime_ns, size)` caching to `resolve_ssl_context`.
+  - Fixed `v2/fde/external_receipts.py` HA index deduplication tuple unpacking (`_existed, existing_rows = state_io.read_jsonl_records(...)`).
+  - Replaced invalid HA `"decision": "rollback"` compensations in `v2/fde/ac_worker.py` (`review_ac_run`, `run_cross_family_ai_review`), `v2/fde/vendor_governance.py` (`adjudicate_submission`), and `v2/fde/change_quota_realism.py` (`record_l3_acceptance`) with single-transaction `append_validated_event_with_document` (zero orphan events on version conflict), and replaced 6 silent `except: pass` blocks in `http_app.py`, `worker_runtime.py`, and `ac_worker.py` with structured warnings or fail-closed error propagation.
+- **Event Chain Single-Pass Validation & O(1) WorkerRuntime Log Tail**:
+  - Eliminated duplicate `_validate_events` passes in File-First `v2/fde/events.py` (`append_event` and `project_engagement`), preserving 100% row-0 tamper fail-closed guarantees.
+  - Replaced `O(M²)` full-file re-reads in `v2/fde/worker_runtime.py:_append_event` with an in-memory monotonic `seq` cache plus 4 KiB cold-start tail seek.
+- **True 51/51 Zero-Shared-Disk HA (`v2/fde/capability_matrix.py`, `v2/fde/handover_drill.py`, `v2/fde/state_io.py`, `v2/fde/repository.py`, `v2/fde/pg_snapshot.py`)**:
+  - Wired `capability_matrix` and `handover_drill` into `state_io` and declarative `pg_snapshot` migration/backup/restore so multi-Pod HA `release_ready` gates work cleanly across zero-shared-disk replicas (51/51 persistent domains); corrected `portal_release_pointer` path to `portal/current-release.json` and made `state_io.blob_exists`/`delete_verified_blob` surface `StateIoError` fail-closed on storage outages.
+- **Fast Verification Loop & Zero-Jitter Dual UI (`scripts/touchstone.py`, `tests/conftest.py`, `v2/fde/fs_lock.py`, `pyproject.toml`, `.github/workflows/ci.yml`, `fde-ui/`)**:
+  - Pruned gitignored build directories (`node_modules`, `target`, `dist`, `build`) from `scripts/touchstone.py` while keeping tracked `.agents/` 100% scanned (`verify.py --level policy` dropped from `9.78s` to `1.78s`).
+  - Added `pytest-xdist` (`dev` extra) + `tests/conftest.py` (`poll_interval=0.01` on test `BaseServer`s & guarded `BANDI_TEST_NO_FSYNC=1` strictly scoped to non-durability ephemeral `tmp_path` tests) and enabled parallel `-n auto --dist worksteal` in GitHub Actions CI.
+  - Eliminated first-paint and post-navigation layout shifts in `fde-ui/src/views/ListView.tsx`, `OpsObservabilityPanel.tsx`, and `styles.css`: Chromium CDP `firstPaintCls` dropped `0.0101 → 0.0015` and `postNavCls` dropped `0.0427 → 0.0016` (`26.7×` reduction, `idleMutations=0`, `overflowPx=0`).
+
 ## [v3.6.0] - 2026-12-28
 
 ### True Zero-Shared-Disk Full-Domain HA (49/49 Persistent Domains), Rust `bandi-edge v2.3.0` Slimming & Indirect Prompt-Injection Defense, 4-File Zero-Break Facade Weight-Loss & Ops Observability Upgrade

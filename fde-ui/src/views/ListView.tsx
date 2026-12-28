@@ -526,21 +526,6 @@ export function ListView({
             </div>
             {patrolErr && <p className="admin-error">组合巡检失败：{patrolErr}</p>}
             {patrolMsg && <p className="admin-ok">{patrolMsg}</p>}
-            {portfolio && portfolio.attention_queue.length > 0 && (
-              <div className="admin-table mt-sm">
-                {portfolio.attention_queue.slice(0, 6).map((item, idx) => (
-                  <div className="admin-row" key={`${item.engagement_id}-${item.code}-${idx}`}>
-                    <div className="admin-row__main">
-                      <b>[{item.severity}] {item.customer} · {item.code}</b>
-                      <small>{item.reason} → {item.recommended_action}</small>
-                    </div>
-                    <button className="admin-btn" type="button" onClick={() => onOpen(item.engagement_id)}>
-                      处理
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
           </Panel>
 
           <Panel title="交付铁律" kicker="证据驱动 · 签字生效">
@@ -554,6 +539,23 @@ export function ListView({
             </div>
           </Panel>
           <PortfolioStageChart items={items} />
+          {portfolio && portfolio.attention_queue.length > 0 && (
+            <Panel title="待优先处置队列" kicker="跨项目风险预警" testId="panel-portfolio-attention">
+              <div className="admin-table">
+                {portfolio.attention_queue.slice(0, 6).map((item, idx) => (
+                  <div className="admin-row" key={`${item.engagement_id}-${item.code}-${idx}`}>
+                    <div className="admin-row__main">
+                      <b>[{item.severity}] {item.customer} · {item.code}</b>
+                      <small>{item.reason} → {item.recommended_action}</small>
+                    </div>
+                    <button className="admin-btn" type="button" onClick={() => onOpen(item.engagement_id)}>
+                      处理
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </Panel>
+          )}
         </aside>
       </div>
       {wizardOpen && (

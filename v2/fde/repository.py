@@ -62,6 +62,8 @@ WIRED_HA_MODULES: tuple[str, ...] = (
     "v2.fde.external_receipts",
     "v2.fde.ac_worker",
     "v2.fde.discovery",
+    "v2.fde.capability_matrix",
+    "v2.fde.handover_drill",
     "v2.fde.index_review",
     "v2.portal.store",
     "v2.portal.snapshots",

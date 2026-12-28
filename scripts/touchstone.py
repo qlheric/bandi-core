@@ -100,8 +100,21 @@ _PLACEHOLDERS: tuple[re.Pattern[str], ...] = (
 #:
 #: `.handoff` 的理由见模块 docstring「关于 `.handoff/` 为什么跳过」。
 #: `--include-handoff` 会把它**从跳过集里去掉**（只影响这一次扫描）。
+# 仅跳过版本库外/gitignored 缓存与构建产物；严禁跳过受 .gitignore 白名单纳管的 `.agents`。
 SKIP_DIRS: frozenset[str] = frozenset(
-    {".git", ".venv", "vendor", "var", "__pycache__", ".pytest_cache", ".handoff"}
+    {
+        ".git",
+        ".venv",
+        "vendor",
+        "var",
+        "__pycache__",
+        ".pytest_cache",
+        ".handoff",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+    }
 )
 
 #: `--include-handoff` 时**从跳过集里拿掉**的目录（单据目录）。

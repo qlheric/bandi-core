@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -40,6 +41,7 @@ MAX_WORKER_MAX_WORKERS = 16
 MAX_POLL_WAIT_MS = 4000
 TERMINAL_JOB_STATES: frozenset[str] = frozenset({"awaiting_review", "completed", "failed", "cancelled", "interrupted"})
 ACTIVE_JOB_STATES: frozenset[str] = frozenset({"queued", "running"})
+_LOGGER = logging.getLogger(__name__)
 
 
 class WorkerRuntimeError(ValueError):
@@ -133,6 +135,8 @@ class WorkerRuntime:
         )
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
+        # File-First 运行事件单调序号缓存，避免每次追加都整文件重读 events.jsonl（O(M²)）
+        self._run_seq_cache: dict[tuple[str, str], int] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_handles: dict[str, tuple[worker_spi.WorkerAdapter, worker_spi.WorkerHandle]] = {}
         self._active_pids: dict[str, list[int]] = {}
@@ -248,19 +252,42 @@ class WorkerRuntime:
 
         ev_path = _events_file(self.data_dir, engagement_id, run_id)
         ev_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_key = (engagement_id, run_id)
         with process_file_lock(store._fde_lock_path(ev_path)):
-            next_seq = 1
-            if ev_path.is_file():
-                try:
-                    existing = [ln for ln in ev_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                    if existing:
-                        last = json.loads(existing[-1])
-                        next_seq = int(last.get("seq") or len(existing)) + 1
-                except (OSError, ValueError):
-                    next_seq = 1
+            with self._lock:
+                cached_seq = self._run_seq_cache.get(cache_key)
+            if cached_seq is not None and ev_path.is_file():
+                next_seq = cached_seq + 1
+            else:
+                next_seq = 1
+                if ev_path.is_file():
+                    try:
+                        # 仅读取文件尾部窗口恢复末行 seq，消除 O(M²) 整文件重读
+                        with ev_path.open("rb") as rfh:
+                            rfh.seek(0, os.SEEK_END)
+                            size = rfh.tell()
+                            tail_bytes = min(size, 4096)
+                            if tail_bytes > 0:
+                                rfh.seek(size - tail_bytes, os.SEEK_SET)
+                                tail = rfh.read(tail_bytes).decode("utf-8", errors="ignore")
+                                lines = [ln for ln in tail.splitlines() if ln.strip()]
+                                if lines:
+                                    last = json.loads(lines[-1])
+                                    if isinstance(last, dict) and last.get("seq") is not None:
+                                        next_seq = int(last["seq"]) + 1
+                    except (OSError, ValueError):
+                        try:
+                            existing = [ln for ln in ev_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                            if existing:
+                                last = json.loads(existing[-1])
+                                next_seq = int(last.get("seq") or len(existing)) + 1
+                        except (OSError, ValueError):
+                            next_seq = 1
             event = {"seq": next_seq, **base_event}
             with ev_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+            with self._lock:
+                self._run_seq_cache[cache_key] = next_seq
         if notify:
             with self._cond:
                 self._cond.notify_all()
@@ -996,8 +1023,13 @@ class WorkerRuntime:
                     ensure_ascii=False,
                     indent=2,
                 )
-        except (OSError, ValueError, state_io.StateIoError):
-            pass
+        except (OSError, ValueError, state_io.StateIoError) as exc:
+            _LOGGER.warning(
+                "取消作业同步更新 ac_run 失败 eid=%s run_id=%s err=%s",
+                eid,
+                run_id,
+                type(exc).__name__,
+            )
 
     def _mark_cancelled(self, eid: str, run_id: str) -> None:
         already_terminal = False

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import logging
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
@@ -25,9 +26,12 @@ import unicodedata
 
 from . import events as fde_events
 from . import external_receipts
+from . import pg_schema
 from . import state_io
 from . import store
 from .fs_lock import atomic_write_json, process_file_lock
+
+_LOGGER = logging.getLogger(__name__)
 
 OPERATING_MODES = ("delivery", "buyer_governance", "hybrid")
 COMPLIANCE_PROFILES = ("standard", "alcoa_plus", "finance_strict")
@@ -547,9 +551,6 @@ def adjudicate_submission(
             "decided_at": _now_iso(),
         }
 
-        # 先备份 events.jsonl 快照再追加事件；若后续写 submissions.json 失败则原子回滚/补偿事件账，杜绝状态分裂
-        ev_log_path = fde_events.event_log_path(Path(data_dir), eid)
-        prev_ev_bytes = ev_log_path.read_bytes() if (not ha_active and ev_log_path.is_file()) else None
         event_decision = "approved" if clean_dec == "admitted" else "rejected"
         ev_payload: dict[str, Any] = {
             "scope": "deliverable",
@@ -560,34 +561,75 @@ def adjudicate_submission(
         }
         if receipt_sha:
             ev_payload["evidence_ref"] = f"external-receipt:{receipt_sha[:16]}"
-        try:
-            ev_rec = fde_events.append_event(
-                data_dir,
-                eid,
-                "signoff.recorded",
-                actor=clean_adj,
-                payload=ev_payload,
-            )
-        except fde_events.EventError as exc:
-            raise VendorGovernanceError(exc.code, f"写入主事件哈希链失败：{exc}") from exc
 
-        entry["event_id"] = ev_rec["event_id"]
-        sub["status"] = clean_dec
-        sub["adjudications"] = [*list(sub.get("adjudications") or []), entry]
-        items[target_idx] = sub
-        try:
-            state_io.write_json_doc(
-                Path(data_dir),
-                namespace="vendor_submissions",
-                doc_key=eid,
-                engagement_id=eid,
-                file_path=_submissions_path(data_dir, eid),
-                payload={"schema_version": "1.0", "submissions": items},
-                expected_version=sub_doc_ver if ha_active else None,
-                file_writer=atomic_write_json,
-            )
-        except Exception as exc:
-            if not ha_active:
+        ha_repo = state_io.active_repo(Path(data_dir))
+        if ha_repo is not None:
+            try:
+                def _ha_vendor_builder(
+                    existing_events: list[dict[str, Any]],
+                    _existing_doc: dict[str, Any] | None,
+                    _existing_ver: int,
+                    _ns_docs: list[dict[str, Any]],
+                ) -> tuple[dict[str, Any], dict[str, Any]]:
+                    ev_built = fde_events.build_validated_event_record(
+                        existing_events,
+                        eid,
+                        "signoff.recorded",
+                        ev_payload,
+                        actor=clean_adj,
+                    )
+                    entry_copy = {**entry, "event_id": ev_built["event_id"]}
+                    sub_copy = dict(sub)
+                    sub_copy["status"] = clean_dec
+                    sub_copy["adjudications"] = [*list(sub.get("adjudications") or []), entry_copy]
+                    items_copy = list(items)
+                    items_copy[target_idx] = sub_copy
+                    return ev_built, {"schema_version": "1.0", "submissions": items_copy}
+
+                _ev_rec, saved_doc = ha_repo.append_validated_event_with_document(
+                    eid,
+                    "vendor_submissions",
+                    eid,
+                    _ha_vendor_builder,
+                    expected_version=sub_doc_ver,
+                )
+                sub = dict(saved_doc["submissions"][target_idx])
+            except fde_events.EventLogError as exc:
+                raise VendorGovernanceError(exc.code, f"写入主事件哈希链失败：{exc}") from exc
+            except pg_schema.HaStorageError as exc:
+                code = "version_conflict" if exc.code == "version_conflict" else "io_error"
+                raise VendorGovernanceError(code, f"供应商裁决单事务落库失败并已原子回滚：{exc}") from exc
+        else:
+            # File-First：先备份 events.jsonl 快照再追加事件；若后续写 submissions.json 失败则原子回滚，杜绝状态分裂
+            ev_log_path = fde_events.event_log_path(Path(data_dir), eid)
+            prev_ev_bytes = ev_log_path.read_bytes() if ev_log_path.is_file() else None
+            try:
+                ev_rec = fde_events.append_event(
+                    data_dir,
+                    eid,
+                    "signoff.recorded",
+                    actor=clean_adj,
+                    payload=ev_payload,
+                )
+            except fde_events.EventError as exc:
+                raise VendorGovernanceError(exc.code, f"写入主事件哈希链失败：{exc}") from exc
+
+            entry["event_id"] = ev_rec["event_id"]
+            sub["status"] = clean_dec
+            sub["adjudications"] = [*list(sub.get("adjudications") or []), entry]
+            items[target_idx] = sub
+            try:
+                state_io.write_json_doc(
+                    Path(data_dir),
+                    namespace="vendor_submissions",
+                    doc_key=eid,
+                    engagement_id=eid,
+                    file_path=_submissions_path(data_dir, eid),
+                    payload={"schema_version": "1.0", "submissions": items},
+                    expected_version=None,
+                    file_writer=atomic_write_json,
+                )
+            except Exception:
                 try:
                     if prev_ev_bytes is None:
                         ev_log_path.unlink(missing_ok=True)
@@ -595,26 +637,9 @@ def adjudicate_submission(
                         tmp_restore = ev_log_path.parent / f".restore-{ev_log_path.name}.tmp"
                         tmp_restore.write_bytes(prev_ev_bytes)
                         tmp_restore.replace(ev_log_path)
-                except OSError:
-                    pass
-            else:
-                try:
-                    fde_events.append_event(
-                        data_dir,
-                        eid,
-                        "decision.recorded",
-                        actor=clean_adj,
-                        payload={
-                            "decision": "rollback",
-                            "reason": f"vendor_adjudication_kv_write_failed:{ev_rec.get('event_id', '')}:{getattr(exc, 'code', 'io_error')}",
-                            "owner": clean_adj,
-                        },
-                    )
-                except fde_events.EventError:
-                    pass
-                if isinstance(exc, state_io.StateIoError) and exc.code == "version_conflict":
-                    raise VendorGovernanceError("version_conflict", f"供应商裁决并发冲突，已记补偿事件：{exc}") from exc
-            raise
+                except OSError as restore_exc:
+                    _LOGGER.warning("回滚 File-First 供应商裁决事件账失败 eid=%s err=%s", eid, type(restore_exc).__name__)
+                raise
     return sub
 
 

@@ -396,29 +396,6 @@ export function OpsObservabilityPanel({
             无损升配与空库真恢复 CLI：<code>bandi migrate --source-data-dir &lt;dir&gt; --target-dsn-env PG_DSN</code> ·{' '}
             <code>bandi restore &lt;zip&gt; --target-dsn-env PG_DSN</code>（三道硬锁：先沙箱验真 + 目标非空拒写 + 单事务落盘）。
           </p>
-          {backupErr && <p className="inline-err" role="alert">{backupErr}</p>}
-          {backupRes && (
-            <div className={`ops-verdict ${backupRes.drill.drill_passed ? 'is-ok' : 'is-bad'}`} data-testid="ops-backup-result">
-              <strong>
-                {backupRes.drill.drill_passed ? '✓ 备份与隔离沙箱恢复演练通过' : '✗ 恢复演练检测到损坏项'}
-              </strong>
-              <p className="note">
-                归档：{backupRes.backup.filename} · 格式 v{backupRes.backup.format_version ?? 1}（
-                {backupRes.backup.storage_backend ?? 'file'}）· {backupRes.backup.file_count} 文件 ·{' '}
-                {Math.max(1, Math.round(backupRes.backup.bytes / 1024))} KiB · 恢复项目{' '}
-                {backupRes.drill.restored_engagements.length} 个
-              </p>
-              {backupRes.backup.table_counts && Object.keys(backupRes.backup.table_counts).length > 0 && (
-                <div className="ops-chips">
-                  {Object.entries(backupRes.backup.table_counts).map(([tbl, cnt]) => (
-                    <span className="pill" key={tbl}>
-                      {tbl}: {cnt}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
           {haErr && <p className="inline-err" role="alert">{haErr}</p>}
           {haStatus && (
             <div className="ops-grid">
@@ -473,6 +450,29 @@ export function OpsObservabilityPanel({
               })()}
             </div>
           )}
+          {backupErr && <p className="inline-err" role="alert">{backupErr}</p>}
+          {backupRes && (
+            <div className={`ops-verdict ${backupRes.drill.drill_passed ? 'is-ok' : 'is-bad'}`} data-testid="ops-backup-result">
+              <strong>
+                {backupRes.drill.drill_passed ? '✓ 备份与隔离沙箱恢复演练通过' : '✗ 恢复演练检测到损坏项'}
+              </strong>
+              <p className="note">
+                归档：{backupRes.backup.filename} · 格式 v{backupRes.backup.format_version ?? 1}（
+                {backupRes.backup.storage_backend ?? 'file'}）· {backupRes.backup.file_count} 文件 ·{' '}
+                {Math.max(1, Math.round(backupRes.backup.bytes / 1024))} KiB · 恢复项目{' '}
+                {backupRes.drill.restored_engagements.length} 个
+              </p>
+              {backupRes.backup.table_counts && Object.keys(backupRes.backup.table_counts).length > 0 && (
+                <div className="ops-chips">
+                  {Object.entries(backupRes.backup.table_counts).map(([tbl, cnt]) => (
+                    <span className="pill" key={tbl}>
+                      {tbl}: {cnt}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -480,7 +480,7 @@ export function OpsObservabilityPanel({
         <div className="ops-pane" data-testid="ops-pane-mcp">
           {uiMode === 'guided' && <p className="note">{GUIDED_TOOLTIPS.mcp_approval}</p>}
           <div className="ops-actions">
-            <button type="button" className="admin-btn" disabled={mcpBusy} onClick={loadMcp} data-testid="ops-refresh-mcp-btn">
+            <button type="button" className="admin-btn ops-btn-stable" disabled={mcpBusy} onClick={loadMcp} data-testid="ops-refresh-mcp-btn">
               {mcpBusy ? '加载中…' : '刷新 MCP 2026 审批台'}
             </button>
             <input
@@ -493,8 +493,6 @@ export function OpsObservabilityPanel({
             />
           </div>
           {mcpErr && <p className="inline-err" role="alert">{mcpErr}</p>}
-          {mcpDecideErr && <p className="inline-err" role="alert" data-testid="ops-mcp-decide-err">{mcpDecideErr}</p>}
-          {mcpDecideMsg && <p className="admin-ok" data-testid="ops-mcp-decide-msg">{mcpDecideMsg}</p>}
           {mcpData && (
             <>
               {mcpData.protected_resource && (
@@ -609,6 +607,8 @@ export function OpsObservabilityPanel({
               </div>
             </>
           )}
+          {mcpDecideErr && <p className="inline-err" role="alert" data-testid="ops-mcp-decide-err">{mcpDecideErr}</p>}
+          {mcpDecideMsg && <p className="admin-ok" data-testid="ops-mcp-decide-msg">{mcpDecideMsg}</p>}
         </div>
       )}
 
@@ -811,16 +811,6 @@ export function OpsObservabilityPanel({
               >
                 {sbBusy ? '正在生成脱敏支持包…' : '生成并下载脱敏诊断包 (.zip)'}
               </button>
-              {sbErr && <p className="inline-err" role="alert">{sbErr}</p>}
-              {sbRes && (
-                <div className="ops-verdict is-ok" data-testid="ops-support-bundle-result">
-                  <strong>✓ 已导出（引擎：{sbRes.engine}）</strong>
-                  <p className="note">
-                    文件 {sbRes.file_count} 个 · 脱敏 {sbRes.redacted_lines} 行 · HMAC 签名：
-                    {sbRes.signed ? `已签名 (${sbRes.hmac_alg})` : '未配置专用密钥（仅 SHA-256 清单）'}
-                  </p>
-                </div>
-              )}
             </div>
 
             <div className="ops-card">
@@ -839,26 +829,36 @@ export function OpsObservabilityPanel({
                   data-testid="ops-verify-archive-input"
                 />
               </label>
-              {verifyErr && <p className="inline-err" role="alert">{verifyErr}</p>}
-              {verifyRes && (
-                <div
-                  className={`ops-verdict ${verifyRes.verification.ok ? 'is-ok' : 'is-bad'}`}
-                  data-testid="ops-verify-archive-result"
-                >
-                  <strong>
-                    {verifyRes.verification.ok
-                      ? `✓ 验真通过（${verifyRes.kind} · ${verifyRes.verification.engine || 'edge'}）`
-                      : `✗ 验真失败（${verifyRes.verification.code || 'corrupt'}）`}
-                  </strong>
-                  <p className="note">
-                    {verifyRes.verification.ok
-                      ? `文件 ${verifyRes.filename} · 条目 ${verifyRes.verification.file_count ?? '—'} · 摘要 ${(verifyRes.verification.bundle_sha256 || '').slice(0, 16)}`
-                      : verifyRes.verification.error || '归档完整性校验未通过'}
-                  </p>
-                </div>
-              )}
             </div>
           </div>
+          {sbErr && <p className="inline-err" role="alert">{sbErr}</p>}
+          {sbRes && (
+            <div className="ops-verdict is-ok" data-testid="ops-support-bundle-result">
+              <strong>✓ 已导出（引擎：{sbRes.engine}）</strong>
+              <p className="note">
+                文件 {sbRes.file_count} 个 · 脱敏 {sbRes.redacted_lines} 行 · HMAC 签名：
+                {sbRes.signed ? `已签名 (${sbRes.hmac_alg})` : '未配置专用密钥（仅 SHA-256 清单）'}
+              </p>
+            </div>
+          )}
+          {verifyErr && <p className="inline-err" role="alert">{verifyErr}</p>}
+          {verifyRes && (
+            <div
+              className={`ops-verdict ${verifyRes.verification.ok ? 'is-ok' : 'is-bad'}`}
+              data-testid="ops-verify-archive-result"
+            >
+              <strong>
+                {verifyRes.verification.ok
+                  ? `✓ 验真通过（${verifyRes.kind} · ${verifyRes.verification.engine || 'edge'}）`
+                  : `✗ 验真失败（${verifyRes.verification.code || 'corrupt'}）`}
+              </strong>
+              <p className="note">
+                {verifyRes.verification.ok
+                  ? `文件 ${verifyRes.filename} · 条目 ${verifyRes.verification.file_count ?? '—'} · 摘要 ${(verifyRes.verification.bundle_sha256 || '').slice(0, 16)}`
+                  : verifyRes.verification.error || '归档完整性校验未通过'}
+              </p>
+            </div>
+          )}
         </div>
       )}
 

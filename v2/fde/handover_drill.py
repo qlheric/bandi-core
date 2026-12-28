@@ -47,6 +47,7 @@ from __future__ import annotations
 from typing import Any
 
 # 相对导入（level=1）不计入旧静态守卫的绝对导入集合；Path/json 复用 store 已导入对象。
+from . import state_io as fde_state_io
 from . import store as fde_store
 
 Path = fde_store.Path
@@ -348,6 +349,51 @@ def save_handover_drill(data_dir: str | Path, drill: Any) -> Path:
     root = fde_store.engagement_dir(Path(data_dir), engagement.engagement_id)
 
     path = _drill_path(root, version)
+    doc_key = f"{engagement.engagement_id}:v{version}"
+    payload_bytes = (json.dumps(drill, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    if fde_state_io.is_ha_mode(Path(data_dir)):
+        try:
+            existing_bytes = fde_state_io.read_raw_bytes_doc(
+                Path(data_dir),
+                namespace="handover_drill",
+                doc_key=doc_key,
+                file_path=path,
+            )
+        except fde_state_io.StateIoError as exc:
+            raise HandoverError("drill 版本文件损坏，拒绝覆盖", _ERROR_CODE_CORRUPT) from exc
+        if existing_bytes is not None:
+            try:
+                existing = json.loads(existing_bytes.decode("utf-8"))
+                if not isinstance(existing, dict):
+                    raise ValueError("not an object")
+                existing_canonical = _canonical_json(existing)
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise HandoverError("drill 版本文件损坏，拒绝覆盖", _ERROR_CODE_CORRUPT) from exc
+            if existing_canonical == canonical:
+                return path
+            raise HandoverError(
+                f"version_conflict: 版本 {version} 已存在且内容不同（不覆盖旧版本）",
+                _ERROR_CODE_VERSION_CONFLICT,
+            )
+        try:
+            fde_state_io.write_raw_bytes_doc(
+                Path(data_dir),
+                namespace="handover_drill",
+                doc_key=doc_key,
+                engagement_id=engagement.engagement_id,
+                file_path=path,
+                raw_bytes=payload_bytes,
+                expected_version=0,
+            )
+        except fde_state_io.StateIoError as exc:
+            if exc.code == "version_conflict":
+                raise HandoverError(
+                    f"version_conflict: 版本 {version} 已存在且并发写入冲突",
+                    _ERROR_CODE_VERSION_CONFLICT,
+                ) from exc
+            raise HandoverError(f"io_error: 写入 drill 失败（{exc}）", _ERROR_CODE_IO) from exc
+        return path
 
     # 4) 已有同版本：同内容幂等 / 不同内容 conflict（均不写盘）
     if path.exists():
@@ -393,14 +439,31 @@ def load_handover_drill(data_dir: str | Path, engagement_id: Any, version: Any) 
     root = _engagement_root(data_dir, engagement_id)
     ver = _require_positive_int(version, "version")
     path = _drill_path(root, ver)
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError as exc:
-        raise HandoverError(f"drill 版本 {ver} 不存在", _ERROR_CODE_NOT_FOUND) from exc
-    except UnicodeDecodeError as exc:
-        raise HandoverError("drill 文件损坏（编码非法）", _ERROR_CODE_CORRUPT) from exc
-    except OSError as exc:
-        raise HandoverError(f"drill 版本 {ver} 不存在或不可读", _ERROR_CODE_NOT_FOUND) from exc
+    if fde_state_io.is_ha_mode(Path(data_dir)):
+        try:
+            raw_bytes = fde_state_io.read_raw_bytes_doc(
+                Path(data_dir),
+                namespace="handover_drill",
+                doc_key=f"{root.name}:v{ver}",
+                file_path=path,
+            )
+        except fde_state_io.StateIoError as exc:
+            raise HandoverError(f"drill 文件损坏（{exc}）", _ERROR_CODE_CORRUPT) from exc
+        if raw_bytes is None:
+            raise HandoverError(f"drill 版本 {ver} 不存在", _ERROR_CODE_NOT_FOUND)
+        try:
+            raw = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HandoverError("drill 文件损坏（编码非法）", _ERROR_CODE_CORRUPT) from exc
+    else:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise HandoverError(f"drill 版本 {ver} 不存在", _ERROR_CODE_NOT_FOUND) from exc
+        except UnicodeDecodeError as exc:
+            raise HandoverError("drill 文件损坏（编码非法）", _ERROR_CODE_CORRUPT) from exc
+        except OSError as exc:
+            raise HandoverError(f"drill 版本 {ver} 不存在或不可读", _ERROR_CODE_NOT_FOUND) from exc
 
     try:
         data = json.loads(raw)
@@ -427,6 +490,23 @@ def list_handover_versions(data_dir: str | Path, engagement_id: Any) -> list[int
     - 不读取文件内容（坏文件由 ``load``/``latest`` 报 ``corrupt``）。
     """
     root = _engagement_root(data_dir, engagement_id)
+    if fde_state_io.is_ha_mode(Path(data_dir)):
+        rows = fde_state_io.list_raw_bytes_docs(
+            Path(data_dir),
+            namespace="handover_drill",
+            engagement_id=root.name,
+            skip_corrupt=True,
+        )
+        prefix = f"{root.name}:v"
+        ha_versions: list[int] = []
+        for dkey, _raw, _meta in rows:
+            if not dkey.startswith(prefix):
+                continue
+            parsed = _parse_drill_version(f"drill-{dkey[len(prefix):]}.json")
+            if parsed is not None:
+                ha_versions.append(parsed)
+        return sorted(ha_versions)
+
     hand_dir = root / _HANDOVER_DIRNAME
     try:
         if not hand_dir.is_dir():
