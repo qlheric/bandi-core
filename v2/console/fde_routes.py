@@ -87,6 +87,9 @@ from . import fde_routes_operations as fde_ops_routes
 
 def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]]) -> bool:
     """分派 `GET /api/fde/**`（`parts` 以 `"fde"` 开头）；命中返回 True。"""
+    if parts == ["fde", "bootstrap"]:
+        serve_bootstrap(handler, query)
+        return True
     if parts == ["fde", "engagements"]:
         serve_engagements(handler, query)
         return True
@@ -95,6 +98,9 @@ def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]
             return True
     if len(parts) == 3 and parts[:2] == ["fde", "engagements"]:
         serve_engagement(handler, urllib.parse.unquote(parts[2]))
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "authority":
+        serve_engagement_authority(handler, urllib.parse.unquote(parts[2]))
         return True
     if (
         len(parts) == 5
@@ -161,6 +167,9 @@ def handle_fde_write(
     # v0.7 P0-2：写入口 fail-closed 前置校验已鉴权操作员上下文
     if not isinstance(getattr(handler, "_console_actor", None), fde_team_auth_mod.ActorContext):
         handler._send_coded_error(401, "unauthorized", "缺少已鉴权的操作员上下文")
+        return True
+    if parts == ["fde", "portfolio", "copilot", "ask"]:
+        serve_portfolio_copilot_ask(handler, body)
         return True
     if parts == ["fde", "engagements"]:
         target_eid = str(body.get("engagement_id") or "").strip() if isinstance(body, Mapping) else ""
@@ -231,6 +240,68 @@ def handle_fde_write(
 
 
 # ================================================================ GET 处理器（含核心投影、Portal Admin 与模板只读）
+
+
+def serve_bootstrap(handler: Any, query: Mapping[str, list[str]] | None = None) -> None:
+    """`GET /api/fde/bootstrap` —— 单次往返首屏初始化（与 FastAPI 原生路由同构）。"""
+    from v2.fde.routes.engagements import collect_bootstrap_payload
+
+    actor_ctx = _actor_context(handler)
+    vals = (query or {}).get("engagement_id") or []
+    selected_eid = (vals[0] if vals else "").strip()
+    if selected_eid and not _check_engagement_scope(handler, selected_eid):
+        return
+    try:
+        payload = collect_bootstrap_payload(
+            Path(handler.app.data_dir),
+            actor_ctx,
+            selected_eid=selected_eid,
+        )
+    except (OSError, ValueError):
+        handler._send_coded_error(500, "fde_read_error", "读取首屏初始化数据失败")
+        return
+    handler._send_json(200, payload)
+
+
+def serve_engagement_authority(handler: Any, engagement_id: str) -> None:
+    """`GET /api/fde/engagements/{id}/authority` —— 轻量项目权威治理快照（与 FastAPI 同构）。"""
+    from v2.fde.routes.engagements import collect_engagement_authority
+
+    try:
+        payload = collect_engagement_authority(Path(handler.app.data_dir), engagement_id)
+    except KeyError:
+        handler._send_coded_error(404, "not_found", f"没有这个 Engagement：{engagement_id}")
+        return
+    except ValueError as exc:
+        handler._send_coded_error(400, "invalid", str(exc))
+        return
+    except OSError:
+        handler._send_coded_error(500, "fde_read_error", "读取项目权威状态失败")
+        return
+    handler._send_json(200, {"authority": payload})
+
+
+def serve_portfolio_copilot_ask(handler: Any, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/portfolio/copilot/ask` —— 跨项目只读组合级 FDE 副驾诊断（R3 零直写）。"""
+    from v2.fde import copilot_engine as fde_copilot_mod
+
+    actor_ctx = _actor_context(handler)
+    question = str(body.get("question") or "").strip() if isinstance(body, Mapping) else ""
+    use_local_llm = bool(body.get("use_local_llm", False)) if isinstance(body, Mapping) else False
+    scopes = list(actor_ctx.engagement_scopes) if actor_ctx.engagement_scopes else None
+    try:
+        res = fde_copilot_mod.ask_portfolio_copilot(
+            Path(handler.app.data_dir),
+            question,
+            allowed_engagements=scopes,
+            actor=_effective_email(handler),
+            use_local_llm=use_local_llm,
+        )
+    except fde_copilot_mod.CopilotError as exc:
+        status = 404 if exc.code == "not_found" else 400
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    handler._send_json(200, {"copilot": res})
 
 
 def serve_engagements(handler: Any, query: Mapping[str, list[str]] | None = None) -> None:

@@ -33,6 +33,7 @@ from v2.eval import runner as eval_runner
 from v2.fde import ac_worker
 from v2.fde import asgi_app
 from v2.fde import context_ledger
+from v2.fde import edge_bridge
 from v2.fde import eval_evidence
 from v2.fde import event_broker
 from v2.fde import handover_bundle
@@ -774,7 +775,10 @@ def test_local_executor_mcp_wasm_concurrent_tools_keepalive_and_streaming(
         )
     assert no_ctx_exc.value.code == "invalid_config"
 
-    # 2) 正向：local_executor 经策略收口 mcp_readonly_host 调用 WASM 沙箱执行 add(19, 23) == 42
+    # 2) 正向：local_executor 经策略收口 mcp_readonly_host 调用 WASM 沙箱与只读 PII 扫描工具
+    #    有原生 Rust bandi-edge 二进制时必须真算得 42；无二进制的纯 Python CI 环境必须 fail-closed 返回 sandbox_binary_missing
+    edge_bin_present = edge_bridge.locate_bandi_edge_binary() is not None
+    (ws / "pii_probe.txt").write_text("contact alice@corp.example phone 13800138000\n", encoding="utf-8")
     turn_idx = [0]
     seen_tool_payloads: list[dict[str, Any]] = []
 
@@ -800,6 +804,7 @@ def test_local_executor_mcp_wasm_concurrent_tools_keepalive_and_streaming(
         if turn_idx[0] == 1:
             tool_names = [t["function"]["name"] for t in body.get("tools") or []]
             assert "wasm_sandbox_exec" in tool_names
+            assert "edge_pii_csv_scan" in tool_names
             resp_obj = {
                 "model": "local-qwen-test",
                 "choices": [
@@ -817,7 +822,15 @@ def test_local_executor_mcp_wasm_concurrent_tools_keepalive_and_streaming(
                                             {"rel_path": "add.wasm", "func": "add", "int_args": [19, 23]}
                                         ),
                                     },
-                                }
+                                },
+                                {
+                                    "id": "tc_pii_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "edge_pii_csv_scan",
+                                        "arguments": json.dumps({"mode": "pii", "rel_path": "pii_probe.txt"}),
+                                    },
+                                },
                             ],
                         }
                     }
@@ -830,13 +843,13 @@ def test_local_executor_mcp_wasm_concurrent_tools_keepalive_and_streaming(
                 seen_tool_payloads.append(json.loads(msg["content"]))
         final_obj = {
             "model": "local-qwen-test",
-            "choices": [{"message": {"role": "assistant", "content": "WASM 计算结果确认：42"}}],
+            "choices": [{"message": {"role": "assistant", "content": "MCP/WASM 核验完成：42"}}],
             "usage": {"prompt_tokens": 80, "completion_tokens": 10, "total_tokens": 90},
         }
         return _FakeResp(json.dumps(final_obj).encode("utf-8"))
 
     res_wasm = local_executor.run_local_readonly_tool_loop(
-        "计算 add(19, 23)",
+        "计算 add(19, 23) 并扫描 pii_probe.txt",
         workspace=ws,
         data_dir=tmp_path,
         engagement_id="eng-exec",
@@ -847,8 +860,17 @@ def test_local_executor_mcp_wasm_concurrent_tools_keepalive_and_streaming(
     )
     assert res_wasm["success"] is True
     assert "42" in res_wasm["text"]
-    assert seen_tool_payloads and seen_tool_payloads[0]["ok"] is True
-    assert seen_tool_payloads[0]["result"]["results"] == [42]
+    assert len(seen_tool_payloads) == 2
+    wasm_res, pii_res = seen_tool_payloads
+    if edge_bin_present:
+        assert wasm_res["ok"] is True
+        assert wasm_res["result"]["results"] == [42]
+    else:
+        assert wasm_res["ok"] is False
+        assert wasm_res["error_code"] == "sandbox_binary_missing"
+    assert pii_res["ok"] is True
+    assert pii_res["result"]["total_findings"] >= 1
+    assert "13800138000" not in json.dumps(pii_res)
 
     # 3) 阴性对照：插件策略禁用 wasm_sandbox_exec 后，模型试图调用立即 fail-closed 拦截
     monkeypatch.setattr(

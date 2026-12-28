@@ -2417,6 +2417,59 @@
         "test_local_executor_mcp_wasm_concurrent_tools_keepalive_and_streaming",
         "test_parallel_eval_evidence_and_portfolio_patrol_deterministic"
       ]
+    },
+    {
+      "id": "R-FDE-V40-WAVE3-FRONTEND-CLI-WORKBENCH",
+      "text": "v4.0.0 Wave 3 单 RTT 首屏 Bootstrap/Authority 与组合级只读副驾、双前端 .br/.gz 预压缩 + ETag/304/immutable 静态加速、fde-portal 移除 motion 降至 <= 85 kB gzip 与 fde-ui react-vendor 分包、统一懒加载 bandi/fde CLI 零急切 v2 导入与全离线 Showcase v4.0.0",
+      "refs": [
+        {
+          "file": "v2/fde/routes/engagements.py",
+          "line": 31
+        },
+        {
+          "file": "v2/console/fde_routes.py",
+          "line": 89
+        },
+        {
+          "file": "v2/fde/copilot_engine.py",
+          "line": 350
+        },
+        {
+          "file": "v2/fde/static_assets.py",
+          "line": 1
+        },
+        {
+          "file": "v2/portal/http_support.py",
+          "line": 340
+        },
+        {
+          "file": "v2/fde/cli_entry.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/fde.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/bandi.py",
+          "line": 1
+        },
+        {
+          "file": "fde-portal/src/App.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/vite.config.ts",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_bootstrap_and_authority_routes_ha_batching_scope_and_portal_isolation",
+        "test_portfolio_copilot_readonly_citations_r3_write_block_and_local_llm_fallback",
+        "test_static_assets_precompressed_br_gz_etag_304_immutable_and_traversal_block",
+        "test_lazy_bandi_and_fde_cli_zero_eager_v2_imports_and_parity",
+        "test_dual_frontend_bundle_budgets_zero_motion_in_portal_and_zero_external_links"
+      ]
     }
   ]
 }

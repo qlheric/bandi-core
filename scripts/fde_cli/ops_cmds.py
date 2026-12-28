@@ -8,23 +8,23 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
-from v2.fde import airgap_ops as fde_airgap
-from v2.fde import data_lifecycle as fde_lifecycle_ops
-from v2.fde import external_receipts as fde_ext_receipts
-from v2.fde import handover_bundle as fde_handover_bundle
-from v2.fde import index_advisor as fde_index_advisor
-from v2.fde import local_executor as fde_local_exec
-from v2.fde import plugin_mount as fde_plugin_mount
-from v2.fde import preflight as fde_preflight
-from v2.fde import shadow_dogfood as fde_dogfood
-from v2.fde import sla_triage_accelerator as fde_sla_triage
-from v2.fde import team_auth as fde_team_auth
-from v2.fde import template_extract as fde_tpl_extract
-from v2.fde import template_lifecycle as fde_tpl_life
-from v2.fde import template_store as fde_tpl_store
-from v2.fde import vendor_governance as fde_vendor_gov
+from .common import REPO_ROOT, emit, lazy_module
 
-from .common import REPO_ROOT, emit
+fde_airgap = lazy_module("v2.fde.airgap_ops")
+fde_lifecycle_ops = lazy_module("v2.fde.data_lifecycle")
+fde_ext_receipts = lazy_module("v2.fde.external_receipts")
+fde_handover_bundle = lazy_module("v2.fde.handover_bundle")
+fde_index_advisor = lazy_module("v2.fde.index_advisor")
+fde_local_exec = lazy_module("v2.fde.local_executor")
+fde_plugin_mount = lazy_module("v2.fde.plugin_mount")
+fde_preflight = lazy_module("v2.fde.preflight")
+fde_dogfood = lazy_module("v2.fde.shadow_dogfood")
+fde_sla_triage = lazy_module("v2.fde.sla_triage_accelerator")
+fde_team_auth = lazy_module("v2.fde.team_auth")
+fde_tpl_extract = lazy_module("v2.fde.template_extract")
+fde_tpl_life = lazy_module("v2.fde.template_lifecycle")
+fde_tpl_store = lazy_module("v2.fde.template_store")
+fde_vendor_gov = lazy_module("v2.fde.vendor_governance")
 
 
 def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:

@@ -338,10 +338,42 @@ def serve_portal_static(handler: Any, path: str, *, portal_dist: Path, data_dir:
             return
         if not target.is_file():
             target = root / "index.html"
-        body = target.read_bytes()
+        from v2.fde import static_assets as static_assets_mod
+
+        req_headers = getattr(handler, "headers", None)
+        resolved_resp = static_assets_mod.resolve_static_response(
+            root,
+            target,
+            accept_encoding=str(req_headers.get("Accept-Encoding") or "") if req_headers is not None else "",
+            if_none_match=str(req_headers.get("If-None-Match") or "") if req_headers is not None else "",
+        )
         suffix = target.suffix.lower()
         ctype = STATIC_TYPES.get(suffix, "application/octet-stream")
-        respond(handler, 200, body, ctype, cache=suffix != ".html")
+        extra_headers = list(resolved_resp["headers"])
+        if int(resolved_resp["status"]) == 304:
+            handler.send_response(304)
+            handler.send_header("Cache-Control", str(resolved_resp["cache_control"]))
+            handler.send_header("X-Content-Type-Options", "nosniff")
+            for hk, hv in extra_headers:
+                handler.send_header(hk, hv)
+            handler.end_headers()
+            return
+        if suffix != ".html" and "immutable" in str(resolved_resp["cache_control"]):
+            body = bytes(resolved_resp["body"])
+            handler.send_response(200)
+            handler.send_header("Content-Type", ctype)
+            handler.send_header("Content-Length", str(len(body)))
+            handler.send_header("X-Content-Type-Options", "nosniff")
+            handler.send_header("Cache-Control", str(resolved_resp["cache_control"]))
+            for hk, hv in extra_headers:
+                handler.send_header(hk, hv)
+            handler.end_headers()
+            try:
+                handler.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):  # pragma: no cover
+                pass
+            return
+        respond(handler, 200, bytes(resolved_resp["body"]), ctype, headers=extra_headers, cache=suffix != ".html")
     except Exception as exc:  # noqa: BLE001
         respond(
             handler,

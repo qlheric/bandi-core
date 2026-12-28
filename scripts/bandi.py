@@ -357,7 +357,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_res.add_argument("--dry-run", action="store_true", default=False)
     p_res.add_argument("--json", action="store_true", default=False)
 
-    args = parser.parse_args(argv)
+    p_fde = sub.add_parser("fde", help="转发至班底 FDE 交付主干子命令（懒加载，零全仓导入开销）")
+    p_fde.add_argument("fde_args", nargs=argparse.REMAINDER, help="传给 scripts/fde.py 的子命令与参数")
+
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # 快速直通 `bandi fde ...`（保留内部 --help / --json 等参数不被外层 argparse 拦截）
+    if raw_argv and raw_argv[0] == "fde":
+        scripts_dir = str(REPO_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import fde as fde_cli_mod
+
+        return int(fde_cli_mod.main(raw_argv[1:]))
+
+    args = parser.parse_args(raw_argv)
     if args.command == "up":
         return _cmd_up(args)
     if args.command == "doctor":

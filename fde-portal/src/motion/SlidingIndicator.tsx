@@ -1,7 +1,5 @@
-import { useEffect, useLayoutEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type React from 'react'
-import { m } from 'motion/react'
-import { MOTION_TRANSITIONS } from './tokens'
 
 interface IndicatorGeom {
   y: number
@@ -12,8 +10,8 @@ interface IndicatorGeom {
 const EMPTY_GEOM: IndicatorGeom = { y: 0, height: 0, ready: false }
 
 /**
- * 客户门户导航选中态滑块（纯合成层 translateY，兼容 domAnimation + strict）：
- * - 首次落位不触发位移动画，切换页面时弹簧滑移；
+ * 客户门户导航选中态滑块（纯 CSS 合成层 translateY，零第三方动效库依赖）：
+ * - 首次落位不触发位移动画，切换页面时平滑滑移；
  * - 静置零重渲染，零 CLS。
  */
 export function SlidingIndicator({
@@ -24,6 +22,7 @@ export function SlidingIndicator({
   activeKey: string
 }) {
   const [geom, setGeom] = useState<IndicatorGeom>(EMPTY_GEOM)
+  const hasMountedRef = useRef(false)
 
   const measure = () => {
     const container = containerRef.current
@@ -52,8 +51,8 @@ export function SlidingIndicator({
   }, [activeKey])
 
   useEffect(() => {
-    // 首次挂载时子组件 useLayoutEffect 早于父元素 ref 挂载，commit 后立即补测一次
     measure()
+    hasMountedRef.current = true
     const onResize = () => measure()
     window.addEventListener('resize', onResize, { passive: true })
     return () => window.removeEventListener('resize', onResize)
@@ -65,13 +64,13 @@ export function SlidingIndicator({
   const topOffset = geom.y + Math.round((geom.height - barHeight) / 2)
 
   return (
-    <m.span
+    <span
       aria-hidden="true"
-      className="sliding-indicator"
-      initial={false}
-      animate={{ y: topOffset, opacity: 1 }}
-      transition={MOTION_TRANSITIONS.snappy}
-      style={{ height: `${barHeight}px` }}
+      className={`sliding-indicator ${hasMountedRef.current ? 'is-animated' : ''}`.trim()}
+      style={{
+        height: `${barHeight}px`,
+        transform: `translateY(${topOffset}px)`,
+      }}
     />
   )
 }

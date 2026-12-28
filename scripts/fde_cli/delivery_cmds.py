@@ -7,14 +7,14 @@ import json
 from pathlib import Path
 from typing import Any
 
-from v2.fde import agent_routing as fde_agent_routing
-from v2.fde import capability_packs as fde_cap_packs
-from v2.fde import dispatch_bridge as fde_dispatch
-from v2.fde import eval_evidence as fde_eval_evidence
-from v2.fde import operate_patrol as fde_patrol
-from v2.fde import portfolio as fde_portfolio
+from .common import emit, lazy_module
 
-from .common import emit
+fde_agent_routing = lazy_module("v2.fde.agent_routing")
+fde_cap_packs = lazy_module("v2.fde.capability_packs")
+fde_dispatch = lazy_module("v2.fde.dispatch_bridge")
+fde_eval_evidence = lazy_module("v2.fde.eval_evidence")
+fde_patrol = lazy_module("v2.fde.operate_patrol")
+fde_portfolio = lazy_module("v2.fde.portfolio")
 
 
 def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:

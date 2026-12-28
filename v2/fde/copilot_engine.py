@@ -362,10 +362,153 @@ def ask_copilot(
     }
 
 
+def ask_portfolio_copilot(
+    data_dir: Path,
+    question: str,
+    *,
+    allowed_engagements: list[str] | tuple[str, ...] | None = None,
+    actor: str = "fde@local",
+    use_local_llm: bool = False,
+    env: Mapping[str, str] | None = None,
+    opener: Any = None,
+) -> dict[str, Any]:
+    """跨项目组合级只读副驾诊断（铁守 R3 零直写，所有引用锚定权威 Portfolio 快照，可选本地模型润色）。"""
+    from . import local_executor as fde_local_exec
+    from . import portfolio as fde_portfolio
+
+    started = time.monotonic()
+    raw_q = str(question or "").strip()
+    if not raw_q:
+        raise CopilotError("invalid", "提问内容不能为空")
+    if len(raw_q) > MAX_QUESTION_CHARS:
+        raise CopilotError("invalid", f"提问长度不能超过 {MAX_QUESTION_CHARS} 字符")
+    clean_q = security_primitives.scrub_text_pii_and_secrets(raw_q)
+    intent = classify_intent(clean_q)
+    summary = fde_portfolio.build_portfolio_summary(Path(data_dir), allowed_engagements=allowed_engagements)
+    projects = list(summary.get("engagements") or [])
+    attention_queue = list(summary.get("attention_queue") or [])
+    corrupt = list(summary.get("corrupt_engagements") or [])
+    gates_health = summary.get("gates_health") if isinstance(summary.get("gates_health"), dict) else {}
+    risk_counters = summary.get("risk_counters") if isinstance(summary.get("risk_counters"), dict) else {}
+
+    not_ready_items = [p for p in projects if not bool(p.get("release_ready"))]
+    p0_p1_items = [a for a in attention_queue if str(a.get("severity") or "") in ("P0", "P1")]
+
+    citations: list[dict[str, str]] = [
+        {
+            "kind": "portfolio",
+            "ref": f"total={int(summary.get('total_engagements', len(projects)))}",
+            "detail": (
+                f"release_ready={int(gates_health.get('release_ready_count', 0))} · "
+                f"attentions={len(attention_queue)} · corrupt={len(corrupt)}"
+            ),
+        }
+    ]
+    actions: list[dict[str, Any]] = []
+    write_blocked = intent == "write_guard"
+    answer_lines: list[str] = []
+
+    if write_blocked:
+        answer_lines.append(
+            "安全守卫（R3 / PEP）：组合级副驾为纯只读诊断引擎，严禁批量批准、放行、删除或绕过任何项目门禁。"
+        )
+        actions.append(
+            _make_action(
+                action_id="open_inbox",
+                label="前往「待我处理」逐项人工确认",
+                target_view="inbox",
+                reason="所有高危放行必须按项目单独人工签认",
+                requires_human_confirm=True,
+            )
+        )
+    else:
+        answer_lines.append(
+            f"组合总览：当前授权可见项目 **{len(projects)}** 个，发布就绪 **{int(gates_health.get('release_ready_count', 0))}** 个，"
+            f"未达放行门禁 **{len(not_ready_items)}** 个，高优待办（P0/P1） **{len(p0_p1_items)}** 条，损坏隔离 **{len(corrupt)}** 个。"
+        )
+        for att in attention_queue[:6]:
+            aeid = str(att.get("engagement_id") or "")
+            sev = str(att.get("severity") or "P2")
+            code = str(att.get("code") or "")
+            summ = str(att.get("summary") or "")
+            answer_lines.append(f"- `[{sev}]` `{aeid}`：{summ}（`{code}`）")
+            citations.append({"kind": "attention", "ref": f"{aeid}:{code}", "detail": sev})
+        for p in not_ready_items[:6]:
+            peid = str(p.get("engagement_id") or "")
+            if not any(c.get("ref", "").startswith(f"{peid}:") for c in citations):
+                answer_lines.append(
+                    f"- `{peid}`（{p.get('stage')}/{p.get('data_level')}）：AC 覆盖 {int(p.get('ac_covered', 0))}/{int(p.get('ac_total', 0))}，尚未满足 release_ready"
+                )
+                citations.append({"kind": "engagement", "ref": peid, "detail": f"stage={p.get('stage')}"})
+        if int(risk_counters.get("emergency_overdue_count", 0)) > 0:
+            citations.append(
+                {
+                    "kind": "risk_counter",
+                    "ref": "emergency_overdue_count",
+                    "detail": str(risk_counters.get("emergency_overdue_count")),
+                }
+            )
+        if not attention_queue and not not_ready_items:
+            answer_lines.append("授权范围内全部项目均已满足放行门禁且无待解决告警。")
+        actions.append(
+            _make_action(
+                action_id="open_inbox",
+                label="打开「待我处理」收敛阻塞项",
+                target_view="inbox",
+                reason="按优先级清理跨项目阻塞",
+            )
+        )
+
+    engine = "deterministic_portfolio_copilot"
+    llm_synthesized = False
+    if use_local_llm and not write_blocked:
+        # 仅尝试私有化本地隔离端点，绝不触碰公网云端；未配置或异常时确定性回退
+        try:
+            ctx_text = "\n".join(answer_lines)
+            llm_res = fde_local_exec.run_local_chat_completion(
+                f"基于以下已核验的组合数据，用不超过 4 句简体中文回答用户问题（严禁编造未出现的项目名或数字）：\n\n{ctx_text}\n\n问题：{clean_q}",
+                env=env,
+                opener=opener,
+            )
+            if llm_res.get("success") and str(llm_res.get("text") or "").strip():
+                answer_lines.append("")
+                answer_lines.append("【本地隔离模型综合说明】")
+                answer_lines.append(security_primitives.scrub_text_pii_and_secrets(str(llm_res["text"]).strip(), max_len=800))
+                engine = "local_llm_grounded_portfolio_copilot"
+                llm_synthesized = True
+        except fde_local_exec.LocalExecutorError:
+            pass
+
+    elapsed = time.monotonic() - started
+    otel_genai_metrics.METRICS.record_genai_operation(
+        system="bandi_copilot",
+        operation="portfolio_chat",
+        status="blocked" if write_blocked else "ok",
+        duration_s=elapsed,
+    )
+    return {
+        "schema_version": COPILOT_SCHEMA_VERSION,
+        "scope": "portfolio",
+        "engine": engine,
+        "llm_required": False,
+        "llm_synthesized": llm_synthesized,
+        "intent": intent,
+        "write_action_blocked": write_blocked,
+        "question_scrubbed": clean_q,
+        "answer": "\n".join(answer_lines),
+        "citations": citations,
+        "suggested_actions": actions,
+        "projects_count": len(projects),
+        "actor": str(actor or "fde@local"),
+        "answered_at": _now_iso(),
+    }
+
+
 __all__ = [
     "COPILOT_SCHEMA_VERSION",
     "CopilotError",
     "QUICK_PROMPTS",
     "ask_copilot",
+    "ask_portfolio_copilot",
     "classify_intent",
 ]

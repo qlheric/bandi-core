@@ -2,14 +2,17 @@
 // v1.5.0：非核心展示页已拆至 portalPages.tsx 与 portalHelpers.ts；本文件聚焦会话兑换、
 // 客户四步阶段投影、AC 快照绑定签认、Go-Live 邮箱 OTP 内存状态机与登出清理契约。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as api from './api'
 import { usePortalStream } from './usePortalStream'
 import { AC_STATE, approvalRoleLabel, computeNextStep, computeTodos, derivePortalMetrics, fmtTime, GO_LIVE_STATE, roleLabel, shortSha } from './portalHelpers'
-import { ArdDocumentCard, ChangeRequestForm, ChangeRequestList, Empty, ErrorPanel, EvidencePage, GoLiveRejectBox, GoLiveSteps, GovernanceAttestationCard, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalConfirmDialog, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, SIGNATURE_MEANING_LABELS, SignatureMeaningField, Splash, StateChip, UploadZone } from './portalPages'
-import { PortalGateSplash } from './PortalAuthGate'
+import { ArdDocumentCard, Empty, ErrorPanel, EvidencePage, GoLiveSteps, GovernanceAttestationCard, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalConfirmDialog, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, SIGNATURE_MEANING_LABELS, SignatureMeaningField, Splash, StateChip } from './portalPages'
 import type { PortalAct } from './portalPages'
 import type { AcStatus, Decision, EngagementView, PageKey, PortalAttestation, SessionView } from './types'
+
+const PortalGateSplash = lazy(() => import('./PortalAuthGate').then((m) => ({ default: m.PortalGateSplash })))
+const RequestsSecondaryPanels = lazy(() => import('./portalRequestsPanels').then((m) => ({ default: m.RequestsSecondaryPanels })))
+const GoLiveRejectBox = lazy(() => import('./portalRequestsPanels').then((m) => ({ default: m.GoLiveRejectBox })))
 
 const PAGES: Array<{ key: PageKey; titleZh: string; label: string; code: string }> = [
   { key: 'overview', titleZh: '项目概览', label: 'Overview', code: '01' },
@@ -120,11 +123,9 @@ export default function App() {
           ? { title: '访问受限', text: boot.message, tone: 'bad' as const, actionLabel: '重新输入邀请链接 / 令牌' }
           : { title: '会话已安全退出', text: '已安全退出。如需再次访问，请使用 FDE 发送的邀请链接。', actionLabel: '使用邀请链接 / 令牌重新进入', actionGhost: true }
     return (
-      <PortalGateSplash
-        {...gate}
-        onRedeemed={(session) => setBoot({ phase: 'ready', session })}
-        onResolveError={resolveInviteError}
-      />
+      <Suspense fallback={<Splash title="正在验证访问凭证" text="正在加载访问门禁…" />}>
+        <PortalGateSplash {...gate} onRedeemed={(session) => setBoot({ phase: 'ready', session })} onResolveError={resolveInviteError} />
+      </Suspense>
     )
   }
   return (
@@ -269,9 +270,7 @@ function Portal({
             {page === 'evidence' && <EvidencePage view={view} />}
             {page === 'requests' && (
               <div className="grid">
-                <ChangeRequestList view={view} session={session} act={act} />
-                <ChangeRequestForm view={view} act={act} />
-                <UploadZone view={view} notify={notify} reload={reload} />
+                <Suspense fallback={<LoadingPanel />}><RequestsSecondaryPanels view={view} session={session} act={act} notify={notify} reload={reload} /></Suspense>
                 <GoLiveZone view={view} session={session} reload={reload} act={act} />
               </div>
             )}
@@ -588,7 +587,7 @@ function GoLiveZone({ view, session, reload, act }: { view: EngagementView; sess
             {otpError && <div className="warn small" role="alert">{otpError}</div>}
           </div>
         )}
-        {isApprover && myStep && myTurn && <GoLiveRejectBox snapshotSha={view.snapshot_sha256} stepLabel={approvalRoleLabel(myStep)} act={act} />}
+        {isApprover && myStep && myTurn && <Suspense fallback={null}><GoLiveRejectBox snapshotSha={view.snapshot_sha256} stepLabel={approvalRoleLabel(myStep)} act={act} /></Suspense>}
         <div className="dim small">说明：本门户提供 21 CFR Part 11 §11.50 签名含义与三要素显现技术控制，须配合甲方 QMS SOP 使用，不构成法定监管认证。</div>
       </div>
     </Panel>
