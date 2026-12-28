@@ -449,8 +449,7 @@ def test_events_o1_checkpoint_speedup_and_row0_tamper_negative_control(
     fde_events.clear_event_checkpoint_cache()
 
     _seed_engagement_full(tmp_path, "e-chain")
-    t_start = time.perf_counter()
-    for i in range(400):
+    for i in range(250):
         fde_events.append_event(
             tmp_path,
             "e-chain",
@@ -462,18 +461,42 @@ def test_events_o1_checkpoint_speedup_and_row0_tamper_negative_control(
                 "ref": f"reports/r{i}.md",
             },
         )
-    total_ms = (time.perf_counter() - t_start) * 1000.0
-    assert total_ms < 8000.0, f"400 appends with O(1) checkpoint took {total_ms:.1f}ms"
 
-    # Measure O(1) project_engagement at E=400
-    t_p = time.perf_counter()
+    # 1) Deterministic O(1) proof: full-chain _validate_events must be called 0 times on checkpoint hit!
+    orig_validate = fde_events._validate_events
+    validate_calls = [0]
+
+    def _counted_validate(eid: str, recs: Any) -> dict[str, Any]:
+        validate_calls[0] += 1
+        return orig_validate(eid, recs)
+
+    monkeypatch.setattr(fde_events, "_validate_events", _counted_validate)
+    for i in range(250, 260):
+        fde_events.append_event(
+            tmp_path,
+            "e-chain",
+            "evidence.recorded",
+            {
+                "evidence_id": f"ev-{i:04d}",
+                "ac_ids": ["AC-1"],
+                "kind": "report",
+                "ref": f"reports/r{i}.md",
+            },
+        )
     proj = fde_events.project_engagement(tmp_path, "e-chain")
-    proj_ms = (time.perf_counter() - t_p) * 1000.0
-    assert proj["evidence_count"] == 400
-    assert proj["last_sequence"] == 400
-    assert proj_ms < 50.0
+    assert validate_calls[0] == 0, f"Expected 0 full-chain validations on O(1) checkpoint hit, got {validate_calls[0]}"
+    assert proj["evidence_count"] == 260
+    assert proj["last_sequence"] == 260
 
-    # Negative control: flip 1 byte in ROW 0 (same byte length, tail hash untouched!)
+    # Strict mode must still run full-chain validation (1 call per project_engagement)
+    monkeypatch.setenv(fde_events.EVENT_VERIFY_MODE_ENV, "strict")
+    proj_strict = fde_events.project_engagement(tmp_path, "e-chain")
+    assert validate_calls[0] == 1
+    assert proj_strict["last_hash"] == proj["last_hash"]
+    monkeypatch.delenv(fde_events.EVENT_VERIFY_MODE_ENV, raising=False)
+
+    # 2) Negative control: flip 1 byte in ROW 0 (same byte length, tail hash untouched!)
+    # Full-file SHA-256 anchor MUST miss and fall back to full _validate_events -> EventLogError!
     log_path = fde_events.event_log_path(tmp_path, "e-chain")
     raw = bytearray(log_path.read_bytes())
     target_idx = raw.index(b"reports/r0.md")
