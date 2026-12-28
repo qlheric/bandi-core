@@ -125,13 +125,16 @@ export function usePortalStream(
           const probeTimeoutId = window.setTimeout(() => probeController.abort(), 3_000)
           window
             .fetch('/api/portal/stream', {
-              method: 'HEAD',
+              method: 'GET',
               credentials: 'same-origin',
+              headers: { Accept: 'text/event-stream' },
               signal: probeController.signal,
             })
             .then((res) => {
+              const status = res.status
+              probeController.abort()
               if (closed) return
-              if (res.status === 404 || res.status === 405) {
+              if (status === 404 || status === 405 || status === 501) {
                 enterFallback()
                 return
               }

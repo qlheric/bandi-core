@@ -377,6 +377,30 @@ async def list_ac_jobs_route(
     return deps.fde_json_response(request, 200, {"jobs": jobs})
 
 
+@router.get(
+    "/engagements/{engagement_id}/ac-runs/{run_id}/patch",
+    summary="只读获取沙箱化可验证补丁提案 unified.diff 与双层验真报告（每次读时强制重算 patch_sha256）",
+)
+async def get_ac_run_patch_route(
+    engagement_id: str,
+    run_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_read_actor),
+) -> Response:
+    if not fde_v20._is_safe_segment(engagement_id) or not fde_v20._is_safe_segment(run_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 或 run_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    app = deps.get_fde_app(request)
+    try:
+        patch_doc = await anyio.to_thread.run_sync(
+            lambda: fde_ac_worker_mod.get_ac_run_patch(Path(app.data_dir), engagement_id, run_id)
+        )
+    except fde_ac_worker_mod.AcWorkerError as exc:
+        status = common_mod.FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        return deps.fde_error_response(request, status, exc.code, str(exc))
+    return deps.fde_json_response(request, 200, {"patch": patch_doc})
+
+
 @router.post(
     "/engagements/{engagement_id}/ac-runs/batch",
     summary="批量/DAG 并行派发多个 AC Worker 异步作业（v4.0 Wave 2，支持依赖分层扇出与跨家族自动实审）",
@@ -448,6 +472,13 @@ async def start_ac_batch_route(
                 max_concurrency=max_conc,
                 enable_mcp_readonly_tools=fde_v20._parse_bool(data.get("enable_mcp_readonly_tools"), default=False),
                 stream_tokens=fde_v20._parse_bool(data.get("stream_tokens"), default=False),
+                run_docker_tests=fde_v20._parse_bool(data.get("run_docker_tests"), default=False),
+                docker_runner=str(data.get("docker_runner") or "unittest"),
+                docker_test_targets=(
+                    [str(x) for x in data.get("docker_test_targets")]
+                    if isinstance(data.get("docker_test_targets"), list)
+                    else ()
+                ),
             )
         except (
             fde_ac_worker_mod.AcWorkerError,

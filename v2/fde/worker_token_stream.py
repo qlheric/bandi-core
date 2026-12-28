@@ -29,8 +29,38 @@ MAX_ACTIVE_RUNS = 256
 CLOSED_RUN_TTL_S = 120.0
 DEFAULT_FLUSH_INTERVAL_S = 0.08
 DEFAULT_FLUSH_CHAR_THRESHOLD = 96
+MAX_HOLDBACK_CHARS = 96
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _split_safe_emit_prefix(buffered: str, *, holdback_cap: int = MAX_HOLDBACK_CHARS) -> tuple[str, str]:
+    """将待推送文本拆分为 (可安全脱敏发射前缀, 暂留尾部)，避免密钥/PII/路径跨分片漏脱敏。"""
+    if not buffered:
+        return "", ""
+    # 从末尾向前扫描连续的 ASCII 非空白/常见 token 字符（可能构成未闭合密钥、邮箱、手机号、身份证、路径）
+    tail_len = 0
+    max_scan = min(len(buffered), holdback_cap)
+    for idx in range(len(buffered) - 1, len(buffered) - max_scan - 1, -1):
+        ch = buffered[idx]
+        if ch.isspace() or ord(ch) > 127 or ch in ",;!?()[]{}\"'`<>":
+            break
+        tail_len += 1
+    # 额外保护 PEM 私钥头跨空格分段（如 "BEGIN PRIVATE "）
+    tail_slice = buffered[-min(len(buffered), holdback_cap) :]
+    pem_idx = tail_slice.upper().rfind("BEGIN ")
+    if pem_idx >= 0:
+        tail_len = max(tail_len, len(tail_slice) - pem_idx)
+    if tail_len <= 0:
+        return buffered, ""
+    if tail_len >= len(buffered):
+        # 整段都是超长无空白 ASCII（超过 512+96）：必须先整段脱敏后再截留末尾 96 字符
+        if len(buffered) > MAX_CHUNK_CHARS + holdback_cap:
+            cut = len(buffered) - holdback_cap
+            return buffered[:cut], buffered[cut:]
+        return "", buffered
+    cut = len(buffered) - tail_len
+    return buffered[:cut], buffered[cut:]
 
 
 def _norm_key(data_dir: Path | str, engagement_id: str, run_id: str) -> tuple[str, str, str]:
@@ -196,12 +226,15 @@ class ThrottledTokenForwarder:
             self._buf.append(piece)
             self._buf_len += len(piece)
             if self._buf_len >= self._char_threshold or (now - self._last_flush) >= self._flush_interval_s:
-                emit_text = "".join(self._buf)
-                self._buf.clear()
-                self._buf_len = 0
-                self._last_flush = now
+                joined = "".join(self._buf)
+                safe_prefix, hold_tail = _split_safe_emit_prefix(joined)
+                if safe_prefix:
+                    emit_text = safe_prefix
+                    self._buf = [hold_tail] if hold_tail else []
+                    self._buf_len = len(hold_tail)
+                    self._last_flush = now
         if emit_text:
-            self._publish_split(emit_text)
+            self._publish_scrubbed(emit_text)
 
     def flush(self) -> None:
         with self._lock:
@@ -211,15 +244,17 @@ class ThrottledTokenForwarder:
             self._buf.clear()
             self._buf_len = 0
             self._last_flush = time.monotonic()
-        self._publish_split(emit_text)
+        self._publish_scrubbed(emit_text)
 
     def close(self) -> None:
         self.flush()
         self._hub.mark_closed(self._data_dir, self._eid, self._run_id)
 
-    def _publish_split(self, text: str) -> None:
-        for idx in range(0, len(text), MAX_CHUNK_CHARS):
-            part = text[idx : idx + MAX_CHUNK_CHARS]
+    def _publish_scrubbed(self, text: str) -> None:
+        # 先在完整窗口上执行跨分片脱敏，再切分 <=512 字符片推送，彻底堵死跨片切分密钥/PII 绕过
+        scrubbed = security_primitives.scrub_text_pii_and_secrets(text, max_len=max(len(text) + 128, MAX_CHUNK_CHARS))
+        for idx in range(0, len(scrubbed), MAX_CHUNK_CHARS):
+            part = scrubbed[idx : idx + MAX_CHUNK_CHARS]
             if part:
                 self._hub.publish(self._data_dir, self._eid, self._run_id, part, notify_broker=True)
 

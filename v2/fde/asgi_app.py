@@ -1007,11 +1007,15 @@ def create_asgi_app(
                 after_seq = max(0, int(last_event_id_raw))
             except ValueError:
                 after_seq = 0
+            try:
+                after_tseq_initial = max(0, int(str(request.query_params.get("after_tseq") or "0").strip()))
+            except ValueError:
+                after_tseq_initial = 0
 
             async def _event_generator() -> AsyncIterator[bytes]:
                 byte_offset = 0
                 cursor_seq = after_seq
-                token_cursor = 0
+                token_cursor = after_tseq_initial
                 token_hub = worker_token_stream_mod.get_transient_token_hub()
                 broker = (
                     fde_event_broker_mod.get_event_broker_for_repo(ha_repo)

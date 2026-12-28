@@ -55,6 +55,7 @@ from .ac_worker_context import (
 )
 from .ac_worker_review import (
     _verify_local_artifact_hash,
+    get_ac_run_patch,
     promote_ac_run_to_evidence,
     review_ac_run,
     run_cross_family_ai_review,
@@ -102,6 +103,10 @@ def dispatch_ac_run(
     max_steps: int = 4,
     enable_mcp_readonly_tools: bool = False,
     on_token: Callable[[str], None] | None = None,
+    patch_edits: list[Mapping[str, Any]] | None = None,
+    run_docker_tests: bool = False,
+    docker_runner: str = "unittest",
+    docker_test_targets: list[str] | tuple[str, ...] = (),
     env: Mapping[str, str] | None = None,
     opener: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -178,6 +183,7 @@ def dispatch_ac_run(
     artifact_ref = artifact_rel
     artifact_sha256 = ""
     artifact_verification = "local_disk_hashed"
+    patch_proposal_meta: dict[str, Any] | None = None
 
     if clean_mode == "deterministic_workspace_check":
         md_lines = [
@@ -285,6 +291,92 @@ def dispatch_ac_run(
         artifact_sha256 = str(blob_meta["sha256"])
         summary_text = raw_out[:300] or ("本地囚禁只读循环执行完成" if status == "completed" else "本地只读循环执行失败")
 
+    elif clean_mode == "local_patch_proposal":
+        from . import worker_spi as _wspi
+
+        if not workspace or not Path(workspace).is_dir():
+            raise AcWorkerError("invalid", "local_patch_proposal 必须提供合法只读 workspace 目录")
+        validated_edits: tuple[Mapping[str, Any], ...] | None = None
+        if patch_edits is not None:
+            if isinstance(patch_edits, (str, bytes)) or not isinstance(patch_edits, Sequence):
+                raise AcWorkerError("invalid", "patch_edits 必须是编辑对象列表")
+            checked_edits: list[Mapping[str, Any]] = []
+            for idx, item in enumerate(patch_edits):
+                if not isinstance(item, Mapping):
+                    raise AcWorkerError("invalid", f"patch_edits[{idx}] 必须是 JSON 对象")
+                checked_edits.append(dict(item))
+            validated_edits = tuple(checked_edits)
+        adapter = _wspi.LocalPatchProposalAdapter()
+        spec = _wspi.WorkerTaskSpec(
+            run_id=run_id,
+            engagement_id=eid,
+            ac_id=clean_ac,
+            data_level=effective_level,
+            mode=clean_mode,
+            fde_role=clean_role,
+            builder_agent_id=builder_agent_id,
+            builder_model_family=builder_family,
+            executor=executor,
+            instruction=clean_instr,
+            context_sha256=ctx_pack["context_sha256"],
+            context_prompt=ctx_pack["prompt"],
+            context_bundle=ctx_pack["bundle"],
+            workspace=Path(workspace),
+            max_steps=max_steps,
+            env=env,
+            opener=opener,
+            allowed_local_tools=allowed_local_tools,
+            data_dir=Path(data_dir),
+            enable_mcp_readonly_tools=bool(enable_mcp_readonly_tools),
+            stream_tokens=bool(on_token is not None),
+            on_token=on_token,
+            patch_edits=validated_edits,
+            run_docker_tests=bool(run_docker_tests),
+            docker_runner=str(docker_runner or "unittest"),
+            docker_test_targets=tuple(str(t) for t in docker_test_targets),
+        )
+        try:
+            handle = adapter.start(spec)
+        except _wspi.WorkerSpiError as exc:
+            raise AcWorkerError(exc.code, str(exc)) from exc
+        rec_out = adapter.collect_receipt(handle)
+        status = "completed" if rec_out.get("status") == "completed" else "failed"
+        content = str(rec_out.get("artifact_content") or "")
+        art_guard = edge_bridge.scan_and_neutralize_text(content, source="ac_worker", record_metric=True)
+        if art_guard["injection_guard"].get("verdict") == "blocked_sanitized":
+            content = str(art_guard["text"])
+        blob_meta = state_io.put_verified_blob(
+            Path(data_dir),
+            blob_namespace=AC_ARTIFACT_BLOB_NS,
+            blob_key=_artifact_blob_key(eid, artifact_rel),
+            raw_bytes=content.encode("utf-8"),
+            file_path=artifact_abs,
+            content_type="text/markdown; charset=utf-8",
+        )
+        artifact_sha256 = str(blob_meta["sha256"])
+        patch_meta_in = rec_out.get("patch_proposal")
+        patch_diff_txt = str(rec_out.get("patch_diff") or "")
+        if isinstance(patch_meta_in, Mapping) and patch_diff_txt:
+            p_rel = str(patch_meta_in.get("patch_ref") or f"{AC_RUNS_DIR}/{run_id}.patch.diff")
+            p_abs = store.engagement_dir(Path(data_dir), eid) / p_rel
+            p_blob = state_io.put_verified_blob(
+                Path(data_dir),
+                blob_namespace=AC_ARTIFACT_BLOB_NS,
+                blob_key=_artifact_blob_key(eid, p_rel),
+                raw_bytes=patch_diff_txt.encode("utf-8"),
+                file_path=p_abs,
+                content_type="text/x-diff; charset=utf-8",
+            )
+            patch_proposal_meta = dict(patch_meta_in)
+            patch_proposal_meta["patch_ref"] = p_rel
+            patch_proposal_meta["patch_sha256"] = str(p_blob["sha256"])
+        rec_findings = rec_out.get("findings") if isinstance(rec_out.get("findings"), Mapping) else {}
+        facts_cited = [edge_bridge.neutralize_high_risk_text(str(x)) for x in (rec_findings.get("facts_cited") or [])]
+        assumptions = [edge_bridge.neutralize_high_risk_text(str(x)) for x in (rec_findings.get("assumptions") or [])]
+        open_questions = [edge_bridge.neutralize_high_risk_text(str(x)) for x in (rec_findings.get("open_questions") or [])]
+        tool_trace = list(rec_out.get("tool_trace") or [])[:30]
+        summary_text = edge_bridge.neutralize_high_risk_text(str(rec_out.get("summary") or "沙箱补丁提案已处理"))[:300]
+
     else:  # external_cli_receipt (L1 only)
         if not isinstance(external_receipt, Mapping):
             raise AcWorkerError("invalid", "external_cli_receipt 模式必须提供 external_receipt 对象")
@@ -342,6 +434,8 @@ def dispatch_ac_run(
     if exec_bundle_sha:
         record["binding_schema_version"] = "2.2"
         record["execution_bundle_sha256"] = exec_bundle_sha
+    if patch_proposal_meta is not None:
+        record["patch_proposal"] = patch_proposal_meta
     record["execution_sha256"] = _canonical_sha256(_execution_core(record))
 
     run_file = _run_path(Path(data_dir), eid, run_id)
@@ -545,6 +639,7 @@ __all__ = [
     "build_ac_context_bundle",
     "persist_ac_run_record",
     "dispatch_ac_run",
+    "get_ac_run_patch",
     "run_cross_family_ai_review",
     "review_ac_run",
     "promote_ac_run_to_evidence",

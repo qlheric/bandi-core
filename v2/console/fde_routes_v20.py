@@ -382,6 +382,28 @@ def handle_v20_get(
         return True
 
     if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3] == "ac-runs"
+        and parts[5] == "patch"
+    ):
+        eid = urllib.parse.unquote(parts[2])
+        rid = urllib.parse.unquote(parts[4])
+        if not _is_safe_segment(eid) or not _is_safe_segment(rid):
+            handler._send_coded_error(400, "invalid", "engagement_id 或 run_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        try:
+            patch_doc = fde_ac_worker_mod.get_ac_run_patch(Path(handler.app.data_dir), eid, rid)
+        except fde_ac_worker_mod.AcWorkerError as exc:
+            status = 404 if exc.code == "not_found" else (409 if exc.code in ("integrity_error", "corrupt") else 400)
+            handler._send_coded_error(status, exc.code, str(exc))
+            return True
+        handler._send_json(200, {"patch": patch_doc})
+        return True
+
+    if (
         len(parts) == 5
         and parts[:2] == ["fde", "engagements"]
         and parts[3:] == ["ac-runs", "jobs"]
@@ -906,6 +928,13 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
                 ),
                 enable_mcp_readonly_tools=_parse_bool(data.get("enable_mcp_readonly_tools"), default=False),
                 stream_tokens=_parse_bool(data.get("stream_tokens"), default=False),
+                run_docker_tests=_parse_bool(data.get("run_docker_tests"), default=False),
+                docker_runner=str(data.get("docker_runner") or "unittest"),
+                docker_test_targets=(
+                    [str(x) for x in data.get("docker_test_targets")]
+                    if isinstance(data.get("docker_test_targets"), list)
+                    else ()
+                ),
             ),
             after_fn=lambda res: {"batch_id": res["batch_id"], "count": res["count"], "layers": len(res["layers"])},
             response_fn=lambda res: res,
@@ -942,6 +971,14 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
                 ),
                 enable_mcp_readonly_tools=_parse_bool(data.get("enable_mcp_readonly_tools"), default=False),
                 stream_tokens=_parse_bool(data.get("stream_tokens"), default=False),
+                patch_edits=data.get("patch_edits"),
+                run_docker_tests=_parse_bool(data.get("run_docker_tests"), default=False),
+                docker_runner=str(data.get("docker_runner") or "unittest"),
+                docker_test_targets=(
+                    [str(x) for x in data.get("docker_test_targets")]
+                    if isinstance(data.get("docker_test_targets"), list)
+                    else ()
+                ),
             ),
             after_fn=lambda job: {"run_id": job["run_id"], "status": job["status"]},
             response_fn=lambda job: {"job": job, "run_id": job["run_id"]},
@@ -1023,6 +1060,14 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
                     data.get("max_steps"), "max_steps", default=4, low=1, high=12, err_cls=fde_ac_worker_mod.AcWorkerError
                 ),
                 enable_mcp_readonly_tools=_parse_bool(data.get("enable_mcp_readonly_tools"), default=False),
+                patch_edits=data.get("patch_edits"),
+                run_docker_tests=_parse_bool(data.get("run_docker_tests"), default=False),
+                docker_runner=str(data.get("docker_runner") or "unittest"),
+                docker_test_targets=(
+                    [str(x) for x in data.get("docker_test_targets")]
+                    if isinstance(data.get("docker_test_targets"), list)
+                    else ()
+                ),
             ),
             after_fn=lambda res: {
                 "run_id": res["ac_run"]["run_id"],

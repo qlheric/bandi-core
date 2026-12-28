@@ -116,6 +116,10 @@ class WorkerTaskSpec:
     enable_mcp_readonly_tools: bool = False
     stream_tokens: bool = False
     on_token: Callable[[str], None] | None = None
+    patch_edits: tuple[Mapping[str, Any], ...] | None = None
+    run_docker_tests: bool = False
+    docker_runner: str = "unittest"
+    docker_test_targets: tuple[str, ...] = ()
 
 
 @dataclass
@@ -631,6 +635,325 @@ class ExternalL1Adapter:
         return dict(handle.receipt)
 
 
+class LocalPatchProposalAdapter:
+    """沙箱化可验证代码补丁提案适配器（R3 铁律：原工作区 100% 只读，仅产出防篡改 unified.diff + 双层验真报告）。"""
+
+    def __init__(self, *, adapter_id: str = "local_patch_proposal", model_family: str = "local-patch") -> None:
+        self.capabilities = WorkerCapabilities(
+            adapter_id=adapter_id,
+            adapter_kind="local_patch_proposal",
+            capabilities=("ac_execute", "patch_proposal", "tier0_verify", "tier1_docker_verify"),
+            allowed_data_levels=("L1", "L2", "L3"),
+            readonly_only=True,
+            model_family=model_family,
+            executor_ref="worker:local-patch",
+        )
+        self.allowed_data_levels = self.capabilities.allowed_data_levels
+
+    def start(
+        self,
+        spec: WorkerTaskSpec,
+        *,
+        emit_event: EventEmitter | None = None,
+        is_cancelled: CancelProbe | None = None,
+    ) -> WorkerHandle:
+        from . import patch_sandbox
+
+        enforce_spi_data_level(self, spec.data_level, env=spec.env)
+        handle = WorkerHandle(handle_id=f"hdl_{uuid.uuid4().hex[:10]}", adapter_id=self.capabilities.adapter_id)
+        if _check_cancel(is_cancelled, handle):
+            return handle
+        if spec.workspace is None or not Path(spec.workspace).is_dir():
+            raise WorkerSpiError("invalid", "local_patch_proposal 必须提供合法只读 workspace 目录")
+
+        ws_path = Path(spec.workspace)
+        tool_trace: list[dict[str, Any]] = []
+        raw_model_out = ""
+        edits_or_raw: Any = None
+
+        if spec.patch_edits:
+            edits_or_raw = list(spec.patch_edits)
+            _emit(
+                emit_event,
+                {
+                    "type": "tool.call",
+                    "phase": "patch_sandbox_prepare",
+                    "step_index": 2,
+                    "step_total": 4,
+                    "tool": "patch_sandbox",
+                    "title": f"在 .git-stripped 洁净影子树中校验 {len(edits_or_raw)} 处结构化补丁编辑",
+                    "detail": f"readonly_original_workspace=True · run_docker_tests={bool(spec.run_docker_tests)}",
+                },
+            )
+            tool_trace.append({"tool": "patch_edits_direct", "count": len(edits_or_raw)})
+        else:
+            patch_protocol_guide = (
+                "\n\n## 补丁提案输出协议（R3 严格只读原仓）\n"
+                "请先用只读工具核对需要修改的目标文件原文，然后严格按以下 JSON 输出精准补丁（不要手写 unified diff 行号）：\n"
+                "```json\n"
+                '{"summary":"简述修复原因与范围","edits":[{"path":"相对文件路径","search":"文件中精确唯一存在的原片段","replace":"替换后的新片段","rationale":"改动理由"}]}\n'
+                "```\n"
+                "要求：每个 search 必须在原文件中精确出现且仅出现 1 次；禁止触碰 .git/.env/密钥文件；严禁引入 SQL 拼接或 except: pass。\n"
+            )
+            prompt_full = (
+                spec.context_prompt
+                + (f"\n\n## 补充任务指令\n{spec.instruction}" if spec.instruction else "")
+                + patch_protocol_guide
+            )
+            _emit(
+                emit_event,
+                {
+                    "type": "tool.call",
+                    "phase": "local_patch_generate",
+                    "step_index": 2,
+                    "step_total": 4,
+                    "tool": "local_readonly_tool_loop",
+                    "title": f"调用本地隔离模型 {spec.executor} 生成受控 SEARCH/REPLACE 补丁提案",
+                    "detail": f"max_steps={spec.max_steps} · 原工作区严格只读",
+                },
+            )
+            try:
+                res = local_executor.run_local_readonly_tool_loop(
+                    prompt_full,
+                    workspace=ws_path,
+                    executor_or_profile=spec.executor,
+                    system_prompt=spec.system_prompt,
+                    allowed_tool_names=spec.allowed_local_tools,
+                    max_steps=spec.max_steps,
+                    write_output_file=False,
+                    data_dir=spec.data_dir,
+                    engagement_id=spec.engagement_id,
+                    enable_mcp_readonly_tools=bool(spec.enable_mcp_readonly_tools),
+                    stream=bool(spec.stream_tokens),
+                    on_token=spec.on_token if spec.stream_tokens else None,
+                    env=spec.env,
+                    opener=spec.opener,
+                )
+            except local_executor.LocalExecutorError as exc:
+                raise WorkerSpiError(exc.code, str(exc)) from exc
+            if _check_cancel(is_cancelled, handle):
+                return handle
+            raw_model_out = str(res.get("text") or res.get("error") or "").strip()
+            tool_trace.extend(list(res.get("tool_trace") or res.get("tool_calls") or [])[:20])
+            if not res.get("success") or not raw_model_out:
+                from . import edge_bridge as fde_edge_bridge
+
+                clean_fail_raw = fde_edge_bridge.neutralize_high_risk_text(
+                    sanitize_slice(raw_model_out or "本地模型未返回补丁提案", max_len=1200)
+                )
+                fail_md = f"# Patch Proposal Failed ({spec.run_id})\n\n{clean_fail_raw}\n"
+                handle.status = "failed"
+                handle.finished_at = _now_iso()
+                handle.receipt = {
+                    "status": "failed",
+                    "summary": clean_fail_raw[:300],
+                    "artifact_content": fail_md,
+                    "artifact_sha256": hashlib.sha256(fail_md.encode("utf-8")).hexdigest(),
+                    "artifact_verification": "local_disk_hashed",
+                    "tool_trace": tool_trace,
+                }
+                return handle
+            edits_or_raw = raw_model_out
+
+        # 在 .git-stripped 洁净影子树运行确定性 Diff + Tier-0 (+ 可选 Tier-1 Docker) 验真；首次解析/锚定失败时给模型 1 次自修
+        proposal: dict[str, Any] | None = None
+        last_err: patch_sandbox.PatchSandboxError | None = None
+        for attempt in range(2):
+            try:
+                proposal = patch_sandbox.run_patch_proposal_pipeline(
+                    ws_path,
+                    edits_or_raw,
+                    run_docker_tests=bool(spec.run_docker_tests),
+                    docker_runner=spec.docker_runner,
+                    docker_test_targets=spec.docker_test_targets,
+                    env=spec.env,
+                )
+                break
+            except patch_sandbox.PatchSandboxError as exc:
+                last_err = exc
+                if attempt == 0 and not spec.patch_edits and exc.code in ("invalid_patch_format", "search_not_found", "search_ambiguous"):
+                    _emit(
+                        emit_event,
+                        {
+                            "type": "tool.result",
+                            "phase": "patch_self_repair",
+                            "step_index": 2,
+                            "step_total": 4,
+                            "tool": "patch_sandbox",
+                            "title": f"补丁锚定校验未通过（{exc.code}），触发 1 次模型自修",
+                            "output_slice": sanitize_slice(str(exc), max_len=240),
+                        },
+                    )
+                    repair_prompt = (
+                        f"{spec.context_prompt}\n\n"
+                        f"上一轮补丁提案未能干净应用（{exc.code}：{exc}）。\n"
+                        f"请重新使用 read_file 精确读取原文后，仅输出有效 JSON `{{\"summary\":\"...\",\"edits\":[{{\"path\":\"...\",\"search\":\"...\",\"replace\":\"...\"}}]}}`。"
+                    )
+                    try:
+                        retry_res = local_executor.run_local_readonly_tool_loop(
+                            repair_prompt,
+                            workspace=ws_path,
+                            executor_or_profile=spec.executor,
+                            system_prompt=spec.system_prompt,
+                            allowed_tool_names=spec.allowed_local_tools,
+                            max_steps=max(2, min(spec.max_steps, 4)),
+                            write_output_file=False,
+                            data_dir=spec.data_dir,
+                            engagement_id=spec.engagement_id,
+                            enable_mcp_readonly_tools=bool(spec.enable_mcp_readonly_tools),
+                            stream=bool(spec.stream_tokens),
+                            on_token=spec.on_token if spec.stream_tokens else None,
+                            env=spec.env,
+                            opener=spec.opener,
+                        )
+                        edits_or_raw = str(retry_res.get("text") or "").strip()
+                        tool_trace.extend(list(retry_res.get("tool_trace") or [])[:10])
+                        continue
+                    except local_executor.LocalExecutorError:
+                        break
+                break
+
+        if proposal is None:
+            err_code = last_err.code if last_err is not None else "patch_failed"
+            err_msg = str(last_err) if last_err is not None else "补丁提案生成失败"
+            raise WorkerSpiError(err_code, err_msg)
+
+        tier0 = proposal["tier0_report"]
+        tier1 = proposal.get("tier1_report")
+        _emit(
+            emit_event,
+            {
+                "type": "tool.result",
+                "phase": "patch_verified",
+                "step_index": 3,
+                "step_total": 4,
+                "tool": "patch_sandbox",
+                "title": (
+                    f"沙箱补丁验真完成：Tier-0 {'通过' if tier0['passed'] else '拦截'}"
+                    + (f" · Tier-1 Docker {tier1.get('status')}" if isinstance(tier1, dict) else "")
+                ),
+                "output_slice": (
+                    f"patch_sha256={proposal['patch_sha256'][:12]}… · "
+                    f"files={len(proposal['changed_files'])} · "
+                    f"+{proposal['diff_stats']['lines_added']}/-{proposal['diff_stats']['lines_removed']}"
+                ),
+            },
+        )
+        tool_trace.append(
+            {
+                "tool": "patch_sandbox",
+                "ok": bool(proposal["passed"]),
+                "patch_sha256": proposal["patch_sha256"][:16],
+                "tier0_passed": bool(tier0["passed"]),
+                "tier1_status": str(tier1.get("status") or "not_requested") if isinstance(tier1, dict) else "not_requested",
+            }
+        )
+
+        patch_ref = f"ac-runs/{spec.run_id}.patch.diff"
+        tier1_line = (
+            f"- tier1_docker: status={tier1.get('status')} passed={tier1.get('passed')} exit_code={tier1.get('exit_code', 'n/a')}"
+            if isinstance(tier1, dict)
+            else "- tier1_docker: not_requested (仅运行 Tier-0 零宿主机 RCE 验证)"
+        )
+        from . import edge_bridge as fde_edge_bridge
+
+        raw_note = str(proposal.get("summary_note") or "").strip()
+        safe_summary_note = (
+            fde_edge_bridge.neutralize_high_risk_text(sanitize_slice(raw_note, max_len=400))
+            if raw_note
+            else "已生成可独立验证的只读补丁提案（严禁自动写回原仓）。"
+        )
+        content = (
+            f"# AC Worker Sandboxed Patch Proposal ({spec.run_id})\n"
+            f"- engagement_id: {spec.engagement_id}\n"
+            f"- ac_id: {spec.ac_id}\n"
+            f"- context_sha256: {spec.context_sha256}\n"
+            f"- patch_ref: {patch_ref}\n"
+            f"- patch_sha256: {proposal['patch_sha256']}\n"
+            f"- readonly_original_workspace: true\n"
+            f"- auto_applied: false\n"
+            f"- changed_files: {', '.join(proposal['changed_files'])}\n"
+            f"- tier0_static_and_wasm: passed={tier0['passed']} blockers={tier0['blocker_count']} warnings={tier0['warning_count']}\n"
+            f"{tier1_line}\n\n"
+            f"## 补丁摘要\n{safe_summary_note}\n\n"
+            f"## Unified Diff 预览\n```diff\n{proposal['unified_diff'][:12000]}\n```\n"
+        )
+        tier0_summary = (
+            "通过" if tier0["passed"] else f"拦截 {tier0['blocker_count']} 项红线"
+        )
+        facts_cited = [
+            f"[patch_sandbox] 洁净影子树生成补丁 {len(proposal['changed_files'])} 文件 (+{proposal['diff_stats']['lines_added']}/-{proposal['diff_stats']['lines_removed']})，patch_sha256={proposal['patch_sha256'][:12]}…",
+            f"[tier0] 零宿主机 RCE 静态/AST/Rust 验真：{tier0_summary}",
+        ]
+        if isinstance(tier1, dict) and tier1.get("executed"):
+            facts_cited.append(
+                f"[tier1_docker] 隔离容器单测（--network=none --read-only）：status={tier1.get('status')} duration_ms={tier1.get('duration_ms')}"
+            )
+        assumptions = []
+        if not (isinstance(tier1, dict) and tier1.get("executed")):
+            assumptions.append("本次仅执行 Tier-0 静态/AST/Rust 验真，尚未在隔离容器中运行动态业务单测")
+        open_questions = [
+            f"[Tier-0 {b.get('rule')}] {b.get('path')}:{b.get('line')} {b.get('message')}"
+            for b in (tier0.get("blockers") or [])[:8]
+        ]
+
+        patch_meta: dict[str, Any] = {
+            "schema_version": "bandi-patch-proposal/1.0",
+            "patch_ref": patch_ref,
+            "patch_sha256": proposal["patch_sha256"],
+            "changed_files": list(proposal["changed_files"]),
+            "diff_stats": dict(proposal["diff_stats"]),
+            "readonly_original_workspace": True,
+            "auto_applied": False,
+            "passed": bool(proposal["passed"]),
+            "tier0_report": tier0,
+            "tier1_report": tier1,
+            "apply_command_hint": proposal["apply_command_hint"],
+        }
+        status = "completed" if proposal["passed"] else "failed"
+        handle.status = status
+        handle.finished_at = _now_iso()
+        handle.receipt = {
+            "status": status,
+            "raw_output": raw_model_out,
+            "artifact_content": content,
+            "artifact_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            "artifact_verification": "local_disk_hashed",
+            "patch_diff": proposal["unified_diff"],
+            "patch_proposal": patch_meta,
+            "findings": {
+                "facts_cited": facts_cited,
+                "assumptions": assumptions,
+                "open_questions": open_questions,
+            },
+            "summary": (
+                f"沙箱补丁提案已生成并验真通过（{len(proposal['changed_files'])} 文件，patch={proposal['patch_sha256'][:12]}…）"
+                if proposal["passed"]
+                else f"沙箱补丁提案被安全/验证门禁拦截（Tier-0 blockers={tier0['blocker_count']}）"
+            ),
+            "tool_trace": tool_trace,
+        }
+        return handle
+
+    def poll(self, handle: WorkerHandle) -> dict[str, Any]:
+        return {
+            "handle_id": handle.handle_id,
+            "adapter_id": handle.adapter_id,
+            "status": handle.status,
+            "cancelled": handle.cancelled,
+        }
+
+    def cancel(self, handle: WorkerHandle) -> bool:
+        handle.cancelled = True
+        if handle.status == "running":
+            handle.status = "cancelled"
+            handle.finished_at = _now_iso()
+        return True
+
+    def collect_receipt(self, handle: WorkerHandle) -> dict[str, Any]:
+        return dict(handle.receipt)
+
+
 class WorkerAdapterRegistry:
     """线程安全的可插拔 SPI 适配器注册表（供 Phase 4 外骨骼注册扩展适配器）。"""
 
@@ -639,6 +962,7 @@ class WorkerAdapterRegistry:
         self._adapters: dict[str, WorkerAdapter] = {
             "deterministic_workspace_check": LocalDeterministicAdapter(),
             "local_readonly_loop": LocalModelReadonlyAdapter(),
+            "local_patch_proposal": LocalPatchProposalAdapter(),
             "external_cli_receipt": ExternalL1Adapter(),
         }
 
@@ -711,6 +1035,7 @@ __all__ = [
     "WorkerAdapter",
     "LocalDeterministicAdapter",
     "LocalModelReadonlyAdapter",
+    "LocalPatchProposalAdapter",
     "ExternalL1Adapter",
     "WorkerAdapterRegistry",
     "enforce_spi_data_level",

@@ -1,6 +1,7 @@
 import { buildJsonAuthHeaders, errorFromResponse, getJson, postJson } from '../api'
 import type {
   AcAiReview,
+  AcPatchDetail,
   AcWorkerJob,
   AcWorkerJobEventsResponse,
   AcWorkerRun,
@@ -309,7 +310,7 @@ export async function startAcJob(
   id: string,
   input: {
     ac_id: string
-    mode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'
+    mode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'local_patch_proposal' | 'external_cli_receipt'
     fde_role?: string
     instruction?: string
     workspace?: string
@@ -319,9 +320,21 @@ export async function startAcJob(
     auto_ai_review?: boolean
     enable_mcp_readonly_tools?: boolean
     stream_tokens?: boolean
+    run_docker_tests?: boolean
+    docker_runner?: 'unittest' | 'pytest'
+    docker_test_targets?: string[]
   },
 ): Promise<{ job: AcWorkerJob; run_id: string }> {
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/jobs`, input)
+}
+
+export async function getAcRunPatch(
+  id: string,
+  runId: string,
+): Promise<{ patch: AcPatchDetail }> {
+  return getJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/${encodeURIComponent(runId)}/patch`,
+  )
 }
 
 export interface AcBatchDispatchResponse {
@@ -339,7 +352,7 @@ export async function startAcBatchJobs(
   input: {
     ac_ids?: string[]
     depends_on?: Record<string, string[]>
-    mode: 'deterministic_workspace_check' | 'local_readonly_loop'
+    mode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'local_patch_proposal'
     fde_role?: string
     instruction?: string
     workspace?: string
@@ -350,6 +363,9 @@ export async function startAcBatchJobs(
     max_concurrency?: number
     enable_mcp_readonly_tools?: boolean
     stream_tokens?: boolean
+    run_docker_tests?: boolean
+    docker_runner?: 'unittest' | 'pytest'
+    docker_test_targets?: string[]
   },
 ): Promise<AcBatchDispatchResponse> {
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/batch`, input)

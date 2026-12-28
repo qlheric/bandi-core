@@ -325,6 +325,12 @@ def run_claimed_distributed_job(
         req_local_only = bool(payload.get("require_local_only", False))
         enable_mcp_tools = bool(payload.get("enable_mcp_readonly_tools", False))
         stream_tokens = bool(payload.get("stream_tokens", False))
+        raw_patch_edits = payload.get("patch_edits")
+        patch_edits_t = tuple(raw_patch_edits) if isinstance(raw_patch_edits, list) else None
+        run_docker_tests = bool(payload.get("run_docker_tests", False))
+        docker_runner = str(payload.get("docker_runner") or "unittest")
+        raw_dt = payload.get("docker_test_targets")
+        docker_targets_t = tuple(str(x) for x in raw_dt) if isinstance(raw_dt, list) else ()
         raw_tools = payload.get("allowed_local_tools")
         allowed_local_tools = tuple(str(t) for t in raw_tools) if isinstance(raw_tools, list) else None
         ext_receipt = payload.get("external_receipt") if isinstance(payload.get("external_receipt"), Mapping) else None
@@ -372,6 +378,10 @@ def run_claimed_distributed_job(
             enable_mcp_readonly_tools=enable_mcp_tools,
             stream_tokens=stream_tokens,
             on_token=token_forwarder,
+            patch_edits=patch_edits_t,
+            run_docker_tests=run_docker_tests,
+            docker_runner=docker_runner,
+            docker_test_targets=docker_targets_t,
         )
         runtime._execute_job(
             eid,

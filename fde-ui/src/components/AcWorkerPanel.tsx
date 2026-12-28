@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import type React from 'react'
 import { m } from 'motion/react'
 import {
@@ -25,11 +25,14 @@ import type {
   EngagementDetail,
 } from '../types'
 
-type WorkerMode = 'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'
+const PatchDiffViewer = lazy(() => import('./PatchDiffViewer'))
+
+type WorkerMode = 'deterministic_workspace_check' | 'local_readonly_loop' | 'local_patch_proposal' | 'external_cli_receipt'
 
 const MODE_LABELS: Record<WorkerMode, string> = {
   deterministic_workspace_check: '本地确定性工作区核查',
   local_readonly_loop: '私有化本地模型只读循环',
+  local_patch_proposal: '沙箱化可验证代码补丁提案（R3 零改原仓）',
   external_cli_receipt: '外部跨家族 CLI 回执接入（仅 L1）',
 }
 
@@ -76,6 +79,10 @@ export function AcWorkerPanel({
   const [autoAiReview, setAutoAiReview] = useState(true)
   const [enableMcpTools, setEnableMcpTools] = useState(false)
   const [streamTokens, setStreamTokens] = useState(true)
+  const [runDockerTests, setRunDockerTests] = useState(false)
+  const [dockerRunner, setDockerRunner] = useState<'unittest' | 'pytest'>('unittest')
+  const [dockerTargetsText, setDockerTargetsText] = useState('')
+  const [expandedPatchRunId, setExpandedPatchRunId] = useState('')
   const [allowedWorkspaces, setAllowedWorkspaces] = useState<AllowedWorkspaceOption[]>([])
   const [workspace, setWorkspace] = useState('')
   const [customSubdir, setCustomSubdir] = useState('')
@@ -113,6 +120,7 @@ export function AcWorkerPanel({
       pollAbortRef.current = controller
       const token = ++pollRunRef.current
       let cursor = 0
+      let tokenCursor = 0
       let backoffMs = 1500
       let lastJobSig = ''
       setTranscript([])
@@ -142,7 +150,7 @@ export function AcWorkerPanel({
         if (typeof document !== 'undefined' && document.hidden) return 'hidden'
         if (typeof window.EventSource !== 'function') return 'partial'
         return new Promise<'completed' | 'partial' | 'hidden' | 'aborted'>((resolve) => {
-          const url = `/api/fde/engagements/${encodeURIComponent(eid)}/ac-runs/jobs/${encodeURIComponent(runId)}/stream?after_seq=${cursor}`
+          const url = `/api/fde/engagements/${encodeURIComponent(eid)}/ac-runs/jobs/${encodeURIComponent(runId)}/stream?after_seq=${cursor}&after_tseq=${tokenCursor}`
           const es = new EventSource(url)
           setStreamTransport('sse')
           const onVisibility = () => {
@@ -187,7 +195,11 @@ export function AcWorkerPanel({
           es.addEventListener('token', (ev: MessageEvent) => {
             if (pollRunRef.current !== token) return
             try {
-              const parsed = JSON.parse(String(ev.data || '{}')) as { text?: string }
+              const parsed = JSON.parse(String(ev.data || '{}')) as { tseq?: number; text?: string }
+              if (typeof parsed.tseq === 'number') {
+                if (parsed.tseq <= tokenCursor) return
+                tokenCursor = parsed.tseq
+              }
               if (typeof parsed.text === 'string' && parsed.text) {
                 setLiveTokens((prev) => (prev + parsed.text).slice(-8000))
               }
@@ -445,6 +457,11 @@ export function AcWorkerPanel({
     const resolvedWorkspace =
       workspace === '__custom_relative__' ? customSubdir.trim() : workspace.trim()
 
+    const usesLocalModel = targetMode === 'local_readonly_loop' || targetMode === 'local_patch_proposal'
+    const parsedDockerTargets = dockerTargetsText
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
     await runAction(`正在投递 ${targetAc} 异步 AI 员工后台作业…`, async () => {
       const res = await startAcJob(eid, {
         ac_id: targetAc,
@@ -453,8 +470,14 @@ export function AcWorkerPanel({
         instruction: targetInstr.trim() || undefined,
         external_receipt: extReceipt,
         auto_ai_review: autoAiReview,
-        enable_mcp_readonly_tools: targetMode === 'local_readonly_loop' ? enableMcpTools : false,
-        stream_tokens: targetMode === 'local_readonly_loop' ? streamTokens : false,
+        enable_mcp_readonly_tools: usesLocalModel ? enableMcpTools : false,
+        stream_tokens: usesLocalModel ? streamTokens : false,
+        run_docker_tests: targetMode === 'local_patch_proposal' ? runDockerTests : false,
+        docker_runner: targetMode === 'local_patch_proposal' ? dockerRunner : undefined,
+        docker_test_targets:
+          targetMode === 'local_patch_proposal' && parsedDockerTargets.length > 0
+            ? parsedDockerTargets
+            : undefined,
       })
       setActiveJob(res.job)
       setRecentJobs((prev) => [res.job, ...prev.filter((j) => j.run_id !== res.job.run_id)].slice(0, 6))
@@ -490,10 +513,16 @@ export function AcWorkerPanel({
       setErrSeq((n) => n + 1)
       return
     }
-    const batchMode: 'deterministic_workspace_check' | 'local_readonly_loop' =
-      mode === 'local_readonly_loop' ? 'local_readonly_loop' : 'deterministic_workspace_check'
+    const batchMode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'local_patch_proposal' =
+      mode === 'local_readonly_loop' || mode === 'local_patch_proposal'
+        ? mode
+        : 'deterministic_workspace_check'
     const resolvedWorkspace =
       workspace === '__custom_relative__' ? customSubdir.trim() : workspace.trim()
+    const parsedDockerTargets = dockerTargetsText
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
     await runAction(`正在 DAG 批量扇出 ${selectedAcs.length} 条 AC 作业…`, async () => {
       const res = await startAcBatchJobs(eid, {
         ac_ids: selectedAcs,
@@ -503,8 +532,14 @@ export function AcWorkerPanel({
         instruction: instruction.trim() || undefined,
         auto_ai_review: autoAiReview,
         max_concurrency: batchConcurrency,
-        enable_mcp_readonly_tools: batchMode === 'local_readonly_loop' ? enableMcpTools : false,
-        stream_tokens: batchMode === 'local_readonly_loop' ? streamTokens : false,
+        enable_mcp_readonly_tools: batchMode !== 'deterministic_workspace_check' ? enableMcpTools : false,
+        stream_tokens: batchMode !== 'deterministic_workspace_check' ? streamTokens : false,
+        run_docker_tests: batchMode === 'local_patch_proposal' ? runDockerTests : false,
+        docker_runner: batchMode === 'local_patch_proposal' ? dockerRunner : undefined,
+        docker_test_targets:
+          batchMode === 'local_patch_proposal' && parsedDockerTargets.length > 0
+            ? parsedDockerTargets
+            : undefined,
       })
       setBatchResult(res)
       if (res.jobs.length > 0) {
@@ -752,6 +787,7 @@ export function AcWorkerPanel({
                 >
                   <option value="deterministic_workspace_check">本地确定性工作区核查（全密级）</option>
                   <option value="local_readonly_loop">私有化本地模型只读循环（零出网）</option>
+                  <option value="local_patch_proposal">沙箱化可验证代码补丁提案（R3 零修改原仓）</option>
                   <option value="external_cli_receipt" disabled={dataLevel !== 'L1'}>
                     外部跨家族 CLI 回执接入（仅 L1 允许）
                   </option>
@@ -760,15 +796,17 @@ export function AcWorkerPanel({
 
               {mode !== 'external_cli_receipt' && (
                 <label className="admin-field">
-                  <span>白名单只读工作区（{mode === 'local_readonly_loop' ? '必填' : '可选'}）</span>
+                  <span>白名单只读工作区（{mode === 'local_readonly_loop' || mode === 'local_patch_proposal' ? '必填' : '可选'}）</span>
                   <select
                     value={workspace}
                     onChange={(e) => setWorkspace(e.target.value)}
-                    required={mode === 'local_readonly_loop'}
+                    required={mode === 'local_readonly_loop' || mode === 'local_patch_proposal'}
                     aria-label="选择 AC 执行只读工作区"
                   >
                     <option value="">
-                      {mode === 'local_readonly_loop' ? '请选择白名单只读工作区…' : '（不挂载外部目录，仅按台账核查）'}
+                      {mode === 'local_readonly_loop' || mode === 'local_patch_proposal'
+                        ? '请选择白名单只读工作区…'
+                        : '（不挂载外部目录，仅按台账核查）'}
                     </option>
                     {allowedWorkspaces.map((ws) => (
                       <option key={ws.workspace_id} value={ws.workspace_id}>
@@ -792,7 +830,7 @@ export function AcWorkerPanel({
                 </label>
               )}
 
-              {mode === 'local_readonly_loop' && (
+              {(mode === 'local_readonly_loop' || mode === 'local_patch_proposal') && (
                 <div className="admin-field admin-field--full">
                   <label className="inline-check">
                     <input
@@ -812,6 +850,41 @@ export function AcWorkerPanel({
                     />
                     <span>开启实时 Token SSE 流（仅内存有界环形推送，零 DB 写放大）</span>
                   </label>
+                  {mode === 'local_patch_proposal' && (
+                    <div className="mt-xs" data-testid="ac-worker-patch-docker-box">
+                      <label className="inline-check">
+                        <input
+                          type="checkbox"
+                          checked={runDockerTests}
+                          onChange={(e) => setRunDockerTests(e.target.checked)}
+                          data-testid="ac-worker-docker-verify-toggle"
+                        />
+                        <span>可选：在 Tier-1 隔离 Docker 容器运行单测（需服务端启用 BANDI_PATCH_DOCKER_VERIFIER=1；默认仅运行 Tier-0 零 RCE 静态验真）</span>
+                      </label>
+                      {runDockerTests && (
+                        <div className="form-grid-2 mt-xs">
+                          <label className="admin-field">
+                            <span>隔离容器测试框架</span>
+                            <select
+                              value={dockerRunner}
+                              onChange={(e) => setDockerRunner(e.target.value as 'unittest' | 'pytest')}
+                            >
+                              <option value="unittest">python -m unittest（零额外依赖）</option>
+                              <option value="pytest">python -m pytest（需验证镜像内建 pytest）</option>
+                            </select>
+                          </label>
+                          <label className="admin-field">
+                            <span>指定安全相对测试路径（可选，空格/逗号分隔）</span>
+                            <input
+                              value={dockerTargetsText}
+                              onChange={(e) => setDockerTargetsText(e.target.value)}
+                              placeholder="留空则默认发现 test_*.py"
+                            />
+                          </label>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1165,6 +1238,32 @@ export function AcWorkerPanel({
                 )}
                 {run.promoted_evidence_id && (
                   <small className="text-ok">已转为内部证据：{run.promoted_evidence_id}</small>
+                )}
+                {run.patch_proposal && (
+                  <div className="mt-xs">
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={() =>
+                        setExpandedPatchRunId((prev) => (prev === run.run_id ? '' : run.run_id))
+                      }
+                      data-testid={`ac-run-patch-toggle-${run.run_id}`}
+                    >
+                      {expandedPatchRunId === run.run_id
+                        ? '收起补丁 Diff 审阅器'
+                        : `查看沙箱补丁 Diff（${run.patch_proposal.changed_files.length} 文件 · +${run.patch_proposal.diff_stats.lines_added}/-${run.patch_proposal.diff_stats.lines_removed}）`}
+                    </button>
+                    {expandedPatchRunId === run.run_id && (
+                      <Suspense fallback={<p className="note mt-xs">正在加载补丁 Diff 审阅器…</p>}>
+                        <PatchDiffViewer
+                          engagementId={eid}
+                          runId={run.run_id}
+                          onClose={() => setExpandedPatchRunId('')}
+                          onNotify={onNotify}
+                        />
+                      </Suspense>
+                    )}
+                  </div>
                 )}
               </div>
               <div className="admin-row__actions actions-col">

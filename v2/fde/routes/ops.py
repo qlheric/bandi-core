@@ -36,6 +36,7 @@ from v2.fde import http_app as fde_http_app
 from v2.fde import index_cache as fde_index_cache_mod
 from v2.fde import observability_lite as observability_mod
 from v2.fde import otel_genai_metrics
+from v2.fde import patch_sandbox as fde_patch_sandbox_mod
 from v2.fde import preflight as fde_preflight_mod
 from v2.fde import repository as fde_repo_mod
 from v2.fde import team_auth as team_auth_mod
@@ -129,6 +130,7 @@ async def ha_status_route(
                 "scan_injection_available": "scan-injection" in (edge_info.get("capabilities") or []),
             },
             "wasm_sandbox": fde_wasm_mod.sandbox_status(),
+            "patch_docker_verifier": fde_patch_sandbox_mod.patch_docker_verifier_status(),
             "edge_doctor": fde_v25_routes._cached_edge_doctor(),
         }
 

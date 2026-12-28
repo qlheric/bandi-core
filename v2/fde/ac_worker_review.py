@@ -317,7 +317,7 @@ def review_ac_run(
 
 
 def _verify_local_artifact_hash(data_dir: Path, eid: str, record: Mapping[str, Any], expected_sha: str) -> None:
-    """对本地/BlobStore 生成的 artifact 晋升前重算原始字节 SHA-256，防止事后删改产物。"""
+    """对本地/BlobStore 生成的 artifact（以及可选补丁 unified.diff）晋升前重算原始字节 SHA-256，防止事后删改产物。"""
     if record.get("mode") == "external_cli_receipt":
         return
     eng_dir = store.engagement_dir(Path(data_dir), eid).resolve()
@@ -337,6 +337,95 @@ def _verify_local_artifact_hash(data_dir: Path, eid: str, record: Mapping[str, A
         if exc.code == "missing":
             raise AcWorkerError("integrity_error", f"执行产物文件缺失：{art_rel}") from exc
         raise AcWorkerError("integrity_error", f"产物哈希已变更，拒绝晋升（{exc}）") from exc
+
+    # Wave 2：若为补丁提案模式，强制同步重算 unified.diff 原始字节 SHA-256 并检查 Tier-0 未失败
+    patch_meta = record.get("patch_proposal")
+    if isinstance(patch_meta, Mapping):
+        t0 = patch_meta.get("tier0_report") if isinstance(patch_meta.get("tier0_report"), Mapping) else {}
+        if not t0.get("passed"):
+            raise AcWorkerError("integrity_error", "补丁提案 Tier-0 静态验真未通过，禁止晋升证据")
+        patch_rel = str(patch_meta.get("patch_ref") or "").strip()
+        patch_sha = str(patch_meta.get("patch_sha256") or "").strip().lower()
+        if not patch_rel or not _SHA256_RE.match(patch_sha):
+            raise AcWorkerError("integrity_error", "补丁提案缺少合法 patch_ref 或 patch_sha256")
+        patch_path = (eng_dir / patch_rel).resolve()
+        if not state_io.is_ha_mode(Path(data_dir)) and not patch_path.is_relative_to(eng_dir):
+            raise AcWorkerError("integrity_error", f"补丁文件路径越界：{patch_rel}")
+        try:
+            state_io.get_verified_blob(
+                Path(data_dir),
+                blob_namespace=AC_ARTIFACT_BLOB_NS,
+                blob_key=_artifact_blob_key(eid, patch_rel),
+                expected_sha256=patch_sha,
+                file_path=patch_path,
+            )
+        except state_io.StateIoError as exc:
+            raise AcWorkerError("integrity_error", f"补丁 diff 字节哈希已被篡改或缺失，拒绝晋升（{exc}）") from exc
+
+
+def get_ac_run_patch(
+    data_dir: Path,
+    engagement_id: str,
+    run_id: str,
+) -> dict[str, Any]:
+    """只读读取补丁提案完整 unified.diff 与双层验真报告（每次读时强制重算 patch_sha256 防篡改）。"""
+    eid = store.validate_safe_id(engagement_id, "engagement_id")
+    run_file = _run_path(Path(data_dir), eid, run_id)
+    try:
+        record = state_io.read_json_doc(
+            Path(data_dir),
+            namespace="ac_run_doc",
+            doc_key=f"{eid}:{run_id}",
+            file_path=run_file,
+        )
+    except (OSError, ValueError, state_io.StateIoError) as exc:
+        raise AcWorkerError("corrupt", f"AC 执行记录损坏：{exc}") from exc
+    if record is None:
+        raise AcWorkerError("not_found", f"AC 执行记录不存在：{run_id}")
+    verify_ac_run_integrity(record)
+
+    patch_meta = record.get("patch_proposal")
+    if not isinstance(patch_meta, Mapping):
+        raise AcWorkerError("not_found", f"AC 执行 {run_id} 不包含补丁提案")
+    patch_rel = str(patch_meta.get("patch_ref") or "").strip()
+    patch_sha = str(patch_meta.get("patch_sha256") or "").strip().lower()
+    if not patch_rel or not _SHA256_RE.match(patch_sha):
+        raise AcWorkerError("integrity_error", "补丁提案缺少合法 patch_ref 或 patch_sha256")
+
+    eng_dir = store.engagement_dir(Path(data_dir), eid).resolve()
+    patch_path = (eng_dir / patch_rel).resolve()
+    if not state_io.is_ha_mode(Path(data_dir)) and not patch_path.is_relative_to(eng_dir):
+        raise AcWorkerError("integrity_error", f"补丁文件路径越界：{patch_rel}")
+    try:
+        raw_bytes = state_io.get_verified_blob(
+            Path(data_dir),
+            blob_namespace=AC_ARTIFACT_BLOB_NS,
+            blob_key=_artifact_blob_key(eid, patch_rel),
+            expected_sha256=patch_sha,
+            file_path=patch_path,
+        )
+    except state_io.StateIoError as exc:
+        if exc.code == "missing":
+            raise AcWorkerError("integrity_error", f"补丁 diff 文件缺失：{patch_rel}") from exc
+        raise AcWorkerError("integrity_error", f"补丁 diff 字节哈希已被篡改，拒绝返回（{exc}）") from exc
+
+    return {
+        "schema_version": "bandi-patch-proposal/1.0",
+        "engagement_id": eid,
+        "run_id": str(record.get("run_id") or run_id),
+        "ac_id": str(record.get("ac_id") or ""),
+        "patch_ref": patch_rel,
+        "patch_sha256": patch_sha,
+        "readonly_original_workspace": True,
+        "auto_applied": False,
+        "passed": bool(patch_meta.get("passed", False)),
+        "changed_files": list(patch_meta.get("changed_files") or []),
+        "diff_stats": dict(patch_meta.get("diff_stats") or {}),
+        "tier0_report": patch_meta.get("tier0_report"),
+        "tier1_report": patch_meta.get("tier1_report"),
+        "apply_command_hint": str(patch_meta.get("apply_command_hint") or ""),
+        "unified_diff": raw_bytes.decode("utf-8", errors="replace"),
+    }
 
 
 def promote_ac_run_to_evidence(
@@ -686,6 +775,42 @@ def run_cross_family_ai_review(
         if _ABS_PATH_OR_PII_RE.search(art_text):
             risks.append("产物文本检出疑似宿主机路径或 PII 模式，对外发布前必须脱敏")
 
+        # Wave 2：若为补丁提案模式，执行 Claim-Guided 补丁证伪结构复核与 diff 字节哈希核验
+        patch_meta = record.get("patch_proposal")
+        if isinstance(patch_meta, Mapping):
+            p_rel = str(patch_meta.get("patch_ref") or "").strip()
+            p_sha = str(patch_meta.get("patch_sha256") or "").strip().lower()
+            p_path = (eng_dir / p_rel).resolve() if p_rel else eng_dir
+            if not p_rel or not _SHA256_RE.match(p_sha):
+                art_hash_ok = False
+                risks.append("补丁提案缺少合法 patch_ref 或 patch_sha256")
+            else:
+                try:
+                    state_io.get_verified_blob(
+                        Path(data_dir),
+                        blob_namespace=AC_ARTIFACT_BLOB_NS,
+                        blob_key=_artifact_blob_key(eid, p_rel),
+                        expected_sha256=p_sha,
+                        file_path=p_path,
+                    )
+                    findings.append(f"补丁 diff 完整性核验通过：patch_sha256={p_sha[:12]}… 与磁盘/Blob 一致")
+                except state_io.StateIoError:
+                    art_hash_ok = False
+                    risks.append("补丁 diff 文件缺失或字节已被篡改，禁止批准")
+            t0 = patch_meta.get("tier0_report") if isinstance(patch_meta.get("tier0_report"), Mapping) else {}
+            t1 = patch_meta.get("tier1_report") if isinstance(patch_meta.get("tier1_report"), Mapping) else None
+            if t0.get("passed"):
+                findings.append("Tier-0 零宿主机 RCE 静态/AST/Rust 验真通过")
+            else:
+                risks.append(f"Tier-0 补丁静态验真存在 {t0.get('blocker_count', 1)} 项阻断发现")
+            if isinstance(t1, Mapping) and t1.get("executed"):
+                if t1.get("passed"):
+                    findings.append("Tier-1 隔离 Docker 容器单测验证通过")
+                else:
+                    risks.append(f"Tier-1 隔离 Docker 容器单测未通过（status={t1.get('status')}）")
+            else:
+                risks.append("补丁尚未运行 Tier-1 隔离 Docker 动态单测，人工批准前建议复核测试覆盖")
+
         verdict = "fail" if not art_hash_ok else ("warn" if risks else "pass")
         review_art_rel = f"{AC_RUNS_DIR}/{run_id}.review-artifact.md"
         review_art_abs = eng_dir / review_art_rel
@@ -853,6 +978,7 @@ def run_cross_family_ai_review(
 
 __all__ = [
     "_verify_local_artifact_hash",
+    "get_ac_run_patch",
     "review_ac_run",
     "promote_ac_run_to_evidence",
     "run_cross_family_ai_review",

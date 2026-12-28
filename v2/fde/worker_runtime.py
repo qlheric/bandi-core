@@ -278,6 +278,10 @@ class WorkerRuntime:
         max_steps: int = 4,
         enable_mcp_readonly_tools: bool = False,
         stream_tokens: bool = False,
+        patch_edits: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...] | None = None,
+        run_docker_tests: bool = False,
+        docker_runner: str = "unittest",
+        docker_test_targets: list[str] | tuple[str, ...] = (),
         env: Mapping[str, str] | None = None,
         opener: Callable[..., Any] | None = None,
         distributed: bool | None = None,
@@ -352,8 +356,8 @@ class WorkerRuntime:
             ws_path = Path(workspace)
             if not ws_path.is_dir():
                 raise WorkerRuntimeError("not_found", f"workspace 目录不存在：{ws_path.name}")
-        elif clean_mode == "local_readonly_loop":
-            raise WorkerRuntimeError("invalid", "local_readonly_loop 必须提供合法只读 workspace 目录")
+        elif clean_mode in ("local_readonly_loop", "local_patch_proposal"):
+            raise WorkerRuntimeError("invalid", f"{clean_mode} 必须提供合法只读 workspace 目录")
 
         repo = self._ha_repo()
         use_distributed = (
@@ -384,6 +388,7 @@ class WorkerRuntime:
             "auto_ai_review": bool(auto_ai_review),
             "enable_mcp_readonly_tools": bool(enable_mcp_readonly_tools),
             "stream_tokens": bool(stream_tokens),
+            "run_docker_tests": bool(run_docker_tests),
             "distributed": bool(use_distributed),
             "worker_id": "",
             "status": "queued",
@@ -425,7 +430,21 @@ class WorkerRuntime:
             },
         )
 
+        validated_patch_edits: list[dict[str, Any]] | None = None
+        if patch_edits is not None:
+            if isinstance(patch_edits, (str, bytes)) or not isinstance(patch_edits, Sequence):
+                raise WorkerRuntimeError("invalid", "patch_edits 必须是编辑对象列表")
+            validated_patch_edits = []
+            for idx, item in enumerate(patch_edits):
+                if not isinstance(item, Mapping):
+                    raise WorkerRuntimeError("invalid", f"patch_edits[{idx}] 必须是 JSON 对象")
+                validated_patch_edits.append(dict(item))
+
         if use_distributed and repo is not None:
+            if stream_tokens:
+                job_doc["stream_tokens"] = False
+                job_doc["stream_tokens_note"] = "distributed 跨进程模式下不启用进程内瞬时 Token 流（step/done 经数据库事件表正常推送）"
+                self._write_job(eid, run_id, job_doc)
             queue_payload: dict[str, Any] = {
                 "run_id": run_id,
                 "engagement_id": eid,
@@ -439,7 +458,11 @@ class WorkerRuntime:
                 "external_receipt": dict(external_receipt) if isinstance(external_receipt, Mapping) else None,
                 "auto_ai_review": bool(auto_ai_review),
                 "enable_mcp_readonly_tools": bool(enable_mcp_readonly_tools),
-                "stream_tokens": bool(stream_tokens),
+                "stream_tokens": False,
+                "patch_edits": validated_patch_edits,
+                "run_docker_tests": bool(run_docker_tests),
+                "docker_runner": str(docker_runner or "unittest"),
+                "docker_test_targets": [str(t) for t in docker_test_targets],
                 "actor": clean_actor,
                 "max_steps": int(max_steps),
                 "expected_bundle_sha": expected_bundle_sha,
@@ -488,6 +511,10 @@ class WorkerRuntime:
             enable_mcp_readonly_tools=bool(enable_mcp_readonly_tools),
             stream_tokens=bool(stream_tokens),
             on_token=token_forwarder,
+            patch_edits=tuple(patch_edits) if patch_edits else None,
+            run_docker_tests=bool(run_docker_tests),
+            docker_runner=str(docker_runner or "unittest"),
+            docker_test_targets=tuple(str(t) for t in docker_test_targets),
         )
 
         key = self._job_key(eid, run_id)
@@ -665,7 +692,7 @@ class WorkerRuntime:
             else:
                 artifact_ref = f"{ac_worker.AC_RUNS_DIR}/{run_id}.artifact.md"
                 artifact_content = str(receipt.get("artifact_content") or "")
-                if spec.mode == "local_readonly_loop":
+                if spec.mode in ("local_readonly_loop", "local_patch_proposal"):
                     art_guard = fde_edge_bridge.scan_and_neutralize_text(
                         artifact_content,
                         source="ac_worker",
@@ -687,6 +714,23 @@ class WorkerRuntime:
                 )
                 artifact_sha = str(blob_meta["sha256"])
                 artifact_verification = str(receipt.get("artifact_verification") or "local_disk_hashed")
+
+            patch_proposal_meta: dict[str, Any] | None = None
+            raw_patch_meta = receipt.get("patch_proposal")
+            raw_patch_diff = str(receipt.get("patch_diff") or "")
+            if isinstance(raw_patch_meta, Mapping) and raw_patch_diff:
+                p_rel = str(raw_patch_meta.get("patch_ref") or f"{ac_worker.AC_RUNS_DIR}/{run_id}.patch.diff")
+                p_blob = state_io.put_verified_blob(
+                    self.data_dir,
+                    blob_namespace=ac_worker.AC_ARTIFACT_BLOB_NS,
+                    blob_key=ac_worker._artifact_blob_key(eid, p_rel),
+                    raw_bytes=raw_patch_diff.encode("utf-8"),
+                    file_path=eng_dir / p_rel,
+                    content_type="text/x-diff; charset=utf-8",
+                )
+                patch_proposal_meta = dict(raw_patch_meta)
+                patch_proposal_meta["patch_ref"] = p_rel
+                patch_proposal_meta["patch_sha256"] = str(p_blob["sha256"])
 
             context_seeded = {
                 "facts_count": len(ctx_pack["bundle"].get("active_business_facts") or []),
@@ -726,6 +770,8 @@ class WorkerRuntime:
             if expected_bundle_sha:
                 record["binding_schema_version"] = "2.2"
                 record["execution_bundle_sha256"] = expected_bundle_sha
+            if patch_proposal_meta is not None:
+                record["patch_proposal"] = patch_proposal_meta
             ac_worker.persist_ac_run_record(self.data_dir, eid, record)
 
             if record["status"] != "completed":
@@ -1218,6 +1264,9 @@ class WorkerRuntime:
         max_concurrency: int = 4,
         enable_mcp_readonly_tools: bool = False,
         stream_tokens: bool = False,
+        run_docker_tests: bool = False,
+        docker_runner: str = "unittest",
+        docker_test_targets: list[str] | tuple[str, ...] = (),
         env: Mapping[str, str] | None = None,
         opener: Callable[..., Any] | None = None,
         distributed: bool | None = None,
@@ -1240,6 +1289,9 @@ class WorkerRuntime:
             max_concurrency=max_concurrency,
             enable_mcp_readonly_tools=enable_mcp_readonly_tools,
             stream_tokens=stream_tokens,
+            run_docker_tests=run_docker_tests,
+            docker_runner=docker_runner,
+            docker_test_targets=docker_test_targets,
             env=env,
             opener=opener,
             distributed=distributed,

@@ -29,6 +29,7 @@ INDEX_FILENAME = "index.jsonl"
 EXECUTION_MODES: tuple[str, ...] = (
     "deterministic_workspace_check",
     "local_readonly_loop",
+    "local_patch_proposal",
     "external_cli_receipt",
 )
 REVIEW_DECISIONS: tuple[str, ...] = ("approved", "rejected")
