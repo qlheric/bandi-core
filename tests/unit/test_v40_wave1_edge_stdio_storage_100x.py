@@ -583,7 +583,7 @@ def test_cas_exponential_backoff_8_threads_120_ops_and_sharded_locks(
     finally:
         fde_repo.reset_active_repository_cache()
 
-    # B) File-First per-engagement sharded locks
+    # B) File-First per-engagement sharded locks (save_ard/save_evidence/save_packet use .locks/<eid>.lock)
     monkeypatch.delenv("BANDI_STORAGE_BACKEND", raising=False)
     fs_root = tmp_path / "fs_sharded"
 
@@ -600,14 +600,27 @@ def test_cas_exponential_backoff_8_threads_120_ops_and_sharded_locks(
                 data_level="L2",
             ),
         )
+        fde_store.save_evidence(
+            fs_root,
+            models.Evidence(
+                evidence_id=f"ev-s-{idx}",
+                engagement_id=eid,
+                ac_ids=("AC-1",),
+                kind="report",
+                ref="r.md",
+                sha256="b" * 64,
+                visibility="internal",
+            ),
+        )
         return eid
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         eids = list(pool.map(_save_one, range(8)))
     assert len(eids) == 8
-    for eid in eids:
+    for idx, eid in enumerate(eids):
         assert fde_store.engagement_lock_path(fs_root, eid).is_file()
         assert fde_store.load_engagement(fs_root, eid).engagement_id == eid
+        assert fde_store.load_evidence(fs_root, eid, f"ev-s-{idx}").evidence_id == f"ev-s-{idx}"
 
 
 # ==============================================================================

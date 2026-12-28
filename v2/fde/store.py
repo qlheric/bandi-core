@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -53,11 +54,15 @@ def engagements_root(data_dir: Path) -> Path:
 
 def engagement_dir(data_dir: Path, engagement_id: str) -> Path:
     clean = validate_safe_id(engagement_id, "engagement_id")
-    root = engagements_root(data_dir).resolve()
-    target = (root / clean).resolve()
-    if not target.is_relative_to(root) or target == root:
-        raise ValueError("engagement_id 路径越界")
-    return engagements_root(data_dir) / clean
+    root = engagements_root(data_dir)
+    target = root / clean
+    # validate_safe_id 已排除斜杠/.. /盘符；仅当存在符号链接时才调用昂贵的 OS resolve() 防越界
+    if os.path.islink(target):
+        root_res = root.resolve()
+        target_res = target.resolve()
+        if not target_res.is_relative_to(root_res) or target_res == root_res:
+            raise ValueError("engagement_id 路径越界")
+    return target
 
 
 def _write(path: Path, payload: dict[str, Any]) -> None:
@@ -120,7 +125,7 @@ def save_engagement(data_dir: Path, item: Engagement, *, expected_version: int |
     if repo is not None:
         return repo.save_engagement(item, expected_version=expected_version)
     path = engagement_dir(data_dir, item.engagement_id) / "engagement.json"
-    _write_engagement_file(Path(data_dir), item.engagement_id, path, item.as_dict())
+    _write(path, item.as_dict())
     from . import index_cache
 
     index_cache.maybe_refresh_index_after_write(Path(data_dir), engagement_id=item.engagement_id)

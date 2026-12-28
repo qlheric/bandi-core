@@ -59,6 +59,12 @@ _TRUTHY_FLAGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 _EDGE_STATUS_CACHE_LOCK = threading.Lock()
 _EDGE_STATUS_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_LOCATE_CACHE_TTL_S = 2.0
+# (env_val, repo_root_str) -> (mono_ts, binary_path_or_none)
+_LOCATE_CACHE: dict[tuple[str, str], tuple[float, Path | None]] = {}
+# binary_str -> (mono_ts, stat_key)
+_STAT_KEY_CACHE: dict[str, tuple[float, tuple[str, int, int]]] = {}
+_REPO_ROOT_CACHED: Path = Path(__file__).resolve().parent.parent.parent
 
 
 def _is_pool_disabled() -> bool:
@@ -76,12 +82,23 @@ def _env_worker_count(env_name: str, default: int, lo: int, hi: int) -> int:
 
 
 def _binary_stat_key(binary: Path) -> tuple[str, int, int] | None:
+    b_str = str(binary)
+    now = time.monotonic()
+    with _EDGE_STATUS_CACHE_LOCK:
+        cached = _STAT_KEY_CACHE.get(b_str)
+        if cached is not None and (now - cached[0]) < _LOCATE_CACHE_TTL_S:
+            return cached[1]
     try:
-        resolved = binary.resolve()
-        st = resolved.stat()
+        norm = os.path.normcase(os.path.abspath(b_str))
+        st = os.stat(norm)
     except OSError:
         return None
-    return (os.path.normcase(str(resolved)), int(st.st_mtime_ns), int(st.st_size))
+    key = (norm, int(st.st_mtime_ns), int(st.st_size))
+    with _EDGE_STATUS_CACHE_LOCK:
+        if len(_STAT_KEY_CACHE) >= 32:
+            _STAT_KEY_CACHE.clear()
+        _STAT_KEY_CACHE[b_str] = (now, key)
+    return key
 
 
 def _read_exact(stream: Any, n: int) -> bytes:
@@ -457,6 +474,8 @@ def shutdown_edge_pools() -> None:
         wp.shutdown()
     with _EDGE_STATUS_CACHE_LOCK:
         _EDGE_STATUS_CACHE.clear()
+        _LOCATE_CACHE.clear()
+        _STAT_KEY_CACHE.clear()
 
 
 def edge_pool_stats() -> dict[str, Any]:
@@ -474,32 +493,49 @@ atexit.register(shutdown_edge_pools)
 
 
 def _repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent.parent
+    return _REPO_ROOT_CACHED
 
 
 def locate_bandi_edge_binary(repo_root: Path | None = None) -> Path | None:
-    """定位 `bandi-edge` 原生单二进制（优先环境变量，其次仓库 release/debug、容器 /app/bin 与 PATH）。"""
+    """定位 `bandi-edge` 原生单二进制（优先环境变量，其次仓库 release/debug、容器 /app/bin 与 PATH；带 2s 热点缓存）。"""
     env_val = str(os.environ.get(BANDI_EDGE_BIN_ENV, "") or "").strip()
+    root_key = str(repo_root) if repo_root is not None else ""
+    ckey = (env_val, root_key)
+    now = time.monotonic()
+    with _EDGE_STATUS_CACHE_LOCK:
+        hit = _LOCATE_CACHE.get(ckey)
+        if hit is not None and (now - hit[0]) < _LOCATE_CACHE_TTL_S:
+            return hit[1]
+
+    found: Path | None = None
     if env_val:
         candidate = Path(env_val)
         if candidate.is_file():
-            return candidate
-        return None
-    root = Path(repo_root) if repo_root is not None else _repo_root()
-    exe_name = "bandi-edge.exe" if os.name == "nt" else "bandi-edge"
-    for profile in ("release", "debug"):
-        cand = root / "rust" / "bandi-edge" / "target" / profile / exe_name
-        if cand.is_file():
-            return cand
-    container_bin = Path("/app/bin") / exe_name
-    if container_bin.is_file():
-        return container_bin
-    in_path = shutil.which(exe_name)
-    if in_path:
-        p = Path(in_path)
-        if p.is_file():
-            return p
-    return None
+            found = candidate
+    else:
+        root = Path(repo_root) if repo_root is not None else _repo_root()
+        exe_name = "bandi-edge.exe" if os.name == "nt" else "bandi-edge"
+        for profile in ("release", "debug"):
+            cand = root / "rust" / "bandi-edge" / "target" / profile / exe_name
+            if cand.is_file():
+                found = cand
+                break
+        if found is None:
+            container_bin = Path("/app/bin") / exe_name
+            if container_bin.is_file():
+                found = container_bin
+        if found is None:
+            in_path = shutil.which(exe_name)
+            if in_path:
+                p = Path(in_path)
+                if p.is_file():
+                    found = p
+
+    with _EDGE_STATUS_CACHE_LOCK:
+        if len(_LOCATE_CACHE) >= 32:
+            _LOCATE_CACHE.clear()
+        _LOCATE_CACHE[ckey] = (now, found)
+    return found
 
 
 def _run_edge_json(

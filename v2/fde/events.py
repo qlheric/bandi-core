@@ -53,6 +53,7 @@ if os.name == "nt":  # 跨进程锁：标准库实现（Windows msvcrt / 其它�
 else:
     import fcntl
 
+from . import fs_lock as fde_fs_lock
 from . import lifecycle
 from . import store as fde_store
 
@@ -97,23 +98,18 @@ def clear_event_checkpoint_cache() -> None:
 
 
 def _clone_state(state: dict[str, Any]) -> dict[str, Any]:
-    """深拷贝紧凑事件投影状态字典（供 O(1) 增量追加使用，保证失败写入绝不污染缓存）。"""
+    """O(1) 写时复制状态浅拷贝（单条 evidence 作废时原地替换该条目副本，避免 2,000+ 条目 O(E) 深拷贝）。"""
     return {
         "engagement_id": state["engagement_id"],
         "phase_idx": int(state["phase_idx"]),
-        "evidence": {
-            eid: {**entry, "ac_ids": list(entry["ac_ids"])}
-            for eid, entry in state["evidence"].items()
-        },
+        "evidence": dict(state["evidence"]),
         "signoff_count": int(state["signoff_count"]),
         "last_sequence": int(state["last_sequence"]),
         "last_hash": str(state["last_hash"]),
-        "decisions": [dict(d) for d in state["decisions"]],
-        "deliverables": {k: dict(v) for k, v in state["deliverables"].items()},
-        "adoption_records": [dict(r) for r in state["adoption_records"]],
-        "handover_records": [
-            {**r, "performed": list(r["performed"])} for r in state["handover_records"]
-        ],
+        "decisions": list(state["decisions"]),
+        "deliverables": dict(state["deliverables"]),
+        "adoption_records": list(state["adoption_records"]),
+        "handover_records": list(state["handover_records"]),
     }
 
 
@@ -584,10 +580,13 @@ def _apply_evidence_invalidated(state: dict[str, Any], payload: dict[str, Any], 
         raise EventError("unknown_evidence", "evidence_id 尚未记录")
     if not entry["valid"]:
         raise EventError("already_invalidated", "该证据已失效")
-    entry["valid"] = False
-    entry["invalidated_by"] = payload["invalidated_by"]
-    entry["invalidated_at"] = occurred_at
-    entry["invalidation_reason"] = payload["reason"]
+    # Copy-on-write 替换条目，避免原地修改污染只读缓存快照
+    updated = dict(entry)
+    updated["valid"] = False
+    updated["invalidated_by"] = payload["invalidated_by"]
+    updated["invalidated_at"] = occurred_at
+    updated["invalidation_reason"] = payload["reason"]
+    state["evidence"][evidence_id] = updated
     return dict(payload)
 
 
@@ -796,13 +795,13 @@ def _cache_put(cache_key: str, raw_sha: str, state: dict[str, Any]) -> None:
         _FILE_EVENT_CACHE[cache_key] = (raw_sha, _clone_state(state))
 
 
-def _cache_get(cache_key: str, raw_sha: str) -> dict[str, Any] | None:
+def _cache_get(cache_key: str, raw_sha: str, *, clone: bool = True) -> dict[str, Any] | None:
     if event_verify_mode() == "strict":
         return None
     with _FILE_EVENT_CACHE_LOCK:
         hit = _FILE_EVENT_CACHE.get(cache_key)
         if hit is not None and hit[0] == raw_sha:
-            return _clone_state(hit[1])
+            return _clone_state(hit[1]) if clone else hit[1]
     return None
 
 
@@ -820,7 +819,7 @@ def _read_raw_for_log(path: Path) -> bytes | None:
     return raw
 
 
-def _read_state_unlocked(directory: Path, engagement_id: str) -> tuple[bytes, Any, dict[str, Any]]:
+def _read_state_unlocked(directory: Path, engagement_id: str, *, for_read_only: bool = False) -> tuple[bytes, Any, dict[str, Any]]:
     """读取事件账状态（优先 OpenSSL 全文件 SHA-256 锚定 O(1) 检查点；任意 1 字节篡改立刻回落全链重验）。"""
     path = directory / "events.jsonl"
     raw = _read_raw_for_log(path)
@@ -829,12 +828,12 @@ def _read_state_unlocked(directory: Path, engagement_id: str) -> tuple[bytes, An
     h = hashlib.sha256(raw)
     raw_sha = h.hexdigest()
     cache_key = os.path.normcase(os.path.abspath(path))
-    cached = _cache_get(cache_key, raw_sha)
+    cached = _cache_get(cache_key, raw_sha, clone=not for_read_only)
     if cached is not None:
         return raw, h, cached
     _records, state = _parse_and_validate_raw(raw, engagement_id)
     _cache_put(cache_key, raw_sha, state)
-    return raw, h, _clone_state(state)
+    return raw, h, (state if for_read_only else _clone_state(state))
 
 
 def _read_log_unlocked(directory: Path, engagement_id: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -971,7 +970,8 @@ def append_event(
             with open(path, "ab") as handle:
                 handle.write(out_bytes)
                 handle.flush()
-                os.fsync(handle.fileno())
+                if not fde_fs_lock._should_skip_test_fsync():
+                    os.fsync(handle.fileno())
         except OSError:
             raise EventLogError("io_error", "写入事件账失败") from None
         hasher.update(out_bytes)
@@ -1031,5 +1031,5 @@ def project_engagement(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         records = repo.load_event_chain(clean)
         return project_events(clean, records)
     with _ledger_lock(directory / "events.lock"):
-        _raw, _hasher, state = _read_state_unlocked(directory, clean)
+        _raw, _hasher, state = _read_state_unlocked(directory, clean, for_read_only=True)
     return _projection_from_state(state)
