@@ -27,6 +27,68 @@ from .fde_routes_common import (
 )
 
 
+def serve_bootstrap(handler: Any, query: Mapping[str, list[str]] | None = None) -> None:
+    """`GET /api/fde/bootstrap` —— 单次往返首屏初始化（与 FastAPI 原生路由同构）。"""
+    from v2.fde.routes.engagements import collect_bootstrap_payload
+
+    actor_ctx = _actor_context(handler)
+    vals = (query or {}).get("engagement_id") or []
+    selected_eid = (vals[0] if vals else "").strip()
+    if selected_eid and not _check_engagement_scope(handler, selected_eid):
+        return
+    try:
+        payload = collect_bootstrap_payload(
+            Path(handler.app.data_dir),
+            actor_ctx,
+            selected_eid=selected_eid,
+        )
+    except (OSError, ValueError):
+        handler._send_coded_error(500, "fde_read_error", "读取首屏初始化数据失败")
+        return
+    handler._send_json(200, payload)
+
+
+def serve_engagement_authority(handler: Any, engagement_id: str) -> None:
+    """`GET /api/fde/engagements/{id}/authority` —— 轻量项目权威治理快照（与 FastAPI 同构）。"""
+    from v2.fde.routes.engagements import collect_engagement_authority
+
+    try:
+        payload = collect_engagement_authority(Path(handler.app.data_dir), engagement_id)
+    except KeyError:
+        handler._send_coded_error(404, "not_found", f"没有这个 Engagement：{engagement_id}")
+        return
+    except ValueError as exc:
+        handler._send_coded_error(400, "invalid", str(exc))
+        return
+    except OSError:
+        handler._send_coded_error(500, "fde_read_error", "读取项目权威状态失败")
+        return
+    handler._send_json(200, {"authority": payload})
+
+
+def serve_portfolio_copilot_ask(handler: Any, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/portfolio/copilot/ask` —— 跨项目只读组合级 FDE 副驾诊断（R3 零直写）。"""
+    from v2.fde import copilot_engine as fde_copilot_mod
+
+    actor_ctx = _actor_context(handler)
+    question = str(body.get("question") or "").strip() if isinstance(body, Mapping) else ""
+    use_local_llm = bool(body.get("use_local_llm", False)) if isinstance(body, Mapping) else False
+    scopes = list(actor_ctx.engagement_scopes) if actor_ctx.engagement_scopes else None
+    try:
+        res = fde_copilot_mod.ask_portfolio_copilot(
+            Path(handler.app.data_dir),
+            question,
+            allowed_engagements=scopes,
+            actor=_effective_email(handler),
+            use_local_llm=use_local_llm,
+        )
+    except fde_copilot_mod.CopilotError as exc:
+        status = 404 if exc.code == "not_found" else 400
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    handler._send_json(200, {"copilot": res})
+
+
 def _parse_optional_bool(raw: Any) -> bool | None:
     if raw is None:
         return None
@@ -51,7 +113,19 @@ def handle_operations_get(
     parts: list[str],
     query: Mapping[str, list[str]] | None = None,
 ) -> bool:
-    """分派 v0.9/v1.0 只读 GET 路由（`portfolio`、单项目 `patrol`、`system/preflight`）。"""
+    """分派 v0.9/v1.0/v4.0 只读 GET 路由（`bootstrap`、`authority`、`portfolio`、单项目 `patrol`、`system/preflight`）。"""
+    if parts == ["fde", "bootstrap"]:
+        serve_bootstrap(handler, query or {})
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "authority":
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        serve_engagement_authority(handler, eid)
+        return True
     if parts == ["fde", "portfolio"]:
         serve_portfolio_summary(handler)
         return True
@@ -94,7 +168,10 @@ def handle_operations_get(
 
 
 def handle_operations_write(handler: Any, parts: list[str], body: Mapping[str, Any]) -> bool:
-    """分派 v0.9/v1.0 POST 写路由（批量巡检、单项目巡检配置/运行、模板生命周期演进与两阶段复核）。"""
+    """分派 v0.9/v1.0/v4.0 POST 路由（组合副驾、批量巡检、单项目巡检配置/运行、模板生命周期演进与两阶段复核）。"""
+    if parts == ["fde", "portfolio", "copilot", "ask"]:
+        serve_portfolio_copilot_ask(handler, body)
+        return True
     if parts == ["fde", "portfolio", "patrol"]:
         serve_portfolio_patrol(handler, body)
         return True

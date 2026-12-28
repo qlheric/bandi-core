@@ -144,15 +144,25 @@ def _load_src_ts_files(app_dir: Path) -> dict[str, str]:
 def test_dual_frontend_motion_and_a11y_static_redlines(app_name: str, app_dir: Path) -> None:
     pkg = json.loads((app_dir / "package.json").read_text(encoding="utf-8"))
     lock = json.loads((app_dir / "package-lock.json").read_text(encoding="utf-8"))
-    assert audit_package_motion_pin(pkg, lock) == [], app_name
-
     ts_files = _load_src_ts_files(app_dir)
-    assert audit_ts_motion_contract(ts_files) == [], app_name
+
+    if app_name == "fde-portal":
+        # v4.0 Wave 3：fde-portal 改为零依赖纯 CSS 动效以将首包压至 <= 85 kB gzip，严禁引入 motion/framer-motion
+        deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+        assert "motion" not in deps and "framer-motion" not in deps, app_name
+        assert "node_modules/motion" not in (lock.get("packages") or {}), app_name
+        for rel, raw in ts_files.items():
+            code = _strip_comments(raw)
+            assert "motion/react" not in code and "framer-motion" not in code, f"{app_name}/{rel}"
+            assert "window.confirm(" not in code and "window.prompt(" not in code, f"{app_name}/{rel}"
+    else:
+        assert audit_package_motion_pin(pkg, lock) == [], app_name
+        assert audit_ts_motion_contract(ts_files) == [], app_name
 
     css_raw = (app_dir / "src" / "styles.css").read_text(encoding="utf-8")
     assert audit_css_motion_contract(css_raw) == [], app_name
 
-    # 所有新建 motion/ 文件严禁外链与浏览器存储
+    # 所有新建 motion/ 文件与 fde-portal 严禁外链与浏览器存储
     for rel, raw in ts_files.items():
         if rel.startswith("motion/") or app_name == "fde-portal":
             assert not re.search(r"https?://", raw), f"{app_name}/{rel}"

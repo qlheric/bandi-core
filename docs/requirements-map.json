@@ -2427,8 +2427,8 @@
           "line": 31
         },
         {
-          "file": "v2/console/fde_routes.py",
-          "line": 89
+          "file": "v2/console/fde_routes_operations.py",
+          "line": 30
         },
         {
           "file": "v2/fde/copilot_engine.py",
