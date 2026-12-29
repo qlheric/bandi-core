@@ -86,7 +86,7 @@ class _SelectiveGZipMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") == "http":
             path = str(scope.get("path") or "")
-            if path.endswith("/stream") or path.endswith("/download") or path.endswith("/support-bundle"):
+            if path.endswith("/stream") or path.endswith("/download") or path.endswith("/support-bundle") or path.endswith("/handoff-pack"):
                 await self._inner(scope, receive, send)
                 return
         await self._gzip(scope, receive, send)

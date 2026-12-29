@@ -331,11 +331,13 @@ def run_claimed_distributed_job(
         docker_runner = str(payload.get("docker_runner") or "unittest")
         raw_dt = payload.get("docker_test_targets")
         docker_targets_t = tuple(str(x) for x in raw_dt) if isinstance(raw_dt, list) else ()
+        max_repair_rounds = max(0, min(int(payload.get("max_repair_rounds", 2)), 2))
+        allow_test_file_edits = bool(payload.get("allow_test_file_edits", False))
         raw_tools = payload.get("allowed_local_tools")
         allowed_local_tools = tuple(str(t) for t in raw_tools) if isinstance(raw_tools, list) else None
         ext_receipt = payload.get("external_receipt") if isinstance(payload.get("external_receipt"), Mapping) else None
 
-        ctx_pack = ac_worker.build_ac_context_bundle(runtime.data_dir, eid, ac_id)
+        ctx_pack = ac_worker.build_ac_context_bundle(runtime.data_dir, eid, ac_id, workspace=ws_path)
         adapter = (
             runtime._registry.resolve(
                 mode, data_level=effective_level, require_local_only=req_local_only, env=env
@@ -382,6 +384,9 @@ def run_claimed_distributed_job(
             run_docker_tests=run_docker_tests,
             docker_runner=docker_runner,
             docker_test_targets=docker_targets_t,
+            max_repair_rounds=max_repair_rounds,
+            allow_test_file_edits=allow_test_file_edits,
+            repo_map_sha256=str(ctx_pack.get("repo_map_sha256") or ""),
         )
         runtime._execute_job(
             eid,

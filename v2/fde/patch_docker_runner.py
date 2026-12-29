@@ -1,0 +1,542 @@
+"""Tier-1 Opt-In 多语言离线隔离 Docker 容器单测验证模块（v4.2.0 从 patch_sandbox.py 拆分升级）。
+
+支持 6 类严格离线只读容器运行器（严守 `--network=none --read-only --user 65534:65534 --cap-drop=ALL`）：
+- Python: `unittest` / `pytest`
+- Node/TS: `node_test`（Node 22+ 原生 `node --test`）/ `npm_test`（仅用仓内预置只读 `node_modules`，`--offline`）
+- Go: `go_test`（`go test -mod=readonly` + `GOPROXY=off`）
+- Rust: `cargo_test`（`cargo test --offline`）
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+from typing import Any, Mapping, Sequence
+import uuid
+
+from . import security_primitives
+
+DOCKER_VERIFIER_ENV = "BANDI_PATCH_DOCKER_VERIFIER"
+DOCKER_IMAGE_ENV = "BANDI_PATCH_DOCKER_IMAGE"
+DOCKER_ALLOWED_IMAGES_ENV = "BANDI_PATCH_DOCKER_ALLOWED_IMAGES"
+DEFAULT_DOCKER_IMAGE = "python:3.14-slim"
+
+SUPPORTED_DOCKER_RUNNERS: tuple[str, ...] = (
+    "unittest",
+    "pytest",
+    "node_test",
+    "npm_test",
+    "go_test",
+    "cargo_test",
+)
+RUNNER_DEFAULT_IMAGES: Mapping[str, str] = {
+    "unittest": "python:3.14-slim",
+    "pytest": "python:3.14-slim",
+    "node_test": "node:22-alpine",
+    "npm_test": "node:22-alpine",
+    "go_test": "golang:1.23-alpine",
+    "cargo_test": "rust:1.85-alpine",
+}
+RUNNER_IMAGE_ENV_OVERRIDES: Mapping[str, str] = {
+    "unittest": "BANDI_PATCH_DOCKER_IMAGE_PYTHON",
+    "pytest": "BANDI_PATCH_DOCKER_IMAGE_PYTHON",
+    "node_test": "BANDI_PATCH_DOCKER_IMAGE_NODE",
+    "npm_test": "BANDI_PATCH_DOCKER_IMAGE_NODE",
+    "go_test": "BANDI_PATCH_DOCKER_IMAGE_GO",
+    "cargo_test": "BANDI_PATCH_DOCKER_IMAGE_RUST",
+}
+DEFAULT_DOCKER_IMAGE_PREFIXES: tuple[str, ...] = (
+    "python:3.",
+    "node:2",
+    "golang:1.",
+    "rust:1.",
+    "bandi-verifier:",
+)
+
+DEFAULT_DOCKER_TIMEOUT_S = 45.0
+MAX_DOCKER_TIMEOUT_S = 120.0
+MAX_DOCKER_OUTPUT_CHARS = 4_000
+
+_LOGGER = logging.getLogger(__name__)
+_SAFE_TEST_ARG_RE = re.compile(r"^[A-Za-z0-9._/@-]{1,160}$")
+_SAFE_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{1,127}$")
+_UNITTEST_RAN_RE = re.compile(r"\bRan\s+(\d+)\s+tests?\b")
+_PYTEST_PASSED_RE = re.compile(r"\b(\d+)\s+passed\b")
+_NODE_TESTS_COUNT_RE = re.compile(r"(?:^|\n)\s*[#ℹi]\s*(?:tests|pass)\s+(\d+)\b", re.IGNORECASE)
+_NPM_PASSED_RE = re.compile(r"(?:\b(\d+)\s+(?:passed|passing)\b|[#ℹi]\s*pass\s+(\d+)\b)", re.IGNORECASE)
+_GO_PASS_LINE_RE = re.compile(r"^---\s+PASS:\s+", re.MULTILINE)
+_CARGO_RESULT_RE = re.compile(r"test result:\s+ok\.\s+(\d+)\s+passed;")
+
+
+def _env_truthy(environ: Mapping[str, str], name: str) -> bool:
+    return str(environ.get(name, "") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junc = getattr(os.path, "isjunction", None)
+    if callable(is_junc):
+        try:
+            if is_junc(path):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _resolve_allowed_docker_image(
+    environ: Mapping[str, str],
+    *,
+    runner: str = "unittest",
+    error_cls: type[Exception] = ValueError,
+) -> str:
+    clean_runner = str(runner or "unittest").strip().lower()
+    runner_env_key = RUNNER_IMAGE_ENV_OVERRIDES.get(clean_runner, "")
+    raw = (
+        str(environ.get(runner_env_key, "") or "").strip()
+        if runner_env_key
+        else ""
+    )
+    if not raw:
+        # 若设置了通用 BANDI_PATCH_DOCKER_IMAGE，Python runner 默认优先，非 Python runner 仅当镜像前缀兼容或管理员显式放行时沿用
+        global_img = str(environ.get(DOCKER_IMAGE_ENV, "") or "").strip()
+        if global_img and (
+            clean_runner in ("unittest", "pytest")
+            or not global_img.startswith("python:")
+            or str(environ.get(DOCKER_ALLOWED_IMAGES_ENV, "") or "").strip()
+        ):
+            raw = global_img
+        else:
+            raw = RUNNER_DEFAULT_IMAGES.get(clean_runner, DEFAULT_DOCKER_IMAGE)
+    if not raw or not _SAFE_IMAGE_RE.match(raw):
+        raise error_cls("docker_image_blocked", f"非法 Docker 验证镜像名：{raw!r}")  # type: ignore[call-arg]
+    custom_allowed_raw = str(environ.get(DOCKER_ALLOWED_IMAGES_ENV, "") or "").strip()
+    if custom_allowed_raw:
+        allowed_exact = {item.strip() for item in custom_allowed_raw.split(",") if item.strip()}
+        if raw in allowed_exact:
+            return raw
+        raise error_cls(  # type: ignore[call-arg]
+            "docker_image_blocked",
+            f"镜像 {raw} 不在管理员配置的 {DOCKER_ALLOWED_IMAGES_ENV} 白名单内",
+        )
+    if any(raw.startswith(pfx) for pfx in DEFAULT_DOCKER_IMAGE_PREFIXES):
+        return raw
+    raise error_cls(  # type: ignore[call-arg]
+        "docker_image_blocked",
+        f"镜像 {raw} 不在默认安全白名单前缀（{', '.join(DEFAULT_DOCKER_IMAGE_PREFIXES)}）内",
+    )
+
+
+def _minimal_host_env_for_docker(environ: Mapping[str, str]) -> dict[str, str]:
+    """构造零宿主机业务密钥透传的极简 docker CLI 启动环境。"""
+    keep_keys = (
+        "PATH",
+        "Path",
+        "SYSTEMROOT",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "DOCKER_HOST",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
+        "HOME",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+    )
+    out: dict[str, str] = {}
+    for k in keep_keys:
+        val = environ.get(k)
+        if val:
+            out[k] = val
+    return out
+
+
+def _validate_safe_test_targets(
+    targets: Sequence[str],
+    *,
+    error_cls: type[Exception] = ValueError,
+) -> list[str]:
+    clean: list[str] = []
+    for raw in targets:
+        item = str(raw or "").strip().replace("\\", "/")
+        if not item:
+            continue
+        if (
+            item.startswith(("/", "-"))
+            or ":" in item
+            or ".." in item.split("/")
+            or not _SAFE_TEST_ARG_RE.match(item)
+        ):
+            raise error_cls("unsafe_path", f"非法测试目标路径：{raw!r}")  # type: ignore[call-arg]
+        clean.append(item)
+    return clean[:16]
+
+
+def build_runner_command_and_env(
+    runner: str,
+    safe_targets: Sequence[str],
+) -> tuple[list[str], list[tuple[str, str]], str]:
+    """构造参数化容器内测试命令、只读离线环境变量与 `/tmp` tmpfs 挂载参数。"""
+    clean_runner = str(runner or "unittest").strip().lower()
+    if clean_runner == "pytest":
+        # 先在干净 /tmp 环境从系统 site-packages 加载真实 pytest，再切入 /workspace，物理免疫 workspace 内 sitecustomize.py/pytest.py 劫持
+        bootstrap = (
+            "import os, sys, pytest; "
+            "os.chdir('/workspace'); sys.path.append('/workspace'); "
+            "raise SystemExit(pytest.main(['-q', '-o', 'cache_dir=/tmp/.pytest_cache', *sys.argv[1:]]))"
+        )
+        return (
+            ["python", "-I", "-c", bootstrap, *safe_targets],
+            [("PYTHONDONTWRITEBYTECODE", "1"), ("PYTHONNOUSERSITE", "1"), ("HOME", "/tmp")],
+            "/tmp:rw,noexec,nosuid,size=64m,mode=1777",
+        )
+    if clean_runner == "unittest":
+        # 先用 -I 隔离启动并加载标准库 unittest，再切入 /workspace 执行发现/指定单测，阻断 sitecustomize.py/unittest.py 遮蔽
+        bootstrap = (
+            "import os, sys, unittest; "
+            "os.chdir('/workspace'); sys.path.append('/workspace'); "
+            "args = sys.argv[1:]; "
+            "argv = ['unittest', '-v', *args] if args else ['unittest', 'discover', '-s', '.', '-p', 'test_*.py', '-v']; "
+            "unittest.main(module=None, argv=argv)"
+        )
+        return (
+            ["python", "-I", "-c", bootstrap, *safe_targets],
+            [("PYTHONDONTWRITEBYTECODE", "1"), ("PYTHONNOUSERSITE", "1"), ("HOME", "/tmp")],
+            "/tmp:rw,noexec,nosuid,size=64m,mode=1777",
+        )
+    if clean_runner == "node_test":
+        cmd = ["node", "--test", *safe_targets] if safe_targets else ["node", "--test"]
+        return (
+            cmd,
+            [("HOME", "/tmp"), ("NODE_ENV", "test")],
+            "/tmp:rw,noexec,nosuid,size=64m,mode=1777",
+        )
+    if clean_runner == "npm_test":
+        cmd = ["npm", "test", "--offline", "--", *safe_targets] if safe_targets else ["npm", "test", "--offline"]
+        return (
+            cmd,
+            [
+                ("HOME", "/tmp"),
+                ("NODE_ENV", "test"),
+                ("npm_config_cache", "/tmp/.npm"),
+                ("npm_config_offline", "true"),
+                ("npm_config_update_notifier", "false"),
+            ],
+            "/tmp:rw,noexec,nosuid,size=128m,mode=1777",
+        )
+    if clean_runner == "go_test":
+        targets = list(safe_targets) if safe_targets else ["./..."]
+        return (
+            ["go", "test", "-mod=readonly", "-v", *targets],
+            [
+                ("HOME", "/tmp"),
+                ("GOCACHE", "/tmp/.go-cache"),
+                ("GOPATH", "/tmp/go"),
+                ("GOPROXY", "off"),
+                ("GOSUMDB", "off"),
+            ],
+            # 编译型测试二进制在 /tmp 执行，保留 nosuid,nodev 与 --network=none --read-only --cap-drop=ALL
+            "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
+        )
+    if clean_runner == "cargo_test":
+        cmd = ["cargo", "test", "--offline", "--target-dir", "/tmp/cargo-target", *safe_targets]
+        return (
+            cmd,
+            [
+                ("HOME", "/tmp"),
+                ("CARGO_HOME", "/tmp/.cargo"),
+                ("CARGO_NET_OFFLINE", "true"),
+            ],
+            "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
+        )
+    raise ValueError(f"不支持的 runner: {clean_runner}")
+
+
+def parse_tests_executed_count(runner: str, raw_output: str) -> int | None:
+    """解析不同语言运行器的真实执行测试数，防 0 测试伪绿。"""
+    clean_runner = str(runner or "unittest").strip().lower()
+    text = str(raw_output or "")
+    if clean_runner == "unittest":
+        m = _UNITTEST_RAN_RE.search(text)
+        return int(m.group(1)) if m else None
+    if clean_runner == "pytest":
+        m = _PYTEST_PASSED_RE.search(text)
+        return int(m.group(1)) if m else None
+    if clean_runner == "node_test":
+        matches = [int(m.group(1)) for m in _NODE_TESTS_COUNT_RE.finditer(text)]
+        return max(matches) if matches else None
+    if clean_runner == "npm_test":
+        vals: list[int] = []
+        for m in _NPM_PASSED_RE.finditer(text):
+            g = m.group(1) or m.group(2)
+            if g:
+                vals.append(int(g))
+        return max(vals) if vals else None
+    if clean_runner == "go_test":
+        if "[no test files]" in text and not _GO_PASS_LINE_RE.search(text):
+            return 0
+        cnt = len(_GO_PASS_LINE_RE.findall(text))
+        return cnt if cnt > 0 else None
+    if clean_runner == "cargo_test":
+        counts = [int(m.group(1)) for m in _CARGO_RESULT_RE.finditer(text)]
+        return sum(counts) if counts else None
+    return None
+
+
+def patch_docker_verifier_status(*, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """只读返回 Tier-1 Docker 容器单测验证器开关与多语言受控镜像配置状态（绝不泄露密钥）。"""
+    environ = os.environ if env is None else env
+    enabled = _env_truthy(environ, DOCKER_VERIFIER_ENV)
+    image = str(environ.get(DOCKER_IMAGE_ENV, "") or DEFAULT_DOCKER_IMAGE).strip()
+    docker_bin = shutil.which("docker", path=environ.get("PATH") or environ.get("Path"))
+    return {
+        "enabled": enabled,
+        "env_var": DOCKER_VERIFIER_ENV,
+        "docker_binary_found": bool(docker_bin),
+        "configured_image": image,
+        "runners": list(SUPPORTED_DOCKER_RUNNERS),
+        "runner_default_images": dict(RUNNER_DEFAULT_IMAGES),
+        "isolation": {
+            "network": "none",
+            "rootfs_read_only": True,
+            "workspace_mount": "ro",
+            "non_root_user": "65534:65534",
+            "cap_drop": "ALL",
+            "no_new_privileges": True,
+            "pids_limit": 128,
+            "memory": "512m",
+            "host_secrets_passthrough": False,
+        },
+    }
+
+
+def verify_patch_tier1_docker(
+    shadow_dir: Path,
+    *,
+    runner: str = "unittest",
+    test_targets: Sequence[str] = (),
+    timeout_s: float = DEFAULT_DOCKER_TIMEOUT_S,
+    original_workspace: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    error_cls: type[Exception] = ValueError,
+) -> dict[str, Any]:
+    """Tier-1 Opt-In 多语言隔离 Docker 容器单测验证（--network=none --read-only --cap-drop=ALL，零宿主机密钥透传）。"""
+    environ = os.environ if env is None else env
+    if not _env_truthy(environ, DOCKER_VERIFIER_ENV):
+        return {
+            "schema_version": "bandi-patch-tier1/1.1",
+            "verification_tier": "tier1_docker_isolated",
+            "status": "disabled",
+            "executed": False,
+            "passed": False,
+            "reason": f"未启用 {DOCKER_VERIFIER_ENV}=1，已按默认安全策略跳过动态容器单测（仅使用 Tier-0）",
+        }
+
+    clean_runner = str(runner or "unittest").strip().lower()
+    if clean_runner not in SUPPORTED_DOCKER_RUNNERS:
+        raise error_cls(  # type: ignore[call-arg]
+            "invalid",
+            f"Tier-1 Docker runner 仅允许 {', '.join(SUPPORTED_DOCKER_RUNNERS)}",
+        )
+    image = _resolve_allowed_docker_image(environ, runner=clean_runner, error_cls=error_cls)
+    safe_targets = _validate_safe_test_targets(test_targets, error_cls=error_cls)
+    bounded_timeout = max(5.0, min(float(timeout_s), MAX_DOCKER_TIMEOUT_S))
+
+    host_env = _minimal_host_env_for_docker(environ)
+    docker_bin = shutil.which("docker", path=host_env.get("PATH") or host_env.get("Path"))
+    if not docker_bin:
+        return {
+            "schema_version": "bandi-patch-tier1/1.1",
+            "verification_tier": "tier1_docker_isolated",
+            "status": "docker_unavailable",
+            "executed": False,
+            "passed": False,
+            "image": image,
+            "runner": clean_runner,
+            "reason": "宿主机未找到 docker 可执行文件，无法执行 Tier-1 容器隔离验证",
+        }
+
+    container_name = f"bandi-pv-{uuid.uuid4().hex[:12]}"
+    mount_src = str(Path(shadow_dir).resolve())
+    test_cmd, container_envs, tmpfs_spec = build_runner_command_and_env(clean_runner, safe_targets)
+
+    cmd = [
+        docker_bin,
+        "run",
+        "--rm",
+        "--name",
+        container_name,
+        "--user",
+        "65534:65534",
+        "--network=none",
+        "--read-only",
+        "--tmpfs",
+        tmpfs_spec,
+        "--cap-drop=ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--pids-limit=128",
+        "--memory=512m",
+        "--cpus=1.0",
+    ]
+    for ek, ev in container_envs:
+        cmd.extend(["-e", f"{ek}={ev}"])
+    cmd.extend(["-v", f"{mount_src}:/workspace:ro"])
+    # npm_test 离线模式：仅当原仓存在合法非符号链接 node_modules 时追加独立只读挂载，绝不联网拉包
+    if clean_runner == "npm_test" and original_workspace is not None:
+        ws_root = Path(original_workspace).resolve()
+        nm_dir = ws_root / "node_modules"
+        if nm_dir.is_dir() and not _is_reparse_or_symlink(nm_dir):
+            try:
+                nm_resolved = nm_dir.resolve()
+                if nm_resolved.is_relative_to(ws_root):
+                    cmd.extend(["-v", f"{nm_resolved}:/workspace/node_modules:ro"])
+            except OSError:
+                pass
+    container_workdir = "/tmp" if clean_runner in ("unittest", "pytest") else "/workspace"
+    cmd.extend(["-w", container_workdir, image, *test_cmd])
+
+    started = time.monotonic()
+    timed_out = False
+    raw_output = ""
+    exit_code = -1
+    container_started = False
+
+    def _force_remove_container() -> None:
+        rm_proc: subprocess.Popen[bytes] | None = None
+        try:
+            rm_proc = subprocess.Popen(
+                [docker_bin, "rm", "-f", container_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                env=host_env,
+            )
+            rm_proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            if rm_proc is not None:
+                rm_proc.kill()
+            _LOGGER.warning("清理隔离容器超时 name=%s", container_name)
+        except (OSError, subprocess.SubprocessError) as rm_exc:
+            _LOGGER.warning("清理隔离容器失败 name=%s err=%s", container_name, type(rm_exc).__name__)
+
+    try:
+        # 严格只读进程退出码判成败（R6 洁净），合并输出仅做脱敏留痕与防零测试伪绿核验
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env=host_env,
+        )
+        container_started = True
+        try:
+            out_bytes, _ = proc.communicate(timeout=bounded_timeout)
+            exit_code = int(proc.wait(timeout=2.0))
+            raw_output = (out_bytes or b"").decode("utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
+            try:
+                out_bytes, _ = proc.communicate(timeout=3.0)
+                raw_output = (out_bytes or b"").decode("utf-8", errors="replace")
+            except subprocess.TimeoutExpired:
+                raw_output = ""
+    except OSError:
+        return {
+            "schema_version": "bandi-patch-tier1/1.1",
+            "verification_tier": "tier1_docker_isolated",
+            "status": "docker_unavailable",
+            "executed": False,
+            "passed": False,
+            "image": image,
+            "runner": clean_runner,
+            "reason": "启动隔离 Docker 容器失败",
+        }
+    finally:
+        if container_started and (timed_out or exit_code != 0):
+            _force_remove_container()
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    safe_excerpt = security_primitives.scrub_text_pii_and_secrets(
+        raw_output[-MAX_DOCKER_OUTPUT_CHARS:],
+        max_len=MAX_DOCKER_OUTPUT_CHARS,
+    )
+    tests_executed = parse_tests_executed_count(clean_runner, raw_output)
+    reason = ""
+
+    if timed_out:
+        status = "timeout"
+        passed = False
+        reason = f"隔离容器单测超过 {bounded_timeout:.0f}s 上限已强杀清理"
+    elif exit_code == 125 and (
+        "Cannot connect to the Docker daemon" in raw_output
+        or "Unable to find image" in raw_output
+        or "pull access denied" in raw_output
+        or "manifest unknown" in raw_output
+    ):
+        status = "docker_unavailable"
+        passed = False
+        reason = f"Docker 守护进程不可达或离线验证镜像 {image} 未预置"
+    elif (exit_code in (0, 5)) and (tests_executed is None or tests_executed <= 0):
+        status = "no_tests"
+        passed = False
+        reason = f"容器内未发现可执行测试用例（runner={clean_runner}，executed=0），拒绝伪绿通过"
+    else:
+        status = "passed" if exit_code == 0 else "failed"
+        passed = exit_code == 0
+
+    return {
+        "schema_version": "bandi-patch-tier1/1.1",
+        "verification_tier": "tier1_docker_isolated",
+        "status": status,
+        "executed": status in ("passed", "failed", "timeout", "no_tests"),
+        "passed": passed,
+        "tests_executed": tests_executed if tests_executed is not None else 0,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "duration_ms": duration_ms,
+        "image": image,
+        "runner": clean_runner,
+        "test_targets": safe_targets,
+        "reason": reason,
+        "isolation": {
+            "network": "none",
+            "read_only_rootfs": True,
+            "workspace_ro": True,
+            "non_root_user": "65534:65534",
+            "cap_drop_all": True,
+            "host_secrets_stripped": True,
+        },
+        "output_excerpt": safe_excerpt,
+    }
+
+
+__all__ = [
+    "DOCKER_VERIFIER_ENV",
+    "DOCKER_IMAGE_ENV",
+    "DOCKER_ALLOWED_IMAGES_ENV",
+    "DEFAULT_DOCKER_IMAGE",
+    "SUPPORTED_DOCKER_RUNNERS",
+    "RUNNER_DEFAULT_IMAGES",
+    "DEFAULT_DOCKER_IMAGE_PREFIXES",
+    "DEFAULT_DOCKER_TIMEOUT_S",
+    "MAX_DOCKER_TIMEOUT_S",
+    "MAX_DOCKER_OUTPUT_CHARS",
+    "build_runner_command_and_env",
+    "parse_tests_executed_count",
+    "patch_docker_verifier_status",
+    "verify_patch_tier1_docker",
+    "_resolve_allowed_docker_image",
+    "_minimal_host_env_for_docker",
+    "_validate_safe_test_targets",
+]

@@ -314,6 +314,9 @@ def build_ac_context_bundle(
     data_dir: Path,
     engagement_id: str,
     ac_id: str,
+    *,
+    workspace: Path | str | None = None,
+    repo_map_max_chars: int = 4_500,
 ) -> dict[str, Any]:
     """为指定 AC 装配结构化四层业务上下文包：返回结构化 bundle_core 的 context_sha256 与中和后最终 prompt 的 prompt_sha256。"""
     try:
@@ -426,6 +429,24 @@ def build_ac_context_bundle(
         bundle_core["effective_redlines_count"] = len(msnap.get("effective_redlines") or [])
     ctx_sha = _canonical_sha256(bundle_core)
 
+    # 可选项目级确定性 Repo-Map（置于项目级稳定前缀区，保证同项目跨 AC 100% 共享 KV-Cache 前缀）
+    repo_map_text = ""
+    repo_map_sha256 = ""
+    repo_map_engine = ""
+    if workspace is not None and str(workspace).strip():
+        ws_dir = Path(workspace)
+        if ws_dir.is_dir():
+            rm = edge_bridge.build_repo_map_fast(
+                ws_dir,
+                max_files=10_000,
+                max_chars=max(512, min(int(repo_map_max_chars), 12_000)),
+                max_symbols_per_file=12,
+            )
+            if isinstance(rm, dict) and rm.get("ok") and rm.get("repo_map_text"):
+                repo_map_text = str(rm["repo_map_text"])
+                repo_map_sha256 = str(rm.get("repo_map_sha256") or "")
+                repo_map_engine = str(rm.get("engine") or "")
+
     # KV-Cache 前缀稳定性重排：项目级稳定上下文置顶，本 AC 专属目标与优先事实置于尾部后缀
     prefix_lines = [
         f"# 班底 FDE 受控项目上下文稳定前缀（{eid}）",
@@ -435,9 +456,19 @@ def build_ac_context_bundle(
             if "mounted_plugins_sha256" in bundle_core
             else []
         ),
+        *(
+            [f"- repo_map_sha256: {repo_map_sha256}"]
+            if repo_map_sha256
+            else []
+        ),
         "",
         "## 工作约定",
         *WORKING_CONVENTIONS,
+        *(
+            ["", "## 工作区符号依赖图骨架（Repo-Map · 按引用入度排序）", repo_map_text]
+            if repo_map_text
+            else []
+        ),
         "",
         f"## 有效业务事实（{len(active_facts)}/{len(all_active_facts)} 条）",
         *(
@@ -511,6 +542,8 @@ def build_ac_context_bundle(
         "context_sha256": ctx_sha,
         "prefix_sha256": prefix_sha,
         "prefix_chars": len(final_prefix),
+        "repo_map_sha256": repo_map_sha256,
+        "repo_map_engine": repo_map_engine,
         "prompt_sha256": hashlib.sha256(final_prompt.encode("utf-8")).hexdigest(),
         "bundle": bundle_core,
         "prompt": final_prompt,

@@ -254,6 +254,27 @@ pub fn handle_request_json(raw_json: &str, mode: WorkerMode, version: &str) -> J
                 Err(e) => error_val("symbols_error", &e),
             }
         }
+        "repo_map" => {
+            let Some(p_str) = req.get("path").and_then(|v| v.as_str()) else {
+                return error_val("invalid_request", "repo_map 缺少 path 参数");
+            };
+            let max_files = req.get("max_files").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let max_chars = req.get("max_chars").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let max_syms = req.get("max_symbols_per_file").and_then(|v| v.as_u64()).map(|n| n as usize);
+            match workspace_search::run_repo_map_command(&PathBuf::from(p_str), max_files, max_chars, max_syms) {
+                Ok(v) => v,
+                Err(e) => error_val("repo_map_error", &e),
+            }
+        }
+        "verify_patch_pack" => {
+            let Some(p_str) = req.get("path").and_then(|v| v.as_str()) else {
+                return error_val("invalid_request", "verify_patch_pack 缺少 path 参数");
+            };
+            match zip_verify::verify_patch_pack_file(&PathBuf::from(p_str)) {
+                Ok(v) => v,
+                Err(fail) => error_val(fail.code, &fail.message),
+            }
+        }
         "wasm_inspect" => {
             let Some(p_str) = req.get("path").and_then(|v| v.as_str()) else {
                 return error_val("invalid_request", "wasm_inspect 缺少 path 参数");

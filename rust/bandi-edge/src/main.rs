@@ -38,7 +38,7 @@ use std::process;
 
 use json_util::{json_bool, json_str, JsonValue};
 
-const VERSION: &str = "3.0.0";
+const VERSION: &str = "3.1.0";
 
 fn emit_json(val: &JsonValue) {
     println!("{}", val.to_canonical_json());
@@ -326,6 +326,30 @@ fn main() {
             match workspace_search::run_list_symbols_command(&target, max_files, max_symbols) {
                 Ok(val) => emit_json(&val),
                 Err(msg) => emit_error("symbols_error", &msg),
+            }
+        }
+        "repo-map" => {
+            let target = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| emit_error("usage", "缺少工作区路径参数"));
+            let flags = &args[2..];
+            let max_files = parse_usize_flag(flags, "--max-files");
+            let max_chars = parse_usize_flag(flags, "--max-chars");
+            let max_syms = parse_usize_flag(flags, "--max-symbols-per-file");
+            match workspace_search::run_repo_map_command(&target, max_files, max_chars, max_syms) {
+                Ok(val) => emit_json(&val),
+                Err(msg) => emit_error("repo_map_error", &msg),
+            }
+        }
+        "verify-patch-pack" => {
+            let target = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| emit_error("usage", "缺少补丁交接包 ZIP 路径参数"));
+            match zip_verify::verify_patch_pack_file(&target) {
+                Ok(val) => emit_json(&val),
+                Err(fail) => emit_error(fail.code, &fail.message),
             }
         }
         "hash-fingerprint" => {

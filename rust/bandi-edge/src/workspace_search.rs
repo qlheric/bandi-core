@@ -29,6 +29,8 @@ const SEARCH_BLOCKED_DIRS: &[&str] = &[
     ".pytest_cache",
     "dist",
     "build",
+    ".next",
+    ".docker",
     ".ssh",
     ".gnupg",
     ".aws",
@@ -355,7 +357,7 @@ pub fn run_search_workspace_command(
         }
         acc
     } else {
-        let chunk_size = (files.len() + threads - 1) / threads;
+        let chunk_size = files.len().div_ceil(threads.max(1)).max(1);
         let per_thread_results: Vec<Vec<SearchHit>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for chunk in files.chunks(chunk_size) {
@@ -557,7 +559,7 @@ pub fn run_list_symbols_command(
         }
         acc
     } else {
-        let chunk_size = (files.len() + threads - 1) / threads;
+        let chunk_size = files.len().div_ceil(threads.max(1)).max(1);
         let parts: Vec<Vec<SymbolHit>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for chunk in files.chunks(chunk_size) {
@@ -606,6 +608,362 @@ pub fn run_list_symbols_command(
     out.insert("symbol_count".to_string(), json_u64(syms_json.len() as u64));
     out.insert("truncated".to_string(), json_bool(files_truncated || syms_truncated));
     out.insert("symbols".to_string(), JsonValue::Array(syms_json));
+    Ok(JsonValue::Object(out))
+}
+
+#[derive(Clone)]
+struct FileRepoInfo {
+    path: String,
+    symbols: Vec<String>,
+    imports: Vec<String>,
+}
+
+fn extract_quoted_spec(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let rest = &s[i + 1..];
+            if let Some(end) = rest.find(quote as char) {
+                let spec = rest[..end].trim();
+                if !spec.is_empty() {
+                    return Some(spec.to_string());
+                }
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn push_import_tokens(spec: &str, out: &mut Vec<String>) {
+    let cleaned = spec
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches("../")
+        .trim_end_matches(".py")
+        .trim_end_matches(".ts")
+        .trim_end_matches(".tsx")
+        .trim_end_matches(".js")
+        .trim_end_matches(".jsx")
+        .trim_end_matches(".mjs")
+        .trim_end_matches(".cjs")
+        .trim_end_matches(".rs")
+        .trim_end_matches(".go");
+    if cleaned.is_empty() {
+        return;
+    }
+    let normalized = cleaned.replace("::", "/").replace('.', "/");
+    let lower = normalized.to_ascii_lowercase();
+    if !lower.is_empty() && !out.contains(&lower) {
+        out.push(lower.clone());
+    }
+    if let Some(last) = lower.rsplit('/').next() {
+        if last.len() >= 2 && last != "index" && last != "mod" && last != "__init__" {
+            let leaf = last.to_string();
+            if !out.contains(&leaf) {
+                out.push(leaf);
+            }
+        }
+    }
+}
+
+fn analyze_file_for_repo_map(rel: &str, path: &Path, max_syms: usize) -> Option<FileRepoInfo> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "py" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "rs" | "go") {
+        return None;
+    }
+    let content = read_text_file_bounded(path)?;
+    let mut symbols: Vec<String> = Vec::new();
+    let mut imports: Vec<String> = Vec::new();
+
+    for raw_line in content.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        // 1) Extract import / dependency tokens (for deterministic in-degree ranking)
+        match ext.as_str() {
+            "py" => {
+                if let Some(rest) = trimmed.strip_prefix("from ") {
+                    if let Some(mod_part) = rest.split_whitespace().next() {
+                        let m = mod_part.trim_start_matches('.');
+                        if !m.is_empty() {
+                            push_import_tokens(m, &mut imports);
+                        } else if let Some(idx) = rest.find(" import ") {
+                            for item in rest[idx + 8..].split(',') {
+                                if let Some(tok) = item.trim().split_whitespace().next() {
+                                    push_import_tokens(tok, &mut imports);
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(rest) = trimmed.strip_prefix("import ") {
+                    for item in rest.split(',') {
+                        if let Some(tok) = item.trim().split_whitespace().next() {
+                            push_import_tokens(tok, &mut imports);
+                        }
+                    }
+                }
+            }
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
+                if let Some(idx) = trimmed.find(" from ") {
+                    if let Some(spec) = extract_quoted_spec(&trimmed[idx + 6..]) {
+                        push_import_tokens(&spec, &mut imports);
+                    }
+                } else if let Some(idx) = trimmed.find("require(") {
+                    if let Some(spec) = extract_quoted_spec(&trimmed[idx + 8..]) {
+                        push_import_tokens(&spec, &mut imports);
+                    }
+                } else if trimmed.starts_with("import ") {
+                    if let Some(spec) = extract_quoted_spec(&trimmed[7..]) {
+                        push_import_tokens(&spec, &mut imports);
+                    }
+                }
+            }
+            "rs" => {
+                if let Some(rest) = trimmed.strip_prefix("use crate::").or_else(|| trimmed.strip_prefix("use super::")) {
+                    let head = rest.trim_end_matches(';').split('{').next().unwrap_or("");
+                    push_import_tokens(head.trim_end_matches("::"), &mut imports);
+                } else if let Some(rest) = trimmed.strip_prefix("mod ") {
+                    if let Some(tok) = extract_ident(rest) {
+                        push_import_tokens(&tok, &mut imports);
+                    }
+                }
+            }
+            "go" => {
+                if trimmed.starts_with("import ") || trimmed.starts_with('"') {
+                    if let Some(spec) = extract_quoted_spec(trimmed) {
+                        push_import_tokens(&spec, &mut imports);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // 2) Extract top-level symbols (no leading indentation)
+        if symbols.len() >= max_syms || line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let parsed: Option<(&str, &str)> = match ext.as_str() {
+            "py" => {
+                if let Some(r) = line.strip_prefix("def ") {
+                    Some(("def", r))
+                } else if let Some(r) = line.strip_prefix("async def ") {
+                    Some(("async def", r))
+                } else if let Some(r) = line.strip_prefix("class ") {
+                    Some(("class", r))
+                } else {
+                    None
+                }
+            }
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
+                if let Some(r) = line.strip_prefix("export async function ") {
+                    Some(("fn", r))
+                } else if let Some(r) = line.strip_prefix("export function ") {
+                    Some(("fn", r))
+                } else if let Some(r) = line.strip_prefix("export class ") {
+                    Some(("class", r))
+                } else if let Some(r) = line.strip_prefix("export interface ") {
+                    Some(("interface", r))
+                } else if let Some(r) = line.strip_prefix("export type ") {
+                    Some(("type", r))
+                } else if let Some(r) = line.strip_prefix("function ") {
+                    Some(("fn", r))
+                } else {
+                    None
+                }
+            }
+            "rs" => {
+                if let Some(r) = line.strip_prefix("pub fn ").or_else(|| line.strip_prefix("pub async fn ")) {
+                    Some(("pub fn", r))
+                } else if let Some(r) = line.strip_prefix("pub struct ") {
+                    Some(("struct", r))
+                } else if let Some(r) = line.strip_prefix("pub enum ") {
+                    Some(("enum", r))
+                } else if let Some(r) = line.strip_prefix("pub trait ") {
+                    Some(("trait", r))
+                } else if let Some(r) = line.strip_prefix("fn ") {
+                    Some(("fn", r))
+                } else {
+                    None
+                }
+            }
+            "go" => {
+                if let Some(r) = line.strip_prefix("func ") {
+                    Some(("func", r))
+                } else if let Some(r) = line.strip_prefix("type ") {
+                    Some(("type", r))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((kind, rest)) = parsed {
+            if let Some(name) = extract_ident(rest) {
+                let label = format!("{} {}", kind, name);
+                if !symbols.contains(&label) {
+                    symbols.push(label);
+                }
+            }
+        }
+    }
+
+    Some(FileRepoInfo {
+        path: rel.to_string(),
+        symbols,
+        imports,
+    })
+}
+
+/// Multi-core zero-crate Repo-Map skeleton generator ranked by incoming import references (in-degree).
+pub fn run_repo_map_command(
+    root: &Path,
+    max_files: Option<usize>,
+    max_chars: Option<usize>,
+    max_symbols_per_file: Option<usize>,
+) -> Result<JsonValue, String> {
+    if !root.is_dir() {
+        return Err("工作区目录不存在".to_string());
+    }
+    let file_cap = max_files.unwrap_or(10_000).clamp(1, 100_000);
+    let char_cap = max_chars.unwrap_or(6_000).clamp(512, 24_000);
+    let syms_per_file = max_symbols_per_file.unwrap_or(12).clamp(2, 40);
+    let (files, files_truncated) = collect_workspace_files(root, file_cap);
+    let files_scanned = files.len();
+
+    let threads = worker_thread_count(files.len());
+    let mut infos: Vec<FileRepoInfo> = if threads <= 1 {
+        files
+            .iter()
+            .filter_map(|(rel, p)| analyze_file_for_repo_map(rel, p, syms_per_file))
+            .collect()
+    } else {
+        let chunk_size = files.len().div_ceil(threads.max(1)).max(1);
+        let parts: Vec<Vec<FileRepoInfo>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in files.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .filter_map(|(rel, p)| analyze_file_for_repo_map(rel, p, syms_per_file))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        parts.into_iter().flatten().collect()
+    };
+
+    infos.sort_by(|a, b| a.path.cmp(&b.path));
+
+    // Build stem/module -> file indices lookup for deterministic in-degree computation
+    let mut key_to_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, info) in infos.iter().enumerate() {
+        let lower_rel = info.path.to_ascii_lowercase();
+        let no_ext = match lower_rel.rfind('.') {
+            Some(pos) => &lower_rel[..pos],
+            None => lower_rel.as_str(),
+        };
+        key_to_indices.entry(no_ext.to_string()).or_default().push(idx);
+        if let Some(stem) = no_ext.rsplit('/').next() {
+            if stem.len() >= 2 && stem != "index" && stem != "mod" && stem != "__init__" {
+                key_to_indices.entry(stem.to_string()).or_default().push(idx);
+            }
+        }
+    }
+
+    let mut in_degree: Vec<usize> = vec![0; infos.len()];
+    let mut edge_count: usize = 0;
+    for (src_idx, info) in infos.iter().enumerate() {
+        let mut counted_targets: Vec<usize> = Vec::new();
+        for imp in &info.imports {
+            if let Some(targets) = key_to_indices.get(imp) {
+                // Avoid noisy collisions on generic names shared by >3 files
+                if targets.len() <= 3 {
+                    for &tgt_idx in targets {
+                        if tgt_idx != src_idx && !counted_targets.contains(&tgt_idx) {
+                            counted_targets.push(tgt_idx);
+                            in_degree[tgt_idx] += 1;
+                            edge_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut order: Vec<usize> = (0..infos.len()).collect();
+    order.sort_by(|&a, &b| {
+        in_degree[b]
+            .cmp(&in_degree[a])
+            .then_with(|| infos[b].symbols.len().cmp(&infos[a].symbols.len()))
+            .then_with(|| infos[a].path.cmp(&infos[b].path))
+    });
+
+    let mut lines: Vec<String> = Vec::new();
+    let header = format!(
+        "# Repo-Map (source_files={} edges={})",
+        infos.len(),
+        edge_count
+    );
+    let mut used_chars = header.chars().count() + 1;
+    lines.push(header);
+
+    let mut included_files = 0usize;
+    let mut text_truncated = false;
+    let mut ranked_json: Vec<JsonValue> = Vec::new();
+
+    for &idx in &order {
+        let info = &infos[idx];
+        let deg = in_degree[idx];
+        let sym_str = if info.symbols.is_empty() {
+            "(no top-level symbols)".to_string()
+        } else {
+            info.symbols.join(", ")
+        };
+        let row = format!("{} [in={}] :: {}", info.path, deg, sym_str);
+        let row_chars = row.chars().count();
+        if used_chars + row_chars + 1 > char_cap {
+            text_truncated = true;
+            break;
+        }
+        used_chars += row_chars + 1;
+        lines.push(row);
+        included_files += 1;
+        if ranked_json.len() < 30 {
+            let mut fobj = BTreeMap::new();
+            fobj.insert("path".to_string(), json_str(&info.path));
+            fobj.insert("in_degree".to_string(), json_u64(deg as u64));
+            fobj.insert("symbol_count".to_string(), json_u64(info.symbols.len() as u64));
+            fobj.insert(
+                "symbols".to_string(),
+                JsonValue::Array(info.symbols.iter().map(|s| json_str(s)).collect()),
+            );
+            ranked_json.push(JsonValue::Object(fobj));
+        }
+    }
+
+    let repo_map_text = lines.join("\n");
+    let repo_map_sha256 = sha256_hex(repo_map_text.as_bytes());
+
+    let mut out = BTreeMap::new();
+    out.insert("ok".to_string(), json_bool(true));
+    out.insert("engine".to_string(), json_str("rust_bandi_edge"));
+    out.insert("files_scanned".to_string(), json_u64(files_scanned as u64));
+    out.insert("source_files".to_string(), json_u64(infos.len() as u64));
+    out.insert("included_files".to_string(), json_u64(included_files as u64));
+    out.insert("edge_count".to_string(), json_u64(edge_count as u64));
+    out.insert("truncated".to_string(), json_bool(files_truncated || text_truncated));
+    out.insert("repo_map_sha256".to_string(), json_str(&repo_map_sha256));
+    out.insert("repo_map_text".to_string(), json_str(&repo_map_text));
+    out.insert("ranked_files".to_string(), JsonValue::Array(ranked_json));
     Ok(JsonValue::Object(out))
 }
 
@@ -736,7 +1094,7 @@ pub fn run_hash_fingerprint_command(
             .map(|(rel, path)| fingerprint_entry_line(rel, path, cap))
             .collect()
     } else {
-        let chunk_size = (files.len() + threads - 1) / threads;
+        let chunk_size = files.len().div_ceil(threads.max(1)).max(1);
         let parts: Vec<Vec<Option<Vec<u8>>>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for chunk in files.chunks(chunk_size) {
@@ -806,6 +1164,19 @@ mod tests {
         fs::write(eng.join("engagement.json"), r#"{"engagement_id":"e1","data_level":"L3"}"#).unwrap();
         let fp3 = run_hash_fingerprint_command(&dir, Some(32 * 1024)).unwrap();
         assert_ne!(fp1.get("fingerprint"), fp3.get("fingerprint"));
+
+        // Repo-Map ranks core imported module ahead of leaf caller and excludes .env
+        fs::write(dir.join("core_models.py"), "class LedgerRow:\n    pass\n").unwrap();
+        fs::write(dir.join("caller_a.py"), "from core_models import LedgerRow\ndef run_a():\n    return LedgerRow()\n").unwrap();
+        fs::write(dir.join("caller_b.py"), "import core_models\ndef run_b():\n    return core_models\n").unwrap();
+        fs::write(dir.join(".env"), "API_KEY=secret123456\n").unwrap();
+        let rmap = run_repo_map_command(&dir, Some(1000), Some(4000), Some(8)).unwrap();
+        assert_eq!(rmap.get("ok").and_then(|v| v.as_bool()), Some(true));
+        let map_txt = rmap.get("repo_map_text").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(map_txt.contains("core_models.py [in=2]"), "map={}", map_txt);
+        assert!(!map_txt.contains(".env"), "must not leak .env");
+        let ranked = rmap.get("ranked_files").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(ranked[0].get("path").and_then(|v| v.as_str()), Some("core_models.py"));
 
         let _ = fs::remove_dir_all(&dir);
     }

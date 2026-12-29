@@ -282,6 +282,8 @@ class WorkerRuntime:
         run_docker_tests: bool = False,
         docker_runner: str = "unittest",
         docker_test_targets: list[str] | tuple[str, ...] = (),
+        max_repair_rounds: int = 2,
+        allow_test_file_edits: bool = False,
         env: Mapping[str, str] | None = None,
         opener: Callable[..., Any] | None = None,
         distributed: bool | None = None,
@@ -298,8 +300,21 @@ class WorkerRuntime:
         clean_instr = ac_worker._clean_str(instruction, "instruction", required=False, max_len=2000)
         clean_actor = ac_worker._clean_str(actor, "actor", required=False, max_len=160) or "fde@local"
 
+        ws_path: Path | None = None
+        if workspace is not None and str(workspace).strip():
+            ws_path = Path(workspace)
+            if not ws_path.is_dir():
+                raise WorkerRuntimeError("not_found", f"workspace 目录不存在：{ws_path.name}")
+        elif clean_mode in ("local_readonly_loop", "local_patch_proposal"):
+            raise WorkerRuntimeError("invalid", f"{clean_mode} 必须提供合法只读 workspace 目录")
+
         try:
-            ctx_pack = ac_worker.build_ac_context_bundle(self.data_dir, engagement_id, ac_id)
+            ctx_pack = ac_worker.build_ac_context_bundle(
+                self.data_dir,
+                engagement_id,
+                ac_id,
+                workspace=ws_path,
+            )
         except ac_worker.AcWorkerError as exc:
             raise WorkerRuntimeError(exc.code, str(exc)) from exc
         eid = str(ctx_pack["bundle"]["engagement_id"])
@@ -350,14 +365,6 @@ class WorkerRuntime:
             )
         except worker_spi.WorkerSpiError as exc:
             raise WorkerRuntimeError(exc.code, str(exc)) from exc
-
-        ws_path: Path | None = None
-        if workspace is not None and str(workspace).strip():
-            ws_path = Path(workspace)
-            if not ws_path.is_dir():
-                raise WorkerRuntimeError("not_found", f"workspace 目录不存在：{ws_path.name}")
-        elif clean_mode in ("local_readonly_loop", "local_patch_proposal"):
-            raise WorkerRuntimeError("invalid", f"{clean_mode} 必须提供合法只读 workspace 目录")
 
         repo = self._ha_repo()
         use_distributed = (
@@ -463,6 +470,8 @@ class WorkerRuntime:
                 "run_docker_tests": bool(run_docker_tests),
                 "docker_runner": str(docker_runner or "unittest"),
                 "docker_test_targets": [str(t) for t in docker_test_targets],
+                "max_repair_rounds": max(0, min(int(max_repair_rounds), 2)),
+                "allow_test_file_edits": bool(allow_test_file_edits),
                 "actor": clean_actor,
                 "max_steps": int(max_steps),
                 "expected_bundle_sha": expected_bundle_sha,
@@ -515,6 +524,9 @@ class WorkerRuntime:
             run_docker_tests=bool(run_docker_tests),
             docker_runner=str(docker_runner or "unittest"),
             docker_test_targets=tuple(str(t) for t in docker_test_targets),
+            max_repair_rounds=max(0, min(int(max_repair_rounds), 2)),
+            allow_test_file_edits=bool(allow_test_file_edits),
+            repo_map_sha256=str(ctx_pack.get("repo_map_sha256") or ""),
         )
 
         key = self._job_key(eid, run_id)
@@ -1267,6 +1279,8 @@ class WorkerRuntime:
         run_docker_tests: bool = False,
         docker_runner: str = "unittest",
         docker_test_targets: list[str] | tuple[str, ...] = (),
+        max_repair_rounds: int = 2,
+        allow_test_file_edits: bool = False,
         env: Mapping[str, str] | None = None,
         opener: Callable[..., Any] | None = None,
         distributed: bool | None = None,
@@ -1292,6 +1306,8 @@ class WorkerRuntime:
             run_docker_tests=run_docker_tests,
             docker_runner=docker_runner,
             docker_test_targets=docker_test_targets,
+            max_repair_rounds=max_repair_rounds,
+            allow_test_file_edits=allow_test_file_edits,
             env=env,
             opener=opener,
             distributed=distributed,

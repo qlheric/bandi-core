@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from . import (
     dispatch_bridge,
@@ -55,6 +55,7 @@ from .ac_worker_context import (
 )
 from .ac_worker_review import (
     _verify_local_artifact_hash,
+    get_ac_run,
     get_ac_run_patch,
     promote_ac_run_to_evidence,
     review_ac_run,
@@ -107,6 +108,8 @@ def dispatch_ac_run(
     run_docker_tests: bool = False,
     docker_runner: str = "unittest",
     docker_test_targets: list[str] | tuple[str, ...] = (),
+    max_repair_rounds: int = 2,
+    allow_test_file_edits: bool = False,
     env: Mapping[str, str] | None = None,
     opener: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -120,7 +123,8 @@ def dispatch_ac_run(
     clean_instr = _clean_str(instruction, "instruction", required=False, max_len=2000)
     clean_actor = _clean_str(actor, "actor", required=False, max_len=160) or "fde@local"
 
-    ctx_pack = build_ac_context_bundle(Path(data_dir), engagement_id, ac_id)
+    ws_for_ctx = Path(workspace) if (workspace and Path(workspace).is_dir()) else None
+    ctx_pack = build_ac_context_bundle(Path(data_dir), engagement_id, ac_id, workspace=ws_for_ctx)
     eid = ctx_pack["bundle"]["engagement_id"]
     clean_ac = str(ctx_pack["bundle"]["target_ac"]["ac_id"])
 
@@ -334,6 +338,9 @@ def dispatch_ac_run(
             run_docker_tests=bool(run_docker_tests),
             docker_runner=str(docker_runner or "unittest"),
             docker_test_targets=tuple(str(t) for t in docker_test_targets),
+            max_repair_rounds=max(0, min(int(max_repair_rounds), 2)),
+            allow_test_file_edits=bool(allow_test_file_edits),
+            repo_map_sha256=str(ctx_pack.get("repo_map_sha256") or ""),
         )
         try:
             handle = adapter.start(spec)
@@ -639,6 +646,7 @@ __all__ = [
     "build_ac_context_bundle",
     "persist_ac_run_record",
     "dispatch_ac_run",
+    "get_ac_run",
     "get_ac_run_patch",
     "run_cross_family_ai_review",
     "review_ac_run",

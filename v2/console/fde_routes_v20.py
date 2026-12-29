@@ -27,6 +27,8 @@ from v2.fde import worker_runtime as fde_worker_rt_mod
 from v2.fde import worker_spi as fde_worker_spi_mod
 
 from .fde_routes_common import (
+    FDE_WRITE_HTTP_STATUS,
+    _WRITE_LOG_MODULE,
     _actor_context,
     _check_engagement_scope,
     run_logged_write,
@@ -935,6 +937,12 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
                     if isinstance(data.get("docker_test_targets"), list)
                     else ()
                 ),
+                max_repair_rounds=_parse_int(
+                    data.get("max_repair_rounds"), "max_repair_rounds", default=2, low=0, high=2, err_cls=fde_worker_rt_mod.WorkerRuntimeError
+                ),
+                allow_test_file_edits=_resolve_allow_test_file_edits(
+                    ctx, data.get("allow_test_file_edits"), fde_worker_rt_mod.WorkerRuntimeError
+                ),
             ),
             after_fn=lambda res: {"batch_id": res["batch_id"], "count": res["count"], "layers": len(res["layers"])},
             response_fn=lambda res: res,
@@ -978,6 +986,12 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
                     [str(x) for x in data.get("docker_test_targets")]
                     if isinstance(data.get("docker_test_targets"), list)
                     else ()
+                ),
+                max_repair_rounds=_parse_int(
+                    data.get("max_repair_rounds"), "max_repair_rounds", default=2, low=0, high=2, err_cls=fde_worker_rt_mod.WorkerRuntimeError
+                ),
+                allow_test_file_edits=_resolve_allow_test_file_edits(
+                    ctx, data.get("allow_test_file_edits"), fde_worker_rt_mod.WorkerRuntimeError
                 ),
             ),
             after_fn=lambda job: {"run_id": job["run_id"], "status": job["status"]},
@@ -1068,6 +1082,12 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
                     if isinstance(data.get("docker_test_targets"), list)
                     else ()
                 ),
+                max_repair_rounds=_parse_int(
+                    data.get("max_repair_rounds"), "max_repair_rounds", default=2, low=0, high=2, err_cls=fde_ac_worker_mod.AcWorkerError
+                ),
+                allow_test_file_edits=_resolve_allow_test_file_edits(
+                    ctx, data.get("allow_test_file_edits"), fde_ac_worker_mod.AcWorkerError
+                ),
             ),
             after_fn=lambda res: {
                 "run_id": res["ac_run"]["run_id"],
@@ -1099,6 +1119,86 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
         )
         return True
 
+    if len(sub) == 3 and sub[1] == "patch" and sub[2] == "handoff-pack":
+        rid = urllib.parse.unquote(sub[0])
+        if not _is_safe_segment(rid):
+            handler._send_coded_error(400, "invalid", "run_id 非法")
+            return True
+        from v2.fde import patch_sandbox as fde_patch_sb_mod
+        import base64
+        import time as _time
+
+        actor_ctx = _actor_context(handler, require_write=True)
+        write_log = handler.app.get_write_log()
+        action = "fde.ac_run.patch_handoff_pack"
+        entry_id = write_log.append(
+            action,
+            actor=actor_ctx.actor_label,
+            target={"engagement_id": eid[:120], "run_id": rid[:64]},
+            result=_WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        started = _time.monotonic()
+        try:
+            res = fde_patch_sb_mod.build_patch_handoff_pack(
+                Path(handler.app.data_dir),
+                eid,
+                rid,
+            )
+        except (fde_patch_sb_mod.PatchSandboxError, fde_ac_worker_mod.AcWorkerError) as exc:
+            code = str(getattr(exc, "code", "invalid") or "invalid")
+            handler._finish_write_log(write_log, entry_id, action, started, "error", code)
+            handler._send_coded_error(FDE_WRITE_HTTP_STATUS.get(code, 400), code, str(exc))
+            return True
+        except OSError:
+            handler._finish_write_log(write_log, entry_id, action, started, "error", "io_error")
+            handler._send_coded_error(500, "io_error", "生成补丁交接包失败")
+            return True
+        except Exception as exc:
+            handler._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+            raise
+
+        handler._finish_write_log(
+            write_log,
+            entry_id,
+            action,
+            started,
+            _WRITE_LOG_MODULE.RESULT_OK,
+            None,
+            after={"zip_sha256": res["zip_sha256"][:16], "patch_sha256": res["patch_sha256"][:16]},
+        )
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(getattr(handler, "path", "")).query)
+        fmt = ((qs.get("format") or [""])[0] or "").strip().lower()
+        accept = str(handler.headers.get("Accept") or "").lower()
+        if fmt == "binary" or "application/zip" in accept:
+            handler._send(
+                200,
+                res["zip_bytes"],
+                "application/zip",
+                cache=False,
+                extra_headers=[
+                    ("Content-Disposition", f'attachment; filename="{res["filename"]}"'),
+                    ("X-Bandi-Zip-Sha256", res["zip_sha256"]),
+                    ("X-Bandi-Patch-Sha256", res["patch_sha256"]),
+                ],
+            )
+            return True
+        handler._send_json(
+            200,
+            {
+                "handoff_pack": {
+                    "schema_version": res["schema_version"],
+                    "filename": res["filename"],
+                    "zip_sha256": res["zip_sha256"],
+                    "zip_bytes_len": res["zip_bytes_len"],
+                    "patch_sha256": res["patch_sha256"],
+                    "changed_files": res["changed_files"],
+                    "manifest": res["manifest"],
+                    "zip_base64": base64.b64encode(res["zip_bytes"]).decode("ascii"),
+                }
+            },
+        )
+        return True
+
     if len(sub) == 2 and sub[1] == "promote":
         rid = urllib.parse.unquote(sub[0])
         if not _is_safe_segment(rid):
@@ -1127,6 +1227,23 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
         return True
 
     return False
+
+
+def _resolve_allow_test_file_edits(
+    actor_ctx: Any,
+    raw_val: Any,
+    err_cls: type[Exception],
+) -> bool:
+    """反作弊 RBAC 门禁：普通写操作员不可通过请求体关闭 TEST-FILE-LOCK，仅 admin/lead/主令牌允许。"""
+    requested = _parse_bool(raw_val, default=False)
+    if not requested:
+        return False
+    if not getattr(actor_ctx, "can_emergency_lead", False):
+        raise err_cls(  # type: ignore[call-arg]
+            "forbidden",
+            "反作弊红线：仅 admin / lead 角色允许临时解除测试文件编辑锁 allow_test_file_edits",
+        )
+    return True
 
 
 def _checked_review(

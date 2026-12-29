@@ -918,3 +918,515 @@ pub fn verify_bundle_file(zip_path: &Path) -> Result<JsonValue, VerifyFailure> {
     }
     Ok(JsonValue::Object(res))
 }
+
+const PATCH_PACK_SCHEMA_VERSION: &str = "bandi-patch-handoff-pack/1.0";
+const PATCH_PACK_MANIFEST: &str = "patch-manifest.json";
+const PATCH_PACK_REQUIRED: &[&str] = &[
+    "patch.diff",
+    "tier0-tier1-proof.json",
+    "sod-approval-anchor.json",
+    "apply-safe.sh",
+    "apply-safe.ps1",
+    "patch-manifest.json",
+];
+
+fn norm_identity_rust(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let folded = if ('\u{FF01}'..='\u{FF5E}').contains(&ch) {
+            char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch)
+        } else if ch == '\u{3000}' {
+            ' '
+        } else {
+            ch
+        };
+        if folded.is_whitespace() {
+            continue;
+        }
+        for lc in folded.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+fn same_identity_rust(a: &str, b: &str) -> bool {
+    let na = norm_identity_rust(a);
+    let nb = norm_identity_rust(b);
+    if na.is_empty() || nb.is_empty() {
+        return true;
+    }
+    if na == nb {
+        return true;
+    }
+    let a_has = na.contains('@');
+    let b_has = nb.contains('@');
+    if a_has != b_has {
+        let la = na.split('@').next().unwrap_or("");
+        let lb = nb.split('@').next().unwrap_or("");
+        if la == lb {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_diff_relpath(p: &str) -> bool {
+    if p.is_empty()
+        || p.len() > 240
+        || p.starts_with('/')
+        || p.starts_with('\\')
+        || p.contains('\\')
+        || p.contains(':')
+        || p.chars().any(|c| (c as u32) < 32)
+    {
+        return false;
+    }
+    p.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn extract_unified_diff_paths_rust(diff_text: &str) -> Result<BTreeSet<String>, VerifyFailure> {
+    if diff_text.trim().is_empty() {
+        return Err(VerifyFailure::new("diff_path_mismatch", "patch.diff 内容为空"));
+    }
+    let lines: Vec<&str> = diff_text.lines().collect();
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    let mut i = 0usize;
+    let mut in_hunk = false;
+    while i < lines.len() {
+        let ln = lines[i];
+        if ln.starts_with("@@ ") {
+            in_hunk = true;
+            i += 1;
+            continue;
+        }
+        if in_hunk && (ln.is_empty() || ln.starts_with(' ') || ln.starts_with('+') || ln.starts_with('-') || ln.starts_with('\\')) {
+            if !(ln.starts_with("--- ") && i + 1 < lines.len() && lines[i + 1].starts_with("+++ ")) {
+                i += 1;
+                continue;
+            }
+            in_hunk = false;
+        }
+        if ln.starts_with("GIT binary patch")
+            || ln.starts_with("Binary files ")
+            || ln.starts_with("rename from ")
+            || ln.starts_with("rename to ")
+            || ln.starts_with("copy from ")
+            || ln.starts_with("copy to ")
+        {
+            return Err(VerifyFailure::new("diff_path_mismatch", "补丁包含不受支持的高危头"));
+        }
+        if let Some(rest) = ln.strip_prefix("diff --git ") {
+            in_hunk = false;
+            let parts: Vec<&str> = rest.trim().split(' ').collect();
+            if parts.len() != 2 || !parts[0].starts_with("a/") || !parts[1].starts_with("b/") {
+                return Err(VerifyFailure::new("diff_path_mismatch", "diff --git 头格式非法"));
+            }
+            let pa = &parts[0][2..];
+            let pb = &parts[1][2..];
+            if !is_safe_diff_relpath(pa) || !is_safe_diff_relpath(pb) {
+                return Err(VerifyFailure::new("diff_path_mismatch", "diff --git 包含非法路径"));
+            }
+            paths.insert(pa.to_string());
+            paths.insert(pb.to_string());
+            i += 1;
+            continue;
+        }
+        if ln.starts_with("--- ") && i + 1 < lines.len() && lines[i + 1].starts_with("+++ ") {
+            in_hunk = false;
+            let raw_old = ln[4..].split('\t').next().unwrap_or("").trim();
+            let raw_new = lines[i + 1][4..].split('\t').next().unwrap_or("").trim();
+            if raw_old.starts_with('"') || raw_new.starts_with('"') {
+                return Err(VerifyFailure::new("diff_path_mismatch", "补丁头包含引号转义路径"));
+            }
+            if raw_old != "/dev/null" {
+                let rel_o = raw_old.strip_prefix("a/").unwrap_or(raw_old);
+                if !is_safe_diff_relpath(rel_o) {
+                    return Err(VerifyFailure::new("diff_path_mismatch", "补丁旧文件路径非法"));
+                }
+                paths.insert(rel_o.to_string());
+            }
+            if raw_new != "/dev/null" {
+                let rel_n = raw_new.strip_prefix("b/").unwrap_or(raw_new);
+                if !is_safe_diff_relpath(rel_n) {
+                    return Err(VerifyFailure::new("diff_path_mismatch", "补丁新文件路径非法"));
+                }
+                paths.insert(rel_n.to_string());
+            }
+            if raw_old == "/dev/null" && raw_new == "/dev/null" {
+                return Err(VerifyFailure::new("diff_path_mismatch", "补丁头双侧均为 /dev/null"));
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    if paths.is_empty() {
+        return Err(VerifyFailure::new("diff_path_mismatch", "patch.diff 未解析出任何合法目标文件头"));
+    }
+    Ok(paths)
+}
+
+/// Offline verifier for SoD-gated `bandi-patch-handoff-pack/1.0` ZIP archives (zero external crates).
+pub fn verify_patch_pack_file(zip_path: &Path) -> Result<JsonValue, VerifyFailure> {
+    if !zip_path.is_file() {
+        return Err(VerifyFailure::new("not_found", "补丁交接包 ZIP 文件不存在"));
+    }
+    let data = fs::read(zip_path)
+        .map_err(|_| VerifyFailure::new("io_error", "无法读取补丁交接包 ZIP 文件"))?;
+    let metas = parse_zip_directory(&data)?;
+    if metas.len() > 32 {
+        return Err(VerifyFailure::new("unsafe_archive", "补丁交接包成员数超过上限"));
+    }
+    let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut remaining = 16 * 1024 * 1024usize;
+    for meta in &metas {
+        let raw = extract_entry(&data, meta, remaining)?;
+        remaining = remaining.saturating_sub(raw.len());
+        entries.insert(meta.name.clone(), raw);
+    }
+
+    for req in PATCH_PACK_REQUIRED {
+        if !entries.contains_key(*req) {
+            return Err(VerifyFailure::new(
+                "missing_member",
+                format!("补丁交接包缺少必需成员：{}", req),
+            ));
+        }
+    }
+
+    let manifest_txt = std::str::from_utf8(entries.get(PATCH_PACK_MANIFEST).unwrap())
+        .map_err(|_| VerifyFailure::new("invalid_json", "patch-manifest.json 不是合法 UTF-8"))?;
+    let manifest = parse_json(manifest_txt)
+        .map_err(|_| VerifyFailure::new("invalid_json", "patch-manifest.json JSON 解析失败"))?;
+    let proof_txt = std::str::from_utf8(entries.get("tier0-tier1-proof.json").unwrap())
+        .map_err(|_| VerifyFailure::new("invalid_json", "tier0-tier1-proof.json 不是合法 UTF-8"))?;
+    let proof = parse_json(proof_txt)
+        .map_err(|_| VerifyFailure::new("invalid_json", "tier0-tier1-proof.json JSON 解析失败"))?;
+    let sod_txt = std::str::from_utf8(entries.get("sod-approval-anchor.json").unwrap())
+        .map_err(|_| VerifyFailure::new("invalid_json", "sod-approval-anchor.json 不是合法 UTF-8"))?;
+    let sod = parse_json(sod_txt)
+        .map_err(|_| VerifyFailure::new("invalid_json", "sod-approval-anchor.json JSON 解析失败"))?;
+    if manifest.as_object().is_none() || proof.as_object().is_none() || sod.as_object().is_none() {
+        return Err(VerifyFailure::new("invalid_json", "交接包 JSON 顶层结构必须是对象"));
+    }
+
+    let schema = manifest
+        .get("schema_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if schema != PATCH_PACK_SCHEMA_VERSION {
+        return Err(VerifyFailure::new("invalid_schema", "未知的补丁交接包 schema_version"));
+    }
+
+    let files_obj = manifest
+        .get("files")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| VerifyFailure::new("invalid_manifest", "patch-manifest.json 缺少 files 清单"))?;
+    if files_obj.is_empty() {
+        return Err(VerifyFailure::new("invalid_manifest", "files 清单不能为空"));
+    }
+
+    let mut expected_set: BTreeSet<String> = files_obj.keys().cloned().collect();
+    expected_set.insert(PATCH_PACK_MANIFEST.to_string());
+    let actual_set: BTreeSet<String> = entries.keys().cloned().collect();
+    if actual_set != expected_set {
+        return Err(VerifyFailure::new("unexpected_member", "补丁交接包成员列表与清单不一致"));
+    }
+
+    for (name, meta_val) in files_obj {
+        let exp_sha = meta_val
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let exp_bytes = meta_val
+            .get("bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(u64::MAX);
+        if !is_sha256_hex(exp_sha) {
+            return Err(VerifyFailure::new("invalid_manifest", format!("非法清单哈希：{}", name)));
+        }
+        let raw = entries
+            .get(name)
+            .ok_or_else(|| VerifyFailure::new("missing_member", format!("缺少清单成员：{}", name)))?;
+        if raw.len() as u64 != exp_bytes || sha256_hex(raw) != exp_sha {
+            return Err(VerifyFailure::new("hash_mismatch", format!("成员哈希校验失败：{}", name)));
+        }
+    }
+
+    let patch_bytes = entries.get("patch.diff").unwrap();
+    if patch_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err(VerifyFailure::new("patch_hash_mismatch", "patch.diff 内容为空"));
+    }
+    let patch_text = std::str::from_utf8(patch_bytes)
+        .map_err(|_| VerifyFailure::new("invalid_json", "patch.diff 不是合法 UTF-8"))?;
+    let diff_paths = extract_unified_diff_paths_rust(patch_text)?;
+
+    let patch_sha = sha256_hex(patch_bytes);
+    let manifest_patch_sha = manifest.get("patch_sha256").and_then(|v| v.as_str()).unwrap_or("");
+    let proof_patch_sha = proof.get("patch_sha256").and_then(|v| v.as_str()).unwrap_or("");
+    let sod_patch_sha = sod.get("patch_sha256").and_then(|v| v.as_str()).unwrap_or("");
+    if patch_sha != manifest_patch_sha || patch_sha != proof_patch_sha || patch_sha != sod_patch_sha {
+        return Err(VerifyFailure::new("anchor_mismatch", "patch.diff / manifest / proof / SoD 锚点哈希不一致"));
+    }
+
+    let changed_arr = manifest
+        .get("changed_files")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| VerifyFailure::new("diff_path_mismatch", "manifest.changed_files 必须是非空数组"))?;
+    if changed_arr.is_empty() {
+        return Err(VerifyFailure::new("diff_path_mismatch", "manifest.changed_files 不能为空"));
+    }
+    let mut changed_set: BTreeSet<String> = BTreeSet::new();
+    for item in changed_arr {
+        let p = item
+            .as_str()
+            .ok_or_else(|| VerifyFailure::new("diff_path_mismatch", "manifest.changed_files 项必须是字符串"))?;
+        if !is_safe_diff_relpath(p) {
+            return Err(VerifyFailure::new("diff_path_mismatch", "manifest.changed_files 包含非法路径"));
+        }
+        changed_set.insert(p.to_string());
+    }
+    let fh_obj = manifest
+        .get("file_hashes")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| VerifyFailure::new("diff_path_mismatch", "manifest.file_hashes 必须是非空对象"))?;
+    if fh_obj.is_empty() {
+        return Err(VerifyFailure::new("diff_path_mismatch", "manifest.file_hashes 不能为空"));
+    }
+    let fh_keys: BTreeSet<String> = fh_obj.keys().cloned().collect();
+    if diff_paths != changed_set || diff_paths != fh_keys {
+        return Err(VerifyFailure::new(
+            "diff_path_mismatch",
+            "patch.diff 改动路径集合与 manifest.changed_files / file_hashes 不一致",
+        ));
+    }
+    for (rel, fh_val) in fh_obj {
+        let fho = fh_val
+            .as_object()
+            .ok_or_else(|| VerifyFailure::new("invalid_manifest", format!("file_hashes[{}] 必须是对象", rel)))?;
+        let bsha = fho.get("base_sha256").and_then(|v| v.as_str()).unwrap_or("");
+        let asha = fho.get("expected_after_sha256").and_then(|v| v.as_str()).unwrap_or("");
+        if (bsha.is_empty() && asha.is_empty())
+            || (!bsha.is_empty() && !is_sha256_hex(bsha))
+            || (!asha.is_empty() && !is_sha256_hex(asha))
+        {
+            return Err(VerifyFailure::new("invalid_manifest", format!("file_hashes[{}] 缺少合法 SHA-256", rel)));
+        }
+    }
+
+    let tier0_passed = proof
+        .get("tier0_report")
+        .and_then(|v| v.get("passed"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !tier0_passed {
+        return Err(VerifyFailure::new("tier0_failed", "补丁交接包 Tier-0 验真未通过"));
+    }
+    if let Some(t1) = proof.get("tier1_report").and_then(|v| v.as_object()) {
+        if t1.get("passed").and_then(|v| v.as_bool()) == Some(false) {
+            return Err(VerifyFailure::new("tier1_failed", "补丁交接包 Tier-1 沙箱测试未通过"));
+        }
+    }
+
+    let decision = sod.get("decision").and_then(|v| v.as_str()).unwrap_or("");
+    if decision != "approved" {
+        return Err(VerifyFailure::new("sod_not_approved", "补丁交接包缺少 approved 四眼签收锚点"));
+    }
+    let rev_by = sod.get("reviewed_by").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let disp_by = sod.get("dispatched_by").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if rev_by.is_empty() || (!disp_by.is_empty() && same_identity_rust(rev_by, disp_by)) {
+        return Err(VerifyFailure::new("sod_violation", "SoD 校验失败：签收人与构建人相同（含别名归一化）或缺失"));
+    }
+
+    let changed_count = changed_set.len() as u64;
+    let tier1_status = manifest
+        .get("tier1_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("not_requested");
+
+    let mut out = BTreeMap::new();
+    out.insert("ok".to_string(), json_bool(true));
+    out.insert("valid".to_string(), json_bool(true));
+    out.insert("engine".to_string(), json_str("rust_bandi_edge"));
+    out.insert("schema_version".to_string(), json_str(PATCH_PACK_SCHEMA_VERSION));
+    out.insert("patch_sha256".to_string(), json_str(&patch_sha));
+    out.insert("files_verified".to_string(), json_u64(files_obj.len() as u64));
+    out.insert("changed_files_count".to_string(), json_u64(changed_count));
+    out.insert("sod_approved".to_string(), json_bool(true));
+    out.insert("tier0_passed".to_string(), json_bool(true));
+    out.insert("tier1_status".to_string(), json_str(tier1_status));
+    Ok(JsonValue::Object(out))
+}
+
+#[cfg(test)]
+mod patch_pack_tests {
+    use super::*;
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    fn build_stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut central: Vec<u8> = Vec::new();
+        for (name, data) in files {
+            let offset = out.len() as u32;
+            let crc = crc32_ieee(data);
+            let nb = name.as_bytes();
+            let sz = data.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&sz.to_le_bytes());
+            central.extend_from_slice(&sz.to_le_bytes());
+            central.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(nb);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = files.len() as u16;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn make_pack(
+        patch_diff: &[u8],
+        reviewer: &str,
+        tier1_passed: bool,
+        corrupt_patch_after_manifest: bool,
+        empty_changed_files: bool,
+    ) -> Vec<u8> {
+        let psha = sha256_hex(patch_diff);
+        let base_h = sha256_hex(b"1\n");
+        let after_h = sha256_hex(b"2\n");
+        let proof = format!(
+            "{{\"patch_sha256\":\"{}\",\"tier0_report\":{{\"passed\":true}},\"tier1_report\":{{\"passed\":{},\"status\":\"{}\"}}}}",
+            psha,
+            tier1_passed,
+            if tier1_passed { "passed" } else { "failed" }
+        );
+        let sod = format!(
+            "{{\"patch_sha256\":\"{}\",\"decision\":\"approved\",\"reviewed_by\":\"{}\",\"dispatched_by\":\"builder@local\"}}",
+            psha, reviewer
+        );
+        let sh = b"#!/usr/bin/env sh\necho ok\n";
+        let ps1 = b"Write-Output ok\n";
+        let (cf_json, fh_json) = if empty_changed_files {
+            ("[]".to_string(), "{}".to_string())
+        } else {
+            (
+                "[\"a.py\"]".to_string(),
+                format!("{{\"a.py\":{{\"base_sha256\":\"{}\",\"expected_after_sha256\":\"{}\"}}}}", base_h, after_h),
+            )
+        };
+        let manifest = format!(
+            "{{\"schema_version\":\"bandi-patch-handoff-pack/1.0\",\"patch_sha256\":\"{}\",\"changed_files\":{},\"file_hashes\":{},\"tier1_status\":\"passed\",\"files\":{{\"apply-safe.ps1\":{{\"bytes\":{},\"sha256\":\"{}\"}},\"apply-safe.sh\":{{\"bytes\":{},\"sha256\":\"{}\"}},\"patch.diff\":{{\"bytes\":{},\"sha256\":\"{}\"}},\"sod-approval-anchor.json\":{{\"bytes\":{},\"sha256\":\"{}\"}},\"tier0-tier1-proof.json\":{{\"bytes\":{},\"sha256\":\"{}\"}}}}}}",
+            psha,
+            cf_json,
+            fh_json,
+            ps1.len(), sha256_hex(ps1),
+            sh.len(), sha256_hex(sh),
+            patch_diff.len(), psha,
+            sod.len(), sha256_hex(sod.as_bytes()),
+            proof.len(), sha256_hex(proof.as_bytes()),
+        );
+        let actual_patch = if corrupt_patch_after_manifest { b"--- a/a.py\n+++ b/a.py\n-1\n+9\n".as_slice() } else { patch_diff };
+        build_stored_zip(&[
+            ("apply-safe.ps1", ps1),
+            ("apply-safe.sh", sh),
+            ("patch-manifest.json", manifest.as_bytes()),
+            ("patch.diff", actual_patch),
+            ("sod-approval-anchor.json", sod.as_bytes()),
+            ("tier0-tier1-proof.json", proof.as_bytes()),
+        ])
+    }
+
+    #[test]
+    fn verify_patch_pack_valid_and_negative_controls() {
+        let dir = std::env::current_dir()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("target")
+            .join(format!("bandi_patch_pack_ut_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let diff = b"--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-1\n+2\n";
+
+        let ok_zip = dir.join("ok.zip");
+        fs::write(&ok_zip, make_pack(diff, "reviewer@local", true, false, false)).unwrap();
+        let res = verify_patch_pack_file(&ok_zip).expect("valid pack must pass");
+        assert_eq!(res.get("valid").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(res.get("engine").and_then(|v| v.as_str()), Some("rust_bandi_edge"));
+
+        let tamper_zip = dir.join("tamper.zip");
+        fs::write(&tamper_zip, make_pack(diff, "reviewer@local", true, true, false)).unwrap();
+        let err_tamper = verify_patch_pack_file(&tamper_zip).unwrap_err();
+        assert_eq!(err_tamper.code, "hash_mismatch");
+
+        let sod_zip = dir.join("sod.zip");
+        fs::write(&sod_zip, make_pack(diff, "builder@local", true, false, false)).unwrap();
+        assert_eq!(verify_patch_pack_file(&sod_zip).unwrap_err().code, "sod_violation");
+
+        let sod_alias_zip = dir.join("sod_alias.zip");
+        fs::write(&sod_alias_zip, make_pack(diff, "builder", true, false, false)).unwrap();
+        assert_eq!(verify_patch_pack_file(&sod_alias_zip).unwrap_err().code, "sod_violation");
+
+        let sod_fw_zip = dir.join("sod_fw.zip");
+        fs::write(&sod_fw_zip, make_pack(diff, "\u{FF42}\u{FF55}\u{FF49}\u{FF4C}\u{FF44}\u{FF45}\u{FF52}@local", true, false, false)).unwrap();
+        assert_eq!(verify_patch_pack_file(&sod_fw_zip).unwrap_err().code, "sod_violation");
+
+        let empty_cf_zip = dir.join("empty_cf.zip");
+        fs::write(&empty_cf_zip, make_pack(diff, "reviewer@local", true, false, true)).unwrap();
+        assert_eq!(verify_patch_pack_file(&empty_cf_zip).unwrap_err().code, "diff_path_mismatch");
+
+        let t1_zip = dir.join("t1fail.zip");
+        fs::write(&t1_zip, make_pack(diff, "reviewer@local", false, false, false)).unwrap();
+        assert_eq!(verify_patch_pack_file(&t1_zip).unwrap_err().code, "tier1_failed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

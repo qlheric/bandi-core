@@ -120,6 +120,9 @@ class WorkerTaskSpec:
     run_docker_tests: bool = False
     docker_runner: str = "unittest"
     docker_test_targets: tuple[str, ...] = ()
+    max_repair_rounds: int = 2
+    allow_test_file_edits: bool = False
+    repo_map_sha256: str = ""
 
 
 @dataclass
@@ -755,10 +758,31 @@ class LocalPatchProposalAdapter:
                 return handle
             edits_or_raw = raw_model_out
 
-        # 在 .git-stripped 洁净影子树运行确定性 Diff + Tier-0 (+ 可选 Tier-1 Docker) 验真；首次解析/锚定失败时给模型 1 次自修
+        # 在 .git-stripped 洁净影子树运行确定性 Diff + Tier-0（含反作弊）+ 可选多语言 Tier-1 Docker；
+        # 有界测试驱动自修循环（TDRL）：支持解析/锚定失败、Tier-0 阻断与 Tier-1 单测失败回灌模型自修（上限 2 轮 + 重复 diff 早停 + 总时限墙）
+        import time as _time
+
+        from . import edge_bridge as fde_edge_bridge
+
+        max_repairs = 0 if spec.patch_edits else max(0, min(int(spec.max_repair_rounds), 2))
+        total_attempts = 1 + max_repairs
+        tdrl_started = _time.monotonic()
+        tdrl_deadline_s = 300.0
         proposal: dict[str, Any] | None = None
         last_err: patch_sandbox.PatchSandboxError | None = None
-        for attempt in range(2):
+        attempt_history: list[dict[str, Any]] = []
+        seen_patch_shas: set[str] = set()
+        stopped_reason = ""
+
+        for attempt in range(total_attempts):
+            if _check_cancel(is_cancelled, handle):
+                return handle
+            if attempt > 0 and (_time.monotonic() - tdrl_started) >= tdrl_deadline_s:
+                stopped_reason = "tdrl_timeout_wall"
+                break
+            att_started = _time.monotonic()
+            feedback_msg = ""
+            feedback_phase = ""
             try:
                 proposal = patch_sandbox.run_patch_proposal_pipeline(
                     ws_path,
@@ -766,51 +790,142 @@ class LocalPatchProposalAdapter:
                     run_docker_tests=bool(spec.run_docker_tests),
                     docker_runner=spec.docker_runner,
                     docker_test_targets=spec.docker_test_targets,
+                    allow_test_file_edits=bool(spec.allow_test_file_edits),
                     env=spec.env,
                 )
-                break
             except patch_sandbox.PatchSandboxError as exc:
                 last_err = exc
-                if attempt == 0 and not spec.patch_edits and exc.code in ("invalid_patch_format", "search_not_found", "search_ambiguous"):
-                    _emit(
-                        emit_event,
-                        {
-                            "type": "tool.result",
-                            "phase": "patch_self_repair",
-                            "step_index": 2,
-                            "step_total": 4,
-                            "tool": "patch_sandbox",
-                            "title": f"补丁锚定校验未通过（{exc.code}），触发 1 次模型自修",
-                            "output_slice": sanitize_slice(str(exc), max_len=240),
-                        },
+                attempt_history.append(
+                    {
+                        "attempt": attempt + 1,
+                        "phase": "parse_or_anchor_error",
+                        "error_code": exc.code,
+                        "passed": False,
+                        "patch_sha256": "",
+                        "tier0_passed": False,
+                        "tier1_status": "not_run",
+                        "tests_executed": 0,
+                        "duration_ms": int((_time.monotonic() - att_started) * 1000),
+                        "failure_summary": sanitize_slice(str(exc), max_len=240),
+                    }
+                )
+                if attempt < total_attempts - 1 and exc.code in ("invalid_patch_format", "search_not_found", "search_ambiguous"):
+                    feedback_phase = "patch_anchor_repair"
+                    feedback_msg = f"上一轮补丁解析/锚定失败（{exc.code}：{sanitize_slice(str(exc), max_len=320)}）。请先调用 read_file 核对精确原文再输出。"
+                else:
+                    break
+
+            if proposal is not None:
+                t0_rep = proposal["tier0_report"]
+                t1_rep = proposal.get("tier1_report")
+                p_sha = str(proposal.get("patch_sha256") or "")
+                t1_status = str(t1_rep.get("status") or "not_requested") if isinstance(t1_rep, dict) else "not_requested"
+                t1_tests = int(t1_rep.get("tests_executed") or 0) if isinstance(t1_rep, dict) else 0
+                fail_sum = ""
+                if not t0_rep["passed"]:
+                    b_lines = [
+                        f"[{b.get('rule')}] {b.get('path')}:{b.get('line')} {b.get('message')}"
+                        for b in (t0_rep.get("blockers") or [])[:6]
+                    ]
+                    fail_sum = sanitize_slice("; ".join(b_lines), max_len=400)
+                elif isinstance(t1_rep, dict) and not t1_rep.get("passed") and t1_status != "disabled":
+                    fail_sum = sanitize_slice(
+                        str(t1_rep.get("reason") or "") + " | " + str(t1_rep.get("output_excerpt") or ""),
+                        max_len=400,
                     )
-                    repair_prompt = (
-                        f"{spec.context_prompt}\n\n"
-                        f"上一轮补丁提案未能干净应用（{exc.code}：{exc}）。\n"
-                        f"请重新使用 read_file 精确读取原文后，仅输出有效 JSON `{{\"summary\":\"...\",\"edits\":[{{\"path\":\"...\",\"search\":\"...\",\"replace\":\"...\"}}]}}`。"
+                attempt_history.append(
+                    {
+                        "attempt": attempt + 1,
+                        "phase": "verified" if proposal["passed"] else ("tier0_blocked" if not t0_rep["passed"] else f"tier1_{t1_status}"),
+                        "error_code": "" if proposal["passed"] else ("tier0_blocked" if not t0_rep["passed"] else f"tier1_{t1_status}"),
+                        "passed": bool(proposal["passed"]),
+                        "patch_sha256": p_sha[:16],
+                        "tier0_passed": bool(t0_rep["passed"]),
+                        "tier1_status": t1_status,
+                        "tests_executed": t1_tests,
+                        "duration_ms": int((_time.monotonic() - att_started) * 1000),
+                        "failure_summary": fail_sum,
+                    }
+                )
+                if proposal["passed"]:
+                    break
+                if p_sha and p_sha in seen_patch_shas:
+                    stopped_reason = "stalled_duplicate_patch"
+                    break
+                if p_sha:
+                    seen_patch_shas.add(p_sha)
+                if attempt >= total_attempts - 1:
+                    break
+                # 仅对可修复的 Tier-0 阻断或 Tier-1 业务单测失败触发 TDRL；docker 不可用/环境问题不盲重跑
+                if not t0_rep["passed"]:
+                    feedback_phase = "tdrl_tier0_repair"
+                    blocker_detail = fde_edge_bridge.neutralize_high_risk_text(
+                        sanitize_slice(fail_sum or "Tier-0 静态/反作弊校验未通过", max_len=1400)
                     )
-                    try:
-                        retry_res = local_executor.run_local_readonly_tool_loop(
-                            repair_prompt,
-                            workspace=ws_path,
-                            executor_or_profile=spec.executor,
-                            system_prompt=spec.system_prompt,
-                            allowed_tool_names=spec.allowed_local_tools,
-                            max_steps=max(2, min(spec.max_steps, 4)),
-                            write_output_file=False,
-                            data_dir=spec.data_dir,
-                            engagement_id=spec.engagement_id,
-                            enable_mcp_readonly_tools=bool(spec.enable_mcp_readonly_tools),
-                            stream=bool(spec.stream_tokens),
-                            on_token=spec.on_token if spec.stream_tokens else None,
-                            env=spec.env,
-                            opener=spec.opener,
+                    feedback_msg = (
+                        f"上一轮补丁（patch={p_sha[:12]}）被 Tier-0 安全/静态门禁拦截：\n{blocker_detail}\n"
+                        "请修正上述违规项（严禁修改测试文件、严禁 SQL 拼接/eval/except:pass），重新输出完整 JSON 补丁。"
+                    )
+                elif isinstance(t1_rep, dict) and t1_status in ("failed", "timeout", "no_tests"):
+                    feedback_phase = "tdrl_tier1_test_repair"
+                    tb_clean = fde_edge_bridge.neutralize_high_risk_text(
+                        sanitize_slice(
+                            f"runner={t1_rep.get('runner')} exit_code={t1_rep.get('exit_code')} reason={t1_rep.get('reason')}\n"
+                            f"{t1_rep.get('output_excerpt') or ''}",
+                            max_len=1800,
                         )
-                        edits_or_raw = str(retry_res.get("text") or "").strip()
-                        tool_trace.extend(list(retry_res.get("tool_trace") or [])[:10])
-                        continue
-                    except local_executor.LocalExecutorError:
-                        break
+                    )
+                    feedback_msg = (
+                        f"上一轮补丁（patch={p_sha[:12]}）通过了 Tier-0，但在隔离 Docker 测试中失败：\n"
+                        f"<test_failure_trace>\n{tb_clean}\n</test_failure_trace>\n"
+                        "请结合失败堆栈定位真正业务 Bug，严禁修改测试文件，重新输出完整修复后的 JSON 补丁。"
+                    )
+                else:
+                    break
+
+            if not feedback_msg:
+                break
+
+            _emit(
+                emit_event,
+                {
+                    "type": "tool.result",
+                    "phase": feedback_phase or "patch_self_repair",
+                    "step_index": 2,
+                    "step_total": 4,
+                    "tool": "patch_sandbox",
+                    "title": f"第 {attempt + 1} 轮补丁未通过（{feedback_phase}），启动第 {attempt + 2}/{total_attempts} 轮 TDRL 自修",
+                    "output_slice": sanitize_slice(feedback_msg, max_len=240),
+                },
+            )
+            repair_prompt = (
+                f"{spec.context_prompt}\n\n"
+                f"## TDRL 自修反馈（第 {attempt + 2}/{total_attempts} 轮）\n"
+                f"{feedback_msg}\n\n"
+                "请仅输出合法 JSON：`{\"summary\":\"...\",\"edits\":[{\"path\":\"...\",\"search\":\"...\",\"replace\":\"...\"}]}`。"
+            )
+            try:
+                retry_res = local_executor.run_local_readonly_tool_loop(
+                    repair_prompt,
+                    workspace=ws_path,
+                    executor_or_profile=spec.executor,
+                    system_prompt=spec.system_prompt,
+                    allowed_tool_names=spec.allowed_local_tools,
+                    max_steps=max(2, min(spec.max_steps, 4)),
+                    write_output_file=False,
+                    data_dir=spec.data_dir,
+                    engagement_id=spec.engagement_id,
+                    enable_mcp_readonly_tools=bool(spec.enable_mcp_readonly_tools),
+                    stream=bool(spec.stream_tokens),
+                    on_token=spec.on_token if spec.stream_tokens else None,
+                    env=spec.env,
+                    opener=spec.opener,
+                )
+                edits_or_raw = str(retry_res.get("text") or "").strip()
+                tool_trace.extend(list(retry_res.get("tool_trace") or [])[:10])
+                if not edits_or_raw:
+                    break
+            except local_executor.LocalExecutorError:
                 break
 
         if proposal is None:
@@ -898,16 +1013,22 @@ class LocalPatchProposalAdapter:
         ]
 
         patch_meta: dict[str, Any] = {
-            "schema_version": "bandi-patch-proposal/1.0",
+            "schema_version": "bandi-patch-proposal/1.1",
             "patch_ref": patch_ref,
             "patch_sha256": proposal["patch_sha256"],
             "changed_files": list(proposal["changed_files"]),
+            "file_hashes": dict(proposal.get("file_hashes") or {}),
             "diff_stats": dict(proposal["diff_stats"]),
             "readonly_original_workspace": True,
             "auto_applied": False,
+            "allow_test_file_edits": bool(spec.allow_test_file_edits),
             "passed": bool(proposal["passed"]),
             "tier0_report": tier0,
             "tier1_report": tier1,
+            "attempt_history": attempt_history,
+            "tdrl_attempts": len(attempt_history),
+            "tdrl_stopped_reason": stopped_reason,
+            "repo_map_sha256": str(spec.repo_map_sha256 or ""),
             "apply_command_hint": proposal["apply_command_hint"],
         }
         status = "completed" if proposal["passed"] else "failed"

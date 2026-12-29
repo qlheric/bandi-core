@@ -621,6 +621,9 @@ def edge_status(repo_root: Path | None = None) -> dict[str, Any]:
         ]
         if used_stdio or ver.startswith("3."):
             caps.extend(["search-workspace", "list-symbols", "hash-fingerprint", "serve-stdio"])
+        ver_parts = tuple(int(p) for p in ver.split(".")[:2] if p.isdigit())
+        if ver_parts >= (3, 1):
+            caps.extend(["repo-map", "verify-patch-pack"])
         status_doc = {
             "available": True,
             "engine": "rust_bandi_edge",
@@ -1958,6 +1961,326 @@ def list_symbols_fast(
     }
 
 
+_PY_IMP_FROM_RE = re.compile(r"^\s*from\s+(\.*[\w.]+)\s+import\b")
+_PY_IMP_RE = re.compile(r"^\s*import\s+([\w., ]+)")
+_JS_FROM_RE = re.compile(r"""(?:from\s+|require\(\s*|import\s+)['"]([^'"]+)['"]""")
+_RS_USE_RE = re.compile(r"^\s*(?:use\s+(?:crate|super)::([\w:]+)|mod\s+(\w+))")
+
+
+_REPO_MAP_BLOCKED_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "target",
+        ".pytest_cache",
+        "dist",
+        "build",
+        ".next",
+        ".docker",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        ".bandi",
+    }
+)
+_IDENT_HEAD_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)")
+_QUOTED_SPEC_RE = re.compile(r"""["']([^"']+)["']""")
+
+
+def _extract_ident_head(rest: str) -> str | None:
+    m = _IDENT_HEAD_RE.match(rest)
+    return m.group(1) if m else None
+
+
+def _extract_quoted_spec_py(text: str) -> str | None:
+    m = _QUOTED_SPEC_RE.search(text)
+    return m.group(1) if m else None
+
+
+def _push_repo_import_tokens(spec: str, out: list[str]) -> None:
+    cleaned = spec.strip()
+    while cleaned.startswith("./") or cleaned.startswith("../"):
+        cleaned = cleaned[2:] if cleaned.startswith("./") else cleaned[3:]
+    low_clean = cleaned.lower()
+    for sfx in (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".go"):
+        if low_clean.endswith(sfx):
+            cleaned = cleaned[: -len(sfx)]
+            break
+    norm = cleaned.replace("::", "/").replace(".", "/").strip("/").lower()
+    if norm and norm not in out:
+        out.append(norm)
+    leaf = norm.rsplit("/", 1)[-1] if norm else ""
+    if len(leaf) >= 2 and leaf not in ("index", "mod", "__init__") and leaf not in out:
+        out.append(leaf)
+
+
+def _analyze_file_for_repo_map_py(rel: str, ext: str, text: str, max_syms: int) -> dict[str, Any]:
+    """与 Rust `workspace_search::analyze_file_for_repo_map` 100% 字节级同构的符号与依赖提取器。"""
+    ext_key = ext.lstrip(".").lower()
+    symbols: list[str] = []
+    imports: list[str] = []
+    for raw_line in text.split("\n"):
+        line = raw_line.rstrip("\r")
+        trimmed = line.strip()
+        if not trimmed or trimmed.startswith("#") or trimmed.startswith("//"):
+            continue
+        if ext_key == "py":
+            if trimmed.startswith("from "):
+                rest = trimmed[5:]
+                mod_part = rest.split(None, 1)[0] if rest.split(None, 1) else ""
+                m = mod_part.lstrip(".")
+                if m:
+                    _push_repo_import_tokens(m, imports)
+                elif " import " in rest:
+                    after_imp = rest.split(" import ", 1)[1]
+                    for item in after_imp.split(","):
+                        tok = item.strip().split(None, 1)[0] if item.strip() else ""
+                        if tok:
+                            _push_repo_import_tokens(tok, imports)
+            elif trimmed.startswith("import "):
+                for item in trimmed[7:].split(","):
+                    tok = item.strip().split(None, 1)[0] if item.strip() else ""
+                    if tok:
+                        _push_repo_import_tokens(tok, imports)
+        elif ext_key in ("ts", "tsx", "js", "jsx", "mjs", "cjs"):
+            if " from " in trimmed:
+                spec = _extract_quoted_spec_py(trimmed.split(" from ", 1)[1])
+                if spec:
+                    _push_repo_import_tokens(spec, imports)
+            elif "require(" in trimmed:
+                spec = _extract_quoted_spec_py(trimmed.split("require(", 1)[1])
+                if spec:
+                    _push_repo_import_tokens(spec, imports)
+            elif trimmed.startswith("import "):
+                spec = _extract_quoted_spec_py(trimmed[7:])
+                if spec:
+                    _push_repo_import_tokens(spec, imports)
+        elif ext_key == "rs":
+            if trimmed.startswith("use crate::") or trimmed.startswith("use super::"):
+                rest = trimmed[11:]
+                head = rest.rstrip(";").split("{", 1)[0].rstrip(":")
+                _push_repo_import_tokens(head, imports)
+            elif trimmed.startswith("mod "):
+                tok = _extract_ident_head(trimmed[4:])
+                if tok:
+                    _push_repo_import_tokens(tok, imports)
+        elif ext_key == "go":
+            if trimmed.startswith("import ") or trimmed.startswith('"'):
+                spec = _extract_quoted_spec_py(trimmed)
+                if spec:
+                    _push_repo_import_tokens(spec, imports)
+
+        if len(symbols) >= max_syms or line.startswith((" ", "\t")):
+            continue
+        parsed: tuple[str, str] | None = None
+        if ext_key == "py":
+            if line.startswith("def "):
+                parsed = ("def", line[4:])
+            elif line.startswith("async def "):
+                parsed = ("async def", line[10:])
+            elif line.startswith("class "):
+                parsed = ("class", line[6:])
+        elif ext_key in ("ts", "tsx", "js", "jsx", "mjs", "cjs"):
+            if line.startswith("export async function "):
+                parsed = ("fn", line[22:])
+            elif line.startswith("export function "):
+                parsed = ("fn", line[16:])
+            elif line.startswith("export class "):
+                parsed = ("class", line[13:])
+            elif line.startswith("export interface "):
+                parsed = ("interface", line[17:])
+            elif line.startswith("export type "):
+                parsed = ("type", line[12:])
+            elif line.startswith("function "):
+                parsed = ("fn", line[9:])
+        elif ext_key == "rs":
+            if line.startswith("pub fn "):
+                parsed = ("pub fn", line[7:])
+            elif line.startswith("pub async fn "):
+                parsed = ("pub fn", line[13:])
+            elif line.startswith("pub struct "):
+                parsed = ("struct", line[11:])
+            elif line.startswith("pub enum "):
+                parsed = ("enum", line[9:])
+            elif line.startswith("pub trait "):
+                parsed = ("trait", line[10:])
+            elif line.startswith("fn "):
+                parsed = ("fn", line[3:])
+        elif ext_key == "go":
+            if line.startswith("func "):
+                parsed = ("func", line[5:])
+            elif line.startswith("type "):
+                parsed = ("type", line[5:])
+        if parsed is not None:
+            name = _extract_ident_head(parsed[1])
+            if name:
+                lbl = f"{parsed[0]} {name}"
+                if lbl not in symbols:
+                    symbols.append(lbl)
+    return {"path": rel, "symbols": symbols, "imports": imports}
+
+
+def build_repo_map_fast(
+    workspace: Path,
+    *,
+    max_files: int = 10_000,
+    max_chars: int = 6_000,
+    max_symbols_per_file: int = 12,
+    prefer_rust: bool = True,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """多核只读 Repo-Map 符号与引用入度骨架图（优先 Rust `bandi-edge v3.1.0 repo-map`，缺失 100% 字节级同构 Python 回退）。"""
+    ws = Path(workspace)
+    f_cap = max(1, min(int(max_files), 100_000))
+    c_cap = max(512, min(int(max_chars), 24_000))
+    s_cap = max(2, min(int(max_symbols_per_file), 40))
+    if prefer_rust:
+        binary = locate_bandi_edge_binary(repo_root=repo_root)
+        if binary is not None:
+            res = _get_scan_pool().call(
+                {
+                    "op": "repo_map",
+                    "path": str(ws),
+                    "max_files": f_cap,
+                    "max_chars": c_cap,
+                    "max_symbols_per_file": s_cap,
+                },
+                binary=binary,
+                timeout_s=60.0,
+            )
+            if res is None or str(res.get("code") or "") in ("unknown_op", "unknown_command"):
+                res = _run_edge_json(
+                    [
+                        "repo-map",
+                        str(ws),
+                        "--max-files",
+                        str(f_cap),
+                        "--max-chars",
+                        str(c_cap),
+                        "--max-symbols-per-file",
+                        str(s_cap),
+                    ],
+                    binary=binary,
+                    timeout_s=60.0,
+                )
+            if isinstance(res, dict) and res.get("ok") is True and isinstance(res.get("repo_map_text"), str):
+                return res
+
+    from . import local_readonly_tools
+
+    if not ws.is_dir():
+        return {"ok": False, "engine": "python_fallback", "code": "not_found", "error": "工作区目录不存在"}
+    code_exts = (".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go")
+    infos: list[dict[str, Any]] = []
+    files_scanned = 0
+    files_truncated = False
+    for fpath, rel in local_readonly_tools._iter_safe_workspace_files(ws):
+        if any(seg.lower() in _REPO_MAP_BLOCKED_DIRS for seg in rel.split("/")[:-1]):
+            continue
+        if files_scanned >= f_cap:
+            files_truncated = True
+            break
+        files_scanned += 1
+        ext = fpath.suffix.lower()
+        if ext not in code_exts:
+            continue
+        try:
+            if fpath.stat().st_size > 512 * 1024:
+                continue
+            raw_bytes = fpath.read_bytes()
+            if b"\x00" in raw_bytes[:4096]:
+                continue
+            raw_text = raw_bytes.decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        infos.append(_analyze_file_for_repo_map_py(rel, ext, raw_text, s_cap))
+
+    infos.sort(key=lambda x: x["path"])
+    key_to_indices: dict[str, list[int]] = {}
+    for idx, info in enumerate(infos):
+        no_ext = info["path"].lower().rsplit(".", 1)[0]
+        key_to_indices.setdefault(no_ext, []).append(idx)
+        stem = no_ext.rsplit("/", 1)[-1]
+        if len(stem) >= 2 and stem not in ("index", "mod", "__init__"):
+            key_to_indices.setdefault(stem, []).append(idx)
+
+    in_deg = [0] * len(infos)
+    edge_count = 0
+    for src_idx, info in enumerate(infos):
+        seen_tgt: set[int] = set()
+        for imp in info["imports"]:
+            targets = key_to_indices.get(imp) or []
+            if len(targets) <= 3:
+                for tgt in targets:
+                    if tgt != src_idx and tgt not in seen_tgt:
+                        seen_tgt.add(tgt)
+                        in_deg[tgt] += 1
+                        edge_count += 1
+
+    order = sorted(range(len(infos)), key=lambda i: (-in_deg[i], -len(infos[i]["symbols"]), infos[i]["path"]))
+    lines = [f"# Repo-Map (source_files={len(infos)} edges={edge_count})"]
+    used = len(lines[0]) + 1
+    included = 0
+    text_truncated = False
+    ranked_files: list[dict[str, Any]] = []
+    for idx in order:
+        info = infos[idx]
+        sym_s = ", ".join(info["symbols"]) if info["symbols"] else "(no top-level symbols)"
+        row = f"{info['path']} [in={in_deg[idx]}] :: {sym_s}"
+        if used + len(row) + 1 > c_cap:
+            text_truncated = True
+            break
+        used += len(row) + 1
+        lines.append(row)
+        included += 1
+        if len(ranked_files) < 30:
+            ranked_files.append(
+                {"path": info["path"], "in_degree": in_deg[idx], "symbol_count": len(info["symbols"]), "symbols": list(info["symbols"])}
+            )
+    map_text = "\n".join(lines)
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "files_scanned": files_scanned,
+        "source_files": len(infos),
+        "included_files": included,
+        "edge_count": edge_count,
+        "truncated": bool(files_truncated or text_truncated),
+        "repo_map_sha256": hashlib.sha256(map_text.encode("utf-8")).hexdigest(),
+        "repo_map_text": map_text,
+        "ranked_files": ranked_files,
+    }
+
+
+def verify_patch_pack_fast(
+    zip_path: Path,
+    *,
+    prefer_rust: bool = True,
+    repo_root: Path | None = None,
+) -> dict[str, Any] | None:
+    """委托 Rust `bandi-edge v3.1.0 verify-patch-pack` 离线验真补丁交接包 ZIP；无二进制或旧版二进制返回 None 交由调用方回退。"""
+    if not prefer_rust:
+        return None
+    binary = locate_bandi_edge_binary(repo_root=repo_root)
+    if binary is None:
+        return None
+    zp = Path(zip_path)
+    res = _get_scan_pool().call({"op": "verify_patch_pack", "path": str(zp)}, binary=binary, timeout_s=15.0)
+    if res is None or str(res.get("code") or "") in ("unknown_op", "unknown_command", "invalid_args"):
+        res = _run_edge_json(["verify-patch-pack", str(zp)], binary=binary, timeout_s=15.0)
+    if not isinstance(res, dict):
+        return None
+    if str(res.get("code") or "") in ("unknown_op", "unknown_command", "invalid_args"):
+        return None
+    return res
+
+
 verify_compliance_bundle = verify_bundle_fast
 
 
@@ -1969,6 +2292,7 @@ __all__ = [
     "EdgeStdioPool",
     "SUPPORT_BUNDLE_HMAC_KEY_ENV",
     "build_edge_support_bundle",
+    "build_repo_map_fast",
     "edge_pool_stats",
     "edge_status",
     "hash_fingerprint_fast",
@@ -1987,6 +2311,7 @@ __all__ = [
     "verify_backup_archive",
     "verify_bundle_fast",
     "verify_compliance_bundle",
+    "verify_patch_pack_fast",
     "wasm_exec_via_pool",
     "wasm_inspect_via_pool",
 ]

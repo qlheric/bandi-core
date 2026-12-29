@@ -479,6 +479,17 @@ async def start_ac_batch_route(
                     if isinstance(data.get("docker_test_targets"), list)
                     else ()
                 ),
+                max_repair_rounds=fde_v20._parse_int(
+                    data.get("max_repair_rounds"),
+                    "max_repair_rounds",
+                    default=2,
+                    low=0,
+                    high=2,
+                    err_cls=fde_worker_rt_mod.WorkerRuntimeError,
+                ),
+                allow_test_file_edits=fde_v20._resolve_allow_test_file_edits(
+                    actor, data.get("allow_test_file_edits"), fde_worker_rt_mod.WorkerRuntimeError
+                ),
             )
         except (
             fde_ac_worker_mod.AcWorkerError,
@@ -593,6 +604,99 @@ async def field_discovery_route(
 
     result = await anyio.to_thread.run_sync(_run_discovery)
     return deps.fde_json_response(request, 200, {"discovery": result})
+
+
+@router.post(
+    "/engagements/{engagement_id}/ac-runs/{run_id}/patch/handoff-pack",
+    summary="导出已通过独立四眼签收的离线可回滚补丁交接包 ZIP（支持 ?format=binary 流式 ZIP 或 JSON Base64）",
+)
+async def export_patch_handoff_pack_route(
+    engagement_id: str,
+    run_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_write_actor),
+) -> Response:
+    import base64
+    from fastapi.responses import StreamingResponse
+    from v2.fde import patch_sandbox as fde_patch_sb_mod
+
+    if not fde_v20._is_safe_segment(engagement_id) or not fde_v20._is_safe_segment(run_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 或 run_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    app = deps.get_fde_app(request)
+    action = "fde.ac_run.patch_handoff_pack"
+    started = time.monotonic()
+
+    def _build() -> dict[str, Any]:
+        wlog = app.get_write_log()
+        entry_id = wlog.append(
+            action,
+            actor=actor.actor_label,
+            target={"engagement_id": engagement_id[:120], "run_id": run_id[:64]},
+            result=deps._WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        try:
+            res = fde_patch_sb_mod.build_patch_handoff_pack(Path(app.data_dir), engagement_id, run_id)
+        except (fde_patch_sb_mod.PatchSandboxError, fde_ac_worker_mod.AcWorkerError) as exc:
+            code = str(getattr(exc, "code", "invalid") or "invalid")
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", code)
+            status = common_mod.FDE_WRITE_HTTP_STATUS.get(code, 400)
+            raise deps.NativeHttpError(status, code, str(exc)) from None
+        except Exception:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", "internal_error")
+            raise
+        deps.finish_write_log_sync(
+            app,
+            entry_id,
+            action,
+            actor,
+            started,
+            deps._WRITE_LOG_MODULE.RESULT_OK,
+            None,
+            after={"zip_sha256": res["zip_sha256"][:16], "patch_sha256": res["patch_sha256"][:16]},
+        )
+        return res
+
+    res = await anyio.to_thread.run_sync(_build)
+    fmt = str(request.query_params.get("format") or "").strip().lower()
+    accept = str(request.headers.get("accept") or "").lower()
+    if fmt == "binary" or "application/zip" in accept:
+        raw_zip: bytes = res["zip_bytes"]
+
+        async def _stream_zip() -> Any:
+            chunk_sz = 64 * 1024
+            for off in range(0, len(raw_zip), chunk_sz):
+                yield raw_zip[off : off + chunk_sz]
+
+        return StreamingResponse(
+            _stream_zip(),
+            status_code=200,
+            media_type="application/zip",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": f'attachment; filename="{res["filename"]}"',
+                "X-Bandi-Zip-Sha256": res["zip_sha256"],
+                "X-Bandi-Patch-Sha256": res["patch_sha256"],
+            },
+        )
+
+    return deps.fde_json_response(
+        request,
+        200,
+        {
+            "handoff_pack": {
+                "schema_version": res["schema_version"],
+                "filename": res["filename"],
+                "zip_sha256": res["zip_sha256"],
+                "zip_bytes_len": res["zip_bytes_len"],
+                "patch_sha256": res["patch_sha256"],
+                "changed_files": res["changed_files"],
+                "manifest": res["manifest"],
+                "zip_base64": base64.b64encode(res["zip_bytes"]).decode("ascii"),
+            }
+        },
+    )
 
 
 __all__ = ["router"]

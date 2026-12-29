@@ -363,12 +363,12 @@ def _verify_local_artifact_hash(data_dir: Path, eid: str, record: Mapping[str, A
             raise AcWorkerError("integrity_error", f"补丁 diff 字节哈希已被篡改或缺失，拒绝晋升（{exc}）") from exc
 
 
-def get_ac_run_patch(
+def get_ac_run(
     data_dir: Path,
     engagement_id: str,
     run_id: str,
 ) -> dict[str, Any]:
-    """只读读取补丁提案完整 unified.diff 与双层验真报告（每次读时强制重算 patch_sha256 防篡改）。"""
+    """只读读取单个 AC 执行记录，并强制校验 execution_sha256 / ai_review_sha256 / review_sha256 防篡改。"""
     eid = store.validate_safe_id(engagement_id, "engagement_id")
     run_file = _run_path(Path(data_dir), eid, run_id)
     try:
@@ -383,6 +383,17 @@ def get_ac_run_patch(
     if record is None:
         raise AcWorkerError("not_found", f"AC 执行记录不存在：{run_id}")
     verify_ac_run_integrity(record)
+    return dict(record)
+
+
+def get_ac_run_patch(
+    data_dir: Path,
+    engagement_id: str,
+    run_id: str,
+) -> dict[str, Any]:
+    """只读读取补丁提案完整 unified.diff 与双层验真报告（每次读时强制重算 patch_sha256 防篡改）。"""
+    record = get_ac_run(data_dir, engagement_id, run_id)
+    eid = str(record.get("engagement_id") or store.validate_safe_id(engagement_id, "engagement_id"))
 
     patch_meta = record.get("patch_proposal")
     if not isinstance(patch_meta, Mapping):
@@ -421,8 +432,14 @@ def get_ac_run_patch(
         "passed": bool(patch_meta.get("passed", False)),
         "changed_files": list(patch_meta.get("changed_files") or []),
         "diff_stats": dict(patch_meta.get("diff_stats") or {}),
+        "file_hashes": dict(patch_meta.get("file_hashes") or {}),
         "tier0_report": patch_meta.get("tier0_report"),
         "tier1_report": patch_meta.get("tier1_report"),
+        "attempt_history": list(patch_meta.get("attempt_history") or []),
+        "tdrl_attempts": int(patch_meta.get("tdrl_attempts") or 1),
+        "tdrl_stopped_reason": str(patch_meta.get("tdrl_stopped_reason") or ""),
+        "repo_map_sha256": str(patch_meta.get("repo_map_sha256") or ""),
+        "allow_test_file_edits": bool(patch_meta.get("allow_test_file_edits", False)),
         "apply_command_hint": str(patch_meta.get("apply_command_hint") or ""),
         "unified_diff": raw_bytes.decode("utf-8", errors="replace"),
     }
@@ -978,6 +995,7 @@ def run_cross_family_ai_review(
 
 __all__ = [
     "_verify_local_artifact_hash",
+    "get_ac_run",
     "get_ac_run_patch",
     "review_ac_run",
     "promote_ac_run_to_evidence",
