@@ -15,11 +15,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from typing import Any, Mapping, Sequence
 import uuid
 
-from . import security_primitives
+from . import runtime_probe, security_primitives
 
 DOCKER_VERIFIER_ENV = "BANDI_PATCH_DOCKER_VERIFIER"
 DOCKER_IMAGE_ENV = "BANDI_PATCH_DOCKER_IMAGE"
@@ -139,8 +140,12 @@ def _resolve_allowed_docker_image(
     )
 
 
-def _minimal_host_env_for_docker(environ: Mapping[str, str]) -> dict[str, str]:
-    """构造零宿主机业务密钥透传的极简 docker CLI 启动环境。"""
+def _minimal_host_env_for_docker(
+    environ: Mapping[str, str],
+    *,
+    runtime_info: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """构造零宿主机业务密钥透传的极简 docker CLI 启动环境（含 macOS Homebrew/OrbStack/Colima 探测）。"""
     keep_keys = (
         "PATH",
         "Path",
@@ -160,7 +165,77 @@ def _minimal_host_env_for_docker(environ: Mapping[str, str]) -> dict[str, str]:
         val = environ.get(k)
         if val:
             out[k] = val
+    rt = runtime_info if runtime_info is not None else runtime_probe.discover_docker_runtime(environ)
+    if rt.get("search_path"):
+        out["PATH"] = str(rt["search_path"])
+        if os.name == "nt":
+            out["Path"] = str(rt["search_path"])
+    if not out.get("DOCKER_HOST") and rt.get("docker_host"):
+        out["DOCKER_HOST"] = str(rt["docker_host"])
     return out
+
+
+def _stage_posix_ro_docker_mount(
+    shadow_dir: Path,
+    *,
+    force_posix_stage: bool = False,
+) -> tuple[Path, Path | None]:
+    """在 POSIX（macOS / Linux）下构造供 `--user 65534:65534` 只读挂载的安全临时树。
+
+    防两类坑：
+    1) `tempfile.mkdtemp()` 在 POSIX 下默认 `0700`，导致容器 `nobody (65534)` 报 `Permission denied`；
+    2) 绝不把目录直接做成 `/tmp` 下可被同机其他用户 `ls` 枚举的 `0755`：外层父目录严格设 `0711`
+       （仅允许按不可猜测的 128-bit UUID 子目录精确穿越，禁止列目录），内层目录 `0755`、普通文件 `0644`，
+       且规范解析 macOS `/var/folders` → `/private/var/folders`，容器退出后由 `finally` 立即销毁。
+    """
+    src_root = Path(shadow_dir).resolve()
+    if os.name == "nt" and not force_posix_stage:
+        return src_root, None
+    parent = Path(tempfile.mkdtemp(prefix="bandi-dm-")).resolve()
+    staged = (parent / uuid.uuid4().hex).resolve()
+    try:
+        staged.mkdir(mode=0o755, parents=False, exist_ok=False)
+        for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+            cur = Path(dirpath)
+            if _is_reparse_or_symlink(cur):
+                dirnames[:] = []
+                continue
+            rel_dir = cur.relative_to(src_root)
+            dst_dir = (staged / rel_dir).resolve()
+            if dst_dir != staged and not dst_dir.is_relative_to(staged):
+                dirnames[:] = []
+                continue
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(dst_dir, 0o755)
+            except OSError as exc:
+                _LOGGER.debug("chmod staged dir skipped: %s", exc)
+            safe_sub: list[str] = []
+            for d in sorted(dirnames):
+                cand = cur / d
+                if not _is_reparse_or_symlink(cand):
+                    safe_sub.append(d)
+            dirnames[:] = safe_sub
+            for fname in sorted(filenames):
+                fsrc = cur / fname
+                if _is_reparse_or_symlink(fsrc):
+                    continue
+                fdst = (dst_dir / fname).resolve()
+                if not fdst.is_relative_to(staged):
+                    continue
+                shutil.copyfile(fsrc, fdst)
+                try:
+                    os.chmod(fdst, 0o644)
+                except OSError as exc:
+                    _LOGGER.debug("chmod staged file skipped: %s", exc)
+        try:
+            os.chmod(parent, 0o711)
+        except OSError as exc:
+            _LOGGER.debug("chmod staging parent skipped: %s", exc)
+        return staged, parent
+    except Exception:
+        shutil.rmtree(parent, ignore_errors=True)
+        raise
 
 
 def _validate_safe_test_targets(
@@ -308,11 +383,12 @@ def patch_docker_verifier_status(*, env: Mapping[str, str] | None = None) -> dic
     environ = os.environ if env is None else env
     enabled = _env_truthy(environ, DOCKER_VERIFIER_ENV)
     image = str(environ.get(DOCKER_IMAGE_ENV, "") or DEFAULT_DOCKER_IMAGE).strip()
-    docker_bin = shutil.which("docker", path=environ.get("PATH") or environ.get("Path"))
+    rt = runtime_probe.discover_docker_runtime(environ)
     return {
         "enabled": enabled,
         "env_var": DOCKER_VERIFIER_ENV,
-        "docker_binary_found": bool(docker_bin),
+        "docker_binary_found": bool(rt["available"]),
+        "runtime_kind": str(rt["runtime_kind"]),
         "configured_image": image,
         "runners": list(SUPPORTED_DOCKER_RUNNERS),
         "runner_default_images": dict(RUNNER_DEFAULT_IMAGES),
@@ -362,8 +438,9 @@ def verify_patch_tier1_docker(
     safe_targets = _validate_safe_test_targets(test_targets, error_cls=error_cls)
     bounded_timeout = max(5.0, min(float(timeout_s), MAX_DOCKER_TIMEOUT_S))
 
-    host_env = _minimal_host_env_for_docker(environ)
-    docker_bin = shutil.which("docker", path=host_env.get("PATH") or host_env.get("Path"))
+    rt_info = runtime_probe.discover_docker_runtime(environ)
+    host_env = _minimal_host_env_for_docker(environ, runtime_info=rt_info)
+    docker_bin = str(rt_info.get("docker_bin") or "")
     if not docker_bin:
         return {
             "schema_version": "bandi-patch-tier1/1.1",
@@ -377,7 +454,8 @@ def verify_patch_tier1_docker(
         }
 
     container_name = f"bandi-pv-{uuid.uuid4().hex[:12]}"
-    mount_src = str(Path(shadow_dir).resolve())
+    staged_mount, staging_parent = _stage_posix_ro_docker_mount(shadow_dir)
+    mount_src = str(staged_mount)
     test_cmd, container_envs, tmpfs_spec = build_runner_command_and_env(clean_runner, safe_targets)
 
     cmd = [
@@ -476,6 +554,8 @@ def verify_patch_tier1_docker(
     finally:
         if container_started and (timed_out or exit_code != 0):
             _force_remove_container()
+        if staging_parent is not None:
+            shutil.rmtree(staging_parent, ignore_errors=True)
 
     duration_ms = int((time.monotonic() - started) * 1000)
     safe_excerpt = security_primitives.scrub_text_pii_and_secrets(
@@ -549,5 +629,6 @@ __all__ = [
     "verify_patch_tier1_docker",
     "_resolve_allowed_docker_image",
     "_minimal_host_env_for_docker",
+    "_stage_posix_ro_docker_mount",
     "_validate_safe_test_targets",
 ]

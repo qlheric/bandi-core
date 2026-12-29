@@ -25,6 +25,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -46,6 +47,7 @@ LOCAL_LLM_API_KEY_VAULT_FIELD_ENV = "BANDI_LOCAL_LLM_API_KEY_VAULT_FIELD"
 LOCAL_LLM_ENDPOINTS_JSON_ENV = "BANDI_LOCAL_LLM_ENDPOINTS_JSON"
 LOCAL_LLM_ALLOWED_HOSTS_ENV = "BANDI_LOCAL_LLM_ALLOWED_HOSTS"
 LOCAL_LLM_ALLOW_PRIVATE_NET_ENV = "BANDI_LOCAL_LLM_ALLOW_PRIVATE_NET"
+LOCAL_LLM_ALLOW_CONTAINER_BRIDGE_ENV = "BANDI_ALLOW_CONTAINER_HOST_BRIDGE"
 LOCAL_LLM_TIMEOUT_ENV = "BANDI_LOCAL_LLM_TIMEOUT_S"
 LOCAL_LLM_READONLY_TOOLS_ENV = "BANDI_LOCAL_LLM_READONLY_TOOLS"
 LOCAL_LLM_MAX_STEPS_ENV = "BANDI_LOCAL_LLM_MAX_STEPS"
@@ -315,6 +317,7 @@ MAX_CALLS_PER_TURN = 8
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB 硬上限，防大响应打爆内存
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_CONTAINER_HOST_BRIDGES: frozenset[str] = frozenset({"host.docker.internal", "host.orb.internal"})
 _FORBIDDEN_CLOUD_SUFFIXES: tuple[str, ...] = (
     "openai.com",
     "anthropic.com",
@@ -360,10 +363,24 @@ def _is_forbidden_cloud_host(host: str) -> bool:
     return False
 
 
+def _is_container_bridge_enabled(environ: Mapping[str, str]) -> bool:
+    return Path("/.dockerenv").exists() or _is_truthy(str(environ.get(LOCAL_LLM_ALLOW_CONTAINER_BRIDGE_ENV, "")))
+
+
+def _resolve_host_ips(host: str) -> list[str]:
+    ips: list[str] = []
+    for entry in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
+        addr = entry[4][0] if entry and len(entry) >= 5 and entry[4] else ""
+        if addr and addr not in ips:
+            ips.append(str(addr))
+    return ips
+
+
 def validate_local_base_url(
     raw_url: str,
     *,
     env: Mapping[str, str] | None = None,
+    host_resolver: Callable[[str], Sequence[str]] | None = None,
 ) -> str:
     """严格校验私有化本地模型基址（防公网泄露与 SSRF，默认仅放行回环）。"""
     environ = os.environ if env is None else env
@@ -415,8 +432,32 @@ def validate_local_base_url(
             f"D-007 红线：IP {host} 不在本地回环或已授权私网白名单内（拒绝出网）",
         )
 
-    # 非 IP 主机名：默认仅允许 localhost；内网服务名必须显式登记在 ALLOWED_HOSTS 且不是云域名
+    # 非 IP 主机名：默认仅允许 localhost；容器内桥接宿主机 MLX/Ollama 需处于容器环境且解析 IP 严守非公网/非 IMDS
     if host in _LOOPBACK_HOSTS:
+        return text.rstrip("/")
+    if host in _CONTAINER_HOST_BRIDGES and _is_container_bridge_enabled(environ):
+        resolver = _resolve_host_ips if host_resolver is None else host_resolver
+        try:
+            resolved_ips = list(resolver(host))
+        except OSError as exc:
+            raise LocalExecutorError(
+                "unsafe_endpoint",
+                f"D-007 红线：容器宿主机桥接域名 {host} 无法解析（{type(exc).__name__}）",
+            ) from None
+        if not resolved_ips:
+            raise LocalExecutorError("unsafe_endpoint", f"D-007 红线：容器宿主机桥接域名 {host} 未返回任何 IP")
+        for raw_ip in resolved_ips:
+            try:
+                rip = ipaddress.ip_address(str(raw_ip).strip())
+            except ValueError as exc:
+                raise LocalExecutorError("unsafe_endpoint", f"D-007 红线：桥接域名 {host} 返回非法 IP") from exc
+            if isinstance(rip, ipaddress.IPv6Address) and rip.ipv4_mapped is not None:
+                rip = rip.ipv4_mapped
+            if rip.is_link_local or rip.is_multicast or rip.is_unspecified or not (rip.is_loopback or rip.is_private):
+                raise LocalExecutorError(
+                    "unsafe_endpoint",
+                    f"D-007 红线：拒绝桥接域名 {host} 解析到公网或元数据地址（{rip}）",
+                )
         return text.rstrip("/")
     if host in allowed_hosts:
         return text.rstrip("/")

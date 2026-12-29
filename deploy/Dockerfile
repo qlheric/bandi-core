@@ -1,7 +1,7 @@
-# Bandi FDE Self-Hosted Multi-Stage Image (D-045 · v3.1.0)
+# Bandi FDE Self-Hosted Multi-Stage Image (D-045 · v4.3.0 · linux/amd64 + linux/arm64 Apple Silicon)
 # - 前端产物在 ui-builder 阶段构建；零外部 crate 的原生 Rust bandi-edge 在 rust-builder 阶段离线编译；
-# - 运行镜像不含 Node / Rust 工具链，仅携带 ~480 KB 原生 bandi-edge（支撑容器内开箱即用 WASM 沙箱与高速 PII/ZIP）；
-# - 非 root 用户运行，不内置任何密钥/token/SMTP 凭据。
+# - Python 依赖严格锁定自 pyproject.toml + uv.lock（零浮动 pip 版本漂移）；
+# - 运行镜像不含 Node / Rust 工具链，非 root 用户运行，不内置任何密钥/token/SMTP 凭据。
 
 FROM node:22-alpine AS ui-builder
 WORKDIR /build
@@ -22,23 +22,30 @@ RUN cd rust/bandi-edge \
  && cargo build --release --offline \
  && ./target/release/bandi-edge version
 
+FROM ghcr.io/astral-sh/uv:0.7.12 AS uv-bin
+
 FROM python:3.12-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     BANDI_DATA_DIR=/var/lib/bandi \
     BANDI_ALLOW_CONTAINER_BIND=1 \
-    BANDI_EDGE_BIN=/app/bin/bandi-edge
+    BANDI_ALLOW_CONTAINER_HOST_BRIDGE=1 \
+    BANDI_EDGE_BIN=/app/bin/bandi-edge \
+    VIRTUAL_ENV=/app/.venv \
+    PATH="/app/.venv/bin:/usr/local/bin:/usr/bin:/bin"
 WORKDIR /app
+
+COPY --from=uv-bin /uv /usr/local/bin/uv
 
 RUN groupadd --system bandi \
  && useradd --system --gid bandi --home-dir /app --shell /usr/sbin/nologin bandi \
  && mkdir -p /var/lib/bandi /app/bin \
  && chown -R bandi:bandi /var/lib/bandi /app/bin
 
-COPY pyproject.toml ./
+COPY pyproject.toml uv.lock ./
 COPY v2 ./v2
-RUN pip install --no-cache-dir --no-build-isolation --disable-pip-version-check \
-    "jsonschema>=4.20" "tzdata>=2024.1" "fastapi>=0.115" "uvicorn>=0.32" "python-multipart>=0.0.18" "cryptography>=44.0" "psycopg[binary]>=3.2" "psycopg-pool>=3.2"
+RUN uv sync --locked --no-dev --extra postgres --no-editable \
+ && rm -rf /root/.cache/uv
 COPY scripts ./scripts
 COPY docs ./docs
 COPY vendor ./vendor

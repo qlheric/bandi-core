@@ -1,0 +1,601 @@
+"""Bandi FDE 包内统一零运维 CLI（v4.3.0 · 支持非可编辑 pip/uv 安装跨平台独立运行）。
+
+设计约束：
+- 模块顶层仅导入 Python 标准库，严禁在 `--help` / 模块导入期急切导入任何 `v2.fde.*` 重模块；
+- 无论源码仓内运行（`python scripts/bandi.py ...`）还是 `pip install .` / `uv tool install .` 后
+  脱离源码仓运行（`bandi ...`），均能无缝运行 `up` / `doctor` / `backup` / `verify` / `migrate` /
+  `restore` / `discover` / `golden` / `shadow-diff` / `fde`。
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any, Sequence
+import zipfile
+
+
+def _detect_repo_root() -> Path | None:
+    """探测是否存在完整源码仓根目录（非可编辑 wheel 安装时可能不存在 scripts/）。"""
+    env_root = str(os.environ.get("BANDI_REPO_ROOT") or "").strip()
+    if env_root:
+        cand = Path(env_root).resolve()
+        if (cand / "v2").is_dir():
+            return cand
+    pkg_parent = Path(__file__).resolve().parent.parent
+    if (pkg_parent / "scripts").is_dir() and (pkg_parent / "pyproject.toml").is_file():
+        return pkg_parent
+    cwd = Path.cwd().resolve()
+    if (cwd / "scripts" / "fde_server.py").is_file() and (cwd / "pyproject.toml").is_file():
+        return cwd
+    return None
+
+
+def _default_data_dir(profile: str) -> Path:
+    env_dir = str(os.environ.get("BANDI_DATA_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).resolve()
+    repo_root = _detect_repo_root()
+    base = (repo_root / "var") if repo_root is not None else (Path.home() / ".bandi" / "var")
+    if profile == "solo":
+        return (base / "bandi-solo").resolve()
+    return (base / "fde-prod").resolve()
+
+
+def _cmd_up(args: argparse.Namespace) -> int:
+    profile = str(args.profile or "solo").strip().lower()
+    repo_root = _detect_repo_root()
+    data_dir = Path(args.data_dir).resolve() if args.data_dir else _default_data_dir(profile)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    host = str(args.host or "127.0.0.1")
+    port = int(args.port or 18086)
+
+    child_env = os.environ.copy()
+    child_env["BANDI_DATA_DIR"] = str(data_dir)
+    child_env["BANDI_DEPLOYMENT_PROFILE"] = profile
+
+    preflight_summary: dict[str, Any] | None = None
+    if profile == "solo":
+        child_env.setdefault("BANDI_STORAGE_BACKEND", "file")
+        child_env.setdefault("BANDI_STRICT_CLOUD_DATA_LEVEL", "1")
+    else:
+        from v2.fde import preflight as fde_preflight
+
+        preflight_summary = fde_preflight.run_preflight(
+            repo_root if repo_root is not None else Path.cwd().resolve(),
+            data_dir,
+            strict_privatization=True,
+        )
+        pf_ready = bool(preflight_summary.get("ready", False))
+        pf_fail_count = int((preflight_summary.get("summary") or {}).get("fail", 0))
+        if not pf_ready and not args.allow_degraded:
+            payload = {
+                "ok": False,
+                "profile": profile,
+                "error": "enterprise_preflight_failed",
+                "preflight": preflight_summary,
+                "hint": "请先按 preflight 清单补齐配置（或传 --allow-degraded 仅用于离线预演）。",
+            }
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"[bandi] 企业模式预检未通过（fail={pf_fail_count}），已中止启动。")
+            return 2
+
+    script_server = (repo_root / "scripts" / "fde_server.py") if repo_root is not None else None
+    if script_server is not None and script_server.is_file():
+        launch_cmd = [
+            sys.executable,
+            str(script_server),
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--data-dir",
+            str(data_dir),
+        ]
+    else:
+        launch_cmd = [
+            sys.executable,
+            "-m",
+            "v2.fde.server_entry",
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--data-dir",
+            str(data_dir),
+        ]
+    if args.no_open:
+        launch_cmd.append("--no-open")
+    if args.portal_only:
+        launch_cmd.append("--portal-only")
+
+    plan = {
+        "ok": True,
+        "profile": profile,
+        "storage_backend": child_env.get("BANDI_STORAGE_BACKEND", "file"),
+        "data_dir": str(data_dir),
+        "console_url": f"http://{host}:{port}/",
+        "portal_url": f"http://{host}:{port}/portal/",
+        "preflight_passed": True if preflight_summary is None else bool(preflight_summary.get("ready", False)),
+        "command": launch_cmd,
+    }
+    if args.dry_run:
+        if args.json:
+            print(json.dumps(plan, ensure_ascii=False, indent=2))
+        else:
+            print(f"[bandi:{profile}] 预检就绪，将启动：{plan['console_url']}（门户：{plan['portal_url']}）")
+        return 0
+
+    if not args.json:
+        if repo_root is not None and not (repo_root / "fde-ui" / "dist" / "index.html").is_file():
+            install_hint = "pwsh -NoProfile -File scripts/install.ps1" if os.name == "nt" else "bash scripts/install.sh"
+            print(f"[bandi] 提示：未检测到 fde-ui/dist 构建产物，首次运行请先执行 `{install_hint}`。")
+        if profile == "solo":
+            print("============================================================")
+            print("  班底 FDE · 小微零运维工作台（3 分钟开箱模式）")
+            print(f"  内部工作台: {plan['console_url']}")
+            print(f"  客户验收门户: {plan['portal_url']}")
+            print(f"  数据目录:   {plan['data_dir']}")
+            print("  提示: 已默认开启业务白话引导模式，如需企业严控切至右上角「专家全量」。")
+            print("============================================================")
+        else:
+            print(f"[bandi:enterprise] 预检通过，正在启动高可用服务 {plan['console_url']} ...")
+    return subprocess.call(launch_cmd, env=child_env)
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    from v2.fde import edge_bridge, runtime_probe
+
+    repo_root = _detect_repo_root()
+    data_dir = Path(args.data_dir).resolve() if args.data_dir else _default_data_dir("solo")
+    report = dict(edge_bridge.run_edge_doctor(data_dir=data_dir, airgap=bool(args.airgap)))
+    report["runtime_environment"] = runtime_probe.build_cross_platform_runtime_report(
+        repo_root,
+        data_dir,
+        airgap=bool(args.airgap),
+        probe_network=not bool(getattr(args, "no_probe_llm", False)),
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        rt = report["runtime_environment"]
+        os_info = rt["os"]
+        docker_info = rt["container_runtime"]
+        print(
+            f"[bandi doctor] engine={report.get('engine')} status={report.get('status')} "
+            f"os={os_info['platform']}/{os_info['machine']} docker={docker_info['runtime_kind']} "
+            f"checks={len(report.get('checks') or [])}"
+        )
+        for hint in rt.get("hints") or []:
+            print(f"  - {hint}")
+    return 0 if report.get("ok") else 2
+
+
+def _cmd_backup(args: argparse.Namespace) -> int:
+    from v2.fde import airgap_ops
+
+    data_dir = Path(args.data_dir).resolve() if args.data_dir else _default_data_dir("enterprise")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_zip = Path(args.out).resolve() if args.out else (data_dir / "fde" / "backups" / f"bandi-backup-{stamp}.zip")
+    try:
+        bk = airgap_ops.create_data_backup(data_dir, out_zip)
+    except airgap_ops.AirgapOpsError as exc:
+        err = {"ok": False, "code": exc.code, "message": str(exc)}
+        print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi backup] 失败: {exc}")
+        return 2
+
+    drill_res: dict[str, Any] | None = None
+    if args.drill:
+        sandbox = Path(tempfile.mkdtemp(prefix="bandi-cli-drill-"))
+        try:
+            drill_res = airgap_ops.verify_and_restore_drill(out_zip, sandbox / "restored")
+        except airgap_ops.AirgapOpsError as exc:
+            err = {"ok": False, "code": exc.code, "message": str(exc), "backup": bk}
+            print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi backup] 演练失败: {exc}")
+            return 2
+        finally:
+            shutil.rmtree(sandbox, ignore_errors=True)
+
+    result = {
+        "ok": True if drill_res is None else bool(drill_res.get("drill_passed")),
+        "backup": bk,
+        "drill": drill_res,
+    }
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[bandi backup] out={out_zip.name} format=v{bk.get('format_version', 1)} "
+            f"backend={bk.get('storage_backend', 'file')} files={bk.get('file_count')} "
+            f"drill={'PASS' if result['ok'] else 'FAIL'}"
+        )
+    return 0 if result["ok"] else 2
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    from v2.fde import airgap_ops, edge_bridge
+
+    archive = Path(args.archive).resolve()
+    if not archive.is_file():
+        print(json.dumps({"ok": False, "code": "not_found", "path": str(archive)}, ensure_ascii=False))
+        return 2
+
+    kind = "unknown"
+    try:
+        with zipfile.ZipFile(archive, "r") as zf:
+            names = set(zf.namelist())
+            if airgap_ops.BACKUP_MANIFEST in names:
+                kind = "backup"
+            elif airgap_ops.AIRGAP_MANIFEST in names:
+                kind = "airgap"
+            elif "patch-manifest.json" in names:
+                kind = "patch_handoff_pack"
+            else:
+                kind = "compliance_pack"
+    except zipfile.BadZipFile:
+        print(json.dumps({"ok": False, "code": "corrupt", "message": "非有效 ZIP 归档"}, ensure_ascii=False))
+        return 2
+
+    if kind == "backup":
+        res = edge_bridge.verify_backup_archive(archive)
+    elif kind == "airgap":
+        try:
+            res = {"ok": True, "engine": "python_airgap", **airgap_ops.verify_airgap_bundle(archive)}
+        except airgap_ops.AirgapOpsError as exc:
+            res = {"ok": False, "engine": "python_airgap", "code": exc.code, "message": str(exc)}
+    elif kind == "patch_handoff_pack":
+        from v2.fde import patch_handoff_pack as php_mod
+
+        res = php_mod.verify_patch_handoff_pack(archive, prefer_rust=True)
+    else:
+        res = edge_bridge.verify_compliance_bundle(archive)
+
+    out = {"archive": str(archive), "kind": kind, **res}
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if out.get("ok") else 2
+
+
+def _open_target_ha_repo(dsn_env: str, sqlite_path: str, *, ensure_schema: bool = True) -> Any:
+    """按环境变量名或 SQLite-HA 路径打开目标仓储（绝不接受命令行明文 DSN 防 ps 泄露）。"""
+    from v2.fde import pg_repository as pg_repo_mod
+
+    clean_sqlite = str(sqlite_path or "").strip()
+    if clean_sqlite:
+        repo = pg_repo_mod.PostgresStateRepository(dialect="sqlite", sqlite_path=Path(clean_sqlite).resolve())
+        if ensure_schema:
+            repo.ensure_schema()
+        return repo
+    env_name = str(dsn_env or pg_repo_mod.POSTGRES_DSN_ENV).strip() or pg_repo_mod.POSTGRES_DSN_ENV
+    dsn = str(os.environ.get(env_name) or "").strip()
+    if not dsn:
+        raise ValueError(f"目标 PostgreSQL DSN 环境变量 {env_name} 未设置")
+    repo = pg_repo_mod.PostgresStateRepository(dialect="postgres", dsn=dsn)
+    if ensure_schema:
+        repo.ensure_schema()
+    return repo
+
+
+def _cmd_migrate(args: argparse.Namespace) -> int:
+    from v2.fde import pg_repository as pg_repo_mod, pg_snapshot
+
+    src_dir = Path(args.source_data_dir).resolve()
+    target_dir = Path(args.target_data_dir).resolve() if str(getattr(args, "target_data_dir", "") or "").strip() else None
+    target_repo = None
+    try:
+        target_repo = _open_target_ha_repo(
+            args.target_dsn_env,
+            args.target_sqlite,
+            ensure_schema=not bool(args.dry_run),
+        )
+        res = pg_snapshot.migrate_file_to_ha_repository(
+            src_dir,
+            target_repo,
+            target_data_dir=target_dir,
+            dry_run=bool(args.dry_run),
+            verify=True,
+        )
+    except (pg_repo_mod.HaStorageError, ValueError, OSError) as exc:
+        err = {"ok": False, "code": str(getattr(exc, "code", "migrate_failed")), "message": str(exc)}
+        print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi migrate] 失败: {exc}")
+        return 2
+    finally:
+        if target_repo is not None:
+            target_repo.close()
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[bandi migrate] dry_run={res['dry_run']} dialect={res['target_dialect']} "
+            f"engagements={len(res['migrated_engagements'])} kv={res['kv_rows']} "
+            f"events={res['events_migrated']} cold_copied={res.get('cold_files_copied', 0)} "
+            f"post_verify={res['post_verify_passed']}"
+        )
+    return 0
+
+
+def _cmd_restore(args: argparse.Namespace) -> int:
+    from v2.fde import airgap_ops, pg_repository as pg_repo_mod, pg_snapshot
+
+    archive = Path(args.archive).resolve()
+    target_repo = None
+    target_dir = Path(args.target_data_dir).resolve() if str(args.target_data_dir or "").strip() else None
+    try:
+        use_ha = bool(str(args.target_sqlite or "").strip() or str(args.target_dsn_env or "").strip())
+        if use_ha:
+            target_repo = _open_target_ha_repo(
+                args.target_dsn_env,
+                args.target_sqlite,
+                ensure_schema=not bool(args.dry_run),
+            )
+        res = pg_snapshot.restore_backup_to_target(
+            archive,
+            target_repo=target_repo,
+            target_data_dir=target_dir,
+            dry_run=bool(args.dry_run),
+        )
+    except (airgap_ops.AirgapOpsError, pg_repo_mod.HaStorageError, ValueError, OSError) as exc:
+        err = {"ok": False, "code": str(getattr(exc, "code", "restore_failed")), "message": str(exc)}
+        print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi restore] 失败: {exc}")
+        return 2
+    finally:
+        if target_repo is not None:
+            target_repo.close()
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[bandi restore] dry_run={res['dry_run']} format=v{res['format_version']} "
+            f"dialect={res['target_dialect']} engagements={len(res['restored_engagements'])} "
+            f"post_verify={res['post_verify_passed']}"
+        )
+    return 0
+
+
+def _cmd_discover(args: argparse.Namespace) -> int:
+    from v2.fde import field_discovery
+
+    ws = Path(args.workspace).resolve()
+    eid = str(args.engagement or "").strip()
+    data_dir = Path(args.data_dir).resolve() if args.data_dir else (_default_data_dir("solo") if eid else None)
+    try:
+        report = field_discovery.run_field_discovery(
+            ws,
+            data_dir=data_dir,
+            engagement_id=eid,
+            apply=bool(args.apply),
+            include_sqlite_schema=not bool(args.no_sqlite_schema),
+            max_files=int(args.max_files or field_discovery.MAX_DISCOVERY_FILES),
+            actor=str(args.actor or "fde-cli@local"),
+        )
+    except field_discovery.FieldDiscoveryError as exc:
+        err = {"ok": False, "code": exc.code, "message": str(exc)}
+        print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi discover] 失败 ({exc.code}): {exc}")
+        return 2
+    if args.json:
+        print(json.dumps({"ok": True, "discovery": report}, ensure_ascii=False, indent=2))
+    else:
+        hm = report["risk_heatmap"]
+        cats = hm["categories"]
+        print(
+            f"[bandi discover] repo={report['repo_name']} files={report['scanned_files_count']} "
+            f"symbols={report['code_symbols_summary'].get('symbol_count', 0)} "
+            f"risk={hm['overall_level']} sop_conflicts={cats['sop_conflicts']} "
+            f"pii_datasets={cats['pii_exposures']} injection_alerts={cats['injection_alerts']} "
+            f"sha={report['discovery_sha256'][:12]}"
+        )
+    return 0
+
+
+def _cmd_golden(args: argparse.Namespace) -> int:
+    from v2.fde import golden_eval
+
+    data_dir = Path(args.data_dir).resolve() if args.data_dir else _default_data_dir("solo")
+    eid = str(args.engagement or "").strip()
+    try:
+        if args.action == "list":
+            cases = golden_eval.list_golden_cases(data_dir, eid)
+            payload: dict[str, Any] = {"ok": True, "engagement_id": eid, "count": len(cases), "golden_cases": cases}
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"[bandi golden] engagement={eid} count={len(cases)}")
+            return 0
+        res = golden_eval.compile_golden_case_from_failure(
+            data_dir,
+            eid,
+            source_type=str(args.source_type or ""),
+            source_id=str(args.source_id or ""),
+            target_path=str(args.target_path or ""),
+            forbidden_text=str(args.forbidden_text or ""),
+            forbidden_pattern=str(args.forbidden_pattern or ""),
+            metric_path=str(args.metric_path or ""),
+            max_threshold=args.max_threshold,
+            min_threshold=args.min_threshold,
+            title=str(args.title or ""),
+            actor=str(args.actor or "fde-cli@local"),
+        )
+        out = {"ok": True, **res}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            gc = res["golden_case"]
+            print(f"[bandi golden] compiled case_id={gc['case_id']} idempotent={res['idempotent']} sha={gc['compiled_sha256'][:12]}")
+        return 0
+    except golden_eval.GoldenEvalError as exc:
+        err = {"ok": False, "code": exc.code, "message": str(exc)}
+        print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi golden] 失败 ({exc.code}): {exc}")
+        return 2
+
+
+def _cmd_shadow_diff(args: argparse.Namespace) -> int:
+    from v2.fde import golden_eval
+
+    data_dir = Path(args.data_dir).resolve() if args.data_dir else _default_data_dir("solo")
+    eid = str(args.engagement or "").strip()
+    try:
+        if args.action == "list":
+            diffs = golden_eval.list_shadow_diffs(data_dir, eid)
+            payload: dict[str, Any] = {"ok": True, "engagement_id": eid, "count": len(diffs), "shadow_diffs": diffs}
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"[bandi shadow-diff] engagement={eid} count={len(diffs)}")
+            return 0
+        ws = Path(args.workspace).resolve() if str(args.workspace or "").strip() else None
+        res = golden_eval.run_shadow_diff(
+            data_dir,
+            eid,
+            baseline_run_id=str(args.baseline or ""),
+            candidate_run_id=str(args.candidate or ""),
+            candidate_workspace=ws,
+            actor=str(args.actor or "fde-cli@local"),
+        )
+        sd = res["shadow_diff"]
+        out = {"ok": not bool(sd["regression_blocked"]), **res}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"[bandi shadow-diff] diff_id={sd['diff_id']} verdict={sd['verdict']} "
+                f"pass_rate={sd['pass_rate_before']}->{sd['pass_rate_after']} "
+                f"newly_failed={len(sd['newly_failed_cases'])}"
+            )
+        return 2 if sd["regression_blocked"] else 0
+    except golden_eval.GoldenEvalError as exc:
+        err = {"ok": False, "code": exc.code, "message": str(exc)}
+        print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi shadow-diff] 失败 ({exc.code}): {exc}")
+        return 2
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="bandi", description="Bandi FDE 统一启动与现场运维 CLI（v4.3.0）")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_up = sub.add_parser("up", help="按小微 solo 或企业 enterprise 预设一键启动 Bandi FDE")
+    p_up.add_argument("--profile", choices=("solo", "enterprise"), default="solo")
+    p_up.add_argument("--data-dir", default="")
+    p_up.add_argument("--host", default="127.0.0.1")
+    p_up.add_argument("--port", type=int, default=18086)
+    p_up.add_argument("--no-open", action="store_true", default=False)
+    p_up.add_argument("--portal-only", action="store_true", default=False)
+    p_up.add_argument("--allow-degraded", action="store_true", default=False)
+    p_up.add_argument("--dry-run", action="store_true", default=False)
+    p_up.add_argument("--json", action="store_true", default=False)
+
+    p_doc = sub.add_parser("doctor", help="零写入跨平台边缘宿主机与气隙环境体检")
+    p_doc.add_argument("--data-dir", default="")
+    p_doc.add_argument("--airgap", action="store_true", default=False)
+    p_doc.add_argument("--no-probe-llm", action="store_true", default=False)
+    p_doc.add_argument("--json", action="store_true", default=False)
+
+    p_bk = sub.add_parser("backup", help="自适应 File/PG-HA 流式逻辑备份与可选沙箱恢复演练")
+    p_bk.add_argument("--data-dir", default="")
+    p_bk.add_argument("--out", default="")
+    p_bk.add_argument("--drill", action="store_true", default=False)
+    p_bk.add_argument("--json", action="store_true", default=False)
+
+    p_vf = sub.add_parser("verify", help="离线验真合规证据包、气隙安装包、补丁交接包或逻辑备份包")
+    p_vf.add_argument("archive")
+    p_vf.add_argument("--json", action="store_true", default=False)
+
+    p_mig = sub.add_parser("migrate", help="将 File-First 数据目录无损迁移至全新空 PostgreSQL / SQLite-HA 库")
+    p_mig.add_argument("--source-data-dir", required=True, help="源 File-First 数据目录")
+    p_mig.add_argument("--target-dsn-env", default="BANDI_POSTGRES_DSN", help="目标 PG DSN 环境变量名（不接明文）")
+    p_mig.add_argument("--target-sqlite", default="", help="可选目标 SQLite-HA 文件路径（本地离线验证）")
+    p_mig.add_argument("--target-data-dir", default="", help="可选目标空冷目录（同步上传字节、冷产物与模板资产）")
+    p_mig.add_argument("--dry-run", action="store_true", default=False)
+    p_mig.add_argument("--json", action="store_true", default=False)
+
+    p_res = sub.add_parser("restore", help="将已验真备份包恢复至全新空 PostgreSQL / SQLite-HA 或空数据目录")
+    p_res.add_argument("archive", help="备份包 ZIP 路径")
+    p_res.add_argument("--target-dsn-env", default="", help="目标 PG DSN 环境变量名（恢复至 PG 时指定）")
+    p_res.add_argument("--target-sqlite", default="", help="目标 SQLite-HA 路径（本地离线验证）")
+    p_res.add_argument("--target-data-dir", default="", help="目标空本地数据目录（恢复冷产物或 File-First）")
+    p_res.add_argument("--dry-run", action="store_true", default=False)
+    p_res.add_argument("--json", action="store_true", default=False)
+
+    p_disc = sub.add_parser("discover", help="Day-1 多源混合现场只读摸底（代码+SOP冲突+脏表/PII+只读SQLite+防投毒）")
+    p_disc.add_argument("--workspace", required=True, help="目标只读工作区目录路径")
+    p_disc.add_argument("--engagement", default="", help="可选绑定 Engagement ID（apply 时必填）")
+    p_disc.add_argument("--data-dir", default="", help="可选数据目录（绑定 Engagement 时使用）")
+    p_disc.add_argument("--apply", action="store_true", default=False, help="增量入账 Context Ledger 与数据机会地图（绝不自动锁 ARD）")
+    p_disc.add_argument("--no-sqlite-schema", action="store_true", default=False, help="跳过只读 SQLite 表结构提取")
+    p_disc.add_argument("--max-files", type=int, default=5000, help="最大扫描文件数（默认 5000）")
+    p_disc.add_argument("--actor", default="fde-cli@local")
+    p_disc.add_argument("--json", action="store_true", default=False)
+
+    p_gold = sub.add_parser("golden", help="黄金回归用例集管理与失败自动编译（懒加载）")
+    p_gold.add_argument("action", choices=("list", "compile"))
+    p_gold.add_argument("--engagement", required=True)
+    p_gold.add_argument("--data-dir", default="")
+    p_gold.add_argument("--source-type", default="")
+    p_gold.add_argument("--source-id", default="")
+    p_gold.add_argument("--target-path", default="")
+    p_gold.add_argument("--forbidden-text", default="")
+    p_gold.add_argument("--forbidden-pattern", default="")
+    p_gold.add_argument("--metric-path", default="")
+    p_gold.add_argument("--min-threshold", type=float, default=None)
+    p_gold.add_argument("--max-threshold", type=float, default=None)
+    p_gold.add_argument("--title", default="")
+    p_gold.add_argument("--actor", default="fde-cli@local")
+    p_gold.add_argument("--json", action="store_true", default=False)
+
+    p_sd = sub.add_parser("shadow-diff", help="盲态影子回归对比（5 维账本，新增失败退出码 2 阻断）")
+    p_sd.add_argument("action", choices=("list", "run"))
+    p_sd.add_argument("--engagement", required=True)
+    p_sd.add_argument("--data-dir", default="")
+    p_sd.add_argument("--baseline", default="")
+    p_sd.add_argument("--candidate", default="")
+    p_sd.add_argument("--workspace", default="")
+    p_sd.add_argument("--actor", default="fde-cli@local")
+    p_sd.add_argument("--json", action="store_true", default=False)
+
+    p_fde = sub.add_parser("fde", help="转发至班底 FDE 交付主干子命令（懒加载，零全仓导入开销）")
+    p_fde.add_argument("fde_args", nargs=argparse.REMAINDER, help="传给 scripts/fde.py 的子命令与参数")
+
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "fde":
+        repo_root = _detect_repo_root()
+        if repo_root is None or not (repo_root / "scripts" / "fde.py").is_file():
+            print("[bandi fde] 未找到源码仓 scripts/fde.py，请设置 BANDI_REPO_ROOT 指向仓库根目录。", file=sys.stderr)
+            return 2
+        scripts_dir = str(repo_root / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import fde as fde_cli_mod
+
+        return int(fde_cli_mod.main(raw_argv[1:]))
+
+    args = parser.parse_args(raw_argv)
+    if args.command == "up":
+        return _cmd_up(args)
+    if args.command == "doctor":
+        return _cmd_doctor(args)
+    if args.command == "backup":
+        return _cmd_backup(args)
+    if args.command == "verify":
+        return _cmd_verify(args)
+    if args.command == "migrate":
+        return _cmd_migrate(args)
+    if args.command == "restore":
+        return _cmd_restore(args)
+    if args.command == "discover":
+        return _cmd_discover(args)
+    if args.command == "golden":
+        return _cmd_golden(args)
+    if args.command == "shadow-diff":
+        return _cmd_shadow_diff(args)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

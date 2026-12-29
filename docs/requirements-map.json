@@ -2210,7 +2210,7 @@
           "line": 680
         },
         {
-          "file": "scripts/bandi.py",
+          "file": "v2/bandi_cli.py",
           "line": 218
         },
         {
@@ -2737,6 +2737,59 @@
         "test_v42_ui_slimming_guided_flow_and_api_cleanup",
         "test_v42_openapi_version_and_showcase_offline_purity",
         "test_dsh_redteam_hardening_all_11_findings_and_live_contract"
+      ]
+    },
+    {
+      "id": "R-FDE-V43-WAVE1-CROSSPLATFORM-MACOS-INSTALL",
+      "text": "v4.3.0 Wave 1 三端真兼容（macOS Apple Silicon/Linux/Windows）：POSIX 0711+UUID 防枚举安全容器挂载、OrbStack/Colima/Homebrew/MLX 自动探测、容器内非公网/非 IMDS 安全 host.docker.internal/host.orb.internal 桥接、包内 v2/bandi_cli.py 非可编辑安装独立运行、scripts/install.sh+.ps1、uv.lock 锁定 Dockerfile、CDP macOS Chrome 路径与真实 macos-latest CI 门禁",
+      "refs": [
+        {
+          "file": "v2/fde/runtime_probe.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/patch_docker_runner.py",
+          "line": 140
+        },
+        {
+          "file": "v2/fde/local_executor.py",
+          "line": 355
+        },
+        {
+          "file": "v2/bandi_cli.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/cli_entry.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/server_entry.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/install.sh",
+          "line": 1
+        },
+        {
+          "file": "scripts/install.ps1",
+          "line": 1
+        },
+        {
+          "file": "deploy/Dockerfile",
+          "line": 1
+        },
+        {
+          "file": ".github/workflows/ci.yml",
+          "line": 110
+        }
+      ],
+      "testIds": [
+        "test_posix_0711_docker_ro_mount_staging_isolation_and_symlink_skip",
+        "test_crossplatform_docker_orbstack_colima_and_local_llm_probe",
+        "test_container_host_bridge_ssrf_and_imds_fail_closed",
+        "test_bandi_cli_packaged_non_editable_and_zero_eager_v2_imports",
+        "test_install_scripts_dockerfile_locked_cdp_macos_paths_and_ci_macos_job"
       ]
     }
   ]
