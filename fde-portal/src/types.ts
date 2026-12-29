@@ -214,6 +214,45 @@ export interface PortalAttestationPluginItem {
   rubrics_count: number
 }
 
+export interface PortalVerifiedPatchItem {
+  ac_id: string
+  patch_sha256_prefix: string
+  tier0_passed: boolean
+  tier1_status: string
+  sod_approved: boolean
+  tdrl_attempts: number
+  changed_files_count: number
+  reviewed_at: string
+}
+
+export interface PortalLatestShadowDiff {
+  diff_id: string
+  verdict: string
+  regression_blocked: boolean
+  golden_case_count: number
+  evaluated_case_count: number
+  pass_rate_before: number
+  pass_rate_after: number
+  pass_rate_delta: number
+  newly_failed_count: number
+  newly_fixed_count: number
+  created_at: string
+}
+
+export interface PortalDeliveryVerificationAttestation {
+  schema_version: string
+  status: 'none' | 'ready' | 'verified' | 'regression_blocked' | 'degraded' | 'corrupt' | string
+  golden_case_count: number
+  shadow_diff_count: number
+  regression_blocked: boolean
+  latest_shadow_diff: PortalLatestShadowDiff | null
+  patch_verification_status: string
+  verified_patch_count: number
+  verified_patches_truncated: boolean
+  invalidated_patch_count: number
+  verified_patches: PortalVerifiedPatchItem[]
+}
+
 export interface PortalAttestation {
   schema_version: string
   engagement_id: string
@@ -238,6 +277,7 @@ export interface PortalAttestation {
     l3_acceptance: boolean
     dba_reviewed: boolean
   }
+  delivery_verification_attestation?: PortalDeliveryVerificationAttestation
 }
 
 export type PageKey = 'overview' | 'requirements' | 'evidence' | 'requests'

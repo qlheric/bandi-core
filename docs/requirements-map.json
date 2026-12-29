@@ -2604,6 +2604,140 @@
         "test_field_discovery_http_api_jail_and_cli_lazy_import",
         "test_wave3_redteam_wal_immutable_headerless_csv_isolation_junction_and_conflict_units"
       ]
+    },
+    {
+      "id": "R-FDE-V42-WAVE1-REPOMAP-TDRL-HANDOFF",
+      "text": "v4.2.0 Wave 1 补丁核拆瘦(<650行) × Rust bandi-edge v3.1.0 原生多核 repo-map(KV-Cache稳定前缀)与离线 verify-patch-pack × 6 种多语言离线 Docker 运行器 × HARNESS-HIJACK-LOCK/TEST-FILE-LOCK 反作弊硬锁 × 最多2轮有界 TDRL 自修 × SoD 门控可回滚补丁交接包 ZIP 与 Claude 10/10 红队清零",
+      "refs": [
+        {
+          "file": "v2/fde/patch_sandbox.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/patch_tier0_ast.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/patch_docker_runner.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/patch_handoff_pack.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/worker_spi.py",
+          "line": 700
+        },
+        {
+          "file": "rust/bandi-edge/src/workspace_search.rs",
+          "line": 1
+        },
+        {
+          "file": "rust/bandi-edge/src/zip_verify.rs",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_patch_sandbox_modular_split_budget_and_compat",
+        "test_rust_and_python_repo_map_in_degree_ranking_kv_cache_and_secret_exclusion",
+        "test_multilang_docker_runners_zero_test_rejection_and_live_node22_container",
+        "test_anti_reward_hacking_test_file_lock_and_tdrl_self_repair_loop",
+        "test_sod_gated_patch_handoff_pack_rust_verify_tamper_and_safe_apply_rollback",
+        "test_claude_redteam_hardening_all_10_findings",
+        "test_live_wargame_hardening_markdown_blocks_noop_filter_and_final_synthesis"
+      ]
+    },
+    {
+      "id": "R-FDE-V42-WAVE2-RICH-EVAL-SHADOW-DIFF",
+      "text": "v4.2.0 Wave 2 富确定性断言内核(+6类零LLM断言/全文件流式/Decimal无损/ReDoS防御) × 4 源失败沉淀黄金回归用例编译器 × 5 维盲态 Shadow-Diff 防退化硬门禁 × 53/53 零共享盘 HA(0新表) × 独立 /api/portal/attestation 交付验真证明(审批快照0漂移) × 惰性 bandi golden/shadow-diff 与 Codex 24/24 评审清零",
+      "refs": [
+        {
+          "file": "v2/eval/runner.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/golden_eval.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/state_io.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/eval_evidence.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/operate_patrol.py",
+          "line": 1
+        },
+        {
+          "file": "v2/portal/http_api.py",
+          "line": 1
+        },
+        {
+          "file": "scripts/bandi.py",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_rich_eval_runner_6_new_assertions_positive_negative_and_redos_guard",
+        "test_failure_derived_golden_compiler_4_sources_idempotent_and_pii_scrubbed",
+        "test_blind_shadow_diff_5_dims_regression_blocked_tamper_and_patrol_integration",
+        "test_53_persistent_domains_ha_cross_pod_migration_and_restore",
+        "test_portal_attestation_delivery_verification_zero_snapshot_drift_and_zero_leak",
+        "test_bandi_cli_lazy_golden_shadow_diff_and_zero_eager_v2_imports",
+        "test_codex_redteam_hardening_all_24_findings"
+      ]
+    },
+    {
+      "id": "R-FDE-V42-WAVE3-UI-SLIMMING-PORTAL-PROOF",
+      "text": "v4.2.0 Wave 3 双端减重协同（AcWorkerPanel 1,319->536行拆瘦 + 懒加载 PatchDiffViewer/GoldenShadowEvalPanel + 4 步开干向导 + 清理闲置 API + 懒加载 Portal Before/After 铁证卡 + OpenAPI 4.2.0 + 离线 Showcase 零外链纯度 + DSH 11/11 红队清零）",
+      "refs": [
+        {
+          "file": "fde-ui/src/components/AcWorkerPanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/AcBatchLauncher.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/AcJobStreamView.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/PatchDiffViewer.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/GoldenShadowEvalPanel.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/QuickDeliveryWizard.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-portal/src/portalDeliveryProof.tsx",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/asgi_app.py",
+          "line": 380
+        },
+        {
+          "file": "scripts/check_frontend_budgets.mjs",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_v42_core_file_line_budgets_and_lazy_chunks",
+        "test_v42_ui_slimming_guided_flow_and_api_cleanup",
+        "test_v42_openapi_version_and_showcase_offline_purity",
+        "test_dsh_redteam_hardening_all_11_findings_and_live_contract"
+      ]
     }
   ]
 }

@@ -749,3 +749,147 @@ def test_claude_redteam_hardening_all_10_findings(tmp_path: Path, monkeypatch: p
         )
         assert rb_ps.returncode != 0
         assert (target_rb_ps / "src" / "calc.py").read_bytes() == orig_nonl_text.encode("utf-8")
+
+
+def test_live_wargame_hardening_markdown_blocks_noop_filter_and_final_synthesis(tmp_path: Path) -> None:
+    """真机 RTX 5070 盲区演习暴露问题回归锁：
+    1) Markdown 加粗/反引号/代码围栏包裹的 FILE: SEARCH/REPLACE 块可稳健解析；
+    2) 多块补丁里的冗余 no-op 块在先做路径安全校验后被过滤，纯 no-op 补丁与越权 no-op 仍严格拒收；
+    3) force_final_synthesis=True 在末步保留 tools 列表并置 tool_choice='none' 以维持 Ollama KV-Cache 命中。
+    """
+    from v2.fde import local_executor, patch_sandbox
+
+    # 1) Markdown + fenced SEARCH/REPLACE + redundant no-op block
+    md_text = (
+        "Here is the minimal fix:\n"
+        "```text\n"
+        "**FILE:** `src/rates.mjs`\n\n"
+        "<<<<<<< SEARCH\n"
+        "export function rate() { return 1; }\n"
+        "=======\n"
+        "export function rate() { return 2; }\n"
+        ">>>>>>> REPLACE\n"
+        "```\n"
+        "FILE: src/noop.mjs\n"
+        "<<<<<<< SEARCH\n"
+        "export const same = true;\n"
+        "=======\n"
+        "export const same = true;\n"
+        ">>>>>>> REPLACE\n"
+    )
+    edits, _summary = patch_sandbox.parse_patch_edits_from_text(md_text)
+    assert len(edits) == 1
+    assert edits[0]["path"] == "src/rates.mjs"
+    assert edits[0]["replace"] == "export function rate() { return 2; }"
+
+    # Pure no-op must still fail closed
+    pure_noop = (
+        "FILE: src/rates.mjs\n"
+        "<<<<<<< SEARCH\n"
+        "export const x = 1;\n"
+        "=======\n"
+        "export const x = 1;\n"
+        ">>>>>>> REPLACE\n"
+    )
+    with pytest.raises(patch_sandbox.PatchSandboxError):
+        patch_sandbox.parse_patch_edits_from_text(pure_noop)
+
+    # Sensitive/traversal path on a no-op block MUST still be rejected before filtering
+    evil_noop = (
+        "FILE: .env\n"
+        "<<<<<<< SEARCH\n"
+        "SECRET=1\n"
+        "=======\n"
+        "SECRET=1\n"
+        ">>>>>>> REPLACE\n"
+        "FILE: src/rates.mjs\n"
+        "<<<<<<< SEARCH\n"
+        "export const x = 1;\n"
+        "=======\n"
+        "export const x = 2;\n"
+        ">>>>>>> REPLACE\n"
+    )
+    with pytest.raises(patch_sandbox.PatchSandboxError):
+        patch_sandbox.parse_patch_edits_from_text(evil_noop)
+
+    # 2) force_final_synthesis=True keeps tools (KV-Cache hot) and sets tool_choice='none' + max_tokens
+    ws = tmp_path / "ws_synth"
+    ws.mkdir()
+    (ws / "hello.py").write_text("x = 1\n", encoding="utf-8")
+
+    captured_payloads: list[dict[str, object]] = []
+
+    class _FakeResp:
+        def __init__(self, body: dict[str, object]) -> None:
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+    def _fake_opener(req: object, timeout: float = 10.0) -> _FakeResp:
+        _ = timeout
+        body = json.loads(req.data.decode("utf-8"))  # type: ignore[attr-defined]
+        captured_payloads.append(body)
+        if len(captured_payloads) == 1:
+            return _FakeResp(
+                {
+                    "model": "qwen3:8b",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "list_files",
+                                            "arguments": json.dumps({"glob_pattern": "*.py"}),
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+                }
+            )
+        return _FakeResp(
+            {
+                "model": "qwen3:8b",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "FINAL_SYNTH_OK"}}],
+                "usage": {"prompt_tokens": 150, "completion_tokens": 10, "total_tokens": 160},
+            }
+        )
+
+    res = local_executor.run_local_readonly_tool_loop(
+        "Inspect hello.py and report.",
+        workspace=ws,
+        executor_or_profile="worker:local-qwen-airgap",
+        max_steps=2,
+        force_final_synthesis=True,
+        max_tokens=1200,
+        write_output_file=False,
+        env={
+            "BANDI_LOCAL_LLM_BASE_URL": "http://127.0.0.1:11434/v1",
+            "BANDI_LOCAL_LLM_MODEL": "qwen3:8b",
+            "BANDI_LOCAL_LLM_DISABLE_KEEPALIVE": "1",
+        },
+        opener=_fake_opener,
+    )
+    assert res["success"] is True
+    assert res["text"] == "FINAL_SYNTH_OK"
+    assert len(captured_payloads) == 2
+    assert captured_payloads[0]["tool_choice"] == "auto"
+    assert captured_payloads[0]["max_tokens"] == 1200
+    assert captured_payloads[1]["tool_choice"] == "none"
+    assert captured_payloads[1]["tools"] == captured_payloads[0]["tools"]
+    assert captured_payloads[1]["max_tokens"] == 1200

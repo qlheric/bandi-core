@@ -172,6 +172,53 @@ export async function postJson<T>(path: string, body: unknown): Promise<T> {
   return requestJson<T>(path, false, 'POST', body)
 }
 
+/** 带 60s 超时与 401 统一重认证重试一次的二进制/自定义响应请求 helper（供补丁交接包等下载复用）。 */
+export async function fetchAuthedResponse(
+  path: string,
+  init: { method?: 'GET' | 'POST'; headers?: Record<string, string>; body?: BodyInit | null },
+  timeoutMs = 60_000,
+): Promise<Response> {
+  const exec = async (retried: boolean): Promise<Response> => {
+    const method = init.method || 'GET'
+    const headers: Record<string, string> = { ...(init.headers || {}) }
+    const token = storedConsoleToken()
+    if (token) headers['X-Console-Token'] = token
+    if (method !== 'GET' && browserAuthState.csrfToken) {
+      headers['X-FDE-CSRF'] = browserAuthState.csrfToken
+    }
+    const controller = new AbortController()
+    const tid = window.setTimeout(() => controller.abort(), timeoutMs)
+    let res: Response
+    try {
+      res = await fetch(path, {
+        method,
+        headers,
+        credentials: 'same-origin',
+        body: init.body,
+        signal: controller.signal,
+      })
+    } finally {
+      window.clearTimeout(tid)
+    }
+    if (res.status === 401 && !retried) {
+      const hadToken = Boolean(token || browserAuthState.actor)
+      const entered = await promptForConsoleToken(hadToken ? 'retry_failed' : 'unauthorized')
+      const value = entered === null ? '' : entered.trim()
+      if (value) {
+        const cookieOk = await loginWithConsoleTokenCookie(value)
+        if (!cookieOk) storeConsoleToken(value)
+        return exec(true)
+      }
+      throw new Error('401 Unauthorized')
+    }
+    if (!res.ok) {
+      throw await errorFromResponse(res)
+    }
+    return res
+  }
+  return exec(false)
+}
+
 async function requestJson<T>(
   path: string,
   retried: boolean,

@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta name="description" content="班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（v4.1.0）离线零外链交互展示页" />
-<title>班底 Bandi · 专属 FDE 交付 OS 与执行内核（v4.1.0）</title>
+<meta name="description" content="班底 Bandi · 专属 FDE 交付 OS 与 AI 员工执行内核（v4.2.0）离线零外链交互展示页" />
+<title>班底 Bandi · 专属 FDE 交付 OS 与执行内核（v4.2.0）</title>
 <style>
 /* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5
  * macrostructure: Asymmetric Technical Editorial + Interactive Blueprint
@@ -970,7 +970,7 @@ tbody tr:last-child td { border-bottom: 0; }
     <a class="brand" href="#top">
       <span class="brand__seal" aria-hidden="true">班</span>
       <span>班底 Bandi · FDE 交付 OS</span>
-      <span class="brand__ver">v4.1.0</span>
+      <span class="brand__ver">v4.2.0</span>
     </a>
     <nav class="nav" aria-label="主导航">
       <a href="#architecture">架构与策略</a>
@@ -994,7 +994,7 @@ tbody tr:last-child td { border-bottom: 0; }
             缺的不是聊天框，而是<span class="accent-underline">未验真绝不假绿</span>的交付 OS
           </h1>
           <p class="hero__lead">
-            <strong>班底（bandi-core v4.1.0）</strong>以 <strong>Day-1 混合源只读现场摸底（代码/Rust 符号/跨单位 SOP 冲突/脏 CSV·JSONL/零副作用 SQLite Schema/防提示注入）</strong>、<strong>无痕沙箱可验证补丁提案（Tier-0 AST/Rust/WASM + Opt-In Tier-1 非 root 只读隔离 Docker 单测，原仓零修改）</strong>、<strong>零 WAL 写放大实时 Token SSE 与全 6 项核心引擎前端点亮</strong>、<strong>真·零共享盘 51/51 域 Active-Active PG16 + S3/MinIO BlobStore（3 表批读 <code>&lt;= 3 SQL</code>）</strong>、<strong>Rust <code>bandi-edge v3.0.0</code> 双物理隔离 <code>serve-stdio</code> 池</strong>（<code>521.5 KiB</code>，0 外部 crate）及<strong>物理隔离零抖动双前端（<code>fde-portal</code> <code>84.20 kB</code> gzip，<code>postNavCls &lt;= 0.005</code>）</strong>贯通企业私有化 FDE 交付全生命周期。
+            <strong>班底（bandi-core v4.2.0）</strong>以 <strong>Rust <code>bandi-edge v3.1.0</code> 多核代码图谱（<code>repo-map</code>）+ 多语言离线 Docker TDRL 自修与反作弊测试禁改锁 + SoD 门控可回滚补丁交接包</strong>、<strong>9 类确定性断言引擎 + 4 源失败自动沉淀黄金回归集 + 5 维盲态 Shadow-Diff 防退化门禁</strong>、<strong>真·零共享盘 53/53 域 Active-Active PG16 + S3/MinIO BlobStore（0 新表，3 表批读 <code>&lt;= 3 SQL</code>）</strong>、<strong>Day-1 混合源只读现场摸底</strong>及<strong>物理隔离零抖动双前端（<code>fde-ui</code> 拆瘦 + 4 步开干流、<code>fde-portal</code> <code>&lt;= 85 kB</code> gzip 与甲方 Before/After 验真铁证）</strong>贯通企业私有化 FDE 交付全生命周期。
           </p>
           <div class="hero__actions">
             <a class="btn btn--primary" href="#demo">运行 5 分钟零客户数据 Demo</a>
@@ -1032,14 +1032,14 @@ tbody tr:last-child td { border-bottom: 0; }
               <div class="metric-item__src">pytest tests/ -q（v3.3 清障后）</div>
             </div>
             <div class="metric-item">
-              <div class="metric-item__val metric-item__val--accent">51 / 51</div>
+              <div class="metric-item__val metric-item__val--accent">53 / 53</div>
               <div class="metric-item__label">持久化状态域 100% 零共享盘 HA</div>
-              <div class="metric-item__src">state_io.py · PG16 + S3 · &lt;= 3 SQL</div>
+              <div class="metric-item__src">state_io.py · PG16 + S3 · 0 新表</div>
             </div>
             <div class="metric-item">
-              <div class="metric-item__val metric-item__val--ok">521.5 KiB</div>
+              <div class="metric-item__val metric-item__val--ok">572.5 KiB</div>
               <div class="metric-item__label">Rust bandi-edge 零外部 Crate</div>
-              <div class="metric-item__src">v3.0.0 · serve-stdio 双池 · forbid(unsafe)</div>
+              <div class="metric-item__src">v3.1.0 · repo-map / verify-patch-pack</div>
             </div>
             <div class="metric-item">
               <div class="metric-item__val metric-item__val--accent">48 / 48</div>
@@ -1420,7 +1420,7 @@ uv run python scripts/check_supply_chain.py</pre>
       <div class="section__head">
         <div>
           <div class="section__num">05 / RELEASE LINEAGE</div>
-          <h2 class="section__title">里程碑演进路线（v0.1.0 → v4.1.0）</h2>
+          <h2 class="section__title">里程碑演进路线（v0.1.0 → v4.2.0）</h2>
           <p class="section__sub">每个版本均经 OpenSpec SDD 活规格校验、红队负例测试与确定性门禁封板。</p>
         </div>
       </div>
@@ -1530,6 +1530,11 @@ uv run python scripts/check_supply_chain.py</pre>
               <td>一线现场实战闭环（Waves 1–3）：核心模块零破坏减重（<code>ac_worker</code> 647 行 / <code>worker_runtime</code> 1,331 行）、进程内有界零 WAL 实时 Token SSE 总线（<code>TransientTokenHub</code> + 跨片截留脱敏）、全 6 项 <code>v4.0</code> 暗引擎前端点亮；无痕沙箱可验证代码补丁提案引擎（<code>patch_sandbox.py</code>：<code>.git</code>-stripped 影子树 + 唯一 SEARCH/REPLACE + 1 次自修 + Tier-0 AST/Rust/WASM + Opt-In Tier-1 非 root 只读隔离 Docker 单测 + 读时 SHA-256 验真 + 懒加载 <code>PatchDiffViewer</code>）；Day-1 混合源只读现场摸底（<code>field_discovery.py</code> + <code>bandi discover</code> + <code>QuickDeliveryWizard</code>：代码/Rust 符号/跨单位 SOP 冲突/无表头脏 CSV·JSONL/<code>mode=ro&amp;immutable=1</code> SQLite Schema/防提示注入，增量入账绝不自动锁 ARD）</td>
               <td>Claude 16/16 + DSH 13/13 双红队 29 项清零 · 真机 RTX 5070 + Docker 盲盒 15/15 实战全绿 · 原仓 0 字节改动</td>
             </tr>
+            <tr>
+              <td><code>v4.2.0</code></td>
+              <td>图谱自修 × 确定性防退化 × 双端减重协同（Waves 1–3）：<code>patch_sandbox.py</code> 拆瘦（1,409 → 648 行）+ Rust <code>bandi-edge v3.1.0</code>（<code>572.5 KiB</code>，0 crate）多核 <code>repo-map</code>（KV-Cache 稳定前缀 `75%–94.5%` 命中）与离线 <code>verify-patch-pack</code> + 6 种多语言离线 Docker 运行器 + <code>HARNESS-HIJACK-LOCK</code>/<code>TEST-FILE-LOCK</code> 反作弊硬锁 + 最多 2 轮有界 TDRL 自修 + SoD 门控可回滚补丁交接包 ZIP；9 类零 LLM 确定性断言引擎 + 4 源失败自动沉淀黄金回归集 + 5 维盲态 Shadow-Diff 防退化门禁 + 53/53 零共享盘 HA（0 新 PG 表）+ 独立 <code>/api/portal/attestation</code> 交付验真证明（审批快照 0 字节漂移）；<code>AcWorkerPanel.tsx</code> 拆瘦（1,319 → 536 行）+ 4 步交付向导 + 懒加载 <code>GoldenShadowEvalPanel</code> / <code>portalDeliveryProof</code></td>
+              <td>Claude 10 + Codex 24 + DSH 11 三跨族 45/45 清零 · 真机 RTX 5070 + Node/Python Docker 盲盒实战（0 字节污染）· 53/53 HA 14/14 混沌</td>
+            </tr>
           </tbody>
         </table>
       </div>
@@ -1542,7 +1547,7 @@ uv run python scripts/check_supply_chain.py</pre>
     <div>
       <div class="footer__statement">崩了能续，重复不会扣两次钱，未验真绝不假绿。</div>
       <div class="footer__meta">
-        班底 Bandi · <code>qlheric/bandi-core</code>（v4.1.0）· 纯离线单文件展示页（零外部 CDN / 零第三方追踪）· <code>l3_acceptance=false</code> · <code>dba_reviewed=false</code> · <code>regulatory_certification=false</code>
+        班底 Bandi · <code>qlheric/bandi-core</code>（v4.2.0）· 纯离线单文件展示页（零外部 CDN / 零第三方追踪）· <code>l3_acceptance=false</code> · <code>dba_reviewed=false</code> · <code>regulatory_certification=false</code>
       </div>
     </div>
     <div class="footer__links">

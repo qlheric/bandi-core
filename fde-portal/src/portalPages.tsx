@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useId, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { NumberTicker } from './motion/NumberTicker'
 import { SlidingIndicator } from './motion/SlidingIndicator'
@@ -430,17 +430,29 @@ const COMPLIANCE_PROFILE_LABEL: Record<string, string> = {
   finance_strict: '金融严监管',
 }
 
-/** 客户侧只读能力与治理证明卡（仅展示脱敏标识/哈希/隔离锁与回执聚合计数，严禁暴露 Rubric 正文或供应商细节） */
+const DeliveryVerificationProofCard = lazy(() => import('./portalDeliveryProof'))
+
+/** 客户侧只读能力与治理证明卡 + 懒加载交付验证与升级对比铁证（100% 来自独立 /api/portal/attestation，绝不改动审批快照） */
 export function GovernanceAttestationCard({ attestation }: { attestation: PortalAttestation | null }) {
   if (!attestation) return null
   const pm = attestation.plugin_mount
   const rc = attestation.receipts_attestation
-  const hasContent =
+  const dv = attestation.delivery_verification_attestation
+  const hasGovContent =
     pm.status !== 'none' ||
     attestation.compliance_profile !== 'standard' ||
     rc.data_quality_count > 0 ||
     rc.tool_run_count > 0
-  if (!hasContent) return null
+  const hasDeliveryProof = Boolean(
+    dv &&
+      (dv.golden_case_count > 0 ||
+        dv.shadow_diff_count > 0 ||
+        dv.verified_patch_count > 0 ||
+        dv.invalidated_patch_count > 0 ||
+        dv.status === 'corrupt' ||
+        dv.status === 'degraded'),
+  )
+  if (!hasGovContent && !hasDeliveryProof) return null
 
   const statusTone =
     pm.status === 'corrupt' || rc.data_quality_blocking_count > 0 || rc.tool_run_blocking_count > 0
@@ -458,43 +470,53 @@ export function GovernanceAttestationCard({ attestation }: { attestation: Portal
           : '标准治理基线'
 
   return (
-    <Panel
-      title="能力包与合规治理证明"
-      code="GOV"
-      aside={<StateChip state={statusTone} label={statusText} />}
-    >
-      <div className="mono small dim" style={{ marginBottom: '0.6rem' }}>
-        合规口径：{COMPLIANCE_PROFILE_LABEL[attestation.compliance_profile] || attestation.compliance_profile}
-        {pm.active_bundle_sha256 ? ` · 能力快照 ${shortSha(pm.active_bundle_sha256)}` : ''}
-        {pm.requires_local_only ? ' · 仅本地模型隔离' : ''}
-        {` · L3 独立复核：${rc.l3_acceptance ? '已签认' : '待签认'} · DBA 复核：${rc.dba_reviewed ? '已确认' : '待复核'}`}
-      </div>
-      {pm.status === 'corrupt' && (
-        <div className="warn small" style={{ marginBottom: '0.6rem' }}>
-          当前项目能力包快照完整性校验未通过，已暂停自动放行并通知交付团队核查。
-        </div>
+    <>
+      {hasGovContent && (
+        <Panel
+          title="能力包与合规治理证明"
+          code="GOV"
+          aside={<StateChip state={statusTone} label={statusText} />}
+        >
+          <div className="mono small dim" style={{ marginBottom: '0.6rem' }}>
+            合规口径：{COMPLIANCE_PROFILE_LABEL[attestation.compliance_profile] || attestation.compliance_profile}
+            {pm.active_bundle_sha256 ? ` · 能力快照 ${shortSha(pm.active_bundle_sha256)}` : ''}
+            {pm.requires_local_only ? ' · 仅本地模型隔离' : ''}
+            {` · L3 独立复核：${rc.l3_acceptance ? '已签认' : '待签认'} · DBA 复核：${rc.dba_reviewed ? '已确认' : '待复核'}`}
+          </div>
+          {pm.status === 'corrupt' && (
+            <div className="warn small" style={{ marginBottom: '0.6rem' }}>
+              当前项目能力包快照完整性校验未通过，已暂停自动放行并通知交付团队核查。
+            </div>
+          )}
+          {pm.plugins.length > 0 && (
+            <ul className="todo" style={{ marginBottom: '0.6rem' }} data-testid="portal-attestation-plugins">
+              {pm.plugins.map((p) => (
+                <li key={`${p.plugin_id}@${p.version}`}>
+                  <strong>{p.plugin_id}@{p.version}</strong>
+                  {' · '}
+                  <span className="mono small dim">
+                    {p.plugin_kind === 'vertical' ? '行业合规包' : '工程专长包'} · sha {shortSha(p.content_sha256)} · {p.rubrics_count} 项清单
+                    {p.requires_local_only ? ' · 仅本地模型执行' : ''}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="mono small dim" data-testid="portal-attestation-receipts">
+            数据体检回执：{rc.data_quality_count} 份{rc.data_quality_blocking_count > 0 ? `（阻塞 ${rc.data_quality_blocking_count}）` : '（0 阻塞）'}
+            {' · '}
+            工具验真回执：{rc.verified_tool_run_count}/{rc.tool_run_count} 份
+            {rc.tool_run_blocking_count > 0 ? `（阻塞 ${rc.tool_run_blocking_count}）` : '（0 阻塞）'}
+          </div>
+        </Panel>
       )}
-      {pm.plugins.length > 0 && (
-        <ul className="todo" style={{ marginBottom: '0.6rem' }} data-testid="portal-attestation-plugins">
-          {pm.plugins.map((p) => (
-            <li key={`${p.plugin_id}@${p.version}`}>
-              <strong>{p.plugin_id}@{p.version}</strong>
-              {' · '}
-              <span className="mono small dim">
-                {p.plugin_kind === 'vertical' ? '行业合规包' : '工程专长包'} · sha {shortSha(p.content_sha256)} · {p.rubrics_count} 项清单
-                {p.requires_local_only ? ' · 仅本地模型执行' : ''}
-              </span>
-            </li>
-          ))}
-        </ul>
+
+      {hasDeliveryProof && dv && (
+        <Suspense fallback={null}>
+          <DeliveryVerificationProofCard dv={dv} />
+        </Suspense>
       )}
-      <div className="mono small dim" data-testid="portal-attestation-receipts">
-        数据体检回执：{rc.data_quality_count} 份{rc.data_quality_blocking_count > 0 ? `（阻塞 ${rc.data_quality_blocking_count}）` : '（0 阻塞）'}
-        {' · '}
-        工具验真回执：{rc.verified_tool_run_count}/{rc.tool_run_count} 份
-        {rc.tool_run_blocking_count > 0 ? `（阻塞 ${rc.tool_run_blocking_count}）` : '（0 阻塞）'}
-      </div>
-    </Panel>
+    </>
   )
 }
 

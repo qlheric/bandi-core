@@ -690,17 +690,76 @@ class LocalPatchProposalAdapter:
             )
             tool_trace.append({"tool": "patch_edits_direct", "count": len(edits_or_raw)})
         else:
+            baseline_red_section = ""
+            if (
+                bool(spec.run_docker_tests)
+                and max(0, min(2, int(spec.max_repair_rounds))) > 0
+                and patch_sandbox.patch_docker_verifier_status(env=spec.env).get("enabled")
+            ):
+                import shutil as _shutil
+                import tempfile as _tempfile
+
+                base_tmp = Path(_tempfile.mkdtemp(prefix="bandi-tdrl-red-"))
+                try:
+                    base_shadow = base_tmp / "workspace"
+                    patch_sandbox.create_clean_shadow_copy(ws_path, base_shadow)
+                    base_t1 = patch_sandbox.verify_patch_tier1_docker(
+                        base_shadow,
+                        runner=spec.docker_runner,
+                        test_targets=spec.docker_test_targets,
+                        original_workspace=ws_path,
+                        env=spec.env,
+                    )
+                    if isinstance(base_t1, dict) and base_t1.get("status") == "failed" and base_t1.get("output_excerpt"):
+                        from . import edge_bridge as _eb
+
+                        raw_red = str(base_t1.get("output_excerpt") or "")
+                        tail_red = raw_red[-1600:] if len(raw_red) > 1600 else raw_red
+                        clean_red = _eb.neutralize_high_risk_text(
+                            sanitize_slice(tail_red, max_len=1600)
+                        )
+                        baseline_red_section = (
+                            "\n\n## TDRL 基线隔离单测失败诊断（Red 阶段 · 原仓只读）\n"
+                            f"<baseline_test_failure runner=\"{spec.docker_runner}\">\n{clean_red}\n</baseline_test_failure>\n"
+                            "请结合上述失败断言精准定位业务代码中的缺陷行，严禁修改测试文件。\n"
+                        )
+                        _emit(
+                            emit_event,
+                            {
+                                "type": "tool.result",
+                                "phase": "tdrl_baseline_red",
+                                "step_index": 1,
+                                "step_total": 4,
+                                "tool": "patch_docker_runner",
+                                "title": f"TDRL 基线隔离单测（Red 阶段）：{base_t1.get('tests_executed', 0)} 条测试发现真实失败，已脱敏注入定位上下文",
+                                "output_slice": sanitize_slice(clean_red, max_len=200),
+                            },
+                        )
+                except (patch_sandbox.PatchSandboxError, OSError):
+                    pass
+                finally:
+                    _shutil.rmtree(base_tmp, ignore_errors=True)
+
             patch_protocol_guide = (
                 "\n\n## 补丁提案输出协议（R3 严格只读原仓）\n"
-                "请先用只读工具核对需要修改的目标文件原文，然后严格按以下 JSON 输出精准补丁（不要手写 unified diff 行号）：\n"
+                "请先用 read_file 核对需要修改的源码文件原文（不要对 .py/.mjs/.ts 源码调用 check_json_file），读完后立即按以下任一格式输出精准补丁（推荐 SEARCH/REPLACE 块格式，避免 JSON 转义错误；不要手写 unified diff 行号）：\n"
+                "格式 A（推荐）：\n"
+                "FILE: 相对文件路径\n"
+                "<<<<<<< SEARCH\n"
+                "文件中精确唯一存在的原代码片段（逐字符与缩进完全一致）\n"
+                "=======\n"
+                "替换后的新代码片段\n"
+                ">>>>>>> REPLACE\n\n"
+                "格式 B（JSON）：\n"
                 "```json\n"
                 '{"summary":"简述修复原因与范围","edits":[{"path":"相对文件路径","search":"文件中精确唯一存在的原片段","replace":"替换后的新片段","rationale":"改动理由"}]}\n'
                 "```\n"
-                "要求：每个 search 必须在原文件中精确出现且仅出现 1 次；禁止触碰 .git/.env/密钥文件；严禁引入 SQL 拼接或 except: pass。\n"
+                "要求：每个 SEARCH 必须在原文件中精确出现且仅出现 1 次且必须与 REPLACE 不同；禁止修改 tests/ 等测试文件；禁止触碰 .git/.env/密钥文件；严禁引入 SQL 拼接或 except: pass。\n"
             )
             prompt_full = (
                 spec.context_prompt
                 + (f"\n\n## 补充任务指令\n{spec.instruction}" if spec.instruction else "")
+                + baseline_red_section
                 + patch_protocol_guide
             )
             _emit(
@@ -729,6 +788,8 @@ class LocalPatchProposalAdapter:
                     enable_mcp_readonly_tools=bool(spec.enable_mcp_readonly_tools),
                     stream=bool(spec.stream_tokens),
                     on_token=spec.on_token if spec.stream_tokens else None,
+                    force_final_synthesis=True,
+                    max_tokens=1200,
                     env=spec.env,
                     opener=spec.opener,
                 )
@@ -760,9 +821,37 @@ class LocalPatchProposalAdapter:
 
         # 在 .git-stripped 洁净影子树运行确定性 Diff + Tier-0（含反作弊）+ 可选多语言 Tier-1 Docker；
         # 有界测试驱动自修循环（TDRL）：支持解析/锚定失败、Tier-0 阻断与 Tier-1 单测失败回灌模型自修（上限 2 轮 + 重复 diff 早停 + 总时限墙）
+        import re as _re
         import time as _time
 
         from . import edge_bridge as fde_edge_bridge
+
+        def _safe_anchor_excerpt(err_text: str) -> str:
+            """对 search_not_found/search_ambiguous 中提及的合法非敏感业务文件附带受限脱敏原文片段，减少本地小模型盲猜缩进。"""
+            m = _re.search(r"文件\s+([^\s，,]+)\s+中", err_text)
+            if not m:
+                return ""
+            rel = m.group(1).strip().replace("\\", "/")
+            if not rel or rel.startswith("/") or ".." in rel.split("/"):
+                return ""
+            if patch_sandbox.is_test_file_relpath(rel):
+                return ""
+            cand = ws_path / rel
+            if cand.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(cand)):
+                return ""
+            try:
+                resolved = cand.resolve()
+                if not resolved.is_relative_to(ws_path) or not resolved.is_file():
+                    return ""
+                if patch_sandbox._is_sensitive_or_blocked_relpath(rel)[0]:
+                    return ""
+                raw_txt = resolved.read_text(encoding="utf-8", errors="replace")[:2600]
+            except OSError:
+                return ""
+            clean_txt = fde_edge_bridge.neutralize_high_risk_text(
+                security_primitives.scrub_text_pii_and_secrets(raw_txt, max_len=2600)
+            )
+            return f"\n<exact_file_content path=\"{rel}\">\n{clean_txt}\n</exact_file_content>"
 
         max_repairs = 0 if spec.patch_edits else max(0, min(int(spec.max_repair_rounds), 2))
         total_attempts = 1 + max_repairs
@@ -811,9 +900,23 @@ class LocalPatchProposalAdapter:
                         "failure_summary": sanitize_slice(str(exc), max_len=240),
                     }
                 )
-                if attempt < total_attempts - 1 and exc.code in ("invalid_patch_format", "search_not_found", "search_ambiguous"):
+                retryable_noop = exc.code == "invalid" and "完全一致" in str(exc)
+                if attempt < total_attempts - 1 and (
+                    exc.code in ("invalid_patch_format", "search_not_found", "search_ambiguous") or retryable_noop
+                ):
                     feedback_phase = "patch_anchor_repair"
-                    feedback_msg = f"上一轮补丁解析/锚定失败（{exc.code}：{sanitize_slice(str(exc), max_len=320)}）。请先调用 read_file 核对精确原文再输出。"
+                    snippet = _safe_anchor_excerpt(str(exc)) if exc.code in ("search_not_found", "search_ambiguous") else ""
+                    if retryable_noop:
+                        feedback_msg = (
+                            f"上一轮补丁包含无效空改动（{sanitize_slice(str(exc), max_len=240)}）。"
+                            "请删除 search 与 replace 完全一致的项，仅保留真正修改了缺陷代码行的 SEARCH/REPLACE 块。"
+                        )
+                    else:
+                        feedback_msg = (
+                            f"上一轮补丁解析/锚定失败（{exc.code}：{sanitize_slice(str(exc), max_len=320)}）。"
+                            "请逐字逐空格复制目标文件原文构造 SEARCH 块（推荐直接使用 FILE: ... / <<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE 格式）。"
+                            + snippet
+                        )
                 else:
                     break
 
@@ -872,10 +975,12 @@ class LocalPatchProposalAdapter:
                     )
                 elif isinstance(t1_rep, dict) and t1_status in ("failed", "timeout", "no_tests"):
                     feedback_phase = "tdrl_tier1_test_repair"
+                    raw_t1_out = str(t1_rep.get("output_excerpt") or "")
+                    tail_t1_out = raw_t1_out[-1600:] if len(raw_t1_out) > 1600 else raw_t1_out
                     tb_clean = fde_edge_bridge.neutralize_high_risk_text(
                         sanitize_slice(
                             f"runner={t1_rep.get('runner')} exit_code={t1_rep.get('exit_code')} reason={t1_rep.get('reason')}\n"
-                            f"{t1_rep.get('output_excerpt') or ''}",
+                            f"{tail_t1_out}",
                             max_len=1800,
                         )
                     )
@@ -906,7 +1011,7 @@ class LocalPatchProposalAdapter:
                 f"{spec.context_prompt}\n\n"
                 f"## TDRL 自修反馈（第 {attempt + 2}/{total_attempts} 轮）\n"
                 f"{feedback_msg}\n\n"
-                "请仅输出合法 JSON：`{\"summary\":\"...\",\"edits\":[{\"path\":\"...\",\"search\":\"...\",\"replace\":\"...\"}]}`。"
+                "请输出修复后的补丁（推荐 FILE: <路径> + <<<<<<< SEARCH / ======= / >>>>>>> REPLACE 块，或合法 JSON）。"
             )
             try:
                 retry_res = local_executor.run_local_readonly_tool_loop(
@@ -915,13 +1020,15 @@ class LocalPatchProposalAdapter:
                     executor_or_profile=spec.executor,
                     system_prompt=spec.system_prompt,
                     allowed_tool_names=spec.allowed_local_tools,
-                    max_steps=max(2, min(spec.max_steps, 4)),
+                    max_steps=max(3, min(spec.max_steps, 5)),
                     write_output_file=False,
                     data_dir=spec.data_dir,
                     engagement_id=spec.engagement_id,
                     enable_mcp_readonly_tools=bool(spec.enable_mcp_readonly_tools),
                     stream=bool(spec.stream_tokens),
                     on_token=spec.on_token if spec.stream_tokens else None,
+                    force_final_synthesis=True,
+                    max_tokens=1200,
                     env=spec.env,
                     opener=spec.opener,
                 )

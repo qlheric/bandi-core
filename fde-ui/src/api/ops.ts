@@ -1,7 +1,6 @@
 import { buildJsonAuthHeaders, errorFromResponse, getJson, postJson } from '../api'
 import type {
   A2aAgentCard,
-  A2aTaskProjection,
   ArchiveVerifyResponse,
   EdgeSystemStatus,
   GovernanceTierMode,
@@ -162,22 +161,6 @@ export async function getA2aAgentCard(): Promise<A2aAgentCard> {
   return getJson('/.well-known/agent-card.json')
 }
 
-export async function getA2aTask(
-  engagementId: string,
-  runId: string,
-): Promise<{ task: A2aTaskProjection }> {
-  return getJson(
-    `/api/fde/a2a/tasks/${encodeURIComponent(engagementId)}/${encodeURIComponent(runId)}`,
-  )
-}
-
-export async function createSystemSupportBundle(input?: {
-  sign?: boolean
-  airgap?: boolean
-}): Promise<SupportBundleResponse> {
-  return postJson('/api/fde/system/support-bundle', input ?? { sign: true })
-}
-
 export interface BinarySupportBundleResult {
   filename: string
   bytes: number
@@ -272,13 +255,6 @@ export async function downloadSupportBundleBinary(input?: {
       hmac_alg: jsonPayload.support_bundle.hmac_alg,
     },
   }
-}
-
-export async function verifySystemArchive(input: {
-  filename: string
-  content_base64: string
-}): Promise<ArchiveVerifyResponse> {
-  return postJson('/api/fde/system/verify-archive', input)
 }
 
 /** 优先以原始二进制流直传 ZIP 归档验真（64 KiB 服务端分块落盘，消除 33% Base64 膨胀）。 */

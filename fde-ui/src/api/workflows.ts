@@ -1,4 +1,4 @@
-import { buildJsonAuthHeaders, errorFromResponse, getJson, postJson } from '../api'
+import { buildJsonAuthHeaders, errorFromResponse, fetchAuthedResponse, getJson, postJson } from '../api'
 import type {
   AcAiReview,
   AcPatchDetail,
@@ -8,15 +8,18 @@ import type {
   AdoptionPlan,
   AllowedWorkspacesResponse,
   ArchaeologyResult,
-  ContextLedgerSummary,
   DataLevel,
   DataOpportunityMap,
   DataOpportunitySource,
   DecidePocContractInput,
+  DockerRunnerKind,
   DocumentIntakeResponse,
   Evidence,
   FieldDiscoveryReport,
+  GoldenEvalCase,
+  GoldenSourceType,
   OperateConfig,
+  PatchHandoffDownloadResult,
   PocContract,
   PostLaunchReview,
   PrototypeSafePreview,
@@ -26,6 +29,7 @@ import type {
   ScorecardDimensionEntry,
   ScorecardDimensionKey,
   ScorecardRecord,
+  ShadowDiffReport,
   ShadowRunRecord,
 } from '../types'
 
@@ -123,10 +127,6 @@ export async function listAllowedWorkspaces(
   }
   const qs = params.toString()
   return getJson<AllowedWorkspacesResponse>(`/api/fde/allowed-workspaces${qs ? `?${qs}` : ''}`)
-}
-
-export async function getContextLedger(id: string): Promise<{ context_ledger: ContextLedgerSummary }> {
-  return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/context-ledger`)
 }
 
 export async function intakeRepo(
@@ -263,22 +263,6 @@ export async function getAcContextPreview(
   )
 }
 
-export async function dispatchAcRun(
-  id: string,
-  input: {
-    ac_id: string
-    mode: 'deterministic_workspace_check' | 'local_readonly_loop' | 'external_cli_receipt'
-    fde_role?: string
-    instruction?: string
-    workspace?: string
-    search_query?: string
-    pinned_agent_id?: string
-    external_receipt?: Record<string, unknown>
-  },
-): Promise<{ ac_run: AcWorkerRun }> {
-  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/dispatch`, input)
-}
-
 export async function reviewAcRun(
   id: string,
   runId: string,
@@ -322,8 +306,9 @@ export async function startAcJob(
     enable_mcp_readonly_tools?: boolean
     stream_tokens?: boolean
     run_docker_tests?: boolean
-    docker_runner?: 'unittest' | 'pytest'
+    docker_runner?: DockerRunnerKind
     docker_test_targets?: string[]
+    max_repair_rounds?: number
   },
 ): Promise<{ job: AcWorkerJob; run_id: string }> {
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/jobs`, input)
@@ -336,6 +321,81 @@ export async function getAcRunPatch(
   return getJson(
     `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/${encodeURIComponent(runId)}/patch`,
   )
+}
+
+function parseSafeFilenameFromDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback
+  const match = header.match(/filename\*?=(?:UTF-8''|"([^"]+)"|([^;\s]+))/i)
+  const raw = (match?.[1] || match?.[2] || '').trim()
+  if (!raw) return fallback
+  const base = raw.split(/[\\/]/).pop() || ''
+  const cleaned = base.replace(/[^\w.-]/g, '')
+  return cleaned && cleaned.endsWith('.zip') ? cleaned : fallback
+}
+
+/** v4.2.0：SoD 门控流式下载离线可回滚补丁交接包 ZIP（带 60s 超时、401 统一重试、Content-Disposition 对齐与 JSON Base64 兼容）。 */
+export async function downloadPatchHandoffPackZip(
+  id: string,
+  runId: string,
+): Promise<PatchHandoffDownloadResult> {
+  const res = await fetchAuthedResponse(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/${encodeURIComponent(runId)}/patch/handoff-pack?format=binary`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/zip, application/json',
+      },
+      body: '{}',
+    },
+    60_000,
+  )
+  const ctype = (res.headers.get('content-type') || '').toLowerCase()
+  const fallbackName = `bandi-patch-handoff-${id}-${runId}.zip`
+  let blob: Blob
+  let filename = parseSafeFilenameFromDisposition(res.headers.get('content-disposition'), fallbackName)
+  let zipSha = ''
+  let patchSha = ''
+  let transport: 'binary_stream' | 'json_base64' = 'binary_stream'
+
+  if (ctype.includes('application/zip') || ctype.includes('application/octet-stream')) {
+    blob = await res.blob()
+    zipSha = res.headers.get('x-bandi-zip-sha256') || ''
+    patchSha = res.headers.get('x-bandi-patch-sha256') || ''
+  } else {
+    transport = 'json_base64'
+    const payload = (await res.json()) as {
+      handoff_pack?: {
+        filename?: string
+        zip_sha256?: string
+        patch_sha256?: string
+        zip_base64?: string
+      }
+    }
+    const pack = payload.handoff_pack
+    if (!pack || !pack.zip_base64) {
+      throw new Error('服务端未返回有效的补丁交接包载荷')
+    }
+    filename = parseSafeFilenameFromDisposition(`filename="${pack.filename || ''}"`, fallbackName)
+    zipSha = pack.zip_sha256 || ''
+    patchSha = pack.patch_sha256 || ''
+    const binary = window.atob(pack.zip_base64)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    blob = new Blob([bytes], { type: 'application/zip' })
+  }
+
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  return { filename, bytes: blob.size, zip_sha256: zipSha, patch_sha256: patchSha, transport }
 }
 
 export interface AcBatchDispatchResponse {
@@ -365,8 +425,9 @@ export async function startAcBatchJobs(
     enable_mcp_readonly_tools?: boolean
     stream_tokens?: boolean
     run_docker_tests?: boolean
-    docker_runner?: 'unittest' | 'pytest'
+    docker_runner?: DockerRunnerKind
     docker_test_targets?: string[]
+    max_repair_rounds?: number
   },
 ): Promise<AcBatchDispatchResponse> {
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/batch`, input)
@@ -588,4 +649,47 @@ export async function runFieldDiscovery(
   },
 ): Promise<{ discovery: FieldDiscoveryReport }> {
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/field-discovery`, input)
+}
+
+export async function listGoldenCases(
+  id: string,
+): Promise<{ golden_cases: GoldenEvalCase[]; count: number }> {
+  return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/golden-cases`)
+}
+
+export async function compileGoldenCase(
+  id: string,
+  input: {
+    source_type: Exclude<GoldenSourceType, 'manual'>
+    source_id?: string
+    target_path?: string
+    forbidden_text?: string
+    forbidden_pattern?: string
+    metric_path?: string
+    max_threshold?: number
+    min_threshold?: number
+    title?: string
+    description?: string
+  },
+): Promise<{ golden_case: GoldenEvalCase; idempotent: boolean }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/golden-cases/compile`, input)
+}
+
+export async function listShadowDiffs(
+  id: string,
+): Promise<{ shadow_diffs: ShadowDiffReport[]; count: number }> {
+  return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/shadow-diffs`)
+}
+
+export async function runShadowDiff(
+  id: string,
+  input: {
+    baseline_run_id: string
+    candidate_run_id?: string
+    candidate_workspace?: string
+    suite_name?: string
+    diff_id?: string
+  },
+): Promise<{ shadow_diff: ShadowDiffReport }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/shadow-diffs`, input)
 }

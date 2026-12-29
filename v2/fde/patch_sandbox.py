@@ -65,8 +65,8 @@ _EXTRA_BLOCKED_SUFFIXES: tuple[str, ...] = (
 _EXTRA_BLOCKED_DIRS: frozenset[str] = frozenset({".docker", ".kube"})
 _EXTRA_BLOCKED_EXACT: frozenset[str] = frozenset({".git", "kubeconfig"})
 _SEARCH_REPLACE_BLOCK_RE = re.compile(
-    r"(?:^|\n)(?:FILE|PATH)\s*:\s*([^\r\n]+)\r?\n"
-    r"<{5,9}\s*SEARCH\r?\n([\s\S]*?)\r?\n={5,9}\r?\n([\s\S]*?)\r?\n>{5,9}\s*REPLACE",
+    r"(?:^|\n)[#*\s`-]*(?:FILE|PATH)[*`]*\s*:\s*([^\r\n]+?)[*`]*\r?\n(?:[ \t]*```[^\r\n]*\r?\n|\r?\n)*"
+    r"<{5,9}[ \t]*SEARCH[ \t]*\r?\n([\s\S]*?)\r?\n={5,9}[ \t]*\r?\n([\s\S]*?)\r?\n>{5,9}[ \t]*REPLACE",
     re.MULTILINE,
 )
 
@@ -317,6 +317,7 @@ def _normalize_edits_list(raw_edits: Sequence[Any]) -> list[dict[str, str]]:
     if not raw_edits:
         raise PatchSandboxError("invalid", "edits 列表不能为空")
     out: list[dict[str, str]] = []
+    noop_first: tuple[int, str] | None = None
     for idx, item in enumerate(raw_edits):
         if not isinstance(item, Mapping):
             raise PatchSandboxError("invalid", f"edits[{idx}] 必须是对象")
@@ -330,8 +331,13 @@ def _normalize_edits_list(raw_edits: Sequence[Any]) -> list[dict[str, str]]:
         replace_val = str(item.get("replace") if item.get("replace") is not None else "")
         rationale = str(item.get("rationale") or "").strip()[:300]
         if search_val == replace_val:
-            raise PatchSandboxError("invalid", f"edits[{idx}] ({rel}) 的 search 与 replace 完全一致，无有效修改")
+            if noop_first is None:
+                noop_first = (idx, rel)
+            continue
         out.append({"path": rel, "search": search_val, "replace": replace_val, "rationale": rationale})
+    if not out:
+        n_idx, n_rel = noop_first or (0, "")
+        raise PatchSandboxError("invalid", f"edits[{n_idx}] ({n_rel}) 的 search 与 replace 完全一致，无有效修改")
     unique_files = {e["path"] for e in out}
     if len(unique_files) > MAX_PATCH_FILES:
         raise PatchSandboxError("patch_too_large", f"单次补丁最多修改 {MAX_PATCH_FILES} 个文件（当前 {len(unique_files)} 个）")
@@ -370,7 +376,7 @@ def parse_patch_edits_from_text(raw_text: str) -> tuple[list[dict[str, str]], st
     blocks = list(_SEARCH_REPLACE_BLOCK_RE.finditer(text))
     if blocks:
         raw_list = [
-            {"path": m.group(1).strip().strip("`'\""), "search": m.group(2), "replace": m.group(3), "rationale": ""}
+            {"path": m.group(1).strip("*`'\" \t"), "search": m.group(2), "replace": m.group(3), "rationale": ""}
             for m in blocks
         ]
         return _normalize_edits_list(raw_list), ""
@@ -629,17 +635,14 @@ def run_patch_proposal_pipeline(
 
 
 __all__ = [
-    "DOCKER_VERIFIER_ENV", "DOCKER_IMAGE_ENV", "DOCKER_ALLOWED_IMAGES_ENV",
-    "DEFAULT_DOCKER_IMAGE", "DEFAULT_DOCKER_IMAGE_PREFIXES", "SUPPORTED_DOCKER_RUNNERS",
-    "RUNNER_DEFAULT_IMAGES", "PATCH_HANDOFF_SCHEMA_VERSION", "MAX_SHADOW_FILES",
-    "MAX_SHADOW_BYTES", "MAX_PATCH_FILES", "MAX_DIFF_BYTES", "MAX_DIFF_CHANGED_LINES",
-    "PatchSandboxError", "is_test_file_relpath", "build_runner_command_and_env",
-    "parse_tests_executed_count", "patch_docker_verifier_status",
-    "snapshot_safe_workspace_tree", "create_clean_shadow_copy",
-    "parse_patch_edits_from_text", "apply_edits_to_shadow",
-    "verify_patch_tier0", "verify_patch_tier1_docker",
-    "build_patch_handoff_pack", "verify_patch_handoff_pack",
-    "run_patch_proposal_pipeline",
-    "_check_python_ast_redlines", "_is_dynamic_sql_arg", "_is_silent_except_handler",
-    "_minimal_host_env_for_docker", "_resolve_allowed_docker_image", "_validate_safe_test_targets",
+    "DOCKER_VERIFIER_ENV", "DOCKER_IMAGE_ENV", "DOCKER_ALLOWED_IMAGES_ENV", "DEFAULT_DOCKER_IMAGE",
+    "DEFAULT_DOCKER_IMAGE_PREFIXES", "SUPPORTED_DOCKER_RUNNERS", "RUNNER_DEFAULT_IMAGES",
+    "PATCH_HANDOFF_SCHEMA_VERSION", "MAX_SHADOW_FILES", "MAX_SHADOW_BYTES", "MAX_PATCH_FILES",
+    "MAX_DIFF_BYTES", "MAX_DIFF_CHANGED_LINES", "PatchSandboxError", "is_test_file_relpath",
+    "build_runner_command_and_env", "parse_tests_executed_count", "patch_docker_verifier_status",
+    "snapshot_safe_workspace_tree", "create_clean_shadow_copy", "parse_patch_edits_from_text",
+    "apply_edits_to_shadow", "verify_patch_tier0", "verify_patch_tier1_docker", "build_patch_handoff_pack",
+    "verify_patch_handoff_pack", "run_patch_proposal_pipeline", "_check_python_ast_redlines",
+    "_is_dynamic_sql_arg", "_is_silent_except_handler", "_minimal_host_env_for_docker",
+    "_resolve_allowed_docker_image", "_validate_safe_test_targets",
 ]

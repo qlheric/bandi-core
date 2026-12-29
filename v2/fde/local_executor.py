@@ -731,6 +731,8 @@ def run_local_readonly_tool_loop(
     actor: str = "fde@local",
     stream: bool = False,
     on_token: Callable[[str], None] | None = None,
+    force_final_synthesis: bool = False,
+    max_tokens: int | None = None,
     env: Mapping[str, str] | None = None,
     opener: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -893,14 +895,24 @@ def run_local_readonly_tool_loop(
             raise LocalExecutorError("timeout_exceeded", f"本地只读工具循环超过总时限 {deadline_s:.1f}s")
 
         effective_stream = bool(stream or on_token is not None)
+        final_synth_turn = bool(force_final_synthesis and step == bounded_steps and len(tool_trace) > 0)
+        if final_synth_turn:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "已到达只读工具调用上限。请立即基于已读取的文件内容直接输出最终答案或补丁提案，不要再调用工具。",
+                }
+            )
         req_body: dict[str, Any] = {
             "model": cfg["model"],
             "messages": messages,
             "tools": active_tool_schemas,
-            "tool_choice": "auto",
+            "tool_choice": "none" if final_synth_turn else "auto",
             "temperature": 0.0,
             "stream": effective_stream,
         }
+        if max_tokens is not None and int(max_tokens) > 0:
+            req_body["max_tokens"] = int(max_tokens)
         if cfg.get("reasoning_effort"):
             req_body["reasoning_effort"] = cfg["reasoning_effort"]
         payload = _post_chat_completions(
@@ -1094,6 +1106,8 @@ def run_local_chat_completion(
     cwd: Path | str | None = None,
     stream: bool = False,
     on_token: Callable[[str], None] | None = None,
+    force_final_synthesis: bool = False,
+    max_tokens: int | None = None,
     env: Mapping[str, str] | None = None,
     opener: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:

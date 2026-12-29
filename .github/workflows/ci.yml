@@ -90,6 +90,9 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
 
+      - name: Enforce dual frontend gzip & lazy-chunk budgets
+        run: node scripts/check_frontend_budgets.mjs
+
       - name: Audit production npm dependencies (high/critical)
         run: |
           npm --prefix fde-ui audit --omit=dev --audit-level=high

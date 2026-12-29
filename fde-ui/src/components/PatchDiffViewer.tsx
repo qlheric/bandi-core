@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
-import { getAcRunPatch } from '../api'
-import type { AcPatchDetail } from '../types'
+import { downloadPatchHandoffPackZip, getAcRunPatch } from '../api'
+import type { AcPatchDetail, PatchHandoffDownloadResult } from '../types'
 import { errorText } from './shared'
 
 function triggerDiffDownload(runId: string, diffText: string): void {
@@ -16,24 +16,28 @@ function triggerDiffDownload(runId: string, diffText: string): void {
 }
 
 /**
- * 懒加载沙箱化补丁提案 Diff 审阅器（v4.1.0 Wave 2）：
+ * 懒加载沙箱化补丁提案 Diff 审阅器（v4.2.0 升级）：
  * - 通过 React.lazy 按需加载，零首包体积增重；
  * - 强制走读时 SHA-256 验真端点 GET /api/fde/engagements/{eid}/ac-runs/{rid}/patch；
- * - 严格强调 R3 只读守卫：绝不自动写回客户仓库，仅支持审阅后下载离线 git apply。
+ * - 展示反作弊锁状态、TDRL 逐轮自修时间轴、独立四眼批准后一键导出离线可回滚补丁交接包 ZIP。
  */
 export function PatchDiffViewer({
   engagementId,
   runId,
+  sodApproved = false,
   onClose,
   onNotify,
 }: {
   engagementId: string
   runId: string
+  sodApproved?: boolean
   onClose: () => void
   onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
 }) {
   const [patch, setPatch] = useState<AcPatchDetail | null>(null)
   const [busy, setBusy] = useState(true)
+  const [exporting, setExporting] = useState(false)
+  const [handoffResult, setHandoffResult] = useState<PatchHandoffDownloadResult | null>(null)
   const [err, setErr] = useState('')
 
   useEffect(() => {
@@ -41,6 +45,7 @@ export function PatchDiffViewer({
     setBusy(true)
     setErr('')
     setPatch(null)
+    setHandoffResult(null)
     getAcRunPatch(engagementId, runId)
       .then((res) => {
         if (!alive) return
@@ -72,13 +77,33 @@ export function PatchDiffViewer({
       })
   }
 
+  const onExportHandoffPack = async () => {
+    if (exporting || !patch || !sodApproved) return
+    setExporting(true)
+    setErr('')
+    try {
+      const res = await downloadPatchHandoffPackZip(engagementId, runId)
+      setHandoffResult(res)
+      onNotify?.(
+        'ok',
+        `已导出离线可回滚补丁交接包 ${res.filename}（${res.bytes} B · ZIP SHA ${res.zip_sha256.slice(0, 12)}…）`,
+      )
+    } catch (cause: unknown) {
+      setErr(errorText(cause))
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const attempts = patch?.attempt_history ?? []
+
   return (
     <section className="ops-card mt-xs" data-testid={`patch-diff-viewer-${runId}`}>
       <div className="row-between">
         <div>
           <strong>沙箱化可验证代码补丁提案 · {runId}</strong>
           <div className="note">
-            R3 只读守卫：原客户代码库零修改、绝不自动 apply；请经四眼独立复核批准后线下手动校验合并。
+            R3 只读守卫：原客户代码库零修改、绝不自动 apply；经四眼独立复核批准后可导出离线可回滚交接包 ZIP。
           </div>
         </div>
         <div className="ops-actions">
@@ -94,11 +119,27 @@ export function PatchDiffViewer({
               </button>
               <button
                 type="button"
-                className="admin-btn admin-btn--primary"
+                className="admin-btn"
                 onClick={() => triggerDiffDownload(runId, patch.unified_diff)}
                 data-testid="patch-download-diff-btn"
               >
                 下载 .diff
+              </button>
+              <button
+                type="button"
+                className="admin-btn admin-btn--primary"
+                disabled={!sodApproved || !patch.passed || exporting}
+                title={
+                  !sodApproved
+                    ? 'R3 四眼门禁：须先经独立人类复核批准后方可导出离线交接包'
+                    : !patch.passed
+                      ? '补丁尚未通过静态/测试门禁'
+                      : '导出含 SHA-256 清单与自动回滚脚本的离线交接包 ZIP'
+                }
+                onClick={() => void onExportHandoffPack()}
+                data-testid="patch-download-handoff-btn"
+              >
+                {exporting ? '打包验真中…' : '导出离线交接包 ZIP'}
               </button>
             </>
           )}
@@ -111,7 +152,15 @@ export function PatchDiffViewer({
       {busy && <p className="note mt-xs">正在重算并核验 patch_sha256 完整性…</p>}
       {err && (
         <p className="inline-err mt-xs" role="alert">
-          读取或校验补丁失败：{err}
+          读取或导出补丁失败：{err}
+        </p>
+      )}
+
+      {handoffResult && (
+        <p className="admin-ok mt-xs" data-testid="patch-handoff-result">
+          已下载 <code>{handoffResult.filename}</code>（{handoffResult.bytes} B · ZIP SHA{' '}
+          <code>{handoffResult.zip_sha256.slice(0, 14)}…</code>）· 断网独立验真：
+          <code>bandi-edge verify-patch-pack {handoffResult.filename}</code>
         </p>
       )}
 
@@ -124,6 +173,17 @@ export function PatchDiffViewer({
             <span className="pill">
               文件 {patch.diff_stats.files_changed} · +{patch.diff_stats.lines_added} / -{patch.diff_stats.lines_removed}
             </span>
+            <span
+              className={`pill ${patch.allow_test_file_edits ? 'pill--warn' : 'pill--ok'}`}
+              data-testid="patch-anticheat-badge"
+            >
+              {patch.allow_test_file_edits ? '⚠ 已授权修改测试路径' : '反作弊锁：测试文件禁改'}
+            </span>
+            {patch.repo_map_sha256 && (
+              <span className="pill" title={`Repo-Map 稳定前缀 SHA: ${patch.repo_map_sha256}`}>
+                Repo-Map <code>{patch.repo_map_sha256.slice(0, 10)}</code>
+              </span>
+            )}
             {patch.tier0_report && (
               <span className={`pill ${patch.tier0_report.passed ? 'pill--ok' : 'pill--bad'}`}>
                 Tier-0 静态/AST/Rust：{patch.tier0_report.passed ? '通过' : `拦截 ${patch.tier0_report.blocker_count} 项`}
@@ -140,12 +200,43 @@ export function PatchDiffViewer({
                 }`}
               >
                 Tier-1 Docker 单测：{patch.tier1_report.status}
+                {typeof patch.tier1_report.tests_executed === 'number'
+                  ? ` · ${patch.tier1_report.tests_executed} 用例`
+                  : ''}
                 {typeof patch.tier1_report.duration_ms === 'number' ? ` (${patch.tier1_report.duration_ms}ms)` : ''}
               </span>
             ) : (
               <span className="pill">Tier-1 Docker：未请求（仅静态验真）</span>
             )}
           </div>
+
+          {attempts.length > 0 && (
+            <details open={attempts.length > 1} className="mt-xs" data-testid="patch-tdrl-timeline">
+              <summary className="summary-toggle">
+                TDRL 有界自修时间轴（共 {attempts.length} 轮尝试
+                {patch.tdrl_stopped_reason ? ` · 早停：${patch.tdrl_stopped_reason}` : ''}）
+              </summary>
+              <ol className="transcript-list">
+                {attempts.map((a, idx) => (
+                  <li key={idx} className="transcript-item">
+                    <div className="transcript-item__head">
+                      <span className="mono">第 {a.attempt} 轮</span>
+                      <span className="pill">{a.phase}</span>
+                      {a.patch_sha256 && <code>{a.patch_sha256.slice(0, 10)}</code>}
+                      {a.tier0_passed !== undefined && (
+                        <span className={`pill ${a.tier0_passed ? 'pill--ok' : 'pill--bad'}`}>
+                          T0 {a.tier0_passed ? '通过' : '拦截'}
+                        </span>
+                      )}
+                      {a.tier1_status && <span className="pill">T1 {a.tier1_status}</span>}
+                      {typeof a.duration_ms === 'number' && <small>{a.duration_ms}ms</small>}
+                    </div>
+                    {a.failure_summary && <small>{a.failure_summary}</small>}
+                  </li>
+                ))}
+              </ol>
+            </details>
+          )}
 
           {patch.tier0_report?.honest_note && (
             <p className="note mt-xs">{patch.tier0_report.honest_note}</p>

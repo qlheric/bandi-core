@@ -738,7 +738,11 @@ def test_cross_family_ai_review_uses_os_environ_and_blocks_duplicate_or_promoted
 
 def test_frontend_ac_worker_polling_resume_and_split_four_eyes_badges() -> None:
     """Claude #4/#6 回归：前端挂载活跃作业续接轮询、eid 切换清状态 + key={eid}、AI 与人类四眼徽章严格拆分。"""
-    ac_panel = (REPO_ROOT / "fde-ui" / "src" / "components" / "AcWorkerPanel.tsx").read_text(encoding="utf-8")
+    comp_dir = REPO_ROOT / "fde-ui" / "src" / "components"
+    ac_panel = "\n".join(
+        (comp_dir / name).read_text(encoding="utf-8")
+        for name in ("AcWorkerPanel.tsx", "AcBatchLauncher.tsx", "AcJobStreamView.tsx")
+    )
     ev_view = (REPO_ROOT / "fde-ui" / "src" / "views" / "EvidenceView.tsx").read_text(encoding="utf-8")
     ctx_panel = (REPO_ROOT / "fde-ui" / "src" / "components" / "ContextLedgerPanel.tsx").read_text(encoding="utf-8")
 

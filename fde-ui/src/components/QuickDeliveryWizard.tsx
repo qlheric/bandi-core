@@ -60,7 +60,7 @@ export function QuickDeliveryWizard({
   onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
 }) {
   const idPrefix = useId()
-  const [step, setStep] = useState<1 | 2 | 3>(1)
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(1)
   const [targetId, setTargetId] = useState(defaultEngagementId)
   const [createNewMode, setCreateNewMode] = useState(false)
   const [newCustomer, setNewCustomer] = useState('')
@@ -89,8 +89,11 @@ export function QuickDeliveryWizard({
 
   useEffect(() => {
     if (!open) return
+    setStep(1)
     setStep1Err('')
+    setDocBusy(false)
     setDocErr('')
+    setDocResult(null)
     setDiscErr('')
     setDiscResult(null)
     const chosen = defaultEngagementId || items[0]?.engagement_id || ''
@@ -105,8 +108,11 @@ export function QuickDeliveryWizard({
 
   useEffect(() => {
     if (!open) return
-    // 切换项目或新建项目时立即清空上个项目的摸底与白名单状态，防止跨项目串台
+    // 切换项目或新建项目时立即清空上个项目的文档入账、摸底与白名单状态，防止跨项目串台
     discReqRef.current += 1
+    setDocBusy(false)
+    setDocErr('')
+    setDocResult(null)
     setDiscBusy(false)
     setDiscErr('')
     setDiscResult(null)
@@ -190,6 +196,7 @@ export function QuickDeliveryWizard({
     }
     setDocBusy(true)
     setDocErr('')
+    setDocResult(null)
     try {
       const buf = await file.arrayBuffer()
       const b64 = arrayBufferToBase64(buf)
@@ -269,19 +276,20 @@ export function QuickDeliveryWizard({
       open={open}
       busy={step1Busy || docBusy || discBusy}
       width="lg"
-      kicker="非开发 3 步开干向导 · v4.1.0"
-      title="三步完成受控交付冷启动"
-      subtitle="选规模模式 → 拖文档或一键混合源摸底（代码+SOP冲突+脏表+防投毒） → 直达客户签收与离线验真。"
+      kicker="非开发 4 步开干向导 · v4.2.0"
+      title="四步贯通受控交付全闭环"
+      subtitle="选档摸底 → 锁 ARD 边界 → 沙箱自修与四眼验真 → 黄金回归与离线可回滚交付包。"
       testId="quick-delivery-wizard-sheet"
       onClose={onClose}
     >
       <div className="wizard-steps" aria-label="向导进度">
-        <ol className="admin-row__actions" style={{ listStyle: 'none', padding: 0, margin: '0 0 16px', gap: '8px' }}>
+        <ol className="admin-row__actions" style={{ listStyle: 'none', padding: 0, margin: '0 0 16px', gap: '8px', flexWrap: 'wrap' }}>
           {(
             [
-              [1, '1. 选项目与治理档位'],
-              [2, '2. 拖文档脱敏体检'],
-              [3, '3. 进入签收与归档'],
+              [1, '1. 选档与摸底准备'],
+              [2, '2. 混合源摸底与锁 ARD'],
+              [3, '3. 沙箱自修与四眼验真'],
+              [4, '4. 黄金回归与导出交付包'],
             ] as const
           ).map(([num, label]) => (
             <li key={num}>
@@ -633,7 +641,7 @@ export function QuickDeliveryWizard({
               ← 上一步
             </button>
             <button className="admin-btn admin-btn--primary" type="button" onClick={() => setStep(3)} data-testid="wizard-step-2-next">
-              进入第 3 步：签收与归档 →
+              进入第 3 步：锁 ARD 与沙箱自修 →
             </button>
           </div>
         </div>
@@ -644,10 +652,41 @@ export function QuickDeliveryWizard({
           <div className="admin-table">
             <div className="admin-row">
               <div className="admin-row__main">
-                <b>项目已就绪：{targetId}</b>
+                <b>Step 3 · 锁 ARD 边界与沙箱自修验真（{targetId}）</b>
+                <small>
+                  治理档位：{tierView?.label ?? tierMode} · Rust Repo-Map 稳定前缀 + 多语言离线 Docker TDRL 自修 + 反作弊禁改测试锁
+                </small>
+              </div>
+            </div>
+          </div>
+
+          <ol style={{ paddingLeft: '20px', lineHeight: 1.7 }}>
+            <li>在「02 资料与需求」复核摸底候选 AC 并人工锁定 ARD 版本（系统绝不自动锁 ARD）。</li>
+            <li>在「04 证据与 AI 员工」按 AC 派发「沙箱化可验证代码补丁提案」，可选 6 种离线 Docker 运行器与 0–2 轮 TDRL 自修；原仓 0 字节写入、测试文件物理禁改。</li>
+            <li>由与派单人不同的独立复核账号完成跨家族四眼签认后，即可在补丁 Diff 审阅器一键导出离线可回滚交接包 ZIP。</li>
+          </ol>
+
+          <div className="admin-row__actions">
+            <button className="admin-btn" type="button" onClick={() => setStep(2)}>
+              ← 返回文档与摸底
+            </button>
+            <button className="admin-btn admin-btn--primary" type="button" onClick={() => setStep(4)} data-testid="wizard-step-3-next">
+              进入第 4 步：黄金回归与导出交付包 →
+            </button>
+          </div>
+        </div>
+      )}
+
+      {step === 4 && (
+        <div className="admin-form" data-testid="wizard-step-4-pane">
+          <div className="admin-table">
+            <div className="admin-row">
+              <div className="admin-row__main">
+                <b>Step 4 · 黄金回归防退化与离线交付闭环（{targetId}）</b>
                 <small>
                   治理档位：{tierView?.label ?? tierMode} · 四条铁箍全部生效
                   {docResult ? ` · 已完成 ${docResult.document.filename} 脱敏入账` : ''}
+                  {discResult ? ` · 已完成 ${discResult.scanned_files_count} 文件混合源摸底` : ''}
                 </small>
               </div>
             </div>
@@ -655,21 +694,22 @@ export function QuickDeliveryWizard({
 
           <ol style={{ paddingLeft: '20px', lineHeight: 1.7 }}>
             {(tierView?.recommended_workflow_steps ?? [
-              '1. 在总览页核对需求边界与只读工具回执',
-              '2. 在「客户发布与门户」生成只读/签收链接发给客户审阅',
-              '3. 交付收尾导出离线归档包，用 bandi-edge verify-bundle 独立验真',
+              '1. 将所有失败运行 / 驳回 CR / 摸底冲突一键沉淀为脱敏黄金回归用例',
+              '2. 运行 5 维盲态 Shadow-Diff，确认 0 新增失败且客户端 /attestation 铁证就绪',
+              '3. 在「客户发布与门户」发给甲方审阅签收，并导出离线归档包与补丁交接包',
             ]).map((line, idx) => (
               <li key={idx}>{line}</li>
             ))}
           </ol>
 
           <p className="note">
-            离线独立验真命令：<code>bandi-edge verify-bundle bandi-handover-{targetId}.zip</code>（零 Python 依赖即可核对全包 SHA-256 与事件哈希链）。
+            离线独立验真命令：<code>bandi-edge verify-bundle bandi-handover-{targetId}.zip</code> · 补丁包验真：
+            <code>bandi-edge verify-patch-pack bandi-patch-handoff-&lt;run_id&gt;.zip</code>
           </p>
 
           <div className="admin-row__actions">
-            <button className="admin-btn" type="button" onClick={() => setStep(2)}>
-              ← 返回文档体检
+            <button className="admin-btn" type="button" onClick={() => setStep(3)}>
+              ← 返回沙箱自修指引
             </button>
             <button className="admin-btn admin-btn--primary" type="button" onClick={finishWizard} data-testid="wizard-finish-btn">
               打开项目工作区 →

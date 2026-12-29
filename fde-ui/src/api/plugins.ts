@@ -4,7 +4,6 @@ import type {
   AgentListResponse,
   AgentRouteResult,
   CapabilityPacksResponse,
-  DispatchPlanResult,
   EvalSummary,
   Evidence,
   FdeAgentRole,
@@ -46,20 +45,6 @@ export async function listCapabilityPacks(
 ): Promise<CapabilityPacksResponse> {
   const qs = includeKnowledge ? '?include_knowledge=1' : ''
   return getJson<CapabilityPacksResponse>(`/api/fde/capability-packs${qs}`)
-}
-
-export async function simulateDispatchPlan(
-  id: string,
-  input: {
-    fde_role: FdeAgentRole
-    task_type?: string
-    requested_write?: boolean
-    builder_model_family?: string
-    pinned_agent_id?: string
-    prefer_low_cost?: boolean
-  },
-): Promise<{ dispatch_plan: DispatchPlanResult }> {
-  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/dispatch-plan`, input)
 }
 
 export async function listEvalRuns(

@@ -498,14 +498,34 @@ export interface PatchTier0Report {
   honest_note?: string
 }
 
+export type DockerRunnerKind =
+  | 'unittest'
+  | 'pytest'
+  | 'node_test'
+  | 'npm_test'
+  | 'go_test'
+  | 'cargo_test'
+
+export interface PatchAttemptHistoryItem {
+  attempt: number
+  phase: string
+  patch_sha256?: string
+  tier0_passed?: boolean
+  tier1_status?: string
+  tests_executed?: number
+  duration_ms?: number
+  failure_summary?: string
+}
+
 export interface PatchTier1Report {
   schema_version: string
   verification_tier: string
-  status: 'disabled' | 'docker_unavailable' | 'passed' | 'failed' | 'timeout' | 'skipped_tier0_failed' | string
+  status: 'disabled' | 'docker_unavailable' | 'passed' | 'failed' | 'timeout' | 'no_tests' | 'skipped_tier0_failed' | string
   executed: boolean
   passed: boolean
   exit_code?: number
   duration_ms?: number
+  tests_executed?: number
   image?: string
   runner?: string
   reason?: string
@@ -525,9 +545,14 @@ export interface PatchProposalSummary {
   }
   readonly_original_workspace: boolean
   auto_applied: boolean
+  allow_test_file_edits?: boolean
   passed: boolean
   tier0_report?: PatchTier0Report | null
   tier1_report?: PatchTier1Report | null
+  attempt_history?: PatchAttemptHistoryItem[]
+  tdrl_attempts?: number
+  tdrl_stopped_reason?: string
+  repo_map_sha256?: string
   apply_command_hint?: string
 }
 
@@ -760,4 +785,75 @@ export interface FieldDiscoveryReport {
     system_interfaces_added: number
     data_sources_merged: number
   }
+}
+
+export type GoldenSourceType =
+  | 'ac_run_failure'
+  | 'portal_cr_rejection'
+  | 'field_discovery_conflict'
+  | 'sla_log_anomaly'
+  | 'manual'
+
+export interface GoldenEvalCase {
+  schema_version: string
+  case_id: string
+  engagement_id: string
+  title: string
+  description: string
+  source_type: GoldenSourceType | string
+  source_ref: string
+  ac_ids: string[]
+  fingerprint_sha256: string
+  eval_case: {
+    case_id: string
+    prompt?: string
+    expected_artifacts?: Record<string, unknown>
+    assertions: Array<Record<string, unknown>>
+    seed?: number
+  }
+  compiled_sha256: string
+  created_at: string
+  created_by: string
+  active: boolean
+}
+
+export interface ShadowDiffTrajectoryDrift {
+  case_id: string
+  kind: 'tool_set_drift' | 'step_inflation' | 'new_tool_not_allowed_attempt' | string
+  added_tools?: string[]
+  removed_tools?: string[]
+  steps_before?: number
+  steps_after?: number
+}
+
+export interface ShadowDiffReport {
+  schema_version: string
+  diff_id: string
+  engagement_id: string
+  sequence?: number
+  verdict: 'IMPROVED' | 'UNCHANGED' | 'REGRESSION_BLOCKED' | string
+  regression_blocked: boolean
+  baseline_run_id: string
+  candidate_run_id: string
+  golden_case_count: number
+  evaluated_case_count: number
+  pass_rate_before: number
+  pass_rate_after: number
+  pass_rate_delta: number
+  newly_failed_cases: string[]
+  newly_fixed_cases: string[]
+  latency_delta_ms: number | null
+  token_cost_delta: number | null
+  trajectory_drift_findings: ShadowDiffTrajectoryDrift[]
+  report_sha256: string
+  created_at: string
+  created_by: string
+}
+
+export interface PatchHandoffDownloadResult {
+  filename: string
+  bytes: number
+  zip_sha256: string
+  patch_sha256: string
+  transport: 'binary_stream' | 'json_base64'
 }

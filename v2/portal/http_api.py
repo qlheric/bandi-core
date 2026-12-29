@@ -451,67 +451,15 @@ def handle_get(handler: Any) -> None:
 
 
 def attestation_view(data_dir: Path, engagement_id: str) -> dict[str, Any]:
-    """v2.3：客户侧只读脱敏治理与能力包证明（独立于 /engagement，不改动客户审批快照 SHA）。
-
-    严格白名单隔离：
-    - 仅暴露已挂载能力包标识/版本/content_sha256/requires_local_only/计数与脱敏回执统计；
-    - 严禁泄露 Rubric 正文、宿主机路径、内部员工邮箱、供应商名单、candidate_id、benchmark 或 task_catalog；
-    - l3_acceptance / dba_reviewed 如实呈现，绝不自动抬升。
-    """
-    try:
-        portal_snapshots.unpublished_payload(data_dir, engagement_id)
-    except portal_snapshots.SnapshotError as exc:
-        raise HttpError(404, "not_found", "Engagement 不存在") from exc
-
-    pm = fde_plugin_mount.summarize_plugin_mount(data_dir, engagement_id)
-    profile = fde_vendor_gov.load_operating_profile(data_dir, engagement_id)
-    receipts = fde_ext_receipts.summarize_external_receipts(data_dir, engagement_id)
-
-    sanitized_plugins = [
-        {
-            "plugin_id": str(item.get("plugin_id") or ""),
-            "version": str(item.get("version") or ""),
-            "plugin_kind": str(item.get("plugin_kind") or ""),
-            "content_sha256": str(item.get("content_sha256") or ""),
-            "requires_local_only": bool(item.get("requires_local_only")),
-            "rubrics_count": int(item.get("rubrics_count") or 0),
-        }
-        for item in (pm.get("plugins") or [])
-        if isinstance(item, Mapping)
-    ]
-    return {
-        "schema_version": "1.0",
-        "engagement_id": engagement_id,
-        "compliance_profile": str(profile.get("compliance_profile") or "standard"),
-        "plugin_mount": {
-            "status": str(pm.get("status") or "none"),
-            "active_bundle_sha256": str(pm.get("active_bundle_sha256") or ""),
-            "trust_tier": str(pm.get("trust_tier") or ""),
-            "requires_local_only": bool(pm.get("requires_local_only")),
-            "allowed_data_levels": [str(x) for x in (pm.get("allowed_data_levels") or [])],
-            "rubrics_count": int(pm.get("rubrics_count") or 0),
-            "redlines_count": int(pm.get("redlines_count") or 0),
-            "plugins": sanitized_plugins,
-        },
-        "receipts_attestation": {
-            "status": str(receipts.get("status") or "ok"),
-            "data_quality_count": int(receipts.get("data_quality_count") or 0),
-            "data_quality_blocking_count": int(receipts.get("data_quality_blocking_count") or 0),
-            "tool_run_count": int(receipts.get("tool_run_count") or 0),
-            "verified_tool_run_count": int(receipts.get("verified_tool_run_count") or 0),
-            "tool_run_blocking_count": int(receipts.get("tool_run_blocking_count") or 0),
-            "l3_acceptance": bool(receipts.get("l3_acceptance", False)),
-            "dba_reviewed": bool(receipts.get("dba_reviewed", False)),
-        },
-        "delivery_verification_attestation": _delivery_verification_attestation(data_dir, engagement_id),
-    }
-
-
-def _delivery_verification_attestation(data_dir: Path, engagement_id: str) -> dict[str, Any]:
-    """独立聚合甲方验证与 Shadow-Diff 脱敏铁证（绝不泄源码/diff/宿主机路径，且 0 改动 engagement 快照）。"""
-    from v2.fde import golden_eval as fde_golden_mod
-
-    return fde_golden_mod.build_portal_delivery_verification_attestation(data_dir, engagement_id)
+    """v2.3/v4.2：客户侧只读脱敏治理、能力包与交付验真证明（委托 http_support，独立于 /engagement 快照）。"""
+    return portal_http_support.build_attestation_view(
+        data_dir,
+        engagement_id,
+        portal_snapshots_mod=portal_snapshots,
+        fde_plugin_mount_mod=fde_plugin_mount,
+        fde_vendor_gov_mod=fde_vendor_gov,
+        fde_ext_receipts_mod=fde_ext_receipts,
+    )
 
 
 def _dispatch_get(handler: Any, parts: list[str], query: Mapping[str, list[str]]) -> None:
