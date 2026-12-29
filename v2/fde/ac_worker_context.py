@@ -222,6 +222,10 @@ def _execution_core(record: Mapping[str, Any]) -> dict[str, Any]:
         core["execution_bundle_sha256"] = str(record.get("execution_bundle_sha256") or "")
     if record.get("patch_proposal"):
         core["patch_proposal"] = record.get("patch_proposal")
+    if record.get("parent_run_id"):
+        core["parent_run_id"] = str(record.get("parent_run_id") or "")
+        core["takeover_kind"] = str(record.get("takeover_kind") or "")
+        core["patch_author_actor"] = str(record.get("patch_author_actor") or "")
     return core
 
 

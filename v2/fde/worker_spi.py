@@ -123,6 +123,8 @@ class WorkerTaskSpec:
     max_repair_rounds: int = 2
     allow_test_file_edits: bool = False
     repo_map_sha256: str = ""
+    patch_strategy: str = "auto"
+    parent_run_context: str = ""
 
 
 @dataclass
@@ -673,6 +675,7 @@ class LocalPatchProposalAdapter:
         tool_trace: list[dict[str, Any]] = []
         raw_model_out = ""
         edits_or_raw: Any = None
+        multifile_focus_meta: dict[str, Any] | None = None
 
         if spec.patch_edits:
             edits_or_raw = list(spec.patch_edits)
@@ -691,6 +694,8 @@ class LocalPatchProposalAdapter:
             tool_trace.append({"tool": "patch_edits_direct", "count": len(edits_or_raw)})
         else:
             baseline_red_section = ""
+            multifile_section = ""
+            raw_red_for_focus = ""
             if (
                 bool(spec.run_docker_tests)
                 and max(0, min(2, int(spec.max_repair_rounds))) > 0
@@ -714,6 +719,7 @@ class LocalPatchProposalAdapter:
                         from . import edge_bridge as _eb
 
                         raw_red = str(base_t1.get("output_excerpt") or "")
+                        raw_red_for_focus = raw_red
                         tail_red = raw_red[-1600:] if len(raw_red) > 1600 else raw_red
                         clean_red = _eb.neutralize_high_risk_text(
                             sanitize_slice(tail_red, max_len=1600)
@@ -740,6 +746,34 @@ class LocalPatchProposalAdapter:
                 finally:
                     _shutil.rmtree(base_tmp, ignore_errors=True)
 
+            # 按需跨文件 1-Hop 聚焦切片（单文件默认 Fast-Path 0 开销；多文件失败或 planned_multifile 时注入精确原文）
+            from . import patch_multifile as _pmf
+
+            mf_ctx = _pmf.build_focused_multifile_context(
+                ws_path,
+                traceback_text=raw_red_for_focus + "\n" + str(spec.parent_run_context or ""),
+                strategy=spec.patch_strategy,
+            )
+            if mf_ctx.get("triggered"):
+                multifile_section = str(mf_ctx.get("prompt_section") or "")
+                multifile_focus_meta = {
+                    "triggered": True,
+                    "reason": str(mf_ctx.get("reason") or ""),
+                    "focus_files": list(mf_ctx.get("focus_files") or []),
+                }
+                _emit(
+                    emit_event,
+                    {
+                        "type": "tool.result",
+                        "phase": "multifile_1hop_focus",
+                        "step_index": 1,
+                        "step_total": 4,
+                        "tool": "patch_multifile",
+                        "title": f"跨文件 1-Hop 聚焦已提取 {len(multifile_focus_meta['focus_files'])} 个关联源码原文",
+                        "output_slice": ", ".join(multifile_focus_meta["focus_files"]),
+                    },
+                )
+
             patch_protocol_guide = (
                 "\n\n## 补丁提案输出协议（R3 严格只读原仓）\n"
                 "请先用 read_file 核对需要修改的源码文件原文（不要对 .py/.mjs/.ts 源码调用 check_json_file），读完后立即按以下任一格式输出精准补丁（推荐 SEARCH/REPLACE 块格式，避免 JSON 转义错误；不要手写 unified diff 行号）：\n"
@@ -759,7 +793,9 @@ class LocalPatchProposalAdapter:
             prompt_full = (
                 spec.context_prompt
                 + (f"\n\n## 补充任务指令\n{spec.instruction}" if spec.instruction else "")
+                + (f"\n\n{spec.parent_run_context}" if spec.parent_run_context else "")
                 + baseline_red_section
+                + multifile_section
                 + patch_protocol_guide
             )
             _emit(
@@ -984,10 +1020,27 @@ class LocalPatchProposalAdapter:
                             max_len=1800,
                         )
                     )
+                    from . import patch_multifile as _pmf_retry
+
+                    retry_mf = _pmf_retry.build_focused_multifile_context(
+                        ws_path,
+                        traceback_text=raw_t1_out,
+                        strategy="planned_multifile",
+                        force_focus=True,
+                        seed_files=list(current_proposal.get("changed_files") or []),
+                    )
+                    retry_focus_block = str(retry_mf.get("prompt_section") or "")
+                    if retry_mf.get("triggered"):
+                        multifile_focus_meta = {
+                            "triggered": True,
+                            "reason": str(retry_mf.get("reason") or "tdrl_focus"),
+                            "focus_files": list(retry_mf.get("focus_files") or []),
+                        }
                     feedback_msg = (
                         f"上一轮补丁（patch={p_sha[:12]}）通过了 Tier-0，但在隔离 Docker 测试中失败：\n"
                         f"<test_failure_trace>\n{tb_clean}\n</test_failure_trace>\n"
-                        "请结合失败堆栈定位真正业务 Bug，严禁修改测试文件，重新输出完整修复后的 JSON 补丁。"
+                        + retry_focus_block
+                        + "\n请结合失败堆栈与精确源码定位真正业务 Bug，严禁修改测试文件，重新输出完整修复后的 SEARCH/REPLACE 补丁。"
                     )
                 else:
                     break
@@ -1142,6 +1195,8 @@ class LocalPatchProposalAdapter:
             "repo_map_sha256": str(spec.repo_map_sha256 or ""),
             "apply_command_hint": proposal["apply_command_hint"],
         }
+        if multifile_focus_meta is not None:
+            patch_meta["multifile_focus"] = multifile_focus_meta
         status = "completed" if proposal["passed"] else "failed"
         handle.status = status
         handle.finished_at = _now_iso()

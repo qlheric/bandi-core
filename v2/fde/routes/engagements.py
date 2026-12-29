@@ -699,6 +699,173 @@ async def export_patch_handoff_pack_route(
     )
 
 
+@router.post(
+    "/engagements/{engagement_id}/ac-runs/{run_id}/patch/takeover",
+    summary="人工 FDE 接管失败/半成品补丁（不可变子 run + 强制重走双层验真 + 绑定 patch_author_actor 防自批）",
+)
+async def takeover_ac_run_patch_route(
+    engagement_id: str,
+    run_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_write_actor),
+) -> Response:
+    from v2.fde import ac_worker as fde_ac_worker_mod, patch_takeover as fde_takeover_mod
+
+    if not fde_v20._is_safe_segment(engagement_id) or not fde_v20._is_safe_segment(run_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 或 run_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    data = await deps.read_json_body_bounded(request, max_bytes=2 * 1024 * 1024)
+    app = deps.get_fde_app(request)
+    action = "fde.ac_run.patch.takeover"
+    started = time.monotonic()
+
+    def _run() -> dict[str, Any]:
+        wlog = app.get_write_log()
+        entry_id = wlog.append(
+            action,
+            actor=actor.actor_label,
+            target={"engagement_id": engagement_id[:120], "parent_run_id": run_id[:64]},
+            result=deps._WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        try:
+            allow_test_edits = fde_v20._resolve_allow_test_file_edits(
+                actor, data.get("allow_test_file_edits"), fde_ac_worker_mod.AcWorkerError
+            )
+            ws = fde_v20._resolve_http_jailed_dir(
+                Path(app.data_dir),
+                engagement_id,
+                data.get("workspace"),
+                allow_empty=False,
+                err_cls=fde_ac_worker_mod.AcWorkerError,
+            )
+            res = fde_takeover_mod.takeover_ac_run_patch(
+                Path(app.data_dir),
+                engagement_id,
+                run_id,
+                workspace=ws,  # type: ignore[arg-type]
+                actor=deps.authenticated_actor_identity(actor),
+                patch_edits=data.get("patch_edits"),
+                raw_patch_text=str(data.get("raw_patch_text") or ""),
+                instruction=str(data.get("instruction") or ""),
+                run_docker_tests=fde_v20._parse_bool(data.get("run_docker_tests"), default=False),
+                docker_runner=str(data.get("docker_runner") or "unittest"),
+                docker_test_targets=(
+                    [str(x) for x in data.get("docker_test_targets")]
+                    if isinstance(data.get("docker_test_targets"), list)
+                    else ()
+                ),
+                allow_test_file_edits=allow_test_edits,
+            )
+        except fde_ac_worker_mod.AcWorkerError as exc:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", exc.code)
+            status = common_mod.FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+            raise deps.NativeHttpError(status, exc.code, str(exc)) from None
+        except Exception:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", "internal_error")
+            raise
+        deps.finish_write_log_sync(
+            app,
+            entry_id,
+            action,
+            actor,
+            started,
+            deps._WRITE_LOG_MODULE.RESULT_OK,
+            None,
+            after={"run_id": res["ac_run"]["run_id"], "parent_run_id": run_id[:64], "status": res["ac_run"]["status"]},
+        )
+        return res
+
+    result = await anyio.to_thread.run_sync(_run)
+    return deps.fde_json_response(request, 201, result)
+
+
+@router.post(
+    "/engagements/{engagement_id}/ac-runs/{run_id}/patch/escalate",
+    summary="切换更强本地隔离模型续跑失败补丁（继承父 run 诊断与 1-hop 跨文件聚焦，严守 L2/L3 本地隔离）",
+)
+async def escalate_ac_run_patch_route(
+    engagement_id: str,
+    run_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_write_actor),
+) -> Response:
+    from v2.fde import ac_worker as fde_ac_worker_mod, patch_takeover as fde_takeover_mod
+
+    if not fde_v20._is_safe_segment(engagement_id) or not fde_v20._is_safe_segment(run_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 或 run_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    data = await deps.read_json_body_bounded(request, max_bytes=1024 * 1024)
+    app = deps.get_fde_app(request)
+    action = "fde.ac_run.patch.escalate"
+    started = time.monotonic()
+
+    def _run() -> dict[str, Any]:
+        wlog = app.get_write_log()
+        entry_id = wlog.append(
+            action,
+            actor=actor.actor_label,
+            target={"engagement_id": engagement_id[:120], "parent_run_id": run_id[:64]},
+            result=deps._WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        try:
+            allow_test_edits = fde_v20._resolve_allow_test_file_edits(
+                actor, data.get("allow_test_file_edits"), fde_ac_worker_mod.AcWorkerError
+            )
+            ws = fde_v20._resolve_http_jailed_dir(
+                Path(app.data_dir),
+                engagement_id,
+                data.get("workspace"),
+                allow_empty=False,
+                err_cls=fde_ac_worker_mod.AcWorkerError,
+            )
+            res = fde_takeover_mod.escalate_ac_run_patch(
+                Path(app.data_dir),
+                engagement_id,
+                run_id,
+                workspace=ws,  # type: ignore[arg-type]
+                actor=deps.authenticated_actor_identity(actor),
+                target_executor=str(data.get("target_executor") or ""),
+                pinned_agent_id=str(data.get("pinned_agent_id") or ""),
+                instruction=str(data.get("instruction") or ""),
+                patch_strategy=str(data.get("patch_strategy") or "planned_multifile"),
+                run_docker_tests=fde_v20._parse_bool(data.get("run_docker_tests"), default=False),
+                docker_runner=str(data.get("docker_runner") or "unittest"),
+                docker_test_targets=(
+                    [str(x) for x in data.get("docker_test_targets")]
+                    if isinstance(data.get("docker_test_targets"), list)
+                    else ()
+                ),
+                max_repair_rounds=fde_v20._parse_int(
+                    data.get("max_repair_rounds"), "max_repair_rounds", default=2, low=0, high=2, err_cls=fde_ac_worker_mod.AcWorkerError
+                ),
+                max_steps=fde_v20._parse_int(
+                    data.get("max_steps"), "max_steps", default=6, low=2, high=12, err_cls=fde_ac_worker_mod.AcWorkerError
+                ),
+                allow_test_file_edits=allow_test_edits,
+            )
+        except fde_ac_worker_mod.AcWorkerError as exc:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", exc.code)
+            status = common_mod.FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+            raise deps.NativeHttpError(status, exc.code, str(exc)) from None
+        except Exception:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", "internal_error")
+            raise
+        deps.finish_write_log_sync(
+            app,
+            entry_id,
+            action,
+            actor,
+            started,
+            deps._WRITE_LOG_MODULE.RESULT_OK,
+            None,
+            after={"run_id": res["ac_run"]["run_id"], "parent_run_id": run_id[:64], "status": res["ac_run"]["status"]},
+        )
+        return res
+
+    result = await anyio.to_thread.run_sync(_run)
+    return deps.fde_json_response(request, 201, result)
+
+
 @router.get(
     "/engagements/{engagement_id}/golden-cases",
     summary="列出并密码学验真项目的全部黄金回归用例（v4.2.0 Wave 2）",

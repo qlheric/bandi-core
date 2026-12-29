@@ -469,11 +469,16 @@ def build_patch_handoff_pack(
             "跨家族签收门禁拦截：复核记录未标记 cross_family_verified=True，禁止导出离线交接包",
         )
     dispatched_by = str(record.get("dispatched_by") or "").strip()
+    patch_author = str(record.get("patch_author_actor") or "").strip()
     reviewed_by = str(review.get("reviewer_actor") or review.get("reviewed_by") or "").strip()
-    if not reviewed_by or (dispatched_by and change_quota_realism._same_identity(reviewed_by, dispatched_by)):
+    if (
+        not reviewed_by
+        or (dispatched_by and change_quota_realism._same_identity(reviewed_by, dispatched_by))
+        or (patch_author and change_quota_realism._same_identity(reviewed_by, patch_author))
+    ):
         raise error_cls(  # type: ignore[call-arg]
             "sod_violation",
-            "双人四眼（SoD）拦截：补丁签收人与派单构建人相同（含别名归一化）或缺失，禁止导出离线交接包",
+            "双人四眼（SoD）拦截：补丁签收人与派单构建人或 HITL 补丁编写人相同（含别名归一化）或缺失，禁止导出离线交接包",
         )
 
     # 权威事件账交叉核验（对齐 promote_ac_run_to_evidence，防单改 ac_run JSON 自证通过）
@@ -556,6 +561,8 @@ def build_patch_handoff_pack(
         "tier1_report": tier1,
         "attempt_history": list(patch_view.get("attempt_history") or []),
         "repo_map_sha256": str(patch_view.get("repo_map_sha256") or ""),
+        "parent_run_id": str(record.get("parent_run_id") or ""),
+        "takeover_kind": str(record.get("takeover_kind") or ""),
     }
 
     ai_rev = record.get("ai_review") if isinstance(record.get("ai_review"), Mapping) else {}

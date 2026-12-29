@@ -1348,6 +1348,101 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
         )
         return True
 
+    if len(sub) == 3 and sub[1] == "patch" and sub[2] == "takeover":
+        rid = urllib.parse.unquote(sub[0])
+        if not _is_safe_segment(rid):
+            handler._send_coded_error(400, "invalid", "run_id 非法")
+            return True
+        from v2.fde import patch_takeover as fde_takeover_mod
+
+        run_logged_write(
+            handler,
+            "fde.ac_run.patch.takeover",
+            {"engagement_id": eid[:120], "parent_run_id": rid[:64]},
+            domain_errors=errs,
+            fn=lambda ctx: fde_takeover_mod.takeover_ac_run_patch(
+                Path(handler.app.data_dir),
+                eid,
+                rid,
+                workspace=_resolve_http_jailed_dir(
+                    Path(handler.app.data_dir),
+                    eid,
+                    data.get("workspace"),
+                    allow_empty=False,
+                    err_cls=fde_ac_worker_mod.AcWorkerError,
+                ),  # type: ignore[arg-type]
+                actor=_authenticated_actor(ctx),
+                patch_edits=data.get("patch_edits"),
+                raw_patch_text=str(data.get("raw_patch_text") or ""),
+                instruction=str(data.get("instruction") or ""),
+                run_docker_tests=_parse_bool(data.get("run_docker_tests"), default=False),
+                docker_runner=str(data.get("docker_runner") or "unittest"),
+                docker_test_targets=(
+                    [str(x) for x in data.get("docker_test_targets")]
+                    if isinstance(data.get("docker_test_targets"), list)
+                    else ()
+                ),
+                allow_test_file_edits=_resolve_allow_test_file_edits(
+                    ctx, data.get("allow_test_file_edits"), fde_ac_worker_mod.AcWorkerError
+                ),
+            ),
+            after_fn=lambda res: {"run_id": res["ac_run"]["run_id"], "parent_run_id": rid[:64], "status": res["ac_run"]["status"]},
+            response_fn=lambda res: res,
+            ok_status=201,
+        )
+        return True
+
+    if len(sub) == 3 and sub[1] == "patch" and sub[2] == "escalate":
+        rid = urllib.parse.unquote(sub[0])
+        if not _is_safe_segment(rid):
+            handler._send_coded_error(400, "invalid", "run_id 非法")
+            return True
+        from v2.fde import patch_takeover as fde_takeover_mod
+
+        run_logged_write(
+            handler,
+            "fde.ac_run.patch.escalate",
+            {"engagement_id": eid[:120], "parent_run_id": rid[:64]},
+            domain_errors=errs,
+            fn=lambda ctx: fde_takeover_mod.escalate_ac_run_patch(
+                Path(handler.app.data_dir),
+                eid,
+                rid,
+                workspace=_resolve_http_jailed_dir(
+                    Path(handler.app.data_dir),
+                    eid,
+                    data.get("workspace"),
+                    allow_empty=False,
+                    err_cls=fde_ac_worker_mod.AcWorkerError,
+                ),  # type: ignore[arg-type]
+                actor=_authenticated_actor(ctx),
+                target_executor=str(data.get("target_executor") or ""),
+                pinned_agent_id=str(data.get("pinned_agent_id") or ""),
+                instruction=str(data.get("instruction") or ""),
+                patch_strategy=str(data.get("patch_strategy") or "planned_multifile"),
+                run_docker_tests=_parse_bool(data.get("run_docker_tests"), default=False),
+                docker_runner=str(data.get("docker_runner") or "unittest"),
+                docker_test_targets=(
+                    [str(x) for x in data.get("docker_test_targets")]
+                    if isinstance(data.get("docker_test_targets"), list)
+                    else ()
+                ),
+                max_repair_rounds=_parse_int(
+                    data.get("max_repair_rounds"), "max_repair_rounds", default=2, low=0, high=2, err_cls=fde_ac_worker_mod.AcWorkerError
+                ),
+                max_steps=_parse_int(
+                    data.get("max_steps"), "max_steps", default=6, low=2, high=12, err_cls=fde_ac_worker_mod.AcWorkerError
+                ),
+                allow_test_file_edits=_resolve_allow_test_file_edits(
+                    ctx, data.get("allow_test_file_edits"), fde_ac_worker_mod.AcWorkerError
+                ),
+            ),
+            after_fn=lambda res: {"run_id": res["ac_run"]["run_id"], "parent_run_id": rid[:64], "status": res["ac_run"]["status"]},
+            response_fn=lambda res: res,
+            ok_status=201,
+        )
+        return True
+
     if len(sub) == 2 and sub[1] == "promote":
         rid = urllib.parse.unquote(sub[0])
         if not _is_safe_segment(rid):

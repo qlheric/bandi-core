@@ -2791,6 +2791,53 @@
         "test_bandi_cli_packaged_non_editable_and_zero_eager_v2_imports",
         "test_install_scripts_dockerfile_locked_cdp_macos_paths_and_ci_macos_job"
       ]
+    },
+    {
+      "id": "R-FDE-V43-WAVE2-MULTIFILE-HITL-GIT-APPLY",
+      "text": "v4.3.0 Wave 2 跨文件 1-Hop 聚焦切片与分治修补（Fast-Path 零开销）、不可变父子谱系 HITL 人工补丁接管与异构模型升级续跑（0 新状态机、0 新 PG 表、强制重验、铁血四眼 SoD 防接管者自批、L2/L3 严拒云端升级）及 bandi apply-pack --git-branch/--worktree 安全落地（Rust 验签前置、防 .git/hooks RCE、净仓校验与自动回滚）",
+      "refs": [
+        {
+          "file": "v2/fde/patch_multifile.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/patch_takeover.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/patch_git_apply.py",
+          "line": 1
+        },
+        {
+          "file": "v2/fde/worker_spi.py",
+          "line": 700
+        },
+        {
+          "file": "v2/fde/ac_worker_review.py",
+          "line": 85
+        },
+        {
+          "file": "v2/fde/patch_handoff_pack.py",
+          "line": 465
+        },
+        {
+          "file": "v2/fde/routes/engagements.py",
+          "line": 700
+        },
+        {
+          "file": "v2/console/fde_routes_v20.py",
+          "line": 1340
+        },
+        {
+          "file": "v2/bandi_cli.py",
+          "line": 370
+        }
+      ],
+      "testIds": [
+        "test_multifile_1hop_focus_fast_path_vs_triggered_and_secret_exclusion",
+        "test_hitl_takeover_immutable_lineage_strict_sod_and_model_escalation",
+        "test_bandi_apply_pack_git_branch_worktree_hooks_guard_and_rollback"
+      ]
     }
   ]
 }

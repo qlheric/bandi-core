@@ -476,6 +476,32 @@ def _cmd_shadow_diff(args: argparse.Namespace) -> int:
         return 2
 
 
+def _cmd_apply_pack(args: argparse.Namespace) -> int:
+    from v2.fde import patch_git_apply
+
+    try:
+        res = patch_git_apply.apply_patch_handoff_pack_to_git(
+            Path(args.pack_zip),
+            Path(args.target_repo),
+            git_branch=str(args.git_branch or ""),
+            worktree_dir=Path(args.worktree) if str(args.worktree or "").strip() else None,
+            prefer_rust=True,
+        )
+    except patch_git_apply.PatchGitApplyError as exc:
+        err = {"ok": False, "code": exc.code, "message": str(exc)}
+        print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi apply-pack] 失败 ({exc.code}): {exc}")
+        return 2
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[bandi apply-pack] OK branch={res['git_branch']} "
+            f"files={len(res['applied_files'])} engine={res['verification_engine']} "
+            f"worktree={res['worktree_dir'] or 'in-place'}"
+        )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="bandi", description="Bandi FDE 统一启动与现场运维 CLI（v4.3.0）")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -559,6 +585,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_sd.add_argument("--actor", default="fde-cli@local")
     p_sd.add_argument("--json", action="store_true", default=False)
 
+    p_ap = sub.add_parser("apply-pack", help="离线验签补丁交接包并安全落地至全新 Git 分支或隔离 Worktree（防钩子 RCE + 自动回滚）")
+    p_ap.add_argument("pack_zip", help="已签收的 patch-handoff-pack ZIP 路径")
+    p_ap.add_argument("--target-repo", required=True, help="目标 Git 仓库目录")
+    p_ap.add_argument("--git-branch", required=True, help="新建目标分支名（绝不覆盖已有分支）")
+    p_ap.add_argument("--worktree", default="", help="可选隔离 Git Worktree 路径（主工作区 0 字节改动）")
+    p_ap.add_argument("--json", action="store_true", default=False)
+
     p_fde = sub.add_parser("fde", help="转发至班底 FDE 交付主干子命令（懒加载，零全仓导入开销）")
     p_fde.add_argument("fde_args", nargs=argparse.REMAINDER, help="传给 scripts/fde.py 的子命令与参数")
 
@@ -594,6 +627,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_golden(args)
     if args.command == "shadow-diff":
         return _cmd_shadow_diff(args)
+    if args.command == "apply-pack":
+        return _cmd_apply_pack(args)
     return 1
 
 

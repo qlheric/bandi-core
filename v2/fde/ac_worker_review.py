@@ -95,6 +95,12 @@ def review_ac_run(
                 "self_review_forbidden",
                 f"SoD 红线：复核人 {clean_actor} 不可与派单人 {dispatched_by} 同人或同别名",
             )
+        patch_author = str(record.get("patch_author_actor") or "").strip()
+        if patch_author and change_quota_realism._same_identity(clean_actor, patch_author):
+            raise AcWorkerError(
+                "self_review_forbidden",
+                f"SoD 红线：复核人 {clean_actor} 不可与 HITL 补丁接管编写人 {patch_author} 同人或同别名",
+            )
 
         builder_family = str(record.get("builder_model_family") or "").strip()
         try:
