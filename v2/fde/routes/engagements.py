@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Mapping
 
 import anyio
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -697,6 +697,271 @@ async def export_patch_handoff_pack_route(
             }
         },
     )
+
+
+@router.get(
+    "/engagements/{engagement_id}/golden-cases",
+    summary="列出并密码学验真项目的全部黄金回归用例（v4.2.0 Wave 2）",
+)
+async def list_golden_cases_route(
+    engagement_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_read_actor),
+) -> Response:
+    from v2.fde import golden_eval as fde_golden_mod
+
+    if not fde_v20._is_safe_segment(engagement_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    app = deps.get_fde_app(request)
+    try:
+        cases = await anyio.to_thread.run_sync(
+            lambda: fde_golden_mod.list_golden_cases(Path(app.data_dir), engagement_id)
+        )
+    except fde_golden_mod.GoldenEvalError as exc:
+        status = common_mod.FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        return deps.fde_error_response(request, status, exc.code, str(exc))
+    return deps.fde_json_response(request, 200, {"golden_cases": cases, "count": len(cases)})
+
+
+@router.post(
+    "/engagements/{engagement_id}/golden-cases",
+    summary="手工登记一条富确定性黄金回归用例（带脱敏、幂等指纹与 compiled_sha256）",
+)
+async def create_golden_case_route(
+    engagement_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_write_actor),
+) -> Response:
+    from v2.fde import golden_eval as fde_golden_mod
+
+    if not fde_v20._is_safe_segment(engagement_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    data = await deps.read_json_body_bounded(request, max_bytes=1024 * 1024)
+    app = deps.get_fde_app(request)
+    action = "fde.golden_case.create"
+    started = time.monotonic()
+
+    def _create() -> dict[str, Any]:
+        wlog = app.get_write_log()
+        entry_id = wlog.append(
+            action,
+            actor=actor.actor_label,
+            target={"engagement_id": engagement_id[:120]},
+            result=deps._WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        try:
+            res = fde_golden_mod.create_golden_case(
+                Path(app.data_dir),
+                engagement_id,
+                title=data.get("title", ""),
+                assertions=data.get("assertions") or (),
+                case_id=data.get("case_id", ""),
+                description=data.get("description", ""),
+                source_type=data.get("source_type", "manual"),
+                source_ref=data.get("source_ref", ""),
+                ac_ids=data.get("ac_ids") or (),
+                artifacts=data.get("artifacts") if isinstance(data.get("artifacts"), Mapping) else None,
+                actor=deps.authenticated_actor_identity(actor),
+            )
+        except fde_golden_mod.GoldenEvalError as exc:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", exc.code)
+            status = common_mod.FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+            raise deps.NativeHttpError(status, exc.code, str(exc)) from None
+        except OSError:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", "io_error")
+            raise deps.NativeHttpError(500, "io_error", "写入失败") from None
+        except Exception:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", "internal_error")
+            raise
+        deps.finish_write_log_sync(
+            app,
+            entry_id,
+            action,
+            actor,
+            started,
+            deps._WRITE_LOG_MODULE.RESULT_OK,
+            None,
+            after={"case_id": res["golden_case"]["case_id"], "idempotent": bool(res.get("idempotent"))},
+        )
+        return res
+
+    result = await anyio.to_thread.run_sync(_create)
+    return deps.fde_json_response(request, 201, result)
+
+
+@router.post(
+    "/engagements/{engagement_id}/golden-cases/compile",
+    summary="从 4 类真实失败来源一键自动编译脱敏黄金回归用例（ac_run_failure / portal_cr_rejection / field_discovery_conflict / sla_log_anomaly）",
+)
+async def compile_golden_case_route(
+    engagement_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_write_actor),
+) -> Response:
+    from v2.fde import golden_eval as fde_golden_mod
+
+    if not fde_v20._is_safe_segment(engagement_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    data = await deps.read_json_body_bounded(request, max_bytes=1024 * 1024)
+    app = deps.get_fde_app(request)
+    action = "fde.golden_case.compile"
+    started = time.monotonic()
+
+    def _compile() -> dict[str, Any]:
+        wlog = app.get_write_log()
+        entry_id = wlog.append(
+            action,
+            actor=actor.actor_label,
+            target={"engagement_id": engagement_id[:120], "source_type": str(data.get("source_type") or "")[:48]},
+            result=deps._WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        try:
+            res = fde_golden_mod.compile_golden_case_from_failure(
+                Path(app.data_dir),
+                engagement_id,
+                source_type=data.get("source_type", ""),
+                source_id=data.get("source_id", ""),
+                target_path=data.get("target_path", ""),
+                forbidden_text=data.get("forbidden_text", ""),
+                forbidden_pattern=data.get("forbidden_pattern", ""),
+                metric_path=data.get("metric_path", ""),
+                max_threshold=data.get("max_threshold"),
+                min_threshold=data.get("min_threshold"),
+                title=data.get("title", ""),
+                description=data.get("description", ""),
+                actor=deps.authenticated_actor_identity(actor),
+            )
+        except fde_golden_mod.GoldenEvalError as exc:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", exc.code)
+            status = common_mod.FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+            raise deps.NativeHttpError(status, exc.code, str(exc)) from None
+        except OSError:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", "io_error")
+            raise deps.NativeHttpError(500, "io_error", "写入失败") from None
+        except Exception:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", "internal_error")
+            raise
+        deps.finish_write_log_sync(
+            app,
+            entry_id,
+            action,
+            actor,
+            started,
+            deps._WRITE_LOG_MODULE.RESULT_OK,
+            None,
+            after={
+                "case_id": res["golden_case"]["case_id"],
+                "source_type": res["golden_case"]["source_type"],
+                "idempotent": bool(res.get("idempotent")),
+            },
+        )
+        return res
+
+    result = await anyio.to_thread.run_sync(_compile)
+    return deps.fde_json_response(request, 201, result)
+
+
+@router.get(
+    "/engagements/{engagement_id}/shadow-diffs",
+    summary="列出并密码学验真项目的全部盲态影子对比（Shadow-Diff）报告",
+)
+async def list_shadow_diffs_route(
+    engagement_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_read_actor),
+) -> Response:
+    from v2.fde import golden_eval as fde_golden_mod
+
+    if not fde_v20._is_safe_segment(engagement_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    app = deps.get_fde_app(request)
+    try:
+        diffs = await anyio.to_thread.run_sync(
+            lambda: fde_golden_mod.list_shadow_diffs(Path(app.data_dir), engagement_id)
+        )
+    except fde_golden_mod.GoldenEvalError as exc:
+        status = common_mod.FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+        return deps.fde_error_response(request, status, exc.code, str(exc))
+    return deps.fde_json_response(request, 200, {"shadow_diffs": diffs, "count": len(diffs)})
+
+
+@router.post(
+    "/engagements/{engagement_id}/shadow-diffs",
+    summary="执行盲态影子回归对比（5 维账本：通过率/新增失败阻断/耗时/Token/轨迹漂移）",
+)
+async def run_shadow_diff_route(
+    engagement_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_write_actor),
+) -> Response:
+    from v2.fde import golden_eval as fde_golden_mod
+
+    if not fde_v20._is_safe_segment(engagement_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    data = await deps.read_json_body_bounded(request, max_bytes=1024 * 1024)
+    app = deps.get_fde_app(request)
+    action = "fde.shadow_diff.run"
+    started = time.monotonic()
+
+    def _run_diff() -> dict[str, Any]:
+        wlog = app.get_write_log()
+        entry_id = wlog.append(
+            action,
+            actor=actor.actor_label,
+            target={"engagement_id": engagement_id[:120], "baseline_run_id": str(data.get("baseline_run_id") or "")[:64]},
+            result=deps._WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        try:
+            ws = fde_v20._resolve_http_jailed_dir(
+                Path(app.data_dir),
+                engagement_id,
+                data.get("candidate_workspace") or data.get("workspace"),
+                allow_empty=True,
+                err_cls=fde_golden_mod.GoldenEvalError,
+            )
+            res = fde_golden_mod.run_shadow_diff(
+                Path(app.data_dir),
+                engagement_id,
+                baseline_run_id=data.get("baseline_run_id", ""),
+                candidate_run_id=data.get("candidate_run_id", ""),
+                candidate_workspace=ws,
+                suite_name=str(data.get("suite_name") or "golden-shadow-diff"),
+                diff_id=str(data.get("diff_id") or ""),
+                actor=deps.authenticated_actor_identity(actor),
+            )
+        except fde_golden_mod.GoldenEvalError as exc:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", exc.code)
+            status = common_mod.FDE_WRITE_HTTP_STATUS.get(exc.code, 400)
+            raise deps.NativeHttpError(status, exc.code, str(exc)) from None
+        except OSError:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", "io_error")
+            raise deps.NativeHttpError(500, "io_error", "写入失败") from None
+        except Exception:
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", "internal_error")
+            raise
+        deps.finish_write_log_sync(
+            app,
+            entry_id,
+            action,
+            actor,
+            started,
+            deps._WRITE_LOG_MODULE.RESULT_OK,
+            None,
+            after={
+                "diff_id": res["shadow_diff"]["diff_id"],
+                "verdict": res["shadow_diff"]["verdict"],
+                "regression_blocked": bool(res["shadow_diff"]["regression_blocked"]),
+            },
+        )
+        return res
+
+    result = await anyio.to_thread.run_sync(_run_diff)
+    return deps.fde_json_response(request, 201, result)
 
 
 __all__ = ["router"]

@@ -28,7 +28,7 @@ from v2.eval import runner as eval_runner
 from v2.portal import notifier as portal_notifier
 from v2.portal import readiness as portal_readiness
 
-from . import eval_evidence, state_io, store, value_operate
+from . import eval_evidence, golden_eval, state_io, store, value_operate
 from .fs_lock import atomic_write_json, atomic_write_text, process_file_lock
 
 PATROL_SCHEMA_VERSION = "0.9.0"
@@ -404,6 +404,15 @@ def run_engagement_patrol(
         except Exception:  # noqa: BLE001 - readiness 异常不可视作无逾期，显式记入告警原因
             drift_reasons.append("readiness_unavailable")
 
+        try:
+            gs_summary = golden_eval.summarize_golden_and_shadow_diff(Path(data_dir), eid)
+            if gs_summary.get("status") == "corrupt":
+                drift_reasons.append("golden_eval_corrupt")
+            elif gs_summary.get("regression_blocked"):
+                drift_reasons.append("shadow_diff_regression_blocked")
+        except Exception:  # noqa: BLE001 - 黄金影子回归子系统异常显式记入告警，不静默放行
+            drift_reasons.append("golden_eval_unavailable")
+
         status = "alert" if drift_reasons else "healthy"
         should_notify = bool(cfg.get("notify_on_alert", True)) if notify is None else bool(notify)
 
@@ -601,19 +610,21 @@ def summarize_patrol(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         }
     latest = rows[-1] if rows else None
     alert_active = bool(latest and latest.get("status") == "alert")
+    golden_shadow = golden_eval.summarize_golden_and_shadow_diff(Path(data_dir), eid)
     if cfg_status == "none" or cfg is None:
         return {
             "configured": False,
             "enabled": False,
-            "status": "alert" if alert_active else "none",
+            "status": "alert" if (alert_active or golden_shadow.get("regression_blocked")) else "none",
             "schedule": "",
             "suite_name": "",
             "run_count": len(rows),
-            "alert_active": alert_active,
+            "alert_active": alert_active or bool(golden_shadow.get("regression_blocked")),
             "latest_run": latest,
             "runs": rows[-10:],
+            "golden_shadow_diff": golden_shadow,
         }
-    status = "alert" if alert_active else ("healthy" if latest else "ready")
+    status = "alert" if (alert_active or golden_shadow.get("regression_blocked")) else ("healthy" if latest else "ready")
     return {
         "configured": True,
         "enabled": bool(cfg.get("enabled", True)),
@@ -622,9 +633,10 @@ def summarize_patrol(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         "suite_name": str(cfg.get("suite_name") or ""),
         "min_pass_rate": float(cfg.get("min_pass_rate") or 1.0),
         "run_count": len(rows),
-        "alert_active": alert_active,
+        "alert_active": alert_active or bool(golden_shadow.get("regression_blocked")),
         "latest_run": latest,
         "runs": rows[-10:],
+        "golden_shadow_diff": golden_shadow,
     }
 
 

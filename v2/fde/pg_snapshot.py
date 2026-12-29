@@ -120,11 +120,42 @@ def export_engagement_to_files(repo: Any, engagement_id: str, out_data_dir: Path
         lines = [_canonical_json(rec) for rec in chain]
         log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+    # 同步导出评测、黄金回归用例与影子对比报告（精确原始字节保真）
+    eng_out = fde_store.engagement_dir(target_root, eid)
+    eval_docs_exported = 0
+    for ns_name, rel_dir in (
+        ("eval_run_doc", "eval-runs"),
+        ("golden_eval_case", "eval-runs/golden-cases"),
+        ("shadow_diff_report", "eval-runs/shadow-diffs"),
+    ):
+        for dkey, wrapper in repo.list_documents(ns_name, engagement_id=eid):
+            raw_text = wrapper.get("_raw_utf8") if isinstance(wrapper, Mapping) else None
+            if not isinstance(raw_text, str):
+                continue
+            stem = dkey.split(":", 1)[1] if ":" in dkey else dkey
+            stem = fde_store.validate_safe_id(stem, f"{ns_name}.id")
+            out_f = eng_out / rel_dir / f"{stem}.json"
+            out_f.parent.mkdir(parents=True, exist_ok=True)
+            out_f.write_bytes(raw_text.encode("utf-8"))
+            eval_docs_exported += 1
+    ev_idx_rows, _ = repo.read_run_events_after(eid, f"{state_io.STREAM_PREFIX}eval_runs_index:default", after_seq=0)
+    if ev_idx_rows:
+        idx_out = eng_out / "eval-runs" / "index.jsonl"
+        idx_out.parent.mkdir(parents=True, exist_ok=True)
+        idx_lines = [
+            json.dumps(r.get("_item"), ensure_ascii=False, sort_keys=True)
+            for r in ev_idx_rows
+            if isinstance(r, Mapping) and isinstance(r.get("_item"), Mapping)
+        ]
+        if idx_lines:
+            idx_out.write_text("\n".join(idx_lines) + "\n", encoding="utf-8")
+
     return {
         "ok": True,
         "engagement_id": eid,
         "events_exported": len(chain),
         "evidence_exported": len(detail.get("evidence") or []),
+        "eval_docs_exported": eval_docs_exported,
     }
 
 

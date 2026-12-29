@@ -1224,7 +1224,8 @@ pub fn verify_patch_pack_file(zip_path: &Path) -> Result<JsonValue, VerifyFailur
         return Err(VerifyFailure::new("tier0_failed", "补丁交接包 Tier-0 验真未通过"));
     }
     if let Some(t1) = proof.get("tier1_report").and_then(|v| v.as_object()) {
-        if t1.get("passed").and_then(|v| v.as_bool()) == Some(false) {
+        let t1_status = t1.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        if t1.get("passed").and_then(|v| v.as_bool()) == Some(false) && !t1_status.eq_ignore_ascii_case("disabled") {
             return Err(VerifyFailure::new("tier1_failed", "补丁交接包 Tier-1 沙箱测试未通过"));
         }
     }

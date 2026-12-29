@@ -194,6 +194,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 kind = "backup"
             elif airgap_ops.AIRGAP_MANIFEST in names:
                 kind = "airgap"
+            elif "patch-manifest.json" in names:
+                kind = "patch_handoff_pack"
             else:
                 kind = "compliance_pack"
     except zipfile.BadZipFile:
@@ -207,6 +209,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             res = {"ok": True, "engine": "python_airgap", **airgap_ops.verify_airgap_bundle(archive)}
         except airgap_ops.AirgapOpsError as exc:
             res = {"ok": False, "engine": "python_airgap", "code": exc.code, "message": str(exc)}
+    elif kind == "patch_handoff_pack":
+        from v2.fde import patch_handoff_pack as php_mod
+
+        res = php_mod.verify_patch_handoff_pack(archive, prefer_rust=True)
     else:
         res = edge_bridge.verify_compliance_bundle(archive)
 
@@ -346,8 +352,89 @@ def _cmd_discover(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_golden(args: argparse.Namespace) -> int:
+    from v2.fde import golden_eval
+
+    data_dir = Path(args.data_dir).resolve() if args.data_dir else _default_data_dir("solo")
+    eid = str(args.engagement or "").strip()
+    try:
+        if args.action == "list":
+            cases = golden_eval.list_golden_cases(data_dir, eid)
+            payload: dict[str, Any] = {"ok": True, "engagement_id": eid, "count": len(cases), "golden_cases": cases}
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"[bandi golden] engagement={eid} count={len(cases)}")
+            return 0
+        res = golden_eval.compile_golden_case_from_failure(
+            data_dir,
+            eid,
+            source_type=str(args.source_type or ""),
+            source_id=str(args.source_id or ""),
+            target_path=str(args.target_path or ""),
+            forbidden_text=str(args.forbidden_text or ""),
+            forbidden_pattern=str(args.forbidden_pattern or ""),
+            metric_path=str(args.metric_path or ""),
+            max_threshold=args.max_threshold,
+            min_threshold=args.min_threshold,
+            title=str(args.title or ""),
+            actor=str(args.actor or "fde-cli@local"),
+        )
+        out = {"ok": True, **res}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            gc = res["golden_case"]
+            print(f"[bandi golden] compiled case_id={gc['case_id']} idempotent={res['idempotent']} sha={gc['compiled_sha256'][:12]}")
+        return 0
+    except golden_eval.GoldenEvalError as exc:
+        err = {"ok": False, "code": exc.code, "message": str(exc)}
+        print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi golden] 失败 ({exc.code}): {exc}")
+        return 2
+
+
+def _cmd_shadow_diff(args: argparse.Namespace) -> int:
+    from v2.fde import golden_eval
+
+    data_dir = Path(args.data_dir).resolve() if args.data_dir else _default_data_dir("solo")
+    eid = str(args.engagement or "").strip()
+    try:
+        if args.action == "list":
+            diffs = golden_eval.list_shadow_diffs(data_dir, eid)
+            payload: dict[str, Any] = {"ok": True, "engagement_id": eid, "count": len(diffs), "shadow_diffs": diffs}
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"[bandi shadow-diff] engagement={eid} count={len(diffs)}")
+            return 0
+        ws = Path(args.workspace).resolve() if str(args.workspace or "").strip() else None
+        res = golden_eval.run_shadow_diff(
+            data_dir,
+            eid,
+            baseline_run_id=str(args.baseline or ""),
+            candidate_run_id=str(args.candidate or ""),
+            candidate_workspace=ws,
+            actor=str(args.actor or "fde-cli@local"),
+        )
+        sd = res["shadow_diff"]
+        out = {"ok": not bool(sd["regression_blocked"]), **res}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"[bandi shadow-diff] diff_id={sd['diff_id']} verdict={sd['verdict']} "
+                f"pass_rate={sd['pass_rate_before']}->{sd['pass_rate_after']} "
+                f"newly_failed={len(sd['newly_failed_cases'])}"
+            )
+        return 2 if sd["regression_blocked"] else 0
+    except golden_eval.GoldenEvalError as exc:
+        err = {"ok": False, "code": exc.code, "message": str(exc)}
+        print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi shadow-diff] 失败 ({exc.code}): {exc}")
+        return 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="bandi", description="Bandi FDE 统一启动与现场运维 CLI（v4.1.0）")
+    parser = argparse.ArgumentParser(prog="bandi", description="Bandi FDE 统一启动与现场运维 CLI（v4.2.0）")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_up = sub.add_parser("up", help="按小微 solo 或企业 enterprise 预设一键启动 Bandi FDE")
@@ -402,6 +489,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_disc.add_argument("--actor", default="fde-cli@local")
     p_disc.add_argument("--json", action="store_true", default=False)
 
+    p_gold = sub.add_parser("golden", help="黄金回归用例集管理与失败自动编译（懒加载）")
+    p_gold.add_argument("action", choices=("list", "compile"))
+    p_gold.add_argument("--engagement", required=True)
+    p_gold.add_argument("--data-dir", default="")
+    p_gold.add_argument("--source-type", default="")
+    p_gold.add_argument("--source-id", default="")
+    p_gold.add_argument("--target-path", default="")
+    p_gold.add_argument("--forbidden-text", default="")
+    p_gold.add_argument("--forbidden-pattern", default="")
+    p_gold.add_argument("--metric-path", default="")
+    p_gold.add_argument("--min-threshold", type=float, default=None)
+    p_gold.add_argument("--max-threshold", type=float, default=None)
+    p_gold.add_argument("--title", default="")
+    p_gold.add_argument("--actor", default="fde-cli@local")
+    p_gold.add_argument("--json", action="store_true", default=False)
+
+    p_sd = sub.add_parser("shadow-diff", help="盲态影子回归对比（5 维账本，新增失败退出码 2 阻断）")
+    p_sd.add_argument("action", choices=("list", "run"))
+    p_sd.add_argument("--engagement", required=True)
+    p_sd.add_argument("--data-dir", default="")
+    p_sd.add_argument("--baseline", default="")
+    p_sd.add_argument("--candidate", default="")
+    p_sd.add_argument("--workspace", default="")
+    p_sd.add_argument("--actor", default="fde-cli@local")
+    p_sd.add_argument("--json", action="store_true", default=False)
+
     p_fde = sub.add_parser("fde", help="转发至班底 FDE 交付主干子命令（懒加载，零全仓导入开销）")
     p_fde.add_argument("fde_args", nargs=argparse.REMAINDER, help="传给 scripts/fde.py 的子命令与参数")
 
@@ -430,6 +543,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_restore(args)
     if args.command == "discover":
         return _cmd_discover(args)
+    if args.command == "golden":
+        return _cmd_golden(args)
+    if args.command == "shadow-diff":
+        return _cmd_shadow_diff(args)
     return 1
 
 

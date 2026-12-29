@@ -489,6 +489,40 @@ def handle_v20_get(
         handler._send_json(200, {"context_preview": pack})
         return True
 
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "golden-cases":
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        from v2.fde import golden_eval as fde_golden_mod
+
+        try:
+            cases = fde_golden_mod.list_golden_cases(Path(handler.app.data_dir), eid)
+        except fde_golden_mod.GoldenEvalError as exc:
+            handler._send_coded_error(FDE_WRITE_HTTP_STATUS.get(exc.code, 400), exc.code, str(exc))
+            return True
+        handler._send_json(200, {"golden_cases": cases, "count": len(cases)})
+        return True
+
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "shadow-diffs":
+        eid = urllib.parse.unquote(parts[2])
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        from v2.fde import golden_eval as fde_golden_mod
+
+        try:
+            diffs = fde_golden_mod.list_shadow_diffs(Path(handler.app.data_dir), eid)
+        except fde_golden_mod.GoldenEvalError as exc:
+            handler._send_coded_error(FDE_WRITE_HTTP_STATUS.get(exc.code, 400), exc.code, str(exc))
+            return True
+        handler._send_json(200, {"shadow_diffs": diffs, "count": len(diffs)})
+        return True
+
     return False
 
 
@@ -532,6 +566,121 @@ def handle_v20_write(handler: Any, parts: list[str], body: Mapping[str, Any]) ->
         if not _check_engagement_scope(handler, eid):
             return True
         return _dispatch_ac_run_write(handler, eid, tail[1:], body)
+
+    if tail == ["golden-cases"]:
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        from v2.fde import golden_eval as fde_golden_mod
+
+        data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+        run_logged_write(
+            handler,
+            "fde.golden_case.create",
+            {"engagement_id": eid[:120]},
+            domain_errors=(fde_golden_mod.GoldenEvalError,),
+            fn=lambda ctx: fde_golden_mod.create_golden_case(
+                Path(handler.app.data_dir),
+                eid,
+                title=data.get("title", ""),
+                assertions=data.get("assertions") or (),
+                case_id=data.get("case_id", ""),
+                description=data.get("description", ""),
+                source_type=data.get("source_type", "manual"),
+                source_ref=data.get("source_ref", ""),
+                ac_ids=data.get("ac_ids") or (),
+                artifacts=data.get("artifacts") if isinstance(data.get("artifacts"), Mapping) else None,
+                actor=_authenticated_actor(ctx),
+            ),
+            after_fn=lambda res: {
+                "case_id": res["golden_case"]["case_id"],
+                "idempotent": bool(res.get("idempotent")),
+            },
+            response_fn=lambda res: res,
+            ok_status=201,
+        )
+        return True
+
+    if tail == ["golden-cases", "compile"]:
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        from v2.fde import golden_eval as fde_golden_mod
+
+        data = body if isinstance(body, Mapping) else {}
+        run_logged_write(
+            handler,
+            "fde.golden_case.compile",
+            {"engagement_id": eid[:120], "source_type": str(data.get("source_type") or "")[:48]},
+            domain_errors=(fde_golden_mod.GoldenEvalError,),
+            fn=lambda ctx: fde_golden_mod.compile_golden_case_from_failure(
+                Path(handler.app.data_dir),
+                eid,
+                source_type=data.get("source_type", ""),
+                source_id=data.get("source_id", ""),
+                target_path=data.get("target_path", ""),
+                forbidden_text=data.get("forbidden_text", ""),
+                forbidden_pattern=data.get("forbidden_pattern", ""),
+                metric_path=data.get("metric_path", ""),
+                max_threshold=data.get("max_threshold"),
+                min_threshold=data.get("min_threshold"),
+                title=data.get("title", ""),
+                description=data.get("description", ""),
+                actor=_authenticated_actor(ctx),
+            ),
+            after_fn=lambda res: {
+                "case_id": res["golden_case"]["case_id"],
+                "source_type": res["golden_case"]["source_type"],
+                "idempotent": bool(res.get("idempotent")),
+            },
+            response_fn=lambda res: res,
+            ok_status=201,
+        )
+        return True
+
+    if tail == ["shadow-diffs"]:
+        if not _is_safe_segment(eid):
+            handler._send_coded_error(400, "invalid", "engagement_id 非法")
+            return True
+        if not _check_engagement_scope(handler, eid):
+            return True
+        from v2.fde import golden_eval as fde_golden_mod
+
+        data = body if isinstance(body, Mapping) else {}
+        run_logged_write(
+            handler,
+            "fde.shadow_diff.run",
+            {"engagement_id": eid[:120], "baseline_run_id": str(data.get("baseline_run_id") or "")[:64]},
+            domain_errors=(fde_golden_mod.GoldenEvalError,),
+            fn=lambda ctx: fde_golden_mod.run_shadow_diff(
+                Path(handler.app.data_dir),
+                eid,
+                baseline_run_id=data.get("baseline_run_id", ""),
+                candidate_run_id=data.get("candidate_run_id", ""),
+                candidate_workspace=_resolve_http_jailed_dir(
+                    Path(handler.app.data_dir),
+                    eid,
+                    data.get("candidate_workspace") or data.get("workspace"),
+                    allow_empty=True,
+                    err_cls=fde_golden_mod.GoldenEvalError,
+                ),
+                suite_name=str(data.get("suite_name") or "golden-shadow-diff"),
+                diff_id=str(data.get("diff_id") or ""),
+                actor=_authenticated_actor(ctx),
+            ),
+            after_fn=lambda res: {
+                "diff_id": res["shadow_diff"]["diff_id"],
+                "verdict": res["shadow_diff"]["verdict"],
+                "regression_blocked": bool(res["shadow_diff"]["regression_blocked"]),
+            },
+            response_fn=lambda res: res,
+            ok_status=201,
+        )
+        return True
 
     return False
 

@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -317,6 +318,7 @@ def execute_eval_run(
 
     sha_cache: dict[Path, str] = {}
     cache_lock = threading.Lock()
+    eval_started = time.monotonic()
     if len(parsed_cases) >= 2:
         max_workers = min(8, len(parsed_cases))
         with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="bandi-eval") as pool:
@@ -343,6 +345,45 @@ def execute_eval_run(
             ).as_dict()
             for case in parsed_cases
         ]
+    duration_ms = max(0, int((time.monotonic() - eval_started) * 1000))
+    total_tokens = 0
+    trajectory_summary: dict[str, dict[str, Any]] = {}
+    case_fingerprints: dict[str, str] = {c_obj.case_id: c_obj.definition_fingerprint() for c_obj in parsed_cases}
+    seen_traj_paths: set[tuple[str, str]] = set()
+    for c_obj in parsed_cases:
+        agg_tools: set[str] = set()
+        agg_steps = 0
+        agg_tna = False
+        agg_tok = 0
+        has_any_traj = False
+        for a_obj in c_obj.assertions:
+            if a_obj.type != "trajectory_assert":
+                continue
+            dedup_key = (c_obj.case_id, a_obj.path)
+            if dedup_key in seen_traj_paths:
+                continue
+            seen_traj_paths.add(dedup_key)
+            try:
+                t_file = eval_runner._safe_path(ws, a_obj.path, resolved_base=ws)
+                ok_tj, tj_doc = eval_runner._read_json_file(t_file)
+                if ok_tj and isinstance(tj_doc, Mapping):
+                    m_tj = eval_runner.extract_trajectory_metrics(tj_doc)
+                    has_any_traj = True
+                    agg_tools.update(m_tj["unique_tools"])
+                    agg_steps += int(m_tj["steps"])
+                    agg_tna = agg_tna or bool(m_tj["tool_not_allowed"])
+                    if m_tj["tokens_present"] and m_tj["tokens_valid"]:
+                        agg_tok += int(m_tj["total_tokens"])
+            except (eval_runner.EvalError, OSError, ValueError, RecursionError):
+                pass
+        if has_any_traj:
+            total_tokens += agg_tok
+            trajectory_summary[c_obj.case_id] = {
+                "tools": sorted(agg_tools),
+                "steps": agg_steps,
+                "tool_not_allowed": agg_tna,
+                "total_tokens": agg_tok,
+            }
     total = len(results)
     passed = sum(1 for r in results if r["verdict"] == "PASS")
     failed = sum(1 for r in results if r["verdict"] == "FAIL")
@@ -401,6 +442,10 @@ def execute_eval_run(
             "failed_cases": failed,
             "unknown_cases": unknown,
             "pass_rate": pass_rate,
+            "duration_ms": duration_ms,
+            "total_tokens": total_tokens,
+            "trajectory_summary": trajectory_summary,
+            "case_fingerprints": case_fingerprints,
             "failure_clusters": clusters,
             "regression_diff": regression_diff,
             "results": results,

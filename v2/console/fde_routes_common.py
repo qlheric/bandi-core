@@ -87,6 +87,7 @@ FDE_WRITE_HTTP_STATUS: dict[str, int] = {
     "invalid_workspace": 400,
     "eval_not_passed": 409,
     "eval_regression_detected": 409,
+    "case_definition_mismatch": 409,
     "agent_mismatch": 409,
     "patrol_not_configured": 409,
     "version_not_incremented": 409,

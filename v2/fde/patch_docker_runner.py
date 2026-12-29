@@ -67,7 +67,10 @@ _SAFE_TEST_ARG_RE = re.compile(r"^[A-Za-z0-9._/@-]{1,160}$")
 _SAFE_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{1,127}$")
 _UNITTEST_RAN_RE = re.compile(r"\bRan\s+(\d+)\s+tests?\b")
 _PYTEST_PASSED_RE = re.compile(r"\b(\d+)\s+passed\b")
-_NODE_TESTS_COUNT_RE = re.compile(r"(?:^|\n)\s*[#ℹi]\s*(?:tests|pass)\s+(\d+)\b", re.IGNORECASE)
+_NODE_TESTS_RE = re.compile(r"(?:^|\n)\s*[#ℹi]\s*tests\s+(\d+)\b", re.IGNORECASE)
+_NODE_PASS_RE = re.compile(r"(?:^|\n)\s*[#ℹi]\s*pass\s+(\d+)\b", re.IGNORECASE)
+_NODE_FAIL_RE = re.compile(r"(?:^|\n)\s*[#ℹi]\s*fail\s+(\d+)\b", re.IGNORECASE)
+_NODE_SKIP_RE = re.compile(r"(?:^|\n)\s*[#ℹi]\s*skipped\s+(\d+)\b", re.IGNORECASE)
 _NPM_PASSED_RE = re.compile(r"(?:\b(\d+)\s+(?:passed|passing)\b|[#ℹi]\s*pass\s+(\d+)\b)", re.IGNORECASE)
 _GO_PASS_LINE_RE = re.compile(r"^---\s+PASS:\s+", re.MULTILINE)
 _CARGO_RESULT_RE = re.compile(r"test result:\s+ok\.\s+(\d+)\s+passed;")
@@ -272,8 +275,16 @@ def parse_tests_executed_count(runner: str, raw_output: str) -> int | None:
         m = _PYTEST_PASSED_RE.search(text)
         return int(m.group(1)) if m else None
     if clean_runner == "node_test":
-        matches = [int(m.group(1)) for m in _NODE_TESTS_COUNT_RE.finditer(text)]
-        return max(matches) if matches else None
+        pass_m = [int(m.group(1)) for m in _NODE_PASS_RE.finditer(text)]
+        fail_m = [int(m.group(1)) for m in _NODE_FAIL_RE.finditer(text)]
+        if pass_m or fail_m:
+            # 仅统计真实执行（pass + fail），全部 skipped 时为 0 -> 拒绝伪绿
+            return (pass_m[-1] if pass_m else 0) + (fail_m[-1] if fail_m else 0)
+        tests_m = [int(m.group(1)) for m in _NODE_TESTS_RE.finditer(text)]
+        skip_m = [int(m.group(1)) for m in _NODE_SKIP_RE.finditer(text)]
+        if tests_m:
+            return max(0, tests_m[-1] - (skip_m[-1] if skip_m else 0))
+        return None
     if clean_runner == "npm_test":
         vals: list[int] = []
         for m in _NPM_PASSED_RE.finditer(text):

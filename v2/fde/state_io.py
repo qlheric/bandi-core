@@ -116,6 +116,9 @@ PERSISTENT_STATE_REGISTRY: tuple[StateDomainSpec, ...] = (
     StateDomainSpec("capability_matrix", "v2.fde.capability_matrix", "capability_matrix", "raw_json_collection", "engagement", "capability/matrix-*.json"),
     StateDomainSpec("handover_drill", "v2.fde.handover_drill", "handover_drill", "raw_json_collection", "engagement", "handover/drill-*.json"),
     StateDomainSpec("index_review_report", "v2.fde.index_review", "index_review_report", "raw_json_collection", "engagement", "index-reviews/*.json"),
+    # v4.2.0 Wave 2：失败自动沉淀黄金评测集与盲态影子对比报告（53/53 = 100% 零共享盘 HA，0 新增 PG 表）
+    StateDomainSpec("golden_eval_case", "v2.fde.golden_eval", "golden_eval_case", "raw_json_collection", "engagement", "eval-runs/golden-cases/*.json"),
+    StateDomainSpec("shadow_diff_report", "v2.fde.golden_eval", "shadow_diff_report", "raw_json_collection", "engagement", "eval-runs/shadow-diffs/*.json"),
 )
 
 REGISTRY_BY_DOMAIN_ID: Mapping[str, StateDomainSpec] = {
@@ -361,6 +364,8 @@ def write_raw_bytes_doc(
             raise StateIoError(exc.code, str(exc)) from exc
         return digest
     p = Path(file_path)
+    if expected_version == 0 and p.exists():
+        raise StateIoError("already_exists", f"{p.name} 已存在，拒绝覆盖")
     atomic_write_text(p, raw.decode("utf-8"))
     return digest
 

@@ -205,6 +205,7 @@ for rel, meta in file_hashes.items():
 
 backup_dir = Path(tempfile.mkdtemp(prefix="bandi-patch-backup-"))
 backed_up = []
+keep_backup_for_recovery = False
 try:
     for rel in file_hashes.keys():
         src = (target_dir / rel).resolve()
@@ -232,16 +233,24 @@ try:
             raise RuntimeError(f"deleted file still exists post-apply: {rel}")
     print(f"OK: applied verified patch {actual_patch_sha[:16]} to {len(file_hashes)} file(s).")
 except Exception as exc:
+    rb_errors = []
     for rel, existed in backed_up:
-        dst = (target_dir / rel).resolve()
-        if existed:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(backup_dir / rel, dst)
-        elif dst.exists():
-            dst.unlink()
+        try:
+            dst = (target_dir / rel).resolve()
+            if existed:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(backup_dir / rel, dst)
+            elif dst.exists():
+                dst.unlink()
+        except Exception as rb_exc:
+            rb_errors.append(f"{rel}: {rb_exc}")
+    if rb_errors:
+        keep_backup_for_recovery = True
+        raise SystemExit(f"PARTIAL ROLLBACK FAILURE (backup preserved at {backup_dir}): {'; '.join(rb_errors)} | original error: {exc}")
     raise SystemExit(f"ROLLED BACK after error: {exc}")
 finally:
-    shutil.rmtree(backup_dir, ignore_errors=True)
+    if not keep_backup_for_recovery:
+        shutil.rmtree(backup_dir, ignore_errors=True)
 PY
 """
     return script.encode("utf-8")
@@ -351,6 +360,7 @@ foreach ($prop in $FileProps) {
 $BackupDir = Join-Path ([System.IO.Path]::GetTempPath()) ("bandi-patch-bak-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
 $BackedUp = @()
+$KeepBackupForRecovery = $false
 try {
     foreach ($prop in $FileProps) {
         $rel = $prop.Name
@@ -393,19 +403,31 @@ try {
     }
     Write-Output "OK: applied verified patch $($ActualPatchSha.Substring(0, 16)) to $($FileProps.Count) file(s)."
 } catch {
+    $origErr = $_
+    $rbErrors = @()
     foreach ($item in $BackedUp) {
-        $dst = [System.IO.Path]::GetFullPath((Join-Path $TargetDir $item.rel))
-        if ($item.existed) {
-            $dstParent = Split-Path -Parent $dst
-            New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
-            Copy-Item -LiteralPath (Join-Path $BackupDir $item.rel) -Destination $dst -Force
-        } elseif (Test-Path -LiteralPath $dst) {
-            Remove-Item -LiteralPath $dst -Force
+        try {
+            $dst = [System.IO.Path]::GetFullPath((Join-Path $TargetDir $item.rel))
+            if ($item.existed) {
+                $dstParent = Split-Path -Parent $dst
+                New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+                Copy-Item -LiteralPath (Join-Path $BackupDir $item.rel) -Destination $dst -Force
+            } elseif (Test-Path -LiteralPath $dst) {
+                Remove-Item -LiteralPath $dst -Force
+            }
+        } catch {
+            $rbErrors += "$($item.rel): $_"
         }
     }
-    throw "ROLLED BACK after error: $_"
+    if ($rbErrors.Count -gt 0) {
+        $KeepBackupForRecovery = $true
+        throw "PARTIAL ROLLBACK FAILURE (backup preserved at $BackupDir): $($rbErrors -join '; ') | original error: $origErr"
+    }
+    throw "ROLLED BACK after error: $origErr"
 } finally {
-    Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not $KeepBackupForRecovery) {
+        Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 """
     return script.encode("utf-8")
@@ -721,7 +743,11 @@ def verify_patch_handoff_pack(
     if not isinstance(tier0_rep, dict) or not bool(tier0_rep.get("passed")):
         return _fail_py("tier0_failed", "Tier-0 校验未通过")
     tier1_rep = proof.get("tier1_report")
-    if isinstance(tier1_rep, dict) and tier1_rep.get("passed") is False:
+    if (
+        isinstance(tier1_rep, dict)
+        and tier1_rep.get("passed") is False
+        and str(tier1_rep.get("status") or "").strip().lower() != "disabled"
+    ):
         return _fail_py("tier1_failed", "Tier-1 沙箱测试未通过")
     if str(sod.get("decision") or "") != "approved":
         return _fail_py("sod_not_approved", "缺少 approved 签收锚点")

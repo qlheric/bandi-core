@@ -503,7 +503,15 @@ def attestation_view(data_dir: Path, engagement_id: str) -> dict[str, Any]:
             "l3_acceptance": bool(receipts.get("l3_acceptance", False)),
             "dba_reviewed": bool(receipts.get("dba_reviewed", False)),
         },
+        "delivery_verification_attestation": _delivery_verification_attestation(data_dir, engagement_id),
     }
+
+
+def _delivery_verification_attestation(data_dir: Path, engagement_id: str) -> dict[str, Any]:
+    """独立聚合甲方验证与 Shadow-Diff 脱敏铁证（绝不泄源码/diff/宿主机路径，且 0 改动 engagement 快照）。"""
+    from v2.fde import golden_eval as fde_golden_mod
+
+    return fde_golden_mod.build_portal_delivery_verification_attestation(data_dir, engagement_id)
 
 
 def _dispatch_get(handler: Any, parts: list[str], query: Mapping[str, list[str]]) -> None:

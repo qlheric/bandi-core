@@ -769,6 +769,7 @@ class LocalPatchProposalAdapter:
         tdrl_started = _time.monotonic()
         tdrl_deadline_s = 300.0
         proposal: dict[str, Any] | None = None
+        last_valid_proposal: dict[str, Any] | None = None
         last_err: patch_sandbox.PatchSandboxError | None = None
         attempt_history: list[dict[str, Any]] = []
         seen_patch_shas: set[str] = set()
@@ -783,8 +784,9 @@ class LocalPatchProposalAdapter:
             att_started = _time.monotonic()
             feedback_msg = ""
             feedback_phase = ""
+            current_proposal: dict[str, Any] | None = None
             try:
-                proposal = patch_sandbox.run_patch_proposal_pipeline(
+                current_proposal = patch_sandbox.run_patch_proposal_pipeline(
                     ws_path,
                     edits_or_raw,
                     run_docker_tests=bool(spec.run_docker_tests),
@@ -815,10 +817,12 @@ class LocalPatchProposalAdapter:
                 else:
                     break
 
-            if proposal is not None:
-                t0_rep = proposal["tier0_report"]
-                t1_rep = proposal.get("tier1_report")
-                p_sha = str(proposal.get("patch_sha256") or "")
+            if current_proposal is not None:
+                last_valid_proposal = current_proposal
+                proposal = current_proposal
+                t0_rep = current_proposal["tier0_report"]
+                t1_rep = current_proposal.get("tier1_report")
+                p_sha = str(current_proposal.get("patch_sha256") or "")
                 t1_status = str(t1_rep.get("status") or "not_requested") if isinstance(t1_rep, dict) else "not_requested"
                 t1_tests = int(t1_rep.get("tests_executed") or 0) if isinstance(t1_rep, dict) else 0
                 fail_sum = ""
@@ -836,9 +840,9 @@ class LocalPatchProposalAdapter:
                 attempt_history.append(
                     {
                         "attempt": attempt + 1,
-                        "phase": "verified" if proposal["passed"] else ("tier0_blocked" if not t0_rep["passed"] else f"tier1_{t1_status}"),
-                        "error_code": "" if proposal["passed"] else ("tier0_blocked" if not t0_rep["passed"] else f"tier1_{t1_status}"),
-                        "passed": bool(proposal["passed"]),
+                        "phase": "verified" if current_proposal["passed"] else ("tier0_blocked" if not t0_rep["passed"] else f"tier1_{t1_status}"),
+                        "error_code": "" if current_proposal["passed"] else ("tier0_blocked" if not t0_rep["passed"] else f"tier1_{t1_status}"),
+                        "passed": bool(current_proposal["passed"]),
                         "patch_sha256": p_sha[:16],
                         "tier0_passed": bool(t0_rep["passed"]),
                         "tier1_status": t1_status,
@@ -847,7 +851,7 @@ class LocalPatchProposalAdapter:
                         "failure_summary": fail_sum,
                     }
                 )
-                if proposal["passed"]:
+                if current_proposal["passed"]:
                     break
                 if p_sha and p_sha in seen_patch_shas:
                     stopped_reason = "stalled_duplicate_patch"
