@@ -136,7 +136,7 @@ jobs:
 
       - name: Sync locked Python environment and run macOS cross-platform suite
         run: |
-          uv sync --locked --extra dev
+          uv sync --locked --python 3.12 --extra dev
           uv run python scripts/verify.py --level policy
           uv run python scripts/check_contract_drift.py
           uv run python scripts/check_supply_chain.py

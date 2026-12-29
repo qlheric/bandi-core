@@ -984,3 +984,14 @@ def test_mailer_exports_required_api_and_constants() -> None:
         "invalid_config", "invalid_recipient", "invalid_code",
         "connect_failed", "tls_failed", "auth_failed", "send_failed",
     }
+
+
+def test_real_smtp_avoids_socket_getfqdn_hang_on_macos(monkeypatch: pytest.MonkeyPatch) -> None:
+    """回归锁：真实 smtplib.SMTP 必须显式传 local_hostname，严禁触发 macOS Bonjour socket.getfqdn() 60s 阻塞。"""
+    monkeypatch.setattr(socket, "getfqdn", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("getfqdn must not be called")))
+    with _FakeSmtpServer() as server:
+        cfg = SmtpConfig.from_env(_plain_env(server.port))
+        res = send_go_live_otp(cfg, to_email=RECIPIENT, code=OTP_CODE)
+        assert res == {"sent": True, "security": "plain"}
+        assert len(server.messages) == 1
+

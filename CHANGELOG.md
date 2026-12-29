@@ -3,6 +3,15 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v4.3.1] - 2026-12-29
+
+### macOS Apple Silicon SMTP Parity Hotfix & CI Python 3.12 Pin
+- **Portal SMTP macOS Bonjour Stall Fix (`v2/portal/mailer.py`, `tests/unit/test_portal_mailer.py`)**:
+  - Passed explicit `local_hostname="localhost"` (`SMTP_LOCAL_HOSTNAME`) to real `smtplib.SMTP` / `smtplib.SMTP_SSL` connections (preserving monkeypatched fake constructor signatures), eliminating a 60-second `socket.getfqdn()` Bonjour `.local` DNS stall discovered on real GitHub Actions `macos-latest` (Apple Silicon) CI (`POST /api/portal/otp/go-live`).
+  - Added `test_real_smtp_avoids_socket_getfqdn_hang_on_macos` regression lock asserting `socket.getfqdn` is never invoked.
+- **macOS CI Determinism (`.github/workflows/ci.yml`)**:
+  - Pinned `uv sync --locked --python 3.12 --extra dev` in the `macos-parity` job so sync and non-editable wheel verification share the exact same Python 3.12 runtime.
+
 ## [v4.3.0] - 2026-12-29
 
 ### Kernel Graduation Freeze: Cross-Platform macOS/Linux/Windows Parity × 1-Hop Multi-File Self-Repair × HITL Takeover & Safe Git Worktree Apply × Tri-Family Project-Wide Review (23/23 Closed) × Enterprise Bid & Executive Briefing (Waves 1–3)

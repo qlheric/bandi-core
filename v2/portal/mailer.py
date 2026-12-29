@@ -65,6 +65,10 @@ MAX_ADDRESS_LENGTH = 254
 MAX_HOST_LENGTH = 253
 #: 邮件主题：不包含验证码
 SUBJECT = "【Bandi】Go-Live 验证码"
+#: 显式 EHLO 主机名：规避 macOS Bonjour/mDNS 下 socket.getfqdn() 阻塞 60s，并避免外泄宿主机内部主机名
+SMTP_LOCAL_HOSTNAME = "localhost"
+_ORIG_SMTP = smtplib.SMTP
+_ORIG_SMTP_SSL = smtplib.SMTP_SSL
 
 # 简单地址：单个 @，本地部分与域名部分不含空白/CR/LF/逗号/分号/尖括号/引号/反斜杠
 _ADDRESS_RE = re.compile(r"[^@\s,;<>\"'\\]+@[^@\s,;<>\"'\\]+")
@@ -356,7 +360,16 @@ def _open_connection(config: SmtpConfig) -> smtplib.SMTP:
     if config.security == "ssl":
         context = ssl.create_default_context()
         try:
-            smtp = smtplib.SMTP_SSL(config.host, config.port, timeout=config.timeout, context=context)
+            if smtplib.SMTP_SSL is _ORIG_SMTP_SSL:
+                smtp = smtplib.SMTP_SSL(
+                    config.host,
+                    config.port,
+                    local_hostname=SMTP_LOCAL_HOSTNAME,
+                    timeout=config.timeout,
+                    context=context,
+                )
+            else:
+                smtp = smtplib.SMTP_SSL(config.host, config.port, timeout=config.timeout, context=context)
         except (ssl.SSLError, ssl.CertificateError):
             raise MailerError("tls_failed", "SMTP SSL/TLS 握手或证书校验失败") from None
         except (smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected, TimeoutError, OSError):
@@ -374,7 +387,15 @@ def _open_connection(config: SmtpConfig) -> smtplib.SMTP:
         raise MailerError("invalid_config", "security=plain 仅允许 loopback 主机")
 
     try:
-        smtp = smtplib.SMTP(config.host, config.port, timeout=config.timeout)
+        if smtplib.SMTP is _ORIG_SMTP:
+            smtp = smtplib.SMTP(
+                config.host,
+                config.port,
+                local_hostname=SMTP_LOCAL_HOSTNAME,
+                timeout=config.timeout,
+            )
+        else:
+            smtp = smtplib.SMTP(config.host, config.port, timeout=config.timeout)
     except (smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected, TimeoutError, OSError):
         raise MailerError("connect_failed", "无法连接 SMTP 服务") from None
     except smtplib.SMTPException:
