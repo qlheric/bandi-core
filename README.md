@@ -23,7 +23,7 @@
 
 ## 2. 当前版本与里程碑进度（`v4.3.0` · 内核毕业封版）
 
-- **当前正式版本**：**`v4.3.0`**（2026-12-29，内核毕业封版：完成《三平台无缝落地 × 跨文件自修 × 人机协同接管 × 三跨族封版终审》Wave 1–3、Codex + Claude Code + DeepSeek Harness V4-Pro 三跨族 23/23 全项目红队终审清零、真机 RTX 5070 + Docker 2-Bug 跨文件复仇战 6/6 全绿与商业标书/白话讲解手册交付，完整记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
+- **当前正式版本**：**`v4.3.1`**（2026-12-29，在 `v4.3.0` 内核毕业封版基础上完成 macOS Apple Silicon `smtplib` 显式 `local_hostname="localhost"` 防 Bonjour 60s 阻塞热修复与 `macos-parity` CI Python 3.12 锁定；`v4.3.0` 完成《三平台无缝落地 × 跨文件自修 × 人机协同接管 × 三跨族封版终审》Wave 1–3、Codex + Claude Code + DeepSeek Harness V4-Pro 三跨族 23/23 全项目红队终审清零、真机 RTX 5070 + Docker 2-Bug 跨文件复仇战 6/6 全绿与商业标书/白话讲解手册交付，完整记录见 [`CHANGELOG.md`](CHANGELOG.md)）。
 - **最新里程碑跃迁（`v4.3.0` + `v4.2.0` + `v4.1.0` + `v4.0.0` + `v3.6.1` + `v3.6.0` + `v3.5.0` + `v3.4.1` + `v3.4.0` + `v3.3.0` + `v3.2.0` + `v3.1.0` + `v3.0.0`）**：
   - **`v4.3.0`（内核毕业封版 · macOS Apple Silicon / Linux / Windows 真跨平台 · 1-Hop 跨文件聚焦 · HITL 人工接管与模型升级 · `bandi apply-pack --git-branch` · 三跨族 23/23 终审 · 标书与白话讲解手册）**：
     - **Wave 1 · 真跨平台（macOS Apple Silicon / Linux / Windows）与非可编辑独立安装**：`v2/fde/patch_docker_runner.py` 新增 POSIX `0711` + 128-bit UUID 只读暂存挂载、SELinux enforcing 自动适配、OrbStack/Colima/Homebrew 自动探测、`unittest` 目录与无 `__init__.py` PEP 420 自动发现及 `try/finally` 容错清理；`v2/fde/local_executor.py` 新增容器桥接宿主机（`host.docker.internal` / `host.orb.internal`）DNS 校验 + HTTP 已校验 IP 钉死并阻断 AWS IPv6 IMDS (`fd00:ec2::/32`) 与 ULA；新增包内 `v2/bandi_cli.py`（拒信任意 CWD、`scripts/bandi.py --help` 导入 0 个 `v2.*`）、统一单源 `v2/fde/server_entry.py`（含 `InstanceLock`、端口校验、回环自动登录、`BANDI_UI_DIST`/`BANDI_PORTAL_DIST` 解析与优雅停机）、`v2/fde/runtime_probe.py`（脱敏回显、Apple Silicon MLX/Ollama 探测）、`scripts/install.sh`（LF）/ `scripts/install.ps1`、锁定 `uv.lock` 的 `deploy/Dockerfile` 及 GitHub Actions 真机 **`macos-latest`** CI 门禁；
