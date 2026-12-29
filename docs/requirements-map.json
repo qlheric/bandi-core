@@ -2789,7 +2789,8 @@
         "test_crossplatform_docker_orbstack_colima_and_local_llm_probe",
         "test_container_host_bridge_ssrf_and_imds_fail_closed",
         "test_bandi_cli_packaged_non_editable_and_zero_eager_v2_imports",
-        "test_install_scripts_dockerfile_locked_cdp_macos_paths_and_ci_macos_job"
+        "test_install_scripts_dockerfile_locked_cdp_macos_paths_and_ci_macos_job",
+        "test_trireview_wave1_hardening_userinfo_cwd_ipv6_imds_unittest_dir_and_server_entry"
       ]
     },
     {
@@ -2836,7 +2837,58 @@
       "testIds": [
         "test_multifile_1hop_focus_fast_path_vs_triggered_and_secret_exclusion",
         "test_hitl_takeover_immutable_lineage_strict_sod_and_model_escalation",
-        "test_bandi_apply_pack_git_branch_worktree_hooks_guard_and_rollback"
+        "test_bandi_apply_pack_git_branch_worktree_hooks_guard_and_rollback",
+        "test_trireview_wave2_hardening_multifile_ast_takeover_wsgi_and_git_apply_security"
+      ]
+    },
+    {
+      "id": "R-FDE-V43-WAVE3-UI-TAKEOVER-RELEASE-GUARDS",
+      "text": "v4.3.0 Wave 3 零主包增量 UI（懒加载 PatchDiffViewer HITL 接管/异构模型升级抽屉、谱系徽章与 bandi apply-pack --git-branch 指引）、OpenAPI 4.3.0、离线 Showcase v4.3.0 零外链纯度及全 7 条核心文件行数预算守卫",
+      "refs": [
+        {
+          "file": "fde-ui/src/components/PatchDiffViewer.tsx",
+          "line": 1
+        },
+        {
+          "file": "fde-ui/src/components/AcWorkerPanel.tsx",
+          "line": 465
+        },
+        {
+          "file": "fde-ui/src/api/workflows.ts",
+          "line": 680
+        },
+        {
+          "file": "fde-ui/src/types/workflows.ts",
+          "line": 550
+        },
+        {
+          "file": "v2/fde/asgi_app.py",
+          "line": 380
+        },
+        {
+          "file": "docs/showcase/index.html",
+          "line": 1
+        },
+        {
+          "file": "docs/showcase/architecture.html",
+          "line": 1
+        },
+        {
+          "file": "docs/bandi-fde-project-bid-v43.md",
+          "line": 1
+        },
+        {
+          "file": "docs/bandi-fde-executive-briefing-v43.md",
+          "line": 1
+        },
+        {
+          "file": "docs/bandi-v43-kernel-freeze-and-phase-a-handoff.md",
+          "line": 1
+        }
+      ],
+      "testIds": [
+        "test_v43_core_line_budgets_and_lazy_hitl_ui_surface",
+        "test_v43_openapi_version_and_showcase_offline_purity"
       ]
     }
   ]

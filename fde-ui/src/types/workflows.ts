@@ -554,6 +554,11 @@ export interface PatchProposalSummary {
   tdrl_stopped_reason?: string
   repo_map_sha256?: string
   apply_command_hint?: string
+  multifile_focus?: {
+    triggered: boolean
+    reason: string
+    focus_files: string[]
+  }
 }
 
 export interface AcPatchDetail extends PatchProposalSummary {
@@ -592,6 +597,10 @@ export interface AcWorkerRun {
   ai_review?: AcAiReview | null
   review: AcWorkerReview | null
   promoted_evidence_id: string
+  parent_run_id?: string
+  takeover_kind?: 'human_patch_edit' | 'model_escalation' | string
+  patch_author_actor?: string
+  escalated_from_executor?: string
 }
 
 export interface AcWorkerJob {

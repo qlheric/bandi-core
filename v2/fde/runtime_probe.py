@@ -178,9 +178,22 @@ def probe_local_llm_endpoints(
     if configured_raw:
         try:
             parsed = urllib.parse.urlsplit(configured_raw)
-            configured_host = parsed.netloc
+            # 绝不直接回显 parsed.netloc（可能内嵌 user:pass@ 凭据），仅重组 hostname[:port]
+            host_only = str(parsed.hostname or "").strip()
+            if host_only:
+                host_disp = f"[{host_only}]" if ":" in host_only else host_only
+                configured_host = f"{host_disp}:{parsed.port}" if parsed.port else host_disp
+            else:
+                configured_host = "<invalid>"
         except ValueError:
             configured_host = "<invalid>"
+
+    from . import security_primitives
+
+    safe_model = security_primitives.scrub_text_pii_and_secrets(
+        str(env.get("BANDI_LOCAL_LLM_MODEL") or "").strip(),
+        max_len=120,
+    )
 
     probe_fn = _tcp_loopback_open if tcp_probe_fn is None else tcp_probe_fn
     detected: list[dict[str, Any]] = []
@@ -199,7 +212,7 @@ def probe_local_llm_endpoints(
     return {
         "configured": bool(configured_raw),
         "configured_host": configured_host,
-        "configured_model": str(env.get("BANDI_LOCAL_LLM_MODEL") or "").strip(),
+        "configured_model": safe_model,
         "loopback_probed": bool(probe_network),
         "detected_engines": detected,
         "in_container": Path("/.dockerenv").exists()
@@ -226,15 +239,23 @@ def build_cross_platform_runtime_report(
     docker_info = discover_docker_runtime(env)
     llm_info = probe_local_llm_endpoints(env, probe_network=probe_network)
 
-    ui_dist_ready = bool(repo_root and (repo_root / "fde-ui" / "dist" / "index.html").is_file())
-    portal_dist_ready = bool(repo_root and (repo_root / "fde-portal" / "dist" / "index.html").is_file())
+    ui_dist_override = str(env.get("BANDI_UI_DIST") or "").strip()
+    portal_dist_override = str(env.get("BANDI_PORTAL_DIST") or "").strip()
+    ui_dist_path = Path(ui_dist_override) if ui_dist_override else (repo_root / "fde-ui" / "dist" if repo_root else None)
+    portal_dist_path = Path(portal_dist_override) if portal_dist_override else (repo_root / "fde-portal" / "dist" if repo_root else None)
+    ui_dist_ready = bool(ui_dist_path and (ui_dist_path / "index.html").is_file())
+    portal_dist_ready = bool(portal_dist_path and (portal_dist_path / "index.html").is_file())
     uv_available = bool(shutil.which("uv"))
     node_available = bool(shutil.which("node"))
     cargo_available = bool(shutil.which("cargo"))
 
     hints: list[str] = []
     if not ui_dist_ready or not portal_dist_ready:
-        if is_windows:
+        if repo_root is None:
+            hints.append(
+                "当前为独立 Python 包安装且未指定前端构建目录：请设置 BANDI_REPO_ROOT=<源码仓路径> 或 BANDI_UI_DIST / BANDI_PORTAL_DIST 指向已构建的 dist 目录（纯 API 模式不受影响）。"
+            )
+        elif is_windows:
             hints.append("请运行 `pwsh -NoProfile -File scripts/install.ps1` 构建双前端静态产物。")
         else:
             hints.append("请运行 `bash scripts/install.sh` 构建双前端静态产物。")

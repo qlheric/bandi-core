@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Mapping, Sequence
@@ -278,13 +279,32 @@ def build_runner_command_and_env(
             "/tmp:rw,noexec,nosuid,size=64m,mode=1777",
         )
     if clean_runner == "unittest":
-        # 先用 -I 隔离启动并加载标准库 unittest，再切入 /workspace 执行发现/指定单测，阻断 sitecustomize.py/unittest.py 遮蔽
+        # 先用 -I 隔离启动并加载标准库 unittest，再切入 /workspace 执行发现/指定单测，阻断 sitecustomize.py/unittest.py 遮蔽；
+        # 兼容目录目标（如 tests）与无 __init__.py 的 PEP 420 目录发现，防止 unittest -v tests 报 Ran 0 tests
         bootstrap = (
-            "import os, sys, unittest; "
-            "os.chdir('/workspace'); sys.path.append('/workspace'); "
-            "args = sys.argv[1:]; "
-            "argv = ['unittest', '-v', *args] if args else ['unittest', 'discover', '-s', '.', '-p', 'test_*.py', '-v']; "
-            "unittest.main(module=None, argv=argv)"
+            "import os, sys, unittest\n"
+            "os.chdir('/workspace')\n"
+            "sys.path.append('/workspace')\n"
+            "args = sys.argv[1:]\n"
+            "loader = unittest.TestLoader()\n"
+            "suite = unittest.TestSuite()\n"
+            "def _disc(d, pat='test_*.py'):\n"
+            "  tl = '.' if (d != '.' and os.path.isfile(os.path.join(d, '__init__.py'))) else d\n"
+            "  return loader.discover(d, pattern=pat, top_level_dir=tl)\n"
+            "if not args:\n"
+            "  suite.addTests(_disc('.'))\n"
+            "  if suite.countTestCases() == 0 and os.path.isdir('tests'):\n"
+            "    suite.addTests(_disc('tests'))\n"
+            "else:\n"
+            "  for tgt in args:\n"
+            "    if os.path.isdir(tgt):\n"
+            "      suite.addTests(_disc(tgt))\n"
+            "    elif os.path.isfile(tgt) and tgt.endswith('.py'):\n"
+            "      suite.addTests(_disc(os.path.dirname(tgt) or '.', os.path.basename(tgt)))\n"
+            "    else:\n"
+            "      suite.addTests(loader.loadTestsFromName(tgt))\n"
+            "res = unittest.TextTestRunner(verbosity=2).run(suite)\n"
+            "raise SystemExit(0 if res.wasSuccessful() else 1)\n"
         )
         return (
             ["python", "-I", "-c", bootstrap, *safe_targets],
@@ -453,47 +473,16 @@ def verify_patch_tier1_docker(
             "reason": "宿主机未找到 docker 可执行文件，无法执行 Tier-1 容器隔离验证",
         }
 
+    def _is_linux_selinux_enforcing() -> bool:
+        if not sys.platform.startswith("linux"):
+            return False
+        try:
+            return Path("/sys/fs/selinux/enforce").read_text(encoding="ascii", errors="ignore").strip() == "1"
+        except OSError:
+            return False
+
     container_name = f"bandi-pv-{uuid.uuid4().hex[:12]}"
-    staged_mount, staging_parent = _stage_posix_ro_docker_mount(shadow_dir)
-    mount_src = str(staged_mount)
-    test_cmd, container_envs, tmpfs_spec = build_runner_command_and_env(clean_runner, safe_targets)
-
-    cmd = [
-        docker_bin,
-        "run",
-        "--rm",
-        "--name",
-        container_name,
-        "--user",
-        "65534:65534",
-        "--network=none",
-        "--read-only",
-        "--tmpfs",
-        tmpfs_spec,
-        "--cap-drop=ALL",
-        "--security-opt",
-        "no-new-privileges:true",
-        "--pids-limit=128",
-        "--memory=512m",
-        "--cpus=1.0",
-    ]
-    for ek, ev in container_envs:
-        cmd.extend(["-e", f"{ek}={ev}"])
-    cmd.extend(["-v", f"{mount_src}:/workspace:ro"])
-    # npm_test 离线模式：仅当原仓存在合法非符号链接 node_modules 时追加独立只读挂载，绝不联网拉包
-    if clean_runner == "npm_test" and original_workspace is not None:
-        ws_root = Path(original_workspace).resolve()
-        nm_dir = ws_root / "node_modules"
-        if nm_dir.is_dir() and not _is_reparse_or_symlink(nm_dir):
-            try:
-                nm_resolved = nm_dir.resolve()
-                if nm_resolved.is_relative_to(ws_root):
-                    cmd.extend(["-v", f"{nm_resolved}:/workspace/node_modules:ro"])
-            except OSError:
-                pass
-    container_workdir = "/tmp" if clean_runner in ("unittest", "pytest") else "/workspace"
-    cmd.extend(["-w", container_workdir, image, *test_cmd])
-
+    staging_parent: Path | None = None
     started = time.monotonic()
     timed_out = False
     raw_output = ""
@@ -519,6 +508,54 @@ def verify_patch_tier1_docker(
             _LOGGER.warning("清理隔离容器失败 name=%s err=%s", container_name, type(rm_exc).__name__)
 
     try:
+        staged_mount, staging_parent = _stage_posix_ro_docker_mount(shadow_dir)
+        mount_src = str(staged_mount)
+        test_cmd, container_envs, tmpfs_spec = build_runner_command_and_env(clean_runner, safe_targets)
+        selinux_enforcing = _is_linux_selinux_enforcing()
+
+        cmd = [
+            docker_bin,
+            "run",
+            "--rm",
+            "--name",
+            container_name,
+            "--user",
+            "65534:65534",
+            "--network=none",
+            "--read-only",
+            "--tmpfs",
+            tmpfs_spec,
+            "--cap-drop=ALL",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--pids-limit=128",
+            "--memory=512m",
+            "--cpus=1.0",
+        ]
+        # npm_test 离线模式：仅当原仓存在合法非符号链接 node_modules 时追加独立只读挂载，绝不联网拉包
+        nm_mount_arg: str | None = None
+        if clean_runner == "npm_test" and original_workspace is not None:
+            ws_root = Path(original_workspace).resolve()
+            nm_dir = ws_root / "node_modules"
+            if nm_dir.is_dir() and not _is_reparse_or_symlink(nm_dir):
+                try:
+                    nm_resolved = nm_dir.resolve()
+                    if nm_resolved.is_relative_to(ws_root):
+                        nm_mount_arg = f"{nm_resolved}:/workspace/node_modules:ro"
+                except OSError:
+                    nm_mount_arg = None
+        if selinux_enforcing and nm_mount_arg is not None:
+            # 避免对原仓只读 node_modules 改写 SELinux 标签，仅放行只读容器标签读取
+            cmd.extend(["--security-opt", "label=disable"])
+        for ek, ev in container_envs:
+            cmd.extend(["-e", f"{ek}={ev}"])
+        ws_mount_opts = "ro,z" if (selinux_enforcing and nm_mount_arg is None) else "ro"
+        cmd.extend(["-v", f"{mount_src}:/workspace:{ws_mount_opts}"])
+        if nm_mount_arg is not None:
+            cmd.extend(["-v", nm_mount_arg])
+        container_workdir = "/tmp" if clean_runner in ("unittest", "pytest") else "/workspace"
+        cmd.extend(["-w", container_workdir, image, *test_cmd])
+
         # 严格只读进程退出码判成败（R6 洁净），合并输出仅做脱敏留痕与防零测试伪绿核验
         proc = subprocess.Popen(
             cmd,
@@ -540,7 +577,8 @@ def verify_patch_tier1_docker(
                 raw_output = (out_bytes or b"").decode("utf-8", errors="replace")
             except subprocess.TimeoutExpired:
                 raw_output = ""
-    except OSError:
+    except OSError as exc:
+        _LOGGER.warning("Tier-1 容器准备或启动失败 runner=%s err=%s", clean_runner, type(exc).__name__)
         return {
             "schema_version": "bandi-patch-tier1/1.1",
             "verification_tier": "tier1_docker_isolated",
@@ -549,7 +587,7 @@ def verify_patch_tier1_docker(
             "passed": False,
             "image": image,
             "runner": clean_runner,
-            "reason": "启动隔离 Docker 容器失败",
+            "reason": f"准备或启动隔离 Docker 容器失败（{type(exc).__name__}）",
         }
     finally:
         if container_started and (timed_out or exit_code != 0):

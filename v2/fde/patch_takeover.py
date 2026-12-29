@@ -22,6 +22,7 @@ from typing import Any, Callable, Mapping, Sequence
 from . import (
     ac_worker,
     ac_worker_context,
+    agent_routing,
     dispatch_bridge,
     edge_bridge,
     patch_sandbox,
@@ -98,6 +99,7 @@ def _load_parent_run_and_diagnosis(
 def _persist_derived_patch_run(
     data_dir: Path,
     *,
+    run_id: str,
     eid: str,
     parent: Mapping[str, Any],
     diagnosis: Mapping[str, Any],
@@ -115,7 +117,8 @@ def _persist_derived_patch_run(
     extra_lineage: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """将派生子补丁 run 以完整防篡改哈希与 BlobStore 形式原子落盘。"""
-    run_id = ac_worker._new_run_id()
+    clean_run_id = str(run_id or "").strip() or ac_worker._new_run_id()
+    run_id = clean_run_id
     runs_dir = ac_worker._ac_runs_dir(Path(data_dir), eid)
     if not state_io.is_ha_mode(Path(data_dir)):
         runs_dir.mkdir(parents=True, exist_ok=True)
@@ -260,19 +263,23 @@ def takeover_ac_run_patch(
     else:
         raise ac_worker.AcWorkerError("invalid", "HITL 补丁接管必须提供非空 patch_edits 或 raw_patch_text")
 
+    if not parsed_edits:
+        raise ac_worker.AcWorkerError("invalid", "HITL 补丁接管至少需要 1 条非空补丁编辑")
+
     parent, diagnosis, _diag_prompt = _load_parent_run_and_diagnosis(Path(data_dir), eid, parent_run_id)
     ctx_pack = ac_worker.build_ac_context_bundle(Path(data_dir), eid, str(parent.get("ac_id") or ""), workspace=ws_path)
     effective_level = str(parent.get("effective_data_level") or "L2")
 
+    derived_run_id = ac_worker._new_run_id()
     adapter = worker_spi.LocalPatchProposalAdapter()
     spec = worker_spi.WorkerTaskSpec(
-        run_id=f"hitl_{hashlib.sha256(f'{parent_run_id}:{clean_actor}'.encode('utf-8')).hexdigest()[:8]}",
+        run_id=derived_run_id,
         engagement_id=eid,
         ac_id=str(parent.get("ac_id") or ""),
         data_level=effective_level,
         mode="local_patch_proposal",
         fde_role=str(parent.get("fde_role") or "builder"),
-        builder_agent_id=str(parent.get("builder_agent_id") or "human-fde-takeover"),
+        builder_agent_id=f"human:{clean_actor[:48]}",
         builder_model_family="human-fde-takeover",
         executor="worker:local-human-takeover",
         instruction=clean_instr,
@@ -299,6 +306,7 @@ def takeover_ac_run_patch(
     status = "completed" if hdl.status == "completed" else "failed"
     return _persist_derived_patch_run(
         Path(data_dir),
+        run_id=derived_run_id,
         eid=eid,
         parent=parent,
         diagnosis=diagnosis,
@@ -364,12 +372,34 @@ def escalate_ac_run_patch(
     builder_family = str(plan.get("model_family") or selected.get("model_family") or parent.get("builder_model_family") or "")
 
     clean_target_exec = str(target_executor or "").strip()
-    executor = clean_target_exec or str(plan.get("executor") or parent.get("executor") or "")
+    planned_executor = str(plan.get("executor") or parent.get("executor") or "")
+    executor = clean_target_exec or planned_executor
     if not dispatch_bridge.is_local_executor(executor):
         raise ac_worker.AcWorkerError(
             "local_executor_required",
             f"D-007 密级与沙箱红线：模型升级续跑仅允许严格本地隔离执行器 worker:local-*（如 worker:local-mlx-32b / worker:local-vllm），拒绝 {executor!r}",
         )
+    if clean_target_exec and clean_target_exec != planned_executor:
+        # 覆写 target_executor 时同步更新归属员工卡与模型家族，防止跨家族复核错把升级模型当成原模型家族
+        matched_card: Mapping[str, Any] | None = None
+        listing = agent_routing.list_agent_cards(Path(data_dir))
+        if listing.get("status") == "valid":
+            for card in listing.get("agents") or []:
+                if (
+                    isinstance(card, Mapping)
+                    and card.get("status") == "active"
+                    and card.get("deployment") == "local"
+                    and str(card.get("executor_ref") or "").strip() == clean_target_exec
+                ):
+                    matched_card = card
+                    break
+        if matched_card is not None:
+            builder_agent_id = str(matched_card.get("agent_id") or builder_agent_id)
+            builder_family = str(matched_card.get("model_family") or builder_family)
+        else:
+            prof_slug = clean_target_exec.split(":", 1)[1].strip() if ":" in clean_target_exec else clean_target_exec
+            builder_agent_id = f"escalated:{prof_slug[:48]}"
+            builder_family = f"escalated-{prof_slug[:48]}"
 
     clean_instr = (
         ac_worker_context._clean_str(instruction, "instruction", max_len=2000)
@@ -377,9 +407,10 @@ def escalate_ac_run_patch(
         or f"升级执行器 {executor} 续跑解决 {ac_id}"
     )
     ctx_pack = ac_worker.build_ac_context_bundle(Path(data_dir), eid, ac_id, workspace=ws_path)
+    derived_run_id = ac_worker._new_run_id()
     adapter = worker_spi.LocalPatchProposalAdapter()
     spec = worker_spi.WorkerTaskSpec(
-        run_id=f"esc_{hashlib.sha256(f'{parent_run_id}:{executor}'.encode('utf-8')).hexdigest()[:8]}",
+        run_id=derived_run_id,
         engagement_id=eid,
         ac_id=ac_id,
         data_level=effective_level,
@@ -414,6 +445,7 @@ def escalate_ac_run_patch(
     status = "completed" if hdl.status == "completed" else "failed"
     return _persist_derived_patch_run(
         Path(data_dir),
+        run_id=derived_run_id,
         eid=eid,
         parent=parent,
         diagnosis=diagnosis,

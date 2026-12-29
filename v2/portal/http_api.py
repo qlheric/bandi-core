@@ -39,6 +39,7 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import os
 import re
 import urllib.parse
 from pathlib import Path
@@ -862,13 +863,21 @@ def _route_upload(handler: Any, data_dir: Path, session: Session, body: Mapping[
 
 
 def serve_static(handler: Any, path: str) -> None:
-    """`/portal/` 静态资源服务与 `/portal/healthz`、`/portal/readyz` 探针（支持 monkeypatch PORTAL_DIST）。"""
+    """`/portal/` 静态资源服务与 `/portal/healthz`、`/portal/readyz` 探针（支持 monkeypatch PORTAL_DIST 与非可编辑安装环境变量覆盖）。"""
     app = getattr(handler, "app", None)
     data_dir = Path(app.data_dir) if app is not None and getattr(app, "data_dir", None) is not None else None
+    portal_dist = Path(PORTAL_DIST)
+    if not (portal_dist / "index.html").is_file():
+        env_pdist = str(os.environ.get("BANDI_PORTAL_DIST") or "").strip()
+        env_root = str(os.environ.get("BANDI_REPO_ROOT") or "").strip()
+        if env_pdist:
+            portal_dist = Path(env_pdist)
+        elif env_root:
+            portal_dist = Path(env_root) / "fde-portal" / "dist"
     portal_http_support.serve_portal_static(
         handler,
         path,
-        portal_dist=Path(PORTAL_DIST),
+        portal_dist=portal_dist,
         data_dir=data_dir,
     )
 

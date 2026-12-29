@@ -414,3 +414,250 @@ def test_bandi_apply_pack_git_branch_worktree_hooks_guard_and_rollback(tmp_path:
     cur_br = subprocess.run(["git", "symbolic-ref", "--short", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
     assert cur_br == "bandi/ac-1-inplace"
     assert not pwn_marker.exists()
+
+
+def test_trireview_wave2_hardening_multifile_ast_takeover_wsgi_and_git_apply_security(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """三方终审 Wave 2 行为回归锁：ranked_files/AST 展开、HITL 空列表拒 LLM、升级模型归属与 run_id 一致、WSGI 双栈、Git 恶配置/detached HEAD/post-create 回滚/120000 拒签。"""
+    from v2.fde import http_app, patch_git_apply, patch_handoff_pack, patch_multifile, patch_takeover, team_auth
+
+    # 1) patch_multifile: AST 正确展开 `from pkg import mod_a, mod_b` 与相对 `from . import mod_b`，且 planned_multifile 读取 ranked_files
+    ws_mf = tmp_path / "ws_mf_ast"
+    (ws_mf / "pkg").mkdir(parents=True)
+    (ws_mf / "tests").mkdir(parents=True)
+    (ws_mf / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws_mf / "pkg" / "mod_a.py").write_text("from . import mod_b\ndef f(x): return mod_b.g(x)\n", encoding="utf-8")
+    (ws_mf / "pkg" / "mod_b.py").write_text("def g(x): return x + 1\n", encoding="utf-8")
+    (ws_mf / "tests" / "test_pkg.py").write_text("from pkg import mod_a, mod_b\n", encoding="utf-8")
+
+    mf_ast = patch_multifile.build_focused_multifile_context(
+        ws_mf,
+        traceback_text='File "/workspace/tests/test_pkg.py", line 1, in <module>',
+        strategy="auto",
+    )
+    assert mf_ast["triggered"] is True
+    assert "pkg/mod_a.py" in mf_ast["focus_files"] and "pkg/mod_b.py" in mf_ast["focus_files"]
+
+    # planned_multifile 无 traceback 时通过 repo-map ranked_files 命中业务源码
+    mf_plan = patch_multifile.build_focused_multifile_context(ws_mf, traceback_text="", strategy="planned_multifile")
+    assert mf_plan["triggered"] is True
+    assert any(p.startswith("pkg/") for p in mf_plan["focus_files"])
+
+    # 2) patch_takeover: patch_edits=[] 严禁跌回 LLM 生成；escalate 覆写 target_executor 更新归属家族且 run_id 与产物一致
+    data_dir = tmp_path / "data_tr2"
+    eid = _seed_eng_with_agents(data_dir, eid="eng-tr2")
+    ws_tk = tmp_path / "ws_tk"
+    (ws_tk / "src").mkdir(parents=True)
+    (ws_tk / "src" / "app.py").write_text("def v():\n    return 1\n", encoding="utf-8")
+
+    parent_res = ac_worker.dispatch_ac_run(
+        data_dir,
+        eid,
+        ac_id="AC-1",
+        mode="local_patch_proposal",
+        workspace=ws_tk,
+        patch_edits=[{"path": "src/app.py", "search": "return 1", "replace": "return 2"}],
+        actor="builder@corp.local",
+    )
+    parent_rid = parent_res["ac_run"]["run_id"]
+
+    with pytest.raises(ac_worker.AcWorkerError) as exc_empty:
+        patch_takeover.takeover_ac_run_patch(
+            data_dir, eid, parent_rid, workspace=ws_tk, actor="alice@corp.local", patch_edits=[]
+        )
+    assert exc_empty.value.code == "invalid"
+
+    # HITL run_id 一致性核验
+    tk_ok = patch_takeover.takeover_ac_run_patch(
+        data_dir,
+        eid,
+        parent_rid,
+        workspace=ws_tk,
+        actor="alice@corp.local",
+        patch_edits=[{"path": "src/app.py", "search": "return 1", "replace": "return 3"}],
+    )
+    tk_rid = tk_ok["ac_run"]["run_id"]
+    art_text = (data_dir / "fde" / "engagements" / eid / tk_ok["ac_run"]["artifact_ref"]).read_text(encoding="utf-8")
+    assert tk_rid in art_text and "hitl_" not in art_text
+
+    # 升级覆写 target_executor 时更新 builder_agent_id 与 builder_model_family
+    class _FakeResp:
+        status = 200
+        def __init__(self, body: bytes) -> None:
+            self._b = body
+        def read(self, n: int = -1) -> bytes:
+            return self._b if n < 0 else self._b[:n]
+        def __enter__(self) -> "_FakeResp":
+            return self
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    fake_llm_body = json.dumps(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "FILE: src/app.py\n<<<<<<< SEARCH\nreturn 1\n=======\nreturn 9\n>>>>>>> REPLACE\n",
+                    }
+                }
+            ]
+        }
+    ).encode("utf-8")
+    esc_res = patch_takeover.escalate_ac_run_patch(
+        data_dir,
+        eid,
+        parent_rid,
+        workspace=ws_tk,
+        actor="lead@corp.local",
+        target_executor="worker:local-mlx-32b",
+        env={
+            "BANDI_LOCAL_LLM_BASE_URL": "http://127.0.0.1:8080/v1",
+            "BANDI_LOCAL_LLM_MODEL": "qwen3-32b-mlx",
+        },
+        opener=lambda _req, timeout=30: _FakeResp(fake_llm_body),
+    )
+    esc_run = esc_res["ac_run"]
+    assert esc_run["executor"] == "worker:local-mlx-32b"
+    assert esc_run["builder_model_family"] == "escalated-local-mlx-32b"
+    assert esc_run["builder_agent_id"] == "escalated:local-mlx-32b"
+    esc_art = (data_dir / "fde" / "engagements" / eid / esc_run["artifact_ref"]).read_text(encoding="utf-8")
+    assert esc_run["run_id"] in esc_art and "esc_" not in esc_art
+
+    # 3) WSGI 栈双栈契约验证（v2/console/fde_routes_v20.py takeover + escalate：403/201/portal_only 404）
+    monkeypatch.setenv("BANDI_ALLOWED_INTAKE_ROOTS", str(ws_tk))
+    app = http_app.FdeApp(data_dir=data_dir, require_read_auth=False)
+    op_fde = team_auth.create_operator(
+        data_dir, operator_id="op_wsgi_fde", email="wsgi.fde@corp.local", name="WSGI FDE", role="fde", engagement_scopes=[eid]
+    )
+    httpd = http_app.make_fde_server(app, host="127.0.0.1", port=0)
+    portal_httpd = http_app.make_fde_server(app, host="127.0.0.1", port=0, portal_only=True)
+    import threading
+    import urllib.error
+    import urllib.request
+
+    t_main = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t_port = threading.Thread(target=portal_httpd.serve_forever, daemon=True)
+    t_main.start()
+    t_port.start()
+    try:
+        base_main = f"http://127.0.0.1:{httpd.server_address[1]}"
+        base_port = f"http://127.0.0.1:{portal_httpd.server_address[1]}"
+
+        def _post_wsgi(url: str, tok: str, body_obj: dict[str, object]) -> tuple[int, dict[str, object]]:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body_obj).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json", "X-Console-Token": tok},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read().decode("utf-8"))
+
+        st_403, _ = _post_wsgi(
+            f"{base_main}/api/fde/engagements/{eid}/ac-runs/{parent_rid}/patch/takeover",
+            op_fde["token"],
+            {"workspace": str(ws_tk), "allow_test_file_edits": True, "patch_edits": [{"path": "src/app.py", "search": "return 1", "replace": "return 8"}]},
+        )
+        assert st_403 == 403
+
+        st_201, d_201 = _post_wsgi(
+            f"{base_main}/api/fde/engagements/{eid}/ac-runs/{parent_rid}/patch/takeover",
+            op_fde["token"],
+            {"workspace": str(ws_tk), "patch_edits": [{"path": "src/app.py", "search": "return 1", "replace": "return 7"}]},
+        )
+        assert st_201 == 201 and d_201["ac_run"]["patch_author_actor"] == "wsgi.fde@corp.local"
+
+        st_esc_403, _ = _post_wsgi(
+            f"{base_main}/api/fde/engagements/{eid}/ac-runs/{parent_rid}/patch/escalate",
+            op_fde["token"],
+            {"workspace": str(ws_tk), "allow_test_file_edits": True, "target_executor": "worker:local-mlx-32b"},
+        )
+        assert st_esc_403 == 403
+
+        st_p404, _ = _post_wsgi(
+            f"{base_port}/api/fde/engagements/{eid}/ac-runs/{parent_rid}/patch/takeover",
+            app.get_token(),
+            {"workspace": str(ws_tk)},
+        )
+        assert st_p404 == 404
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        portal_httpd.shutdown()
+        portal_httpd.server_close()
+
+    # 4) patch_handoff_pack: 拒绝 mode 120000 符号链接新建与已有符号链接目标改写（index ... 120000）
+    sym_diff = (
+        "diff --git a/evil_link b/evil_link\n"
+        "new file mode 120000\n"
+        "--- /dev/null\n"
+        "+++ b/evil_link\n"
+        "@@ -0,0 +1 @@\n"
+        "+/etc/passwd\n"
+    )
+    ok_sym, _, _ = patch_handoff_pack.extract_unified_diff_paths(sym_diff)
+    assert ok_sym is False
+    sym_mod_diff = (
+        "diff --git a/existing_link b/existing_link\n"
+        "index 1111111..2222222 120000\n"
+        "--- a/existing_link\n"
+        "+++ b/existing_link\n"
+        "@@ -1 +1 @@\n"
+        "-old_target\n"
+        "+/etc/shadow\n"
+    )
+    ok_sym_mod, _, _ = patch_handoff_pack.extract_unified_diff_paths(sym_mod_diff)
+    assert ok_sym_mod is False
+
+    # 5) patch_git_apply: 恶意 .git/config (filter / include.path / extensions.worktreeConfig) fail-closed 拦截 + detached HEAD + post-create base_drift 回滚
+    if not shutil.which("git"):
+        return
+    repo = tmp_path / "repo_sec"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "app.py").write_bytes(b"def v():\n    return 1\n")
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@corp.local"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "c1"], cwd=str(repo), check=True, capture_output=True)
+
+    # 先导出合法包
+    ac_worker.review_ac_run(data_dir, eid, tk_rid, decision="approved", review_note="ok", reviewer_actor="bob@corp.local")
+    valid_pack = tmp_path / "valid_tk_pack.zip"
+    patch_handoff_pack.build_patch_handoff_pack(data_dir, eid, tk_rid, out_zip=valid_pack)
+
+    # 5a) 投毒 .git/config filter.evil.smudge / include.path / extensions.worktreeConfig -> unsafe_repo_config 阻断
+    for cfg_key, cfg_val in (
+        ("filter.evil.smudge", "echo PWNED"),
+        ("include.path", ".bandi/evil.cfg"),
+        ("extensions.worktreeConfig", "true"),
+    ):
+        subprocess.run(["git", "config", cfg_key, cfg_val], cwd=str(repo), check=True, capture_output=True)
+        with pytest.raises(patch_git_apply.PatchGitApplyError) as exc_cfg:
+            patch_git_apply.apply_patch_handoff_pack_to_git(valid_pack, repo, git_branch="bandi/blocked-cfg")
+        assert exc_cfg.value.code == "unsafe_repo_config", cfg_key
+        subprocess.run(["git", "config", "--unset", cfg_key], cwd=str(repo), check=True, capture_output=True)
+
+    # 5b) detached HEAD + post-create base_drift 自动回滚恢复到原 SHA 并删除新建分支
+    (repo / "src" / "app.py").write_bytes(b"def v():\n    return 999\n")
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "drift"], cwd=str(repo), check=True, capture_output=True)
+    drift_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+    subprocess.run(["git", "checkout", "--detach", drift_sha], cwd=str(repo), check=True, capture_output=True)
+
+    with pytest.raises(patch_git_apply.PatchGitApplyError) as exc_drift:
+        patch_git_apply.apply_patch_handoff_pack_to_git(valid_pack, repo, git_branch="bandi/drift-rollback")
+    assert exc_drift.value.code == "base_drift"
+    # 确认切回原 detached SHA，且新建分支已被彻底删除，原文件完好
+    after_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+    assert after_sha == drift_sha
+    br_chk = subprocess.run(["git", "show-ref", "--verify", "--quiet", "refs/heads/bandi/drift-rollback"], cwd=str(repo))
+    assert br_chk.returncode != 0
+    assert (repo / "src" / "app.py").read_bytes() == b"def v():\n    return 999\n"
+

@@ -2,8 +2,11 @@
 
 ## 当前口径（先读）
 
-- [README](../README.md)：项目定位（`v4.2.0` 图谱自修 × 确定性防退化 × 双端减重协同：Rust `bandi-edge v3.1.0` 多核 `repo-map` 与 `verify-patch-pack`、6 语言离线 Docker TDRL 自修与反作弊测试禁改锁、SoD 门控可回滚补丁交接包、9 类确定性断言引擎 + 4 源失败沉淀黄金集 + 5 维盲态 Shadow-Diff、53/53 域零共享盘 HA 0 新表、`AcWorkerPanel` 485 行拆瘦与门户独立 Before/After 验真铁证）、里程碑总览、运行入口与实测口径。
-- [CHANGELOG](../CHANGELOG.md)：全版本单一变更总账（`v1.0.0` → `v4.2.0`）。
+- [README](../README.md)：项目定位（`v4.3.0` 内核毕业封版：macOS Apple Silicon / Linux / Windows 真跨平台安装与 CI、1-Hop 跨文件 AST 自修与 6 语言离线 Docker TDRL、HITL 人工接管与异构模型升级、防 RCE `bandi apply-pack --git-branch --worktree`、Rust `bandi-edge v3.1.0`、9 类确定性断言 + 5 维盲态 Shadow-Diff、53/53 域零共享盘 HA、双端拆瘦与三跨族 23/23 全项目终审清零）、里程碑总览、运行入口与实测口径。
+- [CHANGELOG](../CHANGELOG.md)：全版本单一变更总账（`v1.0.0` → `v4.3.0`）。
+- [bandi-fde-project-bid-v43.md](bandi-fde-project-bid-v43.md)：企业级项目技术标书与实施交付标准方案模板（面向采购/CIO/CISO/QA，基于 OpenSpec 契约与 `v4.3.0` 实测数据）。
+- [bandi-fde-executive-briefing-v43.md](bandi-fde-executive-briefing-v43.md)：给企业老板与非开发业务总监的 15 分钟白话讲解手册（4 本账、两档部署、5 分钟现场演示剧本与 10 个刁钻提问答法）。
+- [bandi-v43-kernel-freeze-and-phase-a-handoff.md](bandi-v43-kernel-freeze-and-phase-a-handoff.md)：班底内核 `v4.3.0` 封版宣言与 Phase A 真实业务仓试炼交接卡。
 - [release-v1.9.0.md](release-v1.9.0.md)：`v1.9.0` ALCOA+ 单文件离线合规证据包、框架无关便携知识资产包导出/防伪造导入与备份演练外部回执核验发布说明。
 - [release-v1.8.0.md](release-v1.8.0.md)：`v1.8.0` 独立双视角配置、外部只读回执三态验真（`DataQualityReceipt` / `VendorEvalReceipt`）与轻量供应商准入治理发布说明。
 - [release-v1.7.0.md](release-v1.7.0.md)：`v1.7.0` 本地受控只读多步工具循环、`pg_stat_statements` 写放大/存储上限排序、Nginx/Envoy/JSONL 去 PII 日志排障与多渠道 SSRF 脱敏告警发布说明。

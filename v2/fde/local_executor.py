@@ -418,7 +418,10 @@ def validate_local_base_url(
         # 展开 IPv4-mapped IPv6（如 ::ffff:169.254.169.254）防 SSRF 绕过
         if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
             ip_obj = ip_obj.ipv4_mapped
-        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+        is_ipv6_imds = isinstance(ip_obj, ipaddress.IPv6Address) and (
+            ip_obj in ipaddress.IPv6Network("fd00:ec2::/32")
+        )
+        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified or is_ipv6_imds:
             raise LocalExecutorError(
                 "unsafe_endpoint",
                 f"D-007 红线：禁止访问链路本地/元数据或保留 IP（{host}）",
@@ -432,32 +435,11 @@ def validate_local_base_url(
             f"D-007 红线：IP {host} 不在本地回环或已授权私网白名单内（拒绝出网）",
         )
 
-    # 非 IP 主机名：默认仅允许 localhost；容器内桥接宿主机 MLX/Ollama 需处于容器环境且解析 IP 严守非公网/非 IMDS
+    # 非 IP 主机名：默认仅允许 localhost；容器内桥接宿主机 MLX/Ollama 需处于容器环境且解析 IP 严守非公网/非 IMDS/非 ULA
     if host in _LOOPBACK_HOSTS:
         return text.rstrip("/")
     if host in _CONTAINER_HOST_BRIDGES and _is_container_bridge_enabled(environ):
-        resolver = _resolve_host_ips if host_resolver is None else host_resolver
-        try:
-            resolved_ips = list(resolver(host))
-        except OSError as exc:
-            raise LocalExecutorError(
-                "unsafe_endpoint",
-                f"D-007 红线：容器宿主机桥接域名 {host} 无法解析（{type(exc).__name__}）",
-            ) from None
-        if not resolved_ips:
-            raise LocalExecutorError("unsafe_endpoint", f"D-007 红线：容器宿主机桥接域名 {host} 未返回任何 IP")
-        for raw_ip in resolved_ips:
-            try:
-                rip = ipaddress.ip_address(str(raw_ip).strip())
-            except ValueError as exc:
-                raise LocalExecutorError("unsafe_endpoint", f"D-007 红线：桥接域名 {host} 返回非法 IP") from exc
-            if isinstance(rip, ipaddress.IPv6Address) and rip.ipv4_mapped is not None:
-                rip = rip.ipv4_mapped
-            if rip.is_link_local or rip.is_multicast or rip.is_unspecified or not (rip.is_loopback or rip.is_private):
-                raise LocalExecutorError(
-                    "unsafe_endpoint",
-                    f"D-007 红线：拒绝桥接域名 {host} 解析到公网或元数据地址（{rip}）",
-                )
+        _validate_container_bridge_ips(host, host_resolver=host_resolver)
         return text.rstrip("/")
     if host in allowed_hosts:
         return text.rstrip("/")
@@ -465,6 +447,46 @@ def validate_local_base_url(
         "unsafe_endpoint",
         f"D-007 红线：主机 {host} 未登记在 {LOCAL_LLM_ALLOWED_HOSTS_ENV} 白名单中（默认仅放行回环）",
     )
+
+
+def _validate_container_bridge_ips(
+    host: str,
+    *,
+    host_resolver: Callable[[str], Sequence[str]] | None = None,
+) -> list[str]:
+    """解析并校验容器宿主机桥接域名（仅放行回环与 RFC1918 私网 IPv4，拒绝公网/链路本地/IPv6 ULA 元数据段）。"""
+    resolver = _resolve_host_ips if host_resolver is None else host_resolver
+    try:
+        resolved_ips = list(resolver(host))
+    except OSError as exc:
+        raise LocalExecutorError(
+            "unsafe_endpoint",
+            f"D-007 红线：容器宿主机桥接域名 {host} 无法解析（{type(exc).__name__}）",
+        ) from None
+    if not resolved_ips:
+        raise LocalExecutorError("unsafe_endpoint", f"D-007 红线：容器宿主机桥接域名 {host} 未返回任何 IP")
+    validated: list[str] = []
+    for raw_ip in resolved_ips:
+        try:
+            rip = ipaddress.ip_address(str(raw_ip).strip())
+        except ValueError as exc:
+            raise LocalExecutorError("unsafe_endpoint", f"D-007 红线：桥接域名 {host} 返回非法 IP") from exc
+        if isinstance(rip, ipaddress.IPv6Address) and rip.ipv4_mapped is not None:
+            rip = rip.ipv4_mapped
+        is_ipv6_ula = isinstance(rip, ipaddress.IPv6Address) and (rip in ipaddress.IPv6Network("fc00::/7"))
+        if (
+            rip.is_link_local
+            or rip.is_multicast
+            or rip.is_unspecified
+            or is_ipv6_ula
+            or not (rip.is_loopback or rip.is_private)
+        ):
+            raise LocalExecutorError(
+                "unsafe_endpoint",
+                f"D-007 红线：拒绝桥接域名 {host} 解析到公网或元数据/ULA 地址（{rip}）",
+            )
+        validated.append(str(rip))
+    return validated
 
 
 def _extract_local_profile(executor_or_profile: str) -> str:
@@ -568,11 +590,27 @@ def resolve_local_endpoint(
         )
 
     api_key = _resolve_api_key(endpoint_cfg, env=environ, opener=opener)
+    # 对 HTTP 容器桥接域名固定已校验 IP + Host 头，消除校验与连接之间的 DNS Rebinding TOCTOU
+    connect_base_url = base_url
+    pinned_host_header = ""
+    parsed_base = urllib.parse.urlsplit(base_url)
+    base_host_lower = str(parsed_base.hostname or "").strip().lower()
+    if parsed_base.scheme == "http" and base_host_lower in _CONTAINER_HOST_BRIDGES and _is_container_bridge_enabled(environ):
+        pinned_ips = _validate_container_bridge_ips(base_host_lower)
+        pinned_ip = pinned_ips[0]
+        ip_literal = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+        port_part = f":{parsed_base.port}" if parsed_base.port else ""
+        connect_base_url = urllib.parse.urlunsplit(
+            (parsed_base.scheme, f"{ip_literal}{port_part}", parsed_base.path, "", "")
+        ).rstrip("/")
+        pinned_host_header = parsed_base.netloc
     return {
         "profile": profile,
         "executor": f"worker:{profile}",
         "base_url": base_url,
-        "base_url_host": urllib.parse.urlsplit(base_url).netloc,
+        "connect_base_url": connect_base_url,
+        "pinned_host_header": pinned_host_header,
+        "base_url_host": parsed_base.netloc,
         "model": model,
         "timeout_s": timeout_s,
         "reasoning_effort": reasoning_raw,
@@ -649,11 +687,14 @@ def _post_chat_completions(
     stream: bool = False,
     on_token: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    url = f"{cfg['base_url']}/chat/completions"
+    target_base = str(cfg.get("connect_base_url") or cfg["base_url"])
+    url = f"{target_base}/chat/completions"
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream" if stream else "application/json",
     }
+    if cfg.get("pinned_host_header"):
+        headers["Host"] = str(cfg["pinned_host_header"])
     if cfg["api_key"]:
         headers["Authorization"] = f"Bearer {cfg['api_key']}"
     body = json.dumps(request_payload, ensure_ascii=False).encode("utf-8")
@@ -661,7 +702,7 @@ def _post_chat_completions(
     # 优先复用 Keep-Alive httpx.Client（当调用方未注入自定义 opener 且 httpx 可用时）
     if opener is None:
         try:
-            client = _get_keepalive_httpx_client(str(cfg["base_url"]), env=env)
+            client = _get_keepalive_httpx_client(target_base, env=env)
         except security_primitives.EnterpriseSecurityError as exc:
             raise LocalExecutorError(exc.code, str(exc)) from None
         if client is not None:
@@ -1289,8 +1330,11 @@ def probe_local_endpoint(
             "error": str(exc),
         }
 
-    url = f"{cfg['base_url']}/models"
+    target_base = str(cfg.get("connect_base_url") or cfg["base_url"])
+    url = f"{target_base}/models"
     headers = {"Accept": "application/json"}
+    if cfg.get("pinned_host_header"):
+        headers["Host"] = str(cfg["pinned_host_header"])
     if cfg["api_key"]:
         headers["Authorization"] = f"Bearer {cfg['api_key']}"
     req = urllib.request.Request(url, method="GET", headers=headers)

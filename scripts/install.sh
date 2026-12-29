@@ -97,8 +97,9 @@ else
   echo "[3/4] 已跳过 Rust 编译 (--skip-rust)"
 fi
 
-# 4. 宿主机与边缘运行时体检
+# 4. 宿主机与边缘运行时体检（预先初始化默认 solo 数据目录，确保全新克隆目录 data_dir_rw 检查为绿）
 echo "[4/4] 执行跨平台环境体检 (bandi doctor)..."
+mkdir -p "${REPO_ROOT}/var/bandi-solo"
 "${PY_BIN}" "${REPO_ROOT}/scripts/bandi.py" doctor --no-probe-llm
 
 echo "============================================================"

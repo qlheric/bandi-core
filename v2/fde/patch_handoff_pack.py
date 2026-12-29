@@ -77,8 +77,25 @@ def extract_unified_diff_paths(diff_text: str) -> tuple[bool, list[str], str]:
                 i += 1
                 continue
             in_hunk = False
-        if ln.startswith(("GIT binary patch", "Binary files ", "rename from ", "rename to ", "copy from ", "copy to ")):
+        if ln.startswith(
+            (
+                "GIT binary patch",
+                "Binary files ",
+                "rename from ",
+                "rename to ",
+                "copy from ",
+                "copy to ",
+                "new file mode 120",
+                "old mode 120",
+                "new mode 120",
+                "deleted file mode 120",
+            )
+        ):
             return False, [], f"补丁包含不受支持的高危头：{ln[:64]}"
+        if ln.startswith("index "):
+            idx_parts = ln.split()
+            if len(idx_parts) >= 3 and idx_parts[-1].startswith("120"):
+                return False, [], f"补丁包含符号链接目标改写（index mode {idx_parts[-1]}），已拒绝"
         if ln.startswith("diff --git "):
             in_hunk = False
             parts = ln[len("diff --git ") :].strip().split(" ")
@@ -579,6 +596,7 @@ def build_patch_handoff_pack(
         "review_event_id": rev_event_id,
         "review_sha256": str(review.get("review_sha256") or ""),
         "dispatched_by": dispatched_by,
+        "patch_author_actor": str(record.get("patch_author_actor") or ""),
         "builder_agent_id": str(record.get("builder_agent_id") or ""),
         "builder_model_family": str(record.get("builder_model_family") or ""),
         "ai_review_verdict": str(ai_rev.get("verdict") or ""),
@@ -760,8 +778,13 @@ def verify_patch_handoff_pack(
         return _fail_py("sod_not_approved", "缺少 approved 签收锚点")
     rev_by = str(sod.get("reviewed_by") or "").strip()
     disp_by = str(sod.get("dispatched_by") or "").strip()
-    if not rev_by or (disp_by and change_quota_realism._same_identity(rev_by, disp_by)):
-        return _fail_py("sod_violation", "SoD 校验失败：签收人与构建人相同（含别名归一化）或缺失")
+    patch_author = str(sod.get("patch_author_actor") or "").strip()
+    if (
+        not rev_by
+        or (disp_by and change_quota_realism._same_identity(rev_by, disp_by))
+        or (patch_author and change_quota_realism._same_identity(rev_by, patch_author))
+    ):
+        return _fail_py("sod_violation", "SoD 校验失败：签收人与构建人或补丁作者相同（含别名归一化）或缺失")
 
     return {
         "ok": True,

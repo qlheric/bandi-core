@@ -23,7 +23,7 @@ import zipfile
 
 
 def _detect_repo_root() -> Path | None:
-    """探测是否存在完整源码仓根目录（非可编辑 wheel 安装时可能不存在 scripts/）。"""
+    """探测是否存在可信源码仓根目录（绝不信任任意当前工作目录 cwd，防外部仓 scripts/fde_server.py 劫持）。"""
     env_root = str(os.environ.get("BANDI_REPO_ROOT") or "").strip()
     if env_root:
         cand = Path(env_root).resolve()
@@ -32,9 +32,6 @@ def _detect_repo_root() -> Path | None:
     pkg_parent = Path(__file__).resolve().parent.parent
     if (pkg_parent / "scripts").is_dir() and (pkg_parent / "pyproject.toml").is_file():
         return pkg_parent
-    cwd = Path.cwd().resolve()
-    if (cwd / "scripts" / "fde_server.py").is_file() and (cwd / "pyproject.toml").is_file():
-        return cwd
     return None
 
 

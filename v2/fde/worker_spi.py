@@ -1060,11 +1060,16 @@ class LocalPatchProposalAdapter:
                     "output_slice": sanitize_slice(feedback_msg, max_len=240),
                 },
             )
+            extra_focus = (
+                multifile_section
+                if (multifile_section and feedback_phase != "tdrl_tier1_test_repair")
+                else ""
+            )
             repair_prompt = (
-                f"{spec.context_prompt}\n\n"
+                f"{spec.context_prompt}{extra_focus}\n\n"
                 f"## TDRL 自修反馈（第 {attempt + 2}/{total_attempts} 轮）\n"
                 f"{feedback_msg}\n\n"
-                "请输出修复后的补丁（推荐 FILE: <路径> + <<<<<<< SEARCH / ======= / >>>>>>> REPLACE 块，或合法 JSON）。"
+                "请严格逐行逐空格照抄上方源码原文构造 SEARCH 块，输出修复后的补丁（推荐 FILE: <路径> + <<<<<<< SEARCH / ======= / >>>>>>> REPLACE 块）。"
             )
             try:
                 retry_res = local_executor.run_local_readonly_tool_loop(

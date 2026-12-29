@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 from pathlib import Path
 import re
@@ -88,28 +89,57 @@ def _discover_local_imports_for_file(ws_root: Path, rel_path: str) -> list[str]:
 
     if suffix == ".py":
         pkg_parts = Path(rel_path).parent.parts
-        for m in _PY_IMPORT_RE.finditer(raw):
-            mod_name = str(m.group(1) or m.group(2) or "").strip()
-            if not mod_name:
-                continue
-            if mod_name.startswith("."):
-                dots = len(mod_name) - len(mod_name.lstrip("."))
-                tail = mod_name.lstrip(".")
-                base_parts = pkg_parts[: max(0, len(pkg_parts) - (dots - 1))]
-                sub = tail.replace(".", "/") if tail else ""
+
+        def _add_module_candidates(mod_dotted: str, *, level: int = 0) -> None:
+            sub = mod_dotted.replace(".", "/") if mod_dotted else ""
+            if level > 0:
+                base_parts = pkg_parts[: max(0, len(pkg_parts) - (level - 1))]
                 prefix = "/".join(base_parts)
                 joined = f"{prefix}/{sub}".strip("/")
                 if joined:
                     _add(f"{joined}.py")
                     _add(f"{joined}/__init__.py")
-            else:
-                as_path = mod_name.replace(".", "/")
-                _add(f"{as_path}.py")
-                _add(f"{as_path}/__init__.py")
-                parts = mod_name.split(".")
+            elif sub:
+                _add(f"{sub}.py")
+                _add(f"{sub}/__init__.py")
+                parts = mod_dotted.split(".")
                 if len(parts) > 1:
-                    parent_path = "/".join(parts[:-1])
-                    _add(f"{parent_path}.py")
+                    _add("/".join(parts[:-1]) + ".py")
+
+        parsed_ast: ast.AST | None = None
+        try:
+            parsed_ast = ast.parse(raw)
+        except SyntaxError:
+            parsed_ast = None
+
+        if parsed_ast is not None:
+            for node in ast.walk(parsed_ast):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        mod_name = str(alias.name or "").strip()
+                        if mod_name:
+                            _add_module_candidates(mod_name, level=0)
+                elif isinstance(node, ast.ImportFrom):
+                    lvl = int(node.level or 0)
+                    base_mod = str(node.module or "").strip()
+                    if base_mod:
+                        _add_module_candidates(base_mod, level=lvl)
+                    for alias in node.names:
+                        aname = str(alias.name or "").strip()
+                        if not aname or aname == "*":
+                            continue
+                        combined = f"{base_mod}.{aname}" if base_mod else aname
+                        _add_module_candidates(combined, level=lvl)
+        else:
+            for m in _PY_IMPORT_RE.finditer(raw):
+                mod_name = str(m.group(1) or m.group(2) or "").strip()
+                if not mod_name:
+                    continue
+                if mod_name.startswith("."):
+                    dots = len(mod_name) - len(mod_name.lstrip("."))
+                    _add_module_candidates(mod_name.lstrip("."), level=dots)
+                else:
+                    _add_module_candidates(mod_name, level=0)
     elif suffix in (".js", ".mjs", ".cjs", ".ts", ".tsx"):
         parent_dir = Path(rel_path).parent
         for m in _JS_IMPORT_RE.finditer(raw):
@@ -183,7 +213,7 @@ def build_focused_multifile_context(
     if clean_strategy == "planned_multifile" or force_focus or len(ranked_src) >= 2:
         try:
             rmap = edge_bridge.build_repo_map_fast(ws_root, max_files=64, max_chars=2400)
-            for item in (rmap.get("files") or []):
+            for item in (rmap.get("ranked_files") or rmap.get("files") or []):
                 if isinstance(item, Mapping):
                     rel = _safe_rel_source_file(ws_root, str(item.get("path") or ""))
                     if rel and not patch_sandbox.is_test_file_relpath(rel):

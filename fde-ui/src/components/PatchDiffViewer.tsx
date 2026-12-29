@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
-import { downloadPatchHandoffPackZip, getAcRunPatch } from '../api'
-import type { AcPatchDetail, PatchHandoffDownloadResult } from '../types'
+import { downloadPatchHandoffPackZip, escalateAcRunPatch, getAcRunPatch, takeoverAcRunPatch } from '../api'
+import type { AcPatchDetail, AllowedWorkspaceOption, DockerRunnerKind, PatchHandoffDownloadResult } from '../types'
 import { errorText } from './shared'
 
 function triggerDiffDownload(runId: string, diffText: string): void {
@@ -25,12 +25,24 @@ export function PatchDiffViewer({
   engagementId,
   runId,
   sodApproved = false,
+  parentRunId = '',
+  takeoverKind = '',
+  patchAuthorActor = '',
+  defaultWorkspace = '',
+  allowedWorkspaces = [],
+  onDerivedRunCreated,
   onClose,
   onNotify,
 }: {
   engagementId: string
   runId: string
   sodApproved?: boolean
+  parentRunId?: string
+  takeoverKind?: string
+  patchAuthorActor?: string
+  defaultWorkspace?: string
+  allowedWorkspaces?: AllowedWorkspaceOption[]
+  onDerivedRunCreated?: (newRunId: string) => void
   onClose: () => void
   onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
 }) {
@@ -39,6 +51,15 @@ export function PatchDiffViewer({
   const [exporting, setExporting] = useState(false)
   const [handoffResult, setHandoffResult] = useState<PatchHandoffDownloadResult | null>(null)
   const [err, setErr] = useState('')
+  const [showTakeover, setShowTakeover] = useState(false)
+  const [showEscalate, setShowEscalate] = useState(false)
+  const [wsInput, setWsInput] = useState(defaultWorkspace || allowedWorkspaces[0]?.workspace_id || '')
+  const [rawPatchText, setRawPatchText] = useState('')
+  const [takeoverNote, setTakeoverNote] = useState('')
+  const [targetExecutor, setTargetExecutor] = useState('worker:local-mlx-32b')
+  const [dockerRunner, setDockerRunner] = useState<DockerRunnerKind>('unittest')
+  const [runDocker, setRunDocker] = useState(false)
+  const [actionBusy, setActionBusy] = useState(false)
 
   useEffect(() => {
     let alive = true
@@ -94,6 +115,64 @@ export function PatchDiffViewer({
       setExporting(false)
     }
   }
+
+  const onSubmitTakeover = async () => {
+    const ws = wsInput.trim()
+    if (!ws || !rawPatchText.trim() || actionBusy) {
+      setErr('请填写只读工作区路径/标识与 SEARCH/REPLACE 补丁内容。')
+      return
+    }
+    setActionBusy(true)
+    setErr('')
+    try {
+      const res = await takeoverAcRunPatch(engagementId, runId, {
+        workspace: ws,
+        raw_patch_text: rawPatchText,
+        instruction: takeoverNote.trim() || undefined,
+        run_docker_tests: runDocker,
+        docker_runner: dockerRunner,
+      })
+      setShowTakeover(false)
+      setRawPatchText('')
+      onNotify?.('ok', `已派生不可变 HITL 接管子执行 ${res.ac_run.run_id}（状态：${res.ac_run.status}，需独立他人四眼复核）`)
+      onDerivedRunCreated?.(res.ac_run.run_id)
+    } catch (cause: unknown) {
+      setErr(errorText(cause))
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const onSubmitEscalate = async () => {
+    const ws = wsInput.trim()
+    if (!ws || !targetExecutor.trim() || actionBusy) {
+      setErr('请填写只读工作区路径/标识与本地升级执行器（如 worker:local-mlx-32b）。')
+      return
+    }
+    setActionBusy(true)
+    setErr('')
+    try {
+      const res = await escalateAcRunPatch(engagementId, runId, {
+        workspace: ws,
+        target_executor: targetExecutor.trim(),
+        instruction: takeoverNote.trim() || undefined,
+        patch_strategy: 'planned_multifile',
+        run_docker_tests: runDocker,
+        docker_runner: dockerRunner,
+      })
+      setShowEscalate(false)
+      onNotify?.('ok', `已使用 ${targetExecutor.trim()} 派生跨文件续跑子执行 ${res.ac_run.run_id}（状态：${res.ac_run.status}）`)
+      onDerivedRunCreated?.(res.ac_run.run_id)
+    } catch (cause: unknown) {
+      setErr(errorText(cause))
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const gitApplyHint = handoffResult
+    ? `bandi apply-pack ${handoffResult.filename} --target-repo <repo> --git-branch bandi/${runId} --worktree ../wt-${runId}`
+    : ''
 
   const attempts = patch?.attempt_history ?? []
 
@@ -157,16 +236,32 @@ export function PatchDiffViewer({
       )}
 
       {handoffResult && (
-        <p className="admin-ok mt-xs" data-testid="patch-handoff-result">
-          已下载 <code>{handoffResult.filename}</code>（{handoffResult.bytes} B · ZIP SHA{' '}
-          <code>{handoffResult.zip_sha256.slice(0, 14)}…</code>）· 断网独立验真：
-          <code>bandi-edge verify-patch-pack {handoffResult.filename}</code>
-        </p>
+        <div className="admin-ok mt-xs" data-testid="patch-handoff-result">
+          <div>
+            已下载 <code>{handoffResult.filename}</code>（{handoffResult.bytes} B · ZIP SHA{' '}
+            <code>{handoffResult.zip_sha256.slice(0, 14)}…</code>）· 断网独立验真：
+            <code>bandi-edge verify-patch-pack {handoffResult.filename}</code>
+          </div>
+          <div className="mt-xs" data-testid="patch-git-apply-hint">
+            Git 隔离分支一键落地（防钩子 RCE + 自动回滚）：<code>{gitApplyHint}</code>
+          </div>
+        </div>
       )}
 
       {patch && (
         <div className="mt-xs">
           <div className="ops-chips">
+            {parentRunId && (
+              <span className="pill pill--warn" data-testid="patch-lineage-badge">
+                不可变谱系：继承自 {parentRunId}（{takeoverKind === 'human_patch_edit' ? '人工 HITL 接管' : takeoverKind === 'model_escalation' ? '异构模型升级' : takeoverKind || '派生'}
+                {patchAuthorActor ? ` · 编写人 ${patchAuthorActor}` : ''}）
+              </span>
+            )}
+            {patch.multifile_focus?.triggered && (
+              <span className="pill pill--ok" data-testid="patch-multifile-focus-badge">
+                1-Hop 跨文件聚焦：{patch.multifile_focus.focus_files.join(', ')}
+              </span>
+            )}
             <span className="pill" title={patch.patch_sha256}>
               patch_sha256: <code>{patch.patch_sha256.slice(0, 14)}…</code>
             </span>
@@ -261,11 +356,140 @@ export function PatchDiffViewer({
             </details>
           )}
 
-          <div
-            className="code-preview mt-xs"
-            style={{ maxHeight: 320, overflowY: 'auto', fontFamily: 'monospace', fontSize: 12, lineHeight: 1.45 }}
-            data-testid="patch-diff-lines"
-          >
+            <div className="ops-actions mt-xs" data-testid="patch-hitl-actions">
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() => {
+                  setShowTakeover((v) => !v)
+                  setShowEscalate(false)
+                }}
+                data-testid="patch-open-takeover-btn"
+              >
+                {showTakeover ? '收起人工 HITL 接管' : '人工接管微调（HITL 派生新 run）'}
+              </button>
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() => {
+                  setShowEscalate((v) => !v)
+                  setShowTakeover(false)
+                }}
+                data-testid="patch-open-escalate-btn"
+              >
+                {showEscalate ? '收起模型升级续跑' : '升级更强本地模型续跑（1-Hop 跨文件）'}
+              </button>
+            </div>
+
+            {showTakeover && (
+              <div className="ops-card mt-xs" data-testid="patch-takeover-drawer">
+                <strong>HITL 人工接管微调（绝不覆盖父 run · 强制重验 · 接管人禁自批 SoD）</strong>
+                <div className="admin-form-grid mt-xs">
+                  <label>
+                    只读工作区
+                    <input
+                      type="text"
+                      value={wsInput}
+                      onChange={(e) => setWsInput(e.target.value)}
+                      placeholder="allowed:1:... 或安全工作区相对路径"
+                      data-testid="patch-takeover-workspace-input"
+                    />
+                  </label>
+                  <label>
+                    接管说明（可选）
+                    <input
+                      type="text"
+                      value={takeoverNote}
+                      onChange={(e) => setTakeoverNote(e.target.value)}
+                      placeholder="简述人工修正要点"
+                    />
+                  </label>
+                  <label>
+                    <input type="checkbox" checked={runDocker} onChange={(e) => setRunDocker(e.target.checked)} /> 启用 Tier-1 隔离 Docker 单测
+                  </label>
+                  {runDocker && (
+                    <label>
+                      Docker 运行器
+                      <select value={dockerRunner} onChange={(e) => setDockerRunner(e.target.value as DockerRunnerKind)}>
+                        <option value="unittest">unittest</option>
+                        <option value="pytest">pytest</option>
+                        <option value="node_test">node_test</option>
+                        <option value="npm_test">npm_test</option>
+                        <option value="go_test">go_test</option>
+                        <option value="cargo_test">cargo_test</option>
+                      </select>
+                    </label>
+                  )}
+                </div>
+                <label className="mt-xs" style={{ display: 'block' }}>
+                  SEARCH / REPLACE 补丁块（FILE: 路径 + &lt;&lt;&lt;&lt;&lt;&lt;&lt; SEARCH / ======= / &gt;&gt;&gt;&gt;&gt;&gt;&gt; REPLACE）
+                  <textarea
+                    rows={6}
+                    value={rawPatchText}
+                    onChange={(e) => setRawPatchText(e.target.value)}
+                    placeholder={'FILE: src/example.py\n<<<<<<< SEARCH\nold_code()\n=======\nnew_code()\n>>>>>>> REPLACE'}
+                    data-testid="patch-takeover-textarea"
+                  />
+                </label>
+                <div className="ops-actions mt-xs">
+                  <button
+                    type="button"
+                    className="admin-btn admin-btn--primary"
+                    disabled={actionBusy}
+                    onClick={() => void onSubmitTakeover()}
+                    data-testid="patch-takeover-submit-btn"
+                  >
+                    {actionBusy ? '沙箱重验中…' : '提交 HITL 接管并重跑双层验真'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {showEscalate && (
+              <div className="ops-card mt-xs" data-testid="patch-escalate-drawer">
+                <strong>异构本地模型升级续跑（继承父诊断 + 1-Hop 跨文件聚焦 · 严守 L2/L3 本地隔离）</strong>
+                <div className="admin-form-grid mt-xs">
+                  <label>
+                    只读工作区
+                    <input type="text" value={wsInput} onChange={(e) => setWsInput(e.target.value)} />
+                  </label>
+                  <label>
+                    目标本地隔离执行器（worker:local-*）
+                    <input
+                      type="text"
+                      value={targetExecutor}
+                      onChange={(e) => setTargetExecutor(e.target.value)}
+                      placeholder="worker:local-mlx-32b / worker:local-vllm"
+                      data-testid="patch-escalate-executor-input"
+                    />
+                  </label>
+                  <label>
+                    补充指令（可选）
+                    <input type="text" value={takeoverNote} onChange={(e) => setTakeoverNote(e.target.value)} />
+                  </label>
+                  <label>
+                    <input type="checkbox" checked={runDocker} onChange={(e) => setRunDocker(e.target.checked)} /> 启用 Tier-1 隔离 Docker 单测
+                  </label>
+                </div>
+                <div className="ops-actions mt-xs">
+                  <button
+                    type="button"
+                    className="admin-btn admin-btn--primary"
+                    disabled={actionBusy}
+                    onClick={() => void onSubmitEscalate()}
+                    data-testid="patch-escalate-submit-btn"
+                  >
+                    {actionBusy ? '模型续跑中…' : '启动更强本地模型跨文件续跑'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div
+              className="code-preview mt-xs"
+              style={{ maxHeight: 320, overflowY: 'auto', fontFamily: 'monospace', fontSize: 12, lineHeight: 1.45 }}
+              data-testid="patch-diff-lines"
+            >
             {(() => {
               let inHunk = false
               return patch.unified_diff.split('\n').map((rawLine, idx) => {

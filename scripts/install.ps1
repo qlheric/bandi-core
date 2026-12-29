@@ -104,8 +104,9 @@ if (-not $SkipRust) {
   Write-Host '[3/4] 已跳过 Rust 编译 (-SkipRust)'
 }
 
-# 4. 环境体检
+# 4. 环境体检（预先初始化默认 solo 数据目录，确保全新克隆目录 data_dir_rw 检查为绿）
 Write-Host '[4/4] 执行跨平台环境体检 (bandi doctor)...'
+New-Item -ItemType Directory -Force -Path (Join-Path $RepoRoot 'var\bandi-solo') | Out-Null
 & $PyBin (Join-Path $RepoRoot 'scripts\bandi.py') doctor --no-probe-llm
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

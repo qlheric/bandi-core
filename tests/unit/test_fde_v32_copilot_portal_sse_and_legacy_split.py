@@ -564,14 +564,16 @@ def test_cross_review_ha_cross_pod_parity_and_security_closures(
     )
     assert r413.status_code == 413
 
-    # 8) 容器/K8s/Prometheus/启动器 P0 基线核验（Claude #1/#2 + DSH #1/#2/#18）
+    # 8) 容器/K8s/Prometheus/启动器 P0 基线核验（Claude #1/#2 + DSH #1/#2/#18；v4.3 起通过 uv.lock --extra postgres 锁定 PG 驱动）
     df_txt = (REPO_ROOT / "deploy" / "Dockerfile").read_text(encoding="utf-8")
-    assert "psycopg[binary]" in df_txt
+    assert ("psycopg[binary]" in df_txt) or ("uv sync --locked" in df_txt and "--extra postgres" in df_txt)
     k8s_portal_patch = REPO_ROOT / "deploy" / "k8s" / "overlays" / "ha-postgres" / "deployment-portal-ha-patch.yaml"
     assert k8s_portal_patch.is_file()
     assert 'value: "postgres"' in k8s_portal_patch.read_text(encoding="utf-8")
     prom_yml = (REPO_ROOT / "deploy" / "prometheus.yml").read_text(encoding="utf-8")
     assert "credentials_file:" in prom_yml
-    srv_py = (REPO_ROOT / "scripts" / "fde_server.py").read_text(encoding="utf-8")
+    srv_py = (REPO_ROOT / "scripts" / "fde_server.py").read_text(encoding="utf-8") + (
+        REPO_ROOT / "v2" / "fde" / "server_entry.py"
+    ).read_text(encoding="utf-8")
     assert "allow_multi_replica" in srv_py
 

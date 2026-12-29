@@ -1013,8 +1013,18 @@ fn extract_unified_diff_paths_rust(diff_text: &str) -> Result<BTreeSet<String>, 
             || ln.starts_with("rename to ")
             || ln.starts_with("copy from ")
             || ln.starts_with("copy to ")
+            || ln.starts_with("new file mode 120")
+            || ln.starts_with("old mode 120")
+            || ln.starts_with("new mode 120")
+            || ln.starts_with("deleted file mode 120")
         {
             return Err(VerifyFailure::new("diff_path_mismatch", "补丁包含不受支持的高危头"));
+        }
+        if ln.starts_with("index ") {
+            let idx_parts: Vec<&str> = ln.split_whitespace().collect();
+            if idx_parts.len() >= 3 && idx_parts[idx_parts.len() - 1].starts_with("120") {
+                return Err(VerifyFailure::new("diff_path_mismatch", "补丁包含符号链接目标改写（index 120000）"));
+            }
         }
         if let Some(rest) = ln.strip_prefix("diff --git ") {
             in_hunk = false;
@@ -1236,8 +1246,19 @@ pub fn verify_patch_pack_file(zip_path: &Path) -> Result<JsonValue, VerifyFailur
     }
     let rev_by = sod.get("reviewed_by").and_then(|v| v.as_str()).unwrap_or("").trim();
     let disp_by = sod.get("dispatched_by").and_then(|v| v.as_str()).unwrap_or("").trim();
-    if rev_by.is_empty() || (!disp_by.is_empty() && same_identity_rust(rev_by, disp_by)) {
-        return Err(VerifyFailure::new("sod_violation", "SoD 校验失败：签收人与构建人相同（含别名归一化）或缺失"));
+    let patch_author = sod
+        .get("patch_author_actor")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if rev_by.is_empty()
+        || (!disp_by.is_empty() && same_identity_rust(rev_by, disp_by))
+        || (!patch_author.is_empty() && same_identity_rust(rev_by, patch_author))
+    {
+        return Err(VerifyFailure::new(
+            "sod_violation",
+            "SoD 校验失败：签收人与构建人或补丁作者相同（含别名归一化）或缺失",
+        ));
     }
 
     let changed_count = changed_set.len() as u64;

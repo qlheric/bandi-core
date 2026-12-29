@@ -693,3 +693,44 @@ export async function runShadowDiff(
 ): Promise<{ shadow_diff: ShadowDiffReport }> {
   return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/shadow-diffs`, input)
 }
+
+export async function takeoverAcRunPatch(
+  id: string,
+  runId: string,
+  input: {
+    workspace: string
+    raw_patch_text?: string
+    patch_edits?: Array<{ path: string; search: string; replace: string; rationale?: string }>
+    instruction?: string
+    run_docker_tests?: boolean
+    docker_runner?: string
+    docker_test_targets?: string[]
+  },
+): Promise<{ ac_run: AcWorkerRun; parent_run_id: string; takeover_kind: string }> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/${encodeURIComponent(runId)}/patch/takeover`,
+    input,
+  )
+}
+
+export async function escalateAcRunPatch(
+  id: string,
+  runId: string,
+  input: {
+    workspace: string
+    target_executor?: string
+    pinned_agent_id?: string
+    instruction?: string
+    patch_strategy?: 'auto' | 'fast' | 'planned_multifile'
+    run_docker_tests?: boolean
+    docker_runner?: string
+    docker_test_targets?: string[]
+    max_repair_rounds?: number
+    max_steps?: number
+  },
+): Promise<{ ac_run: AcWorkerRun; parent_run_id: string; takeover_kind: string }> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/${encodeURIComponent(runId)}/patch/escalate`,
+    input,
+  )
+}

@@ -470,9 +470,12 @@ def analyze_sla_log_streams(
     return report
 
 
+BUILTIN_TEMPLATES_MEASURED_AT = "2026-12-01T00:00:00Z"
+
+
 def builtin_readonly_templates(*, measured_at: str | None = None) -> list[dict[str, Any]]:
     """返回两份内置只读交付模板草案（严格遵守 D-048/D-049：初始 level='pattern' 且 reuse_evidence=[]）。"""
-    ts = measured_at or _now_iso()
+    ts = measured_at or BUILTIN_TEMPLATES_MEASURED_AT
     return [
         {
             "format_version": 1,

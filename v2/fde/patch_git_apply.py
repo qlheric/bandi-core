@@ -1,42 +1,73 @@
-"""离线补丁交接包安全 Git 分支 / Worktree 落地内核（v4.3.0 Wave 2）。
+"""离线补丁交接包安全 Git 分支 / Worktree 落地内核（v4.3.0 Wave 2 · 三方红队加固版）。
 
 为真实大仓实战（Phase A Dogfooding）提供可审计、可自动回滚的一键分支落地能力：
-1. **前置离线验签**：调用 `patch_handoff_pack.verify_patch_handoff_pack`（优先 Rust `bandi-edge`），
-   验签或四眼 SoD 未过绝不触碰目标仓库；
-2. **安全硬护栏**：
+1. **前置离线验签与补丁头核验**：调用 `patch_handoff_pack.verify_patch_handoff_pack`（优先 Rust
+   `bandi-edge`）并独立核验 `patch.diff` 不含二进制/重命名/符号链接（`mode 120000`）头；
+2. **宿主机防 RCE 隔离执行**：
    - 分支名严守安全白名单（拒绝 `..`、前导 `-`、`.lock`、`@{` 与控制字符），且**绝不覆盖已有分支**；
    - 原地模式要求 `git status --porcelain` 100% 干净（绝不偷偷 stash 或覆盖用户未提交改动）；
    - `--worktree <dir>` 模式在全新隔离工作树中建分支落盘，**主工作区 0 字节改动**；
-   - 所有 `git` 子命令强制 `-c core.hooksPath=/dev/null -c core.autocrlf=false -c core.symlinks=false`，
-     彻底免疫目标仓 `.git/hooks` 宿主机 RCE 与换行漂移；
-3. **前后 SHA-256 校验与原子回滚**：任一文件哈希校验或 `git apply` 失败时，自动回滚文件、切回原分支、
-   删除新建分支并清理隔离 worktree，绝不留半截脏状态；且**绝不自动 `git push`**。
+   - 所有 `git` 子命令强制隔离环境（剥离全部 `GIT_*` 环境变量、`GIT_CONFIG_NOSYSTEM=1`、空全局配置、
+     `GIT_TERMINAL_PROMPT=0`）并显式 `-c core.hooksPath=/dev/null -c core.fsmonitor=false
+     -c core.autocrlf=false -c core.symlinks=false -c diff.external= -c core.pager=cat`，
+     并在任何写/checkout 操作前前置扫描目标仓 `.git/config`，发现 `filter.*.smudge|clean|process`、
+     `core.fsmonitor`、`core.sshcommand`、`diff.*.textconv|command`、`credential.helper` 一律 fail-closed 拒执行；
+3. **前后 SHA-256 校验与不误伤回滚**：应用前后均做符号链接/越界/SHA-256 复验；失败时自动清理半成品
+   worktree 与新建分支；原地回滚仅恢复本次备份文件并在确认工作树干净后无 `--force` 切回原分支或
+   detached HEAD（遇用户并发改动绝不执行 `--force` 覆写），且**绝不自动 `git push`**。
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
-from typing import Any
+from typing import Any, Mapping
 import zipfile
 
 from . import patch_handoff_pack
 
+_LOGGER = logging.getLogger(__name__)
 _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_GIT_ARGS: tuple[str, ...] = (
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
     "core.autocrlf=false",
     "-c",
     "core.symlinks=false",
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "core.attributesfile=/dev/null",
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.pager=cat",
+)
+_SAFE_HOST_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "SystemRoot",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TMP",
+    "TEMP",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
 )
 
 
@@ -62,10 +93,26 @@ def validate_safe_git_branch_name(branch: str) -> str:
     return clean
 
 
+def _build_isolated_git_env(empty_global_cfg: Path) -> dict[str, str]:
+    """构建剥离全部外部 `GIT_*` 注入变量的最小安全 Git 子进程环境。"""
+    safe_env: dict[str, str] = {}
+    for k in _SAFE_HOST_ENV_KEYS:
+        val = os.environ.get(k)
+        if val:
+            safe_env[k] = val
+    safe_env["HOME"] = str(empty_global_cfg.parent)
+    safe_env["XDG_CONFIG_HOME"] = str(empty_global_cfg.parent)
+    safe_env["GIT_CONFIG_NOSYSTEM"] = "1"
+    safe_env["GIT_CONFIG_GLOBAL"] = str(empty_global_cfg)
+    safe_env["GIT_TERMINAL_PROMPT"] = "0"
+    return safe_env
+
+
 def _git_run(
     repo_dir: Path,
     args: list[str],
     *,
+    env: Mapping[str, str],
     check: bool = True,
     timeout_s: float = 30.0,
 ) -> tuple[bool, str]:
@@ -77,6 +124,7 @@ def _git_run(
         out = subprocess.check_output(
             cmd,
             cwd=str(repo_dir),
+            env=dict(env),
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
@@ -93,8 +141,66 @@ def _git_run(
         raise PatchGitApplyError("git_error", f"执行 git 命令失败：{type(exc).__name__}") from None
 
 
+def _assert_safe_repo_git_config(repo_root: Path, git_env: Mapping[str, str]) -> None:
+    """只读检查目标仓全部本地/含 include/worktree 配置（fail-closed），拒绝一切外部命令执行或外部配置引入。"""
+    # 使用 --show-scope 跳过我们自己通过 -c 注入的 command 作用域，严检 local / worktree / unknown 作用域
+    for cfg_args in (["config", "--local", "--list"], ["config", "--includes", "--show-scope", "--list"]):
+        ok, cfg_out = _git_run(repo_root, cfg_args, env=git_env, check=False)
+        if not ok:
+            raise PatchGitApplyError(
+                "unsafe_repo_config",
+                f"无法安全读取目标仓 Git 配置（git {' '.join(cfg_args)} 失败），已 fail-closed 拒绝应用",
+            )
+        has_scope = "--show-scope" in cfg_args
+        for raw_line in cfg_out.splitlines():
+            line = raw_line
+            if has_scope:
+                if "\t" not in line:
+                    continue
+                scope, line = line.split("\t", 1)
+                if scope.strip().lower() == "command":
+                    continue
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            k = key.strip().lower()
+            v = val.strip()
+            if not v:
+                continue
+            if k == "include.path" or k.startswith("includeif."):
+                raise PatchGitApplyError("unsafe_repo_config", f"目标仓 .git/config 包含外部配置引入 {k}，已 fail-closed 拒绝应用")
+            if k == "extensions.worktreeconfig" and v.lower() not in ("false", "0", "no", "off"):
+                raise PatchGitApplyError("unsafe_repo_config", "目标仓启用了 extensions.worktreeConfig，已 fail-closed 拒绝应用")
+            if k == "core.fsmonitor" and v.lower() not in ("false", "0", "no", "off"):
+                raise PatchGitApplyError("unsafe_repo_config", "目标仓 .git/config 启用了 core.fsmonitor 外部命令，已 fail-closed 拒绝应用")
+            if k.startswith("filter.") and (k.endswith(".smudge") or k.endswith(".clean") or k.endswith(".process")):
+                raise PatchGitApplyError("unsafe_repo_config", f"目标仓 .git/config 包含高危过滤器配置 {k}，已 fail-closed 拒绝应用")
+            if k in ("core.sshcommand", "core.askpass", "core.editor", "core.pager", "diff.external", "credential.helper"):
+                raise PatchGitApplyError("unsafe_repo_config", f"目标仓 .git/config 包含高危外部命令配置 {k}，已 fail-closed 拒绝应用")
+            if k.startswith("diff.") and (k.endswith(".textconv") or k.endswith(".command")):
+                raise PatchGitApplyError("unsafe_repo_config", f"目标仓 .git/config 包含高危 diff 外部命令配置 {k}，已 fail-closed 拒绝应用")
+            if k.startswith("alias.") and v.startswith("!"):
+                raise PatchGitApplyError("unsafe_repo_config", f"目标仓 .git/config 包含 shell alias {k}，已 fail-closed 拒绝应用")
+
+
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _assert_safe_target_file(apply_root: Path, rel: str) -> Path:
+    raw_p = apply_root / rel
+    if raw_p.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(raw_p)):
+        raise PatchGitApplyError("unsafe_path", f"目标路径是符号链接，拒绝应用：{rel}")
+    # 同时检查沿途每个父目录都不是符号链接/Junction
+    cur = apply_root
+    for part in Path(rel).parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(cur)):
+            raise PatchGitApplyError("unsafe_path", f"目标父目录包含符号链接，拒绝应用：{rel}")
+    resolved = raw_p.resolve()
+    if not resolved.is_relative_to(apply_root):
+        raise PatchGitApplyError("unsafe_path", f"目标路径越界：{rel}")
+    return resolved
 
 
 def apply_patch_handoff_pack_to_git(
@@ -122,69 +228,84 @@ def apply_patch_handoff_pack_to_git(
             f"补丁交接包离线验签未通过，已阻断 Git 应用：{verify_res.get('error') or verify_res.get('errors')}",
         )
 
-    # 2) 验证目标是有效 Git 仓且有合法 HEAD
-    in_wt_ok, in_wt_out = _git_run(repo_root, ["rev-parse", "--is-inside-work-tree"], check=False)
-    if not in_wt_ok or in_wt_out.strip().lower() != "true":
-        raise PatchGitApplyError("not_git_repo", f"目标目录不是有效 Git 仓库：{repo_root}")
-    _, head_out = _git_run(repo_root, ["rev-parse", "HEAD"])
-    head_sha = head_out.strip()
-    _, sym_out = _git_run(repo_root, ["symbolic-ref", "--short", "HEAD"], check=False)
-    orig_ref = sym_out.strip() or head_sha
-
-    # 目标分支绝不允许覆盖已有分支
-    branch_exists, _ = _git_run(repo_root, ["show-ref", "--verify", "--quiet", f"refs/heads/{clean_branch}"], check=False)
-    if branch_exists:
-        raise PatchGitApplyError("branch_exists", f"目标分支 {clean_branch} 已存在，拒绝覆盖")
-
-    use_worktree = worktree_dir is not None and str(worktree_dir).strip() != ""
-    wt_path: Path | None = None
-    if use_worktree:
-        wt_path = Path(worktree_dir).resolve()  # type: ignore[arg-type]
-        if wt_path.exists():
-            raise PatchGitApplyError("worktree_exists", f"隔离 worktree 目标路径已存在，拒绝覆盖：{wt_path}")
-        if wt_path == repo_root or wt_path.is_relative_to(repo_root):
-            raise PatchGitApplyError("unsafe_worktree", "隔离 worktree 目录不可嵌套在目标仓库内部")
-    else:
-        _, dirty_out = _git_run(repo_root, ["status", "--porcelain"])
-        if dirty_out.strip():
-            raise PatchGitApplyError(
-                "dirty_worktree",
-                "目标 Git 仓库存在未提交改动，拒绝原地建分支应用（请先清理或改用 --worktree <隔离目录>）",
-            )
-
-    # 3) 读取已验签包内 patch.diff 与 patch-manifest.json
+    # 2) 读取已验签包内 patch.diff 与 patch-manifest.json，并二次校验不含符号链接/二进制补丁头
     with zipfile.ZipFile(pack_path, "r") as zf:
         patch_bytes = zf.read("patch.diff")
         manifest = json.loads(zf.read("patch-manifest.json").decode("utf-8"))
     actual_patch_sha = hashlib.sha256(patch_bytes).hexdigest()
     if actual_patch_sha != str(manifest.get("patch_sha256") or ""):
         raise PatchGitApplyError("integrity_error", "patch.diff SHA-256 与 manifest 不一致")
+    diff_ok, diff_paths, diff_err = patch_handoff_pack.extract_unified_diff_paths(
+        patch_bytes.decode("utf-8", errors="replace")
+    )
+    if not diff_ok:
+        raise PatchGitApplyError("integrity_error", f"patch.diff 含不安全或非法头：{diff_err}")
     file_hashes = manifest.get("file_hashes")
-    if not isinstance(file_hashes, dict) or not file_hashes:
-        raise PatchGitApplyError("integrity_error", "manifest 缺少非空 file_hashes")
+    if not isinstance(file_hashes, dict) or not file_hashes or set(diff_paths) != set(file_hashes.keys()):
+        raise PatchGitApplyError("integrity_error", "manifest file_hashes 与 patch.diff 路径不一致")
 
     tmp_stage = Path(tempfile.mkdtemp(prefix="bandi-git-apply-")).resolve()
+    empty_global_cfg = tmp_stage / "empty.gitconfig"
+    empty_global_cfg.write_text("", encoding="utf-8")
+    git_env = _build_isolated_git_env(empty_global_cfg)
+
     branch_created = False
     worktree_created = False
     backed_up: list[tuple[str, bool]] = []
     backup_dir = tmp_stage / "backup"
     apply_root = repo_root
+    use_worktree = worktree_dir is not None and str(worktree_dir).strip() != ""
+    wt_path: Path | None = None
+    orig_ref = ""
+
     try:
+        # 3) 验证目标是有效 Git 仓、无高危本地外部命令配置且有合法 HEAD
+        in_wt_ok, in_wt_out = _git_run(repo_root, ["rev-parse", "--is-inside-work-tree"], env=git_env, check=False)
+        if not in_wt_ok or in_wt_out.strip().lower() != "true":
+            raise PatchGitApplyError("not_git_repo", f"目标目录不是有效 Git 仓库：{repo_root}")
+        _assert_safe_repo_git_config(repo_root, git_env)
+
+        _, head_out = _git_run(repo_root, ["rev-parse", "HEAD"], env=git_env)
+        head_sha = head_out.strip()
+        sym_ok, sym_out = _git_run(repo_root, ["symbolic-ref", "--short", "HEAD"], env=git_env, check=False)
+        orig_ref = sym_out.strip() if (sym_ok and sym_out.strip()) else head_sha
+
+        # 目标分支绝不允许覆盖已有分支
+        branch_exists, _ = _git_run(
+            repo_root, ["show-ref", "--verify", "--quiet", f"refs/heads/{clean_branch}"], env=git_env, check=False
+        )
+        if branch_exists:
+            raise PatchGitApplyError("branch_exists", f"目标分支 {clean_branch} 已存在，拒绝覆盖")
+
+        if use_worktree:
+            wt_path = Path(worktree_dir).resolve()  # type: ignore[arg-type]
+            if wt_path.exists():
+                raise PatchGitApplyError("worktree_exists", f"隔离 worktree 目标路径已存在，拒绝覆盖：{wt_path}")
+            if wt_path == repo_root or wt_path.is_relative_to(repo_root):
+                raise PatchGitApplyError("unsafe_worktree", "隔离 worktree 目录不可嵌套在目标仓库内部")
+        else:
+            _, dirty_out = _git_run(repo_root, ["status", "--porcelain"], env=git_env)
+            if dirty_out.strip():
+                raise PatchGitApplyError(
+                    "dirty_worktree",
+                    "目标 Git 仓库存在未提交改动，拒绝原地建分支应用（请先清理或改用 --worktree <隔离目录>）",
+                )
+
         patch_file = tmp_stage / "patch.diff"
         patch_file.write_bytes(patch_bytes)
 
         if use_worktree and wt_path is not None:
             wt_path.parent.mkdir(parents=True, exist_ok=True)
-            _git_run(repo_root, ["worktree", "add", "-b", clean_branch, str(wt_path), head_sha])
+            _git_run(repo_root, ["worktree", "add", "-b", clean_branch, str(wt_path), head_sha], env=git_env)
             worktree_created = True
             branch_created = True
             apply_root = wt_path
         else:
-            _git_run(repo_root, ["checkout", "-b", clean_branch, head_sha])
+            _git_run(repo_root, ["checkout", "-b", clean_branch, head_sha], env=git_env)
             branch_created = True
             apply_root = repo_root
 
-        # 4) 应用前逐文件 base_sha256 核验 + 备份
+        # 4) 应用前逐文件符号链接/边界/base_sha256 核验 + 备份
         for rel, meta in sorted(file_hashes.items()):
             if not patch_handoff_pack._is_safe_rel_path(rel) or not isinstance(meta, dict):
                 raise PatchGitApplyError("integrity_error", f"manifest 条目非法：{rel}")
@@ -192,12 +313,7 @@ def apply_patch_handoff_pack_to_git(
             exp_after = str(meta.get("expected_after_sha256") or "").strip().lower()
             if (not exp_base and not exp_after) or (exp_base and not _SHA256_RE.match(exp_base)) or (exp_after and not _SHA256_RE.match(exp_after)):
                 raise PatchGitApplyError("integrity_error", f"file_hashes 指纹非法：{rel}")
-            raw_p = apply_root / rel
-            if raw_p.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(raw_p)):
-                raise PatchGitApplyError("unsafe_path", f"目标路径是符号链接，拒绝应用：{rel}")
-            resolved = raw_p.resolve()
-            if not resolved.is_relative_to(apply_root):
-                raise PatchGitApplyError("unsafe_path", f"目标路径越界：{rel}")
+            resolved = _assert_safe_target_file(apply_root, rel)
             if exp_base:
                 if not resolved.is_file():
                     raise PatchGitApplyError("base_drift", f"目标文件缺失：{rel}")
@@ -214,12 +330,12 @@ def apply_patch_handoff_pack_to_git(
                 backed_up.append((rel, False))
 
         # 5) git apply --check + git apply
-        _git_run(apply_root, ["apply", "--whitespace=nowarn", "--check", str(patch_file)])
-        _git_run(apply_root, ["apply", "--whitespace=nowarn", str(patch_file)])
+        _git_run(apply_root, ["apply", "--whitespace=nowarn", "--check", str(patch_file)], env=git_env)
+        _git_run(apply_root, ["apply", "--whitespace=nowarn", str(patch_file)], env=git_env)
 
-        # 6) 应用后逐文件 expected_after_sha256 复验
+        # 6) 应用后逐文件符号链接/边界 + expected_after_sha256 复验
         for rel, meta in sorted(file_hashes.items()):
-            resolved = (apply_root / rel).resolve()
+            resolved = _assert_safe_target_file(apply_root, rel)
             exp_after = str(meta.get("expected_after_sha256") or "").strip().lower()
             if exp_after:
                 if not resolved.is_file():
@@ -247,15 +363,25 @@ def apply_patch_handoff_pack_to_git(
             ),
         }
     except Exception:
-        # 原子回滚：恢复原文件 / 切回原分支 / 删除新建分支 / 清理隔离 worktree
-        if worktree_created and wt_path is not None:
-            _git_run(repo_root, ["worktree", "remove", "--force", str(wt_path)], check=False)
-            if wt_path.exists():
-                shutil.rmtree(wt_path, ignore_errors=True)
-            _git_run(repo_root, ["worktree", "prune"], check=False)
+        # 原子且不误伤并发编辑的回滚：清理隔离 worktree（含半成品）或仅恢复本次备份文件
+        if use_worktree and wt_path is not None:
+            if worktree_created or wt_path.exists():
+                _git_run(repo_root, ["worktree", "remove", "--force", str(wt_path)], env=git_env, check=False)
+                if wt_path.exists():
+                    shutil.rmtree(wt_path, ignore_errors=True)
+                _git_run(repo_root, ["worktree", "prune"], env=git_env, check=False)
         else:
             for rel, existed in backed_up:
-                dst = (apply_root / rel).resolve()
+                raw_dst = apply_root / rel
+                if raw_dst.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(raw_dst)):
+                    try:
+                        raw_dst.unlink()
+                    except OSError:
+                        pass
+                    continue
+                dst = raw_dst.resolve()
+                if not dst.is_relative_to(apply_root):
+                    continue
                 if existed and (backup_dir / rel).is_file():
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(backup_dir / rel, dst)
@@ -264,10 +390,23 @@ def apply_patch_handoff_pack_to_git(
                         dst.unlink()
                     except OSError:
                         pass
-            if branch_created:
-                _git_run(repo_root, ["checkout", "--force", orig_ref], check=False)
-        if branch_created:
-            _git_run(repo_root, ["branch", "-D", clean_branch], check=False)
+            if branch_created and orig_ref:
+                st_ok, st_out = _git_run(repo_root, ["status", "--porcelain"], env=git_env, check=False)
+                if st_ok and not st_out.strip():
+                    # 仅在工作树完全干净时无 --force 切回原分支/detached HEAD，绝不覆写并发用户编辑
+                    co_ok, _ = _git_run(repo_root, ["checkout", orig_ref], env=git_env, check=False)
+                    if not co_ok:
+                        _LOGGER.warning("回滚切回原引用 %s 未成功，保留现场供人工核对", orig_ref)
+                else:
+                    _LOGGER.warning("回滚阶段检测到并发未提交改动，已跳过 checkout --force 避免误伤用户文件")
+        # 兜底删除已建或半成品目标分支（仅当 HEAD 不再指向该分支）
+        still_exists, _ = _git_run(
+            repo_root, ["show-ref", "--verify", "--quiet", f"refs/heads/{clean_branch}"], env=git_env, check=False
+        )
+        if still_exists and (branch_created or use_worktree):
+            cur_ok, cur_sym = _git_run(repo_root, ["symbolic-ref", "--short", "HEAD"], env=git_env, check=False)
+            if not (cur_ok and cur_sym.strip() == clean_branch):
+                _git_run(repo_root, ["branch", "-D", clean_branch], env=git_env, check=False)
         raise
     finally:
         shutil.rmtree(tmp_stage, ignore_errors=True)

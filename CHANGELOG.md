@@ -3,6 +3,36 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v4.3.0] - 2026-12-29
+
+### Kernel Graduation Freeze: Cross-Platform macOS/Linux/Windows Parity × 1-Hop Multi-File Self-Repair × HITL Takeover & Safe Git Worktree Apply × Tri-Family Project-Wide Review (23/23 Closed) × Enterprise Bid & Executive Briefing (Waves 1–3)
+
+#### Wave 1: True Cross-Platform Parity (macOS Apple Silicon / Linux / Windows) & Standalone Packaging
+- **Cross-Platform Docker Isolation & Runtime Discovery (`v2/fde/patch_docker_runner.py`, `v2/fde/runtime_probe.py`)**:
+  - Added POSIX `0711` + 128-bit UUID read-only staging mount (`_stage_posix_ro_docker_mount`) with symlink skipping and `try/finally` structured cleanup, Linux SELinux enforcing detection (`:ro,z` / `--security-opt label=disable`), unified OrbStack / Colima / Lima / Docker Desktop discovery, `unittest` directory & PEP 420 (no `__init__.py`) test discovery, and credential-scrubbed `probe_local_llm_endpoints` (Apple Silicon MLX / Ollama / LM Studio / vLLM).
+- **Safe Container-to-Host LLM Bridge (`v2/fde/local_executor.py`)**:
+  - Supported container-only `host.docker.internal` / `host.orb.internal` bridging with DNS validation, HTTP pinned-IP + `Host` header (eliminating DNS rebinding TOCTOU), and fail-closed blocking of public IPs, IPv4/IPv6 link-local, AWS IPv6 IMDS (`fd00:ec2::/32`), and IPv6 ULA (`fc00::/7`).
+- **Packaged Zero-Eager CLI, Unified Server Entry & Cross-Platform Installers (`v2/bandi_cli.py`, `v2/fde/cli_entry.py`, `v2/fde/server_entry.py`, `scripts/fde_server.py`, `scripts/bandi.py`, `scripts/install.sh`, `scripts/install.ps1`, `deploy/Dockerfile`, `.github/workflows/ci.yml`)**:
+  - Moved unified CLI into `v2/bandi_cli.py` (removing untrusted CWD fallback, preserving `0` eager `v2.*` imports on `scripts/bandi.py --help`) and unified server startup orchestration into `v2/fde/server_entry.py` (`InstanceLock`, `validate_port`, loopback `?bootstrap=`, `BANDI_UI_DIST`/`BANDI_PORTAL_DIST` override, graceful worker shutdown).
+  - Added `scripts/install.sh` (LF, Homebrew/OrbStack PATH, pre-creating `var/bandi-solo`), `scripts/install.ps1`, `uv.lock`-locked `deploy/Dockerfile`, macOS/Linux Chrome paths in CDP scripts, and real **`macos-latest` (Apple Silicon)** GitHub Actions CI parity job.
+
+#### Wave 2: 1-Hop Cross-File AST Focus × Immutable HITL Takeover & Escalation × Hardened `bandi apply-pack --git-branch`
+- **1-Hop Cross-File Focused Context (`v2/fde/patch_multifile.py`, `v2/fde/worker_spi.py`)**:
+  - Added zero-overhead single-file Fast-Path and on-demand 1-Hop cross-file AST Python import expansion (`from pkg import a, b` / relative imports), Rust `ranked_files` Repo-Map alignment, and TDRL anchor-repair focus injection.
+- **Immutable Lineage HITL Takeover & Heterogeneous Model Escalation (`v2/fde/patch_takeover.py`, `v2/fde/ac_worker_context.py`, `v2/fde/ac_worker_review.py`, `v2/fde/patch_handoff_pack.py`, `v2/fde/routes/engagements.py`, `v2/console/fde_routes_v20.py`)**:
+  - Derived immutable child `ac_run` records (`parent_run_id`, `takeover_kind`, `patch_author_actor` anchored in `execution_sha256`; **0 new state machines, 0 new PG tables**), enforcing fresh shadow+Docker verification, unified `run_id`, empty `patch_edits` rejection, updated `builder_agent_id`/`builder_model_family` on `target_executor` override, L2/L3 `worker:local-*` lock, and strict Four-Eyes SoD blocking `reviewer == dispatched_by OR reviewer == patch_author_actor` (including offline Python & Rust `verify-patch-pack` parity) across both ASGI and WSGI stacks.
+- **Hardened `bandi apply-pack --git-branch [--worktree]` (`v2/fde/patch_git_apply.py`, `rust/bandi-edge/src/zip_verify.rs`)**:
+  - Enforced Rust/Python offline pack verification + symlink diff rejection (`new/old/deleted mode 120` & `index ... 120000`), full `GIT_*` env isolation, fail-closed `.git/config` audit blocking `core.fsmonitor` / `filter.*` / `include.path` / `includeIf.*` / `extensions.worktreeConfig` / `core.sshCommand` / `diff.*.textconv`, pre/post symlink & SHA-256 verification, detached HEAD & concurrent-edit-safe rollback (no destructive `--force`), and `auto_pushed=False`.
+
+#### Wave 3: Zero-Initial-Bundle UI × Tri-Family Project-Wide Review (23/23 Closed) × Live 2-Bug Revenge Victory × Business Deliverables
+- **UI, OpenAPI, Showcase & Workbench Client Sync (`fde-ui/`, `v2/fde/asgi_app.py`, `docs/showcase/`, `G:\fde-workbench`)**:
+  - Added HITL takeover & model escalation drawers, lineage/1-Hop badges, and `bandi apply-pack --git-branch --worktree` guidance inside lazy `PatchDiffViewer.tsx` (**`0` bytes added to `fde-ui` initial gzip `110,097 B <= 115 KiB`**, `AcWorkerPanel.tsx` `542 < 550` lines, `fde-portal` `84,181 B <= 85 KiB`); synced OpenAPI `4.3.0`, offline Showcase `v4.3.0`, and local-only `G:\fde-workbench` client (`44/44` pytest green).
+- **Project-Wide Tri-Family Red-Team Review (23/23 Closed) & Live RTX 5070 + Docker 2-Bug Revenge**:
+  - **Codex (`gpt-6.3-astra`)**: 10/10 verified & closed; **Claude Code**: 10/10 verified & closed; **DeepSeek Harness (`DeepSeek-V4-Pro`)**: 3/3 verified & closed (**23/23 total, 22 unique + 1 live Docker `unittest` discovery fix**, all locked with behavioral regression tests including WSGI stack parity).
+  - **Live RTX 5070 (`qwen3:8b`) + Docker (`python:3.14-slim`) 2-Bug Revenge War-Game**: On the cross-file 2-bug rounding & late-fee task that previously failed in `v4.2.0`, 1-Hop multifile focus triggered automatically and `qwen3:8b` fixed BOTH `ledger/rounding.py` and `ledger/invoice.py` in **2 TDRL rounds / `76.07s`**, passing **6/6 isolated Docker tests (`677 ms`)** → HITL self-review 403 block (`ALICE.FDE@corp.local`) → Bob independent approval → Rust `bandi-edge v3.1.0` (`29/29` tests, `574 KiB < 650 KiB`) offline verify → `bandi apply-pack --git-branch bandi/ac1-revenge --worktree` passing 6/6 unittest with **0 bytes mutated on original repo** and **0 malicious `.git/hooks` executions**.
+- **Enterprise Business & Kernel Freeze Deliverables**:
+  - Authored [`docs/bandi-fde-project-bid-v43.md`](docs/bandi-fde-project-bid-v43.md) (Enterprise Technical Bid & Delivery Proposal template grounded in OpenSpec contracts & verified `v4.3.0` metrics), [`docs/bandi-fde-executive-briefing-v43.md`](docs/bandi-fde-executive-briefing-v43.md) (plain-language executive walkthrough & 5-minute demo script for non-technical bosses/directors), and [`docs/bandi-v43-kernel-freeze-and-phase-a-handoff.md`](docs/bandi-v43-kernel-freeze-and-phase-a-handoff.md) (Kernel Freeze & Phase A real-repo dogfooding handoff card).
+
 ## [v4.2.0] - 2026-12-29
 
 ### Repo-Map TDRL Self-Repair × Deterministic Anti-Regression Moat × Dual-Frontend Slimming & Tri-Family Red-Team Hardening (Waves 1–3)

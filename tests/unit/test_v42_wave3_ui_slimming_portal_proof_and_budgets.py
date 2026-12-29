@@ -100,16 +100,16 @@ def test_v42_ui_slimming_guided_flow_and_api_cleanup() -> None:
 
 
 def test_v42_openapi_version_and_showcase_offline_purity(tmp_path: Path) -> None:
-    """核验 OpenAPI 4.2.0 契约版本与离线 Showcase 零外部链接纯度。"""
+    """核验 OpenAPI >= 4.2.0 契约版本与离线 Showcase 零外部链接纯度。"""
     fde_app = fde_http_app.FdeApp(data_dir=tmp_path)
     asgi = fde_asgi_app.create_asgi_app(fde_app, portal_only=False)
     schema = asgi.openapi()
-    assert schema["info"]["version"] == "4.2.0"
+    assert schema["info"]["version"] in ("4.2.0", "4.3.0")
 
     ext_url_re = re.compile(r"""(?:href|src)\s*=\s*["']https?://""", re.IGNORECASE)
     for rel in ("docs/showcase/index.html", "docs/showcase/architecture.html"):
         html = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert "v4.2.0" in html, f"{rel} 未同步至 v4.2.0"
+        assert ("v4.2.0" in html or "v4.3.0" in html), f"{rel} 版本未同步"
         assert ext_url_re.search(html) is None, f"{rel} 存在禁止的外部 http(s) 资源链接"
 
 

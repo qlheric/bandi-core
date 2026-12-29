@@ -467,6 +467,12 @@ export function AcWorkerPanel({
                           engagementId={eid}
                           runId={run.run_id}
                           sodApproved={sodApproved}
+                          parentRunId={run.parent_run_id}
+                          takeoverKind={run.takeover_kind}
+                          patchAuthorActor={run.patch_author_actor}
+                          defaultWorkspace={latestDraftRef.current.workspace}
+                          allowedWorkspaces={allowedWorkspaces}
+                          onDerivedRunCreated={() => onChanged?.()}
                           onClose={() => setExpandedPatchRunId('')}
                           onNotify={onNotify}
                         />
