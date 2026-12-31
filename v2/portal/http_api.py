@@ -274,6 +274,9 @@ def _approval_view(rec: Any, names: Mapping[str, str]) -> dict[str, Any] | None:
         "subject_id": str(data.get("subject_id") or ""), "step": str(data.get("step") or ""),
         "decision": str(data.get("decision") or ""), "approver": display_name, "at": str(data.get("created_at") or ""),
     }
+    comment = str(data.get("comment") or "").strip()
+    if comment:
+        view["comment"] = comment
     if meaning:
         view["signature_meaning"] = meaning
     if str(data.get("signer_display_name") or "").strip():
@@ -281,8 +284,38 @@ def _approval_view(rec: Any, names: Mapping[str, str]) -> dict[str, Any] | None:
     return view
 
 
-def _ac_status(records: list[Any], current_sha: str, names: Mapping[str, str]) -> dict[str, Any]:
-    """单个 AC 的状态：当前快照上最后一条决定为准；只有旧快照记录 → outdated；无记录 → pending。"""
+def _ac_status(
+    records: list[Any],
+    current_sha: str,
+    names: Mapping[str, str],
+    *,
+    data_dir: Path | None = None,
+    engagement_id: str = "",
+    ac_id: str = "",
+    current_snap: portal_snapshots.Snapshot | None = None,
+    snap_cache: dict[str, portal_snapshots.Snapshot | None] | None = None,
+) -> dict[str, Any]:
+    """单个 AC 的状态：复用 readiness.resolve_ac_decision（D-043 细粒度指纹沿用，与 FDE 侧口径完全一致）。"""
+    if data_dir is not None and engagement_id and ac_id and current_snap is not None:
+        from . import readiness as portal_readiness
+
+        res = portal_readiness.resolve_ac_decision(
+            data_dir,
+            engagement_id,
+            ac_id,
+            records,
+            current_snap,
+            snap_cache=snap_cache,
+        )
+        out: dict[str, Any] = {
+            "state": res["state"],
+            "current": bool(res["current"]),
+            "latest": _approval_view(res["latest"], names),
+        }
+        if res.get("inherited"):
+            out["inherited"] = True
+            out["inherited_from_snapshot"] = str(res.get("inherited_from_snapshot") or "")
+        return out
     current = [r for r in records if r.snapshot_sha256 == current_sha]
     if current:
         last = current[-1]
@@ -292,14 +325,32 @@ def _ac_status(records: list[Any], current_sha: str, names: Mapping[str, str]) -
     return {"state": "pending", "current": True, "latest": None}
 
 
-def _ac_statuses(data_dir: Path, engagement_id: str, current_sha: str,
-                 names: Mapping[str, str]) -> dict[str, Any]:
+def _ac_statuses(
+    data_dir: Path,
+    engagement_id: str,
+    current_sha: str,
+    names: Mapping[str, str],
+    *,
+    current_snap: portal_snapshots.Snapshot | None = None,
+) -> dict[str, Any]:
     out: dict[str, Any] = {}
     records = portal_approvals.list_approvals(data_dir, engagement_id, kind="ac")
-    for ac_id in portal_snapshots.latest_ac_ids(data_dir, engagement_id):
+    snap = current_snap if current_snap is not None else portal_snapshots.published_snapshot(data_dir, engagement_id)
+    snap_cache: dict[str, portal_snapshots.Snapshot | None] = {}
+    ac_ids = portal_snapshots.ac_ids_of(snap.payload) if snap is not None else []
+    for ac_id in ac_ids:
         if not ac_id:
             continue
-        out[ac_id] = _ac_status([r for r in records if r.subject_id == ac_id], current_sha, names)
+        out[ac_id] = _ac_status(
+            [r for r in records if r.subject_id == ac_id],
+            current_sha,
+            names,
+            data_dir=data_dir,
+            engagement_id=engagement_id,
+            ac_id=ac_id,
+            current_snap=snap,
+            snap_cache=snap_cache,
+        )
     return out
 
 
@@ -370,7 +421,7 @@ def engagement_view(data_dir: Path, engagement_id: str) -> dict[str, Any]:
         "evidence": payload.get("evidence") or [],
         "packet": payload.get("packet"),
         "approvals": {
-            "ac_statuses": _ac_statuses(data_dir, engagement_id, current_sha, names),
+            "ac_statuses": _ac_statuses(data_dir, engagement_id, current_sha, names, current_snap=snap),
             "go_live": _go_live_view(data_dir, engagement_id, current_sha, names),
         },
         "change_requests": [cr.as_dict() for cr in portal_cr.list_change_requests(data_dir, engagement_id)],

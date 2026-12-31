@@ -27,7 +27,7 @@ const EXPERT_VIEW_META: Record<ViewKey, ViewMetaCopy> = {
 
 const GUIDED_VIEW_META: Record<ViewKey, ViewMetaCopy> = {
   inbox: { index: '全局', title: '待我处理', sub: '按紧急度排好今天需要你拍板、审批 AI 提案或回复客户的事项' },
-  list: { index: '全局', title: '全部项目', sub: '新建交付项目、查看整体进度；点右侧“快速向导”可 3 分钟开箱' },
+  list: { index: '全局', title: '全部项目', sub: '新建交付项目、查看整体进度；点右侧“3 步向导”可 3 分钟开箱' },
   governance: { index: '全局', title: '全局治理', sub: '团队成员、一键备份演练、AI 提案审批、定期留痕签认与现场排障诊断' },
   overview: { index: '01', title: '态势总览', sub: '看清当前做到哪一步、还差什么能上线、以及给客户的交付状态' },
   ard: { index: '02', title: '资料与需求', sub: '上传客户资料并写清“做什么 / 不做什么 / 怎么算验收通过”，避免后期扯皮' },

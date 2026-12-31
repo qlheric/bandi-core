@@ -216,16 +216,16 @@ def main(
             base_url = f"http://{args.host}:{port}/"
             open_url = base_url + ("portal/" if portal_only else "fde/")
             if portal_only:
-                print(f"班底客户门户（ASGI portal-only 运行时）已启动： {open_url}")
-                print("  仅暴露 /portal/ 与 /api/portal/*（含流式 multipart 上传）；其余路径一律 404。")
+                print(f"班底客户门户（ASGI portal-only 运行时）已启动： {open_url}", flush=True)
+                print("  仅暴露 /portal/ 与 /api/portal/*（含流式 multipart 上传）；其余路径一律 404。", flush=True)
             else:
-                print(f"班底 FDE 工作台（v4.3 现代 ASGI 运行时）已启动： {open_url}")
-                print("  已启用 HttpOnly 会话 Cookie + CSRF / OIDC PKCE / X-Console-Token / 实时 SSE / OpenAPI 3.1。")
+                print(f"班底 FDE 工作台（v4.3 现代 ASGI 运行时）已启动： {open_url}", flush=True)
+                print("  已启用 HttpOnly 会话 Cookie + CSRF / OIDC PKCE / X-Console-Token / 实时 SSE / OpenAPI 3.1。", flush=True)
                 if is_loopback_host:
                     boot_tok = fde_browser_auth.issue_loopback_bootstrap_token(data_dir)
                     open_url = f"{base_url}fde/?bootstrap={boot_tok}"
-                    print(f"  本机一键安全登录链接（15 分钟单次有效）： {open_url}")
-            print("  Ctrl-C 停。")
+                    print(f"  本机一键安全登录链接（15 分钟单次有效）： {open_url}", flush=True)
+            print("  Ctrl-C 停。", flush=True)
             if not args.no_open:
                 try:
                     wb.open(open_url)
@@ -267,12 +267,12 @@ def main(
     base_url = f"http://{bound_host}:{bound_port}/"
     url = base_url + ("portal/" if portal_only else "fde/")
     if portal_only:
-        print(f"班底客户门户（portal-only 独立运行时）已启动： {url}")
-        print("  仅暴露 /portal/ 与 /api/portal/*；其余路径一律 404。")
+        print(f"班底客户门户（portal-only 独立运行时）已启动： {url}", flush=True)
+        print("  仅暴露 /portal/ 与 /api/portal/*；其余路径一律 404。", flush=True)
     else:
-        print(f"班底 FDE 独立工作台已启动： {url}")
-        print("  内部读/写接口已启用 X-Console-Token / 命名操作员 RBAC / OIDC SSO 鉴权。")
-    print("  Ctrl-C 停。")
+        print(f"班底 FDE 独立工作台已启动： {url}", flush=True)
+        print("  内部读/写接口已启用 X-Console-Token / 命名操作员 RBAC / OIDC SSO 鉴权。", flush=True)
+    print("  Ctrl-C 停。", flush=True)
 
     if not args.no_open:
         try:

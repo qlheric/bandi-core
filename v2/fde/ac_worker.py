@@ -528,6 +528,48 @@ def persist_ac_run_record(
     return out
 
 
+def persist_failed_patch_run(
+    data_dir: Path,
+    engagement_id: str,
+    run_id: str,
+    spec: Any,
+    exc: BaseException,
+    *,
+    actor: str = "fde@local",
+) -> dict[str, Any] | None:
+    """终结失败补丁作业落盘不可变 failed ac_run（供 HITL 接管/升级在 Diff 视图可达）。"""
+    if str(getattr(spec, "mode", "")) != "local_patch_proposal":
+        return None
+    data_path = Path(data_dir)
+    try:
+        get_ac_run(data_path, engagement_id, run_id)
+        return None
+    except AcWorkerError as existing:
+        if existing.code != "not_found":
+            return None
+    except ValueError:
+        return None
+    try:
+        eid = store.validate_safe_id(engagement_id, "engagement_id")
+        code = str(getattr(exc, "code", "") or "patch_failed")
+        msg = edge_bridge.neutralize_high_risk_text(str(exc))[:300] or "补丁提案生成失败"
+        history = list(getattr(exc, "attempt_history", []) or [])
+        t1_raw = getattr(exc, "tier1_report", None)
+        t1_rep = dict(t1_raw) if isinstance(t1_raw, Mapping) else None
+        artifact_rel, patch_rel = f"{AC_RUNS_DIR}/{run_id}.md", f"{AC_RUNS_DIR}/{run_id}.patch.diff"
+        eng_dir = store.engagement_dir(data_path, eid)
+        content = f"# Patch Proposal Failed ({run_id})\n\n- error_code: {code}\n- summary: {msg}\n"
+        art_meta = state_io.put_verified_blob(data_path, blob_namespace=AC_ARTIFACT_BLOB_NS, blob_key=_artifact_blob_key(eid, artifact_rel), raw_bytes=content.encode("utf-8"), file_path=eng_dir / artifact_rel, content_type="text/markdown; charset=utf-8")
+        patch_blob = state_io.put_verified_blob(data_path, blob_namespace=AC_ARTIFACT_BLOB_NS, blob_key=_artifact_blob_key(eid, patch_rel), raw_bytes=b"", file_path=eng_dir / patch_rel, content_type="text/x-diff; charset=utf-8")
+        blocker = {"rule": code, "path": "", "line": 0, "message": msg}
+        patch_meta = {"schema_version": "bandi-patch-proposal/1.1", "patch_ref": patch_rel, "patch_sha256": str(patch_blob["sha256"]), "passed": False, "error_code": code, "changed_files": [], "file_hashes": {}, "diff_stats": {"files_changed": 0, "lines_added": 0, "lines_removed": 0}, "tier0_report": {"passed": False, "blocker_count": 1, "warning_count": 0, "blockers": [blocker], "warnings": []}, "tier1_report": t1_rep, "attempt_history": history, "tdrl_attempts": len(history), "tdrl_stopped_reason": str(getattr(exc, "tdrl_stopped_reason", "") or ""), "allow_test_file_edits": bool(getattr(spec, "allow_test_file_edits", False)), "repo_map_sha256": str(getattr(spec, "repo_map_sha256", "") or ""), "readonly_original_workspace": True, "auto_applied": False, "apply_command_hint": ""}
+        record = {"schema_version": SCHEMA_VERSION, "run_id": run_id, "engagement_id": eid, "ac_id": str(getattr(spec, "ac_id", "") or ""), "mode": "local_patch_proposal", "effective_data_level": str(getattr(spec, "data_level", "") or "L2"), "fde_role": str(getattr(spec, "fde_role", "") or "builder"), "builder_agent_id": str(getattr(spec, "builder_agent_id", "") or ""), "builder_model_family": str(getattr(spec, "builder_model_family", "") or ""), "executor": str(getattr(spec, "executor", "") or ""), "dispatched_by": str(actor or "fde@local"), "dispatched_at": _now_iso(), "instruction": str(getattr(spec, "instruction", "") or "")[:2000], "context_sha256": str(getattr(spec, "context_sha256", "") or ""), "context_seeded": False, "status": "failed", "summary": f"补丁提案生成失败（{code}）：{msg}"[:300], "artifact_ref": artifact_rel, "artifact_sha256": str(art_meta["sha256"]), "artifact_verification": "local_disk_hashed", "findings": {"facts_cited": [], "assumptions": [], "open_questions": []}, "tool_trace": [], "review": None, "promoted_evidence_id": "", "patch_proposal": patch_meta}
+        return persist_ac_run_record(data_path, eid, record)
+    except (OSError, ValueError, AcWorkerError, state_io.StateIoError) as err:
+        _LOGGER.warning("落盘失败补丁 ac_run 异常 run_id=%s err=%s", run_id, type(err).__name__)
+        return None
+
+
 def summarize_ac_runs(data_dir: Path, engagement_id: str) -> dict[str, Any]:
     """只读投影摘要，供 engagement_detail 与 04 证据 / 02 作战台消费。"""
     try:

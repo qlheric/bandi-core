@@ -181,6 +181,33 @@ def _build_portfolio_summary_inner(
                     )
                 )
 
+            rejected_ac_cnt = int(readiness.get("ac_rejected") or 0)
+            if rejected_ac_cnt > 0:
+                fb_map = detail.get("client_ac_feedback") if isinstance(detail.get("client_ac_feedback"), dict) else {}
+                rej_ids = [
+                    str(k)
+                    for k, v in fb_map.items()
+                    if isinstance(v, dict) and str(v.get("state") or "") == "rejected"
+                ]
+                first_note = ""
+                for rid in rej_ids:
+                    note = str((fb_map.get(rid) or {}).get("comment") or "").strip()
+                    if note:
+                        first_note = note[:120]
+                        break
+                id_text = "、".join(rej_ids) if rej_ids else f"{rejected_ac_cnt} 条 AC"
+                reason_text = f"客户门户已驳回 {id_text}" + (f"：{first_note}" if first_note else "")
+                local_attentions.append(
+                    _make_attention(
+                        "P0",
+                        eid,
+                        customer,
+                        "client_ac_rejected",
+                        reason_text,
+                        "前往态势总览或 AI 工位一键作废旧证据并带客户驳回原因重修",
+                    )
+                )
+
             if patrol.get("alert_active") or patrol.get("status") == "corrupt":
                 local_risks["patrol_alert_count"] = 1
                 local_attentions.append(

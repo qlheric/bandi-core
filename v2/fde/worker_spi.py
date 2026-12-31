@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import threading
@@ -43,8 +44,19 @@ CancelProbe = Callable[[], bool]
 class WorkerSpiError(ValueError):
     """Worker SPI 路由、密级门禁、取消或回执校验错误。"""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        attempt_history: list[dict[str, Any]] | None = None,
+        tdrl_stopped_reason: str = "",
+        tier1_report: Mapping[str, Any] | None = None,
+    ) -> None:
         self.code = str(code)
+        self.attempt_history = list(attempt_history or [])
+        self.tdrl_stopped_reason = str(tdrl_stopped_reason or "")
+        self.tier1_report = dict(tier1_report) if isinstance(tier1_report, Mapping) else None
         super().__init__(message)
 
 
@@ -55,6 +67,53 @@ def _now_iso() -> str:
 def sanitize_slice(text: str, *, max_len: int = 400) -> str:
     """剥离路径/PII/密钥（含中文紧贴手机号）并截断输出切片，确保安全落入 events.jsonl。"""
     return security_primitives.scrub_text_pii_and_secrets(str(text or ""), max_len=max_len)
+
+
+PATCH_MAX_TOKENS_ENV = "BANDI_PATCH_MAX_TOKENS"
+DEFAULT_PATCH_MAX_TOKENS = 3072
+MIN_PATCH_MAX_TOKENS = 1024
+MAX_PATCH_MAX_TOKENS = 8192
+
+
+def resolve_patch_max_tokens(env: Mapping[str, str] | None = None) -> int:
+    """解析补丁提案模型调用 max_tokens（默认 3072，可用 BANDI_PATCH_MAX_TOKENS 覆盖并钳制到 [1024, 8192]）。"""
+    environ = os.environ if env is None else env
+    raw = str(environ.get(PATCH_MAX_TOKENS_ENV, "") or "").strip()
+    if not raw:
+        return DEFAULT_PATCH_MAX_TOKENS
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_PATCH_MAX_TOKENS
+    return max(MIN_PATCH_MAX_TOKENS, min(MAX_PATCH_MAX_TOKENS, value))
+
+
+def _patch_llm_env(spec: "WorkerTaskSpec") -> Mapping[str, str] | None:
+    """qwen3 模型且用户未显式配置 reasoning_effort 时，仅在本次补丁调用环境中注入 reasoning_effort=none。"""
+    base = dict(os.environ if spec.env is None else spec.env)
+    if str(base.get(local_executor.LOCAL_LLM_REASONING_EFFORT_ENV, "") or "").strip():
+        return spec.env
+    profile = local_executor._extract_local_profile(spec.executor or "")
+    endpoint_cfg: Mapping[str, Any] = {}
+    raw_eps = str(base.get(local_executor.LOCAL_LLM_ENDPOINTS_JSON_ENV, "") or "").strip()
+    if raw_eps:
+        try:
+            parsed_eps = json.loads(raw_eps)
+        except ValueError:
+            parsed_eps = None
+        if isinstance(parsed_eps, dict):
+            entry = parsed_eps.get(profile) or parsed_eps.get(f"worker:{profile}")
+            if isinstance(entry, dict):
+                endpoint_cfg = entry
+    if str(endpoint_cfg.get("reasoning_effort") or "").strip():
+        return spec.env
+    model = str(
+        endpoint_cfg.get("model") or base.get(local_executor.LOCAL_LLM_MODEL_ENV, "") or profile
+    ).strip()
+    if "qwen3" not in model.lower():
+        return spec.env
+    base[local_executor.LOCAL_LLM_REASONING_EFFORT_ENV] = "none"
+    return base
 
 
 def _clean_list(values: Any, *, max_items: int = 20, max_len: int = 360, sanitize: bool = False) -> list[str]:
@@ -810,6 +869,8 @@ class LocalPatchProposalAdapter:
                     "detail": f"max_steps={spec.max_steps} · 原工作区严格只读",
                 },
             )
+            patch_max_tokens = resolve_patch_max_tokens(spec.env)
+            patch_llm_env = _patch_llm_env(spec)
             try:
                 res = local_executor.run_local_readonly_tool_loop(
                     prompt_full,
@@ -825,8 +886,8 @@ class LocalPatchProposalAdapter:
                     stream=bool(spec.stream_tokens),
                     on_token=spec.on_token if spec.stream_tokens else None,
                     force_final_synthesis=True,
-                    max_tokens=1200,
-                    env=spec.env,
+                    max_tokens=patch_max_tokens,
+                    env=patch_llm_env,
                     opener=spec.opener,
                 )
             except local_executor.LocalExecutorError as exc:
@@ -954,6 +1015,8 @@ class LocalPatchProposalAdapter:
                             + snippet
                         )
                 else:
+                    if attempt > 0:
+                        stopped_reason = f"retry_{exc.code}"
                     break
 
             if current_proposal is not None:
@@ -972,10 +1035,17 @@ class LocalPatchProposalAdapter:
                     ]
                     fail_sum = sanitize_slice("; ".join(b_lines), max_len=400)
                 elif isinstance(t1_rep, dict) and not t1_rep.get("passed") and t1_status != "disabled":
-                    fail_sum = sanitize_slice(
-                        str(t1_rep.get("reason") or "") + " | " + str(t1_rep.get("output_excerpt") or ""),
-                        max_len=400,
-                    )
+                    reason_txt = str(t1_rep.get("reason") or "").strip()
+                    raw_t1_out = str(t1_rep.get("output_excerpt") or "")
+                    tail_t1 = raw_t1_out[-360:] if len(raw_t1_out) > 360 else raw_t1_out
+                    if reason_txt and tail_t1:
+                        prefix_room = max(0, 400 - len(tail_t1) - 3)
+                        combined_fail = (
+                            f"{reason_txt[:prefix_room]} | {tail_t1}" if prefix_room else tail_t1
+                        )
+                    else:
+                        combined_fail = reason_txt or tail_t1
+                    fail_sum = sanitize_slice(combined_fail, max_len=400)
                 attempt_history.append(
                     {
                         "attempt": attempt + 1,
@@ -1071,6 +1141,9 @@ class LocalPatchProposalAdapter:
                 f"{feedback_msg}\n\n"
                 "请严格逐行逐空格照抄上方源码原文构造 SEARCH 块，输出修复后的补丁（推荐 FILE: <路径> + <<<<<<< SEARCH / ======= / >>>>>>> REPLACE 块）。"
             )
+            retry_started = _time.monotonic()
+            retry_err_code = ""
+            retry_fail_summary = ""
             try:
                 retry_res = local_executor.run_local_readonly_tool_loop(
                     repair_prompt,
@@ -1086,21 +1159,47 @@ class LocalPatchProposalAdapter:
                     stream=bool(spec.stream_tokens),
                     on_token=spec.on_token if spec.stream_tokens else None,
                     force_final_synthesis=True,
-                    max_tokens=1200,
-                    env=spec.env,
+                    max_tokens=patch_max_tokens,
+                    env=patch_llm_env,
                     opener=spec.opener,
                 )
                 edits_or_raw = str(retry_res.get("text") or "").strip()
                 tool_trace.extend(list(retry_res.get("tool_trace") or [])[:10])
                 if not edits_or_raw:
-                    break
-            except local_executor.LocalExecutorError:
+                    retry_err_code = "empty_output"
+                    retry_fail_summary = "TDRL 自修轮本地模型返回空输出"
+            except local_executor.LocalExecutorError as exc:
+                retry_err_code = "local_error"
+                retry_fail_summary = sanitize_slice(f"TDRL 自修轮本地执行器异常：{exc}", max_len=240)
+            if retry_err_code:
+                attempt_history.append(
+                    {
+                        "attempt": attempt + 2,
+                        "phase": "llm_error" if retry_err_code == "local_error" else "empty_output",
+                        "error_code": retry_err_code,
+                        "passed": False,
+                        "patch_sha256": "",
+                        "tier0_passed": False,
+                        "tier1_status": "not_run",
+                        "tests_executed": 0,
+                        "duration_ms": int((_time.monotonic() - retry_started) * 1000),
+                        "failure_summary": retry_fail_summary,
+                    }
+                )
+                stopped_reason = f"retry_{retry_err_code}"
                 break
 
         if proposal is None:
             err_code = last_err.code if last_err is not None else "patch_failed"
             err_msg = str(last_err) if last_err is not None else "补丁提案生成失败"
-            raise WorkerSpiError(err_code, err_msg)
+            last_t1 = last_valid_proposal.get("tier1_report") if isinstance(last_valid_proposal, Mapping) else None
+            raise WorkerSpiError(
+                err_code,
+                err_msg,
+                attempt_history=attempt_history,
+                tdrl_stopped_reason=stopped_reason,
+                tier1_report=last_t1 if isinstance(last_t1, Mapping) else None,
+            )
 
         tier0 = proposal["tier0_report"]
         tier1 = proposal.get("tier1_report")

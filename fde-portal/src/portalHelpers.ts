@@ -91,6 +91,7 @@ export interface Derived {
   covered: number
   validEvidence: number
   pendingAc: string[]
+  rejectedAc: string[]
   pendingCr: ChangeRequest[]
 }
 
@@ -108,6 +109,7 @@ export function derivePortalMetrics(view: EngagementView): Derived {
       const s = statuses[id]?.state || 'pending'
       return s === 'pending' || s === 'outdated'
     }),
+    rejectedAc: acIds.filter((id) => (statuses[id]?.state || '') === 'rejected'),
     pendingCr: view.change_requests.filter((c) => c.status === 'pending_approval'),
   }
 }
@@ -116,6 +118,9 @@ export function computeNextStep(view: EngagementView, session: SessionView, d: D
   const isApprover = session.role === 'client_approver'
   const gl = view.approvals?.go_live
   if (!view.ard) return '等待 FDE 发布需求文档（ARD）'
+  if (d.rejectedAc.length > 0) {
+    return `已驳回 ${d.rejectedAc.length} 条验收标准（${d.rejectedAc.join('、')}），等待交付顾问整改并发布新版本`
+  }
   if (d.pendingAc.length > 0) {
     return isApprover
       ? `审阅并决定 ${d.pendingAc.length} 条验收标准（AC）`
@@ -136,6 +141,7 @@ export function computeNextStep(view: EngagementView, session: SessionView, d: D
 export function computeTodos(view: EngagementView, session: SessionView, d: Derived): string[] {
   const out: string[] = []
   const isApprover = session.role === 'client_approver'
+  if (d.rejectedAc.length) out.push(`已驳回待整改：${d.rejectedAc.join('、')}`)
   if (isApprover && d.pendingAc.length) out.push(`AC 待决定：${d.pendingAc.join('、')}`)
   if (isApprover && d.pendingCr.length) out.push(`CR 待决定：${d.pendingCr.map((c) => c.title).join('、')}`)
   const failed = view.uploads.filter((u) => u.status === 'failed' || u.status === 'rejected')

@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 import zipfile
 
 
@@ -57,11 +57,15 @@ def _cmd_up(args: argparse.Namespace) -> int:
     child_env = os.environ.copy()
     child_env["BANDI_DATA_DIR"] = str(data_dir)
     child_env["BANDI_DEPLOYMENT_PROFILE"] = profile
+    child_env.setdefault("PYTHONUNBUFFERED", "1")
 
     preflight_summary: dict[str, Any] | None = None
     if profile == "solo":
         child_env.setdefault("BANDI_STORAGE_BACKEND", "file")
         child_env.setdefault("BANDI_STRICT_CLOUD_DATA_LEVEL", "1")
+        if not args.portal_only:
+            # D-037：solo 同端口模式下默认门户基址对齐当前监听端口，避免邀请链接硬编码 18087 错位
+            child_env.setdefault("BANDI_PORTAL_BASE_URL", f"http://{host}:{port}")
     else:
         from v2.fde import preflight as fde_preflight
 
@@ -167,11 +171,23 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         rt = report["runtime_environment"]
         os_info = rt["os"]
         docker_info = rt["container_runtime"]
+        status = "PASS" if report.get("ok") else "FAIL"
         print(
-            f"[bandi doctor] engine={report.get('engine')} status={report.get('status')} "
+            f"[bandi doctor] engine={report.get('engine')} status={status} "
             f"os={os_info['platform']}/{os_info['machine']} docker={docker_info['runtime_kind']} "
             f"checks={len(report.get('checks') or [])}"
         )
+        for check in report.get("checks") or []:
+            if not isinstance(check, Mapping):
+                continue
+            check_status = str(check.get("status") or "").strip().lower()
+            if check_status == "pass":
+                continue
+            label = "FAIL" if check_status == "fail" else "WARN"
+            print(
+                f"  [{label}] {check.get('name') or 'check'}: {check.get('detail') or ''}"
+                f" -> {check.get('remediation') or ''}"
+            )
         for hint in rt.get("hints") or []:
             print(f"  - {hint}")
     return 0 if report.get("ok") else 2
@@ -514,7 +530,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_up.add_argument("--dry-run", action="store_true", default=False)
     p_up.add_argument("--json", action="store_true", default=False)
 
-    p_doc = sub.add_parser("doctor", help="零写入跨平台边缘宿主机与气隙环境体检")
+    p_doc = sub.add_parser("doctor", help="跨平台边缘宿主机与气隙环境轻探针体检")
     p_doc.add_argument("--data-dir", default="")
     p_doc.add_argument("--airgap", action="store_true", default=False)
     p_doc.add_argument("--no-probe-llm", action="store_true", default=False)

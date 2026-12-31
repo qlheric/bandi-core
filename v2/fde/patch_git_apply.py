@@ -187,6 +187,80 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _flip_eol_bytes(raw: bytes) -> bytes:
+    """仅在 CRLF↔LF 之间做纯行尾切换（不改变任何非行尾字节）。"""
+    if b"\r\n" in raw:
+        return raw.replace(b"\r\n", b"\n")
+    return raw.replace(b"\n", b"\r\n")
+
+
+def _align_patch_eol_for_files(patch_text: str, eol_by_rel: Mapping[str, str]) -> str:
+    """只把适配文件的 hunk 正文行尾对齐到 worktree 实际行尾，其余文件段逐字节保留。"""
+    out: list[str] = []
+    lines = patch_text.splitlines(keepends=True)
+    cur_rel = ""
+    old_rem = 0
+    new_rem = 0
+    in_hunk = False
+    for line in lines:
+        if in_hunk:
+            if old_rem <= 0 and new_rem <= 0:
+                in_hunk = False
+            else:
+                prefix = line[:1]
+                if prefix == "\\":
+                    out.append(line if line.endswith("\n") else line + "\n")
+                    continue
+                if prefix in (" ", "-", "+"):
+                    target_eol = eol_by_rel.get(cur_rel)
+                    if target_eol is None:
+                        out.append(line)
+                    else:
+                        if line.endswith("\r\n"):
+                            core = line[:-2]
+                        elif line.endswith("\n"):
+                            core = line[:-1]
+                        else:
+                            core = line
+                        out.append(core + ("\r\n" if target_eol == "crlf" else "\n"))
+                    if prefix == " ":
+                        old_rem -= 1
+                        new_rem -= 1
+                    elif prefix == "-":
+                        old_rem -= 1
+                    else:
+                        new_rem -= 1
+                    continue
+                in_hunk = False
+        if line.startswith("diff --git "):
+            cur_rel = ""
+            parts = line.rstrip("\r\n").split(" ")
+            b_path = parts[-1] if parts else ""
+            if b_path.startswith("b/"):
+                cur_rel = b_path[2:]
+        elif line.startswith("--- "):
+            cand = line[4:].rstrip("\r\n").strip()
+            if cand.startswith("a/"):
+                cur_rel = cand[2:]
+            elif cand and cand != "/dev/null":
+                cur_rel = cand
+            else:
+                cur_rel = ""
+        elif line.startswith("+++ "):
+            cand = line[4:].rstrip("\r\n").strip()
+            if cand.startswith("b/"):
+                cur_rel = cand[2:]
+            elif cand and cand != "/dev/null":
+                cur_rel = cand
+        elif line.startswith("@@"):
+            m_hunk = re.match(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
+            old_rem = int(m_hunk.group(1)) if (m_hunk and m_hunk.group(1) is not None) else 1
+            new_rem = int(m_hunk.group(2)) if (m_hunk and m_hunk.group(2) is not None) else 1
+            in_hunk = old_rem > 0 or new_rem > 0
+        out.append(line)
+    return "".join(out)
+
+
 def _assert_safe_target_file(apply_root: Path, rel: str) -> Path:
     raw_p = apply_root / rel
     if raw_p.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(raw_p)):
@@ -306,6 +380,8 @@ def apply_patch_handoff_pack_to_git(
             apply_root = repo_root
 
         # 4) 应用前逐文件符号链接/边界/base_sha256 核验 + 备份
+        # 仅当整文件除 CRLF↔LF 外无任何字节差异时才放行，防篡改强度不降级
+        eol_adapted_files: dict[str, str] = {}
         for rel, meta in sorted(file_hashes.items()):
             if not patch_handoff_pack._is_safe_rel_path(rel) or not isinstance(meta, dict):
                 raise PatchGitApplyError("integrity_error", f"manifest 条目非法：{rel}")
@@ -319,7 +395,27 @@ def apply_patch_handoff_pack_to_git(
                     raise PatchGitApplyError("base_drift", f"目标文件缺失：{rel}")
                 got_base = _sha256_file(resolved)
                 if got_base != exp_base:
-                    raise PatchGitApplyError("base_drift", f"文件 {rel} 基线哈希漂移（{got_base[:12]} != {exp_base[:12]}），已中止并回滚")
+                    raw_base = resolved.read_bytes()
+                    adapted_eol = ""
+                    if b"\x00" not in raw_base:
+                        alt_sha = hashlib.sha256(_flip_eol_bytes(raw_base)).hexdigest()
+                        if alt_sha == exp_base:
+                            adapted_eol = "crlf" if b"\r\n" in raw_base else "lf"
+                        elif use_worktree:
+                            # 兼容 Windows 混合行尾（如工作树仅末行 CRLF、Git blob 全 LF）：
+                            # 必须同时满足主仓工作树原字节精确匹配 exp_base 且归一化 LF 后逐字节全等
+                            repo_src = _assert_safe_target_file(repo_root, rel)
+                            if repo_src.is_file():
+                                repo_raw = repo_src.read_bytes()
+                                if (
+                                    b"\x00" not in repo_raw
+                                    and hashlib.sha256(repo_raw).hexdigest() == exp_base
+                                    and repo_raw.replace(b"\r\n", b"\n") == raw_base.replace(b"\r\n", b"\n")
+                                ):
+                                    adapted_eol = "crlf" if b"\r\n" in raw_base else "lf"
+                    if not adapted_eol:
+                        raise PatchGitApplyError("base_drift", f"文件 {rel} 基线哈希漂移（{got_base[:12]} != {exp_base[:12]}），已中止并回滚")
+                    eol_adapted_files[rel] = adapted_eol
                 b_dst = backup_dir / rel
                 b_dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(resolved, b_dst)
@@ -329,7 +425,13 @@ def apply_patch_handoff_pack_to_git(
                     raise PatchGitApplyError("base_drift", f"新增目标文件已存在：{rel}")
                 backed_up.append((rel, False))
 
-        # 5) git apply --check + git apply
+        # 5) git apply --check + git apply（适配文件仅对齐 hunk 行尾，原始 patch.diff 与验签指纹不变）
+        if eol_adapted_files:
+            aligned_text = _align_patch_eol_for_files(
+                patch_bytes.decode("utf-8"), eol_adapted_files
+            )
+            patch_file = tmp_stage / "patch.apply.diff"
+            patch_file.write_bytes(aligned_text.encode("utf-8"))
         _git_run(apply_root, ["apply", "--whitespace=nowarn", "--check", str(patch_file)], env=git_env)
         _git_run(apply_root, ["apply", "--whitespace=nowarn", str(patch_file)], env=git_env)
 
@@ -342,7 +444,14 @@ def apply_patch_handoff_pack_to_git(
                     raise PatchGitApplyError("post_verify_failed", f"应用后文件缺失：{rel}")
                 got_after = _sha256_file(resolved)
                 if got_after != exp_after:
-                    raise PatchGitApplyError("post_verify_failed", f"应用后 {rel} 哈希不匹配（{got_after[:12]} != {exp_after[:12]}），已自动回滚")
+                    alt_ok = False
+                    if rel in eol_adapted_files:
+                        raw_after = resolved.read_bytes()
+                        if b"\x00" not in raw_after:
+                            alt_after_sha = hashlib.sha256(_flip_eol_bytes(raw_after)).hexdigest()
+                            alt_ok = alt_after_sha == exp_after
+                    if not alt_ok:
+                        raise PatchGitApplyError("post_verify_failed", f"应用后 {rel} 哈希不匹配（{got_after[:12]} != {exp_after[:12]}），已自动回滚")
             elif resolved.exists():
                 raise PatchGitApplyError("post_verify_failed", f"待删除文件应用后仍存在：{rel}")
 
@@ -355,6 +464,7 @@ def apply_patch_handoff_pack_to_git(
             "base_commit": head_sha,
             "patch_sha256": actual_patch_sha,
             "applied_files": sorted(file_hashes.keys()),
+            "eol_adapted_files": dict(sorted(eol_adapted_files.items())),
             "verification_engine": str(verify_res.get("engine") or "python_fallback"),
             "auto_pushed": False,
             "next_steps_hint": (

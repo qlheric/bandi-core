@@ -157,15 +157,20 @@ def render_handover_report_html(data_dir: Path, engagement_id: str) -> dict[str,
     ladder = detail.get("realism_ladder") or {}
     pub_meta = _collect_published_meta(Path(data_dir), eid)
 
-    # 仅保留客户可见证据（严格过滤 visibility != "client"）
+    # 仅保留客户可见证据（严格过滤 visibility != "client"）；D-044 显式拆出当前有效与历史已作废计数
     client_evidence: list[dict[str, Any]] = []
     client_ev_ids: set[str] = set()
+    client_valid_count = 0
+    client_invalidated_count = 0
     for ev in raw_evidence:
         if str(ev.get("visibility") or "internal") != "client":
             continue
         ev_id = str(ev.get("evidence_id") or "")
-        if not ev.get("invalidated_by") and not ev.get("stale_after_ard_revision"):
+        if ev.get("invalidated_by"):
+            client_invalidated_count += 1
+        elif not ev.get("stale_after_ard_revision"):
             client_ev_ids.add(ev_id)
+            client_valid_count += 1
         client_evidence.append(ev)
 
     l3_acceptance = bool(ladder.get("l3_acceptance", False))
@@ -287,7 +292,7 @@ def render_handover_report_html(data_dir: Path, engagement_id: str) -> dict[str,
         f"<tbody>{''.join(ac_rows_html)}</tbody></table>"
         "</section>"
         '<section class="card">'
-        f"<h2>4. 客户可见证据清单（共 {len(client_evidence)} 条，已自动剥离全部内部证据）</h2>"
+        f"<h2>4. 客户可见证据清单（当前有效 {client_valid_count} 条 · 历史已作废 {client_invalidated_count} 条 · 合计 {len(client_evidence)} 条，已自动剥离全部内部证据）</h2>"
         "<table><thead><tr><th>证据 ID</th><th>类型</th><th>关联 AC</th><th>脱敏引用</th><th>SHA-256 前缀</th><th>状态</th></tr></thead>"
         f"<tbody>{''.join(ev_rows_html)}</tbody></table>"
         "</section>"
@@ -336,6 +341,8 @@ def render_handover_report_html(data_dir: Path, engagement_id: str) -> dict[str,
         "report_sha256": report_sha,
         "bytes": len(full_html.encode("utf-8")),
         "client_evidence_count": len(client_evidence),
+        "client_valid_evidence_count": client_valid_count,
+        "client_invalidated_evidence_count": client_invalidated_count,
         "ac_total": ac_total,
         "ac_covered": ac_covered,
         "l3_acceptance": l3_acceptance,

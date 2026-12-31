@@ -5,6 +5,7 @@ import {
   downloadHandoverBundleZip,
   exportHandoverBundle,
   getHandoverReportHtml,
+  prepareAcRework,
   saveSolutionManifest,
 } from '../api'
 import { PluginMountPanel } from '../components/PluginMountPanel'
@@ -58,6 +59,7 @@ export function OverviewView({
   onOpenCopilot,
   onArd,
   onEvidence,
+  onStartRework,
   onChanged,
   onNotify,
 }: {
@@ -73,12 +75,16 @@ export function OverviewView({
   onOpenCopilot?: () => void
   onArd: () => void
   onEvidence: () => void
+  onStartRework?: (acId: string, suggestedInstruction: string) => void
   onChanged?: () => void
   onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
 }) {
   const openAcs = detail.acceptance.filter((item) => !item.covered)
   const invalid = detail.evidence.filter((item) => item.invalidated_by)
   const staleEvidence = detail.evidence.filter((item) => !item.invalidated_by && item.stale_after_ard_revision)
+  const rejectedFeedback = Object.values(detail.client_ac_feedback ?? {}).filter((item) => item.state === 'rejected')
+  const [reworkBusyAc, setReworkBusyAc] = useState('')
+  const [reworkErr, setReworkErr] = useState('')
   const overdueIds = detail.readiness.emergency_post_review_overdue
   const gates: Gates = detail.gates ?? EMPTY_GATES
   const discoveryPhase = gatePhase(gates.discovery)
@@ -328,6 +334,28 @@ export function OverviewView({
     setMExtensions((prev) => prev.filter((_, idx) => idx !== index))
   }
 
+  const handlePrepareRework = (acId: string) => {
+    if (reworkBusyAc) return
+    setReworkBusyAc(acId)
+    setReworkErr('')
+    prepareAcRework(detail.engagement.engagement_id, acId)
+      .then((res) => {
+        const invCnt = res.rework.invalidated_evidence_ids.length
+        onNotify?.(
+          'ok',
+          `${acId} 已作废 ${invCnt} 条旧证据，并带入客户驳回意见前往 AI 工位重修`,
+        )
+        onChanged?.()
+        onStartRework?.(acId, res.rework.suggested_instruction)
+      })
+      .catch((cause: unknown) => {
+        const msg = errorText(cause)
+        setReworkErr(msg)
+        onNotify?.('error', `准备重修失败：${msg}`)
+      })
+      .finally(() => setReworkBusyAc(''))
+  }
+
   const effectiveExpandAll = expandAll || uiMode === 'expert'
 
   return (
@@ -341,17 +369,6 @@ export function OverviewView({
             </p>
           </div>
           <div className="guided-banner__actions">
-            <button type="button" className="admin-btn admin-btn--primary" onClick={() => setWizardOpen(true)}>
-              3 步极速向导
-            </button>
-            {onOpenCopilot && (
-              <button type="button" className="admin-btn" onClick={onOpenCopilot} data-testid="guided-open-copilot-btn">
-                问离线副驾
-              </button>
-            )}
-            <button type="button" className="ghost-btn" onClick={() => setToolsDrawerOpen(true)}>
-              只读体检工具
-            </button>
             {onToggleUiMode && (
               <button type="button" className="ghost-btn" onClick={onToggleUiMode} data-testid="guided-switch-expert-btn">
                 切至专家全量视图
@@ -432,6 +449,47 @@ export function OverviewView({
       {reportMsg && <p className="admin-ok">{reportMsg}</p>}
 
       <div className="overview__grid">
+        {rejectedFeedback.length > 0 && (
+          <WorkspaceModule
+            id="module-client-rejections"
+            testId="module-client-rejections"
+            title="客户门户驳回整改清单"
+            kicker="D-039 / D-040 · 客户打回闭环"
+            state="focus"
+            forceExpanded
+            highlighted={highlightedAnchor === 'module-client-rejections'}
+            badge={`已驳回 ${rejectedFeedback.length} 条`}
+            badgeTone="danger"
+            summary={`客户在门户明确驳回 ${rejectedFeedback.map((f) => f.ac_id).join('、')}，请作废旧证据并带驳回意见整改重修`}
+          >
+            {reworkErr && <p className="admin-error">重修准备失败：{reworkErr}</p>}
+            <div className="ac-list" data-testid="client-rejections-list">
+              {rejectedFeedback.map((fb) => (
+                <div className="ac" key={fb.ac_id} data-testid={`client-rejection-row-${fb.ac_id}`}>
+                  <span className="ac__id">{fb.ac_id}</span>
+                  <div>
+                    <b>
+                      驳回人：{fb.approver || '客户签署人'} · {fb.at}
+                    </b>
+                    <small style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                      驳回原因：{fb.comment || '（客户未填写备注）'}
+                    </small>
+                  </div>
+                  <button
+                    type="button"
+                    className="admin-btn admin-btn--primary"
+                    disabled={reworkBusyAc !== ''}
+                    onClick={() => handlePrepareRework(fb.ac_id)}
+                    data-testid={`prepare-rework-btn-${fb.ac_id}`}
+                  >
+                    {reworkBusyAc === fb.ac_id ? '作废旧证据中…' : '作废旧证据并带原因重修 →'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </WorkspaceModule>
+        )}
+
         <WorkspaceModule
           id="module-intake"
           testId="module-intake"
@@ -511,18 +569,37 @@ export function OverviewView({
             />
           </div>
           <div className="ac-list">
-            {detail.acceptance.map((ac) => (
-              <div className={`ac ${ac.covered ? 'is-covered' : ''}`} key={ac.ac_id}>
-                <span className="ac__id">{ac.ac_id}</span>
-                <div>
-                  <b>{ac.statement}</b>
-                  <small>{ac.verification}</small>
+            {detail.acceptance.map((ac) => {
+              const cState = ac.client_state || detail.client_ac_feedback?.[ac.ac_id]?.state || ''
+              const cComment = ac.client_comment || detail.client_ac_feedback?.[ac.ac_id]?.comment || ''
+              const isClientRejected = cState === 'rejected'
+              const isClientApproved = cState === 'approved'
+              return (
+                <div className={`ac ${ac.covered && !isClientRejected ? 'is-covered' : ''}`} key={ac.ac_id}>
+                  <span className="ac__id">{ac.ac_id}</span>
+                  <div>
+                    <b>{ac.statement}</b>
+                    <small>{ac.verification}</small>
+                    {isClientRejected && cComment && (
+                      <small className="admin-error" style={{ display: 'block', marginTop: 4 }}>
+                        客户驳回：{cComment}
+                      </small>
+                    )}
+                  </div>
+                  <span className={`ac__state ${isClientRejected ? 'gap' : ac.covered ? 'ok' : 'gap'}`}>
+                    {isClientRejected
+                      ? '客户已驳回'
+                      : isClientApproved
+                        ? '客户已批'
+                        : cState === 'outdated'
+                          ? '待客户重审'
+                          : ac.covered
+                            ? '有证据'
+                            : '缺证据'}
+                  </span>
                 </div>
-                <span className={`ac__state ${ac.covered ? 'ok' : 'gap'}`}>
-                  {ac.covered ? '有证据' : '缺证据'}
-                </span>
-              </div>
-            ))}
+              )
+            })}
             {!detail.acceptance.length && (
               <EmptyState title="验收标准尚未锁定" body="请先在「02 资料与需求」创建并锁定需求契约（ARD）。" />
             )}

@@ -57,6 +57,7 @@ export function ReleasePanel({
   const clientVisibleValidCount = detail.evidence.filter(
     (e) => e.visibility === 'client' && !e.invalidated_by && !e.stale_after_ard_revision,
   ).length
+  const rejectedFeedback = Object.values(detail.client_ac_feedback ?? {}).filter((f) => f.state === 'rejected')
 
   const onPublish = () => {
     if (publishBusy) return
@@ -109,6 +110,23 @@ export function ReleasePanel({
       <p className="admin-hint">
         预览只读：对比当前已发布版本与白名单候选；发布必须显式点击并确认。操作仅内部工作台有权限。
       </p>
+      {rejectedFeedback.length > 0 && (
+        <div className="warning mel-box mel-box--red mb-sm" data-testid="release-client-rejected-alert">
+          <strong>客户门户已驳回 {rejectedFeedback.length} 条验收标准（需整改重修后发布新快照）</strong>
+          <ul className="admin-blockers">
+            {rejectedFeedback.map((fb) => (
+              <li key={fb.ac_id}>
+                <b>{fb.ac_id}</b>（{fb.approver} · {fb.at}）：{fb.comment || '未填写原因'}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {clientVisibleValidCount === 0 && (
+        <p className="warning" data-testid="release-zero-client-evidence-warn">
+          提示：当前客户可见有效证据为 0 条。请先在下方「证据可见性白名单」将有效证据切换为「客户可见」，再发布客户门户快照。
+        </p>
+      )}
       {previewErr && <p className="admin-error">预览失败：{previewErr}</p>}
       {preview && (
         <>

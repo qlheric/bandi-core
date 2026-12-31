@@ -249,7 +249,7 @@ export function ListView({
             onClick={() => setWizardOpen(true)}
             data-testid="open-quick-wizard-btn"
           >
-            3 步开干向导
+            3 步向导
           </button>
           <button
             className="admin-btn admin-btn--primary"

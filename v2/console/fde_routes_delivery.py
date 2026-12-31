@@ -158,6 +158,90 @@ def serve_evidence_create(handler: Any, engagement_id: str, body: Mapping[str, A
     )
 
 
+def serve_ac_prepare_rework(
+    handler: Any,
+    engagement_id: str,
+    ac_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/ac/{ac_id}/prepare-rework`（D-040）：
+    作废指定 AC 下所有尚未作废的关联证据，并返回附带客户驳回原文的重修派单提示语。"""
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+
+    def _do(ctx: Any) -> dict[str, Any]:
+        from v2.fde import api as fde_api_mod
+        from v2.portal import readiness as portal_readiness_mod
+
+        data_dir = Path(handler.app.data_dir)
+        actor = _effective_email(ctx, data.get("actor", ""), fallback="fde@local")
+        try:
+            detail = fde_api_mod.engagement_detail(data_dir, engagement_id)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise fde_writer_mod.FdeWriteError("not_found", f"Engagement 不存在：{engagement_id}") from exc
+        ac_rows = [row for row in (detail.get("acceptance") or []) if str(row.get("ac_id") or "") == ac_id]
+        if not ac_rows:
+            raise fde_writer_mod.FdeWriteError("not_found", f"AC 不存在于当前 ARD：{ac_id}")
+
+        fb_map = portal_readiness_mod.client_ac_feedback(data_dir, engagement_id)
+        fb = fb_map.get(ac_id) or {}
+        client_comment = str(data.get("reason") or fb.get("comment") or "").strip()
+        approver = str(fb.get("approver") or "客户签署人").strip()
+        decided_at = str(fb.get("at") or "").strip()
+
+        inv_reason = f"客户驳回重修（{ac_id}）" + (f"：{client_comment[:200]}" if client_comment else "")
+        invalidated_ids: list[str] = []
+        for ev in detail.get("evidence") or []:
+            if not isinstance(ev, dict) or ev.get("invalidated_by"):
+                continue
+            ev_acs = [str(x) for x in (ev.get("ac_ids") or []) if x]
+            if ac_id not in ev_acs:
+                continue
+            ev_id = str(ev.get("evidence_id") or "")
+            if not ev_id:
+                continue
+            fde_writer_mod.invalidate_evidence(
+                data_dir,
+                engagement_id,
+                ev_id,
+                invalidated_by=actor,
+                reason=inv_reason,
+            )
+            invalidated_ids.append(ev_id)
+
+        ac_stmt = str(ac_rows[0].get("statement") or "").strip()
+        parts_txt = [f"【客户门户驳回整改 · {ac_id}】"]
+        if approver or decided_at:
+            parts_txt.append(f"驳回人：{approver}" + (f"（{decided_at}）" if decided_at else ""))
+        if client_comment:
+            parts_txt.append(f"客户驳回原因：{client_comment}")
+        if ac_stmt:
+            parts_txt.append(f"验收标准：{ac_stmt}")
+        parts_txt.append("请先补充先红后绿回归用例复现上述问题，再完成根治修复并通过全量测试与四眼独立复核。")
+        return {
+            "engagement_id": engagement_id,
+            "ac_id": ac_id,
+            "invalidated_evidence_ids": invalidated_ids,
+            "client_comment": client_comment,
+            "client_approver": approver,
+            "client_decided_at": decided_at,
+            "suggested_instruction": "\n".join(parts_txt),
+        }
+
+    run_logged_write(
+        handler,
+        "fde.ac.prepare_rework",
+        {"engagement_id": engagement_id[:120], "ac_id": ac_id[:64]},
+        domain_errors=(fde_writer_mod.FdeWriteError,),
+        fn=_do,
+        after_fn=lambda res: {
+            "engagement_id": engagement_id[:120],
+            "ac_id": ac_id[:64],
+            "invalidated_count": len(res.get("invalidated_evidence_ids") or []),
+        },
+        response_fn=lambda res: {"rework": res},
+    )
+
+
 def serve_evidence_invalidate(
     handler: Any,
     engagement_id: str,
@@ -747,6 +831,9 @@ def handle_delivery_write(handler: Any, parts: list[str], body: Mapping[str, Any
             return True
         if parts[3] == "evidence" and parts[5] == "invalidate":
             serve_evidence_invalidate(handler, eid, sub_id, body)
+            return True
+        if parts[3] == "ac" and parts[5] == "prepare-rework":
+            serve_ac_prepare_rework(handler, eid, sub_id, body)
             return True
         if parts[3] == "tasks" and parts[5] == "promote":
             serve_task_promote(handler, eid, sub_id, body)

@@ -173,7 +173,7 @@ export function QuickDeliveryWizard({
       }
       const saved = await setGovernanceTier(activeId, {
         mode: tierMode,
-        note: tierMode === 'solo_fast' ? '3 步开干向导启用极速档位' : '3 步开干向导启用企业严控档位',
+    note: tierMode === 'solo_fast' ? '3 步向导启用极速档位' : '3 步向导启用企业严控档位',
       })
       setTierView(saved.governance_tier)
       onNotify?.('ok', `项目 ${activeId} 已配置为 ${saved.governance_tier.label}`)
@@ -276,7 +276,7 @@ export function QuickDeliveryWizard({
       open={open}
       busy={step1Busy || docBusy || discBusy}
       width="lg"
-      kicker="非开发 4 步开干向导 · v4.2.0"
+      kicker="非开发 4 步向导 · v4.2.0"
       title="四步贯通受控交付全闭环"
       subtitle="选档摸底 → 锁 ARD 边界 → 沙箱自修与四眼验真 → 黄金回归与离线可回滚交付包。"
       testId="quick-delivery-wizard-sheet"

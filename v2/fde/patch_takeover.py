@@ -70,6 +70,9 @@ def _load_parent_run_and_diagnosis(
         except ac_worker.AcWorkerError:
             parent_diff_excerpt = ""
 
+    t1 = pp.get("tier1_report") if isinstance(pp, Mapping) else None
+    t1_map = t1 if isinstance(t1, Mapping) else {}
+    t1_status = str(t1_map.get("status") or "")
     diagnosis = {
         "parent_run_id": str(parent.get("run_id") or parent_run_id),
         "parent_status": str(parent.get("status") or ""),
@@ -78,6 +81,10 @@ def _load_parent_run_and_diagnosis(
         "parent_changed_files": [str(x) for x in (pp.get("changed_files") or [])[:12]],
         "parent_failure_summaries": last_failures,
         "parent_summary": parent_summary,
+        "parent_docker_runner": str(t1_map.get("runner") or ""),
+        "parent_docker_test_targets": [str(x) for x in (t1_map.get("test_targets") or []) if str(x).strip()],
+        "parent_run_docker_tests": bool(t1_map.get("executed"))
+        or t1_status in ("passed", "failed", "timeout", "no_tests"),
     }
     prompt_lines = [
         f"## 继承自父执行 `{diagnosis['parent_run_id']}` 的只读失败诊断（绝不继承通过结论，需重新验真）",
@@ -94,6 +101,31 @@ def _load_parent_run_and_diagnosis(
     if parent_diff_excerpt:
         prompt_lines.append(f"\n<parent_attempt_diff_excerpt>\n{parent_diff_excerpt}\n</parent_attempt_diff_excerpt>")
     return parent, diagnosis, "\n".join(prompt_lines)
+
+
+def _inherit_parent_docker_config(
+    parent: Mapping[str, Any],
+    *,
+    docker_runner: str,
+    docker_test_targets: Sequence[str],
+) -> tuple[str, tuple[str, ...]]:
+    """继承父 run 的 Tier-1 Docker 配置：调用方未指定（或默认 unittest）时回落到父 runner 与测试目标。"""
+    pp = parent.get("patch_proposal") if isinstance(parent.get("patch_proposal"), Mapping) else {}
+    t1 = pp.get("tier1_report") if isinstance(pp, Mapping) else None
+    t1_map = t1 if isinstance(t1, Mapping) else {}
+    parent_runner = str(t1_map.get("runner") or "").strip().lower()
+    parent_targets = tuple(str(t) for t in (t1_map.get("test_targets") or []) if str(t).strip())
+
+    caller_runner_raw = str(docker_runner or "").strip().lower()
+    effective_runner = caller_runner_raw or "unittest"
+    if (not caller_runner_raw or caller_runner_raw == "unittest") and (
+        parent_runner in patch_sandbox.SUPPORTED_DOCKER_RUNNERS and parent_runner != "unittest"
+    ):
+        effective_runner = parent_runner
+
+    caller_targets = tuple(str(t) for t in docker_test_targets if str(t).strip())
+    effective_targets = caller_targets or parent_targets
+    return effective_runner, effective_targets
 
 
 def _persist_derived_patch_run(
@@ -267,6 +299,9 @@ def takeover_ac_run_patch(
         raise ac_worker.AcWorkerError("invalid", "HITL 补丁接管至少需要 1 条非空补丁编辑")
 
     parent, diagnosis, _diag_prompt = _load_parent_run_and_diagnosis(Path(data_dir), eid, parent_run_id)
+    effective_runner, effective_targets = _inherit_parent_docker_config(
+        parent, docker_runner=docker_runner, docker_test_targets=docker_test_targets
+    )
     ctx_pack = ac_worker.build_ac_context_bundle(Path(data_dir), eid, str(parent.get("ac_id") or ""), workspace=ws_path)
     effective_level = str(parent.get("effective_data_level") or "L2")
 
@@ -292,8 +327,8 @@ def takeover_ac_run_patch(
         data_dir=Path(data_dir),
         patch_edits=tuple(parsed_edits),
         run_docker_tests=bool(run_docker_tests),
-        docker_runner=str(docker_runner or "unittest"),
-        docker_test_targets=tuple(str(t) for t in docker_test_targets),
+        docker_runner=effective_runner,
+        docker_test_targets=effective_targets,
         max_repair_rounds=0,
         allow_test_file_edits=bool(allow_test_file_edits),
         repo_map_sha256=str(ctx_pack.get("repo_map_sha256") or ""),
@@ -352,6 +387,9 @@ def escalate_ac_run_patch(
         raise ac_worker.AcWorkerError("invalid", "模型升级续跑必须提供合法只读 workspace 目录")
 
     parent, diagnosis, diag_prompt = _load_parent_run_and_diagnosis(Path(data_dir), eid, parent_run_id)
+    effective_runner, effective_targets = _inherit_parent_docker_config(
+        parent, docker_runner=docker_runner, docker_test_targets=docker_test_targets
+    )
     ac_id = str(parent.get("ac_id") or "")
     fde_role = str(parent.get("fde_role") or "builder")
     try:
@@ -429,8 +467,8 @@ def escalate_ac_run_patch(
         opener=opener,
         data_dir=Path(data_dir),
         run_docker_tests=bool(run_docker_tests),
-        docker_runner=str(docker_runner or "unittest"),
-        docker_test_targets=tuple(str(t) for t in docker_test_targets),
+        docker_runner=effective_runner,
+        docker_test_targets=effective_targets,
         max_repair_rounds=max(0, min(int(max_repair_rounds), 2)),
         allow_test_file_edits=bool(allow_test_file_edits),
         repo_map_sha256=str(ctx_pack.get("repo_map_sha256") or ""),

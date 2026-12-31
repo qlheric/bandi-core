@@ -25,11 +25,13 @@ const GoldenShadowEvalPanel = lazy(() => import('./GoldenShadowEvalPanel'))
 export function AcWorkerPanel({
   detail,
   initialAcId,
+  initialInstruction,
   onChanged,
   onNotify,
 }: {
   detail: EngagementDetail
   initialAcId?: string
+  initialInstruction?: string
   onChanged?: () => void
   onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
 }) {
@@ -77,6 +79,7 @@ export function AcWorkerPanel({
   const showError = (text: string) => {
     setErr(text)
     setErrSeq((n) => n + 1)
+    onNotifyRef.current?.('error', text)
   }
 
   const { transcript, liveTokens, drainingPaused, streamTransport, streamJobEvents, resetStream } =
@@ -153,6 +156,10 @@ export function AcWorkerPanel({
   useEffect(() => {
     if (initialAcId && acOptions.some((a) => a.ac_id === initialAcId)) setAcId(initialAcId)
   }, [initialAcId, acOptions])
+
+  useEffect(() => {
+    if (initialInstruction) setMode('local_patch_proposal')
+  }, [initialInstruction])
 
   useEffect(() => {
     if (acOptions.length > 0 && !acOptions.some((a) => a.ac_id === acId)) setAcId(acOptions[0].ac_id)
@@ -313,6 +320,7 @@ export function AcWorkerPanel({
           allowedWorkspaces={allowedWorkspaces}
           acId={acId}
           setAcId={setAcId}
+          initialInstruction={initialInstruction}
           mode={mode}
           setMode={setMode}
           previewSha={previewSha}

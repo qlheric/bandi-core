@@ -3,6 +3,7 @@
 //! Orthogonal to Python `v2/fde/preflight.py`: checks OS/host/air-gap readiness
 //! BEFORE Python or containers start (no business rule duplication, zero external crates,
 //! `#![forbid(unsafe_code)]`, NEVER echoes secret values or raw DSNs).
+//! 注意：指定 `--data-dir` 时会创建并删除临时探针文件做读写回读检查（轻探针体检，并非零写入）。
 
 use std::collections::BTreeMap;
 use std::env;
@@ -181,6 +182,55 @@ fn check_ports(ports: &[u16]) -> DoctorCheck {
     }
 }
 
+fn io_kind_detail(err: &std::io::Error) -> String {
+    match err.raw_os_error() {
+        Some(code) => format!("io::ErrorKind={:?}(os_error={})", err.kind(), code),
+        None => format!("io::ErrorKind={:?}", err.kind()),
+    }
+}
+
+fn probe_data_dir_write(dir: &Path) -> Result<String, std::io::Error> {
+    use std::io::Write;
+
+    let pid = process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..8u32 {
+        let probe_name = format!(".bandi-doctor-probe-{}-{}-{}.tmp", pid, nanos, attempt);
+        let probe_path = dir.join(&probe_name);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&probe_path) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(b"ok").and_then(|_| file.sync_all()) {
+                    let _ = fs::remove_file(&probe_path);
+                    return Err(err);
+                }
+                drop(file);
+                let read_back = fs::read(&probe_path);
+                let _ = fs::remove_file(&probe_path);
+                return match read_back {
+                    Ok(bytes) if bytes == b"ok" => Ok(probe_name),
+                    Ok(_) => Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "probe read-back mismatch",
+                    )),
+                    Err(err) => Err(err),
+                };
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "probe name collision")
+    }))
+}
+
 fn check_data_dir(data_dir: Option<&Path>) -> DoctorCheck {
     let Some(dir) = data_dir else {
         return DoctorCheck {
@@ -190,33 +240,48 @@ fn check_data_dir(data_dir: Option<&Path>) -> DoctorCheck {
             remediation: String::new(),
         };
     };
-    if !dir.exists() {
+    match fs::metadata(dir) {
+        Err(err) => {
+            let (detail, remediation) = if err.kind() == std::io::ErrorKind::NotFound {
+                (
+                    format!("目标数据目录不存在或不可访问（{}）", io_kind_detail(&err)),
+                    "请先创建并授权目标数据目录（非 root 容器需确保 bandi 用户可写）",
+                )
+            } else {
+                (
+                    format!("目标数据目录无法访问（{}）", io_kind_detail(&err)),
+                    "检查 --data-dir / BANDI_DATA_DIR 路径拼写与目录访问权限",
+                )
+            };
+            return DoctorCheck {
+                name: "data_dir_rw",
+                status: "fail",
+                detail,
+                remediation: remediation.to_string(),
+            };
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return DoctorCheck {
+                name: "data_dir_rw",
+                status: "fail",
+                detail: "目标数据路径不是目录".to_string(),
+                remediation: "将 --data-dir / BANDI_DATA_DIR 指向合法目录".to_string(),
+            };
+        }
+        Ok(_) => {}
+    }
+    if let Err(err) = probe_data_dir_write(dir) {
         return DoctorCheck {
             name: "data_dir_rw",
             status: "fail",
-            detail: "目标数据目录不存在".to_string(),
-            remediation: "请先创建并授权目标数据目录（非 root 容器需确保 bandi 用户可写）".to_string(),
+            detail: format!(
+                "数据目录不可写（无法完成写入/回读/删除临时探针文件，{}）",
+                io_kind_detail(&err)
+            ),
+            remediation: "检查目录权限/只读挂载设置与安全软件拦截，确保数据卷具有读写权限"
+                .to_string(),
         };
     }
-    if !dir.is_dir() {
-        return DoctorCheck {
-            name: "data_dir_rw",
-            status: "fail",
-            detail: "目标数据路径不是目录".to_string(),
-            remediation: "将 --data-dir / BANDI_DATA_DIR 指向合法目录".to_string(),
-        };
-    }
-    let probe_name = format!(".bandi-doctor-probe-{}.tmp", process::id());
-    let probe_path = dir.join(probe_name);
-    if fs::write(&probe_path, b"ok").is_err() {
-        return DoctorCheck {
-            name: "data_dir_rw",
-            status: "fail",
-            detail: "数据目录不可写（无法创建读写探针文件）".to_string(),
-            remediation: "检查目录权限/只读挂载设置，确保数据卷具有读写权限".to_string(),
-        };
-    }
-    let _ = fs::remove_file(&probe_path);
 
     let mut leaked: Vec<&str> = Vec::new();
     for &fname in FORBIDDEN_DATA_FILES {
@@ -327,9 +392,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let report = run_doctor(Some(&dir), &[], false, "2.1.0");
+        let leftover = fs::read_dir(&dir).map(|it| it.count()).unwrap_or(0);
         let _ = fs::remove_dir_all(&dir);
         assert!(report.checks.iter().any(|c| c.name == "data_dir_rw" && c.status == "pass"));
         assert!(report.checks.iter().any(|c| c.name == "binary_self_check" && c.status == "pass"));
+        assert_eq!(leftover, 0, "doctor 探针文件必须清理干净，不得残留");
     }
 
     #[test]
@@ -337,7 +404,38 @@ mod tests {
         let missing = env::temp_dir().join("bandi_doctor_definitely_missing_dir_987654321");
         let report = run_doctor(Some(&missing), &[18085], false, "2.1.0");
         assert!(!report.ok);
-        assert!(report.checks.iter().any(|c| c.name == "data_dir_rw" && c.status == "fail"));
+        let dd = report
+            .checks
+            .iter()
+            .find(|c| c.name == "data_dir_rw")
+            .expect("data_dir_rw check missing");
+        assert_eq!(dd.status, "fail");
+        assert!(
+            dd.detail.contains("io::ErrorKind=NotFound"),
+            "缺失目录必须暴露具体 io::ErrorKind，实际 detail={}",
+            dd.detail
+        );
         assert!(report.checks.iter().any(|c| c.name == "ports_availability" && c.status == "warn"));
+    }
+
+    #[test]
+    fn test_doctor_fails_when_data_dir_is_a_file() {
+        let dir = env::current_dir()
+            .unwrap_or_else(|_| env::temp_dir())
+            .join("target")
+            .join(format!("bandi_doctor_not_dir_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("not-a-dir.txt");
+        fs::write(&file_path, b"x").unwrap();
+        let report = run_doctor(Some(&file_path), &[], false, "2.1.0");
+        let _ = fs::remove_dir_all(&dir);
+        let dd = report
+            .checks
+            .iter()
+            .find(|c| c.name == "data_dir_rw")
+            .expect("data_dir_rw check missing");
+        assert_eq!(dd.status, "fail");
+        assert!(dd.detail.contains("不是目录"), "实际 detail={}", dd.detail);
     }
 }

@@ -4,7 +4,7 @@ import * as api from './api'
 import { extractInviteToken } from './portalHelpers'
 import type { SessionView } from './types'
 
-/** 客户邀请链接 / 令牌输入模态弹窗（原生 <dialog>，令牌仅内存一次性兑换会话）。 */
+/** 客户专属验收链接 / 邀请码输入模态弹窗（原生 <dialog>，凭证仅在内存中一次性兑换）。 */
 export function InviteTokenModal({
   open,
   busy,
@@ -49,7 +49,7 @@ export function InviteTokenModal({
     if (busy) return
     const token = extractInviteToken(rawInput)
     if (!token) {
-      setLocalError('请粘贴 FDE 发送的完整邀请链接或访问令牌。')
+      setLocalError('请粘贴交付顾问发给您的专属验收链接或邀请码。')
       setShakeSeq((n) => n + 1)
       inputRef.current?.focus()
       return
@@ -69,9 +69,9 @@ export function InviteTokenModal({
     >
       <div className="portal-dialog-head">
         <div>
-          <div className="brand-mark">BANDI // INVITE ACCESS</div>
+          <div className="brand-mark">客户专属验收入口</div>
           <h1 id={titleId} className="portal-dialog-title">
-            输入项目邀请链接或令牌
+            请输入专属验收链接或邀请码
           </h1>
         </div>
         <button
@@ -84,7 +84,7 @@ export function InviteTokenModal({
         </button>
       </div>
       <p className="portal-dialog-desc">
-        可直接粘贴 FDE 在管理台签发的完整邀请链接（含 <code>?token=</code> 参数）或纯邀请令牌；兑换成功后自动建立隔离验收会话，令牌不写入本地存储。
+        请粘贴交付顾问发给您的专属验收链接或邀请码；验证通过后即可进入专属验收页面，验证结果仅在当前浏览器窗口内生效，不会在电脑里存留密码。
       </p>
       {shownError && (
         <p key={shakeSeq} className="portal-dialog-err is-shake" role="alert">
@@ -93,7 +93,7 @@ export function InviteTokenModal({
       )}
       <form className="form" onSubmit={handleSubmit}>
         <label>
-          <span>邀请链接或访问令牌</span>
+          <span>专属验收链接或邀请码</span>
           <input
             ref={inputRef}
             className="input mono"
@@ -101,7 +101,7 @@ export function InviteTokenModal({
             autoFocus
             autoComplete="off"
             spellCheck={false}
-            placeholder="粘贴 /portal/?token=... 邀请链接或纯令牌"
+            placeholder="粘贴交付顾问发给您的验收链接或邀请码"
             value={rawInput}
             onChange={(ev) => {
               setRawInput(ev.target.value)
@@ -120,7 +120,7 @@ export function InviteTokenModal({
             取消
           </button>
           <button type="submit" className="btn" disabled={busy}>
-            {busy ? '正在验证…' : '验证并进入门户'}
+            {busy ? '正在验证…' : '验证并进入验收'}
           </button>
         </div>
       </form>
@@ -168,7 +168,7 @@ export function PortalGateSplash({
     <>
       <main className="splash">
         <div className={`splash-card ${tone === 'bad' ? 'is-bad' : ''}`}>
-          <div className="brand-mark">BANDI // 客户交付验收门户</div>
+          <div className="brand-mark">客户专属验收入口</div>
           <h1>
             {title}
           </h1>

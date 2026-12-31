@@ -148,6 +148,22 @@ export interface EngagementSummary {
 
 export type CsaRiskTier = '' | 'direct_gxp_high' | 'indirect_medium' | 'support_low'
 
+export interface ClientAcFeedbackItem {
+  ac_id: string
+  state: 'approved' | 'rejected' | 'pending' | 'outdated' | string
+  decision: string
+  current: boolean
+  inherited: boolean
+  inherited_from_snapshot: string
+  snapshot_sha256: string
+  comment: string
+  approver: string
+  email: string
+  at: string
+  signature_meaning: string
+  approval_id: string
+}
+
 export interface AcceptanceCriterion {
   ac_id: string
   statement: string
@@ -156,6 +172,11 @@ export interface AcceptanceCriterion {
   csa_risk_tier?: CsaRiskTier | string
   covered: boolean
   evidence_ids: string[]
+  client_state?: string
+  client_comment?: string
+  client_approver?: string
+  client_decided_at?: string
+  client_inherited?: boolean
 }
 
 export interface Ard {
@@ -274,6 +295,8 @@ export interface EngagementDetail {
   /** FDE 内部准备材料（raw），不是客户签认依据 */
   packet: GoLivePacket | null
   readiness: Readiness
+  /** D-039：客户门户逐条 AC 审批状态与驳回原文只读投影 */
+  client_ac_feedback?: Record<string, ClientAcFeedbackItem>
   /** v0.7 P0-6：三段交付门禁真相与 ARD 修订领先标识 */
   delivery_gates?: DeliveryGates
   ard_revision_ahead_of_published?: boolean

@@ -851,9 +851,13 @@ dialog.auth-dialog[open]::backdrop {
 .code-preview {
   max-height: 180px; overflow: auto; font-size: 0.75rem;
   padding: 0.5rem; background: var(--bg-subtle); border: 1px solid var(--line-soft); border-radius: 4px;
+  white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
 }
 .text-ok { color: var(--ok); }
-.summary-toggle { cursor: pointer; font-size: 0.8rem; }
+.summary-toggle {
+  cursor: pointer; font-size: 0.8rem; user-select: none;
+  position: relative; z-index: 1; display: inline-block; padding: 2px 0;
+}
 .input-flex { flex: 1 1 120px; }
 .w-full { width: 100%; }
 .stack-sm { display: grid; gap: 0.45rem; }
@@ -1315,6 +1319,8 @@ dialog.auth-dialog[open]::backdrop {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .topbar__mode.is-guided {
   border-color: var(--accent);
@@ -1442,6 +1448,60 @@ dialog.auth-dialog[open]::backdrop {
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
+}
+.ops-card > .row-between {
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+.ops-card > .row-between > .ops-actions {
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+.patch-form-grid {
+  display: grid;
+  gap: 8px;
+}
+.patch-form-grid > label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.patch-form-grid input[type="text"],
+.patch-form-grid select,
+.patch-form-grid textarea {
+  width: 100%;
+  box-sizing: border-box;
+}
+.patch-drawer-textarea-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.patch-drawer-textarea-field textarea {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--mono);
+}
+
+/* 全局复选框横排左对齐：根治 label 竖排时 checkbox 居中悬浮在文字上方 */
+label:has(> input[type="checkbox"]),
+.admin-field:has(> input[type="checkbox"]) {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+label:has(> input[type="checkbox"]) > input[type="checkbox"],
+.admin-field:has(> input[type="checkbox"]) > input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+  flex-shrink: 0;
+}
+input[type="checkbox"] {
+  width: auto;
+  margin: 0;
 }
 .ops-btn-stable {
   width: 176px;

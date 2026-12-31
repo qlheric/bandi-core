@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from v2.portal import snapshots as portal_snapshots
-from v2.portal.readiness import client_readiness
+from v2.portal.readiness import client_ac_feedback, client_readiness
 
 from . import ac_worker as fde_ac_worker
 from . import plugin_mount as fde_plugin_mount
@@ -353,6 +353,8 @@ def _derive_delivery_gates(
         release_blockers.append("packet_missing")
     if not readiness.get("published"):
         release_blockers.append("release_unpublished")
+    if int(readiness.get("ac_rejected") or 0) > 0:
+        release_blockers.append("client_ac_rejected")
     if not client_approved:
         release_blockers.append("client_signoff_pending")
     if readiness.get("emergency_overdue"):
@@ -446,6 +448,9 @@ def _next_action(
         return "发布客户版本"
     if ard_revision_ahead_of_published:
         return "发布客户版本（ARD 已修订）"
+    rejected_cnt = int(readiness.get("ac_rejected") or 0)
+    if rejected_cnt > 0:
+        return f"处理客户驳回（{rejected_cnt} 条 AC）"
     if not readiness.get("ac_ready") or readiness.get("go_live_state") != "approved":
         return "等待客户验收签字"
     if readiness.get("emergency_overdue"):
@@ -680,13 +685,22 @@ def _engagement_detail_body(
             }
         )
     _detail_lifecycle = _engagement_lifecycle_selection(data_dir, engagement, engagement_id)
+    readiness = client_readiness(data_dir, engagement_id)
+    ac_feedback = client_ac_feedback(data_dir, engagement_id)
     ac_status = []
     for ac in (ard or {}).get("acceptance") or []:
         ac_id = str(ac.get("ac_id") or "")
-        ac_status.append({**ac, "evidence_ids": valid_ac.get(ac_id, []), "covered": bool(valid_ac.get(ac_id))})
+        fb = ac_feedback.get(ac_id) or {}
+        row = {**ac, "evidence_ids": valid_ac.get(ac_id, []), "covered": bool(valid_ac.get(ac_id))}
+        if fb:
+            row["client_state"] = str(fb.get("state") or "")
+            row["client_comment"] = str(fb.get("comment") or "")
+            row["client_approver"] = str(fb.get("approver") or "")
+            row["client_decided_at"] = str(fb.get("at") or "")
+            row["client_inherited"] = bool(fb.get("inherited"))
+        ac_status.append(row)
     linked_tasks = fde_trace.engagement_tasks(data_dir, engagement_id)
     ac_trace = fde_trace.build_ac_trace(ac_status, annotated_evidence, linked_tasks)
-    readiness = client_readiness(data_dir, engagement_id)
     gates = _derive_gates(data_dir, engagement_id)
     shadow_summary = fde_poc_shadow.summarize_shadow_readiness(data_dir, engagement_id)
     data_opportunity = fde_data_opp.load_data_opportunity_map(data_dir, engagement_id)
@@ -745,6 +759,8 @@ def _engagement_detail_body(
         # raw packet 仅是 FDE 准备材料；客户签认结论只在 readiness（TASK-073）
         "packet": packet,
         "readiness": readiness,
+        # D-039：客户门户逐条 AC 审批状态与驳回原文只读投影（供 FDE 控制台展示与一键整改）
+        "client_ac_feedback": ac_feedback,
         # v0.7 P0-5 / P0-6：三段交付门禁真相与 ARD 修订领先检测
         "delivery_gates": delivery_gates,
         "ard_revision_ahead_of_published": ard_ahead,

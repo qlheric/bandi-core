@@ -620,6 +620,29 @@ export async function invalidateEvidence(
   )
 }
 
+export interface PrepareAcReworkResponse {
+  rework: {
+    engagement_id: string
+    ac_id: string
+    invalidated_evidence_ids: string[]
+    client_comment: string
+    client_approver: string
+    client_decided_at: string
+    suggested_instruction: string
+  }
+}
+
+export async function prepareAcRework(
+  id: string,
+  acId: string,
+  reason?: string,
+): Promise<PrepareAcReworkResponse> {
+  return postJson(
+    `/api/fde/engagements/${encodeURIComponent(id)}/ac/${encodeURIComponent(acId)}/prepare-rework`,
+    reason ? { reason } : {},
+  )
+}
+
 export async function upsertPacket(
   id: string,
   evidenceIds: string[],

@@ -9,7 +9,7 @@
 //! - `bandi-edge verify-bundle <zip_path>`
 //! - `bandi-edge wasm-inspect <module.wasm>`
 //! - `bandi-edge wasm-exec <module.wasm> --func <name> [--args 1,2] [--input-file <path>] [--fuel N]`
-//! - `bandi-edge doctor [--data-dir <path>] [--ports 18086,18087] [--airgap] [--format json|text] [--no-color]`
+//! - `bandi-edge doctor [--data-dir <path>] [--ports 18086,18087] [--airgap] [--format json|text] [--no-color]`（轻探针体检：--data-dir 会写删临时探针文件）
 //! - `bandi-edge support-bundle --data-dir <path> --out <zip_path> [--ports 18086,18087] [--airgap] [--hmac-key-env <ENV>]`
 //! - `bandi-edge verify-backup <zip_path>`
 //! - `bandi-edge scan-log <log_path> [--max-lines N]`
@@ -101,7 +101,7 @@ fn main() {
     if args.is_empty() {
         emit_error(
             "usage",
-            "用法：bandi-edge <version|sha256|scan-pii|scan-csv|scan-log|scan-injection|verify-bundle|verify-backup|wasm-inspect|wasm-exec|doctor|support-bundle> [args]",
+            "用法：bandi-edge <version|sha256|scan-pii|scan-csv|scan-log|scan-injection|verify-bundle|verify-backup|wasm-inspect|wasm-exec|doctor(轻探针体检)|support-bundle> [args]",
         );
     }
 

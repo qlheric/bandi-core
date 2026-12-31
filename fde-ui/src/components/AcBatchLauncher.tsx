@@ -69,6 +69,7 @@ export function AcBatchLauncher({
   allowedWorkspaces,
   acId,
   setAcId,
+  initialInstruction,
   mode,
   setMode,
   previewSha,
@@ -90,6 +91,7 @@ export function AcBatchLauncher({
   allowedWorkspaces: AllowedWorkspaceOption[]
   acId: string
   setAcId: (v: string) => void
+  initialInstruction?: string
   mode: WorkerMode
   setMode: (m: WorkerMode) => void
   previewSha: string
@@ -119,8 +121,15 @@ export function AcBatchLauncher({
   const [maxRepairRounds, setMaxRepairRounds] = useState(2)
   const [workspace, setWorkspace] = useState('')
   const [customSubdir, setCustomSubdir] = useState('')
-  const [instruction, setInstruction] = useState('')
+  const [instruction, setInstruction] = useState(initialInstruction ?? '')
   const [receiptJson, setReceiptJson] = useState('')
+
+  useEffect(() => {
+    if (initialInstruction) {
+      setInstruction(initialInstruction)
+      setDispatchKind('single')
+    }
+  }, [initialInstruction])
 
   const autoRouteExplain =
     dataLevel === 'L1'

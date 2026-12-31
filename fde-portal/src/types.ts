@@ -106,6 +106,7 @@ export interface ApprovalView {
   decision: string
   approver: string
   at: string
+  comment?: string
   signature_meaning?: SignatureMeaning | string
   signer_display_name?: string
 }
@@ -114,6 +115,8 @@ export interface ApprovalView {
 export interface AcStatus {
   state: string
   current: boolean
+  inherited?: boolean
+  inherited_from_snapshot?: string
   latest: ApprovalView | null
 }
 

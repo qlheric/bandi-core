@@ -34,6 +34,11 @@ export function resolveNextStep(detail: EngagementDetail, coverage: number): Gui
   const pendingAiReviews = detail.ac_runs_summary?.pending_review_count ?? 0
   const openImpactAlerts = detail.context_ledger?.open_impact_alerts_count ?? 0
   const intake = detail.intake
+  const acRejected = detail.readiness.ac_rejected ?? 0
+  const clientVisibleValidCount = detail.evidence.filter(
+    (e) => e.visibility === 'client' && !e.invalidated_by && !e.stale_after_ard_revision,
+  ).length
+  const rejectedFeedback = Object.values(detail.client_ac_feedback ?? {}).filter((f) => f.state === 'rejected')
 
   const intakeChecks: TimeoutCheckItem[] = [
     { label: 'NDA 引用', done: Boolean(intake?.nda_ref) },
@@ -44,9 +49,19 @@ export function resolveNextStep(detail: EngagementDetail, coverage: number): Gui
 
   const releaseChecks: TimeoutCheckItem[] = [
     { label: '需求契约已锁版', done: detail.ard?.status === 'locked' },
-    { label: '验收证据全覆盖', done: detail.acceptance.length > 0 && !blockers.includes('ac_uncovered') },
-    { label: '上线交付包就绪', done: Boolean(detail.packet) && !blockers.includes('packet_missing') },
-    { label: '客户门户双签', done: Boolean(detail.readiness.client_approved) },
+    {
+      label: acRejected > 0 ? `客户已驳回 ${acRejected} 条` : '验收证据全覆盖',
+      done: detail.acceptance.length > 0 && !blockers.includes('ac_uncovered') && acRejected === 0,
+    },
+    {
+      label: clientVisibleValidCount > 0 ? '上线交付包就绪' : '客户可见证据待开放',
+      done:
+        Boolean(detail.packet) &&
+        !blockers.includes('packet_missing') &&
+        acRejected === 0 &&
+        clientVisibleValidCount > 0,
+    },
+    { label: '客户门户双签', done: Boolean(detail.readiness.client_approved) && acRejected === 0 },
   ]
 
   const handoverChecks: TimeoutCheckItem[] = [
@@ -70,6 +85,25 @@ export function resolveNextStep(detail: EngagementDetail, coverage: number): Gui
       anchorId: 'module-intake',
       timeoutName: '立项核对清单',
       checks: intakeChecks,
+    }
+  }
+
+  if (acRejected > 0 || blockers.includes('client_ac_rejected')) {
+    const rejIds = rejectedFeedback.map((f) => f.ac_id)
+    const firstComment = rejectedFeedback.find((f) => f.comment)?.comment ?? ''
+    const idsText = rejIds.length ? rejIds.join('、') : `${acRejected} 条验收标准`
+    return {
+      tone: 'blocked',
+      kicker: '下一步 · 客户门户驳回整改（高优）',
+      headline: `客户已驳回 ${acRejected || rejIds.length} 条验收标准（${idsText}）`,
+      detail: firstComment
+        ? `客户驳回意见：「${firstComment.slice(0, 120)}${firstComment.length > 120 ? '…' : ''}」—— 请作废旧证据并带驳回原因整改重修后重新发布快照。`
+        : '请先在态势总览查看客户驳回意见原文，一键作废旧证据并带驳回上下文派发重修。',
+      actionLabel: '查看驳回并重修',
+      targetView: 'overview',
+      anchorId: 'module-client-rejections',
+      timeoutName: '发布双签清单',
+      checks: releaseChecks,
     }
   }
 
@@ -211,6 +245,16 @@ export function NextActionBar({
 }) {
   const step = resolveNextStep(detail, coverage)
   const blockersCount = detail.delivery_gates?.release_blockers?.length ?? 0
+  const acRejected = detail.readiness.ac_rejected ?? 0
+  const clientVisibleValidCount = detail.evidence.filter(
+    (e) => e.visibility === 'client' && !e.invalidated_by && !e.stale_after_ard_revision,
+  ).length
+  const ringLabel =
+    acRejected > 0
+      ? '客户已驳回'
+      : !detail.readiness.published || clientVisibleValidCount === 0
+        ? '内部覆盖·待发'
+        : '验收就绪'
 
   return (
     <section
@@ -247,11 +291,15 @@ export function NextActionBar({
         </div>
       </div>
       <div className="next-bar__actions">
-        <div className="next-bar__ring" aria-label={`验收覆盖率 ${coverage}%`}>
+        <div
+          className="next-bar__ring"
+          aria-label={acRejected > 0 ? `客户已驳回 ${acRejected} 条验收标准` : `验收覆盖率 ${coverage}%`}
+          data-testid="next-bar-readiness-ring"
+        >
           <span>
-            <NumberTicker value={coverage} suffix="%" />
+            {acRejected > 0 ? `驳回 ${acRejected}` : <NumberTicker value={coverage} suffix="%" />}
           </span>
-          <small>验收就绪</small>
+          <small>{ringLabel}</small>
         </div>
         <button
           type="button"

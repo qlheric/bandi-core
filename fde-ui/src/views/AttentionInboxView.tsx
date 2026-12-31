@@ -92,6 +92,24 @@ export function buildAttentionQueue(
       continue
     }
 
+    if ((item.readiness?.ac_rejected ?? 0) > 0 || blockers.includes('client_ac_rejected')) {
+      needsYou.push({
+        key: `rej-${item.engagement_id}`,
+        engagementId: item.engagement_id,
+        customer: item.customer,
+        title: item.title,
+        dataLevel: item.data_level,
+        severity: 'critical',
+        category: '客户驳回整改',
+        headline: `客户门户已驳回 ${item.readiness?.ac_rejected ?? 1} 条验收标准`,
+        reason: '请查看客户驳回原因，一键作废旧证据并带驳回上下文派发重修，完成后重新发布快照。',
+        actionLabel: '查看驳回并重修',
+        targetView: 'overview',
+        anchorId: 'module-client-rejections',
+      })
+      continue
+    }
+
     if (item.stage === 'draft') {
       needsYou.push({
         key: `draft-${item.engagement_id}`,

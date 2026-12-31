@@ -3,11 +3,13 @@ import type { ReactNode } from 'react'
 import { NumberTicker } from './motion/NumberTicker'
 import { SlidingIndicator } from './motion/SlidingIndicator'
 import {
+  AC_STATE,
   fmtTime,
   isValidEvidence,
   shortSha,
 } from './portalHelpers'
 import type {
+  AcStatus,
   ApprovalView,
   Decision,
   EngagementView,
@@ -376,6 +378,7 @@ export function OverviewSummaryCards({
   acTotal,
   validEvidence,
   pendingAcCount,
+  rejectedAc = [],
   todoList,
   goLiveStateLabel,
 }: {
@@ -386,6 +389,7 @@ export function OverviewSummaryCards({
   acTotal: number
   validEvidence: number
   pendingAcCount: number
+  rejectedAc?: string[]
   todoList: string[]
   goLiveStateLabel: (state: string) => string
 }) {
@@ -410,6 +414,15 @@ export function OverviewSummaryCards({
         />
         <Metric label="有效证据" value={<NumberTicker value={validEvidence} />} sub="客户可见且未失效" />
         <Metric label="待我批准的验收标准" value={<NumberTicker value={pendingAcCount} />} sub="待批准 / 需重审" />
+        {rejectedAc.length > 0 && (
+          <Metric
+            label="已驳回验收标准"
+            value={<NumberTicker value={rejectedAc.length} />}
+            sub={rejectedAc.join('、')}
+            tone="bad"
+            testId="portal-metric-rejected"
+          />
+        )}
         <Metric label="进行中变更单" value={<NumberTicker value={openCrCount} />} sub="变更请求" />
       </div>
 
@@ -576,9 +589,21 @@ export function StateChip({ state, label }: { state: string; label?: string }) {
   )
 }
 
-export function Metric({ label, value, sub }: { label: string; value: ReactNode; sub?: ReactNode }) {
+export function Metric({
+  label,
+  value,
+  sub,
+  tone,
+  testId,
+}: {
+  label: string
+  value: ReactNode
+  sub?: ReactNode
+  tone?: 'bad'
+  testId?: string
+}) {
   return (
-    <div className="metric">
+    <div className={`metric ${tone === 'bad' ? 'is-bad' : ''}`} data-testid={testId}>
       <div className="metric-label">{label}</div>
       <div className="metric-value">{value}</div>
       {sub && <div className="metric-sub">{sub}</div>}
@@ -709,6 +734,149 @@ export function EvidencePage({ view }: { view: EngagementView }) {
         <pre className="mono small">bandi-edge verify-bundle handover-pack.zip</pre>
       </details>
     </Panel>
+  )
+}
+
+export function AcRow({
+  acId,
+  statement,
+  verification,
+  status,
+  canDecide,
+  signerName,
+  act,
+  snapshotSha,
+  onDecide,
+}: {
+  acId: string
+  statement: string
+  verification: string
+  status?: AcStatus
+  canDecide: boolean
+  signerName: string
+  act: PortalAct
+  snapshotSha: string
+  onDecide: (
+    acId: string,
+    snapshotSha: string,
+    decision: Decision,
+    comment: string,
+    meaning: string,
+    signerName: string,
+  ) => Promise<unknown>
+}) {
+  const [comment, setComment] = useState('')
+  const [meaning, setMeaning] = useState('approval')
+  const [busy, setBusy] = useState(false)
+  const [pendingDecision, setPendingDecision] = useState<Decision | null>(null)
+  const state = status?.state || 'pending'
+  const isDecided = state === 'approved' || state === 'rejected'
+
+  const decide = async (decision: Decision) => {
+    setBusy(true)
+    const chosenMeaning = decision === 'rejected' ? 'rejection' : meaning
+    const ok = await act(
+      () => onDecide(acId, snapshotSha, decision, comment.trim(), chosenMeaning, signerName),
+      `${acId} 已${decision === 'approved' ? '批准' : '驳回'}`,
+    )
+    setBusy(false)
+    setPendingDecision(null)
+    if (ok) setComment('')
+  }
+
+  return (
+    <div className={`ac-row is-${state}`} data-testid={`ac-row-${acId}`}>
+      <div className="ac-id mono">{acId}</div>
+      <div className="ac-main">
+        <div className="ac-statement">{statement}</div>
+        <div className="mono small dim">验证方式：{verification || '—'}</div>
+        <div className="ac-status">
+          <StateChip state={state} label={AC_STATE[state] || state} />{' '}
+          {status?.inherited && (
+            <span className="mono small dim" title={`沿用快照 ${status.inherited_from_snapshot || ''}`}>
+              （内容未变 · 沿用已审结论）{' '}
+            </span>
+          )}
+          {status?.latest && (
+            <span className="mono small dim">
+              {status.latest.signer_display_name || status.latest.approver} · {fmtTime(status.latest.at)}
+              {status.latest.signature_meaning
+                ? ` · ${SIGNATURE_MEANING_LABELS[status.latest.signature_meaning] || status.latest.signature_meaning}`
+                : ''}
+            </span>
+          )}
+        </div>
+        {status?.latest?.comment && (
+          <div className={`ac-comment is-${status.latest.decision}`} data-testid={`ac-comment-${acId}`}>
+            <span className="mono small dim">
+              {status.latest.decision === 'rejected' ? '驳回原因：' : '审阅备注：'}
+            </span>
+            {status.latest.comment}
+          </div>
+        )}
+      </div>
+      {canDecide && (
+        <div className="ac-actions">
+          <input
+            className="input"
+            placeholder={isDecided ? '当前版本已归档决定' : '备注（驳回请写原因）'}
+            value={comment}
+            disabled={busy || isDecided}
+            onChange={(e) => setComment(e.target.value)}
+            maxLength={2000}
+          />
+          <div className="btn-row">
+            <button
+              type="button"
+              className="btn btn-ok"
+              disabled={busy || isDecided}
+              title={isDecided ? '当前版本已归档决定，内容更新后自动解锁重审' : undefined}
+              onClick={() => setPendingDecision('approved')}
+            >
+              批准
+            </button>
+            <button
+              type="button"
+              className="btn btn-bad"
+              disabled={busy || isDecided}
+              title={isDecided ? '当前版本已归档决定，内容更新后自动解锁重审' : undefined}
+              onClick={() => setPendingDecision('rejected')}
+            >
+              驳回
+            </button>
+          </div>
+          {isDecided && (
+            <div className="mono small dim">当前版本已归档决定，内容更新并重发后自动解锁重审</div>
+          )}
+          <PortalConfirmDialog
+            open={pendingDecision !== null}
+            title={pendingDecision === 'rejected' ? `确认驳回 ${acId}` : `确认批准 ${acId}`}
+            description={
+              pendingDecision === 'rejected'
+                ? '驳回意见将绑定当前快照并写入不可篡改审批记录，无法直接撤销；需交付顾问整改并发布新版本快照后重新审阅。'
+                : '批准决定将绑定当前快照并写入不可篡改归档记录，不可直接撤销；如需调整须提交变更请求（CR）或由交付顾问发布新版本重审。'
+            }
+            extraContent={
+              pendingDecision && (
+                <SignatureMeaningField
+                  value={meaning}
+                  onChange={setMeaning}
+                  signerName={signerName}
+                  decision={pendingDecision}
+                  disabled={busy}
+                />
+              )
+            }
+            detailNote={`快照指纹 ${shortSha(snapshotSha)}${comment.trim() ? `\n备注：${comment.trim()}` : ' · 未填备注'}`}
+            confirmLabel={pendingDecision === 'rejected' ? '确认驳回并归档' : '确认批准并归档'}
+            tone={pendingDecision === 'rejected' ? 'bad' : 'ok'}
+            busy={busy}
+            onConfirm={() => pendingDecision && void decide(pendingDecision)}
+            onCancel={() => !busy && setPendingDecision(null)}
+          />
+        </div>
+      )}
+    </div>
   )
 }
 

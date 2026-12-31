@@ -133,6 +133,7 @@ function App() {
   const [hasToken, setHasToken] = useState(() => hasActiveBrowserAuth())
   const [bootChecked, setBootChecked] = useState(false)
   const [dispatchAcId, setDispatchAcId] = useState('')
+  const [dispatchInstruction, setDispatchInstruction] = useState('')
   const [highlightedAnchor, setHighlightedAnchor] = useState('')
   const [toasts, setToasts] = useState<ToastItem[]>([])
   const toastSeqRef = useRef(0)
@@ -361,6 +362,7 @@ function App() {
     (id: string, next: View, anchorId = '') => {
       if (id !== selected || next !== 'evidence') {
         setDispatchAcId('')
+        setDispatchInstruction('')
       }
       if (id !== selected || isGlobalView(next)) {
         setCopilotOpen(false)
@@ -535,7 +537,7 @@ function App() {
             <button
               type="button"
               className={`topbar__mode ${uiMode === 'guided' ? 'is-guided' : 'is-expert'}`}
-              aria-pressed={uiMode === 'expert'}
+              aria-pressed={uiMode === 'guided'}
               onClick={() => setUiMode((prev) => (prev === 'guided' ? 'expert' : 'guided'))}
               title="在极简交付视图（非技术友好）与全量专家控制台之间切换"
               data-testid="topbar-uimode-btn"
@@ -710,6 +712,11 @@ function App() {
                     onOpenCopilot={() => setCopilotOpen(true)}
                     onArd={() => go(current.engagement_id, 'ard')}
                     onEvidence={() => go(current.engagement_id, 'evidence')}
+                    onStartRework={(acId, suggestedInstruction) => {
+                      setDispatchAcId(acId)
+                      setDispatchInstruction(suggestedInstruction)
+                      go(current.engagement_id, 'evidence', 'module-ac-worker')
+                    }}
                     onChanged={reload}
                     onNotify={notify}
                   />
@@ -732,6 +739,7 @@ function App() {
                     key={current.engagement_id}
                     detail={detail}
                     initialAcId={dispatchAcId}
+                    initialInstruction={dispatchInstruction}
                     highlightedAnchor={highlightedAnchor}
                     onChanged={reload}
                     onNotify={notify}

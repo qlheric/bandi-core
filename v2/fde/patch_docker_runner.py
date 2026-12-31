@@ -68,7 +68,7 @@ _LOGGER = logging.getLogger(__name__)
 _SAFE_TEST_ARG_RE = re.compile(r"^[A-Za-z0-9._/@-]{1,160}$")
 _SAFE_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{1,127}$")
 _UNITTEST_RAN_RE = re.compile(r"\bRan\s+(\d+)\s+tests?\b")
-_PYTEST_PASSED_RE = re.compile(r"\b(\d+)\s+passed\b")
+_PYTEST_EXECUTED_RE = re.compile(r"\b(\d+)\s+(?:passed|failed|errors?)\b")
 _NODE_TESTS_RE = re.compile(r"(?:^|\n)\s*[#ℹi]\s*tests\s+(\d+)\b", re.IGNORECASE)
 _NODE_PASS_RE = re.compile(r"(?:^|\n)\s*[#ℹi]\s*pass\s+(\d+)\b", re.IGNORECASE)
 _NODE_FAIL_RE = re.compile(r"(?:^|\n)\s*[#ℹi]\s*fail\s+(\d+)\b", re.IGNORECASE)
@@ -260,17 +260,55 @@ def _validate_safe_test_targets(
     return clean[:16]
 
 
+def _resolve_monorepo_test_subdir(
+    safe_targets: Sequence[str],
+    workspace_root: Path | str | None,
+) -> str:
+    """若全部测试目标落在同一顶层子目录（如 backend/tests/...）且该目录含 pyproject.toml 或 app/，返回该子目录名。"""
+    if workspace_root is None or not safe_targets:
+        return ""
+    tops: set[str] = set()
+    for raw in safe_targets:
+        parts = [p for p in str(raw or "").replace("\\", "/").split("/") if p and p != "."]
+        if len(parts) < 2:
+            return ""
+        tops.add(parts[0])
+    if len(tops) != 1:
+        return ""
+    subdir = next(iter(tops))
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", subdir):
+        return ""
+    try:
+        root = Path(workspace_root).resolve()
+        cand = root / subdir
+        if _is_reparse_or_symlink(cand) or not cand.is_dir():
+            return ""
+        resolved = cand.resolve()
+        if not resolved.is_relative_to(root):
+            return ""
+    except OSError:
+        return ""
+    if (resolved / "pyproject.toml").is_file() or (resolved / "app").is_dir():
+        return subdir
+    return ""
+
+
 def build_runner_command_and_env(
     runner: str,
     safe_targets: Sequence[str],
+    workspace_root: Path | str | None = None,
 ) -> tuple[list[str], list[tuple[str, str]], str]:
     """构造参数化容器内测试命令、只读离线环境变量与 `/tmp` tmpfs 挂载参数。"""
     clean_runner = str(runner or "unittest").strip().lower()
+    subdir = _resolve_monorepo_test_subdir(safe_targets, workspace_root) if clean_runner in ("pytest", "unittest") else ""
+    extra_path_stmt = f"sys.path.append('/workspace/{subdir}')" if subdir else ""
     if clean_runner == "pytest":
         # 先在干净 /tmp 环境从系统 site-packages 加载真实 pytest，再切入 /workspace，物理免疫 workspace 内 sitecustomize.py/pytest.py 劫持
         bootstrap = (
             "import os, sys, pytest; "
-            "os.chdir('/workspace'); sys.path.append('/workspace'); "
+            "os.chdir('/workspace'); sys.path.append('/workspace')"
+            + (f"; {extra_path_stmt}" if extra_path_stmt else "")
+            + "; "
             "raise SystemExit(pytest.main(['-q', '-o', 'cache_dir=/tmp/.pytest_cache', *sys.argv[1:]]))"
         )
         return (
@@ -285,6 +323,8 @@ def build_runner_command_and_env(
             "import os, sys, unittest\n"
             "os.chdir('/workspace')\n"
             "sys.path.append('/workspace')\n"
+            + (f"{extra_path_stmt}\n" if extra_path_stmt else "")
+            +
             "args = sys.argv[1:]\n"
             "loader = unittest.TestLoader()\n"
             "suite = unittest.TestSuite()\n"
@@ -367,8 +407,8 @@ def parse_tests_executed_count(runner: str, raw_output: str) -> int | None:
         m = _UNITTEST_RAN_RE.search(text)
         return int(m.group(1)) if m else None
     if clean_runner == "pytest":
-        m = _PYTEST_PASSED_RE.search(text)
-        return int(m.group(1)) if m else None
+        counts = [int(m.group(1)) for m in _PYTEST_EXECUTED_RE.finditer(text)]
+        return sum(counts) if counts else None
     if clean_runner == "node_test":
         pass_m = [int(m.group(1)) for m in _NODE_PASS_RE.finditer(text)]
         fail_m = [int(m.group(1)) for m in _NODE_FAIL_RE.finditer(text)]
@@ -510,7 +550,9 @@ def verify_patch_tier1_docker(
     try:
         staged_mount, staging_parent = _stage_posix_ro_docker_mount(shadow_dir)
         mount_src = str(staged_mount)
-        test_cmd, container_envs, tmpfs_spec = build_runner_command_and_env(clean_runner, safe_targets)
+        test_cmd, container_envs, tmpfs_spec = build_runner_command_and_env(
+            clean_runner, safe_targets, workspace_root=staged_mount
+        )
         selinux_enforcing = _is_linux_selinux_enforcing()
 
         cmd = [

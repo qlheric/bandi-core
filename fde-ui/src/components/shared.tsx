@@ -17,6 +17,7 @@ export const BLOCKER_LABELS: Record<string, string> = {
   ard_revision_ahead_of_published: '需求契约已修订未重新发布',
   packet_missing: '缺少上线交付包',
   release_unpublished: '未发布客户版本',
+  client_ac_rejected: '客户门户已驳回验收标准',
   client_signoff_pending: '等待客户业务/风控双签',
   emergency_post_review_overdue: '紧急变更 24 小时复盘已逾期',
   shadow_gate_unmet: '影子运行硬门未通过',

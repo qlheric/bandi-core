@@ -34,12 +34,14 @@ const PACKET_STATUS_ZH: Record<string, string> = {
 export function EvidenceView({
   detail,
   initialAcId,
+  initialInstruction,
   highlightedAnchor = '',
   onChanged,
   onNotify,
 }: {
   detail: EngagementDetail
   initialAcId?: string
+  initialInstruction?: string
   highlightedAnchor?: string
   onChanged?: () => void
   onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
@@ -272,6 +274,7 @@ export function EvidenceView({
           key={detail.engagement.engagement_id}
           detail={detail}
           initialAcId={initialAcId}
+          initialInstruction={initialInstruction}
           onChanged={onChanged}
           onNotify={onNotify}
         />

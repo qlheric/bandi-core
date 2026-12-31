@@ -541,6 +541,70 @@ def ac_ids_of(payload: dict) -> list[str]:
     return [str(row.get("ac_id") or "") for row in rows or [] if isinstance(row, dict)]
 
 
+def ac_content_fingerprint(payload: dict, ac_id: str) -> str:
+    """单条 AC 在已发布快照中的确定性指纹（D-043）：
+    锚定 ARD 契约基线（version/problem/scope/non_goals）+ 该 AC 条文与验证方式 + 关联客户可见证据集合。
+    - 同版 ARD 仅重修其他 AC 的证据时，未变动 AC 的指纹逐字节不变，保留客户已批准/未解决驳回状态；
+    - 一旦 ARD 升版或该 AC 条文/验证方式/关联证据任一变化，指纹必变并触发 `outdated` 重审。"""
+    if not isinstance(payload, dict) or not ac_id:
+        return ""
+    ard = payload.get("ard") if isinstance(payload.get("ard"), dict) else {}
+    ac_row = None
+    for row in payload.get("acceptance") or []:
+        if isinstance(row, dict) and str(row.get("ac_id") or "") == ac_id:
+            ac_row = {
+                "ac_id": str(row.get("ac_id") or ""),
+                "statement": str(row.get("statement") or ""),
+                "verification": str(row.get("verification") or ""),
+            }
+            break
+    if ac_row is None:
+        return ""
+    linked_evidence: list[dict[str, Any]] = []
+    for ev in payload.get("evidence") or []:
+        if not isinstance(ev, dict):
+            continue
+        ev_acs = [str(x) for x in (ev.get("ac_ids") or []) if x]
+        if ac_id in ev_acs:
+            linked_evidence.append({
+                "evidence_id": str(ev.get("evidence_id") or ""),
+                "kind": str(ev.get("kind") or ""),
+                "ref": str(ev.get("ref") or ""),
+                "sha256": str(ev.get("sha256") or ""),
+            })
+    linked_evidence.sort(key=lambda item: (item["evidence_id"], item["sha256"]))
+    basis = {
+        "ard_version": ard.get("version"),
+        "ard_problem": str(ard.get("problem") or ""),
+        "ard_scope": str(ard.get("scope") or ""),
+        "ard_non_goals": list(ard.get("non_goals") or []),
+        "ac": ac_row,
+        "evidence": linked_evidence,
+    }
+    return _sha(basis)
+
+
+def load_snapshot_for_engagement(data_dir: Path, engagement_id: str, snapshot_id: str) -> Snapshot | None:
+    """按 (engagement_id, sha) 快速只读加载本项目的历史已封存快照；缺失或损坏返回 None。"""
+    sid = str(snapshot_id or "").strip().lower()
+    if not _SHA_RE.match(sid):
+        return None
+    try:
+        _safe_root(data_dir, engagement_id)
+    except SnapshotError:
+        return None
+    repo = store._ha_repo(data_dir)
+    if repo is not None:
+        data = repo.get_document("portal_snapshot", f"{engagement_id}:{sid}")
+    else:
+        data = _read_json(snapshots_dir(data_dir, engagement_id) / f"{sid}.json")
+    if not isinstance(data, dict) or not isinstance(data.get("payload"), dict):
+        return None
+    if _sha(data["payload"]) != sid:
+        return None
+    return Snapshot(sid, sid, data["payload"], str(data.get("captured_at") or ""))
+
+
 def latest_ac_ids(data_dir: Path, engagement_id: str) -> list[str]:
     """已发布快照里的 AC id 列表；无发布 → []。供 approvals / 视图使用。"""
     snap = published_snapshot(data_dir, engagement_id)
@@ -605,6 +669,8 @@ __all__ = [
     "load_snapshot",
     "latest_ac_ids",
     "ac_ids_of",
+    "ac_content_fingerprint",
+    "load_snapshot_for_engagement",
     "snapshots_dir",
     "release_pointer_path",
 ]

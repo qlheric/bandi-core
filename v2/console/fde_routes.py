@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 import time
 import urllib.parse
@@ -656,9 +657,10 @@ def serve_invite_issue(handler: Any, engagement_id: str, body: Mapping[str, Any]
     created_by_raw = data.get("created_by", "fde@local")
     if created_by_raw is None:
         created_by_raw = "fde@local"
-    base_raw = data.get("portal_base_url", FDE_DEFAULT_PORTAL_BASE_URL)
+    default_portal_base = os.environ.get("BANDI_PORTAL_BASE_URL", "").strip() or FDE_DEFAULT_PORTAL_BASE_URL
+    base_raw = data.get("portal_base_url", default_portal_base)
     if base_raw is None:
-        base_raw = FDE_DEFAULT_PORTAL_BASE_URL
+        base_raw = default_portal_base
 
     if not isinstance(email_raw, str) or not email_raw.strip() or len(email_raw) > 320:
         fail(400, "invalid", "email 必填且必须是字符串")

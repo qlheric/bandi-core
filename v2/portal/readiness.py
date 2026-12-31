@@ -28,20 +28,152 @@ from typing import Any
 from . import approvals as portal_approvals
 from . import change_requests as portal_change_requests
 from . import snapshots as portal_snapshots
+from . import store as portal_store
 
 #: 单个 AC 在当前发布上的派生状态取值
 AC_STATES: tuple[str, ...] = ("approved", "rejected", "pending", "outdated")
 
 
 def _ac_state(records: list[Any], current_sha: str) -> str:
-    """单个 AC 的状态（与 http_api._ac_status 同语义）：
-    当前快照上有记录 → 最后一条决定；只有旧快照记录 → outdated；无记录 → pending。"""
+    """向后兼容简单判定：当前快照上有记录 → 最后一条决定；只有旧快照记录 → outdated；无记录 → pending。"""
     current = [r for r in records if r.snapshot_sha256 == current_sha]
     if current:
         return str(current[-1].decision)
     if records:
         return "outdated"
     return "pending"
+
+
+def resolve_ac_decision(
+    data_dir: Path,
+    engagement_id: str,
+    ac_id: str,
+    records: list[Any],
+    current_snap: portal_snapshots.Snapshot | None,
+    *,
+    snap_cache: dict[str, portal_snapshots.Snapshot | None] | None = None,
+) -> dict[str, Any]:
+    """D-043 单条 AC 细粒度状态推导（Portal 视图与 FDE readiness 唯一共享真源）：
+    1. 当前已发布快照上已有决定 → 取最后一条，current=True, inherited=False；
+    2. 仅有历史快照记录 → 比对该 AC 在历史快照与当前快照中的 ac_content_fingerprint
+       （锚定 ARD 版本/契约 + AC 条文/验证方式 + 关联客户可见证据集合）：
+       - 指纹完全一致 → 沿用该决定（approved 不误伤重签；rejected 不因重发无关 AC 被洗白），
+         current=True, inherited=True；
+       - 指纹已变（ARD 升版、AC 修改或该 AC 证据整改替换）→ outdated（内容已更新 · 需重审），
+         current=False, inherited=False；
+    3. 无任何历史记录 → pending。"""
+    current_sha = current_snap.sha256 if current_snap is not None else ""
+    current_recs = [r for r in records if r.snapshot_sha256 == current_sha] if current_sha else []
+    if current_recs:
+        last = current_recs[-1]
+        return {
+            "state": str(last.decision),
+            "current": True,
+            "inherited": False,
+            "inherited_from_snapshot": "",
+            "latest": last,
+        }
+    if records:
+        last = records[-1]
+        if current_snap is not None and last.snapshot_sha256:
+            cache = snap_cache if snap_cache is not None else {}
+            old_sha = str(last.snapshot_sha256)
+            if old_sha not in cache:
+                cache[old_sha] = portal_snapshots.load_snapshot_for_engagement(
+                    data_dir, engagement_id, old_sha
+                )
+            old_snap = cache[old_sha]
+            if old_snap is not None:
+                cur_fp = portal_snapshots.ac_content_fingerprint(current_snap.payload, ac_id)
+                old_fp = portal_snapshots.ac_content_fingerprint(old_snap.payload, ac_id)
+                if cur_fp and old_fp and cur_fp == old_fp:
+                    return {
+                        "state": str(last.decision),
+                        "current": True,
+                        "inherited": True,
+                        "inherited_from_snapshot": old_sha,
+                        "latest": last,
+                    }
+        return {
+            "state": "outdated",
+            "current": False,
+            "inherited": False,
+            "inherited_from_snapshot": "",
+            "latest": last,
+        }
+    return {
+        "state": "pending",
+        "current": True,
+        "inherited": False,
+        "inherited_from_snapshot": "",
+        "latest": None,
+    }
+
+
+def _display_names(data_dir: Path, engagement_id: str) -> dict[str, str]:
+    names: dict[str, str] = {}
+    for invite in portal_store.iter_invites(data_dir):
+        if invite.engagement_id == engagement_id and invite.email and invite.name:
+            names[invite.email] = invite.name
+    return names
+
+
+def client_ac_feedback(data_dir: Path, engagement_id: str) -> dict[str, dict[str, Any]]:
+    """D-039：只读导出每个已发布 AC 的最新客户审批结论与驳回原文（供 FDE 控制台与一键重修使用）。"""
+    data_dir = Path(data_dir)
+    snap = portal_snapshots.published_snapshot(data_dir, engagement_id)
+    if snap is None:
+        return {}
+    ac_ids = [ac_id for ac_id in portal_snapshots.ac_ids_of(snap.payload) if ac_id]
+    records = portal_approvals.list_approvals(data_dir, engagement_id, kind="ac")
+    names = _display_names(data_dir, engagement_id)
+    snap_cache: dict[str, portal_snapshots.Snapshot | None] = {}
+    out: dict[str, dict[str, Any]] = {}
+    for ac_id in ac_ids:
+        res = resolve_ac_decision(
+            data_dir,
+            engagement_id,
+            ac_id,
+            [r for r in records if r.subject_id == ac_id],
+            snap,
+            snap_cache=snap_cache,
+        )
+        latest = res["latest"]
+        if latest is None:
+            out[ac_id] = {
+                "ac_id": ac_id,
+                "state": res["state"],
+                "decision": "",
+                "current": bool(res["current"]),
+                "inherited": bool(res["inherited"]),
+                "inherited_from_snapshot": str(res["inherited_from_snapshot"] or ""),
+                "snapshot_sha256": snap.sha256,
+                "comment": "",
+                "approver": "",
+                "email": "",
+                "at": "",
+                "signature_meaning": "",
+                "approval_id": "",
+            }
+            continue
+        email = str(latest.email or "")
+        display = str(latest.signer_display_name or "").strip() or names.get(email) or email.split("@", 1)[0]
+        out[ac_id] = {
+            "ac_id": ac_id,
+            "state": res["state"],
+            "decision": str(latest.decision or ""),
+            "current": bool(res["current"]),
+            "inherited": bool(res["inherited"]),
+            "inherited_from_snapshot": str(res["inherited_from_snapshot"] or ""),
+            "snapshot_sha256": str(latest.snapshot_sha256 or snap.sha256),
+            "comment": str(latest.comment or ""),
+            "approver": display,
+            "email": email,
+            "at": str(latest.created_at or ""),
+            "signature_meaning": str(latest.effective_signature_meaning()),
+            "approval_id": str(latest.approval_id or ""),
+        }
+    return out
 
 
 def client_readiness(data_dir: Path, engagement_id: str, now: datetime | None = None) -> dict[str, Any]:
@@ -86,8 +218,17 @@ def client_readiness(data_dir: Path, engagement_id: str, now: datetime | None = 
     # AC 列表只来自已发布 payload（不是 live ARD）；空 id 跳过
     ac_ids = [ac_id for ac_id in portal_snapshots.ac_ids_of(snap.payload) if ac_id]
     records = portal_approvals.list_approvals(data_dir, engagement_id, kind="ac")
+    snap_cache: dict[str, portal_snapshots.Snapshot | None] = {}
     for ac_id in ac_ids:
-        state = _ac_state([r for r in records if r.subject_id == ac_id], current_sha)
+        res = resolve_ac_decision(
+            data_dir,
+            engagement_id,
+            ac_id,
+            [r for r in records if r.subject_id == ac_id],
+            snap,
+            snap_cache=snap_cache,
+        )
+        state = str(res["state"])
         counts[state if state in counts else "pending"] += 1   # 未知决定保守算 pending
 
     ac_total = len(ac_ids)
@@ -120,4 +261,4 @@ def client_readiness(data_dir: Path, engagement_id: str, now: datetime | None = 
     }
 
 
-__all__ = ["AC_STATES", "client_readiness"]
+__all__ = ["AC_STATES", "client_readiness", "client_ac_feedback", "resolve_ac_decision"]

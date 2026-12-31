@@ -902,6 +902,7 @@ class WorkerRuntime:
             if final_cancelled:
                 self._mark_ac_run_cancelled(eid, run_id)
         except (worker_spi.WorkerSpiError, ac_worker.AcWorkerError, WorkerRuntimeError) as exc:
+            ac_worker.persist_failed_patch_run(self.data_dir, eid, run_id, spec, exc, actor=actor)
             code = getattr(exc, "code", "worker_error")
             self._mark_failed(eid, run_id, str(code), str(exc))
         except Exception as exc:  # noqa: BLE001 - 后台线程兜底，绝不让异常静默消失

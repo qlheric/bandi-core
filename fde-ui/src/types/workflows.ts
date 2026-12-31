@@ -528,6 +528,7 @@ export interface PatchTier1Report {
   tests_executed?: number
   image?: string
   runner?: string
+  test_targets?: string[]
   reason?: string
   output_excerpt?: string
 }

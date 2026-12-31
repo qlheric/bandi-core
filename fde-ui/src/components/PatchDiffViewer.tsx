@@ -15,6 +15,114 @@ function triggerDiffDownload(runId: string, diffText: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
+function parseDockerTargets(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+}
+
+/**
+ * HITL 接管/升级默认工作区：优先非 '.' 的 defaultWorkspace，其次首个外部白名单目录，最后才回退 '.'。
+ */
+function pickPreferredWorkspace(defaultWorkspace: string, allowedWorkspaces: AllowedWorkspaceOption[]): string {
+  const def = (defaultWorkspace || '').trim()
+  if (def && def !== '.') return def
+  const external = allowedWorkspaces.find((ws) => (ws.workspace_id || '').trim() && ws.workspace_id.trim() !== '.')
+  if (external) return external.workspace_id.trim()
+  if (def) return def
+  return (allowedWorkspaces[0]?.workspace_id || '').trim()
+}
+
+/**
+ * 将父 run 的 unified diff 转成可编辑的 SEARCH/REPLACE 草稿（纯展示辅助，提交前仍由工程师人工复核）。
+ * 按 hunk 行数状态机解析，避免把正文中以 `---` / `+++` 开头的删除/新增行误判成文件头。
+ */
+function diffToSearchReplaceDraft(unifiedDiff: string, changedFiles: string[] = []): string {
+  const lines = unifiedDiff.replace(/\r\n/g, '\n').split('\n')
+  const blocks: string[] = []
+  let currentFile = ''
+  let inHunk = false
+  let oldRemain = 0
+  let newRemain = 0
+  let sawHunk = false
+  let search: string[] = []
+  let replace: string[] = []
+
+  const flushBlock = () => {
+    if (sawHunk && currentFile) {
+      blocks.push(
+        `FILE: ${currentFile}\n<<<<<<< SEARCH\n${search.join('\n')}\n=======\n${replace.join('\n')}\n>>>>>>> REPLACE`,
+      )
+    }
+    search = []
+    replace = []
+    sawHunk = false
+  }
+
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) {
+      flushBlock()
+      inHunk = false
+      const parts = line.split(' ')
+      const bPath = parts[parts.length - 1] || ''
+      if (bPath) currentFile = bPath.replace(/^b\//, '')
+      continue
+    }
+    if (line.startsWith('@@')) {
+      flushBlock()
+      const match = line.match(/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/)
+      oldRemain = match ? Number(match[1] ?? '1') : 1
+      newRemain = match ? Number(match[2] ?? '1') : 1
+      inHunk = oldRemain > 0 || newRemain > 0
+      continue
+    }
+    if (inHunk) {
+      if (line.startsWith('\\')) continue
+      if (line.startsWith('-')) {
+        search.push(line.slice(1))
+        oldRemain -= 1
+        sawHunk = true
+      } else if (line.startsWith('+')) {
+        replace.push(line.slice(1))
+        newRemain -= 1
+        sawHunk = true
+      } else if (line.startsWith(' ')) {
+        const text = line.slice(1)
+        search.push(text)
+        replace.push(text)
+        oldRemain -= 1
+        newRemain -= 1
+        sawHunk = true
+      } else {
+        inHunk = false
+        continue
+      }
+      if (oldRemain <= 0 && newRemain <= 0) inHunk = false
+      continue
+    }
+    if (line.startsWith('--- ')) {
+      flushBlock()
+      const candidate = line.slice(4).trim()
+      if (candidate && candidate !== '/dev/null') currentFile = candidate.replace(/^a\//, '')
+      continue
+    }
+    if (line.startsWith('+++ ')) {
+      const candidate = line.slice(4).trim()
+      if (candidate && candidate !== '/dev/null') currentFile = candidate.replace(/^b\//, '')
+      continue
+    }
+  }
+  flushBlock()
+  if (blocks.length > 0) return blocks.join('\n\n')
+  if (changedFiles.length > 0) {
+    return changedFiles
+      .map((file) => `FILE: ${file}\n<<<<<<< SEARCH\n\n=======\n\n>>>>>>> REPLACE`)
+      .join('\n\n')
+  }
+  return ''
+}
+
 /**
  * 懒加载沙箱化补丁提案 Diff 审阅器（v4.2.0 升级）：
  * - 通过 React.lazy 按需加载，零首包体积增重；
@@ -53,13 +161,22 @@ export function PatchDiffViewer({
   const [err, setErr] = useState('')
   const [showTakeover, setShowTakeover] = useState(false)
   const [showEscalate, setShowEscalate] = useState(false)
-  const [wsInput, setWsInput] = useState(defaultWorkspace || allowedWorkspaces[0]?.workspace_id || '')
+  const [wsInput, setWsInput] = useState(() => pickPreferredWorkspace(defaultWorkspace, allowedWorkspaces))
   const [rawPatchText, setRawPatchText] = useState('')
   const [takeoverNote, setTakeoverNote] = useState('')
   const [targetExecutor, setTargetExecutor] = useState('worker:local-mlx-32b')
   const [dockerRunner, setDockerRunner] = useState<DockerRunnerKind>('unittest')
   const [runDocker, setRunDocker] = useState(false)
+  const [dockerTargetsText, setDockerTargetsText] = useState('')
   const [actionBusy, setActionBusy] = useState(false)
+
+  useEffect(() => {
+    setWsInput((cur) => {
+      const trimmed = cur.trim()
+      if (trimmed && trimmed !== '.') return cur
+      return pickPreferredWorkspace(defaultWorkspace, allowedWorkspaces) || cur
+    })
+  }, [defaultWorkspace, allowedWorkspaces])
 
   useEffect(() => {
     let alive = true
@@ -67,10 +184,20 @@ export function PatchDiffViewer({
     setErr('')
     setPatch(null)
     setHandoffResult(null)
+    setShowTakeover(false)
+    setShowEscalate(false)
+    setRawPatchText('')
+    setRunDocker(false)
+    setDockerRunner('unittest')
+    setDockerTargetsText('')
     getAcRunPatch(engagementId, runId)
       .then((res) => {
         if (!alive) return
         setPatch(res.patch)
+        const t1 = res.patch.tier1_report
+        setRunDocker(Boolean(t1 && t1.executed))
+        setDockerRunner((t1?.runner || 'unittest') as DockerRunnerKind)
+        setDockerTargetsText((t1?.test_targets || []).join('\n'))
       })
       .catch((cause: unknown) => {
         if (!alive) return
@@ -125,12 +252,14 @@ export function PatchDiffViewer({
     setActionBusy(true)
     setErr('')
     try {
+      const targets = parseDockerTargets(dockerTargetsText)
       const res = await takeoverAcRunPatch(engagementId, runId, {
         workspace: ws,
         raw_patch_text: rawPatchText,
         instruction: takeoverNote.trim() || undefined,
         run_docker_tests: runDocker,
         docker_runner: dockerRunner,
+        docker_test_targets: runDocker && targets.length > 0 ? targets : undefined,
       })
       setShowTakeover(false)
       setRawPatchText('')
@@ -152,6 +281,7 @@ export function PatchDiffViewer({
     setActionBusy(true)
     setErr('')
     try {
+      const targets = parseDockerTargets(dockerTargetsText)
       const res = await escalateAcRunPatch(engagementId, runId, {
         workspace: ws,
         target_executor: targetExecutor.trim(),
@@ -159,6 +289,7 @@ export function PatchDiffViewer({
         patch_strategy: 'planned_multifile',
         run_docker_tests: runDocker,
         docker_runner: dockerRunner,
+        docker_test_targets: runDocker && targets.length > 0 ? targets : undefined,
       })
       setShowEscalate(false)
       onNotify?.('ok', `已使用 ${targetExecutor.trim()} 派生跨文件续跑子执行 ${res.ac_run.run_id}（状态：${res.ac_run.status}）`)
@@ -168,6 +299,20 @@ export function PatchDiffViewer({
     } finally {
       setActionBusy(false)
     }
+  }
+
+  const fillDraftFromParentDiff = () => {
+    if (!patch || !patch.unified_diff.trim()) return
+    setRawPatchText(diffToSearchReplaceDraft(patch.unified_diff, patch.changed_files ?? []))
+  }
+
+  const onToggleTakeover = () => {
+    const next = !showTakeover
+    setShowEscalate(false)
+    if (next && !rawPatchText.trim() && patch?.unified_diff?.trim()) {
+      setRawPatchText(diffToSearchReplaceDraft(patch.unified_diff, patch.changed_files ?? []))
+    }
+    setShowTakeover(next)
   }
 
   const gitApplyHint = handoffResult
@@ -360,10 +505,7 @@ export function PatchDiffViewer({
               <button
                 type="button"
                 className="ghost-btn"
-                onClick={() => {
-                  setShowTakeover((v) => !v)
-                  setShowEscalate(false)
-                }}
+                onClick={onToggleTakeover}
                 data-testid="patch-open-takeover-btn"
               >
                 {showTakeover ? '收起人工 HITL 接管' : '人工接管微调（HITL 派生新 run）'}
@@ -384,16 +526,33 @@ export function PatchDiffViewer({
             {showTakeover && (
               <div className="ops-card mt-xs" data-testid="patch-takeover-drawer">
                 <strong>HITL 人工接管微调（绝不覆盖父 run · 强制重验 · 接管人禁自批 SoD）</strong>
-                <div className="admin-form-grid mt-xs">
+                <div className="admin-form-grid patch-form-grid mt-xs">
                   <label>
                     只读工作区
-                    <input
-                      type="text"
-                      value={wsInput}
-                      onChange={(e) => setWsInput(e.target.value)}
-                      placeholder="allowed:1:... 或安全工作区相对路径"
-                      data-testid="patch-takeover-workspace-input"
-                    />
+                    {allowedWorkspaces.length > 0 ? (
+                      <select
+                        value={wsInput}
+                        onChange={(e) => setWsInput(e.target.value)}
+                        data-testid="patch-takeover-workspace-input"
+                      >
+                        {allowedWorkspaces.map((ws) => (
+                          <option key={ws.workspace_id} value={ws.workspace_id}>
+                            {ws.label || `${ws.name || ws.workspace_id}（${ws.workspace_id}）`}
+                          </option>
+                        ))}
+                        {wsInput && !allowedWorkspaces.some((ws) => ws.workspace_id === wsInput) && (
+                          <option value={wsInput}>{wsInput}</option>
+                        )}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={wsInput}
+                        onChange={(e) => setWsInput(e.target.value)}
+                        placeholder="allowed:1:... 或安全工作区相对路径"
+                        data-testid="patch-takeover-workspace-input"
+                      />
+                    )}
                   </label>
                   <label>
                     接管说明（可选）
@@ -408,20 +567,43 @@ export function PatchDiffViewer({
                     <input type="checkbox" checked={runDocker} onChange={(e) => setRunDocker(e.target.checked)} /> 启用 Tier-1 隔离 Docker 单测
                   </label>
                   {runDocker && (
-                    <label>
-                      Docker 运行器
-                      <select value={dockerRunner} onChange={(e) => setDockerRunner(e.target.value as DockerRunnerKind)}>
-                        <option value="unittest">unittest</option>
-                        <option value="pytest">pytest</option>
-                        <option value="node_test">node_test</option>
-                        <option value="npm_test">npm_test</option>
-                        <option value="go_test">go_test</option>
-                        <option value="cargo_test">cargo_test</option>
-                      </select>
-                    </label>
+                    <>
+                      <label>
+                        Docker 运行器
+                        <select value={dockerRunner} onChange={(e) => setDockerRunner(e.target.value as DockerRunnerKind)}>
+                          <option value="unittest">unittest</option>
+                          <option value="pytest">pytest</option>
+                          <option value="node_test">node_test</option>
+                          <option value="npm_test">npm_test</option>
+                          <option value="go_test">go_test</option>
+                          <option value="cargo_test">cargo_test</option>
+                        </select>
+                      </label>
+                      <label className="admin-field--full">
+                        指定安全相对测试路径（每行一条，留空则自动继承父 run）
+                        <textarea
+                          rows={3}
+                          value={dockerTargetsText}
+                          onChange={(e) => setDockerTargetsText(e.target.value)}
+                          placeholder={'例如：\nbackend/tests/test_daily_brief.py\nfrontend/tests/a.test.js'}
+                          data-testid="patch-takeover-targets-input"
+                        />
+                      </label>
+                    </>
                   )}
                 </div>
-                <label className="mt-xs" style={{ display: 'block' }}>
+                <div className="ops-actions mt-xs">
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    disabled={!patch.unified_diff.trim()}
+                    onClick={fillDraftFromParentDiff}
+                    data-testid="patch-takeover-prefill-btn"
+                  >
+                    从父补丁自动预填草稿
+                  </button>
+                </div>
+                <label className="patch-drawer-textarea-field mt-xs">
                   SEARCH / REPLACE 补丁块（FILE: 路径 + &lt;&lt;&lt;&lt;&lt;&lt;&lt; SEARCH / ======= / &gt;&gt;&gt;&gt;&gt;&gt;&gt; REPLACE）
                   <textarea
                     rows={6}
@@ -448,10 +630,32 @@ export function PatchDiffViewer({
             {showEscalate && (
               <div className="ops-card mt-xs" data-testid="patch-escalate-drawer">
                 <strong>异构本地模型升级续跑（继承父诊断 + 1-Hop 跨文件聚焦 · 严守 L2/L3 本地隔离）</strong>
-                <div className="admin-form-grid mt-xs">
+                <div className="admin-form-grid patch-form-grid mt-xs">
                   <label>
                     只读工作区
-                    <input type="text" value={wsInput} onChange={(e) => setWsInput(e.target.value)} />
+                    {allowedWorkspaces.length > 0 ? (
+                      <select
+                        value={wsInput}
+                        onChange={(e) => setWsInput(e.target.value)}
+                        data-testid="patch-escalate-workspace-input"
+                      >
+                        {allowedWorkspaces.map((ws) => (
+                          <option key={ws.workspace_id} value={ws.workspace_id}>
+                            {ws.label || `${ws.name || ws.workspace_id}（${ws.workspace_id}）`}
+                          </option>
+                        ))}
+                        {wsInput && !allowedWorkspaces.some((ws) => ws.workspace_id === wsInput) && (
+                          <option value={wsInput}>{wsInput}</option>
+                        )}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={wsInput}
+                        onChange={(e) => setWsInput(e.target.value)}
+                        data-testid="patch-escalate-workspace-input"
+                      />
+                    )}
                   </label>
                   <label>
                     目标本地隔离执行器（worker:local-*）
@@ -470,6 +674,31 @@ export function PatchDiffViewer({
                   <label>
                     <input type="checkbox" checked={runDocker} onChange={(e) => setRunDocker(e.target.checked)} /> 启用 Tier-1 隔离 Docker 单测
                   </label>
+                  {runDocker && (
+                    <>
+                      <label>
+                        Docker 运行器
+                        <select value={dockerRunner} onChange={(e) => setDockerRunner(e.target.value as DockerRunnerKind)}>
+                          <option value="unittest">unittest</option>
+                          <option value="pytest">pytest</option>
+                          <option value="node_test">node_test</option>
+                          <option value="npm_test">npm_test</option>
+                          <option value="go_test">go_test</option>
+                          <option value="cargo_test">cargo_test</option>
+                        </select>
+                      </label>
+                      <label className="admin-field--full">
+                        指定安全相对测试路径（每行一条，留空则自动继承父 run）
+                        <textarea
+                          rows={3}
+                          value={dockerTargetsText}
+                          onChange={(e) => setDockerTargetsText(e.target.value)}
+                          placeholder={'例如：\nbackend/tests/test_daily_brief.py\nfrontend/tests/a.test.js'}
+                          data-testid="patch-escalate-targets-input"
+                        />
+                      </label>
+                    </>
+                  )}
                 </div>
                 <div className="ops-actions mt-xs">
                   <button
