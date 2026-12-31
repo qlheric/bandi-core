@@ -93,14 +93,36 @@ export interface Derived {
   pendingAc: string[]
   rejectedAc: string[]
   pendingCr: ChangeRequest[]
+  actionablePendingCr: ChangeRequest[]
+  ownPendingCr: ChangeRequest[]
 }
 
-export function derivePortalMetrics(view: EngagementView): Derived {
+/** D-049：与后端 change_requests._resolve_step 同口径判断当前会话能否对该 CR 投批准/驳回票。 */
+export function canSessionDecideCr(cr: ChangeRequest, session?: SessionView): boolean {
+  if (!session || session.role !== 'client_approver' || cr.status !== 'pending_approval') return false
+  const me = session.email.trim().toLowerCase()
+  if (me && cr.submitted_by_email.trim().toLowerCase() === me) return false
+  const done = (cr.approvals || []).filter((a) => a.decision === 'approved')
+  if (me && done.some((a) => (a.email || '').trim().toLowerCase() === me)) return false
+  if (cr.risk_tier === 'normal') return true
+  if (cr.risk_tier === 'high') {
+    const need = done.length === 0 ? 'business' : done.length === 1 ? 'risk' : ''
+    return Boolean(need) && session.approval_role === need
+  }
+  if (cr.risk_tier === 'emergency') return done.length === 1
+  return false
+}
+
+export function derivePortalMetrics(view: EngagementView, session?: SessionView): Derived {
   const acIds = view.acceptance.map((a) => a.ac_id).filter(Boolean)
   const valid = view.evidence.filter(isValidEvidence)
   const coveredSet = new Set<string>()
   for (const e of valid) for (const id of e.ac_ids || []) coveredSet.add(id)
   const statuses = view.approvals?.ac_statuses || {}
+  const pendingCr = view.change_requests.filter((c) => c.status === 'pending_approval')
+  const me = (session?.email || '').trim().toLowerCase()
+  const ownPendingCr = me ? pendingCr.filter((c) => c.submitted_by_email.trim().toLowerCase() === me) : []
+  const actionablePendingCr = session ? pendingCr.filter((c) => canSessionDecideCr(c, session)) : pendingCr
   return {
     acIds,
     covered: acIds.filter((id) => coveredSet.has(id)).length,
@@ -110,7 +132,9 @@ export function derivePortalMetrics(view: EngagementView): Derived {
       return s === 'pending' || s === 'outdated'
     }),
     rejectedAc: acIds.filter((id) => (statuses[id]?.state || '') === 'rejected'),
-    pendingCr: view.change_requests.filter((c) => c.status === 'pending_approval'),
+    pendingCr,
+    actionablePendingCr,
+    ownPendingCr,
   }
 }
 
@@ -126,7 +150,7 @@ export function computeNextStep(view: EngagementView, session: SessionView, d: D
       ? `审阅并决定 ${d.pendingAc.length} 条验收标准（AC）`
       : `审阅 ${d.pendingAc.length} 条待批准的验收标准，可通过变更请求提出意见`
   }
-  if (isApprover && d.pendingCr.length > 0) return `决定 ${d.pendingCr.length} 个待批准的变更请求`
+  if (isApprover && d.actionablePendingCr.length > 0) return `决定 ${d.actionablePendingCr.length} 个待批准的变更请求`
   if (gl?.state === 'pending_business') {
     return session.approval_role === 'business' ? '完成 Go-Live 业务批准（需邮箱 OTP）' : '等待业务批准人完成 Go-Live 批准'
   }
@@ -143,7 +167,7 @@ export function computeTodos(view: EngagementView, session: SessionView, d: Deri
   const isApprover = session.role === 'client_approver'
   if (d.rejectedAc.length) out.push(`已驳回待整改：${d.rejectedAc.join('、')}`)
   if (isApprover && d.pendingAc.length) out.push(`AC 待决定：${d.pendingAc.join('、')}`)
-  if (isApprover && d.pendingCr.length) out.push(`CR 待决定：${d.pendingCr.map((c) => c.title).join('、')}`)
+  if (isApprover && d.actionablePendingCr.length) out.push(`CR 待决定：${d.actionablePendingCr.map((c) => c.title).join('、')}`)
   const failed = view.uploads.filter((u) => u.status === 'failed' || u.status === 'rejected')
   if (failed.length) out.push(`${failed.length} 个上传未通过扫描，请联系 FDE 或改用其它格式重传`)
   if (d.acIds.length && d.covered < d.acIds.length) out.push(`${d.acIds.length - d.covered} 条 AC 尚无有效证据（由 FDE 补充）`)

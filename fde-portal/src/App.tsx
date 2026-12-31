@@ -283,7 +283,7 @@ function Portal({
 }
 
 function OverviewPage({ view, session, attestation }: { view: EngagementView; session: SessionView; attestation: PortalAttestation | null }) {
-  const d = useMemo(() => derivePortalMetrics(view), [view])
+  const d = useMemo(() => derivePortalMetrics(view, session), [view, session])
   const steps = view.lifecycle?.customer_steps ?? []
   const stepIdx = view.lifecycle?.customer_index ?? -1
   return (

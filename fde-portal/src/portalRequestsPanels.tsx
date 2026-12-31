@@ -3,6 +3,7 @@ import type { DragEvent, FormEvent } from 'react'
 import * as api from './api'
 import {
   approvalRoleLabel,
+  canSessionDecideCr,
   CR_STATUS,
   fmtBytes,
   fmtTime,
@@ -45,8 +46,8 @@ function CrCard({ cr, session, act }: { cr: ChangeRequest; session: SessionView;
   const [busy, setBusy] = useState(false)
   const [pendingDecision, setPendingDecision] = useState<Decision | null>(null)
   const isApprover = session.role === 'client_approver'
-  const ownCr = cr.submitted_by_email === session.email
-  const canDecide = isApprover && cr.status === 'pending_approval' && !ownCr
+  const ownCr = cr.submitted_by_email.trim().toLowerCase() === session.email.trim().toLowerCase()
+  const canDecide = canSessionDecideCr(cr, session)
 
   const decide = async (decision: Decision) => {
     setBusy(true)
@@ -132,7 +133,7 @@ function CrCard({ cr, session, act }: { cr: ChangeRequest; session: SessionView;
                 ? '驳回意见将写入不可篡改审批账本，不可直接撤销；变更请求将终止。'
                 : '批准决定将写入不可篡改审批账本，并按风险档位推进变更单生效。'
             }
-            detailNote={`${cr.title}${comment.trim() ? ` · 备注：${comment.trim().slice(0, 80)}` : ' · 未填备注'}`}
+            detailNote={`${cr.title}${comment.trim() ? ` · 备注：${comment.trim()}` : ' · 未填备注'}`}
             confirmLabel={pendingDecision === 'rejected' ? '确认驳回变更单' : '确认批准变更单'}
             tone={pendingDecision === 'rejected' ? 'bad' : 'ok'}
             busy={busy}

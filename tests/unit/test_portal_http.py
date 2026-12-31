@@ -1266,8 +1266,10 @@ def test_http_ac_vote_change_status_follows_latest(portal, data_dir) -> None:
     appr = _login(portal, data_dir, email="appr@c.com", role=APPROVER)
     sha = appr.sha()
     for decision in ("approved", "rejected", "approved"):
-        r = appr.post("/api/portal/approvals/ac", {"ac_id": "AC-1", "decision": decision,
-                                                   "snapshot_sha256": sha})
+        payload = {"ac_id": "AC-1", "decision": decision, "snapshot_sha256": sha}
+        if decision == "rejected":
+            payload["comment"] = "口径需补充确认"
+        r = appr.post("/api/portal/approvals/ac", payload)
         assert r.status == 200 and r.json["status"]["state"] == decision
         assert r.json["approval"]["decision"] == decision
     assert len(approvals.list_approvals(data_dir, "e1", kind="ac")) == 3

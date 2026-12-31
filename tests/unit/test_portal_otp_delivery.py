@@ -682,19 +682,28 @@ def test_invalidate_otp_challenge_helper_is_safe(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- 7. 静态卫生
 
 def test_http_api_static_no_old_flag_no_print_no_logging() -> None:
-    """http_api 不再引用旧开关、无 print/logging；确实调用 send_go_live_otp(..., expires_minutes=10)
-    并在失败时调 invalidate_otp_challenge；otp.py 含 otp_delivery_failed 审计动作。"""
-    http_src = (REPO_ROOT / "v2" / "portal" / "http_api.py").read_text(encoding="utf-8")
+    """http_api / http_read / http_write 不再引用旧开关、无 print/logging；确实调用
+    send_go_live_otp(..., expires_minutes=10) 并在失败时调 invalidate_otp_challenge；
+    otp.py 含 otp_delivery_failed 审计动作。"""
+    http_api_src = (REPO_ROOT / "v2" / "portal" / "http_api.py").read_text(encoding="utf-8")
+    http_read_src = (REPO_ROOT / "v2" / "portal" / "http_read.py").read_text(encoding="utf-8")
+    http_write_src = (REPO_ROOT / "v2" / "portal" / "http_write.py").read_text(encoding="utf-8")
+    http_all_src = "\n".join((http_api_src, http_read_src, http_write_src))
     otp_src = (REPO_ROOT / "v2" / "portal" / "otp.py").read_text(encoding="utf-8")
-    assert "PORTAL_SMTP_READY" not in http_src
+    assert "PORTAL_SMTP_READY" not in http_all_src
     assert "PORTAL_SMTP_READY" not in otp_src
-    assert "portal_mailer.send_go_live_otp(" in http_src
-    assert "expires_minutes=10" in http_src
-    assert "smtp_send_failed" in http_src
-    assert "invalidate_otp_challenge" in http_src
+    assert "portal_mailer.send_go_live_otp(" in http_write_src
+    assert "expires_minutes=10" in http_write_src
+    assert "smtp_send_failed" in http_write_src
+    assert "invalidate_otp_challenge" in http_write_src
     assert 'action="otp_delivery_failed"' in otp_src
     assert mailer.MAILER_ERROR_CODES  # 仅确认适配器错误码常量存在
-    for name, src in (("http_api.py", http_src), ("otp.py", otp_src)):
+    for name, src in (
+        ("http_api.py", http_api_src),
+        ("http_read.py", http_read_src),
+        ("http_write.py", http_write_src),
+        ("otp.py", otp_src),
+    ):
         tree = ast.parse(src)
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):

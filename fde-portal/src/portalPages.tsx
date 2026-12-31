@@ -153,6 +153,7 @@ export function PortalConfirmDialog({
   confirmLabel,
   tone = 'ok',
   busy = false,
+  confirmDisabled = false,
   onConfirm,
   onCancel,
 }: {
@@ -165,6 +166,7 @@ export function PortalConfirmDialog({
   confirmLabel: string
   tone?: 'ok' | 'bad'
   busy?: boolean
+  confirmDisabled?: boolean
   onConfirm: () => void
   onCancel: () => void
 }) {
@@ -228,7 +230,7 @@ export function PortalConfirmDialog({
         <button
           type="button"
           className={`btn ${tone === 'bad' ? 'btn-bad' : 'btn-ok'}`}
-          disabled={busy}
+          disabled={busy || confirmDisabled}
           onClick={onConfirm}
         >
           {busy ? '提交中…' : confirmLabel}
@@ -773,6 +775,7 @@ export function AcRow({
   const isDecided = state === 'approved' || state === 'rejected'
 
   const decide = async (decision: Decision) => {
+    if (decision === 'rejected' && !comment.trim()) return
     setBusy(true)
     const chosenMeaning = decision === 'rejected' ? 'rejection' : meaning
     const ok = await act(
@@ -858,19 +861,40 @@ export function AcRow({
             }
             extraContent={
               pendingDecision && (
-                <SignatureMeaningField
-                  value={meaning}
-                  onChange={setMeaning}
-                  signerName={signerName}
-                  decision={pendingDecision}
-                  disabled={busy}
-                />
+                <>
+                  <SignatureMeaningField
+                    value={meaning}
+                    onChange={setMeaning}
+                    signerName={signerName}
+                    decision={pendingDecision}
+                    disabled={busy}
+                  />
+                  <label className="otp-input">
+                    <span className="mono small dim">
+                      {pendingDecision === 'rejected' ? '驳回原因（必填）' : '审阅备注（可选）'}
+                    </span>
+                    <textarea
+                      className="input"
+                      rows={2}
+                      placeholder={pendingDecision === 'rejected' ? '请填写具体驳回原因' : '可选填审阅意见'}
+                      value={comment}
+                      disabled={busy}
+                      maxLength={2000}
+                      data-testid={`ac-dialog-comment-${acId}`}
+                      onChange={(e) => setComment(e.target.value)}
+                    />
+                  </label>
+                  {pendingDecision === 'rejected' && !comment.trim() && (
+                    <div className="mono small warn" role="alert">驳回必须填写原因后方可提交</div>
+                  )}
+                </>
               )
             }
             detailNote={`快照指纹 ${shortSha(snapshotSha)}${comment.trim() ? `\n备注：${comment.trim()}` : ' · 未填备注'}`}
             confirmLabel={pendingDecision === 'rejected' ? '确认驳回并归档' : '确认批准并归档'}
             tone={pendingDecision === 'rejected' ? 'bad' : 'ok'}
             busy={busy}
+            confirmDisabled={pendingDecision === 'rejected' && !comment.trim()}
             onConfirm={() => pendingDecision && void decide(pendingDecision)}
             onCancel={() => !busy && setPendingDecision(null)}
           />

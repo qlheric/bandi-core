@@ -984,9 +984,12 @@ def test_legacy_otp_without_salt_fails_closed(data_dir: Path) -> None:
 # ---------------------------------------------------------------- G. TASK-076 AC 幂等 / 改票
 
 def _ac(data_dir: Path, sha: str, *, email: str = "a@client.com", decision: str = "approved",
-        now: datetime = NOW, ac_id: str = "AC-1") -> approvals.ApprovalRecord:
+        comment: str = "", now: datetime = NOW, ac_id: str = "AC-1") -> approvals.ApprovalRecord:
+    if decision == "rejected" and not comment:
+        comment = "需补充整改说明"
     return approvals.approve_ac(data_dir, engagement_id="e1", ac_id=ac_id, actor_email=email,
-                                actor_role=APPROVER, snapshot_sha256=sha, decision=decision, now=now)
+                                actor_role=APPROVER, snapshot_sha256=sha, decision=decision,
+                                comment=comment, now=now)
 
 
 def test_ac_approve_reject_approve_appends_and_latest_wins(data_dir: Path) -> None:

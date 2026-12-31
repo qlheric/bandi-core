@@ -134,6 +134,7 @@ export interface GoLiveView {
 
 export interface CrApprovalEntry {
   step: string
+  email?: string
   role?: string
   approval_role?: string
   decision: string

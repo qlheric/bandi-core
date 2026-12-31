@@ -390,6 +390,9 @@ def approve_ac(
     _check_decision(decision)
     meaning = _check_signature_meaning(signature_meaning, decision)
     signer_name = _clean_signer_name(signer_display_name)
+    # D-077：驳回必须填写非空原因（与 approve_go_live 同口径，杜绝 comment_len=0 空驳回归档）
+    if decision == "rejected" and not str(comment or "").strip():
+        raise ApprovalError("comment_required", "驳回必须填写原因")
     lease_key = f"{engagement_id}:ac:{ac_id}:{snapshot_sha256}"
     new_id = _new_approval_id(ts)
     with store.portal_process_lock(data_dir):

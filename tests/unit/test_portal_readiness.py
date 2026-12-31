@@ -73,9 +73,12 @@ def _publish(data_dir: Path) -> str:
     return snapshots.publish_release(data_dir, "e1", published_by="fde@corp.com", now=NOW).sha256
 
 
-def _approve_ac(data_dir: Path, sha: str, ac_id: str, decision: str = "approved") -> None:
+def _approve_ac(data_dir: Path, sha: str, ac_id: str, decision: str = "approved", comment: str = "") -> None:
+    if decision == "rejected" and not comment:
+        comment = "验收项未闭环"
     approvals.approve_ac(data_dir, engagement_id="e1", ac_id=ac_id, actor_email=BIZ,
-                         actor_role=APPROVER, snapshot_sha256=sha, decision=decision, now=NOW)
+                         actor_role=APPROVER, snapshot_sha256=sha, decision=decision,
+                         comment=comment, now=NOW)
 
 
 def _go_live(data_dir: Path, sha: str, *, email: str, step: str, decision: str = "approved") -> None:

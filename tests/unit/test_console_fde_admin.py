@@ -559,7 +559,7 @@ def test_evidence_visibility_errors(srv, data_dir) -> None:
 # ---------------------------------------------------------------- 6. 源码静态守护
 
 def test_server_source_never_writes_invite_url_or_token_to_log() -> None:
-    src = (REPO_ROOT / "v2" / "console" / "fde_routes.py").read_text(encoding="utf-8")
+    src = (REPO_ROOT / "v2" / "console" / "fde_routes_portal_admin.py").read_text(encoding="utf-8")
     start = src.index("def serve_invite_issue(")
     end = src.index("__all__ =", start)
     block = src[start:end]

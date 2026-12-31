@@ -64,8 +64,9 @@ def _cmd_up(args: argparse.Namespace) -> int:
         child_env.setdefault("BANDI_STORAGE_BACKEND", "file")
         child_env.setdefault("BANDI_STRICT_CLOUD_DATA_LEVEL", "1")
         if not args.portal_only:
-            # D-037：solo 同端口模式下默认门户基址对齐当前监听端口，避免邀请链接硬编码 18087 错位
-            child_env.setdefault("BANDI_PORTAL_BASE_URL", f"http://{host}:{port}")
+            # D-037 / v4.3.3：solo 同端口模式下默认门户基址对齐当前监听端口，且不覆盖外部显式 PORTAL_PUBLIC_BASE_URL
+            if not str(child_env.get("PORTAL_PUBLIC_BASE_URL") or "").strip():
+                child_env.setdefault("BANDI_PORTAL_BASE_URL", f"http://{host}:{port}")
     else:
         from v2.fde import preflight as fde_preflight
 
