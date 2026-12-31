@@ -126,7 +126,18 @@
           "ac_digests": { "type": "object", "additionalProperties": { "type": "string" } },
           "stale_after_ard_revision": { "type": "boolean" },
           "stale_ac_ids": { "type": "array", "items": { "type": "string" } },
-          "unanchored_legacy_evidence": { "type": "boolean" }
+          "unanchored_legacy_evidence": { "type": "boolean" },
+          "fidelity": {
+            "type": "object",
+            "properties": {
+              "data_scale": { "type": "string", "enum": ["unknown", "synthetic_demo", "partial_sample", "full_prod_mirror"] },
+              "surface": { "type": "string", "enum": ["unknown", "unit", "api", "cold_browser", "real_schedule"] },
+              "time_regime": { "type": "string", "enum": ["unknown", "intraday", "post_market", "cross_regime", "n_a"] },
+              "dep_lock_verified": { "type": "boolean" },
+              "verified_by_runner": { "type": "boolean" },
+              "unverified_gaps": { "type": "array", "items": { "type": "string" } }
+            }
+          }
         }
       }
     },
@@ -649,6 +660,33 @@
         "rubrics_count": { "type": "integer", "minimum": 0 },
         "total_rubric_bytes": { "type": "integer", "minimum": 0 },
         "plugins": { "type": "array" }
+      }
+    },
+    "fidelity_summary": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "valid_evidence_count",
+        "missing_dimensions",
+        "honesty_banner_required"
+      ],
+      "properties": {
+        "schema_version": { "type": "string" },
+        "valid_evidence_count": { "type": "integer", "minimum": 0 },
+        "tagged_evidence_count": { "type": "integer", "minimum": 0 },
+        "runner_verified_count": { "type": "integer", "minimum": 0 },
+        "self_declared_only": { "type": "boolean" },
+        "has_full_prod_mirror": { "type": "boolean" },
+        "has_cold_browser": { "type": "boolean" },
+        "has_dep_lock_verified": { "type": "boolean" },
+        "observed_data_scales": { "type": "array", "items": { "type": "string" } },
+        "observed_surfaces": { "type": "array", "items": { "type": "string" } },
+        "observed_time_regimes": { "type": "array", "items": { "type": "string" } },
+        "self_declared_dimensions": { "type": "array", "items": { "type": "string" } },
+        "demo_only_evidence_ids": { "type": "array", "items": { "type": "string" } },
+        "explicit_unverified_gaps": { "type": "array", "items": { "type": "string" } },
+        "missing_dimensions": { "type": "array", "items": { "type": "string" } },
+        "honesty_banner_required": { "type": "boolean" }
       }
     }
   }

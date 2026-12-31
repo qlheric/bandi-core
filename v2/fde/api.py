@@ -39,6 +39,7 @@ from . import change_quota_realism as fde_quota_realism
 from . import context_ledger as fde_context_ledger
 from . import data_opportunity as fde_data_opp
 from . import eval_evidence as fde_eval_evidence
+from . import evidence_fidelity as fde_fidelity
 from . import events as fde_events
 from . import external_receipts as fde_ext_receipts
 from . import operate_patrol as fde_operate_patrol
@@ -798,4 +799,6 @@ def _engagement_detail_body(
         "ac_runs_summary": fde_ac_worker.summarize_ac_runs(data_dir, engagement_id),
         # v2.2：受控 Agent Plugin 挂载摘要（只读，未挂载时 status="none"，零破坏旧契约）
         "plugin_mount": plugin_mount_summary,
+        # v4.4 D-076/D-079：环境真伪缺口只读汇总（可选追加，严禁暴露给 Portal）
+        "fidelity_summary": fde_fidelity.summarize_fidelity_gaps(annotated_evidence),
     }

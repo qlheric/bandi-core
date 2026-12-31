@@ -193,6 +193,34 @@ export interface Ard {
 /** TASK-114：证据可见性（internal 仅 FDE 内部；client 进入白名单候选，需显式发布才对客户可见） */
 export type EvidenceVisibility = 'client' | 'internal'
 
+export interface EvidenceFidelity {
+  data_scale?: 'unknown' | 'synthetic_demo' | 'partial_sample' | 'full_prod_mirror' | string
+  surface?: 'unknown' | 'unit' | 'api' | 'cold_browser' | 'real_schedule' | string
+  time_regime?: 'unknown' | 'intraday' | 'post_market' | 'cross_regime' | 'n_a' | string
+  dep_lock_verified?: boolean
+  verified_by_runner?: boolean
+  unverified_gaps?: string[]
+}
+
+export interface FidelitySummary {
+  schema_version: string
+  valid_evidence_count: number
+  tagged_evidence_count: number
+  runner_verified_count: number
+  self_declared_only: boolean
+  has_full_prod_mirror: boolean
+  has_cold_browser: boolean
+  has_dep_lock_verified: boolean
+  observed_data_scales: string[]
+  observed_surfaces: string[]
+  observed_time_regimes: string[]
+  self_declared_dimensions?: string[]
+  demo_only_evidence_ids: string[]
+  explicit_unverified_gaps: string[]
+  missing_dimensions: string[]
+  honesty_banner_required: boolean
+}
+
 export interface Evidence {
   evidence_id: string
   engagement_id: string
@@ -210,6 +238,8 @@ export interface Evidence {
   stale_after_ard_revision?: boolean
   stale_ac_ids?: string[]
   unanchored_legacy_evidence?: boolean
+  /** v4.4 D-076/D-079：可选环境真伪元数据（严禁直接进入 Portal 旧快照） */
+  fidelity?: EvidenceFidelity
 }
 
 export interface GoLivePacket {
@@ -333,6 +363,8 @@ export interface EngagementDetail {
   ac_runs_summary?: AcRunsSummary
   /** v2.2：受控 Agent Plugin 挂载摘要（只读，未挂载时 status="none"） */
   plugin_mount?: PluginMountSummary
+  /** v4.4 D-076/D-079：项目级环境真伪缺口只读汇总（可选追加，严禁泄露至 Portal） */
+  fidelity_summary?: FidelitySummary
 }
 
 export interface PluginMountItem {

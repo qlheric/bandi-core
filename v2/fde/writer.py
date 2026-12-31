@@ -525,6 +525,8 @@ def record_evidence(
     sha256: str = "",
     visibility: str = "internal",
     actor: str = "fde@local",
+    fidelity: Mapping[str, Any] | None = None,
+    _runner_verified: bool = False,
 ) -> Evidence:
     """登记新证据（默认 internal；拒绝重复 ID；若已有 ARD 则校验 AC 存在并锚定 AC 内容摘要）。"""
     eid = _check_safe_id(engagement_id, "engagement_id")
@@ -538,6 +540,12 @@ def record_evidence(
         raise FdeWriteError("invalid", f"visibility 必须是 {EVIDENCE_VISIBILITIES}")
     if not isinstance(ac_ids, (list, tuple)) or not ac_ids:
         raise FdeWriteError("invalid", "ac_ids 至少关联 1 条 AC")
+    from .evidence_fidelity import normalize_fidelity
+
+    try:
+        clean_fidelity = normalize_fidelity(fidelity, verified_by_runner=bool(_runner_verified))
+    except ValueError as exc:
+        raise FdeWriteError("invalid", str(exc)) from exc
     clean_ac_ids: list[str] = []
     for i, item in enumerate(ac_ids):
         ac_id = _check_safe_id(item, f"ac_ids[{i}]")
@@ -573,6 +581,7 @@ def record_evidence(
             visibility=vis,
             ard_version=ard_ver,
             ac_digests=ac_digests,
+            fidelity=clean_fidelity,
         )
         from . import pg_repository as fde_pg_repo
 
@@ -629,6 +638,7 @@ def invalidate_evidence(
             visibility=ev.visibility,
             ard_version=ev.ard_version,
             ac_digests=dict(ev.ac_digests),
+            fidelity=dict(ev.fidelity),
         )
         store.save_evidence(Path(data_dir), updated)
         # v0.7 P1-5：锁内同步事件账，若追加失败立即回滚原证据状态

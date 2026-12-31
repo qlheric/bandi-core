@@ -58,6 +58,11 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_ev.add_argument("--kind", required=True)
     p_ev.add_argument("--ref", required=True)
     p_ev.add_argument("--sha256", default="")
+    p_ev.add_argument("--fidelity-scale", default="", choices=("", "unknown", "synthetic_demo", "partial_sample", "full_prod_mirror"))
+    p_ev.add_argument("--fidelity-surface", default="", choices=("", "unknown", "unit", "api", "cold_browser", "real_schedule"))
+    p_ev.add_argument("--fidelity-regime", default="", choices=("", "unknown", "intraday", "post_market", "cross_regime", "n_a"))
+    p_ev.add_argument("--dep-lock-verified", action="store_true", default=False)
+    p_ev.add_argument("--unverified-gap", action="append", default=[])
 
     p_inv = sub.add_parser("evidence-invalidate", parents=[common], help="作废既有 Evidence（不删文件）")
     p_inv.add_argument("engagement")
@@ -270,6 +275,21 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
         return 0
 
     if cmd == "evidence-add":
+        fidelity_payload: dict[str, Any] | None = None
+        if (
+            getattr(args, "fidelity_scale", "")
+            or getattr(args, "fidelity_surface", "")
+            or getattr(args, "fidelity_regime", "")
+            or bool(getattr(args, "dep_lock_verified", False))
+            or bool(getattr(args, "unverified_gap", None))
+        ):
+            fidelity_payload = {
+                "data_scale": getattr(args, "fidelity_scale", "") or "unknown",
+                "surface": getattr(args, "fidelity_surface", "") or "unknown",
+                "time_regime": getattr(args, "fidelity_regime", "") or "unknown",
+                "dep_lock_verified": bool(getattr(args, "dep_lock_verified", False)),
+                "unverified_gaps": list(getattr(args, "unverified_gap", None) or ()),
+            }
         ev = fde_writer.record_evidence(
             data_dir,
             args.engagement,
@@ -278,6 +298,7 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             kind=args.kind,
             ref=args.ref,
             sha256=args.sha256,
+            fidelity=fidelity_payload,
         )
         emit({"evidence": ev.as_dict()}, as_json, f"已登记 Evidence {ev.evidence_id}（visibility=internal）")
         return 0

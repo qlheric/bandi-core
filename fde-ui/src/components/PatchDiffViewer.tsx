@@ -211,19 +211,21 @@ export function PatchDiffViewer({
     }
   }, [engagementId, runId])
 
-  const copySha = (sha: string) => {
+  const copyText = (text: string, label: string, preview = '') => {
     if (!navigator.clipboard) {
-      onNotify?.('info', '浏览器未开启剪贴板权限，请手动复制补丁 SHA-256。')
+      onNotify?.('info', `浏览器未开启剪贴板权限，请手动复制${label}。`)
       return
     }
     navigator.clipboard
-      .writeText(sha)
-      .then(() => onNotify?.('ok', `已复制补丁指纹 ${sha.slice(0, 12)}…`))
+      .writeText(text)
+      .then(() => onNotify?.('ok', preview ? `已复制${label} ${preview}` : `已复制${label}`))
       .catch((clipErr: unknown) => {
         console.warn('[bandi-patch] clipboard copy failed:', clipErr)
-        onNotify?.('info', '无法写入剪贴板，请手动复制补丁指纹。')
+        onNotify?.('info', `无法写入剪贴板，请手动复制${label}。`)
       })
   }
+
+  const copySha = (sha: string) => copyText(sha, '补丁指纹', `${sha.slice(0, 12)}…`)
 
   const onExportHandoffPack = async () => {
     if (exporting || !patch || !sodApproved) return
@@ -315,6 +317,9 @@ export function PatchDiffViewer({
     setShowTakeover(next)
   }
 
+  const gitDryRunHint = handoffResult
+    ? `bandi apply-pack ${handoffResult.filename} --target-repo <repo> --git-branch bandi/${runId} --worktree ../wt-${runId} --dry-run --json`
+    : ''
   const gitApplyHint = handoffResult
     ? `bandi apply-pack ${handoffResult.filename} --target-repo <repo> --git-branch bandi/${runId} --worktree ../wt-${runId}`
     : ''
@@ -387,8 +392,27 @@ export function PatchDiffViewer({
             <code>{handoffResult.zip_sha256.slice(0, 14)}…</code>）· 断网独立验真：
             <code>bandi-edge verify-patch-pack {handoffResult.filename}</code>
           </div>
+          <div className="mt-xs" data-testid="patch-git-dryrun-hint">
+            先跑只读预检（零改文件）：<code>{gitDryRunHint}</code>{' '}
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => copyText(gitDryRunHint, '预检命令')}
+              data-testid="patch-copy-dryrun-btn"
+            >
+              复制预检命令
+            </button>
+          </div>
           <div className="mt-xs" data-testid="patch-git-apply-hint">
-            Git 隔离分支一键落地（防钩子 RCE + 自动回滚）：<code>{gitApplyHint}</code>
+            Git 隔离分支一键落地（防钩子 RCE + 自动回滚）：<code>{gitApplyHint}</code>{' '}
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => copyText(gitApplyHint, '落地命令')}
+              data-testid="patch-copy-apply-btn"
+            >
+              复制落地命令
+            </button>
           </div>
         </div>
       )}

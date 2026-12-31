@@ -200,6 +200,10 @@ def load_evidence(data_dir: Path, engagement_id: str, evidence_id: str) -> Evide
     if "ac_digests" in data:
         raw_digests = data.get("ac_digests")
         data["ac_digests"] = dict(raw_digests) if isinstance(raw_digests, dict) else {}
+    if "fidelity" in data:
+        from .evidence_fidelity import load_fidelity_compat
+
+        data["fidelity"] = load_fidelity_compat(data.get("fidelity"))
     return Evidence(**data)
 
 

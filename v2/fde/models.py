@@ -134,6 +134,8 @@ class Evidence:
     # v0.7 P0-5：登记证据时锚定的 ARD 版本与逐条 AC 内容摘要（向后兼容旧数据默认空）
     ard_version: int = 0
     ac_digests: dict[str, str] = field(default_factory=dict)
+    # v4.4 D-076/D-079：环境真伪元数据标签（向后兼容旧数据默认空 dict）
+    fidelity: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _require(bool(self.evidence_id.strip()), "evidence_id 不能为空")
@@ -142,6 +144,11 @@ class Evidence:
         _require(bool(self.kind.strip()), "kind 不能为空")
         _require(bool(self.ref.strip()), "ref 不能为空")
         _require(self.visibility in EVIDENCE_VISIBILITIES, f"visibility 必须是 {EVIDENCE_VISIBILITIES}")
+        if self.fidelity:
+            from .evidence_fidelity import validate_stored_fidelity
+
+            validated = validate_stored_fidelity(self.fidelity)
+            object.__setattr__(self, "fidelity", validated)
 
     @property
     def valid(self) -> bool:
@@ -156,6 +163,7 @@ class Evidence:
         payload = asdict(self)
         payload["ac_ids"] = list(self.ac_ids)
         payload["ac_digests"] = dict(self.ac_digests)
+        payload["fidelity"] = dict(self.fidelity)
         return payload
 
 

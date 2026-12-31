@@ -459,6 +459,7 @@ def promote_ac_run_to_evidence(
     actor: str = "fde@local",
     evidence_id: str = "",
     kind: str = "report",
+    fidelity: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """fail-closed 晋升：核验双哈希、产物字节哈希、events.jsonl 最新批准事件与复核人一致，且崩溃可幂等恢复。"""
     eid = store.validate_safe_id(engagement_id, "engagement_id")
@@ -535,6 +536,37 @@ def promote_ac_run_to_evidence(
             f"builder={record['builder_agent_id']} reviewer={rev.get('reviewer_agent_id')} {ver_tag}]"
         )
 
+    # v4.4 D-076（三方会审加固）：仅当 Tier-1 沙箱测试实跑通过且声明未超出单元测试边界时才标注
+    # verified_by_runner=True；deterministic_workspace_check（仅文件枚举）及超出 Tier-1 证明边界的
+    # 高规格声明（full_prod_mirror/cold_browser/dep_lock_verified）均如实降级为人工自述（False）
+    from . import evidence_fidelity as fde_fidelity
+
+    patch_meta = record.get("patch_proposal") if isinstance(record.get("patch_proposal"), Mapping) else {}
+    t1_rep = patch_meta.get("tier1_report") if isinstance(patch_meta.get("tier1_report"), Mapping) else {}
+    tier1_passed = bool(t1_rep.get("passed")) or str(t1_rep.get("status") or "").lower() == "passed"
+    merged_fidelity: dict[str, Any] | None = None
+    if fidelity is not None:
+        if not isinstance(fidelity, Mapping):
+            raise AcWorkerError("invalid", "fidelity 必须是对象")
+        merged_fidelity = dict(fidelity)
+    elif tier1_passed:
+        merged_fidelity = {}
+    runner_verified = False
+    if tier1_passed and merged_fidelity is not None:
+        try:
+            checked_fid = fde_fidelity.normalize_fidelity(merged_fidelity, verified_by_runner=False)
+        except ValueError as exc:
+            raise AcWorkerError("invalid", str(exc)) from exc
+        claims_beyond_tier1 = (
+            checked_fid.get("data_scale") in ("partial_sample", "full_prod_mirror")
+            or checked_fid.get("surface") in ("api", "cold_browser", "real_schedule")
+            or bool(checked_fid.get("dep_lock_verified"))
+        )
+        if not claims_beyond_tier1:
+            runner_verified = True
+            if not checked_fid.get("surface") or checked_fid.get("surface") == "unknown":
+                merged_fidelity["surface"] = "unit"
+
     ev_dict: dict[str, Any]
     try:
         ev = fde_writer.record_evidence(
@@ -547,6 +579,8 @@ def promote_ac_run_to_evidence(
             sha256=art_sha,
             visibility="internal",
             actor=clean_actor,
+            fidelity=merged_fidelity,
+            _runner_verified=runner_verified,
         )
         ev_dict = ev.as_dict()
     except fde_writer.FdeWriteError as exc:

@@ -25,6 +25,7 @@ _DATA_LEVELS: tuple[str, ...] = ("L1", "L2", "L3")
 _EXECUTION_MODES: tuple[str, ...] = (
     "deterministic_workspace_check",
     "local_readonly_loop",
+    "local_patch_proposal",
     "external_cli_receipt",
 )
 _REVIEW_DECISIONS: tuple[str, ...] = ("approved", "rejected")
@@ -100,6 +101,11 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_ad.add_argument("--workspace", default="")
     p_ad.add_argument("--search-query", default="")
     p_ad.add_argument("--pin-agent", default="")
+    p_ad.add_argument("--patch-file", default="", help="local_patch_proposal 模式补丁文件（JSON 或 SEARCH/REPLACE 文本）")
+    p_ad.add_argument("--docker", action="store_true", default=False, help="开启 Tier-1 断网 Docker 隔离测试")
+    p_ad.add_argument("--docker-runner", default="unittest")
+    p_ad.add_argument("--test-target", action="append", default=[])
+    p_ad.add_argument("--max-repair-rounds", type=int, default=2)
     p_ad.add_argument("--receipt-file", default="", help="external_cli_receipt 模式（仅 L1）传入 JSON 回执文件")
     p_ad.add_argument("--actor", default="fde@local")
 
@@ -124,6 +130,11 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_ap.add_argument("run_id")
     p_ap.add_argument("--evidence-id", default="")
     p_ap.add_argument("--kind", default="report")
+    p_ap.add_argument("--fidelity-scale", default="", choices=("", "unknown", "synthetic_demo", "partial_sample", "full_prod_mirror"))
+    p_ap.add_argument("--fidelity-surface", default="", choices=("", "unknown", "unit", "api", "cold_browser", "real_schedule"))
+    p_ap.add_argument("--fidelity-regime", default="", choices=("", "unknown", "intraday", "post_market", "cross_regime", "n_a"))
+    p_ap.add_argument("--dep-lock-verified", action="store_true", default=False)
+    p_ap.add_argument("--unverified-gap", action="append", default=[])
     p_ap.add_argument("--actor", default="fde@local")
 
     p_js = sub.add_parser("ac-job-start", parents=[common], help="异步投递 AC 级 AI 员工有界后台作业（Phase 3）")
@@ -269,6 +280,11 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
         ext_rec = None
         if args.receipt_file:
             ext_rec = json.loads(Path(args.receipt_file).read_text(encoding="utf-8"))
+        patch_edits = None
+        if getattr(args, "patch_file", ""):
+            from v2.bandi_cli_harness import parse_patch_edits_input
+
+            patch_edits = parse_patch_edits_input(Path(args.patch_file).read_text(encoding="utf-8"))
         res = fde_ac_worker.dispatch_ac_run(
             data_dir,
             args.engagement,
@@ -281,14 +297,19 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             pinned_agent_id=args.pin_agent,
             external_receipt=ext_rec,
             actor=args.actor,
+            patch_edits=patch_edits,
+            run_docker_tests=bool(getattr(args, "docker", False)),
+            docker_runner=str(getattr(args, "docker_runner", "unittest") or "unittest"),
+            docker_test_targets=list(getattr(args, "test_target", None) or ()),
+            max_repair_rounds=int(getattr(args, "max_repair_rounds", 2)),
         )
         r = res["ac_run"]
         emit(
             res,
             as_json,
-            f"AC 派单完成 {r['run_id']}（ac={r['ac_id']}, agent={r['builder_agent_id']}, ctx={r['context_sha256'][:12]}, sha={r['artifact_sha256'][:12]}）",
+            f"AC 派单完成 {r['run_id']}（ac={r['ac_id']}, status={r['status']}, agent={r['builder_agent_id']}, ctx={r['context_sha256'][:12]}, sha={r['artifact_sha256'][:12]}）",
         )
-        return 0
+        return 0 if str(r.get("status") or "") == "completed" else 2
 
     if cmd == "ac-review":
         res = fde_ac_worker.review_ac_run(
@@ -327,6 +348,21 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
         return 0
 
     if cmd == "ac-promote":
+        fidelity_payload: dict[str, Any] | None = None
+        if (
+            getattr(args, "fidelity_scale", "")
+            or getattr(args, "fidelity_surface", "")
+            or getattr(args, "fidelity_regime", "")
+            or bool(getattr(args, "dep_lock_verified", False))
+            or bool(getattr(args, "unverified_gap", None))
+        ):
+            fidelity_payload = {
+                "data_scale": getattr(args, "fidelity_scale", "") or "unknown",
+                "surface": getattr(args, "fidelity_surface", "") or "unknown",
+                "time_regime": getattr(args, "fidelity_regime", "") or "unknown",
+                "dep_lock_verified": bool(getattr(args, "dep_lock_verified", False)),
+                "unverified_gaps": list(getattr(args, "unverified_gap", None) or ()),
+            }
         res = fde_ac_worker.promote_ac_run_to_evidence(
             data_dir,
             args.engagement,
@@ -334,6 +370,7 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             actor=args.actor,
             evidence_id=args.evidence_id,
             kind=args.kind,
+            fidelity=fidelity_payload,
         )
         emit(
             res,

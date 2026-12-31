@@ -83,9 +83,9 @@ REPORT_FIELDS: tuple[str, ...] = (
     "summary",
 )
 
-#: 旧 Evidence 允许字段（与 models.Evidence 字段对齐；v0.7 含 ard_version / ac_digests）
+#: 旧 Evidence 允许字段（与 models.Evidence 字段对齐；v0.7 含 ard_version / ac_digests；v4.4 含 fidelity）
 _LEGACY_REQUIRED = frozenset({"evidence_id", "engagement_id", "ac_ids", "kind", "ref"})
-_LEGACY_OPTIONAL = frozenset({"sha256", "invalidated_by", "visibility", "created_at", "ard_version", "ac_digests"})
+_LEGACY_OPTIONAL = frozenset({"sha256", "invalidated_by", "visibility", "created_at", "ard_version", "ac_digests", "fidelity"})
 _LEGACY_ALLOWED = _LEGACY_REQUIRED | _LEGACY_OPTIONAL
 _VISIBILITIES = ("internal", "client")
 
@@ -175,6 +175,9 @@ def _validate_legacy(payload: dict[str, Any], engagement_id: str) -> str | None:
         isinstance(k, str) and isinstance(v, str) for k, v in ac_digests.items()
     ):
         return "invalid_evidence"
+    fidelity = payload.get("fidelity", {})
+    if not isinstance(fidelity, dict):
+        return "invalid_evidence"
     # 等价校验：走 models.Evidence 构造，与旧域对象口径对齐（不落盘）
     try:
         models.Evidence(
@@ -186,6 +189,7 @@ def _validate_legacy(payload: dict[str, Any], engagement_id: str) -> str | None:
             sha256=payload.get("sha256", ""),
             invalidated_by=payload.get("invalidated_by", ""),
             visibility=visibility,
+            fidelity=dict(fidelity),
             **({"created_at": created_at} if created_at is not None else {}),
         )
     except (TypeError, ValueError, AttributeError):

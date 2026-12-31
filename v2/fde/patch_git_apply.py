@@ -93,7 +93,7 @@ def validate_safe_git_branch_name(branch: str) -> str:
     return clean
 
 
-def _build_isolated_git_env(empty_global_cfg: Path) -> dict[str, str]:
+def _build_isolated_git_env(empty_global_cfg: Path, *, optional_locks: bool = True) -> dict[str, str]:
     """构建剥离全部外部 `GIT_*` 注入变量的最小安全 Git 子进程环境。"""
     safe_env: dict[str, str] = {}
     for k in _SAFE_HOST_ENV_KEYS:
@@ -105,7 +105,35 @@ def _build_isolated_git_env(empty_global_cfg: Path) -> dict[str, str]:
     safe_env["GIT_CONFIG_NOSYSTEM"] = "1"
     safe_env["GIT_CONFIG_GLOBAL"] = str(empty_global_cfg)
     safe_env["GIT_TERMINAL_PROMPT"] = "0"
+    if not optional_locks:
+        safe_env["GIT_OPTIONAL_LOCKS"] = "0"
     return safe_env
+
+
+def _git_read_head_blob(
+    repo_dir: Path,
+    rel: str,
+    *,
+    env: Mapping[str, str],
+    timeout_s: float = 30.0,
+) -> bytes | None:
+    """只读读取 `HEAD:<rel>` 原始字节（不做文本换行归一化，不存在返回 None）。"""
+    git_bin = shutil.which("git")
+    if not git_bin:
+        raise PatchGitApplyError("git_unavailable", "宿主机未找到 git 可执行文件")
+    cmd = [git_bin, *_SAFE_GIT_ARGS, "cat-file", "-p", f"HEAD:{rel}"]
+    try:
+        return subprocess.check_output(
+            cmd,
+            cwd=str(repo_dir),
+            env=dict(env),
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_s,
+        )
+    except subprocess.CalledProcessError:
+        return None
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PatchGitApplyError("git_error", f"读取 HEAD 基准对象失败：{type(exc).__name__}") from None
 
 
 def _git_run(
@@ -522,8 +550,171 @@ def apply_patch_handoff_pack_to_git(
         shutil.rmtree(tmp_stage, ignore_errors=True)
 
 
+def dry_run_apply_patch_handoff_pack(
+    pack_zip: Path | str,
+    target_repo: Path | str,
+    *,
+    git_branch: str,
+    worktree_dir: Path | str | None = None,
+    prefer_rust: bool = True,
+) -> dict[str, Any]:
+    """只读预检离线补丁交接包落地条件（验签 + 补丁头 + .git/config 扫描 + 分支/干净度 + 基准 SHA + git apply --check），
+    对目标仓库保持零字节修改与零分支创建。"""
+    pack_path = Path(pack_zip).resolve()
+    if not pack_path.is_file():
+        raise PatchGitApplyError("not_found", f"补丁交接包不存在：{pack_path}")
+    repo_root = Path(target_repo).resolve()
+    if not repo_root.is_dir():
+        raise PatchGitApplyError("not_found", f"目标 Git 仓库目录不存在：{repo_root}")
+    clean_branch = validate_safe_git_branch_name(git_branch)
+
+    verify_res = patch_handoff_pack.verify_patch_handoff_pack(pack_path, prefer_rust=prefer_rust)
+    if not verify_res.get("ok"):
+        raise PatchGitApplyError(
+            "verification_failed",
+            f"补丁交接包离线验签未通过，已阻断预检：{verify_res.get('error') or verify_res.get('errors')}",
+        )
+
+    with zipfile.ZipFile(pack_path, "r") as zf:
+        patch_bytes = zf.read("patch.diff")
+        manifest = json.loads(zf.read("patch-manifest.json").decode("utf-8"))
+    actual_patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+    if actual_patch_sha != str(manifest.get("patch_sha256") or ""):
+        raise PatchGitApplyError("integrity_error", "patch.diff SHA-256 与 manifest 不一致")
+    diff_ok, diff_paths, diff_err = patch_handoff_pack.extract_unified_diff_paths(
+        patch_bytes.decode("utf-8", errors="replace")
+    )
+    if not diff_ok:
+        raise PatchGitApplyError("integrity_error", f"patch.diff 含不安全或非法头：{diff_err}")
+    file_hashes = manifest.get("file_hashes")
+    if not isinstance(file_hashes, dict) or not file_hashes or set(diff_paths) != set(file_hashes.keys()):
+        raise PatchGitApplyError("integrity_error", "manifest file_hashes 与 patch.diff 路径不一致")
+
+    tmp_stage = Path(tempfile.mkdtemp(prefix="bandi-git-dryrun-")).resolve()
+    empty_global_cfg = tmp_stage / "empty.gitconfig"
+    empty_global_cfg.write_text("", encoding="utf-8")
+    # 强制 GIT_OPTIONAL_LOCKS=0，确保 git status / rev-parse / apply --check 绝不刷新 .git/index
+    git_env = _build_isolated_git_env(empty_global_cfg, optional_locks=False)
+    use_worktree = worktree_dir is not None and str(worktree_dir).strip() != ""
+    wt_path: Path | None = None
+    try:
+        in_wt_ok, in_wt_out = _git_run(repo_root, ["rev-parse", "--is-inside-work-tree"], env=git_env, check=False)
+        if not in_wt_ok or in_wt_out.strip().lower() != "true":
+            raise PatchGitApplyError("not_git_repo", f"目标目录不是有效 Git 仓库：{repo_root}")
+        _assert_safe_repo_git_config(repo_root, git_env)
+
+        _, head_out = _git_run(repo_root, ["rev-parse", "HEAD"], env=git_env)
+        head_sha = head_out.strip()
+        branch_exists, _ = _git_run(
+            repo_root, ["show-ref", "--verify", "--quiet", f"refs/heads/{clean_branch}"], env=git_env, check=False
+        )
+        if branch_exists:
+            raise PatchGitApplyError("branch_exists", f"目标分支 {clean_branch} 已存在，拒绝覆盖")
+
+        if use_worktree:
+            wt_path = Path(worktree_dir).resolve()  # type: ignore[arg-type]
+            if wt_path.exists():
+                raise PatchGitApplyError("worktree_exists", f"隔离 worktree 目标路径已存在，拒绝覆盖：{wt_path}")
+            if wt_path == repo_root or wt_path.is_relative_to(repo_root):
+                raise PatchGitApplyError("unsafe_worktree", "隔离 worktree 目录不可嵌套在目标仓库内部")
+        else:
+            _, dirty_out = _git_run(repo_root, ["status", "--porcelain"], env=git_env)
+            if dirty_out.strip():
+                raise PatchGitApplyError(
+                    "dirty_worktree",
+                    "目标 Git 仓库存在未提交改动，拒绝原地建分支应用（请先清理或改用 --worktree <隔离目录>）",
+                )
+
+        # --worktree 模式在临时隔离目录提取 HEAD 原始对象做校验，与真实 worktree add <HEAD> 行为 100% 同构且零改动主仓
+        check_root = repo_root
+        if use_worktree:
+            check_root = tmp_stage / "head_stage"
+            check_root.mkdir(parents=True, exist_ok=True)
+            _git_run(check_root, ["init", "-q"], env=git_env)
+
+        eol_adapted_files: dict[str, str] = {}
+        for rel, meta in sorted(file_hashes.items()):
+            if not patch_handoff_pack._is_safe_rel_path(rel) or not isinstance(meta, dict):
+                raise PatchGitApplyError("integrity_error", f"manifest 条目非法：{rel}")
+            exp_base = str(meta.get("base_sha256") or "").strip().lower()
+            exp_after = str(meta.get("expected_after_sha256") or "").strip().lower()
+            if (not exp_base and not exp_after) or (exp_base and not _SHA256_RE.match(exp_base)) or (exp_after and not _SHA256_RE.match(exp_after)):
+                raise PatchGitApplyError("integrity_error", f"file_hashes 指纹非法：{rel}")
+            if use_worktree:
+                head_blob = _git_read_head_blob(repo_root, rel, env=git_env)
+                staged_file = _assert_safe_target_file(check_root, rel)
+                if exp_base:
+                    if head_blob is None:
+                        raise PatchGitApplyError("base_drift", f"目标文件在 HEAD 中缺失：{rel}")
+                    staged_file.parent.mkdir(parents=True, exist_ok=True)
+                    staged_file.write_bytes(head_blob)
+                    got_base = hashlib.sha256(head_blob).hexdigest()
+                    if got_base != exp_base:
+                        adapted_eol = ""
+                        if b"\x00" not in head_blob:
+                            if hashlib.sha256(_flip_eol_bytes(head_blob)).hexdigest() == exp_base:
+                                adapted_eol = "crlf" if b"\r\n" in head_blob else "lf"
+                            else:
+                                # 同步对齐真实 worktree 应用的 Windows 混合行尾兜底逻辑
+                                repo_src = _assert_safe_target_file(repo_root, rel)
+                                if repo_src.is_file():
+                                    repo_raw = repo_src.read_bytes()
+                                    if (
+                                        b"\x00" not in repo_raw
+                                        and hashlib.sha256(repo_raw).hexdigest() == exp_base
+                                        and repo_raw.replace(b"\r\n", b"\n") == head_blob.replace(b"\r\n", b"\n")
+                                    ):
+                                        adapted_eol = "crlf" if b"\r\n" in head_blob else "lf"
+                        if not adapted_eol:
+                            raise PatchGitApplyError("base_drift", f"文件 {rel} 基线哈希漂移（{got_base[:12]} != {exp_base[:12]}）")
+                        eol_adapted_files[rel] = adapted_eol
+                elif head_blob is not None:
+                    raise PatchGitApplyError("base_drift", f"新增目标文件在 HEAD 中已存在：{rel}")
+            else:
+                resolved = _assert_safe_target_file(repo_root, rel)
+                if exp_base:
+                    if not resolved.is_file():
+                        raise PatchGitApplyError("base_drift", f"目标文件缺失：{rel}")
+                    got_base = _sha256_file(resolved)
+                    if got_base != exp_base:
+                        raw_base = resolved.read_bytes()
+                        adapted_eol = ""
+                        if b"\x00" not in raw_base and hashlib.sha256(_flip_eol_bytes(raw_base)).hexdigest() == exp_base:
+                            adapted_eol = "crlf" if b"\r\n" in raw_base else "lf"
+                        if not adapted_eol:
+                            raise PatchGitApplyError("base_drift", f"文件 {rel} 基线哈希漂移（{got_base[:12]} != {exp_base[:12]}）")
+                        eol_adapted_files[rel] = adapted_eol
+                elif resolved.exists():
+                    raise PatchGitApplyError("base_drift", f"新增目标文件已存在：{rel}")
+
+        patch_file = tmp_stage / "patch.diff"
+        if eol_adapted_files:
+            patch_file.write_bytes(_align_patch_eol_for_files(patch_bytes.decode("utf-8"), eol_adapted_files).encode("utf-8"))
+        else:
+            patch_file.write_bytes(patch_bytes)
+        _git_run(check_root, ["apply", "--whitespace=nowarn", "--check", str(patch_file)], env=git_env)
+
+        return {
+            "ok": True,
+            "dry_run": True,
+            "mutated_target_repo": False,
+            "schema_version": "bandi-git-apply-dry-run/1.0",
+            "git_branch": clean_branch,
+            "worktree_dir": str(wt_path) if use_worktree and wt_path is not None else "",
+            "isolated_worktree": bool(use_worktree),
+            "base_commit": head_sha,
+            "patch_sha256": actual_patch_sha,
+            "planned_files": sorted(file_hashes.keys()),
+            "eol_adapted_files": dict(sorted(eol_adapted_files.items())),
+            "verification_engine": str(verify_res.get("engine") or "python_fallback"),
+        }
+    finally:
+        shutil.rmtree(tmp_stage, ignore_errors=True)
+
+
 __all__ = [
     "PatchGitApplyError",
     "validate_safe_git_branch_name",
+    "dry_run_apply_patch_handoff_pack",
     "apply_patch_handoff_pack_to_git",
 ]

@@ -783,6 +783,12 @@ def build_a2a_agent_card(origin: str) -> dict[str, Any]:
                 "tags": ["readonly", "governance", "fde"],
             },
             {
+                "id": "active_harness_next_action",
+                "name": "主动式交付状态驱动下一步查询",
+                "description": "只读派生当前 10 阶段交付进度、下一步可执行 bandi 命令、产物契约与环境真伪缺口。",
+                "tags": ["readonly", "harness", "fidelity"],
+            },
+            {
                 "id": "edge_pii_and_sandbox_inspect",
                 "name": "离线 PII/CSV/SQLite/Git/WASM 隔离预检",
                 "description": "在严格路径囚禁与策略钳制下运行只读边缘检查与确定性 WASM 沙箱。",
@@ -883,6 +889,23 @@ def build_mcp_tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "engagement_id": {"type": "string", "description": "目标项目 ID"},
+                },
+                "required": ["engagement_id"],
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        },
+        {
+            "name": "bandi_next_action",
+            "description": (
+                "主动式 Bandi Harness 纯只读状态机查询：返回当前项目 10 阶段交付位置、"
+                "阻塞项、下一步必做动作、所需产物契约、缺失的环境真伪维度与可执行 bandi CLI 命令。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "engagement_id": {"type": "string", "description": "目标项目 ID"},
+                    "workspace": {"type": "string", "description": "可选目标工作区路径（用于生成可执行命令提示）"},
                 },
                 "required": ["engagement_id"],
                 "additionalProperties": False,
@@ -1150,6 +1173,17 @@ def handle_mcp_jsonrpc(
         try:
             if tool_name == "bandi_engagement_health_summary":
                 structured = _run_engagement_health_summary(Path(data_dir), eid)
+            elif tool_name == "bandi_next_action":
+                from . import harness_driver as fde_harness_mod
+
+                try:
+                    structured = fde_harness_mod.derive_next_action(
+                        Path(data_dir),
+                        eid,
+                        workspace=str(raw_args.get("workspace") or "").strip(),
+                    )
+                except fde_harness_mod.HarnessDriverError as exc:
+                    raise fde_mcp_host.McpReadonlyError(exc.code, str(exc)) from None
             elif tool_name == "bandi_propose_delivery_action":
                 if not actor.can_write:
                     otel_genai_metrics.METRICS.record_mcp_tool(

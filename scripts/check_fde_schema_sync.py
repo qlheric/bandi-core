@@ -126,6 +126,7 @@ def check_schema_sync(repo_root: Path) -> dict[str, Any]:
         "context_ledger",
         "ac_runs_summary",
         "plugin_mount",
+        "fidelity_summary",
     }
     leaked_portal = sorted(portal_forbidden & portal_view_fields)
     if leaked_portal:
@@ -142,6 +143,7 @@ def check_schema_sync(repo_root: Path) -> dict[str, Any]:
         "context_ledger": "ContextLedgerSummary",
         "ac_runs_summary": "AcRunsSummary",
         "plugin_mount": "PluginMountSummary",
+        "fidelity_summary": "FidelitySummary",
     }
     leaked_into_required = sorted(set(optional_subdomains.keys()) & schema_required)
     if leaked_into_required:

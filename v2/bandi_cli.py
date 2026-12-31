@@ -494,19 +494,33 @@ def _cmd_apply_pack(args: argparse.Namespace) -> int:
     from v2.fde import patch_git_apply
 
     try:
-        res = patch_git_apply.apply_patch_handoff_pack_to_git(
-            Path(args.pack_zip),
-            Path(args.target_repo),
-            git_branch=str(args.git_branch or ""),
-            worktree_dir=Path(args.worktree) if str(args.worktree or "").strip() else None,
-            prefer_rust=True,
-        )
+        if bool(getattr(args, "dry_run", False)):
+            res = patch_git_apply.dry_run_apply_patch_handoff_pack(
+                Path(args.pack_zip),
+                Path(args.target_repo),
+                git_branch=str(args.git_branch or ""),
+                worktree_dir=Path(args.worktree) if str(args.worktree or "").strip() else None,
+                prefer_rust=True,
+            )
+        else:
+            res = patch_git_apply.apply_patch_handoff_pack_to_git(
+                Path(args.pack_zip),
+                Path(args.target_repo),
+                git_branch=str(args.git_branch or ""),
+                worktree_dir=Path(args.worktree) if str(args.worktree or "").strip() else None,
+                prefer_rust=True,
+            )
     except patch_git_apply.PatchGitApplyError as exc:
         err = {"ok": False, "code": exc.code, "message": str(exc)}
         print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi apply-pack] 失败 ({exc.code}): {exc}")
         return 2
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif res.get("dry_run"):
+        print(
+            f"[bandi apply-pack --dry-run] OK branch={res['git_branch']} "
+            f"planned_files={len(res['planned_files'])} engine={res['verification_engine']} mutated=False"
+        )
     else:
         print(
             f"[bandi apply-pack] OK branch={res['git_branch']} "
@@ -604,7 +618,66 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_ap.add_argument("--target-repo", required=True, help="目标 Git 仓库目录")
     p_ap.add_argument("--git-branch", required=True, help="新建目标分支名（绝不覆盖已有分支）")
     p_ap.add_argument("--worktree", default="", help="可选隔离 Git Worktree 路径（主工作区 0 字节改动）")
+    p_ap.add_argument("--dry-run", action="store_true", default=False, help="只读预检（离线验签 + 安全配置 + 分支/基线核验，零字节修改）")
     p_ap.add_argument("--json", action="store_true", default=False)
+
+    p_next = sub.add_parser("next", help="主动式交付状态机只读查询：输出当前阶段、下一步命令、产物契约与环境真伪缺口")
+    p_next.add_argument("--engagement", required=True, help="目标 Engagement ID")
+    p_next.add_argument("--data-dir", default="")
+    p_next.add_argument("--workspace", default="", help="可选目标工作区路径（用于填充推荐命令）")
+    p_next.add_argument("--json", action="store_true", default=False)
+
+    p_del = sub.add_parser("deliver", help="原生 AC 交付投递：将补丁文件或确定性检查送入隔离沙箱验真")
+    p_del.add_argument("--engagement", required=True)
+    p_del.add_argument("--ac", required=True, help="目标 AC ID")
+    p_del.add_argument("--data-dir", default="")
+    p_del.add_argument("--mode", default="", choices=("", "deterministic_workspace_check", "local_readonly_loop", "local_patch_proposal", "external_cli_receipt"))
+    p_del.add_argument("--role", default="builder")
+    p_del.add_argument("--instruction", default="")
+    p_del.add_argument("--workspace", default="")
+    p_del.add_argument("--patch-file", default="", help="JSON 数组/对象或 SEARCH/REPLACE 补丁文件路径")
+    p_del.add_argument("--receipt-file", default="", help="external_cli_receipt 模式回执 JSON 文件")
+    p_del.add_argument("--pin-agent", default="")
+    p_del.add_argument("--docker", action="store_true", default=False, help="开启 Tier-1 断网 Docker 隔离测试")
+    p_del.add_argument("--docker-runner", default="unittest")
+    p_del.add_argument("--test-target", action="append", default=[])
+    p_del.add_argument("--max-repair-rounds", type=int, default=2)
+    p_del.add_argument("--allow-test-file-edits", action="store_true", default=False)
+    p_del.add_argument("--actor", default="fde-cli@local")
+    p_del.add_argument("--json", action="store_true", default=False)
+
+    p_tk = sub.add_parser("takeover", help="原生 HITL 接管失败补丁或异构模型升级续跑（零信用继承 + 四眼 SoD）")
+    p_tk.add_argument("--engagement", required=True)
+    p_tk.add_argument("--run-id", required=True, help="父执行 run_id")
+    p_tk.add_argument("--workspace", required=True, help="目标只读工作区目录")
+    p_tk.add_argument("--data-dir", default="")
+    p_tk.add_argument("--patch-file", default="", help="接管补丁文件（JSON 或 SEARCH/REPLACE 文本）")
+    p_tk.add_argument("--escalate", action="store_true", default=False, help="执行异构模型升级续跑而非人工补丁接管")
+    p_tk.add_argument("--target-executor", default="")
+    p_tk.add_argument("--pin-agent", default="")
+    p_tk.add_argument("--instruction", default="")
+    p_tk.add_argument("--docker", action="store_true", default=False)
+    p_tk.add_argument("--docker-runner", default="unittest")
+    p_tk.add_argument("--test-target", action="append", default=[])
+    p_tk.add_argument("--allow-test-file-edits", action="store_true", default=False)
+    p_tk.add_argument("--actor", default="fde-cli@local")
+    p_tk.add_argument("--json", action="store_true", default=False)
+
+    p_pe = sub.add_parser("pack-export", help="原生导出 SoD 门控离线补丁交接包 ZIP 并支持离线双引擎验签")
+    p_pe.add_argument("--engagement", required=True)
+    p_pe.add_argument("--run-id", required=True)
+    p_pe.add_argument("--data-dir", default="")
+    p_pe.add_argument("--out", default="", help="输出 ZIP 路径（默认当前目录）")
+    p_pe.add_argument("--verify", action="store_true", default=False, help="导出后立即执行离线双引擎验签")
+    p_pe.add_argument("--json", action="store_true", default=False)
+
+    p_rw = sub.add_parser("rework", help="原生客户驳回重修准备：作废指定 AC 旧证据并输出驳回原文整改指令")
+    p_rw.add_argument("--engagement", required=True)
+    p_rw.add_argument("--ac", required=True)
+    p_rw.add_argument("--data-dir", default="")
+    p_rw.add_argument("--reason", default="")
+    p_rw.add_argument("--actor", default="fde-cli@local")
+    p_rw.add_argument("--json", action="store_true", default=False)
 
     p_fde = sub.add_parser("fde", help="转发至班底 FDE 交付主干子命令（懒加载，零全仓导入开销）")
     p_fde.add_argument("fde_args", nargs=argparse.REMAINDER, help="传给 scripts/fde.py 的子命令与参数")
@@ -643,6 +716,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_shadow_diff(args)
     if args.command == "apply-pack":
         return _cmd_apply_pack(args)
+    if args.command in ("next", "deliver", "takeover", "pack-export", "rework"):
+        from v2 import bandi_cli_harness
+
+        handlers = {
+            "next": bandi_cli_harness.cmd_next,
+            "deliver": bandi_cli_harness.cmd_deliver,
+            "takeover": bandi_cli_harness.cmd_takeover,
+            "pack-export": bandi_cli_harness.cmd_pack_export,
+            "rework": bandi_cli_harness.cmd_rework,
+        }
+        return handlers[args.command](args, _default_data_dir)
     return 1
 
 

@@ -291,6 +291,34 @@ export async function promoteAcRunToEvidence(
   )
 }
 
+/** v4.4：通过内部受控 API 直接导入外部强 Agent 生成的补丁文本进入沙箱验真（不直接改写原工作区）。 */
+export async function dispatchAcPatchImport(
+  id: string,
+  input: {
+    ac_id: string
+    workspace: string
+    raw_patch_text: string
+    instruction?: string
+    run_docker_tests?: boolean
+    docker_runner?: DockerRunnerKind
+    docker_test_targets?: string[]
+  },
+): Promise<{ ac_run: AcWorkerRun }> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/ac-runs/dispatch`, {
+    ...input,
+    mode: 'local_patch_proposal',
+  })
+}
+
+/** v4.4：查询主动式交付状态机只读下一步计划（与 `bandi next --json` 同构）。 */
+export async function getHarnessNext(
+  id: string,
+  workspace = '',
+): Promise<{ next: Record<string, unknown> }> {
+  const qs = workspace.trim() ? `?workspace=${encodeURIComponent(workspace.trim())}` : ''
+  return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/next${qs}`)
+}
+
 export async function startAcJob(
   id: string,
   input: {

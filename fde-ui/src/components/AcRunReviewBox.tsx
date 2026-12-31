@@ -1,14 +1,18 @@
 import { lazy, Suspense, useState } from 'react'
 import { WORKER_MODE_LABELS } from './AcBatchLauncher'
 import type { WorkerMode } from './AcBatchLauncher'
-import type { AllowedWorkspaceOption, EngagementDetail } from '../types'
+import type { AcceptanceCriterion, AllowedWorkspaceOption, EngagementDetail } from '../types'
 
 const PatchDiffViewer = lazy(() => import('./PatchDiffViewer'))
+const GoldenShadowEvalPanel = lazy(() => import('./GoldenShadowEvalPanel'))
+const PatchImportModal = lazy(() => import('./PatchImportModal'))
 
 type AcRunItem = NonNullable<EngagementDetail['ac_runs_summary']>['runs'][number]
 
 export function AcRunReviewBox({
   engagementId,
+  acOptions,
+  defaultAcId,
   runs,
   busy,
   allowedWorkspaces,
@@ -16,11 +20,12 @@ export function AcRunReviewBox({
   onTriggerAiReview,
   onReview,
   onPromote,
-  onSeedGolden,
   onChanged,
   onNotify,
 }: {
   engagementId: string
+  acOptions: AcceptanceCriterion[]
+  defaultAcId: string
   runs: AcRunItem[]
   busy: boolean
   allowedWorkspaces: AllowedWorkspaceOption[]
@@ -28,13 +33,16 @@ export function AcRunReviewBox({
   onTriggerAiReview: (runId: string) => void
   onReview: (runId: string, decision: 'approved' | 'rejected') => void
   onPromote: (runId: string) => void
-  onSeedGolden: (runId: string) => void
   onChanged?: () => void
   onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
 }) {
   const [expandedPatchRunId, setExpandedPatchRunId] = useState('')
+  const [showGoldenEval, setShowGoldenEval] = useState(false)
+  const [goldenSeedRunId, setGoldenSeedRunId] = useState('')
+  const [showPatchImport, setShowPatchImport] = useState(false)
 
   return (
+    <>
     <div className="admin-table">
       {runs.map((run) => {
         const humanFourEyes = Boolean(
@@ -166,7 +174,10 @@ export function AcRunReviewBox({
                 <button
                   className="ghost-btn"
                   type="button"
-                  onClick={() => onSeedGolden(run.run_id)}
+                  onClick={() => {
+                    setGoldenSeedRunId(run.run_id)
+                    setShowGoldenEval(true)
+                  }}
                   data-testid={`ac-run-seed-golden-${run.run_id}`}
                 >
                   沉淀为黄金用例
@@ -178,5 +189,51 @@ export function AcRunReviewBox({
       })}
       {!runs.length && <p className="note">尚无验收标准级 AI 员工执行记录。</p>}
     </div>
+
+    <div className="ops-actions mt-sm">
+      {acOptions.length > 0 && (
+        <button
+          type="button"
+          className="admin-btn"
+          onClick={() => setShowPatchImport((v) => !v)}
+          data-testid="toggle-patch-import-btn"
+        >
+          {showPatchImport ? '收起外部补丁导入' : '导入外部补丁入沙箱（按需懒加载）'}
+        </button>
+      )}
+      <button
+        type="button"
+        className="ghost-btn"
+        onClick={() => setShowGoldenEval((v) => !v)}
+        data-testid="toggle-golden-shadow-eval-btn"
+      >
+        {showGoldenEval ? '收起黄金回归集与 Shadow-Diff 门禁面板' : '展开黄金回归集 × 5 维盲态 Shadow-Diff 防退化面板（按需懒加载）'}
+      </button>
+    </div>
+    {showPatchImport && acOptions.length > 0 && (
+      <Suspense fallback={<p className="note mt-xs">正在加载外部补丁导入弹窗…</p>}>
+        <PatchImportModal
+          engagementId={engagementId}
+          acOptions={acOptions}
+          defaultAcId={defaultAcId}
+          allowedWorkspaces={allowedWorkspaces}
+          onImported={() => onChanged?.()}
+          onClose={() => setShowPatchImport(false)}
+          onNotify={onNotify}
+        />
+      </Suspense>
+    )}
+    {showGoldenEval && (
+      <Suspense fallback={<p className="note mt-xs">正在加载黄金回归集与 Shadow-Diff 面板…</p>}>
+        <GoldenShadowEvalPanel
+          engagementId={engagementId}
+          runs={runs}
+          allowedWorkspaces={allowedWorkspaces}
+          initialSourceRunId={goldenSeedRunId}
+          onNotify={onNotify}
+        />
+      </Suspense>
+    )}
+    </>
   )
 }

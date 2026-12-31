@@ -101,6 +101,9 @@ def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]
     if len(parts) == 3 and parts[:2] == ["fde", "engagements"]:
         serve_engagement(handler, urllib.parse.unquote(parts[2]))
         return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "next":
+        serve_harness_next(handler, urllib.parse.unquote(parts[2]), query)
+        return True
     if (
         len(parts) == 5
         and parts[:2] == ["fde", "engagements"]
@@ -294,6 +297,23 @@ def serve_engagement_plugins(handler: Any, engagement_id: str) -> None:
         return
     summary = fde_plugin_mount_mod.summarize_plugin_mount(Path(handler.app.data_dir), eid)
     handler._send_json(200, {"engagement_id": eid, "plugin_mount": summary})
+
+
+def serve_harness_next(handler: Any, engagement_id: str, query: Mapping[str, list[str]]) -> None:
+    """`GET /api/fde/engagements/{eid}/next` —— 主动式交付状态机只读下一步计划（v4.4）。"""
+    from v2.fde import harness_driver as fde_harness_mod
+
+    ws = str((query.get("workspace") or [""])[0] or "").strip()
+    try:
+        plan = fde_harness_mod.derive_next_action(Path(handler.app.data_dir), engagement_id, workspace=ws)
+    except fde_harness_mod.HarnessDriverError as exc:
+        status = 404 if exc.code == "not_found" else 400
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._send_coded_error(500, "io_error", "读取交付状态失败")
+        return
+    handler._send_json(200, {"next": plan})
 
 
 def serve_portal_preview(handler: Any, engagement_id: str) -> None:

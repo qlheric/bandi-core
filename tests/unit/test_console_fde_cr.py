@@ -585,10 +585,11 @@ def test_server_source_list_handler_is_read_only() -> None:
     assert 'handler._send_json(200, {"engagement_id": engagement_id, "change_requests": rows})' in block
     for banned in ("write_text", "open(", "get_write_log", ".append("):
         assert banned not in block, banned
-    # 既有 CR action 路由仍固定 actor_role，不读 body 的 actor_role
-    act_start = src.index("def serve_cr_action(")
-    act_end = src.index("def serve_invite_issue(", act_start)
-    act = src[act_start:act_end]
+    # 既有 CR action 路由（v4.3.3 拆入 fde_routes_portal_admin.py）仍固定 actor_role，不读 body 的 actor_role
+    admin_src = (REPO_ROOT / "v2" / "console" / "fde_routes_portal_admin.py").read_text(encoding="utf-8")
+    act_start = admin_src.index("def serve_cr_action(")
+    act_end = admin_src.index("def serve_invite_issue(", act_start)
+    act = admin_src[act_start:act_end]
     assert 'actor_role="fde"' in act and 'actor_role="fde_lead"' in act
     assert 'body.get("actor_role"' not in act
 

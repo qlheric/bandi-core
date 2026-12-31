@@ -1,0 +1,318 @@
+"""顶层 `bandi` CLI 主动式 Harness 动作处理器（v4.4 · 由 `v2/bandi_cli.py` 懒导入）。
+
+收编一期 5 类高频脚本操作到原生 CLI：
+- `bandi next`：查询权威 10 阶段下一步动作、产物契约与环境真伪缺口；
+- `bandi deliver`：原生 AC 投递（支持 `local_patch_proposal` + JSON/SEARCH-REPLACE 补丁文件 + Docker Tier-1）；
+- `bandi takeover`：原生 HITL 补丁接管与异构模型升级续跑（零信用继承 + 四眼 SoD）；
+- `bandi pack-export`：原生 SoD 门控补丁交接包导出与可选双引擎离线验签；
+- `bandi rework`：原生客户驳回重修准备（作废旧证据 + 输出驳回原文整改指令）。
+
+严守 R2 / R6 命名纪律，绝不绕过任何沙箱、数据密级或四眼复核红线。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import tempfile
+from typing import Any, Callable
+
+
+def parse_patch_edits_input(raw_text: str) -> list[dict[str, Any]]:
+    """解析严格 JSON（数组或含 edits/patch_edits 的对象）或 SEARCH/REPLACE 锚定块补丁文本。"""
+    from v2.fde import patch_sandbox
+
+    text = str(raw_text or "").strip()
+    if not text:
+        raise ValueError("补丁内容不能为空")
+    if text[0] in ("[", "{"):
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            raw_list = parsed.get("edits") if "edits" in parsed else parsed.get("patch_edits")
+            if not isinstance(raw_list, list) or not raw_list:
+                raise ValueError("补丁 JSON 对象必须包含非空 edits 或 patch_edits 数组")
+            parsed = raw_list
+        if not isinstance(parsed, list) or not parsed:
+            raise ValueError("补丁 JSON 数组必须包含至少 1 条编辑项")
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(parsed):
+            if not isinstance(item, dict):
+                raise ValueError(f"补丁第 {idx} 项必须是 JSON 对象")
+            out.append(dict(item))
+        return out
+    edits, _summary = patch_sandbox.parse_patch_edits_from_text(text)
+    return [dict(item) for item in edits]
+
+
+def _resolve_data_dir(args: argparse.Namespace, default_data_dir_fn: Callable[[str], Path]) -> Path:
+    raw = str(getattr(args, "data_dir", "") or "").strip()
+    return Path(raw).resolve() if raw else default_data_dir_fn("solo")
+
+
+def _emit_error(args: argparse.Namespace, prefix: str, code: str, message: str) -> int:
+    payload = {"ok": False, "code": str(code), "message": str(message)}
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"[bandi {prefix}] 失败 ({code}): {message}")
+    return 2
+
+
+def cmd_next(args: argparse.Namespace, default_data_dir_fn: Callable[[str], Path]) -> int:
+    from v2.fde import harness_driver
+
+    data_dir = _resolve_data_dir(args, default_data_dir_fn)
+    eid = str(args.engagement or "").strip()
+    ws = str(getattr(args, "workspace", "") or "").strip()
+    try:
+        plan = harness_driver.derive_next_action(data_dir, eid, workspace=ws)
+    except harness_driver.HarnessDriverError as exc:
+        return _emit_error(args, "next", exc.code, str(exc))
+    out = {"ok": True, "next": plan}
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(f"[bandi next] eid={plan['engagement_id']} phase={plan['phase']} priority={plan['priority']}")
+        print(f"  下一步: {plan['headline']}")
+        print(f"  原因:   {plan['why']}")
+        if plan.get("honesty_banner_required"):
+            dims = ", ".join((plan.get("fidelity_gaps") or {}).get("missing_dimensions") or [])
+            print(f"  [未验证提醒] 缺失环境维度: {dims or 'explicit_unverified_gaps'}")
+        for cmd in plan.get("recommended_commands") or []:
+            print(f"  命令:   {cmd}")
+    return 0
+
+
+def cmd_deliver(args: argparse.Namespace, default_data_dir_fn: Callable[[str], Path]) -> int:
+    from v2.fde import ac_worker
+
+    data_dir = _resolve_data_dir(args, default_data_dir_fn)
+    eid = str(args.engagement or "").strip()
+    patch_edits: list[dict[str, Any]] | None = None
+    if str(args.patch_file or "").strip():
+        patch_path = Path(args.patch_file).resolve()
+        if not patch_path.is_file():
+            return _emit_error(args, "deliver", "not_found", f"补丁文件不存在：{patch_path}")
+        try:
+            patch_edits = parse_patch_edits_input(patch_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return _emit_error(args, "deliver", "invalid_patch", f"解析补丁文件失败：{exc}")
+
+    ext_receipt = None
+    if str(args.receipt_file or "").strip():
+        rec_path = Path(args.receipt_file).resolve()
+        try:
+            parsed_rec = json.loads(rec_path.read_text(encoding="utf-8"))
+            if not isinstance(parsed_rec, dict):
+                raise ValueError("回执 JSON 顶层必须是对象")
+            ext_receipt = parsed_rec
+        except (OSError, ValueError) as exc:
+            return _emit_error(args, "deliver", "invalid_receipt", f"解析回执文件失败：{exc}")
+
+    effective_mode = str(args.mode or "").strip()
+    if not effective_mode:
+        effective_mode = "local_patch_proposal" if patch_edits is not None else "deterministic_workspace_check"
+
+    try:
+        res = ac_worker.dispatch_ac_run(
+            data_dir,
+            eid,
+            ac_id=str(args.ac or "").strip(),
+            mode=effective_mode,
+            fde_role=str(args.role or "builder").strip(),
+            instruction=str(args.instruction or ""),
+            workspace=str(args.workspace or "").strip() or None,
+            pinned_agent_id=str(args.pin_agent or "").strip(),
+            external_receipt=ext_receipt,
+            actor=str(args.actor or "fde-cli@local").strip(),
+            patch_edits=patch_edits,
+            run_docker_tests=bool(args.docker),
+            docker_runner=str(args.docker_runner or "unittest").strip(),
+            docker_test_targets=list(args.test_target or ()),
+            max_repair_rounds=int(args.max_repair_rounds),
+            allow_test_file_edits=bool(args.allow_test_file_edits),
+        )
+    except (ac_worker.AcWorkerError, ValueError, OSError) as exc:
+        code = str(getattr(exc, "code", "deliver_failed") or "deliver_failed")
+        return _emit_error(args, "deliver", code, str(exc))
+
+    run = res["ac_run"]
+    passed = str(run.get("status") or "") == "completed"
+    out = {"ok": passed, **res}
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[bandi deliver] run_id={run['run_id']} ac={run['ac_id']} status={run['status']} "
+            f"mode={run['mode']} sha={str(run.get('artifact_sha256') or '')[:12]}"
+        )
+    return 0 if passed else 2
+
+
+def cmd_takeover(args: argparse.Namespace, default_data_dir_fn: Callable[[str], Path]) -> int:
+    from v2.fde import ac_worker, patch_takeover
+
+    data_dir = _resolve_data_dir(args, default_data_dir_fn)
+    eid = str(args.engagement or "").strip()
+    rid = str(args.run_id or "").strip()
+    ws = str(args.workspace or "").strip()
+    actor = str(args.actor or "fde-cli@local").strip()
+
+    try:
+        if bool(args.escalate):
+            res = patch_takeover.escalate_ac_run_patch(
+                data_dir,
+                eid,
+                rid,
+                workspace=ws,
+                actor=actor,
+                target_executor=str(args.target_executor or "").strip(),
+                pinned_agent_id=str(args.pin_agent or "").strip(),
+                instruction=str(args.instruction or ""),
+                run_docker_tests=bool(args.docker),
+                docker_runner=str(args.docker_runner or "unittest").strip(),
+                docker_test_targets=list(args.test_target or ()),
+                allow_test_file_edits=bool(args.allow_test_file_edits),
+            )
+        else:
+            patch_edits = None
+            raw_patch_text = ""
+            if str(args.patch_file or "").strip():
+                p_file = Path(args.patch_file).resolve()
+                if not p_file.is_file():
+                    return _emit_error(args, "takeover", "not_found", f"补丁文件不存在：{p_file}")
+                raw_text = p_file.read_text(encoding="utf-8")
+                if raw_text.lstrip()[:1] in ("[", "{"):
+                    patch_edits = parse_patch_edits_input(raw_text)
+                else:
+                    raw_patch_text = raw_text
+            res = patch_takeover.takeover_ac_run_patch(
+                data_dir,
+                eid,
+                rid,
+                workspace=ws,
+                actor=actor,
+                patch_edits=patch_edits,
+                raw_patch_text=raw_patch_text,
+                instruction=str(args.instruction or ""),
+                run_docker_tests=bool(args.docker),
+                docker_runner=str(args.docker_runner or "unittest").strip(),
+                docker_test_targets=list(args.test_target or ()),
+                allow_test_file_edits=bool(args.allow_test_file_edits),
+            )
+    except (ac_worker.AcWorkerError, ValueError, OSError) as exc:
+        code = str(getattr(exc, "code", "takeover_failed") or "takeover_failed")
+        return _emit_error(args, "takeover", code, str(exc))
+
+    run = res["ac_run"]
+    passed = str(run.get("status") or "") == "completed"
+    out = {"ok": passed, **res}
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[bandi takeover] run_id={run['run_id']} parent={rid} status={run['status']} "
+            f"author={run.get('patch_author_actor') or actor}"
+        )
+    return 0 if passed else 2
+
+
+def cmd_pack_export(args: argparse.Namespace, default_data_dir_fn: Callable[[str], Path]) -> int:
+    from v2.fde import ac_worker, patch_handoff_pack, patch_sandbox
+
+    data_dir = _resolve_data_dir(args, default_data_dir_fn)
+    eid = str(args.engagement or "").strip()
+    rid = str(args.run_id or "").strip()
+    tmp_zip: Path | None = None
+    try:
+        res = patch_handoff_pack.build_patch_handoff_pack(data_dir, eid, rid)
+        out_path = Path(args.out).resolve() if str(args.out or "").strip() else (Path.cwd() / str(res["filename"])).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        # 先写入同目录临时文件并完成离线验签，通过后再原子替换目标路径，绝不残留未验签 ZIP
+        fd, tmp_name = tempfile.mkstemp(prefix=".bandi-pack-", suffix=".tmp", dir=str(out_path.parent))
+        os.close(fd)
+        tmp_zip = Path(tmp_name)
+        tmp_zip.write_bytes(res["zip_bytes"])
+        verify_res: dict[str, Any] | None = None
+        if bool(args.verify):
+            verify_res = patch_handoff_pack.verify_patch_handoff_pack(tmp_zip, prefer_rust=True)
+            if not verify_res.get("ok"):
+                tmp_zip.unlink(missing_ok=True)
+                tmp_zip = None
+                return _emit_error(
+                    args,
+                    "pack-export",
+                    "verification_failed",
+                    f"导出后离线验签未通过：{verify_res.get('error') or verify_res.get('errors')}",
+                )
+        os.replace(tmp_zip, out_path)
+        tmp_zip = None
+    except (patch_sandbox.PatchSandboxError, ac_worker.AcWorkerError, ValueError, OSError) as exc:
+        if tmp_zip is not None:
+            tmp_zip.unlink(missing_ok=True)
+        code = str(getattr(exc, "code", "pack_export_failed") or "pack_export_failed")
+        return _emit_error(args, "pack-export", code, str(exc))
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "schema_version": res["schema_version"],
+        "engagement_id": eid,
+        "run_id": rid,
+        "output_path": str(out_path),
+        "filename": res["filename"],
+        "zip_sha256": res["zip_sha256"],
+        "zip_bytes_len": res["zip_bytes_len"],
+        "patch_sha256": res["patch_sha256"],
+        "changed_files": res["changed_files"],
+    }
+    if verify_res is not None:
+        payload["verification"] = verify_res
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[bandi pack-export] out={out_path} zip_sha={res['zip_sha256'][:12]} "
+            f"files={len(res['changed_files'])} verified={bool(verify_res and verify_res.get('ok'))}"
+        )
+    return 0
+
+
+def cmd_rework(args: argparse.Namespace, default_data_dir_fn: Callable[[str], Path]) -> int:
+    from v2.fde import harness_driver, writer
+
+    data_dir = _resolve_data_dir(args, default_data_dir_fn)
+    eid = str(args.engagement or "").strip()
+    ac_id = str(args.ac or "").strip()
+    try:
+        res = harness_driver.prepare_ac_rework(
+            data_dir,
+            eid,
+            ac_id,
+            actor=str(args.actor or "fde-cli@local").strip(),
+            reason=str(args.reason or ""),
+        )
+    except (writer.FdeWriteError, ValueError, OSError) as exc:
+        code = str(getattr(exc, "code", "rework_failed") or "rework_failed")
+        return _emit_error(args, "rework", code, str(exc))
+
+    out = {"ok": True, "rework": res}
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[bandi rework] eid={eid} ac={ac_id} invalidated={len(res['invalidated_evidence_ids'])}"
+        )
+        print(res["suggested_instruction"])
+    return 0
+
+
+__all__ = [
+    "parse_patch_edits_input",
+    "cmd_next",
+    "cmd_deliver",
+    "cmd_takeover",
+    "cmd_pack_export",
+    "cmd_rework",
+]

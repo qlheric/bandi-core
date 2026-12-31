@@ -28,10 +28,12 @@ def test_v42_core_file_line_budgets_and_lazy_chunks() -> None:
         assert lines < limit, f"{rel} 实际 {lines} 行，超出硬预算 < {limit} 行"
 
     ac_panel = (REPO_ROOT / "fde-ui/src/components/AcWorkerPanel.tsx").read_text(encoding="utf-8")
-    assert "lazy(() => import('./PatchDiffViewer'))" in ac_panel
-    assert "lazy(() => import('./GoldenShadowEvalPanel'))" in ac_panel
-    assert "from './PatchDiffViewer'" not in ac_panel
-    assert "from './GoldenShadowEvalPanel'" not in ac_panel
+    ac_review_box = (REPO_ROOT / "fde-ui/src/components/AcRunReviewBox.tsx").read_text(encoding="utf-8")
+    ac_combined = ac_panel + "\n" + ac_review_box
+    assert "lazy(() => import('./PatchDiffViewer'))" in ac_combined
+    assert "lazy(() => import('./GoldenShadowEvalPanel'))" in ac_combined
+    assert "from './PatchDiffViewer'" not in ac_combined
+    assert "from './GoldenShadowEvalPanel'" not in ac_combined
 
     portal_pages = (REPO_ROOT / "fde-portal/src/portalPages.tsx").read_text(encoding="utf-8")
     assert "lazy(() => import('./portalDeliveryProof'))" in portal_pages
@@ -209,14 +211,16 @@ def test_dsh_redteam_hardening_all_11_findings_and_live_contract(tmp_path: Path)
     assert "[...(eRes.eval_summary?.runs ?? [])].reverse()" in golden_panel
     assert "}, [engagementId])" in golden_panel
 
-    # 3) 验证 AcWorkerPanel 重试保留上下文、失败不清 instruction、保留审计字段且 < 550 行（DSH #4/#6/#9）
+    # 3) 验证 AcWorkerPanel（含拆分子组件 AcRunReviewBox）重试保留上下文、失败不清 instruction、保留审计字段且 < 550 行（DSH #4/#6/#9）
     ac_panel = (REPO_ROOT / "fde-ui/src/components/AcWorkerPanel.tsx").read_text(encoding="utf-8")
+    ac_review_box = (REPO_ROOT / "fde-ui/src/components/AcRunReviewBox.tsx").read_text(encoding="utf-8")
+    ac_combined = ac_panel + "\n" + ac_review_box
     assert len(ac_panel.splitlines()) < 550
     assert "lastDispatchByRunRef" in ac_panel
     assert "latestDraftRef" in ac_panel
-    assert "run.ai_review.verifier_mode" in ac_panel
-    assert "run.ai_review.rubric_binding.applied_redline_codes" in ac_panel
-    assert "run.review.review_mode" in ac_panel
+    assert "run.ai_review.verifier_mode" in ac_combined
+    assert "run.ai_review.rubric_binding.applied_redline_codes" in ac_combined
+    assert "run.review.review_mode" in ac_combined
 
     launcher = (REPO_ROOT / "fde-ui/src/components/AcBatchLauncher.tsx").read_text(encoding="utf-8")
     assert "onDraftSync" in launcher

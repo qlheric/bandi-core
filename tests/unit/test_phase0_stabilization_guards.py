@@ -92,7 +92,8 @@ def test_phase0_fde_portal_confirm_dragdrop_toast_otp_and_a11y() -> None:
     combined_pages = pages + "\n" + req_panels
     css = (FDE_PORTAL_SRC / "styles.css").read_text(encoding="utf-8")
 
-    assert "PortalConfirmDialog" in app and "PortalConfirmDialog" in combined_pages
+    # v4.3.2 将 AcRow（内含 PortalConfirmDialog）拆入 portalPages.tsx，App.tsx 通过 AcRow 挂载
+    assert "AcRow" in app and "PortalConfirmDialog" in combined_pages
     assert "OtpCountdown" in app and "OtpCountdown" in combined_pages
     assert "otpInputRef" in app
     for handler in ("onDragEnter", "onDragOver", "onDragLeave", "onDrop"):

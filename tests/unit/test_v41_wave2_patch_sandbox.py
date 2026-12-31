@@ -597,8 +597,9 @@ def test_patch_diff_viewer_is_lazy_chunk_outside_initial_bundle() -> None:
     """确认 PatchDiffViewer 通过 React.lazy 独立拆包，绝不拉高 fde-ui 首包体积。"""
     viewer_src = REPO_ROOT / "fde-ui" / "src" / "components" / "PatchDiffViewer.tsx"
     panel_src = REPO_ROOT / "fde-ui" / "src" / "components" / "AcWorkerPanel.tsx"
+    review_box_src = REPO_ROOT / "fde-ui" / "src" / "components" / "AcRunReviewBox.tsx"
     assert viewer_src.is_file(), "PatchDiffViewer.tsx 源码必须存在"
-    panel_text = panel_src.read_text(encoding="utf-8")
+    panel_text = panel_src.read_text(encoding="utf-8") + "\n" + review_box_src.read_text(encoding="utf-8")
     assert "lazy(() => import('./PatchDiffViewer'))" in panel_text
     assert "from './PatchDiffViewer'" not in panel_text
     # 若当前环境已执行前端构建（CI 中 python-gates-and-unit 与 frontend-builds 为分离并行 Job），同步核验 dist 独立 chunk

@@ -97,8 +97,12 @@ def test_phase1_dynamic_module_slideover_toast_who_and_mel_paradigms() -> None:
 def test_phase1_chinese_copy_and_dual_state_context_guards() -> None:
     app = _strip_comments((FDE_UI_SRC / "App.tsx").read_text(encoding="utf-8"))
     list_view = _strip_comments((FDE_UI_SRC / "views" / "ListView.tsx").read_text(encoding="utf-8"))
-    ac_panel = _strip_comments((FDE_UI_SRC / "components" / "AcWorkerPanel.tsx").read_text(encoding="utf-8")) + "\n" + _strip_comments(
-        (FDE_UI_SRC / "components" / "AcBatchLauncher.tsx").read_text(encoding="utf-8")
+    ac_panel = (
+        _strip_comments((FDE_UI_SRC / "components" / "AcWorkerPanel.tsx").read_text(encoding="utf-8"))
+        + "\n"
+        + _strip_comments((FDE_UI_SRC / "components" / "AcBatchLauncher.tsx").read_text(encoding="utf-8"))
+        + "\n"
+        + _strip_comments((FDE_UI_SRC / "components" / "AcRunReviewBox.tsx").read_text(encoding="utf-8"))
     )
     ctx_panel = _strip_comments((FDE_UI_SRC / "components" / "ContextLedgerPanel.tsx").read_text(encoding="utf-8"))
     ev_view = _strip_comments((FDE_UI_SRC / "views" / "EvidenceView.tsx").read_text(encoding="utf-8"))

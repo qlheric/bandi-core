@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   cancelAcJob,
   getAcContextPreview,
@@ -20,8 +20,6 @@ import { errorText, Panel } from './shared'
 import { NumberTicker } from '../motion/NumberTicker'
 import type { AcWorkerJob, AllowedWorkspaceOption, EngagementDetail } from '../types'
 
-const GoldenShadowEvalPanel = lazy(() => import('./GoldenShadowEvalPanel'))
-
 export function AcWorkerPanel({
   detail,
   initialAcId,
@@ -42,8 +40,6 @@ export function AcWorkerPanel({
   const [acId, setAcId] = useState(initialAcId || acOptions[0]?.ac_id || '')
   const [mode, setMode] = useState<WorkerMode>('deterministic_workspace_check')
   const [batchResult, setBatchResult] = useState<AcBatchDispatchResponse | null>(null)
-  const [showGoldenEval, setShowGoldenEval] = useState(false)
-  const [goldenSeedRunId, setGoldenSeedRunId] = useState('')
   const [allowedWorkspaces, setAllowedWorkspaces] = useState<AllowedWorkspaceOption[]>([])
   const [previewSha, setPreviewSha] = useState('')
   const [previewPrompt, setPreviewPrompt] = useState('')
@@ -379,6 +375,8 @@ export function AcWorkerPanel({
       <AcRunReviewBox
         key={eid}
         engagementId={eid}
+        acOptions={acOptions}
+        defaultAcId={acId}
         runs={summary?.runs ?? []}
         busy={busy}
         allowedWorkspaces={allowedWorkspaces}
@@ -386,35 +384,9 @@ export function AcWorkerPanel({
         onTriggerAiReview={onTriggerAiReview}
         onReview={(runId, decision) => void onReview(runId, decision)}
         onPromote={onPromote}
-        onSeedGolden={(runId) => {
-          setGoldenSeedRunId(runId)
-          setShowGoldenEval(true)
-        }}
         onChanged={onChanged}
         onNotify={onNotify}
       />
-
-      <div className="mt-md">
-        <button
-          type="button"
-          className="ghost-btn"
-          onClick={() => setShowGoldenEval((v) => !v)}
-          data-testid="toggle-golden-shadow-eval-btn"
-        >
-          {showGoldenEval ? '收起黄金回归集与 Shadow-Diff 门禁面板' : '展开黄金回归集 × 5 维盲态 Shadow-Diff 防退化面板（按需懒加载）'}
-        </button>
-        {showGoldenEval && (
-          <Suspense fallback={<p className="note mt-xs">正在加载黄金回归集与 Shadow-Diff 面板…</p>}>
-            <GoldenShadowEvalPanel
-              engagementId={eid}
-              runs={summary?.runs ?? []}
-              allowedWorkspaces={allowedWorkspaces}
-              initialSourceRunId={goldenSeedRunId}
-              onNotify={onNotify}
-            />
-          </Suspense>
-        )}
-      </div>
     </Panel>
   )
 }

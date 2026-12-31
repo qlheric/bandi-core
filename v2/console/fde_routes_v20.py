@@ -1196,6 +1196,20 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
         return True
 
     if sub == ["dispatch"]:
+        def _resolve_dispatch_patch_edits(raw_data: Mapping[str, Any]) -> Any:
+            edits = raw_data.get("patch_edits")
+            if edits:
+                return edits
+            raw_text = str(raw_data.get("raw_patch_text") or "").strip()
+            if not raw_text:
+                return None
+            from v2.bandi_cli_harness import parse_patch_edits_input
+
+            try:
+                return parse_patch_edits_input(raw_text)
+            except ValueError as exc:
+                raise fde_ac_worker_mod.AcWorkerError("invalid", f"补丁文本解析失败：{exc}") from None
+
         run_logged_write(
             handler,
             "fde.ac_run.dispatch",
@@ -1223,7 +1237,7 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
                     data.get("max_steps"), "max_steps", default=4, low=1, high=12, err_cls=fde_ac_worker_mod.AcWorkerError
                 ),
                 enable_mcp_readonly_tools=_parse_bool(data.get("enable_mcp_readonly_tools"), default=False),
-                patch_edits=data.get("patch_edits"),
+                patch_edits=_resolve_dispatch_patch_edits(data),
                 run_docker_tests=_parse_bool(data.get("run_docker_tests"), default=False),
                 docker_runner=str(data.get("docker_runner") or "unittest"),
                 docker_test_targets=(
@@ -1460,6 +1474,7 @@ def _dispatch_ac_run_write(handler: Any, eid: str, sub: list[str], body: Mapping
                 actor=_authenticated_actor(ctx),
                 evidence_id=data.get("evidence_id", ""),
                 kind=data.get("kind", "report"),
+                fidelity=data.get("fidelity") if "fidelity" in data else None,
             ),
             after_fn=lambda res: {
                 "run_id": rid[:64],

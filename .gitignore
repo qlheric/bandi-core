@@ -32,6 +32,7 @@
 !v2/**
 !tests/**
 !docs/**
+!skills/**
 # 独立 Rust 边缘加速与离线验真单二进制工具（v2.5.0；target/ 编译产物在下方硬排除）
 !rust/**
 # FDE Workspace（React/Vite；node_modules/dist 由 fde-ui/.gitignore 排除）

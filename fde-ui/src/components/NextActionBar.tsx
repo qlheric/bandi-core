@@ -256,6 +256,17 @@ export function NextActionBar({
         ? '内部覆盖·待发'
         : '验收就绪'
 
+  const fidelityGapDims = detail.fidelity_summary?.missing_dimensions ?? []
+  const fidelityWarn = Boolean(
+    detail.fidelity_summary?.honesty_banner_required && (detail.fidelity_summary?.valid_evidence_count ?? 0) > 0,
+  )
+  const FIDELITY_DIM_LABELS: Record<string, string> = {
+    missing_full_scale: '未跑全量数据',
+    missing_cold_browser: '未跑冷开首屏',
+    missing_dep_lock: '未核依赖锁',
+    self_declared_only: '仅人工自述',
+  }
+
   return (
     <section
       className={`next-bar next-bar--${step.tone}`}
@@ -266,6 +277,15 @@ export function NextActionBar({
         <div className="next-bar__kicker">
           <span>{step.kicker}</span>
           {blockersCount > 0 && <span className="next-bar__count">阻塞 {blockersCount} 项</span>}
+          {fidelityWarn && (
+            <span
+              className="pill pill--warn"
+              data-testid="next-bar-fidelity-warning"
+              title="D-076/D-079 诚实披露：当前有效证据存在未验证的生产环境维度，不得盲报全量已验"
+            >
+              ⚠ 环境未验证：{fidelityGapDims.map((d) => FIDELITY_DIM_LABELS[d] ?? d).join(' / ') || '存在显式未验证说明'}
+            </span>
+          )}
         </div>
         <strong className="next-bar__title" data-testid="next-action-headline">
           {step.headline}

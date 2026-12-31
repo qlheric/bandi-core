@@ -741,7 +741,7 @@ def test_frontend_ac_worker_polling_resume_and_split_four_eyes_badges() -> None:
     comp_dir = REPO_ROOT / "fde-ui" / "src" / "components"
     ac_panel = "\n".join(
         (comp_dir / name).read_text(encoding="utf-8")
-        for name in ("AcWorkerPanel.tsx", "AcBatchLauncher.tsx", "AcJobStreamView.tsx")
+        for name in ("AcWorkerPanel.tsx", "AcBatchLauncher.tsx", "AcJobStreamView.tsx", "AcRunReviewBox.tsx")
     )
     ev_view = (REPO_ROOT / "fde-ui" / "src" / "views" / "EvidenceView.tsx").read_text(encoding="utf-8")
     ctx_panel = (REPO_ROOT / "fde-ui" / "src" / "components" / "ContextLedgerPanel.tsx").read_text(encoding="utf-8")
