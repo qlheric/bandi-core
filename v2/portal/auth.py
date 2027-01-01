@@ -28,6 +28,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -48,10 +49,47 @@ from .models import (
     SessionError,
 )
 
-# D-051 / D-054 时间口径
+# D-051 / D-054 时间口径（未设环境变量时保持 24h / 8h / 30m 基线兼容；v4.4 支持环境变量按项目场景放宽至工作日窗口）
 INVITE_DEFAULT_TTL_HOURS = 24
 SESSION_ABSOLUTE_DELTA = timedelta(hours=8)
 SESSION_IDLE_DELTA = timedelta(minutes=30)
+
+INVITE_TTL_ENV = "PORTAL_INVITE_DEFAULT_TTL_HOURS"
+SESSION_IDLE_MINUTES_ENV = "PORTAL_SESSION_IDLE_MINUTES"
+SESSION_ABSOLUTE_HOURS_ENV = "PORTAL_SESSION_ABSOLUTE_HOURS"
+
+
+def effective_invite_default_ttl_hours() -> float:
+    raw = str(os.environ.get(INVITE_TTL_ENV) or "").strip()
+    if not raw:
+        return float(INVITE_DEFAULT_TTL_HOURS)
+    try:
+        val = float(raw)
+    except ValueError:
+        return float(INVITE_DEFAULT_TTL_HOURS)
+    return max(1.0, min(val, 168.0))
+
+
+def effective_session_idle_delta() -> timedelta:
+    raw = str(os.environ.get(SESSION_IDLE_MINUTES_ENV) or "").strip()
+    if not raw:
+        return SESSION_IDLE_DELTA
+    try:
+        val = float(raw)
+    except ValueError:
+        return SESSION_IDLE_DELTA
+    return timedelta(minutes=max(15.0, min(val, 480.0)))
+
+
+def effective_session_absolute_delta() -> timedelta:
+    raw = str(os.environ.get(SESSION_ABSOLUTE_HOURS_ENV) or "").strip()
+    if not raw:
+        return SESSION_ABSOLUTE_DELTA
+    try:
+        val = float(raw)
+    except ValueError:
+        return SESSION_ABSOLUTE_DELTA
+    return timedelta(hours=max(1.0, min(val, 24.0)))
 
 _REDACTED = "[redacted]"
 #: 脱敏后的网段前缀长度（TASK-078）
@@ -300,7 +338,7 @@ def issue_invite(
     name: str,
     role: str,
     created_by: str,
-    ttl_hours: float = INVITE_DEFAULT_TTL_HOURS,
+    ttl_hours: float | None = None,
     approval_role: str = "",
     now: datetime | None = None,
 ) -> IssuedInvite:
@@ -319,7 +357,8 @@ def issue_invite(
     clean_name = str(name or "").strip()
     if not clean_name:
         raise InviteError("invalid", "name 不能为空")
-    if not (ttl_hours and float(ttl_hours) > 0):
+    resolved_ttl = effective_invite_default_ttl_hours() if ttl_hours is None else float(ttl_hours)
+    if not (resolved_ttl > 0):
         raise InviteError("invalid", "ttl_hours 必须 > 0")
     try:
         fde_store.load_engagement(Path(data_dir), engagement_id)
@@ -334,7 +373,7 @@ def issue_invite(
         name=clean_name,
         role=role,
         token_hash=hash_token(token),
-        expires_at=_iso(ts + timedelta(hours=float(ttl_hours))),
+        expires_at=_iso(ts + timedelta(hours=resolved_ttl)),
         created_at=_iso(ts),
         created_by=str(created_by or ""),
         approval_role=approval_role,
@@ -439,7 +478,9 @@ def redeem_invite(
 
         session_token = _new_token()
         csrf_token = _new_token()
-        absolute = ts + SESSION_ABSOLUTE_DELTA
+        abs_delta = effective_session_absolute_delta()
+        idle_delta = effective_session_idle_delta()
+        absolute = ts + abs_delta
         session = Session(
             session_id=_new_id("ses"),
             invite_id=invite.invite_id,
@@ -452,10 +493,13 @@ def redeem_invite(
             created_at=_iso(ts),
             last_seen_at=_iso(ts),
             absolute_expires_at=_iso(absolute),
-            idle_expires_at=_iso(min(ts + SESSION_IDLE_DELTA, absolute)),
+            idle_expires_at=_iso(min(ts + idle_delta, absolute)),
             approval_role=invite.approval_role,  # TASK-063：继承邀请的审批身份
         )
         store.save_session(data_dir, session)
+        from . import accounts as portal_accounts
+
+        portal_accounts.sync_account_on_invite_redeemed(data_dir, invite=invite, now=ts)
 
         common = dict(
             engagement_id=invite.engagement_id,
@@ -495,15 +539,22 @@ def authenticate_session(
             raise SessionError("not_found", "会话不存在")
         if session.revoked_at:
             raise SessionError("revoked", "会话已撤销")
-        # 纵深防御：邀请被撤销时即使会话文件漏标，也视为撤销（只读，不写文件）
+        # 纵深防御：邀请或已激活账号被撤销时即使会话文件漏标，也视为撤销（只读，不写文件）
         invite = store.load_invite(data_dir, session.invite_id)
         if invite is not None and invite.revoked_at:
             raise SessionError("revoked", "邀请已撤销")
+        from . import accounts as portal_accounts
+
+        if portal_accounts.is_account_revoked(
+            data_dir, session.engagement_id, session.email, invite_id=session.invite_id
+        ):
+            raise SessionError("revoked", "客户账号已撤销")
         absolute = _parse(session.absolute_expires_at)
         if ts >= absolute or ts >= _parse(session.idle_expires_at):
             raise SessionError("expired", "会话已过期")
 
         if touch:
+            idle_delta = effective_session_idle_delta()
             ha_repo = store._ha_repo(data_dir)
             if ha_repo is not None:
                 from v2.fde.pg_repository import HaStorageError
@@ -516,7 +567,7 @@ def authenticate_session(
                     if fresh.revoked_at:
                         raise SessionError("revoked", "会话已撤销")
                     fresh.last_seen_at = _iso(ts)
-                    fresh.idle_expires_at = _iso(min(ts + SESSION_IDLE_DELTA, _parse(fresh.absolute_expires_at)))
+                    fresh.idle_expires_at = _iso(min(ts + idle_delta, _parse(fresh.absolute_expires_at)))
                     try:
                         store.save_session(data_dir, fresh, expected_version=ver)
                         session = fresh
@@ -531,7 +582,7 @@ def authenticate_session(
                         break
             else:
                 session.last_seen_at = _iso(ts)
-                session.idle_expires_at = _iso(min(ts + SESSION_IDLE_DELTA, absolute))
+                session.idle_expires_at = _iso(min(ts + idle_delta, absolute))
                 store.save_session(data_dir, session)
     return session
 
@@ -637,6 +688,19 @@ def revoke_invite(
                 else {"invite_id": invite.invite_id},
                 now=ts,
             )
+        # v4.4：仅当已激活账号当前仍绑定本 invite_id 时级联撤销账号与名下会话，避免撤旧邀请误伤新邀请
+        from . import accounts as portal_accounts
+
+        portal_accounts.revoke_account(
+            data_dir,
+            engagement_id=invite.engagement_id,
+            email=invite.email,
+            actor_email=actor_email,
+            actor_role=actor_role or "fde",
+            reason=reason or "invite_revoked",
+            invite_id=invite.invite_id,
+            now=ts,
+        )
     return invite
 
 
@@ -644,6 +708,12 @@ __all__ = [
     "INVITE_DEFAULT_TTL_HOURS",
     "SESSION_ABSOLUTE_DELTA",
     "SESSION_IDLE_DELTA",
+    "INVITE_TTL_ENV",
+    "SESSION_IDLE_MINUTES_ENV",
+    "SESSION_ABSOLUTE_HOURS_ENV",
+    "effective_invite_default_ttl_hours",
+    "effective_session_idle_delta",
+    "effective_session_absolute_delta",
     "hash_token",
     "issue_invite",
     "redeem_invite",

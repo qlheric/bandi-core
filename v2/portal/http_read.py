@@ -185,6 +185,20 @@ def upload_view(up: Any) -> dict[str, Any]:
     return data
 
 
+def cr_client_view(cr: Any) -> dict[str, Any]:
+    """变更单客户投影：剥离内部代草操作员/被代表人邮箱，严禁内部审计邮箱进入 /api/portal/*。"""
+    data = cr.as_dict()
+    was_drafted = bool(str(data.get("drafted_by_fde") or "").strip())
+    data.pop("drafted_by_fde", None)
+    data.pop("on_behalf_of_email", None)
+    data.pop("drafted_by_actor", None)
+    if was_drafted:
+        data["submitted_by_email"] = "fde_drafted"
+        data["assessed_by"] = "fde_team"
+        data["drafted_by_fde"] = True
+    return data
+
+
 def build_engagement_view(api: Any, data_dir: Path, engagement_id: str) -> dict[str, Any]:
     """组装当前 Engagement 的客户可见视图（仅来自已发布快照，绝不回退 live 数据）。"""
     try:
@@ -208,7 +222,7 @@ def build_engagement_view(api: Any, data_dir: Path, engagement_id: str) -> dict[
             "ac_statuses": ac_statuses(data_dir, engagement_id, current_sha, names, current_snap=snap),
             "go_live": go_live_view(data_dir, engagement_id, current_sha, names),
         },
-        "change_requests": [cr.as_dict() for cr in portal_cr.list_change_requests(data_dir, engagement_id)],
+        "change_requests": [cr_client_view(cr) for cr in portal_cr.list_change_requests(data_dir, engagement_id)],
         "uploads": [upload_view(up) for up in portal_uploads.list_uploads(data_dir, engagement_id)],
         "lifecycle": _select_lifecycle(
             data_dir, engagement_id, eng_stage if isinstance(eng_stage, str) else None
@@ -217,8 +231,14 @@ def build_engagement_view(api: Any, data_dir: Path, engagement_id: str) -> dict[
     }
 
 
-def build_attestation_view(data_dir: Path, engagement_id: str) -> dict[str, Any]:
-    """客户侧只读脱敏治理、能力包与交付验真证明（独立于 /engagement 快照）。"""
+def build_attestation_view(
+    data_dir: Path,
+    engagement_id: str,
+    *,
+    session_email: str = "",
+    smtp_ready: bool = False,
+) -> dict[str, Any]:
+    """客户侧只读脱敏治理、能力包、环境真伪诚实披露与交付验真证明（独立于 /engagement 快照）。"""
     return portal_http_support.build_attestation_view(
         data_dir,
         engagement_id,
@@ -226,6 +246,8 @@ def build_attestation_view(data_dir: Path, engagement_id: str) -> dict[str, Any]
         fde_plugin_mount_mod=fde_plugin_mount,
         fde_vendor_gov_mod=fde_vendor_gov,
         fde_ext_receipts_mod=fde_ext_receipts,
+        session_email=session_email,
+        smtp_ready=smtp_ready,
     )
 
 
@@ -278,6 +300,8 @@ def dispatch_get(api: Any, handler: Any, parts: list[str], query: Mapping[str, l
         parts == ["session"]
         or parts == ["engagement"]
         or parts == ["attestation"]
+        or parts == ["exec-brief"]
+        or (len(parts) == 2 and parts[0] == "prototypes")
         or (len(parts) in (2, 3) and parts[0] == "uploads")
     )
     if not known:
@@ -285,6 +309,8 @@ def dispatch_get(api: Any, handler: Any, parts: list[str], query: Mapping[str, l
             parts
             in (
                 ["auth", "redeem"],
+                ["auth", "login"],
+                ["auth", "activate-account"],
                 ["auth", "logout"],
                 ["change-requests"],
                 ["approvals", "ac"],
@@ -293,6 +319,7 @@ def dispatch_get(api: Any, handler: Any, parts: list[str], query: Mapping[str, l
                 ["uploads"],
             )
             or (len(parts) == 3 and parts[0] == "change-requests" and parts[2] == "decide")
+            or (len(parts) == 3 and parts[0] == "milestones" and parts[2] == "decide")
         ):
             raise HttpError(405, "method_not_allowed", "该路由不支持 GET")
         raise HttpError(404, "not_found", "没有这个 Portal 路由")
@@ -319,7 +346,12 @@ def dispatch_get(api: Any, handler: Any, parts: list[str], query: Mapping[str, l
         _json(handler, 200, view)
         return
     if parts == ["attestation"]:
-        att = api.attestation_view(data_dir, session.engagement_id)
+        att = build_attestation_view(
+            data_dir,
+            session.engagement_id,
+            session_email=session.email,
+            smtp_ready=bool(api.smtp_ready()),
+        )
         api._record(
             handler,
             "attestation_viewed",
@@ -333,6 +365,53 @@ def dispatch_get(api: Any, handler: Any, parts: list[str], query: Mapping[str, l
             strict=True,
         )
         _json(handler, 200, att)
+        return
+    if parts == ["exec-brief"]:
+        from v2.fde import exec_brief as fde_exec_brief
+
+        res = fde_exec_brief.render_exec_brief_html(data_dir, session.engagement_id)
+        api._record(
+            handler,
+            "exec_brief_viewed",
+            session=session,
+            object_type="engagement",
+            object_id=session.engagement_id,
+            detail={"body_sha256": res["body_sha256"][:16]},
+        )
+        ascii_name, encoded = safe_download_name(f"exec-brief-{session.engagement_id}.html")
+        extra_hdrs = [
+            ("Content-Security-Policy", fde_exec_brief.EXEC_BRIEF_CSP),
+            ("Referrer-Policy", "no-referrer"),
+        ]
+        if str((query.get("download") or ["1"])[0] or "1").strip() != "0":
+            extra_hdrs.append(
+                ("Content-Disposition", f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}")
+            )
+        _respond(handler, 200, res["html"].encode("utf-8"), "text/html; charset=utf-8", extra_hdrs)
+        return
+    if len(parts) == 2 and parts[0] == "prototypes":
+        from . import prototypes as portal_prototypes
+
+        pid = urllib.parse.unquote(parts[1])
+        meta, raw_bytes = portal_prototypes.read_prototype_html(data_dir, session.engagement_id, pid)
+        api._record(
+            handler,
+            "prototype_viewed",
+            session=session,
+            object_type="prototype",
+            object_id=pid,
+            detail={"sha256": str(meta.get("sha256") or "")[:16]},
+        )
+        _respond(
+            handler,
+            200,
+            raw_bytes,
+            "text/html; charset=utf-8",
+            [
+                ("Content-Security-Policy", portal_prototypes.SANDBOX_CSP_HEADER),
+                ("Referrer-Policy", "no-referrer"),
+            ],
+        )
         return
     if len(parts) == 2:  # uploads/{id}
         up = portal_uploads.load_upload(data_dir, session.engagement_id, parts[1])

@@ -116,9 +116,16 @@ PERSISTENT_STATE_REGISTRY: tuple[StateDomainSpec, ...] = (
     StateDomainSpec("capability_matrix", "v2.fde.capability_matrix", "capability_matrix", "raw_json_collection", "engagement", "capability/matrix-*.json"),
     StateDomainSpec("handover_drill", "v2.fde.handover_drill", "handover_drill", "raw_json_collection", "engagement", "handover/drill-*.json"),
     StateDomainSpec("index_review_report", "v2.fde.index_review", "index_review_report", "raw_json_collection", "engagement", "index-reviews/*.json"),
-    # v4.2.0 Wave 2：失败自动沉淀黄金评测集与盲态影子对比报告（53/53 = 100% 零共享盘 HA，0 新增 PG 表）
+    # v4.2.0 Wave 2：失败自动沉淀黄金评测集与盲态影子对比报告
     StateDomainSpec("golden_eval_case", "v2.fde.golden_eval", "golden_eval_case", "raw_json_collection", "engagement", "eval-runs/golden-cases/*.json"),
     StateDomainSpec("shadow_diff_report", "v2.fde.golden_eval", "shadow_diff_report", "raw_json_collection", "engagement", "eval-runs/shadow-diffs/*.json"),
+    # v4.4 Change 2：合同条款注册表、客户长期账号、离线核验码、分期里程碑与沙箱原型（59/59 = 100% 零共享盘 HA，0 新增 PG 表）
+    StateDomainSpec("clause_registry", "v2.fde.clause_registry", "clause_registry", "json_doc", "engagement", "clause-registry.json"),
+    StateDomainSpec("portal_account", "v2.portal.accounts", "portal_account", "keyed_json", "global", "portal/accounts/*.json", migrated_by_registry=False),
+    StateDomainSpec("portal_offline_code", "v2.portal.accounts", "portal_offline_code", "keyed_json", "engagement", "portal/offline-codes/*.json", migrated_by_registry=False),
+    StateDomainSpec("portal_milestone", "v2.portal.milestones", "portal_milestone", "keyed_json", "engagement", "portal/milestones/*.json", migrated_by_registry=False),
+    StateDomainSpec("portal_prototype_meta", "v2.portal.prototypes", "portal_prototype_meta", "keyed_json", "engagement", "portal/prototypes/*.json", migrated_by_registry=False),
+    StateDomainSpec("portal_prototype_blob", "v2.portal.prototypes", "portal_prototype_blob", "keyed_json", "engagement", "portal/prototypes/*.html", migrated_by_registry=False),
 )
 
 REGISTRY_BY_DOMAIN_ID: Mapping[str, StateDomainSpec] = {

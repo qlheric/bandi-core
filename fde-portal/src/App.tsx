@@ -6,13 +6,15 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import * as api from './api'
 import { usePortalStream } from './usePortalStream'
 import { approvalRoleLabel, computeNextStep, computeTodos, derivePortalMetrics, GO_LIVE_STATE, roleLabel } from './portalHelpers'
-import { AcRow, ArdDocumentCard, Empty, ErrorPanel, EvidencePage, GoLiveSteps, GovernanceAttestationCard, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, SignatureMeaningField, Splash, StateChip } from './portalPages'
+import { AcRow, Empty, ErrorPanel, EvidencePage, GoLiveSteps, GovernanceAttestationCard, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, SignatureMeaningField, Splash, StateChip } from './portalPages'
 import type { PortalAct } from './portalPages'
 import type { EngagementView, PageKey, PortalAttestation, SessionView } from './types'
 
 const PortalGateSplash = lazy(() => import('./PortalAuthGate').then((m) => ({ default: m.PortalGateSplash })))
 const RequestsSecondaryPanels = lazy(() => import('./portalRequestsPanels').then((m) => ({ default: m.RequestsSecondaryPanels })))
 const GoLiveRejectBox = lazy(() => import('./portalRequestsPanels').then((m) => ({ default: m.GoLiveRejectBox })))
+const ArdDocumentCard = lazy(() => import('./portalRequestsPanels').then((m) => ({ default: m.ArdDocumentCard })))
+const PortalBossExtras = lazy(() => import('./PortalBossExtras'))
 
 const PAGES: Array<{ key: PageKey; titleZh: string; label: string; code: string }> = [
   { key: 'overview', titleZh: '项目概览', label: 'Overview', code: '01' },
@@ -266,12 +268,12 @@ function Portal({
         {view && (
           <PortalPageFrame pageKey={page}>
             {loadError && <div className="flash is-bad">{loadError}</div>}
-            {page === 'overview' && <OverviewPage view={view} session={session} attestation={attestation} />}
+            {page === 'overview' && <OverviewPage view={view} session={session} attestation={attestation} act={act} />}
             {page === 'requirements' && <RequirementsPage view={view} session={session} act={act} />}
             {page === 'evidence' && <EvidencePage view={view} />}
             {page === 'requests' && (
               <div className="grid">
-                <Suspense fallback={<LoadingPanel />}><RequestsSecondaryPanels view={view} session={session} act={act} notify={notify} reload={reload} /></Suspense>
+                <Suspense fallback={<LoadingPanel />}><RequestsSecondaryPanels view={view} session={session} attestation={attestation} act={act} notify={notify} reload={reload} /></Suspense>
                 <GoLiveZone view={view} session={session} reload={reload} act={act} />
               </div>
             )}
@@ -282,12 +284,25 @@ function Portal({
   )
 }
 
-function OverviewPage({ view, session, attestation }: { view: EngagementView; session: SessionView; attestation: PortalAttestation | null }) {
+function OverviewPage({
+  view,
+  session,
+  attestation,
+  act,
+}: {
+  view: EngagementView
+  session: SessionView
+  attestation: PortalAttestation | null
+  act: PortalAct
+}) {
   const d = useMemo(() => derivePortalMetrics(view, session), [view, session])
   const steps = view.lifecycle?.customer_steps ?? []
   const stepIdx = view.lifecycle?.customer_index ?? -1
   return (
     <div className="grid">
+      <Suspense fallback={null}>
+        <PortalBossExtras view={view} session={session} attestation={attestation} act={act} />
+      </Suspense>
       <Panel title="交付阶段" code="STG">
         {steps.length ? (
           <ol className="stagebar" style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}>
@@ -334,7 +349,7 @@ function RequirementsPage({ view, session, act }: { view: EngagementView; sessio
 
   return (
     <div className="grid">
-      <ArdDocumentCard ard={ard} />
+      <Suspense fallback={null}><ArdDocumentCard ard={ard} /></Suspense>
       <Panel
         title="验收标准（AC）"
         code="AC"

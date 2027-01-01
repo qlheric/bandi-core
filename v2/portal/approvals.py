@@ -508,11 +508,17 @@ def approve_go_live(
     comment: str = "",
     otp_challenge_id: str = "",
     otp_code: str = "",
+    auth_mode: str = "",
+    offline_code_id: str = "",
+    offline_code: str = "",
+    totp_code: str = "",
     signature_meaning: str = "",
     signer_display_name: str = "",
     now: datetime | None = None,
 ) -> ApprovalRecord:
-    """Go-Live 串行双签的一票（v3.3 HA 唯一槽位 `expected_version=0` 彻底防多 Pod 并发双签 + Part 11 三要素绑定）。"""
+    """Go-Live 串行双签的一票（v3.3 HA 唯一槽位 `expected_version=0` + v4.4 绑定式离线核验码/TOTP + Part 11 三要素绑定）。"""
+    from . import accounts as portal_accounts
+
     ts = _now(now)
     email = _check_actor(actor_email, actor_role)
     _check_decision(decision)
@@ -523,6 +529,17 @@ def approve_go_live(
     if decision == "rejected" and not str(comment or "").strip():
         raise ApprovalError("comment_required", "拒绝必须填写原因")
 
+    mode_clean = str(auth_mode or "").strip().lower()
+    if not mode_clean:
+        if offline_code_id or offline_code:
+            mode_clean = "offline_code"
+        elif totp_code and not otp_challenge_id:
+            mode_clean = "totp"
+        else:
+            mode_clean = "email_otp"
+    if mode_clean not in ("email_otp", "offline_code", "totp"):
+        raise ApprovalError("invalid", "auth_mode 必须是 email_otp / offline_code / totp 之一")
+
     slot_key = f"{engagement_id}:go_live:{snapshot_sha256}:{approval_role}"
     with store.portal_process_lock(data_dir):
         _require_current(data_dir, engagement_id, snapshot_sha256)
@@ -530,8 +547,13 @@ def approve_go_live(
         _check_go_live_turn(records, approval_role, email)
 
         new_id = _new_approval_id(ts)
-        if decision == "approved" and (not otp_challenge_id or not otp_code):
-            raise OtpError("invalid", "批准 Go-Live 必须提供邮箱验证码")
+        if decision == "approved":
+            if mode_clean == "email_otp" and (not otp_challenge_id or not otp_code):
+                raise OtpError("invalid", "批准 Go-Live 必须提供邮箱验证码")
+            if mode_clean == "offline_code" and (not offline_code_id or not offline_code):
+                raise portal_accounts.AccountError("invalid", "离线核验码编号与核验码均不能为空")
+            if mode_clean == "totp" and not totp_code:
+                raise portal_accounts.AccountError("totp_invalid", "请输入 6 位离线 TOTP 验证码")
 
         # 先以 expected_version=0 唯一建槽抢占本步骤（每快照每步骤全局仅允许 1 个胜者，彻底消除跨 Pod 双占坑）
         claimed_slot = _claim_ha_go_live_slot(data_dir, engagement_id, slot_key, new_id, email, ts=ts)
@@ -540,10 +562,32 @@ def approve_go_live(
             _check_go_live_turn(_go_live_records(data_dir, engagement_id, snapshot_sha256), approval_role, email)
             otp_verified = False
             if decision == "approved":
-                # 失败抛 OtpError，自动释放槽位且不写批准记录；OTP 必须绑定同一快照 + 同一步骤 + 同一邮箱
-                verify_otp(data_dir, challenge_id=otp_challenge_id, code=otp_code,
-                           engagement_id=engagement_id, email=email,
-                           snapshot_sha256=snapshot_sha256, step=approval_role, now=ts)
+                if mode_clean == "offline_code":
+                    portal_accounts.verify_offline_go_live_code(
+                        data_dir,
+                        code_id=offline_code_id,
+                        code=offline_code,
+                        engagement_id=engagement_id,
+                        email=email,
+                        snapshot_sha256=snapshot_sha256,
+                        step=approval_role,
+                        now=ts,
+                    )
+                elif mode_clean == "totp":
+                    portal_accounts.verify_account_totp_for_go_live(
+                        data_dir,
+                        engagement_id=engagement_id,
+                        email=email,
+                        totp_code=totp_code,
+                        snapshot_sha256=snapshot_sha256,
+                        step=approval_role,
+                        now=ts,
+                    )
+                else:
+                    # 失败抛 OtpError，自动释放槽位且不写批准记录；OTP 必须绑定同一快照 + 同一步骤 + 同一邮箱
+                    verify_otp(data_dir, challenge_id=otp_challenge_id, code=otp_code,
+                               engagement_id=engagement_id, email=email,
+                               snapshot_sha256=snapshot_sha256, step=approval_role, now=ts)
                 otp_verified = True
 
             rec = ApprovalRecord(

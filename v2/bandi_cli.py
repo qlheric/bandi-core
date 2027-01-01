@@ -63,6 +63,10 @@ def _cmd_up(args: argparse.Namespace) -> int:
     if profile == "solo":
         child_env.setdefault("BANDI_STORAGE_BACKEND", "file")
         child_env.setdefault("BANDI_STRICT_CLOUD_DATA_LEVEL", "1")
+        # v4.4 D-067/D-072：小微/私有化开箱默认 72h 邀请激活窗口 + 4h 工作日空闲超时 + 12h 绝对会话上限
+        child_env.setdefault("PORTAL_INVITE_DEFAULT_TTL_HOURS", "72")
+        child_env.setdefault("PORTAL_SESSION_IDLE_MINUTES", "240")
+        child_env.setdefault("PORTAL_SESSION_ABSOLUTE_HOURS", "12")
         if not args.portal_only:
             # D-037 / v4.3.3：solo 同端口模式下默认门户基址对齐当前监听端口，且不覆盖外部显式 PORTAL_PUBLIC_BASE_URL
             if not str(child_env.get("PORTAL_PUBLIC_BASE_URL") or "").strip():

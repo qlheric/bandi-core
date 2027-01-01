@@ -403,3 +403,13 @@ export async function uploadFile(file: File): Promise<{ upload: PortalUpload }> 
 export function uploadDownloadUrl(uploadId: string): string {
   return `${API_BASE}/uploads/${encodeURIComponent(uploadId)}/download`
 }
+
+export function portalPost<T>(path: string, body?: unknown, csrf = true): Promise<T> {
+  return request<T>('POST', path, body, { csrf })
+}
+
+export function adoptSession(res: RedeemResponse): RedeemResponse {
+  setCsrf(res.csrf_token)
+  activeSession = res.session
+  return res
+}

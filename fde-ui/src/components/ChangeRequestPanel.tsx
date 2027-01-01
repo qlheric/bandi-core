@@ -2,12 +2,14 @@ import { useEffect, useState } from 'react'
 import type React from 'react'
 import {
   assessChangeRequest,
+  draftChangeRequestForClient,
   emergencyLeadChangeRequest,
   recordChangeRequestPostReview,
 } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from './ActionConfirmModal'
 import { crStatusLabel, parseEvidenceRefs, postReviewOverdue } from './adminHelpers'
 import { errorText } from './shared'
+import { SlideOverSheet } from './SlideOverSheet'
 import type { AssessRiskTier, ChangeRequest } from '../types'
 
 export function ChangeRequestPanel({
@@ -47,6 +49,17 @@ export function ChangeRequestPanel({
   const [reviewBusy, setReviewBusy] = useState(false)
   const [reviewErr, setReviewErr] = useState('')
   const [reviewMsg, setReviewMsg] = useState('')
+  const [draftOpen, setDraftOpen] = useState(false)
+  const [draftEmail, setDraftEmail] = useState('')
+  const [draftTitle, setDraftTitle] = useState('')
+  const [draftDesc, setDraftDesc] = useState('')
+  const [draftRiskTier, setDraftRiskTier] = useState<AssessRiskTier>('normal')
+  const [draftImpact, setDraftImpact] = useState('')
+  const [draftCatalogRef, setDraftCatalogRef] = useState('')
+  const [draftCatalogVer, setDraftCatalogVer] = useState('')
+  const [draftRationale, setDraftRationale] = useState('')
+  const [draftBusy, setDraftBusy] = useState(false)
+  const [draftErr, setDraftErr] = useState('')
   const { confirmAction, modalProps } = useConfirmDialog()
 
   useEffect(() => {
@@ -161,23 +174,135 @@ export function ChangeRequestPanel({
       .finally(() => setReviewBusy(false))
   }
 
+  const onDraftForClient = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (draftBusy) return
+    if (!draftEmail.trim() || !draftTitle.trim() || !draftDesc.trim() || !draftImpact.trim()) {
+      setDraftErr('请填写代表客户邮箱、变更标题、变更说明与影响分析')
+      return
+    }
+    setDraftBusy(true)
+    setDraftErr('')
+    draftChangeRequestForClient(engagementId, {
+      on_behalf_of_email: draftEmail.trim(),
+      title: draftTitle.trim(),
+      description: draftDesc.trim(),
+      risk_tier: draftRiskTier,
+      impact_analysis: draftImpact.trim(),
+      rationale: draftRationale.trim(),
+      ...(draftRiskTier === 'standard'
+        ? { catalog_ref: draftCatalogRef.trim(), catalog_version: draftCatalogVer.trim() }
+        : {}),
+    })
+      .then((res) => {
+        setDraftEmail('')
+        setDraftTitle('')
+        setDraftDesc('')
+        setDraftRiskTier('normal')
+        setDraftImpact('')
+        setDraftCatalogRef('')
+        setDraftCatalogVer('')
+        setDraftRationale('')
+        setDraftOpen(false)
+        onNotify?.('ok', `已代客起草并评估变更单 ${res.change_request.cr_id}（状态 ${res.change_request.status}，审批权归客户门户）`)
+        onReloadCrs()
+        onChanged()
+      })
+      .catch((cause: unknown) => setDraftErr(errorText(cause)))
+      .finally(() => setDraftBusy(false))
+  }
+
   return (
     <div id="section-change-requests" className="panel admin-cr" data-testid="panel-change-requests">
       <ActionConfirmModal {...modalProps} />
+      <SlideOverSheet
+        open={draftOpen}
+        busy={draftBusy}
+        title="FDE 代客起草并评估变更单（D-048）"
+        kicker="破单老板 SoD 死锁 · 审批权仍归客户门户"
+        subtitle="FDE 代为记录客户口头/会议变更诉求并附影响评估；提交后直接进入待客户批准，起草人严禁自批。"
+        testId="sheet-draft-cr-for-client"
+        width="sm"
+        onClose={() => setDraftOpen(false)}
+      >
+        <form className="admin-form" onSubmit={onDraftForClient} data-testid="cr-draft-for-client-form">
+          <label className="admin-field">
+            <span>代表客户邮箱 *</span>
+            <input type="text" value={draftEmail} onChange={(e) => setDraftEmail(e.target.value)} placeholder="boss@client.example" autoComplete="off" required />
+          </label>
+          <label className="admin-field">
+            <span>变更标题 *</span>
+            <input type="text" value={draftTitle} onChange={(e) => setDraftTitle(e.target.value)} placeholder="如 放宽历史回溯窗口至 90 天" required />
+          </label>
+          <label className="admin-field">
+            <span>变更详细说明 *</span>
+            <textarea rows={3} value={draftDesc} onChange={(e) => setDraftDesc(e.target.value)} placeholder="描述具体变更内容与范围" required />
+          </label>
+          <label className="admin-field">
+            <span>风险分级 *</span>
+            <select value={draftRiskTier} onChange={(e) => setDraftRiskTier(e.target.value as AssessRiskTier)}>
+              <option value="normal">常规变更（normal）</option>
+              <option value="high">高风险变更（high）</option>
+              <option value="emergency">紧急热修（emergency）</option>
+              <option value="standard">标准变更（standard · 需预授权目录）</option>
+            </select>
+          </label>
+          <label className="admin-field">
+            <span>FDE 影响分析 *</span>
+            <textarea rows={2} value={draftImpact} onChange={(e) => setDraftImpact(e.target.value)} placeholder="必填：说明范围、成本与回归影响" required />
+          </label>
+          {draftRiskTier === 'standard' && (
+            <>
+              <label className="admin-field">
+                <span>预授权目录编号 *</span>
+                <input type="text" value={draftCatalogRef} onChange={(e) => setDraftCatalogRef(e.target.value)} placeholder="catalog_ref" autoComplete="off" />
+              </label>
+              <label className="admin-field">
+                <span>预授权目录版本 *</span>
+                <input type="text" value={draftCatalogVer} onChange={(e) => setDraftCatalogVer(e.target.value)} placeholder="catalog_version" autoComplete="off" />
+              </label>
+            </>
+          )}
+          <label className="admin-field">
+            <span>业务理由（可选）</span>
+            <textarea rows={2} value={draftRationale} onChange={(e) => setDraftRationale(e.target.value)} placeholder="如 客户电话/会议确认" />
+          </label>
+          {draftErr && <p className="admin-error">代草失败：{draftErr}</p>}
+          <div className="admin-row__actions">
+            <button className="admin-btn admin-btn--primary" type="submit" disabled={draftBusy}>
+              {draftBusy ? '提交中…' : '创建并提交代草 CR'}
+            </button>
+            <button className="admin-btn" type="button" onClick={() => setDraftOpen(false)}>取消</button>
+          </div>
+        </form>
+      </SlideOverSheet>
       <header className="panel__head">
         <div>
           <span className="panel__kicker">FDE 评估 · 紧急 Lead 首签 · 24h 复盘</span>
           <h2>变更单治理（CR）</h2>
         </div>
-        <button
-          className="ghost-btn"
-          type="button"
-          onClick={onReloadCrs}
-          disabled={crsBusy}
-          data-testid="cr-refresh-btn"
-        >
-          {crsBusy ? '读取中…' : '刷新变更单'}
-        </button>
+        <div className="admin-row__actions">
+          <button
+            className="admin-btn admin-btn--primary"
+            type="button"
+            onClick={() => {
+              setDraftErr('')
+              setDraftOpen(true)
+            }}
+            data-testid="open-draft-cr-sheet-btn"
+          >
+            + 代客起草 CR
+          </button>
+          <button
+            className="ghost-btn"
+            type="button"
+            onClick={onReloadCrs}
+            disabled={crsBusy}
+            data-testid="cr-refresh-btn"
+          >
+            {crsBusy ? '读取中…' : '刷新变更单'}
+          </button>
+        </div>
       </header>
       <p className="admin-hint">
         仅内部工作台：变更单列表只读显示。FDE 评估不自动批准客户 CR（standard 档需命中预授权目录，由后端最终校验）；FDE Lead 首签仅对 emergency 档，由后端固定 actor_role=fde_lead；紧急复盘为紧急变更批准后的内部记录，不替代客户审批。客户决定仍在客户门户完成。

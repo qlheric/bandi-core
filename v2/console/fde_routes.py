@@ -79,11 +79,19 @@ from . import fde_routes_governance as fde_gov_routes
 from . import fde_routes_operations as fde_ops_routes
 from .fde_routes_portal_admin import (
     resolve_portal_base_url,
+    serve_account_revoke,
+    serve_clause_registry_save,
+    serve_clause_registry_show,
     serve_cr_action,
+    serve_cr_draft_for_client,
     serve_evidence_visibility,
+    serve_exec_brief_html,
     serve_invite_issue,
     serve_invite_revoke,
+    serve_milestone_define,
+    serve_offline_code_issue,
     serve_portal_publish,
+    serve_prototype_register,
 )
 
 
@@ -103,6 +111,12 @@ def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]
         return True
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "next":
         serve_harness_next(handler, urllib.parse.unquote(parts[2]), query)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "clause-registry":
+        serve_clause_registry_show(handler, urllib.parse.unquote(parts[2]))
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "exec-brief":
+        serve_exec_brief_html(handler, urllib.parse.unquote(parts[2]), query)
         return True
     if (
         len(parts) == 5
@@ -191,6 +205,44 @@ def handle_fde_write(
         and parts[3:] == ["portal", "publish"]
     ):
         serve_portal_publish(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 5
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3:] == ["portal", "offline-codes"]
+    ):
+        serve_offline_code_issue(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 5
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3:] == ["portal", "prototypes"]
+    ):
+        serve_prototype_register(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 6
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3:] == ["portal", "accounts", "revoke"]
+    ):
+        serve_account_revoke(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 5
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3:] == ["portal", "milestones"]
+    ):
+        serve_milestone_define(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "clause-registry":
+        serve_clause_registry_save(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 5
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3:] == ["change-requests", "draft-for-client"]
+    ):
+        serve_cr_draft_for_client(handler, urllib.parse.unquote(parts[2]), body)
         return True
     if (
         len(parts) == 6

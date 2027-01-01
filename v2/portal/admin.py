@@ -107,7 +107,7 @@ def issue_client_invite(
     role: str,
     created_by: str = "fde@local",
     approval_role: str = "",
-    ttl_hours: float = 24,
+    ttl_hours: float | None = None,
     now: datetime | None = None,
 ) -> IssuedInvite:
     """签发客户邀请：先拦截“Reviewer 带双签身份”，再走 auth.issue_invite（保留其审计/旧邀请撤销/内核校验）。
@@ -389,6 +389,104 @@ def record_emergency_post_review(
     )
 
 
+def draft_change_request_for_client_as_fde(
+    data_dir: Path,
+    *,
+    engagement_id: str,
+    on_behalf_of_email: str,
+    title: str,
+    description: str,
+    risk_tier: str,
+    impact_analysis: str,
+    rationale: str = "",
+    expected_date: str = "",
+    affected_ac_ids: Sequence[str] = (),
+    catalog_ref: str = "",
+    catalog_version: str = "",
+    actor_email: str = "fde@local",
+    actor_role: str = FDE_ROLE,
+    actor_id: str = "",
+    now: datetime | None = None,
+) -> crm.ChangeRequest:
+    """v4.4 D-048：FDE 代客起草并评估 CR，交由客户批准人独立签认。"""
+    if actor_role not in (FDE_ROLE, FDE_LEAD_ROLE):
+        raise crm.ChangeRequestError("forbidden", "只有 fde / fde_lead 可以代客起草变更单")
+    return crm.draft_change_request_for_client(
+        Path(data_dir),
+        engagement_id=engagement_id,
+        fde_email=actor_email,
+        actor_role=actor_role,
+        on_behalf_of_email=on_behalf_of_email,
+        title=title,
+        description=description,
+        risk_tier=risk_tier,
+        impact_analysis=impact_analysis,
+        rationale=rationale,
+        expected_date=expected_date,
+        affected_ac_ids=affected_ac_ids,
+        catalog_ref=catalog_ref,
+        catalog_version=catalog_version,
+        actor_id=actor_id,
+        now=now,
+    )
+
+
+def revoke_portal_account(
+    data_dir: Path,
+    *,
+    engagement_id: str,
+    email: str,
+    actor_email: str = "fde@local",
+    reason: str = "",
+    now: datetime | None = None,
+) -> bool:
+    """显式撤销客户自助续登账号及该邮箱全部活跃会话（无视历史邀请是否已过期清理）。"""
+    from . import accounts as portal_accounts
+
+    _require_engagement(Path(data_dir), engagement_id)
+    return portal_accounts.revoke_account(
+        Path(data_dir),
+        engagement_id=engagement_id,
+        email=email,
+        actor_email=actor_email,
+        actor_role=FDE_ROLE,
+        reason=reason or "admin_account_revoked",
+        invite_id="",
+        now=now,
+    )
+
+
+def issue_offline_go_live_code(
+    data_dir: Path,
+    *,
+    engagement_id: str,
+    email: str,
+    step: str,
+    snapshot_sha256: str = "",
+    issued_by: str = "fde@local",
+    ttl_minutes: int = 120,
+    enforce_dual_custody: bool = False,
+    now: datetime | None = None,
+):
+    """v4.4 D-038：无公网 SMTP 场景下由 FDE 为当前已发布快照签发绑定式一次性离线 Go-Live 双签核验码。"""
+    from . import accounts as portal_accounts
+
+    target_sha = str(snapshot_sha256 or "").strip() or snapshots.current_snapshot_sha(Path(data_dir), engagement_id)
+    if not target_sha:
+        raise snapshots.SnapshotStale("尚无已发布快照，请先发布后再签发离线双签核验码")
+    return portal_accounts.issue_offline_go_live_code(
+        Path(data_dir),
+        engagement_id=engagement_id,
+        email=email,
+        snapshot_sha256=target_sha,
+        step=step,
+        issued_by=issued_by,
+        ttl_minutes=ttl_minutes,
+        enforce_dual_custody=enforce_dual_custody,
+        now=now,
+    )
+
+
 __all__ = [
     "INVITE_META_KEYS",
     "FDE_ROLE",
@@ -399,11 +497,14 @@ __all__ = [
     "list_invites",
     "issue_client_invite",
     "revoke_client_invite",
+    "revoke_portal_account",
     "set_evidence_visibility",
     "release_preview",
     "publish_release",
     "portal_status",
     "list_change_requests",
+    "draft_change_request_for_client_as_fde",
+    "issue_offline_go_live_code",
     "assess_change_request_as_fde",
     "emergency_lead_decide",
     "record_emergency_post_review",

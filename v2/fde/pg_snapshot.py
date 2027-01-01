@@ -150,6 +150,44 @@ def export_engagement_to_files(repo: Any, engagement_id: str, out_data_dir: Path
         if idx_lines:
             idx_out.write_text("\n".join(idx_lines) + "\n", encoding="utf-8")
 
+    # 同步导出 v4.4 Change 2 持久化域（条款注册表、客户账号、离线码、里程碑与沙箱原型）
+    import base64 as _b64
+
+    cl_doc = repo.get_document("clause_registry", eid)
+    if isinstance(cl_doc, Mapping):
+        (eng_out / "clause-registry.json").write_text(
+            json.dumps(dict(cl_doc), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    for _dk, acc_doc in repo.list_documents("portal_account", engagement_id=eid, skip_corrupt=True):
+        if isinstance(acc_doc, Mapping) and str(acc_doc.get("account_id") or "").strip():
+            aid = fde_store.validate_safe_id(str(acc_doc["account_id"]), "account_id")
+            acc_f = target_root / "fde" / "portal" / "accounts" / f"{aid}.json"
+            acc_f.parent.mkdir(parents=True, exist_ok=True)
+            acc_f.write_text(json.dumps(dict(acc_doc), ensure_ascii=False, indent=2), encoding="utf-8")
+    for _dk, olc_doc in repo.list_documents("portal_offline_code", engagement_id=eid, skip_corrupt=True):
+        if isinstance(olc_doc, Mapping) and str(olc_doc.get("code_id") or "").strip():
+            cid = fde_store.validate_safe_id(str(olc_doc["code_id"]), "code_id")
+            olc_f = eng_out / "portal" / "offline-codes" / f"{cid}.json"
+            olc_f.parent.mkdir(parents=True, exist_ok=True)
+            olc_f.write_text(json.dumps(dict(olc_doc), ensure_ascii=False, indent=2), encoding="utf-8")
+    for _dk, ms_doc in repo.list_documents("portal_milestone", engagement_id=eid, skip_corrupt=True):
+        if isinstance(ms_doc, Mapping) and str(ms_doc.get("milestone_id") or "").strip():
+            mid = fde_store.validate_safe_id(str(ms_doc["milestone_id"]), "milestone_id")
+            ms_f = eng_out / "portal" / "milestones" / f"{mid}.json"
+            ms_f.parent.mkdir(parents=True, exist_ok=True)
+            ms_f.write_text(json.dumps(dict(ms_doc), ensure_ascii=False, indent=2), encoding="utf-8")
+    for dkey, pm_doc in repo.list_documents("portal_prototype_meta", engagement_id=eid, skip_corrupt=True):
+        if isinstance(pm_doc, Mapping) and str(pm_doc.get("prototype_id") or "").strip():
+            pid = fde_store.validate_safe_id(str(pm_doc["prototype_id"]), "prototype_id")
+            p_dir_out = eng_out / "portal" / "prototypes"
+            p_dir_out.mkdir(parents=True, exist_ok=True)
+            (p_dir_out / f"{pid}.json").write_text(
+                json.dumps(dict(pm_doc), ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            pb_doc = repo.get_document("portal_prototype_blob", dkey)
+            if isinstance(pb_doc, Mapping) and isinstance(pb_doc.get("html_b64"), str):
+                (p_dir_out / f"{pid}.html").write_bytes(_b64.b64decode(pb_doc["html_b64"]))
+
     return {
         "ok": True,
         "engagement_id": eid,
@@ -693,11 +731,19 @@ def _collect_file_first_migration_plan(source_root: Path) -> dict[str, Any]:
         )
         ns_counts[ns] = ns_counts.get(ns, 0) + 1
 
-    # 1) 全局操作员注册表（team_operators）
+    # 1) 全局操作员注册表（team_operators）与 Portal 已激活客户账号（portal_account）
     op_file = fde_dir / "operators.json"
     if op_file.is_file():
         op_doc = _safe_load_json_dict(op_file, label="fde/operators.json")
         _add_kv("team_operators", "registry", "__team__", op_doc)
+    acc_dir = fde_dir / "portal" / "accounts"
+    if acc_dir.is_dir():
+        for acc_f in sorted(acc_dir.glob("*.json")):
+            acc_doc = _safe_load_json_dict(acc_f, label=f"fde/portal/accounts/{acc_f.name}")
+            aid = str(acc_doc.get("account_id") or acc_f.stem)
+            acc_eid = str(acc_doc.get("engagement_id") or "")
+            if aid and acc_eid:
+                _add_kv("portal_account", aid, acc_eid, acc_doc)
 
     # 2) 逐 Engagement 迁移全部持久化热状态
     eng_root = fde_dir / "engagements"
@@ -817,6 +863,40 @@ def _collect_file_first_migration_plan(source_root: Path) -> dict[str, Any]:
                         u_doc = _safe_load_json_dict(uf, label=f"{eid}/portal/uploads/{uf.name}")
                         uid = str(u_doc.get("upload_id") or uf.stem)
                         _add_kv("portal_upload", f"{eid}:{uid}", eid, u_doc)
+                # v4.4 Change 2：离线核验码、分期里程碑与沙箱原型
+                olc_dir = p_dir / "offline-codes"
+                if olc_dir.is_dir():
+                    for of in sorted(olc_dir.glob("*.json")):
+                        o_doc = _safe_load_json_dict(of, label=f"{eid}/portal/offline-codes/{of.name}")
+                        oid = str(o_doc.get("code_id") or of.stem)
+                        _add_kv("portal_offline_code", oid, eid, o_doc)
+                ms_dir = p_dir / "milestones"
+                if ms_dir.is_dir():
+                    for mf in sorted(ms_dir.glob("*.json")):
+                        m_doc = _safe_load_json_dict(mf, label=f"{eid}/portal/milestones/{mf.name}")
+                        mid = str(m_doc.get("milestone_id") or mf.stem)
+                        _add_kv("portal_milestone", f"{eid}:{mid}", eid, m_doc)
+                proto_dir = p_dir / "prototypes"
+                if proto_dir.is_dir():
+                    import base64 as _b64_mig
+
+                    for pf in sorted(proto_dir.glob("*.json")):
+                        p_doc = _safe_load_json_dict(pf, label=f"{eid}/portal/prototypes/{pf.name}")
+                        pid = str(p_doc.get("prototype_id") or pf.stem)
+                        html_f = proto_dir / f"{pid}.html"
+                        if html_f.is_file():
+                            raw_html_b = html_f.read_bytes()
+                            actual_p_sha = hashlib.sha256(raw_html_b).hexdigest()
+                            exp_p_sha = str(p_doc.get("sha256") or "").strip().lower()
+                            if exp_p_sha and actual_p_sha != exp_p_sha:
+                                raise HaStorageError("corrupt", f"原型 SHA-256 校验失败：{eid}/{pid}")
+                            _add_kv(
+                                "portal_prototype_blob",
+                                f"{eid}:{pid}",
+                                eid,
+                                {"sha256": actual_p_sha, "html_b64": _b64_mig.b64encode(raw_html_b).decode("ascii")},
+                            )
+                        _add_kv("portal_prototype_meta", f"{eid}:{pid}", eid, p_doc)
 
             # Worker 异步作业 + 事件流
             ac_dir = eng_dir / "ac-runs"

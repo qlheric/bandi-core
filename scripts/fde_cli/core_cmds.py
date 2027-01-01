@@ -10,6 +10,8 @@ from typing import Any
 from .common import emit, lazy_module
 
 fde_api = lazy_module("v2.fde.api")
+fde_clauses = lazy_module("v2.fde.clause_registry")
+fde_exec_brief = lazy_module("v2.fde.exec_brief")
 fde_quota_realism = lazy_module("v2.fde.change_quota_realism")
 fde_data_opp = lazy_module("v2.fde.data_opportunity")
 fde_bundle = lazy_module("v2.fde.handover_bundle")
@@ -119,6 +121,22 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
 
     p_hrep_v = sub.add_parser("handover-report-verify", parents=[common], help="独立离线验真单文件 HTML 交付报告 SHA-256 指纹")
     p_hrep_v.add_argument("report_html", help="待验真的 .html 路径")
+
+    p_eb = sub.add_parser("exec-brief", parents=[common], help="导出单文件零外链离线高管决策一页纸 HTML 简报（v4.4）")
+    p_eb.add_argument("engagement")
+    p_eb.add_argument("--out", required=True, help="输出单文件 .html 路径")
+    p_eb.add_argument("--measured-roi", default="", help="可选实测业务收益摘要（绝不虚构默认工时）")
+
+    p_eb_v = sub.add_parser("exec-brief-verify", parents=[common], help="独立离线验真高管一页纸 HTML 简报 SHA-256 指纹与零外链")
+    p_eb_v.add_argument("brief_html", help="待验真的 .html 路径")
+
+    p_cr_save = sub.add_parser("clause-registry-save", parents=[common], help="从 JSON 文件保存合同条款↔AC 映射注册表（v4.4 D-065）")
+    p_cr_save.add_argument("engagement")
+    p_cr_save.add_argument("--input", required=True, help="条款数组或含 clauses 键的 JSON 文件")
+    p_cr_save.add_argument("--actor", default="fde@local")
+
+    p_cr_show = sub.add_parser("clause-registry-show", parents=[common], help="只读查看合同条款↔AC 映射注册表")
+    p_cr_show.add_argument("engagement")
 
     p_pg = sub.add_parser("pg-intake-build", parents=[common], help="将只读 PG 采样 JSON 转为脱敏 L3 入场包（待 DBA 复核）")
     p_pg.add_argument("--input", required=True, help="含 tables 与 queries 的采样 JSON 文件")
@@ -597,6 +615,64 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             {"index_rebuild": res},
             as_json,
             f"已重建 D-031 可丢弃只读索引（engagements={res['engagement_count']}, sha={res['source_fingerprint'][:12]}）",
+        )
+        return 0
+
+    if cmd == "exec-brief":
+        res = fde_exec_brief.render_exec_brief_html(
+            data_dir,
+            args.engagement,
+            measured_roi_summary=args.measured_roi,
+        )
+        out_path = Path(args.out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(res["html"], encoding="utf-8")
+        out_meta = {
+            "engagement_id": res["engagement_id"],
+            "output_path": str(out_path),
+            "body_sha256": res["body_sha256"],
+            "honesty_banner_required": res["honesty_banner_required"],
+        }
+        emit(
+            {"exec_brief": out_meta},
+            as_json,
+            f"已导出单文件零外链高管简报：{out_path}（sha={res['body_sha256'][:12]}）",
+        )
+        return 0
+
+    if cmd == "exec-brief-verify":
+        ver = fde_exec_brief.verify_exec_brief_html(Path(args.brief_html).read_text(encoding="utf-8"))
+        emit({"verification": ver}, as_json, f"高管简报验真：valid={ver['valid']} errors={ver['errors']}")
+        return 0 if ver["valid"] else 2
+
+    if cmd == "clause-registry-save":
+        raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            if "clauses" not in raw or not isinstance(raw.get("clauses"), list):
+                raise ValueError("输入 JSON 必须包含数组字段 clauses")
+            clauses = raw["clauses"]
+            allow_empty = bool(raw.get("allow_empty", False))
+        elif isinstance(raw, list):
+            clauses = raw
+            allow_empty = False
+        else:
+            raise ValueError("输入 JSON 必须是数组或含 clauses 数组的对象")
+        saved = fde_clauses.save_clause_registry(
+            data_dir, args.engagement, clauses, actor=args.actor, allow_empty=allow_empty
+        )
+        emit(
+            {"clause_registry": saved},
+            as_json,
+            f"已保存合同条款注册表（{args.engagement}，共 {len(saved['clauses'])} 条条款）",
+        )
+        return 0
+
+    if cmd == "clause-registry-show":
+        doc = fde_clauses.load_clause_registry(data_dir, args.engagement)
+        emit(
+            {"clause_registry": doc},
+            as_json,
+            f"条款注册表（{args.engagement}）：{len((doc or {}).get('clauses') or [])} 条",
         )
         return 0
 

@@ -14,7 +14,41 @@ import {
 } from './portalHelpers'
 import { Empty, Panel, PortalConfirmDialog, SIGNATURE_MEANING_LABELS, StateChip } from './portalPages'
 import type { PortalAct } from './portalPages'
-import type { ChangeRequest, CrDraft, Decision, EngagementView, PortalUpload, SessionView } from './types'
+import PortalAccountPanel from './PortalAccountPanel'
+import type { ChangeRequest, CrDraft, Decision, EngagementView, PortalAttestation, PortalUpload, SessionView } from './types'
+
+export function ArdDocumentCard({ ard }: { ard: NonNullable<EngagementView['ard']> }) {
+  return (
+    <Panel title={`需求文档 ARD v${ard.version}`} code="ARD" aside={<StateChip state={ard.status} />}>
+      <dl className="ard">
+        <dt>问题</dt>
+        <dd>{ard.problem || '—'}</dd>
+        <dt>范围</dt>
+        <dd>{ard.scope || '—'}</dd>
+        <dt>非目标</dt>
+        <dd>{ard.non_goals?.length ? <ul>{ard.non_goals.map((g) => <li key={g}>{g}</li>)}</ul> : '—'}</dd>
+        <dt>假设</dt>
+        <dd>
+          {ard.assumptions?.length ? (
+            <ul>
+              {ard.assumptions.map((a, i) => (
+                <li key={i}>
+                  {Object.entries(a).map(([k, v]) => (
+                    <span key={k} className="kv">
+                      <span className="mono dim">{k}</span> {String(v)}
+                    </span>
+                  ))}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            '—'
+          )}
+        </dd>
+      </dl>
+    </Panel>
+  )
+}
 
 export function ChangeRequestList({
   view,
@@ -400,12 +434,14 @@ export function UploadZone({
 export function RequestsSecondaryPanels({
   view,
   session,
+  attestation,
   act,
   notify,
   reload,
 }: {
   view: EngagementView
   session: SessionView
+  attestation: PortalAttestation | null
   act: PortalAct
   notify: (kind: 'ok' | 'bad', text: string) => void
   reload: () => Promise<void>
@@ -415,6 +451,7 @@ export function RequestsSecondaryPanels({
       <ChangeRequestList view={view} session={session} act={act} />
       <ChangeRequestForm view={view} act={act} />
       <UploadZone view={view} notify={notify} reload={reload} />
+      <PortalAccountPanel view={view} session={session} attestation={attestation} act={act} reload={reload} />
     </>
   )
 }

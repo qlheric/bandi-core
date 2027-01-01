@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type React from 'react'
-import { issueInvite, revokeInvite } from '../api'
+import { issueInvite, issueOfflineGoLiveCode, revokeInvite } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from './ActionConfirmModal'
 import { inviteState } from './adminHelpers'
 import { errorText, Panel } from './shared'
@@ -31,12 +31,24 @@ export function InvitationsPanel({
   const [name, setName] = useState('')
   const [role, setRole] = useState<'client_reviewer' | 'client_approver'>('client_reviewer')
   const [approvalRole, setApprovalRole] = useState<'' | 'business' | 'risk'>('')
-  const [ttlHours, setTtlHours] = useState('24')
+  const [ttlHours, setTtlHours] = useState('72')
   const [portalBaseUrl, setPortalBaseUrl] = useState('')
   const [issueBusy, setIssueBusy] = useState(false)
   const [issueErr, setIssueErr] = useState('')
   const [revokeBusy, setRevokeBusy] = useState('')
   const [revokeErr, setRevokeErr] = useState('')
+  const [offlineOpen, setOfflineOpen] = useState(false)
+  const [offlineEmail, setOfflineEmail] = useState('')
+  const [offlineStep, setOfflineStep] = useState<'business' | 'risk'>('business')
+  const [offlineBusy, setOfflineBusy] = useState(false)
+  const [offlineErr, setOfflineErr] = useState('')
+  const [offlineOnce, setOfflineOnce] = useState<{
+    code_id: string
+    code: string
+    email: string
+    step: string
+    expires_at: string
+  } | null>(null)
   const { confirmAction, modalProps } = useConfirmDialog()
 
   const onIssue = (event: React.FormEvent) => {
@@ -92,6 +104,27 @@ export function InvitationsPanel({
     })
   }
 
+  const onIssueOfflineCode = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (offlineBusy) return
+    if (!offlineEmail.trim()) {
+      setOfflineErr('请填写受邀客户邮箱')
+      return
+    }
+    setOfflineBusy(true)
+    setOfflineErr('')
+    setOfflineOnce(null)
+    issueOfflineGoLiveCode(engagementId, { email: offlineEmail.trim(), step: offlineStep })
+      .then((res) => {
+        setOfflineOnce(res.offline_code)
+        setOfflineEmail('')
+        setOfflineOpen(false)
+        onNotify?.('ok', `已签发一次性离线 Go-Live 核验码（仅本次显示，请通过独立渠道交付 ${res.offline_code.email}）`)
+      })
+      .catch((cause: unknown) => setOfflineErr(errorText(cause)))
+      .finally(() => setOfflineBusy(false))
+  }
+
   return (
     <Panel
       id="section-invitations"
@@ -112,9 +145,23 @@ export function InvitationsPanel({
             + 签发邀请
           </button>
           <button
+            className="admin-btn"
+            type="button"
+            onClick={() => {
+              setOfflineErr('')
+              setOfflineOpen(true)
+            }}
+            data-testid="open-offline-code-sheet-btn"
+          >
+            + 离线 Go-Live 码
+          </button>
+          <button
             className="ghost-btn"
             type="button"
-            onClick={() => onReloadInvites(true)}
+            onClick={() => {
+              setOfflineOnce(null)
+              onReloadInvites(true)
+            }}
             disabled={invitesBusy}
             data-testid="invites-refresh-btn"
           >
@@ -124,6 +171,46 @@ export function InvitationsPanel({
       }
     >
       <ActionConfirmModal {...modalProps} />
+      <SlideOverSheet
+        open={offlineOpen}
+        busy={offlineBusy}
+        title="签发一次性离线 Go-Live 核验码"
+        kicker="无公网 SMTP 离线双签 · 绑定当前快照"
+        subtitle="生成后仅在页面内存显示一次，用于当面/独立渠道交付批准人完成 Go-Live 双签。"
+        testId="sheet-issue-offline-code"
+        width="sm"
+        onClose={() => setOfflineOpen(false)}
+      >
+        <form className="admin-form" onSubmit={onIssueOfflineCode} data-testid="offline-code-form">
+          <label className="admin-field">
+            <span>客户批准人邮箱 *</span>
+            <input
+              type="text"
+              value={offlineEmail}
+              onChange={(e) => setOfflineEmail(e.target.value)}
+              placeholder="boss@client.example"
+              autoComplete="off"
+              required
+            />
+          </label>
+          <label className="admin-field">
+            <span>Go-Live 双签步骤</span>
+            <select value={offlineStep} onChange={(e) => setOfflineStep(e.target.value as 'business' | 'risk')}>
+              <option value="business">业务批准人（business）</option>
+              <option value="risk">风控批准人（risk）</option>
+            </select>
+          </label>
+          {offlineErr && <p className="admin-error">签发失败：{offlineErr}</p>}
+          <div className="admin-row__actions">
+            <button className="admin-btn admin-btn--primary" type="submit" disabled={offlineBusy}>
+              {offlineBusy ? '签发中…' : '签发离线核验码'}
+            </button>
+            <button className="admin-btn" type="button" onClick={() => setOfflineOpen(false)}>
+              取消
+            </button>
+          </div>
+        </form>
+      </SlideOverSheet>
       <SlideOverSheet
         open={sheetOpen}
         busy={issueBusy}
@@ -188,7 +275,7 @@ export function InvitationsPanel({
             </select>
           </label>
           <label className="admin-field">
-            <span>有效时长（小时）</span>
+            <span>有效时长（小时 · 推荐 72h）</span>
             <input
               type="number"
               min="1"
@@ -196,6 +283,11 @@ export function InvitationsPanel({
               onChange={(e) => setTtlHours(e.target.value)}
               data-testid="invite-ttl-input"
             />
+            <div className="admin-row__actions">
+              <button className="ghost-btn" type="button" onClick={() => setTtlHours('24')}>24h</button>
+              <button className="ghost-btn" type="button" onClick={() => setTtlHours('72')}>72h（推荐）</button>
+              <button className="ghost-btn" type="button" onClick={() => setTtlHours('168')}>168h（7天）</button>
+            </div>
           </label>
           <label className="admin-field">
             <span>客户门户公网地址（可选，留空用服务端默认）</span>
@@ -225,6 +317,14 @@ export function InvitationsPanel({
         </form>
       </SlideOverSheet>
 
+      {offlineOnce && (
+        <div className="admin-once" role="status" data-testid="offline-code-once-box">
+          <strong>一次性离线 Go-Live 核验码（仅本次显示）</strong>
+          <p className="admin-hint">
+            编号 <code>{offlineOnce.code_id}</code> · 核验码 <code>{offlineOnce.code}</code>（仅驻留内存，请通过独立渠道发给 {offlineOnce.email}，步骤 {offlineOnce.step}，过期 {offlineOnce.expires_at}）。
+          </p>
+        </div>
+      )}
       {issued && (
         <div className="admin-once" role="status" data-testid="invite-once-box">
           <strong>一次性邀请链接（仅本次显示）</strong>

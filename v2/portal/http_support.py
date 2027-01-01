@@ -391,8 +391,10 @@ def build_attestation_view(
     fde_plugin_mount_mod: Any,
     fde_vendor_gov_mod: Any,
     fde_ext_receipts_mod: Any,
+    session_email: str = "",
+    smtp_ready: bool = False,
 ) -> dict[str, Any]:
-    """客户侧只读脱敏治理、能力包与交付验真证明（独立于 /engagement，不改动客户审批快照 SHA）。"""
+    """客户侧只读脱敏治理、能力包、环境真伪诚实披露与交付验真证明（独立于 /engagement，不改动客户审批快照 SHA）。"""
     try:
         portal_snapshots_mod.unpublished_payload(data_dir, engagement_id)
     except portal_snapshots_mod.SnapshotError as exc:
@@ -414,7 +416,44 @@ def build_attestation_view(
         for item in (pm.get("plugins") or [])
         if isinstance(item, Mapping)
     ]
+    from v2.fde import api as fde_api_mod
+    from v2.fde import clause_registry as fde_clauses_mod
+    from v2.fde import exec_brief as fde_exec_brief_mod
     from v2.fde import golden_eval as fde_golden_mod
+    from . import accounts as portal_accounts_mod
+    from . import milestones as portal_milestones_mod
+    from . import prototypes as portal_prototypes_mod
+
+    try:
+        ev_items = list(fde_api_mod.engagement_detail(data_dir, engagement_id).get("evidence") or [])
+    except (KeyError, OSError, ValueError):
+        try:
+            ev_items = fde_api_mod._evidence(data_dir, engagement_id)
+        except (OSError, ValueError):
+            ev_items = []
+    honesty_disclosure = fde_exec_brief_mod.build_client_honesty_disclosure(ev_items)
+    cur_sha = ""
+    try:
+        cur_sha = portal_snapshots_mod.current_snapshot_sha(data_dir, engagement_id)
+    except (portal_snapshots_mod.SnapshotError, ValueError, OSError):
+        cur_sha = ""
+    clean_email = str(session_email or "").strip().lower()
+    totp_enrolled = False
+    account_activated = False
+    if clean_email:
+        acc = portal_accounts_mod._load_account(data_dir, engagement_id, clean_email)
+        if acc is not None and not acc.revoked_at:
+            account_activated = True
+            totp_enrolled = bool(acc.totp_enabled)
+    offline_code_avail = bool(
+        cur_sha
+        and portal_accounts_mod.has_active_offline_code(
+            data_dir,
+            engagement_id=engagement_id,
+            email=clean_email,
+            snapshot_sha256=cur_sha,
+        )
+    )
 
     return {
         "schema_version": "1.0",
@@ -444,4 +483,14 @@ def build_attestation_view(
             data_dir,
             engagement_id,
         ),
+        "honesty_disclosure": honesty_disclosure,
+        "clause_registry": fde_clauses_mod.portal_clause_registry_view(data_dir, engagement_id),
+        "milestones": portal_milestones_mod.list_milestones_client_view(data_dir, engagement_id),
+        "prototypes": portal_prototypes_mod.list_prototypes_client_view(data_dir, engagement_id),
+        "go_live_auth_capabilities": {
+            "smtp_ready": bool(smtp_ready),
+            "offline_code_available": offline_code_avail,
+            "totp_enrolled": totp_enrolled,
+            "account_activated": account_activated,
+        },
     }

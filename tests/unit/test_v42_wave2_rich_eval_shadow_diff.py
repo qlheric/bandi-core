@@ -461,13 +461,14 @@ def test_blind_shadow_diff_5_dims_regression_blocked_tamper_and_patrol_integrati
 
 
 def test_53_persistent_domains_ha_cross_pod_migration_and_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证 53/53 = 100% HA 注册表、File→SQLite-HA 迁移及空盘 Pod B 跨节点读取验真（0 新增 PG 表）。"""
-    assert len(state_io.PERSISTENT_STATE_REGISTRY) == 53
+    """验证 ≥53 域（100% HA 注册表）、File→SQLite-HA 迁移及空盘 Pod B 跨节点读取验真（0 新增 PG 表）。"""
+    total_domains = len(state_io.PERSISTENT_STATE_REGISTRY)
+    assert total_domains >= 53
     assert "golden_eval_case" in state_io.REGISTRY_BY_DOMAIN_ID
     assert "shadow_diff_report" in state_io.REGISTRY_BY_DOMAIN_ID
     cov = state_io.ha_domain_coverage_report(tmp_path)
-    assert cov["total_persistent_domains"] == 53
-    assert cov["ha_wired_domains"] == 53
+    assert cov["total_persistent_domains"] == total_domains
+    assert cov["ha_wired_domains"] == total_domains
     assert cov["coverage_percent"] == 100.0
     assert cov["remaining_local_only_domains"] == []
 

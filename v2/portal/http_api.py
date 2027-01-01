@@ -83,8 +83,9 @@ def _self_mod() -> Any:
 
 
 def _set_cookies(handler: Any, session_token: str, csrf_token: str) -> list[tuple[str, str]]:
+    max_age = int(portal_auth.effective_session_absolute_delta().total_seconds())
     return portal_http_support.set_session_cookies(
-        handler, session_token, csrf_token, max_age=COOKIE_MAX_AGE
+        handler, session_token, csrf_token, max_age=max_age
     )
 
 
@@ -269,7 +270,50 @@ _UPLOAD_STATUS = {
 }
 
 
+_ACCOUNT_STATUS = {
+    "not_found": 404,
+    "revoked": 401,
+    "reauth_required": 403,
+    "self_issue_forbidden": 403,
+    "dual_custody_required": 403,
+    "invalid_credentials": 401,
+    "totp_required": 401,
+    "totp_invalid": 401,
+    "totp_not_enrolled": 400,
+    "locked": 429,
+    "used": 409,
+    "superseded": 409,
+    "mismatch": 409,
+    "expired": 409,
+    "conflict": 409,
+    "weak_password": 400,
+    "invalid": 400,
+}
+_MILESTONE_STATUS = {
+    "forbidden": 403,
+    "not_found": 404,
+    "already_decided": 409,
+    "conflict": 409,
+    "comment_required": 400,
+    "decision_invalid": 400,
+    "invalid": 400,
+    "corrupt": 500,
+}
+_PROTOTYPE_STATUS = {
+    "not_found": 404,
+    "already_exists": 409,
+    "too_large": 413,
+    "unsafe_content": 400,
+    "invalid": 400,
+    "corrupt": 500,
+}
+
+
 def _map_kernel_error(exc: PortalError) -> HttpError:
+    from . import accounts as portal_accounts
+    from . import milestones as portal_milestones
+    from . import prototypes as portal_prototypes
+
     code = str(exc.code or "error")
     message = str(exc)
     if isinstance(exc, portal_snapshots.SnapshotStale):
@@ -280,6 +324,12 @@ def _map_kernel_error(exc: PortalError) -> HttpError:
         if code == "rate_limited":
             return HttpError(429, "otp_rate_limited", message)
         return HttpError(400, f"otp_{code}", message)
+    if isinstance(exc, portal_accounts.AccountError):
+        return HttpError(_ACCOUNT_STATUS.get(code, 400), code, message)
+    if isinstance(exc, portal_milestones.MilestoneError):
+        return HttpError(_MILESTONE_STATUS.get(code, 400), code, message)
+    if isinstance(exc, portal_prototypes.PrototypeError):
+        return HttpError(_PROTOTYPE_STATUS.get(code, 400), code, message)
     if isinstance(exc, portal_cr.ChangeRequestError):
         return HttpError(_CR_STATUS.get(code, 400), code, message)
     if isinstance(exc, portal_approvals.ApprovalError):

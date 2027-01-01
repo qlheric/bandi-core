@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import * as api from './api'
+import { loginWithPassword } from './portalExtrasApi'
 import { extractInviteToken } from './portalHelpers'
 import type { SessionView } from './types'
 
@@ -147,8 +148,13 @@ export function PortalGateSplash({
   onResolveError: (err: unknown) => string
 }) {
   const [open, setOpen] = useState(false)
+  const [loginOpen, setLoginOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [eid, setEid] = useState('')
+  const [email, setEmail] = useState('')
+  const [pw, setPw] = useState('')
+  const [totp, setTotp] = useState('')
 
   const handleSubmit = async (token: string) => {
     setBusy(true)
@@ -159,6 +165,28 @@ export function PortalGateSplash({
       onRedeemed(res.session)
     } catch (err) {
       setError(onResolveError(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handlePasswordLogin = async (ev: FormEvent) => {
+    ev.preventDefault()
+    if (busy) return
+    if (!eid.trim() || !email.trim() || !pw) {
+      setError('请填写项目编号、邮箱与个人口令。')
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      const res = await loginWithPassword(eid.trim(), email.trim(), pw, totp.trim())
+      setPw('')
+      setTotp('')
+      setLoginOpen(false)
+      onRedeemed(res.session)
+    } catch (err) {
+      setError(err instanceof api.PortalApiError ? `${err.message}（${err.code}）` : onResolveError(err))
     } finally {
       setBusy(false)
     }
@@ -181,12 +209,50 @@ export function PortalGateSplash({
               className={actionGhost ? 'btn btn-ghost' : 'btn'}
               onClick={() => {
                 setError('')
+                setLoginOpen(false)
                 setOpen(true)
               }}
             >
               {actionLabel}
             </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              data-testid="portal-password-login-toggle"
+              onClick={() => {
+                setError('')
+                setLoginOpen((prev) => !prev)
+              }}
+            >
+              {loginOpen ? '收起口令续登' : '已激活账号口令续登'}
+            </button>
           </div>
+          {loginOpen && (
+            <form className="form" onSubmit={(ev) => void handlePasswordLogin(ev)} data-testid="portal-password-login-form">
+              {error && <p className="portal-dialog-err" role="alert">{error}</p>}
+              <label>
+                <span>项目编号</span>
+                <input className="input mono" type="text" value={eid} onChange={(e) => setEid(e.target.value)} disabled={busy} placeholder="如 eng-001" autoComplete="off" />
+              </label>
+              <label>
+                <span>受邀邮箱</span>
+                <input className="input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} disabled={busy} placeholder="受邀邮箱地址" autoComplete="username" />
+              </label>
+              <label>
+                <span>个人口令</span>
+                <input className="input" type="password" value={pw} onChange={(e) => setPw(e.target.value)} disabled={busy} placeholder="已激活的 ≥12 位强口令" autoComplete="current-password" />
+              </label>
+              <label>
+                <span>离线动态码（如已开启 TOTP）</span>
+                <input className="input mono" type="password" inputMode="numeric" maxLength={6} value={totp} onChange={(e) => setTotp(e.target.value.replace(/\D/g, '').slice(0, 6))} disabled={busy} placeholder="6 位数字（未开启可留空）" autoComplete="one-time-code" />
+              </label>
+              <div className="splash-actions">
+                <button type="submit" className="btn" disabled={busy}>
+                  {busy ? '登录中…' : '口令登录进入验收'}
+                </button>
+              </div>
+            </form>
+          )}
         </div>
       </main>
       <InviteTokenModal

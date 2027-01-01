@@ -18,8 +18,10 @@ from typing import Any, Mapping
 
 from v2.fde import api as fde_api_mod
 from v2.portal import admin as portal_admin_mod
+from v2.portal import auth as portal_auth_mod
 from v2.portal import change_requests as portal_cr_mod
 from v2.portal import models as portal_models_mod
+from v2.portal import notifier as portal_notifier_mod
 from v2.portal import snapshots as portal_snapshots_mod
 
 from .fde_routes_common import (
@@ -88,6 +90,13 @@ def serve_portal_publish(handler: Any, engagement_id: str, body: Mapping[str, An
         _WRITE_LOG_MODULE.RESULT_OK,
         None,
         after={"engagement_id": engagement_id, "snapshot_sha256": snap.sha256},
+    )
+    portal_notifier_mod.notify_portal_action(
+        engagement_id=engagement_id,
+        action="release_published",
+        object_id=snap.sha256[:12],
+        result="published",
+        actor_role="fde",
     )
     handler._send_json(200, {"ok": True, "snapshot_sha256": snap.sha256, "captured_at": snap.captured_at})
 
@@ -214,6 +223,7 @@ def serve_cr_action(
                 approval_role="",
                 decision=values["decision"] or "approved",
                 comment=values["comment"],
+                actor_id=actor_ctx.actor_label,
                 now=None,
             )
     except portal_cr_mod.ChangeRequestError as exc:
@@ -268,9 +278,9 @@ def serve_invite_issue(handler: Any, engagement_id: str, body: Mapping[str, Any]
     approval_raw = data.get("approval_role", "")
     if approval_raw is None:
         approval_raw = ""
-    ttl_raw = data.get("ttl_hours", 24)
+    ttl_raw = data.get("ttl_hours")
     if ttl_raw is None:
-        ttl_raw = 24
+        ttl_raw = portal_auth_mod.effective_invite_default_ttl_hours()
     created_by_raw = data.get("created_by", "fde@local")
     if created_by_raw is None:
         created_by_raw = "fde@local"
@@ -518,10 +528,402 @@ def serve_evidence_visibility(
     handler._send_json(200, {"evidence": evidence.as_dict()})
 
 
+def serve_cr_draft_for_client(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/change-requests/draft-for-client` —— FDE 代客起草 CR（v4.4 D-048）。"""
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.cr.draft_for_client"
+    write_log = handler.app.get_write_log()
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    risk_tier = str(data.get("risk_tier") or "normal").strip()
+    if risk_tier == "standard" and not actor_ctx.can_emergency_lead:
+        handler._send_coded_error(403, "forbidden", "将代客变更单定级为 standard 仅允许 fde_lead / tenant_admin 操作")
+        return
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    try:
+        raw_acs = data.get("affected_ac_ids") or []
+        if isinstance(raw_acs, str):
+            raw_acs = [x.strip() for x in raw_acs.split(",") if x.strip()]
+        if not isinstance(raw_acs, list) or not all(isinstance(x, str) for x in raw_acs):
+            raise portal_cr_mod.ChangeRequestError("invalid", "affected_ac_ids 必须是字符串数组")
+        actor_email = _effective_email(actor_ctx, str(data.get("actor_email") or ""), fallback="fde@local")
+        role_val = "fde_lead" if actor_ctx.can_emergency_lead else "fde"
+        cr = portal_admin_mod.draft_change_request_for_client_as_fde(
+            Path(handler.app.data_dir),
+            engagement_id=engagement_id,
+            on_behalf_of_email=str(data.get("on_behalf_of_email") or ""),
+            title=str(data.get("title") or ""),
+            description=str(data.get("description") or ""),
+            risk_tier=risk_tier,
+            impact_analysis=str(data.get("impact_analysis") or ""),
+            rationale=str(data.get("rationale") or ""),
+            expected_date=str(data.get("expected_date") or ""),
+            affected_ac_ids=raw_acs,
+            catalog_ref=str(data.get("catalog_ref") or ""),
+            catalog_version=str(data.get("catalog_version") or ""),
+            actor_email=actor_email,
+            actor_role=role_val,
+            actor_id=actor_ctx.actor_label,
+        )
+    except portal_cr_mod.ChangeRequestError as exc:
+        code = str(exc.code or "invalid")
+        handler._finish_write_log(write_log, entry_id, action, started, "error", code)
+        handler._send_coded_error(FDE_CR_HTTP_STATUS.get(code, 400), code, str(exc))
+        return
+    except OSError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+        handler._send_coded_error(500, "io_error", str(exc))
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": cr.engagement_id, "cr_id": cr.cr_id, "status": cr.status},
+    )
+    portal_notifier_mod.notify_portal_action(
+        engagement_id=cr.engagement_id,
+        action="cr_drafted_for_client",
+        object_id=cr.cr_id,
+        result=cr.status,
+        actor_role="fde",
+    )
+    handler._send_json(201, {"change_request": cr.as_dict()})
+
+
+def serve_offline_code_issue(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/portal/offline-codes` —— 签发绑定式离线 Go-Live 核验码（v4.4 D-038）。"""
+    from v2.portal import accounts as portal_accounts_mod
+    from v2.portal import approvals as portal_approvals_mod
+
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.portal.offline_code_issue"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    issued_by = _effective_email(actor_ctx, str(data.get("issued_by") or ""), fallback="fde@local")
+    ttl_raw = data.get("ttl_minutes", 120)
+    if isinstance(ttl_raw, bool) or not isinstance(ttl_raw, (int, float)):
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "invalid")
+        handler._send_coded_error(400, "invalid", "ttl_minutes 必须是数值")
+        return
+    try:
+        issued = portal_admin_mod.issue_offline_go_live_code(
+            Path(handler.app.data_dir),
+            engagement_id=engagement_id,
+            email=str(data.get("email") or ""),
+            step=str(data.get("step") or ""),
+            snapshot_sha256=str(data.get("snapshot_sha256") or ""),
+            issued_by=issued_by,
+            ttl_minutes=int(ttl_raw),
+            enforce_dual_custody=(actor_ctx.auth_kind != "master_token"),
+        )
+    except portal_snapshots_mod.SnapshotStale as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "snapshot_stale")
+        handler._send_coded_error(409, "snapshot_stale", str(exc))
+        return
+    except (portal_accounts_mod.AccountError, portal_approvals_mod.ApprovalError, portal_models_mod.PortalError) as exc:
+        code = str(getattr(exc, "code", "invalid") or "invalid")
+        status = (
+            403
+            if code in ("self_issue_forbidden", "dual_custody_required", "forbidden")
+            else (409 if code in ("wrong_step", "same_email", "already_approved", "already_rejected", "conflict") else 400)
+        )
+        handler._finish_write_log(write_log, entry_id, action, started, "error", code)
+        handler._send_coded_error(status, code, str(exc))
+        return
+    except OSError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+        handler._send_coded_error(500, "io_error", "签发离线核验码失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "code_id": issued.code_id, "step": issued.step},
+    )
+    handler._send_json(
+        200,
+        {
+            "offline_code": {
+                "code_id": issued.code_id,
+                "code": issued.code,
+                "engagement_id": issued.engagement_id,
+                "email": issued.email,
+                "step": issued.step,
+                "snapshot_sha256": issued.snapshot_sha256,
+                "expires_at": issued.expires_at,
+            }
+        },
+    )
+
+
+def serve_account_revoke(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/portal/accounts/revoke` —— 显式撤销客户自助续登账号与全部活跃会话。"""
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.portal.account_revoke"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    target_email = str(data.get("email") or "").strip().lower()
+    if "@" not in target_email:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "invalid")
+        handler._send_coded_error(400, "invalid", "email 格式非法")
+        return
+    try:
+        revoked = portal_admin_mod.revoke_portal_account(
+            Path(handler.app.data_dir),
+            engagement_id=engagement_id,
+            email=target_email,
+            actor_email=_effective_email(actor_ctx, str(data.get("actor_email") or ""), fallback="fde@local"),
+            reason=str(data.get("reason") or ""),
+        )
+    except portal_snapshots_mod.SnapshotError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "not_found")
+        handler._send_coded_error(404, "not_found", str(exc))
+        return
+    except OSError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+        handler._send_coded_error(500, "io_error", "撤销客户账号失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "revoked": bool(revoked)},
+    )
+    handler._send_json(200, {"ok": True, "engagement_id": engagement_id, "email": target_email, "revoked": bool(revoked)})
+
+
+def serve_clause_registry_show(handler: Any, engagement_id: str) -> None:
+    """`GET /api/fde/engagements/{eid}/clause-registry` —— 只读查看合同条款↔AC 注册表。"""
+    from v2.fde import clause_registry as fde_clauses_mod
+
+    doc = fde_clauses_mod.load_clause_registry(Path(handler.app.data_dir), engagement_id)
+    handler._send_json(200, {"engagement_id": engagement_id, "clause_registry": doc})
+
+
+def serve_clause_registry_save(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/clause-registry` —— 校验并保存合同条款↔AC 注册表。"""
+    from v2.fde import clause_registry as fde_clauses_mod
+
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.clause_registry.save"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    clauses = data.get("clauses")
+    if not isinstance(clauses, list):
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "invalid")
+        handler._send_coded_error(400, "invalid", "clauses 必填且必须是数组")
+        return
+    raw_allow_empty = data.get("allow_empty", False)
+    if not isinstance(raw_allow_empty, bool):
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "invalid")
+        handler._send_coded_error(400, "invalid", "allow_empty 必须是布尔值")
+        return
+    try:
+        saved = fde_clauses_mod.save_clause_registry(
+            Path(handler.app.data_dir),
+            engagement_id,
+            clauses,
+            actor=_effective_email(actor_ctx, str(data.get("actor") or ""), fallback="fde@local"),
+            allow_empty=raw_allow_empty,
+        )
+    except fde_clauses_mod.ClauseRegistryError as exc:
+        status = 404 if exc.code == "not_found" else 400
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+        handler._send_coded_error(500, "io_error", "保存条款注册表失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "clauses_count": len(saved.get("clauses") or [])},
+    )
+    handler._send_json(200, {"clause_registry": saved})
+
+
+def serve_prototype_register(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/portal/prototypes` —— 不可变登记受鉴权沙箱原型。"""
+    from v2.portal import prototypes as portal_prototypes_mod
+
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.portal.prototype_register"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    try:
+        meta = portal_prototypes_mod.register_prototype(
+            Path(handler.app.data_dir),
+            engagement_id=engagement_id,
+            title=str(data.get("title") or ""),
+            description=str(data.get("description") or ""),
+            html_content=str(data.get("html_content") or ""),
+            linked_ac_ids=data.get("linked_ac_ids") or (),
+            prototype_id=str(data.get("prototype_id") or ""),
+            actor_email=_effective_email(actor_ctx, str(data.get("actor_email") or ""), fallback="fde@local"),
+        )
+    except portal_prototypes_mod.PrototypeError as exc:
+        status = (
+            404
+            if exc.code == "not_found"
+            else (409 if exc.code == "already_exists" else (413 if exc.code == "too_large" else 400))
+        )
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+        handler._send_coded_error(500, "io_error", "保存原型失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "prototype_id": meta["prototype_id"]},
+    )
+    handler._send_json(201, {"prototype": meta})
+
+
+def serve_milestone_define(handler: Any, engagement_id: str, body: Mapping[str, Any]) -> None:
+    """`POST /api/fde/engagements/{eid}/portal/milestones` —— 定义分期里程碑（阶段确认，非合同终验）。"""
+    from v2.portal import milestones as portal_milestones_mod
+
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.portal.milestone_define"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    data: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    try:
+        rec = portal_milestones_mod.define_milestone(
+            Path(handler.app.data_dir),
+            engagement_id=engagement_id,
+            milestone_id=str(data.get("milestone_id") or ""),
+            title=str(data.get("title") or ""),
+            description=str(data.get("description") or ""),
+            payment_ratio=str(data.get("payment_ratio") or ""),
+            linked_ac_ids=data.get("linked_ac_ids") or (),
+            actor_email=_effective_email(actor_ctx, str(data.get("actor_email") or ""), fallback="fde@local"),
+        )
+    except portal_milestones_mod.MilestoneError as exc:
+        status = 404 if exc.code == "not_found" else (409 if exc.code in ("already_decided", "conflict") else 400)
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+        handler._send_coded_error(500, "io_error", "保存里程碑失败")
+        return
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={"engagement_id": engagement_id[:120], "milestone_id": rec["milestone_id"]},
+    )
+    handler._send_json(201, {"milestone": rec})
+
+
+def serve_exec_brief_html(handler: Any, engagement_id: str, query: Mapping[str, list[str]]) -> None:
+    """`GET /api/fde/engagements/{eid}/exec-brief` —— 生成单文件零外链离线高管一页纸简报。"""
+    from v2.fde import exec_brief as fde_exec_brief_mod
+
+    roi = str((query.get("measured_roi") or [""])[0] or "").strip()
+    try:
+        res = fde_exec_brief_mod.render_exec_brief_html(
+            Path(handler.app.data_dir),
+            engagement_id,
+            measured_roi_summary=roi,
+        )
+    except fde_exec_brief_mod.ExecBriefError as exc:
+        status = 404 if exc.code == "not_found" else 400
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._send_coded_error(500, "io_error", "生成高管简报失败")
+        return
+    if str((query.get("format") or ["html"])[0] or "html").strip().lower() == "json":
+        handler._send_json(200, res)
+        return
+    body_bytes = res["html"].encode("utf-8")
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/html; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body_bytes)))
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Content-Security-Policy", fde_exec_brief_mod.EXEC_BRIEF_CSP)
+    handler.end_headers()
+    handler.wfile.write(body_bytes)
+
+
 __all__ = [
     "resolve_portal_base_url",
     "serve_portal_publish",
     "serve_cr_action",
+    "serve_cr_draft_for_client",
+    "serve_offline_code_issue",
+    "serve_account_revoke",
+    "serve_clause_registry_show",
+    "serve_clause_registry_save",
+    "serve_prototype_register",
+    "serve_milestone_define",
+    "serve_exec_brief_html",
     "serve_invite_issue",
     "serve_invite_revoke",
     "serve_evidence_visibility",

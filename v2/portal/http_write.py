@@ -45,6 +45,8 @@ def is_write_route(parts: list[str]) -> bool:
         parts
         in (
             ["auth", "redeem"],
+            ["auth", "login"],
+            ["auth", "activate-account"],
             ["auth", "logout"],
             ["change-requests"],
             ["approvals", "ac"],
@@ -53,13 +55,18 @@ def is_write_route(parts: list[str]) -> bool:
             ["uploads"],
         )
         or (len(parts) == 3 and parts[0] == "change-requests" and parts[2] == "decide")
+        or (len(parts) == 3 and parts[0] == "milestones" and parts[2] == "decide")
     )
 
 
 def dispatch_write(api: Any, handler: Any, method: str, parts: list[str]) -> None:
     if not is_write_route(parts):
         handler.close_connection = True
-        if parts in (["session"], ["engagement"], ["attestation"]) or (len(parts) in (2, 3) and parts[0] == "uploads"):
+        if (
+            parts in (["session"], ["engagement"], ["attestation"], ["exec-brief"])
+            or (len(parts) == 2 and parts[0] == "prototypes")
+            or (len(parts) in (2, 3) and parts[0] == "uploads")
+        ):
             raise HttpError(405, "method_not_allowed", f"该路由不支持 {method}", close=True)
         raise HttpError(404, "not_found", "没有这个 Portal 路由", close=True)
     if method != "POST":
@@ -71,6 +78,10 @@ def dispatch_write(api: Any, handler: Any, method: str, parts: list[str]) -> Non
     if parts == ["auth", "redeem"]:
         body = _read_json_body(handler, limit)
         _route_redeem(api, handler, body)
+        return
+    if parts == ["auth", "login"]:
+        body = _read_json_body(handler, limit)
+        _route_account_login(api, handler, body)
         return
 
     try:
@@ -127,10 +138,14 @@ def _dispatch_write_route(
 ) -> None:
     if parts == ["auth", "logout"]:
         _route_logout(api, handler, data_dir, session)
+    elif parts == ["auth", "activate-account"]:
+        _route_activate_account(handler, data_dir, session, body)
     elif parts == ["change-requests"]:
         _route_cr_submit(handler, data_dir, session, body)
     elif parts[0] == "change-requests":
         _route_cr_decide(handler, data_dir, session, parts[1], body)
+    elif parts[0] == "milestones":
+        _route_milestone_decide(handler, data_dir, session, parts[1], body)
     elif parts == ["approvals", "ac"]:
         _route_ac(handler, data_dir, session, body)
     elif parts == ["otp", "go-live"]:
@@ -189,6 +204,91 @@ def _route_redeem(api: Any, handler: Any, body: Mapping[str, Any]) -> None:
     )
 
 
+def _route_account_login(api: Any, handler: Any, body: Mapping[str, Any]) -> None:
+    from . import accounts as portal_accounts
+
+    data_dir = api._data_dir(handler)
+    portal_http_support.enforce_portal_redeem_rate_limit(handler, data_dir)
+    try:
+        red = portal_accounts.login_with_password(
+            data_dir,
+            engagement_id=_str(body, "engagement_id").strip(),
+            email=_str(body, "email").strip(),
+            password=_str(body, "password"),
+            totp_code=_str(body, "totp_code").strip(),
+            ip=_client_ip(handler),
+            user_agent=_user_agent(handler),
+        )
+    except portal_accounts.AccountError:
+        portal_http_support.record_portal_redeem_result(handler, data_dir, ok=False)
+        raise
+    portal_http_support.record_portal_redeem_result(handler, data_dir, ok=True)
+    _json(
+        handler,
+        200,
+        {
+            "ok": True,
+            "session": api.session_view(red.session),
+            "csrf_token": red.csrf_token,
+        },
+        api._set_cookies(handler, red.session_token, red.csrf_token),
+    )
+
+
+def _route_activate_account(
+    handler: Any,
+    data_dir: Path,
+    session: Session,
+    body: Mapping[str, Any],
+) -> None:
+    from . import accounts as portal_accounts
+
+    raw_totp = body.get("enable_totp", False)
+    if not isinstance(raw_totp, bool):
+        raise HttpError(400, "invalid", "enable_totp 必须是布尔值")
+    res = portal_accounts.activate_account(
+        data_dir,
+        session=session,
+        password=_str(body, "password"),
+        enable_totp=raw_totp,
+        current_password=_str(body, "current_password"),
+        current_totp_code=_str(body, "current_totp_code"),
+    )
+    payload: dict[str, Any] = {
+        "ok": True,
+        "account_id": res.account_id,
+        "engagement_id": res.engagement_id,
+        "totp_enabled": res.totp_enabled,
+    }
+    if res.totp_secret:
+        payload["totp_secret"] = res.totp_secret
+        payload["otpauth_uri"] = res.otpauth_uri
+    _json(handler, 200, payload)
+
+
+def _route_milestone_decide(
+    handler: Any,
+    data_dir: Path,
+    session: Session,
+    milestone_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    from . import milestones as portal_milestones
+
+    bound_signer_name = (session.name or "").strip() or session.email.split("@", 1)[0]
+    view = portal_milestones.decide_milestone(
+        data_dir,
+        engagement_id=session.engagement_id,
+        milestone_id=urllib.parse.unquote(milestone_id),
+        actor_email=session.email,
+        actor_role=session.role,
+        decision=_str(body, "decision") or "approved",
+        comment=_str(body, "comment"),
+        signer_display_name=bound_signer_name,
+    )
+    _json(handler, 200, {"milestone": view})
+
+
 def _route_logout(api: Any, handler: Any, data_dir: Path, session: Session) -> None:
     with portal_store.portal_process_lock(data_dir):
         if not session.revoked_at:
@@ -232,7 +332,7 @@ def _route_cr_submit(handler: Any, data_dir: Path, session: Session, body: Mappi
         result=cr.status,
         actor_role=session.role,
     )
-    _json(handler, 201, {"change_request": cr.as_dict()})
+    _json(handler, 201, {"change_request": portal_http_read.cr_client_view(cr)})
 
 
 def _route_cr_decide(
@@ -264,7 +364,7 @@ def _route_cr_decide(
         result=cr.status,
         actor_role=session.approval_role or session.role,
     )
-    _json(handler, 200, {"change_request": cr.as_dict()})
+    _json(handler, 200, {"change_request": portal_http_read.cr_client_view(cr)})
 
 
 def _body_snapshot(body: Mapping[str, Any]) -> str:
@@ -353,8 +453,34 @@ def _route_go_live(api: Any, handler: Any, data_dir: Path, session: Session, bod
     decision = _str(body, "decision") or "approved"
     snapshot_sha256 = _body_snapshot(body)
     _require_current_snapshot(data_dir, session.engagement_id, snapshot_sha256)
+    auth_mode = _str(body, "auth_mode").strip().lower()
+    offline_code_id = _str(body, "offline_code_id").strip()
+    offline_code = _str(body, "offline_code").strip()
+    totp_code = _str(body, "totp_code").strip()
+    if not auth_mode:
+        if offline_code_id or offline_code:
+            auth_mode = "offline_code"
+        elif totp_code and not _str(body, "otp_challenge_id").strip():
+            auth_mode = "totp"
+        else:
+            auth_mode = "email_otp"
     if decision == "approved" and not api.smtp_ready():
-        raise HttpError(503, "smtp_not_configured", "邮件服务未配置，无法完成 Go-Live 批准")
+        from . import accounts as portal_accounts
+
+        acc_st = portal_accounts.account_status_for_session(data_dir, session)
+        has_totp = bool(acc_st.get("activated") and acc_st.get("totp_enabled"))
+        has_olc = portal_accounts.has_active_offline_code(
+            data_dir,
+            engagement_id=session.engagement_id,
+            email=session.email,
+            snapshot_sha256=snapshot_sha256,
+        )
+        if auth_mode == "email_otp" or (not has_totp and not has_olc):
+            raise HttpError(503, "smtp_not_configured", "邮件服务未配置且无可用离线双签通道，暂不能完成 Go-Live 批准")
+        if auth_mode == "totp" and not has_totp:
+            raise HttpError(503, "smtp_not_configured", "未配置邮件服务且当前账号未启用离线 TOTP")
+        if auth_mode == "offline_code" and not has_olc and not offline_code_id:
+            raise HttpError(503, "smtp_not_configured", "未配置邮件服务且当前快照无可用离线核验码")
     bound_signer_name = (session.name or "").strip() or session.email.split("@", 1)[0]
     rec = portal_approvals.approve_go_live(
         data_dir,
@@ -367,6 +493,10 @@ def _route_go_live(api: Any, handler: Any, data_dir: Path, session: Session, bod
         comment=_str(body, "comment"),
         otp_challenge_id=_str(body, "otp_challenge_id"),
         otp_code=_str(body, "otp_code"),
+        auth_mode=auth_mode,
+        offline_code_id=offline_code_id,
+        offline_code=offline_code,
+        totp_code=totp_code,
         signature_meaning=_str(body, "signature_meaning"),
         signer_display_name=bound_signer_name,
     )

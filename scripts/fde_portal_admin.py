@@ -185,6 +185,22 @@ def _cmd_invite_list(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_account_revoke(args: argparse.Namespace) -> int:
+    revoked = admin.revoke_portal_account(
+        Path(args.data_dir),
+        engagement_id=args.engagement_id,
+        email=args.email,
+        actor_email=args.actor_email,
+        reason=args.reason,
+    )
+    payload = {"ok": True, "engagement_id": args.engagement_id, "email": args.email, "revoked": bool(revoked)}
+    if args.json:
+        _emit_json(payload)
+        return EXIT_OK
+    print(f"已处理账号撤销 {args.engagement_id} / {args.email}（revoked={revoked}）")
+    return EXIT_OK
+
+
 def _cmd_invite_revoke(args: argparse.Namespace) -> int:
     inv = admin.revoke_client_invite(Path(args.data_dir), args.invite_id,
                                      actor_email=args.actor_email, reason=args.reason)
@@ -292,6 +308,59 @@ def _cmd_cr_post_review(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_cr_draft_for_client(args: argparse.Namespace) -> int:
+    cr = admin.draft_change_request_for_client_as_fde(
+        Path(args.data_dir),
+        engagement_id=args.engagement_id,
+        on_behalf_of_email=args.on_behalf_of,
+        title=args.title,
+        description=args.description,
+        risk_tier=args.risk_tier,
+        impact_analysis=args.impact_analysis,
+        rationale=args.rationale,
+        expected_date=args.expected_date,
+        affected_ac_ids=list(args.ac or []),
+        catalog_ref=args.catalog_ref,
+        catalog_version=args.catalog_version,
+        actor_email=args.actor_email,
+        actor_role=args.actor_role,
+    )
+    if args.json:
+        _emit_json(cr.as_dict())
+        return EXIT_OK
+    print(f"已代客起草变更单：{cr.cr_id}（status={cr.status}，on_behalf_of={cr.on_behalf_of_email}）")
+    return EXIT_OK
+
+
+def _cmd_go_live_code_issue(args: argparse.Namespace) -> int:
+    issued = admin.issue_offline_go_live_code(
+        Path(args.data_dir),
+        engagement_id=args.engagement_id,
+        email=args.email,
+        step=args.step,
+        snapshot_sha256=args.snapshot_sha256,
+        issued_by=args.issued_by,
+        ttl_minutes=args.ttl_minutes,
+    )
+    payload = {
+        "code_id": issued.code_id,
+        "code": issued.code,
+        "engagement_id": issued.engagement_id,
+        "email": issued.email,
+        "step": issued.step,
+        "snapshot_sha256": issued.snapshot_sha256,
+        "expires_at": issued.expires_at,
+    }
+    if args.json:
+        _emit_json(payload)
+        return EXIT_OK
+    print("已签发离线 Go-Live 双签核验码（仅显示一次）：")
+    print(f"  code_id: {issued.code_id}")
+    print(f"  code:    {issued.code}")
+    print(f"  step:    {issued.step} ({issued.email}) · 过期：{issued.expires_at}")
+    return EXIT_OK
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     result = admin.portal_status(Path(args.data_dir), args.engagement_id)
     if args.json:
@@ -357,7 +426,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--approval-role", default="", choices=("", "business", "risk"))
     p.add_argument("--created-by", default="fde@local")
     p.add_argument("--portal-base-url", default=DEFAULT_PORTAL_BASE_URL)
-    p.add_argument("--ttl-hours", type=float, default=24)
+    p.add_argument("--ttl-hours", type=float, default=None)
     p.set_defaults(func=_cmd_invite_issue)
     p = inv_sub.add_parser("list", help="列出邀请元数据（绝无 token / token_hash）")
     _add_global_options(p, suppress_defaults=True)
@@ -424,6 +493,50 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--actor-email", default="fde@local")
     p.add_argument("--actor-role", default="fde", choices=("fde", "fde_lead"))
     p.set_defaults(func=_cmd_cr_post_review)
+    p = cr_sub.add_parser(
+        "draft-for-client",
+        help="FDE 代客起草并评估 CR 交客户老板独立审批（v4.4 D-048 双主体留痕）")
+    _add_global_options(p, suppress_defaults=True)
+    p.add_argument("engagement_id")
+    p.add_argument("--on-behalf-of", required=True, help="被代表的客户邮箱")
+    p.add_argument("--title", required=True)
+    p.add_argument("--description", required=True)
+    p.add_argument("--risk-tier", default="normal", choices=("standard", "normal", "high", "emergency"))
+    p.add_argument("--impact-analysis", required=True)
+    p.add_argument("--rationale", default="")
+    p.add_argument("--expected-date", default="")
+    p.add_argument("--ac", action="append", default=[])
+    p.add_argument("--catalog-ref", default="")
+    p.add_argument("--catalog-version", default="")
+    p.add_argument("--actor-email", default="fde@local")
+    p.add_argument("--actor-role", default="fde", choices=("fde", "fde_lead"))
+    p.set_defaults(func=_cmd_cr_draft_for_client)
+
+    # ---- go-live-code（无公网 SMTP 离线双签核验码）
+    p_glc = sub.add_parser("go-live-code", help="离线 Go-Live 双签核验码：issue（绑定快照与步骤的一次性核验码）")
+    _add_global_options(p_glc, suppress_defaults=True)
+    glc_sub = p_glc.add_subparsers(dest="glc_command", required=True, metavar="<action>")
+    p = glc_sub.add_parser("issue", help="为当前已发布快照签发绑定式离线 Go-Live 核验码（raw code 仅显示一次）")
+    _add_global_options(p, suppress_defaults=True)
+    p.add_argument("engagement_id")
+    p.add_argument("--email", required=True)
+    p.add_argument("--step", required=True, choices=("business", "risk"))
+    p.add_argument("--snapshot-sha256", default="")
+    p.add_argument("--issued-by", default="fde@local")
+    p.add_argument("--ttl-minutes", type=int, default=120)
+    p.set_defaults(func=_cmd_go_live_code_issue)
+
+    # ---- account（显式客户账号撤销，无视过期邀请清理）
+    p_acc = sub.add_parser("account", help="客户自助续登账号治理：revoke（显式撤销账号与活跃会话）")
+    _add_global_options(p_acc, suppress_defaults=True)
+    acc_sub = p_acc.add_subparsers(dest="account_command", required=True, metavar="<action>")
+    p = acc_sub.add_parser("revoke", help="显式撤销客户自助续登账号及该邮箱全部活跃会话")
+    _add_global_options(p, suppress_defaults=True)
+    p.add_argument("engagement_id")
+    p.add_argument("--email", required=True)
+    p.add_argument("--actor-email", default="fde@local")
+    p.add_argument("--reason", default="")
+    p.set_defaults(func=_cmd_account_revoke)
 
     # ---- status
     p = sub.add_parser("status", help="查看已发布 sha + readiness（只读）")

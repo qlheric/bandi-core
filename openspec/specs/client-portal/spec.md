@@ -21,18 +21,30 @@
 - **THEN** 服务端 MUST 返回 409 `snapshot_stale`，禁止自动代换最新快照。
 
 ### Requirement: Dual-Signoff Go-Live with Bound OTP
-Go-Live 批准 MUST 由两个不同邮箱按 `business → risk` 串行完成，且批准前 MUST 通过绑定 `(engagement_id, snapshot_sha256, step, email)` 的邮箱 OTP；SMTP 未配置时 MUST fail-closed 返回 503 `smtp_not_configured`。
+Go-Live 批准 MUST 由两个不同邮箱按 `business → risk` 串行完成，且批准前 MUST 通过绑定 `(engagement_id, snapshot_sha256, step, email)` 的邮箱 OTP 或离线核验码（客户绑定的离线 TOTP 或 FDE 签发的一次性预共享双人核验码）；当 SMTP 与离线核验码均未就绪时 MUST fail-closed 返回 503 `smtp_not_configured`。
 
 #### Scenario: Same email attempts both Go-Live steps
 - **WHEN** 已完成 `business` 步骤的邮箱尝试审批 `risk` 步骤
 - **THEN** 服务端 MUST 拒绝并返回 409 `same_email`。
 
+#### Scenario: Offline verification code completes Go-Live without public SMTP
+- **WHEN** 私有化环境未配置公网 SMTP，但客户使用绑定当前 `snapshot_sha256`、`step` 与本人邮箱的一次性离线核验码或有效 TOTP 验证码提交 Go-Live 批准
+- **THEN** 服务端 MUST 校验绑定关系与一次性消费状态后放行签认，并将该码立即标记已消费以阻断重放；若跨快照或错步骤复用 MUST 拒绝返回 409/401。
+
+#### Scenario: Neither SMTP nor offline verification configured fails closed
+- **WHEN** SMTP 未配置且客户既未提供有效离线核验码也未绑定离线 TOTP 时请求在线批准 Go-Live
+- **THEN** 服务端 MUST fail-closed 拒绝并返回 503 `smtp_not_configured`。
+
 ### Requirement: Risk-Tiered Change Request and Emergency 24h Post-Review Gate
-Change Request MUST 按 `standard / normal / high / emergency` 分档流转；`standard` 必须命中预授权目录；`emergency` 批准后超过 24 小时未登记复盘 MUST 阻塞 `readiness.ready` 与下一次 `release publish`（409 `emergency_post_review_overdue`），且不撤销已放行客户签认。
+Change Request MUST 按 `standard / normal / high / emergency` 分档流转；`standard` 必须命中预授权目录；`emergency` 批准后超过 24 小时未登记复盘 MUST 阻塞 `readiness.ready` 与下一次 `release publish`（409 `emergency_post_review_overdue`），且不撤销已放行客户签认；同时系统 SHALL 允许 FDE 代客起草 CR（记录 `drafted_by_fde` 与 `on_behalf_of_email` 双审计字段）交由客户批准人独立审批，以化解单老板小微客户自提 CR 的四眼死锁，但严禁同一自然人既起草又批准。
 
 #### Scenario: Emergency post-review overdue blocks release publish
 - **WHEN** Engagement 存在超过 24 小时未登记复盘的已批准紧急 CR
 - **THEN** `release publish` MUST 返回 409 `emergency_post_review_overdue`。
+
+#### Scenario: FDE drafts CR on behalf of client so single-boss client can approve without self-approval deadlock
+- **WHEN** FDE 通过内部受鉴权接口代客户起草并评估一条 `normal` 档 CR，随后由被代表的客户老板在门户执行批准
+- **THEN** 系统 MUST 记录 `drafted_by_fde`（FDE 身份）与 `on_behalf_of_email`（客户邮箱），允许非起草人的客户老板正常批准该 CR；若该 FDE 以同邮箱或同一认证操作员尝试自行批准则 MUST 拒绝返回 403 `self_approval_forbidden`。
 
 ### Requirement: Quarantined Uploads and Fail-Closed Scanner
 客户上传 MUST 校验白名单扩展名、大小上限（25MiB）与 OOXML 加固，存放在 webroot 外随机路径；仅 `status == "clean"` 允许下载；扫描器未配置或故障时 MUST fail-closed 标记 `failed`。
@@ -42,11 +54,15 @@ Change Request MUST 按 `standard / normal / high / emergency` 分档流转；`s
 - **THEN** 上传记录 MUST 落为 `failed` 且不可下载。
 
 ### Requirement: Fail-Open Sanitized Feishu Notifications
-客户在 Portal 完成 AC 签认、Go-Live 签认或提交/决策 CR 后，系统 SHOULD 通过 `v2/portal/notifier.py` 向配置的飞书 Webhook 推送仅含脱敏元数据（`engagement_id`/`action`/`object_id`/`result`/`actor_role`）的提醒；通知未配置或发送失败 MUST fail-open，绝不阻断 Portal 主写入且绝不泄露正文/邮箱/token/OTP。
+客户在 Portal 完成 AC 签认、Go-Live 签认、里程碑签收、提交/决策 CR 或 FDE 发布新快照后，系统 SHOULD 通过 `v2/portal/notifier.py` 向已配置的企业通知渠道（飞书、企业微信、钉钉或通用 Webhook）推送仅含脱敏元数据（`engagement_id`/`action`/`object_id`/`result`/`actor_role`）的提醒，绝不接入个人微信自动化；通知未配置或发送失败 MUST fail-open，绝不阻断 Portal 主写入且绝不泄露正文/邮箱/token/OTP。
 
 #### Scenario: Notification outage does not break approval
-- **WHEN** 飞书通知发送抛出网络或运行时异常
-- **THEN** `notify_portal_action` MUST 返回 `False`，Portal 审批/CR 响应保持成功。
+- **WHEN** 任意已配置的企业通知通道抛出网络或运行时异常
+- **THEN** `notify_portal_action` MUST 返回 `False`，Portal 审批/CR/里程碑响应保持成功。
+
+#### Scenario: Multi-channel webhook dispatch preserves strict metadata sanitization
+- **WHEN** 同时配置企业微信、飞书或钉钉 Webhook 并在门户完成里程碑签收或新快照发布
+- **THEN** 各通道发出的载荷 MUST 仅包含白名单脱敏元数据，绝不包含客户邮箱、审批评论正文、OTP 或令牌原文。
 
 ### Requirement: O(1) File-First Token Lookup Index Without Stale Reads
 `v2/portal/store.py` SHOULD 维护进程内 `token_hash -> filename` 快速定位索引以消除每次请求的目录全扫；索引命中后 MUST 仍直接从磁盘读取最新 JSON 文件并校验 `token_hash`，保证跨进程修改立即可见且不改变磁盘文件格式。
@@ -54,3 +70,25 @@ Change Request MUST 按 `standard / normal / high / emergency` 分档流转；`s
 #### Scenario: Cross-process invite revocation visible immediately
 - **WHEN** 另一进程直接修改磁盘上的邀请文件写入 `revoked_at`
 - **THEN** 命中内存索引的 `find_invite_by_hash` MUST 返回磁盘上最新的 `revoked_at` 状态。
+
+### Requirement: Invite Activation, Self-Service Re-Login, and Configurable Workday Idle Timeout
+系统 SHALL 支持可配置的邀请有效期（支持 `72h` 预设及环境变量配置，未设环境变量时保持 24h 基线兼容）与可配置的工作日会话空闲/绝对超时（支持 `30m`/`4h`/`8h` 空闲窗口与最长 `24h` 绝对窗口），并将一次性邀请升级为首次激活票据：客户首次兑换后可自主设置高强度个人口令（≥12 字符、加盐强哈希存储、带失败限频）并可选绑定离线 TOTP，以便在同一项目多轮复验时自助续登；FDE 撤销邀请或账号 MUST 立即级联失效其所有活跃会话并禁止续登。
+
+#### Scenario: Activated client re-logs in after session idle timeout without re-issuing invite
+- **WHEN** 客户使用一次性邀请完成首次激活并设置强口令，会话过期后使用该项目的邮箱与口令发起自助续登
+- **THEN** 服务端 MUST 签发绑定原 `(engagement_id, email, role, approval_role)` 的全新会话与 CSRF 令牌，无需 FDE 手工重发邀请；口令连续错误超过阈值时 MUST 触发限频拦截。
+
+#### Scenario: FDE revoking invite or account immediately blocks re-login and active sessions
+- **WHEN** FDE 撤销某已激活客户的邀请或门户账号
+- **THEN** 该客户所有既有会话 MUST 立即失效（401），且使用原口令或 TOTP 发起自助续登 MUST 被拒绝（401）。
+
+#### Scenario: Configurable workday idle window preserves legacy defaults when unset
+- **WHEN** 配置 `PORTAL_SESSION_IDLE_MINUTES=240` 与 `PORTAL_INVITE_DEFAULT_TTL_HOURS=72` 签发并兑换邀请
+- **THEN** 邀请有效期 MUST 为 72 小时且会话空闲超时 MUST 为 240 分钟；未设置环境变量时 MUST 维持 24 小时与 30 分钟既有默认口径以保证历史单测零破坏。
+
+### Requirement: Three-Way Separation Between Immutable Snapshot, Signoff Events, and Sandboxed Prototypes
+系统 MUST 严守不可变客户审批快照的 5 键白名单结构（`engagement`/`ard`/`acceptance`/`evidence`/`packet`），绝不将动态诚实披露摘要、高管一页纸简报、交互原型 HTML 正文或分期里程碑记录混入审批快照；相关扩展均 MUST 通过独立受鉴权端点提供，确保现有 `EngagementView` 契约与 `snapshot_sha256` 审批锚定机制零破坏。
+
+#### Scenario: Adding prototypes, milestones, or clause mappings never mutates snapshot_sha256
+- **WHEN** 项目已发布客户快照后，FDE 新增条款映射、托管沙箱原型或客户签认分期里程碑
+- **THEN** 当前已发布快照的 `snapshot_sha256` 与 `EngagementView` 既有核心字段 MUST 逐字节保持不变，已签 AC 审批状态绝不因外围元数据更新而失效。

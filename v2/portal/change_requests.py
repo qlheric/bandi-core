@@ -89,12 +89,18 @@ class ChangeRequest:
     catalog_version: str = ""
     post_review_due_at: str = ""
     post_review: dict[str, Any] = field(default_factory=dict)
+    # v4.4 D-048：FDE 代客起草双字段留痕（旧 JSON 缺失按 "" 兼容；drafted_by_actor 锁定认证操作员身份防主令牌自批）
+    drafted_by_fde: str = ""
+    on_behalf_of_email: str = ""
+    drafted_by_actor: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["affected_ac_ids"] = list(self.affected_ac_ids)
         data["approvals"] = [dict(a) for a in self.approvals]
         data["post_review"] = dict(self.post_review)
+        if not data.get("drafted_by_actor"):
+            data.pop("drafted_by_actor", None)
         return data
 
     @classmethod
@@ -103,7 +109,7 @@ class ChangeRequest:
         picked = {k: v for k, v in data.items() if k in names}   # 忽略多余键（向前兼容）
         picked["affected_ac_ids"] = tuple(str(x) for x in picked.get("affected_ac_ids") or ())
         picked["approvals"] = tuple(dict(a) for a in picked.get("approvals") or () if isinstance(a, dict))
-        for key in ("catalog_ref", "catalog_version", "post_review_due_at"):
+        for key in ("catalog_ref", "catalog_version", "post_review_due_at", "drafted_by_fde", "on_behalf_of_email", "drafted_by_actor"):
             if key in picked:
                 picked[key] = "" if picked[key] is None else str(picked[key])
         if "post_review" in picked:
@@ -362,6 +368,133 @@ def submit_change_request(
     return cr
 
 
+def draft_change_request_for_client(
+    data_dir: Path,
+    *,
+    engagement_id: str,
+    fde_email: str,
+    actor_role: str = ASSESSOR_ROLE,
+    on_behalf_of_email: str,
+    title: str,
+    description: str,
+    risk_tier: str,
+    impact_analysis: str,
+    rationale: str = "",
+    expected_date: str = "",
+    affected_ac_ids: Sequence[str] = (),
+    catalog_ref: str = "",
+    catalog_version: str = "",
+    actor_id: str = "",
+    now: datetime | None = None,
+) -> ChangeRequest:
+    """v4.4 D-048：FDE 代单老板/小微客户起草并评估 CR，记录双主体留痕，交由客户批准人独立签认。
+
+    - 仅允许 `fde` / `fde_lead` 调用；
+    - `submitted_by_email` 与 `drafted_by_fde` 均真实记录 FDE 邮箱（绝不冒充客户提交），
+      `on_behalf_of_email` 显式记录被代表的客户邮箱；
+    - 客户批准人在 `decide_change_request` 中若非 FDE 起草人本人即可正常批准，化解单老板自审死锁。
+    """
+    ts = _now(now)
+    if actor_role not in (ASSESSOR_ROLE, FDE_LEAD_ROLE):
+        raise ChangeRequestError("forbidden", "只有 fde / fde_lead 可以代客起草变更单")
+    fde_clean = _clean_email(fde_email)
+    client_clean = _clean_email(on_behalf_of_email)
+    eid = _check_engagement(engagement_id)
+    title_s = str(title or "").strip()
+    desc_s = str(description or "").strip()
+    impact_s = str(impact_analysis or "").strip()
+    if not title_s:
+        raise ChangeRequestError("invalid", "title 不能为空")
+    if not desc_s:
+        raise ChangeRequestError("invalid", "description 不能为空")
+    if risk_tier not in RISK_TIERS:
+        raise ChangeRequestError("risk_tier_invalid", f"risk_tier 必须是 {RISK_TIERS} 之一")
+    if not impact_s:
+        raise ChangeRequestError("invalid", "impact_analysis 不能为空")
+    if isinstance(affected_ac_ids, str):
+        affected_ac_ids = (affected_ac_ids,)
+    acs: list[str] = []
+    for ac in affected_ac_ids or ():
+        ac_s = str(ac or "").strip()
+        if ac_s and ac_s not in acs:
+            acs.append(ac_s)
+    _require_engagement(data_dir, eid)
+
+    with store.portal_process_lock(data_dir):
+        cr_id = _new_cr_id()
+        while _path(data_dir, eid, cr_id).exists():
+            cr_id = _new_cr_id()
+        stamp = _iso(ts)
+        approvals_tuple: tuple[dict[str, Any], ...] = ()
+        status_val = "pending_approval"
+        ref = ""
+        ver_s = ""
+        if risk_tier == "standard":
+            ref = catalog_ref.strip() if isinstance(catalog_ref, str) else ""
+            ver_s = catalog_version.strip() if isinstance(catalog_version, str) else ""
+            if not ref or not ver_s:
+                raise ChangeRequestError("standard_not_preauthorized", "standard 档必须提供 catalog_ref 与 catalog_version")
+            catalog = load_standard_catalog(data_dir)
+            if catalog is None or catalog["version"] != ver_s or not any(
+                e["id"] == ref and e.get("enabled") is not False for e in catalog["entries"]
+            ):
+                raise ChangeRequestError("standard_not_preauthorized", "standard 档未命中已启用预授权目录")
+            approvals_tuple = (
+                {
+                    "step": "preauthorized",
+                    "email": fde_clean,
+                    "role": actor_role,
+                    "approval_role": "",
+                    "decision": "approved",
+                    "comment": "",
+                    "at": stamp,
+                    "catalog_ref": ref,
+                    "catalog_version": ver_s,
+                },
+            )
+            status_val = "approved"
+
+        cr = ChangeRequest(
+            cr_id=cr_id,
+            engagement_id=eid,
+            title=title_s,
+            description=desc_s,
+            rationale=str(rationale or "").strip(),
+            expected_date=str(expected_date or "").strip(),
+            affected_ac_ids=tuple(acs),
+            submitted_by_email=fde_clean,
+            status=status_val,
+            risk_tier=risk_tier,
+            impact_analysis=impact_s,
+            assessed_by=fde_clean,
+            created_at=stamp,
+            updated_at=stamp,
+            approvals=approvals_tuple,
+            catalog_ref=ref,
+            catalog_version=ver_s,
+            drafted_by_fde=fde_clean,
+            on_behalf_of_email=client_clean,
+            drafted_by_actor=str(actor_id or "").strip()[:120],
+        )
+        _save(data_dir, cr)
+        _audit(
+            data_dir,
+            action="change_request_drafted_for_client",
+            cr=cr,
+            actor_email=fde_clean,
+            actor_role=actor_role,
+            result=cr.status,
+            detail={
+                "title": title_s,
+                "risk_tier": risk_tier,
+                "on_behalf_of_email": client_clean,
+                "affected_ac_ids": list(acs),
+            },
+            ts=ts,
+        )
+    return cr
+
+
 # ---------------------------------------------------------------- 评估
 
 def assess_change_request(
@@ -375,6 +508,7 @@ def assess_change_request(
     impact_analysis: str,
     catalog_ref: str = "",
     catalog_version: str = "",
+    actor_id: str = "",
     now: datetime | None = None,
 ) -> ChangeRequest:
     """FDE 影响评估：standard 必须命中版本化预授权目录才 approved；其它分档进入 pending_approval。
@@ -490,6 +624,7 @@ def decide_change_request(
     approval_role: str = "",
     decision: str = "approved",
     comment: str = "",
+    actor_id: str = "",
     now: datetime | None = None,
 ) -> ChangeRequest:
     """对 pending_approval 的 CR 投一票；任一拒绝即 rejected，按分档凑齐批准即 approved。"""
@@ -497,6 +632,7 @@ def decide_change_request(
     if decision not in DECISIONS:
         raise ChangeRequestError("decision_invalid", f"decision 必须是 {DECISIONS} 之一")
     email = _clean_email(actor_email)
+    clean_actor_id = str(actor_id or "").strip()[:120]
     approval_role = str(approval_role or "").strip()
 
     from v2.fde import pg_repository as fde_pg_repo
@@ -508,8 +644,12 @@ def decide_change_request(
                 raise ChangeRequestError("already_decided", f"CR 已是终态：{cr.status}")
             if cr.status != "pending_approval":
                 raise ChangeRequestError("invalid_state", f"仅 pending_approval 可决定，当前 {cr.status}")
-            if email == cr.submitted_by_email:
-                raise ChangeRequestError("self_approval_forbidden", "提交人不能决定自己的 CR")
+            if (
+                email == cr.submitted_by_email
+                or (cr.drafted_by_fde and email == cr.drafted_by_fde)
+                or (cr.drafted_by_actor and clean_actor_id and clean_actor_id == cr.drafted_by_actor)
+            ):
+                raise ChangeRequestError("self_approval_forbidden", "提交人或代客起草人不能决定自己的 CR")
             step, completes = _resolve_step(cr, email, actor_role, approval_role)
 
             stamp = _iso(ts)
@@ -672,6 +812,7 @@ __all__ = [
     "standard_catalog_path",
     "load_standard_catalog",
     "submit_change_request",
+    "draft_change_request_for_client",
     "assess_change_request",
     "decide_change_request",
     "record_post_review",

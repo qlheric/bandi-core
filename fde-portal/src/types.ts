@@ -257,6 +257,73 @@ export interface PortalDeliveryVerificationAttestation {
   verified_patches: PortalVerifiedPatchItem[]
 }
 
+export interface PortalHonestyDisclosure {
+  schema_version: string
+  valid_evidence_count: number
+  runner_verified_count: number
+  demo_only_count: number
+  self_declared_only: boolean
+  has_full_prod_mirror: boolean
+  has_cold_browser: boolean
+  has_dep_lock_verified: boolean
+  observed_data_scales: string[]
+  observed_surfaces: string[]
+  missing_dimensions: string[]
+  missing_labels_zh: string[]
+  explicit_unverified_gaps: string[]
+  honesty_banner_required: boolean
+  honesty_statement: string
+}
+
+export interface PortalClauseItem {
+  clause_id: string
+  title: string
+  summary?: string
+  ac_ids: string[]
+  stale_ac_ids?: string[]
+  milestone?: string
+}
+
+export interface PortalMilestoneSignoffEntry {
+  signoff_id: string
+  decision: string
+  approver: string
+  comment?: string
+  contract_final_acceptance: boolean
+  at: string
+}
+
+export interface PortalMilestoneItem {
+  milestone_id: string
+  title: string
+  description?: string
+  payment_ratio?: string
+  linked_ac_ids: string[]
+  status: 'pending' | 'approved' | 'rejected' | string
+  contract_final_acceptance: boolean
+  stage_confirmation_label?: string
+  updated_at?: string
+  latest?: PortalMilestoneSignoffEntry | null
+  signoffs_count?: number
+}
+
+export interface PortalPrototypeItem {
+  prototype_id: string
+  title: string
+  description?: string
+  linked_ac_ids: string[]
+  sha256: string
+  byte_size: number
+  created_at: string
+}
+
+export interface PortalGoLiveAuthCapabilities {
+  smtp_ready: boolean
+  offline_code_available: boolean
+  totp_enrolled: boolean
+  account_activated: boolean
+}
+
 export interface PortalAttestation {
   schema_version: string
   engagement_id: string
@@ -282,6 +349,13 @@ export interface PortalAttestation {
     dba_reviewed: boolean
   }
   delivery_verification_attestation?: PortalDeliveryVerificationAttestation
+  honesty_disclosure?: PortalHonestyDisclosure
+  clause_registry?: PortalClauseItem[]
+  milestones?: PortalMilestoneItem[]
+  prototypes?: PortalPrototypeItem[]
+  go_live_auth_capabilities?: PortalGoLiveAuthCapabilities
 }
+
+export type PortalViewMode = 'boss_plain' | 'tech_audit'
 
 export type PageKey = 'overview' | 'requirements' | 'evidence' | 'requests'

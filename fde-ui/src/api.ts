@@ -571,6 +571,45 @@ export async function setEvidenceVisibility(
   )
 }
 
+/** 签发无公网 SMTP 时的绑定式一次性离线 Go-Live 双签核验码（明文码仅本次内存返回）。 */
+export async function issueOfflineGoLiveCode(
+  id: string,
+  input: { email: string; step: 'business' | 'risk'; ttl_minutes?: number },
+): Promise<{
+  offline_code: {
+    code_id: string
+    code: string
+    email: string
+    step: string
+    snapshot_sha256: string
+    expires_at: string
+  }
+}> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/portal/offline-codes`, input)
+}
+
+/** FDE 代客起草并评估变更单（D-048 破单老板 SoD 死锁；审批权仍归客户门户，起草人严禁自批）。 */
+export async function draftChangeRequestForClient(
+  id: string,
+  input: {
+    on_behalf_of_email: string
+    title: string
+    description: string
+    risk_tier: 'standard' | 'normal' | 'high' | 'emergency'
+    impact_analysis: string
+    rationale?: string
+    expected_date?: string
+    affected_ac_ids?: string[]
+    catalog_ref?: string
+    catalog_version?: string
+  },
+): Promise<ChangeRequestResponse> {
+  return postJson<ChangeRequestResponse>(
+    `/api/fde/engagements/${encodeURIComponent(id)}/change-requests/draft-for-client`,
+    input,
+  )
+}
+
 // ---------------------------------------------------------------- TASK-115：Change Request（FDE 管理台）
 
 // ---------------------------------------------------------------- v0.2：FDE 生产交付主干写入

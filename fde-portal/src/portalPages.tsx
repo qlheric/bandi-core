@@ -439,25 +439,11 @@ export function OverviewSummaryCards({
   )
 }
 
-const COMPLIANCE_PROFILE_LABEL: Record<string, string> = {
-  standard: '标准工程合规',
-  alcoa_plus: '医药 GxP ALCOA+',
-  finance_strict: '金融严监管',
-}
-
 const DeliveryVerificationProofCard = lazy(() => import('./portalDeliveryProof'))
 
-/** 客户侧只读能力与治理证明卡 + 懒加载交付验证与升级对比铁证（100% 来自独立 /api/portal/attestation，绝不改动审批快照） */
+/** 客户侧只读交付验真与升级对比铁证（合规证明主体已随 PortalBossExtras 懒加载，绝不改动审批快照） */
 export function GovernanceAttestationCard({ attestation }: { attestation: PortalAttestation | null }) {
-  if (!attestation) return null
-  const pm = attestation.plugin_mount
-  const rc = attestation.receipts_attestation
-  const dv = attestation.delivery_verification_attestation
-  const hasGovContent =
-    pm.status !== 'none' ||
-    attestation.compliance_profile !== 'standard' ||
-    rc.data_quality_count > 0 ||
-    rc.tool_run_count > 0
+  const dv = attestation?.delivery_verification_attestation
   const hasDeliveryProof = Boolean(
     dv &&
       (dv.golden_case_count > 0 ||
@@ -467,71 +453,11 @@ export function GovernanceAttestationCard({ attestation }: { attestation: Portal
         dv.status === 'corrupt' ||
         dv.status === 'degraded'),
   )
-  if (!hasGovContent && !hasDeliveryProof) return null
-
-  const statusTone =
-    pm.status === 'corrupt' || rc.data_quality_blocking_count > 0 || rc.tool_run_blocking_count > 0
-      ? 'rejected'
-      : pm.status === 'active'
-        ? 'approved'
-        : 'pending'
-  const statusText =
-    pm.status === 'corrupt'
-      ? '挂载校验异常'
-      : pm.requires_local_only
-        ? '本地隔离锁已生效'
-        : pm.status === 'active'
-          ? '能力包已验真'
-          : '标准治理基线'
-
+  if (!hasDeliveryProof || !dv) return null
   return (
-    <>
-      {hasGovContent && (
-        <Panel
-          title="能力包与合规治理证明"
-          code="GOV"
-          aside={<StateChip state={statusTone} label={statusText} />}
-        >
-          <div className="mono small dim" style={{ marginBottom: '0.6rem' }}>
-            合规口径：{COMPLIANCE_PROFILE_LABEL[attestation.compliance_profile] || attestation.compliance_profile}
-            {pm.active_bundle_sha256 ? ` · 能力快照 ${shortSha(pm.active_bundle_sha256)}` : ''}
-            {pm.requires_local_only ? ' · 仅本地模型隔离' : ''}
-            {` · L3 独立复核：${rc.l3_acceptance ? '已签认' : '待签认'} · DBA 复核：${rc.dba_reviewed ? '已确认' : '待复核'}`}
-          </div>
-          {pm.status === 'corrupt' && (
-            <div className="warn small" style={{ marginBottom: '0.6rem' }}>
-              当前项目能力包快照完整性校验未通过，已暂停自动放行并通知交付团队核查。
-            </div>
-          )}
-          {pm.plugins.length > 0 && (
-            <ul className="todo" style={{ marginBottom: '0.6rem' }} data-testid="portal-attestation-plugins">
-              {pm.plugins.map((p) => (
-                <li key={`${p.plugin_id}@${p.version}`}>
-                  <strong>{p.plugin_id}@{p.version}</strong>
-                  {' · '}
-                  <span className="mono small dim">
-                    {p.plugin_kind === 'vertical' ? '行业合规包' : '工程专长包'} · sha {shortSha(p.content_sha256)} · {p.rubrics_count} 项清单
-                    {p.requires_local_only ? ' · 仅本地模型执行' : ''}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-          <div className="mono small dim" data-testid="portal-attestation-receipts">
-            数据体检回执：{rc.data_quality_count} 份{rc.data_quality_blocking_count > 0 ? `（阻塞 ${rc.data_quality_blocking_count}）` : '（0 阻塞）'}
-            {' · '}
-            工具验真回执：{rc.verified_tool_run_count}/{rc.tool_run_count} 份
-            {rc.tool_run_blocking_count > 0 ? `（阻塞 ${rc.tool_run_blocking_count}）` : '（0 阻塞）'}
-          </div>
-        </Panel>
-      )}
-
-      {hasDeliveryProof && dv && (
-        <Suspense fallback={null}>
-          <DeliveryVerificationProofCard dv={dv} />
-        </Suspense>
-      )}
-    </>
+    <Suspense fallback={null}>
+      <DeliveryVerificationProofCard dv={dv} />
+    </Suspense>
   )
 }
 
@@ -646,39 +572,6 @@ export function GoLiveSteps({ gl }: { gl: EngagementView['approvals']['go_live']
         {gl.current ? '' : ' · 已过期'}
       </div>
     </div>
-  )
-}
-
-export function ArdDocumentCard({ ard }: { ard: NonNullable<EngagementView['ard']> }) {
-  return (
-    <Panel title={`需求文档 ARD v${ard.version}`} code="ARD" aside={<StateChip state={ard.status} />}>
-      <dl className="ard">
-        <dt>问题</dt>
-        <dd>{ard.problem || '—'}</dd>
-        <dt>范围</dt>
-        <dd>{ard.scope || '—'}</dd>
-        <dt>非目标</dt>
-        <dd>{ard.non_goals?.length ? <ul>{ard.non_goals.map((g) => <li key={g}>{g}</li>)}</ul> : '—'}</dd>
-        <dt>假设</dt>
-        <dd>
-          {ard.assumptions?.length ? (
-            <ul>
-              {ard.assumptions.map((a, i) => (
-                <li key={i}>
-                  {Object.entries(a).map(([k, v]) => (
-                    <span key={k} className="kv">
-                      <span className="mono dim">{k}</span> {String(v)}
-                    </span>
-                  ))}
-                </li>
-              ))}
-            </ul>
-          ) : (
-            '—'
-          )}
-        </dd>
-      </dl>
-    </Panel>
   )
 }
 
