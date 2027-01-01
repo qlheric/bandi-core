@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Mapping, Sequence
+import urllib.parse
 import zipfile
 
 
@@ -46,15 +47,110 @@ def _default_data_dir(profile: str) -> Path:
     return (base / "fde-prod").resolve()
 
 
+def _append_pathsep_env(env: dict[str, str], key: str, value: str) -> str:
+    """将工作区绝对路径去重追加至 os.pathsep 分隔的环境变量（兼容既有白名单条目）。"""
+    existing = [p.strip() for p in str(env.get(key) or "").split(os.pathsep) if p.strip()]
+    norm_val = os.path.normcase(os.path.abspath(value))
+    if not any(os.path.normcase(os.path.abspath(p)) == norm_val for p in existing):
+        existing.append(value)
+    joined = os.pathsep.join(existing)
+    env[key] = joined
+    return joined
+
+
+def _format_url_host(host: str) -> str:
+    clean = str(host or "127.0.0.1").strip()
+    if ":" in clean and not (clean.startswith("[") and clean.endswith("]")):
+        return f"[{clean}]"
+    return clean
+
+
+def _validate_llm_url(raw: str, *, env: Mapping[str, str]) -> tuple[bool, str, str]:
+    """复用 local_executor.validate_local_base_url 严格校验 --llm-url（拒收 userinfo/query/fragment/公有云及元数据 SSRF）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return True, "", ""
+    from v2.fde import local_executor
+
+    try:
+        clean = local_executor.validate_local_base_url(text, env=env)
+    except local_executor.LocalExecutorError as exc:
+        return False, "", str(exc)
+    return True, clean, ""
+
+
 def _cmd_up(args: argparse.Namespace) -> int:
     profile = str(args.profile or "solo").strip().lower()
     repo_root = _detect_repo_root()
     data_dir = Path(args.data_dir).resolve() if args.data_dir else _default_data_dir(profile)
-    data_dir.mkdir(parents=True, exist_ok=True)
-    host = str(args.host or "127.0.0.1")
+    host = str(args.host or "127.0.0.1").strip() or "127.0.0.1"
     port = int(args.port or 18086)
 
+    def _emit_up_err(code: str, message: str, extra: dict[str, Any] | None = None) -> int:
+        payload = {"ok": False, "profile": profile, "code": code, "message": message, **(extra or {})}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"[bandi up] 拒绝启动（{code}）：{message}", file=sys.stderr)
+        return 2
+
     child_env = os.environ.copy()
+    applied_env: dict[str, str] = {}
+    workspace_resolved = ""
+    raw_ws = str(getattr(args, "workspace", "") or "").strip()
+    if raw_ws:
+        ws_path = Path(raw_ws).resolve()
+        if not ws_path.is_dir():
+            return _emit_up_err("invalid_workspace", f"--workspace 目标目录不存在或不是目录：{raw_ws}")
+        workspace_resolved = str(ws_path)
+        applied_env["BANDI_ALLOWED_WORKSPACES"] = _append_pathsep_env(
+            child_env, "BANDI_ALLOWED_WORKSPACES", workspace_resolved
+        )
+        applied_env["BANDI_ALLOWED_INTAKE_ROOTS"] = _append_pathsep_env(
+            child_env, "BANDI_ALLOWED_INTAKE_ROOTS", workspace_resolved
+        )
+        child_env["BANDI_DEFAULT_WORKSPACE"] = workspace_resolved
+        applied_env["BANDI_DEFAULT_WORKSPACE"] = workspace_resolved
+
+    ok_llm, llm_url_clean, llm_err = _validate_llm_url(str(getattr(args, "llm_url", "") or ""), env=child_env)
+    if not ok_llm:
+        return _emit_up_err("invalid_llm_url", llm_err)
+    if llm_url_clean:
+        child_env["BANDI_LOCAL_LLM_BASE_URL"] = llm_url_clean
+        applied_env["BANDI_LOCAL_LLM_BASE_URL"] = llm_url_clean
+
+    docker_enabled = bool(getattr(args, "enable_docker", False))
+    if docker_enabled:
+        child_env["BANDI_PATCH_DOCKER_VERIFIER"] = "1"
+        applied_env["BANDI_PATCH_DOCKER_VERIFIER"] = "1"
+
+    lan_mode = bool(getattr(args, "lan", False))
+    lan_tls_mode = "none"
+    if lan_mode:
+        if not args.portal_only:
+            return _emit_up_err(
+                "lan_requires_portal_only",
+                "--lan 仅允许与 --portal-only 客户门户联用，内部 FDE 工作台严禁借 --lan 暴露至非回环地址",
+            )
+        from v2.portal import exposure_guard
+
+        if exposure_guard.is_loopback_host(host):
+            host = "0.0.0.0"
+        exp_check = exposure_guard.validate_portal_exposure_config(
+            host,
+            portal_only=True,
+            allow_portal_non_loopback_flag=True,
+            env=child_env,
+        )
+        if not exp_check.get("ok"):
+            return _emit_up_err(
+                "portal_lan_exposure_blocked",
+                "--portal-only --lan 非回环暴露安全门禁未通过",
+                {"errors": list(exp_check.get("errors") or [])},
+            )
+        lan_tls_mode = str(exp_check.get("tls_mode") or "none")
+
+    data_dir.mkdir(parents=True, exist_ok=True)
     child_env["BANDI_DATA_DIR"] = str(data_dir)
     child_env["BANDI_DEPLOYMENT_PROFILE"] = profile
     child_env.setdefault("PYTHONUNBUFFERED", "1")
@@ -123,14 +219,38 @@ def _cmd_up(args: argparse.Namespace) -> int:
         launch_cmd.append("--no-open")
     if args.portal_only:
         launch_cmd.append("--portal-only")
+    if lan_mode:
+        launch_cmd.append("--allow-portal-non-loopback")
+
+    url_host = _format_url_host(host)
+    listen_scheme = "https" if (lan_mode and lan_tls_mode == "native_tls") else "http"
+    listen_url = f"{listen_scheme}://{url_host}:{port}/"
+    public_portal_base = (
+        str(child_env.get("PORTAL_PUBLIC_BASE_URL") or "").strip().rstrip("/")
+        or str(child_env.get("BANDI_PORTAL_BASE_URL") or "").strip().rstrip("/")
+    )
+    if lan_mode and public_portal_base.startswith("https://"):
+        portal_url = f"{public_portal_base}/portal/"
+    elif lan_mode and lan_tls_mode == "native_tls":
+        first_allowed = str(child_env.get("PORTAL_ALLOWED_HOSTS") or "").split(",")[0].strip()
+        portal_url = f"https://{first_allowed}/portal/" if first_allowed else f"https://{url_host}:{port}/portal/"
+    else:
+        portal_url = f"{listen_scheme}://{url_host}:{port}/portal/"
 
     plan = {
         "ok": True,
         "profile": profile,
         "storage_backend": child_env.get("BANDI_STORAGE_BACKEND", "file"),
         "data_dir": str(data_dir),
-        "console_url": f"http://{host}:{port}/",
-        "portal_url": f"http://{host}:{port}/portal/",
+        "workspace": workspace_resolved,
+        "llm_url": llm_url_clean,
+        "docker_enabled": docker_enabled,
+        "lan_exposure": lan_mode,
+        "tls_mode": lan_tls_mode,
+        "applied_env": applied_env,
+        "listen_url": listen_url,
+        "console_url": f"http://{url_host}:{port}/",
+        "portal_url": portal_url,
         "preflight_passed": True if preflight_summary is None else bool(preflight_summary.get("ready", False)),
         "command": launch_cmd,
     }
@@ -163,7 +283,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
     repo_root = _detect_repo_root()
     data_dir = Path(args.data_dir).resolve() if args.data_dir else _default_data_dir("solo")
-    report = dict(edge_bridge.run_edge_doctor(data_dir=data_dir, airgap=bool(args.airgap)))
+    report = dict(
+        edge_bridge.run_edge_doctor(
+            data_dir=data_dir,
+            airgap=bool(args.airgap),
+            probe_write=bool(getattr(args, "probe_write", False)),
+        )
+    )
     report["runtime_environment"] = runtime_probe.build_cross_platform_runtime_report(
         repo_root,
         data_dir,
@@ -552,15 +678,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_up.add_argument("--data-dir", default="")
     p_up.add_argument("--host", default="127.0.0.1")
     p_up.add_argument("--port", type=int, default=18086)
+    p_up.add_argument("--workspace", default="", help="可选默认工作区目录（注入 BANDI_ALLOWED_WORKSPACES 与 BANDI_ALLOWED_INTAKE_ROOTS）")
+    p_up.add_argument("--llm-url", default="", help="可选本地/内网 LLM 基址（复用 D-007 安全校验并注入 BANDI_LOCAL_LLM_BASE_URL）")
+    p_up.add_argument("--enable-docker", action="store_true", default=False, help="启用容器隔离验真（注入 BANDI_PATCH_DOCKER_VERIFIER=1）")
+    p_up.add_argument("--lan", action="store_true", default=False, help="仅限 --portal-only 客户门户非回环安全暴露（强制校验 TLS/Cookie/Host/Origin）")
     p_up.add_argument("--no-open", action="store_true", default=False)
     p_up.add_argument("--portal-only", action="store_true", default=False)
     p_up.add_argument("--allow-degraded", action="store_true", default=False)
     p_up.add_argument("--dry-run", action="store_true", default=False)
     p_up.add_argument("--json", action="store_true", default=False)
 
-    p_doc = sub.add_parser("doctor", help="跨平台边缘宿主机与气隙环境轻探针体检")
+    p_doc = sub.add_parser("doctor", help="跨平台边缘宿主机与气隙环境体检（默认严格零写入只读，--probe-write 执行写探针）")
     p_doc.add_argument("--data-dir", default="")
     p_doc.add_argument("--airgap", action="store_true", default=False)
+    p_doc.add_argument("--probe-write", action="store_true", default=False, help="显式开启 --data-dir 临时写删探针（默认严格只读零写入）")
     p_doc.add_argument("--no-probe-llm", action="store_true", default=False)
     p_doc.add_argument("--json", action="store_true", default=False)
 
@@ -771,7 +902,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rz.add_argument("--json", action="store_true", default=False)
 
     p_as = sub.add_parser("autostart", help="无管理员权限跨平台用户级开机自启与脱离 Shell 看门狗（解 D-066）")
-    p_as.add_argument("action", choices=("install", "uninstall", "status", "dry-run"))
+    p_as.add_argument("action", choices=("install", "uninstall", "status", "dry-run", "cleanup-legacy"))
     p_as.add_argument("--role", default="console", choices=("console", "portal"))
     p_as.add_argument("--data-dir", default="")
     p_as.add_argument("--host", default="127.0.0.1")

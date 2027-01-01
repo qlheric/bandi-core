@@ -172,6 +172,8 @@ def cmd_autostart(args: argparse.Namespace, default_data_dir_fn: Callable[[str],
                 startup_dir=startup_dir,
                 platform_override=str(args.platform or ""),
             )
+        elif action == "cleanup-legacy":
+            rep = ua.cleanup_legacy_windows_autostart(startup_dir=startup_dir)
         else:
             return 2
         _emit(

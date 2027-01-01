@@ -3,7 +3,8 @@
 //! Orthogonal to Python `v2/fde/preflight.py`: checks OS/host/air-gap readiness
 //! BEFORE Python or containers start (no business rule duplication, zero external crates,
 //! `#![forbid(unsafe_code)]`, NEVER echoes secret values or raw DSNs).
-//! 注意：指定 `--data-dir` 时会创建并删除临时探针文件做读写回读检查（轻探针体检，并非零写入）。
+//! 默认严格只读零写入体检（`probe_write=false`）：仅检查目录存在、可读、权限元数据与敏感文件，
+//! 绝不落盘任何 `.tmp` 文件也不改变目录 `mtime`；仅在显式传 `--probe-write` 时执行临时写删探针。
 
 use std::collections::BTreeMap;
 use std::env;
@@ -47,6 +48,7 @@ impl DoctorCheck {
 pub struct DoctorReport {
     pub ok: bool,
     pub airgap_mode: bool,
+    pub probe_write: bool,
     pub passed: usize,
     pub warned: usize,
     pub failed: usize,
@@ -62,6 +64,7 @@ impl DoctorReport {
         m.insert("version".to_string(), json_str(version));
         m.insert("zero_external_crates".to_string(), json_bool(true));
         m.insert("airgap_mode".to_string(), json_bool(self.airgap_mode));
+        m.insert("read_only_probe".to_string(), json_bool(!self.probe_write));
         m.insert("passed".to_string(), json_u64(self.passed as u64));
         m.insert("warned".to_string(), json_u64(self.warned as u64));
         m.insert("failed".to_string(), json_u64(self.failed as u64));
@@ -80,8 +83,8 @@ impl DoctorReport {
         };
         let mut lines = Vec::new();
         lines.push(format!(
-            "Bandi Edge Doctor v{} (zero-crate Rust, airgap={})",
-            version, self.airgap_mode
+            "Bandi Edge Doctor v{} (zero-crate Rust, airgap={}, read_only={})",
+            version, self.airgap_mode, !self.probe_write
         ));
         lines.push("------------------------------------------------------------".to_string());
         for c in &self.checks {
@@ -209,14 +212,15 @@ fn probe_data_dir_write(dir: &Path) -> Result<String, std::io::Error> {
                 }
                 drop(file);
                 let read_back = fs::read(&probe_path);
-                let _ = fs::remove_file(&probe_path);
-                return match read_back {
-                    Ok(bytes) if bytes == b"ok" => Ok(probe_name),
-                    Ok(_) => Err(std::io::Error::new(
+                let remove_res = fs::remove_file(&probe_path);
+                return match (read_back, remove_res) {
+                    (Ok(bytes), Ok(())) if bytes == b"ok" => Ok(probe_name),
+                    (Ok(_), Ok(())) => Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "probe read-back mismatch",
                     )),
-                    Err(err) => Err(err),
+                    (Err(err), _) => Err(err),
+                    (_, Err(rm_err)) => Err(rm_err),
                 };
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -231,16 +235,16 @@ fn probe_data_dir_write(dir: &Path) -> Result<String, std::io::Error> {
     }))
 }
 
-fn check_data_dir(data_dir: Option<&Path>) -> DoctorCheck {
+fn check_data_dir(data_dir: Option<&Path>, probe_write: bool) -> DoctorCheck {
     let Some(dir) = data_dir else {
         return DoctorCheck {
             name: "data_dir_rw",
             status: "pass",
-            detail: "未指定 --data-dir（跳过目录读写探针）".to_string(),
+            detail: "未指定 --data-dir（跳过目录体检）".to_string(),
             remediation: String::new(),
         };
     };
-    match fs::metadata(dir) {
+    let meta = match fs::metadata(dir) {
         Err(err) => {
             let (detail, remediation) = if err.kind() == std::io::ErrorKind::NotFound {
                 (
@@ -260,7 +264,7 @@ fn check_data_dir(data_dir: Option<&Path>) -> DoctorCheck {
                 remediation: remediation.to_string(),
             };
         }
-        Ok(meta) if !meta.is_dir() => {
+        Ok(m) if !m.is_dir() => {
             return DoctorCheck {
                 name: "data_dir_rw",
                 status: "fail",
@@ -268,19 +272,31 @@ fn check_data_dir(data_dir: Option<&Path>) -> DoctorCheck {
                 remediation: "将 --data-dir / BANDI_DATA_DIR 指向合法目录".to_string(),
             };
         }
-        Ok(_) => {}
-    }
-    if let Err(err) = probe_data_dir_write(dir) {
+        Ok(m) => m,
+    };
+
+    if let Err(err) = fs::read_dir(dir) {
         return DoctorCheck {
             name: "data_dir_rw",
             status: "fail",
-            detail: format!(
-                "数据目录不可写（无法完成写入/回读/删除临时探针文件，{}）",
-                io_kind_detail(&err)
-            ),
-            remediation: "检查目录权限/只读挂载设置与安全软件拦截，确保数据卷具有读写权限"
-                .to_string(),
+            detail: format!("数据目录不可读（{}）", io_kind_detail(&err)),
+            remediation: "检查目录读取权限并确认当前用户可访问该目录".to_string(),
         };
+    }
+
+    if probe_write {
+        if let Err(err) = probe_data_dir_write(dir) {
+            return DoctorCheck {
+                name: "data_dir_rw",
+                status: "fail",
+                detail: format!(
+                    "数据目录不可写（无法完成写入/回读/删除临时探针文件，{}）",
+                    io_kind_detail(&err)
+                ),
+                remediation: "检查目录权限/只读挂载设置与安全软件拦截，确保数据卷具有读写权限"
+                    .to_string(),
+            };
+        }
     }
 
     let mut leaked: Vec<&str> = Vec::new();
@@ -293,14 +309,31 @@ fn check_data_dir(data_dir: Option<&Path>) -> DoctorCheck {
         return DoctorCheck {
             name: "data_dir_rw",
             status: "warn",
-            detail: format!("数据目录读写正常，但根目录存在敏感文件：{}", leaked.join(", ")),
+            detail: format!(
+                "数据目录{}正常，但根目录存在敏感文件：{}",
+                if probe_write { "读写探针" } else { "只读体检" },
+                leaked.join(", ")
+            ),
             remediation: "将 .env / 私钥移出数据目录并交由 Secret File 或环境变量托管".to_string(),
+        };
+    }
+    if !probe_write && meta.permissions().readonly() {
+        return DoctorCheck {
+            name: "data_dir_rw",
+            status: "warn",
+            detail: "数据目录只读体检通过，但目录元数据标记为只读（未执行写探针）".to_string(),
+            remediation: "如用于可写运行态请解除只读属性，并可通过 --probe-write 执行写探针复核"
+                .to_string(),
         };
     }
     DoctorCheck {
         name: "data_dir_rw",
         status: "pass",
-        detail: "数据目录存在、读写探针通过且根目录无敏感凭据文件泄露".to_string(),
+        detail: if probe_write {
+            "数据目录存在、读写探针通过且根目录无敏感凭据文件泄露".to_string()
+        } else {
+            "数据目录存在、只读零写入体检通过且根目录无敏感凭据文件泄露".to_string()
+        },
         remediation: String::new(),
     }
 }
@@ -352,7 +385,13 @@ fn check_storage_env_hygiene() -> DoctorCheck {
     }
 }
 
-pub fn run_doctor(data_dir: Option<&Path>, ports: &[u16], airgap_mode: bool, version: &str) -> DoctorReport {
+pub fn run_doctor(
+    data_dir: Option<&Path>,
+    ports: &[u16],
+    airgap_mode: bool,
+    probe_write: bool,
+    version: &str,
+) -> DoctorReport {
     let checks = vec![
         DoctorCheck {
             name: "binary_self_check",
@@ -362,7 +401,7 @@ pub fn run_doctor(data_dir: Option<&Path>, ports: &[u16], airgap_mode: bool, ver
         },
         check_airgap_proxy(airgap_mode),
         check_ports(ports),
-        check_data_dir(data_dir),
+        check_data_dir(data_dir, probe_write),
         check_storage_env_hygiene(),
     ];
     let passed = checks.iter().filter(|c| c.status == "pass").count();
@@ -371,6 +410,7 @@ pub fn run_doctor(data_dir: Option<&Path>, ports: &[u16], airgap_mode: bool, ver
     DoctorReport {
         ok: failed == 0,
         airgap_mode,
+        probe_write,
         passed,
         warned,
         failed,
@@ -384,25 +424,46 @@ mod tests {
     use std::env;
 
     #[test]
-    fn test_doctor_pass_on_writable_temp_dir() {
+    fn test_doctor_default_readonly_zero_write_and_mtime_preserved() {
+        let dir = env::current_dir()
+            .unwrap_or_else(|_| env::temp_dir())
+            .join("target")
+            .join(format!("bandi_doctor_ro_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mtime_before = fs::metadata(&dir).unwrap().modified().ok();
+        let report = run_doctor(Some(&dir), &[], false, false, "3.1.0");
+        let mtime_after = fs::metadata(&dir).unwrap().modified().ok();
+        let leftover = fs::read_dir(&dir).map(|it| it.count()).unwrap_or(0);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(report.ok);
+        assert!(!report.probe_write);
+        assert_eq!(mtime_before, mtime_after, "默认只读体检绝不可改变目录 mtime");
+        assert_eq!(leftover, 0, "默认只读体检绝不可遗留任何文件");
+        assert!(report.checks.iter().any(|c| c.name == "data_dir_rw" && c.status == "pass"));
+    }
+
+    #[test]
+    fn test_doctor_pass_on_writable_temp_dir_with_probe_write() {
         let dir = env::current_dir()
             .unwrap_or_else(|_| env::temp_dir())
             .join("target")
             .join(format!("bandi_doctor_test_{}", process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let report = run_doctor(Some(&dir), &[], false, "2.1.0");
+        let report = run_doctor(Some(&dir), &[], false, true, "3.1.0");
         let leftover = fs::read_dir(&dir).map(|it| it.count()).unwrap_or(0);
         let _ = fs::remove_dir_all(&dir);
+        assert!(report.probe_write);
         assert!(report.checks.iter().any(|c| c.name == "data_dir_rw" && c.status == "pass"));
         assert!(report.checks.iter().any(|c| c.name == "binary_self_check" && c.status == "pass"));
-        assert_eq!(leftover, 0, "doctor 探针文件必须清理干净，不得残留");
+        assert_eq!(leftover, 0, "doctor 写探针文件必须清理干净，不得残留");
     }
 
     #[test]
     fn test_doctor_fails_on_missing_data_dir() {
         let missing = env::temp_dir().join("bandi_doctor_definitely_missing_dir_987654321");
-        let report = run_doctor(Some(&missing), &[18085], false, "2.1.0");
+        let report = run_doctor(Some(&missing), &[18085], false, false, "3.1.0");
         assert!(!report.ok);
         let dd = report
             .checks
@@ -428,7 +489,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let file_path = dir.join("not-a-dir.txt");
         fs::write(&file_path, b"x").unwrap();
-        let report = run_doctor(Some(&file_path), &[], false, "2.1.0");
+        let report = run_doctor(Some(&file_path), &[], false, false, "3.1.0");
         let _ = fs::remove_dir_all(&dir);
         let dd = report
             .checks

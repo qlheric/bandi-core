@@ -567,13 +567,45 @@ def autostart_status(
     }
 
 
+LEGACY_WINDOWS_STARTUP_FILES: tuple[str, ...] = (
+    "bandi-feishu-gateway.vbs",
+    "bandi-daily-report.vbs",
+    "bandi-m1.vbs",
+)
+
+
+def cleanup_legacy_windows_autostart(*, startup_dir: Path | None = None) -> dict[str, Any]:
+    """受控清理旧 install_autostart.ps1 遗留的 3 枚 Windows Startup .vbs 启动器（绝不删日志与数据目录）。"""
+    target_startup = Path(startup_dir).resolve() if startup_dir is not None else _default_startup_dir("windows")
+    removed_files: list[str] = []
+    for fname in LEGACY_WINDOWS_STARTUP_FILES:
+        cand = target_startup / fname
+        if cand.is_file() or cand.is_symlink():
+            cand.unlink()
+            removed_files.append(fname)
+    return {
+        "ok": True,
+        "action": "cleanup_legacy",
+        "role": "legacy",
+        "platform": "windows",
+        "requires_admin": False,
+        "startup_dir": str(target_startup),
+        "launcher_path": str(target_startup),
+        "removed_files": removed_files,
+        "removed_count": len(removed_files),
+        "data_preserved": True,
+    }
+
+
 __all__ = [
     "AUTOSTART_ROLES",
     "SUPPORTED_PLATFORMS",
     "DEFAULT_ROLE_PORTS",
+    "LEGACY_WINDOWS_STARTUP_FILES",
     "AutostartError",
     "build_autostart_plan",
     "install_autostart",
     "uninstall_autostart",
     "autostart_status",
+    "cleanup_legacy_windows_autostart",
 ]

@@ -289,7 +289,7 @@ pub fn run_support_bundle(
     version: &str,
     hmac_key: Option<&[u8]>,
 ) -> Result<JsonValue, String> {
-    let report = run_doctor(Some(data_dir), ports, airgap_mode, version);
+    let report = run_doctor(Some(data_dir), ports, airgap_mode, false, version);
     let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     entries.insert(
         "doctor-report.json".to_string(),

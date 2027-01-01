@@ -9,7 +9,7 @@
 //! - `bandi-edge verify-bundle <zip_path>`
 //! - `bandi-edge wasm-inspect <module.wasm>`
 //! - `bandi-edge wasm-exec <module.wasm> --func <name> [--args 1,2] [--input-file <path>] [--fuel N]`
-//! - `bandi-edge doctor [--data-dir <path>] [--ports 18086,18087] [--airgap] [--format json|text] [--no-color]`（轻探针体检：--data-dir 会写删临时探针文件）
+//! - `bandi-edge doctor [--data-dir <path>] [--ports 18086,18087] [--airgap] [--probe-write] [--format json|text] [--no-color]`（默认零写入只读体检；显式 `--probe-write` 执行写探针）
 //! - `bandi-edge support-bundle --data-dir <path> --out <zip_path> [--ports 18086,18087] [--airgap] [--hmac-key-env <ENV>]`
 //! - `bandi-edge verify-backup <zip_path>`
 //! - `bandi-edge scan-log <log_path> [--max-lines N]`
@@ -113,6 +113,7 @@ fn main() {
             m.insert("version".to_string(), json_str(VERSION));
             m.insert("engine".to_string(), json_str("rust_bandi_edge"));
             m.insert("zero_external_crates".to_string(), json_bool(true));
+            m.insert("doctor_readonly".to_string(), json_bool(true));
             emit_json(&JsonValue::Object(m));
         }
         "sha256" => {
@@ -219,9 +220,10 @@ fn main() {
             let data_dir = parse_str_flag(flags, "--data-dir").map(PathBuf::from);
             let ports = parse_ports_flag(flags);
             let airgap = has_flag(flags, "--airgap");
+            let probe_write = has_flag(flags, "--probe-write");
             let fmt = parse_str_flag(flags, "--format").unwrap_or("json");
             let no_color = has_flag(flags, "--no-color") || env::var("NO_COLOR").is_ok();
-            let report = doctor::run_doctor(data_dir.as_deref(), &ports, airgap, VERSION);
+            let report = doctor::run_doctor(data_dir.as_deref(), &ports, airgap, probe_write, VERSION);
             if fmt.eq_ignore_ascii_case("text") {
                 println!("{}", report.format_text(VERSION, !no_color));
             } else {

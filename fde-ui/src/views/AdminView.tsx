@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
-import { listChangeRequests, listInvites, previewRelease } from '../api'
+import { getGovernanceTier, listChangeRequests, listInvites, previewRelease } from '../api'
 import {
   crStatusLabel,
   inviteState,
   parseEvidenceRefs,
   postReviewOverdue,
+  shouldCollapseEnterprisePanels,
   templateLevelLabel,
   templateLimitations,
 } from '../components/adminHelpers'
@@ -18,6 +19,7 @@ import { TemplateCatalogPanel } from '../components/TemplateCatalogPanel'
 import type {
   ChangeRequest,
   EngagementDetail,
+  GovernanceTierView,
   InviteIssueResponse,
   InviteMeta,
   ReleasePreview,
@@ -28,6 +30,7 @@ export {
   inviteState,
   parseEvidenceRefs,
   postReviewOverdue,
+  shouldCollapseEnterprisePanels,
   templateLevelLabel,
   templateLimitations,
 }
@@ -58,6 +61,10 @@ export function AdminView({
   const [crs, setCrs] = useState<ChangeRequest[]>([])
   const [crsBusy, setCrsBusy] = useState(false)
   const [crsErr, setCrsErr] = useState('')
+
+  const [tier, setTier] = useState<GovernanceTierView | null>(null)
+  const [tierLoading, setTierLoading] = useState(true)
+  const [enterpriseOverride, setEnterpriseOverride] = useState<boolean | null>(null)
 
   const loadPreview = () => {
     setPreviewBusy(true)
@@ -96,6 +103,33 @@ export function AdminView({
     loadCrs()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engagementId])
+
+  // 独立只读加载项目权威治理档位：加载完成前暂不挂载企业重卡（防首屏闪现与多余 GET），异常时 fail-open 展开
+  useEffect(() => {
+    let cancelled = false
+    setTierLoading(true)
+    setTier(null)
+    setEnterpriseOverride(null)
+    getGovernanceTier(engagementId)
+      .then((res) => {
+        if (!cancelled) {
+          setTier(res.governance_tier)
+          setTierLoading(false)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setTier(null)
+          setTierLoading(false)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [engagementId])
+
+  const defaultCollapsed = shouldCollapseEnterprisePanels(tier)
+  const showEnterprisePanels = !tierLoading && (enterpriseOverride ?? !defaultCollapsed)
 
   return (
     <div className="admin-grid" data-testid="view-release-admin">
@@ -140,23 +174,50 @@ export function AdminView({
         onNotify={onNotify}
       />
 
-      <TemplateCatalogPanel refreshKey={engagementId} />
-
-      {onOpenGlobalGovernance && (
-        <div className="panel panel-span-full governance-link-strip">
-          <span>需要管理跨项目操作员权限、AI 员工卡或全局模板资产？</span>
+      {!tierLoading && defaultCollapsed && (
+        <div
+          className="panel panel-span-full governance-link-strip"
+          data-testid="enterprise-panels-toggle-strip"
+        >
+          <span>
+            当前为「{tier?.label || '小团队极速交付'}」档位：
+            {showEnterprisePanels
+              ? '已临时展开模板资产、团队与全局治理重卡（四条安全铁箍始终生效）。'
+              : '已折叠模板资产、团队与全局治理重卡（四条安全铁箍始终生效）。'}
+          </span>
           <button
             type="button"
             className="ghost-btn"
-            onClick={onOpenGlobalGovernance}
-            data-testid="jump-global-governance-btn"
+            onClick={() => setEnterpriseOverride(!showEnterprisePanels)}
+            data-testid="toggle-enterprise-panels-btn"
+            aria-expanded={showEnterprisePanels}
           >
-            打开独立「全局治理」视图 →
+            {showEnterprisePanels ? '收起企业治理重卡' : '展开企业治理重卡 →'}
           </button>
         </div>
       )}
 
-      <TeamGovernancePanel engagementId={engagementId} onChanged={onChanged} />
+      {showEnterprisePanels && (
+        <>
+          <TemplateCatalogPanel refreshKey={engagementId} />
+
+          {onOpenGlobalGovernance && (
+            <div className="panel panel-span-full governance-link-strip">
+              <span>需要管理跨项目操作员权限、AI 员工卡或全局模板资产？</span>
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={onOpenGlobalGovernance}
+                data-testid="jump-global-governance-btn"
+              >
+                打开独立「全局治理」视图 →
+              </button>
+            </div>
+          )}
+
+          <TeamGovernancePanel engagementId={engagementId} onChanged={onChanged} />
+        </>
+      )}
     </div>
   )
 }

@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Continue'
-$Root = 'G:\Agentwork_v2'
+$Root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $BriefDir = Join-Path $Root 'var\ai-briefs'
 $Runner = Join-Path $BriefDir 'run_brief.cmd'
 $Log = Join-Path $BriefDir 'loop.log'

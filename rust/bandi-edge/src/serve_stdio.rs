@@ -145,6 +145,7 @@ pub fn handle_request_json(raw_json: &str, mode: WorkerMode, version: &str) -> J
             m.insert("engine".to_string(), json_str("rust_bandi_edge"));
             m.insert("zero_external_crates".to_string(), json_bool(true));
             m.insert("serve_stdio".to_string(), json_bool(true));
+            m.insert("doctor_readonly".to_string(), json_bool(true));
             JsonValue::Object(m)
         }
         "scan_injection" => {

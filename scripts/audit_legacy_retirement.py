@@ -16,6 +16,7 @@ import argparse
 import ast
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 LEGACY_CANDIDATES: tuple[str, ...] = (
@@ -305,7 +306,64 @@ RETIRED_LEGACY_PATHS: tuple[str, ...] = (
     "scripts/console.py",
     "scripts/feishu_gateway.py",
     "scripts/daily_report.py",
+    "scripts/install_autostart.ps1",
+    "scripts/install_console_autostart.ps1",
 )
+
+RETIRED_PS1_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("retired_feishu_gateway", re.compile(r"feishu_gateway(?:\.py)?", re.IGNORECASE)),
+    ("retired_daily_report", re.compile(r"daily_report\.py", re.IGNORECASE)),
+    ("retired_console_watchdog", re.compile(r"console_watchdog\.cmd", re.IGNORECASE)),
+    ("retired_install_autostart", re.compile(r"install(?:_console)?_autostart\.ps1", re.IGNORECASE)),
+    ("retired_v2_touch", re.compile(r"v2[/\\.]touch\b", re.IGNORECASE)),
+    ("retired_console_server", re.compile(r"v2[/\\.]console[/\\.]server\b", re.IGNORECASE)),
+    ("retired_m1_autostart_ref", re.compile(r"m1_serve\.ps1", re.IGNORECASE)),
+    ("hardcoded_dev_repo_path", re.compile(r"[A-Za-z]:[/\\](?:[^'\"\s]*[/\\])?Agentwork_v2\b", re.IGNORECASE)),
+)
+
+
+def _decode_ps1_bytes(raw: bytes) -> str:
+    """识别 UTF-8 / UTF-16 LE / UTF-16 BE（含 Windows PowerShell 5.1 默认编码），防 UTF-16 NUL 字节绕过正则。"""
+    if raw.startswith(b"\xff\xfe"):
+        return raw.decode("utf-16-le", errors="replace")
+    if raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16-be", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    if b"\x00" in raw[:4096]:
+        even_nuls = raw[0::2].count(0)
+        odd_nuls = raw[1::2].count(0)
+        enc = "utf-16-le" if odd_nuls >= even_nuls else "utf-16-be"
+        return raw.decode(enc, errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _scan_ps1_violations(root: Path) -> list[dict[str, Any]]:
+    """扫描活跃 PowerShell 脚本（scripts / deploy / var/ai-briefs 下全部大小写 .ps1），阻断已退役模块、编码绕过与硬编码路径回流。"""
+    violations: list[dict[str, Any]] = []
+    for scan_dir in ("scripts", "deploy", "var/ai-briefs"):
+        base = root / scan_dir
+        if not base.is_dir():
+            continue
+        for cand in sorted(base.rglob("*")):
+            if not cand.is_file() or cand.suffix.lower() != ".ps1":
+                continue
+            rel = cand.relative_to(root).as_posix()
+            try:
+                raw = cand.read_bytes()
+            except OSError:
+                violations.append({"file": rel, "patterns": ["ps1_read_error"]})
+                continue
+            text = _decode_ps1_bytes(raw)
+            hits: list[str] = []
+            for tag, pat in RETIRED_PS1_PATTERNS:
+                if tag == "retired_m1_autostart_ref" and rel == "scripts/m1_serve.ps1":
+                    continue
+                if pat.search(text):
+                    hits.append(tag)
+            if hits:
+                violations.append({"file": rel, "patterns": sorted(set(hits))})
+    return violations
 
 RETIRED_IMPORT_PREFIXES: tuple[str, ...] = (
     "v2.touch",
@@ -390,6 +448,7 @@ def verify_retired_clean(repo_root: Path) -> dict[str, Any]:
                                 hits.add(pref)
             if hits:
                 import_violations.append({"file": py_file.relative_to(root).as_posix(), "imports": sorted(hits)})
+    ps1_violations = _scan_ps1_violations(root)
     has_feishu_extra = False
     pyproject_path = root / "pyproject.toml"
     if pyproject_path.is_file():
@@ -400,12 +459,13 @@ def verify_retired_clean(repo_root: Path) -> dict[str, Any]:
         deps = list((parsed_proj.get("project") or {}).get("dependencies") or [])
         all_specs = deps + [s for items in opt_deps.values() for s in (items or [])]
         has_feishu_extra = ("legacy-feishu" in opt_deps) or any("lark-oapi" in str(s).lower() for s in all_specs)
-    ok = not lingering_paths and not import_violations and not has_feishu_extra
+    ok = not lingering_paths and not import_violations and not ps1_violations and not has_feishu_extra
     return {
         "schema_version": "bandi-legacy-retired-guard/1.0",
         "ok": ok,
         "lingering_paths": lingering_paths,
         "import_violations": import_violations,
+        "ps1_violations": ps1_violations,
         "has_legacy_feishu_extra": has_feishu_extra,
     }
 

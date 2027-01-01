@@ -24,6 +24,7 @@ for _p in (str(REPO_ROOT), str(SCRIPTS_DIR)):
 from fde_cli import common as cli_common  # noqa: E402
 from fde_cli import core_cmds  # noqa: E402
 from fde_cli import delivery_cmds  # noqa: E402
+from fde_cli import family_router  # noqa: E402
 from fde_cli import ops_cmds  # noqa: E402
 from fde_cli import v20_cmds  # noqa: E402
 
@@ -68,8 +69,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    normalized, help_or_err, early_rc = family_router.resolve_family_argv(raw_argv, prog="bandi fde")
+    if normalized is None:
+        if help_or_err:
+            stream = sys.stderr if early_rc != 0 else sys.stdout
+            print(help_or_err, file=stream)
+        return early_rc
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(normalized)
     data_dir = Path(args.data_dir)
     as_json = bool(args.json)
     try:

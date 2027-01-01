@@ -1,4 +1,4 @@
-#requires -Version 7
+﻿#requires -Version 7
 <#
   sync_public_contract.ps1 —— 把 M1 契约件 + Python 参考校验器同步到公开提案仓。
 
@@ -42,9 +42,10 @@ if (-not $DryRun) {
 $n = (Get-ChildItem $dstContract -Recurse -File | Measure-Object).Count
 Write-Host ("  契约件: {0} 个；校验器: {1}" -f $n, (Split-Path $dstChecker -Leaf))
 
-# 2) 推送前自检：公开仓里跑一遍 conformance（用 V2 venv 的 python）
-$py = 'G:\Agentwork_v2\.venv\Scripts\python.exe'
-if (-not (Test-Path $py)) { $py = 'python' }
+# 2) 推送前自检：公开仓里跑一遍 conformance（优先当前仓 .venv 的 python）
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$py = Join-Path $repoRoot '.venv\Scripts\python.exe'
+if (-not (Test-Path -LiteralPath $py)) { $py = 'python' }
 Push-Location $PublicRepo
 try {
     & $py 'tools\contract_check.py' --all

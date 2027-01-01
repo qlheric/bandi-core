@@ -1,4 +1,4 @@
-import type { InviteMeta } from '../types'
+import type { GovernanceTierView, InviteMeta } from '../types'
 
 /** 邀请状态展示（只读派生；不改变内核状态机）。 */
 export function inviteState(row: InviteMeta): string {
@@ -51,4 +51,10 @@ export function templateLimitations(template: Record<string, unknown>): string[]
   const raw = template.limitations
   if (!Array.isArray(raw)) return []
   return raw.filter((item): item is string => typeof item === 'string')
+}
+
+/** v4.4 Change 5：仅在项目治理档位声明 collapsed_enterprise_panels=true（solo_fast）时默认折叠企业重卡；核心面板永不折叠。 */
+export function shouldCollapseEnterprisePanels(tier: GovernanceTierView | null | undefined): boolean {
+  if (!tier) return false
+  return Boolean(tier.relaxable_ceremonies?.collapsed_enterprise_panels)
 }

@@ -1,0 +1,156 @@
+{
+  "schema_version": "bandi-fde-playbooks-manifest/1.0",
+  "source_origin": "fde-workbench/packs (consolidated in v4.4 Change 5)",
+  "total_skills": 10,
+  "packs": [
+    "disc.db-pg@0.1.0",
+    "disc.fde-core@0.1.0",
+    "disc.sre-sla@0.1.0",
+    "vert.pharma-gxp@0.1.0"
+  ],
+  "skills": [
+    {
+      "skill_id": "disc.db-pg@0.1.0/pg-index-governance",
+      "pack": "disc.db-pg@0.1.0",
+      "name": "pg-index-governance",
+      "rel_path": "disc.db-pg@0.1.0/pg-index-governance/SKILL.md",
+      "sha256": "549fe58b08e556c04169a1851371fc6db3020abb916c34723c627d9fb046dca3",
+      "bytes": 1374,
+      "target_roles": [
+        "discovery_ard",
+        "independent_reviewer",
+        "ops_handover"
+      ],
+      "description": "Read-only PostgreSQL slow-query triage, composite index selectivity discipline, lock-safe DDL review, and rollback verification.",
+      "pii_secret_scan_clean": true
+    },
+    {
+      "skill_id": "disc.fde-core@0.1.0/adversarial-code-review",
+      "pack": "disc.fde-core@0.1.0",
+      "name": "adversarial-code-review",
+      "rel_path": "disc.fde-core@0.1.0/adversarial-code-review/SKILL.md",
+      "sha256": "c74eff4be0eca3317738c472b63d0f4a1fd8d27d46ccfe8519850e520ac02070",
+      "bytes": 1868,
+      "target_roles": [
+        "independent_reviewer"
+      ],
+      "description": "High-signal adversarial code review checklist focused on security flaws, concurrency/atomicity races, silent error swallowing, and contract breaks.",
+      "pii_secret_scan_clean": true
+    },
+    {
+      "skill_id": "disc.fde-core@0.1.0/codebase-archaeology",
+      "pack": "disc.fde-core@0.1.0",
+      "name": "codebase-archaeology",
+      "rel_path": "disc.fde-core@0.1.0/codebase-archaeology/SKILL.md",
+      "sha256": "ea9e124e68d93cb7c4d4ff9e280e0750fabded01c668f0dddf2c2aac94e06338",
+      "bytes": 2212,
+      "target_roles": [
+        "discovery_ard",
+        "independent_reviewer"
+      ],
+      "description": "Multi-session codebase drift detection checklist for silent logic mismatches, unguaranteed state-existence assumptions, unit mismatches, and doc-vs-code divergence.",
+      "pii_secret_scan_clean": true
+    },
+    {
+      "skill_id": "disc.fde-core@0.1.0/dirty-data-remediation",
+      "pack": "disc.fde-core@0.1.0",
+      "name": "dirty-data-remediation",
+      "rel_path": "disc.fde-core@0.1.0/dirty-data-remediation/SKILL.md",
+      "sha256": "1094ae30e64469282db5e7538e5949258ecc188d5769a02388aaa986f0dbdb80",
+      "bytes": 2030,
+      "target_roles": [
+        "discovery_ard",
+        "builder",
+        "independent_reviewer"
+      ],
+      "description": "Deterministic data-remediation audit checklist enforcing row reconciliation, quarantine over silent corruption, primary-key identity safety, and zero PII egress.",
+      "pii_secret_scan_clean": true
+    },
+    {
+      "skill_id": "disc.fde-core@0.1.0/pg-index-perf-triage",
+      "pack": "disc.fde-core@0.1.0",
+      "name": "pg-index-perf-triage",
+      "rel_path": "disc.fde-core@0.1.0/pg-index-perf-triage/SKILL.md",
+      "sha256": "d57229fbf589ac6252d716663e879b10eb652fef1cf6502a69313cf7cd73de5b",
+      "bytes": 1887,
+      "target_roles": [
+        "discovery_ard",
+        "independent_reviewer",
+        "ops_handover"
+      ],
+      "description": "Read-only PostgreSQL and SQL performance audit checklist covering query plans, write amplification, implicit type casts breaking indexes, lock-safe DDL, and N+1 patterns.",
+      "pii_secret_scan_clean": true
+    },
+    {
+      "skill_id": "disc.fde-core@0.1.0/privacy-pii-guard",
+      "pack": "disc.fde-core@0.1.0",
+      "name": "privacy-pii-guard",
+      "rel_path": "disc.fde-core@0.1.0/privacy-pii-guard/SKILL.md",
+      "sha256": "38ace6b7a9bde215349a0252a18e4d51a7d1748f05982de37f5f753df1469e05",
+      "bytes": 2063,
+      "target_roles": [
+        "discovery_ard",
+        "independent_reviewer"
+      ],
+      "description": "Technical privacy audit checklist covering PII/secret leakage in logs and caches, quasi-identifier re-identification risk, write-path consent enforcement, and provable deletion.",
+      "pii_secret_scan_clean": true
+    },
+    {
+      "skill_id": "disc.fde-core@0.1.0/sla-incident-triage",
+      "pack": "disc.fde-core@0.1.0",
+      "name": "sla-incident-triage",
+      "rel_path": "disc.fde-core@0.1.0/sla-incident-triage/SKILL.md",
+      "sha256": "6b762dc38be406a02b8aaba59b4475141ad2c550cb8f3ff06d0f8f76f979df71",
+      "bytes": 2094,
+      "target_roles": [
+        "independent_reviewer",
+        "ops_handover"
+      ],
+      "description": "Production SLA and incident triage checklist focused on tail-latency masking, severity escalation discipline, rollback-first verification, and systemic root-cause evidence.",
+      "pii_secret_scan_clean": true
+    },
+    {
+      "skill_id": "disc.sre-sla@0.1.0/sre-sla-triage",
+      "pack": "disc.sre-sla@0.1.0",
+      "name": "sre-sla-triage",
+      "rel_path": "disc.sre-sla@0.1.0/sre-sla-triage/SKILL.md",
+      "sha256": "3b949d22ec005b9572f05f9a7ed485ea6636c1d088d3c5cc037148dd216f2e9d",
+      "bytes": 1247,
+      "target_roles": [
+        "independent_reviewer",
+        "ops_handover"
+      ],
+      "description": "Read-only SRE SLA triage checklist covering P95/P99 tail-latency masking, change correlation, rollback-first verification, and post-mortem evidence.",
+      "pii_secret_scan_clean": true
+    },
+    {
+      "skill_id": "vert.pharma-gxp@0.1.0/gxp-alcoa-audit",
+      "pack": "vert.pharma-gxp@0.1.0",
+      "name": "gxp-alcoa-audit",
+      "rel_path": "vert.pharma-gxp@0.1.0/gxp-alcoa-audit/SKILL.md",
+      "sha256": "4d88a3ce9c74df8c90d547f74ca186addb8de165c10c74181683b6076cacdd0c",
+      "bytes": 2183,
+      "target_roles": [
+        "discovery_ard",
+        "independent_reviewer",
+        "ops_handover"
+      ],
+      "description": "Regulated pharma GxP and ALCOA+ technical compliance checklist covering obsolete SOP blocking, audit-trail immutability, dual-signoff controls, and substance-over-checkbox evidence.",
+      "pii_secret_scan_clean": true
+    },
+    {
+      "skill_id": "vert.pharma-gxp@0.1.0/pharma-cn-compliance",
+      "pack": "vert.pharma-gxp@0.1.0",
+      "name": "pharma-cn-compliance",
+      "rel_path": "vert.pharma-gxp@0.1.0/pharma-cn-compliance/SKILL.md",
+      "sha256": "dd691d1b58c9043272d8e0a5e76a159d18e61c49aad4affcd3917ae4cc842283",
+      "bytes": 2659,
+      "target_roles": [
+        "discovery_ard",
+        "independent_reviewer"
+      ],
+      "description": "China pharmaceutical and medical compliance checklist aligned with NMPA, Drug Administration Law, Advertising Law Articles 16-18, and PIPL sensitive health-data controls.",
+      "pii_secret_scan_clean": true
+    }
+  ]
+}

@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -624,6 +625,8 @@ def edge_status(repo_root: Path | None = None) -> dict[str, Any]:
         ver_parts = tuple(int(p) for p in ver.split(".")[:2] if p.isdigit())
         if ver_parts >= (3, 1):
             caps.extend(["repo-map", "verify-patch-pack"])
+        if bool(info.get("doctor_readonly", False)):
+            caps.append("doctor-readonly")
         status_doc = {
             "available": True,
             "engine": "rust_bandi_edge",
@@ -632,6 +635,7 @@ def edge_status(repo_root: Path | None = None) -> dict[str, Any]:
             "binary_name": binary.name,
             "zero_external_crates": bool(info.get("zero_external_crates", True)),
             "serve_stdio": bool(used_stdio or info.get("serve_stdio", False)),
+            "doctor_readonly": bool(info.get("doctor_readonly", False)),
             "capabilities": caps,
         }
         if stat_key is not None:
@@ -962,30 +966,94 @@ def _with_doctor_summary(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_dir_readonly_meta(dd: Path) -> bool:
+    """对齐 Rust `fs::metadata(dir).permissions().readonly()` 语义判定目录元数据只读属性。"""
+    try:
+        mode = dd.stat().st_mode
+    except OSError:
+        return False
+    return not bool(mode & stat.S_IWUSR)
+
+
+def _probe_data_dir_write_py(dd: Path) -> str:
+    """显式 probe_write=True 时执行原子创建/刷盘/回读/删除临时探针；删除失败亦视为探针失败。"""
+    pid = os.getpid()
+    nanos = time.time_ns()
+    for attempt in range(8):
+        probe_path = dd / f".bandi-doctor-probe-{pid}-{nanos}-{attempt}.tmp"
+        try:
+            fd = os.open(str(probe_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            return f"{type(exc).__name__}"
+        read_err = ""
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(b"ok")
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            read_back = probe_path.read_bytes()
+            if read_back != b"ok":
+                read_err = "probe_readback_mismatch"
+        except OSError as exc:
+            read_err = f"{type(exc).__name__}"
+        cleanup_err = ""
+        try:
+            probe_path.unlink()
+        except OSError as exc:
+            cleanup_err = f"probe_cleanup_{type(exc).__name__}"
+        if read_err:
+            return read_err
+        if cleanup_err:
+            return cleanup_err
+        return ""
+    return "probe_name_collision"
+
+
 def run_edge_doctor(
     *,
     data_dir: Path | None = None,
     ports: list[int] | tuple[int, ...] = (),
     airgap: bool = False,
+    probe_write: bool = False,
     prefer_rust: bool = True,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """执行宿主机/气隙前置体检（优先零外部 crate Rust `bandi-edge doctor`，缺失时透明回退纯 Python）。"""
+    """执行宿主机/气隙前置体检（默认严格零写入只读，显式 probe_write=True 才执行临时写删探针；优先 Rust `bandi-edge doctor`）。"""
+    want_write = bool(probe_write)
     if prefer_rust:
         binary = locate_bandi_edge_binary(repo_root=repo_root)
         if binary is not None:
-            args = ["doctor", "--format", "json"]
-            if data_dir is not None:
-                args.extend(["--data-dir", str(Path(data_dir))])
-            if ports:
-                args.extend(["--ports", ",".join(str(int(p)) for p in ports if int(p) > 0)])
-            if airgap:
-                args.append("--airgap")
-            res = _run_edge_json(args, binary=binary, timeout_s=10.0)
-            if isinstance(res, dict) and "checks" in res:
-                return _with_doctor_summary(res)
+            # 防旧版 bandi-edge 二进制在 probe_write=False 模式下静默写 .tmp：
+            # 传入 --data-dir 且要求只读时，须先核验二进制已声明 doctor-readonly 能力，否则走 Python 只读路径
+            can_use_rust = want_write or (data_dir is None)
+            if not can_use_rust:
+                st = edge_status(repo_root=repo_root)
+                can_use_rust = bool(st.get("doctor_readonly", False)) or (
+                    "doctor-readonly" in (st.get("capabilities") or [])
+                )
+            if can_use_rust:
+                args = ["doctor", "--format", "json"]
+                if data_dir is not None:
+                    args.extend(["--data-dir", str(Path(data_dir))])
+                if ports:
+                    args.extend(["--ports", ",".join(str(int(p)) for p in ports if int(p) > 0)])
+                if airgap:
+                    args.append("--airgap")
+                if want_write:
+                    args.append("--probe-write")
+                res = _run_edge_json(args, binary=binary, timeout_s=10.0)
+                if isinstance(res, dict) and "checks" in res:
+                    if (not want_write) and (data_dir is not None) and res.get("read_only_probe") is not True:
+                        res = None
+                    if res is not None:
+                        return _with_doctor_summary(res)
 
-    # Pure Python transparent fallback (strictly zero external deps, zero secret echo)
+    # Pure Python transparent fallback (strictly zero external deps, aligned with Rust doctor.rs)
     checks: list[dict[str, str]] = [
         {
             "name": "binary_self_check",
@@ -1014,20 +1082,69 @@ def run_edge_doctor(
         })
     if data_dir is not None:
         dd = Path(data_dir)
-        if not dd.is_dir():
+        if not dd.exists():
             checks.append({
                 "name": "data_dir_rw",
                 "status": "fail",
                 "detail": "目标数据目录不存在",
                 "remediation": "创建并授权目标数据目录",
             })
-        else:
+        elif not dd.is_dir():
             checks.append({
                 "name": "data_dir_rw",
-                "status": "pass",
-                "detail": "目标数据目录存在",
-                "remediation": "",
+                "status": "fail",
+                "detail": "目标数据路径不是目录",
+                "remediation": "将 --data-dir / BANDI_DATA_DIR 指向合法目录",
             })
+        else:
+            readable_err = ""
+            try:
+                os.listdir(dd)
+            except OSError as exc:
+                readable_err = type(exc).__name__
+            if readable_err:
+                checks.append({
+                    "name": "data_dir_rw",
+                    "status": "fail",
+                    "detail": f"数据目录不可读（{readable_err}）",
+                    "remediation": "检查目录读取权限并确认当前用户可访问该目录",
+                })
+            else:
+                write_err = _probe_data_dir_write_py(dd) if want_write else ""
+                if write_err:
+                    checks.append({
+                        "name": "data_dir_rw",
+                        "status": "fail",
+                        "detail": f"数据目录不可写（写探针失败：{write_err}）",
+                        "remediation": "检查目录权限/只读挂载设置并确保数据卷具有读写权限",
+                    })
+                else:
+                    leaked = [fn for fn in (".env", "id_rsa", "id_ed25519") if (dd / fn).exists()]
+                    if leaked:
+                        checks.append({
+                            "name": "data_dir_rw",
+                            "status": "warn",
+                            "detail": f"数据目录{'读写探针' if want_write else '只读体检'}正常，但根目录存在敏感文件：{', '.join(leaked)}",
+                            "remediation": "将 .env / 私钥移出数据目录并交由 Secret File 或环境变量托管",
+                        })
+                    elif (not want_write) and _is_dir_readonly_meta(dd):
+                        checks.append({
+                            "name": "data_dir_rw",
+                            "status": "warn",
+                            "detail": "数据目录只读体检通过，但目录元数据标记为只读（未执行写探针）",
+                            "remediation": "如用于可写运行态请解除只读属性，并可通过 --probe-write 执行写探针复核",
+                        })
+                    else:
+                        checks.append({
+                            "name": "data_dir_rw",
+                            "status": "pass",
+                            "detail": (
+                                "数据目录存在、读写探针通过且根目录无敏感凭据文件泄露"
+                                if want_write
+                                else "数据目录存在、只读零写入体检通过且根目录无敏感凭据文件泄露"
+                            ),
+                            "remediation": "",
+                        })
     backend = str(os.environ.get("BANDI_STORAGE_BACKEND", "file") or "file").strip().lower()
     if backend == "postgres" and not str(os.environ.get("BANDI_POSTGRES_DSN", "") or "").strip():
         checks.append({
@@ -1053,6 +1170,7 @@ def run_edge_doctor(
         "version": "python-stdlib",
         "zero_external_crates": False,
         "airgap_mode": bool(airgap),
+        "read_only_probe": not want_write,
         "passed": passed,
         "warned": warned,
         "failed": failed,
