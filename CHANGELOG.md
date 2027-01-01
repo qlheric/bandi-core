@@ -3,6 +3,23 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v4.4.0] - 2027-01-02
+
+### Active Harness Driver × Layer 1–3 Field Hardening × UI/CLI Subtraction & Single-Repo Consolidation (Phase 0 + Changes 1–5)
+- **Phase 0 (`v4.3.2`–`v4.3.3`) Field Hotfixes & Modular Bleed-Stop**:
+  - Split `v2/portal/http_api.py` (`http_read.py` / `http_write.py`), `v2/console/fde_routes.py`, and `fde-ui/src/components/AcWorkerPanel.tsx` back within hard line budgets; fixed `D-077` (mandatory non-empty rejection comment in Portal UI & backend), `D-049` (filter self-submitted CRs out of actionable TODOs), `NEW-02` (remove 80-char truncation), and `PORTAL_PUBLIC_BASE_URL` / `BANDI_PORTAL_BASE_URL` alignment.
+- **Change 1 (`v44-active-harness-driver`) — Active State Driver & Evidence Fidelity**:
+  - Added `v2/fde/evidence_fidelity.py` (`data_scale` / `surface` / `time_regime` / `dep_lock_verified`, server-derived `verified_by_runner`, honesty gap summary) and 10-stage deterministic `v2/fde/harness_driver.py` (`bandi next`, `GET /api/fde/engagements/{eid}/next`, read-only MCP tool `bandi_next_action`, portable `skills/bandi-harness-driver/SKILL.md`).
+  - Consolidated `deliver` / `takeover` / `pack-export` / `apply-pack --dry-run` / `rework` into native `bandi` CLI (`v2/bandi_cli_harness.py`) and lazy `PatchImportModal.tsx`.
+- **Change 2 (`v44-layer1-portal-ux-and-auth`) — Three-Way Portal Separation, Self-Service Auth & Offline Go-Live**:
+  - Added configurable invite TTL (`72h` solo) & session idle timeout, client account activation with PBKDF2-SHA256 + RFC 6238 TOTP self-service re-login (`v2/portal/accounts.py`), SMTP-free offline Go-Live dual signoff codes, FDE-drafted client CRs (`drafted_by_fde`), contract clause registry (`v2/fde/clause_registry.py`), sandboxed `CSP: sandbox` prototypes (`v2/portal/prototypes.py`), non-final `MilestoneSignoff` (`v2/portal/milestones.py`), zero-external-link `v2/fde/exec_brief.py`, and lazy `PortalBossExtras.tsx` (`boss_plain`/`tech_audit` + honesty disclosure card).
+- **Change 3 (`v44-layer2-egress-and-verifiers`) — Unified Egress Guard, Containerized `gate-branch` & Non-Code Eval**:
+  - Added persistent `code_egress_policy` (`strict_local_only` default) & unified `v2/fde/egress_guard.py`, `v2/fde/patch_filter.py` (`D-035` explicit `file_skipped_too_large`), sanitized `bandi workspace-clone`, containerized non-root offline `v2/fde/gate_branch.py` (locks `merge-base` legacy tests & 40-char Commit SHA, verifies `.bandi/verify.json` hooks & `cutover-windows.json`), fixed 3 `golden_eval.py` release-gate gaps, and added `v2/fde/noncode_eval.py` (`bandi-noncode-pilot/1.0`, zero-tolerance redline blocking).
+- **Change 4 (`v44-semantics-exposure-and-intake`) — Semantics/Feedback Flywheel, Hardened Non-Loopback Portal & Field Intake**:
+  - Extended `context_ledger.py` + `v2/fde/semantics_feedback.py` (64/64 HA domains, R4-safe three-state runtime feedback, 3-zone human-reviewed flywheel), `v2/portal/exposure_guard.py` (fail-closed `PORTAL_ALLOW_NON_LOOPBACK=1` TLS/Host/Origin/trusted-proxy real-IP guard), admin-free cross-platform `v2/fde/user_autostart.py`, `D-007` multi-language/route/doc fixes in `repo_intake.py`, row-sampling-free `v2/fde/intake_radar.py`, `v2/fde/pre_cutover.py`, and `skills/bandi-field-discovery-and-cutover/`.
+- **Change 5 (`v44-subtraction-and-single-repo`) — UI/CLI Subtraction, Zero-Write Doctor & Single-Repo Consolidation**:
+  - Wired `governance_tier` progressive folding in `AdminView.tsx`; converged 99 `bandi fde` commands into 5 families (`eng`/`ac`/`portal`/`ops`/`admin`, 100% legacy aliases preserved) and wired `bandi up` `--workspace`/`--llm-url`/`--enable-docker`/`--lan` to real runtime env vars; aligned Rust `bandi-edge` & Python `edge_bridge.py` to zero-write read-only `doctor` default with `doctor_readonly` capability check; retired legacy `install*_autostart.ps1` + expanded UTF-16/case-insensitive `.ps1` anti-regression guard + `bandi autostart cleanup-legacy`; consolidated all 10 domain `SKILL.md` playbooks from `G:\fde-workbench` into `skills/fde-playbooks/` (`MANIFEST.json` SHA-256 verified) with honest equivalence ledger and non-destructive archival of `G:\fde-workbench`.
+
 ## [v4.3.1] - 2026-12-29
 
 ### macOS Apple Silicon SMTP Parity Hotfix & CI Python 3.12 Pin
