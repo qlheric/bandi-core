@@ -86,8 +86,10 @@ def _err(message: str) -> None:
 
 
 def _build_invite_url(base_url: str, raw_token: str) -> str:
-    """拼邀请链接：<base>/portal/?token=<raw>；token 只用 urlencode 编码。"""
+    """拼邀请链接：<base>/portal/?token=<raw>；B-010 剥离末尾重复 /portal 防双路径拼接。"""
     base = (base_url or DEFAULT_PORTAL_BASE_URL).strip().rstrip("/")
+    while base.lower().endswith("/portal"):
+        base = base[:-7].rstrip("/")
     query = urllib.parse.urlencode({"token": raw_token})
     return f"{base}/portal/?{query}"
 

@@ -88,8 +88,15 @@ def cmd_gate_branch(args: argparse.Namespace, default_data_dir: Callable[[str], 
     from v2.fde import gate_branch
 
     eid = str(args.engagement or "").strip()
-    data_dir = Path(args.data_dir).resolve() if args.data_dir else (default_data_dir("solo") if eid else None)
+    record_ev = bool(getattr(args, "record_evidence", False))
+    ac_ids = [str(x or "").strip() for x in (getattr(args, "ac", None) or ()) if str(x or "").strip()]
+    data_dir = Path(args.data_dir).resolve() if args.data_dir else (default_data_dir("solo") if (eid or record_ev) else None)
     try:
+        if record_ev:
+            if not eid:
+                raise gate_branch.GateBranchError("invalid", "启用 --record-evidence 必须同时提供 --engagement", exit_code=1)
+            if not ac_ids:
+                raise gate_branch.GateBranchError("invalid", "启用 --record-evidence 必须至少指定 1 个 --ac", exit_code=1)
         approved_upgrade = None
         if str(args.approved_test_upgrade or "").strip():
             approved_upgrade = json.loads(Path(args.approved_test_upgrade).read_text(encoding="utf-8"))
@@ -118,14 +125,29 @@ def cmd_gate_branch(args: argparse.Namespace, default_data_dir: Callable[[str], 
             run_docker=not bool(args.no_docker),
             docker_runner=str(args.docker_runner or ""),
             docker_test_targets=list(args.test_target or []),
+            require_receipt_head_sha=record_ev,
         )
         ok = bool(report.get("passed"))
+        payload: dict[str, Any] = {"ok": ok, "gate_report": report}
+        if record_ev and ok:
+            assert data_dir is not None
+            recorded = gate_branch.record_gate_branch_evidence(
+                data_dir,
+                eid,
+                report,
+                ac_ids=ac_ids,
+                evidence_id=str(getattr(args, "evidence_id", "") or "").strip(),
+                visibility=str(getattr(args, "visibility", "internal") or "internal").strip(),
+                actor=str(getattr(args, "actor", "fde-cli@local") or "fde-cli@local").strip(),
+            )
+            payload["recorded_evidence"] = recorded
         _emit(
-            {"ok": ok, "gate_report": report},
+            payload,
             as_json=bool(args.json),
             plain=(
                 f"[bandi gate-branch] passed={ok} action={report.get('action')} "
                 f"blocked={report.get('blocked_code') or 'none'}"
+                + (f" evidence={payload['recorded_evidence']['evidence_id']}" if "recorded_evidence" in payload else "")
             ),
         )
         return 0 if ok else 2

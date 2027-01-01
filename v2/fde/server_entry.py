@@ -264,7 +264,9 @@ def main(
                 print(f"班底客户门户（ASGI portal-only 运行时）已启动： {open_url}", flush=True)
                 print("  仅暴露 /portal/ 与 /api/portal/*（含流式 multipart 上传）；其余路径一律 404。", flush=True)
             else:
-                print(f"班底 FDE 工作台（v4.3 现代 ASGI 运行时）已启动： {open_url}", flush=True)
+                from v2.bandi_cli import BANDI_DISPLAY_VERSION
+
+                print(f"班底 FDE 工作台（v{BANDI_DISPLAY_VERSION} 现代 ASGI 运行时）已启动： {open_url}", flush=True)
                 print("  已启用 HttpOnly 会话 Cookie + CSRF / OIDC PKCE / X-Console-Token / 实时 SSE / OpenAPI 3.1。", flush=True)
                 if is_loopback_host:
                     boot_tok = fde_browser_auth.issue_loopback_bootstrap_token(data_dir)

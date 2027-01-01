@@ -260,9 +260,13 @@ export interface PortalDeliveryVerificationAttestation {
 export interface PortalHonestyDisclosure {
   schema_version: string
   valid_evidence_count: number
+  client_valid_evidence_count?: number
+  internal_valid_evidence_count?: number
   runner_verified_count: number
   demo_only_count: number
   self_declared_only: boolean
+  self_declared_dimensions?: string[]
+  verification_sources?: string[]
   has_full_prod_mirror: boolean
   has_cold_browser: boolean
   has_dep_lock_verified: boolean

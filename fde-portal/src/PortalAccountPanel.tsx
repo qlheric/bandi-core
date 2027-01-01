@@ -10,6 +10,124 @@ import { Panel, SignatureMeaningField, StateChip } from './portalPages'
 import type { PortalAct } from './portalPages'
 import type { EngagementView, PortalAttestation, SessionView } from './types'
 
+export function OfflineGoLiveForm({
+  view,
+  session,
+  attestation,
+  act,
+}: {
+  view: EngagementView
+  session: SessionView
+  attestation: PortalAttestation | null
+  act: PortalAct
+}) {
+  const caps = attestation?.go_live_auth_capabilities
+  const myStep = session.approval_role
+  const [authMode, setAuthMode] = useState<'offline_code' | 'totp'>(() => (caps?.totp_enrolled ? 'totp' : 'offline_code'))
+  const [codeId, setCodeId] = useState('')
+  const [offlineCode, setOfflineCode] = useState('')
+  const [totpCode, setTotpCode] = useState('')
+  const [meaning, setMeaning] = useState(() => (myStep === 'risk' ? 'risk_signoff' : 'approval'))
+  const [glBusy, setGlBusy] = useState(false)
+  const [glErr, setGlErr] = useState('')
+
+  const handleOfflineApprove = async (ev: FormEvent) => {
+    ev.preventDefault()
+    if (glBusy) return
+    setGlBusy(true)
+    setGlErr('')
+    try {
+      const ok = await act(
+        () =>
+          decideGoLiveOffline(view.snapshot_sha256, authMode, {
+            offlineCodeId: authMode === 'offline_code' ? codeId.trim() : undefined,
+            offlineCode: authMode === 'offline_code' ? offlineCode.trim() : undefined,
+            totpCode: authMode === 'totp' ? totpCode.trim() : undefined,
+            signatureMeaning: meaning,
+            signerDisplayName: session.name || session.email,
+          }),
+        `已通过离线核验以${approvalRoleLabel(myStep)}身份完成 Go-Live 批准`,
+      )
+      if (ok) {
+        setCodeId('')
+        setOfflineCode('')
+        setTotpCode('')
+      }
+    } catch (err) {
+      setGlErr(err instanceof api.PortalApiError ? `${err.message}（${err.code}）` : '离线批准失败')
+    } finally {
+      setGlBusy(false)
+    }
+  }
+
+  return (
+    <div data-testid="portal-offline-golive-inline">
+      <p className="small dim">
+        私有化/内网环境未配置公网 SMTP 时，可直接使用交付顾问发给您的<strong>绑定式一次性离线核验码</strong>，或您已绑定的<strong>离线 TOTP 动态码</strong>完成最终双签（仍严格绑定当前快照与角色）。
+      </p>
+      <div className="btn-row" style={{ marginBottom: 10 }}>
+        <button
+          type="button"
+          className={`btn ${authMode === 'offline_code' ? '' : 'btn-ghost'}`}
+          onClick={() => setAuthMode('offline_code')}
+        >
+          FDE 离线核验码
+        </button>
+        <button
+          type="button"
+          className={`btn ${authMode === 'totp' ? '' : 'btn-ghost'}`}
+          onClick={() => setAuthMode('totp')}
+        >
+          已绑定离线 TOTP
+        </button>
+      </div>
+      <form className="otp-flow" onSubmit={(ev) => void handleOfflineApprove(ev)} data-testid="portal-offline-golive-form">
+        {authMode === 'offline_code' ? (
+          <>
+            <label className="otp-input">
+              <span className="mono small dim">核验码编号（code_id）</span>
+              <input className="input mono" type="text" value={codeId} onChange={(e) => setCodeId(e.target.value)} disabled={glBusy} placeholder="如 olc_xxxx" autoComplete="off" />
+            </label>
+            <label className="otp-input">
+              <span className="mono small dim">一次性核验码（8 位）</span>
+              <input className="input mono" type="password" value={offlineCode} onChange={(e) => setOfflineCode(e.target.value)} disabled={glBusy} placeholder="输入一次性离线核验码" autoComplete="one-time-code" />
+            </label>
+          </>
+        ) : (
+          <label className="otp-input">
+            <span className="mono small dim">身份验证器 6 位动态码（RFC 6238 TOTP）</span>
+            <input
+              className="input mono"
+              type="password"
+              inputMode="numeric"
+              maxLength={6}
+              value={totpCode}
+              onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              disabled={glBusy}
+              placeholder="6 位数字"
+              autoComplete="one-time-code"
+            />
+          </label>
+        )}
+        <SignatureMeaningField value={meaning} onChange={setMeaning} signerName={session.name || session.email} disabled={glBusy} />
+        <div className="btn-row">
+          <button
+            type="submit"
+            className="btn btn-ok"
+            disabled={
+              glBusy ||
+              (authMode === 'offline_code' ? !codeId.trim() || !offlineCode.trim() : !api.isOtpCode(totpCode))
+            }
+          >
+            {glBusy ? '核验批准中…' : `离线核验并以${approvalRoleLabel(myStep)}身份批准 Go-Live`}
+          </button>
+        </div>
+        {glErr && <div className="warn small" role="alert">{glErr}</div>}
+      </form>
+    </div>
+  )
+}
+
 export default function PortalAccountPanel({
   view,
   session,
@@ -31,6 +149,7 @@ export default function PortalAccountPanel({
     !!gl &&
     (((gl.state === 'pending_business' || gl.state === 'outdated') && myStep === 'business') ||
       (gl.state === 'pending_risk' && myStep === 'risk'))
+  const smtpReady = Boolean(view.smtp_ready)
 
   // 账号激活与凭据轮换状态（仅组件内存）
   const [curPw, setCurPw] = useState('')
@@ -40,15 +159,6 @@ export default function PortalAccountPanel({
   const [actBusy, setActBusy] = useState(false)
   const [actErr, setActErr] = useState('')
   const [actDone, setActDone] = useState<{ secret?: string; uri?: string } | null>(null)
-
-  // 离线 Go-Live 双签状态（仅组件内存）
-  const [authMode, setAuthMode] = useState<'offline_code' | 'totp'>('offline_code')
-  const [codeId, setCodeId] = useState('')
-  const [offlineCode, setOfflineCode] = useState('')
-  const [totpCode, setTotpCode] = useState('')
-  const [meaning, setMeaning] = useState(() => (myStep === 'risk' ? 'risk_signoff' : 'approval'))
-  const [glBusy, setGlBusy] = useState(false)
-  const [glErr, setGlErr] = useState('')
 
   const handleActivate = async (ev: FormEvent) => {
     ev.preventDefault()
@@ -81,40 +191,11 @@ export default function PortalAccountPanel({
     }
   }
 
-  const handleOfflineApprove = async (ev: FormEvent) => {
-    ev.preventDefault()
-    if (glBusy) return
-    setGlBusy(true)
-    setGlErr('')
-    try {
-      const ok = await act(
-        () =>
-          decideGoLiveOffline(view.snapshot_sha256, authMode, {
-            offlineCodeId: authMode === 'offline_code' ? codeId.trim() : undefined,
-            offlineCode: authMode === 'offline_code' ? offlineCode.trim() : undefined,
-            totpCode: authMode === 'totp' ? totpCode.trim() : undefined,
-            signatureMeaning: meaning,
-            signerDisplayName: session.name || session.email,
-          }),
-        `已通过离线核验以${approvalRoleLabel(myStep)}身份完成 Go-Live 批准`,
-      )
-      if (ok) {
-        setCodeId('')
-        setOfflineCode('')
-        setTotpCode('')
-      }
-    } catch (err) {
-      setGlErr(err instanceof api.PortalApiError ? `${err.message}（${err.code}）` : '离线批准失败')
-    } finally {
-      setGlBusy(false)
-    }
-  }
-
   return (
     <>
-      {isApprover && myStep && myTurn && (
+      {isApprover && myStep && myTurn && smtpReady && (
         <Panel
-          title="无公网邮箱 · 离线 Go-Live 双签通道"
+          title="无公网邮箱 · 离线 Go-Live 双签通道（备用）"
           code="OFF"
           aside={
             <StateChip
@@ -123,68 +204,7 @@ export default function PortalAccountPanel({
             />
           }
         >
-          <p className="small dim">
-            私有化/内网环境未配置公网 SMTP 时，可使用交付顾问当面/独立渠道发给您的<strong>绑定式一次性离线核验码</strong>，或您已绑定的<strong>离线 TOTP 动态码</strong>完成最终双签（仍严格绑定当前快照与角色）。
-          </p>
-          <div className="btn-row" style={{ marginBottom: 10 }}>
-            <button
-              type="button"
-              className={`btn ${authMode === 'offline_code' ? '' : 'btn-ghost'}`}
-              onClick={() => setAuthMode('offline_code')}
-            >
-              FDE 离线核验码
-            </button>
-            <button
-              type="button"
-              className={`btn ${authMode === 'totp' ? '' : 'btn-ghost'}`}
-              onClick={() => setAuthMode('totp')}
-            >
-              已绑定离线 TOTP
-            </button>
-          </div>
-          <form className="otp-flow" onSubmit={(ev) => void handleOfflineApprove(ev)} data-testid="portal-offline-golive-form">
-            {authMode === 'offline_code' ? (
-              <>
-                <label className="otp-input">
-                  <span className="mono small dim">核验码编号（code_id）</span>
-                  <input className="input mono" type="text" value={codeId} onChange={(e) => setCodeId(e.target.value)} disabled={glBusy} placeholder="如 olc_xxxx" autoComplete="off" />
-                </label>
-                <label className="otp-input">
-                  <span className="mono small dim">一次性核验码（8 位）</span>
-                  <input className="input mono" type="password" value={offlineCode} onChange={(e) => setOfflineCode(e.target.value)} disabled={glBusy} placeholder="输入一次性离线核验码" autoComplete="one-time-code" />
-                </label>
-              </>
-            ) : (
-              <label className="otp-input">
-                <span className="mono small dim">身份验证器 6 位动态码（RFC 6238 TOTP）</span>
-                <input
-                  className="input mono"
-                  type="password"
-                  inputMode="numeric"
-                  maxLength={6}
-                  value={totpCode}
-                  onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  disabled={glBusy}
-                  placeholder="6 位数字"
-                  autoComplete="one-time-code"
-                />
-              </label>
-            )}
-            <SignatureMeaningField value={meaning} onChange={setMeaning} signerName={session.name || session.email} disabled={glBusy} />
-            <div className="btn-row">
-              <button
-                type="submit"
-                className="btn btn-ok"
-                disabled={
-                  glBusy ||
-                  (authMode === 'offline_code' ? !codeId.trim() || !offlineCode.trim() : !api.isOtpCode(totpCode))
-                }
-              >
-                {glBusy ? '核验批准中…' : `离线核验并以${approvalRoleLabel(myStep)}身份批准 Go-Live`}
-              </button>
-            </div>
-            {glErr && <div className="warn small" role="alert">{glErr}</div>}
-          </form>
+          <OfflineGoLiveForm view={view} session={session} attestation={attestation} act={act} />
         </Panel>
       )}
 

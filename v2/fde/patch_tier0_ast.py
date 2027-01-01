@@ -452,22 +452,38 @@ def verify_patch_tier0(
             counts_by_kind = dict(pii_res.get("counts_by_kind") or {})
             blocking_pii = [k for k, v in counts_by_kind.items() if int(v or 0) > 0 and str(k) != "abs_path"]
             if blocking_pii:
+                # B-008：精确定位首条命中敏感 PII/凭据的新增行号，避免恒报首行 :1
+                matched_pii_line = added_rows[0][0]
+                for row_ln, row_txt in added_rows:
+                    if (
+                        security_primitives.EMAIL_RE.search(row_txt)
+                        or security_primitives.CN_PHONE_RE.search(row_txt)
+                        or security_primitives.CN_ID_RE.search(row_txt)
+                        or security_primitives.SECRET_PATTERN_RE.search(row_txt)
+                    ):
+                        matched_pii_line = row_ln
+                        break
                 blockers.append(
                     {
                         "rule": "DP-02-PII",
                         "severity": "error",
                         "path": rel,
-                        "line": added_rows[0][0],
+                        "line": matched_pii_line,
                         "message": f"新增代码命中敏感 PII/凭据类型：{', '.join(str(k) for k in blocking_pii[:6])}",
                     }
                 )
             elif int(counts_by_kind.get("abs_path") or 0) > 0:
+                matched_path_line = added_rows[0][0]
+                for row_ln, row_txt in added_rows:
+                    if security_primitives.ABS_PATH_ANYWHERE_RE.search(row_txt):
+                        matched_path_line = row_ln
+                        break
                 warnings.append(
                     {
                         "rule": "DP-02-PATH-WARN",
                         "severity": "warn",
                         "path": rel,
-                        "line": added_rows[0][0],
+                        "line": matched_path_line,
                         "message": "新增代码包含疑似绝对路径字面量，请人工复核是否硬编码宿主机路径",
                     }
                 )

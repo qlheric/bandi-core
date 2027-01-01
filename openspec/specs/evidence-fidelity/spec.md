@@ -7,7 +7,7 @@
 ## Requirements
 
 ### Requirement: Structured Evidence Environment Fidelity Metadata
-每条交付证据（Evidence）SHALL 支持可选且向后兼容的环境真伪元数据对象 `fidelity`，包含受控枚举字段 `data_scale`（`unknown` / `synthetic_demo` / `partial_sample` / `full_prod_mirror`）、`surface`（`unknown` / `unit` / `api` / `cold_browser` / `real_schedule`）、`time_regime`（`unknown` / `intraday` / `post_market` / `cross_regime` / `n_a`）、布尔字段 `dep_lock_verified`、服务端派生字段 `verified_by_runner` 及脱敏未验证说明数组 `unverified_gaps`；非法枚举值 MUST 被拒绝。
+每条交付证据（Evidence）SHALL 支持可选且向后兼容的环境真伪元数据对象 `fidelity`，包含受控枚举字段 `data_scale`、`surface`、`time_regime`、布尔字段 `dep_lock_verified`、服务端派生字段 `verified_by_runner` 与可选三态溯源字段 `verification_source`（`self_declared` / `bandi_docker_runner` / `external_probe_receipt`），以及脱敏且经标点空白归一化去重的 `unverified_gaps`；非法枚举值 MUST 被拒绝。
 
 #### Scenario: Legacy evidence without fidelity loads without breakage
 - **WHEN** 系统读取历史未包含 `fidelity` 字段的 File-First JSON 或 PostgreSQL HA 证据记录
@@ -20,6 +20,14 @@
 #### Scenario: PII and host absolute paths scrubbed from unverified_gaps
 - **WHEN** 调用方在 `unverified_gaps` 中传入包含邮箱、手机号或宿主机绝对路径的说明文本
 - **THEN** 系统 MUST 在落盘前执行脱敏清理，并限制条目数量与单条长度上限
+
+#### Scenario: Verification source distinguishes Docker runner, external probe receipt, and self-declared
+- **WHEN** 系统分别为隔离 Docker 晋升证据、经 `gate-branch` 验真的外部探针证据与人工登记证据规范化 `fidelity`
+- **THEN** 服务端 MUST 分别记录 `verification_source="bandi_docker_runner"`、`verification_source="external_probe_receipt"` 与 `verification_source="self_declared"`，且人工入参无法伪造前两者
+
+#### Scenario: Explicit unverified gaps deduplicated after punctuation and whitespace normalization
+- **WHEN** 多条有效证据包含仅在全角/半角标点或多余空格不同的重复 `unverified_gaps` 文本
+- **THEN** `summarize_fidelity_gaps` MUST 做标点/空白归一化去重，避免门户诚实披露卡重复堆叠同义告警
 
 ### Requirement: Server-Derived Runner Trust Distinction
 系统 SHALL 由服务端客观派生 `fidelity.verified_by_runner` 字段，严禁外部调用方通过人工登记接口自行伪造 `verified_by_runner=true`；仅当证据源自经过密码学完整性核验的确定性运行器（如通过 Tier-1 隔离容器测试的 AC 执行晋升或受验回执）时，服务端方可置为 `true`。

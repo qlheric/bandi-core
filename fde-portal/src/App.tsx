@@ -14,6 +14,7 @@ const PortalGateSplash = lazy(() => import('./PortalAuthGate').then((m) => ({ de
 const RequestsSecondaryPanels = lazy(() => import('./portalRequestsPanels').then((m) => ({ default: m.RequestsSecondaryPanels })))
 const GoLiveRejectBox = lazy(() => import('./portalRequestsPanels').then((m) => ({ default: m.GoLiveRejectBox })))
 const ArdDocumentCard = lazy(() => import('./portalRequestsPanels').then((m) => ({ default: m.ArdDocumentCard })))
+const OfflineGoLiveForm = lazy(() => import('./PortalAccountPanel').then((m) => ({ default: m.OfflineGoLiveForm })))
 const PortalBossExtras = lazy(() => import('./PortalBossExtras'))
 
 const PAGES: Array<{ key: PageKey; titleZh: string; label: string; code: string }> = [
@@ -273,8 +274,8 @@ function Portal({
             {page === 'evidence' && <EvidencePage view={view} />}
             {page === 'requests' && (
               <div className="grid">
+                <GoLiveZone view={view} session={session} attestation={attestation} reload={reload} act={act} />
                 <Suspense fallback={<LoadingPanel />}><RequestsSecondaryPanels view={view} session={session} attestation={attestation} act={act} notify={notify} reload={reload} /></Suspense>
-                <GoLiveZone view={view} session={session} reload={reload} act={act} />
               </div>
             )}
           </PortalPageFrame>
@@ -382,13 +383,13 @@ function RequirementsPage({ view, session, act }: { view: EngagementView; sessio
   )
 }
 
-function GoLiveZone({ view, session, reload, act }: { view: EngagementView; session: SessionView; reload: () => Promise<void>; act: PortalAct }) {
+function GoLiveZone({ view, session, attestation, reload, act }: { view: EngagementView; session: SessionView; attestation: PortalAttestation | null; reload: () => Promise<void>; act: PortalAct }) {
   const gl = view.approvals?.go_live
   const isApprover = session.role === 'client_approver'
   const myStep = session.approval_role
   const myTurn =
     !!gl &&
-    ((gl.state === 'pending_business' && myStep === 'business') ||
+    (((gl.state === 'pending_business' || gl.state === 'outdated') && myStep === 'business') ||
       (gl.state === 'pending_risk' && myStep === 'risk'))
   const smtpReady = Boolean(view.smtp_ready)
 
@@ -470,15 +471,24 @@ function GoLiveZone({ view, session, reload, act }: { view: EngagementView; sess
       <div className="gl-action">
         {!isApprover && <div className="dim small">Reviewer 无 Go-Live 批准权限。</div>}
         {isApprover && !myStep && <div className="dim small">你的邀请未分配 Go-Live 双签身份（业务 / 风险）。</div>}
-        {isApprover && myStep && !smtpReady && (
-          <>
-            <button type="button" className="btn btn-ok" disabled title="OTP 通道未配置">
-              以{approvalRoleLabel(myStep)}身份批准 Go-Live
-            </button>
-            <div className="warn small">OTP 通道未配置，暂不能在线完成 Go-Live 批准，请联系 FDE。</div>
-          </>
+        {isApprover && myStep && !myTurn && (
+          <div className="dim small">
+            当前不是你的批准步骤。
+            {!smtpReady && gl?.state === 'pending_business' && myStep === 'risk'
+              ? '（待业务方批准完成后，可直接使用预签的离线核验码或已绑定 TOTP 完成风险批准）'
+              : ''}
+          </div>
         )}
-        {isApprover && myStep && smtpReady && !myTurn && <div className="dim small">当前不是你的批准步骤。</div>}
+        {isApprover && myStep && !smtpReady && myTurn && (
+          <div data-testid="golive-offline-inline-host">
+            <div className="dim small" style={{ marginBottom: 8 }}>
+              邮箱 OTP 通道未配置，已自动切换为无公网离线 Go-Live 双签通道（支持 FDE 一次性离线核验码或已绑定离线 TOTP）：
+            </div>
+            <Suspense fallback={<LoadingPanel />}>
+              <OfflineGoLiveForm view={view} session={session} attestation={attestation} act={act} />
+            </Suspense>
+          </div>
+        )}
         {isApprover && myStep && smtpReady && myTurn && (
           <div className="otp-flow">
             <div className="btn-row">

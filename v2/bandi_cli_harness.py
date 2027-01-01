@@ -46,6 +46,15 @@ def parse_patch_edits_input(raw_text: str) -> list[dict[str, Any]]:
     return [dict(item) for item in edits]
 
 
+def _docker_cli_env(enable_docker: bool) -> dict[str, str] | None:
+    """B-007：CLI 显式传入 --docker 时强制注入 BANDI_PATCH_DOCKER_VERIFIER=1，防止静默跳过容器测试仍报 completed。"""
+    if not enable_docker:
+        return None
+    cli_env = dict(os.environ)
+    cli_env["BANDI_PATCH_DOCKER_VERIFIER"] = "1"
+    return cli_env
+
+
 def _resolve_data_dir(args: argparse.Namespace, default_data_dir_fn: Callable[[str], Path]) -> Path:
     raw = str(getattr(args, "data_dir", "") or "").strip()
     return Path(raw).resolve() if raw else default_data_dir_fn("solo")
@@ -133,6 +142,7 @@ def cmd_deliver(args: argparse.Namespace, default_data_dir_fn: Callable[[str], P
             docker_test_targets=list(args.test_target or ()),
             max_repair_rounds=int(args.max_repair_rounds),
             allow_test_file_edits=bool(args.allow_test_file_edits),
+            env=_docker_cli_env(bool(args.docker)),
         )
     except (ac_worker.AcWorkerError, ValueError, OSError) as exc:
         code = str(getattr(exc, "code", "deliver_failed") or "deliver_failed")
@@ -175,6 +185,7 @@ def cmd_takeover(args: argparse.Namespace, default_data_dir_fn: Callable[[str], 
                 docker_runner=str(args.docker_runner or "unittest").strip(),
                 docker_test_targets=list(args.test_target or ()),
                 allow_test_file_edits=bool(args.allow_test_file_edits),
+                env=_docker_cli_env(bool(args.docker)),
             )
         else:
             patch_edits = None
@@ -201,6 +212,7 @@ def cmd_takeover(args: argparse.Namespace, default_data_dir_fn: Callable[[str], 
                 docker_runner=str(args.docker_runner or "unittest").strip(),
                 docker_test_targets=list(args.test_target or ()),
                 allow_test_file_edits=bool(args.allow_test_file_edits),
+                env=_docker_cli_env(bool(args.docker)),
             )
     except (ac_worker.AcWorkerError, ValueError, OSError) as exc:
         code = str(getattr(exc, "code", "takeover_failed") or "takeover_failed")

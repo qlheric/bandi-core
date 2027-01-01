@@ -669,8 +669,11 @@ def _cmd_apply_pack(args: argparse.Namespace) -> int:
     return 0
 
 
+BANDI_DISPLAY_VERSION = "4.5.0"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="bandi", description="Bandi FDE 统一启动与现场运维 CLI（v4.4.0）")
+    parser = argparse.ArgumentParser(prog="bandi", description=f"Bandi FDE 统一启动与现场运维 CLI（v{BANDI_DISPLAY_VERSION}）")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_up = sub.add_parser("up", help="按小微 solo 或企业 enterprise 预设一键启动 Bandi FDE")
@@ -863,6 +866,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_gb.add_argument("--no-docker", action="store_true", default=False, help="仅跑 Git/冻结/钩子/黑窗检查（跳过容器测试）")
     p_gb.add_argument("--docker-runner", default="")
     p_gb.add_argument("--test-target", action="append", default=[])
+    p_gb.add_argument("--record-evidence", action="store_true", default=False, help="门禁通过后由服务端客观派生 verified_by_runner=true 落盘 Evidence（B-015）")
+    p_gb.add_argument("--ac", action="append", default=[], help="搭配 --record-evidence 关联的 AC ID（可重复）")
+    p_gb.add_argument("--evidence-id", default="", help="可选显式 Evidence ID（默认自动派生）")
+    p_gb.add_argument("--visibility", default="internal", choices=("internal", "client"), help="落盘 Evidence 可见性（默认 internal）")
+    p_gb.add_argument("--actor", default="fde-cli@local")
     p_gb.add_argument("--json", action="store_true", default=False)
 
     p_fb = sub.add_parser("feedback", help="查看轻量语义层视图或记录/查询运行期三态反馈（严守 R4 禁自动重试）")

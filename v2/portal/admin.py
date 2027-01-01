@@ -252,12 +252,32 @@ def release_preview(
         f"emergency_post_review_overdue:{cr_id}"
         for cr_id in (post_state.get("overdue") or [])
     ]
+    # B-012：扫描客户可见有效证据中残留“待执行/待复跑/TODO”等过期中间态表述，发布前提醒收敛（非阻塞）
+    from v2.fde import api as fde_api
+
+    publish_warnings: list[str] = []
+    stale_tokens = ("待执行", "待复跑", "待实跑", "待验证", "todo", "tbd")
+    ev_rows = fde_api.engagement_detail(data_dir, engagement_id).get("evidence") or []
+    for ev_obj in ev_rows:
+        if not isinstance(ev_obj, dict):
+            continue
+        if str(ev_obj.get("visibility") or "internal") != "client" or ev_obj.get("invalidated_by"):
+            continue
+        fid = ev_obj.get("fidelity") if isinstance(ev_obj.get("fidelity"), dict) else {}
+        haystack = " ".join(
+            [str(ev_obj.get("ref") or ""), *[str(g or "") for g in (fid.get("unverified_gaps") or [])]]
+        ).lower()
+        if any(tok in haystack for tok in stale_tokens):
+            publish_warnings.append(
+                f"客户可见证据 {ev_obj.get('evidence_id')} 仍包含待办/过期表述，建议在发布终版快照前降回 internal 或更新终版证据"
+            )
     return {
         "published": published,
         "candidate_sha256": candidate_sha,
         "changed": changed,
         "candidate": candidate,
         "publish_blockers": publish_blockers,
+        "publish_warnings": publish_warnings,
     }
 
 

@@ -348,7 +348,7 @@ def _inspect_sqlite_schema_readonly(fpath: Path, rel_posix: str) -> dict[str, An
         raw_tables = cur.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
         ).fetchall()
-        for row in raw_tables[:32]:
+        for row in raw_tables[:256]:
             tname = str(row[0] or "")
             if not tname or not _SAFE_SQL_IDENT_RE.match(tname):
                 continue
@@ -388,10 +388,30 @@ def _inspect_sqlite_schema_readonly(fpath: Path, rel_posix: str) -> dict[str, An
         issues.append(f"检测到疑似敏感 PII 列名（零行数据读取）：{', '.join(pii_column_hits[:10])}")
         score = min(score, 3)
 
+    file_size = 0
+    try:
+        file_size = int(resolved.stat().st_size)
+    except OSError:
+        file_size = 0
+    if file_size <= 4 * 1024 * 1024:
+        db_sha = _sha256_file_bounded(fpath, max_bytes=MAX_SQLITE_FILE_BYTES)
+    else:
+        # B-005：GB 级生产 SQLite 仅做只读元数据扫描，跳过整文件 SHA-256 读盘，改为文件头 64 KiB + 体积 + 结构指纹
+        h = hashlib.sha256()
+        try:
+            with resolved.open("rb") as fh:
+                h.update(fh.read(65536))
+        except OSError:
+            pass
+        h.update(str(file_size).encode("ascii"))
+        h.update(json.dumps(tables_out, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        db_sha = h.hexdigest()
+
     return {
         "kind": "sqlite_schema",
         "rel_path": rel_posix,
-        "sha256": _sha256_file_bounded(fpath, max_bytes=MAX_SQLITE_FILE_BYTES),
+        "sha256": db_sha,
+        "file_size_bytes": file_size,
         "read_only": True,
         "row_values_read": False,
         "table_count": len(tables_out),

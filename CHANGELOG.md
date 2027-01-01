@@ -3,6 +3,20 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v4.5.0] - 2027-01-02
+
+### Phase B Foundation Hardening: All 17 Field Defects Closed (`B-001`–`B-017`)
+- **P1 Critical Fixes (`B-007` / `B-015`)**:
+  - `B-007`: Explicit `--docker` on `bandi deliver`, `bandi takeover`, and `bandi fde ac-dispatch` now automatically enforces `BANDI_PATCH_DOCKER_VERIFIER=1` and fails closed (`status="failed"`, exit code 2) when Docker is unavailable, image is missing, or 0 tests execute — eliminating silent `disabled + completed` false greens.
+  - `B-015`: Added `bandi gate-branch --record-evidence --engagement <eid> --ac <ac_id>` (`v2/fde/gate_branch.py:record_gate_branch_evidence`) with mandatory 40-char `head_sha` matching and optional raw `artifact_sha256` verification on trusted receipts, persisting server-derived `verified_by_runner=True` and 3-state `verification_source` (`self_declared` / `bandi_docker_runner` / `external_probe_receipt`) so Portal `HON` cards turn green truthfully without reopening forgery holes.
+- **P2 Field & Portal Closure (`B-017` / `B-005` / `B-003` / `B-009` / `B-010` / `B-011` / `B-012` / `B-016`)**:
+  - `B-017`: Inlined the lazy-loaded `OFF` offline Go-Live form directly inside the top `04` `GOL` card in `fde-portal/src/App.tsx` when SMTP is unconfigured (removing the misleading red blocker); relaxed `v2/portal/accounts.py:issue_offline_go_live_code` to permit pre-issuing both `business` and `risk` offline codes for the same snapshot while strictly enforcing `business` → `risk` order and `same_email` checks on submission.
+  - `B-005`: Exempted read-only metadata-only SQLite (`.db`/`.sqlite`/`.sqlite3`) scans in `v2/fde/intake_radar.py` from the 32 MB text-file size cap, raised table limit to 256 in `v2/fde/field_discovery.py`, and skipped full-file SHA-256 reads on >4 MiB SQLite DBs.
+  - `B-003` / `B-009`: Strictly bound `dep_lock_check` lockfile detection to the chosen `runner` in `v2/fde/verifier_scaffold.py`; added external trusted `build_dist` receipt mode in `v2/fde/gate_branch.py` & `verifier_scaffold.py` for gitignored `dist/` dirs with CRLF-safe tree hashing.
+  - `B-010` / `B-011` / `B-012` / `B-016`: Normalized trailing `/portal` in `scripts/fde_portal_admin.py:_build_invite_url`; added read-only `Pre-Cutover 5 项门禁卡` panel in `fde-ui/src/views/AdminView.tsx`; split client vs internal evidence counts and self-declared explanations in `exec_brief.py` & `PortalBossExtras.tsx`; added punctuation/whitespace-normalized gap dedup, stale client-evidence `publish_warnings` in `v2/portal/admin.py` & `ReleasePanel.tsx`, auto SHA-256 in `evidence-add --ref <file>`, and full 64-char SHA-256 tooltip in Portal `EVD` table.
+- **P3 Ergonomics & Polish (`B-001` / `B-002` / `B-004` / `B-006` / `B-008` / `B-013` / `B-014`)**:
+  - Unified CLI/ASGI/OpenAPI version constant to `4.5.0`; allowed safe `sqlite:////tmp/<safe-path>` in `validate_container_tmp_env`; added `bandi fde eng create --activate`; fixed exact added line numbers for Tier-0 `DP-02-PII` / `DP-02-PATH-WARN`; fixed `fde-ui` topbar/rail responsive clipping (`@media (max-width: 1120px)`) and `fde-portal` `CLS` clause-ID `white-space: nowrap`.
+
 ## [v4.4.1] - 2027-01-02
 
 ### Field Polish Closure: `fde-ui` 6 Proven Defects × Target-Repo Verifier Scaffold & Safe `/tmp` Container Env × `D-018` TDRL Fix × Real Docker & Chromium CDP Self-Verification

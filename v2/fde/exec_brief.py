@@ -78,12 +78,33 @@ def build_client_honesty_disclosure(evidence_items: list[Mapping[str, Any]]) -> 
     missing = [str(x) for x in (raw.get("missing_dimensions") or [])]
     # 自由文本显式缺口仅采集客户可见证据，杜绝把 visibility=internal 的内部编号/备注带出给客户
     explicit = [str(x) for x in (client_raw.get("explicit_unverified_gaps") or [])]
+    total_valid = int(raw.get("valid_evidence_count") or 0)
+    client_valid = int(client_raw.get("valid_evidence_count") or 0)
+    internal_valid = max(0, total_valid - client_valid)
+    self_declared_dims = [str(x) for x in (raw.get("self_declared_dimensions") or [])]
+    v_sources = [str(x) for x in (raw.get("verification_sources") or [])]
+    if raw.get("honesty_banner_required", True):
+        if self_declared_dims:
+            honesty_stmt = (
+                "本报告仅代表当前已入账测试事实；部分维度目前仅由团队人工自报、尚未经班底运行器或受信探针回执验真（暂不计入已验），"
+                "请勿将其直接等同于运行器客观实证结论。"
+            )
+        else:
+            honesty_stmt = (
+                "本报告仅代表当前已入账测试事实；上方列出的未验证环境维度尚未在真实全量生产条件下完成实测，请勿将其等同于全量生产结论。"
+            )
+    else:
+        honesty_stmt = "当前有效证据已覆盖全量镜像、冷开首屏、依赖锁核对与运行器/受信探针实证，且无未决显式缺口。"
     return {
         "schema_version": str(raw.get("schema_version") or "1.0"),
-        "valid_evidence_count": int(raw.get("valid_evidence_count") or 0),
+        "valid_evidence_count": total_valid,
+        "client_valid_evidence_count": client_valid,
+        "internal_valid_evidence_count": internal_valid,
         "runner_verified_count": int(raw.get("runner_verified_count") or 0),
         "demo_only_count": len(raw.get("demo_only_evidence_ids") or []),
         "self_declared_only": bool(raw.get("self_declared_only", False)),
+        "self_declared_dimensions": self_declared_dims,
+        "verification_sources": v_sources,
         "has_full_prod_mirror": bool(raw.get("has_full_prod_mirror", False)),
         "has_cold_browser": bool(raw.get("has_cold_browser", False)),
         "has_dep_lock_verified": bool(raw.get("has_dep_lock_verified", False)),
@@ -93,11 +114,7 @@ def build_client_honesty_disclosure(evidence_items: list[Mapping[str, Any]]) -> 
         "missing_labels_zh": [_DIM_ZH.get(d, d) for d in missing],
         "explicit_unverified_gaps": explicit,
         "honesty_banner_required": bool(raw.get("honesty_banner_required", True)),
-        "honesty_statement": (
-            "本报告仅代表当前已入账测试事实；上方列出的未验证环境维度尚未在真实全量生产条件下完成实测，请勿将其等同于全量生产结论。"
-            if raw.get("honesty_banner_required", True)
-            else "当前有效证据已覆盖全量镜像、冷开首屏、依赖锁核对与运行器实证，且无未决显式缺口。"
-        ),
+        "honesty_statement": honesty_stmt,
     }
 
 

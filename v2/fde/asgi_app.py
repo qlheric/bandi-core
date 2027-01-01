@@ -428,7 +428,7 @@ def create_asgi_app(
 
     fastapi_app = FastAPI(
         title="Bandi FDE Core API",
-        version="4.4.0",
+        version="4.5.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None if portal_only else "/api/fde/openapi.json",

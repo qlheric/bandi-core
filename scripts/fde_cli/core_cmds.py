@@ -36,6 +36,8 @@ def register_parsers(sub: Any, common: argparse.ArgumentParser) -> None:
     p_create.add_argument("--sow", default="")
     p_create.add_argument("--dri", default="")
     p_create.add_argument("--compliance", default="")
+    p_create.add_argument("--activate", action="store_true", default=False, help="齐备 4 项准入材料时一步激活（B-004）")
+    p_create.add_argument("--actor", default="fde@local")
 
     p_act = sub.add_parser("activate", parents=[common], help="D-003 准入校验并激活 Engagement")
     p_act.add_argument("engagement")
@@ -255,6 +257,18 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             client_dri=args.dri,
             compliance_path=args.compliance,
         )
+        if bool(getattr(args, "activate", False)):
+            res = fde_writer.activate_engagement(
+                data_dir,
+                args.engagement,
+                nda_ref=args.nda,
+                sow_ref=args.sow,
+                client_dri=args.dri,
+                compliance_path=args.compliance,
+                actor=str(getattr(args, "actor", "fde@local") or "fde@local"),
+            )
+            emit(res, as_json, f"已创建并激活 Engagement {args.engagement}（stage={res['engagement']['stage']}, level={res['engagement']['data_level']}）")
+            return 0
         emit(res, as_json, f"已创建 Engagement {args.engagement}（stage=draft, level={res['engagement']['data_level']}）")
         return 0
 
@@ -308,6 +322,21 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
                 "dep_lock_verified": bool(getattr(args, "dep_lock_verified", False)),
                 "unverified_gaps": list(getattr(args, "unverified_gap", None) or ()),
             }
+        sha_val = str(args.sha256 or "").strip()
+        if not sha_val and str(args.ref or "").strip():
+            # B-012：--ref 指向存在的普通本地文件且未显式传 --sha256 时，自动计算 64 位 SHA-256
+            ref_path = Path(str(args.ref).strip())
+            try:
+                if ref_path.is_file() and not ref_path.is_symlink() and ref_path.stat().st_size <= 128 * 1024 * 1024:
+                    import hashlib
+
+                    h = hashlib.sha256()
+                    with ref_path.open("rb") as fh:
+                        for chunk in iter(lambda: fh.read(65536), b""):
+                            h.update(chunk)
+                    sha_val = h.hexdigest()
+            except OSError:
+                sha_val = ""
         ev = fde_writer.record_evidence(
             data_dir,
             args.engagement,
@@ -315,7 +344,7 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             ac_ids=args.ac,
             kind=args.kind,
             ref=args.ref,
-            sha256=args.sha256,
+            sha256=sha_val,
             fidelity=fidelity_payload,
         )
         emit({"evidence": ev.as_dict()}, as_json, f"已登记 Evidence {ev.evidence_id}（visibility=internal）")

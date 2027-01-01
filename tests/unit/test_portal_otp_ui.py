@@ -80,14 +80,13 @@ def test_no_hardcoded_otp_channel_ready_flag() -> None:
     app = _app_code()
     assert not re.search(r"OTP_CHANNEL_READY\s*=\s*false", app)
     assert "OTP_CHANNEL_READY" not in app
-    # 旧“恒提示”不再出现；改为未就绪时才显示
-    assert "OTP 通道未配置，暂不能在线完成 Go-Live 批准，请联系 FDE" in app
-    # smtp_ready=false 时按钮禁用（disabled）
-    m = re.search(r"!smtpReady && \((.*?)\)\s*\}", app, re.S)
-    assert m, "缺少 !smtpReady 的 fail-closed 分支"
+    # B-017：未配置邮箱 SMTP 时不再展示误导性的“暂不能在线完成批准”死按钮，改为内联展示离线双签通道
+    assert "暂不能在线完成 Go-Live 批准，请联系 FDE" not in app
+    m = re.search(r"!smtpReady && myTurn && \((.*?)\)\s*\}", app, re.S)
+    assert m, "缺少 !smtpReady 时的内联离线 Go-Live 通道分支"
     block = m.group(1)
-    assert "disabled" in block
-    assert "OTP 通道未配置" in block
+    assert "OfflineGoLiveForm" in block
+    assert "邮箱 OTP 通道未配置" in block
     # 必须由后端 view.smtp_ready 驱动（Boolean 安全降级 / 缺失视 false）
     assert re.search(r"Boolean\(view\.smtp_ready\)", app)
     assert "!myTurn" in app and "当前不是你的批准步骤。" in app
@@ -107,7 +106,7 @@ def test_otp_send_and_approve_wiring() -> None:
     # 批准：decideGoLive(view.snapshot_sha256, 'approved', '', challengeId, otpCode, goLiveMeaning, ...)
     assert "api.decideGoLive(view.snapshot_sha256, 'approved', '', challengeId, otpCode, goLiveMeaning" in zone
     # 按钮文案「以…身份批准 Go-Live」
-    assert "以{approvalRoleLabel(myStep)}身份批准 Go-Live" in zone
+    assert "以${approvalRoleLabel(myStep)}身份批准 Go-Live" in zone
     # 未发送 challenge / 码不足 6 位时批准按钮禁用
     m = re.search(r"disabled=\{approving \|\| sending \|\| !challengeId \|\| !api\.isOtpCode\(otpCode\)\}", zone)
     assert m, "批准按钮缺少 challenge + 6 位数字 禁用条件"

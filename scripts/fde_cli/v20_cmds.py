@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -302,6 +303,7 @@ def dispatch(args: argparse.Namespace, data_dir: Path, as_json: bool) -> int | N
             docker_runner=str(getattr(args, "docker_runner", "unittest") or "unittest"),
             docker_test_targets=list(getattr(args, "test_target", None) or ()),
             max_repair_rounds=int(getattr(args, "max_repair_rounds", 2)),
+            env=({**os.environ, "BANDI_PATCH_DOCKER_VERIFIER": "1"} if getattr(args, "docker", False) else None),
         )
         r = res["ac_run"]
         emit(

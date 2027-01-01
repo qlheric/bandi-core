@@ -22,7 +22,7 @@
 - **THEN** `portal_only` 模式 MUST 返回 HTTP `404`，越权操作员 MUST 返回 HTTP `403`
 
 ### Requirement: Native CLI Consolidation for Core Delivery Actions
-顶层 `bandi` CLI SHALL 原生提供五类核心交付动作子命令：`deliver`、`takeover`、`pack-export`、`apply-pack --dry-run` 与 `rework`，统一支持 `--json` 机器可读输出与明确非零失败退出码，消除对外部一次性 Python 胶水脚本的依赖，且 MUST 严格继承数据密级、路径囚禁、测试文件防作弊锁与四眼独立复核红线。
+顶层 `bandi` CLI SHALL 原生提供五类核心交付动作子命令：`deliver`、`takeover`、`pack-export`、`apply-pack --dry-run` 与 `rework`，统一支持 `--json` 机器可读输出与明确非零失败退出码，且 MUST 严格继承数据密级、路径囚禁、测试防作弊锁与四眼独立复核红线。显式传入 `--docker` 执行 `deliver`/`takeover` 时 MUST 自动启用 Tier-1 容器验真并在不可用或 0 测试执行时 fail-closed 返回 `failed` 与非零退出码。
 
 #### Scenario: Native patch delivery via bandi deliver
 - **WHEN** 操作员或外部 Agent 执行 `bandi deliver --engagement <eid> --ac <ac_id> --mode local_patch_proposal --patch-file <file> --workspace <dir> --docker --docker-runner pytest --test-target <target> --json`
@@ -39,6 +39,14 @@
 #### Scenario: Native rework invalidates stale AC evidence with client reason
 - **WHEN** 操作员对被客户驳回的 AC 执行 `bandi rework --engagement <eid> --ac <ac_id> --json`
 - **THEN** 系统 MUST 作废该 AC 下尚未作废的关联证据并同步追加事件账，输出作废列表与包含客户驳回原文的整改指令
+
+#### Scenario: Explicit docker flag enforces fail-closed verification without env var
+- **WHEN** 操作员在未设置环境变量 `BANDI_PATCH_DOCKER_VERIFIER` 的 Shell 中执行 `bandi deliver --docker` 或 `bandi takeover --docker`，且本机 Docker daemon 不可用或镜像缺失
+- **THEN** 系统 MUST 自动尝试启用容器验真并因容器不可用而 fail-closed 失败，返回 `ac_run.status="failed"`、`ok=false` 与非零退出码，绝不静默返回 `status="disabled"` 与 `completed`
+
+#### Scenario: Explicit docker flag runs container verification without pre-exporting env var
+- **WHEN** 操作员在未手设 `BANDI_PATCH_DOCKER_VERIFIER` 的环境下执行 `bandi deliver --docker --docker-runner pytest` 且有效验证器运行通过
+- **THEN** 系统 MUST 实际执行 Tier-1 隔离测试并在 `tier1_report` 中记录 `executed=true` 与 `passed=true`
 
 ### Requirement: Read-Only MCP Reverse-Driver Tool
 标准受控 MCP Streamable HTTP 服务端 SHALL 暴露只读工具 `bandi_next_action`，供外部强 Agent 按统一协议拉取与 `bandi next --json` 同构的下一动作计划、产物契约与环境真伪缺口，并严格保持只读零写入与会话/项目作用域隔离。

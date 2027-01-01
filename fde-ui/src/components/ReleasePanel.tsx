@@ -53,6 +53,7 @@ export function ReleasePanel({
   const { confirmAction, modalProps } = useConfirmDialog()
 
   const blockers = preview?.publish_blockers ?? []
+  const publishWarnings = preview?.publish_warnings ?? []
   const { redLines, complianceItems } = classifyMelBlockers(blockers)
   const clientVisibleValidCount = detail.evidence.filter(
     (e) => e.visibility === 'client' && !e.invalidated_by && !e.stale_after_ard_revision,
@@ -126,6 +127,16 @@ export function ReleasePanel({
         <p className="warning" data-testid="release-zero-client-evidence-warn">
           提示：当前客户可见有效证据为 0 条。请先在下方「证据可见性白名单」将有效证据切换为「客户可见」，再发布客户门户快照。
         </p>
+      )}
+      {publishWarnings.length > 0 && (
+        <div className="warning mel-box mel-box--amber mb-sm" data-testid="release-stale-client-evidence-warn">
+          <strong>发布前证据收敛提醒（{publishWarnings.length} 项 · 发现客户可见证据含待办/过期表述）</strong>
+          <ul className="admin-blockers">
+            {publishWarnings.map((w) => (
+              <li key={w}>{w}</li>
+            ))}
+          </ul>
+        </div>
       )}
       {previewErr && <p className="admin-error">预览失败：{previewErr}</p>}
       {preview && (

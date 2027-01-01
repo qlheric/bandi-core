@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { getGovernanceTier, listChangeRequests, listInvites, previewRelease } from '../api'
+import { getGovernanceTier, getPreCutoverChecklist, listChangeRequests, listInvites, previewRelease } from '../api'
 import {
   crStatusLabel,
   inviteState,
@@ -13,7 +13,7 @@ import { ChangeRequestPanel } from '../components/ChangeRequestPanel'
 import { EvidenceVisibilityPanel } from '../components/EvidenceVisibilityPanel'
 import { InvitationsPanel } from '../components/InvitationsPanel'
 import { ReleasePanel } from '../components/ReleasePanel'
-import { errorText } from '../components/shared'
+import { errorText, Panel } from '../components/shared'
 import { TeamGovernancePanel } from '../components/TeamGovernancePanel'
 import { TemplateCatalogPanel } from '../components/TemplateCatalogPanel'
 import type {
@@ -22,6 +22,7 @@ import type {
   GovernanceTierView,
   InviteIssueResponse,
   InviteMeta,
+  PreCutoverChecklistView,
   ReleasePreview,
 } from '../types'
 
@@ -65,6 +66,18 @@ export function AdminView({
   const [tier, setTier] = useState<GovernanceTierView | null>(null)
   const [tierLoading, setTierLoading] = useState(true)
   const [enterpriseOverride, setEnterpriseOverride] = useState<boolean | null>(null)
+  const [preCutover, setPreCutover] = useState<PreCutoverChecklistView | null>(null)
+  const [preCutoverBusy, setPreCutoverBusy] = useState(false)
+  const [preCutoverErr, setPreCutoverErr] = useState('')
+
+  const loadPreCutover = () => {
+    setPreCutoverBusy(true)
+    setPreCutoverErr('')
+    getPreCutoverChecklist(engagementId)
+      .then((res) => setPreCutover(res.pre_cutover))
+      .catch((cause: unknown) => setPreCutoverErr(errorText(cause)))
+      .finally(() => setPreCutoverBusy(false))
+  }
 
   const loadPreview = () => {
     setPreviewBusy(true)
@@ -101,6 +114,7 @@ export function AdminView({
     loadPreview()
     loadInvites()
     loadCrs()
+    loadPreCutover()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engagementId])
 
@@ -143,6 +157,58 @@ export function AdminView({
         onChanged={onChanged}
         onNotify={onNotify}
       />
+
+      <Panel
+        id="section-pre-cutover"
+        testId="panel-pre-cutover"
+        title="Pre-Cutover 切服前 5 项必答门禁卡"
+        kicker="与 bandi pre-cutover 同源 · 只读状态灯（B-011）"
+        action={
+          <button
+            className="ghost-btn"
+            type="button"
+            onClick={loadPreCutover}
+            disabled={preCutoverBusy}
+            data-testid="pre-cutover-refresh-btn"
+          >
+            {preCutoverBusy ? '读取中…' : '刷新门禁'}
+          </button>
+        }
+      >
+        {preCutoverErr && <p className="admin-error">读取切服前门禁失败：{preCutoverErr}</p>}
+        {preCutover && (
+          <>
+            <div className="ops-chips" style={{ marginBottom: 8 }}>
+              <span className={`pill ${preCutover.ready_for_cutover ? 'pill--ok' : 'pill--warn'}`} data-testid="pre-cutover-ready-pill">
+                {preCutover.status === 'corrupt'
+                  ? '配置损坏（阻断）'
+                  : preCutover.ready_for_cutover
+                    ? `切服前门禁已就绪（${preCutover.completed_count}/${preCutover.required_count}）`
+                    : `尚有 ${preCutover.missing_items.length} 项未完成（${preCutover.completed_count}/${preCutover.required_count}）`}
+              </span>
+            </div>
+            <ul className="ops-list" data-testid="pre-cutover-items-list">
+              {(preCutover.items || []).map((item) => {
+                const stText = item.checked ? '已确认' : item.waived ? '已豁免' : '待确认'
+                const stClass = item.checked ? 'pill--ok' : item.waived ? 'pill--info' : 'pill--warn'
+                return (
+                  <li key={item.item_id} className="ops-list__row">
+                    <span>
+                      <b>{item.defect_ref}</b> · {item.title}
+                      {item.evidence_ref ? `（证据：${item.evidence_ref}）` : ''}
+                      {item.waived && item.waiver_reason ? `（豁免：${item.waiver_reason}）` : ''}
+                    </span>
+                    <span className={`pill ${stClass}`}>{stText}</span>
+                  </li>
+                )
+              })}
+            </ul>
+            <p className="admin-hint" style={{ marginTop: 8 }}>
+              签认命令：<code>bandi pre-cutover set --engagement {engagementId} --items-file pre_cutover_items.json</code>
+            </p>
+          </>
+        )}
+      </Panel>
 
       <InvitationsPanel
         engagementId={engagementId}

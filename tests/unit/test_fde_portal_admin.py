@@ -507,7 +507,7 @@ def test_cli_json_flag_after_subcommand(data_dir: Path, capsys) -> None:
     assert code == 0 and err == ""
     assert out["published"] is None and out["changed"] is True
     assert set(out) == {"published", "candidate_sha256", "changed", "candidate",
-                        "publish_blockers"}
+                        "publish_blockers", "publish_warnings"}
 
 
 # ---------------------------------------------------------------- f. TASK-088：标准预授权目录 / 紧急 24h 复盘 / 发布阻塞

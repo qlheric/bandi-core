@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -45,6 +46,47 @@ def _safe_rel_file(root: Path, rel: str) -> Path | None:
     except OSError:
         return None
     return resolved
+
+
+def _is_dist_git_tracked(repo_root: Path, dist_dir: str) -> bool:
+    """B-009：探测 dist_dir 是否实际由 Git 跟踪（若被 .gitignore 忽略则不应生成必挂的 git archive 快照内检查）。"""
+    clean_dist = str(dist_dir or "").strip().replace("\\", "/").rstrip("/")
+    if not clean_dist:
+        return False
+    git_dir = repo_root / ".git"
+    if not git_dir.exists():
+        # 非 Git 目录：若 dist/index.html 已存在则沿用快照检查，否则走外部构建回执
+        return bool(_safe_rel_file(repo_root, f"{clean_dist}/index.html"))
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-files", "--error-unmatch", f"{clean_dist}/index.html"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _select_runner_lockfile(chosen_runner: str, stack: Mapping[str, Any], repo_root: Path) -> str:
+    """B-003：dep_lock_check 锁文件与检测出的 runner 严格绑定，杜绝 Python 仓错绑 frontend/package-lock.json。"""
+    py_hit = stack.get("python") if isinstance(stack.get("python"), Mapping) else None
+    node_hit = stack.get("node") if isinstance(stack.get("node"), Mapping) else None
+    if chosen_runner in ("pytest", "unittest"):
+        if py_hit:
+            return str(py_hit.get("uv_lock") or py_hit.get("req_lock") or "")
+        return ""
+    if chosen_runner in ("node_test", "npm_test"):
+        if node_hit:
+            return str(node_hit.get("pkg_lock") or "")
+        return ""
+    if chosen_runner == "go_test":
+        return "go.sum" if _safe_rel_file(repo_root, "go.sum") else ""
+    if chosen_runner == "cargo_test":
+        return "Cargo.lock" if _safe_rel_file(repo_root, "Cargo.lock") else ""
+    return ""
 
 
 def _safe_rel_dir(root: Path, rel: str) -> Path | None:
@@ -273,26 +315,27 @@ def scaffold_verifier_config(
             safe_targets = [str(py_hit["test_dir"])]
 
     hooks: dict[str, Any] = {}
-    py_hit = stack.get("python") if isinstance(stack.get("python"), Mapping) else None
     node_hit = stack.get("node") if isinstance(stack.get("node"), Mapping) else None
 
-    detected_lock = ""
-    if py_hit:
-        detected_lock = py_hit.get("uv_lock") or py_hit.get("req_lock") or ""
-    if not detected_lock and node_hit:
-        detected_lock = node_hit.get("pkg_lock") or ""
-
+    detected_lock = _select_runner_lockfile(chosen_runner, stack, repo_root)
     if detected_lock:
         hooks["dep_lock_check"] = {
             "lock_file": detected_lock,
             "observed_packages_file": "observed-packages.json",
         }
     if node_hit and node_hit.get("src_dir"):
-        hooks["build_dist"] = {
-            "source_dirs": [node_hit["src_dir"]],
-            "dist_dir": node_hit["dist_dir"],
-            "required_files": [f"{node_hit['dist_dir']}/index.html"],
-        }
+        dist_dir = str(node_hit["dist_dir"])
+        if _is_dist_git_tracked(repo_root, dist_dir):
+            hooks["build_dist"] = {
+                "source_dirs": [node_hit["src_dir"]],
+                "dist_dir": dist_dir,
+                "required_files": [f"{dist_dir}/index.html"],
+            }
+        else:
+            hooks["build_dist"] = {
+                "source_dirs": [node_hit["src_dir"]],
+                "receipt_path": "build_dist.json",
+            }
 
     verify_doc: dict[str, Any] = {
         "schema_version": VERIFY_SCHEMA_VERSION,

@@ -18,8 +18,10 @@ FIDELITY_SCHEMA_VERSION = "1.0"
 DATA_SCALES: tuple[str, ...] = ("unknown", "synthetic_demo", "partial_sample", "full_prod_mirror")
 SURFACES: tuple[str, ...] = ("unknown", "unit", "api", "cold_browser", "real_schedule")
 TIME_REGIMES: tuple[str, ...] = ("unknown", "intraday", "post_market", "cross_regime", "n_a")
+VERIFICATION_SOURCES: tuple[str, ...] = ("self_declared", "bandi_docker_runner", "external_probe_receipt")
 MAX_UNVERIFIED_GAPS = 20
 MAX_GAP_LEN = 240
+_GAP_DEDUP_NORM_RE = re.compile(r"[\s.,;:!?()\[\]{}\"'`~，。；：！？（）【】《》“”‘’、·\-_/\\]+")
 
 # 补充脱敏含空格的 Windows 路径、~/ 家目录及额外常见 Unix 根前缀（与 security_primitives 叠加生效）
 _EXTRA_ABS_PATH_RE = re.compile(
@@ -36,9 +38,15 @@ _ALLOWED_KEYS: frozenset[str] = frozenset(
         "time_regime",
         "dep_lock_verified",
         "verified_by_runner",
+        "verification_source",
         "unverified_gaps",
     }
 )
+
+
+def _normalize_gap_key(text: str) -> str:
+    """B-016：对未验证缺口文本做标点/空白归一化去重键，避免仅标点差异重复堆叠。"""
+    return _GAP_DEDUP_NORM_RE.sub("", str(text or "").strip().lower())
 
 
 def _clean_enum(raw: Any, field_name: str, allowed: tuple[str, ...], default: str = "unknown") -> str:
@@ -72,9 +80,10 @@ def _clean_gaps(raw: Any) -> list[str]:
             raise ValueError(f"fidelity.unverified_gaps[{idx}] 必须是字符串")
         pre_scrubbed = _EXTRA_ABS_PATH_RE.sub("[REDACTED]", item.strip())
         cleaned = security_primitives.scrub_text_pii_and_secrets(pre_scrubbed, max_len=MAX_GAP_LEN)
-        if not cleaned or cleaned in seen:
+        norm_key = _normalize_gap_key(cleaned)
+        if not cleaned or not norm_key or norm_key in seen:
             continue
-        seen.add(cleaned)
+        seen.add(norm_key)
         out.append(cleaned)
         if len(out) >= MAX_UNVERIFIED_GAPS:
             break
@@ -85,8 +94,9 @@ def normalize_fidelity(
     raw: Mapping[str, Any] | None,
     *,
     verified_by_runner: bool = False,
+    verification_source: str = "",
 ) -> dict[str, Any]:
-    """校验并规范化单条证据的 `fidelity` 元数据；强制由服务端参数覆盖 `verified_by_runner`。"""
+    """校验并规范化单条证据的 `fidelity` 元数据；强制由服务端参数覆盖 `verified_by_runner` 与 `verification_source`。"""
     if raw is None:
         if not verified_by_runner:
             return {}
@@ -101,13 +111,23 @@ def normalize_fidelity(
             raise ValueError(f"fidelity 包含未定义字段：{', '.join(unknown_keys)}")
         data = raw
 
+    runner_ok = bool(verified_by_runner)
+    clean_src = str(verification_source or "").strip().lower()
+    if clean_src and clean_src not in VERIFICATION_SOURCES:
+        raise ValueError(f"fidelity.verification_source 非法：{verification_source!r}")
+    if not runner_ok:
+        effective_source = "self_declared"
+    else:
+        effective_source = clean_src if clean_src in ("bandi_docker_runner", "external_probe_receipt") else "bandi_docker_runner"
+
     return {
         "data_scale": _clean_enum(data.get("data_scale"), "data_scale", DATA_SCALES),
         "surface": _clean_enum(data.get("surface"), "surface", SURFACES),
         "time_regime": _clean_enum(data.get("time_regime"), "time_regime", TIME_REGIMES),
         "dep_lock_verified": _clean_bool(data.get("dep_lock_verified"), "dep_lock_verified", default=False),
-        # 强制忽略外部自填值，仅由服务端调用点决定运行器可信度
-        "verified_by_runner": bool(verified_by_runner),
+        # 强制忽略外部自填值，仅由服务端调用点决定运行器可信度与三态溯源标识
+        "verified_by_runner": runner_ok,
+        "verification_source": effective_source,
         "unverified_gaps": _clean_gaps(data.get("unverified_gaps")),
     }
 
@@ -118,9 +138,12 @@ def validate_stored_fidelity(raw: Any) -> dict[str, Any]:
         return {}
     if not isinstance(raw, Mapping):
         raise ValueError("fidelity 必须是对象")
-    # 构造 Evidence 时保留其已由服务端核定好的 verified_by_runner 布尔值
+    # 构造 Evidence 时保留其已由服务端核定好的 verified_by_runner 与 verification_source
     runner_flag = _clean_bool(raw.get("verified_by_runner"), "verified_by_runner", default=False)
-    return normalize_fidelity(raw, verified_by_runner=runner_flag)
+    stored_src = str(raw.get("verification_source") or "").strip().lower()
+    if stored_src and stored_src not in VERIFICATION_SOURCES:
+        raise ValueError(f"fidelity.verification_source 非法：{stored_src!r}")
+    return normalize_fidelity(raw, verified_by_runner=runner_flag, verification_source=stored_src)
 
 
 def load_fidelity_compat(raw: Any) -> dict[str, Any]:
@@ -130,9 +153,12 @@ def load_fidelity_compat(raw: Any) -> dict[str, Any]:
     try:
         raw_runner = raw.get("verified_by_runner", False)
         runner_flag = raw_runner if isinstance(raw_runner, bool) else False
+        raw_src = str(raw.get("verification_source") or "").strip().lower()
+        clean_src = raw_src if raw_src in VERIFICATION_SOURCES else ""
         return normalize_fidelity(
             {k: v for k, v in raw.items() if str(k) in _ALLOWED_KEYS},
             verified_by_runner=runner_flag,
+            verification_source=clean_src,
         )
     except ValueError:
         return {}
@@ -171,6 +197,7 @@ def summarize_fidelity_gaps(evidence_items: Sequence[Mapping[str, Any]]) -> dict
     observed_surfaces: set[str] = set()
     observed_regimes: set[str] = set()
     self_declared_dims: set[str] = set()
+    verification_sources: set[str] = set()
 
     for item in valid_items:
         ev_id = str(item.get("evidence_id") or "")
@@ -182,6 +209,9 @@ def summarize_fidelity_gaps(evidence_items: Sequence[Mapping[str, Any]]) -> dict
         regime = str(fid.get("time_regime") or "unknown")
         dep_lock = bool(fid.get("dep_lock_verified", False))
         runner_ok = bool(fid.get("verified_by_runner", False))
+        v_src = str(fid.get("verification_source") or ("bandi_docker_runner" if runner_ok else "self_declared"))
+        if fid:
+            verification_sources.add(v_src)
 
         if scale != "unknown":
             observed_scales.add(scale)
@@ -212,8 +242,9 @@ def summarize_fidelity_gaps(evidence_items: Sequence[Mapping[str, Any]]) -> dict
 
         for gap in fid.get("unverified_gaps") or []:
             g = str(gap).strip()
-            if g and g not in seen_gaps:
-                seen_gaps.add(g)
+            g_key = _normalize_gap_key(g)
+            if g and g_key and g_key not in seen_gaps:
+                seen_gaps.add(g_key)
                 explicit_gaps.append(g)
 
     self_declared_only = valid_count > 0 and not has_runner_verified
@@ -243,6 +274,7 @@ def summarize_fidelity_gaps(evidence_items: Sequence[Mapping[str, Any]]) -> dict
         "observed_surfaces": sorted(observed_surfaces),
         "observed_time_regimes": sorted(observed_regimes),
         "self_declared_dimensions": sorted(self_declared_dims),
+        "verification_sources": sorted(verification_sources),
         "demo_only_evidence_ids": demo_only_ids,
         "explicit_unverified_gaps": explicit_gaps,
         "missing_dimensions": missing_dimensions,
@@ -306,6 +338,20 @@ def derive_fidelity_from_gate_report(gate_report: Mapping[str, Any]) -> dict[str
     if not (tier1.get("executed") and tier1.get("passed")) and not noncode.get("executed"):
         gaps.append("container_tests:not_passed")
 
+    has_external_probe = any(
+        _hook_state(name) == "passed"
+        for name in ("full_scale_smoke", "cold_browser_smoke")
+    ) or (
+        build_st == "passed"
+        and isinstance(hooks.get("build_dist"), Mapping)
+        and bool((hooks.get("build_dist") or {}).get("receipt_sha256"))
+    )
+    v_source = (
+        ("external_probe_receipt" if has_external_probe else "bandi_docker_runner")
+        if runner_executed
+        else "self_declared"
+    )
+
     return normalize_fidelity(
         {
             "data_scale": data_scale,
@@ -315,6 +361,7 @@ def derive_fidelity_from_gate_report(gate_report: Mapping[str, Any]) -> dict[str
             "unverified_gaps": gaps,
         },
         verified_by_runner=runner_executed,
+        verification_source=v_source,
     )
 
 
@@ -323,10 +370,12 @@ __all__ = [
     "DATA_SCALES",
     "SURFACES",
     "TIME_REGIMES",
+    "VERIFICATION_SOURCES",
     "MAX_UNVERIFIED_GAPS",
     "MAX_GAP_LEN",
     "normalize_fidelity",
     "validate_stored_fidelity",
     "load_fidelity_compat",
     "summarize_fidelity_gaps",
+    "derive_fidelity_from_gate_report",
 ]

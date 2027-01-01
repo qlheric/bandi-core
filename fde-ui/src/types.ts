@@ -541,6 +541,36 @@ export interface ReleasePreview {
   candidate: Record<string, unknown>
   /** 发布阻塞项，如 emergency_post_review_overdue:<cr_id>；非空时后端 publish 会 409 拒绝 */
   publish_blockers: string[]
+  /** B-012：过期/待办客户可见证据收敛提醒（非阻塞） */
+  publish_warnings?: string[]
+}
+
+/** B-011：GET .../pre-cutover 切服前 5 项必答门禁卡（只读） */
+export interface PreCutoverChecklistItem {
+  item_id: string
+  defect_ref: string
+  title: string
+  checked: boolean
+  waived: boolean
+  waiver_reason: string
+  evidence_ref: string
+  confirmed_by: string
+  confirmed_at: string
+}
+
+export interface PreCutoverChecklistView {
+  schema_version: string
+  engagement_id: string
+  status: 'default' | 'configured' | 'corrupt' | string
+  configured: boolean
+  version: number
+  ready_for_cutover: boolean
+  completed_count: number
+  required_count: number
+  missing_items: string[]
+  waived_items: string[]
+  items: PreCutoverChecklistItem[]
+  error?: string
 }
 
 /** POST .../portal/publish 响应（既有路由返回形状） */

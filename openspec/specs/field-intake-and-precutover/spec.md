@@ -22,7 +22,7 @@
 - **THEN** `intake_repo` MUST 在 `system_interface_candidates` 中抽出对应路由（含 `http_method`、`route_path` 与 `detected_access_mode`），且在 `apply=true` 时严守 `context_ledger` 写接口审批底线不旁路绕过
 
 ### Requirement: Defused Multi-Source Intake Radar Without SQLite Row Sampling or Hardcoded ROI
-`v2/fde/intake_radar.py` SHALL 提供净化版多源只读摸底雷达（`run_radar_data`、`run_radar_docs`、`run_discover_pack`），彻底拔除旧实验仓三项风险：SQLite 数据源仅允许只读无痕 Schema/行数/疑似 PII 列名探测（严禁 `SELECT ... LIMIT` 导出业务明细行）；`zhclean` 为可选增强（缺失时透明降级为内建纯只读画像引擎输出同构诊断卡而不报错崩溃）；立项 5 件套清除硬编码成本/ROI 假数字与单一药企假设，支持多行业预设与 4 类 SOP 文档隐患体检且全过程零明文 PII/宿主机路径泄露。
+`v2/fde/intake_radar.py` SHALL 提供净化版多源只读摸底雷达：SQLite 仅做只读无痕 Schema/行数/疑似 PII 列名探测（严禁抽样明细行），并对 `.db`/`.sqlite`/`.sqlite3` 豁免 32 MB 整文件大小上限（限定表数上限、只读 `PRAGMA` 且跳过整文件 SHA-256 读盘），仅对非 SQLite 文本数据文件保留 32 MB 上限；`zhclean` 可选平滑降级；立项 5 件套无硬编码 ROI 与明文 PII 泄露。
 
 #### Scenario: SQLite radar inspects schema only without reading or exporting row values
 - **WHEN** 对包含敏感明细行数据的 `.sqlite` 数据库执行 `run_radar_data`（且环境中未安装 `zhclean`）
@@ -36,8 +36,12 @@
 - **WHEN** 以 `industry="manufacturing_erp"` 或 `"creative_studio"` 执行 `run_discover_pack`
 - **THEN** 输出的立项 5 件套 MUST 不包含硬编码美元/百分比假 ROI 数值、明确标示 `requires_human_ard_lock=true`，且 03 模板仅保留待客户填报的参数占位结构
 
+#### Scenario: Large SQLite database over 32 MB succeeds with metadata-only read-only scan
+- **WHEN** 对体积超过 32 MB 的 `.db`/`.sqlite` 文件执行 `run_radar_data`
+- **THEN** 雷达 MUST 不触发 `file_too_large`，在不读取业务明细行且不做整文件哈希读盘的前提下完成表结构、行数与疑似 PII 列名只读画像
+
 ### Requirement: Persistent Pre-Cutover Mandatory Checklist and Four-Industry Field Rubric Skill
-系统 SHALL 为每个项目维护双模持久化的切服前必答门禁卡（`pre-cutover-checklist.json`，接入统一 HA 注册表，零新增 PG 表），内置 5 项经实战验证的必答门禁（Day-0 建库与超管幂等引导及切后真登录校验 `D-075`、禁弱口令与明文传密及首登强改密 `D-078a`、首批员工账号与上岗指引卡就绪 `D-078b`、切换脚本 Dry-Run 全段贯通验证 `D-073`、后台常驻脱离 Shell/Job Object 验证 `D-066`），支持 CLI/HTTP 读写与四态评估；同时在仓内沉淀便携 Skill 与四行业现场追问 Rubric 包供 FDE 与外部 Agent 直接复用。
+系统 SHALL 为每个项目维护双模持久化的切服前必答门禁卡（`pre-cutover-checklist.json`，内置 `D-075`/`D-078a`/`D-078b`/`D-073`/`D-066` 5 项必答门禁，支持 CLI/HTTP 读写与四态评估），内部工作台发布管理视图 MUST 展示与后端同源的只读 `Pre-Cutover 5 项门禁卡` 状态面板；仓内沉淀便携 Skill 与四行业现场追问 Rubric 包。
 
 #### Scenario: Incomplete pre-cutover checklist reports explicit blocking items
 - **WHEN** 项目仅完成部分 Pre-Cutover 门禁勾选或尚未填写并查询切服前就绪态
@@ -50,3 +54,7 @@
 #### Scenario: Four-industry interview rubric and cutover skill exist in portable skills directory
 - **WHEN** FDE 或外部强 Agent 加载 `skills/bandi-field-discovery-and-cutover/`
 - **THEN** 目录 MUST 提供完整 `SKILL.md` 与覆盖原画创意、硬件制造 ERP、传统 Java 政企与强监管金融医药四行业的现场追问与 Pre-Mortem 话术 Rubric 文档
+
+#### Scenario: Workbench AdminView renders Pre-Cutover 5-item readiness status card
+- **WHEN** FDE 打开项目发布管理视图（`AdminView`）
+- **THEN** 页面 MUST 加载并只读展示 5 项 Pre-Cutover 必答门禁状态灯与就绪结论（未填写/部分完成/全部通过/配置损坏）

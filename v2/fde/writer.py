@@ -527,6 +527,7 @@ def record_evidence(
     actor: str = "fde@local",
     fidelity: Mapping[str, Any] | None = None,
     _runner_verified: bool = False,
+    _verification_source: str = "",
 ) -> Evidence:
     """登记新证据（默认 internal；拒绝重复 ID；若已有 ARD 则校验 AC 存在并锚定 AC 内容摘要）。"""
     eid = _check_safe_id(engagement_id, "engagement_id")
@@ -543,7 +544,11 @@ def record_evidence(
     from .evidence_fidelity import normalize_fidelity
 
     try:
-        clean_fidelity = normalize_fidelity(fidelity, verified_by_runner=bool(_runner_verified))
+        clean_fidelity = normalize_fidelity(
+            fidelity,
+            verified_by_runner=bool(_runner_verified),
+            verification_source=str(_verification_source or ""),
+        )
     except ValueError as exc:
         raise FdeWriteError("invalid", str(exc)) from exc
     clean_ac_ids: list[str] = []

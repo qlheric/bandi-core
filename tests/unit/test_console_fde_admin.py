@@ -294,10 +294,11 @@ def test_release_preview_is_read_only_and_has_expected_shape(srv, data_dir) -> N
     assert r.status == 200
     payload = r.json
     assert set(payload) == {"published", "candidate_sha256", "changed", "candidate",
-                            "publish_blockers"}
+                            "publish_blockers", "publish_warnings"}
     assert payload["published"] is None
     assert payload["changed"] is True
     assert payload["publish_blockers"] == []
+    assert payload["publish_warnings"] == []
     assert len(payload["candidate_sha256"]) == 64
     assert [e["evidence_id"] for e in payload["candidate"]["evidence"]] == ["ev-client"]
     # 只读：不写指针/快照，整个数据目录字节不变

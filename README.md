@@ -1,6 +1,6 @@
 # bandi-core（班底 FDE）
 
-面向驻场交付工程师（FDE）与私有化软件交付团队的**主动式交付 Harness 与客户验收工作台**（当前版本：`v4.4.1`）。
+面向驻场交付工程师（FDE）与私有化软件交付团队的**主动式交付 Harness 与客户验收工作台**（当前版本：`v4.5.0`）。
 
 它解决一个很具体的工程问题：在金融、制造、医药、政企等私有化现场，项目不能靠“口头自测通过”和“演示库跑绿”交付。`bandi-core` 把**现场摸底、密级出口拦截、隔离容器验真、四眼复核、客户验收签认与安全切服**做成可机检的交付流水线，并通过 `bandi next`（CLI / MCP / Skill）反向驱动你本地已有的编码 Agent（Claude Code、Codex、Antigravity、DeepSeek Harness 等）按阶段推进。
 
@@ -118,7 +118,7 @@ uv run bandi up --portal-only --lan --port 18087 --no-open
 | `bandi deliver / takeover / rework` | 导入补丁提案、HITL 人工接管或异构模型升级、客户打回重修 |
 | `bandi pack-export / apply-pack` | 导出 SoD 门控可回滚补丁包；`--dry-run` 只读预检或 `--git-branch --worktree` 安全落地 |
 | `bandi init-verifier --repo <dir>` | 探测目标仓依赖/锁文件并生成非 root 验证镜像 `Dockerfile.bandi-verifier` 与 `.bandi/verify.json`（含安全 `/tmp/*` 容器环境变量） |
-| `bandi gate-branch --repo <dir>` | 断网非 root 容器分支验真（锁定 `merge-base` 旧测试、核验 `.bandi/verify.json` 与切服黑窗） |
+| `bandi gate-branch --repo <dir>` | 断网非 root 容器分支验真（锁定 `merge-base` 旧测试、核验 `.bandi/verify.json` 与切服黑窗，支持 `--record-evidence` 客观落盘受验证据） |
 | `bandi golden / shadow-diff` | 沉淀脱敏黄金用例、导入非代码试点评测包、运行 5 维盲态回归对比 |
 | `bandi feedback / review-zone` | 记录运行反馈（守 R4 禁自动重试）并经三区人审回流黄金集 |
 | `bandi pre-cutover` | 切服前必答门禁卡（Day-0 超管引导、强口令、Dry-Run 贯穿、守护就绪） |

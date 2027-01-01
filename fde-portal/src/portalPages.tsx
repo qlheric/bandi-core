@@ -609,7 +609,11 @@ export function EvidencePage({ view }: { view: EngagementView }) {
                     <td className="mono">{e.kind}</td>
                     <td className="mono break">{e.ref}</td>
                     <td className="mono">{(e.ac_ids || []).join(', ') || '—'}</td>
-                    <td className="mono" title="前 12 位">
+                    <td
+                      className="mono"
+                      title={e.sha256 ? `完整 SHA-256：${e.sha256}` : '无 SHA-256'}
+                      data-full-sha256={e.sha256 || ''}
+                    >
                       {shortSha(e.sha256)}
                     </td>
                     <td>{invalid ? <StateChip state="invalidated" label="已作废" /> : <StateChip state="valid" label="有效" />}</td>

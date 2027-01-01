@@ -1038,7 +1038,9 @@ def _compute_dirs_tree_sha256(root: Path, rel_dirs: Sequence[str]) -> str:
             continue
         for fp in sorted(p for p in dpath.rglob("*") if p.is_file() and not patch_filter.is_reparse_or_symlink(p)):
             rel_f = fp.relative_to(root.resolve()).as_posix()
-            h.update(rel_f.encode("utf-8") + b"\x00" + hashlib.sha256(fp.read_bytes()).digest() + b"\n")
+            raw_b = fp.read_bytes()
+            norm_b = raw_b.replace(b"\r\n", b"\n") if b"\x00" not in raw_b[:4096] else raw_b
+            h.update(rel_f.encode("utf-8") + b"\x00" + hashlib.sha256(norm_b).digest() + b"\n")
     return h.hexdigest()
 
 
@@ -1119,6 +1121,7 @@ def _load_trusted_receipt_json(
     *,
     receipts_dir: Path | None,
     head_sha: str = "",
+    require_head_sha: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     """严禁从候选分支快照读取回执：仅允许外部受信 receipts_dir 且强制必填 64 位 receipt_sha256。"""
     if receipts_dir is None:
@@ -1145,8 +1148,30 @@ def _load_trusted_receipt_json(
     if declared_sha != actual_sha:
         return None, "回执 receipt_sha256 校验失败（疑似篡改）"
     bound_head = str(parsed.get("head_sha") or "").strip().lower()
-    if bound_head and head_sha and bound_head != head_sha:
-        return None, f"回执绑定 head_sha ({bound_head[:12]}) 与当前候选提交 ({head_sha[:12]}) 不匹配"
+    clean_head = str(head_sha or "").strip().lower()
+    if require_head_sha:
+        if not _FULL_SHA_RE.match(bound_head):
+            return None, "回执缺少必填的 40 位小写 head_sha（拒绝未绑定提交的回执）"
+        if clean_head and bound_head != clean_head:
+            return None, f"回执绑定 head_sha ({bound_head[:12]}) 与当前候选提交 ({clean_head[:12]}) 不匹配"
+    elif bound_head and clean_head and bound_head != clean_head:
+        return None, f"回执绑定 head_sha ({bound_head[:12]}) 与当前候选提交 ({clean_head[:12]}) 不匹配"
+
+    # B-015 防伪增强：若回执声明了原始产物路径或产物摘要，必须双项齐备且磁盘实测 SHA-256 一致
+    art_rel = str(parsed.get("artifact_path") or "").strip()
+    art_sha = str(parsed.get("artifact_sha256") or "").strip().lower()
+    if art_rel or art_sha:
+        if not art_rel or not _SHA256_RE.match(art_sha):
+            return None, "回执声明产物绑定时必须同时提供合法 artifact_path 与 64 位 artifact_sha256"
+        try:
+            art_fp = _safe_snapshot_file(Path(receipts_dir), art_rel, "artifact_path")
+        except GateBranchError as exc:
+            return None, str(exc)
+        if not art_fp.is_file():
+            return None, f"回执引用的原始产物文件不存在：{art_rel}"
+        actual_art_sha = hashlib.sha256(art_fp.read_bytes()).hexdigest()
+        if actual_art_sha != art_sha:
+            return None, f"回执引用的原始产物 {art_rel} SHA-256 校验失败（疑似篡改）"
     return parsed, ""
 
 
@@ -1158,6 +1183,7 @@ def evaluate_verify_hooks(
     receipts_dir: Path | None = None,
     live_workspace: Path | None = None,
     head_sha: str = "",
+    require_head_sha: bool = False,
 ) -> dict[str, Any]:
     """执行 `.bandi/verify.json` 声明式钩子检查（强类型、零自证、零宿主机 shell 注入）。"""
     cfg = verify_config
@@ -1196,69 +1222,108 @@ def evaluate_verify_hooks(
     changed_set = {str(p).replace("\\", "/") for p in changed_paths}
     results: dict[str, dict[str, Any]] = {}
 
-    # 1) build_dist（D-074：构建产物存在性 + 新鲜度 + 可选源码树 SHA-256 防 touch 绕过）
+    # 1) build_dist（D-074 + B-009：支持快照内产物检查或外部受信 receipts_dir 构建回执核验）
     bd = hooks_cfg.get("build_dist")
     if bd is None:
         results["build_dist"] = {"status": "skipped_undeclared", "detail": "项目未声明 build_dist 钩子"}
     elif not isinstance(bd, Mapping):
         raise GateBranchError("invalid_verify_config", "hooks.build_dist 必须是对象", exit_code=1)
     else:
-        unknown_bd = sorted(str(k) for k in bd.keys() if str(k) not in {"source_dirs", "dist_dir", "required_files", "source_tree_sha256_file"})
+        unknown_bd = sorted(
+            str(k)
+            for k in bd.keys()
+            if str(k) not in {"source_dirs", "dist_dir", "required_files", "source_tree_sha256_file", "receipt_path"}
+        )
         if unknown_bd:
             raise GateBranchError("invalid_verify_config", f"build_dist 含未知字段：{', '.join(unknown_bd)}", exit_code=1)
-        dist_dir_rel = str(bd.get("dist_dir") or "").strip().replace("\\", "/").rstrip("/")
         source_dirs = [s.rstrip("/") for s in _require_str_list(bd.get("source_dirs"), "build_dist.source_dirs")]
-        req_files = _require_str_list(bd.get("required_files"), "build_dist.required_files")
-        sha_manifest_rel = str(bd.get("source_tree_sha256_file") or "").strip()
-        if not dist_dir_rel:
-            raise GateBranchError("invalid_verify_config", "build_dist 需要 dist_dir", exit_code=1)
-        dist_path = _safe_snapshot_file(snapshot_root, dist_dir_rel, "build_dist.dist_dir")
-        missing_files: list[str] = []
-        if not dist_path.is_dir():
-            missing_files.append(dist_dir_rel)
-        else:
-            for rf in req_files:
-                fp = _safe_snapshot_file(snapshot_root, rf, "build_dist.required_files")
-                if not fp.is_file() or fp.stat().st_size == 0:
-                    missing_files.append(rf)
-        stale_reason = ""
-        if not missing_files and source_dirs:
-            src_changed = any(any(p == sd or p.startswith(sd + "/") for sd in source_dirs) for p in changed_set)
-            dist_changed = any(p == dist_dir_rel or p.startswith(dist_dir_rel + "/") for p in changed_set)
-            if src_changed and not dist_changed:
-                stale_reason = f"本分支改动了源码目录 {source_dirs}，但未同步更新构建产物目录 {dist_dir_rel}"
-            elif sha_manifest_rel:
-                mf_fp = _safe_snapshot_file(snapshot_root, sha_manifest_rel, "build_dist.source_tree_sha256_file")
-                if not mf_fp.is_file():
-                    stale_reason = f"缺失构建源码摘要文件：{sha_manifest_rel}"
+        bd_receipt_rel = str(bd.get("receipt_path") or "").strip()
+        if bd_receipt_rel:
+            rec, err = _load_trusted_receipt_json(
+                bd_receipt_rel,
+                receipts_dir=receipts_dir,
+                head_sha=head_sha,
+                require_head_sha=require_head_sha,
+            )
+            if rec is None:
+                results["build_dist"] = {"status": "failed", "detail": err}
+            else:
+                st_ok = str(rec.get("status") or "").lower() == "passed"
+                dist_sha = str(rec.get("dist_sha256") or "").strip().lower()
+                rec_src_sha = str(rec.get("source_tree_sha256") or "").strip().lower()
+                actual_src_sha = _compute_dirs_tree_sha256(snapshot_root, source_dirs) if source_dirs else ""
+                src_match = (not source_dirs) or (bool(_SHA256_RE.match(rec_src_sha)) and rec_src_sha == actual_src_sha)
+                if not (st_ok and _SHA256_RE.match(dist_sha) and src_match):
+                    results["build_dist"] = {
+                        "status": "failed",
+                        "detail": (
+                            "外部构建回执校验未通过（需 status=passed、64 位 dist_sha256 且 source_tree_sha256 与当前快照源码一致）"
+                        ),
+                    }
                 else:
-                    try:
-                        mf_doc = json.loads(mf_fp.read_text(encoding="utf-8"))
-                        recorded_sha = str((mf_doc or {}).get("source_tree_sha256") or "").strip().lower()
-                    except (OSError, ValueError):
-                        recorded_sha = ""
-                    actual_sha = _compute_dirs_tree_sha256(snapshot_root, source_dirs)
-                    if not recorded_sha or recorded_sha != actual_sha:
-                        stale_reason = "构建产物内记录的 source_tree_sha256 与当前源码树摘要不一致（疑似未重新构建）"
-            elif live_workspace is not None:
-                live_dist = _safe_snapshot_file(live_workspace, dist_dir_rel, "live_dist")
-                if live_dist.is_dir():
-                    dist_mtimes = [p.stat().st_mtime for p in live_dist.rglob("*") if p.is_file()]
-                    src_mtimes: list[float] = []
-                    for sd in source_dirs:
-                        live_sd = _safe_snapshot_file(live_workspace, sd, "live_source_dir")
-                        if live_sd.is_dir():
-                            src_mtimes.extend(p.stat().st_mtime for p in live_sd.rglob("*") if p.is_file())
-                    if dist_mtimes and src_mtimes and max(src_mtimes) > max(dist_mtimes) + 1e-6:
-                        stale_reason = f"源码文件修改时间晚于 {dist_dir_rel} 构建产物（疑似运行旧包）"
-        if missing_files or stale_reason:
-            results["build_dist"] = {
-                "status": "failed",
-                "missing_files": missing_files,
-                "detail": stale_reason or f"缺失或为空的构建产物：{', '.join(missing_files)}",
-            }
+                    bound_h = str(rec.get("head_sha") or "").strip().lower()
+                    results["build_dist"] = {
+                        "status": "passed",
+                        "mode": "external_receipt",
+                        "dist_sha256": dist_sha,
+                        "source_tree_sha256": actual_src_sha,
+                        "receipt_sha256": str(rec.get("receipt_sha256") or ""),
+                        "head_sha_bound": bool(_FULL_SHA_RE.match(bound_h) and (not head_sha or bound_h == head_sha)),
+                        "detail": f"外部受信构建回执通过（dist_sha256={dist_sha[:12]}）",
+                    }
         else:
-            results["build_dist"] = {"status": "passed", "detail": f"{dist_dir_rel} 存在且新鲜度校验通过"}
+            dist_dir_rel = str(bd.get("dist_dir") or "").strip().replace("\\", "/").rstrip("/")
+            req_files = _require_str_list(bd.get("required_files"), "build_dist.required_files")
+            sha_manifest_rel = str(bd.get("source_tree_sha256_file") or "").strip()
+            if not dist_dir_rel:
+                raise GateBranchError("invalid_verify_config", "build_dist 需要 dist_dir 或 receipt_path", exit_code=1)
+            dist_path = _safe_snapshot_file(snapshot_root, dist_dir_rel, "build_dist.dist_dir")
+            missing_files: list[str] = []
+            if not dist_path.is_dir():
+                missing_files.append(dist_dir_rel)
+            else:
+                for rf in req_files:
+                    fp = _safe_snapshot_file(snapshot_root, rf, "build_dist.required_files")
+                    if not fp.is_file() or fp.stat().st_size == 0:
+                        missing_files.append(rf)
+            stale_reason = ""
+            if not missing_files and source_dirs:
+                src_changed = any(any(p == sd or p.startswith(sd + "/") for sd in source_dirs) for p in changed_set)
+                dist_changed = any(p == dist_dir_rel or p.startswith(dist_dir_rel + "/") for p in changed_set)
+                if src_changed and not dist_changed:
+                    stale_reason = f"本分支改动了源码目录 {source_dirs}，但未同步更新构建产物目录 {dist_dir_rel}"
+                elif sha_manifest_rel:
+                    mf_fp = _safe_snapshot_file(snapshot_root, sha_manifest_rel, "build_dist.source_tree_sha256_file")
+                    if not mf_fp.is_file():
+                        stale_reason = f"缺失构建源码摘要文件：{sha_manifest_rel}"
+                    else:
+                        try:
+                            mf_doc = json.loads(mf_fp.read_text(encoding="utf-8"))
+                            recorded_sha = str((mf_doc or {}).get("source_tree_sha256") or "").strip().lower()
+                        except (OSError, ValueError):
+                            recorded_sha = ""
+                        actual_sha = _compute_dirs_tree_sha256(snapshot_root, source_dirs)
+                        if not recorded_sha or recorded_sha != actual_sha:
+                            stale_reason = "构建产物内记录的 source_tree_sha256 与当前源码树摘要不一致（疑似未重新构建）"
+                elif live_workspace is not None:
+                    live_dist = _safe_snapshot_file(live_workspace, dist_dir_rel, "live_dist")
+                    if live_dist.is_dir():
+                        dist_mtimes = [p.stat().st_mtime for p in live_dist.rglob("*") if p.is_file()]
+                        src_mtimes: list[float] = []
+                        for sd in source_dirs:
+                            live_sd = _safe_snapshot_file(live_workspace, sd, "live_source_dir")
+                            if live_sd.is_dir():
+                                src_mtimes.extend(p.stat().st_mtime for p in live_sd.rglob("*") if p.is_file())
+                        if dist_mtimes and src_mtimes and max(src_mtimes) > max(dist_mtimes) + 1e-6:
+                            stale_reason = f"源码文件修改时间晚于 {dist_dir_rel} 构建产物（疑似运行旧包）"
+            if missing_files or stale_reason:
+                results["build_dist"] = {
+                    "status": "failed",
+                    "missing_files": missing_files,
+                    "detail": stale_reason or f"缺失或为空的构建产物：{', '.join(missing_files)}",
+                }
+            else:
+                results["build_dist"] = {"status": "passed", "detail": f"{dist_dir_rel} 存在且新鲜度校验通过"}
 
     # 2) dep_lock_check（D-071：支持 uv.lock/poetry.lock/package-lock.json/requirements*.txt，禁止 0 包空通过与候选自证）
     dl = hooks_cfg.get("dep_lock_check")
@@ -1338,7 +1403,12 @@ def evaluate_verify_hooks(
         if not receipt_rel:
             results["cold_browser_smoke"] = {"status": "failed", "detail": "cold_browser_smoke 已声明但缺少 receipt_path"}
         else:
-            rec, err = _load_trusted_receipt_json(receipt_rel, receipts_dir=receipts_dir, head_sha=head_sha)
+            rec, err = _load_trusted_receipt_json(
+                receipt_rel,
+                receipts_dir=receipts_dir,
+                head_sha=head_sha,
+                require_head_sha=require_head_sha,
+            )
             if rec is None:
                 results["cold_browser_smoke"] = {"status": "failed", "detail": err}
             else:
@@ -1364,11 +1434,14 @@ def evaluate_verify_hooks(
                         ),
                     }
                 else:
+                    bound_h = str(rec.get("head_sha") or "").strip().lower()
                     results["cold_browser_smoke"] = {
                         "status": "passed",
                         "first_screen_ms": float(ms),
                         "max_ms": max_ms,
                         "url_path": url_path.strip(),
+                        "receipt_sha256": str(rec.get("receipt_sha256") or ""),
+                        "head_sha_bound": bool(_FULL_SHA_RE.match(bound_h) and (not head_sha or bound_h == head_sha)),
                         "detail": f"清缓存冷开首屏 {float(ms):.1f}ms <= {max_ms:.1f}ms",
                     }
 
@@ -1384,7 +1457,12 @@ def evaluate_verify_hooks(
         if not receipt_rel:
             results["full_scale_smoke"] = {"status": "failed", "detail": "full_scale_smoke 已声明但缺少 receipt_path"}
         else:
-            rec, err = _load_trusted_receipt_json(receipt_rel, receipts_dir=receipts_dir, head_sha=head_sha)
+            rec, err = _load_trusted_receipt_json(
+                receipt_rel,
+                receipts_dir=receipts_dir,
+                head_sha=head_sha,
+                require_head_sha=require_head_sha,
+            )
             if rec is None:
                 results["full_scale_smoke"] = {"status": "failed", "detail": err}
             else:
@@ -1408,10 +1486,13 @@ def evaluate_verify_hooks(
                         "detail": f"全量镜像冒烟未达标（scale={scale}, dataset_mb={ds_mb} < {min_mb}, failed_checks={failed_cnt!r}）",
                     }
                 else:
+                    bound_h = str(rec.get("head_sha") or "").strip().lower()
                     results["full_scale_smoke"] = {
                         "status": "passed",
                         "data_scale": scale,
                         "dataset_mb": float(ds_mb),
+                        "receipt_sha256": str(rec.get("receipt_sha256") or ""),
+                        "head_sha_bound": bool(_FULL_SHA_RE.match(bound_h) and (not head_sha or bound_h == head_sha)),
                         "detail": f"全量镜像冒烟通过（{float(ds_mb):.1f} MB）",
                     }
 
@@ -1475,6 +1556,7 @@ def run_gate_branch(
     docker_test_targets: Sequence[str] = (),
     docker_timeout_s: float = patch_docker_runner.DEFAULT_DOCKER_TIMEOUT_S,
     docker_verifier: Callable[..., dict[str, Any]] | None = None,
+    require_receipt_head_sha: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """执行不可变 SHA 容器化断网非 root 分支门禁，返回结构化回执与客观 evidence_fidelity 映射。"""
@@ -1649,6 +1731,7 @@ def run_gate_branch(
             receipts_dir=receipts_dir,
             live_workspace=repo_root if not allow_dirty_worktree else None,
             head_sha=head_sha,
+            require_head_sha=bool(require_sha or require_receipt_head_sha),
         )
 
         # 8) 断网非 root 容器测试执行（merge/cutover/deploy 严禁跳过容器测试）
@@ -1771,6 +1854,80 @@ def run_gate_branch(
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
+def record_gate_branch_evidence(
+    data_dir: Path,
+    engagement_id: str,
+    gate_report: Mapping[str, Any],
+    *,
+    ac_ids: Sequence[str],
+    evidence_id: str = "",
+    visibility: str = "internal",
+    actor: str = "fde-cli@local",
+    ref: str = "",
+) -> dict[str, Any]:
+    """B-015：将通过验真的 gate-branch 报告由服务端客观派生 `_runner_verified=True` 落盘为 Evidence。"""
+    from . import writer as fde_writer
+
+    if not isinstance(gate_report, Mapping) or gate_report.get("passed") is not True:
+        raise GateBranchError("gate_not_passed", "仅允许将 passed=true 的 gate-branch 报告落盘为受验 Evidence", exit_code=2)
+    commits = gate_report.get("commits") if isinstance(gate_report.get("commits"), Mapping) else {}
+    head_sha = str(commits.get("head_sha") or "").strip().lower()
+    if not _FULL_SHA_RE.match(head_sha):
+        raise GateBranchError("invalid_commit", "gate-branch 报告缺少合法 40 位 head_sha", exit_code=2)
+
+    fid = evidence_fidelity.derive_fidelity_from_gate_report(gate_report)
+    if not fid.get("verified_by_runner"):
+        raise GateBranchError(
+            "runner_not_verified",
+            "gate-branch 报告未实际通过隔离容器测试，拒绝落盘 verified_by_runner=true 证据",
+            exit_code=2,
+        )
+
+    hooks = gate_report.get("hooks") if isinstance(gate_report.get("hooks"), Mapping) else {}
+    for hk_name in ("cold_browser_smoke", "full_scale_smoke", "build_dist"):
+        hk = hooks.get(hk_name)
+        if not isinstance(hk, Mapping) or hk.get("status") != "passed":
+            continue
+        is_receipt_backed = hk_name in ("cold_browser_smoke", "full_scale_smoke") or hk.get("mode") == "external_receipt"
+        if is_receipt_backed:
+            if not hk.get("head_sha_bound") or not _SHA256_RE.match(str(hk.get("receipt_sha256") or "")):
+                raise GateBranchError(
+                    "receipt_head_sha_required",
+                    f"外部受信回执 {hk_name} 缺少匹配当前提交的 40 位 head_sha 或有效 64 位 receipt_sha256，拒绝落盘 Evidence",
+                    exit_code=2,
+                )
+
+    clean_ac_ids = [str(x or "").strip() for x in ac_ids if str(x or "").strip()]
+    if not clean_ac_ids:
+        raise GateBranchError("invalid", "落盘 gate-branch 证据必须至少指定 1 个 --ac", exit_code=1)
+
+    canonical_bytes = json.dumps(gate_report, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    report_sha = hashlib.sha256(canonical_bytes).hexdigest()
+    ev_id = str(evidence_id or "").strip() or f"ev-gate-{head_sha[:10]}-{report_sha[:6]}"
+    ev_ref = str(ref or "").strip() or f"gate-branch:{head_sha[:12]}:{str(gate_report.get('action') or 'verify')}"
+    v_src = str(fid.get("verification_source") or "bandi_docker_runner")
+
+    try:
+        ev = fde_writer.record_evidence(
+            Path(data_dir),
+            engagement_id,
+            evidence_id=ev_id,
+            ac_ids=clean_ac_ids,
+            kind="gate_branch_verification",
+            ref=ev_ref,
+            sha256=report_sha,
+            visibility=visibility,
+            actor=actor,
+            fidelity=fid,
+            _runner_verified=True,
+            _verification_source=v_src,
+        )
+    except (fde_writer.FdeWriteError, ValueError) as exc:
+        code = str(getattr(exc, "code", "evidence_record_failed") or "evidence_record_failed")
+        raise GateBranchError(code, str(exc), exit_code=2) from None
+    return ev.as_dict()
+
+
 __all__ = [
     "CUTOVER_SCHEMA_VERSION",
     "CUTOVER_WINDOWS_FILENAME",
@@ -1792,4 +1949,5 @@ __all__ = [
     "evaluate_test_freeze",
     "evaluate_verify_hooks",
     "run_gate_branch",
+    "record_gate_branch_evidence",
 ]

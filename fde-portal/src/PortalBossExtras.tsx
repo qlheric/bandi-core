@@ -133,6 +133,12 @@ export default function PortalBossExtras({
                 ))}
               </ul>
             )}
+            {honesty.self_declared_dimensions && honesty.self_declared_dimensions.length > 0 && (
+              <div className="small dim" data-testid="portal-honesty-self-declared-note">
+                说明：以下维度目前仅由团队人工自报，尚未经班底运行器或受信探针回执验真，暂不计入已验：
+                <span className="mono">{honesty.self_declared_dimensions.join(', ')}</span>
+              </div>
+            )}
             {honesty.explicit_unverified_gaps.length > 0 && (
               <div className="small">
                 <strong>团队主动申报的未验证缺口：</strong>
@@ -144,8 +150,12 @@ export default function PortalBossExtras({
               </div>
             )}
             {!isBoss && (
-              <div className="mono small dim">
-                有效证据 {honesty.valid_evidence_count} 条 · 自动运行器实证 {honesty.runner_verified_count} 条 · 仅演示证据 {honesty.demo_only_count} 条
+              <div className="mono small dim" data-testid="portal-honesty-tech-counts">
+                客户可见有效证据 {honesty.client_valid_evidence_count ?? honesty.valid_evidence_count} 条
+                {(honesty.internal_valid_evidence_count ?? 0) > 0
+                  ? `（内部留痕 ${honesty.internal_valid_evidence_count} 条，合计 ${honesty.valid_evidence_count} 条）`
+                  : ''}
+                {' · '}运行器/探针实证 {honesty.runner_verified_count} 条 · 仅演示证据 {honesty.demo_only_count} 条
                 {honesty.observed_data_scales.length > 0 ? ` · 数据规模：${honesty.observed_data_scales.join(', ')}` : ''}
                 {honesty.observed_surfaces.length > 0 ? ` · 验证面：${honesty.observed_surfaces.join(', ')}` : ''}
               </div>
@@ -160,7 +170,7 @@ export default function PortalBossExtras({
             <table className="table">
               <thead>
                 <tr>
-                  <th>条款号</th>
+                  <th style={{ whiteSpace: 'nowrap' }}>条款号</th>
                   <th>条款目标</th>
                   <th>关联验收项与状态</th>
                   {!isBoss && <th>阶段</th>}
@@ -169,7 +179,7 @@ export default function PortalBossExtras({
               <tbody>
                 {clauses.map((cl) => (
                   <tr key={cl.clause_id}>
-                    <td className="mono">{cl.clause_id}</td>
+                    <td className="mono" style={{ whiteSpace: 'nowrap' }}>{cl.clause_id}</td>
                     <td>
                       <div>{cl.title}</div>
                       {cl.summary && <div className="small dim">{cl.summary}</div>}

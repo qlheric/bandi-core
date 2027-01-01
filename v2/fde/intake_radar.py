@@ -162,10 +162,11 @@ def _collect_safe_data_targets(source_path: Path) -> tuple[list[tuple[str, Path,
         if ext in (".sqlite", ".sqlite3", ".db"):
             if field_discovery._is_secret_named_db(src):
                 raise IntakeRadarError("sensitive_source_blocked", "拒绝扫描高敏命名数据库文件")
-        elif _is_sensitive_name(src):
-            raise IntakeRadarError("sensitive_source_blocked", "拒绝扫描高敏命名数据文件")
-        if src.stat().st_size > MAX_DATA_FILE_BYTES:
-            raise IntakeRadarError("file_too_large", f"数据文件超过安全上限 {MAX_DATA_FILE_BYTES} 字节")
+        else:
+            if _is_sensitive_name(src):
+                raise IntakeRadarError("sensitive_source_blocked", "拒绝扫描高敏命名数据文件")
+            if src.stat().st_size > MAX_DATA_FILE_BYTES:
+                raise IntakeRadarError("file_too_large", f"数据文件超过安全上限 {MAX_DATA_FILE_BYTES} 字节")
         return [(_scrub_label(src.name), src.resolve(), ext.lstrip("."))], 0, 0, 0
 
     if not src.is_dir():
@@ -220,12 +221,13 @@ def _collect_safe_data_targets(source_path: Path) -> tuple[list[tuple[str, Path,
                 if field_discovery._is_secret_named_db(fpath, rel):
                     skipped_sensitive += 1
                     continue
-            elif _is_sensitive_name(fpath) or _is_sensitive_name(resolved):
-                skipped_sensitive += 1
-                continue
-            if fsize > MAX_DATA_FILE_BYTES:
-                skipped_large += 1
-                continue
+            else:
+                if _is_sensitive_name(fpath) or _is_sensitive_name(resolved):
+                    skipped_sensitive += 1
+                    continue
+                if fsize > MAX_DATA_FILE_BYTES:
+                    skipped_large += 1
+                    continue
             found.append((_scrub_label(rel), resolved, ext.lstrip(".")))
         if len(found) >= MAX_DATA_FILES:
             break
@@ -329,6 +331,7 @@ def run_radar_data(
                     "format": "sqlite_schema_only",
                     "engine": "builtin_sqlite_schema_only",
                     "row_sampling_disabled": True,
+                    "file_size_bytes": int(schema_info.get("file_size_bytes") or 0),
                     "verdict": verdict,
                     "tables_count": int(schema_info.get("table_count") or 0),
                     "total_rows": int(schema_info.get("total_rows") or 0),

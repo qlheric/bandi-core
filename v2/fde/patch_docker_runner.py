@@ -32,6 +32,7 @@ DEFAULT_DOCKER_IMAGE = "python:3.14-slim"
 
 _SAFE_TMP_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 _SAFE_TMP_ENV_VAL_RE = re.compile(r"^/tmp(?:/[A-Za-z0-9._-]+){0,12}$")
+_SAFE_SQLITE_TMP_URL_RE = re.compile(r"^sqlite:////tmp(?:/[A-Za-z0-9._-]+){1,12}$")
 _FORBIDDEN_TMP_ENV_EXACT = frozenset(
     {
         "PATH",
@@ -93,10 +94,13 @@ def validate_container_tmp_env(
         if not isinstance(v, str):
             raise error_cls("unsafe_env", f"container_tmp_env[{key}] 必须是字符串路径")  # type: ignore[call-arg]
         val = v.strip()
-        if len(val) > 160 or ".." in val.split("/") or not _SAFE_TMP_ENV_VAL_RE.match(val):
+        is_safe_path = bool(_SAFE_TMP_ENV_VAL_RE.match(val))
+        is_safe_sqlite_url = bool(_SAFE_SQLITE_TMP_URL_RE.match(val))
+        path_parts = val[len("sqlite:///"):].split("/") if is_safe_sqlite_url else val.split("/")
+        if len(val) > 160 or ".." in path_parts or not (is_safe_path or is_safe_sqlite_url):
             raise error_cls(
                 "unsafe_env",
-                f"container_tmp_env[{key}] 仅允许指向容器内 /tmp 或 /tmp/<safe-subdir>：{val!r}",
+                f"container_tmp_env[{key}] 仅允许指向容器内 /tmp[/<safe-subdir>] 或 sqlite:////tmp/<safe-path>：{val!r}",
             )  # type: ignore[call-arg]
         out.append((key, val))
     return out

@@ -11,6 +11,7 @@ import type {
   PatrolRunRecord,
   PortfolioPatrolResult,
   PortfolioSummary,
+  PreCutoverChecklistView,
   SupportBundleResponse,
   SystemBackupDrillResponse,
   SystemIndexStatusResponse,
@@ -110,6 +111,10 @@ export async function getSystemHaStatus(): Promise<HaSystemStatus> {
 
 export async function getGovernanceTier(id: string): Promise<{ governance_tier: GovernanceTierView }> {
   return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/governance-tier`)
+}
+
+export async function getPreCutoverChecklist(id: string): Promise<{ pre_cutover: PreCutoverChecklistView }> {
+  return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/pre-cutover`)
 }
 
 export async function setGovernanceTier(

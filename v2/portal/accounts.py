@@ -1005,11 +1005,31 @@ def issue_offline_go_live_code(
         cur_sha = portal_snapshots.current_snapshot_sha(data_dir, engagement_id)
         if not cur_sha or cur_sha != snapshot_sha256:
             raise portal_snapshots.SnapshotStale()
-        portal_approvals._check_go_live_turn(
-            portal_approvals._go_live_records(data_dir, engagement_id, snapshot_sha256),
-            step,
-            clean_email,
-        )
+        # B-017：允许 FDE 为同一当前快照同时预签 business 与 risk 离线码（核验提交时仍严格保序），
+        # 但仍拒绝已驳回、已双签、已完成当前步骤或同邮箱占两步（含已批记录与未消费预签码）
+        gl_records = portal_approvals._go_live_records(data_dir, engagement_id, snapshot_sha256)
+        if any(r.decision == "rejected" for r in gl_records):
+            raise portal_approvals.ApprovalError("already_rejected", "该快照的 Go-Live 已被拒绝")
+        biz_rec = portal_approvals._first_by_step(gl_records, "business")
+        risk_rec = portal_approvals._first_by_step(gl_records, "risk")
+        if biz_rec and risk_rec:
+            raise portal_approvals.ApprovalError("already_approved", "该快照的 Go-Live 已完成双签")
+        if step == "business" and biz_rec is not None:
+            raise portal_approvals.ApprovalError("wrong_step", "当前快照的 business 步骤已完成，无需重复签发")
+        if step == "risk" and risk_rec is not None:
+            raise portal_approvals.ApprovalError("wrong_step", "当前快照的 risk 步骤已完成，无需重复签发")
+        if any(r.email == clean_email and r.step != step for r in gl_records):
+            raise portal_approvals.ApprovalError("same_email", "同一邮箱不能占据两个审批步骤")
+        other_step = "risk" if step == "business" else "business"
+        for _p, existing_code in _list_offline_codes(data_dir, engagement_id):
+            if (
+                str(existing_code.get("snapshot_sha256") or "") == snapshot_sha256
+                and str(existing_code.get("step") or "") == other_step
+                and str(existing_code.get("email") or "") == clean_email
+                and not existing_code.get("consumed_at")
+                and not existing_code.get("superseded_at")
+            ):
+                raise portal_approvals.ApprovalError("same_email", "同一邮箱不能同时持有业务与风险两步离线核验码")
         # 多操作员团队模式下阻断同一操作员同时掌管邀请链接与离线核验码
         same_custodian = False
         for inv in portal_store.iter_invites(data_dir):
