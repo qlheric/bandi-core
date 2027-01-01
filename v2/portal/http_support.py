@@ -87,22 +87,42 @@ def record_portal_redeem_result(handler: Any, data_dir: Path, *, ok: bool) -> No
 
 
 def env_flag(name: str) -> bool:
-    return str(os.environ.get(name) or "").strip() == "1"
+    """统一布尔环境变量口径（1/true/yes/on），与 exposure_guard 保持 100% 一致。"""
+    return str(os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def is_https(handler: Any) -> bool:
-    """TLS 连接直接算 HTTPS；X-Forwarded-Proto 仅在 PORTAL_TRUST_PROXY=1 时信任。"""
-    if isinstance(getattr(handler, "connection", None), ssl.SSLSocket):
+    """原生 TLS（含 ASGI scheme=https）直接算 HTTPS；X-Forwarded-Proto 仅在 PORTAL_TRUST_PROXY=1 且命中受信代理网段时信任。"""
+    if isinstance(getattr(handler, "connection", None), ssl.SSLSocket) or bool(getattr(handler, "_is_tls_scheme", False)):
         return True
     if not env_flag("PORTAL_TRUST_PROXY"):
         return False
+    from . import exposure_guard as _exp_guard
+
+    raw_proxies = str(os.environ.get(_exp_guard.PORTAL_TRUSTED_PROXIES_ENV) or "").strip()
+    non_loopback_on = env_flag(_exp_guard.PORTAL_ALLOW_NON_LOOPBACK_ENV)
+    if raw_proxies or non_loopback_on:
+        addr = getattr(handler, "client_address", None)
+        peer_ip = str(addr[0]) if addr else ""
+        peer_obj = _exp_guard._normalize_ip_obj(peer_ip)
+        nets, bad = _exp_guard.parse_trusted_proxy_networks(raw_proxies)
+        if bad or not nets or peer_obj is None or not any(peer_obj in net for net in nets):
+            return False
     proto = str(handler.headers.get("X-Forwarded-Proto") or "").strip().lower()
     return proto == "https"
 
 
 def client_ip(handler: Any) -> str:
+    """提取客户端 IP：仅当 PORTAL_TRUST_PROXY=1 且直连对端位于 PORTAL_TRUSTED_PROXIES 网段内时解析 X-Forwarded-For。"""
     addr = getattr(handler, "client_address", None)
-    return str(addr[0]) if addr else ""
+    peer = str(addr[0]) if addr else ""
+    if not peer:
+        return ""
+    headers = getattr(handler, "headers", None)
+    xff = str(headers.get("X-Forwarded-For") or "") if headers is not None else ""
+    from . import exposure_guard as _exp_guard
+
+    return _exp_guard.resolve_trusted_client_ip(peer, xff)
 
 
 def user_agent(handler: Any) -> str:

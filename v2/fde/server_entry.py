@@ -107,6 +107,11 @@ def build_parser(*, prog: str = "python -m v2.fde.server_entry") -> argparse.Arg
         help="客户门户专用监听：仅暴露 /portal/ 与 /api/portal/*，其余路径一律 404",
     )
     parser.add_argument(
+        "--allow-portal-non-loopback",
+        action="store_true",
+        help="独立非回环门户暴露开关（仅对 --portal-only 生效；须配齐 TLS/Secure Cookie/Host/Origin 安全前提）",
+    )
+    parser.add_argument(
         "--legacy-http",
         action="store_true",
         help="回退使用纯标准库 http.server 线程服务器（默认使用现代 ASGI Uvicorn 运行时）",
@@ -157,16 +162,51 @@ def main(
         data_dir = (Path.home() / ".bandi" / "var").resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
 
+    from v2.portal import exposure_guard as portal_exposure_guard
+
     allow_container_bind = str(os.environ.get(ALLOW_CONTAINER_BIND_ENV, "")).strip().lower() in (
         "1",
         "true",
         "yes",
         "on",
     )
-    is_loopback_host = args.host in ("127.0.0.1", "localhost", "::1")
-    if not is_loopback_host and not allow_container_bind:
-        print(f"起不来：FDE 服务仅允许绑定回环地址，收到：{args.host!r}", file=sys.stderr)
-        return 1
+    allow_portal_non_loopback_flag = bool(getattr(args, "allow_portal_non_loopback", False))
+    allow_portal_non_loopback_env = str(
+        os.environ.get(portal_exposure_guard.PORTAL_ALLOW_NON_LOOPBACK_ENV, "")
+    ).strip().lower() in ("1", "true", "yes", "on")
+    is_loopback_host = portal_exposure_guard.is_loopback_host(args.host)
+    exposure_check: dict[str, Any] | None = None
+
+    if not portal_only:
+        if allow_portal_non_loopback_flag:
+            print("起不来：--allow-portal-non-loopback 仅允许与 --portal-only 配合使用，禁止放宽内部工作台。", file=sys.stderr)
+            return 1
+        if not is_loopback_host and not allow_container_bind:
+            print(f"起不来：FDE 内部工作台仅允许绑定回环地址，收到：{args.host!r}", file=sys.stderr)
+            return 1
+    else:
+        # C4-F1：任何非回环 --portal-only 绑定均无条件经独立暴露守卫校验，BANDI_ALLOW_CONTAINER_BIND 不可短路绕过
+        if (not is_loopback_host) or allow_portal_non_loopback_flag or allow_portal_non_loopback_env:
+            exposure_check = portal_exposure_guard.validate_portal_exposure_config(
+                args.host,
+                portal_only=True,
+                allow_portal_non_loopback_flag=allow_portal_non_loopback_flag,
+            )
+            if not exposure_check["ok"]:
+                print("起不来：--portal-only 非回环安全暴露门禁未通过：", file=sys.stderr)
+                for err_line in exposure_check["errors"]:
+                    print(f"  - {err_line}", file=sys.stderr)
+                return 1
+
+    native_tls_cert = str((exposure_check or {}).get("certfile") or "")
+    native_tls_key = str((exposure_check or {}).get("keyfile") or "")
+    portal_non_loopback_active = bool(
+        portal_only and ((not is_loopback_host) or allow_portal_non_loopback_flag or allow_portal_non_loopback_env)
+    )
+    allow_non_loopback_bind = bool(
+        (not portal_only and allow_container_bind)
+        or (portal_only and exposure_check is not None and exposure_check.get("ok"))
+    )
 
     storage_backend = os.environ.get("BANDI_STORAGE_BACKEND", "file").strip().lower()
     allow_multi_replica = (
@@ -212,8 +252,13 @@ def main(
         except ImportError as exc:
             print(f"现代 ASGI 依赖未就绪（{exc}），自动回退标准库运行时。", file=sys.stderr)
         else:
-            asgi = fde_asgi_app.create_asgi_app(app, portal_only=portal_only)
-            base_url = f"http://{args.host}:{port}/"
+            asgi = fde_asgi_app.create_asgi_app(
+                app,
+                portal_only=portal_only,
+                portal_non_loopback=portal_non_loopback_active,
+            )
+            scheme = "https" if (native_tls_cert and native_tls_key) else "http"
+            base_url = f"{scheme}://{args.host}:{port}/"
             open_url = base_url + ("portal/" if portal_only else "fde/")
             if portal_only:
                 print(f"班底客户门户（ASGI portal-only 运行时）已启动： {open_url}", flush=True)
@@ -232,14 +277,18 @@ def main(
                 except Exception as exc:  # noqa: BLE001
                     print(f"  （浏览器未打开：{type(exc).__name__} —— 请手工打开 {open_url}）")
             try:
-                uvicorn.run(
-                    asgi,
-                    host=args.host,
-                    port=port,
-                    log_level="warning",
-                    access_log=False,
-                    timeout_graceful_shutdown=10,
-                )
+                uv_kwargs: dict[str, Any] = {
+                    "host": args.host,
+                    "port": port,
+                    "log_level": "warning",
+                    "access_log": False,
+                    "proxy_headers": False,
+                    "timeout_graceful_shutdown": 10,
+                }
+                if native_tls_cert and native_tls_key:
+                    uv_kwargs["ssl_certfile"] = native_tls_cert
+                    uv_kwargs["ssl_keyfile"] = native_tls_key
+                uvicorn.run(asgi, **uv_kwargs)
             except KeyboardInterrupt:
                 pass
             finally:
@@ -253,9 +302,23 @@ def main(
             "port": port,
             "portal_only": portal_only,
         }
-        if allow_container_bind:
+        if allow_non_loopback_bind:
             server_kwargs["allow_non_loopback"] = True
+        if portal_non_loopback_active:
+            server_kwargs["portal_non_loopback"] = True
         httpd = fde_http_app.make_fde_server(app, **server_kwargs)
+        if native_tls_cert and native_tls_key:
+            import ssl as _ssl
+
+            tls_ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+            tls_ctx.minimum_version = _ssl.TLSVersion.TLSv1_2
+            tls_ctx.load_cert_chain(certfile=native_tls_cert, keyfile=native_tls_key)
+            # do_handshake_on_connect=False：避免主接收线程被慢速 TLS 握手阻塞，由工作线程带超时完成握手
+            httpd.socket = tls_ctx.wrap_socket(
+                httpd.socket,
+                server_side=True,
+                do_handshake_on_connect=False,
+            )
     except ValueError as exc:
         print(f"起不来：{exc}", file=sys.stderr)
         return 1
@@ -264,7 +327,8 @@ def main(
         return 1
 
     bound_host, bound_port = httpd.server_address[0], httpd.server_address[1]
-    base_url = f"http://{bound_host}:{bound_port}/"
+    legacy_scheme = "https" if (native_tls_cert and native_tls_key) else "http"
+    base_url = f"{legacy_scheme}://{bound_host}:{bound_port}/"
     url = base_url + ("portal/" if portal_only else "fde/")
     if portal_only:
         print(f"班底客户门户（portal-only 独立运行时）已启动： {url}", flush=True)

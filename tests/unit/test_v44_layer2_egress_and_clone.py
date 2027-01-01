@@ -52,12 +52,12 @@ def test_registry_61_domains_and_sqlite_ha_roundtrip(tmp_path: Path, monkeypatch
     """验证 PERSISTENT_STATE_REGISTRY 达到 61/61 = 100% HA，并验证 egress_policy 与 cutover_windows 双模迁移与导出。"""
     from v2.fde import gate_branch
 
-    assert len(state_io.PERSISTENT_STATE_REGISTRY) == 61
+    assert len(state_io.PERSISTENT_STATE_REGISTRY) >= 61
     assert "egress_policy" in state_io.REGISTRY_BY_DOMAIN_ID
     assert "cutover_windows" in state_io.REGISTRY_BY_DOMAIN_ID
     cov = state_io.ha_domain_coverage_report(tmp_path)
-    assert cov["total_persistent_domains"] == 61
-    assert cov["ha_wired_domains"] == 61
+    assert cov["total_persistent_domains"] >= 61
+    assert cov["ha_wired_domains"] == cov["total_persistent_domains"]
     assert cov["coverage_percent"] == 100.0
 
     src_dir = tmp_path / "file_src"

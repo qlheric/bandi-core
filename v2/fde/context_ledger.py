@@ -39,6 +39,8 @@ FACT_CATEGORIES: tuple[str, ...] = ("terminology", "business_rule", "constraint"
 QUESTION_SEVERITIES: tuple[str, ...] = ("normal", "high")
 INTERFACE_PROTOCOLS: tuple[str, ...] = ("rest", "mcp", "sql_readonly", "file", "queue", "other")
 INTERFACE_ACCESS_MODES: tuple[str, ...] = ("read_only", "write_action")
+INTERFACE_SIDE_EFFECT_LEVELS: tuple[str, ...] = ("read_only", "append_only", "mutating_write")
+INTERFACE_RETRY_SAFETIES: tuple[str, ...] = ("safe_replay", "non_replayable", "requires_approval")
 DATA_LEVELS: tuple[str, ...] = ("L1", "L2", "L3")
 PROTOTYPE_STATUSES: tuple[str, ...] = ("draft", "reviewed", "archived")
 
@@ -104,6 +106,68 @@ def _clean_sha256(value: Any, label: str = "sha256", *, required: bool = False) 
     if text and not _SHA256_RE.match(text):
         raise ContextLedgerError("invalid", f"{label} 必须是 64 位小写十六进制 SHA-256")
     return text
+
+
+def _clean_semantic_meta(value: Any) -> dict[str, Any]:
+    """校验并规范化 business_facts 的轻量语义元数据（可选、100% 向后兼容旧记录）。"""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ContextLedgerError("invalid", "semantic_meta 必须是 JSON 对象")
+    out: dict[str, Any] = {}
+    term_key = _clean_str(value.get("term_key"), "semantic_meta.term_key", required=False, max_len=120)
+    if term_key:
+        out["term_key"] = term_key
+    aliases = _clean_str_list(value.get("aliases"), "semantic_meta.aliases", max_items=20, max_item_len=80)
+    if aliases:
+        out["aliases"] = aliases
+    formula = _clean_str(value.get("metric_formula"), "semantic_meta.metric_formula", required=False, max_len=500)
+    if formula:
+        out["metric_formula"] = formula
+    domain = _clean_str(value.get("entity_domain"), "semantic_meta.entity_domain", required=False, max_len=80)
+    if domain:
+        out["entity_domain"] = domain
+    rules = _clean_str_list(value.get("boundary_rules"), "semantic_meta.boundary_rules", max_items=20, max_item_len=240)
+    if rules:
+        out["boundary_rules"] = rules
+    return out
+
+
+def _clean_contract_meta(value: Any, *, access_mode: str) -> dict[str, Any]:
+    """校验并规范化 system_interfaces 的轻量契约元数据（含副作用等级与 R4 重放安全边界）。"""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ContextLedgerError("invalid", "contract_meta 必须是 JSON 对象")
+    out: dict[str, Any] = {}
+    method = _clean_str(value.get("http_method"), "contract_meta.http_method", required=False, max_len=16).upper()
+    if method:
+        out["http_method"] = method
+    path_pat = _clean_str(value.get("path_pattern"), "contract_meta.path_pattern", required=False, max_len=300)
+    if path_pat:
+        out["path_pattern"] = path_pat
+    in_sum = _clean_str(value.get("input_schema_summary"), "contract_meta.input_schema_summary", required=False, max_len=400)
+    if in_sum:
+        out["input_schema_summary"] = in_sum
+    out_sum = _clean_str(value.get("output_schema_summary"), "contract_meta.output_schema_summary", required=False, max_len=400)
+    if out_sum:
+        out["output_schema_summary"] = out_sum
+    owner_sys = _clean_str(value.get("owner_system"), "contract_meta.owner_system", required=False, max_len=120)
+    if owner_sys:
+        out["owner_system"] = owner_sys
+    raw_se = _clean_str(value.get("side_effect_level"), "contract_meta.side_effect_level", required=False, max_len=32).lower()
+    if raw_se:
+        if raw_se not in INTERFACE_SIDE_EFFECT_LEVELS:
+            raise ContextLedgerError("invalid", f"contract_meta.side_effect_level 必须是 {', '.join(INTERFACE_SIDE_EFFECT_LEVELS)}")
+        if access_mode == "read_only" and raw_se != "read_only":
+            raise ContextLedgerError("invalid", "read_only 接口的 side_effect_level 必须为 read_only")
+        out["side_effect_level"] = raw_se
+    raw_rs = _clean_str(value.get("retry_safety"), "contract_meta.retry_safety", required=False, max_len=32).lower()
+    if raw_rs:
+        if raw_rs not in INTERFACE_RETRY_SAFETIES:
+            raise ContextLedgerError("invalid", f"contract_meta.retry_safety 必须是 {', '.join(INTERFACE_RETRY_SAFETIES)}")
+        out["retry_safety"] = raw_rs
+    return out
 
 
 def _validate_engagement_exists(data_dir: Path, engagement_id: str) -> tuple[str, Path]:
@@ -393,6 +457,7 @@ def add_business_fact(
     statement: str,
     source_refs: Sequence[str] | str = (),
     linked_ac_ids: Sequence[str] | str = (),
+    semantic_meta: Mapping[str, Any] | None = None,
     actor: str = "fde@local",
     dedupe: bool = False,
 ) -> dict[str, Any]:
@@ -403,6 +468,7 @@ def add_business_fact(
     clean_stmt = _clean_str(statement, "statement", required=True, max_len=1500)
     clean_sources = _clean_str_list(source_refs, "source_refs")
     clean_acs = _clean_str_list(linked_ac_ids, "linked_ac_ids")
+    clean_sem = _clean_semantic_meta(semantic_meta)
     clean_actor = _clean_str(actor, "actor", required=False, max_len=160) or "fde@local"
 
     path = eng_dir / LEDGER_FILENAME
@@ -412,7 +478,7 @@ def add_business_fact(
             for row in ledger["business_facts"]:
                 if row.get("statement") == clean_stmt and row.get("status") == "active":
                     return {"business_fact": row, "idempotent": True}
-        item = {
+        item: dict[str, Any] = {
             "fact_id": _new_id("fact"),
             "category": clean_cat,
             "statement": clean_stmt,
@@ -425,6 +491,8 @@ def add_business_fact(
             "updated_at": _now_iso(),
             "updated_by": clean_actor,
         }
+        if clean_sem:
+            item["semantic_meta"] = clean_sem
         ledger["business_facts"].append(item)
         _save_locked(path, ledger)
     return {"business_fact": item, "idempotent": False}
@@ -439,6 +507,7 @@ def revise_business_fact(
     reason: str,
     source_refs: Sequence[str] | str | None = None,
     linked_ac_ids: Sequence[str] | str | None = None,
+    semantic_meta: Mapping[str, Any] | None = None,
     actor: str = "fde@local",
 ) -> dict[str, Any]:
     """订正业务事实：保留旧版为 superseded，写入新版本，并自动回查受影响 AC 触发提醒。"""
@@ -446,6 +515,7 @@ def revise_business_fact(
     clean_fid = _clean_str(fact_id, "fact_id", required=True, max_len=64)
     clean_stmt = _clean_str(new_statement, "new_statement", required=True, max_len=1500)
     clean_reason = _clean_str(reason, "reason", required=True, max_len=500)
+    clean_sem = _clean_semantic_meta(semantic_meta) if semantic_meta is not None else None
     clean_actor = _clean_str(actor, "actor", required=False, max_len=160) or "fde@local"
 
     path = eng_dir / LEDGER_FILENAME
@@ -472,7 +542,12 @@ def revise_business_fact(
             else list(target.get("linked_ac_ids") or [])
         )
         new_id = _new_id("fact")
-        new_fact = {
+        merged_sem = (
+            clean_sem
+            if clean_sem is not None
+            else (dict(target.get("semantic_meta")) if isinstance(target.get("semantic_meta"), Mapping) else {})
+        )
+        new_fact: dict[str, Any] = {
             "fact_id": new_id,
             "category": target.get("category") or "business_rule",
             "statement": clean_stmt,
@@ -486,6 +561,8 @@ def revise_business_fact(
             "updated_at": _now_iso(),
             "updated_by": clean_actor,
         }
+        if merged_sem:
+            new_fact["semantic_meta"] = merged_sem
         target["status"] = "superseded"
         target["superseded_by"] = new_id
         ledger["business_facts"].append(new_fact)
@@ -809,6 +886,7 @@ def add_system_interface(
     data_level: str = "L2",
     approval_policy: str = "",
     notes: str = "",
+    contract_meta: Mapping[str, Any] | None = None,
     actor: str = "fde@local",
     dedupe: bool = True,
 ) -> dict[str, Any]:
@@ -831,6 +909,7 @@ def add_system_interface(
             "approval_policy_required",
             "write_action 写入类业务接口必须声明明确的审批/回滚策略（approval_policy），禁止无门禁写回生产",
         )
+    clean_cmeta = _clean_contract_meta(contract_meta, access_mode=clean_mode)
     clean_notes = _clean_str(notes, "notes", required=False, max_len=800)
     clean_actor = _clean_str(actor, "actor", required=False, max_len=160) or "fde@local"
 
@@ -844,8 +923,23 @@ def add_system_interface(
                     and row.get("interface_ref") == clean_ref
                     and row.get("access_mode") == clean_mode
                 ):
+                    if clean_cmeta:
+                        existing_cm = dict(row.get("contract_meta") or {}) if isinstance(row.get("contract_meta"), Mapping) else {}
+                        for ck in ("side_effect_level", "retry_safety"):
+                            if ck in existing_cm and ck in clean_cmeta and existing_cm[ck] != clean_cmeta[ck]:
+                                raise ContextLedgerError(
+                                    "conflict",
+                                    f"接口 {clean_ref} 已声明 {ck}={existing_cm[ck]!r}，与新值 {clean_cmeta[ck]!r} 冲突",
+                                )
+                        merged_cm = {**existing_cm, **clean_cmeta}
+                        if merged_cm != existing_cm:
+                            row["contract_meta"] = merged_cm
+                            row["updated_at"] = _now_iso()
+                            row["updated_by"] = clean_actor
+                            _save_locked(path, ledger)
+                            return {"system_interface": row, "idempotent": False, "updated_contract_meta": True}
                     return {"system_interface": row, "idempotent": True}
-        item = {
+        item: dict[str, Any] = {
             "interface_id": _new_id("ifc"),
             "system_name": clean_sys,
             "interface_ref": clean_ref,
@@ -857,6 +951,8 @@ def add_system_interface(
             "recorded_at": _now_iso(),
             "recorded_by": clean_actor,
         }
+        if clean_cmeta:
+            item["contract_meta"] = clean_cmeta
         ledger["system_interfaces"].append(item)
         _save_locked(path, ledger)
     return {"system_interface": item, "idempotent": False}
@@ -1286,6 +1382,8 @@ __all__ = [
     "QUESTION_SEVERITIES",
     "INTERFACE_PROTOCOLS",
     "INTERFACE_ACCESS_MODES",
+    "INTERFACE_SIDE_EFFECT_LEVELS",
+    "INTERFACE_RETRY_SAFETIES",
     "DATA_LEVELS",
     "PROTOTYPE_STATUSES",
     "ContextLedgerError",

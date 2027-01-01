@@ -383,7 +383,7 @@ def _http_call(
         headers["X-Console-Token"] = token
     req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=20) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         return exc.code, json.loads(exc.read().decode("utf-8"))

@@ -734,6 +734,77 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_gb.add_argument("--test-target", action="append", default=[])
     p_gb.add_argument("--json", action="store_true", default=False)
 
+    p_fb = sub.add_parser("feedback", help="查看轻量语义层视图或记录/查询运行期三态反馈（严守 R4 禁自动重试）")
+    p_fb.add_argument("action", choices=("semantic-view", "record", "list"))
+    p_fb.add_argument("--engagement", required=True)
+    p_fb.add_argument("--data-dir", default="")
+    p_fb.add_argument("--layer", default="")
+    p_fb.add_argument("--outcome", default="known_failure")
+    p_fb.add_argument("--summary", default="")
+    p_fb.add_argument("--source-ref", default="")
+    p_fb.add_argument("--interface-id", default="")
+    p_fb.add_argument("--ac", default="")
+    p_fb.add_argument("--request-auto-retry", action="store_true", default=False)
+    p_fb.add_argument("--actor", default="fde-cli@local")
+    p_fb.add_argument("--json", action="store_true", default=False)
+
+    p_rz = sub.add_parser("review-zone", help="人审三区隔离（raw_zone/annotation_zone/review_zone）与黄金集回流飞轮")
+    p_rz.add_argument("action", choices=("show", "ingest", "annotate", "review", "promote"))
+    p_rz.add_argument("--engagement", required=True)
+    p_rz.add_argument("--data-dir", default="")
+    p_rz.add_argument("--layer", default="model_error")
+    p_rz.add_argument("--summary", default="")
+    p_rz.add_argument("--feedback-id", default="")
+    p_rz.add_argument("--source-ref", default="")
+    p_rz.add_argument("--ac", default="")
+    p_rz.add_argument("--sample-id", default="")
+    p_rz.add_argument("--annotation-id", default="")
+    p_rz.add_argument("--review-id", default="")
+    p_rz.add_argument("--root-cause", default="")
+    p_rz.add_argument("--expected-behavior", default="")
+    p_rz.add_argument("--target-path", default=".bandi/candidate-output.json")
+    p_rz.add_argument("--assertions-file", default="")
+    p_rz.add_argument("--category", default="golden_core")
+    p_rz.add_argument("--decision", default="approved")
+    p_rz.add_argument("--comment", default="")
+    p_rz.add_argument("--actor", default="fde-cli@local")
+    p_rz.add_argument("--json", action="store_true", default=False)
+
+    p_as = sub.add_parser("autostart", help="无管理员权限跨平台用户级开机自启与脱离 Shell 看门狗（解 D-066）")
+    p_as.add_argument("action", choices=("install", "uninstall", "status", "dry-run"))
+    p_as.add_argument("--role", default="console", choices=("console", "portal"))
+    p_as.add_argument("--data-dir", default="")
+    p_as.add_argument("--host", default="127.0.0.1")
+    p_as.add_argument("--port", type=int, default=None)
+    p_as.add_argument("--startup-dir", default="")
+    p_as.add_argument("--platform", default="")
+    p_as.add_argument("--json", action="store_true", default=False)
+
+    p_rd = sub.add_parser("radar", help="拔雷净化版多源只读摸底雷达（零 SQLite 抽样 / zhclean 可选 / 多行业立项 5 件套）")
+    p_rd.add_argument("action", choices=("data", "docs", "pack"))
+    p_rd.add_argument("--source", default="")
+    p_rd.add_argument("--interview", default="")
+    p_rd.add_argument("--out", default="")
+    p_rd.add_argument("--preset", default="general")
+    p_rd.add_argument("--zhclean-exe", default="")
+    p_rd.add_argument("--customer", default="客户")
+    p_rd.add_argument("--title", default="交付项目")
+    p_rd.add_argument("--engagement", default="eng-draft")
+    p_rd.add_argument("--industry", default="general")
+    p_rd.add_argument("--data-level", default="L2")
+    p_rd.add_argument("--data-radar", default="")
+    p_rd.add_argument("--docs-radar", default="")
+    p_rd.add_argument("--json", action="store_true", default=False)
+
+    p_pc = sub.add_parser("pre-cutover", help="查看或签认项目切服前必答门禁卡（D-075/D-078/D-073/D-066）")
+    p_pc.add_argument("action", choices=("show", "set"))
+    p_pc.add_argument("--engagement", required=True)
+    p_pc.add_argument("--data-dir", default="")
+    p_pc.add_argument("--items-file", default="")
+    p_pc.add_argument("--role", default="")
+    p_pc.add_argument("--actor", default="fde-cli@local")
+    p_pc.add_argument("--json", action="store_true", default=False)
+
     p_fde = sub.add_parser("fde", help="转发至班底 FDE 交付主干子命令（懒加载，零全仓导入开销）")
     p_fde.add_argument("fde_args", nargs=argparse.REMAINDER, help="传给 scripts/fde.py 的子命令与参数")
 
@@ -791,6 +862,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             "gate-branch": bandi_cli_layer2.cmd_gate_branch,
         }
         return l2_handlers[args.command](args, _default_data_dir)
+    if args.command in ("feedback", "review-zone", "autostart", "radar", "pre-cutover"):
+        from v2 import bandi_cli_layer3
+
+        l3_handlers = {
+            "feedback": bandi_cli_layer3.cmd_feedback,
+            "review-zone": bandi_cli_layer3.cmd_review_zone,
+            "autostart": bandi_cli_layer3.cmd_autostart,
+            "radar": bandi_cli_layer3.cmd_radar,
+            "pre-cutover": bandi_cli_layer3.cmd_pre_cutover,
+        }
+        return l3_handlers[args.command](args, _default_data_dir)
     return 1
 
 

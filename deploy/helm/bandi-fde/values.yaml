@@ -72,8 +72,12 @@ config:
   ssoIssuer: "https://idp.internal.example"
   ssoAudience: "bandi-fde-console"
   portalPublicBaseUrl: "https://portal.customer.example"
+  portalAllowNonLoopback: "1"
   portalCookieSecure: "1"
   portalTrustProxy: "1"
+  portalTrustedProxies: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32"
+  portalAllowedHosts: "portal.customer.example"
+  portalAllowedOrigins: "https://portal.customer.example"
 
 console:
   replicas: 2

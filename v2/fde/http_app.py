@@ -560,6 +560,12 @@ class FdeHandler(BaseHTTPRequestHandler):
                 and parts[:3] == ["api", "fde", "engagements"]
                 and parts[4] == "trail-reviews"
             )
+            is_review_zone_review_route = (
+                method == "POST"
+                and len(parts) == 6
+                and parts[:3] == ["api", "fde", "engagements"]
+                and parts[4:] == ["review-zones", "review"]
+            )
             is_readonly_diagnostic_post = (
                 method == "POST"
                 and (
@@ -572,7 +578,7 @@ class FdeHandler(BaseHTTPRequestHandler):
                 )
             )
             if not actor.can_write and not (
-                ((is_ac_review_route or is_trail_review_route) and actor.role == "reviewer")
+                ((is_ac_review_route or is_trail_review_route or is_review_zone_review_route) and actor.role == "reviewer")
                 or is_readonly_diagnostic_post
             ):
                 self.app.get_write_log().append(
@@ -963,6 +969,36 @@ class FdeHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _enforce_portal_exposure(self, method: str, path: str) -> bool:
+        """统一执行 --portal-only 运行时 Host/Origin/受信代理 HTTPS 守卫（GET 与写路径共用）。"""
+        if not getattr(self.server, "portal_only", False):
+            return True
+        import ssl as _ssl
+        from v2.portal import exposure_guard as portal_exposure_guard
+
+        peer_addr = getattr(self, "client_address", None)
+        is_tls = isinstance(getattr(self, "connection", None), _ssl.SSLSocket) or bool(getattr(self, "_is_tls_scheme", False))
+        ok_hdr, st_hdr, code_hdr, msg_hdr = portal_exposure_guard.validate_portal_request_headers(
+            method,
+            str(self.headers.get("Host") or ""),
+            str(self.headers.get("Origin") or ""),
+            str(self.headers.get("Referer") or ""),
+            portal_only=True,
+            force_non_loopback=bool(getattr(self.server, "portal_non_loopback", False)),
+            host_headers=self.headers.get_all("Host") or [],
+            origin_headers=self.headers.get_all("Origin") or [],
+            referer_headers=self.headers.get_all("Referer") or [],
+            peer_ip=str(peer_addr[0]) if peer_addr else "",
+            x_forwarded_proto=str(self.headers.get("X-Forwarded-Proto") or ""),
+            is_native_tls=is_tls,
+            path=path,
+        )
+        if not ok_hdr:
+            self.close_connection = True
+            self._send_coded_error(st_hdr, code_hdr, msg_hdr)
+            return False
+        return True
+
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
         tracker = getattr(self.server, "track_active_request", None)
         if callable(tracker):
@@ -980,6 +1016,8 @@ class FdeHandler(BaseHTTPRequestHandler):
         parts = [part for part in parsed.path.split("/") if part != ""]
 
         try:
+            if not self._enforce_portal_exposure("GET", parsed.path):
+                return
             if portal_http_mod.is_portal_api(parsed.path):
                 portal_http_mod.handle_get(self)
                 return
@@ -1319,6 +1357,8 @@ class FdeHandler(BaseHTTPRequestHandler):
             self._send_coded_error(400, "bad_request", "非规范请求目标")
             return
         parts = [part for part in parsed.path.split("/") if part != ""]
+        if not self._enforce_portal_exposure(method, parsed.path):
+            return
         if portal_http_mod.is_portal_api(parsed.path):
             portal_http_mod.handle_write(self, method)
             return
@@ -1413,19 +1453,21 @@ def make_fde_server(
     port: int = DEFAULT_PORT,
     portal_only: bool = False,
     allow_non_loopback: bool = False,
+    portal_non_loopback: bool = False,
     max_workers: int | None = None,
     request_timeout_s: float | None = None,
 ) -> http_runtime_mod.BoundedConsoleHTTPServer:
     """构造独立 FDE + Portal 服务器（不自动启动）。"""
-    allowed_hosts = (
-        ("127.0.0.1", "localhost", "::1", "0.0.0.0")
-        if allow_non_loopback
-        else ("127.0.0.1", "localhost", "::1")
-    )
-    if host not in allowed_hosts:
+    from v2.portal import exposure_guard as portal_exposure_guard
+
+    if allow_non_loopback:
+        clean_host = str(host or "").strip()
+        if not clean_host or any(ch.isspace() for ch in clean_host):
+            raise ValueError(f"非法的监听地址：{host!r}")
+    elif not portal_exposure_guard.is_loopback_host(host):
         raise ValueError(f"FDE 服务仅允许绑定回环地址，收到：{host!r}")
     checked = validate_port(port)
-    return http_runtime_mod.BoundedConsoleHTTPServer(
+    srv = http_runtime_mod.BoundedConsoleHTTPServer(
         (host, checked),
         FdeHandler,
         app,
@@ -1433,6 +1475,8 @@ def make_fde_server(
         max_workers=max_workers,
         request_timeout_s=request_timeout_s,
     )
+    srv.portal_non_loopback = bool(portal_non_loopback)  # type: ignore[attr-defined]
+    return srv
 
 
 __all__ = [

@@ -129,6 +129,10 @@ PERSISTENT_STATE_REGISTRY: tuple[StateDomainSpec, ...] = (
     # v4.4 Change 3：代码出口策略与切服黑窗（61/61 = 100% 零共享盘 HA，0 新增 PG 表）
     StateDomainSpec("egress_policy", "v2.fde.egress_guard", "egress_policy", "json_doc", "engagement", "egress-policy.json"),
     StateDomainSpec("cutover_windows", "v2.fde.gate_branch", "cutover_windows", "json_doc", "engagement", "cutover-windows.json"),
+    # v4.4 Change 4：运行期三态反馈流、人审三区隔离飞轮与切服前必答门禁卡（64/64 = 100% 零共享盘 HA，0 新增 PG 表）
+    StateDomainSpec("runtime_feedback", "v2.fde.semantics_feedback", "runtime_feedback", "jsonl_stream", "engagement", "feedback/runtime-feedback.jsonl"),
+    StateDomainSpec("human_review_zones", "v2.fde.semantics_feedback", "human_review_zones", "json_doc", "engagement", "feedback/human-review-zones.json"),
+    StateDomainSpec("pre_cutover_checklist", "v2.fde.pre_cutover", "pre_cutover_checklist", "json_doc", "engagement", "pre-cutover-checklist.json"),
 )
 
 REGISTRY_BY_DOMAIN_ID: Mapping[str, StateDomainSpec] = {

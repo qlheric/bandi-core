@@ -61,7 +61,8 @@ services:
     ports:
       - "${PORTAL_BIND_ADDR:-127.0.0.1}:18087:18087"
     environment:
-      BANDI_ALLOW_CONTAINER_BIND: "1"
+      PORTAL_ALLOW_NON_LOOPBACK: "${PORTAL_ALLOW_NON_LOOPBACK:-1}"
+      PORTAL_PUBLIC_BASE_URL: "${PORTAL_PUBLIC_BASE_URL:-https://portal.customer.example}"
       PORTAL_SMTP_HOST: "${PORTAL_SMTP_HOST:-}"
       PORTAL_SMTP_PORT: "${PORTAL_SMTP_PORT:-465}"
       PORTAL_SMTP_USER: "${PORTAL_SMTP_USER:-}"
@@ -70,8 +71,11 @@ services:
       PORTAL_SMTP_TLS: "${PORTAL_SMTP_TLS:-ssl}"
       PORTAL_SCANNER_CMD: "${PORTAL_SCANNER_CMD:-}"
       PORTAL_FEISHU_WEBHOOK_URL: "${PORTAL_FEISHU_WEBHOOK_URL:-}"
-      PORTAL_COOKIE_SECURE: "${PORTAL_COOKIE_SECURE:-}"
-      PORTAL_TRUST_PROXY: "${PORTAL_TRUST_PROXY:-}"
+      PORTAL_COOKIE_SECURE: "${PORTAL_COOKIE_SECURE:-1}"
+      PORTAL_TRUST_PROXY: "${PORTAL_TRUST_PROXY:-1}"
+      PORTAL_TRUSTED_PROXIES: "${PORTAL_TRUSTED_PROXIES:-127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+      PORTAL_ALLOWED_HOSTS: "${PORTAL_ALLOWED_HOSTS:-portal.customer.example}"
+      PORTAL_ALLOWED_ORIGINS: "${PORTAL_ALLOWED_ORIGINS:-https://portal.customer.example}"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18087/portal/healthz', timeout=3)"]
       interval: 30s

@@ -55,7 +55,9 @@ GOLDEN_SOURCE_TYPES: tuple[str, ...] = (
     "field_discovery_conflict",
     "sla_log_anomaly",
     "noncode_pilot",
+    "human_review_flywheel",
 )
+PROTECTED_GOLDEN_SOURCE_TYPES: frozenset[str] = frozenset({"human_review_flywheel"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_REL_TARGET_RE = re.compile(r"^[A-Za-z0-9._/\-]{1,200}$")
 _PORTAL_PATCH_DISPLAY_LIMIT = 20
@@ -432,6 +434,7 @@ def create_golden_case(
     category: str = "",
     pilot_suite_id: str = "",
     actor: str = "fde@local",
+    _allow_protected_source: bool = False,
 ) -> dict[str, Any]:
     """创建（或按规范化语义指纹幂等复用）一条带密码学防篡改指纹的黄金评测用例。"""
     try:
@@ -443,6 +446,11 @@ def create_golden_case(
     clean_source_type = _clean_text(source_type or "manual", "source_type", required=True, max_len=48, scrub=False).lower()
     if clean_source_type not in GOLDEN_SOURCE_TYPES:
         raise GoldenEvalError("invalid", f"source_type 必须是 {', '.join(GOLDEN_SOURCE_TYPES)}")
+    if clean_source_type in PROTECTED_GOLDEN_SOURCE_TYPES and not _allow_protected_source:
+        raise GoldenEvalError(
+            "protected_source_type",
+            f"source_type={clean_source_type!r} 为受保护人审回流来源，严禁经通用创建入口伪造，请走三区四眼复核晋升链路",
+        )
     clean_title = _clean_text(title, "title", required=True, max_len=160)
     clean_desc = _clean_text(description, "description", required=False, max_len=600)
     clean_ref = _clean_text(source_ref, "source_ref", required=False, max_len=160)

@@ -43,6 +43,37 @@ _INTERFACE_HINT_RE = re.compile(
     r"(?:openapi|swagger|mcp|routes?|endpoints?|api[_-]?spec|graphql|schema\.json)",
     re.IGNORECASE,
 )
+_CODE_ROUTE_EXTS: frozenset[str] = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".java"})
+_FASTAPI_ROUTE_RE = re.compile(
+    r"""@\s*[A-Za-z_][A-Za-z0-9_.]*\.(get|post|put|patch|delete|options|head|api_route|route)\(\s*["'](/[^"'\s]{0,180})["']""",
+    re.IGNORECASE,
+)
+_EXPRESS_ROUTE_RE = re.compile(
+    r"""\b(?:app|router|api|server|hono|v\d+)\.(get|post|put|patch|delete|all)\(\s*["'](/[^"'\s]{0,180})["']""",
+    re.IGNORECASE,
+)
+_SPRING_ROUTE_RE = re.compile(
+    r"""@(Get|Post|Put|Patch|Delete|Request)Mapping\(\s*(?:(?:value|path)\s*=\s*)?["'](/[^"'\s]{0,180})["']""",
+)
+_FRONTEND_EXTS: frozenset[str] = frozenset({".ts", ".tsx", ".js", ".jsx", ".vue", ".mjs", ".cjs"})
+_BACKEND_EXTS: frozenset[str] = frozenset({".py", ".rs", ".go", ".java", ".kt"})
+_SUPPLEMENT_SYMBOL_RES: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
+    "frontend": (
+        ("fn", re.compile(r"^\s*export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)")),
+        ("class", re.compile(r"^\s*export\s+(?:default\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)")),
+        ("interface", re.compile(r"^\s*export\s+interface\s+([A-Za-z_$][A-Za-z0-9_$]*)")),
+        ("type", re.compile(r"^\s*export\s+type\s+([A-Za-z_$][A-Za-z0-9_$]*)")),
+        ("component", re.compile(r"^\s*export\s+(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\(|[A-Za-z_$][A-Za-z0-9_$]*\s*=>)")),
+        ("fn", re.compile(r"^\s*(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)")),
+    ),
+    "backend": (
+        ("def", re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)")),
+        ("class", re.compile(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)")),
+        ("fn", re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)")),
+        ("func", re.compile(r"^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)")),
+        ("class", re.compile(r"^\s*(?:public\s+|protected\s+)?(?:final\s+|abstract\s+)?(?:class|interface|record)\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    ),
+}
 
 # 跨文档口径/SLA/阈值确定性冲突提取规则（纯静态正则，零 LLM 幻觉）
 _CONFLICT_TOPIC_SPECS: tuple[tuple[str, str, re.Pattern[str], re.Pattern[str]], ...] = (
@@ -441,17 +472,193 @@ def _detect_sop_conflicts(claims: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return conflicts[:20]
 
 
+def _extract_code_api_routes(rel_posix: str, suffix_low: str, text: str) -> list[dict[str, Any]]:
+    """纯正则静态提取 FastAPI/Flask/Express/Spring 路由候选（零代码执行，绝不绕过写接口审批门禁）。"""
+    patterns: tuple[re.Pattern[str], ...]
+    if suffix_low == ".py":
+        patterns = (_FASTAPI_ROUTE_RE,)
+    elif suffix_low == ".java":
+        patterns = (_SPRING_ROUTE_RE,)
+    else:
+        patterns = (_EXPRESS_ROUTE_RE,)
+
+    routes: list[dict[str, Any]] = []
+    seen_local: set[tuple[str, str]] = set()
+    for lineno, raw_line in enumerate(text.splitlines()[:1500], start=1):
+        line = raw_line.strip()
+        if not line or line.startswith(("#", "//", "*")):
+            continue
+        for pat in patterns:
+            for match in pat.finditer(line):
+                verb_raw = match.group(1).strip().upper()
+                route_path = match.group(2).strip()
+                if verb_raw in ("API_ROUTE", "ROUTE", "REQUEST", "ALL"):
+                    http_method = "ROUTE"
+                else:
+                    http_method = verb_raw
+                key = (http_method, route_path)
+                if key in seen_local:
+                    continue
+                seen_local.add(key)
+                is_read = http_method in ("GET", "HEAD", "OPTIONS")
+                routes.append(
+                    {
+                        "http_method": http_method,
+                        "route_path": route_path,
+                        "source_file": rel_posix,
+                        "line": lineno,
+                        "detected_access_mode": "read_only" if is_read else "write_action_candidate",
+                        "requires_approval_policy": not is_read,
+                    }
+                )
+    return routes
+
+
+def _language_family_for_ext(ext: str) -> str:
+    low = ext.lower()
+    if low in _FRONTEND_EXTS:
+        return "frontend"
+    if low in _BACKEND_EXTS:
+        return "backend"
+    return "other"
+
+
+def filter_readonly_interface_candidates(
+    candidates: list[dict[str, Any]],
+    *,
+    limit: int = 25,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """统一分流只读接口候选与需审批写路由候选，确保写路由绝不被误登记为 read_only 且不挤占只读名额。"""
+    readonly: list[dict[str, Any]] = []
+    write_candidates: list[dict[str, Any]] = []
+    for ifc in candidates:
+        if not isinstance(ifc, dict):
+            continue
+        if bool(ifc.get("requires_approval_policy")) or str(ifc.get("detected_access_mode") or "") == "write_action_candidate":
+            write_candidates.append(ifc)
+        else:
+            readonly.append(ifc)
+    return readonly[:limit], write_candidates
+
+
+def build_readonly_interface_contract_meta(ifc: dict[str, Any]) -> dict[str, Any] | None:
+    """为代码静态抽出的只读路由构造标准 contract_meta（供 repo_intake 与 field_discovery 共享）。"""
+    if not ifc.get("route_path"):
+        return None
+    return {
+        "http_method": str(ifc.get("http_method") or "GET"),
+        "path_pattern": str(ifc.get("route_path") or ""),
+        "side_effect_level": "read_only",
+        "retry_safety": "safe_replay",
+    }
+
+
+def _extract_vue_script_text(text: str) -> str:
+    blocks = re.findall(r"<script\b[^>]*>([\s\S]*?)</script>", text, flags=re.IGNORECASE)
+    return "\n".join(blocks)
+
+
+def _supplement_balanced_symbols(
+    root: Path,
+    existing_symbols: list[dict[str, Any]],
+    *,
+    per_ext_floor: int = 60,
+    max_files: int = 5000,
+    max_total_bytes: int = 8 * 1024 * 1024,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """D-007 根治：按实际存在的代码扩展名逐类补扫符号（含 Vue script 块 + 总字节上限），返回诚实均衡标记。"""
+    from . import local_readonly_tools as _lrt
+
+    tracked_exts = _FRONTEND_EXTS | _BACKEND_EXTS
+    seen_keys: set[tuple[str, int, str]] = {
+        (str(s.get("path") or ""), int(s.get("line") or 0), str(s.get("name") or ""))
+        for s in existing_symbols
+    }
+    ext_counts: dict[str, int] = {}
+    for s in existing_symbols:
+        ext = Path(str(s.get("path") or "")).suffix.lower()
+        if ext:
+            ext_counts[ext] = ext_counts.get(ext, 0) + 1
+
+    # 先按扩展名收集存在的代码文件（受 max_files 限制）
+    files_by_ext: dict[str, list[tuple[Path, str]]] = {}
+    seen_files = 0
+    for fpath, rel in _lrt._iter_safe_workspace_files(root):
+        if seen_files >= max_files:
+            break
+        ext = Path(rel).suffix.lower()
+        if ext not in tracked_exts:
+            continue
+        seen_files += 1
+        files_by_ext.setdefault(ext, []).append((fpath, rel))
+
+    added: list[dict[str, Any]] = []
+    extra_files_scanned = 0
+    bytes_read = 0
+    byte_cap_hit = False
+    for ext, file_list in sorted(files_by_ext.items()):
+        if ext_counts.get(ext, 0) >= per_ext_floor:
+            continue
+        fam = _language_family_for_ext(ext)
+        pats = _SUPPLEMENT_SYMBOL_RES.get(fam, ())
+        for fpath, rel in file_list:
+            if ext_counts.get(ext, 0) >= per_ext_floor:
+                break
+            try:
+                fsize = int(fpath.stat().st_size)
+                if fsize > 512 * 1024:
+                    continue
+                if bytes_read + fsize > max_total_bytes:
+                    byte_cap_hit = True
+                    break
+                text = fpath.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            bytes_read += fsize
+            extra_files_scanned += 1
+            scan_text = _extract_vue_script_text(text) if ext == ".vue" else text
+            for lineno, line in enumerate(scan_text.splitlines()[:1200], start=1):
+                for kind, pat in pats:
+                    m = pat.match(line)
+                    if not m:
+                        continue
+                    sym_name = m.group(1)
+                    key = (rel, lineno, sym_name)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        added.append({"path": rel, "line": lineno, "kind": kind, "name": sym_name})
+                        ext_counts[ext] = ext_counts.get(ext, 0) + 1
+                    break
+                if ext_counts.get(ext, 0) >= per_ext_floor:
+                    break
+        if byte_cap_hit:
+            break
+
+    present_families = {_language_family_for_ext(e) for e in files_by_ext}
+    fam_totals: dict[str, int] = {}
+    for e, cnt in ext_counts.items():
+        f = _language_family_for_ext(e)
+        fam_totals[f] = fam_totals.get(f, 0) + cnt
+    balanced = (not byte_cap_hit) and all(fam_totals.get(f, 0) > 0 for f in present_families if f in ("frontend", "backend"))
+    return list(existing_symbols) + added, extra_files_scanned, balanced
+
+
 def _summarize_code_symbols(root: Path, *, max_files: int) -> dict[str, Any]:
-    """优先调用 Rust `bandi-edge v3.0` 多核引擎提取代码符号并聚合摘要（缺失无缝回退 Python）。"""
+    """优先调用 Rust `bandi-edge v3.0` 多核引擎提取代码符号，并按扩展名均衡补扫防止前端/多语言 0 符号（D-007）。"""
+    cap_files = max(100, min(int(max_files), 20_000))
     sym_res = edge_bridge.list_symbols_fast(
         root,
-        max_files=max(100, min(int(max_files), 20_000)),
-        max_symbols=1000,
+        max_files=cap_files,
+        max_symbols=2000,
     )
-    symbols = list(sym_res.get("symbols") or [])
+    raw_symbols = list(sym_res.get("symbols") or [])
+    symbols, extra_files, coverage_balanced = _supplement_balanced_symbols(
+        root, raw_symbols, per_ext_floor=60, max_files=cap_files
+    )
     by_kind: dict[str, int] = {}
     by_file: dict[str, int] = {}
     by_ext: dict[str, int] = {}
+    by_family: dict[str, int] = {"backend": 0, "frontend": 0, "other": 0}
     for s in symbols:
         kind = str(s.get("kind") or "symbol")
         rel = str(s.get("path") or "")
@@ -460,24 +667,42 @@ def _summarize_code_symbols(root: Path, *, max_files: int) -> dict[str, Any]:
             by_file[rel] = by_file.get(rel, 0) + 1
             ext = Path(rel).suffix.lower() or "other"
             by_ext[ext] = by_ext.get(ext, 0) + 1
+            fam = _language_family_for_ext(ext)
+            by_family[fam] = by_family.get(fam, 0) + 1
     top_files = [
         {"path": p, "symbol_count": cnt}
         for p, cnt in sorted(by_file.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
     ]
-    sample_symbols = [
-        {
-            "path": str(s.get("path") or ""),
-            "line": int(s.get("line") or 0),
-            "kind": str(s.get("kind") or ""),
-            "name": str(s.get("name") or ""),
-        }
-        for s in symbols[:25]
-    ]
+    sample_symbols: list[dict[str, Any]] = []
+    seen_sample: set[tuple[str, int, str]] = set()
+    for target_fam in ("backend", "frontend", "other"):
+        taken = 0
+        for s in symbols:
+            rel = str(s.get("path") or "")
+            if _language_family_for_ext(Path(rel).suffix) != target_fam:
+                continue
+            key = (rel, int(s.get("line") or 0), str(s.get("name") or ""))
+            if key in seen_sample:
+                continue
+            seen_sample.add(key)
+            sample_symbols.append(
+                {
+                    "path": rel,
+                    "line": int(s.get("line") or 0),
+                    "kind": str(s.get("kind") or ""),
+                    "name": str(s.get("name") or ""),
+                }
+            )
+            taken += 1
+            if taken >= 12 or len(sample_symbols) >= 25:
+                break
     return {
         "engine": str(sym_res.get("engine") or "python_fallback"),
-        "files_scanned": int(sym_res.get("files_scanned") or 0),
-        "symbol_count": int(sym_res.get("symbol_count") or len(symbols)),
+        "files_scanned": max(int(sym_res.get("files_scanned") or 0), extra_files),
+        "symbol_count": len(symbols),
         "truncated": bool(sym_res.get("truncated", False)),
+        "coverage_balanced": coverage_balanced,
+        "by_language_family": by_family,
         "by_kind": dict(sorted(by_kind.items())),
         "by_extension": dict(sorted(by_ext.items())),
         "top_files": top_files,
@@ -486,13 +711,32 @@ def _summarize_code_symbols(root: Path, *, max_files: int) -> dict[str, Any]:
 
 
 def _is_priority_doc(rel_posix: str, name_low: str) -> bool:
-    if name_low.startswith(("readme", "prd", "ard", "spec", "changelog", "architecture", "design")):
+    if name_low.startswith(
+        (
+            "readme",
+            "prd",
+            "ard",
+            "spec",
+            "changelog",
+            "architecture",
+            "design",
+            "agents",
+            "claude",
+            "handoff",
+            "brief",
+            "runbook",
+            "sop",
+            "contract",
+            "sow",
+            "playbook",
+        )
+    ):
         return True
     parts_low = [p.lower() for p in Path(rel_posix).parts]
     if "openspec" in parts_low and name_low in ("spec.md", "proposal.md", "design.md"):
         return True
-    # 兼容标准 SDD 文档布局：docs/PRD.md、docs/specs/F001-*/{spec,plan,tasks}.md、docs/architecture/、docs/verification/
-    if parts_low and parts_low[0] == "docs" and len(parts_low) <= 4:
+    # D-007：覆盖 docs/、briefs/、handoff/、sops/、specs/、runbooks/、contracts/ 标准协作与交付文档布局
+    if parts_low and parts_low[0] in ("docs", "briefs", "handoff", "handoffs", "sops", "specs", "runbooks", "contracts") and len(parts_low) <= 5:
         return True
     return False
 
@@ -531,7 +775,7 @@ def intake_repo(
     ard_ac_drafts: list[dict[str, str]] = []
     evidence_drafts: list[dict[str, Any]] = []
     external_receipt_candidates: list[dict[str, Any]] = []
-    system_interface_candidates: list[dict[str, str]] = []
+    system_interface_candidates: list[dict[str, Any]] = []
     open_questions_draft: list[str] = []
     doc_claims: list[dict[str, Any]] = []
 
@@ -715,7 +959,7 @@ def intake_repo(
                 continue
 
             if suffix_low in (".yaml", ".yml") and _INTERFACE_HINT_RE.search(rel_posix):
-                if rel_posix not in seen_interfaces and len(system_interface_candidates) < 15:
+                if rel_posix not in seen_interfaces and len(system_interface_candidates) < 60:
                     seen_interfaces.add(rel_posix)
                     proto = "mcp" if "mcp" in rel_posix.lower() else "rest"
                     system_interface_candidates.append(
@@ -724,9 +968,52 @@ def intake_repo(
                             "interface_ref": rel_posix,
                             "protocol": proto,
                             "access_mode": "read_only",
+                            "detected_access_mode": "read_only",
+                            "requires_approval_policy": False,
                             "notes": "仓库只读扫描发现接口契约（默认只读候选）",
                         }
                     )
+                continue
+
+            # 4) D-007：静态提取 FastAPI/Flask/Express/Spring 代码路由候选（零代码执行、绝不绕过写接口审批底线）
+            if suffix_low in _CODE_ROUTE_EXTS and size <= MAX_DOC_BYTES and len(system_interface_candidates) < 60:
+                try:
+                    code_text = resolved_file.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                for rt in _extract_code_api_routes(rel_posix, suffix_low, code_text):
+                    if len(system_interface_candidates) >= 60:
+                        break
+                    ifc_ref = f"{rt['http_method']} {rt['route_path']}"
+                    dedupe_key = f"route:{ifc_ref}"
+                    if dedupe_key in seen_interfaces:
+                        continue
+                    seen_interfaces.add(dedupe_key)
+                    is_write = bool(rt["requires_approval_policy"])
+                    system_interface_candidates.append(
+                        {
+                            "system_name": root.name,
+                            "interface_ref": ifc_ref,
+                            "protocol": "rest",
+                            "http_method": rt["http_method"],
+                            "route_path": rt["route_path"],
+                            "source_file": rt["source_file"],
+                            "line": rt["line"],
+                            "access_mode": "read_only",
+                            "detected_access_mode": rt["detected_access_mode"],
+                            "requires_approval_policy": is_write,
+                            "notes": (
+                                f"代码静态抽出写路由候选（{rt['source_file']}:{rt['line']}），须人工补充 approval_policy 与 retry_safety 后方可转 write_action"
+                                if is_write
+                                else f"代码静态抽出只读路由（{rt['source_file']}:{rt['line']}）"
+                            ),
+                        }
+                    )
+                    if is_write:
+                        wq = f"[写接口待审] 检出写路由 {ifc_ref}（{rt['source_file']}:{rt['line']}），请确认 approval_policy 与 retry_safety 后再转 write_action"
+                        if wq not in seen_questions and len(open_questions_draft) < 25:
+                            seen_questions.add(wq)
+                            open_questions_draft.append(wq)
         if scanned_files >= cap:
             break
 
@@ -772,19 +1059,25 @@ def intake_repo(
             )
             if not res.get("idempotent"):
                 applied_summary["assumptions_added"] += 1
-        for q in open_questions_draft[:12]:
+        # 优先保留写接口审批问题，防止被普通文档待确认问题挤出前 12 名额
+        write_qs = [q for q in open_questions_draft if str(q).startswith("[写接口待审]")]
+        other_qs = [q for q in open_questions_draft if not str(q).startswith("[写接口待审]")]
+        prioritized_qs = write_qs[:12] + other_qs[:12]
+        for q in prioritized_qs:
+            sev = "high" if str(q).startswith(("[写接口待审]", "[口径冲突]")) else "normal"
             res = context_ledger.add_open_question(
                 Path(data_dir),
                 eid,
                 question=q,
                 owner="client_dri",
-                severity="normal",
+                severity=sev,
                 actor=actor,
                 dedupe=True,
             )
             if not res.get("idempotent"):
                 applied_summary["open_questions_added"] += 1
-        for ifc in system_interface_candidates[:10]:
+        readonly_ifcs, _write_ifcs = filter_readonly_interface_candidates(system_interface_candidates, limit=25)
+        for ifc in readonly_ifcs:
             res = context_ledger.add_system_interface(
                 Path(data_dir),
                 eid,
@@ -793,6 +1086,7 @@ def intake_repo(
                 protocol=ifc["protocol"],
                 access_mode="read_only",
                 notes=ifc["notes"],
+                contract_meta=build_readonly_interface_contract_meta(ifc),
                 actor=actor,
                 dedupe=True,
             )

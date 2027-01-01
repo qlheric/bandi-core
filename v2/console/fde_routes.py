@@ -77,6 +77,7 @@ from .fde_routes_governance import (
 from . import fde_routes_delivery as fde_delivery_routes
 from . import fde_routes_governance as fde_gov_routes
 from . import fde_routes_layer2 as fde_layer2_routes
+from . import fde_routes_layer3 as fde_layer3_routes
 from . import fde_routes_operations as fde_ops_routes
 from .fde_routes_portal_admin import (
     resolve_portal_base_url,
@@ -164,6 +165,8 @@ def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]
         return True
     if fde_layer2_routes.handle_layer2_get(handler, parts, query):
         return True
+    if fde_layer3_routes.handle_layer3_get(handler, parts, query):
+        return True
     if len(parts) == 4 and parts[:2] == ["fde", "templates"]:
         serve_template_detail(
             handler,
@@ -191,6 +194,8 @@ def handle_fde_write(
         if not _check_engagement_scope(handler, urllib.parse.unquote(parts[2])):
             return True
     if fde_layer2_routes.handle_layer2_write(handler, method, parts, body):
+        return True
+    if fde_layer3_routes.handle_layer3_write(handler, method, parts, body):
         return True
     if method != "POST":
         return False

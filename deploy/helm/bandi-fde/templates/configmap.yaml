@@ -31,5 +31,9 @@ data:
   BANDI_SSO_ISSUER: {{ .Values.config.ssoIssuer | quote }}
   BANDI_SSO_AUDIENCE: {{ .Values.config.ssoAudience | quote }}
   PORTAL_PUBLIC_BASE_URL: {{ .Values.config.portalPublicBaseUrl | quote }}
+  PORTAL_ALLOW_NON_LOOPBACK: {{ .Values.config.portalAllowNonLoopback | default "1" | quote }}
   PORTAL_COOKIE_SECURE: {{ .Values.config.portalCookieSecure | quote }}
   PORTAL_TRUST_PROXY: {{ .Values.config.portalTrustProxy | quote }}
+  PORTAL_TRUSTED_PROXIES: {{ .Values.config.portalTrustedProxies | default "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32" | quote }}
+  PORTAL_ALLOWED_HOSTS: {{ .Values.config.portalAllowedHosts | default "portal.customer.example" | quote }}
+  PORTAL_ALLOWED_ORIGINS: {{ .Values.config.portalAllowedOrigins | default "https://portal.customer.example" | quote }}

@@ -69,6 +69,8 @@ WIRED_HA_MODULES: tuple[str, ...] = (
     "v2.fde.clause_registry",
     "v2.fde.egress_guard",
     "v2.fde.gate_branch",
+    "v2.fde.semantics_feedback",
+    "v2.fde.pre_cutover",
     "v2.portal.store",
     "v2.portal.accounts",
     "v2.portal.snapshots",

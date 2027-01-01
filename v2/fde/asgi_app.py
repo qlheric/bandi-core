@@ -95,9 +95,10 @@ class _SelectiveGZipMiddleware:
 class _CanonicalTargetAndPortalGuardMiddleware:
     """前置规范路径校验（拒 `//` 与 `\\`）与 `portal_only` 物理隔离（在读请求体与路由匹配前直接拦截）。"""
 
-    def __init__(self, app: ASGIApp, *, portal_only: bool = False) -> None:
+    def __init__(self, app: ASGIApp, *, portal_only: bool = False, portal_non_loopback: bool = False) -> None:
         self._inner = app
         self._portal_only = bool(portal_only)
+        self._portal_non_loopback = bool(portal_non_loopback)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") == "http":
@@ -125,6 +126,50 @@ class _CanonicalTargetAndPortalGuardMiddleware:
                     resp = JSONResponse(
                         status_code=404,
                         content={"error": {"code": "not_found", "message": "没有这个路由"}},
+                        headers={"Cache-Control": "no-store", "Connection": "close"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+                from v2.portal import exposure_guard as portal_exposure_guard
+
+                raw_hdrs = scope.get("headers") or []
+                hosts_all: list[str] = []
+                origins_all: list[str] = []
+                referers_all: list[str] = []
+                xfp_val = ""
+                for hk, hv in raw_hdrs:
+                    k_str = hk.decode("latin-1").lower() if isinstance(hk, (bytes, bytearray)) else str(hk).lower()
+                    v_str = hv.decode("latin-1") if isinstance(hv, (bytes, bytearray)) else str(hv)
+                    if k_str == "host":
+                        hosts_all.append(v_str)
+                    elif k_str == "origin":
+                        origins_all.append(v_str)
+                    elif k_str == "referer":
+                        referers_all.append(v_str)
+                    elif k_str == "x-forwarded-proto" and not xfp_val:
+                        xfp_val = v_str
+                client_tuple = scope.get("client")
+                peer_host = str(client_tuple[0]) if isinstance(client_tuple, (tuple, list)) and client_tuple else ""
+                is_tls_scheme = str(scope.get("scheme") or "").lower() == "https"
+                ok_hdr, st_hdr, code_hdr, msg_hdr = portal_exposure_guard.validate_portal_request_headers(
+                    str(scope.get("method") or "GET"),
+                    hosts_all[0] if hosts_all else "",
+                    origins_all[0] if origins_all else "",
+                    referers_all[0] if referers_all else "",
+                    portal_only=True,
+                    force_non_loopback=self._portal_non_loopback,
+                    host_headers=hosts_all,
+                    origin_headers=origins_all,
+                    referer_headers=referers_all,
+                    peer_ip=peer_host,
+                    x_forwarded_proto=xfp_val,
+                    is_native_tls=is_tls_scheme,
+                    path=decoded_path,
+                )
+                if not ok_hdr:
+                    resp = JSONResponse(
+                        status_code=st_hdr,
+                        content={"error": {"code": code_hdr, "message": msg_hdr}},
                         headers={"Cache-Control": "no-store", "Connection": "close"},
                     )
                     await resp(scope, receive, send)
@@ -181,6 +226,7 @@ class _AsgiHandlerBridge(fde_http_app.FdeHandler):
         body_bytes: bytes,
         client_host: str,
         client_port: int,
+        is_tls_scheme: bool = False,
     ) -> None:
         self.server = server  # type: ignore[assignment]
         self.command = method.upper()
@@ -188,6 +234,7 @@ class _AsgiHandlerBridge(fde_http_app.FdeHandler):
         self.requestline = f"{self.command} {raw_target} HTTP/1.1"
         self.request_version = "HTTP/1.1"
         self.close_connection = False
+        self._is_tls_scheme = bool(is_tls_scheme)
         self.client_address = (client_host or "127.0.0.1", int(client_port or 0))
         msg = Message()
         for k, v in headers_items:
@@ -365,9 +412,11 @@ def create_asgi_app(
     app: fde_http_app.FdeApp,
     *,
     portal_only: bool = False,
+    portal_non_loopback: bool = False,
 ) -> FastAPI:
     """构建完整现代 ASGI 应用（FastAPI + Starlette），复用全部 FdeApp / Portal 安全契约。"""
     runtime_state = _AsgiRuntimeState(app, portal_only=portal_only)
+    runtime_state.portal_non_loopback = bool(portal_non_loopback)  # type: ignore[attr-defined]
 
     @asynccontextmanager
     async def _lifespan(_fastapi_app: FastAPI) -> AsyncIterator[None]:
@@ -393,7 +442,11 @@ def create_asgi_app(
     fastapi_app.state.portal_only = bool(portal_only)
     fastapi_app.state.mcp_sessions = mcp_sessions
     fastapi_app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1024)
-    fastapi_app.add_middleware(_CanonicalTargetAndPortalGuardMiddleware, portal_only=bool(portal_only))
+    fastapi_app.add_middleware(
+        _CanonicalTargetAndPortalGuardMiddleware,
+        portal_only=bool(portal_only),
+        portal_non_loopback=bool(portal_non_loopback),
+    )
 
     @fastapi_app.exception_handler(fde_route_deps.NativeHttpError)
     async def _native_http_error_handler(request: Request, exc: fde_route_deps.NativeHttpError) -> Response:
@@ -1229,6 +1282,7 @@ def create_asgi_app(
                     body_bytes=body_bytes,
                     client_host=client_host,
                     client_port=client_port,
+                    is_tls_scheme=(str(request.url.scheme or "").lower() == "https"),
                 )
                 return bridge.dispatch()
             finally:

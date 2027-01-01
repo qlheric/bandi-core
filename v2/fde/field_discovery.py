@@ -581,8 +581,12 @@ def _apply_discovery_to_engagement(
                 extra_questions.append(
                     (f"[提示注入隔离预警] 文件 {alert['ref']} 命中高危提示注入模式，进入 AI 上下文前须人工复核或隔离", "high")
                 )
-        for q in list(intake_res.get("open_questions_draft") or [])[:12]:
-            qs = str(q)
+        raw_qs = list(intake_res.get("open_questions_draft") or [])
+        write_qs = [str(q) for q in raw_qs if str(q).startswith("[写接口待审]")]
+        normal_qs = [str(q) for q in raw_qs if not str(q).startswith("[写接口待审]")]
+        for qs in write_qs[:12]:
+            extra_questions.append((qs, "high"))
+        for qs in normal_qs[:12]:
             # 去重：repo_intake 已附带 [口径冲突] 前缀的冲突项不再二次入账
             if qs.startswith("[口径冲突] ") and qs[len("[口径冲突] ") :] in seen_q_body:
                 continue
@@ -601,7 +605,12 @@ def _apply_discovery_to_engagement(
             if not r.get("idempotent"):
                 summary["open_questions_added"] += 1
 
-        for ifc in list(intake_res.get("system_interface_candidates") or [])[:10]:
+        # 复用 repo_intake 统一分流器：写路由候选绝不误写为 read_only 接口，只读路由透传 contract_meta
+        readonly_ifcs, _write_ifcs = repo_intake.filter_readonly_interface_candidates(
+            list(intake_res.get("system_interface_candidates") or []),
+            limit=25,
+        )
+        for ifc in readonly_ifcs:
             r = context_ledger.add_system_interface(
                 data_dir,
                 eid,
@@ -610,6 +619,7 @@ def _apply_discovery_to_engagement(
                 protocol=str(ifc.get("protocol") or "rest"),
                 access_mode="read_only",
                 notes=str(ifc.get("notes") or ""),
+                contract_meta=repo_intake.build_readonly_interface_contract_meta(ifc),
                 actor=actor,
                 dedupe=True,
             )
@@ -923,10 +933,12 @@ def _standalone_repo_scan(root: Path, *, max_files: int) -> dict[str, Any]:
     skipped_symlink = 0
     raw_sources_draft: list[dict[str, Any]] = []
     ard_ac_drafts: list[dict[str, str]] = []
+    system_interface_candidates: list[dict[str, Any]] = []
     open_questions_draft: list[str] = []
     doc_claims: list[dict[str, Any]] = []
     seen_ac_ids: set[str] = set()
     seen_q: set[str] = set()
+    seen_interfaces: set[str] = set()
     injection_stats: dict[str, Any] = {
         "scanned_docs": 0,
         "blocked_sanitized_docs": 0,
@@ -1020,6 +1032,44 @@ def _standalone_repo_scan(root: Path, *, max_files: int) -> dict[str, Any]:
                     if q not in seen_q and len(open_questions_draft) < 20:
                         seen_q.add(q)
                         open_questions_draft.append(q)
+            elif suffix in repo_intake._CODE_ROUTE_EXTS and st_size <= repo_intake.MAX_DOC_BYTES and len(system_interface_candidates) < 60:
+                try:
+                    code_text = resolved.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                for rt in repo_intake._extract_code_api_routes(rel_posix, suffix, code_text):
+                    if len(system_interface_candidates) >= 60:
+                        break
+                    ifc_ref = f"{rt['http_method']} {rt['route_path']}"
+                    dedupe_key = f"route:{ifc_ref}"
+                    if dedupe_key in seen_interfaces:
+                        continue
+                    seen_interfaces.add(dedupe_key)
+                    is_write = bool(rt["requires_approval_policy"])
+                    system_interface_candidates.append(
+                        {
+                            "system_name": root.name,
+                            "interface_ref": ifc_ref,
+                            "protocol": "rest",
+                            "http_method": rt["http_method"],
+                            "route_path": rt["route_path"],
+                            "source_file": rt["source_file"],
+                            "line": rt["line"],
+                            "access_mode": "read_only",
+                            "detected_access_mode": rt["detected_access_mode"],
+                            "requires_approval_policy": is_write,
+                            "notes": (
+                                f"离线静态抽出写路由候选（{rt['source_file']}:{rt['line']}），须人工补充 approval_policy 与 retry_safety 后方可转 write_action"
+                                if is_write
+                                else f"离线静态抽出只读路由（{rt['source_file']}:{rt['line']}）"
+                            ),
+                        }
+                    )
+                    if is_write:
+                        wq = f"[写接口待审] 检出写路由 {ifc_ref}（{rt['source_file']}:{rt['line']}），请确认 approval_policy 与 retry_safety 后再转 write_action"
+                        if wq not in seen_q and len(open_questions_draft) < 25:
+                            seen_q.add(wq)
+                            open_questions_draft.append(wq)
         if scanned_files >= max_files:
             break
 
@@ -1032,7 +1082,7 @@ def _standalone_repo_scan(root: Path, *, max_files: int) -> dict[str, Any]:
         "ard_ac_drafts": ard_ac_drafts,
         "evidence_drafts": [],
         "external_receipt_candidates": [],
-        "system_interface_candidates": [],
+        "system_interface_candidates": system_interface_candidates,
         "open_questions_draft": open_questions_draft,
         "code_symbols_summary": repo_intake._summarize_code_symbols(root, max_files=max_files),
         "conflict_signals": repo_intake._detect_sop_conflicts(doc_claims),

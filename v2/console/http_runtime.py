@@ -189,6 +189,9 @@ class BoundedConsoleHTTPServer(ThreadingHTTPServer):
 
     def _run_request(self, request: Any, client_address: Any) -> None:
         try:
+            # 标准库原生 TLS 关闭 accept 阶段自动握手，改为在有界工作线程且已设超时后执行握手（防主线程阻塞 DoS）
+            if hasattr(request, "do_handshake") and getattr(request, "_sslobj", None) is None:
+                request.do_handshake()
             self.finish_request(request, client_address)
         except Exception:  # noqa: BLE001
             self.handle_error(request, client_address)

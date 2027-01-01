@@ -47,12 +47,32 @@ spec:
               containerPort: 18087
               protocol: TCP
           env:
-            - name: BANDI_ALLOW_CONTAINER_BIND
+            - name: PORTAL_ALLOW_NON_LOOPBACK
               value: "1"
             - name: PORTAL_COOKIE_SECURE
               value: "1"
             - name: PORTAL_TRUST_PROXY
               value: "1"
+            - name: PORTAL_TRUSTED_PROXIES
+              valueFrom:
+                configMapKeyRef:
+                  name: bandi-fde-config
+                  key: PORTAL_TRUSTED_PROXIES
+            - name: PORTAL_PUBLIC_BASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: bandi-fde-config
+                  key: PORTAL_PUBLIC_BASE_URL
+            - name: PORTAL_ALLOWED_HOSTS
+              valueFrom:
+                configMapKeyRef:
+                  name: bandi-fde-config
+                  key: PORTAL_ALLOWED_HOSTS
+            - name: PORTAL_ALLOWED_ORIGINS
+              valueFrom:
+                configMapKeyRef:
+                  name: bandi-fde-config
+                  key: PORTAL_ALLOWED_ORIGINS
             - name: PORTAL_SMTP_PASSWORD
               valueFrom:
                 secretKeyRef:

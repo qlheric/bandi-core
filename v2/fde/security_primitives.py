@@ -165,15 +165,24 @@ def scan_payload_for_pii_or_secret(
     return findings
 
 
+_GENERIC_BEARER_SECRET_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"|Authorization\s*:\s*(?:Bearer|Basic|Token)\s+[^\s,;\"']{6,}"
+    r"|\b(?:password|passwd|api_key|access_token|auth_token|client_secret)\s*[=:]\s*[^\s,;\"']{6,})",
+    re.IGNORECASE,
+)
+
+
 def scrub_text_pii_and_secrets(
     text: str,
     *,
     max_len: int | None = None,
     mask_email: bool = True,
 ) -> str:
-    """统一脱敏文本中的密钥、宿主机绝对路径、邮箱、手机号（含中文紧贴）与身份证号。"""
+    """统一脱敏文本中的密钥、Bearer/Authorization 凭据、宿主机绝对路径、邮箱、手机号（含中文紧贴）与身份证号。"""
     cleaned = unicodedata.normalize("NFKC", str(text or ""))
     cleaned = SECRET_PATTERN_RE.sub("[SECRET_REDACTED]", cleaned)
+    cleaned = _GENERIC_BEARER_SECRET_RE.sub("[SECRET_REDACTED]", cleaned)
     cleaned = ABS_PATH_ANYWHERE_RE.sub("[REDACTED]", cleaned)
     if mask_email and "@" in cleaned:
         cleaned = EMAIL_RE.sub("[REDACTED]", cleaned)

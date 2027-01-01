@@ -34,6 +34,7 @@ from . import (
     index_cache,
     local_executor,
     portfolio,
+    pre_cutover,
     secret_provider,
     sso_oidc,
     store,
@@ -608,6 +609,107 @@ def _check_edge_host_doctor(repo_root: Path, strict_privatization: bool) -> dict
     )
 
 
+def _check_portal_exposure_security(strict_privatization: bool) -> dict[str, Any]:
+    """v4.4 Change 4：只读核查 --portal-only 非回环暴露安全前提（默认本地回环放行，开启公网暴露缺项必 fail）。"""
+    from v2.portal import exposure_guard as portal_exposure_guard
+
+    non_loopback_env = portal_exposure_guard.env_truthy(
+        os.environ, portal_exposure_guard.PORTAL_ALLOW_NON_LOOPBACK_ENV
+    )
+    pub_url = (
+        str(os.environ.get(portal_exposure_guard.PORTAL_PUBLIC_BASE_URL_ENV, "") or "").strip()
+        or str(os.environ.get(portal_exposure_guard.BANDI_PORTAL_BASE_URL_ENV, "") or "").strip()
+    )
+    pub_non_loopback = False
+    if pub_url:
+        import urllib.parse as _up
+
+        try:
+            parsed = _up.urlsplit(pub_url)
+            if parsed.hostname and not portal_exposure_guard.is_loopback_host(parsed.hostname):
+                pub_non_loopback = True
+        except ValueError:
+            return _check(
+                "portal_exposure_security",
+                "fail",
+                "PORTAL_PUBLIC_BASE_URL 格式非法",
+                "修正 PORTAL_PUBLIC_BASE_URL 为合法 https:// 公开基址或清空恢复本地回环模式",
+            )
+
+    if not non_loopback_env and not pub_non_loopback:
+        return _check(
+            "portal_exposure_security",
+            "pass",
+            "客户门户处于默认本地回环模式（未启用非回环公网暴露）",
+        )
+
+    rep = portal_exposure_guard.validate_portal_exposure_config(
+        "0.0.0.0",
+        portal_only=True,
+        allow_portal_non_loopback_flag=True,
+    )
+    if not rep["ok"]:
+        return _check(
+            "portal_exposure_security",
+            "fail",
+            "客户门户公网暴露安全门禁未通过：" + "；".join(rep["errors"]),
+            "补齐原生 TLS 或受信代理 HTTPS + PORTAL_TRUSTED_PROXIES、PORTAL_COOKIE_SECURE=1、PORTAL_ALLOWED_HOSTS 与 https:// PORTAL_ALLOWED_ORIGINS",
+        )
+    _ = strict_privatization
+    return _check(
+        "portal_exposure_security",
+        "pass",
+        f"客户门户非回环暴露基线齐全（tls_mode={rep['tls_mode']}，hosts={len(rep['allowed_hosts'])}，origins={len(rep['allowed_origins'])}）",
+    )
+
+
+def _check_pre_cutover_readiness(
+    data_dir: Path,
+    engagement_id: str,
+    *,
+    strict_privatization: bool = False,
+    allowed_engagements: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """v4.4 Change 4：只读核查项目切服前必答门禁卡（D-075/D-078/D-073/D-066），严格遵守 allowed_engagements 隔离。"""
+    try:
+        eid = store.validate_safe_id(engagement_id, "engagement_id")
+    except ValueError as exc:
+        return _check("pre_cutover_checklist", "fail", f"engagement_id 非法：{exc}")
+    if allowed_engagements is not None:
+        allowed_set = {str(x).strip() for x in allowed_engagements if str(x).strip()}
+        if eid not in allowed_set:
+            return _check(
+                "pre_cutover_checklist",
+                "fail",
+                f"当前授权范围无权预检 Engagement {eid} 的切服前门禁卡",
+                "请使用具备该项目授权的操作员凭据重试",
+            )
+    doc = pre_cutover.load_pre_cutover_checklist(Path(data_dir), eid)
+    if doc.get("status") == "corrupt":
+        return _check(
+            "pre_cutover_checklist",
+            "fail",
+            f"Engagement {eid} 的 pre-cutover-checklist.json 已损坏：{doc.get('error', '')}",
+            "排查并恢复或重新由 fde_lead 签认切服前必答门禁卡",
+        )
+    if doc.get("ready_for_cutover"):
+        waived = list(doc.get("waived_items") or [])
+        extra = f"（含显式豁免：{', '.join(waived)}）" if waived else ""
+        return _check(
+            "pre_cutover_checklist",
+            "pass",
+            f"Engagement {eid} 切服前必答门禁卡已全部闭环（{doc['completed_count']}/{doc['required_count']}）{extra}",
+        )
+    missing = list(doc.get("missing_items") or [])
+    status = "fail" if strict_privatization else "warn"
+    return _check(
+        "pre_cutover_checklist",
+        status,
+        f"Engagement {eid} 切服前必答门禁卡尚未完成（{doc['completed_count']}/{doc['required_count']}，缺：{', '.join(missing)}）",
+        "上线切服前请由 fde_lead/tenant_admin 完成 D-075/D-078/D-073/D-066 必答项确认与证据关联",
+    )
+
+
 def run_preflight(
     repo_root: Path,
     data_dir: Path,
@@ -634,6 +736,10 @@ def run_preflight(
             "edge_host_doctor",
             lambda: _check_edge_host_doctor(Path(repo_root), bool(strict_privatization)),
         ),
+        _safe_run_check(
+            "portal_exposure_security",
+            lambda: _check_portal_exposure_security(bool(strict_privatization)),
+        ),
     ]
     if probe_local_llm:
         checks.append(
@@ -658,6 +764,17 @@ def run_preflight(
             _safe_run_check(
                 "engagement_release_readiness",
                 lambda: _check_single_engagement(
+                    Path(data_dir),
+                    clean_eid,
+                    strict_privatization=bool(strict_privatization),
+                    allowed_engagements=allowed_engagements,
+                ),
+            )
+        )
+        checks.append(
+            _safe_run_check(
+                "pre_cutover_checklist",
+                lambda: _check_pre_cutover_readiness(
                     Path(data_dir),
                     clean_eid,
                     strict_privatization=bool(strict_privatization),

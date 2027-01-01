@@ -165,6 +165,27 @@ def export_engagement_to_files(repo: Any, engagement_id: str, out_data_dir: Path
             (eng_out / fname_l2).write_text(
                 json.dumps(dict(l2_doc), ensure_ascii=False, indent=2), encoding="utf-8"
             )
+    # 同步导出 v4.4 Change 4 持久化域（运行反馈三态流、人审三区隔离飞轮与切服前必答门禁卡）
+    for ns_l3, rel_l3 in (
+        ("human_review_zones", "feedback/human-review-zones.json"),
+        ("pre_cutover_checklist", "pre-cutover-checklist.json"),
+    ):
+        l3_doc = repo.get_document(ns_l3, eid)
+        if isinstance(l3_doc, Mapping):
+            out_l3 = eng_out / rel_l3
+            out_l3.parent.mkdir(parents=True, exist_ok=True)
+            out_l3.write_text(json.dumps(dict(l3_doc), ensure_ascii=False, indent=2), encoding="utf-8")
+    fb_rows, _ = repo.read_run_events_after(eid, f"{state_io.STREAM_PREFIX}runtime_feedback:default", after_seq=0)
+    if fb_rows:
+        fb_out = eng_out / "feedback" / "runtime-feedback.jsonl"
+        fb_out.parent.mkdir(parents=True, exist_ok=True)
+        fb_lines = [
+            json.dumps(r.get("_item"), ensure_ascii=False, sort_keys=True)
+            for r in fb_rows
+            if isinstance(r, Mapping) and isinstance(r.get("_item"), Mapping)
+        ]
+        if fb_lines:
+            fb_out.write_text("\n".join(fb_lines) + "\n", encoding="utf-8")
     for _dk, acc_doc in repo.list_documents("portal_account", engagement_id=eid, skip_corrupt=True):
         if isinstance(acc_doc, Mapping) and str(acc_doc.get("account_id") or "").strip():
             aid = fde_store.validate_safe_id(str(acc_doc["account_id"]), "account_id")
