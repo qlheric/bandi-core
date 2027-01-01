@@ -670,7 +670,7 @@ def _cmd_apply_pack(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="bandi", description="Bandi FDE 统一启动与现场运维 CLI（v4.3.0）")
+    parser = argparse.ArgumentParser(prog="bandi", description="Bandi FDE 统一启动与现场运维 CLI（v4.4.0）")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_up = sub.add_parser("up", help="按小微 solo 或企业 enterprise 预设一键启动 Bandi FDE")

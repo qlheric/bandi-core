@@ -44,11 +44,11 @@ def test_v43_core_line_budgets_and_lazy_hitl_ui_surface() -> None:
 
 
 def test_v43_openapi_version_and_showcase_offline_purity(tmp_path: Path) -> None:
-    """核验 OpenAPI 4.3.0 契约版本（含 takeover/escalate 路径）与离线 Showcase v4.3.0 零外链纯度。"""
+    """核验 OpenAPI 4.4.0 契约版本（含 takeover/escalate 路径）与离线 Showcase v4.4.0 零外链纯度。"""
     fde_app = fde_http_app.FdeApp(data_dir=tmp_path)
     asgi = fde_asgi_app.create_asgi_app(fde_app, portal_only=False)
     schema = asgi.openapi()
-    assert schema["info"]["version"] == "4.3.0"
+    assert schema["info"]["version"] == "4.4.0"
     paths = schema.get("paths") or {}
     assert "/api/fde/engagements/{engagement_id}/ac-runs/{run_id}/patch/takeover" in paths
     assert "/api/fde/engagements/{engagement_id}/ac-runs/{run_id}/patch/escalate" in paths
@@ -56,5 +56,5 @@ def test_v43_openapi_version_and_showcase_offline_purity(tmp_path: Path) -> None
     ext_url_re = re.compile(r"""(?:href|src)\s*=\s*["']https?://""", re.IGNORECASE)
     for rel in ("docs/showcase/index.html", "docs/showcase/architecture.html"):
         html = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert "v4.3.0" in html, f"{rel} 未同步至 v4.3.0"
+        assert "v4.4.0" in html, f"{rel} 未同步至 v4.4.0"
         assert ext_url_re.search(html) is None, f"{rel} 存在禁止的外部 http(s) 资源链接"

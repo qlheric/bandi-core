@@ -514,10 +514,10 @@ async function main() {
         portalDesktop.overflowPx === 0 &&
         portalDesktop.hasLocalStorage === 0 &&
         portalMobileOverflow === 0 &&
-        showcaseIndex.version === "v4.3.0" &&
+        showcaseIndex.version === "v4.4.0" &&
         showcaseIndex.overflowPx === 0 &&
         showcaseIndex.staticExternalLinks.length === 0 &&
-        showcaseArch.title.includes("v4.3.0") &&
+        showcaseArch.title.includes("v4.4.0") &&
         showcaseArch.overflowPx === 0 &&
         showcaseArch.staticExternalLinks.length === 0 &&
         conn.jsErrors.length === 0 &&
