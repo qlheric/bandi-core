@@ -14,6 +14,8 @@ import time
 from typing import Any, Mapping
 import urllib.parse
 
+from v2.fde import discovery as fde_discovery
+from v2.fde import events as fde_events
 from v2.fde import pre_cutover
 from v2.fde import semantics_feedback
 from v2.fde import store as fde_store
@@ -59,7 +61,7 @@ def handle_layer3_get(
         return False
     eid = urllib.parse.unquote(parts[2])
     leaf = parts[3]
-    if leaf not in ("semantic-view", "runtime-feedback", "review-zones", "pre-cutover"):
+    if leaf not in ("semantic-view", "runtime-feedback", "review-zones", "pre-cutover", "discovery-brief"):
         return False
 
     data_dir = Path(handler.app.data_dir)
@@ -100,9 +102,172 @@ def handle_layer3_get(
         handler._send_json(200, {"review_zones": zones})
         return True
 
+    if leaf == "discovery-brief":
+        try:
+            latest = fde_discovery.latest_brief(data_dir, clean_eid)
+            versions = fde_discovery.list_brief_versions(data_dir, clean_eid)
+        except fde_discovery.DiscoveryError as exc:
+            handler._send_coded_error(500 if exc.code == "corrupt" else 400, exc.code, str(exc))
+            return True
+        if latest is None:
+            handler._send_json(200, {"discovery_brief": None, "version": 0, "versions": versions, "gate": None})
+            return True
+        ver, brief = latest
+        try:
+            gate = fde_discovery.evaluate_brief_gate(brief)
+        except fde_discovery.DiscoveryError as exc:
+            handler._send_coded_error(400, exc.code, str(exc))
+            return True
+        handler._send_json(200, {"discovery_brief": brief, "version": ver, "versions": versions, "gate": gate})
+        return True
+
     doc = pre_cutover.load_pre_cutover_checklist(data_dir, clean_eid)
     handler._send_json(200, {"pre_cutover": doc})
     return True
+
+
+def _build_discovery_brief_from_payload(
+    data_dir: Path,
+    engagement_id: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """支持直接传完整 Discovery Brief 或简化表单字段，产出严格通过 `validate_brief` 的版本化 Brief。"""
+    if isinstance(payload.get("brief"), Mapping):
+        brief = dict(payload["brief"])
+        brief["engagement_id"] = engagement_id
+        return brief
+    eng = fde_store.load_engagement(data_dir, engagement_id)
+    existing_vers = fde_discovery.list_brief_versions(data_dir, engagement_id)
+    next_ver = (max(existing_vers) + 1) if existing_vers else 1
+    req_ver = payload.get("version")
+    if isinstance(req_ver, int) and not isinstance(req_ver, bool) and req_ver >= 1:
+        next_ver = req_ver
+
+    def _s(key: str, default: str = "") -> str:
+        val = str(payload.get(key) or "").strip()
+        return val or default
+
+    def _lines(key: str, default: list[str]) -> list[str]:
+        raw = payload.get(key)
+        if isinstance(raw, list):
+            cleaned = [str(x).strip() for x in raw if str(x).strip()]
+            return cleaned or default
+        if isinstance(raw, str):
+            cleaned = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            return cleaned or default
+        return default
+
+    statement = _s("statement")
+    target_user = _s("target_user")
+    task_desc = _s("task")
+    frequency = _s("frequency", "每日/每轮交付")
+    consequence = _s("consequence", "人工排障成本高且存在漏检风险")
+    if not statement or not target_user or not task_desc:
+        raise fde_discovery.DiscoveryError("problem: statement / target_user / task 不能为空", "invalid")
+
+    bo = _s("business_owner", eng.customer or "业务负责人")
+    ru = _s("real_user", target_user)
+    do = _s("data_owner", "数据负责人")
+    dm = _s("decision_maker", bo)
+    metric_name = _s("metric_name", "核心交付达标率")
+    metric_base = _s("metric_baseline", "人工核验基线")
+    metric_target = _s("metric_target", "机检全绿且零生产回归")
+    ai_fit = _s("ai_fit", "suitable")
+    if ai_fit not in fde_discovery.AI_FIT_VALUES:
+        raise fde_discovery.DiscoveryError("psf.ai_fit: 必须是 suitable/not_suitable", "invalid")
+
+    return {
+        "format_version": 1,
+        "version": next_ver,
+        "engagement_id": engagement_id,
+        "problem": {
+            "statement": statement,
+            "target_user": target_user,
+            "task": task_desc,
+            "frequency": frequency,
+            "consequence": consequence,
+        },
+        "maps": {
+            "stakeholders": [
+                {"role": "business_owner", "name": bo, "responsibility": "业务目标与验收口径确认"},
+                {"role": "real_user", "name": ru, "responsibility": "一线日常使用与体验反馈"},
+                {"role": "data_owner", "name": do, "responsibility": "数据密级与只读访问授权"},
+                {"role": "decision_maker", "name": dm, "responsibility": "阶段放行与终验拍板"},
+            ],
+            "process": {
+                "steps": _lines("process_steps", ["现场摸底", "隔离验真", "客户验收签认"]),
+                "exceptions": _lines("process_exceptions", ["数据缺失或密级拦截时人工介入"]),
+                "pain_points": _lines("pain_points", [statement]),
+            },
+            "systems_data": {
+                "systems": [
+                    {
+                        "name": _s("system_name", eng.title or "目标业务系统"),
+                        "interface": _s("system_interface", "只读仓库/受控接口"),
+                        "owner": do,
+                    }
+                ],
+                "data_sources": [
+                    {
+                        "name": _s("data_source_name", "主业务数据源"),
+                        "authoritative": True,
+                        "fields": _lines("data_fields", ["核心业务主键与状态"]),
+                        "quality": _s("data_quality", "需只读核验去脏"),
+                        "access_owner": do,
+                        "update_mode": _s("data_update_mode", "read_only_snapshot"),
+                    }
+                ],
+            },
+            "risk_permissions": {
+                "data_level": eng.data_level,
+                "allowed_scope": _s("allowed_scope", "受控只读扫描与隔离沙箱验真"),
+                "prohibited": _lines("prohibited", ["禁止自动执行生产 DDL/DML", "禁止明文密钥入库"]),
+                "human_review": _s("human_review", "独立四眼人工复核与客户签认"),
+                "rollback": _s("rollback", "Git 分支/备份快照一键回滚"),
+            },
+            "value_decision": {
+                "metrics": [
+                    {
+                        "name": metric_name,
+                        "baseline": metric_base,
+                        "target": metric_target,
+                        "source": _s("metric_source", "隔离容器与门户验收记录"),
+                        "window": _s("metric_window", "单次交付周期"),
+                        "decision_owner": dm,
+                    }
+                ],
+                "decision_owner": dm,
+                "continue_criteria": _lines("continue_criteria", ["隔离验真与客户签认通过"]),
+                "stop_conditions": _lines("stop_conditions", ["触发 L2/L3 越权外发或数据损坏"]),
+                "pause_conditions": _lines("pause_conditions", ["关键口径待客户确认"]),
+            },
+        },
+        "psf": {
+            "specific": {
+                "who": target_user,
+                "task": task_desc,
+                "frequency": frequency,
+                "consequence": consequence,
+            },
+            "valuable": {
+                "time": _s("value_time", _s("value_summary", "缩短交付排障与验收周期")),
+                "quality": _s("value_quality", "消除口头自测与环境漂移"),
+                "revenue": _s("value_revenue", ""),
+                "risk": _s("value_risk", "守住密级与零生产写入红线"),
+                "adoption": _s("value_adoption", ""),
+            },
+            "feasible": {
+                "data": True,
+                "technology": True,
+                "system": True,
+                "security": True,
+                "people": True,
+                "time": True,
+            },
+            "ai_fit": ai_fit,
+            "ai_fit_reason": _s("ai_fit_reason", "可拆解为确定性验证标准并由人工四眼把关"),
+        },
+    }
 
 
 def handle_layer3_write(
@@ -123,6 +288,7 @@ def handle_layer3_write(
         ["review-zones", "review"],
         ["review-zones", "promote"],
         ["pre-cutover"],
+        ["discovery-brief"],
     )
     if tail not in valid_tails:
         return False
@@ -257,6 +423,38 @@ def handle_layer3_write(
         except semantics_feedback.SemanticsFeedbackError as exc:
             return _finish_err(_SF_STATUS.get(exc.code, 400), exc.code, str(exc))
         return _finish_ok(200, res, after)
+
+    if tail == ["discovery-brief"]:
+        if method != "POST":
+            return False
+        if not fde_store.engagement_exists(data_dir, clean_eid):
+            return _finish_err(404, "not_found", f"Engagement 不存在：{clean_eid}")
+        try:
+            brief = _build_discovery_brief_from_payload(data_dir, clean_eid, payload)
+            fde_discovery.save_brief(data_dir, brief)
+            gate = fde_discovery.evaluate_brief_gate(brief)
+            versions = fde_discovery.list_brief_versions(data_dir, clean_eid)
+            fde_events.append_event(
+                data_dir,
+                clean_eid,
+                "signoff.recorded",
+                {
+                    "scope": "deliverable",
+                    "target": f"discovery_brief:v{int(brief['version'])}",
+                    "decision": "approved",
+                    "actor_email": actor_email,
+                    "comment": f"Discovery Brief v{int(brief['version'])} saved (ready_for_ard={bool(gate['ready_for_ard'])})",
+                },
+                actor=actor_email,
+            )
+        except fde_discovery.DiscoveryError as exc:
+            status_map = {"not_found": 404, "version_conflict": 409, "corrupt": 500}
+            return _finish_err(status_map.get(exc.code, 400), exc.code, str(exc))
+        return _finish_ok(
+            201,
+            {"discovery_brief": brief, "version": int(brief["version"]), "versions": versions, "gate": gate},
+            {"version": int(brief["version"]), "ready_for_ard": bool(gate["ready_for_ard"])},
+        )
 
     # pre-cutover
     if "items" not in payload or not isinstance(payload.get("items"), list) or not payload["items"]:

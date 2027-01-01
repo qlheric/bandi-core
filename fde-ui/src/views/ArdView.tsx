@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type React from 'react'
-import { createArd, lockArd } from '../api'
+import { createArd, lockArd, saveDiscoveryBrief } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from '../components/ActionConfirmModal'
 import { ContextLedgerPanel } from '../components/ContextLedgerPanel'
 import { EmptyState, errorText, Panel } from '../components/shared'
@@ -54,9 +54,19 @@ export function ArdView({
   const [createBusy, setCreateBusy] = useState(false)
   const [createErr, setCreateErr] = useState('')
   const [createMsg, setCreateMsg] = useState('')
+  const [showBriefSheet, setShowBriefSheet] = useState(false)
+  const [briefStatement, setBriefStatement] = useState(detail.ard?.problem ?? '')
+  const [briefTargetUser, setBriefTargetUser] = useState(detail.intake?.client_dri || '一线业务人员')
+  const [briefTask, setBriefTask] = useState(detail.engagement.title || '')
+  const [briefScope, setBriefScope] = useState('受控只读扫描与隔离沙箱验真，不直写生产库')
+  const [briefValue, setBriefValue] = useState('消除口头自测与演示库假绿，缩短验收排障周期')
+  const [briefOwner, setBriefOwner] = useState(detail.engagement.customer || '业务负责人')
+  const [briefBusy, setBriefBusy] = useState(false)
+  const [briefErr, setBriefErr] = useState('')
   const { confirmAction, modalProps } = useConfirmDialog()
 
   const ard = detail.ard
+  const discoveryGate = detail.gates.discovery
   const preLockWarnings = detail.context_ledger?.pre_lock_warnings ?? []
   const impactedSet = new Set(detail.context_ledger?.impacted_ac_ids ?? [])
 
@@ -79,10 +89,15 @@ export function ArdView({
 
   const onLock = async () => {
     if (!ard || lockBusy || ard.status !== 'draft') return
+    const briefNotice = !discoveryGate
+      ? '\n提示：当前尚未填写 Discovery Brief（发现摘要），建议先在上方补录业务边界与干系人后再锁版；若已线下对齐仍可直接锁定。'
+      : !discoveryGate.ready
+        ? `\n提示：Discovery Brief 尚有 ${discoveryGate.blocked_reasons.length} 项门禁未齐备（${discoveryGate.blocked_reasons.join(', ')}）。`
+        : ''
     const ok = await confirmAction({
       kicker: '需求契约锁版确认',
       title: `确认锁定 ARD v${ard.version}`,
-      description: `确认锁定 ARD v${ard.version}？锁版后将作为客户发布与验收签认的不可变基线，后续变更需走新版本修订。`,
+      description: `确认锁定 ARD v${ard.version}？锁版后将作为客户发布与验收签认的不可变基线，后续变更需走新版本修订。${briefNotice}`,
       confirmLabel: `锁定 ARD v${ard.version}`,
     })
     if (!ok) return
@@ -147,6 +162,112 @@ export function ArdView({
       .catch((cause: unknown) => setCreateErr(errorText(cause)))
       .finally(() => setCreateBusy(false))
   }
+
+  const onSaveBrief = (event: React.FormEvent) => {
+    event.preventDefault()
+    if (briefBusy) return
+    setBriefBusy(true)
+    setBriefErr('')
+    saveDiscoveryBrief(detail.engagement.engagement_id, {
+      statement: briefStatement.trim(),
+      target_user: briefTargetUser.trim(),
+      task: briefTask.trim(),
+      allowed_scope: briefScope.trim(),
+      value_summary: briefValue.trim(),
+      business_owner: briefOwner.trim(),
+    })
+      .then((res) => {
+        const text = `已保存 Discovery Brief v${res.version}（门禁：${res.gate?.ready_for_ard ? '已达标' : '待补齐'}）`
+        setCreateMsg(text)
+        onNotify?.('ok', text)
+        setShowBriefSheet(false)
+        onChanged?.()
+      })
+      .catch((cause: unknown) => setBriefErr(errorText(cause)))
+      .finally(() => setBriefBusy(false))
+  }
+
+  const discoveryBriefBar = (
+    <div className="ops-card panel-span-full" data-testid="discovery-brief-card">
+      <div className="row-between">
+        <div>
+          <b>Discovery Brief（发现阶段摘要 · D-011）</b>
+          <div className="note">
+            {discoveryGate
+              ? discoveryGate.status === 'ready' && discoveryGate.ready === true
+                ? `已达标（v${discoveryGate.latest_version ?? 1} · 业务问题 / 四类干系人 / 权限边界与衡量指标已齐备）`
+                : discoveryGate.status === 'corrupt'
+                  ? `门禁文件异常（${discoveryGate.blocked_reasons.join(', ') || 'gate_file_corrupt'}），请重新保存`
+                  : `待补齐（阻塞项：${discoveryGate.blocked_reasons.join(', ') || '请核对必填字段'}）`
+              : '尚未录入 Discovery Brief，建议在锁定 ARD 前在此补录业务痛点、边界与干系人。'}
+          </div>
+        </div>
+        <button
+          type="button"
+          className="admin-btn admin-btn--primary"
+          onClick={() => setShowBriefSheet(true)}
+          data-testid="open-discovery-brief-btn"
+        >
+          {discoveryGate ? '+ 修订 Discovery Brief' : '+ 填写 Discovery Brief'}
+        </button>
+      </div>
+    </div>
+  )
+
+  const discoveryBriefSheet = (
+    <SlideOverSheet
+      open={showBriefSheet}
+      busy={briefBusy}
+      title="录入 / 修订 Discovery Brief（发现摘要）"
+      kicker="02 资料与需求 · 锁定 ARD 前边界对齐"
+      subtitle="固化核心痛点、目标用户、任务边界与安全红线，自动通过 Discovery 门禁并写入事件账。"
+      testId="sheet-discovery-brief"
+      width="md"
+      onClose={() => setShowBriefSheet(false)}
+    >
+      {briefErr && <p className="admin-error">保存 Discovery Brief 失败：{briefErr}</p>}
+      <form className="admin-form" onSubmit={onSaveBrief} data-testid="discovery-brief-form">
+        <label className="admin-field">
+          <span>核心业务痛点（Problem Statement）*</span>
+          <textarea
+            rows={2}
+            value={briefStatement}
+            onChange={(e) => setBriefStatement(e.target.value)}
+            placeholder="例如：当前日报与看板依赖人工整理，且缺少全量数据真机验真导致上线回退"
+            required
+          />
+        </label>
+        <label className="admin-field">
+          <span>目标一线用户（Target User）*</span>
+          <input value={briefTargetUser} onChange={(e) => setBriefTargetUser(e.target.value)} required />
+        </label>
+        <label className="admin-field">
+          <span>核心交付任务（Core Task）*</span>
+          <input value={briefTask} onChange={(e) => setBriefTask(e.target.value)} required />
+        </label>
+        <label className="admin-field">
+          <span>业务负责人 / 拍板人（Business Owner）*</span>
+          <input value={briefOwner} onChange={(e) => setBriefOwner(e.target.value)} required />
+        </label>
+        <label className="admin-field">
+          <span>允许执行范围与安全边界（Allowed Scope）*</span>
+          <input value={briefScope} onChange={(e) => setBriefScope(e.target.value)} required />
+        </label>
+        <label className="admin-field">
+          <span>预期业务价值（Value Summary）*</span>
+          <input value={briefValue} onChange={(e) => setBriefValue(e.target.value)} required />
+        </label>
+        <div className="admin-row__actions">
+          <button className="admin-btn admin-btn--primary" type="submit" disabled={briefBusy} data-testid="save-discovery-brief-btn">
+            {briefBusy ? '保存中…' : '保存 Discovery Brief'}
+          </button>
+          <button className="admin-btn" type="button" onClick={() => setShowBriefSheet(false)}>
+            取消
+          </button>
+        </div>
+      </form>
+    </SlideOverSheet>
+  )
 
   const createSheet = (
     <SlideOverSheet
@@ -239,8 +360,10 @@ export function ArdView({
     return (
       <div className="ard-grid" data-testid="view-ard">
         <ActionConfirmModal {...modalProps} />
+        {discoveryBriefSheet}
         {createSheet}
         {createMsg && <p className="admin-ok panel-span-full">{createMsg}</p>}
+        {discoveryBriefBar}
         <div id="module-context-ledger" className={`panel-span-full ${highlightedAnchor === 'module-context-ledger' ? 'anchor-highlight' : ''}`}>
           <ContextLedgerPanel
             key={`ctx-${detail.engagement.engagement_id}`}
@@ -278,8 +401,10 @@ export function ArdView({
   return (
     <div className="ard-grid" data-testid="view-ard">
       <ActionConfirmModal {...modalProps} />
+      {discoveryBriefSheet}
       {createSheet}
       {createMsg && <p className="admin-ok panel-span-full">{createMsg}</p>}
+      {discoveryBriefBar}
       {preLockWarnings.length > 0 && (
         <div className="warning panel-span-full">
           <b>锁版前上下文校验提示（非阻断，建议核对）：</b>

@@ -93,6 +93,12 @@ def test_fde_cli_five_family_convergence_global_flags_and_legacy_alias_compatibi
     out_fam_after = json.loads(capsys.readouterr().out)
     assert fde_cli.main(["--data-dir", str(data_dir), "--json", "portfolio"]) == 0
     out_flat = json.loads(capsys.readouterr().out)
+    for payload in (out_fam_before, out_fam_after, out_flat):
+        # 剥离跨秒时钟字段，避免 3 次连续 CLI 调用跨越整秒触发假失败
+        if isinstance(payload.get("portfolio"), dict) and "generated_at" in payload["portfolio"]:
+            assert isinstance(payload["portfolio"].pop("generated_at"), str)
+        if "generated_at" in payload:
+            assert isinstance(payload.pop("generated_at"), str)
     assert out_fam_before == out_fam_after == out_flat
 
     # 4) `--list-all-commands` 在根选项区有效，但在 `--` 或子命令参数位绝不劫持（Codex #12 / Claude #7）

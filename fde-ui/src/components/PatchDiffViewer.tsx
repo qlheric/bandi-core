@@ -161,6 +161,7 @@ export function PatchDiffViewer({
   const [err, setErr] = useState('')
   const [showTakeover, setShowTakeover] = useState(false)
   const [showEscalate, setShowEscalate] = useState(false)
+  const [showDockerOutput, setShowDockerOutput] = useState(false)
   const [wsInput, setWsInput] = useState(() => pickPreferredWorkspace(defaultWorkspace, allowedWorkspaces))
   const [rawPatchText, setRawPatchText] = useState('')
   const [takeoverNote, setTakeoverNote] = useState('')
@@ -186,6 +187,7 @@ export function PatchDiffViewer({
     setHandoffResult(null)
     setShowTakeover(false)
     setShowEscalate(false)
+    setShowDockerOutput(false)
     setRawPatchText('')
     setRunDocker(false)
     setDockerRunner('unittest')
@@ -196,6 +198,7 @@ export function PatchDiffViewer({
         setPatch(res.patch)
         const t1 = res.patch.tier1_report
         setRunDocker(Boolean(t1 && t1.executed))
+        setShowDockerOutput(Boolean(t1?.output_excerpt && !t1.passed))
         setDockerRunner((t1?.runner || 'unittest') as DockerRunnerKind)
         setDockerTargetsText((t1?.test_targets || []).join('\n'))
       })
@@ -517,12 +520,26 @@ export function PatchDiffViewer({
           )}
 
           {patch.tier1_report?.output_excerpt && (
-            <details className="mt-xs">
-              <summary className="summary-toggle">查看 Tier-1 隔离 Docker 单测脱敏输出</summary>
-              <pre className="code-preview" style={{ maxHeight: 160, overflowY: 'auto' }}>
-                {patch.tier1_report.output_excerpt}
-              </pre>
-            </details>
+            <div className="mt-xs" data-testid="patch-docker-output-box">
+              <button
+                type="button"
+                className="ghost-btn"
+                aria-expanded={showDockerOutput}
+                onClick={() => setShowDockerOutput((v) => !v)}
+                data-testid="patch-toggle-docker-output-btn"
+              >
+                {showDockerOutput ? '收起 Tier-1 隔离 Docker 单测脱敏输出' : '展开 Tier-1 隔离 Docker 单测脱敏输出'}
+              </button>
+              {showDockerOutput && (
+                <pre
+                  className="code-preview mt-xs"
+                  style={{ maxHeight: 240, overflowY: 'auto' }}
+                  data-testid="patch-docker-output-pre"
+                >
+                  {patch.tier1_report.output_excerpt}
+                </pre>
+              )}
+            </div>
           )}
 
             <div className="ops-actions mt-xs" data-testid="patch-hitl-actions">
@@ -587,8 +604,9 @@ export function PatchDiffViewer({
                       placeholder="简述人工修正要点"
                     />
                   </label>
-                  <label>
-                    <input type="checkbox" checked={runDocker} onChange={(e) => setRunDocker(e.target.checked)} /> 启用 Tier-1 隔离 Docker 单测
+                  <label className="inline-check">
+                    <input type="checkbox" checked={runDocker} onChange={(e) => setRunDocker(e.target.checked)} />
+                    <span>启用 Tier-1 隔离 Docker 单测</span>
                   </label>
                   {runDocker && (
                     <>
@@ -695,8 +713,9 @@ export function PatchDiffViewer({
                     补充指令（可选）
                     <input type="text" value={takeoverNote} onChange={(e) => setTakeoverNote(e.target.value)} />
                   </label>
-                  <label>
-                    <input type="checkbox" checked={runDocker} onChange={(e) => setRunDocker(e.target.checked)} /> 启用 Tier-1 隔离 Docker 单测
+                  <label className="inline-check">
+                    <input type="checkbox" checked={runDocker} onChange={(e) => setRunDocker(e.target.checked)} />
+                    <span>启用 Tier-1 隔离 Docker 单测</span>
                   </label>
                   {runDocker && (
                     <>

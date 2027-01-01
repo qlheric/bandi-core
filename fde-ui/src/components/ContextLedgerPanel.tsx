@@ -27,7 +27,7 @@ import type {
   RepoIntakeResult,
 } from '../types'
 
-type SubTab = 'facts' | 'triage' | 'interfaces' | 'prototypes'
+type SubTab = 'facts' | 'sources' | 'triage' | 'interfaces' | 'prototypes'
 
 export function ContextLedgerPanel({
   detail,
@@ -123,6 +123,7 @@ export function ContextLedgerPanel({
   const [protoPreview, setProtoPreview] = useState<PrototypeSafePreview | null>(null)
   const [quickFeedback, setQuickFeedback] = useState('')
   const [archaeologyRes, setArchaeologyRes] = useState<ArchaeologyResult | null>(null)
+  const [expandedSourceId, setExpandedSourceId] = useState('')
 
   const splitIds = (raw: string) =>
     raw
@@ -453,6 +454,14 @@ export function ContextLedgerPanel({
         <button className={`admin-btn ${tab === 'facts' ? 'admin-btn--primary' : ''}`} type="button" onClick={() => setTab('facts')}>
           现有事实 ({activeFacts.length})
         </button>
+        <button
+          className={`admin-btn ${tab === 'sources' ? 'admin-btn--primary' : ''}`}
+          type="button"
+          onClick={() => setTab('sources')}
+          data-testid="context-tab-sources"
+        >
+          原始资料 ({ctx?.raw_sources_count ?? 0})
+        </button>
         <button className={`admin-btn ${tab === 'triage' ? 'admin-btn--primary' : ''}`} type="button" onClick={() => setTab('triage')}>
           推测 ({openAssumptions.length}) &amp; 待确认 ({openQuestions.length})
         </button>
@@ -465,9 +474,52 @@ export function ContextLedgerPanel({
           onClick={() => setTab('prototypes')}
           data-testid="context-tab-prototypes"
         >
-          交互原型 ({ctx?.prototypes_count ?? 0}) &amp; 资料 ({ctx?.raw_sources_count ?? 0})
+          交互原型 ({ctx?.prototypes_count ?? 0})
         </button>
       </div>
+
+      {tab === 'sources' && (
+        <div className="admin-table" data-testid="context-raw-sources-list">
+          {(ctx?.raw_sources ?? []).map((s) => {
+            const isOpen = expandedSourceId === s.source_id
+            return (
+              <div className="admin-row row-top" key={s.source_id} data-testid={`raw-source-row-${s.source_id}`}>
+                <div className="admin-row__main">
+                  <b>[{s.kind}] {s.title}</b>
+                  <small>
+                    {s.ref} · {s.bytes_size ?? 0} B
+                    {s.sha256 ? ` · sha=${s.sha256.slice(0, 12)}` : ''}
+                  </small>
+                </div>
+                <div className="admin-row__actions">
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    aria-expanded={isOpen}
+                    onClick={() => setExpandedSourceId((cur) => (cur === s.source_id ? '' : s.source_id))}
+                    data-testid={`raw-source-toggle-${s.source_id}`}
+                  >
+                    {isOpen ? '收起内容' : '查看摘录与全文指纹'}
+                  </button>
+                </div>
+                {isOpen && (
+                  <div className="admin-row__full mt-xs" data-testid={`raw-source-detail-${s.source_id}`}>
+                    <small className="muted mono">
+                      source_id: {s.source_id} · 完整 SHA-256: {s.sha256 || '—'} · 登记人: {s.recorded_by || '—'} · 时间: {s.recorded_at || '—'}
+                    </small>
+                    <pre className="code-preview mt-xs" style={{ maxHeight: 280, overflowY: 'auto' }}>
+                      {s.excerpt || '（该资料暂无脱敏正文摘录）'}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            )
+          })}
+          {!(ctx?.raw_sources ?? []).length && (
+            <p className="note">尚无原始资料；点击右上角「只读摄取仓库」即可扫描文档与代码摘要。</p>
+          )}
+        </div>
+      )}
 
       {tab === 'facts' && (
         <div>
@@ -844,16 +896,9 @@ export function ContextLedgerPanel({
             </section>
           )}
 
-          <div className="admin-table">
-            {(ctx?.raw_sources ?? []).slice(0, 12).map((s) => (
-              <div className="admin-row" key={s.source_id}>
-                <div className="admin-row__main">
-                  <b>[{s.kind}] {s.title}</b>
-                  <small>{s.ref}{s.sha256 ? ` · sha=${s.sha256.slice(0, 12)}` : ''}</small>
-                </div>
-              </div>
-            ))}
-          </div>
+          {!(ctx?.prototypes ?? []).length && (
+            <p className="note">尚无交互原型；可在上方登记离线 HTML 原型并在沙箱中安全试看。</p>
+          )}
         </div>
       )}
     </Panel>

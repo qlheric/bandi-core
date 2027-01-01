@@ -3,6 +3,22 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v4.4.1] - 2027-01-02
+
+### Field Polish Closure: `fde-ui` 6 Proven Defects × Target-Repo Verifier Scaffold & Safe `/tmp` Container Env × `D-018` TDRL Fix × Real Docker & Chromium CDP Self-Verification
+- **`fde-ui` Six Field Defects Closed (`D-011`/`D-013`/`D-017`/`D-019`/`D-021`/`D-046`)**:
+  - `D-011`: Added `GET/POST /api/fde/engagements/{eid}/discovery-brief` (`v2/console/fde_routes_layer3.py`) + embedded Discovery Brief status bar & slide-over form directly in `02` `ArdView.tsx`; split `raw_sources` into a dedicated `原始资料` tab in `ContextLedgerPanel.tsx` with click-to-expand excerpt & full 64-char SHA-256.
+  - `D-013`: Moved `.toast-host` to top-right (`top: 64px`) so notifications never cover bottom action buttons; promoted execution mode & allowlisted readonly workspace outside collapsed `<details>` in `AcBatchLauncher.tsx` and updated copy dynamically on manual mode switch.
+  - `D-017`: Wired SSE `step`/`token` events in `AcJobStreamView.tsx` + `AcWorkerPanel.tsx` to advance live `activeJob.status` (`queued → running`) and `step_index` in real time, and added a collapse/expand toggle on the live token stream.
+  - `D-019` / `D-021` / `D-046`: Replaced native `<details>` for Tier-1 Docker output in `PatchDiffViewer.tsx` with controlled `showDockerOutput` state (auto-expanded on failure) + fixed `.summary-toggle` `display: list-item`; moved `PatchDiffViewer` into a full-width `.admin-row__full` row with safe flex wrapping, eliminating horizontal overflow at `1123×805` (`0 px` overflow, `fde-ui` initial gzip `111,004 / 117,760 B`).
+- **Target-Repo Verifier Scaffold & Safe Container `/tmp/*` Env (`D-008`/`D-009`/`D-051`)**:
+  - Added `v2/fde/verifier_scaffold.py` and lazy CLI `bandi init-verifier` to inspect target repos read-only and generate non-root `Dockerfile.bandi-verifier` + schema-valid `.bandi/verify.json`.
+  - Added `validate_container_tmp_env` in `v2/fde/patch_docker_runner.py` (strict `/tmp` subpath allowlist, rejecting reserved/secret vars) and wired `container_tmp_env` through `v2/fde/gate_branch.py` and `BANDI_PATCH_DOCKER_TMP_ENV`.
+- **`D-018` TDRL Early-Stop Fix (`v2/fde/worker_spi.py`)**:
+  - Moved `tdrl_deadline_s` check (now configurable via `BANDI_TDRL_DEADLINE_S`, default `600s`) right before invoking the next repair LLM call so already-generated candidate patches are never discarded, and properly caught `retry_res["success"] is False`.
+- **Real Live Self-Verification**:
+  - Verified live against real Docker (`python:3.14-slim`, `--network=none --read-only --user 65534:65534`), native `bandi` CLI (`init-verifier` → `gate-branch` → `next` → `deliver` → `pack-export` → `apply-pack --dry-run/--worktree` → Rust read-only `doctor`), and real headless Chromium CDP across `fde-ui` (`1123×805`) & `fde-portal` (`1280×800`).
+
 ## [v4.4.0] - 2027-01-02
 
 ### Active Harness Driver × Layer 1–3 Field Hardening × UI/CLI Subtraction & Single-Repo Consolidation (Phase 0 + Changes 1–5)

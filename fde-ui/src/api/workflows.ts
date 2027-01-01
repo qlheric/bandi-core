@@ -762,3 +762,41 @@ export async function escalateAcRunPatch(
     input,
   )
 }
+
+export interface DiscoveryBriefResponse {
+  discovery_brief: Record<string, unknown> | null
+  version: number
+  versions: number[]
+  gate: { ready_for_ard: boolean; blocked_reasons: string[] } | null
+}
+
+export async function getDiscoveryBrief(id: string): Promise<DiscoveryBriefResponse> {
+  return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/discovery-brief`)
+}
+
+export async function saveDiscoveryBrief(
+  id: string,
+  input: {
+    statement: string
+    target_user: string
+    task: string
+    frequency?: string
+    consequence?: string
+    business_owner?: string
+    real_user?: string
+    data_owner?: string
+    decision_maker?: string
+    allowed_scope?: string
+    prohibited?: string[]
+    human_review?: string
+    rollback?: string
+    value_summary?: string
+    ai_fit?: 'suitable' | 'not_suitable'
+    ai_fit_reason?: string
+    metric_name?: string
+    metric_baseline?: string
+    metric_target?: string
+  },
+): Promise<DiscoveryBriefResponse> {
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/discovery-brief`, input)
+}

@@ -2,8 +2,8 @@
 
 ## 当前口径（先读）
 
-- [README](../README.md)：项目定位（`v4.4.0` 主动式 FDE 交付 Harness 与客户验收工作台：核心取舍、系统架构、快速开始、CLI 速查、六条工程红线与目录索引）。
-- [CHANGELOG](../CHANGELOG.md)：全版本单一变更总账（`v1.0.0` → `v4.4.0`）。
+- [README](../README.md)：项目定位（`v4.4.1` 主动式 FDE 交付 Harness 与客户验收工作台：核心取舍、系统架构、快速开始、CLI 速查、六条工程红线与目录索引）。
+- [CHANGELOG](../CHANGELOG.md)：全版本单一变更总账（`v1.0.0` → `v4.4.1`）。
 - [fde-workbench-migration-equivalence-ledger.md](fde-workbench-migration-equivalence-ledger.md)：`G:\fde-workbench` 10 份领域 Skill 收编、子系统处置与单仓收口等价核验台账。
 - [skills/bandi-harness-driver/SKILL.md](../skills/bandi-harness-driver/SKILL.md) & [skills/bandi-field-discovery-and-cutover/SKILL.md](../skills/bandi-field-discovery-and-cutover/SKILL.md)：外部编码 Agent 反向驱动协议（`bandi next`）与四行业现场摸底追问 Rubric / Pre-Cutover 门禁。
 - [bandi-fde-project-bid-v43.md](bandi-fde-project-bid-v43.md)：企业级项目技术标书与实施交付标准方案模板（面向采购/CIO/CISO/QA，基于 OpenSpec 契约与 `v4.3.0` 实测数据）。

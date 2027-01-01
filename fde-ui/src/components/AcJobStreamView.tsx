@@ -27,6 +27,7 @@ export function useAcJobStream(
   eid: string,
   callbacks: {
     onActiveJob: (job: AcWorkerJob) => void
+    onStepProgress?: (patch: { status?: AcWorkerJob['status']; step_index?: number; step_total?: number }) => void
     onTerminalJob: (job: AcWorkerJob) => void
     onMessage: (text: string) => void
     onError: (text: string) => void
@@ -125,6 +126,11 @@ export function useAcJobStream(
                 cursor = Math.max(cursor, parsed.seq)
                 setTranscript((prev) => (prev.some((x) => x.seq === parsed.seq) ? prev : [...prev, parsed]))
               }
+              cbRef.current.onStepProgress?.({
+                status: 'running',
+                step_index: typeof parsed.step_index === 'number' ? parsed.step_index : undefined,
+                step_total: typeof parsed.step_total === 'number' ? parsed.step_total : undefined,
+              })
             } catch {
               /* 忽略单条坏帧 */
             }
@@ -139,6 +145,7 @@ export function useAcJobStream(
               }
               if (typeof parsed.text === 'string' && parsed.text) {
                 setLiveTokens((prev) => (prev + parsed.text).slice(-8000))
+                cbRef.current.onStepProgress?.({ status: 'running' })
               }
             } catch {
               /* 忽略单条坏 token 帧 */
@@ -278,6 +285,7 @@ export function AcJobStreamView({
   onCancel: () => void
   onRetry: (job: AcWorkerJob) => void
 }) {
+  const [showLiveTokens, setShowLiveTokens] = useState(true)
   const jobIsActive = Boolean(activeJob && !TERMINAL_JOB_STATES.has(activeJob.status))
   const jobCanRetry = Boolean(
     activeJob && (activeJob.status === 'cancelled' || activeJob.status === 'failed' || activeJob.status === 'interrupted'),
@@ -377,10 +385,23 @@ export function AcJobStreamView({
 
           {liveTokens && (
             <div className="mt-xs" data-testid="ac-job-live-tokens">
-              <small className="muted mono">实时 Token 流（已脱敏 · 仅内存瞬时推流）</small>
-              <pre className="code-preview" style={{ maxHeight: 160, overflowY: 'auto', marginTop: 4 }}>
-                {liveTokens}
-              </pre>
+              <div className="row-between">
+                <small className="muted mono">实时 Token 流（已脱敏 · 仅内存瞬时推流 · {liveTokens.length} 字符）</small>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  aria-expanded={showLiveTokens}
+                  onClick={() => setShowLiveTokens((v) => !v)}
+                  data-testid="ac-job-live-tokens-toggle"
+                >
+                  {showLiveTokens ? '折叠实时流' : '展开实时流'}
+                </button>
+              </div>
+              {showLiveTokens && (
+                <pre className="code-preview" style={{ maxHeight: 160, overflowY: 'auto', marginTop: 4 }}>
+                  {liveTokens}
+                </pre>
+              )}
             </div>
           )}
 

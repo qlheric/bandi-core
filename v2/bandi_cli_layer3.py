@@ -280,10 +280,56 @@ def cmd_pre_cutover(args: argparse.Namespace, default_data_dir_fn: Callable[[str
     return 2
 
 
+def cmd_init_verifier(args: argparse.Namespace, default_data_dir_fn: Callable[[str], Path]) -> int:
+    from v2.fde import verifier_scaffold as vs
+
+    _ = default_data_dir_fn
+    tmp_env_map: dict[str, str] = {}
+    for raw_pair in list(getattr(args, "tmp_env", None) or []):
+        pair = str(raw_pair or "").strip()
+        if "=" not in pair:
+            _emit(
+                {"ok": False, "code": "invalid", "message": f"--tmp-env 须为 KEY=/tmp/... 格式：{pair!r}"},
+                as_json=bool(args.json),
+                plain_line=f"[bandi init-verifier] 失败(invalid): --tmp-env 须为 KEY=/tmp/... 格式：{pair!r}",
+            )
+            return 2
+        k, v = pair.split("=", 1)
+        tmp_env_map[k.strip()] = v.strip()
+    try:
+        rep = vs.scaffold_verifier_config(
+            Path(args.repo),
+            image_tag=str(args.image or ""),
+            runner=str(args.runner or ""),
+            test_targets=list(getattr(args, "target", None) or []),
+            container_tmp_env=tmp_env_map or None,
+            write=bool(args.write),
+            overwrite=bool(args.overwrite),
+        )
+        _emit(
+            {"ok": True, "scaffold": rep},
+            as_json=bool(args.json),
+            plain_line=(
+                f"[bandi init-verifier] repo={rep['repo_name']} runner={rep['runner']} "
+                f"image={rep['docker_image']} written={rep['written']} files={rep['written_files']}"
+            ),
+        )
+        return 0
+    except (vs.VerifierScaffoldError, OSError, ValueError) as exc:
+        code = getattr(exc, "code", "invalid")
+        _emit(
+            {"ok": False, "code": code, "message": str(exc)},
+            as_json=bool(args.json),
+            plain_line=f"[bandi init-verifier] 失败({code}): {exc}",
+        )
+        return 2
+
+
 __all__ = [
     "cmd_feedback",
     "cmd_review_zone",
     "cmd_autostart",
     "cmd_radar",
     "cmd_pre_cutover",
+    "cmd_init_verifier",
 ]

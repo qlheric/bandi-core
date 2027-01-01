@@ -961,7 +961,11 @@ class LocalPatchProposalAdapter:
         max_repairs = 0 if spec.patch_edits else max(0, min(int(spec.max_repair_rounds), 2))
         total_attempts = 1 + max_repairs
         tdrl_started = _time.monotonic()
-        tdrl_deadline_s = 300.0
+        raw_deadline = str((spec.env or os.environ).get("BANDI_TDRL_DEADLINE_S") or "").strip()
+        try:
+            tdrl_deadline_s = max(30.0, min(1800.0, float(raw_deadline))) if raw_deadline else 600.0
+        except ValueError:
+            tdrl_deadline_s = 600.0
         proposal: dict[str, Any] | None = None
         last_valid_proposal: dict[str, Any] | None = None
         last_err: patch_sandbox.PatchSandboxError | None = None
@@ -972,9 +976,6 @@ class LocalPatchProposalAdapter:
         for attempt in range(total_attempts):
             if _check_cancel(is_cancelled, handle):
                 return handle
-            if attempt > 0 and (_time.monotonic() - tdrl_started) >= tdrl_deadline_s:
-                stopped_reason = "tdrl_timeout_wall"
-                break
             att_started = _time.monotonic()
             feedback_msg = ""
             feedback_phase = ""
@@ -1126,6 +1127,11 @@ class LocalPatchProposalAdapter:
             if not feedback_msg:
                 break
 
+            # D-018：在发起下一轮 LLM 自修前检查总时限墙，绝不丢弃上一轮已经生成待验真的 edits_or_raw
+            if (_time.monotonic() - tdrl_started) >= tdrl_deadline_s:
+                stopped_reason = "tdrl_timeout_wall"
+                break
+
             _emit(
                 emit_event,
                 {
@@ -1173,7 +1179,13 @@ class LocalPatchProposalAdapter:
                 )
                 edits_or_raw = str(retry_res.get("text") or "").strip()
                 tool_trace.extend(list(retry_res.get("tool_trace") or [])[:10])
-                if not edits_or_raw:
+                if retry_res.get("success") is False:
+                    retry_err_code = "local_error"
+                    retry_fail_summary = sanitize_slice(
+                        str(retry_res.get("error") or edits_or_raw or "TDRL 自修轮本地模型调用失败"),
+                        max_len=240,
+                    )
+                elif not edits_or_raw:
                     retry_err_code = "empty_output"
                     retry_fail_summary = "TDRL 自修轮本地模型返回空输出"
             except local_executor.LocalExecutorError as exc:

@@ -936,6 +936,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_pc.add_argument("--actor", default="fde-cli@local")
     p_pc.add_argument("--json", action="store_true", default=False)
 
+    p_iv = sub.add_parser("init-verifier", help="为目标仓库生成离线非 root 验证镜像 Dockerfile 与 .bandi/verify.json 脚手架（D-008/D-009/D-051）")
+    p_iv.add_argument("--repo", required=True, help="目标仓库根目录")
+    p_iv.add_argument("--image", default="", help="目标 Docker 镜像标签（默认 bandi-verifier:<repo>）")
+    p_iv.add_argument("--runner", default="", help="可选显式 runner（pytest/unittest/node_test/npm_test/go_test/cargo_test）")
+    p_iv.add_argument("--target", action="append", default=[], help="可选默认测试路径（可重复）")
+    p_iv.add_argument("--tmp-env", action="append", default=[], help="安全容器 /tmp 临时目录环境变量 KEY=/tmp/dir（可重复，D-009）")
+    p_iv.add_argument("--write", action="store_true", default=False, help="实际写入 Dockerfile.bandi-verifier 与 .bandi/verify.json（默认只读预览）")
+    p_iv.add_argument("--overwrite", action="store_true", default=False, help="允许覆盖已有脚手架文件")
+    p_iv.add_argument("--json", action="store_true", default=False)
+
     p_fde = sub.add_parser("fde", help="转发至班底 FDE 交付主干子命令（懒加载，零全仓导入开销）")
     p_fde.add_argument("fde_args", nargs=argparse.REMAINDER, help="传给 scripts/fde.py 的子命令与参数")
 
@@ -993,7 +1003,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "gate-branch": bandi_cli_layer2.cmd_gate_branch,
         }
         return l2_handlers[args.command](args, _default_data_dir)
-    if args.command in ("feedback", "review-zone", "autostart", "radar", "pre-cutover"):
+    if args.command in ("feedback", "review-zone", "autostart", "radar", "pre-cutover", "init-verifier"):
         from v2 import bandi_cli_layer3
 
         l3_handlers = {
@@ -1002,6 +1012,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "autostart": bandi_cli_layer3.cmd_autostart,
             "radar": bandi_cli_layer3.cmd_radar,
             "pre-cutover": bandi_cli_layer3.cmd_pre_cutover,
+            "init-verifier": bandi_cli_layer3.cmd_init_verifier,
         }
         return l3_handlers[args.command](args, _default_data_dir)
     return 1

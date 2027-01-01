@@ -1174,10 +1174,18 @@ def evaluate_verify_hooks(
         else:
             cfg = {}
 
-    allowed_top = {"schema_version", "runner", "docker_image", "test_targets", "hooks"}
+    allowed_top = {"schema_version", "runner", "docker_image", "test_targets", "container_tmp_env", "hooks"}
     unknown_top = sorted(str(k) for k in cfg.keys() if str(k) not in allowed_top)
     if unknown_top:
         raise GateBranchError("invalid_verify_config", f".bandi/verify.json 包含未允许字段：{', '.join(unknown_top)}", exit_code=1)
+
+    raw_tmp_env = cfg.get("container_tmp_env")
+    validated_tmp_env = dict(
+        patch_docker_runner.validate_container_tmp_env(
+            raw_tmp_env,
+            error_cls=lambda code, msg: GateBranchError("invalid_verify_config", f"{code}: {msg}", exit_code=1),
+        )
+    )
 
     hooks_cfg = cfg.get("hooks") if isinstance(cfg.get("hooks"), Mapping) else {}
     allowed_hooks = {"build_dist", "dep_lock_check", "cold_browser_smoke", "full_scale_smoke"}
@@ -1416,6 +1424,7 @@ def evaluate_verify_hooks(
             "runner": str(cfg.get("runner") or ""),
             "docker_image": str(cfg.get("docker_image") or ""),
             "test_targets": list(cfg.get("test_targets") or []),
+            "container_tmp_env": validated_tmp_env,
         },
     }
 
@@ -1688,13 +1697,19 @@ def run_gate_branch(
             run_env.setdefault(patch_docker_runner.DOCKER_VERIFIER_ENV, "1")
             if hooks_eval["config_defaults"]["docker_image"] and not run_env.get(patch_docker_runner.DOCKER_IMAGE_ENV):
                 run_env[patch_docker_runner.DOCKER_IMAGE_ENV] = hooks_eval["config_defaults"]["docker_image"]
+            eff_tmp_env = dict(hooks_eval["config_defaults"].get("container_tmp_env") or {})
+            verifier_kwargs: dict[str, Any] = {
+                "runner": eff_runner,
+                "test_targets": eff_targets,
+                "timeout_s": docker_timeout_s,
+                "original_workspace": repo_root,
+                "env": run_env,
+            }
+            if eff_tmp_env:
+                verifier_kwargs["extra_tmp_env"] = eff_tmp_env
             tier1_report = verifier_fn(
                 snapshot_dir,
-                runner=eff_runner,
-                test_targets=eff_targets,
-                timeout_s=docker_timeout_s,
-                original_workspace=repo_root,
-                env=run_env,
+                **verifier_kwargs,
             )
 
         container_required_missing = (not run_docker) and (clean_action in RELEASE_ACTIONS)

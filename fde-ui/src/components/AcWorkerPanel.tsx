@@ -80,6 +80,19 @@ export function AcWorkerPanel({
   const { transcript, liveTokens, drainingPaused, streamTransport, streamJobEvents, resetStream } =
     useAcJobStream(eid, {
       onActiveJob: (job) => setActiveJob(job),
+      onStepProgress: (patch) => {
+        setActiveJob((prev) => {
+          if (!prev || TERMINAL_JOB_STATES.has(prev.status)) return prev
+          const nextStatus = patch.status && prev.status === 'queued' ? patch.status : prev.status
+          const nextTotal = patch.step_total && patch.step_total > 0 ? patch.step_total : prev.step_total
+          const nextIdx =
+            typeof patch.step_index === 'number'
+              ? Math.max(prev.step_index || 0, patch.step_index)
+              : prev.step_index
+          if (nextStatus === prev.status && nextIdx === prev.step_index && nextTotal === prev.step_total) return prev
+          return { ...prev, status: nextStatus, step_index: nextIdx, step_total: nextTotal }
+        })
+      },
       onTerminalJob: (job) => {
         setActiveJob(job)
         setRecentJobs((prev) => [job, ...prev.filter((j) => j.run_id !== job.run_id)].slice(0, 6))

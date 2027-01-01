@@ -123,6 +123,7 @@ export function AcBatchLauncher({
   const [customSubdir, setCustomSubdir] = useState('')
   const [instruction, setInstruction] = useState(initialInstruction ?? '')
   const [receiptJson, setReceiptJson] = useState('')
+  const [modeManual, setModeManual] = useState(false)
 
   useEffect(() => {
     if (initialInstruction) {
@@ -131,10 +132,11 @@ export function AcBatchLauncher({
     }
   }, [initialInstruction])
 
+  const modeVerb = modeManual ? '已手动切换为' : '已默认选用'
   const autoRouteExplain =
     dataLevel === 'L1'
-      ? `当前密级 ${dataLevel}，默认选用「${WORKER_MODE_LABELS[mode]}」，可在下方高级选项切换私有化本地模型或外部跨家族回执。`
-      : `当前密级 ${dataLevel}，已自动选用「${WORKER_MODE_LABELS[mode]}」（严格零出网，仅允许本地核查或私有化本地模型，已禁用外部云端回执）。`
+      ? `当前密级 ${dataLevel}，${modeVerb}「${WORKER_MODE_LABELS[mode]}」，可直接切换执行模式与白名单只读工作区。`
+      : `当前密级 ${dataLevel}，${modeVerb}「${WORKER_MODE_LABELS[mode]}」（严格零出网，仅允许本地核查或私有化本地模型，已禁用外部云端回执）。`
 
   const usesLocalModel = mode === 'local_readonly_loop' || mode === 'local_patch_proposal'
 
@@ -336,43 +338,57 @@ export function AcBatchLauncher({
 
       <p className="note admin-field--full" data-testid="ac-worker-auto-route-hint">{autoRouteExplain}</p>
 
+      <div className="form-grid-2 admin-field--full" data-testid="ac-worker-primary-exec-options">
+        <label className="admin-field">
+          <span>执行模式（当前密级 {dataLevel}）</span>
+          <select
+            value={mode}
+            onChange={(e) => {
+              setModeManual(true)
+              setMode(e.target.value as WorkerMode)
+            }}
+            data-testid="ac-worker-mode-select"
+          >
+            <option value="deterministic_workspace_check">本地确定性工作区核查（全密级）</option>
+            <option value="local_readonly_loop">私有化本地模型只读循环（零出网）</option>
+            <option value="local_patch_proposal">沙箱化可验证代码补丁提案（R3 零修改原仓）</option>
+            <option value="external_cli_receipt" disabled={dataLevel !== 'L1'}>外部跨家族 CLI 回执接入（仅 L1 允许）</option>
+          </select>
+        </label>
+
+        {mode !== 'external_cli_receipt' && (
+          <label className="admin-field">
+            <span>白名单只读工作区（{usesLocalModel ? '必填' : '可选'}）</span>
+            <select value={workspace} onChange={(e) => setWorkspace(e.target.value)} required={usesLocalModel} aria-label="选择 AC 执行只读工作区">
+              <option value="">{usesLocalModel ? '请选择白名单只读工作区…' : '（不挂载外部目录，仅按台账核查）'}</option>
+              {allowedWorkspaces.map((ws) => (
+                <option key={ws.workspace_id} value={ws.workspace_id}>{ws.label}</option>
+              ))}
+              <option value="__custom_relative__">自定义当前项目内相对子目录…</option>
+            </select>
+          </label>
+        )}
+
+        {mode !== 'external_cli_receipt' && workspace === '__custom_relative__' && (
+          <label className="admin-field admin-field--full">
+            <span>项目内安全相对子目录 *</span>
+            <input value={customSubdir} onChange={(e) => setCustomSubdir(e.target.value)} placeholder="例如 repo 或 src（仅允许项目内相对路径）" required />
+          </label>
+        )}
+      </div>
+
       <label className="inline-check admin-field--full">
         <input type="checkbox" checked={autoAiReview} onChange={(e) => setAutoAiReview(e.target.checked)} data-testid="ac-worker-auto-ai-review-toggle" />
         <span>执行完成后自动触发跨模型家族只读 AI 实审（生成 review-artifact.md + SHA-256 绑定事件账，仍须人类独立复核拍板）</span>
       </label>
 
-      <details className="admin-field--full advanced-disclosure" data-testid="ac-worker-advanced">
-        <summary className="summary-toggle">高级执行选项（执行模式 / 只读工作区 / 多语言 Docker TDRL 自修）</summary>
+      <details
+        open={mode === 'local_patch_proposal' || mode === 'external_cli_receipt'}
+        className="admin-field--full advanced-disclosure"
+        data-testid="ac-worker-advanced"
+      >
+        <summary className="summary-toggle">高级执行选项（多语言 Docker TDRL 自修 / 只读 MCP / 实时 Token 流）</summary>
         <div className="form-grid-2 mt-xs">
-          <label className="admin-field">
-            <span>执行模式（当前密级 {dataLevel}）</span>
-            <select value={mode} onChange={(e) => setMode(e.target.value as WorkerMode)} data-testid="ac-worker-mode-select">
-              <option value="deterministic_workspace_check">本地确定性工作区核查（全密级）</option>
-              <option value="local_readonly_loop">私有化本地模型只读循环（零出网）</option>
-              <option value="local_patch_proposal">沙箱化可验证代码补丁提案（R3 零修改原仓）</option>
-              <option value="external_cli_receipt" disabled={dataLevel !== 'L1'}>外部跨家族 CLI 回执接入（仅 L1 允许）</option>
-            </select>
-          </label>
-
-          {mode !== 'external_cli_receipt' && (
-            <label className="admin-field">
-              <span>白名单只读工作区（{usesLocalModel ? '必填' : '可选'}）</span>
-              <select value={workspace} onChange={(e) => setWorkspace(e.target.value)} required={usesLocalModel} aria-label="选择 AC 执行只读工作区">
-                <option value="">{usesLocalModel ? '请选择白名单只读工作区…' : '（不挂载外部目录，仅按台账核查）'}</option>
-                {allowedWorkspaces.map((ws) => (
-                  <option key={ws.workspace_id} value={ws.workspace_id}>{ws.label}</option>
-                ))}
-                <option value="__custom_relative__">自定义当前项目内相对子目录…</option>
-              </select>
-            </label>
-          )}
-
-          {mode !== 'external_cli_receipt' && workspace === '__custom_relative__' && (
-            <label className="admin-field admin-field--full">
-              <span>项目内安全相对子目录 *</span>
-              <input value={customSubdir} onChange={(e) => setCustomSubdir(e.target.value)} placeholder="例如 repo 或 src（仅允许项目内相对路径）" required />
-            </label>
-          )}
 
           {usesLocalModel && (
             <div className="admin-field admin-field--full">

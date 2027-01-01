@@ -135,23 +135,6 @@ export function AcRunReviewBox({
                       ? '收起补丁 Diff 审阅器'
                       : `查看沙箱补丁 Diff（${run.patch_proposal.changed_files.length} 文件 · +${run.patch_proposal.diff_stats.lines_added}/-${run.patch_proposal.diff_stats.lines_removed}）`}
                   </button>
-                  {expandedPatchRunId === run.run_id && (
-                    <Suspense fallback={<p className="note mt-xs">正在加载补丁 Diff 审阅器…</p>}>
-                      <PatchDiffViewer
-                        engagementId={engagementId}
-                        runId={run.run_id}
-                        sodApproved={sodApproved}
-                        parentRunId={run.parent_run_id}
-                        takeoverKind={run.takeover_kind}
-                        patchAuthorActor={run.patch_author_actor}
-                        defaultWorkspace={getDefaultWorkspace()}
-                        allowedWorkspaces={allowedWorkspaces}
-                        onDerivedRunCreated={() => onChanged?.()}
-                        onClose={() => setExpandedPatchRunId('')}
-                        onNotify={onNotify}
-                      />
-                    </Suspense>
-                  )}
                 </div>
               )}
             </div>
@@ -184,6 +167,25 @@ export function AcRunReviewBox({
                 </button>
               )}
             </div>
+            {run.patch_proposal && expandedPatchRunId === run.run_id && (
+              <div className="admin-row__full">
+                <Suspense fallback={<p className="note mt-xs">正在加载补丁 Diff 审阅器…</p>}>
+                  <PatchDiffViewer
+                    engagementId={engagementId}
+                    runId={run.run_id}
+                    sodApproved={sodApproved}
+                    parentRunId={run.parent_run_id}
+                    takeoverKind={run.takeover_kind}
+                    patchAuthorActor={run.patch_author_actor}
+                    defaultWorkspace={getDefaultWorkspace()}
+                    allowedWorkspaces={allowedWorkspaces}
+                    onDerivedRunCreated={() => onChanged?.()}
+                    onClose={() => setExpandedPatchRunId('')}
+                    onNotify={onNotify}
+                  />
+                </Suspense>
+              </div>
+            )}
           </div>
         )
       })}

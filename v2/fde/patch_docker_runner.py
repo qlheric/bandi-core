@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -26,7 +27,94 @@ from . import runtime_probe, security_primitives
 DOCKER_VERIFIER_ENV = "BANDI_PATCH_DOCKER_VERIFIER"
 DOCKER_IMAGE_ENV = "BANDI_PATCH_DOCKER_IMAGE"
 DOCKER_ALLOWED_IMAGES_ENV = "BANDI_PATCH_DOCKER_ALLOWED_IMAGES"
+DOCKER_TMP_ENV_VAR = "BANDI_PATCH_DOCKER_TMP_ENV"
 DEFAULT_DOCKER_IMAGE = "python:3.14-slim"
+
+_SAFE_TMP_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_SAFE_TMP_ENV_VAL_RE = re.compile(r"^/tmp(?:/[A-Za-z0-9._-]+){0,12}$")
+_FORBIDDEN_TMP_ENV_EXACT = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PYTHONUSERBASE",
+        "PYTHONNOUSERSITE",
+        "PYTHONDONTWRITEBYTECODE",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "NODE_OPTIONS",
+        "NODE_ENV",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "GOPATH",
+        "GOCACHE",
+        "GOPROXY",
+        "GOSUMDB",
+        "CARGO_HOME",
+        "CARGO_NET_OFFLINE",
+    }
+)
+_FORBIDDEN_TMP_ENV_PREFIXES = ("BANDI_", "GIT_", "AWS_", "GCP_", "AZURE_", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_")
+_FORBIDDEN_TMP_ENV_SUBSTRS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "AUTH", "CREDENTIAL", "COOKIE", "DSN")
+
+
+def validate_container_tmp_env(
+    raw: Mapping[str, Any] | None,
+    *,
+    error_cls: type[Exception] = ValueError,
+) -> list[tuple[str, str]]:
+    """校验容器只读根下的安全 `/tmp/*` 项目临时目录环境变量（D-009）：仅放行受控键名与 `/tmp` 子路径。"""
+    if raw is None:
+        return []
+    if not isinstance(raw, Mapping):
+        raise error_cls("invalid", "container_tmp_env 必须是对象（key -> /tmp/... 路径）")  # type: ignore[call-arg]
+    if len(raw) > 16:
+        raise error_cls("invalid", "container_tmp_env 最多允许 16 项")  # type: ignore[call-arg]
+    out: list[tuple[str, str]] = []
+    for k, v in sorted(raw.items(), key=lambda kv: str(kv[0])):
+        key = str(k or "").strip()
+        if not _SAFE_TMP_ENV_KEY_RE.match(key):
+            raise error_cls("unsafe_env", f"container_tmp_env 键名非法（须大写字母/数字/下划线）：{key!r}")  # type: ignore[call-arg]
+        if (
+            key in _FORBIDDEN_TMP_ENV_EXACT
+            or key.startswith(_FORBIDDEN_TMP_ENV_PREFIXES)
+            or any(sub in key for sub in _FORBIDDEN_TMP_ENV_SUBSTRS)
+        ):
+            raise error_cls("unsafe_env", f"container_tmp_env 禁止覆盖系统/运行时或疑似凭据变量：{key}")  # type: ignore[call-arg]
+        if not isinstance(v, str):
+            raise error_cls("unsafe_env", f"container_tmp_env[{key}] 必须是字符串路径")  # type: ignore[call-arg]
+        val = v.strip()
+        if len(val) > 160 or ".." in val.split("/") or not _SAFE_TMP_ENV_VAL_RE.match(val):
+            raise error_cls(
+                "unsafe_env",
+                f"container_tmp_env[{key}] 仅允许指向容器内 /tmp 或 /tmp/<safe-subdir>：{val!r}",
+            )  # type: ignore[call-arg]
+        out.append((key, val))
+    return out
+
+
+def _parse_env_tmp_overrides(
+    environ: Mapping[str, str],
+    *,
+    error_cls: type[Exception] = ValueError,
+) -> list[tuple[str, str]]:
+    raw_txt = str(environ.get(DOCKER_TMP_ENV_VAR) or "").strip()
+    if not raw_txt:
+        return []
+    try:
+        parsed = json.loads(raw_txt)
+    except ValueError as exc:
+        raise error_cls("unsafe_env", f"{DOCKER_TMP_ENV_VAR} 必须是合法 JSON 对象：{exc}") from None  # type: ignore[call-arg]
+    return validate_container_tmp_env(parsed, error_cls=error_cls)
 
 SUPPORTED_DOCKER_RUNNERS: tuple[str, ...] = (
     "unittest",
@@ -473,6 +561,7 @@ def verify_patch_tier1_docker(
     test_targets: Sequence[str] = (),
     timeout_s: float = DEFAULT_DOCKER_TIMEOUT_S,
     original_workspace: Path | None = None,
+    extra_tmp_env: Mapping[str, str] | None = None,
     env: Mapping[str, str] | None = None,
     error_cls: type[Exception] = ValueError,
 ) -> dict[str, Any]:
@@ -496,6 +585,9 @@ def verify_patch_tier1_docker(
         )
     image = _resolve_allowed_docker_image(environ, runner=clean_runner, error_cls=error_cls)
     safe_targets = _validate_safe_test_targets(test_targets, error_cls=error_cls)
+    merged_tmp_env: dict[str, str] = dict(_parse_env_tmp_overrides(environ, error_cls=error_cls))
+    merged_tmp_env.update(validate_container_tmp_env(extra_tmp_env, error_cls=error_cls))
+    safe_extra_tmp_envs = sorted(merged_tmp_env.items())
     bounded_timeout = max(5.0, min(float(timeout_s), MAX_DOCKER_TIMEOUT_S))
 
     rt_info = runtime_probe.discover_docker_runtime(environ)
@@ -590,6 +682,8 @@ def verify_patch_tier1_docker(
             # 避免对原仓只读 node_modules 改写 SELinux 标签，仅放行只读容器标签读取
             cmd.extend(["--security-opt", "label=disable"])
         for ek, ev in container_envs:
+            cmd.extend(["-e", f"{ek}={ev}"])
+        for ek, ev in safe_extra_tmp_envs:
             cmd.extend(["-e", f"{ek}={ev}"])
         ws_mount_opts = "ro,z" if (selinux_enforcing and nm_mount_arg is None) else "ro"
         cmd.extend(["-v", f"{mount_src}:/workspace:{ws_mount_opts}"])
