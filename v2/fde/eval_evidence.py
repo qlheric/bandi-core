@@ -143,10 +143,11 @@ def _compute_regression_diff(
         cid for cid, v in curr_by_id.items()
         if v != "PASS" and base_by_id.get(cid) == "PASS"
     ]
-    # v1.0.0 GA：截断套件（基线 PASS 用例在本次缺失）同样视为回归，防删用例刷绿
+    # v4.4 Change 3：统一缺失基线锁——基线任意用例（无论原 PASS 还是原 FAIL）在本次缺失均判回归，
+    # 彻底防删失败用例刷高通过率。
     missing_baseline_cases = sorted(
-        cid for cid, v in base_by_id.items()
-        if v == "PASS" and cid not in curr_by_id
+        cid for cid in base_by_id.keys()
+        if cid not in curr_by_id
     )
     newly_failed = sorted(set(newly_failed_present) | set(missing_baseline_cases))
     newly_passed = sorted(

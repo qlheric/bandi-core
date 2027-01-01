@@ -158,6 +158,13 @@ def export_engagement_to_files(repo: Any, engagement_id: str, out_data_dir: Path
         (eng_out / "clause-registry.json").write_text(
             json.dumps(dict(cl_doc), ensure_ascii=False, indent=2), encoding="utf-8"
         )
+    # 同步导出 v4.4 Change 3 持久化域（代码出口策略与切服黑窗）
+    for ns_l2, fname_l2 in (("egress_policy", "egress-policy.json"), ("cutover_windows", "cutover-windows.json")):
+        l2_doc = repo.get_document(ns_l2, eid)
+        if isinstance(l2_doc, Mapping):
+            (eng_out / fname_l2).write_text(
+                json.dumps(dict(l2_doc), ensure_ascii=False, indent=2), encoding="utf-8"
+            )
     for _dk, acc_doc in repo.list_documents("portal_account", engagement_id=eid, skip_corrupt=True):
         if isinstance(acc_doc, Mapping) and str(acc_doc.get("account_id") or "").strip():
             aid = fde_store.validate_safe_id(str(acc_doc["account_id"]), "account_id")

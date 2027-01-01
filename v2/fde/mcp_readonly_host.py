@@ -500,7 +500,12 @@ def run_readonly_tool(
         rel_arg = str(params.get("rel_path") or "")
         doc_target, safe_rel = _resolve_jailed_target(ws_root, rel_arg, allow_root_dir=False)
         try:
-            result = docling_bridge.parse_document_readonly(doc_target, data_level=eng.data_level)
+            result = docling_bridge.parse_document_readonly(
+                doc_target,
+                data_level=eng.data_level,
+                data_dir=Path(data_dir),
+                engagement_id=eid,
+            )
         except docling_bridge.DoclingBridgeError as exc:
             raise McpReadonlyError(exc.code, str(exc)) from exc
         input_sha = str(result.get("source_sha256") or input_sha)

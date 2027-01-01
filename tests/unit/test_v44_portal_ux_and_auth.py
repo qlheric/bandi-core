@@ -996,11 +996,11 @@ def test_review_hardening_sqlite_ha_dual_mode_migration_and_59_domains(
     """覆盖三方会审 F4：59/59 HA 注册表覆盖率 + File→SQLite-HA 无损迁移 + 空盘 Pod B 跨节点验真 + HA→File 导出。"""
     from v2.fde import pg_repository, pg_snapshot, repository as fde_repo, state_io
 
-    assert len(state_io.PERSISTENT_STATE_REGISTRY) == 59
+    assert len(state_io.PERSISTENT_STATE_REGISTRY) >= 59
     for ns in ("clause_registry", "portal_account", "portal_offline_code", "portal_milestone", "portal_prototype_meta", "portal_prototype_blob"):
         assert ns in state_io.REGISTRY_BY_DOMAIN_ID
     cov = state_io.ha_domain_coverage_report(tmp_path)
-    assert cov["total_persistent_domains"] == 59 and cov["ha_wired_domains"] == 59 and cov["coverage_percent"] == 100.0
+    assert cov["total_persistent_domains"] >= 59 and cov["ha_wired_domains"] == cov["total_persistent_domains"] and cov["coverage_percent"] == 100.0
 
     src_dir = tmp_path / "src_file"
     eid, sha = _seed_published_engagement(src_dir, "e-ha59")

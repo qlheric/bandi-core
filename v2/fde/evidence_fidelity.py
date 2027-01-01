@@ -250,6 +250,74 @@ def summarize_fidelity_gaps(evidence_items: Sequence[Mapping[str, Any]]) -> dict
     }
 
 
+def derive_fidelity_from_gate_report(gate_report: Mapping[str, Any]) -> dict[str, Any]:
+    """根据 `gate-branch` 或非代码试点评测运行器报告客观派生 `fidelity` 元数据（绝不凭空标绿）。"""
+    hooks = gate_report.get("hooks") if isinstance(gate_report.get("hooks"), Mapping) else {}
+    tier1 = gate_report.get("tier1_report") if isinstance(gate_report.get("tier1_report"), Mapping) else {}
+    noncode = gate_report.get("noncode_eval") if isinstance(gate_report.get("noncode_eval"), Mapping) else {}
+
+    def _hook_state(name: str) -> str:
+        entry = hooks.get(name)
+        return str(entry.get("status") or "skipped_undeclared") if isinstance(entry, Mapping) else "skipped_undeclared"
+
+    build_st = _hook_state("build_dist")
+    dep_st = _hook_state("dep_lock_check")
+    browser_st = _hook_state("cold_browser_smoke")
+    scale_st = _hook_state("full_scale_smoke")
+
+    # 仅实际通过受验容器测试或非代码确定性评测门禁时方可置 verified_by_runner=True，
+    # 严禁纯静态文件检查钩子将未跑动态测试的结果粉饰为运行器已验证。
+    runner_executed = bool(
+        (tier1.get("executed") and tier1.get("passed"))
+        or (noncode.get("executed") and noncode.get("release_gate_passed"))
+    )
+
+    if scale_st == "passed":
+        data_scale = "full_prod_mirror"
+    elif noncode.get("data_scale") in DATA_SCALES:
+        data_scale = str(noncode["data_scale"])
+    else:
+        data_scale = "unknown"
+
+    if browser_st == "passed":
+        surface = "cold_browser"
+    elif noncode.get("surface") in SURFACES:
+        surface = str(noncode["surface"])
+    elif tier1.get("executed") and tier1.get("passed"):
+        surface = "unit"
+    else:
+        surface = "unknown"
+
+    dep_lock_ok = dep_st == "passed"
+    gaps: list[str] = []
+    if build_st != "passed":
+        gaps.append(f"build_dist:{build_st}")
+    if dep_st != "passed":
+        gaps.append(f"dep_lock_check:{dep_st}")
+    if browser_st != "passed":
+        gaps.append(f"cold_browser_smoke:{browser_st}")
+    if scale_st != "passed":
+        gaps.append(f"full_scale_smoke:{scale_st}")
+    if noncode.get("executed") and not noncode.get("release_gate_passed"):
+        if int(noncode.get("redline_violations") or 0) > 0:
+            gaps.append("noncode_eval:redline_blocked")
+        else:
+            gaps.append("noncode_eval:failed")
+    if not (tier1.get("executed") and tier1.get("passed")) and not noncode.get("executed"):
+        gaps.append("container_tests:not_passed")
+
+    return normalize_fidelity(
+        {
+            "data_scale": data_scale,
+            "surface": surface,
+            "time_regime": "n_a" if noncode.get("executed") else "unknown",
+            "dep_lock_verified": dep_lock_ok,
+            "unverified_gaps": gaps,
+        },
+        verified_by_runner=runner_executed,
+    )
+
+
 __all__ = [
     "FIDELITY_SCHEMA_VERSION",
     "DATA_SCALES",

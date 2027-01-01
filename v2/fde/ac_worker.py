@@ -146,7 +146,7 @@ def dispatch_ac_run(
     builder_family = str(plan.get("model_family") or selected.get("model_family") or "")
     executor = str(plan.get("executor") or "")
     pm_info = plan.get("plugin_mount") if isinstance(plan.get("plugin_mount"), Mapping) else {}
-    req_local_only = bool(pm_info.get("requires_local_only", False))
+    req_local_only = bool(pm_info.get("requires_local_only", False) or plan.get("requires_local_only", False))
     exec_bundle_sha = str(pm_info.get("active_bundle_sha256") or "")
     allowed_local_tools = (
         tuple(str(t) for t in (pm_info.get("allowed_local_tools") or []))

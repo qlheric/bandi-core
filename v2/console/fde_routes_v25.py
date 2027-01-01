@@ -340,6 +340,8 @@ def serve_intake_document(handler: Any, engagement_id: str, body: Mapping[str, A
                 filename,
                 data_level=eng.data_level,
                 prefer_sidecar=prefer_sidecar,
+                data_dir=data_dir,
+                engagement_id=engagement_id,
             )
             logical_ref = f"doc-intake/{parsed['filename']}"
         else:
@@ -363,6 +365,8 @@ def serve_intake_document(handler: Any, engagement_id: str, body: Mapping[str, A
                 target_file,
                 data_level=eng.data_level,
                 prefer_sidecar=prefer_sidecar,
+                data_dir=data_dir,
+                engagement_id=engagement_id,
             )
             logical_ref = f"workspace/{safe_rel}"
 

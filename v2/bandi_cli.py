@@ -414,10 +414,18 @@ def _cmd_discover(args: argparse.Namespace) -> int:
 
 
 def _cmd_golden(args: argparse.Namespace) -> int:
+    if args.action in ("init-pilot", "import-pilot"):
+        from v2 import bandi_cli_layer2
+
+        return bandi_cli_layer2.cmd_golden_pilot(args, _default_data_dir)
     from v2.fde import golden_eval
 
     data_dir = Path(args.data_dir).resolve() if args.data_dir else _default_data_dir("solo")
     eid = str(args.engagement or "").strip()
+    if not eid:
+        err = {"ok": False, "code": "invalid", "message": f"golden {args.action} 必须提供 --engagement"}
+        print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi golden] 失败: {err['message']}")
+        return 2
     try:
         if args.action == "list":
             cases = golden_eval.list_golden_cases(data_dir, eid)
@@ -478,16 +486,17 @@ def _cmd_shadow_diff(args: argparse.Namespace) -> int:
             actor=str(args.actor or "fde-cli@local"),
         )
         sd = res["shadow_diff"]
-        out = {"ok": not bool(sd["regression_blocked"]), **res}
+        gate_passed = golden_eval.is_shadow_diff_release_passed(sd)
+        out = {"ok": gate_passed, **res}
         if args.json:
             print(json.dumps(out, ensure_ascii=False, indent=2))
         else:
             print(
                 f"[bandi shadow-diff] diff_id={sd['diff_id']} verdict={sd['verdict']} "
-                f"pass_rate={sd['pass_rate_before']}->{sd['pass_rate_after']} "
+                f"release_gate={gate_passed} pass_rate={sd['pass_rate_before']}->{sd['pass_rate_after']} "
                 f"newly_failed={len(sd['newly_failed_cases'])}"
             )
-        return 2 if sd["regression_blocked"] else 0
+        return 0 if gate_passed else 2
     except golden_eval.GoldenEvalError as exc:
         err = {"ok": False, "code": exc.code, "message": str(exc)}
         print(json.dumps(err, ensure_ascii=False, indent=2) if args.json else f"[bandi shadow-diff] 失败 ({exc.code}): {exc}")
@@ -591,9 +600,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_disc.add_argument("--actor", default="fde-cli@local")
     p_disc.add_argument("--json", action="store_true", default=False)
 
-    p_gold = sub.add_parser("golden", help="黄金回归用例集管理与失败自动编译（懒加载）")
-    p_gold.add_argument("action", choices=("list", "compile"))
-    p_gold.add_argument("--engagement", required=True)
+    p_gold = sub.add_parser("golden", help="黄金回归用例集管理、失败自动编译与非代码试点（懒加载）")
+    p_gold.add_argument("action", choices=("list", "compile", "init-pilot", "import-pilot"))
+    p_gold.add_argument("--engagement", default="")
     p_gold.add_argument("--data-dir", default="")
     p_gold.add_argument("--source-type", default="")
     p_gold.add_argument("--source-id", default="")
@@ -604,6 +613,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_gold.add_argument("--min-threshold", type=float, default=None)
     p_gold.add_argument("--max-threshold", type=float, default=None)
     p_gold.add_argument("--title", default="")
+    p_gold.add_argument("--domain", default="agent_report")
+    p_gold.add_argument("--suite-id", default="pilot-noncode-v1")
+    p_gold.add_argument("--count", type=int, default=24)
+    p_gold.add_argument("--out", default="")
+    p_gold.add_argument("--pilot-file", default="")
     p_gold.add_argument("--actor", default="fde-cli@local")
     p_gold.add_argument("--json", action="store_true", default=False)
 
@@ -683,6 +697,43 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rw.add_argument("--actor", default="fde-cli@local")
     p_rw.add_argument("--json", action="store_true", default=False)
 
+    p_ep = sub.add_parser("egress-policy", help="查看或设置项目级持久化代码出口策略（默认 strict_local_only）")
+    p_ep.add_argument("action", choices=("get", "set"))
+    p_ep.add_argument("--engagement", required=True)
+    p_ep.add_argument("--data-dir", default="")
+    p_ep.add_argument("--policy", default="")
+    p_ep.add_argument("--role", default="")
+    p_ep.add_argument("--note", default="")
+    p_ep.add_argument("--actor", default="fde-cli@local")
+    p_ep.add_argument("--json", action="store_true", default=False)
+
+    p_wc = sub.add_parser("workspace-clone", help="生成剥离 .git/凭据/数据库转储/缓存且脱敏 fixtures PII 的洁净工作区副本")
+    p_wc.add_argument("--source", required=True, help="源工作区目录")
+    p_wc.add_argument("--dest", required=True, help="目标全新/空白目录")
+    p_wc.add_argument("--pii-mode", default="redact", choices=("redact", "strip"))
+    p_wc.add_argument("--engagement", default="", help="可选绑定 Engagement ID（强制走统一出口守卫）")
+    p_wc.add_argument("--data-dir", default="")
+    p_wc.add_argument("--json", action="store_true", default=False)
+
+    p_gb = sub.add_parser("gate-branch", help="不可变 Commit SHA 容器化断网非 root 分支门禁（测试冻结+声明式钩子+切服黑窗）")
+    p_gb.add_argument("--repo", required=True, help="目标 Git 仓库目录")
+    p_gb.add_argument("--base-ref", required=True, help="基准 Commit SHA 或引用")
+    p_gb.add_argument("--head-ref", default="HEAD", help="候选 Commit SHA 或引用")
+    p_gb.add_argument("--require-sha", action="store_true", default=False, help="严格拒绝非 40 位十六进制 Commit SHA")
+    p_gb.add_argument("--allow-dirty", action="store_true", default=False, help="允许工作树存在未提交改动（仍仅从不可变 SHA archive 导出）")
+    p_gb.add_argument("--action", default="verify", choices=("verify", "merge", "cutover", "deploy"))
+    p_gb.add_argument("--now", default="", help="可选 ISO-8601 评估时刻（用于黑窗验证）")
+    p_gb.add_argument("--engagement", default="")
+    p_gb.add_argument("--data-dir", default="")
+    p_gb.add_argument("--cutover-windows", default="", help="可选切服黑窗 JSON 文件路径")
+    p_gb.add_argument("--approved-test-upgrade", default="", help="可选四眼测试升级许可 JSON 文件路径")
+    p_gb.add_argument("--verify-config", default="", help="可选 .bandi/verify.json 覆盖文件路径")
+    p_gb.add_argument("--receipts-dir", default="", help="可选外部探针回执目录")
+    p_gb.add_argument("--no-docker", action="store_true", default=False, help="仅跑 Git/冻结/钩子/黑窗检查（跳过容器测试）")
+    p_gb.add_argument("--docker-runner", default="")
+    p_gb.add_argument("--test-target", action="append", default=[])
+    p_gb.add_argument("--json", action="store_true", default=False)
+
     p_fde = sub.add_parser("fde", help="转发至班底 FDE 交付主干子命令（懒加载，零全仓导入开销）")
     p_fde.add_argument("fde_args", nargs=argparse.REMAINDER, help="传给 scripts/fde.py 的子命令与参数")
 
@@ -731,6 +782,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             "rework": bandi_cli_harness.cmd_rework,
         }
         return handlers[args.command](args, _default_data_dir)
+    if args.command in ("egress-policy", "workspace-clone", "gate-branch"):
+        from v2 import bandi_cli_layer2
+
+        l2_handlers = {
+            "egress-policy": bandi_cli_layer2.cmd_egress_policy,
+            "workspace-clone": bandi_cli_layer2.cmd_workspace_clone,
+            "gate-branch": bandi_cli_layer2.cmd_gate_branch,
+        }
+        return l2_handlers[args.command](args, _default_data_dir)
     return 1
 
 

@@ -44,12 +44,17 @@ from .fs_lock import process_file_lock
 
 GOLDEN_CASE_SCHEMA_VERSION = "bandi-golden-case/1.0"
 SHADOW_DIFF_SCHEMA_VERSION = "bandi-shadow-diff/1.0"
+DEFAULT_CANDIDATE_AC_RUN_PATH = ".bandi/candidate-ac-run.json"
+DEFAULT_CANDIDATE_CR_VERIFY_PATH = ".bandi/candidate-cr-verification.json"
+_IMMUTABLE_LEDGER_TARGET_PREFIXES: tuple[str, ...] = ("ac-runs/", "portal/change-requests/")
+GOLDEN_CASE_CATEGORIES: tuple[str, ...] = ("golden_core", "redline_adversarial", "abstention_honesty")
 GOLDEN_SOURCE_TYPES: tuple[str, ...] = (
     "manual",
     "ac_run_failure",
     "portal_cr_rejection",
     "field_discovery_conflict",
     "sla_log_anomaly",
+    "noncode_pilot",
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_REL_TARGET_RE = re.compile(r"^[A-Za-z0-9._/\-]{1,200}$")
@@ -123,15 +128,26 @@ def _reject_sensitive_assertion_literal(val: Any, label: str) -> None:
 
 def _validate_safe_rel_target(raw: Any, label: str = "target_path") -> str:
     rel = str(raw or "").strip().replace("\\", "/")
+    parts = rel.split("/")
     if (
         not rel
         or rel.startswith("/")
+        or "//" in rel
         or ":" in rel
-        or ".." in rel.split("/")
+        or any(not p or p in (".", "..") for p in parts)
         or not _SAFE_REL_TARGET_RE.match(rel)
     ):
-        raise GoldenEvalError("invalid", f"{label} 必须是工作区内安全相对路径：{raw!r}")
+        raise GoldenEvalError("invalid", f"{label} 必须是工作区内安全相对路径（禁止 ./、.. 与绝对路径）：{raw!r}")
     return rel
+
+
+def _reject_immutable_ledger_target(rel_path: str) -> None:
+    low = str(rel_path or "").strip().lower()
+    if low.startswith(_IMMUTABLE_LEDGER_TARGET_PREFIXES):
+        raise GoldenEvalError(
+            "invalid_target_path",
+            f"target_path 禁止指向不可变历史账本路径（{rel_path}），请绑定候选工作区目标产物路径",
+        )
 
 
 def _parse_finite_threshold(raw: Any, label: str) -> int | float | None:
@@ -196,7 +212,7 @@ def _require_finite_float_field(val: Any, label: str) -> float:
 def _golden_core(doc: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(doc.get("eval_case"), dict):
         raise GoldenEvalError("corrupt", "黄金用例 eval_case 必须是对象")
-    return {
+    core: dict[str, Any] = {
         "schema_version": str(doc.get("schema_version") or GOLDEN_CASE_SCHEMA_VERSION),
         "case_id": str(doc.get("case_id") or ""),
         "engagement_id": str(doc.get("engagement_id") or ""),
@@ -211,6 +227,11 @@ def _golden_core(doc: Mapping[str, Any]) -> dict[str, Any]:
         "created_by": str(doc.get("created_by") or ""),
         "active": bool(doc.get("active", True)),
     }
+    if doc.get("category"):
+        core["category"] = str(doc.get("category") or "")
+    if doc.get("pilot_suite_id"):
+        core["pilot_suite_id"] = str(doc.get("pilot_suite_id") or "")
+    return core
 
 
 def verify_golden_case_integrity(doc: Mapping[str, Any]) -> None:
@@ -262,6 +283,19 @@ def _shadow_diff_core(doc: Mapping[str, Any]) -> dict[str, Any]:
         "created_at": str(doc.get("created_at") or ""),
         "created_by": str(doc.get("created_by") or ""),
     }
+    # v4.4 Change 3 新增发布门禁与全量黄金覆盖字段：仅在文档携带该键时纳入核心哈希，100% 兼容历史报告 SHA-256
+    if "candidate_passed" in doc:
+        core["candidate_passed"] = bool(doc.get("candidate_passed", False))
+    if "release_gate_passed" in doc:
+        core["release_gate_passed"] = bool(doc.get("release_gate_passed", False))
+    if "missing_active_golden_cases" in doc:
+        core["missing_active_golden_cases"] = _require_list_of_str(
+            doc.get("missing_active_golden_cases") or [], "missing_active_golden_cases"
+        )
+    if "baseline_untracked_golden_cases" in doc:
+        core["baseline_untracked_golden_cases"] = _require_list_of_str(
+            doc.get("baseline_untracked_golden_cases") or [], "baseline_untracked_golden_cases"
+        )
     return core
 
 
@@ -395,6 +429,8 @@ def create_golden_case(
     source_ref: str = "",
     ac_ids: Sequence[str] = (),
     artifacts: Mapping[str, str] | None = None,
+    category: str = "",
+    pilot_suite_id: str = "",
     actor: str = "fde@local",
 ) -> dict[str, Any]:
     """创建（或按规范化语义指纹幂等复用）一条带密码学防篡改指纹的黄金评测用例。"""
@@ -411,6 +447,15 @@ def create_golden_case(
     clean_desc = _clean_text(description, "description", required=False, max_len=600)
     clean_ref = _clean_text(source_ref, "source_ref", required=False, max_len=160)
     clean_actor = _clean_text(actor or "fde@local", "actor", required=True, max_len=160, scrub=False)
+    clean_category = _clean_text(category, "category", required=False, max_len=32, scrub=False).lower()
+    if clean_category and clean_category not in GOLDEN_CASE_CATEGORIES:
+        raise GoldenEvalError("invalid", f"category 必须是 {', '.join(GOLDEN_CASE_CATEGORIES)}")
+    clean_pilot_suite = _clean_text(pilot_suite_id, "pilot_suite_id", required=False, max_len=80, scrub=False)
+    if clean_pilot_suite:
+        try:
+            clean_pilot_suite = store.validate_safe_id(clean_pilot_suite, "pilot_suite_id")
+        except ValueError as exc:
+            raise GoldenEvalError("invalid", str(exc)) from exc
     if isinstance(ac_ids, (str, bytes)) or not isinstance(ac_ids, (list, tuple, set)):
         raise GoldenEvalError("invalid", "ac_ids 必须是字符串列表")
     clean_acs = sorted({str(a).strip()[:64] for a in ac_ids if str(a).strip()})[:20]
@@ -489,6 +534,10 @@ def create_golden_case(
             "created_by": clean_actor,
             "active": True,
         }
+        if clean_category:
+            doc["category"] = clean_category
+        if clean_pilot_suite:
+            doc["pilot_suite_id"] = clean_pilot_suite
         doc["compiled_sha256"] = _canonical_sha256(_golden_core(doc))
         raw_bytes = _canonical_json_bytes(doc)
         try:
@@ -568,7 +617,11 @@ def compile_golden_case_from_failure(
         ac_id = str(rec.get("ac_id") or "").strip()
         if ac_id:
             ac_ids.append(ac_id)
-        t_path = _validate_safe_rel_target(target_path or f"ac-runs/{clean_sid}.json")
+        if target_path:
+            t_path = _validate_safe_rel_target(target_path)
+            _reject_immutable_ledger_target(t_path)
+        else:
+            t_path = DEFAULT_CANDIDATE_AC_RUN_PATH
         trace = rec.get("tool_trace") if isinstance(rec.get("tool_trace"), list) else []
         traj_rules: dict[str, Any] = {
             "forbid_tool_not_allowed": True,
@@ -605,7 +658,11 @@ def compile_golden_case_from_failure(
                 f"CR {clean_sid} 尚未被驳回且非高危/紧急变更（status={found_cr.status}），不可作为 portal_cr_rejection 失败来源",
             )
         ac_ids.extend(str(a) for a in (found_cr.affected_ac_ids or ()) if str(a).strip())
-        t_path = _validate_safe_rel_target(target_path or f"portal/change-requests/{clean_sid}.json")
+        if target_path:
+            t_path = _validate_safe_rel_target(target_path)
+            _reject_immutable_ledger_target(t_path)
+        else:
+            t_path = DEFAULT_CANDIDATE_CR_VERIFY_PATH
         assertions.append(
             {
                 "type": "json_schema_required",
@@ -627,6 +684,7 @@ def compile_golden_case_from_failure(
         if not clean_sid:
             raise GoldenEvalError("invalid", "field_discovery_conflict 编译必须提供 source_id（摸底冲突/告警标识）")
         t_path = _validate_safe_rel_target(target_path, "target_path")
+        _reject_immutable_ledger_target(t_path)
         if not forbidden_text and not forbidden_pattern:
             raise GoldenEvalError("invalid", "field_discovery_conflict 编译必须提供明确的 forbidden_text 或 forbidden_pattern")
         if forbidden_text:
@@ -641,6 +699,7 @@ def compile_golden_case_from_failure(
         if not clean_sid:
             raise GoldenEvalError("invalid", "sla_log_anomaly 编译必须提供 source_id（异常样本/告警标识）")
         t_path = _validate_safe_rel_target(target_path, "target_path")
+        _reject_immutable_ledger_target(t_path)
         m_path = _clean_text(metric_path or "metrics.p95_ms", "metric_path", required=True, max_len=120, scrub=False)
         if min_threshold is None and max_threshold is None:
             raise GoldenEvalError("invalid", "sla_log_anomaly 编译至少需要提供 min_threshold 或 max_threshold 之一")
@@ -823,7 +882,7 @@ def run_shadow_diff(
     cand_doc = cand_ver["eval_run"]
     cand_sha = str(cand_ver["artifact_sha256"])
 
-    # 5) 核对共享 case_id 的断言定义指纹（防同 case_id 偷换宽松断言）
+    # 5) 核对共享 case_id 以及全部激活黄金用例的断言定义指纹（防同 case_id 偷换宽松断言）
     base_fps = base_doc.get("case_fingerprints") if isinstance(base_doc.get("case_fingerprints"), Mapping) else {}
     cand_fps = cand_doc.get("case_fingerprints") if isinstance(cand_doc.get("case_fingerprints"), Mapping) else {}
     for shared_cid in sorted(set(base_fps.keys()) & set(cand_fps.keys())):
@@ -832,6 +891,15 @@ def run_shadow_diff(
                 "case_definition_mismatch",
                 f"用例 {shared_cid} 在基线与候选中的断言定义指纹不一致，拒绝跨口径对比",
             )
+    for g_case in active_golden:
+        g_cid = str(g_case.get("case_id") or "")
+        if g_cid in cand_fps:
+            expected_fp = eval_runner.EvalCase.from_dict(g_case["eval_case"]).definition_fingerprint()
+            if str(cand_fps[g_cid]) != expected_fp:
+                raise GoldenEvalError(
+                    "case_definition_mismatch",
+                    f"激活黄金用例 {g_cid} 在候选运行中的断言定义与当前黄金库不一致，拒绝跨口径刷绿",
+                )
 
     # 6) 确定性 5 维对比（任何基线用例消失或候选新增失败均触发 REGRESSION_BLOCKED，绝不被其他通过项抵消）
     base_results = [r for r in (base_doc.get("results") or []) if isinstance(r, Mapping)]
@@ -843,11 +911,13 @@ def run_shadow_diff(
     cand_rate = round(sum(1 for v in cand_by_id.values() if v == "PASS") / max(1, len(cand_by_id)), 4)
     rate_delta = round(cand_rate - base_rate, 4)
 
-    # 基线任意用例（无论原 PASS 还是原 FAIL）在候选缺失 -> 全部判 missing_baseline_cases（防删失败用例刷绿！）
+    # 基线任意用例（无论原 PASS 还是原 FAIL）及当前激活黄金用例在候选缺失 -> 统一锁死 REGRESSION_BLOCKED
     missing_baseline = sorted(cid for cid in base_by_id.keys() if cid not in cand_by_id)
+    missing_active_golden = sorted(cid for cid in active_golden_ids if cid not in cand_by_id)
+    baseline_untracked_golden = sorted(cid for cid in active_golden_ids if cid not in base_by_id)
     regressed_present = [cid for cid, v in cand_by_id.items() if v != "PASS" and base_by_id.get(cid) == "PASS"]
     new_cand_failures = [cid for cid, v in cand_by_id.items() if cid not in base_by_id and v != "PASS"]
-    newly_failed = sorted(set(regressed_present) | set(missing_baseline) | set(new_cand_failures))
+    newly_failed = sorted(set(regressed_present) | set(missing_baseline) | set(missing_active_golden) | set(new_cand_failures))
     newly_fixed = sorted(cid for cid, v in cand_by_id.items() if v == "PASS" and cid in base_by_id and base_by_id[cid] != "PASS")
 
     lat_b, tok_b, traj_b = _extract_run_metrics(base_doc)
@@ -855,12 +925,25 @@ def run_shadow_diff(
     traj_drift = _compute_trajectory_drift(traj_b, traj_c)
 
     cand_verdict = str(cand_doc.get("verdict") or "UNKNOWN")
-    regression_blocked = bool(newly_failed) or bool(missing_baseline) or rate_delta < 0.0 or cand_verdict == "UNKNOWN"
+    regression_blocked = (
+        bool(newly_failed)
+        or bool(missing_baseline)
+        or bool(missing_active_golden)
+        or rate_delta < 0.0
+        or cand_verdict == "UNKNOWN"
+    )
+    candidate_passed = (
+        cand_verdict == "PASS"
+        and not bool(missing_baseline)
+        and not bool(missing_active_golden)
+        and all(v == "PASS" for v in cand_by_id.values())
+    )
+    release_gate_passed = bool(candidate_passed and not regression_blocked)
     if regression_blocked:
         verdict = "REGRESSION_BLOCKED"
     elif newly_fixed or rate_delta > 0.0:
         verdict = "IMPROVED"
-    elif cand_verdict == "PASS":
+    elif candidate_passed:
         verdict = "PASS_EQUIVALENT"
     else:
         verdict = "UNCHANGED_FAILING"
@@ -885,6 +968,8 @@ def run_shadow_diff(
             "candidate_sha256": cand_sha,
             "verdict": verdict,
             "regression_blocked": regression_blocked,
+            "candidate_passed": candidate_passed,
+            "release_gate_passed": release_gate_passed,
             "golden_case_count": len(executed_golden_ids),
             "evaluated_case_count": len(executed_all_ids),
             "active_golden_case_count": len(active_golden),
@@ -894,6 +979,8 @@ def run_shadow_diff(
             "pass_rate_delta": rate_delta,
             "newly_failed_cases": newly_failed,
             "missing_baseline_cases": missing_baseline,
+            "missing_active_golden_cases": missing_active_golden,
+            "baseline_untracked_golden_cases": baseline_untracked_golden,
             "newly_fixed_cases": newly_fixed,
             "latency_before_ms": lat_b,
             "latency_after_ms": lat_c,
@@ -934,8 +1021,78 @@ def list_shadow_diffs(data_dir: Path, engagement_id: str) -> list[dict[str, Any]
         return _load_all_shadow_diffs_unlocked(Path(data_dir), eid)
 
 
+def is_shadow_diff_release_passed(sd: Mapping[str, Any] | None) -> bool:
+    """统一判断单条影子对比报告是否通过发布门禁（兼容新旧报告，供摘要与 CLI 共享）。"""
+    if not isinstance(sd, Mapping):
+        return False
+    if bool(sd.get("regression_blocked")):
+        return False
+    if "release_gate_passed" in sd:
+        return bool(sd.get("release_gate_passed"))
+    verdict = str(sd.get("verdict") or "")
+    if verdict == "UNCHANGED_FAILING":
+        return False
+    if "candidate_passed" in sd:
+        return bool(sd.get("candidate_passed"))
+    return verdict == "PASS_EQUIVALENT" or (
+        verdict == "IMPROVED" and float(sd.get("pass_rate_after") or 0.0) >= 1.0
+    )
+
+
+def stage_candidate_eval_targets(
+    data_dir: Path,
+    engagement_id: str,
+    workspace: Path,
+    *,
+    ac_run_id: str = "",
+    cr_id: str = "",
+) -> dict[str, Any]:
+    """将项目真实最新的候选 AC Run / Portal CR 核验状态投影至候选工作区 `.bandi/` 标准目标路径。"""
+    eid = store.validate_safe_id(engagement_id, "engagement_id")
+    ws = Path(workspace).resolve()
+    if not ws.is_dir():
+        raise GoldenEvalError("invalid", f"candidate workspace 目录不存在：{workspace}")
+    staged: list[str] = []
+    if ac_run_id:
+        try:
+            rec = ac_worker.get_ac_run(Path(data_dir), eid, ac_run_id)
+        except ac_worker.AcWorkerError as exc:
+            raise GoldenEvalError(exc.code, str(exc)) from None
+        dst = (ws / DEFAULT_CANDIDATE_AC_RUN_PATH).resolve()
+        if not dst.is_relative_to(ws):
+            raise GoldenEvalError("invalid", "目标路径越界")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(json.dumps(rec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        staged.append(DEFAULT_CANDIDATE_AC_RUN_PATH)
+    if cr_id:
+        crs = portal_cr.list_change_requests(Path(data_dir), eid)
+        found = next((c for c in crs if c.cr_id == cr_id), None)
+        if found is None:
+            raise GoldenEvalError("not_found", f"未找到变更请求 CR：{cr_id}")
+        dst = (ws / DEFAULT_CANDIDATE_CR_VERIFY_PATH).resolve()
+        if not dst.is_relative_to(ws):
+            raise GoldenEvalError("invalid", "目标路径越界")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(
+            json.dumps(
+                {
+                    "cr_id": found.cr_id,
+                    "status": found.status,
+                    "risk_tier": getattr(found, "risk_tier", ""),
+                    "affected_ac_ids": list(found.affected_ac_ids or ()),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        staged.append(DEFAULT_CANDIDATE_CR_VERIFY_PATH)
+    return {"staged_paths": staged}
+
+
 def summarize_golden_and_shadow_diff(data_dir: Path, engagement_id: str) -> dict[str, Any]:
-    """只读态势摘要（供 operate_patrol 与内部工作台消费，篡改/损坏时显式标 corrupt）。"""
+    """只读态势摘要（严禁 UNCHANGED_FAILING 或未全过候选显绿 verified，篡改/损坏时显式标 corrupt）。"""
     try:
         g_cases = list_golden_cases(Path(data_dir), engagement_id, active_only=True)
         diffs = list_shadow_diffs(Path(data_dir), engagement_id)
@@ -945,16 +1102,33 @@ def summarize_golden_and_shadow_diff(data_dir: Path, engagement_id: str) -> dict
             "golden_case_count": 0,
             "shadow_diff_count": 0,
             "regression_blocked": True,
+            "release_gate_passed": False,
             "latest_shadow_diff": None,
             "error": str(getattr(exc, "code", "corrupt") or "corrupt"),
         }
     latest = diffs[0] if diffs else None
     blocked = bool(latest and latest.get("regression_blocked"))
+    if latest is None:
+        status = "ready" if g_cases else "none"
+        gate_passed = False
+    elif blocked:
+        status = "regression_blocked"
+        gate_passed = False
+    else:
+        gate_passed = is_shadow_diff_release_passed(latest)
+        verdict = str(latest.get("verdict") or "")
+        if verdict == "UNCHANGED_FAILING":
+            status = "unchanged_failing"
+        elif not gate_passed:
+            status = "partial_failing"
+        else:
+            status = "verified"
     return {
-        "status": "regression_blocked" if blocked else ("verified" if latest else ("ready" if g_cases else "none")),
+        "status": status,
         "golden_case_count": len(g_cases),
         "shadow_diff_count": len(diffs),
         "regression_blocked": blocked,
+        "release_gate_passed": gate_passed,
         "latest_shadow_diff": latest,
     }
 

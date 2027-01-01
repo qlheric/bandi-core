@@ -29,7 +29,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Mapping
 
-from . import edge_bridge, security_primitives
+from . import edge_bridge, egress_guard, security_primitives
 
 DOCLING_URL_ENV = "BANDI_DOCLING_URL"
 MAX_DOC_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MiB raw input cap
@@ -286,20 +286,28 @@ def _try_docling_sidecar(
     filename: str,
     *,
     data_level: str,
+    data_dir: Path | None = None,
+    engagement_id: str = "",
     env: Mapping[str, str] | None = None,
     timeout_s: float = 20.0,
 ) -> tuple[str, int] | None:
-    """若配置 `BANDI_DOCLING_URL` 则调用可选本地 MIT Docling 服务；L2/L3 严禁外发公网（fail-closed）。"""
+    """若配置 `BANDI_DOCLING_URL` 则调用可选本地 MIT Docling 服务；统一经出口守卫 fail-closed 拦截公网外发。"""
     environ = os.environ if env is None else env
     raw_url = str(environ.get(DOCLING_URL_ENV, "") or "").strip()
     if not raw_url:
         return None
     level = str(data_level or "L2").strip().upper()
-    if level in ("L2", "L3") and not security_primitives.is_loopback_or_private_url(raw_url):
-        raise DoclingBridgeError(
-            "data_level_blocked",
-            f"{level} 项目严禁将客户文档外发至公网 Docling 端点，请部署本地/内网 MIT Docling sidecar",
+    try:
+        egress_guard.enforce_egress(
+            Path(data_dir) if data_dir is not None else None,
+            engagement_id,
+            channel="docling_remote",
+            target_url=raw_url,
+            data_level=level,
+            env=environ,
         )
+    except egress_guard.EgressGuardError as exc:
+        raise DoclingBridgeError(exc.code, str(exc)) from None
     opener = security_primitives.build_enterprise_opener(target_url=raw_url, env=environ)
     endpoint = raw_url.rstrip("/")
     if not endpoint.endswith("/v1/convert/file"):
@@ -347,6 +355,8 @@ def parse_document_bytes(
     *,
     data_level: str = "L2",
     prefer_sidecar: bool = True,
+    data_dir: Path | None = None,
+    engagement_id: str = "",
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """只读解析办公/文本/PDF 文档并全量脱敏 PII 与密钥，输出结构化 Markdown 预览与分块摘要。"""
@@ -365,7 +375,14 @@ def parse_document_bytes(
     raw_md = ""
     sections_count = 1
     if prefer_sidecar:
-        sidecar_res = _try_docling_sidecar(data, clean_name, data_level=data_level, env=env)
+        sidecar_res = _try_docling_sidecar(
+            data,
+            clean_name,
+            data_level=data_level,
+            data_dir=data_dir,
+            engagement_id=engagement_id,
+            env=env,
+        )
         if sidecar_res is not None:
             raw_md, sections_count = sidecar_res
             parser_backend = "docling_mit"
@@ -421,6 +438,8 @@ def parse_document_readonly(
     *,
     data_level: str = "L2",
     prefer_sidecar: bool = True,
+    data_dir: Path | None = None,
+    engagement_id: str = "",
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """从本地只读文件路径解析文档。"""
@@ -434,6 +453,8 @@ def parse_document_readonly(
         p.name,
         data_level=data_level,
         prefer_sidecar=prefer_sidecar,
+        data_dir=data_dir,
+        engagement_id=engagement_id,
         env=env,
     )
 

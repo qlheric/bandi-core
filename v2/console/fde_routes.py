@@ -76,6 +76,7 @@ from .fde_routes_governance import (
 )
 from . import fde_routes_delivery as fde_delivery_routes
 from . import fde_routes_governance as fde_gov_routes
+from . import fde_routes_layer2 as fde_layer2_routes
 from . import fde_routes_operations as fde_ops_routes
 from .fde_routes_portal_admin import (
     resolve_portal_base_url,
@@ -161,6 +162,8 @@ def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]
         return True
     if fde_ops_routes.handle_operations_get(handler, parts, query):
         return True
+    if fde_layer2_routes.handle_layer2_get(handler, parts, query):
+        return True
     if len(parts) == 4 and parts[:2] == ["fde", "templates"]:
         serve_template_detail(
             handler,
@@ -178,21 +181,25 @@ def handle_fde_write(
     body: Mapping[str, Any],
 ) -> bool:
     """分派写 `/api/fde/**`（`parts` 以 `"fde"` 开头）；命中返回 True。"""
-    if method != "POST":
+    if method not in ("POST", "PUT"):
         return False
     # v0.7 P0-2：写入口 fail-closed 前置校验已鉴权操作员上下文
     if not isinstance(getattr(handler, "_console_actor", None), fde_team_auth_mod.ActorContext):
         handler._send_coded_error(401, "unauthorized", "缺少已鉴权的操作员上下文")
         return True
+    if len(parts) >= 3 and parts[:2] == ["fde", "engagements"]:
+        if not _check_engagement_scope(handler, urllib.parse.unquote(parts[2])):
+            return True
+    if fde_layer2_routes.handle_layer2_write(handler, method, parts, body):
+        return True
+    if method != "POST":
+        return False
     if parts == ["fde", "engagements"]:
         target_eid = str(body.get("engagement_id") or "").strip() if isinstance(body, Mapping) else ""
         if target_eid and not _check_engagement_scope(handler, target_eid):
             return True
         serve_engagement_create(handler, body)
         return True
-    if len(parts) >= 3 and parts[:2] == ["fde", "engagements"]:
-        if not _check_engagement_scope(handler, urllib.parse.unquote(parts[2])):
-            return True
     if fde_ops_routes.handle_operations_write(handler, parts, body):
         return True
     if fde_gov_routes.handle_governance_write(handler, parts, body):

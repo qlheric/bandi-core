@@ -126,6 +126,9 @@ PERSISTENT_STATE_REGISTRY: tuple[StateDomainSpec, ...] = (
     StateDomainSpec("portal_milestone", "v2.portal.milestones", "portal_milestone", "keyed_json", "engagement", "portal/milestones/*.json", migrated_by_registry=False),
     StateDomainSpec("portal_prototype_meta", "v2.portal.prototypes", "portal_prototype_meta", "keyed_json", "engagement", "portal/prototypes/*.json", migrated_by_registry=False),
     StateDomainSpec("portal_prototype_blob", "v2.portal.prototypes", "portal_prototype_blob", "keyed_json", "engagement", "portal/prototypes/*.html", migrated_by_registry=False),
+    # v4.4 Change 3：代码出口策略与切服黑窗（61/61 = 100% 零共享盘 HA，0 新增 PG 表）
+    StateDomainSpec("egress_policy", "v2.fde.egress_guard", "egress_policy", "json_doc", "engagement", "egress-policy.json"),
+    StateDomainSpec("cutover_windows", "v2.fde.gate_branch", "cutover_windows", "json_doc", "engagement", "cutover-windows.json"),
 )
 
 REGISTRY_BY_DOMAIN_ID: Mapping[str, StateDomainSpec] = {

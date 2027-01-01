@@ -167,6 +167,9 @@ def dispatch_desensitized_notification(
     succeeded: list[str] = []
     failed: list[str] = []
     skipped_invalid: list[str] = []
+    skipped_egress_blocked: list[str] = []
+
+    from v2.fde import egress_guard as _egress_guard
 
     for channel, env_key in CHANNEL_ENV_MAP:
         raw_url = str(environ.get(env_key, "") or "").strip()
@@ -175,6 +178,17 @@ def dispatch_desensitized_notification(
         url = _clean_webhook_url(raw_url, allow_insecure_http=allow_http)
         if not url:
             skipped_invalid.append(channel)
+            continue
+        try:
+            _egress_guard.enforce_egress(
+                None,
+                "",
+                channel="webhook_notification",
+                target_url=url,
+                env=environ,
+            )
+        except _egress_guard.EgressGuardError:
+            skipped_egress_blocked.append(channel)
             continue
         attempted.append(channel)
         try:
@@ -200,6 +214,7 @@ def dispatch_desensitized_notification(
         "channels_succeeded": succeeded,
         "channels_failed": failed,
         "channels_skipped_invalid": skipped_invalid,
+        "channels_skipped_egress_blocked": skipped_egress_blocked,
     }
 
 

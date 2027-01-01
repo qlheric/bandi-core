@@ -381,8 +381,23 @@ def validate_local_base_url(
     *,
     env: Mapping[str, str] | None = None,
     host_resolver: Callable[[str], Sequence[str]] | None = None,
+    data_dir: Path | None = None,
+    engagement_id: str = "",
 ) -> str:
-    """严格校验私有化本地模型基址（防公网泄露与 SSRF，默认仅放行回环）。"""
+    """严格校验私有化本地模型基址（防公网泄露与 SSRF，默认仅放行回环，联动统一出口守卫）。"""
+    if data_dir is not None and engagement_id:
+        from . import egress_guard as _egress_guard
+
+        try:
+            _egress_guard.enforce_egress(
+                Path(data_dir),
+                engagement_id,
+                channel="external_llm",
+                target_url=str(raw_url or "").strip(),
+                env=env,
+            )
+        except _egress_guard.EgressGuardError as exc:
+            raise LocalExecutorError("unsafe_endpoint", str(exc)) from None
     environ = os.environ if env is None else env
     text = str(raw_url or "").strip()
     if not text or len(text) > 500 or any(ch.isspace() for ch in text):
@@ -539,6 +554,8 @@ def resolve_local_endpoint(
     *,
     env: Mapping[str, str] | None = None,
     opener: Callable[..., Any] | None = None,
+    data_dir: Path | str | None = None,
+    engagement_id: str = "",
 ) -> dict[str, Any]:
     """解析并安全校验目标 `worker:local-*` 的私有化 OpenAI-compatible 端点配置。"""
     environ = os.environ if env is None else env
@@ -565,7 +582,12 @@ def resolve_local_endpoint(
             "not_configured",
             f"本地隔离执行器 {profile} 未配置私有化端点（请设置 {LOCAL_LLM_BASE_URL_ENV} 或 {LOCAL_LLM_ENDPOINTS_JSON_ENV}）",
         )
-    base_url = validate_local_base_url(raw_url, env=environ)
+    base_url = validate_local_base_url(
+        raw_url,
+        env=environ,
+        data_dir=Path(data_dir) if data_dir is not None else None,
+        engagement_id=engagement_id,
+    )
     model = str(endpoint_cfg.get("model") or environ.get(LOCAL_LLM_MODEL_ENV, "") or profile).strip()
     if not model:
         raise LocalExecutorError("invalid_config", "本地模型名称不能为空")
@@ -827,7 +849,13 @@ def run_local_readonly_tool_loop(
         raise LocalExecutorError("invalid_workspace", "workspace 必须是已存在的目录")
 
     environ = os.environ if env is None else env
-    cfg = resolve_local_endpoint(executor_or_profile, env=environ, opener=opener)
+    cfg = resolve_local_endpoint(
+        executor_or_profile,
+        env=environ,
+        opener=opener,
+        data_dir=data_dir,
+        engagement_id=engagement_id,
+    )
 
     bounded_steps = _parse_int_setting(
         max_steps if max_steps is not None else environ.get(LOCAL_LLM_MAX_STEPS_ENV),
@@ -1186,6 +1214,8 @@ def run_local_chat_completion(
     executor_or_profile: str = "worker:local-qwen-airgap",
     system_prompt: str = "",
     cwd: Path | str | None = None,
+    data_dir: Path | str | None = None,
+    engagement_id: str = "",
     stream: bool = False,
     on_token: Callable[[str], None] | None = None,
     force_final_synthesis: bool = False,
@@ -1197,7 +1227,13 @@ def run_local_chat_completion(
     clean_prompt = str(prompt or "").strip()
     if not clean_prompt:
         raise LocalExecutorError("invalid", "prompt 不能为空")
-    cfg = resolve_local_endpoint(executor_or_profile, env=env, opener=opener)
+    cfg = resolve_local_endpoint(
+        executor_or_profile,
+        env=env,
+        opener=opener,
+        data_dir=data_dir,
+        engagement_id=engagement_id,
+    )
 
     sys_msg = (
         str(system_prompt or "").strip()
@@ -1312,12 +1348,20 @@ def probe_local_endpoint(
     executor_or_profile: str = "worker:local-qwen-airgap",
     *,
     timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
+    data_dir: Path | str | None = None,
+    engagement_id: str = "",
     env: Mapping[str, str] | None = None,
     opener: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """只读连通性探针（`GET /models`，不发送任何业务提示词或客户数据，绝不泄露密钥）。"""
     try:
-        cfg = resolve_local_endpoint(executor_or_profile, env=env, opener=opener)
+        cfg = resolve_local_endpoint(
+            executor_or_profile,
+            env=env,
+            opener=opener,
+            data_dir=data_dir,
+            engagement_id=engagement_id,
+        )
     except LocalExecutorError as exc:
         return {
             "configured": exc.code != "not_configured",

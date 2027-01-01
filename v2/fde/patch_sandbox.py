@@ -21,8 +21,22 @@ from typing import Any, Mapping, Sequence
 
 from . import edge_bridge, local_executor, local_readonly_tools
 from . import patch_docker_runner as _docker_mod
+from . import patch_filter as _filter_mod
 from . import patch_handoff_pack as _handoff_mod
 from . import patch_tier0_ast as _tier0_mod
+from .patch_filter import (
+    MAX_SHADOW_BYTES,
+    MAX_SHADOW_FILES,
+    MAX_SINGLE_FILE_BYTES,
+    PATCH_IGNORE_FILENAME,
+    PatchFilterError,
+    detect_skipped_large_target,
+    is_blocked_dir_name as _is_blocked_dir_name,
+    is_reparse_or_symlink as _is_reparse_or_symlink,
+    is_sensitive_or_blocked_relpath as _is_sensitive_or_blocked_relpath,
+    iter_safe_shadow_source_files as _iter_safe_shadow_source_files,
+    load_patch_ignore_rules,
+)
 from .patch_docker_runner import (
     DEFAULT_DOCKER_IMAGE,
     DEFAULT_DOCKER_IMAGE_PREFIXES,
@@ -50,20 +64,10 @@ from .patch_tier0_ast import (
     is_test_file_relpath,
 )
 
-MAX_SHADOW_FILES = 2_000
-MAX_SHADOW_BYTES = 32 * 1024 * 1024  # 32 MiB
-MAX_SINGLE_FILE_BYTES = 512 * 1024   # 512 KiB
 MAX_PATCH_FILES = 8
 MAX_DIFF_BYTES = 256 * 1024          # 256 KiB
 MAX_DIFF_CHANGED_LINES = 800
 
-_SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,239}$")
-_EXTRA_BLOCKED_SUFFIXES: tuple[str, ...] = (
-    ".db", ".sqlite", ".sqlite3", ".dump", ".bak", ".sql.gz",
-    ".exe", ".dll", ".so", ".dylib", ".p8", ".ppk", ".tfstate", ".tfvars",
-)
-_EXTRA_BLOCKED_DIRS: frozenset[str] = frozenset({".docker", ".kube"})
-_EXTRA_BLOCKED_EXACT: frozenset[str] = frozenset({".git", "kubeconfig"})
 _SEARCH_REPLACE_BLOCK_RE = re.compile(
     r"(?:^|\n)[#*\s`-]*(?:FILE|PATH)[*`]*\s*:\s*([^\r\n]+?)[*`]*\r?\n(?:[ \t]*```[^\r\n]*\r?\n|\r?\n)*"
     r"<{5,9}[ \t]*SEARCH[ \t]*\r?\n([\s\S]*?)\r?\n={5,9}[ \t]*\r?\n([\s\S]*?)\r?\n>{5,9}[ \t]*REPLACE",
@@ -77,54 +81,6 @@ class PatchSandboxError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         self.code = str(code)
         super().__init__(message)
-
-
-def _is_reparse_or_symlink(path: Path) -> bool:
-    """拦截 POSIX 符号链接与 Windows NTFS Junction（防止跨工作区目录逃逸）。"""
-    try:
-        if path.is_symlink():
-            return True
-    except OSError:
-        return True
-    is_junc = getattr(os.path, "isjunction", None)
-    if callable(is_junc):
-        try:
-            if is_junc(path):
-                return True
-        except OSError:
-            return True
-    return False
-
-
-def _is_blocked_dir_name(name: str) -> bool:
-    low = str(name or "").strip().lower()
-    return low in local_readonly_tools._BLOCKED_DIR_NAMES or low in _EXTRA_BLOCKED_DIRS
-
-
-def _is_sensitive_or_blocked_relpath(rel_posix: str) -> tuple[bool, str]:
-    clean = str(rel_posix or "").strip().replace("\\", "/")
-    if not clean or clean.startswith("/") or ":" in clean or not _SAFE_REL_PATH_RE.match(clean):
-        return True, "unsafe_path"
-    parts = [p for p in clean.split("/") if p]
-    if not parts or any(p in (".", "..") for p in parts):
-        return True, "unsafe_path"
-    for seg in parts[:-1]:
-        if _is_blocked_dir_name(seg):
-            return True, "sensitive_path_blocked"
-    leaf = parts[-1]
-    low = leaf.lower()
-    if low in local_readonly_tools._SENSITIVE_EXACT_NAMES or low in _EXTRA_BLOCKED_EXACT:
-        return True, "sensitive_path_blocked"
-    if low == ".env" or low.startswith(".env."):
-        if not any(low.endswith(sfx) for sfx in (".example", ".sample", ".template")):
-            return True, "sensitive_path_blocked"
-    if any(low.endswith(sfx) for sfx in local_readonly_tools._SENSITIVE_SUFFIXES):
-        return True, "sensitive_path_blocked"
-    if any(low.endswith(sfx) for sfx in _EXTRA_BLOCKED_SUFFIXES):
-        return True, "sensitive_path_blocked"
-    if local_readonly_tools._SENSITIVE_NAME_RE.search(leaf):
-        return True, "sensitive_path_blocked"
-    return False, ""
 
 
 def _resolve_allowed_docker_image(environ: Mapping[str, str], *, runner: str = "unittest") -> str:
@@ -191,96 +147,9 @@ def build_patch_handoff_pack(
     )
 
 
-def _iter_safe_shadow_source_files(
-    ws: Path,
-    *,
-    stats: dict[str, int] | None = None,
-) -> Any:
-    """流式遍历工作区内所有合法非符号链接/非敏感/未越界普通文件，供快照与影子树共享。"""
-    for dirpath, dirnames, filenames in os.walk(ws, followlinks=False):
-        cur = Path(dirpath)
-        if _is_reparse_or_symlink(cur):
-            if stats is not None:
-                stats["skipped_symlinks"] += 1
-            dirnames[:] = []
-            continue
-        try:
-            if not cur.resolve().is_relative_to(ws):
-                if stats is not None:
-                    stats["skipped_symlinks"] += 1
-                dirnames[:] = []
-                continue
-        except OSError:
-            if stats is not None:
-                stats["skipped_symlinks"] += 1
-            dirnames[:] = []
-            continue
-        kept_dirs: list[str] = []
-        for d in sorted(dirnames):
-            cand = cur / d
-            if _is_reparse_or_symlink(cand):
-                if stats is not None:
-                    stats["skipped_symlinks"] += 1
-                continue
-            if _is_blocked_dir_name(d):
-                if stats is not None:
-                    stats["skipped_sensitive"] += 1
-                continue
-            try:
-                if not cand.resolve().is_relative_to(ws):
-                    if stats is not None:
-                        stats["skipped_symlinks"] += 1
-                    continue
-            except OSError:
-                if stats is not None:
-                    stats["skipped_symlinks"] += 1
-                continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
-        for fname in sorted(filenames):
-            src = cur / fname
-            if _is_reparse_or_symlink(src):
-                if stats is not None:
-                    stats["skipped_symlinks"] += 1
-                continue
-            try:
-                if not src.resolve().is_relative_to(ws):
-                    if stats is not None:
-                        stats["skipped_symlinks"] += 1
-                    continue
-                rel = src.relative_to(ws).as_posix()
-            except (OSError, ValueError):
-                continue
-            blocked, _code = _is_sensitive_or_blocked_relpath(rel)
-            if blocked:
-                if stats is not None:
-                    stats["skipped_sensitive"] += 1
-                continue
-            try:
-                st = src.stat()
-            except OSError:
-                continue
-            if st.st_size > MAX_SINGLE_FILE_BYTES:
-                if stats is not None:
-                    stats["skipped_large"] += 1
-                continue
-            yield src, rel, int(st.st_size)
-
-
 def snapshot_safe_workspace_tree(workspace: Path, *, max_files: int = MAX_SHADOW_FILES) -> dict[str, str]:
     """计算目标工作区所有非敏感普通文件的相对路径 -> SHA-256 映射（用于验证原仓零污染）。"""
-    ws = Path(workspace).resolve()
-    if not ws.is_dir():
-        raise PatchSandboxError("not_found", f"workspace 目录不存在：{workspace}")
-    hashes: dict[str, str] = {}
-    for src, rel, _size in _iter_safe_shadow_source_files(ws):
-        try:
-            hashes[rel] = hashlib.sha256(src.read_bytes()).hexdigest()
-        except OSError:
-            continue
-        if len(hashes) >= max_files:
-            return hashes
-    return hashes
+    return _filter_mod.snapshot_safe_tree(workspace, max_files=max_files, error_cls=PatchSandboxError)
 
 
 def create_clean_shadow_copy(
@@ -290,27 +159,14 @@ def create_clean_shadow_copy(
     max_files: int = MAX_SHADOW_FILES,
     max_bytes: int = MAX_SHADOW_BYTES,
 ) -> dict[str, Any]:
-    """创建 `.git`-stripped 洁净影子树：严禁拷贝 .git、符号链接与任何敏感凭据文件。"""
-    ws = Path(workspace).resolve()
-    if not ws.is_dir():
-        raise PatchSandboxError("not_found", f"workspace 目录不存在：{workspace}")
-    dst_root = Path(shadow_dir).resolve()
-    dst_root.mkdir(parents=True, exist_ok=True)
-    stats = {"copied_files": 0, "copied_bytes": 0, "skipped_symlinks": 0, "skipped_sensitive": 0, "skipped_large": 0}
-    for src, rel, fsize in _iter_safe_shadow_source_files(ws, stats=stats):
-        if stats["copied_files"] + 1 > max_files or stats["copied_bytes"] + fsize > max_bytes:
-            raise PatchSandboxError(
-                "shadow_limit_exceeded",
-                f"工作区安全文件超出沙箱影子树上限（files<={max_files}, bytes<={max_bytes}）",
-            )
-        dst = (dst_root / rel).resolve()
-        if not dst.is_relative_to(dst_root):
-            raise PatchSandboxError("unsafe_path", f"影子树目标路径越界：{rel}")
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dst)
-        stats["copied_files"] += 1
-        stats["copied_bytes"] += fsize
-    return {"shadow_dir": str(dst_root), **stats}
+    """创建 `.git`-stripped 洁净影子树：严禁拷贝 .git、符号链接与任何敏感凭据文件，并透明记录超大跳过文件。"""
+    return _filter_mod.copy_clean_shadow_tree(
+        workspace,
+        shadow_dir,
+        max_files=max_files,
+        max_bytes=max_bytes,
+        error_cls=PatchSandboxError,
+    )
 
 
 def _normalize_edits_list(raw_edits: Sequence[Any]) -> list[dict[str, str]]:
@@ -390,6 +246,9 @@ def parse_patch_edits_from_text(raw_text: str) -> tuple[list[dict[str, str]], st
 def apply_edits_to_shadow(
     shadow_dir: Path,
     edits: Sequence[Mapping[str, Any]],
+    *,
+    skipped_large_files: Sequence[Mapping[str, Any]] | None = None,
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     """在洁净影子树内执行严格唯一匹配 SEARCH/REPLACE，确定性生成 unified.diff、patch_sha256 与文件前后哈希。"""
     root = Path(shadow_dir).resolve()
@@ -436,6 +295,21 @@ def apply_edits_to_shadow(
                 originals[rel] = content
                 working[rel] = content
             else:
+                large_hit = detect_skipped_large_target(
+                    rel,
+                    skipped_large_files=skipped_large_files,
+                    workspace=workspace,
+                    max_single_file_bytes=MAX_SINGLE_FILE_BYTES,
+                )
+                if large_hit is not None:
+                    raise PatchSandboxError(
+                        "file_skipped_too_large",
+                        (
+                            f"目标文件 {rel} 体积 {large_hit['size_bytes']} 字节超过单文件上限 "
+                            f"{large_hit['limit_bytes']} 字节（512 KiB），已在影子树克隆阶段跳过；"
+                            f"{large_hit['ignore_hint']}"
+                        ),
+                    )
                 base_hashes[rel] = ""
                 file_eols[rel] = "\n"
                 originals[rel] = None
@@ -575,7 +449,12 @@ def run_patch_proposal_pipeline(
     try:
         shadow_meta = create_clean_shadow_copy(ws, shadow_dir)
         before_symbols = edge_bridge.list_symbols_fast(shadow_dir, max_files=2000, max_symbols=2000)
-        applied = apply_edits_to_shadow(shadow_dir, edits)
+        applied = apply_edits_to_shadow(
+            shadow_dir,
+            edits,
+            skipped_large_files=shadow_meta.get("skipped_large_files"),
+            workspace=ws,
+        )
         tier0 = verify_patch_tier0(
             shadow_dir,
             changed_files=applied["changed_files"],
@@ -625,6 +504,9 @@ def run_patch_proposal_pipeline(
                 "copied_bytes": shadow_meta["copied_bytes"],
                 "skipped_symlinks": shadow_meta["skipped_symlinks"],
                 "skipped_sensitive": shadow_meta["skipped_sensitive"],
+                "skipped_large": shadow_meta["skipped_large"],
+                "skipped_ignored": shadow_meta["skipped_ignored"],
+                "skipped_large_files": shadow_meta["skipped_large_files"],
             },
             "tier0_report": tier0,
             "tier1_report": tier1,

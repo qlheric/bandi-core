@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 
-from . import local_executor, local_readonly_tools, security_primitives
+from . import egress_guard, local_executor, local_readonly_tools, security_primitives
 
 STRICT_CLOUD_DATA_LEVEL_ENV = "BANDI_STRICT_CLOUD_DATA_LEVEL"
 VALID_DATA_LEVELS: frozenset[str] = frozenset({"L1", "L2", "L3"})
@@ -228,9 +228,11 @@ def enforce_spi_data_level(
     data_level: str,
     *,
     require_local_only: bool = False,
+    data_dir: Path | None = None,
+    engagement_id: str = "",
     env: Mapping[str, str] | None = None,
 ) -> str:
-    """SPI 入口强制密级守卫：L2/L3 或插件声明 requires_local_only 时绝不允许进入外部 L1 适配器（fail-closed）。"""
+    """SPI 入口强制密级与统一出口策略守卫：L2/L3、插件锁或显式 strict_local_only 时严拒外部适配器。"""
     level = str(data_level or "").strip().upper()
     if level not in VALID_DATA_LEVELS:
         raise WorkerSpiError("data_level_blocked", f"SPI 拒单：非法或缺失数据密级 {data_level!r}")
@@ -253,18 +255,17 @@ def enforce_spi_data_level(
                 "data_level_blocked",
                 f"D-007 红线：ExternalL1Adapter 仅允许 L1 公开/合成数据，严禁处理 {level}",
             )
-        environ = os.environ if env is None else env
-        policy_raw = str(environ.get(STRICT_CLOUD_DATA_LEVEL_ENV, "L1") or "L1").strip().upper()
-        if policy_raw in ("0", "FALSE", "OFF", "NONE", "DENY", "DENY_ALL", "LOCAL_ONLY", "L0"):
-            raise WorkerSpiError(
-                "data_level_blocked",
-                f"环境策略 {STRICT_CLOUD_DATA_LEVEL_ENV}={policy_raw} 已关闭所有外部 L1 适配器入口",
+        try:
+            egress_guard.enforce_egress(
+                data_dir,
+                engagement_id,
+                channel="external_cli_receipt",
+                data_level=level,
+                require_local_only=require_local_only,
+                env=env,
             )
-        if policy_raw not in ("L1", "1", "TRUE", "STRICT"):
-            raise WorkerSpiError(
-                "data_level_blocked",
-                f"环境策略 {STRICT_CLOUD_DATA_LEVEL_ENV}={policy_raw} 非法，fail-closed 拒绝外部 L1 适配器",
-            )
+        except egress_guard.EgressGuardError as exc:
+            raise WorkerSpiError("data_level_blocked", str(exc)) from None
     return level
 
 
@@ -622,7 +623,14 @@ class ExternalL1Adapter:
         is_cancelled: CancelProbe | None = None,
     ) -> WorkerHandle:
         # 必须在任何回执读取前先过密级红线（含挂载插件 requires_local_only 守卫）
-        enforce_spi_data_level(self, spec.data_level, require_local_only=spec.require_local_only, env=spec.env)
+        enforce_spi_data_level(
+            self,
+            spec.data_level,
+            require_local_only=spec.require_local_only,
+            data_dir=spec.data_dir,
+            engagement_id=spec.engagement_id,
+            env=spec.env,
+        )
         handle = WorkerHandle(handle_id=f"hdl_{uuid.uuid4().hex[:10]}", adapter_id=self.capabilities.adapter_id)
         if _check_cancel(is_cancelled, handle):
             return handle

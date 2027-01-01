@@ -21,7 +21,7 @@ from typing import Any, Sequence
 
 from v2.console import policy as policy_mod
 
-from . import agent_routing, capability_packs, plugin_mount, store
+from . import agent_routing, capability_packs, egress_guard, plugin_mount, store
 
 
 class DispatchBridgeError(ValueError):
@@ -104,6 +104,17 @@ def resolve_fde_dispatch(
             "effective_forbidden_actions": list(plugin_mount.effective_forbidden_actions_for_role(fde_role, mount_loaded)),
         }
 
+    egress_doc = egress_guard.load_egress_policy(Path(data_dir), eid)
+    if egress_doc.get("status") == "corrupt":
+        raise DispatchBridgeError(
+            "egress_policy_corrupt",
+            f"出口策略文件损坏（fail-closed 拒单）：{egress_doc.get('error', '')}",
+        )
+    if egress_doc.get("configured") and egress_doc.get("code_egress_policy") == "strict_local_only":
+        requires_local_only = True
+        if mount_meta is not None:
+            mount_meta["requires_local_only"] = True
+
     routing_level = "L2" if (requires_local_only and effective_level == "L1") else effective_level
 
     try:
@@ -170,6 +181,7 @@ def resolve_fde_dispatch(
         "engagement_id": eid,
         "engagement_stage": engagement.stage,
         "effective_data_level": effective_level,
+        "requires_local_only": requires_local_only,
         "fde_role": routed["role"],
         "selection_mode": routed["selection_mode"],
         "selected_agent": selected,
@@ -190,6 +202,11 @@ def resolve_fde_dispatch(
         "eligible_ids": routed["eligible_ids"],
         "excluded": routed["excluded"],
         "forbidden_families": routed["forbidden_families"],
+        "egress_policy": {
+            "code_egress_policy": egress_doc["code_egress_policy"],
+            "configured": bool(egress_doc["configured"]),
+            "zdr_claim_forbidden": True,
+        },
     }
     if mount_meta is not None:
         result_payload["plugin_mount"] = mount_meta
