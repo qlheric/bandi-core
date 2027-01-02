@@ -205,8 +205,8 @@ async function main() {
   const initialText = await evalJs(conn, `document.body.innerText`);
   assertTrue(initialText.includes("POC CONTRACT"), "缺少 POC CONTRACT 面板");
   assertTrue(initialText.includes("SHADOW RUN GATE"), "缺少 SHADOW RUN GATE 面板");
-  assertTrue(initialText.includes("D-004 变更配额"), "缺少 D-004 变更配额");
-  assertTrue(initialText.includes("D-019 真实度阶梯"), "缺少 D-019 真实度阶梯");
+  assertTrue(initialText.includes("变更配额"), "缺少变更配额");
+  assertTrue(initialText.includes("真实度阶梯"), "缺少真实度阶梯");
   assertTrue(initialText.includes("FALSE"), "L3 签认必须诚实显示 FALSE");
   checks.overview_panels_rendered = true;
 

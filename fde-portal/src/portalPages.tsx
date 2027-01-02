@@ -10,6 +10,7 @@ import type {
   ApprovalView,
   EngagementView,
   PortalAttestation,
+  PortalViewMode,
   SessionView,
 } from './types'
 
@@ -99,6 +100,8 @@ export function PortalTopbar({
   loading,
   streamState = 'connecting',
   theme,
+  perspective = 'boss_plain',
+  onTogglePerspective,
   onToggleTheme,
   onReload,
 }: {
@@ -109,16 +112,19 @@ export function PortalTopbar({
   loading: boolean
   streamState?: 'connecting' | 'live' | 'fallback'
   theme: 'metallic' | 'dark'
+  perspective?: PortalViewMode
+  onTogglePerspective?: () => void
   onToggleTheme: () => void
   onReload: () => void
 }) {
   const streamLabel = streamState === 'live' ? '实时推送中' : streamState === 'fallback' ? '自动同步中' : '连接实时流…'
+  const isBoss = perspective === 'boss_plain'
   return (
     <header className="topbar">
       <div>
         <div className="mono dim small">
           项目编号 · {engagementId}
-          {snapshotSha ? ` · 当前快照 ${shortSha(snapshotSha)}` : ''}
+          {snapshotSha ? <span className="portal-tech-only"> · 当前快照 {shortSha(snapshotSha)}</span> : ''}
         </div>
         <div className="page-title-row">
           <span className="page-title__zh">{titleZh}</span>
@@ -130,6 +136,17 @@ export function PortalTopbar({
           {streamLabel}
         </span>
         {loading && <span className="pulse mono">同步中…</span>}
+        {onTogglePerspective && (
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={onTogglePerspective}
+            title="在老板白话视角（隐藏工程代号与技术哈希）与审计视图（完整 SHA-256 与 Part 11 字段）之间切换"
+            data-testid="portal-perspective-toggle"
+          >
+            {isBoss ? '老板白话' : '审计视图'}
+          </button>
+        )}
         <button type="button" className="btn btn-ghost" onClick={onToggleTheme}>
           {theme === 'metallic' ? '深枪铁' : '浅钛灰'}
         </button>

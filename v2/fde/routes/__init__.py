@@ -6,9 +6,11 @@
 """
 
 from .engagements import router as engagements_router
+from .harness import router as harness_router
 from .ops import router as ops_router
 
 __all__ = [
     "engagements_router",
+    "harness_router",
     "ops_router",
 ]

@@ -191,7 +191,7 @@ export function ArdView({
     <div className="ops-card panel-span-full" data-testid="discovery-brief-card">
       <div className="row-between">
         <div>
-          <b>Discovery Brief（发现阶段摘要 · D-011）</b>
+          <b>Discovery Brief（发现阶段摘要）</b>
           <div className="note">
             {discoveryGate
               ? discoveryGate.status === 'ready' && discoveryGate.ready === true

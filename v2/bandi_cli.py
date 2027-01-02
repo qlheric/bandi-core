@@ -669,7 +669,7 @@ def _cmd_apply_pack(args: argparse.Namespace) -> int:
     return 0
 
 
-BANDI_DISPLAY_VERSION = "4.5.1"
+BANDI_DISPLAY_VERSION = "4.6.0"
 
 _PORTAL_ADMIN_SUBCOMMANDS: frozenset[str] = frozenset(
     {"release", "invite", "evidence", "cr", "go-live-code", "account", "portal-status"}
@@ -680,7 +680,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     grouped_epilog = (
         "常用命令分组：\n"
         "  [启动与体检]  up, doctor, autostart\n"
-        "  [交付与验证]  next, discover, radar, deliver, takeover, rework, gate-branch, pack-export, apply-pack, golden, shadow-diff, init-verifier\n"
+        "  [交付与验证]  harness, next, discover, radar, deliver, takeover, rework, gate-branch, pack-export, apply-pack, golden, shadow-diff, init-verifier\n"
         "  [门户与签收]  release, invite, evidence, cr, go-live-code, account, portal-status\n"
         "  [安全与运维]  egress-policy, workspace-clone, pre-cutover, feedback, review-zone, backup, verify, migrate, restore, fde\n"
     )
@@ -789,6 +789,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_ap.add_argument("--worktree", default="", help="可选隔离 Git Worktree 路径（主工作区 0 字节改动）")
     p_ap.add_argument("--dry-run", action="store_true", default=False, help="只读预检（离线验签 + 安全配置 + 分支/基线核验，零字节修改）")
     p_ap.add_argument("--json", action="store_true", default=False)
+
+    p_har = sub.add_parser("harness", help="Layer 2 受控执行核（sense 探测工作区 / run 隔离执行 / status 查会话）")
+    p_har.add_argument("action", choices=("sense", "run", "status"))
+    p_har.add_argument("--engagement", default="")
+    p_har.add_argument("--session", default="")
+    p_har.add_argument("--ac", default="")
+    p_har.add_argument("--goal", default="")
+    p_har.add_argument("--workspace", default="")
+    p_har.add_argument("--base-url", default="")
+    p_har.add_argument("--model", default="")
+    p_har.add_argument("--provider", default="openai_compat", choices=("openai_compat", "anthropic"))
+    p_har.add_argument("--track", default="code_patch", choices=("code_patch", "noncode_eval"))
+    p_har.add_argument("--api-key-env", default="")
+    p_har.add_argument("--noncode-suite", default="")
+    p_har.add_argument("--max-steps", type=int, default=24)
+    p_har.add_argument("--max-tokens", type=int, default=120000)
+    p_har.add_argument("--max-wall", type=float, default=600.0)
+    p_har.add_argument("--data-dir", default="")
+    p_har.add_argument("--actor", default="fde-cli@local")
+    p_har.add_argument("--json", action="store_true", default=False)
 
     p_next = sub.add_parser("next", help="主动式交付状态机只读查询：输出当前阶段、下一步命令、产物契约与环境真伪缺口")
     p_next.add_argument("--engagement", required=True, help="目标 Engagement ID")
@@ -1030,10 +1050,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_shadow_diff(args)
     if args.command == "apply-pack":
         return _cmd_apply_pack(args)
-    if args.command in ("next", "deliver", "takeover", "pack-export", "rework"):
+    if args.command in ("harness", "next", "deliver", "takeover", "pack-export", "rework"):
         from v2 import bandi_cli_harness
 
         handlers = {
+            "harness": bandi_cli_harness.cmd_harness,
             "next": bandi_cli_harness.cmd_next,
             "deliver": bandi_cli_harness.cmd_deliver,
             "takeover": bandi_cli_harness.cmd_takeover,

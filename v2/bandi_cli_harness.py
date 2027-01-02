@@ -320,6 +320,109 @@ def cmd_rework(args: argparse.Namespace, default_data_dir_fn: Callable[[str], Pa
     return 0
 
 
+def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], Path]) -> int:
+    """Layer 2 轨道 1 受控执行核 CLI（sense / run / status · 纯轮子零 scripts/ 依赖）。"""
+    from v2.harness import (
+        DEFAULT_LIMITS,
+        HARNESS_TOOL_PRIMITIVES,
+        HarnessError,
+        bandi_sense,
+        list_session_headers,
+        load_session_header,
+        load_session_transcript,
+        start_harness_session,
+    )
+
+    action = str(getattr(args, "action", "") or "").strip().lower()
+    if action == "sense":
+        ws_raw = str(getattr(args, "workspace", "") or "").strip() or "."
+        sense = bandi_sense(Path(ws_raw).resolve())
+        out = {
+            "ok": True,
+            "workspace": str(Path(ws_raw).resolve()),
+            "sense": sense,
+            "default_limits": DEFAULT_LIMITS.as_dict(),
+            "tool_primitives": list(HARNESS_TOOL_PRIMITIVES),
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"[bandi harness sense] {sense['scope_chip']} (track={sense['suggested_track']}, confirm={sense['needs_scope_confirmation']})")
+        return 0
+
+    data_dir = _resolve_data_dir(args, default_data_dir_fn)
+    eid = str(getattr(args, "engagement", "") or "").strip()
+    if not eid:
+        return _emit_error(args, "harness", "invalid", f"bandi harness {action} 必须提供 --engagement")
+
+    if action == "status":
+        sid = str(getattr(args, "session", "") or "").strip()
+        try:
+            if sid:
+                hdr = load_session_header(data_dir, eid, sid)
+                if hdr is None:
+                    return _emit_error(args, "harness", "not_found", f"Harness 会话不存在：{sid}")
+                evs = load_session_transcript(data_dir, eid, sid)
+                out = {"ok": True, "session": hdr, "event_count": len(evs)}
+            else:
+                items = list_session_headers(data_dir, eid)
+                out = {"ok": True, "engagement_id": eid, "sessions": items, "count": len(items)}
+        except (HarnessError, ValueError) as exc:
+            return _emit_error(args, "harness", str(getattr(exc, "code", "invalid")), str(exc))
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            if sid:
+                s = out["session"]
+                print(f"[bandi harness status] sid={s['session_id']} phase={s['phase']} steps={s['step_count']} tokens={s['total_tokens']}")
+            else:
+                print(f"[bandi harness status] eid={eid} sessions={out['count']}")
+        return 0
+
+    if action == "run":
+        ac_id = str(getattr(args, "ac", "") or "").strip()
+        goal = str(getattr(args, "goal", "") or "").strip()
+        base_url = str(getattr(args, "base_url", "") or "").strip()
+        model = str(getattr(args, "model", "") or "").strip()
+        if not ac_id or not goal or not base_url or not model:
+            return _emit_error(args, "harness", "invalid", "bandi harness run 需提供 --ac、--goal、--base-url 与 --model")
+        ws_raw = str(getattr(args, "workspace", "") or "").strip()
+        ws = Path(ws_raw).resolve() if ws_raw else None
+        limits = {
+            "max_steps": int(getattr(args, "max_steps", 24) or 24),
+            "max_session_tokens": int(getattr(args, "max_tokens", 120000) or 120000),
+            "max_wall_seconds": float(getattr(args, "max_wall", 600.0) or 600.0),
+        }
+        try:
+            res = start_harness_session(
+                data_dir,
+                eid,
+                ac_id=ac_id,
+                goal=goal,
+                actor=str(getattr(args, "actor", "fde-cli@local") or "fde-cli@local"),
+                artifact_track=str(getattr(args, "track", "code_patch") or "code_patch"),
+                provider_kind=str(getattr(args, "provider", "openai_compat") or "openai_compat"),
+                base_url=base_url,
+                model=model,
+                api_key_env=str(getattr(args, "api_key_env", "") or ""),
+                workspace=ws,
+                limits=limits,
+                noncode_suite_rel=str(getattr(args, "noncode_suite", "") or ""),
+            )
+        except (HarnessError, ValueError) as exc:
+            return _emit_error(args, "harness", str(getattr(exc, "code", "harness_failed")), str(exc))
+        out = {"ok": True, **res}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            s = res["session"]
+            reason = (s.get("turn_end_reason") or {}).get("kind", "")
+            print(f"[bandi harness run] sid={s['session_id']} phase={s['phase']} reason={reason} steps={s['step_count']} tokens={s['total_tokens']}")
+        return 0 if res["session"]["phase"] in ("awaiting_review", "awaiting_permission") else 2
+
+    return _emit_error(args, "harness", "invalid", f"未知动作：{action}")
+
+
 __all__ = [
     "parse_patch_edits_input",
     "cmd_next",
@@ -327,4 +430,5 @@ __all__ = [
     "cmd_takeover",
     "cmd_pack_export",
     "cmd_rework",
+    "cmd_harness",
 ]

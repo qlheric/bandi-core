@@ -222,7 +222,7 @@ export function V04DeliveryPanels({
     <>
       <Panel
         title="DATA OPPORTUNITY MAP"
-        kicker="D-029 · BEFORE ARD"
+        kicker="BEFORE ARD · 数据盘点"
         action={
           <button className="admin-btn" type="button" onClick={() => setOppOpen((v) => !v)}>
             {oppOpen ? '收起' : '登记数据源'}
@@ -240,7 +240,7 @@ export function V04DeliveryPanels({
             <div><span>版本</span><b>v{opp.version ?? 1}</b></div>
           </div>
         ) : (
-          <p className="note">尚未做 ARD 前数据机会评估（D-029）。缺省密级按 L3 fail-closed。</p>
+          <p className="note">尚未做 ARD 前数据机会评估。缺省密级按 L3 fail-closed。</p>
         )}
         {opp?.top_opportunities?.length ? (
           <ul className="checklist">
@@ -314,7 +314,7 @@ export function V04DeliveryPanels({
 
       <Panel
         title="SCORECARD & OPERATE"
-        kicker="D-035 / D-033 / D-037 / D-046"
+        kicker="七维记分卡 · 运营接管与灰度门禁"
         action={
           <div style={{ display: 'flex', gap: '0.4rem' }}>
             <button className="admin-btn" type="button" onClick={() => setScOpen((v) => !v)}>
@@ -345,21 +345,21 @@ export function V04DeliveryPanels({
             <div><span>已复盘窗口</span><b>{valOp.windows_completed.join(' / ') || '无'}</b></div>
           </div>
         ) : (
-          <p className="note">尚未配置七维记分卡与 Operate 监控/回归底线（D-035/D-037）。</p>
+          <p className="note">尚未配置七维记分卡与 Operate 监控/回归底线。</p>
         )}
         {valOp?.scorecard?.operate_missing?.length ? (
           <p className="warning">Operate 缺口：{valOp.scorecard.operate_missing.join('、')}</p>
         ) : null}
         {quota && (
           <div className="gate-strip" style={{ marginTop: '0.5rem' }}>
-            <div><span>D-004 变更配额</span><b>{quota.used_count} / {quota.quota_limit}</b></div>
+            <div><span>变更配额</span><b>{quota.used_count} / {quota.quota_limit}</b></div>
             <div><span>基线 / 比例</span><b>{quota.baseline_points} · {Math.round(quota.max_change_ratio * 100)}%</b></div>
             <div><span>需重谈范围</span><b>{quota.renegotiation_required ? (quota.exceeded ? '是（已超限）' : '是（已用尽）') : '否'}</b></div>
           </div>
         )}
         {realism && (
           <div className="gate-strip" style={{ marginTop: '0.5rem' }}>
-            <div><span>D-019 真实度阶梯</span><b>{realism.current_level}</b></div>
+            <div><span>真实度阶梯</span><b>{realism.current_level}</b></div>
             <div><span>下一阶梯</span><b>{realism.next_level}</b></div>
             <div><span>真实 L3 签认</span><b>{realism.l3_acceptance ? 'TRUE' : 'FALSE'}</b></div>
           </div>

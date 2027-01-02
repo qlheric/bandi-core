@@ -454,7 +454,7 @@ export function OverviewView({
             id="module-client-rejections"
             testId="module-client-rejections"
             title="客户门户驳回整改清单"
-            kicker="D-039 / D-040 · 客户打回闭环"
+            kicker="客户打回整改闭环"
             state="focus"
             forceExpanded
             highlighted={highlightedAnchor === 'module-client-rejections'}

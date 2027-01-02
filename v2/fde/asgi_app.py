@@ -44,6 +44,7 @@ from v2.fde import mcp_streamable_http as mcp_http_mod
 from v2.fde import repository as fde_repo_mod
 from v2.fde.routes import deps as fde_route_deps
 from v2.fde.routes import engagements_router as fde_engagements_router
+from v2.fde.routes import harness_router as fde_harness_router
 from v2.fde.routes import ops_router as fde_ops_router
 from v2.fde import security_primitives as security_primitives_mod
 from v2.fde import sso_oidc as sso_oidc_mod
@@ -428,7 +429,7 @@ def create_asgi_app(
 
     fastapi_app = FastAPI(
         title="Bandi FDE Core API",
-        version="4.5.1",
+        version="4.6.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None if portal_only else "/api/fde/openapi.json",
@@ -461,6 +462,7 @@ def create_asgi_app(
     if not portal_only:
         fastapi_app.include_router(fde_ops_router)
         fastapi_app.include_router(fde_engagements_router)
+        fastapi_app.include_router(fde_harness_router)
 
     @fastapi_app.get(
         "/api/portal/stream",

@@ -299,7 +299,7 @@ export function AttentionInboxView({
       <WorkspaceModule
         testId="inbox-portfolio-copilot"
         title="全局组合 FDE 副驾（跨项目只读诊断 · R3 零直写）"
-        kicker="PORTFOLIO COPILOT · 离线零幻觉"
+        kicker="PORTFOLIO COPILOT · 离线确定性规则"
         state="calm"
         badge={copilotAns ? `${copilotAns.projects_count} 个项目` : '零 LLM 可用'}
         badgeTone="ok"

@@ -8,7 +8,7 @@ import { usePortalStream } from './usePortalStream'
 import { approvalRoleLabel, computeNextStep, computeTodos, derivePortalMetrics, GO_LIVE_STATE, roleLabel } from './portalHelpers'
 import { Empty, ErrorPanel, GovernanceAttestationCard, LoadingPanel, OverviewSummaryCards, Panel, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, Splash } from './portalPages'
 import type { PortalAct } from './portalPages'
-import type { EngagementView, PageKey, PortalAttestation, SessionView } from './types'
+import type { EngagementView, PageKey, PortalAttestation, PortalViewMode, SessionView } from './types'
 
 const PortalGateSplash = lazy(() => import('./PortalAuthGate').then((m) => ({ default: m.PortalGateSplash })))
 const RequestsSecondaryPanels = lazy(() => import('./portalRequestsPanels').then((m) => ({ default: m.RequestsSecondaryPanels })))
@@ -165,6 +165,7 @@ function Portal({
   onSessionExpired: () => void
 }) {
   const [view, setView] = useState<EngagementView | null>(null)
+  const [perspective, setPerspective] = useState<PortalViewMode>('boss_plain')
   const [attestationState, setAttestationState] = useState<AttestationState>({
     status: 'loading',
     data: null,
@@ -258,7 +259,7 @@ function Portal({
   const activePage = PAGES.find((p) => p.key === page) ?? PAGES[0]
 
   return (
-    <div className="shell">
+    <div className="shell" data-perspective={perspective}>
       <PortalRail
         pages={PAGES}
         page={page}
@@ -281,6 +282,8 @@ function Portal({
           loading={loading}
           streamState={streamState}
           theme={theme}
+          perspective={perspective}
+          onTogglePerspective={() => setPerspective((prev) => (prev === 'boss_plain' ? 'tech_audit' : 'boss_plain'))}
           onToggleTheme={onToggleTheme}
           onReload={() => void reload()}
         />
@@ -313,10 +316,25 @@ function Portal({
         {view && (
           <PortalPageFrame pageKey={page}>
             {loadError && <div className="flash is-bad">{loadError}</div>}
-            {page === 'overview' && <OverviewPage view={view} session={session} attestation={attestation} act={act} />}
+            {page === 'overview' && (
+              <OverviewPage
+                view={view}
+                session={session}
+                attestation={attestation}
+                perspective={perspective}
+                onChangePerspective={setPerspective}
+                act={act}
+              />
+            )}
             {page === 'requirements' && (
               <Suspense fallback={<LoadingPanel />}>
-                <RequirementsPage view={view} session={session} act={act} signoffBlocked={signoffBlocked} />
+                <RequirementsPage
+                  view={view}
+                  session={session}
+                  attestation={attestation}
+                  act={act}
+                  signoffBlocked={signoffBlocked}
+                />
               </Suspense>
             )}
             {page === 'evidence' && (
@@ -351,11 +369,15 @@ function OverviewPage({
   view,
   session,
   attestation,
+  perspective,
+  onChangePerspective,
   act,
 }: {
   view: EngagementView
   session: SessionView
   attestation: PortalAttestation | null
+  perspective: PortalViewMode
+  onChangePerspective: (next: PortalViewMode) => void
   act: PortalAct
 }) {
   const d = useMemo(() => derivePortalMetrics(view, session), [view, session])
@@ -390,7 +412,14 @@ function OverviewPage({
         goLiveStateLabel={(st) => GO_LIVE_STATE[st] || st}
       />
       <Suspense fallback={null}>
-        <PortalBossExtras view={view} session={session} attestation={attestation} act={act} />
+        <PortalBossExtras
+          view={view}
+          session={session}
+          attestation={attestation}
+          viewMode={perspective}
+          onChangeViewMode={onChangePerspective}
+          act={act}
+        />
       </Suspense>
       <GovernanceAttestationCard attestation={attestation} />
     </div>

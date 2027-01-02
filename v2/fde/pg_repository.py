@@ -274,7 +274,7 @@ class PostgresStateRepository:
             q_kv = self._sql(
                 "SELECT namespace, doc_key, engagement_id, payload_json, version, sha256, updated_at "
                 "FROM bandi_kv_documents "
-                "WHERE namespace NOT IN (?, ?, ?, ?, ?, ?) "
+                "WHERE namespace NOT IN (?, ?, ?, ?, ?, ?) AND doc_key NOT LIKE 'harness:%' "
                 "ORDER BY namespace ASC, doc_key ASC"
             )
             p_kv: tuple[Any, ...] = excluded
@@ -293,7 +293,7 @@ class PostgresStateRepository:
         else:
             q_kv = self._sql(
                 "SELECT namespace, doc_key, engagement_id, payload_json, version, sha256, updated_at "
-                "FROM bandi_kv_documents WHERE engagement_id IN (?, ?) "
+                "FROM bandi_kv_documents WHERE engagement_id IN (?, ?) AND doc_key NOT LIKE 'harness:%' "
                 "ORDER BY namespace ASC, doc_key ASC"
             )
             p_kv = (clean_eid, "__global__")

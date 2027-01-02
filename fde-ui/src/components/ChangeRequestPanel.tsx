@@ -218,7 +218,7 @@ export function ChangeRequestPanel({
       <SlideOverSheet
         open={draftOpen}
         busy={draftBusy}
-        title="FDE 代客起草并评估变更单（D-048）"
+        title="FDE 代客起草并评估变更单"
         kicker="破单老板 SoD 死锁 · 审批权仍归客户门户"
         subtitle="FDE 代为记录客户口头/会议变更诉求并附影响评估；提交后直接进入待客户批准，起草人严禁自批。"
         testId="sheet-draft-cr-for-client"

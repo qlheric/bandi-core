@@ -200,7 +200,7 @@ export function AcRunReviewBox({
           onClick={() => setShowPatchImport((v) => !v)}
           data-testid="toggle-patch-import-btn"
         >
-          {showPatchImport ? '收起外部补丁导入' : '导入外部补丁入沙箱（按需懒加载）'}
+          {showPatchImport ? '收起外部补丁导入' : '导入外部补丁入沙箱'}
         </button>
       )}
       <button
@@ -209,7 +209,7 @@ export function AcRunReviewBox({
         onClick={() => setShowGoldenEval((v) => !v)}
         data-testid="toggle-golden-shadow-eval-btn"
       >
-        {showGoldenEval ? '收起黄金回归集与 Shadow-Diff 门禁面板' : '展开黄金回归集 × 5 维盲态 Shadow-Diff 防退化面板（按需懒加载）'}
+        {showGoldenEval ? '收起黄金回归集与 Shadow-Diff 门禁面板' : '展开黄金回归集 × 5 维盲态 Shadow-Diff 防退化面板'}
       </button>
     </div>
     {showPatchImport && acOptions.length > 0 && (

@@ -1,6 +1,7 @@
-import { lazy, Suspense, useEffect, useId, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import * as api from './api'
+import { computeAcFingerprint, reconcileDraftOnRefresh, type DraftAcDecision } from './portalDraftBag'
 import { AC_STATE, approvalRoleLabel, fmtTime, GO_LIVE_STATE, isValidEvidence, shortSha } from './portalHelpers'
 import { Empty, GoLiveSteps, LoadingPanel, Panel, StateChip } from './portalPages'
 import type { PortalAct } from './portalPages'
@@ -253,6 +254,9 @@ export function AcRow({
   signerName,
   act,
   snapshotSha,
+  stagedDraft,
+  onStageDraft,
+  onRemoveDraft,
   onDecide,
 }: {
   acId: string
@@ -264,6 +268,9 @@ export function AcRow({
   signerName: string
   act: PortalAct
   snapshotSha: string
+  stagedDraft?: DraftAcDecision
+  onStageDraft?: (acId: string, decision: Decision, comment: string, meaning: string) => void
+  onRemoveDraft?: (acId: string) => void
   onDecide: (
     acId: string,
     snapshotSha: string,
@@ -376,6 +383,39 @@ export function AcRow({
               驳回
             </button>
           </div>
+          {!isDecided && onStageDraft && (
+            <div className="btn-row" data-testid={`ac-draft-controls-${acId}`}>
+              <button
+                type="button"
+                className={`btn btn-ghost ${stagedDraft?.decision === 'approved' ? 'is-staged-ok' : ''}`}
+                disabled={busy || Boolean(signoffBlocked)}
+                onClick={() => onStageDraft(acId, 'approved', comment.trim(), meaning)}
+                data-testid={`ac-stage-approve-${acId}`}
+              >
+                {stagedDraft?.decision === 'approved' ? '✓ 已暂存认可' : '暂存认可'}
+              </button>
+              <button
+                type="button"
+                className={`btn btn-ghost ${stagedDraft?.decision === 'rejected' ? 'is-staged-bad' : ''}`}
+                disabled={busy || Boolean(signoffBlocked) || !comment.trim()}
+                title={!comment.trim() ? '暂存驳回须先在上方填写原因' : '加入草稿袋统一提交'}
+                onClick={() => onStageDraft(acId, 'rejected', comment.trim(), 'rejection')}
+                data-testid={`ac-stage-reject-${acId}`}
+              >
+                {stagedDraft?.decision === 'rejected' ? '✓ 已暂存驳回' : '暂存驳回'}
+              </button>
+              {stagedDraft && onRemoveDraft && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => onRemoveDraft(acId)}
+                  data-testid={`ac-unstage-${acId}`}
+                >
+                  移出草稿袋
+                </button>
+              )}
+            </div>
+          )}
           {isDecided && (
             <div className="mono small dim">当前版本已归档决定，内容更新并重发后自动解锁重审</div>
           )}
@@ -445,17 +485,94 @@ export function AcRow({
 export function RequirementsPage({
   view,
   session,
+  attestation = null,
   act,
   signoffBlocked,
 }: {
   view: EngagementView
   session: SessionView
+  attestation?: PortalAttestation | null
   act: PortalAct
   signoffBlocked: boolean
 }) {
   const ard = view.ard
   const isApprover = session.role === 'client_approver'
   const statuses = view.approvals?.ac_statuses || {}
+
+  // 纯内存审阅草稿袋（零浏览器持久化存储）：支持逐条暂存后单事务批签，严禁一键全批
+  const [drafts, setDrafts] = useState<Record<string, DraftAcDecision>>({})
+  const [staleIds, setStaleIds] = useState<string[]>([])
+  const [batchOpen, setBatchOpen] = useState(false)
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [batchLockedSha, setBatchLockedSha] = useState('')
+  const [honestyAck, setHonestyAck] = useState(false)
+  const prevViewRef = useRef<EngagementView | null>(null)
+
+  useEffect(() => {
+    if (prevViewRef.current && prevViewRef.current !== view) {
+      setDrafts((cur) => {
+        if (Object.keys(cur).length === 0) return cur
+        const res = reconcileDraftOnRefresh(cur, prevViewRef.current, view)
+        if (res.staleReReviewIds.length > 0) {
+          setStaleIds(res.staleReReviewIds)
+        }
+        return res.drafts
+      })
+    }
+    prevViewRef.current = view
+  }, [view])
+
+  const stagedList = useMemo(() => Object.values(drafts), [drafts])
+  const approveCount = stagedList.filter((d) => d.decision === 'approved').length
+  const rejectCount = stagedList.filter((d) => d.decision === 'rejected').length
+  const honestyRequired = Boolean(attestation?.honesty_disclosure?.honesty_banner_required)
+  const batchShaDrifted = Boolean(batchOpen && batchLockedSha && batchLockedSha !== view.snapshot_sha256)
+
+  const stageDraft = (acId: string, decision: Decision, comment: string, meaning: string) => {
+    if (decision === 'rejected' && !comment.trim()) return
+    const fp = computeAcFingerprint(view, acId)
+    setDrafts((prev) => ({
+      ...prev,
+      [acId]: { acId, decision, comment: comment.trim(), signatureMeaning: decision === 'rejected' ? 'rejection' : meaning, acFingerprint: fp },
+    }))
+    setStaleIds((prev) => prev.filter((id) => id !== acId))
+  }
+
+  const removeDraft = (acId: string) => {
+    setDrafts((prev) => {
+      const next = { ...prev }
+      delete next[acId]
+      return next
+    })
+  }
+
+  const submitBatch = async () => {
+    if (batchBusy || stagedList.length === 0 || signoffBlocked || batchShaDrifted) return
+    if (honestyRequired && !honestyAck) return
+    setBatchBusy(true)
+    const ok = await act(
+      () =>
+        api.decideAcBatch(
+          batchLockedSha || view.snapshot_sha256,
+          stagedList.map((d) => ({
+            ac_id: d.acId,
+            decision: d.decision,
+            comment: d.comment,
+            signature_meaning: d.signatureMeaning,
+          })),
+          honestyAck,
+        ),
+      `已按单事务统一提交 ${stagedList.length} 条验收决定（认可 ${approveCount} / 驳回 ${rejectCount}）`,
+    )
+    setBatchBusy(false)
+    if (ok) {
+      setDrafts({})
+      setStaleIds([])
+      setBatchOpen(false)
+      setHonestyAck(false)
+      setBatchLockedSha('')
+    }
+  }
 
   if (!ard) {
     return (
@@ -468,10 +585,19 @@ export function RequirementsPage({
   return (
     <div className="grid">
       <Suspense fallback={null}><ArdDocumentCard ard={ard} /></Suspense>
+      {staleIds.length > 0 && (
+        <div className="flash is-bad" role="alert" data-testid="portal-draft-stale-banner">
+          <span>以下条款或证据已更新，已从草稿袋移出，请重新审阅：{staleIds.join('、')}</span>
+        </div>
+      )}
       <Panel
         title="验收标准（AC）"
         code="AC"
-        aside={<span className="mono small dim">{isApprover ? '你可以批准 / 驳回' : '只读（Reviewer）'}</span>}
+        aside={
+          <span className="mono small dim">
+            {isApprover ? '可逐条拍板，或暂存草稿袋后统一提交' : '只读（Reviewer）'}
+          </span>
+        }
       >
         {view.acceptance.length === 0 ? (
           <Empty text="尚无验收标准" />
@@ -489,6 +615,9 @@ export function RequirementsPage({
                 signerName={session.name || session.email}
                 act={act}
                 snapshotSha={view.snapshot_sha256}
+                stagedDraft={drafts[ac.ac_id]}
+                onStageDraft={isApprover ? stageDraft : undefined}
+                onRemoveDraft={isApprover ? removeDraft : undefined}
                 onDecide={(acId, snapshotSha, decision, comment, chosenMeaning, signer) =>
                   api.decideAc(acId, snapshotSha, decision, comment, chosenMeaning, signer)
                 }
@@ -496,7 +625,88 @@ export function RequirementsPage({
             ))}
           </div>
         )}
+        {isApprover && stagedList.length > 0 && (
+          <div className="draft-bag-bar" data-testid="portal-draft-bag">
+            <div>
+              <strong>审阅草稿袋（纯内存暂存）</strong>
+              <span className="small dim">
+                {' '}· 已暂存认可 {approveCount} 条 / 驳回 {rejectCount} 条（需逐条点击暂存，不提供一键全批）
+              </span>
+            </div>
+            <div className="btn-row">
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={batchBusy}
+                onClick={() => setDrafts({})}
+                data-testid="portal-draft-clear-btn"
+              >
+                清空草稿袋
+              </button>
+              <button
+                type="button"
+                className="btn btn-ok"
+                disabled={batchBusy || signoffBlocked}
+                onClick={() => {
+                  setBatchLockedSha(view.snapshot_sha256)
+                  setHonestyAck(false)
+                  setBatchOpen(true)
+                }}
+                data-testid="portal-draft-submit-btn"
+              >
+                统一提交（{stagedList.length} 项）
+              </button>
+            </div>
+          </div>
+        )}
       </Panel>
+      <PortalConfirmDialog
+        open={batchOpen}
+        title={`确认按单事务统一提交 ${stagedList.length} 条验收决定`}
+        description="本次提交将在服务端同一事务内锁定当前快照原子归档；若期间快照已更新，整批将拒绝写入并提示您重新核对。"
+        extraContent={
+          <div className="otp-flow">
+            <ul className="small">
+              {stagedList.map((item) => (
+                <li key={item.acId}>
+                  <strong>{item.acId}</strong>：{item.decision === 'approved' ? '认可' : '驳回'}
+                  {item.comment ? `（${item.comment}）` : ''}
+                </li>
+              ))}
+            </ul>
+            {honestyRequired && (
+              <label className="small" style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                <input
+                  type="checkbox"
+                  checked={honestyAck}
+                  onChange={(e) => setHonestyAck(e.target.checked)}
+                  data-testid="portal-batch-honesty-ack"
+                />
+                <span>
+                  我已阅读并知悉当前版本存在未覆盖实测维度（{attestation?.honesty_disclosure?.missing_labels_zh?.join('、') || '见诚实披露卡'}），仍确认提交以上逐条审阅决定。
+                </span>
+              </label>
+            )}
+            {batchShaDrifted && (
+              <div className="mono small warn" role="alert">
+                提示：确认期间交付顾问已发布新版快照，请关闭并刷新核对最新版。
+              </div>
+            )}
+          </div>
+        }
+        detailNote={`锁定快照指纹 ${shortSha(batchLockedSha || view.snapshot_sha256)}`}
+        confirmLabel="确认原子提交"
+        tone={rejectCount > 0 && approveCount === 0 ? 'bad' : 'ok'}
+        busy={batchBusy}
+        confirmDisabled={Boolean(signoffBlocked) || batchShaDrifted || (honestyRequired && !honestyAck)}
+        onConfirm={() => void submitBatch()}
+        onCancel={() => {
+          if (!batchBusy) {
+            setBatchOpen(false)
+            setBatchLockedSha('')
+          }
+        }}
+      />
     </div>
   )
 }

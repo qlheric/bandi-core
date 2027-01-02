@@ -139,7 +139,7 @@ export function FdeCopilotDrawer({
       open={open}
       busy={busy}
       title="离线确定性 FDE 副驾"
-      kicker={`${customer || engagementId} · 零幻觉 · 气隙内网无 LLM 可用 · R3 只读守卫`}
+      kicker={`${customer || engagementId} · 确定性规则引擎 · 气隙内网无 LLM 可用 · R3 只读守卫`}
       testId="sheet-fde-copilot"
       width="lg"
       onClose={onClose}

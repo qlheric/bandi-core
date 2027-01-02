@@ -14,6 +14,9 @@ import { AcWorkerPanel } from '../components/AcWorkerPanel'
 const GovernanceExtrasPanel = lazy(() =>
   import('../components/GovernanceExtrasPanel').then((mod) => ({ default: mod.GovernanceExtrasPanel })),
 )
+const HarnessStudioPanel = lazy(() =>
+  import('../components/HarnessStudioPanel').then((mod) => ({ default: mod.HarnessStudioPanel })),
+)
 import {
   effectivePacketStatus,
   EmptyState,
@@ -278,6 +281,19 @@ export function EvidenceView({
           onChanged={onChanged}
           onNotify={onNotify}
         />
+      </div>
+
+      <div id="module-harness-studio" className="panel-span-full">
+        <Suspense fallback={<div className="panel" style={{ minHeight: 220 }}><p className="note">正在准备班底 Harness 执行工位…</p></div>}>
+          <HarnessStudioPanel
+            key={detail.engagement.engagement_id}
+            detail={detail}
+            initialAcId={initialAcId}
+            initialGoal={initialInstruction}
+            onChanged={onChanged}
+            onNotify={onNotify}
+          />
+        </Suspense>
       </div>
 
       <SlideOverSheet

@@ -823,11 +823,31 @@ def check_harness_constitutional_caps(root: Path) -> CheckResult:
     return CheckResult("HARNESS_CAP", True, f"v2/harness/ 符合宪法限高（{total_loc}/{HARNESS_CORE_MAX_LOC} 行{prim_note}）")
 
 
+def check_visible_copy_gate(root: Path) -> CheckResult:
+    """用户可见文案与引导模板卫生守卫（复用 scripts/check_visible_copy.py）。"""
+    script = root / "scripts" / "check_visible_copy.py"
+    if not script.is_file():
+        return CheckResult("VISIBLE_COPY", True, "未检测到 check_visible_copy.py（跳过）")
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_bandi_visible_copy_gate", script)
+    if spec is None or spec.loader is None:
+        return CheckResult("VISIBLE_COPY", False, "无法加载 check_visible_copy.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    report = mod.scan_repo_visible_copy(root)
+    if report["ok"]:
+        return CheckResult("VISIBLE_COPY", True, f"已扫 {report['checked_files']} 个前端/引导模板文件，零文案违规")
+    sample = "、".join(f"{v['file']}:{v['line']}[{v['match']}]" for v in report["violations"][:8])
+    return CheckResult("VISIBLE_COPY", False, f"发现 {report['violation_count']} 处文案违规：{sample}")
+
+
 def run_architecture(root: Path) -> list[CheckResult]:
-    """跑架构边界与 Harness 宪法限高门禁。"""
+    """跑架构边界、Harness 宪法限高与可见文案门禁。"""
     return [
         check_frozen_conformance_boundary(root),
         check_harness_constitutional_caps(root),
+        check_visible_copy_gate(root),
     ]
 
 

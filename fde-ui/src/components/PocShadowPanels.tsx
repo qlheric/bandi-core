@@ -138,7 +138,7 @@ export function PocShadowPanels({
     <>
       <Panel
         title="POC CONTRACT"
-        kicker="D-043 / D-044 · 14-DAY GATE"
+        kicker="14-DAY GATE · 预先证伪"
         action={
           <div className="admin-row__actions">
             {poc && poc.status === 'valid' && (
@@ -242,7 +242,7 @@ export function PocShadowPanels({
 
       <Panel
         title="SHADOW RUN GATE"
-        kicker="D-006 / D-046 · APPEND-ONLY"
+        kicker="APPEND-ONLY · 灰度门禁"
         action={
           <button className="admin-btn" type="button" onClick={() => setShadowOpen((v) => !v)}>
             {shadowOpen ? '收起' : '+ 登记运行批次'}
@@ -255,7 +255,7 @@ export function PocShadowPanels({
           <p className="warning">shadow-runs.jsonl 已损坏（fail-closed）；硬门状态强制为未通过。</p>
         )}
         <ul className="packet-list">
-          <li><span>Shadow 硬门（D-006）</span><b>{shadow?.shadow_gate_ready ? 'READY' : 'BLOCKED / 未过'}</b></li>
+          <li><span>Shadow 影子硬门</span><b>{shadow?.shadow_gate_ready ? 'READY' : 'BLOCKED / 未过'}</b></li>
           <li><span>累计运行批次</span><b>{shadow?.run_count ?? 0}</b></li>
           {shadow?.latest_run && (
             <>
@@ -281,7 +281,7 @@ export function PocShadowPanels({
             </label>
             {stage === 'canary' && (
               <label className="admin-field">
-                <span>金丝雀流量比例 canary_pct（1..25%，D-046 必填）*</span>
+                <span>金丝雀流量比例 canary_pct（1..25% 必填）*</span>
                 <input
                   type="number"
                   min={1}

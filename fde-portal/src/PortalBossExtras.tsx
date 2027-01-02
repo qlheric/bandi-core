@@ -25,14 +25,20 @@ export default function PortalBossExtras({
   view,
   session,
   attestation,
+  viewMode: controlledViewMode,
+  onChangeViewMode,
   act,
 }: {
   view: EngagementView
   session: SessionView
   attestation: PortalAttestation | null
+  viewMode?: PortalViewMode
+  onChangeViewMode?: (next: PortalViewMode) => void
   act: PortalAct
 }) {
-  const [viewMode, setViewMode] = useState<PortalViewMode>('boss_plain')
+  const [localViewMode, setLocalViewMode] = useState<PortalViewMode>('boss_plain')
+  const viewMode = controlledViewMode ?? localViewMode
+  const setViewMode = onChangeViewMode ?? setLocalViewMode
   const [previewProto, setPreviewProto] = useState<PortalPrototypeItem | null>(null)
   const [msComments, setMsComments] = useState<Record<string, string>>({})
   const [msBusy, setMsBusy] = useState('')

@@ -1,0 +1,451 @@
+"""原生 FastAPI Bandi Harness 路由（v4.6.0 · 轨道 1 主权执行核 HTTP/SSE 接口）。
+
+设计边界：
+- 仅在 `portal_only=False` 时由 `v2/fde/asgi_app.py` 挂载（零改动 `http_app.py` / `fde_routes.py`）；
+- 工作区参数 100% 经 `fde_routes_v20._resolve_http_jailed_dir` 路径囚禁，绝不信任任意宿主机绝对路径；
+- 操作员身份强制绑定 `deps.authenticated_actor_identity(actor)`，绝不信任请求体伪造；
+- SSE 端点 `.../stream` 仅读取 BlobStore 验真事件流并随终态/draining 立即退出，零热 KV 膨胀。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import threading
+import time
+from typing import Any, AsyncIterator
+import uuid
+
+import anyio
+from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import StreamingResponse
+
+from v2.console import fde_routes_common as common_mod
+from v2.console import fde_routes_v20 as fde_v20
+from v2.fde import store as fde_store_mod
+from v2.fde import team_auth as team_auth_mod
+from v2.harness import (
+    DEFAULT_LIMITS,
+    HARNESS_TOOL_PRIMITIVES,
+    EngineSession,
+    HarnessError,
+    HarnessLimits,
+    bandi_sense,
+    fork_session_checkpoint,
+    list_session_headers,
+    load_session_header,
+    load_session_transcript,
+    request_cancel,
+    resume_after_permission,
+    run_harness_turn,
+    start_harness_session,
+)
+from v2.harness.sandbox_pep import prepare_isolated_sandbox
+from v2.harness.session_store import save_session_state
+
+from . import deps
+
+router = APIRouter(prefix="/api/fde", tags=["fde-harness"])
+
+_HARNESS_HTTP_STATUS: dict[str, int] = {
+    "invalid": 400,
+    "invalid_workspace": 400,
+    "invalid_state": 409,
+    "unsafe_workspace": 403,
+    "egress_blocked": 403,
+    "pep_denied": 403,
+    "not_found": 404,
+    "integrity_error": 409,
+    "header_too_large": 413,
+    "provider_error": 502,
+    "outcome_unknown": 504,
+}
+_TERMINAL_PHASES: frozenset[str] = frozenset(
+    {"awaiting_review", "awaiting_permission", "stopped", "cancelled", "failed"}
+)
+
+
+def _harness_status(code: str) -> int:
+    return _HARNESS_HTTP_STATUS.get(code, common_mod.FDE_WRITE_HTTP_STATUS.get(code, 400))
+
+
+def _resolve_workspace_opt(data_dir: Path, engagement_id: str, raw_workspace: Any) -> Path | None:
+    return fde_v20._resolve_http_jailed_dir(
+        Path(data_dir),
+        engagement_id,
+        raw_workspace,
+        allow_empty=True,
+        err_cls=HarnessError,
+    )
+
+
+@router.get(
+    "/engagements/{engagement_id}/harness/sense",
+    summary="只读探测目标工作区的语言栈、非代码套件与推荐验证范围（bandi_sense）",
+)
+async def harness_sense_route(
+    engagement_id: str,
+    request: Request,
+    workspace: str = Query(default="", description="白名单工作区标识或项目相对子目录"),
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_read_actor),
+) -> Response:
+    if not fde_v20._is_safe_segment(engagement_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    app = deps.get_fde_app(request)
+
+    def _run() -> dict[str, Any]:
+        ws = _resolve_workspace_opt(Path(app.data_dir), engagement_id, workspace)
+        return {
+            "engagement_id": engagement_id,
+            "workspace_ref": str(workspace or ""),
+            "sense": bandi_sense(ws),
+            "default_limits": DEFAULT_LIMITS.as_dict(),
+            "tool_primitives": list(HARNESS_TOOL_PRIMITIVES),
+        }
+
+    try:
+        payload = await anyio.to_thread.run_sync(_run)
+    except HarnessError as exc:
+        return deps.fde_error_response(request, _harness_status(exc.code), exc.code, str(exc))
+    return deps.fde_json_response(request, 200, payload)
+
+
+@router.get(
+    "/engagements/{engagement_id}/harness/sessions",
+    summary="列出项目下的全部 Harness 会话紧凑头（单条严格 < 4 KiB）",
+)
+async def list_harness_sessions_route(
+    engagement_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_read_actor),
+) -> Response:
+    if not fde_v20._is_safe_segment(engagement_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    app = deps.get_fde_app(request)
+    try:
+        sessions = await anyio.to_thread.run_sync(lambda: list_session_headers(Path(app.data_dir), engagement_id))
+    except (HarnessError, ValueError) as exc:
+        code = str(getattr(exc, "code", "invalid") or "invalid")
+        return deps.fde_error_response(request, _harness_status(code), code, str(exc))
+    return deps.fde_json_response(request, 200, {"sessions": sessions, "count": len(sessions)})
+
+
+@router.get(
+    "/engagements/{engagement_id}/harness/sessions/{session_id}",
+    summary="查看单个 Harness 会话详情与 BlobStore SHA-256 验真事件流",
+)
+async def get_harness_session_route(
+    engagement_id: str,
+    session_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_read_actor),
+) -> Response:
+    if not fde_v20._is_safe_segment(engagement_id) or not fde_v20._is_safe_segment(session_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 或 session_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    app = deps.get_fde_app(request)
+
+    def _load() -> dict[str, Any]:
+        hdr = load_session_header(Path(app.data_dir), engagement_id, session_id)
+        if hdr is None:
+            raise HarnessError("not_found", f"Harness 会话不存在：{session_id}")
+        events = load_session_transcript(Path(app.data_dir), engagement_id, session_id)
+        return {"session": hdr, "events": events}
+
+    try:
+        payload = await anyio.to_thread.run_sync(_load)
+    except (HarnessError, ValueError) as exc:
+        code = str(getattr(exc, "code", "invalid") or "invalid")
+        return deps.fde_error_response(request, _harness_status(code), code, str(exc))
+    return deps.fde_json_response(request, 200, payload)
+
+
+@router.get(
+    "/engagements/{engagement_id}/harness/sessions/{session_id}/stream",
+    summary="实时 SSE 订阅 Harness 会话事件流（支持 after_seq 断点续传与终态自动关闭）",
+)
+async def stream_harness_session_route(
+    engagement_id: str,
+    session_id: str,
+    request: Request,
+    after_seq: int = Query(default=0, ge=0),
+    once: bool = Query(default=False),
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_read_actor),
+) -> Response:
+    if not fde_v20._is_safe_segment(engagement_id) or not fde_v20._is_safe_segment(session_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 或 session_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    app = deps.get_fde_app(request)
+    rt = deps.get_runtime_state(request)
+
+    hdr = await anyio.to_thread.run_sync(lambda: load_session_header(Path(app.data_dir), engagement_id, session_id))
+    if hdr is None:
+        return deps.fde_error_response(request, 404, "not_found", f"Harness 会话不存在：{session_id}")
+
+    async def _gen() -> AsyncIterator[bytes]:
+        cursor = int(after_seq)
+        ticks = 0
+        while True:
+            if await request.is_disconnected() or getattr(rt, "draining", False):
+                return
+            try:
+                cur_hdr, evs = await anyio.to_thread.run_sync(
+                    lambda: (
+                        load_session_header(Path(app.data_dir), engagement_id, session_id),
+                        load_session_transcript(Path(app.data_dir), engagement_id, session_id),
+                    )
+                )
+            except (HarnessError, ValueError):
+                yield b'event: error\ndata: {"code":"stream_read_error"}\n\n'
+                return
+            if cur_hdr is None:
+                return
+            for ev in evs:
+                seq = int(ev.get("seq") or 0)
+                if seq > cursor:
+                    cursor = seq
+                    kind = str(ev.get("kind") or "event")
+                    body = json.dumps(ev, ensure_ascii=False)
+                    yield f"id: {seq}\nevent: {kind}\ndata: {body}\n\n".encode("utf-8")
+            phase = str(cur_hdr.get("phase") or "")
+            if once or phase in _TERMINAL_PHASES:
+                snap = json.dumps({"phase": phase, "session_id": session_id, "turn_end_reason": cur_hdr.get("turn_end_reason")}, ensure_ascii=False)
+                yield f"event: session_state\ndata: {snap}\n\n".encode("utf-8")
+                return
+            ticks += 1
+            if ticks % 20 == 0:
+                yield b": keepalive\n\n"
+            await asyncio.sleep(0.2)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-store, no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.post(
+    "/engagements/{engagement_id}/harness/sessions",
+    summary="启动受控 Bandi Harness 会话（支持同步验真或后台异步流式运行）",
+)
+async def start_harness_session_route(
+    engagement_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_write_actor),
+) -> Response:
+    if not fde_v20._is_safe_segment(engagement_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    data = await deps.read_json_body_bounded(request, max_bytes=256 * 1024)
+    app = deps.get_fde_app(request)
+    action = "fde.harness.start"
+    started = time.monotonic()
+    actor_id = deps.authenticated_actor_identity(actor)
+    run_sync = fde_v20._parse_bool(data.get("run_sync"), default=False)
+
+    def _start() -> tuple[int, dict[str, Any]]:
+        wlog = app.get_write_log()
+        entry_id = wlog.append(
+            action,
+            actor=actor.actor_label,
+            target={"engagement_id": engagement_id[:120], "ac_id": str(data.get("ac_id") or "")[:64]},
+            result=deps._WRITE_LOG_MODULE.RESULT_STARTED,
+        )
+        try:
+            ac_id = str(data.get("ac_id") or "").strip()
+            goal = str(data.get("goal") or "").strip()
+            base_url = str(data.get("base_url") or "").strip()
+            model = str(data.get("model") or "").strip()
+            if not ac_id or not goal or not base_url or not model:
+                raise HarnessError("invalid", "ac_id、goal、base_url 与 model 均不能为空")
+            ws = _resolve_workspace_opt(Path(app.data_dir), engagement_id, data.get("workspace"))
+            track = str(data.get("artifact_track") or "code_patch").strip().lower()
+            provider_kind = str(data.get("provider_kind") or "openai_compat").strip().lower()
+            api_key_env = str(data.get("api_key_env") or "").strip()
+            limits = data.get("limits") if isinstance(data.get("limits"), dict) else None
+            allow_tests = fde_v20._parse_bool(data.get("allow_test_file_edits"), default=False)
+            run_docker = fde_v20._parse_bool(data.get("run_docker_tests"), default=False)
+            docker_runner = str(data.get("docker_runner") or "unittest").strip() or "unittest"
+            noncode_suite = str(data.get("noncode_suite_rel") or "").strip()
+
+            if run_sync:
+                res = start_harness_session(
+                    Path(app.data_dir),
+                    engagement_id,
+                    ac_id=ac_id,
+                    goal=goal,
+                    actor=actor_id,
+                    artifact_track=track,
+                    provider_kind=provider_kind,
+                    base_url=base_url,
+                    model=model,
+                    api_key_env=api_key_env,
+                    workspace=ws,
+                    limits=limits,
+                    allow_test_file_edits=allow_tests,
+                    run_docker_tests=run_docker,
+                    docker_runner=docker_runner,
+                    noncode_suite_rel=noncode_suite,
+                )
+                deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"session_id": res["session"]["session_id"], "phase": res["session"]["phase"]})
+                return 201, res
+
+            # 异步后台执行：先同步建隔离沙箱并落盘 running 初始头，立返 202 供前端挂 SSE
+            eid = fde_store_mod.validate_safe_id(engagement_id, "engagement_id")
+            clean_ac = fde_store_mod.validate_safe_id(ac_id, "ac_id")
+            sid = f"hses_{uuid.uuid4().hex[:12]}"
+            lim = HarnessLimits.from_mapping(limits)
+            sb_pack = prepare_isolated_sandbox(data_dir=Path(app.data_dir), engagement_id=eid, session_id=sid, source_workspace=ws, base_url=base_url)
+            session = EngineSession(
+                session_id=sid, engagement_id=eid, ac_id=clean_ac, goal=goal, actor=actor_id,
+                artifact_track=track, provider_kind=provider_kind, model=model, phase="running",
+                workspace_mode=sb_pack["workspace_mode"], sandbox_dir=sb_pack["sandbox_dir"],
+                source_workspace=str(ws) if ws else "", limits=lim.as_dict(),
+            )
+            init_events: list[dict[str, Any]] = []
+            hdr = save_session_state(Path(app.data_dir), session, init_events)
+
+            def _bg() -> None:
+                try:
+                    run_harness_turn(
+                        Path(app.data_dir), session, init_events,
+                        baseline_snapshot=sb_pack["baseline_snapshot"], base_url=base_url,
+                        api_key_env=api_key_env, allow_test_file_edits=allow_tests,
+                        run_docker_tests=run_docker, docker_runner=docker_runner,
+                        noncode_suite_rel=noncode_suite,
+                    )
+                except Exception:
+                    pass
+
+            threading.Thread(target=_bg, name=f"bandi-harness-{sid}", daemon=True).start()
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"session_id": sid, "phase": "running"})
+            return 202, {"session": hdr, "events": init_events}
+        except (HarnessError, ValueError) as exc:
+            code = str(getattr(exc, "code", "invalid") or "invalid")
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", code)
+            raise deps.NativeHttpError(_harness_status(code), code, str(exc)) from None
+
+    status_code, payload = await anyio.to_thread.run_sync(_start)
+    return deps.fde_json_response(request, status_code, payload)
+
+
+@router.post(
+    "/engagements/{engagement_id}/harness/sessions/{session_id}/permission",
+    summary="人类现时审批或拒绝待决的 PEP 命令执行请求",
+)
+async def resolve_harness_permission_route(
+    engagement_id: str,
+    session_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_write_actor),
+) -> Response:
+    if not fde_v20._is_safe_segment(engagement_id) or not fde_v20._is_safe_segment(session_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 或 session_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    data = await deps.read_json_body_bounded(request, max_bytes=64 * 1024)
+    app = deps.get_fde_app(request)
+    action = "fde.harness.permission"
+    started = time.monotonic()
+    actor_id = deps.authenticated_actor_identity(actor)
+
+    def _resolve() -> dict[str, Any]:
+        wlog = app.get_write_log()
+        entry_id = wlog.append(action, actor=actor.actor_label, target={"engagement_id": engagement_id, "session_id": session_id}, result=deps._WRITE_LOG_MODULE.RESULT_STARTED)
+        try:
+            res = resume_after_permission(
+                Path(app.data_dir),
+                engagement_id,
+                session_id,
+                permission_id=str(data.get("permission_id") or "").strip(),
+                decision=str(data.get("decision") or "").strip(),
+                actor=actor_id,
+                note=str(data.get("note") or ""),
+                base_url=str(data.get("base_url") or "").strip(),
+                api_key_env=str(data.get("api_key_env") or "").strip(),
+            )
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"phase": res["session"]["phase"]})
+            return res
+        except (HarnessError, ValueError) as exc:
+            code = str(getattr(exc, "code", "invalid") or "invalid")
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", code)
+            raise deps.NativeHttpError(_harness_status(code), code, str(exc)) from None
+
+    payload = await anyio.to_thread.run_sync(_resolve)
+    return deps.fde_json_response(request, 200, payload)
+
+
+@router.post(
+    "/engagements/{engagement_id}/harness/sessions/{session_id}/checkpoint-fork",
+    summary="从指定事件序号 Append-Only 派生新 Harness 检查点会话（禁止破坏性原地回滚）",
+)
+async def fork_harness_checkpoint_route(
+    engagement_id: str,
+    session_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_write_actor),
+) -> Response:
+    if not fde_v20._is_safe_segment(engagement_id) or not fde_v20._is_safe_segment(session_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 或 session_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    data = await deps.read_json_body_bounded(request, max_bytes=32 * 1024)
+    app = deps.get_fde_app(request)
+    action = "fde.harness.checkpoint_fork"
+    started = time.monotonic()
+    actor_id = deps.authenticated_actor_identity(actor)
+
+    def _fork() -> dict[str, Any]:
+        wlog = app.get_write_log()
+        entry_id = wlog.append(action, actor=actor.actor_label, target={"engagement_id": engagement_id, "session_id": session_id}, result=deps._WRITE_LOG_MODULE.RESULT_STARTED)
+        try:
+            seq = fde_v20._parse_int(data.get("checkpoint_seq"), "checkpoint_seq", default=0, low=0, high=100_000, err_cls=HarnessError)
+            res = fork_session_checkpoint(Path(app.data_dir), engagement_id, session_id, seq, actor=actor_id, note=str(data.get("note") or ""))
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"child_session_id": res["session"]["session_id"]})
+            return res
+        except (HarnessError, ValueError) as exc:
+            code = str(getattr(exc, "code", "invalid") or "invalid")
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", code)
+            raise deps.NativeHttpError(_harness_status(code), code, str(exc)) from None
+
+    payload = await anyio.to_thread.run_sync(_fork)
+    return deps.fde_json_response(request, 201, payload)
+
+
+@router.post(
+    "/engagements/{engagement_id}/harness/sessions/{session_id}/cancel",
+    summary="申请中止正在运行的 Harness 会话（诚实返回正在申请取消）",
+)
+async def cancel_harness_session_route(
+    engagement_id: str,
+    session_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_write_actor),
+) -> Response:
+    if not fde_v20._is_safe_segment(engagement_id) or not fde_v20._is_safe_segment(session_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 或 session_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    app = deps.get_fde_app(request)
+    action = "fde.harness.cancel"
+    started = time.monotonic()
+    actor_id = deps.authenticated_actor_identity(actor)
+
+    def _cancel() -> dict[str, Any]:
+        wlog = app.get_write_log()
+        entry_id = wlog.append(action, actor=actor.actor_label, target={"engagement_id": engagement_id, "session_id": session_id}, result=deps._WRITE_LOG_MODULE.RESULT_STARTED)
+        try:
+            res = request_cancel(Path(app.data_dir), engagement_id, session_id, actor=actor_id)
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"phase": res["session"]["phase"]})
+            return res
+        except (HarnessError, ValueError) as exc:
+            code = str(getattr(exc, "code", "invalid") or "invalid")
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", code)
+            raise deps.NativeHttpError(_harness_status(code), code, str(exc)) from None
+
+    payload = await anyio.to_thread.run_sync(_cancel)
+    return deps.fde_json_response(request, 200, payload)

@@ -1618,7 +1618,230 @@ input[type="checkbox"] {
   font-weight: 600;
 }
 
+/* ── v4.6 Bandi Harness 三栏工作台与后台运行胶囊 ─────────── */
+.topbar__job-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--cyan-ring);
+  background: var(--cyan-soft);
+  color: var(--cyan);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.topbar__job-pill.is-warn {
+  border-color: var(--amber);
+  background: var(--amber-soft);
+  color: var(--amber-ink);
+}
+.topbar__job-pill.is-ok {
+  border-color: var(--green);
+  background: var(--green-soft);
+  color: var(--green-ink);
+}
+.topbar__job-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.harness-studio__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.harness-studio__head h2 {
+  margin: 2px 0 0;
+  font-size: 17px;
+}
+.harness-studio__chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.harness-studio__grid {
+  display: grid;
+  grid-template-columns: minmax(210px, 0.9fr) minmax(320px, 1.6fr) minmax(240px, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+.harness-col {
+  background: var(--slot);
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  padding: 10px;
+  min-width: 0;
+}
+.harness-col__title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--steel);
+  margin-bottom: 8px;
+}
+.harness-session-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.harness-session-item {
+  width: 100%;
+  text-align: left;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line-soft);
+  background: var(--panel);
+  cursor: pointer;
+}
+.harness-session-item.is-active {
+  border-color: var(--cyan);
+  background: var(--cyan-soft);
+}
+.harness-session-item__top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+.harness-session-item p {
+  margin: 4px 0 2px;
+  font-size: 12.5px;
+}
+.harness-timeline {
+  display: grid;
+  gap: 8px;
+  max-height: 340px;
+  overflow-y: auto;
+  margin-bottom: 10px;
+}
+.tool-capsule {
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--panel);
+  padding: 6px 8px;
+}
+.tool-capsule__toggle {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 12px;
+  color: var(--ink-dim);
+  cursor: pointer;
+}
+.tool-capsule__list {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  font-size: 11.5px;
+}
+.harness-ev {
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--panel);
+  padding: 8px;
+}
+.harness-ev__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.harness-ev__body {
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 140px;
+  overflow-y: auto;
+}
+.pep-card {
+  border: 1.5px solid var(--amber);
+  background: var(--amber-soft);
+  border-radius: 8px;
+  padding: 10px;
+  margin-bottom: 10px;
+}
+.pep-card__head {
+  font-weight: 700;
+  color: var(--amber-ink);
+  font-size: 13px;
+}
+.pep-card__cmd {
+  margin: 6px 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--slot);
+  font-size: 12px;
+  overflow-x: auto;
+}
+.harness-composer {
+  display: grid;
+  gap: 8px;
+  border-top: 1px solid var(--line-soft);
+  padding-top: 10px;
+}
+.harness-composer__row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.harness-composer__row > * {
+  flex: 1 1 160px;
+}
+.harness-composer textarea {
+  width: 100%;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  resize: vertical;
+}
+.harness-advanced {
+  display: grid;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px dashed var(--line);
+}
+.harness-inspector {
+  display: grid;
+  gap: 8px;
+}
+.harness-q {
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line-soft);
+  display: grid;
+  gap: 3px;
+}
+.harness-q > span {
+  font-size: 11.5px;
+  color: var(--ink-dim);
+  font-weight: 600;
+}
+.harness-q ul {
+  margin: 2px 0 0;
+  padding-left: 16px;
+  font-size: 12px;
+}
+
 @media (max-width: 1120px) {
+  .harness-studio__grid {
+    grid-template-columns: 1fr;
+  }
   .topbar {
     flex-wrap: wrap;
     height: auto;

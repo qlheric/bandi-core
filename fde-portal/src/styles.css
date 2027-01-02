@@ -824,6 +824,37 @@ dialog.portal-dialog[open]::backdrop {
   }
 }
 
+/* ---------------------------------------------------------------- v4.6 老板白话视角过滤与审阅草稿袋 */
+.shell[data-perspective="boss_plain"] .panel-code,
+.shell[data-perspective="boss_plain"] .portal-tech-only {
+  display: none;
+}
+.btn-ghost.is-staged-ok {
+  border-color: var(--green);
+  color: var(--green-ink);
+  background: var(--green-soft);
+}
+.btn-ghost.is-staged-bad {
+  border-color: var(--red);
+  color: var(--red-ink);
+  background: var(--red-soft);
+}
+.draft-bag-bar {
+  position: sticky;
+  bottom: 12px;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1.5px solid var(--cyan);
+  border-radius: 6px;
+  background: var(--panel);
+  box-shadow: 0 10px 24px var(--shadow-strong);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
 /* ---------------------------------------------------------------- 响应式 */
 
 @media (max-width: 960px) {

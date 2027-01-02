@@ -16,6 +16,7 @@ import {
   setConsoleToken,
 } from './api/core'
 import type { TokenPromptReason } from './api/core'
+import { BackgroundJobPill } from './components/BackgroundJobPill'
 import { ClockBadge } from './components/ClockBadge'
 import { resolveViewMeta, type UiMode, type ViewMetaCopy } from './copy/plainLanguage'
 import type { ViewKey } from './components/CommandPalette'
@@ -541,15 +542,16 @@ function App() {
             <span>{current ? `${current.customer} · ${current.title}` : '全局工作域'}</span>
           </div>
           <div className="topbar__right">
+            <BackgroundJobPill onJump={(targetEid) => go(targetEid, 'evidence')} />
             <button
               type="button"
               className={`topbar__mode ${uiMode === 'guided' ? 'is-guided' : 'is-expert'}`}
               aria-pressed={uiMode === 'guided'}
               onClick={() => setUiMode((prev) => (prev === 'guided' ? 'expert' : 'guided'))}
-              title="在极简交付视图（非技术友好）与全量专家控制台之间切换"
+              title="在交付视图（低噪直达）与专业视图（全量明细）之间切换，仅改变阅读密度，不改动项目治理级别"
               data-testid="topbar-uimode-btn"
             >
-              {uiMode === 'guided' ? '极简引导' : '专家全量'}
+              {uiMode === 'guided' ? '交付视图' : '专业视图'}
             </button>
             {current && (
               <button
@@ -558,7 +560,7 @@ function App() {
                 aria-expanded={copilotOpen}
                 aria-controls="sheet-fde-copilot"
                 onClick={() => setCopilotOpen(true)}
-                title="打开离线零幻觉确定性 FDE 副驾"
+                title="打开离线确定性 FDE 副驾"
                 data-testid="topbar-copilot-btn"
               >
                 <span>FDE 副驾</span>

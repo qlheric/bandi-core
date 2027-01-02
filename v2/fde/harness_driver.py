@@ -300,7 +300,7 @@ def derive_next_action(
         phase = "intake_gate"
         priority = "blocker"
         headline = "补齐四项准入材料并激活项目"
-        why = "项目处于草稿隔离态（D-003 准入门禁），必须补齐 NDA / SOW / 客户 DRI / 合规路径后才能进入摸底与派单。"
+        why = "项目处于草稿隔离态（立项准入门禁），必须补齐 NDA / SOW / 客户 DRI / 合规路径后才能进入摸底与派单。"
         required_artifacts = [
             {"artifact": "intake_gate", "description": "四项准入凭证（nda_ref / sow_ref / client_dri / compliance_path）", "required": True},
         ]
