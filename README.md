@@ -1,8 +1,8 @@
 # bandi-core（班底 FDE）
 
-面向驻场交付工程师（FDE）与私有化软件交付团队的**主动式交付 Harness 与客户验收工作台**（当前版本：`v4.5.0`）。
+面向驻场交付工程师（FDE）与私有化软件交付团队的**双轨主权交付 Harness 与客户验收工作台**（当前版本：`v4.6.1`）。
 
-它解决一个很具体的工程问题：在金融、制造、医药、政企等私有化现场，项目不能靠“口头自测通过”和“演示库跑绿”交付。`bandi-core` 把**现场摸底、密级出口拦截、隔离容器验真、四眼复核、客户验收签认与安全切服**做成可机检的交付流水线，并通过 `bandi next`（CLI / MCP / Skill）反向驱动你本地已有的编码 Agent（Claude Code、Codex、Antigravity、DeepSeek Harness 等）按阶段推进。
+它解决一个很具体的工程问题：在金融、制造、医药、政企等私有化现场，项目不能靠“口头自测通过”和“演示库跑绿”交付，也不能在没有外部编码代理的空白电脑上瘫痪。`bandi-core` 一方面内置宪法限高的**轨道 1 主权执行核（`v2/harness/`，<= 1,500 行、6 原语、零新增核心依赖）**，空白机配 1 个兼容模型端点（本地 vLLM/Ollama 或 L1 审批 BYO-API）即可端到端跑完隔离修改、PEP 审批与洁净影子树验真；另一方面保留**轨道 2**（`bandi next` CLI / MCP / Skill），继续把强编码 Agent（Claude Code、Codex、Antigravity、DeepSeek Harness 等）接入同一条不可篡改证据链与四眼复核流水线。
 
 - 完整版本变更记录见 [`CHANGELOG.md`](CHANGELOG.md)，文档总索引见 [`docs/README.md`](docs/README.md)。
 - 品牌治理与制度仓位于 [`qlheric/bandi`](https://github.com/qlheric/bandi)；协议层历史名称「点将台」仅保留于冻结契约 `vendor/djt-contract/`（只读，不改）。
@@ -11,18 +11,19 @@
 
 ## 核心设计取舍
 
-1. **做交付 Harness，不做通用 Agent 框架**
-   不重造 Agent 推理循环，也不替代强编码模型。班底负责状态推导、沙箱验证、不可变证据链、四眼审批与客户交付面；外部强 Agent 通过 `bandi next --json` 或 MCP 工具 `bandi_next_action` 获取下一步任务、产物契约和拦截原因。
+1. **双轨主权 Harness（既能自带发动机，也能托管外部强 Agent）**
+   - **轨道 1（`v2/harness/`）**：`<= 1,500` 行、`<= 6` 原语（`read_file` / `edit_file` / `write_file` / `search_workspace` / `sandbox_shell` / `bandi_sense`）、纯标准库 HTTP/SSE 双协议（OpenAI-Compatible + Anthropic Messages）、公网 BYO-API 物理禁挂原工作区（强制 `workspace_clone` 脱敏副本）、子进程剥离全部密钥、命令级不可绕过 PEP、4 项默认硬熔断（24 步 / 120k Token / 600s / 连续 2 次重复调用停机）；探索沙箱零信用继承，收口必进全新洁净影子树重验并停在独立四眼复核。
+   - **轨道 2（CLI / MCP）**：外部强 Agent 通过 `bandi next --json` 或 `POST /mcp` 获取下一步任务、产物契约与阻塞原因，产物同样回流班底验真。
 2. **默认“防自欺”，强制披露未验证面**
-   每条证据都带环境真伪元数据（`data_scale`、`surface`、`time_regime`、`dep_lock_verified`）。只要缺少全量数据或真机冷开首屏回执，客户门户和离线报告就会自动挂载《自测未覆盖与环境诚实披露卡》，不让演示环境伪装成生产结论。
+   每条证据都带环境真伪元数据（`data_scale`、`surface`、`time_regime`、`dep_lock_verified`）；AI 盲审严格分三档（`cross_family_llm_blind` / `single_local_llm_only` / `structural_only`），绝不冒充跨家族实审。只要缺少全量数据或真机冷开首屏回执，客户门户和离线报告就会常驻《自测未覆盖与环境诚实披露卡》（接口异常时阻断签认，绝不吞错消失）。
 3. **内外物理隔离与密级硬断路**
-   - 内部工作台（`fde-ui`，默认 `127.0.0.1:18086`）只绑回环地址，不对外开放；
-   - 客户验收端（`fde-portal`，`--portal-only`，默认 `18087`）只读显式发布的不可变快照；开启 `--lan` / 非回环绑定必须通过 TLS、`PORTAL_COOKIE_SECURE=1`、`Host`/`Origin` 白名单和反代真实 IP 限流四项硬检，缺任一项直接拒绝启动。
-   - L2/L3 敏感项目默认 `code_egress_policy=strict_local_only`，出口守卫统一拦截公网 LLM、元数据 SSRF 和外部副作用；`bandi workspace-clone` 物理剥离 `.git` 历史、凭据、转储文件和测试夹具 PII。
+   - 内部工作台（`fde-ui`，默认 `127.0.0.1:18086`）只绑回环地址，顶栏收口为唯一「交付视图 / 专业视图」阅读密度切换（严格解耦后端 `governance_tier`），并按需懒加载三栏 Harness Studio 与跨页后台运行胶囊；
+   - 客户验收端（`fde-portal`，`--portal-only`，默认 `18087`）顶层默认「老板白话」视角（隐藏 3 字母内部码与技术哈希，切「审计视图」显示完整 64 位 SHA-256 与 Part 11 三要素），提供纯内存审阅草稿袋（零 `localStorage` + 并发刷新自动保未变批注）与单事务原子批签 `POST /api/portal/ac-approvals/batch`；
+   - L2/L3 敏感项目默认 `code_egress_policy=strict_local_only`，出口守卫统一拦截公网 LLM、元数据 SSRF 和外部副作用（使用无歧义单义开关 `BANDI_ALLOW_APPROVED_CLOUD_L1` 与 `BANDI_REQUIRE_LOCAL_ONLY_STRICT`）。
 4. **单仓双模存储（零库起步，平滑切 HA）**
-   小团队单机默认走 File-First（JSON/JSONL + 文件锁），零外部数据库依赖；企业多副本切 `BANDI_STORAGE_BACKEND=postgres`（PostgreSQL + S3/MinIO BlobStore），64/64 状态域零共享盘覆盖，支持逻辑备份与空沙箱恢复演练。
+   小团队单机默认走 File-First（JSON/JSONL + 文件锁），零外部数据库依赖；企业多副本切 `BANDI_STORAGE_BACKEND=postgres`（PostgreSQL + S3/MinIO BlobStore），64/64 状态域零共享盘覆盖；长会话全量事件流仅落 `BlobStore`（SHA-256 验真），热 KV 会话头严格 `< 4 KiB` 且排除出批读。
 5. **明确不做**
-   不造第二个 `run` 状态机；不做多租户公有云 SaaS；不自动向客户生产数据库执行 DDL/DML；不用主观 LLM Judge 替代确定性验收门禁。
+   不造第二个 `run` 状态机；不做多租户公有云 SaaS；不自动向客户生产数据库执行 DDL/DML；不提供“一键全部同意”式门户盲签；不用主观 LLM Judge 替代确定性验收门禁。
 
 ---
 
@@ -55,7 +56,8 @@ FDE 工程师 / 外部编码 Agent (Claude Code · Codex · Antigravity · DSH)
 
 | 子系统 | 关键路径 | 职责 |
 |---|---|---|
-| **主动式驱动与 CLI** | `v2/bandi_cli.py`, `v2/bandi_cli_harness.py`, `v2/bandi_cli_layer3.py`, `v2/fde/harness_driver.py`, `scripts/fde_cli/family_router.py` | 10 阶段状态推导（`bandi next`）、原生交付闭环、`bandi fde` 5 大命令族（99 条旧扁平别名向后兼容）、用户级无管理员自启（`bandi autostart`） |
+| **主权执行核（轨道 1）** | `v2/harness/{abi,providers,sandbox_pep,tools,session_store,loop}.py`, `v2/fde/routes/harness.py` | 宪法限高（<=1,500 行、6 原语、零新依赖）、OpenAI/Anthropic 原生双协议工具调用、空白机脱敏隔离与命令级 PEP、4 项熔断、BlobStore 长会话分流与 Append-Only 检查点派生 |
+| **主动式驱动与 CLI** | `v2/bandi_cli.py`, `v2/bandi_cli_harness.py`, `v2/bandi_cli_layer3.py`, `v2/fde/harness_driver.py`, `scripts/fde_cli/family_router.py` | 10 阶段状态推导（`bandi next`）、`bandi harness`（`sense`/`run`/`status`/`decide`）、原生交付闭环、`bandi fde` 5 大命令族（99 条旧扁平别名向后兼容）、用户级无管理员自启（`bandi autostart`） |
 | **沙箱、分支门禁与评测** | `v2/fde/gate_branch.py`, `v2/fde/patch_sandbox.py`, `v2/fde/patch_docker_runner.py`, `v2/fde/egress_guard.py`, `v2/fde/golden_eval.py`, `v2/fde/noncode_eval.py` | 非 root 断网 Docker 验真（6 语言）、锁定 `merge-base` 旧测试与 Commit SHA 的 `gate-branch`、切服黑窗、确定性断言与 5 维盲态 Shadow-Diff、非代码/Agent 试点评测 |
 | **Rust 边缘工具** | `rust/bandi-edge/` (`#![forbid(unsafe_code)]`, 0 外部 crate), `v2/fde/edge_bridge.py` | 默认零写入 `doctor`（显式 `--probe-write` 才探写）、离线验签（交接包/合规包/补丁包/备份）、多核 `repo-map`、PII/注入扫描、燃料计量 WASM 沙箱；缺失二进制时透明回退纯 Python |
 | **客户验收门户** | `v2/portal/`, `fde-portal/` | 不可变快照 / 签认与里程碑 / 沙箱原型三分离；邀请首次激活 + 口令/TOTP 自助续登；无 SMTP 离线 Go-Live 双签；FDE 代草 CR；`boss_plain` / `tech_audit` 双视角与零外链高管一页纸（`exec_brief`） |
@@ -110,6 +112,7 @@ uv run bandi up --portal-only --lan --port 18087 --no-open
 
 | 命令 | 用途 |
 |---|---|
+| `bandi harness sense\|run\|status\|decide` | 探测目标仓语言/套件、在隔离沙箱内启动受控执行核（支持本地模型与 L1 BYO-API）、查询会话并在终端审批/拒绝 PEP 挂起命令 |
 | `bandi next --engagement <eid> --json` | 推导当前阶段下一必做动作、产物契约、阻塞原因与缺失的环境真伪标签 |
 | `bandi radar --workspace <dir> --json` | 只读现场摸底（代码/SOP 隐患、SQLite 仅查 Schema 不抽明细行、立项 5 件套） |
 | `bandi discover --workspace <dir>` | 仓库多语言符号、路由与 SOP 冲突扫描 |
@@ -143,11 +146,12 @@ uv run bandi up --portal-only --lan --port 18087 --no-open
 提交或交付前执行全套机器门禁：
 
 ```bash
-# 1. 五项仓库硬门禁
+# 1. 六项仓库硬门禁（含 R1-R6、FROZEN_BOUNDARY、HARNESS_CAP、VISIBLE_COPY）
 uv run python scripts/verify.py --level policy
 uv run python scripts/check_contract_drift.py
 uv run python scripts/audit_legacy_retirement.py --check-retired-clean
 uv run python scripts/check_fde_schema_sync.py
+uv run python scripts/check_visible_copy.py
 node scripts/check_frontend_budgets.mjs
 
 # 2. 全量单元测试与契约一致性回归

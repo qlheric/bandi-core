@@ -98,6 +98,7 @@ def _verify_in_fresh_shadow(
         "patch_sha256": str(pipe.get("patch_sha256") or ""), "tier0_passed": bool(t0.get("passed")),
         "tier0_blockers": int(t0.get("blocker_count") or 0), "tier1_executed": bool(t1.get("executed")),
         "tier1_passed": bool(t1.get("passed")), "zero_trust_reverified": True, "auto_promoted": False, "auto_approved": False,
+        "_unified_diff": str(pipe.get("unified_diff") or "")[:32000],
     }
 
 
@@ -239,16 +240,28 @@ def run_harness_turn(
                     allow_test_file_edits=allow_test_file_edits, run_docker_tests=run_docker_tests,
                     docker_runner=docker_runner, noncode_suite_rel=noncode_suite_rel,
                 )
+                diff_blob = str(ver.pop("_unified_diff", "") or "")
+                if diff_blob:
+                    _append_ev(events, "artifact_delta", turn_id, {"patch_sha256": ver.get("patch_sha256", ""), "changed_files": ver.get("changed_files", []), "unified_diff": diff_blob})
                 session.verification_summary = ver
                 _append_ev(events, "verification_summary", turn_id, ver)
                 if on_event:
                     on_event(events[-1])
                 return _finish_turn(data_dir, session, events, turn_id, TurnEndReason("completed", "已完成并在全新洁净影子树重验，待独立四眼复核"), phase="awaiting_review")
 
-            messages.append({"role": "assistant", "content": text_out or json.dumps(calls, ensure_ascii=False)})
-            for call in calls:
+            oai_tc_list = [
+                {
+                    "id": str(c.get("id") or f"call_{session.step_count}_{i}"),
+                    "type": "function",
+                    "function": {"name": str(c.get("name") or ""), "arguments": json.dumps(dict(c.get("arguments") or {}), ensure_ascii=False)},
+                }
+                for i, c in enumerate(calls)
+            ]
+            messages.append({"role": "assistant", "content": text_out or None, "tool_calls": oai_tc_list})
+            for i, call in enumerate(calls):
                 tname = str(call.get("name") or "")
                 targs = call.get("arguments") if isinstance(call.get("arguments"), Mapping) else {}
+                tc_id = oai_tc_list[i]["id"]
                 sig = canonical_tool_signature(tname, targs)
                 repeat_cnt = repeat_cnt + 1 if sig == last_sig else 1
                 last_sig = sig
@@ -274,7 +287,7 @@ def run_harness_turn(
                     return _finish_turn(data_dir, session, events, turn_id, TurnEndReason("outcome_unknown", "沙箱命令超时，按 R4 禁止自动重试"), phase="failed")
 
                 _append_ev(events, "tool_result", turn_id, {"tool": tname, "result": result})
-                messages.append({"role": "user", "content": f"[tool_result:{tname}] {json.dumps(result, ensure_ascii=False)[:6000]}"})
+                messages.append({"role": "tool", "tool_call_id": tc_id, "name": tname, "content": json.dumps(result, ensure_ascii=False)[:6000]})
     finally:
         if cleanup_sandbox and sb_dir.exists():
             root = sb_dir.parent if sb_dir.parent.name.startswith("bandi-harness-") else (sb_dir if sb_dir.name.startswith("bandi-harness-") else None)

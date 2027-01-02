@@ -114,19 +114,24 @@ def load_session_transcript(data_dir: Path, engagement_id: str, session_id: str)
 def compact_messages(
     messages: Sequence[Mapping[str, Any]], pinned_context: str, *, threshold_chars: int = 48_000, keep_tail: int = 4,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """Pin 区免疫分层压缩：ARD AC / 业务确认事实 / 红线永不参与摘要，产出带 SHA-256 的 compaction_event。"""
-    total_chars = sum(len(str(m.get("content") or "")) for m in messages)
+    """Pin 区免疫分层压缩：ARD AC / 业务确认事实 / 红线永不参与摘要，且绝不拆断 assistant.tool_calls 与 role=tool 配对。"""
+    total_chars = sum(len(json.dumps(dict(m), ensure_ascii=False)) for m in messages)
     if total_chars <= threshold_chars or len(messages) <= keep_tail + 2:
         return [dict(m) for m in messages], None
-    head, middle, tail = dict(messages[0]), list(messages[1:-keep_tail]), [dict(m) for m in messages[-keep_tail:]]
-    digest = [f"- [{m.get('role', 'user')}] {str(m.get('content') or '').strip().splitlines()[0][:140]}" for m in middle if str(m.get("content") or "").strip()]
+    cut = max(1, len(messages) - keep_tail)
+    while cut > 1 and str(messages[cut].get("role") or "") == "tool":
+        cut -= 1
+    if cut <= 1:
+        return [dict(m) for m in messages], None
+    head, middle, tail = dict(messages[0]), list(messages[1:cut]), [dict(m) for m in messages[cut:]]
+    digest = [f"- [{m.get('role', 'user')}] {str(m.get('content') or m.get('tool_calls') or '').strip().splitlines()[0][:140]}" for m in middle if str(m.get("content") or m.get("tool_calls") or "").strip()]
     summary = "【历史轮次确定性压缩摘要】\n" + "\n".join(digest[:24])
     summary_sha = hashlib.sha256(summary.encode("utf-8")).hexdigest()
     pinned_sha = hashlib.sha256(str(pinned_context or "").encode("utf-8")).hexdigest()
     compacted = [head, {"role": "user", "content": f"{summary}\n\n[PINNED_GUARD_SHA={pinned_sha[:16]}]"}, *tail]
     return compacted, {
         "dropped_messages": len(middle), "before_chars": total_chars,
-        "after_chars": sum(len(str(m.get("content") or "")) for m in compacted),
+        "after_chars": sum(len(json.dumps(m, ensure_ascii=False)) for m in compacted),
         "summary_sha256": summary_sha, "pinned_sha256": pinned_sha, "pinned_preserved": True,
     }
 

@@ -573,3 +573,80 @@ def test_visible_copy_gate_negative_control_and_ux_static_contracts(tmp_path: Pa
     portal_app_src = (REPO_ROOT / "fde-portal" / "src" / "App.tsx").read_text(encoding="utf-8")
     assert "boss_plain" in portal_app_src and "data-perspective" in portal_app_src
     assert len(HARNESS_TOOL_PRIMITIVES) == 6
+
+
+def test_v461_native_tool_protocol_diff_blob_offload_compaction_and_cli_decide(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """v4.6.1 真实模型回归锁：原生 tool_calls/role=tool 配对、Anthropic tool_use/tool_result 转换、压缩不拆断工具对、Diff 仅进 BlobStore 与 bandi harness decide。"""
+    from v2.harness.providers import _to_anthropic_messages
+
+    # 1) 验证 OpenAI 原生 tool_calls + role=tool 发包格式（实测 gpt-6.3-astra 根因回归）
+    data_dir, ws = _seed_eng_and_workspace(tmp_path, data_level="L1", eid="eng-v461")
+    sent_payloads: list[dict[str, Any]] = []
+    turns = [
+        _oai_resp("", [{"name": "read_file", "arguments": {"path": "calc.py"}}]),
+        _oai_resp("", [{"name": "edit_file", "arguments": {"path": "calc.py", "old_text": "return x", "new_text": "return round(x * 1.1, 2)"}}]),
+        _oai_resp("完成修复", []),
+    ]
+    idx = {"n": 0}
+
+    def _opener(req: UrlRequest, timeout: float = 30.0) -> _FakeHttpResp:
+        sent_payloads.append(json.loads((req.data or b"{}").decode("utf-8")))
+        r = turns[idx["n"]]
+        idx["n"] += 1
+        return r
+
+    res = start_harness_session(
+        data_dir, "eng-v461", ac_id="AC-1", goal="修复 add_tax", base_url="http://127.0.0.1:11434/v1",
+        model="gpt-6.3-astra", workspace=ws, opener=_opener,
+    )
+    assert res["session"]["phase"] == "awaiting_review"
+    # 第 2 轮请求必须包含原生 assistant.tool_calls 与配对的 role=tool(tool_call_id)
+    turn2_msgs = sent_payloads[1]["messages"]
+    asst_tc = [m for m in turn2_msgs if m.get("role") == "assistant" and m.get("tool_calls")]
+    tool_res = [m for m in turn2_msgs if m.get("role") == "tool" and m.get("tool_call_id")]
+    assert len(asst_tc) == 1 and len(tool_res) == 1
+    assert asst_tc[0]["tool_calls"][0]["id"] == tool_res[0]["tool_call_id"]
+
+    # Diff 落 BlobStore artifact_delta，绝不撑爆 <4KiB 热 KV 头
+    assert "_unified_diff" not in (res["session"].get("verification_summary") or {})
+    assert len(json.dumps(res["session"], ensure_ascii=False).encode("utf-8")) < 4096
+    diff_evs = [e for e in res["events"] if e["kind"] == "artifact_delta" and "unified_diff" in e.get("data", {})]
+    assert diff_evs and "round(x * 1.1, 2)" in diff_evs[0]["data"]["unified_diff"]
+
+    # 2) Anthropic tool_use / tool_result 转换完整性
+    anth = _to_anthropic_messages(turn2_msgs)
+    assert any(m["role"] == "assistant" and isinstance(m["content"], list) and m["content"][0]["type"] == "tool_use" for m in anth)
+    assert any(m["role"] == "user" and isinstance(m["content"], list) and m["content"][0]["type"] == "tool_result" for m in anth)
+
+    # 3) Compaction 绝不把 tail 切在孤立的 role=tool 上
+    long_msgs = [
+        {"role": "user", "content": "goal"},
+        {"role": "user", "content": "A" * 2000},
+        {"role": "user", "content": "B" * 2000},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "C" * 1500},
+        {"role": "user", "content": "next"},
+    ]
+    compacted, comp_ev = compact_messages(long_msgs, "PIN", threshold_chars=3000, keep_tail=2)
+    assert comp_ev is not None
+    # 紧跟摘要后的第一条保留消息不得是孤立的 role=tool
+    assert compacted[2]["role"] != "tool"
+
+    # 4) bandi harness decide CLI 解决 awaiting_permission（拒绝即安全中止）
+    pep_res = start_harness_session(
+        data_dir, "eng-v461", ac_id="AC-1", goal="测试 PEP CLI 审批", base_url="http://127.0.0.1:11434/v1",
+        model="deepseek-v4.1-flash", workspace=ws,
+        opener=lambda req, timeout=30.0: _oai_resp("", [{"name": "sandbox_shell", "arguments": {"command": "curl https://example.com"}}]),
+    )
+    assert pep_res["session"]["phase"] == "awaiting_permission"
+    capsys.readouterr()
+    rc = bandi_cli.main([
+        "harness", "decide", "--engagement", "eng-v461", "--data-dir", str(data_dir),
+        "--session", pep_res["session"]["session_id"], "--decision", "denied", "--note", "CLI拒绝联网", "--json",
+    ])
+    assert rc == 0
+    dec_out = json.loads(capsys.readouterr().out)
+    assert dec_out["ok"] is True and dec_out["session"]["phase"] == "cancelled"
+

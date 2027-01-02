@@ -664,8 +664,8 @@ def test_b001_b002_b004_b006_b008_and_frontend_structural_guards(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """P3 全家桶：统一版本常量、sqlite:////tmp 白名单、eng create --activate、DP-02-PII 精确行号与双前端源码守卫。"""
-    # B-001 & B-006：版本号统一（v4.6.0 与 OpenAPI/CLI 单源同步）
-    assert bandi_cli.BANDI_DISPLAY_VERSION == "4.6.0"
+    # B-001 & B-006：版本号统一（v4.6.1 与 OpenAPI/CLI 单源同步）
+    assert bandi_cli.BANDI_DISPLAY_VERSION == "4.6.1"
     server_entry_src = (REPO_ROOT / "v2" / "fde" / "server_entry.py").read_text(encoding="utf-8")
     assert "v4.3 现代 ASGI 运行时" not in server_entry_src
     assert "BANDI_DISPLAY_VERSION" in server_entry_src

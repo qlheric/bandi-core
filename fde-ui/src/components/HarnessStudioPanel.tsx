@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type React from 'react'
+import { fetchAuthedResponse } from '../api/core'
 import {
   cancelHarnessSession,
   fetchHarnessSense,
@@ -155,6 +156,56 @@ export function HarnessStudioPanel({
     void runSense(workspaceRef)
   }, [eid]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // 仅在活跃 running/cancelling 时订阅 SSE 实时增量事件，进入终态立刻断开（静置零定时器零重渲染）
+  const activePhase = activeSession?.phase || ''
+  const activeSid = activeSession?.session_id || ''
+  useEffect(() => {
+    if (!activeSid || (activePhase !== 'running' && activePhase !== 'cancelling')) return
+    let cancelled = false
+    const ac = new AbortController()
+    const streamUrl = `/api/fde/engagements/${encodeURIComponent(eid)}/harness/sessions/${encodeURIComponent(activeSid)}/stream?after_seq=${events.length}`
+    void (async () => {
+      try {
+        const resp = await fetchAuthedResponse(streamUrl, { method: 'GET' }, 180_000)
+        const reader = resp.body?.getReader()
+        if (!reader) return
+        const decoder = new TextDecoder()
+        let buf = ''
+        while (!cancelled) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buf += decoder.decode(value, { stream: true })
+          const frames = buf.split('\n\n')
+          buf = frames.pop() || ''
+          for (const frame of frames) {
+            const dataLine = frame.split('\n').find((l) => l.startsWith('data:'))
+            if (!dataLine) continue
+            const raw = dataLine.slice(5).trim()
+            if (!raw) continue
+            try {
+              const obj = JSON.parse(raw) as Record<string, unknown>
+              if (typeof obj.seq === 'number' && typeof obj.kind === 'string') {
+                setEvents((prev) => (prev.some((e) => e.seq === obj.seq) ? prev : [...prev, obj as unknown as HarnessEventItem]))
+              } else if (typeof obj.phase === 'string') {
+                void refreshSessions(activeSid)
+              }
+            } catch {
+              /* 忽略心跳与非 JSON 帧 */
+            }
+          }
+        }
+      } catch {
+        /* 断线不静默吞状态，用户可随时点刷新 */
+      } finally {
+        if (!cancelled) void refreshSessions(activeSid)
+      }
+    })()
+    return () => {
+      cancelled = true
+      ac.abort()
+    }
+  }, [eid, activeSid, activePhase]) // eslint-disable-line react-hooks/exhaustive-deps
+
   const onLaunch = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!acId.trim() || !goal.trim()) {
@@ -266,6 +317,13 @@ export function HarnessStudioPanel({
 
   const timelineBlocks = useMemo(() => groupTimelineEvents(events), [events])
   const ver = activeSession?.verification_summary ?? null
+  const latestDiff = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const d = events[i]?.data?.unified_diff
+      if (typeof d === 'string' && d.trim()) return d
+    }
+    return ''
+  }, [events])
 
   return (
     <section className="panel harness-studio" data-testid="harness-studio-panel">
@@ -548,6 +606,12 @@ export function HarnessStudioPanel({
                   <p className="note">暂无已重验变更文件。</p>
                 )}
                 {ver?.patch_sha256 && <small>补丁指纹：<code>{ver.patch_sha256.slice(0, 16)}…</code></small>}
+                {latestDiff && (
+                  <details className="mt-xs" data-testid="harness-diff-preview">
+                    <summary className="note">查看洁净影子树重验 Diff（{latestDiff.split('\n').length} 行）</summary>
+                    <pre className="harness-ev__body">{latestDiff.slice(0, 8000)}</pre>
+                  </details>
+                )}
               </div>
               <div className="harness-q">
                 <span>3. 过了哪些验证（全新洁净影子树）</span>

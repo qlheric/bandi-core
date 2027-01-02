@@ -321,7 +321,7 @@ def cmd_rework(args: argparse.Namespace, default_data_dir_fn: Callable[[str], Pa
 
 
 def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], Path]) -> int:
-    """Layer 2 轨道 1 受控执行核 CLI（sense / run / status · 纯轮子零 scripts/ 依赖）。"""
+    """Layer 2 轨道 1 受控执行核 CLI（sense / run / status / decide · 纯轮子零 scripts/ 依赖）。"""
     from v2.harness import (
         DEFAULT_LIMITS,
         HARNESS_TOOL_PRIMITIVES,
@@ -330,6 +330,7 @@ def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], P
         list_session_headers,
         load_session_header,
         load_session_transcript,
+        resume_after_permission,
         start_harness_session,
     )
 
@@ -419,6 +420,39 @@ def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], P
             reason = (s.get("turn_end_reason") or {}).get("kind", "")
             print(f"[bandi harness run] sid={s['session_id']} phase={s['phase']} reason={reason} steps={s['step_count']} tokens={s['total_tokens']}")
         return 0 if res["session"]["phase"] in ("awaiting_review", "awaiting_permission") else 2
+
+    if action == "decide":
+        sid = str(getattr(args, "session", "") or "").strip()
+        dec = str(getattr(args, "decision", "") or "").strip().lower()
+        if not sid or dec not in ("approved", "denied"):
+            return _emit_error(args, "harness", "invalid", "bandi harness decide 需提供 --session 与 --decision approved|denied")
+        hdr = load_session_header(data_dir, eid, sid)
+        if hdr is None:
+            return _emit_error(args, "harness", "not_found", f"Harness 会话不存在：{sid}")
+        pid = str(getattr(args, "permission_id", "") or ((hdr.get("pending_permission") or {}).get("permission_id") or "")).strip()
+        if not pid:
+            return _emit_error(args, "harness", "invalid_state", "当前会话无待审批 PEP 请求")
+        try:
+            res = resume_after_permission(
+                data_dir,
+                eid,
+                sid,
+                permission_id=pid,
+                decision=dec,
+                actor=str(getattr(args, "actor", "fde-cli@local") or "fde-cli@local"),
+                note=str(getattr(args, "note", "") or ""),
+                base_url=str(getattr(args, "base_url", "") or ""),
+                api_key_env=str(getattr(args, "api_key_env", "") or ""),
+            )
+        except (HarnessError, ValueError) as exc:
+            return _emit_error(args, "harness", str(getattr(exc, "code", "harness_failed")), str(exc))
+        out = {"ok": True, **res}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            s = res["session"]
+            print(f"[bandi harness decide] sid={s['session_id']} decision={dec} phase={s['phase']}")
+        return 0
 
     return _emit_error(args, "harness", "invalid", f"未知动作：{action}")
 

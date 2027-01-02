@@ -187,6 +187,33 @@ def _read_sse_or_json(resp: Any, *, provider_kind: str, on_thought: Callable[[st
     return {"text": "".join(text_parts), "tool_calls": tool_calls, "usage": usage}
 
 
+def _to_anthropic_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """将标准 OpenAI tool_calls / role=tool 消息无损转为 Anthropic tool_use / tool_result 块。"""
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        role = str(m.get("role") or "")
+        if role == "system":
+            continue
+        if role == "tool":
+            blk = {"type": "tool_result", "tool_use_id": str(m.get("tool_call_id") or "call_0"), "content": str(m.get("content") or "")}
+            if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
+                out[-1]["content"].append(blk)
+            else:
+                out.append({"role": "user", "content": [blk]})
+            continue
+        if role == "assistant" and m.get("tool_calls"):
+            blocks: list[dict[str, Any]] = []
+            if str(m.get("content") or "").strip():
+                blocks.append({"type": "text", "text": str(m["content"])})
+            for i, tc in enumerate(m.get("tool_calls") or []):
+                fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+                blocks.append({"type": "tool_use", "id": str(tc.get("id") or f"call_{i}"), "name": str(fn.get("name") or tc.get("name") or ""), "input": _parse_args_json(fn.get("arguments", tc.get("arguments")))})
+            out.append({"role": "assistant", "content": blocks})
+            continue
+        out.append({"role": "assistant" if role == "assistant" else "user", "content": str(m.get("content") or "")})
+    return out or [{"role": "user", "content": "请开始执行任务。"}]
+
+
 def invoke_model_turn(
     *,
     data_dir: Path,
@@ -222,20 +249,19 @@ def invoke_model_turn(
         raise HarnessError("egress_blocked", str(exc)) from exc
 
     api_key = _resolve_api_key(kind, api_key_env=api_key_env, env=env)
-    headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json"}
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json", "User-Agent": "bandi-harness/4.6"}
     if kind == "anthropic":
         endpoint = clean_base if clean_base.endswith("/messages") else f"{clean_base}/messages"
         if api_key:
             headers["x-api-key"] = api_key
         headers["anthropic-version"] = ANTHROPIC_VERSION
-        anth_msgs = [{"role": "assistant" if m.get("role") == "assistant" else "user", "content": str(m.get("content") or "")} for m in messages if m.get("role") != "system"]
         body: dict[str, Any] = {
             "model": model, "max_tokens": int(max_tokens), "stream": bool(stream),
             "system": [
                 {"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}},
                 {"type": "text", "text": pinned_prefix, "cache_control": {"type": "ephemeral"}},
             ],
-            "messages": anth_msgs or [{"role": "user", "content": "请开始执行任务。"}],
+            "messages": _to_anthropic_messages(messages),
             "tools": list(tools_anthropic),
         }
     else:
@@ -253,5 +279,12 @@ def invoke_model_turn(
         raise
     except (TimeoutError, socket.timeout, urllib.error.URLError, OSError) as exc:
         if isinstance(exc, urllib.error.HTTPError):
-            raise HarnessError("provider_error", f"模型端点返回 HTTP {exc.code}") from exc
+            detail = ""
+            try:
+                raw_e = exc.read(512).decode("utf-8", errors="replace").strip()
+                if raw_e and "sk-" not in raw_e.lower():
+                    detail = f": {raw_e[:200]}"
+            except Exception:
+                pass
+            raise HarnessError("provider_error", f"模型端点返回 HTTP {exc.code}{detail}") from exc
         raise HarnessError("outcome_unknown", f"模型请求超时或连接中断（R4 零自动重试）：{type(exc).__name__}") from exc
