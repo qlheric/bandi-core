@@ -296,7 +296,11 @@ def test_d044_handover_report_splits_valid_and_invalidated_client_evidence(tmp_p
 
 def test_d036_d041_d042_frontend_contracts() -> None:
     portal_app = (REPO_ROOT / "fde-portal" / "src" / "App.tsx").read_text(encoding="utf-8")
-    portal_pages = (REPO_ROOT / "fde-portal" / "src" / "portalPages.tsx").read_text(encoding="utf-8")
+    portal_pages = (
+        (REPO_ROOT / "fde-portal" / "src" / "portalPages.tsx").read_text(encoding="utf-8")
+        + "\n"
+        + (REPO_ROOT / "fde-portal" / "src" / "portalRoutePages.tsx").read_text(encoding="utf-8")
+    )
     next_bar = (REPO_ROOT / "fde-ui" / "src" / "components" / "NextActionBar.tsx").read_text(encoding="utf-8")
     release_panel = (REPO_ROOT / "fde-ui" / "src" / "components" / "ReleasePanel.tsx").read_text(encoding="utf-8")
     overview_view = (REPO_ROOT / "fde-ui" / "src" / "views" / "OverviewView.tsx").read_text(encoding="utf-8")

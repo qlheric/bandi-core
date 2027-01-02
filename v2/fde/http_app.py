@@ -13,10 +13,8 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
-import importlib
 import json
 import logging
 import os
@@ -24,13 +22,14 @@ from pathlib import Path
 import threading
 import time
 import urllib.parse
-import uuid
 from typing import Any, Callable, Mapping
 
+from v2.console import audit as _WRITE_LOG_MODULE
 from v2.console import auth as auth_mod
 from v2.console import fde_routes as fde_routes_mod
 from v2.console import http_runtime as http_runtime_mod
 from v2.fde import browser_auth as browser_auth_mod
+from v2.fde import dispatch_jobs as dispatch_jobs_mod
 from v2.fde import observability_lite as observability_mod
 from v2.fde import rate_limit as rate_limit_mod
 from v2.fde import security_primitives as security_primitives_mod
@@ -39,8 +38,6 @@ from v2.fde import team_auth as team_auth_mod
 from v2.fde import worker_runtime as worker_runtime_mod
 from v2.portal import http_api as portal_http_mod
 
-# 写操作流水模块按字符串加载，保持与既有 R2 命名纪律一致
-_WRITE_LOG_MODULE = importlib.import_module("v2.console.audit")
 _LOGGER = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -93,9 +90,15 @@ class FdeApp:
         self.metrics_registry = observability_mod.RequestMetricsRegistry()
         self._worker_runtime: worker_runtime_mod.WorkerRuntime | None = None
         self._worker_runtime_lock = threading.Lock()
-        self._dispatch_lock = threading.Lock()
-        self._dispatch_jobs: dict[str, dict[str, Any]] = {}
-        self._dispatch_pool: ThreadPoolExecutor | None = None
+        self._dispatch_queue = dispatch_jobs_mod.FdeDispatchQueue(
+            self.data_dir,
+            max_jobs=self.max_dispatch_jobs,
+            max_workers=8,
+        )
+
+    @property
+    def _dispatch_pool(self) -> Any:
+        return self._dispatch_queue.pool
 
     def _worker_profiles(self) -> tuple[str, ...]:
         """返回允许执行的 active 本地隔离 worker profile 列表（candidate/degraded/retired 严禁暴露）。"""
@@ -184,133 +187,17 @@ class FdeApp:
             return fde_local_exec_mod.make_local_worker(f"worker:{profile}", cwd=workspace)
         raise RuntimeError(f"独立 FDE 运行时未配置非本地执行器工厂：{executor}")
 
-    def _persist_dispatch_job_ha(self, rec: Mapping[str, Any]) -> None:
-        try:
-            from v2.fde import repository as fde_repo_mod
-
-            repo = fde_repo_mod.active_ha_repository(Path(self.data_dir))
-            if repo is not None:
-                eid = str(rec.get("engagement_id") or "__global__")
-                repo.put_document("dispatch_job", str(rec["job_id"]), eid, dict(rec))
-        except Exception as exc:  # noqa: BLE001 - HA 同步失败不掩盖本地状态，但必须留痕告警
-            _LOGGER.warning(
-                "dispatch_job HA 持久化失败 job_id=%s err=%s",
-                rec.get("job_id"),
-                type(exc).__name__,
-            )
-
     def submit_fde_dispatch_job(self, job_spec: Mapping[str, Any]) -> dict[str, Any] | None:
-        """将通过 FDE 密级与岗位校验的派单作业入队（有界队列，满则返回 None 触发 429 queue_full）。"""
-        job_id = f"job-{uuid.uuid4().hex[:12]}"
-        record: dict[str, Any] = {
-            **dict(job_spec),
-            "job_id": job_id,
-            "status": "queued",
-            "created_at": time.time(),
-            "finished_at": None,
-            "output": "",
-            "error": "",
-        }
-        max_jobs = max(1, int(self.max_dispatch_jobs))
-        max_active = max(1, min(max_jobs, 16))
-        with self._dispatch_lock:
-            active_count = sum(
-                1 for item in self._dispatch_jobs.values()
-                if item.get("status") in ("queued", "running")
-            )
-            if active_count >= max_active:
-                return None
-            if len(self._dispatch_jobs) >= max_jobs:
-                finished_keys = [
-                    jid for jid, item in self._dispatch_jobs.items()
-                    if item.get("status") in ("ok", "failed", "timeout")
-                ]
-                if not finished_keys:
-                    return None
-                for old_jid in finished_keys[: max(1, len(finished_keys) // 2)]:
-                    self._dispatch_jobs.pop(old_jid, None)
-            self._dispatch_jobs[job_id] = record
-        self._persist_dispatch_job_ha(record)
-
-        def _run_job() -> None:
-            with self._dispatch_lock:
-                self._dispatch_jobs[job_id]["status"] = "running"
-                running_snap = dict(self._dispatch_jobs[job_id])
-            self._persist_dispatch_job_ha(running_snap)
-            blocker = self._execution_data_level_blocker(record)
-            if blocker:
-                with self._dispatch_lock:
-                    self._dispatch_jobs[job_id]["status"] = "failed"
-                    self._dispatch_jobs[job_id]["error"] = blocker
-                    self._dispatch_jobs[job_id]["finished_at"] = time.time()
-                    done_snap = dict(self._dispatch_jobs[job_id])
-                self._persist_dispatch_job_ha(done_snap)
-                return
-            try:
-                ws_path: str | None = None
-                if callable(self.workspace_fn):
-                    ws_info = self.workspace_fn(record)
-                    if isinstance(ws_info, Mapping):
-                        ws_path = str(ws_info.get("path") or "") or None
-                    elif isinstance(ws_info, (str, Path)):
-                        ws_path = str(ws_info) or None
-                worker_fn = self._make_dispatch_worker(str(record.get("executor") or ""), workspace=ws_path)
-                res = worker_fn(str(record.get("prompt") or ""))
-                if isinstance(res, Mapping):
-                    reason_kind = str(res.get("reason_kind") or "")
-                    ok = reason_kind in ("ok", "completed") or (reason_kind == "" and bool(res.get("ok", True)))
-                    text = str(res.get("text") or res.get("output") or "")
-                    err = "" if ok else str(res.get("error") or reason_kind or "worker_failed")
-                else:
-                    ok = True
-                    text = str(res or "")
-                    err = ""
-                with self._dispatch_lock:
-                    self._dispatch_jobs[job_id]["status"] = "ok" if ok else "failed"
-                    self._dispatch_jobs[job_id]["output"] = text
-                    self._dispatch_jobs[job_id]["error"] = err
-                    self._dispatch_jobs[job_id]["finished_at"] = time.time()
-                    done_snap = dict(self._dispatch_jobs[job_id])
-                self._persist_dispatch_job_ha(done_snap)
-            except Exception as exc:  # noqa: BLE001
-                with self._dispatch_lock:
-                    self._dispatch_jobs[job_id]["status"] = "failed"
-                    self._dispatch_jobs[job_id]["error"] = f"{type(exc).__name__}: {exc}"
-                    self._dispatch_jobs[job_id]["finished_at"] = time.time()
-                    done_snap = dict(self._dispatch_jobs[job_id])
-                self._persist_dispatch_job_ha(done_snap)
-
-        with self._dispatch_lock:
-            if self._dispatch_pool is None:
-                self._dispatch_pool = ThreadPoolExecutor(
-                    max_workers=8,
-                    thread_name_prefix="fde-dispatch",
-                )
-            pool = self._dispatch_pool
-        pool.submit(_run_job)
-        return dict(record)
+        """将通过 FDE 密级与岗位校验的派单作业入持久化有界队列（满则返回 None 触发 429）。"""
+        return self._dispatch_queue.submit(
+            job_spec,
+            blocker_fn=self._execution_data_level_blocker,
+            worker_fn_factory=self._make_dispatch_worker,
+            workspace_fn=self.workspace_fn,
+        )
 
     def get_fde_dispatch_job(self, job_id: str) -> dict[str, Any] | None:
-        clean_id = str(job_id or "")
-        with self._dispatch_lock:
-            found = self._dispatch_jobs.get(clean_id)
-            if found is not None:
-                return dict(found)
-        try:
-            from v2.fde import pg_schema as fde_pg_schema_mod
-            from v2.fde import repository as fde_repo_mod
-
-            repo = fde_repo_mod.active_ha_repository(Path(self.data_dir))
-            if repo is not None:
-                ha_doc = repo.get_document("dispatch_job", clean_id)
-                if isinstance(ha_doc, dict):
-                    return dict(ha_doc)
-        except fde_pg_schema_mod.HaStorageError:
-            _LOGGER.warning("dispatch_job HA 查询异常 job_id=%s", clean_id)
-            raise
-        except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning("dispatch_job HA 查询失败 job_id=%s err=%s", clean_id, type(exc).__name__)
-        return None
+        return self._dispatch_queue.get(job_id)
 
     def get_worker_runtime(self) -> worker_runtime_mod.WorkerRuntime:
         """懒加载与 HTTP 池完全隔离的有界异步 Worker 运行时，并自动执行一次孤儿作业恢复。"""
@@ -327,11 +214,7 @@ class FdeApp:
             self._worker_runtime = None
         if rt is not None:
             rt.shutdown(wait=False)
-        with self._dispatch_lock:
-            dpool = self._dispatch_pool
-            self._dispatch_pool = None
-        if dpool is not None:
-            dpool.shutdown(wait=False, cancel_futures=False)
+        self._dispatch_queue.shutdown()
 
     def _active_token_file(self) -> Path | None:
         if os.environ.get(auth_mod.TOKEN_ENV, "").strip():

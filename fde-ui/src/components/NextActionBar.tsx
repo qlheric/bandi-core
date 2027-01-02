@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react'
 import { m } from 'motion/react'
+import { getHarnessNextCore } from '../api/core'
 import { NumberTicker } from '../motion/NumberTicker'
 import { MOTION_TRANSITIONS } from '../motion/tokens'
 import type { EngagementDetail } from '../types'
@@ -243,23 +245,71 @@ export function NextActionBar({
   currentView: TargetView
   onNavigate: (view: TargetView, anchorId?: string) => void
 }) {
-  const step = resolveNextStep(detail, coverage)
+  const localStep = resolveNextStep(detail, coverage)
+  const [serverNext, setServerNext] = useState<{ headline?: string; why?: string; commandHint?: string } | null>(null)
+  const engagementId = detail.engagement.engagement_id
+
+  // 消费后端权威 derive_next_action（三端同源），保留本地同步标题作首屏零闪烁基线
+  useEffect(() => {
+    let cancelled = false
+    setServerNext(null)
+    getHarnessNextCore(engagementId)
+      .then((res) => {
+        if (!cancelled && res && typeof res.next === 'object' && res.next) {
+          const h = typeof res.next.headline === 'string' ? res.next.headline : ''
+          const w = typeof res.next.why === 'string' ? res.next.why : ''
+          const c = typeof res.next.command_hint === 'string' ? res.next.command_hint : ''
+          if (h || w || c) setServerNext({ headline: h, why: w, commandHint: c })
+        }
+      })
+      .catch(() => {
+        /* 静默保留本地派生投影，不阻断主界面 */
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [engagementId, detail.engagement.stage, detail.readiness.published, detail.readiness.ac_approved, detail.readiness.ac_rejected, coverage])
+
+  const step: GuidedStep = localStep
+
   const blockersCount = detail.delivery_gates?.release_blockers?.length ?? 0
   const acRejected = detail.readiness.ac_rejected ?? 0
   const clientVisibleValidCount = detail.evidence.filter(
     (e) => e.visibility === 'client' && !e.invalidated_by && !e.stale_after_ard_revision,
   ).length
+  const fidelityGapDims = detail.fidelity_summary?.missing_dimensions ?? []
+  const fidelityWarn = Boolean(
+    detail.fidelity_summary?.honesty_banner_required && (detail.fidelity_summary?.valid_evidence_count ?? 0) > 0,
+  )
+  // 杜绝“验收就绪”与“环境未验证”同屏矛盾：4 项独立事实清晰拆开
   const ringLabel =
     acRejected > 0
       ? '客户已驳回'
       : !detail.readiness.published || clientVisibleValidCount === 0
         ? '内部覆盖·待发'
-        : '验收就绪'
-
-  const fidelityGapDims = detail.fidelity_summary?.missing_dimensions ?? []
-  const fidelityWarn = Boolean(
-    detail.fidelity_summary?.honesty_banner_required && (detail.fidelity_summary?.valid_evidence_count ?? 0) > 0,
-  )
+        : fidelityWarn
+          ? '覆盖齐·待验环境'
+          : detail.readiness.client_approved
+            ? '全量已签收'
+            : '待客户签收'
+  const truthFacts = [
+    { key: 'cov', label: `覆盖率 ${coverage}%`, ok: coverage >= 100 && detail.acceptance.length > 0 },
+    {
+      key: 'client',
+      label: acRejected > 0 ? `客户驳回 ${acRejected}` : `客户签收 ${detail.readiness.ac_approved}/${detail.readiness.ac_total}`,
+      ok: detail.readiness.ac_total > 0 && detail.readiness.ac_approved >= detail.readiness.ac_total && acRejected === 0,
+    },
+    {
+      key: 'env',
+      label: fidelityWarn ? '生产环境待补验' : (detail.fidelity_summary?.valid_evidence_count ?? 0) > 0 ? '生产环境已实测' : '尚无有效证据',
+      ok: !fidelityWarn && (detail.fidelity_summary?.valid_evidence_count ?? 0) > 0,
+    },
+    {
+      key: 'golive',
+      label: detail.readiness.client_approved ? '上线双签完成' : '上线双签待完成',
+      ok: Boolean(detail.readiness.client_approved),
+    },
+  ]
   const FIDELITY_DIM_LABELS: Record<string, string> = {
     missing_full_scale: '未跑全量数据',
     missing_cold_browser: '未跑冷开首屏',
@@ -281,7 +331,7 @@ export function NextActionBar({
             <span
               className="pill pill--warn"
               data-testid="next-bar-fidelity-warning"
-              title="D-076/D-079 诚实披露：当前有效证据存在未验证的生产环境维度，不得盲报全量已验"
+              title="诚实披露：当前有效证据存在未验证的生产环境维度，不得盲报全量已验"
             >
               ⚠ 环境未验证：{fidelityGapDims.map((d) => FIDELITY_DIM_LABELS[d] ?? d).join(' / ') || '存在显式未验证说明'}
             </span>
@@ -291,6 +341,19 @@ export function NextActionBar({
           {step.headline}
         </strong>
         <p className="next-bar__detail">{step.detail}</p>
+        {serverNext && (serverNext.headline || serverNext.commandHint) && (
+          <p className="admin-hint" style={{ margin: '0 0 6px' }} data-testid="next-bar-harness-sync">
+            同源推进建议：{serverNext.headline || serverNext.why}
+            {serverNext.commandHint ? ` · CLI：${serverNext.commandHint}` : ''}
+          </p>
+        )}
+        <div className="ops-chips" style={{ marginBottom: 6 }} data-testid="next-bar-truth-lights">
+          {truthFacts.map((f) => (
+            <span key={f.key} className={`pill ${f.ok ? 'pill--ok' : 'pill--warn'}`}>
+              {f.ok ? '✓ ' : '○ '}{f.label}
+            </span>
+          ))}
+        </div>
         <div className="who-strip" aria-label={step.timeoutName} data-testid="who-timeout-checklist">
           <span className="who-strip__label">{step.timeoutName}：</span>
           {step.checks.map((ck) => (

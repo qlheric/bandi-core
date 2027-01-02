@@ -16,6 +16,7 @@ from typing import Any, Callable, Mapping, Sequence
 from . import (
     dispatch_bridge,
     edge_bridge,
+    egress_guard,
     local_executor,
     local_readonly_tools,
     state_io,
@@ -154,16 +155,35 @@ def dispatch_ac_run(
         else None
     )
 
-    if clean_mode == "external_cli_receipt" and (effective_level != "L1" or req_local_only):
-        raise AcWorkerError(
-            "data_level_blocked",
-            f"D-007 红线：数据密级 {effective_level} / requires_local_only={req_local_only} 禁止使用 external_cli_receipt，请改用 worker:local-* 模式",
-        )
+    if clean_mode == "external_cli_receipt":
+        try:
+            egress_guard.enforce_egress(
+                Path(data_dir),
+                eid,
+                channel="external_cli_receipt",
+                data_level=effective_level,
+                require_local_only=req_local_only,
+                env=env,
+            )
+        except egress_guard.EgressGuardError as exc:
+            raise AcWorkerError(exc.code, str(exc)) from exc
     if (effective_level in ("L2", "L3") or req_local_only) and not dispatch_bridge.is_local_executor(executor):
         raise AcWorkerError(
             "data_level_blocked",
             f"D-007 红线：数据密级 {effective_level} / requires_local_only={req_local_only} 仅允许 worker:local-* 执行器，拒绝 {executor}",
         )
+    if clean_mode not in ("deterministic_workspace_check", "external_cli_receipt") and not dispatch_bridge.is_local_executor(executor):
+        try:
+            egress_guard.enforce_egress(
+                Path(data_dir),
+                eid,
+                channel="external_llm",
+                data_level=effective_level,
+                require_local_only=req_local_only,
+                env=env,
+            )
+        except egress_guard.EgressGuardError as exc:
+            raise AcWorkerError(exc.code, str(exc)) from exc
 
     run_id = _new_run_id()
     runs_dir = _ac_runs_dir(Path(data_dir), eid)
@@ -189,214 +209,81 @@ def dispatch_ac_run(
     artifact_verification = "local_disk_hashed"
     patch_proposal_meta: dict[str, Any] | None = None
 
-    if clean_mode == "deterministic_workspace_check":
-        md_lines = [
-            f"# AC Worker Deterministic Check ({run_id})",
-            f"- engagement_id: {eid}",
-            f"- ac_id: {clean_ac}",
-            f"- context_sha256: {ctx_pack['context_sha256']}",
-            f"- builder_agent_id: {builder_agent_id} ({builder_family})",
-            f"- executor: {executor}",
-        ]
-        if workspace:
-            ws = Path(workspace)
-            if not ws.is_dir():
-                raise AcWorkerError("not_found", f"workspace 目录不存在：{workspace}")
-            listed = local_readonly_tools.execute_readonly_tool(ws, "list_files", {"glob_pattern": "*", "max_results": 40})
-            if not listed.get("ok"):
-                raise AcWorkerError("unsafe_workspace", str(listed.get("error") or listed.get("error_code") or "工作区只读扫描被拒绝"))
-            files = listed.get("files") or []
-            tool_trace.append({"tool": "list_files", "count": len(files), "total_matched": int(listed.get("total_matched") or len(files))})
-            md_lines.append(f"- workspace_files_sampled: {len(files)}")
-            facts_cited.append(f"[workspace] 囚禁只读扫描工作区安全文件 {len(files)} 项（零敏感文件泄露）")
+    # 统一委派给 worker_spi 单入口执行（消除同步与异步双写漂移，并释放 ac_worker.py 行数余量）
+    from . import worker_spi as _wspi
 
-            query_text = _clean_str(search_query, "search_query", max_len=120) or clean_ac
-            searched = local_readonly_tools.execute_readonly_tool(
-                ws, "search_text", {"query": query_text, "max_matches": 10}
-            )
-            if searched.get("ok"):
-                matches = searched.get("matches") or []
-                tool_trace.append({"tool": "search_text", "query": query_text, "matches": len(matches)})
-                md_lines.append(f"- search_matches({query_text}): {len(matches)}")
-                for m in matches[:5]:
-                    preview = str(m.get("preview") or "").strip()[:140]
-                    facts_cited.append(f"[workspace:{m.get('path')}:{m.get('line')}] {preview}")
-                if not matches:
-                    open_questions.append(f"工作区中未检索到关键词 {query_text!r}，请确认验证目标路径或补充关键词")
-        else:
-            md_lines.append("- workspace: 未挂载工作区，仅完成上下文包装配核查")
-            assumptions.append("本次未挂载代码工作区，仅基于四层上下文台账做静态契约核查")
-        if clean_instr:
-            md_lines.append(f"- instruction: {clean_instr}")
-        md_lines.extend(["", "## 本次实测发现", *(f"- {x}" for x in facts_cited[:15])])
-        if open_questions:
-            md_lines.extend(["", "## 本次新发现待确认问题", *(f"- {x}" for x in open_questions[:10])])
-        content = "\n".join(md_lines) + "\n"
-        blob_meta = state_io.put_verified_blob(
-            Path(data_dir),
-            blob_namespace=AC_ARTIFACT_BLOB_NS,
-            blob_key=_artifact_blob_key(eid, artifact_rel),
-            raw_bytes=content.encode("utf-8"),
-            file_path=artifact_abs,
-            content_type="text/markdown; charset=utf-8",
-        )
-        artifact_sha256 = str(blob_meta["sha256"])
-        summary_text = f"完成确定性囚禁只读核查（命中 {len(facts_cited)} 条实测依据，{len(tool_trace)} 步只读工具）"
+    if clean_mode == "local_readonly_loop" and not dispatch_bridge.is_local_executor(executor):
+        raise AcWorkerError("local_executor_required", f"local_readonly_loop 仅支持 worker:local-*，当前路由为 {executor}")
+    validated_edits: tuple[Mapping[str, Any], ...] | None = None
+    if clean_mode == "local_patch_proposal" and patch_edits is not None:
+        if isinstance(patch_edits, (str, bytes)) or not isinstance(patch_edits, Sequence):
+            raise AcWorkerError("invalid", "patch_edits 必须是编辑对象列表")
+        checked_edits: list[Mapping[str, Any]] = []
+        for idx, item in enumerate(patch_edits):
+            if not isinstance(item, Mapping):
+                raise AcWorkerError("invalid", f"patch_edits[{idx}] 必须是 JSON 对象")
+            checked_edits.append(dict(item))
+        validated_edits = tuple(checked_edits)
 
-    elif clean_mode == "local_readonly_loop":
-        if not dispatch_bridge.is_local_executor(executor):
-            raise AcWorkerError("local_executor_required", f"local_readonly_loop 仅支持 worker:local-*，当前路由为 {executor}")
-        if not workspace or not Path(workspace).is_dir():
-            raise AcWorkerError("invalid", "local_readonly_loop 必须提供合法只读 workspace 目录")
-        try:
-            res = local_executor.run_local_readonly_tool_loop(
-                prompt_full,
-                workspace=Path(workspace),
-                executor_or_profile=executor,
-                allowed_tool_names=allowed_local_tools,
-                max_steps=max_steps,
-                write_output_file=False,
-                data_dir=Path(data_dir),
-                engagement_id=eid,
-                enable_mcp_readonly_tools=bool(enable_mcp_readonly_tools),
-                stream=bool(on_token is not None),
-                on_token=on_token,
-                env=env,
-                opener=opener,
-            )
-        except local_executor.LocalExecutorError as exc:
-            raise AcWorkerError(exc.code, str(exc)) from exc
-        if not res.get("success"):
-            status = "failed"
-        raw_out = str(res.get("text") or res.get("error") or "").strip()
-        tool_trace = list(res.get("tool_trace") or res.get("tool_calls") or [])[:30]
-        parsed_tri = _parse_three_state_from_text(raw_out)
-        facts_cited = parsed_tri["facts_cited"]
-        assumptions = parsed_tri["assumptions"]
-        open_questions = parsed_tri["open_questions"]
-        content = (
-            f"# AC Worker Local Readonly Loop ({run_id})\n"
-            f"- engagement_id: {eid}\n"
-            f"- ac_id: {clean_ac}\n"
-            f"- context_sha256: {ctx_pack['context_sha256']}\n"
-            f"- executor: {executor}\n"
-            f"- mcp_readonly_tools: {bool(enable_mcp_readonly_tools)}\n"
-            f"- success: {bool(res.get('success'))}\n\n"
-            f"{raw_out}\n"
-        )
-        blob_meta = state_io.put_verified_blob(
-            Path(data_dir),
-            blob_namespace=AC_ARTIFACT_BLOB_NS,
-            blob_key=_artifact_blob_key(eid, artifact_rel),
-            raw_bytes=content.encode("utf-8"),
-            file_path=artifact_abs,
-            content_type="text/markdown; charset=utf-8",
-        )
-        artifact_sha256 = str(blob_meta["sha256"])
-        summary_text = raw_out[:300] or ("本地囚禁只读循环执行完成" if status == "completed" else "本地只读循环执行失败")
-
-    elif clean_mode == "local_patch_proposal":
-        from . import worker_spi as _wspi
-
-        if not workspace or not Path(workspace).is_dir():
-            raise AcWorkerError("invalid", "local_patch_proposal 必须提供合法只读 workspace 目录")
-        validated_edits: tuple[Mapping[str, Any], ...] | None = None
-        if patch_edits is not None:
-            if isinstance(patch_edits, (str, bytes)) or not isinstance(patch_edits, Sequence):
-                raise AcWorkerError("invalid", "patch_edits 必须是编辑对象列表")
-            checked_edits: list[Mapping[str, Any]] = []
-            for idx, item in enumerate(patch_edits):
-                if not isinstance(item, Mapping):
-                    raise AcWorkerError("invalid", f"patch_edits[{idx}] 必须是 JSON 对象")
-                checked_edits.append(dict(item))
-            validated_edits = tuple(checked_edits)
-        adapter = _wspi.LocalPatchProposalAdapter()
-        spec = _wspi.WorkerTaskSpec(
-            run_id=run_id,
-            engagement_id=eid,
-            ac_id=clean_ac,
+    ws_path_arg = Path(workspace) if workspace else None
+    spec = _wspi.WorkerTaskSpec(
+        run_id=run_id,
+        engagement_id=eid,
+        ac_id=clean_ac,
+        data_level=effective_level,
+        mode=clean_mode,
+        fde_role=clean_role,
+        builder_agent_id=builder_agent_id,
+        builder_model_family=builder_family,
+        executor=executor,
+        instruction=clean_instr,
+        context_sha256=ctx_pack["context_sha256"],
+        context_prompt=ctx_pack["prompt"],
+        context_bundle=ctx_pack["bundle"],
+        workspace=ws_path_arg,
+        search_query=_clean_str(search_query, "search_query", max_len=120),
+        max_steps=max_steps,
+        external_receipt=external_receipt,
+        env=env,
+        opener=opener,
+        require_local_only=req_local_only,
+        allowed_local_tools=allowed_local_tools,
+        data_dir=Path(data_dir),
+        enable_mcp_readonly_tools=bool(enable_mcp_readonly_tools),
+        stream_tokens=bool(on_token is not None),
+        on_token=on_token,
+        patch_edits=validated_edits,
+        run_docker_tests=bool(run_docker_tests),
+        docker_runner=str(docker_runner or "unittest"),
+        docker_test_targets=tuple(str(t) for t in docker_test_targets),
+        max_repair_rounds=max(0, min(int(max_repair_rounds), 2)),
+        allow_test_file_edits=bool(allow_test_file_edits),
+        repo_map_sha256=str(ctx_pack.get("repo_map_sha256") or ""),
+    )
+    try:
+        adapter = _wspi.resolve_worker_adapter(
+            clean_mode,
             data_level=effective_level,
-            mode=clean_mode,
-            fde_role=clean_role,
-            builder_agent_id=builder_agent_id,
-            builder_model_family=builder_family,
-            executor=executor,
-            instruction=clean_instr,
-            context_sha256=ctx_pack["context_sha256"],
-            context_prompt=ctx_pack["prompt"],
-            context_bundle=ctx_pack["bundle"],
-            workspace=Path(workspace),
-            max_steps=max_steps,
+            require_local_only=req_local_only,
             env=env,
-            opener=opener,
-            allowed_local_tools=allowed_local_tools,
-            data_dir=Path(data_dir),
-            enable_mcp_readonly_tools=bool(enable_mcp_readonly_tools),
-            stream_tokens=bool(on_token is not None),
-            on_token=on_token,
-            patch_edits=validated_edits,
-            run_docker_tests=bool(run_docker_tests),
-            docker_runner=str(docker_runner or "unittest"),
-            docker_test_targets=tuple(str(t) for t in docker_test_targets),
-            max_repair_rounds=max(0, min(int(max_repair_rounds), 2)),
-            allow_test_file_edits=bool(allow_test_file_edits),
-            repo_map_sha256=str(ctx_pack.get("repo_map_sha256") or ""),
         )
-        try:
-            handle = adapter.start(spec)
-        except _wspi.WorkerSpiError as exc:
-            raise AcWorkerError(exc.code, str(exc)) from exc
-        rec_out = adapter.collect_receipt(handle)
-        status = "completed" if rec_out.get("status") == "completed" else "failed"
-        content = str(rec_out.get("artifact_content") or "")
-        art_guard = edge_bridge.scan_and_neutralize_text(content, source="ac_worker", record_metric=True)
-        if art_guard["injection_guard"].get("verdict") == "blocked_sanitized":
-            content = str(art_guard["text"])
-        blob_meta = state_io.put_verified_blob(
-            Path(data_dir),
-            blob_namespace=AC_ARTIFACT_BLOB_NS,
-            blob_key=_artifact_blob_key(eid, artifact_rel),
-            raw_bytes=content.encode("utf-8"),
-            file_path=artifact_abs,
-            content_type="text/markdown; charset=utf-8",
-        )
-        artifact_sha256 = str(blob_meta["sha256"])
-        patch_meta_in = rec_out.get("patch_proposal")
-        patch_diff_txt = str(rec_out.get("patch_diff") or "")
-        if isinstance(patch_meta_in, Mapping) and patch_diff_txt:
-            p_rel = str(patch_meta_in.get("patch_ref") or f"{AC_RUNS_DIR}/{run_id}.patch.diff")
-            p_abs = store.engagement_dir(Path(data_dir), eid) / p_rel
-            p_blob = state_io.put_verified_blob(
-                Path(data_dir),
-                blob_namespace=AC_ARTIFACT_BLOB_NS,
-                blob_key=_artifact_blob_key(eid, p_rel),
-                raw_bytes=patch_diff_txt.encode("utf-8"),
-                file_path=p_abs,
-                content_type="text/x-diff; charset=utf-8",
-            )
-            patch_proposal_meta = dict(patch_meta_in)
-            patch_proposal_meta["patch_ref"] = p_rel
-            patch_proposal_meta["patch_sha256"] = str(p_blob["sha256"])
-        rec_findings = rec_out.get("findings") if isinstance(rec_out.get("findings"), Mapping) else {}
-        facts_cited = [edge_bridge.neutralize_high_risk_text(str(x)) for x in (rec_findings.get("facts_cited") or [])]
-        assumptions = [edge_bridge.neutralize_high_risk_text(str(x)) for x in (rec_findings.get("assumptions") or [])]
-        open_questions = [edge_bridge.neutralize_high_risk_text(str(x)) for x in (rec_findings.get("open_questions") or [])]
-        tool_trace = list(rec_out.get("tool_trace") or [])[:30]
-        summary_text = edge_bridge.neutralize_high_risk_text(str(rec_out.get("summary") or "沙箱补丁提案已处理"))[:300]
+        handle = adapter.start(spec)
+    except _wspi.WorkerSpiError as exc:
+        raise AcWorkerError(exc.code, str(exc)) from exc
 
-    else:  # external_cli_receipt (L1 only)
-        if not isinstance(external_receipt, Mapping):
-            raise AcWorkerError("invalid", "external_cli_receipt 模式必须提供 external_receipt 对象")
-        summary_text = _sanitize_external_text(
-            _clean_str(external_receipt.get("summary"), "external_receipt.summary", required=True, max_len=1000)
-        )
-        artifact_ref = _validate_safe_external_artifact_ref(external_receipt.get("artifact_ref"))
-        artifact_sha256 = _clean_str(external_receipt.get("artifact_sha256"), "external_receipt.artifact_sha256", required=True, max_len=64).lower()
-        if not _SHA256_RE.match(artifact_sha256):
-            raise AcWorkerError("invalid", "external_receipt.artifact_sha256 必须是 64 位小写十六进制 SHA-256")
-        facts_cited = _clean_list(external_receipt.get("facts_cited"), "external_receipt.facts_cited", sanitize=True)
-        assumptions = _clean_list(external_receipt.get("assumptions"), "external_receipt.assumptions", sanitize=True)
-        open_questions = _clean_list(external_receipt.get("open_questions"), "external_receipt.open_questions", sanitize=True)
+    rec_out = adapter.collect_receipt(handle)
+    status = "completed" if rec_out.get("status") == "completed" else "failed"
+    tool_trace = list(rec_out.get("tool_trace") or [])[:30]
+    artifact_verification = str(rec_out.get("artifact_verification") or "local_disk_hashed")
+
+    if clean_mode == "external_cli_receipt":
+        artifact_ref = str(rec_out.get("artifact_ref") or artifact_rel)
+        artifact_sha256 = str(rec_out.get("artifact_sha256") or "")
+        summary_text = str(rec_out.get("summary") or "")
+        rec_findings = rec_out.get("findings") if isinstance(rec_out.get("findings"), Mapping) else {}
+        facts_cited = list(rec_findings.get("facts_cited") or [])
+        assumptions = list(rec_findings.get("assumptions") or [])
+        open_questions = list(rec_findings.get("open_questions") or [])
         combined_ext = "\n".join([summary_text, *facts_cited, *assumptions, *open_questions])
         ext_guard = edge_bridge.scan_and_neutralize_text(combined_ext, source="ac_worker", record_metric=True)
         if ext_guard["injection_guard"].get("verdict") == "blocked_sanitized":
@@ -404,9 +291,56 @@ def dispatch_ac_run(
             facts_cited = [edge_bridge.neutralize_high_risk_text(x) for x in facts_cited]
             assumptions = [edge_bridge.neutralize_high_risk_text(x) for x in assumptions]
             open_questions = [edge_bridge.neutralize_high_risk_text(x) for x in open_questions]
-        cli_src = _clean_str(external_receipt.get("cli_source"), "external_receipt.cli_source", max_len=80) or "external_cli"
-        tool_trace = [{"tool": "external_cli_receipt", "cli_source": cli_src}]
-        artifact_verification = "declared_external_unverified"
+    else:
+        content = str(rec_out.get("artifact_content") or "")
+        if clean_mode == "local_patch_proposal":
+            art_guard = edge_bridge.scan_and_neutralize_text(content, source="ac_worker", record_metric=True)
+            if art_guard["injection_guard"].get("verdict") == "blocked_sanitized":
+                content = str(art_guard["text"])
+        blob_meta = state_io.put_verified_blob(
+            Path(data_dir),
+            blob_namespace=AC_ARTIFACT_BLOB_NS,
+            blob_key=_artifact_blob_key(eid, artifact_rel),
+            raw_bytes=content.encode("utf-8"),
+            file_path=artifact_abs,
+            content_type="text/markdown; charset=utf-8",
+        )
+        artifact_sha256 = str(blob_meta["sha256"])
+        if clean_mode == "local_readonly_loop":
+            raw_out = str(rec_out.get("raw_output") or "")
+            parsed_tri = _parse_three_state_from_text(raw_out)
+            facts_cited = parsed_tri["facts_cited"]
+            assumptions = parsed_tri["assumptions"]
+            open_questions = parsed_tri["open_questions"]
+            summary_text = str(rec_out.get("summary") or "")[:300]
+        else:
+            rec_findings = rec_out.get("findings") if isinstance(rec_out.get("findings"), Mapping) else {}
+            if clean_mode == "local_patch_proposal":
+                facts_cited = [edge_bridge.neutralize_high_risk_text(str(x)) for x in (rec_findings.get("facts_cited") or [])]
+                assumptions = [edge_bridge.neutralize_high_risk_text(str(x)) for x in (rec_findings.get("assumptions") or [])]
+                open_questions = [edge_bridge.neutralize_high_risk_text(str(x)) for x in (rec_findings.get("open_questions") or [])]
+                summary_text = edge_bridge.neutralize_high_risk_text(str(rec_out.get("summary") or "沙箱补丁提案已处理"))[:300]
+                patch_meta_in = rec_out.get("patch_proposal")
+                patch_diff_txt = str(rec_out.get("patch_diff") or "")
+                if isinstance(patch_meta_in, Mapping) and patch_diff_txt:
+                    p_rel = str(patch_meta_in.get("patch_ref") or f"{AC_RUNS_DIR}/{run_id}.patch.diff")
+                    p_abs = store.engagement_dir(Path(data_dir), eid) / p_rel
+                    p_blob = state_io.put_verified_blob(
+                        Path(data_dir),
+                        blob_namespace=AC_ARTIFACT_BLOB_NS,
+                        blob_key=_artifact_blob_key(eid, p_rel),
+                        raw_bytes=patch_diff_txt.encode("utf-8"),
+                        file_path=p_abs,
+                        content_type="text/x-diff; charset=utf-8",
+                    )
+                    patch_proposal_meta = dict(patch_meta_in)
+                    patch_proposal_meta["patch_ref"] = p_rel
+                    patch_proposal_meta["patch_sha256"] = str(p_blob["sha256"])
+            else:
+                facts_cited = list(rec_findings.get("facts_cited") or [])
+                assumptions = list(rec_findings.get("assumptions") or [])
+                open_questions = list(rec_findings.get("open_questions") or [])
+                summary_text = str(rec_out.get("summary") or "")[:300]
 
     record: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,

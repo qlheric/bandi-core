@@ -669,11 +669,28 @@ def _cmd_apply_pack(args: argparse.Namespace) -> int:
     return 0
 
 
-BANDI_DISPLAY_VERSION = "4.5.0"
+BANDI_DISPLAY_VERSION = "4.5.1"
+
+_PORTAL_ADMIN_SUBCOMMANDS: frozenset[str] = frozenset(
+    {"release", "invite", "evidence", "cr", "go-live-code", "account", "portal-status"}
+)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="bandi", description=f"Bandi FDE 统一启动与现场运维 CLI（v{BANDI_DISPLAY_VERSION}）")
+    grouped_epilog = (
+        "常用命令分组：\n"
+        "  [启动与体检]  up, doctor, autostart\n"
+        "  [交付与验证]  next, discover, radar, deliver, takeover, rework, gate-branch, pack-export, apply-pack, golden, shadow-diff, init-verifier\n"
+        "  [门户与签收]  release, invite, evidence, cr, go-live-code, account, portal-status\n"
+        "  [安全与运维]  egress-policy, workspace-clone, pre-cutover, feedback, review-zone, backup, verify, migrate, restore, fde\n"
+    )
+    parser = argparse.ArgumentParser(
+        prog="bandi",
+        description=f"Bandi FDE 统一启动与现场运维 CLI（v{BANDI_DISPLAY_VERSION}）",
+        epilog=grouped_epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("-V", "--version", action="version", version=f"bandi {BANDI_DISPLAY_VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_up = sub.add_parser("up", help="按小微 solo 或企业 enterprise 预设一键启动 Bandi FDE")
@@ -682,7 +699,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_up.add_argument("--host", default="127.0.0.1")
     p_up.add_argument("--port", type=int, default=18086)
     p_up.add_argument("--workspace", default="", help="可选默认工作区目录（注入 BANDI_ALLOWED_WORKSPACES 与 BANDI_ALLOWED_INTAKE_ROOTS）")
-    p_up.add_argument("--llm-url", default="", help="可选本地/内网 LLM 基址（复用 D-007 安全校验并注入 BANDI_LOCAL_LLM_BASE_URL）")
+    p_up.add_argument("--llm-url", default="", help="可选本地/内网 LLM 基址（通过私有地址安全校验并注入 BANDI_LOCAL_LLM_BASE_URL）")
     p_up.add_argument("--enable-docker", action="store_true", default=False, help="启用容器隔离验真（注入 BANDI_PATCH_DOCKER_VERIFIER=1）")
     p_up.add_argument("--lan", action="store_true", default=False, help="仅限 --portal-only 客户门户非回环安全暴露（强制校验 TLS/Cookie/Host/Origin）")
     p_up.add_argument("--no-open", action="store_true", default=False)
@@ -734,7 +751,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_disc.add_argument("--actor", default="fde-cli@local")
     p_disc.add_argument("--json", action="store_true", default=False)
 
-    p_gold = sub.add_parser("golden", help="黄金回归用例集管理、失败自动编译与非代码试点（懒加载）")
+    p_gold = sub.add_parser("golden", help="黄金回归用例集管理、失败自动沉淀与非代码试点评测")
     p_gold.add_argument("action", choices=("list", "compile", "init-pilot", "import-pilot"))
     p_gold.add_argument("--engagement", default="")
     p_gold.add_argument("--data-dir", default="")
@@ -866,7 +883,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_gb.add_argument("--no-docker", action="store_true", default=False, help="仅跑 Git/冻结/钩子/黑窗检查（跳过容器测试）")
     p_gb.add_argument("--docker-runner", default="")
     p_gb.add_argument("--test-target", action="append", default=[])
-    p_gb.add_argument("--record-evidence", action="store_true", default=False, help="门禁通过后由服务端客观派生 verified_by_runner=true 落盘 Evidence（B-015）")
+    p_gb.add_argument("--record-evidence", action="store_true", default=False, help="门禁通过后由服务端客观派生 verified_by_runner=true 落盘 Evidence")
     p_gb.add_argument("--ac", action="append", default=[], help="搭配 --record-evidence 关联的 AC ID（可重复）")
     p_gb.add_argument("--evidence-id", default="", help="可选显式 Evidence ID（默认自动派生）")
     p_gb.add_argument("--visibility", default="internal", choices=("internal", "client"), help="落盘 Evidence 可见性（默认 internal）")
@@ -909,7 +926,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rz.add_argument("--actor", default="fde-cli@local")
     p_rz.add_argument("--json", action="store_true", default=False)
 
-    p_as = sub.add_parser("autostart", help="无管理员权限跨平台用户级开机自启与脱离 Shell 看门狗（解 D-066）")
+    p_as = sub.add_parser("autostart", help="无管理员权限跨平台用户级开机自启与脱离终端看门狗")
     p_as.add_argument("action", choices=("install", "uninstall", "status", "dry-run", "cleanup-legacy"))
     p_as.add_argument("--role", default="console", choices=("console", "portal"))
     p_as.add_argument("--data-dir", default="")
@@ -935,7 +952,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rd.add_argument("--docs-radar", default="")
     p_rd.add_argument("--json", action="store_true", default=False)
 
-    p_pc = sub.add_parser("pre-cutover", help="查看或签认项目切服前必答门禁卡（D-075/D-078/D-073/D-066）")
+    p_pc = sub.add_parser("pre-cutover", help="查看或签认项目切服前必答门禁卡")
     p_pc.add_argument("action", choices=("show", "set"))
     p_pc.add_argument("--engagement", required=True)
     p_pc.add_argument("--data-dir", default="")
@@ -944,31 +961,53 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_pc.add_argument("--actor", default="fde-cli@local")
     p_pc.add_argument("--json", action="store_true", default=False)
 
-    p_iv = sub.add_parser("init-verifier", help="为目标仓库生成离线非 root 验证镜像 Dockerfile 与 .bandi/verify.json 脚手架（D-008/D-009/D-051）")
+    p_iv = sub.add_parser("init-verifier", help="为目标仓库生成离线非 root 验证镜像 Dockerfile 与 .bandi/verify.json 脚手架")
     p_iv.add_argument("--repo", required=True, help="目标仓库根目录")
     p_iv.add_argument("--image", default="", help="目标 Docker 镜像标签（默认 bandi-verifier:<repo>）")
     p_iv.add_argument("--runner", default="", help="可选显式 runner（pytest/unittest/node_test/npm_test/go_test/cargo_test）")
     p_iv.add_argument("--target", action="append", default=[], help="可选默认测试路径（可重复）")
-    p_iv.add_argument("--tmp-env", action="append", default=[], help="安全容器 /tmp 临时目录环境变量 KEY=/tmp/dir（可重复，D-009）")
+    p_iv.add_argument("--tmp-env", action="append", default=[], help="安全容器 /tmp 临时目录环境变量 KEY=/tmp/dir（可重复）")
     p_iv.add_argument("--write", action="store_true", default=False, help="实际写入 Dockerfile.bandi-verifier 与 .bandi/verify.json（默认只读预览）")
     p_iv.add_argument("--overwrite", action="store_true", default=False, help="允许覆盖已有脚手架文件")
     p_iv.add_argument("--json", action="store_true", default=False)
 
-    p_fde = sub.add_parser("fde", help="转发至班底 FDE 交付主干子命令（懒加载，零全仓导入开销）")
-    p_fde.add_argument("fde_args", nargs=argparse.REMAINDER, help="传给 scripts/fde.py 的子命令与参数")
+    p_rel = sub.add_parser("release", help="客户门户快照预览与显式发布（preview / publish）")
+    p_rel.add_argument("portal_args", nargs=argparse.REMAINDER)
+    p_inv = sub.add_parser("invite", help="客户门户邀请签发、列表与撤销（issue / list / revoke）")
+    p_inv.add_argument("portal_args", nargs=argparse.REMAINDER)
+    p_ev = sub.add_parser("evidence", help="客户门户证据可见性切换（set-visibility）")
+    p_ev.add_argument("portal_args", nargs=argparse.REMAINDER)
+    p_cr = sub.add_parser("cr", help="变更单管理（list / assess / emergency-lead / post-review / draft-for-client）")
+    p_cr.add_argument("portal_args", nargs=argparse.REMAINDER)
+    p_glc = sub.add_parser("go-live-code", help="签发离线上线双签一次性核验码（issue）")
+    p_glc.add_argument("portal_args", nargs=argparse.REMAINDER)
+    p_acc = sub.add_parser("account", help="客户自助续登账号治理（revoke）")
+    p_acc.add_argument("portal_args", nargs=argparse.REMAINDER)
+    p_pst = sub.add_parser("portal-status", help="查看客户门户已发布快照与签收就绪度")
+    p_pst.add_argument("portal_args", nargs=argparse.REMAINDER)
+
+    p_fde = sub.add_parser("fde", help="转发至班底 FDE 交付主干子命令（支持纯安装包运行）")
+    p_fde.add_argument("fde_args", nargs=argparse.REMAINDER, help="传给 FDE 主干 CLI 的子命令与参数")
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in _PORTAL_ADMIN_SUBCOMMANDS:
+        from v2.portal import admin_cli as portal_admin_cli
+
+        mapped = ["status", *raw_argv[1:]] if raw_argv[0] == "portal-status" else raw_argv
+        return int(portal_admin_cli.main(mapped, prog="bandi"))
+
     if raw_argv and raw_argv[0] == "fde":
         repo_root = _detect_repo_root()
-        if repo_root is None or not (repo_root / "scripts" / "fde.py").is_file():
-            print("[bandi fde] 未找到源码仓 scripts/fde.py，请设置 BANDI_REPO_ROOT 指向仓库根目录。", file=sys.stderr)
-            return 2
-        scripts_dir = str(repo_root / "scripts")
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
-        import fde as fde_cli_mod
+        if repo_root is not None and (repo_root / "scripts" / "fde.py").is_file():
+            scripts_dir = str(repo_root / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import fde as fde_cli_mod
 
-        return int(fde_cli_mod.main(raw_argv[1:]))
+            return int(fde_cli_mod.main(raw_argv[1:]))
+        from v2.fde import cli_main as fde_pkg_cli_mod
+
+        return int(fde_pkg_cli_mod.main(raw_argv[1:]))
 
     args = parser.parse_args(raw_argv)
     if args.command == "up":

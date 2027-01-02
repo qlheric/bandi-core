@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from typing import Any, Mapping
+import warnings
 
 DEFAULT_SLA_HOURS = 24
 MAX_TASK_TOKENS = 500_000
@@ -20,14 +21,28 @@ CLOUD_ALLOWED_LEVELS = frozenset({"L1"})
 DATA_LEVEL_RANK = {"L1": 1, "L2": 2, "L3": 3}
 #: 兜底等级：未知/缺失/非法一律按最严处理（fail-closed）。
 STRICTEST_DATA_LEVEL = "L3"
-#: v1.2.0：开启后连无归属标识的旧任务在未定级时也 fail-closed 禁止派发云模型（私有化生产默认开启）。
+#: v4.5.1：无歧义单义开关——开启后关闭历史无归属任务未定级豁免，私有化生产强制按 L3 fail-closed。
+REQUIRE_LOCAL_ONLY_STRICT_ENV = "BANDI_REQUIRE_LOCAL_ONLY_STRICT"
+#: 已弃用双义环境变量（保留 1 版兼容解析；请改用 REQUIRE_LOCAL_ONLY_STRICT_ENV）。
 STRICT_CLOUD_DATA_LEVEL_ENV = "BANDI_STRICT_CLOUD_DATA_LEVEL"
 _TRUTHY_FLAGS = frozenset({"1", "true", "yes", "on"})
 
 
-def is_strict_cloud_policy_enabled() -> bool:
+def is_strict_cloud_policy_enabled(env: Mapping[str, str] | None = None) -> bool:
     """是否已开启严格云端派发数据分级策略（关闭历史无 engagement_id 豁免）。"""
-    return str(os.environ.get(STRICT_CLOUD_DATA_LEVEL_ENV, "")).strip().lower() in _TRUTHY_FLAGS
+    environ = os.environ if env is None else env
+    raw_new = environ.get(REQUIRE_LOCAL_ONLY_STRICT_ENV)
+    if raw_new is not None and str(raw_new).strip():
+        return str(raw_new).strip().lower() in _TRUTHY_FLAGS
+    raw_legacy = environ.get(STRICT_CLOUD_DATA_LEVEL_ENV)
+    if raw_legacy is not None and str(raw_legacy).strip():
+        warnings.warn(
+            f"{STRICT_CLOUD_DATA_LEVEL_ENV} 已弃用，请改用 {REQUIRE_LOCAL_ONLY_STRICT_ENV}",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return str(raw_legacy).strip().lower() in _TRUTHY_FLAGS
+    return False
 
 
 def run_budget() -> dict[str, Any]:

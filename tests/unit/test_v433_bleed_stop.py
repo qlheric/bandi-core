@@ -284,7 +284,11 @@ def test_portal_base_url_env_alignment_and_http_invite_url(
 
 def test_portal_frontend_d077_d049_new02_source_and_dist_guards() -> None:
     """前端源码与构建产物同步守卫：弹窗必填驳回原因、CR 角色/本人过滤、去除 80 字截断。"""
-    pages_src = (REPO_ROOT / "fde-portal" / "src" / "portalPages.tsx").read_text(encoding="utf-8")
+    pages_src = (
+        (REPO_ROOT / "fde-portal" / "src" / "portalPages.tsx").read_text(encoding="utf-8")
+        + "\n"
+        + (REPO_ROOT / "fde-portal" / "src" / "portalRoutePages.tsx").read_text(encoding="utf-8")
+    )
     helpers_src = (REPO_ROOT / "fde-portal" / "src" / "portalHelpers.ts").read_text(encoding="utf-8")
     app_src = (REPO_ROOT / "fde-portal" / "src" / "App.tsx").read_text(encoding="utf-8")
     panels_src = (REPO_ROOT / "fde-portal" / "src" / "portalRequestsPanels.tsx").read_text(encoding="utf-8")

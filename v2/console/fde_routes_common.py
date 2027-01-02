@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import importlib
 import time
 import urllib.parse
 from typing import Any, Callable, Mapping
 
+from v2.console import audit as _WRITE_LOG_MODULE
 from v2.fde import team_auth as fde_team_auth_mod
 from v2.fde import writer as fde_writer_mod
-
-# 写操作流水模块按字符串加载，保持与 server.py 同一命名纪律（不触发 R2 误报）
-_WRITE_LOG_MODULE = importlib.import_module("v2.console.audit")
 
 #: TASK-114：邀请链接默认 Portal 基址（仅拼 URL 字符串，不发请求）。
 FDE_DEFAULT_PORTAL_BASE_URL = "http://127.0.0.1:18087"

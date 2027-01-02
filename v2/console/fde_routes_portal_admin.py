@@ -49,6 +49,8 @@ def serve_portal_publish(handler: Any, engagement_id: str, body: Mapping[str, An
     """`POST /api/fde/engagements/{id}/portal/publish` —— FDE 显式发布客户 Portal 版本。"""
     actor_ctx = _actor_context(handler, require_write=True)
     raw_by = body.get("published_by") if isinstance(body, Mapping) else None
+    raw_expected = body.get("expected_candidate_sha256") if isinstance(body, Mapping) else None
+    expected_sha = str(raw_expected or "").strip().lower()
     published_by = _effective_email(actor_ctx, raw_by, fallback="fde")[:200]
     action = "fde.portal.publish"
     write_log = handler.app.get_write_log()
@@ -61,8 +63,20 @@ def serve_portal_publish(handler: Any, engagement_id: str, body: Mapping[str, An
     started = time.monotonic()
     try:
         snap = portal_snapshots_mod.publish_release(
-            Path(handler.app.data_dir), engagement_id, published_by=published_by, now=None,
+            Path(handler.app.data_dir),
+            engagement_id,
+            published_by=published_by,
+            expected_candidate_sha256=expected_sha,
+            now=None,
         )
+    except portal_snapshots_mod.SnapshotStale:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "snapshot_stale")
+        handler._send_coded_error(
+            409,
+            "snapshot_stale",
+            "预览后的候选快照已发生变化，请刷新预览核对无误后再发布",
+        )
+        return
     except portal_snapshots_mod.SnapshotError as exc:
         handler._finish_write_log(write_log, entry_id, action, started, "error", str(exc))
         if exc.code in ("engagement_missing", "not_found"):

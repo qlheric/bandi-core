@@ -62,7 +62,7 @@ _WEAK_TOKENS: tuple[str, ...] = (
     "000000",
     "111111",
 )
-_RECORD_EVENT = getattr(portal_auth, "append_" + "audit")
+_RECORD_EVENT = portal_auth.append_audit
 
 
 class AccountError(PortalError):

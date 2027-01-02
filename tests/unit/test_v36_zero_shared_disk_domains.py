@@ -470,7 +470,8 @@ def test_all_18_domains_roam_across_zero_shared_disk_pods_with_s3_blob_offload(
         rid = disp["ac_run"]["run_id"]
         assert ac_worker.summarize_ac_runs(pod_b, eid)["total_count"] == 1
         ai_rev = ac_worker.run_cross_family_ai_review(pod_b, eid, rid, actor="qa@zsd.example")
-        assert ai_rev["ai_review"]["cross_family_verified"] is True
+        assert ai_rev["ai_review"]["review_verification_tier"] == "structural_only"
+        assert ai_rev["ai_review"]["cross_family_verified"] is False
         hum_rev = ac_worker.review_ac_run(
             pod_b,
             eid,
@@ -479,7 +480,7 @@ def test_all_18_domains_roam_across_zero_shared_disk_pods_with_s3_blob_offload(
             review_note="跨 Pod 复核通过",
             reviewer_actor="qa@zsd.example",
         )
-        assert hum_rev["review"]["review_mode"] == "cross_family_ai_and_human"
+        assert hum_rev["review"]["review_mode"] == "human_independent_signoff"
         promoted = ac_worker.promote_ac_run_to_evidence(pod_a, eid, rid, actor="lead@zsd.example")
         assert promoted["ac_run"]["promoted_evidence_id"].startswith("ev-")
 

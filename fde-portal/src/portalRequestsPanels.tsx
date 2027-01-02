@@ -12,7 +12,8 @@ import {
   shortSha,
   UPLOAD_STATUS,
 } from './portalHelpers'
-import { Empty, Panel, PortalConfirmDialog, SIGNATURE_MEANING_LABELS, StateChip } from './portalPages'
+import { Empty, Panel, StateChip } from './portalPages'
+import { PortalConfirmDialog, SIGNATURE_MEANING_LABELS } from './portalRoutePages'
 import type { PortalAct } from './portalPages'
 import PortalAccountPanel from './PortalAccountPanel'
 import type { ChangeRequest, CrDraft, Decision, EngagementView, PortalAttestation, PortalUpload, SessionView } from './types'

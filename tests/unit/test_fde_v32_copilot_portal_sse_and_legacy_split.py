@@ -388,7 +388,11 @@ def test_v32_frontend_guided_ux_copilot_sse_and_portal_line_budget() -> None:
     assert "/api/portal/stream" in portal_stream_src
     assert "session_expired" in portal_stream_src
 
-    portal_pages_src = (REPO_ROOT / "fde-portal" / "src" / "portalPages.tsx").read_text(encoding="utf-8")
+    portal_pages_src = (
+        (REPO_ROOT / "fde-portal" / "src" / "portalPages.tsx").read_text(encoding="utf-8")
+        + "\n"
+        + (REPO_ROOT / "fde-portal" / "src" / "portalRoutePages.tsx").read_text(encoding="utf-8")
+    )
     assert "portal-stream-status" in portal_pages_src
     assert "bandi-edge verify-bundle" in portal_pages_src
 

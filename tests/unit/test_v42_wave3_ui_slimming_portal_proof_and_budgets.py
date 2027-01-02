@@ -106,12 +106,14 @@ def test_v42_openapi_version_and_showcase_offline_purity(tmp_path: Path) -> None
     fde_app = fde_http_app.FdeApp(data_dir=tmp_path)
     asgi = fde_asgi_app.create_asgi_app(fde_app, portal_only=False)
     schema = asgi.openapi()
-    assert schema["info"]["version"] in ("4.2.0", "4.3.0", "4.4.0", "4.5.0")
+    from v2 import bandi_cli
+
+    assert schema["info"]["version"] == bandi_cli.BANDI_DISPLAY_VERSION
 
     ext_url_re = re.compile(r"""(?:href|src)\s*=\s*["']https?://""", re.IGNORECASE)
     for rel in ("docs/showcase/index.html", "docs/showcase/architecture.html"):
         html = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert ("v4.2.0" in html or "v4.3.0" in html or "v4.4.0" in html or "v4.5.0" in html), f"{rel} 版本未同步"
+        assert ("v4.2." in html or "v4.3." in html or "v4.4." in html or "v4.5." in html), f"{rel} 版本未同步"
         assert ext_url_re.search(html) is None, f"{rel} 存在禁止的外部 http(s) 资源链接"
 
 

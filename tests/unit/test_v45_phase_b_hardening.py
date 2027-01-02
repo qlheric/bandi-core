@@ -664,13 +664,13 @@ def test_b001_b002_b004_b006_b008_and_frontend_structural_guards(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """P3 全家桶：统一版本常量、sqlite:////tmp 白名单、eng create --activate、DP-02-PII 精确行号与双前端源码守卫。"""
-    # B-001 & B-006：版本号统一 4.5.0
-    assert bandi_cli.BANDI_DISPLAY_VERSION == "4.5.0"
+    # B-001 & B-006：版本号统一 4.5.1
+    assert bandi_cli.BANDI_DISPLAY_VERSION == "4.5.1"
     server_entry_src = (REPO_ROOT / "v2" / "fde" / "server_entry.py").read_text(encoding="utf-8")
     assert "v4.3 现代 ASGI 运行时" not in server_entry_src
     assert "BANDI_DISPLAY_VERSION" in server_entry_src
     asgi_src = (REPO_ROOT / "v2" / "fde" / "asgi_app.py").read_text(encoding="utf-8")
-    assert 'version="4.5.0"' in asgi_src
+    assert 'version="4.5.1"' in asgi_src
 
     # B-002：放行 sqlite:////tmp/...，拒绝宿主机路径与含 ..
     ok_env = patch_docker_runner.validate_container_tmp_env({"TEST_DATABASE_URL": "sqlite:////tmp/app/test.db"})
@@ -729,7 +729,7 @@ def test_b001_b002_b004_b006_b008_and_frontend_structural_guards(
 
     # B-011 / B-013 / B-014 / B-016 / B-017 双前端源码结构守卫
     admin_view = (REPO_ROOT / "fde-ui" / "src" / "views" / "AdminView.tsx").read_text(encoding="utf-8")
-    assert 'testId="panel-pre-cutover"' in admin_view and "getPreCutoverChecklist" in admin_view
+    assert 'data-testid="panel-pre-cutover"' in admin_view and "getPreCutoverChecklist" in admin_view and "savePreCutoverChecklist" in admin_view
     rel_panel = (REPO_ROOT / "fde-ui" / "src" / "components" / "ReleasePanel.tsx").read_text(encoding="utf-8")
     assert "release-stale-client-evidence-warn" in rel_panel
     ui_css = (REPO_ROOT / "fde-ui" / "src" / "styles.css").read_text(encoding="utf-8")
@@ -738,5 +738,9 @@ def test_b001_b002_b004_b006_b008_and_frontend_structural_guards(
     assert "whiteSpace: 'nowrap'" in boss_extras
     assert "portal-honesty-self-declared-note" in boss_extras
     assert "portal-honesty-tech-counts" in boss_extras
-    portal_pages = (REPO_ROOT / "fde-portal" / "src" / "portalPages.tsx").read_text(encoding="utf-8")
+    portal_pages = (
+        (REPO_ROOT / "fde-portal" / "src" / "portalPages.tsx").read_text(encoding="utf-8")
+        + "\n"
+        + (REPO_ROOT / "fde-portal" / "src" / "portalRoutePages.tsx").read_text(encoding="utf-8")
+    )
     assert "data-full-sha256" in portal_pages

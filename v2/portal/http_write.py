@@ -50,6 +50,7 @@ def is_write_route(parts: list[str]) -> bool:
             ["auth", "logout"],
             ["change-requests"],
             ["approvals", "ac"],
+            ["ac-approvals", "batch"],
             ["approvals", "go-live"],
             ["otp", "go-live"],
             ["uploads"],
@@ -148,6 +149,8 @@ def _dispatch_write_route(
         _route_milestone_decide(handler, data_dir, session, parts[1], body)
     elif parts == ["approvals", "ac"]:
         _route_ac(handler, data_dir, session, body)
+    elif parts == ["ac-approvals", "batch"]:
+        _route_ac_batch(handler, data_dir, session, body)
     elif parts == ["otp", "go-live"]:
         _route_otp(api, handler, data_dir, session, body)
     elif parts == ["approvals", "go-live"]:
@@ -411,6 +414,47 @@ def _route_ac(handler: Any, data_dir: Path, session: Session, body: Mapping[str,
         {
             "approval": portal_http_read.approval_view(rec, names),
             "status": portal_http_read.ac_status(records, rec.snapshot_sha256, names),
+        },
+    )
+
+
+def _route_ac_batch(handler: Any, data_dir: Path, session: Session, body: Mapping[str, Any]) -> None:
+    raw_decisions = body.get("decisions")
+    if not isinstance(raw_decisions, list) or not raw_decisions:
+        raise HttpError(400, "invalid", "decisions 必须是非空数组")
+    expected_sha = str(body.get("expected_snapshot_sha256") or body.get("snapshot_sha256") or "").strip().lower()
+    raw_ack = body.get("honesty_gaps_acknowledged", False)
+    if not isinstance(raw_ack, bool):
+        raise HttpError(400, "invalid", "honesty_gaps_acknowledged 必须是布尔值")
+    bound_signer_name = (session.name or "").strip() or session.email.split("@", 1)[0]
+    recs = portal_approvals.approve_ac_batch(
+        data_dir,
+        engagement_id=session.engagement_id,
+        decisions=raw_decisions,
+        actor_email=session.email,
+        actor_role=session.role,
+        expected_snapshot_sha256=expected_sha,
+        honesty_gaps_acknowledged=raw_ack,
+        signer_display_name=bound_signer_name,
+    )
+    portal_notifier.notify_portal_action(
+        engagement_id=session.engagement_id,
+        action="ac_batch_signoff",
+        object_id=f"batch:{len(recs)}",
+        result="recorded",
+        actor_role=session.role,
+    )
+    names = portal_http_read.display_names(data_dir, session.engagement_id)
+    snap = portal_snapshots.published_snapshot(data_dir, session.engagement_id)
+    statuses = portal_http_read.ac_statuses(data_dir, session.engagement_id, expected_sha, names, current_snap=snap)
+    _json(
+        handler,
+        200,
+        {
+            "ok": True,
+            "snapshot_sha256": expected_sha,
+            "approvals": [portal_http_read.approval_view(r, names) for r in recs],
+            "ac_statuses": statuses,
         },
     )
 

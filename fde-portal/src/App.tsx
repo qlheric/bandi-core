@@ -6,16 +6,16 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import * as api from './api'
 import { usePortalStream } from './usePortalStream'
 import { approvalRoleLabel, computeNextStep, computeTodos, derivePortalMetrics, GO_LIVE_STATE, roleLabel } from './portalHelpers'
-import { AcRow, Empty, ErrorPanel, EvidencePage, GoLiveSteps, GovernanceAttestationCard, LoadingPanel, OtpCountdown, OverviewSummaryCards, Panel, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, SignatureMeaningField, Splash, StateChip } from './portalPages'
+import { Empty, ErrorPanel, GovernanceAttestationCard, LoadingPanel, OverviewSummaryCards, Panel, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, Splash } from './portalPages'
 import type { PortalAct } from './portalPages'
 import type { EngagementView, PageKey, PortalAttestation, SessionView } from './types'
 
 const PortalGateSplash = lazy(() => import('./PortalAuthGate').then((m) => ({ default: m.PortalGateSplash })))
 const RequestsSecondaryPanels = lazy(() => import('./portalRequestsPanels').then((m) => ({ default: m.RequestsSecondaryPanels })))
-const GoLiveRejectBox = lazy(() => import('./portalRequestsPanels').then((m) => ({ default: m.GoLiveRejectBox })))
-const ArdDocumentCard = lazy(() => import('./portalRequestsPanels').then((m) => ({ default: m.ArdDocumentCard })))
-const OfflineGoLiveForm = lazy(() => import('./PortalAccountPanel').then((m) => ({ default: m.OfflineGoLiveForm })))
 const PortalBossExtras = lazy(() => import('./PortalBossExtras'))
+const RequirementsPage = lazy(() => import('./portalRoutePages').then((m) => ({ default: m.RequirementsPage })))
+const EvidencePage = lazy(() => import('./portalRoutePages').then((m) => ({ default: m.EvidencePage })))
+const GoLiveZone = lazy(() => import('./portalRoutePages').then((m) => ({ default: m.GoLiveZone })))
 
 const PAGES: Array<{ key: PageKey; titleZh: string; label: string; code: string }> = [
   { key: 'overview', titleZh: '项目概览', label: 'Overview', code: '01' },
@@ -50,7 +50,12 @@ type Boot =
 
 const DENIED_MESSAGE = '验收链接无效或已过期，请联系交付顾问重新发送'
 const NEED_INVITE_MESSAGE = '客户验收页面按“一项目一邀请”独立开放，请打开交付顾问发给您的专属验收链接，或在下方粘贴专属验收链接或邀请码进入。'
-// 兼容历史静态契约锚点（旧拒绝文案仅留注释，不再展示）：邀请链接无效/已过期，请联系 FDE 重发
+
+type AttestationState =
+  | { status: 'loading'; data: null; error: '' }
+  | { status: 'loaded'; data: PortalAttestation; error: '' }
+  | { status: 'not_supported'; data: null; error: '' }
+  | { status: 'fetch_error'; data: null; error: string }
 
 function takeInviteToken(): string {
   const url = new URL(window.location.href)
@@ -160,7 +165,12 @@ function Portal({
   onSessionExpired: () => void
 }) {
   const [view, setView] = useState<EngagementView | null>(null)
-  const [attestation, setAttestation] = useState<PortalAttestation | null>(null)
+  const [attestationState, setAttestationState] = useState<AttestationState>({
+    status: 'loading',
+    data: null,
+    error: '',
+  })
+  const [hasRemoteUpdate, setHasRemoteUpdate] = useState(false)
   const [logoutBusy, setLogoutBusy] = useState(false)
   const [logoutError, setLogoutError] = useState('')
   const [loadError, setLoadError] = useState('')
@@ -171,12 +181,22 @@ function Portal({
   const reload = useCallback(async () => {
     setLoading(true)
     try {
-      const [v, attRes] = await Promise.all([
+      const [v, attSettled] = await Promise.all([
         api.getEngagement(),
-        api.getAttestation().catch(() => null),
+        api
+          .getAttestation()
+          .then((data): AttestationState =>
+            data ? { status: 'loaded', data, error: '' } : { status: 'not_supported', data: null, error: '' },
+          )
+          .catch((attErr): AttestationState => ({
+            status: 'fetch_error',
+            data: null,
+            error: errorText(attErr),
+          })),
       ])
       setView(v)
-      setAttestation(attRes)
+      setAttestationState(attSettled)
+      setHasRemoteUpdate(false)
       setLoadError('')
     } catch (err) {
       if (err instanceof api.PortalApiError && (err.status === 401 || err.code === 'unauthenticated' || err.code === 'session_changed')) {
@@ -193,9 +213,12 @@ function Portal({
   useEffect(() => {
     void reload()
   }, [reload])
+  // SSE 收到新快照通知时绝不静默整页重载清光表单，改为非阻断提示条由客户点击刷新核对
   const streamState = usePortalStream(true, () => {
-    void reload()
+    setHasRemoteUpdate(true)
   })
+  const attestation = attestationState.status === 'loaded' ? attestationState.data : null
+  const signoffBlocked = attestationState.status === 'fetch_error'
 
   const notify = useCallback((kind: 'ok' | 'bad', text: string) => {
     setFlash({ kind, text })
@@ -264,17 +287,56 @@ function Portal({
 
         <PortalFlashToast flash={flash} onClose={() => setFlash(null)} />
 
+        {hasRemoteUpdate && (
+          <div className="flash" role="status" data-testid="portal-sse-update-banner" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+            <span>交付顾问刚发布了新版快照或审批状态已更新，当前页面未自动清空您正在填写的内容。</span>
+            <button type="button" className="btn btn-ghost" onClick={() => void reload()} data-testid="portal-sse-refresh-btn">
+              刷新核对最新版
+            </button>
+          </div>
+        )}
+
+        {attestationState.status === 'fetch_error' && (
+          <div className="flash is-bad" role="alert" data-testid="portal-attestation-error-card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+            <span>
+              <strong>暂无法核实环境真伪披露：</strong>
+              {attestationState.error}。为避免在未核实测试缺口前误签，当前已临时禁止提交最终签认，请重试加载。
+            </span>
+            <button type="button" className="btn btn-ghost" onClick={() => void reload()} data-testid="portal-attestation-retry-btn">
+              重试加载披露
+            </button>
+          </div>
+        )}
+
         {loadError && !view && <ErrorPanel text={loadError} onRetry={() => void reload()} />}
         {!view && !loadError && <LoadingPanel />}
         {view && (
           <PortalPageFrame pageKey={page}>
             {loadError && <div className="flash is-bad">{loadError}</div>}
             {page === 'overview' && <OverviewPage view={view} session={session} attestation={attestation} act={act} />}
-            {page === 'requirements' && <RequirementsPage view={view} session={session} act={act} />}
-            {page === 'evidence' && <EvidencePage view={view} />}
+            {page === 'requirements' && (
+              <Suspense fallback={<LoadingPanel />}>
+                <RequirementsPage view={view} session={session} act={act} signoffBlocked={signoffBlocked} />
+              </Suspense>
+            )}
+            {page === 'evidence' && (
+              <Suspense fallback={<LoadingPanel />}>
+                <EvidencePage view={view} />
+              </Suspense>
+            )}
             {page === 'requests' && (
               <div className="grid">
-                <GoLiveZone view={view} session={session} attestation={attestation} reload={reload} act={act} />
+                <Suspense fallback={<LoadingPanel />}>
+                  <GoLiveZone
+                    view={view}
+                    session={session}
+                    attestation={attestation}
+                    signoffBlocked={signoffBlocked}
+                    reload={reload}
+                    act={act}
+                    errorText={errorText}
+                  />
+                </Suspense>
                 <Suspense fallback={<LoadingPanel />}><RequestsSecondaryPanels view={view} session={session} attestation={attestation} act={act} notify={notify} reload={reload} /></Suspense>
               </div>
             )}
@@ -301,9 +363,6 @@ function OverviewPage({
   const stepIdx = view.lifecycle?.customer_index ?? -1
   return (
     <div className="grid">
-      <Suspense fallback={null}>
-        <PortalBossExtras view={view} session={session} attestation={attestation} act={act} />
-      </Suspense>
       <Panel title="交付阶段" code="STG">
         {steps.length ? (
           <ol className="stagebar" style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}>
@@ -330,202 +389,10 @@ function OverviewPage({
         todoList={computeTodos(view, session, d)}
         goLiveStateLabel={(st) => GO_LIVE_STATE[st] || st}
       />
+      <Suspense fallback={null}>
+        <PortalBossExtras view={view} session={session} attestation={attestation} act={act} />
+      </Suspense>
       <GovernanceAttestationCard attestation={attestation} />
     </div>
-  )
-}
-
-function RequirementsPage({ view, session, act }: { view: EngagementView; session: SessionView; act: PortalAct }) {
-  const ard = view.ard
-  const isApprover = session.role === 'client_approver'
-  const statuses = view.approvals?.ac_statuses || {}
-
-  if (!ard) {
-    return (
-      <Panel title="需求文档（ARD）" code="ARD">
-        <Empty text="交付顾问尚未发布需求文档" />
-      </Panel>
-    )
-  }
-
-  return (
-    <div className="grid">
-      <Suspense fallback={null}><ArdDocumentCard ard={ard} /></Suspense>
-      <Panel
-        title="验收标准（AC）"
-        code="AC"
-        aside={<span className="mono small dim">{isApprover ? '你可以批准 / 驳回' : '只读（Reviewer）'}</span>}
-      >
-        {view.acceptance.length === 0 ? (
-          <Empty text="尚无验收标准" />
-        ) : (
-          <div className="ac-list">
-            {view.acceptance.map((ac) => (
-              <AcRow
-                key={ac.ac_id}
-                acId={ac.ac_id}
-                statement={ac.statement}
-                verification={ac.verification}
-                status={statuses[ac.ac_id]}
-                canDecide={isApprover}
-                signerName={session.name || session.email}
-                act={act}
-                snapshotSha={view.snapshot_sha256}
-                onDecide={(acId, snapshotSha, decision, comment, chosenMeaning, signer) =>
-                  api.decideAc(acId, snapshotSha, decision, comment, chosenMeaning, signer)
-                }
-              />
-            ))}
-          </div>
-        )}
-      </Panel>
-    </div>
-  )
-}
-
-function GoLiveZone({ view, session, attestation, reload, act }: { view: EngagementView; session: SessionView; attestation: PortalAttestation | null; reload: () => Promise<void>; act: PortalAct }) {
-  const gl = view.approvals?.go_live
-  const isApprover = session.role === 'client_approver'
-  const myStep = session.approval_role
-  const myTurn =
-    !!gl &&
-    (((gl.state === 'pending_business' || gl.state === 'outdated') && myStep === 'business') ||
-      (gl.state === 'pending_risk' && myStep === 'risk'))
-  const smtpReady = Boolean(view.smtp_ready)
-
-  const [challengeId, setChallengeId] = useState('')
-  const [otpCode, setOtpCode] = useState('')
-  const [goLiveMeaning, setGoLiveMeaning] = useState(() => (myStep === 'risk' ? 'risk_signoff' : 'approval'))
-  const [otpNote, setOtpNote] = useState('')
-  const [otpError, setOtpError] = useState('')
-  const [otpExpiresAt, setOtpExpiresAt] = useState<number | null>(null)
-  const [sending, setSending] = useState(false)
-  const [approving, setApproving] = useState(false)
-  const otpInputRef = useRef<HTMLInputElement>(null)
-
-  useEffect(() => {
-    setChallengeId('')
-    setOtpCode('')
-    setOtpNote('')
-    setOtpError('')
-    setOtpExpiresAt(null)
-    setSending(false)
-    setApproving(false)
-  }, [view.snapshot_sha256, session.email, session.approval_role, view.smtp_ready])
-
-  useEffect(() => {
-    if (challengeId) otpInputRef.current?.focus()
-  }, [challengeId])
-
-  const sendOtp = async () => {
-    if (sending || approving) return
-    setSending(true)
-    setOtpError('')
-    setOtpNote('')
-    try {
-      const res = await api.requestGoLiveOtp(view.snapshot_sha256)
-      const cid = res && typeof res.challenge_id === 'string' ? res.challenge_id : ''
-      if (!cid) {
-        setChallengeId('')
-        setOtpExpiresAt(null)
-        setOtpError('验证码申请失败：服务端未返回 challenge（otp_challenge_missing）')
-        return
-      }
-      setChallengeId(cid)
-      setOtpCode('')
-      setOtpExpiresAt(Date.now() + 10 * 60 * 1000)
-      setOtpNote('验证码已发送，请查收邮箱（10 分钟内有效）')
-      otpInputRef.current?.focus()
-    } catch (err) {
-      setChallengeId('')
-      setOtpExpiresAt(null)
-      setOtpError(`发送验证码失败：${errorText(err)}`)
-    } finally {
-      setSending(false)
-    }
-  }
-
-  const approve = async () => {
-    if (approving || sending || !challengeId || !api.isOtpCode(otpCode)) return
-    setApproving(true)
-    setOtpError('')
-    setOtpNote('')
-    try {
-      await api.decideGoLive(view.snapshot_sha256, 'approved', '', challengeId, otpCode, goLiveMeaning, session.name || session.email)
-      setChallengeId('')
-      setOtpCode('')
-      setOtpExpiresAt(null)
-      await reload()
-    } catch (err) {
-      setOtpError(`批准失败：${errorText(err)}`)
-      if (err instanceof api.PortalApiError && err.code === 'snapshot_stale') await reload()
-    } finally {
-      setApproving(false)
-    }
-  }
-
-  return (
-    <Panel title="Go-Live 批准" code="GOL" aside={gl && <StateChip state={gl.state} label={GO_LIVE_STATE[gl.state] || gl.state} />}>
-      {!gl ? <Empty text="暂无 Go-Live 信息" /> : <GoLiveSteps gl={gl} />}
-      {gl && gl.approved_by.length > 0 && <div className="mono small dim">已批准：{gl.approved_by.join(' → ')}</div>}
-      <div className="gl-action">
-        {!isApprover && <div className="dim small">Reviewer 无 Go-Live 批准权限。</div>}
-        {isApprover && !myStep && <div className="dim small">你的邀请未分配 Go-Live 双签身份（业务 / 风险）。</div>}
-        {isApprover && myStep && !myTurn && (
-          <div className="dim small">
-            当前不是你的批准步骤。
-            {!smtpReady && gl?.state === 'pending_business' && myStep === 'risk'
-              ? '（待业务方批准完成后，可直接使用预签的离线核验码或已绑定 TOTP 完成风险批准）'
-              : ''}
-          </div>
-        )}
-        {isApprover && myStep && !smtpReady && myTurn && (
-          <div data-testid="golive-offline-inline-host">
-            <div className="dim small" style={{ marginBottom: 8 }}>
-              邮箱 OTP 通道未配置，已自动切换为无公网离线 Go-Live 双签通道（支持 FDE 一次性离线核验码或已绑定离线 TOTP）：
-            </div>
-            <Suspense fallback={<LoadingPanel />}>
-              <OfflineGoLiveForm view={view} session={session} attestation={attestation} act={act} />
-            </Suspense>
-          </div>
-        )}
-        {isApprover && myStep && smtpReady && myTurn && (
-          <div className="otp-flow">
-            <div className="btn-row">
-              <button type="button" className="btn" disabled={sending || approving} onClick={() => void sendOtp()}>
-                {sending ? '发送中…' : challengeId ? '重新发送邮箱验证码' : '发送邮箱验证码'}
-              </button>
-            </div>
-            {otpNote && <div className="dim small" role="status">{otpNote}</div>}
-            {challengeId && <OtpCountdown expiresAt={otpExpiresAt} />}
-            <label className="otp-input">
-              <span className="mono small dim">邮箱验证码（6 位数字）</span>
-              <input
-                ref={otpInputRef}
-                className="input"
-                type="password"
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                placeholder="6 位数字"
-                maxLength={6}
-                value={otpCode}
-                disabled={approving}
-                onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-              />
-            </label>
-            <SignatureMeaningField value={goLiveMeaning} onChange={setGoLiveMeaning} signerName={session.name || session.email} disabled={approving} />
-            <div className="btn-row">
-              <button type="button" className="btn btn-ok" disabled={approving || sending || !challengeId || !api.isOtpCode(otpCode)} onClick={() => void approve()}>
-                {approving ? '批准中…' : `以${approvalRoleLabel(myStep)}身份批准 Go-Live`}
-              </button>
-            </div>
-            {!challengeId && <div className="dim small">请先发送验证码并查收邮箱，再输入验证码完成批准。</div>}
-            {otpError && <div className="warn small" role="alert">{otpError}</div>}
-          </div>
-        )}
-        {isApprover && myStep && myTurn && <Suspense fallback={null}><GoLiveRejectBox snapshotSha={view.snapshot_sha256} stepLabel={approvalRoleLabel(myStep)} act={act} /></Suspense>}
-        <div className="dim small">说明：本门户提供 21 CFR Part 11 §11.50 签名含义与三要素显现技术控制，须配合甲方 QMS SOP 使用，不构成法定监管认证。</div>
-      </div>
-    </Panel>
   )
 }

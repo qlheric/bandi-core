@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 from typing import Any, Mapping
 import urllib.parse
+import warnings
 
 from . import events as fde_events
 from . import plugin_mount
@@ -27,6 +28,9 @@ from .fs_lock import process_file_lock
 
 SCHEMA_VERSION = "1.0"
 EGRESS_POLICY_FILENAME = "egress-policy.json"
+ALLOW_APPROVED_CLOUD_L1_ENV = "BANDI_ALLOW_APPROVED_CLOUD_L1"
+REQUIRE_LOCAL_ONLY_STRICT_ENV = "BANDI_REQUIRE_LOCAL_ONLY_STRICT"
+#: 已弃用双义环境变量（保留 1 版兼容解析并输出弃用告警；请改用 ALLOW_APPROVED_CLOUD_L1_ENV）。
 STRICT_CLOUD_DATA_LEVEL_ENV = "BANDI_STRICT_CLOUD_DATA_LEVEL"
 
 EGRESS_POLICIES: tuple[str, ...] = (
@@ -50,9 +54,9 @@ ZDR_RETENTION_DISCLAIMER = (
 )
 
 _DENY_ENV_VALUES: frozenset[str] = frozenset(
-    {"0", "FALSE", "OFF", "NONE", "DENY", "DENY_ALL", "LOCAL_ONLY", "L0"}
+    {"0", "FALSE", "OFF", "NO", "NONE", "DENY", "DENY_ALL", "LOCAL_ONLY", "L0"}
 )
-_ALLOW_ENV_VALUES: frozenset[str] = frozenset({"L1", "1", "TRUE", "STRICT"})
+_ALLOW_ENV_VALUES: frozenset[str] = frozenset({"L1", "1", "TRUE", "YES", "ON", "STRICT"})
 _VALID_DATA_LEVELS: frozenset[str] = frozenset({"L1", "L2", "L3"})
 
 
@@ -272,11 +276,30 @@ def save_egress_policy(
 
 def _env_blocks_cloud(env: Mapping[str, str] | None) -> tuple[bool, str]:
     environ = os.environ if env is None else env
-    raw = str(environ.get(STRICT_CLOUD_DATA_LEVEL_ENV, "L1") or "L1").strip().upper()
-    if raw in _DENY_ENV_VALUES:
-        return True, f"环境开关 {STRICT_CLOUD_DATA_LEVEL_ENV}={raw} 已关闭所有非本地出站通道"
-    if raw not in _ALLOW_ENV_VALUES:
-        return True, f"环境开关 {STRICT_CLOUD_DATA_LEVEL_ENV}={raw} 非法，fail-closed 阻断非本地出站"
+    # 优先读取无歧义单义开关 BANDI_ALLOW_APPROVED_CLOUD_L1
+    raw_allow = environ.get(ALLOW_APPROVED_CLOUD_L1_ENV)
+    if raw_allow is not None and str(raw_allow).strip():
+        norm = str(raw_allow).strip().upper()
+        if norm in _DENY_ENV_VALUES:
+            return True, f"环境开关 {ALLOW_APPROVED_CLOUD_L1_ENV}={norm} 已全局关闭非本地出站通道"
+        if norm in _ALLOW_ENV_VALUES:
+            return False, ""
+        return True, f"环境开关 {ALLOW_APPROVED_CLOUD_L1_ENV}={norm} 非法，fail-closed 阻断非本地出站"
+
+    # 未配置新开关时，仅对显式配置的旧双义变量保留 1 版兼容并告警（不再与 policy.py 反向打架）
+    raw_legacy = environ.get(STRICT_CLOUD_DATA_LEVEL_ENV)
+    if raw_legacy is not None and str(raw_legacy).strip():
+        warnings.warn(
+            f"{STRICT_CLOUD_DATA_LEVEL_ENV} 已弃用（跨模块语义歧义），请改用 "
+            f"{ALLOW_APPROVED_CLOUD_L1_ENV} 与 {REQUIRE_LOCAL_ONLY_STRICT_ENV}",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        raw = str(raw_legacy).strip().upper()
+        if raw in _DENY_ENV_VALUES:
+            return True, f"兼容环境开关 {STRICT_CLOUD_DATA_LEVEL_ENV}={raw} 已关闭所有非本地出站通道"
+        if raw not in _ALLOW_ENV_VALUES:
+            return True, f"兼容环境开关 {STRICT_CLOUD_DATA_LEVEL_ENV}={raw} 非法，fail-closed 阻断非本地出站"
     return False, ""
 
 
@@ -473,6 +496,8 @@ def enforce_egress(
 __all__ = [
     "SCHEMA_VERSION",
     "EGRESS_POLICY_FILENAME",
+    "ALLOW_APPROVED_CLOUD_L1_ENV",
+    "REQUIRE_LOCAL_ONLY_STRICT_ENV",
     "STRICT_CLOUD_DATA_LEVEL_ENV",
     "EGRESS_POLICIES",
     "EGRESS_CHANNELS",

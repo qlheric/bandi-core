@@ -25,7 +25,7 @@ SCHEMA_VERSION = "1.0"
 REGISTRY_FILENAME = "clause-registry.json"
 MAX_CLAUSES = 120
 _CLAUSE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
-_RECORD_EVENT = getattr(portal_auth, "append_" + "audit")
+_RECORD_EVENT = portal_auth.append_audit
 
 
 class ClauseRegistryError(ValueError):

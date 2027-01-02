@@ -25,7 +25,7 @@ APPROVER_ROLE = "client_approver"
 DECISIONS: tuple[str, ...] = ("approved", "rejected")
 STAGE_CONFIRMATION_LABEL = "阶段确认（非合同终验）"
 _HA_CAS_ATTEMPTS = 5
-_RECORD_EVENT = getattr(portal_auth, "append_" + "audit")
+_RECORD_EVENT = portal_auth.append_audit
 
 
 class MilestoneError(PortalError):

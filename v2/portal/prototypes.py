@@ -45,7 +45,7 @@ _RAW_DANGEROUS_RE = re.compile(
     r"<\s*(?:script|iframe|object|embed|applet|meta|link|base|form|frame|frameset)\b|\bon[a-z]{2,24}\s*=|\bsrcdoc\s*=",
     re.IGNORECASE,
 )
-_RECORD_EVENT = getattr(portal_auth, "append_" + "audit")
+_RECORD_EVENT = portal_auth.append_audit
 
 
 class PrototypeError(PortalError):

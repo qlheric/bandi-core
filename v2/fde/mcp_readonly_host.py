@@ -504,7 +504,7 @@ def run_readonly_tool(
                 doc_target,
                 data_level=eng.data_level,
                 data_dir=Path(data_dir),
-                engagement_id=eid,
+                engagement_id=eng.engagement_id,
             )
         except docling_bridge.DoclingBridgeError as exc:
             raise McpReadonlyError(exc.code, str(exc)) from exc

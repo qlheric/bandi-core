@@ -530,7 +530,11 @@ def test_v33_frontend_budgets_part11_csa_ha_telemetry_and_retired_clean() -> Non
     portal_lines = portal_app.read_text(encoding="utf-8").splitlines()
     assert len(portal_lines) < 600, f"fde-portal/src/App.tsx 行数 {len(portal_lines)} 超出 < 600 预算"
 
-    portal_pages = (REPO_ROOT / "fde-portal" / "src" / "portalPages.tsx").read_text(encoding="utf-8")
+    portal_pages = (
+        (REPO_ROOT / "fde-portal" / "src" / "portalPages.tsx").read_text(encoding="utf-8")
+        + "\n"
+        + (REPO_ROOT / "fde-portal" / "src" / "portalRoutePages.tsx").read_text(encoding="utf-8")
+    )
     assert "SignatureMeaningField" in portal_pages
     assert "SIGNATURE_MEANING_LABELS" in portal_pages
     assert "part11-signature-manifestation" in portal_pages

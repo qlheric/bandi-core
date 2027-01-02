@@ -14,17 +14,24 @@ import {
   redeemLoopbackBootstrap,
   registerTokenPrompt,
   setConsoleToken,
-} from './api'
-import type { TokenPromptReason } from './api'
+} from './api/core'
+import type { TokenPromptReason } from './api/core'
 import { ClockBadge } from './components/ClockBadge'
-import { CommandPalette } from './components/CommandPalette'
 import { resolveViewMeta, type UiMode, type ViewMetaCopy } from './copy/plainLanguage'
 import type { ViewKey } from './components/CommandPalette'
-import { NextActionBar } from './components/NextActionBar'
 import type { TargetView } from './components/NextActionBar'
-import { TokenAuthModal } from './components/TokenAuthModal'
 import { ToastHost } from './components/ToastHost'
 import type { ToastItem } from './components/ToastHost'
+
+const NextActionBar = lazy(() =>
+  import('./components/NextActionBar').then((mod) => ({ default: mod.NextActionBar })),
+)
+const CommandPalette = lazy(() =>
+  import('./components/CommandPalette').then((mod) => ({ default: mod.CommandPalette })),
+)
+const TokenAuthModal = lazy(() =>
+  import('./components/TokenAuthModal').then((mod) => ({ default: mod.TokenAuthModal })),
+)
 import { SlidingIndicator } from './motion/SlidingIndicator'
 import { MOTION_VARIANTS } from './motion/tokens'
 import {
@@ -781,25 +788,33 @@ function App() {
         </Suspense>
       )}
 
-      <CommandPalette
-        open={paletteOpen}
-        items={items}
-        selectedId={railTargetId}
-        theme={theme}
-        onClose={() => setPaletteOpen(false)}
-        onNavigate={(id, next) => go(id, next)}
-        onToggleTheme={() => setTheme((prev) => (prev === 'metallic' ? 'dark' : 'metallic'))}
-        onOpenAuth={() => openAuthModal()}
-      />
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen}
+            items={items}
+            selectedId={railTargetId}
+            theme={theme}
+            onClose={() => setPaletteOpen(false)}
+            onNavigate={(id, next) => go(id, next)}
+            onToggleTheme={() => setTheme((prev) => (prev === 'metallic' ? 'dark' : 'metallic'))}
+            onOpenAuth={() => openAuthModal()}
+          />
+        </Suspense>
+      )}
 
-      <TokenAuthModal
-        open={authModalOpen}
-        hasStoredToken={hasToken}
-        notice={authNotice}
-        onSubmit={handleAuthSubmit}
-        onClear={handleAuthClear}
-        onDismiss={handleAuthDismiss}
-      />
+      {authModalOpen && (
+        <Suspense fallback={null}>
+          <TokenAuthModal
+            open={authModalOpen}
+            hasStoredToken={hasToken}
+            notice={authNotice}
+            onSubmit={handleAuthSubmit}
+            onClear={handleAuthClear}
+            onDismiss={handleAuthDismiss}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

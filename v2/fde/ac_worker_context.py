@@ -264,6 +264,8 @@ def _ai_review_core(ai_review: Mapping[str, Any]) -> dict[str, Any]:
         "findings": list(ai_review.get("findings") or []),
         "risks": list(ai_review.get("risks") or []),
     }
+    if ai_review.get("review_verification_tier"):
+        core["review_verification_tier"] = str(ai_review.get("review_verification_tier") or "")
     if ai_review.get("binding_schema_version") or ai_review.get("rubric_binding") is not None:
         core["binding_schema_version"] = str(ai_review.get("binding_schema_version") or "")
         core["rubric_binding"] = ai_review.get("rubric_binding")

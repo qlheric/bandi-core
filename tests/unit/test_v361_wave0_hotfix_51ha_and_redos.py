@@ -261,7 +261,8 @@ def test_ha_single_tx_signoffs_atomic_and_zero_orphan_events_on_version_conflict
     )
     run_id = run_res["ac_run"]["run_id"]
     ai_res = ac_worker.run_cross_family_ai_review(data_dir, "eng-tx", run_id, actor="builder@corp.com")
-    assert ai_res["ai_review"]["cross_family_verified"] is True
+    assert ai_res["ai_review"]["review_verification_tier"] == "structural_only"
+    assert ai_res["ai_review"]["cross_family_verified"] is False
 
     # 模拟并发修改 ac_run_doc 导致 expected_version 冲突
     events_before = len(fde_events.load_events(data_dir, "eng-tx"))

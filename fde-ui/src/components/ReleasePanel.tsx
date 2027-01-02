@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { publishRelease } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from './ActionConfirmModal'
-import { BLOCKER_LABELS, errorText, Panel } from './shared'
+import { blockerBaseCode, blockerLabel, errorText, Panel } from './shared'
 import type { EngagementDetail, ReleasePreview } from '../types'
 
 /**
@@ -22,7 +22,7 @@ export function classifyMelBlockers(blockers: string[]): {
   const redLines: string[] = []
   const complianceItems: string[] = []
   for (const code of blockers) {
-    if (MEL_COMPLIANCE_FOLLOWUP_CODES.has(code)) complianceItems.push(code)
+    if (MEL_COMPLIANCE_FOLLOWUP_CODES.has(blockerBaseCode(code))) complianceItems.push(code)
     else redLines.push(code)
   }
   return { redLines, complianceItems }
@@ -61,18 +61,19 @@ export function ReleasePanel({
   const rejectedFeedback = Object.values(detail.client_ac_feedback ?? {}).filter((f) => f.state === 'rejected')
 
   const onPublish = () => {
-    if (publishBusy) return
+    if (publishBusy || previewBusy || preview === null || blockers.length > 0) return
+    const lockedCandidateSha = preview.candidate_sha256
     void confirmAction({
       kicker: '客户门户发布门禁',
       title: '确认发布到客户门户',
-      description: '确认将当前白名单候选发布到客户门户？发布后将生成不可变快照并更新客户当前版本。',
+      description: `确认将当前白名单候选（指纹 ${lockedCandidateSha.slice(0, 12)}…，客户可见有效证据 ${clientVisibleValidCount} 条）发布到客户门户？若期间数据变更，系统将自动拦截防版本漂移。`,
       confirmLabel: '确认发布快照',
     }).then((ok) => {
       if (!ok) return
       setPublishBusy(true)
       setPublishErr('')
       setPublishMsg('')
-      publishRelease(engagementId)
+      publishRelease(engagementId, undefined, lockedCandidateSha)
         .then((res) => {
           const text = `已发布不可变快照：指纹 ${res.snapshot_sha256.slice(0, 12)}…（捕获于 ${res.captured_at}）`
           setPublishMsg(text)
@@ -187,7 +188,7 @@ export function ReleasePanel({
                   <ul className="admin-blockers">
                     {redLines.map((item) => (
                       <li key={item} title={item}>
-                        {BLOCKER_LABELS[item] ? `${BLOCKER_LABELS[item]}（${item}）` : item}
+                        {blockerLabel(item)}
                       </li>
                     ))}
                   </ul>
@@ -199,7 +200,7 @@ export function ReleasePanel({
                   <ul className="admin-blockers">
                     {complianceItems.map((item) => (
                       <li key={item} title={item}>
-                        {BLOCKER_LABELS[item] ? `${BLOCKER_LABELS[item]}（${item}）` : item}
+                        {blockerLabel(item)}
                       </li>
                     ))}
                   </ul>
@@ -214,10 +215,14 @@ export function ReleasePanel({
           className="admin-btn admin-btn--primary"
           type="button"
           onClick={onPublish}
-          disabled={publishBusy || (preview !== null && blockers.length > 0)}
+          disabled={publishBusy || previewBusy || preview === null || blockers.length > 0}
           data-testid="release-publish-btn"
         >
-          {publishBusy ? '发布中…' : '发布到客户门户（生成不可变快照）'}
+          {publishBusy
+            ? '发布中…'
+            : preview === null
+              ? '请先完成预览核验'
+              : '发布到客户门户（生成不可变快照）'}
         </button>
       </div>
       {publishMsg && <p className="admin-ok" data-testid="release-ok-msg">{publishMsg}</p>}

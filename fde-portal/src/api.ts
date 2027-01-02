@@ -274,6 +274,19 @@ export function decideAc(
   return request('POST', '/approvals/ac', payload)
 }
 
+/** 单事务原子批签多条 AC（锁定打开弹窗时的 expected_snapshot_sha256 + 诚实边界确认）。 */
+export function decideAcBatch(
+  expectedSnapshotSha: string,
+  decisions: Array<{ ac_id: string; decision: Decision; comment: string; signature_meaning?: string }>,
+  honestyGapsAcknowledged: boolean,
+): Promise<unknown> {
+  return request('POST', '/ac-approvals/batch', {
+    expected_snapshot_sha256: expectedSnapshotSha,
+    decisions,
+    honesty_gaps_acknowledged: honestyGapsAcknowledged,
+  })
+}
+
 /** TASK-113：OTP 验证码形状（6 位纯数字，与后端签发口径一致）；用于输入过滤与按钮禁用判断。 */
 export function isOtpCode(value: string): boolean {
   return /^\d{6}$/.test(value)

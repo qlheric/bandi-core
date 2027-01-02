@@ -425,6 +425,144 @@ def approve_ac(
                 _release_ha_ac_lease(data_dir, lease_key, new_id)
 
 
+def approve_ac_batch(
+    data_dir: Path,
+    *,
+    engagement_id: str,
+    decisions: list[dict[str, Any]],
+    actor_email: str,
+    actor_role: str,
+    expected_snapshot_sha256: str,
+    honesty_gaps_acknowledged: bool = False,
+    signer_display_name: str = "",
+    now: datetime | None = None,
+) -> list[ApprovalRecord]:
+    """真单事务/单锁原子批签多条 AC（v4.5.1）：
+    - 强制锁定 expected_snapshot_sha256（防 TOCTOU）；
+    - 严禁空列表、重复 ac_id、缺失显式 decision 或空驳回原因；
+    - 存在未覆盖环境真伪维度且含 approved 决定时，必须显式传 honesty_gaps_acknowledged=True；
+    - 任一条校验或写事件失败则全部回滚，绝不产生 Part 11 半签认撕裂状态。
+    """
+    from v2.fde import evidence_fidelity as fde_fidelity
+
+    ts = _now(now)
+    email = _check_actor(actor_email, actor_role)
+    signer_name = _clean_signer_name(signer_display_name)
+    if not isinstance(decisions, list) or not decisions:
+        raise ApprovalError("invalid", "decisions 必须是非空数组")
+    if len(decisions) > 200:
+        raise ApprovalError("invalid", "单次批签最多包含 200 条 AC 决定")
+
+    normalized: list[dict[str, str]] = []
+    seen_acs: set[str] = set()
+    has_any_approved = False
+    for idx, item in enumerate(decisions):
+        if not isinstance(item, dict):
+            raise ApprovalError("invalid", f"decisions[{idx}] 必须是对象")
+        ac_id = str(item.get("ac_id") or "").strip()
+        if not ac_id:
+            raise ApprovalError("invalid", f"decisions[{idx}].ac_id 不能为空")
+        if ac_id in seen_acs:
+            raise ApprovalError("invalid", f"decisions 包含重复 ac_id：{ac_id}")
+        seen_acs.add(ac_id)
+        raw_dec = item.get("decision")
+        if not isinstance(raw_dec, str) or not raw_dec.strip():
+            raise ApprovalError("decision_invalid", f"AC {ac_id} 缺少显式 decision（approved / rejected）")
+        dec = raw_dec.strip().lower()
+        _check_decision(dec)
+        meaning = _check_signature_meaning(item.get("signature_meaning"), dec)
+        comment = str(item.get("comment") or "")
+        if dec == "rejected" and not comment.strip():
+            raise ApprovalError("comment_required", f"AC {ac_id} 驳回必须填写原因")
+        if dec == "approved":
+            has_any_approved = True
+        normalized.append(
+            {
+                "ac_id": ac_id,
+                "decision": dec,
+                "comment": comment,
+                "signature_meaning": meaning,
+            }
+        )
+
+    batch_lease_key = f"{engagement_id}:ac_batch:{expected_snapshot_sha256}"
+    batch_owner = _new_approval_id(ts)
+    with store.portal_process_lock(data_dir):
+        acquired_lease = _acquire_ha_ac_lease(data_dir, engagement_id, batch_lease_key, batch_owner, ts=ts)
+        try:
+            snap = _require_current(data_dir, engagement_id, expected_snapshot_sha256)
+            valid_acs = ac_ids_of(snap.payload)
+            for row in normalized:
+                if row["ac_id"] not in valid_acs:
+                    raise ApprovalError("ac_not_found", f"AC 不存在于已发布版本：{row['ac_id']}")
+
+            if has_any_approved:
+                # 基于当前项目全量有效证据汇总检查是否存在未覆盖环境真伪缺口（绝不允许盲批）
+                from v2.fde import api as fde_api
+
+                all_ev = fde_api._evidence(data_dir, engagement_id)
+                fid_summary = fde_fidelity.summarize_fidelity_gaps(all_ev)
+                if bool(fid_summary.get("honesty_banner_required")) and not bool(honesty_gaps_acknowledged):
+                    raise ApprovalError(
+                        "honesty_ack_required",
+                        "当前交付仍存在未覆盖的生产环境真伪维度或显式缺口，批量批准前必须显式勾选诚实边界确认",
+                    )
+
+            existing_all = [
+                r
+                for r in list_approvals(data_dir, engagement_id, kind="ac")
+                if r.snapshot_sha256 == expected_snapshot_sha256
+            ]
+            by_ac: dict[str, list[ApprovalRecord]] = {}
+            for rec_old in existing_all:
+                by_ac.setdefault(rec_old.subject_id, []).append(rec_old)
+
+            result_records: list[ApprovalRecord] = []
+            created_records: list[ApprovalRecord] = []
+            try:
+                for row in normalized:
+                    ac_id = row["ac_id"]
+                    dec = row["decision"]
+                    meaning = row["signature_meaning"]
+                    current = by_ac.get(ac_id) or []
+                    if current and current[-1].email == email and current[-1].decision == dec:
+                        prev_meaning = current[-1].effective_signature_meaning()
+                        if not meaning or prev_meaning == meaning:
+                            result_records.append(current[-1])
+                            continue
+                    rec = ApprovalRecord(
+                        approval_id=_new_approval_id(ts),
+                        engagement_id=engagement_id,
+                        kind="ac",
+                        subject_id=ac_id,
+                        snapshot_sha256=expected_snapshot_sha256,
+                        step="ac",
+                        email=email,
+                        role=APPROVER_ROLE,
+                        decision=dec,
+                        comment=row["comment"],
+                        otp_verified=False,
+                        created_at=_iso(ts),
+                        signature_meaning=meaning,
+                        signer_display_name=signer_name,
+                    )
+                    _save_and_sync_event(data_dir, rec)
+                    created_records.append(rec)
+                    result_records.append(rec)
+            except Exception:
+                # 任一条写入或事件同步失败：全量回滚本次批次新建的所有审批记录
+                for rec_new in reversed(created_records):
+                    _rollback_new_record(data_dir, rec_new)
+                raise
+
+            for rec_new in created_records:
+                _audit(data_dir, rec_new, ts)
+            return result_records
+        finally:
+            if acquired_lease:
+                _release_ha_ac_lease(data_dir, batch_lease_key, batch_owner)
+
+
 # ---------------------------------------------------------------- Go-Live 双签
 
 def _go_live_records(data_dir: Path, engagement_id: str, snapshot_sha256: str) -> list[ApprovalRecord]:

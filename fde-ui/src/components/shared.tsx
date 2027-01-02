@@ -1,5 +1,5 @@
 import type React from 'react'
-import { ApiError } from '../api'
+import { ApiError } from '../api/core'
 import type {
   DataLevel,
   Gates,
@@ -31,6 +31,23 @@ export const BLOCKER_LABELS: Record<string, string> = {
   vendor_submission_missing: '缺少已登记外部供应商提交',
   vendor_verdict_rejected: '外部评测回执触发红线一票否决',
   vendor_admission_pending: '等待独立复核人完成供应商绿灯准入',
+}
+
+/** 兼容带对象后缀的阻塞码（如 emergency_post_review_overdue:CR-001）前缀匹配与人话渲染。 */
+export function blockerBaseCode(code: string): string {
+  const idx = code.indexOf(':')
+  return idx >= 0 ? code.slice(0, idx) : code
+}
+
+export function blockerLabel(code: string): string {
+  if (BLOCKER_LABELS[code]) return `${BLOCKER_LABELS[code]}（${code}）`
+  const idx = code.indexOf(':')
+  if (idx > 0) {
+    const base = code.slice(0, idx)
+    const target = code.slice(idx + 1)
+    if (BLOCKER_LABELS[base]) return `${BLOCKER_LABELS[base]}（${target}）`
+  }
+  return code
 }
 
 export function dataTone(level: DataLevel) {

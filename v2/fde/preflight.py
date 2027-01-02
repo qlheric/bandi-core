@@ -366,27 +366,40 @@ def _check_deploy_artifacts(repo_root: Path) -> dict[str, Any]:
     )
 
 
-def _check_cloud_data_level_policy(strict_privatization: bool) -> dict[str, Any]:
-    """v1.2.0：核查 BANDI_STRICT_CLOUD_DATA_LEVEL 严格云端数据分级策略（消除历史无归属豁免债）。"""
-    raw = os.environ.get(console_policy_mod.STRICT_CLOUD_DATA_LEVEL_ENV, "").strip()
-    if console_policy_mod.is_strict_cloud_policy_enabled():
+def _check_cloud_data_level_policy(
+    strict_privatization: bool,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """v4.5.1：核查单义严格私有化开关 BANDI_REQUIRE_LOCAL_ONLY_STRICT（兼容旧 BANDI_STRICT_CLOUD_DATA_LEVEL 并提示迁移）。"""
+    environ = os.environ if env is None else env
+    raw_new = str(environ.get(console_policy_mod.REQUIRE_LOCAL_ONLY_STRICT_ENV, "")).strip()
+    raw_legacy = str(environ.get(console_policy_mod.STRICT_CLOUD_DATA_LEVEL_ENV, "")).strip()
+    if console_policy_mod.is_strict_cloud_policy_enabled(environ):
+        if raw_new:
+            return _check(
+                "cloud_data_level_policy",
+                "pass",
+                f"已启用 {console_policy_mod.REQUIRE_LOCAL_ONLY_STRICT_ENV}=1（未定级遗留任务按 L3 fail-closed 禁止派云）",
+            )
         return _check(
             "cloud_data_level_policy",
             "pass",
-            "已启用 BANDI_STRICT_CLOUD_DATA_LEVEL=1（历史无归属任务未定级按 L3 fail-closed 禁止派云）",
+            f"已通过兼容变量 {console_policy_mod.STRICT_CLOUD_DATA_LEVEL_ENV}=1 启用严格分级策略（建议迁移为 {console_policy_mod.REQUIRE_LOCAL_ONLY_STRICT_ENV}=1）",
         )
-    if raw and raw.lower() in ("0", "false", "no", "off") and strict_privatization:
+    explicit_off = raw_new or raw_legacy
+    if explicit_off and explicit_off.lower() in ("0", "false", "no", "off") and strict_privatization:
         return _check(
             "cloud_data_level_policy",
             "fail",
-            "严格私有化模式下禁止显式关闭 BANDI_STRICT_CLOUD_DATA_LEVEL",
-            "将环境变量 BANDI_STRICT_CLOUD_DATA_LEVEL 设为 1",
+            f"严格私有化模式下禁止显式关闭 {console_policy_mod.REQUIRE_LOCAL_ONLY_STRICT_ENV}",
+            f"将环境变量 {console_policy_mod.REQUIRE_LOCAL_ONLY_STRICT_ENV} 设为 1",
         )
     return _check(
         "cloud_data_level_policy",
         "warn",
-        "未启用 BANDI_STRICT_CLOUD_DATA_LEVEL=1（无客户归属的遗留空任务仍沿用兼容豁免）",
-        "私有化生产建议配置 BANDI_STRICT_CLOUD_DATA_LEVEL=1 以彻底收口未定级云派发通道",
+        f"未启用 {console_policy_mod.REQUIRE_LOCAL_ONLY_STRICT_ENV}=1（无客户归属的遗留空任务仍沿用兼容豁免）",
+        f"私有化生产建议配置 {console_policy_mod.REQUIRE_LOCAL_ONLY_STRICT_ENV}=1（并按需配 BANDI_ALLOW_APPROVED_CLOUD_L1=0）",
     )
 
 

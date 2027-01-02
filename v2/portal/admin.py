@@ -286,6 +286,7 @@ def publish_release(
     engagement_id: str,
     *,
     published_by: str = "fde@local",
+    expected_candidate_sha256: str = "",
     now: datetime | None = None,
 ) -> snapshots.Snapshot:
     """FDE 显式发布：走内核 snapshots.publish_release（白名单候选 → 不可变快照 + 原子更新指针）。
@@ -294,7 +295,11 @@ def publish_release(
     不写快照、不更新指针；由 CLI / HTTP 路由呈现给操作员。
     """
     return snapshots.publish_release(
-        Path(data_dir), engagement_id, published_by=published_by, now=now,
+        Path(data_dir),
+        engagement_id,
+        published_by=published_by,
+        expected_candidate_sha256=expected_candidate_sha256,
+        now=now,
     )
 
 

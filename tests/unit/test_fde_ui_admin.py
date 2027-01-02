@@ -45,7 +45,9 @@ def _types() -> str:
 
 
 def _api() -> str:
-    return _strip_comments(API_TS.read_text(encoding="utf-8"))
+    core = UI_SRC / "api" / "core.ts"
+    parts = [API_TS] + ([core] if core.is_file() else [])
+    return "\n".join(_strip_comments(p.read_text(encoding="utf-8")) for p in parts)
 
 
 def _app() -> str:
@@ -209,9 +211,9 @@ def test_admin_view_mount_is_read_only_never_auto_publishes() -> None:
     on_publish = release_panel[release_panel.index("const onPublish = () => {"):release_panel.index("return (")]
     assert "confirmAction(" in on_publish and "window.confirm(" not in on_publish
     assert "ActionConfirmModal" in release_panel
-    # 发布按钮是显式 onClick={onPublish}，blocker 时禁用
+    # 发布按钮是显式 onClick={onPublish}，preview 未就绪（null）或存在 blocker 时均禁用
     assert "onClick={onPublish}" in release_panel
-    assert "preview !== null && blockers.length > 0" in release_panel
+    assert "preview === null || blockers.length > 0" in release_panel
     # 没有 useEffect 自动调用 onPublish
     assert "onPublish()" not in release_panel[release_panel.index("return ("):]
 

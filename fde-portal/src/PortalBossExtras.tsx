@@ -136,7 +136,18 @@ export default function PortalBossExtras({
             {honesty.self_declared_dimensions && honesty.self_declared_dimensions.length > 0 && (
               <div className="small dim" data-testid="portal-honesty-self-declared-note">
                 说明：以下维度目前仅由团队人工自报，尚未经班底运行器或受信探针回执验真，暂不计入已验：
-                <span className="mono">{honesty.self_declared_dimensions.join(', ')}</span>
+                <span>
+                  {honesty.self_declared_dimensions
+                    .map(
+                      (dim) =>
+                        ({
+                          full_prod_mirror: '全量生产镜像数据',
+                          cold_browser: '冷开浏览器首屏',
+                          dep_lock_verified: '依赖锁文件核验',
+                        }[dim] || dim),
+                    )
+                    .join('、')}
+                </span>
               </div>
             )}
             {honesty.explicit_unverified_gaps.length > 0 && (

@@ -117,6 +117,24 @@ export async function getPreCutoverChecklist(id: string): Promise<{ pre_cutover:
   return getJson(`/api/fde/engagements/${encodeURIComponent(id)}/pre-cutover`)
 }
 
+export async function savePreCutoverChecklist(
+  id: string,
+  items: Array<{
+    item_id: string
+    checked?: boolean
+    waived?: boolean
+    evidence_ref?: string
+    waiver_reason?: string
+  }>,
+  expectedVersion?: number,
+): Promise<{ pre_cutover: PreCutoverChecklistView }> {
+  const payload: Record<string, unknown> = { items }
+  if (typeof expectedVersion === 'number' && Number.isInteger(expectedVersion) && expectedVersion >= 0) {
+    payload.expected_version = expectedVersion
+  }
+  return postJson(`/api/fde/engagements/${encodeURIComponent(id)}/pre-cutover`, payload)
+}
+
 export async function setGovernanceTier(
   id: string,
   input: { mode: GovernanceTierMode; note?: string },

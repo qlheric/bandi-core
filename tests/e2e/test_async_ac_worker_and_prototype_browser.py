@@ -83,7 +83,9 @@ def _running_server(data_dir: Path):
         thread.join(timeout=5)
 
 
-def test_async_ac_worker_and_prototype_sandbox_browser_e2e(tmp_path: Path) -> None:
+def test_async_ac_worker_and_prototype_sandbox_browser_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
     node = shutil.which("node")
     if not node:
         pytest.skip("本机未找到 node")
@@ -92,6 +94,45 @@ def test_async_ac_worker_and_prototype_sandbox_browser_e2e(tmp_path: Path) -> No
         pytest.skip("本机未找到 Chrome/Edge")
     assert (FDE_DIR / "dist" / "index.html").is_file(), "请先构建 fde-ui/dist"
     assert CDP_SCRIPT.is_file(), f"缺少 E2E 脚本：{CDP_SCRIPT}"
+
+    # v4.5.1：起一个纯回环本地桩 LLM 端点，真实驱动跨家族只读盲审（cross_family_llm_blind），杜绝零模型假绿
+    class _StubLocalLlmHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length") or "0")
+            if n > 0:
+                self.rfile.read(n)
+            body = json.dumps(
+                {
+                    "model": "deepseek-r1-local",
+                    "choices": [{"message": {"content": "跨家族只读盲审意见：产物哈希与只读约束核验通过。"}}],
+                    "usage": {"total_tokens": 64},
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args) -> None:  # noqa: A003
+            return
+
+    llm_srv = HTTPServer(("127.0.0.1", 0), _StubLocalLlmHandler)
+    llm_port = llm_srv.server_address[1]
+    llm_thread = threading.Thread(target=llm_srv.serve_forever, daemon=True)
+    llm_thread.start()
+    monkeypatch.setenv("BANDI_LOCAL_LLM_BASE_URL", f"http://127.0.0.1:{llm_port}/v1")
+    monkeypatch.setenv("BANDI_LOCAL_LLM_MODEL", "deepseek-r1-local")
+    try:
+        _run_async_ac_worker_e2e_body(tmp_path, node, chrome)
+    finally:
+        llm_srv.shutdown()
+        llm_srv.server_close()
+        llm_thread.join(timeout=5)
+
+
+def _run_async_ac_worker_e2e_body(tmp_path: Path, node: str, chrome: str) -> None:
 
     # 种 L3 + L1 两个已激活且锁定 ARD 的项目
     for eid, level in (("e-p3-l3", "L3"), ("e-p3-l1", "L1")):

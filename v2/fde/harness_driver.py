@@ -379,7 +379,7 @@ def derive_next_action(
         ]
         recommended_commands = [
             f"bandi fde ac-ai-review {eid} {first_run} --data-dir {dd_arg} --json",
-            f"bandi fde ac-review {eid} {first_run} --data-dir {dd_arg} --decision approved --note <独立复核结论> --reviewer <independent-reviewer@local> --json",
+            f"bandi fde ac-review {eid} {first_run} --data-dir {dd_arg} --decision <approved|rejected> --note <独立复核结论> --reviewer <independent-reviewer@local> --json",
         ]
     elif approved_unpromoted_runs:
         phase = "pack_and_apply"
@@ -483,7 +483,7 @@ def derive_next_action(
                 }
             )
             recommended_commands.append(
-                f"python scripts/fde_portal_admin.py --data-dir {dd_arg} release publish {eid} --published-by <fde@local>  # 若确认带缺口披露发布"
+                f"bandi release publish {eid} --data-dir {dd_arg} --published-by <fde@local>  # 若确认带缺口披露发布"
             )
     elif reworked_ready_to_republish or any(
         b in blockers
@@ -500,7 +500,7 @@ def derive_next_action(
             headline = "补录逾期紧急变更 24 小时复盘以解封发布通道"
             why = "存在已逾期的紧急变更复盘任务，门户发布通道处于 fail-closed 锁定状态。"
             recommended_commands = [
-                f"python scripts/fde_portal_admin.py --data-dir {dd_arg} cr post-review {eid} <cr_id> --summary <复盘结论> --evidence-ref <ref>"
+                f"bandi cr post-review {eid} <cr_id> --data-dir {dd_arg} --summary <复盘结论> --evidence-ref <ref>"
             ]
         elif reworked_ready_to_republish:
             priority = "high"
@@ -508,24 +508,24 @@ def derive_next_action(
             why = "所有被驳回 AC 均已产出新有效证据；须将新证据设为客户可见并显式发布新不可变快照以覆盖旧驳回版本。"
             for ev_id in fresh_rework_internal_ev_ids[:4]:
                 recommended_commands.append(
-                    f"python scripts/fde_portal_admin.py --data-dir {dd_arg} evidence set-visibility {eid} {ev_id} --visibility client"
+                    f"bandi evidence set-visibility {eid} {ev_id} --data-dir {dd_arg} --visibility client"
                 )
             recommended_commands.append(
-                f"python scripts/fde_portal_admin.py --data-dir {dd_arg} release publish {eid} --published-by <fde@local>"
+                f"bandi release publish {eid} --data-dir {dd_arg} --published-by <fde@local>"
             )
         elif "release_unpublished" in blockers or "ard_revision_ahead_of_published" in blockers:
             priority = "high"
             headline = "核对客户可见证据白名单并发布最新不可变快照"
             why = "当前内容尚未发布至客户门户或 ARD 修订领先已发快照，需显式切可见性并发布不可变快照。"
             recommended_commands = [
-                f"python scripts/fde_portal_admin.py --data-dir {dd_arg} release publish {eid} --published-by <fde@local>"
+                f"bandi release publish {eid} --data-dir {dd_arg} --published-by <fde@local>"
             ]
         else:
             priority = "normal"
             headline = "跟进客户门户逐条 AC 审批与 Go-Live 双签"
             why = "不可变快照已发布，等待客户批准人完成 AC 审阅与 Go-Live 签认。"
             recommended_commands = [
-                f"python scripts/fde_portal_admin.py --data-dir {dd_arg} invite issue {eid} --email <client@corp> --name <姓名> --role client_approver"
+                f"bandi invite issue {eid} --data-dir {dd_arg} --email <client@corp> --name <姓名> --role client_approver"
             ]
         required_artifacts = [
             {"artifact": "published_snapshot", "description": "绑定客户可见证据的不可变门户快照与签认闭环", "required": True},
@@ -558,7 +558,7 @@ def derive_next_action(
                 {"artifact": "shadow_run_record", "description": "含样本数、偏差数与回滚演练的 ShadowRun 记录", "required": True},
             ]
             recommended_commands = [
-                f"bandi fde shadow-record {eid} --data-dir {dd_arg} --run-id sh-1 --stage shadow --samples 100 --divergences 0 --rollback-tested --verdict pass --evidence-ref <ref>",
+                f"bandi fde shadow-record {eid} --data-dir {dd_arg} --run-id <sh-id> --stage shadow --samples <实测样本数> --divergences <实测差异数> --verdict <pass|fail> --evidence-ref <ref>",
             ]
         elif "handover_gate_unmet" in blockers or "capability_gate_blocked" in blockers:
             phase = "cutover_and_handover"

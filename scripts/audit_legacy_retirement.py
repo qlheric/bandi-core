@@ -407,11 +407,25 @@ RETIRED_IMPORT_PREFIXES: tuple[str, ...] = (
 )
 
 
+FROZEN_CONFORMANCE_PREFIXES: tuple[str, ...] = (
+    "v2.approval",
+    "v2.domain",
+    "v2.gate",
+    "v2.governance",
+    "v2.memory",
+    "v2.scheduler",
+    "v2.worker",
+)
+
+FROZEN_BOUNDARY_DIRS: tuple[str, ...] = ("v2/fde", "v2/harness", "v2/portal")
+
+
 def verify_retired_clean(repo_root: Path) -> dict[str, Any]:
-    """v3.3.0 退役防回流守卫：验证已退役飞书/旧控制台路径彻底不存在且无任何活跃文件导入。"""
+    """v3.3.0 退役防回流守卫 + v4.5.1 冻结契约参考包边界守卫。"""
     root = Path(repo_root).resolve()
     lingering_paths = [rel for rel in RETIRED_LEGACY_PATHS if (root / rel).exists()]
     import_violations: list[dict[str, Any]] = []
+    frozen_boundary_violations: list[dict[str, Any]] = []
     for scan_dir in ("v2", "scripts", "tests", "var/ai-briefs"):
         base = root / scan_dir
         if not base.is_dir():
@@ -423,13 +437,20 @@ def verify_retired_clean(repo_root: Path) -> dict[str, Any]:
                 tree = ast.parse(py_file.read_text(encoding="utf-8", errors="replace"), filename=str(py_file))
             except SyntaxError:
                 continue
+            rel_posix = py_file.relative_to(root).as_posix()
+            check_frozen = any(rel_posix == d or rel_posix.startswith(d + "/") for d in FROZEN_BOUNDARY_DIRS)
             hits: set[str] = set()
+            frozen_hits: set[str] = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         for pref in RETIRED_IMPORT_PREFIXES:
                             if alias.name == pref or alias.name.startswith(pref + "."):
                                 hits.add(pref)
+                        if check_frozen:
+                            for pref in FROZEN_CONFORMANCE_PREFIXES:
+                                if alias.name == pref or alias.name.startswith(pref + "."):
+                                    frozen_hits.add(pref)
                 elif isinstance(node, ast.ImportFrom):
                     mod_name = str(node.module or "")
                     if node.level > 0:
@@ -441,13 +462,23 @@ def verify_retired_clean(repo_root: Path) -> dict[str, Any]:
                         for pref in RETIRED_IMPORT_PREFIXES:
                             if mod_name == pref or mod_name.startswith(pref + "."):
                                 hits.add(pref)
+                        if check_frozen:
+                            for pref in FROZEN_CONFORMANCE_PREFIXES:
+                                if mod_name == pref or mod_name.startswith(pref + "."):
+                                    frozen_hits.add(pref)
                     for alias in node.names:
                         full = f"{mod_name}.{alias.name}" if mod_name else str(alias.name)
                         for pref in RETIRED_IMPORT_PREFIXES:
                             if full == pref or full.startswith(pref + "."):
                                 hits.add(pref)
+                        if check_frozen:
+                            for pref in FROZEN_CONFORMANCE_PREFIXES:
+                                if full == pref or full.startswith(pref + "."):
+                                    frozen_hits.add(pref)
             if hits:
-                import_violations.append({"file": py_file.relative_to(root).as_posix(), "imports": sorted(hits)})
+                import_violations.append({"file": rel_posix, "imports": sorted(hits)})
+            if frozen_hits:
+                frozen_boundary_violations.append({"file": rel_posix, "imports": sorted(frozen_hits)})
     ps1_violations = _scan_ps1_violations(root)
     has_feishu_extra = False
     pyproject_path = root / "pyproject.toml"
@@ -459,12 +490,19 @@ def verify_retired_clean(repo_root: Path) -> dict[str, Any]:
         deps = list((parsed_proj.get("project") or {}).get("dependencies") or [])
         all_specs = deps + [s for items in opt_deps.values() for s in (items or [])]
         has_feishu_extra = ("legacy-feishu" in opt_deps) or any("lark-oapi" in str(s).lower() for s in all_specs)
-    ok = not lingering_paths and not import_violations and not ps1_violations and not has_feishu_extra
+    ok = (
+        not lingering_paths
+        and not import_violations
+        and not frozen_boundary_violations
+        and not ps1_violations
+        and not has_feishu_extra
+    )
     return {
         "schema_version": "bandi-legacy-retired-guard/1.0",
         "ok": ok,
         "lingering_paths": lingering_paths,
         "import_violations": import_violations,
+        "frozen_boundary_violations": frozen_boundary_violations,
         "ps1_violations": ps1_violations,
         "has_legacy_feishu_extra": has_feishu_extra,
     }

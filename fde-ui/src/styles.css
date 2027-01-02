@@ -33,6 +33,12 @@
   --green-soft: rgba(26, 105, 70, 0.11);
   --green-ink: #145035;
   --ok: var(--green);
+  --accent: var(--cyan);
+  --surface: var(--panel);
+  --surface-2: var(--panel-2);
+  --border: var(--line);
+  --warn: var(--amber);
+  --bad: var(--red);
   --line: #b4becb;
   --line-soft: rgba(74, 92, 114, 0.18);
   --line-hot: #15576e;
@@ -83,6 +89,12 @@
   --green-soft: rgba(93, 197, 146, 0.14);
   --green-ink: #a2e2c2;
   --ok: var(--green);
+  --accent: var(--cyan);
+  --surface: var(--panel);
+  --surface-2: var(--panel-2);
+  --border: var(--line);
+  --warn: var(--amber);
+  --bad: var(--red);
   --line: #313d4d;
   --line-soft: rgba(162, 182, 204, 0.16);
   --line-hot: #67c7db;

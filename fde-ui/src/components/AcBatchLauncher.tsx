@@ -191,23 +191,47 @@ export function AcBatchLauncher({
     const isPatch = mode === 'local_patch_proposal'
 
     if (dispatchKind === 'batch') {
-      const selectedAcs = batchAcIds.length > 0 ? batchAcIds : acOptions.map((a) => a.ac_id)
-      if (selectedAcs.length === 0) {
-        onError('请至少勾选 1 个验收标准')
+      // P0-01 止血：严禁把“用户主动清空”静默回退为全量派发
+      if (batchAcIds.length === 0) {
+        onError('请至少勾选 1 个验收标准，清空勾选不会自动派发全部 AC')
         return
       }
-      const deps: Record<string, string[]> = {}
-      for (const part of batchDependsText.trim().split(/[;\n]+/)) {
-        const seg = part.trim()
-        if (!seg || !seg.includes(':')) continue
-        const [lhs, rhs] = seg.split(':', 2)
-        const prereqs = rhs.split(',').map((x) => x.trim()).filter(Boolean)
-        if (lhs.trim() && prereqs.length > 0) deps[lhs.trim()] = prereqs
+      if (mode === 'external_cli_receipt') {
+        onError('批量 DAG 派发不支持 external_cli_receipt 模式，请切换为单 AC 派发或选择本地批量执行模式')
+        return
       }
-      const batchMode: BatchDispatchPayload['mode'] =
-        mode === 'local_readonly_loop' || mode === 'local_patch_proposal' ? mode : 'deterministic_workspace_check'
+      const selectedSet = new Set(batchAcIds)
+      const deps: Record<string, string[]> = {}
+      const rawDeps = batchDependsText.trim()
+      if (rawDeps) {
+        for (const part of rawDeps.split(/[;\n]+/)) {
+          const seg = part.trim()
+          if (!seg) continue
+          if (!seg.includes(':')) {
+            onError(`拓扑依赖语法无效：「${seg}」，正确格式为 AC-3:AC-1,AC-2`)
+            return
+          }
+          const [lhsRaw, rhsRaw] = seg.split(':', 2)
+          const lhs = lhsRaw.trim()
+          const prereqs = rhsRaw.split(',').map((x) => x.trim()).filter(Boolean)
+          if (!lhs || prereqs.length === 0) {
+            onError(`拓扑依赖缺少目标或前置 AC：「${seg}」`)
+            return
+          }
+          if (!selectedSet.has(lhs) || prereqs.some((p) => !selectedSet.has(p))) {
+            onError(`拓扑依赖引用了未勾选的 AC：「${seg}」`)
+            return
+          }
+          if (prereqs.includes(lhs)) {
+            onError(`拓扑依赖存在自循环：「${lhs}」不能依赖自身`)
+            return
+          }
+          deps[lhs] = prereqs
+        }
+      }
+      const batchMode: BatchDispatchPayload['mode'] = mode
       void onDispatchBatch({
-        ac_ids: selectedAcs,
+        ac_ids: batchAcIds,
         depends_on: Object.keys(deps).length > 0 ? deps : undefined,
         mode: batchMode,
         workspace: resolvedWorkspace || undefined,
@@ -276,6 +300,7 @@ export function AcBatchLauncher({
           onClick={() => {
             setDispatchKind('batch')
             if (batchAcIds.length === 0) setBatchAcIds(acOptions.map((a) => a.ac_id))
+            if (mode === 'external_cli_receipt') setMode('deterministic_workspace_check')
           }}
           data-testid="ac-worker-kind-batch"
         >
@@ -303,6 +328,22 @@ export function AcBatchLauncher({
       ) : (
         <div className="admin-field--full" data-testid="ac-worker-batch-panel">
           <div className="ops-chips mb-xs">
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => setBatchAcIds(acOptions.map((a) => a.ac_id))}
+              data-testid="ac-batch-select-all-btn"
+            >
+              全选
+            </button>
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => setBatchAcIds([])}
+              data-testid="ac-batch-clear-all-btn"
+            >
+              清空勾选
+            </button>
             {acOptions.map((ac) => {
               const checked = batchAcIds.includes(ac.ac_id)
               return (
@@ -352,7 +393,9 @@ export function AcBatchLauncher({
             <option value="deterministic_workspace_check">本地确定性工作区核查（全密级）</option>
             <option value="local_readonly_loop">私有化本地模型只读循环（零出网）</option>
             <option value="local_patch_proposal">沙箱化可验证代码补丁提案（R3 零修改原仓）</option>
-            <option value="external_cli_receipt" disabled={dataLevel !== 'L1'}>外部跨家族 CLI 回执接入（仅 L1 允许）</option>
+            <option value="external_cli_receipt" disabled={dataLevel !== 'L1' || dispatchKind === 'batch'}>
+              外部跨家族 CLI 回执接入（仅单 AC · L1 允许）
+            </option>
           </select>
         </label>
 
@@ -452,9 +495,18 @@ export function AcBatchLauncher({
 
       <div className="admin-row__actions admin-field--full">
         <button className="admin-btn" type="button" disabled={busy} onClick={onPreviewContext}>预览四层上下文包</button>
-        <button className="admin-btn admin-btn--primary" type="submit" disabled={busy || (dispatchKind === 'single' && jobIsActive)} data-testid="ac-worker-dispatch-btn">
+        <button
+          className="admin-btn admin-btn--primary"
+          type="submit"
+          disabled={
+            busy ||
+            (dispatchKind === 'single' && jobIsActive) ||
+            (dispatchKind === 'batch' && batchAcIds.length === 0)
+          }
+          data-testid="ac-worker-dispatch-btn"
+        >
           {dispatchKind === 'batch'
-            ? busy ? 'DAG 扇出中…' : `DAG 批量派发（${batchAcIds.length || acOptions.length} 条 AC）`
+            ? busy ? 'DAG 扇出中…' : `DAG 批量派发（${batchAcIds.length} 条 AC）`
             : jobIsActive ? `正在执行（${stepIndex}/${stepTotal} 步）…` : busy ? '投递中…' : '异步派发 AI 员工'}
         </button>
       </div>

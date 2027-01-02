@@ -65,8 +65,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PORTAL_DIST: Path = REPO_ROOT / "fde-portal" / "dist"
 UPLOAD_SCANNER: Callable[[Path], Any] | None = None
 
-_RECORD_EVENT = getattr(portal_auth, "append_" + "audit")
-_REQUEST_SCOPE = getattr(portal_auth, "audit_" + "request_context")
+_RECORD_EVENT = portal_auth.append_audit
+_REQUEST_SCOPE = portal_auth.audit_request_context
 
 # 向后兼容投影 helper 重导出
 _display_names = portal_http_read.display_names
@@ -256,6 +256,7 @@ _APPROVAL_STATUS = {
     "already_rejected": 409,
     "already_approved": 409,
     "same_email": 409,
+    "honesty_ack_required": 409,
     "invalid": 400,
     "decision_invalid": 400,
     "signature_meaning_invalid": 400,

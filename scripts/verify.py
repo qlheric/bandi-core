@@ -142,11 +142,23 @@ EVENT_E2E_MAX_SECONDS = 30.0
 #: R2 的实现级关键字（只在**代码标识符**里查；注释/docstring 不算）。
 R2_KEYWORDS: tuple[str, ...] = ("idempot", "budget", "audit")
 #: R2 **显式白名单**：路径 -> 允许的标识符 -> 理由。
-#: 只豁免本地任务账去重、控制台/记忆审计、摘要预算，以及给 M1 的预算透传；
+#: 只豁免本地任务账去重、控制台/记忆/门户业务审计、摘要预算，以及给 M1 的预算透传；
 #: run 级 `run_idempotency` / `run_budget` / `run_audit` 不在此列，仍会红。
 R2_ALLOWED: dict[str, dict[str, str]] = {
+    "v2/console/fde_routes_common.py": {
+        "audit": "FDE HTTP 写操作流水模块直导（非 M1 run 级审计链）",
+    },
     "v2/console/policy.py": {"run_budget": "生成给 M1 的预算请求"},
     "v2/console/tasks.py": {"idempotency_key": "任务账事件去重，非 run 级幂等"},
+    "v2/fde/clause_registry.py": {
+        "append_audit": "合同业务条款注册表变更业务审计写入（D-065），非 M1 run 级审计链",
+    },
+    "v2/fde/http_app.py": {
+        "audit": "FDE HTTP 写操作流水模块直导（非 M1 run 级审计链）",
+    },
+    "v2/fde/routes/deps.py": {
+        "audit": "原生 FastAPI 路由写操作流水模块直导（非 M1 run 级审计链）",
+    },
     "v2/fde/template_store.py": {
         "idempotent": "Template Catalog 不可变版本同内容保存返回标志，非 M1 run 级幂等",
     },
@@ -154,6 +166,9 @@ R2_ALLOWED: dict[str, dict[str, str]] = {
     "v2/portal/__init__.py": {
         "append_audit": "Client Portal 客户业务审计导出（D-065），非 M1 run 审计链",
         "read_audit": "Client Portal 客户业务审计只读导出",
+    },
+    "v2/portal/accounts.py": {
+        "append_audit": "Client Portal 账号与核验码业务审计写入（D-065），非 M1 run 审计链",
     },
     "v2/portal/admin.py": {
         "append_audit": "Client Portal 管理员操作业务审计（D-065），非 M1 run 审计链",
@@ -175,8 +190,18 @@ R2_ALLOWED: dict[str, dict[str, str]] = {
         "_audit": "Client Portal 变更单业务审计封装（D-065），非 M1 run 审计链",
         "append_audit": "Client Portal 变更单业务审计写入（D-065），非 M1 run 审计链",
     },
+    "v2/portal/http_api.py": {
+        "append_audit": "Client Portal HTTP 层业务审计写入（D-065），非 M1 run 审计链",
+        "audit_request_context": "Client Portal HTTP 层业务审计请求上下文（D-065），非 M1 run 审计链",
+    },
+    "v2/portal/milestones.py": {
+        "append_audit": "Client Portal 分期里程碑业务审计写入（D-065），非 M1 run 审计链",
+    },
     "v2/portal/otp.py": {
         "append_audit": "Client Portal OTP 业务审计写入（D-065），非 M1 run 审计链",
+    },
+    "v2/portal/prototypes.py": {
+        "append_audit": "Client Portal 沙箱原型托管业务审计写入（D-065），非 M1 run 审计链",
     },
     "v2/portal/store.py": {
         "append_audit_line": "Client Portal 业务审计存储追加（D-065），非 M1 run 审计链",
@@ -191,6 +216,25 @@ R2_ALLOWED: dict[str, dict[str, str]] = {
         "append_audit": "Client Portal 上传隔离业务审计写入（D-065），非 M1 run 审计链",
     },
 }
+
+#: v4.5.1 契约参考包冻结隔离边界：保留原目录以守护 tests/conformance 12/12，
+#: 同时禁止 v2/fde、v2/harness、v2/portal 新增导入以下冻结参考包。
+FROZEN_CONFORMANCE_PREFIXES: tuple[str, ...] = (
+    "v2.approval",
+    "v2.domain",
+    "v2.gate",
+    "v2.governance",
+    "v2.memory",
+    "v2.scheduler",
+    "v2.worker",
+)
+
+#: 受冻结边界约束的活跃业务与 Harness 目录。
+FROZEN_BOUNDARY_DIRS: tuple[str, ...] = ("v2/fde", "v2/harness", "v2/portal")
+
+#: v4.6.0 Track 1 内置 Harness 宪法限高常量。
+HARNESS_CORE_MAX_LOC = 1500
+HARNESS_MAX_TOOL_PRIMITIVES = 6
 
 #: R6 **显式白名单**：本地 CLI / git 子进程没有 DSH 的 turn_end，不能按 Agent 判定口径算。
 R6_ALLOWED: dict[str, str] = {
@@ -640,6 +684,153 @@ def run_policy(root: Path) -> list[CheckResult]:
     ]
 
 
+# ──────────────────── 架构边界与 Harness 宪法限高（v4.5.1） ────────────────────
+
+
+def _matches_frozen_prefix(mod_name: str) -> str | None:
+    clean = str(mod_name or "").strip()
+    for pref in FROZEN_CONFORMANCE_PREFIXES:
+        if clean == pref or clean.startswith(pref + "."):
+            return pref
+    return None
+
+
+def check_frozen_conformance_boundary(root: Path) -> CheckResult:
+    """AST 守卫：禁止 v2/fde、v2/harness、v2/portal 导入已冻结的历史契约参考包。"""
+    hits: list[str] = []
+    for rel_dir in FROZEN_BOUNDARY_DIRS:
+        base = root / rel_dir
+        if not base.is_dir():
+            continue
+        for py_file in sorted(base.rglob("*.py")):
+            if "__pycache__" in py_file.parts:
+                continue
+            text = _read_text(py_file)
+            if text is None:
+                continue
+            try:
+                tree = ast.parse(text, filename=str(py_file))
+            except SyntaxError:
+                continue
+            rel = _rel(root, py_file)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        matched = _matches_frozen_prefix(alias.name)
+                        if matched:
+                            hits.append(f"{rel}:{node.lineno} [{matched}]")
+                elif isinstance(node, ast.ImportFrom):
+                    mod_name = str(node.module or "")
+                    if node.level > 0:
+                        rel_parts = list(py_file.relative_to(root).with_suffix("").parts)
+                        pkg_parts = rel_parts[:-1]
+                        base_parts = pkg_parts[: max(0, len(pkg_parts) - node.level + 1)]
+                        mod_name = ".".join(base_parts + ([mod_name] if mod_name else []))
+                    matched_base = _matches_frozen_prefix(mod_name)
+                    if matched_base:
+                        hits.append(f"{rel}:{node.lineno} [{matched_base}]")
+                        continue
+                    for alias in node.names:
+                        full = f"{mod_name}.{alias.name}" if mod_name else str(alias.name)
+                        matched_full = _matches_frozen_prefix(full)
+                        if matched_full:
+                            hits.append(f"{rel}:{node.lineno} [{matched_full}]")
+
+    if hits:
+        return CheckResult(
+            "FROZEN_BOUNDARY",
+            False,
+            f"发现 {len(hits)} 处活跃模块违规导入冻结契约参考包：" + "、".join(hits[:20]),
+        )
+    return CheckResult("FROZEN_BOUNDARY", True, "v2/fde、v2/harness、v2/portal 零导入冻结契约参考包")
+
+
+def check_harness_constitutional_caps(root: Path) -> CheckResult:
+    """v4.6.0 Track 1 宪法限高门禁：核心代码 <= 1,500 行、原语 <= 6 个、禁止裸透传 os.environ。"""
+    harness_dir = root / "v2" / "harness"
+    if not harness_dir.is_dir():
+        return CheckResult("HARNESS_CAP", True, "v2/harness/ 尚未建立（Phase 2 宪法限高门禁已预置就绪）")
+
+    py_files = [
+        p
+        for p in sorted(harness_dir.rglob("*.py"))
+        if "__pycache__" not in p.parts and not p.name.startswith("test_")
+    ]
+    total_loc = 0
+    primitive_count: int | None = None
+    env_passthrough_hits: list[str] = []
+
+    for py_file in py_files:
+        text = _read_text(py_file)
+        if text is None:
+            continue
+        total_loc += len(text.splitlines())
+        rel = _rel(root, py_file)
+        try:
+            tree = ast.parse(text, filename=str(py_file))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id in ("HARNESS_TOOL_PRIMITIVES", "TOOL_PRIMITIVES"):
+                        if isinstance(node.value, (ast.Tuple, ast.List, ast.Set, ast.Dict)):
+                            count = len(node.value.keys) if isinstance(node.value, ast.Dict) else len(node.value.elts)
+                            primitive_count = max(primitive_count or 0, count)
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if node.target.id in ("HARNESS_TOOL_PRIMITIVES", "TOOL_PRIMITIVES") and isinstance(
+                    node.value, (ast.Tuple, ast.List, ast.Set, ast.Dict)
+                ):
+                    count = len(node.value.keys) if isinstance(node.value, ast.Dict) else len(node.value.elts)
+                    primitive_count = max(primitive_count or 0, count)
+            if isinstance(node, ast.Call):
+                for kw in node.keywords:
+                    if kw.arg != "env":
+                        continue
+                    val = kw.value
+                    is_raw_env = (
+                        (isinstance(val, ast.Attribute) and val.attr == "environ")
+                        or (
+                            isinstance(val, ast.Call)
+                            and isinstance(val.func, ast.Attribute)
+                            and val.func.attr == "copy"
+                            and isinstance(val.func.value, ast.Attribute)
+                            and val.func.value.attr == "environ"
+                        )
+                        or (
+                            isinstance(val, ast.Call)
+                            and isinstance(val.func, ast.Name)
+                            and val.func.id == "dict"
+                            and val.args
+                            and isinstance(val.args[0], ast.Attribute)
+                            and val.args[0].attr == "environ"
+                        )
+                    )
+                    if is_raw_env:
+                        env_passthrough_hits.append(f"{rel}:{node.lineno}")
+
+    violations: list[str] = []
+    if total_loc > HARNESS_CORE_MAX_LOC:
+        violations.append(f"LOC 超限（{total_loc} > {HARNESS_CORE_MAX_LOC}）")
+    if primitive_count is not None and primitive_count > HARNESS_MAX_TOOL_PRIMITIVES:
+        violations.append(f"工具原语超限（{primitive_count} > {HARNESS_MAX_TOOL_PRIMITIVES}）")
+    if env_passthrough_hits:
+        violations.append("禁止向子进程裸透传 os.environ：" + "、".join(env_passthrough_hits[:10]))
+
+    if violations:
+        return CheckResult("HARNESS_CAP", False, "；".join(violations))
+    prim_note = f"，工具原语 {primitive_count}/{HARNESS_MAX_TOOL_PRIMITIVES}" if primitive_count is not None else ""
+    return CheckResult("HARNESS_CAP", True, f"v2/harness/ 符合宪法限高（{total_loc}/{HARNESS_CORE_MAX_LOC} 行{prim_note}）")
+
+
+def run_architecture(root: Path) -> list[CheckResult]:
+    """跑架构边界与 Harness 宪法限高门禁。"""
+    return [
+        check_frozen_conformance_boundary(root),
+        check_harness_constitutional_caps(root),
+    ]
+
+
 # ══════════════════════ 运行层（T10a-2）══════════════════════
 
 
@@ -1005,13 +1196,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     policy_results: list[CheckResult] = []
+    arch_results: list[CheckResult] = []
     runtime_results: list[CheckResult] = []
     env_failed = False
 
-    # ── 制度层 ──
+    # ── 制度层 + 架构边界守卫 ──
     if args.level in ("policy", "all"):
         try:
             policy_results = run_policy(root)
+            arch_results = run_architecture(root)
         except EnvError as exc:
             print(f"verify: {exc}", file=sys.stderr)
             return 1
@@ -1043,6 +1236,14 @@ def main(argv: list[str] | None = None) -> int:
                 f"未通过：{'、'.join(r.cid for r in policy_results if not r.ok and not r.skipped)}"
             )
 
+    if arch_results:
+        passed, failed, skipped = _print_results(arch_results)
+        print(f"架构边界：{passed}/{len(arch_results) - skipped} 项通过")
+        if failed:
+            print(
+                f"架构未通过：{'、'.join(r.cid for r in arch_results if not r.ok and not r.skipped)}"
+            )
+
     if runtime_results:
         passed, failed, skipped = _print_results(runtime_results)
         total = len(runtime_results) - skipped
@@ -1058,7 +1259,7 @@ def main(argv: list[str] | None = None) -> int:
     if env_failed:
         return 1
 
-    all_failed = [r for r in policy_results + runtime_results if not r.ok and not r.skipped]
+    all_failed = [r for r in policy_results + arch_results + runtime_results if not r.ok and not r.skipped]
     return 2 if all_failed else 0
 
 

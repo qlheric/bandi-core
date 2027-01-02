@@ -314,6 +314,7 @@ def dispatch_get(api: Any, handler: Any, parts: list[str], query: Mapping[str, l
                 ["auth", "logout"],
                 ["change-requests"],
                 ["approvals", "ac"],
+                ["ac-approvals", "batch"],
                 ["approvals", "go-live"],
                 ["otp", "go-live"],
                 ["uploads"],

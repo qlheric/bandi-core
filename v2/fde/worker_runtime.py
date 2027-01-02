@@ -194,55 +194,17 @@ class WorkerRuntime:
         *,
         pre_commit_event: Callable[[dict[str, Any]], Mapping[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
-        """更新作业状态文件；可选在落盘终态前先写终态事件，消除状态/事件可见性竞态。"""
-        repo = self._ha_repo()
-        if repo is not None:
-            from .pg_repository import HaStorageError
-
-            doc_key = self._job_key(engagement_id, run_id)
-            for _attempt in range(8):
-                job, ver = repo.get_document_with_version("worker_job", doc_key)
-                if job is None:
-                    raise WorkerRuntimeError("not_found", f"异步作业不存在：{run_id}")
-                updated = dict(job)
-                updater(updated)
-                # 防止并发进度更新覆盖掉另一 Pod 已写入的 cancel_requested=True
-                if job.get("cancel_requested"):
-                    updated["cancel_requested"] = True
-                updated["updated_at"] = _now_iso()
-                if pre_commit_event is not None:
-                    ev_payload = pre_commit_event(updated)
-                else:
-                    ev_payload = None
-                try:
-                    repo.put_document("worker_job", doc_key, engagement_id, updated, expected_version=ver)
-                except HaStorageError as exc:
-                    if exc.code == "version_conflict":
-                        continue
-                    raise
-                if ev_payload is not None:
-                    self._append_event(engagement_id, run_id, ev_payload, notify=False)
-                with self._cond:
-                    self._cond.notify_all()
-                return updated
-            raise WorkerRuntimeError("conflict", f"异步作业并发更新冲突：{run_id}")
-        jpath = _job_file(self.data_dir, engagement_id, run_id)
-        jpath.parent.mkdir(parents=True, exist_ok=True)
-        with process_file_lock(store._fde_lock_path(jpath)):
-            job = self._read_job_unlocked(jpath)
-            if job is None:
-                raise WorkerRuntimeError("not_found", f"异步作业不存在：{run_id}")
-            updater(job)
-            job["updated_at"] = _now_iso()
-            if pre_commit_event is not None:
-                ev_payload = pre_commit_event(job)
-                if ev_payload is not None:
-                    self._append_event(engagement_id, run_id, ev_payload, notify=False)
-            atomic_write_json(jpath, job, ensure_ascii=False, indent=2)
-        with self._cond:
-            self._cond.notify_all()
-        event_broker.publish_run_update(self.data_dir, engagement_id, run_id)
-        return job
+        """更新作业状态文件（委托 worker_event_io.update_job_doc，保持 0 竞态语义）。"""
+        return worker_event_io.update_job_doc(
+            self,
+            engagement_id,
+            run_id,
+            updater,
+            now_iso=_now_iso(),
+            jpath=_job_file(self.data_dir, engagement_id, run_id),
+            error_cls=WorkerRuntimeError,
+            pre_commit_event=pre_commit_event,
+        )
 
     def _is_cancel_requested(self, engagement_id: str, run_id: str) -> bool:
         key = self._job_key(engagement_id, run_id)

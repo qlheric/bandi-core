@@ -9,7 +9,7 @@ import time
 from typing import Any, Mapping
 
 from . import event_broker, store, worker_spi
-from .fs_lock import process_file_lock
+from .fs_lock import atomic_write_json, process_file_lock
 
 
 def read_job_unlocked(job_path: Path) -> dict[str, Any] | None:
@@ -157,9 +157,67 @@ def append_run_event(
     return event
 
 
+def update_job_doc(
+    runtime: Any,
+    engagement_id: str,
+    run_id: str,
+    updater: Any,
+    *,
+    now_iso: str,
+    jpath: Path,
+    error_cls: type[Exception],
+    pre_commit_event: Any = None,
+) -> dict[str, Any]:
+    """原子更新作业状态文档（HA 乐观锁 + File-First 跨进程文件锁），可选先落终态事件。"""
+    repo = runtime._ha_repo()
+    if repo is not None:
+        from .pg_repository import HaStorageError
+
+        doc_key = runtime._job_key(engagement_id, run_id)
+        for _attempt in range(8):
+            job, ver = repo.get_document_with_version("worker_job", doc_key)
+            if job is None:
+                raise error_cls("not_found", f"异步作业不存在：{run_id}")
+            updated = dict(job)
+            updater(updated)
+            if job.get("cancel_requested"):
+                updated["cancel_requested"] = True
+            updated["updated_at"] = now_iso
+            ev_payload = pre_commit_event(updated) if pre_commit_event is not None else None
+            try:
+                repo.put_document("worker_job", doc_key, engagement_id, updated, expected_version=ver)
+            except HaStorageError as exc:
+                if exc.code == "version_conflict":
+                    continue
+                raise
+            if ev_payload is not None:
+                runtime._append_event(engagement_id, run_id, ev_payload, notify=False)
+            with runtime._cond:
+                runtime._cond.notify_all()
+            return updated
+        raise error_cls("conflict", f"异步作业并发更新冲突：{run_id}")
+    jpath.parent.mkdir(parents=True, exist_ok=True)
+    with process_file_lock(store._fde_lock_path(jpath)):
+        job = runtime._read_job_unlocked(jpath)
+        if job is None:
+            raise error_cls("not_found", f"异步作业不存在：{run_id}")
+        updater(job)
+        job["updated_at"] = now_iso
+        if pre_commit_event is not None:
+            ev_payload = pre_commit_event(job)
+            if ev_payload is not None:
+                runtime._append_event(engagement_id, run_id, ev_payload, notify=False)
+        atomic_write_json(jpath, job, ensure_ascii=False, indent=2)
+    with runtime._cond:
+        runtime._cond.notify_all()
+    event_broker.publish_run_update(runtime.data_dir, engagement_id, run_id)
+    return job
+
+
 __all__ = [
     "read_job_unlocked",
     "read_job_locked",
     "read_events_after",
     "append_run_event",
+    "update_job_doc",
 ]

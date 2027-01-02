@@ -1239,6 +1239,11 @@ def run_local_chat_completion(
         str(system_prompt or "").strip()
         or "你是班底 FDE 私有化本地隔离执行器。严格遵守数据不出网边界，仅输出结构化分析、补丁建议或评审结论，不假装执行外部命令。"
     )
+    if force_final_synthesis:
+        sys_msg = (
+            sys_msg
+            + "\n请直接输出最终结构化结论，不再请求任何工具调用或额外轮次。"
+        )
     req_obj: dict[str, Any] = {
         "model": cfg["model"],
         "messages": [
@@ -1248,6 +1253,11 @@ def run_local_chat_completion(
         "temperature": 0.0,
         "stream": bool(stream),
     }
+    if max_tokens is not None:
+        bounded_max_tokens = int(max_tokens)
+        if bounded_max_tokens <= 0:
+            raise LocalExecutorError("invalid", "max_tokens 必须大于 0")
+        req_obj["max_tokens"] = bounded_max_tokens
     if cfg.get("reasoning_effort"):
         req_obj["reasoning_effort"] = cfg["reasoning_effort"]
 

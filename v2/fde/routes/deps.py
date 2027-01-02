@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 from pathlib import Path
 import time
@@ -12,15 +11,13 @@ import anyio
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
+from v2.console import audit as _WRITE_LOG_MODULE
 from v2.console import auth as auth_mod
 from v2.fde import browser_auth as browser_auth_mod
 from v2.fde import http_app as fde_http_app
 from v2.fde import rate_limit as rate_limit_mod
 from v2.fde import sso_oidc as sso_oidc_mod
 from v2.fde import team_auth as team_auth_mod
-
-# 按既有 R2 命名纪律动态加载写流水模块
-_WRITE_LOG_MODULE = importlib.import_module("v2.console.audit")
 
 
 class NativeHttpError(Exception):

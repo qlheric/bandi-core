@@ -1,5 +1,13 @@
 import { useEffect, useState } from 'react'
-import { getGovernanceTier, getPreCutoverChecklist, listChangeRequests, listInvites, previewRelease } from '../api'
+import {
+  getBrowserAuthActor,
+  getGovernanceTier,
+  getPreCutoverChecklist,
+  listChangeRequests,
+  listInvites,
+  previewRelease,
+  savePreCutoverChecklist,
+} from '../api'
 import {
   crStatusLabel,
   inviteState,
@@ -13,7 +21,7 @@ import { ChangeRequestPanel } from '../components/ChangeRequestPanel'
 import { EvidenceVisibilityPanel } from '../components/EvidenceVisibilityPanel'
 import { InvitationsPanel } from '../components/InvitationsPanel'
 import { ReleasePanel } from '../components/ReleasePanel'
-import { errorText, Panel } from '../components/shared'
+import { errorText } from '../components/shared'
 import { TeamGovernancePanel } from '../components/TeamGovernancePanel'
 import { TemplateCatalogPanel } from '../components/TemplateCatalogPanel'
 import type {
@@ -69,14 +77,71 @@ export function AdminView({
   const [preCutover, setPreCutover] = useState<PreCutoverChecklistView | null>(null)
   const [preCutoverBusy, setPreCutoverBusy] = useState(false)
   const [preCutoverErr, setPreCutoverErr] = useState('')
+  const [preCutoverSaving, setPreCutoverSaving] = useState(false)
+  const [preCutoverDraft, setPreCutoverDraft] = useState<
+    Record<string, { checked: boolean; waived: boolean; evidence_ref: string; waiver_reason: string }>
+  >({})
+
+  const syncPreCutoverDraft = (pc: PreCutoverChecklistView) => {
+    const next: Record<string, { checked: boolean; waived: boolean; evidence_ref: string; waiver_reason: string }> = {}
+    for (const item of pc.items || []) {
+      next[item.item_id] = {
+        checked: Boolean(item.checked),
+        waived: Boolean(item.waived),
+        evidence_ref: String(item.evidence_ref || ''),
+        waiver_reason: String(item.waiver_reason || ''),
+      }
+    }
+    setPreCutoverDraft(next)
+  }
 
   const loadPreCutover = () => {
     setPreCutoverBusy(true)
     setPreCutoverErr('')
     getPreCutoverChecklist(engagementId)
-      .then((res) => setPreCutover(res.pre_cutover))
+      .then((res) => {
+        setPreCutover(res.pre_cutover)
+        syncPreCutoverDraft(res.pre_cutover)
+      })
       .catch((cause: unknown) => setPreCutoverErr(errorText(cause)))
       .finally(() => setPreCutoverBusy(false))
+  }
+
+  const actorInfo = getBrowserAuthActor()
+  const canEditPreCutover = !actorInfo || (actorInfo.can_write && (actorInfo.role === 'fde_lead' || actorInfo.role === 'tenant_admin' || actorInfo.role === 'owner' || actorInfo.auth_kind === 'console_token'))
+
+  const handleSavePreCutover = () => {
+    if (!preCutover || preCutoverSaving) return
+    setPreCutoverSaving(true)
+    setPreCutoverErr('')
+    const payloadItems = (preCutover.items || []).map((item) => {
+      const row = preCutoverDraft[item.item_id] || {
+        checked: Boolean(item.checked),
+        waived: Boolean(item.waived),
+        evidence_ref: String(item.evidence_ref || ''),
+        waiver_reason: String(item.waiver_reason || ''),
+      }
+      return {
+        item_id: item.item_id,
+        checked: row.checked,
+        waived: row.waived,
+        evidence_ref: row.evidence_ref.trim(),
+        waiver_reason: row.waiver_reason.trim(),
+      }
+    })
+    savePreCutoverChecklist(engagementId, payloadItems, preCutover.version)
+      .then((res) => {
+        setPreCutover(res.pre_cutover)
+        syncPreCutoverDraft(res.pre_cutover)
+        onNotify?.('ok', '切服前 5 项门禁卡已保存（CAS 版本校验通过）')
+        onChanged()
+      })
+      .catch((cause: unknown) => {
+        const msg = errorText(cause)
+        setPreCutoverErr(msg)
+        onNotify?.('error', `保存切服前门禁失败：${msg}`)
+      })
+      .finally(() => setPreCutoverSaving(false))
   }
 
   const loadPreview = () => {
@@ -158,24 +223,28 @@ export function AdminView({
         onNotify={onNotify}
       />
 
-      <Panel
+      <div
         id="section-pre-cutover"
-        testId="panel-pre-cutover"
-        title="Pre-Cutover 切服前 5 项必答门禁卡"
-        kicker="与 bandi pre-cutover 同源 · 只读状态灯（B-011）"
-        action={
+        className="panel panel-span-full"
+        data-testid="panel-pre-cutover"
+      >
+        <header className="panel__head">
+          <div>
+            <span className="panel__kicker">与 bandi pre-cutover 同源 · 受控 CAS 版本锁签认</span>
+            <h3>切服前 5 项必答门禁卡</h3>
+          </div>
           <button
             className="ghost-btn"
             type="button"
             onClick={loadPreCutover}
-            disabled={preCutoverBusy}
+            disabled={preCutoverBusy || preCutoverSaving}
             data-testid="pre-cutover-refresh-btn"
           >
             {preCutoverBusy ? '读取中…' : '刷新门禁'}
           </button>
-        }
-      >
-        {preCutoverErr && <p className="admin-error">读取切服前门禁失败：{preCutoverErr}</p>}
+        </header>
+        <div className="panel__body">
+        {preCutoverErr && <p className="admin-error">切服前门禁操作失败：{preCutoverErr}</p>}
         {preCutover && (
           <>
             <div className="ops-chips" style={{ marginBottom: 8 }}>
@@ -189,26 +258,90 @@ export function AdminView({
             </div>
             <ul className="ops-list" data-testid="pre-cutover-items-list">
               {(preCutover.items || []).map((item) => {
-                const stText = item.checked ? '已确认' : item.waived ? '已豁免' : '待确认'
-                const stClass = item.checked ? 'pill--ok' : item.waived ? 'pill--info' : 'pill--warn'
+                const draft = preCutoverDraft[item.item_id] || {
+                  checked: Boolean(item.checked),
+                  waived: Boolean(item.waived),
+                  evidence_ref: String(item.evidence_ref || ''),
+                  waiver_reason: String(item.waiver_reason || ''),
+                }
+                const stText = draft.checked ? '已确认' : draft.waived ? '已豁免' : '待确认'
+                const stClass = draft.checked ? 'pill--ok' : draft.waived ? 'pill--info' : 'pill--warn'
                 return (
-                  <li key={item.item_id} className="ops-list__row">
-                    <span>
-                      <b>{item.defect_ref}</b> · {item.title}
-                      {item.evidence_ref ? `（证据：${item.evidence_ref}）` : ''}
-                      {item.waived && item.waiver_reason ? `（豁免：${item.waiver_reason}）` : ''}
-                    </span>
-                    <span className={`pill ${stClass}`}>{stText}</span>
+                  <li key={item.item_id} className="ops-list__row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <label className="inline-check">
+                        <input
+                          type="checkbox"
+                          checked={draft.checked}
+                          disabled={!canEditPreCutover || preCutoverSaving}
+                          onChange={(e) =>
+                            setPreCutoverDraft((prev) => ({
+                              ...prev,
+                              [item.item_id]: { ...draft, checked: e.target.checked, waived: e.target.checked ? false : draft.waived },
+                            }))
+                          }
+                        />
+                        <span>{item.title}</span>
+                      </label>
+                      <span className={`pill ${stClass}`}>{stText}</span>
+                    </div>
+                    {canEditPreCutover && (
+                      <div className="form-grid-2">
+                        <input
+                          type="text"
+                          placeholder="证据引用（例如 smoke-2026.log）"
+                          value={draft.evidence_ref}
+                          disabled={preCutoverSaving}
+                          onChange={(e) =>
+                            setPreCutoverDraft((prev) => ({
+                              ...prev,
+                              [item.item_id]: { ...draft, evidence_ref: e.target.value },
+                            }))
+                          }
+                        />
+                        <input
+                          type="text"
+                          placeholder="豁免理由（如适用）"
+                          value={draft.waiver_reason}
+                          disabled={preCutoverSaving || draft.checked}
+                          onChange={(e) =>
+                            setPreCutoverDraft((prev) => ({
+                              ...prev,
+                              [item.item_id]: {
+                                ...draft,
+                                waiver_reason: e.target.value,
+                                waived: Boolean(e.target.value.trim()),
+                              },
+                            }))
+                          }
+                        />
+                      </div>
+                    )}
                   </li>
                 )
               })}
             </ul>
-            <p className="admin-hint" style={{ marginTop: 8 }}>
-              签认命令：<code>bandi pre-cutover set --engagement {engagementId} --items-file pre_cutover_items.json</code>
-            </p>
+            {canEditPreCutover ? (
+              <div className="admin-actions" style={{ marginTop: 8 }}>
+                <button
+                  className="admin-btn admin-btn--primary"
+                  type="button"
+                  onClick={handleSavePreCutover}
+                  disabled={preCutoverSaving || preCutover.status === 'corrupt'}
+                  data-testid="pre-cutover-save-btn"
+                >
+                  {preCutoverSaving ? '保存中…' : '保存切服前门禁签认'}
+                </button>
+              </div>
+            ) : (
+              <p className="admin-hint" style={{ marginTop: 8 }} data-testid="pre-cutover-readonly-hint">
+                当前角色仅可只读查看；需由项目负责人（fde_lead）或租户管理员（tenant_admin）签认此切服前门禁卡。
+              </p>
+            )}
           </>
         )}
-      </Panel>
+        </div>
+      </div>
 
       <InvitationsPanel
         engagementId={engagementId}

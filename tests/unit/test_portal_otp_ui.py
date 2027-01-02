@@ -43,7 +43,11 @@ def _sources() -> dict[str, str]:
 
 
 def _app_code() -> str:
-    return _strip_comments(_sources()["App.tsx"])
+    src = _sources()
+    parts = [src["App.tsx"]]
+    if "portalRoutePages.tsx" in src:
+        parts.append(src["portalRoutePages.tsx"])
+    return _strip_comments("\n".join(parts))
 
 
 def _function_body(code: str, name: str) -> str:
@@ -107,8 +111,11 @@ def test_otp_send_and_approve_wiring() -> None:
     assert "api.decideGoLive(view.snapshot_sha256, 'approved', '', challengeId, otpCode, goLiveMeaning" in zone
     # 按钮文案「以…身份批准 Go-Live」
     assert "以${approvalRoleLabel(myStep)}身份批准 Go-Live" in zone
-    # 未发送 challenge / 码不足 6 位时批准按钮禁用
-    m = re.search(r"disabled=\{approving \|\| sending \|\| !challengeId \|\| !api\.isOtpCode\(otpCode\)\}", zone)
+    # 未发送 challenge / 码不足 6 位 / attestation 异常阻断时批准按钮禁用
+    m = re.search(
+        r"disabled=\{approving \|\| sending \|\| (?:signoffBlocked \|\| )?!challengeId \|\| !api\.isOtpCode\(otpCode\)\}",
+        zone,
+    )
     assert m, "批准按钮缺少 challenge + 6 位数字 禁用条件"
     # 不自动重试 / 不自动跳步 / 不代替用户批准：GoLiveZone 无 setTimeout/自动调用 decideGoLive/自动填码
     assert "setTimeout" not in zone

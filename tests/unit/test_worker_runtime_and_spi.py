@@ -233,7 +233,7 @@ def test_async_worker_job_end_to_end_with_cross_family_ai_and_human_signoff(tmp_
             ac_worker.promote_ac_run_to_evidence(tmp_path, "eng-async", run_id, actor="builder@corp.com")
         assert exc_prom.value.code == "review_required"
 
-        # 独立人类复核人通过 -> review_mode 升级为 cross_family_ai_and_human，作业终态推进至 completed
+        # 独立人类复核人通过 -> 未配本地模型端点时 AI 走 structural_only（v4.5.1 不冒充跨家族 LLM），人类独立签认后作业终态推进至 completed
         rev_res = ac_worker.review_ac_run(
             tmp_path,
             "eng-async",
@@ -242,8 +242,8 @@ def test_async_worker_job_end_to_end_with_cross_family_ai_and_human_signoff(tmp_
             review_note="已复核跨家族 AI 报告与磁盘只读证据一致",
             reviewer_actor="reviewer@corp.com",
         )
-        assert rev_res["review"]["review_mode"] == "cross_family_ai_and_human"
-        assert rev_res["review"]["review_artifact_sha256"] == final_job["review_artifact_sha256"]
+        assert rev_res["review"]["review_mode"] == "human_independent_signoff"
+        assert rev_res["ac_run"]["ai_review"]["review_artifact_sha256"] == final_job["review_artifact_sha256"]
         assert rt.get_job("eng-async", run_id)["status"] == "completed"
 
         prom_res = ac_worker.promote_ac_run_to_evidence(tmp_path, "eng-async", run_id, actor="reviewer@corp.com")
@@ -724,9 +724,11 @@ def test_cross_family_ai_review_uses_os_environ_and_blocks_duplicate_or_promoted
     rid = res["ac_run"]["run_id"]
 
     # 模拟服务端进程通过 os.environ 配置了本地隔离模型端点，但端点不可达 -> 应走 has_local_llm=True 并留下降级风险提示
+    # v4.5.1 诚实分级：端点不可达降级为 structural_only 时严禁假报 cross_family_verified=True
     monkeypatch.setenv("BANDI_LOCAL_LLM_BASE_URL", "http://127.0.0.1:1/v1")
     ai1 = ac_worker.run_cross_family_ai_review(tmp_path, "eng-env", rid, actor="builder@corp.com")
-    assert ai1["ai_review"]["cross_family_verified"] is True
+    assert ai1["ai_review"]["review_verification_tier"] == "structural_only"
+    assert ai1["ai_review"]["cross_family_verified"] is False
     # 如果没有读取 os.environ，本地模型分支根本不会触发，也就不会出现降级风险提示
     assert any("本地模型复核端点不可用" in r for r in ai1["ai_review"]["risks"])
 

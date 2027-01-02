@@ -417,14 +417,19 @@ def publish_release(
     engagement_id: str,
     *,
     published_by: str = "",
+    expected_candidate_sha256: str = "",
     now: datetime | None = None,
 ) -> Snapshot:
     """FDE 显式发布：按白名单组装当前候选内容 → 写不可变快照 → 原子更新当前发布指针。
 
     - engagement 不存在 → SnapshotError("engagement_missing")，不写快照、不写指针；
+    - 若传入 expected_candidate_sha256 且与最新候选哈希不一致 → SnapshotStale（防预览到发布 TOCTOU）；
     - 同 sha 快照已存在且合法 → 复用原 captured_at；已存在但损坏 → corrupt，不覆盖、不写指针；
     - 指针已指向同 sha → 保留旧 published_at / published_by，不刷新；新 sha 才更新指针。
     """
+    clean_expected = str(expected_candidate_sha256 or "").strip().lower()
+    if clean_expected and not is_sha256_hex(clean_expected):
+        raise SnapshotStale()
     with store.portal_process_lock(data_dir):
         payload = build_snapshot_payload(data_dir, engagement_id)
         # TASK-087：紧急变更复盘逾期闸——有逾期未复盘者拒绝发布（不写快照/不更新指针）
@@ -438,6 +443,8 @@ def publish_release(
                 f"存在逾期未复盘的紧急变更：{', '.join(overdue_ids)}；登记复盘后方可发布下一版本",
             )
         sha = _sha(payload)
+        if clean_expected and sha != clean_expected:
+            raise SnapshotStale()
         snap = _store_snapshot(
             data_dir,
             engagement_id,

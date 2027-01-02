@@ -1,6 +1,11 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import type React from 'react'
-import { activateEngagement, createEngagement, getPortfolioSummary, runPortfolioPatrol } from '../api'
+import {
+  activateEngagement,
+  createEngagement,
+  getPortfolioSummaryCore as getPortfolioSummary,
+  runPortfolioPatrolCore as runPortfolioPatrol,
+} from '../api/core'
 import {
   DataBadge,
   EmptyState,
@@ -11,9 +16,12 @@ import {
   pendingGateLabels,
   Progress,
 } from '../components/shared'
-import { SlideOverSheet } from '../components/SlideOverSheet'
-import { PortfolioStageChart } from '../components/TelemetryCharts'
-
+const SlideOverSheet = lazy(() =>
+  import('../components/SlideOverSheet').then((mod) => ({ default: mod.SlideOverSheet })),
+)
+const PortfolioStageChart = lazy(() =>
+  import('../components/TelemetryCharts').then((mod) => ({ default: mod.PortfolioStageChart })),
+)
 const QuickDeliveryWizard = lazy(() =>
   import('../components/QuickDeliveryWizard').then((mod) => ({ default: mod.QuickDeliveryWizard })),
 )
@@ -311,16 +319,18 @@ export function ListView({
         )}
       </div>
 
-      <SlideOverSheet
-        open={sheetOpen}
-        busy={createBusy}
-        title="新建客户交付项目"
-        kicker="默认强隔离 L3 · 可一步完成准入激活"
-        subtitle="已自动填充默认租户与建议编号；如需立项即开工，可展开下方准入材料区一步激活。"
-        testId="sheet-create-engagement"
-        width="md"
-        onClose={() => setSheetOpen(false)}
-      >
+      {sheetOpen && (
+        <Suspense fallback={null}>
+          <SlideOverSheet
+            open={sheetOpen}
+            busy={createBusy}
+            title="新建客户交付项目"
+            kicker="默认强隔离 L3 · 可一步完成准入激活"
+            subtitle="已自动填充默认租户与建议编号；如需立项即开工，可展开下方准入材料区一步激活。"
+            testId="sheet-create-engagement"
+            width="md"
+            onClose={() => setSheetOpen(false)}
+          >
         <form ref={createFormRef} className="admin-form" onSubmit={(e) => void onCreate(e)} data-testid="create-engagement-form">
           <label className="admin-field">
             <span>租户编号</span>
@@ -420,7 +430,9 @@ export function ListView({
             </button>
           </div>
         </form>
-      </SlideOverSheet>
+          </SlideOverSheet>
+        </Suspense>
+      )}
 
       <div className="board__grid">
         <div className="rows" data-testid="project-rows">
@@ -538,7 +550,9 @@ export function ListView({
               <span><i className="dot dot--go_live" />客户双签</span>
             </div>
           </Panel>
-          <PortfolioStageChart items={items} />
+          <Suspense fallback={<div className="panel" style={{ minHeight: 168 }} aria-hidden="true" />}>
+            <PortfolioStageChart items={items} />
+          </Suspense>
           {portfolio && portfolio.attention_queue.length > 0 && (
             <Panel title="待优先处置队列" kicker="跨项目风险预警" testId="panel-portfolio-attention">
               <div className="admin-table">

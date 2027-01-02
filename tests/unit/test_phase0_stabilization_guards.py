@@ -88,14 +88,16 @@ def test_phase0_fde_ui_clock_swr_keys_css_and_guards() -> None:
 def test_phase0_fde_portal_confirm_dragdrop_toast_otp_and_a11y() -> None:
     app = _strip_comments((FDE_PORTAL_SRC / "App.tsx").read_text(encoding="utf-8"))
     pages = _strip_comments((FDE_PORTAL_SRC / "portalPages.tsx").read_text(encoding="utf-8"))
+    route_pages = _strip_comments((FDE_PORTAL_SRC / "portalRoutePages.tsx").read_text(encoding="utf-8"))
     req_panels = _strip_comments((FDE_PORTAL_SRC / "portalRequestsPanels.tsx").read_text(encoding="utf-8"))
-    combined_pages = pages + "\n" + req_panels
+    combined_pages = pages + "\n" + route_pages + "\n" + req_panels
+    combined_app = app + "\n" + route_pages
     css = (FDE_PORTAL_SRC / "styles.css").read_text(encoding="utf-8")
 
-    # v4.3.2 将 AcRow（内含 PortalConfirmDialog）拆入 portalPages.tsx，App.tsx 通过 AcRow 挂载
-    assert "AcRow" in app and "PortalConfirmDialog" in combined_pages
-    assert "OtpCountdown" in app and "OtpCountdown" in combined_pages
-    assert "otpInputRef" in app
+    # v4.5.1：AcRow / RequirementsPage / GoLiveZone 懒加载拆入 portalRoutePages.tsx
+    assert "AcRow" in combined_app and "PortalConfirmDialog" in combined_pages
+    assert "OtpCountdown" in combined_app and "OtpCountdown" in combined_pages
+    assert "otpInputRef" in combined_app
     for handler in ("onDragEnter", "onDragOver", "onDragLeave", "onDrop"):
         assert handler in combined_pages, f"UploadZone 缺少 {handler}"
     assert "position: fixed;" in css

@@ -291,21 +291,26 @@ def test_frontend_uses_portal_api_only() -> None:
 
 
 def test_frontend_four_pages_present() -> None:
-    app = _sources()["App.tsx"]
-    for label in ("Overview", "Requirements", "Evidence", "Requests & Approvals"):
-        assert label in app, label
-    assert "邀请链接无效/已过期，请联系 FDE 重发" in app
-    assert "OTP 通道未配置" in app
+    """v4.5.1：门户已拆分懒加载路由子页（portalRoutePages.tsx）与独立登录页（PortalAuthGate.tsx），
+    按语义校验四个核心路由、邀请失效引导与地址栏 token 清理，严禁靠 App.tsx 注释藏旧字面量凑绿。"""
+    src = _sources()
+    app = _strip_comments(src["App.tsx"])
+    all_code = "\n".join(_strip_comments(v) for v in src.values())
+    for route_key in ("'overview'", "'requirements'", "'evidence'", "'requests'"):
+        assert route_key in app, route_key
+    assert "PortalAuthGate" in app
+    assert "邀请链接" in all_code
+    assert "OTP 通道未配置" in all_code
     assert "replaceState" in app       # token 兑换后从地址栏移除
 
 
 def test_frontend_submits_snapshot_sha() -> None:
     """TASK-069 §3.1-7：decideAc / requestGoLiveOtp / decideGoLive 的请求体都带 snapshot_sha256；
-    App 把 EngagementView 顶层 snapshot_sha256 传给 decideAc；TASK-113 起 Go-Live OTP 入口由 view.smtp_ready 驱动（静态细节见 test_portal_otp_ui.py）。
-    修复前：decideAc 只发 ac_id/decision/comment，也没有 /otp/go-live、/approvals/go-live 客户端 → 红。"""
+    App 与懒加载路由页把 EngagementView 顶层 snapshot_sha256 传给 decideAc；TASK-113 起 Go-Live OTP 入口由 view.smtp_ready 驱动。"""
     src = _sources()
     api = _strip_comments(src["api.ts"])
     app = _strip_comments(src["App.tsx"])
+    all_code = "\n".join(_strip_comments(v) for v in src.values())
     types = _strip_comments(src["types.ts"])
 
     params, body = _ts_function(api, "decideAc")
@@ -320,15 +325,14 @@ def test_frontend_submits_snapshot_sha() -> None:
     # EngagementView 顶层带 snapshot_sha256
     m = re.search(r"export interface EngagementView \{(.*?)\n\}", types, re.S)
     assert m and re.search(r"^\s*snapshot_sha256: string$", m.group(1), re.M)
-    # App：AcRow 取顶层 SHA 并在 decideAc 调用中传入（不是 go_live 的历史 SHA）
-    assert "snapshotSha={view.snapshot_sha256}" in app
-    assert re.search(r"api\.decideAc\(acId, snapshotSha,", app)
-    assert not re.search(r"api\.decide\w*\([^)]*go_live\.snapshot_sha256", app)
-    assert not re.search(r"api\.decide\w*\([^)]*gl\.snapshot_sha256", app)
+    # 路由页：AcRow 取顶层 SHA 并在 decideAc 调用中传入（不是 go_live 的历史 SHA）
+    assert "snapshotSha={view.snapshot_sha256}" in all_code
+    assert re.search(r"api\.decideAc\(acId, snapshotSha,", all_code)
+    assert not re.search(r"api\.decide\w*\([^)]*go_live\.snapshot_sha256", all_code)
+    assert not re.search(r"api\.decide\w*\([^)]*gl\.snapshot_sha256", all_code)
     # TASK-113：不再有 OTP_CHANNEL_READY=false 硬编码开关；改由后端 view.smtp_ready 驱动
-    # （smtp_ready=false 时界面 fail-closed 提示“OTP 通道未配置”，见 test_portal_otp_ui.py）
-    assert "OTP_CHANNEL_READY" not in app
-    assert "view.smtp_ready" in app
+    assert "OTP_CHANNEL_READY" not in all_code
+    assert "view.smtp_ready" in all_code
 
 
 def test_frontend_logout_clears_csrf_only_after_server_confirms() -> None:
