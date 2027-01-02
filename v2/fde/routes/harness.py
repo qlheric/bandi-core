@@ -50,15 +50,24 @@ router = APIRouter(prefix="/api/fde", tags=["fde-harness"])
 
 _HARNESS_HTTP_STATUS: dict[str, int] = {
     "invalid": 400,
+    "invalid_track": 400,
     "unknown_engine": 400,
     "invalid_workspace": 400,
     "invalid_state": 409,
+    "already_promoted": 409,
+    "already_exists": 409,
+    "verification_not_passed": 409,
+    "blind_review_not_approved": 409,
+    "missing_artifact": 409,
+    "missing_file_hashes": 409,
     "recursion_depth_exceeded": 409,
     "same_family_forbidden": 409,
     "no_artifact_to_review": 409,
     "unsafe_workspace": 403,
     "egress_blocked": 403,
     "pep_denied": 403,
+    "sod_violation": 403,
+    "sod_approval_required": 403,
     "not_found": 404,
     "integrity_error": 409,
     "header_too_large": 413,
@@ -66,7 +75,7 @@ _HARNESS_HTTP_STATUS: dict[str, int] = {
     "outcome_unknown": 504,
 }
 _TERMINAL_PHASES: frozenset[str] = frozenset(
-    {"awaiting_review", "awaiting_permission", "stopped", "cancelled", "failed"}
+    {"awaiting_review", "awaiting_permission", "promoted", "stopped", "cancelled", "failed"}
 )
 
 
@@ -325,6 +334,19 @@ async def start_harness_session_route(
                     deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"session_id": res["session"]["session_id"], "engine": spec.engine_id, "phase": res["session"]["phase"]})
                     return 201, res
 
+                eid = fde_store_mod.validate_safe_id(engagement_id, "engagement_id")
+                clean_ac = fde_store_mod.validate_safe_id(ac_id, "ac_id")
+                sid = f"hses_{uuid.uuid4().hex[:12]}"
+                lim_t2 = HarnessLimits(max_wall_seconds=max(15.0, min(900.0, timeout_s)))
+                init_sess = EngineSession(
+                    session_id=sid, engagement_id=eid, ac_id=clean_ac, goal=goal, actor=actor_id,
+                    artifact_track=track, provider_kind=f"track2:{spec.engine_id}", model=str(model or spec.engine_id),
+                    phase="running", workspace_mode="sanitized_clone", sandbox_dir="",
+                    source_workspace=str(ws) if ws else "", limits=lim_t2.as_dict(),
+                )
+                init_events: list[dict[str, Any]] = []
+                hdr = save_session_state(Path(app.data_dir), init_sess, init_events)
+
                 def _bg_t2() -> None:
                     try:
                         run_track2_session(
@@ -332,13 +354,14 @@ async def start_harness_session_route(
                             actor=actor_id, artifact_track=track, model=model, workspace=ws, timeout_s=timeout_s,
                             allow_key_env=api_key_env, allow_test_file_edits=allow_tests,
                             run_docker_tests=run_docker, docker_runner=docker_runner, noncode_suite_rel=noncode_suite,
+                            session_id=sid,
                         )
                     except Exception:
                         pass
 
-                threading.Thread(target=_bg_t2, name=f"bandi-track2-{spec.engine_id}", daemon=True).start()
-                deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"engine": spec.engine_id, "phase": "running"})
-                return 202, {"accepted": True, "engine": spec.engine_id, "phase": "running"}
+                threading.Thread(target=_bg_t2, name=f"bandi-track2-{sid}", daemon=True).start()
+                deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"session_id": sid, "engine": spec.engine_id, "phase": "running"})
+                return 202, {"session": hdr, "events": init_events}
 
             if not base_url or not model:
                 raise HarnessError("invalid", "内置轨道 1 引擎必须提供 base_url 与 model")
@@ -563,3 +586,85 @@ async def blind_review_harness_session_route(
 
     payload = await anyio.to_thread.run_sync(_review)
     return deps.fde_json_response(request, 200, payload)
+
+
+@router.post(
+    "/engagements/{engagement_id}/harness/sessions/{session_id}/promote",
+    summary="独立四眼复核人将已验真 Harness 会话晋升为正式 Evidence（严禁同人自批）",
+)
+async def promote_harness_session_route(
+    engagement_id: str,
+    session_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_write_actor),
+) -> Response:
+    from v2.fde import harness_bridge
+
+    if not fde_v20._is_safe_segment(engagement_id) or not fde_v20._is_safe_segment(session_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 或 session_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    data = await deps.read_json_body_bounded(request, max_bytes=32 * 1024)
+    app = deps.get_fde_app(request)
+    action = "fde.harness.promote"
+    started = time.monotonic()
+    actor_id = deps.authenticated_actor_identity(actor)
+
+    def _promote() -> dict[str, Any]:
+        wlog = app.get_write_log()
+        entry_id = wlog.append(action, actor=actor.actor_label, target={"engagement_id": engagement_id, "session_id": session_id}, result=deps._WRITE_LOG_MODULE.RESULT_STARTED)
+        try:
+            res = harness_bridge.promote_harness_session_to_evidence(
+                Path(app.data_dir),
+                engagement_id,
+                session_id,
+                reviewer_actor=actor_id,
+                comment=str(data.get("comment") or ""),
+                evidence_id=str(data.get("evidence_id") or ""),
+                visibility=str(data.get("visibility") or "internal"),
+            )
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"evidence_id": res["evidence"]["evidence_id"], "signoff_event_id": res["signoff_event_id"]})
+            return res
+        except (HarnessError, ValueError) as exc:
+            code = str(getattr(exc, "code", "invalid") or "invalid")
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", code)
+            raise deps.NativeHttpError(_harness_status(code), code, str(exc)) from None
+
+    payload = await anyio.to_thread.run_sync(_promote)
+    return deps.fde_json_response(request, 200, payload)
+
+
+@router.get(
+    "/engagements/{engagement_id}/harness/sessions/{session_id}/patch-pack",
+    summary="从已四眼晋升的 code_patch Harness 会话导出离线防篡改补丁交接包 ZIP",
+)
+async def download_harness_patch_pack_route(
+    engagement_id: str,
+    session_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_read_actor),
+) -> Response:
+    from v2.fde import harness_bridge
+
+    if not fde_v20._is_safe_segment(engagement_id) or not fde_v20._is_safe_segment(session_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 或 session_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    app = deps.get_fde_app(request)
+
+    def _export() -> dict[str, Any]:
+        return harness_bridge.export_harness_session_patch_pack(Path(app.data_dir), engagement_id, session_id)
+
+    try:
+        res = await anyio.to_thread.run_sync(_export)
+    except (HarnessError, ValueError) as exc:
+        code = str(getattr(exc, "code", "invalid") or "invalid")
+        return deps.fde_error_response(request, _harness_status(code), code, str(exc))
+    return Response(
+        content=res["zip_bytes"],
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{res["filename"]}"',
+            "X-Bandi-Pack-Sha256": str(res["zip_sha256"]),
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

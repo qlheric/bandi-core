@@ -38,9 +38,9 @@ def _guard_write_target(rel_posix: str) -> None:
 def bandi_sense(workspace_dir: Path | str | None) -> dict[str, Any]:
     """原语 6：只读探测工作区语言栈、非代码交付物与测试范围置信度（多语言混仓缺统一测脚本 fail-closed）。"""
     empty = {
-        "exists": False, "languages": [], "noncode_kinds": [], "suggested_track": "code_patch",
-        "detected_runners": [], "has_unified_verifier": False, "confidence": "low",
-        "needs_scope_confirmation": True, "scope_chip": "请确认验证范围",
+        "exists": False, "languages": [], "noncode_kinds": [], "detected_noncode_suites": [],
+        "suggested_track": "code_patch", "detected_runners": [], "has_unified_verifier": False,
+        "confidence": "low", "needs_scope_confirmation": True, "scope_chip": "请确认验证范围",
     }
     if not workspace_dir:
         return empty
@@ -50,8 +50,12 @@ def bandi_sense(workspace_dir: Path | str | None) -> dict[str, Any]:
 
     langs: set[str] = set()
     noncode: set[str] = set()
+    noncode_suites: set[str] = set()
     runners: set[str] = set()
     has_unified = (root / "bandi-verifiers.json").is_file() or (root / "Makefile").is_file()
+    for cand in (".bandi/noncode-suite.json", "noncode-suite.json"):
+        if (root / cand).is_file():
+            noncode.add("noncode_suite"); noncode_suites.add(cand)
 
     if (root / "pyproject.toml").is_file() or (root / "requirements.txt").is_file() or any(root.glob("*.py")):
         langs.add("python"); runners.add("pytest")
@@ -83,7 +87,7 @@ def bandi_sense(workspace_dir: Path | str | None) -> dict[str, Any]:
         elif suf in (".docx", ".xlsx", ".pptx", ".pdf"):
             noncode.add(suf.lstrip("."))
         elif name.endswith(".noncode-suite.json") or name == "noncode-suite.json":
-            noncode.add("noncode_suite")
+            noncode.add("noncode_suite"); noncode_suites.add(item.relative_to(root).as_posix())
 
     lang_list, noncode_list = sorted(langs), sorted(noncode)
     suggested_track = "noncode_eval" if (noncode_list and not lang_list) else "code_patch"
@@ -100,6 +104,7 @@ def bandi_sense(workspace_dir: Path | str | None) -> dict[str, Any]:
 
     return {
         "exists": True, "languages": lang_list, "noncode_kinds": noncode_list,
+        "detected_noncode_suites": sorted(noncode_suites),
         "suggested_track": suggested_track, "detected_runners": sorted(runners),
         "has_unified_verifier": has_unified, "confidence": conf,
         "needs_scope_confirmation": needs_confirm, "scope_chip": chip,

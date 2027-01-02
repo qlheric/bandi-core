@@ -120,6 +120,7 @@ class EngineSession:
     pending_permission: dict[str, Any] | None = None
     turn_end_reason: dict[str, Any] | None = None
     verification_summary: dict[str, Any] | None = None
+    promotion: dict[str, Any] | None = None
     blob_key: str = ""
     blob_sha256: str = ""
     created_at: str = field(default_factory=utc_now_iso)
@@ -144,6 +145,7 @@ class EngineSession:
             "pending_permission": dict(h["pending_permission"]) if isinstance(h.get("pending_permission"), Mapping) else None,
             "turn_end_reason": dict(h["turn_end_reason"]) if isinstance(h.get("turn_end_reason"), Mapping) else None,
             "verification_summary": dict(h["verification_summary"]) if isinstance(h.get("verification_summary"), Mapping) else None,
+            "promotion": dict(h["promotion"]) if isinstance(h.get("promotion"), Mapping) else None,
             "blob_key": str(h.get("blob_key") or ""), "blob_sha256": str(h.get("blob_sha256") or ""),
             "created_at": str(h.get("created_at") or utc_now_iso()),
             "updated_at": str(h.get("updated_at") or utc_now_iso()),
@@ -165,6 +167,7 @@ class EngineSession:
             "pending_permission": dict(self.pending_permission) if isinstance(self.pending_permission, dict) else None,
             "turn_end_reason": dict(self.turn_end_reason) if isinstance(self.turn_end_reason, dict) else None,
             "verification_summary": dict(self.verification_summary) if isinstance(self.verification_summary, dict) else None,
+            "promotion": dict(self.promotion) if isinstance(self.promotion, dict) else None,
             "blob_key": self.blob_key, "blob_sha256": self.blob_sha256,
             "created_at": self.created_at, "updated_at": self.updated_at,
         }

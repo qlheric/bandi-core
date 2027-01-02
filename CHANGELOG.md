@@ -3,6 +3,20 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v4.8.0] - 2027-01-02
+
+### Harness Delivery Closure: Four-Eyes Promotion, Patch Pack Export, Track-2 Live SSE, Tier-1 Docker & Non-Code Pilot Closure
+- **Last-Mile FDE Bridge (`v2/fde/harness_bridge.py`, Zero Bloat to Kernel Caps)**:
+  - Added `promote_harness_session_to_evidence` (`POST /api/fde/engagements/{eid}/harness/sessions/{sid}/promote`, `bandi harness promote`) enforcing four-eyes SoD (`reviewer != session.actor`), clean-shadow `passed=True`, non-rejected cross-family blind review, `events.jsonl` hash-chain `signoff.recorded` anchoring, formal `Evidence` registration with honest `verified_by_runner` / `evidence_fidelity`, and `phase="promoted"`.
+  - Added `export_harness_session_patch_pack` (`GET /api/fde/engagements/{eid}/harness/sessions/{sid}/patch-pack`, `bandi harness export-pack --verify`) reusing `bandi-patch-handoff-pack/1.0` verbatim (verified directly by `verify_patch_handoff_pack` and `bandi apply-pack --dry-run/--worktree`).
+  - Added `scaffold_noncode_pilot_suite` (`bandi init-noncode-suite`) generating 5-domain 24-case deterministic pilot suites (`.bandi/noncode-suite.json`).
+- **Track-2 Live SSE Streaming & Cooperative Cancellation (`v2/harness_track2/runner.py`, 932/1,000 LOC)**:
+  - Async Track-2 dispatch now pre-allocates `session_id` and persists the initial `running` header immediately (`202 {"session", "events"}`), streams live throttled tool/thought events during execution, and terminates the full process tree immediately upon cooperative `cancel_requested`.
+- **Kernel Non-Code Fail-Closed & Tier-1 Docker Wiring (`v2/harness/`, 1,404/1,500 LOC)**:
+  - Eliminated false greens in `noncode_eval` when no deterministic suite is present (`passed=False, reason="noncode_suite_required"`), added automatic `.bandi/noncode-suite.json` discovery in `bandi_sense`, retained `file_hashes` / `diff_stats` / Tier-0/1 proof metadata in `artifact_delta`, and wired `--docker` / `--docker-runner` on `bandi harness run`.
+- **Lazy Studio UI Closure (`fde-ui/src/components/HarnessStudioPanel.tsx`, 0 B Initial Gzip Increase)**:
+  - Added in-place four-eyes promotion action, promoted evidence badge, authenticated offline `.zip` patch-pack download button, Tier-1 Docker toggle, auto-discovered non-code suite selector, and 3-tier redline breakdown.
+
 ## [v4.7.0] - 2027-01-02
 
 ### Track 2 Managed External Agents & Cross-Family Readonly Blind Review

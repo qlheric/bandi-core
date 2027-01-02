@@ -40,13 +40,19 @@ def _verify_in_fresh_shadow(
     *, data_dir: Path, engagement_id: str, artifact_track: str, source_workspace: Path | None,
     sandbox_dir: Path, baseline: Mapping[str, str], allow_test_file_edits: bool = False,
     run_docker_tests: bool = False, docker_runner: str = "unittest", noncode_suite_rel: str = "",
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """丢弃探索期信用，在全新洁净影子树中重跑 L1 确定性验真（patch_sandbox / noncode_eval）。"""
     changes = _extract_sandbox_changes(sandbox_dir, baseline)
     if artifact_track == "noncode_eval":
         if noncode_suite_rel:
-            suite_file = (sandbox_dir / noncode_suite_rel).resolve()
-            if suite_file.is_relative_to(sandbox_dir.resolve()) and suite_file.is_file():
+            # 反作弊：优先从只读原工作区读取 .bandi/noncode-suite.json，防沙箱内篡改评测套件并兼容影子树忽略隐藏目录
+            suite_root = Path(source_workspace).resolve() if source_workspace is not None else sandbox_dir.resolve()
+            suite_file = (suite_root / noncode_suite_rel).resolve()
+            if not (suite_file.is_relative_to(suite_root) and suite_file.is_file()):
+                suite_root = sandbox_dir.resolve()
+                suite_file = (suite_root / noncode_suite_rel).resolve()
+            if suite_file.is_relative_to(suite_root) and suite_file.is_file():
                 suite_doc = json.loads(suite_file.read_text(encoding="utf-8"))
                 tmp_nc = Path(tempfile.mkdtemp(prefix="bandi-noncode-shadow-"))
                 try:
@@ -61,12 +67,19 @@ def _verify_in_fresh_shadow(
                 return {
                     "track": "noncode_eval", "passed": bool(rep.get("release_gate_passed")),
                     "verdict": str(rep.get("verdict") or "FAIL"), "pass_rate": float(rep.get("pass_rate") or 0.0),
+                    "suite_id": str(rep.get("suite_id") or ""), "domain": str(rep.get("domain") or ""),
+                    "total_cases": int(rep.get("total_cases") or 0), "eval_run_id": str(rep.get("run_id") or ""),
+                    "eval_artifact_sha256": str(rep.get("artifact_sha256") or ""),
                     "redline_violations": int(rep.get("redline_violations") or 0),
+                    "failed_redline_cases": list(rep.get("failed_redline_cases") or [])[:12],
+                    "failed_abstention_cases": list(rep.get("failed_abstention_cases") or [])[:12],
+                    "failed_core_cases": list(rep.get("failed_core_cases") or [])[:12],
                     "changed_files": [c["path"] for c in changes],
                     "zero_trust_reverified": True, "auto_promoted": False, "auto_approved": False,
                 }
         return {
-            "track": "noncode_eval", "passed": len(changes) > 0, "changed_files": [c["path"] for c in changes],
+            "track": "noncode_eval", "passed": False, "reason": "noncode_suite_required",
+            "changed_files": [c["path"] for c in changes],
             "zero_trust_reverified": True, "auto_promoted": False, "auto_approved": False,
         }
 
@@ -87,9 +100,14 @@ def _verify_in_fresh_shadow(
             if orig_file.is_relative_to(src_root) and orig_file.is_file():
                 norm_edits.append({"path": rel, "search": orig_file.read_text(encoding="utf-8", errors="replace"), "replace": ch["new_text"]})
 
+    pipe_env = dict(env) if env is not None else None
+    if run_docker_tests:
+        import os as _os
+        pipe_env = dict(_os.environ) if pipe_env is None else dict(pipe_env)
+        pipe_env[patch_sandbox.DOCKER_VERIFIER_ENV] = "1"
     pipe = patch_sandbox.run_patch_proposal_pipeline(
         src_root, norm_edits, allow_test_file_edits=bool(allow_test_file_edits),
-        run_docker_tests=bool(run_docker_tests), docker_runner=docker_runner,
+        run_docker_tests=bool(run_docker_tests), docker_runner=docker_runner, env=pipe_env,
     )
     t0 = pipe.get("tier0_report") if isinstance(pipe.get("tier0_report"), Mapping) else {}
     t1 = pipe.get("tier1_report") if isinstance(pipe.get("tier1_report"), Mapping) else {}
@@ -97,8 +115,11 @@ def _verify_in_fresh_shadow(
         "track": "code_patch", "passed": bool(pipe.get("passed")), "changed_files": list(pipe.get("changed_files") or []),
         "patch_sha256": str(pipe.get("patch_sha256") or ""), "tier0_passed": bool(t0.get("passed")),
         "tier0_blockers": int(t0.get("blocker_count") or 0), "tier1_executed": bool(t1.get("executed")),
-        "tier1_passed": bool(t1.get("passed")), "zero_trust_reverified": True, "auto_promoted": False, "auto_approved": False,
+        "tier1_passed": bool(t1.get("passed")), "tier1_status": str(t1.get("status") or ""),
+        "zero_trust_reverified": True, "auto_promoted": False, "auto_approved": False,
         "_unified_diff": str(pipe.get("unified_diff") or "")[:32000],
+        "_file_hashes": dict(pipe.get("file_hashes") or {}), "_diff_stats": dict(pipe.get("diff_stats") or {}),
+        "_tier0_report": dict(t0), "_tier1_report": dict(t1) if t1 else None,
     }
 
 
@@ -238,11 +259,18 @@ def run_harness_turn(
                     data_dir=data_dir, engagement_id=session.engagement_id, artifact_track=session.artifact_track,
                     source_workspace=src_ws, sandbox_dir=sb_dir, baseline=baseline_snapshot,
                     allow_test_file_edits=allow_test_file_edits, run_docker_tests=run_docker_tests,
-                    docker_runner=docker_runner, noncode_suite_rel=noncode_suite_rel,
+                    docker_runner=docker_runner, noncode_suite_rel=noncode_suite_rel, env=env,
                 )
                 diff_blob = str(ver.pop("_unified_diff", "") or "")
+                file_hashes = ver.pop("_file_hashes", None) or {}
+                diff_stats = ver.pop("_diff_stats", None) or {}
+                t0_rep, t1_rep = ver.pop("_tier0_report", None) or {}, ver.pop("_tier1_report", None)
                 if diff_blob:
-                    _append_ev(events, "artifact_delta", turn_id, {"patch_sha256": ver.get("patch_sha256", ""), "changed_files": ver.get("changed_files", []), "unified_diff": diff_blob})
+                    _append_ev(events, "artifact_delta", turn_id, {
+                        "patch_sha256": ver.get("patch_sha256", ""), "changed_files": ver.get("changed_files", []),
+                        "unified_diff": diff_blob, "file_hashes": file_hashes, "diff_stats": diff_stats,
+                        "tier0_report": t0_rep, "tier1_report": t1_rep, "allow_test_file_edits": bool(allow_test_file_edits),
+                    })
                 session.verification_summary = ver
                 _append_ev(events, "verification_summary", turn_id, ver)
                 if on_event:

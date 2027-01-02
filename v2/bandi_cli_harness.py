@@ -404,6 +404,9 @@ def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], P
         model = str(getattr(args, "model", "") or "").strip()
         ws_raw = str(getattr(args, "workspace", "") or "").strip()
         ws = Path(ws_raw).resolve() if ws_raw else None
+        run_docker = bool(getattr(args, "docker", False))
+        docker_runner = str(getattr(args, "docker_runner", "unittest") or "unittest").strip()
+        run_env = _docker_cli_env(run_docker)
 
         if engine != "builtin":
             from v2.harness_track2 import run_track2_session
@@ -423,7 +426,10 @@ def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], P
                     workspace=ws,
                     timeout_s=float(getattr(args, "max_wall", 240.0) or 240.0),
                     allow_key_env=str(getattr(args, "api_key_env", "") or ""),
+                    run_docker_tests=run_docker,
+                    docker_runner=docker_runner,
                     noncode_suite_rel=str(getattr(args, "noncode_suite", "") or ""),
+                    env=run_env,
                 )
             except (HarnessError, ValueError) as exc:
                 return _emit_error(args, "harness", str(getattr(exc, "code", "harness_failed")), str(exc))
@@ -457,7 +463,10 @@ def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], P
                 api_key_env=str(getattr(args, "api_key_env", "") or ""),
                 workspace=ws,
                 limits=limits,
+                run_docker_tests=run_docker,
+                docker_runner=docker_runner,
                 noncode_suite_rel=str(getattr(args, "noncode_suite", "") or ""),
+                env=run_env,
             )
         except (HarnessError, ValueError) as exc:
             return _emit_error(args, "harness", str(getattr(exc, "code", "harness_failed")), str(exc))
@@ -531,7 +540,101 @@ def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], P
             print(f"[bandi harness review] sid={sid} reviewer={br['reviewer_engine']}({br['reviewer_family']}) verdict={br['verdict']} tier={br['review_verification_tier']}")
         return 0
 
+    if action == "promote":
+        from v2.fde import harness_bridge
+
+        sid = str(getattr(args, "session", "") or "").strip()
+        if not sid:
+            return _emit_error(args, "harness", "invalid", "bandi harness promote 需提供 --session")
+        try:
+            res = harness_bridge.promote_harness_session_to_evidence(
+                data_dir,
+                eid,
+                sid,
+                reviewer_actor=str(getattr(args, "actor", "") or "").strip(),
+                comment=str(getattr(args, "comment", "") or getattr(args, "note", "") or ""),
+                evidence_id=str(getattr(args, "evidence_id", "") or ""),
+                visibility=str(getattr(args, "visibility", "internal") or "internal"),
+            )
+        except (HarnessError, ValueError) as exc:
+            return _emit_error(args, "harness", str(getattr(exc, "code", "promote_failed")), str(exc))
+        out = {"ok": True, **res}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            ev = res["evidence"]
+            print(f"[bandi harness promote] sid={sid} evidence={ev['evidence_id']} signoff={res['signoff_event_id']} verified_by_runner={res['promotion']['verified_by_runner']}")
+        return 0
+
+    if action == "export-pack":
+        from v2.fde import harness_bridge, patch_handoff_pack
+
+        sid = str(getattr(args, "session", "") or "").strip()
+        if not sid:
+            return _emit_error(args, "harness", "invalid", "bandi harness export-pack 需提供 --session")
+        tmp_zip: Path | None = None
+        try:
+            res = harness_bridge.export_harness_session_patch_pack(data_dir, eid, sid)
+            out_path = Path(args.out).resolve() if str(getattr(args, "out", "") or "").strip() else (Path.cwd() / str(res["filename"])).resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".bandi-hpack-", suffix=".tmp", dir=str(out_path.parent))
+            os.close(fd)
+            tmp_zip = Path(tmp_name)
+            tmp_zip.write_bytes(res["zip_bytes"])
+            verify_res: dict[str, Any] | None = None
+            if bool(getattr(args, "verify", False)):
+                verify_res = patch_handoff_pack.verify_patch_handoff_pack(tmp_zip, prefer_rust=True)
+                if not verify_res.get("ok"):
+                    tmp_zip.unlink(missing_ok=True)
+                    tmp_zip = None
+                    return _emit_error(args, "harness", "verification_failed", f"导出后离线验签未通过：{verify_res.get('error')}")
+            os.replace(str(tmp_zip), str(out_path))
+            tmp_zip = None
+        except (HarnessError, ValueError, OSError) as exc:
+            if tmp_zip is not None:
+                tmp_zip.unlink(missing_ok=True)
+            return _emit_error(args, "harness", str(getattr(exc, "code", "export_failed")), str(exc))
+        out = {
+            "ok": True,
+            "engagement_id": eid,
+            "session_id": sid,
+            "out_path": str(out_path),
+            "filename": res["filename"],
+            "zip_sha256": res["zip_sha256"],
+            "patch_sha256": res["patch_sha256"],
+            "changed_files": res["changed_files"],
+            "verification": verify_res,
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"[bandi harness export-pack] out={out_path} sha={res['zip_sha256'][:12]} files={len(res['changed_files'])}")
+        return 0
+
     return _emit_error(args, "harness", "invalid", f"未知动作：{action}")
+
+
+def cmd_init_noncode_suite(args: argparse.Namespace, default_data_dir_fn: Callable[[str], Path]) -> int:
+    from v2.fde import harness_bridge
+    from v2.harness import HarnessError
+
+    del default_data_dir_fn
+    try:
+        res = harness_bridge.scaffold_noncode_pilot_suite(
+            Path(str(args.workspace)).resolve(),
+            domain=str(getattr(args, "domain", "agent_report") or "agent_report"),
+            suite_id=str(getattr(args, "suite_id", "") or ""),
+            case_count=int(getattr(args, "count", 24) or 24),
+            rel_out=str(getattr(args, "out", ".bandi/noncode-suite.json") or ".bandi/noncode-suite.json"),
+            overwrite=bool(getattr(args, "overwrite", False)),
+        )
+    except (HarnessError, ValueError, OSError) as exc:
+        return _emit_error(args, "init-noncode-suite", str(getattr(exc, "code", "init_failed")), str(exc))
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"[bandi init-noncode-suite] wrote {res['suite_rel_path']} domain={res['domain']} cases={res['total_cases']} sha={res['sha256'][:12]}")
+    return 0
 
 
 __all__ = [
@@ -542,4 +645,5 @@ __all__ = [
     "cmd_pack_export",
     "cmd_rework",
     "cmd_harness",
+    "cmd_init_noncode_suite",
 ]

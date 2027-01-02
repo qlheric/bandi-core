@@ -17,7 +17,7 @@ from v2.fde import egress_guard, store as fde_store
 from v2.harness.abi import ARTIFACT_TRACKS, EngineSession, HarnessError, HarnessEvent, HarnessLimits, TurnEndReason, utc_now_iso
 from v2.harness.loop import _build_pinned_context, _verify_in_fresh_shadow
 from v2.harness.sandbox_pep import prepare_isolated_sandbox
-from v2.harness.session_store import save_session_state
+from v2.harness.session_store import load_session_header, save_session_state
 
 from .registry import TRACK2_DEPTH_ENV, TRACK2_MAX_DEPTH, build_engine_command, get_engine_spec
 
@@ -202,8 +202,10 @@ def execute_managed_cli(
     stdin_text: str,
     timeout_s: float,
     engine_id: str,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """带独立 stdout/stderr 读取线程与 Windows 进程树哨兵的受控执行器（严守 R4/R6）。"""
+    """带独立 stdout/stderr 读取线程、实时事件回调与 Windows 进程树防挂死/协作取消哨兵（严守 R4/R6）。"""
     kwargs: dict[str, Any] = {
         "cwd": str(cwd),
         "env": dict(env),
@@ -216,7 +218,7 @@ def execute_managed_cli(
     try:
         proc = subprocess.Popen(argv, **kwargs)
     except OSError as exc:
-        return {"timed_out": False, "exit_code": 127, "parsed_events": [], "final_text": "", "total_tokens": 0, "saw_done": False, "exec_error": f"{type(exc).__name__}: {exc}"}
+        return {"timed_out": False, "cancelled": False, "exit_code": 127, "parsed_events": [], "final_text": "", "total_tokens": 0, "saw_done": False, "saw_err_event": False, "error_detail": "", "exec_error": f"{type(exc).__name__}: {exc}"}
 
     parsed_events: list[dict[str, Any]] = []
     text_chunks: list[str] = []
@@ -247,6 +249,11 @@ def execute_managed_cli(
                 text_chunks.append(str(ev["text"]))
             if len(parsed_events) < 200:
                 parsed_events.append(ev)
+                if on_event is not None:
+                    try:
+                        on_event(ev)
+                    except Exception:
+                        pass
 
     def _drain_diag() -> None:
         assert proc.stderr is not None
@@ -267,17 +274,29 @@ def execute_managed_cli(
         pass
 
     timed_out = False
-    try:
-        exit_code = int(proc.wait(timeout=max(5.0, float(timeout_s))))
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_process_tree(proc)
-        exit_code = -1
+    cancelled = False
+    deadline = time.monotonic() + max(5.0, float(timeout_s))
+    exit_code = -1
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            exit_code = int(rc)
+            break
+        if should_cancel is not None and should_cancel():
+            cancelled = True
+            _kill_process_tree(proc)
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            _kill_process_tree(proc)
+            break
+        time.sleep(0.25)
 
     t_out.join(timeout=3.0)
     t_diag.join(timeout=2.0)
     return {
         "timed_out": timed_out,
+        "cancelled": cancelled,
         "exit_code": exit_code,
         "parsed_events": parsed_events,
         "final_text": (terminal_text or "\n".join(c for c in text_chunks if c))[-6000:],
@@ -310,6 +329,7 @@ def run_track2_session(
     run_docker_tests: bool = False,
     docker_runner: str = "unittest",
     noncode_suite_rel: str = "",
+    session_id: str = "",
     env: Mapping[str, str] | None = None,
     proc_runner: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -331,7 +351,7 @@ def run_track2_session(
         except egress_guard.EgressGuardError as exc:
             raise HarnessError("egress_blocked", f"轨道 2 引擎 {spec.engine_id} 被出口策略阻断：{exc}") from exc
 
-    sid = f"hses_{uuid.uuid4().hex[:12]}"
+    sid = fde_store.validate_safe_id(session_id, "session_id") if session_id else f"hses_{uuid.uuid4().hex[:12]}"
     src_ws = Path(workspace).resolve() if workspace else None
     sb_pack = prepare_isolated_sandbox(
         data_dir=Path(data_dir), engagement_id=eid, session_id=sid,
@@ -359,6 +379,34 @@ def run_track2_session(
         "track2_engine": spec.engine_id, "builder_family": spec.model_family,
         "transport": spec.transport, "sandbox_isolation": sb_pack.get("clone_manifest"),
     })
+    save_session_state(Path(data_dir), session, events)
+
+    ev_lock = threading.Lock()
+    streamed_count = 0
+    last_flush = time.monotonic()
+
+    def _on_live_ev(ev: dict[str, Any]) -> None:
+        nonlocal streamed_count, last_flush
+        with ev_lock:
+            if streamed_count >= 80:
+                return
+            if ev.get("kind") == "tool_call":
+                _append_ev(events, "tool_call", "track2", {"tool": ev.get("tool", ""), "detail": ev.get("text", "")[:300]})
+                streamed_count += 1
+            elif ev.get("text"):
+                _append_ev(events, "thought_chunk", "track2", {"text": str(ev["text"])[:1500]})
+                streamed_count += 1
+            else:
+                return
+            session.step_count = max(session.step_count, streamed_count)
+            now = time.monotonic()
+            if ev.get("kind") == "tool_call" or (now - last_flush) >= 0.6:
+                save_session_state(Path(data_dir), session, events)
+                last_flush = now
+
+    def _check_cancel() -> bool:
+        hdr = load_session_header(Path(data_dir), eid, sid)
+        return bool(hdr and hdr.get("cancel_requested"))
 
     task_file = sb_dir / TASK_PROMPT_FILENAME
     try:
@@ -371,21 +419,36 @@ def run_track2_session(
         )
         t2_env = build_track2_env(env, allow_key_env=allow_key_env or spec.own_key_env)
         t0 = time.monotonic()
-        run_out = (proc_runner or execute_managed_cli)(
-            argv, cwd=sb_dir, env=t2_env, stdin_text=stdin_text,
-            timeout_s=lim.max_wall_seconds, engine_id=spec.engine_id,
-        )
+        if proc_runner is None:
+            run_out = execute_managed_cli(
+                argv, cwd=sb_dir, env=t2_env, stdin_text=stdin_text,
+                timeout_s=lim.max_wall_seconds, engine_id=spec.engine_id,
+                on_event=_on_live_ev, should_cancel=_check_cancel,
+            )
+        else:
+            run_out = proc_runner(
+                argv, cwd=sb_dir, env=t2_env, stdin_text=stdin_text,
+                timeout_s=lim.max_wall_seconds, engine_id=spec.engine_id,
+            )
         elapsed_s = round(time.monotonic() - t0, 2)
         if task_file.exists():
             task_file.unlink(missing_ok=True)
 
-        session.step_count = max(1, len(run_out.get("parsed_events") or []))
-        session.total_tokens = int(run_out.get("total_tokens") or 0)
-        for ev in (run_out.get("parsed_events") or [])[:80]:
-            if ev.get("kind") == "tool_call":
-                _append_ev(events, "tool_call", "track2", {"tool": ev.get("tool", ""), "detail": ev.get("text", "")[:300]})
-            elif ev.get("text"):
-                _append_ev(events, "thought_chunk", "track2", {"text": str(ev["text"])[:1500]})
+        with ev_lock:
+            session.step_count = max(1, len(run_out.get("parsed_events") or []), streamed_count)
+            session.total_tokens = int(run_out.get("total_tokens") or 0)
+            if streamed_count == 0:
+                for ev in (run_out.get("parsed_events") or [])[:80]:
+                    if ev.get("kind") == "tool_call":
+                        _append_ev(events, "tool_call", "track2", {"tool": ev.get("tool", ""), "detail": ev.get("text", "")[:300]})
+                    elif ev.get("text"):
+                        _append_ev(events, "thought_chunk", "track2", {"text": str(ev["text"])[:1500]})
+
+        if run_out.get("cancelled") or _check_cancel():
+            reason = TurnEndReason("cancelled", f"用户申请中止，已强杀轨道 2 引擎 {spec.engine_id} 进程树", retryable=False)
+            session.phase, session.cancel_requested, session.turn_end_reason = "cancelled", True, reason.as_dict()
+            _append_ev(events, "turn_end", "track2", {"reason": reason.as_dict(), "elapsed_s": elapsed_s})
+            return {"session": save_session_state(Path(data_dir), session, events), "events": events}
 
         if run_out.get("timed_out"):
             reason = TurnEndReason("outcome_unknown", f"轨道 2 引擎 {spec.engine_id} 超过 {lim.max_wall_seconds:.0f}s 墙钟上限已强杀进程树（R4 禁自动重试）", retryable=False)
@@ -412,13 +475,18 @@ def run_track2_session(
             data_dir=Path(data_dir), engagement_id=eid, artifact_track=track,
             source_workspace=src_ws, sandbox_dir=sb_dir, baseline=sb_pack["baseline_snapshot"],
             allow_test_file_edits=allow_test_file_edits, run_docker_tests=run_docker_tests,
-            docker_runner=docker_runner, noncode_suite_rel=noncode_suite_rel,
+            docker_runner=docker_runner, noncode_suite_rel=noncode_suite_rel, env=env,
         )
         diff_blob = str(ver.pop("_unified_diff", "") or "")
+        file_hashes = ver.pop("_file_hashes", None) or {}
+        diff_stats = ver.pop("_diff_stats", None) or {}
+        t0_rep, t1_rep = ver.pop("_tier0_report", None) or {}, ver.pop("_tier1_report", None)
         if diff_blob:
             _append_ev(events, "artifact_delta", "track2", {
                 "patch_sha256": ver.get("patch_sha256", ""), "changed_files": ver.get("changed_files", []),
-                "unified_diff": diff_blob, "builder_family": spec.model_family,
+                "unified_diff": diff_blob, "file_hashes": file_hashes, "diff_stats": diff_stats,
+                "tier0_report": t0_rep, "tier1_report": t1_rep, "allow_test_file_edits": bool(allow_test_file_edits),
+                "builder_family": spec.model_family,
             })
         session.verification_summary = ver
         _append_ev(events, "verification_summary", "track2", ver)

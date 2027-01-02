@@ -4,6 +4,7 @@ export interface HarnessSenseResult {
   exists: boolean
   languages: string[]
   noncode_kinds: string[]
+  detected_noncode_suites?: string[]
   suggested_track: 'code_patch' | 'noncode_eval'
   detected_runners: string[]
   has_unified_verifier: boolean
@@ -54,12 +55,30 @@ export interface HarnessVerificationSummary {
   tier0_blockers?: number
   tier1_executed?: boolean
   tier1_passed?: boolean
+  tier1_status?: string
+  suite_id?: string
+  domain?: string
+  total_cases?: number
   pass_rate?: number
   redline_violations?: number
+  failed_redline_cases?: string[]
+  failed_abstention_cases?: string[]
+  failed_core_cases?: string[]
+  eval_run_id?: string
   zero_trust_reverified?: boolean
   auto_promoted?: boolean
   auto_approved?: boolean
   truncated?: boolean
+}
+
+export interface HarnessPromotionRecord {
+  evidence_id: string
+  reviewed_by: string
+  reviewed_at: string
+  signoff_event_id: string
+  verified_by_runner: boolean
+  cross_family_verified: boolean
+  comment: string
 }
 
 export interface HarnessSessionHeader {
@@ -87,6 +106,7 @@ export interface HarnessSessionHeader {
   pending_permission: HarnessPendingPermission | null
   turn_end_reason: HarnessTurnEndReason | null
   verification_summary: HarnessVerificationSummary | null
+  promotion?: HarnessPromotionRecord | null
   blob_key: string
   blob_sha256: string
   created_at: string
@@ -138,8 +158,25 @@ export interface StartHarnessSessionInput {
   api_key_env?: string
   workspace?: string
   noncode_suite_rel?: string
+  run_docker_tests?: boolean
+  docker_runner?: string
   run_sync?: boolean
   limits?: Partial<HarnessLimits>
+}
+
+export function promoteHarnessSession(
+  engagementId: string,
+  sessionId: string,
+  input: { comment?: string; evidence_id?: string; visibility?: 'internal' | 'client' },
+): Promise<{ session: HarnessSessionHeader; promotion: HarnessPromotionRecord; evidence: Record<string, unknown>; signoff_event_id: string; events: HarnessEventItem[] }> {
+  return postJson<{ session: HarnessSessionHeader; promotion: HarnessPromotionRecord; evidence: Record<string, unknown>; signoff_event_id: string; events: HarnessEventItem[] }>(
+    `/api/fde/engagements/${encodeURIComponent(engagementId)}/harness/sessions/${encodeURIComponent(sessionId)}/promote`,
+    input,
+  )
+}
+
+export function harnessPatchPackPath(engagementId: string, sessionId: string): string {
+  return `/api/fde/engagements/${encodeURIComponent(engagementId)}/harness/sessions/${encodeURIComponent(sessionId)}/patch-pack`
 }
 
 export function fetchHarnessEngines(engagementId: string): Promise<{ engagement_id: string; engines: HarnessEngineOption[] }> {

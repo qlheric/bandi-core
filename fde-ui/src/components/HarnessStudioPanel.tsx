@@ -7,7 +7,9 @@ import {
   fetchHarnessSense,
   forkHarnessCheckpoint,
   getHarnessSession,
+  harnessPatchPackPath,
   listHarnessSessions,
+  promoteHarnessSession,
   resolveHarnessPermission,
   runHarnessBlindReview,
   startHarnessSession,
@@ -29,6 +31,7 @@ const PHASE_ZH: Record<string, string> = {
   cancelling: '正在申请取消',
   awaiting_permission: '待权限审批',
   awaiting_review: '待独立四眼复核',
+  promoted: '已晋升入账',
   stopped: '已熔断停机',
   cancelled: '已中止',
   failed: '执行失败',
@@ -97,6 +100,8 @@ export function HarnessStudioPanel({
   const [apiKeyEnv, setApiKeyEnv] = useState('')
   const [track, setTrack] = useState<'code_patch' | 'noncode_eval'>('code_patch')
   const [noncodeSuiteRel, setNoncodeSuiteRel] = useState('')
+  const [runDocker, setRunDocker] = useState(false)
+  const [promoteComment, setPromoteComment] = useState('')
 
   const [sessions, setSessions] = useState<HarnessSessionHeader[]>([])
   const [selectedId, setSelectedId] = useState('')
@@ -237,6 +242,7 @@ export function HarnessStudioPanel({
         api_key_env: apiKeyEnv.trim() || undefined,
         workspace: workspaceRef.trim() || '.',
         noncode_suite_rel: noncodeSuiteRel.trim() || undefined,
+        run_docker_tests: runDocker,
         run_sync: false,
       })
       if (res.session) {
@@ -377,6 +383,56 @@ export function HarnessStudioPanel({
       setBusy(false)
     }
   }
+
+  const onPromoteSession = async () => {
+    if (!activeSession) return
+    setBusy(true)
+    setErr('')
+    try {
+      const res = await promoteHarnessSession(eid, activeSession.session_id, {
+        comment: promoteComment.trim() || undefined,
+      })
+      setActiveSession(res.session)
+      setEvents(res.events)
+      setPromoteComment('')
+      onNotify?.('ok', `已通过独立四眼晋升为正式证据：${res.promotion.evidence_id}`)
+      onChanged?.()
+      await refreshSessions(res.session.session_id)
+    } catch (cause) {
+      setErr(errorText(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onDownloadPatchPack = async () => {
+    if (!activeSession) return
+    setBusy(true)
+    setErr('')
+    try {
+      const resp = await fetchAuthedResponse(harnessPatchPackPath(eid, activeSession.session_id), { method: 'GET' })
+      if (!resp.ok) {
+        const body = await resp.text()
+        throw new Error(body || `下载补丁交接包失败（HTTP ${resp.status}）`)
+      }
+      const blob = await resp.blob()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `bandi-patch-handoff-${eid}-${activeSession.session_id}.zip`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      onNotify?.('ok', '已下载离线防篡改补丁交接包（可直接用于 bandi apply-pack --dry-run）')
+    } catch (cause) {
+      setErr(errorText(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const detectedSuites = senseInfo?.sense.detected_noncode_suites ?? []
 
   return (
     <section className="panel harness-studio" data-testid="harness-studio-panel">
@@ -611,10 +667,34 @@ export function HarnessStudioPanel({
                     </select>
                   </label>
                 </div>
-                {track === 'noncode_eval' && (
+                {track === 'code_patch' ? (
                   <label className="admin-field">
-                    <span>非代码套件相对路径（可选）</span>
-                    <input value={noncodeSuiteRel} onChange={(e) => setNoncodeSuiteRel(e.target.value)} placeholder="noncode-suite.json" />
+                    <span>
+                      <input
+                        type="checkbox"
+                        checked={runDocker}
+                        onChange={(e) => setRunDocker(e.target.checked)}
+                        data-testid="harness-docker-toggle"
+                      />{' '}
+                      启用 Tier-1 断网 Docker 容器真测（不可用时按门禁失败）
+                    </span>
+                  </label>
+                ) : (
+                  <label className="admin-field">
+                    <span>非代码确定性试点套件路径（无套件将按门禁拒绝放行）</span>
+                    {detectedSuites.length > 0 ? (
+                      <select
+                        value={noncodeSuiteRel || detectedSuites[0]}
+                        onChange={(e) => setNoncodeSuiteRel(e.target.value)}
+                        data-testid="harness-noncode-suite-select"
+                      >
+                        {detectedSuites.map((s) => (
+                          <option key={s} value={s}>{s}</option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input value={noncodeSuiteRel} onChange={(e) => setNoncodeSuiteRel(e.target.value)} placeholder=".bandi/noncode-suite.json" />
+                    )}
                   </label>
                 )}
               </div>
@@ -688,20 +768,74 @@ export function HarnessStudioPanel({
               <div className="harness-q">
                 <span>3. 过了哪些验证（全新洁净影子树）</span>
                 {ver ? (
-                  <p className="note">
-                    {ver.track === 'noncode_eval'
-                      ? `非代码评测：${ver.verdict || (ver.passed ? '通过' : '未通过')} · 红线违规 ${ver.redline_violations ?? 0}`
-                      : `Tier-0 静态与反作弊：${ver.tier0_passed ? '通过' : '未通过'}（阻断 ${ver.tier0_blockers ?? 0}） · Tier-1 容器：${ver.tier1_executed ? (ver.tier1_passed ? '通过' : '未通过') : '未启用'}`}
-                  </p>
+                  ver.track === 'noncode_eval' ? (
+                    <div className="note" data-testid="harness-noncode-breakdown">
+                      <div>
+                        非代码评测：{ver.verdict || (ver.passed ? '通过' : '未通过')}
+                        {typeof ver.pass_rate === 'number' ? ` · 通过率 ${Math.round(ver.pass_rate * 100)}%` : ''}
+                        {ver.total_cases ? `（${ver.total_cases} 条）` : ''}
+                        {ver.reason === 'noncode_suite_required' ? ' · 缺少确定性试点套件（已拦截）' : ''}
+                      </div>
+                      <div>
+                        红线违规：{ver.redline_violations ?? 0} · 诚实拒答失败：{ver.failed_abstention_cases?.length ?? 0} · 核心用例失败：{ver.failed_core_cases?.length ?? 0}
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="note">
+                      Tier-0 静态与反作弊：{ver.tier0_passed ? '通过' : '未通过'}（阻断 {ver.tier0_blockers ?? 0}） · Tier-1 容器：{ver.tier1_executed ? (ver.tier1_passed ? '通过' : '未通过') : '未启用'}
+                    </p>
+                  )
                 ) : (
                   <p className="note">尚未进入洁净影子树终验阶段。</p>
                 )}
               </div>
               <div className="harness-q">
                 <span>4. 还有哪些未验 / 下一步</span>
-                <p className="note">
-                  本执行核严禁自批与自动晋升（<code>auto_approved=false</code>）。请由独立复核人在同页四眼复核区审阅后签认。
-                </p>
+                {activeSession.phase === 'promoted' && activeSession.promotion ? (
+                  <div className="mt-xs" data-testid="harness-promoted-badge">
+                    <b>已独立四眼晋升正式证据：{activeSession.promotion.evidence_id}</b>
+                    <p className="note">
+                      复核人：{activeSession.promotion.reviewed_by} · 实测验证标记：{activeSession.promotion.verified_by_runner ? '已由容器/确定性试点验真' : '仅静态/待实测补证'}
+                    </p>
+                    {activeSession.artifact_track === 'code_patch' && (
+                      <button
+                        type="button"
+                        className="admin-btn admin-btn--primary mt-xs"
+                        disabled={busy}
+                        onClick={() => void onDownloadPatchPack()}
+                        data-testid="harness-download-pack-btn"
+                      >
+                        下载离线防篡改补丁包 (.zip)
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    <p className="note">
+                      本执行核严禁自批与自动晋升（<code>auto_approved=false</code>）。请由独立复核人审阅后晋升入账（服务端强制校验复核人异于发起人）。
+                    </p>
+                    {activeSession.phase === 'awaiting_review' && ver?.passed && (
+                      <div className="mt-xs" data-testid="harness-promote-box">
+                        <input
+                          type="text"
+                          value={promoteComment}
+                          onChange={(e) => setPromoteComment(e.target.value)}
+                          placeholder="独立四眼复核意见（可选）"
+                          aria-label="独立四眼复核意见"
+                        />
+                        <button
+                          type="button"
+                          className="admin-btn admin-btn--primary mt-xs"
+                          disabled={busy}
+                          onClick={() => void onPromoteSession()}
+                          data-testid="harness-promote-btn"
+                        >
+                          独立四眼复核并晋升为正式证据
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
                 {latestBlindReview && (
                   <div className="mt-xs" data-testid="harness-blind-review-result">
                     <b>跨家族只读盲审（{latestBlindReview.reviewer_engine} / {latestBlindReview.reviewer_family}）：{latestBlindReview.verdict}</b>

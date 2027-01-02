@@ -669,7 +669,7 @@ def _cmd_apply_pack(args: argparse.Namespace) -> int:
     return 0
 
 
-BANDI_DISPLAY_VERSION = "4.7.0"
+BANDI_DISPLAY_VERSION = "4.8.0"
 
 _PORTAL_ADMIN_SUBCOMMANDS: frozenset[str] = frozenset(
     {"release", "invite", "evidence", "cr", "go-live-code", "account", "portal-status"}
@@ -790,8 +790,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_ap.add_argument("--dry-run", action="store_true", default=False, help="只读预检（离线验签 + 安全配置 + 分支/基线核验，零字节修改）")
     p_ap.add_argument("--json", action="store_true", default=False)
 
-    p_har = sub.add_parser("harness", help="Layer 2 双轨受控执行核（sense 探测 / engines 查可用引擎 / run 执行 / status 查会话 / decide 审批 PEP / review 跨家族盲审）")
-    p_har.add_argument("action", choices=("sense", "engines", "run", "status", "decide", "review"))
+    p_har = sub.add_parser("harness", help="Layer 2 双轨受控执行核（sense 探测 / engines 查可用引擎 / run 执行 / status 查会话 / decide 审批 PEP / review 跨家族盲审 / promote 四眼晋升 / export-pack 导出补丁包）")
+    p_har.add_argument("action", choices=("sense", "engines", "run", "status", "decide", "review", "promote", "export-pack"))
     p_har.add_argument("--engagement", default="")
     p_har.add_argument("--session", default="")
     p_har.add_argument("--engine", default="builtin", choices=("builtin", "agy", "claude", "codex", "dsh"))
@@ -799,6 +799,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_har.add_argument("--permission-id", default="")
     p_har.add_argument("--decision", default="", choices=("", "approved", "denied"))
     p_har.add_argument("--note", default="")
+    p_har.add_argument("--comment", default="")
+    p_har.add_argument("--evidence-id", default="")
+    p_har.add_argument("--visibility", default="internal", choices=("internal", "client"))
+    p_har.add_argument("--out", default="")
+    p_har.add_argument("--verify", action="store_true", default=False)
+    p_har.add_argument("--docker", action="store_true", default=False, help="开启 Tier-1 断网 Docker 隔离验证（fail-closed）")
+    p_har.add_argument("--docker-runner", default="unittest")
     p_har.add_argument("--ac", default="")
     p_har.add_argument("--goal", default="")
     p_har.add_argument("--workspace", default="")
@@ -814,6 +821,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_har.add_argument("--data-dir", default="")
     p_har.add_argument("--actor", default="fde-cli@local")
     p_har.add_argument("--json", action="store_true", default=False)
+
+    p_inc = sub.add_parser("init-noncode-suite", help="为非代码多行业工作区生成 24 条确定性试点与红线对抗套件（.bandi/noncode-suite.json）")
+    p_inc.add_argument("--workspace", required=True, help="目标工作区目录")
+    p_inc.add_argument("--domain", default="agent_report", choices=("agent_report", "document_review", "sop_qa", "data_ops", "custom"))
+    p_inc.add_argument("--suite-id", default="")
+    p_inc.add_argument("--count", type=int, default=24)
+    p_inc.add_argument("--out", default=".bandi/noncode-suite.json", help="相对工作区的输出路径")
+    p_inc.add_argument("--overwrite", action="store_true", default=False)
+    p_inc.add_argument("--json", action="store_true", default=False)
 
     p_next = sub.add_parser("next", help="主动式交付状态机只读查询：输出当前阶段、下一步命令、产物契约与环境真伪缺口")
     p_next.add_argument("--engagement", required=True, help="目标 Engagement ID")
@@ -1055,11 +1071,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_shadow_diff(args)
     if args.command == "apply-pack":
         return _cmd_apply_pack(args)
-    if args.command in ("harness", "next", "deliver", "takeover", "pack-export", "rework"):
+    if args.command in ("harness", "init-noncode-suite", "next", "deliver", "takeover", "pack-export", "rework"):
         from v2 import bandi_cli_harness
 
         handlers = {
             "harness": bandi_cli_harness.cmd_harness,
+            "init-noncode-suite": bandi_cli_harness.cmd_init_noncode_suite,
             "next": bandi_cli_harness.cmd_next,
             "deliver": bandi_cli_harness.cmd_deliver,
             "takeover": bandi_cli_harness.cmd_takeover,
