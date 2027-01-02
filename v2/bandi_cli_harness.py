@@ -356,6 +356,22 @@ def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], P
     if not eid:
         return _emit_error(args, "harness", "invalid", f"bandi harness {action} 必须提供 --engagement")
 
+    if action == "engines":
+        from v2.harness_track2 import probe_track2_engines
+
+        try:
+            engines = probe_track2_engines(data_dir, eid)
+        except (HarnessError, ValueError) as exc:
+            return _emit_error(args, "harness", str(getattr(exc, "code", "invalid")), str(exc))
+        out = {"ok": True, "engagement_id": eid, "engines": engines}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            for e in engines:
+                st = "可用" if e["available"] else f"不可用（{e['blocked_reason']}）"
+                print(f"  - {e['engine_id']:8s} [{e['model_family']}] {e['display_name']} -> {st}")
+        return 0
+
     if action == "status":
         sid = str(getattr(args, "session", "") or "").strip()
         try:
@@ -383,12 +399,45 @@ def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], P
     if action == "run":
         ac_id = str(getattr(args, "ac", "") or "").strip()
         goal = str(getattr(args, "goal", "") or "").strip()
+        engine = str(getattr(args, "engine", "builtin") or "builtin").strip().lower()
         base_url = str(getattr(args, "base_url", "") or "").strip()
         model = str(getattr(args, "model", "") or "").strip()
-        if not ac_id or not goal or not base_url or not model:
-            return _emit_error(args, "harness", "invalid", "bandi harness run 需提供 --ac、--goal、--base-url 与 --model")
         ws_raw = str(getattr(args, "workspace", "") or "").strip()
         ws = Path(ws_raw).resolve() if ws_raw else None
+
+        if engine != "builtin":
+            from v2.harness_track2 import run_track2_session
+
+            if not ac_id or not goal:
+                return _emit_error(args, "harness", "invalid", "轨道 2 运行需提供 --ac 与 --goal")
+            try:
+                res = run_track2_session(
+                    data_dir,
+                    eid,
+                    engine_id=engine,
+                    ac_id=ac_id,
+                    goal=goal,
+                    actor=str(getattr(args, "actor", "fde-cli@local") or "fde-cli@local"),
+                    artifact_track=str(getattr(args, "track", "code_patch") or "code_patch"),
+                    model=model,
+                    workspace=ws,
+                    timeout_s=float(getattr(args, "max_wall", 240.0) or 240.0),
+                    allow_key_env=str(getattr(args, "api_key_env", "") or ""),
+                    noncode_suite_rel=str(getattr(args, "noncode_suite", "") or ""),
+                )
+            except (HarnessError, ValueError) as exc:
+                return _emit_error(args, "harness", str(getattr(exc, "code", "harness_failed")), str(exc))
+            out = {"ok": True, **res}
+            if args.json:
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+            else:
+                s = res["session"]
+                reason = (s.get("turn_end_reason") or {}).get("kind", "")
+                print(f"[bandi harness run:{engine}] sid={s['session_id']} phase={s['phase']} reason={reason}")
+            return 0 if res["session"]["phase"] == "awaiting_review" else 2
+
+        if not ac_id or not goal or not base_url or not model:
+            return _emit_error(args, "harness", "invalid", "bandi harness run（内置轨道 1）需提供 --ac、--goal、--base-url 与 --model")
         limits = {
             "max_steps": int(getattr(args, "max_steps", 24) or 24),
             "max_session_tokens": int(getattr(args, "max_tokens", 120000) or 120000),
@@ -452,6 +501,34 @@ def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], P
         else:
             s = res["session"]
             print(f"[bandi harness decide] sid={s['session_id']} decision={dec} phase={s['phase']}")
+        return 0
+
+    if action == "review":
+        from v2.harness_track2 import run_track2_blind_review
+
+        sid = str(getattr(args, "session", "") or "").strip()
+        rev_eng = str(getattr(args, "reviewer_engine", "") or "").strip()
+        if not sid or not rev_eng:
+            return _emit_error(args, "harness", "invalid", "bandi harness review 需提供 --session 与 --reviewer-engine")
+        try:
+            res = run_track2_blind_review(
+                data_dir,
+                eid,
+                sid,
+                reviewer_engine=rev_eng,
+                actor=str(getattr(args, "actor", "reviewer-cli@local") or "reviewer-cli@local"),
+                model=str(getattr(args, "model", "") or ""),
+                timeout_s=float(getattr(args, "max_wall", 180.0) or 180.0),
+                allow_key_env=str(getattr(args, "api_key_env", "") or ""),
+            )
+        except (HarnessError, ValueError) as exc:
+            return _emit_error(args, "harness", str(getattr(exc, "code", "review_failed")), str(exc))
+        out = {"ok": True, **res}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            br = res["blind_review"]
+            print(f"[bandi harness review] sid={sid} reviewer={br['reviewer_engine']}({br['reviewer_family']}) verdict={br['verdict']} tier={br['review_verification_tier']}")
         return 0
 
     return _emit_error(args, "harness", "invalid", f"未知动作：{action}")

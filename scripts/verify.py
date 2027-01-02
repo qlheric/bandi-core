@@ -230,11 +230,18 @@ FROZEN_CONFORMANCE_PREFIXES: tuple[str, ...] = (
 )
 
 #: 受冻结边界约束的活跃业务与 Harness 目录。
-FROZEN_BOUNDARY_DIRS: tuple[str, ...] = ("v2/fde", "v2/harness", "v2/portal")
+FROZEN_BOUNDARY_DIRS: tuple[str, ...] = ("v2/fde", "v2/harness", "v2/harness_track2", "v2/portal")
 
 #: v4.6.0 Track 1 内置 Harness 宪法限高常量。
 HARNESS_CORE_MAX_LOC = 1500
 HARNESS_MAX_TOOL_PRIMITIVES = 6
+
+#: v4.7.0 Track 2 平行隔离包宪法限高与禁用危险开关常量。
+TRACK2_CORE_MAX_LOC = 1000
+TRACK2_BANNED_FLAGS: tuple[str, ...] = (
+    "--dangerously-skip-permissions",
+    "--dangerously-bypass-approvals-and-sandbox",
+)
 
 #: R6 **显式白名单**：本地 CLI / git 子进程没有 DSH 的 turn_end，不能按 Agent 判定口径算。
 R6_ALLOWED: dict[str, str] = {
@@ -842,11 +849,75 @@ def check_visible_copy_gate(root: Path) -> CheckResult:
     return CheckResult("VISIBLE_COPY", False, f"发现 {report['violation_count']} 处文案违规：{sample}")
 
 
+def check_track2_constitutional_caps(root: Path) -> CheckResult:
+    """v4.7.0 Track 2 平行隔离门禁：<= 1,000 行、v2/harness 零反向导入、禁危险跳过权限参数、禁裸 os.environ。"""
+    t2_dir = root / "v2" / "harness_track2"
+    if not t2_dir.is_dir():
+        return CheckResult("TRACK2_CAP", True, "v2/harness_track2/ 尚未建立（跳过）")
+
+    py_files = [p for p in sorted(t2_dir.rglob("*.py")) if "__pycache__" not in p.parts and not p.name.startswith("test_")]
+    total_loc = 0
+    banned_hits: list[str] = []
+    raw_env_hits: list[str] = []
+    reverse_import_hits: list[str] = []
+
+    for py_file in py_files:
+        text = _read_text(py_file)
+        if text is None:
+            continue
+        total_loc += len(text.splitlines())
+        rel = _rel(root, py_file)
+        for flag in TRACK2_BANNED_FLAGS:
+            if flag in text:
+                banned_hits.append(f"{rel}[{flag}]")
+        try:
+            tree = ast.parse(text, filename=str(py_file))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                for kw in node.keywords:
+                    if kw.arg != "env":
+                        continue
+                    val = kw.value
+                    is_raw = (
+                        (isinstance(val, ast.Attribute) and val.attr == "environ")
+                        or (isinstance(val, ast.Call) and isinstance(val.func, ast.Attribute) and val.func.attr == "copy" and isinstance(val.func.value, ast.Attribute) and val.func.value.attr == "environ")
+                        or (isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id == "dict" and val.args and isinstance(val.args[0], ast.Attribute) and val.args[0].attr == "environ")
+                    )
+                    if is_raw:
+                        raw_env_hits.append(f"{rel}:{node.lineno}")
+
+    t1_dir = root / "v2" / "harness"
+    if t1_dir.is_dir():
+        for py_file in sorted(t1_dir.rglob("*.py")):
+            if "__pycache__" in py_file.parts:
+                continue
+            text = _read_text(py_file)
+            if text and "harness_track2" in text:
+                reverse_import_hits.append(_rel(root, py_file))
+
+    violations: list[str] = []
+    if total_loc > TRACK2_CORE_MAX_LOC:
+        violations.append(f"LOC 超限（{total_loc} > {TRACK2_CORE_MAX_LOC}）")
+    if banned_hits:
+        violations.append("禁止危险跳过权限参数：" + "、".join(banned_hits[:6]))
+    if raw_env_hits:
+        violations.append("禁止裸透传 os.environ：" + "、".join(raw_env_hits[:6]))
+    if reverse_import_hits:
+        violations.append("v2/harness/ 严禁反向导入 harness_track2：" + "、".join(reverse_import_hits[:6]))
+
+    if violations:
+        return CheckResult("TRACK2_CAP", False, "；".join(violations))
+    return CheckResult("TRACK2_CAP", True, f"v2/harness_track2/ 符合隔离限高（{total_loc}/{TRACK2_CORE_MAX_LOC} 行，单向隔离，零危险开关）")
+
+
 def run_architecture(root: Path) -> list[CheckResult]:
-    """跑架构边界、Harness 宪法限高与可见文案门禁。"""
+    """跑架构边界、Harness 轨道 1/2 宪法限高与可见文案门禁。"""
     return [
         check_frozen_conformance_boundary(root),
         check_harness_constitutional_caps(root),
+        check_track2_constitutional_caps(root),
         check_visible_copy_gate(root),
     ]
 

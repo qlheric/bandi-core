@@ -50,8 +50,12 @@ router = APIRouter(prefix="/api/fde", tags=["fde-harness"])
 
 _HARNESS_HTTP_STATUS: dict[str, int] = {
     "invalid": 400,
+    "unknown_engine": 400,
     "invalid_workspace": 400,
     "invalid_state": 409,
+    "recursion_depth_exceeded": 409,
+    "same_family_forbidden": 409,
+    "no_artifact_to_review": 409,
     "unsafe_workspace": 403,
     "egress_blocked": 403,
     "pep_denied": 403,
@@ -110,6 +114,29 @@ async def harness_sense_route(
     except HarnessError as exc:
         return deps.fde_error_response(request, _harness_status(exc.code), exc.code, str(exc))
     return deps.fde_json_response(request, 200, payload)
+
+
+@router.get(
+    "/engagements/{engagement_id}/harness/engines",
+    summary="探测本机已安装的轨道 1/2 执行引擎并按项目密级与出口策略返回逐项可用性",
+)
+async def list_harness_engines_route(
+    engagement_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_read_actor),
+) -> Response:
+    from v2.harness_track2 import probe_track2_engines
+
+    if not fde_v20._is_safe_segment(engagement_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    app = deps.get_fde_app(request)
+    try:
+        engines = await anyio.to_thread.run_sync(lambda: probe_track2_engines(Path(app.data_dir), engagement_id))
+    except (HarnessError, ValueError) as exc:
+        code = str(getattr(exc, "code", "invalid") or "invalid")
+        return deps.fde_error_response(request, _harness_status(code), code, str(exc))
+    return deps.fde_json_response(request, 200, {"engagement_id": engagement_id, "engines": engines})
 
 
 @router.get(
@@ -261,10 +288,11 @@ async def start_harness_session_route(
         try:
             ac_id = str(data.get("ac_id") or "").strip()
             goal = str(data.get("goal") or "").strip()
+            engine = str(data.get("engine") or "builtin").strip().lower() or "builtin"
             base_url = str(data.get("base_url") or "").strip()
             model = str(data.get("model") or "").strip()
-            if not ac_id or not goal or not base_url or not model:
-                raise HarnessError("invalid", "ac_id、goal、base_url 与 model 均不能为空")
+            if not ac_id or not goal:
+                raise HarnessError("invalid", "ac_id 与 goal 不能为空")
             ws = _resolve_workspace_opt(Path(app.data_dir), engagement_id, data.get("workspace"))
             track = str(data.get("artifact_track") or "code_patch").strip().lower()
             provider_kind = str(data.get("provider_kind") or "openai_compat").strip().lower()
@@ -274,6 +302,46 @@ async def start_harness_session_route(
             run_docker = fde_v20._parse_bool(data.get("run_docker_tests"), default=False)
             docker_runner = str(data.get("docker_runner") or "unittest").strip() or "unittest"
             noncode_suite = str(data.get("noncode_suite_rel") or "").strip()
+
+            if engine != "builtin":
+                from v2.fde import egress_guard as fde_egress
+                from v2.harness_track2 import check_recursion_depth, get_engine_spec, run_track2_session
+
+                spec = get_engine_spec(engine)
+                check_recursion_depth()
+                if spec.requires_cloud_egress:
+                    try:
+                        fde_egress.enforce_egress(Path(app.data_dir), engagement_id, channel="external_llm", target_url=spec.cloud_probe_url)
+                    except fde_egress.EgressGuardError as exc:
+                        raise HarnessError("egress_blocked", f"轨道 2 引擎 {spec.engine_id} 被出口策略阻断：{exc}") from exc
+                timeout_s = float((limits or {}).get("max_wall_seconds") or 240.0)
+                if run_sync:
+                    res = run_track2_session(
+                        Path(app.data_dir), engagement_id, engine_id=spec.engine_id, ac_id=ac_id, goal=goal,
+                        actor=actor_id, artifact_track=track, model=model, workspace=ws, timeout_s=timeout_s,
+                        allow_key_env=api_key_env, allow_test_file_edits=allow_tests,
+                        run_docker_tests=run_docker, docker_runner=docker_runner, noncode_suite_rel=noncode_suite,
+                    )
+                    deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"session_id": res["session"]["session_id"], "engine": spec.engine_id, "phase": res["session"]["phase"]})
+                    return 201, res
+
+                def _bg_t2() -> None:
+                    try:
+                        run_track2_session(
+                            Path(app.data_dir), engagement_id, engine_id=spec.engine_id, ac_id=ac_id, goal=goal,
+                            actor=actor_id, artifact_track=track, model=model, workspace=ws, timeout_s=timeout_s,
+                            allow_key_env=api_key_env, allow_test_file_edits=allow_tests,
+                            run_docker_tests=run_docker, docker_runner=docker_runner, noncode_suite_rel=noncode_suite,
+                        )
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_bg_t2, name=f"bandi-track2-{spec.engine_id}", daemon=True).start()
+                deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"engine": spec.engine_id, "phase": "running"})
+                return 202, {"accepted": True, "engine": spec.engine_id, "phase": "running"}
+
+            if not base_url or not model:
+                raise HarnessError("invalid", "内置轨道 1 引擎必须提供 base_url 与 model")
 
             if run_sync:
                 res = start_harness_session(
@@ -448,4 +516,50 @@ async def cancel_harness_session_route(
             raise deps.NativeHttpError(_harness_status(code), code, str(exc)) from None
 
     payload = await anyio.to_thread.run_sync(_cancel)
+    return deps.fde_json_response(request, 200, payload)
+
+
+@router.post(
+    "/engagements/{engagement_id}/harness/sessions/{session_id}/blind-review",
+    summary="调用异构只读轨道 2 引擎对洁净影子树 Diff 执行跨家族真盲审（同家族自审硬拒）",
+)
+async def blind_review_harness_session_route(
+    engagement_id: str,
+    session_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_write_actor),
+) -> Response:
+    from v2.harness_track2 import run_track2_blind_review
+
+    if not fde_v20._is_safe_segment(engagement_id) or not fde_v20._is_safe_segment(session_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 或 session_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    data = await deps.read_json_body_bounded(request, max_bytes=32 * 1024)
+    app = deps.get_fde_app(request)
+    action = "fde.harness.blind_review"
+    started = time.monotonic()
+    actor_id = deps.authenticated_actor_identity(actor)
+
+    def _review() -> dict[str, Any]:
+        wlog = app.get_write_log()
+        entry_id = wlog.append(action, actor=actor.actor_label, target={"engagement_id": engagement_id, "session_id": session_id}, result=deps._WRITE_LOG_MODULE.RESULT_STARTED)
+        try:
+            res = run_track2_blind_review(
+                Path(app.data_dir),
+                engagement_id,
+                session_id,
+                reviewer_engine=str(data.get("reviewer_engine") or "").strip(),
+                actor=actor_id,
+                model=str(data.get("model") or "").strip(),
+                timeout_s=float(data.get("timeout_s") or 180.0),
+                allow_key_env=str(data.get("api_key_env") or "").strip(),
+            )
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"reviewer_engine": res["blind_review"]["reviewer_engine"], "verdict": res["blind_review"]["verdict"]})
+            return res
+        except (HarnessError, ValueError) as exc:
+            code = str(getattr(exc, "code", "invalid") or "invalid")
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", code)
+            raise deps.NativeHttpError(_harness_status(code), code, str(exc)) from None
+
+    payload = await anyio.to_thread.run_sync(_review)
     return deps.fde_json_response(request, 200, payload)

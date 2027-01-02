@@ -101,18 +101,62 @@ export interface HarnessEventItem {
   data: Record<string, unknown>
 }
 
+export interface HarnessEngineOption {
+  engine_id: string
+  display_name: string
+  track: 'track1' | 'track2'
+  model_family: string
+  transport: string
+  installed: boolean
+  allowed: boolean
+  available: boolean
+  blocked_reason: string
+  supports_acp_future: boolean
+}
+
+export interface HarnessBlindReviewRecord {
+  review_verification_tier: string
+  cross_family_verified: boolean
+  reviewer_engine: string
+  reviewer_family: string
+  builder_family_excluded: boolean
+  verdict: 'approved' | 'changes_requested' | 'needs_human'
+  summary: string
+  findings: string[]
+  requested_by: string
+  auto_promoted: boolean
+}
+
 export interface StartHarnessSessionInput {
   ac_id: string
   goal: string
+  engine?: string
   artifact_track?: 'code_patch' | 'noncode_eval'
   provider_kind?: 'openai_compat' | 'anthropic'
-  base_url: string
-  model: string
+  base_url?: string
+  model?: string
   api_key_env?: string
   workspace?: string
   noncode_suite_rel?: string
   run_sync?: boolean
   limits?: Partial<HarnessLimits>
+}
+
+export function fetchHarnessEngines(engagementId: string): Promise<{ engagement_id: string; engines: HarnessEngineOption[] }> {
+  return getJson<{ engagement_id: string; engines: HarnessEngineOption[] }>(
+    `/api/fde/engagements/${encodeURIComponent(engagementId)}/harness/engines`,
+  )
+}
+
+export function runHarnessBlindReview(
+  engagementId: string,
+  sessionId: string,
+  input: { reviewer_engine: string; model?: string; timeout_s?: number },
+): Promise<{ session: HarnessSessionHeader; blind_review: HarnessBlindReviewRecord; events: HarnessEventItem[] }> {
+  return postJson<{ session: HarnessSessionHeader; blind_review: HarnessBlindReviewRecord; events: HarnessEventItem[] }>(
+    `/api/fde/engagements/${encodeURIComponent(engagementId)}/harness/sessions/${encodeURIComponent(sessionId)}/blind-review`,
+    input,
+  )
 }
 
 export function fetchHarnessSense(engagementId: string, workspace = ''): Promise<HarnessSenseResponse> {

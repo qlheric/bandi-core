@@ -3,12 +3,16 @@ import type React from 'react'
 import { fetchAuthedResponse } from '../api/core'
 import {
   cancelHarnessSession,
+  fetchHarnessEngines,
   fetchHarnessSense,
   forkHarnessCheckpoint,
   getHarnessSession,
   listHarnessSessions,
   resolveHarnessPermission,
+  runHarnessBlindReview,
   startHarnessSession,
+  type HarnessBlindReviewRecord,
+  type HarnessEngineOption,
   type HarnessEventItem,
   type HarnessSenseResponse,
   type HarnessSessionHeader,
@@ -81,6 +85,9 @@ export function HarnessStudioPanel({
   const [workspaceRef, setWorkspaceRef] = useState('.')
   const [senseInfo, setSenseInfo] = useState<HarnessSenseResponse | null>(null)
   const [senseErr, setSenseErr] = useState('')
+  const [engines, setEngines] = useState<HarnessEngineOption[]>([])
+  const [selectedEngine, setSelectedEngine] = useState('builtin')
+  const [reviewerEngine, setReviewerEngine] = useState('')
 
   // 高级设置默认折叠（少就是快）
   const [showAdvanced, setShowAdvanced] = useState(false)
@@ -154,6 +161,9 @@ export function HarnessStudioPanel({
   useEffect(() => {
     void refreshSessions()
     void runSense(workspaceRef)
+    void fetchHarnessEngines(eid)
+      .then((res) => setEngines(res.engines || []))
+      .catch(() => setEngines([]))
   }, [eid]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // 仅在活跃 running/cancelling 时订阅 SSE 实时增量事件，进入终态立刻断开（静置零定时器零重渲染）
@@ -219,28 +229,34 @@ export function HarnessStudioPanel({
       const res = await startHarnessSession(eid, {
         ac_id: acId.trim(),
         goal: goal.trim(),
+        engine: selectedEngine,
         artifact_track: track,
         provider_kind: providerKind,
-        base_url: baseUrl.trim(),
-        model: model.trim(),
+        base_url: selectedEngine === 'builtin' ? baseUrl.trim() : undefined,
+        model: model.trim() || undefined,
         api_key_env: apiKeyEnv.trim() || undefined,
         workspace: workspaceRef.trim() || '.',
         noncode_suite_rel: noncodeSuiteRel.trim() || undefined,
         run_sync: false,
       })
-      setActiveSession(res.session)
-      setSelectedId(res.session.session_id)
-      setEvents(res.events)
-      setActiveHarnessJob({
-        engagementId: eid,
-        sessionId: res.session.session_id,
-        acId: res.session.ac_id,
-        phase: res.session.phase,
-        label: res.session.goal.slice(0, 32),
-        cancelRequested: false,
-      })
-      onNotify?.('ok', `已启动受控 Harness 会话 ${res.session.session_id}`)
-      await refreshSessions(res.session.session_id)
+      if (res.session) {
+        setActiveSession(res.session)
+        setSelectedId(res.session.session_id)
+        setEvents(res.events || [])
+        setActiveHarnessJob({
+          engagementId: eid,
+          sessionId: res.session.session_id,
+          acId: res.session.ac_id,
+          phase: res.session.phase,
+          label: res.session.goal.slice(0, 32),
+          cancelRequested: false,
+        })
+        onNotify?.('ok', `已启动受控 Harness 会话 ${res.session.session_id}`)
+        await refreshSessions(res.session.session_id)
+      } else {
+        onNotify?.('ok', `已在隔离沙箱派发轨道 2 引擎（${selectedEngine}），稍后自动汇聚结果`)
+        await refreshSessions()
+      }
     } catch (cause) {
       setErr(errorText(cause))
     } finally {
@@ -324,6 +340,43 @@ export function HarnessStudioPanel({
     }
     return ''
   }, [events])
+
+  const latestBlindReview = useMemo<HarnessBlindReviewRecord | null>(() => {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const br = events[i]?.data?.blind_review
+      if (br && typeof br === 'object') return br as HarnessBlindReviewRecord
+    }
+    return null
+  }, [events])
+
+  const selectedEngineMeta = useMemo(
+    () => engines.find((e) => e.engine_id === selectedEngine) || null,
+    [engines, selectedEngine],
+  )
+  const availableReviewers = useMemo(() => {
+    const pk = activeSession?.provider_kind || ''
+    const builderEng = pk.startsWith('track2:') ? pk.slice(7) : ''
+    const builderFam = engines.find((e) => e.engine_id === builderEng)?.model_family || ''
+    return engines.filter((e) => e.track === 'track2' && e.available && (!builderFam || e.model_family !== builderFam))
+  }, [engines, activeSession])
+
+  const onRunBlindReview = async () => {
+    if (!activeSession) return
+    const targetRev = reviewerEngine || availableReviewers[0]?.engine_id || ''
+    if (!targetRev) return
+    setBusy(true)
+    setErr('')
+    try {
+      const res = await runHarnessBlindReview(eid, activeSession.session_id, { reviewer_engine: targetRev })
+      setActiveSession(res.session)
+      setEvents(res.events)
+      onNotify?.('ok', `跨家族盲审完成（${res.blind_review.reviewer_engine}）：${res.blind_review.verdict}`)
+    } catch (cause) {
+      setErr(errorText(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   return (
     <section className="panel harness-studio" data-testid="harness-studio-panel">
@@ -491,6 +544,22 @@ export function HarnessStudioPanel({
                   <option value="AC-1">AC-1</option>
                 )}
               </select>
+              <select
+                value={selectedEngine}
+                onChange={(e) => setSelectedEngine(e.target.value)}
+                aria-label="执行引擎选择"
+                data-testid="harness-engine-select"
+              >
+                {engines.length ? (
+                  engines.map((eng) => (
+                    <option key={eng.engine_id} value={eng.engine_id} disabled={!eng.available}>
+                      {eng.display_name}{eng.available ? '' : '（当前不可用）'}
+                    </option>
+                  ))
+                ) : (
+                  <option value="builtin">内置主权核（轨道 1 · 零依赖）</option>
+                )}
+              </select>
               <button
                 type="button"
                 className="ghost-btn"
@@ -500,6 +569,9 @@ export function HarnessStudioPanel({
                 {showAdvanced ? '收起高级参数' : '高级参数'}
               </button>
             </div>
+            {selectedEngineMeta && !selectedEngineMeta.available && selectedEngineMeta.blocked_reason && (
+              <p className="note" data-testid="harness-engine-blocked-reason">{selectedEngineMeta.blocked_reason}</p>
+            )}
 
             {showAdvanced && (
               <div className="harness-advanced" data-testid="harness-advanced-drawer">
@@ -630,6 +702,36 @@ export function HarnessStudioPanel({
                 <p className="note">
                   本执行核严禁自批与自动晋升（<code>auto_approved=false</code>）。请由独立复核人在同页四眼复核区审阅后签认。
                 </p>
+                {latestBlindReview && (
+                  <div className="mt-xs" data-testid="harness-blind-review-result">
+                    <b>跨家族只读盲审（{latestBlindReview.reviewer_engine} / {latestBlindReview.reviewer_family}）：{latestBlindReview.verdict}</b>
+                    <p className="note">{latestBlindReview.summary}</p>
+                  </div>
+                )}
+                {activeSession.phase === 'awaiting_review' && latestDiff && availableReviewers.length > 0 && (
+                  <div className="harness-composer__row mt-xs">
+                    <select
+                      value={reviewerEngine || availableReviewers[0].engine_id}
+                      onChange={(e) => setReviewerEngine(e.target.value)}
+                      aria-label="选择异构盲审引擎"
+                    >
+                      {availableReviewers.map((r) => (
+                        <option key={r.engine_id} value={r.engine_id}>
+                          异构盲审：{r.display_name}（{r.model_family}）
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="admin-btn"
+                      disabled={busy}
+                      onClick={() => void onRunBlindReview()}
+                      data-testid="harness-blind-review-btn"
+                    >
+                      发起跨家族只读盲审
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}

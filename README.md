@@ -1,6 +1,6 @@
 # bandi-core（班底 FDE）
 
-面向驻场交付工程师（FDE）与私有化软件交付团队的**双轨主权交付 Harness 与客户验收工作台**（当前版本：`v4.6.1`）。
+面向驻场交付工程师（FDE）与私有化软件交付团队的**双轨主权交付 Harness 与客户验收工作台**（当前版本：`v4.7.0`）。
 
 它解决一个很具体的工程问题：在金融、制造、医药、政企等私有化现场，项目不能靠“口头自测通过”和“演示库跑绿”交付，也不能在没有外部编码代理的空白电脑上瘫痪。`bandi-core` 一方面内置宪法限高的**轨道 1 主权执行核（`v2/harness/`，<= 1,500 行、6 原语、零新增核心依赖）**，空白机配 1 个兼容模型端点（本地 vLLM/Ollama 或 L1 审批 BYO-API）即可端到端跑完隔离修改、PEP 审批与洁净影子树验真；另一方面保留**轨道 2**（`bandi next` CLI / MCP / Skill），继续把强编码 Agent（Claude Code、Codex、Antigravity、DeepSeek Harness 等）接入同一条不可篡改证据链与四眼复核流水线。
 
@@ -13,7 +13,7 @@
 
 1. **双轨主权 Harness（既能自带发动机，也能托管外部强 Agent）**
    - **轨道 1（`v2/harness/`）**：`<= 1,500` 行、`<= 6` 原语（`read_file` / `edit_file` / `write_file` / `search_workspace` / `sandbox_shell` / `bandi_sense`）、纯标准库 HTTP/SSE 双协议（OpenAI-Compatible + Anthropic Messages）、公网 BYO-API 物理禁挂原工作区（强制 `workspace_clone` 脱敏副本）、子进程剥离全部密钥、命令级不可绕过 PEP、4 项默认硬熔断（24 步 / 120k Token / 600s / 连续 2 次重复调用停机）；探索沙箱零信用继承，收口必进全新洁净影子树重验并停在独立四眼复核。
-   - **轨道 2（CLI / MCP）**：外部强 Agent 通过 `bandi next --json` 或 `POST /mcp` 获取下一步任务、产物契约与阻塞原因，产物同样回流班底验真。
+   - **轨道 2（`v2/harness_track2/` + CLI/MCP）**：平行隔离托管本机 4 大强引擎——**Antigravity (`agy`)**、**Claude Code (`claude`)**、**Codex (`codex`)**、**DeepSeek Harness (`dsh`)**（`<= 1,000` 行、单向隔离零反向导入、严禁 `--dangerously-skip-permissions`、防套娃深度闸 `BANDI_TRACK2_DEPTH <= 1`、Windows 进程树防挂死哨兵）；统一在 `sanitized_clone` 隔离运行、产物回流全新洁净影子树重验，并打通异构只读**跨家族真盲审（`cross_family_llm_blind`）**。外部 Agent 也可继续经 `bandi next --json` 或 `POST /mcp` 协作。
 2. **默认“防自欺”，强制披露未验证面**
    每条证据都带环境真伪元数据（`data_scale`、`surface`、`time_regime`、`dep_lock_verified`）；AI 盲审严格分三档（`cross_family_llm_blind` / `single_local_llm_only` / `structural_only`），绝不冒充跨家族实审。只要缺少全量数据或真机冷开首屏回执，客户门户和离线报告就会常驻《自测未覆盖与环境诚实披露卡》（接口异常时阻断签认，绝不吞错消失）。
 3. **内外物理隔离与密级硬断路**
@@ -57,7 +57,8 @@ FDE 工程师 / 外部编码 Agent (Claude Code · Codex · Antigravity · DSH)
 | 子系统 | 关键路径 | 职责 |
 |---|---|---|
 | **主权执行核（轨道 1）** | `v2/harness/{abi,providers,sandbox_pep,tools,session_store,loop}.py`, `v2/fde/routes/harness.py` | 宪法限高（<=1,500 行、6 原语、零新依赖）、OpenAI/Anthropic 原生双协议工具调用、空白机脱敏隔离与命令级 PEP、4 项熔断、BlobStore 长会话分流与 Append-Only 检查点派生 |
-| **主动式驱动与 CLI** | `v2/bandi_cli.py`, `v2/bandi_cli_harness.py`, `v2/bandi_cli_layer3.py`, `v2/fde/harness_driver.py`, `scripts/fde_cli/family_router.py` | 10 阶段状态推导（`bandi next`）、`bandi harness`（`sense`/`run`/`status`/`decide`）、原生交付闭环、`bandi fde` 5 大命令族（99 条旧扁平别名向后兼容）、用户级无管理员自启（`bandi autostart`） |
+| **托管引擎层（轨道 2）** | `v2/harness_track2/{registry,runner,reviewer}.py` | 平行隔离托管 `agy`/`claude`/`codex`/`dsh`（<=1,000 行、零危险跳过开关、Windows 进程树防挂死哨兵、R4/R6 合规与跨家族只读盲审） |
+| **主动式驱动与 CLI** | `v2/bandi_cli.py`, `v2/bandi_cli_harness.py`, `v2/bandi_cli_layer3.py`, `v2/fde/harness_driver.py`, `scripts/fde_cli/family_router.py` | 10 阶段状态推导（`bandi next`）、`bandi harness`（`sense`/`engines`/`run`/`status`/`decide`/`review`）、原生交付闭环、`bandi fde` 5 大命令族（99 条旧扁平别名向后兼容）、用户级无管理员自启（`bandi autostart`） |
 | **沙箱、分支门禁与评测** | `v2/fde/gate_branch.py`, `v2/fde/patch_sandbox.py`, `v2/fde/patch_docker_runner.py`, `v2/fde/egress_guard.py`, `v2/fde/golden_eval.py`, `v2/fde/noncode_eval.py` | 非 root 断网 Docker 验真（6 语言）、锁定 `merge-base` 旧测试与 Commit SHA 的 `gate-branch`、切服黑窗、确定性断言与 5 维盲态 Shadow-Diff、非代码/Agent 试点评测 |
 | **Rust 边缘工具** | `rust/bandi-edge/` (`#![forbid(unsafe_code)]`, 0 外部 crate), `v2/fde/edge_bridge.py` | 默认零写入 `doctor`（显式 `--probe-write` 才探写）、离线验签（交接包/合规包/补丁包/备份）、多核 `repo-map`、PII/注入扫描、燃料计量 WASM 沙箱；缺失二进制时透明回退纯 Python |
 | **客户验收门户** | `v2/portal/`, `fde-portal/` | 不可变快照 / 签认与里程碑 / 沙箱原型三分离；邀请首次激活 + 口令/TOTP 自助续登；无 SMTP 离线 Go-Live 双签；FDE 代草 CR；`boss_plain` / `tech_audit` 双视角与零外链高管一页纸（`exec_brief`） |
@@ -112,7 +113,7 @@ uv run bandi up --portal-only --lan --port 18087 --no-open
 
 | 命令 | 用途 |
 |---|---|
-| `bandi harness sense\|run\|status\|decide` | 探测目标仓语言/套件、在隔离沙箱内启动受控执行核（支持本地模型与 L1 BYO-API）、查询会话并在终端审批/拒绝 PEP 挂起命令 |
+| `bandi harness sense\|engines\|run\|status\|decide\|review` | 探测目标仓与本机 4 大轨道 2 引擎、在隔离沙箱启动轨道 1 内置核或轨道 2 托管引擎（`--engine agy\|claude\|codex\|dsh`）、审批 PEP 并发起异构只读跨家族盲审 |
 | `bandi next --engagement <eid> --json` | 推导当前阶段下一必做动作、产物契约、阻塞原因与缺失的环境真伪标签 |
 | `bandi radar --workspace <dir> --json` | 只读现场摸底（代码/SOP 隐患、SQLite 仅查 Schema 不抽明细行、立项 5 件套） |
 | `bandi discover --workspace <dir>` | 仓库多语言符号、路由与 SOP 冲突扫描 |

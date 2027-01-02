@@ -669,7 +669,7 @@ def _cmd_apply_pack(args: argparse.Namespace) -> int:
     return 0
 
 
-BANDI_DISPLAY_VERSION = "4.6.1"
+BANDI_DISPLAY_VERSION = "4.7.0"
 
 _PORTAL_ADMIN_SUBCOMMANDS: frozenset[str] = frozenset(
     {"release", "invite", "evidence", "cr", "go-live-code", "account", "portal-status"}
@@ -790,10 +790,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_ap.add_argument("--dry-run", action="store_true", default=False, help="只读预检（离线验签 + 安全配置 + 分支/基线核验，零字节修改）")
     p_ap.add_argument("--json", action="store_true", default=False)
 
-    p_har = sub.add_parser("harness", help="Layer 2 受控执行核（sense 探测 / run 隔离执行 / status 查会话 / decide 审批 PEP）")
-    p_har.add_argument("action", choices=("sense", "run", "status", "decide"))
+    p_har = sub.add_parser("harness", help="Layer 2 双轨受控执行核（sense 探测 / engines 查可用引擎 / run 执行 / status 查会话 / decide 审批 PEP / review 跨家族盲审）")
+    p_har.add_argument("action", choices=("sense", "engines", "run", "status", "decide", "review"))
     p_har.add_argument("--engagement", default="")
     p_har.add_argument("--session", default="")
+    p_har.add_argument("--engine", default="builtin", choices=("builtin", "agy", "claude", "codex", "dsh"))
+    p_har.add_argument("--reviewer-engine", default="", choices=("", "agy", "claude", "codex", "dsh"))
     p_har.add_argument("--permission-id", default="")
     p_har.add_argument("--decision", default="", choices=("", "approved", "denied"))
     p_har.add_argument("--note", default="")

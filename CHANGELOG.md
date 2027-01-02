@@ -3,6 +3,38 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v4.7.0] - 2027-01-02
+
+### Track 2 Managed External Agents & Cross-Family Readonly Blind Review
+- **Isolated `v2/harness_track2/` Subsystem (`<= 1,000` LOC, Zero New Core Deps)**:
+  - Added parallel isolated package `v2/harness_track2/{registry,runner,reviewer}.py` (864/1,000 LOC) unidirectionally reusing `v2/harness/` and L0/L1, enforced by the new `TRACK2_CAP` architecture gate in `scripts/verify.py` (forbidding reverse imports from `v2/harness/`, `--dangerously-skip-permissions` / `--dangerously-bypass-approvals-and-sandbox`, and raw `os.environ`).
+  - Integrated 4 native local engines: **Antigravity (`agy` / `gemini`, `supports_acp_future=True`)**, **Claude Code (`claude` / `anthropic`)**, **OpenAI Codex (`codex` / `openai`)**, and **DeepSeek Harness (`dsh` / `deepseek`)**; explicitly excluded OpenCode.
+- **Physical Safety, Isolation & Zero-Trust Verification**:
+  - Unified `egress_guard` fail-closed enforcement (L2/L3 engagements block all cloud Track 2 engines including `agy` with HTTP 403 `egress_blocked`, zero backdoor).
+  - Physical `sanitized_clone` isolation (original workspace 0 bytes touched), recursion depth guard (`BANDI_TRACK2_DEPTH <= 1`), least-privilege per-engine credential isolation, Windows process-tree sentinel (`taskkill /PID /T /F`), R6 protocol-only failure classification (`reason.kind == "error"`), R4 timeout/truncation `outcome_unknown` (`retryable=False`), and fresh clean shadow tree re-verification stopping strictly at `awaiting_review`.
+- **Cross-Family Readonly Blind Review**:
+  - Added `run_track2_blind_review` (`POST /api/fde/engagements/{eid}/harness/sessions/{sid}/blind-review`, `bandi harness review`) enforcing `reviewer.model_family != builder_family` (`same_family_forbidden`), stripping builder identity, running in native readonly/plan mode, and recording `review_verification_tier="cross_family_llm_blind"`, `cross_family_verified=True`, `auto_promoted=False` in BlobStore.
+- **API, CLI & Lazy UI Selector**:
+  - Added `GET /api/fde/engagements/{eid}/harness/engines`, `engine` parameter on `POST /harness/sessions`, `bandi harness engines|run --engine|review`, and single engine selector + cross-family blind-review trigger inside lazy `HarnessStudioPanel.tsx` (`0 B` initial gzip increase).
+  - Live-verified all 4 real engines (`agy`, `claude`, `codex`, `dsh`) as isolated builders AND all 4 as readonly cross-family blind reviewers in a pure `bandi 4.7.0` wheel sandbox.
+
+## [v4.6.1] - 2027-01-02
+
+### Track 1 Real-Model Hardening & Live Studio Polish
+- Upgraded `v2/harness/{loop,providers,session_store}.py` to native OpenAI `assistant.tool_calls` + `role="tool"` (`tool_call_id`) and Anthropic `tool_use` + `tool_result` wire formats with tool-pair-safe compaction; live-verified on `gpt-6.3-astra` and `deepseek-v4.1-flash`.
+- Added clean-shadow `unified_diff` persistence in `artifact_delta` events and live rendering in `HarnessStudioPanel`, automatic SSE subscription while `running`, `bandi harness decide`, and `README.md` rewrite.
+
+## [v4.6.0] - 2027-01-02
+
+### Bandi Harness Track 1 Sovereign Kernel & Dual-UI Ergonomics
+- Added constitutional `v2/harness/` sovereign execution kernel (`<= 1,500` LOC, 6 tool primitives: `read_file`, `search_files`, `write_patch`, `run_command`, `sense_workspace`, `request_human_decision`) with zero new core dependencies, BYO-API OpenAI/Anthropic/local stdlib adapters, mandatory `sanitized_clone` / `shadow_readonly` isolation, irreversible PEP human approval cards, R4 `outcome_unknown` hard circuit breakers, non-destructive checkpoint fork, and fresh clean shadow tree re-verification (`code_patch` & `noncode_eval`).
+- Added native FastAPI/SSE routes (`v2/fde/routes/harness.py`), `bandi harness sense|run|sessions|fork|cancel` CLI, `HARNESS_CAP` + `VISIBLE_COPY` verification gates, lazy `HarnessStudioPanel.tsx`, `fde-ui` topbar `交付视图 / 专业视图` toggle, and `fde-portal` top-level `boss_plain / tech_audit` + pure in-memory Draft Bag atomic batch signoff.
+
+## [v4.5.1] - 2027-01-02
+
+### Phase 1 Hemostasis, Atomic Portal Batch Signoff & Frontend Bundle Rescue
+- Completed pure-wheel packaging hygiene (`v2/fde/cli_entry.py`, zero `scripts/` runtime import), atomic Portal batch AC approval (`POST /api/portal/ac-approvals/batch`), and `fde-ui` / `fde-portal` bundle slimming back under strict gzip budgets.
+
 ## [v4.5.0] - 2027-01-02
 
 ### Phase B Foundation Hardening: All 17 Field Defects Closed (`B-001`–`B-017`)
