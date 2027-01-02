@@ -236,8 +236,8 @@ FROZEN_BOUNDARY_DIRS: tuple[str, ...] = ("v2/fde", "v2/harness", "v2/harness_tra
 HARNESS_CORE_MAX_LOC = 1500
 HARNESS_MAX_TOOL_PRIMITIVES = 6
 
-#: v4.7.0 Track 2 平行隔离包宪法限高与禁用危险开关常量。
-TRACK2_CORE_MAX_LOC = 1000
+#: v4.9.0 Track 2 平行隔离包宪法限高（含 agy acp_stdio 交互桥接层）与禁用危险开关常量。
+TRACK2_CORE_MAX_LOC = 1400
 TRACK2_BANNED_FLAGS: tuple[str, ...] = (
     "--dangerously-skip-permissions",
     "--dangerously-bypass-approvals-and-sandbox",
@@ -850,7 +850,7 @@ def check_visible_copy_gate(root: Path) -> CheckResult:
 
 
 def check_track2_constitutional_caps(root: Path) -> CheckResult:
-    """v4.7.0 Track 2 平行隔离门禁：<= 1,000 行、v2/harness 零反向导入、禁危险跳过权限参数、禁裸 os.environ。"""
+    """v4.9.0 Track 2 平行隔离门禁：<= 1,400 行、v2/harness 零反向导入、禁危险跳过权限参数、禁裸 os.environ。"""
     t2_dir = root / "v2" / "harness_track2"
     if not t2_dir.is_dir():
         return CheckResult("TRACK2_CAP", True, "v2/harness_track2/ 尚未建立（跳过）")

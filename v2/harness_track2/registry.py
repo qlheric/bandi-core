@@ -30,50 +30,10 @@ class EngineSpec:
 
 
 _SPECS: dict[str, EngineSpec] = {
-    "agy": EngineSpec(
-        engine_id="agy",
-        display_name="Antigravity (agy)",
-        model_family="gemini",
-        binary="agy",
-        transport="stream_cli",
-        supports_acp_future=True,
-        requires_cloud_egress=True,
-        cloud_probe_url="https://antigravity.google/v1",
-        own_key_env="",
-    ),
-    "claude": EngineSpec(
-        engine_id="claude",
-        display_name="Claude Code (claude)",
-        model_family="anthropic",
-        binary="claude",
-        transport="stream_cli",
-        supports_acp_future=False,
-        requires_cloud_egress=True,
-        cloud_probe_url="https://api.anthropic.com/v1",
-        own_key_env="ANTHROPIC_API_KEY",
-    ),
-    "codex": EngineSpec(
-        engine_id="codex",
-        display_name="OpenAI Codex (codex)",
-        model_family="openai",
-        binary="codex",
-        transport="stream_cli",
-        supports_acp_future=False,
-        requires_cloud_egress=True,
-        cloud_probe_url="https://api.openai.com/v1",
-        own_key_env="OPENAI_API_KEY",
-    ),
-    "dsh": EngineSpec(
-        engine_id="dsh",
-        display_name="DeepSeek Harness (dsh)",
-        model_family="deepseek",
-        binary="dsh",
-        transport="stream_cli",
-        supports_acp_future=False,
-        requires_cloud_egress=True,
-        cloud_probe_url="https://api.deepseek.com/v1",
-        own_key_env="DEEPSEEK_API_KEY",
-    ),
+    "agy": EngineSpec("agy", "Antigravity (agy)", "gemini", "agy", "stream_cli", True, True, "https://antigravity.google/v1", ""),
+    "claude": EngineSpec("claude", "Claude Code (claude)", "anthropic", "claude", "stream_cli", False, True, "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
+    "codex": EngineSpec("codex", "OpenAI Codex (codex)", "openai", "codex", "stream_cli", False, True, "https://api.openai.com/v1", "OPENAI_API_KEY"),
+    "dsh": EngineSpec("dsh", "DeepSeek Harness (dsh)", "deepseek", "dsh", "stream_cli", False, True, "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
 }
 
 
@@ -152,20 +112,12 @@ def probe_track2_engines(
             except egress_guard.EgressGuardError as exc:
                 allowed = False
                 reason = f"当前项目密级或出口策略已锁定云端引擎（{exc.code}），请改用内置本地核或由负责人放行 L1 审批策略"
-        items.append(
-            {
-                "engine_id": spec.engine_id,
-                "display_name": spec.display_name,
-                "track": "track2",
-                "model_family": spec.model_family,
-                "transport": spec.transport,
-                "installed": installed,
-                "allowed": allowed,
-                "available": installed and allowed,
-                "blocked_reason": reason,
-                "supports_acp_future": spec.supports_acp_future,
-            }
-        )
+        items.append({
+            "engine_id": spec.engine_id, "display_name": spec.display_name, "track": "track2",
+            "model_family": spec.model_family, "transport": spec.transport, "installed": installed,
+            "allowed": allowed, "available": installed and allowed, "blocked_reason": reason,
+            "supports_acp_future": spec.supports_acp_future,
+        })
     return items
 
 

@@ -75,22 +75,13 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
     pid = getattr(proc, "pid", None)
     if pid is None:
         return
-    if os.name == "nt":
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                check=False,
-            )
-        except Exception:
-            pass
-    else:
-        try:
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+        else:
             os.killpg(os.getpgid(pid), signal.SIGKILL)
-        except Exception:
-            pass
+    except Exception:
+        pass
     try:
         proc.kill()
     except Exception:
@@ -295,16 +286,9 @@ def execute_managed_cli(
     t_out.join(timeout=3.0)
     t_diag.join(timeout=2.0)
     return {
-        "timed_out": timed_out,
-        "cancelled": cancelled,
-        "exit_code": exit_code,
-        "parsed_events": parsed_events,
-        "final_text": (terminal_text or "\n".join(c for c in text_chunks if c))[-6000:],
-        "total_tokens": total_tokens,
-        "saw_done": saw_done,
-        "saw_err_event": saw_err_event,
-        "error_detail": error_detail,
-        "exec_error": "",
+        "timed_out": timed_out, "cancelled": cancelled, "exit_code": exit_code, "parsed_events": parsed_events,
+        "final_text": (terminal_text or "\n".join(c for c in text_chunks if c))[-6000:], "total_tokens": total_tokens,
+        "saw_done": saw_done, "saw_err_event": saw_err_event, "error_detail": error_detail, "exec_error": "",
     }
 
 
@@ -312,29 +296,76 @@ def _append_ev(events: list[dict[str, Any]], kind: str, turn_id: str, data: Mapp
     events.append(HarnessEvent(seq=len(events) + 1, ts=utc_now_iso(), kind=kind, turn_id=turn_id, data=dict(data)).as_dict())
 
 
+def _fail_turn(data_dir: Path, session: EngineSession, events: list[dict[str, Any]], turn_id: str, kind: str, detail: str, *, phase: str = "failed", elapsed_s: float = 0.0, cancelled: bool = False) -> dict[str, Any]:
+    reason = TurnEndReason(kind, detail, retryable=False)
+    session.phase, session.turn_end_reason = phase, reason.as_dict()
+    if cancelled:
+        session.cancel_requested = True
+    _append_ev(events, "turn_end", turn_id, {"reason": reason.as_dict(), "elapsed_s": elapsed_s})
+    return {"session": save_session_state(Path(data_dir), session, events), "events": events}
+
+
+def _finish_shadow_verify(
+    data_dir: Path, session: EngineSession, events: list[dict[str, Any]], *,
+    turn_id: str, source_workspace: Path | None, sandbox_dir: Path, baseline: Mapping[str, str],
+    allow_test_file_edits: bool, run_docker_tests: bool, docker_runner: str, noncode_suite_rel: str,
+    builder_family: str, transport: str, detail: str, elapsed_s: float, env: Mapping[str, str] | None,
+    extra_turn_end: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """零信用继承送入全新洁净影子树重验并落盘 artifact_delta / verification_summary / awaiting_review。"""
+    ver = _verify_in_fresh_shadow(
+        data_dir=Path(data_dir), engagement_id=session.engagement_id, artifact_track=session.artifact_track,
+        source_workspace=source_workspace, sandbox_dir=sandbox_dir, baseline=baseline,
+        allow_test_file_edits=allow_test_file_edits, run_docker_tests=run_docker_tests,
+        docker_runner=docker_runner, noncode_suite_rel=noncode_suite_rel, env=env,
+    )
+    diff_blob = str(ver.pop("_unified_diff", "") or "")
+    file_hashes, diff_stats = ver.pop("_file_hashes", None) or {}, ver.pop("_diff_stats", None) or {}
+    t0_rep, t1_rep = ver.pop("_tier0_report", None) or {}, ver.pop("_tier1_report", None)
+    if diff_blob:
+        _append_ev(events, "artifact_delta", turn_id, {
+            "patch_sha256": ver.get("patch_sha256", ""), "changed_files": ver.get("changed_files", []),
+            "unified_diff": diff_blob, "file_hashes": file_hashes, "diff_stats": diff_stats,
+            "tier0_report": t0_rep, "tier1_report": t1_rep, "allow_test_file_edits": bool(allow_test_file_edits),
+            "builder_family": builder_family, "transport": transport,
+        })
+    session.verification_summary = ver
+    _append_ev(events, "verification_summary", turn_id, ver)
+    reason = TurnEndReason("completed", detail)
+    session.phase, session.turn_end_reason = "awaiting_review", reason.as_dict()
+    te_data: dict[str, Any] = {"reason": reason.as_dict(), "elapsed_s": elapsed_s}
+    if extra_turn_end:
+        te_data.update(extra_turn_end)
+    _append_ev(events, "turn_end", turn_id, te_data)
+    return {"session": save_session_state(Path(data_dir), session, events), "events": events}
+
+
 def run_track2_session(
-    data_dir: Path,
-    engagement_id: str,
-    *,
-    engine_id: str,
-    ac_id: str,
-    goal: str,
-    actor: str = "fde@local",
-    artifact_track: str = "code_patch",
-    model: str = "",
-    workspace: str | Path | None = None,
-    timeout_s: float = 240.0,
-    allow_key_env: str = "",
-    allow_test_file_edits: bool = False,
-    run_docker_tests: bool = False,
-    docker_runner: str = "unittest",
-    noncode_suite_rel: str = "",
-    session_id: str = "",
-    env: Mapping[str, str] | None = None,
+    data_dir: Path, engagement_id: str, *, engine_id: str, ac_id: str, goal: str,
+    actor: str = "fde@local", artifact_track: str = "code_patch", model: str = "",
+    workspace: str | Path | None = None, timeout_s: float = 240.0, allow_key_env: str = "",
+    allow_test_file_edits: bool = False, run_docker_tests: bool = False, docker_runner: str = "unittest",
+    noncode_suite_rel: str = "", session_id: str = "", transport: str = "stream_cli",
+    keep_alive: bool = True, env: Mapping[str, str] | None = None,
     proc_runner: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """在物理脱敏隔离副本中托管运行轨道 2 强 Agent，收口丢弃信用进全新洁净影子树重验。"""
     spec = get_engine_spec(engine_id)
+    clean_transport = str(transport or "stream_cli").strip().lower()
+    if clean_transport not in ("stream_cli", "acp_stdio"):
+        raise HarnessError("invalid", f"不支持的传输协议：{transport!r}（仅允许 stream_cli 或 acp_stdio）")
+    if clean_transport == "acp_stdio":
+        if spec.engine_id != "agy":
+            raise HarnessError("invalid", f"引擎 {spec.engine_id} 仅支持 stream_cli，不支持 acp_stdio 持久交互协议")
+        from .acp_bridge import run_agy_acp_session
+
+        return run_agy_acp_session(
+            data_dir, engagement_id, ac_id=ac_id, goal=goal, actor=actor, artifact_track=artifact_track,
+            model=model, workspace=workspace, timeout_s=timeout_s, allow_key_env=allow_key_env,
+            allow_test_file_edits=allow_test_file_edits, run_docker_tests=run_docker_tests,
+            docker_runner=docker_runner, noncode_suite_rel=noncode_suite_rel, session_id=session_id,
+            keep_alive=keep_alive, env=env,
+        )
     eid = fde_store.validate_safe_id(engagement_id, "engagement_id")
     clean_ac = fde_store.validate_safe_id(ac_id, "ac_id")
     clean_goal = str(goal or "").strip()
@@ -445,55 +476,24 @@ def run_track2_session(
                         _append_ev(events, "thought_chunk", "track2", {"text": str(ev["text"])[:1500]})
 
         if run_out.get("cancelled") or _check_cancel():
-            reason = TurnEndReason("cancelled", f"用户申请中止，已强杀轨道 2 引擎 {spec.engine_id} 进程树", retryable=False)
-            session.phase, session.cancel_requested, session.turn_end_reason = "cancelled", True, reason.as_dict()
-            _append_ev(events, "turn_end", "track2", {"reason": reason.as_dict(), "elapsed_s": elapsed_s})
-            return {"session": save_session_state(Path(data_dir), session, events), "events": events}
-
+            return _fail_turn(data_dir, session, events, "track2", "cancelled", f"用户申请中止，已强杀轨道 2 引擎 {spec.engine_id} 进程树", phase="cancelled", elapsed_s=elapsed_s, cancelled=True)
         if run_out.get("timed_out"):
-            reason = TurnEndReason("outcome_unknown", f"轨道 2 引擎 {spec.engine_id} 超过 {lim.max_wall_seconds:.0f}s 墙钟上限已强杀进程树（R4 禁自动重试）", retryable=False)
-            session.phase, session.turn_end_reason = "failed", reason.as_dict()
-            _append_ev(events, "turn_end", "track2", {"reason": reason.as_dict(), "elapsed_s": elapsed_s})
-            return {"session": save_session_state(Path(data_dir), session, events), "events": events}
-
+            return _fail_turn(data_dir, session, events, "track2", "outcome_unknown", f"轨道 2 引擎 {spec.engine_id} 超过 {lim.max_wall_seconds:.0f}s 墙钟上限已强杀进程树（R4 禁自动重试）", elapsed_s=elapsed_s)
         if run_out.get("saw_err_event"):
             detail = run_out.get("error_detail") or f"轨道 2 引擎 {spec.engine_id} 协议层返回错误终态"
-            reason = TurnEndReason("provider_error", f"轨道 2 引擎 {spec.engine_id} 协议错误：{detail}", retryable=False)
-            session.phase, session.turn_end_reason = "failed", reason.as_dict()
-            _append_ev(events, "turn_end", "track2", {"reason": reason.as_dict(), "elapsed_s": elapsed_s})
-            return {"session": save_session_state(Path(data_dir), session, events), "events": events}
-
+            return _fail_turn(data_dir, session, events, "track2", "provider_error", f"轨道 2 引擎 {spec.engine_id} 协议错误：{detail}", elapsed_s=elapsed_s)
         if run_out.get("exec_error") or (int(run_out.get("exit_code", 1)) != 0 and not run_out.get("saw_done")):
             detail = run_out.get("exec_error") or f"轨道 2 引擎 {spec.engine_id} 非正常退出（exit={run_out.get('exit_code')}，无协议终态事件）"
-            reason = TurnEndReason("outcome_unknown", detail, retryable=False)
-            session.phase, session.turn_end_reason = "failed", reason.as_dict()
-            _append_ev(events, "turn_end", "track2", {"reason": reason.as_dict(), "elapsed_s": elapsed_s})
-            return {"session": save_session_state(Path(data_dir), session, events), "events": events}
+            return _fail_turn(data_dir, session, events, "track2", "outcome_unknown", detail, elapsed_s=elapsed_s)
 
-        # 探索零信用继承：送入全新洁净影子树重跑确定性验真
-        ver = _verify_in_fresh_shadow(
-            data_dir=Path(data_dir), engagement_id=eid, artifact_track=track,
-            source_workspace=src_ws, sandbox_dir=sb_dir, baseline=sb_pack["baseline_snapshot"],
-            allow_test_file_edits=allow_test_file_edits, run_docker_tests=run_docker_tests,
-            docker_runner=docker_runner, noncode_suite_rel=noncode_suite_rel, env=env,
+        return _finish_shadow_verify(
+            data_dir, session, events, turn_id="track2", source_workspace=src_ws, sandbox_dir=sb_dir,
+            baseline=sb_pack["baseline_snapshot"], allow_test_file_edits=allow_test_file_edits,
+            run_docker_tests=run_docker_tests, docker_runner=docker_runner, noncode_suite_rel=noncode_suite_rel,
+            builder_family=spec.model_family, transport=spec.transport,
+            detail=f"轨道 2 引擎 {spec.engine_id} 执行完毕并在全新洁净影子树重验，待独立四眼复核",
+            elapsed_s=elapsed_s, env=env,
         )
-        diff_blob = str(ver.pop("_unified_diff", "") or "")
-        file_hashes = ver.pop("_file_hashes", None) or {}
-        diff_stats = ver.pop("_diff_stats", None) or {}
-        t0_rep, t1_rep = ver.pop("_tier0_report", None) or {}, ver.pop("_tier1_report", None)
-        if diff_blob:
-            _append_ev(events, "artifact_delta", "track2", {
-                "patch_sha256": ver.get("patch_sha256", ""), "changed_files": ver.get("changed_files", []),
-                "unified_diff": diff_blob, "file_hashes": file_hashes, "diff_stats": diff_stats,
-                "tier0_report": t0_rep, "tier1_report": t1_rep, "allow_test_file_edits": bool(allow_test_file_edits),
-                "builder_family": spec.model_family,
-            })
-        session.verification_summary = ver
-        _append_ev(events, "verification_summary", "track2", ver)
-        reason = TurnEndReason("completed", f"轨道 2 引擎 {spec.engine_id} 执行完毕并在全新洁净影子树重验，待独立四眼复核")
-        session.phase, session.turn_end_reason = "awaiting_review", reason.as_dict()
-        _append_ev(events, "turn_end", "track2", {"reason": reason.as_dict(), "elapsed_s": elapsed_s})
-        return {"session": save_session_state(Path(data_dir), session, events), "events": events}
     finally:
         if sb_dir.exists():
             root = sb_dir.parent if sb_dir.parent.name.startswith("bandi-harness-") else None

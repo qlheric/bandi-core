@@ -3,6 +3,16 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v4.9.0] - 2027-01-02
+
+### Antigravity Persistent ACP Protocol (`acp_stdio`), Interactive PEP Bridge & Multi-Turn Follow-Up
+- **Stdlib JSON-RPC 2.0 ACP Bridge (`v2/harness_track2/acp_bridge.py`, governed under `TRACK2_CAP <= 1,400` LOC)**:
+  - Implemented pure-stdlib persistent `agy acp --stdio --sandbox --disable-telemetry` transport (`initialize`, `session/new`, `session/prompt`, `session/close`, live `session/update` streaming) with zero new core dependencies and zero `--dangerously-skip-permissions`.
+  - Wired `session/request_permission` directly into Bandi's `evaluate_shell_pep` + existing human PEP approval card: `deny` auto-rejects (`reject_once`), safe sandbox read/test commands receive single-shot `allow_once` (never `allow_always`), and high-risk commands pause in `awaiting_permission` until woken live via `POST .../permission` or `bandi harness decide`.
+  - Added bounded TTL warm session pool (`MAX_ACP_SESSIONS=4`, `300s` idle auto-close + process-tree kill + `atexit` cleanup) supporting multi-turn `followup` inside the same `sanitized_clone` with zero-trust fresh clean shadow re-verification after every turn.
+- **API, CLI & Lazy Studio Multi-Turn UI (0 B Initial Gzip Increase)**:
+  - Added `transport="stream_cli" | "acp_stdio"` on `POST /harness/sessions` and `bandi harness run --transport`, live `acp_active` indicator on `GET .../sessions/{sid}`, `POST .../harness/sessions/{sid}/followup` (with `portal_only=True` 404 isolation), `bandi harness followup`, and compact `ACP 交互多轮` toggle + follow-up composer inside lazy `HarnessStudioPanel.tsx`.
+
 ## [v4.8.0] - 2027-01-02
 
 ### Harness Delivery Closure: Four-Eyes Promotion, Patch Pack Export, Track-2 Live SSE, Tier-1 Docker & Non-Code Pilot Closure

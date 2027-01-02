@@ -7,11 +7,11 @@
 ## Requirements
 
 ### Requirement: Unidirectional Track-2 Isolation and Constitutional Safety Caps
-`v2/harness_track2/` SHALL 作为独立平行包存在，非测试核心代码总行数 MUST `<= 1,000` 行且零新增 `pyproject.toml` 核心依赖；`v2/harness/` MUST 严禁导入 `v2/harness_track2/`；`v2/harness_track2/` MUST 仅注册 `agy`、`claude`、`codex`、`dsh` 四大引擎（不接入 OpenCode），且源码中 MUST 严禁出现 `--dangerously-skip-permissions` 或 `--dangerously-bypass-approvals-and-sandbox` 禁用参数与裸 `os.environ` 透传，以上全部由 `scripts/verify.py` `TRACK2_CAP` 强制校验。
+`v2/harness_track2/` SHALL 作为独立平行包存在，非测试核心代码总行数 MUST `<= 1,400` 行（含 `acp_bridge.py` 交互式 ACP 桥接层）且零新增 `pyproject.toml` 核心依赖；`v2/harness/` MUST 严禁导入 `v2/harness_track2/`；`v2/harness_track2/` MUST 仅注册 `agy`、`claude`、`codex`、`dsh` 四大引擎（不接入 OpenCode），且源码中 MUST 严禁出现 `--dangerously-skip-permissions` 或 `--dangerously-bypass-approvals-and-sandbox` 禁用参数与裸 `os.environ` 透传，以上全部由 `scripts/verify.py` `TRACK2_CAP` 强制校验。
 
 #### Scenario: Architecture gate enforces Track-2 LOC cap, unidirectional isolation, and banned dangerous flags
 - **WHEN** 运行 `python scripts/verify.py --level policy`
-- **THEN** `TRACK2_CAP` 检查 MUST 返回通过，证实 `v2/harness_track2/` 总行数 `<= 1,000`、`v2/harness/` 零反向导入且不含危险跳过权限开关
+- **THEN** `TRACK2_CAP` 检查 MUST 返回通过，证实 `v2/harness_track2/` 总行数 `<= 1,400`、`v2/harness/` 零反向导入且不含危险跳过权限开关
 
 ### Requirement: Unified Egress Governance, Recursion Guard, and Zero-Trust Sandbox Execution
 所有轨道 2 引擎调用 MUST 统一经过 `egress_guard.enforce_egress()` 与项目密级检查（`L2/L3` 敏感项目默认硬拒全部云端外部 CLI，对 `agy` 同样不豁免）；调用前 MUST 校验并递增 `BANDI_TRACK2_DEPTH`（`>= 1` 直接 fail-closed 拒启防套娃）；执行目录 MUST 严格限定于 `sanitized_clone` 脱敏副本（剥离 `.git`/`.env`/PII），且严禁原仓被修改；结束后 MUST 丢弃探索信用并在全新洁净影子树重跑 `patch_sandbox` 或 `noncode_eval`，停在 `awaiting_review`。
@@ -44,3 +44,10 @@
 #### Scenario: Cancelling a running Track-2 session terminates its process tree promptly
 - **WHEN** 客户端对正在运行的轨道 2 会话调用 `POST .../harness/sessions/{sid}/cancel`
 - **THEN** 调度器 MUST 在协作检查周期内强杀整棵外部进程树，并将终态落盘为 `phase="cancelled"` 与 `turn_end_reason.kind="cancelled"`
+
+### Requirement: Selectable ACP Transport for Antigravity Engine
+轨道 2 启动入口 SHALL 支持 `transport` 参数（`stream_cli` 默认值，保持全量兼容；对 `agy` 引擎可选 `acp_stdio`），选择非 `agy` 引擎搭配 `acp_stdio` 时 MUST fail-closed 返回明确参数错误。
+
+#### Scenario: Selecting acp_stdio routes agy to persistent ACP bridge and rejects unsupported engines
+- **WHEN** 以 `engine="agy", transport="acp_stdio"` 或 `engine="codex", transport="acp_stdio"` 请求启动会话
+- **THEN** `agy` MUST 经 `acp_bridge` 启动持久 JSON-RPC 会话；`codex` 等非 ACP 引擎 MUST 返回 `invalid` 错误而非静默降级

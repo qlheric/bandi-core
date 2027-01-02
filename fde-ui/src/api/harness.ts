@@ -151,6 +151,7 @@ export interface StartHarnessSessionInput {
   ac_id: string
   goal: string
   engine?: string
+  transport?: 'stream_cli' | 'acp_stdio'
   artifact_track?: 'code_patch' | 'noncode_eval'
   provider_kind?: 'openai_compat' | 'anthropic'
   base_url?: string
@@ -210,9 +211,20 @@ export function listHarnessSessions(engagementId: string): Promise<{ sessions: H
 export function getHarnessSession(
   engagementId: string,
   sessionId: string,
-): Promise<{ session: HarnessSessionHeader; events: HarnessEventItem[] }> {
-  return getJson<{ session: HarnessSessionHeader; events: HarnessEventItem[] }>(
+): Promise<{ session: HarnessSessionHeader; events: HarnessEventItem[]; acp_active?: boolean }> {
+  return getJson<{ session: HarnessSessionHeader; events: HarnessEventItem[]; acp_active?: boolean }>(
     `/api/fde/engagements/${encodeURIComponent(engagementId)}/harness/sessions/${encodeURIComponent(sessionId)}`,
+  )
+}
+
+export function followupHarnessSession(
+  engagementId: string,
+  sessionId: string,
+  input: { goal: string; run_docker_tests?: boolean; run_sync?: boolean },
+): Promise<{ session: HarnessSessionHeader; events?: HarnessEventItem[]; accepted?: boolean }> {
+  return postJson<{ session: HarnessSessionHeader; events?: HarnessEventItem[]; accepted?: boolean }>(
+    `/api/fde/engagements/${encodeURIComponent(engagementId)}/harness/sessions/${encodeURIComponent(sessionId)}/followup`,
+    input,
   )
 }
 

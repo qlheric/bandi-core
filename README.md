@@ -1,6 +1,6 @@
 # bandi-core（班底 FDE）
 
-面向驻场交付工程师（FDE）与私有化软件交付团队的**双轨主权交付 Harness 与客户验收工作台**（当前版本：`v4.8.0`）。
+面向驻场交付工程师（FDE）与私有化软件交付团队的**双轨主权交付 Harness 与客户验收工作台**（当前版本：`v4.9.0`）。
 
 它解决一个很具体的工程问题：在金融、制造、医药、政企等私有化现场，项目不能靠“口头自测通过”和“演示库跑绿”交付，也不能在没有外部编码代理的空白电脑上瘫痪。`bandi-core` 一方面内置宪法限高的**轨道 1 主权执行核（`v2/harness/`，<= 1,500 行、6 原语、零新增核心依赖）**，空白机配 1 个兼容模型端点（本地 vLLM/Ollama 或 L1 审批 BYO-API）即可端到端跑完隔离修改、PEP 审批与洁净影子树验真；另一方面保留**轨道 2**（`bandi next` CLI / MCP / Skill），继续把强编码 Agent（Claude Code、Codex、Antigravity、DeepSeek Harness 等）接入同一条不可篡改证据链与四眼复核流水线。
 
@@ -113,7 +113,7 @@ uv run bandi up --portal-only --lan --port 18087 --no-open
 
 | 命令 | 用途 |
 |---|---|
-| `bandi harness sense\|engines\|run\|status\|decide\|review\|promote\|export-pack` | 探测目标仓与本机 4 大轨道 2 引擎、在隔离沙箱启动轨道 1/2 引擎（支持 `--docker` Tier-1 容器真测）、审批 PEP、跨家族只读盲审、独立四眼晋升正式 `Evidence` 并导出离线防篡改补丁交接包（直连 `apply-pack`） |
+| `bandi harness sense\|engines\|run\|followup\|status\|decide\|review\|promote\|export-pack` | 探测目标仓与本机 4 大轨道 2 引擎、在隔离沙箱启动轨道 1/2 引擎（`agy` 支持 `--transport acp_stdio` 持久多轮与交互 PEP 桥接，均支持 `--docker` Tier-1 容器真测）、同沙箱追问、审批 PEP、跨家族盲审、独立四眼晋升正式 `Evidence` 并导出离线补丁交接包 |
 | `bandi init-noncode-suite --workspace <dir> --domain <...>` | 为非代码多行业工作区一键生成 24 条确定性试点与红线对抗套件（`.bandi/noncode-suite.json`，供 `bandi_sense` 自动发现与 `noncode_eval` 重验） |
 | `bandi next --engagement <eid> --json` | 推导当前阶段下一必做动作、产物契约、阻塞原因与缺失的环境真伪标签 |
 | `bandi radar --workspace <dir> --json` | 只读现场摸底（代码/SOP 隐患、SQLite 仅查 Schema 不抽明细行、立项 5 件套） |

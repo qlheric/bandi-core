@@ -5,6 +5,7 @@ import {
   cancelHarnessSession,
   fetchHarnessEngines,
   fetchHarnessSense,
+  followupHarnessSession,
   forkHarnessCheckpoint,
   getHarnessSession,
   harnessPatchPackPath,
@@ -101,6 +102,9 @@ export function HarnessStudioPanel({
   const [track, setTrack] = useState<'code_patch' | 'noncode_eval'>('code_patch')
   const [noncodeSuiteRel, setNoncodeSuiteRel] = useState('')
   const [runDocker, setRunDocker] = useState(false)
+  const [useAcp, setUseAcp] = useState(false)
+  const [acpActive, setAcpActive] = useState(false)
+  const [followupGoal, setFollowupGoal] = useState('')
   const [promoteComment, setPromoteComment] = useState('')
 
   const [sessions, setSessions] = useState<HarnessSessionHeader[]>([])
@@ -124,6 +128,7 @@ export function HarnessStudioPanel({
           const loaded = await getHarnessSession(eid, targetId)
           setActiveSession(loaded.session)
           setEvents(loaded.events)
+          setAcpActive(Boolean(loaded.acp_active))
           if (['running', 'cancelling', 'awaiting_permission', 'awaiting_review'].includes(loaded.session.phase)) {
             setActiveHarnessJob({
               engagementId: eid,
@@ -235,6 +240,7 @@ export function HarnessStudioPanel({
         ac_id: acId.trim(),
         goal: goal.trim(),
         engine: selectedEngine,
+        transport: selectedEngine === 'agy' && useAcp ? 'acp_stdio' : 'stream_cli',
         artifact_track: track,
         provider_kind: providerKind,
         base_url: selectedEngine === 'builtin' ? baseUrl.trim() : undefined,
@@ -432,6 +438,27 @@ export function HarnessStudioPanel({
     }
   }
 
+  const onFollowupAcp = async () => {
+    if (!activeSession || !followupGoal.trim()) return
+    setBusy(true)
+    setErr('')
+    try {
+      const res = await followupHarnessSession(eid, activeSession.session_id, {
+        goal: followupGoal.trim(),
+        run_docker_tests: runDocker,
+        run_sync: false,
+      })
+      setActiveSession(res.session)
+      setFollowupGoal('')
+      onNotify?.('ok', '已向同沙箱 agy ACP 热会话派发追问回合')
+      await refreshSessions(activeSession.session_id)
+    } catch (cause) {
+      setErr(errorText(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const detectedSuites = senseInfo?.sense.detected_noncode_suites ?? []
 
   return (
@@ -616,6 +643,17 @@ export function HarnessStudioPanel({
                   <option value="builtin">内置主权核（轨道 1 · 零依赖）</option>
                 )}
               </select>
+              {selectedEngine === 'agy' && (
+                <label className="note" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <input
+                    type="checkbox"
+                    checked={useAcp}
+                    onChange={(e) => setUseAcp(e.target.checked)}
+                    data-testid="harness-acp-toggle"
+                  />
+                  ACP 交互多轮
+                </label>
+              )}
               <button
                 type="button"
                 className="ghost-btn"
@@ -814,6 +852,27 @@ export function HarnessStudioPanel({
                     <p className="note">
                       本执行核严禁自批与自动晋升（<code>auto_approved=false</code>）。请由独立复核人审阅后晋升入账（服务端强制校验复核人异于发起人）。
                     </p>
+                    {activeSession.phase === 'awaiting_review' && acpActive && (
+                      <div className="harness-composer__row mt-xs" data-testid="harness-acp-followup-box">
+                        <input
+                          type="text"
+                          value={followupGoal}
+                          onChange={(e) => setFollowupGoal(e.target.value)}
+                          placeholder="向同一热 ACP 沙箱追加下一轮修改指令…"
+                          aria-label="同沙箱多轮追问指令"
+                          data-testid="harness-followup-input"
+                        />
+                        <button
+                          type="button"
+                          className="admin-btn"
+                          disabled={busy || !followupGoal.trim()}
+                          onClick={() => void onFollowupAcp()}
+                          data-testid="harness-followup-btn"
+                        >
+                          同沙箱追问
+                        </button>
+                      </div>
+                    )}
                     {activeSession.phase === 'awaiting_review' && ver?.passed && (
                       <div className="mt-xs" data-testid="harness-promote-box">
                         <input

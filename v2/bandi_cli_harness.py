@@ -413,6 +413,7 @@ def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], P
 
             if not ac_id or not goal:
                 return _emit_error(args, "harness", "invalid", "轨道 2 运行需提供 --ac 与 --goal")
+            transport = str(getattr(args, "transport", "stream_cli") or "stream_cli").strip().lower()
             try:
                 res = run_track2_session(
                     data_dir,
@@ -429,6 +430,8 @@ def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], P
                     run_docker_tests=run_docker,
                     docker_runner=docker_runner,
                     noncode_suite_rel=str(getattr(args, "noncode_suite", "") or ""),
+                    transport=transport,
+                    keep_alive=False,
                     env=run_env,
                 )
             except (HarnessError, ValueError) as exc:
@@ -491,17 +494,26 @@ def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], P
         if not pid:
             return _emit_error(args, "harness", "invalid_state", "当前会话无待审批 PEP 请求")
         try:
-            res = resume_after_permission(
-                data_dir,
-                eid,
-                sid,
-                permission_id=pid,
-                decision=dec,
-                actor=str(getattr(args, "actor", "fde-cli@local") or "fde-cli@local"),
-                note=str(getattr(args, "note", "") or ""),
-                base_url=str(getattr(args, "base_url", "") or ""),
-                api_key_env=str(getattr(args, "api_key_env", "") or ""),
-            )
+            from v2.harness_track2 import has_pending_acp_permission, resolve_acp_permission
+
+            if has_pending_acp_permission(pid):
+                res = resolve_acp_permission(
+                    data_dir, eid, sid, permission_id=pid, decision=dec,
+                    actor=str(getattr(args, "actor", "fde-cli@local") or "fde-cli@local"),
+                    note=str(getattr(args, "note", "") or ""),
+                )
+            else:
+                res = resume_after_permission(
+                    data_dir,
+                    eid,
+                    sid,
+                    permission_id=pid,
+                    decision=dec,
+                    actor=str(getattr(args, "actor", "fde-cli@local") or "fde-cli@local"),
+                    note=str(getattr(args, "note", "") or ""),
+                    base_url=str(getattr(args, "base_url", "") or ""),
+                    api_key_env=str(getattr(args, "api_key_env", "") or ""),
+                )
         except (HarnessError, ValueError) as exc:
             return _emit_error(args, "harness", str(getattr(exc, "code", "harness_failed")), str(exc))
         out = {"ok": True, **res}
@@ -511,6 +523,37 @@ def cmd_harness(args: argparse.Namespace, default_data_dir_fn: Callable[[str], P
             s = res["session"]
             print(f"[bandi harness decide] sid={s['session_id']} decision={dec} phase={s['phase']}")
         return 0
+
+    if action == "followup":
+        from v2.harness_track2 import run_acp_followup
+
+        sid = str(getattr(args, "session", "") or "").strip()
+        goal = str(getattr(args, "goal", "") or "").strip()
+        if not sid or not goal:
+            return _emit_error(args, "harness", "invalid", "bandi harness followup 需提供 --session 与 --goal")
+        run_docker = bool(getattr(args, "docker", False))
+        try:
+            res = run_acp_followup(
+                data_dir,
+                eid,
+                sid,
+                goal=goal,
+                actor=str(getattr(args, "actor", "fde-cli@local") or "fde-cli@local"),
+                timeout_s=float(getattr(args, "max_wall", 240.0) or 240.0),
+                run_docker_tests=run_docker,
+                docker_runner=str(getattr(args, "docker_runner", "unittest") or "unittest").strip(),
+                noncode_suite_rel=str(getattr(args, "noncode_suite", "") or ""),
+                env=_docker_cli_env(run_docker),
+            )
+        except (HarnessError, ValueError) as exc:
+            return _emit_error(args, "harness", str(getattr(exc, "code", "followup_failed")), str(exc))
+        out = {"ok": True, **res}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            s = res["session"]
+            print(f"[bandi harness followup] sid={s['session_id']} phase={s['phase']}")
+        return 0 if res["session"]["phase"] == "awaiting_review" else 2
 
     if action == "review":
         from v2.harness_track2 import run_track2_blind_review

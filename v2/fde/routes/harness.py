@@ -56,6 +56,8 @@ _HARNESS_HTTP_STATUS: dict[str, int] = {
     "invalid_state": 409,
     "already_promoted": 409,
     "already_exists": 409,
+    "acp_session_unavailable": 409,
+    "acp_closed": 409,
     "verification_not_passed": 409,
     "blind_review_not_approved": 409,
     "missing_artifact": 409,
@@ -81,6 +83,25 @@ _TERMINAL_PHASES: frozenset[str] = frozenset(
 
 def _harness_status(code: str) -> int:
     return _HARNESS_HTTP_STATUS.get(code, common_mod.FDE_WRITE_HTTP_STATUS.get(code, 400))
+
+
+def _load_consistent_session(
+    data_dir: Path, engagement_id: str, session_id: str
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """容忍运行期 transcript Blob 与 header JSON 间的毫秒级落盘窗口（真篡改经重试后仍 100% fail-closed）。"""
+    for attempt in range(4):
+        hdr = load_session_header(data_dir, engagement_id, session_id)
+        if hdr is None:
+            return None, []
+        try:
+            evs = load_session_transcript(data_dir, engagement_id, session_id)
+            fresh_hdr = load_session_header(data_dir, engagement_id, session_id) or hdr
+            return fresh_hdr, evs
+        except HarnessError as exc:
+            if exc.code != "integrity_error" or attempt >= 3:
+                raise
+            time.sleep(0.03 * (attempt + 1))
+    raise HarnessError("integrity_error", "会话事件流快照一致性校验失败")
 
 
 def _resolve_workspace_opt(data_dir: Path, engagement_id: str, raw_workspace: Any) -> Path | None:
@@ -185,11 +206,12 @@ async def get_harness_session_route(
     app = deps.get_fde_app(request)
 
     def _load() -> dict[str, Any]:
-        hdr = load_session_header(Path(app.data_dir), engagement_id, session_id)
+        from v2.harness_track2 import has_active_acp_session
+
+        hdr, events = _load_consistent_session(Path(app.data_dir), engagement_id, session_id)
         if hdr is None:
             raise HarnessError("not_found", f"Harness 会话不存在：{session_id}")
-        events = load_session_transcript(Path(app.data_dir), engagement_id, session_id)
-        return {"session": hdr, "events": events}
+        return {"session": hdr, "events": events, "acp_active": has_active_acp_session(session_id)}
 
     try:
         payload = await anyio.to_thread.run_sync(_load)
@@ -229,10 +251,7 @@ async def stream_harness_session_route(
                 return
             try:
                 cur_hdr, evs = await anyio.to_thread.run_sync(
-                    lambda: (
-                        load_session_header(Path(app.data_dir), engagement_id, session_id),
-                        load_session_transcript(Path(app.data_dir), engagement_id, session_id),
-                    )
+                    lambda: _load_consistent_session(Path(app.data_dir), engagement_id, session_id)
                 )
             except (HarnessError, ValueError):
                 yield b'event: error\ndata: {"code":"stream_read_error"}\n\n'
@@ -317,6 +336,11 @@ async def start_harness_session_route(
                 from v2.harness_track2 import check_recursion_depth, get_engine_spec, run_track2_session
 
                 spec = get_engine_spec(engine)
+                transport = str(data.get("transport") or "stream_cli").strip().lower() or "stream_cli"
+                if transport not in ("stream_cli", "acp_stdio"):
+                    raise HarnessError("invalid", f"不支持的 transport：{transport!r}")
+                if transport == "acp_stdio" and spec.engine_id != "agy":
+                    raise HarnessError("invalid", f"引擎 {spec.engine_id} 仅支持 stream_cli，不支持 acp_stdio")
                 check_recursion_depth()
                 if spec.requires_cloud_egress:
                     try:
@@ -330,8 +354,9 @@ async def start_harness_session_route(
                         actor=actor_id, artifact_track=track, model=model, workspace=ws, timeout_s=timeout_s,
                         allow_key_env=api_key_env, allow_test_file_edits=allow_tests,
                         run_docker_tests=run_docker, docker_runner=docker_runner, noncode_suite_rel=noncode_suite,
+                        transport=transport,
                     )
-                    deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"session_id": res["session"]["session_id"], "engine": spec.engine_id, "phase": res["session"]["phase"]})
+                    deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"session_id": res["session"]["session_id"], "engine": spec.engine_id, "transport": transport, "phase": res["session"]["phase"]})
                     return 201, res
 
                 eid = fde_store_mod.validate_safe_id(engagement_id, "engagement_id")
@@ -340,7 +365,7 @@ async def start_harness_session_route(
                 lim_t2 = HarnessLimits(max_wall_seconds=max(15.0, min(900.0, timeout_s)))
                 init_sess = EngineSession(
                     session_id=sid, engagement_id=eid, ac_id=clean_ac, goal=goal, actor=actor_id,
-                    artifact_track=track, provider_kind=f"track2:{spec.engine_id}", model=str(model or spec.engine_id),
+                    artifact_track=track, provider_kind=f"track2:{spec.engine_id}", model=str(model or (f"{spec.engine_id}:{transport}" if transport == "acp_stdio" else spec.engine_id)),
                     phase="running", workspace_mode="sanitized_clone", sandbox_dir="",
                     source_workspace=str(ws) if ws else "", limits=lim_t2.as_dict(),
                 )
@@ -354,13 +379,13 @@ async def start_harness_session_route(
                             actor=actor_id, artifact_track=track, model=model, workspace=ws, timeout_s=timeout_s,
                             allow_key_env=api_key_env, allow_test_file_edits=allow_tests,
                             run_docker_tests=run_docker, docker_runner=docker_runner, noncode_suite_rel=noncode_suite,
-                            session_id=sid,
+                            session_id=sid, transport=transport,
                         )
                     except Exception:
                         pass
 
                 threading.Thread(target=_bg_t2, name=f"bandi-track2-{sid}", daemon=True).start()
-                deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"session_id": sid, "engine": spec.engine_id, "phase": "running"})
+                deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"session_id": sid, "engine": spec.engine_id, "transport": transport, "phase": "running"})
                 return 202, {"session": hdr, "events": init_events}
 
             if not base_url or not model:
@@ -450,18 +475,32 @@ async def resolve_harness_permission_route(
         wlog = app.get_write_log()
         entry_id = wlog.append(action, actor=actor.actor_label, target={"engagement_id": engagement_id, "session_id": session_id}, result=deps._WRITE_LOG_MODULE.RESULT_STARTED)
         try:
-            res = resume_after_permission(
-                Path(app.data_dir),
-                engagement_id,
-                session_id,
-                permission_id=str(data.get("permission_id") or "").strip(),
-                decision=str(data.get("decision") or "").strip(),
-                actor=actor_id,
-                note=str(data.get("note") or ""),
-                base_url=str(data.get("base_url") or "").strip(),
-                api_key_env=str(data.get("api_key_env") or "").strip(),
-            )
-            deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"phase": res["session"]["phase"]})
+            from v2.harness_track2 import has_pending_acp_permission, resolve_acp_permission
+
+            pid = str(data.get("permission_id") or "").strip()
+            if has_pending_acp_permission(pid):
+                res = resolve_acp_permission(
+                    Path(app.data_dir),
+                    engagement_id,
+                    session_id,
+                    permission_id=pid,
+                    decision=str(data.get("decision") or "").strip(),
+                    actor=actor_id,
+                    note=str(data.get("note") or ""),
+                )
+            else:
+                res = resume_after_permission(
+                    Path(app.data_dir),
+                    engagement_id,
+                    session_id,
+                    permission_id=pid,
+                    decision=str(data.get("decision") or "").strip(),
+                    actor=actor_id,
+                    note=str(data.get("note") or ""),
+                    base_url=str(data.get("base_url") or "").strip(),
+                    api_key_env=str(data.get("api_key_env") or "").strip(),
+                )
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"phase": (res.get("session") or {}).get("phase")})
             return res
         except (HarnessError, ValueError) as exc:
             code = str(getattr(exc, "code", "invalid") or "invalid")
@@ -668,3 +707,77 @@ async def download_harness_patch_pack_route(
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+@router.post(
+    "/engagements/{engagement_id}/harness/sessions/{session_id}/followup",
+    summary="向活跃 agy ACP 热会话发起同沙箱多轮追问（每轮结束全新洁净影子树重验）",
+)
+async def followup_acp_session_route(
+    engagement_id: str,
+    session_id: str,
+    request: Request,
+    actor: team_auth_mod.ActorContext = Depends(deps.resolve_write_actor),
+) -> Response:
+    from v2.harness_track2 import has_active_acp_session, run_acp_followup
+
+    if not fde_v20._is_safe_segment(engagement_id) or not fde_v20._is_safe_segment(session_id):
+        return deps.fde_error_response(request, 400, "invalid", "engagement_id 或 session_id 非法")
+    deps.check_engagement_scope(actor, engagement_id)
+    data = await deps.read_json_body_bounded(request, max_bytes=64 * 1024)
+    app = deps.get_fde_app(request)
+    action = "fde.harness.followup"
+    started = time.monotonic()
+    actor_id = deps.authenticated_actor_identity(actor)
+    run_sync = fde_v20._parse_bool(data.get("run_sync"), default=True)
+
+    def _followup() -> tuple[int, dict[str, Any]]:
+        wlog = app.get_write_log()
+        entry_id = wlog.append(action, actor=actor.actor_label, target={"engagement_id": engagement_id, "session_id": session_id}, result=deps._WRITE_LOG_MODULE.RESULT_STARTED)
+        try:
+            goal = str(data.get("goal") or "").strip()
+            if not goal:
+                raise HarnessError("invalid", "追问指令 goal 不能为空")
+            timeout_s = float(data.get("timeout_s") or 240.0)
+            allow_tests = fde_v20._parse_bool(data.get("allow_test_file_edits"), default=False)
+            run_docker = fde_v20._parse_bool(data.get("run_docker_tests"), default=False)
+            docker_runner = str(data.get("docker_runner") or "unittest").strip() or "unittest"
+            noncode_suite = str(data.get("noncode_suite_rel") or "").strip()
+
+            if run_sync:
+                res = run_acp_followup(
+                    Path(app.data_dir), engagement_id, session_id, goal=goal, actor=actor_id,
+                    timeout_s=timeout_s, allow_test_file_edits=allow_tests,
+                    run_docker_tests=run_docker, docker_runner=docker_runner, noncode_suite_rel=noncode_suite,
+                )
+                deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"phase": res["session"]["phase"]})
+                return 200, res
+
+            if not has_active_acp_session(session_id):
+                raise HarnessError("acp_session_unavailable", "活跃 agy ACP 热会话不存在或已空闲释放，请发起新会话或从检查点派生")
+            hdr = load_session_header(Path(app.data_dir), engagement_id, session_id)
+            if hdr is None:
+                raise HarnessError("not_found", f"会话不存在：{session_id}")
+            if str(hdr.get("phase") or "") == "promoted":
+                raise HarnessError("already_promoted", "会话已晋升为正式证据，不可在原会话继续追问修改")
+
+            def _bg_fu() -> None:
+                try:
+                    run_acp_followup(
+                        Path(app.data_dir), engagement_id, session_id, goal=goal, actor=actor_id,
+                        timeout_s=timeout_s, allow_test_file_edits=allow_tests,
+                        run_docker_tests=run_docker, docker_runner=docker_runner, noncode_suite_rel=noncode_suite,
+                    )
+                except Exception:
+                    pass
+
+            threading.Thread(target=_bg_fu, name=f"bandi-acp-fu-{session_id[-6:]}", daemon=True).start()
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, deps._WRITE_LOG_MODULE.RESULT_OK, None, after={"phase": "running"})
+            return 202, {"session": {**hdr, "phase": "running"}, "accepted": True}
+        except (HarnessError, ValueError) as exc:
+            code = str(getattr(exc, "code", "invalid") or "invalid")
+            deps.finish_write_log_sync(app, entry_id, action, actor, started, "error", code)
+            raise deps.NativeHttpError(_harness_status(code), code, str(exc)) from None
+
+    status_code, payload = await anyio.to_thread.run_sync(_followup)
+    return deps.fde_json_response(request, status_code, payload)
