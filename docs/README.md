@@ -2,8 +2,8 @@
 
 ## 当前口径（先读）
 
-- [README](../README.md)：项目定位（`v4.9.0` 双轨受控 FDE Harness 交付闭环与双视角客户验收工作台：内置主权核 Track 1、四大托管引擎 Track 2 实时流与 `agy acp` 交互式 PEP 多轮桥接、四眼晋升正式证据与离线补丁包导出、非代码多行业闭环与六条工程红线）。
-- [CHANGELOG](../CHANGELOG.md)：全版本单一变更总账（`v1.0.0` → `v4.9.0`）。
+- [README](../README.md)：项目定位（`v4.10.0` 双轨受控 FDE Harness 交付闭环、双前端「一屏一件事」与外部老板验收就绪工作台、Windows 双击桌面端 `portal-desktop/` 离线验收包/防篡改回执闭环、四大托管引擎 Track 2 实时流与 `agy acp` 交互式 PEP 多轮桥接、四眼晋升正式证据与六条工程红线）。
+- [CHANGELOG](../CHANGELOG.md)：全版本单一变更总账（`v1.0.0` → `v4.10.0`）。
 - [fde-workbench-migration-equivalence-ledger.md](fde-workbench-migration-equivalence-ledger.md)：`G:\fde-workbench` 10 份领域 Skill 收编、子系统处置与单仓收口等价核验台账。
 - [skills/bandi-harness-driver/SKILL.md](../skills/bandi-harness-driver/SKILL.md) & [skills/bandi-field-discovery-and-cutover/SKILL.md](../skills/bandi-field-discovery-and-cutover/SKILL.md)：外部编码 Agent 反向驱动协议（`bandi next`）与四行业现场摸底追问 Rubric / Pre-Cutover 门禁。
 - [bandi-fde-project-bid-v43.md](bandi-fde-project-bid-v43.md)：企业级项目技术标书与实施交付标准方案模板（面向采购/CIO/CISO/QA，基于 OpenSpec 契约与 `v4.3.0` 实测数据）。

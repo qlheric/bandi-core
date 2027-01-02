@@ -27,27 +27,39 @@ import type {
   RepoIntakeResult,
 } from '../types'
 
-type SubTab = 'facts' | 'sources' | 'triage' | 'interfaces' | 'prototypes'
+export type ContextSubTab = 'facts' | 'sources' | 'triage' | 'interfaces' | 'prototypes'
 
 export function ContextLedgerPanel({
   detail,
+  initialTab = 'facts',
+  defaultShowIntake = false,
   onChanged,
   onApplyAcDrafts,
 }: {
   detail: EngagementDetail
+  initialTab?: ContextSubTab
+  defaultShowIntake?: boolean
   onChanged?: () => void
   onApplyAcDrafts?: (drafts: Array<{ ac_id: string; statement: string; verification: string }>) => void
 }) {
   const eid = detail.engagement.engagement_id
   const ctx = detail.context_ledger
-  const [tab, setTab] = useState<SubTab>('facts')
+  const [tab, setTab] = useState<ContextSubTab>(initialTab)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [msg, setMsg] = useState('')
   const { promptAction, modalProps } = useConfirmDialog()
 
   // Repo Intake（白名单只读工作区下拉，零宿主机硬编码路径）
-  const [showIntake, setShowIntake] = useState(false)
+  const [showIntake, setShowIntake] = useState(defaultShowIntake)
+
+  useEffect(() => {
+    setTab(initialTab)
+  }, [initialTab])
+
+  useEffect(() => {
+    setShowIntake(defaultShowIntake)
+  }, [defaultShowIntake])
   const [allowedWorkspaces, setAllowedWorkspaces] = useState<AllowedWorkspaceOption[]>([])
   const [wsConfigured, setWsConfigured] = useState(false)
   const [selectedWs, setSelectedWs] = useState('.')
@@ -483,7 +495,7 @@ export function ContextLedgerPanel({
           {(ctx?.raw_sources ?? []).map((s) => {
             const isOpen = expandedSourceId === s.source_id
             return (
-              <div className="admin-row row-top" key={s.source_id} data-testid={`raw-source-row-${s.source_id}`}>
+              <div className="admin-row row-top raw-source-row" key={s.source_id} data-testid={`raw-source-row-${s.source_id}`}>
                 <div className="admin-row__main">
                   <b>[{s.kind}] {s.title}</b>
                   <small>

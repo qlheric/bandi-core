@@ -370,6 +370,56 @@ def _cmd_go_live_code_issue(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_export_review_pack(args: argparse.Namespace) -> int:
+    from v2.portal import offline_review_pack as orp_mod
+
+    out_path = Path(args.out).resolve() if str(getattr(args, "out", "") or "").strip() else None
+    res = orp_mod.export_offline_review_pack(
+        Path(args.data_dir),
+        args.engagement_id,
+        out_path=out_path,
+        exported_by=str(getattr(args, "exported_by", "fde@local") or "fde@local"),
+    )
+    if out_path is None:
+        default_out = Path.cwd() / str(res["filename"])
+        default_out.write_bytes(bytes(res["zip_bytes"]))
+        res["saved_path"] = str(default_out.resolve())
+    public_res = {k: v for k, v in res.items() if k != "zip_bytes"}
+    if args.json:
+        _emit_json(public_res)
+        return EXIT_OK
+    print(f"已导出离线验收包：{public_res['saved_path']}")
+    print(
+        f"  engagement={public_res['engagement_id']} snapshot={public_res['snapshot_sha256'][:12]}…"
+        f" files={public_res['file_count']} assets={public_res['asset_count']} sha256={public_res['zip_sha256'][:16]}…"
+    )
+    return EXIT_OK
+
+
+def _cmd_import_receipt(args: argparse.Namespace) -> int:
+    from v2.portal import offline_review_pack as orp_mod
+
+    receipt_path = Path(args.receipt).resolve()
+    if not receipt_path.is_file():
+        _err(f"回执文件不存在：{receipt_path}")
+        return EXIT_ERROR
+    res = orp_mod.import_offline_review_receipt(
+        Path(args.data_dir),
+        args.engagement_id,
+        receipt_path,
+        imported_by=str(getattr(args, "imported_by", "fde@local") or "fde@local"),
+    )
+    if args.json:
+        _emit_json(res)
+        return EXIT_OK
+    print(
+        f"已原子入账客户离线签收回执：{res['engagement_id']}（签署人 {res['signer_name']} <{res['signer_email']}>，"
+        f"AC {res['ac_imported_count']} 条，终验={'已记录' if res['final_signoff_recorded'] else '未含'}，"
+        f"readiness.ready={res['readiness'].get('ready')}）"
+    )
+    return EXIT_OK
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     result = admin.portal_status(Path(args.data_dir), args.engagement_id)
     if args.json:
@@ -529,6 +579,20 @@ def build_parser(*, prog: str = "fde_portal_admin") -> argparse.ArgumentParser:
     p.add_argument("--actor-email", default="fde@local")
     p.add_argument("--reason", default="")
     p.set_defaults(func=_cmd_account_revoke)
+
+    p = sub.add_parser("export-review-pack", help="导出零公网离线验收包（.bandi-review.zip）供双击桌面端验货")
+    _add_global_options(p, suppress_defaults=True)
+    p.add_argument("engagement_id")
+    p.add_argument("--out", default="", help="输出 .bandi-review.zip 路径（默认当前目录）")
+    p.add_argument("--exported-by", default="fde@local")
+    p.set_defaults(func=_cmd_export_review_pack)
+
+    p = sub.add_parser("import-receipt", help="校验并原子入账客户离线签收回执（.bandi-receipt.json）")
+    _add_global_options(p, suppress_defaults=True)
+    p.add_argument("engagement_id")
+    p.add_argument("--receipt", required=True, help="客户发回的 .bandi-receipt.json 文件路径")
+    p.add_argument("--imported-by", default="fde@local")
+    p.set_defaults(func=_cmd_import_receipt)
 
     p = sub.add_parser("status", help="查看已发布快照指纹与客户签收就绪度（只读）")
     _add_global_options(p, suppress_defaults=True)

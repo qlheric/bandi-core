@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type React from 'react'
 import { issueInvite, issueOfflineGoLiveCode, revokeInvite } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from './ActionConfirmModal'
@@ -49,7 +49,26 @@ export function InvitationsPanel({
     step: string
     expires_at: string
   } | null>(null)
+  const inviteTextareaRef = useRef<HTMLTextAreaElement | null>(null)
   const { confirmAction, modalProps } = useConfirmDialog()
+
+  const onCopyWechatGuide = () => {
+    const link = inviteTextareaRef.current?.value?.trim() || ''
+    if (!link) return
+    const text = [
+      '您好，项目阶段成果已准备好，请点击下方专属验收链接查看图片/文件并逐项确认：',
+      link,
+      '提示：首次进入后建议顺手点顶部横幅设置一个登录密码，以后随时可直接用邮箱和密码回看进度。',
+    ].join('\n')
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      void navigator.clipboard
+        .writeText(text)
+        .then(() => onNotify?.('ok', '已复制给老板发微信的完整说明与一次性链接'))
+        .catch(() => onNotify?.('info', '请直接从下方文本框手动复制链接发给客户'))
+    } else {
+      onNotify?.('info', '当前环境不支持剪贴板直写，请直接复制下方文本框内容')
+    }
+  }
 
   const onIssue = (event: React.FormEvent) => {
     event.preventDefault()
@@ -332,7 +351,17 @@ export function InvitationsPanel({
             只显示一次，刷新/切走后不再显示，请立即发送；不要写入仓库/日志/聊天。
             链接只在当前页面内存中，未写入浏览器本地存储、Cookie 或地址栏。
           </p>
-          <textarea readOnly rows={3} value={issued.invite_url} aria-label="一次性邀请链接" />
+          <textarea readOnly ref={inviteTextareaRef} rows={3} value={issued.invite_url} aria-label="一次性邀请链接" />
+          <div className="admin-row__actions mt-xs">
+            <button
+              type="button"
+              className="admin-btn admin-btn--primary"
+              onClick={onCopyWechatGuide}
+              data-testid="copy-wechat-invite-btn"
+            >
+              一键复制给老板发微信的说明
+            </button>
+          </div>
           <small>
             {issued.email} · {issued.role}
             {issued.approval_role ? ` / ${issued.approval_role}` : ''} · 过期 {issued.expires_at}

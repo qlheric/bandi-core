@@ -66,6 +66,7 @@ def dispatch_write(api: Any, handler: Any, method: str, parts: list[str]) -> Non
         if (
             parts in (["session"], ["engagement"], ["attestation"], ["exec-brief"])
             or (len(parts) == 2 and parts[0] == "prototypes")
+            or (len(parts) == 3 and parts[0] == "evidence" and parts[2] == "preview")
             or (len(parts) in (2, 3) and parts[0] == "uploads")
         ):
             raise HttpError(405, "method_not_allowed", f"该路由不支持 {method}", close=True)
@@ -501,6 +502,39 @@ def _route_go_live(api: Any, handler: Any, data_dir: Path, session: Session, bod
     offline_code_id = _str(body, "offline_code_id").strip()
     offline_code = _str(body, "offline_code").strip()
     totp_code = _str(body, "totp_code").strip()
+    bound_signer_name = (session.name or "").strip() or session.email.split("@", 1)[0]
+
+    # solo_fast 小微项目单老板终验路径：enterprise_strict 会在 approve_go_live_solo 内严格 403 拦截
+    if auth_mode == "solo_owner_signoff":
+        rec = portal_approvals.approve_go_live_solo(
+            data_dir,
+            engagement_id=session.engagement_id,
+            actor_email=session.email,
+            actor_role=session.role,
+            snapshot_sha256=snapshot_sha256,
+            decision=decision,
+            comment=_str(body, "comment"),
+            signature_meaning=_str(body, "signature_meaning"),
+            signer_display_name=bound_signer_name,
+        )
+        portal_notifier.notify_portal_action(
+            engagement_id=session.engagement_id,
+            action=f"go_live_{rec.step}",
+            object_id=rec.approval_id,
+            result=rec.decision,
+            actor_role=session.role,
+        )
+        names = portal_http_read.display_names(data_dir, session.engagement_id)
+        _json(
+            handler,
+            200,
+            {
+                "approval": portal_http_read.approval_view(rec, names),
+                "status": portal_http_read.go_live_view(data_dir, session.engagement_id, rec.snapshot_sha256, names),
+            },
+        )
+        return
+
     if not auth_mode:
         if offline_code_id or offline_code:
             auth_mode = "offline_code"
@@ -525,7 +559,6 @@ def _route_go_live(api: Any, handler: Any, data_dir: Path, session: Session, bod
             raise HttpError(503, "smtp_not_configured", "未配置邮件服务且当前账号未启用离线 TOTP")
         if auth_mode == "offline_code" and not has_olc and not offline_code_id:
             raise HttpError(503, "smtp_not_configured", "未配置邮件服务且当前快照无可用离线核验码")
-    bound_signer_name = (session.name or "").strip() or session.email.split("@", 1)[0]
     rec = portal_approvals.approve_go_live(
         data_dir,
         engagement_id=session.engagement_id,

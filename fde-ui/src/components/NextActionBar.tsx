@@ -238,11 +238,13 @@ export function NextActionBar({
   detail,
   coverage,
   currentView,
+  uiMode = 'guided',
   onNavigate,
 }: {
   detail: EngagementDetail
   coverage: number
   currentView: TargetView
+  uiMode?: 'guided' | 'expert'
   onNavigate: (view: TargetView, anchorId?: string) => void
 }) {
   const localStep = resolveNextStep(detail, coverage)
@@ -319,7 +321,7 @@ export function NextActionBar({
 
   return (
     <section
-      className={`next-bar next-bar--${step.tone}`}
+      className={`next-bar next-bar--${step.tone} ${uiMode === 'guided' ? 'next-bar--compact' : ''}`}
       aria-label="下一步推进指引"
       data-testid="next-action-bar"
     >
@@ -340,38 +342,44 @@ export function NextActionBar({
         <strong className="next-bar__title" data-testid="next-action-headline">
           {step.headline}
         </strong>
-        <p className="next-bar__detail">{step.detail}</p>
-        {serverNext && (serverNext.headline || serverNext.commandHint) && (
-          <p className="admin-hint" style={{ margin: '0 0 6px' }} data-testid="next-bar-harness-sync">
-            同源推进建议：{serverNext.headline || serverNext.why}
-            {serverNext.commandHint ? ` · CLI：${serverNext.commandHint}` : ''}
-          </p>
+        {uiMode === 'expert' && (
+          <>
+            <p className="next-bar__detail">{step.detail}</p>
+            {serverNext && (serverNext.headline || serverNext.commandHint) && (
+              <p className="admin-hint" style={{ margin: '0 0 6px' }} data-testid="next-bar-harness-sync">
+                同源推进建议：{serverNext.headline || serverNext.why}
+                {serverNext.commandHint ? ` · CLI：${serverNext.commandHint}` : ''}
+              </p>
+            )}
+          </>
         )}
-        <div className="ops-chips" style={{ marginBottom: 6 }} data-testid="next-bar-truth-lights">
+        <div className="ops-chips" style={{ marginBottom: uiMode === 'guided' ? 0 : 6 }} data-testid="next-bar-truth-lights">
           {truthFacts.map((f) => (
             <span key={f.key} className={`pill ${f.ok ? 'pill--ok' : 'pill--warn'}`}>
               {f.ok ? '✓ ' : '○ '}{f.label}
             </span>
           ))}
         </div>
-        <div className="who-strip" aria-label={step.timeoutName} data-testid="who-timeout-checklist">
-          <span className="who-strip__label">{step.timeoutName}：</span>
-          {step.checks.map((ck) => (
-            <span key={ck.label} className={`who-chip ${ck.done ? 'is-done' : ''}`}>
-              <m.span
-                key={ck.done ? 'done' : 'todo'}
-                className="who-chip__glyph"
-                initial={{ scale: 0.76, opacity: 0.5 }}
-                animate={{ scale: 1, opacity: 1 }}
-                transition={MOTION_TRANSITIONS.snappy}
-                aria-hidden="true"
-              >
-                {ck.done ? '✓' : '○'}
-              </m.span>
-              {ck.label}
-            </span>
-          ))}
-        </div>
+        {uiMode === 'expert' && (
+          <div className="who-strip" aria-label={step.timeoutName} data-testid="who-timeout-checklist">
+            <span className="who-strip__label">{step.timeoutName}：</span>
+            {step.checks.map((ck) => (
+              <span key={ck.label} className={`who-chip ${ck.done ? 'is-done' : ''}`}>
+                <m.span
+                  key={ck.done ? 'done' : 'todo'}
+                  className="who-chip__glyph"
+                  initial={{ scale: 0.76, opacity: 0.5 }}
+                  animate={{ scale: 1, opacity: 1 }}
+                  transition={MOTION_TRANSITIONS.snappy}
+                  aria-hidden="true"
+                >
+                  {ck.done ? '✓' : '○'}
+                </m.span>
+                {ck.label}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
       <div className="next-bar__actions">
         <div

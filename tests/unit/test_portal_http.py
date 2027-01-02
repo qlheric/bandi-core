@@ -459,7 +459,8 @@ def test_engagement_view_is_client_only(portal, data_dir, monkeypatch) -> None:
     assert r.status == 200
     v = r.json
     assert set(v) == {"snapshot_sha256", "engagement", "ard", "acceptance", "evidence", "packet",
-                      "approvals", "change_requests", "uploads", "lifecycle", "smtp_ready"}
+                      "approvals", "change_requests", "uploads", "lifecycle", "smtp_ready",
+                      "governance_tier_mode", "solo_signoff_allowed", "evidence_previews"}
     assert v["smtp_ready"] is False   # TASK-109：未配置 SMTP → false
     # TASK-089：顶层 lifecycle 为旧 stage 兼容投影（fixture stage=prove → phase2 / poc）
     assert v["lifecycle"]["source"] == "legacy_stage_mapping"

@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "班底验收端最小权限能力声明",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

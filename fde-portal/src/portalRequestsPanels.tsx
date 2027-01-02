@@ -18,34 +18,48 @@ import type { PortalAct } from './portalPages'
 import PortalAccountPanel from './PortalAccountPanel'
 import type { ChangeRequest, CrDraft, Decision, EngagementView, PortalAttestation, PortalUpload, SessionView } from './types'
 
-export function ArdDocumentCard({ ard }: { ard: NonNullable<EngagementView['ard']> }) {
+export function ArdDocumentCard({
+  ard,
+  plain = false,
+}: {
+  ard: NonNullable<EngagementView['ard']>
+  plain?: boolean
+}) {
   return (
-    <Panel title={`需求文档 ARD v${ard.version}`} code="ARD" aside={<StateChip state={ard.status} />}>
+    <Panel
+      title={plain ? '本期交付目标与不做清单' : `需求文档 ARD v${ard.version}`}
+      code="ARD"
+      aside={!plain ? <StateChip state={ard.status} /> : <span className="small dim">第 {ard.version} 版</span>}
+    >
       <dl className="ard">
-        <dt>问题</dt>
+        <dt>{plain ? '背景目标' : '问题'}</dt>
         <dd>{ard.problem || '—'}</dd>
-        <dt>范围</dt>
+        <dt>{plain ? '本期包含' : '范围'}</dt>
         <dd>{ard.scope || '—'}</dd>
-        <dt>非目标</dt>
+        <dt>{plain ? '本期不做' : '非目标'}</dt>
         <dd>{ard.non_goals?.length ? <ul>{ard.non_goals.map((g) => <li key={g}>{g}</li>)}</ul> : '—'}</dd>
-        <dt>假设</dt>
-        <dd>
-          {ard.assumptions?.length ? (
-            <ul>
-              {ard.assumptions.map((a, i) => (
-                <li key={i}>
-                  {Object.entries(a).map(([k, v]) => (
-                    <span key={k} className="kv">
-                      <span className="mono dim">{k}</span> {String(v)}
-                    </span>
+        {!plain && (
+          <>
+            <dt>假设</dt>
+            <dd>
+              {ard.assumptions?.length ? (
+                <ul>
+                  {ard.assumptions.map((a, i) => (
+                    <li key={i}>
+                      {Object.entries(a).map(([k, v]) => (
+                        <span key={k} className="kv">
+                          <span className="mono dim">{k}</span> {String(v)}
+                        </span>
+                      ))}
+                    </li>
                   ))}
-                </li>
-              ))}
-            </ul>
-          ) : (
-            '—'
-          )}
-        </dd>
+                </ul>
+              ) : (
+                '—'
+              )}
+            </dd>
+          </>
+        )}
       </dl>
     </Panel>
   )
@@ -121,10 +135,10 @@ function CrCard({ cr, session, act }: { cr: ChangeRequest; session: SessionView;
             <dd className="mono">{cr.expected_date}</dd>
           </>
         )}
-        <dt>影响 AC</dt>
+        <dt>影响验收项</dt>
         <dd className="mono">{cr.affected_ac_ids.length ? cr.affected_ac_ids.join(', ') : '—'}</dd>
-        <dt>风险分档</dt>
-        <dd>{RISK_TIER[cr.risk_tier] ?? cr.risk_tier}</dd>
+        <dt className="portal-tech-only">风险分档</dt>
+        <dd className="portal-tech-only">{RISK_TIER[cr.risk_tier] ?? cr.risk_tier}</dd>
         {cr.impact_analysis && (
           <>
             <dt>影响评估</dt>
@@ -420,7 +434,7 @@ export function UploadZone({
           </table>
         </div>
       )}
-      <details className="offline-verify-guide" data-testid="portal-offline-verify-guide">
+      <details className="offline-verify-guide portal-tech-only" data-testid="portal-offline-verify-guide">
         <summary className="mono small dim">审计师离线验签指引（断网独立核验交付包）</summary>
         <p className="small dim">
           收到 FDE 导出的脱敏交接包或 ALCOA+ 合规包后，可在完全断网的机器上用零依赖原生 Rust 单二进制独立核验
@@ -436,6 +450,9 @@ export function RequestsSecondaryPanels({
   view,
   session,
   attestation,
+  perspective = 'boss_plain',
+  activeTab = 'final',
+  offlineMode = false,
   act,
   notify,
   reload,
@@ -443,16 +460,31 @@ export function RequestsSecondaryPanels({
   view: EngagementView
   session: SessionView
   attestation: PortalAttestation | null
+  perspective?: 'boss_plain' | 'tech_audit'
+  activeTab?: 'final' | 'changes'
+  offlineMode?: boolean
   act: PortalAct
   notify: (kind: 'ok' | 'bad', text: string) => void
   reload: () => Promise<void>
 }) {
+  if (activeTab === 'final') {
+    if (offlineMode) return null
+    return (
+      <PortalAccountPanel
+        view={view}
+        session={session}
+        attestation={attestation}
+        perspective={perspective}
+        act={act}
+        reload={reload}
+      />
+    )
+  }
   return (
     <>
       <ChangeRequestList view={view} session={session} act={act} />
-      <ChangeRequestForm view={view} act={act} />
-      <UploadZone view={view} notify={notify} reload={reload} />
-      <PortalAccountPanel view={view} session={session} attestation={attestation} act={act} reload={reload} />
+      {!offlineMode && <ChangeRequestForm view={view} act={act} />}
+      {!offlineMode && <UploadZone view={view} notify={notify} reload={reload} />}
     </>
   )
 }

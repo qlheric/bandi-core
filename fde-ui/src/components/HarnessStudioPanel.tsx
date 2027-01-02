@@ -117,6 +117,16 @@ export function HarnessStudioPanel({
   const [cancelNotice, setCancelNotice] = useState('')
   const [pepNote, setPepNote] = useState('')
 
+  useEffect(() => {
+    if (initialAcId) setAcId(initialAcId)
+  }, [initialAcId])
+
+  useEffect(() => {
+    if (initialGoal) setGoal(initialGoal)
+  }, [initialGoal])
+
+  const selectedAc = useMemo(() => acList.find((a) => a.ac_id === acId) ?? null, [acList, acId])
+
   const refreshSessions = useCallback(
     async (pickId?: string) => {
       try {
@@ -616,11 +626,18 @@ export function HarnessStudioPanel({
 
           <form className="harness-composer" onSubmit={onLaunch} data-testid="harness-composer-form">
             <div className="harness-composer__row">
-              <select value={acId} onChange={(e) => setAcId(e.target.value)} aria-label="目标验收标准">
+              <select
+                className="harness-ac-select"
+                value={acId}
+                onChange={(e) => setAcId(e.target.value)}
+                aria-label="目标验收标准"
+                title={selectedAc ? `${selectedAc.ac_id} · ${selectedAc.statement}` : acId}
+                data-testid="harness-ac-select"
+              >
                 {acList.length ? (
                   acList.map((a) => (
-                    <option key={a.ac_id} value={a.ac_id}>
-                      {a.ac_id} · {a.statement.slice(0, 42)}
+                    <option key={a.ac_id} value={a.ac_id} title={a.statement}>
+                      {a.ac_id} · {a.statement.length > 24 ? `${a.statement.slice(0, 24)}…` : a.statement}
                     </option>
                   ))
                 ) : (
@@ -663,6 +680,11 @@ export function HarnessStudioPanel({
                 {showAdvanced ? '收起高级参数' : '高级参数'}
               </button>
             </div>
+            {selectedAc && (
+              <p className="harness-ac-hint" title={selectedAc.statement} data-testid="harness-ac-full-hint">
+                当前验收项：{selectedAc.ac_id} · {selectedAc.statement}
+              </p>
+            )}
             {selectedEngineMeta && !selectedEngineMeta.available && selectedEngineMeta.blocked_reason && (
               <p className="note" data-testid="harness-engine-blocked-reason">{selectedEngineMeta.blocked_reason}</p>
             )}

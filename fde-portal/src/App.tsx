@@ -1,27 +1,30 @@
 // Client Portal 主壳：四页（Overview / Requirements / Evidence / Requests & Approvals）。
-// v1.5.0：非核心展示页已拆至 portalPages.tsx 与 portalHelpers.ts；本文件聚焦会话兑换、
-// 客户四步阶段投影、AC 快照绑定签认、Go-Live 邮箱 OTP 内存状态机与登出清理契约。
+// v4.10.0：顶栏唯一白话/审计视角开关、首次进门顶部快捷设密条、04 双分段 Tab 与懒加载离线验收壳层。
 
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import * as api from './api'
 import { usePortalStream } from './usePortalStream'
-import { approvalRoleLabel, computeNextStep, computeTodos, derivePortalMetrics, GO_LIVE_STATE, roleLabel } from './portalHelpers'
-import { Empty, ErrorPanel, GovernanceAttestationCard, LoadingPanel, OverviewSummaryCards, Panel, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, Splash } from './portalPages'
+import { approvalRoleLabel, roleLabel } from './portalHelpers'
+import { Empty, ErrorPanel, GovernanceAttestationCard, LoadingPanel, Panel, PortalFlashToast, PortalPageFrame, PortalRail, PortalTopbar, Splash } from './portalPages'
 import type { PortalAct } from './portalPages'
+import type { LoadedOfflinePack } from './portalOfflineMode'
 import type { EngagementView, PageKey, PortalAttestation, PortalViewMode, SessionView } from './types'
 
 const PortalGateSplash = lazy(() => import('./PortalAuthGate').then((m) => ({ default: m.PortalGateSplash })))
+const QuickPasswordSetupModal = lazy(() => import('./PortalAuthGate').then((m) => ({ default: m.QuickPasswordSetupModal })))
+const OfflinePortalShell = lazy(() => import('./OfflinePortalShell'))
+const OverviewSummarySection = lazy(() => import('./portalRoutePages').then((m) => ({ default: m.OverviewSummarySection })))
 const RequestsSecondaryPanels = lazy(() => import('./portalRequestsPanels').then((m) => ({ default: m.RequestsSecondaryPanels })))
 const PortalBossExtras = lazy(() => import('./PortalBossExtras'))
 const RequirementsPage = lazy(() => import('./portalRoutePages').then((m) => ({ default: m.RequirementsPage })))
 const EvidencePage = lazy(() => import('./portalRoutePages').then((m) => ({ default: m.EvidencePage })))
 const GoLiveZone = lazy(() => import('./portalRoutePages').then((m) => ({ default: m.GoLiveZone })))
 
-const PAGES: Array<{ key: PageKey; titleZh: string; label: string; code: string }> = [
-  { key: 'overview', titleZh: '项目概览', label: 'Overview', code: '01' },
-  { key: 'requirements', titleZh: '需求与验收', label: 'Requirements', code: '02' },
-  { key: 'evidence', titleZh: '交付证据', label: 'Evidence', code: '03' },
-  { key: 'requests', titleZh: '变更与审批', label: 'Requests & Approvals', code: '04' },
+const PAGES: Array<{ key: PageKey; titleZh: string; bossTitleZh: string; label: string; code: string }> = [
+  { key: 'overview', titleZh: '项目概览', bossTitleZh: '项目进度', label: 'Overview', code: '01' },
+  { key: 'requirements', titleZh: '需求与验收', bossTitleZh: '验收清单', label: 'Requirements', code: '02' },
+  { key: 'evidence', titleZh: '交付证据', bossTitleZh: '交付成果', label: 'Evidence', code: '03' },
+  { key: 'requests', titleZh: '变更与审批', bossTitleZh: '提意见与终验', label: 'Requests & Approvals', code: '04' },
 ]
 
 function errorText(err: unknown): string {
@@ -46,10 +49,11 @@ type Boot =
   | { phase: 'need_invite' }
   | { phase: 'denied'; message: string }
   | { phase: 'ready'; session: SessionView }
+  | { phase: 'offline_ready'; pack: LoadedOfflinePack; session: SessionView }
   | { phase: 'logged_out' }
 
-const DENIED_MESSAGE = '验收链接无效或已过期，请联系交付顾问重新发送'
-const NEED_INVITE_MESSAGE = '客户验收页面按“一项目一邀请”独立开放，请打开交付顾问发给您的专属验收链接，或在下方粘贴专属验收链接或邀请码进入。'
+const DENIED_MESSAGE = '验收链接无效或已过期，您可以直接用已设置的密码登录，或粘贴顾问新发的专属验收链接'
+const NEED_INVITE_MESSAGE = '需要项目邀请凭证或已设置的邮箱密码，请选择下方任一方式进入本次交付验收。'
 
 type AttestationState =
   | { status: 'loading'; data: null; error: '' }
@@ -66,6 +70,18 @@ function takeInviteToken(): string {
     window.history.replaceState(null, '', url.pathname + (query ? `?${query}` : '') + url.hash)
   }
   return token
+}
+
+function makeOfflineSession(pack: LoadedOfflinePack): SessionView {
+  const first = pack.portal_view.offline_approvers?.[0]
+  return {
+    session_id: 'offline-local-review',
+    email: first?.email || 'boss@client.local',
+    name: first?.name || '客户负责人',
+    role: 'client_approver',
+    engagement_id: pack.engagement_id,
+    approval_role: first?.approval_role || '',
+  }
 }
 
 export default function App() {
@@ -94,6 +110,11 @@ export default function App() {
         }
       } catch (err) {
         if (err instanceof api.PortalApiError && err.status === 0) {
+          const win = window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }
+          if (win.__TAURI_INTERNALS__?.invoke) {
+            setBoot({ phase: 'need_invite' })
+            return
+          }
           setBoot({ phase: 'denied', message: errorText(err) })
         } else if (!token) {
           setBoot({ phase: 'need_invite' })
@@ -121,19 +142,43 @@ export default function App() {
     [],
   )
 
+  const handleOfflineLoaded = useCallback((pack: LoadedOfflinePack) => {
+    setBoot({ phase: 'offline_ready', pack, session: makeOfflineSession(pack) })
+  }, [])
+
   if (boot.phase === 'loading') {
-    return <Splash title="正在验证您的专属验收链接" text="正在打开您的专属验收页面…" />
+    return <Splash title="正在打开您的专属验收页面" text="正在验证访问凭证…" />
   }
   if (boot.phase === 'need_invite' || boot.phase === 'denied' || boot.phase === 'logged_out') {
     const gate =
       boot.phase === 'need_invite'
-        ? { title: '需要项目邀请凭证', text: NEED_INVITE_MESSAGE, actionLabel: '输入专属验收链接或邀请码' }
+        ? { title: '进入客户项目验收', text: NEED_INVITE_MESSAGE, actionLabel: '弹窗粘贴链接' }
         : boot.phase === 'denied'
-          ? { title: '访问受限', text: boot.message, tone: 'bad' as const, actionLabel: '重新输入专属验收链接或邀请码' }
-          : { title: '已安全退出', text: '已安全退出。如需再次访问，请使用交付顾问发给您的专属验收链接。', actionLabel: '使用专属验收链接或邀请码重新进入', actionGhost: true }
+          ? { title: '链接已使用或已过期', text: boot.message, tone: 'bad' as const, actionLabel: '弹窗粘贴新链接' }
+          : { title: '已安全退出', text: '您已安全退出本次验收。下次可直接用已设置的密码登录，或粘贴新链接进入。', actionLabel: '弹窗粘贴链接', actionGhost: true }
     return (
-      <Suspense fallback={<Splash title="正在验证您的专属验收链接" text="正在打开验收页面…" />}>
-        <PortalGateSplash {...gate} onRedeemed={(session) => setBoot({ phase: 'ready', session })} onResolveError={resolveInviteError} />
+      <Suspense fallback={<Splash title="正在打开验收页面" text="正在加载入口…" />}>
+        <PortalGateSplash
+          {...gate}
+          onRedeemed={(session) => setBoot({ phase: 'ready', session })}
+          onResolveError={resolveInviteError}
+          onOfflinePackLoaded={handleOfflineLoaded}
+        />
+      </Suspense>
+    )
+  }
+  if (boot.phase === 'offline_ready') {
+    return (
+      <Suspense fallback={<Splash title="正在载入离线验收包" text="正在校验防篡改摘要与成品资源…" />}>
+        <OfflinePortalShell
+          pack={boot.pack}
+          session={boot.session}
+          pages={PAGES}
+          page={page}
+          theme={theme}
+          onToggleTheme={() => setTheme((prev) => (prev === 'metallic' ? 'dark' : 'metallic'))}
+          onExit={() => setBoot({ phase: 'need_invite' })}
+        />
       </Suspense>
     )
   }
@@ -166,6 +211,9 @@ function Portal({
 }) {
   const [view, setView] = useState<EngagementView | null>(null)
   const [perspective, setPerspective] = useState<PortalViewMode>('boss_plain')
+  const [requestsTab, setRequestsTab] = useState<'final' | 'changes'>('final')
+  const [pwBannerDismissed, setPwBannerDismissed] = useState(false)
+  const [pwModalOpen, setPwModalOpen] = useState(false)
   const [attestationState, setAttestationState] = useState<AttestationState>({
     status: 'loading',
     data: null,
@@ -214,7 +262,7 @@ function Portal({
   useEffect(() => {
     void reload()
   }, [reload])
-  // SSE 收到新快照通知时绝不静默整页重载清光表单，改为非阻断提示条由客户点击刷新核对
+
   const streamState = usePortalStream(true, () => {
     setHasRemoteUpdate(true)
   })
@@ -256,7 +304,12 @@ function Portal({
 
   const eng = view?.engagement
   const isApprover = session.role === 'client_approver'
+  const isBoss = perspective === 'boss_plain'
   const activePage = PAGES.find((p) => p.key === page) ?? PAGES[0]
+  const showPasswordBanner =
+    !pwBannerDismissed &&
+    attestationState.status === 'loaded' &&
+    attestation?.go_live_auth_capabilities?.account_activated === false
 
   return (
     <div className="shell" data-perspective={perspective}>
@@ -266,9 +319,10 @@ function Portal({
         eng={eng}
         session={session}
         isApprover={isApprover}
+        perspective={perspective}
         logoutBusy={logoutBusy}
         logoutError={logoutError}
-        roleText={roleLabel(session.role)}
+        roleText={roleLabel(session.role, isBoss)}
         approvalRoleText={session.approval_role ? approvalRoleLabel(session.approval_role) : ''}
         onLogout={() => void doLogout()}
       />
@@ -277,7 +331,7 @@ function Portal({
         <PortalTopbar
           engagementId={eng?.engagement_id || session.engagement_id}
           snapshotSha={view?.snapshot_sha256}
-          titleZh={activePage.titleZh}
+          titleZh={isBoss ? activePage.bossTitleZh : activePage.titleZh}
           titleEn={activePage.label}
           loading={loading}
           streamState={streamState}
@@ -290,11 +344,27 @@ function Portal({
 
         <PortalFlashToast flash={flash} onClose={() => setFlash(null)} />
 
+        {showPasswordBanner && (
+          <div className="pw-setup-banner" role="region" aria-label="快捷设置登录密码" data-testid="portal-quick-pw-banner">
+            <span>
+              <strong>这是您的专属一次性链接。</strong>建议花 10 秒设置登录密码，下次在电脑或手机随时可直接进入。
+            </span>
+            <div className="btn-row">
+              <button type="button" className="btn" onClick={() => setPwModalOpen(true)} data-testid="portal-quick-pw-open-btn">
+                设置登录密码
+              </button>
+              <button type="button" className="btn btn-ghost" onClick={() => setPwBannerDismissed(true)} aria-label="暂不设置">
+                暂不设置
+              </button>
+            </div>
+          </div>
+        )}
+
         {hasRemoteUpdate && (
           <div className="flash" role="status" data-testid="portal-sse-update-banner" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-            <span>交付顾问刚发布了新版快照或审批状态已更新，当前页面未自动清空您正在填写的内容。</span>
+            <span>交付顾问刚发布了新版成品或状态有更新，当前页面未清空您正在填写的内容。</span>
             <button type="button" className="btn btn-ghost" onClick={() => void reload()} data-testid="portal-sse-refresh-btn">
-              刷新核对最新版
+              刷新查看最新版
             </button>
           </div>
         )}
@@ -317,14 +387,7 @@ function Portal({
           <PortalPageFrame pageKey={page}>
             {loadError && <div className="flash is-bad">{loadError}</div>}
             {page === 'overview' && (
-              <OverviewPage
-                view={view}
-                session={session}
-                attestation={attestation}
-                perspective={perspective}
-                onChangePerspective={setPerspective}
-                act={act}
-              />
+              <OverviewPage view={view} session={session} attestation={attestation} perspective={perspective} act={act} />
             )}
             {page === 'requirements' && (
               <Suspense fallback={<LoadingPanel />}>
@@ -332,6 +395,7 @@ function Portal({
                   view={view}
                   session={session}
                   attestation={attestation}
+                  perspective={perspective}
                   act={act}
                   signoffBlocked={signoffBlocked}
                 />
@@ -339,27 +403,76 @@ function Portal({
             )}
             {page === 'evidence' && (
               <Suspense fallback={<LoadingPanel />}>
-                <EvidencePage view={view} />
+                <EvidencePage view={view} perspective={perspective} />
               </Suspense>
             )}
             {page === 'requests' && (
               <div className="grid">
+                <div className="subtab-bar" role="tablist" aria-label="终验与意见分段" data-testid="portal-requests-subtabs">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={requestsTab === 'final'}
+                    className={`subtab-btn ${requestsTab === 'final' ? 'is-active' : ''}`}
+                    onClick={() => setRequestsTab('final')}
+                    data-testid="portal-tab-final"
+                  >
+                    最终验收确认
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={requestsTab === 'changes'}
+                    className={`subtab-btn ${requestsTab === 'changes' ? 'is-active' : ''}`}
+                    onClick={() => setRequestsTab('changes')}
+                    data-testid="portal-tab-changes"
+                  >
+                    提修改 / 新增需求
+                  </button>
+                </div>
+                {requestsTab === 'final' && (
+                  <Suspense fallback={<LoadingPanel />}>
+                    <GoLiveZone
+                      view={view}
+                      session={session}
+                      attestation={attestation}
+                      perspective={perspective}
+                      signoffBlocked={signoffBlocked}
+                      reload={reload}
+                      act={act}
+                      errorText={errorText}
+                    />
+                  </Suspense>
+                )}
                 <Suspense fallback={<LoadingPanel />}>
-                  <GoLiveZone
+                  <RequestsSecondaryPanels
                     view={view}
                     session={session}
                     attestation={attestation}
-                    signoffBlocked={signoffBlocked}
-                    reload={reload}
+                    perspective={perspective}
+                    activeTab={requestsTab}
                     act={act}
-                    errorText={errorText}
+                    notify={notify}
+                    reload={reload}
                   />
                 </Suspense>
-                <Suspense fallback={<LoadingPanel />}><RequestsSecondaryPanels view={view} session={session} attestation={attestation} act={act} notify={notify} reload={reload} /></Suspense>
               </div>
             )}
           </PortalPageFrame>
         )}
+
+        <Suspense fallback={null}>
+          <QuickPasswordSetupModal
+            open={pwModalOpen}
+            onSuccess={() => {
+              setPwModalOpen(false)
+              setPwBannerDismissed(true)
+              notify('ok', '登录密码已保存！下次换电脑或手机可直接用邮箱和密码登录')
+              void reload()
+            }}
+            onClose={() => setPwModalOpen(false)}
+          />
+        </Suspense>
       </main>
     </div>
   )
@@ -370,21 +483,21 @@ function OverviewPage({
   session,
   attestation,
   perspective,
-  onChangePerspective,
   act,
 }: {
   view: EngagementView
   session: SessionView
   attestation: PortalAttestation | null
   perspective: PortalViewMode
-  onChangePerspective: (next: PortalViewMode) => void
   act: PortalAct
 }) {
-  const d = useMemo(() => derivePortalMetrics(view, session), [view, session])
   const steps = view.lifecycle?.customer_steps ?? []
   const stepIdx = view.lifecycle?.customer_index ?? -1
   return (
     <div className="grid">
+      <Suspense fallback={<LoadingPanel />}>
+        <OverviewSummarySection view={view} session={session} perspective={perspective} />
+      </Suspense>
       <Panel title="交付阶段" code="STG">
         {steps.length ? (
           <ol className="stagebar" style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}>
@@ -392,34 +505,15 @@ function OverviewPage({
               <li key={s.key} className={i < stepIdx ? 'is-done' : i === stepIdx ? 'is-current' : ''}>
                 <span className="stage-dot" />
                 <span className="stage-label">{s.label}</span>
-                <span className="mono small dim">{s.short}</span>
+                <span className="mono small dim portal-tech-only">{s.short}</span>
               </li>
             ))}
           </ol>
         ) : <Empty text="交付阶段未知" />}
         {stepIdx < 0 && <Empty text="交付阶段未知：当前步骤未映射" />}
       </Panel>
-      <OverviewSummaryCards
-        view={view}
-        session={session}
-        nextStepText={computeNextStep(view, session, d)}
-        covered={d.covered}
-        acTotal={d.acIds.length}
-        validEvidence={d.validEvidence}
-        pendingAcCount={d.pendingAc.length}
-        rejectedAc={d.rejectedAc}
-        todoList={computeTodos(view, session, d)}
-        goLiveStateLabel={(st) => GO_LIVE_STATE[st] || st}
-      />
       <Suspense fallback={null}>
-        <PortalBossExtras
-          view={view}
-          session={session}
-          attestation={attestation}
-          viewMode={perspective}
-          onChangeViewMode={onChangePerspective}
-          act={act}
-        />
+        <PortalBossExtras view={view} session={session} attestation={attestation} viewMode={perspective} act={act} />
       </Suspense>
       <GovernanceAttestationCard attestation={attestation} />
     </div>

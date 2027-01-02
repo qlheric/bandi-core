@@ -251,7 +251,9 @@ _CR_STATUS = {
 _APPROVAL_STATUS = {
     "forbidden": 403,
     "approval_role_invalid": 403,
+    "solo_signoff_forbidden": 403,
     "ac_not_found": 404,
+    "ac_not_all_approved": 409,
     "wrong_step": 409,
     "already_rejected": 409,
     "already_approved": 409,

@@ -26,7 +26,7 @@ export default function PortalBossExtras({
   session,
   attestation,
   viewMode: controlledViewMode,
-  onChangeViewMode,
+  offlineMode = false,
   act,
 }: {
   view: EngagementView
@@ -34,11 +34,10 @@ export default function PortalBossExtras({
   attestation: PortalAttestation | null
   viewMode?: PortalViewMode
   onChangeViewMode?: (next: PortalViewMode) => void
+  offlineMode?: boolean
   act: PortalAct
 }) {
-  const [localViewMode, setLocalViewMode] = useState<PortalViewMode>('boss_plain')
-  const viewMode = controlledViewMode ?? localViewMode
-  const setViewMode = onChangeViewMode ?? setLocalViewMode
+  const viewMode = controlledViewMode ?? 'boss_plain'
   const [previewProto, setPreviewProto] = useState<PortalPrototypeItem | null>(null)
   const [msComments, setMsComments] = useState<Record<string, string>>({})
   const [msBusy, setMsBusy] = useState('')
@@ -78,66 +77,82 @@ export default function PortalBossExtras({
 
   return (
     <>
-      <Panel
-        title={isBoss ? '老板验收视角 · 三步看懂本项目' : '技术审计视角 · 全量技术字段'}
-        code="VIEW"
-        aside={
-          <div className="btn-row">
-            <button
-              type="button"
-              className={`btn ${isBoss ? '' : 'btn-ghost'}`}
-              data-testid="view-mode-boss"
-              onClick={() => setViewMode('boss_plain')}
-            >
-              老板白话版
-            </button>
-            <button
-              type="button"
-              className={`btn ${!isBoss ? '' : 'btn-ghost'}`}
-              data-testid="view-mode-tech"
-              onClick={() => setViewMode('tech_audit')}
-            >
-              技术审计版
-            </button>
-            <a
-              className="btn btn-ghost"
-              href={execBriefDownloadUrl()}
-              download
-              data-testid="portal-exec-brief-download"
-            >
-              下载离线决策一页纸
-            </a>
+      {!isBoss ? (
+        <Panel
+          title="审计视图说明与离线简报"
+          code="VIEW"
+          aside={
+            !offlineMode ? (
+              <a
+                className="btn btn-ghost"
+                href={execBriefDownloadUrl()}
+                download
+                data-testid="portal-exec-brief-download"
+              >
+                下载离线决策一页纸
+              </a>
+            ) : undefined
+          }
+        >
+          <ol className="small" data-testid="boss-onboarding-steps">
+            <li><strong>第 1 步 · 核对诚实边界</strong>：查看下方《自测未覆盖与环境诚实披露卡》，核对已覆盖与待补测维度。</li>
+            <li><strong>第 2 步 · 对照条款与成品</strong>：进入「02 验收清单」与「03 交付成果」核对每项标准与哈希指纹。</li>
+            <li><strong>第 3 步 · 完成正式签收</strong>：全部认可后在「04 提意见与终验」完成最终验收确认。</li>
+          </ol>
+        </Panel>
+      ) : (
+        <details className="panel" style={{ padding: '12px 16px' }} data-testid="boss-brief-collapsible">
+          <summary className="small" style={{ cursor: 'pointer', fontWeight: 700 }}>
+            验收小贴士与离线一页纸简报（点击展开）
+          </summary>
+          <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <ol className="small" style={{ margin: 0, paddingLeft: 18 }} data-testid="boss-onboarding-steps">
+              <li>点左侧「02 验收清单」，边看交付成品大图边逐条点「认可」或写修改意见。</li>
+              <li>所有条目确认完毕后，点「04 提意见与终验」即可一步完成最终验收确认。</li>
+              <li>需要详细技术记录时，可随时点击右上角「老板白话」按钮切换至审计视图。</li>
+            </ol>
+            {!offlineMode && (
+              <div>
+                <a
+                  className="btn btn-ghost"
+                  href={execBriefDownloadUrl()}
+                  download
+                  data-testid="portal-exec-brief-download"
+                >
+                  下载离线一页纸简报
+                </a>
+              </div>
+            )}
           </div>
-        }
-      >
-        <ol className="small" data-testid="boss-onboarding-steps">
-          <li><strong>第 1 步 · 先看诚实边界</strong>：核对下方《自测未覆盖与环境诚实披露卡》，确认哪些场景已实测、哪些仍在真机/全量待验。</li>
-          <li><strong>第 2 步 · 对照条款与原型</strong>：按合同条款对照验收项进度，必要时在安全沙箱内查看假界面原型或签认分期演示里程碑。</li>
-          <li><strong>第 3 步 · 正式逐项拍板</strong>：进入左侧「需求与验收」批准验收项，全部通过后在「变更与审批」完成最终 Go-Live 双签。</li>
-        </ol>
-      </Panel>
+        </details>
+      )}
 
       {honesty && (
         <Panel
-          title="自测未覆盖与环境诚实披露卡"
+          title={isBoss ? '测试覆盖说明（诚实披露）' : '自测未覆盖与环境诚实披露卡'}
           code="HON"
           aside={
             <StateChip
               state={honesty.honesty_banner_required ? 'rejected' : 'approved'}
-              label={honesty.honesty_banner_required ? '存在未覆盖实测维度' : '核心环境均已实测'}
+              label={honesty.honesty_banner_required ? '部分场景待补充实测' : '核心环境均已实测'}
             />
           }
         >
           <div data-testid="portal-honesty-card">
-            <p className={honesty.honesty_banner_required ? 'warn small' : 'small'}>
+            <p className={honesty.honesty_banner_required ? 'warn small' : 'small'} style={{ marginTop: 0 }}>
               {honesty.honesty_statement}
             </p>
             {honesty.missing_labels_zh.length > 0 && (
-              <ul className="small">
-                {honesty.missing_labels_zh.map((label) => (
-                  <li key={label}>{label}</li>
-                ))}
-              </ul>
+              <details open={!isBoss}>
+                <summary className="small dim" style={{ cursor: 'pointer' }}>
+                  查看尚未覆盖的 {honesty.missing_labels_zh.length} 项测试说明
+                </summary>
+                <ul className="small" style={{ marginTop: 6 }}>
+                  {honesty.missing_labels_zh.map((label) => (
+                    <li key={label}>{label}</li>
+                  ))}
+                </ul>
+              </details>
             )}
             {honesty.self_declared_dimensions && honesty.self_declared_dimensions.length > 0 && (
               <div className="small dim" data-testid="portal-honesty-self-declared-note">

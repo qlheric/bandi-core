@@ -87,7 +87,7 @@ class _SelectiveGZipMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") == "http":
             path = str(scope.get("path") or "")
-            if path.endswith("/stream") or path.endswith("/download") or path.endswith("/support-bundle") or path.endswith("/handoff-pack") or path.endswith("/patch-pack"):
+            if path.endswith("/stream") or path.endswith("/download") or path.endswith("/support-bundle") or path.endswith("/handoff-pack") or path.endswith("/patch-pack") or path.endswith("/preview") or path.endswith("/review-pack"):
                 await self._inner(scope, receive, send)
                 return
         await self._gzip(scope, receive, send)
@@ -429,7 +429,7 @@ def create_asgi_app(
 
     fastapi_app = FastAPI(
         title="Bandi FDE Core API",
-        version="4.9.0",
+        version="4.10.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None if portal_only else "/api/fde/openapi.json",

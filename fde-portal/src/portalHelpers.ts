@@ -39,10 +39,22 @@ export const UPLOAD_STATUS: Record<string, string> = {
   failed: '扫描失败 · 未放行',
 }
 
-export function roleLabel(role: string): string {
+export function roleLabel(role: string, plain = false): string {
+  if (plain) {
+    if (role === 'client_approver') return '可拍板验收'
+    if (role === 'client_reviewer') return '仅查看'
+    return role || '—'
+  }
   if (role === 'client_approver') return 'Approver'
   if (role === 'client_reviewer') return 'Reviewer'
   return role || '—'
+}
+
+export function dataLevelPlainLabel(level?: string | null): string {
+  if (level === 'L1') return '常规项目'
+  if (level === 'L2') return '重要项目'
+  if (level === 'L3') return '核心保密项目'
+  return '常规项目'
 }
 
 export function approvalRoleLabel(r: string): string {
@@ -138,28 +150,34 @@ export function derivePortalMetrics(view: EngagementView, session?: SessionView)
   }
 }
 
-export function computeNextStep(view: EngagementView, session: SessionView, d: Derived): string {
+export function computeNextStep(view: EngagementView, session: SessionView, d: Derived, plain = false): string {
   const isApprover = session.role === 'client_approver'
   const gl = view.approvals?.go_live
-  if (!view.ard) return '等待 FDE 发布需求文档（ARD）'
+  const soloFast = Boolean(view.solo_signoff_allowed || view.governance_tier_mode === 'solo_fast')
+  if (!view.ard) return plain ? '交付顾问正在整理本期需求与验收清单，请稍候' : '等待 FDE 发布需求文档（ARD）'
   if (d.rejectedAc.length > 0) {
-    return `已驳回 ${d.rejectedAc.length} 条验收标准（${d.rejectedAc.join('、')}），等待交付顾问整改并发布新版本`
+    return `您已对 ${d.rejectedAc.length} 项提出修改意见（${d.rejectedAc.join('、')}），顾问修改完成后会再次发给您确认`
   }
   if (d.pendingAc.length > 0) {
     return isApprover
-      ? `审阅并决定 ${d.pendingAc.length} 条验收标准（AC）`
-      : `审阅 ${d.pendingAc.length} 条待批准的验收标准，可通过变更请求提出意见`
+      ? plain
+        ? `还有 ${d.pendingAc.length} 项验收标准待您查看成品并确认`
+        : `审阅并决定 ${d.pendingAc.length} 条验收标准（AC）`
+      : `有 ${d.pendingAc.length} 项验收标准待审阅，您可查看交付成果或提出意见`
   }
-  if (isApprover && d.actionablePendingCr.length > 0) return `决定 ${d.actionablePendingCr.length} 个待批准的变更请求`
+  if (isApprover && d.actionablePendingCr.length > 0) return `有 ${d.actionablePendingCr.length} 条变更意见待您确认`
+  if (gl?.state === 'approved') return plain ? '本期交付已全部完成最终验收确认' : 'Go-Live 已批准，等待交付顾问执行上线'
+  if (gl?.state === 'rejected') return plain ? '本次终验已退回整改，等待顾问更新' : 'Go-Live 已被驳回，等待 FDE 处理'
+  if (soloFast) {
+    return isApprover ? '全部验收项已认可，可以前往完成最终验收确认' : '全部验收项已认可，等待负责人完成最终验收确认'
+  }
   if (gl?.state === 'pending_business') {
-    return session.approval_role === 'business' ? '完成 Go-Live 业务批准（需邮箱 OTP）' : '等待业务批准人完成 Go-Live 批准'
+    return session.approval_role === 'business' ? '完成业务终验批准' : '等待业务批准人完成终验批准'
   }
   if (gl?.state === 'pending_risk') {
-    return session.approval_role === 'risk' ? '完成 Go-Live 风险批准（需邮箱 OTP）' : '等待风险批准人完成 Go-Live 批准'
+    return session.approval_role === 'risk' ? '完成风险终验批准' : '等待风险批准人完成终验批准'
   }
-  if (gl?.state === 'approved') return 'Go-Live 已双签批准，等待 FDE 执行上线'
-  if (gl?.state === 'rejected') return 'Go-Live 已被驳回，等待 FDE 处理'
-  return '暂无需要你处理的事项'
+  return '暂无需要您处理的事项'
 }
 
 export function computeTodos(view: EngagementView, session: SessionView, d: Derived): string[] {

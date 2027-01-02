@@ -1,10 +1,11 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type React from 'react'
 import { createArd, lockArd, saveDiscoveryBrief } from '../api'
 import { ActionConfirmModal, useConfirmDialog } from '../components/ActionConfirmModal'
-import { ContextLedgerPanel } from '../components/ContextLedgerPanel'
+import { ContextLedgerPanel, type ContextSubTab } from '../components/ContextLedgerPanel'
 import { EmptyState, errorText, Panel } from '../components/shared'
 import { SlideOverSheet } from '../components/SlideOverSheet'
+import { SubtabBar } from '../components/SubtabBar'
 import type { CsaRiskTier, EngagementDetail } from '../types'
 
 const CSA_TIER_LABEL: Record<string, string> = {
@@ -23,17 +24,31 @@ interface AcDraftRow {
 
 export function ArdView({
   detail,
+  uiMode = 'guided',
   highlightedAnchor = '',
   onChanged,
   onDispatchAc,
   onNotify,
 }: {
   detail: EngagementDetail
+  uiMode?: 'guided' | 'expert'
   highlightedAnchor?: string
   onChanged?: () => void
   onDispatchAc?: (acId: string) => void
   onNotify?: (tone: 'ok' | 'error' | 'info', text: string) => void
 }) {
+  const [ardTab, setArdTab] = useState<'contract' | 'context' | 'intake'>(() =>
+    highlightedAnchor === 'module-context-ledger' ? 'context' : 'contract',
+  )
+  const [contextTab, setContextTab] = useState<ContextSubTab>('facts')
+
+  useEffect(() => {
+    if (highlightedAnchor === 'module-context-ledger') {
+      setArdTab('context')
+    } else if (highlightedAnchor === 'module-ard-contract') {
+      setArdTab('contract')
+    }
+  }, [highlightedAnchor])
   const [lockBusy, setLockBusy] = useState(false)
   const [lockErr, setLockErr] = useState('')
   const [showCreate, setShowCreate] = useState(false)
@@ -69,6 +84,45 @@ export function ArdView({
   const discoveryGate = detail.gates.discovery
   const preLockWarnings = detail.context_ledger?.pre_lock_warnings ?? []
   const impactedSet = new Set(detail.context_ledger?.impacted_ac_ids ?? [])
+  const openLedgerAssumptions = (detail.context_ledger?.assumptions ?? []).filter((a) => a.status === 'open')
+  const openQuestionsCount = detail.context_ledger?.open_questions_count ?? 0
+  const rawSourcesCount = detail.context_ledger?.raw_sources_count ?? 0
+
+  const openContextAssumptions = () => {
+    setContextTab('triage')
+    setArdTab('context')
+  }
+
+  const ardSubtabs = (
+    <div className="panel-span-full">
+      <SubtabBar
+        ariaLabel="资料与需求分段导航"
+        testId="ard-subtabs"
+        active={ardTab}
+        onChange={setArdTab}
+        items={[
+          {
+            key: 'contract',
+            label: '需求与验收标准',
+            badge: detail.acceptance.length ? `${detail.acceptance.length} 项` : '待起草',
+          },
+          {
+            key: 'context',
+            label: '客户资料与待确认',
+            badge:
+              openLedgerAssumptions.length + openQuestionsCount > 0
+                ? `${openLedgerAssumptions.length + openQuestionsCount} 待核实`
+                : `${rawSourcesCount} 资料`,
+          },
+          {
+            key: 'intake',
+            label: uiMode === 'guided' ? '仓库扫描与发现摘要' : '摄取与版本记录',
+            badge: discoveryGate?.ready ? '已达标' : '待补录',
+          },
+        ]}
+      />
+    </div>
+  )
 
   const applyIntakeAcDrafts = (drafts: Array<{ ac_id: string; statement: string; verification: string }>) => {
     if (!drafts.length) return
@@ -358,164 +412,232 @@ export function ArdView({
 
   if (!ard) {
     return (
-      <div className="ard-grid" data-testid="view-ard">
+      <div className="ard-grid" data-testid="view-ard" data-ui-mode={uiMode}>
         <ActionConfirmModal {...modalProps} />
         {discoveryBriefSheet}
         {createSheet}
+        {ardSubtabs}
         {createMsg && <p className="admin-ok panel-span-full">{createMsg}</p>}
-        {discoveryBriefBar}
-        <div id="module-context-ledger" className={`panel-span-full ${highlightedAnchor === 'module-context-ledger' ? 'anchor-highlight' : ''}`}>
-          <ContextLedgerPanel
-            key={`ctx-${detail.engagement.engagement_id}`}
-            detail={detail}
-            onChanged={onChanged}
-            onApplyAcDrafts={applyIntakeAcDrafts}
-          />
-        </div>
-        <Panel
-          id="module-ard-contract"
-          testId="module-ard-contract"
-          title="需求契约尚未生成"
-          kicker="需求基线 · 锁版前校验"
-          className={`panel-span-full ${highlightedAnchor === 'module-ard-contract' ? 'anchor-highlight' : ''}`}
-          action={
-            <button
-              className="admin-btn admin-btn--primary"
-              type="button"
-              onClick={() => setShowCreate(true)}
-              data-testid="open-create-ard-btn"
-            >
-              + 起草首版 ARD
-            </button>
-          }
-        >
-          <EmptyState
-            title="需求契约（ARD）尚未生成"
-            body="建议先在上方运行「只读摄取仓库」提取原始资料与候选验收标准，再点击右上角「+ 起草首版 ARD」。"
-          />
-        </Panel>
+        {ardTab === 'contract' && (
+          <Panel
+            id="module-ard-contract"
+            testId="module-ard-contract"
+            title="需求契约尚未生成"
+            kicker="需求基线 · 锁版前校验"
+            className={`panel-span-full ${highlightedAnchor === 'module-ard-contract' ? 'anchor-highlight' : ''}`}
+            action={
+              <button
+                className="admin-btn admin-btn--primary"
+                type="button"
+                onClick={() => setShowCreate(true)}
+                data-testid="open-create-ard-btn"
+              >
+                + 起草首版 ARD
+              </button>
+            }
+          >
+            <EmptyState
+              title="需求契约（ARD）尚未生成"
+              body="可先切换到「仓库扫描与发现摘要」摄取客户资料与候选验收标准，或直接点击右上角「+ 起草首版 ARD」。"
+            />
+          </Panel>
+        )}
+        {ardTab === 'context' && (
+          <div id="module-context-ledger" className={`panel-span-full ${highlightedAnchor === 'module-context-ledger' ? 'anchor-highlight' : ''}`}>
+            <ContextLedgerPanel
+              key={`ctx-${detail.engagement.engagement_id}`}
+              detail={detail}
+              initialTab={contextTab}
+              onChanged={onChanged}
+              onApplyAcDrafts={applyIntakeAcDrafts}
+            />
+          </div>
+        )}
+        {ardTab === 'intake' && (
+          <>
+            {discoveryBriefBar}
+            <div className="panel-span-full">
+              <ContextLedgerPanel
+                key={`ctx-intake-${detail.engagement.engagement_id}`}
+                detail={detail}
+                initialTab="sources"
+                defaultShowIntake
+                onChanged={onChanged}
+                onApplyAcDrafts={applyIntakeAcDrafts}
+              />
+            </div>
+          </>
+        )}
       </div>
     )
   }
 
   return (
-    <div className="ard-grid" data-testid="view-ard">
+    <div className="ard-grid" data-testid="view-ard" data-ui-mode={uiMode}>
       <ActionConfirmModal {...modalProps} />
       {discoveryBriefSheet}
       {createSheet}
+      {ardSubtabs}
       {createMsg && <p className="admin-ok panel-span-full">{createMsg}</p>}
-      {discoveryBriefBar}
       {preLockWarnings.length > 0 && (
         <div className="warning panel-span-full">
           <b>锁版前上下文校验提示（非阻断，建议核对）：</b>
           {preLockWarnings.join('；')}
         </div>
       )}
-      <div
-        id="module-context-ledger"
-        className={`panel-span-full ${highlightedAnchor === 'module-context-ledger' ? 'anchor-highlight' : ''}`}
-      >
-        <ContextLedgerPanel
-          key={`ctx-${detail.engagement.engagement_id}`}
-          detail={detail}
-          onChanged={onChanged}
-          onApplyAcDrafts={applyIntakeAcDrafts}
-        />
-      </div>
 
-      <Panel
-        id="module-ard-contract"
-        testId="module-ard-contract"
-        title={`需求契约 ARD v${ard.version}`}
-        kicker="需求基线 · 变更留痕"
-        className={highlightedAnchor === 'module-ard-contract' ? 'anchor-highlight' : ''}
-        action={
-          <div className="admin-row__actions">
-            <span className={`status-chip status-chip--${ard.status}`}>
-              {ard.status === 'locked' ? '已锁定' : '草稿'}
-            </span>
-            {ard.status === 'draft' && (
-              <button
-                className="admin-btn admin-btn--primary"
-                type="button"
-                onClick={() => void onLock()}
-                disabled={lockBusy}
-                data-testid="lock-ard-btn"
-              >
-                {lockBusy ? '锁定中…' : `锁定 ARD v${ard.version}`}
-              </button>
-            )}
-            <button
-              className="admin-btn"
-              type="button"
-              onClick={() => setShowCreate(true)}
-              data-testid="open-create-ard-btn"
-            >
-              + 新建 v{ard.version + 1}
-            </button>
-          </div>
-        }
-      >
-        {lockErr && <p className="admin-error">锁定失败：{lockErr}</p>}
-        <div className="ard-block">
-          <span>业务问题</span>
-          <p>{ard.problem}</p>
-        </div>
-        <div className="ard-block">
-          <span>交付范围</span>
-          <p>{ard.scope}</p>
-        </div>
-        <div className="ard-split">
-          <div>
-            <span>非目标边界</span>
-            <ul>{ard.non_goals.map((item) => <li key={item}>{item}</li>)}</ul>
-          </div>
-          <div>
-            <span>关键假设</span>
-            <ul>
-              {ard.assumptions.map((item, index) => (
-                <li key={index}>
-                  {item.text} <small>{item.owner} / {item.validate_by}</small>
-                </li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      </Panel>
-
-      <Panel testId="module-ard-ac" title="验收标准清单（AC）" kicker="逐条可核 · 可一键派发 AI 员工">
-        <div className="criteria">
-          {detail.acceptance.map((ac) => (
-            <article className={`criterion ${ac.covered ? 'is-covered' : ''}`} key={ac.ac_id}>
-              <header>
-                <span>
-                  {ac.ac_id}
-                  {ac.csa_risk_tier ? ` · ${CSA_TIER_LABEL[ac.csa_risk_tier] || ac.csa_risk_tier}` : ''}
-                  {impactedSet.has(ac.ac_id) ? ' · 口径变更待回查' : ''}
+      {ardTab === 'contract' && (
+        <>
+          <Panel
+            id="module-ard-contract"
+            testId="module-ard-contract"
+            title={uiMode === 'guided' ? `需求与交付约定 v${ard.version}` : `需求契约 ARD v${ard.version}`}
+            kicker="需求基线 · 变更留痕"
+            className={highlightedAnchor === 'module-ard-contract' ? 'anchor-highlight' : ''}
+            action={
+              <div className="admin-row__actions">
+                <span className={`status-chip status-chip--${ard.status}`}>
+                  {ard.status === 'locked' ? '已锁定' : '草稿'}
                 </span>
-                <span className={ac.covered ? 'ok' : 'gap'}>{ac.covered ? '有证据' : '缺证据'}</span>
-              </header>
-              <b>{ac.statement}</b>
-              <p>{ac.verification}</p>
-              <footer className="row-between">
-                <span>
-                  {ac.evidence_ids.length ? ac.evidence_ids.map((id) => <code key={id}>{id}</code>) : '暂无关联证据'}
-                </span>
-                {onDispatchAc && (
+                {ard.status === 'draft' && (
                   <button
-                    className="admin-btn"
+                    className="admin-btn admin-btn--primary"
                     type="button"
-                    onClick={() => onDispatchAc(ac.ac_id)}
-                    data-testid={`dispatch-ac-${ac.ac_id}`}
+                    onClick={() => void onLock()}
+                    disabled={lockBusy}
+                    data-testid="lock-ard-btn"
                   >
-                    派发 AI 员工 →
+                    {lockBusy ? '锁定中…' : `锁定 ARD v${ard.version}`}
                   </button>
                 )}
-              </footer>
-            </article>
-          ))}
+                <button
+                  className="admin-btn"
+                  type="button"
+                  onClick={() => setShowCreate(true)}
+                  data-testid="open-create-ard-btn"
+                >
+                  + 新建 v{ard.version + 1}
+                </button>
+              </div>
+            }
+          >
+            {lockErr && <p className="admin-error">锁定失败：{lockErr}</p>}
+            <div className="ard-block">
+              <span>业务问题</span>
+              <p>{ard.problem}</p>
+            </div>
+            <div className="ard-block">
+              <span>交付范围</span>
+              <p>{ard.scope}</p>
+            </div>
+            <div className="ard-split">
+              <div>
+                <span>非目标边界</span>
+                <ul>{ard.non_goals.map((item) => <li key={item}>{item}</li>)}</ul>
+              </div>
+              <div data-testid="ard-key-assumptions">
+                <div className="row-between">
+                  <span>关键假设</span>
+                  {openLedgerAssumptions.length > 0 && (
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={openContextAssumptions}
+                      data-testid="ard-jump-assumptions-btn"
+                    >
+                      台账待核实 {openLedgerAssumptions.length} 条 →
+                    </button>
+                  )}
+                </div>
+                <ul>
+                  {ard.assumptions.map((item, index) => (
+                    <li key={`ard-${index}`}>
+                      {item.text} <small>{item.owner} / {item.validate_by}</small>
+                    </li>
+                  ))}
+                  {ard.assumptions.length === 0 &&
+                    openLedgerAssumptions.map((asm) => (
+                      <li key={asm.assumption_id} data-testid={`ard-linked-assumption-${asm.assumption_id}`}>
+                        [待核实推测] {asm.statement}
+                        {asm.verification_plan ? <small> · 验证：{asm.verification_plan}</small> : null}
+                      </li>
+                    ))}
+                  {ard.assumptions.length === 0 && openLedgerAssumptions.length === 0 && (
+                    <li className="muted">暂无未决关键假设</li>
+                  )}
+                </ul>
+              </div>
+            </div>
+          </Panel>
+
+          <Panel testId="module-ard-ac" title="验收标准清单（AC）" kicker="逐条可核 · 可一键派发 AI 员工">
+            <div className="criteria">
+              {detail.acceptance.map((ac) => (
+                <article className={`criterion ${ac.covered ? 'is-covered' : ''}`} key={ac.ac_id}>
+                  <header>
+                    <span>
+                      {ac.ac_id}
+                      {ac.csa_risk_tier && uiMode === 'expert'
+                        ? ` · ${CSA_TIER_LABEL[ac.csa_risk_tier] || ac.csa_risk_tier}`
+                        : ''}
+                      {impactedSet.has(ac.ac_id) ? ' · 口径变更待回查' : ''}
+                    </span>
+                    <span className={ac.covered ? 'ok' : 'gap'}>{ac.covered ? '有证据' : '缺证据'}</span>
+                  </header>
+                  <b>{ac.statement}</b>
+                  <p>{ac.verification}</p>
+                  <footer className="row-between">
+                    <span>
+                      {ac.evidence_ids.length ? ac.evidence_ids.map((id) => <code key={id}>{id}</code>) : '暂无关联证据'}
+                    </span>
+                    {onDispatchAc && (
+                      <button
+                        className="admin-btn"
+                        type="button"
+                        onClick={() => onDispatchAc(ac.ac_id)}
+                        data-testid={`dispatch-ac-${ac.ac_id}`}
+                      >
+                        派发 AI 员工 →
+                      </button>
+                    )}
+                  </footer>
+                </article>
+              ))}
+            </div>
+          </Panel>
+        </>
+      )}
+
+      {ardTab === 'context' && (
+        <div
+          id="module-context-ledger"
+          className={`panel-span-full ${highlightedAnchor === 'module-context-ledger' ? 'anchor-highlight' : ''}`}
+        >
+          <ContextLedgerPanel
+            key={`ctx-${detail.engagement.engagement_id}`}
+            detail={detail}
+            initialTab={contextTab}
+            onChanged={onChanged}
+            onApplyAcDrafts={applyIntakeAcDrafts}
+          />
         </div>
-      </Panel>
+      )}
+
+      {ardTab === 'intake' && (
+        <>
+          {discoveryBriefBar}
+          <div className="panel-span-full">
+            <ContextLedgerPanel
+              key={`ctx-intake-${detail.engagement.engagement_id}`}
+              detail={detail}
+              initialTab="sources"
+              defaultShowIntake
+              onChanged={onChanged}
+              onApplyAcDrafts={applyIntakeAcDrafts}
+            />
+          </div>
+        </>
+      )}
     </div>
   )
 }

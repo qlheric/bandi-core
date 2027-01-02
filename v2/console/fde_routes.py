@@ -93,6 +93,8 @@ from .fde_routes_portal_admin import (
     serve_milestone_define,
     serve_offline_code_issue,
     serve_portal_publish,
+    serve_portal_receipt_import,
+    serve_portal_review_pack_export,
     serve_prototype_register,
 )
 
@@ -126,6 +128,13 @@ def handle_fde_get(handler: Any, parts: list[str], query: Mapping[str, list[str]
         and parts[3:] == ["portal", "preview"]
     ):
         serve_portal_preview(handler, urllib.parse.unquote(parts[2]))
+        return True
+    if (
+        len(parts) == 5
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3:] == ["portal", "review-pack"]
+    ):
+        serve_portal_review_pack_export(handler, urllib.parse.unquote(parts[2]), query)
         return True
     if len(parts) == 4 and parts[:2] == ["fde", "engagements"] and parts[3] == "invites":
         serve_invites_list(handler, urllib.parse.unquote(parts[2]))
@@ -217,6 +226,13 @@ def handle_fde_write(
         and parts[3:] == ["portal", "publish"]
     ):
         serve_portal_publish(handler, urllib.parse.unquote(parts[2]), body)
+        return True
+    if (
+        len(parts) == 5
+        and parts[:2] == ["fde", "engagements"]
+        and parts[3:] == ["portal", "import-receipt"]
+    ):
+        serve_portal_receipt_import(handler, urllib.parse.unquote(parts[2]), body)
         return True
     if (
         len(parts) == 5

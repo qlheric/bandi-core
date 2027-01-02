@@ -301,7 +301,7 @@ def test_portal_frontend_d077_d049_new02_source_and_dist_guards() -> None:
     # D-049 前端：上游过滤本人 CR 与非本轮次 CR，App.tsx 传入 session
     assert "export function canSessionDecideCr(" in helpers_src
     assert "actionablePendingCr" in helpers_src
-    assert "derivePortalMetrics(view, session)" in app_src
+    assert "derivePortalMetrics(view, session)" in (app_src + "\n" + pages_src)
     assert "canSessionDecideCr(cr, session)" in panels_src
 
     # NEW-02 前端：不再将 CR 确认备注硬截断到 80 字

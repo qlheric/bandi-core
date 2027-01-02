@@ -8,10 +8,11 @@
 
 from __future__ import annotations
 
+import os
 import re
 import urllib.parse
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from . import approvals as portal_approvals
 from . import auth as portal_auth
@@ -27,11 +28,212 @@ from .http_support import (
 )
 from .models import Session
 from v2.fde import external_receipts as fde_ext_receipts
+from v2.fde import governance_tier as fde_gov_tier
 from v2.fde import plugin_mount as fde_plugin_mount
+from v2.fde import store as fde_store
 from v2.fde import vendor_governance as fde_vendor_gov
 from v2.fde.portal_events import select_lifecycle as _select_lifecycle
 
 _ASCII_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
+
+PREVIEW_MIME_BY_EXT: dict[str, tuple[str, str]] = {
+    ".png": ("image/png", "image"),
+    ".jpg": ("image/jpeg", "image"),
+    ".jpeg": ("image/jpeg", "image"),
+    ".webp": ("image/webp", "image"),
+    ".txt": ("text/plain; charset=utf-8", "text"),
+    ".md": ("text/markdown; charset=utf-8", "text"),
+    ".markdown": ("text/markdown; charset=utf-8", "text"),
+}
+FORBIDDEN_PREVIEW_EXTS: frozenset[str] = frozenset({
+    ".svg", ".html", ".htm", ".xhtml", ".xml", ".js", ".mjs", ".cjs",
+    ".css", ".bat", ".cmd", ".ps1", ".exe", ".dll", ".sh",
+})
+MAX_IMAGE_PREVIEW_BYTES = 16 * 1024 * 1024
+MAX_TEXT_PREVIEW_BYTES = 512 * 1024
+_IMAGE_XSS_PREFIXES = (b"<svg", b"<?xml", b"<html", b"<!doctype", b"<script")
+
+
+def _controlled_preview_roots(data_dir: Path, engagement_id: str) -> list[Path]:
+    """返回允许客户成果预览的受控根目录白名单（绝不含其他项目的 engagement 目录）。"""
+    base_data = Path(data_dir).resolve()
+    eng_dir = fde_store.engagement_dir(base_data, engagement_id).resolve()
+    roots: list[Path] = [eng_dir]
+    for sub in ("assets", "deliverables"):
+        cand = (base_data / sub).resolve()
+        if cand.is_dir() and cand not in roots:
+            roots.append(cand)
+    for env_key in ("BANDI_EVIDENCE_ASSET_ROOTS", "BANDI_ALLOWED_WORKSPACES", "BANDI_ALLOWED_INTAKE_ROOTS"):
+        raw = str(os.environ.get(env_key) or "").strip()
+        if not raw:
+            continue
+        for piece in raw.split(os.pathsep):
+            clean = piece.strip()
+            if not clean:
+                continue
+            try:
+                cand = Path(clean).resolve()
+            except OSError:
+                continue
+            if cand.is_dir() and cand not in roots:
+                roots.append(cand)
+    return roots
+
+
+def _is_within_dir(target: Path, parent: Path) -> bool:
+    return target == parent or parent in target.parents
+
+
+def resolve_client_evidence_file(
+    data_dir: Path,
+    engagement_id: str,
+    raw_ref: str,
+) -> tuple[Path, str, str]:
+    """安全解析客户可见证据的本地成品文件：
+    1. 拒绝空路径、空字节、URL 与含 `..` 穿越段；
+    2. 真实解析路径（穿透符号链接）必须严格落在受控根目录内，且严禁落入 portal 私有目录或其它项目目录；
+    3. 严格白名单 MIME（仅 png/jpg/webp/txt/md，明确拒绝 svg/html/脚本防 XSS）与大小上限。
+    """
+    ref = str(raw_ref or "").strip()
+    if not ref or "\x00" in ref:
+        raise HttpError(404, "preview_unavailable", "该成果未绑定可预览文件")
+    low = ref.lower()
+    if low.startswith(("http://", "https://", "file://", "javascript:", "data:")):
+        raise HttpError(415, "unsupported_preview_type", "外部链接不支持服务端代理预览")
+    raw_parts = [p for p in re.split(r"[/\\]+", ref) if p]
+    if any(part == ".." for part in raw_parts):
+        raise HttpError(403, "preview_path_forbidden", "成果路径包含非法穿越片段")
+
+    base_data = Path(data_dir).resolve()
+    eng_dir = fde_store.engagement_dir(base_data, engagement_id).resolve()
+    portal_private = (eng_dir / "portal").resolve()
+    engagements_root = (base_data / "fde" / "engagements").resolve()
+    roots = _controlled_preview_roots(base_data, engagement_id)
+
+    ref_path = Path(ref)
+    candidate: Path | None = None
+    if ref_path.is_absolute():
+        candidate = ref_path
+    else:
+        for root in roots:
+            probe = root / ref
+            if probe.exists() or probe.is_symlink():
+                candidate = probe
+                break
+        if candidate is None:
+            ext_guess = ref_path.suffix.lower()
+            if ext_guess in FORBIDDEN_PREVIEW_EXTS:
+                raise HttpError(415, "unsupported_preview_type", "该文件类型禁止门户内联预览")
+            raise HttpError(404, "preview_unavailable", "该成果文件在当前环境不可预览")
+
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        ext_guess = candidate.suffix.lower()
+        if ext_guess in FORBIDDEN_PREVIEW_EXTS:
+            raise HttpError(415, "unsupported_preview_type", "该文件类型禁止门户内联预览")
+        raise HttpError(404, "preview_unavailable", "该成果文件不存在或无法读取") from None
+
+    if _is_within_dir(resolved, portal_private):
+        raise HttpError(403, "preview_path_forbidden", "禁止预览门户私有目录文件")
+    if _is_within_dir(resolved, engagements_root) and not _is_within_dir(resolved, eng_dir):
+        raise HttpError(403, "preview_path_forbidden", "禁止跨项目预览其他交付成果")
+    if not any(_is_within_dir(resolved, root) for root in roots):
+        raise HttpError(403, "preview_path_forbidden", "交付成果路径超出受控目录范围")
+    if not resolved.is_file():
+        raise HttpError(404, "preview_unavailable", "目标路径不是可预览文件")
+
+    ext = resolved.suffix.lower()
+    if ext in FORBIDDEN_PREVIEW_EXTS or ext not in PREVIEW_MIME_BY_EXT:
+        raise HttpError(415, "unsupported_preview_type", "仅支持图片（PNG/JPG/WebP）与纯文本/Markdown 预览")
+    mime_type, preview_kind = PREVIEW_MIME_BY_EXT[ext]
+    max_bytes = MAX_IMAGE_PREVIEW_BYTES if preview_kind == "image" else MAX_TEXT_PREVIEW_BYTES
+    try:
+        size = resolved.stat().st_size
+    except OSError:
+        raise HttpError(404, "preview_unavailable", "无法读取成果文件大小") from None
+    if size <= 0 or size > max_bytes:
+        raise HttpError(413, "preview_too_large", "成果文件为空或超出在线预览大小上限")
+    return resolved, mime_type, preview_kind
+
+
+def read_safe_evidence_preview(
+    data_dir: Path,
+    engagement_id: str,
+    raw_ref: str,
+) -> tuple[bytes, str, str, Path]:
+    """读取并做防伪装内容核验后返回 (bytes, mime_type, preview_kind, resolved_path)。"""
+    resolved, mime_type, preview_kind = resolve_client_evidence_file(data_dir, engagement_id, raw_ref)
+    try:
+        raw_bytes = resolved.read_bytes()
+    except OSError:
+        raise HttpError(404, "preview_unavailable", "读取成果文件失败") from None
+    if preview_kind == "image":
+        head = raw_bytes[:128].lstrip().lower()
+        if any(head.startswith(prefix) for prefix in _IMAGE_XSS_PREFIXES):
+            raise HttpError(415, "unsupported_preview_type", "检测到伪装脚本/SVG 内容，已拦截内联预览")
+    return raw_bytes, mime_type, preview_kind, resolved
+
+
+def _safe_display_title(raw_ref: str, fallback: str) -> str:
+    cleaned = str(raw_ref or "").replace("\\", "/").strip().rstrip("/")
+    name = cleaned.rsplit("/", 1)[-1] if cleaned else ""
+    return name[:160] if name else fallback
+
+
+def build_evidence_previews(
+    data_dir: Path,
+    engagement_id: str,
+    evidence_items: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """为当前已发布快照内的客户可见证据构造顶层预览投影（不进快照哈希体、不泄露宿主机绝对路径）。"""
+    out: dict[str, dict[str, Any]] = {}
+    kind_labels = {
+        "eval": "评测验证成果",
+        "gate": "质量门禁检查",
+        "shadow": "真实场景试跑结果",
+        "runbook": "使用与交接手册",
+        "training": "培训与演示记录",
+        "report": "阶段交付成品",
+    }
+    for item in evidence_items:
+        if not isinstance(item, Mapping):
+            continue
+        eid = str(item.get("evidence_id") or "").strip()
+        if not eid:
+            continue
+        raw_ref = str(item.get("ref") or "")
+        kind = str(item.get("kind") or "report")
+        ac_ids = [str(x) for x in (item.get("ac_ids") or []) if x]
+        title = _safe_display_title(raw_ref, eid)
+        ac_prefix = f"对应 {'、'.join(ac_ids)} · " if ac_ids else ""
+        base_summary = f"{ac_prefix}{kind_labels.get(kind, '客户交付成果')}"
+        entry: dict[str, Any] = {
+            "evidence_id": eid,
+            "display_title": title,
+            "summary_zh": base_summary,
+            "preview_kind": "file",
+            "preview_url": "",
+            "mime_type": "",
+            "byte_size": 0,
+            "text_excerpt": "",
+        }
+        try:
+            raw_bytes, mime_type, preview_kind, _resolved = read_safe_evidence_preview(data_dir, engagement_id, raw_ref)
+            entry["preview_kind"] = preview_kind
+            entry["mime_type"] = mime_type
+            entry["byte_size"] = len(raw_bytes)
+            entry["preview_url"] = f"/api/portal/evidence/{urllib.parse.quote(eid, safe='')}/preview"
+            if preview_kind == "image":
+                entry["summary_zh"] = f"{base_summary}（成品效果图，点击可放大查看）"
+            elif preview_kind == "text":
+                text_str = raw_bytes.decode("utf-8", errors="replace").strip()
+                entry["text_excerpt"] = text_str[:1200]
+                entry["summary_zh"] = f"{base_summary}（图文/文档说明，点击可展开阅读）"
+        except HttpError:
+            pass
+        out[eid] = entry
+    return out
 
 
 def display_names(data_dir: Path, engagement_id: str) -> dict[str, str]:
@@ -172,8 +374,10 @@ def go_live_view(
         "snapshot_sha256": raw["snapshot_sha256"],
         "current": raw["current"],
         "state": raw["state"],
+        "governance_tier_mode": str(raw.get("governance_tier_mode") or "enterprise_strict"),
         "business": approval_view(raw["business"], names),
         "risk": approval_view(raw["risk"], names),
+        "solo_owner": approval_view(raw.get("solo_owner"), names),
         "approved_by": [names.get(e) or e.split("@", 1)[0] for e in raw["approved_emails"]],
     }
 
@@ -211,12 +415,17 @@ def build_engagement_view(api: Any, data_dir: Path, engagement_id: str) -> dict[
     names = display_names(data_dir, engagement_id)
     eng_view = payload.get("engagement")
     eng_stage = eng_view.get("stage") if isinstance(eng_view, dict) else None
+    try:
+        tier_mode = str(fde_gov_tier.get_governance_tier(data_dir, engagement_id).get("mode") or "enterprise_strict")
+    except Exception:  # noqa: BLE001
+        tier_mode = "enterprise_strict"
+    ev_list = payload.get("evidence") or []
     return {
         "snapshot_sha256": current_sha,
         "engagement": payload.get("engagement"),
         "ard": payload.get("ard"),
         "acceptance": payload.get("acceptance") or [],
-        "evidence": payload.get("evidence") or [],
+        "evidence": ev_list,
         "packet": payload.get("packet"),
         "approvals": {
             "ac_statuses": ac_statuses(data_dir, engagement_id, current_sha, names, current_snap=snap),
@@ -228,6 +437,9 @@ def build_engagement_view(api: Any, data_dir: Path, engagement_id: str) -> dict[
             data_dir, engagement_id, eng_stage if isinstance(eng_stage, str) else None
         )["selected"],
         "smtp_ready": api.smtp_ready(),
+        "governance_tier_mode": tier_mode,
+        "solo_signoff_allowed": tier_mode == "solo_fast",
+        "evidence_previews": build_evidence_previews(data_dir, engagement_id, ev_list),
     }
 
 
@@ -302,6 +514,7 @@ def dispatch_get(api: Any, handler: Any, parts: list[str], query: Mapping[str, l
         or parts == ["attestation"]
         or parts == ["exec-brief"]
         or (len(parts) == 2 and parts[0] == "prototypes")
+        or (len(parts) == 3 and parts[0] == "evidence" and parts[2] == "preview")
         or (len(parts) in (2, 3) and parts[0] == "uploads")
     )
     if not known:
@@ -412,6 +625,43 @@ def dispatch_get(api: Any, handler: Any, parts: list[str], query: Mapping[str, l
                 ("Content-Security-Policy", portal_prototypes.SANDBOX_CSP_HEADER),
                 ("Referrer-Policy", "no-referrer"),
             ],
+        )
+        return
+    if len(parts) == 3 and parts[0] == "evidence" and parts[2] == "preview":
+        ev_id = urllib.parse.unquote(parts[1])
+        snap = portal_snapshots.published_snapshot(data_dir, session.engagement_id)
+        if snap is None:
+            raise HttpError(404, "evidence_not_found", "当前项目尚未发布客户可见快照")
+        matched_ev = None
+        for row in snap.payload.get("evidence") or []:
+            if isinstance(row, Mapping) and str(row.get("evidence_id") or "") == ev_id:
+                matched_ev = row
+                break
+        if matched_ev is None:
+            raise HttpError(404, "evidence_not_found", "该交付成果不存在或未对客户公开")
+        raw_bytes, mime_type, _kind, _resolved = read_safe_evidence_preview(
+            data_dir,
+            session.engagement_id,
+            str(matched_ev.get("ref") or ""),
+        )
+        api._record(
+            handler,
+            "evidence_previewed",
+            session=session,
+            object_type="evidence",
+            object_id=ev_id,
+            detail={"mime_type": mime_type, "byte_size": len(raw_bytes)},
+        )
+        _respond(
+            handler,
+            200,
+            raw_bytes,
+            mime_type,
+            [
+                ("Content-Security-Policy", "default-src 'none'"),
+                ("Referrer-Policy", "no-referrer"),
+            ],
+            cache=False,
         )
         return
     if len(parts) == 2:  # uploads/{id}

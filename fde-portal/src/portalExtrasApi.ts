@@ -73,6 +73,24 @@ export function decideGoLiveOffline(
   return portalPost('/approvals/go-live', payload)
 }
 
+export function submitSoloFinalSignoff(
+  snapshotSha: string,
+  decision: Decision,
+  comment = '',
+  signatureMeaning = '',
+  signerDisplayName = '',
+): Promise<unknown> {
+  const payload: Record<string, unknown> = {
+    snapshot_sha256: snapshotSha,
+    decision,
+    auth_mode: 'solo_owner_signoff',
+    comment,
+  }
+  if (signatureMeaning) payload.signature_meaning = signatureMeaning
+  if (signerDisplayName) payload.signer_display_name = signerDisplayName
+  return portalPost('/approvals/go-live', payload)
+}
+
 export function prototypePreviewUrl(prototypeId: string): string {
   return `${API_BASE}/prototypes/${encodeURIComponent(prototypeId)}`
 }

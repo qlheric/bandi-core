@@ -528,9 +528,15 @@ function App() {
             </button>
           </div>
         </nav>
-        <div className="rail__foot" data-testid="rail-foot">
+        <div
+          className="rail__foot"
+          data-testid="rail-foot"
+          data-auth-mode="TOKEN-GATED"
+          title="内部工作台 · 本地令牌鉴权"
+        >
           <span className="pulse" />
-          <span>内部工作台 · 令牌鉴权（TOKEN-GATED）</span>
+          <span>内部工作台</span>
+          <small>本地鉴权</small>
         </div>
       </aside>
 
@@ -703,6 +709,7 @@ function App() {
                   detail={detail}
                   coverage={coverage}
                   currentView={view as TargetView}
+                  uiMode={uiMode}
                   onNavigate={(nextView, anchorId) => go(current.engagement_id, nextView, anchorId || '')}
                 />
 
@@ -734,6 +741,7 @@ function App() {
                   <ArdView
                     key={current.engagement_id}
                     detail={detail}
+                    uiMode={uiMode}
                     highlightedAnchor={highlightedAnchor}
                     onChanged={reload}
                     onNotify={notify}
@@ -747,6 +755,7 @@ function App() {
                   <EvidenceView
                     key={current.engagement_id}
                     detail={detail}
+                    uiMode={uiMode}
                     initialAcId={dispatchAcId}
                     initialInstruction={dispatchInstruction}
                     highlightedAnchor={highlightedAnchor}
@@ -759,6 +768,8 @@ function App() {
                     key={current.engagement_id}
                     engagementId={current.engagement_id}
                     detail={detail}
+                    uiMode={uiMode}
+                    highlightedAnchor={highlightedAnchor}
                     onChanged={reload}
                     onNotify={notify}
                     onOpenGlobalGovernance={() => go('', 'governance')}

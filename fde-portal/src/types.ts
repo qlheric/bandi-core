@@ -120,15 +120,36 @@ export interface AcStatus {
   latest: ApprovalView | null
 }
 
-/** Go-Live 串行双签视图 */
+/** 客户可见成果顶层预览投影（不进不可变快照哈希） */
+export interface EvidencePreviewItem {
+  evidence_id: string
+  display_title: string
+  summary_zh: string
+  preview_kind: 'image' | 'text' | 'prototype' | 'file' | string
+  preview_url: string
+  mime_type: string
+  byte_size: number
+  text_excerpt?: string
+  offline_asset_path?: string
+}
+
+export interface OfflineApproverHint {
+  email: string
+  name: string
+  approval_role?: string
+}
+
+/** Go-Live 串行双签或小微单老板终验视图 */
 export interface GoLiveView {
   /** 当前正在展示的批准所属快照（可能是旧历史快照）；提交时**不要**用它，用顶层 snapshot_sha256 */
   snapshot_sha256: string
   current: boolean
   /** pending_business / pending_risk / approved / rejected / outdated */
   state: string
+  governance_tier_mode?: string
   business: ApprovalView | null
   risk: ApprovalView | null
+  solo_owner?: ApprovalView | null
   approved_by: string[]
 }
 
@@ -196,6 +217,14 @@ export interface EngagementView {
   lifecycle: LifecycleProjection
   /** TASK-113：Go-Live OTP 通道是否就绪（后端顶层字段；缺失时前端按 false 安全降级，fail-closed） */
   smtp_ready: boolean
+  /** v4.10：治理档位模式（solo_fast / enterprise_strict），不进快照哈希 */
+  governance_tier_mode?: string
+  /** v4.10：是否允许 solo_fast 单老板终验 */
+  solo_signoff_allowed?: boolean
+  /** v4.10：客户可见成果顶层预览元数据 */
+  evidence_previews?: Record<string, EvidencePreviewItem>
+  /** v4.10：离线验收包内受邀可拍板签署人提示（不含令牌） */
+  offline_approvers?: OfflineApproverHint[]
 }
 
 export interface CrDraft {

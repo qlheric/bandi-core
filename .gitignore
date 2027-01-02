@@ -39,6 +39,8 @@
 !fde-ui/**
 # Client Portal（独立前端；node_modules/dist 由 fde-portal/.gitignore 排除）
 !fde-portal/**
+# Client Portal Windows 双击桌面客户端（Tauri 2；target/ 与 web-dist/ 产物在下方硬排除）
+!portal-desktop/**
 
 # 手脑交接单据（没落库 = 没发生）
 !.handoff/**
@@ -62,6 +64,9 @@ __pycache__/
 .ruff_cache/
 .venv/
 rust/*/target/
+portal-desktop/src-tauri/target/
+portal-desktop/src-tauri/gen/
+portal-desktop/web-dist/
 var/
 *.log
 deploy/.env

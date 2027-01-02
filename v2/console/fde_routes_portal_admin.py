@@ -926,9 +926,137 @@ def serve_exec_brief_html(handler: Any, engagement_id: str, query: Mapping[str, 
     handler.wfile.write(body_bytes)
 
 
+def serve_portal_review_pack_export(
+    handler: Any,
+    engagement_id: str,
+    query: Mapping[str, list[str]],
+) -> None:
+    """`GET /api/fde/engagements/{eid}/portal/review-pack` —— 导出零公网离线验收包（.bandi-review.zip）。"""
+    from v2.portal import offline_review_pack as orp_mod
+
+    actor_ctx = _actor_context(handler)
+    fmt = str((query.get("format") or ["binary"])[0] or "binary").strip().lower()
+    try:
+        res = orp_mod.export_offline_review_pack(
+            Path(handler.app.data_dir),
+            engagement_id,
+            exported_by=actor_ctx.actor_label,
+        )
+    except orp_mod.OfflineReviewPackError as exc:
+        status = 409 if exc.code == "unpublished" else 400
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except portal_snapshots_mod.SnapshotError as exc:
+        status = 404 if exc.code in ("engagement_missing", "not_found") else 409
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError:
+        handler._send_coded_error(500, "io_error", "导出离线验收包失败")
+        return
+
+    if fmt == "json":
+        meta = {k: v for k, v in res.items() if k != "zip_bytes"}
+        handler._send_json(200, meta)
+        return
+    handler._send(
+        200,
+        bytes(res["zip_bytes"]),
+        "application/zip",
+        cache=False,
+        extra_headers=[
+            ("Content-Disposition", f'attachment; filename="{res["filename"]}"'),
+            ("X-Bandi-Pack-Sha256", str(res["zip_sha256"])),
+            ("X-Bandi-Snapshot-Sha256", str(res["snapshot_sha256"])),
+        ],
+    )
+
+
+def serve_portal_receipt_import(
+    handler: Any,
+    engagement_id: str,
+    body: Mapping[str, Any],
+) -> None:
+    """`POST /api/fde/engagements/{eid}/portal/import-receipt` —— 校验并原子入账客户离线签收回执（.bandi-receipt.json）。"""
+    from v2.portal import approvals as portal_approvals_mod
+    from v2.portal import offline_review_pack as orp_mod
+
+    actor_ctx = _actor_context(handler, require_write=True)
+    action = "fde.portal.import_receipt"
+    write_log = handler.app.get_write_log()
+    entry_id = write_log.append(
+        action,
+        actor=actor_ctx.actor_label,
+        target={"engagement_id": engagement_id[:120]},
+        result=_WRITE_LOG_MODULE.RESULT_STARTED,
+    )
+    started = time.monotonic()
+    receipt_payload: Any = body.get("receipt") if isinstance(body, Mapping) and "receipt" in body else body
+    try:
+        res = orp_mod.import_offline_review_receipt(
+            Path(handler.app.data_dir),
+            engagement_id,
+            receipt_payload,
+            imported_by=_effective_email(actor_ctx, None, fallback="fde@local"),
+        )
+    except portal_snapshots_mod.SnapshotStale as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", "snapshot_stale")
+        handler._send_coded_error(409, "snapshot_stale", str(exc))
+        return
+    except orp_mod.OfflineReviewPackError as exc:
+        status = (
+            403
+            if exc.code == "signer_forbidden"
+            else 409
+            if exc.code in ("receipt_tampered", "engagement_mismatch", "unpublished")
+            else 400
+        )
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except portal_approvals_mod.ApprovalError as exc:
+        status = (
+            403
+            if exc.code in ("forbidden", "solo_signoff_forbidden", "approval_role_invalid")
+            else 404
+            if exc.code == "ac_not_found"
+            else 409
+            if exc.code in ("honesty_ack_required", "ac_not_all_approved", "already_rejected", "already_approved")
+            else 400
+        )
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except portal_snapshots_mod.SnapshotError as exc:
+        status = 404 if exc.code in ("engagement_missing", "not_found") else 409
+        handler._finish_write_log(write_log, entry_id, action, started, "error", exc.code)
+        handler._send_coded_error(status, exc.code, str(exc))
+        return
+    except OSError as exc:
+        handler._finish_write_log(write_log, entry_id, action, started, "error", type(exc).__name__)
+        handler._send_coded_error(500, "io_error", "导入客户回执失败")
+        return
+
+    handler._finish_write_log(
+        write_log,
+        entry_id,
+        action,
+        started,
+        _WRITE_LOG_MODULE.RESULT_OK,
+        None,
+        after={
+            "engagement_id": engagement_id[:120],
+            "receipt_sha256": str(res.get("receipt_sha256") or "")[:16],
+            "ac_imported_count": int(res.get("ac_imported_count") or 0),
+        },
+    )
+    handler._send_json(200, {"ok": True, "import_result": res})
+
+
 __all__ = [
     "resolve_portal_base_url",
     "serve_portal_publish",
+    "serve_portal_review_pack_export",
+    "serve_portal_receipt_import",
     "serve_cr_action",
     "serve_cr_draft_for_client",
     "serve_offline_code_issue",

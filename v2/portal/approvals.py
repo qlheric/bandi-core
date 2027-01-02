@@ -48,6 +48,7 @@ from .snapshots import (Snapshot, SnapshotStale, ac_ids_of, current_snapshot_sha
 APPROVER_ROLE = "client_approver"
 DECISIONS: tuple[str, ...] = ("approved", "rejected")
 GO_LIVE_STEPS: tuple[str, ...] = ("business", "risk")   # 串行顺序
+SOLO_GO_LIVE_STEP = "solo_owner"  # solo_fast 小微单老板终验步骤（enterprise_strict 严禁使用）
 # 21 CFR Part 11 §11.50 电子签名含义枚举（技术控制就绪，需配合甲方 QMS SOP 使用）
 SIGNATURE_MEANINGS: tuple[str, ...] = ("review", "approval", "qa_release", "risk_signoff", "rejection")
 SIGNATURE_MEANING_LABELS: dict[str, str] = {
@@ -634,6 +635,115 @@ def _approved_emails_in_step_order(records: list[ApprovalRecord]) -> list[str]:
     return emails
 
 
+def _governance_tier_mode(data_dir: Path, engagement_id: str) -> str:
+    """读取项目治理档位（异常或缺失时 fail-closed 回退 enterprise_strict）。"""
+    from v2.fde import governance_tier as fde_tier
+
+    try:
+        info = fde_tier.get_governance_tier(Path(data_dir), engagement_id)
+        mode = str(info.get("mode") or fde_tier.DEFAULT_MODE)
+        return mode if mode in fde_tier.VALID_MODES else fde_tier.DEFAULT_MODE
+    except Exception:  # noqa: BLE001
+        return fde_tier.DEFAULT_MODE
+
+
+def _all_published_acs_approved(data_dir: Path, engagement_id: str, snap: Snapshot) -> bool:
+    """核验当前已发布快照中所有 AC 是否均已批准（复用 readiness.resolve_ac_decision 单一真源）。"""
+    from . import readiness as portal_readiness
+
+    ac_ids = [ac_id for ac_id in ac_ids_of(snap.payload) if ac_id]
+    if not ac_ids:
+        return False
+    records = list_approvals(data_dir, engagement_id, kind="ac")
+    snap_cache: dict[str, Snapshot | None] = {}
+    for ac_id in ac_ids:
+        res = portal_readiness.resolve_ac_decision(
+            data_dir,
+            engagement_id,
+            ac_id,
+            [r for r in records if r.subject_id == ac_id],
+            snap,
+            snap_cache=snap_cache,
+        )
+        if str(res.get("state") or "") != "approved":
+            return False
+    return True
+
+
+def approve_go_live_solo(
+    data_dir: Path,
+    *,
+    engagement_id: str,
+    actor_email: str,
+    actor_role: str,
+    snapshot_sha256: str,
+    decision: str = "approved",
+    comment: str = "",
+    signature_meaning: str = "",
+    signer_display_name: str = "",
+    now: datetime | None = None,
+) -> ApprovalRecord:
+    """小微项目（solo_fast）单老板终验确认：
+    - 严格限定 governance_tier == solo_fast，enterprise_strict 项目一律 fail-closed 403；
+    - 仅允许 client_approver；批准前必须全部已发布 AC 均为 approved；
+    - 锚定当前 snapshot_sha256 并写入不可篡改审批记录、事件账与审计链。
+    """
+    ts = _now(now)
+    email = _check_actor(actor_email, actor_role)
+    _check_decision(decision)
+    meaning = _check_signature_meaning(signature_meaning, decision)
+    signer_name = _clean_signer_name(signer_display_name)
+    if decision == "rejected" and not str(comment or "").strip():
+        raise ApprovalError("comment_required", "驳回必须填写原因")
+    if _governance_tier_mode(data_dir, engagement_id) != "solo_fast":
+        raise ApprovalError("solo_signoff_forbidden", "当前项目为企业严控档位，必须执行业务与风控双人双签")
+
+    slot_key = f"{engagement_id}:go_live:{snapshot_sha256}:{SOLO_GO_LIVE_STEP}"
+    with store.portal_process_lock(data_dir):
+        snap = _require_current(data_dir, engagement_id, snapshot_sha256)
+        records = _go_live_records(data_dir, engagement_id, snapshot_sha256)
+        if any(r.decision == "rejected" for r in records):
+            raise ApprovalError("already_rejected", "该快照的最终验收已被驳回")
+        solo_existing = _first_by_step(records, SOLO_GO_LIVE_STEP)
+        if solo_existing is not None and solo_existing.decision == "approved":
+            if decision == "approved" and solo_existing.email == email:
+                return solo_existing
+            raise ApprovalError("already_approved", "该快照已完成最终验收确认")
+        if _first_by_step(records, "business") and _first_by_step(records, "risk"):
+            raise ApprovalError("already_approved", "该快照已完成最终验收确认")
+        if decision == "approved" and not _all_published_acs_approved(data_dir, engagement_id, snap):
+            raise ApprovalError("ac_not_all_approved", "尚有未批准的验收标准，请先逐条确认全部验收标准后再完成最终验收")
+
+        new_id = _new_approval_id(ts)
+        claimed_slot = _claim_ha_go_live_slot(data_dir, engagement_id, slot_key, new_id, email, ts=ts)
+        try:
+            rec = ApprovalRecord(
+                approval_id=new_id,
+                engagement_id=engagement_id,
+                kind="go_live",
+                subject_id="go_live",
+                snapshot_sha256=snapshot_sha256,
+                step=SOLO_GO_LIVE_STEP,
+                email=email,
+                role=APPROVER_ROLE,
+                decision=decision,
+                comment=str(comment or ""),
+                otp_verified=False,
+                created_at=_iso(ts),
+                signature_meaning=meaning or ("rejection" if decision == "rejected" else "approval"),
+                signer_display_name=signer_name,
+            )
+            _save_and_sync_event(data_dir, rec)
+            if claimed_slot:
+                _commit_ha_go_live_slot(data_dir, engagement_id, slot_key, new_id, email, ts)
+            _audit(data_dir, rec, ts)
+            return rec
+        except Exception:
+            if claimed_slot:
+                _release_ha_go_live_slot_if_owner(data_dir, slot_key, new_id)
+            raise
+
+
 def approve_go_live(
     data_dir: Path,
     *,
@@ -655,6 +765,19 @@ def approve_go_live(
     now: datetime | None = None,
 ) -> ApprovalRecord:
     """Go-Live 串行双签的一票（v3.3 HA 唯一槽位 `expected_version=0` + v4.4 绑定式离线核验码/TOTP + Part 11 三要素绑定）。"""
+    if str(auth_mode or "").strip().lower() == "solo_owner_signoff":
+        return approve_go_live_solo(
+            data_dir,
+            engagement_id=engagement_id,
+            actor_email=actor_email,
+            actor_role=actor_role,
+            snapshot_sha256=snapshot_sha256,
+            decision=decision,
+            comment=comment,
+            signature_meaning=signature_meaning,
+            signer_display_name=signer_display_name,
+            now=now,
+        )
     from . import accounts as portal_accounts
 
     ts = _now(now)
@@ -760,12 +883,16 @@ def go_live_status(
     records = _go_live_records(data_dir, engagement_id, snapshot_sha256)
     business = _first_by_step(records, "business")
     risk = _first_by_step(records, "risk")
+    solo_owner = _first_by_step(records, SOLO_GO_LIVE_STEP)
+    tier_mode = _governance_tier_mode(data_dir, engagement_id)
     is_current = snapshot_sha256 == current_sha256
 
     if not is_current:
         state = "outdated"
     elif any(r.decision == "rejected" for r in records):
         state = "rejected"
+    elif tier_mode == "solo_fast" and solo_owner is not None and solo_owner.decision == "approved":
+        state = "approved"
     elif business is None:
         state = "pending_business"
     elif risk is None:
@@ -779,8 +906,10 @@ def go_live_status(
         "snapshot_sha256": snapshot_sha256,
         "current": is_current,
         "state": state,
+        "governance_tier_mode": tier_mode,
         "business": business.as_dict() if business else None,
         "risk": risk.as_dict() if risk else None,
+        "solo_owner": solo_owner.as_dict() if solo_owner else None,
         # TASK-064：按步骤顺序 business → risk，邮箱唯一（不受文件/目录顺序影响）
         "approved_emails": _approved_emails_in_step_order(records),
     }
@@ -790,6 +919,7 @@ __all__ = [
     "APPROVER_ROLE",
     "DECISIONS",
     "GO_LIVE_STEPS",
+    "SOLO_GO_LIVE_STEP",
     "SIGNATURE_MEANINGS",
     "SIGNATURE_MEANING_LABELS",
     "ApprovalError",
@@ -801,5 +931,6 @@ __all__ = [
     "approve_ac",
     "request_go_live_otp",
     "approve_go_live",
+    "approve_go_live_solo",
     "go_live_status",
 ]

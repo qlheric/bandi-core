@@ -3,6 +3,22 @@
 All notable changes to **bandi-core** (班底 · 双视角 FDE 交付 OS 与执行内核) are documented in this file.
 Detailed milestone notes prior to `v1.10.0` are preserved under [`docs/release-v*.md`](docs/).
 
+## [v4.10.0] - 2027-01-02
+
+### Dual-UI Delivery Readiness, External Boss Portal Closure & Windows Tauri 2 Desktop Client (`portal-desktop/`)
+- **Backend External Boss Projections, Safe Media Preview & Zero-Public-Network Offline Review Loop**:
+  - Extended `GET /api/portal/engagement` with top-level client-only projections (`governance_tier_mode`, `solo_signoff_allowed`, `evidence_previews`) while keeping `v2/portal/snapshots.py` 5-key whitelist and canonical SHA-256 hash 100% untouched.
+  - Added authenticated, path-jailed, MIME-whitelisted (`png/jpg/webp/txt/md`, rejecting `svg/html/scripts`/spoofed headers/traversal) `GET /api/portal/evidence/{id}/preview` with `nosniff`, `CSP: default-src 'none'`, and `Cache-Control: no-store`.
+  - Enabled `solo_fast` single-owner final signoff (`solo_owner_signoff`, requiring all published ACs approved) without weakening `enterprise_strict` dual-signoff / OTP / TOTP or 21 CFR Part 11 audit trails.
+  - Implemented `v2/portal/offline_review_pack.py` (`.bandi-review.zip` export + canonical SHA-256 `.bandi-receipt.json` tamper-evident atomic import), wired to `bandi portal export-review-pack|import-receipt` CLI and `/api/fde/engagements/{eid}/portal/review-pack|import-receipt` HTTP routes, plus enhanced `bandi up --portal-only --lan --dry-run` 4-check checklist and copyable `cloudflared`/Nginx snippets.
+- **External Boss Portal (`fde-portal`, Initial Gzip `<= 82,000 B`)**:
+  - Unified single topbar `老板白话 / 审计视图` switch, removed `21 CFR Part 11` / `RFC 6238` / `TOTP` / `SHA-256` jargon from default `boss_plain` screens & confirm dialogs while keeping full `tech_audit` compliance intact.
+  - Added inline deliverable thumbnails & native `<dialog>` HD image lightbox in `02 验收清单`, gallery mode in `03 交付成果`, 2-tab `04 提意见与终验` with `solo_fast` one-step final signoff, anti-lockout top password setup banner + equal dual-entry login splash, `390×844` mobile layout, and lazy offline review shell.
+- **Independent Windows Double-Click Desktop Client (`portal-desktop/`, Tauri 2 + Rust, Zero `/fde/` Code)**:
+  - Created `portal-desktop/` reusing `fde-portal/dist` with zero internal `/fde/` code, supporting offline `.bandi-review.zip` SHA-256 verification + `.bandi-receipt.json` signing and online portal URL connection (remembering server address without storing passwords), built via `scripts/build_portal_desktop.ps1` (`bandi-portal.exe`).
+- **Internal FDE Workbench (`fde-ui`, Initial Gzip `<= 105,000 B`)**:
+  - Propagated `uiMode` across all 4 project views (`01/02/03/04`), refactored each view into segmented `.subtab-bar` "one screen, one task" tabs (making `HarnessStudioPanel` the default hero of `03 AI 工作室`, adding offline review pack export/receipt import & one-click WeChat invite copy in `04`), and fixed all 4 real-world visual defects (horizontal non-clipping rail badge `内部工作台 · 本地鉴权`, bottom-anchored narrow-screen Toast, `<= 40px` truncated Chinese AC selector, and ARD key assumptions linkage).
+
 ## [v4.9.0] - 2027-01-02
 
 ### Antigravity Persistent ACP Protocol (`acp_stdio`), Interactive PEP Bridge & Multi-Turn Follow-Up

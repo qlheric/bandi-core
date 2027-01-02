@@ -79,6 +79,101 @@ def _validate_llm_url(raw: str, *, env: Mapping[str, str]) -> tuple[bool, str, s
     return True, clean, ""
 
 
+def _build_portal_exposure_guide(
+    port: int,
+    env: Mapping[str, str],
+    exp_check: Mapping[str, Any],
+) -> dict[str, Any]:
+    """生成 --portal-only --lan 四项非回环安全前提自检清单与可复制 HTTPS 最小配置片段。"""
+    from v2.portal import exposure_guard
+
+    tls_mode = str(exp_check.get("tls_mode") or "none")
+    tls_ok = tls_mode in ("native_tls", "trusted_proxy_https")
+    cookie_ok = exposure_guard.env_truthy(env, exposure_guard.PORTAL_COOKIE_SECURE_ENV)
+    allowed_hosts, bad_hosts = exposure_guard.parse_allowed_hosts(
+        str(env.get(exposure_guard.PORTAL_ALLOWED_HOSTS_ENV) or "")
+    )
+    hosts_ok = bool(allowed_hosts) and not bad_hosts
+    allowed_origins, bad_origins = exposure_guard.parse_allowed_origins(
+        str(env.get(exposure_guard.PORTAL_ALLOWED_ORIGINS_ENV) or ""),
+        require_https=True,
+    )
+    origins_ok = bool(allowed_origins) and not bad_origins
+
+    sample_host = allowed_hosts[0] if allowed_hosts else "review.example.com"
+    sample_origin = allowed_origins[0] if allowed_origins else f"https://{sample_host}"
+
+    checklist = [
+        {
+            "id": "tls_termination",
+            "title": "HTTPS 终结（原生 TLS 或受信反代）",
+            "passed": tls_ok,
+            "detail": f"当前模式：{tls_mode}" if tls_ok else "缺少原生 TLS 证书/私钥或受信反代 HTTPS 配置（PORTAL_TRUST_PROXY=1 + PORTAL_TRUSTED_PROXIES + https:// PORTAL_PUBLIC_BASE_URL）",
+        },
+        {
+            "id": "cookie_secure",
+            "title": "安全 Cookie（PORTAL_COOKIE_SECURE=1）",
+            "passed": cookie_ok,
+            "detail": "已开启 Secure Cookie" if cookie_ok else "请设置 PORTAL_COOKIE_SECURE=1",
+        },
+        {
+            "id": "allowed_hosts",
+            "title": "Host 白名单（PORTAL_ALLOWED_HOSTS）",
+            "passed": hosts_ok,
+            "detail": f"已放行：{', '.join(allowed_hosts)}" if hosts_ok else "请设置非空且无通配符的 PORTAL_ALLOWED_HOSTS（如 review.example.com）",
+        },
+        {
+            "id": "allowed_origins",
+            "title": "Origin 白名单（PORTAL_ALLOWED_ORIGINS）",
+            "passed": origins_ok,
+            "detail": f"已放行：{', '.join(allowed_origins)}" if origins_ok else "请设置仅限 https:// 且无通配符的 PORTAL_ALLOWED_ORIGINS",
+        },
+    ]
+
+    cloudflared_snippet = (
+        f"# 1. 先配置 4 项安全环境变量（零云服务器外发）\n"
+        f"$env:PORTAL_TRUST_PROXY='1'\n"
+        f"$env:PORTAL_TRUSTED_PROXIES='127.0.0.1/32'\n"
+        f"$env:PORTAL_COOKIE_SECURE='1'\n"
+        f"$env:PORTAL_PUBLIC_BASE_URL='{sample_origin}'\n"
+        f"$env:PORTAL_ALLOWED_HOSTS='{sample_host}'\n"
+        f"$env:PORTAL_ALLOWED_ORIGINS='{sample_origin}'\n"
+        f"# 2. 启动纯客户验收门户（物理关闭 /fde/ 返回 404）\n"
+        f"bandi up --portal-only --lan --port {port} --no-open\n"
+        f"# 3. 启动 Cloudflare Tunnel HTTPS 入口\n"
+        f"cloudflared tunnel --url http://127.0.0.1:{port}"
+    )
+    nginx_snippet = (
+        f"server {{\n"
+        f"    listen 443 ssl http2;\n"
+        f"    server_name {sample_host};\n"
+        f"    # 物理封锁内部工作台路由\n"
+        f"    location /fde/ {{ return 404; }}\n"
+        f"    location /api/fde/ {{ return 404; }}\n"
+        f"    location /portal/ {{\n"
+        f"        proxy_pass http://127.0.0.1:{port};\n"
+        f"        proxy_set_header Host $host;\n"
+        f"        proxy_set_header X-Forwarded-Proto https;\n"
+        f"        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
+        f"    }}\n"
+        f"    location /api/portal/ {{\n"
+        f"        proxy_pass http://127.0.0.1:{port};\n"
+        f"        proxy_set_header Host $host;\n"
+        f"        proxy_set_header X-Forwarded-Proto https;\n"
+        f"        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
+        f"    }}\n"
+        f"}}"
+    )
+    return {
+        "exposure_checklist": checklist,
+        "isolation_guarantee": "已启用 --portal-only 物理隔离：所有 /fde/* 与 /api/fde/* 路径一律返回 404，外部老板绝不可能越权访问内部工作台。",
+        "snippets": {
+            "cloudflared": cloudflared_snippet,
+            "nginx_https": nginx_snippet,
+        },
+    }
+
+
 def _cmd_up(args: argparse.Namespace) -> int:
     profile = str(args.profile or "solo").strip().lower()
     repo_root = _detect_repo_root()
@@ -126,6 +221,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
 
     lan_mode = bool(getattr(args, "lan", False))
     lan_tls_mode = "none"
+    exposure_guide: dict[str, Any] | None = None
     if lan_mode:
         if not args.portal_only:
             return _emit_up_err(
@@ -142,11 +238,20 @@ def _cmd_up(args: argparse.Namespace) -> int:
             allow_portal_non_loopback_flag=True,
             env=child_env,
         )
+        exposure_guide = _build_portal_exposure_guide(port, child_env, exp_check)
         if not exp_check.get("ok"):
+            if not args.json:
+                print(f"[bandi up] 拒绝启动（portal_lan_exposure_blocked）：--portal-only --lan 非回环暴露安全门禁未通过", file=sys.stderr)
+                for item in exposure_guide["exposure_checklist"]:
+                    mark = "PASS" if item["passed"] else "FAIL"
+                    print(f"  [{mark}] {item['title']}: {item['detail']}", file=sys.stderr)
+                print(f"  [隔离保障] {exposure_guide['isolation_guarantee']}", file=sys.stderr)
+                print("\n--- 可复制 cloudflared 最小配置 ---\n" + exposure_guide["snippets"]["cloudflared"], file=sys.stderr)
+                return 2
             return _emit_up_err(
                 "portal_lan_exposure_blocked",
                 "--portal-only --lan 非回环暴露安全门禁未通过",
-                {"errors": list(exp_check.get("errors") or [])},
+                {"errors": list(exp_check.get("errors") or []), **exposure_guide},
             )
         lan_tls_mode = str(exp_check.get("tls_mode") or "none")
 
@@ -237,7 +342,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
     else:
         portal_url = f"{listen_scheme}://{url_host}:{port}/portal/"
 
-    plan = {
+    plan: dict[str, Any] = {
         "ok": True,
         "profile": profile,
         "storage_backend": child_env.get("BANDI_STORAGE_BACKEND", "file"),
@@ -254,11 +359,19 @@ def _cmd_up(args: argparse.Namespace) -> int:
         "preflight_passed": True if preflight_summary is None else bool(preflight_summary.get("ready", False)),
         "command": launch_cmd,
     }
+    if exposure_guide is not None:
+        plan.update(exposure_guide)
     if args.dry_run:
         if args.json:
             print(json.dumps(plan, ensure_ascii=False, indent=2))
         else:
             print(f"[bandi:{profile}] 预检就绪，将启动：{plan['console_url']}（门户：{plan['portal_url']}）")
+            if exposure_guide is not None:
+                print(f"[隔离保障] {exposure_guide['isolation_guarantee']}")
+                for item in exposure_guide["exposure_checklist"]:
+                    print(f"  [PASS] {item['title']}：{item['detail']}")
+                print("\n--- cloudflared 最小配置 ---\n" + exposure_guide["snippets"]["cloudflared"])
+                print("\n--- Nginx HTTPS 最小配置 ---\n" + exposure_guide["snippets"]["nginx_https"])
         return 0
 
     if not args.json:
@@ -669,10 +782,10 @@ def _cmd_apply_pack(args: argparse.Namespace) -> int:
     return 0
 
 
-BANDI_DISPLAY_VERSION = "4.9.0"
+BANDI_DISPLAY_VERSION = "4.10.0"
 
 _PORTAL_ADMIN_SUBCOMMANDS: frozenset[str] = frozenset(
-    {"release", "invite", "evidence", "cr", "go-live-code", "account", "portal-status"}
+    {"portal", "release", "invite", "evidence", "cr", "go-live-code", "account", "portal-status"}
 )
 
 
@@ -681,7 +794,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "常用命令分组：\n"
         "  [启动与体检]  up, doctor, autostart\n"
         "  [交付与验证]  harness, next, discover, radar, deliver, takeover, rework, gate-branch, pack-export, apply-pack, golden, shadow-diff, init-verifier\n"
-        "  [门户与签收]  release, invite, evidence, cr, go-live-code, account, portal-status\n"
+        "  [门户与签收]  portal, release, invite, evidence, cr, go-live-code, account, portal-status\n"
         "  [安全与运维]  egress-policy, workspace-clone, pre-cutover, feedback, review-zone, backup, verify, migrate, restore, fde\n"
     )
     parser = argparse.ArgumentParser(
@@ -1013,6 +1126,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_iv.add_argument("--overwrite", action="store_true", default=False, help="允许覆盖已有脚手架文件")
     p_iv.add_argument("--json", action="store_true", default=False)
 
+    p_portal = sub.add_parser("portal", help="客户门户管理与离线验收包工具（export-review-pack / import-receipt / release / invite 等）")
+    p_portal.add_argument("portal_args", nargs=argparse.REMAINDER)
     p_rel = sub.add_parser("release", help="客户门户快照预览与显式发布（preview / publish）")
     p_rel.add_argument("portal_args", nargs=argparse.REMAINDER)
     p_inv = sub.add_parser("invite", help="客户门户邀请签发、列表与撤销（issue / list / revoke）")
@@ -1035,6 +1150,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if raw_argv and raw_argv[0] in _PORTAL_ADMIN_SUBCOMMANDS:
         from v2.portal import admin_cli as portal_admin_cli
 
+        if raw_argv[0] == "portal":
+            return int(portal_admin_cli.main(raw_argv[1:], prog="bandi portal"))
         mapped = ["status", *raw_argv[1:]] if raw_argv[0] == "portal-status" else raw_argv
         return int(portal_admin_cli.main(mapped, prog="bandi"))
 
